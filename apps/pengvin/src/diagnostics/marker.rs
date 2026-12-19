@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pengvin_core::diagnostics::{Category, perf};
 use pengvin_linux::thread::Class;
+use pengvin_loader::keyboard_events::controls;
 use pengvin_loader::route::scene::MARKS;
 use serde::{Deserialize, Serialize};
 
@@ -73,12 +74,14 @@ static RESUME: Mutex<Resume> = Mutex::new(Resume {
     coming: false,
     waiting: false,
     sharing: Vec::new(),
+    prompts: None,
 });
 
 struct Resume {
     coming: bool,
     waiting: bool,
     sharing: Vec<String>,
+    prompts: Option<Vec<controls::Prompt>>,
 }
 
 impl Resume {
@@ -219,7 +222,14 @@ fn clear() -> bool {
         return false;
     }
     let paused_at = PAUSED_AT.load(Ordering::Relaxed);
-    paused_at == 0 || now.saturating_sub(paused_at) >= RESUME_SETTLE_MS
+    if paused_at != 0 && now.saturating_sub(paused_at) < RESUME_SETTLE_MS {
+        return false;
+    }
+    let mut resume = Resume::lock();
+    if resume.waiting {
+        resume.prompts.get_or_insert_with(controls::prompts);
+    }
+    true
 }
 
 fn notice(text: &str) {
@@ -336,12 +346,26 @@ fn picture(mark: &Mark) -> Picture {
 
 fn resumed(installed: &Installed, mark: &Mark) {
     let shot = shoot(installed, mark, RESUME_MOST);
-    let sharing = {
+    let (sharing, prompts) = {
         let mut resume = Resume::lock();
         resume.waiting = false;
         resume.show();
-        std::mem::take(&mut resume.sharing)
+        (std::mem::take(&mut resume.sharing), resume.prompts.take())
     };
+    if shot.is_some()
+        && let Some(prompts) = prompts.filter(|items| !items.is_empty())
+        && let Ok(body) = serde_json::to_vec_pretty(&prompts)
+    {
+        for id in std::iter::once(&mark.id).chain(&sharing) {
+            attach(
+                installed,
+                Some(id.clone()),
+                Category::Controls,
+                format!("{id}-prompts.json"),
+                &body,
+            );
+        }
+    }
     if sharing.is_empty() {
         return;
     }

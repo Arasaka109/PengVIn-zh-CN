@@ -171,7 +171,11 @@ impl Capture {
         self.trim(oldest);
         if let Some(sample) = &batch.system {
             if self.samples.len() == 128 {
-                self.samples.pop_front();
+                if self.samples.back().is_some_and(|(at, _)| *at > end) {
+                    self.samples.pop_back();
+                } else {
+                    self.samples.pop_front();
+                }
             }
             self.samples.push_back((batch.at_us, sample.clone()));
         }

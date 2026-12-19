@@ -643,12 +643,12 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let ultrawide_pool_min = heavy_graphics.then(pengvin_loader::pool_sizes::high_graphics_minimum);
     unsafe { pengvin_loader::transient_pages::install(base, size) };
     let ultrawide = if crate::pengvin_menu::enabled() {
-        crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some(), ultrawide_pool_min)
+        crate::pengvin_menu::apply_boot_ultrawide(base, ultrawide_pool_min)
     } else if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
         && let Some((w, h)) = output.filter(|&size| pengvin_loader::resolution::native_tall(size))
     {
         let native = fsr4.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
-        pengvin_loader::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, fsr4.is_some(), ultrawide_pool_min)
+        pengvin_loader::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, ultrawide_pool_min)
     } else {
         false
     };
@@ -659,8 +659,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     };
     crate::pengvin_menu::native_extent::output_applied(applied_output);
     unsafe { pengvin_loader::resolution::apply_even_render_size(base, size, output) };
-    let fsr4_applied = fsr4
-        .is_some_and(|preset| unsafe { pengvin_loader::resolution::apply_upscaler(base, size, preset, display.upscaler, shared) });
+    let prepare_fsr = shared || (!xess && pengvin_hle::modules::fidelityfx::serving());
+    let applied = execute && unsafe { pengvin_loader::resolution::apply_upscaler(base, size, fsr4, display.upscaler, prepare_fsr) };
+    let fsr4_applied = fsr4.is_some() && applied;
     if xess && !fsr4_applied {
         anyhow::bail!("XeSS: could not enable the title upscaler interface");
     }

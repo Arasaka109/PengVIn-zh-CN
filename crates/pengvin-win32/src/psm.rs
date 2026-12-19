@@ -20,7 +20,6 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
     CONSTRAINED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 pub const EXIT_DEADLINE: Duration = Duration::from_secs(4);
 
 static DEFERRALS: Mutex<Option<usize>> = Mutex::new(Some(0));
@@ -165,7 +164,7 @@ pub fn end_title_then(why: &'static str, then: Then) {
         "title suspend deadline",
         0,
         move || {
-            std::thread::sleep(SUSPEND_DEADLINE);
+            std::thread::sleep(exit_by.saturating_duration_since(Instant::now()));
             finish("title did not finish suspending in time", false, exit_by);
         },
     );

@@ -838,7 +838,12 @@ impl Collector {
             };
         }
         let oom = ended.oom || state.oom_kills > 0;
+        let stage = self
+            .host
+            .title()
+            .map_or(Stage::Unknown, |_| staged(self.host.stage()));
         let kind = safe::classify(&Evidence {
+            stage,
             gpu: ended.gpu,
             oom,
             requested: ended.requested,
@@ -853,10 +858,6 @@ impl Collector {
                 ..Report::default()
             };
         }
-        let stage = self
-            .host
-            .title()
-            .map_or(Stage::Unknown, |_| staged(self.host.stage()));
         let memory = Memory {
             oom_kills: state.oom_kills,
             ..Memory::default()

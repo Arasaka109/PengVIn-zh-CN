@@ -131,6 +131,7 @@ pengvin_core::section! {
         #[help = "The Xbox the title runs as: its memory, and its graphics when no preset is chosen. Series S suits GPUs short on VRAM."]
         pub console: Console = Console::SeriesX,
         #[title = "Skip videos"]
+        #[help = "Skipping more than the intro can leave TVs blank."]
         pub skip_bink: SkipBink = SkipBink::Intro,
         #[title = "All add-ons"]
         #[help = "Every add-on reads as owned. Off, none does."]
@@ -1994,6 +1995,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             || (s.display.ray_reconstruction != dlss::Reconstruction::Off && s.display.upscaler == Upscaler::Dlss)
             || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file()),
         separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
+        series_s_ui: s.graphics.preset == pengvin_loader::graphics_settings::Preset::SeriesS,
         first_person: s.title.first_person,
         // A folder with nothing to load keeps the plain run's loader.
         asi: s.title.mods.clone().filter(|root| crate::mods_folder::has_enabled_mods(Some(root))),

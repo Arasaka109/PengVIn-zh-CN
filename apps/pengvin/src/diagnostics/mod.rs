@@ -228,6 +228,7 @@ fn evidence() -> Vec<Evidence> {
                 FileKind::Png | FileKind::Jpeg => "screenshot",
                 FileKind::Dmp => "crash",
                 FileKind::Pvlight | FileKind::Pvprof => "capture",
+                _ if file.ends_with("-prompts.json") => "prompts",
                 _ if file.ends_with("-mods.json") => "mods",
                 _ if file.contains("controls") => "controls",
                 _ if file.ends_with("-frames.json") => "capture",

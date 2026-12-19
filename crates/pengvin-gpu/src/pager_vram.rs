@@ -743,6 +743,21 @@ pub fn drain_slab_blocks() -> Vec<usize> {
     store(Store::drain_slab_blocks)
 }
 
+pub fn cold_pool_limit() -> usize {
+    let sample = crate::d3d12x::accounts::refresh_budget();
+    if sample.gtt_total == 0 || sample.gtt_total.saturating_sub(sample.gtt_used) >= GTT_BIND_FLOOR {
+        return 0;
+    }
+    let sample = crate::d3d12x::accounts::refresh_budget_sample(Duration::from_millis(50));
+    let free = sample.gtt_total.saturating_sub(sample.gtt_used);
+    GTT_BIND_FLOOR.saturating_sub(free).min(GROWTH).div_ceil(BLOCK as u64) as usize
+}
+
+pub fn can_pregrow_pools() -> bool {
+    let sample = crate::d3d12x::accounts::refresh_budget_sample(Duration::ZERO);
+    sample.gtt_total == 0 || sample.gtt_total.saturating_sub(sample.gtt_used) >= GTT_BIND_FLOOR + GROWTH
+}
+
 pub fn can_pregrow() -> bool {
     store(|s| {
         s.budget.pressure == Pressure::Open

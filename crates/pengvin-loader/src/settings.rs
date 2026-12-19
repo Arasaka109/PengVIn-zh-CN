@@ -17,6 +17,7 @@ pub struct Settings {
     /// Frame generation is on: the script hook reads the title's camera for it.
     pub frame_generation: bool,
     pub separate_ui: bool,
+    pub series_s_ui: bool,
     pub first_person: bool,
     pub asi: Option<Place>,
     pub discord: Option<crate::presence::Show>,

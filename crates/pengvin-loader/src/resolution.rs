@@ -577,6 +577,9 @@ pub(crate) const RENDERER: Site = Site {
     bytes: &[0xb8, 0x06, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1],
 };
 
+const RENDERER_6: [u8; 8] = [0xb8, 0x06, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90];
+const RENDERER_7: [u8; 8] = [0xb8, 0x07, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90];
+
 /// `movzx eax, al ; mov [r14+90h], eax ; test al, al ; jne +0xa`: FidelityFX's quality mode, and the scaled
 /// branch taken when it is not 0.
 pub(crate) const FSR_MODE: Site = Site {
@@ -626,7 +629,7 @@ pub(crate) fn fsr4_code(preset: Fsr4Preset) -> Vec<(&'static Site, Vec<u8>)> {
     let mut mode = vec![0xb8, preset.mode(), 0, 0, 0];
     mode.extend(&FSR_MODE.bytes[3..10]);
     mode.extend([0xeb, 0x0a]);
-    let mut sites = vec![(&RENDERER, vec![0xb8, 0x07, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90]), (&FSR_MODE, mode)];
+    let mut sites = vec![(&RENDERER, RENDERER_7.to_vec()), (&FSR_MODE, mode)];
     if preset != Fsr4Preset::Quality {
         let literal = FSR_NATIVE_LOAD.at + 4;
         let mut native = FSR_NATIVE_LOAD.bytes[..4].to_vec();
@@ -641,9 +644,9 @@ pub(crate) fn fsr4_code(preset: Fsr4Preset) -> Vec<(&'static Site, Vec<u8>)> {
 
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
-pub unsafe fn apply_upscaler(base: usize, size: usize, preset: Fsr4Preset, upscaler: Upscaler, switching: bool) -> bool {
-    let mut sites = fsr4_code(preset);
-    if switching || upscaler != Upscaler::Xess {
+pub unsafe fn apply_upscaler(base: usize, size: usize, preset: Option<Fsr4Preset>, upscaler: Upscaler, prepare_fsr: bool) -> bool {
+    let mut sites = preset.map(fsr4_code).unwrap_or_else(|| vec![(&RENDERER, RENDERER_6.to_vec())]);
+    if prepare_fsr {
         sites.extend(fsr4_mask_code());
         sites.push(fsr4_exposure_code());
     }
@@ -659,18 +662,17 @@ pub unsafe fn apply_upscaler(base: usize, size: usize, preset: Fsr4Preset, upsca
     for (site, code) in &sites {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, code) };
-        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, preset = preset.name(), ?done, "upscaler: patched");
+        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, ?upscaler, ?done, "upscaler: patched");
         if done != Patched::Done {
             return false;
         }
     }
-    RENDER_SCALE.store(preset.scale().to_bits(), std::sync::atomic::Ordering::Relaxed);
-    println!("upscaler: {upscaler:?}, {} ({:.3} of the output)", preset.name(), preset.scale());
+    if let Some(preset) = preset {
+        RENDER_SCALE.store(preset.scale().to_bits(), std::sync::atomic::Ordering::Relaxed);
+        println!("upscaler: {upscaler:?}, {} ({:.3} of the output)", preset.name(), preset.scale());
+    }
     true
 }
-
-/// Renderer 6 kept whatever the title's own pick says (the ultrawide patch's form of `RENDERER`).
-const RENDERER_6: [u8; 8] = [0xb8, 0x06, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90];
 
 /// What a running title is switched to: renderer 7 with FidelityFX at `fsr`, or renderer 6. The renderer comes
 /// last, so FidelityFX's code is in place before the title can pick it.
@@ -682,8 +684,6 @@ pub(crate) fn live_upscaler_code(fsr: Option<Fsr4Preset>) -> Vec<(&'static Site,
         sites.push((&FSR_NATIVE_LOAD, FSR_NATIVE_LOAD.bytes[..8].to_vec()));
         sites.push((&FSR_SCALED_LOAD, FSR_SCALED_LOAD.bytes.to_vec()));
     }
-    sites.extend(fsr4_mask_code());
-    sites.push(fsr4_exposure_code());
     sites.rotate_left(1);
     sites
 }
@@ -692,14 +692,17 @@ pub(crate) fn live_upscaler_code(fsr: Option<Fsr4Preset>) -> Vec<(&'static Site,
 /// re-picks the renderer and rebuilds the upscaler. FidelityFX's sites are rewritten whole only while renderer 6
 /// runs, as nothing runs them then; under renderer 7 only their values change.
 pub fn apply_live_upscaler(base: usize, fsr: Option<Fsr4Preset>) -> bool {
-    // SAFETY: the renderer's immediate lies inside the mapped image.
-    let renderer_6_runs = unsafe { *((base + RENDERER.at + 1) as *const u8) } == 6;
+    let renderer_6_runs = match unsafe { ((base + RENDERER.at) as *const [u8; 8]).read() } {
+        RENDERER_6 => true,
+        RENDERER_7 => false,
+        _ => return false,
+    };
     let mut writes = Vec::new();
     for (site, code) in live_upscaler_code(fsr) {
         // SAFETY: the site lies inside the mapped image, which stays mapped for the process.
         let cur = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, code.len()) };
         let runs = crate::ultrawide::changed_runs(cur, &code);
-        let whole = cur == &site.bytes[..code.len()] && (renderer_6_runs || std::ptr::eq(site, &RENDERER));
+        let whole = renderer_6_runs && cur == &site.bytes[..code.len()];
         if !whole && runs.iter().any(|&(_, len)| len > 8) {
             tracing::warn!(site = format_args!("{:#x}", site.at), what = site.what, "upscaler: live switch would rewrite running code; not applied");
             return false;
@@ -900,11 +903,12 @@ pub unsafe fn apply_asked(
 ) -> Option<(u32, u32)> {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     let mut overlay: Option<Option<usize>> = None;
-    let separate = crate::settings::settings().separate_ui;
-    if let Some((w, h)) = output.or((separate || series_s).then_some(FOUR_K)) {
+    let settings = crate::settings::settings();
+    let ui_buffers = series_s || settings.series_s_ui || settings.separate_ui;
+    if let Some((w, h)) = output.or(ui_buffers.then_some(FOUR_K)) {
         let requested = output;
         let output = if requested.is_some() { format!("{w}x{h}") } else { "title modes".to_owned() };
-        if (w, h) == FOUR_K && !separate && !series_s {
+        if (w, h) == FOUR_K && !ui_buffers {
             asked.push((&OUTPUT, output_code(w, h), output));
             overlay = Some(None);
         } else {

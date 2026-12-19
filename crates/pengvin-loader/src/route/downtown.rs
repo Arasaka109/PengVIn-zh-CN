@@ -100,7 +100,7 @@ pub fn movement_nudge() -> bool {
         && WAKE_PLAYER.get().is_some_and(|t| t.elapsed() < Duration::from_millis(450))
 }
 
-pub fn camera_nudge() -> bool {
+pub(super) fn camera_nudge() -> bool {
     !DONE.load(Ordering::Acquire)
         && START
             .get()

@@ -7,9 +7,6 @@ use pengvin_gpu::um::CARD_REACH_MIN;
 
 use super::driver::{AMD, Gpu};
 
-/// A memory BAR in a device's `resource` file (`IORESOURCE_MEM`).
-const MEM: u64 = 0x200;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bus {
     pub vendor: u32,
@@ -61,7 +58,7 @@ impl Bus {
         let shown = if links.len() > 1 { &links[..links.len() - 1] } else { &links[..] };
         Some(Self {
             vendor,
-            window: window(device),
+            window: pengvin_core::gpu::pci_window(device)?,
             memory: memory(device),
             lanes: shown.iter().map(|&(lanes, _)| lanes).min(),
             narrowed: links.into_iter().filter(|&(lanes, max)| lanes < max).min_by_key(|&(lanes, _)| lanes),
@@ -105,22 +102,6 @@ fn memory(device: &Path) -> Option<u64> {
             })
             .max()
     })
-}
-
-/// The largest memory BAR among the six a device has; the lines after them are its ROM and its virtual functions.
-fn window(device: &Path) -> u64 {
-    let hex = |word: &str| u64::from_str_radix(word.trim_start_matches("0x"), 16).ok();
-    std::fs::read_to_string(device.join("resource"))
-        .unwrap_or_default()
-        .lines()
-        .take(6)
-        .filter_map(|line| {
-            let mut words = line.split_whitespace().map(hex);
-            let (start, end, flags) = (words.next()??, words.next()??, words.next()??);
-            (flags & MEM != 0 && end > start).then(|| end - start + 1)
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

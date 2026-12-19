@@ -17,21 +17,33 @@ fn hex(text: &str) -> Option<u64> {
     u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
 }
 
+fn vram(dir: &Path) -> Option<u64> {
+    read(dir.join("mem_info_vram_total"))?.parse().ok()
+}
+
 fn memory(dir: &Path) -> u64 {
-    let reported = read(dir.join("mem_info_vram_total"))
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(0);
-    let largest_bar = read(dir.join("resource"))
-        .unwrap_or_default()
+    vram(dir).max(memory_bar(dir)).unwrap_or(0)
+}
+
+fn memory_bar(dir: &Path) -> Option<u64> {
+    read(dir.join("resource"))?
         .lines()
+        .take(6)
         .filter_map(|line| {
             let mut words = line.split_whitespace().map(hex);
             let (start, end, flags) = (words.next()??, words.next()??, words.next()??);
-            (flags & 0x200 != 0 && end >= start).then(|| end - start + 1)
+            (flags & 0x200 != 0 && end > start).then(|| end - start + 1)
         })
         .max()
-        .unwrap_or(0);
-    reported.max(largest_bar)
+}
+
+pub fn pci_window(dir: &Path) -> Option<u64> {
+    let bar = memory_bar(dir)?;
+    let visible = read(dir.join("mem_info_vis_vram_total")).and_then(|text| text.parse::<u64>().ok());
+    if visible.is_some_and(|bytes| bytes > bar && Some(bytes) == vram(dir)) {
+        return None;
+    }
+    Some(bar)
 }
 
 pub fn gpus() -> Vec<Gpu> {

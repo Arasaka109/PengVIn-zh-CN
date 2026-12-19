@@ -158,21 +158,7 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
     let pcie_gt = read(dir.join("max_link_speed"))
         .and_then(|n| n.split_whitespace().next()?.parse::<f32>().ok())
         .unwrap_or_default() as u32;
-    let rebar = read(dir.join("resource"))
-        .and_then(|lines| {
-            lines
-                .lines()
-                .take(6)
-                .filter_map(|line| {
-                    let mut words = line.split_whitespace();
-                    let mut next =
-                        || u64::from_str_radix(words.next()?.trim_start_matches("0x"), 16).ok();
-                    let start = next()?;
-                    let end = next()?;
-                    (start != 0).then(|| end.saturating_sub(start) + 1)
-                })
-                .max()
-        })
+    let rebar = pengvin_core::gpu::pci_window(&dir)
         .filter(|_| vram > 512 << 20)
         .map(|n| n > 256 << 20 && n >= vram * 9 / 10);
     let info = vulkan(vendor_id, device);

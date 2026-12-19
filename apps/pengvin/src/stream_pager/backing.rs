@@ -1205,10 +1205,18 @@ impl<V: Views> ProviderBacking<V> {
         (self.backed, self.cap)
     }
 
+    pub(crate) fn cold_blocks(&self, limit: usize) -> Vec<Victim> {
+        let now = Instant::now();
+        let idle = self.blocks.iter()
+            .filter(|(_, b)| b.live == 0 && !b.stuck && b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
+            .map(|(&index, b)| Victim::Block(index, b.idle_since));
+        Victim::oldest(idle.collect(), limit)
+    }
+
     /// Up to `n` idle pools (blocks no live page uses, page pools not mapped), idle longest
     /// first, for [`Self::trim`].
     pub(crate) fn trim_candidates(&self, n: usize) -> Vec<Victim> {
-        let mut idle: Vec<Victim> = self
+        let idle: Vec<Victim> = self
             .blocks
             .iter()
             .filter(|(_, block)| block.live == 0 && !block.stuck)
@@ -1220,14 +1228,7 @@ impl<V: Views> ProviderBacking<V> {
                     .map(|(&at, page)| Victim::Page(at, page.idle_since)),
             )
             .collect();
-        let n = n.min(idle.len());
-        if n == 0 {
-            return idle;
-        }
-        idle.select_nth_unstable_by_key(n - 1, Victim::since);
-        idle.truncate(n);
-        idle.sort_unstable_by_key(Victim::since);
-        idle
+        Victim::oldest(idle, n)
     }
 
     /// Takes `victim` out of the backing if it is still idle since the same time, for
@@ -1449,6 +1450,17 @@ pub(crate) enum Victim {
 }
 
 impl Victim {
+    fn oldest(mut idle: Vec<Self>, n: usize) -> Vec<Self> {
+        let n = n.min(idle.len());
+        if n == 0 {
+            return Vec::new();
+        }
+        idle.select_nth_unstable_by_key(n - 1, Victim::since);
+        idle.truncate(n);
+        idle.sort_unstable_by_key(Victim::since);
+        idle
+    }
+
     fn since(&self) -> u64 {
         match *self {
             Victim::Block(_, since) | Victim::Page(_, since) => since,

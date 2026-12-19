@@ -532,7 +532,7 @@ fn wanted(category: Option<Category>) -> &'static [&'static str] {
     match category {
         Some(Category::Graphics) => &["screenshot", "mark"],
         Some(Category::Performance) => &["capture", "mark"],
-        Some(Category::Controls) => &["controls", "mark"],
+        Some(Category::Controls) => &["controls", "mark", "prompts"],
         Some(Category::Mission) => &["mark", "screenshot"],
         Some(Category::Crash) => &["crash", "mark"],
         Some(Category::Mods) => &["mods", "mark"],

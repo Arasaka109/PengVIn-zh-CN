@@ -104,26 +104,27 @@ impl Capture {
             })
             .count();
         let avg = |value: fn(Timing) -> u32| mean(times().map(|t| value(t) as f64 / 1000.));
-        let loads = self
+        let gap = self
             .samples
-            .iter()
-            .filter_map(|(_, s)| s.gpu_percent.filter(|p| *p <= 100));
+            .back()
+            .map_or(0, |(at, _)| at.saturating_sub(last.at_us));
+        let samples = || {
+            self.samples
+                .iter()
+                .filter(|(at, _)| (first.at_us..=last.at_us).contains(at))
+                .map(|(_, s)| s)
+        };
+        let loads = samples().filter_map(|s| s.gpu_percent.filter(|p| *p <= 100));
         let gpu_samples = loads.clone().count();
         let gpu = mean(loads.map(|v| v as f64));
-        let min_free = self
-            .samples
-            .iter()
-            .filter_map(|(_, s)| s.vram_free_mib)
-            .min();
-        let start = self.samples.front().map(|(_, s)| s);
-        let end = self.samples.back().map(|(_, s)| s);
+        let min_free = samples().filter_map(|s| s.vram_free_mib).min();
+        let start = samples().next();
+        let end = samples().next_back();
         let skips = start.zip(end).map_or(0, |(a, b)| {
             b.pager_budget_skips.saturating_sub(a.pager_budget_skips)
         });
-        let pressure = self
-            .samples
-            .iter()
-            .filter(|(_, s)| s.vram_free_mib.is_some_and(|m| m < 512))
+        let pressure = samples()
+            .filter(|s| s.vram_free_mib.is_some_and(|m| m < 512))
             .count();
         let frame_ms = 1000. / summary.mean_fps;
         let limiter = avg(|t| t.limiter_us).unwrap_or_default();
@@ -134,6 +135,7 @@ impl Capture {
             .fold((0_u64, 0_u64), |(a, b), (_, x, y)| {
                 (a.saturating_add(*x), b.saturating_add(*y))
             });
+        let mut tail = (gap >= 2 * SECOND).then(|| format!("{:.1} s", gap as f64 / SECOND as f64));
         let (title, confidence, evidence) = if missing > 0 {
             (
                 "Incomplete capture",
@@ -200,6 +202,12 @@ impl Capture {
                     "{early:.1} FPS in the first third and {late:.1} in the last. The cause is unclear."
                 ),
             )
+        } else if let Some(time) = tail.take() {
+            (
+                "Frames stopped",
+                "",
+                format!("No frames in the last {time}."),
+            )
         } else {
             ("No clear bottleneck", "", {
                 let n = self.intervals().filter(|(_, us)| *us > 50_000).count();
@@ -218,6 +226,9 @@ impl Capture {
         report.confidence = confidence.into();
         report.evidence = evidence;
         let facts = &mut report.facts;
+        if let Some(time) = tail {
+            facts.push(("No frames at the end", time));
+        }
         if missed_gpu > 0 {
             facts.push(("Unavailable GPU samples", missed_gpu.to_string()));
         }
@@ -315,19 +326,14 @@ impl Capture {
             ("GPU power", |s| s.gpu_watts, "W"),
             ("GPU temperature", |s| s.gpu_celsius, "°C"),
         ] {
-            if let Some(v) = mean(
-                self.samples
-                    .iter()
-                    .filter_map(|(_, s)| value(s))
-                    .map(|v| v as f64),
-            ) {
+            if let Some(v) = mean(samples().filter_map(value).map(|v| v as f64)) {
                 facts.push((label, format!("{v:.0} {unit}")));
             }
         }
         let settings = &mut report.settings;
         settings.push(("PengVIn", format!("{} ({})", self.version, self.build)));
         settings.push(("CPU", self.cpu.clone()));
-        if let Some(s) = end {
+        if let Some(s) = end.or_else(|| self.samples.back().map(|(_, s)| s)) {
             settings.push(("CPU affinity", s.affinity.clone()));
             settings.push(("Console", s.console.clone()));
             settings.push(("GPU", s.gpu.clone()));
@@ -358,11 +364,9 @@ impl Capture {
             settings.push(("Frame start", s.frame_start.clone()));
             settings.push(("HDR", if s.hdr { "On" } else { "Off" }.into()));
             settings.push(("VSync", if s.vsync { "On" } else { "Off" }.into()));
-            let changes = self
-                .samples
-                .iter()
-                .zip(self.samples.iter().skip(1))
-                .filter(|((_, a), (_, b))| {
+            let changes = samples()
+                .zip(samples().skip(1))
+                .filter(|(a, b)| {
                     a.output != b.output
                         || a.render != b.render
                         || a.frame_start != b.frame_start

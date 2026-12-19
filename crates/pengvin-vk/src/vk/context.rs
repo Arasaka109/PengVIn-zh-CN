@@ -3254,7 +3254,11 @@ pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -
             precision = a.addressPrecision,
             "device fault: an address the driver names"
         );
-        let rewrite = super::smem_shadow::smem_shadow_target(a.reportedAddress, a.addressPrecision, shadow_mask);
+        let rewrite = if access == gpu::Access::ReadInvalid {
+            super::smem_shadow::smem_shadow_target(a.reportedAddress, a.addressPrecision, shadow_mask)
+        } else {
+            None
+        };
         if res >= 0 && facts.addresses.len() < gpu::ADDRESSES {
             facts.addresses.push(gpu::FaultAddress {
                 access,
@@ -3266,7 +3270,7 @@ pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -
             tracing::error!(
                 address = format_args!("{:#x}", a.reportedAddress),
                 precision = a.addressPrecision,
-                "device fault: {} of {:#x}+{:#x}, {} (the driver's address rewrite; the lookups below use the reported address)",
+                "device fault: if this was a scalar load, possible {} of {:#x}+{:#x}, {}; looking up the reported address",
                 t.kind.text(),
                 t.start,
                 t.len,

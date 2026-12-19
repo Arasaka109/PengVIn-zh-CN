@@ -216,7 +216,7 @@ pub struct Recording {
     pub entries: Vec<Entry>,
 }
 
-type Shown = (u32, bool, bool);
+type Shown = (u32, bool, bool, Option<u32>);
 
 #[derive(Clone, Copy)]
 enum Raw {
@@ -397,6 +397,26 @@ struct Seen {
     prompts: Vec<Shown>,
 }
 
+fn shown() -> impl Iterator<Item = Shown> {
+    super::drawn_prompts()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.live)
+        .map(|p| {
+            let shows_key = crate::prompts::is_key_cap(p.picture);
+            let source = if shows_key {
+                crate::prompts::action::cap_action(p.picture).and_then(super::guarded_pad_source)
+            } else {
+                crate::prompts::pad_source_of_picture(p.picture as i32).map(|(code, _, _)| code)
+            };
+            (p.action, shows_key, p.usable, source)
+        })
+}
+
+pub fn prompts() -> Vec<Prompt> {
+    shown().map(prompt).collect()
+}
+
 impl Seen {
     fn read() -> Self {
         let base = IMAGE.load(Ordering::Relaxed);
@@ -415,19 +435,7 @@ impl Seen {
             }
             actions.sort_unstable();
             actions.dedup();
-            prompts.extend(
-                super::drawn_prompts()
-                    .into_iter()
-                    .flatten()
-                    .filter(|prompt| prompt.live)
-                    .map(|prompt| {
-                        (
-                            prompt.action,
-                            crate::prompts::is_key_cap(prompt.picture),
-                            prompt.usable,
-                        )
-                    }),
-            );
+            prompts.extend(shown());
             prompts.sort_unstable();
             prompts.dedup();
         }
@@ -517,10 +525,10 @@ fn button_of_action(id: u32) -> Option<Button> {
     super::guarded_pad_source(action).map(Button::of_source)
 }
 
-fn prompt((action, shows_key, usable): Shown) -> Prompt {
+fn prompt((action, shows_key, usable, source): Shown) -> Prompt {
     Prompt {
         action: action_name(action),
-        button: button_of_action(action),
+        button: button_of_action(action).or_else(|| source.map(Button::of_source)),
         shows_key,
         usable,
     }

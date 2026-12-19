@@ -39,8 +39,6 @@ mod rva {
     pub const FOV_ASPECT_DISP: usize = 0x4163244;
     pub const FOV_DEFAULT_ASPECT: usize = 0x615A1C0;
 
-    pub const RENDERER_CMOV: usize = 0x07E9426;
-
     pub const FIT_HOOK: usize = 0x12A5002;
     pub const FIT_CAVE: usize = 0x5F40A00;
     pub const DESIGN_GETTER: usize = 0x07BCD50;
@@ -187,7 +185,6 @@ type Patch = (usize, Vec<u8>, Vec<u8>);
 #[derive(Clone, Copy)]
 struct Boot {
     native_render: bool,
-    fsr_active: bool,
     px: u64,
     ui_px: u64,
     hud_addr: Option<usize>,
@@ -226,7 +223,7 @@ pub fn apply_live_size(base: usize, rx: u32, ry: u32, aspect_override: Option<f3
         tracing::warn!("ultrawide: {rx}x{ry} doesn't fit what boot allocated; it applies on the next launch");
         return false;
     }
-    patch_for_size(base, rx, ry, aspect_override, hud_scale, boot.native_render, boot.fsr_active, None, Some(boot))
+    patch_for_size(base, rx, ry, aspect_override, hud_scale, boot.native_render, None, Some(boot))
 }
 
 fn f32b(v: f64) -> [u8; 4] {
@@ -825,10 +822,9 @@ pub fn apply_boot_patches(
     aspect_override: Option<f32>,
     hud_scale: f64,
     native_render: bool,
-    fsr_active: bool,
     pool_min: Option<(u64, u64)>,
 ) -> bool {
-    patch_for_size(base, rx, ry, aspect_override, hud_scale, native_render, fsr_active, pool_min, None)
+    patch_for_size(base, rx, ry, aspect_override, hud_scale, native_render, pool_min, None)
 }
 
 /// The patches that size the title's render heaps, 64K page pool and back-buffer pools: boot only, since the
@@ -915,11 +911,11 @@ fn boot_pools(
     let mut pool_s = ((((rx as u64) * (ry as u64) + (uw as u64) * (uh as u64)) * 12 + 0x200000 + 0xffff) & !0xffff)
         .max(0x5200000) as u32;
     let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
-    if crate::settings::settings().separate_ui {
-        let Ok(bytes) = u32::try_from(resolution::tiled_pool((rx, ry), (uw, uh))) else { return false };
-        pool_x = pool_x.max(bytes);
-        pool_s = pool_s.max(bytes);
-    }
+    let settings = crate::settings::settings();
+    let ui = if settings.separate_ui || settings.series_s_ui { (uw, uh) } else { (0, 0) };
+    let Ok(bytes) = u32::try_from(resolution::tiled_pool((rx, ry), ui)) else { return false };
+    pool_x = pool_x.max(bytes);
+    pool_s = pool_s.max(bytes);
     let Some(cur_pool) = read_img(base, resolution::BACK_BUFFER_POOLS.at, 10) else { return false };
     let expected_pool = if cur_pool[0] == 0xb8 && cur_pool[5] == 0xb9 {
         let cur_x = u32::from_le_bytes(cur_pool[6..10].try_into().unwrap());
@@ -986,7 +982,6 @@ fn patch_for_size(
     aspect_override: Option<f32>,
     hud_scale: f64,
     native_render: bool,
-    fsr_active: bool,
     pool_min: Option<(u64, u64)>,
     live: Option<Boot>,
 ) -> bool {
@@ -1019,11 +1014,6 @@ fn patch_for_size(
     let mut hud_addr = live.and_then(|b| b.hud_addr);
     if live.is_none() && !boot_pools(base, rx, ry, uw, uh, pool_px, pool_min, &mut patches) {
         return false;
-    }
-
-    // 5. Series S FSR4 1080p guard (skip if our AMD Vulkan FSR4/3.1 will patch renderer 7)
-    if !fsr_active && (rx, ry) != (1920, 1080) && read_img(base, rva::RENDERER_CMOV, 3) != Some(hex("909090")) {
-        patches.push((rva::RENDERER_CMOV, hex("0f45c1"), hex("909090")));
     }
 
     if !separate {
@@ -1219,7 +1209,6 @@ fn patch_for_size(
     HUD_BASE.store(base, Ordering::Release);
     *BOOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Boot {
         native_render,
-        fsr_active,
         px: u64::from(rx) * u64::from(ry),
         ui_px: u64::from(uw) * u64::from(uh),
         hud_addr,
@@ -1227,7 +1216,7 @@ fn patch_for_size(
     });
     tracing::info!(
         separate,
-        "ultrawide: applied {} patches for {rx}x{ry} (aspect={aspect:.4}, ui={uw}x{uh}, hud_k={hud_k:?}, native_pool={}, fsr={fsr_active})",
+        "ultrawide: applied {} patches for {rx}x{ry} (aspect={aspect:.4}, ui={uw}x{uh}, hud_k={hud_k:?}, native_pool={})",
         patches.len(),
         pool_px.is_some()
     );
@@ -1266,7 +1255,6 @@ mod tests {
             let (k, uw, uh) = ui_size(w, h, 1.0);
             Boot {
                 native_render: true,
-                fsr_active: false,
                 px: u64::from(w) * u64::from(h),
                 ui_px: u64::from(uw) * u64::from(uh),
                 hud_addr: k.map(|_| 0x7000_0000),

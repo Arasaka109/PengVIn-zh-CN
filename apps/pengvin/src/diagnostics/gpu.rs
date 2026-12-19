@@ -5,7 +5,7 @@ mod nvidia;
 use std::path::Path;
 
 use pengvin_core::diagnostics::gpu::{
-    Amd, Attribution, Finding, GpuFault, Memory, Nvidia, Resources, Title,
+    Amd, Attribution, Client, Finding, GpuFault, Memory, Nvidia, Resources, Title,
 };
 
 use crate::run::bus::Bus;
@@ -151,6 +151,22 @@ fn assemble(
         shaders: title.map(|title| title.shaders.clone()).unwrap_or_default(),
         resources: title.and_then(|title| title.resources.clone()),
     };
+    let scalar_read = fault.amd.as_ref().is_some_and(|amd| {
+        amd.page_faults == 1
+            && amd.page_fault.is_some_and(|page| {
+                page.attribution == Attribution::Title
+                    && page.client == Client::ShaderData
+                    && !page.write
+                    && !page.more_faults
+            })
+    });
+    if let Some(vulkan) = &mut fault.vulkan
+        && (!scalar_read || vulkan.addresses_reported != 1)
+    {
+        for address in &mut vulkan.addresses {
+            address.rewrite = None;
+        }
+    }
     fault.finding = finding(&fault);
     fault
 }

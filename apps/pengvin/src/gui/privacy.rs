@@ -137,6 +137,7 @@ pub(super) fn evidence_kind(item: &Evidence) -> &'static str {
         "screenshot" => "Screenshot",
         "capture" => "Performance capture",
         "controls" => "Controls capture",
+        "prompts" => "Prompts after resuming",
         "mods" => "Mod versions",
         "crash" if is_dump(&item.path) => "Crash dump",
         "crash" => "Crash report",

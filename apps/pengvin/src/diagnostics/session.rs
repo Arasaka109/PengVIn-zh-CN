@@ -270,7 +270,7 @@ fn supervise(
 
 impl Recorder {
     pub fn refused(failure: &Failure) {
-        if matches!(failure, Failure::Locked(_)) {
+        if run::child::stopped() || matches!(failure, Failure::Locked(_)) {
             return;
         }
         let Ok(p) = storage::preferences() else {

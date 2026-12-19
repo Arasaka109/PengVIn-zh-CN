@@ -28,6 +28,8 @@ pub struct Profile {
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
 
+const RADV_ICD: &str = "mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json";
+
 impl Profile {
     pub fn check(&self, experiment: &crate::model::Experiment) -> Result<()> {
         let study = &experiment.settings;
@@ -39,35 +41,25 @@ impl Profile {
                 "This experiment needs the local Mesa checkout and build tools."
             );
         }
+        if !self.nvidia {
+            self.radv_manifest(study.radv.is_some())?;
+        }
         for index in 0..experiment.plan.variants.len() {
             let config = self.benchmark_config(experiment, &experiment.config(index))?;
             (self.check_graphics)(&config, &self.deps)?;
         }
         Ok(())
     }
-    fn mount_deps(
-        &self,
-        cmd: &mut Command,
-        work: &Path,
-        radv: Option<&crate::radv::Artifact>,
-    ) -> Result<()> {
-        bind(cmd, "--ro-bind-try", &self.deps, "/deps");
-        if !self.nvidia {
-            let icd = "mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json";
-            let path = self.deps.join(icd);
-            let mut manifest: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).context("RADV manifest unavailable")?)?;
-            if let Some(artifact) = radv {
-                let local = work.join("radeon.json");
-                manifest["ICD"]["library_path"] = "/libvulkan_radeon.so".into();
-                fs::write(&local, serde_json::to_vec(&manifest)?)?;
-                bind(cmd, "--ro-bind", local, Path::new("/deps").join(icd));
-                bind(cmd, "--ro-bind", &artifact.binary, "/libvulkan_radeon.so");
-                return Ok(());
-            }
-            let name = manifest["ICD"]["library_path"]
-                .as_str()
-                .context("Invalid RADV manifest")?;
+    fn radv_manifest(&self, custom: bool) -> Result<serde_json::Value> {
+        let path = self.deps.join(RADV_ICD);
+        let bytes = fs::read(&path).context("Patched RADV is not installed")?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).context("Patched RADV needs repair")?;
+        let name = manifest["ICD"]["library_path"]
+            .as_str()
+            .context("Patched RADV needs repair")?;
+        if custom {
+            manifest["ICD"]["library_path"] = "/libvulkan_radeon.so".into();
+        } else {
             let root = self.deps.canonicalize()?;
             let library = [
                 path.parent().unwrap().join(name),
@@ -77,15 +69,30 @@ impl Profile {
             .into_iter()
             .filter_map(|file| file.canonicalize().ok())
             .find(|file| file.starts_with(root.join("mesa-inst")) && file.is_file())
-            .context("RADV library unavailable")?;
+            .context("Patched RADV needs repair")?;
             manifest["ICD"]["library_path"] = Path::new("/deps")
                 .join(library.strip_prefix(root)?)
                 .to_string_lossy()
                 .into_owned()
                 .into();
+        }
+        Ok(manifest)
+    }
+    fn mount_deps(
+        &self,
+        cmd: &mut Command,
+        work: &Path,
+        radv: Option<&crate::radv::Artifact>,
+    ) -> Result<()> {
+        bind(cmd, "--ro-bind-try", &self.deps, "/deps");
+        if !self.nvidia {
+            let manifest = self.radv_manifest(radv.is_some())?;
             let local = work.join("radeon.json");
             fs::write(&local, serde_json::to_vec(&manifest)?)?;
-            bind(cmd, "--ro-bind", local, Path::new("/deps").join(icd));
+            bind(cmd, "--ro-bind", local, Path::new("/deps").join(RADV_ICD));
+            if let Some(artifact) = radv {
+                bind(cmd, "--ro-bind", &artifact.binary, "/libvulkan_radeon.so");
+            }
         }
         Ok(())
     }

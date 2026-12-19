@@ -14,10 +14,17 @@ pub use rush_hour::driver_pad;
 pub mod scene;
 pub(crate) mod tour;
 
+const CAMERA_INTERVAL_MS: u128 = 10_000;
+const CAMERA_NUDGE_MS: u128 = 200;
+
 // A scripted heading alone leaves the player idle. Brief right-stick input
 // keeps the title from taking the camera for a cinematic shot.
 fn camera_nudge_due(elapsed_ms: u128) -> bool {
-    elapsed_ms % 10_000 < 200
+    elapsed_ms % CAMERA_INTERVAL_MS < CAMERA_NUDGE_MS
+}
+
+pub fn camera_nudge() -> bool {
+    downtown::camera_nudge() || scene::camera_nudge()
 }
 
 pub use tour::{Aim, Clock, SPIN_TURN_MS, SpinStick, Spot, Wheel};

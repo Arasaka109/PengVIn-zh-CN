@@ -25,10 +25,6 @@ const LARGEST_SCALE_MAX: [u8; 8] = [0xc5, 0xfa, 0x5f, 0x86, 0x90, 0x00, 0x00, 0x
 const LARGEST_SCALE_COPY: [u8; 8] = [0xc5, 0xfa, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00];
 /// The title's own scale, and the floor its set-up puts under the largest render scale.
 const TITLE_SCALE: f32 = 2.0 / 3.0;
-const RENDERER_PICK_RVA: usize = 0x007E9421;
-const FSR_MODE_RVA: usize = 0x028EF69A;
-const FSR_NATIVE_LOAD_RVA: usize = 0x028EF6A8;
-const FSR_SCALED_LOAD_RVA: usize = 0x028EF6B2;
 const VT_UPSCALER_GET_RENDER_SIZE_SLOT_RVA: usize = 0x6300C40;
 const FN_UPSCALER_GET_RENDER_SIZE_RVA: usize = 0x007E9440;
 /// The built-in upscaler's largest render size (`vtable 0x6300bf0 + 0x58`), output times `+0x94`, truncated.
@@ -693,35 +689,6 @@ fn install_upscaler_disable_patches(base: usize) {
             }
             ScaleStep::Write(want) => write_own_scale(base, own_addr, old_s, want),
         }
-    }
-
-    // Disable forced FSR 4K renderer 7 unless `display.upscaler` asks for FidelityFX.
-    let explicit_fsr4 = crate::settings::get().display.fidelityfx().preset().is_some();
-    if !explicit_fsr4 && config::upscaler_backend() != UpscalerBackend::BuiltIn as i32 {
-        let pick_addr = base + RENDERER_PICK_RVA;
-        if sys::peek(pick_addr, 8).as_deref() == Some(&[0xb8, 0x07, 0, 0, 0, 0x90, 0x90, 0x90]) {
-            let _ = write_code_bytes(pick_addr, &[0xb8, 0x06, 0, 0, 0, 0x0f, 0x45, 0xc1]);
-            super::log("ultrawide: DisableUpscaling::Full reverted forced renderer 7 -> 6 at +0x7e9421");
-        }
-        let mode_addr = base + FSR_MODE_RVA;
-        if let Some(cur) = sys::peek(mode_addr, 14)
-            && cur[0] == 0xb8
-                && cur[5..14] == [0x41, 0x89, 0x86, 0x90, 0x00, 0x00, 0x00, 0xeb, 0x0a]
-            {
-                let _ = write_code_bytes(
-                    mode_addr,
-                    &[0x0f, 0xb6, 0xc0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0x84, 0xc0, 0x75, 0x0a],
-                );
-                let _ = write_code_bytes(
-                    base + FSR_NATIVE_LOAD_RVA,
-                    &[0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08],
-                );
-                let _ = write_code_bytes(
-                    base + FSR_SCALED_LOAD_RVA,
-                    &[0xc5, 0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03],
-                );
-                super::log("ultrawide: DisableUpscaling::Full restored stock FSR sizing branch at +0x28ef69a");
-            }
     }
 
     hook_vtable_slot(

@@ -211,7 +211,6 @@ pub(crate) fn abort(why: &str) -> ! {
     pengvin_linux::sys::abort_now()
 }
 
-/// The title's hang watchdog writes to address 0 after 30 one-second ticks without a frame heartbeat or a watched entry 300 s old, via a GPU wait callback (+0x23cf683) or by itself (+0x2215c35, +0x2215da9); `rbx` and `rbp` are the watchdog's own.
 pub(crate) fn title_watchdog(
     module: &str,
     offset: usize,
@@ -223,6 +222,10 @@ pub(crate) fn title_watchdog(
     const STORE_TO_ZERO: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
     let value = match offset {
         GPU_WAIT_STORE => 0x4d8b_d421u32,
+        0x258b000 => 0x2ef1_e94b,
+        0x29e0880 => 0x4d79_5ee1,
+        0x390e0c0 => 0xb90e_e778,
+        0x402ac70 => 0x1828_3088,
         0x2215c35 | 0x2215da9 => 0,
         _ => return None,
     };
@@ -235,6 +238,6 @@ pub(crate) fn title_watchdog(
     } else {
         format!("a watched entry 300 s old (countdown {rbp})")
     };
-    let during = if value != 0 { ", a thread in the title's GPU wait (+0x23cf6a0)" } else { "" };
+    let during = if offset == GPU_WAIT_STORE { ", a thread in the title's GPU wait (+0x23cf6a0)" } else { "" };
     Some(format!("the title's hang watchdog: {why}{during}; the cause is the thread that stopped, not this one"))
 }

@@ -86,7 +86,7 @@ pub fn boot_render_scale() -> Option<f32> {
     ultrawide::boot_render_scale()
 }
 
-pub fn apply_boot_ultrawide(image_base: usize, fsr_active: bool, pool_min: Option<(u64, u64)>) -> bool {
+pub fn apply_boot_ultrawide(image_base: usize, pool_min: Option<(u64, u64)>) -> bool {
     IMAGE_BASE.store(image_base, std::sync::atomic::Ordering::Release);
     let Some(st) = BOOT_STATE.get().copied() else {
         return false;
@@ -101,11 +101,10 @@ pub fn apply_boot_ultrawide(image_base: usize, fsr_active: bool, pool_min: Optio
         st.aspect_override,
         config::hud_scale() as f64,
         st.native_pool,
-        fsr_active,
         pool_min,
     );
     log(&format!(
-        "boot: pengvin_loader::ultrawide applied={ok} ({}x{}, hud={:.2}, native_pool={}, fsr={fsr_active})",
+        "boot: pengvin_loader::ultrawide applied={ok} ({}x{}, hud={:.2}, native_pool={})",
         st.rx,
         st.ry,
         config::hud_scale(),

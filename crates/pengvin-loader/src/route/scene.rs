@@ -259,6 +259,13 @@ enum Doing {
     Done,
 }
 
+static NUDGE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn camera_nudge() -> bool {
+    let until = NUDGE_UNTIL.load(Ordering::Relaxed);
+    until != 0 && crate::script_hook::process_ms() < u128::from(until)
+}
+
 static DWELL: OnceLock<fn(bool)> = OnceLock::new();
 
 pub fn on_dwell(listener: fn(bool)) {
@@ -409,6 +416,12 @@ impl Scene {
                     let now = (self.ms)();
                     if super::checking_view() {
                         world.cam_relative(0.0, -0.15, 1.0);
+                        const SETTLE_MS: u128 = 500;
+                        let stop = now + super::CAMERA_NUDGE_MS;
+                        let previous = NUDGE_UNTIL.load(Ordering::Relaxed);
+                        if stop + SETTLE_MS < *until_ms && stop >= u128::from(previous) + super::CAMERA_INTERVAL_MS {
+                            NUDGE_UNTIL.store(stop as u64, Ordering::Relaxed);
+                        }
                         let elapsed = self.waited_ms.saturating_sub(until_ms.saturating_sub(now));
                         super::advance((elapsed * 1000 / self.dwell_ms.max(1)) as u32);
                     }

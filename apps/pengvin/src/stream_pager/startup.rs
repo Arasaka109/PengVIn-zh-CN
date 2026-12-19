@@ -273,7 +273,9 @@ fn start_pool_maker() {
             }
             let mut grown = [0usize; 2];
             let mut stopped = [false; 2];
-            loop {
+            let mut until_sample = 0;
+            let mut low_gtt = false;
+            'pregrow: loop {
                 let mut progressed = false;
                 for (i, &(kind, target)) in PREGROW.iter().enumerate() {
                     // Four GPU blocks for each CPU block, as the footprints are shared.
@@ -285,9 +287,17 @@ fn start_pool_maker() {
                             stopped[i] = true;
                             break;
                         }
+                        if until_sample == 0 {
+                            if !pager_vram::can_pregrow_pools() {
+                                low_gtt = true;
+                                break 'pregrow;
+                            }
+                            until_sample = pager_vram::SPARE_BLOCKS;
+                        }
                         let mut owner = super::held::hold(Holder::Grow, &runtime.owner);
                         let Some(owner) = owner.as_mut() else { break };
                         if owner.pager.host_mut().pregrow(kind) {
+                            until_sample -= 1;
                             grown[i] += super::backing::GRAIN;
                             progressed = true;
                         } else {
@@ -308,6 +318,7 @@ fn start_pool_maker() {
             let ([_, ready], _) = super::backing::stock_counts();
             tracing::info!(
                 cpu_mib = grown[0] >> 20,
+                low_gtt,
                 gpu_mib = grown[1] >> 20,
                 ready_mib = (ready * super::backing::GRAIN) >> 20,
                 ms = started.elapsed().as_millis() as u64,
@@ -372,9 +383,6 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
     }
 }
 
-/// The trimmer: a thread of ours that gives unused backing back once the footprint is past its
-/// cap, down to nine tenths of it, idle longest first: each pool is taken out under the owner's
-/// lock and hidden and freed with no lock held (a show over it meanwhile waits for the hide).
 fn start_trimmer() {
     let spawned = std::thread::Builder::new()
         .name("pengvin-pager-trim".into())
@@ -394,20 +402,23 @@ fn start_trimmer() {
             };
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                if !over(10) {
+                let over_cap = over(10);
+                let limit = if over_cap { 0 } else { pager_vram::cold_pool_limit() };
+                if !over_cap && limit == 0 {
                     continue;
                 }
-                while over(9) {
+                loop {
                     let candidates = {
                         let owner = super::held::hold(Holder::Trim, &runtime.owner);
                         let Some(owner) = owner.as_ref() else { break };
-                        owner.pager.host().trim_candidates(64)
+                        let backing = owner.pager.host();
+                        if over_cap { backing.trim_candidates(64) } else { backing.cold_blocks(limit) }
                     };
                     if candidates.is_empty() {
                         break;
                     }
                     for victim in candidates {
-                        if !over(9) {
+                        if over_cap && !over(9) {
                             break;
                         }
                         // Taken out under the owner's lock, hidden and freed outside it: a title
@@ -430,6 +441,9 @@ fn start_trimmer() {
                                 owner.pager.host_mut().reattach(*detached);
                             }
                         }
+                    }
+                    if !over_cap || !over(9) {
+                        break;
                     }
                 }
             }

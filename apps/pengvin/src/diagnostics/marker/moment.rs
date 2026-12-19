@@ -11,6 +11,7 @@ pub(super) struct Moment<'a> {
     version: &'static str,
     build: &'static str,
     graphics: Option<Graphics>,
+    skip_bink: Option<pengvin_hle::settings::SkipBink>,
     controls: Controls,
     audio: Audio,
     mods: usize,
@@ -81,6 +82,7 @@ pub(super) fn read<'a>(mark: &'a Mark, mods: &[Mod]) -> Moment<'a> {
         version: env!("CARGO_PKG_VERSION"),
         build: crate::revision::SHORT,
         graphics: graphics(),
+        skip_bink: pengvin_hle::settings::try_settings().map(|s| s.skip_bink),
         controls: Controls {
             recording: controls::recording(),
             now: controls::snapshot(),

@@ -2005,7 +2005,7 @@ fn script_slot_zero(
     mirror_scripted: bool,
     scripted: impl FnOnce() -> Vec<(u8, bool)>,
     touring: Option<pengvin_loader::TourPad>,
-    downtown_nudge: bool,
+    camera_nudge: bool,
 ) -> ([Option<PadState>; PADS], [u32; PADS]) {
     if drop_pads {
         pads = pads.map(|pad| pad.map(|_| PadState::default()));
@@ -2023,7 +2023,7 @@ fn script_slot_zero(
             if t.left_shoulder {
                 pad.buttons |= LEFT_SHOULDER;
             }
-        } else if downtown_nudge && pad.right_x.abs() < 0.1 {
+        } else if camera_nudge && pad.right_x.abs() < 0.1 {
             pad.right_x = 0.5;
         }
     }
@@ -2894,7 +2894,7 @@ mod x11_host {
                 .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
             let touring = pengvin_loader::tour_pad();
             let driver = pengvin_loader::route::driver_pad();
-            let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
+            let camera_nudge = pengvin_loader::route::camera_nudge();
             let wake_player = pengvin_loader::route::downtown::movement_nudge();
             self.results_pad = if focused {
                 connected
@@ -2911,7 +2911,7 @@ mod x11_host {
                 scripts(self.benchmark_accept)
                     || touring.is_some()
                     || driver.is_some()
-                    || downtown_nudge
+                    || camera_nudge
                     || wake_player,
             );
             let results = pengvin_gpu::hud::benchmark_results_visible();
@@ -2959,7 +2959,7 @@ mod x11_host {
                 mirror_scripted,
                 || scripted(self.benchmark_accept),
                 touring,
-                downtown_nudge,
+                camera_nudge,
             );
             if let Some(input) = driver.filter(|_| !results && !dismissing_pause) {
                 pads[0] = Some(input);

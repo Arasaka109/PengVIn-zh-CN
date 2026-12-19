@@ -209,6 +209,9 @@ pub fn classify(evidence: &Evidence) -> Kind {
         {
             Kind::Requested
         }
+        Source::None if evidence.stage == Stage::Shutdown && evidence.code.is_some() => {
+            Kind::ShutdownFailure
+        }
         Source::None => Kind::Interrupted,
     }
 }
