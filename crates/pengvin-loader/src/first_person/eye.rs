@@ -24,24 +24,41 @@
 //! shirt's collar (seen in play, the bindings' layers and values read from the title's memory while
 //! dancing and not).
 //!
+//! Seated in a vehicle, its context's rule has the flag too, and there the 0 is the eye the title
+//! means: the point it follows is already where a driver's eyes are. Each vehicle has a
+//! definition of its own; a definition is named by the hash at its `+0x8` (the same the rule's
+//! entry carries at `+0x38`): the dance's `0xc308c4bc`, a pickup's `0xb9e38cba`, the '85
+//! Emperor's `0x0bfb26bf`, the on-foot one's `0x0558170a` (read from the definitions of the rules
+//! that pushed in each, in play). Left out in a car, the on-foot offset stayed on top: the eye sat
+//! 0.05 m higher looking ahead, and more looking down, with the roof across the top of the view
+//! and the wheel out of it.
+//!
 //! So that call (+0x1545e04) goes to [`push`]: the push as the title makes it, unless the binding
 //! is the base of the first-person camera's y or z, the descriptor's value is 0 and the descriptor
-//! is a rule's whose definition has that flag. The layer below stays on top, and the eye keeps its
-//! offset on foot, pitch and all. A rule without the flag is pushed even at 0, as the on-foot one
-//! is at its first push: it gets its values at its next update, where one left out would be gone
-//! until the view next came back to first person. The title's other entries, for these bindings
-//! and every other, are pushed as before; a layer is dropped by its binding once its entries are
-//! gone (+0x4f58e40), so one never pushed leaves nothing behind.
+//! is a rule's whose definition is the dance's, with that flag. The layer below stays on top, and
+//! the eye keeps its offset on foot, pitch and all. A rule without the flag is pushed even at 0, as
+//! the on-foot one is at its first push: it gets its values at its next update, where one left out
+//! would be gone until the view next came back to first person. The title's other entries, a
+//! vehicle's among them, for these bindings and every other, are pushed as before; a layer is
+//! dropped by its binding once its entries are gone (+0x4f58e40), so one never pushed leaves
+//! nothing behind.
+//!
+//! The rule left out is kept for [`super::body`], whose body plays what it plays in third person
+//! while that rule is the camera's: a push onto the two bases from any other rule ends it, and so
+//! does the rule's state (`+0x30`), 0 while the rule updates (+0x427df60) and 1, then 2, once its
+//! context ends (+0x427de80), the dance stopped. The rule kept is only an address: each time it is
+//! asked, it must still be a rule of the dance's definition, with the flag, as well as in state 0,
+//! for a rule of another context made at the same address once the dance's is gone is no dance.
 //!
 //! Before anything is written: the entry's function to its end, the push it calls, and where the
 //! camera's constructor, its object's and their nodes' put the vtable, the object, the nodes and
 //! the bindings, the offset's reads of the two bases, and where the on-foot rule's push finds its
-//! descriptors, and the rule's update from where it reads its definition to where it sets the
-//! values.
+//! descriptors, the rule's update from where it reads its definition to where it sets the
+//! values, and where the rule's state is read and set.
 
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use super::{DetourError, Patched, failed, fnv};
 
@@ -59,44 +76,107 @@ const BASES: [usize; 2] = [0xf20, 0xb68];
 const DESCRIPTOR: usize = 0x664_1410;
 const VALUE: usize = 0x18;
 /// The rules' class (vtable), where a rule keeps its descriptors of a value and its definition,
-/// and the definition's flag (a byte) with which the rule's update gives every value 0.
+/// the definition's flag (a byte) with which the rule's update gives every value 0, and its name.
 const RULE_CLASS: usize = 0x65b_b790;
 const RULE_VALUES: [usize; 3] = [0x90, 0xb0, 0xd0];
 const RULE_DEFINITION: usize = 0x48;
 const NO_OFFSET: usize = 0xb8;
+const NAME: usize = 0x8;
+/// The name of the definition of dancing at a radio.
+const DANCE: u32 = 0xc308_c4bc;
+/// A rule's state (a `u32`): 0 while its context is the camera's, then leaving and left.
+const RULE_STATE: usize = 0x30;
 
 /// The image's base, set before the call is patched.
 static BASE: OnceLock<usize> = OnceLock::new();
 /// How many pushes left out are logged.
 const LOGGED: u64 = 4;
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+/// The rule whose push was left out, while no other rule pushed onto the eye bases since (0: none).
+static NO_OFFSET_RULE: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether the push of `descriptor`'s value onto `binding` is left out: the binding is one of the
-/// first-person camera's eye bases, the value 0, and the descriptor a rule's whose definition
-/// gives it no offset.
+/// What a push is to the eye.
+#[derive(Debug, PartialEq)]
+enum EyePush {
+    /// Onto another binding than the first-person camera's eye bases.
+    Other,
+    /// Onto them, from any rule but the dance's at 0: a vehicle's 0 among them.
+    Offset,
+    /// Onto them, left out: a 0 of the dance's rule at this address, which gives no offset.
+    NoOffset(usize),
+}
+
+/// What a push of `descriptor` onto `binding` is to the eye.
 /// `read` reads a qword of the title's memory (none: unreadable); `base` is the image's.
-fn left_out(binding: usize, descriptor: usize, base: usize, read: impl Fn(usize) -> Option<u64>) -> bool {
+fn eye_push(
+    binding: usize,
+    descriptor: usize,
+    base: usize,
+    read: impl Fn(usize) -> Option<u64>,
+) -> EyePush {
     let camera = (base + CAMERA) as u64;
     let eye = BASES
         .iter()
         .any(|&at| binding.checked_sub(at).and_then(&read) == Some(camera));
-    let no_offset = RULE_VALUES.iter().any(|&at| {
-        descriptor.checked_sub(at).is_some_and(|rule| {
-            read(rule) == Some((base + RULE_CLASS) as u64)
-                && rule
-                    .checked_add(RULE_DEFINITION)
-                    .and_then(&read)
-                    .and_then(|definition| (definition as usize).checked_add(NO_OFFSET))
-                    .and_then(&read)
-                    .is_some_and(|flags| flags as u8 != 0)
-        })
-    });
-    eye && no_offset
-        && read(descriptor) == Some((base + DESCRIPTOR) as u64)
+    if !eye {
+        return EyePush::Other;
+    }
+    let rule = RULE_VALUES
+        .iter()
+        .find_map(|&at| descriptor.checked_sub(at).filter(|&rule| dance(rule, base, &read)));
+    let zero = read(descriptor) == Some((base + DESCRIPTOR) as u64)
         && descriptor
             .checked_add(VALUE)
             .and_then(&read)
-            .is_some_and(|value| f32::from_bits(value as u32) == 0.0)
+            .is_some_and(|value| f32::from_bits(value as u32) == 0.0);
+    match rule {
+        Some(rule) if zero => EyePush::NoOffset(rule),
+        _ => EyePush::Offset,
+    }
+}
+
+/// Whether `rule` is a rule of the dance's definition, with the flag that gives every value 0.
+fn dance(rule: usize, base: usize, read: impl Fn(usize) -> Option<u64>) -> bool {
+    read(rule) == Some((base + RULE_CLASS) as u64)
+        && rule
+            .checked_add(RULE_DEFINITION)
+            .and_then(&read)
+            .is_some_and(|definition| {
+                let field = |at: usize| (definition as usize).checked_add(at).and_then(&read);
+                field(NAME).is_some_and(|name| name as u32 == DANCE)
+                    && field(NO_OFFSET).is_some_and(|flags| flags as u8 != 0)
+            })
+}
+
+/// Whether `rule` is still the dance's rule and its context the camera's.
+fn live(rule: usize, base: usize, read: impl Fn(usize) -> Option<u64>) -> bool {
+    dance(rule, base, &read)
+        && rule
+            .checked_add(RULE_STATE)
+            .and_then(read)
+            .is_some_and(|state| state as u32 == 0)
+}
+
+/// Whether the first-person camera's context gives the eye no offset: the rule left out last is
+/// still the camera's.
+pub(super) fn no_offset_context() -> bool {
+    let rule = NO_OFFSET_RULE.load(Relaxed);
+    if rule == 0 {
+        return false;
+    }
+    let Some(&base) = BASE.get() else {
+        return false;
+    };
+    if live(rule, base, read) {
+        return true;
+    }
+    if NO_OFFSET_RULE
+        .compare_exchange(rule, 0, Relaxed, Relaxed)
+        .is_ok()
+    {
+        tracing::info!("first person: the context without an eye offset ended");
+    }
+    false
 }
 
 fn read(at: usize) -> Option<u64> {
@@ -110,11 +190,22 @@ unsafe extern "win64" fn push(binding: usize, descriptor: usize, entry: usize) {
         return;
     };
     super::look_lift::note(binding, descriptor, entry, base, read);
-    if left_out(binding, descriptor, base, read) {
-        if LEFT_OUT.fetch_add(1, Relaxed) < LOGGED {
-            tracing::info!(binding = %format_args!("{binding:#x}"), "first person: an eye offset of 0 left out");
+    match eye_push(binding, descriptor, base, read) {
+        EyePush::NoOffset(rule) => {
+            if LEFT_OUT.fetch_add(1, Relaxed) < LOGGED {
+                tracing::info!(binding = %format_args!("{binding:#x}"), "first person: an eye offset of 0 left out");
+            }
+            if NO_OFFSET_RULE.swap(rule, Relaxed) == 0 {
+                tracing::info!("first person: a context without an eye offset began");
+            }
+            return;
         }
-        return;
+        EyePush::Offset => {
+            if NO_OFFSET_RULE.swap(0, Relaxed) != 0 {
+                tracing::info!("first person: a context with an eye offset followed");
+            }
+        }
+        EyePush::Other => {}
     }
     // SAFETY: the title's push, with the arguments of the title's call.
     unsafe { std::mem::transmute::<usize, Push>(base + PUSH)(binding, descriptor, entry) };
@@ -134,6 +225,8 @@ pub(super) unsafe fn apply(base: usize, size: usize) -> Result<Patched, DetourEr
         (0x4a_8c10, 0x5c, 0x94a5_c54e_d8ab_5337),  // the offset from the bases
         (0x427_f1f0, 0x101, 0xc1ce_5b40_ba7a_e653), // a rule's push of its descriptors
         (0x427_e18b, 0x3a4, 0x2e57_f94d_9215_a91f), // its update: the definition's flag, the values
+        (0x427_df60, 0xb8, 0xa628_910c_affd_13c0), // the update by the rule's state
+        (0x427_de80, 0xc, 0x3a85_892c_49fd_8ac1),  // its context's end: the state left
     ];
     for (at, len, hash) in regions {
         if at + len > size {
@@ -164,18 +257,20 @@ mod tests {
 
     /// The title's memory: a camera of vtable `camera` with a binding `eye` bytes in at `BINDING`,
     /// and a descriptor of vtable `descriptor` and `value` at `RULE`, held `offset` bytes into a
-    /// rule of vtable `owner` whose definition's flags, from the one at `NO_OFFSET`, are `flags`.
+    /// rule of vtable `owner` whose definition is named `name` (the qword at `NAME`, the name in
+    /// its low half) and whose flags, from the one at `NO_OFFSET`, are `flags`.
     fn memory(
         eye: usize,
         camera: usize,
         descriptor: usize,
         value: f32,
-        owner: Option<(usize, usize, u64)>,
+        owner: Option<(usize, usize, u64, u64)>,
     ) -> impl Fn(usize) -> Option<u64> {
         move |at| match (at, owner) {
-            (_, Some((vtable, offset, _))) if at == RULE - offset => Some(vtable as u64),
-            (_, Some((_, offset, _))) if at == RULE - offset + RULE_DEFINITION => Some(DEFINITION as u64),
-            (_, Some((_, _, flags))) if at == DEFINITION + NO_OFFSET => Some(flags),
+            (_, Some((vtable, offset, _, _))) if at == RULE - offset => Some(vtable as u64),
+            (_, Some((_, offset, _, _))) if at == RULE - offset + RULE_DEFINITION => Some(DEFINITION as u64),
+            (_, Some((_, _, name, _))) if at == DEFINITION + NAME => Some(name),
+            (_, Some((_, _, _, flags))) if at == DEFINITION + NO_OFFSET => Some(flags),
             _ if at == BINDING - eye => Some(camera as u64),
             _ if at == RULE => Some(descriptor as u64),
             _ if at == RULE + VALUE => Some(u64::from(value.to_bits())),
@@ -184,34 +279,75 @@ mod tests {
     }
 
     #[test]
-    fn only_a_zero_of_a_rule_without_offset_on_the_eye_bases_is_left_out() {
+    fn only_a_zero_of_the_dance_rule_on_the_eye_bases_is_left_out_and_other_bindings_are_not_the_eyes() {
         let camera = IMAGE + CAMERA;
         let float = IMAGE + DESCRIPTOR;
         let rule = IMAGE + RULE_CLASS;
-        // The bytes after the flag are other flags of the definition's, set or not.
-        let none = Some((rule, 0xd0, 0x0101_0001));
+        // Definitions as read in play: the name in the low half of its qword, the bytes after the
+        // flag other flags of the definition's, set or not.
+        let dance = 0x2_c308_c4bc;
+        let pickup = 0x2_b9e3_8cba;
+        let emperor = 0x2_0bfb_26bf;
+        let on_foot = 0x2_0558_170a;
+        let dancing = Some((rule, 0xd0, dance, 0x0101_0001));
         let cases = [
-            ("zero on the eye's z", 0xb68, camera, float, 0.0, none, true),
-            ("zero on the eye's y", 0xf20, camera, float, 0.0, Some((rule, 0x90, 1)), true),
-            ("negative zero", 0xb68, camera, float, -0.0, none, true),
-            ("a value not 0", 0xb68, camera, float, 0.05, none, false),
-            ("another camera's binding", 0xb68, IMAGE + 0x65b_5f18, float, 0.0, none, false),
-            ("another kind of descriptor", 0xb68, camera, IMAGE + 0x664_1418, 0.0, none, false),
-            ("another binding of the camera", 0xb60, camera, float, 0.0, none, false),
-            ("the on-foot rule's z, not yet updated", 0xb68, camera, float, 0.0, Some((rule, 0xd0, 0x0101_0100)), false),
-            ("the on-foot rule's y, not yet updated", 0xf20, camera, float, 0.0, Some((rule, 0x90, 0)), false),
-            ("an object of another class", 0xb68, camera, float, 0.0, Some((rule + 8, 0xd0, 1)), false),
-            ("a descriptor of no rule", 0xb68, camera, float, 0.0, None, false),
+            ("zero on the eye's z", 0xb68, camera, float, 0.0, dancing, EyePush::NoOffset(RULE - 0xd0)),
+            ("zero on the eye's y", 0xf20, camera, float, 0.0, Some((rule, 0x90, dance, 0x101)), EyePush::NoOffset(RULE - 0x90)),
+            ("negative zero", 0xb68, camera, float, -0.0, dancing, EyePush::NoOffset(RULE - 0xd0)),
+            ("a value not 0", 0xb68, camera, float, 0.05, dancing, EyePush::Offset),
+            ("another camera's binding", 0xb68, IMAGE + 0x65b_5f18, float, 0.0, dancing, EyePush::Other),
+            ("another kind of descriptor", 0xb68, camera, IMAGE + 0x664_1418, 0.0, dancing, EyePush::Offset),
+            ("another binding of the camera", 0xb60, camera, float, 0.0, dancing, EyePush::Other),
+            ("seated in a pickup, z", 0xb68, camera, float, 0.0, Some((rule, 0xd0, pickup, 0x101)), EyePush::Offset),
+            ("seated in a pickup, y", 0xf20, camera, float, 0.0, Some((rule, 0x90, pickup, 0x101)), EyePush::Offset),
+            ("seated in an Emperor", 0xb68, camera, float, 0.0, Some((rule, 0xd0, emperor, 1)), EyePush::Offset),
+            ("the dance's name without the flag", 0xb68, camera, float, 0.0, Some((rule, 0xd0, dance, 0x0101_0100)), EyePush::Offset),
+            ("the on-foot rule's z, not yet updated", 0xb68, camera, float, 0.0, Some((rule, 0xd0, on_foot, 0x1_0100)), EyePush::Offset),
+            ("the on-foot rule's y, not yet updated", 0xf20, camera, float, 0.0, Some((rule, 0x90, on_foot, 0x1_0100)), EyePush::Offset),
+            ("an object of another class", 0xb68, camera, float, 0.0, Some((rule + 8, 0xd0, dance, 1)), EyePush::Offset),
+            ("a descriptor of no rule", 0xb68, camera, float, 0.0, None, EyePush::Offset),
         ];
         for (name, eye, camera, descriptor, value, owner, want) in cases {
             let memory = memory(eye, camera, descriptor, value, owner);
-            assert_eq!(left_out(BINDING, RULE, IMAGE, memory), want, "case {name}");
+            assert_eq!(eye_push(BINDING, RULE, IMAGE, memory), want, "case {name}");
         }
     }
 
     #[test]
     fn unreadable_memory_leaves_the_push_alone() {
-        assert!(!left_out(BINDING, RULE, IMAGE, |_| None));
-        assert!(!left_out(0x100, RULE, IMAGE, |_| Some((IMAGE + CAMERA) as u64)));
+        assert_eq!(eye_push(BINDING, RULE, IMAGE, |_| None), EyePush::Other);
+        assert_eq!(eye_push(0x100, RULE, IMAGE, |_| Some((IMAGE + CAMERA) as u64)), EyePush::Other);
+    }
+
+    #[test]
+    fn a_rule_kept_is_the_cameras_dance_only_while_it_is_the_dances_and_its_state_is_0() {
+        let class = (IMAGE + RULE_CLASS) as u64;
+        let dance = 0x2_c308_c4bc;
+        let pickup = 0x2_b9e3_8cba;
+        let on_foot = 0x2_0558_170a;
+        // The state's neighbour at +0x34 is the rule's, whatever it holds. The address reused: the
+        // dance's rule gone and a rule of the same class made there, for another definition.
+        let cases = [
+            ("dancing", class, dance, 0x101, Some(0xffff_ffff_0000_0000), true),
+            ("leaving", class, dance, 0x101, Some(1), false),
+            ("left", class, dance, 0x101, Some(2), false),
+            ("freed for an object of another class", class + 8, dance, 0x101, Some(0), false),
+            ("its state unreadable", class, dance, 0x101, None, false),
+            ("reused for a pickup's rule", class, pickup, 0x101, Some(0), false),
+            ("reused for the on-foot rule", class, on_foot, 0x1_0100, Some(0), false),
+            ("reused for a definition named as the dance's without the flag", class, dance, 0x100, Some(0), false),
+        ];
+        for (name, vtable, definition, flags, state, want) in cases {
+            let memory = move |at| match at {
+                _ if at == RULE => Some(vtable),
+                _ if at == RULE + RULE_DEFINITION => Some(DEFINITION as u64),
+                _ if at == DEFINITION + NAME => Some(definition),
+                _ if at == DEFINITION + NO_OFFSET => Some(flags),
+                _ if at == RULE + RULE_STATE => state,
+                _ => None,
+            };
+            assert_eq!(live(RULE, IMAGE, memory), want, "case {name}");
+        }
+        assert!(!live(RULE, IMAGE, |_| None), "unreadable");
     }
 }

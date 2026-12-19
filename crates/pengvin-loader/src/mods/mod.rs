@@ -1147,10 +1147,10 @@ unsafe extern "C" fn memory_ext_current_script_thread_ffi(ctx: usize) -> usize {
 
 unsafe extern "C" fn memory_ext_register_script_observer_ffi(
     ctx: usize,
-    cb: ScriptObserverFn,
+    cb: Option<ScriptObserverFn>,
     user: usize,
 ) -> u64 {
-    let Some(c) = (unsafe { mod_ctx(ctx) }) else {
+    let (Some(c), Some(cb)) = (unsafe { mod_ctx(ctx) }, cb) else {
         return 0;
     };
     if c.closed.load(Ordering::Acquire) {

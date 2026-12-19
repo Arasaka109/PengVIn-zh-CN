@@ -284,6 +284,10 @@ fn framegen_asked() -> bool {
     crate::settings::settings().frame_generation
 }
 
+fn needs_fp8(switching: bool, xess_requested: bool, framegen: bool) -> bool {
+    switching || !xess_requested || framegen
+}
+
 /// Call before the import registry is first built (once) so the title's own console DLL is not mapped.
 pub fn ask(dir: &Path) -> Result<String, String> {
     let dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
@@ -292,8 +296,8 @@ pub fn ask(dir: &Path) -> Result<String, String> {
     }
     let framegen = dir.join(FRAMEGEN_DLL).is_file();
     DIR.set(dir.clone()).ok().ok_or_else(|| String::from("FidelityFX is already asked for"))?;
-    // FSR 4's FP8 network runs on FP8 cooperative matrices: the device is made with them only for it.
-    if switching() || !xess::requested() {
+    // AMD frame generation can need FP8 cooperative matrices even when XeSS handles upscaling.
+    if needs_fp8(switching(), xess::requested(), framegen) {
         pengvin_gpu::external::want_fp8();
     }
     // Frame generation's queues are kept when the device is made, which natively is before `attach` serves it.
@@ -1197,6 +1201,18 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fp8_is_requested_when_framegen_dll_is_present_with_xess() {
+        for (case, switching, xess, framegen, expected) in [
+            ("XeSS alone", false, true, false, false),
+            ("XeSS with AMD frame generation", false, true, true, true),
+            ("live upscaler switching", true, true, false, true),
+            ("FSR upscaling", false, false, false, true),
+        ] {
+            assert_eq!(needs_fp8(switching, xess, framegen), expected, "{case}");
+        }
+    }
 
     fn description() -> CreateUpscale {
         CreateUpscale {

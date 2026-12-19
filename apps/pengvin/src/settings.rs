@@ -517,7 +517,10 @@ impl Display {
 
     pub fn conflicts(&self) -> Vec<&'static str> {
         let mut found = Vec::new();
-        if !matches!(self.frame_generation, FrameGeneration::Off | FrameGeneration::Fsr) && self.fidelityfx().preset().is_none() {
+        if self.frame_generation != FrameGeneration::Off
+            && self.frame_generation != FrameGeneration::Fsr
+            && self.fidelityfx().preset().is_none()
+        {
             found.push("Choose FSR, DLSS or XeSS to supply depth and motion vectors.");
         }
         found
@@ -591,6 +594,35 @@ pengvin_core::section! {
     }
 }
 
+pengvin_core::choices!(ControllerIcons {
+    ControllerIcons::Auto => "Auto",
+    ControllerIcons::Xbox => "Xbox",
+    ControllerIcons::PlayStation => "PlayStation",
+    ControllerIcons::Nintendo => "Nintendo Switch",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControllerIcons {
+    Auto,
+    Xbox,
+    #[serde(rename = "playstation")]
+    PlayStation,
+    Nintendo,
+}
+
+impl ControllerIcons {
+    pub fn icons(self) -> pengvin_linux::input::icons::Icons {
+        use pengvin_linux::input::icons::Icons;
+        match self {
+            Self::Auto => Icons::Auto,
+            Self::Xbox => Icons::Xbox,
+            Self::PlayStation => Icons::PlayStation,
+            Self::Nintendo => Icons::Nintendo,
+        }
+    }
+}
+
 pengvin_core::section! {
     pub struct Input / InputLayer {
         #[title = "Keyboard and mouse"]
@@ -632,6 +664,9 @@ pengvin_core::section! {
         #[title = "Light bar brightness"]
         #[help = "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs."]
         pub light_bar_brightness: pengvin_loader::pad_effects::LightBarBrightness = pengvin_loader::pad_effects::LightBarBrightness::default(),
+        #[title = "Button icons"]
+        #[help = "Auto shows the buttons of the controller in use."]
+        pub controller_icons: ControllerIcons = ControllerIcons::Auto,
         #[title = "Background controller input"]
         #[help = "Keep the controller active when you switch to another window."]
         pub background_gamepad: bool = false,
@@ -1300,9 +1335,16 @@ impl Resolved {
 
 pub(crate) mod measurement;
 
+struct SetPair {
+    key: String,
+    value: toml::Value,
+    retired: bool,
+}
+
 pub struct Flag {
     pub name: String,
     pub layer: SettingsLayer,
+    set_pair: Option<SetPair>,
 }
 
 pub fn parsed(key: &str, raw: &str) -> Result<toml::Value, String> {
@@ -1425,8 +1467,7 @@ fn edited(text: &str, profile: Option<&str>, changes: &[(&str, Option<&toml::Val
             && value.and_then(toml::Value::as_bool) == Some(true);
         set_in(&mut document, profile, key, if redundant { None } else { *value })?;
     }
-    let needs_inputs = |value: Option<&toml::Value>| value.and_then(|value| value.clone().try_into::<FrameGeneration>().ok()) != Some(FrameGeneration::Fsr);
-    if changes.iter().any(|(key, value)| *key == "display.upscaler" || (*key == "display.frame_generation" && needs_inputs(*value))) {
+    if changes.iter().any(|(key, _)| *key == "display.upscaler" || *key == "display.frame_generation") {
         let layers = layer_of(&document.to_string())?;
         let mut display = Display::default();
         let mut origins = Origins::default();
@@ -1768,7 +1809,15 @@ impl Flag {
     pub fn without_mods() -> Self {
         let mut layer = SettingsLayer::default();
         layer.title.mods = Some(None);
-        Self { name: "Play without mods".to_owned(), layer }
+        Self::new("Play without mods", layer)
+    }
+
+    pub fn new(name: impl Into<String>, layer: SettingsLayer) -> Self {
+        Self {
+            name: name.into(),
+            layer,
+            set_pair: None,
+        }
     }
 
     pub fn set(pair: &str) -> Result<Self, Failure> {
@@ -1778,11 +1827,11 @@ impl Flag {
         let mut layer = SettingsLayer::default();
         let failed = |why: String| Failure::Config(format!("--set {pair}: {why}"));
         let key = key.trim();
+        let value = pengvin_core::config::value::<toml::Value>(raw.trim()).map_err(failed)?;
         let mut part = toml::Table::new();
-        retired::Part::set(&mut part, key, pengvin_core::config::value::<toml::Value>(raw.trim()).map_err(failed)?);
+        retired::Part::set(&mut part, key, value.clone());
         let folded = retired::fold(&mut part, None);
         if folded.any {
-            folded.warn();
             for (key, value) in &folded.set {
                 Settings::set(&mut layer, key, &value.to_string()).map_err(failed)?;
             }
@@ -1792,8 +1841,25 @@ impl Flag {
         Ok(Self {
             name: "--set".to_owned(),
             layer,
+            set_pair: Some(SetPair {
+                key: key.to_owned(),
+                value,
+                retired: folded.any,
+            }),
         })
     }
+}
+
+fn settings_table(settings: &Settings) -> toml::Table {
+    let mut entries = Vec::new();
+    settings.entries("", &Origins::default(), &mut entries);
+    let mut table = toml::Table::new();
+    for entry in entries {
+        if let Some(value) = entry.value {
+            retired::Part::set(&mut table, &entry.key, value);
+        }
+    }
+    table
 }
 
 /// How many keys a layer sets itself, including values equal to the ones it would inherit.
@@ -1854,8 +1920,72 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
     if let Some((name, layer)) = chosen {
         settings.apply(layer, "", &Source::Profile(name.to_owned()), &mut origins);
     }
-    for flag in flags {
-        settings.apply(&flag.layer, "", &Source::Flag(flag.name.clone()), &mut origins);
+    let mut i = 0;
+    while i < flags.len() {
+        if flags[i].set_pair.is_none() {
+            settings.apply(&flags[i].layer, "", &Source::Flag(flags[i].name.clone()), &mut origins);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < flags.len() && flags[i].set_pair.is_some() {
+            i += 1;
+        }
+        let run = &flags[start..i];
+        // Deduplicate exact keys within a contiguous --set batch, keeping only the last
+        // occurrence so earlier mixed-format flags (e.g. `=fsr` followed by `=false`) cannot
+        // be replayed over the later override.
+        let mut last_idx = std::collections::HashMap::new();
+        for (idx, flag) in run.iter().enumerate() {
+            if let Some(pair) = &flag.set_pair {
+                last_idx.insert(pair.key.as_str(), idx);
+            }
+        }
+        let dedup: Vec<&Flag> = run
+            .iter()
+            .enumerate()
+            .filter(|(idx, flag)| {
+                flag.set_pair
+                    .as_ref()
+                    .is_none_or(|pair| last_idx.get(pair.key.as_str()) == Some(idx))
+            })
+            .map(|(_, flag)| flag)
+            .collect();
+        if !dedup.iter().any(|flag| flag.set_pair.as_ref().is_some_and(|pair| pair.retired)) {
+            for flag in dedup {
+                settings.apply(&flag.layer, "", &Source::Flag(flag.name.clone()), &mut origins);
+            }
+            continue;
+        }
+        let top = settings_table(&settings);
+        let mut part = toml::Table::new();
+        for flag in &dedup {
+            if let Some(pair) = &flag.set_pair {
+                retired::Part::set(&mut part, &pair.key, pair.value.clone());
+            }
+        }
+        let folded = retired::fold_cli(&mut part, &top);
+        folded.warn();
+        let last_retired_idx = dedup
+            .iter()
+            .rposition(|flag| flag.set_pair.as_ref().is_some_and(|pair| pair.retired))
+            .unwrap_or(0);
+        for flag in &dedup[..last_retired_idx] {
+            if flag.set_pair.as_ref().is_some_and(|pair| !pair.retired) {
+                settings.apply(&flag.layer, "", &Source::Flag(flag.name.clone()), &mut origins);
+            }
+        }
+        let mut folded_layer = SettingsLayer::default();
+        for (key, value) in &folded.set {
+            let failed = |why: String| Failure::Config(format!("--set {key}={value}: {why}"));
+            Settings::set(&mut folded_layer, key, &value.to_string()).map_err(failed)?;
+        }
+        settings.apply(&folded_layer, "", &Source::Flag("--set".to_owned()), &mut origins);
+        for flag in &dedup[last_retired_idx + 1..] {
+            if flag.set_pair.as_ref().is_some_and(|pair| !pair.retired) {
+                settings.apply(&flag.layer, "", &Source::Flag(flag.name.clone()), &mut origins);
+            }
+        }
     }
     if matches!(origins.of("graphics.preset"), Source::Default) {
         settings.graphics.preset = console_preset(settings.title.console);
@@ -1982,7 +2112,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         Some(Err(fly)) => (None, Some(fly)),
         None => (None, None),
     };
-    let amd_fg = s.display.frame_generation == FrameGeneration::Fsr
+    let amd_fg = (s.display.frame_generation == FrameGeneration::Fsr && s.display.fidelityfx().preset().is_some())
         || (s.live_upscaling() && s.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file());
     let ngx_fg = s.prepare_dlssg() || s.prepare_apex();
     let loader = pengvin_loader::settings::Settings {
@@ -2068,6 +2198,14 @@ impl Settings {
 }
 
 fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Settings {
+    use pengvin_gpu::settings::FsrPresenter;
+    let fsr_presenter = if s.display.hud {
+        FsrPresenter::PacedOnly
+    } else if s.display.fsr_paced {
+        FsrPresenter::PreferPaced
+    } else {
+        FsrPresenter::Amd
+    };
     pengvin_gpu::settings::Settings {
         cache: s.paths.cache.clone(),
         shader_cache_bytes: s.run.shader_cache.mib().saturating_mul(1 << 20),
@@ -2075,9 +2213,9 @@ fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Setti
         vsync: s.display.vsync,
         refresh_slots: s.display.refresh_slots,
         fsr_frames: (s.display.frame_generation == FrameGeneration::Fsr
-            && (s.display.frame_generation_frames.get() >= 3 || s.display.fsr_paced))
+            && fsr_presenter.paced(s.display.frame_generation_frames.get()))
             .then_some(s.display.frame_generation_frames),
-        fsr_paced: s.display.fsr_paced,
+        fsr_presenter,
         frame_generation_guard: s.display.frame_generation_guard,
         hdr: pengvin_gpu::settings::Hdr {
             on: s.display.hdr,
@@ -2185,7 +2323,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
         text_entry: |_| None,
         #[cfg(feature = "launcher")]
         text_entry: crate::gui::ask::from_the_title,
-        frame_generation: s.display.frame_generation == FrameGeneration::Fsr,
+        frame_generation: s.display.frame_generation == FrameGeneration::Fsr && s.display.fidelityfx().preset().is_some(),
         dlss: (s.display.upscaler == Upscaler::Dlss).then(|| s.dlss_files()),
         mute: s.audio.mute,
         speakers: s.audio.speakers,
@@ -2215,6 +2353,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_loader::pad_effects::set_light_bar_color(s.input.light_bar_color);
     pengvin_loader::pad_effects::set_light_bar_level(s.input.light_bar_level);
     pengvin_loader::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
+    pengvin_linux::input::icons::set(s.input.controller_icons.icons());
     pengvin_loader::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
@@ -2267,7 +2406,9 @@ mod tests {
             ("dlss", Upscaler::Dlss, FrameGeneration::Off, 0),
             ("nvidia's frame generation with dlss", Upscaler::Dlss, FrameGeneration::Lite, 0),
             ("nvidia's frame generation without fsr, dlss or xess", Upscaler::Title, FrameGeneration::Lite, 1),
-            ("amd's frame generation alone", Upscaler::Fsr4, FrameGeneration::Fsr, 0),
+            ("amd's frame generation with fsr4", Upscaler::Fsr4, FrameGeneration::Fsr, 0),
+            ("amd's frame generation without fsr, dlss or xess stays non-fatal (inactive at runtime)", Upscaler::Title, FrameGeneration::Fsr, 0),
+            ("amd's frame generation with upscaler off stays non-fatal (inactive at runtime)", Upscaler::Off, FrameGeneration::Fsr, 0),
         ];
         for (name, upscaler, frame_generation, conflicts) in cases {
             let display = Display { upscaler, frame_generation, ..Display::default() };
@@ -2848,5 +2989,235 @@ mod_menu = false
         assert_eq!(clean.villain_wear, Some(false));
         assert_eq!(clean.cheat_menu, Some(false));
         assert_eq!(clean.villain_wear_dir, Some(PathBuf::from("/custom/vw")));
+    }
+
+    #[test]
+    fn retired_set_flags_fold_together_against_resolved_base() {
+        let pair = [
+            Flag::set("display.frame_generation=true").expect("frame_generation=true parses"),
+            Flag::set("display.xefg=false").expect("xefg=false parses"),
+        ];
+        assert_eq!(
+            resolved("", None, &pair).settings.display.frame_generation,
+            FrameGeneration::Fsr,
+            "disabling an unrelated legacy FG flag must not clobber an active one in the same --set batch"
+        );
+
+        let xefg_off = [Flag::set("display.xefg=false").expect("xefg=false parses")];
+        assert_eq!(
+            resolved("[display]\nframe_generation = \"fsr\"\n", None, &xefg_off)
+                .settings
+                .display
+                .frame_generation,
+            FrameGeneration::Fsr,
+            "--set display.xefg=false must not clobber display.frame_generation = \"fsr\" from config.toml"
+        );
+        assert_eq!(
+            resolved("[display]\nframe_generation = \"xefg\"\n", None, &xefg_off)
+                .settings
+                .display
+                .frame_generation,
+            FrameGeneration::Off,
+            "--set display.xefg=false must disable display.frame_generation = \"xefg\""
+        );
+        // Later non-retired flag must win over an earlier retired flag targeting the same destination key.
+        let dlss_then_fsr4 = [
+            Flag::set("display.dlss=m").expect("dlss=m parses"),
+            Flag::set("display.upscaler=fsr4").expect("upscaler=fsr4 parses"),
+        ];
+        assert_eq!(
+            resolved("", None, &dlss_then_fsr4).settings.display.upscaler,
+            Upscaler::Fsr4,
+            "--set display.upscaler=fsr4 after --set display.dlss=m must preserve CLI last-flag-wins order"
+        );
+
+        let anti_lag_off = [Flag::set("dev.anti_lag=false").expect("anti_lag=false parses")];
+        assert_eq!(
+            resolved("[display]\nframe_start = \"off\"\n", None, &anti_lag_off)
+                .settings
+                .display
+                .frame_start,
+            FrameStart::Off,
+            "--set dev.anti_lag=false must not override display.frame_start = \"off\""
+        );
+        assert_eq!(
+            resolved("[display]\nframe_start = \"anti_lag\"\n", None, &anti_lag_off)
+                .settings
+                .display
+                .frame_start,
+            FrameStart::PresentTimed,
+            "--set dev.anti_lag=false must turn off display.frame_start = \"anti_lag\""
+        );
+    }
+
+    #[test]
+    fn edited_keeps_fsr_frame_generation_consistent_with_upscaler_regardless_of_edit_order() {
+        let off_then_fsr = edited(
+            "[display]\nupscaler = \"off\"\n",
+            None,
+            &[("display.frame_generation", Some(&toml::Value::String("fsr".into())))],
+        )
+        .expect("edited");
+        assert_eq!(
+            resolve_text(&off_then_fsr, None).frame_generation,
+            FrameGeneration::Off,
+            "setting frame_generation = fsr with upscaler = off must reset frame_generation to off"
+        );
+
+        let fsr_then_off = edited(
+            "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\n",
+            None,
+            &[("display.upscaler", Some(&toml::Value::String("off".into())))],
+        )
+        .expect("edited");
+        assert_eq!(
+            resolve_text(&fsr_then_off, None).frame_generation,
+            FrameGeneration::Off,
+            "setting upscaler = off with frame_generation = fsr must reset frame_generation to off"
+        );
+
+        let fsr4_with_fsr = edited(
+            "[display]\nupscaler = \"fsr4\"\n",
+            None,
+            &[("display.frame_generation", Some(&toml::Value::String("fsr".into())))],
+        )
+        .expect("edited");
+        assert_eq!(resolve_text(&fsr4_with_fsr, None).frame_generation, FrameGeneration::Fsr);
+
+        // Runtime loader setup must also stay off when FSR FG has no external upscaler.
+        let mut settings = Settings::default();
+        settings.display.upscaler = Upscaler::Title;
+        settings.display.frame_generation = FrameGeneration::Fsr;
+        let (loader, _) = loader_settings(&settings);
+        assert!(!loader.frame_generation);
+        assert!(!loader.separate_ui);
+    }
+
+    #[test]
+    fn legacy_recording_and_lighting_controls_reach_the_active_experiments() {
+        let config = "[dev]\nrecording_threads = 6\nrecording_async_compute = false\nlinear_readback = true\n";
+        let from_file = resolved(config, None, &[]).settings.experiments;
+        assert_eq!(from_file.recording_threads, RecordingThreads(6));
+        assert!(!from_file.recording_async_compute);
+        assert_eq!(from_file.linear_readback, Switch::On);
+
+        let flags = [Flag::set("dev.lighting_first=true").unwrap(), Flag::set("dev.linear_readback=false").unwrap()];
+        let from_flags = resolved("", None, &flags).settings.experiments;
+        assert_eq!(from_flags.lighting_first, Switch::On);
+        assert_eq!(from_flags.linear_readback, Switch::Off);
+
+        // Preserve the same launch-time checks for migrated keys as for new settings.
+        assert!(from_file.conflict().is_none());
+        assert!(from_flags.conflict().is_none());
+        assert!(resolved(config, None, &flags).settings.experiments.conflict().is_some());
+    }
+
+    #[test]
+    fn retired_always_and_gone_keys_reject_wrong_types_and_warn_on_conflicting_fg() {
+        for bad in [
+            "dev.pager_vram=notabool",
+            "run.rest=123",
+            "dev.mip_bias=true",
+            "dev.rico.wheel_offset=true",
+            "dev.recording_threads=-1",
+        ] {
+            assert!(Flag::set(bad).is_err(), "expected {bad} to fail type validation");
+        }
+        for bad_toml in [
+            "[dev]\npager_vram = \"notabool\"\n",
+            "[run]\nrest = 123\n",
+            "[dev.rico]\nwheel_offset = \"bad\"\n",
+        ] {
+            let (_dir, file) = config(bad_toml);
+            assert!(resolve(Some(&file), None, &[]).is_err(), "expected config error for {bad_toml}");
+        }
+
+        // New FG key + conflicting retired FG key: new key wins and a warning is recorded.
+        let mut mixed: toml::Table = toml::from_str("[display]\nframe_generation = \"fsr\"\nxefg = true\n").unwrap();
+        let folded = retired::fold(&mut mixed, None);
+        assert_eq!(mixed["display"]["frame_generation"].as_str(), Some("fsr"));
+        assert!(
+            folded.dropped.iter().any(|w| w.contains("display.xefg") && w.contains("display.frame_generation")),
+            "expected conflict warning, got {:?}",
+            folded.dropped
+        );
+
+        // Two conflicting retired FG keys turned on simultaneously: higher priority wins and warns.
+        let mut dual: toml::Table = toml::from_str("[display]\nxefg = true\nframe_generation = true\n").unwrap();
+        let folded_dual = retired::fold(&mut dual, None);
+        assert_eq!(dual["display"]["frame_generation"].as_str(), Some("xefg"));
+        assert!(
+            folded_dual.dropped.iter().any(|w| w.contains("display.frame_generation")),
+            "expected conflict warning on dual legacy FG keys, got {:?}",
+            folded_dual.dropped
+        );
+
+        // Non-conflicting disable of a different legacy FG provider stays quiet.
+        let mut quiet: toml::Table = toml::from_str("[display]\nframe_generation = \"fsr\"\nxefg = false\n").unwrap();
+        let folded_quiet = retired::fold(&mut quiet, None);
+        assert_eq!(quiet["display"]["frame_generation"].as_str(), Some("fsr"));
+        assert!(folded_quiet.dropped.is_empty(), "unexpected warning: {:?}", folded_quiet.dropped);
+
+        // Path-valued conflicts must warn without exposing local filesystem paths.
+        let mut path_conflict: toml::Table = toml::from_str(
+            "[title]\nmods = \"/home/alice/secret/mods\"\nmod_menu = \"/home/alice/secret/menu.so\"\nvillain_wear = \"/home/alice/old/vw\"\nvillain_wear_dir = \"/home/alice/secret/vw\"\n[dev]\nasi = \"/home/alice/old/asi\"\nmod_menu = \"/home/alice/old/menu.so\"\n",
+        )
+        .unwrap();
+        let folded_paths = retired::fold(&mut path_conflict, None);
+        assert_eq!(folded_paths.dropped.len(), 5, "expected five retired path warnings: {:?}", folded_paths.dropped);
+        for warning in &folded_paths.dropped {
+            assert!(!warning.contains("/home/alice"), "path warning leaked local path: {warning}");
+        }
+    }
+
+    #[test]
+    fn duplicate_mixed_format_set_flags_and_standalone_dlss_preserve_cli_intent() {
+        // Mixed-format duplicate: earlier string value must not resurrect after later boolean disable.
+        let fsr_then_false = [
+            Flag::set("display.frame_generation=fsr").expect("fsr parses"),
+            Flag::set("display.frame_generation=false").expect("false parses"),
+        ];
+        assert_eq!(
+            resolved("", None, &fsr_then_false).settings.display.frame_generation,
+            FrameGeneration::Off,
+            "duplicate --set display.frame_generation=fsr followed by =false must stay off"
+        );
+        assert_eq!(
+            resolved("[display]\nframe_generation = \"fsr\"\n", None, &fsr_then_false)
+                .settings
+                .display
+                .frame_generation,
+            FrameGeneration::Off,
+            "duplicate --set display.frame_generation=fsr followed by =false must disable config fsr"
+        );
+
+        let false_then_fsr = [
+            Flag::set("display.frame_generation=false").expect("false parses"),
+            Flag::set("display.frame_generation=fsr").expect("fsr parses"),
+        ];
+        assert_eq!(
+            resolved("", None, &false_then_fsr).settings.display.frame_generation,
+            FrameGeneration::Fsr,
+            "later --set display.frame_generation=fsr must win over earlier =false"
+        );
+
+        // Standalone CLI --set display.dlss=m must still select DLSS on default settings,
+        // while profile semantics continue requiring inherited fsr4.
+        let dlss_m = [Flag::set("display.dlss=m").expect("dlss=m parses")];
+        assert_eq!(
+            resolved("", None, &dlss_m).settings.display.upscaler,
+            Upscaler::Dlss,
+            "standalone --set display.dlss=m must select DLSS on default settings"
+        );
+        assert_eq!(
+            resolve_text("[profile.p.display]\ndlss = \"m\"\n", Some("p")).upscaler,
+            Upscaler::Title,
+            "profile display.dlss = \"m\" over default title upscaler keeps profile semantics"
+        );
+        assert_eq!(
+            resolve_text("[display]\nupscaler = \"fsr4\"\n\n[profile.p.display]\ndlss = \"m\"\n", Some("p")).upscaler,
+            Upscaler::Dlss,
+            "profile display.dlss = \"m\" over fsr4 selects DLSS"
+        );
     }
 }

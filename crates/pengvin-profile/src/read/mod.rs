@@ -764,11 +764,7 @@ impl Recording {
     }
 
     pub fn no_deep_frame(&self) -> String {
-        if self.query_stamps() {
-            "timestamp queries cover single-use lists only; deep frames require the RADV of deps/mesa".to_owned()
-        } else {
-            "no deep frame was recorded: --set profiling.deep_every=N, profiling.deep_slow_ms=MS, or F12 while recording".to_owned()
-        }
+        "no deep frame was recorded: --set profiling.deep_every=N, profiling.deep_slow_ms=MS, or F12 while recording".to_owned()
     }
 
     pub fn space(&self) -> &'static str {

@@ -1389,6 +1389,16 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
     }
 }
 
+// A poll can publish both a device switch and the first press after the entry check.
+// Resolve that switch before returning the reading, without nesting the hub and binding locks.
+fn finish_reading(state: MutexGuard<'_, State>, hr: HRESULT) -> HRESULT {
+    drop(state);
+    if hr == S_OK {
+        rico::keyboard_events::flush_pending_reorder_if_owner();
+    }
+    hr
+}
+
 extern "win64" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
     tracing::warn!("input QueryInterface not implemented");
     fail(out, E_NOINTERFACE)
@@ -1407,6 +1417,10 @@ extern "win64" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    // Menu/gameplay fallback before taking `hub.state()` so pad-only players never wait on
+    // gameplay camera hooks; only flushes on the thread already identified by `rico`'s action
+    // activation hook so any secondary `GetCurrentReading` caller leaves `pending` armed.
+    rico::keyboard_events::flush_pending_reorder_if_owner();
     let hub = hub(this);
     let mut state = hub.state();
     if kind & GAMEPAD_KIND != 0
@@ -1465,7 +1479,7 @@ extern "win64" fn current_reading(
     {
         state.slots[i].read(sequence, now());
     }
-    hr
+    finish_reading(state, hr)
 }
 
 fn relative(
@@ -1514,7 +1528,7 @@ fn relative(
     if hr == S_OK && let Some(sequence) = read {
         state.slots[index].read(sequence, now());
     }
-    hr
+    finish_reading(state, hr)
 }
 extern "win64" fn next_reading(
     this: This,
@@ -1552,7 +1566,7 @@ extern "win64" fn temporal_reading(
     if hr == S_OK && let Some(sequence) = read {
         state.slots[index].read(sequence, now());
     }
-    hr
+    finish_reading(state, hr)
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -4166,6 +4180,73 @@ mod tests {
         let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(reading).buttons, A);
         release(reading);
+    }
+
+    #[test]
+    fn get_current_reading_from_second_thread_leaves_pending_reorder_for_owner() {
+        // Reading through the real API exercises RICO's process-wide action owner.
+        // Run only this test in the child so other input tests cannot change that owner.
+        const CHILD: &str = "own-process";
+        if !std::env::args().any(|arg| arg == CHILD) {
+            let name = "modules::gameinput::tests::get_current_reading_from_second_thread_leaves_pending_reorder_for_owner";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture", "--test-threads=1", CHILD])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+            return;
+        }
+        let (hub, host) = fake();
+        std::thread::scope(|outer| {
+            outer.spawn(|| {
+                let owner_guard = rico::keyboard_events::arm_pending_pad_reorder_for_owner_test();
+                assert!(rico::keyboard_events::reorder_pending_for_test());
+
+                // A second `GetCurrentReading` caller thread must not clear `pending`.
+                std::thread::scope(|inner| {
+                    inner.spawn(|| {
+                        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                        release(reading);
+                    });
+                });
+                assert!(
+                    rico::keyboard_events::reorder_pending_for_test(),
+                    "non-owner GetCurrentReading caller must leave pending reorder armed",
+                );
+
+                // Calling `GetCurrentReading` on the action-owner thread flushes `pending`.
+                let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                release(reading);
+                assert!(
+                    !rico::keyboard_events::reorder_pending_for_test(),
+                    "owner GetCurrentReading caller must flush pending reorder",
+                );
+                drop(owner_guard);
+
+                let before = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                tap_enter_between_title_reads(&host, hub);
+                let next = {
+                    let _owner = rico::keyboard_events::arm_pending_pad_reorder_for_owner_test();
+                    let r = walk(hub, 0x28, before).unwrap();
+                    assert!(!rico::keyboard_events::reorder_pending_for_test(), "next reading");
+                    r
+                };
+                {
+                    let _owner = rico::keyboard_events::arm_pending_pad_reorder_for_owner_test();
+                    release(walk(hub, 0x30, next).unwrap());
+                    assert!(!rico::keyboard_events::reorder_pending_for_test(), "previous reading");
+                }
+                release(before);
+                release(next);
+                let _owner = rico::keyboard_events::arm_pending_pad_reorder_for_owner_test();
+                let mut out = std::ptr::null();
+                let hr = temporal_reading(&hub.object, u64::MAX, &hub.devices[FALLBACK], &mut out);
+                release(result(hr, out).unwrap());
+                assert!(!rico::keyboard_events::reorder_pending_for_test(), "temporal reading");
+            });
+        });
     }
 
     #[test]

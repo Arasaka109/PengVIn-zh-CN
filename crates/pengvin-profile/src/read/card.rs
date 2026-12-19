@@ -371,6 +371,7 @@ impl Card {
         let starts = beside("starts", upto.saturating_add(LAG));
         let origins = beside("origins", upto.saturating_sub(1));
         let details = beside("details", upto.saturating_sub(1));
+        let queries = recording.query_stamps();
         for (list, stamped) in &ticks {
             let Some(kinds) = packed.get(list) else {
                 continue;
@@ -379,7 +380,7 @@ impl Card {
             let queue = known.map_or(0, |known| known.queue);
             let at: Vec<u64> = stamped.iter().map(|&tick| if tick == 0 { 0 } else { to_ns(&self.calibrations, tick) }).collect();
             let began_at = starts.get(list);
-            let isolated = began_at.is_some() || known.is_some_and(|list| recording.is_deep(list.frame));
+            let isolated = began_at.is_some() || (!queries && known.is_some_and(|list| recording.is_deep(list.frame)));
             let frame = known.map_or(0, |list| {
                 if isolated { list.frame } else { list.submitted.map_or(list.frame, |(frame, _)| frame) }
             });

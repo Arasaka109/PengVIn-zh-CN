@@ -8,9 +8,13 @@ use iroh::{
     endpoint::presets,
 };
 
+mod access;
 pub mod diagnostics;
 
+pub use access::Access;
+
 pub async fn anonymous() -> Result<Endpoint> {
+    Access::check()?;
     Ok(Endpoint::builder(presets::N0)
         .clear_address_lookup()
         .address_lookup(PkarrResolver::n0_dns())

@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use pengvin_core::diagnostics::{Envelope, TEXT_LIMIT};
+use pengvin_link::Access;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +89,15 @@ impl Preferences {
             }
         }
         valid
+    }
+
+    pub fn recording(&self) -> Consent {
+        let mut consent = self.effective();
+        if Access::current() == Access::Blocked {
+            consent.performance = false;
+            consent.stability = false;
+        }
+        consent
     }
 
     pub(super) fn allows(&self, kind: &str) -> bool {
@@ -257,6 +267,7 @@ fn insert(db: &Connection, kind: &str, status: &str, body: &[u8]) -> Result<Stri
 }
 
 pub(super) fn submit(epoch: u64, body: &Envelope, files: &[super::Included]) -> Result<()> {
+    Access::check()?;
     let bytes = encode(body)?;
     let mut db = open()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -279,6 +290,7 @@ pub(super) fn submit(epoch: u64, body: &Envelope, files: &[super::Included]) -> 
 }
 
 pub(super) fn follow_up(id: &str, text: &str) -> Result<()> {
+    Access::check()?;
     ensure!(
         !text.trim().is_empty() && text.chars().count() <= TEXT_LIMIT,
         "Write a message of up to {TEXT_LIMIT} characters"
@@ -298,6 +310,7 @@ pub(super) fn follow_up(id: &str, text: &str) -> Result<()> {
 pub(super) fn begin(p: &Preferences, kind: &str, initial: &Envelope) -> Result<String> {
     let mut db = open()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    Access::check()?;
     ensure!(
         p.epoch == prefs(&tx)?.epoch && p.allows(kind),
         "Diagnostic permissions changed"
@@ -310,6 +323,9 @@ pub(super) fn begin(p: &Preferences, kind: &str, initial: &Envelope) -> Result<S
 }
 
 pub(super) fn checkpoint(id: &str, body: &Envelope, finish: bool) -> Result<()> {
+    if Access::current() == Access::Blocked {
+        return Ok(());
+    }
     let bytes = encode(body)?;
     open()?.execute("UPDATE reports SET body=?2, status=CASE WHEN ?3 THEN 'queued' ELSE 'recording' END WHERE id=?1 AND status='recording' AND target=?4", params![id,bytes,finish,CHANNEL])?;
     Ok(())

@@ -26,6 +26,7 @@ type DllMain = unsafe extern "win64" fn(module: usize, reason: u32, reserved: us
 
 #[derive(Debug, Clone, Copy)]
 struct TlsTemplate {
+    base: usize,
     start: usize,
     len: usize,
     zero_fill: usize,
@@ -45,9 +46,10 @@ struct Module {
 struct Process {
     peb: usize,
     modules: RwLock<Vec<Arc<Module>>>,
-    /// TLS index -> template. Held for reading while a thread makes its blocks, for writing
-    /// while a later image's index is given a block in every live thread.
-    tls: RwLock<Vec<TlsTemplate>>,
+    /// TLS index -> template (`None` after the owning image is unloaded, preserving indices).
+    /// Held for reading while a thread makes its blocks, for writing while a later image's index
+    /// is given a block in every live thread or tombstoned on unload.
+    tls: RwLock<Vec<Option<TlsTemplate>>>,
 }
 
 static PROCESS: OnceLock<Process> = OnceLock::new();
@@ -76,10 +78,23 @@ thread_local! {
 const TLS_SLOTS: usize = 512;
 
 fn tls_block(t: &TlsTemplate) -> Result<(*mut u8, usize)> {
-    let len = (t.len + t.zero_fill).max(1).next_multiple_of(4096);
+    let total = t
+        .len
+        .checked_add(t.zero_fill)
+        .ok_or_else(|| anyhow::anyhow!("TLS template size overflow (len={}, zero_fill={})", t.len, t.zero_fill))?;
+    let len = total
+        .max(1)
+        .checked_next_multiple_of(4096)
+        .ok_or_else(|| anyhow::anyhow!("TLS block size overflow ({total})"))?;
     let block = map(len, "TLS block")?;
-    // SAFETY: the template lies in its image; the block is at least `len` bytes.
-    unsafe { ptr::copy_nonoverlapping(t.start as *const u8, block, t.len) };
+    if t.len > 0 {
+        if t.start == 0 {
+            unmap(block, len);
+            anyhow::bail!("TLS template has non-zero length ({}) with null start", t.len);
+        }
+        // SAFETY: the template lies in its live image; the block is at least `len` bytes.
+        unsafe { ptr::copy_nonoverlapping(t.start as *const u8, block, t.len) };
+    }
     Ok((block, len))
 }
 
@@ -169,6 +184,7 @@ unsafe fn read_tls(base: usize, info: &ImageInfo, index_value: u32) -> (Option<T
         }
         (
             Some(TlsTemplate {
+                base,
                 start,
                 len: end.saturating_sub(start),
                 zero_fill,
@@ -233,7 +249,7 @@ pub unsafe fn set_up_process(images: &[(usize, &ImageInfo)]) -> Result<()> {
         // SAFETY: the caller's contract.
         let (tls, callbacks) = unsafe { read_tls(base, info, templates.len() as u32) };
         if let Some(t) = tls {
-            templates.push(t);
+            templates.push(Some(t));
         }
         let entry = match (i, info.entry_rva) {
             (0, _) | (_, 0) => 0,
@@ -291,7 +307,7 @@ pub unsafe fn add_image(base: usize, info: &ImageInfo) -> Result<()> {
                 unsafe { (thread.tls_array as *mut usize).add(index).write(block as usize) };
                 thread.later.push((block as usize, len));
             }
-            tls.push(t);
+            tls.push(Some(t));
         }
         callbacks
     };
@@ -310,14 +326,36 @@ pub unsafe fn add_image(base: usize, info: &ImageInfo) -> Result<()> {
 }
 
 pub fn forget_image(base: usize) {
+    forget_image_with(base, || {});
+}
+
+fn forget_image_with(base: usize, mut after_lock: impl FnMut()) {
     if let Some(p) = PROCESS.get() {
-        p.modules.write().unwrap_or_else(|e| e.into_inner()).retain(|m| m.base != base);
+        // Hold `p.tls.write()` across `p.modules.write()` (preserving the `tls -> modules`
+        // lock order) so a newly starting thread can never skip a tombstoned TLS slot and
+        // then still observe the module listed in `p.modules` during `notify_thread`.
+        let mut tls = p.tls.write().unwrap_or_else(|e| e.into_inner());
+        after_lock();
+        let mut modules = p.modules.write().unwrap_or_else(|e| e.into_inner());
+        after_lock();
+        modules.retain(|m| m.base != base);
+        for slot in tls.iter_mut() {
+            if slot.is_some_and(|t| t.base == base) {
+                *slot = None;
+            }
+        }
     }
 }
 
 pub fn tls_summary() -> (usize, usize) {
     PROCESS.get().map_or((0, 0), |p| {
-        let tls = p.tls.read().unwrap_or_else(|e| e.into_inner()).len();
+        let tls = p
+            .tls
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
         (tls, p.modules().iter().map(|m| m.callbacks.len()).sum())
     })
 }
@@ -488,7 +526,10 @@ impl TebPeb {
         let mut tls_blocks = Vec::new();
         // Held until the thread is live, so a later image's index reaches it either way.
         let tls = process.tls.read().unwrap_or_else(|e| e.into_inner());
-        for (index, t) in tls.iter().enumerate() {
+        for (index, slot) in tls.iter().enumerate() {
+            let Some(t) = slot else {
+                continue;
+            };
             let (block, len) = tls_block(t)?;
             // SAFETY: the array holds `TLS_SLOTS` slots.
             unsafe { (tls_array as *mut usize).add(index).write(block as usize) };
@@ -817,5 +858,108 @@ pub(crate) mod tests {
             "teb_peb::tests::host_threads_get_their_own_teb_and_thread_notices",
             host_threads_that_call_the_title_run_on_their_own_teb,
         );
+    }
+
+    fn unload_static_tls_and_spawn_thread() {
+        // SAFETY: fresh standalone process in its own child test binary.
+        unsafe { set_up_standalone().unwrap() };
+
+        // Map a temporary page holding a fake DLL's TLS directory and initialized TLS bytes.
+        let page = map(4096, "fake static-TLS image").unwrap();
+        let base = page as usize;
+        let data_start = base + 0x100;
+        let index_addr = base + 0x200;
+        let dir = page as *mut u64;
+        // SAFETY: `page` is a fresh 4 KiB RW mapping.
+        unsafe {
+            ptr::copy_nonoverlapping(b"mod-tls!".as_ptr(), data_start as *mut u8, 8);
+            dir.write_unaligned(data_start as u64);
+            dir.add(1).write_unaligned((data_start + 8) as u64);
+            dir.add(2).write_unaligned(index_addr as u64);
+            dir.add(3).write_unaligned(0); // no callbacks
+            (dir.add(4) as *mut u32).write_unaligned(16); // zero_fill
+        }
+        let mod_info = info(
+            0,
+            Some(TlsInfo {
+                directory_rva: 0,
+                callbacks_va: 0,
+                callback_rvas: Vec::new(),
+            }),
+        );
+        // SAFETY: `page` holds the valid TLS directory at RVA 0.
+        unsafe { add_image(base, &mod_info).unwrap() };
+        assert_eq!(tls_summary(), (1, 0));
+
+        // A separate reader must see TLS locked first, then both locks held at removal.
+        let p = PROCESS.get().unwrap();
+        let mut observed = Vec::new();
+        forget_image_with(base, || {
+            let reader = std::thread::spawn(move || {
+                use std::sync::TryLockError::WouldBlock;
+                let tls_locked = matches!(p.tls.try_read(), Err(WouldBlock));
+                let modules_locked = matches!(p.modules.try_read(), Err(WouldBlock));
+                (tls_locked, modules_locked)
+            });
+            observed.push(reader.join().unwrap());
+        });
+        assert_eq!(observed, [(true, false), (true, true)]);
+        assert!(p.modules().iter().all(|m| m.base != base));
+        unmap(page, 4096);
+        assert_eq!(tls_summary(), (0, 0));
+
+        // Spawning a new title thread must skip the tombstoned TLS slot without faulting.
+        let spawned = pengvin_win32::thread::spawn_title_thread("after-tls-unload", 0, || {
+            let teb = gs_base();
+            assert_ne!(teb, 0);
+            // Slot 0 was tombstoned so its pointer in the new thread's TLS array stays null.
+            let tls_array = unsafe { *((teb + 0x58) as *const usize) };
+            unsafe { *(tls_array as *const usize) }
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+        assert_eq!(spawned, 0);
+    }
+
+    #[test]
+    fn forgetting_static_tls_image_tombstones_template_before_unmap() {
+        in_own_process(
+            "teb_peb::tests::forgetting_static_tls_image_tombstones_template_before_unmap",
+            unload_static_tls_and_spawn_thread,
+        );
+    }
+
+    #[test]
+    fn tls_block_handles_zero_len_null_start_and_checked_overflow() {
+        // Zero-length template with null start must not invoke UB in copy_nonoverlapping.
+        let (block, len) = tls_block(&TlsTemplate {
+            base: 0x1000,
+            start: 0,
+            len: 0,
+            zero_fill: 64,
+        })
+        .expect("zero-len TLS template succeeds");
+        assert_eq!(len, 4096);
+        unmap(block, len);
+
+        // Overflowing len + zero_fill must return an error instead of wrapping or panicking.
+        assert!(tls_block(&TlsTemplate {
+            base: 0x1000,
+            start: 0x2000,
+            len: usize::MAX,
+            zero_fill: 1,
+        })
+        .is_err());
+
+        // Non-zero len with null start must bail cleanly.
+        assert!(tls_block(&TlsTemplate {
+            base: 0x1000,
+            start: 0,
+            len: 16,
+            zero_fill: 0,
+        })
+        .is_err());
     }
 }

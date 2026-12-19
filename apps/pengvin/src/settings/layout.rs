@@ -175,6 +175,7 @@ rows! {
             "input.light_bar_color" Both Live,
             "input.light_bar_level" Both Live,
             "input.light_bar_brightness" Both Live,
+            "input.controller_icons" Launcher NextLaunch,
             "input.background_gamepad" Both NextLaunch,
         ],
         "Controller buttons": [

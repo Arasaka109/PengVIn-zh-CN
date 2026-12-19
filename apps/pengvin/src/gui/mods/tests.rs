@@ -916,7 +916,7 @@ fn a_load_lists_its_sources_at_once_and_keeps_checkouts_unless_the_whole_file_is
         "sources = ['https://github.com/a/b', 'https://192.168.1.2/z3gqcJUoA1n9HaHKufZs5FCSGazv5.git']\n",
     )
     .unwrap();
-    let first = app.browser_start_load(SourceKind::GitHub);
+    let first = app.browser_start_load(SourceKind::GtaHub);
     assert_eq!(first.links.len(), 1);
     assert!(!first.prune, "the left-out line's checkout is kept");
     assert!(first.file_problem.contains("192.168.1.2"), "{}", first.file_problem);
@@ -927,19 +927,19 @@ fn a_load_lists_its_sources_at_once_and_keeps_checkouts_unless_the_whole_file_is
     assert_eq!(ui.get_browser_added_count(), 1);
 
     std::fs::write(&sources, "sources = [\n").unwrap();
-    let broken = app.browser_start_load(SourceKind::GitHub);
+    let broken = app.browser_start_load(SourceKind::GtaHub);
     assert!(first.cancel.load(Ordering::Relaxed), "the replaced load stops its fetches");
     assert!(!broken.cancel.load(Ordering::Relaxed));
     assert!(broken.links.is_empty() && !broken.prune && !broken.file_problem.is_empty());
 
     std::fs::write(&sources, "sources = ['https://github.com/a/b']\n").unwrap();
-    let whole = app.browser_start_load(SourceKind::GitHub);
+    let whole = app.browser_start_load(SourceKind::GtaHub);
     assert!(whole.prune && whole.file_problem.is_empty());
 
     // No install starts while sources are fetched: it would wait behind them on the build lock.
     assert!(ui.get_browser_loading());
     app.mods.borrow_mut().browser.snapshot =
-        Some(CatalogSnapshot::builtin(SourceKind::GitHub, String::new(), Catalog::default()));
+        Some(CatalogSnapshot::builtin(SourceKind::GtaHub, String::new(), Catalog::default()));
     app.browser_install("not-listed", Some(InstallMode::PrebuiltPreferred));
     assert!(!ui.get_build_busy());
 }

@@ -134,6 +134,7 @@ fn aiming(base: usize) -> bool {
 
 /// `agg` = S + 0xa70 (the delta: yaw at +0, pitch at +4).
 extern "win64" fn after_aggregate(agg: usize) {
+    crate::keyboard_events::flush_pending_reorder_if_owner();
     let base = BASE.load(Ordering::Relaxed);
     let owner = PLAYER_OWNER.load(Ordering::Relaxed);
     let player_agg = if owner != 0 { owner + S_IN_OWNER + AGG_IN_S } else { 0 };
@@ -394,6 +395,7 @@ fn exchange_player_look(s: usize) {
 }
 
 unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
+    crate::keyboard_events::flush_pending_reorder_if_owner();
     let s = block.wrapping_sub(0x40);
     if VEHICLE_HOLDING.load(Ordering::Relaxed)
         && crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)

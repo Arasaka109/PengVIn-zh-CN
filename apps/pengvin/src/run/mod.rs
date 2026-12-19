@@ -123,12 +123,12 @@ impl Config {
                 game: Some(Some(pengvin_core::paths::Place::new(game))),
                 ..SettingsLayer::default()
             };
-            flags.push(Flag { name: "--game".to_owned(), layer });
+            flags.push(Flag::new("--game", layer));
         }
         if let Some(precompile) = precompile {
             let mut layer = SettingsLayer::default();
             layer.run.precompile = Some(precompile);
-            flags.push(Flag { name: "--precompile".to_owned(), layer });
+            flags.push(Flag::new("--precompile", layer));
         }
         self.layers.asked(flags)
     }
@@ -321,10 +321,7 @@ pub(crate) fn measure(
     if let Some(mute) = crate::benchmark::cli::instruments(false).and_then(|i| i.audio_mute) {
         let mut audio = SettingsLayer::default();
         audio.audio.mute = Some(mute);
-        asked.flags.push(Flag {
-            name: "audio.mute".into(),
-            layer: audio,
-        });
+        asked.flags.push(Flag::new("audio.mute", audio));
     }
     if let Some(scene) = &scene {
         asked.flags.insert(0, scene::flag(scene));
@@ -332,13 +329,7 @@ pub(crate) fn measure(
     let mut layer = SettingsLayer::default();
     layer.run.performance_history = Some(true);
     layer.title.mods = Some(None);
-    asked.flags.insert(
-        0,
-        Flag {
-            name: "measurement".into(),
-            layer,
-        },
-    );
+    asked.flags.insert(0, Flag::new("measurement", layer));
     Ok(started(
         &asked,
         "pengvin measure",
@@ -371,7 +362,7 @@ pub fn run(args: Args) -> ExitCode {
     if args.light {
         let mut layer = SettingsLayer::default();
         layer.run.performance_history = Some(true);
-        asked.flags.insert(0, Flag { name: "--light".to_owned(), layer });
+        asked.flags.insert(0, Flag::new("--light", layer));
     }
     let profiling = args.profiling.is_some();
     if matches!(args.profiling, Some(Capture::Full)) {
@@ -380,7 +371,7 @@ pub fn run(args: Args) -> ExitCode {
         layer.profiling.stack_bytes = Some(crate::settings::StackBytes::new(32768).unwrap());
         layer.profiling.deep_every = Some(240);
         layer.profiling.bare_every = Some(60);
-        asked.flags.insert(0, Flag { name: "--profiling=full".to_owned(), layer });
+        asked.flags.insert(0, Flag::new("--profiling=full", layer));
     }
     if profiling && !pengvin_probe::ON {
         let asked: Vec<String> = std::env::args().skip(1).collect();

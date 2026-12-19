@@ -1352,7 +1352,7 @@ mod tests {
     }
     unsafe extern "C" fn stub_reg_script_observer(
         _: usize,
-        _: ScriptObserverFn,
+        _: Option<ScriptObserverFn>,
         _: usize,
     ) -> u64 {
         0

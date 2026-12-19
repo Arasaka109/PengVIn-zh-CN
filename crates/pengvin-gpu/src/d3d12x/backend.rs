@@ -13,6 +13,7 @@ use crate::vk::ffi::VkPhysicalDeviceSubgroupSizeControlProperties;
 use crate::vk::ffi::VkShaderEXT;
 
 mod families;
+mod timestamps;
 
 static COMPILE_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
@@ -2160,10 +2161,10 @@ impl VkBackend {
     }
 
     pub(crate) fn begin_command_buffer(&self, cmd: VkCommandBuffer) -> bool {
-        self.begin_command_buffer_for(cmd, 0)
+        self.begin_command_buffer_for(cmd, 0, || None)
     }
 
-    pub(crate) fn begin_command_buffer_for(&self, cmd: VkCommandBuffer, owner: u64) -> bool {
+    pub(crate) fn begin_command_buffer_for(&self, cmd: VkCommandBuffer, owner: u64, order_queries: impl FnOnce() -> Option<u32>) -> bool {
         let info = VkCommandBufferBeginInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             p_next: std::ptr::null(),
@@ -2171,8 +2172,8 @@ impl VkBackend {
             p_inheritance_info: std::ptr::null(),
         };
         let begun = unsafe { (self.fns.begin_command_buffer)(cmd, &info) == VK_SUCCESS };
-        if begun {
-            crate::vk::probe::began(cmd, owner, info.flags);
+        if pengvin_probe::ON && begun {
+            crate::vk::probe::began_ordered(cmd, owner, info.flags, order_queries);
         }
         begun
     }
@@ -2583,6 +2584,20 @@ impl VkBackend {
         } else {
             batches
         };
+        let mut measured;
+        let mut readback = None;
+        let submission = if pengvin_probe::ON
+            && let Some(title) = title_timing
+            && let Some((_, point)) = title.completion
+            && let Some((commands, pending)) = timestamps::prepare(self, lane, title, submission)
+        {
+            measured = submission.to_vec();
+            title.install(&mut measured, &commands);
+            readback = Some((point, commands, pending));
+            &measured
+        } else {
+            submission
+        };
         let res = if lane == super::sync::GRAPHICS && crate::vk::anti_lag::pacer_active() {
             const _: () = assert!(
                 size_of::<VkSubmitInfo2>() == size_of::<crate::vk::ffi::VkSubmitInfo2>()
@@ -2617,10 +2632,18 @@ impl VkBackend {
                 let wait = (0..batch.wait_semaphore_info_count as usize).map(|at| unsafe { &*batch.p_wait_semaphore_infos.add(at) });
                 let signal = (0..batch.signal_semaphore_info_count as usize).map(|at| unsafe { &*batch.p_signal_semaphore_infos.add(at) });
                 crate::vk::probe::submitted(handle, self.lane_family(lane), lane as u32, cmds,
-                    wait.map(|s| (s.semaphore, s.value, s.stage_mask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stage_mask, true))));
+                    wait.map(|s| (s.semaphore, s.value, s.stage_mask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stage_mask, true))),
+                    |recording, list, count| {
+                        if let Some((_, _, pending)) = &mut readback {
+                            pending.submitted(recording, list, count);
+                        }
+                    });
             }
         }
         drop(queue);
+        if res == VK_SUCCESS && let Some((point, _, pending)) = readback {
+            super::sync::retire_at(lane, point, pending);
+        }
         if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
             super::report_failure("VK_ERROR_DEVICE_LOST in vkQueueSubmit2", true);
         }

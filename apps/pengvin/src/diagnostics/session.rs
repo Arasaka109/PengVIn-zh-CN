@@ -213,6 +213,7 @@ fn supervise(
         stats.watch(pid as u32);
     }
     let mut last = Instant::now();
+    let mut recorded = None;
     let mut perf_saved = None;
     let mut captured = false;
     let cadence = Duration::from_millis(150);
@@ -247,21 +248,26 @@ fn supervise(
                 logs.save_marks(stats, false);
             }
         }
-        if last.elapsed() >= Duration::from_secs(60) {
+        let due = last.elapsed() >= Duration::from_secs(60);
+        let progress = match &frames {
+            Some(stats) => (stats.first_frame_ms(), stats.first_gameplay_ms()),
+            None => (faults.as_ref().and_then(|c| c.first_frame_ms()), None),
+        };
+        if due || (logs.stability.is_some() && recorded != Some(progress)) {
             let mut report = stability(Outcome::Incomplete);
             if let Some(stats) = &mut frames {
                 logs.update(stats, &mut report);
-                if perf_saved.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(300)) {
+                if due && perf_saved.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(300)) {
                     logs.performance(stats.summary(), false);
                     perf_saved = Some(Instant::now());
                 }
-            }
-            if frames.is_none()
-                && let Some(faults) = &faults
-            {
-                report.first_frame_ms = faults.first_frame_ms();
+            } else {
+                report.first_frame_ms = progress.0;
             }
             logs.stability(report, false);
+            recorded = Some(progress);
+        }
+        if due {
             last = Instant::now();
         }
     }
@@ -276,7 +282,7 @@ impl Recorder {
         let Ok(p) = storage::preferences() else {
             return;
         };
-        if !p.effective().stability {
+        if !p.recording().stability {
             return;
         }
         let mut report = stability(Outcome::StartupFailed);
@@ -295,7 +301,7 @@ impl Recorder {
 
     pub fn start(session: &Session) -> Option<Self> {
         let prefs = storage::preferences().ok()?;
-        let consent = prefs.effective();
+        let consent = prefs.recording();
         if consent == Consent::default() {
             return None;
         }
@@ -346,7 +352,7 @@ impl Recorder {
         let Ok(prefs) = storage::preferences() else {
             return;
         };
-        let current = prefs.effective();
+        let current = prefs.recording();
         let stability = current.stability && self.logs.stability.is_some();
         let dumps = current.dumps && self.consent.dumps;
         if stability || dumps {
@@ -462,7 +468,7 @@ impl Recorder {
         let gpu = if self.logs.stability.is_some() {
             gpu::collect(evidence)
         } else {
-            None
+            gpu::Collected::default()
         };
         let outcome = match outcome {
             run::Outcome::Exited => Outcome::Exited,
@@ -476,7 +482,7 @@ impl Recorder {
             Exit::Code(code) => report.exit_code = Some(code),
             Exit::Signal(signal) => report.signal = Some(signal),
         }
-        report.gpu = gpu;
+        report.gpu = gpu.fault;
         if let Some(collector) = self.crash.take() {
             if frames.is_none() {
                 report.first_frame_ms = collector.first_frame_ms();
@@ -486,7 +492,7 @@ impl Recorder {
                 signal: report.signal,
                 requested: run::child::stopped(),
                 gpu: outcome == Outcome::DeviceLost,
-                oom: evidence.kernel.out_of_memory,
+                oom: gpu.title_oom_killed,
             });
             if let Some(path) = details.minidump.as_ref() {
                 tracing::info!(kind=?details.kind,"Captured a local crash dump");

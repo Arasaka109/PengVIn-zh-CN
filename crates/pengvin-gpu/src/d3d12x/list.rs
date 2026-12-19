@@ -128,7 +128,7 @@ pub(crate) mod a8_copy;
 mod commands;
 mod mesh_stream;
 pub(crate) mod deferred;
-mod stock;
+pub(super) mod stock;
 
 include!("c2_draw.rs");
 
@@ -1417,6 +1417,17 @@ impl CommandList {
         self.opened.push((cmd, turn));
     }
 
+    fn begin(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer) {
+        vk.begin_command_buffer_for(cmd, self.owner(), || {
+            let family = allocator(self.allocator).and_then(CommandAllocator::family)?;
+            if !vk.supports_clock_query(family) || !super::sync::clocks_available() {
+                return None;
+            }
+            super::sync::clock_query_recorded(cmd);
+            Some(family)
+        });
+    }
+
     fn note_readback_image(&mut self, img: backend::VkImage) {
         if super::readback::has_targets() && super::readback::is_target(img) {
             self.readback.written(img);
@@ -1518,7 +1529,7 @@ impl CommandList {
         {
             self.calls = 0;
             self.recording = pengvin_probe::id();
-            vk.begin_command_buffer_for(self.cmd, self.owner());
+            self.begin(vk, self.cmd);
             self.quad_on_card = sample_mask::ALL;
             self.open(self.cmd);
         }
@@ -3045,6 +3056,15 @@ impl CommandList {
             }
         }
         self.title_work_outside();
+        const COUNT_LUMINANCE: u32 = 0xf089_320b;
+        const REDUCE_LUMINANCE: u32 = 0x8f65_b62d;
+        if matches!(c2_program, COUNT_LUMINANCE | REDUCE_LUMINANCE) {
+            let compute = backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            let read = backend::VK_ACCESS_2_SHADER_READ_BIT;
+            let write = backend::VK_ACCESS_2_SHADER_WRITE_BIT;
+            let access = if c2_program == COUNT_LUMINANCE { read | write } else { read };
+            barriers::emit(self.cmd, compute, write, compute, access);
+        }
         let root_args = programs.map(|_| compute_push_words_from(&self.cmd_pushed, threads));
         if let Some(binding) = timed {
             let groups = match call { DrawCall::Dispatch(n) => n, _ => [0; 3] };
@@ -3431,7 +3451,7 @@ impl CommandList {
 
     fn go_on(&mut self, next: VkCommandBuffer) {
         if let Some(vk) = backend::get() {
-            vk.begin_command_buffer_for(next, self.owner());
+            self.begin(vk, next);
         }
         self.switch_cmd(next, |list, cmd| {
             list.open(cmd);

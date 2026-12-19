@@ -25,7 +25,7 @@ fn stock() -> MutexGuard<'static, Stock> {
     STOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn take(family: u32) -> Option<VkCommandBuffer> {
+pub(in crate::d3d12x) fn take(family: u32) -> Option<VkCommandBuffer> {
     let pending = {
         let mut s = stock();
         if let Some((cmd, _)) = s.free.get_mut(&family).and_then(VecDeque::pop_back) {
@@ -52,7 +52,7 @@ pub(super) fn take(family: u32) -> Option<VkCommandBuffer> {
     Some(cmd)
 }
 
-pub(super) fn give(family: u32, cmds: Vec<VkCommandBuffer>) {
+pub(in crate::d3d12x) fn give(family: u32, cmds: Vec<VkCommandBuffer>) {
     if cmds.is_empty() {
         return;
     }

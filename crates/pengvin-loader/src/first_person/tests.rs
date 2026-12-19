@@ -640,3 +640,41 @@ fn releasing_aim_cannot_override_a_new_view_or_switch_a_normal_player_into_first
         assert_eq!(pool_query(&table, &mut context, &[]), 0, "stale restoration after {interrupt}");
     }
 }
+
+type Patch = fn() -> Result<Patched, DetourError>;
+
+#[test]
+fn the_body_and_the_lift_go_in_only_with_the_eye_and_each_without_the_other() {
+    fn done() -> Result<Patched, DetourError> {
+        Ok(Patched::Done)
+    }
+    fn write_left() -> Result<Patched, DetourError> {
+        let source = io::Error::from(io::ErrorKind::OutOfMemory);
+        Err(DetourError::Write(0x1000, PatchError { source, written: true, left: Vec::new() }))
+    }
+    // The eye's patch and the lift's; whether the lift and the body are then patched, and whether
+    // startup goes on.
+    let cases: [(&str, Patch, Patch, bool, bool); 5] = [
+        ("both in", done, done, true, true),
+        ("the lift's bytes differ", done, || Ok(Patched::Differs), true, true),
+        ("the eye's bytes differ", || Ok(Patched::Differs), done, false, true),
+        ("the eye refused", || Ok(Patched::Failed("no room for code near the title's")), done, false, true),
+        ("the eye's write left the title patched", write_left, done, false, false),
+    ];
+    for (name, eye, lift, after, goes_on) in cases {
+        let (lifted, bodied) = (Cell::new(false), Cell::new(false));
+        let result = apply_with_eye(
+            eye,
+            || {
+                lifted.set(true);
+                lift()
+            },
+            || {
+                bodied.set(true);
+                done()
+            },
+        );
+        assert_eq!((lifted.get(), bodied.get()), (after, after), "case {name}");
+        assert_eq!(result.is_ok(), goes_on, "case {name}");
+    }
+}

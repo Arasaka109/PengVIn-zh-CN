@@ -136,7 +136,7 @@ pub(super) struct Pursuit {
     police: Police,
     charges: u64,
     used: u64,
-    rounds_before_burst: Option<u64>,
+    rounds_before_burst: Option<u32>,
     reloaded: bool,
     exploded: bool,
 }
@@ -201,13 +201,14 @@ impl Pursuit {
         }
         for (aim, _, end) in BURSTS {
             if crossed(aim) {
-                self.rounds_before_burst = self.pistol.count(n, self.ped);
+                // The reserve AmmoCount does not fall when the pistol fires; the clip does.
+                self.rounds_before_burst = self.pistol.clip_count(n, self.ped);
             }
             if crossed(end) {
                 let shots = self
                     .rounds_before_burst
                     .take()
-                    .zip(self.pistol.count(n, self.ped))
+                    .zip(self.pistol.clip_count(n, self.ped))
                     .map_or(0, |(before, after)| before.saturating_sub(after));
                 if shots == 0 {
                     return Err(format!("No pistol shots after the explosion at {aim:.1} s"));

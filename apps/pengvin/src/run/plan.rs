@@ -359,6 +359,14 @@ impl Plan {
         if vise_preloaded() {
             problems.push(Failure::Config("VISE loads from the Mods page, not from LD_PRELOAD.".to_owned()));
         }
+        if settings.display.frame_generation == crate::settings::FrameGeneration::Fsr
+            && settings.display.fidelityfx().preset().is_none()
+        {
+            tracing::warn!(
+                upscaler = ?settings.display.upscaler,
+                "display.frame_generation = \"fsr\" requires FSR, DLSS, or XeSS to supply depth and motion vectors; running with frame generation inactive"
+            );
+        }
         let Some(game) = game else {
             return Err(problems);
         };

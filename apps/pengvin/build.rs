@@ -122,6 +122,7 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
 }
 
 fn main() {
+    println!("cargo:rustc-link-arg-bin=pengvin=-Wl,--compress-debug-sections=zlib");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let snapshot = root.join(".snapshot");
     let (hash, commit, branch, count, commit_date, dirty) =

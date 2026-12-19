@@ -1,3 +1,22 @@
+diff --git a/subprojects/packagefiles/wayland-protocols/include/wayland-protocols/meson.build b/subprojects/packagefiles/wayland-protocols/include/wayland-protocols/meson.build
+new file mode 100644
+--- /dev/null
++++ b/subprojects/packagefiles/wayland-protocols/include/wayland-protocols/meson.build
+@@ -0,0 +1,3 @@
++# Replaces the wrap's enum headers. Mesa reads only the XML, and generating them
++# needs a wayland-scanner that knows the "frozen" attribute, which 1.24 does not.
++headers = []
+diff --git a/subprojects/wayland-protocols.wrap b/subprojects/wayland-protocols.wrap
+--- a/subprojects/wayland-protocols.wrap
++++ b/subprojects/wayland-protocols.wrap
+@@ -3,6 +3,7 @@
+ source_url = https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.49/downloads/wayland-protocols-1.49.tar.xz
+ source_filename = wayland-protocols-1.49.tar.xz
+ source_hash = ec4c8f74942d6dff7ace8b4ce4764f0ef9ff618a935d974ea77edee2ad240b14
++patch_directory = wayland-protocols
+
+ [provide]
+ wayland-protocols = wayland_protocols
 diff --git a/src/amd/common/ac_cmdbuf_cp.c b/src/amd/common/ac_cmdbuf_cp.c
 index 6772dcc..a8eaf10 100644
 --- a/src/amd/common/ac_cmdbuf_cp.c

@@ -69,7 +69,7 @@ enum CardBy {
     List,
     /// The title's call each command was issued under.
     Call,
-    /// With --deep only: how long each stage's waves were in flight.
+    /// With --deep and driver counters, how long each stage's waves were in flight.
     Stage,
     /// Whose the command is: the title's own work, what we add, the upscaler's library.
     Owner,
@@ -180,7 +180,7 @@ enum Command {
         /// Only the commands where this holds, like kind=dispatch, shader~Gather, queue~compute or ms>0.5; given again, all hold.
         #[arg(long = "where", value_name = "FIELD=VALUE")]
         filters: Vec<String>,
-        /// Only the deep frames, each command alone on the card, with what the card counted for it.
+        /// Show deep frames, with isolated commands and counters when the driver supports them.
         #[arg(long)]
         deep: bool,
         #[arg(short = 'n', long, default_value_t = 30)]

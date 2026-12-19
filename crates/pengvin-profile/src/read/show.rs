@@ -410,7 +410,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
         let _ = writeln!(out, "! {warning}");
     }
     if times.count == 0 {
-        let _ = writeln!(out, "frames   {}", if inside.is_empty() { "none in this interval" } else { "only isolated or settling frames; use limits to inspect them" });
+        let _ = writeln!(out, "frames   {}", if inside.is_empty() { "none in this interval" } else { "only deep or settling frames; use limits to inspect them" });
     } else {
         let _ = writeln!(
             out,
@@ -461,7 +461,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
         let settling = inside.len() - times.count - whys.values().sum::<usize>();
         if settling > 0 { whys.insert("settling", settling); }
         let whys: Vec<String> = whys.iter().map(|(why, count)| format!("{why} ×{count}")).collect();
-        let _ = writeln!(out, "timing   {} frames excluded ({}); gpu --deep and mem --deep read isolated frames", inside.len() - times.count, whys.join(", "));
+        let _ = writeln!(out, "timing   {} frames excluded ({}); gpu --deep and mem --deep read deep frames", inside.len() - times.count, whys.join(", "));
     }
     if !system.is_empty() {
         let _ = writeln!(out, "system   {}", system.join(" · "));

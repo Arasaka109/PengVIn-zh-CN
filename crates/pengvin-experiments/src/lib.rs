@@ -642,7 +642,7 @@ impl Spec {
             ensure!(inputs.iter().all(|i| i["view_checks"] == true && i["instruments"] == true),
                 "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
             if settings.scenario == model::Scenario::RushHour {
-                model::RUSH_HOUR
+                model::FULL_RUSH_HOUR
             } else {
                 model::VERIFIED
             }
@@ -994,6 +994,7 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
         diagnostics,
     } = cli.command
     {
+        pengvin_link::Access::check()?;
         storage::folder(&path)?;
         let key: iroh::SecretKey = match key_file {
             Some(file) => std::fs::read_to_string(file)?.trim().parse()?,
@@ -1055,6 +1056,9 @@ async fn dispatch(
             let host = host::Host::open(&path)?;
             let mut spec = host.experiment(id)?;
             spec.authenticate(id, false)?;
+            if spec.settings.scenario == model::Scenario::RushHour {
+                spec.min_protocol = spec.min_protocol.max(model::FULL_RUSH_HOUR);
+            }
             if abba {
                 ensure!(spec.plan.variants.len() == 2, "ABBA requires two variants");
                 spec.plan.order = vec![0, 1, 1, 0];

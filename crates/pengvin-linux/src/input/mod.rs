@@ -1,5 +1,6 @@
 
 pub mod audio;
+pub mod icons;
 pub mod pad;
 pub mod report;
 pub mod steam;

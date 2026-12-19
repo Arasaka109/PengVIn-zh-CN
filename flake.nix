@@ -63,6 +63,12 @@
         zstd
       ];
 
+      # What `pengvin setup` builds AMD Ray Regeneration's denoiser against (apps/pengvin/src/setup/rr.rs).
+      rrLibs = with pkgs; [
+        vulkan-headers
+        vulkan-loader
+      ];
+
       # What `pengvin setup` and `pengvin run` start by name.
       runtimeTools = with pkgs; [
         experimentRust
@@ -70,6 +76,7 @@
         binutils
         bison
         bubblewrap
+        cmake
         coreutils
         curl
         flex
@@ -105,10 +112,12 @@
       # A RADV built by `pengvin setup` gets this runpath, so it loads without LD_LIBRARY_PATH.
       mesaRunpath = "-Wl,-rpath,${lib.makeLibraryPath mesaLibs}";
 
-      pkgConfigPath = lib.concatMapStringsSep ":" (dir: lib.makeSearchPathOutput "dev" dir mesaLibs) [
-        "lib/pkgconfig"
-        "share/pkgconfig"
-      ];
+      pkgConfigPath =
+        lib.concatMapStringsSep ":" (dir: lib.makeSearchPathOutput "dev" dir (mesaLibs ++ rrLibs))
+          [
+            "lib/pkgconfig"
+            "share/pkgconfig"
+          ];
 
       # pengvin-kernel's build.rs runs `clang -target bpf`, which nixpkgs' wrapped clang cannot do.
       bpfClang = pkgs.writeShellScriptBin "clang" ''
@@ -151,8 +160,9 @@
           wrapProgram $out/bin/pengvin \
             --suffix PATH : ${lib.makeBinPath runtimeTools} \
             --suffix PKG_CONFIG_PATH : ${pkgConfigPath} \
-            --suffix CPATH : ${lib.makeSearchPathOutput "dev" "include" mesaLibs} \
-            --suffix LIBRARY_PATH : ${lib.makeLibraryPath mesaLibs} \
+            --suffix CPATH : ${lib.makeSearchPathOutput "dev" "include" (mesaLibs ++ rrLibs)} \
+            --suffix LIBRARY_PATH : ${lib.makeLibraryPath (mesaLibs ++ rrLibs)} \
+            --suffix CMAKE_PREFIX_PATH : ${lib.concatMapStringsSep ":" toString rrLibs} \
             --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runLibs} \
             --prefix LDFLAGS " " "${mesaRunpath}"
         '';
@@ -173,7 +183,7 @@
 
       devShells.${system}.default = pkgs.mkShell {
         packages = [ bpfClang ] ++ runtimeTools ++ [ pkgs.spirv-tools ];
-        buildInputs = mesaLibs ++ [ pkgs.libbpf ];
+        buildInputs = mesaLibs ++ rrLibs ++ [ pkgs.libbpf ];
 
         shellHook = ''
           export LDFLAGS="${mesaRunpath}''${LDFLAGS:+ $LDFLAGS}"

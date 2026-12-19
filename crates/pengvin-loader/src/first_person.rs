@@ -90,6 +90,7 @@
 //! switch lets the title line up a shot along the cue ([`pool`]). Where a context of the title's
 //! gives the eye no offset (dancing at a radio), it keeps the one it has on foot ([`eye`]),
 //! and the body dances as in third person, not the title's first-person variant ([`body`]).
+//! The gas can is held on foot as in third person, so RB pours ([`gas_can`]).
 //!
 //! The log says what the hook saw: each step it asks, with the View action pressed; a View press
 //! that asks nothing, once per View and context seen, the first few, with the context's flags;
@@ -114,6 +115,7 @@ use crate::frame_rate::Patched;
 mod body;
 mod camera_fade;
 mod eye;
+mod gas_can;
 mod look_lift;
 mod phone_blend;
 mod pool;
@@ -801,30 +803,19 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
             "aiming at pool keeps the first-person camera",
         )?;
     }
+    // SAFETY: the caller's promise; the lift and the body after the eye's push is patched.
+    apply_with_eye(
+        || unsafe { eye::apply(base, size) },
+        || unsafe { look_lift::apply(base, size) },
+        || unsafe { body::apply(base, size) },
+    )?;
     // SAFETY: the caller's promise.
-    let eye = unsafe { eye::apply(base, size) };
-    if report(
-        "the eye in front of the head where a context gives it no offset (dancing at a radio)",
-        eye::SITE,
-        eye,
-        "dancing at a radio puts the eye inside the neck",
-    )? {
-        // SAFETY: the caller's promise; the eye's push is patched.
-        let lift = unsafe { look_lift::apply(base, size) };
-        report(
-            "on a two-wheeler the eye rises only for a look far to the side, by what clears the shoulder",
-            look_lift::SITE,
-            lift,
-            "on a two-wheeler the eye rises and falls by half a metre as the look turns",
-        )?;
-    }
-    // SAFETY: the caller's promise.
-    let body = unsafe { body::apply(base, size) };
+    let can = unsafe { gas_can::apply(base, size) };
     report(
-        "the body dances at a radio as in third person, not a first-person variant",
-        body::SITE,
-        body,
-        "dancing at a radio leaves the body standing still in first person",
+        "the gas can pours in first person as in third person",
+        gas_can::SITE,
+        can,
+        "in first person the gas can only throws",
     )?;
     // SAFETY: the caller's promise.
     let eased = unsafe { phone_blend::apply(base, size) };
@@ -851,6 +842,37 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
         LIST_CALL + LIST_CALL_AT,
         listed,
         "not listed in the camera menu; in first person it lights the camera it came from",
+    )?;
+    Ok(())
+}
+
+/// Patches the eye, then the two that work only through its push, each whether the other went in
+/// or not: the lift on a two-wheeler, from what the push notes, and the body at the radio, which
+/// asks the push whether it left the dance's offset out. Neither goes in without the eye's.
+fn apply_with_eye(
+    eye: impl FnOnce() -> Result<Patched, DetourError>,
+    lift: impl FnOnce() -> Result<Patched, DetourError>,
+    body: impl FnOnce() -> Result<Patched, DetourError>,
+) -> Result<(), DetourError> {
+    if !report(
+        "the eye in front of the head where a context gives it no offset (dancing at a radio)",
+        eye::SITE,
+        eye(),
+        "dancing at a radio puts the eye inside the neck, and the body stands still",
+    )? {
+        return Ok(());
+    }
+    report(
+        "on a two-wheeler the eye rises only for a look far to the side, by what clears the shoulder",
+        look_lift::SITE,
+        lift(),
+        "on a two-wheeler the eye rises and falls by half a metre as the look turns",
+    )?;
+    report(
+        "the body dances at a radio as in third person, not a first-person variant",
+        body::SITE,
+        body(),
+        "dancing at a radio leaves the body standing still in first person",
     )?;
     Ok(())
 }

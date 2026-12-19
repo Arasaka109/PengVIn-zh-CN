@@ -209,7 +209,7 @@ fn tile(installed: &[ModEntry], id: &str, name: &str, icon: Option<&Image>) -> B
 
 impl App {
     pub(super) fn browser_source(&self) -> SourceKind {
-        SourceKind::pick(self.state.borrow().diagnostics)
+        SourceKind::GtaHub
     }
 
     pub(super) fn browser_open(&self) {
@@ -234,20 +234,6 @@ impl App {
             _ => HashMap::new(),
         };
         shelf.browser.statuses = statuses;
-    }
-
-    /// Called when Developer settings are toggled so the browser switches between Radicle and GitHub.
-    pub(crate) fn browser_source_changed(&self) {
-        let ui = self.mods_ui();
-        let source = self.browser_source();
-        ui.set_browser_source(s(source.label()));
-        if ui.get_browsing() {
-            self.browser_refresh();
-        } else {
-            let mut shelf = self.mods.borrow_mut();
-            shelf.browser.snapshot = None;
-            shelf.browser.statuses.clear();
-        }
     }
 
     /// Reloads the catalog and the added sources. Allowed while a load runs: this one replaces it.

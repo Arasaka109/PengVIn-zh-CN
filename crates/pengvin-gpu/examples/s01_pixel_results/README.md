@@ -1,6 +1,6 @@
 # S01 pixel audit on RX 7900 XTX
 
-Refs [#2535](https://github.com/lobomfz/PengVIn/issues/2535).
+Refs #2535.
 This is evidence for the GFX11 raw-buffer descriptor correction in
 `vehicle.frag`. It does not enable a native shader selector. The image descriptor
 path stays unchanged on GFX11; raw buffer descriptors use `0x30016fac`.
@@ -45,7 +45,7 @@ or full-program performance claim. S12 timing is not included in this result.
 ## Parity and provenance
 
 The procedural fixture comes from the maintainer's
-[handoff](https://github.com/lobomfz/PengVIn/issues/2535#issuecomment-7715762028).
+handoff in #2535.
 `s01_fixture/scene.rs`, `edge.rs`, `skin.rs` and `compare.rs` are unchanged;
 `extra.rs` and `replay-excerpts.rs` preserve the remaining handoff source.
 `fixture-sha256.json` records our extracted files, not a separately supplied

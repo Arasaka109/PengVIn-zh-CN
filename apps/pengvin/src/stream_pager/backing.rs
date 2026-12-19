@@ -1207,10 +1207,21 @@ impl<V: Views> ProviderBacking<V> {
 
     pub(crate) fn cold_blocks(&self, limit: usize) -> Vec<Victim> {
         let now = Instant::now();
-        let idle = self.blocks.iter()
-            .filter(|(_, b)| b.live == 0 && !b.stuck && b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
-            .map(|(&index, b)| Victim::Block(index, b.idle_since));
-        Victim::oldest(idle.collect(), limit)
+        let mut idle: Vec<_> = self.blocks.iter()
+            .filter(|(_, b)| {
+                b.live == 0 && !b.stuck
+                    && (!b.used || b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
+            })
+            .collect();
+        if idle.len() > limit {
+            idle.select_nth_unstable_by_key(limit, |&(&index, b)| {
+                let cpu = b.kind != Kind::Gpu;
+                let far_end = if cpu { usize::MAX - index } else { index };
+                (b.used.then_some(b.idle_since), b.vram, cpu, far_end)
+            });
+            idle.truncate(limit);
+        }
+        idle.into_iter().map(|(&index, b)| Victim::Block(index, b.idle_since)).collect()
     }
 
     /// Up to `n` idle pools (blocks no live page uses, page pools not mapped), idle longest

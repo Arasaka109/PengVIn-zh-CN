@@ -74,6 +74,7 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn getcontext(ucp: *mut UContext) -> c_int;
+    fn syscall(number: c_long, ...) -> c_long;
     fn makecontext(ucp: *mut UContext, func: extern "C" fn(), argc: c_int, ...);
     fn swapcontext(oucp: *mut UContext, ucp: *const UContext) -> c_int;
 }
@@ -132,6 +133,46 @@ impl Stack {
     fn usable_ptr(&self) -> *mut c_void {
         // SAFETY: `guard < total`, so `base + guard` is the start of the writable stack region.
         unsafe { self.base.as_ptr().add(self.guard) }.cast()
+    }
+
+    /// The writable stack's low and high ends.
+    fn bounds(&self) -> (usize, usize) {
+        let low = self.usable_ptr() as usize;
+        (low, low + self.usable)
+    }
+}
+
+/// Publishes `[low, high)` as this thread's stack and returns the bounds it had, if it has any.
+pub type SwapStackBounds = unsafe fn(low: usize, high: usize) -> Option<(usize, usize)>;
+
+/// The title keeps a thread's stack bounds in its TEB (NtTib.StackBase at +0x08, StackLimit at
+/// +0x10, the TEB's own address at +0x30), which a title thread's GS names. Its stack probe
+/// (`__chkstk`) walks a large frame down from StackLimit one page at a time, so a native called on
+/// a fiber with the thread's own bounds still there probed the pages below the thread's stack
+/// instead of the fiber's, and faulted on its guard page: a vehicle create, a ground probe or a
+/// seat change from the menu stopped the title. Threads without a TEB have nothing to swap.
+///
+/// # Safety
+/// `[low, high)` must bound the stack running while the swapped bounds stay published.
+pub unsafe fn swap_teb_stack(low: usize, high: usize) -> Option<(usize, usize)> {
+    const SYS_ARCH_PRCTL: c_long = 158;
+    const ARCH_GET_GS: c_int = 0x1004;
+    let mut teb = 0usize;
+    // SAFETY: arch_prctl only writes the GS base into `teb`.
+    if unsafe { syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &raw mut teb) } != 0 || teb == 0 {
+        return None;
+    }
+    let tib = teb as *mut usize;
+    // SAFETY: a non-zero GS base on this thread is the TEB PengVIn mapped for it; its self pointer
+    // tells it from anything else, and only this thread writes its stack bounds.
+    unsafe {
+        if tib.add(6).read() != teb {
+            return None;
+        }
+        let previous = (tib.add(2).read(), tib.add(1).read());
+        tib.add(2).write(low);
+        tib.add(1).write(high);
+        Some(previous)
     }
 }
 
@@ -193,7 +234,7 @@ extern "C" fn fiber_trampoline() {
 }
 
 struct Fiber {
-    _stack: Stack,
+    stack: Stack,
     ctx: Box<UContext>,
     entry: FiberFn,
     user: usize,
@@ -218,7 +259,7 @@ impl Fiber {
         // SAFETY: `ctx` was initialized by `getcontext` with a valid writable stack.
         unsafe { makecontext(&raw mut *ctx, fiber_trampoline, 0) };
         Some(Box::new(Self {
-            _stack: stack,
+            stack,
             ctx,
             entry,
             user,
@@ -299,6 +340,7 @@ fn unpack_handle(handle: u64) -> Option<(usize, u32)> {
 
 pub struct Scheduler {
     state: Mutex<State>,
+    swap_stack: SwapStackBounds,
 }
 
 impl Default for Scheduler {
@@ -309,8 +351,14 @@ impl Default for Scheduler {
 
 impl Scheduler {
     pub const fn new() -> Self {
+        Self::with_stack_bounds(swap_teb_stack)
+    }
+
+    /// A scheduler that publishes each fiber's stack through `swap_stack` for its turn.
+    pub const fn with_stack_bounds(swap_stack: SwapStackBounds) -> Self {
         Self {
             state: Mutex::new(State::new()),
+            swap_stack,
         }
     }
 
@@ -441,10 +489,17 @@ impl Scheduler {
             active_set(&raw mut call);
             let guard = ActiveGuard(prev);
 
+            let (low, high) = fiber.stack.bounds();
+            // SAFETY: `[low, high)` is the fiber's stack, the only one running until it yields.
+            let thread_stack = unsafe { (self.swap_stack)(low, high) };
             // SAFETY: `call.sched_ctx` stays pinned on this stack frame for the duration of the
             // fiber turn, and `fiber_ctx` points to the heap-pinned `Box<UContext>` of `fiber`.
             unsafe {
                 swapcontext(&raw mut call.sched_ctx, fiber_ctx);
+            }
+            if let Some((low, high)) = thread_stack {
+                // SAFETY: back on this thread's own stack, the bounds it had before the turn.
+                let _ = unsafe { (self.swap_stack)(low, high) };
             }
             drop(guard);
 
@@ -651,6 +706,64 @@ mod tests {
             "slot reusable after cancel"
         );
         sched.cancel_all();
+    }
+
+    #[test]
+    fn a_fiber_runs_with_its_own_stack_published_as_the_thread_s() {
+        thread_local! {
+            static BOUNDS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+        }
+        #[inline(never)]
+        fn bounds() -> Option<(usize, usize)> {
+            BOUNDS.get()
+        }
+        unsafe fn swap(low: usize, high: usize) -> Option<(usize, usize)> {
+            let previous = bounds()?;
+            BOUNDS.set(Some((low, high)));
+            Some(previous)
+        }
+        #[derive(Default)]
+        struct Seen {
+            bounds: Cell<Option<(usize, usize)>>,
+            stack: Cell<usize>,
+        }
+        extern "C" fn record(user: usize) {
+            // SAFETY: points to the test's `Seen` for the duration of the synchronous tick.
+            let seen = unsafe { &*(user as *const Seen) };
+            let here = 0u8;
+            seen.stack
+                .set(std::hint::black_box(&raw const here) as usize);
+            seen.bounds.set(bounds());
+        }
+
+        let thread = (0x1000, 0x9000);
+        // (case, the thread's bounds before the turn)
+        for (name, before) in [
+            ("a thread with bounds", Some(thread)),
+            ("a thread without", None),
+        ] {
+            BOUNDS.set(before);
+            let seen = Seen::default();
+            let sched = Scheduler::with_stack_bounds(swap);
+            sched.spawn(record, (&raw const seen) as usize).unwrap();
+            sched.tick(0.0);
+            assert_eq!(
+                BOUNDS.get(),
+                before,
+                "{name}: the thread's bounds after the turn"
+            );
+            match (before, seen.bounds.get()) {
+                (Some(_), Some((low, high))) => {
+                    assert!(
+                        (low..high).contains(&seen.stack.get()),
+                        "{name}: {low:#x}..{high:#x}"
+                    );
+                    assert_ne!((low, high), thread, "{name}");
+                }
+                (None, None) => {}
+                (_, during) => panic!("{name}: {during:x?} during the turn"),
+            }
+        }
     }
 
     #[test]

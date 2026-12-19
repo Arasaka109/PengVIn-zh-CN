@@ -1,7 +1,7 @@
 # S12 pixel audit on RX 7900 XTX
 
-Refs [#2535](https://github.com/lobomfz/PengVIn/issues/2535), following the
-[separate S12 assignment](https://github.com/lobomfz/PengVIn/issues/2535#issuecomment-7716331518).
+Refs #2535, following the
+separate S12 assignment there.
 This measures the shared livery-off pixel with S12's own production translated
 mesh and skinned inputs. It does not enable a native selector.
 

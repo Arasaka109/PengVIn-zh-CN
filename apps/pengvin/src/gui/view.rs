@@ -197,7 +197,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
-        "display.fsr_paced" => fsr_gen && !mfg,
+        "display.fsr_paced" => fsr_gen && !mfg && !display.hud,
         "display.mfg_lean" | "display.mfg_decisive" => mfg,
         "discord.custom_icon" | "discord.custom_small_icon" => {
             resolved.settings.discord.icon == settings::DiscordIcon::Custom
@@ -954,10 +954,14 @@ pub fn setup_failure(step: &mut StepItem, failure: &Failure) {
     step.state = StepState::Failed;
     step.meta = match failure {
         Failure::Packages(missing) => {
-            if let Some(command) = &missing.command {
-                step.install_command = s(install::from_host(command));
+            step.install_command = missing
+                .command
+                .as_deref()
+                .map_or_else(SharedString::default, |command| s(install::from_host(command)));
+            match &missing.note {
+                Some(note) => s(format!("Missing: {}\n{note}", missing.names)),
+                None => s(format!("Missing: {}", missing.names)),
             }
-            s(format!("Missing: {}", missing.names))
         }
         Failure::Requirement(_) if step.component == Component::Mesa => {
             s("Couldn’t create the Python virtual environment. See the installation log.")
@@ -1226,5 +1230,30 @@ mod tests {
                 (current.as_float(), label),
             );
         }
+    }
+
+    #[test]
+    fn setup_failure_clears_install_command_and_shows_note_when_no_command_applies() {
+        let mut step = StepItem {
+            component: Component::Mesa,
+            title: s("Patched RADV"),
+            state: StepState::Running,
+            meta: SharedString::default(),
+            install_command: s("sudo dnf install gcc-c++"),
+            progress: 0.0,
+        };
+        let failure = Failure::Packages(Box::new(crate::run::failure::MissingPackages {
+            message: "mesa: install first: c++\n  Run PengVIn in a Distrobox (install.sh sets one up).".into(),
+            names: "c++, ninja".into(),
+            command: None,
+            note: Some("Run PengVIn in a Distrobox (install.sh sets one up).".into()),
+        }));
+        setup_failure(&mut step, &failure);
+        assert_eq!(step.state, StepState::Failed);
+        assert_eq!(step.install_command.as_str(), "");
+        assert_eq!(
+            step.meta.as_str(),
+            "Missing: c++, ninja\nRun PengVIn in a Distrobox (install.sh sets one up)."
+        );
     }
 }

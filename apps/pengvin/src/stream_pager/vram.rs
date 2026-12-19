@@ -87,7 +87,7 @@ fn card_of(w: &Windows, a: usize) -> Option<usize> {
 /// The live chunk `[at, at + len)` is final: the card copies its bytes into card memory at the
 /// next prologue (`pengvin_gpu::pager_vram::place`), counted under `site` (0 placement, 1 fix-up,
 /// 2 a later placement).
-pub(super) fn place(at: usize, len: usize, site: usize) {
+pub(super) fn place(placement: ledger::Placement, site: usize) {
     let Some(w) = ledger::windows() else {
         return;
     };
@@ -95,7 +95,8 @@ pub(super) fn place(at: usize, len: usize, site: usize) {
     // copy, and a release (which takes the record out under it, then cancels) comes either before
     // (nothing queued) or after (it drops the copy).
     ledger::ledger(|l| {
-        let Some(record) = l.record_mut(at, len) else { return };
+        let Some(record) = l.record_mut(placement) else { return };
+        let (at, len) = (placement.at, record.len);
         let placed = unsafe { pengvin_gpu::pager_vram::place(at, w.b_of(at), len) };
         let (done, outside) = (placed.card + placed.cpu, placed.outside);
         record.copied = done != 0;

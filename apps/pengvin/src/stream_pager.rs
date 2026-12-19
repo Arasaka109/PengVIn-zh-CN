@@ -395,19 +395,30 @@ impl<H: Host> StreamPagerOwner<H> {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn release(
         &mut self,
         counters: &mut impl Counters,
         map: &[u8],
     ) -> Option<ReleaseReport> {
+        self.release_with(counters, map, |_, _| {})
+    }
+
+    pub(crate) fn release_with(
+        &mut self,
+        counters: &mut impl Counters,
+        map: &[u8],
+        on_retire_physical: impl FnMut(usize, usize),
+    ) -> Option<ReleaseReport> {
         let mut chunks = map_chunks(map)?;
-        Some(self.free_map_reporting(
+        Some(self.free_map_reporting_with(
             counters,
             &FreedMap {
                 virtuals: chunks.by_ref().take(usize::from(map[0])).collect(),
                 physicals: chunks.collect(),
                 kept: u16::from_le_bytes(map[2..4].try_into().unwrap()),
             },
+            on_retire_physical,
         ))
     }
 
@@ -444,18 +455,30 @@ impl<H: Host> StreamPagerOwner<H> {
     }
 
     /// The return of a range [`Self::allocate_range`] handed out (`+0x41dbe0`).
+    #[cfg(test)]
     pub(crate) fn release_range(
         &mut self,
         counters: &mut impl Counters,
         at: usize,
         size: u64,
     ) -> ReleaseReport {
-        self.free_map_reporting(
+        self.release_range_with(counters, at, size, |_, _| {})
+    }
+
+    pub(crate) fn release_range_with(
+        &mut self,
+        counters: &mut impl Counters,
+        at: usize,
+        size: u64,
+        on_retire_physical: impl FnMut(usize, usize),
+    ) -> ReleaseReport {
+        self.free_map_reporting_with(
             counters,
             &FreedMap {
                 physicals: vec![(at, size)],
                 ..Default::default()
             },
+            on_retire_physical,
         )
     }
 
@@ -539,7 +562,17 @@ impl<H: Host> StreamPagerOwner<H> {
 
     /// None delegates an out-of-arena address to its stock owner. An in-arena
     /// return must name a direct tiny hand-out, never a slab backing or slot interior.
+    #[cfg(test)]
     fn release_tiny(&mut self, counters: &mut impl Counters, at: usize) -> Option<bool> {
+        self.release_tiny_with(counters, at, |_, _| {})
+    }
+
+    fn release_tiny_with(
+        &mut self,
+        counters: &mut impl Counters,
+        at: usize,
+        on_retire_physical: impl FnMut(usize, usize),
+    ) -> Option<bool> {
         if !self.arena.contains(&at) {
             return None;
         }
@@ -553,12 +586,13 @@ impl<H: Host> StreamPagerOwner<H> {
         } else {
             map.virtuals.push(chunk);
         }
-        Some(self.free_map(counters, &map))
+        Some(self.free_map_reporting_with(counters, &map, on_retire_physical).refused.is_empty())
     }
 
     /// Returns each hand-out only after its writers and source readers drain.
     /// Trim closes the tail at once while the retained prefix keeps its identity.
     /// True when every chunk was given back as the map names it.
+    #[cfg(test)]
     pub(crate) fn free_map(&mut self, counters: &mut impl Counters, map: &FreedMap) -> bool {
         self.free_map_reporting(counters, map).refused.is_empty()
     }
@@ -566,10 +600,23 @@ impl<H: Host> StreamPagerOwner<H> {
     /// [`Self::free_map`], chunk by chunk: a chunk that does not name a live hand-out as it was
     /// given is left with the owner (a leak the stats show, never a reuse of bytes the title may
     /// still use) and reported with why and what the owner holds there; the others go back.
+    #[cfg(test)]
     pub(crate) fn free_map_reporting(
         &mut self,
         counters: &mut impl Counters,
         map: &FreedMap,
+    ) -> ReleaseReport {
+        self.free_map_reporting_with(counters, map, |_, _| {})
+    }
+
+    /// Like [`Self::free_map_reporting`], invoking `on_retire_physical(start, len)` for each
+    /// physical hand-out actually retired whole, before its reuse fence is taken or its backing
+    /// is settled. Virtual chunks, refused chunks, and incomplete partial returns are skipped.
+    pub(crate) fn free_map_reporting_with(
+        &mut self,
+        counters: &mut impl Counters,
+        map: &FreedMap,
+        mut on_retire_physical: impl FnMut(usize, usize),
     ) -> ReleaseReport {
         let mut report = ReleaseReport::default();
         // A page count trims the last virtual chunk; with none, it names nothing.
@@ -639,6 +686,9 @@ impl<H: Host> StreamPagerOwner<H> {
                             (chunk, vec![])
                         };
                         seen.insert(start);
+                        if gpu {
+                            on_retire_physical(start, handout.len);
+                        }
                         returns.push(Return {
                             at: start,
                             id: handout.id,
@@ -678,6 +728,9 @@ impl<H: Host> StreamPagerOwner<H> {
             } else {
                 (vec![(at, handout.size)], vec![])
             };
+            if gpu {
+                on_retire_physical(at, handout.len);
+            }
             returns.push(Return {
                 at,
                 id: handout.id,
@@ -1642,5 +1695,149 @@ mod tests {
         assert_eq!(owner.census().regions, [1, 1, 1]);
         // Too late once anything was handed out.
         assert!(!owner.keep_kinds_apart(Box::new(|| Box::new(|| true))));
+    }
+
+    #[test]
+    fn partial_and_refused_physical_releases_keep_vram_ledger_records_intact() {
+        let mut owner = owner(2, false);
+        let mut budget = Budget::default();
+        let mut ledger = ledger::Ledger::default();
+
+        // Allocate a multi-slot physical chunk, a virtual chunk, and a direct physical tiny chunk.
+        let phys_len = 8 * SLOT;
+        let phys = owner
+            .alloc_map(
+                &mut budget,
+                &MapShape {
+                    physicals: vec![phys_len as u64],
+                    ..Default::default()
+                },
+            )
+            .unwrap()[0];
+        ledger.placed(phys, phys_len, true);
+
+        let virt = small(&mut owner, &mut budget, 4);
+        let tiny = owner.allocate_tiny(&mut budget, 0x400, true, false).unwrap();
+        ledger.placed(tiny, 0x400, true);
+
+        let retired = std::cell::RefCell::new(Vec::new());
+        let ledger = std::cell::RefCell::new(ledger);
+        let on_retire = |at: usize, len: usize| {
+            retired.borrow_mut().push((at, len));
+            ledger.borrow_mut().release_overlapping(at, len);
+        };
+
+        // Refused map releases (wrong size, wrong kind) must not evict the physical record.
+        let bad_size = owner.free_map_reporting_with(
+            &mut budget,
+            &FreedMap {
+                physicals: vec![(phys, (phys_len + SLOT) as u64)],
+                ..Default::default()
+            },
+            on_retire,
+        );
+        assert_eq!(bad_size.returned, 0);
+        assert_eq!(bad_size.refused.len(), 1);
+        assert!(retired.borrow().is_empty());
+        assert!(ledger.borrow().has_record(phys));
+
+        let bad_kind = owner.free_map_reporting_with(
+            &mut budget,
+            &FreedMap {
+                virtuals: vec![(phys, phys_len as u64)],
+                ..Default::default()
+            },
+            on_retire,
+        );
+        assert_eq!(bad_kind.returned, 0);
+        assert_eq!(bad_kind.refused.len(), 1);
+        assert!(retired.borrow().is_empty());
+        assert!(ledger.borrow().has_record(phys));
+
+        // Refused tiny releases (non-tiny chunk start and interior address) must not evict it.
+        assert_eq!(owner.release_tiny_with(&mut budget, phys, on_retire), Some(false));
+        assert_eq!(owner.release_tiny_with(&mut budget, phys + SLOT, on_retire), Some(false));
+        assert!(retired.borrow().is_empty());
+        assert!(ledger.borrow().has_record(phys));
+
+        // Refused range release over a mismatched extent must not evict it.
+        let bad_range = owner.release_range_with(&mut budget, phys, (phys_len + PAGE) as u64, on_retire);
+        assert_eq!(bad_range.returned, 0);
+        assert_eq!(bad_range.refused.len(), 1);
+        assert!(retired.borrow().is_empty());
+        assert!(ledger.borrow().has_record(phys));
+
+        // Virtual chunk release must not invoke the physical retirement callback.
+        let virt_report = owner.free_map_reporting_with(
+            &mut budget,
+            &FreedMap {
+                virtuals: vec![(virt, (4 * SLOT) as u64)],
+                ..Default::default()
+            },
+            on_retire,
+        );
+        assert_eq!(virt_report.returned, 1);
+        assert!(retired.borrow().is_empty());
+
+        // Partial physical release (tail half) keeps the chunk live and its VRAM record intact.
+        let half = 4 * SLOT;
+        let part1 = owner.free_map_reporting_with(
+            &mut budget,
+            &FreedMap {
+                physicals: vec![(phys + half, half as u64)],
+                ..Default::default()
+            },
+            on_retire,
+        );
+        assert_eq!((part1.parts, part1.returned, part1.refused.len()), (1, 0, 0));
+        assert!(retired.borrow().is_empty());
+        assert!(ledger.borrow().has_record(phys));
+        assert_eq!(ledger.borrow().copied_parts(phys..phys + phys_len), vec![phys..phys + phys_len]);
+
+        // Completing the partial physical release retires the whole chunk once and evicts it.
+        let part2 = owner.free_map_reporting_with(
+            &mut budget,
+            &FreedMap {
+                physicals: vec![(phys, half as u64)],
+                ..Default::default()
+            },
+            on_retire,
+        );
+        assert_eq!((part2.parts, part2.returned, part2.refused.len()), (1, 1, 0));
+        assert_eq!(*retired.borrow(), vec![(phys, phys_len)]);
+        assert!(!ledger.borrow().has_record(phys));
+
+        // A valid physical tiny release retires its record cleanly.
+        assert!(ledger.borrow().has_record(tiny));
+        assert_eq!(owner.release_tiny_with(&mut budget, tiny, on_retire), Some(true));
+        assert_eq!(*retired.borrow(), vec![(phys, phys_len), (tiny, SLOT)]);
+        assert!(!ledger.borrow().has_record(tiny));
+    }
+
+    #[test]
+    fn physical_retire_callback_runs_before_reuse_fence_snapshot() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let mut owner = owner(3 * GRAIN / PAGE, false);
+        let events_fence = events.clone();
+        assert!(owner.keep_kinds_apart(Box::new(move || {
+            events_fence.lock().unwrap().push("fence");
+            Box::new(|| true)
+        })));
+        let mut budget = Budget::default();
+        let at = physical(&mut owner, &mut budget);
+
+        let report = owner.free_map_reporting_with(
+            &mut budget,
+            &FreedMap {
+                physicals: vec![(at, PAGE as u64)],
+                ..Default::default()
+            },
+            |retired_at, retired_len| {
+                assert_eq!((retired_at, retired_len), (at, PAGE));
+                events.lock().unwrap().push("retire_ledger");
+            },
+        );
+        assert_eq!((report.returned, report.refused.len()), (1, 0));
+        assert_eq!(*events.lock().unwrap(), vec!["retire_ledger", "fence"]);
     }
 }

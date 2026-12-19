@@ -223,6 +223,14 @@ pub fn positions(n: usize, limit: usize, peak: usize) -> impl Iterator<Item = us
         }
     })
 }
+
+fn view_limit(settings: &Settings) -> usize {
+    match settings.scenario {
+        Scenario::RushHour => pengvin_core::measurement::rush_hour::DURATION as usize,
+        _ => 128,
+    }
+}
+
 impl Trace {
     pub fn compact(&mut self, limit: usize) {
         let n = self.frames_us.len().saturating_sub(1);
@@ -299,7 +307,7 @@ impl Trace {
                             .end_us
                             .is_some_and(|end| end <= v.start_us))
             })
-            && self.views.len() <= 128
+            && self.views.len() <= view_limit(s)
             && self
                 .views
                 .windows(2)
@@ -580,7 +588,7 @@ impl<'a> Capture<'a> {
         match event {
             Event::View(view) => {
                 ensure!(
-                    self.data.views.len() < 128 && view.valid(),
+                    self.data.views.len() < view_limit(self.s) && view.valid(),
                     "invalid camera reading"
                 );
                 self.data.views.push(view);

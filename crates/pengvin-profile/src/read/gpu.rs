@@ -300,12 +300,15 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
     if !card.calibrated && card.stamped_lists > 0 {
         return Err("the card's clock was never read beside ours, so its stamps have no time".to_owned());
     }
+    if ask.by == By::Stage && queries {
+        return Err("timestamp queries do not measure waves by stage".to_owned());
+    }
     if ask.by == By::Stage && !ask.deep {
         return Err("the card counts waves by stage in deep frames only: add --deep".to_owned());
     }
     if card.stamped_lists == 0 {
         let why = if queries {
-            "no timestamps returned for single-use lists; reusable lists were not measured"
+            "no GPU timestamps returned from the query pool"
         } else if card.lists.is_empty() {
             "no GPU samples: check profiling, calibrated clocks and driver timestamp support"
         } else {
@@ -347,7 +350,8 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
         if failed.is_some() || command.frame < first || command.frame > last {
             return;
         }
-        if command.isolated != ask.deep {
+        let deep = command.isolated || (queries && recording.is_deep(command.frame));
+        if deep != ask.deep {
             if !ask.deep {
                 left_out.insert(command.frame);
             }
@@ -550,7 +554,7 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
             "unstamped_commands": unstamped,
             "lists_never_run": card.unrun,
             "timing_source": source,
-            "single_use_only": queries,
+            "single_use_only": queries && !card.lists.values().any(|list| list.owner != 0 && list.stamped > 0),
             "reusable_recordings_skipped": card.reusable,
             "query_lists_pending_at_deadline": card.pending_queries,
             "query_lists_unreadable_at_retirement": card.failed_queries,
@@ -559,10 +563,14 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
     }
     let mut out = String::new();
     let queue_text: Vec<String> = queue_line.iter().map(|(queue, took)| format!("{queue} {}", ms(took / frames))).collect();
-    let deep_note = if ask.deep { ", deep: each command alone on the card" } else { "" };
+    let deep_note = match (ask.deep, queries) {
+        (true, false) => ", deep: each command alone on the card",
+        (true, true) => ", deep frames without command isolation or hardware counters",
+        _ => "",
+    };
     let _ = writeln!(out, "card {} ms a frame over {frames} frames{deep_note} · {source} · {}", ms(total / frames), queue_text.join(" · "));
     if queries {
-        let _ = writeln!(out, "Single-use lists only. Skipped {} reusable recordings. Times include work between measured commands.", card.reusable);
+        let _ = writeln!(out, "Skipped {} reusable recordings. Times include work between measured commands.", card.reusable);
     }
     let _ = writeln!(out, "{:>9} {:>7} {:>10} {:>16}  {}", "ms/frame", "share", "cmds/frame", "worst frame", ask.by.name());
     for (label, row) in sorted.iter().take(ask.limit) {
@@ -603,7 +611,8 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
         let _ = writeln!(out, "ms a stage's waves were in flight: a draw's pre-raster and pixel waves overlap, so the stages add past the card's time");
     }
     if !left_out.is_empty() {
-        let _ = writeln!(out, "{} deep frames left out, their commands ran one at a time: --deep reads them alone", left_out.len());
+        let note = if queries { "" } else { ", their commands ran one at a time" };
+        let _ = writeln!(out, "{} deep frames left out{note}: --deep reads them alone", left_out.len());
     }
     if unstamped > 0 || card.unrun > 0 {
         let _ = writeln!(out, "not stamped: {unstamped} commands, {} lists closed and never run", card.unrun);
@@ -771,7 +780,15 @@ mod tests {
         }
     }
 
-    fn write_recording(query_stamps: bool, repeat_submit_on_second_queue: bool) -> (TempFile, Recording) {
+    enum Timing {
+        Driver,
+        SingleUse,
+        DeepTitle,
+    }
+
+    fn write_recording(timing: Timing, repeat_submit_on_second_queue: bool) -> (TempFile, Recording) {
+        let query_stamps = !matches!(timing, Timing::Driver);
+        let deep = matches!(timing, Timing::DeepTitle);
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("pengvin-profile-card-test-{}-{id}.pvprof", std::process::id()));
@@ -809,8 +826,19 @@ mod tests {
         writer.rows(&queues, 1, 1000, 1000).unwrap();
 
         let mut lists = Rows::new(schema::fact_table(List::CODE).unwrap());
-        lists.row(&[1000, 1, 42, 10, 0x100, 0], &[]);
+        let (recorded, owner) = if deep { (9, 7) } else { (10, 0) };
+        lists.row(&[1000, 1, 42, recorded, 0x100, owner], &[]);
         writer.rows(&lists, 1, 1000, 1000).unwrap();
+
+        if deep {
+            let mut frames = Rows::new(&schema::FRAME_INDEX);
+            frames.row(&[10, 0], &[]);
+            frames.row(&[11, 3_000_000], &[]);
+            writer.rows(&frames, 1, 0, 3_000_000).unwrap();
+            let mut chosen = Rows::new(schema::fact_table(pengvin_probe::facts::Deep::CODE).unwrap());
+            chosen.row(&[1000, 1, 10, pengvin_probe::facts::DeepWhy::Every as u64], &[]);
+            writer.rows(&chosen, 1, 1000, 1000).unwrap();
+        }
 
         if repeat_submit_on_second_queue {
             let mut late = Rows::new(schema::fact_table(Submit::CODE).unwrap());
@@ -868,7 +896,7 @@ mod tests {
 
     #[test]
     fn first_submit_keeps_its_queue_and_frame_across_later_submits() {
-        let (_guard, recording) = write_recording(false, true);
+        let (_guard, recording) = write_recording(Timing::Driver, true);
         let card = recording.card();
         let list = card.lists.get(&42).expect("list 42");
         assert_eq!(list.queue, 1, "later submit must not overwrite first execution's queue");
@@ -877,8 +905,8 @@ mod tests {
 
     #[test]
     fn gpu_report_json_deep_and_perfetto_distinguish_query_stamps_from_driver_stamps() {
-        let (_q_guard, query_rec) = write_recording(true, false);
-        let (_d_guard, driver_rec) = write_recording(false, false);
+        let (_q_guard, query_rec) = write_recording(Timing::SingleUse, false);
+        let (_d_guard, driver_rec) = write_recording(Timing::Driver, false);
 
         let ask_text = Gpu { frames: None, deep: false, by: By::Kind, filters: &[], limit: 10, json: false };
         let q_text = gpu(&query_rec, &ask_text).expect("query text report");
@@ -900,11 +928,12 @@ mod tests {
         assert_eq!(d_json["timing_source"], "driver stamps");
         assert_eq!(d_json["single_use_only"], false);
 
-        let ask_deep = Gpu { deep: true, ..ask_text };
-        let q_deep_err = gpu(&query_rec, &ask_deep).unwrap_err();
-        let d_deep_err = gpu(&driver_rec, &ask_deep).unwrap_err();
-        assert!(q_deep_err.contains("timestamp queries"), "query deep error should explain query limitation: {q_deep_err}");
-        assert_ne!(q_deep_err, d_deep_err);
+        let (_guard, deep) = write_recording(Timing::DeepTitle, false);
+        let ask_deep = Gpu { deep: true, frames: Some((10, 10)), ..ask_json };
+        let report: Value = serde_json::from_str(&gpu(&deep, &ask_deep).unwrap()).unwrap();
+        assert_eq!(report["ms_a_frame"], 2.0);
+        assert_eq!(report["single_use_only"], false);
+        assert!(gpu(&deep, &Gpu { by: By::Stage, ..ask_deep }).is_err());
 
         let mut q_trace = Vec::new();
         super::super::perfetto(&query_rec, None, &mut q_trace).expect("query perfetto export");

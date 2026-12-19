@@ -138,7 +138,10 @@ fn staged(stage: external::Stage) -> Stage {
     match stage {
         external::Stage::Starting => Stage::Startup,
         external::Stage::Running => Stage::Running,
-        external::Stage::Exiting => Stage::Shutdown,
+        external::Stage::Exiting
+        | external::Stage::Suspending
+        | external::Stage::SavePending
+        | external::Stage::RelaunchFailed => Stage::Shutdown,
     }
 }
 
@@ -386,6 +389,67 @@ fn order(snapshot: &Snapshot) -> Vec<usize> {
     order
 }
 
+fn selected(snapshot: &Snapshot, modules: &Modules, hang: bool) -> (Vec<usize>, Vec<Walked>) {
+    let mut candidates = order(snapshot);
+    let crowded = hang && candidates.len() > THREADS;
+    if crowded {
+        let activity = |thread: &Seen| match thread.blocked {
+            Some(Syscall::Blocked { nr: Some(nr), .. }) if syscall_name(nr) == Some("ioctl") => 0,
+            Some(Syscall::Running) => 1,
+            _ => 2,
+        };
+        let compiler = candidates
+            .iter()
+            .copied()
+            .filter(|&i| snapshot.threads[i].name == "pengvin-compile")
+            .min_by_key(|&i| {
+                let thread = &snapshot.threads[i];
+                (thread.registers.is_none(), activity(thread))
+            });
+        candidates[1..].sort_by_key(|&index| {
+            let thread = &snapshot.threads[index];
+            let group = match thread.name.as_str() {
+                "pengvin-drain" | "pengvin-fences" | "pengvin-retire" | "pengvin-shown" => 0,
+                _ if Some(index) == compiler => 1,
+                "title thread" | "pengvin-compile" => 2 + activity(thread),
+                _ => 5,
+            };
+            (
+                thread.name != MAIN_THREAD,
+                thread.registers.is_none(),
+                group,
+            )
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut repeated = Vec::new();
+    let mut chosen = Vec::new();
+    for index in candidates {
+        let thread = &snapshot.threads[index];
+        let walk = walked(modules, thread);
+        if crowded && matches!(thread.name.as_str(), "title thread" | "pengvin-compile") {
+            let calls: Vec<_> = walk
+                .frames
+                .iter()
+                .take(OTHER_FRAMES)
+                .skip(usize::from(walk.frames.len() > 1))
+                .map(|p| p.pc.saturating_sub(u64::from(p.frame.function_offset)))
+                .collect();
+            if !seen.insert((&thread.name, calls)) {
+                if repeated.len() < THREADS {
+                    repeated.push((index, walk));
+                }
+                continue;
+            }
+        }
+        chosen.push((index, walk));
+        if chosen.len() == THREADS {
+            break;
+        }
+    }
+    chosen.into_iter().chain(repeated).take(THREADS).unzip()
+}
+
 fn told(captured: &Captured, crash: &Crash, threads: &[(usize, Walked)]) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -606,7 +670,7 @@ impl Collector {
     }
 
     pub fn exiting(&self) -> bool {
-        self.host.stage() == external::Stage::Exiting
+        staged(self.host.stage()) == Stage::Shutdown
     }
 
     fn drain(&self, state: &mut State, running: bool) -> bool {
@@ -678,11 +742,9 @@ impl Collector {
         let snapshot = &captured.snapshot;
         let modules = &captured.modules;
         let regions = process::regions(&snapshot.maps);
-        let order: Vec<usize> = order(snapshot).into_iter().take(THREADS).collect();
-        let mut walks: Vec<Walked> = order
-            .iter()
-            .map(|&index| walked(modules, &snapshot.threads[index]))
-            .collect();
+        let source = source_of(captured);
+        let hang = matches!(source, Source::Supervisor | Source::TitleWatchdog);
+        let (order, mut walks) = selected(snapshot, modules, hang);
         let aborted = captured
             .event
             .as_ref()
@@ -711,7 +773,6 @@ impl Collector {
                     .collect()
             })
             .unwrap_or_default();
-        let source = source_of(captured);
         let origin = safe::culprit(&first).map_or(Origin::Unknown, |frame| frame.origin);
         let gpu_wait = captured.gpu
             || captured
@@ -862,6 +923,12 @@ impl Collector {
             oom_kills: state.oom_kills,
             ..Memory::default()
         };
+        let subsystem = match (kind, self.host.stage()) {
+            (Kind::ShutdownFailure, external::Stage::Suspending) => "suspend",
+            (Kind::ShutdownFailure, external::Stage::SavePending) => "save",
+            (Kind::ShutdownFailure, external::Stage::RelaunchFailed) => "relaunch",
+            _ => "",
+        };
         let signature = safe::signature(kind, "", &[]);
         let mut related = state.related.clone();
         related.extend(self.bystander(None, state.alive.unwrap_or_default(), RELATED_WITHIN));
@@ -869,6 +936,7 @@ impl Collector {
             kind,
             signature,
             stage,
+            subsystem: subsystem.to_owned(),
             build_id: self.build_id(),
             memory: Some(memory),
             mod_faults,

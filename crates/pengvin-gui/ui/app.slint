@@ -16,8 +16,8 @@ export { Ink, Theme, Tone, Locale, RunStat, RunFact, RunScene, FrameBand }
 export { AskWindow } from "ask.slint";
 export { ShaderWindow, ShaderTotals } from "shaders.slint";
 
-export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, dev, privacy, reports }
-export enum Activity { idle, playing, setting-up, updating, previewing, benchmarking }
+export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, privacy, reports }
+export enum Activity { idle, playing, setting-up, updating, benchmarking }
 export enum ControllerFamily { disconnected, xbox, play-station, nintendo }
 export global Nav {
     in property <ControllerFamily> controller-family;
@@ -47,9 +47,6 @@ export struct TransferItem { group: string, key: string, title: string, detail: 
 export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
 export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string }
-
-// A pull request on the Dev builds page: picked ones in merge order, or one of the open ones a search found.
-export struct PullItem { number: int, title: string, meta: string, draft: bool, picked: bool }
 
 export struct BindingRow { index: int, action: string, context: string, key: string, choice: int }
 export struct AchievementItem { id: string, name: string, description: string, gamerscore: int, unlocked: bool, unlocked-at: string, progress: int, hidden: bool, revealed: bool, has-icon: bool, icon: image }
@@ -323,24 +320,6 @@ export global App {
     callback set-theme(Theme);
     callback open-run-log();
     callback edit-setting(string);
-    in property <bool> dev-pinned;
-    in property <string> dev-folder;
-    in property <string> dev-summary;
-    in property <[PullItem]> dev-picked;
-    // The open pull requests the search finds; all of them with no search.
-    in property <[PullItem]> dev-pulls;
-    in-out property <string> dev-query;
-    // A number the search holds that no open pull request has, offered to pick anyway; 0 for none.
-    in property <int> dev-other;
-    in property <bool> dev-loading;
-    in property <string> dev-status;
-    callback review-dev();
-    callback build-dev();
-    callback search-pulls(string);
-    callback refresh-pulls();
-    callback pick-pull(int);
-    callback drop-pull(int);
-    callback raise-pull(int);
 }
 
 component PlayStat inherits VerticalLayout {
@@ -367,7 +346,7 @@ component JobPill inherits Pressable {
         if App.activity == Activity.setting-up {
             App.open-setup();
         } else {
-            App.navigate(App.activity == Activity.playing ? (App.preparing ? Page.home : Page.logs) : App.activity == Activity.previewing ? Page.dev : App.activity == Activity.updating ? Page.updates : Page.benchmark);
+            App.navigate(App.activity == Activity.playing ? (App.preparing ? Page.home : Page.logs) : App.activity == Activity.updating ? Page.updates : Page.benchmark);
         }
     }
     Rectangle {
@@ -674,8 +653,7 @@ component HeaderDivider inherits Rectangle {
 
 component Header inherits Rectangle {
     height: Ink.header-height; background: Ink.page;
-    property <bool> showing-job: (App.page == Page.dev && App.activity == Activity.previewing)
-        || (App.page == Page.updates && App.activity == Activity.updating)
+    property <bool> showing-job: (App.page == Page.updates && App.activity == Activity.updating)
         || (App.setup-open && App.activity == Activity.setting-up)
         || (App.preparing && ((App.page == Page.home && App.activity == Activity.playing) || (App.page == Page.benchmark && App.benchmarking)));
     property <length> pad: Ink.page-padding - Ink.space-1;
@@ -1591,7 +1569,6 @@ component SettingsPage inherits Rectangle {
         PageHeader { title: "Settings";
             Action { label: "Setup"; icon: "box"; activate => { App.open-setup(); } }
             Action { label: "Updates and rollback"; icon: "download"; activate => { App.navigate(Page.updates); } }
-            Action { label: "Previews"; icon: "code"; activate => { App.navigate(Page.dev); } }
             Action { label: "Diagnostics"; icon: "activity"; activate => { App.navigate(Page.logs); } }
             Action { label: "Privacy"; icon: "shield"; activate => { App.navigate(Page.privacy); } }
         }
@@ -2209,98 +2186,6 @@ component PreviousBuilds inherits Card {
                 }
             }
         }
-    }
-}
-
-// One pull request: its number, title and who opened it, and the control for it.
-component PullRow inherits Rectangle {
-    in property <PullItem> item;
-    in property <bool> divider: true;
-    // Picked list: the place in the merge order, and the controls to move it up and drop it.
-    in property <int> order;
-    min-height: Ink.row-height-help;
-    if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
-    HorizontalLayout {
-        padding-left: Ink.space-2; padding-right: Ink.space-2; spacing: Ink.space-3;
-        MonoText { text: "#" + root.item.number; color: Ink.link; vertical-alignment: center; min-width: 52px; }
-        VerticalLayout {
-            alignment: center; spacing: 2px; horizontal-stretch: 1; padding-top: Ink.space-2; padding-bottom: Ink.space-2;
-            HorizontalLayout { spacing: Ink.space-2;
-                Text { text: root.item.title; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; horizontal-stretch: 1; }
-                if root.item.draft: Pill { label: "Draft"; variant: PillVariant.warn; }
-            }
-            if root.item.meta != "": Text { text: root.item.meta; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
-        }
-        if root.order > 1: VerticalLayout { alignment: center;
-            IconButton { icon: "arrow-up"; quiet: true; enabled: App.free; accessible-label: "Merge #" + root.item.number + " earlier"; activate => { App.raise-pull(root.item.number); } } }
-        if root.order > 0: VerticalLayout { alignment: center;
-            IconButton { icon: "x"; quiet: true; enabled: App.free; accessible-label: "Drop #" + root.item.number; activate => { App.drop-pull(root.item.number); } } }
-        if root.order == 0: VerticalLayout { alignment: center;
-            Action { label: root.item.picked ? "Picked" : "Pick"; icon: root.item.picked ? "check" : "plus";
-                kind: root.item.picked ? ActionKind.quiet : ActionKind.secondary; enabled: App.free;
-                activate => { if root.item.picked { App.drop-pull(root.item.number); } else { App.pick-pull(root.item.number); } } } }
-    }
-}
-
-component DevPage inherits Rectangle {
-    property <bool> busy: App.activity == Activity.previewing;
-    VerticalLayout {
-        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
-        spacing: Ink.space-4;
-        PageHeader { title: "Previews";
-            Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.settings); } }
-        }
-        Caption { text: "Building a preview runs unsigned code on this computer without replacing the installed release."; color: Ink.warn-text; }
-        HorizontalLayout {
-            spacing: Ink.space-5; vertical-stretch: 1;
-            Card {
-                width: 460px;
-                VerticalLayout {
-                    padding: Ink.space-4; spacing: Ink.space-3;
-                    HorizontalLayout { spacing: Ink.space-2;
-                        SectionTitle { text: "Merge order"; horizontal-stretch: 1; vertical-alignment: center; }
-                        Pill { label: App.dev-picked.length + " / 16"; }
-                    }
-                    MonoText { text: App.dev-summary; color: Ink.muted; overflow: elide; }
-                    ScrollView { vertical-stretch: 1; min-height: 80px;
-                        VerticalLayout { alignment: start; spacing: 0px;
-                            if App.dev-picked.length == 0: Caption { text: "Only main is selected."; color: Ink.disabled; }
-                            for p[i] in App.dev-picked: PullRow { item: p; order: i + 1; divider: i < App.dev-picked.length - 1; }
-                        }
-                    }
-                    if root.busy: HorizontalLayout { spacing: Ink.space-3;
-                        Caption { text: App.stopping ? "Cancelling…" : App.job; horizontal-stretch: 1; vertical-alignment: center; }
-                        StopAction {}
-                    }
-                    if !root.busy: HorizontalLayout { spacing: Ink.space-3;
-                        Action { label: App.dev-pinned ? "Recheck" : "Review revisions"; icon: "refresh"; enabled: App.free;
-                            kind: App.dev-pinned ? ActionKind.secondary : ActionKind.primary;
-                            activate => { App.review-dev(); } }
-                        if App.dev-pinned && App.dev-folder == "": Action { label: "Build preview"; icon: "code"; kind: ActionKind.primary; enabled: App.free; activate => { App.build-dev(); } }
-                        if App.dev-folder != "": Action { label: "Open folder"; icon: "folder"; kind: ActionKind.primary; enabled: App.free; activate => { App.open(App.dev-folder); } }
-                    }
-                }
-            }
-            Card {
-                horizontal-stretch: 1;
-                VerticalLayout {
-                    padding: Ink.space-4; spacing: Ink.space-3;
-                    HorizontalLayout { spacing: Ink.space-3;
-                        TextField { text <=> App.dev-query; placeholder: "Search by number, title, author or branch"; label: "Search pull requests"; horizontal-stretch: 1;
-                            edited(text) => { App.search-pulls(text); } }
-                        Action { label: "Refresh"; icon: "refresh"; enabled: !App.dev-loading; activate => { App.refresh-pulls(); } }
-                    }
-                    if App.dev-status != "": Caption { text: App.dev-status; }
-                    if App.dev-other > 0: PullRow {
-                        item: { number: App.dev-other, title: "Pull request #" + App.dev-other, meta: "Not among the open pull requests: closed, merged or not there", picked: false };
-                    }
-                    ListView { vertical-stretch: 1;
-                        for p[i] in App.dev-pulls: PullRow { item: p; divider: i < App.dev-pulls.length - 1; }
-                    }
-                }
-            }
-        }
-        if App.output-name == "preview" && App.output != "": LogPane { height: 140px; name: "Build log"; text: App.output; source: App.output-source; }
     }
 }
 
@@ -3413,7 +3298,7 @@ export component AppWindow inherits Window {
     // Each part's progress, 1 once the opening is over. On another page only the shell's fade counts.
     pure function part(run: float) -> float { root.intro-done ? 1 : root.intro-home ? run : root.shell-run }
     property <float> shell: root.intro-done ? 1 : root.intro-home ? 1 : root.shell-run;
-    property <bool> notices: App.activity != Activity.playing && App.page != Page.privacy && App.page != Page.reports && App.page != Page.bindings;
+    property <bool> notices: !Privacy.blocked && App.activity != Activity.playing && App.page != Page.privacy && App.page != Page.reports && App.page != Page.bindings;
     property <bool> notice-changed: root.notices && Privacy.changed && !Privacy.notice-hidden;
     property <bool> notice-news: root.notices && !root.notice-changed && Reports.news-id != "";
     property <bool> notice-offer: root.notices && !root.notice-changed && !root.notice-news && Reports.offer-title != "";
@@ -3482,10 +3367,12 @@ export component AppWindow inherits Window {
             } }
             if App.page == Page.experiments || Lab.ready || Dashboard.available: PageIn {
                 visible: App.page == Page.experiments;
-                if Lab.intro: ExperimentsIntro {}
-                if !Lab.intro: ExperimentsPage { free: App.free; active: App.page == Page.experiments; cancel: Nav.cancel; }
+                if Lab.intro || Privacy.blocked: ExperimentsIntro { privacy => { App.navigate(Page.privacy); } }
+                if !Lab.intro && !Privacy.blocked: ExperimentsPage {
+                    free: App.free; active: App.page == Page.experiments; cancel: Nav.cancel;
+                    privacy => { App.navigate(Page.privacy); }
+                }
             }
-            if App.page == Page.dev: PageIn { DevPage {} }
             if App.page == Page.benchmark: PageIn { BenchmarkPage {} }
             if App.page == Page.details: PageIn { BenchmarkDetailsPage {
                 id: App.benchmark-detail-id;

@@ -19,6 +19,7 @@ use pengvin_gui::{
     ExperimentMetric, ExperimentViews, FrameBand, FrameStatus, IndexRow, Lab, RunFact, RunOffer,
     RunResult, RunStatus, RunSteps, StudioMachine,
 };
+use pengvin_link::Access;
 use serde_json::Value;
 
 use super::{
@@ -1634,12 +1635,9 @@ impl App {
         });
         let me = self.clone();
         ui.on_browse(move || {
-            let ui = me.lab();
-            ui.set_intro(false);
-            if !ui.get_ready() && !ui.get_checking() && !ui.get_session().running {
-                me.experiment_command("refresh", "");
+            if me.save_access(Access::Experiments) == Access::Experiments {
+                me.browse_experiments();
             }
-            me.request_studio(Action::Refresh);
         });
         let me = self.clone();
         ui.on_command(move |kind, value| me.experiment_command(&kind, &value));
@@ -1695,6 +1693,14 @@ impl App {
         ui.on_run_filter(|items, query| filtered(items, query, |item| &item.search));
         ui.on_filter_offers(|items, query| filtered(items, query, |item| &item.search));
         ui.on_filter_results(|items, query| filtered(items, query, |item| &item.search));
+    }
+    pub(super) fn browse_experiments(&self) {
+        let ui = self.lab();
+        ui.set_intro(false);
+        if !ui.get_ready() && !ui.get_checking() && !ui.get_session().running {
+            self.experiment_command("refresh", "");
+        }
+        self.request_studio(Action::Refresh);
     }
     fn experiment_progress(
         &self,
@@ -1880,6 +1886,7 @@ impl App {
                 ui.set_checking(false);
             }
             Event::Closed(message) => {
+                self.read_access();
                 self.dismiss_experiment_detail();
                 self.experiments.borrow_mut().take();
                 self.experiment_event(Event::Idle);
@@ -1897,6 +1904,9 @@ impl App {
         }
     }
     pub(super) fn experiment_command(&self, kind: &str, value: &str) {
+        if self.privacy().get_blocked() || self.lab().get_intro() {
+            return;
+        }
         let ui = self.lab();
         if matches!(kind, "cache-size" | "clear-cache") {
             let clear = kind == "clear-cache";
@@ -1987,7 +1997,7 @@ impl App {
     }
     fn request_studio(&self, request: Action) -> bool {
         let ui = self.ui.global::<Dashboard>();
-        if ui.get_busy() {
+        if ui.get_busy() || self.privacy().get_blocked() {
             return false;
         }
         let mut data = self.studio_data.borrow_mut();

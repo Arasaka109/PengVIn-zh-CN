@@ -17,6 +17,7 @@ use super::ffi::{
 mod queries;
 
 pub(crate) use queries::stamping;
+pub use queries::{QueryGroup, QueryRun, query_copies};
 
 const CHUNK: u32 = DEEP_WORDS;
 const PER_BUFFER: u32 = 8192;
@@ -247,7 +248,9 @@ fn deep_now(probe: &Probe, frame: u64) -> u32 {
     };
     deep.chosen = why.is_some();
     if let Some(why) = why {
-        probe.lock.get_or_init(acquire);
+        if matches!(probe.stamper, Stamper::Driver { .. }) {
+            probe.lock.get_or_init(acquire);
+        }
         deep.slow = false;
         deep.last = frame;
         deep.bank = 1 + deep.bank % 3;
@@ -462,6 +465,10 @@ fn forget(probe: &Probe, list: u64) {
 }
 
 pub fn began(cmd: VkCommandBuffer, owner: u64, flags: u32) {
+    began_ordered(cmd, owner, flags, || None);
+}
+
+pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries: impl FnOnce() -> Option<u32>) {
     let Some(probe) = probe() else {
         return;
     };
@@ -482,16 +489,10 @@ pub fn began(cmd: VkCommandBuffer, owner: u64, flags: u32) {
     }
     let id = pengvin_probe::id();
     let frame = crate::frame::current();
-    let bank = match &probe.stamper {
-        Stamper::Driver { stamps, .. } => {
-            let bank = deep_now(probe, frame);
-            if bank != 0 {
-                stamps.reserve_deep();
-            }
-            bank
-        }
-        Stamper::Queries(_) => 0,
-    };
+    let bank = deep_now(probe, frame);
+    if bank != 0 && let Stamper::Driver { stamps, .. } = &probe.stamper {
+        stamps.reserve_deep();
+    }
     let old = cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd as u64, id);
     if let Some(old) = old {
         forget(probe, old);
@@ -500,7 +501,16 @@ pub fn began(cmd: VkCommandBuffer, owner: u64, flags: u32) {
     pengvin_probe::emit!(List { id, frame, driver: cmd as u64, owner });
     match &probe.stamper {
         Stamper::Driver { begin, .. } => unsafe { begin(cmd, id) },
-        Stamper::Queries(queries) => queries.began(cmd, id, flags == super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        Stamper::Queries(queries) => {
+            let usage = if flags == super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT {
+                queries::Usage::Single
+            } else if let Some(family) = order_queries() {
+                queries::Usage::Title { owner, frame, family }
+            } else {
+                queries::Usage::Unordered
+            };
+            queries.began(cmd, id, usage);
+        }
     }
 }
 
@@ -541,7 +551,11 @@ pub fn ray_build(cmd: VkCommandBuffer, top: bool, structures: u32, updates: u32,
         open.builds += 1;
         ordinal
     };
-    pengvin_probe::emit!(RayBuild { list, ordinal, top, structures, updates, rehydrated, primitives, scratch });
+    let build = pengvin_probe::facts::RayBuild { list, ordinal, top, structures, updates, rehydrated, primitives, scratch };
+    if let Stamper::Queries(queries) = &probe.stamper {
+        queries.ray_build(cmd, build);
+    }
+    pengvin_probe::emit!(RayBuild { ..build });
 }
 
 #[inline]
@@ -586,11 +600,19 @@ pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[sup
         let cmds = (0..batch.commandBufferInfoCount as usize).map(|at| unsafe { (*batch.pCommandBufferInfos.add(at)).commandBuffer });
         let wait = (0..batch.waitSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pWaitSemaphoreInfos.add(at) });
         let signal = (0..batch.signalSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pSignalSemaphoreInfos.add(at) });
-        submitted(queue, family, index, cmds, wait.map(|s| (s.semaphore, s.value, s.stageMask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stageMask, true))));
+        let semaphores = wait.map(|s| (s.semaphore, s.value, s.stageMask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stageMask, true)));
+        submitted(queue, family, index, cmds, semaphores, |_, _, _| {});
     }
 }
 
-pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<Item = VkCommandBuffer>, semaphores: impl Iterator<Item = (u64, u64, u64, bool)>) {
+pub fn submitted(
+    queue: VkQueue,
+    family: u32,
+    index: u32,
+    cmds: impl Iterator<Item = VkCommandBuffer>,
+    semaphores: impl Iterator<Item = (u64, u64, u64, bool)>,
+    mut copied: impl FnMut(u64, u64, u32),
+) {
     let Some(probe) = probe() else {
         return;
     };
@@ -599,8 +621,17 @@ pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<It
         if list == 0 {
             return None;
         }
-        if let Stamper::Queries(queries) = &probe.stamper && queries.submitted(cmd, list) {
-            let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: false, chunks: Vec::new(), total: 0, at: Instant::now() });
+        if let Stamper::Queries(queries) = &probe.stamper {
+            match queries.submitted(cmd, list) {
+                Some(queries::Read::Host) => {
+                    let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: false, chunks: Vec::new(), total: 0, at: Instant::now() });
+                }
+                Some(queries::Read::Copy(id, count)) => {
+                    copied(list, id, count);
+                    return Some(id);
+                }
+                None => {}
+            }
         }
         Some(list)
     }).collect();

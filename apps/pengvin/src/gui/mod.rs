@@ -3,7 +3,6 @@ mod bindings;
 mod captures;
 mod benchmark;
 mod details;
-mod dev;
 mod experiments;
 mod logs;
 mod mods;
@@ -72,8 +71,6 @@ enum Activity {
     Playing,
     SettingUp(Step),
     Updating,
-    Reviewing,
-    Previewing,
     Benchmarking,
 }
 
@@ -88,8 +85,6 @@ enum Done {
     Played,
     SetUp(Step, Result<(), Failure>),
     Updated(Result<Updated, Failure>),
-    Reviewed(Result<crate::dev_builds::Plan, String>),
-    Previewed(Result<PathBuf, String>),
     Benchmarked(Result<ExitCode, String>),
     Panicked,
 }
@@ -135,7 +130,6 @@ struct State {
     gpus: Vec<Adapter>,
     gpu: usize,
     closing: bool,
-    dev: dev::Dev,
     /// The writes a preset pick makes, waiting for Apply.
     confirming: Option<(Option<String>, Vec<(&'static str, toml::Value)>)>,
     achievements_filter: i32,
@@ -395,6 +389,9 @@ impl App {
             app.set_checks_mark(view::checks_mark(&check_items, is_ready));
             app.set_checks(view::model(check_items));
             app.set_performance_history(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.run.performance_history));
+            pengvin_linux::input::icons::set(snapshot.loaded.as_ref().map_or(Default::default(), |l| {
+                l.resolved.settings.input.controller_icons.icons()
+            }));
             app.set_ready(is_ready);
             let pending_console = state
                 .pending_quick
@@ -828,7 +825,7 @@ impl App {
             app.set_output(s(logs::shown(state.output.lines(), "", None)));
         }
         match app.get_page() {
-            Page::Setup | Page::Updates | Page::Benchmark | Page::Dev => {
+            Page::Setup | Page::Updates | Page::Benchmark => {
                 let state = self.state.borrow();
                 app.set_output(s(logs::shown(state.output.lines(), "", None)));
             }
@@ -1061,8 +1058,6 @@ impl App {
             Activity::Idle => (Shown::Idle, "", app.get_output_name().to_string()),
             Activity::Playing => (Shown::Playing, "Starting…", "pengvin run".to_owned()),
             Activity::SettingUp(step) => (Shown::SettingUp, "Installing…", format!("pengvin setup {}", step.name())),
-            Activity::Reviewing => (Shown::Previewing, "Checking revisions…", "preview".to_owned()),
-            Activity::Previewing => (Shown::Previewing, "Building preview…", "preview".to_owned()),
             Activity::Updating => (Shown::Updating, "Syncing with Radicle", "pengvin update".to_owned()),
             Activity::Benchmarking => (Shown::Benchmarking, "Starting benchmark…", "pengvin benchmark".to_owned()),
         };
@@ -1203,20 +1198,6 @@ impl App {
                         .and_then(|resolved| setup::install(&resolved, &[step], "pengvin gui", &reporter));
                     Done::SetUp(step, result)
                 });
-            }
-            Activity::Reviewing => {
-                let builds = {
-                    let mut state = self.state.borrow_mut();
-                    state.dev.plan = None;
-                    state.dev.folder = None;
-                    state.dev.builds.clone()
-                };
-                self.fill_dev();
-                work(move || Done::Reviewed(crate::dev_builds::Plan::resolve(&builds)));
-            }
-            Activity::Previewing => {
-                let plan = self.state.borrow().dev.plan.clone();
-                work(move || Done::Previewed(plan.ok_or_else(|| "Check revisions first".to_owned()).and_then(|plan| plan.build(&reporter))));
             }
             Activity::Updating => {
                 app.set_page(Page::Updates);
@@ -1375,16 +1356,6 @@ impl App {
                     state.output.line(&format!("pengvin: {failure}"));
                     state.failed = Some((step, failure));
                 }
-                Done::Reviewed(_) | Done::Previewed(_) if stopped => state.output.line("Cancelled"),
-                Done::Reviewed(Ok(plan)) => {
-                    state.dev.plan = Some(plan);
-                    state.dev.folder = None;
-                }
-                Done::Previewed(Ok(folder)) => state.dev.folder = Some(folder),
-                Done::Reviewed(Err(error)) | Done::Previewed(Err(error)) => {
-                    state.output.line(&error);
-                    app.set_message(s("Preview failed. See the build log."));
-                }
                 Done::Updated(Ok(updated)) => {
                     self.desk.borrow_mut().mended(None);
                     state.notices.check = Check::Current;
@@ -1437,7 +1408,6 @@ impl App {
         self.fill_quick_monitors();
         self.fill_steps();
         self.fill_benchmarks();
-        self.fill_dev();
         self.show_draft();
         if app.get_page() == Page::Captures && !closing { self.fill_captures(false); }
         if closing {
@@ -1923,20 +1893,15 @@ impl App {
             if me.app().get_page() == Page::Experiments {
                 me.dismiss_experiment_detail();
             }
+            let access = me.read_access();
             me.app().set_page(page);
             if matches!(page, Page::Settings | Page::Experiments | Page::Profiles) {
                 me.flush_quick(true);
             }
             match page {
                 Page::Logs => me.fill_logs(),
-                Page::Experiments => {
-                    if me.state.borrow().preferences.experiments_seen() {
-                        me.lab().invoke_browse();
-                    } else {
-                        me.lab().set_intro(true);
-                        let saved = me.state.borrow_mut().preferences.mark_experiments_seen();
-                        me.preference_saved(saved);
-                    }
+                Page::Experiments if access == pengvin_link::Access::Experiments => {
+                    me.browse_experiments()
                 }
                 Page::Mods => me.fill_mods(None),
                 Page::Captures => me.fill_captures(false),
@@ -1945,11 +1910,6 @@ impl App {
                 Page::Updates => {
                     me.show_output();
                     me.measure_space();
-                }
-                Page::Dev => {
-                    me.fill_dev();
-                    me.show_output();
-                    me.list_pulls(false);
                 }
                 Page::Benchmark => {
                     me.fill_benchmarks();
@@ -2107,20 +2067,6 @@ impl App {
         let me = self.clone();
         app.on_check_updates(move || me.check_updates(true));
         let me = self.clone();
-        app.on_review_dev(move || me.start(Activity::Reviewing));
-        let me = self.clone();
-        app.on_build_dev(move || me.start(Activity::Previewing));
-        let me = self.clone();
-        app.on_search_pulls(move |query| me.search_pulls(&query));
-        let me = self.clone();
-        app.on_refresh_pulls(move || me.list_pulls(true));
-        let me = self.clone();
-        app.on_pick_pull(move |number| me.pick_pull(number));
-        let me = self.clone();
-        app.on_drop_pull(move |number| me.drop_pull(number));
-        let me = self.clone();
-        app.on_raise_pull(move |number| me.raise_pull(number));
-        let me = self.clone();
         app.on_remove_shortcut(move || {
             match install::remove_shortcut() {
                 Ok(()) => me.success("Shortcut removed.".to_owned()),
@@ -2238,7 +2184,6 @@ impl App {
         app.on_toggle_diagnostics(move |on| {
             me.state.borrow_mut().diagnostics = on;
             me.fill_settings();
-            me.browser_source_changed();
         });
         let me = self.clone();
         app.on_open_capture(move |path| {
@@ -2598,7 +2543,6 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         check_id: 0,
         check: Check::Idle,
     };
-    let (dev, dev_refused) = dev::Dev::load();
     let app = Rc::new(App {
         bindings: RefCell::default(),
         transfer: RefCell::default(),
@@ -2639,7 +2583,6 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             gpus: Vec::new(),
             gpu: 0,
             closing: false,
-            dev,
             confirming: None,
             achievements_filter: 0,
             revealed_achievements: std::collections::HashSet::new(),
@@ -2661,10 +2604,6 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     shown.set_fluxer_url(s(FLUXER_URL));
     shown.set_settings(ModelRc::from(app.settings.clone()));
     shown.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
-    app.fill_dev();
-    if let Some(refused) = dev_refused {
-        shown.set_message(s(refused));
-    }
     app
 }
 

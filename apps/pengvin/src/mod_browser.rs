@@ -22,8 +22,6 @@ pub mod sources;
 
 use sources::SourceLink;
 
-pub const GITHUB_REPOSITORY: &str = "lobomfz/PengVIn";
-const GITHUB_CLONE_URL: &str = "https://github.com/lobomfz/PengVIn.git";
 pub const GTAHUB_REPOSITORY: &str = "pengvin-community/pengvin-community-mods";
 const GTAHUB_BRANCH: &str = "main";
 pub const RADICLE_RID: &str = "z2K8fticzSEZb5PF9YDFk2GHY3V3b";
@@ -50,20 +48,6 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    /// Picks GitHub for developers (when Developer settings are on, or running an uninstalled
-    /// local build with `gh` auth) and GTAHub for public installs.
-    pub fn pick(dev_mode: bool) -> Self {
-        Self::pick_for(dev_mode, crate::install::runs_installed(), github_token().is_some())
-    }
-
-    pub fn pick_for(dev_mode: bool, runs_installed: bool, has_gh_token: bool) -> Self {
-        if dev_mode || (!runs_installed && has_gh_token) {
-            Self::GitHub
-        } else {
-            Self::GtaHub
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Radicle => "Radicle",
@@ -461,7 +445,7 @@ impl CatalogSnapshot {
 
 fn builtin_label(source: SourceKind) -> String {
     match source {
-        SourceKind::GitHub => format!("PengVIn catalog · github.com/{GITHUB_REPOSITORY}"),
+        SourceKind::GitHub => "GitHub".to_owned(),
         SourceKind::Radicle => format!("PengVIn catalog · rad:{RADICLE_RID}"),
         SourceKind::GtaHub => format!("PengVIn catalog · {}/{GTAHUB_REPOSITORY}", sources::GTAHUB_HOST),
     }
@@ -790,10 +774,10 @@ pub fn dependents_of(catalog: &Catalog, target_id: &str, mods_root: &Path) -> Ve
     dependents_of_cached(catalog, target_id, &statuses)
 }
 
-/// Fetches the live catalog from `source` (GTAHub for public users, GitHub for developers).
+/// Fetches the live catalog from `source`.
 pub fn fetch_catalog(source: SourceKind) -> Result<CatalogSnapshot> {
     match source {
-        SourceKind::GitHub => fetch_catalog_github(),
+        SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
         SourceKind::Radicle => fetch_catalog_radicle(),
         SourceKind::GtaHub => fetch_catalog_gtahub(),
     }
@@ -1017,16 +1001,6 @@ fn curl_download_public(url: &str, dest: &Path, max_bytes: u64) -> Result<()> {
 }
 
 #[derive(Deserialize)]
-struct GitHubRef {
-    object: GitHubRefObject,
-}
-
-#[derive(Deserialize)]
-struct GitHubRefObject {
-    sha: String,
-}
-
-#[derive(Deserialize)]
 struct GitHubTree {
     #[serde(default)]
     tree: Vec<GitHubTreeEntry>,
@@ -1038,57 +1012,6 @@ struct GitHubTreeEntry {
     sha: String,
     #[serde(rename = "type")]
     kind: String,
-}
-
-fn fetch_github_trees(commit: &str, token: Option<&str>) -> HashMap<String, String> {
-    let url = format!("https://api.github.com/repos/{GITHUB_REPOSITORY}/git/trees/{commit}");
-    let Ok((200, body)) = curl_get(&url, "Accept: application/vnd.github+json", token) else {
-        return HashMap::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<GitHubTree>(&body) else {
-        return HashMap::new();
-    };
-    parsed
-        .tree
-        .into_iter()
-        .filter(|e| e.kind == "tree")
-        .map(|e| (e.path, e.sha))
-        .collect()
-}
-
-fn fetch_catalog_github() -> Result<CatalogSnapshot> {
-    let token = github_token();
-    let ref_url = format!("https://api.github.com/repos/{GITHUB_REPOSITORY}/git/ref/heads/{MODS_BRANCH}");
-    let (status, body) = curl_get(&ref_url, "Accept: application/vnd.github+json", token.as_deref())
-        .context("GitHub mod catalog")?;
-    let commit = match status {
-        200 => {
-            let parsed: GitHubRef = serde_json::from_str(&body)
-                .context("unexpected GitHub ref response")?;
-            parsed.object.sha
-        }
-        401 | 404 if token.is_none() => {
-            bail!("GitHub requires sign-in for {GITHUB_REPOSITORY}: run `gh auth login`.");
-        }
-        404 => bail!("Branch `{MODS_BRANCH}` was not found on GitHub ({GITHUB_REPOSITORY})."),
-        403 | 429 => bail!("GitHub rate limit reached: sign in with `gh auth login` or try again later."),
-        code => bail!("GitHub returned HTTP {code} for branch `{MODS_BRANCH}`."),
-    };
-
-    let raw_url = format!(
-        "https://api.github.com/repos/{GITHUB_REPOSITORY}/contents/{CATALOG_FILE}?ref={commit}"
-    );
-    let (status, body) = curl_get(&raw_url, "Accept: application/vnd.github.raw+json", token.as_deref())
-        .context("GitHub catalog.json")?;
-    match status {
-        200 => {}
-        404 => bail!("{CATALOG_FILE} was not found on GitHub branch `{MODS_BRANCH}`."),
-        code => bail!("GitHub returned HTTP {code} for {CATALOG_FILE}."),
-    }
-    let mut catalog = Catalog::parse(&body)?;
-    let trees = fetch_github_trees(&commit, token.as_deref());
-    catalog.apply_source_trees(&trees);
-    Ok(CatalogSnapshot::builtin(SourceKind::GitHub, commit, catalog))
 }
 
 #[derive(Deserialize)]
@@ -1304,15 +1227,7 @@ fn sync_source(source: SourceKind, checkout: &Path, expected_commit: &str) -> Re
             )
             .context("fetching mods from GTAHub")?;
         }
-        SourceKind::GitHub => {
-            let use_gh = github_token().is_some();
-            git_run(
-                checkout,
-                &["fetch", "--depth", "1", GITHUB_CLONE_URL, &format!("refs/heads/{MODS_BRANCH}")],
-                use_gh,
-            )
-            .context("fetching mods branch from GitHub")?;
-        }
+        SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
         SourceKind::Radicle => {
             let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
             let local_ok = local_radicle_store().is_some_and(|store| {
@@ -2506,15 +2421,6 @@ mod tests {
     }
 
     #[test]
-    fn source_selection_uses_github_for_devs_and_gtahub_for_public() {
-        assert_eq!(SourceKind::pick_for(false, true, false), SourceKind::GtaHub);
-        assert_eq!(SourceKind::pick_for(false, true, true), SourceKind::GtaHub);
-        assert_eq!(SourceKind::pick_for(true, true, false), SourceKind::GitHub);
-        assert_eq!(SourceKind::pick_for(false, false, true), SourceKind::GitHub);
-        assert_eq!(SourceKind::pick_for(false, false, false), SourceKind::GtaHub);
-    }
-
-    #[test]
     fn added_checkouts_are_deleted_only_when_pruning() {
         let cache = tempfile::tempdir().unwrap();
         let link = SourceLink::parse("https://github.com/me/stuff").unwrap();
@@ -2865,7 +2771,7 @@ mod tests {
     fn an_update_leaves_a_folder_browse_did_not_install_as_it_is() {
         let catalog = sample_catalog();
         let vise = catalog.get("vise").unwrap();
-        let snapshot = CatalogSnapshot::builtin(SourceKind::GitHub, "tip".into(), catalog.clone());
+        let snapshot = CatalogSnapshot::builtin(SourceKind::GtaHub, "tip".into(), catalog.clone());
         // How the folder got there; neither has an install record.
         for (name, mark) in [("put there by hand", None), ("built by PengVIn", Some(BUILTIN_MARK))] {
             let tmp = tempfile::tempdir().unwrap();
@@ -2945,7 +2851,7 @@ mod tests {
         let built = crate::gui::kerosene_test_library("VISE", "Piixell");
         fs::write(&built_lib, &built).unwrap();
 
-        stage_package(&src, &built_lib, vise, &mods_root, "tree123", Provenance::builtin("commit123", SourceKind::GitHub), None).unwrap();
+        stage_package(&src, &built_lib, vise, &mods_root, "tree123", Provenance::builtin("commit123", SourceKind::GtaHub), None).unwrap();
         let installed = mods_root.join("vise");
         assert!(installed.join("mod.toml").is_file());
         assert_eq!(fs::read(installed.join("libvise.so")).unwrap(), built);
@@ -3001,7 +2907,7 @@ mod tests {
         let built_lib = tmp.path().join("libvise.so");
         fs::write(&built_lib, crate::gui::kerosene_test_library("VISE", "Piixell")).unwrap();
         let mods_root = tmp.path().join("mods");
-        stage_package(&src, &built_lib, vise, &mods_root, "tree123", Provenance::builtin("c", SourceKind::GitHub), Some(&laid_out)).unwrap();
+        stage_package(&src, &built_lib, vise, &mods_root, "tree123", Provenance::builtin("c", SourceKind::GtaHub), Some(&laid_out)).unwrap();
 
         let installed = mods_root.join("vise");
         // The file rule inside the folder another rule takes is listed after it and still lands.
@@ -3051,24 +2957,5 @@ mod tests {
         let checkout = tempfile::tempdir().unwrap();
         assert_eq!(sync_source(SourceKind::GtaHub, checkout.path(), "").unwrap(), snapshot.commit);
         assert!(checkout.path().join(CATALOG_FILE).is_file());
-    }
-
-    #[test]
-    #[ignore = "requires network and GitHub auth"]
-    fn live_github_catalog_fetches_and_resolves_every_mod() {
-        let snapshot = fetch_catalog(SourceKind::GitHub).expect("fetch live GitHub mods catalog");
-        assert_eq!(snapshot.source, SourceKind::GitHub);
-        assert_eq!(snapshot.commit.len(), 40);
-        assert!(!snapshot.catalog.mods.is_empty());
-        assert!(
-            snapshot.catalog.mods.iter().any(|m| m.has_source() && !m.source_tree.is_empty()),
-            "source-backed mods should have per-mod source_tree hashes populated"
-        );
-        let tmp = tempfile::tempdir().unwrap();
-        for item in &snapshot.catalog.mods {
-            let plan = resolve_install_plan(&snapshot.catalog, &item.id, tmp.path())
-                .unwrap_or_else(|err| panic!("failed to resolve {}: {err}", item.id));
-            assert_eq!(plan.build_order.last().map(|m| m.id.as_str()), Some(item.id.as_str()));
-        }
     }
 }

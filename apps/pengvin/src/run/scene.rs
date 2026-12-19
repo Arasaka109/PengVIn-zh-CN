@@ -42,7 +42,7 @@ pub fn flag(scene: &Text<Scenes>) -> Flag {
         exit_at_end: Some(true),
         ..ScriptLayer::default()
     };
-    Flag { name: format!("--scene {scene}"), layer }
+    Flag::new(format!("--scene {scene}"), layer)
 }
 
 /// The shots a run wrote, by name.

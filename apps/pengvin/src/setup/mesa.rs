@@ -299,6 +299,14 @@ impl Mesa {
         let mut checkout = self.git();
         checkout.args(["checkout", "-q", "--detach", COMMIT]);
         tool::output(checkout).map_err(source_failure)?;
+        // Meson keeps a subproject it already unpacked, even when the patch changes its wrap, and a
+        // build configured with one cannot unpack it again.
+        let mut clean = self.git();
+        clean.args(["clean", "-fdx", "-e", "/subprojects/packagecache", "--", "subprojects"]);
+        let removed = tool::output(clean).map_err(source_failure)?;
+        if !removed.is_empty() && self.build.exists() {
+            std::fs::remove_dir_all(&self.build).at(self.build.display())?;
+        }
         let scratch = Scratch::new()?;
         let mut apply = self.git();
         apply.args(["apply", "--index"]).arg(scratch.patch());
@@ -391,13 +399,14 @@ impl Mesa {
         tool::logged(pip, log, "mesa", reporter).map_err(|why| Failure::Fetch(self.failed(why)))
     }
 
-    fn build(&self, log: &mut File, reporter: &Reporter) -> Result<(), Failure> {
+    fn build(&self, log: &mut File, reporter: &Reporter, pkg: tool::PkgConfig) -> Result<(), Failure> {
         let id = self.build_id()?;
         let ours = self.configured().is_some_and(|configured| {
             same(&configured.source, &self.source) && same(&configured.build, &self.build) && same(&configured.prefix, &self.install)
         });
         let failed = |why: String| Failure::Build(self.failed(why));
         let mut meson = self.module(MESON);
+        pkg.apply(&mut meson);
         if ours {
             meson.arg("configure").arg(&self.build);
         } else {
@@ -411,6 +420,7 @@ impl Mesa {
         tool::logged(meson, log, "mesa", reporter).map_err(failed)?;
         reporter.note(&format!("mesa: building, log in {}", self.log.display()));
         let mut install = self.module(MESON);
+        pkg.apply(&mut install);
         install.arg("install").arg("-C").arg(&self.build);
         tool::logged(install, log, "mesa", reporter).map_err(failed)?;
         if !self.icd.is_file() {
@@ -464,7 +474,7 @@ impl Mesa {
             }
             _ => {}
         }
-        tool::require("mesa", &NEEDS)?;
+        let pkg = tool::require("mesa", &NEEDS)?;
         let (tree, patched) = match source {
             Source::Missing | Source::Outdated => (self.patch(reporter)?, true),
             Source::Patched(tree) => (tree, true),
@@ -475,7 +485,7 @@ impl Mesa {
         };
         let mut log = File::create(&self.log).at(self.log.display())?;
         self.python(&mut log, reporter)?;
-        self.build(&mut log, reporter)?;
+        self.build(&mut log, reporter, pkg)?;
         self.record(&tree, patched)?;
         reporter.note(&format!("mesa: installed in {to}"));
         Ok(())

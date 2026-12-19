@@ -135,10 +135,9 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     let choice = match mode {
-        // AMD's at 3x and up (with the shim), or 2x when `display.fsr_paced` is on: PengVIn's own presenter generates and paces them.
         Mode::Off
             if amd
-                && (shown.get() >= 3 || crate::settings::settings().fsr_paced)
+                && crate::settings::settings().fsr_presenter.paced(shown.get())
                 && super::framegen::mfg::available_for(shown.get()) =>
         {
             0x50 | shown.get() as usize
@@ -180,7 +179,7 @@ pub(crate) fn mode() -> Option<Mode> {
         0x42..=0x46 => Some(Mode::Apex),
         0 if crate::settings::settings().fsr_frames.is_some_and(|s| {
             super::framegen::mfg::available_for(s.get())
-                || (crate::settings::settings().fsr_paced && super::framegen::mfg::available())
+                || (crate::settings::settings().fsr_presenter.paced(2) && super::framegen::mfg::available())
         }) =>
         {
             Some(Mode::Fsr)

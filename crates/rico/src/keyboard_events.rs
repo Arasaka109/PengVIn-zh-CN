@@ -64,6 +64,8 @@ unsafe extern "win64" fn relay(me: *mut c_void, event: *const Event) {
     }
     if e.kind == 7 {
         keys_used();
+        // A press delivered on the action owner can use the new order immediately.
+        flush_pending_reorder_if_owner();
     }
     if !(typing::on() && quits_minigame(e.source >> 8)) && typing::key(e.kind, e.source >> 8) {
         return;
@@ -2371,6 +2373,8 @@ fn resolve_first_active(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32, 
         else {
             continue;
         };
+        // The menu watcher also walks these slots. A guarded read alone can see half a swap.
+        let _held = REORDER_STATE.lock.lock().unwrap_or_else(|p| p.into_inner());
         if read32(action + 0x158) & 2 == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
             continue;
         }
@@ -4983,6 +4987,8 @@ static ADDED: AtomicU64 = AtomicU64::new(0);
 /// in a block of the title's own allocator (the title frees and rebuilds these arrays, e.g. around
 /// the pause menu, then links again: this runs each time).
 unsafe extern "win64" fn activate(action: usize) {
+    REORDER_STATE.record_action_owner();
+    flush_pending_reorder();
     // SAFETY: the title's action object, on the title's thread, before its activation reads it.
     unsafe { add_to(action) };
     let original = TRAMPOLINE.load(Ordering::Relaxed);
@@ -5087,15 +5093,20 @@ unsafe fn add_to(action: usize) {
         (0xf000, 0)
     };
     let (deep, wanted): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|w| w.2);
-    for &(code, _, _) in &deep {
-        // SAFETY: the title's action and binding, on its thread, before its activation.
-        unsafe { add_own_binding(base, action, entry, code, like) };
-    }
-    if let Some(&(primary, _, _)) = deep.first() {
-        let _held = REORDER.lock().unwrap_or_else(|p| p.into_inner());
-        let pad_first = PAD_FIRST.load(Ordering::Relaxed);
-        // SAFETY: `action` and its binding list, on the title's thread under `REORDER`.
-        unsafe { order_action_bindings(action, pad_first, Some(primary)) };
+    if !deep.is_empty() {
+        let _held = REORDER_STATE.lock.lock().unwrap_or_else(|p| p.into_inner());
+        for &(code, _, _) in &deep {
+            // SAFETY: the title's action and binding, on its thread, before its activation.
+            unsafe { add_own_binding(base, action, entry, code, like) };
+        }
+        if let Some(&(primary, _, _)) = deep.first() {
+            // Initialize from `applied_pad_first` under `REORDER_STATE.lock` so newly added
+            // bindings stay aligned with every other action; any pending `want_pad_first` change
+            // is reconciled uniformly on the next flush instead of being orphaned by coalescing.
+            let pad_first = REORDER_STATE.applied_pad_first();
+            // SAFETY: `action` and its binding list, on the title's thread under `REORDER_STATE.lock`.
+            unsafe { order_action_bindings(action, pad_first, Some(primary)) };
+        }
     }
     if !plain {
         return;
@@ -5399,18 +5410,131 @@ unsafe fn add_own_binding(
     }
 }
 
+fn current_thread_token() -> u64 {
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TOKEN: u64 = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    TOKEN.with(|&token| token)
+}
+
 /// An action fires only its **first** binding (seen in the title: INPUT_ATTACK
-/// fires RT with the pad's binding first and left click with the key's first, never both). So the
-static PAD_FIRST: AtomicBool = AtomicBool::new(false);
-static REORDER: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
+/// fires RT with the pad's binding first and left click with the key's first, never both).
+/// `pad_used()` runs on the background `"pengvin-input-poll"` thread, so it only updates the
+/// desired-order atomics; actual binding-list pointer swaps are deferred to the title's input-owner
+/// thread (`activate`, and owner-verified `turn::after_aggregate`, `turn::base_eval`, and
+/// `gameinput::current_reading`) serialized with `add_own_binding`.
+struct ReorderState {
+    // Even values select the keyboard, odd values select the pad. Each pair of switches
+    // advances the keyboard generation even if the motor poll missed both switches.
+    device_changes: AtomicU64,
+    applied_pad_first: AtomicBool,
+    pending: AtomicBool,
+    action_owner: AtomicU64,
+    lock: pengvin_probe::Mutex<()>,
+}
+
+impl ReorderState {
+    const fn new() -> Self {
+        Self {
+            device_changes: AtomicU64::new(0),
+            applied_pad_first: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            action_owner: AtomicU64::new(0),
+            lock: pengvin_probe::Mutex::new(()),
+        }
+    }
+
+    fn record_action_owner(&self) {
+        let token = current_thread_token();
+        if self.action_owner.load(Ordering::Acquire) == token {
+            return;
+        }
+        let prev = {
+            let _held = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.action_owner.swap(token, Ordering::AcqRel)
+        };
+        if prev != 0 && prev != token {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    target: "keyboard_events",
+                    prev_owner = prev,
+                    new_owner = token,
+                    "deep binds: action activation ran on a different thread than before"
+                );
+            });
+        }
+    }
+
+    fn is_action_owner(&self) -> bool {
+        let owner = self.action_owner.load(Ordering::Acquire);
+        owner != 0 && owner == current_thread_token()
+    }
+
+    fn ownership(&self) -> (bool, u64) {
+        let changes = self.device_changes.load(Ordering::SeqCst);
+        (changes & 1 != 0, changes >> 1)
+    }
+
+    fn applied_pad_first(&self) -> bool {
+        self.applied_pad_first.load(Ordering::Acquire)
+    }
+
+    fn request(&self, pad_first: bool) {
+        let changed = self.device_changes.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n & 1 != u64::from(pad_first)).then(|| n.wrapping_add(1))
+        });
+        if changed.is_ok() {
+            self.pending.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn flush_with(&self, apply: impl FnOnce(bool) -> usize) -> Option<(bool, usize)> {
+        if !self.pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let _held = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        // Activation can hand ownership to a different thread after the caller's fast check.
+        // Keep ownership stable through both pointer stores, including activation's own flush.
+        if !self.is_action_owner() {
+            return None;
+        }
+        // Clear pending before reading `want_pad_first` (both SeqCst) so a concurrent request()
+        // arriving after our read leaves `pending == true` for the next title-thread flush.
+        self.pending.store(false, Ordering::SeqCst);
+        let (want, _) = self.ownership();
+        if self.applied_pad_first.swap(want, Ordering::AcqRel) == want {
+            return None;
+        }
+        let moved = apply(want);
+        Some((want, moved))
+    }
+
+    fn flush_if_owner_with(&self, apply: impl FnOnce(bool) -> usize) -> Option<(bool, usize)> {
+        if !self.is_action_owner() {
+            return None;
+        }
+        self.flush_with(apply)
+    }
+}
+
+static REORDER_STATE: ReorderState = ReorderState::new();
 
 pub fn pad_first() -> bool {
-    !crate::enabled() || PAD_FIRST.load(Ordering::Relaxed)
+    pad_ownership().0
+}
+
+/// Whether the pad is currently in use and how many times the keyboard has taken over.
+/// A single snapshot lets the motor poll detect a keyboard switch between two pad samples.
+pub fn pad_ownership() -> (bool, u64) {
+    let (pad, generation) = REORDER_STATE.ownership();
+    (!crate::enabled() || pad, generation)
 }
 
 pub fn keys_used() {
-    if crate::enabled() && PAD_FIRST.load(Ordering::Relaxed) {
-        set_order(false);
+    if crate::enabled() {
+        REORDER_STATE.request(false);
     }
 }
 
@@ -5427,9 +5551,7 @@ pub fn pad_used(kind: PadKind) {
     if PAD_KIND.swap(kind as u8, Ordering::Relaxed) != kind as u8 {
         tracing::info!(target: "keyboard_events", ?kind, "prompts: the controller in use changed kind");
     }
-    if !PAD_FIRST.load(Ordering::Relaxed) {
-        set_order(true);
-    }
+    REORDER_STATE.request(true);
     claim_pad_device();
 }
 
@@ -5471,6 +5593,7 @@ pub(crate) fn first_pad_source(action: usize) -> Option<u32> {
     if action == 0 {
         return None;
     }
+    let _held = REORDER_STATE.lock.lock().unwrap_or_else(|p| p.into_inner());
     // SAFETY: the action's binding list and descriptors, read only, as `reorder`.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     // SAFETY: as `read32` above, a pointer-sized field of the same objects.
@@ -5479,7 +5602,12 @@ pub(crate) fn first_pad_source(action: usize) -> Option<u32> {
 }
 
 fn guarded_pad_source(action: usize) -> Option<u32> {
-    (action != 0).then(|| pad_source(action, read32, read)).flatten()
+    if action == 0 {
+        return None;
+    }
+    // A diagnostic snapshot must not see the two binding pointers mid-swap.
+    let _held = REORDER_STATE.lock.lock().unwrap_or_else(|p| p.into_inner());
+    pad_source(action, read32, read)
 }
 
 fn pad_source(action: usize, read32: impl Fn(usize) -> u32, read: impl Fn(usize) -> usize) -> Option<u32> {
@@ -5528,6 +5656,8 @@ pub(crate) fn action_of_descriptor(desc: usize) -> Option<(u32, usize)> {
     if base == 0 || desc == 0 {
         return None;
     }
+    // Both the cached lookup and the scan read binding lists that the owner can reorder.
+    let _held = REORDER_STATE.lock.lock().unwrap_or_else(|p| p.into_inner());
     // SAFETY: the title's action array and its actions' binding lists, read only.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     // SAFETY: as `read32` above, a pointer-sized field of the same objects.
@@ -5593,82 +5723,177 @@ fn preferred_front_index(codes: &[u32], pad_first: bool, primary_key: Option<u32
 }
 
 /// # Safety
-/// `action` is one of the title's input actions with a readable binding list, under `REORDER`.
+/// `action` is one of the title's input actions with a readable binding list, under `REORDER_STATE.lock`.
 unsafe fn order_action_bindings(action: usize, pad_first: bool, primary_key: Option<u32>) -> bool {
-    // SAFETY: as the caller's.
-    unsafe {
-        let read32 = |at: usize| std::ptr::read_volatile(at as *const u32);
-        let read = |at: usize| std::ptr::read_volatile(at as *const usize);
-        let n = read32(action + 4) as usize;
-        let list = read(action + 8);
-        if !(2..=64).contains(&n) || list == 0 {
-            return false;
+    let n = read32(action + 4) as usize;
+    let list = read(action + 8);
+    if !(2..=64).contains(&n) || list == 0 {
+        return false;
+    }
+    let first_code = |binding: usize| -> u32 {
+        if binding == 0 {
+            return 0;
         }
-        let first_code = |binding: usize| -> u32 {
-            if binding == 0 {
-                return 0;
-            }
-            let desc = read(binding + 0x10);
-            if desc == 0 || read32(desc + 4) == 0 || read(desc + 8) == 0 {
-                return 0;
-            }
-            read32(read(desc + 8))
-        };
-        let codes: Vec<u32> = (0..n).map(|k| first_code(read(list + 8 * k))).collect();
-        let Some(k) = binding_front(read32(action + 0x128), &codes, pad_first, primary_key) else {
-            return false;
-        };
-        let a = read(list);
-        let b = read(list + 8 * k);
+        let desc = read(binding + 0x10);
+        if desc == 0 || read32(desc + 4) == 0 || read(desc + 8) == 0 {
+            return 0;
+        }
+        read32(read(desc + 8))
+    };
+    let codes: Vec<u32> = (0..n).map(|k| first_code(read(list + 8 * k))).collect();
+    let Some(k) = binding_front(read32(action + 0x128), &codes, pad_first, primary_key) else {
+        return false;
+    };
+    let Some(a) = title::read::<usize>(list) else {
+        return false;
+    };
+    let Some(b) = title::read::<usize>(list + 8 * k) else {
+        return false;
+    };
+    // SAFETY: both binding pointers were just read through the guard under `REORDER_STATE.lock`.
+    unsafe {
         std::ptr::write_volatile(list as *mut usize, b);
         std::ptr::write_volatile((list + 8 * k) as *mut usize, a);
-        true
     }
+    true
 }
 
-fn set_order(pad_first: bool) {
-    let base = IMAGE.load(Ordering::Relaxed);
+fn flush_pending_reorder_inner(require_owner: bool) {
+    if !REORDER_STATE.pending.load(Ordering::Acquire) {
+        return;
+    }
+    if require_owner && !REORDER_STATE.is_action_owner() {
+        static SKIPPED_ONCE: std::sync::Once = std::sync::Once::new();
+        SKIPPED_ONCE.call_once(|| {
+            tracing::debug!(
+                target: "keyboard_events",
+                "deep binds: deferred pending reorder because caller is not the action-activation owner thread"
+            );
+        });
+        return;
+    }
+    let base = IMAGE.load(Ordering::Acquire);
     if base == 0 || DEEP.get().is_none() {
-        PAD_FIRST.store(pad_first, Ordering::Relaxed);
+        if require_owner {
+            REORDER_STATE.flush_if_owner_with(|_| 0);
+        } else {
+            REORDER_STATE.flush_with(|_| 0);
+        }
         return;
     }
     let primaries = primary_keys_snapshot();
-    let _held = REORDER.lock().unwrap_or_else(|p| p.into_inner());
-    if PAD_FIRST.swap(pad_first, Ordering::Relaxed) == pad_first {
-        return;
+    let apply = |pad_first| {
+        // SAFETY: walks the title's action array with guarded reads and swaps binding list slots
+        // under `REORDER_STATE.lock`.
+        unsafe { reorder(base, pad_first, &primaries) }
+    };
+    let flushed = if require_owner {
+        REORDER_STATE.flush_if_owner_with(apply)
+    } else {
+        REORDER_STATE.flush_with(apply)
+    };
+    if let Some((pad_first, moved)) = flushed {
+        tracing::info!(
+            target: "keyboard_events",
+            pad_first,
+            moved,
+            "deep binds: first bindings follow the device in use"
+        );
     }
-    // SAFETY: the title's action array and binding lists, read and reordered as add_own_binding
-    // does, on the title's input thread.
-    let moved = unsafe { reorder(base, pad_first, &primaries) };
-    tracing::info!(target: "keyboard_events", pad_first, moved, "deep binds: first bindings follow the device in use");
+}
+
+/// Flushes any binding-order change requested from `pad_used()` or `keys_used()`.
+///
+/// Called directly from `activate` (which identifies the title's input-owner thread), and
+/// indirectly via [`flush_pending_reorder_if_owner`] from `turn::after_aggregate`,
+/// `turn::base_eval`, and `gameinput::current_reading`, serialized against `add_own_binding`
+/// by `REORDER_STATE.lock`.
+pub(crate) fn flush_pending_reorder() {
+    flush_pending_reorder_inner(false);
+}
+
+/// Flushes a pending binding-order change only when called on the thread already identified
+/// by the title's action-activation hook (`activate`).
+///
+/// Any other caller (such as a second `IGameInput::GetCurrentReading` caller or a call before
+/// `activate` has run) returns immediately without clearing `pending`, so a title reader outside
+/// `REORDER_STATE.lock` cannot observe a binding-list swap halfway through.
+pub fn flush_pending_reorder_if_owner() {
+    flush_pending_reorder_inner(true);
+}
+
+#[doc(hidden)]
+pub fn reorder_pending_for_test() -> bool {
+    REORDER_STATE.pending.load(Ordering::Acquire)
+}
+
+#[doc(hidden)]
+pub struct ActionOwnerGuardForTest {
+    prev_owner: u64,
+    prev_changes: u64,
+    prev_applied: bool,
+    prev_pending: bool,
+}
+
+impl Drop for ActionOwnerGuardForTest {
+    fn drop(&mut self) {
+        let _held = REORDER_STATE.lock.lock().unwrap_or_else(|p| p.into_inner());
+        REORDER_STATE
+            .action_owner
+            .store(self.prev_owner, Ordering::Release);
+        REORDER_STATE
+            .device_changes
+            .store(self.prev_changes, Ordering::SeqCst);
+        REORDER_STATE
+            .applied_pad_first
+            .store(self.prev_applied, Ordering::SeqCst);
+        REORDER_STATE
+            .pending
+            .store(self.prev_pending, Ordering::SeqCst);
+    }
+}
+
+/// Records the current thread as the action-activation owner and arms a pending pad-first
+/// reorder for cross-crate `GetCurrentReading` thread-affinity tests.
+#[doc(hidden)]
+pub fn arm_pending_pad_reorder_for_owner_test() -> ActionOwnerGuardForTest {
+    let _held = REORDER_STATE.lock.lock().unwrap_or_else(|p| p.into_inner());
+    let prev_owner = REORDER_STATE
+        .action_owner
+        .swap(current_thread_token(), Ordering::AcqRel);
+    let prev_applied = REORDER_STATE.applied_pad_first.swap(false, Ordering::SeqCst);
+    let prev_changes = REORDER_STATE.device_changes.fetch_or(1, Ordering::SeqCst);
+    let prev_pending = REORDER_STATE.pending.swap(true, Ordering::SeqCst);
+    ActionOwnerGuardForTest {
+        prev_owner,
+        prev_changes,
+        prev_applied,
+        prev_pending,
+    }
 }
 
 /// # Safety
-/// The title's actions; on its input thread under `REORDER`.
+/// The title's actions; called from title hooks under `REORDER_STATE.lock`.
 unsafe fn reorder(base: usize, pad_first: bool, primaries: &[(u32, u32)]) -> usize {
-    // SAFETY: as the caller's.
-    unsafe {
-        let read32 = |at: usize| std::ptr::read_volatile(at as *const u32);
-        let read = |at: usize| std::ptr::read_volatile(at as *const usize);
-        let array = read(base + ACTION_ARRAY);
-        let count = read32(base + ACTION_COUNT) as usize;
-        if array == 0 {
-            return 0;
-        }
-        let mut moved = 0;
-        for i in 0..count {
-            let action = array + i * 0x160;
-            let id = read32(action + 0x128);
-            let primary = primaries
-                .iter()
-                .find(|&&(a, _)| a == id)
-                .map(|&(_, code)| code);
-            if order_action_bindings(action, pad_first, primary) {
-                moved += 1;
-            }
-        }
-        moved
+    let array = read(base + ACTION_ARRAY);
+    let count = read32(base + ACTION_COUNT) as usize;
+    if array == 0 {
+        return 0;
     }
+    let mut moved = 0;
+    for i in 0..count {
+        let action = array + i * 0x160;
+        let id = read32(action + 0x128);
+        let primary = primaries
+            .iter()
+            .find(|&&(a, _)| a == id)
+            .map(|&(_, code)| code);
+        // SAFETY: as the caller's.
+        if unsafe { order_action_bindings(action, pad_first, primary) } {
+            moved += 1;
+        }
+    }
+    moved
 }
 
 /// # Safety
@@ -5795,6 +6020,8 @@ pub fn start(base: usize) {
         0,
         move || watch_menus(base),
     );
+    // SAFETY: called before the title runs, as the activation hook.
+    unsafe { crate::turn::install(base) };
     let mut binds = Vec::new();
     let deep_spec = match &crate::settings::settings().key_binds {
         crate::settings::KeyBinds::Keys(binds) if crate::enabled() => Some(binds.keys.clone()),
@@ -5812,8 +6039,6 @@ pub fn start(base: usize) {
         tracing::info!(target: "keyboard_events", keys = deep.len(), records = binds.len(), spec, "deep binds: keys get sources of their own");
         let _ = DEEP.set(deep);
     }
-    // SAFETY: called before the title runs, as the activation hook.
-    unsafe { crate::turn::install(base) };
     {
         if !binds.is_empty() && BINDS.set(binds).is_ok() {
             // SAFETY: called before the title runs (run.rs, with the other image patches).
@@ -6189,8 +6414,28 @@ mod tests {
         assert!(HELD.lock().unwrap().is_empty());
     }
 
+    // The real API updates process-wide state. A child keeps those writes private,
+    // even when the parent runs the rest of the suite in parallel.
+    fn run_isolated(test: &str) -> bool {
+        const CHILD: &str = "own-process";
+        if std::env::args().any(|arg| arg == CHILD) {
+            return false;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1", CHILD])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+        true
+    }
+
     #[test]
     fn pad_first_stays_true_when_keyboard_mouse_is_disabled() {
+        if run_isolated("keyboard_events::tests::pad_first_stays_true_when_keyboard_mouse_is_disabled") {
+            return;
+        }
         crate::settings::install(crate::settings::Settings {
             keyboard_mouse: false,
             style: crate::settings::Style::Rdr2,
@@ -6198,7 +6443,7 @@ mod tests {
             mouse_tune: None,
             rico: crate::settings::Rico::default(),
         });
-        PAD_FIRST.store(false, Ordering::Relaxed);
+        REORDER_STATE.device_changes.store(0, Ordering::Relaxed);
         assert!(pad_first(), "controller prompts must be active when keyboard_mouse is false");
         keys_used();
         assert!(pad_first(), "keys_used must not disable controller prompts when keyboard_mouse is false");
@@ -6359,6 +6604,9 @@ mod tests {
 
     #[test]
     fn a_keyless_action_gets_its_buttons_home_key_from_pad_lines() {
+        if run_isolated("keyboard_events::tests::a_keyless_action_gets_its_buttons_home_key_from_pad_lines") {
+            return;
+        }
         parse_key_binds_file("INPUT_JUMP = Space\nPAD_SQUARE = F\nINPUT_X = F\nPAD_CROSS = Space\nPAD_R1 = Nope\nPAD_L1 = K\n");
         let homes = HOME_KEYS.lock().unwrap().clone();
         assert_eq!(homes, vec![(0x3007, 0x46), (0x3006, 0x20)], "K names no action: no home");
@@ -6375,6 +6623,9 @@ mod tests {
 
     #[test]
     fn a_caret_key_waits_on_its_actions_button_and_still_binds_the_key_for_its_prompt() {
+        if run_isolated("keyboard_events::tests::a_caret_key_waits_on_its_actions_button_and_still_binds_the_key_for_its_prompt") {
+            return;
+        }
         let text = "INPUT_PHONE = B^\nINPUT_SWITCH_FIRING_MODE = B\nINPUT_VEH_FLY_YAW_LEFT = Z@\n";
         assert!(bindings(text).is_ok(), "the binds check takes a caret key and an at key");
         parse_key_binds_file(text);
@@ -6696,5 +6947,248 @@ mod tests {
         assert!(drives_now(&keys, v, |_| true), "V's line live: V drives it");
         assert!(!drives_now(&keys, v, |k| k != v), "V's line blocked (aiming): V does not");
         assert!(!drives_now(&keys, u32::from(b'Q'), |_| true), "a key the binds do not give it");
+    }
+
+    /// Synthetic action + binding list with the exact offsets read/swapped by `order_action_bindings`.
+    #[repr(C)]
+    struct TestDesc {
+        cap: u32,
+        count: u32,
+        records: usize,
+    }
+
+    #[repr(C)]
+    struct TestBinding {
+        pad: [usize; 2],
+        desc: usize,
+    }
+
+    #[repr(C)]
+    struct TestAction {
+        cap: u32,
+        count: u32,
+        list: usize,
+    }
+
+    #[test]
+    fn pad_only_request_defers_pointer_swap_until_title_thread_flush() {
+        let state = ReorderState::new();
+        state.record_action_owner();
+        let left_click = 0x7c << 16 | DEEP_LOW;
+        let pad_rt = 0x300c;
+
+        let key_rec = [left_click, 0xf000u32, 0];
+        let pad_rec = [pad_rt, 0xf000u32, 0];
+        let key_desc = TestDesc { cap: 1, count: 1, records: key_rec.as_ptr() as usize };
+        let pad_desc = TestDesc { cap: 1, count: 1, records: pad_rec.as_ptr() as usize };
+        let key_binding = TestBinding { pad: [0; 2], desc: std::ptr::from_ref(&key_desc) as usize };
+        let pad_binding = TestBinding { pad: [0; 2], desc: std::ptr::from_ref(&pad_desc) as usize };
+        let key_ptr = std::ptr::from_ref(&key_binding) as usize;
+        let pad_ptr = std::ptr::from_ref(&pad_binding) as usize;
+        let mut list = [key_ptr, pad_ptr];
+        let action = TestAction { cap: 2, count: 2, list: list.as_mut_ptr() as usize };
+        let action_ptr = std::ptr::from_ref(&action) as usize;
+
+        // Background input-poll thread requests pad-first without touching the action's list.
+        std::thread::scope(|s| {
+            s.spawn(|| state.request(true));
+        });
+        assert!(state.ownership().0, "desired order updates immediately for prompt queries");
+        assert!(state.pending.load(Ordering::Acquire), "reorder must be deferred");
+        assert_eq!(list, [key_ptr, pad_ptr], "background thread must not mutate binding pointers");
+
+        // Pad-only per-frame title-thread hook flushes the deferred reorder.
+        let flushed = state.flush_with(|pad_first| {
+            // SAFETY: synthetic action owned by this test with valid binding pointers.
+            usize::from(unsafe { order_action_bindings(action_ptr, pad_first, Some(left_click)) })
+        });
+        assert_eq!(flushed, Some((true, 1)));
+        assert!(!state.pending.load(Ordering::Acquire));
+        assert_eq!(list, [pad_ptr, key_ptr], "pad binding promoted to slot 0 on title thread");
+
+        // Repeated flush with no new device change is a no-op.
+        assert_eq!(state.flush_with(|_| panic!("unexpected reorder")), None);
+    }
+
+    #[test]
+    fn keyboard_to_pad_transitions_coalesce_and_catch_mid_flush_switch() {
+        let state = ReorderState::new();
+        state.record_action_owner();
+        let left_click = 0x7c << 16 | DEEP_LOW;
+        let pad_rt = 0x300c;
+
+        let key_rec = [left_click, 0xf000u32, 0];
+        let pad_rec = [pad_rt, 0xf000u32, 0];
+        let key_desc = TestDesc { cap: 1, count: 1, records: key_rec.as_ptr() as usize };
+        let pad_desc = TestDesc { cap: 1, count: 1, records: pad_rec.as_ptr() as usize };
+        let key_binding = TestBinding { pad: [0; 2], desc: std::ptr::from_ref(&key_desc) as usize };
+        let pad_binding = TestBinding { pad: [0; 2], desc: std::ptr::from_ref(&pad_desc) as usize };
+        let key_ptr = std::ptr::from_ref(&key_binding) as usize;
+        let pad_ptr = std::ptr::from_ref(&pad_binding) as usize;
+        let mut list = [key_ptr, pad_ptr];
+        let action = TestAction { cap: 2, count: 2, list: list.as_mut_ptr() as usize };
+        let action_ptr = std::ptr::from_ref(&action) as usize;
+
+        // Switching to pad then back to keys before flushing coalesces to a no-op.
+        state.request(true);
+        state.request(false);
+        assert_eq!(state.flush_with(|_| panic!("coalesced toggle should not reorder")), None);
+        assert_eq!(list, [key_ptr, pad_ptr]);
+
+        // Switching to pad while a keyboard request arrives mid-flush must leave pending armed
+        // so the subsequent title-thread flush restores keyboard-first order.
+        state.request(true);
+        let first = state.flush_with(|pad_first| {
+            assert!(pad_first);
+            // SAFETY: synthetic action owned by this test with valid binding pointers.
+            let moved = usize::from(unsafe { order_action_bindings(action_ptr, pad_first, Some(left_click)) });
+            // Simulate concurrent keys_used() racing with an in-progress flush.
+            state.request(false);
+            moved
+        });
+        assert_eq!(first, Some((true, 1)));
+        assert_eq!(list, [pad_ptr, key_ptr]);
+        assert!(state.pending.load(Ordering::Acquire), "mid-flush switch must stay pending");
+
+        let second = state.flush_with(|pad_first| {
+            assert!(!pad_first);
+            // SAFETY: synthetic action owned by this test with valid binding pointers.
+            usize::from(unsafe { order_action_bindings(action_ptr, pad_first, Some(left_click)) })
+        });
+        assert_eq!(second, Some((false, 1)));
+        assert_eq!(list, [key_ptr, pad_ptr], "primary key restored to slot 0");
+        assert!(!state.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn activation_between_pad_and_key_requests_stays_aligned_with_coalesced_state() {
+        let state = ReorderState::new();
+        state.record_action_owner();
+        let left_click = 0x7c << 16 | DEEP_LOW;
+        let pad_rt = 0x300c;
+
+        let key_rec = [left_click, 0xf000u32, 0];
+        let pad_rec = [pad_rt, 0xf000u32, 0];
+        let key_desc = TestDesc { cap: 1, count: 1, records: key_rec.as_ptr() as usize };
+        let pad_desc = TestDesc { cap: 1, count: 1, records: pad_rec.as_ptr() as usize };
+        let key_binding = TestBinding { pad: [0; 2], desc: std::ptr::from_ref(&key_desc) as usize };
+        let pad_binding = TestBinding { pad: [0; 2], desc: std::ptr::from_ref(&pad_desc) as usize };
+        let key_ptr = std::ptr::from_ref(&key_binding) as usize;
+        let pad_ptr = std::ptr::from_ref(&pad_binding) as usize;
+        // Freshly activated action starts with pad in slot 0 and newly added deep key in slot 1.
+        let mut list = [pad_ptr, key_ptr];
+        let action = TestAction { cap: 2, count: 2, list: list.as_mut_ptr() as usize };
+        let action_ptr = std::ptr::from_ref(&action) as usize;
+
+        // 1. Start keyboard-first (applied == false). activate() flushes first (no-op).
+        assert_eq!(state.flush_with(|_| panic!("nothing pending")), None);
+        // 2. Pad request arrives after activate()'s flush, before add_to() orders the action.
+        state.request(true);
+        // 3. add_to() orders under `state.lock` using `applied_pad_first()` (false).
+        {
+            let _held = state.lock.lock().unwrap();
+            let pad_first = state.applied_pad_first();
+            // SAFETY: synthetic action owned by this test with valid binding pointers.
+            unsafe { order_action_bindings(action_ptr, pad_first, Some(left_click)) };
+        }
+        assert_eq!(list, [key_ptr, pad_ptr], "newly added action matches applied keyboard-first order");
+
+        // 4. Keyboard input returns want_pad_first to false before the next flush.
+        state.request(false);
+        // 5. Flush coalesces (applied == want == false), and action is STILL correctly keyboard-first.
+        assert_eq!(state.flush_with(|_| panic!("coalesced flush must be a no-op")), None);
+        assert_eq!(list, [key_ptr, pad_ptr], "action must not be stranded pad-first after coalescing");
+
+        // 6. Conversely, if a pad request stays pending without keyboard returning, the next
+        //    flush reconciles the newly added action to pad-first.
+        state.request(true);
+        let flushed = state.flush_with(|pad_first| {
+            // SAFETY: synthetic action owned by this test with valid binding pointers.
+            usize::from(unsafe { order_action_bindings(action_ptr, pad_first, Some(left_click)) })
+        });
+        assert_eq!(flushed, Some((true, 1)));
+        assert_eq!(list, [pad_ptr, key_ptr]);
+    }
+
+    #[test]
+    fn a_coalesced_switch_still_records_keyboard_takeover_for_motors() {
+        let state = ReorderState::new();
+        state.request(true);
+        assert_eq!(state.ownership(), (true, 0));
+        state.request(false);
+        state.request(false);
+        state.request(true);
+        state.request(true);
+        assert_eq!(state.ownership(), (true, 1));
+    }
+
+    #[test]
+    fn a_handoff_after_the_owner_check_keeps_the_request_for_the_new_owner() {
+        let state = ReorderState::new();
+        state.record_action_owner();
+        state.request(true);
+        assert!(state.is_action_owner());
+        // Simulate activation on a different thread between the fast check and taking the lock.
+        std::thread::scope(|s| {
+            s.spawn(|| state.record_action_owner());
+        });
+        assert_eq!(state.flush_with(|_| 1), None);
+        assert!(state.pending.load(Ordering::Acquire));
+        state.record_action_owner();
+        assert_eq!(state.flush_if_owner_with(|_| 1), Some((true, 1)));
+        assert!(!state.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn non_owner_fallback_leaves_pending_armed_until_action_owner_flushes() {
+        let state = ReorderState::new();
+        let left_click = 0x7c << 16 | DEEP_LOW;
+        let pad_rt = 0x300c;
+
+        let key_rec = [left_click, 0xf000u32, 0];
+        let pad_rec = [pad_rt, 0xf000u32, 0];
+        let key_desc = TestDesc { cap: 1, count: 1, records: key_rec.as_ptr() as usize };
+        let pad_desc = TestDesc { cap: 1, count: 1, records: pad_rec.as_ptr() as usize };
+        let key_binding = TestBinding { pad: [0; 2], desc: std::ptr::from_ref(&key_desc) as usize };
+        let pad_binding = TestBinding { pad: [0; 2], desc: std::ptr::from_ref(&pad_desc) as usize };
+        let key_ptr = std::ptr::from_ref(&key_binding) as usize;
+        let pad_ptr = std::ptr::from_ref(&pad_binding) as usize;
+        let mut list = [key_ptr, pad_ptr];
+        let action = TestAction { cap: 2, count: 2, list: list.as_mut_ptr() as usize };
+        let action_ptr = std::ptr::from_ref(&action) as usize;
+
+        state.request(true);
+
+        // 1. Before activate() identifies an owner thread, owner-gated fallback must not flush.
+        assert_eq!(
+            state.flush_if_owner_with(|_| panic!("must not flush before owner is recorded")),
+            None
+        );
+        assert!(state.pending.load(Ordering::Acquire));
+        assert_eq!(list, [key_ptr, pad_ptr]);
+
+        // 2. Identify the current thread as the action-activation owner; a second caller thread
+        //    must still leave pending armed and avoid touching the binding list.
+        state.record_action_owner();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(
+                    state.flush_if_owner_with(|_| panic!("second caller thread must not flush")),
+                    None
+                );
+            });
+        });
+        assert!(state.pending.load(Ordering::Acquire), "non-owner caller must leave pending set");
+        assert_eq!(list, [key_ptr, pad_ptr]);
+
+        // 3. The identified owner thread flushes cleanly and clears pending.
+        let flushed = state.flush_if_owner_with(|pad_first| {
+            assert!(pad_first);
+            // SAFETY: synthetic action owned by this test with valid binding pointers.
+            usize::from(unsafe { order_action_bindings(action_ptr, pad_first, Some(left_click)) })
+        });
+        assert_eq!(flushed, Some((true, 1)));
+        assert_eq!(list, [pad_ptr, key_ptr]);
+        assert!(!state.pending.load(Ordering::Acquire));
     }
 }

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use pengvin_core::diagnostics::{Envelope, Note, Payload, REPLY_PAGE, SCHEMA};
+use pengvin_link::Access;
 use pengvin_link::diagnostics::{Action, Client, Reply, Request, Session};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -100,6 +101,9 @@ impl Delivery {
 }
 
 pub(super) fn drain(delivery: Delivery) -> Result<()> {
+    if delivery != Delivery::Due {
+        Access::check()?;
+    }
     if running() {
         ensure!(
             matches!(delivery, Delivery::Due | Delivery::Sync),
@@ -132,6 +136,10 @@ pub(super) fn drain(delivery: Delivery) -> Result<()> {
         return Ok(());
     }
     storage::recover(&tx)?;
+    if Access::current() == Access::Blocked {
+        tx.commit()?;
+        return Ok(());
+    }
     if let Delivery::Retry(id) = &delivery {
         let prefs = storage::prefs(&tx)?;
         let (kind, deleting): (String, bool) = tx.query_row(
@@ -178,7 +186,7 @@ fn pending(db: &Connection) -> Result<bool> {
 }
 
 pub fn retry_in() -> Option<Duration> {
-    if !storage::exists() || running() {
+    if !storage::exists() || running() || Access::current() == Access::Blocked {
         return None;
     }
     let db = storage::open().ok()?;
@@ -211,6 +219,9 @@ enum Outcome {
 
 impl Job {
     fn current(&self, db: &Connection) -> Result<bool> {
+        if Access::current() == Access::Blocked {
+            return Ok(false);
+        }
         let status = db
             .query_row(
                 "SELECT status FROM reports WHERE id=?1 AND target=?2",
@@ -582,6 +593,7 @@ pub fn deliver_after_exit() {
     }
     use std::process::{Command, Stdio};
     if storage::exists()
+        && Access::current() != Access::Blocked
         && let Ok(db) = storage::open()
         && pending(&db).unwrap_or(false)
         && let Ok(exe) = std::env::current_exe()

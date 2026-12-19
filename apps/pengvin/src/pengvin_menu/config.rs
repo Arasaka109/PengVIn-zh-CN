@@ -2256,15 +2256,17 @@ mod tests {
     #[test]
     fn shared_menu_choices_reach_the_next_launch() {
         let cases = [
-            ("all on, Anti-Lag 2", 1, 2, 4, Some(true), (FrameGeneration::Fsr, true, FrameStart::AntiLag, true)),
-            ("all off over a file that had them on", 0, 1, 0, Some(false), (FrameGeneration::Off, false, FrameStart::Off, false)),
-            ("HDR Auto takes the key out, the default; present-timed", 1, 0, 1, None, (FrameGeneration::Fsr, false, FrameStart::PresentTimed, true)),
-            ("DLSS-G without an upscaler to give it its inputs goes off", 3, 2, 0, Some(false), (FrameGeneration::Off, true, FrameStart::Off, false)),
+            ("all on, Anti-Lag 2", Some("fsr4"), 1, 2, 4, Some(true), (FrameGeneration::Fsr, true, FrameStart::AntiLag, true)),
+            ("all off over a file that had them on", Some("fsr4"), 0, 1, 0, Some(false), (FrameGeneration::Off, false, FrameStart::Off, false)),
+            ("HDR Auto takes the key out, the default; present-timed", Some("fsr4"), 1, 0, 1, None, (FrameGeneration::Fsr, false, FrameStart::PresentTimed, true)),
+            ("FSR FG without an upscaler to give it its inputs goes off", None, 1, 2, 0, Some(false), (FrameGeneration::Off, true, FrameStart::Off, false)),
+            ("DLSS-G without an upscaler to give it its inputs goes off", None, 3, 2, 0, Some(false), (FrameGeneration::Off, true, FrameStart::Off, false)),
         ];
-        for (name, backend, hdr, frame_start, triggers, want) in cases {
+        for (name, upscaler, backend, hdr, frame_start, triggers, want) in cases {
             let dir = tempfile::tempdir().expect("a temporary folder");
             let file = dir.path().join("config.toml");
-            std::fs::write(&file, "[display]\nframe_generation = true\nhdr = true\nframe_start = \"anti_lag\"\n[input]\nadaptive_triggers = false\n[audio]\ncontroller_speaker = false\n").expect("config");
+            let upscaler_line = upscaler.map_or(String::new(), |u| format!("upscaler = \"{u}\"\n"));
+            std::fs::write(&file, format!("[display]\n{upscaler_line}frame_generation = true\nhdr = true\nframe_start = \"anti_lag\"\n[input]\nadaptive_triggers = false\n[audio]\ncontroller_speaker = false\n")).expect("config");
             let written = crate::settings::Written { file: file.clone(), profile: None, pinned: Vec::new() };
             let mut pending = BTreeMap::new();
             pending.insert(shared::FRAME_GENERATION, pengvin_core::config::shown(&shared::frame_generation_of(backend)));

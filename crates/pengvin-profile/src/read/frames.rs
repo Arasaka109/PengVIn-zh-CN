@@ -190,7 +190,8 @@ pub fn frame(recording: &Recording, number: u64, thread: Option<&str>, depth: us
             }
             None => String::new(),
         };
-        let _ = writeln!(out, "deep     for {why}, each command alone on the card (gpu --deep --frames {}){bound}", report.frame);
+        let timing = if recording.query_stamps() { "timestamp intervals" } else { "each command alone on the card" };
+        let _ = writeln!(out, "deep     for {why}, {timing} (gpu --deep --frames {}){bound}", report.frame);
     }
     for present in &report.presents {
         let settled = match (present.first_pixel, present.settled) {

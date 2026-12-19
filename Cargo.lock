@@ -4842,6 +4842,7 @@ version = "0.3.0"
 name = "pengvin-profile"
 version = "0.3.0"
 dependencies = [
+ "flate2",
  "gimli",
  "iced-x86",
  "libc",

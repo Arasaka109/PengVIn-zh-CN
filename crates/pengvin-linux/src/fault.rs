@@ -647,7 +647,10 @@ pub(crate) fn read_slots32(at: usize, offsets: &[u32], out: &mut [u8]) -> bool {
             }
         } != 0;
     }
-    let (mut block, last) = (at & !15, end.next_multiple_of(16));
+    let Some(last) = end.checked_next_multiple_of(16) else {
+        return false;
+    };
+    let mut block = at & !15;
     let mut chunk = [0u8; CHUNK];
     while block < last {
         let n = (last - block).min(CHUNK);
@@ -1036,5 +1039,28 @@ mod tests {
 
         assert!(!write(page, b"unmapped"));
         assert!(write(page, b""));
+    }
+
+    #[test]
+    fn guarded_read_near_usize_max_returns_false_without_wrapping_or_panicking() {
+        for (at, len) in [
+            (usize::MAX - 15, 1),
+            (usize::MAX - 8, 4),
+            (usize::MAX - 5, 1),
+            (usize::MAX - 1, 1),
+            (usize::MAX, 1),
+            (usize::MAX - 15, 16),
+            (usize::MAX & !15, 16),
+        ] {
+            let mut out = vec![0x5au8; len];
+            assert!(
+                !read(at, &mut out),
+                "guarded read at {at:#x} len {len} must fail safely instead of panicking or wrapping"
+            );
+            assert!(
+                out.iter().all(|&b| b == 0x5a),
+                "failed read at {at:#x} len {len} must not modify output buffer"
+            );
+        }
     }
 }

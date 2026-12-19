@@ -641,7 +641,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let graphics = &crate::settings::get().graphics;
     let heavy_graphics = graphics.needs_larger_pools();
     let ultrawide_pool_min = heavy_graphics.then(pengvin_loader::pool_sizes::high_graphics_minimum);
-    unsafe { pengvin_loader::transient_pages::install(base, size) };
+    if let Err(why) = unsafe { pengvin_loader::transient_pages::install(base, size) } {
+        anyhow::bail!("transient pages: a failed write left the title's code patched or writable: {why}");
+    }
     let ultrawide = if crate::pengvin_menu::enabled() {
         crate::pengvin_menu::apply_boot_ultrawide(base, ultrawide_pool_min)
     } else if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
@@ -672,6 +674,8 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     }
     unsafe { pengvin_loader::watchdog::apply_asked(base, size) };
     unsafe { pengvin_loader::weather::apply(base, size) };
+    // SAFETY: the image stays mapped and nothing of it has run yet.
+    unsafe { pengvin_loader::cull_area::apply(base, size) };
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { pengvin_loader::console_preset::apply(base, size, graphics.preset.key()) };
     let sun = crate::shadows::Preset::from_graphics(graphics);

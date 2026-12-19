@@ -47,7 +47,13 @@ static AFTER_LEN: AtomicUsize = AtomicUsize::new(0);
 static CLOCK_IN_FLIGHT: std::sync::LazyLock<ClockOrderTracker> =
     std::sync::LazyLock::new(ClockOrderTracker::new);
 static RETIRING: AtomicU64 = AtomicU64::new(0);
-type SubmissionPoints = HashMap<VkCommandBuffer, [u64; LANES]>;
+#[derive(Default)]
+struct Submission {
+    closed: u64,
+    points: [u64; LANES],
+}
+
+type SubmissionPoints = HashMap<VkCommandBuffer, Submission>;
 static SENT: std::sync::LazyLock<Mutex<SubmissionPoints>> = std::sync::LazyLock::new(Mutex::default);
 type Then = Box<dyn FnOnce() + Send>;
 static THEN: std::sync::LazyLock<Mutex<HashMap<VkCommandBuffer, Vec<Then>>>> = std::sync::LazyLock::new(Mutex::default);
@@ -616,6 +622,19 @@ fn release(freed: Vec<Kept>) {
     retire_submitted(freed);
 }
 
+pub(super) fn unfinished_closes() -> std::collections::HashSet<u64> {
+    let (Some(clocks), Ok(sent)) = (CLOCKS.get().and_then(Option::as_ref), SENT.try_lock()) else {
+        return Default::default();
+    };
+    let completed: [u64; LANES] = std::array::from_fn(|i| {
+        clocks.lanes.get(i).map_or(u64::MAX, |lane| lane.completed.load(Ordering::Acquire))
+    });
+    sent.values()
+        .filter(|s| s.closed != 0 && s.closed != RECORDING && s.points.iter().zip(&completed).any(|(sent, done)| sent > done))
+        .map(|s| s.closed)
+        .collect()
+}
+
 pub(crate) fn progress(execution: &mut pengvin_core::diagnostics::gpu::Execution) {
     use pengvin_core::diagnostics::gpu::{LANES as TOLD, Lane, Queue};
     execution.recordings = OPENED.load(Ordering::Relaxed);
@@ -958,8 +977,16 @@ fn record_points(
     value: u64,
 ) -> Vec<(VkCommandBuffer, [u64; LANES])> {
     let mut second = Vec::new();
+    if cmds.is_empty() {
+        return second;
+    }
+    let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     for &cmd in cmds {
-        let held = points.entry(cmd).or_default();
+        let submission = points.entry(cmd).or_default();
+        if let Some(recording) = open.get(&cmd) {
+            submission.closed = recording.closed;
+        }
+        let held = &mut submission.points;
         if held[lane] == 0 && held.iter().any(|&v| v != 0) {
             second.push((cmd, *held));
         }
@@ -1031,7 +1058,7 @@ fn two_lanes(
 fn submitted_points(points: &SubmissionPoints, cmds: &[VkCommandBuffer]) -> [u64; LANES] {
     let mut last = [0; LANES];
     for submitted in cmds.iter().filter_map(|cmd| points.get(cmd)) {
-        for (point, &value) in last.iter_mut().zip(submitted) {
+        for (point, &value) in last.iter_mut().zip(&submitted.points) {
             *point = (*point).max(value);
         }
     }
@@ -2243,7 +2270,7 @@ impl Drop for ShowsAtPoint {
     }
 }
 
-fn retire_at<T: Send + 'static>(lane: usize, value: u64, thing: T) {
+pub(super) fn retire_at<T: Send + 'static>(lane: usize, value: u64, thing: T) {
     let mut points = [0; LANES];
     points[lane] = value;
     push_retired(Retired {

@@ -132,8 +132,16 @@ pub(super) fn windows() -> Option<&'static Windows> {
     CONTEXT.get().map(|c| &c.windows)
 }
 
+/// A fix-up or queued copy may outlive a release and a new placement of the same size at `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Placement {
+    pub at: usize,
+    generation: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Record {
+    generation: u64,
     pub len: usize,
     pub family: PlaceFamily,
     /// blake3 of each 4 KiB block, the first 8 bytes, when final (empty while held or without
@@ -145,7 +153,7 @@ pub(super) struct Record {
 
 impl Record {
     fn new(len: usize, family: PlaceFamily) -> Self {
-        Record { len, family, hashes: Vec::new(), copied: false }
+        Record { generation: 0, len, family, hashes: Vec::new(), copied: false }
     }
 }
 
@@ -201,6 +209,7 @@ fn overlapping<V>(map: &BTreeMap<usize, V>, len: impl Fn(&V) -> usize, range: Ra
 
 #[derive(Default)]
 pub(super) struct Ledger {
+    generation: u64,
     records: BTreeMap<usize, Record>,
     /// Physical chunks in card memory not placed yet, by start.
     unplaced: BTreeMap<usize, Unplaced>,
@@ -255,11 +264,13 @@ impl Ledger {
     }
 
     /// A chunk placed: anything it covers was never released to us.
-    fn insert(&mut self, at: usize, record: Record) -> Vec<(usize, Record)> {
+    fn insert(&mut self, at: usize, mut record: Record) -> (Placement, Vec<(usize, Record)>) {
         let stale = self.take_overlapping(at..at + record.len);
         self.stale(&stale);
+        self.generation = self.generation.wrapping_add(1);
+        record.generation = self.generation;
         self.records.insert(at, record);
-        stale
+        (Placement { at, generation: self.generation }, stale)
     }
 
     /// A hand-out of `range`: records it covers were released by a way not told.
@@ -289,8 +300,8 @@ impl Ledger {
     }
 
     /// The live record at `at` of `len` bytes, if it is still that one.
-    pub(super) fn record_mut(&mut self, at: usize, len: usize) -> Option<&mut Record> {
-        self.records.get_mut(&at).filter(|r| r.len == len)
+    pub(super) fn record_mut(&mut self, placement: Placement) -> Option<&mut Record> {
+        self.records.get_mut(&placement.at).filter(|r| r.generation == placement.generation)
     }
 
     /// The parts of `range` that live chunks with a card copy of the title's bytes hold.
@@ -341,7 +352,7 @@ unsafe fn chunk<'a>(at: usize, len: usize) -> &'a [u8] {
 
 thread_local! {
     /// Chunks placed by this thread that are final only at their store's fix-up site.
-    static HELD: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static HELD: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The physical chunks of a placed map, `None` when unreadable.
@@ -375,28 +386,24 @@ fn forget(stale: Vec<(usize, Record)>) {
 ///
 /// # Safety
 /// `[at, at + len)` is readable when `s.drift` hashes.
-unsafe fn finalize(l: &mut Ledger, at: usize, len: usize, family: PlaceFamily, s: Switches) -> bool {
+unsafe fn finalize(l: &mut Ledger, placement: Placement, s: Switches) -> bool {
+    let Some(r) = l.record_mut(placement) else { return false };
     if hashes(s.drift) {
         // SAFETY: the caller's.
-        let hashes = block_hashes(unsafe { chunk(at, len) });
-        if let Some(r) = l.record_mut(at, len) {
-            r.hashes = hashes;
-        }
+        r.hashes = block_hashes(unsafe { chunk(placement.at, r.len) });
     }
-    s.vram && family != PlaceFamily::HostOnly
+    s.vram && r.family != PlaceFamily::HostOnly
 }
 
 /// The `held` chunks are final: each still live is made final; those that get a card copy.
 ///
 /// # Safety
 /// Each live record of `held` is a readable chunk.
-unsafe fn flush_held(l: &mut Ledger, held: Vec<(usize, usize)>, s: Switches) -> Vec<(usize, usize)> {
+unsafe fn flush_held(l: &mut Ledger, held: Vec<Placement>, s: Switches) -> Vec<Placement> {
     held.into_iter()
-        .filter(|&(at, len)| {
-            l.record_mut(at, len).map(|r| r.family).is_some_and(|family| {
-                // SAFETY: the record is live, so is its chunk (the caller's).
-                unsafe { finalize(l, at, len, family, s) }
-            })
+        .filter(|&placement| {
+            // SAFETY: the record is live, so is its chunk (the caller's).
+            unsafe { finalize(l, placement, s) }
         })
         .collect()
 }
@@ -406,8 +413,8 @@ fn flush_held_here(site: usize) {
     let held = HELD.with_borrow_mut(std::mem::take);
     let s = switches();
     // SAFETY: the records are the pager's live chunks in window A.
-    for (at, len) in ledger(|l| unsafe { flush_held(l, held, s) }) {
-        super::vram::place(at, len, site);
+    for placement in ledger(|l| unsafe { flush_held(l, held, s) }) {
+        super::vram::place(placement, site);
     }
 }
 
@@ -432,16 +439,16 @@ pub(crate) unsafe fn placed(map: *const u8, caller: usize) {
     let held = matches!(family, PlaceFamily::MapData | PlaceFamily::PostFixup);
     for range in ranges {
         let (at, len) = (range.start, range.len());
-        let (stale, copy) = ledger(|l| {
-            let stale = l.insert(at, Record::new(len, family));
+        let (placement, stale, copy) = ledger(|l| {
+            let (placement, stale) = l.insert(at, Record::new(len, family));
             // SAFETY: the chunk just placed, live in window A.
-            (stale, !held && unsafe { finalize(l, at, len, family, s) })
+            (placement, stale, !held && unsafe { finalize(l, placement, s) })
         });
         forget(stale);
         if held {
-            HELD.with_borrow_mut(|h| h.push((at, len)));
+            HELD.with_borrow_mut(|h| h.push(placement));
         } else if copy {
-            super::vram::place(at, len, 0);
+            super::vram::place(placement, 0);
         }
     }
 }
@@ -517,6 +524,14 @@ impl Ledger {
     pub(super) fn placed(&mut self, at: usize, len: usize, copied: bool) {
         self.insert(at, Record { copied, ..Record::new(len, PlaceFamily::MapData) });
     }
+
+    pub(super) fn release_overlapping(&mut self, at: usize, len: usize) -> usize {
+        self.take_overlapping(at..at.saturating_add(len.max(1))).len()
+    }
+
+    pub(super) fn has_record(&self, at: usize) -> bool {
+        self.records.contains_key(&at)
+    }
 }
 
 #[cfg(test)]
@@ -543,7 +558,7 @@ mod tests {
     fn a_placement_or_hand_out_over_a_live_record_counts_it_unretired() {
         let mut l = Ledger::default();
         l.insert(0x1000, Record { copied: true, ..record(0x1000, PlaceFamily::Commit) });
-        let stale = l.insert(0x1800, record(0x1000, PlaceFamily::Other));
+        let (_, stale) = l.insert(0x1800, record(0x1000, PlaceFamily::Other));
         assert_eq!(stale.len(), 1);
         assert_eq!((l.tally.unretired, l.tally.stale_vram), (1, 1));
         let stale = l.handed_out(0x2000..0x3000);
@@ -614,20 +629,43 @@ mod tests {
     }
 
     #[test]
+    fn a_late_fix_up_cannot_copy_a_new_placement_at_the_same_address() {
+        let bytes = vec![3u8; BLOCK];
+        let at = bytes.as_ptr() as usize;
+        let mut l = Ledger::default();
+        let (first, _) = l.insert(at, record(BLOCK, PlaceFamily::MapData));
+        let held = vec![first];
+        assert_eq!(l.take_overlapping(at..at + BLOCK).len(), 1);
+        let (second, _) = l.insert(at, record(BLOCK, PlaceFamily::MapData));
+        let s = Switches { vram: true, drift: Drift::All };
+        // SAFETY: the live placement is backed by bytes.
+        let copies = unsafe { flush_held(&mut l, held, s) };
+        assert!(copies.is_empty(), "the replacement still needs its own fix-up");
+        assert!(l.records[&at].hashes.is_empty());
+        // SAFETY: the replacement is still backed by bytes.
+        let copies = unsafe { flush_held(&mut l, vec![second], s) };
+        assert_eq!(copies, [second]);
+        // The lock is dropped between finalization and the GPU queue operation.
+        let (third, _) = l.insert(at, record(BLOCK, PlaceFamily::MapData));
+        assert!(l.record_mut(copies[0]).is_none());
+        assert!(l.record_mut(third).is_some());
+    }
+
+    #[test]
     fn held_map_data_is_made_final_at_its_fix_up_and_a_released_one_is_skipped() {
         let s = Switches { vram: true, drift: Drift::All };
         let bytes = vec![5u8; 3 * BLOCK];
         let gone = vec![6u8; BLOCK];
         let (at, at_gone) = (bytes.as_ptr() as usize, gone.as_ptr() as usize);
         let mut l = Ledger::default();
-        l.insert(at, record(bytes.len(), PlaceFamily::MapData));
-        l.insert(at_gone, record(gone.len(), PlaceFamily::PostFixup));
+        let (live, _) = l.insert(at, record(bytes.len(), PlaceFamily::MapData));
+        let (released, _) = l.insert(at_gone, record(gone.len(), PlaceFamily::PostFixup));
         // One is released before its fix-up: it is not touched after.
         assert_eq!(l.take_overlapping(at_gone..at_gone + 1).len(), 1);
-        let held = vec![(at, bytes.len()), (at_gone, gone.len())];
+        let held = vec![live, released];
         // SAFETY: both chunks are the vectors above.
         let copies = unsafe { flush_held(&mut l, held, s) };
-        assert_eq!(copies, [(at, bytes.len())], "only the live one gets its card copy");
+        assert_eq!(copies, [live], "only the live one gets its card copy");
         let r = l.records.remove(&at).unwrap();
         assert_eq!(r.hashes, block_hashes(&bytes), "hashed when final");
         assert!(!l.records.contains_key(&at_gone));
@@ -646,9 +684,9 @@ mod tests {
         for (name, s, hashed) in cases {
             for family in PLACE_FAMILIES {
                 let mut l = Ledger::default();
-                l.insert(at, record(bytes.len(), family));
+                let (placement, _) = l.insert(at, record(bytes.len(), family));
                 // SAFETY: the chunk is `bytes`.
-                let copy = unsafe { finalize(&mut l, at, bytes.len(), family, s) };
+                let copy = unsafe { finalize(&mut l, placement, s) };
                 assert_eq!(copy, s.vram && family != PlaceFamily::HostOnly, "{name}: {family:?}");
                 assert_eq!(!l.records[&at].hashes.is_empty(), hashed, "{name}: {family:?} hashed");
             }

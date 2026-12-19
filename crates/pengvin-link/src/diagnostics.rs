@@ -80,6 +80,7 @@ pub struct Session {
 
 impl Session {
     pub async fn connect(&mut self, development: Option<(EndpointId, u16)>) -> Result<Client> {
+        crate::Access::check()?;
         timeout(CONNECT, async {
             let (endpoint, address) = match development {
                 Some((id, port)) => (
@@ -114,6 +115,7 @@ pub struct Client {
 
 impl Client {
     pub async fn send(&self, request: Request, body: &[u8]) -> Result<Reply> {
+        crate::Access::check()?;
         let limit = Duration::from_secs(60 + body.len() as u64 / (64 << 10));
         timeout(limit, async {
             let (mut tx, mut rx) = self.connection.open_bi().await?;

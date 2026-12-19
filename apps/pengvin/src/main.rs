@@ -3,7 +3,6 @@ mod benchmark;
 mod census;
 mod diagnostics;
 #[cfg(feature = "launcher")]
-mod dev_builds;
 mod fg_replay;
 mod frame_trace;
 mod glass_scene;

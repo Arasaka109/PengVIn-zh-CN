@@ -596,6 +596,14 @@ impl Channel {
     }
 }
 
+/// What decoding carries from one frame into the next: each channel's half frame still to be
+/// overlapped, and the length of the block it ended on.
+#[derive(Clone)]
+pub struct Overlap {
+    tail: [[f32; FRAME_SAMPLES / 2]; 2],
+    block_len: [usize; 2],
+}
+
 #[derive(Clone)]
 pub struct Decoder {
     channels: usize,
@@ -684,6 +692,28 @@ impl Decoder {
 
     pub fn reset(&mut self) {
         self.ch = [Channel::new(), Channel::new()];
+    }
+
+    /// Where the stream stands between two frames, for [`Decoder::continue_from`].
+    pub fn overlap(&self) -> Overlap {
+        let mut overlap = Overlap {
+            tail: [[0.0; FRAME_SAMPLES / 2]; 2],
+            block_len: [FRAME_SAMPLES; 2],
+        };
+        for (c, ch) in self.ch.iter().enumerate() {
+            overlap.tail[c].copy_from_slice(&ch.out[..FRAME_SAMPLES / 2]);
+            overlap.block_len[c] = ch.prev_block_len;
+        }
+        overlap
+    }
+
+    /// Takes up a stream where another decoder left it: the next frame decodes as it would have
+    /// there.
+    pub fn continue_from(&mut self, overlap: &Overlap) {
+        for (c, ch) in self.ch.iter_mut().enumerate() {
+            ch.out[..FRAME_SAMPLES / 2].copy_from_slice(&overlap.tail[c]);
+            ch.prev_block_len = overlap.block_len[c];
+        }
     }
 
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
@@ -1450,5 +1480,23 @@ mod tests {
                 "sample {i}: {got}, pinned {want}"
             );
         }
+    }
+
+    #[test]
+    fn a_stream_taken_up_by_a_second_decoder_decodes_as_on_the_first() {
+        let (mut first, frame, bits) = stereo_frame();
+        let mut second = first.clone();
+        let mut cold = Vec::new();
+        first.decode(&frame, bits, &mut cold).unwrap();
+        let handed_over = first.overlap();
+        let mut continued = Vec::new();
+        first.decode(&frame, bits, &mut continued).unwrap();
+
+        second.continue_from(&handed_over);
+        let mut taken_up = Vec::new();
+        second.decode(&frame, bits, &mut taken_up).unwrap();
+
+        assert_eq!(taken_up, continued);
+        assert_ne!(taken_up, cold, "the frame's start depends on what came before it");
     }
 }

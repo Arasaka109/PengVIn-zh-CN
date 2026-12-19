@@ -347,7 +347,7 @@ pub(crate) fn uav_targets() -> Vec<VkImage> {
         .collect()
 }
 
-fn acquire_staging(ctx: &VkContext, min_bytes: u64) -> Option<VkBufferAlloc> {
+pub(super) fn acquire_staging(ctx: &VkContext, min_bytes: u64) -> Option<VkBufferAlloc> {
     let size = min_bytes.max(4096);
     {
         let mut pool = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -366,7 +366,7 @@ fn acquire_staging(ctx: &VkContext, min_bytes: u64) -> Option<VkBufferAlloc> {
         .ok()
 }
 
-fn recycle_staging(buf: VkBufferAlloc, ctx: Option<&VkContext>) {
+pub(super) fn recycle_staging(buf: VkBufferAlloc, ctx: Option<&VkContext>) {
     let evicted = STAGING_POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())

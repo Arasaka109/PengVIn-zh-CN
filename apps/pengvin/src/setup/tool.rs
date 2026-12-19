@@ -52,10 +52,14 @@ pub const fn header(what: &'static str, arch: &'static str, fedora: &'static str
 }
 
 impl Need {
-    fn there(&self) -> bool {
+    fn there(&self, config: &PkgConfig) -> bool {
         match self.kind {
             Kind::Tool => on_path(self.what),
-            Kind::Module => !on_path("pkg-config") || quiet(Command::new("pkg-config").args(["--exists", self.what])),
+            Kind::Module => {
+                let mut probe = Command::new("pkg-config");
+                config.apply(&mut probe);
+                !on_path("pkg-config") || quiet(probe.args(["--exists", self.what]))
+            }
             Kind::Library => has_library(self.what),
             Kind::Header => !on_path("cc") || compiles(&format!("#include <{}>\n", self.what)),
         }
@@ -113,24 +117,52 @@ fn compiles(source: &str) -> bool {
     child.wait().is_ok_and(|status| status.success()) && written
 }
 
-#[cfg_attr(test, derive(Clone, Copy))]
+#[cfg_attr(test, derive(Debug, Clone, Copy, PartialEq, Eq))]
 pub(super) enum Distro {
     Arch,
     Fedora,
     Debian,
+    Immutable,
 }
 
-fn distro() -> Option<Distro> {
-    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+pub(crate) const IMMUTABLE_DISTROBOX_NOTE: &str = "Run PengVIn in a Distrobox (install.sh sets one up).";
+
+fn os_release_values<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
     text.lines()
-        .filter_map(|line| line.strip_prefix("ID=").or_else(|| line.strip_prefix("ID_LIKE=")))
-        .flat_map(|value| value.trim_matches(['"', '\'']).split_whitespace())
+        .filter_map(move |line| {
+            let line = line.trim();
+            if line.starts_with('#') {
+                return None;
+            }
+            let (name, value) = line.split_once('=')?;
+            (name.trim() == key).then(|| value.trim().trim_matches(['"', '\'']))
+        })
+        .flat_map(str::split_whitespace)
+}
+
+pub(crate) fn is_immutable_host(os_release: &str, ostree_booted: bool, contained: bool) -> bool {
+    !contained
+        && (ostree_booted || os_release_values(os_release, "ID").any(|id| matches!(id, "steamos" | "bazzite")))
+}
+
+fn detect_distro(os_release: &str, ostree_booted: bool, contained: bool) -> Option<Distro> {
+    if is_immutable_host(os_release, ostree_booted, contained) {
+        return Some(Distro::Immutable);
+    }
+    os_release_values(os_release, "ID")
+        .chain(os_release_values(os_release, "ID_LIKE"))
         .find_map(|id| match id {
             "arch" | "cachyos" | "manjaro" | "endeavouros" => Some(Distro::Arch),
             "fedora" | "nobara" | "rhel" | "centos" => Some(Distro::Fedora),
             "debian" | "ubuntu" | "linuxmint" | "pop" => Some(Distro::Debian),
             _ => None,
         })
+}
+
+fn distro() -> Option<Distro> {
+    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let ostree_booted = Path::new("/run/ostree-booted").exists();
+    detect_distro(&text, ostree_booted, crate::install::in_container())
 }
 
 fn packages(lacking: &[&Need], of: fn(&Need) -> &'static str) -> String {
@@ -155,10 +187,11 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
         Some(Distro::Arch) => Some(format!("sudo pacman -S --needed {arch}")),
         Some(Distro::Fedora) => Some(format!("sudo dnf install {fedora}")),
         Some(Distro::Debian) => Some(format!("sudo apt install {debian}")),
-        None => None,
+        Some(Distro::Immutable) | None => None,
     };
+    let note = matches!(distro, Some(Distro::Immutable)).then(|| IMMUTABLE_DISTROBOX_NOTE.to_owned());
     let names = what.join(", ");
-    let install = command.as_deref().map_or_else(
+    let install = note.as_deref().or(command.as_deref()).map_or_else(
         || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {debian}"),
         str::to_owned,
     );
@@ -166,24 +199,58 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
         message: format!("install first: {names}\n  {install}"),
         names,
         command,
+        note,
     })
 }
 
-fn check(needs: &[Need]) -> Option<MissingPackages> {
-    let lacking: Vec<&Need> = needs.iter().filter(|need| !need.there()).collect();
-    missing_for(&lacking, distro())
+pub(super) enum PkgConfig {
+    Inherited,
+    SystemWithExtras,
+    System,
+}
+
+impl PkgConfig {
+    pub(super) fn apply(&self, command: &mut Command) {
+        if !matches!(self, Self::Inherited) {
+            command.env_remove("PKG_CONFIG_LIBDIR");
+        }
+        if matches!(self, Self::System) {
+            command.env_remove("PKG_CONFIG_PATH");
+        }
+    }
+}
+
+fn check(needs: &[Need]) -> Result<PkgConfig, MissingPackages> {
+    let missing = |config: &PkgConfig| needs.iter().filter(|need| !need.there(config)).collect::<Vec<_>>();
+    let mut config = PkgConfig::Inherited;
+    let mut lacking = missing(&config);
+    for (name, candidate) in [("PKG_CONFIG_LIBDIR", PkgConfig::SystemWithExtras), ("PKG_CONFIG_PATH", PkgConfig::System)] {
+        if !lacking.iter().any(|need| matches!(need.kind, Kind::Module)) {
+            break;
+        }
+        if std::env::var_os(name).is_some() {
+            let absent = missing(&candidate);
+            if absent.len() < lacking.len() {
+                config = candidate;
+                lacking = absent;
+            }
+        }
+    }
+    match missing_for(&lacking, distro()) {
+        Some(missing) => Err(missing),
+        None => Ok(config),
+    }
 }
 
 pub fn missing(needs: &[Need]) -> Option<String> {
-    check(needs).map(|missing| missing.message)
+    check(needs).err().map(|missing| missing.message)
 }
 
-pub fn require(step: &str, needs: &[Need]) -> Result<(), Failure> {
-    if let Some(mut missing) = check(needs) {
+pub(super) fn require(step: &str, needs: &[Need]) -> Result<PkgConfig, Failure> {
+    check(needs).map_err(|mut missing| {
         missing.message = format!("{step}: {}", missing.message);
-        return Err(Failure::Packages(Box::new(missing)));
-    }
-    Ok(())
+        Failure::Packages(Box::new(missing))
+    })
 }
 
 fn spawn(command: &mut Command, reporter: &Reporter) -> std::io::Result<(std::process::Child, Option<Tracked>)> {
@@ -317,7 +384,7 @@ pub fn sha1(parts: &[&[u8]]) -> String {
 mod tests {
     use std::fs;
 
-    use super::resolved_library;
+    use super::{Distro, detect_distro, missing_for, module, resolved_library, tool};
 
     #[test]
     fn resolved_library_requires_an_existing_resolved_path() {
@@ -336,5 +403,54 @@ mod tests {
         for (name, output, want) in cases {
             assert_eq!(resolved_library("libvulkan.so", output), want, "{name}");
         }
+    }
+
+    #[test]
+    fn detect_distro_treats_immutable_hosts_as_immutable_outside_containers() {
+        let cases = [
+            ("bazzite host with ostree", "ID=bazzite\nID_LIKE=\"fedora\"\n", true, false, Some(Distro::Immutable)),
+            ("bazzite host without ostree marker", "ID=bazzite\nID_LIKE=\"fedora\"\n", false, false, Some(Distro::Immutable)),
+            ("fedora kinoite host", "ID=fedora\nVARIANT_ID=kinoite\n", true, false, Some(Distro::Immutable)),
+            ("ostree host without os-release", "", true, false, Some(Distro::Immutable)),
+            ("steamos host", "ID=steamos\nID_LIKE=arch\n", false, false, Some(Distro::Immutable)),
+            ("steamos with ID_LIKE before ID", "ID_LIKE=arch\nID=steamos\n", false, false, Some(Distro::Immutable)),
+            ("mutable fedora host", "ID=fedora\n", false, false, Some(Distro::Fedora)),
+            ("mutable nobara host", "ID=nobara\nID_LIKE=\"fedora\"\n", false, false, Some(Distro::Fedora)),
+            ("fedora container on ostree host", "ID=fedora\n", true, true, Some(Distro::Fedora)),
+            ("arch distrobox on immutable host", "ID=arch\n", false, true, Some(Distro::Arch)),
+            ("mutable ubuntu host", "ID=ubuntu\nID_LIKE=debian\n", false, false, Some(Distro::Debian)),
+            ("unknown distro", "ID=nixos\n", false, false, None),
+            ("commented immutable id ignored", "# ID=bazzite\nID=fedora\n", false, false, Some(Distro::Fedora)),
+        ];
+        for (name, os_release, ostree_booted, contained, want) in cases {
+            assert_eq!(detect_distro(os_release, ostree_booted, contained), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn missing_for_omits_package_manager_command_on_immutable_hosts() {
+        let needs = [
+            tool("c++", "gcc", "gcc-c++", "g++"),
+            module("wayland-client >= 1.18", "wayland", "wayland-devel", "libwayland-dev"),
+        ];
+        let lacking: Vec<_> = needs.iter().collect();
+
+        let immutable = missing_for(&lacking, Some(Distro::Immutable)).unwrap();
+        assert_eq!(immutable.command, None);
+        assert!(immutable.note.as_deref().is_some_and(|note| note.contains("Distrobox")));
+        assert!(!immutable.message.contains("dnf") && !immutable.message.contains("pacman") && !immutable.message.contains("apt"));
+        assert!(immutable.message.contains("Distrobox"));
+
+        let fedora = missing_for(&lacking, Some(Distro::Fedora)).unwrap();
+        assert_eq!(fedora.command.as_deref(), Some("sudo dnf install gcc-c++ wayland-devel"));
+        assert_eq!(fedora.note, None);
+
+        let arch = missing_for(&lacking, Some(Distro::Arch)).unwrap();
+        assert_eq!(arch.command.as_deref(), Some("sudo pacman -S --needed gcc wayland"));
+        assert_eq!(arch.note, None);
+
+        let unknown = missing_for(&lacking, None).unwrap();
+        assert_eq!(unknown.command, None);
+        assert_eq!(unknown.note, None);
     }
 }

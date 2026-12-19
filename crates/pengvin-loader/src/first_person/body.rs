@@ -10,20 +10,22 @@
 //! that hold under one (type 2, the mask at `+0x20`). Either is taken if its mask is 0 or shares
 //! a bit with the selector's word (+0x4e6e4d0).
 //!
-//! The tree the player's first selector (at the ped's `+0xf68`) walks at the radio has, among the
-//! references of the dance, one for other peds (`2`), one for the player (`1`) and one for the
-//! player in first person (`0x20`). In first person the player takes that one: within a second the
-//! body blends into a standing idle, head still and hands at the sides or arms crossed, while in
-//! third person it dances. The shadow, and the body looking down, stand still (seen in play: the
-//! head's and the hands' bones read while dancing in both views, and the nodes tested for the
-//! player's selector). Of the title's loaded trees only those two references, both the radio's,
-//! hold under first person; its two groups that do (`FirstPerson`, in two other trees) are left
-//! as they are.
+//! In first person the player's ambient tree (`f71c5d95`) holds a reference (`e11869ff`, two of
+//! them: standing and crouched) taken under first person alone, ahead of the third-person set the
+//! title takes otherwise. It is first person's still idle: head still, hands at the sides or arms
+//! crossed. At the radio the walk goes the same way, so in first person the body blends into
+//! that idle within a second while in third person it dances, and the shadow, and the body looking
+//! down, stand still (seen in play: the head's and the hands' bones read while dancing in both
+//! views, and every reference the walk tested and left out, standing, dancing, on the phone, with
+//! binoculars and swimming). Left out everywhere, first person plays the third-person set on
+//! foot, its fidgets with it, whose hands come up in front of the eye.
 //!
-//! So the walk's test of a reference (the call at +0x31c8390) goes to [`taken`]: the title's test
-//! with the word's first-person bit left out. A reference held by first person alone is not
-//! taken, one held by anything else is taken or not as in third person; groups, and every other
-//! use of the word, are the title's.
+//! So the walk's test of a reference (the call at +0x31c8390) goes to [`taken`]: the title's test,
+//! with the word's first-person bit left out while a context gives the eye no offset ([`super::eye`]
+//! tells, dancing at a radio for one), as the eye leaves out that context's offset. A reference
+//! held by first person alone is then not taken, one held by anything else is taken or not as in
+//! third person; groups, every other use of the word, and every other context are the title's.
+//! Only the eye's push finds that context, so without the eye's patch this one is not made.
 //!
 //! Before anything is written: the walk's dispatch of a node by its type, the type's entry in
 //! its table, the reference's case to its end, and the test.
@@ -50,9 +52,14 @@ static BASE: OnceLock<usize> = OnceLock::new();
 const LOGGED: u64 = 4;
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
-/// The word a reference is tested against: the selector's without the first-person bit.
-fn third_person(word: u32) -> u32 {
-    word & !FIRST_PERSON
+/// The word a reference is tested against: the selector's, without the first-person bit in a
+/// context that gives the eye no offset.
+fn tested(word: u32, no_offset: bool) -> u32 {
+    if no_offset {
+        word & !FIRST_PERSON
+    } else {
+        word
+    }
 }
 
 /// The walk's test of a reference.
@@ -62,7 +69,8 @@ unsafe extern "win64" fn taken(word: u32, mask: u32) -> u8 {
     };
     // SAFETY: the title's test, a function of its two arguments.
     let test = unsafe { std::mem::transmute::<usize, Test>(base + TEST) };
-    let kept = unsafe { test(third_person(word), mask) };
+    let no_offset = word & mask & FIRST_PERSON != 0 && super::eye::no_offset_context();
+    let kept = unsafe { test(tested(word, no_offset), mask) };
     // SAFETY: as above.
     if kept == 0 && unsafe { test(word, mask) } != 0 && LEFT_OUT.fetch_add(1, Relaxed) < LOGGED {
         tracing::info!(mask = %format_args!("{mask:#x}"), "first person: a first-person variant of a clip left out");
@@ -107,20 +115,25 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_held_by_first_person_alone_is_not_taken_in_first_person() {
+    fn a_reference_held_by_first_person_alone_is_left_out_only_where_the_eye_has_no_offset() {
         let player_first_person = 0x75;
         let cases = [
-            ("first person alone", 0x20, false),
-            ("the player", 0x1, true),
-            ("other peds", 0x2, false),
-            ("first person or the player", 0x21, true),
-            ("no condition", 0x0, true),
+            ("first person alone", 0x20, true, false),
+            ("the player", 0x1, true, true),
+            ("other peds", 0x2, false, false),
+            ("first person or the player", 0x21, true, true),
+            ("no condition", 0x0, true, true),
         ];
-        for (name, mask, want) in cases {
+        for (name, mask, elsewhere, no_offset) in cases {
             assert_eq!(
-                title_test(third_person(player_first_person), mask),
-                want,
-                "case {name}"
+                title_test(tested(player_first_person, false), mask),
+                elsewhere,
+                "case {name}, elsewhere"
+            );
+            assert_eq!(
+                title_test(tested(player_first_person, true), mask),
+                no_offset,
+                "case {name}, no offset"
             );
         }
     }

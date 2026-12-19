@@ -16,7 +16,11 @@ const DOWN: Action = Action::Move(Direction::Down);
 const RIGHT: Action = Action::Move(Direction::Right);
 
 fn launcher(page: Page) -> (Offscreen, AppWindow) {
-    let surface = Offscreen::new(1100, 700).unwrap();
+    launcher_sized(page, 1100, 700)
+}
+
+fn launcher_sized(page: Page, width: u32, height: u32) -> (Offscreen, AppWindow) {
+    let surface = Offscreen::new(width, height).unwrap();
     let ui = AppWindow::new().unwrap();
     ui.global::<Ink>().set_motion(false);
     ui.invoke_skip_intro();
@@ -323,7 +327,8 @@ fn previous_build_rows(ui: &AppWindow) -> Vec<(usize, Vec<f32>)> {
 }
 
 fn previous_builds(rows: usize) -> (Offscreen, AppWindow) {
-    let (surface, ui) = launcher(Page::Updates);
+    // The list builds only the rows that fit, and the Updates page leaves it little room: a taller window shows them all.
+    let (surface, ui) = launcher_sized(Page::Updates, 1100, 1000);
     let app = ui.global::<App>();
     app.set_has_install(true);
     let builds = vec![PreviousBuild::default(); rows];

@@ -257,9 +257,11 @@ pub(crate) fn sanitize_snapshot(
 enum Rule {
     Bool,
     Unsigned,
+    KeptMb,
     Size,
     Number,
     OptionalNumber,
+    NumberPair,
     Choice(&'static [&'static str]),
     ChoiceOrSwitch(&'static [&'static str]),
     Graphic(fn(&Value) -> bool),
@@ -269,7 +271,6 @@ enum Rule {
     Vulkan,
     Path,
     Experiment,
-    Shaped(&'static pengvin_core::config::Shape),
 }
 
 impl Rule {
@@ -307,7 +308,7 @@ impl Rule {
 
     fn setting(self, value: Option<toml::Value>) -> Option<Value> {
         let value = match (self, value) {
-            (Self::Path | Self::Shaped(pengvin_core::config::Shape::Path), value) => path_state(value.is_some()),
+            (Self::Path, value) => path_state(value.is_some()),
             (Self::Vulkan, Some(toml::Value::Table(mut table))) => {
                 serde_json::json!({
                     "family": table.remove("family")?.as_str()?,
@@ -325,8 +326,12 @@ impl Rule {
         match self {
             Self::Bool => value.is_boolean(),
             Self::Unsigned | Self::Size => value.as_u64().is_some(),
+            Self::KeptMb => value
+                .as_u64()
+                .is_some_and(|mb| pengvin_gpu::settings::KeptMb::new(mb).is_ok()),
             Self::Number => value.is_number(),
             Self::OptionalNumber => value.is_null() || value.is_number(),
+            Self::NumberPair => value.as_array().is_some_and(|arr| arr.len() == 2 && arr.iter().all(Value::is_number)),
             Self::Choice(allowed) => choice(allowed),
             Self::ChoiceOrSwitch(allowed) => value.is_boolean() || choice(allowed),
             Self::Graphic(check) => (value.is_string() || value.is_boolean() || value.is_number()) && check(value),
@@ -362,7 +367,7 @@ impl Rule {
                     || value.as_object().is_some_and(|map| {
                         map.len() == 2
                             && map.get("family").is_some_and(|value| {
-                                Self::Choice(&["radv", "nvidia"]).accepts(value)
+                                Self::Choice(&["radv", "nvidia", "mesa"]).accepts(value)
                             })
                             && map
                                 .get("icd")
@@ -376,14 +381,6 @@ impl Rule {
                     || value.is_number()
                     || serde_json::from_value::<crate::settings::Switch>(value.clone()).is_ok()
             }
-            Self::Shaped(shape) => match shape {
-                pengvin_core::config::Shape::Switch => value.is_boolean(),
-                pengvin_core::config::Shape::Choice { options, open: false } => {
-                    value.as_str().is_some_and(|text| options.iter().any(|option| option.value.as_str() == Some(text)))
-                }
-                pengvin_core::config::Shape::Path => choice(&["set", "unset"]),
-                _ => false,
-            },
         }
     }
 }
@@ -418,19 +415,25 @@ fn rules(key: &str) -> impl Iterator<Item = Rule> {
 }
 
 fn retired_rule(key: &str) -> Option<Rule> {
-    use crate::settings::retired::{self, Now};
-    static SHAPES: std::sync::LazyLock<BTreeMap<String, pengvin_core::config::Shape>> = std::sync::LazyLock::new(|| {
-        let mut entries = Vec::new();
-        pengvin_core::config::Section::entries(&Settings::default(), "", &pengvin_core::config::Origins::default(), &mut entries);
-        entries.into_iter().map(|entry| (entry.key, entry.shape)).collect()
-    });
+    use crate::settings::retired::{self, Kind, Lit, Now};
     // Exports from when these were folders carry "set" or "unset"; they stay readable.
     if matches!(key, "title.mod_menu" | "title.villain_wear") {
         return Some(Rule::Path);
     }
-    match &retired::source(key)?.now {
-        Now::Moved(from) => setting_rule(from),
-        _ => SHAPES.get(key).map(Rule::Shaped),
+    if key == "graphics.directional_shadow_quality" {
+        return setting_rule("graphics.sun_shadow_quality");
+    }
+    match &retired::find(key)?.now {
+        Now::Moved(dest) => setting_rule(dest),
+        Now::Switch(_) => Some(Rule::Bool),
+        Now::Always(Lit::Bool(_)) => Some(Rule::Bool),
+        Now::Always(Lit::Float(_)) => Some(Rule::Number),
+        Now::Always(Lit::Str(_)) => None,
+        Now::Gone(Kind::Bool | Kind::BoolOrStr, _) => Some(Rule::Bool),
+        Now::Gone(Kind::Str, _) => Some(Rule::Path),
+        Now::Gone(Kind::Number, _) => Some(Rule::Number),
+        Now::Gone(Kind::NumberPair, _) => Some(Rule::NumberPair),
+        Now::Computed(_) => None,
     }
 }
 
@@ -550,7 +553,11 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "driver.vulkan" => Rule::Vulkan,
         "run.precompile" => Rule::Choice(&["first", "all", "off"]),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
+        "title.affinity" => Rule::Choice(&["split", "all", "ccd", "title"]),
+        "dev.portable" => Rule::Choice(&["off", "descriptors", "structures"]),
+        "dev.targets_on_card" => Rule::Choice(&["auto", "off", "all"]),
         "audio.speakers" => Rule::Choice(&["auto", "stereo", "5.1", "7.1"]),
+        "experiments.kept_mb" => Rule::KeptMb,
         _ if key.starts_with("experiments.") => Rule::Experiment,
         "graphics.preset" => Rule::Graphic(|value| {
             <pengvin_loader::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
@@ -1514,5 +1521,93 @@ mod tests {
                 ("RADV_PERFTEST".into(), "localbos".into()),
             ])
         );
+    }
+
+    #[test]
+    fn historical_snapshots_with_retired_keys_legacy_enums_and_mesa_stay_shareable() {
+        // Every retired key must resolve to at least one provenance rule.
+        for retired in crate::settings::retired::RETIRED {
+            assert!(
+                rules(retired.key).next().is_some(),
+                "retired key {} has no provenance rule",
+                retired.key
+            );
+        }
+
+        let setting = |value: serde_json::Value| Setting {
+            origin: Origin::File,
+            value,
+        };
+        let mut settings = BTreeMap::from([
+            ("dev.kept_mb".into(), setting(serde_json::json!(512))),
+            ("dev.nv05".into(), setting(serde_json::json!(true))),
+            ("dev.targets_on_card".into(), setting(serde_json::json!("auto"))),
+            ("dev.glass_scene".into(), setting(serde_json::json!(true))),
+            ("dev.rico.mouse_device".into(), setting(serde_json::json!(true))),
+            ("dev.rico.vehicle_hold".into(), setting(serde_json::json!(true))),
+            ("dev.rico.live_prompts".into(), setting(serde_json::json!(true))),
+            ("dev.rico.icon_art".into(), setting(serde_json::json!(true))),
+            ("dev.rico.key_prompts".into(), setting(serde_json::json!(true))),
+            ("dev.rico.wheel_pointer".into(), setting(serde_json::json!(true))),
+            ("dev.rico.wheel_offset".into(), setting(serde_json::json!([-0.0013, -0.0124]))),
+            ("dev.rico.wheel_margin".into(), setting(serde_json::json!(0.015))),
+            ("dev.rico.wheel_speed".into(), setting(serde_json::json!(1000.0))),
+            ("title.affinity".into(), setting(serde_json::json!("ccd"))),
+            ("dev.portable".into(), setting(serde_json::json!("structures"))),
+            ("driver.vulkan".into(), setting(serde_json::json!({"family": "mesa", "icd": "set"}))),
+        ]);
+        let snapshot = LaunchSnapshot {
+            menu: None,
+            run_id: RunId("legacy".into()),
+            env: BTreeMap::new(),
+            dropped_env: 0,
+            settings: settings.clone(),
+            dropped_settings: 0,
+            conditions: Some(LaunchConditions::fixed()),
+        };
+        assert!(snapshot.is_shareable(), "legacy retired keys, enums, and mesa family must stay shareable");
+
+        // Also verify "title" legacy affinity value and current values pass.
+        settings.insert("title.affinity".into(), setting(serde_json::json!("title")));
+        settings.insert("dev.targets_on_card".into(), setting(serde_json::json!("all")));
+        let snapshot_title = LaunchSnapshot { settings: settings.clone(), ..snapshot.clone() };
+        assert!(snapshot_title.is_shareable());
+
+        // Reject invalid values for those rules.
+        let mut bad_affinity = settings.clone();
+        bad_affinity.insert("title.affinity".into(), setting(serde_json::json!("bogus")));
+        assert!(!LaunchSnapshot { settings: bad_affinity, ..snapshot.clone() }.is_shareable());
+
+        let mut bad_vulkan = settings.clone();
+        bad_vulkan.insert("driver.vulkan".into(), setting(serde_json::json!({"family": "bogus", "icd": "set"})));
+        assert!(!LaunchSnapshot { settings: bad_vulkan, ..snapshot.clone() }.is_shareable());
+
+        let mut bad_nv05 = settings.clone();
+        bad_nv05.insert("dev.nv05".into(), setting(serde_json::json!("yes")));
+        assert!(!LaunchSnapshot { settings: bad_nv05, ..snapshot.clone() }.is_shareable());
+
+        // Bounded experiments.kept_mb / retired dev.kept_mb validation.
+        for key in ["dev.kept_mb", "experiments.kept_mb"] {
+            for good in [serde_json::json!(0), serde_json::json!(512), serde_json::json!(1_048_576)] {
+                let mut ok = settings.clone();
+                ok.insert(key.into(), setting(good));
+                assert!(LaunchSnapshot { settings: ok, ..snapshot.clone() }.is_shareable(), "{key} valid value rejected");
+            }
+            for bad in [
+                serde_json::json!(1_048_577),
+                serde_json::json!(-1),
+                serde_json::json!(1.5),
+                serde_json::json!(true),
+                serde_json::json!(null),
+                serde_json::json!("on"),
+            ] {
+                let mut bad_map = settings.clone();
+                bad_map.insert(key.into(), setting(bad.clone()));
+                assert!(
+                    !LaunchSnapshot { settings: bad_map, ..snapshot.clone() }.is_shareable(),
+                    "{key}={bad} should be rejected"
+                );
+            }
+        }
     }
 }

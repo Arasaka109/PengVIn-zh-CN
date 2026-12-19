@@ -5,6 +5,7 @@ pub struct MissingPackages {
     pub message: String,
     pub names: String,
     pub command: Option<String>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -32,14 +32,16 @@ pub(super) fn creating<T>(
     pace: bool,
     make: impl FnOnce() -> T,
 ) -> T {
-    if ctx.driver_id != VK_DRIVER_ID_MESA_RADV || !shows_over {
-        return make();
-    }
     SWAPCHAIN_HOOKS.get_or_init(|| SwapchainHooks {
         create,
         destroy,
         present,
+        wait_idle,
+        wait_device,
     });
+    if ctx.driver_id != VK_DRIVER_ID_MESA_RADV || !shows_over {
+        return make();
+    }
     let previous = CREATING.replace(Some((surface, pace)));
     let result = make();
     CREATING.set(previous);
@@ -118,27 +120,48 @@ fn destroy(device: usize, swapchain: u64) {
     }
 }
 
+fn wait_idle(queue: VkQueue) -> Option<VkResult> {
+    let ctx = *CTX.get()?;
+    let handle = ctx.queue_by_handle(queue)?;
+    let q = handle.lock();
+    Some(unsafe { (ctx.dev.queue_wait_idle)(*q) })
+}
+
+fn wait_device(device: VkDevice) -> Option<VkResult> {
+    let ctx = *CTX.get()?;
+    (ctx.device == device).then(|| ctx.wait_device())
+}
+
+fn schedule(ctx: &VkContext, sc: VkSwapchainKHR) -> Option<(u64, u64)> {
+    let get = ctx.dev.get_past_presentation_timing_ext?;
+    let mut guard = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = guard.as_mut().filter(|f| f.swapchain == sc)?;
+    shown::reports(ctx, get, sc, |kind, id, time| {
+        let out = time.and_then(|t| shown::scanout_ns(ctx, sc, &f.domains, kind, id, t));
+        f.anchor.record_scanout(out.unwrap_or_default());
+    });
+    if f.anchor.call_times.len() >= shown::TIMING_QUEUE as usize {
+        return None;
+    }
+    let now = crate::frame::monotonic_ns();
+    Some((f.id, now + f.anchor.compute_nudge_ns(now)))
+}
+
 unsafe fn present(queue: usize, info: *const c_void) -> Option<i32> {
     let ctx = *CTX.get()?;
     let pi = unsafe { info.cast::<VkPresentInfoKHR>().as_ref() }?;
+    let send = ctx.dev.queue_present_khr?;
+    let present = ctx.queue_by_handle(queue)?;
+    let send = |pi: &VkPresentInfoKHR| {
+        let q = present.lock();
+        unsafe { send(*q, pi) }
+    };
     if pi.swapchainCount != 1 || pi.pSwapchains.is_null() {
-        return None;
+        return Some(send(pi));
     }
     let sc = unsafe { *pi.pSwapchains };
-    let get = ctx.dev.get_past_presentation_timing_ext?;
-    let send = ctx.dev.queue_present_khr?;
-    let (domain, deadline) = {
-        let mut guard = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
-        let f = guard.as_mut().filter(|f| f.swapchain == sc)?;
-        shown::reports(ctx, get, sc, |kind, id, time| {
-            let out = time.and_then(|t| shown::scanout_ns(ctx, sc, &f.domains, kind, id, t));
-            f.anchor.record_scanout(out.unwrap_or_default());
-        });
-        if f.anchor.call_times.len() >= shown::TIMING_QUEUE as usize {
-            return None;
-        }
-        let now = crate::frame::monotonic_ns();
-        (f.id, now + f.anchor.compute_nudge_ns(now))
+    let Some((domain, deadline)) = schedule(ctx, sc) else {
+        return Some(send(pi));
     };
     let timing = present_timing(None, domain, Some);
     let times = VkPresentTimingsInfoEXT {
@@ -153,7 +176,7 @@ unsafe fn present(queue: usize, info: *const c_void) -> Option<i32> {
     };
     crate::pacing::sleep_until(deadline);
     let now = crate::frame::monotonic_ns();
-    let res = unsafe { send(queue, &pi) };
+    let res = send(&pi);
     if matches!(res, VK_SUCCESS | VK_SUBOPTIMAL_KHR) {
         let mut guard = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = guard.as_mut().filter(|f| f.swapchain == sc) {

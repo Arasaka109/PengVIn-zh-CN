@@ -171,7 +171,13 @@ fn assemble(
     fault
 }
 
-pub fn collect(evidence: &Evidence<'_>) -> Option<GpuFault> {
+#[derive(Default)]
+pub struct Collected {
+    pub fault: Option<GpuFault>,
+    pub title_oom_killed: bool,
+}
+
+pub fn collect(evidence: &Evidence<'_>) -> Collected {
     let title = evidence
         .said
         .iter()
@@ -197,14 +203,15 @@ pub fn collect(evidence: &Evidence<'_>) -> Option<GpuFault> {
         .dump
         .and_then(|path| amd::coredump(path, evidence.title_pid));
     let nvidia = nvidia::facts(&evidence.kernel.xids, evidence.title_pid);
-    if title.is_none() && !device_lost && !concerns_title(&amd) && nvidia.xids.is_empty() {
-        return None;
-    }
     let memory = memory::facts(
         title.and_then(|title| title.memory),
         evidence.bus.and_then(Bus::rebar),
         kernel.as_deref(),
         evidence.title_pid,
     );
-    Some(assemble(title, device_lost, amd, nvidia, memory))
+    let report = title.is_some() || device_lost || concerns_title(&amd) || !nvidia.xids.is_empty();
+    Collected {
+        title_oom_killed: memory.title_oom_killed,
+        fault: report.then(|| assemble(title, device_lost, amd, nvidia, memory)),
+    }
 }

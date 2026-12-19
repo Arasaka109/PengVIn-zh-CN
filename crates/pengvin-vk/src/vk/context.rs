@@ -349,6 +349,7 @@ pub struct VkContext {
     pub sampler_filter_minmax: bool,
     pub filter_minmax_image_component_mapping: bool,
 
+    queues: Vec<(VkQueue, VkQueueHandle)>,
     graphics_queue: VkQueueHandle,
     compute_queue: VkQueueHandle,
     transfer_queue: VkQueueHandle,
@@ -1874,6 +1875,10 @@ impl VkContext {
             sparse_queue,
             title_provider,
             arena_facts,
+            queues: queue_handles.into_iter().map(|(_, handle)| {
+                let raw = *handle.lock();
+                (raw, handle)
+            }).collect(),
             graphics_queue,
             compute_queue,
             transfer_queue,
@@ -1937,9 +1942,17 @@ impl VkContext {
         &self.descriptors
     }
 
+    pub(super) fn queue_by_handle(&self, raw: VkQueue) -> Option<&VkQueueHandle> {
+        self.queues.iter().find(|(q, _)| *q == raw).map(|(_, queue)| queue)
+    }
+
+    pub(super) fn wait_device(&self) -> VkResult {
+        let _queues: Vec<_> = self.queues.iter().map(|(_, h)| h.lock()).collect();
+        unsafe { (self.dev.device_wait_idle)(self.device) }
+    }
+
     pub fn wait_idle(&self) -> Result<(), VkError> {
-        let res = unsafe { (self.dev.device_wait_idle)(self.device) };
-        VkError::check("vkDeviceWaitIdle", res)
+        VkError::check("vkDeviceWaitIdle", self.wait_device())
     }
 
 
@@ -2234,6 +2247,7 @@ impl VkContext {
             mapped = ptr.cast();
         }
 
+        super::memory::note_buffer(device_address, size);
         Ok(VkBufferAlloc {
             buffer,
             memory,
@@ -2244,6 +2258,7 @@ impl VkContext {
     }
 
     pub fn destroy_buffer_alloc(&self, alloc: VkBufferAlloc) {
+        super::memory::forget_buffer(alloc.device_address);
         if !alloc.mapped.is_null() && alloc.memory != VK_NULL_HANDLE {
             unsafe { (self.dev.unmap_memory)(self.device, alloc.memory) };
         }

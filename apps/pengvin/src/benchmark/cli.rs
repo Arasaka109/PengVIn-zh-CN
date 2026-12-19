@@ -256,15 +256,14 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         Some(Some(manual.clone().unwrap_or_else(|| {
             pengvin_core::paths::Place::new("embedded-benchmark-route")
         })));
-    asked.flags.push(Flag {
-        name: if manual.is_some() {
+    asked.flags.push(Flag::new(
+        if manual.is_some() {
             "--route"
         } else {
             "benchmark"
-        }
-        .into(),
+        },
         layer,
-    });
+    ));
     let opened = if cli.task.is_some() {
         Session::measurement(&asked)
     } else {
@@ -1129,6 +1128,20 @@ mod tests {
 
     #[test]
     fn benchmark_holds_the_shared_run_lock_until_after_the_child_drains() {
+        // A concurrent fork in another test can inherit the lock until exec, even
+        // after the parent drops it. Only the supervised child belongs in this check.
+        const CHILD: &str = "own-process";
+        if !std::env::args().any(|arg| arg == CHILD) {
+            let name = "benchmark::cli::tests::benchmark_holds_the_shared_run_lock_until_after_the_child_drains";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture", "--test-threads=1", CHILD])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+            return;
+        }
         let state = tempfile::tempdir().unwrap();
         let lock = take_run_lock(state.path(), "pengvin benchmark", None).unwrap();
         let refused = AtomicBool::new(false);

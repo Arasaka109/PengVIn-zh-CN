@@ -15,7 +15,7 @@ use super::logs::Output;
 use super::privacy::{
     day, evidence_kind, is_dump, is_image, local_file, record, size, stamp, status,
 };
-use super::{App, open, post, s, view};
+use super::{App, post, s, view};
 use crate::diagnostics::marker::{Mark, Origin};
 use crate::diagnostics::{
     self, Category, Delivery, Draft, EXTENSIONS, Entry, Evidence, FILE_BYTES, MAX_FILES, Snapshot,
@@ -44,7 +44,6 @@ const ROW_MOST: usize = 1024;
 const INDENTED_MOST: usize = 4 * FILE_BYTES;
 const CHART_WIDTH: f32 = 1000.0;
 const CHART_HEIGHT: f32 = 200.0;
-const PULLS: &str = "https://github.com/lobomfz/PengVIn/pull";
 
 pub(super) struct Told {
     pub category: String,
@@ -1693,8 +1692,6 @@ impl App {
         reports.on_submit(move || me.submit());
         let me = self.clone();
         reports.on_send_follow_up(move || me.send_follow_up());
-        let me = self.clone();
-        reports.on_show_pr(move || open(&format!("{PULLS}/{}", me.reports().get_open_pr())));
         let me = self.clone();
         reports.on_inspect(move || {
             let id = me.reports().get_open_id();

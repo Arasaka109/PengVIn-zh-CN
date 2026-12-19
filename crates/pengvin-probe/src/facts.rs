@@ -497,7 +497,7 @@ facts! {
         { frame: u32 = Number, retire: u32 = Count, latency: u32 = Count, flags: u64 = Number, source: u32 = Number, address: u64 = Handle, waited: u32 = Count };
     40 Counters "cpu counters" Recorder false false "the processor's counters for a thread since its last row"
         { instructions: u64 = Count, cycles: u64 = Count, misses: u64 = Count, ran: u64 = Took, tlb: u64 = Count };
-    41 Deep "deep frames" Probe false false "a frame recorded deep, each command alone on the card, and why"
+    41 Deep "deep frames" Probe false false "a frame selected for deep profiling and why"
         { frame: u64 = Number, why: DeepWhy = Kind::Enum(DeepWhy::NAMES) };
     42 CardCounts "card counts" Probe false false "what the card counted for one command of a deep frame: invocations, vertices and primitives, cache requests and misses, and the cycles each kind of wave was in flight"
         { list: u64 = Id("lists"), index: u32 = Count, counted: Counted = Kind::Enum(Counted::NAMES), count: u64 = Count };
@@ -531,7 +531,7 @@ facts! {
         { supported: bool = Count, acquired: bool = Count };
     58 RayBuild "ray builds" Probe false false "one acceleration structure command, numbered among builds in its list; primitives count instances for a top-level build"
         { list: u64 = Id("lists"), ordinal: u32 = Count, top: bool = Count, structures: u32 = Count, updates: u32 = Count, rehydrated: u32 = Count, primitives: u64 = Count, scratch: u64 = Bytes };
-    59 QueryStamps "query stamps" Probe false false "timestamp query support by queue family for single-use recordings"
+    59 QueryStamps "query stamps" Probe false false "timestamp query support by queue family"
         { family: u32 = Count, valid_bits: u32 = Count };
     45 Syscalls "syscall totals" Recorder false false "a thread's system calls of one kind over a tenth of a second: how many, how long in all"
         { number: u32 = Number, ioctl: u64 = Number, count: u64 = Count, took: u64 = Took };

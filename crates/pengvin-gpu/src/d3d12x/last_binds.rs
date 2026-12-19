@@ -103,13 +103,15 @@ struct Recent {
 
 pub(crate) fn at_crash() -> Option<String> {
     let lists = LISTS.try_lock().ok()?.iter().filter_map(Weak::upgrade).collect();
-    summary(&newest(lists))
+    summary(&newest(lists), &Default::default())
 }
 
 pub(crate) fn tell(why: &str) -> Vec<pengvin_core::diagnostics::gpu::Bind> {
     let lists = LISTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    let binds = newest(lists);
-    if let Some(text) = summary(&binds) {
+    let mut binds = newest(lists);
+    let unfinished = super::sync::unfinished_closes();
+    binds.sort_by_key(|b| (b.closed == RECORDING, !unfinished.contains(&b.closed)));
+    if let Some(text) = summary(&binds, &unfinished) {
         tracing::error!(why, "device fault: {text}");
     }
     binds
@@ -134,14 +136,20 @@ fn newest(lists: Vec<Arc<Binds>>) -> Vec<Recent> {
     binds
 }
 
-fn summary(binds: &[Recent]) -> Option<String> {
+fn summary(binds: &[Recent], unfinished: &std::collections::HashSet<u64>) -> Option<String> {
     if binds.is_empty() {
         return None;
     }
     let mut text = String::new();
     for b in binds.iter().take(TOLD) {
         let ids: Vec<String> = b.ids.iter().filter(|i| **i != 0).map(|i| format!("{i:08x}")).collect();
-        let closed = if b.closed == RECORDING { "recording".to_owned() } else { format!("closed {}", b.closed) };
+        let closed = if b.closed == RECORDING {
+            "recording".to_owned()
+        } else if unfinished.contains(&b.closed) {
+            format!("submitted {}, completion unknown", b.closed)
+        } else {
+            format!("closed {}", b.closed)
+        };
         text.push_str(&format!(
             "\n  {} {:#x} in list {} ({closed}) after {} of its draws: programs {}",
             if b.graphics { "graphics" } else { "compute " },
@@ -152,7 +160,7 @@ fn summary(binds: &[Recent]) -> Option<String> {
         ));
     }
     Some(format!(
-        "the last {} of {} stage object binds the lists hold, newest close first:{text}",
+        "showing {} of {} recent stage object binds:{text}",
         binds.len().min(TOLD),
         binds.len()
     ))

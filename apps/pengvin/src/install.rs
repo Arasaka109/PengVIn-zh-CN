@@ -1,3 +1,6 @@
+use std::ffi::{CStr, CString, OsStr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -115,14 +118,202 @@ fn in_use() -> Vec<PathBuf> {
 }
 
 fn prune(keep: &Path) {
-    let real = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    let (keep, running) = (real(keep), in_use());
-    for version in std::fs::read_dir(versions()).into_iter().flatten().flatten() {
-        let folder = real(&version.path());
-        if folder != keep && !running.contains(&folder) {
-            let _ = std::fs::remove_dir_all(folder);
+    prune_in(&versions(), keep, &in_use());
+}
+
+fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    // SAFETY: `cpath` is NUL-terminated; `open` returns either a new fd or -1.
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        // SAFETY: `fd` is a valid owned descriptor just returned by `open`.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn open_dir_at_nofollow(dir_fd: RawFd, name: &CStr) -> std::io::Result<OwnedFd> {
+    // SAFETY: `dir_fd` is an open directory fd and `name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        // SAFETY: `fd` is a valid owned descriptor just returned by `openat`.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn fstat_at_nofollow(dir_fd: RawFd, name: &CStr) -> std::io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is an open directory fd, `name` is NUL-terminated, `stat` is valid output.
+    let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        // SAFETY: initialized by `fstatat` on success.
+        Ok(unsafe { stat.assume_init() })
+    }
+}
+
+fn read_dir_names(dir_fd: RawFd) -> std::io::Result<Vec<CString>> {
+    // SAFETY: `dir_fd` is a valid open directory fd; `F_DUPFD_CLOEXEC` creates an independent dup.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup_fd` is owned exclusively by this function and transferred to `fdopendir`.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `dup_fd` was not consumed.
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `dirp` is a valid `DIR*` owned exclusively by this loop.
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is a NUL-terminated C string inside the dirent returned by `readdir`.
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes != b"." && bytes != b".." {
+            names.push(name.to_owned());
         }
     }
+    // SAFETY: closes both `dirp` and its underlying `dup_fd`.
+    unsafe { libc::closedir(dirp) };
+    Ok(names)
+}
+
+fn remove_dir_all_at(parent_fd: RawFd, name: &CStr) {
+    let Ok(child_fd) = open_dir_at_nofollow(parent_fd, name) else {
+        return;
+    };
+    if let Ok(entries) = read_dir_names(child_fd.as_raw_fd()) {
+        for entry in entries {
+            let Ok(stat) = fstat_at_nofollow(child_fd.as_raw_fd(), &entry) else {
+                continue;
+            };
+            if (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                remove_dir_all_at(child_fd.as_raw_fd(), &entry);
+            } else {
+                // SAFETY: unlinks non-directory entry (including symlinks without following).
+                unsafe { libc::unlinkat(child_fd.as_raw_fd(), entry.as_ptr(), 0) };
+            }
+        }
+    }
+    drop(child_fd);
+    // SAFETY: removes the directory relative to `parent_fd` without following symlinks.
+    unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
+}
+
+fn prune_in(versions_dir: &Path, keep: &Path, running: &[PathBuf]) {
+    let Ok(root_fd) = open_dir_nofollow(versions_dir) else {
+        return;
+    };
+    let Ok(entries) = read_dir_names(root_fd.as_raw_fd()) else {
+        return;
+    };
+    let real = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let keep = real(keep);
+    for name in entries {
+        let path = versions_dir.join(OsStr::from_bytes(name.as_bytes()));
+        let folder = real(&path);
+        if folder == keep || running.contains(&folder) {
+            continue;
+        }
+        let Ok(stat) = fstat_at_nofollow(root_fd.as_raw_fd(), &name) else {
+            continue;
+        };
+        match stat.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => {
+                // SAFETY: unlinks the symlink itself inside `root_fd`.
+                unsafe { libc::unlinkat(root_fd.as_raw_fd(), name.as_ptr(), 0) };
+            }
+            libc::S_IFDIR => {
+                remove_dir_all_at(root_fd.as_raw_fd(), &name);
+            }
+            // Skip regular files and other non-version entries.
+            _ => {}
+        }
+    }
+}
+
+fn ensure_dir_nofollow(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "install path is not a real directory",
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match std::fs::create_dir(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(path)?;
+                    if meta.file_type().is_dir() {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "install path is not a real directory",
+                        ))
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn copy_exe_exclusive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut input = std::fs::File::open(src)?;
+    let mode = input.metadata()?.permissions().mode() & 0o777;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
+    if let Err(err) = std::io::copy(&mut input, &mut output) {
+        drop(output);
+        let _ = std::fs::remove_file(dst);
+        return Err(err);
+    }
+    if let Err(err) = output.set_permissions(std::fs::Permissions::from_mode(mode)) {
+        drop(output);
+        let _ = std::fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn unique_temp_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}.{seq}", std::process::id())
 }
 
 pub fn install(args: &Args) -> Result<Installed, Failure> {
@@ -132,13 +323,18 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
         .update_reader(std::fs::File::open(&exe).at(exe.display())?)
         .at(exe.display())?;
     let name = format!("{}-{}", short(revision::COMMIT), &hasher.finalize().to_hex()[..8]);
-    let folder = versions().join(&name);
+    let versions_dir = versions();
+    ensure_dir_nofollow(&versions_dir).at(versions_dir.display())?;
+    let folder = versions_dir.join(&name);
     let to = folder.join(EXE);
     if !to.is_file() {
-        std::fs::create_dir_all(&folder).at(folder.display())?;
-        let partial = folder.join(".partial");
-        std::fs::copy(&exe, &partial).at(partial.display())?;
-        std::fs::rename(&partial, &to).at(to.display())?;
+        ensure_dir_nofollow(&folder).at(folder.display())?;
+        let partial = folder.join(format!(".partial.{}", unique_temp_suffix()));
+        copy_exe_exclusive(&exe, &partial).at(partial.display())?;
+        if let Err(err) = std::fs::rename(&partial, &to).at(to.display()) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(err);
+        }
     }
     // The Mods page lists the default mods folder once the install made it, with the mods it offers to build.
     let _ = std::fs::create_dir_all(paths::mods());
@@ -147,11 +343,17 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
         crate::mod_builds::install(&crate::mod_builds::Source::installer(source), &mods_folders(), adopt.as_deref());
     }
     let link = current();
-    let next = link.with_file_name(".current");
+    let next = link.with_file_name(format!(".current.{}", unique_temp_suffix()));
     let _ = std::fs::remove_file(&next);
     std::os::unix::fs::symlink(Path::new("versions").join(&name), &next).at(next.display())?;
-    shortcut(&link.join(EXE))?;
-    std::fs::rename(&next, &link).at(link.display())?;
+    if let Err(err) = shortcut(&link.join(EXE)) {
+        let _ = std::fs::remove_file(&next);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&next, &link).at(link.display()) {
+        let _ = std::fs::remove_file(&next);
+        return Err(err);
+    }
     prune(&folder);
     let commit = short(revision::COMMIT).to_owned();
     Ok(Installed {
@@ -183,6 +385,10 @@ fn quoted(path: &Path) -> Result<String, Failure> {
     Ok(format!("\"{escaped}\""))
 }
 
+pub(crate) fn in_container() -> bool {
+    Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
+}
+
 /// The distrobox this process runs in. The menu entries start PengVIn in it again, so that updates
 /// and setup keep the box's compilers and libraries, which the host may not have.
 struct Distrobox {
@@ -193,7 +399,7 @@ struct Distrobox {
 impl Distrobox {
     fn current() -> Option<Self> {
         let name = std::env::var("CONTAINER_ID").ok().filter(|name| !name.is_empty())?;
-        if !Path::new("/run/.containerenv").exists() && !Path::new("/.dockerenv").exists() {
+        if !in_container() {
             return None;
         }
         // A rootful box is entered through sudo, which a menu entry cannot answer.
@@ -516,5 +722,94 @@ mod tests {
         for (name, distrobox, expected) in cases {
             assert_eq!(launch(exe, distrobox).unwrap(), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn prune_unlinks_symlinks_without_deleting_targets_and_keeps_active_versions() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let versions_dir = root.path().join("versions");
+        let outside_dir = root.path().join("outside");
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let precious = outside_dir.join("precious.txt");
+        std::fs::write(&precious, b"do not delete").unwrap();
+
+        let keep_dir = versions_dir.join("keep-build");
+        let running_dir = versions_dir.join("running-build");
+        let old_dir = versions_dir.join("old-build");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::create_dir_all(&running_dir).unwrap();
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("pengvin"), b"old").unwrap();
+
+        let link_outside = versions_dir.join("link-outside");
+        let link_keep = versions_dir.join("link-keep");
+        let broken_link = versions_dir.join("broken-link");
+        let stray_file = versions_dir.join("notes.txt");
+        let nested_link = old_dir.join("nested-link");
+        std::os::unix::fs::symlink(&outside_dir, &link_outside).unwrap();
+        std::os::unix::fs::symlink(&keep_dir, &link_keep).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &broken_link).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &nested_link).unwrap();
+        std::fs::write(&stray_file, b"keep unrelated regular file").unwrap();
+
+        let running_canon = std::fs::canonicalize(&running_dir).unwrap();
+        prune_in(&versions_dir, &keep_dir, &[running_canon]);
+
+        assert!(precious.is_file(), "symlink target contents must never be deleted");
+        assert_eq!(std::fs::read(&precious).unwrap(), b"do not delete");
+        assert!(link_outside.symlink_metadata().is_err(), "stale symlink itself should be unlinked");
+        assert!(broken_link.symlink_metadata().is_err(), "dangling symlink should be unlinked");
+        assert!(!old_dir.exists(), "stale version directory should be removed");
+        assert!(stray_file.is_file(), "unrelated regular files in versions/ must be skipped");
+        assert_eq!(std::fs::read(&stray_file).unwrap(), b"keep unrelated regular file");
+        assert!(keep_dir.is_dir(), "kept version directory must remain");
+        assert!(running_dir.is_dir(), "running version directory must remain");
+        assert!(link_keep.symlink_metadata().is_ok(), "symlink pointing to kept version must remain");
+    }
+
+    #[test]
+    fn prune_rejects_symlinked_versions_root_and_copy_rejects_symlink_dest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let external = root.path().join("external");
+        let external_sub = external.join("subdir");
+        std::fs::create_dir_all(&external_sub).unwrap();
+        let external_file = external.join("important.txt");
+        let external_nested = external_sub.join("nested.txt");
+        std::fs::write(&external_file, b"untouched").unwrap();
+        std::fs::write(&external_nested, b"also untouched").unwrap();
+
+        let versions_link = root.path().join("versions");
+        std::os::unix::fs::symlink(&external, &versions_link).unwrap();
+        let keep = root.path().join("other-keep");
+        std::fs::create_dir_all(&keep).unwrap();
+
+        prune_in(&versions_link, &keep, &[]);
+
+        assert!(external_file.is_file(), "symlinked versions/ must not delete external files");
+        assert!(external_nested.is_file(), "symlinked versions/ must not delete external subdirectories");
+        assert!(versions_link.symlink_metadata().is_ok());
+
+        // ensure_dir_nofollow must reject a symlinked root.
+        assert!(ensure_dir_nofollow(&versions_link).is_err());
+
+        // copy_exe_exclusive must refuse a pre-existing symlink and preserve mode on fresh files.
+        let src = root.path().join("src_bin");
+        std::fs::write(&src, b"elf-payload").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = root.path().join("victim.txt");
+        std::fs::write(&target, b"original").unwrap();
+        let partial_link = root.path().join(".partial.symlink");
+        std::os::unix::fs::symlink(&target, &partial_link).unwrap();
+        assert!(copy_exe_exclusive(&src, &partial_link).is_err(), "must not follow pre-existing symlink");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        let fresh = root.path().join(".partial.fresh");
+        copy_exe_exclusive(&src, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"elf-payload");
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o755);
     }
 }

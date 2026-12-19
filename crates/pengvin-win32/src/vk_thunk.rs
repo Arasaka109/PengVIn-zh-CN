@@ -29,6 +29,8 @@ pub fn set_dll_present_hook(hook: Option<fn()>) {
 }
 
 pub struct SwapchainHooks {
+    pub wait_device: fn(usize) -> Option<i32>,
+    pub wait_idle: fn(usize) -> Option<i32>,
     pub create: unsafe fn(usize, *const c_void, *mut u64) -> Option<i32>,
     pub destroy: fn(usize, u64),
     pub present: unsafe fn(usize, *const c_void) -> Option<i32>,
@@ -158,6 +160,8 @@ macro_rules! def_vk_thunks {
                 "vkCreateSwapchainKHR" => Some(create_swapchain as *const ()),
                 "vkDestroySwapchainKHR" => Some(destroy_swapchain as *const ()),
                 "vkQueuePresentKHR" => Some(counted_present as *const ()),
+                "vkDeviceWaitIdle" => Some(wait_device as *const ()),
+                "vkQueueWaitIdle" => Some(wait_idle as *const ()),
                 // RADV leaves `deviceLUIDValid` zero; Windows FidelityFX DLLs check it before `D3DKMT*`.
                 "vkGetPhysicalDeviceProperties2" => Some(props2_with_luid as *const ()),
                 "vkGetPhysicalDeviceProperties2KHR" => Some(props2_khr_with_luid as *const ()),
@@ -187,6 +191,16 @@ macro_rules! def_vk_thunks {
                 (h.destroy)(device, swapchain);
             }
             unsafe { wrappers::vkDestroySwapchainKHR(device, swapchain, alloc) };
+        }
+
+        unsafe extern "win64" fn wait_device(device: usize) -> i32 {
+            SWAPCHAIN_HOOKS.get().and_then(|h| (h.wait_device)(device))
+                .unwrap_or_else(|| unsafe { wrappers::vkDeviceWaitIdle(device) })
+        }
+
+        unsafe extern "win64" fn wait_idle(queue: usize) -> i32 {
+            SWAPCHAIN_HOOKS.get().and_then(|h| (h.wait_idle)(queue))
+                .unwrap_or_else(|| unsafe { wrappers::vkQueueWaitIdle(queue) })
         }
 
         unsafe extern "win64" fn counted_present(queue: usize, info: *const c_void) -> i32 {

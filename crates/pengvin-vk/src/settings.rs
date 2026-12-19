@@ -8,6 +8,19 @@ use crate::topology::Affinity;
 use crate::vk::hdr_settings::{PeakNits, WhiteNits};
 use crate::vk::host::Portable;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsrPresenter {
+    Amd,
+    PreferPaced,
+    PacedOnly,
+}
+
+impl FsrPresenter {
+    pub fn paced(self, shown: u32) -> bool {
+        shown >= 3 || self != Self::Amd
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub cache: Place,
@@ -17,11 +30,8 @@ pub struct Settings {
     /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
     /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
     pub refresh_slots: bool,
-    /// Frames shown a title frame with AMD's frame generation when driven by PengVIn's presenter
-    /// (3x and up with the MFG shim, or 2x when `display.fsr_paced` is enabled).
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
-    /// `display.fsr_paced`: pace FSR 2x through PengVIn's presenter instead of AMD's swapchain.
-    pub fsr_paced: bool,
+    pub fsr_presenter: FsrPresenter,
     pub frame_generation_guard: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
@@ -322,7 +332,7 @@ impl Settings {
             vsync: false,
             refresh_slots: false,
             fsr_frames: None,
-            fsr_paced: false,
+            fsr_presenter: FsrPresenter::Amd,
             frame_generation_guard: false,
             hdr: Hdr::default(),
             present_limit: None,

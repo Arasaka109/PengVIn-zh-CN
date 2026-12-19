@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::input::pad::{
     self, ABS_BYTES, AbsInfo, Found, Kind, Pad as LinuxPad,
 };
+use crate::input::icons;
 use crate::input::steam;
 
 use super::sdl_map;
@@ -793,12 +794,23 @@ impl Controllers {
         seats.map(|seat| seat.is_some_and(|id| self.pads.iter().any(|p| p.id == id && p.create_pressed)))
     }
 
+    /// Whether the pad's prompts show PlayStation buttons: its ids name a PlayStation pad, or the player chose them.
     pub fn is_sony(&self, id: u64) -> bool {
-        self.pads.iter().any(|p| p.id == id && p.sony)
+        self.icons(id) == icons::Family::PlayStation
     }
 
+    /// Whether the pad's prompts show Nintendo Switch buttons: its ids name a Switch pad, or the player chose them.
     pub fn is_nintendo(&self, id: u64) -> bool {
-        self.pads.iter().any(|p| p.id == id && p.nintendo)
+        self.icons(id) == icons::Family::Nintendo
+    }
+
+    fn icons(&self, id: u64) -> icons::Family {
+        let named = match self.pads.iter().find(|p| p.id == id) {
+            Some(pad) if pad.sony => icons::Family::PlayStation,
+            Some(pad) if pad.nintendo => icons::Family::Nintendo,
+            _ => icons::Family::Xbox,
+        };
+        icons::shown(named)
     }
 
     pub fn rumble(&mut self, id: u64, low: u16, high: u16) {

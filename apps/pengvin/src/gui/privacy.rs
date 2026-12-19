@@ -3,6 +3,7 @@ use std::path::Path;
 
 use pengvin_gui::slint::{ComponentHandle, TimerMode};
 use pengvin_gui::{DataRow, FieldRow, LocalFile, Permission, Privacy, Record, Tone};
+use pengvin_link::Access;
 
 use super::reports::Told;
 use super::{App, open, post, s, short, view};
@@ -379,6 +380,30 @@ impl App {
         self.ui.global::<Privacy>()
     }
 
+    pub(super) fn save_access(&self, access: Access) -> Access {
+        if let Err(error) = access.save() {
+            self.app()
+                .set_message(s(format!("Couldn’t save your choice: {error}")));
+        }
+        self.read_access()
+    }
+
+    pub(super) fn read_access(&self) -> Access {
+        let access = Access::current();
+        let blocked = access == Access::Blocked;
+        self.privacy().set_blocked(blocked);
+        if access != Access::Experiments {
+            self.lab().set_intro(true);
+        }
+        if blocked {
+            let mut desk = self.desk.borrow_mut();
+            desk.retry.stop();
+            desk.resync.clear();
+            self.studio_data.replace(Default::default());
+        }
+        access
+    }
+
     pub(super) fn refresh_reports(&self) {
         self.deliver_reports(Delivery::Status);
     }
@@ -389,7 +414,7 @@ impl App {
 
     fn deliver_reports(&self, delivery: Delivery) {
         let mut desk = self.desk.borrow_mut();
-        if !desk.live {
+        if !desk.live || self.privacy().get_blocked() && delivery != Delivery::Due {
             return;
         }
         if desk.delivering {
@@ -412,13 +437,18 @@ impl App {
                     desk.resync.pop_front()
                 };
                 app.privacy().set_busy(false);
-                if interactive && let Err(error) = result {
+                if interactive
+                    && !app.privacy().get_blocked()
+                    && let Err(error) = result
+                {
                     app.app().set_message(s(error));
                 }
                 app.read_diagnostics(false);
                 if let Some(delivery) = next {
                     app.deliver_reports(delivery);
-                } else if let Some(delay) = retry {
+                } else if let Some(delay) = retry
+                    && !app.privacy().get_blocked()
+                {
                     app.desk
                         .borrow()
                         .retry
@@ -697,6 +727,16 @@ impl App {
 
     pub(super) fn wire_privacy(self: &std::rc::Rc<Self>) {
         let privacy = self.privacy();
+        let me = self.clone();
+        privacy.set_blocked(Access::current() == Access::Blocked);
+        privacy.on_set_blocked(move |blocked| {
+            me.save_access(if blocked {
+                Access::Blocked
+            } else {
+                Access::Ask
+            });
+            me.read_diagnostics(!blocked);
+        });
         let me = self.clone();
         privacy.on_allow(move |key, on| me.allow(&key, on));
         let me = self.clone();

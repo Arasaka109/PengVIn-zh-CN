@@ -1378,6 +1378,7 @@ impl AudioSink {
             None
         };
         let native_on = native.is_some();
+        let pw_failed = native.as_ref().map(pw_native::Handle::failed_flag);
         let backend = if native_on { None } else { Some(open()?) };
         let initial_kind = backend
             .as_ref()
@@ -1438,7 +1439,7 @@ impl AudioSink {
                             {
                                 return;
                             }
-                            if pw_native::native_failed() {
+                            if pw_failed.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
                                 break;
                             }
                             thread::sleep(Duration::from_millis(20));
@@ -1686,7 +1687,8 @@ impl AudioSink {
 
     pub fn write_f32(&self, interleaved: &[f32]) -> usize {
         let spatial = self.shared.source == "spatial";
-        let native = self.native.is_some() && !pw_native::native_failed();
+        // A replacement stream can be healthy while this sink is already on its worker.
+        let native = self.native.as_ref().is_some_and(pw_native::Handle::is_live);
         let check_silence = spatial
             && native
             && self.spec.reserve_frames > 0

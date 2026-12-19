@@ -247,6 +247,7 @@ pub(crate) extern "win64" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeCon
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.left = (0..counts[4]).map(|_| Mutex::new(None)).collect();
     S_OK
 }
 
@@ -277,7 +278,11 @@ pub(crate) extern "win64" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap buffer is ignored.
+// The overlap buffer is how a stream goes on from one context to the next: the title clears it
+// for a stream's first context, and when a context's input is used up copies it to the context
+// it enables for the input that follows.
+// shortcut: the buffer holds a mark of ours naming the enabling whose decoder state it stands
+// for, not the hardware's samples; clearing it and copying it between contexts work as there.
 
 use pengvin_formats::xma;
 
@@ -291,8 +296,19 @@ const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 const INPUT_INVALID: u32 = 4;
 
+/// The start of an overlap buffer one of our decoders stands behind: this word, the context, and
+/// the enabling of it (8 bytes).
+const OVERLAP_MARK: u32 = 0x5058_4f56;
+const OVERLAP_MARK_BYTES: usize = 16;
+
 struct Voice {
     decoder: Option<xma::Decoder>,
+    /// This enabling, as the context's overlap buffer names it.
+    enabling: u64,
+    /// What the decoder starts from: the overlap of the context whose stream this one goes on.
+    carried: Option<xma::Overlap>,
+    /// The decoder's overlap when the input ran out, which flushing it cleared.
+    last: Option<xma::Overlap>,
     pcm: Vec<i16>,
     consumed: usize,
     skip: usize,
@@ -301,16 +317,29 @@ struct Voice {
     produced: usize,
 }
 
+impl Voice {
+    /// Where the stream stands for a context that goes on with it.
+    fn overlap(&self) -> Option<xma::Overlap> {
+        self.last
+            .clone()
+            .or_else(|| self.decoder.as_ref().map(xma::Decoder::overlap))
+            .or_else(|| self.carried.clone())
+    }
+}
+
 struct Xma {
     array: usize,
     /// One per context, `Some` while enabled; each has its own lock so one voice's command never waits on another's decode.
     voices: Vec<Mutex<Option<Voice>>>,
+    /// One per context: the enabling last disabled there, and the overlap it left.
+    left: Vec<Mutex<Option<(u64, xma::Overlap)>>>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        left: Vec::new(),
     };
 }
 
@@ -360,19 +389,51 @@ impl Xma {
             .then(|| Context((self.array + index as usize * 64) as *mut u32))
     }
 
+    /// The decoder state the context's overlap buffer stands for; none when the title cleared
+    /// the buffer (a stream's start) or the enabling it names is no longer kept.
+    fn carried(&self, context: Context) -> Option<xma::Overlap> {
+        let mut mark = [0u8; OVERLAP_MARK_BYTES];
+        mark.copy_from_slice(heap_bytes(&lock(&HEAP), context.get(8), OVERLAP_MARK_BYTES)?);
+        let (word, enabling) = mark.split_at(8);
+        if word[..4] != OVERLAP_MARK.to_le_bytes() {
+            return None;
+        }
+        let from = u32::from_le_bytes(word[4..].try_into().ok()?) as usize;
+        let enabling = u64::from_le_bytes(enabling.try_into().ok()?);
+        // Disabling moves the state from the one to the other under this lock: it is in one of them.
+        let voice = lock(self.voices.get(from)?);
+        if let Some(voice) = voice.as_ref().filter(|voice| voice.enabling == enabling) {
+            return voice.overlap();
+        }
+        let left = lock(&self.left[from]);
+        left.as_ref().filter(|(of, _)| *of == enabling).map(|(_, overlap)| overlap.clone())
+    }
+
     fn enable(&self, index: u32) {
+        static ENABLINGS: AtomicU64 = AtomicU64::new(1);
         let Some(context) = self.context(index) else {
             return;
         };
+        let carried = self.carried(context);
         let mut slot = lock(&self.voices[index as usize]);
         context.set_field(2, 26, 6, 0);
         tracing::debug!(
             index,
+            continues = carried.is_some(),
             words = ?(0..10).map(|w| format!("{:08x}", context.get(w))).collect::<Vec<_>>(),
             "XMA voice enabled"
         );
+        let enabling = ENABLINGS.fetch_add(1, Ordering::Relaxed);
+        if let Some(mark) = heap_bytes(&lock(&HEAP), context.get(8), OVERLAP_MARK_BYTES) {
+            mark[..4].copy_from_slice(&OVERLAP_MARK.to_le_bytes());
+            mark[4..8].copy_from_slice(&index.to_le_bytes());
+            mark[8..].copy_from_slice(&enabling.to_le_bytes());
+        }
         *slot = Some(Voice {
             decoder: None,
+            enabling,
+            carried,
+            last: None,
             pcm: Vec::new(),
             consumed: 0,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -388,9 +449,12 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(_voice) = lock(&self.voices[index as usize]).take() else {
+        let mut slot = lock(&self.voices[index as usize]);
+        let Some(voice) = slot.take() else {
             return;
         };
+        *lock(&self.left[index as usize]) = voice.overlap().map(|overlap| (voice.enabling, overlap));
+        drop(slot);
         tracing::debug!(
             index,
             read_bit = context.field(2, 0, 26),
@@ -518,6 +582,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             if let Some(decoder) = &mut voice.decoder {
+                voice.last = Some(decoder.overlap());
                 decoder.flush(&mut voice.pcm);
             }
             voice.ended = true;
@@ -545,8 +610,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let carried = &mut voice.carried;
     let decoder = voice.decoder.get_or_insert_with(|| {
-        xma::Decoder::new(channels, context.rate() as u32)
+        let mut decoder = xma::Decoder::new(channels, context.rate() as u32);
+        if let Some(overlap) = carried.take() {
+            decoder.continue_from(&overlap);
+        }
+        decoder
     });
     let pcm = &mut voice.pcm;
     let start = pcm.len();
@@ -888,6 +958,84 @@ mod tests {
         data
     }
 
+    /// One stereo frame with a tone in its right channel, as the decoder's own test builds it.
+    const TONE_FRAME: [u8; 69] = [
+        0x04, 0x51, 0x00, 0x01, 0xe2, 0x02, 0x00, 0x00, 0xff, 0xff, 0xfe, 0x7f, 0xff, 0xff, 0x41,
+        0x50, 0x54, 0x15, 0x05, 0x41, 0x50, 0x54, 0x15, 0x05, 0x41, 0x50, 0x54, 0x15, 0x05, 0x41,
+        0x50, 0x54, 0x15, 0x05, 0x12, 0x49, 0x24, 0x92, 0x49, 0x24, 0xab, 0x41, 0x50, 0x54, 0x15,
+        0x05, 0x41, 0x50, 0x54, 0x15, 0x05, 0x41, 0x50, 0x54, 0x15, 0x05, 0x41, 0x50, 0x54, 0x15,
+        0x05, 0x12, 0x49, 0x24, 0x92, 0x49, 0x24, 0xab, 0x00,
+    ];
+
+    /// Two packets of two tone frames each.
+    fn tone_stream() -> Vec<u8> {
+        let mut data = vec![0xffu8; 2 * xma::PACKET_BYTES];
+        for packet in data.chunks_exact_mut(xma::PACKET_BYTES) {
+            packet[..4].copy_from_slice(&(2u32 << 26).to_be_bytes());
+            packet[4..4 + 69].copy_from_slice(&TONE_FRAME);
+            packet[73..73 + 69].copy_from_slice(&TONE_FRAME);
+        }
+        data
+    }
+
+    #[test]
+    fn a_stream_goes_on_in_the_context_its_overlap_buffer_is_copied_to() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 3, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let contexts = request.arrays[4].cast::<u32>();
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = tone_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let (mut overlaps, mut overlaps_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut overlaps, &mut overlaps_apu, 0x600, 0x100, 2), S_OK);
+        // SAFETY: one 0x200-byte overlap buffer per context was allocated, cleared as the title
+        // clears them.
+        unsafe { overlaps.cast::<u8>().write_bytes(0, 0x600) };
+        let overlap = |index: u32| overlaps.cast::<u8>().wrapping_add(index as usize * 0x200);
+        // Enables context `index` on `packets` packets of the stream from packet `first`, and
+        // gives all it decodes. Without an output ring the decoder thread leaves it alone.
+        let play = |index: u32, first: u32, packets: u32| {
+            let context = Context(contexts.wrapping_add(index as usize * 16));
+            (0..16).for_each(|word| context.set(word, 0));
+            context.set(0, packets | 1 << 20);
+            context.set(1, 3 << 27 | 1 << 29);
+            context.set(2, 32);
+            context.set(5, input_apu + first * xma::PACKET_BYTES as u32);
+            context.set(8, overlaps_apu + index * 0x200);
+            let xma = xma();
+            xma.enable(index);
+            let mut slot = lock(&xma.voices[index as usize]);
+            let voice = slot.as_mut().unwrap();
+            while decode(context, voice) && !voice.ended {}
+            voice.pcm.clone()
+        };
+
+        let whole = play(0, 0, 2);
+        let first = play(1, 0, 1);
+        // The title's hand-over when a context's input is used up.
+        // SAFETY: both are overlap buffers of the allocation above.
+        unsafe { std::ptr::copy_nonoverlapping(overlap(1), overlap(2), 0x200) };
+        xma().disable(1);
+        let second = play(2, 1, 1);
+        // SAFETY: as above; cleared as for a stream's first context.
+        unsafe { overlap(1).write_bytes(0, 0x200) };
+        let cold = play(1, 1, 1);
+
+        ApuFree(input);
+        ApuFree(overlaps);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        let half = 2 * xma::FRAME_SAMPLES * 2;
+        assert_eq!([&first[..half], &second[..half]].concat(), whole[..2 * half]);
+        assert_ne!(cold[..half], second[..half], "a cleared overlap buffer starts a stream anew");
+    }
+
     #[test]
     fn xma_wraps_read_and_write_positions_without_touching_the_guard() {
         let _serial = lock(&CONTEXT_TESTS);
@@ -1065,6 +1213,9 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
+            enabling: 0,
+            carried: None,
+            last: None,
             pcm: Vec::new(),
             consumed: 0,
             skip: 0,

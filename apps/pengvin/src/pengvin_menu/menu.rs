@@ -118,6 +118,23 @@ static SAVED_GRID_NODE: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_PTR: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_CAP: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_CNT: AtomicUsize = AtomicUsize::new(0);
+#[derive(Default)]
+struct ActivePauseState {
+    current_page: usize,
+    current_gen: u64,
+    active_grid: usize,
+    active_grid_page: usize,
+    active_grid_gen: u64,
+}
+
+static ACTIVE_PAUSE: std::sync::Mutex<ActivePauseState> =
+    std::sync::Mutex::new(ActivePauseState {
+        current_page: 0,
+        current_gen: 0,
+        active_grid: 0,
+        active_grid_page: 0,
+        active_grid_gen: 0,
+    });
 static SELECT_COUNT: AtomicU64 = AtomicU64::new(0);
 static PAUSE_OPENS: AtomicU64 = AtomicU64::new(0);
 static PENGVIN_OVERRIDES: AtomicU32 = AtomicU32::new(0);
@@ -392,7 +409,7 @@ fn clone_sidebar_item(
     Some((clone, text_node, icon_unfoc, icon_foc))
 }
 
-fn inject_pengvin_entry(page: usize) {
+fn inject_pengvin_entry(page: usize, open_gen: u64) {
     let base = GAME_BASE.load(Ordering::Relaxed);
     if base == 0 {
         return;
@@ -471,10 +488,10 @@ fn inject_pengvin_entry(page: usize) {
                 std::ptr::copy_nonoverlapping(old_ptr as *const usize, new_buf as *mut usize, old_cnt);
                 std::ptr::write_volatile((grid + 0x170) as *mut usize, new_buf);
                 std::ptr::write_volatile((grid + 0x168) as *mut u32, new_cap);
-                SAVED_GRID_NODE.store(grid, Ordering::Release);
                 SAVED_GRID_OLD_PTR.store(old_ptr, Ordering::Release);
                 SAVED_GRID_OLD_CAP.store(old_cap, Ordering::Release);
                 SAVED_GRID_OLD_CNT.store(old_cnt, Ordering::Release);
+                SAVED_GRID_NODE.store(grid, Ordering::Release);
                 super::log(&format!(
                     "menu: pre-grew grid->m_Children safely (old={old_ptr:#x} cap={old_cap} -> new={new_buf:#x} cap={new_cap}, skipped unsafe free)"
                 ));
@@ -494,9 +511,11 @@ fn inject_pengvin_entry(page: usize) {
         text_draw_gate(settings_text)
     ));
 
+    let mut injected = false;
     if let Some((clone, text_node, icon_unfoc, icon_foc)) = clone_sidebar_item(
         base, ui_alloc, ps, settings_item, PENGVIN_ID_XOR, PENGVIN_EVENT_HASH, "PengVIn",
     ) {
+        injected = true;
         super::icon::set_icon_nodes(icon_unfoc, icon_foc);
         PENGVIN_ITEM_NODE.store(clone, Ordering::Release);
         PENGVIN_TEXT_NODE.store(text_node, Ordering::Release);
@@ -512,6 +531,7 @@ fn inject_pengvin_entry(page: usize) {
     if let Some((clone, text_node, icon_unfoc, icon_foc)) = clone_sidebar_item(
         base, ui_alloc, ps, settings_item, EXIT_ID_XOR, EXIT_EVENT_HASH, "Exit Game",
     ) {
+        injected = true;
         super::icon::set_exit_icon_nodes(icon_unfoc, icon_foc);
         EXIT_ITEM_NODE.store(clone, Ordering::Release);
         EXIT_TEXT_NODE.store(text_node, Ordering::Release);
@@ -521,6 +541,9 @@ fn inject_pengvin_entry(page: usize) {
             "menu: InsertChild(Exit Game, idx=-1 [bottom]) -> ok={ok_ins} new_nch={new_nch} text gate: {}",
             text_draw_gate(text_node)
         ));
+    }
+    if injected {
+        register_active_pause_grid(grid, page, open_gen);
     }
 }
 
@@ -711,34 +734,101 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
         }
     }
     if id == PAUSE_PAGE_ID {
-        PAUSE_OPENS.fetch_add(1, Ordering::Relaxed);
+        let open_gen = on_pause_page_attach(page);
         PENGVIN_OVERRIDES.store(0, Ordering::Relaxed);
         EXIT_OVERRIDES.store(0, Ordering::Relaxed);
         if let Ok(mut seen) = SETTINGS_TEXT_NODES_SEEN.lock() {
             seen.clear();
         }
-        PAUSE_PAGE_NODE.store(page, Ordering::Release);
         forget_store_row();
         let _ = super::gpu_caps::get();
         super::config::reconcile_with_gpu_caps();
         super::theme::on_pause_attached();
         super::log(&format!("menu: Pause fwuiPage OnAttachToTree page={page:#x} id={id:#x}"));
-        inject_pengvin_entry(page);
+        inject_pengvin_entry(page, open_gen);
     }
 }
 
+fn on_pause_page_attach(page: usize) -> u64 {
+    let open_gen = PAUSE_OPENS.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut state = ACTIVE_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+    state.current_page = page;
+    state.current_gen = open_gen;
+    PAUSE_PAGE_NODE.store(page, Ordering::Release);
+    open_gen
+}
+
+fn register_active_pause_grid(grid: usize, page: usize, open_gen: u64) {
+    let mut state = ACTIVE_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+    state.active_grid = grid;
+    state.active_grid_page = page;
+    state.active_grid_gen = open_gen;
+}
+
+fn on_pause_page_detach(page: usize) {
+    if page == 0 {
+        return;
+    }
+    let mut state = ACTIVE_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.current_page == page {
+        state.current_page = 0;
+        state.current_gen = 0;
+        PAUSE_PAGE_NODE.store(0, Ordering::Release);
+    }
+}
+
+fn clear_active_pause_grid(grid: usize) -> bool {
+    if grid == 0 {
+        return false;
+    }
+    {
+        let mut state = ACTIVE_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active_grid != grid {
+            return false;
+        }
+        let matches_current = state.current_page != 0
+            && state.current_page == state.active_grid_page
+            && state.current_gen == state.active_grid_gen;
+        state.active_grid = 0;
+        state.active_grid_page = 0;
+        state.active_grid_gen = 0;
+        if matches_current {
+            state.current_page = 0;
+            state.current_gen = 0;
+            PAUSE_PAGE_NODE.store(0, Ordering::Release);
+        }
+    }
+    super::log(&format!(
+        "menu: open #{} closed: ApplyText overrides PengVIn={} Exit Game={}",
+        pause_opens(),
+        PENGVIN_OVERRIDES.load(Ordering::Relaxed),
+        EXIT_OVERRIDES.load(Ordering::Relaxed)
+    ));
+    LOGGED_EXIT_LAYOUT.store(false, Ordering::Relaxed);
+    PENGVIN_ITEM_NODE.store(0, Ordering::Release);
+    PENGVIN_TEXT_NODE.store(0, Ordering::Release);
+    EXIT_ITEM_NODE.store(0, Ordering::Release);
+    EXIT_TEXT_NODE.store(0, Ordering::Release);
+    super::icon::set_icon_nodes(0, 0);
+    super::icon::set_exit_icon_nodes(0, 0);
+    forget_store_row();
+    true
+}
+
 unsafe extern "win64" fn hk_page_on_detach(page: usize) {
-    if read64(page + 0x80) == Some(SETTINGS_PAGE_ID as usize) {
+    let id = read64(page + 0x80).unwrap_or(0) as u64;
+    if id == SETTINGS_PAGE_ID {
         rico::prompts::set_control_scheme_page(false);
     }
-    if read64(page + 0x80) == Some(PAUSE_PAGE_ID as usize) {
-        forget_store_row();
-    }
-    let is_landing = read64(page + 0x80) == Some(LANDING_PAGE_ID as usize);
+    let is_landing = id == LANDING_PAGE_ID;
     if is_landing {
         pengvin_gpu::splash::set_modal_open(false);
         pengvin_hle::benchmark_landing_detached(page);
         tracing::info!(target: "pengvin_menu", page = format_args!("{page:#x}"), "landing page detached from the tree");
+    }
+    if id == PAUSE_PAGE_ID {
+        on_pause_page_detach(page);
+        forget_store_row();
     }
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_PAGE_ON_DETACH.load(Ordering::Acquire)) };
@@ -749,36 +839,24 @@ unsafe extern "win64" fn hk_page_on_detach(page: usize) {
 }
 
 unsafe extern "win64" fn hk_grid_dtor(grid: usize, flags: u32) -> usize {
-    if grid != 0 && grid == SAVED_GRID_NODE.load(Ordering::Acquire) {
-        let saved_grid = SAVED_GRID_NODE.swap(0, Ordering::AcqRel);
-        let old_ptr = SAVED_GRID_OLD_PTR.swap(0, Ordering::AcqRel);
-        let old_cap = SAVED_GRID_OLD_CAP.swap(0, Ordering::AcqRel);
-        let old_cnt = SAVED_GRID_OLD_CNT.swap(0, Ordering::AcqRel);
-        if saved_grid == grid && old_ptr > 0x10000 && old_cnt > 0 {
-            unsafe {
-                std::ptr::write_volatile((grid + 0x170) as *mut usize, old_ptr);
-                std::ptr::write_volatile((grid + 0x16c) as *mut u32, old_cnt as u32);
-                std::ptr::write_volatile((grid + 0x168) as *mut u32, old_cap as u32);
+    if grid != 0 {
+        if grid == SAVED_GRID_NODE.load(Ordering::Acquire) {
+            let saved_grid = SAVED_GRID_NODE.swap(0, Ordering::AcqRel);
+            let old_ptr = SAVED_GRID_OLD_PTR.swap(0, Ordering::AcqRel);
+            let old_cap = SAVED_GRID_OLD_CAP.swap(0, Ordering::AcqRel);
+            let old_cnt = SAVED_GRID_OLD_CNT.swap(0, Ordering::AcqRel);
+            if saved_grid == grid && old_ptr > 0x10000 && old_cnt > 0 {
+                unsafe {
+                    std::ptr::write_volatile((grid + 0x170) as *mut usize, old_ptr);
+                    std::ptr::write_volatile((grid + 0x16c) as *mut u32, old_cnt as u32);
+                    std::ptr::write_volatile((grid + 0x168) as *mut u32, old_cap as u32);
+                }
+                super::log(&format!(
+                    "menu: fwuiGrid::dtor -> restored stock grid->m_Children (grid={grid:#x} ptr={old_ptr:#x} cnt={old_cnt}/{old_cap}) before teardown"
+                ));
             }
-            super::log(&format!(
-                "menu: fwuiGrid::dtor -> restored stock grid->m_Children (grid={grid:#x} ptr={old_ptr:#x} cnt={old_cnt}/{old_cap}) before teardown"
-            ));
         }
-        super::log(&format!(
-            "menu: open #{} closed: ApplyText overrides PengVIn={} Exit Game={}",
-            pause_opens(),
-            PENGVIN_OVERRIDES.load(Ordering::Relaxed),
-            EXIT_OVERRIDES.load(Ordering::Relaxed)
-        ));
-        PAUSE_PAGE_NODE.store(0, Ordering::Release);
-        LOGGED_EXIT_LAYOUT.store(false, Ordering::Relaxed);
-        PENGVIN_ITEM_NODE.store(0, Ordering::Release);
-        PENGVIN_TEXT_NODE.store(0, Ordering::Release);
-        EXIT_ITEM_NODE.store(0, Ordering::Release);
-        EXIT_TEXT_NODE.store(0, Ordering::Release);
-        forget_store_row();
-        super::icon::set_icon_nodes(0, 0);
-        super::icon::set_exit_icon_nodes(0, 0);
+        clear_active_pause_grid(grid);
     }
     let orig_addr = ORIG_GRID_DTOR.load(Ordering::Acquire);
     let orig: extern "win64" fn(usize, u32) -> usize = unsafe { std::mem::transmute(orig_addr) };
@@ -1125,7 +1203,7 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageAttaches, prompt_desc_label_matches};
+    use super::*;
 
     #[test]
     fn page_attach_counts_stay_per_page_id() {
@@ -1155,5 +1233,69 @@ mod tests {
 
         let null_slot = [0u8; 16];
         assert!(!prompt_desc_label_matches(&null_slot, b"EXIT GAME"));
+    }
+
+    #[test]
+    fn pause_globals_clear_on_grid_dtor_even_without_buffer_growth_and_on_page_detach() {
+        // Simulate Pause injection when m_Children already had spare capacity (SAVED_GRID_NODE == 0).
+        let page = 0x2000_1000;
+        let grid = 0x2000_2000;
+        SAVED_GRID_NODE.store(0, Ordering::Release);
+        let gen1 = on_pause_page_attach(page);
+        register_active_pause_grid(grid, page, gen1);
+        PENGVIN_ITEM_NODE.store(0x2000_3000, Ordering::Release);
+        PENGVIN_TEXT_NODE.store(0x2000_3010, Ordering::Release);
+        EXIT_ITEM_NODE.store(0x2000_4000, Ordering::Release);
+        EXIT_TEXT_NODE.store(0x2000_4010, Ordering::Release);
+        super::super::icon::set_icon_nodes(0x2000_5000, 0x2000_5010);
+        super::super::icon::set_exit_icon_nodes(0x2000_6000, 0x2000_6010);
+        LOGGED_EXIT_LAYOUT.store(true, Ordering::Relaxed);
+
+        // Unrelated grid teardown must not clear active pause globals.
+        assert!(!clear_active_pause_grid(0x2000_9999));
+        assert!(pause_is_open());
+
+        // Matching grid teardown must clear all pause globals even when SAVED_GRID_NODE == 0.
+        assert!(clear_active_pause_grid(grid));
+        assert!(!pause_is_open());
+        assert_eq!(ACTIVE_PAUSE.lock().unwrap().active_grid, 0);
+        assert_eq!(PENGVIN_ITEM_NODE.load(Ordering::Acquire), 0);
+        assert_eq!(PENGVIN_TEXT_NODE.load(Ordering::Acquire), 0);
+        assert_eq!(EXIT_ITEM_NODE.load(Ordering::Acquire), 0);
+        assert_eq!(EXIT_TEXT_NODE.load(Ordering::Acquire), 0);
+        assert_eq!(super::super::icon::icon_nodes(), (0, 0));
+        assert!(!LOGGED_EXIT_LAYOUT.load(Ordering::Relaxed));
+
+        // Detaching the pause page clears PAUSE_PAGE_NODE even when inject_pengvin_entry returned early.
+        let _ = on_pause_page_attach(page);
+        assert!(pause_is_open());
+        on_pause_page_detach(page + 0x100);
+        assert!(pause_is_open(), "detaching an unrelated page must not clear PAUSE_PAGE_NODE");
+        on_pause_page_detach(page);
+        assert!(!pause_is_open(), "detaching the pause page must clear PAUSE_PAGE_NODE");
+
+        // Delayed grid destructor from page A must not clear a newly attached page B whose
+        // injection failed (even if page B reuses page A's address).
+        for page_b in [0x2000_8000, page] {
+            let gen_a = on_pause_page_attach(page);
+            register_active_pause_grid(grid, page, gen_a);
+            PENGVIN_ITEM_NODE.store(0x2000_3000, Ordering::Release);
+            on_pause_page_detach(page);
+            assert!(!pause_is_open());
+
+            let _gen_b = on_pause_page_attach(page_b);
+            assert_eq!(PAUSE_PAGE_NODE.load(Ordering::Acquire), page_b);
+
+            assert!(clear_active_pause_grid(grid), "stale grid A should still clear its own cloned nodes");
+            assert_eq!(
+                PAUSE_PAGE_NODE.load(Ordering::Acquire),
+                page_b,
+                "delayed grid A dtor must preserve page B's PAUSE_PAGE_NODE (page_b={page_b:#x})"
+            );
+            assert_eq!(PENGVIN_ITEM_NODE.load(Ordering::Acquire), 0);
+
+            on_pause_page_detach(page_b);
+            assert!(!pause_is_open());
+        }
     }
 }

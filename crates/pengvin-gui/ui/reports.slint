@@ -88,7 +88,6 @@ export global Reports {
     callback save-copy(string);
     callback submit();
     callback send-follow-up();
-    callback show-pr();
     callback inspect();
     callback export();
     callback erase();
@@ -251,7 +250,7 @@ component ReportForm inherits VerticalLayout {
         Action {
             kind: ActionKind.primary; icon: "send";
             label: Reports.preparing ? "Reading attachment…" : Reports.sending ? "Preparing report…" : "Send report";
-            enabled: !Reports.sending && !Reports.preparing && !root.over && Reports.category >= 0 && Reports.actual != "";
+            enabled: !Privacy.blocked && !Reports.sending && !Reports.preparing && !root.over && Reports.category >= 0 && Reports.actual != "";
             activate => { Reports.submit(); }
         }
     }
@@ -298,11 +297,11 @@ component ReportTrack inherits VerticalLayout {
                     if Reports.open-pr > 0 || Reports.open-fixed-in != "": HorizontalLayout {
                         spacing: Ink.space-4; alignment: start;
                         if Reports.open-fixed-in != "": Text { text: "Fixed in build " + Reports.open-fixed-in; color: Ink.ok; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
-                        if Reports.open-pr > 0: TextLink { label: "Pull request #" + Reports.open-pr; activate => { Reports.show-pr(); } }
+                        if Reports.open-pr > 0: Text { text: "Pull request #" + Reports.open-pr; color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; }
                     }
                 }
             }
-            if Reports.open-can-reply: VerticalLayout {
+            if Reports.open-can-reply && !Privacy.blocked: VerticalLayout {
                 spacing: Ink.space-2;
                 Label { text: "Add details"; }
                 TextArea { height: 88px; label: "Add details"; text <=> Reports.follow-up; error: Reports.follow-up.character-count > Reports.text-limit; }
@@ -384,6 +383,7 @@ export component ReportsPage inherits Rectangle {
             Action { label: "Privacy"; icon: "shield"; activate => { root.privacy(); } }
             Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { root.back(); } }
         }
+        if Privacy.blocked: Caption { text: "Unblock Iroh in Privacy to send reports and check for replies."; }
         HorizontalLayout {
             spacing: Ink.space-5; vertical-stretch: 1;
             Card {
@@ -405,7 +405,7 @@ export component ReportsPage inherits Rectangle {
                                 }
                             }
                         }
-                        if Reports.items.length > 0: VerticalLayout { alignment: center; IconButton { icon: "refresh"; quiet: true; size: 36px; colour: Ink.muted; enabled: !Privacy.busy; accessible-label: "Refresh report status"; activate => { Reports.refresh(); } } }
+                        if Reports.items.length > 0 && !Privacy.blocked: VerticalLayout { alignment: center; IconButton { icon: "refresh"; quiet: true; size: 36px; colour: Ink.muted; enabled: !Privacy.busy; accessible-label: "Refresh report status"; activate => { Reports.refresh(); } } }
                     }
                     Rectangle { height: 1px; background: Ink.line-soft; }
                     if Privacy.error != "": ReadFailure { }

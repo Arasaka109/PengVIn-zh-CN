@@ -20,7 +20,7 @@ use pengvin_loader::mods::abi_refusal;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CATALOG_FILE, Catalog, CatalogMod, GITHUB_REPOSITORY, GTAHUB_REPOSITORY, RADICLE_RID, SourceKind, git_output,
+    CATALOG_FILE, Catalog, CatalogMod, GTAHUB_REPOSITORY, RADICLE_RID, SourceKind, git_output,
     git_run, is_safe_relative, is_safe_segment,
 };
 
@@ -404,9 +404,7 @@ impl SourceLink {
     /// Whether this is the built-in PengVIn repository, which the browser already lists.
     pub fn is_builtin(&self) -> bool {
         match &self.host {
-            Host::GitHub { owner, repo } => {
-                format!("{owner}/{repo}").eq_ignore_ascii_case(GITHUB_REPOSITORY)
-            }
+            Host::GitHub { .. } => false,
             Host::GtaHub { owner, repo } => {
                 format!("{owner}/{repo}").eq_ignore_ascii_case(GTAHUB_REPOSITORY)
             }
@@ -1078,7 +1076,7 @@ mod tests {
                 assert!(SourceLink::parse(&link).is_err(), "{link:?} should be rejected");
             }
         }
-        assert!(SourceLink::parse("https://github.com/lobomfz/PengVIn").unwrap().is_builtin());
+        assert!(SourceLink::parse("https://git.gtahub.st/pengvin-community/pengvin-community-mods").unwrap().is_builtin());
         assert!(SourceLink::parse(&format!("rad:{RADICLE_RID}")).unwrap().is_builtin());
     }
 
@@ -1110,7 +1108,7 @@ mod tests {
         add_to(&file, "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5").unwrap();
         let dup = add_to(&file, "github.com/leering/pandamart.git").unwrap_err().to_string();
         assert!(dup.contains("already added"), "{dup}");
-        let own = add_to(&file, "https://github.com/lobomfz/PengVIn").unwrap_err().to_string();
+        let own = add_to(&file, "https://git.gtahub.st/pengvin-community/pengvin-community-mods").unwrap_err().to_string();
         assert!(own.contains("already listed"), "{own}");
 
         let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
@@ -1136,7 +1134,7 @@ mod tests {
         // others. Duplicates and PengVIn's own repo are not listed, and are not problems.
         fs::write(
             &file,
-            "sources = ['gitlab.com/x/y', 'https://github.com/a/b', 'github.com/A/B', 'https://github.com/lobomfz/PengVIn']\n",
+            "sources = ['gitlab.com/x/y', 'https://github.com/a/b', 'github.com/A/B', 'https://git.gtahub.st/pengvin-community/pengvin-community-mods']\n",
         )
         .unwrap();
         let loaded = load_from(&file).unwrap();
@@ -1148,7 +1146,7 @@ mod tests {
         remove_from(&file, "https://github.com/A/B").unwrap();
         assert_eq!(
             read_raw(&file).unwrap(),
-            ["gitlab.com/x/y", "https://github.com/lobomfz/PengVIn", "https://github.com/c/d"]
+            ["gitlab.com/x/y", "https://git.gtahub.st/pengvin-community/pengvin-community-mods", "https://github.com/c/d"]
         );
     }
 

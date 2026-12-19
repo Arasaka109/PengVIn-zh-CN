@@ -1093,6 +1093,17 @@ impl Session {
         }
         Ok(())
     }
+    async fn disconnect(&mut self) -> Result<()> {
+        self.exiting = true;
+        self.interrupt(false, true)?;
+        let close = |client: Option<Client>| async move {
+            if let Some(client) = client {
+                client.close().await;
+            }
+        };
+        tokio::join!(close(self.browser.take()), close(self.participant.take()));
+        Ok(())
+    }
     async fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Exit => {
@@ -1259,9 +1270,11 @@ impl Handle {
                     .and_then(|runtime| {
                         runtime.block_on(run(host, services, profile, input, emit.clone()))
                     });
-                if let Err(e) = result {
-                    let _ = emit(Event::Closed(e.to_string()));
-                }
+                let message = result
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_default();
+                let _ = emit(Event::Closed(message));
             })?;
         Ok(Self(tx))
     }
@@ -1273,6 +1286,15 @@ async fn run(
     mut input: mpsc::UnboundedReceiver<Command>,
     emit: Emit,
 ) -> Result<()> {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    let changes = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
+    inotify::add_watch(
+        &changes,
+        pengvin_link::Access::experiments()?,
+        WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::MODIFY,
+    )?;
+    let access = unsafe { tokio::io::unix::AsyncFd::register(changes) }?;
+    pengvin_link::Access::experiments()?;
     let history = History::open()?;
     history.claim(&host.to_string())?;
     history.emit(&emit)?;
@@ -1317,6 +1339,7 @@ async fn run(
             if deadline == Some(Duration::ZERO) { session.interrupt(false,false)?; }
             session.refresh().await?;
             tokio::select! { biased;
+                _ = access.readable(), if !session.exiting => session.disconnect().await?,
                 _ = async {tokio::time::interval_at(tokio::time::Instant::now()+deadline.unwrap(),period).tick().await}, if deadline.is_some() && session.automatic.is_some()=>session.interrupt(false,false)?,
                 c = input.recv(), if !session.exiting => {
                     let command = c.unwrap_or(Command::Exit);

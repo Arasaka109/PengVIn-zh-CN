@@ -149,6 +149,7 @@ pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 pub const VT_EMPTY: u16 = 0;
+pub const VT_UI4: u16 = 19;
 pub const VT_LPWSTR: u16 = 31;
 pub const VT_BLOB: u16 = 65;
 
@@ -222,6 +223,19 @@ pub const PKEY_AUDIO_ENGINE_DEVICE_FORMAT: PropertyKey = PropertyKey {
     ),
     pid: 0,
 };
+
+/// `PKEY_AudioEndpoint_FormFactor`: what kind of device the endpoint is, an `EndpointFormFactor`.
+pub const PKEY_AUDIO_ENDPOINT_FORM_FACTOR: PropertyKey = PropertyKey {
+    fmtid: Guid::from_fields(
+        0x1DA5_D803,
+        0xD492,
+        0x4EDD,
+        [0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E],
+    ),
+    pid: 0,
+};
+
+const FORM_FACTOR_SPEAKERS: u32 = 1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -917,6 +931,7 @@ const STORE_KEYS: &[PropertyKey] = &[
     PKEY_DEVICE_FRIENDLY_NAME,
     PKEY_DEVICE_INTERFACE_FRIENDLY_NAME,
     PKEY_AUDIO_ENGINE_DEVICE_FORMAT,
+    PKEY_AUDIO_ENDPOINT_FORM_FACTOR,
 ];
 
 extern "win64" fn propstore_query_interface(
@@ -1022,6 +1037,15 @@ extern "win64" fn propstore_get_value(
                 vt: VT_BLOB,
                 data0: std::mem::size_of::<WaveFormatExtensible>() as u64,
                 data1: fmt_ptr as usize as u64,
+                ..empty
+            };
+        }
+        S_OK
+    } else if k == PKEY_AUDIO_ENDPOINT_FORM_FACTOR {
+        unsafe {
+            *pv = PropVariant {
+                vt: VT_UI4,
+                data0: u64::from(FORM_FACTOR_SPEAKERS),
                 ..empty
             };
         }
@@ -2506,6 +2530,12 @@ mod tests {
             assert_eq!(pv.vt, VT_BLOB);
             assert_eq!(pv.data0 as usize, std::mem::size_of::<WaveFormatExtensible>());
             libc::free(pv.data1 as usize as *mut c_void);
+
+            assert_eq!(
+                ((*(*ps).vtable).GetValue)(ps, &PKEY_AUDIO_ENDPOINT_FORM_FACTOR, &mut pv),
+                S_OK
+            );
+            assert_eq!((pv.vt, pv.data0), (VT_UI4, u64::from(FORM_FACTOR_SPEAKERS)));
 
             let unknown_key = PropertyKey {
                 fmtid: IID_IUNKNOWN,

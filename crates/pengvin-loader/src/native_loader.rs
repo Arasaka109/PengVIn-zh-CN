@@ -233,11 +233,11 @@ unsafe fn map_bytes(
     }
     let image_base = map_image_at_base(data, &info, &pe)?;
     pengvin_win32::loader::set_modules(&Registry);
-    if exe {
-        MAIN.store(image_base as usize, Ordering::Release);
-    }
-    if image_base as u64 != info.image_base {
-        apply_relocations(image_base, &info, &pe)?;
+    if image_base as u64 != info.image_base
+        && let Err(err) = apply_relocations(image_base, &info, &pe)
+    {
+        let _ = mem::release(image_base as usize);
+        return Err(err);
     }
     let base = image_base as usize;
     // SAFETY: mapped and relocated above; it stays mapped until dropped, which removes it.
@@ -249,6 +249,9 @@ unsafe fn map_bytes(
         entry: info.entry_rva,
         exports: info.exports.clone(),
     });
+    if exe {
+        MAIN.store(base, Ordering::Release);
+    }
     Ok(NativeLoadedImage {
         name,
         image_base,
@@ -836,7 +839,13 @@ fn map_image_at_base(_data: &[u8], info: &ImageInfo, pe: &PeFile64<'_>) -> Resul
 
     let base_ptr = base as *mut u8;
     for section in pe.sections() {
-        let section_data = section.data().map_err(PeError::from)?;
+        let section_data = match section.data() {
+            Ok(data) => data,
+            Err(why) => {
+                let _ = mem::release(base);
+                return Err(PeError::from(why).into());
+            }
+        };
         let section_header = section.pe_section();
         let section_rva = section_header.virtual_address.get(LE);
         let section_virtual_size = section_header.virtual_size.get(LE);
@@ -1444,5 +1453,114 @@ mod tests {
         assert_eq!(mapped_named(name), None);
         assert!(crate::seh::table::find(base as u64 + 0x150).is_none());
         assert!(pengvin_win32::loader::module_path(base).is_none());
+    }
+
+    #[test]
+    fn load_late_non_strict_rolls_back_mapped_root_when_dependency_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = "rollback_nonstrict_root.asi";
+        let dep_file = "rollback_corrupt_dep.dll";
+        std::fs::write(
+            dir.path().join(root_file),
+            minimal_pe_with_import(dep_file, "MissingFn"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(dep_file), b"not a valid PE image").unwrap();
+
+        let err = unsafe { load_late(root_file, dir.path(), &|_| true, &Nothing, false) }
+            .expect_err("corrupt dependency must fail non-strict load_late");
+        let _ = err;
+        assert_eq!(
+            mapped_named(root_file),
+            None,
+            "root image must be removed from MODULES on non-strict map_imports failure"
+        );
+        assert_eq!(mapped_named(dep_file), None);
+    }
+
+    #[test]
+    fn load_late_non_strict_rolls_back_intermediate_dependency_when_leaf_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = "rollback_chain_root.asi";
+        let mid_file = "rollback_chain_mid.dll";
+        let leaf_file = "rollback_chain_leaf.dll";
+
+        let mut root_bytes = minimal_pe_with_import(mid_file, "MidFn");
+        let mut mid_bytes =
+            minimal_pe_with_import_and_export(leaf_file, "LeafFn", mid_file, "MidFn");
+        root_bytes[0xb0..0xb8].copy_from_slice(&0x1_8400_0000u64.to_le_bytes());
+        mid_bytes[0xb0..0xb8].copy_from_slice(&0x1_8500_0000u64.to_le_bytes());
+        std::fs::write(dir.path().join(root_file), &root_bytes).unwrap();
+        std::fs::write(dir.path().join(mid_file), &mid_bytes).unwrap();
+        std::fs::write(dir.path().join(leaf_file), b"not a valid PE leaf").unwrap();
+
+        let _err = unsafe { load_late(root_file, dir.path(), &|_| true, &Nothing, false) }
+            .expect_err("corrupt leaf dependency must fail non-strict load_late");
+        assert_eq!(mapped_named(root_file), None, "root image must be rolled back");
+        assert_eq!(
+            mapped_named(mid_file),
+            None,
+            "intermediate dependency must be rolled back from MODULES when recursive map_imports fails"
+        );
+        assert_eq!(mapped_named(leaf_file), None);
+    }
+
+    #[test]
+    fn map_bytes_does_not_publish_main_when_relocation_fails() {
+        let mut exe_bytes = minimal_pe_with_import("unused_reloc.dll", "UnusedFn");
+        // Clear IMAGE_FILE_DLL (0x2000) in COFF Characteristics (0x84 + 18 = 0x96).
+        let chars = u16::from_le_bytes(exe_bytes[0x96..0x98].try_into().unwrap()) & !0x2000;
+        exe_bytes[0x96..0x98].copy_from_slice(&chars.to_le_bytes());
+        // Occupy the preferred ImageBase so map_image_at_base relocates elsewhere, and
+        // truncate NumberOfRvaAndSizes (0x98 + 108 = 0x104) to 2 so data directory 5 is
+        // absent and apply_relocations fails after mapping.
+        let preferred = 0x1_8600_0000usize;
+        let blocker =
+            mem::reserve(Place::At(preferred), IMAGE_GRANULARITY, IMAGE_GRANULARITY, Owner::Ours)
+                .expect("reserve blocker at preferred base");
+        exe_bytes[0xb0..0xb8].copy_from_slice(&(preferred as u64).to_le_bytes());
+        exe_bytes[0x104..0x108].copy_from_slice(&2u32.to_le_bytes());
+
+        let prev_main = MAIN.swap(0, Ordering::AcqRel);
+        let info = pengvin_pe::ImageInfo::parse(&exe_bytes).unwrap();
+        let res = unsafe { map_bytes("failed_reloc.exe".into(), &exe_bytes, info, None) };
+        let published = MAIN.swap(prev_main, Ordering::AcqRel);
+        let _ = mem::release(blocker);
+        assert!(res.is_err(), "relocation without base-relocation directory must fail");
+        assert_eq!(published, 0, "MAIN must not be published when apply_relocations fails");
+    }
+
+    #[test]
+    fn load_late_rolls_back_all_mapped_images_when_setup_loop_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = "rollback_setup_root.asi";
+        let dep_file = "rollback_setup_dep.dll";
+        let mut root_bytes = minimal_pe_with_import(dep_file, "HelperFn");
+        let mut dep_bytes =
+            minimal_pe_with_import_and_export("unused_ext.dll", "ExtFn", dep_file, "HelperFn");
+        // Give each minimal DLL a distinct preferred ImageBase so both map without relocations.
+        root_bytes[0xb0..0xb8].copy_from_slice(&0x1_8200_0000u64.to_le_bytes());
+        dep_bytes[0xb0..0xb8].copy_from_slice(&0x1_8300_0000u64.to_le_bytes());
+        std::fs::write(dir.path().join(root_file), &root_bytes).unwrap();
+        std::fs::write(dir.path().join(dep_file), &dep_bytes).unwrap();
+
+        // Without set_up_process(), teb_peb::add_image() fails inside the setup loop after both
+        // images have been mapped into MODULES; rollback must clean up every mapped entry.
+        let err = unsafe { load_late(root_file, dir.path(), &|_| true, &Nothing, false) }
+            .expect_err("uninitialized native process must fail setup loop");
+        assert!(
+            format!("{err:#}").contains("set_up_process"),
+            "expected teb_peb::add_image failure, got: {err:#}"
+        );
+        assert_eq!(
+            mapped_named(root_file),
+            None,
+            "root image must not remain dangling in MODULES after setup failure"
+        );
+        assert_eq!(
+            mapped_named(dep_file),
+            None,
+            "dependency image must not remain dangling in MODULES after setup failure"
+        );
     }
 }

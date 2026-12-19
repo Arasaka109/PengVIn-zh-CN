@@ -68,7 +68,11 @@ fn fake_queries(chunks: u32) -> Queries {
         pool: 2,
         destroyed: AtomicBool::new(false),
         destroy_pool: fake_destroy,
-        free: Mutex::new((0..chunks).rev().collect()),
+        free: Arc::new(Mutex::new((0..chunks).rev().collect())),
+        resets: Mutex::new([(0, ResetPool {
+            commands: (0..chunks).map(|i| (i, 1 + i as usize)).collect(),
+            ..ResetPool::default()
+        })].into_iter().collect()),
         write: fake_write,
         reset: fake_reset,
         results: fake_results,
@@ -130,17 +134,17 @@ fn queue_eligibility_ignores_zero_bit_sparse_only_family() {
 }
 
 #[test]
-fn reusable_recording_writes_zero_timestamps_and_counts_unstamped() {
+fn unordered_recording_writes_zero_timestamps_and_counts_unstamped() {
     let _guard = DRIVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let q = fake_queries(4);
     let cmd: VkCommandBuffer = 0x1001;
 
-    q.began(cmd, 10, false);
+    q.began(cmd, 10, Usage::Unordered);
     q.stamp(cmd, Some(Command::Draw));
     q.stamp(cmd, Some(Command::Dispatch));
     assert_eq!(q.ending(cmd, 10), (0, 2));
-    assert!(!q.submitted(cmd, 10));
-    assert!(!q.submitted(cmd, 10));
+    assert_eq!(q.submitted(cmd, 10), None);
+    assert_eq!(q.submitted(cmd, 10), None);
 
     let state = DRIVER.lock().unwrap_or_else(|e| e.into_inner());
     assert!(state.writes.is_empty(), "reusable recording must never emit timestamp writes");
@@ -149,12 +153,48 @@ fn reusable_recording_writes_zero_timestamps_and_counts_unstamped() {
 }
 
 #[test]
+fn title_replay_copies_every_chunk_before_reusing_its_queries() {
+    let _guard = DRIVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let q = fake_queries(3);
+    let cmd = 0x1002;
+    let list = 1 << 40;
+    q.began(cmd, list, Usage::Title { owner: 7, frame: 9, family: 0 });
+    for _ in 0..QUERIES {
+        q.stamp(cmd, Some(Command::Draw));
+    }
+    assert_eq!(q.ending(cmd, list), (QUERIES, 0));
+
+    let mut copies = q.copies([cmd, cmd].into_iter()).unwrap();
+    let [first, second] = copies.groups.as_slice() else { panic!("missing reset between executions") };
+    assert_eq!((first.before, second.before), (1, 2));
+    assert_eq!(first.ranges, [(0, QUERIES), (QUERIES, 1)]);
+    assert_eq!(second.ranges, first.ranges);
+    assert_eq!(copies.count, 2 * u64::from(QUERIES + 1));
+    assert_eq!(q.submitted(cmd, list), Some(Read::Copy(list, QUERIES + 1)));
+    let Some(Read::Copy(replay, count)) = q.submitted(cmd, list) else { panic!("missing replay") };
+    assert_ne!(replay, list);
+    assert_eq!(count, QUERIES + 1);
+    let run = &mut copies.runs[1];
+    assert!(!run.submitted(list + 1, replay, count));
+    assert!(run.submitted(list, replay, count));
+    assert_eq!(run.ticks(copies.count * 8 - 1), None);
+    assert_eq!(run.ticks(copies.count * 8), Some((replay, count as usize, count as usize)));
+
+    let later = q.copies([cmd].into_iter()).unwrap();
+    q.retire(cmd);
+    drop(copies);
+    assert_eq!(free_count(&q), 1, "the later submission still needs both chunks");
+    drop(later);
+    assert_eq!(free_count(&q), 3);
+}
+
+#[test]
 fn failed_submit_leaves_no_phantom_run_and_retry_succeeds() {
     let _guard = DRIVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let q = fake_queries(4);
     let cmd: VkCommandBuffer = 0x2001;
 
-    q.began(cmd, 20, true);
+    q.began(cmd, 20, Usage::Single);
     q.stamp(cmd, Some(Command::Draw));
     assert_eq!(q.ending(cmd, 20), (1, 0));
 
@@ -163,8 +203,8 @@ fn failed_submit_leaves_no_phantom_run_and_retry_succeeds() {
     assert_eq!(free_count(&q), 3);
 
     // retry succeeds once; a duplicate submitted() call must not enqueue a second run
-    assert!(q.submitted(cmd, 20));
-    assert!(!q.submitted(cmd, 20));
+    assert_eq!(q.submitted(cmd, 20), Some(Read::Host));
+    assert_eq!(q.submitted(cmd, 20), None);
     assert!(q.pending(cmd as u64, 20, false), "still waiting while queries are unavailable");
 
     mark_written_available(cmd, 1000);
@@ -183,10 +223,10 @@ fn lifecycle_retirements_reclaim_completed_ranges_and_protect_pending_ranges() {
 
     // 1. reset without re-begin reclaims completed chunk and drops stale record
     let c1: VkCommandBuffer = 0x3001;
-    q.began(c1, 1, true);
+    q.began(c1, 1, Usage::Single);
     q.stamp(c1, Some(Command::CopyBuffer));
     assert_eq!(q.ending(c1, 1), (1, 0));
-    assert!(q.submitted(c1, 1));
+    assert_eq!(q.submitted(c1, 1), Some(Read::Host));
     mark_written_available(c1, 100);
     assert_eq!(q.retire(c1), Some(1));
     assert_eq!(free_count(&q), 4, "reset without re-begin must reclaim completed chunk");
@@ -196,11 +236,11 @@ fn lifecycle_retirements_reclaim_completed_ranges_and_protect_pending_ranges() {
     let c2: VkCommandBuffer = 0x3002;
     let c3: VkCommandBuffer = 0x3003;
     track_allocated(pool, &[c2, c3]);
-    q.began(c2, 2, true);
+    q.began(c2, 2, Usage::Single);
     assert_eq!(q.ending(c2, 2), (0, 0)); // never submitted
-    q.began(c3, 3, true);
+    q.began(c3, 3, Usage::Single);
     assert_eq!(q.ending(c3, 3), (0, 0));
-    assert!(q.submitted(c3, 3));
+    assert_eq!(q.submitted(c3, 3), Some(Read::Host));
     mark_written_available(c3, 200);
     assert_eq!(free_count(&q), 2);
     retire_reset_pool(pool, |cmd| {
@@ -209,7 +249,7 @@ fn lifecycle_retirements_reclaim_completed_ranges_and_protect_pending_ranges() {
     assert_eq!(free_count(&q), 4, "pool reset must reclaim both never-submitted and completed lists");
 
     // 3. free removes command buffer from pool and retires it
-    q.began(c2, 4, true);
+    q.began(c2, 4, Usage::Single);
     assert_eq!(q.ending(c2, 4), (0, 0));
     assert_eq!(free_count(&q), 3);
     untrack_freed(pool, &[c2], |cmd| {
@@ -218,7 +258,7 @@ fn lifecycle_retirements_reclaim_completed_ranges_and_protect_pending_ranges() {
     assert_eq!(free_count(&q), 4);
 
     // 4. pool destroy retires remaining command buffers and removes pool entry
-    q.began(c3, 5, true);
+    q.began(c3, 5, Usage::Single);
     assert_eq!(q.ending(c3, 5), (0, 0));
     assert_eq!(free_count(&q), 3);
     untrack_destroyed_pool(pool, |cmd| {
@@ -229,15 +269,15 @@ fn lifecycle_retirements_reclaim_completed_ranges_and_protect_pending_ranges() {
 
     // 5. delayed past reader deadline: reader drops it without freeing chunk; later completion + handle reuse reclaims it
     let c4: VkCommandBuffer = 0x3004;
-    q.began(c4, 6, true);
+    q.began(c4, 6, Usage::Single);
     q.stamp(c4, Some(Command::Draw));
     assert_eq!(q.ending(c4, 6), (1, 0));
-    assert!(q.submitted(c4, 6));
+    assert_eq!(q.submitted(c4, 6), Some(Read::Host));
     assert!(!q.pending(c4 as u64, 6, true), "past deadline stops polling");
     assert_eq!(free_count(&q), 3, "deadline timeout must NOT recycle pending chunk");
     mark_written_available(c4, 300);
     // handle reuse via re-begin harvests late completion and recycles the old chunk, allocating 1 for the new list
-    q.began(c4, 7, true);
+    q.began(c4, 7, Usage::Single);
     assert_eq!(free_count(&q), 3, "re-begin after completion must recycle old chunk before allocating new one");
     assert_eq!(q.ending(c4, 7), (0, 0));
     assert_eq!(q.retire(c4), Some(7));
@@ -245,21 +285,21 @@ fn lifecycle_retirements_reclaim_completed_ranges_and_protect_pending_ranges() {
 
     // 6. retiring while still pending (invalid caller) or on read failure must NOT recycle pending chunks
     let c5: VkCommandBuffer = 0x3005;
-    q.began(c5, 8, true);
+    q.began(c5, 8, Usage::Single);
     q.stamp(c5, Some(Command::Dispatch));
     assert_eq!(q.ending(c5, 8), (1, 0));
-    assert!(q.submitted(c5, 8));
+    assert_eq!(q.submitted(c5, 8), Some(Read::Host));
     let pending_chunk = DRIVER.lock().unwrap_or_else(|e| e.into_inner()).resets.last().unwrap().0 / QUERIES;
     assert_eq!(q.retire(c5), Some(8));
     assert_eq!(free_count(&q), 3, "pending range must NOT return to free list");
 
     // next recording must get a disjoint chunk, never resetting pending_chunk
     let c6: VkCommandBuffer = 0x3006;
-    q.began(c6, 9, true);
+    q.began(c6, 9, Usage::Single);
     let next_chunk = DRIVER.lock().unwrap_or_else(|e| e.into_inner()).resets.last().unwrap().0 / QUERIES;
     assert_ne!(next_chunk, pending_chunk, "disjoint chunk must be allocated while prior chunk stayed pending");
     assert_eq!(q.ending(c6, 9), (0, 0));
-    assert!(q.submitted(c6, 9));
+    assert_eq!(q.submitted(c6, 9), Some(Read::Host));
 
     // negative VkResult on retirement also refuses to recycle
     DRIVER.lock().unwrap_or_else(|e| e.into_inner()).results_code = -4;
@@ -271,7 +311,7 @@ fn lifecycle_retirements_reclaim_completed_ranges_and_protect_pending_ranges() {
     let writes_before = DRIVER.lock().unwrap_or_else(|e| e.into_inner()).writes.len();
     q.destroy();
     q.destroy();
-    q.began(0x3007, 10, true);
+    q.began(0x3007, 10, Usage::Single);
     q.stamp(0x3007, Some(Command::Draw));
     let state = DRIVER.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(state.destroyed, 1);
@@ -387,7 +427,8 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
         pool: query_pool,
         destroyed: AtomicBool::new(false),
         destroy_pool: ctx.dev.destroy_query_pool,
-        free: Mutex::new((0..8).rev().collect()),
+        free: Arc::new(Mutex::new((0..8).rev().collect())),
+        resets: Mutex::default(),
         write: ctx.dev.cmd_write_timestamp2,
         reset: reset_query_pool,
         results: ctx.dev.get_query_pool_results,
@@ -451,7 +492,7 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
         pInheritanceInfo: std::ptr::null(),
     };
     assert_eq!(unsafe { (ctx.dev.begin_command_buffer)(reusable_cmd, &begin_reusable) }, ffi::VK_SUCCESS);
-    queries.began(reusable_cmd, 100, begin_reusable.flags == ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    queries.began(reusable_cmd, 100, Usage::Unordered);
     queries.stamp(reusable_cmd, Some(Command::Barrier));
     assert_eq!(queries.ending(reusable_cmd, 100), (0, 1));
     assert_eq!(unsafe { (ctx.dev.end_command_buffer)(reusable_cmd) }, ffi::VK_SUCCESS);
@@ -490,9 +531,9 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
     let sig2 = [sem_submit(2)];
     let sig3 = [sem_submit(3)];
     gfx.submit2(ctx, &[submit_info(&wait1, &reusable_info, &sig2)], 0).expect("timeline-gated submit 1");
-    assert!(!queries.submitted(reusable_cmd, 100));
+    assert_eq!(queries.submitted(reusable_cmd, 100), None);
     gfx.submit2(ctx, &[submit_info(&sig2, &reusable_info, &sig3)], 0).expect("timeline-gated submit 2");
-    assert!(!queries.submitted(reusable_cmd, 100));
+    assert_eq!(queries.submitted(reusable_cmd, 100), None);
     let host_sig = ffi::VkSemaphoreSignalInfo {
         sType: ffi::VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
         pNext: std::ptr::null(),
@@ -502,11 +543,47 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
     assert_eq!(unsafe { (ctx.dev.signal_semaphore)(ctx.device, &host_sig) }, ffi::VK_SUCCESS);
     wait_timeline(gate, 3);
 
-    // Duplicate in one submit batch
-    let dup_cmds = [cmd_submit(reusable_cmd), cmd_submit(reusable_cmd)];
+    // A title recording can occur twice in one batch, with disjoint readback ranges.
+    assert_eq!(unsafe { (ctx.dev.begin_command_buffer)(reusable_cmd, &begin_reusable) }, ffi::VK_SUCCESS);
+    queries.began(reusable_cmd, 101, Usage::Title { owner: 7, frame: 9, family: gfx.family() });
+    queries.stamp(reusable_cmd, Some(Command::Barrier));
+    assert_eq!(queries.ending(reusable_cmd, 101), (1, 0));
+    assert_eq!(unsafe { (ctx.dev.end_command_buffer)(reusable_cmd) }, ffi::VK_SUCCESS);
+    let original = [cmd_submit(reusable_cmd); 2];
+    let copies = queries.copies(original.iter().map(|info| info.commandBuffer)).unwrap();
+    let (first, count) = copies.groups[0].ranges[0];
+    let host = ffi::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | ffi::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    let buffer = ctx.create_buffer(32, ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
+    unsafe { std::ptr::write_bytes(buffer.mapped, 0, 32) };
+    let mut tails = [0; 2];
+    assert_eq!(unsafe { (ctx.dev.allocate_command_buffers)(ctx.device, &alloc_info, tails.as_mut_ptr()) }, ffi::VK_SUCCESS);
+    let mut available = tails.into_iter();
+    let (dup_cmds, measured) = copies.commands(&original, |group| {
+        let tail = available.next()?;
+        assert_eq!(unsafe { (ctx.dev.begin_command_buffer)(tail, &begin_reusable) }, ffi::VK_SUCCESS);
+        unsafe { group.record(ctx, tail, buffer.buffer) };
+        assert_eq!(unsafe { (ctx.dev.end_command_buffer)(tail) }, ffi::VK_SUCCESS);
+        Some(tail)
+    }, cmd_submit);
+    assert!(measured);
     let sig4 = [sem_submit(4)];
     gfx.submit2(ctx, &[submit_info(&[], &dup_cmds, &sig4)], 0).expect("duplicate-in-one-submit");
     wait_timeline(gate, 4);
+    let ticks = unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<u64>(), 4) };
+    assert!(ticks[0] != 0 && ticks.is_sorted(), "{ticks:?}");
+    let mut pairs = vec![0; 2 * count as usize];
+    assert!(!queries.read(first, count, &mut pairs), "the next replay must start with reset slots");
+
+    let mut only_one_tail = Some(tails[0]);
+    let (unmeasured, measured) = copies.commands(&original, |_| only_one_tail.take(), cmd_submit);
+    assert!(!measured);
+    assert_eq!(unmeasured.iter().filter(|info| info.commandBuffer == reusable_cmd).count(), original.len());
+    gfx.submit2(ctx, &[submit_info(&[], &unmeasured, &[sem_submit(5)])], 0).expect("reset-only replay");
+    wait_timeline(gate, 5);
+    assert!(!queries.read(first, count, &mut pairs), "unmeasured replays must also reset their slots");
+    queries.retire(reusable_cmd);
+    drop(copies);
+    ctx.destroy_buffer_alloc(buffer);
 
     // 2. Serial reuse after completion on a ONE_TIME_SUBMIT_BIT command buffer
     let begin_single = ffi::VkCommandBufferBeginInfo {
@@ -519,14 +596,14 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
     for generation in 0u64..2 {
         assert_eq!(unsafe { (ctx.dev.begin_command_buffer)(single_cmd, &begin_single) }, ffi::VK_SUCCESS);
         let list_id = 200 + generation;
-        queries.began(single_cmd, list_id, begin_single.flags == ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        queries.began(single_cmd, list_id, Usage::Single);
         queries.stamp(single_cmd, Some(Command::Barrier));
         assert_eq!(queries.ending(single_cmd, list_id), (1, 0));
         assert_eq!(unsafe { (ctx.dev.end_command_buffer)(single_cmd) }, ffi::VK_SUCCESS);
-        let target_val = 5 + generation;
+        let target_val = 6 + generation;
         let sig = [sem_submit(target_val)];
         gfx.submit2(ctx, &[submit_info(&[], &single_info, &sig)], 0).expect("single-use submit");
-        assert!(queries.submitted(single_cmd, list_id));
+        assert_eq!(queries.submitted(single_cmd, list_id), Some(Read::Host));
         wait_timeline(gate, target_val);
         let ticks = {
             let lists = queries.lists(single_cmd as u64);
@@ -555,7 +632,7 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
         let mut fam_cmd: VkCommandBuffer = 0;
         assert_eq!(unsafe { (ctx.dev.allocate_command_buffers)(ctx.device, &fam_alloc, &mut fam_cmd) }, ffi::VK_SUCCESS);
         assert_eq!(unsafe { (ctx.dev.begin_command_buffer)(fam_cmd, &begin_reusable) }, ffi::VK_SUCCESS);
-        queries.began(fam_cmd, 300, false);
+        queries.began(fam_cmd, 300, Usage::Unordered);
         queries.stamp(fam_cmd, Some(Command::Barrier));
         assert_eq!(queries.ending(fam_cmd, 300), (0, 1));
         assert_eq!(unsafe { (ctx.dev.end_command_buffer)(fam_cmd) }, ffi::VK_SUCCESS);

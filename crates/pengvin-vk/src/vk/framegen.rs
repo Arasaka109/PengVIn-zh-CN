@@ -119,7 +119,12 @@ pub(crate) fn switched_on() -> bool {
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
 pub fn can_stand() -> bool {
-    !super::dlssg::wanted() && KEPT.load(Ordering::Acquire) && FNS.get().is_some() && DEVICE_KEPT.get() == Some(&true) && !GAVE_UP.load(Ordering::Acquire)
+    !super::dlssg::wanted()
+        && KEPT.load(Ordering::Acquire)
+        && FNS.get().is_some()
+        && DEVICE_KEPT.get() == Some(&true)
+        && !GAVE_UP.load(Ordering::Acquire)
+        && crate::settings::settings().fsr_presenter != crate::settings::FsrPresenter::PacedOnly
 }
 
 pub(crate) fn stands() -> bool {
@@ -729,6 +734,10 @@ unsafe extern "win64" fn submit_on_graphics(count: u32, submits: *const c_void, 
     submit_locked(|ctx| ctx.graphics_queue(), count, submits, fence)
 }
 
+unsafe extern "win64" fn submit_on_present(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
+    submit_locked(|ctx| ctx.framegen_present_queue().unwrap(), count, submits, fence)
+}
+
 unsafe extern "win64" fn submit_on_acquire(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
     submit_locked(acquire_queue, count, submits, fence)
 }
@@ -1070,7 +1079,7 @@ impl Swapchain {
             create_info: VkSwapchainCreateInfoKHR { oldSwapchain: *swapchain, ..unsafe { std::ptr::read(ci) } },
             game: queue(ctx.graphics_queue(), Some(submit_on_graphics)),
             async_compute: QueueInfo { queue: 0, family: 0, submit: None },
-            present: queue(present, None),
+            present: queue(present, Some(submit_on_present)),
             acquire: queue(acquire_queue(ctx), Some(submit_on_acquire)),
         };
         let mut context = null_mut();

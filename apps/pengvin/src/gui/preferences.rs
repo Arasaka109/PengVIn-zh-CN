@@ -21,8 +21,6 @@ struct Stored {
     #[serde(default)]
     gpu: Option<String>,
     #[serde(default)]
-    experiments_seen: bool,
-    #[serde(default)]
     evidence_seen: u64,
     #[serde(default)]
     report_states: std::collections::BTreeMap<String, String>,
@@ -45,7 +43,6 @@ impl Default for Stored {
             theme: String::new(),
             profile: None,
             gpu: None,
-            experiments_seen: false,
             evidence_seen: 0,
             report_states: std::collections::BTreeMap::new(),
             fluxer_dismissed: false,
@@ -101,14 +98,6 @@ impl Preferences {
 
     pub fn set_gpu(&mut self, gpu: String) -> Result<(), Failure> {
         self.update(|stored| stored.gpu = Some(gpu))
-    }
-
-    pub fn experiments_seen(&self) -> bool {
-        self.stored.experiments_seen
-    }
-
-    pub fn mark_experiments_seen(&mut self) -> Result<(), Failure> {
-        self.update(|stored| stored.experiments_seen = true)
     }
 
     pub fn evidence_seen(&self) -> u64 {

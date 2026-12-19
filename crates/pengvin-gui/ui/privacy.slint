@@ -8,6 +8,8 @@ export struct FieldRow { level: int, key: string, text: string, added: bool, val
 export struct DataRow { label: string, value: string, empty: bool }
 
 export global Privacy {
+    in property <bool> blocked;
+    callback set-blocked(bool);
     in property <[Permission]> permissions;
     in property <bool> invite;
     in property <bool> changed;
@@ -53,7 +55,7 @@ export component DeliveryIssue inherits HorizontalLayout {
     callback retry();
     spacing: Ink.space-3;
     Text { text: root.message; color: Ink.warn-text; font-size: Ink.label-size; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
-    if root.can-retry: Action {
+    if root.can-retry && !Privacy.blocked: Action {
         label: "Try again"; icon: "refresh"; enabled: !Privacy.busy;
         activate => { root.retry(); }
     }
@@ -95,7 +97,7 @@ component PermissionRow inherits Rectangle {
                 if root.item.added > 0: VerticalLayout { alignment: center; TextLink { label: root.item.added + " new"; size: Ink.caption-size; activate => { Privacy.close(); Privacy.technical = true; Privacy.view = 2; } } }
             }
         }
-        VerticalLayout { alignment: center; Toggle { checked: root.item.on; label: root.item.title; toggled(on) => { Privacy.allow(root.item.key, on); } } }
+        VerticalLayout { alignment: center; Toggle { enabled: !Privacy.blocked || root.item.on; checked: root.item.on; label: root.item.title; toggled(on) => { Privacy.allow(root.item.key, on); } } }
     }
     if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
 }
@@ -219,8 +221,21 @@ export component PrivacyPage inherits Rectangle {
                 width: parent.width; spacing: Ink.space-4; alignment: start;
                 Card {
                     VerticalLayout {
+                        padding: Ink.space-5; spacing: Ink.space-2;
+                        HorizontalLayout {
+                            spacing: Ink.space-3;
+                            SectionTitle { text: "Block Iroh connections"; horizontal-stretch: 1; vertical-alignment: center; }
+                            Toggle { label: "Block Iroh connections"; checked: Privacy.blocked; toggled(on) => { Privacy.set-blocked(on); } }
+                        }
+                        Caption { text: Privacy.blocked
+                            ? "Experiments are off. Unblocking resumes sharing and sends pending reports."
+                            : "Experiments, diagnostic sharing and problem reports use iroh.link."; }
+                    }
+                }
+                Card {
+                    VerticalLayout {
                         padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-4; padding-bottom: Ink.space-2;
-                        SectionTitle { text: "Share with the PengVIn team"; }
+                        SectionTitle { text: Privacy.blocked ? "Sharing paused" : "Share with the PengVIn team"; }
                         if Privacy.changed: HorizontalLayout {
                             padding-top: Ink.space-3; spacing: Ink.space-2;
                             VerticalLayout { alignment: start; padding-top: 1px; Glyph { name: "alert"; colour: Ink.warn-text; } }
@@ -257,7 +272,7 @@ export component PrivacyPage inherits Rectangle {
                             alignment: center;
                             TextLink { label: Privacy.technical ? "Overview" : "All fields"; activate => { Privacy.technical = !Privacy.technical; } }
                         }
-                        if Privacy.view < 2: VerticalLayout { alignment: center; IconButton { icon: "refresh"; quiet: true; size: 36px; colour: Ink.muted; enabled: !Privacy.busy; accessible-label: "Refresh"; activate => { Privacy.refresh(); } } }
+                        if Privacy.view < 2: VerticalLayout { alignment: center; IconButton { icon: "refresh"; quiet: true; size: 36px; colour: Ink.muted; enabled: !Privacy.busy && !Privacy.blocked; accessible-label: "Refresh"; activate => { Privacy.refresh(); } } }
                     }
                     if Privacy.view == 0 && Privacy.records.length == 0 && Privacy.error == "": Empty { vertical-stretch: 1; text: "Nothing recorded yet."; }
                     if Privacy.view == 0 && Privacy.records.length > 0: ListView {

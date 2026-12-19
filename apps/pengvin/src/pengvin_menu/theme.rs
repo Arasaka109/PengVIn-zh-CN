@@ -87,7 +87,19 @@ pub fn tint_background() {
     dirty_tracked_nodes();
 }
 
+fn is_valid_node_ptr(ptr: usize, vt_rva: usize) -> bool {
+    ptr > 0x10000 && vt_rva != 0
+}
+
+fn is_diagnostic_container(ptr: usize, vt_rva: usize) -> bool {
+    is_valid_node_ptr(ptr, vt_rva)
+        && !matches!(vt_rva, VT_BG_RECT_RVA | VT_FWUI_IMAGE_RVA | VT_FWUI_TEXT_RVA)
+}
+
 fn node_layout_size(base: usize, node: usize) -> Option<(f32, f32)> {
+    if node <= 0x10000 {
+        return None;
+    }
     let get_sz: extern "win64" fn(usize) -> *const [f32; 2] =
         unsafe { std::mem::transmute(base + FN_GET_LAYOUT_SIZE_RVA) };
     let sz_ptr = get_sz(node);
@@ -189,20 +201,45 @@ unsafe extern "win64" fn hk_update_color(node: usize, disp: usize) {
                         }
                     }
                     if !LOGGED_SLIDER_TREE.load(Ordering::Acquire) && !LOGGED_SLIDER_TREE.swap(true, Ordering::AcqRel) {
-                        let p_vt = read64(parent).and_then(rva_if_image).unwrap_or(0);
-                        let (pw, ph) = node_layout_size(base, parent).unwrap_or((0.0, 0.0));
-                        let p_nch = read32(parent + 0x16c).unwrap_or(0);
-                        let n_nch = read32(node + 0x16c).unwrap_or(0);
+                        let p_vt = if parent > 0x10000 {
+                            read64(parent).and_then(rva_if_image).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let (pw, ph) = if is_valid_node_ptr(parent, p_vt) {
+                            node_layout_size(base, parent).unwrap_or((0.0, 0.0))
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let p_nch = if is_diagnostic_container(parent, p_vt) {
+                            read32(parent + 0x16c).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let n_nch = if is_diagnostic_container(node, vt_rva) {
+                            read32(node + 0x16c).unwrap_or(0)
+                        } else {
+                            0
+                        };
                         super::log(&format!(
                             "theme: slider_track node={node:#x} vt={vt_rva:#x} size={w:.0}x{h:.0} orig={orig_color:#010x} nch={n_nch} | parent={parent:#x} vt={p_vt:#x} size={pw:.0}x{ph:.0} nch={p_nch}"
                         ));
-                        for (tag, cont) in [("track_ch", node), ("parent_ch", parent)] {
+                        for (tag, cont, cont_vt) in [("track_ch", node, vt_rva), ("parent_ch", parent, p_vt)] {
+                            if !is_diagnostic_container(cont, cont_vt) {
+                                continue;
+                            }
                             let cnt = read32(cont + 0x16c).unwrap_or(0).min(12) as usize;
                             let arr = read64(cont + 0x170).unwrap_or(0);
                             if arr > 0x10000 {
                                 for i in 0..cnt {
                                     if let Some(ch) = read64(arr + i * 8) {
+                                        if ch <= 0x10000 {
+                                            continue;
+                                        }
                                         let cvt = read64(ch).and_then(rva_if_image).unwrap_or(0);
+                                        if !is_valid_node_ptr(ch, cvt) {
+                                            continue;
+                                        }
                                         let cid = read64(ch + 0x80).unwrap_or(0) as u64;
                                         let (cw, chh) = node_layout_size(base, ch).unwrap_or((0.0, 0.0));
                                         let mut cc: u32 = 0xFFFF_FFFF;
@@ -278,4 +315,29 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
         &ORIG_UPDATE_COLOR,
         cave_cursor,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_diagnostic_guards_reject_low_pointers_missing_vtables_and_leaf_nodes() {
+        let container_vt = 0x631_0470;
+        assert!(!is_valid_node_ptr(0, container_vt));
+        assert!(!is_valid_node_ptr(0x10000, container_vt));
+        assert!(!is_valid_node_ptr(0x2000_0000, 0));
+        assert!(is_valid_node_ptr(0x2000_0000, container_vt));
+
+        assert!(!is_diagnostic_container(0, container_vt));
+        assert!(!is_diagnostic_container(0x2000_0000, 0));
+        assert!(!is_diagnostic_container(0x2000_0000, VT_BG_RECT_RVA));
+        assert!(!is_diagnostic_container(0x2000_0000, VT_FWUI_IMAGE_RVA));
+        assert!(!is_diagnostic_container(0x2000_0000, VT_FWUI_TEXT_RVA));
+        assert!(is_diagnostic_container(0x2000_0000, container_vt));
+
+        // Calling node_layout_size on a null/low pointer returns None without invoking C++.
+        assert_eq!(node_layout_size(0x1_4000_0000, 0), None);
+        assert_eq!(node_layout_size(0x1_4000_0000, 0x10000), None);
+    }
 }

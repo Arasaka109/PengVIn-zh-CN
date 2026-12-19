@@ -9,10 +9,33 @@ pub(crate) struct Retired {
 
 pub(crate) enum Now {
     Always(Lit),
-    Gone(&'static str),
+    Gone(Kind, &'static str),
     Moved(&'static str),
     Switch(&'static str),
-    Computed { into: &'static [&'static str], from: fn(&Value, &Seen<'_>) -> Option<Vec<Assign>> },
+    Computed(fn(&Value, &Seen<'_>) -> Option<Vec<Assign>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Bool,
+    Str,
+    BoolOrStr,
+    Number,
+    NumberPair,
+}
+
+impl Kind {
+    fn matches(self, value: &Value) -> bool {
+        match self {
+            Self::Bool => value.is_bool(),
+            Self::Str => value.is_str(),
+            Self::BoolOrStr => value.is_bool() || value.is_str(),
+            Self::Number => value.is_float() || value.is_integer(),
+            Self::NumberPair => value.as_array().is_some_and(|arr| {
+                arr.len() == 2 && arr.iter().all(|v| v.is_float() || v.is_integer())
+            }),
+        }
+    }
 }
 
 pub(crate) enum Lit {
@@ -22,6 +45,14 @@ pub(crate) enum Lit {
 }
 
 impl Lit {
+    fn matches_type(&self, value: &Value) -> bool {
+        match self {
+            Self::Bool(_) => value.is_bool(),
+            Self::Float(_) => value.is_float() || value.is_integer(),
+            Self::Str(_) => value.is_str(),
+        }
+    }
+
     fn holds(&self, value: &Value) -> bool {
         match (self, value) {
             (Self::Bool(want), Value::Boolean(have)) => want == have,
@@ -57,9 +88,16 @@ impl Assign {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Above<'a> {
+    None,
+    Profile(&'a toml::Table),
+    Cli(&'a toml::Table),
+}
+
 pub(crate) struct Seen<'a> {
     part: &'a dyn Part,
-    top: Option<&'a toml::Table>,
+    above: Above<'a>,
 }
 
 impl Seen<'_> {
@@ -68,19 +106,26 @@ impl Seen<'_> {
     }
 
     pub fn above(&self, key: &str) -> Option<Value> {
-        self.top.and_then(|top| Part::get(top, key))
+        match self.above {
+            Above::None => None,
+            Above::Profile(top) | Above::Cli(top) => Part::get(top, key),
+        }
     }
 
     pub fn in_profile(&self) -> bool {
-        self.top.is_some()
+        matches!(self.above, Above::Profile(_))
+    }
+
+    pub fn has_above(&self) -> bool {
+        !matches!(self.above, Above::None)
     }
 }
 
 pub(crate) const RETIRED: &[Retired] = &[
-    Retired { key: "graphics.directional_shadow_quality", now: Now::Computed { into: &["graphics.sun_shadow_quality"], from: sun_shadow_quality } },
-    Retired { key: "display.fsr4", now: Now::Computed { into: &["display.upscaler", "display.upscaler_quality"], from: fsr4 } },
-    Retired { key: "dev.anti_lag", now: Now::Computed { into: &["display.frame_start"], from: anti_lag } },
-    Retired { key: "display.hdr_paper_white", now: Now::Gone("HDR passes through, so set paper white in the game") },
+    Retired { key: "graphics.directional_shadow_quality", now: Now::Computed(sun_shadow_quality) },
+    Retired { key: "display.fsr4", now: Now::Computed(fsr4) },
+    Retired { key: "dev.anti_lag", now: Now::Computed(anti_lag) },
+    Retired { key: "display.hdr_paper_white", now: Now::Gone(Kind::Number, "HDR passes through, so set paper white in the title") },
     Retired { key: "dev.shadow_batch", now: Now::Switch("experiments.shadow_batch") },
     Retired { key: "dev.lighting_first", now: Now::Switch("experiments.lighting_first") },
     Retired { key: "dev.slot2_demand", now: Now::Switch("experiments.slot2_demand") },
@@ -99,34 +144,34 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "dev.arena", now: Now::Always(Lit::Bool(false)) },
     Retired { key: "dev.mip_bias", now: Now::Always(Lit::Float(0.0)) },
     Retired { key: "dev.lod_scale", now: Now::Moved("graphics.lod_scale") },
-    Retired { key: "dev.portable", now: Now::Computed { into: &["dev.portable"], from: portable } },
-    Retired { key: "title.affinity", now: Now::Computed { into: &["title.affinity"], from: affinity } },
+    Retired { key: "dev.portable", now: Now::Computed(portable) },
+    Retired { key: "title.affinity", now: Now::Computed(affinity) },
     Retired { key: "dev.rico.mouse_device", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.rico.vehicle_hold", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.rico.live_prompts", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.rico.icon_art", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.rico.key_prompts", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.rico.wheel_pointer", now: Now::Always(Lit::Bool(true)) },
-    Retired { key: "dev.rico.wheel_offset", now: Now::Gone("the weapon wheel's pointer is no longer tuned") },
-    Retired { key: "dev.rico.wheel_margin", now: Now::Gone("the weapon wheel's pointer is no longer tuned") },
-    Retired { key: "dev.rico.wheel_speed", now: Now::Gone("the weapon wheel's pointer is no longer tuned") },
-    Retired { key: "display.dlss", now: Now::Computed { into: &["display.upscaler"], from: dlss } },
-    Retired { key: "display.xefg", now: Now::Computed { into: &["display.frame_generation"], from: provider_switch } },
-    Retired { key: "display.apex_nr", now: Now::Computed { into: &["display.frame_generation"], from: provider_switch } },
-    Retired { key: "display.dlss_frame_generation", now: Now::Computed { into: &["display.frame_generation"], from: provider_dlss } },
-    Retired { key: "display.frame_generation", now: Now::Computed { into: &["display.frame_generation"], from: provider_switch } },
+    Retired { key: "dev.rico.wheel_offset", now: Now::Gone(Kind::NumberPair, "the weapon wheel's pointer is no longer tuned") },
+    Retired { key: "dev.rico.wheel_margin", now: Now::Gone(Kind::Number, "the weapon wheel's pointer is no longer tuned") },
+    Retired { key: "dev.rico.wheel_speed", now: Now::Gone(Kind::Number, "the weapon wheel's pointer is no longer tuned") },
+    Retired { key: "display.dlss", now: Now::Computed(dlss) },
+    Retired { key: "display.xefg", now: Now::Computed(provider_xefg) },
+    Retired { key: "display.apex_nr", now: Now::Computed(provider_apex_nr) },
+    Retired { key: "display.dlss_frame_generation", now: Now::Computed(provider_dlss) },
+    Retired { key: "display.frame_generation", now: Now::Computed(provider_fsr) },
     Retired { key: "display.dlss_frame_generation_frames", now: Now::Moved("display.frame_generation_frames") },
     Retired { key: "display.interpolate_floating_ui", now: Now::Always(Lit::Bool(true)) },
-    Retired { key: "run.rest", now: Now::Gone("shaders no longer compile after the title exits; run.precompile = \"all\" compiles them before launch") },
+    Retired { key: "run.rest", now: Now::Gone(Kind::Bool, "shaders no longer compile after the title exits; run.precompile = \"all\" compiles them before launch") },
     Retired { key: "dev.asi", now: Now::Moved("title.mods") },
-    Retired { key: "dev.mod_menu", now: Now::Gone("the cheat menu is now a native mod on the Mods page") },
-    Retired { key: "title.mod_menu", now: Now::Gone("the cheat menu is now a native mod on the Mods page") },
-    Retired { key: "title.mod_menu_dir", now: Now::Gone("the cheat menu is now a native mod on the Mods page") },
-    Retired { key: "title.villain_wear", now: Now::Gone("Villain Wear is now a native mod on the Mods page") },
-    Retired { key: "title.villain_wear_dir", now: Now::Gone("Villain Wear is now a native mod on the Mods page") },
-    Retired { key: "display.detail_distance", now: Now::Computed { into: &["graphics.lod_scale"], from: detail_distance } },
-    Retired { key: "display.grass_distance", now: Now::Computed { into: &["graphics.grass_lod"], from: grass_distance } },
-    Retired { key: "graphics.preset", now: Now::Computed { into: &["graphics.preset"], from: console_preset } },
+    Retired { key: "dev.mod_menu", now: Now::Gone(Kind::BoolOrStr, "the cheat menu is now a native mod on the Mods page") },
+    Retired { key: "title.mod_menu", now: Now::Gone(Kind::BoolOrStr, "the cheat menu is now a native mod on the Mods page") },
+    Retired { key: "title.mod_menu_dir", now: Now::Gone(Kind::Str, "the cheat menu is now a native mod on the Mods page") },
+    Retired { key: "title.villain_wear", now: Now::Gone(Kind::BoolOrStr, "Villain Wear is now a native mod on the Mods page") },
+    Retired { key: "title.villain_wear_dir", now: Now::Gone(Kind::Str, "Villain Wear is now a native mod on the Mods page") },
+    Retired { key: "display.detail_distance", now: Now::Computed(detail_distance) },
+    Retired { key: "display.grass_distance", now: Now::Computed(grass_distance) },
+    Retired { key: "graphics.preset", now: Now::Computed(console_preset) },
 ];
 
 /// The "console" preset was the title's pick for `title.console`: Series S on a Series S, else Series X.
@@ -227,56 +272,78 @@ fn dlss(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
     Some(if asked && over_fsr4 { vec![Assign::over("display.upscaler", "dlss")] } else { Vec::new() })
 }
 
-fn provider_switch(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
-    value.as_bool()?;
-    Some(provider(seen))
+fn any_legacy_fg_on(seen: &Seen<'_>) -> bool {
+    let switch = |key: &str| seen.get(key).and_then(|value| value.as_bool()) == Some(true);
+    let dlss_on = seen
+        .get("display.dlss_frame_generation")
+        .and_then(|value| value.as_str().map(|mode| matches!(mode, "lite" | "full")))
+        .unwrap_or(false);
+    switch("display.xefg") || switch("display.apex_nr") || dlss_on || switch("display.frame_generation")
 }
 
-fn provider_dlss(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
-    matches!(value.as_str()?, "off" | "lite" | "full").then(|| provider(seen))
-}
-
-fn provider(seen: &Seen<'_>) -> Vec<Assign> {
-    let switch = |key: &str| seen.get(key).and_then(|value| value.as_bool());
-    let dlss = seen.get("display.dlss_frame_generation");
-    let dlss = dlss.as_ref().and_then(Value::as_str);
-    let asked = [
-        (switch("display.xefg"), &["xefg"][..], "xefg"),
-        (switch("display.apex_nr"), &["apex_nr"], "apex_nr"),
-        (dlss.map(|mode| mode == "full"), &["lite", "full"], "full"),
-        (dlss.map(|mode| mode == "lite"), &["lite", "full"], "lite"),
-        (switch("display.frame_generation"), &["fsr"], "fsr"),
-    ];
-    if let Some((.., provider)) = asked.iter().find(|(on, ..)| *on == Some(true)) {
-        return vec![Assign::unless_set("display.frame_generation", *provider)];
+fn provider_off(seen: &Seen<'_>, stops: &[&str]) -> Vec<Assign> {
+    if any_legacy_fg_on(seen) {
+        return Vec::new();
+    }
+    let explicit_new = seen
+        .get("display.frame_generation")
+        .and_then(|value| value.as_str().map(str::to_owned));
+    if let Some(current) = explicit_new.as_deref() {
+        return if stops.contains(&current) {
+            vec![Assign::unless_set("display.frame_generation", "off")]
+        } else {
+            Vec::new()
+        };
     }
     let below = seen.above("display.frame_generation");
     let turned_off = below
         .as_ref()
         .and_then(Value::as_str)
-        .is_some_and(|below| asked.iter().any(|(on, stops, _)| on.is_some() && stops.contains(&below)));
-    if turned_off || !seen.in_profile() {
+        .is_some_and(|below| stops.contains(&below));
+    if turned_off || !seen.has_above() {
         vec![Assign::unless_set("display.frame_generation", "off")]
     } else {
         Vec::new()
     }
 }
 
+fn provider_switch_for(value: &Value, seen: &Seen<'_>, name: &'static str, stops: &[&str]) -> Option<Vec<Assign>> {
+    if value.as_bool()? {
+        Some(vec![Assign::unless_set("display.frame_generation", name)])
+    } else {
+        Some(provider_off(seen, stops))
+    }
+}
+
+fn provider_xefg(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
+    provider_switch_for(value, seen, "xefg", &["xefg"])
+}
+
+fn provider_apex_nr(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
+    provider_switch_for(value, seen, "apex_nr", &["apex_nr"])
+}
+
+fn provider_fsr(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
+    provider_switch_for(value, seen, "fsr", &["fsr"])
+}
+
+fn provider_dlss(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
+    match value.as_str()? {
+        "lite" => Some(vec![Assign::unless_set("display.frame_generation", "lite")]),
+        "full" => Some(vec![Assign::unless_set("display.frame_generation", "full")]),
+        "off" => Some(provider_off(seen, &["lite", "full"])),
+        _ => None,
+    }
+}
+
 impl Retired {
     fn assigns(&self, value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
         match &self.now {
-            Now::Always(_) | Now::Gone(_) => Some(Vec::new()),
+            Now::Always(lit) => lit.matches_type(value).then(Vec::new),
+            Now::Gone(kind, _) => kind.matches(value).then(Vec::new),
             Now::Moved(key) => Some(vec![Assign::unless_set(key, value.clone())]),
             Now::Switch(key) => Some(vec![Assign::unless_set(key, if value.as_bool()? { "on" } else { "off" })]),
-            Now::Computed { from, .. } => from(value, seen),
-        }
-    }
-
-    pub fn sets(&'static self) -> &'static [&'static str] {
-        match &self.now {
-            Now::Always(_) | Now::Gone(_) => &[],
-            Now::Moved(key) | Now::Switch(key) => std::slice::from_ref(key),
-            Now::Computed { into, .. } => into,
+            Now::Computed(from) => from(value, seen),
         }
     }
 }
@@ -384,8 +451,29 @@ fn plain(value: &toml_edit::Value) -> Option<Value> {
     toml::from_str::<toml::Table>(&format!("value = {bare}")).ok()?.remove("value")
 }
 
+fn is_path_key(key: &str) -> bool {
+    matches!(
+        key,
+        "dev.asi"
+            | "title.mods"
+            | "dev.mod_menu"
+            | "title.mod_menu"
+            | "title.mod_menu_dir"
+            | "title.villain_wear"
+            | "title.villain_wear_dir"
+    )
+}
+
 pub(crate) fn fold(part: &mut dyn Part, top: Option<&toml::Table>) -> Folded {
-    let seen = Seen { part: &*part, top };
+    fold_with(part, top.map_or(Above::None, Above::Profile))
+}
+
+pub(crate) fn fold_cli(part: &mut dyn Part, top: &toml::Table) -> Folded {
+    fold_with(part, Above::Cli(top))
+}
+
+fn fold_with(part: &mut dyn Part, above: Above<'_>) -> Folded {
+    let seen = Seen { part: &*part, above };
     let found: Vec<_> = RETIRED
         .iter()
         .filter_map(|retired| {
@@ -402,13 +490,30 @@ pub(crate) fn fold(part: &mut dyn Part, top: Option<&toml::Table>) -> Folded {
         match &retired.now {
             Now::Always(runs) if !runs.holds(&value) => {
                 folded.dropped.push(format!("{} = {value} no longer applies: it is always {}", retired.key, runs.shown()));
-                folded.differs.push((retired.key, value));
+                folded.differs.push((retired.key, value.clone()));
             }
-            Now::Gone(why) => folded.dropped.push(format!("{} no longer applies: {why}", retired.key)),
+            Now::Gone(_, why) => folded.dropped.push(format!("{} no longer applies: {why}", retired.key)),
             _ => {}
         }
         for assign in assigns {
-            if assign.over || part.get(assign.key).is_none() {
+            if assign.over {
+                part.set(assign.key, assign.value.clone());
+                folded.set.push((assign.key, assign.value));
+            } else if let Some(existing) = part.get(assign.key) {
+                if existing != assign.value {
+                    if is_path_key(retired.key) || is_path_key(assign.key) {
+                        folded.dropped.push(format!(
+                            "{} ignored: {} takes precedence",
+                            retired.key, assign.key
+                        ));
+                    } else {
+                        folded.dropped.push(format!(
+                            "{} = {value} ignored: {} = {existing} takes precedence",
+                            retired.key, assign.key
+                        ));
+                    }
+                }
+            } else {
                 part.set(assign.key, assign.value.clone());
                 folded.set.push((assign.key, assign.value));
             }
@@ -454,6 +559,6 @@ pub(crate) fn current(keys: impl IntoIterator<Item = (String, Value)>) -> (toml:
     (part, differs)
 }
 
-pub(crate) fn source(key: &str) -> Option<&'static Retired> {
-    RETIRED.iter().find(|retired| retired.sets().contains(&key))
+pub(crate) fn find(key: &str) -> Option<&'static Retired> {
+    RETIRED.iter().find(|retired| retired.key == key)
 }

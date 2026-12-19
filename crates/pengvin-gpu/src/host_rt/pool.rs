@@ -26,7 +26,7 @@ const RING_TRIM_EVERY: Duration = Duration::from_millis(250);
 pub const QUERY_SLAB_CAP: u32 = 256;
 const QUERY_RING_MAX_IDLE: usize = 2;
 
-
+#[track_caller]
 fn create_device_or_sysmem_buffer(
     ctx: &'static VkContext,
     size: u64,
@@ -171,6 +171,7 @@ impl Drop for AsBacking {
 }
 
 impl AsSlabPoolInner {
+    #[track_caller]
     fn create(ctx: &'static VkContext, ram: bool, size: u64, label: &str) -> Result<VkBufferAlloc, String> {
         let usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
         if !ram {

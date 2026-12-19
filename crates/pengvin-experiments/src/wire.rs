@@ -363,12 +363,14 @@ pub struct Client {
 }
 impl Client {
     pub async fn browse(host: EndpointId) -> Result<Self> {
+        pengvin_link::Access::experiments()?;
         Ok(Self {
             endpoint: pengvin_link::anonymous().await?,
             host,
         })
     }
     pub async fn new(host: EndpointId) -> Result<Self> {
+        pengvin_link::Access::experiments()?;
         let key = crate::storage::key(
             &crate::storage::root()
                 .join("participants")
@@ -381,6 +383,9 @@ impl Client {
                 .await?,
             host,
         })
+    }
+    pub async fn close(self) {
+        self.endpoint.close().await;
     }
     pub fn id(&self) -> String {
         self.host.to_string()
@@ -426,6 +431,7 @@ impl Client {
         body: Option<Submission>,
         cancel: impl Future,
     ) -> Result<(u16, Response)> {
+        pengvin_link::Access::experiments()?;
         tokio::time::timeout(
             if let Some(body) = &body {
                 upload_budget(body.images) + TIMEOUT * 2

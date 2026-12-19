@@ -1,8 +1,9 @@
 #![allow(non_snake_case)]
 
+use pengvin_linux::crash::external::{self, Stage};
+use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub type Routine = unsafe extern "win64" fn(flag: u8, context: *mut c_void);
@@ -133,7 +134,7 @@ pub fn end_title_then(why: &'static str, then: Then) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    pengvin_linux::crash::external::stage(pengvin_linux::crash::external::Stage::Exiting);
+    external::stage(Stage::Suspending);
     *THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(then);
     let exit_by = Instant::now() + EXIT_DEADLINE;
     let constrain = constrained().clone();
@@ -185,6 +186,7 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
     let remaining = pending.take().unwrap_or_default();
     drop(pending);
     if remaining != 0 {
+        external::stage(Stage::SavePending);
         tracing::warn!(remaining, "the exit deadline expired with work still pending");
     }
     let mut status = then.status(done && remaining == 0);
@@ -203,6 +205,7 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
                 command.exec()
             })
             .unwrap_or_else(|e| e);
+        external::stage(Stage::RelaunchFailed);
         tracing::error!(%error, ?args, "relaunch failed; the title just ends");
         status = 1;
     }

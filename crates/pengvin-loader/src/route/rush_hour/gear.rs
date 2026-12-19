@@ -122,6 +122,14 @@ impl Weapon {
         self.clip_ammo(n, ped)
     }
 
+    /// Rounds currently loaded in the clip. The reserve count (`AmmoCount`) stays put while firing.
+    pub(super) fn clip_count(&mut self, n: &Natives<'_>, ped: Ped) -> Option<u32> {
+        if self.id.is_none() {
+            self.remember(n, ped);
+        }
+        self.clip_ammo(n, ped)
+    }
+
     pub(super) fn reserve(&self) -> u64 {
         u64::from(!self.added || self.ammo.as_ref().is_some_and(|ammo| ammo.original > 0))
     }

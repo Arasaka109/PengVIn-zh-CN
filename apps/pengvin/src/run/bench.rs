@@ -74,10 +74,10 @@ impl Bench {
             exit_at_end: Some(true),
             ..self.script()
         };
-        Flag {
-            name: format!("--bench {}", pengvin_core::config::name(&self)),
+        Flag::new(
+            format!("--bench {}", pengvin_core::config::name(&self)),
             layer,
-        }
+        )
     }
 }
 

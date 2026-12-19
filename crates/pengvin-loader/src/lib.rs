@@ -66,6 +66,7 @@ pub mod constant_heap;
 pub mod graphics_settings;
 pub mod rt_local_shadows;
 pub mod weather;
+pub mod cull_area;
 mod x86_decode;
 
 mod native_loader;

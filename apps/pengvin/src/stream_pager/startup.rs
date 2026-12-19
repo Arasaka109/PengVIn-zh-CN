@@ -580,7 +580,16 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
         .with_owner(Holder::Alloc, |owner, counters| {
             let len = unsafe { resource_map_len(map) };
             let bytes = unsafe { std::slice::from_raw_parts_mut(map, len) };
-            u64::from(owner.allocate(counters, bytes, in_ram))
+            let ok = owner.allocate(counters, bytes, in_ram);
+            if ok && super::ledger::on() {
+                // A map's physical chunks (after its virtual ones) go to blocks in card memory,
+                // but an external allocation's and a texture dictionary's.
+                let virtuals = usize::from(bytes[0]);
+                for (i, (at, size)) in super::ledger::map_chunks(bytes).into_iter().enumerate() {
+                    super::ledger::handed_out(at, size, i >= virtuals && !in_ram);
+                }
+            }
+            u64::from(ok)
         });
     if given != 0
         && let Some(store) = ram
@@ -595,36 +604,19 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
         let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
         super::lifetimes::handed(bytes, in_ram);
     }
-    if given != 0 && super::ledger::on() {
-        // SAFETY: the map the title passed, live for this call, its destinations just written.
-        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
-        // A map's physical chunks (after its virtual ones) go to blocks in card memory, but an
-        // external allocation's and a texture dictionary's.
-        let virtuals = usize::from(bytes[0]);
-        for (i, (at, size)) in super::ledger::map_chunks(bytes).into_iter().enumerate() {
-            super::ledger::handed_out(at, size, i >= virtuals && !in_ram);
-        }
-    }
     given
 }
 
 extern "win64" fn free_map(_commands: usize, map: *const u8) {
     // SAFETY: as in `alloc_map`.
     super::lifetimes::freed(unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) });
-    if super::ledger::on() {
-        // SAFETY: as in `alloc_map`; the chunks stay the title's until the owner takes them.
-        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
-        for (at, size) in super::ledger::map_chunks(bytes) {
-            super::ledger::releasing(at, size);
-        }
-    }
     RUNTIME
         .get()
         .unwrap()
         .with_owner(Holder::Free, |owner, counters| {
             let len = unsafe { resource_map_len(map) };
             let bytes = unsafe { std::slice::from_raw_parts(map, len) };
-            let report = owner.release(counters, bytes);
+            let report = owner.release_with(counters, bytes, super::ledger::releasing);
             tell_refused_release(bytes, report.as_ref(), owner);
         });
 }
@@ -724,12 +716,12 @@ extern "win64" fn allocate_range(size: u64) -> u64 {
         let at = owner.allocate_range(counters, size, |host| host.reserve_next());
         // A reserve the block path did not take (a refused hand-out) is not left for the next.
         owner.pager.host_mut().clear_reserve();
+        if let Some(a) = at {
+            super::ledger::handed_out(a, size as usize, false);
+        }
         at
     });
     RANGES[usize::from(at.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Some(a) = at {
-        super::ledger::handed_out(a, size as usize, false);
-    }
     at.map_or(0, |a| window_b_of(runtime, a) as u64)
 }
 
@@ -741,9 +733,8 @@ extern "win64" fn free_range(at: u64, size: u64) {
         .wrapping_sub(runtime.read(p.window_b))
         .wrapping_add(runtime.read(p.window_a));
     RANGES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    super::ledger::releasing(a, size as usize);
     runtime.with_owner(Holder::RangeFree, |owner, counters| {
-        let report = owner.release_range(counters, a, size);
+        let report = owner.release_range_with(counters, a, size, super::ledger::releasing);
         let mut map = [0u8; 40];
         map[1] = 1;
         map[24..32].copy_from_slice(&(a as u64).to_le_bytes());
@@ -875,7 +866,13 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
         .get()
         .unwrap()
         .with_owner(Holder::Tiny, |owner, counters| {
-            owner.allocate_tiny(counters, size, class != 0, in_ram).unwrap_or(0)
+            let at = owner.allocate_tiny(counters, size, class != 0, in_ram).unwrap_or(0);
+            if at != 0 {
+                // A physical tiny chunk is a map's, in a block in card memory as the map's others,
+                // but an external allocation's and a texture dictionary's.
+                super::ledger::handed_out(at, size as usize, class != 0 && !in_ram);
+            }
+            at
         });
     unsafe { slab.add(0x31).write(0) };
     if at != 0
@@ -883,9 +880,6 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
     {
         super::external::handed_out_in_ram(store, true, size);
     }
-    // A physical tiny chunk is a map's, in a block in card memory as the map's others, but an
-    // external allocation's and a texture dictionary's.
-    super::ledger::handed_out(at, size as usize, class != 0 && !in_ram);
     at
 }
 
@@ -893,11 +887,8 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
 // a tiny range handed out directly by the replacement goes through NV05.
 extern "win64" fn release_tiny(slab: usize, at: usize) {
     let runtime = RUNTIME.get().unwrap();
-    if ARENA.get().is_some_and(|arena| arena.contains(&at)) {
-        super::ledger::releasing(at, 1);
-    }
     let disposition = runtime.with_owner(Holder::TinyFree, |owner, counters| {
-        let disposition = owner.release_tiny(counters, at);
+        let disposition = owner.release_tiny_with(counters, at, super::ledger::releasing);
         if disposition == Some(false) {
             // Not a direct tiny hand-out of the owner's: left with it, as a refused release is.
             use std::sync::atomic::Ordering::Relaxed;

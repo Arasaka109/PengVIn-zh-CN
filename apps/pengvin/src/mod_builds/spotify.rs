@@ -18,7 +18,12 @@ pub(super) fn build_problem() -> Option<String> {
     let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
     let cxx = cxx.split_whitespace().next().unwrap_or("c++");
     let distro = fs::read_to_string("/etc/os-release").unwrap_or_default();
-    dependency_problem(&distro, |name| {
+    let immutable = crate::setup::tool::is_immutable_host(
+        &distro,
+        Path::new("/run/ostree-booted").exists(),
+        crate::install::in_container(),
+    );
+    dependency_problem(&distro, immutable, |name| {
         let mut cmd = if name == "C++20 compiler" {
             Command::new(cxx)
         } else {
@@ -36,7 +41,7 @@ pub(super) fn build_problem() -> Option<String> {
     })
 }
 
-fn dependency_problem(distro: &str, available: impl Fn(&str) -> bool) -> Option<String> {
+fn dependency_problem(distro: &str, immutable: bool, available: impl Fn(&str) -> bool) -> Option<String> {
     let missing: Vec<_> = [
         "C++20 compiler",
         "pkg-config",
@@ -50,6 +55,13 @@ fn dependency_problem(distro: &str, available: impl Fn(&str) -> bool) -> Option<
     .collect();
     if missing.is_empty() {
         return None;
+    }
+    if immutable {
+        return Some(format!(
+            "Spotify Radio needs {}. {}",
+            missing.join(", "),
+            crate::setup::tool::IMMUTABLE_DISTROBOX_NOTE,
+        ));
     }
     let hint = dependency_packages(distro);
     Some(format!(
@@ -96,7 +108,7 @@ mod tests {
             ("ID=custom\nID_LIKE=\"arch linux\"", ["libpipewire", "curl"]),
             ("ID=unknown", ["pipewire-devel", "libpipewire-0.3-dev"]),
         ] {
-            let why = dependency_problem(distro, |name| {
+            let why = dependency_problem(distro, false, |name| {
                 !["libpipewire-0.3", "libcurl"].contains(&name)
             })
             .unwrap();
@@ -104,7 +116,19 @@ mod tests {
                 assert!(why.contains(package), "{distro}: missing {package}");
             }
             assert!(why.contains("libpipewire-0.3") && why.contains("libcurl"));
-            assert!(dependency_problem(distro, |_| true).is_none());
+            assert!(dependency_problem(distro, false, |_| true).is_none());
         }
+    }
+
+    #[test]
+    fn immutable_host_directs_spotify_radio_builds_to_distrobox() {
+        let why = dependency_problem("ID=bazzite\nID_LIKE=\"fedora\"\n", true, |name| {
+            !["libpipewire-0.3", "libcurl"].contains(&name)
+        })
+        .unwrap();
+        assert!(why.contains("libpipewire-0.3") && why.contains("libcurl"));
+        assert!(why.contains("Distrobox"));
+        assert!(!why.contains("pipewire-devel"));
+        assert!(dependency_problem("ID=bazzite\nID_LIKE=\"fedora\"\n", true, |_| true).is_none());
     }
 }

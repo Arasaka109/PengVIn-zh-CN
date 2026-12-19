@@ -13,7 +13,7 @@ use crate::thread::collect::{self, Registers};
 use crate::{clock, fault};
 
 const MAGIC: u32 = 0x5243_5650;
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const PR_SET_PTRACER: c_int = 0x5961_6d61;
 const PAGE_FAULT: i64 = 14;
 
@@ -32,14 +32,20 @@ pub enum Stage {
     #[default]
     Starting = 0,
     Running = 1,
-    Exiting = 2,
+    Suspending = 2,
+    Exiting = 3,
+    SavePending = 4,
+    RelaunchFailed = 5,
 }
 
 impl Stage {
     fn of(value: u32) -> Self {
         match value {
             1 => Self::Running,
-            2 => Self::Exiting,
+            2 => Self::Suspending,
+            3 => Self::Exiting,
+            4 => Self::SavePending,
+            5 => Self::RelaunchFailed,
             _ => Self::Starting,
         }
     }
@@ -296,7 +302,7 @@ pub fn presented() {
 
 pub fn stage(stage: Stage) {
     if let Some(shared) = shared() {
-        shared.stage.store(stage as u32, Ordering::Release);
+        shared.stage.fetch_max(stage as u32, Ordering::Release);
     }
 }
 
