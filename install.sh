@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=9293224623de3e6800214d2cdaad20cc475cdb5d
-unstable_base=6d2163310c9f7ae9d1e3b2e879c561ee0ae8510c
+unstable_base=51a5b378713a1206cdcdc16c82e5b8d6d3b89874
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -140,9 +140,9 @@ sync_release() {
   progress sync
   # A node that was offline works through the network's backlog first, and answers nothing until it is done.
   # A stopped node refuses at once.
-  local asked started=false limit=120 give_up=$((SECONDS + 180)) peers=()
+  local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=()
   if [[ $sources == true || ${1:-} == retry ]]; then limit=15 give_up=0; fi
-  until asked=$SECONDS; "$rad" node status --only nid >/dev/null 2>&1; do
+  until asked=$SECONDS; nid=$("$rad" node status --only nid 2>/dev/null); do
     if ((SECONDS - asked < 5)); then
       start_node || stop "Start Radicle with '$rad_shown node start'."
       continue
@@ -156,10 +156,17 @@ sync_release() {
       ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
     done
   fi
-  if [[ ${1:-} == retry ]]; then peers=(--max-replicas 3); fi
+  if [[ ${1:-} == retry ]]; then
+    peers=(--max-replicas 3)
+  elif [[ $nid != "$delegate" ]] &&
+    connection=$(timeout 4 "$rad" node connect --timeout 3s "$delegate@hkm0b4ywrts.sn.mynetname.net:8776" 2>/dev/null) &&
+    [[ $connection == ✓* ]]; then
+    peers=(--seed "$delegate")
+  fi
   # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
   # Every run looks up the seeds again, so one found since the last run gets its turn.
-  until timeout -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2; do
+  until timeout -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2 && [[ -d $store ]]; do
+    peers=()
     ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with '$rad_shown node status'." 20
     sleep 3
   done
