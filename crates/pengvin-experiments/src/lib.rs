@@ -660,6 +660,23 @@ impl Spec {
             sample: self.sample,
         };
         exp.validate()?;
+        if !exp.settings.shots.is_empty() {
+            let budget = pengvin_core::measurement::scene::PIXELS / exp.plan.sequence().len();
+            for i in 0..exp.plan.variants.len() {
+                let Some(output @ [width, height]) = exp.config(i).resolution else { continue };
+                let mut pixels = 0;
+                for (j, shot) in exp.settings.shots.iter().enumerate() {
+                    let [_, _, w, h] = shot.region(output).with_context(|| {
+                        format!("Setup {i}: capture {} falls outside {width}×{height}", j + 1)
+                    })?;
+                    pixels += w as usize * h as usize;
+                }
+                ensure!(
+                    pixels <= budget,
+                    "Setup {i} needs {pixels} pixels per pass, but each pass allows {budget}"
+                );
+            }
+        }
         let needs_instruments = !exp.settings.metrics.is_empty()
             || exp.settings.dispatch.is_some()
             || exp.plan.variants.iter().any(|v| {

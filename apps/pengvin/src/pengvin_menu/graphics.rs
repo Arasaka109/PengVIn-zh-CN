@@ -826,9 +826,8 @@ mod tests {
         ));
         pick(&mut items, "graphics.local_shadow_quality", "Ultra");
         assert!(warned(&mut items, "graphics.local_shadow_quality", "ultra"));
-        // A pick warns at once, before the next load.
-        pick(&mut items, "graphics.preset", "Xbox Series S");
-        assert!(warned(&mut items, "graphics.preset", "series_s"));
+        pick(&mut items, "graphics.local_shadow_quality", "High");
+        assert!(!warned(&mut items, "graphics.local_shadow_quality", "ultra"));
     }
 
     #[test]

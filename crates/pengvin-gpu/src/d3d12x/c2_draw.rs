@@ -10,7 +10,9 @@ fn cascade(side: u32) -> usize {
     }
 }
 
-fn c2_attachment(atlas: BoundAttachment, side: u32) -> Option<BoundAttachment> {
+fn c2_attachment(
+    atlas: BoundAttachment, side: u32, clear: Option<VkClearValue>, pending: &mut Vec<PendingClear>,
+) -> Option<BoundAttachment> {
     let original = atlas.native?;
     if atlas.width != C2_TILE
         || atlas.height != 4 * C2_TILE
@@ -34,8 +36,8 @@ fn c2_attachment(atlas: BoundAttachment, side: u32) -> Option<BoundAttachment> {
         warn_once!("sun shadows: C2 compatibility destination lacks transfer usage");
         return None;
     }
-    let (native, view) = super::c2::target(original.image, side)?;
-    Some(BoundAttachment {
+    let (native, view, initial) = super::c2::target(original.image, side, clear)?;
+    let att = BoundAttachment {
         native: Some(native),
         view,
         width: side,
@@ -45,7 +47,11 @@ fn c2_attachment(atlas: BoundAttachment, side: u32) -> Option<BoundAttachment> {
         stencil_twin: None,
         packed4: None,
         ..atlas
-    })
+    };
+    if let Some(value) = initial {
+        pending.push(PendingClear { att, depth: true, aspect: VK_IMAGE_ASPECT_DEPTH_BIT, value });
+    }
+    Some(att)
 }
 
 // Intersect in atlas space before rounding outward at the raster scale.
@@ -76,7 +82,9 @@ impl CommandList {
             if mapped.is_empty() {
                 continue;
             }
-            let Some(private) = c2_attachment(atlas, side) else {
+            let full = matches!(mapped.as_slice(), [r] if r.extent.width == side && r.extent.height == side);
+            let initial = (full && !self.predicating()).then_some(value);
+            let Some(private) = c2_attachment(atlas, side, initial, &mut self.pending_clears) else {
                 continue;
             };
             super::sync::memory_barrier(self.cmd);
@@ -96,7 +104,7 @@ impl CommandList {
         }
     }
 
-    fn c2_draw_target(&self) -> Option<BoundAttachment> {
+    fn c2_draw_target(&mut self) -> Option<BoundAttachment> {
         let d = self.dsv?;
         if self.has_rtv
             || self.scissor_count != 1
@@ -121,7 +129,7 @@ impl CommandList {
             && let Some(&side) = private
         {
             c2_rect(self.scissors[0], side)?;
-            let target = c2_attachment(d, side);
+            let target = c2_attachment(d, side, None, &mut self.pending_clears);
             if target.is_none() {
                 warn_once!("private shadow target missing, using the original atlas");
             }

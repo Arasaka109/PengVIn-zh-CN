@@ -896,14 +896,15 @@ pub unsafe fn apply_asked(
     base: usize,
     size: usize,
     output: Option<(u32, u32)>,
+    series_s: bool,
 ) -> Option<(u32, u32)> {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     let mut overlay: Option<Option<usize>> = None;
     let separate = crate::settings::settings().separate_ui;
-    if let Some((w, h)) = output.or(separate.then_some(FOUR_K)) {
+    if let Some((w, h)) = output.or((separate || series_s).then_some(FOUR_K)) {
         let requested = output;
         let output = if requested.is_some() { format!("{w}x{h}") } else { "title modes".to_owned() };
-        if (w, h) == FOUR_K && !separate {
+        if (w, h) == FOUR_K && !separate && !series_s {
             asked.push((&OUTPUT, output_code(w, h), output));
             overlay = Some(None);
         } else {
@@ -1101,7 +1102,7 @@ mod tests {
             ));
             // A refused output patch (the wide sites here are out of the image) applies nothing, so
             // the caller reports the title's own default instead of the requested size.
-            assert_eq!(apply_asked(place as usize, 0x1000, Some((3440, 1440))), None);
+            assert_eq!(apply_asked(place as usize, 0x1000, Some((3440, 1440)), false), None);
         }
     }
 }

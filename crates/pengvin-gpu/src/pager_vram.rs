@@ -52,6 +52,34 @@ pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
 
+#[derive(Default)]
+pub struct StockBudget {
+    sampled: Option<Instant>,
+    limit: usize,
+}
+
+impl StockBudget {
+    pub fn limit(&mut self, idle: usize) -> usize {
+        let now = Instant::now();
+        if self.sampled.is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)) {
+            return self.limit;
+        }
+        let sample = crate::d3d12x::accounts::refresh_budget_sample(Duration::ZERO);
+        self.sampled = Some(now);
+        if sample.gtt_total == 0 {
+            self.limit = usize::MAX;
+        } else {
+            let available = sample.gtt_total.saturating_add(idle as u64).saturating_sub(sample.gtt_used);
+            let ceiling = |free: u64| {
+                let small = free.saturating_sub(GTT_BIND_FLOOR).min(GROWTH);
+                (free.saturating_sub(REUSE_HEADROOM).max(small) / GROWTH * GROWTH) as usize
+            };
+            self.limit = self.limit.clamp(ceiling(available.saturating_sub(GROWTH)), ceiling(available));
+        }
+        self.limit
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pressure {
     Open,

@@ -347,7 +347,6 @@ pub fn label(entry: &Entry, value: &toml::Value) -> String {
 /// The warning for a value that aborted in a 4K test; `value` is the one in effect.
 pub fn warning(key: &str, value: Option<&toml::Value>) -> Option<&'static str> {
     match (key, value?.as_str()?) {
-        ("graphics.preset", "series_s") => Some("Crashed the title at native 4K in testing; 1080p ran."),
         ("graphics.local_shadow_quality" | "graphics.global_illumination_quality", "ultra") => {
             Some("Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra.")
         }
@@ -696,7 +695,7 @@ mod tests {
             ("graphics.rt_local_shadows", "ultra", true),
             ("graphics.rt_local_shadows", "high", true),
             ("graphics.rt_local_shadows", "medium", false),
-            ("graphics.preset", "series_s", true),
+            ("graphics.preset", "series_s", false),
             ("graphics.preset", "series_x", false),
             ("graphics.preset", "ps5", false),
             ("graphics.preset", "ps5_pro", false),

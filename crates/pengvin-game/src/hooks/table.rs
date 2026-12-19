@@ -594,6 +594,11 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
         gradient_factors: [0x2BB, 0x2D1],
         requested: [0x765_9A80, 0x765_9B90],
     }),
+    frame_heartbeat: Some(Function {
+        rva: 0x221_59F0,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x74, 0x24, 0x28],
+        rip_relative: &[],
+    }),
     // Both the HeatHaze pass decision (0x17B_D8B4) and its shader flag
     // (0xAA_1241) call this predicate with the current view's haze settings.
     heat_haze: Some(Function {

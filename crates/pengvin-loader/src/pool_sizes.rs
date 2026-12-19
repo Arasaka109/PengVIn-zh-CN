@@ -22,6 +22,8 @@ pub const POOL_2_LARGEST_MB: u64 = 4095;
 /// allocator, the heap can reserve more than 4 GiB (only committing 64 MiB chunks as used).
 const POOL_2_DEMAND_LARGEST_MB: u64 = 8192;
 
+const SLOT2_ROOM_MB: u64 = 512;
+
 /// Extra Pool 2 headroom when high graphics settings combine with renders above 1440p: the
 /// `slot2_demand` allocator uses 64 MiB chunks, and 4K Native + full Ultra overrides exceeds
 /// 4,095 MiB. Rounding up to 64 MiB multiples keeps the whole reservation chunk-aligned.
@@ -237,6 +239,37 @@ pub unsafe fn apply(base: usize, size: usize, sizing: BootSizing) {
     if unsafe { write_all(base, size, "transient pages", &[(&TRANSIENT, transient_code(transient_mb))]) } {
         println!("transient pages: {transient_mb} MiB on either console {why}, in place of 710 (Series X) and 297 (Series S)");
     }
+}
+
+/// # Safety
+/// As [`apply`]'s.
+pub unsafe fn add_slot2_room(base: usize, size: usize) {
+    let mut grown = [0; 2];
+    for (site, out) in POOL_2.iter().zip(&mut grown) {
+        if site.at.checked_add(8).is_none_or(|end| end > size) {
+            println!("pool 2: {} lies outside the image; skipped its slot 2 increase", site.what);
+            return;
+        }
+        let at = base + site.at;
+        let held = unsafe { (at as *const u64).read_unaligned() };
+        let bytes = held.saturating_add(SLOT2_ROOM_MB * MIB).min((POOL_2_DEMAND_LARGEST_MB * MIB).max(held));
+        if unsafe { pengvin_linux::mem::patch(at, 8, |code| code.copy_from_slice(&bytes.to_le_bytes())) }.is_err() {
+            println!("pool 2: could not increase {} for slot 2", site.what);
+            return;
+        }
+        tracing::info!(
+            site = format_args!("{:#x}", site.at),
+            what = site.what,
+            from_mb = held / MIB,
+            to_mb = bytes / MIB,
+            "pool 2: room for slot 2's chunks"
+        );
+        *out = bytes / MIB;
+    }
+    println!(
+        "pool 2: {} MiB (Series X), {} MiB (Series S): up to {SLOT2_ROOM_MB} MiB more for what slot 2's 64 MiB chunks lose, backed only when used",
+        grown[1], grown[0]
+    );
 }
 
 #[cfg(test)]

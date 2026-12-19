@@ -3345,8 +3345,7 @@ mod tests {
         app.choose("graphics.preset", 0);
         assert_eq!(written(&file, Some("p"), "graphics.preset"), None, "nothing is written before Apply");
         pick("graphics.preset", "Xbox Series S");
-        let warned = graphics_ui::warning("graphics.preset", Some(&"series_s".into()));
-        assert_eq!(Some(item(&app, "graphics.preset").problem.as_str()), warned);
+        assert!(item(&app, "graphics.preset").problem.is_empty());
         assert_eq!(item(&app, "graphics.preset").shown.as_str(), "Xbox Series S");
         let low = item(&app, STREAMING);
         assert_eq!((low.shown.as_str(), low.here), ("Low", true));

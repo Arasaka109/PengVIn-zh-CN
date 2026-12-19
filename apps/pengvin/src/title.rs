@@ -510,6 +510,10 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         let mapped = Mapped { base, size };
         let hooks = pengvin_game::hooks::for_build(&hash, &mapped)
             .map_err(|refused| anyhow::anyhow!("the hook table does not fit the mapped image: {refused}"))?;
+        if let Some(beat) = hooks.frame_heartbeat {
+            let heartbeat = unsafe { std::mem::transmute::<usize, extern "win64" fn()>(base + beat.rva) };
+            pengvin_gpu::d3d12x::on_urgent_compile(heartbeat);
+        }
         mips_hooks = hooks.mips.as_ref();
         vignette = hooks.vignette;
         heat_haze = hooks.heat_haze;
@@ -633,6 +637,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .filter(|state| state.sized)
         .map(|state| (state.rx, state.ry))
         .or_else(pengvin_loader::resolution::asked_output);
+    let series_s = crate::settings::get().title.console == pengvin_gpu::console::Console::SeriesS;
     let graphics = &crate::settings::get().graphics;
     let heavy_graphics = graphics.needs_larger_pools();
     let ultrawide_pool_min = heavy_graphics.then(pengvin_loader::pool_sizes::high_graphics_minimum);
@@ -650,7 +655,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let applied_output = if ultrawide {
         output
     } else {
-        unsafe { pengvin_loader::resolution::apply_asked(base, size, output) }
+        unsafe { pengvin_loader::resolution::apply_asked(base, size, output, series_s) }
     };
     crate::pengvin_menu::native_extent::output_applied(applied_output);
     unsafe { pengvin_loader::resolution::apply_even_render_size(base, size, output) };
@@ -789,9 +794,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         )
     };
     let slot2_active = use_slot2 && slot2_hooks.is_some();
-    let series_s_heavy_graphics = crate::settings::get().title.console
-        == pengvin_gpu::console::Console::SeriesS
-        && graphics.exceeds_series_s();
+    let series_s_heavy_graphics = series_s && graphics.exceeds_series_s();
     // The ultrawide boot sizes its own pools (including the high-graphics minimum) in one pass.
     if !ultrawide {
         // SAFETY: the image stays mapped and nothing of it has run yet.
@@ -809,6 +812,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                 },
             );
         }
+    }
+    if slot2_active {
+        unsafe { pengvin_loader::pool_sizes::add_slot2_room(base, size) };
     }
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { pengvin_loader::constant_heap::install(base, size) };

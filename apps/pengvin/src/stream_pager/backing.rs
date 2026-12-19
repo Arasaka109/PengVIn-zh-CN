@@ -93,6 +93,7 @@ const DENSE: usize = 8;
 /// expected. After that, a burst consuming half of either reserve within a poll
 /// doubles that reserve for the rest of the run. No live pools are taken back.
 pub(super) struct StockPlan {
+    budget: pengvin_gpu::pager_vram::StockBudget,
     target: [usize; 2],
     started: bool,
 }
@@ -105,7 +106,7 @@ impl StockPlan {
         } else {
             STOCK_TARGET
         };
-        Self { target, started: false }
+        Self { budget: Default::default(), target, started: false }
     }
 
     fn refill_target(&mut self, have: [usize; 2]) -> [usize; 2] {
@@ -121,11 +122,30 @@ impl StockPlan {
     }
 
     pub(super) fn refill(&mut self, extra_blocks: usize) -> usize {
-        let mut made = 0;
         let have = stock_levels();
-        let target = self.refill_target(have);
-        for (slot, len, extra) in [(0, PAGE, 0), (1, GRAIN, extra_blocks)] {
-            for _ in have[slot]..target[slot] + extra {
+        let idle = have[0] * PAGE + have[1] * GRAIN;
+        let budget = self.budget.limit(idle);
+        let [pages, blocks] = self.refill_target(have);
+        let page_limit = pages.min(budget / 2 / PAGE);
+        let block_limit = (budget - page_limit * PAGE) / GRAIN;
+        self.started = page_limit == pages && block_limit >= blocks;
+        if have[0] > page_limit || have[1] > block_limit {
+            let unused = {
+                let mut stock = STOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut trim = |slot: usize, limit: usize| {
+                    let keep = stock[slot].len().min(limit);
+                    stock[slot].split_off(keep)
+                };
+                [trim(0, page_limit), trim(1, block_limit)]
+            };
+            for id in unused.into_iter().flatten() {
+                um::pool_gone(id);
+            }
+        }
+        let mut made = 0;
+        let target = [page_limit, (blocks + extra_blocks).min(block_limit)];
+        for (slot, len) in [(0, PAGE), (1, GRAIN)] {
+            for _ in have[slot]..target[slot] {
                 let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
                     break;
                 };

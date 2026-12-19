@@ -253,10 +253,11 @@ unsafe extern "win64" fn fit(planes: *mut [[f32; 4]; 4]) -> u32 {
     let result = original();
     // SAFETY: frame +180 through +1bf contains the four far split planes.
     let planes = unsafe { &mut *planes };
-    let preset = PRESET.get().copied().unwrap_or_default();
-    let applied = if AVAILABLE.load(Ordering::Acquire)
-        && (preset.maps == SunMaps::Native || result == WIDTH)
-    {
+    let mut preset = PRESET.get().copied().unwrap_or_default();
+    if result != WIDTH {
+        preset.maps = SunMaps::Native;
+    }
+    let applied = if AVAILABLE.load(Ordering::Acquire) {
         fit_planes(planes, preset)
     } else {
         Fit::default()

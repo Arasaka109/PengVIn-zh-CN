@@ -686,7 +686,7 @@ impl<B: Backing> Heap<B> {
             return 0;
         };
         // SAFETY: the caller's.
-        unsafe { self.alloc(guest, need, align, cpu_only, false) }
+        unsafe { self.alloc(guest, need, align, cpu_only, false, false) }
     }
 
     /// Slot 39, `AllocateHigh` (`0x14221a6e0`).
@@ -705,7 +705,7 @@ impl<B: Backing> Heap<B> {
             "slot 2: AllocateHigh({size:#x}, {align:#x}): the alignment is no power of two"
         );
         // SAFETY: the caller's.
-        unsafe { self.alloc(guest, size.max(1), align, cpu_only, true) }
+        unsafe { self.alloc(guest, size.max(1), align, cpu_only, true, false) }
     }
 
     /// # Safety
@@ -717,10 +717,12 @@ impl<B: Backing> Heap<B> {
         align: u64,
         cpu_only: bool,
         high: bool,
+        spill: bool,
     ) -> u64 {
         // SAFETY: the caller's.
         let a = unsafe { self.arena(guest) };
         let (root, capacity) = (a.root, a.capacity);
+        let refused = self.stats.refused;
         let va = if size > capacity {
             0
         } else if !root {
@@ -737,7 +739,7 @@ impl<B: Backing> Heap<B> {
             && let Some(heap) = self.root
         {
             // SAFETY: the heap's allocator outlives its sub-heaps.
-            let va = unsafe { self.alloc(heap, size, align, cpu_only, false) };
+            let va = unsafe { self.alloc(heap, size, align, cpu_only, false, true) };
             if va == 0 {
                 self.stats.failed_sub += 1;
             } else {
@@ -748,6 +750,18 @@ impl<B: Backing> Heap<B> {
         }
         if va == 0 {
             if root {
+                if !spill && self.stats.refused == refused {
+                    tracing::error!(
+                        size = format_args!("{size:#x}"),
+                        align = format_args!("{align:#x}"),
+                        cpu_only,
+                        high,
+                        heap_mb = capacity >> 20,
+                        held_mb = (a.low + a.high) >> 20,
+                        largest_free_kb = a.largest_free() >> 10,
+                        "slot 2: the heap has no room for an allocation"
+                    );
+                }
                 self.stats.failed_root += 1;
             } else {
                 self.stats.failed_sub += 1;

@@ -1,7 +1,7 @@
 //! Directional depth attachments live as long as the one title device.
 //! The launch preset is immutable once published.
 use super::{
-    backend::{self, NativeImageHandle, VkComponentMapping, VkImageSubresourceRange},
+    backend::{self, NativeImageHandle, VkClearValue, VkComponentMapping, VkImageSubresourceRange},
     descriptors::DescriptorBackend,
     sync,
 };
@@ -18,7 +18,11 @@ struct Map {
     words: [u32; 8],
     _keep: Arc<NativeImage>,
 }
-static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
+struct Maps {
+    ready: Vec<Map>,
+    initial: Vec<(u64, u32, VkClearValue)>,
+}
+static MAPS: Mutex<Maps> = Mutex::new(Maps { ready: Vec::new(), initial: Vec::new() });
 static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SunMaps {
@@ -232,25 +236,37 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
     })
 }
 
-pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64)> {
+pub(super) fn target(
+    parent: u64, side: u32, clear: Option<VkClearValue>,
+) -> Option<(NativeImageHandle, u64, Option<VkClearValue>)> {
     if !sides().contains(&side) {
         return None;
     }
     let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = maps
+    if let Some(m) = maps.ready
         .iter()
         .find(|m| m.parent == parent && m.image.width == side)
     {
-        return Some((m.image, m.view));
+        return Some((m.image, m.view, None));
     }
     if FAILED.load(Ordering::Relaxed) {
         return None;
     }
-    if maps.len() < 2 * sides().len()
+    let initial = maps.initial.iter().position(|&(p, s, _)| (p, s) == (parent, side));
+    if let Some(value) = clear {
+        if let Some(i) = initial {
+            maps.initial[i].2 = value;
+            return None;
+        } else if maps.initial.len() < 2 * sides().len() {
+            maps.initial.push((parent, side, value));
+            return None;
+        }
+    }
+    if maps.ready.len() < 2 * sides().len()
         && let Some(m) = allocate(parent, side)
     {
-        let v = (m.image, m.view);
-        maps.push(m);
+        let v = (m.image, m.view, initial.map(|i| maps.initial.swap_remove(i).2));
+        maps.ready.push(m);
         return Some(v);
     }
     tracing::error!(
@@ -274,7 +290,7 @@ pub(super) fn words(program: u32, table: u32) -> [u32; 8] {
             && id != 0
         {
             let maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = maps
+            if let Some(m) = maps.ready
                 .iter()
                 .find(|m| super::slot_map::image_id(m.parent) == id)
             {

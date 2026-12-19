@@ -241,8 +241,17 @@ fn record_built(
     maybe_log_window_at(tally, last_ms, now_ms)
 }
 
+static URGENT_COMPILE: OnceLock<extern "win64" fn()> = OnceLock::new();
+
+pub fn on_urgent_compile(heartbeat: extern "win64" fn()) {
+    let _ = URGENT_COMPILE.set(heartbeat);
+}
+
 pub(crate) fn built(ahead: bool, hit: bool) {
     if !ahead && !hit {
+        if let Some(heartbeat) = URGENT_COMPILE.get() {
+            heartbeat();
+        }
         crate::frame::benchmark_urgent_work(crate::frame::UrgentWork::Compile);
     }
     let start = STARTED_AT.get_or_init(std::time::Instant::now);

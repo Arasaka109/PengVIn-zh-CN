@@ -76,6 +76,7 @@ pub struct Hooks {
     pub bvh: Option<Bvh>,
     pub vignette: Option<Vignette>,
     pub heat_haze: Option<Function>,
+    pub frame_heartbeat: Option<Function>,
     pub tree_lod: Option<TreeLod>,
     pub index_lookup: Option<Function>,
     pub sphere_select: Option<Function>,
@@ -251,6 +252,9 @@ impl Hooks {
         }
         if let Some(g) = &self.release_dependencies {
             g.push("release_dependencies", "release", &mut out);
+        }
+        if let Some(g) = &self.frame_heartbeat {
+            g.push("watchdog", "frame_heartbeat", &mut out);
         }
         if let Some(g) = &self.heat_haze {
             g.push("heat_haze", "active", &mut out);

@@ -4565,9 +4565,6 @@ fn clear_attachment(
         l.compute_clobbered();
         l.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
     }
-    if depth && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && att.width == C2_TILE {
-        l.c2_clear(att, value, rects);
-    }
     true
 }
 
@@ -4634,15 +4631,20 @@ extern "win64" fn clear_dsv(
     let value = VkClearValue {
         depth_stencil: VkClearDepthStencilValue { depth, stencil: u32::from(stencil) },
     };
+    let mut clear = |rects: &[VkRect2D]| {
+        if clear_attachment(l, att, true, aspect, value, rects)
+            && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && att.width == C2_TILE
+        {
+            l.c2_clear(att, value, rects);
+        }
+    };
     if rect_count == 0 || rects.is_null() {
-        let full = [VkRect2D {
+        clear(&[VkRect2D {
             offset: VkOffset2D { x: 0, y: 0 },
             extent: VkExtent2D { width: att.width, height: att.height },
-        }];
-        clear_attachment(l, att, true, aspect, value, &full);
+        }]);
     } else {
-        let rects = clear_rects(rect_count, rects, att.width, att.height);
-        clear_attachment(l, att, true, aspect, value, &rects);
+        clear(&clear_rects(rect_count, rects, att.width, att.height));
     }
 }
 
