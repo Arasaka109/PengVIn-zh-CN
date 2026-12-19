@@ -1038,9 +1038,16 @@ pub enum UrgentWork {
 
 pub fn benchmark_urgent_work(work: UrgentWork) {
     match work {
-        UrgentWork::Compile => crate::light::Counter::Compile,
-        UrgentWork::Link => crate::light::Counter::Link,
-    }.add(1);
+        UrgentWork::Compile => {
+            pengvin_core::diagnostics::perf::title::compiled();
+            crate::light::Counter::Compile
+        }
+        UrgentWork::Link => {
+            pengvin_core::diagnostics::perf::title::linked();
+            crate::light::Counter::Link
+        }
+    }
+    .add(1);
     let epoch = PRESENT_GENERATION.load(Ordering::Acquire);
     if epoch != 0
         && let Some(sampler) = present_sampler()

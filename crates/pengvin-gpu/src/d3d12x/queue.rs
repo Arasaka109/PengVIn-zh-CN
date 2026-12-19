@@ -800,6 +800,7 @@ fn drain(mut order: OrderGuard) {
                         });
                     }
                     Op::Present(planes, title_frame, timing, token, plan) => {
+                        pengvin_core::diagnostics::perf::title::step(pengvin_core::diagnostics::perf::Subsystem::Queue);
                         let timing = timing.map(|call| {
                             let hold_ns = crate::frame::monotonic_ns() - call.queued_at_ns;
                             crate::light::Counter::Queue.add(hold_ns);

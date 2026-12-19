@@ -1,14 +1,13 @@
 use anyhow::{Context, Result};
-use iroh::SecretKey;
 use std::{
     fs,
-    io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub use pengvin_core::paths::{data_home as data, home, state_home as state};
+pub use pengvin_link::key;
 pub fn root() -> PathBuf {
     data().join("experiments-v1")
 }
@@ -27,35 +26,6 @@ pub fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-pub fn key(path: &Path) -> Result<SecretKey> {
-    folder(path.parent().context("missing key directory")?)?;
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text.trim().parse()?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = SecretKey::generate();
-            let mut file = tempfile::Builder::new()
-                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-                .tempfile_in(path.parent().unwrap())?;
-            write!(
-                &mut file,
-                "{}",
-                key.to_bytes()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            )?;
-            file.as_file().sync_all()?;
-            match file.persist_noclobber(path) {
-                Ok(_) => Ok(key),
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Ok(fs::read_to_string(path)?.trim().parse()?)
-                }
-                Err(e) => Err(e.into()),
-            }
-        }
-        Err(e) => Err(e.into()),
-    }
 }
 
 pub fn lock(path: &Path) -> Result<Option<fs::File>> {

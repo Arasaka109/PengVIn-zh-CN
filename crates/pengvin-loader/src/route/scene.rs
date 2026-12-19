@@ -7,7 +7,7 @@
 //! step, so a step after a shot never runs before the picture exists.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -223,6 +223,31 @@ pub static SHOTS: Shots = Shots::new();
 /// The title's own screenshots (its photo mode), asked by its capture call and taken by the presenter. Apart
 /// from `SHOTS`, so a scene and the title never collect each other's picture.
 pub static PHOTOS: Shots = Shots::new();
+
+pub static MARKS: Marks = Marks { shots: Shots::new(), waits: AtomicU32::new(0), clear: OnceLock::new() };
+
+pub struct Marks {
+    shots: Shots,
+    waits: AtomicU32,
+    clear: OnceLock<fn() -> bool>,
+}
+
+impl Marks {
+    pub fn when(&self, clear: fn() -> bool) {
+        let _ = self.clear.set(clear);
+    }
+
+    pub fn ask_and_wait(&self, path: PathBuf, most: Duration) -> Result<PathBuf, String> {
+        self.waits.fetch_add(1, Ordering::AcqRel);
+        let taken = self.shots.ask_and_wait(path, most);
+        self.waits.fetch_sub(1, Ordering::AcqRel);
+        taken
+    }
+
+    pub fn due(&'static self) -> Option<&'static Shots> {
+        (self.waits.load(Ordering::Relaxed) != 0 && self.clear.get().is_none_or(|clear| clear())).then_some(&self.shots)
+    }
+}
 
 enum Doing {
     /// The player ped is up; the world gets `AFTER_TICKS` more, as for a tour.

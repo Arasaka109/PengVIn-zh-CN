@@ -55,9 +55,24 @@ impl Layout {
     }
 }
 
+static LAYOUT: OnceLock<Layout> = OnceLock::new();
+static OUTPUT: OnceLock<Output> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    pub channels: u16,
+}
+
+pub fn decided() -> Option<Layout> {
+    LAYOUT.get().copied()
+}
+
+pub fn output() -> Option<&'static Output> {
+    OUTPUT.get()
+}
+
 /// The layout the title mixes for, decided once.
 pub fn layout() -> Layout {
-    static LAYOUT: OnceLock<Layout> = OnceLock::new();
     *LAYOUT.get_or_init(|| {
         // Without settings (unit tests) the server is not asked: stereo.
         let asked = crate::settings::try_settings().map_or(Speakers::Stereo, |s| s.speakers);
@@ -68,7 +83,9 @@ pub fn layout() -> Layout {
             Speakers::Auto => match ask_default_output() {
                 Ok((map, name)) => {
                     let layout = layout_for(mask_of_pulse_map(&map));
-                    (layout, format!("the default output {name} ({} channels)", map.len()))
+                    let why = format!("the default output {name} ({} channels)", map.len());
+                    let _ = OUTPUT.set(Output { channels: map.len() as u16 });
+                    (layout, why)
                 }
                 Err(why) => (Layout::of(STEREO), format!("the default output was not known ({why})")),
             },

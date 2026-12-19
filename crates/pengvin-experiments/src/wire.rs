@@ -364,7 +364,7 @@ pub struct Client {
 impl Client {
     pub async fn browse(host: EndpointId) -> Result<Self> {
         Ok(Self {
-            endpoint: Endpoint::builder(presets::N0).bind().await?,
+            endpoint: pengvin_link::anonymous().await?,
             host,
         })
     }

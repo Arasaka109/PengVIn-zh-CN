@@ -103,22 +103,38 @@ struct Recent {
 
 pub(crate) fn at_crash() -> Option<String> {
     let lists = LISTS.try_lock().ok()?.iter().filter_map(Weak::upgrade).collect();
-    summary(lists)
+    summary(&newest(lists))
 }
 
-pub(crate) fn tell(why: &str) {
+pub(crate) fn tell(why: &str) -> Vec<pengvin_core::diagnostics::gpu::Bind> {
     let lists = LISTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    if let Some(text) = summary(lists) {
+    let binds = newest(lists);
+    if let Some(text) = summary(&binds) {
         tracing::error!(why, "device fault: {text}");
     }
+    binds
+        .iter()
+        .take(TOLD.min(pengvin_core::diagnostics::gpu::BINDS))
+        .map(|b| pengvin_core::diagnostics::gpu::Bind {
+            graphics: b.graphics,
+            list: b.list.min(usize::from(u16::MAX)) as u16,
+            recording: b.closed == RECORDING,
+            draws: b.draws as u32,
+            programs: b.ids,
+        })
+        .collect()
 }
 
-fn summary(lists: Vec<Arc<Binds>>) -> Option<String> {
+fn newest(lists: Vec<Arc<Binds>>) -> Vec<Recent> {
     let mut binds = Vec::new();
     for (list, held) in lists.into_iter().enumerate() {
         held.recent(list, &mut binds);
     }
     binds.sort_unstable_by(|a, b| b.closed.cmp(&a.closed).then(a.list.cmp(&b.list)).then(a.back.cmp(&b.back)));
+    binds
+}
+
+fn summary(binds: &[Recent]) -> Option<String> {
     if binds.is_empty() {
         return None;
     }

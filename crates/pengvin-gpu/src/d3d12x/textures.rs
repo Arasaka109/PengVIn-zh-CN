@@ -2479,7 +2479,20 @@ pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
     }
 }
 
-pub(crate) fn owners_of(at: u64, len: u64) -> Option<Vec<String>> {
+pub(crate) struct Overlapping {
+    pub owner: pengvin_core::diagnostics::gpu::Owner,
+    pub state: pengvin_core::diagnostics::gpu::State,
+    text: String,
+}
+
+impl std::fmt::Display for Overlapping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+pub(crate) fn owners_of(at: u64, len: u64) -> Option<Vec<Overlapping>> {
+    use pengvin_core::diagnostics::gpu::{Owner, State};
     let end = at.saturating_add(len.max(1));
     let store = match textures().try_read() {
         Ok(store) => store,
@@ -2489,31 +2502,41 @@ pub(crate) fn owners_of(at: u64, len: u64) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for e in store.entries.values() {
         let images = [
-            ("image", e.vk_image.as_ref()),
-            ("depth twin", e.twin.as_ref().map(|(_, i)| i)),
-            ("stencil twin", e.stencil_twin.as_ref().map(|(_, i)| i)),
+            ("image", Owner::Texture, e.vk_image.as_ref()),
+            ("depth twin", Owner::TextureDepthTwin, e.twin.as_ref().map(|(_, i)| i)),
+            ("stencil twin", Owner::TextureStencilTwin, e.stencil_twin.as_ref().map(|(_, i)| i)),
         ];
-        for (which, image) in images {
+        for (which, owner, image) in images {
             let Some(image) = image else { continue };
             let Some((from, size)) = image.span() else { continue };
             if from >= end || from.saturating_add(size) <= at {
                 continue;
             }
             let offset = at.saturating_sub(from);
-            let held = match image.try_held() {
-                Some(held) => format!(
-                    "it holds {held:#x} bytes{}",
-                    if image.paged() && offset >= held { ", so that part is not held now (let go)" } else { "" }
+            let (state, held) = match image.try_held() {
+                Some(held) => {
+                    let let_go = image.paged() && offset >= held;
+                    (
+                        if let_go { State::LiveLetGo } else { State::Live },
+                        format!("it holds {held:#x} bytes{}", if let_go { ", so that part is not held now (let go)" } else { "" }),
+                    )
+                }
+                None => (
+                    State::LiveUnknown,
+                    "the bytes it holds are unavailable (another thread holds its pages' lock, not waited for)".to_owned(),
                 ),
-                None => "the bytes it holds are unavailable (another thread holds its pages' lock, not waited for)".to_owned(),
             };
-            out.push(format!(
-                "the {which} of the texture at {:#x}, {}, spans {from:#x}+{size:#x}: the overlap begins at offset {offset:#x}, {held}; {} owners, retiled {} times",
-                e.va,
-                shape_text(&e.desc),
-                e.owners,
-                e.retiles
-            ));
+            out.push(Overlapping {
+                owner,
+                state,
+                text: format!(
+                    "the {which} of the texture at {:#x}, {}, spans {from:#x}+{size:#x}: the overlap begins at offset {offset:#x}, {held}; {} owners, retiled {} times",
+                    e.va,
+                    shape_text(&e.desc),
+                    e.owners,
+                    e.retiles
+                ),
+            });
             if out.len() >= 4 {
                 return Some(out);
             }

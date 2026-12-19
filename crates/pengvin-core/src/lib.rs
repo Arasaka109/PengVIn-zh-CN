@@ -2,6 +2,7 @@ pub mod achievements;
 pub mod bench_stats;
 pub mod gpu;
 pub mod config;
+pub mod diagnostics;
 pub mod exit_sign;
 pub mod hud;
 pub mod logging;

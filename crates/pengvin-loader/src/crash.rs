@@ -39,6 +39,8 @@ pub fn log_crashes_to(file: PathBuf) -> Result<(), String> {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             prev(info);
+            let place = info.location().map(|at| format!("{}:{}", at.file(), at.line())).unwrap_or_default();
+            pengvin_linux::crash::external::panicked(&place);
             append_to_log(&format!(
                 "PengVIn: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),

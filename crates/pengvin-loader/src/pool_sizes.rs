@@ -91,15 +91,19 @@ pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
     (side(width), side(height))
 }
 
-pub(crate) fn sized(pixels: u64) -> Option<(u64, u64)> {
+pub(crate) fn output_pool_2_mb(pixels: u64) -> Option<u64> {
     if pixels <= OWN_PIXELS {
         return None;
     }
     let delta = u128::from(pixels - OWN_PIXELS);
-    let pool_2 = (u128::from(SERIES_X_POOL_2_MB)
+    let mb = u128::from(SERIES_X_POOL_2_MB)
         + u128::from(POOL_2_HELD_MB - SERIES_X_POOL_2_MB) * delta
-            / u128::from(MEASURED_PIXELS - OWN_PIXELS))
-        .clamp(u128::from(POOL_2_HELD_MB), u128::from(POOL_2_LARGEST_MB)) as u64;
+            / u128::from(MEASURED_PIXELS - OWN_PIXELS);
+    Some((mb as u64).max(POOL_2_HELD_MB))
+}
+
+pub(crate) fn sized(pixels: u64) -> Option<(u64, u64)> {
+    let pool_2 = output_pool_2_mb(pixels)?.min(POOL_2_LARGEST_MB);
     let need = 183 + 135 * u128::from(pixels) / 1_000_000;
     let transient = (need * 115)
         .div_ceil(100)

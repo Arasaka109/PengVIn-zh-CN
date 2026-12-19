@@ -535,9 +535,22 @@ fn free_at(free: &BTreeMap<u64, u64>, offset: u64) -> bool {
 }
 
 pub enum Whose {
-    Live(String),
-    Freed(String),
-    Skipped(String),
+    Live(FaultBlock),
+    Freed(FaultBlock),
+    Skipped(FaultBlock),
+}
+
+pub struct FaultBlock {
+    pub owner: pengvin_core::diagnostics::gpu::Owner,
+    pub in_use: bool,
+    pub frames_since: Option<u64>,
+    pub text: String,
+}
+
+impl std::fmt::Display for FaultBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 fn without_waiting<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
@@ -552,21 +565,27 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
     let Some(heap) = HEAP.get() else {
         return Vec::new();
     };
+    use pengvin_core::diagnostics::gpu::Owner;
     let end = at.saturating_add(len.max(1));
     let mut out = Vec::new();
     for (k, kind) in heap.kinds.iter().enumerate() {
         let k = k as u32;
-        let name = if k == heap.space {
-            "address space for images held by pages".to_string()
+        let (owner, name) = if k == heap.space {
+            (Owner::ImageAddressSpace, "address space for images held by pages".to_string())
         } else if k == heap.pages {
-            "pages of images held by pages".to_string()
+            (Owner::ImagePages, "pages of images held by pages".to_string())
         } else if Some(k) == heap.title {
-            "title memory".to_string()
+            (Owner::TitleMemory, "title memory".to_string())
         } else {
-            format!("memory type {k}")
+            (Owner::Heap, format!("memory type {k}"))
         };
         let Some(kind) = without_waiting(kind) else {
-            out.push(Whose::Skipped(format!("{name}: another thread holds its lock, not looked at")));
+            out.push(Whose::Skipped(FaultBlock {
+                owner,
+                in_use: false,
+                frames_since: None,
+                text: format!("{name}: another thread holds its lock, not looked at"),
+            }));
             continue;
         };
         for (&id, b) in &kind.blocks {
@@ -575,22 +594,39 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
                 continue;
             }
             let offset = at.saturating_sub(from);
-            out.push(Whose::Live(format!(
-                "block {id} of {name} at {from:#x}+{:#x}: the overlap begins at offset {offset:#x}, {}; the block has {:#x} bytes in use{}",
-                b.size,
-                if b.whole || !free_at(&b.free, offset) { "in use" } else { "free (no allocation there)" },
-                b.used,
-                if b.whole { ", one allocation" } else { "" }
-            )));
+            let in_use = b.whole || !free_at(&b.free, offset);
+            out.push(Whose::Live(FaultBlock {
+                owner,
+                in_use,
+                frames_since: None,
+                text: format!(
+                    "block {id} of {name} at {from:#x}+{:#x}: the overlap begins at offset {offset:#x}, {}; the block has {:#x} bytes in use{}",
+                    b.size,
+                    if in_use { "in use" } else { "free (no allocation there)" },
+                    b.used,
+                    if b.whole { ", one allocation" } else { "" }
+                ),
+            }));
         }
     }
     match without_waiting(&FREED) {
         Some(ring) => {
+            let now = crate::frame::current();
             for &(from, size, frame) in ring.iter().rev().filter(|&&(from, size, _)| from < end && from.saturating_add(size) > at).take(4) {
-                out.push(Whose::Freed(format!("a block at {from:#x}+{size:#x}, given back in frame {frame} (now {})", crate::frame::current())));
+                out.push(Whose::Freed(FaultBlock {
+                    owner: Owner::Heap,
+                    in_use: false,
+                    frames_since: Some(now.saturating_sub(frame)),
+                    text: format!("a block at {from:#x}+{size:#x}, given back in frame {frame} (now {now})"),
+                }));
             }
         }
-        None => out.push(Whose::Skipped("blocks given back recently: another thread holds their lock, not looked at".to_string())),
+        None => out.push(Whose::Skipped(FaultBlock {
+            owner: Owner::Heap,
+            in_use: false,
+            frames_since: None,
+            text: "blocks given back recently: another thread holds their lock, not looked at".to_string(),
+        })),
     }
     out
 }

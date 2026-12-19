@@ -353,6 +353,9 @@ pengvin_core::section! {
         #[title = "HUD and minimap size"]
         #[help = "Resizes the HUD and minimap."]
         pub hud_scale: HudScale = HudScale::default(),
+        #[title = "HUD placement"]
+        #[help = "Centered keeps the HUD in a 16:9 area on ultrawide screens."]
+        pub hud_placement: HudPlacement = HudPlacement::Edges,
         #[title = "Minimap zoom"]
         #[help = "Lower values show more of the map. The default is 5."]
         pub minimap_zoom: MinimapZoom = MinimapZoom::default(),
@@ -595,6 +598,9 @@ pengvin_core::section! {
         pub style: Style = Style::Rdr2,
         #[title = "Key bindings"]
         pub key_binds: KeyBinds = KeyBinds::BuiltIn,
+        #[title = "Mark moment key"]
+        #[help = "A key like Shift+F4 marks a moment for a problem report while you play; off for no key."]
+        pub mark_key: pengvin_core::hud::MarkKey = pengvin_core::hud::MarkKey::default(),
         #[title = "Mouse tuning file"]
         #[help = "Custom curve and dead zone. Unset uses the built-in one."]
         pub mouse_tune: Option<Place> = None,
@@ -882,6 +888,18 @@ impl TextureDetail {
     pub fn drop(self) -> u8 {
         self as u8
     }
+}
+
+pengvin_core::choices!(HudPlacement {
+    HudPlacement::Edges => "Screen edges",
+    HudPlacement::Centered => "Centered",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudPlacement {
+    Edges,
+    Centered,
 }
 
 pengvin_core::choices!(SmallObjects {
@@ -2136,6 +2154,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     });
     let (loader, fly) = loader_settings(&s);
     pengvin_loader::settings::install(loader);
+    pengvin_loader::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
     pengvin_gpu::settings::install(gpu_settings(&s, decided));
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
@@ -2179,6 +2198,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
     pengvin_core::hud::start(s.display.perf_hud);
     pengvin_core::hud::on_press(crate::pengvin_menu::config::perf_hud_pressed);
+    pengvin_core::hud::set_mark_key(s.input.mark_key);
     pengvin_gpu::hud::configure(
         s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),

@@ -1478,7 +1478,10 @@ impl SwapchainPresenter {
         let cmd = self.cmd_buffers[slot];
 
         let wait = crate::light::start();
-        self.ctx.wait_fence(fence)?;
+        {
+            let _waiting = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Fence);
+            self.ctx.wait_fence(fence)?;
+        }
         crate::light::Counter::Fence.since(wait);
         // Fence `slot` signaled above, so images retired on this slot's previous cycle are no longer sampled.
         self.layered_retired[slot].clear();
@@ -1509,6 +1512,7 @@ impl SwapchainPresenter {
         };
         let mut image_index = 0u32;
         let acquire = crate::light::start();
+        let acquiring = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Acquire);
         let acq_res = {
             let _presenting = super::shown::presenting();
             unsafe {
@@ -1548,6 +1552,7 @@ impl SwapchainPresenter {
         } else if acq_res != VK_SUCCESS && acq_res != VK_SUBOPTIMAL_KHR {
             return Err(VkError::Vulkan("vkAcquireNextImageKHR", acq_res));
         }
+        drop(acquiring);
         crate::light::Counter::Acquire.since(acquire);
         let plan = crate::pacing::accept();
         let mut generated_images: Vec<u32> = Vec::new();
@@ -1918,6 +1923,7 @@ impl SwapchainPresenter {
         let guard = (recorded.is_none() && !paced_plain).then(super::shown::presenting);
         // No first pixel of this present goes out before its call begins: the lower bound of when it went out.
         let handed = std::time::Instant::now();
+        let handing = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Present);
         let direct = recorded.is_none() && self.framegen.is_none() && !paced_plain;
         let timing = (self.present_timing.ok(), dlssg_timed);
         let pres_res = if let (Some((_, values, made)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
@@ -1943,7 +1949,9 @@ impl SwapchainPresenter {
             let q = self.ctx.graphics_queue().lock();
             unsafe { present_fn(*q, &present_info) }
         };
+        drop(handing);
         if present_accepted(pres_res) {
+            crate::light::history();
             if crate::settings::settings().frame_generation_guard {
                 if self.framegen.is_some() || self.dlssg.is_some() {
                     self.base_rate.presented(std::time::Instant::now());

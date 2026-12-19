@@ -176,6 +176,8 @@ pub struct Args {
 #[derive(Serialize, Deserialize)]
 pub struct TitleHandoff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<crate::diagnostics::Handoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruments: Option<pengvin_core::measurement::Instruments>,
     #[serde(default)]
     pub allocations: bool,
@@ -221,6 +223,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
         command: "title",
         env: plan.title_env(),
         handoff: TitleHandoff {
+            diagnostics: None,
             instruments: crate::benchmark::cli::instruments(false),
             allocations: false,
             study_gpu: false,
@@ -424,6 +427,7 @@ fn gpu_flags(card: (u32, u32)) -> Result<Vec<Flag>, Failure> {
 }
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
+    let play = !wanted.evidence && wanted.bench.is_none() && wanted.scene.is_none();
     let opened = if wanted.evidence {
         Session::measurement(asked)
     } else {
@@ -431,9 +435,19 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
     };
     let session = match opened {
         Ok(session) => session,
-        Err(failures) => return refused(reporter, &failures),
+        Err(failures) => {
+            if play && let Some(first) = failures.first() {
+                crate::diagnostics::Recorder::refused(first);
+            }
+            return refused(reporter, &failures);
+        }
     };
-    played(&session, wanted, reporter).unwrap_or_else(|failure| refused(reporter, &[failure]))
+    let code = played(&session, wanted, reporter).unwrap_or_else(|failure| refused(reporter, &[failure]));
+    drop(session);
+    if play && command == "pengvin run" {
+        crate::diagnostics::deliver_after_exit();
+    }
+    code
 }
 
 fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result<ExitCode, Failure> {
@@ -460,10 +474,19 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
             reporter.note(&note);
         }
     }
+    let mut diagnostics = if !wanted.evidence && wanted.bench.is_none() && wanted.scene.is_none() {
+        crate::diagnostics::Recorder::start(session)
+    } else {
+        None
+    };
     let _awake = record::keep_gpus_awake(&plan.gpus);
     let steps = plan.steps();
     let unit = format!("pengvin-shaders-{}", std::process::id());
+    let preparing = diagnostics.as_ref().map(|_| std::time::Instant::now());
     let passed = precompile::pass(&steps, plan.settings.run.precompile, Some(&unit), reporter, Some(&log), true);
+    if let (Some(recorder), Some(start)) = (&mut diagnostics, preparing) {
+        recorder.shaders_done(start);
+    }
     if passed? == Passed::Interrupted {
         return Ok(ExitCode::from(130));
     }
@@ -501,6 +524,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         }
         None => None,
     };
+    if let Some(recorder) = &mut diagnostics {
+        recorder.arm(&mut spec, plan);
+    }
     let title_pid = std::sync::atomic::AtomicU32::new(0);
     // Benchmarks and scenes are not play.
     let counts = wanted.bench.is_none() && wanted.scene.is_none();
@@ -519,6 +545,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
                 state: Stage::Started,
                 code: None,
             });
+            if let Some(recorder) = &diagnostics {
+                recorder.spawned(pid);
+            }
             recording.watch(pid);
             if counts {
                 *counting.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -526,6 +555,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
             }
         },
         &|message, lost| {
+            if let Some(recorder) = &diagnostics {
+                recorder.heard(message, &plan.gpus);
+            }
             if let Message::RouteMarker { at_us } = message && wanted.evidence {
                 emit(pengvin_core::measurement::Event::RouteMarker { at_us: *at_us });
             } else if let Message::View(view) = message && wanted.evidence {
@@ -590,6 +622,17 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         .collect();
     let rebar_off = plan.bus.as_ref().and_then(bus::Bus::rebar) == Some(false);
     let cause = record::cause(outcome, &kernel_report, &lost_why, rebar_off);
+    if let Some(recorder) = diagnostics {
+        recorder.finish(exit, outcome, &crate::diagnostics::gpu::Evidence {
+            said: &ran.said,
+            kernel_log: kernel.as_deref(),
+            kernel: &kernel_report,
+            dump: dump.as_deref(),
+            title_pid,
+            gpus: &plan.gpus,
+            bus: plan.bus.as_ref(),
+        });
+    }
     let xids = kernel_report.xids;
     let benched = wanted.bench.map(|bench| Benched::new(bench, &ran.said));
     let scened = wanted.scene.as_ref().zip(shots.as_deref()).map(|(scene, shots)| Scened::new(scene, &ran.said, shots));

@@ -1,6 +1,6 @@
 pub mod controller;
 pub mod navigation;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -27,6 +27,11 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
 pub fn pick_file(title: &str) -> Option<PathBuf> {
     let _suspended = controller::NativeDialog::suspend();
     rfd::FileDialog::new().set_title(title).pick_file()
+}
+
+pub fn pick_files(title: &str, kinds: &str, extensions: &[&str]) -> Vec<PathBuf> {
+    let _suspended = controller::NativeDialog::suspend();
+    rfd::FileDialog::new().set_title(title).add_filter(kinds, extensions).pick_files().unwrap_or_default()
 }
 
 pub fn pick_save_file(title: &str, name: &str) -> Option<PathBuf> {
@@ -58,8 +63,8 @@ impl slint::platform::Platform for Platform {
 pub struct Offscreen {
     surface: Rc<MinimalSoftwareWindow>,
     clipboard: Rc<RefCell<String>>,
-    width: u32,
-    height: u32,
+    width: Cell<u32>,
+    height: Cell<u32>,
 }
 
 impl Offscreen {
@@ -69,7 +74,17 @@ impl Offscreen {
         slint::platform::set_platform(Box::new(Platform { surface: surface.clone(), clipboard: clipboard.clone() }))
             .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
         surface.set_size(slint::PhysicalSize::new(width, height));
-        Ok(Self { surface, clipboard, width, height })
+        Ok(Self { surface, clipboard, width: Cell::new(width), height: Cell::new(height) })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width.get(), self.height.get())
+    }
+
+    pub fn resize(&self, width: u32, height: u32) {
+        self.surface.set_size(slint::PhysicalSize::new(width, height));
+        self.width.set(width);
+        self.height.set(height);
     }
 
     /// What the window last put on the clipboard: an offscreen window keeps its own.
@@ -80,10 +95,10 @@ impl Offscreen {
     /// The window as it shows now, row by row, after running due timers and animations.
     pub fn frame(&self) -> Vec<slint::Rgb8Pixel> {
         slint::platform::update_timers_and_animations();
-        let mut pixels = vec![slint::Rgb8Pixel::default(); (self.width * self.height) as usize];
+        let mut pixels = vec![slint::Rgb8Pixel::default(); (self.width.get() * self.height.get()) as usize];
         self.surface.request_redraw();
         self.surface.draw_if_needed(|renderer| {
-            renderer.render(&mut pixels, self.width as usize);
+            renderer.render(&mut pixels, self.width.get() as usize);
         });
         pixels
     }
@@ -95,7 +110,7 @@ impl Offscreen {
             std::fs::create_dir_all(parent)?;
         }
         let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let mut encoder = png::Encoder::new(file, self.width, self.height);
+        let mut encoder = png::Encoder::new(file, self.width.get(), self.height.get());
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder

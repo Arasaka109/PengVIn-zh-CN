@@ -1,0 +1,884 @@
+mod minidump;
+mod modules;
+mod process;
+mod walk;
+
+use std::fmt::Write;
+use std::os::fd::RawFd;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use pengvin_core::diagnostics::crash::{
+    self as safe, Capture, Crash, Evidence, Exception, FRAMES, Frame, Kind, Memory, Module,
+    OTHER_FRAMES, Operation, Origin, Source, Stage, THREADS, Target, Thread,
+};
+use pengvin_linux::clock;
+use pengvin_linux::crash::external::{self, EVENTS, Host, Panicked, Reported, Watchdog};
+use pengvin_linux::thread::collect::{Syscall, syscall_name};
+
+use modules::{Code, File, Modules};
+use process::{Region, Seen, Snapshot};
+
+const PATIENCE: Duration = Duration::from_secs(3);
+const RELATED_WITHIN: Duration = Duration::from_secs(5);
+const STALLED_WITHIN: Duration = Duration::from_secs(60);
+const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+const MAIN_THREAD: &str = "title main";
+
+pub struct Options {
+    pub exe: PathBuf,
+    pub game: PathBuf,
+    pub mods: Option<PathBuf>,
+    pub dumps: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ended {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub requested: bool,
+    pub gpu: bool,
+    pub oom: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub kind: Kind,
+    pub crash: Option<Crash>,
+    pub minidump: Option<PathBuf>,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy)]
+enum Lead<'a> {
+    Hang(bool),
+    Event(usize, &'a Reported),
+    Panic(&'a Panicked),
+}
+
+struct Captured {
+    event: Option<Reported>,
+    panic: Option<Panicked>,
+    gpu: bool,
+    stage: external::Stage,
+    snapshot: Snapshot,
+    modules: Modules,
+    minidump: Option<PathBuf>,
+    at: Instant,
+    when: Duration,
+}
+
+#[derive(Default)]
+struct State {
+    pid: i32,
+    born: Option<u64>,
+    seen: u32,
+    handled: [bool; EVENTS],
+    maps: Option<String>,
+    settled: bool,
+    scoped: bool,
+    limits: Option<std::fs::File>,
+    oom_kills: u32,
+    sampled: Option<Instant>,
+    alive: Option<Duration>,
+    primary: Option<Captured>,
+    hang: Option<Captured>,
+    related: Vec<String>,
+}
+
+pub struct Collector {
+    host: Host,
+    options: Options,
+    state: Mutex<State>,
+}
+
+struct Placed {
+    pc: u64,
+    lookup: u64,
+    frame: Frame,
+}
+
+struct Walked {
+    frames: Vec<Placed>,
+    end: &'static str,
+}
+
+fn forget(captured: Captured) {
+    if let Some(path) = captured.minidump {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn named(event: &Reported) -> String {
+    match event.source {
+        external::Source::Signal => safe::signal_name(event.signal).to_owned(),
+        external::Source::Exception => safe::status_name(event.code).to_owned(),
+        external::Source::Panic => "panic".to_owned(),
+    }
+}
+
+fn remembered(panic: &Panicked) -> String {
+    match safe::source_line(&panic.place) {
+        place if place.is_empty() => "panic".to_owned(),
+        place => format!("panic at {place}"),
+    }
+}
+
+fn aborted(host: &Host, event: &Reported) -> Option<Panicked> {
+    let abort = event.source == external::Source::Signal && event.signal == libc::SIGABRT;
+    let led = |panic: &Panicked| {
+        panic.tid == event.tid && panic.at <= event.at && event.at - panic.at <= RELATED_WITHIN
+    };
+    host.panics().into_iter().filter(|_| abort).find(led)
+}
+
+fn staged(stage: external::Stage) -> Stage {
+    match stage {
+        external::Stage::Starting => Stage::Startup,
+        external::Stage::Running => Stage::Running,
+        external::Stage::Exiting => Stage::Shutdown,
+    }
+}
+
+fn source_of(captured: &Captured) -> Source {
+    match (&captured.event, &captured.panic) {
+        (_, Some(_)) => Source::Panic,
+        (Some(event), None) => sourced(event),
+        (None, None) => Source::Supervisor,
+    }
+}
+
+fn sourced(event: &Reported) -> Source {
+    match event.source {
+        _ if event.watchdog != Watchdog::None => Source::TitleWatchdog,
+        external::Source::Signal => Source::Signal,
+        external::Source::Exception => Source::TitleException,
+        external::Source::Panic => Source::Panic,
+    }
+}
+
+fn field(text: &str, key: &str) -> u32 {
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'));
+    value
+        .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+        .map_or(0, |kib| (kib >> 10).min(u64::from(u32::MAX)) as u32)
+}
+
+fn memory(snapshot: &Snapshot, oom_kills: u32) -> Memory {
+    let some = snapshot
+        .pressure
+        .lines()
+        .find_map(|line| line.strip_prefix("some avg10="));
+    let pressure = some
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    Memory {
+        resident_mib: field(&snapshot.status, "VmRSS"),
+        anonymous_mib: field(&snapshot.status, "RssAnon"),
+        shared_mib: field(&snapshot.status, "RssShmem"),
+        swap_mib: field(&snapshot.status, "VmSwap"),
+        pressure_centi: (pressure * 100.0).round() as u32,
+        oom_kills,
+    }
+}
+
+fn target(regions: &[Region], modules: &Modules, event: &Reported) -> (Target, String) {
+    let at = event.address;
+    if event.operation == external::Operation::None {
+        return (Target::None, String::new());
+    }
+    if at < 0x1_0000 {
+        return (Target::Null, String::new());
+    }
+    if at >= 0x8000_0000_0000 {
+        return (Target::Kernel, String::new());
+    }
+    let Some(region) = process::within(regions, at) else {
+        return (Target::Unmapped, String::new());
+    };
+    match region.path.as_str() {
+        "[stack]" => (Target::Stack, String::new()),
+        "[heap]" => (Target::Heap, String::new()),
+        path if region.shared || path.starts_with("/memfd:") => (Target::Shared, String::new()),
+        "" => (Target::Anonymous, String::new()),
+        path => {
+            let owner = modules
+                .at(at)
+                .or_else(|| modules.all().iter().find(|module| module.path == path));
+            (
+                Target::Module,
+                owner.map(|module| module.name.clone()).unwrap_or_default(),
+            )
+        }
+    }
+}
+
+fn exception(
+    regions: &[Region],
+    modules: &Modules,
+    event: &Reported,
+    panic: Option<&Panicked>,
+) -> Exception {
+    let (target, target_module) = target(regions, modules, event);
+    let operation = match event.operation {
+        external::Operation::None => Operation::None,
+        external::Operation::Read => Operation::Read,
+        external::Operation::Write => Operation::Write,
+        external::Operation::Execute => Operation::Execute,
+    };
+    let (code, detail) = match event.source {
+        external::Source::Signal => (event.signal as u32, event.si_code),
+        external::Source::Exception => (event.code, 0),
+        external::Source::Panic => (0, 0),
+    };
+    Exception {
+        name: panic.map_or_else(|| named(event), |_| "panic".to_owned()),
+        code,
+        detail,
+        operation,
+        target,
+        target_module,
+        place: panic
+            .map(|panic| safe::source_line(&panic.place))
+            .unwrap_or_default(),
+    }
+}
+
+fn waiting(thread: &Seen) -> String {
+    match thread.blocked {
+        _ if thread.crashed => "crashed".to_owned(),
+        Some(Syscall::Running) => "running".to_owned(),
+        Some(Syscall::Blocked { nr: Some(nr), .. }) => {
+            syscall_name(nr).unwrap_or("syscall").to_owned()
+        }
+        Some(Syscall::Blocked { nr: None, .. }) => "blocked".to_owned(),
+        None => String::new(),
+    }
+}
+
+fn placed(modules: &Modules, pc: u64, first: bool) -> Placed {
+    let lookup = if first { pc } else { pc.wrapping_sub(1) };
+    let Some(module) = modules.at(lookup) else {
+        return Placed {
+            pc,
+            lookup,
+            frame: Frame {
+                module: "unmapped".to_owned(),
+                ..Frame::default()
+            },
+        };
+    };
+    let offset = module.offset(pc);
+    let (function, start) = match &module.code {
+        _ if module.origin == Origin::Mod => (String::new(), offset),
+        Code::Elf { file, .. } => file
+            .symbols()
+            .and_then(|symbols| symbols.find(module.offset(lookup)))
+            .map(|(start, name)| (safe::function(&name), start))
+            .unwrap_or((String::new(), offset)),
+        Code::Title(frames) => (
+            String::new(),
+            frames
+                .function(lookup)
+                .map_or(offset, |(begin, _)| u64::from(begin)),
+        ),
+        Code::Other => (String::new(), offset),
+    };
+    let function_offset = offset.saturating_sub(start).min(u64::from(u32::MAX)) as u32;
+    Placed {
+        pc,
+        lookup,
+        frame: Frame {
+            module: module.name.clone(),
+            origin: module.origin,
+            offset,
+            function,
+            function_offset,
+            line: String::new(),
+        },
+    }
+}
+
+fn walked(modules: &Modules, thread: &Seen) -> Walked {
+    let Some(registers) = thread.registers else {
+        return Walked {
+            frames: Vec::new(),
+            end: "no registers",
+        };
+    };
+    let base = registers.rsp();
+    let stack = |at: u64| {
+        let from = usize::try_from(at.checked_sub(base)?).ok()?;
+        let word = thread.stack.get(from..from.checked_add(8)?)?;
+        Some(u64::from_le_bytes(word.try_into().ok()?))
+    };
+    let found = walk::walk(modules, registers, &stack);
+    let frames = found
+        .pcs
+        .iter()
+        .enumerate()
+        .map(|(index, &pc)| placed(modules, pc, index == 0))
+        .collect();
+    Walked {
+        frames,
+        end: found.end,
+    }
+}
+
+fn raised(modules: &Modules, snapshot: &Snapshot, panic: &Panicked) -> Option<(i32, Walked)> {
+    let thread = snapshot
+        .threads
+        .iter()
+        .find(|thread| thread.tid == panic.tid)?;
+    let then = Seen {
+        registers: panic.registers,
+        stack: panic.stack.clone(),
+        ..thread.clone()
+    };
+    let walked = walked(modules, &then);
+    (walked.frames.len() > 1).then_some((panic.tid, walked))
+}
+
+fn lines(modules: &Modules, threads: &mut [Walked]) {
+    let Some((module, file)) = modules.pengvin().and_then(|module| match &module.code {
+        Code::Elf { file, .. } => Some((module, file)),
+        Code::Title(_) | Code::Other => None,
+    }) else {
+        return;
+    };
+    let ours = |placed: &Placed| module.start <= placed.lookup && placed.lookup < module.end;
+    let wanted: Vec<u64> = threads
+        .iter()
+        .flat_map(|thread| &thread.frames)
+        .filter(|placed| ours(placed))
+        .map(|placed| module.offset(placed.lookup))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let found = pengvin_profile::lines::lines(file.data, &wanted);
+    for placed in threads
+        .iter_mut()
+        .flat_map(|thread| &mut thread.frames)
+        .filter(|placed| ours(placed))
+    {
+        if let Some(line) = found.get(&module.offset(placed.lookup)) {
+            placed.frame.line = safe::source_line(line);
+        }
+    }
+}
+
+fn order(snapshot: &Snapshot) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..snapshot.threads.len()).collect();
+    order.sort_by_key(|&index| {
+        let thread = &snapshot.threads[index];
+        (
+            !thread.crashed,
+            thread.name != MAIN_THREAD,
+            thread.registers.is_none(),
+            thread.tid,
+        )
+    });
+    order
+}
+
+fn told(captured: &Captured, crash: &Crash, threads: &[(usize, Walked)]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:?} {} during {:?}, pid {}",
+        crash.kind, crash.signature, crash.stage, captured.snapshot.pid
+    );
+    if let Some(event) = &captured.event {
+        let _ = writeln!(
+            out,
+            "{} code {:#x} detail {} {:?} address {:#x} thread {}",
+            named(event),
+            event.code.max(event.signal as u32),
+            event.si_code,
+            event.operation,
+            event.address,
+            event.tid
+        );
+    }
+    if let Some(panic) = &captured.panic {
+        let _ = writeln!(out, "{} on thread {}", remembered(panic), panic.tid);
+    }
+    for (index, walked) in threads {
+        let thread = &captured.snapshot.threads[*index];
+        let _ = writeln!(
+            out,
+            "thread {} \"{}\" {}",
+            thread.tid,
+            thread.name,
+            waiting(thread)
+        );
+        if let Some(registers) = thread.registers.filter(|_| thread.crashed) {
+            let _ = writeln!(out, "  rip {:#x} gpr {:x?}", registers.rip, registers.gpr);
+        }
+        for (depth, placed) in walked.frames.iter().enumerate() {
+            let frame = &placed.frame;
+            let _ = writeln!(
+                out,
+                "  #{depth:<3}{:#018x} {}+{:#x} {} {}",
+                placed.pc, frame.module, frame.offset, frame.function, frame.line
+            );
+        }
+        if !walked.end.is_empty() {
+            let _ = writeln!(out, "  {}", walked.end);
+        }
+    }
+    out
+}
+
+impl Collector {
+    pub fn prepare(options: Options) -> std::io::Result<Self> {
+        Ok(Self {
+            host: Host::create(PATIENCE)?,
+            options,
+            state: Mutex::default(),
+        })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.host.fd()
+    }
+
+    pub fn observe_startup(&self) {
+        self.host.observe_startup();
+    }
+
+    pub fn first_frame_ms(&self) -> Option<u32> {
+        self.host.first_frame_ms()
+    }
+
+    pub fn attach(&self, pid: i32) {
+        let mut state = self.state();
+        state.pid = pid;
+        state.born = process::born(pid);
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pid(&self, state: &State) -> i32 {
+        self.host.title().unwrap_or(state.pid)
+    }
+
+    fn sample(&self, state: &mut State) {
+        let pid = self.pid(state);
+        if pid == 0 {
+            return;
+        }
+        let alive = process::alive(pid, state.born);
+        if alive {
+            state.alive = Some(clock::monotonic());
+        }
+        let due = state
+            .sampled
+            .is_none_or(|sampled| sampled.elapsed() >= SAMPLE_EVERY);
+        let started = self.host.stage() != external::Stage::Starting;
+        let installed = self.host.title().is_some();
+        if alive && installed && !state.settled && (started || due) {
+            state.maps = process::maps(pid).or(state.maps.take());
+            state.settled = started;
+        }
+        if state.settled && !state.scoped {
+            state.scoped = true;
+            let group = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+            let scope = group
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .filter(|path| path.contains("pengvin-title-"));
+            state.limits = scope.and_then(|path| {
+                std::fs::File::open(format!("/sys/fs/cgroup{path}/memory.events")).ok()
+            });
+        }
+        if !due {
+            return;
+        }
+        state.sampled = Some(Instant::now());
+        let mut text = [0u8; 512];
+        let read = state
+            .limits
+            .as_ref()
+            .and_then(|file| file.read_at(&mut text, 0).ok())
+            .unwrap_or(0);
+        let kills = String::from_utf8_lossy(&text[..read])
+            .lines()
+            .find_map(|line| line.strip_prefix("oom_kill ")?.trim().parse::<u32>().ok());
+        state.oom_kills = state.oom_kills.max(kills.unwrap_or(0));
+    }
+
+    fn capture(&self, state: &State, lead: Lead<'_>, running: bool) -> Captured {
+        let host = &self.host;
+        let pid = self.pid(state);
+        let live = running && process::alive(pid, state.born);
+        let (event, mut panic, when) = match lead {
+            Lead::Hang(_) => (None, None, clock::monotonic()),
+            Lead::Event(_, event) => (Some(event.clone()), None, event.at),
+            Lead::Panic(panic) => (Some(panic.reported()), Some(panic.clone()), panic.at),
+        };
+        let saved = || match lead {
+            Lead::Hang(_) => None,
+            Lead::Event(index, _) => host.stack(index),
+            Lead::Panic(panic) => panic
+                .registers
+                .map(|registers| (registers.rsp(), panic.stack.clone())),
+        };
+        let kept = state.maps.as_deref();
+        let mut snapshot = process::capture(host, pid, live, event.as_ref(), saved, kept);
+        if let Lead::Panic(panic) = lead {
+            let unnamed = |thread: &&mut Seen| thread.tid == panic.tid && thread.name.is_empty();
+            if let Some(thread) = snapshot.threads.iter_mut().find(unnamed) {
+                thread.name.clone_from(&panic.name);
+            }
+        }
+        let regions = process::regions(&snapshot.maps);
+        let modules = Modules::load(&regions, &snapshot.images, pid, &self.options);
+        if let Lead::Event(index, event) = lead {
+            host.serve(index);
+            panic = aborted(host, event);
+        }
+        let stage = event
+            .as_ref()
+            .map_or_else(|| host.stage(), |event| event.stage);
+        let minidump = self
+            .options
+            .dumps
+            .as_deref()
+            .filter(|_| super::dumps_allowed())
+            .and_then(|folder| {
+                minidump::write(folder, &snapshot, &regions, &modules, event.as_ref()).ok()
+            });
+        Captured {
+            event,
+            panic,
+            gpu: matches!(lead, Lead::Hang(true)),
+            stage,
+            snapshot,
+            modules,
+            minidump,
+            at: Instant::now(),
+            when,
+        }
+    }
+
+    fn unwound(&self, state: &State, ended: &Ended) -> Option<Captured> {
+        let explained = ended.requested || ended.gpu || ended.oom || state.oom_kills > 0;
+        let failed =
+            ended.code.is_some_and(|code| code != 0) || ended.signal == Some(libc::SIGABRT);
+        if explained || !failed {
+            return None;
+        }
+        let panics = self.host.panics();
+        let last = panics.last()?;
+        let gone = state.alive.unwrap_or_default();
+        let fatal = |panic: &&Panicked| {
+            panic.tid == last.tid && gone.saturating_sub(panic.at) <= RELATED_WITHIN
+        };
+        let panic = panics.iter().find(fatal)?;
+        Some(self.capture(state, Lead::Panic(panic), false))
+    }
+
+    fn bystander(
+        &self,
+        cause: Option<&Panicked>,
+        when: Duration,
+        before: Duration,
+    ) -> Option<String> {
+        let near = |panic: &Panicked| {
+            cause.is_none_or(|cause| cause.tid != panic.tid)
+                && when.saturating_sub(panic.at) <= before
+                && panic.at.saturating_sub(when) <= RELATED_WITHIN
+        };
+        let panics = self.host.panics();
+        panics
+            .iter()
+            .rev()
+            .find(|panic| near(panic))
+            .map(remembered)
+    }
+
+    pub fn exiting(&self) -> bool {
+        self.host.stage() == external::Stage::Exiting
+    }
+
+    fn drain(&self, state: &mut State, running: bool) -> bool {
+        let mut captured = false;
+        for index in 0..self.host.claimed() {
+            let Some(event) = self.host.event(index).filter(|_| !state.handled[index]) else {
+                continue;
+            };
+            state.handled[index] = true;
+            if state
+                .primary
+                .as_ref()
+                .is_some_and(|primary| primary.at.elapsed() < RELATED_WITHIN)
+            {
+                state.related.push(named(&event));
+                self.host.serve(index);
+                continue;
+            }
+            let taken = self.capture(state, Lead::Event(index, &event), running);
+            if let Some(before) = state.primary.replace(taken) {
+                state.related.extend(before.event.as_ref().map(named));
+                forget(before);
+            }
+            captured = true;
+        }
+        captured
+    }
+
+    pub fn serve(&self, wait: Duration) -> bool {
+        let seen = self.state().seen;
+        let published = self.host.wait(seen, wait);
+        let mut state = self.state();
+        state.seen = published;
+        self.sample(&mut state);
+        self.drain(&mut state, true)
+    }
+
+    pub fn hang(&self, gpu: bool) -> bool {
+        let mut state = self.state();
+        let pid = self.pid(&state);
+        if state.primary.is_some() || pid == 0 || !process::alive(pid, state.born) {
+            return false;
+        }
+        let taken = self.capture(&state, Lead::Hang(gpu), true);
+        if let Some(before) = state.hang.replace(taken) {
+            forget(before);
+        }
+        true
+    }
+
+    pub fn recovered(&self) {
+        if let Some(hang) = self.state().hang.take() {
+            forget(hang);
+        }
+    }
+
+    fn build_id(&self) -> String {
+        File::of(&self.options.exe)
+            .map(|file| {
+                file.build_id()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn analysed(&self, captured: &Captured, state: &State, ended: &Ended) -> (Crash, String) {
+        let snapshot = &captured.snapshot;
+        let modules = &captured.modules;
+        let regions = process::regions(&snapshot.maps);
+        let order: Vec<usize> = order(snapshot).into_iter().take(THREADS).collect();
+        let mut walks: Vec<Walked> = order
+            .iter()
+            .map(|&index| walked(modules, &snapshot.threads[index]))
+            .collect();
+        let aborted = captured
+            .event
+            .as_ref()
+            .is_some_and(|event| event.source == external::Source::Signal);
+        let raised = captured
+            .panic
+            .as_ref()
+            .filter(|_| aborted)
+            .and_then(|panic| raised(modules, snapshot, panic));
+        if let Some((tid, walked)) = raised
+            && let Some(at) = order
+                .iter()
+                .position(|&index| snapshot.threads[index].tid == tid)
+        {
+            walks[at] = walked;
+        }
+        lines(modules, &mut walks);
+        let kept: Vec<(usize, Walked)> = order.into_iter().zip(walks).collect();
+        let first: Vec<Frame> = kept
+            .first()
+            .map(|(_, walked)| {
+                walked
+                    .frames
+                    .iter()
+                    .map(|placed| placed.frame.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let source = source_of(captured);
+        let origin = safe::culprit(&first).map_or(Origin::Unknown, |frame| frame.origin);
+        let gpu_wait = captured.gpu
+            || captured
+                .event
+                .as_ref()
+                .is_some_and(|event| event.watchdog == Watchdog::GpuWait);
+        let stage = staged(captured.stage);
+        let kind = safe::classify(&Evidence {
+            source,
+            stage,
+            origin,
+            gpu_wait,
+            gpu: ended.gpu,
+            oom: ended.oom || state.oom_kills > 0,
+            requested: ended.requested,
+            code: ended.code,
+            signal: ended.signal,
+        });
+        let exception = captured
+            .event
+            .as_ref()
+            .map(|event| exception(&regions, modules, event, captured.panic.as_ref()));
+        let shown: Vec<Thread> = kept
+            .iter()
+            .enumerate()
+            .map(|(position, (index, walked))| {
+                let thread = &snapshot.threads[*index];
+                let most = if position == 0 { FRAMES } else { OTHER_FRAMES };
+                Thread {
+                    name: safe::label(&thread.name),
+                    crashed: thread.crashed,
+                    state: waiting(thread),
+                    frames: walked
+                        .frames
+                        .iter()
+                        .take(most)
+                        .map(|placed| placed.frame.clone())
+                        .collect(),
+                    end: if walked.frames.len() > most {
+                        "cut".to_owned()
+                    } else {
+                        walked.end.to_owned()
+                    },
+                }
+            })
+            .collect();
+        let mut listed: Vec<Module> = Vec::new();
+        for placed in kept.iter().flat_map(|(_, walked)| &walked.frames) {
+            let Some(module) = modules
+                .at(placed.lookup)
+                .filter(|module| !listed.iter().any(|known| known.name == module.name))
+            else {
+                continue;
+            };
+            listed.push(Module {
+                name: module.name.clone(),
+                origin: module.origin,
+                build_id: if module.origin == Origin::Mod {
+                    String::new()
+                } else {
+                    module.build_id()
+                },
+            });
+        }
+        let before = if captured.event.is_some() {
+            RELATED_WITHIN
+        } else {
+            STALLED_WITHIN
+        };
+        let mut related = state.related.clone();
+        related.extend(self.bystander(captured.panic.as_ref(), captured.when, before));
+        let crash = Crash {
+            kind,
+            signature: safe::signature(
+                kind,
+                exception
+                    .as_ref()
+                    .map_or("hang", |exception| exception.name.as_str()),
+                &first,
+            ),
+            stage,
+            source,
+            exception,
+            subsystem: safe::subsystem(&first),
+            build_id: modules
+                .pengvin()
+                .map(modules::Module::build_id)
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| self.build_id()),
+            threads: shown,
+            modules: listed,
+            memory: Some(memory(snapshot, state.oom_kills)),
+            related,
+            mod_faults: self.host.mod_faults(),
+            capture: Capture {
+                live: snapshot.live,
+                threads: snapshot.threads.len().min(usize::from(u16::MAX)) as u16,
+                answered: snapshot.answered.min(usize::from(u16::MAX)) as u16,
+                walked: kept
+                    .iter()
+                    .filter(|(_, walked)| walked.frames.len() > 1)
+                    .count() as u16,
+                minidump: captured.minidump.is_some(),
+                millis: snapshot.millis,
+            },
+        };
+        let detail = told(captured, &crash, &kept);
+        (crash, detail)
+    }
+
+    pub fn finish(&self, ended: &Ended) -> Report {
+        let mut state = self.state();
+        self.sample(&mut state);
+        self.drain(&mut state, false);
+        let captured = state.primary.take().or_else(|| state.hang.take());
+        let captured = captured.or_else(|| self.unwound(&state, ended));
+        if let Some(captured) = captured {
+            let (crash, detail) = self.analysed(&captured, &state, ended);
+            return Report {
+                kind: crash.kind,
+                crash: Some(crash),
+                minidump: captured.minidump,
+                detail,
+            };
+        }
+        let oom = ended.oom || state.oom_kills > 0;
+        let kind = safe::classify(&Evidence {
+            gpu: ended.gpu,
+            oom,
+            requested: ended.requested,
+            code: ended.code,
+            signal: ended.signal,
+            ..Evidence::default()
+        });
+        let mod_faults = self.host.mod_faults();
+        if kind == Kind::Requested && mod_faults == 0 {
+            return Report {
+                kind,
+                ..Report::default()
+            };
+        }
+        let stage = self
+            .host
+            .title()
+            .map_or(Stage::Unknown, |_| staged(self.host.stage()));
+        let memory = Memory {
+            oom_kills: state.oom_kills,
+            ..Memory::default()
+        };
+        let signature = safe::signature(kind, "", &[]);
+        let mut related = state.related.clone();
+        related.extend(self.bystander(None, state.alive.unwrap_or_default(), RELATED_WITHIN));
+        let crash = Crash {
+            kind,
+            signature,
+            stage,
+            build_id: self.build_id(),
+            memory: Some(memory),
+            mod_faults,
+            related,
+            ..Crash::default()
+        };
+        Report {
+            kind,
+            crash: Some(crash),
+            minidump: None,
+            detail: String::new(),
+        }
+    }
+}

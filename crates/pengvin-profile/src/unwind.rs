@@ -11,6 +11,8 @@ const RA: u16 = 16;
 
 type Slice = EndianSlice<'static, LittleEndian>;
 
+pub type Rules = UnwindContext<usize>;
+
 #[derive(Clone, Copy, Default)]
 pub struct Registers {
     pub gpr: [u64; 16],

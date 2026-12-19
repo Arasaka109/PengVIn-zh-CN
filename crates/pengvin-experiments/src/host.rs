@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use iroh::{Endpoint, endpoint::presets};
+use pengvin_link::diagnostics;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::{
@@ -1399,12 +1400,20 @@ impl Server {
     }
 }
 
-pub async fn serve(path: PathBuf, key: iroh::SecretKey) -> Result<()> {
+pub async fn serve(
+    path: PathBuf,
+    key: iroh::SecretKey,
+    receiver: Option<iroh::EndpointId>,
+) -> Result<()> {
     let host = Arc::new(Mutex::new(Host::open(&path)?));
     let _lock = storage::lock(&path.join("host.lock"))?.context("another host is running")?;
+    let mut protocols = wire::protocols();
+    if receiver.is_some() {
+        protocols.push(diagnostics::DIRECTORY.to_vec());
+    }
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(key)
-        .alpns(wire::protocols())
+        .alpns(protocols)
         .bind()
         .await?;
     let _ = tokio::time::timeout(wire::TIMEOUT, endpoint.online()).await;
@@ -1429,6 +1438,10 @@ pub async fn serve(path: PathBuf, key: iroh::SecretKey) -> Result<()> {
                 let server=server.clone();
                 tokio::spawn(async move {
                     let Ok(Ok(connection))=tokio::time::timeout(Duration::from_secs(4),async{incoming.await}).await else {return};
+                    if connection.alpn() == diagnostics::DIRECTORY && let Some(id) = receiver {
+                        let _ = tokio::time::timeout(Duration::from_secs(4), diagnostics::announce(&connection, id)).await;
+                        return;
+                    }
                     if let Err(error) = server.handle(connection,slot).await {
                         eprintln!("Experiment connection ended: {error:#}");
                     }

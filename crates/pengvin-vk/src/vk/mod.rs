@@ -58,6 +58,14 @@ pub use swapchain::SwapchainPresenter;
 
 use std::sync::OnceLock;
 
+pub type DeviceObserver = fn(&context::Adapter, u32);
+
+pub(super) static OPENED: OnceLock<DeviceObserver> = OnceLock::new();
+
+pub fn observe_device(observer: DeviceObserver) {
+    let _ = OPENED.set(observer);
+}
+
 static PHYSICAL_DEVICE: OnceLock<fn(u32, u32, &str)> = OnceLock::new();
 
 /// Reports the physical device the backend opens, for the benchmark to name the card the title ran on.

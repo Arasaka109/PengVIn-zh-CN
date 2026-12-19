@@ -5,6 +5,8 @@ pub(crate) mod barriers;
 pub(crate) mod bindless_split;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
+mod fault;
+pub use fault::on_device_fault;
 pub(crate) mod marks;
 pub(crate) mod capture;
 mod c2;
@@ -270,25 +272,24 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
         return;
     }
     GUARDED.store(true, Ordering::Release);
-    let told = if device_lost {
-        let card = accounts::refresh_budget_sample(std::time::Duration::ZERO);
-        ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached())
-    } else {
-        None
-    };
+    let card = device_lost.then(|| accounts::refresh_budget_sample(std::time::Duration::ZERO));
+    let told = card.and_then(|card| ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached()));
+    let card = card.map(|card| (card, told.is_some()));
     let told = told.as_deref().unwrap_or(why);
     if device_lost && let Some(tell) = ON_DEVICE_LOST.get() {
         tell(told);
     }
     let (send, done) = std::sync::mpsc::channel();
-    let report = move || {
-        report_diagnostics(why, device_lost);
-        let _ = send.send(());
-    };
-    if std::thread::Builder::new().name("gpu loss".into()).spawn(report).is_err()
-        || done.recv_timeout(std::time::Duration::from_secs(1)).is_err()
-    {
+    let report = move || report_diagnostics(why, card, send);
+    let _ = std::thread::Builder::new().name("gpu loss".into()).spawn(report);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let facts = done.recv_timeout(std::time::Duration::from_secs(1)).ok();
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    if facts.is_none() || done.recv_timeout(left) != Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
         tracing::warn!("device fault: diagnostics did not finish");
+    }
+    if device_lost && fault::enabled() {
+        fault::tell(&facts.unwrap_or_else(|| fault::unfinished(why, card)));
     }
     if let Some(f) = FAILURE.get() {
         f(told);
@@ -344,11 +345,23 @@ mod ram_side_tests {
     }
 }
 
-fn report_diagnostics(why: &str, device_lost: bool) {
-    let faults = if device_lost { crate::vk::context::report_device_fault() } else { Vec::new() };
-    for (reported, precision) in faults {
+fn report_diagnostics(
+    why: &str,
+    card: Option<(accounts::BudgetSample, bool)>,
+    send: std::sync::mpsc::Sender<pengvin_core::diagnostics::gpu::Title>,
+) {
+    use pengvin_core::diagnostics::gpu::{Owner, Resources, State};
+    let device_lost = card.is_some();
+    let mut title = fault::unfinished(why, card);
+    let mut found = Resources::default();
+    let faults = if device_lost { crate::vk::context::report_device_fault(&mut title.vulkan) } else { Vec::new() };
+    let looked = !faults.is_empty();
+    for (index, reported, precision) in faults {
         let (at, len) = crate::vk::context::fault_window(reported, precision);
-        crate::host_rt::report_fault(at, len);
+        match crate::host_rt::report_fault(at, len) {
+            Some(owners) => owners.into_iter().for_each(|owner| found.overlap(index, owner, State::Live, None)),
+            None => found.unchecked(Owner::RayTracingBuffer),
+        }
         let owners = textures::owners_of(at, len);
         let gone = crate::vk::image::let_go_over(at, len);
         let blocks = crate::vk::memory::whose(at, len);
@@ -356,20 +369,32 @@ fn report_diagnostics(why: &str, device_lost: bool) {
         let dir_blocks = crate::vk::directory::blocks_over(at, len);
         let range = format!("{at:#x}..={:#x}", at + (len - 1));
         if owners.is_none() {
+            found.unchecked(Owner::Texture);
             tracing::error!(address = format_args!("{reported:#x}"), %range, "device fault: the texture store is held by another thread, our images not looked at");
         }
         if gone.is_none() {
+            found.unchecked(Owner::ImageMemory);
             tracing::error!(address = format_args!("{reported:#x}"), %range, "device fault: the ring of image memory let go is held by another thread, not looked at");
         }
         let (textures_looked, ring_looked) = (owners.is_some(), gone.is_some());
         let (owners, gone) = (owners.unwrap_or_default(), gone.unwrap_or_default());
         for owner in &owners {
+            found.overlap(index, owner.owner, owner.state, None);
             tracing::error!(address = format_args!("{reported:#x}"), %range, %owner, "device fault: one of our images overlaps the possible fault range now");
         }
         for what in &gone {
+            let state = if what.destroyed { State::Destroyed } else { State::LetGo };
+            found.overlap(index, Owner::ImageMemory, state, Some(what.frames_since));
             tracing::error!(address = format_args!("{reported:#x}"), %range, %what, "device fault: image memory let go recently overlaps the possible fault range");
         }
         for block in &blocks {
+            match block {
+                crate::vk::memory::Whose::Live(block) => {
+                    found.overlap(index, block.owner, if block.in_use { State::Live } else { State::LiveFree }, None)
+                }
+                crate::vk::memory::Whose::Freed(block) => found.overlap(index, block.owner, State::Freed, block.frames_since),
+                crate::vk::memory::Whose::Skipped(block) => found.unchecked(block.owner),
+            }
             match block {
                 crate::vk::memory::Whose::Live(block) => tracing::error!(
                     address = format_args!("{reported:#x}"),
@@ -393,6 +418,11 @@ fn report_diagnostics(why: &str, device_lost: bool) {
         }
         for slab in &slabs {
             match slab {
+                crate::vk::directory::SlabMatch::Live(slab) => found.overlap(index, fault::slab(slab.tag), State::Live, None),
+                crate::vk::directory::SlabMatch::Freed(slab) => found.overlap(index, fault::slab(slab.tag), State::Freed, None),
+                crate::vk::directory::SlabMatch::Skipped => found.unchecked(Owner::DirectorySlab),
+            }
+            match slab {
                 crate::vk::directory::SlabMatch::Live(slab) => tracing::error!(
                     address = format_args!("{reported:#x}"),
                     %range,
@@ -413,6 +443,14 @@ fn report_diagnostics(why: &str, device_lost: bool) {
             }
         }
         for block in &dir_blocks {
+            match block {
+                crate::vk::directory::BlockMatch::Live(block) => found.overlap(index, fault::block(block.tag), State::Live, None),
+                crate::vk::directory::BlockMatch::DroppedPendingRetire(block) => {
+                    found.overlap(index, fault::block(block.tag), State::PendingRetire, None)
+                }
+                crate::vk::directory::BlockMatch::Retired(block) => found.overlap(index, fault::block(block.tag), State::Retired, None),
+                crate::vk::directory::BlockMatch::Skipped => found.unchecked(Owner::DirectoryBlock),
+            }
             match block {
                 crate::vk::directory::BlockMatch::Live(block) => tracing::error!(
                     address = format_args!("{reported:#x}"),
@@ -449,8 +487,17 @@ fn report_diagnostics(why: &str, device_lost: bool) {
         }
     }
     if device_lost {
-        last_binds::tell(why);
+        title.shaders = last_binds::tell(why);
+        if fault::enabled() {
+            title.execution = Some(fault::execution());
+            if let Some(memory) = &mut title.memory {
+                memory.budget = fault::budget();
+            }
+        }
     }
+    title.resources = looked.then_some(found);
+    title.finished = true;
+    let _ = send.send(title);
     crate::host_rt::run_ends();
     accounts::tell(AT_DEVICE_LOSS);
 }

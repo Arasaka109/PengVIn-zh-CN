@@ -3650,6 +3650,7 @@ pub(crate) fn present_planes(
     }
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if crate::frame::first_presented(&FIRST, presented) {
+        pengvin_linux::crash::external::presented();
         tracing::info!("first frame presented");
     }
     if presented && accepted_present_reaches_limit(&ACCEPTED_PRESENTS, crate::frame::present_limit()) {

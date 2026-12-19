@@ -87,6 +87,10 @@ fn set_refresh(generation: u64, refresh: Option<Refresh>, extent: (u32, u32)) {
     seen.1 = refresh;
     drop(seen);
     let Some(refresh) = refresh else { return };
+    let period = refresh.period.as_nanos() as u64;
+    if period != 0 {
+        pengvin_core::diagnostics::perf::title::refresh(1_000_000_000_000 / period);
+    }
     crate::pacing::policy().set_display(crate::pacing::Display {
         refresh: refresh.period.as_nanos() as u64,
         variable: refresh.variable,
@@ -254,6 +258,7 @@ impl Timed {
         if let Some(id) = self.asked.pop_front() {
             if matches!(record, Record::Out(_)) {
                 crate::light::Counter::Confirmed.add(1);
+                pengvin_core::diagnostics::perf::title::confirmed();
                 self.shown += 1;
             }
             if let Record::Out(Some(at)) = record {

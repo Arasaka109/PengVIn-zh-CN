@@ -1788,6 +1788,7 @@ struct ModRuntime {
     loaded: Vec<Loaded>,
     _retained_libraries: Vec<ResidentLibrary>,
     mod_names: HashMap<String, String>,
+    mod_versions: HashMap<String, String>,
     has_discovered_mods: bool,
     actions: Arc<actions::ActionRegistry>,
     config: Arc<config::ConfigRegistry>,
@@ -2053,6 +2054,11 @@ impl InitEnv {
         self.events_bus.drain_init();
 
         let has_discovered_mods = !catalog.is_empty();
+        let mod_versions: HashMap<String, String> = catalog
+            .iter()
+            .filter(|entry| !entry.version.is_empty())
+            .map(|entry| (entry.id.clone(), entry.version.clone()))
+            .collect();
         let mod_names: HashMap<String, String> = catalog
             .into_iter()
             .map(|entry| (entry.id, entry.name))
@@ -2064,6 +2070,7 @@ impl InitEnv {
             loaded,
             _retained_libraries: retained_libraries,
             mod_names,
+            mod_versions,
             has_discovered_mods,
             actions: self.actions,
             config: self.config,
@@ -2947,6 +2954,30 @@ pub fn has_loaded_mods() -> bool {
             .is_some_and(|m| !m.stopped.load(Ordering::Acquire) && !m.loaded.is_empty())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedMod {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+}
+
+pub fn loaded_mods() -> Vec<LoadedMod> {
+    let Some(mods) = MODS.get().filter(|mods| is_active() && !mods.stopped.load(Ordering::Acquire)) else {
+        return Vec::new();
+    };
+    mods.loaded
+        .iter()
+        .map(|loaded| {
+            let id = loaded.ctx.mod_id.clone();
+            LoadedMod {
+                name: mods.mod_names.get(&id).cloned().unwrap_or_else(|| id.clone()),
+                version: mods.mod_versions.get(&id).cloned(),
+                id,
+            }
+        })
+        .collect()
+}
+
 /// Returns whether the native Settings → PengVIn → Mods tab should be shown (`title.mods`
 /// configured and at least one mod active or discovered).
 pub fn has_settings_tab() -> bool {
@@ -3053,10 +3084,16 @@ pub fn reset_all_hotkeys() {
 /// Fast lock-free check returning `true` iff any mod overlay or active toast needs to be rendered
 /// on this frame.
 pub fn has_overlay() -> bool {
-    if !is_active() {
-        return false;
+    NOTICES.has_active() || (is_active() && MODS.get().is_some_and(ModRuntime::has_overlay))
+}
+
+static NOTICES: std::sync::LazyLock<menu::ToastQueue> = std::sync::LazyLock::new(menu::ToastQueue::new);
+
+pub fn notice(text: &str, duration_ms: u32) {
+    match MODS.get().filter(|mods| is_active() && !mods.stopped.load(Ordering::Acquire)) {
+        Some(mods) => mods.toasts.push(text, duration_ms),
+        None => NOTICES.push(text, duration_ms),
     }
-    MODS.get().is_some_and(ModRuntime::has_overlay)
 }
 
 /// Renders active mod overlays in load order, followed by corner toasts.
@@ -3064,6 +3101,7 @@ pub fn overlay(surface: &Overlay) {
     if let Some(mods) = MODS.get() {
         mods.render_overlay(surface);
     }
+    NOTICES.render(surface);
 }
 
 pub(crate) fn ticking() -> bool {

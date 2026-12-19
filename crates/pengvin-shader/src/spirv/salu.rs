@@ -1704,9 +1704,32 @@ impl<'a> LoweringCtx<'a> {
         entry
     }
 
+    fn scalar_buffer_records(&mut self, w0: u32, w1: u32, records: u32) -> u32 {
+        if self.opts.target.gfx != super::HostGfx::Gfx12 || self.harness.is_some() {
+            return records;
+        }
+        const START: u64 = 4 << 20;
+        const END: u64 = 1 << 37;
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let shift = self.b.const_u32(16);
+        let lo = self
+            .b
+            .emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[w0, shift]);
+        let hi = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[w1, shift]);
+        let page = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi]);
+        let first = self.b.const_u32((START >> 16) as u32);
+        let count = self.b.const_u32(((END - START) >> 16) as u32);
+        let relative = self.b.emit_res(OP_I_SUB, u32_ty, &[page, first]);
+        let inside = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[relative, count]);
+        let zero = self.b.const_u32(0);
+        self.b.select(u32_ty, inside, records, zero)
+    }
+
     /// The title's first three V# words, stride included: the card bounds a scalar load by
     /// NUM_RECORDS strides as the console does.
     pub(crate) fn native_scalar_vsharp(&mut self, w0: u32, w1: u32, records: u32) -> u32 {
+        let records = self.scalar_buffer_records(w0, w1, records);
         let known = KnownModes { oob_select: Some(3), ..KnownModes::default() };
         let raw = self.b.const_u32(3 << 28);
         self.native_raw_vsharp([w0, w1, records, raw], false, known)

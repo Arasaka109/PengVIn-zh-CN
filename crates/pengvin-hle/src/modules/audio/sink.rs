@@ -1022,6 +1022,35 @@ const SINK_CALLER_DEPTH: usize = 8;
 static NEXT_SINK_ID: AtomicU64 = AtomicU64::new(1);
 static LIVE_SINKS: AtomicUsize = AtomicUsize::new(0);
 static LAST_OPEN: Mutex<Option<Instant>> = Mutex::new(None);
+static LIVE: Mutex<Vec<(AudioSpec, std::sync::Weak<SharedState>)>> = Mutex::new(Vec::new());
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveSink {
+    pub source: &'static str,
+    pub spec: AudioSpec,
+    pub running: bool,
+    pub volume: f32,
+    pub muted: bool,
+    pub stats: SinkStats,
+}
+
+pub fn live() -> Vec<LiveSink> {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.retain(|(_, shared)| shared.strong_count() > 0);
+    live.iter()
+        .filter_map(|(spec, shared)| {
+            let shared = shared.upgrade()?;
+            Some(LiveSink {
+                source: shared.source,
+                spec: *spec,
+                running: shared.running.load(Ordering::Relaxed),
+                volume: f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)),
+                muted: shared.muted.load(Ordering::Relaxed),
+                stats: shared.stats_snapshot(),
+            })
+        })
+        .collect()
+}
 
 fn callers_field(raw: String) -> String {
     if raw.is_empty() { "-".to_owned() } else { raw }
@@ -1326,6 +1355,11 @@ impl AudioSink {
             pw_drained_frames: AtomicU64::new(0),
             pw_last_cycle_frames: AtomicU32::new(0),
         });
+        {
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            live.retain(|(_, shared)| shared.strong_count() > 0);
+            live.push((spec, Arc::downgrade(&shared)));
+        }
 
         // PipeWire's realtime thread drives the consumer when the native stream opens; the worker
         // then only watches for the stream failing.

@@ -313,6 +313,7 @@ pub(super) fn seed() {
         let _ = BOOT_APPLIED.set(boot);
         seed_graphics(display);
     });
+    publish_performance_settings();
 }
 
 pub(super) fn seed_graphics(display: &crate::settings::Display) {
@@ -428,6 +429,72 @@ fn queue_change<T: serde::Serialize>(key: &'static str, value: Option<T>, hud_pr
             pending.hud_press = hud_press;
         }
     }
+    publish_performance_settings();
+}
+
+fn performance_settings() -> pengvin_core::diagnostics::perf::Settings {
+    use pengvin_core::diagnostics::perf::{FrameGeneration as Generation, FrameStart as Start, HdrMode, RayTracing, Settings, Upscaler};
+    use super::gpu_caps::UpscalerBackend;
+    let (width, height) = live_output();
+    let generation = frame_gen_backend();
+    Settings {
+        output: [width, height],
+        fullscreen: window_mode() == 0,
+        vsync: vsync_enabled(),
+        hdr: match hdr_mode() {
+            1 => HdrMode::Off,
+            2 => HdrMode::On,
+            _ => HdrMode::Auto,
+        },
+        frame_limit_mhz: match frame_rate_interval() {
+            Interval::Ms(ms) if ms > 0.0 => (1_000_000.0 / ms).round() as u32,
+            _ => 0,
+        },
+        upscaler: match UpscalerBackend::from_i32(upscaler_backend()) {
+            UpscalerBackend::Native => Upscaler::Native,
+            UpscalerBackend::Dlss => Upscaler::Dlss,
+            UpscalerBackend::Fsr3 => Upscaler::Fsr3,
+            UpscalerBackend::Fsr4 => Upscaler::Fsr4,
+            UpscalerBackend::XeSS => Upscaler::Xess,
+            UpscalerBackend::BuiltIn => Upscaler::BuiltIn,
+        },
+        upscaler_quality: upscaler_quality() as u8,
+        frame_generation: match generation {
+            1 => Generation::Fsr,
+            2 => Generation::DlssLite,
+            3 => Generation::DlssFull,
+            4 => Generation::Xefg,
+            5 => Generation::ApexNr,
+            _ => Generation::Off,
+        },
+        multiplier: if generation == 0 { 1 } else { frame_gen_mode() as u8 + 2 },
+        frame_start: match shared::frame_start_of(frame_start()) {
+            FrameStart::Off => Start::Off,
+            FrameStart::PresentTimed => Start::PresentTimed,
+            FrameStart::GpuTimed => Start::GpuTimed,
+            FrameStart::GpuWait => Start::GpuWait,
+            FrameStart::AntiLag => Start::AntiLag,
+        },
+        ray_tracing: match ray_tracing_mode() {
+            crate::settings::RayTracing::On => RayTracing::On,
+            crate::settings::RayTracing::Off => RayTracing::Off,
+            crate::settings::RayTracing::Custom => RayTracing::Custom,
+        },
+        ray_traced_parts: (0..3).fold(0, |parts, part| parts | u8::from(ray_traced(part)) << part),
+        anti_aliasing: taa_mode() as u8,
+        texture_detail: texture_detail() as u8,
+        small_objects: small_objects() as u8,
+        lod_scale: lod_scale(),
+        grass_lod: grass_lod(),
+        motion_blur: motion_blur(),
+        depth_of_field: depth_of_field(),
+    }
+}
+
+fn publish_performance_settings() {
+    if pengvin_core::diagnostics::perf::title::on() && SEEDED.is_completed() {
+        pengvin_core::diagnostics::perf::title::settings(&performance_settings());
+    }
 }
 
 /// The shared settings the next launch gets once the menu removes a key: the file's top part when the run reads a
@@ -521,6 +588,7 @@ static LIVE_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 pub(super) fn output_applied(w: u32, h: u32) {
     LIVE_OUTPUT.store(u64::from(w) << 32 | u64::from(h), Ordering::Release);
+    publish_performance_settings();
 }
 
 pub(super) fn live_output() -> (u32, u32) {

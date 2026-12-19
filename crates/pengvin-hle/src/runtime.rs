@@ -34,6 +34,7 @@ static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 pub fn set_image_path(base: usize, path: &Path) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     pengvin_probe::image(base, 0, &path.to_string_lossy());
+    pengvin_linux::crash::external::image(base as u64, std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()));
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
     paths.push((base, path));

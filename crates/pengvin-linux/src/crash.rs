@@ -8,6 +8,8 @@ use libc::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, c_int, siginfo_t, ucontext_
 
 use crate::fault::{self, Order, SIGNALS};
 
+pub mod external;
+
 const MAX_PATH: usize = 4096;
 
 const STACK_DUMP_BYTES: usize = 4096;
@@ -54,15 +56,18 @@ fn install_abort_drain_handler() {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_abort as *const () as usize;
-        sa.sa_flags = libc::SA_RESETHAND;
+        sa.sa_flags = libc::SA_RESETHAND | libc::SA_SIGINFO;
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(libc::SIGABRT, &sa, std::ptr::null_mut());
     }
 }
 
-extern "C" fn on_abort(_sig: c_int) {
+extern "C" fn on_abort(sig: c_int, info: *mut siginfo_t, uc: *mut std::ffi::c_void) {
     // SAFETY: `drain_async_log` uses only atomic loads and `nanosleep(2)`.
     unsafe {
+        if let (Some(info), Some(uc)) = (info.as_ref(), uc.cast::<ucontext_t>().as_ref()) {
+            external::signalled(sig, info, uc);
+        }
         let _ = drain_async_log();
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -417,6 +422,7 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     if REPORTING.swap(true, Ordering::AcqRel) {
         return false;
     }
+    external::signalled(sig, info, uc);
     // SAFETY: `drain_async_log` uses only atomic loads and `nanosleep(2)`.
     let (log_still_pending, log_queued_bytes) = unsafe { drain_async_log() };
 

@@ -104,6 +104,7 @@ unsafe fn on_signal(
     if buf.is_null() {
         return false;
     }
+    pengvin_linux::crash::external::mod_fault();
     let gregs = &mut uc.uc_mcontext.gregs;
     let rip = gregs[libc::REG_RIP as usize] as usize;
     // SAFETY: `buf` points to this thread's live stack `JmpBuf`.

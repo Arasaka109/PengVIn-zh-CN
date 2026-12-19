@@ -1465,6 +1465,7 @@ ack=${BASH_REMATCH[1]}
             ]
             .into(),
             handoff: TitleHandoff {
+                diagnostics: None,
                 instruments: None,
                 allocations: false,
                 study_gpu: false,
@@ -1711,6 +1712,7 @@ ack=${BASH_REMATCH[1]}
                 command: "title",
                 env: Default::default(),
                 handoff: TitleHandoff {
+                    diagnostics: None,
                     instruments: None,
                     allocations: false,
                     study_gpu: false,

@@ -36,6 +36,7 @@ pub use pengvin_core::measurement::Progress;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum Message {
+    Diagnostic(crate::diagnostics::Runtime),
     Coverage {
         first: bool,
         all: bool,
@@ -81,6 +82,7 @@ pub enum Message {
     Finished,
     Failed { why: String },
     DeviceLost { why: String },
+    GpuFault { title: Box<pengvin_core::diagnostics::gpu::Title> },
     View(pengvin_core::measurement::view::View),
     RouteMarker { at_us: u64 },
     RouteProgress { permille: u32 },

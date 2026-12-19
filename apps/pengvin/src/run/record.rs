@@ -26,7 +26,7 @@ pub struct Xid {
 }
 
 impl Xid {
-    fn gpu_wide(&self) -> bool {
+    pub(crate) fn gpu_wide(&self) -> bool {
         matches!(self.number, 79 | 119 | 120)
     }
 
@@ -123,7 +123,7 @@ pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreach
     }
 }
 
-fn gpu_pci_slots(gpus: &[Gpu]) -> Vec<String> {
+pub(crate) fn gpu_pci_slots(gpus: &[Gpu]) -> Vec<String> {
     gpus.iter()
         .filter_map(|gpu| gpu.sysfs.file_name()?.to_str().map(normalize_pci))
         .collect()
@@ -172,7 +172,7 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
 }
 
 /// Whether an `amdgpu 0000:09:00.0: ...` line is about one of the run's cards; a line naming no card is.
-fn amdgpu_line_applies(line: &str, gpu_pcis: &[String]) -> bool {
+pub(crate) fn amdgpu_line_applies(line: &str, gpu_pcis: &[String]) -> bool {
     let Some((_, rest)) = line.split_once("amdgpu ") else {
         return true;
     };

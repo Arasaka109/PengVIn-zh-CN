@@ -122,6 +122,8 @@ pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Co
 
 static WATCHDOG_STACKS_DUMPED: AtomicBool = AtomicBool::new(false);
 
+const GPU_WAIT_STORE: usize = 0x23cf683;
+
 fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<String> {
     let count = (record.count as usize).min(record.information.len());
     let p = &record.information[..count];
@@ -157,6 +159,7 @@ pub(crate) unsafe fn unhandled(pointers: *const ExceptionPointers) {
     let (Some(record), Some(context)) = (unsafe { pointers.record.as_ref() }, unsafe { pointers.context.as_ref() }) else {
         return;
     };
+    publish(record, context);
     // SAFETY: as above.
     let mut text = unsafe { describe("unhandled exception", record, context) };
     text.extend(crate::script_hook::at_fault());
@@ -166,6 +169,34 @@ pub(crate) unsafe fn unhandled(pointers: *const ExceptionPointers) {
     if watchdog_reason(record, context).is_some() && !WATCHDOG_STACKS_DUMPED.swap(true, Ordering::AcqRel) {
         crate::crash::log_supplement(&collect_watchdog_stacks());
     }
+}
+
+fn publish(record: &ExceptionRecord, context: &Context) {
+    use pengvin_linux::crash::external::{Operation, Thrown, Watchdog, exception};
+    let count = (record.count as usize).min(record.information.len());
+    let p = &record.information[..count];
+    let access = matches!(record.code, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR) && p.len() >= 2;
+    let operation = match p.first() {
+        _ if !access => Operation::None,
+        Some(0) => Operation::Read,
+        Some(1) => Operation::Write,
+        _ => Operation::Execute,
+    };
+    let in_gpu_wait = crate::native_loader::module_at(record.address).is_some_and(|(_, base)| record.address - base == GPU_WAIT_STORE);
+    let watchdog = match watchdog_reason(record, context) {
+        None => Watchdog::None,
+        Some(_) if in_gpu_wait => Watchdog::GpuWait,
+        Some(_) => Watchdog::Frames,
+    };
+    exception(&Thrown {
+        code: record.code,
+        operation,
+        address: if access { p[1] as u64 } else { 0 },
+        watchdog,
+        gpr: &context.gpr,
+        rip: record.address as u64,
+        flags: u64::from(context.eflags),
+    });
 }
 
 /// # Safety
@@ -191,7 +222,7 @@ pub(crate) fn title_watchdog(
 ) -> Option<String> {
     const STORE_TO_ZERO: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
     let value = match offset {
-        0x23cf683 => 0x4d8b_d421u32,
+        GPU_WAIT_STORE => 0x4d8b_d421u32,
         0x2215c35 | 0x2215da9 => 0,
         _ => return None,
     };

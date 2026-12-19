@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const F3: u8 = 0x72;
@@ -74,6 +74,7 @@ crate::choices!(Corner {
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Off as u8);
 static WAS_DOWN: AtomicBool = AtomicBool::new(false);
 static FG_CAPTURE_WAS_DOWN: AtomicBool = AtomicBool::new(false);
+static MARK_WAS_DOWN: AtomicBool = AtomicBool::new(false);
 static FG_CAPTURE_TOGGLES: AtomicU8 = AtomicU8::new(0);
 static FLIGHT: Mutex<Option<Flight>> = Mutex::new(None);
 
@@ -142,6 +143,123 @@ pub fn on_capture(capture: fn()) {
     let _ = ON_CAPTURE.set(capture);
 }
 
+static ON_MARK: OnceLock<fn()> = OnceLock::new();
+static MARK_KEY: AtomicU32 = AtomicU32::new(MarkKey::OFF.packed());
+
+const NAMED_KEYS: [(&str, u8); 6] =
+    [("Insert", 0x2d), ("Delete", 0x2e), ("Home", 0x24), ("End", 0x23), ("PageUp", 0x21), ("PageDown", 0x22)];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkKey {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    key: u8,
+}
+
+impl MarkKey {
+    const OFF: Self = Self { ctrl: false, shift: false, alt: false, key: 0 };
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let expected = || format!("`{text}` is not a key like Shift+F4 or Ctrl+M, or off");
+        if text.trim().eq_ignore_ascii_case("off") {
+            return Ok(Self::OFF);
+        }
+        let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
+        let key = parts.pop().and_then(key_code).ok_or_else(expected)?;
+        if key == F3 {
+            return Err("F3 steps the performance overlay".to_owned());
+        }
+        let mut mark = Self { key, ..Self::OFF };
+        for part in parts {
+            let held = match part.to_ascii_lowercase().as_str() {
+                "ctrl" => &mut mark.ctrl,
+                "shift" => &mut mark.shift,
+                "alt" => &mut mark.alt,
+                _ => return Err(expected()),
+            };
+            if std::mem::replace(held, true) {
+                return Err(expected());
+            }
+        }
+        Ok(mark)
+    }
+
+    pub fn bound(self) -> bool {
+        self.key != 0
+    }
+
+    const fn packed(self) -> u32 {
+        self.key as u32 | (self.ctrl as u32) << 8 | (self.shift as u32) << 9 | (self.alt as u32) << 10
+    }
+
+    const fn unpacked(bits: u32) -> Self {
+        Self { ctrl: bits & (1 << 8) != 0, shift: bits & (1 << 9) != 0, alt: bits & (1 << 10) != 0, key: bits as u8 }
+    }
+}
+
+impl Default for MarkKey {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl std::fmt::Display for MarkKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.bound() {
+            return f.write_str("off");
+        }
+        for (held, name) in [(self.ctrl, "Ctrl+"), (self.shift, "Shift+"), (self.alt, "Alt+")] {
+            if held {
+                f.write_str(name)?;
+            }
+        }
+        match self.key {
+            b'A'..=b'Z' | b'0'..=b'9' => write!(f, "{}", char::from(self.key)),
+            0x70..=0x7b => write!(f, "F{}", self.key - 0x6f),
+            key => f.write_str(NAMED_KEYS.iter().find(|named| named.1 == key).map_or("", |named| named.0)),
+        }
+    }
+}
+
+impl serde::Serialize for MarkKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MarkKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+crate::text!(MarkKey);
+
+fn key_code(name: &str) -> Option<u8> {
+    match name.to_ascii_uppercase().as_bytes() {
+        [key @ (b'A'..=b'Z' | b'0'..=b'9')] => Some(*key),
+        [b'F', number @ ..] => {
+            let number: u8 = std::str::from_utf8(number).ok()?.parse().ok()?;
+            (1..=12).contains(&number).then(|| 0x6f + number)
+        }
+        _ => NAMED_KEYS.iter().find(|named| named.0.eq_ignore_ascii_case(name)).map(|named| named.1),
+    }
+}
+
+pub fn on_mark(mark: fn()) {
+    let _ = ON_MARK.set(mark);
+}
+
+pub fn set_mark_key(key: MarkKey) {
+    MARK_KEY.store(key.packed(), Ordering::Relaxed);
+}
+
+pub fn mark_key() -> MarkKey {
+    MarkKey::unpacked(MARK_KEY.load(Ordering::Relaxed))
+}
+
 pub fn on_press(keep: fn(Level)) {
     let _ = ON_PRESS.set(keep);
 }
@@ -178,6 +296,17 @@ fn poll(down: &[u8], keep: Option<fn(Level)>) {
     if !FG_CAPTURE_WAS_DOWN.swap(fg_down, Ordering::Relaxed) && fg_down {
         let n = FG_CAPTURE_TOGGLES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         tracing::info!(toggles = n, "Frame generation capture hotkey (Shift+F9)");
+    }
+    let mark = mark_key();
+    let held = |keys: [u8; 3]| down.iter().any(|key| keys.contains(key));
+    let mark_down = mark.bound()
+        && down.contains(&mark.key)
+        && (mark.ctrl, mark.shift, mark.alt) == (held([0x11, 0xa2, 0xa3]), shift, held([0x12, 0xa4, 0xa5]));
+    if !MARK_WAS_DOWN.swap(mark_down, Ordering::Relaxed)
+        && mark_down
+        && let Some(mark) = ON_MARK.get()
+    {
+        mark();
     }
     let is_down = down.contains(&F3);
     if !WAS_DOWN.swap(is_down, Ordering::Relaxed) && is_down {

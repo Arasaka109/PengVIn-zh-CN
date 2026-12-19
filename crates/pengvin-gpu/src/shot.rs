@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pengvin_loader::route::scene::{PHOTOS, SHOTS, Shots};
+use pengvin_loader::route::scene::{MARKS, PHOTOS, SHOTS, Shots};
 
 use crate::d3d12x::backend::VkSemaphore;
 use crate::vk::Plane;
@@ -13,7 +13,7 @@ use crate::vk::ffi::VkExtent2D;
 /// What a present hands over for a shot asked: who asked, the file, and the planes it shows. One shot a
 /// present; a scene's goes first and the title's waits for the next.
 pub(crate) fn wanted<'a>(planes: &[Plane<'a>]) -> Option<(&'static Shots, u64, PathBuf, Vec<Plane<'a>>)> {
-    [&SHOTS, &PHOTOS].into_iter().find_map(|asks| asks.wanted().map(|(turn, path)| (asks, turn, path, planes.to_vec())))
+    [&SHOTS, &PHOTOS].into_iter().chain(MARKS.due()).find_map(|asks| asks.wanted().map(|(turn, path)| (asks, turn, path, planes.to_vec())))
 }
 
 /// Reads the planes back once `waits` pass and writes them to `path`; says how it went to `asks` either way.
@@ -47,8 +47,11 @@ fn write(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<(
         std::fs::create_dir_all(folder)?;
     }
     let partial = path.with_extension("png.partial");
-    std::fs::write(&partial, png(width, height, rgba))?;
-    std::fs::rename(&partial, path)
+    let moved = std::fs::write(&partial, png(width, height, rgba)).and_then(|()| std::fs::rename(&partial, path));
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    moved
 }
 
 /// An 8-bit RGB PNG of `width` by `height` RGBA pixels, rows top down; the alpha is dropped.

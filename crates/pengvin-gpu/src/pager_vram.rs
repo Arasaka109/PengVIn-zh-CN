@@ -700,6 +700,9 @@ pub fn refresh_budget(pager_card: bool) -> Pressure {
     let sample = crate::d3d12x::slot_map::refresh_budget();
     let heap = crate::um::pager_heap();
     store(|s| {
+        use pengvin_core::diagnostics::perf::shared::Gauge;
+        pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerBytes, s.counts.slab_bytes);
+        pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerSkips, s.counts.budget_skips);
         s.budget.update(Instant::now(), sample, heap, issued, pager_card);
         if s.budget.pressure != Pressure::Drain {
             s.draining_slab = None;

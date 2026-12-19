@@ -571,6 +571,9 @@ impl VkContext {
         unsafe {
             (inst.get_physical_device_memory_properties)(physical_device, &mut memory_properties)
         };
+        if let Some(observe) = super::OPENED.get() {
+            observe(&adapter(&props, &memory_properties), props.driverVersion);
+        }
         crate::footprint::memory_types(&memory_properties);
 
         let avail_dev_exts = enumerate_device_extensions(physical_device, &inst)?;
@@ -3108,14 +3111,7 @@ pub fn adapters() -> Vec<Adapter> {
         if p.apiVersion < VK_API_VERSION_1_3 || !kind_ok || found.iter().any(|a| (a.vendor, a.device) == (p.vendorID, p.deviceID)) {
             continue;
         }
-        found.push(Adapter {
-            vendor: p.vendorID,
-            device: p.deviceID,
-            name: c_bytes_to_string(&p.deviceName),
-            integrated: p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
-            local_vram_mib: super::host::Host::local_vram_mib(&mem),
-            preference: super::host::Host::preference(&p, &mem),
-        });
+        found.push(adapter(&p, &mem));
     }
     unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
     found.sort_by(|a, b| b.preference.cmp(&a.preference));
@@ -3129,6 +3125,17 @@ pub fn selected_adapter() -> Option<Adapter> {
         .into_iter()
         .filter(|adapter| wanted.is_none_or(|card| (card.vendor, card.device) == (adapter.vendor, adapter.device)))
         .max_by_key(|adapter| adapter.preference)
+}
+
+fn adapter(p: &VkPhysicalDeviceProperties, mem: &VkPhysicalDeviceMemoryProperties) -> Adapter {
+    Adapter {
+        vendor: p.vendorID,
+        device: p.deviceID,
+        name: c_bytes_to_string(&p.deviceName),
+        integrated: p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+        local_vram_mib: super::host::Host::local_vram_mib(mem),
+        preference: super::host::Host::preference(p, mem),
+    }
 }
 
 fn select_physical_device(
@@ -3181,11 +3188,14 @@ pub fn fault_window(reported: u64, precision: u64) -> (u64, u64) {
     (start, (reported | mask) - start + 1)
 }
 
-pub fn report_device_fault() -> Vec<(u64, u64)> {
+pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -> Vec<(usize, u64, u64)> {
+    use pengvin_core::diagnostics::gpu;
     let Some(&(device, get, shadow_mask)) = DEVICE_FAULT.get() else {
         tracing::warn!("device fault: VK_EXT_device_fault is not enabled, nothing to ask the driver");
+        facts.device_fault = gpu::DeviceFault::Unsupported;
         return Vec::new();
     };
+    facts.device_fault = gpu::DeviceFault::Failed;
     let mut counts = VkDeviceFaultCountsEXT {
         sType: VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT,
         pNext: std::ptr::null_mut(),
@@ -3221,6 +3231,12 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
         },
     };
     let res = unsafe { get(device, &mut counts, &mut info) };
+    if res >= 0 {
+        facts.device_fault = gpu::DeviceFault::Reported;
+        facts.addresses_reported = counts.addressInfoCount;
+        facts.vendor_records = counts.vendorInfoCount;
+        facts.vendor_binary = counts.vendorBinarySize != 0;
+    }
     let text = |c: &[c_char; 256]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
     tracing::error!(
         res,
@@ -3229,25 +3245,24 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
         description = %text(&info.description),
         "device fault: what the driver says about the loss (VK_EXT_device_fault)"
     );
-    let kind = |t: u32| match t {
-        0 => "none",
-        1 => "read invalid",
-        2 => "write invalid",
-        3 => "execute invalid",
-        4 => "instruction pointer unknown",
-        5 => "instruction pointer invalid",
-        6 => "instruction pointer fault",
-        _ => "other",
-    };
     let mut named = Vec::new();
-    for a in addresses.iter().take(counts.addressInfoCount as usize) {
+    for (index, a) in addresses.iter().take(counts.addressInfoCount as usize).enumerate() {
+        let access = gpu::Access::of(a.addressType);
         tracing::error!(
-            kind = kind(a.addressType),
+            kind = access.text(),
             address = format_args!("{:#x}", a.reportedAddress),
             precision = a.addressPrecision,
             "device fault: an address the driver names"
         );
-        if let Some(t) = super::smem_shadow::smem_shadow_target(a.reportedAddress, a.addressPrecision, shadow_mask) {
+        let rewrite = super::smem_shadow::smem_shadow_target(a.reportedAddress, a.addressPrecision, shadow_mask);
+        if res >= 0 && facts.addresses.len() < gpu::ADDRESSES {
+            facts.addresses.push(gpu::FaultAddress {
+                access,
+                precision_bits: a.addressPrecision.max(1).next_power_of_two().trailing_zeros() as u8,
+                rewrite: rewrite.map(|t| gpu::Rewrite { alias: t.kind.fact(), position: t.position.fact() }),
+            });
+        }
+        if let Some(t) = rewrite {
             tracing::error!(
                 address = format_args!("{:#x}", a.reportedAddress),
                 precision = a.addressPrecision,
@@ -3258,7 +3273,14 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
                 t.position.text()
             );
         }
-        named.push((a.reportedAddress, a.addressPrecision));
+        if res >= 0
+            && matches!(
+                access,
+                gpu::Access::ReadInvalid | gpu::Access::WriteInvalid | gpu::Access::ExecuteInvalid
+            )
+        {
+            named.push((index, a.reportedAddress, a.addressPrecision));
+        }
     }
     for v in vendors.iter().take(counts.vendorInfoCount as usize) {
         tracing::error!(

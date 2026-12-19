@@ -1891,6 +1891,7 @@ extern "win64" fn gamepad_state(this: *const Reading, out: *mut PadState) -> boo
     };
     // SAFETY: the caller provides a writable PadState.
     unsafe { out.write(*state) };
+    pengvin_loader::keyboard_events::controls::read(reading(this).device as usize, state.buttons, state.left_trigger, state.right_trigger);
     true
 }
 extern "win64" fn nothing(_: *const c_void) -> usize {
@@ -3041,6 +3042,7 @@ mod x11_host {
             }
             let mut real = if focused { window::keys_down() } else { Vec::new() };
             pengvin_core::hud::poll_keys(&real);
+            pengvin_loader::keyboard_events::controls::watch();
             let results = results_keys(&real, self.results_pad, &mut self.results_nav);
             let report_open = pengvin_loader::script_hook::poll_benchmark_results_keys(&results);
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();

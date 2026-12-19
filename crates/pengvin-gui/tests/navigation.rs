@@ -391,7 +391,9 @@ fn click(surface: &Offscreen, ui: &AppWindow, x: f32, y: f32) {
 
 #[test]
 fn each_previous_build_row_is_a_single_focus_stop() {
-    let (_surface, ui) = previous_builds(3);
+    let (surface, ui) = previous_builds(3);
+    surface.resize(1100, 900);
+    surface.frame();
 
     let stops: Vec<_> = previous_build_rows(&ui)
         .into_iter()

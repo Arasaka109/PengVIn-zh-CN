@@ -22,6 +22,8 @@ pub struct Dirty {
     watched: BTreeSet<usize>,
     batch_indices: Vec<usize>,
     batch_requests: Vec<(usize, usize)>,
+    #[cfg(test)]
+    skipped_clean_every: usize,
 }
 
 impl Dirty {
@@ -32,6 +34,8 @@ impl Dirty {
             watched: BTreeSet::new(),
             batch_indices: Vec::new(),
             batch_requests: Vec::new(),
+            #[cfg(test)]
+            skipped_clean_every: 0,
         }
     }
 
@@ -101,7 +105,15 @@ impl Watch for Dirty {
         let mut pages = Vec::new();
         let mut all_every = true;
         while from < end {
-            let Some(held) = pengvin_linux::mem::reservation(from) else {
+            let (held, is_every) = if self.async_write_back {
+                pengvin_linux::mem::transact(|table| {
+                    let is_every = matches!(table.watched(from), Some((_, Faults::Every)));
+                    (table.reservation(from), is_every)
+                })
+            } else {
+                (pengvin_linux::mem::reservation(from), false)
+            };
+            let Some(held) = held else {
                 return Written::All;
             };
             let (base, stop) = (held.range.start, held.range.end.min(end));
@@ -125,6 +137,15 @@ impl Watch for Dirty {
             });
             if seen != Seen::Listed {
                 return Written::All;
+            }
+            // In a mixed run maybe_written covers only Every reservations; Afforded pages are listed by the kernel.
+            if is_every && !dirty::maybe_written(from, stop - from) && watches == dirty::watches() {
+                #[cfg(test)]
+                {
+                    self.skipped_clean_every += 1;
+                }
+                from = stop;
+                continue;
             }
             match dirty::drain(from, stop - from) {
                 Ok((found, every)) => {
@@ -391,8 +412,13 @@ mod tests {
         let modes = mem::transact(|table| [at, second].map(|page| table.watched(page).unwrap().1));
         assert_eq!(modes, [store_mode, Faults::Every]);
         assert_eq!(dirty.written(&mut run), Written::Pages(Vec::new()));
+        assert_eq!(dirty.skipped_clean_every, usize::from(async_write_back));
         write(at, &[7]);
         assert_eq!(dirty.written(&mut run), Written::Pages(vec![at as u64]));
+        assert_eq!(dirty.skipped_clean_every, 2 * usize::from(async_write_back));
+        write(second, &[7]);
+        assert_eq!(dirty.written(&mut run), Written::Pages(vec![second as u64]));
+        assert_eq!(dirty.skipped_clean_every, 2 * usize::from(async_write_back));
         crate::um::forget_asked(at..second);
         mem::unmap(at, PAGE).unwrap();
         mem::close(store).unwrap();

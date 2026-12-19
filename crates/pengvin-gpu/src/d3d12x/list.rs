@@ -2631,6 +2631,39 @@ impl CommandList {
         })
     }
 
+    fn hud_offset(&self, pso: &pipeline::PipelineState, call: DrawCall) -> Option<i32> {
+        if self.rtv_count != 1 || self.viewport_count != 1 || self.scissor_count != 1 {
+            return None;
+        }
+        let target = self.rtvs[0]?;
+        if !matches!(target.dxgi_format, 27..=29) {
+            return None;
+        }
+        let indexed = match call {
+            DrawCall::Indexed { count, instances: 1, .. } => Some(count),
+            DrawCall::Vertices { instances: 1, .. } => None,
+            _ => return None,
+        };
+        super::floating_ui::draw(
+            pso, target.native?, self.viewports[0], self.graphics_user[8], self.vertex_buffers[0], indexed,
+        )
+    }
+
+    fn sync_hud_state(&mut self, vk: &backend::VkBackend, dx: i32) {
+        let (viewport, rect) = (self.viewports[0], self.scissors[0]);
+        let width = viewport.width as i32;
+        let left = rect.offset.x.saturating_add(dx);
+        let right = left.saturating_add_unsigned(rect.extent.width).clamp(0, width);
+        self.viewports[0].x += dx as f32;
+        self.scissors[0].offset.x = left.clamp(0, width);
+        self.scissors[0].extent.width = (right - self.scissors[0].offset.x) as u32;
+        self.dynamic_dirty |= DYN_VIEWPORT | DYN_SCISSOR;
+        self.sync_dynamic_state(vk, false);
+        self.viewports[0] = viewport;
+        self.scissors[0] = rect;
+        self.dynamic_dirty |= DYN_VIEWPORT | DYN_SCISSOR;
+    }
+
     fn draw(&mut self, mesh: bool, call: DrawCall) {
         self.draws_recorded += 1;
         if self.cmd == 0 {
@@ -2717,14 +2750,6 @@ impl CommandList {
         {
             return;
         }
-        if !mesh && self.rtv_count == 1 && self.viewport_count == 1
-            && let Some(target) = self.rtvs[0]
-            && matches!(target.dxgi_format, 27..=29)
-            && let Some(image) = target.native
-            && let DrawCall::Indexed { count, instances: 1, .. } = call
-        {
-            super::floating_ui::draw(pso, image, self.viewports[0], self.graphics_user[8], self.vertex_buffers[0], count);
-        }
         if mesh && vk.mesh_via_compute() {
             self.draw_stream(vk, pso, call, quad_mask);
             return;
@@ -2735,7 +2760,11 @@ impl CommandList {
         } else {
             None
         };
-        self.sync_dynamic_state(vk, mesh);
+        if !mesh && let Some(dx) = self.hud_offset(pso, call) {
+            self.sync_hud_state(vk, dx);
+        } else {
+            self.sync_dynamic_state(vk, mesh);
+        }
         if !mesh {
             self.apply_restart(pso.strip_cut, call.indexed());
         }

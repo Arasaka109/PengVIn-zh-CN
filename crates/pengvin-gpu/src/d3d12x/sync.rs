@@ -616,6 +616,35 @@ fn release(freed: Vec<Kept>) {
     retire_submitted(freed);
 }
 
+pub(crate) fn progress(execution: &mut pengvin_core::diagnostics::gpu::Execution) {
+    use pengvin_core::diagnostics::gpu::{LANES as TOLD, Lane, Queue};
+    execution.recordings = OPENED.load(Ordering::Relaxed);
+    let retiring = RETIRED_COUNT.load(Ordering::Relaxed) + PENDING_SINCE_COUNT.load(Ordering::Relaxed);
+    execution.retiring = retiring.min(u32::MAX as usize) as u32;
+    let Some(vk) = backend::initialized() else {
+        return;
+    };
+    let clocks = CLOCKS.get().and_then(Option::as_ref);
+    for lane in 0..vk.lanes().clamp(1, LANES).min(TOLD) {
+        let family = vk.lane_family(lane);
+        let queue = if family == vk.graphics_family {
+            Queue::Graphics
+        } else if family == vk.transfer_family {
+            Queue::Transfer
+        } else if family == vk.compute_family {
+            Queue::Compute
+        } else {
+            Queue::Other
+        };
+        let clock = clocks.and_then(|clocks| clocks.lanes.get(lane));
+        execution.lanes.push(Lane {
+            queue,
+            submitted: clock.map_or_else(|| LAST[lane].load(Ordering::Acquire), |clock| clock.claimed.load(Ordering::Acquire)),
+            completed: clock.map(|clock| clock.read(vk).unwrap_or_else(|_| clock.completed.load(Ordering::Acquire))),
+        });
+    }
+}
+
 pub(crate) fn lane_reached(lane: usize) -> Option<Result<u64, VkResult>> {
     let clock = CLOCKS.get()?.as_ref()?.lanes.get(lane)?;
     Some(clock.read(backend::initialized()?))

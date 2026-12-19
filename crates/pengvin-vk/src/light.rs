@@ -244,6 +244,24 @@ pub(crate) fn rendered(width: u32, height: u32, hdr: bool) {
     }, now));
 }
 
+pub(crate) fn history() {
+    use pengvin_core::diagnostics::perf::shared::Gauge;
+    use pengvin_core::diagnostics::perf::title;
+    let generated = crate::vk::framegen::generated() + crate::vk::dlssg::generated_frames();
+    let Some(frame) = title::frame(generated) else {
+        return;
+    };
+    let budget = crate::d3d12x::accounts::cached_budget_sample();
+    title::gauge(Gauge::VramUsed, budget.vram_used);
+    title::gauge(Gauge::VramTotal, budget.vram_total);
+    title::gauge(Gauge::GttUsed, budget.gtt_used);
+    title::gauge(Gauge::GttTotal, budget.gtt_total);
+    title::gauge(Gauge::Evicted, budget.evicted_vram);
+    title::gauge(Gauge::Draws, crate::frame::drawn());
+    title::gauge(Gauge::Frames, frame);
+    title::gauges_done();
+}
+
 pub(crate) fn pacer(duration: u64, delay: u64) {
     if enabled() {
         send(Event::Gpu(Gpu {

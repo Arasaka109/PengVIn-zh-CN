@@ -242,6 +242,12 @@ export component Glyph inherits Path {
         : root.name == "info" ? "M 2 12 a 10 10 0 1 0 20 0 a 10 10 0 1 0 -20 0 M 12 16 V 12 M 12 8 h 0.01"
         : root.name == "box" ? "M 21 8 L 12 3 L 3 8 V 16 L 12 21 L 21 16 Z M 3 8 L 12 13 L 21 8 M 12 13 V 21"
         : root.name == "gauge" ? "M 12 14 L 16 10 M 3.34 19 a 10 10 0 1 1 17.32 0"
+        : root.name == "shield" ? "M 12 2.5 L 20 5.5 V 12 c 0 5 -3.4 8.2 -8 9.5 c -4.6 -1.3 -8 -4.5 -8 -9.5 V 5.5 Z"
+        : root.name == "flag" ? "M 5 22 V 3.5 M 5 4 H 19 L 15.5 9 L 19 14 H 5"
+        : root.name == "trash" ? "M 3 6 H 21 M 19 6 V 20 a 2 2 0 0 1 -2 2 H 7 a 2 2 0 0 1 -2 -2 V 6 M 8 6 V 4 a 2 2 0 0 1 2 -2 h 4 a 2 2 0 0 1 2 2 V 6 M 10 11 V 17 M 14 11 V 17"
+        : root.name == "image" ? "M 5 3 H 19 a 2 2 0 0 1 2 2 V 19 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 V 5 a 2 2 0 0 1 2 -2 Z M 9 7 a 2 2 0 1 0 0 4 a 2 2 0 1 0 0 -4 Z M 21 15 L 17.9 11.9 a 2 2 0 0 0 -2.8 0 L 6 21"
+        : root.name == "send" ? "M 22 2 L 11 13 M 22 2 L 15 22 L 11 13 L 2 9 Z"
+        : root.name == "eye-off" ? "M 3 3 L 21 21 M 10.6 5.1 A 10.8 10.8 0 0 1 12 5 c 5 0 8.5 3.5 10 7 a 13 13 0 0 1 -2.2 3.3 M 6.6 6.6 A 12.5 12.5 0 0 0 2 12 c 1.5 3.5 5 7 10 7 a 10.6 10.6 0 0 0 5.4 -1.5 M 9.9 9.9 a 3 3 0 0 0 4.2 4.2"
         : "";
 }
 
@@ -669,6 +675,51 @@ export component Slider inherits FocusScope {
             horizontal-alignment: right; vertical-alignment: center; accessible-role: AccessibleRole.none;
         }
     }
+}
+
+export component TextArea inherits Rectangle {
+    in property <bool> enabled: true;
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> error;
+    callback edited(string);
+    property <length> inset: Ink.space-3 + 2px;
+    min-height: 88px; background: Ink.control; border-radius: Ink.control-radius;
+    border-width: Ink.focus-visible && field.has-focus ? 2px : root.error || field.has-focus ? 1px : 0px;
+    border-color: Ink.focus-visible && field.has-focus ? Ink.focus : root.error ? Ink.warn : Ink.accent;
+    accessible-role: text-input; accessible-label: Locale.t(root.label); accessible-value: root.text;
+    TouchArea { mouse-cursor: MouseCursor.text; clicked => { field.focus(); } }
+    view := Flickable {
+        x: root.inset; y: Ink.space-2 + 2px; width: parent.width - root.inset * 2; height: parent.height - (Ink.space-2 + 2px) * 2;
+        content-width: self.width; content-height: max(self.height, field.preferred-height);
+        interactive: false;
+        field := TextInput { accessible-role: AccessibleRole.none;
+            width: parent.width; height: max(view.height, self.preferred-height);
+            text <=> root.text; color: root.enabled ? Ink.text : Ink.disabled; enabled: root.enabled;
+            font-size: Ink.body-size; single-line: false; wrap: word-wrap;
+            selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
+            cursor-position-changed(at) => {
+                if at.y + view.content-y < 0px { view.content-y = -at.y; }
+                else if at.y + 22px + view.content-y > view.height { view.content-y = view.height - at.y - 22px; }
+            }
+            edited => { root.edited(self.text); }
+        }
+    }
+    if root.text == "" && root.placeholder != "": Text {
+        x: view.x; y: view.y; width: view.width; text: Locale.t(root.placeholder);
+        color: Ink.disabled; font-size: Ink.body-size; wrap: word-wrap;
+    }
+}
+
+export enum Tone { quiet, accent, ok, warn }
+export component Badge inherits Rectangle {
+    in property <string> label;
+    in property <Tone> tone;
+    property <color> ink: root.tone == Tone.warn ? Ink.warn-text : root.tone == Tone.ok ? Ink.ok : root.tone == Tone.accent ? Ink.link : Ink.muted;
+    width: caption.preferred-width + Ink.space-2 * 2; height: 22px; border-radius: 11px;
+    background: root.ink.transparentize(86%);
+    caption := Text { text: Locale.t(root.label); color: root.ink; font-size: Ink.caption-size; font-weight: Ink.semibold; horizontal-alignment: center; vertical-alignment: center; }
 }
 
 // Compact status badge: tinted background, coloured label.

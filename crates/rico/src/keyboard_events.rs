@@ -1,5 +1,6 @@
 //! The title subscribes its event buffer (`+0x41c94d0`) to the first pad and none to the keyboard (registry slot 0); each RAGE device keeps a null-terminated subscriber list `{object, handler, next}` at `device+8`.
 
+pub mod controls;
 mod exclusive;
 mod listen;
 mod partial;
@@ -51,6 +52,7 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 unsafe extern "win64" fn relay(me: *mut c_void, event: *const Event) {
     // SAFETY: `me` is our leaked `Relay`; `event` the title's, for this call.
     let (me, e) = unsafe { (&*me.cast::<Relay>(), *event) };
+    controls::input(e.source >> 8, e.kind);
     flush(&e);
     static MENU_WAS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let menu_open = SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
@@ -1221,6 +1223,18 @@ fn prune_deep_held() {
     tracing::info!(target: "keyboard_events", keys = ?stale.iter().map(|k| format!("{k:#x}")).collect::<Vec<_>>(), "deep bind: keys held but physically up, released (a release was lost)");
 }
 
+fn report_phase(found: bool, control: bool, menu: bool) {
+    static POLLS: AtomicU32 = AtomicU32::new(0);
+    static FOCUSED: AtomicBool = AtomicBool::new(true);
+    if !pengvin_core::diagnostics::perf::title::on() {
+        return;
+    }
+    if POLLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(4) {
+        FOCUSED.store(pengvin_win32::window::focused(), Ordering::Relaxed);
+    }
+    pengvin_core::diagnostics::perf::title::input(found, control, menu, FOCUSED.load(Ordering::Relaxed));
+}
+
 // The fishing axes are active even before casting. Only the live Lure Fish
 // prompt asks for a circle while the grip and camera look are still active.
 fn lure_stick(bound: &[u32], mut prompts: impl Iterator<Item = DrawnPrompt>) -> bool {
@@ -1266,6 +1280,7 @@ fn watch_menus(base: usize) {
         prune_deep_held();
         let play = find_action(base, PLAY_ACTION, &mut play_ptr);
         if play == 0 {
+            report_phase(false, false, false);
             LURING.store(false, Ordering::Relaxed);
             continue;
         }
@@ -1362,6 +1377,9 @@ fn watch_menus(base: usize) {
             }
         }
 
+        if pengvin_core::diagnostics::perf::title::on() {
+            report_phase(true, action_active(play), menu);
+        }
         let menu_changed = IN_MENU.swap(menu, Ordering::Relaxed) != menu;
         let map_changed = IN_MAP.swap(map, Ordering::Relaxed) != map;
         if map_changed {
@@ -1580,6 +1598,7 @@ fn send_pad_event_now(object: usize, handler: Handler, source: u32, kind: u32, v
         extra: 0,
         value,
     };
+    controls::sent(&ev);
     // SAFETY: the title's event buffer handler locks object+8 internally before appending.
     unsafe { handler(object as *mut c_void, &ev) };
 }
@@ -1597,6 +1616,7 @@ fn flush(event: &Event) {
         return;
     };
     for ev in &events {
+        controls::sent(ev);
         // SAFETY: the title's event buffer handler locks object+8 internally before appending.
         unsafe { handler(object as *mut c_void, ev) };
     }
@@ -3904,6 +3924,9 @@ fn prompt_button(me: &Relay, key: u32, kind: u32) {
     let drives_it = prompt.and_then(|p| p.action).is_some_and(|id| key_drives(key, id));
     let busy = key != ESC && !drives_it && wanted.is_some() && key_busy(IMAGE.load(Ordering::Relaxed), key);
     let source = wanted.filter(|_| !busy);
+    if let Some(prompt) = prompt {
+        controls::prompted(prompt.action, prompt.source, busy);
+    }
     static SAID: AtomicU64 = AtomicU64::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 400 {
         tracing::info!(
@@ -4820,6 +4843,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
             extra: 0,
             value: final_val,
         };
+        controls::sent(&ev);
         // SAFETY: the title's handler with its own object and an event of the pad's form.
         unsafe { (me.handler)(me.object, &ev) };
     };
@@ -4918,6 +4942,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 }
                 let (source, value) = (sources[0].0, sources[0].2);
                 let chord = sources.len();
+                controls::resolved(id);
                 apply_press_many(&mut held, key, &sources, send);
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if cfg!(feature = "diagnostics") && SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
@@ -5450,6 +5475,14 @@ pub(crate) fn first_pad_source(action: usize) -> Option<u32> {
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     // SAFETY: as `read32` above, a pointer-sized field of the same objects.
     let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
+    pad_source(action, read32, read)
+}
+
+fn guarded_pad_source(action: usize) -> Option<u32> {
+    (action != 0).then(|| pad_source(action, read32, read)).flatten()
+}
+
+fn pad_source(action: usize, read32: impl Fn(usize) -> u32, read: impl Fn(usize) -> usize) -> Option<u32> {
     let n = read32(action + 4) as usize;
     let list = read(action + 8);
     if list == 0 || n > 64 {

@@ -503,10 +503,12 @@ impl Policy {
             let start = crate::light::start();
             self.clock.sleep_until(deadline);
             crate::light::Counter::Limiter.since(start);
+            pengvin_core::diagnostics::perf::title::held(deadline - arrived);
         }
         let mut st = self.state();
         if sim_wake != 0 && arrived >= sim_wake {
             crate::light::Counter::Work.add(arrived - sim_wake);
+            pengvin_core::diagnostics::perf::title::latency(arrived - sim_wake);
             st.record_work(arrived - sim_wake);
         }
         let at = arrived.max(deadline);
@@ -755,6 +757,7 @@ pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     if phase != PACE_WAIT || frame == u64::MAX {
         return false;
     }
+    pengvin_core::diagnostics::perf::title::step(pengvin_core::diagnostics::perf::Subsystem::Simulation);
     let start = crate::light::start();
     if start.is_some() { crate::light::simulation(); }
     match frame_start_running() {

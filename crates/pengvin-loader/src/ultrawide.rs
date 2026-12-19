@@ -2,7 +2,7 @@
 
 use crate::resolution;
 use std::ffi::c_void;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod rva {
     pub const PRESET_TABLE: usize = 0x615C0C0; // 5 entries of (w, h, fps, 1)
@@ -127,6 +127,8 @@ const HUD_MEM: usize = 0x2000;
 pub const STOCK_POOL_PAGES: usize = 0x2c60;
 
 static MENU_STATE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static CENTER_HUD: AtomicBool = AtomicBool::new(false);
+static HUD_BASE: AtomicUsize = AtomicUsize::new(0);
 static LIVE_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The applied output can differ from both the saved preset and the window.
@@ -147,6 +149,35 @@ fn publish_layout(rx: u32, ry: u32, uh: u32) {
 pub fn live_ui_height() -> Option<f32> {
     let h = LIVE_UI_HEIGHT.load(std::sync::atomic::Ordering::Acquire);
     (h >= 360).then_some(h as f32)
+}
+
+pub fn center_hud(enabled: bool) {
+    CENTER_HUD.store(enabled, Ordering::Relaxed);
+}
+
+pub fn hud_inset(width: u32, height: u32) -> Option<i32> {
+    if !CENTER_HUD.load(Ordering::Relaxed) {
+        return None;
+    }
+    let base = HUD_BASE.load(Ordering::Acquire);
+    if base == 0 || live_ui_height()? != height as f32 || live_output_aspect()? <= 16.0 / 9.0 {
+        return None;
+    }
+    let inset = ((width as f32 - height as f32 * 16.0 / 9.0) * 0.5).round();
+    if inset <= 0.0 {
+        return None;
+    }
+    const FRONTEND: usize = 0x984_8c01;
+    const LOADING: usize = 0x745_3ed0;
+    const LOCAL_PLAYER: usize = 0xab5_6e38;
+    const PAUSE_FLAGS: usize = 0xabb_e2e0;
+    let read = |rva, bytes: &mut [u8]| crate::title_read::read((base + rva) as u64, bytes);
+    let (mut player, mut loading, mut frontend, mut paused) = ([0; 8], [0; 4], [0], [0; 2]);
+    (read(LOCAL_PLAYER, &mut player) && player != [0; 8]
+        && read(LOADING, &mut loading) && loading == [0; 4]
+        && read(FRONTEND, &mut frontend) && frontend == [0]
+        && read(PAUSE_FLAGS, &mut paused) && paused == [0; 2])
+        .then_some(inset as i32)
 }
 
 type Patch = (usize, Vec<u8>, Vec<u8>);
@@ -817,19 +848,20 @@ fn boot_pools(
     let Some(x_cur) = read_img(base, heap(0x50), 8) else { return false };
     let orig_x = u64::from_le_bytes(x_cur.clone().try_into().unwrap());
     let mut x_size = orig_x;
-    const POOL_LIMIT: u64 = 0xfff0_0000;
+    const POOL_LIMIT: u64 = crate::pool_sizes::POOL_2_LARGEST_MB << 20;
     if let Some(px) = pool_px {
-        let mut raw_size = (x_size * px / (3840 * 2160) + 0xfffff) & !0xfffff;
-        if raw_size >= POOL_LIMIT && resolution::native_tall((rx, ry))
-            && let Some((mb, _)) = crate::pool_sizes::sized(u64::from(rx) * u64::from(ry))
+        let scaled = (orig_x * px / (3840 * 2160)).next_multiple_of(1 << 20);
+        x_size = scaled.min(POOL_LIMIT);
+        if scaled >= POOL_LIMIT
+            && let Some(mb) = crate::pool_sizes::output_pool_2_mb(u64::from(rx) * u64::from(ry))
         {
-            raw_size = mb << 20;
-        }
-        x_size = raw_size.min(POOL_LIMIT);
-        // Only redirect RT allocator directly to title memory when > 4 GB (e.g. native 8K)
-        if raw_size >= POOL_LIMIT {
-            patches.push((rva::RT_ALLOC_BRANCH1, hex("7514"), hex("eb14")));
-            patches.push((rva::RT_ALLOC_BRANCH2, hex("742c"), hex("9090")));
+            if resolution::native_tall((rx, ry)) {
+                x_size = (mb << 20).min(POOL_LIMIT);
+            }
+            if mb > crate::pool_sizes::POOL_2_LARGEST_MB {
+                patches.push((rva::RT_ALLOC_BRANCH1, hex("7514"), hex("eb14")));
+                patches.push((rva::RT_ALLOC_BRANCH2, hex("742c"), hex("9090")));
+            }
         }
     }
     if let Some((min_pool_2_mb, _)) = pool_min {
@@ -1184,6 +1216,7 @@ fn patch_for_size(
         }
     }
     publish_layout(rx, ry, uh);
+    HUD_BASE.store(base, Ordering::Release);
     *BOOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Boot {
         native_render,
         fsr_active,

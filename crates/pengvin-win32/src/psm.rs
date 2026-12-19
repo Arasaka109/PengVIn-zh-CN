@@ -134,6 +134,7 @@ pub fn end_title_then(why: &'static str, then: Then) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    pengvin_linux::crash::external::stage(pengvin_linux::crash::external::Stage::Exiting);
     *THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(then);
     let exit_by = Instant::now() + EXIT_DEADLINE;
     let constrain = constrained().clone();

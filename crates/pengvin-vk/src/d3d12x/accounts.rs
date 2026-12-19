@@ -487,7 +487,7 @@ pub fn heap_usage() -> Option<(u64, u64)> {
     Some((host_card, host_ram))
 }
 
-pub(crate) fn device_budget() -> Option<(u64, u64)> {
+pub fn device_budget() -> Option<(u64, u64)> {
     let ctx = crate::console_side::context()?;
     let props = &ctx.memory_properties;
     let (budgets, usages) = ctx.heap_budgets()?;

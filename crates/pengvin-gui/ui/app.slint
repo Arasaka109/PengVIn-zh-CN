@@ -1,5 +1,5 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
-import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Motion, Theme, Tone, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
 export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "std-widgets.slint";
@@ -9,11 +9,14 @@ import { ExperimentsPage } from "experiments.slint";
 import { Lab, Dashboard } from "experiment-model.slint";
 export { Lab, StudyShot, StudyFrame, StudyPass, Comparison, ExperimentGraph, ExperimentMetric, FrameStatus, ActivityRow, RunOffer, RunResult, StudioMachine, RunStatus, RunSteps, Dashboard, ExperimentViews, ExperimentNav, ExperimentDetail, AdminRun, AdminExperiment, Destination, IndexRow } from "experiment-model.slint";
 import { ShaderCard, ShaderTotals } from "shaders.slint";
-export { Ink, Theme, Locale, RunStat, RunFact, RunScene, FrameBand }
+import { Privacy, PrivacyPage, Permission, Record, LocalFile, FieldRow, DataRow } from "privacy.slint";
+import { Reports, ReportsPage, ReviewModal, DataModal, ReportItem, Note, TeamMessage, Cover, Offer } from "reports.slint";
+export { Privacy, Permission, Record, LocalFile, FieldRow, DataRow, Reports, ReportItem, Note, TeamMessage, Cover, Offer }
+export { Ink, Theme, Tone, Locale, RunStat, RunFact, RunScene, FrameBand }
 export { AskWindow } from "ask.slint";
 export { ShaderWindow, ShaderTotals } from "shaders.slint";
 
-export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, dev }
+export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, dev, privacy, reports }
 export enum Activity { idle, playing, setting-up, updating, previewing, benchmarking }
 export enum ControllerFamily { disconnected, xbox, play-station, nintendo }
 export global Nav {
@@ -931,6 +934,31 @@ component FoldersButton inherits Pressable {
     }
 }
 
+component ReportButton inherits Pressable {
+    width: self.preferred-width;
+    height: 40px;
+    preferred-width: report-row.preferred-width + 2px;
+    accessible-role: button; accessible-label: "Report a problem";
+    feedback: false;
+    focus-ring: false;
+    activate => { App.navigate(Page.reports); }
+    Rectangle {
+        border-radius: 20px;
+        background: parent.hovered ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
+        border-color: Ink.focus;
+        drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000050;
+        transform-scale: parent.pressed ? Motion.press-scale : 1;
+        animate transform-scale { duration: Motion.press; easing: Motion.ease-out; enabled: Ink.motion; }
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        report-row := HorizontalLayout {
+            padding-left: Ink.space-3 + 2px; padding-right: Ink.space-3 + 2px; spacing: Ink.space-2;
+            VerticalLayout { alignment: center; Glyph { name: "flag"; colour: Ink.muted; } }
+            Text { text: "Report a problem"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
+        }
+    }
+}
+
 // Bottom-left Home requirements indicator: frosted glass icon only (check, warning, or cross); clicking opens ChecksModal.
 component ChecksStatusButton inherits Pressable {
     width: 40px;
@@ -1295,9 +1323,14 @@ component HomePage inherits Rectangle {
                 if App.headline != "" && App.activity != Activity.playing: ChecksStatusButton {}
                 FluxerButton {}
             }
-            FoldersButton {
+            folders := FoldersButton {
                 x: parent.width - self.width - Ink.page-padding;
                 y: parent.height - self.height - Ink.space-5;
+                opacity: root.card;
+            }
+            ReportButton {
+                x: folders.x - self.width - Ink.space-2;
+                y: folders.y;
                 opacity: root.card;
             }
     }
@@ -1558,6 +1591,7 @@ component SettingsPage inherits Rectangle {
             Action { label: "Updates and rollback"; icon: "download"; activate => { App.navigate(Page.updates); } }
             Action { label: "Previews"; icon: "code"; activate => { App.navigate(Page.dev); } }
             Action { label: "Diagnostics"; icon: "activity"; activate => { App.navigate(Page.logs); } }
+            Action { label: "Privacy"; icon: "shield"; activate => { App.navigate(Page.privacy); } }
         }
         HorizontalLayout {
             spacing: Ink.space-5; vertical-stretch: 1;
@@ -2494,6 +2528,15 @@ component LogsPage inherits Rectangle {
                         }
                     }
                 }
+                if App.show-diagnostics || Privacy.dumps: VerticalLayout {
+                    padding: Ink.space-2; spacing: Ink.space-2;
+                    HorizontalLayout {
+                        spacing: Ink.space-2;
+                        Text { text: "Local crash dumps"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; horizontal-stretch: 1; }
+                        Toggle { checked: Privacy.dumps; label: "Local crash dumps"; toggled(on) => { Privacy.allow("dumps", on); } }
+                    }
+                    Text { text: "Saved on this PC and may contain personal data."; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+                }
                 HorizontalLayout { padding: Ink.space-2;
                     Action { label: "Open folder"; icon: "folder"; kind: ActionKind.quiet; horizontal-stretch: 1; enabled: App.logs-folder != ""; activate => { App.open(App.logs-folder); } } }
             }
@@ -3345,6 +3388,11 @@ export component AppWindow inherits Window {
     // Each part's progress, 1 once the opening is over. On another page only the shell's fade counts.
     pure function part(run: float) -> float { root.intro-done ? 1 : root.intro-home ? run : root.shell-run }
     property <float> shell: root.intro-done ? 1 : root.intro-home ? 1 : root.shell-run;
+    property <bool> notices: App.activity != Activity.playing && App.page != Page.privacy && App.page != Page.reports && App.page != Page.bindings;
+    property <bool> notice-changed: root.notices && Privacy.changed && !Privacy.notice-hidden;
+    property <bool> notice-news: root.notices && !root.notice-changed && Reports.news-id != "";
+    property <bool> notice-offer: root.notices && !root.notice-changed && !root.notice-news && Reports.offer-title != "";
+    property <bool> notice-invite: root.notices && !root.notice-changed && !root.notice-news && !root.notice-offer && Privacy.invite && !Privacy.changed && !Privacy.notice-hidden;
     // A click anywhere the launcher does not take ends the opening.
     if !root.intro-over: TouchArea { clicked => { root.intro-done = true; } }
     VerticalLayout {
@@ -3357,6 +3405,27 @@ export component AppWindow inherits Window {
             }
             VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismissed-update = App.update-offer; } } }
             VerticalLayout { alignment: center; Action { label: "Update and restart"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } } }
+        }
+        if root.notice-changed: Banner {
+            icon: "shield"; tone: Ink.warn; title: "Privacy settings changed";
+            detail: Privacy.added == 1 ? "This version records 1 new field." : Privacy.added > 1 ? "This version records " + Privacy.added + " new fields." : "Review your sharing permissions.";
+            VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { Privacy.notice-hidden = true; Privacy.dismiss(); } } }
+            VerticalLayout { alignment: center; Action { label: "Review"; kind: ActionKind.primary; activate => { Privacy.view = 2; App.navigate(Page.privacy); } } }
+        }
+        if root.notice-news: Banner {
+            icon: "flag"; tone: Ink.accent; title: Reports.news-title; detail: Reports.news-detail;
+            VerticalLayout { alignment: center; Action { label: "Dismiss"; kind: ActionKind.quiet; activate => { Reports.dismiss-news(); } } }
+            VerticalLayout { alignment: center; Action { label: "Open report"; kind: ActionKind.primary; activate => { Reports.open-news(); } } }
+        }
+        if root.notice-offer: Banner {
+            icon: "flag"; tone: Ink.accent; title: Reports.offer-title; detail: Reports.offer-detail;
+            VerticalLayout { alignment: center; Action { label: "Dismiss"; kind: ActionKind.quiet; activate => { Reports.dismiss-offer(); } } }
+            VerticalLayout { alignment: center; Action { label: "Report it"; kind: ActionKind.primary; activate => { Reports.take-offer(); } } }
+        }
+        if root.notice-invite: Banner {
+            icon: "shield"; tone: Ink.accent; title: "Help find regressions"; detail: "Share performance and crash data from your sessions. Off until you turn it on.";
+            VerticalLayout { alignment: center; Action { label: "Not now"; kind: ActionKind.quiet; activate => { Privacy.notice-hidden = true; Privacy.dismiss(); } } }
+            VerticalLayout { alignment: center; Action { label: "Choose what to share"; kind: ActionKind.primary; activate => { App.navigate(Page.privacy); } } }
         }
         Rectangle { vertical-stretch: 1;
             opacity: root.shell;
@@ -3376,6 +3445,16 @@ export component AppWindow inherits Window {
             if App.page == Page.logs: PageIn { LogsPage {} }
             if App.page == Page.captures: PageIn { CapturesPage {} }
             if App.page == Page.updates: PageIn { UpdatesPage {} }
+            if App.page == Page.privacy: PageIn { PrivacyPage {
+                report => { App.navigate(Page.reports); }
+                back => { App.navigate(Page.settings); }
+                erased => { Reports.clear-draft(); }
+            } }
+            if App.page == Page.reports: PageIn { ReportsPage {
+                free: App.free;
+                privacy => { App.navigate(Page.privacy); }
+                back => { App.navigate(Page.settings); }
+            } }
             if App.page == Page.experiments || Lab.ready || Dashboard.available: PageIn {
                 visible: App.page == Page.experiments;
                 if Lab.intro: ExperimentsIntro {}
@@ -3434,6 +3513,12 @@ export component AppWindow inherits Window {
         width: parent.width; height: parent.height;
     }
     if App.cleanup-open: CleanupModal {
+        width: parent.width; height: parent.height;
+    }
+    if Reports.review-open: ReviewModal {
+        width: parent.width; height: parent.height;
+    }
+    if Reports.sheet-open: DataModal {
         width: parent.width; height: parent.height;
     }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no

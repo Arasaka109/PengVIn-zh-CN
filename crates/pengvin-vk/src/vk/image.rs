@@ -607,12 +607,25 @@ struct LetGo {
     at: u64,
     len: u64,
     how: &'static str,
+    destroyed: bool,
     frame: u64,
     mip: u32,
     width: u32,
     height: u32,
     mips: u32,
     format: u32,
+}
+
+pub struct LetGone {
+    pub destroyed: bool,
+    pub frames_since: u64,
+    pub text: String,
+}
+
+impl std::fmt::Display for LetGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 fn note_let_go(entry: LetGo) {
@@ -628,28 +641,22 @@ fn covering(ring: &std::collections::VecDeque<LetGo>, at: u64, len: u64, most: u
     ring.iter().rev().filter(|e| e.at < end && e.at.saturating_add(e.len) > at).take(most).copied().collect()
 }
 
-pub fn let_go_over(at: u64, len: u64) -> Option<Vec<String>> {
+pub fn let_go_over(at: u64, len: u64) -> Option<Vec<LetGone>> {
     let ring = match LET_GO.try_lock() {
         Ok(ring) => ring,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
+    let now = crate::frame::current();
     let found = covering(&ring, at, len, 4)
         .into_iter()
-        .map(|e| {
-            format!(
+        .map(|e| LetGone {
+            destroyed: e.destroyed,
+            frames_since: now.saturating_sub(e.frame),
+            text: format!(
                 "{} at {:#x}+{:#x} in frame {} (now {}): an image of {}x{}, {} levels, dxgi format {}, kept from level {}",
-                e.how,
-                e.at,
-                e.len,
-                e.frame,
-                crate::frame::current(),
-                e.width,
-                e.height,
-                e.mips,
-                e.format,
-                e.mip
-            )
+                e.how, e.at, e.len, e.frame, now, e.width, e.height, e.mips, e.format, e.mip
+            ),
         })
         .collect();
     Some(found)
@@ -1997,6 +2004,7 @@ impl NativeImage {
             at,
             len,
             how,
+            destroyed: true,
             frame: crate::frame::current(),
             mip: 0,
             width: self.desc.width,
@@ -2282,6 +2290,7 @@ impl NativeImage {
             at,
             len: bytes,
             how: if hidden { "levels let go" } else { "levels let go, their pages kept (hiding them failed)" },
+            destroyed: false,
             frame: crate::frame::current(),
             mip,
             width: self.desc.width,

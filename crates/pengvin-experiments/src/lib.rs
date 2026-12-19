@@ -27,6 +27,7 @@ use crate::model::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
+use pengvin_link::{hosts, official};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -62,6 +63,8 @@ enum Command {
     Host {
         #[arg(long)]
         key_file: Option<PathBuf>,
+        #[arg(long, value_name = "RECEIVER_ID")]
+        diagnostics: Option<iroh::EndpointId>,
     },
     Run {
         source: String,
@@ -672,15 +675,6 @@ impl Spec {
         Ok((exp, inputs))
     }
 }
-fn hosts() -> impl Iterator<Item = iroh::EndpointId> {
-    include_str!("../hosts")
-        .lines()
-        .filter_map(|s| s.split_whitespace().next())
-        .map(|s| s.parse().expect("invalid experiment host"))
-}
-fn official() -> Result<iroh::EndpointId> {
-    hosts().next().context("no experiments host configured")
-}
 fn export(value: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -978,7 +972,11 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
             .enable_all()
             .build()
     };
-    if let Command::Host { key_file } = cli.command {
+    if let Command::Host {
+        key_file,
+        diagnostics,
+    } = cli.command
+    {
         storage::folder(&path)?;
         let key: iroh::SecretKey = match key_file {
             Some(file) => std::fs::read_to_string(file)?.trim().parse()?,
@@ -988,8 +986,16 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
             !signing::authorities().any(|signer| signer == key.public()),
             "Use a separate network key"
         );
+        if let Some(id) = diagnostics {
+            ensure!(
+                id != key.public()
+                    && !hosts().any(|host| host == id)
+                    && !signing::authorities().any(|signer| signer == id),
+                "Use a separate diagnostics key"
+            );
+        }
         confinement::restrict(&path)?;
-        return runtime()?.block_on(host::serve(path, key));
+        return runtime()?.block_on(host::serve(path, key, diagnostics));
     }
     let repo = cli.checkout.unwrap_or(std::env::current_dir()?);
     runtime()?.block_on(dispatch(cli.command, path, repo, services))

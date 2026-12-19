@@ -1,6 +1,7 @@
 mod arena;
 mod benchmark;
 mod census;
+mod diagnostics;
 #[cfg(feature = "launcher")]
 mod dev_builds;
 mod fg_replay;
@@ -65,6 +66,8 @@ enum Command {
 Settings come from ~/.config/PengVIn/config.toml, then its [profile.NAME], then the flags.
 Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game files, 14 another run holds the lock, 15 the bench's route did not finish, 130 interrupted.")]
     Run(run::Args),
+    #[command(about = "Review diagnostic permissions and manage reports.")]
+    Diagnostics(diagnostics::Cli),
     /// Run the scripted benchmark and export its evidence.
     Benchmark(benchmark::cli::Cli),
     #[command(about = "Run a measurement request inside the isolated runtime.")]
@@ -310,6 +313,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         }
         Command::Measure { request } => return benchmark::cli::measure(request),
         Command::Run(args) => return Ok(run::run(args)),
+        Command::Diagnostics(cli) => { cli.run()?; return Ok(ExitCode::SUCCESS); }
         Command::FgReplay(args) => {
             fg_replay::run(args)?;
             return Ok(ExitCode::SUCCESS);
@@ -400,6 +404,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Title { handoff_fd, channel_fd, title_args } => {
             let handoff: run::TitleHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;
             let _ = CHANNEL.set(run::channel::Channel::adopt(channel_fd));
+            if let Some(diagnostics) = handoff.diagnostics {
+                diagnostics.install();
+            }
             if let Some(inputs) = handoff.instruments {
                 if !inputs.points.is_empty() {
                     pengvin_loader::route::scene::on_dwell(|entering| {
@@ -456,6 +463,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_gpu::d3d12x::dispatch_time::select(game, &handoff.compute).map_err(anyhow::Error::msg)?;
             }
             let play = handoff.benchmark.as_ref().is_none_or(|bench| bench.interactive);
+            if play && !handoff.measurement && handoff.settings.dev.script.route.is_none() {
+                diagnostics::enable_marking();
+            }
             if let Some(benchmark) = handoff.benchmark {
                 let installed = run::channel::install_benchmark(&benchmark, CHANNEL.get().expect("title channel"));
                 if let Err(error) = installed {

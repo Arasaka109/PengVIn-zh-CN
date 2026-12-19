@@ -528,6 +528,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.small_objects" => Rule::Choice(&["default", "fewer", "fewest"]),
         "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
         "display.hud_scale" => Rule::Number,
+        "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
         | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
         "display.aspect_ratio" => Rule::Choice(&["auto", "16:9", "16:10", "21:9", "32:9", "4:3", "3:2"]),
@@ -689,6 +690,14 @@ pub(crate) fn title_build_id(settings: &Settings) -> Option<String> {
     let bytes = std::fs::read(game.join(crate::run::plan::GAME_EXE)).ok()?;
     let image = pengvin_pe::ImageInfo::parse(&bytes).ok()?;
     Some(benchmark_title_build_id(&image))
+}
+
+pub(crate) fn adapter(name: &str) -> Option<String> {
+    fact(Some(name.to_owned()), &identity_secrets())
+}
+
+pub(crate) fn processor(cpuinfo: &str) -> Option<String> {
+    fact(cpu_name(cpuinfo), &identity_secrets())
 }
 
 fn cpu_name(cpuinfo: &str) -> Option<String> {

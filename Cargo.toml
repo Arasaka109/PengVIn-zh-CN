@@ -27,6 +27,7 @@ publish = false
 [workspace.dependencies]
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
 # Internal crates
+pengvin-link = { path = "crates/pengvin-link", default-features = false }
 pengvin-experiments = { path = "crates/pengvin-experiments" }
 pengvin-core = { path = "crates/pengvin-core" }
 pengvin-pe = { path = "crates/pengvin-pe" }

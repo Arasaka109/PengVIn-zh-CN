@@ -26,6 +26,16 @@ impl WindowPosition {
             Self::Crossing => "crossing the window's edge",
         }
     }
+
+    pub(crate) fn fact(self) -> pengvin_core::diagnostics::gpu::Position {
+        use pengvin_core::diagnostics::gpu::Position;
+        match self {
+            Self::Below => Position::Below,
+            Self::Inside => Position::Inside,
+            Self::Above => Position::Above,
+            Self::Crossing => Position::Crossing,
+        }
+    }
 }
 
 impl ShadowKind {
@@ -33,6 +43,14 @@ impl ShadowKind {
         match self {
             Self::Low => "SMEM shadow",
             Self::High => "SMEM high alias",
+        }
+    }
+
+    pub(crate) fn fact(self) -> pengvin_core::diagnostics::gpu::Alias {
+        use pengvin_core::diagnostics::gpu::Alias;
+        match self {
+            Self::Low => Alias::Shadow,
+            Self::High => Alias::High,
         }
     }
 }

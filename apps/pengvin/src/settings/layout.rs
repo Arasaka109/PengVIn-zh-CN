@@ -97,6 +97,7 @@ rows! {
             "display.fov_first_person_foot" Both Live,
             "display.fov_first_person_vehicle" Both Live,
             "display.hud_scale" Both Live,
+            "display.hud_placement" Both Live,
             "display.minimap_zoom" Both Live,
         ],
         "HDR": [
@@ -157,6 +158,7 @@ rows! {
         "Controls": [
             "input.keyboard_mouse" Both NextLaunch,
             "input.key_binds" Launcher NextLaunch,
+            "input.mark_key" Launcher NextLaunch,
             "input.style" Hidden NextLaunch,
         ],
         "Mouse": [

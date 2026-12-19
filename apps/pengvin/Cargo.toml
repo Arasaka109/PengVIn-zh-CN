@@ -8,6 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+schemars = "1"
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+zstd = { version = "0.13", default-features = false }
+pengvin-link = { workspace = true, features = ["ring"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "fs"] }
 base64 = "0.22"
 pengvin-core.workspace = true
 pengvin-pe.workspace = true

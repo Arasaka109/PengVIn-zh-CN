@@ -53,54 +53,78 @@ pub(super) fn draw(
     viewport: VkViewport,
     table: u32,
     vertex: [u32; 4],
-    count: u32,
-) {
-    let Some((_, shader, _)) = pso.graphics_programs().and_then(|p| p.first()) else {
-        return;
-    };
-    // Scaleform's packed shapes use a colour transform followed by two
-    // clip-space rows. The texture descriptors precede the constant buffer.
+    indexed: Option<u32>,
+) -> Option<i32> {
+    let (_, shader, _) = pso.graphics_programs()?.first()?;
     let program = shader.program_id();
-    let textures = match (program, vertex[1] >> 16) {
-        (0xe58f_701e, 12) => 3, // depth-tested world markers
-        (0xcc5e_dfab, 12) => 2,
-        (0x0e08_8a3f, 12) => 1,
-        (0x417d_49da, 16) => 0,
-        _ => return,
+    let (textures, batch_rows) = match (program, vertex[1] >> 16) {
+        (0xe58f_701e, 12) => (3, None),
+        (0xcc5e_dfab, 12) => (2, None),
+        (0x0e08_8a3f, 12) => (1, None),
+        (0x417d_49da, 16) => (0, None),
+        (0xd851_6a29, 16) => (0, Some(96)),
+        (0x1b9c_2eb1, 12) => (0, Some(48)),
+        _ => return None,
     };
-    if !crate::frame_generation_running() || table == 0 {
-        return;
+    let tracking = batch_rows.is_none() && indexed.is_some() && crate::frame_generation_running();
+    let screen_space = textures <= 1
+        && viewport.x == 0.0
+        && viewport.width == image.width as f32
+        && viewport.height.abs() == image.height as f32;
+    let inset = if screen_space {
+        pengvin_loader::ultrawide::hud_inset(image.width, image.height)
+    } else {
+        None
+    };
+    if table == 0 || (!tracking && inset.is_none()) {
+        return None;
     }
     let table = table as usize;
-    let Some(cb) = read::<[u32; 4]>(table + textures * 32) else {
-        return;
-    };
-    if cb[3] != 0x2403c || !matches!(cb[2], 4 | 6) {
-        return;
+    let cb = read::<[u32; 4]>(table + textures * 32)?;
+    let valid_rows = batch_rows.map_or(matches!(cb[2], 4 | 6), |rows| cb[2] == rows);
+    if cb[3] != 0x2403c || !valid_rows {
+        return None;
     }
-    let Some((address, _, 16)) = decode_vsharp_range(cb) else {
-        return;
+    let (address, _, 16) = decode_vsharp_range(cb)? else {
+        return None;
     };
-    let Some(rows) = read::<[f32; 8]>(address as usize + 32) else {
-        return;
-    };
-    // The leading texture identifies the sprite. Solid shapes instead
-    // use their index count. Repeated shapes also have to match spatially.
-    let texture = if textures == 0 {
-        count
-    } else {
-        let Some(id) = read::<u32>(table) else { return };
-        id
-    };
-    let (center, size) = bounds(viewport, rows);
-    if !center.into_iter().chain(size).all(f32::is_finite) || size[0] <= 2.0 || size[1] <= 2.0 {
-        return;
+    let transform = read::<[f32; 8]>(address as usize + 32)?;
+    let (mut center, size) = bounds(viewport, transform);
+    if !center.into_iter().chain(size).all(f32::is_finite) {
+        return None;
     }
-    let element = Element {
-        key: (program, texture),
-        center,
-        size,
-    };
+    let offset = inset.and_then(|dx| {
+        let edge = 0.0..viewport.height.abs() * (4.0 / 9.0);
+        if edge.contains(&center[0]) {
+            Some(dx)
+        } else if edge.contains(&(viewport.width - center[0])) {
+            Some(-dx)
+        } else {
+            None
+        }
+    });
+    if tracking && size[0] > 2.0 && size[1] > 2.0 {
+        let texture = if textures == 0 {
+            indexed
+        } else {
+            read::<u32>(table)
+        };
+        if let Some(texture) = texture {
+            center[0] += offset.unwrap_or_default() as f32;
+            track(
+                image,
+                Element {
+                    key: (program, texture),
+                    center,
+                    size,
+                },
+            );
+        }
+    }
+    offset
+}
+
+fn track(image: NativeImageHandle, element: Element) {
     let frame = crate::frame::current();
     let mut batches = BATCHES.lock().unwrap();
     if let Some(batch) = batches.iter_mut().find(|b| b.image == image.image) {

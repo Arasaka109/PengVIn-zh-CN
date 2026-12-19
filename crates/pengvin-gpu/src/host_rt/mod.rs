@@ -3777,16 +3777,17 @@ fn hidden_let_go(start: u64, len: u64, by: hidden::Ended) {
     }
 }
 
-pub(crate) fn report_fault(at: u64, len: u64) {
-    let Some(Some(runtime)) = RUNTIME.get() else { return };
+pub(crate) fn report_fault(at: u64, len: u64) -> Option<Vec<pengvin_core::diagnostics::gpu::Owner>> {
+    use pengvin_core::diagnostics::gpu::Owner;
+    let Some(Some(runtime)) = RUNTIME.get() else { return Some(Vec::new()) };
     let Ok(engine) = runtime.engine.try_lock() else {
         tracing::error!("device fault: ray tracing builder busy, its buffers not checked");
-        return;
+        return None;
     };
-    let mut found = false;
-    let mut check = |kind: &str, start: u64, bytes: u64| {
+    let mut owners = Vec::new();
+    let mut check = |owner: Owner, kind: &str, start: u64, bytes: u64| {
         if at < start.saturating_add(bytes) && start < at.saturating_add(len) {
-            found = true;
+            owners.push(owner);
             tracing::error!(
                 address = format_args!("{at:#x}"), kind, start = format_args!("{start:#x}"), bytes,
                 "device fault: possible fault range overlaps a ray tracing allocation"
@@ -3795,19 +3796,20 @@ pub(crate) fn report_fault(at: u64, len: u64) {
     };
     for ring in [&engine.scratch, &engine.staging, &engine.decode_tables] {
         for (kind, buf) in ring.buffers() {
-            check(kind, buf.device_address, buf.size);
+            check(Owner::RayTracingBuffer, kind, buf.device_address, buf.size);
         }
     }
     for tlas in engine.tlases.values() {
-        check("TLAS", tlas.as_obj.bda, tlas.as_obj.size);
+        check(Owner::RayTracingTlas, "TLAS", tlas.as_obj.bda, tlas.as_obj.size);
     }
     for entry in engine.blases.values() {
-        check("BLAS", entry.as_obj.bda, entry.as_obj.size);
+        check(Owner::RayTracingBlas, "BLAS", entry.as_obj.bda, entry.as_obj.size);
     }
-    if !found {
+    if owners.is_empty() {
         tracing::error!(address = format_args!("{at:#x}"),
             "device fault: no overlap with current ray tracing structures or retained ring buffers");
     }
+    Some(owners)
 }
 
 pub(crate) fn run_ends() {

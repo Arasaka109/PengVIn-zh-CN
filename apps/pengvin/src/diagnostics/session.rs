@@ -1,0 +1,537 @@
+use std::os::fd::RawFd;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use pengvin_core::diagnostics::{
+    Envelope, Environment, Outcome, Payload, PerformanceReport, SCHEMA, Stability, gpu::Title,
+    perf::Performance,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{Consent, Runtime, crash, environment, gpu, home, marker, perf, storage};
+use crate::run::{
+    self, Session, TitleHandoff, channel::Message, child::Exit, driver::Gpu, failure::Failure,
+    plan::Plan, spec::Spec,
+};
+
+#[derive(Serialize, Deserialize)]
+pub struct Handoff {
+    frames: Option<RawFd>,
+    crash: Option<RawFd>,
+    stability: bool,
+}
+
+fn device_fault(title: &Title) {
+    if let Some(channel) = crate::CHANNEL.get() {
+        channel.send(&Message::GpuFault {
+            title: Box::new(title.clone()),
+        });
+    }
+}
+
+impl Handoff {
+    pub fn install(self) {
+        if let Some(fd) = self.frames
+            && let Err(error) = perf::attach(fd)
+        {
+            tracing::warn!(%error,"Performance capture unavailable");
+        }
+        if self.stability || self.frames.is_some() {
+            environment::install();
+        }
+        if self.stability {
+            pengvin_gpu::d3d12x::on_device_fault(device_fault);
+        }
+        if let Some(fd) = self.crash
+            && let Err(error) = pengvin_linux::crash::external::install(fd)
+        {
+            tracing::warn!(%error, "Crash capture unavailable");
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Logs {
+    performance: Option<String>,
+    stability: Option<String>,
+    environment: Arc<Mutex<Environment>>,
+    pending: Arc<Mutex<Vec<marker::Mark>>>,
+    started: Instant,
+    shaders_ms: Option<u32>,
+}
+
+fn elapsed_ms(start: Instant) -> u32 {
+    start.elapsed().as_millis().min(u32::MAX as u128) as u32
+}
+
+fn envelope(environment: Environment, payload: Payload) -> Envelope {
+    Envelope {
+        schema: SCHEMA,
+        environment: Some(environment),
+        payload,
+    }
+}
+
+fn stability(outcome: Outcome) -> Stability {
+    Stability {
+        duration_secs: 0,
+        shaders_ms: None,
+        startup_ms: None,
+        first_frame_ms: None,
+        exit_code: None,
+        signal: None,
+        outcome,
+        crash: None,
+        gpu: None,
+    }
+}
+
+impl Logs {
+    fn snapshot(&self) -> Environment {
+        self.environment
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record(&self, id: &str, payload: Payload, complete: bool) {
+        if let Err(error) = storage::checkpoint(id, &envelope(self.snapshot(), payload), complete) {
+            tracing::warn!(%error,"Could not save diagnostics");
+        }
+    }
+
+    fn save_marks(&self, collector: &perf::Collector, force: bool) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        let now = pengvin_core::diagnostics::perf::shared::now_ns();
+        let cutoff = now.saturating_sub(5_000_000_000);
+        let ready = pending
+            .extract_if(.., |mark| force || mark.at_ns <= cutoff)
+            .collect::<Vec<_>>();
+        drop(pending);
+        if ready.is_empty() {
+            return;
+        }
+        let Some(clip) = collector.marked() else {
+            return;
+        };
+        let dir = home().join("evidence");
+        if super::private(&dir).is_err() {
+            return;
+        }
+        for mark in ready {
+            if mark.id.len() > 64
+                || !mark.id.starts_with("mark-")
+                || !mark
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-')
+            {
+                continue;
+            }
+            let save = || -> anyhow::Result<()> {
+                let mut out = tempfile::NamedTempFile::new_in(&dir)?;
+                serde_json::to_writer(
+                    out.as_file_mut(),
+                    &serde_json::json!({"mark":mark,"incident":clip}),
+                )?;
+                out.persist_noclobber(dir.join(format!("{}-frames.json", mark.id)))?;
+                Ok(())
+            };
+            if let Err(error) = save() {
+                tracing::warn!(%error,"Could not save marked frames");
+            }
+        }
+    }
+
+    fn performance(&self, current: Performance, complete: bool) {
+        if let Some(id) = &self.performance {
+            let previous = if complete {
+                environment::previous(&self.snapshot(), &current)
+            } else {
+                None
+            };
+            self.record(
+                id,
+                Payload::Performance(PerformanceReport {
+                    current,
+                    previous,
+                    complete,
+                }),
+                complete,
+            );
+        }
+    }
+
+    fn stability(&self, mut report: Stability, complete: bool) {
+        if let Some(id) = &self.stability {
+            report.duration_secs = self.started.elapsed().as_secs() as u32;
+            report.shaders_ms = self.shaders_ms;
+            self.record(id, Payload::Stability(report), complete);
+        }
+    }
+
+    fn update(&self, stats: &perf::Collector, report: &mut Stability) {
+        report.startup_ms = stats.first_gameplay_ms();
+        report.first_frame_ms = stats.first_frame_ms();
+        if let Some(hz) = stats.refresh_hz() {
+            self.environment
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refresh_hz = Some(hz);
+        }
+    }
+}
+
+struct Worker {
+    send: mpsc::Sender<i32>,
+    join: JoinHandle<Option<perf::Collector>>,
+}
+
+pub struct Recorder {
+    consent: Consent,
+    logs: Logs,
+    crash: Option<Arc<crash::Collector>>,
+    worker: Option<Worker>,
+    finished: bool,
+}
+
+fn supervise(
+    rx: mpsc::Receiver<i32>,
+    logs: Logs,
+    mut frames: Option<perf::Collector>,
+    faults: Option<Arc<crash::Collector>>,
+) -> Option<perf::Collector> {
+    let pid = rx.recv().ok()?;
+    if pid <= 0 {
+        return None;
+    }
+    if let Some(stats) = &mut frames {
+        stats.watch(pid as u32);
+    }
+    let mut last = Instant::now();
+    let mut perf_saved = None;
+    let mut captured = false;
+    let cadence = Duration::from_millis(150);
+    loop {
+        if let Some(faults) = &faults {
+            faults.serve(cadence);
+            if !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                break;
+            }
+        } else if !matches!(
+            rx.recv_timeout(cadence),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            break;
+        }
+        if let Some(stats) = &mut frames {
+            let hang = if faults.as_ref().is_some_and(|collector| collector.exiting()) {
+                stats.drain();
+                None
+            } else {
+                stats.poll()
+            };
+            if let Some(faults) = &faults {
+                if let Some(hang) = hang {
+                    captured = faults.hang(hang.gpu);
+                } else if captured && stats.stall().is_none() {
+                    faults.recovered();
+                    captured = false;
+                }
+            }
+            if stats.marks() > 0 {
+                logs.save_marks(stats, false);
+            }
+        }
+        if last.elapsed() >= Duration::from_secs(60) {
+            let mut report = stability(Outcome::Incomplete);
+            if let Some(stats) = &mut frames {
+                logs.update(stats, &mut report);
+                if perf_saved.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(300)) {
+                    logs.performance(stats.summary(), false);
+                    perf_saved = Some(Instant::now());
+                }
+            }
+            if frames.is_none()
+                && let Some(faults) = &faults
+            {
+                report.first_frame_ms = faults.first_frame_ms();
+            }
+            logs.stability(report, false);
+            last = Instant::now();
+        }
+    }
+    frames
+}
+
+impl Recorder {
+    pub fn refused(failure: &Failure) {
+        if matches!(failure, Failure::Locked(_)) {
+            return;
+        }
+        let Ok(p) = storage::preferences() else {
+            return;
+        };
+        if !p.effective().stability {
+            return;
+        }
+        let mut report = stability(Outcome::StartupFailed);
+        report.exit_code = Some(i32::from(failure.code()));
+        let env = Environment {
+            revision: crate::revision::COMMIT.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            dirty: crate::revision::DIRTY,
+            ..Default::default()
+        };
+        let body = envelope(env, Payload::Stability(report));
+        if let Ok(id) = storage::begin(&p, "stability", &body) {
+            let _ = storage::checkpoint(&id, &body, true);
+        }
+    }
+
+    pub fn start(session: &Session) -> Option<Self> {
+        let prefs = storage::preferences().ok()?;
+        let consent = prefs.effective();
+        if consent == Consent::default() {
+            return None;
+        }
+        let started = Instant::now();
+        if let Ok(db) = storage::open() {
+            let _ = storage::recover(&db);
+        }
+        let env = if consent.performance || consent.stability {
+            environment::initial(session)
+        } else {
+            Environment::default()
+        };
+        let stability = if consent.stability {
+            storage::begin(
+                &prefs,
+                "stability",
+                &envelope(
+                    env.clone(),
+                    Payload::Stability(stability(Outcome::Incomplete)),
+                ),
+            )
+            .ok()
+        } else {
+            None
+        };
+        let logs = Logs {
+            performance: None,
+            stability,
+            environment: Arc::new(Mutex::new(env)),
+            pending: Arc::default(),
+            started,
+            shaders_ms: None,
+        };
+        Some(Self {
+            consent,
+            logs,
+            crash: None,
+            worker: None,
+            finished: false,
+        })
+    }
+
+    pub fn shaders_done(&mut self, started: Instant) {
+        self.logs.shaders_ms = Some(elapsed_ms(started));
+    }
+
+    pub fn arm(&mut self, spec: &mut Spec<TitleHandoff>, plan: &Plan) {
+        let Ok(prefs) = storage::preferences() else {
+            return;
+        };
+        let current = prefs.effective();
+        let stability = current.stability && self.logs.stability.is_some();
+        let dumps = current.dumps && self.consent.dumps;
+        if stability || dumps {
+            let options = crash::Options {
+                exe: plan.exe.clone(),
+                game: plan.game.exe(),
+                mods: plan.settings.title.mods.as_ref().map(|m| m.to_path_buf()),
+                dumps: dumps.then(|| home().join("evidence")),
+            };
+            self.crash = crash::Collector::prepare(options)
+                .map(Arc::new)
+                .map_err(|error| tracing::warn!(%error,"Crash capture unavailable"))
+                .ok();
+        }
+        let frames = if current.performance && self.consent.performance {
+            perf::Collector::create().ok().and_then(|frames| {
+                let initial = PerformanceReport {
+                    current: Performance::default(),
+                    previous: None,
+                    complete: false,
+                };
+                self.logs.performance = storage::begin(
+                    &prefs,
+                    "performance",
+                    &envelope(self.logs.snapshot(), Payload::Performance(initial)),
+                )
+                .ok();
+                self.logs.performance.as_ref().map(|_| frames)
+            })
+        } else {
+            None
+        };
+        if stability
+            && frames.is_none()
+            && let Some(collector) = &self.crash
+        {
+            collector.observe_startup();
+        }
+        let handoff = Handoff {
+            frames: frames.as_ref().map(|c| c.fd()),
+            crash: self.crash.as_ref().map(|c| c.fd()),
+            stability,
+        };
+        if handoff.frames.is_none() && handoff.crash.is_none() && !stability {
+            return;
+        }
+        let (send, rx) = mpsc::channel();
+        let logs = self.logs.clone();
+        let faults = self.crash.clone();
+        match pengvin_linux::thread::spawn(
+            pengvin_linux::thread::Class::Background,
+            "diagnostic-recorder",
+            0,
+            move || supervise(rx, logs, frames, faults),
+        ) {
+            Ok(join) => {
+                self.worker = Some(Worker { send, join });
+                spec.inherit.extend(handoff.frames);
+                spec.inherit.extend(handoff.crash);
+                spec.handoff.diagnostics = Some(handoff);
+            }
+            Err(error) => tracing::warn!(%error,"Could not start diagnostic recorder"),
+        }
+    }
+
+    pub fn spawned(&self, pid: i32) {
+        if let Some(faults) = &self.crash {
+            faults.attach(pid);
+        }
+        if let Some(w) = &self.worker {
+            let _ = w.send.send(pid);
+        }
+    }
+
+    pub fn heard(&self, message: &Message, cards: &[Gpu]) {
+        if let Message::Diagnostic(Runtime::Mark(mark)) = message
+            && self.logs.performance.is_some()
+        {
+            self.logs
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(mark.clone());
+        } else if (self.logs.performance.is_some() || self.logs.stability.is_some())
+            && matches!(message, Message::Diagnostic(_))
+        {
+            let mut env = self
+                .logs
+                .environment
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            environment::observe(&mut env, message, cards);
+        }
+    }
+
+    fn stop(&mut self) -> Option<perf::Collector> {
+        let worker = self.worker.take()?;
+        drop(worker.send);
+        worker.join.join().ok().flatten()
+    }
+
+    pub fn finish(mut self, exit: Exit, outcome: run::Outcome, evidence: &gpu::Evidence<'_>) {
+        self.finished = true;
+        let mut frames = self.stop();
+        if let Some(stats) = &mut frames {
+            stats.drain();
+            if stats.stall().is_none()
+                && let Some(collector) = &self.crash
+            {
+                collector.recovered();
+            }
+        }
+        let gpu = if self.logs.stability.is_some() {
+            gpu::collect(evidence)
+        } else {
+            None
+        };
+        let outcome = match outcome {
+            run::Outcome::Exited => Outcome::Exited,
+            run::Outcome::Failed => Outcome::Failed,
+            run::Outcome::Killed => Outcome::Killed,
+            run::Outcome::Interrupted => Outcome::Interrupted,
+            run::Outcome::DeviceLost => Outcome::DeviceLost,
+        };
+        let mut report = stability(outcome);
+        match exit {
+            Exit::Code(code) => report.exit_code = Some(code),
+            Exit::Signal(signal) => report.signal = Some(signal),
+        }
+        report.gpu = gpu;
+        if let Some(collector) = self.crash.take() {
+            if frames.is_none() {
+                report.first_frame_ms = collector.first_frame_ms();
+            }
+            let details = collector.finish(&crash::Ended {
+                code: report.exit_code,
+                signal: report.signal,
+                requested: run::child::stopped(),
+                gpu: outcome == Outcome::DeviceLost,
+                oom: evidence.kernel.out_of_memory,
+            });
+            if let Some(path) = details.minidump.as_ref() {
+                tracing::info!(kind=?details.kind,"Captured a local crash dump");
+                if super::dumps_allowed() {
+                    let save = || -> std::io::Result<()> {
+                        use std::io::Write;
+                        let mut out = tempfile::NamedTempFile::new_in(home().join("evidence"))?;
+                        out.write_all(details.detail.as_bytes())?;
+                        out.persist_noclobber(path.with_extension("txt"))?;
+                        Ok(())
+                    };
+                    if let Err(error) = save() {
+                        tracing::warn!(%error,"Could not save the crash details");
+                    }
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            report.crash = details.crash;
+        }
+        if let Some(frames) = frames {
+            self.logs.update(&frames, &mut report);
+            self.logs.save_marks(&frames, true);
+            let abnormal = report.crash.is_some()
+                || report.gpu.is_some()
+                || !matches!(outcome, Outcome::Exited | Outcome::Interrupted);
+            self.logs.performance(frames.finish(abnormal), true);
+        }
+        self.logs.stability(report, true);
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stop();
+            let outcome = if run::child::stopped() {
+                Outcome::Interrupted
+            } else {
+                Outcome::StartupFailed
+            };
+            self.logs.stability(stability(outcome), true);
+            if let Some(id) = &self.logs.performance {
+                let _ = storage::erase(Some(id));
+            }
+        }
+    }
+}

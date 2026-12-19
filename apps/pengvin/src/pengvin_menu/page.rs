@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
 
+use crate::diagnostics::marker;
 use crate::tree_lod;
 use crate::graphics_ui::{GROUPS, KEYS};
 use crate::revision::{BRANCH as GIT_BRANCH, COUNT as GIT_COUNT, DATE as COMMIT_DATE, SHORT as GIT_HASH};
@@ -172,6 +173,7 @@ const H_SEC_ADVANCED: u32 = 0x5056_0112;
 const H_SEC_CONTROLS: u32 = 0x5056_0113;
 const H_SEC_MOUSE: u32 = 0x5056_0114;
 const H_SEC_MANGOHUD: u32 = 0x5056_0115;
+const H_SEC_REPORT: u32 = 0x5056_0117;
 const H_OPT_SHOW_ADVANCED: u32 = 0x5056_043e;
 const H_DESC_SHOW_ADVANCED: u32 = 0x5056_043f;
 
@@ -299,6 +301,12 @@ const H_OPT_RUN_BENCHMARK: u32 = 0x5056_060b;
 const H_DESC_RUN_BENCHMARK: u32 = 0x5056_060c;
 const H_OPT_MODS_EMPTY: u32 = 0x5056_0610;
 const H_DESC_MODS_EMPTY: u32 = 0x5056_0611;
+const H_OPT_MARK: u32 = 0x5056_0612;
+const H_DONE_MARK: u32 = 0x5056_0613;
+const H_DESC_MARK: u32 = 0x5056_0614;
+const H_OPT_CONTROLS: u32 = 0x5056_0615;
+const H_END_CONTROLS: u32 = 0x5056_0616;
+const H_DESC_CONTROLS: u32 = 0x5056_0617;
 const H_DIS_BENCHMARK: u32 = 0x5056_070e;
 const H_DIS_FRAME_GEN: u32 = 0x5056_070f;
 const H_DIS_RT_NOT_LOADED: u32 = 0x5056_0710;
@@ -320,6 +328,8 @@ const H_DIS_NEED_FSR4: u32 = 0x5056_0718;
 pub const ACT_LOG_DIAG: u32 = 0x5056_a003;
 const ACT_CAPTURE: u32 = 0x5056_a006;
 const ACT_RUN_BENCHMARK: u32 = 0x5056_a005;
+const ACT_MARK: u32 = 0x5056_a007;
+const ACT_CONTROLS: u32 = 0x5056_a008;
 
 const ABOUT: [(u32, u32); 4] = [
     (H_OPT_ABOUT_VER, H_DESC_ABOUT_VER),
@@ -358,6 +368,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_SEC_ABOUT, b"PENGVIN\0"),
     (H_SEC_RUNTIME, b"DIAGNOSTICS\0"),
     (H_SEC_BENCHMARK, b"BENCHMARK\0"),
+    (H_SEC_REPORT, b"REPORT A PROBLEM\0"),
     (H_SEC_PERF_HUD, b"PERFORMANCE OVERLAY\0"),
     (H_SEC_MANGOHUD, b"MANGOHUD\0"),
     (H_SEC_GAME, b"GAME\0"),
@@ -392,6 +403,12 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_OPT_RUN_BENCHMARK, b"Run benchmark\0"),
     (H_DESC_RUN_BENCHMARK, b"Plays a fixed scene and records performance.\0"),
     (H_DIS_BENCHMARK, b"Benchmark unavailable.\0"),
+    (H_OPT_MARK, b"Mark This Moment\0"),
+    (H_DONE_MARK, b"Moment Marked\0"),
+    (H_DESC_MARK, b"Saves this moment for a problem report you review after playing.\0"),
+    (H_OPT_CONTROLS, b"Record Controls\0"),
+    (H_END_CONTROLS, b"Finish Recording\0"),
+    (H_DESC_CONTROLS, b"Records what your buttons do in the title for up to 60 seconds, never what you type.\0"),
 
     (H_OPT_WIN_MODE, b"Window Mode\0"),
     (H_DESC_WIN_MODE, b"Fullscreen or windowed.\0"),
@@ -2001,6 +2018,16 @@ fn handle_action_hash(h: u32) -> bool {
             pengvin_gpu::light::toggle();
             true
         }
+        ACT_MARK => {
+            if !marker::marked() {
+                marker::mark(marker::Origin::Menu);
+            }
+            true
+        }
+        ACT_CONTROLS => {
+            marker::record_controls();
+            true
+        }
         ACT_LOG_DIAG => {
             let base = GAME_BASE.load(Ordering::Relaxed);
             let opens = PAGE_OPEN_COUNT.load(Ordering::Relaxed);
@@ -3174,6 +3201,8 @@ static LIVE_TEXT: AtomicU32 = AtomicU32::new(0);
 fn live_state() -> u32 {
     1 | ((draft::window_mode() as u32) << 1)
         | (u32::from(pengvin_gpu::light::capturing()) << 5)
+        | (u32::from(marker::marked()) << 6)
+        | (u32::from(marker::recording()) << 7)
         | (u32::from(pengvin_gpu::frame_generation_can_run()) << 2)
         | (u32::from(config::frame_generation()) << 3)
 }
@@ -3288,7 +3317,8 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
 pub(super) fn queue_native_action(hash: u32) -> bool {
     let is_known = matches!(
         hash,
-        ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_MOD_NAV_BACK | ACT_MOD_NAV_CONFLICTS
+        ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_MARK | ACT_CONTROLS
+            | ACT_MOD_NAV_BACK | ACT_MOD_NAV_CONFLICTS
     ) || mod_button_config_id(hash).is_some()
         || mod_hotkey_action_id(hash).is_some()
         || mod_nav_open_index(hash).is_some();
@@ -3904,6 +3934,16 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
         LIVE_STATE.store(live_state(), Ordering::Relaxed);
         match tab_id {
             TAB_GENERAL_ID => {
+                if marker::available() {
+                    let report = get_sec(items, &SectionKey { hash: H_SEC_REPORT, sort_order: 120 });
+                    let title = if marker::marked() { H_DONE_MARK } else { H_OPT_MARK };
+                    let about = marker::key().map_or(H_DESC_MARK, |key| {
+                        mod_text_hash(&format!("Saves this moment for a problem report you review after playing. {key} marks during play."))
+                    });
+                    push_item_to_section(base, report, new_action_item(title, about, ACT_MARK, None));
+                    let title = if marker::recording() { H_END_CONTROLS } else { H_OPT_CONTROLS };
+                    push_item_to_section(base, report, new_action_item(title, H_DESC_CONTROLS, ACT_CONTROLS, None));
+                }
                 let benchmark = get_sec(items, &SectionKey { hash: H_SEC_BENCHMARK, sort_order: 110 });
                 push_item_to_section(base, benchmark, new_benchmark_item(benchmark_availability()));
                 let game = get_sec(items, &SectionKey { hash: H_SEC_GAME, sort_order: 100 });
@@ -3935,6 +3975,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                     push_item_to_section(base, s2, new_int_item(gameplay_fov::title_hash(cam), gameplay_fov::desc_hash(cam), sid, gameplay_fov::index_of_degrees(degrees), 0, gameplay_fov::OPTIONS as i32 - 1, 1, false, 0));
                 }
                 push_item_to_section(base, s2, new_float_item(H_OPT_HUD, H_DESC_HUD, SID_HUD, draft::hud_scale(), 0.8, 1.5, 0.05, false, 0));
+                push_listed(base, s2, "display.hud_placement");
                 if super::hook::minimap_zoom_available() {
                     push_item_to_section(base, s2, new_int_item(H_OPT_MINIMAP_ZOOM, H_DESC_MINIMAP_ZOOM, SID_MINIMAP_ZOOM, draft::minimap_zoom(), 1, 10, 1, false, 0));
                 }

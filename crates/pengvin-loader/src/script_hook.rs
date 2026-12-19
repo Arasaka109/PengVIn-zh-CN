@@ -897,6 +897,7 @@ struct Hook {
     /// The camera natives are bound: each tick gives frame generation the rendered camera.
     camera: bool,
     holdable: bool,
+    phases: bool,
     probe: Option<std::sync::Mutex<Probe>>,
 }
 
@@ -919,10 +920,13 @@ fn hold_again(hook: &Hook) {
     if !crate::route::flight::settled(armed) {
         return;
     }
-    hook.stub.hold();
+    if !hook.phases {
+        hook.stub.hold();
+    }
     HELD.store(true, Ordering::SeqCst);
     crate::route::flight::stand_down();
     if crate::route::flight::asks() == asks {
+        pengvin_core::diagnostics::perf::title::benchmark(false);
         tracing::info!("script hook: held again after the benchmark");
     } else {
         crate::route::flight::activate();
@@ -1105,6 +1109,7 @@ extern "win64" fn script_tick(thread: usize) {
             crate::route::flight::disarm();
             tracing::error!("script hook: the tick panicked; no more ticks");
             hook.stub.hold();
+            pengvin_core::diagnostics::perf::title::benchmark(false);
             BUSY.store(false, Ordering::Release);
         }
     }
@@ -1455,10 +1460,41 @@ pub(crate) fn with_current_script_thread<R>(thread: usize, run: impl FnOnce() ->
     run()
 }
 
+static PHASES_FRAME: AtomicU32 = AtomicU32::new(0);
+
+fn phases_due(frame: u32) -> bool {
+    frame.wrapping_sub(PHASES_FRAME.load(Ordering::Relaxed)) >= 8
+}
+
+const PHASE_NATIVES: [Native; 5] = [
+    Native::GetIsLoadingScreenActive,
+    Native::IsLoadSceneActive,
+    Native::IsPlayerSwitchInProgress,
+    Native::IsScreenFadedIn,
+    Native::IsCutscenePlaying,
+];
+
+fn read_phases(natives: &Natives<'_>, frame: u32, ped: bool) {
+    PHASES_FRAME.store(frame, Ordering::Relaxed);
+    let flag = |native: Native| natives.call(native, &mut Cells([0; 16]), 0, 1).0[0] & 0xff != 0;
+    let cutscene = flag(Native::IsCutscenePlaying);
+    let loading = !ped
+        || flag(Native::GetIsLoadingScreenActive)
+        || flag(Native::IsLoadSceneActive)
+        || flag(Native::IsPlayerSwitchInProgress)
+        || (!cutscene && !flag(Native::IsScreenFadedIn));
+    pengvin_core::diagnostics::perf::title::script(loading, cutscene);
+}
+
 fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExit> {
     // SAFETY: reads of the title's globals (in `.data`) and of this thread's block.
     unsafe {
         let frame = ((hook.base + FRAME_NUMBER) as *const u32).read_volatile();
+        let parked = hook.phases && HELD.load(Ordering::SeqCst);
+        if parked && !phases_due(frame) {
+            hook.stub.last_frame().store(frame, Ordering::Relaxed);
+            return None;
+        }
         let block = crate::title_tls::title_block()?;
         let current = (block + TLS_SCRIPT_THREAD) as *mut usize;
         let was = current.read();
@@ -1516,6 +1552,11 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
             id.write(thread_id);
         }
         TICK_SINCE.store(process_ms() as u64 + 1, Ordering::Relaxed);
+        if parked {
+            read_phases(&natives, frame, ped != 0);
+            hook.stub.last_frame().store(frame, Ordering::Relaxed);
+            return None;
+        }
         static WORLD_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
         static MOD_TICK_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
         let tick_world = WORLD_FRAME.swap(frame, Ordering::Relaxed) != frame;
@@ -1549,6 +1590,15 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         let keep_unlatched = observer_wants_more || mod_spawn_active || (player_due && !player_ready);
         let mod_done = !mods_ticking || mod_owns || MOD_TICK_FRAME.load(Ordering::Relaxed) == frame;
         let flight = hook.flight && crate::route::flight::requested();
+        let capture = tick_world && pengvin_core::diagnostics::perf::title::on();
+        if capture {
+            if !flight {
+                pengvin_core::diagnostics::perf::title::benchmark(false);
+            }
+            if hook.phases && phases_due(frame) {
+                read_phases(&natives, frame, ped != 0);
+            }
+        }
         if !flight && !keep_unlatched && mod_done {
             hook.stub.last_frame().store(frame, Ordering::Relaxed);
         }
@@ -1583,6 +1633,9 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 }
                 let (active, looking, exit) =
                     crate::route::flight::tick(frame, ped != 0, &natives, tick_world);
+                if capture {
+                    pengvin_core::diagnostics::perf::title::benchmark(active || !crate::route::flight::settled(false));
+                }
                 if tick_world
                     && ped != 0
                     && exit.is_none()
@@ -1724,16 +1777,17 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     let presence_natives = presence_for_hook.is_some() || seat;
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
-    // With nothing else ticking, the hook goes in held: the stub never calls in until a run is asked for.
-    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && !presence_natives && asi.is_none()
-        && !camera;
-    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && !presence_natives && asi.is_none()
-        && !session && !camera {
+    let phases = pengvin_core::diagnostics::perf::title::on();
+    let idle = flight.is_none() && tour.is_none() && scene.is_none() && !presence_natives && asi.is_none() && !camera;
+    let held = !downtown && idle && (session || phases);
+    let lone = held && !session;
+    if !downtown && idle && !held {
         return;
     }
     let route_natives = |flight: bool| {
         downtown
             || flight
+            || lone
             || presence_natives
             || asi.is_some()
             || tour.as_ref().is_some_and(crate::route::tour::Switches::sets_camera)
@@ -1749,10 +1803,11 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
                 downtown,
                 route_natives: route_natives(flight.is_some() || session),
                 presence: presence_natives,
-                asi: asi.is_some(),
+                asi: asi.is_some() || lone,
                 flight: flight.is_some() || session,
                 camera,
                 held,
+                phases,
             },
             probe,
         )
@@ -1774,6 +1829,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
                     asi: asi.is_some(),
                     flight: false, camera,
                     held: false,
+                    phases,
                 }, None)
         };
     }
@@ -1796,6 +1852,9 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             if let Some(show) = presence_for_hook {
                 crate::presence::start(show);
             }
+        }
+        Err(why) if lone => {
+            tracing::warn!("performance capture: no loading or cutscene phases: script hook not installed: {why:#}")
         }
         Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, presence_natives,
             asi.is_some(),
@@ -1873,6 +1932,7 @@ struct Modes {
     flight: bool,
     camera: bool,
     held: bool,
+    phases: bool,
 }
 
 unsafe fn install(
@@ -1889,6 +1949,7 @@ unsafe fn install(
         flight,
         camera,
         held,
+        phases,
     } = modes;
     if info.timestamp != TIMESTAMP {
         bail!(
@@ -1952,23 +2013,38 @@ unsafe fn install(
     });
     let active = active.chain(extra_menu)
         .chain(RICO_NATIVES.iter().take(if player { RICO_NATIVES.len() } else { 0 }));
+    let required = active.clone().count();
+    let reads = LOADING_NATIVES
+        .iter()
+        .chain(&STARTUP_NATIVES)
+        .filter(|native| phases && !(flight || downtown || checking_view) && PHASE_NATIVES.contains(&native.0));
+    let active = active.chain(reads);
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
     let title_functions = functions(base, pdata);
     let found = find_handlers(bytes, text_range.clone(), &title_functions, &ids);
     let mut handlers = [0; TOTAL_NATIVES];
     let mut refused = Vec::new();
-    for (&(native, name, _, expected), found) in active.zip(found) {
+    let mut unread = Vec::new();
+    for (index, (&(native, name, _, expected), found)) in active.zip(found).enumerate() {
+        let missing = if index < required { &mut refused } else { &mut unread };
         match found {
             Ok(at) if at == expected => handlers[native as usize] = base + at,
-            Ok(at) => refused.push(format!(
+            Ok(at) => missing.push(format!(
                 "{name} found at +{at:#x}, 1.0.2.1 has it at +{expected:#x}"
             )),
-            Err(why) => refused.push(format!("{name}: {why}")),
+            Err(why) => missing.push(format!("{name}: {why}")),
         }
     }
     if !refused.is_empty() {
         bail!("natives not found as expected: {}", refused.join("; "));
     }
+    if !unread.is_empty() {
+        tracing::warn!(
+            "performance capture: no loading or cutscene phases: natives not found as expected: {}",
+            unread.join("; ")
+        );
+    }
+    let phases = phases && unread.is_empty();
     let probe = probe.and_then(|probe| {
         if !flight || !geometry_probe::matches_candidate_build(bytes, &text_range, info) {
             tracing::warn!("geometry probe: the flight or candidate build signature did not match");
@@ -2047,7 +2123,9 @@ unsafe fn install(
         unsafe { Stub::build_with_head(base + site, base + FRAME_NUMBER, tick, expected.len())? };
     let at = stub.entry();
     if held {
-        stub.hold();
+        if !phases {
+            stub.hold();
+        }
         HELD.store(true, Ordering::Release);
     }
     let hook = HOOK.get_or_init(|| Hook {
@@ -2061,11 +2139,12 @@ unsafe fn install(
         flight,
         camera,
         holdable: held,
+        phases,
         probe,
     });
     // SAFETY: no title thread runs yet (the caller's promise).
     unsafe { hook.stub.patch()? };
-    tracing::info!(held, "script hook: installed at title+{site:#x} (stub at {at:#x})");
+    tracing::info!(held, phases, "script hook: installed at title+{site:#x} (stub at {at:#x})");
     watch(base);
     Ok(())
 }
@@ -2089,6 +2168,7 @@ pub(crate) unsafe fn ensure_mod_tick(base: usize, info: &pengvin_pe::ImageInfo) 
                     flight: false,
                     camera: false,
                     held: false,
+                    phases: pengvin_core::diagnostics::perf::title::on(),
                 },
                 None,
             )?;

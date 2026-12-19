@@ -11,6 +11,8 @@ pub(crate) use mods::keep_one_kerosene;
 #[cfg(test)]
 pub(crate) use mods::kerosene_test_library;
 mod notices;
+mod privacy;
+mod reports;
 mod transfer;
 pub(crate) mod preferences;
 pub(crate) mod shaders;
@@ -164,6 +166,7 @@ struct App {
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
     mods: RefCell<mods::Shelf>,
     transfer: RefCell<Option<transfer::Dialog>>,
+    desk: RefCell<reports::Desk>,
 }
 
 thread_local! {
@@ -367,6 +370,7 @@ impl App {
         }
         self.fill();
         self.fill_mods(None);
+        self.show_draft();
     }
 
     fn fill(&self) {
@@ -1321,6 +1325,7 @@ impl App {
         self.drain();
         let app = self.app();
         let restart = matches!(&done, Done::Updated(Ok(Updated::To(_)))) && !stopped;
+        let recorded = matches!(&done, Done::Played | Done::Benchmarked(_));
         let closing = {
             let mut state = self.state.borrow_mut();
             self.update_timer.stop();
@@ -1328,9 +1333,18 @@ impl App {
             state.watch = None;
             state.progress = 0.0;
             match done {
-                Done::Played | Done::SetUp(_, Ok(())) => {}
+                Done::Played => {}
+                Done::SetUp(step, Ok(())) => self.desk.borrow_mut().mended(Some(step)),
                 Done::SetUp(_, Err(_)) if stopped => state.output.line("cancelled"),
                 Done::SetUp(step, Err(failure)) => {
+                    let trouble = reports::Trouble::new(
+                        Some(step),
+                        &app.get_job(),
+                        "",
+                        &failure,
+                        &state.output,
+                    );
+                    self.desk.borrow_mut().failed(trouble);
                     state.output.line(&format!("pengvin: {failure}"));
                     state.failed = Some((step, failure));
                 }
@@ -1345,6 +1359,7 @@ impl App {
                     app.set_message(s("Preview failed. See the build log."));
                 }
                 Done::Updated(Ok(updated)) => {
+                    self.desk.borrow_mut().mended(None);
                     state.notices.check = Check::Current;
                     app.set_has_install(true);
                     app.set_has_shortcut(install::has_shortcut());
@@ -1358,6 +1373,15 @@ impl App {
                 }
                 Done::Updated(Err(_)) if stopped => app.set_update_message(s("Update cancelled")),
                 Done::Updated(Err(failure)) => {
+                    let target = app.get_update_progress().target;
+                    let trouble = reports::Trouble::new(
+                        None,
+                        &app.get_job(),
+                        &target,
+                        &failure,
+                        &state.output,
+                    );
+                    self.desk.borrow_mut().failed(trouble);
                     updates::failure(&app, &state.output, &failure);
                     state.output.line(&format!("pengvin: {failure}"));
                 }
@@ -1387,6 +1411,7 @@ impl App {
         self.fill_steps();
         self.fill_benchmarks();
         self.fill_dev();
+        self.show_draft();
         if app.get_page() == Page::Captures && !closing { self.fill_captures(false); }
         if closing {
             let _ = slint::quit_event_loop();
@@ -1395,6 +1420,9 @@ impl App {
                 self.restart();
             }
             self.refresh();
+            if recorded {
+                self.read_diagnostics(true);
+            }
         }
     }
 
@@ -1850,6 +1878,8 @@ impl App {
         self.wire_bindings();
         self.wire_transfer();
         self.wire_mods();
+        self.wire_privacy();
+        self.wire_reports();
         let app = self.app();
         let me = self.clone();
         app.on_navigate(move |page| {
@@ -1883,6 +1913,7 @@ impl App {
                 }
                 Page::Mods => me.fill_mods(None),
                 Page::Captures => me.fill_captures(false),
+                Page::Privacy | Page::Reports => me.read_diagnostics(false),
                 Page::Setup => me.show_output(),
                 Page::Updates => {
                     me.show_output();
@@ -2526,7 +2557,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         surface.save(&path)?;
         println!("{}", path.display());
     }
-    Ok(())
+    reports::screenshots(app, surface, folder)
 }
 
 /// The launcher's state around its window, wired to it and with the parts that never change filled in.
@@ -2542,6 +2573,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     let app = Rc::new(App {
         bindings: RefCell::default(),
         transfer: RefCell::default(),
+        desk: RefCell::default(),
         mods: RefCell::new(mods::Shelf::new(pengvin_core::paths::mods())),
         capture: RefCell::default(),
         ui,
@@ -2672,6 +2704,8 @@ fn opened(args: Args) -> Result<(), String> {
             app.ui.invoke_play_intro();
         }
     }
+    app.desk.borrow_mut().live = true;
+    app.read_diagnostics(true);
     let controllers = Rc::new(RefCell::new(None));
     let running = controllers.clone();
     let window = app.ui.as_weak();

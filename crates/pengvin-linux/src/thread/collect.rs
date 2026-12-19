@@ -165,7 +165,9 @@ extern "C" fn on_collect(_: c_int, info: *mut siginfo_t, uc: *mut c_void) {
     // SAFETY: the kernel's signal frame; errno is this thread's.
     unsafe {
         let errno = *libc::__errno_location();
-        answer(&*info, &*(uc as *const ucontext_t));
+        if !crate::crash::external::answer(&*info, &*(uc as *const ucontext_t)) {
+            answer(&*info, &*(uc as *const ucontext_t));
+        }
         *libc::__errno_location() = errno;
     }
 }
@@ -392,13 +394,13 @@ struct QueueInfo {
 
 const _: () = assert!(size_of::<QueueInfo>() == size_of::<siginfo_t>());
 
-fn send(pid: libc::pid_t, tid: i32, sig: c_int, value: u64) -> Result<(), i32> {
+pub(crate) fn send(pid: libc::pid_t, tid: i32, sig: c_int, value: u64) -> Result<(), i32> {
     let info = QueueInfo {
         signo: sig,
         errno: 0,
         code: libc::SI_QUEUE,
         _pad: 0,
-        pid,
+        pid: std::process::id() as libc::pid_t,
         uid: crate::sys::uid(),
         value,
         _rest: [0; 128 - 32],

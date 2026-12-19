@@ -2,14 +2,12 @@ mod clock;
 mod drain;
 mod kernel;
 mod opcode;
-mod lines;
 mod mapped;
 mod modules;
 mod perf;
 mod sink;
 mod streams;
 mod system;
-mod unwind;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +21,7 @@ use std::time::Duration;
 use pengvin_probe::Region;
 
 use crate::format::{Rows, Writer};
+use crate::{lines, unwind};
 use crate::names::Names;
 use crate::schema::{self, SWITCH_IN, SWITCH_OUT, SWITCH_PREEMPTED};
 

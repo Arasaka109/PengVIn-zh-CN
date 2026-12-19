@@ -23,6 +23,10 @@ struct Stored {
     #[serde(default)]
     experiments_seen: bool,
     #[serde(default)]
+    evidence_seen: u64,
+    #[serde(default)]
+    report_states: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     fluxer_dismissed: bool,
     /// Off until it has been tried: updates remove cargo's earlier builds of PengVIn's crates
     /// before building (`install.sh --clean-builds`). Set only by editing gui.json for now.
@@ -42,6 +46,8 @@ impl Default for Stored {
             profile: None,
             gpu: None,
             experiments_seen: false,
+            evidence_seen: 0,
+            report_states: std::collections::BTreeMap::new(),
             fluxer_dismissed: false,
             clean_builds: false,
             card_dismissed: None,
@@ -103,6 +109,22 @@ impl Preferences {
 
     pub fn mark_experiments_seen(&mut self) -> Result<(), Failure> {
         self.update(|stored| stored.experiments_seen = true)
+    }
+
+    pub fn evidence_seen(&self) -> u64 {
+        self.stored.evidence_seen
+    }
+
+    pub fn set_evidence_seen(&mut self, seen: u64) -> Result<(), Failure> {
+        self.update(|stored| stored.evidence_seen = stored.evidence_seen.max(seen))
+    }
+
+    pub fn report_states(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.stored.report_states
+    }
+
+    pub fn set_report_states(&mut self, states: std::collections::BTreeMap<String, String>) -> Result<(), Failure> {
+        self.update(|stored| stored.report_states = states)
     }
 
     pub fn fluxer_dismissed(&self) -> bool {

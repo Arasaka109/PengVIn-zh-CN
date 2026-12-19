@@ -252,6 +252,7 @@ pub fn depth_of_field_active() -> bool {
 }
 
 fn finish_play() {
+    pengvin_linux::crash::external::stage(pengvin_linux::crash::external::Stage::Exiting);
     pengvin_loader::mods::shutdown();
     pengvin_gpu::external::clear_pre_upscale_hooks();
     pengvin_gpu::light::flush();
@@ -764,6 +765,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     // generates frames, whatever the settings and the DLL say.
     let frame_generation =
         fsr4_applied && crate::benchmark::provenance::frame_generation(crate::settings::get());
+    crate::diagnostics::display(display.output, display.render, &display.upscaler, frame_generation);
     crate::run::channel::benchmark_display(
         display.output,
         display.render,
@@ -1084,6 +1086,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                     teb.teb_base() as usize,
                     stack >> 20
                 );
+                pengvin_linux::crash::external::stage(pengvin_linux::crash::external::Stage::Running);
                 // SAFETY: the image's entry point, its imports bound; it is title code from here.
                 let start: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(entry) };
                 Ok(start())

@@ -206,6 +206,17 @@ extern "C" fn stop_watcher_at_exit() {
     }
 }
 
+pub(crate) fn watched() -> Option<pengvin_core::diagnostics::gpu::Fences> {
+    let watcher = WATCHER.get()?.as_ref()?;
+    let count = |len: usize| len.min(u32::MAX as usize) as u32;
+    let state = watcher.state.try_lock().ok()?;
+    let incoming = watcher.incoming.try_lock().ok()?;
+    Some(pengvin_core::diagnostics::gpu::Fences {
+        watched: count(state.fences.len()),
+        submissions: count(state.submissions.len() + incoming.len()),
+    })
+}
+
 fn watcher() -> Option<&'static Watcher> {
     WATCHER
         .get_or_init(|| {

@@ -69,6 +69,7 @@ pub(super) const LISTED: &[&str] = &[
     "input.buttons.down",
     "input.buttons.left",
     "input.buttons.right",
+    "display.hud_placement",
 ];
 
 /// The steps a listed number offers; `None` first is the unset value. Labels are percents for the scales.
@@ -337,6 +338,9 @@ fn fill_preset(rows: &mut [Item], index: usize) -> Option<Vec<(&'static str, tom
 }
 
 fn apply_live(key: &str, value: Option<&toml::Value>) {
+    if key == "display.hud_placement" {
+        pengvin_loader::ultrawide::center_hud(value.and_then(toml::Value::as_str) == Some("centered"));
+    }
     if let Some((from, to)) = settings::button_pair(key, value) {
         rico::pad::layout::set(from, to);
         pengvin_loader::pad_effects::follow_button_layout();
