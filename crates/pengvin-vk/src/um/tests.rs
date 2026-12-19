@@ -592,3 +592,10 @@ fn pages_in_an_owners_range_are_never_moved_to_the_card_and_come_back_when_they_
     assert_eq!(ids(&picked.kept_down), [0, 1]);
     assert!(picked.down.is_empty() && picked.up.is_empty());
 }
+
+#[test]
+fn an_arena_a_page_short_of_the_space_holds_the_title_below_the_heaps_window() {
+    let memory = crate::vk::host::TitleMemory::Rebased { base: 0xe0_0000_0000, size: SPACE.1 as u64 - K64 as u64 };
+    assert!(holds_title(memory, HOST_WINDOW.floor));
+    assert!(!holds_title(memory, SPACE.1));
+}

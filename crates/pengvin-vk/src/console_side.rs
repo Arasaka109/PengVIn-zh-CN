@@ -51,6 +51,7 @@ pub trait ConsoleSide {
     fn command_buffers(&self) -> (u64, u64, u64);
     fn lanes_stopped(&self, then: &mut dyn FnMut(&[(VkSemaphore, u64)])) -> Result<(), VkResult>;
     fn lane_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult>;
+    fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult>;
     fn turn(&self, cmd: VkCommandBuffer) -> u64;
     fn now(&self) -> u64;
     fn hold(&self, cmd: VkCommandBuffer, thing: Box<dyn Send>);
@@ -119,6 +120,11 @@ pub(crate) fn lanes_stopped(then: &mut dyn FnMut(&[(VkSemaphore, u64)])) -> Resu
 
 pub(crate) fn lane_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
     pengvin_console_side().lane_points()
+}
+
+/// [`lane_points`], with the points of submits under way.
+pub(crate) fn active_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+    pengvin_console_side().active_points()
 }
 
 pub(crate) fn turn(cmd: VkCommandBuffer) -> u64 {
@@ -242,6 +248,10 @@ mod no_console {
         }
 
         fn lane_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+            Ok(Vec::new())
+        }
+
+        fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
             Ok(Vec::new())
         }
 

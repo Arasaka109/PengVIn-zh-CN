@@ -455,6 +455,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         profile: profile.map(str::to_owned),
         log: log_path.clone(),
     });
+    reporter.log_build(&log);
     for note in &plan.notes {
         reporter.note(note.message());
     }

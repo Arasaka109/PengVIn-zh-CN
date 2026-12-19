@@ -384,6 +384,13 @@ impl Recorder {
         frame.send(src);
     }
 
+    /// The copy was recorded but never submitted. Do not read this slot at teardown.
+    pub(super) fn discard(&mut self, slot: usize) {
+        if let Some(Some(sb)) = self.slots.get_mut(slot) {
+            sb.pending = None;
+        }
+    }
+
     pub(super) fn record(&mut self, cmd: VkCommandBuffer, slot: usize, back: &OwnImage, inputs: &Inputs, values: Prepare, title_frame: u64) {
         let rec = &mut self.recording;
         let now = crate::frame::hud().capture_toggles;

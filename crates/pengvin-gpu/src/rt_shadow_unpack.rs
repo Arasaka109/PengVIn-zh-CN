@@ -95,6 +95,7 @@ pub fn record(list: *const c_void, packed: *const c_void, target: *const c_void)
 
 static SCAN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scan.raw.spv"));
 static RESOLVE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/resolve.raw.spv"));
+static RESOLVE_POW2_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/resolve_pow2.raw.spv"));
 /// Atlas slots and tile maps are 8x8 texels per tile.
 const TILE: u32 = 8;
 const SCAN_GROUP: u32 = 16;
@@ -106,7 +107,6 @@ const RESOLVE_GROUPS: u32 = 4096;
 
 struct Composite {
     scan: Storage<2, 2, 6>,
-    resolve: Storage<3, 2, 7>,
     counters: VkBufferAlloc,
     work: VkBufferAlloc,
 }
@@ -119,7 +119,6 @@ fn composite() -> Result<&'static Composite, String> {
 fn make_composite() -> Result<Composite, String> {
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
     let scan = Storage::new(ctx, SCAN_SPV, "the RT local shadow composite: tile scan").map_err(|e| e.to_string())?;
-    let resolve = Storage::new(ctx, RESOLVE_SPV, "the RT local shadow composite: resolve").map_err(|e| e.to_string())?;
     let buffer = |size: u64| {
         ctx.create_buffer(
             size,
@@ -131,7 +130,34 @@ fn make_composite() -> Result<Composite, String> {
     };
     let counters = buffer(16)?;
     let work = buffer(WORK_ITEMS * 8)?;
-    Ok(Composite { scan, resolve, counters, work })
+    Ok(Composite { scan, counters, work })
+}
+
+// Keep the general kernel for the minimum blend, which can be faster on sparse tiles.
+fn shifted_resolve(product: bool, pitches: [u32; 3]) -> bool {
+    product && pitches.into_iter().all(u32::is_power_of_two)
+}
+
+// Compile only the pipeline the atlas needs. Both stay live across size changes
+// because earlier command lists can still refer to either pipeline and layout.
+fn resolve_pipeline(product: bool, pitches: [u32; 3]) -> Result<&'static Storage<3, 2, 7>, String> {
+    static POW2: OnceLock<Option<Storage<3, 2, 7>>> = OnceLock::new();
+    static GENERAL: OnceLock<Result<Storage<3, 2, 7>, String>> = OnceLock::new();
+    let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
+    let make = |code: &[u8], name: &str| Storage::new(ctx, code, name).map_err(|e| e.to_string());
+    if shifted_resolve(product, pitches)
+        && let Some(p) = POW2.get_or_init(|| {
+            make(RESOLVE_POW2_SPV, "the RT local shadow composite: power-of-two resolve")
+                .inspect_err(|why| tracing::warn!(%why, "using the general RT local shadow resolve"))
+                .ok()
+        })
+    {
+        return Ok(p);
+    }
+    GENERAL
+        .get_or_init(|| make(RESOLVE_SPV, "the RT local shadow composite: resolve"))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Records the composite in the title's `list`: the secondary tile map holds the composite,
@@ -166,6 +192,7 @@ pub fn record_composite(list: *const c_void, packed: usize, target: usize, sec: 
         return Err(format!("{max_slots} atlas slots, the work list holds {WORK_ITEMS}"));
     }
     let c = composite()?;
+    let resolve = resolve_pipeline(sec.product, [prim_pitch, sec_pitch, dst_pitch])?;
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
     let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
         let counters = c.counters.buffer;
@@ -181,7 +208,7 @@ pub fn record_composite(list: *const c_void, packed: usize, target: usize, sec: 
             c.scan.dispatch(cmd, [prim_map_view, sec_map_view], [counters, work], scan_push, groups);
             sync::memory_barrier(cmd);
             let views = [prim_at_view, sec_at_view, dst_view];
-            c.resolve.dispatch(cmd, views, [work, counters], resolve_push, [RESOLVE_GROUPS.min(max_slots), 1, 1]);
+            resolve.dispatch(cmd, views, [work, counters], resolve_push, [RESOLVE_GROUPS.min(max_slots), 1, 1]);
         }
         sync::hold(cmd, (prim_at.clone(), dst.clone(), prim_map.clone(), sec_map.clone(), sec_at.clone()));
         textures::clear_dirty(dst_va, dst.image);
@@ -241,6 +268,21 @@ mod tests {
     fn the_composite_kernels_validate() {
         crate::validate_spirv("scan", &crate::shader_words(SCAN_SPV));
         crate::validate_spirv("resolve", &crate::shader_words(RESOLVE_SPV));
+        crate::validate_spirv("resolve_pow2", &crate::shader_words(RESOLVE_POW2_SPV));
+    }
+
+    #[test]
+    fn shifted_slot_origins_require_all_three_tile_pitches_to_be_powers_of_two() {
+        assert!(shifted_resolve(true, [512, 512, 512]));
+        assert!(!shifted_resolve(false, [512, 512, 512]));
+        assert!(shifted_resolve(true, [1, 256, 1024]));
+        for i in 0..3 {
+            for pitch in [0, 3, 480, 513] {
+                let mut pitches = [512; 3];
+                pitches[i] = pitch;
+                assert!(!shifted_resolve(true, pitches), "{pitches:?}");
+            }
+        }
     }
 
     #[test]

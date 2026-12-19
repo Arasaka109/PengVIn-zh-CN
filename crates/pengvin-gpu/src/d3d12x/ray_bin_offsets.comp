@@ -14,9 +14,17 @@ spirv_instruction(set = "RADV.raw_desc", id = 7) uint rawBufLoad1(
     uint flags, uvec4 descriptor, uint offset, uint scalarOffset, uint index, uint binding);
 #endif
 
-// CS_GenerateRayBinOffsets (dfd3007e). One 64-lane wave, or two full
-// 32-lane subgroups. All arithmetic is unsigned.
+// CS_GenerateRayBinOffsets (dfd3007e). A group always covers 64 tiles.
+// The RDNA 4 variant uses eight full 64-lane subgroups for those same tiles.
+#ifdef PARALLEL_TILES
+layout(local_size_x = 512) in;
+shared uint byBin[8][64];
+shared uint prefix[8][64];
+shared uint totals[8];
+shared uint starts[8];
+#else
 layout(local_size_x = 64) in;
+#endif
 layout(push_constant, std430) uniform Root {
     uint word[64];
 } root;
@@ -128,13 +136,17 @@ void emitJobs(uvec4 jobs, uint index, uint count, uint baseRay, uint rays, uvec4
     }
 }
 
+#ifdef PARALLEL_TILES
+void serialBins() {
+#else
 void main() {
+#endif
     uvec4 constants = view(128);
     uint tiles = constantAt(constants, 0x90) * constantAt(constants, 0x94);
     // A subgroup scan is ordered by subgroup lane. Vulkan does not
     // require local invocation indices to follow that order.
     uint lane = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
-    uint tile = gl_WorkGroupID.x * gl_WorkGroupSize.x + lane;
+    uint tile = gl_WorkGroupID.x * 64u + lane;
     uint page = tile * constantAt(constants, 0x1f4) << 15;
     uvec4 counts = view(0);
 #ifdef PENGVIN_GFX12
@@ -169,3 +181,65 @@ void main() {
         offset += rays;
     }
 }
+
+#ifdef PARALLEL_TILES
+void main() {
+    uvec4 counter = view(64);
+    uvec4 jobs = view(32);
+    uvec4 offsets = view(96);
+    uint bin = gl_SubgroupID;
+    // Without a counter every bin starts at zero. Preserve the order of
+    // overlapping stores for that case and for zero-stride output views.
+    if (bytes(counter) < 4u || stride(jobs) < 4u || stride(offsets) < 4u) {
+        if (bin == 0u) serialBins();
+        return;
+    }
+
+    // One wave per bin. Keep the original lane for descriptor lane offsets
+    // and the original tile order within each bin's contiguous range.
+    uint lane = gl_SubgroupInvocationID;
+    uint tile = gl_WorkGroupID.x * 64u + lane;
+    uvec4 constants = view(128);
+    uint tiles = constantAt(constants, 0x90) * constantAt(constants, 0x94);
+    uvec4 counts = view(0);
+    uint rays = 0u;
+    if (tile < tiles) {
+        TypedBuf bins = typedBuf(counts, false);
+        uint laneOffset = bitfieldExtract(counts.w, 23, 1) * lane;
+        uint off = recordOffset(bins, tile * 8u + bin + laneOffset);
+        rays = rawBufLoad1(0x00100009u, bins.desc, off, 0u, 0u, 0u);
+        if (bins.fillW && off == 0x80000000u) rays = 0u;
+    }
+    byBin[bin][lane] = rays;
+    uint count = (rays + 31u) >> 5;
+    uint end = subgroupInclusiveAdd(count);
+    prefix[bin][lane] = end - count;
+    if (lane == 63u) totals[bin] = end;
+    barrier();
+
+    // Other groups can reserve between bins. Retain one atomic per nonempty
+    // bin, in the same order as the serial loop.
+    if (bin == 0u && lane == 0u) {
+        for (uint b = 0u; b < 8u; ++b)
+            starts[b] = reserve(counter, totals[b]);
+    }
+    barrier();
+
+    // Emit by tile so a heavily populated bin can use all eight waves.
+    // The first eight lanes compute the ray offset of each bin in this tile.
+    uint pages = constantAt(constants, 0x1f4);
+    for (uint t = gl_SubgroupID; t < 64u; t += 8u) {
+        uint tileID = gl_WorkGroupID.x * 64u + t;
+        if (tileID >= tiles) break;
+        uint page = tileID * pages << 15;
+        uint b = lane & 7u;
+        uint n = lane < 8u ? byBin[b][t] : 0u;
+        uint local = subgroupExclusiveAdd(n);
+        uint i = tileID * 8u + lane;
+        if (lane < 8u && i < offsets.z)
+            record(offsets, i).data[0] = local;
+        uint jobsInBin = (n + 31u) >> 5;
+        emitJobs(jobs, starts[b] + prefix[b][t], jobsInBin, page + local, n, subgroupBallot(jobsInBin > 0u));
+    }
+}
+#endif

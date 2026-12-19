@@ -19,6 +19,40 @@ mod tests;
 const K64: usize = 64 << 10;
 
 pub const CELL: usize = 4 << 20;
+
+/// NVIDIA: the arena's hole near the top of the title's space, which the title's other memory
+/// never reaches; the arena keeps a part of its own above it. Its top is [`HostWindow::heaps`];
+/// below them the driver places the address range each heap's imported memory takes, which
+/// capture replay makes it give.
+pub const HOST_HOLE: std::ops::Range<usize> = (121 << 30)..(127 << 30);
+
+static HOST_HEAPS: AtomicBool = AtomicBool::new(false);
+
+/// Where the title's memory goes once the arena has left [`HOST_HOLE`] to the heaps it reads
+/// from RAM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostWindow {
+    /// The title's heaps of the boot pool's kind: the card reads each from RAM where it lands, so
+    /// they take none of its memory.
+    pub heaps: std::ops::Range<usize>,
+    /// Everything else stays below this.
+    pub floor: usize,
+}
+
+pub const HOST_WINDOW: HostWindow = HostWindow { heaps: (124 << 30)..HOST_HOLE.end, floor: HOST_HOLE.start };
+
+pub fn host_window() -> Option<HostWindow> {
+    HOST_HEAPS.load(Ordering::Acquire).then_some(HOST_WINDOW)
+}
+
+/// The end of the title's space for anything but the heaps in the [`host_window`].
+pub fn space_end() -> usize {
+    host_window().map_or(SPACE.1, |window| window.floor)
+}
+
+pub(crate) fn heaps_from_host() {
+    HOST_HEAPS.store(true, Ordering::Release);
+}
 pub const SPACE: (usize, usize) = (pengvin_linux::mem::SPACE.start, pengvin_linux::mem::SPACE.end);
 pub const SECTIONS: usize = 0x7556_0000_0000;
 
@@ -472,14 +506,20 @@ pub fn own_low_card(bytes: usize) -> Option<usize> {
     own_leaving(None, bytes, true, true, card_reserve(), Origin::Ours)
 }
 
+/// Whether `memory` holds the title's addresses up to `end`.
+fn holds_title(memory: crate::vk::host::TitleMemory, end: usize) -> bool {
+    memory.holds(SPACE.0 as u64, end.saturating_sub(SPACE.0) as u64)
+}
+
 pub fn own_at(at: usize, bytes: usize) -> Option<usize> {
-    (at.is_multiple_of(CELL) && inside(at, bytes)).then(|| own_leaving(Some(at), bytes, false, true, 0, Origin::Ours)).flatten()
+    let below_window = at.checked_add(bytes).is_some_and(|end| end <= space_end());
+    (at.is_multiple_of(CELL) && inside(at, bytes) && below_window).then(|| own_leaving(Some(at), bytes, false, true, 0, Origin::Ours)).flatten()
 }
 
 const REACH: usize = 0xE000_0000;
 
 fn allocate(at: Option<usize>, low: bool, bytes: usize, kind: mem::VIRTUAL_ALLOCATION_TYPE, protect: u32) -> usize {
-    let (lowest, highest) = if low { (SPACE.0, REACH) } else { (REACH, SPACE.1) };
+    let (lowest, highest) = if low { (SPACE.0, REACH) } else { (REACH, space_end()) };
     let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: (highest - 1) as *mut c_void,
@@ -609,10 +649,13 @@ fn load() -> Result<Um, String> {
         _ => format!("{name}: {why}"),
     })?;
 
-    if !memory.holds(SPACE.0 as u64, (SPACE.1 - SPACE.0) as u64) {
+    // With heaps read from RAM the title's memory stops at the window's floor, and the arena may
+    // end a page short of the whole space.
+    let end = space_end();
+    if !holds_title(memory, end) {
         return Err(format!(
-            "{name}: the arena ({memory:?}) does not hold the title's addresses [{:#x}, {:#x})",
-            SPACE.0, SPACE.1
+            "{name}: the arena ({memory:?}) does not hold the title's addresses [{:#x}, {end:#x})",
+            SPACE.0
         ));
     }
 
@@ -648,7 +691,7 @@ fn load() -> Result<Um, String> {
             Some(true) => {}
         }
     }
-    if !um.request(0, (SPACE.1 - SPACE.0) as u64, SPACE.0, ALIAS_SPACE | ALIAS_IDENTITY) {
+    if !um.request(0, (end - SPACE.0) as u64, SPACE.0, ALIAS_SPACE | ALIAS_IDENTITY) {
         return Err(format!(
             "{name}: the driver does not map title memory at the title's own addresses on the card"
         ));
@@ -1278,8 +1321,40 @@ pub fn title_pool_bytes() -> TitlePools {
     sum
 }
 
+/// False also for a heap in the [`host_window`] the card can neither read from RAM nor hold
+/// there: the title's memory is then placed again, below the window.
 pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
+    if offset == 0
+        && host_window().is_some_and(|window| window.heaps.start <= at && at + len <= window.heaps.end)
+        && !heap_from_host(id, at as u64, len as u64)
+    {
+        return false;
+    }
     map(id, offset, len, at, Access::ReadWrite, true, false)
+}
+
+/// A heap in the [`host_window`]: the card reads it from RAM, before the title first shows it,
+/// or else holds it like the rest; false if neither works.
+fn heap_from_host(id: u32, at: u64, len: u64) -> bool {
+    let Some(um) = get() else {
+        return true;
+    };
+    let pool = {
+        let state = um.state();
+        state.pools.get(id as usize).and_then(|pool| pool.as_ref()).and_then(|pool| match pool.name {
+            binds::Name::Pool(pool) => Some(pool),
+            binds::Name::Memory(_) => None,
+        })
+    };
+    match um.door.show_from_host(pool, at, len) {
+        Ok(true) => tracing::info!(at = format_args!("{at:#x}"), mb = len >> 20, "a heap is read from RAM"),
+        Ok(false) => tracing::warn!(at = format_args!("{at:#x}"), mb = len >> 20, "a heap stays on the card"),
+        Err(result) => {
+            tracing::warn!(result, at = format_args!("{at:#x}"), "a heap could not be shown from RAM or the card there");
+            return false;
+        }
+    }
+    true
 }
 
 fn map(id: u32, offset: u64, len: usize, at: usize, access: Access, title: bool, defer: bool) -> bool {
@@ -1325,6 +1400,8 @@ fn map(id: u32, offset: u64, len: usize, at: usize, access: Access, title: bool,
     // `show` has the CPU mapping in the kernel once it returns, deferred or not, so a write watch over it reads it as written until its next reset.
     pengvin_linux::mem::dirty::remapped(at, len);
     if !finish_card(step, now, dead_pools, cpu_only, true, len, bind_stats::Site::Map) {
+        // The CPU view is taken back with the card's, so the pool can go.
+        unmap(at, len, false, title);
         return false;
     }
     if title {

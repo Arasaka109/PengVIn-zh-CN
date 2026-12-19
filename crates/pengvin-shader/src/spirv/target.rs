@@ -98,7 +98,7 @@ pub struct Target {
     pub nvidia_shapes: bool,
     /// RADV's sine and cosine of turns (`RADV.alu`); without them the translation computes them itself (`turns.rs`).
     pub turns: bool,
-    /// The host's `Log2` is the card's `v_log_f32`, as in RADV; without it the logarithm is computed in 64-bit floats.
+    /// Use the host's `Log2` for `v_log_f32` on RADV. Other drivers use compensated f32 arithmetic.
     pub log2: bool,
     /// `shaderDenormFlushToZeroFloat32`; where it is missing or not settable for f32 alone, the translation flushes itself.
     pub flushes_f32_denormals: bool,

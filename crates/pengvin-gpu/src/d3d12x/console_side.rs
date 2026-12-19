@@ -44,6 +44,10 @@ impl ConsoleSide for D3d12x {
         sync::lane_points()
     }
 
+    fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+        sync::active_points()
+    }
+
     fn turn(&self, cmd: VkCommandBuffer) -> u64 {
         sync::turn(cmd)
     }

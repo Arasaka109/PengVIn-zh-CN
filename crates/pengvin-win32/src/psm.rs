@@ -120,6 +120,8 @@ static THEN: Mutex<Option<Then>> = Mutex::new(None);
 
 static AFTER_SUSPEND: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
 pub fn after_suspend(callback: fn()) {
     let _ = AFTER_SUSPEND.set(callback);
 }
@@ -150,22 +152,36 @@ pub fn end_title_then(why: &'static str, then: Then) {
         0,
         move || {
             constrain_then_suspend(&constrain, &suspend);
+            SUSPENDED.store(true, Ordering::SeqCst);
             if let Some(callback) = AFTER_SUSPEND.get() {
                 callback();
             }
             finish("title suspended", true, exit_by);
         },
     );
-    if let Err(e) = suspending {
-        tracing::error!("no thread to run the suspend routines on: {e}");
-    }
+    let suspending = match suspending {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            tracing::error!("no thread to run the suspend routines on: {e}");
+            None
+        }
+    };
     let deadline = pengvin_linux::thread::spawn(
         pengvin_linux::thread::Class::Background,
         "title suspend deadline",
         0,
         move || {
             std::thread::sleep(exit_by.saturating_duration_since(Instant::now()));
-            finish("title did not finish suspending in time", false, exit_by);
+            let at_work = suspending.as_ref().is_some_and(|thread| !thread.is_finished());
+            match (SUSPENDED.load(Ordering::SeqCst), at_work) {
+                (true, true) => {
+                    finish("title suspended, the work after it did not end in time", true, exit_by);
+                }
+                (true, false) => {
+                    finish("title suspended, the work after it stopped short", false, exit_by);
+                }
+                (false, _) => finish("title did not finish suspending in time", false, exit_by),
+            }
         },
     );
     if let Err(e) = deadline {

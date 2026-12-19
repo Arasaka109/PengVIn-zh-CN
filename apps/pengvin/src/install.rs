@@ -305,10 +305,6 @@ fn quoted(path: &Path) -> Result<String, Failure> {
     Ok(format!("\"{escaped}\""))
 }
 
-pub(crate) fn in_container() -> bool {
-    Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
-}
-
 /// The distrobox this process runs in. The menu entries start PengVIn in it again, so that updates
 /// and setup keep the box's compilers and libraries, which the host may not have.
 struct Distrobox {
@@ -319,7 +315,7 @@ struct Distrobox {
 impl Distrobox {
     fn current() -> Option<Self> {
         let name = std::env::var("CONTAINER_ID").ok().filter(|name| !name.is_empty())?;
-        if !in_container() {
+        if !tool::in_container() {
             return None;
         }
         // A rootful box is entered through sudo, which a menu entry cannot answer.

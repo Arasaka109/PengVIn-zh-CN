@@ -38,6 +38,12 @@ macro_rules! variants {
             Rebased(".rebased", ["-DREBASED"], None, Plain) => [("", Some(false)), (".ftz", Some(true))],
         }
     };
+    (Compute(Raw, Integer), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            Identity(".identity.native", ["-DPENGVIN_GFX12"], Some(Wave64::Native), Plain) => [("", None, ".validation")],
+        }
+    };
     (Compute(Raw, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
@@ -164,8 +170,16 @@ shaders! {
     ray_bin_offsets("ray_bin_offsets.comp", []) {
         stage: Compute(Wave64, Integer),
         matches: ray_bin_offsets::matches,
-        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        architectures: &[Architecture::Rdna3],
         lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+    ray_bin_offsets_gfx12("ray_bin_offsets.comp", ["-DPARALLEL_TILES"]) {
+        stage: Compute(Raw, Integer),
+        matches: ray_bin_offsets::matches,
+        architectures: &[Architecture::Rdna4],
+        workgroup_size: [512, 1, 1],
+        lds_dwords: 2 * 8 * 64 + 2 * 8,
         uses_raw_desc: true,
     }
 

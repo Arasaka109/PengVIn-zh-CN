@@ -513,6 +513,47 @@ fn an_hdr10_composition_draws_a_layered_overlay_on_the_grid() {
 }
 
 #[test]
+fn a_reused_xefg_scene_keeps_its_channels_and_survives_the_layout_check() {
+    use super::super::dlssg::xefg;
+
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let extent = VkExtent2D { width: W, height: H };
+    let format = VK_FORMAT_B8G8R8A8_UNORM;
+    let composer = Composer::new(ctx, format, Output::Sdr).unwrap();
+    let target = xefg::scene_image(ctx, [W, H], format).unwrap();
+    let scene = |rgba: [u8; 4]| {
+        upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &rgba.repeat((W * H) as usize))
+    };
+    let red = scene([231, 90, 12, 255]);
+    let blue = scene([15, 42, 221, 255]);
+    for image in [&red, &blue] {
+        let planes = [Plane { image, space: Space::Srgb, source: None, placement: None, key: None }];
+        let mut over = composer.split(&planes, extent, true).unwrap();
+        composer.cache_layer(&mut over, extent, false).unwrap();
+        let expected = render(&runner, &composer, &planes, Composition::Scene, 87);
+        let got = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+            assert!(target.begin_scene(cmd, VK_FORMAT_R8G8B8A8_UNORM).is_none());
+            let (image, sampled) = target.begin_scene(cmd, format).unwrap();
+            composer.record_scene(cmd, &planes, image, sampled, extent, VK_IMAGE_LAYOUT_GENERAL);
+            composer.record_layer(cmd, extent, &over, Overlays::default(), 0.0);
+            // Generator::record checks for a first-use transition here. Discarding
+            // the colour now would lose the scene just drawn.
+            assert!(target.to_general().is_none());
+            composer.combine_layer(
+                cmd,
+                (sampled, VK_IMAGE_LAYOUT_GENERAL),
+                (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                extent,
+                &over,
+            );
+        });
+        assert_eq!(pixel(&got, W / 2, H / 2), pixel(&expected, W / 2, H / 2));
+        assert!(got == expected);
+    }
+}
+
+#[test]
 fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
     let ctx = VkContext::global().unwrap();
     let runner = Runner::new(ctx).unwrap();
@@ -1189,5 +1230,52 @@ fn present_compose_hdr10_sdr_overlay_and_linear_resampling() {
         let pixel = u32::from_le_bytes(output.as_chunks::<4>().0[dst as usize + 1]);
         let expected = pq_encode_code(pq_decode_code(light_code) * coverage);
         assert_rgb10_near(pixel, [expected; 3], &format!("linear PQ coverage at (1, 1) scaling {src} to {dst}"));
+    }
+}
+
+#[test]
+fn only_a_full_scene_replaces_the_clear() {
+    let extent = VkExtent2D { width: 3840, height: 2160 };
+    let scene = Shape { width: 3840, height: 2160, source: None, placement: None };
+    let op = |shape| {
+        let placed = place_keeping(&[shape], extent, false);
+        scene_load_op(placed[0].as_ref(), extent)
+    };
+    assert_eq!(op(scene), VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    assert_eq!(op(Shape { width: 1920, height: 1080, ..scene }), VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    assert_eq!(op(Shape { width: 3440, height: 1440, ..scene }), VK_ATTACHMENT_LOAD_OP_CLEAR);
+    assert_eq!(op(Shape { placement: Some([0.25, 0.0, 0.75, 1.0]), ..scene }), VK_ATTACHMENT_LOAD_OP_CLEAR);
+    assert_eq!(op(Shape { height: 0, ..scene }), VK_ATTACHMENT_LOAD_OP_CLEAR);
+    assert_eq!(scene_load_op(None, extent), VK_ATTACHMENT_LOAD_OP_CLEAR);
+}
+
+#[test]
+fn empty_and_letterboxed_outputs_keep_their_opaque_black_background() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
+    let solid = |byte| {
+        let data = vec![byte; (W * H * 2 * 4) as usize];
+        upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H * 2, 1), &data)
+    };
+    let (scene, hud) = (solid(255), solid(0));
+    let planes = [&scene, &hud].map(|image| Plane {
+        image,
+        space: Space::Srgb,
+        source: None,
+        placement: None,
+        key: None,
+    });
+    let black = [0, 0, 0, 255];
+    let empty = render(&runner, &composer, &[], Composition::Scene, 87);
+    assert!(empty.chunks_exact(4).all(|p| p == black));
+    for mode in [Composition::Scene, Composition::Legacy] {
+        let bytes = render(&runner, &composer, &planes, mode, 87);
+        for y in 0..H {
+            for x in 0..W {
+                let covered = (W / 4..3 * W / 4).contains(&x);
+                assert_eq!(pixel(&bytes, x, y), if covered { [255; 4] } else { black }, "{x}, {y}");
+            }
+        }
     }
 }

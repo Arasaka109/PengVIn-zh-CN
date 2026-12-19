@@ -36,6 +36,8 @@ struct Shader {
     name: &'static str,
     stage: ShaderStage,
     matches: fn(&[u8], &ShaderOptions) -> bool,
+    // Physical local size for kernels that process the same logical group with more lanes.
+    workgroup_size: Option<[u32; 3]>,
     lds_dwords: u32,
     uses_raw_desc: bool,
     uses_demote: bool,
@@ -208,6 +210,8 @@ mod vehicle_pixel;
 mod vehicle_skin4_gfx103;
 
 macro_rules! shaders {
+    (@group) => { None };
+    (@group $group:expr) => { Some($group) };
     (@check compute::$program:ident) => { |code, opts| compute::$program.matches(code, opts) };
     (@check $module:ident::$check:ident) => { $module::$check };
     ($($name:ident($($build:tt)*) {
@@ -215,6 +219,7 @@ macro_rules! shaders {
         $(literal_samplers: [$($sampler:expr),* $(,)?],)?
         matches: $module:ident::$check:ident,
         architectures: $architectures:expr,
+        $(workgroup_size: $group:expr,)?
         lds_dwords: $lds_dwords:expr,
         uses_raw_desc: $uses_raw_desc:expr,
         $(uses_demote: $uses_demote:expr,)?
@@ -227,6 +232,7 @@ macro_rules! shaders {
                 matches: shaders!(@check $module::$check),
                 variants: variants!($stage $(($lanes, $math))?, modules, $name, [$($($sampler),*)?]),
                 architectures: $architectures,
+                workgroup_size: shaders!(@group $($group)?),
                 lds_dwords: $lds_dwords,
                 uses_raw_desc: $uses_raw_desc,
                 uses_demote: false $(|| $uses_demote)?,
@@ -401,7 +407,7 @@ impl Module {
                 .map(u32::from_le_bytes)
                 .collect(),
             entry_point: opts.entry_point.clone(),
-            workgroup_size: opts.workgroup_size,
+            workgroup_size: self.shader.workgroup_size.unwrap_or(opts.workgroup_size),
             lds_dwords: self.shader.lds_dwords,
             uses_raw_desc: self.shader.uses_raw_desc
                 && self.variant.addresses == Addresses::Identity
@@ -583,6 +589,43 @@ mod tests {
             },
         ] {
             assert!(select(&mesh, &s19_ms_opts(target), &pixel, &s19_ps_opts(target)).is_none());
+        }
+    }
+
+    #[test]
+    fn only_rdna4_expands_ray_bin_groups_and_the_kernel_still_needs_fixed_waves() {
+        // The hardware replay checks the program identity. Exercise the real
+        // architecture gates and binaries with only the program match replaced.
+        static OFFSETS: LazyLock<Vec<Shader>> = LazyLock::new(|| {
+            SHADERS
+                .iter()
+                .filter(|s| matches!(s.name, "ray_bin_offsets" | "ray_bin_offsets_gfx12"))
+                .map(|s| Shader {
+                    matches: |_, _| true,
+                    ..*s
+                })
+                .collect()
+        });
+        for (gfx, lanes, shared) in [(HostGfx::Gfx11, 64, 0), (HostGfx::Gfx12, 512, 1040)] {
+            let opts = ShaderOptions {
+                target: Target {
+                    gfx,
+                    fast_shaders: true,
+                    gfx11_native_buffers: true,
+                    ..rdna2_target()
+                },
+                ..ShaderOptions::default()
+            };
+            let module = select_in(&OFFSETS, &[1], &opts).unwrap();
+            let compiled = module.compile(&opts);
+            assert_eq!(compiled.workgroup_size, [lanes, 1, 1]);
+            assert_eq!(compiled.lds_dwords, shared);
+            assert!(compiled.wave64);
+            assert!(!pengvin_shader::spirv::independent_lanes(&compiled.words));
+            // OpExecutionMode LocalSize must agree with the physical size.
+            assert!(compiled.words.windows(6).any(|w| {
+                w[0] == (6 << 16 | 16) && w[2] == 17 && w[3..] == compiled.workgroup_size
+            }));
         }
     }
 }

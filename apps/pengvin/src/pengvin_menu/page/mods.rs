@@ -44,7 +44,7 @@ struct ModTab {
     nodes: Vec<HotkeyTitleNode>,
 }
 
-fn tab() -> std::sync::MutexGuard<'static, ModTab> {
+fn tab() -> pengvin_probe::MutexGuard<'static, ModTab> {
     static TAB: std::sync::LazyLock<Mutex<ModTab>> = std::sync::LazyLock::new(Mutex::default);
     TAB.lock().unwrap_or_else(|e| e.into_inner())
 }

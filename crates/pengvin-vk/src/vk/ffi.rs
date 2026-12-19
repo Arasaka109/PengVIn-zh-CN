@@ -78,6 +78,7 @@ pub const VK_ERROR_DEVICE_LOST: VkResult = -4;
 pub const VK_ERROR_MEMORY_MAP_FAILED: VkResult = -5;
 pub const VK_ERROR_FEATURE_NOT_PRESENT: VkResult = -8;
 pub const VK_ERROR_FORMAT_NOT_SUPPORTED: VkResult = -11;
+pub const VK_ERROR_SURFACE_LOST_KHR: VkResult = -1_000_000_000;
 pub const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
 
 
@@ -1060,6 +1061,47 @@ pub struct VkExternalMemoryBufferCreateInfo {
     pub pNext: *const c_void,
     pub handleTypes: VkFlags,
 }
+
+pub const VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: VkStructureType = 1_000_178_000;
+pub const VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT: VkStructureType = 1_000_178_001;
+pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: VkFlags = 0x0000_0080;
+pub const VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS: VkResult = -1_000_257_000;
+
+#[repr(C)]
+pub struct VkImportMemoryHostPointerInfoEXT {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub handleType: VkFlags,
+    pub pHostPointer: *mut c_void,
+}
+
+#[repr(C)]
+pub struct VkMemoryHostPointerPropertiesEXT {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub memoryTypeBits: u32,
+}
+
+pub type PFN_vkGetMemoryHostPointerPropertiesEXT = unsafe extern "system" fn(
+    VkDevice,
+    VkFlags,
+    *const c_void,
+    *mut VkMemoryHostPointerPropertiesEXT,
+) -> VkResult;
+pub type PFN_vkGetBufferOpaqueCaptureAddress =
+    unsafe extern "system" fn(VkDevice, *const VkBufferDeviceAddressInfo) -> u64;
+
+pub const VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO: VkStructureType = 1_000_257_004;
+
+#[repr(C)]
+pub struct VkDeviceMemoryOpaqueCaptureAddressInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub memory: VkDeviceMemory,
+}
+
+pub type PFN_vkGetDeviceMemoryOpaqueCaptureAddress =
+    unsafe extern "system" fn(VkDevice, *const VkDeviceMemoryOpaqueCaptureAddressInfo) -> u64;
 
 #[repr(C)]
 pub struct VkMemoryOpaqueCaptureAddressAllocateInfo {

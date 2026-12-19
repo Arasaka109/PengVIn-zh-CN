@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use pengvin_probe::{Mutex, MutexGuard};
 use super::{Submission, SubmitBatch, VkQueueHandle};
+use pengvin_shader::HostGfx;
 use smallvec::SmallVec;
 
 use super::context::VkContext;
@@ -327,6 +328,19 @@ impl Controller {
         }
     }
 
+    /// Keep the last frame duration and input clock when falling back to individual
+    /// submissions. A pause must not count as GPU starvation when XeFG resumes.
+    fn leave_span(&mut self) {
+        if self.span != 0 {
+            *self = Self {
+                avg_frame_time: self.span,
+                prev_input_begin: self.prev_input_begin,
+                recalibrate_when: self.recalibrate_when,
+                ..Self::default()
+            };
+        }
+    }
+
     /// Compute the target inter-input delay in nanoseconds, honoring `interval_ns` (exact cap, 0 = uncapped).
     fn wait_time(&self, interval_ns: u64) -> u64 {
         if self.span != 0 {
@@ -368,8 +382,15 @@ struct QuerySlot {
     cmds: u32,
 }
 
+enum Timing {
+    Submissions,
+    Bookends,
+    XefgBookends,
+    RetryXefg,
+}
+
 struct PacerState {
-    edges: bool,
+    timing: Timing,
     enabled: bool,
     frames: VecDeque<FrameRecord>,
     active_frame: Option<FrameRecord>,
@@ -440,7 +461,7 @@ impl GpuPacer {
             cmd_buffers,
             semaphore,
             state: Mutex::new(PacerState {
-                edges: false,
+                timing: Timing::Submissions,
                 enabled: false,
                 frames: VecDeque::with_capacity(MAX_FRAMES),
                 active_frame: None,
@@ -480,7 +501,13 @@ impl GpuPacer {
         };
         st.calibration = Calibration::new(dev_ts, host_ts, f64::from(self.ctx.properties.limits.timestamp_period));
         st.active_frame = Some(FrameRecord::default());
-        st.edges = self.ctx.host().gfx11_0() || self.ctx.radeon_8060s();
+        st.timing = if self.ctx.host().gfx11_0() || self.ctx.radeon_8060s() {
+            Timing::Bookends
+        } else if self.ctx.host().generation() == Some(HostGfx::Gfx12) {
+            Timing::XefgBookends
+        } else {
+            Timing::Submissions
+        };
         st.enabled = true;
         ACTIVE.store(PREDICT, Ordering::Release);
         tracing::info!("GPU-Timed: pacing title frames from graphics timestamps");
@@ -536,7 +563,13 @@ impl GpuPacer {
             return raw();
         };
         if frame.pairs == 0 {
-            frame.bookends = st.edges;
+            // Choose once per title frame. XeFG can pause or switch while work is in flight.
+            frame.bookends = match st.timing {
+                Timing::Submissions => false,
+                Timing::Bookends => true,
+                Timing::XefgBookends => matches!(super::dlssg::current(), Some((super::dlssg::Mode::Xefg, _))),
+                Timing::RetryXefg => false,
+            };
         }
         if frame.bookends && frame.pairs != 0 && !composition && frame.composition.is_none() {
             drop(st);
@@ -573,6 +606,9 @@ impl GpuPacer {
         let submit_ts = crate::frame::monotonic_ns();
         let result = VkQueueHandle::issue(self.ctx, queue, &wrapped, fence, Some((self.semaphore, signal_value)));
         if result == VK_SUCCESS {
+            if frame.pairs == 0 && matches!(st.timing, Timing::RetryXefg) {
+                st.timing = Timing::XefgBookends;
+            }
             for batch in work() {
                 let query_idx = st.next_query;
                 st.queries.push_back(QuerySlot {
@@ -642,6 +678,7 @@ impl GpuPacer {
                 st.queries.drain(..frame.pairs);
             }
             if !valid {
+                ctrl.prior_end_ns = 0;
                 continue;
             }
             let stamps = &mut gpu_ts[..frame.pairs * 2];
@@ -650,6 +687,7 @@ impl GpuPacer {
                 let now = crate::frame::monotonic_ns();
                 let half_wrap = (1u64 << (bits - 1)) as f64 * calibration.timestamp_period_ns;
                 if now.saturating_sub(slots[0].submit_ts) as f64 >= half_wrap {
+                    ctrl.prior_end_ns = 0;
                     continue;
                 }
                 for stamp in stamps.iter_mut() {
@@ -658,13 +696,19 @@ impl GpuPacer {
             }
             if frame.bookends {
                 let Some(last) = frame.composition.filter(|&i| i > 0 && i + 1 == frame.pairs) else {
-                    self.state.lock().unwrap_or_else(|e| e.into_inner()).edges = false;
-                    ctrl.span = 0;
+                    // A switch can interrupt an XeFG batch. Take a full sample before retrying.
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.timing = match st.timing {
+                        Timing::XefgBookends | Timing::RetryXefg => Timing::RetryXefg,
+                        _ => Timing::Submissions,
+                    };
+                    ctrl.leave_span();
                     continue;
                 };
                 let ticks = stamps[2 * last + 1].saturating_sub(stamps[0]);
                 let span = (ticks as f64 * calibration.timestamp_period_ns) as u64;
                 if span == 0 || span > MAX_FRAME_TIME_NS {
+                    ctrl.prior_end_ns = 0;
                     continue;
                 }
                 let lag = |i: usize| {
@@ -681,14 +725,15 @@ impl GpuPacer {
                     slots[0].submit_ts.saturating_sub(ctrl.prior_end_ns).min(span)
                 };
                 ctrl.prior_end_ns = calibration.device_to_host_ns(stamps[2 * last + 1]).max(0) as u64;
-                ctrl.on_span(span, delay, late, self.ctx.host().gfx11_0());
+                let smooth = self.ctx.host().gfx11_0() || self.ctx.host().generation() == Some(HostGfx::Gfx12);
+                ctrl.on_span(span, delay, late, smooth);
                 crate::light::pacer(span, delay);
                 let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.evaluated += 1;
                 stats.max_queuing_ns = stats.max_queuing_ns.max(delay);
                 continue;
             }
-            ctrl.span = 0;
+            ctrl.leave_span();
             submit_stats(&slots, stamps, calibration.timestamp_period_ns);
             if let Some((duration, delay)) = compute_frame_metrics(&slots, stamps, &calibration) {
                 crate::light::pacer(duration, delay);

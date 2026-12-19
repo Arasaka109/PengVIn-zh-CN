@@ -1196,7 +1196,7 @@ mod on_the_card {
             dev: &ctx.dev,
             queue: ctx.transfer_queue().clone(),
             memory: &ctx.memory_properties,
-            arena: arena.buffer(),
+            arena: crate::vk::arena::Pieces::whole(arena.buffer()),
             origin: arena.origin(),
         };
         let (copies, clock) = VkCopies::new(on).expect("the feed's copies are made");

@@ -225,6 +225,7 @@ fn builtins() {
     include!("src/d3d12x/kernels/programs.rs");
     let resolve = "src/rt_shadow_composite/resolve.comp";
     compile("unpack", resolve, &[], &["-DPLAIN"]);
+    compile("resolve_pow2", resolve, &[], &["-DPOWER_OF_TWO_PITCHES"]);
     for (dir, name) in [
         ("rt_shadow_composite", "resolve"),
         ("rt_shadow_composite", "scan"),

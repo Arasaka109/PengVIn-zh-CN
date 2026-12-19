@@ -170,7 +170,7 @@ fn the_card_rows_with_denormals_follow_the_interpreter_on_a_host_that_cannot_flu
     for x in [
         0x3f7f_ffff, 0x3f80_0001, 0x3f7f_0000, 0x3f80_1000, 0x3f80_0000,
         0x3f35_04f3, 0x3f35_04f4, 0x3fb5_04f3, 0x3fb5_04f4,
-        0x3f00_0000, 0x4000_0000, 0x4049_0fdb, 0x0080_0000, 0x7f7f_ffff, 0x2f80_0123,
+        0x3f00_0000, 0x4000_0000, 0x4002_1186, 0x4049_0fdb, 0x0080_0000, 0x7f7f_ffff, 0x2f80_0123,
         0x0000_0001, 0x807f_ffff, 0x0000_0000, 0x8000_0000, 0xbf80_0000, 0xff80_0000, 0x7f80_0000, 0x7fc0_0000,
     ] {
         rows.push(single("v_log_f32", &[x], 1, plain));
@@ -329,10 +329,13 @@ fn the_card_rows_with_denormals_follow_the_interpreter_on_a_host_that_cannot_flu
 }
 
 #[test]
-fn the_double_single_logarithm_is_within_an_ulp_of_the_f64_form() {
+fn the_translated_logarithm_is_within_an_ulp_of_the_f64_form() {
     let (around_one, near_step, spread_step, more_than) = (0x40, 1, 104_729 * 16, 1_500);
     let ops = [op("v_log_f32", 1, Mods::default())];
     let words = module(&[0], 1, &ops, true, nvidia());
+    for x in [0x7fc1_2345, 0xff81_2345] {
+        assert_eq!(stored(&words, &[x]), x, "{x:#010x}");
+    }
     let near_one = (0x3f80_0000 - around_one..0x3f80_0000 + around_one).step_by(near_step);
     let spread = (0x0080_0000..0x7f80_0000).step_by(spread_step);
     let double_rounded = (1..255).map(|e| e << 23 | 0x0e_c4c1);
@@ -345,9 +348,9 @@ fn the_double_single_logarithm_is_within_an_ulp_of_the_f64_form() {
         0x3fb5_04f4,
         0x7f7f_ffff,
         0x0080_0000,
-        // Near-midpoint normals where f32 double-single differs from f64 by 1 ULP.
-        0x00b3_31e6,
-        0x00b8_25ad,
+        // Dropping all compensation in the Horner loop costs two ULPs on both inputs.
+        0x3f35_1e3d,
+        0x3fb4_8377,
     ];
     let mut wrong = Vec::new();
     let mut n = 0;

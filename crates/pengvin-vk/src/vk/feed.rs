@@ -3385,6 +3385,11 @@ impl<C: Copies, W: Watch> Feed<C, W> {
 }
 
 impl<W: Watch> Feed<VkCopies, W> {
+    /// Copies land in the arena's buffers `arena` from now on.
+    pub(super) fn arena_grew(&self, arena: super::arena::Pieces) {
+        self.inner().copies.set_arena(arena);
+    }
+
     /// # Safety
     ///
     /// As [`VkCopies::destroy`].

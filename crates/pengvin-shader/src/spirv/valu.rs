@@ -21,12 +21,26 @@ const LOG2_SERIES: [u64; 12] = [
 const LOG2_CENTRE: u64 = 0x3faf_0ed9_9bed_9b38;
 const LOG2_SCALE: u64 = 0x4006_a09e_667f_3bcc;
 
-fn log2_ds_split(bits: u64) -> (f32, f32) {
-    let v = f64::from_bits(bits);
-    let hi = v as f32;
-    let lo = (v - f64::from(hi)) as f32;
-    (hi, lo)
-}
+// Expanding in powers of t = m - 1 at compile time removes the shift and scale
+// from the shader. Sterbenz's lemma makes m - 1 exact on the reduced interval.
+const LOG2_DIRECT: [f64; 12] = {
+    let scale = f64::from_bits(LOG2_SCALE);
+    let offset = -f64::from_bits(LOG2_CENTRE) * scale;
+    let mut q = [0.0; 12];
+    q[0] = f64::from_bits(LOG2_SERIES[0]);
+    let mut i = 1;
+    while i < q.len() {
+        let mut j = i;
+        while j > 0 {
+            q[j] = q[j] * scale + q[j - 1] * offset;
+            j -= 1;
+        }
+        q[0] *= scale;
+        q[i] += f64::from_bits(LOG2_SERIES[i]);
+        i += 1;
+    }
+    q
+};
 
 #[cfg(test)]
 pub(crate) fn log2_in_f64(x: u32) -> u32 {
@@ -1847,11 +1861,9 @@ impl<'a> LoweringCtx<'a> {
         f
     }
 
-    /// The module's one function for [`Self::wide_log2`] of the flushed bits `x`, using pure
-    /// 32-bit float double-single arithmetic (relies on single-rounded `GLSL.std.450 Fma` and f32
-    /// RNE; zero `u64` / `f64` ops): within `<= 1 ULP` of `log2_in_f64` over all 2^31 positive
-    /// normals (3,530 of 2.13B inputs differ by 1 ULP); a NaN comes back as it came, +inf for
-    /// +inf, -inf for 0, the default NaN otherwise.
+    /// With single-rounded FMA and f32 RNE, compensated Horner evaluation differs from
+    /// `log2_in_f64` by one ULP for 807 of the 2,130,706,432 positive normals and matches the rest.
+    /// Preserves NaN bits and +inf, returns -inf for either zero and the default NaN for negatives.
     fn log2_fn(&mut self) -> u32 {
         if let Some(f) = self.log2_fn {
             return f;
@@ -1872,75 +1884,44 @@ impl<'a> LoweringCtx<'a> {
         let raised = self.b.emit_res(OP_I_ADD, u32_ty, &[e, one]);
         let e = self.b.select(u32_ty, over, raised, e);
 
-        let two_sum = |l: &mut Self, a: u32, b: u32| -> (u32, u32) {
-            let s = l.b.emit_res(OP_F_ADD, f32_ty, &[a, b]);
-            let v = l.b.emit_res(OP_F_SUB, f32_ty, &[s, a]);
-            let sv = l.b.emit_res(OP_F_SUB, f32_ty, &[s, v]);
-            let ea = l.b.emit_res(OP_F_SUB, f32_ty, &[a, sv]);
-            let eb = l.b.emit_res(OP_F_SUB, f32_ty, &[b, v]);
-            let err = l.b.emit_res(OP_F_ADD, f32_ty, &[ea, eb]);
-            (s, err)
-        };
-        let fast_two_sum = |l: &mut Self, a: u32, b: u32| -> (u32, u32) {
-            let s = l.b.emit_res(OP_F_ADD, f32_ty, &[a, b]);
-            let sa = l.b.emit_res(OP_F_SUB, f32_ty, &[s, a]);
-            let err = l.b.emit_res(OP_F_SUB, f32_ty, &[b, sa]);
-            (s, err)
-        };
-        let two_prod = |l: &mut Self, a: u32, b: u32| -> (u32, u32) {
-            let prod = l.b.emit_res(OP_F_MUL, f32_ty, &[a, b]);
-            let nprod = l.b.emit_res(OP_F_NEGATE, f32_ty, &[prod]);
-            let err = l.b.glsl(f32_ty, GLSL_FMA, &[a, b, nprod]);
-            (prod, err)
-        };
-        let ds_mul = |l: &mut Self, a: (u32, u32), b: (u32, u32)| -> (u32, u32) {
-            let (prod, err) = two_prod(l, a.0, b.0);
-            let err = l.b.glsl(f32_ty, GLSL_FMA, &[a.1, b.0, err]);
-            let err = l.b.glsl(f32_ty, GLSL_FMA, &[a.0, b.1, err]);
-            fast_two_sum(l, prod, err)
-        };
-        let ds_add = |l: &mut Self, a: (u32, u32), b: (u32, u32)| -> (u32, u32) {
-            let (s, err) = two_sum(l, a.0, b.0);
-            let err = l.b.emit_res(OP_F_ADD, f32_ty, &[err, a.1]);
-            let err = l.b.emit_res(OP_F_ADD, f32_ty, &[err, b.1]);
-            fast_two_sum(l, s, err)
-        };
-
-        // Sterbenz guarantees `t = m - 1.0` is exact in f32 on [sqrt(0.5), sqrt(2)].
         let mf = self.b.bitcast(f32_ty, m);
         let fone = self.b.const_f32(1.0);
-        let fzero = self.b.const_f32(0.0);
         let t = self.b.emit_res(OP_F_SUB, f32_ty, &[mf, fone]);
-        let (c_hi, c_lo) = log2_ds_split(LOG2_CENTRE);
-        let (s_hi, s_lo) = log2_ds_split(LOG2_SCALE);
-        let neg_c_hi = self.b.const_f32(-c_hi);
-        let neg_c_lo = self.b.const_f32(-c_lo);
-        let (d0, d1) = two_sum(self, t, neg_c_hi);
-        let d1 = self.b.emit_res(OP_F_ADD, f32_ty, &[d1, neg_c_lo]);
-        let d = fast_two_sum(self, d0, d1);
-        let scale = (self.b.const_f32(s_hi), self.b.const_f32(s_lo));
-        let u = ds_mul(self, d, scale);
-
-        let mut qf = self.b.const_f32(log2_ds_split(LOG2_SERIES[0]).0);
-        for &coeff in &LOG2_SERIES[1..7] {
-            let c = self.b.const_f32(log2_ds_split(coeff).0);
-            qf = self.b.glsl(f32_ty, GLSL_FMA, &[qf, u.0, c]);
+        let mut q = self.b.const_f32(LOG2_DIRECT[0] as f32);
+        for &c in &LOG2_DIRECT[1..6] {
+            let c = self.b.const_f32(c as f32);
+            q = self.b.glsl(f32_ty, GLSL_FMA, &[q, t, c]);
         }
-        let mut q = (qf, fzero);
-        for &coeff in &LOG2_SERIES[7..] {
-            let (hi, lo) = log2_ds_split(coeff);
-            let c = (self.b.const_f32(hi), self.b.const_f32(lo));
-            let qu = ds_mul(self, q, u);
-            q = ds_add(self, qu, c);
-        }
-        let (tp, tep) = two_prod(self, t, q.0);
-        let tq_lo = self.b.glsl(f32_ty, GLSL_FMA, &[t, q.1, tep]);
-        let tq = fast_two_sum(self, tp, tq_lo);
 
+        // |t| <= sqrt(2) - 1, so the coefficient dominates each remaining
+        // product. FastTwoSum recovers the rounding error in the addition.
+        let mut error: Option<u32> = None;
+        for &c in &LOG2_DIRECT[6..] {
+            let hi = self.b.const_f32(c as f32);
+            let lo = self.b.const_f32((c - f64::from(c as f32)) as f32);
+            let product = self.b.emit_res(OP_F_MUL, f32_ty, &[q, t]);
+            let neg = self.b.emit_res(OP_F_NEGATE, f32_ty, &[product]);
+            let residual = self.b.glsl(f32_ty, GLSL_FMA, &[q, t, neg]);
+            q = self.b.emit_res(OP_F_ADD, f32_ty, &[hi, product]);
+            let rounded = self.b.emit_res(OP_F_SUB, f32_ty, &[q, hi]);
+            let lost = self.b.emit_res(OP_F_SUB, f32_ty, &[product, rounded]);
+            let local = self.b.emit_res(OP_F_ADD, f32_ty, &[residual, lost]);
+            let local = self.b.emit_res(OP_F_ADD, f32_ty, &[local, lo]);
+            error = Some(error.map_or(local, |prev| self.b.glsl(f32_ty, GLSL_FMA, &[prev, t, local])));
+        }
+        let error = error.expect("six compensated Horner steps");
+        let y = self.b.emit_res(OP_F_MUL, f32_ty, &[t, q]);
+        let neg = self.b.emit_res(OP_F_NEGATE, f32_ty, &[y]);
+        let residual = self.b.glsl(f32_ty, GLSL_FMA, &[t, q, neg]);
+        let error = self.b.glsl(f32_ty, GLSL_FMA, &[t, error, residual]);
+
+        // |y| <= 0.5, and a zero exponent makes the addition exact.
         let ef = self.b.emit_res(OP_CONVERT_S_TO_F, f32_ty, &[e]);
-        let (sum, err) = two_sum(self, ef, tq.0);
-        let err = self.b.emit_res(OP_F_ADD, f32_ty, &[err, tq.1]);
-        let res_f = self.b.emit_res(OP_F_ADD, f32_ty, &[sum, err]);
+        let sum = self.b.emit_res(OP_F_ADD, f32_ty, &[ef, y]);
+        let rounded = self.b.emit_res(OP_F_SUB, f32_ty, &[sum, ef]);
+        let lost = self.b.emit_res(OP_F_SUB, f32_ty, &[y, rounded]);
+        let error = self.b.emit_res(OP_F_ADD, f32_ty, &[lost, error]);
+        let res_f = self.b.emit_res(OP_F_ADD, f32_ty, &[sum, error]);
         let r = self.b.bitcast(u32_ty, res_f);
 
         let [magnitude, sign, default_nan, minus_inf, inf] =

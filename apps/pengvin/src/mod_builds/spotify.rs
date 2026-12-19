@@ -21,7 +21,7 @@ pub(super) fn build_problem() -> Option<String> {
     let immutable = crate::setup::tool::is_immutable_host(
         &distro,
         Path::new("/run/ostree-booted").exists(),
-        crate::install::in_container(),
+        crate::setup::tool::in_container(),
     );
     dependency_problem(&distro, immutable, |name| {
         let mut cmd = if name == "C++20 compiler" {

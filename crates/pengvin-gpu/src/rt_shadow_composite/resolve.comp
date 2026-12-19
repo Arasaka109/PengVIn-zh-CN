@@ -49,8 +49,13 @@ layout(push_constant) uniform Push {
 } pc;
 
 ivec2 slot_origin(uint slot, uint pitch) {
+#ifdef POWER_OF_TWO_PITCHES
+    // Selected only when all three pitches are powers of two, including 1.
+    return ivec2((slot & (pitch - 1u)) * 8u, (slot >> findLSB(pitch)) * 8u);
+#else
     uint row = slot / pitch;
     return ivec2((slot - row * pitch) * 8u, row * 8u);
+#endif
 }
 
 void main() {

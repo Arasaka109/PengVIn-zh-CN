@@ -36,6 +36,127 @@ pub struct Copy {
     pub to: Piece,
 }
 
+/// The most holes the arena is cut around. With holes, the arena is sparse buffers at consecutive
+/// card addresses, and title heaps are shown in the holes between them from RAM, which only the
+/// title's own addresses reach.
+pub const HOLES: usize = 3;
+
+/// The most buffers the arena takes: one more than its holes, and one for each heap in a hole
+/// the card holds after all.
+const PARTS: usize = 8;
+
+/// The arena's sparse buffers, by the offsets each one holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pieces {
+    /// Each buffer's first and end offsets in the arena, in order; the first starts at 0, and a
+    /// hole is the gap between one buffer's end and the next one's start.
+    parts: [(u64, u64, VkBuffer); PARTS],
+    count: usize,
+}
+
+impl Pieces {
+    pub const fn whole(buffer: VkBuffer) -> Self {
+        let mut parts = [(0, 0, VK_NULL_HANDLE); PARTS];
+        parts[0] = (0, u64::MAX, buffer);
+        Self { parts, count: 1 }
+    }
+
+    /// `parts` in offset order, each `(first, end, buffer)`, the first from 0; the last one's end
+    /// is as far as the arena reaches.
+    pub fn split(parts: &[(u64, u64, VkBuffer)]) -> Self {
+        assert!(!parts.is_empty() && parts.len() <= HOLES + 1, "{} arena buffers", parts.len());
+        let mut all = Self::whole(parts[0].2);
+        all.parts[..parts.len()].copy_from_slice(parts);
+        all.count = parts.len();
+        all
+    }
+
+    /// Whether the arena is cut around holes.
+    pub fn cut(&self) -> bool {
+        self.count > 1
+    }
+
+    pub fn buffers(&self) -> impl Iterator<Item = VkBuffer> + '_ {
+        self.parts[..self.count].iter().map(|&(_, _, buffer)| buffer)
+    }
+
+    /// The buffer that holds `len` bytes at `offset`, and their offset in it; a range that
+    /// reaches into a hole is in none.
+    pub fn place(&self, offset: u64, len: u64) -> Result<(VkBuffer, u64), VkResult> {
+        let end = offset.checked_add(len).ok_or(VK_ERROR_MEMORY_MAP_FAILED)?;
+        self.parts[..self.count]
+            .iter()
+            .find(|&&(first, last, _)| first <= offset && end <= last)
+            .map(|&(first, _, buffer)| (buffer, offset - first))
+            .ok_or(VK_ERROR_MEMORY_MAP_FAILED)
+    }
+
+    /// `len` bytes at `offset`, cut where they cross from one buffer into the next: each
+    /// `(buffer, offset in it, bytes of the range before it, len)`, in order. Refused if any byte
+    /// is in a hole.
+    pub fn spread(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> Result<impl Iterator<Item = (VkBuffer, u64, u64, u64)> + '_, VkResult> {
+        let end = offset.checked_add(len).ok_or(VK_ERROR_MEMORY_MAP_FAILED)?;
+        if len == 0 {
+            self.place(offset, 0)?;
+        }
+        let mut reached = offset;
+        for &(first, last, _) in &self.parts[..self.count] {
+            if first <= reached && reached < last {
+                reached = end.min(last);
+            }
+        }
+        if reached < end {
+            return Err(VK_ERROR_MEMORY_MAP_FAILED);
+        }
+        Ok(self.parts[..self.count].iter().filter_map(move |&(first, last, buffer)| {
+            let lo = offset.max(first);
+            let hi = end.min(last);
+            (lo < hi).then(|| (buffer, lo - first, lo - offset, hi - lo))
+        }))
+    }
+
+    /// Whether these buffers came after `older`'s: a hole filled since only adds one.
+    pub fn newer_than(&self, older: &Self) -> bool {
+        self.count > older.count
+    }
+
+    /// The holes between the buffers, in order.
+    fn holes(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.parts[..self.count].windows(2).map(|pair| (pair[0].1, pair[1].0))
+    }
+
+    /// Whether `first..end` is all in one hole.
+    fn in_hole(&self, first: u64, end: u64) -> bool {
+        self.hole(first, end).is_some()
+    }
+
+    /// The part before the hole `first..end` is in.
+    fn hole(&self, first: u64, end: u64) -> Option<usize> {
+        (first < end)
+            .then(|| self.parts[..self.count].windows(2).position(|pair| pair[0].1 <= first && end <= pair[1].0))
+            .flatten()
+    }
+
+    /// Puts `buffer` at `first..end`, in a hole; false if that is not all in one hole, or the
+    /// arena has as many buffers as it takes.
+    fn fill(&mut self, first: u64, end: u64, buffer: VkBuffer) -> bool {
+        let Some(before) = self.hole(first, end) else {
+            return false;
+        };
+        if self.count == PARTS {
+            return false;
+        }
+        self.parts.copy_within(before + 1..self.count, before + 2);
+        self.parts[before + 1] = (first, end, buffer);
+        self.count += 1;
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PoolPage {
     pub pool: u64,
@@ -727,6 +848,9 @@ pub trait Card {
     fn reached(&self) -> Result<u64, VkResult>;
 
     fn now(&self) -> Instant;
+
+    /// Releases what was freed and the card is done with, without waiting.
+    fn retire_done(&mut self) {}
 }
 
 pub type Stopped<'a> = &'a dyn Fn(&mut dyn FnMut(&[(VkSemaphore, u64)])) -> Result<(), VkResult>;
@@ -809,6 +933,18 @@ impl<C: Card> Arena<C> {
 
     fn inner(&self) -> pengvin_probe::MutexGuard<'_, Inner<C>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Releases the freed heaps read from RAM the card is done with, without waiting, so the
+    /// last one freed does not stay until the next is shown or freed. Left to the next call
+    /// while the arena is busy: a bind holds it while it waits for the lanes this runs on.
+    pub fn retire_done(&self) {
+        let mut inner = match self.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        inner.card.retire_done();
     }
 
     pub fn base(&self) -> u64 {
@@ -1007,7 +1143,7 @@ impl<C: Card> Arena<C> {
 
 }
 
-const fn usage(acceleration_structure: bool) -> VkFlags {
+pub(crate) const fn usage(acceleration_structure: bool) -> VkFlags {
     if acceleration_structure {
         USAGE | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
     } else {
@@ -1028,12 +1164,20 @@ const USAGE: VkFlags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
 
 const PAGE: u64 = 64 << 10;
 
+const HOST_ALLOCATION: VkFlags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
 pub struct VkCard {
     origin: u64,
     device: VkDevice,
     queue: VkQueueHandle,
     copy_queue: VkQueueHandle,
     buffer: VkBuffer,
+    pieces: Pieces,
+    shown: Vec<Shown>,
+    retiring: Vec<Retiring<Shown>>,
+    /// Buffers of no memory over the parts of the holes nothing else holds.
+    gaps: Vec<(u64, u64, VkBuffer)>,
+    host: Host,
     clock: VkSemaphore,
     memory_type: u32,
     chunks: HashMap<VkDeviceMemory, VkBuffer>,
@@ -1059,10 +1203,505 @@ pub struct VkCard {
     queue_submit2: PFN_vkQueueSubmit2,
 }
 
+/// What showing memory from RAM in a hole takes.
+struct Host {
+    /// The opaque capture address of the arena's offset 0, and its card address.
+    capture: u64,
+    address: u64,
+    usage: VkFlags,
+    families: Vec<u32>,
+    /// Memory types the CPU sees coherently, and those of them it caches.
+    coherent: u32,
+    cached: u32,
+    pointer_properties: Option<PFN_vkGetMemoryHostPointerPropertiesEXT>,
+    memory_opaque: Option<PFN_vkGetDeviceMemoryOpaqueCaptureAddress>,
+    get_buffer_device_address: PFN_vkGetBufferDeviceAddress,
+}
+
+/// How long a new heap waits for the card to finish with freed ones before it is held elsewhere.
+const RETIRE_WAIT: Duration = Duration::from_secs(1);
+
+/// What the driver is taken to place memory in: the gaps' buffers keep this far from it.
+const GAP_GRAIN: u64 = 2 << 20;
+
+/// The parts of `holes` that none of `heaps` or `placed` reaches: a heap's own range taken to
+/// whole pages, the memory the driver placed widened to whole `grain`s.
+fn free_parts(holes: impl Iterator<Item = (u64, u64)>, heaps: &[(u64, u64)], placed: &[(u64, u64)], grain: u64) -> Vec<(u64, u64)> {
+    let widen = |&(first, end): &(u64, u64), grain: u64| (first / grain * grain, end.div_ceil(grain).saturating_mul(grain));
+    let mut taken: Vec<(u64, u64)> = heaps
+        .iter()
+        .map(|range| widen(range, PAGE))
+        .chain(placed.iter().map(|range| widen(range, grain)))
+        .collect();
+    taken.sort_unstable();
+    let mut free = Vec::new();
+    for (first, end) in holes {
+        let mut from = first;
+        for &(lo, hi) in taken.iter().filter(|&&(lo, hi)| lo < end && first < hi) {
+            if from < lo {
+                free.push((from, lo));
+            }
+            from = from.max(hi);
+        }
+        if from < end {
+            free.push((from, end));
+        }
+    }
+    free
+}
+
+/// What the title has freed, held until the semaphores reach `after`, or until the device goes
+/// when the card's progress was unknown.
+struct Retiring<T> {
+    held: T,
+    after: Option<Vec<(VkSemaphore, u64)>>,
+}
+
+/// Whether the holes' buffers may go, from whether the card reached the points given so far:
+/// not while it may still read them, or when its progress cannot be read.
+fn gaps_clear_after(reached: Result<bool, VkResult>) -> Result<(), VkResult> {
+    match reached? {
+        true => Ok(()),
+        false => {
+            tracing::warn!("arena: the holes' buffers stay, as the card may still read them");
+            Err(VK_TIMEOUT)
+        }
+    }
+}
+
+/// Gives `release` each of `retiring` whose semaphores `reached` says are done and keeps the
+/// rest; one whose progress cannot be read is kept, and the first such error returned.
+fn retire_reached<T>(
+    retiring: &mut Vec<Retiring<T>>,
+    mut reached: impl FnMut(&[(VkSemaphore, u64)]) -> Result<bool, VkResult>,
+    mut release: impl FnMut(T),
+) -> Result<(), VkResult> {
+    let mut result = Ok(());
+    let mut kept = Vec::new();
+    for one in std::mem::take(retiring) {
+        let Some(after) = &one.after else {
+            kept.push(one);
+            continue;
+        };
+        match reached(after) {
+            Ok(true) => release(one.held),
+            Ok(false) => kept.push(one),
+            Err(why) => {
+                result = result.and(Err(why));
+                kept.push(one);
+            }
+        }
+    }
+    *retiring = kept;
+    result
+}
+
+/// A hole's buffer over imported RAM, and the mapping the RAM is imported from.
+struct Shown {
+    lo: u64,
+    buffer: VkBuffer,
+    memory: VkDeviceMemory,
+    /// The memory's own range in the hole, where the driver placed it.
+    reserved: Option<(u64, u64)>,
+    at: usize,
+    len: usize,
+    /// The file and offset the mapping is of, whose pages are dropped once the memory is freed.
+    punch: Option<(std::sync::Arc<std::os::fd::OwnedFd>, u64)>,
+}
+
 impl VkCard {
     fn offset(&self, at: u64) -> Result<u64, VkResult> {
         at.checked_sub(self.origin)
             .ok_or(VK_ERROR_INITIALIZATION_FAILED)
+    }
+
+    fn pieces(&self) -> Pieces {
+        self.pieces
+    }
+
+    /// Whether a heap shown from RAM, or freed and not yet released, is in `lo..end`.
+    fn shown_over(&self, lo: u64, end: u64) -> bool {
+        let mut held = self.shown.iter().chain(self.retiring.iter().map(|one| &one.held));
+        held.any(|shown| shown.lo < end && lo < shown.lo + shown.len as u64)
+    }
+
+    /// Takes back the heap shown from RAM at `at`, which the title has freed. The card may still
+    /// read it in work given before, so it is released once the semaphores reach `after`, or
+    /// when the device goes if `after` is unknown; `punch`'s pages are dropped only then. False
+    /// if no heap is shown there.
+    fn hide_from_host(&mut self, at: u64, after: Option<Vec<(VkSemaphore, u64)>>, punch: Option<(std::sync::Arc<std::os::fd::OwnedFd>, u64)>) -> bool {
+        let Ok(lo) = self.offset(at) else {
+            return false;
+        };
+        let Some(index) = self.shown.iter().position(|shown| shown.lo == lo) else {
+            return false;
+        };
+        let mut shown = self.shown.swap_remove(index);
+        shown.punch = punch;
+        self.retiring.push(Retiring { held: shown, after });
+        if let Err(result) = self.retire(Duration::ZERO) {
+            tracing::warn!(result, "a freed heap read from RAM is kept: the card's progress could not be read");
+        }
+        self.back_gaps();
+        true
+    }
+
+    /// Releases the freed heaps the card is done with, waiting up to `wait` for the rest. The
+    /// driver still holds the hole under those that are left.
+    fn retire(&mut self, wait: Duration) -> Result<(), VkResult> {
+        let ns = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        let mut done = Vec::new();
+        let mut retiring = std::mem::take(&mut self.retiring);
+        let result = retire_reached(&mut retiring, |after| self.reached_all(after, ns), |shown| done.push(shown));
+        self.retiring = retiring;
+        for shown in done {
+            self.release(shown);
+        }
+        result
+    }
+
+    /// Whether every semaphore has reached its value, waiting up to `ns` for them.
+    fn reached_all(&self, after: &[(VkSemaphore, u64)], ns: u64) -> Result<bool, VkResult> {
+        if after.is_empty() {
+            return Ok(true);
+        }
+        let (semaphores, values): (Vec<VkSemaphore>, Vec<u64>) = after.iter().copied().unzip();
+        let info = VkSemaphoreWaitInfo {
+            sType: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            semaphoreCount: semaphores.len() as u32,
+            pSemaphores: semaphores.as_ptr(),
+            pValues: values.as_ptr(),
+        };
+        match unsafe { (self.wait_semaphores)(self.device, &info, ns) } {
+            VK_SUCCESS => Ok(true),
+            VK_TIMEOUT => Ok(false),
+            result => Err(result),
+        }
+    }
+
+    /// Shows `len` bytes of `fd` from `start` at `at`, all in a hole and in no other heap shown
+    /// there; the card then reads and writes them in RAM, where the CPU sees them at once.
+    fn show_from_host(&mut self, at: u64, len: u64, fd: std::os::fd::RawFd, start: u64) -> Result<(), VkResult> {
+        let unsupported = VK_ERROR_FEATURE_NOT_PRESENT;
+        let lo = self.offset(at)?;
+        let end = lo.checked_add(len).ok_or(unsupported)?;
+        let query = self.host.pointer_properties.ok_or(unsupported)?;
+        let Ok(bytes) = usize::try_from(len) else {
+            return Err(unsupported);
+        };
+        // A new import takes the lowest free range in the hole: freed heaps give theirs back
+        // first, and the gaps' buffers make way until it is placed.
+        let retired = self.retire(RETIRE_WAIT);
+        let shown = retired.and_then(|()| {
+            if self.shown_over(lo, end) || !self.pieces.in_hole(lo, end) {
+                return Err(unsupported);
+            }
+            self.clear_gaps_when_idle()?;
+            self.show_cleared(lo, len, bytes, fd, start, query)
+        });
+        self.back_gaps();
+        shown
+    }
+
+    fn show_cleared(
+        &mut self,
+        lo: u64,
+        len: u64,
+        bytes: usize,
+        fd: std::os::fd::RawFd,
+        start: u64,
+        query: PFN_vkGetMemoryHostPointerPropertiesEXT,
+    ) -> Result<(), VkResult> {
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                start as libc::off_t,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(VK_ERROR_MEMORY_MAP_FAILED);
+        }
+        let mut shown = Shown {
+            lo,
+            buffer: VK_NULL_HANDLE,
+            memory: VK_NULL_HANDLE,
+            reserved: None,
+            at: mapped as usize,
+            len: bytes,
+            punch: None,
+        };
+        let made = self.import(&mut shown, query, lo, len);
+        match made {
+            Ok(()) => {
+                self.shown.push(shown);
+                Ok(())
+            }
+            Err(result) => {
+                self.release(shown);
+                Err(result)
+            }
+        }
+    }
+
+    /// Puts a sparse buffer of the arena's own in the hole of `len` bytes at `at`, so the card
+    /// holds what the title shows there like the rest of its memory; nothing to do where the
+    /// arena already reaches.
+    fn fill_hole(&mut self, at: u64, len: u64) -> Result<(), VkResult> {
+        let unsupported = VK_ERROR_FEATURE_NOT_PRESENT;
+        let lo = self.offset(at)?;
+        // The arena binds whole pages.
+        let len = len.checked_next_multiple_of(PAGE).ok_or(unsupported)?;
+        if self.pieces.spread(lo, len).is_ok() {
+            return Ok(());
+        }
+        let end = lo.checked_add(len).ok_or(unsupported)?;
+        let retired = self.retire(RETIRE_WAIT);
+        let filled = retired.and_then(|()| {
+            if self.shown_over(lo, end) || !self.pieces.in_hole(lo, end) {
+                return Err(unsupported);
+            }
+            self.clear_gaps_when_idle()?;
+            self.fill_cleared(lo, end)
+        });
+        self.back_gaps();
+        filled
+    }
+
+    fn fill_cleared(&mut self, lo: u64, end: u64) -> Result<(), VkResult> {
+        let unsupported = VK_ERROR_FEATURE_NOT_PRESENT;
+        let buffer = self.sparse_at(lo, end - lo)?;
+        let mut needs = VkMemoryRequirements::default();
+        unsafe { (self.get_buffer_memory_requirements)(self.device, buffer, &mut needs) };
+        if needs.memoryTypeBits & 1 << self.memory_type == 0
+            || !lo.is_multiple_of(needs.alignment.max(PAGE))
+            || !self.pieces.fill(lo, end, buffer)
+        {
+            unsafe { (self.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+            return Err(unsupported);
+        }
+        Ok(())
+    }
+
+    /// Covers the parts of the holes nothing else holds with buffers no memory is bound to, so a
+    /// stray read there sees zeros, as anywhere else in the arena, where it would fault.
+    /// The buffers already there stay, so the card never finds a part it read a moment ago gone.
+    fn back_gaps(&mut self) {
+        let held = self.shown.iter().chain(self.retiring.iter().map(|one| &one.held));
+        let heaps: Vec<(u64, u64)> = held.clone().map(|shown| (shown.lo, shown.lo + shown.len as u64)).collect();
+        let placed: Vec<(u64, u64)> = held.filter_map(|shown| shown.reserved).collect();
+        let free = free_parts(self.pieces.holes(), &heaps, &placed, GAP_GRAIN);
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gaps)
+            .into_iter()
+            .partition(|&(first, end, _)| free.iter().any(|&(lo, hi)| lo <= first && end <= hi));
+        for (_, _, buffer) in gone {
+            unsafe { (self.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+        }
+        let have: Vec<(u64, u64)> = kept.iter().map(|&(first, end, _)| (first, end)).collect();
+        self.gaps = kept;
+        let mut refused = 0;
+        for (first, end) in free_parts(free.into_iter(), &have, &[], PAGE) {
+            match self.sparse_at(first, end - first) {
+                Ok(buffer) => self.gaps.push((first, end, buffer)),
+                Err(_) => refused += 1,
+            }
+        }
+        if refused > 0 {
+            tracing::warn!(refused, backed = self.gaps.len(), "arena: parts of the holes are left without a buffer");
+        }
+    }
+
+    /// Takes the gaps' buffers away once the card has done the work given so far, submits under
+    /// way included, which may read a stray address in them. Refused, with the buffers kept, if
+    /// the card is not done within [`RETIRE_WAIT`] or its progress cannot be read.
+    fn clear_gaps_when_idle(&mut self) -> Result<(), VkResult> {
+        let after = crate::console_side::active_points()?;
+        gaps_clear_after(self.reached_all(&after, u64::try_from(RETIRE_WAIT.as_nanos()).unwrap_or(u64::MAX)))?;
+        self.clear_gaps();
+        Ok(())
+    }
+
+    fn clear_gaps(&mut self) {
+        for (_, _, buffer) in std::mem::take(&mut self.gaps) {
+            unsafe { (self.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+        }
+    }
+
+    /// A sparse buffer of the arena's own at `lo..lo + len`; refused where the driver will not
+    /// place it there.
+    fn sparse_at(&self, lo: u64, len: u64) -> Result<VkBuffer, VkResult> {
+        let unsupported = VK_ERROR_FEATURE_NOT_PRESENT;
+        let replay = VkBufferOpaqueCaptureAddressCreateInfo {
+            sType: VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO,
+            pNext: std::ptr::null(),
+            opaqueCaptureAddress: self.host.capture.checked_add(lo).ok_or(unsupported)?,
+        };
+        let families = &self.host.families;
+        let info = VkBufferCreateInfo {
+            sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            pNext: (&raw const replay).cast(),
+            flags: VK_BUFFER_CREATE_SPARSE_BINDING_BIT
+                | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
+                | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT
+                | VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
+            size: len,
+            usage: self.host.usage,
+            sharingMode: if families.len() > 1 {
+                VK_SHARING_MODE_CONCURRENT
+            } else {
+                VK_SHARING_MODE_EXCLUSIVE
+            },
+            queueFamilyIndexCount: families.len() as u32,
+            pQueueFamilyIndices: families.as_ptr(),
+        };
+        let mut buffer = VK_NULL_HANDLE;
+        let made = unsafe { (self.create_buffer)(self.device, &info, std::ptr::null(), &mut buffer) };
+        if made != VK_SUCCESS {
+            return Err(made);
+        }
+        let address = VkBufferDeviceAddressInfo {
+            sType: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            pNext: std::ptr::null(),
+            buffer,
+        };
+        let address = unsafe { (self.host.get_buffer_device_address)(self.device, &address) };
+        if address != self.host.address.wrapping_add(lo) {
+            unsafe { (self.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+            return Err(VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+        }
+        Ok(buffer)
+    }
+
+    fn import(
+        &self,
+        shown: &mut Shown,
+        query: PFN_vkGetMemoryHostPointerPropertiesEXT,
+        lo: u64,
+        len: u64,
+    ) -> Result<(), VkResult> {
+        let check = |result| if result == VK_SUCCESS { Ok(()) } else { Err(result) };
+        let pointer = shown.at as *mut std::ffi::c_void;
+        let mut props = VkMemoryHostPointerPropertiesEXT {
+            sType: VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+            pNext: std::ptr::null_mut(),
+            memoryTypeBits: 0,
+        };
+        check(unsafe { query(self.device, HOST_ALLOCATION, pointer, &mut props) })?;
+        let external = VkExternalMemoryBufferCreateInfo {
+            sType: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            pNext: std::ptr::null(),
+            handleTypes: HOST_ALLOCATION,
+        };
+        let replay = VkBufferOpaqueCaptureAddressCreateInfo {
+            sType: VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO,
+            pNext: (&raw const external).cast(),
+            opaqueCaptureAddress: self.host.capture.checked_add(lo).ok_or(VK_ERROR_FEATURE_NOT_PRESENT)?,
+        };
+        let families = &self.host.families;
+        let info = VkBufferCreateInfo {
+            sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            pNext: (&raw const replay).cast(),
+            flags: VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
+            size: len,
+            usage: self.host.usage,
+            sharingMode: if families.len() > 1 {
+                VK_SHARING_MODE_CONCURRENT
+            } else {
+                VK_SHARING_MODE_EXCLUSIVE
+            },
+            queueFamilyIndexCount: families.len() as u32,
+            pQueueFamilyIndices: families.as_ptr(),
+        };
+        // Handles are kept only once made: a failed call leaves its output undefined.
+        let mut buffer = VK_NULL_HANDLE;
+        check(unsafe { (self.create_buffer)(self.device, &info, std::ptr::null(), &mut buffer) })?;
+        shown.buffer = buffer;
+        let mut needs = VkMemoryRequirements::default();
+        unsafe { (self.get_buffer_memory_requirements)(self.device, shown.buffer, &mut needs) };
+        let allowed = props.memoryTypeBits & needs.memoryTypeBits & self.host.coherent;
+        let kind = [allowed & self.host.cached, allowed]
+            .into_iter()
+            .find(|&bits| bits != 0)
+            .map(u32::trailing_zeros)
+            .ok_or(VK_ERROR_FEATURE_NOT_PRESENT)?;
+        if needs.size > len {
+            return Err(VK_ERROR_FEATURE_NOT_PRESENT);
+        }
+        let import = VkImportMemoryHostPointerInfoEXT {
+            sType: VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            pNext: std::ptr::null(),
+            handleType: HOST_ALLOCATION,
+            pHostPointer: pointer,
+        };
+        let flags = VkMemoryAllocateFlagsInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            pNext: (&raw const import).cast(),
+            // The buffer is placed by capture replay, so its memory is allocated for it. An import
+            // takes no address of its own: NVIDIA gives it the lowest free range, in the hole
+            // below the heaps.
+            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
+            deviceMask: 0,
+        };
+        let alloc = VkMemoryAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: (&raw const flags).cast(),
+            allocationSize: len,
+            memoryTypeIndex: kind,
+        };
+        let mut memory = VK_NULL_HANDLE;
+        check(unsafe { (self.allocate_memory)(self.device, &alloc, std::ptr::null(), &mut memory) })?;
+        shown.memory = memory;
+        if let Some(opaque_of) = self.host.memory_opaque {
+            let info = VkDeviceMemoryOpaqueCaptureAddressInfo {
+                sType: VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO,
+                pNext: std::ptr::null(),
+                memory,
+            };
+            let opaque = unsafe { opaque_of(self.device, &info) };
+            shown.reserved = opaque.checked_sub(self.host.capture).map(|first| (first, first.saturating_add(len)));
+        }
+        check(unsafe { (self.bind_buffer_memory)(self.device, shown.buffer, shown.memory, 0) })?;
+        let address = VkBufferDeviceAddressInfo {
+            sType: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            pNext: std::ptr::null(),
+            buffer: shown.buffer,
+        };
+        let address = unsafe { (self.host.get_buffer_device_address)(self.device, &address) };
+        if address != self.host.address + lo {
+            return Err(VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+        }
+        Ok(())
+    }
+
+    /// The driver can read the mapping until the memory imported from it is freed.
+    fn release(&self, shown: Shown) {
+        if shown.buffer != VK_NULL_HANDLE {
+            unsafe { (self.destroy_buffer)(self.device, shown.buffer, std::ptr::null()) };
+        }
+        if shown.memory != VK_NULL_HANDLE {
+            unsafe { (self.free_memory)(self.device, shown.memory, std::ptr::null()) };
+        }
+        unsafe { libc::munmap(shown.at as *mut std::ffi::c_void, shown.len) };
+        if let Some((fd, start)) = shown.punch {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the range is the freed pool's own; nothing maps or imports it any more.
+            let punched = unsafe {
+                libc::fallocate(
+                    fd.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    start as libc::off_t,
+                    shown.len as libc::off_t,
+                )
+            };
+            if punched != 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "a freed heap's RAM was not given back");
+            }
+        }
     }
 
     fn copy_command(&mut self) -> Result<VkCommandBuffer, VkResult> {
@@ -1117,12 +1756,15 @@ impl VkCard {
             let Some(&dst) = self.chunks.get(&copy.to.memory) else {
                 return Err(VK_ERROR_MEMORY_MAP_FAILED);
             };
-            let region = VkBufferCopy {
-                srcOffset: self.offset(copy.at)?,
-                dstOffset: copy.to.offset,
-                size: copy.size,
-            };
-            unsafe { (self.cmd_copy_buffer)(cmd, self.buffer, dst, 1, &region) };
+            let pieces = self.pieces();
+            for (src, offset, skip, size) in pieces.spread(self.offset(copy.at)?, copy.size)? {
+                let region = VkBufferCopy {
+                    srcOffset: offset,
+                    dstOffset: copy.to.offset + skip,
+                    size,
+                };
+                unsafe { (self.cmd_copy_buffer)(cmd, src, dst, 1, &region) };
+            }
         }
         crate::vk::probe::ending(cmd);
         let ended = unsafe { (self.end_command_buffer)(cmd) };
@@ -1136,6 +1778,21 @@ impl VkCard {
 }
 
 impl Card for VkCard {
+    /// [`Self::retire`] without waiting; the parts of the holes it frees get the gaps' buffers.
+    fn retire_done(&mut self) {
+        if self.retiring.is_empty() {
+            return;
+        }
+        let before = self.retiring.len();
+        let retired = self.retire(Duration::ZERO);
+        if self.retiring.len() < before {
+            self.back_gaps();
+        }
+        if let Err(result) = retired {
+            tracing::debug!(result, "a freed heap read from RAM is kept: the card's progress could not be read");
+        }
+    }
+
     fn memory(&mut self, bytes: u64) -> Result<VkDeviceMemory, VkResult> {
         if self.buffer == VK_NULL_HANDLE {
             return Err(VK_ERROR_DEVICE_LOST);
@@ -1255,23 +1912,38 @@ impl Card for VkCard {
         if self.buffer == VK_NULL_HANDLE {
             return Err(VK_ERROR_DEVICE_LOST);
         }
-        let pages = binds
-            .iter()
-            .map(|bind| {
-                Ok(VkSparseMemoryBind {
-                    resourceOffset: self.offset(bind.at)?,
-                    size: bind.size,
+        let pieces = self.pieces();
+        let mut pages: Vec<(VkBuffer, Vec<VkSparseMemoryBind>)> = pieces.buffers().map(|buffer| (buffer, Vec::new())).collect();
+        for bind in binds {
+            for (buffer, offset, skip, size) in pieces.spread(self.offset(bind.at)?, bind.size)? {
+                let page = VkSparseMemoryBind {
+                    resourceOffset: offset,
+                    size,
                     memory: bind.piece.map_or(VK_NULL_HANDLE, |piece| piece.memory),
-                    memoryOffset: bind.piece.map_or(0, |piece| piece.offset),
+                    memoryOffset: bind.piece.map_or(0, |piece| piece.offset + skip),
                     flags: 0,
-                })
+                };
+                if let Some((_, on)) = pages.iter_mut().find(|(to, _)| *to == buffer) {
+                    on.push(page);
+                }
+            }
+        }
+        let mut buffers: Vec<VkSparseBufferMemoryBindInfo> = pages
+            .iter()
+            .filter(|(_, on)| !on.is_empty())
+            .map(|(buffer, on)| VkSparseBufferMemoryBindInfo {
+                buffer: *buffer,
+                bindCount: on.len() as u32,
+                pBinds: on.as_ptr(),
             })
-            .collect::<Result<Vec<_>, VkResult>>()?;
-        let buffer = VkSparseBufferMemoryBindInfo {
-            buffer: self.buffer,
-            bindCount: pages.len() as u32,
-            pBinds: pages.as_ptr(),
-        };
+            .collect();
+        if buffers.is_empty() {
+            buffers.push(VkSparseBufferMemoryBindInfo {
+                buffer: self.buffer,
+                bindCount: 0,
+                pBinds: std::ptr::null(),
+            });
+        }
         let wait_semaphores: Vec<VkSemaphore> = waits.iter().map(|&(sem, _)| sem).collect();
         let wait_values: Vec<u64> = waits.iter().map(|&(_, value)| value).collect();
         let values = VkTimelineSemaphoreSubmitInfo {
@@ -1287,8 +1959,8 @@ impl Card for VkCard {
             pNext: (&raw const values).cast(),
             waitSemaphoreCount: wait_semaphores.len() as u32,
             pWaitSemaphores: wait_semaphores.as_ptr(),
-            bufferBindCount: 1,
-            pBufferBinds: &buffer,
+            bufferBindCount: buffers.len() as u32,
+            pBufferBinds: buffers.as_ptr(),
             imageOpaqueBindCount: 0,
             pImageOpaqueBinds: std::ptr::null(),
             imageBindCount: 0,
@@ -1335,6 +2007,30 @@ pub struct On<'a> {
     pub memory: &'a VkPhysicalDeviceMemoryProperties,
     pub acceleration_structure: bool,
     pub capture_replay: bool,
+    /// Title address ranges left out of the arena's sparse buffers, to be shown
+    /// from RAM later; capture replay places the buffers between them.
+    pub holes: &'a [(u64, u64)],
+}
+
+/// The arena's buffers around `holes`, as title address ranges from `first` to `span`; none
+/// without holes, or with holes out of order, overlapping, touching or reaching past the arena.
+fn parts_around(first: u64, span: u64, holes: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+    if holes.is_empty() || holes.len() > HOLES {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut from = first;
+    for &(lo, hi) in holes {
+        if lo <= from || hi <= lo {
+            return None;
+        }
+        parts.push((from, lo));
+        from = hi;
+    }
+    (from < span).then(|| {
+        parts.push((from, span));
+        parts
+    })
 }
 
 impl Arena<VkCard> {
@@ -1414,7 +2110,71 @@ impl Arena<VkCard> {
         };
         let mut origin = 0;
         let mut buffer = VK_NULL_HANDLE;
-        if on.capture_replay && span > origin_want {
+        let mut pieces = None;
+        let mut capture = 0;
+        // Where the arena ends for the card and for shaders, which clamp addresses to it.
+        let mut span_used = span;
+        let opaque_of: Option<PFN_vkGetBufferOpaqueCaptureAddress> = unsafe {
+            load_device_fn(on.get_device_proc_addr, device, c"vkGetBufferOpaqueCaptureAddress")
+        };
+        let replay = sparse | VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        if let (true, Some(opaque_of)) = (on.capture_replay && !on.holes.is_empty(), opaque_of) {
+            // The driver picks the range; the pieces are placed back inside it. They start at 0,
+            // as the whole span does when the driver cannot place it at `origin_want`, so an
+            // address a shader clamps to the base lands in the first piece. NVIDIA's range for
+            // capture replay is a page short of 128 GiB: then the pieces leave out the span's
+            // last page, above the heaps' window, where the title's memory is never placed.
+            let (mut made, mut whole) = create(replay, span, std::ptr::null());
+            let mut reach = span;
+            if made != VK_SUCCESS {
+                reach = span - PAGE;
+                (made, whole) = create(replay, reach, std::ptr::null());
+            }
+            let parts = parts_around(0, reach, on.holes);
+            if made != VK_SUCCESS || parts.is_none() {
+                tracing::warn!(made, "arena: no range for the pieces around the holes");
+                if made == VK_SUCCESS {
+                    unsafe { (dev.destroy_buffer)(device, whole, std::ptr::null()) };
+                }
+            } else if let Some(parts) = &parts {
+                let info = VkBufferDeviceAddressInfo {
+                    sType: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                    pNext: std::ptr::null(),
+                    buffer: whole,
+                };
+                let opaque = unsafe { opaque_of(device, &info) };
+                unsafe { (dev.destroy_buffer)(device, whole, std::ptr::null()) };
+                let mut made = Vec::new();
+                for &(first, end) in parts {
+                    let at = VkBufferOpaqueCaptureAddressCreateInfo {
+                        sType: VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO,
+                        pNext: std::ptr::null(),
+                        opaqueCaptureAddress: opaque.wrapping_add(first),
+                    };
+                    let (result, b) = create(replay, end - first, (&raw const at).cast());
+                    if result != VK_SUCCESS {
+                        tracing::warn!(result, first, "arena: a piece around the holes was refused");
+                        break;
+                    }
+                    made.push((first, end, b));
+                }
+                let lowest = made.first().map(|&(_, _, b)| address_of(b));
+                let placed = made.len() == parts.len()
+                    && made.iter().all(|&(first, _, b)| Some(address_of(b)) == lowest.map(|low| low.wrapping_add(first)));
+                if placed {
+                    buffer = made[0].2;
+                    pieces = Some(Pieces::split(&made));
+                    capture = opaque;
+                    span_used = reach;
+                } else {
+                    tracing::warn!(made = made.len(), "arena: no holes for the heaps shown from RAM");
+                    for &(_, _, b) in &made {
+                        unsafe { (dev.destroy_buffer)(device, b, std::ptr::null()) };
+                    }
+                }
+            }
+        }
+        if buffer == VK_NULL_HANDLE && on.capture_replay && span > origin_want {
             let (made, b) = create(
                 sparse | VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
                 span - origin_want,
@@ -1435,9 +2195,12 @@ impl Arena<VkCard> {
             }
             buffer = b;
         }
-        let size = span - origin;
+        let size = span_used - origin;
         let give_up = |missing| {
             unsafe { (dev.destroy_buffer)(device, buffer, std::ptr::null()) };
+            for upper in pieces.iter().flat_map(|pieces| pieces.buffers().skip(1)) {
+                unsafe { (dev.destroy_buffer)(device, upper, std::ptr::null()) };
+            }
             unsafe { (dev.destroy_semaphore)(device, clock, std::ptr::null()) };
             Err(missing)
         };
@@ -1476,12 +2239,40 @@ impl Arena<VkCard> {
         if made != VK_SUCCESS {
             return give_up(failed("vkCreateCommandPool", made));
         }
-        let card = VkCard {
+        let flags = |kind: &VkMemoryType| kind.propertyFlags;
+        let types = &on.memory.memoryTypes[..(on.memory.memoryTypeCount as usize).min(32)];
+        let having = |want: VkFlags| {
+            (0..types.len()).filter(|&i| flags(&types[i]) & want == want).fold(0, |bits, i| bits | 1 << i)
+        };
+        let coherent = having(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        let host = Host {
+            capture,
+            address,
+            usage: usage(on.acceleration_structure),
+            families: families.to_vec(),
+            coherent,
+            cached: coherent & having(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+            pointer_properties: if pieces.is_some() {
+                unsafe { load_device_fn(on.get_device_proc_addr, device, c"vkGetMemoryHostPointerPropertiesEXT") }
+            } else {
+                None
+            },
+            memory_opaque: unsafe {
+                load_device_fn(on.get_device_proc_addr, device, c"vkGetDeviceMemoryOpaqueCaptureAddress")
+            },
+            get_buffer_device_address: dev.get_buffer_device_address,
+        };
+        let mut card = VkCard {
             origin,
             device,
             queue,
             copy_queue: copy,
             buffer,
+            pieces: pieces.unwrap_or(Pieces::whole(buffer)),
+            shown: Vec::new(),
+            retiring: Vec::new(),
+            gaps: Vec::new(),
+            host,
             clock,
             memory_type: card_memory,
             chunks: HashMap::new(),
@@ -1506,11 +2297,35 @@ impl Arena<VkCard> {
             cmd_copy_buffer: dev.cmd_copy_buffer,
             queue_submit2: dev.queue_submit2,
         };
-        Ok(Self::with(card, clock, base, origin, span, page, idle))
+        if card.pieces.cut() {
+            card.back_gaps();
+        }
+        Ok(Self::with(card, clock, base, origin, span_used, page, idle))
     }
 
     pub fn buffer(&self) -> VkBuffer {
         self.inner().card.buffer
+    }
+
+    pub fn buffers(&self) -> Pieces {
+        self.inner().card.pieces()
+    }
+
+    /// [`VkCard::show_from_host`], for the title addresses `at..at + len`.
+    pub fn show_from_host(&self, at: u64, len: u64, fd: std::os::fd::RawFd, start: u64) -> Result<(), VkResult> {
+        self.inner().card.show_from_host(at, len, fd, start)
+    }
+
+    /// [`VkCard::hide_from_host`].
+    pub fn hide_from_host(&self, at: u64, after: Option<Vec<(VkSemaphore, u64)>>, punch: Option<(std::sync::Arc<std::os::fd::OwnedFd>, u64)>) -> bool {
+        self.inner().card.hide_from_host(at, after, punch)
+    }
+
+    /// [`VkCard::fill_hole`]; the arena's buffers after it.
+    pub fn fill_hole(&self, at: u64, len: u64) -> Result<Pieces, VkResult> {
+        let mut inner = self.inner();
+        inner.card.fill_hole(at, len)?;
+        Ok(inner.card.pieces())
     }
 
     pub fn clock(&self) -> VkSemaphore {
@@ -1540,6 +2355,17 @@ impl VkCard {
         self.copy_running.clear();
         self.copy_spare.clear();
         unsafe { (self.destroy_buffer)(self.device, self.buffer, std::ptr::null()) };
+        for upper in self.pieces.buffers().skip(1) {
+            unsafe { (self.destroy_buffer)(self.device, upper, std::ptr::null()) };
+        }
+        self.pieces = Pieces::whole(VK_NULL_HANDLE);
+        for shown in std::mem::take(&mut self.shown) {
+            self.release(shown);
+        }
+        for retiring in std::mem::take(&mut self.retiring) {
+            self.release(retiring.held);
+        }
+        self.clear_gaps();
         for (memory, chunk_buf) in self.chunks.drain() {
             unsafe { (self.destroy_buffer)(self.device, chunk_buf, std::ptr::null()) };
             unsafe { (self.free_memory)(self.device, memory, std::ptr::null()) };
@@ -1631,6 +2457,124 @@ pub(super) mod tests {
         }
         table.plan_with_card(&batch, now, &mut card)
             .expect("memory is given")
+    }
+
+    #[test]
+    fn the_gaps_buffers_cover_what_of_the_holes_no_heap_holds_and_keep_a_grain_from_placed_memory() {
+        let m = 1 << 20;
+        let mut pieces = Pieces::split(&[(0, 10 * m, 1), (20 * m, 30 * m, 2), (40 * m, 50 * m, 3)]);
+        assert!(pieces.fill(34 * m, 36 * m, 4));
+        // A heap at 11..15 with memory inside it, memory placed by the driver at 17..17.5 (kept off
+        // 16..18), and a heap across 38..41 that reaches past its hole.
+        let heaps = [(11 * m, 15 * m), (38 * m, 41 * m)];
+        let placed = [(12 * m + m / 2, 13 * m + m / 2), (17 * m, 17 * m + m / 2)];
+
+        let free = free_parts(pieces.holes(), &heaps, &placed, 2 * m);
+
+        assert_eq!(free, [(10 * m, 11 * m), (15 * m, 16 * m), (18 * m, 20 * m), (30 * m, 34 * m), (36 * m, 38 * m)], "{free:x?}");
+        let untouched = free_parts(pieces.holes(), &[], &[], 2 * m);
+        assert_eq!(untouched, [(10 * m, 20 * m), (30 * m, 34 * m), (36 * m, 40 * m)]);
+    }
+
+    #[test]
+    fn a_freed_heap_is_released_only_once_the_card_has_reached_the_work_given_before() {
+        // Lane 1 has reached 5 of the work it was given; lane 2's progress cannot be read.
+        let reached = |after: &[(VkSemaphore, u64)]| {
+            after.iter().try_fold(true, |done, &(lane, value)| match lane {
+                1 => Ok(done && value <= 5),
+                _ => Err(VK_ERROR_DEVICE_LOST),
+            })
+        };
+        let mut retiring = vec![
+            Retiring { held: "reached", after: Some(vec![(1, 5)]) },
+            Retiring { held: "running", after: Some(vec![(1, 6)]) },
+            Retiring { held: "no work", after: Some(vec![]) },
+            Retiring { held: "unknown", after: Some(vec![(1, 1), (2, 1)]) },
+            Retiring { held: "until the device goes", after: None },
+        ];
+        let mut released = Vec::new();
+
+        let result = retire_reached(&mut retiring, reached, |held| released.push(held));
+
+        assert_eq!(released, ["reached", "no work"]);
+        assert_eq!(retiring.iter().map(|one| one.held).collect::<Vec<_>>(), ["running", "unknown", "until the device goes"]);
+        assert_eq!(result, Err(VK_ERROR_DEVICE_LOST), "a heap whose progress cannot be read is kept and said so");
+    }
+
+    #[test]
+    fn the_holes_buffers_go_only_once_the_card_has_done_the_work_given_so_far() {
+        assert_eq!(gaps_clear_after(Ok(true)), Ok(()));
+        assert_eq!(gaps_clear_after(Ok(false)), Err(VK_TIMEOUT), "the card may still read them");
+        assert_eq!(gaps_clear_after(Err(VK_ERROR_DEVICE_LOST)), Err(VK_ERROR_DEVICE_LOST), "its progress is unknown");
+    }
+
+    #[test]
+    fn the_arena_is_cut_around_holes_in_order_and_refuses_holes_it_cannot_cut_around() {
+        let m = 1 << 20;
+        assert_eq!(
+            parts_around(4 * m, 100 * m, &[(10 * m, 20 * m), (30 * m, 40 * m), (50 * m, 60 * m)]),
+            Some(vec![(4 * m, 10 * m), (20 * m, 30 * m), (40 * m, 50 * m), (60 * m, 100 * m)])
+        );
+        let refused: [&[(u64, u64)]; 7] = [
+            &[],
+            &[(4 * m, 20 * m)],
+            &[(10 * m, 10 * m)],
+            &[(30 * m, 40 * m), (10 * m, 20 * m)],
+            &[(10 * m, 20 * m), (20 * m, 30 * m)],
+            &[(10 * m, 100 * m)],
+            &[(10 * m, 11 * m), (20 * m, 21 * m), (30 * m, 31 * m), (40 * m, 41 * m)],
+        ];
+        for holes in refused {
+            assert_eq!(parts_around(4 * m, 100 * m, holes), None, "{holes:x?}");
+        }
+    }
+
+    #[test]
+    fn a_heap_filled_in_a_hole_is_reached_through_its_own_buffer_and_the_rest_of_the_hole_stays() {
+        let mut pieces = Pieces::split(&[(0, 0x10, 7), (0x30, 0x50, 9), (0x60, 0x70, 11), (0x80, 0x10_0000, 13)]);
+        assert!(pieces.cut());
+        assert!(!Pieces::whole(7).cut());
+        for (first, end) in [(0x8, 0x18), (0x28, 0x38), (0x40, 0x50), (0x50, 0x70), (0x10, 0x60), (0x20, 0x20)] {
+            assert!(!pieces.in_hole(first, end), "{first:#x}..{end:#x}");
+            assert!(!pieces.fill(first, end, 99), "{first:#x}..{end:#x}");
+        }
+        assert!(pieces.fill(0x18, 0x20, 5));
+        assert!(pieces.fill(0x50, 0x60, 15));
+        assert_eq!(pieces.buffers().collect::<Vec<_>>(), [7, 5, 9, 15, 11, 13]);
+        assert_eq!(pieces.place(0x18, 0x8), Ok((5, 0)));
+        assert_eq!(pieces.place(0x58, 0x8), Ok((15, 0x8)));
+        assert_eq!(pieces.place(0x30, 0x10), Ok((9, 0)));
+        assert_eq!(pieces.place(0x80, 0x1000), Ok((13, 0)));
+        for (at, len) in [(0x10, 0x8), (0x20, 0x10), (0x14, 0x8), (0x48, 0x10)] {
+            assert_eq!(pieces.place(at, len), Err(VK_ERROR_MEMORY_MAP_FAILED), "{at:#x}+{len:#x}");
+        }
+        assert!(pieces.in_hole(0x10, 0x18) && pieces.in_hole(0x20, 0x30) && pieces.in_hole(0x70, 0x80));
+        assert!(!pieces.in_hole(0x50, 0x60));
+        assert!(pieces.fill(0x10, 0x18, 3));
+        assert!(pieces.fill(0x20, 0x28, 4));
+        assert!(!pieces.fill(0x70, 0x78, 99), "no more buffers than the arena takes");
+        assert_eq!(pieces.buffers().count(), PARTS);
+    }
+
+    #[test]
+    fn a_range_across_filled_holes_is_cut_at_each_seam_and_one_reaching_a_hole_is_refused() {
+        let before = Pieces::split(&[(0, 0x10, 7), (0x30, 0x50, 9), (0x80, 0x100, 13)]);
+        let mut pieces = before;
+        assert!(pieces.fill(0x10, 0x20, 5));
+        assert!(pieces.fill(0x20, 0x30, 6));
+        let spread = |at, len| pieces.spread(at, len).map(Iterator::collect::<Vec<_>>);
+        assert_eq!(
+            spread(0x8, 0x30),
+            Ok(vec![(7, 0x8, 0, 0x8), (5, 0, 0x8, 0x10), (6, 0, 0x18, 0x10), (9, 0, 0x28, 0x8)])
+        );
+        assert_eq!(spread(0x40, 0x10), Ok(vec![(9, 0x10, 0, 0x10)]));
+        assert_eq!(spread(0x90, 0), Ok(vec![]));
+        for (at, len) in [(0x48, 0x10), (0x50, 0x8), (0x78, 0x10), (0x60, 0), (0xf8, 0x10), (u64::MAX, 2)] {
+            assert_eq!(spread(at, len), Err(VK_ERROR_MEMORY_MAP_FAILED), "{at:#x}+{len:#x}");
+        }
+        assert!(pieces.newer_than(&before));
+        assert!(!before.newer_than(&pieces));
+        assert!(!pieces.newer_than(&pieces));
     }
 
     fn plan(table: &mut Table, give: &[(u64, u64)], now: Instant) -> Plan {

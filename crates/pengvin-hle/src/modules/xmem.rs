@@ -47,6 +47,10 @@ const GRAPHICS_HEAP: u64 = 0x27;
 /// (flags 0x3, 0x7, 0x23, 0x27, 0x183, 0x283), clear in the ones it asks for at protection 0x4
 /// (0x21, 0x181).
 const GPU_FLAG: u64 = 2;
+/// XMem flags and protection of the title's heaps of the boot pool's kind (563 MiB, 596 MiB and
+/// the 1,172 MiB boot pool), which the card reads from RAM on hosts that place them in the
+/// [`pengvin_gpu::um::host_window`].
+const BOOT_HEAP: (u64, u32) = (0x183, 0x22004);
 /// The console's GPU access bits of a protection (0x800 no access, 0x1000 read-only, 0x2000
 /// read-write, 0x8000 execute and the ones above): all above the host's and write-combined.
 const GPU_PROTECTION: u32 = !0x7ff;
@@ -76,6 +80,21 @@ fn address_range(flags: u64) -> (usize, usize) {
     )
 }
 
+/// Where the title's memory may go, from `range`, once heaps of the boot pool's kind go in
+/// `window`: those heaps in it if `range` allows, the rest below it.
+fn around_window(range: (usize, usize), boot_heap: bool, window: Option<pengvin_gpu::um::HostWindow>) -> (usize, usize) {
+    let Some(window) = window else {
+        return range;
+    };
+    if boot_heap && range.0 <= window.heaps.start && window.heaps.end - 1 <= range.1 {
+        (window.heaps.start, window.heaps.end - 1)
+    } else if range.0 < window.floor {
+        (range.0, range.1.min(window.floor - 1))
+    } else {
+        range
+    }
+}
+
 pub(crate) extern "win64" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -96,7 +115,13 @@ pub(crate) fn virtual_alloc(
     protect: u32,
     on_demand: bool,
 ) -> *mut c_void {
-    let (lowest, highest) = address_range(flags);
+    let window = pengvin_gpu::um::host_window();
+    if reserves_in_window(base, size, kind) {
+        return std::ptr::null_mut();
+    }
+    let boot_heap = base.is_null() && !on_demand && is_boot_heap(size, kind, flags, protect);
+    let (lowest, highest) = around_window(address_range(flags), boot_heap, window.clone());
+    let in_window = window.as_ref().is_some_and(|window| lowest == window.heaps.start);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -168,7 +193,7 @@ pub(crate) fn virtual_alloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let alloc = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -176,13 +201,22 @@ pub(crate) fn virtual_alloc(
             kind,
             protect,
             if constrained {
-                &mut parameter
+                std::ptr::from_mut(parameter)
             } else {
                 std::ptr::null_mut()
             },
             constrained.into(),
         )
     };
+    let mut at = alloc(&mut parameter);
+    if at.is_null() && in_window {
+        tracing::warn!(size, "the window for heaps the card reads from RAM is full: this one is on the card");
+        let (lowest, highest) = around_window(address_range(flags), false, window.clone());
+        requirements.LowestStartingAddress = lowest as *mut c_void;
+        requirements.HighestEndingAddress = highest as *mut c_void;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        at = alloc(&mut parameter);
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -209,8 +243,21 @@ pub(crate) fn virtual_alloc(
     if !at.is_null() && spanned {
         pengvin_gpu::um::span(at as usize, size);
         }
-    if !at.is_null() && backed {
-        back(at as usize, asked_size.next_multiple_of(4096), combined);
+    if !at.is_null() && backed && !back(at as usize, asked_size.next_multiple_of(4096), combined) {
+        tracing::warn!(size, "the card can neither read a heap from RAM nor hold it in the window: it goes below");
+        if title_virtual_free(at, 0, MEM_RELEASE) == 0 {
+            tracing::warn!(at = format_args!("{at:p}"), size, "a heap the card could not take was not given back: it is refused");
+            return std::ptr::null_mut();
+        }
+        let (lowest, highest) = around_window(address_range(flags), false, window);
+        requirements.LowestStartingAddress = lowest as *mut c_void;
+        requirements.HighestEndingAddress = highest as *mut c_void;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        at = alloc(&mut parameter);
+        if !at.is_null() {
+            pengvin_gpu::um::span(at as usize, size);
+            back(at as usize, asked_size.next_multiple_of(4096), combined);
+        }
     }
     if !at.is_null() && placeholder && combined {
         COMBINED
@@ -302,21 +349,31 @@ fn combined_at(at: usize) -> bool {
         .is_some_and(|(&base, &size)| at - base < size)
 }
 
-fn back(at: usize, size: usize, combined: bool) {
+/// False for a heap in the [`pengvin_gpu::um::host_window`] the card cannot reach there: its
+/// pool, if one was made, is gone, and the caller places it again.
+fn back(at: usize, size: usize, combined: bool) -> bool {
+    let in_window = pengvin_gpu::um::host_window().is_some_and(|window| window.heaps.contains(&at));
     let Some((id, _)) = pengvin_gpu::um::pool(size as u64, combined, combined, pengvin_gpu::um::Origin::TitleCommitted) else {
+        if in_window {
+            return false;
+        }
         tracing::warn!(
             at = format_args!("{at:#x}"),
             size,
             "unified memory: no pool for committed graphics memory; copies there as before"
         );
         pengvin_gpu::um::refuse();
-        return;
+        return true;
     };
     pengvin_gpu::mapping_record::asked(
         pengvin_gpu::mapping_record::Kind::Committed,
         [pengvin_gpu::mapping_record::Range { to: at as u64, len: size as u64, source: pengvin_gpu::mapping_record::Source::Pool(id) }],
     );
     let shown = pengvin_gpu::um::alias(id, 0, size, at);
+    if !shown && in_window {
+        pengvin_gpu::um::pool_gone(id);
+        return false;
+    }
     if !shown {
         tracing::warn!(
             at = format_args!("{at:#x}"),
@@ -325,9 +382,10 @@ fn back(at: usize, size: usize, combined: bool) {
         );
         pengvin_gpu::um::pool_gone(id);
         pengvin_gpu::um::refuse();
-        return;
+        return true;
     }
     BACKED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (size, id));
+    true
 }
 
 fn unback(at: usize) {
@@ -1427,6 +1485,32 @@ fn allocation_len(address: *const c_void) -> usize {
     total
 }
 
+/// A committed heap of the boot pool's kind the card can import whole: whole pages of the
+/// window's.
+fn is_boot_heap(size: usize, kind: u32, flags: u64, protect: u32) -> bool {
+    kind & MEM_COMMIT != 0 && (flags, protect) == BOOT_HEAP && size >= PAGE && size.is_multiple_of(PAGE)
+}
+
+/// Whether a reservation the title names at `at` reaches into `window`; one of 64 KiB pages
+/// reserves even before it is made a placeholder.
+fn named_in_window(at: usize, size: usize, kind: u32, window: &pengvin_gpu::um::HostWindow) -> bool {
+    let reserves = kind & MEM_RESERVE != 0 || kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    at != 0 && reserves && at < window.heaps.end && window.floor < at.saturating_add(size)
+}
+
+/// Whether the title names an address to reserve in the window kept for the heaps the card reads
+/// from RAM; only the window's own placement puts memory there.
+fn reserves_in_window(base: *mut c_void, size: usize, kind: u32) -> bool {
+    let Some(window) = pengvin_gpu::um::host_window() else {
+        return false;
+    };
+    let inside = named_in_window(base as usize, size, kind, &window);
+    if inside {
+        tracing::warn!(at = format_args!("{base:p}"), size, "the title names an address in the heaps' window: refused");
+    }
+    inside
+}
+
 /// What the GPU side noted of the memory goes first: the address may be other memory's the moment it is free.
 extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     if kind != MEM_RELEASE {
@@ -1550,7 +1634,7 @@ fn reserve_unified(size: usize, kind: u32, protect: u32) -> *mut c_void {
     let space = pengvin_gpu::um::SPACE;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 32) as *mut c_void,
-        HighestEndingAddress: (space.1 - 1) as *mut c_void,
+        HighestEndingAddress: (pengvin_gpu::um::space_end() - 1) as *mut c_void,
         Alignment: pengvin_gpu::um::CELL,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
@@ -1664,6 +1748,9 @@ extern "win64" fn title_virtual_alloc(
         if !at.is_null() {
             return at;
         }
+    }
+    if reserves_in_window(address, size, kind) {
+        return std::ptr::null_mut();
     }
     // SAFETY: the title's own arguments, as its `VirtualAlloc` on the console.
     let at = unsafe { VirtualAlloc(address, size, kind, protect) };
@@ -1888,6 +1975,20 @@ mod tests {
     }
 
     #[test]
+    fn heaps_of_the_boot_pools_kind_go_in_the_window_and_the_rest_below_it() {
+        let gib = 1usize << 30;
+        let window = Some(pengvin_gpu::um::HostWindow { heaps: 124 * gib..127 * gib, floor: 121 * gib });
+        let wide = (4 * gib, 128 * gib - 1);
+        assert_eq!(around_window(wide, true, window.clone()), (124 * gib, 127 * gib - 1));
+        assert_eq!(around_window(wide, false, window.clone()), (4 * gib, 121 * gib - 1), "nothing else goes in the hole");
+        let low = (4 << 20, u32::MAX as usize);
+        assert_eq!(around_window(low, true, window.clone()), low, "32-bit memory stays where it is");
+        let narrow = (4 * gib, 125 * gib);
+        assert_eq!(around_window(narrow, true, window.clone()), (4 * gib, 121 * gib - 1), "a heap the window does not fit in its range goes below the hole");
+        assert_eq!(around_window(wide, true, None), wide);
+    }
+
+    #[test]
     fn only_memory_without_any_gpu_access_is_cpu_only() {
         for (protect, flags) in [(0x4, 0x21), (0x4, 0x181)] {
             assert!(cpu_only_memory(protect, flags), "{protect:#x} {flags:#x}");
@@ -2063,5 +2164,32 @@ mod tests {
         assert!(!in_heap(at, MIB), "the unsplit rest of the placeholder is not");
         assert_eq!(title_virtual_free(p, size, MEM_RELEASE | 1), 1);
         assert_eq!(title_virtual_free(p, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn only_whole_committed_heaps_of_the_boot_kind_go_to_the_window() {
+        let (flags, protect) = BOOT_HEAP;
+        assert!(is_boot_heap(PAGE, MEM_COMMIT, flags, protect));
+        assert!(is_boot_heap(3 * PAGE, MEM_COMMIT | MEM_RESERVE, flags, protect));
+        assert!(!is_boot_heap(PAGE - 4096, MEM_COMMIT, flags, protect), "smaller than a page of the window");
+        assert!(!is_boot_heap(PAGE + 4096, MEM_COMMIT, flags, protect), "not whole pages of the window");
+        assert!(!is_boot_heap(PAGE + 1, MEM_COMMIT, flags, protect), "not whole pages");
+        assert!(!is_boot_heap(PAGE, MEM_RESERVE, flags, protect), "reserved only");
+        assert!(!is_boot_heap(PAGE, MEM_COMMIT, flags, PAGE_READWRITE), "another kind");
+    }
+
+    #[test]
+    fn a_reservation_the_title_names_in_the_heaps_window_is_refused_and_one_below_it_is_not() {
+        let window = pengvin_gpu::um::HOST_WINDOW;
+        let below = window.floor - 2 * PAGE;
+        assert!(named_in_window(window.heaps.start, PAGE, MEM_RESERVE, &window));
+        assert!(named_in_window(window.floor, PAGE, MEM_RESERVE | MEM_COMMIT, &window));
+        assert!(named_in_window(below, 4 * PAGE, MEM_RESERVE, &window), "it reaches into the window");
+        assert!(!named_in_window(below, 2 * PAGE, MEM_RESERVE, &window));
+        assert!(named_in_window(window.heaps.start, PAGE, PAGES_64K, &window), "a placeholder of 64 KiB pages");
+        assert!(!named_in_window(window.heaps.start, PAGE, MEM_COMMIT, &window), "a commit in a heap already there");
+        assert!(!named_in_window(window.heaps.start, PAGE, PAGES_64K | MEM_COMMIT, &window), "a commit of 64 KiB pages");
+        assert!(!named_in_window(window.heaps.end, PAGE, MEM_RESERVE, &window));
+        assert!(!named_in_window(0, PAGE, MEM_RESERVE, &window), "no address named");
     }
 }

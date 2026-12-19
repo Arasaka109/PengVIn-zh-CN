@@ -74,6 +74,14 @@ impl Provider {
         }
     }
 
+    /// See [`ArenaMemory::show_from_host`]. The driver maps every heap itself.
+    pub(crate) fn show_from_host(&self, pool: Option<u64>, at: u64, len: u64) -> Result<bool, VkResult> {
+        match self {
+            Self::Driver(_) => Ok(false),
+            Self::Arena(memory) => memory.show_from_host(pool, at, len),
+        }
+    }
+
     pub(crate) fn pages(
         &self,
         pool: u64,
@@ -97,7 +105,7 @@ impl Provider {
     pub(crate) fn free_pages(&self, pool: u64, bound: &mut u32) -> VkResult {
         match self {
             Self::Driver(driver) => unsafe { (driver.pages.free)(driver.device, pool, bound) },
-            Self::Arena(memory) => memory.ram().free(pool, bound),
+            Self::Arena(memory) => memory.free_pages(pool, bound),
         }
     }
 
@@ -377,6 +385,8 @@ struct Source {
 
 #[derive(Default)]
 struct Shown {
+    /// The pools the card reads from RAM, where the title shows them.
+    hosts: Vec<View>,
     made: u64,
     /// The file stays open while any of this arena's pools can be mapped.
     backing: Option<Arc<OwnedFd>>,
@@ -555,6 +565,9 @@ impl feed::Title for Shown {
                 return None;
             };
             let &pool = self.stores.get(&store)?;
+            if self.hosts.iter().any(|host| host.pool == pool) {
+                return None;
+            }
             let at = row.range.start as u64;
             Some(View {
                 at,
@@ -890,7 +903,8 @@ impl Shown {
         VK_SUCCESS
     }
 
-    fn free(&mut self, pool: u64, bound: &mut u32) -> VkResult {
+    /// Without `punch` the pool's pages stay in the file for whoever still holds them.
+    fn free(&mut self, pool: u64, bound: &mut u32, punch: bool) -> VkResult {
         let Some(made) = self.pools.get(&pool) else {
             return VK_ERROR_MEMORY_MAP_FAILED;
         };
@@ -904,13 +918,17 @@ impl Shown {
         }
         // The table has closed this pool's CPU mappings, and the card shows none of it.
         // Drop only its pages; neighbours in the same file must keep their bytes.
-        let discard = unsafe {
-            libc::fallocate(
-                made.fd.as_raw_fd(),
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                made.start as libc::off_t,
-                made.bytes as libc::off_t,
-            )
+        let discard = if punch {
+            unsafe {
+                libc::fallocate(
+                    made.fd.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    made.start as libc::off_t,
+                    made.bytes as libc::off_t,
+                )
+            }
+        } else {
+            0
         };
         if discard != 0 {
             return pool_file_error("fallocate(PUNCH_HOLE)", VK_ERROR_MEMORY_MAP_FAILED);
@@ -986,6 +1004,7 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
     }
 
     fn card_waits(&self, lanes: feed::Lanes<'_>) -> Result<CardWaits, VkResult> {
+        self.arena.retire_done();
         // The changes are read before the bind, so the copies wait for the binds that made them.
         let bind = std::cell::Cell::new(None);
         let changes = || {
@@ -1009,6 +1028,80 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
 }
 
 impl ArenaMemory {
+    /// True once the card reads and writes `pool`, which the title shows whole
+    /// at `at`, in RAM from the arena's hole there. Where that fails the arena fills the hole and
+    /// holds the heap on the card like the rest: false.
+    fn show_from_host(&self, pool: Option<u64>, at: u64, len: u64) -> Result<bool, VkResult> {
+        let end = at.checked_add(len).ok_or(VK_ERROR_FEATURE_NOT_PRESENT)?;
+        let shown = |host: &View| Some(host.pool) == pool && host.at == at && host.end == end;
+        if self.ram().hosts.iter().any(shown) {
+            return Ok(true);
+        }
+        let Err(result) = pool.ok_or(VK_ERROR_MEMORY_MAP_FAILED).and_then(|pool| self.read_from_host(pool, at, len)) else {
+            return Ok(true);
+        };
+        tracing::warn!(result, at = format_args!("{at:#x}"), "a heap could not be read from RAM; the card holds it");
+        let pieces = self.arena.fill_hole(at, len)?;
+        self.feed.arena_grew(pieces);
+        Ok(false)
+    }
+
+    /// A pool shown from RAM is taken back from the card first, and released once the lanes
+    /// finish what they were given before, submits under way included; its part of the hole is
+    /// then free for the next. Where the lanes' progress cannot be read it is held until the
+    /// device goes.
+    fn free_pages(&self, pool: u64, bound: &mut u32) -> VkResult {
+        let host = self.ram().hosts.iter().find(|host| host.pool == pool).map(|host| host.at);
+        // A heap the card reads from RAM keeps its pages until the card is done with it.
+        let mut punch = true;
+        if let Some(at) = host {
+            let after = match crate::console_side::active_points() {
+                Ok(after) => Some(after),
+                Err(result) => {
+                    tracing::warn!(result, at = format_args!("{at:#x}"), "a freed heap is held until the device goes: the lanes' progress is unknown");
+                    None
+                }
+            };
+            let file = self.ram().pools.get(&pool).map(|made| (made.fd.clone(), made.start));
+            if self.arena.hide_from_host(at, after, file) {
+                punch = false;
+            } else {
+                tracing::warn!(at = format_args!("{at:#x}"), "a heap read from RAM was not shown to the card");
+            }
+            let mut ram = self.ram();
+            ram.hosts.retain(|host| host.pool != pool);
+            ram.cpu_generation += 1;
+        }
+        self.ram().free(pool, bound, punch)
+    }
+
+    /// `Shown` is not held while the arena imports: a submission takes it while a bind holds the
+    /// arena and waits for the lanes.
+    fn read_from_host(&self, pool: u64, at: u64, len: u64) -> Result<(), VkResult> {
+        let end = at.checked_add(len).ok_or(VK_ERROR_FEATURE_NOT_PRESENT)?;
+        let (fd, start) = {
+            let ram = self.ram();
+            let made = ram.pools.get(&pool).ok_or(VK_ERROR_MEMORY_MAP_FAILED)?;
+            if made.bytes != len || ram.hosts.iter().any(|host| host.pool == pool || (host.at < end && at < host.end)) {
+                return Err(VK_ERROR_FEATURE_NOT_PRESENT);
+            }
+            if ram.card.covered(at, end) {
+                return Err(VK_ERROR_MEMORY_MAP_FAILED);
+            }
+            (made.fd.clone(), made.start)
+        };
+        self.arena.show_from_host(at, len, fd.as_raw_fd(), start)?;
+        let mut ram = self.ram();
+        ram.hosts.push(View {
+            at,
+            end,
+            pool,
+            delta: at.wrapping_neg(),
+        });
+        ram.cpu_generation += 1;
+        Ok(())
+    }
+
     /// Copies go first: they name the arena's buffer.
     ///
     /// # Safety
@@ -1059,6 +1152,50 @@ impl Shown {
             return Err(VK_ERROR_MEMORY_MAP_FAILED);
         }
         Ok(Some(Source { pool, delta: offset.wrapping_sub(entry.at) }))
+    }
+}
+
+/// `entries` cut where a heap shown from RAM starts or ends inside one, so each part is either
+/// all over it or all off it; each with the index of the entry it is part of.
+fn cut_at_hosts(hosts: &[View], entries: &[binds::Bind]) -> Vec<(usize, binds::Bind)> {
+    let mut out = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let end = entry.at.saturating_add(entry.len);
+        let mut cuts: Vec<u64> = hosts
+            .iter()
+            .flat_map(|host| [host.at, host.end])
+            .filter(|&cut| entry.at < cut && cut < end)
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut from = entry.at;
+        for cut in cuts.into_iter().chain([end]) {
+            let skip = from - entry.at;
+            let source = match entry.source {
+                binds::Source::Pages { name, offset, shadow } => {
+                    binds::Source::Pages { name, offset: offset.wrapping_add(skip), shadow }
+                }
+                binds::Source::Nothing => binds::Source::Nothing,
+            };
+            out.push((index, binds::Bind { at: from, len: cut - from, source }));
+            from = cut;
+        }
+    }
+    out
+}
+
+/// Whether `entry` lies over a heap shown from RAM, which binds there leave as it is; one that
+/// would show anything else there, or reaches past it, is refused.
+fn from_host(hosts: &[View], entry: &binds::Bind, source: Option<Source>) -> Result<bool, VkResult> {
+    let (at, end) = (entry.at, entry.end());
+    let Some(&host) = hosts.iter().find(|host| at < host.end && host.at < end) else {
+        return Ok(false);
+    };
+    let own = source.is_none_or(|source| source.pool == host.pool && source.delta == host.delta);
+    if own && at >= host.at && end <= host.end {
+        Ok(true)
+    } else {
+        Err(VK_ERROR_MEMORY_MAP_FAILED)
     }
 }
 
@@ -1150,16 +1287,22 @@ fn bind<C: Card>(
     stopped: Stopped<'_>,
 ) -> Result<(), (usize, VkResult)> {
     let published = || ram.lock().unwrap_or_else(|e| e.into_inner());
-    let (updates, batch) = {
+    let (updates, asked, batch) = {
         let shown = published();
-        let updates = entries.iter().enumerate().map(|(index, entry)| {
-            let source = shown.source(entry, arena.span()).map_err(|err| (index, err))?;
-            Ok((entry.at, entry.end(), source))
-        }).collect::<Result<Vec<_>, _>>()?;
+        let mut updates = Vec::with_capacity(entries.len());
+        let mut asked = Vec::with_capacity(entries.len());
+        for (index, entry) in cut_at_hosts(&shown.hosts, entries) {
+            let source = shown.source(&entry, arena.span()).map_err(|err| (index, err))?;
+            if from_host(&shown.hosts, &entry, source).map_err(|err| (index, err))? {
+                continue;
+            }
+            updates.push((entry.at, entry.end(), source));
+            asked.push(index);
+        }
         let batch = shown.card.prepare(&updates, arena.page());
-        (updates, batch)
+        (updates, asked, batch)
     };
-    let Some(first) = updates.iter().position(|entry| entry.2.is_some()) else {
+    let Some(first) = updates.iter().position(|entry| entry.2.is_some()).map(|first| asked[first]) else {
         arena.hide(&batch);
         published().update_card(&updates);
         for change in batch.changes {
@@ -1605,9 +1748,37 @@ mod tests {
             assert_eq!(shown.read_changed(id, offset, &mut now), Ok(true));
             assert_eq!(now, bytes);
         }
-        assert_eq!(ram.free(second, &mut 0), VK_SUCCESS);
+        assert_eq!(ram.free(second, &mut 0, true), VK_SUCCESS);
         assert_eq!(ram.read_changed(second, PAGE, &mut now), Ok(false));
         assert_eq!(ram.window.as_ref().unwrap().backed[0].get(), 1);
+    }
+
+    #[test]
+    fn a_freed_pool_the_card_still_reads_keeps_its_pages_and_any_other_gives_them_back() {
+        use feed::Title;
+
+        let mut ram = Shown::default();
+        let held = pool(&mut ram, PAGE, PAGE);
+        let other = pool(&mut ram, PAGE, PAGE);
+        let bytes = [0x5a_u8; PAGE as usize];
+        for id in [held, other] {
+            assert_eq!(ram.write_pool(id, 0, &bytes), Ok(true));
+        }
+        let file = |id: u64| (ram.pools[&id].fd.clone(), ram.pools[&id].start);
+        let ((held_fd, held_at), (other_fd, other_at)) = (file(held), file(other));
+        let read = |fd: &OwnedFd, at: u64| {
+            let mut now = [0_u8; PAGE as usize];
+            // SAFETY: `now` is PAGE bytes, all of which pread may write.
+            let got = unsafe { libc::pread(fd.as_raw_fd(), now.as_mut_ptr().cast(), now.len(), at as libc::off_t) };
+            assert_eq!(got, PAGE as isize);
+            now
+        };
+
+        assert_eq!(ram.free(held, &mut 0, false), VK_SUCCESS);
+        assert_eq!(ram.free(other, &mut 0, true), VK_SUCCESS);
+
+        assert_eq!(read(&held_fd, held_at), bytes, "the card's import still reads these pages");
+        assert_eq!(read(&other_fd, other_at), [0; PAGE as usize]);
     }
 
     #[test]
@@ -1632,7 +1803,7 @@ mod tests {
         assert_eq!(ram.write_pool(first, PAGE - 1, &[3, 4]), Err(FAILED));
 
         let mut bound = 0;
-        assert_eq!(ram.free(first, &mut bound), VK_SUCCESS);
+        assert_eq!(ram.free(first, &mut bound, true), VK_SUCCESS);
         assert_eq!(ram.read(first, 0, &mut byte), Ok(false));
         // Its old file range is a hole, while the neighbouring pools remain usable.
         assert_eq!(
@@ -1701,7 +1872,7 @@ mod tests {
         mem::close(store).expect("closed");
         mem::release(at as usize).expect("released");
         let mut bound = 0;
-        assert_eq!(ram.free(pool, &mut bound), VK_SUCCESS);
+        assert_eq!(ram.free(pool, &mut bound, true), VK_SUCCESS);
         assert_eq!(ram.read(pool, 0, &mut bytes), Ok(false));
         assert!(ram.stores.is_empty());
     }
@@ -1766,7 +1937,7 @@ mod tests {
 
         fn free(&self) -> (VkResult, u32) {
             let mut bound = u32::MAX;
-            let freed = self.ram.lock().unwrap().free(self.pool, &mut bound);
+            let freed = self.ram.lock().unwrap().free(self.pool, &mut bound, true);
             (freed, bound)
         }
     }
@@ -1880,6 +2051,65 @@ mod tests {
         assert_eq!(door.arena.counts(), (0, 0, 0));
         assert_eq!(door.show(last), Ok(()));
         assert_eq!(door.binds().len(), 1);
+    }
+
+    #[test]
+    fn binds_over_the_pool_shown_from_ram_leave_the_card_and_refuse_anything_else_there() {
+        let door = Door::new();
+        let end = AT + 4 * CARD_PAGE;
+        let second = AT + 8 * CARD_PAGE;
+        let other = pool(&mut door.ram.lock().unwrap(), CARD_PAGE, 2 * CARD_PAGE);
+        door.ram.lock().unwrap().hosts = vec![
+            View { at: AT, end, pool: door.pool, delta: AT.wrapping_neg() },
+            View { at: second, end: second + 2 * CARD_PAGE, pool: other, delta: second.wrapping_neg() },
+        ];
+        let own = [
+            door.page(0, AT),
+            door.page(3, end - CARD_PAGE),
+            nothing(AT, 4 * CARD_PAGE),
+            pages(second + CARD_PAGE, CARD_PAGE, other, CARD_PAGE),
+        ];
+        assert_eq!(door.bind(&own), Ok(()));
+        assert!(door.binds().is_empty() && door.told().is_empty());
+        assert_eq!(door.arena.counts(), (0, 0, 0));
+        let refused = [
+            door.page(0, AT + CARD_PAGE),
+            pages(AT - CARD_PAGE, 2 * CARD_PAGE, door.pool, 0),
+            door.page(1, second),
+            pages(second, 2 * CARD_PAGE, other, CARD_PAGE),
+        ];
+        for entry in refused {
+            assert_eq!(door.bind(&[door.page(5, end), entry]), Err((1, FAILED)), "{entry:?}");
+        }
+        assert!(door.binds().is_empty() && door.told().is_empty());
+        assert_eq!(door.bind(&[door.page(0, AT), door.page(5, end)]), Ok(()));
+        assert_eq!(door.told(), [(end, end + CARD_PAGE, 5 * CARD_PAGE)]);
+    }
+
+    #[test]
+    fn an_entry_across_the_edge_of_a_pool_shown_from_ram_binds_only_its_part_off_it() {
+        let door = Door::new();
+        let end = AT + 4 * CARD_PAGE;
+        door.ram.lock().unwrap().hosts = vec![View { at: AT, end, pool: door.pool, delta: AT.wrapping_neg() }];
+        assert_eq!(door.bind(&[nothing(AT - CARD_PAGE, 2 * CARD_PAGE)]), Ok(()));
+        assert!(door.told().is_empty());
+        assert_eq!(door.bind(&[pages(end - CARD_PAGE, 2 * CARD_PAGE, door.pool, 3 * CARD_PAGE)]), Ok(()));
+        assert_eq!(door.told(), [(end, end + CARD_PAGE, 4 * CARD_PAGE)]);
+        let offset = |entry: &binds::Bind| match entry.source {
+            binds::Source::Pages { offset, .. } => offset,
+            binds::Source::Nothing => u64::MAX,
+        };
+        assert_eq!(
+            cut_at_hosts(&door.ram.lock().unwrap().hosts, &[pages(AT - CARD_PAGE, 6 * CARD_PAGE, door.pool, 0)])
+                .iter()
+                .map(|(index, entry)| (*index, entry.at, entry.len, offset(entry)))
+                .collect::<Vec<_>>(),
+            [
+                (0, AT - CARD_PAGE, CARD_PAGE, 0),
+                (0, AT, 4 * CARD_PAGE, CARD_PAGE),
+                (0, end, CARD_PAGE, 5 * CARD_PAGE),
+            ]
+        );
     }
 
     #[test]
@@ -2207,6 +2437,48 @@ mod tests {
         }
     }
 
+    struct Releasing(Stub, Arc<std::sync::atomic::AtomicU32>);
+
+    impl Card for Releasing {
+        fn memory(&mut self, bytes: u64) -> Result<VkDeviceMemory, VkResult> {
+            self.0.memory(bytes)
+        }
+
+        fn copy(&mut self, copies: &[super::super::arena::Copy], waits: &[(VkSemaphore, u64)], signal: u64) -> Result<(), VkResult> {
+            self.0.copy(copies, waits, signal)
+        }
+
+        fn bind(&mut self, binds: &[Bind], waits: &[(VkSemaphore, u64)], signal: u64) -> Result<(), VkResult> {
+            self.0.bind(binds, waits, signal)
+        }
+
+        fn reached(&self) -> Result<u64, VkResult> {
+            self.0.reached()
+        }
+
+        fn now(&self) -> std::time::Instant {
+            self.0.now()
+        }
+
+        fn retire_done(&mut self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn each_flush_releases_the_freed_heaps_the_card_is_done_with() {
+        use super::super::arena::tests::arena_on;
+
+        let (_, card) = arena();
+        card.sent().budget = CARD_PAGE as usize;
+        let released = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let memory = ArenaMemory::new(arena_on(Releasing(card.clone(), released.clone())), Feed::new(card, Unwatched, 0xfeed));
+        for flushes in 1..=2 {
+            memory.card_waits(&|| Ok(Vec::new())).unwrap();
+            assert_eq!(released.load(std::sync::atomic::Ordering::Relaxed), flushes);
+        }
+    }
+
     #[test]
     fn feed_flush_during_refused_replace_stages_only_old_pool_bytes() {
         let (memory, card, [old_pool, new_pool]) = uploading([0x11, 0x22]);
@@ -2253,7 +2525,7 @@ mod tests {
             dev: &ctx.dev,
             queue: ctx.transfer_queue().clone(),
             memory: &ctx.memory_properties,
-            arena: arena.buffer(),
+            arena: super::super::arena::Pieces::whole(arena.buffer()),
             origin: arena.origin(),
         })
         .unwrap();

@@ -271,7 +271,7 @@ pub fn run_backend(
         )?;
 
         let first_flags = frames.first().map_or(0, |f| f.meta.values.upscaler_flags);
-        let ready_res = g.ready([w, h], header.color_format, [rw, rh], first_flags, false);
+        let ready_res = g.ready([w, h], header.color_format, [rw, rh], first_flags, false, header.color_format);
         let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
         ready_res.map_err(|why| format!("{} feature creation failed: {why}", spec.display_name()))?;
 
@@ -308,7 +308,7 @@ pub fn run_backend(
             let planes = [frame.color.as_slice(), &frame.depth, &frame.motion];
             let (all, gpu_ms) = replay.submit(step, planes, |cmd| {
                 let record_targets = if g.warming_up(&generation) { &[][..] } else { &targets };
-                g.record(cmd, 0, generation, real.image, record_targets, None)
+                g.record(cmd, 0, generation, Some(real.image), record_targets, None)
             })
             .map_err(|why| format!("{} step {step} submission failed: {why}", spec.display_name()))?;
             let gen_slices: Vec<_> = all.chunks_exact(cb).collect();

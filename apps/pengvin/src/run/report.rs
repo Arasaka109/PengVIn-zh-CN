@@ -339,6 +339,21 @@ impl Reporter {
         let _ = out.flush();
     }
 
+    pub(crate) fn log_build(&self, mut log: &std::fs::File) {
+        let dirty = if crate::revision::DIRTY == Some(true) {
+            " (dirty)"
+        } else {
+            ""
+        };
+        let line = format!(
+            "PengVIn        version={} commit={}{dirty}\n",
+            env!("CARGO_PKG_VERSION"),
+            crate::revision::SHORT,
+        );
+        let _ = log.write_all(line.as_bytes());
+        self.output(line.as_bytes());
+    }
+
     pub fn output(&self, bytes: &[u8]) {
         let line_open = match &self.sink {
             Sink::Listener(listener) => return listener(Said::Output(bytes.to_vec())),

@@ -71,6 +71,20 @@ fn simulate_gpu_bound_fg(
 }
 
 #[test]
+fn leaving_span_pacing_preserves_deadlines_without_carrying_a_pause_into_the_next_frame() {
+    let mut c = Controller::default();
+    c.next_deadline(100 * MS, MS);
+    c.prior_end_ns = 103 * MS;
+    c.on_span(30 * MS, 0, 5 * MS, true);
+    c.leave_span();
+
+    assert_eq!(c.next_deadline(101 * MS, 0), (130 * MS, false));
+    assert_eq!(c.prior_end_ns, 0);
+    c.on_span(15 * MS, 5 * MS, 0, true);
+    assert_eq!(c.wait_time(0), 15 * MS);
+}
+
+#[test]
 fn the_next_input_uses_the_gpu_estimate_unless_the_cap_is_slower() {
     let mut ctrl = Controller::default();
     ctrl.on_frame(16 * MS, 10 * MS);

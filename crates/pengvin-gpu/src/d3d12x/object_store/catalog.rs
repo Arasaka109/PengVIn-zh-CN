@@ -229,6 +229,37 @@ impl Catalog {
         Some(file)
     }
 
+    pub(in crate::d3d12x) fn previous_translators(&self) -> Vec<PathBuf> {
+        let id = self.identity;
+        self.access(|db| {
+            let mut query = db.prepare(
+                "SELECT root,translator FROM stores
+                 WHERE vendor=? AND device=? AND layout=? AND uuid=? AND version=? AND root<>?
+                 ORDER BY used DESC",
+            )?;
+            let mut rows = query.query(params![
+                id.device.0,
+                id.device.1,
+                id.layout,
+                id.shader_binary_uuid,
+                id.shader_binary_version,
+                self.root,
+            ])?;
+            let mut roots = Vec::new();
+            while let Some(row) = rows.next()? {
+                let (Ok(root), Ok(translator)) = (row.get::<_, String>(0), row.get(1)) else {
+                    continue;
+                };
+                let previous = ObjectStoreIdentity { translator, ..id };
+                if root == previous.dir_name() {
+                    roots.push(self.base.join(root));
+                }
+            }
+            Ok(roots)
+        })
+        .unwrap_or_default()
+    }
+
     pub(super) fn peers(&self, spirv: bool) -> Vec<Peer> {
         let id = self.identity;
         self.access(|db| {

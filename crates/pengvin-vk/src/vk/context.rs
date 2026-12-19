@@ -1033,6 +1033,19 @@ impl VkContext {
         }
 
         let mut enabled_dev_exts: Vec<*const c_char> = Vec::new();
+        // The card reads the title's heaps in the host window from RAM it imports.
+        let holes: Vec<(u64, u64)> = if driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            && avail_dev_exts.contains_key("VK_EXT_external_memory_host")
+            && imports_host_memory(&lib, instance, &inst, physical_device, want_as && q_as.acceleration_structure != 0)
+        {
+            let hole = crate::um::HOST_HOLE;
+            vec![(hole.start as u64, hole.end as u64)]
+        } else {
+            Vec::new()
+        };
+        if !holes.is_empty() {
+            enabled_dev_exts.push(c"VK_EXT_external_memory_host".as_ptr());
+        }
         if pengvin_probe::attached() && avail_dev_exts.contains_key("VK_KHR_performance_query") {
             enabled_dev_exts.push(c"VK_KHR_performance_query".as_ptr());
         }
@@ -1525,16 +1538,20 @@ impl VkContext {
                     memory: &memory_properties,
                     acceleration_structure: exts.acceleration_structure,
                     capture_replay: en_vk12.buffer_device_address_capture_replay != 0,
+                    holes: &holes,
                 },
                 arena::SPAN,
             )
             .and_then(|arena| {
+                if arena.buffers().cut() {
+                    crate::um::heaps_from_host();
+                }
                 let on = feed::On {
                     device,
                     dev: &dev,
                     queue: transfer_queue.clone(),
                     memory: &memory_properties,
-                    arena: arena.buffer(),
+                    arena: arena.buffers(),
                     origin: arena.origin(),
                 };
                 match VkCopies::new(on) {
@@ -2292,6 +2309,7 @@ impl VkContext {
             memory: &self.memory_properties,
             acceleration_structure: self.extensions.acceleration_structure,
             capture_replay: false,
+            holes: &[],
         })
     }
 
@@ -2478,6 +2496,82 @@ fn arena_queue(families: &[VkQueueFamilyProperties], taken: &[(u32, u32)]) -> Op
         taken.iter().find(|&&(f, _)| families.get(f as usize).is_some_and(fits)).map(|&(f, _)| (f, 0))
     };
     own.or_else(|| shared(&binds_only)).or_else(|| shared(&binds))
+}
+
+/// Whether the card imports RAM as the arena does: for buffers of the arena's usage, at pointers
+/// and sizes of whole pages of the pools' file.
+fn imports_host_memory(
+    lib: &VulkanLibrary,
+    instance: VkInstance,
+    inst: &VkInstanceFns,
+    physical: VkPhysicalDevice,
+    acceleration_structure: bool,
+) -> bool {
+    #[repr(C)]
+    struct HostProperties {
+        s_type: VkStructureType,
+        next: *mut c_void,
+        alignment: u64,
+    }
+    #[repr(C)]
+    struct BufferInfo {
+        s_type: VkStructureType,
+        next: *const c_void,
+        flags: VkFlags,
+        usage: VkFlags,
+        handle_type: VkFlags,
+    }
+    #[repr(C)]
+    struct BufferProperties {
+        s_type: VkStructureType,
+        next: *mut c_void,
+        features: VkFlags,
+        export_from_imported: VkFlags,
+        compatible: VkFlags,
+    }
+    type ExternalBuffer = unsafe extern "system" fn(VkPhysicalDevice, *const BufferInfo, *mut BufferProperties);
+    const HOST_PROPERTIES: VkStructureType = 1_000_178_002;
+    const EXTERNAL_BUFFER_INFO: VkStructureType = 1_000_071_002;
+    const EXTERNAL_BUFFER_PROPERTIES: VkStructureType = 1_000_071_003;
+    const HOST_ALLOCATION: VkFlags = 0x80;
+    const IMPORTABLE: VkFlags = 0x4;
+    const DEDICATED_ONLY: VkFlags = 0x1;
+    let mut host = HostProperties { s_type: HOST_PROPERTIES, next: std::ptr::null_mut(), alignment: 0 };
+    let mut props2 = VkPhysicalDeviceProperties2 {
+        sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        pNext: (&raw mut host).cast(),
+        properties: unsafe { std::mem::zeroed() },
+    };
+    unsafe { (inst.get_physical_device_properties2)(physical, &mut props2) };
+    let Some(external) = (unsafe { lib.load_instance_fn::<ExternalBuffer>(instance, c"vkGetPhysicalDeviceExternalBufferProperties") }) else {
+        return false;
+    };
+    let info = BufferInfo {
+        s_type: EXTERNAL_BUFFER_INFO,
+        next: std::ptr::null(),
+        flags: VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
+        usage: super::arena::usage(acceleration_structure),
+        handle_type: HOST_ALLOCATION,
+    };
+    let mut buffer = BufferProperties {
+        s_type: EXTERNAL_BUFFER_PROPERTIES,
+        next: std::ptr::null_mut(),
+        features: 0,
+        export_from_imported: 0,
+        compatible: 0,
+    };
+    unsafe { external(physical, &info, &mut buffer) };
+    // The pools' file maps at any page, and their sizes are whole pages.
+    let fits = host.alignment.is_power_of_two() && host.alignment <= 4096;
+    let takes = buffer.features & IMPORTABLE != 0 && buffer.features & DEDICATED_ONLY == 0;
+    if !(fits && takes) {
+        tracing::info!(
+            alignment = host.alignment,
+            features = buffer.features,
+            "the card cannot read the title's heaps from RAM: they stay on it"
+        );
+    }
+    fits && takes
 }
 
 fn probe_clock_for(extension: &'static std::ffi::CStr, domains: &[i32]) -> Option<&'static std::ffi::CStr> {

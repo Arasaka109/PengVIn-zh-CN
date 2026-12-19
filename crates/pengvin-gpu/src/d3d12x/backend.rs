@@ -294,7 +294,39 @@ pub(crate) struct VkBackend {
     families: Option<Box<families::Families>>,
     stage_set: crate::d3d12x::objects::StageSet,
     mesh_scratch: OnceLock<Option<crate::vk::VkBufferAlloc>>,
-    presenter: Mutex<Option<crate::vk::SwapchainPresenter>>,
+    presenter: Mutex<NativePresentation>,
+}
+
+#[derive(Default)]
+struct NativePresentation {
+    current: Option<crate::vk::SwapchainPresenter>,
+    bound: Option<usize>,
+    refused: Option<usize>,
+    last_bind: Option<(usize, std::time::Instant)>,
+}
+
+fn surface_lost(why: &crate::vk::VkError) -> bool {
+    matches!(why, crate::vk::VkError::Vulkan(_, crate::vk::ffi::VK_ERROR_SURFACE_LOST_KHR))
+}
+
+impl NativePresentation {
+    fn begin_bind(&mut self, key: usize, now: std::time::Instant) -> bool {
+        // A compositor may keep rejecting the same window, even on the first acquire
+        // after successful creation. Limit reconstruction without sleeping the title.
+        if self.refused == Some(key) || self.last_bind.is_some_and(|(window, at)| {
+            window == key && now.duration_since(at) < std::time::Duration::from_millis(250)
+        }) {
+            return false;
+        }
+        self.last_bind = Some((key, now));
+        true
+    }
+
+    fn bind_failed(&mut self, key: usize, why: &crate::vk::VkError) {
+        if !surface_lost(why) && self.bound != Some(key) {
+            self.refused = Some(key);
+        }
+    }
 }
 
 const QUERY_SLOTS_PER_LANE: usize = 64;
@@ -533,7 +565,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             ctx.extensions.mesh_shader,
         ),
         mesh_scratch: OnceLock::new(),
-        presenter: Mutex::new(None),
+        presenter: Mutex::new(NativePresentation::default()),
     })
 }
 
@@ -1746,15 +1778,14 @@ impl VkBackend {
         if planes.is_empty() {
             return None;
         }
-        if guard.is_none()
+        if guard.current.is_none()
             && let Some(native) = pengvin_win32::window::title_window()
         {
-            static REFUSED: AtomicUsize = AtomicUsize::new(0);
             let (key, kind) = match native {
                 pengvin_win32::window::NativeWindow::Wayland { surface, .. } => (surface as usize, "Wayland"),
                 pengvin_win32::window::NativeWindow::X11 { window, .. } => (window as usize, "X11"),
             };
-            if REFUSED.load(Ordering::Relaxed) == key {
+            if !guard.begin_bind(key, std::time::Instant::now()) {
                 return None;
             }
             let base = &planes[0].image.desc;
@@ -1774,15 +1805,16 @@ impl VkBackend {
                         surface_modes = ?p.surface_modes(),
                         "SwapchainPresenter bound to the title's native window"
                     );
-                    *guard = Some(p);
+                    guard.current = Some(p);
+                    guard.bound = Some(key);
                 }
                 Err(why) => {
-                    REFUSED.store(key, Ordering::Relaxed);
+                    guard.bind_failed(key, &why);
                     tracing::warn!(backend = kind, %why, "SwapchainPresenter creation failed");
                 }
             }
         }
-        if let Some(presenter) = guard.as_mut() {
+        if let Some(presenter) = guard.current.as_mut() {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
@@ -1791,6 +1823,9 @@ impl VkBackend {
                 Ok(false) => None,
                 Err(why) => {
                     tracing::warn!(%why, "SwapchainPresenter::present failed");
+                    if surface_lost(&why) {
+                        guard.current = None;
+                    }
                     None
                 }
             };
@@ -2635,6 +2670,30 @@ const fn should_query_bound_target_requirements(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lost_surface_can_rebind_without_retrying_every_frame() {
+        use crate::vk::{VkError, ffi::{VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_SURFACE_LOST_KHR}};
+        use std::time::{Duration, Instant};
+
+        let mut presenter = NativePresentation::default();
+        let now = Instant::now();
+        assert!(presenter.begin_bind(1, now));
+        let lost = VkError::Vulkan("vkGetPhysicalDeviceSurfaceSupportKHR", VK_ERROR_SURFACE_LOST_KHR);
+        presenter.bind_failed(1, &lost);
+        assert!(!presenter.begin_bind(1, now + Duration::from_millis(249)));
+        assert!(presenter.begin_bind(1, now + Duration::from_millis(250)));
+        // A successful bind followed immediately by a lost surface is also throttled.
+        assert!(!presenter.begin_bind(1, now + Duration::from_millis(251)));
+        assert!(presenter.begin_bind(2, now + Duration::from_millis(251)));
+        presenter.bind_failed(2, &VkError::Unsupported("no presentation queue".into()));
+        assert!(!presenter.begin_bind(2, now + Duration::from_secs(60)));
+        assert!(presenter.begin_bind(3, now + Duration::from_secs(60)));
+        presenter.bound = Some(3);
+        presenter.bind_failed(3, &VkError::Vulkan("vkCreateSwapchainKHR", VK_ERROR_OUT_OF_HOST_MEMORY));
+        assert!(!presenter.begin_bind(3, now + Duration::from_secs(60)));
+        assert!(presenter.begin_bind(3, now + Duration::from_secs(61)));
+    }
+
     #[test]
     fn title_timestamps_bracket_one_batch_with_or_without_a_prologue() {
         use super::*;

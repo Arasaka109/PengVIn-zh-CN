@@ -17,7 +17,7 @@ use pengvin_probe::Mutex;
 
 use super::{Asker, Link, Maker, Registry, StageInput, StageObject, stage_in};
 use super::backend::{self, StageSubgroups};
-use super::super::first_use;
+use super::super::{first_use, object_store::ObjectStore};
 
 const FILE: &str = "made.inputs";
 const RECORD: usize = 32 + 5 * 4;
@@ -223,11 +223,38 @@ pub(crate) fn listed_keys(root: &Path) -> Option<Vec<[u8; 32]>> {
     Some(listed.iter().map(StageInput::key).collect())
 }
 
-/// The list at `path`, compacted, written again only when compaction changed it.
-fn compact(path: &Path) -> Vec<StageInput> {
+// A translator update gives the same device a fresh store. Reuse only the order of requests
+// from an earlier run. The current store must already have the binary for each input.
+fn previous_inputs(store: &ObjectStore) -> Vec<StageInput> {
+    let Some(catalog) = &store.catalog else { return Vec::new() };
+    for root in catalog.previous_translators() {
+        let Ok(bytes) = std::fs::read(root.join(FILE)) else { continue };
+        let (mut inputs, _) = compacted(&bytes, MAX_INPUTS);
+        if inputs.is_empty() {
+            continue;
+        }
+        inputs.retain(|input| store.contains(&input.key()));
+        return inputs;
+    }
+    Vec::new()
+}
+
+/// Compact the list and, if empty, seed it from a previous translator when warm-up is on.
+/// Write back any changes before this run appends its requests.
+fn compact(path: &Path, fallback: Option<&ObjectStore>) -> Vec<StageInput> {
     let Some(dir) = path.parent() else { return Vec::new() };
     first_use::locked(dir, || {
-        let (listed, changed) = std::fs::read(path).map(|bytes| compacted(&bytes, MAX_INPUTS)).unwrap_or_default();
+        let (mut listed, mut changed) = match std::fs::read(path) {
+            Ok(bytes) => compacted(&bytes, MAX_INPUTS),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+            Err(_) => return Vec::new(),
+        };
+        if listed.is_empty()
+            && let Some(store) = fallback
+        {
+            listed = previous_inputs(store);
+            changed |= !listed.is_empty();
+        }
         if changed {
             let _ = first_use::replace(dir, FILE, &listed.iter().flat_map(encode).collect::<Vec<u8>>());
         }
@@ -309,7 +336,7 @@ pub fn start(warm: bool, smart: Option<std::path::PathBuf>) {
         move || {
             let Some(vk) = backend::await_backend() else { return };
             let path = vk.object_store_root().join(FILE);
-            let mut listed = compact(&path);
+            let mut listed = compact(&path, warm.then_some(&vk.object_store));
             if let Some(game) = smart {
                 let launched = pengvin_linux::thread::spawn(
                     pengvin_linux::thread::Class::Background,
@@ -460,18 +487,34 @@ mod tests {
 
     #[test]
     fn two_runs_lists_read_back_in_the_order_of_last_use_from_the_folder_the_first_makes() {
+        use crate::d3d12x::object_store::ObjectStoreIdentity;
+
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v2-new").join(FILE);
+        let id = ObjectStoreIdentity::of((1, 2), [3; 16], 4, b"layout");
+        let path = dir.path().join(id.dir_name()).join(FILE);
         let (a, b, c) = (input(1, 1, None), input(2, 1, None), input(3, 1, None));
         for run in [[a, b, a], [c, a, c]] {
             let mut noted = Noted::default();
             run.iter().for_each(|one| noted.push(one));
             append(&path, &noted.unwritten).unwrap();
         }
-        let listed = compact(&path);
+        let listed = compact(&path, None);
         let after = std::fs::read(&path).unwrap();
         assert_eq!(listed, [b, c, a]);
         assert_eq!(after.len(), 3 * RECORD, "the compacted list was not written back");
+
+        let old = ObjectStore::open(dir.path().to_owned(), id);
+        old.save(&c.key(), b"old").unwrap();
+        let new_id = ObjectStoreIdentity { translator: [5; 32], ..id };
+        let current = ObjectStore::open(dir.path().to_owned(), new_id);
+        current.save(&a.key(), b"new").unwrap();
+        current.save(&b.key(), b"new").unwrap();
+        let path = current.root().join(FILE);
+        assert_eq!(compact(&path, None), []);
+        assert!(!path.exists());
+        assert_eq!(compact(&path, Some(&current)), [b, a]);
+        append(&path, &encode(&b)).unwrap();
+        assert_eq!(compact(&path, Some(&current)), [a, b]);
     }
 
     #[derive(Default)]

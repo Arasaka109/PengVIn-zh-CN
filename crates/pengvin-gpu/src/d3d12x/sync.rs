@@ -1144,6 +1144,14 @@ pub(crate) fn lane_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
     Ok(last_points(active_lanes(), |lane| LAST[lane].load(Ordering::Acquire)))
 }
 
+/// Each lane's last point, a submit under way included: one that has claimed its point and not
+/// yet returned from `vkQueueSubmit2` signals it too.
+pub(crate) fn active_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+    let lanes = active_lanes();
+    let claimed = active_lane_points(lanes);
+    Ok(last_points(lanes, |lane| claimed[lane]))
+}
+
 fn last_points(lanes: &[LaneState], last: impl Fn(usize) -> u64) -> Vec<(VkSemaphore, u64)> {
     let points = lanes.iter().enumerate();
     let points = points.map(|(k, lane)| (lane.sem, last(k)));

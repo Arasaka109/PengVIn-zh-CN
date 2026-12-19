@@ -1,8 +1,9 @@
-//! GFX11 ray-bin offsets replay, adapted from the RDNA 2 replay in 44c04fc18.
-//! Compare the shared native module with the direct translation before enabling it.
+//! GFX11 and GFX12 ray-bin offsets replay, adapted from the RDNA 2 replay in 44c04fc18.
+//! Compare the selected native module with the direct translation.
 //! Run with TITLE_DIR --expect-selected --parity-only; add --candidate-first
 //! to reverse creation order.
 //! Omit --parity-only for synthetic ABBA/BAAB and A/A timings.
+//! On GFX12, --compare-serial measures the selected kernel against the old native kernel instead.
 //! After activation, --expect-selected also verifies the production callback.
 //! --fallback-off and --fallback-software-buffers check translated fallback in
 //! separate processes because the backend translation target is fixed once.
@@ -97,27 +98,34 @@ fn fixture(base: u32, tiles: usize, case: usize) -> Vec<u32> {
         m[CONSTANTS + 37] = 2;
         m[CONSTANTS + 125] = 4;
         m[COUNTER] = if case == 14 { 0 } else { 7 };
-        for tile in 0..6 {
-            let at = COUNTS + tile * 8;
-            let bins = &mut m[at..at + 8];
-            match case {
-                14 => bins.fill(16384),
-                15 => {
-                    bins.fill(0);
-                    bins[tile] = 131072;
-                }
-                16 => bins.copy_from_slice(&[0, 1, 31, 32, 33, 1023, 2049, 127903]),
-                17 => bins.copy_from_slice(&[991, 992, 993, 2015, 2016, 2017, 2048, 2049]),
-                18 => bins.copy_from_slice(&[0, 1, 31, 32, 33, 63, 64, 65]),
-                _ => unreachable!(),
-            }
-        }
+        fill_bins(&mut m, 6, case);
     }
     if case == 13 && tiles != 0 {
         m[2] -= 3;
         m[26] -= 1;
     }
     m
+}
+
+fn fill_bins(m: &mut [u32], tiles: usize, case: usize) {
+    for tile in 0..tiles {
+        let at = COUNTS + tile * 8;
+        let bins = &mut m[at..at + 8];
+        match case {
+            14 => bins.fill(16384),
+            15 => {
+                bins.fill(0);
+                bins[tile % 8] = 131072;
+            }
+            16 => bins.copy_from_slice(&[0, 1, 31, 32, 33, 1023, 2049, 127903]),
+            17 => bins.copy_from_slice(&[991, 992, 993, 2015, 2016, 2017, 2048, 2049]),
+            18 => bins.copy_from_slice(&[0, 1, 31, 32, 33, 63, 64, 65]),
+            19 if tile == 0 => bins[0] = 32768,
+            19 | 20 => (),
+            21 => bins[7] = 131072,
+            _ => unreachable!(),
+        }
+    }
 }
 
 fn check(mut expected: Vec<u32>, actual: &[u32], tiles: usize) {
@@ -306,11 +314,86 @@ fn median_p95(mut vals: Vec<f64>) -> (f64, f64) {
     (median, vals[idx.min(n - 1)])
 }
 
+fn compare_serial(
+    runner: &Runner,
+    candidate: VkPipeline,
+    serial: VkPipeline,
+    push: &[u32; 64],
+    mapped: *mut u32,
+) {
+    let base = push[5];
+    let dispatch = |pipe, input: &[u32]| {
+        let mut out = input.to_vec();
+        run(runner, pipe, push, [1, 1, 1], mapped, &mut out);
+        out
+    };
+    let shapes = [
+        "uniform",
+        "diagonal",
+        "skewed",
+        "moderate",
+        "sparse",
+        "populated",
+        "empty",
+        "all_in_one_bin",
+    ];
+    let mut pairs = 0;
+    for tiles in [1, 6, 8, 15, 24, 32, 54, 60, 64] {
+        for (case, distribution) in shapes.iter().enumerate() {
+            // Reserve enough room for four pages per tile plus partial jobs and guards.
+            let mut input = fixture(base, tiles, 0);
+            let jobs = 4096 * tiles + 512;
+            input.resize(JOBS + jobs + 16, SENTINEL);
+            assert!(4 * input.len() <= CONSUMER_BYTES);
+            input[10] = jobs as u32;
+            input[18] = 32;
+            input[34] = 34;
+            input[CONSTANTS + 125] = 4;
+            fill_bins(&mut input, tiles, case + 14);
+
+            let measure = |pipe| {
+                let out = dispatch(pipe, &input);
+                check(input.clone(), &out, tiles);
+                let time = || {
+                    unsafe {
+                        mapped.copy_from_nonoverlapping(input.as_ptr(), input.len());
+                    }
+                    runner.time_title(pipe, push, [1, 1, 1], 0, 1).unwrap()[0] * 1e-3
+                };
+                for _ in 0..16 {
+                    time();
+                }
+                let (median, tail) = median_p95((0..128).map(|_| time()).collect());
+                (out, median, tail)
+            };
+            let (new, after, tail) = measure(candidate);
+            let (old, before, previous_tail) = measure(serial);
+            assert_eq!(diff_count(&new, &old).0, 0, "{tiles} {distribution}");
+            println!("{tiles},{distribution},{before:.3},{after:.3},{previous_tail:.3},{tail:.3}");
+            pairs += 1;
+        }
+    }
+    // A short counter makes different bins write the same job slots.
+    for bytes in 0..4 {
+        for tiles in [1, 6, 36, 64] {
+            let mut input = fixture(base, tiles, 3);
+            input[18] = bytes;
+            let new = dispatch(candidate, &input);
+            let old = dispatch(serial, &input);
+            assert_eq!(diff_count(&new, &old).0, 0, "counter {bytes} tiles {tiles}");
+        }
+    }
+    println!("PASS {pairs} serial pairs and 16 short counter checks");
+}
+
 fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
     use pengvin_shader::{Addresses, Descriptors, ResourceType, RootType, Wave64};
     assert!(matcher::matches(code, opts));
     let mutations: &[(&str, fn(&mut ShaderOptions))] = &[
-        ("native buffers", |o| o.target.gfx11_native_buffers = false),
+        ("native buffers", |o| {
+            o.target.gfx = HostGfx::Gfx11;
+            o.target.gfx11_native_buffers = false;
+        }),
         ("descriptors", |o| {
             o.target.descriptors = Descriptors::Indexed
         }),
@@ -364,15 +447,21 @@ fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const USAGE: &str =
-        "usage: ray_bin_offsets TITLE_DIR [--parity-only] [--candidate-first] [--expect-selected]";
+        "usage: ray_bin_offsets TITLE_DIR [--parity-only | --compare-serial] [--candidate-first] [--expect-selected]";
     let args = std::env::args().skip(1);
     let mut title_dir_str: Option<String> = None;
+    let mut serial = false;
     let mut parity_only = false;
     let mut candidate_first = false;
     let mut expect_selected = false;
     let mut fallback: Option<(&str, fn(&mut Target))> = None;
     for arg in args {
         match arg.as_str() {
+            "--compare-serial" => {
+                serial = true;
+                expect_selected = true;
+                candidate_first = true;
+            }
             "--parity-only" => parity_only = true,
             "--candidate-first" => candidate_first = true,
             "--expect-selected" => expect_selected = true,
@@ -419,10 +508,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.device_name, ctx.properties.limits.timestamp_period
     );
     assert!(
-        target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers && target.native_lanes(),
-        "requires GFX11 raw native buffers and native wave64"
+        target.native_lanes()
+            && (target.gfx == HostGfx::Gfx12
+                || target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers),
+        "requires GFX11 or GFX12 raw native buffers and native wave64"
     );
-    if let Some((_, disable)) = fallback {
+    if serial && (target.gfx != HostGfx::Gfx12 || fallback.is_some() || parity_only) {
+        return Err("--compare-serial requires GFX12 without fallback or parity-only".into());
+    }
+    if let Some((label, disable)) = fallback {
+        if label == "native buffers unavailable" && target.gfx != HostGfx::Gfx11 {
+            return Err("software buffers apply to GFX11".into());
+        }
         disable(&mut target);
     }
     precompile::translate_for(target);
@@ -451,10 +548,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("sibling 0a129c54 rejected at compute indices {sibling_indices:?}");
     let control = translate_gfx10_to_spirv(&patched, &opts)?.words;
 
-    let bytes = include_bytes!(concat!(
+    let original = include_bytes!(concat!(
         env!("OUT_DIR"),
         "/ray_bin_offsets.identity.native.spv"
     ));
+    let bytes: &[u8] = if target.gfx == HostGfx::Gfx12 {
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/ray_bin_offsets_gfx12.identity.native.spv"
+        ))
+    } else {
+        original
+    };
     let candidate = spv::words(bytes);
     let request = |index: usize| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
         let mut words = Vec::new();
@@ -503,12 +608,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let consumer_spv = request(502)?;
     println!(
-        "control  (direct GFX11 translator): {} words, sha256={}",
+        "control  (direct translator): {} words, sha256={}",
         control.len(),
         spv::sha256(&spv::bytes(&control))
     );
     println!(
-        "candidate (shared native module)  : {} words, sha256={}",
+        "candidate (native module)  : {} words, sha256={}",
         candidate.len(),
         spv::sha256(&spv::bytes(&candidate))
     );
@@ -533,6 +638,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     );
     let create = |words: &[u32], wave64| runner.pipeline_for_target(words, wave64, &target);
+    if serial {
+        let baseline = spv::words(original);
+        assert_ne!(candidate, baseline);
+        let new = create(&candidate, true)?;
+        let old = create(&baseline, true)?;
+        println!("baseline kernel {}", spv::sha256(original));
+        println!("tiles,shape,old_median_us,new_median_us,old_p95_us,new_p95_us");
+        compare_serial(&runner, new, old, &push, mapped);
+        runner.destroy(new);
+        runner.destroy(old);
+        return Ok(());
+    }
     let (pipe_a, pipe_b) = if candidate_first {
         let b = create(&candidate, true)?;
         (create(&control, true)?, b)

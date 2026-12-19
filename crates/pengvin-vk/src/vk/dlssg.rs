@@ -721,6 +721,18 @@ impl OwnImage {
         self.size == size && self.format == format
     }
 
+    pub(super) fn begin_scene(&self, cmd: VkCommandBuffer, format: VkFormat) -> Option<(VkImage, VkImageView)> {
+        if self.format != format {
+            return None;
+        }
+        // The rotating image may still be read as history in the preceding submission.
+        // The compositor takes it from UNDEFINED to GENERAL even on its first draw.
+        if !self.fresh.swap(false, Ordering::AcqRel) {
+            barrier(self.ctx, cmd, &[]);
+        }
+        Some((self.image, self.view))
+    }
+
     /// The barrier that brings a fresh image to GENERAL; none once it is there.
     pub fn to_general(&self) -> Option<VkImageMemoryBarrier2> {
         self.fresh.swap(false, Ordering::AcqRel).then(|| image_barrier(self.image, self.range(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL))
@@ -1463,8 +1475,8 @@ struct PacerState {
     next_due: Option<Instant>,
     apart: Option<Instant>,
     room: Option<usize>,
-    /// First Vulkan error returned by `vkWaitSemaphores` on the pacing thread, surfaced to the presenter.
-    wait_error: Option<VkError>,
+    /// First unreported error waiting for a batch or presenting one of its images.
+    error: Option<VkError>,
     /// The screen's refresh period on a swapchain, as the window system learned it from the compositor.
     refresh: Option<(VkSwapchainKHR, Duration)>,
     /// Presents since the refresh was last read.
@@ -1496,6 +1508,24 @@ impl PacerState {
     }
 }
 
+/// Smoothed title frame interval in seconds. Ignore loading gaps for all providers.
+fn frame_interval(mode: Mode, previous: f64, elapsed: Duration, slow_for: &mut Duration) -> f64 {
+    const LOADING_GAP: Duration = Duration::from_millis(250);
+    if elapsed >= LOADING_GAP {
+        return previous;
+    }
+    let mut sample = elapsed.as_secs_f64();
+    let limit = previous * 1.5;
+    *slow_for = if sample > limit { *slow_for + elapsed } else { Duration::ZERO };
+    // A hitch can otherwise space out many subsequent XeFG batches. Limit the
+    // increase to 5% per batch until the slow frames in a row add up to a loading
+    // gap. By then they are the title's pace and set it at the usual rate.
+    if mode == Mode::Xefg && *slow_for < LOADING_GAP {
+        sample = sample.min(limit);
+    }
+    previous + (sample - previous) * 0.1
+}
+
 struct Kept {
     frames: usize,
     step: Duration,
@@ -1524,6 +1554,7 @@ fn kept_slot(k: usize, shown: usize, kept: usize) -> usize {
 }
 
 struct Pacer {
+    mode: Mode,
     /// `None` only in tests: nothing is presented.
     ctx: Option<&'static VkContext>,
     state: Mutex<PacerState>,
@@ -1542,8 +1573,9 @@ struct Pacer {
 }
 
 impl Pacer {
-    fn start(ctx: Option<&'static VkContext>) -> Result<(Arc<Self>, std::thread::JoinHandle<()>), String> {
+    fn start(ctx: Option<&'static VkContext>, mode: Mode) -> Result<(Arc<Self>, std::thread::JoinHandle<()>), String> {
         let pacer = Arc::new(Self {
+            mode,
             ctx,
             state: Mutex::new(PacerState::default()),
             wake: Condvar::new(),
@@ -1595,14 +1627,12 @@ impl Pacer {
     /// (their per-image binary render-done semaphores still guard GPU completion).
     fn handle_wait_error(&self, state: &mut PacerState, err: VkError) {
         once!(warn, ?err, "Frame generation: waiting on batch completion timeline failed; flushing pending frames");
-        if state.wait_error.is_none() {
-            state.wait_error = Some(err);
-        }
+        state.error.get_or_insert(err);
         self.present_all_now(state, 0);
     }
 
-    fn take_wait_error(&self) -> Result<(), VkError> {
-        lock(&self.state).wait_error.take().map_or(Ok(()), Err)
+    fn take_pacing_error(&self) -> Result<(), VkError> {
+        lock(&self.state).error.take().map_or(Ok(()), Err)
     }
 
     /// Waits until `frames` more images can be acquired out of `acquirable`: an image is given back only by
@@ -1616,7 +1646,7 @@ impl Pacer {
             let began = Instant::now();
             state.room = Some(room);
             self.wake.notify_all();
-            while state.queue.len() > room {
+            while state.queue.len() > room && state.error.is_none() {
                 let Some(left) = RESERVE_PATIENCE.checked_sub(began.elapsed()).filter(|left| !left.is_zero()) else {
                     once!(warn, queued = state.queue.len(), room, "Frame generation: the pacing thread gave back no swapchain image in time; the frames in the way are presented at once");
                     self.present_all_now(&mut state, room);
@@ -1656,7 +1686,15 @@ impl Pacer {
         let mut state = lock(&self.state);
         let r = if self.stale.swap(false, Ordering::AcqRel) { VK_SUBOPTIMAL_KHR } else { VK_SUCCESS };
         let shown = generated.len() + 1;
-        let Kept { frames: kept, step: kept_step, late } = kept_frames(step * shown as u32, state.min_gap(swapchain), shown, state.late);
+        let gap = state.min_gap(swapchain);
+        let Kept { frames: kept, step: mut kept_step, late } = kept_frames(step * shown as u32, gap, shown, state.late);
+        // A whole batch ahead can keep the real frame an extra title frame behind. Recover
+        // at most 7% per interval, without squeezing out a frame or borrowing a refresh slot.
+        if self.mode == Mode::Xefg && state.queue.len() >= shown && shown > 1 && made == shown - 1
+            && kept == shown && !gap.is_zero() && !refresh_slots()
+        {
+            kept_step = (kept_step - kept_step * 7 / 100).max(gap);
+        }
         state.late = late;
         state.stats.step = step;
         state.stats.squeezed += (shown - kept) as u64;
@@ -1749,9 +1787,16 @@ impl Pacer {
     }
 
     /// Presents `p` on the graphics queue. Callers hold `state`, so presents keep their order.
-    fn present(&self, state: &mut PacerState, p: &Pending) -> VkResult {
+    fn present(&self, state: &mut PacerState, p: &Pending) {
         let start = Instant::now();
-        let r = self.present_now(state, p, start);
+        match self.present_now(state, p, start) {
+            VK_SUCCESS => {}
+            VK_ERROR_OUT_OF_DATE_KHR | VK_SUBOPTIMAL_KHR => self.stale.store(true, Ordering::Release),
+            r => {
+                once!(warn, r, "Frame generation: a paced present failed");
+                state.error.get_or_insert(VkError::Vulkan("vkQueuePresentKHR", r));
+            }
+        }
         let refresh = state.refresh(p.swapchain);
         Self::settle_outcomes(&mut state.stats, refresh);
         let stats = &mut state.stats;
@@ -1801,7 +1846,6 @@ impl Pacer {
                 "Frame generation: last 5 s of paced presents (gaps between present calls: mean [min, max])"
             );
         }
-        r
     }
 
     /// Matches the timing records read back since the last present with the presents that asked for them.
@@ -1833,11 +1877,7 @@ impl Pacer {
             self.flushed.fetch_add(1, Ordering::Relaxed);
             lock(&self.presented).push((p.index, Instant::now()));
             if self.ctx.is_none() {
-                let r = self.test_result.load(Ordering::Acquire);
-                if r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR {
-                    self.stale.store(true, Ordering::Release);
-                }
-                return r;
+                return self.test_result.load(Ordering::Acquire);
             }
         }
         let guard = super::shown::presenting();
@@ -1907,11 +1947,6 @@ impl Pacer {
             if p.generated {
                 GENERATED.fetch_add(1, Ordering::Relaxed);
             }
-        }
-        if r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR {
-            self.stale.store(true, Ordering::Release);
-        } else if r != VK_SUCCESS {
-            once!(warn, r, "Frame generation: a paced present failed");
         }
         r
     }
@@ -1996,6 +2031,7 @@ pub(crate) struct Generator {
     last_present: Option<Instant>,
     /// The title's frame interval, smoothed (seconds).
     interval: f64,
+    slow_for: Duration,
     capture: Option<capture::Recorder>,
 }
 
@@ -2035,7 +2071,7 @@ impl Generator {
             }
             let done = ctx.create_timeline_semaphore(0).map_err(|why| format!("a timeline semaphore could not be made: {why}"))?;
             // Started last: nothing after it can fail, so the thread is always ended by `destroy` or `Drop`.
-            Pacer::start(Some(ctx)).map(|started| (done, started)).inspect_err(|_| ctx.destroy_semaphore(done))
+            Pacer::start(Some(ctx), mode).map(|started| (done, started)).inspect_err(|_| ctx.destroy_semaphore(done))
         })();
         let (done_timeline, (pacer, pacing)) = match made {
             Ok(made) => made,
@@ -2065,6 +2101,7 @@ impl Generator {
             made: 0,
             last_present: None,
             interval: 1.0 / 60.0,
+            slow_for: Duration::ZERO,
             capture: capture::Recorder::from_settings(ctx, slots),
         })
     }
@@ -2077,8 +2114,8 @@ impl Generator {
         self.pacer.reserve(acquirable, self.frames)
     }
 
-    pub(crate) fn take_wait_error(&self) -> Result<(), VkError> {
-        self.pacer.take_wait_error()
+    pub(crate) fn take_pacing_error(&self) -> Result<(), VkError> {
+        self.pacer.take_pacing_error()
     }
 
     pub(crate) fn frame_counts(&mut self, swapchain: VkSwapchainKHR) -> Option<(u64, u64)> {
@@ -2106,6 +2143,12 @@ impl Generator {
     /// The semaphore generated frame `k` (from 0) of presenter slot `slot` acquires its swapchain image with.
     pub(crate) fn acquire_semaphore(&self, slot: usize, k: usize) -> VkSemaphore {
         self.acquire[slot * self.frames + k]
+    }
+
+    pub(crate) fn discard_capture(&mut self, slot: usize) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.discard(slot);
+        }
     }
 
     /// What this present generates from: `title_frame`, the title frame it presents (current at its PresentX, as
@@ -2138,7 +2181,7 @@ impl Generator {
             once!(warn, ?render, motion = ?inputs.motion.size, depth = ?inputs.depth.size, "XeFG: incompatible motion and depth dimensions");
             return None;
         }
-        let fresh = match self.ready(size, format, render, values.upscaler_flags, pq) {
+        let fresh = match self.ready(size, format, render, values.upscaler_flags, pq, surface.format) {
             Ok(fresh) => fresh,
             Err(why) => {
                 give_up(&why);
@@ -2159,9 +2202,12 @@ impl Generator {
         PRESENTED.store(values.map_or(0, |(_, shown)| shown), Ordering::Release);
     }
 
-    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool) -> Result<bool, String> {
+    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<bool, String> {
+        // Match the composer's attachment format for the two sampled XeFG inputs.
+        // Generated storage images and capture files still use the library format.
+        let scene = self.scene_format(surface).unwrap_or(format);
         let outputs = if self.mode == Mode::Fsr { self.frames.max(1) } else { 1 };
-        let images_fit = self.backbuffer.as_ref().is_some_and(|b| b.fits(size, format))
+        let images_fit = self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
             && self.outputs.len() == outputs && self.outputs.iter().all(|o| o.fits(size, format));
         if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, format, render, flags, pq)) {
             return Ok(false);
@@ -2179,7 +2225,11 @@ impl Generator {
             self.backbuffer = None;
             self.outputs.clear();
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-            self.backbuffer = Some(OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy")?);
+            self.backbuffer = Some(if self.mode == Mode::Xefg {
+                xefg::scene_image(self.ctx, size, scene)?
+            } else {
+                OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy")?
+            });
             let drawn = if self.mode == Mode::Apex { VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT } else { 0 };
             for _ in 0..outputs {
                 self.outputs.push(OwnImage::new(self.ctx, size, format, usage | VK_IMAGE_USAGE_STORAGE_BIT | drawn, VK_IMAGE_ASPECT_COLOR_BIT, "generated frame")?);
@@ -2188,9 +2238,21 @@ impl Generator {
         self.backend = Some(match (self.mode, self.library) {
             (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq)?),
             (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, size, format, render, pq)?),
-            _ => Backend::Xe(xefg::Engine::new(self.ctx, size, format, render, flags, self.in_flight.len())?),
+            _ => Backend::Xe(xefg::Engine::new(self.ctx, size, scene, render, flags, self.in_flight.len())?),
         });
         Ok(true)
+    }
+
+    fn scene_format(&self, surface: VkFormat) -> Option<VkFormat> {
+        // Higher multipliers showed inconsistent tail times in 4K replay.
+        (self.mode == Mode::Xefg && self.capture.is_none() && matches!(self.frames, 1 | 2)
+            && surface == VK_FORMAT_B8G8R8A8_UNORM).then_some(surface)
+    }
+
+    /// The split compositor can draw the scene straight into this frame's XeFG input.
+    /// It discards the old contents and finishes in GENERAL before the first sample.
+    pub(crate) fn scene_target(&self, cmd: VkCommandBuffer, surface: VkFormat) -> Option<(VkImage, VkImageView)> {
+        self.backbuffer.as_ref()?.begin_scene(cmd, self.scene_format(surface)?)
     }
 
     pub(crate) fn record(
@@ -2198,7 +2260,8 @@ impl Generator {
         cmd: VkCommandBuffer,
         slot: usize,
         g: Generation,
-        real: VkImage,
+        // None when the split compositor has already drawn the scene into back.
+        real: Option<VkImage>,
         generated: &[VkImage],
         compose: Option<&dyn Fn(usize, VkImageView, f32)>,
     ) -> usize {
@@ -2208,15 +2271,19 @@ impl Generator {
         };
         let size = back.size;
         let mut first: Vec<_> = std::iter::once(back.to_general()).chain(self.outputs.iter().map(OwnImage::to_general)).flatten().collect();
-        first.push(image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        if let Some(real) = real {
+            first.push(image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        }
         if compose.is_none() {
             for &image in generated {
                 first.push(image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
             }
         }
         barrier(ctx, cmd, &first);
-        blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
-        barrier(ctx, cmd, &[]);
+        if let Some(real) = real {
+            blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
+            barrier(ctx, cmd, &[]);
+        }
         if let Some(cap) = &mut self.capture {
             cap.record(cmd, slot, back, &g.inputs, g.values, g.title_frame);
         }
@@ -2290,6 +2357,7 @@ impl Generator {
         if let Some(compose) = compose {
             compose(generated.len(), back.view, 0.0);
         } else {
+            let real = real.expect("the unsplit scene comes from the swapchain");
             let mut last = vec![image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)];
             for &image in generated {
                 last.push(image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR));
@@ -2422,11 +2490,7 @@ impl Generator {
     ) -> VkResult {
         let now = Instant::now();
         if let Some(last) = self.last_present.replace(now) {
-            let dt = now.duration_since(last).as_secs_f64();
-            // A long gap (loading, a hitch) is not the frame rate.
-            if dt < 0.25 {
-                self.interval += (dt - self.interval) * 0.1;
-            }
+            self.interval = frame_interval(self.mode, self.interval, now.duration_since(last), &mut self.slow_for);
         }
         self.made += made as u64 + 1;
         // Shown frames are evenly spaced over the title's frame interval.
@@ -2448,9 +2512,13 @@ impl Generator {
         }
     }
 
-    pub(crate) fn destroy(mut self) {
+    pub(crate) fn destroy(self) {
+        let _ = self.destroy_checked();
+    }
+
+    pub(crate) fn destroy_checked(mut self) -> Result<(), VkError> {
         self.stop_pacing();
-        let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
+        let idle = self.ctx.graphics_queue().wait_idle(self.ctx);
         if let Some(cap) = &mut self.capture {
             cap.finish();
         }
@@ -2461,6 +2529,7 @@ impl Generator {
             self.ctx.destroy_semaphore(s);
         }
         self.ctx.destroy_semaphore(self.done_timeline);
+        self.pacer.take_pacing_error().and(idle)
     }
 }
 
@@ -2648,7 +2717,7 @@ mod tests {
     /// The pacing thread ends when told, presenting first what it holds (even a frame due far later), and is joined.
     #[test]
     fn the_pacing_thread_ends_when_its_generator_goes() {
-        let (pacer, thread) = Pacer::start(None).unwrap();
+        let (pacer, thread) = Pacer::start(None, Mode::Lite).unwrap();
         let later = Instant::now() + Duration::from_secs(3600);
         pacer.state.lock().unwrap().queue.push_back(Pending {
             domain: None,
@@ -2675,6 +2744,7 @@ mod tests {
     /// A pacer with no thread: the test moves its queue by hand.
     fn idle_pacer() -> Pacer {
         Pacer {
+            mode: Mode::Xefg,
             ctx: None,
             state: Mutex::new(PacerState::default()),
             wake: Condvar::new(),
@@ -2684,6 +2754,29 @@ mod tests {
             test_result: AtomicI32::new(VK_SUCCESS),
             presented: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn xefg_catches_up_only_with_a_full_batch_ahead_and_spare_refresh_time() {
+        let now = Instant::now();
+        let us = Duration::from_micros;
+        for (mode, made, step, expected) in [
+            (Mode::Xefg, 2, 5000, 4650),
+            (Mode::Xefg, 2, 4500, 4300), // the refresh plus its margin
+            (Mode::Xefg, 1, 5000, 5000), // a substitute output
+            (Mode::Lite, 2, 5000, 5000),
+        ] {
+            let mut pacer = idle_pacer();
+            pacer.mode = mode;
+            pacer.state.lock().unwrap().refresh = Some((1, us(4000)));
+            for i in [0, 3] {
+                pacer.enqueue(1, &[(i, 0), (i + 1, 0)], made, (i + 2, 0), (None, false), None, us(step), now);
+            }
+            let state = pacer.state.lock().unwrap();
+            assert_eq!(state.queue[2].delay, us(2 * step));
+            assert_eq!(state.queue[5].delay, us(2 * expected));
+            assert_eq!(state.queue[5].step, us(expected));
         }
     }
 
@@ -2738,6 +2831,25 @@ mod tests {
         let queued: Vec<u32> = state.queue.iter().map(|p| p.index).collect();
         assert_eq!(queued, [0, 1, 2]);
         assert_eq!(pacer.flushed.load(Ordering::Acquire), 0, "nothing is presented by the title's thread");
+    }
+
+    #[test]
+    fn xefg_limits_a_hitch_but_follows_a_slowdown_that_lasts() {
+        let cases: [(&str, Mode, f64, &[u64], std::ops::RangeInclusive<f64>); 6] = [
+            ("one hitch", Mode::Xefg, 0.014, &[94], 0.0146..=0.0148),
+            ("two hitches in a row", Mode::Xefg, 0.014, &[94, 94], 0.0154..=0.0155),
+            ("another provider", Mode::Lite, 0.014, &[94], 0.0219..=0.0221),
+            ("half the frame rate", Mode::Xefg, 0.014, &[28; 40], 0.027..=0.028),
+            ("a tenth of the frame rate", Mode::Xefg, 0.0033, &[33; 30], 0.029..=0.033),
+            ("a loading gap", Mode::Xefg, 0.014, &[250], 0.014..=0.014),
+        ];
+        for (name, mode, start, frames, expected) in cases {
+            let mut slow_for = Duration::ZERO;
+            let interval = frames.iter().fold(start, |interval, &ms| {
+                frame_interval(mode, interval, Duration::from_millis(ms), &mut slow_for)
+            });
+            assert!(expected.contains(&interval), "{name}: {interval}");
+        }
     }
 
     /// At 165 Hz (6.06 ms), how many of a title frame's frames get a refresh of their own, and which refresh each
@@ -2814,7 +2926,7 @@ mod tests {
 
     #[test]
     fn queued_batches_on_pacer_thread_do_not_collapse_across_boundaries() {
-        let (pacer, thread) = Pacer::start(None).unwrap();
+        let (pacer, thread) = Pacer::start(None, Mode::Lite).unwrap();
         let step = Duration::from_millis(20);
         let now = Instant::now();
         assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, now), VK_SUCCESS);
@@ -2851,7 +2963,7 @@ mod tests {
 
     #[test]
     fn image_pressure_reserve_waits_for_the_pacing_thread_to_present_the_frames_in_the_way() {
-        let (pacer, thread) = Pacer::start(None).unwrap();
+        let (pacer, thread) = Pacer::start(None, Mode::Lite).unwrap();
         let step = Duration::from_millis(8);
         let later = Instant::now() + Duration::from_secs(3600);
         assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, later), VK_SUCCESS);
@@ -2878,14 +2990,30 @@ mod tests {
         let step = Duration::from_millis(8);
         pacer.stale.store(true, Ordering::Release);
         assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, Instant::now()), VK_SUBOPTIMAL_KHR);
-        assert_eq!(pacer.enqueue(0, &[], 0, (2, 0), (None, false), None, step, Instant::now()), VK_SUCCESS);
-        pacer.test_result.store(VK_ERROR_OUT_OF_DATE_KHR, Ordering::Release);
-        assert!(pacer.flush(), "a flushed present that came back out of date asks for a new swapchain");
+        for result in [VK_ERROR_OUT_OF_DATE_KHR, VK_SUBOPTIMAL_KHR] {
+            assert_eq!(pacer.enqueue(0, &[], 0, (2, 0), (None, false), None, step, Instant::now()), VK_SUCCESS);
+            pacer.test_result.store(result, Ordering::Release);
+            assert!(pacer.flush(), "a stale present asks for a new swapchain");
+            assert_eq!(pacer.take_pacing_error(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_first_failed_paced_present_reaches_the_presenter_once() {
+        let pacer = idle_pacer();
+        let step = Duration::from_millis(8);
+        for result in [VK_ERROR_SURFACE_LOST_KHR, VK_ERROR_DEVICE_LOST, VK_SUCCESS] {
+            pacer.test_result.store(result, Ordering::Release);
+            assert_eq!(pacer.enqueue(0, &[], 0, (0, 0), (None, false), None, step, Instant::now()), VK_SUCCESS);
+            assert!(!pacer.flush());
+        }
+        assert_eq!(pacer.take_pacing_error(), Err(VkError::Vulkan("vkQueuePresentKHR", VK_ERROR_SURFACE_LOST_KHR)));
+        assert_eq!(pacer.take_pacing_error(), Ok(()));
     }
 
     #[test]
     fn timeline_wait_error_flushes_and_surfaces_to_presenter() {
-        let (pacer, thread) = Pacer::start(None).unwrap();
+        let (pacer, thread) = Pacer::start(None, Mode::Lite).unwrap();
         let later = Instant::now() + Duration::from_secs(60);
         {
             let mut state = pacer.state.lock().unwrap();
@@ -2913,13 +3041,14 @@ mod tests {
                 step: Duration::from_millis(8),
                 due: later,
             });
+            pacer.test_result.store(VK_ERROR_SURFACE_LOST_KHR, Ordering::Release);
             pacer.handle_wait_error(&mut state, VkError::Vulkan("vkWaitSemaphores", VK_ERROR_DEVICE_LOST));
             assert!(state.queue.is_empty());
             assert!(state.next_due.is_none());
         }
         assert_eq!(pacer.flushed.load(Ordering::Acquire), 2);
-        assert_eq!(pacer.take_wait_error(), Err(VkError::Vulkan("vkWaitSemaphores", VK_ERROR_DEVICE_LOST)));
-        assert_eq!(pacer.take_wait_error(), Ok(()));
+        assert_eq!(pacer.take_pacing_error(), Err(VkError::Vulkan("vkWaitSemaphores", VK_ERROR_DEVICE_LOST)));
+        assert_eq!(pacer.take_pacing_error(), Ok(()));
         pacer.stop(thread);
     }
 
@@ -3105,7 +3234,7 @@ mod tests {
         for mode in [Mode::Full, Mode::Lite] {
             g.mode = mode;
             g.backend = None;
-            g.ready([w, h], VK_FORMAT_R8G8B8A8_UNORM, [rw, rh], 0, false).expect("the feature is made");
+            g.ready([w, h], VK_FORMAT_R8G8B8A8_UNORM, [rw, rh], 0, false, VK_FORMAT_R8G8B8A8_UNORM).expect("the feature is made");
             for n in 1..=most {
                 for frame in 0..frames {
                     // SAFETY: the mapped staging buffer, which no submission reads now.
@@ -3147,7 +3276,7 @@ mod tests {
                             unsafe { ctx.buffer_to_image(cmd, staging.buffer, (image, layout), &[r]) };
                         }
                         barrier(ctx, cmd, &[image_barrier(real.image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)]);
-                        g.record(cmd, 0, generation, real.image, &targets[..n], None);
+                        g.record(cmd, 0, generation, Some(real.image), &targets[..n], None);
                         for (k, &image) in targets[..n].iter().enumerate() {
                             barrier(ctx, cmd, &[image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)]);
                             let r = buffer_region(k * frame_bytes, colour, [w, h]);

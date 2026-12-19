@@ -140,6 +140,10 @@ fn os_release_values<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a s
         .flat_map(str::split_whitespace)
 }
 
+pub(crate) fn in_container() -> bool {
+    Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
+}
+
 pub(crate) fn is_immutable_host(os_release: &str, ostree_booted: bool, contained: bool) -> bool {
     !contained
         && (ostree_booted || os_release_values(os_release, "ID").any(|id| matches!(id, "steamos" | "bazzite")))
@@ -162,7 +166,7 @@ fn detect_distro(os_release: &str, ostree_booted: bool, contained: bool) -> Opti
 fn distro() -> Option<Distro> {
     let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let ostree_booted = Path::new("/run/ostree-booted").exists();
-    detect_distro(&text, ostree_booted, crate::install::in_container())
+    detect_distro(&text, ostree_booted, in_container())
 }
 
 fn packages(lacking: &[&Need], of: fn(&Need) -> &'static str) -> String {

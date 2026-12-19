@@ -144,6 +144,19 @@ pub(crate) struct Placed {
     pub footprint: [f32; 2],
 }
 
+// The first plane writes RGBA without blending or discarding. Its actual
+// viewport decides whether the render area still needs black borders.
+fn scene_load_op(first: Option<&Placed>, extent: VkExtent2D) -> u32 {
+    if let Some(Placed { viewport: v, .. }) = first
+        && v.x == 0.0 && v.y == 0.0
+        && v.width == extent.width as f32 && v.height == extent.height as f32
+    {
+        VK_ATTACHMENT_LOAD_OP_DONT_CARE
+    } else {
+        VK_ATTACHMENT_LOAD_OP_CLEAR
+    }
+}
+
 fn canvas(base: &Shape) -> Option<(f32, f32)> {
     let [sx0, sy0, sx1, sy1] = base.rect();
     let [left, top, right, bottom] = base.spot();
@@ -899,8 +912,9 @@ impl Composer {
                     drawn,
                 );
                 self.barrier(cmd, Some(&WRITTEN), &[to_grid]);
-                self.begin(cmd, grid_view, want, VK_ATTACHMENT_LOAD_OP_CLEAR);
-                self.draw_planes(cmd, 1, planes, &place(&shapes, want));
+                let on_grid = place(&shapes, want);
+                self.begin(cmd, grid_view, want, scene_load_op(on_grid.first().and_then(Option::as_ref), want));
+                self.draw_planes(cmd, 1, planes, &on_grid);
                 if hdr.is_some() {
                     hud_cpu_ns = self.draw_overlays(cmd, 1, want, overlays).hud;
                 }
@@ -936,7 +950,7 @@ impl Composer {
                     ],
                     footprint: [want.width as f32 / size.0, want.height as f32 / size.1],
                 };
-                self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR);
+                self.begin(cmd, view, extent, scene_load_op(Some(&whole), extent));
                 self.draw(
                     cmd,
                     self.pipelines[0][0][0][0][filter(whole.footprint)],
@@ -949,7 +963,8 @@ impl Composer {
             }
             None => {
                 self.barrier(cmd, Some(&WRITTEN), &[to_draw]);
-                self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR);
+                let first = placed.first().and_then(Option::as_ref);
+                self.begin(cmd, view, extent, scene_load_op(first, extent));
                 if let Some(Hdr::Unchanged) = hdr {
                     if let ([plane], [Some(whole)]) = (planes, placed.as_slice()) {
                         self.draw(

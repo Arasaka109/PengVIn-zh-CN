@@ -406,6 +406,9 @@ impl Chain {
                         chain.raw = handle;
                         return Ok(chain);
                     }
+                    if result == VK_ERROR_SURFACE_LOST_KHR {
+                        return Err(VkError::Vulkan("AMD swapchain recreation", result));
+                    }
                     format!("AMD's swapchain could not be made again (VkResult {result})")
                 }
                 previous => {
@@ -699,19 +702,21 @@ impl SwapchainPresenter {
 
     /// A generator that gave up goes, after presenting what it holds; the swapchain is then made again without
     /// what it needed (extra images, the copy usage, present ids and timing off).
-    fn drop_dlssg_given_up(&mut self) {
+    fn drop_dlssg_given_up(&mut self) -> Result<(), VkError> {
         if self.dlssg.is_some() && !super::dlssg::generating() {
             if let Some(dlssg) = self.dlssg.take() {
-                dlssg.destroy();
+                dlssg.destroy_checked()?;
             }
             self.needs_recreate = true;
         }
+        Ok(())
     }
 
     fn recreate_swapchain(&mut self) -> Result<bool, VkError> {
         // A frame the pacing thread still holds is presented on the swapchain it was acquired from.
         if let Some(dlssg) = &self.dlssg {
             dlssg.flush();
+            dlssg.take_pacing_error()?;
         }
         let (width, height) = (self.extent.width, self.extent.height);
         let get_caps = self
@@ -805,7 +810,7 @@ impl SwapchainPresenter {
         if self.dlssg.is_some() && caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT == 0 {
             super::dlssg::give_up("the surface's images cannot be copied from (no VK_IMAGE_USAGE_TRANSFER_SRC_BIT)");
         }
-        self.drop_dlssg_given_up();
+        self.drop_dlssg_given_up()?;
         let dlssg_extra = self.dlssg.as_ref().map_or(0, super::dlssg::Generator::extra_swapchain_images);
         let mut image_count = (caps.minImageCount + 1 + dlssg_extra).max(FRAMES_IN_FLIGHT as u32);
         if caps.maxImageCount > 0 {
@@ -1082,7 +1087,7 @@ impl SwapchainPresenter {
         if super::dlssg::apply_switch() {
             self.base_rate.clear();
             if let Some(generator) = self.dlssg.take() {
-                generator.destroy();
+                generator.destroy_checked()?;
             }
             self.dlssg = super::dlssg::Generator::new(self.ctx, FRAMES_IN_FLIGHT);
             self.needs_recreate = true;
@@ -1097,7 +1102,7 @@ impl SwapchainPresenter {
         if self.amd().is_some() != super::framegen::stands() {
             self.needs_recreate = true;
         }
-        self.drop_dlssg_given_up();
+        self.drop_dlssg_given_up()?;
         if self.needs_recreate && !self.recreate_swapchain()? {
             return Ok(false);
         }
@@ -1117,13 +1122,13 @@ impl SwapchainPresenter {
                 if dlssg.reserve(active.acquirable) {
                     self.needs_recreate = true;
                 }
-                dlssg.take_wait_error()?;
+                dlssg.take_pacing_error()?;
                 generation = dlssg.begin(slot, title_frame, self.extent, self.format);
             } else {
                 if dlssg.flush() {
                     self.needs_recreate = true;
                 }
-                dlssg.take_wait_error()?;
+                dlssg.take_pacing_error()?;
             }
         }
 
@@ -1168,12 +1173,12 @@ impl SwapchainPresenter {
                 match self.acquire_image(semaphore) {
                     VK_SUCCESS => {}
                     VK_SUBOPTIMAL_KHR => self.needs_recreate = true,
-                    other => {
-                        if other == VK_ERROR_OUT_OF_DATE_KHR {
-                            self.needs_recreate = true;
-                        }
+                    VK_ERROR_OUT_OF_DATE_KHR => {
+                        self.needs_recreate = true;
                         break;
                     }
+                    VK_TIMEOUT | VK_NOT_READY => break,
+                    other => return Err(VkError::Vulkan("vkAcquireNextImageKHR(generated)", other)),
                 }
             }
             if self.held.len() == 1 {
@@ -1285,8 +1290,15 @@ impl SwapchainPresenter {
                 layered: self.layers.surface(),
                 banners: &banners,
             };
+            let mut scene_copy = Some(picture.image);
             let drawn = if let Some(over) = &over {
-                composer.record_scene(cmd, planes, picture.image, image.view, picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                let direct = generation.as_ref().and(self.dlssg.as_ref()).and_then(|g| g.scene_target(cmd, self.format.format));
+                if let Some((target, view)) = direct {
+                    composer.record_scene(cmd, planes, target, view, picture.extent, VK_IMAGE_LAYOUT_GENERAL);
+                    scene_copy = None;
+                } else {
+                    composer.record_scene(cmd, planes, picture.image, image.view, picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                }
                 // Static UI is composed once. With motion each output needs
                 // its own layer, including the final unshifted real frame.
                 if over.moving() {
@@ -1322,7 +1334,7 @@ impl SwapchainPresenter {
                         (target.image, target.view, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), self.extent, over,
                     );
                 });
-                let made = dlssg.record(cmd, slot, generation, picture.image, &targets,
+                let made = dlssg.record(cmd, slot, generation, scene_copy, &targets,
                     combine.as_ref().map(|draw| draw as &dyn Fn(usize, VkImageView, f32)));
                 recorded = Some((ready, values, made));
             }
@@ -1346,9 +1358,14 @@ impl SwapchainPresenter {
             }
         }
         crate::vk::probe::ending(cmd);
+        let discard = |generator: &mut Option<super::dlssg::Generator>| {
+            if recorded.is_some() && let Some(dlssg) = generator {
+                dlssg.discard_capture(slot);
+            }
+        };
         VkError::check("vkEndCommandBuffer(present)", unsafe {
             (self.ctx.dev.end_command_buffer)(cmd)
-        })?;
+        }).inspect_err(|_| discard(&mut self.dlssg))?;
 
         let render_done_sem = image.done;
         let mut batch = super::SubmitBatch::new(&[cmd], &[(acquire_sem, 0)], &[(render_done_sem, 0)], &[]);
@@ -1381,8 +1398,9 @@ impl SwapchainPresenter {
         };
         VkError::check("vkResetFences(present)", unsafe {
             (self.ctx.dev.reset_fences)(self.ctx.device, 1, &fence)
-        })?;
-        self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true)?;
+        }).inspect_err(|_| discard(&mut self.dlssg))?;
+        self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true)
+            .inspect_err(|_| discard(&mut self.dlssg))?;
         self.frames[slot].pending = Some(std::mem::take(retired));
         if batch.waits.len() > 1 {
             self.held.clear();
@@ -1517,7 +1535,7 @@ impl SwapchainPresenter {
             other => return Err(VkError::Vulkan("vkQueuePresentKHR", other)),
         }
         if let Some(dlssg) = &self.dlssg {
-            dlssg.take_wait_error()?;
+            dlssg.take_pacing_error()?;
         }
         if let Some(id) = present_id.filter(|_| present_accepted(pres_res)) {
             if let Some(plan) = &plan {

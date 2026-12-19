@@ -320,6 +320,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         profile: session.resolved.profile.clone(),
         log: log_path.clone(),
     });
+    reporter.log_build(&log);
     for note in &session.plan.notes {
         reporter.note(note.message());
     }

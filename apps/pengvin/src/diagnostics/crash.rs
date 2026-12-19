@@ -389,10 +389,41 @@ fn order(snapshot: &Snapshot) -> Vec<usize> {
     order
 }
 
-fn selected(snapshot: &Snapshot, modules: &Modules, hang: bool) -> (Vec<usize>, Vec<Walked>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hang {
+    Cpu,
+    Gpu,
+}
+
+const SCRIPT_WORK: [&str; 3] = ["script_hook::script_tick", "script_hook::Natives", "mods::fibers"];
+
+fn scripted(walk: &Walked) -> bool {
+    let ticking = |placed: &Placed| {
+        placed.frame.origin == Origin::Pengvin
+            && SCRIPT_WORK.iter().any(|work| placed.frame.function.contains(work))
+    };
+    let foreign =
+        |placed: &Placed| matches!(placed.frame.origin, Origin::Mod | Origin::Generated);
+    let title = walk
+        .frames
+        .iter()
+        .position(|placed| placed.frame.origin == Origin::Title);
+    walk.frames.iter().any(ticking)
+        || title.is_some_and(|at| walk.frames[at..].iter().any(foreign))
+}
+
+fn selected(
+    snapshot: &Snapshot,
+    modules: &Modules,
+    hang: Option<Hang>,
+) -> (Vec<usize>, Vec<Walked>) {
     let mut candidates = order(snapshot);
-    let crowded = hang && candidates.len() > THREADS;
-    if crowded {
+    let crowded = hang.filter(|_| candidates.len() > THREADS);
+    let mut ahead: Vec<Option<Walked>> = snapshot.threads.iter().map(|_| None).collect();
+    if let Some(hang) = crowded {
+        for &index in &candidates {
+            ahead[index] = Some(walked(modules, &snapshot.threads[index]));
+        }
         let activity = |thread: &Seen| match thread.blocked {
             Some(Syscall::Blocked { nr: Some(nr), .. }) if syscall_name(nr) == Some("ioctl") => 0,
             Some(Syscall::Running) => 1,
@@ -406,18 +437,25 @@ fn selected(snapshot: &Snapshot, modules: &Modules, hang: bool) -> (Vec<usize>, 
                 let thread = &snapshot.threads[i];
                 (thread.registers.is_none(), activity(thread))
             });
+        let (service, compiling, working) = match hang {
+            Hang::Gpu => (1, 2, 3),
+            Hang::Cpu => (6, 1, 2),
+        };
         candidates[1..].sort_by_key(|&index| {
             let thread = &snapshot.threads[index];
+            let walk = ahead[index].as_ref();
             let group = match thread.name.as_str() {
-                "pengvin-drain" | "pengvin-fences" | "pengvin-retire" | "pengvin-shown" => 0,
-                _ if Some(index) == compiler => 1,
-                "title thread" | "pengvin-compile" => 2 + activity(thread),
-                _ => 5,
+                _ if walk.is_some_and(scripted) => 0,
+                "pengvin-drain" | "pengvin-fences" | "pengvin-retire" | "pengvin-shown" => service,
+                _ if Some(index) == compiler => compiling,
+                "title thread" | "pengvin-compile" => working + activity(thread),
+                _ => 8,
             };
             (
                 thread.name != MAIN_THREAD,
                 thread.registers.is_none(),
                 group,
+                std::cmp::Reverse(walk.map_or(0, |walk| walk.frames.len())),
             )
         });
     }
@@ -426,8 +464,10 @@ fn selected(snapshot: &Snapshot, modules: &Modules, hang: bool) -> (Vec<usize>, 
     let mut chosen = Vec::new();
     for index in candidates {
         let thread = &snapshot.threads[index];
-        let walk = walked(modules, thread);
-        if crowded && matches!(thread.name.as_str(), "title thread" | "pengvin-compile") {
+        let walk = ahead[index]
+            .take()
+            .unwrap_or_else(|| walked(modules, thread));
+        if crowded.is_some() && matches!(thread.name.as_str(), "title thread" | "pengvin-compile") {
             let calls: Vec<_> = walk
                 .frames
                 .iter()
@@ -743,7 +783,13 @@ impl Collector {
         let modules = &captured.modules;
         let regions = process::regions(&snapshot.maps);
         let source = source_of(captured);
-        let hang = matches!(source, Source::Supervisor | Source::TitleWatchdog);
+        let gpu_wait = captured.gpu
+            || captured
+                .event
+                .as_ref()
+                .is_some_and(|event| event.watchdog == Watchdog::GpuWait);
+        let hang = matches!(source, Source::Supervisor | Source::TitleWatchdog)
+            .then_some(if gpu_wait || ended.gpu { Hang::Gpu } else { Hang::Cpu });
         let (order, mut walks) = selected(snapshot, modules, hang);
         let aborted = captured
             .event
@@ -774,11 +820,6 @@ impl Collector {
             })
             .unwrap_or_default();
         let origin = safe::culprit(&first).map_or(Origin::Unknown, |frame| frame.origin);
-        let gpu_wait = captured.gpu
-            || captured
-                .event
-                .as_ref()
-                .is_some_and(|event| event.watchdog == Watchdog::GpuWait);
         let stage = staged(captured.stage);
         let kind = safe::classify(&Evidence {
             source,

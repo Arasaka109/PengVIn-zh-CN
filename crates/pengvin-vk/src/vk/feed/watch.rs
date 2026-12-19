@@ -24,9 +24,22 @@ pub struct Dirty {
     watched: BTreeSet<usize>,
     batch_indices: Vec<usize>,
     batch_requests: Vec<(usize, usize, u64)>,
+    blind_pages: usize,
     remapped_spans: usize,
     #[cfg(test)]
     skipped_clean_every: usize,
+}
+
+fn report_total(total: &mut usize, increment: usize, mut report: impl FnMut(usize)) {
+    if increment == 0 {
+        return;
+    }
+    // the profiler subtracts the first sample from the last.
+    if *total == 0 {
+        report(0);
+    }
+    *total += increment;
+    report(*total);
 }
 
 impl Dirty {
@@ -37,6 +50,7 @@ impl Dirty {
             watched: BTreeSet::new(),
             batch_indices: Vec::new(),
             batch_requests: Vec::new(),
+            blind_pages: 0,
             remapped_spans: 0,
             #[cfg(test)]
             skipped_clean_every: 0,
@@ -49,15 +63,14 @@ impl Dirty {
         watch
     }
 
-    fn note_remapped(&mut self, spans: usize) {
-        if pengvin_probe::ON && spans != 0 {
-            let report = |total: usize| pengvin_probe::total!("feed: remapped spans", total);
-            // the profiler subtracts the first sample from the last.
-            if self.remapped_spans == 0 {
-                report(0);
-            }
-            self.remapped_spans += spans;
-            report(self.remapped_spans);
+    fn note_drain(&mut self, found: &dirty::Written) {
+        if pengvin_probe::ON {
+            report_total(&mut self.blind_pages, found.blind, |total| {
+                pengvin_probe::total!("feed: pages reported blind", total);
+            });
+            report_total(&mut self.remapped_spans, found.remapped.len(), |total| {
+                pengvin_probe::total!("feed: remapped spans", total);
+            });
         }
     }
 
@@ -194,10 +207,7 @@ impl Watch for Dirty {
             match dirty::drain(from, stop - from, run.stores) {
                 Ok((found, every)) => {
                     all_every &= every;
-                    if found.blind != 0 {
-                        pengvin_probe::total!("feed: pages reported blind", found.blind);
-                    }
-                    self.note_remapped(found.remapped.len());
+                    self.note_drain(&found);
                     pages.extend(found.pages);
                     unwatched.extend(found.remapped);
                 }
@@ -247,7 +257,7 @@ impl Watch for Dirty {
         for (&run_idx, item) in indices.iter().zip(drained) {
             match item {
                 dirty::DrainItem::Ok(found) => {
-                    self.note_remapped(found.remapped.len());
+                    self.note_drain(&found);
                     let run = &mut runs[run_idx];
                     if found.remapped.is_empty() && watches == dirty::watches() {
                         run.listed = Some(watches);
@@ -275,6 +285,16 @@ pub(crate) fn serial_watch_tests() -> pengvin_probe::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_totals_start_at_zero_and_only_report_increases() {
+        let mut total = 0;
+        let mut samples = Vec::new();
+        for count in [2, 0, 3] {
+            report_total(&mut total, count, |sample| samples.push(sample));
+        }
+        assert_eq!(samples, [0, 2, 5]);
+    }
 
     #[test]
     fn a_reservation_the_title_watches_itself_is_never_reset_by_the_feed() {
