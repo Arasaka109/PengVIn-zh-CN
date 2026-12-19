@@ -65,7 +65,7 @@ unsafe fn thrown(p: &[usize]) -> Option<String> {
 
 /// # Safety
 /// `record` and `context` describe an exception of this thread.
-pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Context) -> String {
+pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Context, reason: Option<&str>) -> String {
     let p = &record.information[..record.count as usize];
     let detail = match record.code {
         EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR if p.len() >= 2 => {
@@ -89,17 +89,11 @@ pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Co
     };
     let mut text = format!("[seh] {what} {:#010x} at {}{detail}\n", record.code, place(record.address as u64));
     let g = &context.gpr;
-    if let Some(why) = watchdog_reason(record, context) {
+    if let Some(why) = reason {
         let _ = writeln!(text, "  {why}");
     }
-    if record.code == EXCEPTION_ACCESS_VIOLATION && p.len() >= 2 {
-        for line in crate::script_heap::explain(record.address, p[1], context) {
-            let _ = writeln!(text, "{line}");
-        }
-        for line in crate::model_lists::explain(record.address, p[1], context) {
-            let _ = writeln!(text, "{line}");
-        }
-        for line in crate::vehicle_pool::explain(record.address, p[1], context) {
+    if record.code == EXCEPTION_ACCESS_VIOLATION && p.len() >= 2 && let Some(s) = crate::SERVICES.get() {
+        for line in (s.access_fault)(record.address, p[1], g) {
             let _ = writeln!(text, "{line}");
         }
     }
@@ -122,9 +116,9 @@ pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Co
 
 static WATCHDOG_STACKS_DUMPED: AtomicBool = AtomicBool::new(false);
 
-const GPU_WAIT_STORE: usize = 0x23cf683;
+use pengvin_linux::crash::external::Watchdog;
 
-fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<String> {
+pub(super) fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<(Watchdog, String)> {
     let count = (record.count as usize).min(record.information.len());
     let p = &record.information[..count];
     let written = (record.code == EXCEPTION_ACCESS_VIOLATION && p.len() >= 2 && p[0] == 1).then(|| p[1]);
@@ -133,11 +127,10 @@ fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<String
     }
     let (module, base) = crate::native_loader::module_at(record.address)?;
     let g = &context.gpr;
-    title_watchdog(
+    (crate::SERVICES.get()?.watchdog)(
         &module,
         record.address - base,
         &pengvin_linux::crash::instruction_bytes_in_page(record.address),
-        written,
         g[RBX],
         g[RBP],
     )
@@ -159,20 +152,21 @@ pub(crate) unsafe fn unhandled(pointers: *const ExceptionPointers) {
     let (Some(record), Some(context)) = (unsafe { pointers.record.as_ref() }, unsafe { pointers.context.as_ref() }) else {
         return;
     };
-    publish(record, context);
+    let reason = watchdog_reason(record, context);
+    publish(record, context, reason.as_ref().map_or(Watchdog::None, |r| r.0));
     // SAFETY: as above.
-    let mut text = unsafe { describe("unhandled exception", record, context) };
-    text.extend(crate::script_hook::at_fault());
+    let mut text = unsafe { describe("unhandled exception", record, context, reason.as_ref().map(|r| r.1.as_str())) };
+    text.extend(crate::SERVICES.get().and_then(|s| (s.script_state)()));
     crate::crash::log_crash(&text);
     crate::crash::write_supplement();
     // Log first so the crash summary and saved ranges are on disk before signaling sibling threads.
-    if watchdog_reason(record, context).is_some() && !WATCHDOG_STACKS_DUMPED.swap(true, Ordering::AcqRel) {
+    if reason.is_some() && !WATCHDOG_STACKS_DUMPED.swap(true, Ordering::AcqRel) {
         crate::crash::log_supplement(&collect_watchdog_stacks());
     }
 }
 
-fn publish(record: &ExceptionRecord, context: &Context) {
-    use pengvin_linux::crash::external::{Operation, Thrown, Watchdog, exception};
+fn publish(record: &ExceptionRecord, context: &Context, watchdog: Watchdog) {
+    use pengvin_linux::crash::external::{Operation, Thrown, exception};
     let count = (record.count as usize).min(record.information.len());
     let p = &record.information[..count];
     let access = matches!(record.code, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR) && p.len() >= 2;
@@ -181,12 +175,6 @@ fn publish(record: &ExceptionRecord, context: &Context) {
         Some(0) => Operation::Read,
         Some(1) => Operation::Write,
         _ => Operation::Execute,
-    };
-    let in_gpu_wait = crate::native_loader::module_at(record.address).is_some_and(|(_, base)| record.address - base == GPU_WAIT_STORE);
-    let watchdog = match watchdog_reason(record, context) {
-        None => Watchdog::None,
-        Some(_) if in_gpu_wait => Watchdog::GpuWait,
-        Some(_) => Watchdog::Frames,
     };
     exception(&Thrown {
         code: record.code,
@@ -209,35 +197,4 @@ pub unsafe fn report_unhandled(info: *const c_void) {
 pub(crate) fn abort(why: &str) -> ! {
     eprintln!("[seh] {why} - aborting");
     pengvin_linux::sys::abort_now()
-}
-
-pub(crate) fn title_watchdog(
-    module: &str,
-    offset: usize,
-    bytes: &[u8],
-    written: Option<usize>,
-    rbx: u64,
-    rbp: u64,
-) -> Option<String> {
-    const STORE_TO_ZERO: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
-    let value = match offset {
-        GPU_WAIT_STORE => 0x4d8b_d421u32,
-        0x258b000 => 0x2ef1_e94b,
-        0x29e0880 => 0x4d79_5ee1,
-        0x390e0c0 => 0xb90e_e778,
-        0x402ac70 => 0x1828_3088,
-        0x2215c35 | 0x2215da9 => 0,
-        _ => return None,
-    };
-    let site_bytes = [&STORE_TO_ZERO[..], &value.to_le_bytes()[..]].concat();
-    if !module.eq_ignore_ascii_case("game_scarlett_master.exe") || written != Some(0) || !bytes.starts_with(&site_bytes) {
-        return None;
-    }
-    let why = if rbx == 0 && rbp == 0 {
-        "no frame heartbeat for 30 s".to_owned()
-    } else {
-        format!("a watched entry 300 s old (countdown {rbp})")
-    };
-    let during = if offset == GPU_WAIT_STORE { ", a thread in the title's GPU wait (+0x23cf6a0)" } else { "" };
-    Some(format!("the title's hang watchdog: {why}{during}; the cause is the thread that stopped, not this one"))
 }

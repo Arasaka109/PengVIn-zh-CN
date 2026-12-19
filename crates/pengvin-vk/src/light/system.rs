@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::Path;
 
 use super::System;
 
@@ -10,11 +9,6 @@ use crate::{pacing, upscaler, vk};
 #[derive(Default)]
 pub(super) struct Sampler {
     cpu: accounts::CpuSampler,
-    driver: Option<u32>,
-}
-
-fn number(dir: &Path, file: &str) -> Option<u64> {
-    fs::read_to_string(dir.join(file)).ok()?.trim().parse().ok()
 }
 
 fn label(runs: upscaler::Runs) -> String {
@@ -55,7 +49,7 @@ impl Sampler {
             output: [(output >> 32) as u32, output as u32],
             render: [w, h],
             hdr: HDR.load(Relaxed),
-            overlay: format!("{:?}", pengvin_core::hud::level()),
+            overlay: format!("{:?}", crate::frame::hud().level),
             vsync: vk::swapchain::synced_present(),
             interval_us: pacing::policy().interval() / 1000,
             frame_start: match pacing::frame_start_running() {
@@ -116,11 +110,7 @@ impl Sampler {
         }
         sample.gpu = ctx.device_name.clone();
         sample.driver_id = Some(ctx.driver_id);
-        sample.driver_version = Some(*self.driver.get_or_insert_with(|| {
-            let mut props = unsafe { std::mem::zeroed() };
-            unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut props) };
-            props.driverVersion
-        }));
+        sample.driver_version = Some(ctx.properties.driver_version);
         sample.device_budget = accounts::device_budget();
         sample.vram_budget_percent = sample.device_budget.map(|(used, budget)| 100.0 * used as f64 / budget as f64);
         if super::ALLOCATIONS.load(Relaxed) {
@@ -132,32 +122,22 @@ impl Sampler {
         let Some(pdev) = ctx.host().pci_pdev.as_deref() else {
             return sample;
         };
-        if let Some(device) = accounts::device(pdev) {
-            sample.vram_mib = Some(accounts::mb(device.vram_used));
-            sample.vram_free_mib = Some(accounts::mb(
-                device.vram_total.saturating_sub(device.vram_used),
-            ));
-            sample.gtt_mib = Some(accounts::mb(device.gtt_used));
+        let (process, _, _, card, _) = accounts::kernel_now();
+        if card.vram_total != 0 || card.gtt_total != 0 {
+            sample.vram_mib = Some(accounts::mb(card.vram_used));
+            sample.vram_free_mib = Some(accounts::mb(card.vram_total.saturating_sub(card.vram_used)));
+            sample.gtt_mib = Some(accounts::mb(card.gtt_used));
         }
-        let (process, _, _) = accounts::process_timed();
         if process.clients != 0 {
             sample.process_vram_mib = Some(accounts::mb(process.vram));
             sample.process_gtt_mib = Some(accounts::mb(process.gtt));
             sample.evicted_mib = process.evicted_vram.map(accounts::mb);
         }
-        if let Some(dir) = accounts::card_dir(pdev) {
-            sample.gpu_percent = number(dir, "gpu_busy_percent");
-            if let Some(hw) = fs::read_dir(dir.join("hwmon"))
-                .ok()
-                .and_then(|mut list| list.next()?.ok())
-            {
-                let sensor = |name| number(&hw.path(), name);
-                sample.gpu_mhz = sensor("freq1_input").map(|hz| hz / 1_000_000);
-                sample.gpu_watts = sensor("power1_average")
-                    .or_else(|| sensor("power1_input"))
-                    .map(|uw| uw / 1_000_000);
-                sample.gpu_celsius = sensor("temp1_input").map(|mc| mc / 1000);
-            }
+        if let Some(s) = accounts::sensors(pdev) {
+            sample.gpu_percent = s.busy;
+            sample.gpu_mhz = s.mhz;
+            sample.gpu_watts = s.microwatts.map(|uw| uw / 1_000_000);
+            sample.gpu_celsius = s.celsius;
         }
         sample
     }

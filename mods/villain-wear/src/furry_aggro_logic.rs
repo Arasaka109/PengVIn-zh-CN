@@ -62,19 +62,10 @@ impl Config {
     pub fn parse(text: &str) -> (Config, Vec<String>) {
         let mut c = Config::default();
         let mut w = Vec::new();
-        for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if line.starts_with(';') {
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+        for (k, v) in config_pairs(text) {
+            let v = v.to_ascii_lowercase();
             match k.as_str() {
-                "furry_aggro" => match v.as_str() {
-                    "on" => c.on = true,
-                    "off" => c.on = false,
-                    _ => w.push(format!("furry_aggro = {v}: on or off; kept {}", if c.on { "on" } else { "off" })),
-                },
+                "furry_aggro" => on_off(&k, &v, &mut c.on, &mut w),
                 "furry_aggro_radius_m" => match v.parse::<f32>() {
                     Ok(r) if r.is_finite() => {
                         let cl = r.clamp(3.0, 50.0);
@@ -100,6 +91,21 @@ impl Config {
             }
         }
         (c, w)
+    }
+}
+
+pub fn config_pairs<'a>(text: &'a str) -> impl Iterator<Item = (String, &'a str)> + 'a {
+    text.lines().filter_map(|line| {
+        let (k, v) = line.split('#').next().unwrap_or("").split_once('=')?;
+        Some((k.trim().to_ascii_lowercase(), v.trim()))
+    })
+}
+
+pub fn on_off(key: &str, v: &str, slot: &mut bool, w: &mut Vec<String>) {
+    match v.to_ascii_lowercase().as_str() {
+        "on" => *slot = true,
+        "off" => *slot = false,
+        v => w.push(format!("{key} = {v}: on or off; kept {}", if *slot { "on" } else { "off" })),
     }
 }
 
@@ -224,11 +230,6 @@ pub struct Machine {
 }
 
 impl Machine {
-    #[allow(dead_code)] // tests
-    pub fn tracked(&self) -> Vec<H> {
-        self.tracked.iter().map(|t| t.h).collect()
-    }
-
     pub fn is_tracked(&self, h: H) -> bool {
         self.tracked.iter().any(|t| t.h == h)
     }
@@ -509,7 +510,6 @@ mod tests {
         m.plan(true, &[pred(A, 3.0), pred(B, 4.0)], 15.0, 0);
         let acts = m.plan(false, &[pred(A, 3.0), pred(B, 4.0)], 15.0, 100);
         assert_eq!(acts, vec![Act::Clear(A, Why::ItemOff), Act::Clear(B, Why::ItemOff)]);
-        assert!(m.tracked().is_empty());
         assert!(m.plan(false, &[pred(A, 3.0)], 15.0, 200).is_empty());
     }
 
@@ -533,7 +533,6 @@ mod tests {
         for t in [0, 5_000, 10_000] {
             assert!(m.plan(true, &[man, prey, fighting], 15.0, t).is_empty());
         }
-        assert!(m.tracked().is_empty());
     }
 
     #[test]

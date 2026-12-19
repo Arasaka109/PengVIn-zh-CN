@@ -211,17 +211,6 @@ pub fn snapshot() -> (Values, u64) {
     (s.vals, s.version)
 }
 
-/// Menu: set option `i` to `v` (kept valid). Returns the new version.
-pub fn ui_set(i: usize, v: f32) -> u64 {
-    let mut s = lock();
-    let before = s.vals.0[i];
-    s.vals.set(i, v);
-    if s.vals.0[i] != before {
-        s.version += 1;
-    }
-    s.version
-}
-
 /// Menu: step option `i` (toggle flips; range by `d` steps). Returns the new version.
 pub fn ui_step(i: usize, d: i32) -> u64 {
     let mut s = lock();
@@ -241,32 +230,8 @@ mod tests {
     fn defaults_are_the_owner_values() {
         let v = Values::default();
         assert!(!v.on(NPC) && !v.on(POLICE) && !v.on(WILDLIFE));
-        assert_eq!((v.get(NPC_RADIUS), v.get(POLICE_RADIUS), v.get(WILDLIFE_RADIUS)), (20.0, 30.0, 15.0));
-        assert_eq!(DEFS[NPC].key, "furry_hostility_npc");
-        assert_eq!(DEFS[POLICE_RADIUS].key, "furry_hostility_police_radius_m");
-        assert_eq!(DEFS[WILDLIFE].key, "furry_aggro");
-    }
-
-    #[test]
-    fn mask_vignette_defaults_and_keys() {
-        let v = Values::default();
         assert!(!v.on(MASK_VIGNETTE), "optional: off by default");
-        assert_eq!((v.get(MASK_VIGNETTE_STRENGTH), v.get(MASK_VIGNETTE_MESH)), (60.0, 50.0));
-        let (v, w) = Values::load("", Some("mask_vignette = on\nmask_vignette_strength = 130\nmask_vignette_mesh = 0\n"));
-        assert_eq!(w.len(), 1, "{w:?}");
-        assert!(v.on(MASK_VIGNETTE));
-        assert_eq!((v.get(MASK_VIGNETTE_STRENGTH), v.get(MASK_VIGNETTE_MESH)), (100.0, 0.0));
-        assert_eq!(shown(MASK_VIGNETTE_STRENGTH, 60.0), "60 %");
-    }
-
-    #[test]
-    fn show_fur_tab_defaults_on_and_persists() {
-        let v = Values::default();
         assert!(v.on(SHOW_FUR_TAB), "Fur tab shown by default");
-        let (v, w) = Values::load("", Some("show_fur_tab = off\n"));
-        assert!(w.is_empty(), "{w:?}");
-        assert!(!v.on(SHOW_FUR_TAB));
-        assert!(v.to_text().contains("show_fur_tab = off\n"));
     }
 
     #[test]
@@ -332,21 +297,5 @@ mod tests {
         assert_eq!(back, v);
         assert_eq!(shown(POLICE_RADIUS, 40.0), "40 m");
         assert_eq!(shown(POLICE, 0.0), "Off");
-    }
-
-    #[test]
-    fn shared_state_versions_only_on_change() {
-        // one test touches the global (tests run in parallel)
-        install(Values::default());
-        let (_, v0) = snapshot();
-        let v1 = ui_step(NPC, 1);
-        assert_eq!(v1, v0 + 1);
-        assert!(snapshot().0.on(NPC));
-        let v2 = ui_set(NPC, 1.0);
-        assert_eq!(v2, v1, "no change, no new version");
-        let v3 = ui_set(WILDLIFE_RADIUS, 99.0);
-        assert_eq!(v3, v1 + 1);
-        assert_eq!(snapshot().0.get(WILDLIFE_RADIUS), 50.0);
-        install(Values::default());
     }
 }

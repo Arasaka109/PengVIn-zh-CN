@@ -2,55 +2,20 @@ use std::ffi::c_void;
 
 use pengvin_shader::harness::PUSH_DWORDS;
 
-use super::context::{VkBufferAlloc, VkContext};
+use super::compute::Compute;
+use super::graphics::{self, Pass};
+use ash::vk;
+use super::context::{PipelineLayout, PushLayout, VkBufferAlloc, VkContext};
 use super::image::{NativeImage, NativeImageDesc};
 use super::ffi::*;
 use super::VkError;
 
-pub fn compute_to_host(ctx: &VkContext, cmd: VkCommandBuffer) {
-    to_host(ctx, cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-}
-
-fn copy_to_host(ctx: &VkContext, cmd: VkCommandBuffer) {
-    to_host(ctx, cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-}
-
-fn to_host(ctx: &VkContext, cmd: VkCommandBuffer, stage: VkFlags64, access: VkFlags64) {
-    let read = VkMemoryBarrier2 {
-        sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        pNext: std::ptr::null(),
-        srcStageMask: stage,
-        srcAccessMask: access,
-        dstStageMask: VK_PIPELINE_STAGE_2_HOST_BIT,
-        dstAccessMask: VK_ACCESS_2_HOST_READ_BIT,
-    };
-    let dependency = VkDependencyInfo {
-        sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        pNext: std::ptr::null(),
-        dependencyFlags: 0,
-        memoryBarrierCount: 1,
-        pMemoryBarriers: &read,
-        bufferMemoryBarrierCount: 0,
-        pBufferMemoryBarriers: std::ptr::null(),
-        imageMemoryBarrierCount: 0,
-        pImageMemoryBarriers: std::ptr::null(),
-    };
-    unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dependency) };
-}
-
 pub struct Runner {
     ctx: &'static VkContext,
-    layout: VkPipelineLayout,
+    layout: PipelineLayout<'static>,
 }
 
-unsafe impl Send for Runner {}
-unsafe impl Sync for Runner {}
-
-pub struct Native {
-    pipeline: VkPipeline,
-    layout: VkPipelineLayout,
-    sets: VkDescriptorSetLayout,
-}
+pub struct Native(Compute);
 
 pub struct Background {
     memory: VkDeviceMemory,
@@ -85,19 +50,7 @@ impl Runner {
 
     pub fn with_set_layouts(ctx: &'static VkContext, sets: &[VkDescriptorSetLayout]) -> Result<Self, VkError> {
         let range = VkPushConstantRange { stageFlags: VK_SHADER_STAGE_COMPUTE_BIT, offset: 0, size: 256 };
-        let info = VkPipelineLayoutCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            setLayoutCount: sets.len() as u32,
-            pSetLayouts: if sets.is_empty() { std::ptr::null() } else { sets.as_ptr() },
-            pushConstantRangeCount: 1,
-            pPushConstantRanges: &range,
-        };
-        let mut layout = VK_NULL_HANDLE;
-        VkError::check("vkCreatePipelineLayout(harness)", unsafe {
-            (ctx.dev.create_pipeline_layout)(ctx.device, &info, std::ptr::null(), &mut layout)
-        })?;
+        let layout = ctx.pipeline_layout(sets, &[range])?;
         Ok(Self { ctx, layout })
     }
 
@@ -106,7 +59,7 @@ impl Runner {
     }
 
     pub fn pipeline(&self, spirv: &[u32], wave64: bool) -> Result<VkPipeline, VkError> {
-        self.build(spirv, if wave64 { 64 } else { 32 }, self.layout, 0)
+        self.build(spirv, if wave64 { 64 } else { 32 }, self.layout.raw, 0)
     }
 
     pub fn pipeline_for_target(
@@ -125,101 +78,30 @@ impl Runner {
         target: &pengvin_shader::Target,
         flags: VkFlags,
     ) -> Result<VkPipeline, VkError> {
-        self.build(spirv, super::host::wave_lanes(wave64, target.wave64), self.layout, flags)
+        self.build(spirv, super::host::wave_lanes(wave64, target.wave64), self.layout.raw, flags)
     }
 
     fn build(&self, spirv: &[u32], lanes: u32, layout: VkPipelineLayout, flags: VkFlags) -> Result<VkPipeline, VkError> {
-        let props = &self.ctx.subgroup_size_props;
-        if !self.ctx.subgroup_size_control
-            || props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT == 0
-            || lanes < props.minSubgroupSize
-            || lanes > props.maxSubgroupSize
-        {
-            return Err(VkError::Unsupported(format!("compute subgroups of {lanes} lanes")));
-        }
-        let module_info = VkShaderModuleCreateInfo {
-            sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            codeSize: spirv.len() * 4,
-            pCode: spirv.as_ptr(),
-        };
-        let mut module = VK_NULL_HANDLE;
-        VkError::check("vkCreateShaderModule(harness)", unsafe {
-            (self.ctx.dev.create_shader_module)(self.ctx.device, &module_info, std::ptr::null(), &mut module)
-        })?;
-        let size = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            requiredSubgroupSize: lanes,
-        };
-        let info = VkComputePipelineCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags,
-            stage: VkPipelineShaderStageCreateInfo {
-                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                pNext: (&raw const size).cast(),
-                flags: VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
-                stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                module,
-                pName: c"main".as_ptr(),
-                pSpecializationInfo: std::ptr::null(),
-            },
-            layout,
-            basePipelineHandle: VK_NULL_HANDLE,
-            basePipelineIndex: -1,
-        };
-        let mut pipeline = VK_NULL_HANDLE;
-        let res = unsafe {
-            (self.ctx.dev.create_compute_pipelines)(self.ctx.device, VK_NULL_HANDLE, 1, &info, std::ptr::null(), &mut pipeline)
-        };
-        unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, module, std::ptr::null()) };
-        VkError::check("vkCreateComputePipelines(harness)", res)?;
-        Ok(pipeline)
+        let size = self.ctx.subgroup(VK_SHADER_STAGE_COMPUTE_BIT, lanes)
+            .ok_or_else(|| VkError::Unsupported(format!("compute subgroups of {lanes} lanes")))?;
+        self.ctx.compute_variant(spirv, layout, VK_NULL_HANDLE, flags, Some(size))
+    }
+
+    fn inputs(&self, seen: &[Seen], stages: VkFlags) -> Result<PushLayout, VkError> {
+        let bindings: Vec<_> = seen.iter().map(|s| VkDescriptorSetLayoutBinding {
+            binding: s.binding,
+            descriptorType: s.held.kind(),
+            descriptorCount: 1,
+            stageFlags: stages,
+            pImmutableSamplers: std::ptr::null(),
+        }).collect();
+        self.ctx.push_layout(&bindings, &[])
     }
 
     pub fn native(&self, spirv: &[u32], lanes: u32, seen: &[Seen]) -> Result<Native, VkError> {
-        let ctx = self.ctx;
-        if ctx.dev.cmd_push_descriptor_set_khr.is_none() {
-            return Err(VkError::Unsupported("push descriptors".into()));
-        }
-        let bindings: Vec<VkDescriptorSetLayoutBinding> = seen
-            .iter()
-            .map(|s| VkDescriptorSetLayoutBinding {
-                binding: s.binding,
-                descriptorType: s.held.kind(),
-                descriptorCount: 1,
-                stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
-                pImmutableSamplers: std::ptr::null(),
-            })
-            .collect();
-        let set_info = VkDescriptorSetLayoutCreateInfo {
-            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-            bindingCount: bindings.len() as u32,
-            pBindings: bindings.as_ptr(),
-        };
-        let mut sets = VK_NULL_HANDLE;
-        VkError::check("vkCreateDescriptorSetLayout(native)", unsafe {
-            (ctx.dev.create_descriptor_set_layout)(ctx.device, &set_info, std::ptr::null(), &mut sets)
-        })?;
-        let layout_info = VkPipelineLayoutCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            setLayoutCount: 1,
-            pSetLayouts: &sets,
-            pushConstantRangeCount: 0,
-            pPushConstantRanges: std::ptr::null(),
-        };
-        let mut layout = VK_NULL_HANDLE;
-        VkError::check("vkCreatePipelineLayout(native)", unsafe {
-            (ctx.dev.create_pipeline_layout)(ctx.device, &layout_info, std::ptr::null(), &mut layout)
-        })?;
-        let pipeline = self.build(spirv, lanes, layout, 0)?;
-        Ok(Native { pipeline, layout, sets })
+        let layout = self.inputs(seen, VK_SHADER_STAGE_COMPUTE_BIT)?;
+        let pipeline = self.build(spirv, lanes, layout.raw, 0)?;
+        Ok(Native(Compute { layout, pipeline }))
     }
 
     pub fn dispatch_native(&self, native: &Native, seen: &[Seen], groups: [u32; 3]) -> Result<(), VkError> {
@@ -227,15 +109,9 @@ impl Runner {
     }
 
     pub fn record_native(&self, cmd: VkCommandBuffer, native: &Native, seen: &[Seen], groups: [u32; 3]) -> Result<(), VkError> {
-        let ctx = self.ctx;
-        let push = ctx.dev.cmd_push_descriptor_set_khr.ok_or_else(|| VkError::Unsupported("push descriptors".into()))?;
         let held = described(seen);
         let writes = written(seen, &held);
-        unsafe {
-            (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.pipeline);
-            push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.layout, 0, writes.len() as u32, writes.as_ptr());
-            (ctx.dev.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
-        }
+        unsafe { native.0.dispatch(cmd, &writes, &[], groups) };
         Ok(())
     }
 
@@ -260,140 +136,71 @@ impl Runner {
         warmup: u32,
         iters: u32,
     ) -> Result<Vec<f64>, VkError> {
-        let push = self
-            .ctx
-            .dev
-            .cmd_push_descriptor_set_khr
-            .ok_or_else(|| VkError::Unsupported("push descriptors".into()))?;
         let held = described(seen);
         let writes = written(seen, &held);
-        self.time_compute(warmup, iters, |cmd| unsafe {
-            (self.ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.pipeline);
-            push(
-                cmd,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                native.layout,
-                0,
-                writes.len() as u32,
-                writes.as_ptr(),
-            );
-            (self.ctx.dev.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
-        })
+        self.time_compute(warmup, iters, |cmd| unsafe { native.0.dispatch(cmd, &writes, &[], groups) })
     }
 
     fn time_compute(
         &self,
         warmup: u32,
         iters: u32,
-        mut emit: impl FnMut(VkCommandBuffer),
+        emit: impl FnMut(VkCommandBuffer),
     ) -> Result<Vec<f64>, VkError> {
         if iters == 0 {
             return Ok(Vec::new());
         }
         let ctx = self.ctx;
-        if ctx.compute_timestamp_valid_bits == 0 || ctx.timestamp_period_ns <= 0.0 {
+        if ctx.timestamp_bits(ctx.compute_queue().family()) == 0 || ctx.properties.limits.timestamp_period <= 0.0 {
             return Err(VkError::Unsupported(
                 "compute queue does not support timestamps".into(),
             ));
         }
-        let count = iters
-            .checked_mul(2)
-            .ok_or_else(|| VkError::InvalidArgument("too many timing iterations".into()))?;
-        let pool_info = VkQueryPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            queryType: VK_QUERY_TYPE_TIMESTAMP,
-            queryCount: count,
-            pipelineStatistics: 0,
-        };
-        let mut pool = VK_NULL_HANDLE;
-        VkError::check("vkCreateQueryPool(timestamp)", unsafe {
-            (ctx.dev.create_query_pool)(ctx.device, &pool_info, std::ptr::null(), &mut pool)
-        })?;
-        let barrier = VkMemoryBarrier2 {
-            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            pNext: std::ptr::null(),
-            srcStageMask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
-            dstStageMask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            dstAccessMask: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-        };
-        let dep = VkDependencyInfo {
-            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            pNext: std::ptr::null(),
-            dependencyFlags: 0,
-            memoryBarrierCount: 1,
-            pMemoryBarriers: &barrier,
-            bufferMemoryBarrierCount: 0,
-            pBufferMemoryBarriers: std::ptr::null(),
-            imageMemoryBarrierCount: 0,
-            pImageMemoryBarriers: std::ptr::null(),
-        };
-        let run = ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
-            unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, pool, 0, count) };
+        let barrier = VkMemoryBarrier2::between(
+            (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT),
+            (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT),
+        );
+        self.time_passes(
+            ctx.compute_queue(), warmup, iters, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            |_| {}, emit, |cmd| unsafe { ctx.barriers(cmd, &[barrier], &[], &[]) },
+        )
+    }
+
+    fn time_passes(
+        &self, queue: &super::VkQueueHandle, warmup: u32, iters: u32, end: VkFlags64,
+        prepare: impl FnOnce(VkCommandBuffer), mut pass: impl FnMut(VkCommandBuffer),
+        after: impl Fn(VkCommandBuffer),
+    ) -> Result<Vec<f64>, VkError> {
+        let ctx = self.ctx;
+        let count = iters.checked_mul(2).ok_or_else(|| VkError::InvalidArgument("too many timing iterations".into()))?;
+        let pool = super::Timestamps::new(ctx, count)?;
+        let pool = ctx.submit_one_shot(queue, |cmd| {
+            prepare(cmd);
+            unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, pool.raw, 0, count) };
             for _ in 0..warmup {
-                emit(cmd);
-                unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
+                pass(cmd);
+                after(cmd);
             }
             for i in 0..iters {
-                unsafe {
-                    (ctx.dev.cmd_write_timestamp2)(
-                        cmd,
-                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                        pool,
-                        2 * i,
-                    );
-                }
-                emit(cmd);
-                unsafe {
-                    (ctx.dev.cmd_write_timestamp2)(
-                        cmd,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                        pool,
-                        2 * i + 1,
-                    );
-                    (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep);
-                }
+                unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.raw, 2 * i) };
+                pass(cmd);
+                unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, end, pool.raw, 2 * i + 1) };
+                after(cmd);
             }
-            Ok(())
-        });
-        let mut stamps = vec![0u64; count as usize];
-        let read = run.and_then(|()| {
-            VkError::check("vkGetQueryPoolResults(timestamp)", unsafe {
-                (ctx.dev.get_query_pool_results)(
-                    ctx.device,
-                    pool,
-                    0,
-                    count,
-                    stamps.len() * size_of::<u64>(),
-                    stamps.as_mut_ptr().cast(),
-                    size_of::<u64>() as u64,
-                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
-                )
-            })
-        });
-        unsafe { (ctx.dev.destroy_query_pool)(ctx.device, pool, std::ptr::null()) };
-        read?;
-        let period = f64::from(ctx.timestamp_period_ns);
-        let valid_mask = if ctx.compute_timestamp_valid_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << ctx.compute_timestamp_valid_bits) - 1
-        };
-        Ok(stamps
-            .as_chunks::<2>().0.iter()
-            .map(|pair| (pair[1].wrapping_sub(pair[0]) & valid_mask) as f64 * period)
+            Ok(pool)
+        })?;
+        let mut stamps = vec![0; count as usize];
+        VkError::check("vkGetQueryPoolResults(timestamp)", pool.read(0, &mut stamps, VK_QUERY_RESULT_WAIT_BIT))?;
+        let period = f64::from(ctx.properties.limits.timestamp_period);
+        let bits = ctx.timestamp_bits(queue.family());
+        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        Ok(stamps.as_chunks::<2>().0.iter()
+            .map(|[start, end]| (end.wrapping_sub(*start) & mask) as f64 * period)
             .collect())
     }
 
     pub fn destroy_native(&self, native: Native) {
-        let ctx = self.ctx;
-        unsafe {
-            (ctx.dev.destroy_pipeline)(ctx.device, native.pipeline, std::ptr::null());
-            (ctx.dev.destroy_pipeline_layout)(ctx.device, native.layout, std::ptr::null());
-            (ctx.dev.destroy_descriptor_set_layout)(ctx.device, native.sets, std::ptr::null());
-        }
+        drop(native);
     }
 
     pub fn bound_buffer(&self, bytes: usize) -> Result<VkBufferAlloc, VkError> {
@@ -451,7 +258,7 @@ impl Runner {
         ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
             unsafe {
                 (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-                (ctx.dev.cmd_push_constants)(cmd, self.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 * PUSH_DWORDS, push.as_ptr().cast());
+                (ctx.dev.cmd_push_constants)(cmd, self.layout.raw, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 * PUSH_DWORDS, push.as_ptr().cast());
                 (ctx.dev.cmd_dispatch)(cmd, waves, 1, 1);
             }
             Ok(())
@@ -463,7 +270,7 @@ impl Runner {
         let ctx = self.ctx;
         ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
             self.record_title(cmd, pipeline, push, groups);
-            compute_to_host(ctx, cmd);
+            ctx.compute_to_host(cmd);
             Ok(())
         })
     }
@@ -479,11 +286,11 @@ impl Runner {
         ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
             unsafe {
                 (ctx.dev.cmd_bind_descriptor_sets)(
-                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.layout, 0, 1, &set, 0, std::ptr::null(),
+                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.layout.raw, 0, 1, &set, 0, std::ptr::null(),
                 );
             }
             self.record_title(cmd, pipeline, push, groups);
-            compute_to_host(ctx, cmd);
+            ctx.compute_to_host(cmd);
             Ok(())
         })
     }
@@ -492,7 +299,7 @@ impl Runner {
         let ctx = self.ctx;
         unsafe {
             (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-            (ctx.dev.cmd_push_constants)(cmd, self.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 256, push.as_ptr().cast());
+            (ctx.dev.cmd_push_constants)(cmd, self.layout.raw, VK_SHADER_STAGE_COMPUTE_BIT, 0, 256, push.as_ptr().cast());
             (ctx.dev.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
         }
     }
@@ -595,40 +402,9 @@ impl Runner {
 
 }
 
-const DEPTH_STENCIL_STATE: VkStructureType = 25;
-const TRIANGLE_LIST: u32 = 3;
-const CLOCKWISE: u32 = 1;
 pub const STAGE_TASK: VkFlags = 0x40;
 pub const STAGE_MESH: VkFlags = 0x80;
 pub const SAMPLED: VkImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct StencilFace {
-    fail: u32,
-    pass: u32,
-    depth_fail: u32,
-    compare: u32,
-    compare_mask: u32,
-    write_mask: u32,
-    reference: u32,
-}
-
-#[repr(C)]
-struct DepthState {
-    kind: VkStructureType,
-    next: *const c_void,
-    flags: VkFlags,
-    test: u32,
-    write: u32,
-    compare: u32,
-    bounds: u32,
-    stencil: u32,
-    front: StencilFace,
-    back: StencilFace,
-    min: f32,
-    max: f32,
-}
 
 pub struct Shader<'a> {
     pub stage: VkFlags,
@@ -648,13 +424,33 @@ pub struct Canvas {
     back: Vec<VkBufferAlloc>,
 }
 
+#[cfg(test)]
+impl Canvas {
+    pub(super) fn colour(&self) -> (VkImage, VkImageView) {
+        (self.colours[0].image, self.views[0])
+    }
+
+    pub(super) fn capture(&self, draw: impl FnOnce(VkCommandBuffer, VkImage, VkImageView, VkExtent2D)) -> Vec<u8> {
+        let (image, view) = self.colour();
+        let extent = VkExtent2D { width: self.width, height: self.height };
+        let back = &self.back[0];
+        self.ctx.submit_one_shot(self.ctx.graphics_queue(), |cmd| {
+            draw(cmd, image, view, extent);
+            let region = VkBufferImageCopy2::packed(
+                0, VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0), [self.width, self.height, 1],
+            );
+            unsafe { self.ctx.image_to_buffer(cmd, (image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), back.buffer, &[region]) };
+            self.ctx.copy_to_host(cmd);
+            Ok(())
+        }).unwrap();
+        unsafe { std::slice::from_raw_parts(back.mapped, back.size as usize) }.to_vec()
+    }
+}
+
 impl Drop for Canvas {
     fn drop(&mut self) {
         for &view in &self.views {
             unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
-        }
-        for back in self.back.drain(..) {
-            self.ctx.destroy_buffer_alloc(back);
         }
     }
 }
@@ -767,12 +563,93 @@ fn written(seen: &[Seen], held: &Described) -> Vec<VkWriteDescriptorSet> {
         .collect()
 }
 
+enum DrawInputs {
+    Title(PipelineLayout<'static>, VkDescriptorSet),
+    Native(PushLayout),
+}
+
+impl DrawInputs {
+    fn title(ctx: &'static VkContext, sets: &[VkDescriptorSetLayout], set: VkDescriptorSet) -> Result<Self, VkError> {
+        let range = VkPushConstantRange { stageFlags: VK_SHADER_STAGE_ALL, offset: 0, size: 256 };
+        Ok(Self::Title(ctx.pipeline_layout(sets, &[range])?, set))
+    }
+
+    fn layout(&self) -> &PipelineLayout<'static> {
+        match self {
+            Self::Title(layout, _) => layout,
+            Self::Native(layout) => layout,
+        }
+    }
+
+    unsafe fn bind(&self, cmd: VkCommandBuffer, writes: &[VkWriteDescriptorSet]) {
+        match self {
+            Self::Title(layout, set) if *set != VK_NULL_HANDLE => unsafe {
+                (layout.ctx.dev.cmd_bind_descriptor_sets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.raw, 0, 1, set, 0, std::ptr::null());
+            },
+            Self::Native(layout) if !writes.is_empty() => unsafe { layout.write(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, writes) },
+            _ => {}
+        }
+    }
+}
+
 pub struct Drawn {
     pub pipeline: VkPipeline,
-    pub layout: VkPipelineLayout,
-    sets: VkDescriptorSetLayout,
-    /// A set the caller owns, bound at set 0 before each draw: the rebased title's globals.
-    bound: VkDescriptorSet,
+    inputs: DrawInputs,
+}
+
+impl Drawn {
+    pub fn with_stencil(
+        ctx: &'static VkContext,
+        stages: &[Shader],
+        colours: &[NativeImage],
+        depth: &NativeImage,
+        compare: u32,
+        reference: u32,
+    ) -> Result<Self, VkError> {
+        let pass = Pass::Scene {
+            depth: depth.format_info.vk_format,
+            compare,
+            stencil: Some(reference),
+            samples: 1,
+        };
+        let inputs = DrawInputs::title(ctx, &[], VK_NULL_HANDLE)?;
+        Self::build(inputs, stages, stages.iter().map(|s| s.lanes), colours, pass)
+    }
+
+    fn build(
+        inputs: DrawInputs,
+        stages: &[Shader],
+        sizes: impl Iterator<Item = Option<u32>>,
+        colours: &[NativeImage],
+        pass: Pass,
+    ) -> Result<Self, VkError> {
+        let layout = inputs.layout();
+        let mut groups: Vec<_> = sizes.map(|n| n.map(|n| {
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(n)
+        })).collect();
+        let modules: Vec<_> = stages.iter().map(|s| layout.ctx.shader(s.words)).collect::<Result<_, _>>()?;
+        let stages: Vec<_> = stages.iter().zip(&modules).zip(&mut groups).map(|((s, module), group)| {
+            let stage = graphics::stage(s.stage, module.raw);
+            match group {
+                Some(g) => stage.push_next(g),
+                None => stage,
+            }
+        }).collect();
+        let formats: Vec<_> = colours.iter().map(|c| vk::Format::from_raw(c.format_info.vk_format as i32)).collect();
+        let pipeline = layout.graphics(&stages, &formats, pass)?;
+        Ok(Self { pipeline, inputs })
+    }
+
+    pub fn layout(&self) -> VkPipelineLayout {
+        self.inputs.layout().raw
+    }
+}
+
+impl Drop for Drawn {
+    fn drop(&mut self) {
+        let ctx = self.inputs.layout().ctx;
+        unsafe { (ctx.dev.destroy_pipeline)(ctx.device, self.pipeline, std::ptr::null()) };
+    }
 }
 
 type DrawMeshTasks = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
@@ -880,7 +757,7 @@ impl Runner {
         let samples = samples.max(1);
         let kinds = colours.iter().map(|&f| Sampled::of(f)).chain(depth.map(|_| Sampled::Float)).collect();
         let mut canvas = Canvas { ctx, width, height, samples, kinds, colours: Vec::new(), depth: None, views: Vec::new(), back: Vec::new() };
-        let whole = |aspect: VkFlags| VkImageSubresourceRange { aspectMask: aspect, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 1 };
+        let whole = |aspect: VkFlags| VkImageSubresourceRange::whole(aspect, 1, 1);
         let back = |element: u32| {
             if samples > 1 {
                 self.bound_buffer((width * height * samples * 16) as usize)
@@ -951,25 +828,19 @@ impl Runner {
         let mut offset = 0u64;
         for mip in 0..desc.mip_levels {
             let (w, h, d) = image.mip_extent(mip);
-            regions.push(VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                bufferOffset: offset,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers {
+            regions.push(VkBufferImageCopy2::packed(
+                offset,
+                VkImageSubresourceLayers {
                     aspectMask: aspect,
                     mipLevel: mip,
                     baseArrayLayer: 0,
                     layerCount: desc.array_layers,
                 },
-                imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                imageExtent: VkExtent3D { width: w, height: h, depth: d },
-            });
+                [w, h, d],
+            ));
             offset += u64::from(w) * u64::from(h) * u64::from(d) * u64::from(desc.array_layers) * element;
         }
         if offset as usize > texels.len() {
-            ctx.destroy_buffer_alloc(staging);
             return Err(VkError::InvalidArgument(format!("a texture of {offset} bytes given {}", texels.len())));
         }
         let copied = ctx.submit_one_shot(queue, |cmd| {
@@ -985,16 +856,7 @@ impl Runner {
                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
             );
-            let copy = VkCopyBufferToImageInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-                pNext: std::ptr::null(),
-                srcBuffer: staging.buffer,
-                dstImage: image.image,
-                dstImageLayout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                regionCount: regions.len() as u32,
-                pRegions: regions.as_ptr(),
-            };
-            unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &copy) };
+            unsafe { ctx.buffer_to_image(cmd, staging.buffer, (image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), &regions) };
             super::cmd_transition_image(
                 ctx,
                 cmd,
@@ -1009,7 +871,6 @@ impl Runner {
             );
             Ok(())
         });
-        ctx.destroy_buffer_alloc(staging);
         copied.map(|()| image)
     }
 
@@ -1032,37 +893,17 @@ impl Runner {
                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                 VK_ACCESS_2_TRANSFER_READ_BIT,
             );
-            let region = VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                bufferOffset: 0,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers { aspectMask: aspect, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 },
-                imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                imageExtent: VkExtent3D { width: w, height: h, depth: d },
-            };
-            let copy = VkCopyImageToBufferInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                pNext: std::ptr::null(),
-                srcImage: image.image,
-                srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-                dstBuffer: back.buffer,
-                regionCount: 1,
-                pRegions: &region,
-            };
-            unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
-            copy_to_host(ctx, cmd);
+            let region = VkBufferImageCopy2::packed(0, VkImageSubresourceLayers::single(aspect, 0, 0), [w, h, d]);
+            unsafe { ctx.image_to_buffer(cmd, (image.image, VK_IMAGE_LAYOUT_GENERAL), back.buffer, &[region]) };
+            ctx.copy_to_host(cmd);
             Ok(())
         });
         let out = copied.map(|()| unsafe { std::slice::from_raw_parts(back.mapped, bytes as usize) }.to_vec());
-        ctx.destroy_buffer_alloc(back);
         out
     }
 
     pub fn drawn_title(&self, stages: &[Shader], canvas: &Canvas) -> Result<Drawn, VkError> {
-        let range = VkPushConstantRange { stageFlags: VK_SHADER_STAGE_ALL, offset: 0, size: 256 };
-        self.drawn(stages, canvas, &[], Some(range), None)
+        self.title_inputs(stages, canvas, &[], VK_NULL_HANDLE)
     }
 
     /// A title draw whose shaders read set 0, such as the globals of a rebased title: `layout` and `set` stay the
@@ -1074,274 +915,31 @@ impl Runner {
         layout: VkDescriptorSetLayout,
         set: VkDescriptorSet,
     ) -> Result<Drawn, VkError> {
-        let range = VkPushConstantRange { stageFlags: VK_SHADER_STAGE_ALL, offset: 0, size: 256 };
-        self.drawn(stages, canvas, &[], Some(range), Some((layout, set)))
+        self.title_inputs(stages, canvas, &[layout], set)
+    }
+
+    fn title_inputs(&self, stages: &[Shader], canvas: &Canvas, sets: &[VkDescriptorSetLayout], set: VkDescriptorSet) -> Result<Drawn, VkError> {
+        self.drawn(stages, canvas, DrawInputs::title(self.ctx, sets, set)?)
     }
 
     pub fn drawn_native(&self, stages: &[Shader], canvas: &Canvas, seen: &[Seen]) -> Result<Drawn, VkError> {
-        if self.ctx.dev.cmd_push_descriptor_set_khr.is_none() {
-            return Err(VkError::Unsupported("push descriptors".into()));
-        }
-        self.drawn(stages, canvas, seen, None, None)
+        let layout = self.inputs(seen, VK_SHADER_STAGE_ALL)?;
+        self.drawn(stages, canvas, DrawInputs::Native(layout))
     }
 
-    fn drawn(
-        &self,
-        stages: &[Shader],
-        canvas: &Canvas,
-        seen: &[Seen],
-        push: Option<VkPushConstantRange>,
-        bound: Option<(VkDescriptorSetLayout, VkDescriptorSet)>,
-    ) -> Result<Drawn, VkError> {
-        let ctx = self.ctx;
-        let mut sets = VK_NULL_HANDLE;
-        if push.is_none() {
-            let bindings: Vec<VkDescriptorSetLayoutBinding> = seen
-                .iter()
-                .map(|s| VkDescriptorSetLayoutBinding {
-                    binding: s.binding,
-                    descriptorType: s.held.kind(),
-                    descriptorCount: 1,
-                    stageFlags: VK_SHADER_STAGE_ALL,
-                    pImmutableSamplers: std::ptr::null(),
-                })
-                .collect();
-            let info = VkDescriptorSetLayoutCreateInfo {
-                sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                pNext: std::ptr::null(),
-                flags: VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-                bindingCount: bindings.len() as u32,
-                pBindings: bindings.as_ptr(),
-            };
-            VkError::check("vkCreateDescriptorSetLayout(drawn)", unsafe {
-                (ctx.dev.create_descriptor_set_layout)(ctx.device, &info, std::ptr::null(), &mut sets)
-            })?;
-        }
-        let set_layout = bound.map_or(sets, |(layout, _)| layout);
-        let info = VkPipelineLayoutCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            setLayoutCount: u32::from(push.is_none() || bound.is_some()),
-            pSetLayouts: &set_layout,
-            pushConstantRangeCount: u32::from(push.is_some()),
-            pPushConstantRanges: push.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-        };
-        let mut layout = VK_NULL_HANDLE;
-        VkError::check("vkCreatePipelineLayout(drawn)", unsafe {
-            (ctx.dev.create_pipeline_layout)(ctx.device, &info, std::ptr::null(), &mut layout)
-        })?;
-        let mut drawn = Drawn { pipeline: VK_NULL_HANDLE, layout, sets, bound: bound.map_or(VK_NULL_HANDLE, |(_, set)| set) };
-        match self.graphics(stages, canvas, layout) {
-            Ok(pipeline) => {
-                drawn.pipeline = pipeline;
-                Ok(drawn)
-            }
-            Err(why) => {
-                self.destroy_drawn(drawn);
-                Err(why)
-            }
-        }
-    }
-
-    fn graphics(&self, stages: &[Shader], canvas: &Canvas, layout: VkPipelineLayout) -> Result<VkPipeline, VkError> {
-        let ctx = self.ctx;
-        let props = &ctx.subgroup_size_props;
-        let mut modules = Vec::new();
-        let mut sizes = Vec::with_capacity(stages.len());
-        for shader in stages {
-            let lanes = shader.lanes.filter(|&lanes| {
-                ctx.subgroup_size_control
-                    && props.requiredSubgroupSizeStages & shader.stage != 0
-                    && lanes >= props.minSubgroupSize
-                    && lanes <= props.maxSubgroupSize
-            });
-            sizes.push(lanes.map(|lanes| VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-                pNext: std::ptr::null(),
-                requiredSubgroupSize: lanes,
-            }));
-        }
-        let mut infos = Vec::with_capacity(stages.len());
-        let mut failed = None;
-        for (shader, size) in stages.iter().zip(&sizes) {
-            let module_info = VkShaderModuleCreateInfo {
-                sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                pNext: std::ptr::null(),
-                flags: 0,
-                codeSize: shader.words.len() * 4,
-                pCode: shader.words.as_ptr(),
-            };
-            let mut module = VK_NULL_HANDLE;
-            let res = unsafe { (ctx.dev.create_shader_module)(ctx.device, &module_info, std::ptr::null(), &mut module) };
-            if res != VK_SUCCESS {
-                failed = Some(VkError::Vulkan("vkCreateShaderModule(drawn)", res));
-                break;
-            }
-            modules.push(module);
-            infos.push(VkPipelineShaderStageCreateInfo {
-                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                pNext: size.as_ref().map_or(std::ptr::null(), |s| std::ptr::from_ref(s).cast()),
-                flags: 0,
-                stage: shader.stage,
-                module,
-                pName: c"main".as_ptr(),
-                pSpecializationInfo: std::ptr::null(),
-            });
-        }
-        let vertex_input = VkPipelineVertexInputStateCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            vertexBindingDescriptionCount: 0,
-            pVertexBindingDescriptions: std::ptr::null(),
-            vertexAttributeDescriptionCount: 0,
-            pVertexAttributeDescriptions: std::ptr::null(),
-        };
-        let assembly = VkPipelineInputAssemblyStateCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            topology: TRIANGLE_LIST,
-            primitiveRestartEnable: VK_FALSE,
-        };
-        let viewport = VkPipelineViewportStateCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            viewportCount: 1,
-            pViewports: std::ptr::null(),
-            scissorCount: 1,
-            pScissors: std::ptr::null(),
-        };
-        let raster = VkPipelineRasterizationStateCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            depthClampEnable: VK_FALSE,
-            rasterizerDiscardEnable: VK_FALSE,
-            polygonMode: VK_POLYGON_MODE_FILL,
-            cullMode: VK_CULL_MODE_NONE,
-            frontFace: CLOCKWISE,
-            depthBiasEnable: VK_FALSE,
-            depthBiasConstantFactor: 0.0,
-            depthBiasClamp: 0.0,
-            depthBiasSlopeFactor: 0.0,
-            lineWidth: 1.0,
-        };
-        let multisample = VkPipelineMultisampleStateCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            rasterizationSamples: canvas.samples,
-            sampleShadingEnable: VK_FALSE,
-            minSampleShading: 0.0,
-            pSampleMask: std::ptr::null(),
-            alphaToCoverageEnable: VK_FALSE,
-            alphaToOneEnable: VK_FALSE,
-        };
-        let depth = DepthState {
-            kind: DEPTH_STENCIL_STATE,
-            next: std::ptr::null(),
-            flags: 0,
-            test: u32::from(canvas.depth.is_some()),
-            write: u32::from(canvas.depth.is_some()),
+    fn drawn(&self, stages: &[Shader], canvas: &Canvas, inputs: DrawInputs) -> Result<Drawn, VkError> {
+        let pass = Pass::Scene {
+            depth: canvas.depth.as_ref().map_or(VK_FORMAT_UNDEFINED, |d| d.format_info.vk_format),
             compare: VK_COMPARE_OP_LESS,
-            bounds: VK_FALSE,
-            stencil: VK_FALSE,
-            front: StencilFace::default(),
-            back: StencilFace::default(),
-            min: 0.0,
-            max: 1.0,
+            stencil: None,
+            samples: canvas.samples,
         };
-        let attachments: Vec<VkPipelineColorBlendAttachmentState> = canvas
-            .colours
-            .iter()
-            .map(|_| VkPipelineColorBlendAttachmentState {
-                blendEnable: VK_FALSE,
-                srcColorBlendFactor: 1,
-                dstColorBlendFactor: 0,
-                colorBlendOp: 0,
-                srcAlphaBlendFactor: 1,
-                dstAlphaBlendFactor: 0,
-                alphaBlendOp: 0,
-                colorWriteMask: VK_COLOR_COMPONENT_RGBA,
-            })
-            .collect();
-        let blend = VkPipelineColorBlendStateCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            logicOpEnable: VK_FALSE,
-            logicOp: 0,
-            attachmentCount: attachments.len() as u32,
-            pAttachments: attachments.as_ptr(),
-            blendConstants: [0.0; 4],
-        };
-        let states = [VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR];
-        let dynamic = VkPipelineDynamicStateCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            dynamicStateCount: states.len() as u32,
-            pDynamicStates: states.as_ptr(),
-        };
-        let formats: Vec<VkFormat> = canvas.colours.iter().map(|c| c.format_info.vk_format).collect();
-        let rendering = VkPipelineRenderingCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-            pNext: std::ptr::null(),
-            viewMask: 0,
-            colorAttachmentCount: formats.len() as u32,
-            pColorAttachmentFormats: formats.as_ptr(),
-            depthAttachmentFormat: canvas.depth.as_ref().map_or(VK_FORMAT_UNDEFINED, |d| d.format_info.vk_format),
-            stencilAttachmentFormat: VK_FORMAT_UNDEFINED,
-        };
-        let mesh = stages.iter().any(|s| s.stage == STAGE_MESH);
-        let info = VkGraphicsPipelineCreateInfo {
-            sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-            pNext: (&raw const rendering).cast(),
-            flags: 0,
-            stageCount: infos.len() as u32,
-            pStages: infos.as_ptr(),
-            pVertexInputState: if mesh { std::ptr::null() } else { &vertex_input },
-            pInputAssemblyState: if mesh { std::ptr::null() } else { &assembly },
-            pTessellationState: std::ptr::null(),
-            pViewportState: &viewport,
-            pRasterizationState: &raster,
-            pMultisampleState: &multisample,
-            pDepthStencilState: (&raw const depth).cast(),
-            pColorBlendState: &blend,
-            pDynamicState: &dynamic,
-            layout,
-            renderPass: VK_NULL_HANDLE,
-            subpass: 0,
-            basePipelineHandle: VK_NULL_HANDLE,
-            basePipelineIndex: -1,
-        };
-        let mut pipeline = VK_NULL_HANDLE;
-        let res = match failed {
-            Some(why) => Err(why),
-            None => VkError::check("vkCreateGraphicsPipelines(drawn)", unsafe {
-                (ctx.dev.create_graphics_pipelines)(ctx.device, VK_NULL_HANDLE, 1, &info, std::ptr::null(), &mut pipeline)
-            }),
-        };
-        for module in modules {
-            unsafe { (ctx.dev.destroy_shader_module)(ctx.device, module, std::ptr::null()) };
-        }
-        res.map(|()| pipeline)
+        let sizes = stages.iter().map(|s| s.lanes.and_then(|n| self.ctx.subgroups.required(s.stage, n)));
+        Drawn::build(inputs, stages, sizes, &canvas.colours, pass)
     }
 
     pub fn destroy_drawn(&self, drawn: Drawn) {
-        let ctx = self.ctx;
-        unsafe {
-            if drawn.pipeline != VK_NULL_HANDLE {
-                (ctx.dev.destroy_pipeline)(ctx.device, drawn.pipeline, std::ptr::null());
-            }
-            (ctx.dev.destroy_pipeline_layout)(ctx.device, drawn.layout, std::ptr::null());
-            if drawn.sets != VK_NULL_HANDLE {
-                (ctx.dev.destroy_descriptor_set_layout)(ctx.device, drawn.sets, std::ptr::null());
-            }
-        }
+        drop(drawn);
     }
 
     /// GPU time of `draws`, a list of title mesh draws, in ns: each of `iters` passes clears the depth canvas and
@@ -1357,25 +955,12 @@ impl Runner {
         let ctx = self.ctx;
         let mesh_tasks: DrawMeshTasks = unsafe { load_device_fn(ctx.inst.get_device_proc_addr, ctx.device, c"vkCmdDrawMeshTasksEXT") }
             .ok_or_else(|| VkError::Unsupported("mesh shaders".into()))?;
-        if ctx.graphics_timestamp_valid_bits == 0 || ctx.timestamp_period_ns <= 0.0 {
+        if ctx.timestamp_bits(ctx.graphics_queue().family()) == 0 || ctx.properties.limits.timestamp_period <= 0.0 {
             return Err(VkError::Unsupported("graphics queue does not support timestamps".into()));
         }
         if iters == 0 || !canvas.colours.is_empty() || canvas.depth.is_none() || canvas.samples > 1 {
             return Err(VkError::InvalidArgument("timing needs iterations and a single-sample depth-only canvas".into()));
         }
-        let count = iters.checked_mul(2).ok_or_else(|| VkError::InvalidArgument("too many timing iterations".into()))?;
-        let pool_info = VkQueryPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            queryType: VK_QUERY_TYPE_TIMESTAMP,
-            queryCount: count,
-            pipelineStatistics: 0,
-        };
-        let mut pool = VK_NULL_HANDLE;
-        VkError::check("vkCreateQueryPool(timestamp)", unsafe {
-            (ctx.dev.create_query_pool)(ctx.device, &pool_info, std::ptr::null(), &mut pool)
-        })?;
         let depth = canvas.depth.as_ref().unwrap();
         let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: canvas.width, height: canvas.height } };
         let turned = VkViewport { x: 0.0, y: canvas.height as f32, width: canvas.width as f32, height: -(canvas.height as f32), minDepth: 0.0, maxDepth: 1.0 };
@@ -1389,7 +974,7 @@ impl Runner {
             resolveImageLayout: VK_IMAGE_LAYOUT_UNDEFINED,
             loadOp: VK_ATTACHMENT_LOAD_OP_CLEAR,
             storeOp: VK_ATTACHMENT_STORE_OP_STORE,
-            clearValue: VkClearValue { color: [1.0, 0.0, 0.0, 0.0] },
+            clearValue: VkClearValue { color: VkClearColorValue { float32: [1.0, 0.0, 0.0, 0.0] } },
         };
         let rendering = VkRenderingInfo {
             sType: VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -1403,41 +988,24 @@ impl Runner {
             pDepthAttachment: &attachment,
             pStencilAttachment: std::ptr::null(),
         };
-        let barrier = VkMemoryBarrier2 {
-            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            pNext: std::ptr::null(),
-            srcStageMask: VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-            srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
-            dstStageMask: VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-            dstAccessMask: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-        };
-        let dep = VkDependencyInfo {
-            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            pNext: std::ptr::null(),
-            dependencyFlags: 0,
-            memoryBarrierCount: 1,
-            pMemoryBarriers: &barrier,
-            bufferMemoryBarrierCount: 0,
-            pBufferMemoryBarriers: std::ptr::null(),
-            imageMemoryBarrierCount: 0,
-            pImageMemoryBarriers: std::ptr::null(),
-        };
+        let barrier = VkMemoryBarrier2::between(
+            (VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT),
+            (VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT),
+        );
         let pass = |cmd: VkCommandBuffer| unsafe {
             (ctx.dev.cmd_begin_rendering)(cmd, &rendering);
             (ctx.dev.cmd_set_viewport)(cmd, 0, 1, &turned);
             (ctx.dev.cmd_set_scissor)(cmd, 0, 1, &area);
             (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawn.pipeline);
-            if drawn.bound != VK_NULL_HANDLE {
-                (ctx.dev.cmd_bind_descriptor_sets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawn.layout, 0, 1, &drawn.bound, 0, std::ptr::null());
-            }
+            drawn.inputs.bind(cmd, &[]);
             for (push, [x, y, z]) in draws {
-                (ctx.dev.cmd_push_constants)(cmd, drawn.layout, VK_SHADER_STAGE_ALL, 0, 256, push.as_ptr().cast());
+                (ctx.dev.cmd_push_constants)(cmd, drawn.layout(), VK_SHADER_STAGE_ALL, 0, 256, push.as_ptr().cast());
                 mesh_tasks(cmd, *x, *y, *z);
             }
             (ctx.dev.cmd_end_rendering)(cmd);
-            (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep);
+            ctx.barriers(cmd, &[barrier], &[], &[]);
         };
-        let run = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+        let prepare = |cmd| {
             super::cmd_transition_image(
                 ctx,
                 cmd,
@@ -1450,37 +1018,8 @@ impl Runner {
                 VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
             );
-            unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, pool, 0, count) };
-            for _ in 0..warmup {
-                pass(cmd);
-            }
-            for i in 0..iters {
-                unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 2 * i) };
-                pass(cmd);
-                unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 2 * i + 1) };
-            }
-            Ok(())
-        });
-        let mut stamps = vec![0u64; count as usize];
-        let read = run.and_then(|()| {
-            VkError::check("vkGetQueryPoolResults(timestamp)", unsafe {
-                (ctx.dev.get_query_pool_results)(
-                    ctx.device,
-                    pool,
-                    0,
-                    count,
-                    stamps.len() * size_of::<u64>(),
-                    stamps.as_mut_ptr().cast(),
-                    size_of::<u64>() as u64,
-                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
-                )
-            })
-        });
-        unsafe { (ctx.dev.destroy_query_pool)(ctx.device, pool, std::ptr::null()) };
-        read?;
-        let period = f64::from(ctx.timestamp_period_ns);
-        let mask = if ctx.graphics_timestamp_valid_bits >= 64 { u64::MAX } else { (1u64 << ctx.graphics_timestamp_valid_bits) - 1 };
-        Ok(stamps.as_chunks::<2>().0.iter().map(|pair| (pair[1].wrapping_sub(pair[0]) & mask) as f64 * period).collect())
+        };
+        self.time_passes(ctx.graphics_queue(), warmup, iters, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prepare, pass, |_| {})
     }
 
     pub fn draw(&self, drawn: &Drawn, canvas: &Canvas, push: Option<&[u32; 64]>, seen: &[Seen], call: &Call) -> Result<Vec<Vec<u8>>, VkError> {
@@ -1503,7 +1042,7 @@ impl Runner {
             resolveImageLayout: VK_IMAGE_LAYOUT_UNDEFINED,
             loadOp: VK_ATTACHMENT_LOAD_OP_CLEAR,
             storeOp: VK_ATTACHMENT_STORE_OP_STORE,
-            clearValue: VkClearValue { color: [clear, 0.0, 0.0, 0.0] },
+            clearValue: VkClearValue { color: VkClearColorValue { float32: [clear, 0.0, 0.0, 0.0] } },
         };
         let colours: Vec<VkRenderingAttachmentInfo> =
             canvas.views[..canvas.colours.len()].iter().map(|&view| attachment(view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0.0)).collect();
@@ -1534,13 +1073,8 @@ impl Runner {
         let mut fetches: Vec<(Native, Vec<Seen>)> = Vec::new();
         for (k, (&(_, _, _, back), &kind)) in all.iter().zip(&canvas.kinds).enumerate().filter(|_| canvas.samples > 1) {
             let seen = vec![Seen { binding: 0, held: Held::Image(canvas.views[k]) }, Seen { binding: 1, held: Held::Storage(back) }];
-            match self.native(&every_sample(kind, canvas.width, canvas.samples), 64, &seen) {
-                Ok(native) => fetches.push((native, seen)),
-                Err(why) => {
-                    fetches.into_iter().for_each(|(native, _)| self.destroy_native(native));
-                    return Err(why);
-                }
-            }
+            let native = self.native(&every_sample(kind, canvas.width, canvas.samples), 64, &seen)?;
+            fetches.push((native, seen));
         }
         let drawn = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
             for &(image, _, layout, _) in &all {
@@ -1563,23 +1097,9 @@ impl Runner {
                 (ctx.dev.cmd_set_scissor)(cmd, 0, 1, &area);
                 (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawn.pipeline);
                 if let Some(push) = push {
-                    (ctx.dev.cmd_push_constants)(cmd, drawn.layout, VK_SHADER_STAGE_ALL, 0, 256, push.as_ptr().cast());
+                    (ctx.dev.cmd_push_constants)(cmd, drawn.layout(), VK_SHADER_STAGE_ALL, 0, 256, push.as_ptr().cast());
                 }
-                if drawn.bound != VK_NULL_HANDLE {
-                    (ctx.dev.cmd_bind_descriptor_sets)(
-                        cmd,
-                        VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        drawn.layout,
-                        0,
-                        1,
-                        &drawn.bound,
-                        0,
-                        std::ptr::null(),
-                    );
-                }
-                if let (false, Some(f)) = (writes.is_empty(), ctx.dev.cmd_push_descriptor_set_khr) {
-                    f(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawn.layout, 0, writes.len() as u32, writes.as_ptr());
-                }
+                drawn.inputs.bind(cmd, &writes);
                 match (*call, mesh_tasks) {
                     (Call::Vertices { count, instances }, _) => (ctx.dev.cmd_draw)(cmd, count, instances, 0, 0),
                     (Call::Mesh([x, y, z]), Some(f)) => f(cmd, x, y, z),
@@ -1602,17 +1122,10 @@ impl Runner {
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                     );
                 }
-                let push = ctx.dev.cmd_push_descriptor_set_khr.ok_or_else(|| VkError::Unsupported("push descriptors".into()))?;
                 for (native, seen) in &fetches {
-                    let held = described(seen);
-                    let writes = written(seen, &held);
-                    unsafe {
-                        (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.pipeline);
-                        push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.layout, 0, writes.len() as u32, writes.as_ptr());
-                        (ctx.dev.cmd_dispatch)(cmd, canvas.width * canvas.height / 64, canvas.samples, 1);
-                    }
+                    self.record_native(cmd, native, seen, [canvas.width * canvas.height / 64, canvas.samples, 1])?;
                 }
-                compute_to_host(ctx, cmd);
+                ctx.compute_to_host(cmd);
                 return Ok(());
             }
             for &(image, aspect, layout, back) in &all {
@@ -1628,31 +1141,16 @@ impl Runner {
                     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                     VK_ACCESS_2_TRANSFER_READ_BIT,
                 );
-                let region = VkBufferImageCopy2 {
-                    sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                    pNext: std::ptr::null(),
-                    bufferOffset: 0,
-                    bufferRowLength: 0,
-                    bufferImageHeight: 0,
-                    imageSubresource: VkImageSubresourceLayers { aspectMask: aspect, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 },
-                    imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                    imageExtent: VkExtent3D { width: canvas.width, height: canvas.height, depth: 1 },
-                };
-                let copy = VkCopyImageToBufferInfo2 {
-                    sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                    pNext: std::ptr::null(),
-                    srcImage: image.image,
-                    srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    dstBuffer: back.buffer,
-                    regionCount: 1,
-                    pRegions: &region,
-                };
-                unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
+                let region = VkBufferImageCopy2::packed(
+                    0,
+                    VkImageSubresourceLayers::single(aspect, 0, 0),
+                    [canvas.width, canvas.height, 1],
+                );
+                unsafe { ctx.image_to_buffer(cmd, (image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), back.buffer, &[region]) };
             }
-            copy_to_host(ctx, cmd);
+            ctx.copy_to_host(cmd);
             Ok(())
         });
-        fetches.into_iter().for_each(|(native, _)| self.destroy_native(native));
         drawn?;
         Ok(canvas.back.iter().map(|b| unsafe { std::slice::from_raw_parts(b.mapped, b.size as usize) }.to_vec()).collect())
     }

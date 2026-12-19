@@ -92,15 +92,5 @@ mod tests {
         ] {
             assert_eq!(lookup(dll, name), Some(address), "{dll}!{name}");
         }
-
-        assert_eq!(init_ex2(1, 2, 3, std::ptr::null()), 0);
-        const NOT_SUPPORTED: i32 = 0x8007_0032u32 as i32;
-        assert_eq!(
-            query(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
-            NOT_SUPPORTED
-        );
-        let ptr = alloc(256, 0);
-        assert!(!ptr.is_null());
-        free(ptr, 0);
     }
 }

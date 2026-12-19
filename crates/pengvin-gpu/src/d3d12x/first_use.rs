@@ -8,6 +8,7 @@ use pengvin_probe::Mutex;
 use crate::vk::host::Descriptors;
 use super::object_store;
 use super::pipeline::{self, CompactCompute, Targets};
+use super::precompile::hex;
 
 const USES: &str = "first-use.bin";
 const MASKED: &str = "first-use-masked.bin";
@@ -133,22 +134,14 @@ fn fixed(size: usize) -> impl Fn(&[u8]) -> usize {
 }
 
 fn origins_whole(body: &[u8]) -> usize {
-    let mut at = 0;
-    while let Some(head) = body.get(at..at + ORIGIN_HEAD) {
-        let len = u32::from_le_bytes(head[33..37].try_into().unwrap()) as usize;
-        if body.len() - at - ORIGIN_HEAD < len {
-            break;
-        }
-        at += ORIGIN_HEAD + len;
-    }
-    at
+    parse_origins(body).map(|(_, _, payload)| ORIGIN_HEAD + payload.len()).sum()
 }
 
 /// The sibling lock file serializes the journal's initialization, repair, appends and
 /// rewrites across processes. It is never renamed, unlike the journal files.
 const LOCK: &str = "first-use.lock";
 
-fn locked<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+pub(super) fn locked<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
     std::fs::create_dir_all(dir)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -170,60 +163,31 @@ pub(super) fn records_in(
     whole: impl Fn(&[u8]) -> usize,
 ) -> (Vec<u8>, bool) {
     let path = dir.join(name);
-    locked(dir, || from_open(&path, magic, whole, File::open(&path))).unwrap_or_default()
-}
-
-fn from_open(
-    path: &Path,
-    magic: &[u8; 8],
-    whole: impl Fn(&[u8]) -> usize,
-    opened: std::io::Result<File>,
-) -> (Vec<u8>, bool) {
-    let file = match opened {
-        // Only create on NotFound; recreating on other open errors (e.g. EACCES) would truncate an existing journal.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return (Vec::new(), false),
-        Ok(file) => Some(file),
-    };
-    open_journal(path, magic, whole, file)
-}
-
-fn open_journal(
-    path: &std::path::Path,
-    magic: &[u8; 8],
-    whole: impl Fn(&[u8]) -> usize,
-    mut file: Option<impl Read>,
-) -> (Vec<u8>, bool) {
-    let mut data = Vec::new();
-    if let Some(mut f) = file.take() {
-        // std retains partial bytes on read error; falling through would `set_len`-truncate a good journal.
-        if f.read_to_end(&mut data).is_err() {
-            return (Vec::new(), false);
+    locked(dir, || {
+        let mut data = Vec::new();
+        match File::open(&path) {
+            // Only create on NotFound; recreating on other open errors (e.g. EACCES) would truncate an existing journal.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return (Vec::new(), false),
+            // std retains partial bytes on read error; falling through would `set_len`-truncate a good journal.
+            Ok(mut f) => {
+                if f.read_to_end(&mut data).is_err() {
+                    return (Vec::new(), false);
+                }
+            }
         }
-    }
-    let ok = (|| {
-        if data.starts_with(magic) {
-            let end = magic.len() + whole(&data[magic.len()..]);
-            data.truncate(end);
-            let f = std::fs::OpenOptions::new().write(true).open(path).ok()?;
-            f.set_len(end as u64).ok()
+        let ok = if data.starts_with(magic) {
+            data.drain(..magic.len());
+            data.truncate(whole(&data));
+            let end = (magic.len() + data.len()) as u64;
+            std::fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(end)).is_ok()
         } else {
             data.clear();
-            let mut f = File::create(path).ok()?;
-            f.write_all(magic).ok()
-        }
-    })()
-    .is_some();
-    if data.len() >= magic.len() {
-        data.drain(..magic.len());
-    } else {
-        data.clear();
-    }
-    (data, ok)
-}
-
-fn append_batches(batches: &[(&str, &[u8])]) {
-    append_batches_in(&super::object_store::shaders_dir(), batches);
+            File::create(&path).and_then(|mut f| f.write_all(magic)).is_ok()
+        };
+        (data, ok)
+    })
+    .unwrap_or_default()
 }
 
 pub(super) fn append_fixed(dir: &Path, name: &str, magic: &[u8; 8], stride: usize, bytes: &[u8]) -> bool {
@@ -231,37 +195,19 @@ pub(super) fn append_fixed(dir: &Path, name: &str, magic: &[u8; 8], stride: usiz
         let mut file = std::fs::OpenOptions::new().read(true).append(true).open(dir.join(name)).ok()?;
         let mut header = [0; 8];
         file.read_exact(&mut header).ok()?;
-        if &header != magic {
-            return None;
-        }
-        let len = file.metadata().ok()?.len();
-        let partial = len.checked_sub(header.len() as u64)? % stride as u64;
-        let end = len - partial;
-        if partial != 0 {
-            file.set_len(end).ok()?;
-        }
-        if file.write_all(bytes).is_err() {
-            let _ = file.set_len(end);
-            return None;
-        }
-        Some(())
+        (&header == magic).then(|| append_whole(&mut file, header.len(), stride, bytes).ok()).flatten()
     }).ok().flatten().is_some()
 }
 
-fn append_batches_in(dir: &Path, batches: &[(&str, &[u8])]) {
-    let _ = locked(dir, || {
-        for (name, out) in batches {
-            if out.is_empty() {
-                continue;
-            }
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .append(true)
-                .open(dir.join(name))
-            {
-                let _ = f.write_all(out);
-            }
-        }
-    });
+pub(super) fn append_whole(file: &mut File, header: usize, stride: usize, bytes: &[u8]) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    let end = len - len.saturating_sub(header as u64) % stride as u64;
+    if end != len {
+        file.set_len(end)?;
+    }
+    file.write_all(bytes).inspect_err(|_| {
+        let _ = file.set_len(end);
+    })
 }
 
 fn read_only(name: &str, magic: &[u8; 8]) -> Vec<u8> {
@@ -342,6 +288,10 @@ fn parse_uses<'a>(name: &'static str, body: &'a [u8]) -> impl Iterator<Item = Us
     records.filter_map(move |r| parse_use(r, masked))
 }
 
+fn both_uses<'a>(plain: &'a [u8], masked: &'a [u8]) -> impl Iterator<Item = Use> + 'a {
+    parse_uses(USES, use_body(plain, USES_MAGIC)).chain(parse_uses(MASKED, use_body(masked, MASKED_MAGIC)))
+}
+
 fn use_bytes(out: &mut Vec<u8>, kind: u8, key: &[u8; 32], origin: Option<[u8; 32]>, targets: &Targets) {
     out.push(if targets.mesh_statistics { COUNTED_GRAPHICS } else { kind });
     out.extend_from_slice(key);
@@ -349,14 +299,21 @@ fn use_bytes(out: &mut Vec<u8>, kind: u8, key: &[u8; 32], origin: Option<[u8; 32
     out.extend_from_slice(&targets_bytes(targets));
 }
 
-fn parse_root(r: &[u8]) -> ([u8; 32], Option<u32>) {
-    let flags = u32::from_le_bytes(r[33..37].try_into().unwrap());
-    (key(&r[..32]), (r[32] != 0).then_some(flags))
+fn parse_roots(body: &[u8]) -> impl Iterator<Item = ([u8; 32], Option<u32>)> + '_ {
+    body.as_chunks::<ROOT_RECORD>().0.iter().map(|r| (key(r), (r[32] != 0).then(|| word(&r[33..], 0))))
 }
 
-fn stage_bytes(out: &mut Vec<u8>, source: &[u8; 32], stage: &[u8; 16]) {
+fn root_bytes(out: &mut Vec<u8>, source: &[u8; 32], flags: Option<u32>) {
     out.extend_from_slice(source);
-    out.extend_from_slice(stage);
+    out.push(u8::from(flags.is_some()));
+    out.extend_from_slice(&flags.unwrap_or(0).to_le_bytes());
+}
+
+fn origin_bytes(out: &mut Vec<u8>, id: &[u8; 32], kind: u8, payload: &[u8]) {
+    out.extend_from_slice(id);
+    out.push(kind);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
 }
 
 fn parse_origins(body: &[u8]) -> impl Iterator<Item = ([u8; 32], u8, &[u8])> {
@@ -373,18 +330,17 @@ fn parse_origins(body: &[u8]) -> impl Iterator<Item = ([u8; 32], u8, &[u8])> {
 fn journal() -> &'static Mutex<Journal> {
     JOURNAL.get_or_init(|| {
         let mut known = HashMap::new();
-        let (uses, uses_ok) = records(USES, USES_MAGIC, fixed(USE_RECORD));
-        for u in parse_uses(USES, &uses) {
-            *known.entry(u.key).or_insert(false) |= u.origin.is_some();
+        let mut ok = [false; 2];
+        for (ok, (name, magic)) in ok.iter_mut().zip([(USES, USES_MAGIC), (MASKED, MASKED_MAGIC)]) {
+            let (uses, whole) = records(name, magic, fixed(USE_RECORD));
+            *ok = whole;
+            for u in parse_uses(name, &uses) {
+                *known.entry(u.key).or_insert(false) |= u.origin.is_some();
+            }
         }
-        drop(uses);
-        let (masked, masked_ok) = records(MASKED, MASKED_MAGIC, fixed(USE_RECORD));
-        for u in parse_uses(MASKED, &masked) {
-            *known.entry(u.key).or_insert(false) |= u.origin.is_some();
-        }
-        drop(masked);
+        let [uses_ok, masked_ok] = ok;
         let (roots_raw, roots_ok) = records(ROOTS, ROOTS_MAGIC, fixed(ROOT_RECORD));
-        let roots = roots_raw.as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)).collect();
+        let roots = parse_roots(&roots_raw).collect();
         drop(roots_raw);
         let (origins_raw, origins_ok) = records(ORIGINS, ORIGINS_MAGIC, origins_whole);
         let origins = parse_origins(&origins_raw).map(|(id, _, _)| id).collect();
@@ -429,10 +385,7 @@ fn chain(j: &mut Journal, origin: &Arc<Origin>, out: &mut Vec<u8>) {
         chain(j, base, out);
     }
     j.origins.insert(origin.id);
-    out.extend_from_slice(&origin.id);
-    out.push(origin.kind);
-    out.extend_from_slice(&(origin.payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&origin.payload);
+    origin_bytes(out, &origin.id, origin.kind, &origin.payload);
 }
 
 fn flush() {
@@ -452,7 +405,7 @@ fn flush() {
             }
             Pending::Compute(program, counted, origin) => uses.push((
                 if counted { COUNTED } else { COMPUTE },
-                pipeline::compact_compute_key(&program, counted),
+                pipeline::compute_key(&program, counted),
                 origin,
                 Targets::default(),
                 None,
@@ -486,36 +439,41 @@ fn flush() {
         if let Some(stage) = stage
             && j.stages.insert(source)
         {
-            stage_bytes(&mut stages, &source, &stage);
+            stages.extend_from_slice(&source);
+            stages.extend_from_slice(&stage);
         }
         if j.roots.insert(source, flags) != Some(flags) {
-            out.extend_from_slice(&source);
-            out.push(u8::from(flags.is_some()));
-            out.extend_from_slice(&flags.unwrap_or(0).to_le_bytes());
+            root_bytes(&mut out, &source, flags);
         }
     }
     let batches = [
-        (ORIGINS, if j.origins_ok { origins } else { Vec::new() }),
-        (USES, if j.uses_ok { used } else { Vec::new() }),
-        (MASKED, if j.masked_ok { masked } else { Vec::new() }),
-        (ROOTS, if j.roots_ok { out } else { Vec::new() }),
-        (STAGES, if j.stages_ok { stages } else { Vec::new() }),
+        (ORIGINS, j.origins_ok, 1, origins),
+        (USES, j.uses_ok, USE_RECORD, used),
+        (MASKED, j.masked_ok, USE_RECORD, masked),
+        (ROOTS, j.roots_ok, ROOT_RECORD, out),
+        (STAGES, j.stages_ok, STAGE_RECORD, stages),
     ];
     drop(j);
-    let batches: Vec<(&str, &[u8])> = batches
-        .iter()
-        .map(|(name, bytes)| (*name, bytes.as_slice()))
-        .collect();
-    append_batches(&batches);
+    let dir = super::object_store::shaders_dir();
+    let _ = locked(&dir, || {
+        for (name, _, stride, bytes) in batches.iter().filter(|(_, ok, _, bytes)| *ok && !bytes.is_empty()) {
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(dir.join(name)) {
+                let _ = append_whole(&mut f, USES_MAGIC.len(), *stride, bytes);
+            }
+        }
+    });
     pipeline::flush_outputs();
 }
 
+fn read_or_missing(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }
+}
+
 fn raw_uses(dir: &std::path::Path) -> UsesSnapshot {
-    let read = |name| match std::fs::read(dir.join(name)) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-        Err(_) => None,
-    };
+    let read = |name| read_or_missing(&dir.join(name)).ok().map(Option::unwrap_or_default);
     UsesSnapshot { plain: read(USES), masked: read(MASKED) }
 }
 
@@ -529,13 +487,12 @@ pub(crate) fn uses() -> (Vec<Use>, usize, UsesSnapshot) {
 
 fn uses_in(dir: &Path, [shipped_plain, shipped_masked]: [&[u8]; 2]) -> (Vec<Use>, usize, UsesSnapshot) {
     let snapshot = locked(dir, || raw_uses(dir)).unwrap_or_default();
-    let body = use_body(snapshot.plain.as_deref().unwrap_or_default(), USES_MAGIC);
-    let masked = use_body(snapshot.masked.as_deref().unwrap_or_default(), MASKED_MAGIC);
-    let mut read = 0;
+    let (plain, masked) = (snapshot.plain.as_deref().unwrap_or_default(), snapshot.masked.as_deref().unwrap_or_default());
+    let local: Vec<Use> = both_uses(plain, masked).collect();
+    let unread = (use_body(plain, USES_MAGIC).len() + use_body(masked, MASKED_MAGIC).len()) / USE_RECORD - local.len();
     let mut out: Vec<Use> = Vec::new();
     let mut at: HashMap<[u8; 32], usize> = HashMap::new();
-    for u in parse_uses(USES, body).chain(parse_uses(MASKED, masked)) {
-        read += 1;
+    for u in local.into_iter().chain(both_uses(shipped_plain, shipped_masked)) {
         match at.get(&u.key) {
             Some(&i) => out[i].origin = out[i].origin.or(u.origin),
             None => {
@@ -544,32 +501,15 @@ fn uses_in(dir: &Path, [shipped_plain, shipped_masked]: [&[u8]; 2]) -> (Vec<Use>
             }
         }
     }
-    let shipped = parse_uses(USES, use_body(shipped_plain, USES_MAGIC))
-        .chain(parse_uses(MASKED, use_body(shipped_masked, MASKED_MAGIC)));
-    for u in shipped {
-        match at.get(&u.key) {
-            Some(&i) => out[i].origin = out[i].origin.or(u.origin),
-            None => {
-                at.insert(u.key, out.len());
-                out.push(u);
-            }
-        }
-    }
-    (
-        out,
-        (body.len() + masked.len()) / USE_RECORD - read,
-        snapshot,
-    )
+    (out, unread, snapshot)
 }
 
-fn replace(dir: &std::path::Path, name: &str, out: &[u8]) -> std::io::Result<()> {
+pub(super) fn replace(dir: &std::path::Path, name: &str, out: &[u8]) -> std::io::Result<()> {
     let path = dir.join(name);
     if std::fs::read(&path).is_ok_and(|was| was == out) {
         return Ok(());
     }
-    let fresh = dir.join(format!("{name}.new"));
-    std::fs::write(&fresh, out)?;
-    std::fs::rename(&fresh, &path)
+    object_store::ObjectStore::put(&path, &[], out)
 }
 
 pub(crate) fn rewrite_uses(
@@ -610,27 +550,11 @@ pub(crate) fn rewrite_uses(
 pub(crate) fn new_since_last_precompile(built: &[[u8; 32]]) -> std::io::Result<Option<usize>> {
     let dir = super::object_store::shaders_dir();
     locked(&dir, || {
-        let before = match std::fs::read(dir.join(PRECOMPILED)) {
-            Ok(data) => Some(data),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let (new, out) = against_precompiled(before.as_deref(), built);
-        replace(&dir, PRECOMPILED, &out)?;
-        Ok(new)
+        let listed: Option<HashSet<[u8; 32]>> = read_or_missing(&dir.join(PRECOMPILED))?
+            .and_then(|data| Some(data.strip_prefix(PRECOMPILED_MAGIC.as_slice())?.as_chunks::<32>().0.iter().copied().collect()));
+        replace(&dir, PRECOMPILED, &[PRECOMPILED_MAGIC.as_slice(), built.as_flattened()].concat())?;
+        Ok(listed.map(|listed| built.iter().filter(|k| !listed.contains(*k)).count()))
     })?
-}
-
-fn against_precompiled(before: Option<&[u8]>, built: &[[u8; 32]]) -> (Option<usize>, Vec<u8>) {
-    let listed: Option<HashSet<[u8; 32]>> = before
-        .and_then(|data| data.strip_prefix(PRECOMPILED_MAGIC.as_slice()))
-        .map(|body| body.as_chunks::<32>().0.iter().copied().collect());
-    let new = listed.map(|listed| built.iter().filter(|k| !listed.contains(*k)).count());
-    let mut out = PRECOMPILED_MAGIC.to_vec();
-    for k in built {
-        out.extend_from_slice(k);
-    }
-    (new, out)
 }
 
 pub(super) const USES_STAMP: &str = "first";
@@ -706,35 +630,56 @@ pub(super) fn keep_stamp(
 
 // Console 16-bit depth+stencil (DXGI 118..=120) maps to D16_UNORM_S8_UINT where supported and falls back
 // otherwise; reverse mapping is ambiguous with true 32-bit targets, so shipped journals record where D16_S8 exists.
-pub(crate) fn host_targets(mut targets: Targets, support: crate::vk::image::FormatSupport) -> Targets {
+pub(crate) fn to_host(uses: &mut [Use]) -> usize {
     const D16_S8: u32 = 118;
-    let recorded = crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT as u32;
-    let here = crate::vk::image::dxgi_to_vk_format_for(D16_S8, support).map_or(recorded, |f| f as u32);
-    for format in [&mut targets.depth, &mut targets.stencil] {
-        if *format == recorded {
-            *format = here;
+    let recorded = crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT;
+    let here = crate::vk::image::dxgi_to_vk_format_for(D16_S8, crate::vk::image::format_support()).map_or(recorded, |f| f as u32);
+    let mut moved = 0;
+    for u in uses {
+        let recorded_as = u.targets;
+        for format in [&mut u.targets.depth, &mut u.targets.stencil] {
+            if *format == recorded {
+                *format = here;
+            }
         }
+        moved += usize::from(u.targets != recorded_as);
     }
-    targets
+    moved
 }
 
-#[allow(clippy::type_complexity)]
-pub(crate) fn journals_in(
-    dir: &Path,
-) -> (Vec<Use>, HashMap<[u8; 32], Option<u32>>, HashMap<[u8; 32], (u8, usize, Option<[u8; 32]>)>) {
+pub(crate) fn journals_in(dir: &Path) -> (Vec<Use>, HashMap<[u8; 32], Option<u32>>) {
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_default();
-    let (plain, masked, roots, origins) = (read(USES), read(MASKED), read(ROOTS), read(ORIGINS));
-    let uses = parse_uses(USES, use_body(&plain, USES_MAGIC))
-        .chain(parse_uses(MASKED, use_body(&masked, MASKED_MAGIC)))
-        .collect();
-    let roots = use_body(&roots, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)).collect();
-    let origins = parse_origins(use_body(&origins, ORIGINS_MAGIC))
-        .map(|(id, kind, payload)| {
-            let base = (kind == DERIVED).then(|| payload.get(..32).map(key)).flatten();
-            (id, (kind, payload.len(), base))
-        })
-        .collect();
-    (uses, roots, origins)
+    let (plain, masked, roots) = (read(USES), read(MASKED), read(ROOTS));
+    (both_uses(&plain, &masked).collect(), parse_roots(use_body(&roots, ROOTS_MAGIC)).collect())
+}
+
+pub(crate) enum Walked<'a, F> {
+    Found(F),
+    Recorded([u8; 32], u8, &'a [u8]),
+    Lost([u8; 32]),
+}
+
+pub(crate) fn walk<'a, F, P: AsRef<[u8]>>(
+    mut at: [u8; 32],
+    records: &'a HashMap<[u8; 32], (u8, P)>,
+    found: impl Fn(&[u8; 32]) -> Option<F>,
+    mut through: impl FnMut([u8; 32], &'a [u8]),
+) -> Walked<'a, F> {
+    let mut steps = 0;
+    loop {
+        if let Some(found) = found(&at) {
+            return Walked::Found(found);
+        }
+        match records.get(&at).map(|(kind, payload)| (*kind, payload.as_ref())) {
+            Some((DERIVED, payload)) if payload.len() >= 32 && steps < 64 => {
+                through(at, payload);
+                at = key(payload);
+                steps += 1;
+            }
+            Some((kind @ (STREAM | PLAIN_GRAPHICS | PLAIN_COMPUTE), payload)) => return Walked::Recorded(at, kind, payload),
+            _ => return Walked::Lost(at),
+        }
+    }
 }
 
 pub(crate) fn native_stages(dir: &Path) -> HashMap<[u8; 32], [u8; 16]> {
@@ -758,10 +703,9 @@ pub(crate) fn journal_faults(dir: &Path, read_uses: usize) -> Vec<String> {
         (STAGES, STAGES_MAGIC),
     ];
     for (name, magic) in files {
-        let data = match std::fs::read(dir.join(name)) {
-            Ok(data) if data.is_empty() => continue,
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        let data = match read_or_missing(&dir.join(name)) {
+            Ok(Some(data)) if !data.is_empty() => data,
+            Ok(_) => continue,
             Err(e) => {
                 faults.push(format!("{name}: {e}"));
                 continue;
@@ -773,7 +717,7 @@ pub(crate) fn journal_faults(dir: &Path, read_uses: usize) -> Vec<String> {
             continue;
         };
         if name == ORIGINS {
-            let read: usize = parse_origins(body).map(|(_, _, payload)| ORIGIN_HEAD + payload.len()).sum();
+            let read = origins_whole(body);
             if read != body.len() {
                 faults.push(format!("{name}: {} bytes after the last whole record", body.len() - read));
             }
@@ -821,8 +765,7 @@ pub struct MergeCount {
 }
 
 enum Resolved {
-    Archive,
-    Derived(Vec<[u8; 32]>),
+    Archive(Vec<[u8; 32]>),
     TitleCode,
     Unresolved,
 }
@@ -836,28 +779,15 @@ fn resolve(
 ) -> Resolved {
     let Some(o) = origin else { return Resolved::Unresolved };
     if compute.contains(&o) {
-        return if roots.contains_key(&o) { Resolved::Archive } else { Resolved::Unresolved };
-    }
-    if graphics.contains(&o) {
-        return Resolved::Archive;
+        return if roots.contains_key(&o) { Resolved::Archive(Vec::new()) } else { Resolved::Unresolved };
     }
     let mut chain = Vec::new();
-    let mut at = o;
-    for _ in 0..64 {
-        match origins.get(&at) {
-            Some(&(DERIVED, payload)) if payload.len() >= 32 => {
-                chain.push(at);
-                at = key(payload);
-                if graphics.contains(&at) {
-                    chain.reverse();
-                    return Resolved::Derived(chain);
-                }
-            }
-            Some(&(STREAM | PLAIN_GRAPHICS | PLAIN_COMPUTE, _)) => return Resolved::TitleCode,
-            _ => return Resolved::Unresolved,
-        }
+    let walked = walk(o, origins, |at| graphics.contains(at).then_some(()), |at, _| chain.insert(0, at));
+    match walked {
+        Walked::Found(()) => Resolved::Archive(chain),
+        Walked::Recorded(..) => Resolved::TitleCode,
+        Walked::Lost(_) => Resolved::Unresolved,
     }
-    Resolved::Unresolved
 }
 
 pub(crate) fn merge_journals(
@@ -866,10 +796,8 @@ pub(crate) fn merge_journals(
     compute: &HashSet<[u8; 32]>,
     out: &Path,
 ) -> Result<Vec<MergeCount>, String> {
-    let read = |dir: &Path, name: &str| match std::fs::read(dir.join(name)) {
-        Ok(bytes) => Ok(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{}: {e}", dir.join(name).display())),
+    let read = |dir: &Path, name: &str| {
+        read_or_missing(&dir.join(name)).map(Option::unwrap_or_default).map_err(|e| format!("{}: {e}", dir.join(name).display()))
     };
     let mut files = Vec::with_capacity(inputs.len());
     for dir in inputs {
@@ -880,13 +808,12 @@ pub(crate) fn merge_journals(
         files.push([plain, read(dir, MASKED)?, read(dir, ROOTS)?, read(dir, ORIGINS)?, read(dir, STAGES)?]);
     }
 
-    let d16_s8 = crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT as u32;
+    let d16_s8 = crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT;
     let mut roots: HashMap<[u8; 32], Option<u32>> = HashMap::new();
     let mut root_order = Vec::new();
     let mut roots_added = vec![0; inputs.len()];
-    for (i, [plain, masked, root_bytes, _, _]) in files.iter().enumerate() {
-        let graphics_uses = parse_uses(USES, use_body(plain, USES_MAGIC))
-            .chain(parse_uses(MASKED, use_body(masked, MASKED_MAGIC)))
+    for (i, [plain, masked, recorded, _, _]) in files.iter().enumerate() {
+        let graphics_uses = both_uses(plain, masked)
             .filter(|u| u.kind == GRAPHICS)
             .map(|u| u.targets.depth)
             .collect::<Vec<_>>();
@@ -896,7 +823,7 @@ pub(crate) fn merge_journals(
                 inputs[i].display()
             ));
         }
-        for (source, flags) in use_body(root_bytes, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)) {
+        for (source, flags) in parse_roots(use_body(recorded, ROOTS_MAGIC)) {
             match roots.get(&source) {
                 Some(&had) if had != flags => {
                     return Err(format!(
@@ -941,17 +868,15 @@ pub(crate) fn merge_journals(
     let (mut plain_out, mut masked_out, mut origins_bytes) =
         (USES_MAGIC.to_vec(), MASKED_MAGIC.to_vec(), ORIGINS_MAGIC.to_vec());
     let mut counts = Vec::with_capacity(inputs.len());
-    for (i, [plain, masked, _, origin_bytes, _]) in files.iter().enumerate() {
-        let origins: HashMap<[u8; 32], (u8, &[u8])> = parse_origins(use_body(origin_bytes, ORIGINS_MAGIC))
+    for (i, [plain, masked, _, recorded, _]) in files.iter().enumerate() {
+        let origins: HashMap<[u8; 32], (u8, &[u8])> = parse_origins(use_body(recorded, ORIGINS_MAGIC))
             .map(|(id, kind, payload)| (id, (kind, payload)))
             .collect();
         let mut c = MergeCount { roots_added: roots_added[i], ..MergeCount::default() };
-        let uses = parse_uses(USES, use_body(plain, USES_MAGIC)).chain(parse_uses(MASKED, use_body(masked, MASKED_MAGIC)));
-        for u in uses {
+        for u in both_uses(plain, masked) {
             c.uses += 1;
             let chain = match resolve(u.origin, graphics, compute, &roots, &origins) {
-                Resolved::Archive => Vec::new(),
-                Resolved::Derived(chain) => chain,
+                Resolved::Archive(chain) => chain,
                 Resolved::TitleCode => {
                     c.title_code += 1;
                     continue;
@@ -991,10 +916,7 @@ pub(crate) fn merge_journals(
                     }
                     Some(_) => {}
                     None => {
-                        origins_bytes.extend_from_slice(&id);
-                        origins_bytes.push(kind);
-                        origins_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-                        origins_bytes.extend_from_slice(payload);
+                        origin_bytes(&mut origins_bytes, &id, kind, payload);
                         origin_out.insert(id, (kind, payload.to_vec()));
                         c.origins_added += 1;
                     }
@@ -1009,10 +931,7 @@ pub(crate) fn merge_journals(
 
     let mut roots_bytes = ROOTS_MAGIC.to_vec();
     for source in root_order {
-        let flags = roots[&source];
-        roots_bytes.extend_from_slice(&source);
-        roots_bytes.push(u8::from(flags.is_some()));
-        roots_bytes.extend_from_slice(&flags.unwrap_or(0).to_le_bytes());
+        root_bytes(&mut roots_bytes, &source, roots[&source]);
     }
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     if stages.is_empty() {
@@ -1031,19 +950,9 @@ pub(crate) fn merge_journals(
     Ok(counts)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn shipped_roots(data: &[u8]) -> HashMap<[u8; 32], Option<u32>> {
-    use_body(data, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)).collect()
-}
-
 pub(crate) fn roots() -> HashMap<[u8; 32], Option<u32>> {
     let kept = read_only(ROOTS, ROOTS_MAGIC);
-    let mut roots = shipped_roots(SHIPPED_ROOTS);
-    roots.extend(kept.as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)));
-    roots
+    parse_roots(use_body(SHIPPED_ROOTS, ROOTS_MAGIC)).chain(parse_roots(&kept)).collect()
 }
 
 pub(crate) fn roots_stamp(local: &[u8]) -> Option<blake3::Hash> {
@@ -1053,13 +962,10 @@ pub(crate) fn roots_stamp(local: &[u8]) -> Option<blake3::Hash> {
 fn roots_stamp_with(local: &[u8], shipped: &[u8]) -> Option<blake3::Hash> {
     // The build already stamps shipped roots. Check every local row, even overrides later undone.
     if let Some(body) = local.strip_prefix(ROOTS_MAGIC)
-        && let (rows, []) = body.as_chunks::<ROOT_RECORD>()
+        && body.len().is_multiple_of(ROOT_RECORD)
     {
-        let shipped = shipped_roots(shipped);
-        if rows.iter().all(|row| {
-            let (source, flags) = parse_root(row);
-            shipped.get(&source) == Some(&flags)
-        }) {
+        let shipped: HashMap<_, _> = parse_roots(use_body(shipped, ROOTS_MAGIC)).collect();
+        if parse_roots(body).all(|(source, flags)| shipped.get(&source) == Some(&flags)) {
             return None;
         }
     }
@@ -1085,9 +991,7 @@ mod tests {
         let journal = |rows: &[(u8, Option<u32>)]| {
             let mut bytes = ROOTS_MAGIC.to_vec();
             for &(source, flags) in rows {
-                bytes.extend([source; 32]);
-                bytes.push(u8::from(flags.is_some()));
-                bytes.extend(flags.unwrap_or_default().to_le_bytes());
+                root_bytes(&mut bytes, &[source; 32], flags);
             }
             bytes
         };

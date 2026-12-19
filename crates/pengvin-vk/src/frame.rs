@@ -6,14 +6,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
 use crate::object::{E_INVALIDARG, E_POINTER, HRESULT, S_OK, This};
-use crate::vk::{VkContext, ffi::*};
+use crate::vk::{Timestamps, VkContext, ffi::*};
 
 const ORIGIN: u32 = 0;
 const FLIP: u32 = 2;
-static LIVE_INTERVAL_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+static SESSION: arc_swap::ArcSwapOption<Session> = arc_swap::ArcSwapOption::const_empty();
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 
 pub fn drawn() -> u64 {
@@ -30,23 +29,103 @@ pub fn set_benchmark_uncapped(active: bool) {
     crate::pacing::policy().set_benchmark_uncapped(active);
 }
 
-pub fn set_live_interval_ms(ms: Option<f64>) {
-    let ns = match ms {
-        None => u64::MAX,
-        Some(v) => (v.clamp(0.0, 1000.0) * 1e6).round() as u64,
-    };
-    LIVE_INTERVAL_NS.store(ns, Ordering::SeqCst);
-    let policy = crate::pacing::policy();
-    policy.set_asked(asked().map(|d| d.as_nanos() as u64));
-    tracing::info!(interval_ns = policy.interval(), "frame interval updated live from PengVIn menu");
+#[derive(Default)]
+pub struct DisplayState {
+    pub listed_wide: Option<(u32, u32)>,
+    pub interval_ms: Option<f64>,
 }
 
-fn asked() -> Option<Duration> {
-    let live = LIVE_INTERVAL_NS.load(Ordering::Acquire);
-    if live != u64::MAX {
-        return Some(Duration::from_nanos(live));
+pub struct Capture {
+    pub path: std::path::PathBuf,
+    pub turn: u64,
+    pub complete: fn(u64, Result<std::path::PathBuf, String>),
+}
+
+pub struct Readback {
+    pub crop: Option<[u32; 4]>,
+    pub complete: Arc<dyn Fn(u32, u32, Option<[u32; 4]>, &[u8]) + Send + Sync>,
+}
+
+pub use crate::{layers::Panels, menu_overlay::Notice};
+
+#[derive(Default)]
+pub struct FrameContext {
+    pub panels: Option<fn() -> Panels>,
+    pub overlays: Option<crate::layers::Layers>,
+    pub readbacks: smallvec::SmallVec<[Readback; 1]>,
+    pub hud: crate::hud::FrameInput,
+    pub capture: Option<Capture>,
+}
+
+pub struct Session {
+    pub display: DisplayState,
+    pub render_scale: Box<dyn Fn() -> Option<f32> + Send + Sync>,
+    pub hud: fn() -> crate::hud::Status,
+    pub input: fn(Option<(u32, u32)>) -> FrameContext,
+    pub hud_inset: fn(u32, u32) -> Option<i32>,
+    pub camera: fn() -> Option<[f32; 3]>,
+    pub phase_name: fn(u32) -> Option<&'static str>,
+}
+
+#[must_use]
+pub struct Active(());
+
+impl Session {
+    pub fn begin(self) -> Option<Active> {
+        let interval = self.display.interval_ms.map(to_ns);
+        let previous = SESSION.compare_and_swap(std::ptr::null::<Session>(), Some(Arc::new(self)));
+        if previous.is_some() {
+            return None;
+        }
+        crate::pacing::policy().set_asked(interval);
+        Some(Active(()))
     }
-    pengvin_loader::frame_rate::asked_interval_ms().map(|ms| Duration::from_nanos((ms * 1e6).round() as u64))
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        SESSION.store(None);
+    }
+}
+
+pub fn context(extent: Option<(u32, u32)>) -> FrameContext {
+    SESSION.load().as_ref().map(|s| (s.input)(extent)).unwrap_or_default()
+}
+
+pub(crate) fn hud() -> crate::hud::Status {
+    SESSION.load().as_ref().map(|s| (s.hud)()).unwrap_or_default()
+}
+
+pub fn hud_inset(width: u32, height: u32) -> Option<i32> {
+    (SESSION.load().as_ref()?.hud_inset)(width, height)
+}
+
+pub fn camera() -> Option<[f32; 3]> {
+    (SESSION.load().as_ref()?.camera)()
+}
+
+pub fn phase_name(id: u32) -> Option<&'static str> {
+    (SESSION.load().as_ref()?.phase_name)(id)
+}
+
+pub fn render_scale() -> Option<f32> {
+    (SESSION.load().as_ref()?.render_scale)()
+}
+
+pub fn listed_wide() -> Option<(u32, u32)> {
+    SESSION.load().as_ref()?.display.listed_wide
+}
+
+fn to_ns(ms: f64) -> u64 {
+    (ms * 1e6).round() as u64
+}
+
+pub fn set_live_interval_ms(ms: Option<f64>) {
+    let live = ms.map(|ms| ms.clamp(0.0, 1000.0));
+    let interval = live.or_else(|| SESSION.load().as_ref()?.display.interval_ms);
+    let policy = crate::pacing::policy();
+    policy.set_asked(interval.map(to_ns));
+    tracing::info!(interval_ns = policy.interval(), "frame interval updated live from PengVIn menu");
 }
 
 pub fn present_limit() -> Option<u64> {
@@ -95,45 +174,14 @@ pub fn scripted_present() {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PresentOutcome {
-    Accepted,
-    Rejected,
-    NoSurface,
-}
+pub use pengvin_core::measurement::{GpuTimingStatus, PresentOutcome, PresentTiming};
 
-impl PresentOutcome {
-    fn from_wsi(result: crate::vk::VkResult) -> Self {
-        use crate::vk::ffi::{VK_SUBOPTIMAL_KHR, VK_SUCCESS};
-        match result {
-            VK_SUCCESS | VK_SUBOPTIMAL_KHR => Self::Accepted,
-            _ => Self::Rejected,
-        }
+fn wsi_outcome(result: crate::vk::VkResult) -> PresentOutcome {
+    use crate::vk::ffi::{VK_SUBOPTIMAL_KHR, VK_SUCCESS};
+    match result {
+        VK_SUCCESS | VK_SUBOPTIMAL_KHR => PresentOutcome::Accepted,
+        _ => PresentOutcome::Rejected,
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PresentTiming {
-    pub sim_to_present_ns: Option<u64>,
-    pub cpu_busy_ns: Option<u64>,
-    pub gpu_busy_ns: Option<u64>,
-    pub gpu_span_ns: Option<u64>,
-    pub gfx_busy_ns: Option<u64>,
-    pub gpu_status: GpuTimingStatus,
-    pub title_queries_lost: u64,
-    pub composition_gpu_span_ns: Option<u64>,
-    pub composition_query_lost: bool,
-    pub hud_cpu_present_ns: Option<u64>,
-    pub hud_gpu_compose_ns: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GpuTimingStatus {
-    Measured,
-    #[default]
-    IncompleteWindow,
-    MissingQuery,
-    NoCommonDomain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +196,17 @@ pub struct PresentSample {
     pub urgent_links: u64,
     pub hold_ns: u64,
     pub timing: PresentTiming,
+}
+
+impl PresentSample {
+    pub fn work(&self) -> pengvin_core::measurement::PresentWork {
+        pengvin_core::measurement::PresentWork {
+            draws: self.draws,
+            urgent_compiles: self.urgent_compiles,
+            urgent_links: self.urgent_links,
+            hold_ns: self.hold_ns,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,7 +565,7 @@ impl PresentAttempt {
         hud: PresentMetrics,
     ) {
         self.finish(
-            Some(PresentOutcome::from_wsi(result)),
+            Some(wsi_outcome(result)),
             composition,
             common_clock,
             hud,
@@ -633,83 +692,37 @@ impl QueryKey {
     }
 }
 
-type ResetQueryPool = unsafe extern "system" fn(VkDevice, VkQueryPool, u32, u32);
-
 pub struct CompositionClock {
+    ctx: &'static VkContext,
     valid_bits: u32,
-    reset: ResetQueryPool,
+    reset: PFN_vkResetQueryPool,
 }
 
 impl CompositionClock {
-    pub fn for_queue(ctx: &VkContext, queue_family: u32) -> Option<Self> {
-        let inst = &ctx.inst;
-        let mut vk12: VkPhysicalDeviceVulkan12Features = unsafe { std::mem::zeroed() };
-        vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        let mut features: VkPhysicalDeviceFeatures2 = unsafe { std::mem::zeroed() };
-        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        features.pNext = (&mut vk12 as *mut VkPhysicalDeviceVulkan12Features).cast();
-        unsafe { (inst.get_physical_device_features2)(ctx.physical_device, &mut features) };
-        if vk12.hostQueryReset == 0
-            || !ctx.timestamp_period_ns.is_finite()
-            || ctx.timestamp_period_ns <= 0.0
-        {
+    pub fn for_queue(ctx: &'static VkContext, queue_family: u32) -> Option<Self> {
+        let period = ctx.properties.limits.timestamp_period;
+        let valid_bits = ctx.timestamp_bits(queue_family);
+        if !ctx.host_query_reset || !period.is_finite() || period <= 0.0 || !(1..=64).contains(&valid_bits) {
             return None;
         }
-        let mut count = 0;
-        unsafe {
-            (inst.get_physical_device_queue_family_properties)(
-                ctx.physical_device,
-                &mut count,
-                std::ptr::null_mut(),
-            )
-        };
-        let mut families = vec![VkQueueFamilyProperties::default(); count as usize];
-        unsafe {
-            (inst.get_physical_device_queue_family_properties)(
-                ctx.physical_device,
-                &mut count,
-                families.as_mut_ptr(),
-            )
-        };
-        let valid_bits = families.get(queue_family as usize)?.timestampValidBits;
-        if !(1..=64).contains(&valid_bits) {
-            return None;
-        }
-        let reset =
-            unsafe { load_device_fn(inst.get_device_proc_addr, ctx.device, c"vkResetQueryPool") }?;
-        Some(Self { valid_bits, reset })
+        Some(Self { ctx, valid_bits, reset: ctx.dev.reset_query_pool? })
     }
 
-    pub fn allocate(&self, ctx: &'static VkContext) -> Option<Arc<CompositionQuery>> {
-        self.allocate_queries(ctx, 2)
+    pub fn allocate(&self) -> Option<Arc<CompositionQuery>> {
+        self.allocate_queries(2)
     }
 
-    pub(crate) fn allocate_present(&self, ctx: &'static VkContext) -> Option<Arc<CompositionQuery>> {
-        self.allocate_queries(ctx, 4)
+    pub(crate) fn allocate_present(&self) -> Option<Arc<CompositionQuery>> {
+        self.allocate_queries(4)
     }
 
-    fn allocate_queries(&self, ctx: &'static VkContext, count: u32) -> Option<Arc<CompositionQuery>> {
-        let info = VkQueryPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            queryType: VK_QUERY_TYPE_TIMESTAMP,
-            queryCount: count,
-            pipelineStatistics: 0,
-        };
-        let mut pool = VK_NULL_HANDLE;
-        let result =
-            unsafe { (ctx.dev.create_query_pool)(ctx.device, &info, std::ptr::null(), &mut pool) };
-        (result == VK_SUCCESS).then(|| {
-            Arc::new(CompositionQuery {
-                key: QueryKey { generation: 0, present_id: 0 },
-                observed: AtomicBool::new(false),
-                ctx,
-                pool,
-                count,
-                valid_bits: self.valid_bits,
-            })
-        })
+    fn allocate_queries(&self, count: u32) -> Option<Arc<CompositionQuery>> {
+        Some(Arc::new(CompositionQuery {
+            key: QueryKey { generation: 0, present_id: 0 },
+            observed: AtomicBool::new(false),
+            stamps: Timestamps::new(self.ctx, count).ok()?,
+            valid_bits: self.valid_bits,
+        }))
     }
 
     pub fn reset(&self, query: &mut CompositionQuery, epoch: u64) {
@@ -726,20 +739,22 @@ impl CompositionClock {
         }
         query.key = key;
         *query.observed.get_mut() = false;
-        unsafe { (self.reset)(query.ctx.device, query.pool, 0, query.count) };
+        query.stamps.reset(self.reset);
     }
 }
 
 pub struct CompositionQuery {
     key: QueryKey,
     observed: AtomicBool,
-    ctx: &'static VkContext,
-    pub pool: VkQueryPool,
-    count: u32,
+    stamps: Timestamps,
     valid_bits: u32,
 }
 
 impl CompositionQuery {
+    pub fn pool(&self) -> VkQueryPool {
+        self.stamps.raw
+    }
+
     pub(crate) fn duration_ns(&self, elapsed_ns: u64) -> Result<Option<u64>, ()> {
         self.read(self.key, 0, elapsed_ns)
     }
@@ -749,7 +764,7 @@ impl CompositionQuery {
             let Some(stamps) = self.read_values(first)? else {
                 return Ok(None);
             };
-            timestamp_span(stamps, self.valid_bits, f64::from(self.ctx.timestamp_period_ns), elapsed_ns)
+            timestamp_span(stamps, self.valid_bits, f64::from(self.stamps.ctx.properties.limits.timestamp_period), elapsed_ns)
                 .map(Some)
                 .ok_or(())
         })
@@ -757,18 +772,7 @@ impl CompositionQuery {
 
     fn read_values(&self, first: u32) -> Result<Option<[u64; 2]>, ()> {
         let mut stamps = [0u64; 2];
-        let result = unsafe {
-            (self.ctx.dev.get_query_pool_results)(
-                self.ctx.device,
-                self.pool,
-                first,
-                2,
-                size_of_val(&stamps),
-                stamps.as_mut_ptr().cast(),
-                size_of::<u64>() as u64,
-                VK_QUERY_RESULT_64_BIT,
-            )
-        };
+        let result = self.stamps.read(first, &mut stamps, 0);
         if result != VK_NOT_READY {
             self.observed.store(true, Ordering::Relaxed);
         }
@@ -777,12 +781,6 @@ impl CompositionQuery {
             VK_NOT_READY => Ok(None),
             _ => Err(()),
         }
-    }
-}
-
-impl Drop for CompositionQuery {
-    fn drop(&mut self) {
-        unsafe { (self.ctx.dev.destroy_query_pool)(self.ctx.device, self.pool, std::ptr::null()) };
     }
 }
 
@@ -897,7 +895,7 @@ impl TitleQuery {
             graphics: self.graphics,
             submitted_ns: self.submitted_ns,
             valid_bits: query.valid_bits,
-            period_ns: f64::from(query.ctx.timestamp_period_ns),
+            period_ns: f64::from(query.stamps.ctx.properties.limits.timestamp_period),
         }))
     }
 }
@@ -1299,7 +1297,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// Device method (slot 78): a frame every `length` microseconds, as the title asks; PengVIn's own interval, when its
-/// settings ask one, in its place ([`asked`]). The period is how many intervals a frame may take to reach the screen,
+/// settings ask one, in its place. The period is how many intervals a frame may take to reach the screen,
 /// not part of the rate.
 pub extern "win64" fn set_interval(
     _: This,
@@ -1310,7 +1308,6 @@ pub extern "win64" fn set_interval(
 ) -> HRESULT {
     let policy = crate::pacing::policy();
     policy.set_frame_interval(length);
-    policy.set_asked(asked().map(|d| d.as_nanos() as u64));
     tracing::info!(interval_ns = policy.interval(), title_us = length, period, "frame interval");
     S_OK
 }
@@ -1430,7 +1427,7 @@ mod tests {
         };
         present(
             &mut sampler,
-            PresentOutcome::from_wsi(VK_SUCCESS),
+            wsi_outcome(VK_SUCCESS),
             1_010,
             207,
             3,
@@ -1441,7 +1438,7 @@ mod tests {
         sampler.urgent_work(UrgentWork::Link, 1_021);
         present(
             &mut sampler,
-            PresentOutcome::from_wsi(VK_ERROR_OUT_OF_DATE_KHR),
+            wsi_outcome(VK_ERROR_OUT_OF_DATE_KHR),
             1_020,
             215,
             8,
@@ -1449,7 +1446,7 @@ mod tests {
         let refused = sampler.drain(1_020, false);
         present(
             &mut sampler,
-            PresentOutcome::from_wsi(VK_SUBOPTIMAL_KHR),
+            wsi_outcome(VK_SUBOPTIMAL_KHR),
             1_030,
             221,
             1,

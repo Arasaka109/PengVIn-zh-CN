@@ -1,16 +1,17 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::cell::RefCell;
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::frame::{CompositionClock, CompositionQuery};
+use crate::vk::{Submission, SubmitBatch};
 use pengvin_probe::{Condvar, Mutex};
+use pengvin_shader::{HwStage, ShaderOptions, spirv::StageInputs};
 use smallvec::SmallVec;
 
-use crate::vk::ffi::VkPhysicalDeviceSubgroupSizeControlProperties;
-use crate::vk::ffi::VkShaderEXT;
+pub(crate) use crate::vk::ffi::*;
 
 mod families;
 mod timestamps;
@@ -134,890 +135,9 @@ impl Drop for CompilePermit {
     }
 }
 
-
-pub(crate) type VkDevice = usize;
-pub(crate) type VkQueue = usize;
-pub(crate) type VkCommandBuffer = usize;
-pub(crate) type VkCommandPool = u64;
-pub(crate) type VkSemaphore = u64;
-pub(crate) type VkBuffer = u64;
-pub(crate) type VkImage = u64;
-pub(crate) type VkImageView = u64;
-pub(crate) type VkSampler = u64;
-pub(crate) type VkPipelineLayout = u64;
-pub(crate) type VkQueryPool = u64;
-pub(crate) type VkResult = i32;
-pub(crate) type VkFormat = u32;
-pub(crate) type VkImageLayout = u32;
-pub(crate) type VkPipelineStageFlags2 = u64;
-pub(crate) type VkAccessFlags2 = u64;
-
-pub(crate) const VK_SUCCESS: VkResult = 0;
-pub(crate) const VK_NULL_HANDLE: u64 = 0;
-
-pub(crate) const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
-pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
-pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
-pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
-pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: u32 = 1_000_207_002;
-pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: u32 = 1_000_207_004;
-pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO: u32 = 1_000_207_005;
-pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
-pub(crate) const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
-pub(crate) const VK_STRUCTURE_TYPE_RENDERING_INFO: u32 = 1_000_044_000;
-pub(crate) const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1_000_044_001;
-pub(crate) const VK_STRUCTURE_TYPE_MEMORY_BARRIER_2: u32 = 1_000_314_000;
-pub(crate) const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1_000_314_001;
-pub(crate) const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1_000_314_002;
-pub(crate) const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1_000_314_003;
-pub(crate) const VK_STRUCTURE_TYPE_SUBMIT_INFO_2: u32 = 1_000_314_004;
-pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_314_005;
-pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: u32 = 1_000_314_006;
-pub(crate) const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
-
-pub(crate) const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 1 << 1;
-pub(crate) const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
-pub(crate) const VK_COMMAND_BUFFER_LEVEL_SECONDARY: u32 = 1;
-pub(crate) const VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: u32 = 1 << 2;
-
-pub(crate) const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
-pub(crate) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
-
-pub(crate) const VK_SHADER_STAGE_VERTEX_BIT: u32 = 0x0000_0001;
-pub(crate) const VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT: u32 = 0x0000_0002;
-pub(crate) const VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: u32 = 0x0000_0004;
-pub(crate) const VK_SHADER_STAGE_GEOMETRY_BIT: u32 = 0x0000_0008;
-pub(crate) const VK_SHADER_STAGE_FRAGMENT_BIT: u32 = 0x0000_0010;
-pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
-pub(crate) const VK_SHADER_STAGE_ALL: u32 = 0x7FFF_FFFF;
-pub(crate) const VK_SHADER_STAGE_TASK_BIT_EXT: u32 = 0x0000_0040;
-pub(crate) const VK_SHADER_STAGE_MESH_BIT_EXT: u32 = 0x0000_0080;
-
-pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: VkImageLayout = 0;
-pub(crate) const VK_IMAGE_LAYOUT_GENERAL: VkImageLayout = 1;
-pub(crate) const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: VkImageLayout = 2;
-pub(crate) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: VkImageLayout = 3;
-pub(crate) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: VkImageLayout = 4;
-pub(crate) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: VkImageLayout = 5;
-pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: VkImageLayout = 6;
-pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: VkImageLayout = 7;
-
-pub(crate) const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 1 << 0;
-pub(crate) const VK_IMAGE_ASPECT_DEPTH_BIT: u32 = 1 << 1;
-pub(crate) const VK_IMAGE_ASPECT_STENCIL_BIT: u32 = 1 << 2;
-
-pub(crate) const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
-pub(crate) const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
-pub(crate) const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
-
-pub(crate) const VK_PIPELINE_STAGE_2_NONE: VkPipelineStageFlags2 = 0;
-pub(crate) const VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT: VkPipelineStageFlags2 = 1 << 0;
-pub(crate) const VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT: VkPipelineStageFlags2 = 1 << 1;
-pub(crate) const VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT: VkPipelineStageFlags2 = 1 << 3;
-pub(crate) const VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT: VkPipelineStageFlags2 = 1 << 7;
-pub(crate) const VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT: VkPipelineStageFlags2 = 1 << 8;
-pub(crate) const VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT: VkPipelineStageFlags2 = 1 << 9;
-pub(crate) const VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT: VkPipelineStageFlags2 = 1 << 10;
-pub(crate) const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: VkPipelineStageFlags2 = 1 << 11;
-pub(crate) const VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT: VkPipelineStageFlags2 = 1 << 12;
-pub(crate) const VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT: VkPipelineStageFlags2 = 1 << 13;
-pub(crate) const VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT: VkPipelineStageFlags2 = 1 << 15;
-pub(crate) const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: VkPipelineStageFlags2 = 1 << 16;
-pub(crate) const VK_PIPELINE_STAGE_2_COPY_BIT: VkPipelineStageFlags2 = 1 << 32;
-pub(crate) const VK_PIPELINE_STAGE_2_RESOLVE_BIT: VkPipelineStageFlags2 = 1 << 33;
-pub(crate) const VK_PIPELINE_STAGE_2_CLEAR_BIT: VkPipelineStageFlags2 = 1 << 35;
-pub(crate) const VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT: VkPipelineStageFlags2 = 1 << 36;
-pub(crate) const VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT: VkPipelineStageFlags2 = 1 << 37;
-pub(crate) const VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkPipelineStageFlags2 =
-    1 << 25;
-
-pub(crate) const VK_ACCESS_2_NONE: VkAccessFlags2 = 0;
-pub(crate) const VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT: VkAccessFlags2 = 1 << 0;
-pub(crate) const VK_ACCESS_2_INDEX_READ_BIT: VkAccessFlags2 = 1 << 1;
-pub(crate) const VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT: VkAccessFlags2 = 1 << 2;
-pub(crate) const VK_ACCESS_2_UNIFORM_READ_BIT: VkAccessFlags2 = 1 << 3;
-pub(crate) const VK_ACCESS_2_SHADER_READ_BIT: VkAccessFlags2 = 1 << 5;
-pub(crate) const VK_ACCESS_2_SHADER_WRITE_BIT: VkAccessFlags2 = 1 << 6;
-pub(crate) const VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT: VkAccessFlags2 = 1 << 7;
-pub(crate) const VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT: VkAccessFlags2 = 1 << 8;
-pub(crate) const VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT: VkAccessFlags2 = 1 << 9;
-pub(crate) const VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: VkAccessFlags2 = 1 << 10;
-pub(crate) const VK_ACCESS_2_TRANSFER_READ_BIT: VkAccessFlags2 = 1 << 11;
-pub(crate) const VK_ACCESS_2_TRANSFER_WRITE_BIT: VkAccessFlags2 = 1 << 12;
-pub(crate) const VK_ACCESS_2_MEMORY_READ_BIT: VkAccessFlags2 = 1 << 15;
-pub(crate) const VK_ACCESS_2_MEMORY_WRITE_BIT: VkAccessFlags2 = 1 << 16;
-pub(crate) const VK_ACCESS_2_SHADER_SAMPLED_READ_BIT: VkAccessFlags2 = 1 << 32;
-pub(crate) const VK_ACCESS_2_SHADER_STORAGE_READ_BIT: VkAccessFlags2 = 1 << 33;
-pub(crate) const VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT: VkAccessFlags2 = 1 << 34;
-
-pub(crate) const VK_INDEX_TYPE_UINT16: u32 = 0;
-pub(crate) const VK_INDEX_TYPE_UINT32: u32 = 1;
-pub(crate) const VK_INDEX_TYPE_UINT8: u32 = 1_000_265_000;
-
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_POINT_LIST: u32 = 0;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_LINE_LIST: u32 = 1;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: u32 = 2;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: u32 = 4;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: u32 = 6;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: u32 = 7;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: u32 = 8;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: u32 = 9;
-pub(crate) const VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: u32 = 10;
-pub(crate) use crate::vk::ffi::VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV;
-
-pub(crate) const VK_STENCIL_FACE_FRONT_BIT: u32 = 1;
-pub(crate) const VK_STENCIL_FACE_BACK_BIT: u32 = 2;
-
-pub(crate) const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
-pub(crate) const VK_SEMAPHORE_WAIT_ANY_BIT: u32 = 1;
-pub(crate) const VK_QUEUE_FAMILY_IGNORED: u32 = !0u32;
-
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkExtent2D {
-    pub width: u32,
-    pub height: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkExtent3D {
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkOffset2D {
-    pub x: i32,
-    pub y: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkOffset3D {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkRect2D {
-    pub offset: VkOffset2D,
-    pub extent: VkExtent2D,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkViewport {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub min_depth: f32,
-    pub max_depth: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) union VkClearColorValue {
-    pub float32: [f32; 4],
-    pub int32: [i32; 4],
-    pub uint32: [u32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct VkClearDepthStencilValue {
-    pub depth: f32,
-    pub stencil: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) union VkClearValue {
-    pub color: VkClearColorValue,
-    pub depth_stencil: VkClearDepthStencilValue,
-}
-
-impl Default for VkClearValue {
-    fn default() -> Self {
-        Self {
-            color: VkClearColorValue { float32: [0.0; 4] },
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkImageSubresourceRange {
-    pub aspect_mask: u32,
-    pub base_mip_level: u32,
-    pub level_count: u32,
-    pub base_array_layer: u32,
-    pub layer_count: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkImageSubresourceLayers {
-    pub aspect_mask: u32,
-    pub mip_level: u32,
-    pub base_array_layer: u32,
-    pub layer_count: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkRenderingAttachmentInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub image_view: VkImageView,
-    pub image_layout: VkImageLayout,
-    pub resolve_mode: u32,
-    pub resolve_image_view: VkImageView,
-    pub resolve_image_layout: VkImageLayout,
-    pub load_op: u32,
-    pub store_op: u32,
-    pub clear_value: VkClearValue,
-}
-
-#[repr(C)]
-pub(crate) struct VkRenderingInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub render_area: VkRect2D,
-    pub layer_count: u32,
-    pub view_mask: u32,
-    pub color_attachment_count: u32,
-    pub p_color_attachments: *const VkRenderingAttachmentInfo,
-    pub p_depth_attachment: *const VkRenderingAttachmentInfo,
-    pub p_stencil_attachment: *const VkRenderingAttachmentInfo,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkMemoryBarrier2 {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub src_stage_mask: VkPipelineStageFlags2,
-    pub src_access_mask: VkAccessFlags2,
-    pub dst_stage_mask: VkPipelineStageFlags2,
-    pub dst_access_mask: VkAccessFlags2,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkBufferMemoryBarrier2 {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub src_stage_mask: VkPipelineStageFlags2,
-    pub src_access_mask: VkAccessFlags2,
-    pub dst_stage_mask: VkPipelineStageFlags2,
-    pub dst_access_mask: VkAccessFlags2,
-    pub src_queue_family_index: u32,
-    pub dst_queue_family_index: u32,
-    pub buffer: VkBuffer,
-    pub offset: u64,
-    pub size: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkImageMemoryBarrier2 {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub src_stage_mask: VkPipelineStageFlags2,
-    pub src_access_mask: VkAccessFlags2,
-    pub dst_stage_mask: VkPipelineStageFlags2,
-    pub dst_access_mask: VkAccessFlags2,
-    pub old_layout: VkImageLayout,
-    pub new_layout: VkImageLayout,
-    pub src_queue_family_index: u32,
-    pub dst_queue_family_index: u32,
-    pub image: VkImage,
-    pub subresource_range: VkImageSubresourceRange,
-}
-
-#[repr(C)]
-pub(crate) struct VkDependencyInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub dependency_flags: u32,
-    pub memory_barrier_count: u32,
-    pub p_memory_barriers: *const VkMemoryBarrier2,
-    pub buffer_memory_barrier_count: u32,
-    pub p_buffer_memory_barriers: *const VkBufferMemoryBarrier2,
-    pub image_memory_barrier_count: u32,
-    pub p_image_memory_barriers: *const VkImageMemoryBarrier2,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkBufferCopy {
-    pub src_offset: u64,
-    pub dst_offset: u64,
-    pub size: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkBufferImageCopy {
-    pub buffer_offset: u64,
-    pub buffer_row_length: u32,
-    pub buffer_image_height: u32,
-    pub image_subresource: VkImageSubresourceLayers,
-    pub image_offset: VkOffset3D,
-    pub image_extent: VkExtent3D,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkImageCopy {
-    pub src_subresource: VkImageSubresourceLayers,
-    pub src_offset: VkOffset3D,
-    pub dst_subresource: VkImageSubresourceLayers,
-    pub dst_offset: VkOffset3D,
-    pub extent: VkExtent3D,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkImageResolve {
-    pub src_subresource: VkImageSubresourceLayers,
-    pub src_offset: VkOffset3D,
-    pub dst_subresource: VkImageSubresourceLayers,
-    pub dst_offset: VkOffset3D,
-    pub extent: VkExtent3D,
-}
-
-#[repr(C)]
-struct VkCommandPoolCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    queue_family_index: u32,
-}
-
-#[repr(C)]
-struct VkCommandBufferAllocateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    command_pool: VkCommandPool,
-    level: u32,
-    command_buffer_count: u32,
-}
-
-#[repr(C)]
-struct VkCommandBufferBeginInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    p_inheritance_info: *const c_void,
-}
-
-#[repr(C)]
-struct VkSemaphoreTypeCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    semaphore_type: u32,
-    initial_value: u64,
-}
-
-#[repr(C)]
-struct VkSemaphoreCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-}
-
-#[repr(C)]
-struct VkSemaphoreWaitInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    semaphore_count: u32,
-    p_semaphores: *const VkSemaphore,
-    p_values: *const u64,
-}
-
-#[repr(C)]
-struct VkSemaphoreSignalInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    semaphore: VkSemaphore,
-    value: u64,
-}
-
-#[repr(C)]
-struct VkSemaphoreSubmitInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    semaphore: VkSemaphore,
-    value: u64,
-    stage_mask: VkPipelineStageFlags2,
-    device_index: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VkCommandBufferSubmitInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    command_buffer: VkCommandBuffer,
-    device_mask: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VkSubmitInfo2 {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    wait_semaphore_info_count: u32,
-    p_wait_semaphore_infos: *const VkSemaphoreSubmitInfo,
-    command_buffer_info_count: u32,
-    p_command_buffer_infos: *const VkCommandBufferSubmitInfo,
-    signal_semaphore_info_count: u32,
-    p_signal_semaphore_infos: *const VkSemaphoreSubmitInfo,
-}
-
-#[repr(C)]
-struct VkPushConstantRange {
-    stage_flags: u32,
-    offset: u32,
-    size: u32,
-}
-
-#[repr(C)]
-struct VkPipelineLayoutCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    set_layout_count: u32,
-    p_set_layouts: *const u64,
-    push_constant_range_count: u32,
-    p_push_constant_ranges: *const VkPushConstantRange,
-}
-
-#[repr(C)]
-struct VkShaderModuleCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    code_size: usize,
-    p_code: *const u32,
-}
-
 const SHARED_PUSH_RANGE_BYTES: u32 = 256;
-const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 =
-    1_000_225_001;
 
-#[repr(C)]
-struct VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    required_subgroup_size: u32,
-}
-
-#[repr(C)]
-struct VkShaderModuleIdentifier {
-    s_type: u32,
-    p_next: *mut c_void,
-    identifier_size: u32,
-    identifier: [u8; 32],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkStencilOpState {
-    pub fail_op: u32,
-    pub pass_op: u32,
-    pub depth_fail_op: u32,
-    pub compare_op: u32,
-    pub compare_mask: u32,
-    pub write_mask: u32,
-    pub reference: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkPipelineColorBlendAttachmentState {
-    pub blend_enable: u32,
-    pub src_color_blend_factor: u32,
-    pub dst_color_blend_factor: u32,
-    pub color_blend_op: u32,
-    pub src_alpha_blend_factor: u32,
-    pub dst_alpha_blend_factor: u32,
-    pub alpha_blend_op: u32,
-    pub color_write_mask: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct VkComponentMapping {
-    pub r: u32,
-    pub g: u32,
-    pub b: u32,
-    pub a: u32,
-}
-
-#[repr(C)]
-struct VkImageViewCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    image: VkImage,
-    view_type: u32,
-    format: VkFormat,
-    components: VkComponentMapping,
-    subresource_range: VkImageSubresourceRange,
-}
-
-type PfnCreateCommandPool = unsafe extern "system" fn(
-    VkDevice,
-    *const VkCommandPoolCreateInfo,
-    *const c_void,
-    *mut VkCommandPool,
-) -> VkResult;
-type PfnDestroyCommandPool = unsafe extern "system" fn(VkDevice, VkCommandPool, *const c_void);
-type PfnResetCommandPool = unsafe extern "system" fn(VkDevice, VkCommandPool, u32) -> VkResult;
-type PfnAllocateCommandBuffers = unsafe extern "system" fn(
-    VkDevice,
-    *const VkCommandBufferAllocateInfo,
-    *mut VkCommandBuffer,
-) -> VkResult;
-type PfnBeginCommandBuffer =
-    unsafe extern "system" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult;
-type PfnEndCommandBuffer = unsafe extern "system" fn(VkCommandBuffer) -> VkResult;
-type PfnResetCommandBuffer = unsafe extern "system" fn(VkCommandBuffer, u32) -> VkResult;
-type PfnFreeCommandBuffers = unsafe extern "system" fn(VkDevice, VkCommandPool, u32, *const VkCommandBuffer);
-type PfnTrimCommandPool = unsafe extern "system" fn(VkDevice, VkCommandPool, u32);
-type PfnQueueSubmit2 =
-    unsafe extern "system" fn(VkQueue, u32, *const VkSubmitInfo2, u64) -> VkResult;
-type PfnCreateSemaphore = unsafe extern "system" fn(
-    VkDevice,
-    *const VkSemaphoreCreateInfo,
-    *const c_void,
-    *mut VkSemaphore,
-) -> VkResult;
-type PfnDestroySemaphore = unsafe extern "system" fn(VkDevice, VkSemaphore, *const c_void);
-type PfnGetSemaphoreCounterValue =
-    unsafe extern "system" fn(VkDevice, VkSemaphore, *mut u64) -> VkResult;
-type PfnSignalSemaphore =
-    unsafe extern "system" fn(VkDevice, *const VkSemaphoreSignalInfo) -> VkResult;
-type PfnWaitSemaphores =
-    unsafe extern "system" fn(VkDevice, *const VkSemaphoreWaitInfo, u64) -> VkResult;
-type PfnCreatePipelineLayout = unsafe extern "system" fn(
-    VkDevice,
-    *const VkPipelineLayoutCreateInfo,
-    *const c_void,
-    *mut VkPipelineLayout,
-) -> VkResult;
-type PfnGetShaderModuleCreateInfoIdentifier = unsafe extern "system" fn(
-    VkDevice,
-    *const VkShaderModuleCreateInfo,
-    *mut VkShaderModuleIdentifier,
-);
-type PfnCreateImageView = unsafe extern "system" fn(
-    VkDevice,
-    *const VkImageViewCreateInfo,
-    *const c_void,
-    *mut VkImageView,
-) -> VkResult;
-type PfnDestroyImageView = unsafe extern "system" fn(VkDevice, VkImageView, *const c_void);
-
-type PfnCmdBeginRendering = unsafe extern "system" fn(VkCommandBuffer, *const VkRenderingInfo);
-type PfnCmdEndRendering = unsafe extern "system" fn(VkCommandBuffer);
-type PfnCmdPushConstants =
-    unsafe extern "system" fn(VkCommandBuffer, VkPipelineLayout, u32, u32, u32, *const c_void);
-type PfnCmdDraw = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, u32);
-type PfnCmdDrawIndexed = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, i32, u32);
-type PfnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
-type PfnCmdDrawMeshTasksEXT = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
-pub(super) type PfnCmdBufferScope = unsafe extern "system" fn(VkCommandBuffer, *const VkMemoryBarrier2) -> u32;
-type PfnCmdPipelineBarrier2 = unsafe extern "system" fn(VkCommandBuffer, *const VkDependencyInfo);
-type PfnCmdSetViewportWithCount =
-    unsafe extern "system" fn(VkCommandBuffer, u32, *const VkViewport);
-type PfnCmdSetScissorWithCount = unsafe extern "system" fn(VkCommandBuffer, u32, *const VkRect2D);
-pub(crate) type PfnCmdSetPrimitiveTopology = unsafe extern "system" fn(VkCommandBuffer, u32);
-pub(crate) type PfnCmdSetU32 = unsafe extern "system" fn(VkCommandBuffer, u32);
-type PfnCmdSetPrimitiveRestartEnable = unsafe extern "system" fn(VkCommandBuffer, u32);
-type PfnCmdSetBlendConstants = unsafe extern "system" fn(VkCommandBuffer, *const [f32; 4]);
-type PfnCmdSetStencilReference = unsafe extern "system" fn(VkCommandBuffer, u32, u32);
-type PfnCmdSetDepthBounds = unsafe extern "system" fn(VkCommandBuffer, f32, f32);
-type PfnCmdSetDepthBoundsTestEnable = unsafe extern "system" fn(VkCommandBuffer, u32);
-type PfnCmdSetDepthBias = unsafe extern "system" fn(VkCommandBuffer, f32, f32, f32);
-pub(crate) type PfnCmdSetFaceU32 = unsafe extern "system" fn(VkCommandBuffer, u32, u32);
-pub(crate) type PfnCmdSetStencilOp = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, u32, u32);
-pub(crate) type PfnCmdSetSampleMask = unsafe extern "system" fn(VkCommandBuffer, u32, *const u32);
-pub(crate) type PfnCmdSetColorU32s = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const u32);
-pub(crate) type PfnCmdSetColorBlendEquation = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const [u32; 6]);
-type PfnCmdCopyBuffer =
-    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy);
-type PfnCmdFillBuffer = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64, u64, u32);
-type PfnCmdCopyBufferToImage = unsafe extern "system" fn(
-    VkCommandBuffer,
-    VkBuffer,
-    VkImage,
-    VkImageLayout,
-    u32,
-    *const VkBufferImageCopy,
-);
-type PfnCmdCopyImageToBuffer = unsafe extern "system" fn(
-    VkCommandBuffer,
-    VkImage,
-    VkImageLayout,
-    VkBuffer,
-    u32,
-    *const VkBufferImageCopy,
-);
-type PfnCmdCopyImage = unsafe extern "system" fn(
-    VkCommandBuffer,
-    VkImage,
-    VkImageLayout,
-    VkImage,
-    VkImageLayout,
-    u32,
-    *const VkImageCopy,
-);
-type PfnCmdResolveImage = unsafe extern "system" fn(
-    VkCommandBuffer,
-    VkImage,
-    VkImageLayout,
-    VkImage,
-    VkImageLayout,
-    u32,
-    *const VkImageResolve,
-);
-type PfnCmdClearColorImage = unsafe extern "system" fn(
-    VkCommandBuffer,
-    VkImage,
-    VkImageLayout,
-    *const VkClearColorValue,
-    u32,
-    *const VkImageSubresourceRange,
-);
-type PfnCmdClearAttachments = unsafe extern "system" fn(
-    VkCommandBuffer,
-    u32,
-    *const VkClearAttachment,
-    u32,
-    *const VkClearRect,
-);
-
-pub(crate) const VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR: u32 = 1_000_318_000;
-pub(crate) const VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR: u32 = 1_000_318_001;
-pub(crate) const VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR: u32 = 1_000_318_002;
-pub(crate) const VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR: u32 = 1_000_318_003;
-pub(crate) const VK_STRUCTURE_TYPE_BIND_INDEX_BUFFER_3_INFO_KHR: u32 = 1_000_318_007;
-pub(crate) const VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR: u32 = 1_000_318_009;
-pub(crate) const VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR: u32 = 1_000_318_010;
-pub(crate) const VK_STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR: u32 = 1_000_318_011;
 pub(crate) const TITLE_ADDRESS: u32 = 0x0000_0008;
-pub(crate) const VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD: u32 = 1_000_318_014;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkDeviceAddressRange {
-    pub address: u64,
-    pub size: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VkStridedDeviceAddressRange {
-    pub address: u64,
-    pub size: u64,
-    pub stride: u64,
-}
-
-#[repr(C)]
-pub(crate) struct VkBindIndexBuffer3Info {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub range: VkDeviceAddressRange,
-    pub flags: u32,
-    pub index_type: u32,
-}
-
-#[repr(C)]
-pub(crate) struct VkDrawIndirect2Info {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub range: VkStridedDeviceAddressRange,
-    pub flags: u32,
-    pub draw_count: u32,
-}
-
-#[repr(C)]
-pub(crate) struct VkDrawIndirectCount2Info {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub range: VkStridedDeviceAddressRange,
-    pub flags: u32,
-    pub count_range: VkDeviceAddressRange,
-    pub count_flags: u32,
-    pub max_draw_count: u32,
-}
-
-#[repr(C)]
-pub(crate) struct VkDispatchIndirect2Info {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub range: VkDeviceAddressRange,
-    pub flags: u32,
-}
-
-#[repr(C)]
-pub(crate) struct VkDeviceMemoryCopy {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub src: VkDeviceAddressRange,
-    pub src_flags: u32,
-    pub dst: VkDeviceAddressRange,
-    pub dst_flags: u32,
-}
-
-#[repr(C)]
-pub(crate) struct VkCopyDeviceMemoryInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub region_count: u32,
-    pub regions: *const VkDeviceMemoryCopy,
-}
-
-#[repr(C)]
-pub(crate) struct VkDeviceMemoryImageCopy {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub range: VkDeviceAddressRange,
-    pub flags: u32,
-    pub row_length: u32,
-    pub image_height: u32,
-    pub subresource: VkImageSubresourceLayers,
-    pub layout: VkImageLayout,
-    pub offset: VkOffset3D,
-    pub extent: VkExtent3D,
-}
-
-#[repr(C)]
-pub(crate) struct VkCopyDeviceMemoryImageInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub image: VkImage,
-    pub region_count: u32,
-    pub regions: *const VkDeviceMemoryImageCopy,
-}
-
-#[repr(C)]
-pub(crate) struct VkMemoryMarkerInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub stage: VkPipelineStageFlags2,
-    pub dst: VkDeviceAddressRange,
-    pub flags: u32,
-    pub marker: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkClearAttachment {
-    pub aspect_mask: u32,
-    pub color_attachment: u32,
-    pub clear_value: VkClearValue,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct VkClearRect {
-    pub rect: VkRect2D,
-    pub base_array_layer: u32,
-    pub layer_count: u32,
-}
-
-type PfnCmdBindIndexBuffer3 = unsafe extern "system" fn(VkCommandBuffer, *const VkBindIndexBuffer3Info);
-type PfnCmdDrawIndirect2 = unsafe extern "system" fn(VkCommandBuffer, *const VkDrawIndirect2Info);
-type PfnCmdDrawIndirectCount2 =
-    unsafe extern "system" fn(VkCommandBuffer, *const VkDrawIndirectCount2Info);
-type PfnCmdDispatchIndirect2 =
-    unsafe extern "system" fn(VkCommandBuffer, *const VkDispatchIndirect2Info);
-type PfnCmdCopyMemory = unsafe extern "system" fn(VkCommandBuffer, *const VkCopyDeviceMemoryInfo);
-type PfnCmdCopyMemoryImage =
-    unsafe extern "system" fn(VkCommandBuffer, *const VkCopyDeviceMemoryImageInfo);
-type PfnCmdUpdateMemory = unsafe extern "system" fn(
-    VkCommandBuffer,
-    *const VkDeviceAddressRange,
-    u32,
-    u64,
-    *const c_void,
-);
-type PfnCmdFillMemory =
-    unsafe extern "system" fn(VkCommandBuffer, *const VkDeviceAddressRange, u32, u32);
-type PfnCmdWriteMarkerToMemory = unsafe extern "system" fn(VkCommandBuffer, *const VkMemoryMarkerInfo);
-
-pub(crate) const VK_QUERY_TYPE_OCCLUSION: u32 = 0;
-pub(crate) const VK_QUERY_TYPE_PIPELINE_STATISTICS: u32 = 1;
-pub(crate) const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
-const TIMESTAMP_PERIOD: usize = 53;
-pub(crate) const VK_QUERY_CONTROL_PRECISE_BIT: u32 = 1;
-pub(crate) const VK_QUERY_RESULT_64_BIT: u32 = 1;
-pub(crate) const VK_QUERY_RESULT_WAIT_BIT: u32 = 2;
-pub(crate) const VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT: VkPipelineStageFlags2 = 1 << 18;
-pub(crate) const VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT: VkAccessFlags2 = 1 << 20;
-pub(crate) const VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_2_EXT: u32 = 1_000_318_012;
-
-#[repr(C)]
-struct VkQueryPoolCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    query_type: u32,
-    query_count: u32,
-    pipeline_statistics: u32,
-}
-
-#[repr(C)]
-pub(crate) struct VkConditionalRenderingBeginInfo2 {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub range: VkDeviceAddressRange,
-    pub address_flags: u32,
-    pub flags: u32,
-}
-
-type PfnCreateQueryPool = unsafe extern "system" fn(
-    VkDevice,
-    *const VkQueryPoolCreateInfo,
-    *const c_void,
-    *mut VkQueryPool,
-) -> VkResult;
-type PfnDestroyQueryPool = unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void);
-type PfnResetQueryPool = unsafe extern "system" fn(VkDevice, VkQueryPool, u32, u32);
-type PfnCmdWriteTimestamp2 = unsafe extern "system" fn(VkCommandBuffer, VkPipelineStageFlags2, VkQueryPool, u32);
-#[cfg(test)]
-type PfnGetQueryPoolResults =
-    unsafe extern "system" fn(VkDevice, VkQueryPool, u32, u32, usize, *mut c_void, u64, u32) -> VkResult;
-type PfnCmdBeginQuery = unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32);
-type PfnCmdEndQuery = unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32);
-type PfnCmdCopyQueryPoolResultsToMemory = unsafe extern "system" fn(
-    VkCommandBuffer,
-    VkQueryPool,
-    u32,
-    u32,
-    *const VkStridedDeviceAddressRange,
-    u32,
-    u32,
-);
-type PfnCmdBeginConditionalRendering2 =
-    unsafe extern "system" fn(VkCommandBuffer, *const VkConditionalRenderingBeginInfo2);
-type PfnCmdEndConditionalRendering = unsafe extern "system" fn(VkCommandBuffer);
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum QueueKind {
@@ -1081,96 +201,6 @@ impl SamplerDesc {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct SpirvTranslateOptions {
-    pub stage: pengvin_shader::HwStage,
-    pub wave64: bool,
-    pub vgprs: u16,
-    pub float_mode: u8,
-    pub user_sgprs: u8,
-    pub lds_bytes: u32,
-    pub threads: [u32; 3],
-    pub mesh_limits: [u32; 3],
-    pub compute_rsrc2: u32,
-    pub ps_input_addr: u32,
-    pub ps_in_control: u32,
-    pub ps_col_format: u32,
-    pub ps_shader_mask: u32,
-    pub ps_z_format: u32,
-    pub db_shader_control: u32,
-    pub vs_pos_format: u32,
-    pub vs_clip_cntl: u32,
-    pub user_sgpr_base: u8,
-    pub vertex_buffer_extents: bool,
-    pub ps_output_kinds: [u8; 8],
-    pub ngg_es_verts: u32,
-    pub payload_bytes: u32,
-    pub mesh_topology: u8,
-    pub mesh_statistics: bool,
-    pub mesh_rows: bool,
-    pub mesh_draws: bool,
-    pub ps_input_cntl: Vec<u32>,
-    pub ps_input_splits: Vec<(u8, u8)>,
-    pub vs_out_config: u32,
-    pub dispatch_threads: bool,
-    pub ps_per_sample: bool,
-    /// The pipeline's blend reads a second source (`SRC1_*`): see `ShaderOptions::ps_dual_source`.
-    pub ps_dual_source: bool,
-    pub table_cbvs: Vec<pengvin_shader::UsedResource>,
-    pub variants: Option<pengvin_shader::Variants>,
-    pub pixel_offsets: Option<pengvin_shader::spirv::PixelOffsets>,
-    pub mesh_offset: Option<pengvin_shader::spirv::MeshOffset>,
-    pub pixel_reads: Option<[u64; 4]>,
-    pub(super) native_override: Option<super::native::Module>,
-    pub(super) generic_compute: bool,
-}
-
-impl Default for SpirvTranslateOptions {
-    fn default() -> Self {
-        Self {
-            stage: pengvin_shader::HwStage::Cs,
-            wave64: true,
-            vgprs: 0,
-            float_mode: pengvin_shader::native::FLOAT_MODE,
-            user_sgprs: 30,
-            lds_bytes: 0,
-            threads: [1, 1, 1],
-            mesh_limits: [0; 3],
-            compute_rsrc2: 0,
-            ps_input_addr: 0,
-            ps_in_control: 0,
-            ps_col_format: 0,
-            ps_shader_mask: 0,
-            ps_z_format: 0,
-            db_shader_control: 0,
-            vs_pos_format: 0,
-            vs_clip_cntl: 0,
-            user_sgpr_base: 0,
-            vertex_buffer_extents: false,
-            ps_output_kinds: [0; 8],
-            ngg_es_verts: 0,
-            payload_bytes: 0,
-            mesh_topology: 2,
-            mesh_statistics: false,
-            mesh_rows: false,
-            mesh_draws: false,
-            ps_input_cntl: Vec::new(),
-            ps_input_splits: Vec::new(),
-            vs_out_config: 0,
-            dispatch_threads: false,
-            ps_per_sample: false,
-            ps_dual_source: false,
-            table_cbvs: Vec::new(),
-            variants: None,
-            pixel_offsets: None,
-            mesh_offset: None,
-            pixel_reads: None,
-            native_override: None,
-            generic_compute: false,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NativeImageHandle {
     pub image: VkImage,
@@ -1182,136 +212,6 @@ pub(crate) struct NativeImageHandle {
     pub array_layers: u32,
     pub samples: u32,
     pub dimension: u32,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct GraphicsPipelineDesc {
-    pub polygon_mode: u32,
-    pub depth_clamp: bool,
-    pub conservative: bool,
-    pub depth_bias: bool,
-    pub depth_test: bool,
-    pub depth_write: bool,
-    pub depth_compare_op: u32,
-    pub stencil_test: bool,
-    pub stencil_front: VkStencilOpState,
-    pub stencil_back: VkStencilOpState,
-    pub alpha_to_coverage: bool,
-    pub logic_op_enable: bool,
-    pub logic_op: u32,
-    pub blend_attachments: Vec<VkPipelineColorBlendAttachmentState>,
-    pub samples: u32,
-    pub sample_mask: u32,
-}
-
-
-pub(crate) struct ShaderObjectFns {
-    pub create_shaders: crate::vk::ffi::PFN_vkCreateShadersEXT,
-    pub destroy_shader: crate::vk::ffi::PFN_vkDestroyShaderEXT,
-    pub get_shader_binary_data: crate::vk::ffi::PFN_vkGetShaderBinaryDataEXT,
-    pub cmd_bind_shaders: crate::vk::ffi::PFN_vkCmdBindShadersEXT,
-    pub cmd_set_vertex_input: crate::vk::ffi::PFN_vkCmdSetVertexInputEXT,
-    pub cmd_set_rasterization_samples: PfnCmdSetU32,
-    pub cmd_set_logic_op: PfnCmdSetU32,
-    pub cmd_set_alpha_to_one_enable: PfnCmdSetU32,
-}
-
-pub(crate) struct VkFns {
-    create_command_pool: PfnCreateCommandPool,
-    destroy_command_pool: PfnDestroyCommandPool,
-    reset_command_pool: PfnResetCommandPool,
-    allocate_command_buffers: PfnAllocateCommandBuffers,
-    begin_command_buffer: PfnBeginCommandBuffer,
-    end_command_buffer: PfnEndCommandBuffer,
-    reset_command_buffer: PfnResetCommandBuffer,
-    free_command_buffers: PfnFreeCommandBuffers,
-    trim_command_pool: PfnTrimCommandPool,
-    queue_submit2: PfnQueueSubmit2,
-    create_semaphore: PfnCreateSemaphore,
-    destroy_semaphore: PfnDestroySemaphore,
-    get_semaphore_counter_value: PfnGetSemaphoreCounterValue,
-    signal_semaphore: PfnSignalSemaphore,
-    wait_semaphores: PfnWaitSemaphores,
-    create_pipeline_layout: PfnCreatePipelineLayout,
-    get_shader_module_create_info_identifier: Option<PfnGetShaderModuleCreateInfoIdentifier>,
-    create_image_view: PfnCreateImageView,
-    destroy_image_view: PfnDestroyImageView,
-
-    pub cmd_begin_rendering: Option<PfnCmdBeginRendering>,
-    pub cmd_end_rendering: Option<PfnCmdEndRendering>,
-    pub cmd_push_constants: PfnCmdPushConstants,
-    pub cmd_draw: PfnCmdDraw,
-    pub cmd_draw_indexed: PfnCmdDrawIndexed,
-    pub cmd_dispatch: PfnCmdDispatch,
-    pub cmd_draw_mesh_tasks_ext: Option<PfnCmdDrawMeshTasksEXT>,
-    pub cmd_pipeline_barrier2: PfnCmdPipelineBarrier2,
-    pub cmd_buffer_scope: Option<PfnCmdBufferScope>,
-    pub cmd_set_viewport_with_count: Option<PfnCmdSetViewportWithCount>,
-    pub cmd_set_scissor_with_count: Option<PfnCmdSetScissorWithCount>,
-    pub cmd_set_primitive_topology: Option<PfnCmdSetPrimitiveTopology>,
-    pub cmd_set_primitive_restart_enable: PfnCmdSetPrimitiveRestartEnable,
-    pub cmd_set_blend_constants: PfnCmdSetBlendConstants,
-    pub cmd_set_cull_mode: PfnCmdSetU32,
-    pub cmd_set_front_face: PfnCmdSetU32,
-    pub cmd_set_stencil_reference: PfnCmdSetStencilReference,
-    pub cmd_set_depth_bounds: PfnCmdSetDepthBounds,
-    pub cmd_set_depth_bounds_test_enable: Option<PfnCmdSetDepthBoundsTestEnable>,
-    pub cmd_set_depth_bias: PfnCmdSetDepthBias,
-    pub cmd_set_stencil_compare_mask: PfnCmdSetFaceU32,
-    pub cmd_set_stencil_write_mask: PfnCmdSetFaceU32,
-    pub cmd_set_stencil_op: PfnCmdSetStencilOp,
-    pub cmd_set_depth_test_enable: PfnCmdSetU32,
-    pub cmd_set_depth_write_enable: PfnCmdSetU32,
-    pub cmd_set_depth_compare_op: PfnCmdSetU32,
-    pub cmd_set_stencil_test_enable: PfnCmdSetU32,
-    pub cmd_set_depth_bias_enable: PfnCmdSetU32,
-    pub cmd_set_polygon_mode: PfnCmdSetU32,
-    pub cmd_set_depth_clamp_enable: PfnCmdSetU32,
-    pub cmd_set_alpha_to_coverage_enable: PfnCmdSetU32,
-    pub cmd_set_logic_op_enable: PfnCmdSetU32,
-    pub cmd_set_sample_mask: PfnCmdSetSampleMask,
-    pub cmd_set_quad_mask: Option<crate::vk::ffi::PFN_vkCmdSetQuadMaskPENGVIN>,
-    pub cmd_set_color_blend_enable: PfnCmdSetColorU32s,
-    pub cmd_set_color_blend_equation: PfnCmdSetColorBlendEquation,
-    pub cmd_set_color_write_mask: PfnCmdSetColorU32s,
-    pub cmd_set_line_width: crate::vk::ffi::PFN_vkCmdSetLineWidth,
-    pub cmd_set_rasterizer_discard_enable: PfnCmdSetU32,
-    pub cmd_set_depth_clip_enable: PfnCmdSetU32,
-    pub cmd_set_conservative_rasterization_mode: Option<PfnCmdSetU32>,
-    pub shader_objects: ShaderObjectFns,
-    pub cmd_copy_buffer: PfnCmdCopyBuffer,
-    pub cmd_fill_buffer: PfnCmdFillBuffer,
-    pub cmd_copy_buffer_to_image: PfnCmdCopyBufferToImage,
-    pub cmd_copy_image_to_buffer: PfnCmdCopyImageToBuffer,
-    pub cmd_copy_image: PfnCmdCopyImage,
-    pub cmd_resolve_image: PfnCmdResolveImage,
-    pub cmd_clear_color_image: PfnCmdClearColorImage,
-    pub cmd_clear_attachments: PfnCmdClearAttachments,
-    pub cmd_bind_index_buffer3: PfnCmdBindIndexBuffer3,
-    pub cmd_draw_indirect2: PfnCmdDrawIndirect2,
-    pub cmd_draw_indexed_indirect2: PfnCmdDrawIndirect2,
-    pub cmd_draw_indirect_count2: PfnCmdDrawIndirectCount2,
-    pub cmd_draw_indexed_indirect_count2: PfnCmdDrawIndirectCount2,
-    pub cmd_dispatch_indirect2: PfnCmdDispatchIndirect2,
-    pub cmd_draw_mesh_tasks_indirect2: Option<PfnCmdDrawIndirect2>,
-    pub cmd_draw_mesh_tasks_indirect_count2: Option<PfnCmdDrawIndirectCount2>,
-    pub cmd_copy_memory: PfnCmdCopyMemory,
-    pub cmd_copy_memory_to_image: PfnCmdCopyMemoryImage,
-    pub cmd_copy_image_to_memory: PfnCmdCopyMemoryImage,
-    pub cmd_update_memory: PfnCmdUpdateMemory,
-    pub cmd_fill_memory: PfnCmdFillMemory,
-    pub cmd_write_marker: PfnCmdWriteMarkerToMemory,
-    create_query_pool: PfnCreateQueryPool,
-    destroy_query_pool: PfnDestroyQueryPool,
-    reset_query_pool: PfnResetQueryPool,
-    cmd_write_timestamp2: Option<PfnCmdWriteTimestamp2>,
-    #[cfg(test)]
-    get_query_pool_results: Option<PfnGetQueryPoolResults>,
-    pub cmd_begin_query: PfnCmdBeginQuery,
-    pub cmd_end_query: PfnCmdEndQuery,
-    pub cmd_copy_query_results: PfnCmdCopyQueryPoolResultsToMemory,
-    pub cmd_begin_conditional_rendering: Option<PfnCmdBeginConditionalRendering2>,
-    pub cmd_end_conditional_rendering: Option<PfnCmdEndConditionalRendering>,
 }
 
 type JobTimes = (std::time::Duration, std::time::Duration);
@@ -1377,63 +277,14 @@ fn given_to_the_compiler(kind: &'static str) {
     }
 }
 
-struct SubmitBatch {
-    waits: SmallVec<[VkSemaphoreSubmitInfo; 4]>,
-    cmds: SmallVec<[VkCommandBufferSubmitInfo; 4]>,
-    signals: SmallVec<[VkSemaphoreSubmitInfo; 2]>,
-}
-
-impl SubmitBatch {
-    fn new(
-        cmds: &[VkCommandBuffer],
-        waits: &[(VkSemaphore, u64)],
-        signals: &[(VkSemaphore, u64)],
-        card_waits: &[(VkSemaphore, u64)],
-    ) -> Self {
-        let semaphore = |&(semaphore, value): &(VkSemaphore, u64)| VkSemaphoreSubmitInfo {
-            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            p_next: std::ptr::null(),
-            semaphore,
-            value,
-            stage_mask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            device_index: 0,
-        };
-        Self {
-            waits: waits.iter().chain(card_waits).map(semaphore).collect(),
-            cmds: cmds.iter().map(|&command_buffer| VkCommandBufferSubmitInfo {
-                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-                p_next: std::ptr::null(),
-                command_buffer,
-                device_mask: 0,
-            }).collect(),
-            signals: signals.iter().map(semaphore).collect(),
-        }
-    }
-
-    fn info(&self, signals: &[VkSemaphoreSubmitInfo]) -> VkSubmitInfo2 {
-        VkSubmitInfo2 {
-            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            p_next: std::ptr::null(),
-            flags: 0,
-            wait_semaphore_info_count: self.waits.len() as u32,
-            p_wait_semaphore_infos: self.waits.as_ptr(),
-            command_buffer_info_count: self.cmds.len() as u32,
-            p_command_buffer_infos: self.cmds.as_ptr(),
-            signal_semaphore_info_count: signals.len() as u32,
-            p_signal_semaphore_infos: signals.as_ptr(),
-        }
-    }
-}
-
 pub(crate) struct VkBackend {
+    pub(super) clocks: super::sync::Clocks,
     pub ctx: &'static crate::vk::VkContext,
     pub device: VkDevice,
-    pub fns: VkFns,
+    pub fns: DrawCommands,
     pub graphics_family: u32,
     pub compute_family: u32,
     pub transfer_family: u32,
-    timestamp_period: f64,
-    queue_families: Vec<(u32, u32)>,
     pub pipeline_layout: VkPipelineLayout,
     pub host_gfx: pengvin_shader::HostGfx,
     shader_target: pengvin_shader::Target,
@@ -1442,7 +293,6 @@ pub(crate) struct VkBackend {
     pub(super) object_store: crate::d3d12x::object_store::ObjectStore,
     families: Option<Box<families::Families>>,
     stage_set: crate::d3d12x::objects::StageSet,
-    retiler: OnceLock<Option<crate::vk::GpuRetiler>>,
     mesh_scratch: OnceLock<Option<crate::vk::VkBufferAlloc>>,
     presenter: Mutex<Option<crate::vk::SwapchainPresenter>>,
 }
@@ -1496,35 +346,20 @@ impl TitleBatch {
 
     fn timestamp_commands(
         self,
-        batches: &[VkSubmitInfo2],
+        batches: &[Submission<'_>],
         [start, end]: [VkCommandBuffer; 2],
-    ) -> Vec<VkCommandBufferSubmitInfo> {
-        let batch = &batches[self.index];
-        let marker = |command_buffer| VkCommandBufferSubmitInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            p_next: std::ptr::null(),
-            command_buffer,
-            device_mask: 0,
-        };
-        let mut commands = Vec::with_capacity(batch.command_buffer_info_count as usize + 2);
-        if batch.command_buffer_info_count != 0 {
-            // The caller keeps the original title command slice alive through the submit.
-            commands.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(
-                    batch.p_command_buffer_infos,
-                    batch.command_buffer_info_count as usize,
-                )
-            });
-        }
-        commands.insert(self.prefix_cmds, marker(start));
-        commands.push(marker(end));
+    ) -> SmallVec<[VkCommandBufferSubmitInfo; 8]> {
+        let (before, title) = batches[self.index].cmds.split_at(self.prefix_cmds);
+        let mut commands = SmallVec::with_capacity(before.len() + title.len() + 2);
+        commands.extend_from_slice(before);
+        commands.push(VkCommandBufferSubmitInfo::command(start));
+        commands.extend_from_slice(title);
+        commands.push(VkCommandBufferSubmitInfo::command(end));
         commands
     }
 
-    fn install(self, batches: &mut [VkSubmitInfo2], commands: &[VkCommandBufferSubmitInfo]) {
-        let batch = &mut batches[self.index];
-        batch.command_buffer_info_count = commands.len() as u32;
-        batch.p_command_buffer_infos = commands.as_ptr();
+    fn install<'a>(self, batches: &mut [Submission<'a>], commands: &'a [VkCommandBufferSubmitInfo]) {
+        batches[self.index].cmds = commands;
     }
 }
 
@@ -1533,157 +368,6 @@ unsafe impl Sync for VkBackend {}
 
 static BACKEND: OnceLock<Result<VkBackend, String>> = OnceLock::new();
 static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
-
-unsafe fn load_opt<T: Copy>(
-    device: VkDevice,
-    proc: crate::vk::ffi::PFN_vkGetDeviceProcAddr,
-    name: &CStr,
-) -> Option<T> {
-    assert_eq!(size_of::<T>(), size_of::<usize>());
-    let f = unsafe { proc(device, name.as_ptr()) }?;
-    Some(unsafe { std::mem::transmute_copy(&f) })
-}
-
-fn load_backend_fns(
-    dev: VkDevice,
-    proc: crate::vk::ffi::PFN_vkGetDeviceProcAddr,
-    device_name: &str,
-    shader_module_identifier: bool,
-    conservative_rasterization: bool,
-) -> Result<VkFns, crate::vk::host::Refusal> {
-    const DEVICE_ADDRESS_COMMANDS: &str = "VK_KHR_device_address_commands";
-    const DEVICE_ADDRESS_INDIRECT_COUNT: &str =
-        "VK_KHR_device_address_commands with (Vulkan 1.2 or VK_KHR_draw_indirect_count)";
-    const SHADER_OBJECT: &str = "VK_EXT_shader_object";
-    const DEPTH_CLIP_ENABLE: &str = "VK_EXT_depth_clip_enable with VK_EXT_shader_object";
-    macro_rules! load {
-        (required $name:literal $(, $alias:literal)? => $provider:expr) => {
-            load!($name $(, $alias)?).ok_or_else(|| crate::vk::host::Refusal::NoEntry {
-                device: device_name.to_owned(),
-                entry: $name,
-                provider: $provider,
-            })?
-        };
-        ($name:literal $(, $alias:literal)?) => {
-            unsafe { load_opt(dev, proc, $name) }$(.or_else(|| unsafe { load_opt(dev, proc, $alias) }))?
-        };
-    }
-
-    Ok(VkFns {
-        create_command_pool: load!(required c"vkCreateCommandPool" => "Vulkan 1.0"),
-        destroy_command_pool: load!(required c"vkDestroyCommandPool" => "Vulkan 1.0"),
-        reset_command_pool: load!(required c"vkResetCommandPool" => "Vulkan 1.0"),
-        allocate_command_buffers: load!(required c"vkAllocateCommandBuffers" => "Vulkan 1.0"),
-        begin_command_buffer: load!(required c"vkBeginCommandBuffer" => "Vulkan 1.0"),
-        end_command_buffer: load!(required c"vkEndCommandBuffer" => "Vulkan 1.0"),
-        reset_command_buffer: load!(required c"vkResetCommandBuffer" => "Vulkan 1.0"),
-        free_command_buffers: load!(required c"vkFreeCommandBuffers" => "Vulkan 1.0"),
-        trim_command_pool: load!(required c"vkTrimCommandPool", c"vkTrimCommandPoolKHR" => "Vulkan 1.1 or VK_KHR_maintenance1"),
-        queue_submit2: load!(required c"vkQueueSubmit2", c"vkQueueSubmit2KHR" => "Vulkan 1.3 or VK_KHR_synchronization2"),
-        create_semaphore: load!(required c"vkCreateSemaphore" => "Vulkan 1.0"),
-        destroy_semaphore: load!(required c"vkDestroySemaphore" => "Vulkan 1.0"),
-        get_semaphore_counter_value: load!(required c"vkGetSemaphoreCounterValue", c"vkGetSemaphoreCounterValueKHR" => "Vulkan 1.2 or VK_KHR_timeline_semaphore"),
-        signal_semaphore: load!(required c"vkSignalSemaphore", c"vkSignalSemaphoreKHR" => "Vulkan 1.2 or VK_KHR_timeline_semaphore"),
-        wait_semaphores: load!(required c"vkWaitSemaphores", c"vkWaitSemaphoresKHR" => "Vulkan 1.2 or VK_KHR_timeline_semaphore"),
-        create_pipeline_layout: load!(required c"vkCreatePipelineLayout" => "Vulkan 1.0"),
-        get_shader_module_create_info_identifier: if shader_module_identifier {
-            load!(c"vkGetShaderModuleCreateInfoIdentifierEXT")
-        } else {
-            None
-        },
-        create_image_view: load!(required c"vkCreateImageView" => "Vulkan 1.0"),
-        destroy_image_view: load!(required c"vkDestroyImageView" => "Vulkan 1.0"),
-
-        cmd_begin_rendering: load!(c"vkCmdBeginRendering", c"vkCmdBeginRenderingKHR"),
-        cmd_end_rendering: load!(c"vkCmdEndRendering", c"vkCmdEndRenderingKHR"),
-        cmd_push_constants: load!(required c"vkCmdPushConstants" => "Vulkan 1.0"),
-        cmd_draw: load!(required c"vkCmdDraw" => "Vulkan 1.0"),
-        cmd_draw_indexed: load!(required c"vkCmdDrawIndexed" => "Vulkan 1.0"),
-        cmd_dispatch: load!(required c"vkCmdDispatch" => "Vulkan 1.0"),
-        cmd_draw_mesh_tasks_ext: load!(c"vkCmdDrawMeshTasksEXT"),
-        cmd_buffer_scope: load!(c"vkCmdBufferScopePENGVIN"),
-        cmd_pipeline_barrier2: load!(required c"vkCmdPipelineBarrier2", c"vkCmdPipelineBarrier2KHR" => "Vulkan 1.3 or VK_KHR_synchronization2"),
-        cmd_set_viewport_with_count: load!(c"vkCmdSetViewportWithCount", c"vkCmdSetViewportWithCountEXT"),
-        cmd_set_scissor_with_count: load!(c"vkCmdSetScissorWithCount", c"vkCmdSetScissorWithCountEXT"),
-        cmd_set_primitive_restart_enable: load!(required c"vkCmdSetPrimitiveRestartEnable", c"vkCmdSetPrimitiveRestartEnableEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state2, or VK_EXT_shader_object"),
-        cmd_set_primitive_topology: load!(c"vkCmdSetPrimitiveTopology", c"vkCmdSetPrimitiveTopologyEXT"),
-        cmd_set_blend_constants: load!(required c"vkCmdSetBlendConstants" => "Vulkan 1.0"),
-        cmd_set_cull_mode: load!(required c"vkCmdSetCullMode", c"vkCmdSetCullModeEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state, or VK_EXT_shader_object"),
-        cmd_set_front_face: load!(required c"vkCmdSetFrontFace", c"vkCmdSetFrontFaceEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state, or VK_EXT_shader_object"),
-        cmd_set_stencil_reference: load!(required c"vkCmdSetStencilReference" => "Vulkan 1.0"),
-        cmd_set_depth_bounds: load!(required c"vkCmdSetDepthBounds" => "Vulkan 1.0"),
-        cmd_set_depth_bounds_test_enable: load!(c"vkCmdSetDepthBoundsTestEnable", c"vkCmdSetDepthBoundsTestEnableEXT"),
-        cmd_set_depth_bias: load!(required c"vkCmdSetDepthBias" => "Vulkan 1.0"),
-        cmd_set_stencil_compare_mask: load!(required c"vkCmdSetStencilCompareMask" => "Vulkan 1.0"),
-        cmd_set_stencil_write_mask: load!(required c"vkCmdSetStencilWriteMask" => "Vulkan 1.0"),
-        cmd_set_stencil_op: load!(required c"vkCmdSetStencilOp", c"vkCmdSetStencilOpEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state, or VK_EXT_shader_object"),
-        cmd_set_depth_test_enable: load!(required c"vkCmdSetDepthTestEnable", c"vkCmdSetDepthTestEnableEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state, or VK_EXT_shader_object"),
-        cmd_set_depth_write_enable: load!(required c"vkCmdSetDepthWriteEnable", c"vkCmdSetDepthWriteEnableEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state, or VK_EXT_shader_object"),
-        cmd_set_depth_compare_op: load!(required c"vkCmdSetDepthCompareOp", c"vkCmdSetDepthCompareOpEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state, or VK_EXT_shader_object"),
-        cmd_set_stencil_test_enable: load!(required c"vkCmdSetStencilTestEnable", c"vkCmdSetStencilTestEnableEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state, or VK_EXT_shader_object"),
-        cmd_set_depth_bias_enable: load!(required c"vkCmdSetDepthBiasEnable", c"vkCmdSetDepthBiasEnableEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state2, or VK_EXT_shader_object"),
-        cmd_set_polygon_mode: load!(required c"vkCmdSetPolygonModeEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
-        cmd_set_depth_clamp_enable: load!(required c"vkCmdSetDepthClampEnableEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
-        cmd_set_alpha_to_coverage_enable: load!(required c"vkCmdSetAlphaToCoverageEnableEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
-        cmd_set_logic_op_enable: load!(required c"vkCmdSetLogicOpEnableEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
-        cmd_set_sample_mask: load!(required c"vkCmdSetSampleMaskEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
-        cmd_set_quad_mask: load!(c"vkCmdSetQuadMaskPENGVIN"),
-        cmd_set_color_blend_enable: load!(required c"vkCmdSetColorBlendEnableEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
-        cmd_set_color_blend_equation: load!(required c"vkCmdSetColorBlendEquationEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
-        cmd_set_color_write_mask: load!(required c"vkCmdSetColorWriteMaskEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
-        cmd_set_line_width: load!(required c"vkCmdSetLineWidth" => "Vulkan 1.0"),
-        cmd_set_rasterizer_discard_enable: load!(required c"vkCmdSetRasterizerDiscardEnable", c"vkCmdSetRasterizerDiscardEnableEXT" => "Vulkan 1.3, VK_EXT_extended_dynamic_state2, or VK_EXT_shader_object"),
-        cmd_set_depth_clip_enable: load!(required c"vkCmdSetDepthClipEnableEXT" => DEPTH_CLIP_ENABLE),
-        cmd_set_conservative_rasterization_mode: if conservative_rasterization {
-            load!(c"vkCmdSetConservativeRasterizationModeEXT")
-        } else {
-            None
-        },
-        shader_objects: ShaderObjectFns {
-            create_shaders: load!(required c"vkCreateShadersEXT" => SHADER_OBJECT),
-            destroy_shader: load!(required c"vkDestroyShaderEXT" => SHADER_OBJECT),
-            get_shader_binary_data: load!(required c"vkGetShaderBinaryDataEXT" => SHADER_OBJECT),
-            cmd_bind_shaders: load!(required c"vkCmdBindShadersEXT" => SHADER_OBJECT),
-            cmd_set_vertex_input: load!(required c"vkCmdSetVertexInputEXT" => SHADER_OBJECT),
-            cmd_set_rasterization_samples: load!(required c"vkCmdSetRasterizationSamplesEXT" => SHADER_OBJECT),
-            cmd_set_logic_op: load!(required c"vkCmdSetLogicOpEXT" => SHADER_OBJECT),
-            cmd_set_alpha_to_one_enable: load!(required c"vkCmdSetAlphaToOneEnableEXT" => SHADER_OBJECT),
-        },
-        cmd_copy_buffer: load!(required c"vkCmdCopyBuffer" => "Vulkan 1.0"),
-        cmd_fill_buffer: load!(required c"vkCmdFillBuffer" => "Vulkan 1.0"),
-        cmd_copy_buffer_to_image: load!(required c"vkCmdCopyBufferToImage" => "Vulkan 1.0"),
-        cmd_copy_image_to_buffer: load!(required c"vkCmdCopyImageToBuffer" => "Vulkan 1.0"),
-        cmd_copy_image: load!(required c"vkCmdCopyImage" => "Vulkan 1.0"),
-        cmd_resolve_image: load!(required c"vkCmdResolveImage" => "Vulkan 1.0"),
-        cmd_clear_color_image: load!(required c"vkCmdClearColorImage" => "Vulkan 1.0"),
-        cmd_clear_attachments: load!(required c"vkCmdClearAttachments" => "Vulkan 1.0"),
-        cmd_bind_index_buffer3: load!(required c"vkCmdBindIndexBuffer3KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indirect2: load!(required c"vkCmdDrawIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indexed_indirect2: load!(required c"vkCmdDrawIndexedIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indirect_count2: load!(required c"vkCmdDrawIndirectCount2KHR" => DEVICE_ADDRESS_INDIRECT_COUNT),
-        cmd_draw_indexed_indirect_count2: load!(required c"vkCmdDrawIndexedIndirectCount2KHR" => DEVICE_ADDRESS_INDIRECT_COUNT),
-        cmd_dispatch_indirect2: load!(required c"vkCmdDispatchIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_mesh_tasks_indirect2: load!(c"vkCmdDrawMeshTasksIndirect2EXT"),
-        cmd_draw_mesh_tasks_indirect_count2: load!(c"vkCmdDrawMeshTasksIndirectCount2EXT"),
-        cmd_copy_memory: load!(required c"vkCmdCopyMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_copy_memory_to_image: load!(required c"vkCmdCopyMemoryToImageKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_copy_image_to_memory: load!(required c"vkCmdCopyImageToMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_update_memory: load!(required c"vkCmdUpdateMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_fill_memory: load!(required c"vkCmdFillMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_write_marker: load!(required c"vkCmdWriteMarkerToMemoryAMD" => "VK_KHR_device_address_commands with VK_AMD_buffer_marker"),
-        create_query_pool: load!(required c"vkCreateQueryPool" => "Vulkan 1.0"),
-        destroy_query_pool: load!(required c"vkDestroyQueryPool" => "Vulkan 1.0"),
-        reset_query_pool: load!(required c"vkResetQueryPool" => "Vulkan 1.2"),
-        cmd_write_timestamp2: load!(c"vkCmdWriteTimestamp2"),
-        #[cfg(test)]
-        get_query_pool_results: load!(c"vkGetQueryPoolResults"),
-        cmd_begin_query: load!(required c"vkCmdBeginQuery" => "Vulkan 1.0"),
-        cmd_end_query: load!(required c"vkCmdEndQuery" => "Vulkan 1.0"),
-        cmd_copy_query_results: load!(required c"vkCmdCopyQueryPoolResultsToMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_begin_conditional_rendering: load!(c"vkCmdBeginConditionalRendering2EXT"),
-        cmd_end_conditional_rendering: load!(c"vkCmdEndConditionalRenderingEXT"),
-    })
-}
 
 fn init_backend() -> Result<VkBackend, String> {
     let mut why = String::new();
@@ -1704,13 +388,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         }
     };
     let dev = ctx.device;
-    let fns = match load_backend_fns(
-        dev,
-        ctx.inst.get_device_proc_addr,
-        &ctx.device_name,
-        ctx.extensions.shader_module_identifier,
-        ctx.extensions.conservative_rasterization,
-    ) {
+    let fns = match ctx.draw_commands() {
         Ok(fns) => fns,
         Err(refusal) => {
             tracing::error!("{refusal}");
@@ -1751,26 +429,26 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
     let set_layouts = descriptors.set_layouts();
 
     let push_range = VkPushConstantRange {
-        stage_flags: VK_SHADER_STAGE_ALL,
+        stageFlags: VK_SHADER_STAGE_ALL,
         offset: 0,
         size: SHARED_PUSH_RANGE_BYTES,
     };
     let layout_info = VkPipelineLayoutCreateInfo {
-        s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        p_next: std::ptr::null(),
+        sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        pNext: std::ptr::null(),
         flags: 0,
-        set_layout_count: set_layouts.len() as u32,
-        p_set_layouts: if set_layouts.is_empty() {
+        setLayoutCount: set_layouts.len() as u32,
+        pSetLayouts: if set_layouts.is_empty() {
             std::ptr::null()
         } else {
             set_layouts.as_ptr()
         },
-        push_constant_range_count: 1,
-        p_push_constant_ranges: &push_range,
+        pushConstantRangeCount: 1,
+        pPushConstantRanges: &push_range,
     };
     let mut pipeline_layout = VK_NULL_HANDLE;
     let res = unsafe {
-        (fns.create_pipeline_layout)(dev, &layout_info, std::ptr::null(), &mut pipeline_layout)
+        (ctx.dev.create_pipeline_layout)(dev, &layout_info, std::ptr::null(), &mut pipeline_layout)
     };
     if res != VK_SUCCESS {
         tracing::error!(res, "vkCreatePipelineLayout failed");
@@ -1792,7 +470,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         descriptor_buffer = ctx.descriptors().is_supported(),
         mesh_shader = fns.cmd_draw_mesh_tasks_ext.is_some(),
         mesh_via_compute = shader_target.mesh_via_compute,
-        module_identifiers = fns.get_shader_module_create_info_identifier.is_some(),
+        module_identifiers = ctx.module_identifier_fn().is_some(),
         ?host_gfx,
         shader_target = crate::vk::host::describe_target(&shader_target),
         gfx11_native_buffers,
@@ -1800,12 +478,9 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         "d3d12x Vulkan 1.4 backend attached to single VkContext"
     );
 
-    let mut props: crate::vk::ffi::VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-    // SAFETY: `ctx.physical_device` is a live physical device from `ctx.instance`.
-    unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut props) };
-
+    let props = &ctx.properties;
     let identity = crate::d3d12x::object_store::ObjectStoreIdentity::of(
-        (props.vendorID, props.deviceID),
+        (props.vendor_id, props.device_id),
         ctx.shader_binary_uuid,
         ctx.shader_binary_version,
         &object_layout(&descriptors.layout_description()),
@@ -1817,8 +492,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         identity
     };
     let object_store = crate::d3d12x::object_store::ObjectStore::open(base, identity);
-    let shader_families = (shader_target.nvidia_shapes && props.vendorID == 0x10de)
-        .then(|| Box::new(families::Families::new(&object_store, identity, props.driverVersion)));
+    let shader_families = (shader_target.nvidia_shapes && props.vendor_id == 0x10de)
+        .then(|| Box::new(families::Families::new(&object_store, identity, props.driver_version)));
     super::pipeline::load_outputs(object_store.root());
     tracing::info!(
         dir = %object_store.root().display(),
@@ -1828,42 +503,22 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
     );
     object_store.prune_other_identities();
 
-    let timestamp_period = f64::from(f32::from_bits(props.limitsAndSparse[TIMESTAMP_PERIOD] as u32));
-    let mut family_count = 0u32;
-    // SAFETY: querying queue family count for a valid physical device.
-    unsafe {
-        (ctx.inst.get_physical_device_queue_family_properties)(
-            ctx.physical_device,
-            &mut family_count,
-            std::ptr::null_mut(),
-        );
-    }
-    let mut families = vec![crate::vk::ffi::VkQueueFamilyProperties::default(); family_count as usize];
-    if family_count > 0 {
-        // SAFETY: `families` has room for `family_count` queue family property structs.
-        unsafe {
-            (ctx.inst.get_physical_device_queue_family_properties)(
-                ctx.physical_device,
-                &mut family_count,
-                families.as_mut_ptr(),
-            );
+    let clocks = match super::sync::Clocks::new(ctx) {
+        Ok(clocks) => clocks,
+        Err(err) => {
+            unsafe { (ctx.dev.destroy_pipeline_layout)(dev, pipeline_layout, std::ptr::null()) };
+            *why = format!("could not track queue completion: {err}");
+            return None;
         }
-    }
-    let queue_families: Vec<(u32, u32)> = families
-        .iter()
-        .take(family_count as usize)
-        .map(|f| (f.queueFlags, f.timestampValidBits))
-        .collect();
-
+    };
     Some(VkBackend {
+        clocks,
         ctx,
         device: dev,
         fns,
         graphics_family,
         compute_family,
         transfer_family,
-        timestamp_period,
-        queue_families,
         pipeline_layout,
         host_gfx,
         shader_target,
@@ -1877,7 +532,6 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             ctx.task_shader,
             ctx.extensions.mesh_shader,
         ),
-        retiler: OnceLock::new(),
         mesh_scratch: OnceLock::new(),
         presenter: Mutex::new(None),
     })
@@ -1893,6 +547,10 @@ fn object_layout(description: &[u8]) -> Vec<u8> {
 
 pub(crate) fn get() -> Option<&'static VkBackend> {
     BACKEND.get_or_init(init_backend).as_ref().ok()
+}
+
+pub(super) fn await_backend() -> Option<&'static VkBackend> {
+    BACKEND.wait().as_ref().ok()
 }
 
 pub(crate) fn initialized() -> Option<&'static VkBackend> {
@@ -2014,14 +672,14 @@ impl VkBackend {
 
     pub(crate) fn create_family_pool(&self, family: u32) -> Option<VkCommandPool> {
         let info = VkCommandPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            p_next: std::ptr::null(),
+            sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            pNext: std::ptr::null(),
             flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-            queue_family_index: family,
+            queueFamilyIndex: family,
         };
         let mut pool = VK_NULL_HANDLE;
         let res = unsafe {
-            (self.fns.create_command_pool)(self.device, &info, std::ptr::null(), &mut pool)
+            (self.ctx.dev.create_command_pool)(self.device, &info, std::ptr::null(), &mut pool)
         };
         if res == VK_SUCCESS {
             COMMAND_POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(pool, 0);
@@ -2034,7 +692,7 @@ impl VkBackend {
             if let Some(held) = COMMAND_POOLS.lock().unwrap_or_else(|e| e.into_inner()).remove(&pool) {
                 COMMAND_BUFFERS_FREED.fetch_add(held, Ordering::Relaxed);
             }
-            unsafe { (self.fns.destroy_command_pool)(self.device, pool, std::ptr::null()) };
+            unsafe { (self.ctx.dev.destroy_command_pool)(self.device, pool, std::ptr::null()) };
         }
     }
 
@@ -2042,7 +700,7 @@ impl VkBackend {
         if pool == VK_NULL_HANDLE {
             return true;
         }
-        unsafe { (self.fns.reset_command_pool)(self.device, pool, 0) == VK_SUCCESS }
+        unsafe { (self.ctx.dev.reset_command_pool)(self.device, pool, 0) == VK_SUCCESS }
     }
 
     pub(crate) fn allocate_command_buffer(
@@ -2051,18 +709,18 @@ impl VkBackend {
         secondary: bool,
     ) -> Option<VkCommandBuffer> {
         let info = VkCommandBufferAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            p_next: std::ptr::null(),
-            command_pool: pool,
+            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            commandPool: pool,
             level: if secondary {
                 VK_COMMAND_BUFFER_LEVEL_SECONDARY
             } else {
                 VK_COMMAND_BUFFER_LEVEL_PRIMARY
             },
-            command_buffer_count: 1,
+            commandBufferCount: 1,
         };
         let mut cmd = 0usize;
-        let res = unsafe { (self.fns.allocate_command_buffers)(self.device, &info, &mut cmd) };
+        let res = unsafe { (self.ctx.dev.allocate_command_buffers)(self.device, &info, &mut cmd) };
         if res == VK_SUCCESS && cmd != 0 {
             *COMMAND_POOLS.lock().unwrap_or_else(|e| e.into_inner()).entry(pool).or_default() += 1;
         }
@@ -2075,7 +733,7 @@ impl VkBackend {
             return;
         }
         unsafe {
-            (self.fns.free_command_buffers)(self.device, pool, cmds.len() as u32, cmds.as_ptr());
+            (self.ctx.dev.free_command_buffers)(self.device, pool, cmds.len() as u32, cmds.as_ptr());
             (self.fns.trim_command_pool)(self.device, pool, 0);
         }
         if let Some(n) = COMMAND_POOLS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&pool) {
@@ -2086,15 +744,15 @@ impl VkBackend {
 
     pub(crate) fn create_query_pool(&self, query_type: u32, count: u32, statistics: u32) -> Option<VkQueryPool> {
         let info = VkQueryPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            p_next: std::ptr::null(),
+            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            pNext: std::ptr::null(),
             flags: 0,
-            query_type,
-            query_count: count,
-            pipeline_statistics: statistics,
+            queryType: query_type,
+            queryCount: count,
+            pipelineStatistics: statistics,
         };
         let mut pool = VK_NULL_HANDLE;
-        let res = unsafe { (self.fns.create_query_pool)(self.device, &info, std::ptr::null(), &mut pool) };
+        let res = unsafe { (self.ctx.dev.create_query_pool)(self.device, &info, std::ptr::null(), &mut pool) };
         if res != VK_SUCCESS || pool == VK_NULL_HANDLE {
             return None;
         }
@@ -2102,52 +760,36 @@ impl VkBackend {
         Some(pool)
     }
 
-    pub(crate) fn write_timestamp(&self, cmd: VkCommandBuffer, stage: VkPipelineStageFlags2, pool: VkQueryPool, query: u32) -> bool {
-        let Some(write) = self.fns.cmd_write_timestamp2 else {
-            return false;
-        };
-        unsafe { write(cmd, stage, pool, query) };
-        true
+    pub(crate) fn write_timestamp(&self, cmd: VkCommandBuffer, stage: VkPipelineStageFlags2, pool: VkQueryPool, query: u32) {
+        unsafe { (self.ctx.dev.cmd_write_timestamp2)(cmd, stage, pool, query) };
     }
 
     #[cfg(test)]
     pub(crate) fn query_results<const N: usize>(&self, pool: VkQueryPool, first: u32) -> Option<[u64; N]> {
-        let get = self.fns.get_query_pool_results?;
+        let get = self.ctx.dev.get_query_pool_results;
         let mut out = [0u64; N];
         let res = unsafe { get(self.device, pool, first, N as u32, size_of_val(&out), out.as_mut_ptr().cast(), 8, VK_QUERY_RESULT_64_BIT) };
         (res == VK_SUCCESS).then_some(out)
     }
 
     pub(crate) fn no_target_area(&self) -> (u32, u32) {
-        static AREA: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-        *AREA.get_or_init(|| {
-            let mut props: crate::vk::ffi::VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-            unsafe { (self.ctx.inst.get_physical_device_properties)(self.ctx.physical_device, &mut props) };
-            let width = (props.limitsAndSparse[45] >> 32) as u32;
-            let height = props.limitsAndSparse[46] as u32;
-            (width.clamp(4096, 16384), height.clamp(4096, 16384))
-        })
+        let limits = &self.ctx.properties.limits;
+        (limits.max_framebuffer_width.clamp(4096, 16384), limits.max_framebuffer_height.clamp(4096, 16384))
     }
 
     pub(crate) fn timestamps(&self, lane: usize) -> (f64, bool) {
-        let bits = self
-            .queue_families
-            .get(self.lane_family(lane) as usize)
-            .map_or(0, |&(_, bits)| bits);
-        (self.timestamp_period, bits != 0 && self.timestamp_period > 0.0)
+        let period = f64::from(self.ctx.properties.limits.timestamp_period);
+        (period, self.ctx.timestamp_bits(self.lane_family(lane)) != 0 && period > 0.0)
     }
 
     pub(crate) fn supports_clock_query(&self, family: u32) -> bool {
-        self.queue_families
-            .get(family as usize)
-            .is_some_and(|&(flags, bits)| {
-                clock_query_supported(
-                    flags,
-                    bits,
-                    self.timestamp_period,
-                    self.fns.cmd_write_timestamp2.is_some(),
-                )
-            })
+        self.ctx.queue_families.get(family as usize).is_some_and(|props| {
+            clock_query_supported(
+                props.queueFlags,
+                props.timestampValidBits,
+                f64::from(self.ctx.properties.limits.timestamp_period),
+            )
+        })
     }
 
     pub(crate) fn reset_query_pool(&self, pool: VkQueryPool, count: u32) {
@@ -2156,7 +798,7 @@ impl VkBackend {
 
     pub(crate) fn destroy_query_pool(&self, pool: VkQueryPool) {
         if pool != VK_NULL_HANDLE {
-            unsafe { (self.fns.destroy_query_pool)(self.device, pool, std::ptr::null()) };
+            unsafe { (self.ctx.dev.destroy_query_pool)(self.device, pool, std::ptr::null()) };
         }
     }
 
@@ -2166,12 +808,12 @@ impl VkBackend {
 
     pub(crate) fn begin_command_buffer_for(&self, cmd: VkCommandBuffer, owner: u64, order_queries: impl FnOnce() -> Option<u32>) -> bool {
         let info = VkCommandBufferBeginInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: std::ptr::null(),
+            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            pNext: std::ptr::null(),
             flags: VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
-            p_inheritance_info: std::ptr::null(),
+            pInheritanceInfo: std::ptr::null(),
         };
-        let begun = unsafe { (self.fns.begin_command_buffer)(cmd, &info) == VK_SUCCESS };
+        let begun = unsafe { (self.ctx.dev.begin_command_buffer)(cmd, &info) == VK_SUCCESS };
         if pengvin_probe::ON && begun {
             crate::vk::probe::began_ordered(cmd, owner, info.flags, order_queries);
         }
@@ -2180,37 +822,11 @@ impl VkBackend {
 
     pub(crate) fn end_command_buffer(&self, cmd: VkCommandBuffer) -> bool {
         crate::vk::probe::ending(cmd);
-        unsafe { (self.fns.end_command_buffer)(cmd) == VK_SUCCESS }
+        unsafe { (self.ctx.dev.end_command_buffer)(cmd) == VK_SUCCESS }
     }
-
-
 
     pub(crate) fn reset_command_buffer(&self, cmd: VkCommandBuffer) -> bool {
-        unsafe { (self.fns.reset_command_buffer)(cmd, 0) == VK_SUCCESS }
-    }
-
-    pub(crate) fn create_timeline_semaphore(&self, initial: u64) -> Option<VkSemaphore> {
-        let ty = VkSemaphoreTypeCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            semaphore_type: VK_SEMAPHORE_TYPE_TIMELINE,
-            initial_value: initial,
-        };
-        let info = VkSemaphoreCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-            p_next: (&raw const ty).cast(),
-            flags: 0,
-        };
-        let mut sem = VK_NULL_HANDLE;
-        let res =
-            unsafe { (self.fns.create_semaphore)(self.device, &info, std::ptr::null(), &mut sem) };
-        (res == VK_SUCCESS && sem != VK_NULL_HANDLE).then_some(sem)
-    }
-
-    pub(crate) fn destroy_semaphore(&self, sem: VkSemaphore) {
-        if sem != VK_NULL_HANDLE {
-            unsafe { (self.fns.destroy_semaphore)(self.device, sem, std::ptr::null()) };
-        }
+        unsafe { (self.ctx.dev.reset_command_buffer)(cmd, 0) == VK_SUCCESS }
     }
 
     pub(crate) fn semaphore_value(&self, sem: VkSemaphore) -> u64 {
@@ -2219,7 +835,7 @@ impl VkBackend {
 
     pub(crate) fn semaphore_read(&self, sem: VkSemaphore) -> Result<u64, VkResult> {
         let mut val = 0u64;
-        let res = unsafe { (self.fns.get_semaphore_counter_value)(self.device, sem, &mut val) };
+        let res = unsafe { (self.ctx.dev.get_semaphore_counter_value)(self.device, sem, &mut val) };
         if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
             super::report_failure("VK_ERROR_DEVICE_LOST in vkGetSemaphoreCounterValue", true);
         }
@@ -2228,12 +844,12 @@ impl VkBackend {
 
     pub(crate) fn signal_semaphore(&self, sem: VkSemaphore, value: u64) -> bool {
         let info = VkSemaphoreSignalInfo {
-            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
-            p_next: std::ptr::null(),
+            sType: VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+            pNext: std::ptr::null(),
             semaphore: sem,
             value,
         };
-        let res = unsafe { (self.fns.signal_semaphore)(self.device, &info) };
+        let res = unsafe { (self.ctx.dev.signal_semaphore)(self.device, &info) };
         if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
             super::report_failure("VK_ERROR_DEVICE_LOST in vkSignalSemaphore", true);
         }
@@ -2251,16 +867,16 @@ impl VkBackend {
             }
         };
         let info = VkSemaphoreWaitInfo {
-            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            p_next: std::ptr::null(),
+            sType: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            pNext: std::ptr::null(),
             flags: if any { VK_SEMAPHORE_WAIT_ANY_BIT } else { 0 },
-            semaphore_count: sems.len() as u32,
-            p_semaphores: sems.as_ptr(),
-            p_values: vals.as_ptr(),
+            semaphoreCount: sems.len() as u32,
+            pSemaphores: sems.as_ptr(),
+            pValues: vals.as_ptr(),
         };
         let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Fence, 0, 0);
         crate::vk::context::wait_gpu(timeout_ns, "VK_ERROR_DEVICE_LOST in vkWaitSemaphores", |ns| {
-            unsafe { (self.fns.wait_semaphores)(self.device, &info, ns) }
+            unsafe { (self.ctx.dev.wait_semaphores)(self.device, &info, ns) }
         }) == VK_SUCCESS
     }
 
@@ -2286,17 +902,6 @@ impl VkBackend {
 
     pub(crate) fn lane_is_dma(&self, lane: usize) -> bool {
         self.copies_on_dma() && self.lane_family(lane) == self.transfer_family
-    }
-
-    pub(crate) fn queue_submit2(
-        &self,
-        lane: usize,
-        cmds: &[VkCommandBuffer],
-        waits: &[(VkSemaphore, u64)],
-        signals: &[(VkSemaphore, u64)],
-    ) -> Result<(), VkResult> {
-        let card = self.ctx.card_waits_unlocked()?;
-        self.queue_submit_batches(lane, cmds, waits, signals, &card, false, false, None)
     }
 
     pub(crate) fn queue_submit2_with_card(
@@ -2431,29 +1036,21 @@ impl VkBackend {
         timing: Option<TitleBatch>,
         inline_prologue: bool,
     ) -> Result<(), VkResult> {
-        let (signals, completion) = if ordered_completion {
-            let Some((last, rest)) = main.signals.split_last() else {
-                return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
-            };
-            (rest, std::slice::from_ref(last))
-        } else {
-            (main.signals.as_slice(), &[][..])
-        };
-        let submit = main.info(signals);
-        let after = VkSubmitInfo2 {
-            wait_semaphore_info_count: 0,
-            p_wait_semaphore_infos: std::ptr::null(),
-            command_buffer_info_count: 0,
-            p_command_buffer_infos: std::ptr::null(),
-            signal_semaphore_info_count: completion.len() as u32,
-            p_signal_semaphore_infos: completion.as_ptr(),
-            ..submit
-        };
-        let first = prologue.map_or(submit, |p| p.info(&p.signals));
-        let batches = [first, submit, after];
+        let [submit, after] = Self::split_completion(main.view(), ordered_completion)?;
+        let batches = [prologue.map(SubmitBatch::view).unwrap_or_default(), submit, after];
         let from = usize::from(prologue.is_none());
         let to = 2 + usize::from(ordered_completion);
         self.submit_raw(lane, &batches[from..to], inline_prologue, timing)
+    }
+
+    fn split_completion(mut work: Submission<'_>, ordered: bool) -> Result<[Submission<'_>; 2], VkResult> {
+        let mut after = Submission::default();
+        if ordered {
+            let (last, rest) = work.signals.split_last().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+            work.signals = rest;
+            after.signals = std::slice::from_ref(last);
+        }
+        Ok([work, after])
     }
 
     fn submission_markers(
@@ -2487,7 +1084,7 @@ impl VkBackend {
             if pool.is_none() {
                 *pool = self.create_family_pool(family);
             }
-            let query = clock.allocate(self.ctx)?;
+            let query = clock.allocate()?;
             let markers = self.record_submission_markers((*pool)?, &query)?;
             slots.push(SubmissionQuery {
                 query,
@@ -2521,10 +1118,12 @@ impl VkBackend {
             ])
             .enumerate()
         {
-            if !self.begin_command_buffer(cmd)
-                || !self.write_timestamp(cmd, stage, query.pool, index as u32)
-                || !self.end_command_buffer(cmd)
-            {
+            if !self.begin_command_buffer(cmd) {
+                self.free_command_buffers(pool, &markers);
+                return None;
+            }
+            self.write_timestamp(cmd, stage, query.pool(), index as u32);
+            if !self.end_command_buffer(cmd) {
                 self.free_command_buffers(pool, &markers);
                 return None;
             }
@@ -2535,40 +1134,29 @@ impl VkBackend {
     fn submit_raw(
         &self,
         lane: usize,
-        batches: &[VkSubmitInfo2],
+        batches: &[Submission<'_>],
         inline: bool,
         title_timing: Option<TitleBatch>,
     ) -> Result<(), VkResult> {
         let Some(queue_handle) = self.ctx.lanes().get(lane) else {
             return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
         };
-        if crate::d3d12x::sends::on() {
-            let counted: Vec<_> = batches
-                .iter()
-                .map(|b| crate::d3d12x::sends::Batch {
-                    cmds: b.command_buffer_info_count,
-                    waits: b.wait_semaphore_info_count,
-                    signals: b.signal_semaphore_info_count,
-                })
-                .collect();
-            crate::d3d12x::sends::sent(lane, &counted, inline);
-        }
         let queue = queue_handle.lock();
-        let mut timed_batches;
         let command_infos;
+        let mut timed_batches;
         use crate::light::Stage;
         let mut light = None;
         let graphics = lane == super::sync::GRAPHICS;
         let stage = if graphics { Stage::GraphicsBatch } else { Stage::ComputeBatch };
         let submission = if let Some(title) = title_timing
-            && batches[title.index].command_buffer_info_count != 0
+            && !batches[title.index].cmds.is_empty()
             && (title.mark.is_some() || (title.completion.is_some() && crate::light::sample_gpu(stage)))
         {
             if let Some((markers, query)) = title
                 .completion
                 .and_then(|point| self.submission_markers(lane, point, title.mark.map_or(crate::light::QUERY_EPOCH, |m| m.epoch)))
             {
-                timed_batches = batches.to_vec();
+                timed_batches = SmallVec::<[_; 3]>::from_slice(batches);
                 command_infos = title.timestamp_commands(batches, markers);
                 title.install(&mut timed_batches, &command_infos);
                 if let Some(mark) = title.mark {
@@ -2584,64 +1172,41 @@ impl VkBackend {
         } else {
             batches
         };
+        let measured_commands;
         let mut measured;
         let mut readback = None;
         let submission = if pengvin_probe::ON
             && let Some(title) = title_timing
             && let Some((_, point)) = title.completion
-            && let Some((commands, pending)) = timestamps::prepare(self, lane, title, submission)
+            && let Some((commands, pending)) = timestamps::prepare(self, lane, submission[title.index].cmds)
         {
-            measured = submission.to_vec();
-            title.install(&mut measured, &commands);
-            readback = Some((point, commands, pending));
+            measured_commands = commands;
+            measured = SmallVec::<[_; 3]>::from_slice(submission);
+            title.install(&mut measured, &measured_commands);
+            readback = Some((point, pending));
             &measured
         } else {
             submission
         };
-        let res = if lane == super::sync::GRAPHICS && crate::vk::anti_lag::pacer_active() {
-            const _: () = assert!(
-                size_of::<VkSubmitInfo2>() == size_of::<crate::vk::ffi::VkSubmitInfo2>()
-            );
-            // SAFETY: identical #[repr(C)] Vulkan VkSubmitInfo2 layout, and `queue` is held.
-            let ffi_submits = unsafe {
-                std::slice::from_raw_parts(
-                    submission.as_ptr().cast::<crate::vk::ffi::VkSubmitInfo2>(),
-                    submission.len(),
-                )
-            };
-            unsafe {
-                crate::vk::frame_pacer::submit2(self.ctx, *queue, ffi_submits, VK_NULL_HANDLE)
+        let res = crate::vk::VkQueueHandle::deliver(self.ctx, &queue, submission, VK_NULL_HANDLE, graphics.then_some(false));
+        if res == VK_SUCCESS {
+            if let Some(query) = light {
+                crate::light::query(stage, query);
             }
-        } else {
-            unsafe {
-                (self.fns.queue_submit2)(
-                    *queue,
-                    submission.len() as u32,
-                    submission.as_ptr(),
-                    VK_NULL_HANDLE,
-                )
-            }
-        };
-        if res == VK_SUCCESS && let Some(query) = light {
-            crate::light::query(stage, query);
-        }
-        let handle = *queue;
-        if res == VK_SUCCESS && crate::vk::probe::on() {
-            for batch in batches {
-                let cmds = (0..batch.command_buffer_info_count as usize).map(|at| unsafe { (*batch.p_command_buffer_infos.add(at)).command_buffer });
-                let wait = (0..batch.wait_semaphore_info_count as usize).map(|at| unsafe { &*batch.p_wait_semaphore_infos.add(at) });
-                let signal = (0..batch.signal_semaphore_info_count as usize).map(|at| unsafe { &*batch.p_signal_semaphore_infos.add(at) });
-                crate::vk::probe::submitted(handle, self.lane_family(lane), lane as u32, cmds,
-                    wait.map(|s| (s.semaphore, s.value, s.stage_mask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stage_mask, true))),
+            super::sends::sent(lane, batches, inline);
+            if crate::vk::probe::on() {
+                crate::vk::probe::submitted_with_copies(
+                    *queue, self.lane_family(lane), lane as u32, batches,
                     |recording, list, count| {
-                        if let Some((_, _, pending)) = &mut readback {
+                        if let Some((_, pending)) = &mut readback {
                             pending.submitted(recording, list, count);
                         }
-                    });
+                    },
+                );
             }
         }
         drop(queue);
-        if res == VK_SUCCESS && let Some((point, _, pending)) = readback {
+        if res == VK_SUCCESS && let Some((point, pending)) = readback {
             super::sync::retire_at(lane, point, pending);
         }
         if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
@@ -2677,9 +1242,7 @@ impl VkBackend {
     }
 
     fn subgroup_size_for_stage(&self, stage_bit: u32, wave64: bool) -> Option<u32> {
-        required_subgroup_size(
-            self.ctx.subgroup_size_control,
-            &self.ctx.subgroup_size_props,
+        self.ctx.subgroups.required(
             stage_bit,
             crate::vk::host::wave_lanes(wave64, self.shader_target.wave64),
         )
@@ -2713,7 +1276,7 @@ impl VkBackend {
     pub(crate) fn shader_object_subgroups(&self, stage_bit: u32, wave64: bool) -> StageSubgroups {
         let required_size = self.subgroup_size_for_stage(stage_bit, wave64);
         let stage_flags = if stage_bit == VK_SHADER_STAGE_COMPUTE_BIT {
-            compute_stage_flags(self.ctx.compute_full_subgroups, required_size.is_some(), self.shader_target.wave64)
+            compute_stage_flags(self.ctx.subgroups.full, required_size.is_some(), self.shader_target.wave64)
         } else {
             0
         };
@@ -2721,12 +1284,11 @@ impl VkBackend {
     }
 
     pub(crate) fn create_shader_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
-        let objects = &self.fns.shader_objects;
         let rss_info = desc.required_subgroup_size.map(|required_subgroup_size| {
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-                p_next: std::ptr::null(),
-                required_subgroup_size,
+                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                pNext: std::ptr::null(),
+                requiredSubgroupSize: required_subgroup_size,
             }
         });
         let set_layouts = self.descriptors.set_layouts();
@@ -2770,7 +1332,7 @@ impl VkBackend {
         };
         let mut shader: VkShaderEXT = VK_NULL_HANDLE;
         let out = &raw mut shader;
-        let create = || unsafe { (objects.create_shaders)(self.device, 1, &info, std::ptr::null(), out) };
+        let create = || unsafe { (self.fns.create_shaders)(self.device, 1, &info, std::ptr::null(), out) };
         let res = match desc.code {
             ShaderCode::Spirv(words) => {
                 let is_heavy = crate::d3d12x::compiler::in_heavy_job()
@@ -2799,14 +1361,13 @@ impl VkBackend {
 
     pub(crate) fn destroy_shader_object(&self, shader: VkShaderEXT) {
         if shader != VK_NULL_HANDLE {
-            unsafe { (self.fns.shader_objects.destroy_shader)(self.device, shader, std::ptr::null()) };
+            unsafe { (self.fns.destroy_shader)(self.device, shader, std::ptr::null()) };
         }
     }
 
     pub(crate) fn shader_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
-        let objects = &self.fns.shader_objects;
         let mut size = 0usize;
-        let res = unsafe { (objects.get_shader_binary_data)(self.device, shader, &mut size, std::ptr::null_mut()) };
+        let res = unsafe { (self.fns.get_shader_binary_data)(self.device, shader, &mut size, std::ptr::null_mut()) };
         if res != VK_SUCCESS || size == 0 {
             return Err(format!("vkGetShaderBinaryDataEXT failed for the size ({res}, {size} bytes)"));
         }
@@ -2814,7 +1375,7 @@ impl VkBackend {
         let mut aligned = vec![0u128; size.div_ceil(16)];
         let asked = size;
         let res = unsafe {
-            (objects.get_shader_binary_data)(self.device, shader, &mut size, aligned.as_mut_ptr().cast())
+            (self.fns.get_shader_binary_data)(self.device, shader, &mut size, aligned.as_mut_ptr().cast())
         };
         if res != VK_SUCCESS || size != asked {
             return Err(format!("vkGetShaderBinaryDataEXT failed ({res}, {size} of {asked} bytes)"));
@@ -2826,7 +1387,7 @@ impl VkBackend {
     pub(crate) fn cmd_bind_shaders(&self, cmd: VkCommandBuffer, stages: &[u32], shaders: &[VkShaderEXT]) {
         assert_eq!(stages.len(), shaders.len());
         unsafe {
-            (self.fns.shader_objects.cmd_bind_shaders)(cmd, stages.len() as u32, stages.as_ptr(), shaders.as_ptr())
+            (self.fns.cmd_bind_shaders)(cmd, stages.len() as u32, stages.as_ptr(), shaders.as_ptr())
         };
     }
 
@@ -2850,21 +1411,21 @@ impl VkBackend {
         let usage = crate::vk::ffi::VkImageViewUsageCreateInfo {
             sType: crate::vk::ffi::VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
             pNext: if clamped { (&raw const clamp).cast() } else { std::ptr::null() },
-            usage: crate::vk::image::view_usage(self.ctx, format as i32, usage, linear),
+            usage: crate::vk::image::view_usage(self.ctx, format, usage, linear),
         };
         let info = VkImageViewCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            p_next: (&raw const usage).cast(),
+            sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            pNext: (&raw const usage).cast(),
             flags: 0,
             image,
-            view_type,
+            viewType: view_type,
             format,
             components,
-            subresource_range: range,
+            subresourceRange: range,
         };
         let mut view = VK_NULL_HANDLE;
         let res = unsafe {
-            (self.fns.create_image_view)(self.device, &info, std::ptr::null(), &mut view)
+            (self.ctx.dev.create_image_view)(self.device, &info, std::ptr::null(), &mut view)
         };
         (res == VK_SUCCESS && view != VK_NULL_HANDLE).then_some(view)
     }
@@ -2872,7 +1433,7 @@ impl VkBackend {
     pub(crate) fn destroy_image_view(&self, view: VkImageView) {
         if view != VK_NULL_HANDLE {
             self.descriptors.unregister_image_view(view);
-            unsafe { (self.fns.destroy_image_view)(self.device, view, std::ptr::null()) };
+            unsafe { (self.ctx.dev.destroy_image_view)(self.device, view, std::ptr::null()) };
         }
     }
 
@@ -3088,7 +1649,7 @@ impl VkBackend {
     pub(crate) fn create_native_image_aliased_from(
         &self,
         desc: &crate::resource::ResourceDesc,
-        allocation: std::sync::Arc<crate::vk::memory::Allocation>,
+        allocation: crate::vk::memory::ImageMemory,
     ) -> Option<std::sync::Arc<crate::vk::NativeImage>> {
         let img_desc = Self::native_image_desc(desc)?;
         crate::vk::NativeImage::create_aliased_from(self.ctx, img_desc, allocation)
@@ -3168,20 +1729,9 @@ impl VkBackend {
         Some((image, reason))
     }
 
-    pub(crate) fn retiler(&self) -> Option<&crate::vk::GpuRetiler> {
-        self.retiler
-            .get_or_init(|| match crate::vk::GpuRetiler::new(self.ctx) {
-                Ok(r) => Some(r),
-                Err(why) => {
-                    tracing::warn!(%why, "GpuRetiler initialization failed");
-                    None
-                }
-            })
-            .as_ref()
-    }
-
     pub(crate) fn present_native(
         &self,
+        frame: &crate::frame::FrameContext,
         planes: &[crate::vk::Plane],
         output: crate::vk::compose::Output,
         title_frame: u64,
@@ -3236,7 +1786,7 @@ impl VkBackend {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
-            return match presenter.present_sampled(planes, output, title_frame, &mut attempt, retired) {
+            return match presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired) {
                 Ok(true) => Some(presenter.is_opaque()),
                 Ok(false) => None,
                 Err(why) => {
@@ -3249,88 +1799,110 @@ impl VkBackend {
     }
 }
 
-
-pub(crate) fn translate_gfx10_to_spirv(
-    code: &[u8],
-    opts: &SpirvTranslateOptions,
-) -> Result<Vec<u32>, String> {
-    translate_with(code, opts, false)
+pub(super) enum Program {
+    Title,
+    Corrected(Vec<u8>),
+    Native(super::native::Module),
 }
 
-/// For a stage's size only: a literal sampler's slot, once asked for, is kept for every later run,
-/// and one refused stops the store keeping binaries; patching it changes no word count.
-pub(crate) fn translate_gfx10_unpatched_compiled(
-    code: &[u8],
-    opts: &SpirvTranslateOptions,
-) -> Result<pengvin_shader::CompiledShader, String> {
-    translate_unpatched(code, opts, false)
+pub(super) struct Recipe<'a> {
+    pub code: std::borrow::Cow<'a, [u8]>,
+    pub options: ShaderOptions,
+    pub program: Program,
+    pub stage: HwStage,
+    pub id: u32,
+    pub full_groups: bool,
 }
 
-pub(crate) fn translate_for_validation(
-    code: &[u8],
-    opts: &SpirvTranslateOptions,
-) -> Result<Vec<u32>, String> {
-    translate_with(code, opts, true)
-}
-
-fn translate_unpatched(
-    code: &[u8],
-    opts: &SpirvTranslateOptions,
-    strip_custom_ext_for_validation: bool,
-) -> Result<pengvin_shader::CompiledShader, String> {
-    if code.is_empty() {
-        return Err("empty GFX10 shader binary".into());
+impl<'a> Recipe<'a> {
+    pub(super) fn prepare(code: impl Into<std::borrow::Cow<'a, [u8]>>, stage: HwStage, input: StageInputs) -> Self {
+        let code = code.into();
+        let id = pengvin_shader::spirv::program_id(&code);
+        let full_groups = pengvin_shader::spirv::full_compute_waves(input.threads);
+        let options = options_for(id, stage, input);
+        Self { code, id, options, stage, program: Program::Title, full_groups }
     }
-    let spirv_opts = shader_options(code, opts, strip_custom_ext_for_validation);
-    if let Some(module) = opts
-        .native_override
-        .or_else(|| super::native::select(code, &spirv_opts))
-    {
-        return Ok(module.compile(&spirv_opts));
+
+    pub(super) fn resolve(code: impl Into<std::borrow::Cow<'a, [u8]>>, stage: HwStage, input: StageInputs) -> Self {
+        let mut recipe = Self::prepare(code, stage, input);
+        recipe.select();
+        recipe
     }
-    let fixed = super::native::fix_low_gi(code, &spirv_opts);
-    pengvin_shader::spirv::translate_gfx10_to_spirv(fixed.as_deref().unwrap_or(code), &spirv_opts)
-        .map_err(|e| e.to_string())
+
+    pub(super) fn select(&mut self) {
+        if let Some(module) = super::native::select(&self.code, &self.options) {
+            self.program = Program::Native(module);
+        } else {
+            self.use_title();
+        }
+    }
+
+    pub(super) fn use_title(&mut self) {
+        self.program = super::native::fix_low_gi(&self.code, &self.options)
+            .map_or(Program::Title, Program::Corrected);
+    }
+
+    pub(super) fn source(&self) -> &[u8] {
+        match &self.program {
+            Program::Corrected(code) => code,
+            _ => &self.code,
+        }
+    }
+
+    pub(super) fn words(&self, validate: bool) -> Result<Vec<u32>, String> {
+        let mut stripped;
+        let options = if validate {
+            stripped = self.options.clone();
+            stripped.strip_custom_ext_for_validation = true;
+            stripped.gfx1151_buffers = false;
+            &stripped
+        } else {
+            &self.options
+        };
+        let mut compiled = self.emit(options, &mut None)?;
+        bind_literals(&mut compiled.words, &compiled.literal_samplers, |_, _| {});
+        Ok(compiled.words)
+    }
+
+    pub(super) fn compile(&self, previous: &mut Option<Box<pengvin_shader::spirv::Decoded>>) -> Result<pengvin_shader::CompiledShader, String> {
+        self.emit(&self.options, previous)
+    }
+
+    fn emit(&self, options: &ShaderOptions, previous: &mut Option<Box<pengvin_shader::spirv::Decoded>>) -> Result<pengvin_shader::CompiledShader, String> {
+        if self.code.is_empty() {
+            return Err("empty GFX10 shader binary".into());
+        }
+        if let Program::Native(module) = self.program {
+            return Ok(module.compile(options));
+        }
+        pengvin_shader::spirv::translate_variant(self.source(), options, previous).map_err(|e| e.to_string())
+    }
 }
 
-fn translate_with(
-    code: &[u8],
-    opts: &SpirvTranslateOptions,
-    strip_custom_ext_for_validation: bool,
-) -> Result<Vec<u32>, String> {
-    let mut compiled = translate_unpatched(code, opts, strip_custom_ext_for_validation)?;
-    if !compiled.literal_samplers.is_empty()
-        && let Some(vk) = get()
-    {
-        patch_literal_samplers(&mut compiled, |ssharp, compare| {
+pub(super) fn bind_literals(
+    words: &mut [u32],
+    literals: &[pengvin_shader::LiteralSamplerSlot],
+    mut bound: impl FnMut(&pengvin_shader::LiteralSamplerSlot, u32),
+) {
+    if !literals.is_empty() && let Some(vk) = get() {
+        patch_literal_samplers(words, literals, |ssharp, compare| {
             vk.descriptors.literal_sampler_slot(ssharp, compare)
-        });
+        }, &mut bound);
     }
-    Ok(compiled.words)
 }
 
 fn patch_literal_samplers(
-    compiled: &mut pengvin_shader::CompiledShader,
+    words: &mut [u32],
+    literals: &[pengvin_shader::LiteralSamplerSlot],
     slot: impl Fn([u32; 4], bool) -> Option<u32>,
+    mut bound: impl FnMut(&pengvin_shader::LiteralSamplerSlot, u32),
 ) {
-    for literal in &compiled.literal_samplers {
+    for literal in literals {
         if let Some(slot) = slot(literal.ssharp, literal.compare) {
-            compiled.words[literal.word_offset] = slot;
+            words[literal.word_offset] = slot;
+            bound(literal, slot);
         }
     }
-}
-
-fn required_subgroup_size(
-    control: bool,
-    props: &VkPhysicalDeviceSubgroupSizeControlProperties,
-    stage_bit: u32,
-    lanes: u32,
-) -> Option<u32> {
-    (control
-        && props.requiredSubgroupSizeStages & stage_bit != 0
-        && lanes >= props.minSubgroupSize
-        && lanes <= props.maxSubgroupSize)
-        .then_some(lanes)
 }
 
 const fn compute_stage_flags(
@@ -3437,78 +2009,24 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     }
 }
 
-pub(crate) fn shader_options(
-    code: &[u8],
-    opts: &SpirvTranslateOptions,
-    strip_custom_ext_for_validation: bool,
-) -> pengvin_shader::ShaderOptions {
-    let mut target = shader_target();
-    if opts.generic_compute {
-        target.fast_shaders = false;
-    }
-    let rq_null_tlas_counter = crate::d3d12x::rq_null_tlas::counter(&target);
-    let id = pengvin_shader::spirv::program_id(code);
-    let rq_part_off = crate::d3d12x::rq_null_tlas::part_switch(&target, id);
-    pengvin_shader::ShaderOptions {
-        strip_custom_ext_for_validation,
-        separate_sun_depth: super::c2::resolve(id),
-        long_sun_depth: super::c2::long_program(id),
-        stage: pengvin_shader::ShaderStage::from(opts.stage),
-        target,
-        wave64: opts.wave64,
-        vgprs: opts.vgprs,
-        float_mode: opts.float_mode,
-        workgroup_size: [
-            opts.threads[0].max(1),
-            opts.threads[1].max(1),
-            opts.threads[2].max(1),
-        ],
-        lds_bytes: opts.lds_bytes,
-        user_sgpr_count: opts.user_sgprs.min(32),
-        compute_rsrc2: opts.compute_rsrc2,
-        ps_input_addr: opts.ps_input_addr,
-        ps_in_control: opts.ps_in_control,
-        ps_col_format: opts.ps_col_format,
-        ps_shader_mask: opts.ps_shader_mask,
-        ps_z_format: opts.ps_z_format,
-        db_shader_control: opts.db_shader_control,
-        ps_per_sample: opts.ps_per_sample,
-        ps_dual_source: opts.ps_dual_source,
-        vs_clip_cntl: opts.vs_clip_cntl,
-        vs_pos_format: opts.vs_pos_format,
-        mesh_max_vertices: opts.mesh_limits[1].clamp(1, 256),
-        mesh_max_primitives: opts.mesh_limits[2].clamp(1, 256),
-        user_sgpr_base: u32::from(opts.user_sgpr_base),
-        vertex_buffer_extents: pengvin_shader::spirv::HashedVertexExtents(opts.vertex_buffer_extents),
-        ps_output_kinds: opts.ps_output_kinds,
-        ngg_es_verts: opts.ngg_es_verts,
-        payload_bytes: opts.payload_bytes,
-        dispatch_threads: opts.dispatch_threads,
-        ps_input_cntl: opts.ps_input_cntl.clone(),
-        ps_input_splits: opts.ps_input_splits.clone(),
-        vs_out_config: opts.vs_out_config,
-        mesh_statistics: opts.mesh_statistics,
-        mesh_rows: opts.mesh_rows,
-        mesh_draws: opts.mesh_draws,
-        mesh_topology: match opts.mesh_topology {
-            0 => pengvin_shader::spirv::MeshTopology::Points,
-            1 => pengvin_shader::spirv::MeshTopology::Lines,
-            _ => pengvin_shader::spirv::MeshTopology::Triangles,
-        },
-        gfx1151_buffers: !strip_custom_ext_for_validation && initialized().is_some_and(|vk| vk.gfx1151_buffers),
-        card_formats: crate::d3d12x::card_formats::formats(),
-        card_missed: crate::d3d12x::card_formats::missed(),
-        table_cbvs: opts.table_cbvs.clone().into(),
-        rq_null_tlas_counter,
-        rq_part_off,
-        variants: opts.variants.clone(),
-        pixel_offsets: opts.pixel_offsets,
-        mesh_offset: opts.mesh_offset,
-        pixel_reads: pengvin_shader::spirv::HashedPixelReads(opts.pixel_reads),
-        ..pengvin_shader::ShaderOptions::default()
-    }
+pub(super) fn shader_options(code: &[u8], stage: HwStage, input: &StageInputs) -> ShaderOptions {
+    options_for(pengvin_shader::spirv::program_id(code), stage, input.clone())
 }
 
+fn options_for(id: u32, stage: HwStage, input: StageInputs) -> ShaderOptions {
+    let target = shader_target();
+    ShaderOptions {
+        separate_sun_depth: super::c2::resolve(id),
+        long_sun_depth: super::c2::long_program(id),
+        target,
+        gfx1151_buffers: initialized().is_some_and(|vk| vk.gfx1151_buffers),
+        card_formats: super::card_formats::formats(),
+        card_missed: super::card_formats::missed(),
+        rq_null_tlas_counter: super::rq_null_tlas::counter(&target),
+        rq_part_off: super::rq_null_tlas::part_switch(&target, id),
+        ..input.into_options(stage)
+    }
+}
 
 pub(crate) struct PresentPlane {
     pub image: Option<std::sync::Arc<crate::vk::NativeImage>>,
@@ -3638,7 +2156,8 @@ pub(crate) fn present_planes(
         let output = crate::vk::compose::Output::for_planes(&shown);
         crate::vk::compose::scene_first(&mut shown);
         let ui = shown.last().copied();
-        let shot = crate::shot::wanted(&shown);
+        let extent = shown.first().map(|p| (p.image.desc.width, p.image.desc.height));
+        let mut frame = crate::frame::context(extent);
         let mut splash_prompt = None;
         let splash = crate::splash::planes(vk.ctx, ui, &mut splash_prompt);
         let (present_planes, timing) = if splash.is_empty() {
@@ -3647,7 +2166,7 @@ pub(crate) fn present_planes(
             (splash.as_slice(), None)
         };
         let mut retired = crate::splash::take_retired();
-        let present_opaque = vk.present_native(present_planes, output, title_frame, timing, &mut retired);
+        let present_opaque = vk.present_native(&frame, present_planes, output, title_frame, timing, &mut retired);
         crate::splash::keep_retired(retired);
         presented = present_opaque.is_some();
         clock.mark("present");
@@ -3656,16 +2175,18 @@ pub(crate) fn present_planes(
         {
             crate::splash::probe(ui, point.as_slice());
         }
-        if let Some((asks, turn, path, planes)) = shot {
-            crate::shot::take(asks, turn, path, &planes, ready.as_ref().ok().map(Option::as_slice));
+        if let Some(request) = frame.capture.take() {
+            crate::shot::take(request, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
-        crate::card_grab::serve(&shown, ready.as_ref().ok().map(Option::as_slice));
+        for request in frame.readbacks {
+            crate::card_grab::serve(request, &shown, ready.as_ref().ok().map(Option::as_slice));
+        }
         clock.mark("splash");
-        let emptied = crate::d3d12x::sync::submit(crate::d3d12x::sync::GRAPHICS, &[], &[], &[]).is_ok();
+        let emptied = crate::d3d12x::sync::submit_empty().is_ok();
         clock.mark("empty_submit");
         if emptied {
             let shown: Vec<_> = planes.iter().filter_map(|p| p.image.clone()).collect();
-            crate::d3d12x::sync::retire_unrecorded(shown);
+            crate::d3d12x::sync::retire_since(shown, crate::d3d12x::sync::now());
         }
         clock.mark("retire");
     } else if let Some((call, hold_ns)) = timing {
@@ -3778,7 +2299,6 @@ pub(crate) fn presents_completed() -> u64 {
     PRESENT_COUNT.load(Ordering::Relaxed)
 }
 
-
 struct Slab {
     base: usize,
     size: usize,
@@ -3855,7 +2375,6 @@ fn alloc_unified(bytes: usize, card: bool) -> Option<(usize, usize)> {
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     (!ptr.is_null()).then_some((ptr as usize, bytes))
 }
-
 
 pub(crate) fn dxgi_to_vk_format(dxgi: u32) -> VkFormat {
     crate::vk::image::dxgi_to_vk_format(dxgi).unwrap_or(crate::vk::ffi::VK_FORMAT_UNDEFINED) as VkFormat
@@ -4120,42 +2639,20 @@ mod tests {
     fn title_timestamps_bracket_one_batch_with_or_without_a_prologue() {
         use super::*;
 
-        let command = |handle| VkCommandBufferSubmitInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            p_next: std::ptr::null(),
-            command_buffer: handle,
-            device_mask: 1,
-        };
-        let batch = |commands: &[VkCommandBufferSubmitInfo]| VkSubmitInfo2 {
-            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            p_next: std::ptr::null(),
-            flags: 0,
-            wait_semaphore_info_count: 0,
-            p_wait_semaphore_infos: std::ptr::null(),
-            command_buffer_info_count: commands.len() as u32,
-            p_command_buffer_infos: commands.as_ptr(),
-            signal_semaphore_info_count: 0,
-            p_signal_semaphore_infos: std::ptr::null(),
-        };
-        let prologue = [command(10)];
-        let title = [command(20), command(21)];
-        let original = [batch(&prologue), batch(&title), batch(&[])];
+        let prologue = SubmitBatch::new(&[10], &[], &[], &[]);
+        let mut title = SubmitBatch::new(&[20, 21], &[], &[], &[]);
+        title.cmds[0].deviceMask = 1;
+        let original = [prologue.view(), title.view(), Submission::default()];
         for (inline, batches) in [(true, &original[..]), (false, &original[1..])] {
             let batch = TitleBatch::new(inline, &[(1, 2), (3, 4)], None);
             let commands = batch.timestamp_commands(batches, [30, 31]);
-            assert_eq!(batch.index, usize::from(inline));
             assert_eq!(batch.completion, Some((3, 4)));
-            assert_eq!(commands.iter().map(|command| command.command_buffer).collect::<Vec<_>>(), [30, 20, 21, 31]);
-            assert_eq!(commands[1].device_mask, 1);
             let mut measured = batches.to_vec();
             batch.install(&mut measured, &commands);
-            assert_eq!(measured[batch.index].command_buffer_info_count, 4);
-            assert_eq!(measured[batch.index].p_command_buffer_infos, commands.as_ptr());
-            if inline {
-                assert_eq!(measured[0].p_command_buffer_infos, prologue.as_ptr());
-                assert_eq!(measured[0].command_buffer_info_count, 1);
-            }
-            assert_eq!(measured.last().unwrap().command_buffer_info_count, 0);
+            assert_eq!(measured.iter().flat_map(|b| b.cmds).map(|c| c.commandBuffer).collect::<Vec<_>>(),
+                if inline { vec![10, 30, 20, 21, 31] } else { vec![30, 20, 21, 31] });
+            assert_eq!(measured[usize::from(inline)].cmds[1].deviceMask, 1);
+            assert!(measured.last().unwrap().cmds.is_empty());
         }
     }
 
@@ -4164,71 +2661,24 @@ mod tests {
     use crate::vk::host::wave_lanes;
     use pengvin_shader::spirv::Wave64;
 
-    fn subgroups(stages: u32, min: u32, max: u32) -> VkPhysicalDeviceSubgroupSizeControlProperties {
-        VkPhysicalDeviceSubgroupSizeControlProperties {
-            sType: 0,
-            pNext: std::ptr::null_mut(),
-            minSubgroupSize: min,
-            maxSubgroupSize: max,
-            maxComputeWorkgroupSubgroups: 32,
-            requiredSubgroupSizeStages: stages,
+    #[test]
+    fn only_supported_stages_can_request_the_translated_wave_width() {
+        use crate::vk::context::Subgroups;
+        let compute = VK_SHADER_STAGE_COMPUTE_BIT;
+        let mesh = VK_SHADER_STAGE_MESH_BIT_EXT;
+        let paired = Subgroups { control: true, full: true, stages: compute | mesh, min: 32, max: 32 };
+        let native = Subgroups { max: 64, stages: compute, ..paired };
+        let wide = wave_lanes(true, Wave64::Native);
+        for stage in [compute, mesh] {
+            for is_wide in [false, true] {
+                assert_eq!(paired.required(stage, wave_lanes(is_wide, Wave64::Paired)), Some(32));
+            }
         }
-    }
-
-    #[test]
-    fn a_paired_64_lane_wave_requires_32_lane_subgroups() {
-        const COMPUTE: u32 = VK_SHADER_STAGE_COMPUTE_BIT;
-        const MESH: u32 = VK_SHADER_STAGE_MESH_BIT_EXT;
-        // NVIDIA's driver: 32 lanes only.
-        let nvidia = subgroups(COMPUTE | MESH, 32, 32);
-        for stage in [COMPUTE, MESH] {
-            assert_eq!(required_subgroup_size(true, &nvidia, stage, wave_lanes(true, Wave64::Paired)), Some(32));
-            assert_eq!(required_subgroup_size(true, &nvidia, stage, wave_lanes(false, Wave64::Paired)), Some(32));
-        }
-        assert_eq!(required_subgroup_size(true, &nvidia, COMPUTE, wave_lanes(true, Wave64::Native)), None);
-        assert_eq!(
-            required_subgroup_size(true, &subgroups(COMPUTE, 8, 32), COMPUTE, wave_lanes(true, Wave64::Paired)),
-            Some(32)
-        );
-    }
-
-    #[test]
-    fn a_native_wave_requires_its_own_lanes() {
-        const COMPUTE: u32 = VK_SHADER_STAGE_COMPUTE_BIT;
-        let radv = subgroups(COMPUTE, 32, 64);
-        assert_eq!(required_subgroup_size(true, &radv, COMPUTE, wave_lanes(true, Wave64::Native)), Some(64));
-        assert_eq!(required_subgroup_size(true, &radv, COMPUTE, wave_lanes(false, Wave64::Native)), Some(32));
-    }
-
-    #[test]
-    fn no_size_is_required_of_a_stage_the_device_does_not_let_require_one() {
-        const COMPUTE: u32 = VK_SHADER_STAGE_COMPUTE_BIT;
-        let radv = subgroups(COMPUTE, 32, 64);
-        assert_eq!(required_subgroup_size(true, &radv, VK_SHADER_STAGE_FRAGMENT_BIT, 32), None);
-        assert_eq!(required_subgroup_size(false, &radv, COMPUTE, 32), None);
-    }
-
-    fn load_without(missing: &[&CStr], shader_module_identifier: bool) -> Result<VkFns, crate::vk::host::Refusal> {
-        unsafe extern "system" fn unused_device_entry() {}
-        unsafe extern "system" fn test_device_proc_addr(
-            device: VkDevice,
-            name: *const std::ffi::c_char,
-        ) -> Option<crate::vk::ffi::PFN_vkVoidFunction> {
-            let missing = unsafe { &*(device as *const &[&CStr]) };
-            let name = unsafe { CStr::from_ptr(name) };
-            (!missing.contains(&name)).then_some(unused_device_entry)
-        }
-        load_backend_fns(&raw const missing as usize, test_device_proc_addr, "test device", shader_module_identifier, true)
-    }
-
-    #[test]
-    fn indirect_draws_require_the_device_address_entry_even_when_the_legacy_entry_exists() {
-        assert!(load_without(&[c"vkCmdDrawIndirect"], false).is_ok());
-        let missing = c"vkCmdDrawIndirect2KHR";
-        assert!(matches!(
-            load_without(&[missing], false),
-            Err(crate::vk::host::Refusal::NoEntry { entry, .. }) if entry == missing
-        ));
+        assert_eq!(paired.required(compute, wide), None);
+        assert_eq!(native.required(compute, wide), Some(64));
+        assert_eq!(native.required(compute, wave_lanes(false, Wave64::Native)), Some(32));
+        assert_eq!(native.required(mesh, 32), None);
+        assert_eq!(Subgroups { control: false, ..native }.required(compute, 32), None);
     }
 
     #[test]
@@ -4273,10 +2723,10 @@ mod tests {
         let unpatched = compiled.words.clone();
         assert!(literals.iter().all(|l| unpatched[l.word_offset] == 0));
 
-        patch_literal_samplers(&mut compiled, |_, _| None);
+        patch_literal_samplers(&mut compiled.words, &literals, |_, _| None, |_, _| {});
         assert_eq!(compiled.words, unpatched);
 
-        patch_literal_samplers(&mut compiled, |_, compare| Some(if compare { 9 } else { 7 }));
+        patch_literal_samplers(&mut compiled.words, &literals, |_, compare| Some(if compare { 9 } else { 7 }), |_, _| {});
         let changed: Vec<(usize, u32)> = compiled
             .words
             .iter()
@@ -4378,19 +2828,18 @@ mod tests {
         use crate::vk::ffi::{VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT};
 
         let cases = [
-            ("graphics with timestamps", VK_QUEUE_GRAPHICS_BIT, 64, 1.0, true, true),
-            ("compute with timestamps", VK_QUEUE_COMPUTE_BIT, 64, 10.0, true, true),
-            ("transfer-only queue", VK_QUEUE_TRANSFER_BIT, 64, 1.0, true, false),
-            ("zero valid bits", VK_QUEUE_GRAPHICS_BIT, 0, 1.0, true, false),
-            ("36-bit valid bits", VK_QUEUE_GRAPHICS_BIT, 36, 1.0, true, false),
-            ("63-bit valid bits", VK_QUEUE_GRAPHICS_BIT, 63, 1.0, true, false),
-            ("zero period", VK_QUEUE_GRAPHICS_BIT, 64, 0.0, true, false),
-            ("nan period", VK_QUEUE_GRAPHICS_BIT, 64, f64::NAN, true, false),
-            ("missing cmd_write_timestamp2", VK_QUEUE_GRAPHICS_BIT, 64, 1.0, false, false),
+            ("graphics with timestamps", VK_QUEUE_GRAPHICS_BIT, 64, 1.0, true),
+            ("compute with timestamps", VK_QUEUE_COMPUTE_BIT, 64, 10.0, true),
+            ("transfer-only queue", VK_QUEUE_TRANSFER_BIT, 64, 1.0, false),
+            ("zero valid bits", VK_QUEUE_GRAPHICS_BIT, 0, 1.0, false),
+            ("36-bit valid bits", VK_QUEUE_GRAPHICS_BIT, 36, 1.0, false),
+            ("63-bit valid bits", VK_QUEUE_GRAPHICS_BIT, 63, 1.0, false),
+            ("zero period", VK_QUEUE_GRAPHICS_BIT, 64, 0.0, false),
+            ("nan period", VK_QUEUE_GRAPHICS_BIT, 64, f64::NAN, false),
         ];
-        for (name, flags, bits, period, has_fn, want) in cases {
+        for (name, flags, bits, period, want) in cases {
             assert_eq!(
-                clock_query_supported(flags, bits, period, has_fn),
+                clock_query_supported(flags, bits, period),
                 want,
                 "case {name}"
             );
@@ -4411,20 +2860,12 @@ mod tests {
         assert_eq!(waits.as_slice(), &[(0xA, 5), (0xB, 9), (0xC, 1)]);
         assert_eq!(signals.as_slice(), &[(0xF0, 7), (0xE0, 4), (0xFF, 12)]);
 
-        // With ordered_completion, lane_sem (last) splits into an empty trailing batch,
-        // which RADV still coalesces into a single CS.
-        let batches = [
-            crate::d3d12x::sends::Batch {
-                cmds: cmds.len() as u32,
-                waits: waits.len() as u32,
-                signals: (signals.len() - 1) as u32,
-            },
-            crate::d3d12x::sends::Batch {
-                cmds: 0,
-                waits: 0,
-                signals: 1,
-            },
-        ];
+        let submit = SubmitBatch::new(&cmds, &waits, &signals, &[]);
+        let batches = VkBackend::split_completion(submit.view(), true).unwrap();
+        assert_eq!(batches[0].signals.len(), 2);
+        let [done] = batches[1].signals else { panic!("expected the lane completion signal") };
+        assert_eq!((done.semaphore, done.value), (0xFF, 12));
+        assert!(batches[1].cmds.is_empty());
         assert_eq!(crate::d3d12x::sends::predicted_cs(&batches), 1);
     }
 
@@ -4438,10 +2879,8 @@ pub(crate) fn clock_query_supported(
     queue_flags: u32,
     timestamp_valid_bits: u32,
     timestamp_period: f64,
-    has_write_timestamp2: bool,
 ) -> bool {
-    has_write_timestamp2
-        && timestamp_valid_bits >= 64
+    timestamp_valid_bits >= 64
         && timestamp_period > 0.0
         && (queue_flags
             & (crate::vk::ffi::VK_QUEUE_GRAPHICS_BIT | crate::vk::ffi::VK_QUEUE_COMPUTE_BIT))

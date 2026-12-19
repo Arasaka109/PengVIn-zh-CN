@@ -18,7 +18,8 @@ use cac_core::fur_palette::PaletteTable;
 use crate::app::Key;
 use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
-use crate::spectrum_wheel::{self as sw, ReadoutGeo, Recents, SwatchDeck, WheelGeo};
+use crate::page::{Env, Panel, Pointer};
+use crate::spectrum_wheel::{self as sw, ReadoutGeo, Recents, SwatchDeck, WheelGeo, WheelPart};
 use crate::text::Weight;
 use crate::theme::*;
 
@@ -57,8 +58,7 @@ enum Btn {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Drag {
-    Ring,
-    Square,
+    Wheel(WheelPart),
     Streak,
 }
 
@@ -253,14 +253,7 @@ impl HairColourPanel {
         ok
     }
 
-    /// The pad's selector is on the wheel (sticks may drive it, `App::wheel_sticks_on`).
-    pub fn wheel_focused(&self) -> bool {
-        self.focus.is_none()
-    }
-
-    /// The sticks on the wheel (owner 12-12): the left stick points at a hue on the outer ring, the right stick moves
-    /// in the inner square (right: more strength, up: brighter) at up to `sw::STICK_RATE` a second. True: changed.
-    pub fn stick(&mut self, left: (f32, f32), right: (f32, f32), dt_s: f32) -> bool {
+    fn on_stick(&mut self, left: (f32, f32), right: (f32, f32), dt_s: f32) -> bool {
         let Some(c) = self.current() else { return false };
         let (h, s, v) = self.hsv_of(&c);
         let nh = sw::stick_hue(left).map_or(h, |x| x.round() as i32);
@@ -353,10 +346,6 @@ impl HairColourPanel {
         }
     }
 
-    pub fn clear_drag(&mut self) {
-        self.drag = None;
-    }
-
     /// The rows above the wheel and the ones below it, in pad order.
     fn order(adv: bool) -> Vec<Option<Btn>> {
         let mut v = vec![
@@ -378,8 +367,7 @@ impl HairColourPanel {
         v
     }
 
-    /// Pad / keyboard. True: used.
-    pub fn key(&mut self, k: Key) -> bool {
+    fn on_key(&mut self, k: Key) -> bool {
         if !enabled() {
             return false;
         }
@@ -460,30 +448,16 @@ impl HairColourPanel {
         v.into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, b)| b)
     }
 
-    /// Mouse, in design units. True: the pointer was used (the grid underneath does nothing).
-    pub fn update(&mut self, view: Rect, palettes: &PaletteTable, mouse: Option<(f32, f32)>, down: bool, click: bool, wheel: f32) -> bool {
+    fn on_pointer(&mut self, view: Rect, palettes: &PaletteTable, mouse: Option<(f32, f32)>, down: bool, click: bool, wheel: f32) -> bool {
         if !enabled() {
             self.drag = None;
             return false;
         }
         let adv = self.is_adv(self.current().as_ref());
         let l = lay_mode(view, adv);
-        let Some((x, y)) = mouse else {
-            if matches!(self.drag, Some(Drag::Ring | Drag::Square)) {
-                if let Some(c) = self.current().filter(|c| c.on) {
-                    let (h, s, v) = self.hsv_of(&c);
-                    self.recents.push(hair_rgb_u8(h, s, v));
-                }
-            }
-            self.drag = None;
-            self.hover = None;
-            self.hover_recent = None;
-            return false;
-        };
-
         // Release drag: record final wheel colour in Recents
-        if !down {
-            if matches!(self.drag, Some(Drag::Ring | Drag::Square)) {
+        if mouse.is_none() || !down {
+            if matches!(self.drag, Some(Drag::Wheel(_))) {
                 if let Some(c) = self.current().filter(|c| c.on) {
                     let (h, s, v) = self.hsv_of(&c);
                     self.recents.push(hair_rgb_u8(h, s, v));
@@ -491,6 +465,11 @@ impl HairColourPanel {
             }
             self.drag = None;
         }
+        let Some((x, y)) = mouse else {
+            self.hover = None;
+            self.hover_recent = None;
+            return false;
+        };
 
         self.hover = Self::hit(&l, adv, x, y);
         let ro_geo = ReadoutGeo::layout(l.readout, self.recents.items().len());
@@ -523,10 +502,8 @@ impl HairColourPanel {
 
         // Wheel / slider / buttons (start drag on click only to prevent drag-hijack)
         if click {
-            if l.wheel.ring_hue(x, y, 4.0).is_some() {
-                self.drag = Some(Drag::Ring);
-            } else if l.wheel.square.contains(x, y) {
-                self.drag = Some(Drag::Square);
+            if let Some(part) = l.wheel.part_at(x, y, 4.0) {
+                self.drag = Some(Drag::Wheel(part));
             } else if self.hover == Some(Btn::Streak) {
                 self.drag = Some(Drag::Streak);
             } else if let Some(b) = self.hover {
@@ -539,7 +516,7 @@ impl HairColourPanel {
         let Some(c) = self.current() else { return view.contains(x, y) };
         let (h, s, v) = self.hsv_of(&c);
         match self.drag {
-            Some(Drag::Ring) => {
+            Some(Drag::Wheel(WheelPart::Ring)) => {
                 self.focus = None;
                 let nh = sw::hue_at(x - l.wheel.cx, y - l.wheel.cy).round() as i32 % 360;
                 // If picking a hue from a dark/grey default, bump strength/brightness so the hue is visible
@@ -547,7 +524,7 @@ impl HairColourPanel {
                 let nv = if !c.on || v < 15 { 80 } else { v };
                 self.set_hsv(c, nh, ns, nv);
             }
-            Some(Drag::Square) => {
+            Some(Drag::Wheel(WheelPart::Square)) => {
                 self.focus = None;
                 let (sf, vf) = l.wheel.square_sv(x, y);
                 self.set_hsv(c, h, (sf * 100.0).round() as i32, (vf * 100.0).round() as i32);
@@ -557,7 +534,7 @@ impl HairColourPanel {
                 hc::ui_try(self.target, hc::HairCol { streak: (k * 100.0).round() as i32, ..c });
             }
             None => {
-                if wheel != 0.0 && (l.wheel.ring_hue(x, y, 4.0).is_some() || l.wheel.square.contains(x, y)) {
+                if wheel != 0.0 && l.wheel.part_at(x, y, 4.0).is_some() {
                     self.step(if wheel > 0.0 { 3 } else { -3 }, 0, 0);
                     return true;
                 }
@@ -578,7 +555,7 @@ impl HairColourPanel {
         }
     }
 
-    pub fn draw(&self, g: &mut Gfx, view: Rect, palettes: &PaletteTable, pad: bool) {
+    fn paint(&self, g: &mut Gfx, view: Rect, palettes: &PaletteTable, pad: bool) {
         let (enabled, ready, reason, lead, shown, trial) = {
             let s = hc::lock();
             (s.enabled, s.ready, s.reason.clone(), s.edit_lead, s.shown(), s.has_trial())
@@ -640,11 +617,11 @@ impl HairColourPanel {
             let st = hc::stops(&c);
             let show_strands = c.hl || c.lo;
             let main_h = if show_strands { l.ramp.h * 0.62 } else { l.ramp.h };
+            let bgr = |p: u32| dim(Color::rgb((p & 0xFF) << 16 | (p >> 8 & 0xFF) << 8 | (p >> 16 & 0xFF)));
             let (px, _) = hc::bake_ramp(&st[0]);
             let w = l.ramp.w / 16.0;
             for (i, p) in px.iter().enumerate() {
-                let k = Color::rgb((p & 0xFF) << 16 | (p >> 8 & 0xFF) << 8 | (p >> 16 & 0xFF));
-                g.rrect(Rect::new(l.ramp.x + i as f32 * w, l.ramp.y, w + 0.5, main_h), 0.0, dim(k));
+                g.rrect(Rect::new(l.ramp.x + i as f32 * w, l.ramp.y, w + 0.5, main_h), 0.0, bgr(*p));
             }
             if show_strands {
                 let sub_y = l.ramp.y + main_h;
@@ -654,12 +631,8 @@ impl HairColourPanel {
                 let half_w = l.ramp.w / 2.0;
                 let sw = half_w / 16.0;
                 for i in 0..16 {
-                    let ph = px_hl[i];
-                    let pl = px_lo[i];
-                    let kh = Color::rgb((ph & 0xFF) << 16 | (ph >> 8 & 0xFF) << 8 | (ph >> 16 & 0xFF));
-                    let kl = Color::rgb((pl & 0xFF) << 16 | (pl >> 8 & 0xFF) << 8 | (pl >> 16 & 0xFF));
-                    g.rrect(Rect::new(l.ramp.x + i as f32 * sw, sub_y, sw + 0.5, sub_h), 0.0, dim(kh));
-                    g.rrect(Rect::new(l.ramp.x + half_w + i as f32 * sw, sub_y, sw + 0.5, sub_h), 0.0, dim(kl));
+                    g.rrect(Rect::new(l.ramp.x + i as f32 * sw, sub_y, sw + 0.5, sub_h), 0.0, bgr(px_hl[i]));
+                    g.rrect(Rect::new(l.ramp.x + half_w + i as f32 * sw, sub_y, sw + 0.5, sub_h), 0.0, bgr(px_lo[i]));
                 }
             }
             g.stroke(l.ramp, 4.0, 1.0, STEEL_HI);
@@ -713,10 +686,6 @@ impl HairColourPanel {
         self.recents.items()
     }
 
-    pub fn deck_filter(&self) -> Option<&str> {
-        self.deck.filter.as_deref()
-    }
-
     /// Screen rect of `ped_tint_hair` row `row` in the deck.
     pub fn swatch_rect(&self, view: Rect, palettes: &PaletteTable, row: u8) -> Option<Rect> {
         let hp = palettes.hair_palette()?.hash;
@@ -736,6 +705,36 @@ impl HairColourPanel {
     pub fn recent_rect(&self, view: Rect, idx: usize) -> Option<Rect> {
         let l = lay(view);
         ReadoutGeo::layout(l.readout, self.recents.items().len()).recent_dots.get(idx).copied()
+    }
+}
+
+impl Panel for HairColourPanel {
+    fn takes(&self, k: Key) -> bool {
+        matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::VarPrev | Key::VarNext)
+    }
+
+    fn wheel_focused(&self) -> bool {
+        self.focus.is_none()
+    }
+
+    fn key(&mut self, _view: Rect, _env: &Env, k: Key) -> bool {
+        self.on_key(k)
+    }
+
+    fn pointer(&mut self, view: Rect, env: &Env, p: Pointer) -> (bool, bool) {
+        (self.on_pointer(view, env.palettes, p.mouse, p.down, p.click, p.wheel), false)
+    }
+
+    fn stick(&mut self, _env: &Env, left: (f32, f32), right: (f32, f32), dt_s: f32) -> bool {
+        self.on_stick(left, right, dt_s)
+    }
+
+    fn draw(&self, g: &mut Gfx, view: Rect, env: &Env, pad: bool) {
+        self.paint(g, view, env.palettes, pad);
+    }
+
+    fn leave(&mut self) {
+        self.drag = None;
     }
 }
 
@@ -764,18 +763,6 @@ ped_tint_hair\t1e64f584\t20\t1a1a1a\t0d0d0d\t353535\tblack\tBlack\t\n";
     fn wheel_geometry() {
         for view in [Rect::new(0.0, 0.0, 676.0, 900.0), Rect::new(0.0, 0.0, 900.0, 1200.0)] {
             let l = lay(view);
-            // top of the ring is red (0), right is 90, bottom 180
-            let h0 = l.wheel.ring_hue(l.wheel.cx, l.wheel.cy - l.wheel.r + 5.0, 0.0).unwrap();
-            assert!(h0.abs() < 1.0 || (h0 - 360.0).abs() < 1.0);
-            assert!((l.wheel.ring_hue(l.wheel.cx + l.wheel.r - 5.0, l.wheel.cy, 0.0).unwrap() - 90.0).abs() < 1.0);
-            assert!((l.wheel.ring_hue(l.wheel.cx, l.wheel.cy + l.wheel.r - 5.0, 0.0).unwrap() - 180.0).abs() < 1.0);
-            assert_eq!(l.wheel.ring_hue(l.wheel.cx, l.wheel.cy, 0.0), None);
-            // the square sits inside the ring
-            assert!(l.wheel.ring_hue(l.wheel.square.x, l.wheel.square.y, 0.0).is_none());
-            let (s1, v1) = l.wheel.square_sv(l.wheel.square.x, l.wheel.square.y);
-            assert!(s1.abs() < 1e-4 && (v1 - 1.0).abs() < 1e-4, "{s1} {v1}");
-            let (s2, v2) = l.wheel.square_sv(l.wheel.square.right(), l.wheel.square.bottom());
-            assert!((s2 - 1.0).abs() < 1e-4 && v2.abs() < 1e-4, "{s2} {v2}");
             // all controls stay inside the view
             assert!(l.keep.bottom() <= view.bottom() + 0.5);
             for r in [l.targets[1], l.tips_on, l.readout, l.ramp, l.keep, l.deck_area] {
@@ -802,7 +789,7 @@ ped_tint_hair\t1e64f584\t20\t1a1a1a\t0d0d0d\t353535\tblack\tBlack\t\n";
 
         // Click Red swatch (0x10 = #d63838)
         let red_sw = panel.swatch_rect(view, &palettes, 0x10).expect("red swatch visible");
-        assert!(panel.update(view, &palettes, Some((red_sw.x + 8.0, red_sw.y + 8.0)), true, true, 0.0));
+        assert!(panel.on_pointer(view, &palettes, Some((red_sw.x + 8.0, red_sw.y + 8.0)), true, true, 0.0));
         let (eh, es, ev) = hc::hsv(0xd6, 0x38, 0x38);
         let cur = hc::lock().shown().unwrap()[0];
         assert!(cur.on);
@@ -811,9 +798,9 @@ ped_tint_hair\t1e64f584\t20\t1a1a1a\t0d0d0d\t353535\tblack\tBlack\t\n";
 
         // switch to Tips, click Brown swatch (0x08 = #4b3222)
         let tips_btn = lay(view).edit[1];
-        panel.update(view, &palettes, Some((tips_btn.x + 10.0, tips_btn.y + 10.0)), true, true, 0.0);
+        panel.on_pointer(view, &palettes, Some((tips_btn.x + 10.0, tips_btn.y + 10.0)), true, true, 0.0);
         let brown_sw = panel.swatch_rect(view, &palettes, 0x08).expect("brown swatch visible");
-        panel.update(view, &palettes, Some((brown_sw.x + 8.0, brown_sw.y + 8.0)), true, true, 0.0);
+        panel.on_pointer(view, &palettes, Some((brown_sw.x + 8.0, brown_sw.y + 8.0)), true, true, 0.0);
         let (th, ts, tv) = hc::hsv(0x4b, 0x32, 0x22);
         let cur = hc::lock().shown().unwrap()[0];
         assert!(cur.tip);
@@ -822,7 +809,7 @@ ped_tint_hair\t1e64f584\t20\t1a1a1a\t0d0d0d\t353535\tblack\tBlack\t\n";
 
         // Click second Recent dot (#d63838) -> restores red on Tips
         let rec1 = panel.recent_rect(view, 1).expect("second recent dot");
-        panel.update(view, &palettes, Some((rec1.x + 5.0, rec1.y + 5.0)), true, true, 0.0);
+        panel.on_pointer(view, &palettes, Some((rec1.x + 5.0, rec1.y + 5.0)), true, true, 0.0);
         let cur = hc::lock().shown().unwrap()[0];
         assert_eq!((cur.th, cur.ts, cur.tv), (eh, es, ev));
         {

@@ -18,7 +18,6 @@ pub(crate) fn increment(kind: u32) -> Option<u32> {
 }
 
 pub(crate) fn heap_created(desc: [u32; 4], start: u64, size: u64, placed: bool) {
-    crate::d3d12x::release_slots::heap_made(desc[0], start, size);
     crate::d3d12x::slot_map::heap_made(desc, start, size, placed);
     if desc[0] == 0 && desc[2] & 1 != 0 {
         crate::d3d12x::bindless_split::heap_made(start, size, placed);
@@ -29,7 +28,6 @@ pub(crate) fn heap_destroyed(desc: [u32; 4], start: u64) {
     if desc[0] == 0 && desc[2] & 1 != 0 {
         crate::d3d12x::bindless_split::heap_gone(start);
     }
-    crate::d3d12x::release_slots::heap_gone(desc[0], start);
     crate::d3d12x::slot_map::heap_gone(desc[0], start);
 }
 
@@ -118,12 +116,7 @@ pub(crate) fn publish_handle_slot(
     words.slot
 }
 
-pub(crate) fn publish_zero_image_slot(handle: u64, words: ImageSlotWords) -> [u32; 8] {
-    write_slot32(handle, &words.slot);
-    words.slot
-}
-
-pub(crate) fn publish_offline_image_slot(handle: u64, words: [u32; 8]) -> [u32; 8] {
+pub(crate) fn publish_untracked(handle: u64, words: [u32; 8]) -> [u32; 8] {
     write_slot32(handle, &words);
     words
 }

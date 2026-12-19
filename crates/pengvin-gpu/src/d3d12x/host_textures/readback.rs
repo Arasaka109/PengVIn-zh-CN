@@ -1,75 +1,16 @@
 //! Plain layout: the level's rows of elements with no padding; block formats keep their blocks (BC1 8, BC3/BC7 16 bytes per 4x4 texels).
 //! Blocks until the card copied the level: callers must hold no lane's submit lock and no [`super::send::Recorded`] whose ops show the texture.
 
-use std::fmt;
-
 use super::{HostTexture, HostTextures, Model, READ_BYTES, READ_WAITS, READS, Shown};
 use crate::d3d12x::sync;
 use crate::vk::VkError;
 use crate::vk::ffi::*;
 use crate::vk::image::{FormatInfo, NativeImageDesc};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Plain {
-    pub layout: PlainLayout,
-    pub bytes: Vec<u8>,
-}
+pub use pengvin_core::gpu::streamed::{Plain, PlainLayout, ReadError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlainLayout {
-    pub mip: u32,
-    pub slice: u32,
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-    pub element_bytes: u32,
-    pub block: u32,
-    pub row_pitch: u64,
-    pub rows: u32,
-    pub slice_pitch: u64,
-    pub size: u64,
-}
-
-#[derive(Debug)]
-pub enum ReadError {
-    NotShown { handle: u64 },
-    Unsent { texture: u64 },
-    NotHeld { level: u32, first: u32, levels: u32 },
-    NoSlice { slice: u32, slices: u32 },
-    Format { dxgi: u32, why: &'static str },
-    Card(VkError),
-}
-
-impl fmt::Display for ReadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ReadError::NotShown { handle } => write!(f, "handle {handle:#x} shows no texture"),
-            ReadError::Unsent { texture } => {
-                write!(f, "texture {texture}: its show is not recorded")
-            }
-            ReadError::NotHeld {
-                level,
-                first,
-                levels,
-            } => write!(
-                f,
-                "title level {level} is not held: the texture holds {levels} levels from {first}"
-            ),
-            ReadError::NoSlice { slice, slices } => {
-                write!(f, "slice {slice} of a texture of {slices}")
-            }
-            ReadError::Format { dxgi, why } => write!(f, "format {dxgi}: {why}"),
-            ReadError::Card(why) => write!(f, "the card: {why}"),
-        }
-    }
-}
-
-impl std::error::Error for ReadError {}
-
-impl From<VkError> for ReadError {
-    fn from(why: VkError) -> Self {
-        ReadError::Card(why)
-    }
+fn card(error: VkError) -> ReadError {
+    ReadError::Card(error.to_string())
 }
 
 pub fn plain(
@@ -155,7 +96,7 @@ impl HostTextures {
         level: u32,
         slice: u32,
     ) -> Result<Plain, ReadError> {
-        let image = texture.image().ok_or_else(refused)?;
+        let image = texture.image().ok_or_else(|| card(refused()))?;
         let layout = plain(
             &image.desc,
             &image.format_info,
@@ -175,14 +116,14 @@ impl HostTextures {
             });
         }
         if self.title_lanes {
-            let points = sync::lane_points().map_err(|r| VkError::Vulkan("lane points", r))?;
+            let points = sync::lane_points().map_err(|r| card(VkError::Vulkan("lane points", r)))?;
             for (semaphore, value) in points {
                 self.ctx
                     .wait_card(semaphore, value)
-                    .map_err(|r| VkError::Vulkan("vkWaitSemaphores(lane)", r))?;
+                    .map_err(|r| card(VkError::Vulkan("vkWaitSemaphores(lane)", r)))?;
             }
         }
-        let bytes = self.copied(texture, &layout)?;
+        let bytes = self.copied(texture, &layout).map_err(card)?;
         self.count(READS, 1);
         self.count(READ_BYTES, layout.size);
         Ok(Plain { layout, bytes })
@@ -195,57 +136,32 @@ impl HostTextures {
         let buffer =
             ctx.create_buffer(layout.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false)?;
         if buffer.mapped.is_null() {
-            ctx.destroy_buffer_alloc(buffer);
             return Err(VkError::Unsupported("a readback buffer not mapped".into()));
         }
-        let region = VkBufferImageCopy2 {
-            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
-            bufferOffset: 0,
-            bufferRowLength: 0,
-            bufferImageHeight: 0,
-            imageSubresource: VkImageSubresourceLayers {
-                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mipLevel: layout.mip,
-                baseArrayLayer: layout.slice,
-                layerCount: 1,
-            },
-            imageOffset: VkOffset3D::default(),
-            imageExtent: VkExtent3D {
-                width: layout.width,
-                height: layout.height,
-                depth: layout.depth,
-            },
-        };
+        let region = VkBufferImageCopy2::packed(
+            0,
+            VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, layout.mip, layout.slice),
+            [layout.width, layout.height, layout.depth],
+        );
         let done = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-            barrier(
-                self,
-                cmd,
-                (
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_MEMORY_WRITE_BIT,
-                ),
-                (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
-            );
-            let copy = VkCopyImageToBufferInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                pNext: std::ptr::null(),
-                srcImage: image.image,
-                // A texture's images stay in the general layout once a submission gave it one
-                // (`send`), and a texture whose show is submitted was given it.
-                srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-                dstBuffer: buffer.buffer,
-                regionCount: 1,
-                pRegions: &region,
-            };
+            unsafe {
+                ctx.order(
+                    cmd,
+                    (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT),
+                    (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
+                )
+            }
+            // A texture's images stay in the general layout once a submission gave it one
+            // (`send`), and a texture whose show is submitted was given it.
             // SAFETY: the image is live (the caller holds its texture) and the buffer is ours.
-            unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
-            barrier(
-                self,
-                cmd,
-                (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
-                (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT),
-            );
+            unsafe { ctx.image_to_buffer(cmd, (image.image, VK_IMAGE_LAYOUT_GENERAL), buffer.buffer, &[region]) };
+            unsafe {
+                ctx.order(
+                    cmd,
+                    (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+                    (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT),
+                )
+            }
             Ok(())
         });
         let bytes = done.map(|()| {
@@ -253,38 +169,8 @@ impl HostTextures {
             // finished (`submit_one_shot` waits for it).
             unsafe { std::slice::from_raw_parts(buffer.mapped, layout.size as usize) }.to_vec()
         });
-        ctx.destroy_buffer_alloc(buffer);
         bytes
     }
-}
-
-fn barrier(
-    owner: &HostTextures,
-    cmd: VkCommandBuffer,
-    before: (VkFlags64, VkFlags64),
-    after: (VkFlags64, VkFlags64),
-) {
-    let barrier = VkMemoryBarrier2 {
-        sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        pNext: std::ptr::null(),
-        srcStageMask: before.0,
-        srcAccessMask: before.1,
-        dstStageMask: after.0,
-        dstAccessMask: after.1,
-    };
-    let dep = VkDependencyInfo {
-        sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        pNext: std::ptr::null(),
-        dependencyFlags: 0,
-        memoryBarrierCount: 1,
-        pMemoryBarriers: &barrier,
-        bufferMemoryBarrierCount: 0,
-        pBufferMemoryBarriers: std::ptr::null(),
-        imageMemoryBarrierCount: 0,
-        pImageMemoryBarriers: std::ptr::null(),
-    };
-    // SAFETY: a barrier with no resource in it.
-    unsafe { (owner.ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
 }
 
 #[cfg(test)]

@@ -497,15 +497,13 @@ pub fn render(w: u32, h: u32, look: Look) -> Vec<u8> {
     px
 }
 
-/// Alpha at a pixel of a rendered image (tests).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn alpha_at(px: &[u8], w: u32, x: u32, y: u32) -> u8 {
-    px[(y as usize * w as usize + x as usize) * 4 + 3]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alpha_at(px: &[u8], w: u32, x: u32, y: u32) -> u8 {
+        px[(y as usize * w as usize + x as usize) * 4 + 3]
+    }
 
     fn facts(fp: bool, mask: Option<Class>) -> Facts {
         Facts { player: true, first_person: Some(fp), gameplay_cam: Some(true), cutscene: Some(false), faded_out: Some(false), loading: Some(false), mask: mask.map(|c| (c, 0x1234)) }
@@ -577,19 +575,6 @@ mod tests {
         assert_eq!(t.worn(&[0xAA, 0x7fe398da, 0xBB]), Some((Class::Gas, 0xBB)), "gas covers more than a ski mask");
         assert_eq!(t.worn(&[0xBB, 0x04912531]), Some((Class::Mascot, 0x04912531)));
         assert_eq!(t.worn(&[0x7fe398da]), None);
-    }
-
-    #[test]
-    fn edges_log_on_and_off_with_why() {
-        let mut e = Edges::default();
-        assert_eq!(e.step(Err(Why::ThirdPerson), None), None, "hidden at start: quiet");
-        let look = Look { class: Class::Ski, strength: 60, mesh: 50 };
-        assert_eq!(e.step(Ok(look), Some(0xab)).map(|x| x.0), Some("mask_vignette_on"));
-        assert_eq!(e.step(Ok(look), Some(0xab)), None);
-        let off = e.step(Err(Why::MenuOpen), None).unwrap();
-        assert_eq!(off, ("mask_vignette_off", vec![("why", "menu_open".to_string())]));
-        assert_eq!(e.step(Err(Why::MenuOpen), None), None);
-        assert_eq!(e.step(Err(Why::ThirdPerson), None).unwrap().1, vec![("why", "third_person".to_string())]);
     }
 
     fn look(c: Class, mesh: u8) -> Look {

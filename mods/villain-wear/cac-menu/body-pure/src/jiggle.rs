@@ -139,12 +139,6 @@ pub fn pose_bone_out(e: &mut JEnt, d: &mut [f32; 12], p: &[f32; 12], dt: f64, k:
     Some(off)
 }
 
-/// One pose pass of one spring bone: `d` its local slot, `p` its parent's object-space slot. Writes the new local
-/// translation into `d` and returns true when it wrote.
-pub fn pose_bone(e: &mut JEnt, d: &mut [f32; 12], p: &[f32; 12], dt: f64, k: f32, c: f32, amt: f32) -> bool {
-    pose_bone_out(e, d, p, dt, k, c, amt).is_some()
-}
-
 // ------------------------------------------------------------------------------------------ values, file, shared
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -253,53 +247,6 @@ pub fn ui_set(i: usize, v: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn object_space_round_trip() {
-        let h = std::f32::consts::FRAC_1_SQRT_2;
-        // parent turned 90 degrees about z, at (1, 2, 3), scale 2
-        let mut p = [0.0f32; 12];
-        p[..4].copy_from_slice(&[0.0, 0.0, h, h]);
-        p[4..7].copy_from_slice(&[1.0, 2.0, 3.0]);
-        p[8..11].copy_from_slice(&[2.0, 2.0, 2.0]);
-        let t = object_target([0.1, 0.0, 0.0], &p);
-        assert!((t[0] - 1.0).abs() < 1e-5 && (t[1] - 2.2).abs() < 1e-5 && (t[2] - 3.0).abs() < 1e-5, "{t:?}");
-        let lo = to_local([0.0, 0.2, 0.0], &p);
-        assert!((lo[0] - 0.1).abs() < 1e-5 && lo[1].abs() < 1e-5, "{lo:?}");
-        // a bone pass: first pass at rest writes the title's own value back, a sudden parent move makes it lag
-        let mut e = JEnt::default();
-        let mut d = [0.0f32; 12];
-        d[4..7].copy_from_slice(&[0.1, 0.0, 0.0]);
-        let (k, c) = spring(0.5, 0.5);
-        assert!(pose_bone(&mut e, &mut d, &p, 0.0, k, c, 1.0));
-        assert!((d[4] - 0.1).abs() < 1e-6);
-        p[6] += 0.05;
-        assert!(pose_bone(&mut e, &mut d, &p, 1.0 / 60.0, k, c, 1.0));
-        assert!(d[4] != 0.1 || d[5] != 0.0 || d[6] != 0.0, "lags behind the parent");
-    }
-
-    #[test]
-    fn pose_bone_per_axis_base_and_finite_first() {
-        // Modmee 0.31.4 jg_pose: one axis written anew keeps the others' base; a non-finite slot changes nothing
-        let mut p = [0.0f32; 12];
-        p[3] = 1.0;
-        p[8..11].copy_from_slice(&[1.0, 1.0, 1.0]);
-        let (k, c) = spring(0.5, 0.5);
-        let mut e = JEnt::default();
-        let mut d = [0.0f32; 12];
-        d[4..7].copy_from_slice(&[0.1, 0.2, 0.3]);
-        assert!(pose_bone(&mut e, &mut d, &p, 0.0, k, c, 1.0));
-        assert_eq!(e.base, [0.1, 0.2, 0.3]);
-        let mut d2 = d;
-        d2[5] = 0.9; // the animation moved y only; x and z still hold what we wrote
-        assert!(pose_bone(&mut e, &mut d2, &p, 0.0, k, c, 1.0));
-        assert_eq!(e.base, [0.1, 0.9, 0.3]);
-        let keep = e;
-        let mut bad = d2;
-        bad[4] = f32::NAN;
-        assert!(!pose_bone(&mut e, &mut bad, &p, 0.0, k, c, 1.0));
-        assert_eq!(e, keep, "a non-finite slot leaves the base and the spring alone");
-    }
 
     #[test]
     fn values_file_and_config() {

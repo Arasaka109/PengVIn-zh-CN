@@ -875,11 +875,8 @@ mod tests {
         fuzz(&t);
     }
 
-    fn open_sans(name: &str) -> Option<Font> {
-        let p = format!("/usr/share/fonts/open-sans/{name}");
-        let d = std::fs::read(p).ok()?;
-        Some(Font::parse(d).expect("parse open sans"))
-    }
+    const REGULAR: &[u8] = include_bytes!("../../ui/assets/OpenSans-Regular.ttf");
+    const SEMIBOLD: &[u8] = include_bytes!("../../ui/assets/OpenSans-Semibold.ttf");
 
     fn ink(g: &Glyph) -> f64 {
         g.coverage.iter().map(|&c| c as f64 / 255.0).sum()
@@ -887,8 +884,8 @@ mod tests {
 
     #[test]
     fn open_sans_checks() {
-        for name in ["OpenSans-Regular.ttf", "OpenSans-Semibold.ttf"] {
-            let Some(f) = open_sans(name) else { return };
+        for data in [REGULAR, SEMIBOLD] {
+            let f = Font::parse(data.to_vec()).expect("parse open sans");
             let h = f.glyph('H', 40.0, 0.0).unwrap();
             assert!((20..=32).contains(&h.width), "H width {}", h.width);
             let (w, hh) = (h.width as usize, h.height as usize);
@@ -918,17 +915,6 @@ mod tests {
 
     #[test]
     fn open_sans_fuzz() {
-        let Ok(d) = std::fs::read("/usr/share/fonts/open-sans/OpenSans-Regular.ttf") else { return };
-        fuzz(&d);
-    }
-
-    #[test]
-    fn perf_g() {
-        let Some(f) = open_sans("OpenSans-Regular.ttf") else { return };
-        let t = std::time::Instant::now();
-        for _ in 0..200 {
-            let _ = f.glyph('g', 24.0, 0.0);
-        }
-        eprintln!("g@24px: {:?} per glyph (this build profile)", t.elapsed() / 200);
+        fuzz(REGULAR);
     }
 }

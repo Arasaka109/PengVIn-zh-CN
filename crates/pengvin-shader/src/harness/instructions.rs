@@ -1,5 +1,6 @@
+use super::NoMemory;
 use super::asm::{Arg, DWORD, Mods, Sdwa, assemble, assemble_sdwa, program};
-use crate::gfx10::exec::{EXEC, Host, Machine, Program, VCC, Wave};
+use crate::gfx10::exec::{EXEC, Machine, Program, VCC, Wave};
 use std::cmp::Ordering::{self, Equal, Greater, Less};
 
 type FloatCompare = (&'static str, fn(Option<Ordering>) -> bool);
@@ -115,14 +116,6 @@ fn f(bits: u32) -> f32 {
 
 fn b(value: f32) -> u32 {
     flushed(value.to_bits())
-}
-
-/// `v_sin_f32` or `v_cos_f32` of `x` as a host without RADV's turns computes it
-/// (`Target::turns`): the lowering's own integer arithmetic on the CPU, rounded once. A card does
-/// the same integer operations, so it computes the same bits.
-pub fn lowered_turns(x: u32, cosine: bool) -> u32 {
-    let a = f(x);
-    if a.is_nan() { x } else { b(crate::spirv::turns_fixed(a, cosine, false)) }
 }
 
 fn tiny(value: f32, exact: f64) -> u32 {
@@ -738,14 +731,6 @@ pub const DOT4_FORMS: [(&str, &[u32], usize); 5] = [
 
 pub struct Reference;
 
-struct Nothing;
-
-impl Host for Nothing {
-    fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-        false
-    }
-}
-
 impl Runs for Reference {
     fn run(&mut self, code: &[u8], start: &Start) -> Result<End, String> {
         let program = Program::new(code, true).map_err(|e| e.to_string())?.starting(start.float_mode);
@@ -758,7 +743,7 @@ impl Runs for Reference {
         for (reg, lanes) in &start.v {
             wave.v[usize::from(*reg)] = *lanes;
         }
-        let mut host = Nothing;
+        let mut host = NoMemory;
         let mut machine = Machine::new(&program, wave, &mut host);
         machine.run().map_err(|e| e.to_string())?;
         let wave = machine.wave;
@@ -815,6 +800,22 @@ fn lanes(values: Values, round: usize, operand: usize, count: usize) -> [u32; 64
         };
         pick(values, k)
     })
+}
+
+fn lane_mask(end: &End, at: usize) -> Result<u64, String> {
+    Ok(u64::from(uniform(end, at)?) | u64::from(uniform(end, at + 1)?) << 32)
+}
+
+fn compare_masks(outcome: &mut Outcome, model: Model, card: &End, reference: &End, given: impl Fn(usize) -> String) -> Result<(), String> {
+    let at = usize::from(if matches!(model, Model::Cmpx(_)) { EXEC } else { VCC });
+    let (got, want) = (lane_mask(card, at)?, lane_mask(reference, at)?);
+    for lane in 0..64 {
+        outcome.cases += 1;
+        if (got ^ want) >> lane & 1 == 1 {
+            wrong(outcome, format!("{} gives {}, the interpreter {}", given(lane), got >> lane & 1, want >> lane & 1));
+        }
+    }
+    Ok(())
 }
 
 fn uniform(end: &End, reg: usize) -> Result<u32, String> {
@@ -910,8 +911,6 @@ fn sweep(runs: &mut dyn Runs, row: &Row, operands: usize, compare: bool, mods: M
     let dst = if compare { None } else { Some(V(0)) };
     let words = assemble(row.name, dst, &[V(1), V(2), V(3)][..operands], mods).ok_or_else(|| format!("{} does not assemble with these modifiers", row.name))?;
     let code = program(&[words]);
-    let at = usize::from(if matches!(row.model, Model::Cmpx(_)) { EXEC } else { VCC });
-    let mask = |end: &End| -> Result<u64, String> { Ok(u64::from(uniform(end, at)?) | u64::from(uniform(end, at + 1)?) << 32) };
     let inputs = if mods.opsel_hi != 0 { Values::Halves } else { row.values };
     for round in 0..vector_rounds(inputs, operands) {
         let operand = |i: usize| {
@@ -920,17 +919,10 @@ fn sweep(runs: &mut dyn Runs, row: &Row, operands: usize, compare: bool, mods: M
         };
         let (a, b, c) = (operand(0), operand(1), operand(2));
         let start = Start { v: vec![(1, a), (2, b), (3, c)], ..Start::default() };
-        let card = runs.run(&code, &start)?;
-        let reference = Reference.run(&code, &start)?;
+        let (card, reference) = (runs.run(&code, &start)?, Reference.run(&code, &start)?);
         let given = |lane: usize| format!("({:#010x}, {:#010x}, {:#010x})", a[lane], b[lane], c[lane]);
         if compare {
-            let (got, want) = (mask(&card)?, mask(&reference)?);
-            for lane in 0..64 {
-                outcome.cases += 1;
-                if (got ^ want) >> lane & 1 == 1 {
-                    wrong(outcome, format!("{} gives {}, the interpreter {}", given(lane), got >> lane & 1, want >> lane & 1));
-                }
-            }
+            compare_masks(outcome, row.model, &card, &reference, given)?;
         } else {
             for lane in 0..64 {
                 let (got, want) = (card.v[0][lane], reference.v[0][lane]);
@@ -1277,23 +1269,14 @@ fn sweep_sdwa(runs: &mut dyn Runs, row: &Row, operands: usize, compare: bool, fo
     let words = assemble_sdwa(row.name, dst, &[V(1), V(2)][..operands], form).ok_or_else(|| format!("{} does not assemble with SDWA", row.name))?;
     let code = program(&[words]);
     let whole = (!compare && form.dst_sel != DWORD).then(|| assemble_sdwa(row.name, dst, &[V(1), V(2)][..operands], Sdwa { dst_sel: DWORD, dst_unused: 0, ..form })).flatten().map(|w| program(&[w]));
-    let at = usize::from(if matches!(row.model, Model::Cmpx(_)) { EXEC } else { VCC });
-    let mask = |end: &End| -> Result<u64, String> { Ok(u64::from(uniform(end, at)?) | u64::from(uniform(end, at + 1)?) << 32) };
     let before: [u32; 64] = std::array::from_fn(|lane| 0x9e37_79b9u32.wrapping_mul(lane as u32 + 1));
     for round in 0..vector_rounds(row.values, operands) {
         let (a, b) = (lanes(row.values, round, 0, operands), lanes(row.values, round, 1, operands));
         let start = Start { v: vec![(0, before), (1, a), (2, b)], ..Start::default() };
-        let card = runs.run(&code, &start)?;
-        let reference = Reference.run(&code, &start)?;
+        let (card, reference) = (runs.run(&code, &start)?, Reference.run(&code, &start)?);
         let given = |lane: usize| format!("({:#010x}, {:#010x})", a[lane], b[lane]);
         if compare {
-            let (got, want) = (mask(&card)?, mask(&reference)?);
-            for lane in 0..64 {
-                outcome.cases += 1;
-                if (got ^ want) >> lane & 1 == 1 {
-                    wrong(outcome, format!("{} gives {}, the interpreter {}", given(lane), got >> lane & 1, want >> lane & 1));
-                }
-            }
+            compare_masks(outcome, row.model, &card, &reference, given)?;
         } else {
             let whole = match &whole {
                 Some(code) => Some((runs.run(code, &start)?, Reference.run(code, &start)?)),
@@ -1446,7 +1429,7 @@ fn check_row(runs: &mut dyn Runs, row: &Row, outcome: &mut Outcome) -> Result<()
             for round in 0..vector_rounds(row.values, 2) {
                 let (a, b) = (lanes(row.values, round, 0, 2), lanes(row.values, round, 1, 2));
                 let end = runs.run(&code, &Start { s: vec![], v: vec![(1, a), (2, b)], ..Start::default() })?;
-                let mask = u64::from(uniform(&end, at)?) | u64::from(uniform(&end, at + 1)?) << 32;
+                let mask = lane_mask(&end, at)?;
                 for lane in 0..64 {
                     outcome.cases += 1;
                     if (mask >> lane & 1 == 1) != m(a[lane], b[lane]) {
@@ -1465,7 +1448,7 @@ fn check_row(runs: &mut dyn Runs, row: &Row, outcome: &mut Outcome) -> Result<()
                 let (a, b) = (lanes(row.values, round, 0, 2), lanes(row.values, round, 1, 2));
                 let carry: u64 = if takes { 0x9669_c33c_5aa5_0ff0u64.rotate_left(round as u32) } else { 0 };
                 let end = runs.run(&code, &Start { s: vec![(VCC, carry as u32), (VCC + 1, (carry >> 32) as u32)], v: vec![(1, a), (2, b)], ..Start::default() })?;
-                let mask = u64::from(uniform(&end, usize::from(VCC))?) | u64::from(uniform(&end, usize::from(VCC) + 1)?) << 32;
+                let mask = lane_mask(&end, usize::from(VCC))?;
                 for lane in 0..64 {
                     let (value, out) = m(a[lane], b[lane], carry >> lane & 1 == 1);
                     outcome.cases += 1;
@@ -1609,33 +1592,6 @@ fn check_row(runs: &mut dyn Runs, row: &Row, outcome: &mut Outcome) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_turns_lowering_follows_the_interpreter_over_every_binary16() {
-        use crate::gfx10::exec::num::{f16_to_f32, f64_to_f16};
-        use Arg::V;
-        let code = program(&[
-            assemble("v_sin_f16", Some(V(0)), &[V(2)], Mods::default()).unwrap(),
-            assemble("v_cos_f16", Some(V(1)), &[V(2)], Mods::default()).unwrap(),
-        ]);
-        let nan = |h: u32| h & 0x7c00 == 0x7c00 && h & 0x3ff != 0;
-        let mut wrong = Vec::new();
-        for base in (0..1u32 << 16).step_by(64) {
-            let start = Start { v: vec![(2, std::array::from_fn(|lane| base + lane as u32))], ..Start::default() };
-            let interpreted = Reference.run(&code, &start).unwrap();
-            for (register, name) in ["v_sin_f16", "v_cos_f16"].iter().enumerate() {
-                for (lane, &value) in interpreted.v[register].iter().enumerate() {
-                    let x = base + lane as u32;
-                    let expected = value & 0xffff;
-                    let got = if nan(x) { x } else { u32::from(f64_to_f16(f64::from(crate::spirv::turns_fixed(f16_to_f32(x as u16), register == 1, true)), false)) };
-                    if got != expected && !(nan(got) && nan(expected)) {
-                        wrong.push(format!("{name}({x:#06x}) is {got:#06x}, the interpreter {expected:#06x}"));
-                    }
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{} of 131072\n{}", wrong.len(), wrong.join("\n"));
-    }
 
     #[test]
     fn the_reference_follows_the_models() {

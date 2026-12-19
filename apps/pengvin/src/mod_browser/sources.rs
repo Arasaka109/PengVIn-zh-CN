@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use pengvin_core::paths;
-use pengvin_loader::mods::abi_refusal;
+use pengvin_runtime::mods::packages::Manifest;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -765,32 +765,6 @@ pub(super) fn tree_oid(root: &Path, path: &str) -> Option<String> {
     (tree.trim() == oid).then(|| oid.to_owned())
 }
 
-/// A `mod.toml`, with the loader's rules: no unknown keys, and a `.so` library.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModManifest {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    version: String,
-    #[serde(default)]
-    author: String,
-    #[serde(default)]
-    description: String,
-    library: String,
-    #[serde(default)]
-    requires: Vec<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    network: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    enabled: bool,
-    /// The mod interface it needs; a mod this PengVIn would refuse to load is not offered.
-    #[serde(default)]
-    abi: Option<String>,
-}
-
 #[derive(Deserialize, Default)]
 struct CargoManifest {
     #[serde(default)]
@@ -817,23 +791,7 @@ fn mod_id_from(name: &str) -> String {
 /// Lists the one mod at `root` (its `mod.toml` and Cargo source) as a catalog of one.
 fn single_mod_catalog(checkout: &Path, root: &Path, link: &SourceLink) -> Result<Catalog> {
     let text = read_contained(checkout, &root.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
-    let manifest: ModManifest = match toml::from_str(&text) {
-        Ok(manifest) => manifest,
-        Err(why) => {
-            // As in the loader: a mod.toml with keys this PengVIn does not know, whose `abi` says it
-            // is for a newer PengVIn, needs a newer PengVIn rather than being invalid.
-            let newer = toml::from_str::<toml::Table>(&text)
-                .ok()
-                .and_then(|table| table.get("abi")?.as_str().and_then(abi_refusal));
-            match newer {
-                Some(refusal) => bail!("{}: {refusal}.", link.label()),
-                None => return Err(why).with_context(|| format!("{} in {}", MANIFEST_FILE, link.label())),
-            }
-        }
-    };
-    if let Some(refusal) = manifest.abi.as_deref().and_then(abi_refusal) {
-        bail!("{}: {refusal}.", link.label());
-    }
+    let manifest = Manifest::for_install(&text).map_err(|why| anyhow::anyhow!("{}: {why}.", link.label()))?;
     let cargo_toml = root.join("Cargo.toml");
     ensure!(
         present(&cargo_toml),
@@ -1265,24 +1223,23 @@ mod tests {
 
         // `abi` is offered only when this PengVIn would load the mod, and a refusal gives the
         // loader's reason, also for a mod.toml with keys from a newer PengVIn.
-        let (major, minor) = (pengvin_loader::mods::api::ABI_VERSION, pengvin_loader::mods::api::ABI_MINOR);
+        let (major, minor) = (pengvin_runtime::mods::api::ABI_VERSION, pengvin_runtime::mods::api::ABI_MINOR);
         let newer = format!("{major}.{}", minor + 1);
-        for (abi, extra, offered) in [
-            (format!("{major}.0"), "", true),
-            (format!("{major}.{minor}"), "", true),
-            (newer.clone(), "", false),
-            (newer.clone(), "future_field = 1\n", false),
-            (format!("{}.0", major + 1), "", false),
-            (format!("{major}"), "", false),
+        let future = Some("needs a newer PengVIn");
+        for (abi, extra, refusal) in [
+            (format!("{major}.0"), "", None),
+            (format!("{major}.{minor}"), "", None),
+            (newer.clone(), "", future),
+            (newer, "future_field = 1\n", future),
+            (format!("{}.0", major + 1), "", future),
+            (format!("{major}"), "", Some("invalid mod.toml")),
         ] {
             let listed = write(&format!("library = 'libthing.so'\nabi = '{abi}'\n{extra}"));
-            match (listed, offered) {
-                (Ok(catalog), true) => assert_eq!(catalog.mods.len(), 1, "abi {abi}"),
-                (Err(why), false) => {
-                    let reason = abi_refusal(&abi).expect("the loader refuses it too");
-                    assert!(format!("{why:#}").contains(&reason), "abi {abi} {extra}: {why:#}");
-                }
-                (listed, _) => panic!("abi {abi} {extra}: offered should be {offered}, got {:?}", listed.err()),
+            if let Some(reason) = refusal {
+                let why = listed.err().expect("offered an incompatible mod");
+                assert!(format!("{why:#}").contains(reason), "abi {abi} {extra}: {why:#}");
+            } else {
+                assert_eq!(listed.unwrap().mods.len(), 1, "abi {abi}");
             }
         }
     }

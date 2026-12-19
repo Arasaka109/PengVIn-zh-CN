@@ -52,13 +52,21 @@ static PINNED: AtomicUsize = AtomicUsize::new(0);
 static PINNED_FRAME: AtomicU32 = AtomicU32::new(0);
 /// The frame the preview copy's / model swap's owner script last ticked the features.
 static OWNER_FRAME: AtomicU32 = AtomicU32::new(0);
-/// The script thread currently executing inside `on_script_thread` -> `tick()`.
-static CURRENT_THREAD: AtomicUsize = AtomicUsize::new(0);
 static WAS_SAVE_LOADING: AtomicBool = AtomicBool::new(false);
 
-/// Exact script thread pointer currently hosting feature ticks (0 outside script ticks).
-pub(crate) fn current_thread() -> usize {
-    CURRENT_THREAD.load(Relaxed)
+#[derive(Clone, Copy)]
+pub(crate) struct Script {
+    pub thread: usize,
+    pub program: usize,
+    pub block: usize,
+}
+
+thread_local! {
+    static SCRIPT: std::cell::Cell<Option<Script>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn script() -> Option<Script> {
+    SCRIPT.get()
 }
 
 /// True while the title has a save-load in progress (`SIG_LOAD == 1`).
@@ -89,14 +97,6 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
     }
     let loading = save_loading(base);
     let copy_owner = crate::preview_copy::owner_program();
-    let swap_owner = crate::model_swap::owner_program();
-    let owner = if crate::model_swap::busy() && swap_owner != 0 {
-        swap_owner
-    } else if copy_owner != 0 {
-        copy_owner
-    } else {
-        swap_owner
-    };
     let loading_needs_run = loading && (!WAS_SAVE_LOADING.load(Acquire) || copy_owner != 0);
     if frame == 0 || (frame == LAST_FRAME.load(Relaxed) && !loading_needs_run) {
         return false;
@@ -105,10 +105,10 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
     // While a preview copy or model swap stands, its owner script is looked for on every entry;
     // otherwise wait for the pinned script thread this frame.
     if !loading
-        && owner == 0
         && pinned != 0
         && pinned != thread
         && frame.wrapping_sub(PINNED_FRAME.load(Relaxed)) < PIN_STALE_FRAMES
+        && crate::model_swap::script_owner(copy_owner).0 == 0
     {
         return true;
     }
@@ -118,7 +118,7 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
     struct BusyGuard;
     impl Drop for BusyGuard {
         fn drop(&mut self) {
-            CURRENT_THREAD.store(0, Relaxed);
+            SCRIPT.set(None);
             BUSY.store(false, Release);
         }
     }
@@ -135,9 +135,10 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
     {
         return true;
     }
-    let Some((prog, _)) = crate::preview_copy::current() else {
+    let Some(prog) = crate::preview_copy::program_at(base, thread) else {
         return true;
     };
+    SCRIPT.set(Some(Script { block, thread, program: prog }));
     let was_loading = WAS_SAVE_LOADING.swap(loading, AcqRel);
     if loading {
         CUTSCENE_ACTIVE.store(false, Relaxed);
@@ -147,7 +148,7 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
             let _ = std::panic::catch_unwind(crate::model_swap::on_save_load);
             crate::probe_logic::reset_lead_session();
             crate::garment_rgb::on_save_load();
-            let _ = std::panic::catch_unwind(|| crate::preview_copy::on_save_load(base));
+            let _ = std::panic::catch_unwind(crate::preview_copy::on_save_load);
             let _ = std::panic::catch_unwind(crate::appearance::on_save_load);
             let _ = std::panic::catch_unwind(crate::hair_colour::on_save_load);
             let _ = std::panic::catch_unwind(|| crate::pack_hold::on_save_load(base));
@@ -155,6 +156,9 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
             let _ = std::panic::catch_unwind(crate::player_wear::forget_base);
             let _ = std::panic::catch_unwind(crate::mat_override::on_save_load);
             let _ = std::panic::catch_unwind(crate::pswap::wears::on_save_load);
+            if crate::model_swap::ENABLED.load(Relaxed) && SKIP.load(Relaxed) & 1 == 0 {
+                let _ = std::panic::catch_unwind(crate::pswap::settings::apply_next_body);
+            }
             let _ = std::panic::catch_unwind(crate::section_cam::on_save_load);
             let _ = std::panic::catch_unwind(crate::portrait_refresh::on_save_load);
             let _ = std::panic::catch_unwind(crate::saved_looks::on_save_load);
@@ -166,7 +170,7 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
             let _ = std::panic::catch_unwind(|| crate::dnd::tick(false));
             let _ = std::panic::catch_unwind(crate::menu_calm::tick);
         } else if copy_owner != 0 {
-            let _ = std::panic::catch_unwind(|| crate::preview_copy::on_save_load(base));
+            let _ = std::panic::catch_unwind(crate::preview_copy::on_save_load);
         }
         if crate::preview_copy::owner_program() == 0 {
             LAST_FRAME.store(frame, Relaxed);
@@ -179,17 +183,7 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
     }
     // The copy's / model swap's peds and hides belong to the script that made them: touched, deleted and shown again
     // only from it. Another script ticks only when the owner has not run for PIN_STALE_FRAMES.
-    let copy_owner = crate::preview_copy::owner_program();
-    let swap_owner = crate::model_swap::owner_program();
-    let (owner, want_thread) = if crate::model_swap::busy() && swap_owner != 0 {
-        (swap_owner, crate::model_swap::owner_thread())
-    } else if copy_owner != 0 {
-        (copy_owner, 0)
-    } else if swap_owner != 0 {
-        (swap_owner, crate::model_swap::owner_thread())
-    } else {
-        (0, 0)
-    };
+    let (owner, want_thread) = crate::model_swap::script_owner(crate::preview_copy::owner_program());
     if owner != 0
         && (prog != owner || (want_thread != 0 && thread != want_thread))
         && frame.wrapping_sub(OWNER_FRAME.load(Relaxed)) < PIN_STALE_FRAMES
@@ -209,7 +203,7 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
     }
     PINNED_FRAME.store(frame, Relaxed);
     LAST_FRAME.store(frame, Relaxed);
-    CURRENT_THREAD.store(thread, Relaxed);
+    crate::model_swap::drain_orphans(prog, thread);
     tick();
     false
 }

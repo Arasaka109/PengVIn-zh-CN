@@ -27,7 +27,7 @@ const ABSENT: u32 = u32::MAX;
 const CONTAINER: [u8; 4] = [0xe7, 0xdc, 0x0d, 0x00];
 const SOURCE_HASH: usize = 28;
 
-pub(crate) struct Shipped {
+pub struct Shipped {
     data: Vec<u8>,
     graphics: usize,
     compute: usize,
@@ -39,7 +39,7 @@ pub(crate) struct Shipped {
     codes: usize,
 }
 
-pub(crate) struct Graphics<'a> {
+pub struct Graphics<'a> {
     pub header: &'a [u8],
     pub targets: &'a [u8],
     pub pixel: Option<(&'a [u8], &'a [u8])>,
@@ -48,7 +48,7 @@ pub(crate) struct Graphics<'a> {
     pub other_stages: bool,
 }
 
-pub(crate) struct Compute<'a> {
+pub struct Compute<'a> {
     pub packet: &'a [u8],
     pub hash: &'a [u8],
     pub code: &'a [u8],
@@ -60,7 +60,7 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 }
 
 impl Shipped {
-    pub(crate) fn open(game: &Path) -> Result<Self, String> {
+    pub fn open(game: &Path) -> Result<Self, String> {
         let path = game.join("shaders.rpf");
         let archive = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let start = find(&archive).ok_or_else(|| format!("{}: no pipeline database", path.display()))?;
@@ -107,11 +107,11 @@ impl Shipped {
         Ok(db)
     }
 
-    pub(crate) fn graphics_count(&self) -> usize {
+    pub fn graphics_count(&self) -> usize {
         self.graphics
     }
 
-    pub(crate) fn compute_count(&self) -> usize {
+    pub fn compute_count(&self) -> usize {
         self.compute
     }
 
@@ -137,7 +137,7 @@ impl Shipped {
         self.table(self.code_table, self.code_section, self.data.len(), self.codes, k)
     }
 
-    pub(crate) fn graphics(&self, k: usize) -> Result<Graphics<'_>, String> {
+    pub fn graphics(&self, k: usize) -> Result<Graphics<'_>, String> {
         if k >= self.graphics {
             return Err(format!("pipeline database: graphics entry {k} of {}", self.graphics));
         }
@@ -196,7 +196,7 @@ impl Shipped {
         Ok((self.blob(u32_at(e, 8))?, primitive))
     }
 
-    pub(crate) fn compute(&self, k: usize) -> Result<Compute<'_>, String> {
+    pub fn compute(&self, k: usize) -> Result<Compute<'_>, String> {
         if k >= self.compute {
             return Err(format!("pipeline database: compute entry {k} of {}", self.compute));
         }
@@ -247,7 +247,7 @@ pub(crate) fn compute_source(packet: &[u8], hash: &[u8], code: &[u8], meta: &[u8
     *h.finalize().as_bytes()
 }
 
-pub(crate) fn source_hash(meta: &[u8]) -> Option<[u8; 16]> {
+pub fn source_hash(meta: &[u8]) -> Option<[u8; 16]> {
     let at = meta.len().checked_sub(SOURCE_HASH)?;
     meta[at..at + 16].try_into().ok()
 }
@@ -270,7 +270,7 @@ fn container_name(archive: &[u8], tag: usize) -> Option<(usize, &str)> {
     Some((found? - 1, name.rsplit(':').next().unwrap_or(name)))
 }
 
-pub(crate) fn visit_named_containers(
+pub fn visit_named_containers(
     game: &Path,
     prefix: &str,
     mut visit: impl FnMut(&str, Result<pengvin_shader::Container<'_>, String>),
@@ -703,13 +703,13 @@ impl Graphics<'_> {
         if self.primitive.is_some() { None } else { self.vertex }
     }
 
-    pub(crate) fn source(&self) -> [u8; 32] {
+    pub fn source(&self) -> [u8; 32] {
         graphics_source(self.header, self.targets, self.pixel, self.vertex_stage(), self.primitive)
     }
 }
 
 impl Compute<'_> {
-    pub(crate) fn source(&self) -> [u8; 32] {
+    pub fn source(&self) -> [u8; 32] {
         compute_source(self.packet, self.hash, self.code, self.meta)
     }
 }

@@ -34,6 +34,12 @@ impl DiffEntry {
     pub fn nonzero(self) -> bool {
         self.worker_flags & 0x80 != 0
     }
+
+    #[inline]
+    pub fn runs(self, out: &WorkerDiffOut) -> &[(u16, u16)] {
+        let at = self.runs_off as usize;
+        &out.runs[at..at + self.runs_len as usize]
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -284,6 +290,17 @@ static POOL: LazyLock<FeedPool> = LazyLock::new(|| {
 });
 
 impl FeedPool {
+    unsafe fn patch(&self, jobs: &[PatchJob], active: usize) {
+        self.shared.next_patch.store(0, Ordering::Relaxed);
+        let task = Task::Patch {
+            jobs: jobs.as_ptr() as usize,
+            len: jobs.len(),
+            threads: active,
+        };
+        // SAFETY: `jobs` stays live across `dispatch`, and caller guarantees disjointness and validity.
+        unsafe { self.dispatch(task, active) };
+    }
+
     unsafe fn dispatch(&self, task: Task, active_threads: usize) {
         let shared = self.shared;
         work_pool::run(active_threads, move |tid| {
@@ -308,14 +325,7 @@ impl PoolHeld<'_> {
             return;
         }
         let active = self.0.threads.min((jobs.len() / 8).max(1));
-        self.0.shared.next_patch.store(0, Ordering::Relaxed);
-        let task = Task::Patch {
-            jobs: jobs.as_ptr() as usize,
-            len: jobs.len(),
-            threads: active,
-        };
-        // SAFETY: `jobs` stays live across `dispatch`, and caller guarantees disjointness and validity.
-        unsafe { self.0.dispatch(task, active) };
+        unsafe { self.0.patch(jobs, active) };
     }
 }
 
@@ -374,14 +384,7 @@ pub(super) unsafe fn run_patch_batch(jobs: &[PatchJob]) {
     let pool = &*POOL;
     let _guard = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
     let active = pool.threads.min((jobs.len() / 32).max(1));
-    pool.shared.next_patch.store(0, Ordering::Relaxed);
-    let task = Task::Patch {
-        jobs: jobs.as_ptr() as usize,
-        len: jobs.len(),
-        threads: active,
-    };
-    // SAFETY: `jobs` stays live across `dispatch`, and caller guarantees disjointness and validity.
-    unsafe { pool.dispatch(task, active) };
+    unsafe { pool.patch(jobs, active) };
 }
 
 /// Copies a large contiguous slice into mapped staging memory across the persistent worker pool.
@@ -420,14 +423,8 @@ pub(super) unsafe fn parallel_copy(src: &[u8], dst: *mut u8) {
         };
     }
     let _guard = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-    pool.shared.next_patch.store(0, Ordering::Relaxed);
-    let task = Task::Patch {
-        jobs: jobs.as_ptr() as usize,
-        len: chunks,
-        threads: chunks,
-    };
     // SAFETY: chunks partition `[0, len)` into disjoint slices; `jobs` stays live across `dispatch`.
-    unsafe { pool.dispatch(task, chunks) };
+    unsafe { pool.patch(&jobs[..chunks], chunks) };
 }
 
 #[cfg(test)]

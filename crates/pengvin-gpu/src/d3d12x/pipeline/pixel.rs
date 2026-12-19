@@ -3,11 +3,10 @@ use pengvin_shader::spirv::family::MeshPush;
 use pengvin_shader::spirv::{MESH_OFFSET, PIXEL_OFFSETS, QUAD_HIDDEN};
 
 use super::{
-    CodeBlob, GraphicsVariant, HwStage, MadeStage, PipelineState, Planned, Rects, Shipped, Source,
-    SpirvTranslateOptions, StageInput, Staged, Targets, VK_SHADER_STAGE_FRAGMENT_BIT,
-    VK_SHADER_STAGE_MESH_BIT_EXT, backend, objects, stage_plan, staged_programs,
+    CodeBlob, GraphicsVariant, HwStage, MadeStage, PipelineState, Planned, Shipped, Source,
+    StageInputs, StageInput, Staged, Targets, VK_SHADER_STAGE_FRAGMENT_BIT,
+    VK_SHADER_STAGE_MESH_BIT_EXT, backend, objects,
 };
-use crate::d3d12x::native;
 
 pub(crate) use pengvin_shader::spirv::family::PixelLayout;
 
@@ -49,17 +48,15 @@ impl Requirements {
             return None;
         };
         if staged.len() != 2
-            || staged.iter().any(|(stage, _, opts)| {
-                opts.stage != *stage
-                    || opts.native_override.is_some()
-                    || opts.mesh_rows
-                    || opts.variants.is_some()
+            || staged.iter().any(|s| {
+                let opts = &s.recipe.options;
+                !matches!(s.recipe.program, super::Program::Title) || opts.mesh_rows || opts.variants.is_some()
             })
         {
             return None;
         }
         if planned.input.stage == VK_SHADER_STAGE_MESH_BIT_EXT {
-            return (staged.get(at)?.0 == HwStage::Ms && staged.get(at ^ 1)?.0 == HwStage::Ps)
+            return (staged.get(at)?.recipe.stage == HwStage::Ms && staged.get(at ^ 1)?.recipe.stage == HwStage::Ps)
                 .then_some(Self {
                     at,
                     layout: Layout::Mesh,
@@ -68,10 +65,14 @@ impl Requirements {
         if planned.input.stage != VK_SHADER_STAGE_FRAGMENT_BIT {
             return None;
         }
-        let (HwStage::Ps, _, ps) = staged.get(at)? else {
+        let ps = &staged.get(at)?.recipe;
+        if ps.stage != HwStage::Ps {
             return None;
-        };
-        let (producer, _, before) = staged.get(at ^ 1)?;
+        }
+        let ps = &ps.options;
+        let before = &staged.get(at ^ 1)?.recipe;
+        let producer = before.stage;
+        let before = &before.options;
         if before.user_sgpr_base != 0
             || !matches!(producer, HwStage::Vs | HwStage::Ms)
             || before.pixel_offsets.is_some()
@@ -79,10 +80,10 @@ impl Requirements {
         {
             return None;
         }
-        let base = u32::from(ps.user_sgpr_base);
-        let layout = PixelLayout::for_users(base, ps.user_sgprs)?;
+        let base = ps.user_sgpr_base;
+        let layout = PixelLayout::for_users(base, ps.user_sgpr_count)?;
         if layout == PixelLayout::FileShared {
-            if *producer != HwStage::Ms || before.user_sgprs != ps.user_sgprs {
+            if producer != HwStage::Ms || before.user_sgpr_count != ps.user_sgpr_count {
                 return None;
             }
         } else if ps.pixel_offsets.is_some() || before.mesh_offset.is_some() {
@@ -93,8 +94,8 @@ impl Requirements {
         let free = |word| {
             word < 64
                 && ![PIXEL_OFFSETS, MESH_OFFSET, QUAD_HIDDEN].contains(&word)
-                && word >= u32::from(before.user_sgprs.max(3))
-                && !(base..base + u32::from(ps.user_sgprs.max(3))).contains(&word)
+                && word >= u32::from(before.user_sgpr_count.max(3))
+                && !(base..base + u32::from(ps.user_sgpr_count.max(3))).contains(&word)
         };
         (ordinal != low
             && ordinal != high
@@ -106,25 +107,14 @@ impl Requirements {
         })
     }
 
-    fn options(&self, staged: &Staged<'_>) -> Option<(ShaderOptions, ShaderOptions)> {
+    fn options<'a>(&self, staged: &'a Staged<'_>) -> Option<(&'a ShaderOptions, &'a ShaderOptions)> {
         let ordinary = |at: usize| {
-            let (_, code, params) = &staged[at];
-            let opts = backend::shader_options(code, params, false);
-            (opts.target.nvidia_shapes
-                && opts.probe.is_none()
-                && opts.harness.is_none()
-                && opts.card_check.is_none()
-                && opts.card_range.is_none()
-                && opts.rq_part_off.is_none()
-                && !opts.long_sun_depth
-                && !opts.separate_sun_depth
-                && native::select(code, &opts).is_none()
-                && !native::needs_low_gi_fix(code, &opts))
-            .then_some(opts)
+            let recipe = &staged[at].recipe;
+            super::family::ordinary(recipe).then_some(&recipe.options)
         };
         let partner = ordinary(self.at ^ 1)?;
         let current = ordinary(self.at)?;
-        if matches!(self.layout, Layout::Mesh) && !MeshPush::supports(&current, &partner) {
+        if matches!(self.layout, Layout::Mesh) && !MeshPush::supports(current, partner) {
             return None;
         }
         Some((current, partner))
@@ -196,15 +186,12 @@ impl PipelineState {
         if !backend::shader_target().nvidia_shapes {
             return None;
         }
-        let t = self.graphics_template()?;
-        let (staged, keys) = staged_programs(&t.programs, &t.state, targets);
-        let plan = stage_plan(&staged, &keys, Rects::of(vk, targets), &|stage, wave64| {
-            vk.shader_object_subgroups(stage, wave64)
-        });
+        let staging = self.graphics_template()?.staging(targets);
+        let plan = staging.plan(vk);
         let planned = plan.iter().find(|p| p.input.stage == stage)?;
-        let req = Requirements::of(&staged, planned)?;
-        let (opts, _) = req.options(&staged)?;
-        visit(planned.input, req.layout, &staged[req.at].1, &opts)
+        let req = Requirements::of(&staging.staged, planned)?;
+        let (opts, _) = req.options(&staging.staged)?;
+        visit(planned.input, req.layout, &staging.staged[req.at].recipe.code, opts)
     }
 }
 
@@ -213,7 +200,7 @@ pub(super) fn prepared(vk: &backend::VkBackend, staged: &Staged<'_>, planned: &P
         let ready = match req.layout {
             Layout::Pixel(layout) => vk.prepared_pixel_family(
                 &planned.input,
-                &pixel_layout_key(layout, staged[req.at].2.wave64),
+                &pixel_layout_key(layout, staged[req.at].recipe.options.wave64),
             ),
             Layout::Mesh => vk.prepared_mesh_family(&planned.input),
         };
@@ -225,7 +212,7 @@ pub(super) type Material = (PixelLayout, u32, u64);
 
 pub(super) fn draw(
     vk: &backend::VkBackend,
-    programs: &[(HwStage, CodeBlob, SpirvTranslateOptions)],
+    programs: &[(HwStage, CodeBlob, StageInputs)],
     staged: &Staged<'_>,
     planned: &Planned,
     variant: &mut GraphicsVariant,
@@ -234,7 +221,7 @@ pub(super) fn draw(
     let started = std::time::Instant::now();
     let input = &planned.input;
     let layout = match req.layout {
-        Layout::Pixel(layout) => pixel_layout_key(layout, staged[req.at].2.wave64),
+        Layout::Pixel(layout) => pixel_layout_key(layout, staged[req.at].recipe.options.wave64),
         Layout::Mesh => mesh_layout_key(),
     };
     if !vk.may_use_graphics_family(input, &layout) {
@@ -264,8 +251,8 @@ pub(super) fn draw(
                 bound.address,
                 bound.ordinal,
                 bound.count,
-                &current,
-                &partner,
+                current,
+                partner,
             )?);
         }
     }

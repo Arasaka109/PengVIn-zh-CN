@@ -49,67 +49,20 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-pub fn to_hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-pub fn from_hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 || !s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
-        return None;
-    }
-    let mut o = [0u8; 32];
-    for i in 0..32 {
-        o[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(o)
-}
-
-/// FNV-1a 64 over `key=value\n` lines in key order: the same settings give the same hash whatever the order
-/// they were listed in. Everything that changes the look of a capture belongs in the list (resolution, view,
-/// angle, time of day, weather, background pair, matte parameters, crop aspect, game graphics options).
-pub fn settings_hash(pairs: &[(&str, &str)]) -> u64 {
-    let mut v: Vec<&(&str, &str)> = pairs.iter().collect();
-    v.sort();
-    let mut h: u64 = 0xcbf29ce484222325;
-    for (k, val) in v {
-        for b in k.bytes().chain(std::iter::once(b'=')).chain(val.bytes()).chain(std::iter::once(b'\n')) {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    h
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn known_vectors() {
-        assert_eq!(to_hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(to_hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(
-            to_hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
         let million = vec![b'a'; 1_000_000];
-        assert_eq!(to_hex(&sha256(&million)), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
-    }
-
-    #[test]
-    fn hex_round_trip() {
-        let d = sha256(b"x");
-        assert_eq!(from_hex32(&to_hex(&d)), Some(d));
-        assert_eq!(from_hex32("zz"), None);
-        assert_eq!(from_hex32(&"A".repeat(64)), None); // upper case refused, the index is lower case
-    }
-
-    #[test]
-    fn settings_hash_order_independent() {
-        let a = settings_hash(&[("w", "512"), ("view", "UpperBody"), ("bg", "000000/ffffff")]);
-        let b = settings_hash(&[("bg", "000000/ffffff"), ("w", "512"), ("view", "UpperBody")]);
-        assert_eq!(a, b);
-        assert_ne!(a, settings_hash(&[("w", "256"), ("view", "UpperBody"), ("bg", "000000/ffffff")]));
-        assert_ne!(settings_hash(&[("ab", "c")]), settings_hash(&[("a", "bc")]));
+        assert_eq!(hex(&sha256(&million)), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 }

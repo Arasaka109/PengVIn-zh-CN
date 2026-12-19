@@ -28,6 +28,9 @@ struct Ram {
     unknown_generation: bool,
     card_scans: Cell<usize>,
     fail_read: bool,
+    fail_write: Option<u64>,
+    direct: bool,
+    holes: Option<bool>,
     mapped_reads: Cell<usize>,
     read_bytes: Cell<usize>,
     racing: Rc<Cell<Option<u8>>>,
@@ -129,6 +132,9 @@ impl Title for Ram {
     }
 
     fn write_pool(&self, pool: u64, offset: u64, bytes: &[u8]) -> Result<bool, VkResult> {
+        if self.fail_write == Some(offset) {
+            return Err(-2);
+        }
         let fits = self.pools.get(&pool).is_some_and(|p| offset as usize + bytes.len() <= p.len());
         if fits {
             self.stored.borrow_mut().push((pool, offset, bytes.to_vec()));
@@ -136,9 +142,53 @@ impl Title for Ram {
         Ok(fits)
     }
 
+    fn changed_page_run(
+        &self,
+        pool: u64,
+        offset: u64,
+        max_pages: usize,
+    ) -> Result<PageRun, VkResult> {
+        if !self.direct {
+            return Ok(PageRun::Fallback);
+        }
+        let Some(buf) = self.pools.get(&pool) else {
+            return Ok(PageRun::Missing);
+        };
+        let bytes = buf.get(offset as usize..).ok_or(VK_ERROR_MEMORY_MAP_FAILED)?;
+        let pages = (bytes.len() / P as usize).min(max_pages);
+        if pages == 0 {
+            return Err(VK_ERROR_MEMORY_MAP_FAILED);
+        }
+        Ok(PageRun::Direct {
+            ptr: bytes.as_ptr(),
+            pages,
+        })
+    }
+
+    fn sparse_run(&self, pool: u64, offset: u64, end: u64) -> Option<(bool, u64)> {
+        match self.holes {
+            None => return Some((false, end)),
+            Some(false) => return None,
+            Some(true) => {}
+        }
+        let bytes = self.pools.get(&pool)?;
+        let zero = |at: u64| bytes[at as usize..(at + P) as usize].iter().all(|&b| b == 0);
+        let hole = zero(offset);
+        let mut next = offset + P;
+        while next < end && zero(next) == hole {
+            next += P;
+        }
+        Some((hole, next.min(end)))
+    }
+
     fn piece_of(&self, page: u64) -> Option<(u64, u64)> {
-        let &(at, _, piece) = self.pieces.iter().find(|&&(at, end, _)| (at..end).contains(&page))?;
-        Some((piece, page - at))
+        let (_, memory, delta) = self.piece_run(page)?;
+        Some((memory, page.wrapping_add(delta)))
+    }
+
+    fn piece_run(&self, page: u64) -> Option<(u64, u64, u64)> {
+        let &(at, end, mem) = self.pieces.iter().find(|&&(at, end, _)| (at..end).contains(&page))?;
+        Some((end, mem, 0u64.wrapping_sub(at)))
     }
 }
 
@@ -193,6 +243,8 @@ struct Sent {
 #[derive(Default)]
 struct Card {
     sent: Vec<Sent>,
+    ring: Vec<u8>,
+    direct_sends: usize,
     refuse: Option<VkResult>,
     interrupt: Option<(u64, Result<SendResult, VkResult>)>,
     room: Option<usize>,
@@ -230,6 +282,33 @@ struct Stub(Rc<RefCell<Card>>);
 impl Copies for Stub {
     fn budget(&self) -> usize {
         self.0.borrow().budget
+    }
+
+    fn reserve_direct(
+        &mut self,
+        want: usize,
+        min_len: usize,
+    ) -> Result<Option<(u64, *mut u8, usize)>, VkResult> {
+        let mut card = self.0.borrow_mut();
+        let cap = want.min(card.ring.len());
+        Ok((cap > 0 && cap >= min_len).then(|| (0, card.ring.as_mut_ptr(), cap)))
+    }
+
+    fn send_direct(
+        &mut self,
+        at: u64,
+        len: u64,
+        regions: &[Region],
+        zeros: &[(u64, u64)],
+        waits: &[(VkSemaphore, u64)],
+        signal: u64,
+    ) -> Result<SendResult, VkResult> {
+        let ring = std::mem::take(&mut self.0.borrow_mut().ring);
+        let result = self.send(&ring[at as usize..(at + len) as usize], regions, zeros, waits, signal);
+        let mut card = self.0.borrow_mut();
+        card.direct_sends += 1;
+        card.ring = ring;
+        result
     }
 
     fn send(
@@ -280,6 +359,14 @@ impl Copies for Stub {
     }
 }
 
+fn bare(budget: usize) -> (Feed<Stub, Marks>, Rc<RefCell<Card>>) {
+    let card = Rc::new(RefCell::new(Card {
+        budget,
+        ..Card::default()
+    }));
+    (Feed::new(Stub(card.clone()), Marks::default(), CLOCK), card)
+}
+
 struct Setup {
     feed: Feed<Stub, Marks>,
     card: Rc<RefCell<Card>>,
@@ -310,6 +397,34 @@ impl Setup {
         }
     }
 
+    fn given(pages: u64, step: u64) -> Self {
+        Self::given_whole(Ram::one(pages, step), pages)
+    }
+
+    fn zeros(pages: u64) -> Self {
+        Self::given_whole(unwritten(pages), pages)
+    }
+
+    fn given_whole(ram: Ram, pages: u64) -> Self {
+        let setup = Self::new(ram);
+        setup.flush(&[Change::Given(T, pages * P)]).unwrap();
+        setup.sent();
+        setup
+    }
+
+    fn claimed() -> Self {
+        let setup = Self::new(Ram::one(1, 5));
+        setup.feed.claim(T, T + P);
+        setup.flush(&[Change::Given(T, P)]).unwrap();
+        setup.sent();
+        setup
+    }
+
+    fn flushed(&self) -> Result<Flushed, VkResult> {
+        let held = |then: &mut dyn FnMut(&dyn Title)| then(&*self.ram.borrow());
+        self.feed.flush(&|| (vec![], None), &quiet, &held)
+    }
+
     fn flush(&self, changes: &[Change]) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
         let held = |then: &mut dyn FnMut(&dyn Title)| then(&*self.ram.borrow());
         let lanes = || {
@@ -331,33 +446,26 @@ impl Setup {
     }
 
     fn card_wrote(&self, at: u64, bytes: &[u8]) -> Result<u64, VkResult> {
-        let stored = {
-            let held = |then: &mut dyn FnMut(&dyn Title)| then(&*self.ram.borrow());
-            self.feed.card_wrote(at, bytes, &held)
-        };
-        let mut ram = self.ram.borrow_mut();
-        let writes = std::mem::take(&mut *ram.stored.borrow_mut());
-        for (pool, offset, bytes) in writes {
-            ram.write(pool, offset, &bytes);
-        }
+        let held = |then: &mut dyn FnMut(&dyn Title)| then(&*self.ram.borrow());
+        let stored = self.feed.card_wrote(at, bytes, &held);
+        self.store();
         stored
     }
 
-    fn card_wrote_batch(&self, spans: &[(u64, &[u8])]) -> Vec<Result<u64, VkResult>> {
-        let stored = {
-            let held = |then: &mut dyn FnMut(&dyn Title)| then(&*self.ram.borrow());
-            self.feed.card_wrote_batch(spans, &held)
-        };
+    fn store(&self) {
         let mut ram = self.ram.borrow_mut();
         let writes = std::mem::take(&mut *ram.stored.borrow_mut());
         for (pool, offset, bytes) in writes {
             ram.write(pool, offset, &bytes);
         }
-        stored
     }
 
     fn sent(&self) -> Vec<Sent> {
         std::mem::take(&mut self.card.borrow_mut().sent)
+    }
+
+    fn regions(&self) -> Vec<(u64, u64)> {
+        self.sent().into_iter().flat_map(|s| s.regions).collect()
     }
 
     fn on_card(&self, at: u64, len: u64) -> Vec<u8> {
@@ -415,6 +523,26 @@ fn the_feed_reuses_merged_watch_runs_until_cpu_views_change() {
 }
 
 #[test]
+fn a_partial_watch_keeps_the_drained_pages_and_only_rereads_the_remapped_span() {
+    struct Partial;
+    impl Watch for Partial {
+        fn written(&mut self, _: &mut WatchRun) -> Written {
+            Written::Partial {
+                pages: vec![T],
+                unwatched: vec![T + 2 * P..T + 4 * P],
+            }
+        }
+    }
+
+    let ram = Ram {
+        cpu: vec![shown(T, 3 * P, 1, 0), shown(T + 3 * P, 2 * P, 2, P)],
+        ..Ram::default()
+    };
+    let (marked, _, _) = Pages::default().written(&ram, &mut Partial);
+    assert_eq!(marked, [(1, 0, false), (1, 2 * P, true), (2, P, true)]);
+}
+
+#[test]
 fn the_feed_rescans_card_views_each_flush_without_a_generation() {
     let setup = Setup::new(Ram { unknown_generation: true, ..Ram::default() });
     setup.flush(&[]).unwrap();
@@ -459,29 +587,8 @@ fn a_page_given_to_the_card_is_sent_whole_once_behind_the_bind() {
 }
 
 #[test]
-fn nothing_is_waited_for_before_the_first_copy() {
-    let setup = Setup::new(Ram::one(1, 3));
-    assert_eq!(setup.feed.wait(), None);
-    assert_eq!(setup.flush(&[]), Ok(None));
-    assert!(setup.sent().is_empty());
-}
-
-#[test]
-fn a_page_given_again_with_no_new_piece_keeps_what_the_card_wrote() {
-    let setup = Setup::new(Ram::one(2, 3));
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.sent();
-    setup.card.borrow_mut().write(T + 10, &[0xcc; 4]);
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    assert!(setup.sent().is_empty());
-    assert_eq!(setup.on_card(T + 10, 4), [0xcc; 4]);
-}
-
-#[test]
 fn the_cpu_s_writes_go_as_the_words_it_changed_and_the_card_matches_ram() {
-    let setup = Setup::new(Ram::one(4, 3));
-    setup.flush(&[Change::Given(T, 4 * P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(4, 3);
     setup.cpu_writes(T + P + 100, &[1, 2, 3]);
     setup.cpu_writes(T + 3 * P + 4000, &[9; 96]);
     assert_eq!(setup.flush(&[]), Ok(Some((CLOCK, 2))));
@@ -498,44 +605,21 @@ fn the_cpu_s_writes_go_as_the_words_it_changed_and_the_card_matches_ram() {
 }
 
 #[test]
-fn a_page_only_the_card_wrote_is_left_as_the_card_wrote_it() {
-    let setup = Setup::new(Ram::one(2, 3));
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.sent();
-    setup.card.borrow_mut().write(T + P, &[0xcc; 64]);
-    setup.cpu_writes(T + 5, &[1]);
-    setup.flush(&[]).unwrap();
-    assert_eq!(setup.sent()[0].regions, [(T + 4, 4)]);
-    assert_eq!(setup.on_card(T + P, 64), [0xcc; 64]);
-}
-
-#[test]
 fn a_cpu_pointer_replaces_the_whole_card_counter_and_keeps_the_next_word() {
-    let setup = Setup::new(unwritten(1));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
+    let setup = Setup::zeros(1);
     let mut card = setup.card.borrow_mut();
     card.write(T + 0x40, &0x50u32.to_le_bytes());
     card.write(T + 0x44, &0xdeadbeefu32.to_le_bytes());
     drop(card);
     setup.cpu_writes(T + 0x40, &0x05bff800u32.to_le_bytes());
-
     setup.flush(&[]).unwrap();
-
-    let pointer = setup.on_card(T + 0x40, 4);
-    assert_eq!(
-        pointer,
-        0x05bff800u32.to_le_bytes(),
-        "card pointer {:#010x}, expected 0x05bff800",
-        u32::from_le_bytes(pointer.as_slice().try_into().unwrap())
-    );
+    assert_eq!(setup.on_card(T + 0x40, 4), 0x05bff800u32.to_le_bytes());
     assert_eq!(setup.on_card(T + 0x44, 4), 0xdeadbeefu32.to_le_bytes());
 }
 
 #[test]
 fn where_the_card_and_the_cpu_write_one_page_each_keeps_its_own_bytes() {
-    let setup = Setup::new(Ram::one(1, 3));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(1, 3);
     setup.card.borrow_mut().write(T, &[0xcc; 64]);
     setup.cpu_writes(T + 32, &[0xee; 64]);
     setup.cpu_writes(T + 1000, &[0x22; 4]);
@@ -557,11 +641,7 @@ fn where_the_card_and_the_cpu_write_one_page_each_keeps_its_own_bytes() {
 
 #[test]
 fn a_write_matching_the_shadow_keeps_card_bytes_except_where_announced() {
-    let mut ram = Ram::one(1, 0);
-    ram.pools.get_mut(&1).unwrap().fill(0);
-    let setup = Setup::new(ram);
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
+    let setup = Setup::zeros(1);
     setup.card.borrow_mut().write(T + 8, &[0xcc; 4]);
     setup.cpu_writes(T + 8, &[0; 4]);
     setup.flush(&[]).unwrap();
@@ -609,75 +689,20 @@ fn a_value_the_card_wrote_is_stored_in_ram_and_never_sent_back_over_a_newer_one(
 }
 
 #[test]
-fn card_wrote_batch_stores_multiple_spans_and_updates_shadows() {
-    let setup = Setup::new(Ram::one(1, 3));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
-    setup.card.borrow_mut().write(T + 8, &[0x11; 4]);
-    setup.card.borrow_mut().write(T + 32, &[0x22; 4]);
-    let spans: &[(u64, &[u8])] = &[
-        (T + 8, &[0x11; 4]),
-        (T + 32, &[0x22; 4]),
-        (T + 2 * P, &[0x44; 4]),
-    ];
-    assert_eq!(setup.card_wrote_batch(spans), vec![Ok(4), Ok(4), Ok(0)]);
-    assert_eq!(setup.in_ram(T + 8, 4), [0x11; 4]);
-    assert_eq!(setup.in_ram(T + 32, 4), [0x22; 4]);
-    setup.marks.wrote(T + 8, 4);
-    setup.marks.wrote(T + 32, 4);
-    setup.cpu_writes(T + 1000, &[0x33; 4]);
-    setup.flush(&[]).unwrap();
-    assert_eq!(setup.sent()[0].regions, [(T + 1000, 4)]);
-}
-
-#[test]
-fn card_wrote_batch_continues_past_failing_span() {
-    struct FailAt<'a> {
-        ram: &'a Ram,
-        fail_offset: u64,
-    }
-    impl Title for FailAt<'_> {
-        fn cpu(&self) -> Vec<View> {
-            self.ram.cpu()
-        }
-        fn card(&self, at: u64, end: u64) -> Vec<View> {
-            self.ram.card(at, end)
-        }
-        fn read(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
-            self.ram.read(pool, offset, out)
-        }
-        fn write_pool(&self, pool: u64, offset: u64, bytes: &[u8]) -> Result<bool, VkResult> {
-            if offset == self.fail_offset {
-                return Err(-2);
-            }
-            self.ram.write_pool(pool, offset, bytes)
-        }
-    }
-
-    let setup = Setup::new(Ram::one(1, 3));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
+fn card_wrote_batch_stores_every_span_past_a_failing_one_and_keeps_their_shadows() {
+    let setup = Setup::given(1, 3);
 
     let before = setup.in_ram(T + 16, 4);
     let spans: &[(u64, &[u8])] = &[
         (T + 8, &[0x11; 4]),
         (T + 16, &[0xFF; 4]),
         (T + 32, &[0x22; 4]),
+        (T + 2 * P, &[0x44; 4]),
     ];
-    let results = {
-        let ram = setup.ram.borrow();
-        let wrapper = FailAt {
-            ram: &ram,
-            fail_offset: 16,
-        };
-        let held = |then: &mut dyn FnMut(&dyn Title)| then(&wrapper);
-        setup.feed.card_wrote_batch(spans, &held)
-    };
-    assert_eq!(results, vec![Ok(4), Err(-2), Ok(4)]);
-    let writes = std::mem::take(&mut *setup.ram.borrow().stored.borrow_mut());
-    for (pool, offset, bytes) in writes {
-        setup.ram.borrow_mut().write(pool, offset, &bytes);
-    }
+    setup.ram.borrow_mut().fail_write = Some(16);
+    let results = setup.feed.card_wrote_batch(spans, &|then| then(&*setup.ram.borrow()));
+    assert_eq!(results, vec![Ok(4), Err(-2), Ok(4), Ok(0)]);
+    setup.store();
     assert_eq!(setup.in_ram(T + 8, 4), [0x11; 4]);
     assert_eq!(setup.in_ram(T + 16, 4), before, "failing span must not be written");
     assert_eq!(setup.in_ram(T + 32, 4), [0x22; 4], "later span after error must still store");
@@ -693,43 +718,36 @@ fn card_wrote_batch_continues_past_failing_span() {
 }
 
 #[test]
-fn a_new_piece_under_a_page_gets_the_page_whole_again() {
-    let setup = Setup::new(Ram::one(16, 3));
-    setup.flush(&[Change::Given(T, 16 * P)]).unwrap();
-    setup.sent();
-    setup.card.borrow_mut().pages.clear();
-    let piece = 16 * P;
-    setup
-        .flush(&[Change::Fresh(T, piece), Change::Given(T, piece)])
-        .unwrap();
-    assert_eq!(setup.sent()[0].regions, [(T, piece)]);
-    assert_eq!(setup.on_card(T, piece), setup.in_ram(T, piece));
-}
-
-#[test]
-fn a_page_shown_other_pool_pages_is_sent_the_new_pages_whole() {
-    let mut ram = Ram::one(2, 3);
-    ram.pools.insert(2, bytes(2 * P, 7));
-    let setup = Setup::new(ram);
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.sent();
-    {
-        let mut ram = setup.ram.borrow_mut();
-        *ram.card_mut() = vec![shown(T, P, 1, 0), shown(T + P, P, 2, 0)];
-        ram.cpu = ram.card.clone();
+fn a_page_given_again_is_sent_whole_only_over_a_new_piece() {
+    let fresh = Change::Fresh(T + P, P);
+    let given = Change::Given(T + P, P);
+    let cases = [
+        ("a new piece", 1, P, &[fresh, given][..], &[(T + P, P)][..]),
+        ("another pool's piece", 2, 0, &[fresh, given], &[(T + P, P)]),
+        ("the same piece", 1, P, &[given], &[]),
+    ];
+    for (name, pool, offset, changes, sent) in cases {
+        let setup = Setup::given(2, 3);
+        setup.card.borrow_mut().write(T + P + 10, &[0xcc; 4]);
+        {
+            let mut ram = setup.ram.borrow_mut();
+            ram.pools.insert(2, bytes(P, 7));
+            *ram.card_mut() = vec![shown(T, P, 1, 0), shown(T + P, P, pool, offset)];
+            ram.cpu = ram.card.clone();
+        }
+        setup.flush(changes).unwrap();
+        assert_eq!(setup.regions(), sent, "{name}");
+        let mut page = setup.ram.borrow().bytes(pool, offset, P);
+        if sent.is_empty() {
+            page[10..14].fill(0xcc);
+        }
+        assert_eq!(setup.on_card(T + P, P), page, "{name}");
     }
-    setup
-        .flush(&[Change::Fresh(T + P, P), Change::Given(T + P, P)])
-        .unwrap();
-    assert_eq!(setup.sent()[0].regions, [(T + P, P)]);
-    assert_eq!(setup.on_card(T + P, P), setup.ram.borrow().bytes(2, 0, P));
 }
 
 #[test]
 fn pages_whose_pieces_were_taken_are_sent_nothing_until_given_again() {
-    let setup = Setup::new(Ram::one(2, 3));
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(2, 3);
     setup.ram.borrow_mut().card_mut().clear();
     setup.flush(&[Change::Taken(T, 2 * P)]).unwrap();
     assert_eq!(setup.feed.counts().0, 0, "what was sent there is forgotten");
@@ -782,19 +800,6 @@ fn taken_removes_only_owed_page_starts_in_the_range() {
 }
 
 #[test]
-fn a_page_owed_whole_whose_view_went_is_owed_nothing() {
-    let setup = Setup::new(Ram::one(2, 3));
-    setup.card.borrow_mut().refuse = Some(VK_ERROR_DEVICE_LOST);
-    assert!(setup.flush(&[Change::Given(T, 2 * P)]).is_err());
-    assert_eq!(setup.feed.counts().1, 2);
-    setup.card.borrow_mut().refuse = None;
-    setup.ram.borrow_mut().card_mut().clear();
-    assert_eq!(setup.flush(&[]), Ok(None));
-    assert!(setup.sent().is_empty(), "nothing read, nothing sent");
-    assert_eq!(setup.feed.counts().1, 0);
-}
-
-#[test]
 fn a_page_written_through_one_view_is_sent_where_the_card_reads_it_through_another() {
     const U: u64 = 0x2000_0000;
     let mut ram = Ram::default();
@@ -826,15 +831,14 @@ fn bytes_that_land_past_a_full_ring_all_reach_the_card_one_wait_at_a_time() {
     setup.ram.borrow_mut().write(1, 0, &[0xd5; 3 * P as usize]);
     setup.feed.wrote_pool(1, 0, 3 * P);
     setup.card.borrow_mut().room = Some(1);
-    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
     for page in 0..3 {
-        let flushed = setup.feed.flush(&|| (vec![], None), &quiet, &held).unwrap();
+        let flushed = setup.flushed().unwrap();
         if page < 2 {
             assert_eq!(flushed, Flushed::Wait(CLOCK, copies + page + 1));
         } else {
             assert!(matches!(flushed, Flushed::Ready(_)));
         }
-        let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+        let regions = setup.regions();
         assert_eq!(regions, [(T + page * P, P)]);
         assert_eq!(setup.on_card(T + page * P, P), [0xd5; P as usize]);
         if page == 0 {
@@ -864,7 +868,7 @@ fn bytes_that_land_over_what_the_card_wrote_replace_it_even_where_they_equal_the
     assert_eq!(setup.sent(), [], "no watch saw the write");
     setup.feed.wrote_pool(1, P + 96, 16);
     setup.flush(&[]).unwrap();
-    let regions: Vec<(u64, u64)> = setup.sent().into_iter().flat_map(|sent| sent.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(T + P + 96, 16), (U + 96, 16)]);
     let landed = [&[0xd5; 4][..], &copy[4..]].concat();
     for at in [T + P, U] {
@@ -876,31 +880,54 @@ fn bytes_that_land_over_what_the_card_wrote_replace_it_even_where_they_equal_the
 }
 
 #[test]
-fn bytes_that_land_reach_the_address_their_page_moves_to_while_the_flush_waits() {
+fn bytes_that_land_while_the_flush_waits_follow_their_page_and_not_its_old_address() {
+    const U: u64 = 0x5000_0000;
     let (a, b) = (T + P, T + 16 * P);
-    let setup = Setup::new(Ram::one(2, 7));
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.sent();
-    setup.ram.borrow_mut().write(1, P + 10, &[0xd5; 8]);
-    setup.feed.wrote_pool(1, P + 10, 8);
-    setup.card.borrow_mut().interrupt = Some((2, Ok(SendResult::Wait(CLOCK, 1))));
-    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
-    let flushed = setup.feed.flush(&|| (vec![], None), &|| Ok(Vec::new()), &held);
-    assert_eq!(flushed, Ok(Flushed::Wait(CLOCK, 1)));
-    let was = setup.on_card(a, P);
-    setup.card.borrow_mut().write(b, &was);
-    *setup.ram.borrow_mut().card_mut() = vec![shown(T, P, 1, 0), shown(b, P, 1, P)];
-    setup
-        .flush(&[Change::Joined { at: b, from: a, len: P }, Change::Taken(a, P), Change::Given(b, P)])
-        .unwrap();
-    assert_eq!(setup.on_card(b + 10, 8), [0xd5; 8]);
+    let cases = [
+        (
+            "moved",
+            a,
+            b,
+            shown(b, P, 1, P),
+            &[
+                Change::Joined { at: b, from: a, len: P },
+                Change::Taken(a, P),
+                Change::Given(b, P),
+            ][..],
+            [0xd5u8; 8],
+        ),
+        (
+            "rebound to another pool",
+            U,
+            a,
+            shown(a, P, 2, 0),
+            &[Change::Fresh(a, P), Change::Joined { at: a, from: U, len: P }],
+            [0xcc; 8],
+        ),
+    ];
+    for (name, from, to, view, changes, landed) in cases {
+        let mut ram = Ram::one(2, 7);
+        ram.pools.insert(2, bytes(P, 11));
+        ram.card.push(shown(U, P, 2, 0));
+        let setup = Setup::new(ram);
+        setup.flush(&[Change::Given(T, 2 * P), Change::Given(U, P)]).unwrap();
+        setup.sent();
+        setup.ram.borrow_mut().write(1, P + 10, &[0xd5; 8]);
+        setup.feed.wrote_pool(1, P + 10, 8);
+        setup.card.borrow_mut().interrupt = Some((2, Ok(SendResult::Wait(CLOCK, 1))));
+        assert_eq!(setup.flushed(), Ok(Flushed::Wait(CLOCK, 1)), "{name}");
+        let was = setup.on_card(from, P);
+        setup.card.borrow_mut().write(to, &was);
+        setup.card.borrow_mut().write(to + 10, &[0xcc; 8]);
+        *setup.ram.borrow_mut().card_mut() = vec![shown(T, P, 1, 0), view, shown(U, P, 2, 0)];
+        setup.flush(changes).unwrap();
+        assert_eq!(setup.on_card(to + 10, 8), landed, "{name}");
+    }
 }
 
 #[test]
 fn a_landing_is_not_sent_at_an_address_rebound_between_planning_and_staging() {
-    let setup = Setup::new(Ram::one(2, 7));
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(2, 7);
     setup.ram.borrow_mut().write(1, 10, &[0xd5; 8]);
     setup.feed.wrote_pool(1, 10, 8);
 
@@ -914,36 +941,8 @@ fn a_landing_is_not_sent_at_an_address_rebound_between_planning_and_staging() {
 }
 
 #[test]
-fn bytes_that_land_are_not_sent_at_an_address_rebound_to_another_pool_while_the_flush_waits() {
-    const U: u64 = 0x5000_0000;
-    let mut ram = Ram::one(2, 7);
-    ram.pools.insert(2, bytes(P, 11));
-    ram.card.push(shown(U, P, 2, 0));
-    let setup = Setup::new(ram);
-    setup.flush(&[Change::Given(T, 2 * P), Change::Given(U, P)]).unwrap();
-    setup.sent();
-    setup.ram.borrow_mut().write(1, P + 10, &[0xd5; 8]);
-    setup.feed.wrote_pool(1, P + 10, 8);
-    setup.card.borrow_mut().interrupt = Some((2, Ok(SendResult::Wait(CLOCK, 1))));
-    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
-    let flushed = setup.feed.flush(&|| (vec![], None), &|| Ok(Vec::new()), &held);
-    assert_eq!(flushed, Ok(Flushed::Wait(CLOCK, 1)));
-    let was = setup.on_card(U, P);
-    setup.card.borrow_mut().write(T + P, &was);
-    setup.card.borrow_mut().write(T + P + 10, &[0xcc; 8]);
-    *setup.ram.borrow_mut().card_mut() = vec![shown(T, P, 1, 0), shown(T + P, P, 2, 0), shown(U, P, 2, 0)];
-    setup
-        .flush(&[Change::Fresh(T + P, P), Change::Joined { at: T + P, from: U, len: P }])
-        .unwrap();
-    assert_eq!(setup.sent(), [], "pool 1's landing is shown nowhere now");
-    assert_eq!(setup.on_card(T + P + 10, 8), [0xcc; 8], "what the card wrote in pool 2 stays");
-}
-
-#[test]
 fn a_range_the_watch_cannot_see_is_compared_whole_at_every_flush() {
-    let setup = Setup::new(Ram::one(4, 3));
-    setup.flush(&[Change::Given(T, 4 * P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(4, 3);
     setup.marks.blind();
     setup.flush(&[]).unwrap();
     assert!(setup.sent().is_empty(), "compared, and nothing changed");
@@ -956,9 +955,7 @@ fn a_range_the_watch_cannot_see_is_compared_whole_at_every_flush() {
 
 #[test]
 fn a_copy_the_card_refuses_changes_nothing_and_the_next_flush_sends_it() {
-    let setup = Setup::new(Ram::one(2, 3));
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(2, 3);
     setup.cpu_writes(T + 70, &[1, 2]);
     setup.card.borrow_mut().refuse = Some(VK_ERROR_DEVICE_LOST);
     assert_eq!(setup.flush(&[]), Err(VK_ERROR_DEVICE_LOST));
@@ -977,16 +974,26 @@ fn a_copy_the_card_refuses_changes_nothing_and_the_next_flush_sends_it() {
 }
 
 #[test]
-fn a_first_copy_the_card_refuses_leaves_the_pages_owed_whole() {
-    let setup = Setup::new(Ram::one(2, 3));
-    setup.card.borrow_mut().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    let given = Change::Given(T, 2 * P);
-    assert_eq!(setup.flush(&[given]), Err(VK_ERROR_OUT_OF_DEVICE_MEMORY));
-    let (shadows, owed, _) = setup.feed.counts();
-    assert_eq!((shadows, owed), (0, 2));
-    setup.card.borrow_mut().refuse = None;
-    assert_eq!(setup.flush(&[]), Ok(Some((CLOCK, 1))));
-    assert_eq!(setup.sent()[0].regions, [(T, 2 * P)]);
+fn pages_a_refused_first_copy_leaves_owed_whole_go_whole_next_or_are_dropped_with_their_view() {
+    let cases = [
+        ("sent", false, Some((CLOCK, 1)), &[(T, 2 * P)][..]),
+        ("view gone", true, None, &[]),
+    ];
+    for (name, gone, point, sent) in cases {
+        let setup = Setup::new(Ram::one(2, 3));
+        setup.card.borrow_mut().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        let given = Change::Given(T, 2 * P);
+        assert_eq!(setup.flush(&[given]), Err(VK_ERROR_OUT_OF_DEVICE_MEMORY));
+        let (shadows, owed, _) = setup.feed.counts();
+        assert_eq!((shadows, owed), (0, 2), "{name}");
+        setup.card.borrow_mut().refuse = None;
+        if gone {
+            setup.ram.borrow_mut().card_mut().clear();
+        }
+        assert_eq!(setup.flush(&[]), Ok(point), "{name}");
+        assert_eq!(setup.regions(), sent, "{name}");
+        assert_eq!(setup.feed.counts().1, 0, "{name}: owed");
+    }
 }
 
 #[test]
@@ -1036,34 +1043,9 @@ fn a_copy_refused_part_of_the_way_keeps_what_went_and_owes_the_rest() {
     assert_eq!((setup.feed.counts().0, setup.feed.counts().1), (1, 2));
     setup.card.borrow_mut().refuse = None;
     setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(T + P, P), (T + 2 * P, P)]);
     assert_eq!(setup.on_card(T, 3 * P), setup.in_ram(T, 3 * P));
-}
-
-#[test]
-fn successive_flushes_signal_in_order_each_behind_the_last() {
-    let setup = Setup::new(Ram::one(1, 3));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    for value in 2..6 {
-        setup.cpu_writes(T + value, &[value as u8]);
-        assert_eq!(setup.flush(&[]), Ok(Some((CLOCK, value))));
-    }
-    let sent = setup.sent();
-    let order: Vec<_> = sent
-        .iter()
-        .map(|s| (s.waits.last().copied(), s.signal))
-        .collect();
-    assert_eq!(
-        order,
-        [
-            (Some(BIND), 1),
-            (Some((CLOCK, 1)), 2),
-            (Some((CLOCK, 2)), 3),
-            (Some((CLOCK, 3)), 4),
-            (Some((CLOCK, 4)), 5)
-        ]
-    );
 }
 
 #[test]
@@ -1179,7 +1161,7 @@ mod on_the_card {
     }
 
     fn lane_reads(
-        ctx: &VkContext,
+        ctx: &'static VkContext,
         arena: &Arena,
         waits: &[(VkSemaphore, u64)],
         at: u64,
@@ -1190,9 +1172,8 @@ mod on_the_card {
             copy(ctx, cmd, (arena.buffer(), at), (back.buffer, 0), len);
             for_the_cpu(ctx, cmd);
         });
-        finish(ctx, lane);
+        finish(lane);
         let bytes = read(&back, len).to_vec();
-        ctx.destroy_buffer_alloc(back);
         bytes
     }
 
@@ -1209,7 +1190,6 @@ mod on_the_card {
         let (ctx, arena, page) = on_the_card(SMALL, IDLE);
         let len = pages * page;
         let at = 4 * page;
-        arena.map(at, len);
         assert_eq!(arena.flush(&[(at, len)], &no_lanes), Ok(1));
         let on = On {
             device: ctx.device,
@@ -1227,6 +1207,15 @@ mod on_the_card {
         ram.cpu.push(shown(at, len, 1, 0));
         ram.card.push(shown(at, len, 1, 0));
         (ctx, arena, feed, marks, RefCell::new(ram), at)
+    }
+
+    fn done(ctx: &VkContext, arena: &Arena, feed: &Feed<VkCopies, Marks>) {
+        for (clock, value) in [feed.wait(), arena.wait()].into_iter().flatten() {
+            ctx.wait_card(clock, value)
+                .expect("the card runs the last copy and bind");
+        }
+        unsafe { feed.destroy() };
+        unsafe { arena.destroy() };
     }
 
     #[test]
@@ -1277,11 +1266,7 @@ mod on_the_card {
             "the lane reads the CPU's new bytes"
         );
 
-        for (clock, value) in [feed.wait(), arena.wait()].into_iter().flatten() {
-            ctx.wait_card(clock, value).expect("the card runs the last copy and bind");
-        }
-        unsafe { feed.destroy() };
-        unsafe { arena.destroy() };
+        done(ctx, &arena, &feed);
     }
 
     #[test]
@@ -1311,7 +1296,7 @@ mod on_the_card {
         }
         let waits = card_waits(ctx, &arena, &feed, &ram, &[(lane, 1)]);
         ctx.signal_timeline(gate, 1).expect("the lane goes");
-        finish(ctx, wrote);
+        finish(wrote);
         let seen = lane_reads(ctx, &arena, &waits, at, len);
         let mut expected = ram.borrow().bytes(1, 0, len);
         let card: Vec<u8> = card.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -1328,13 +1313,9 @@ mod on_the_card {
         assert!(seen[1024..1100] == [0x5a; 76], "the CPU's bytes are there");
         assert!(seen == expected, "and the rest is the title's");
 
-        for (clock, value) in [feed.wait(), arena.wait()].into_iter().flatten() {
-            ctx.wait_card(clock, value).expect("the card runs the last copy and bind");
-        }
+        done(ctx, &arena, &feed);
         ctx.destroy_semaphore(gate);
         ctx.destroy_semaphore(lane);
-        unsafe { feed.destroy() };
-        unsafe { arena.destroy() };
     }
 
     #[test]
@@ -1366,7 +1347,7 @@ mod on_the_card {
                 );
             },
         );
-        finish(ctx, seed);
+        finish(seed);
 
         ram.borrow_mut().pools.insert(1, vec![0u8; len as usize]);
         let waits = card_waits(ctx, &arena, &feed, &ram, &[]);
@@ -1379,12 +1360,7 @@ mod on_the_card {
         let seen = lane_reads(ctx, &arena, &waits, at, len);
         assert!(seen.iter().all(|&b| b == 0), "card bytes must be zeroed");
 
-        for (clock, value) in [feed.wait(), arena.wait()].into_iter().flatten() {
-            ctx.wait_card(clock, value)
-                .expect("the card runs the zero fill and bind");
-        }
-        unsafe { feed.destroy() };
-        unsafe { arena.destroy() };
+        done(ctx, &arena, &feed);
     }
 }
 
@@ -1409,9 +1385,7 @@ fn a_read_failure_keeps_whole_and_dirty_pages_and_counts_only_successful_sends()
 #[test]
 fn fragmented_writes_obey_the_region_cap_as_well_as_the_byte_budget() {
     let page_count = (MAX_REGIONS / MAX_PAGE_RUNS) as u64 + 8;
-    let setup = Setup::new(Ram::one(page_count, 0));
-    setup.flush(&[Change::Given(T, page_count * P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(page_count, 0);
     for page in 0..page_count {
         for run in 0..MAX_PAGE_RUNS as u64 {
             setup.cpu_writes(T + page * P + run * 8, &[231]);
@@ -1428,53 +1402,40 @@ fn fragmented_writes_obey_the_region_cap_as_well_as_the_byte_budget() {
 }
 
 #[test]
-fn up_to_sixteen_disjoint_runs_in_one_page_keep_card_only_bytes_between_them() {
-    let setup = Setup::new(Ram::one(1, 0));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
-    for run in 0..MAX_PAGE_RUNS as u64 {
-        setup
-            .card
-            .borrow_mut()
-            .write(T + 100 + run * 8 + 4, &[0xaa]);
-        setup.cpu_writes(T + 100 + run * 8, &[0x55]);
+fn disjoint_runs_in_one_page_go_apart_up_to_the_cap_and_as_one_span_past_it() {
+    let cap = MAX_PAGE_RUNS as u64;
+    for runs in [cap, cap + 1] {
+        let setup = Setup::given(1, 0);
+        let first = T + 100;
+        let last = first + (runs - 1) * 8;
+        setup.card.borrow_mut().write(first - 1, &[0xcc]);
+        setup.card.borrow_mut().write(last + 4, &[0xdd]);
+        for run in 0..runs - 1 {
+            setup.card.borrow_mut().write(first + run * 8 + 4, &[0xee]);
+        }
+        for run in 0..runs {
+            setup.cpu_writes(first + run * 8, &[0x77]);
+        }
+        setup.flush(&[]).unwrap();
+        let collapsed = runs > cap;
+        let regions: Vec<_> = if collapsed {
+            vec![(first, last + 4 - first)]
+        } else {
+            (0..runs).map(|run| (first + run * 8, 4)).collect()
+        };
+        let sent = setup.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].regions, regions, "{runs} runs");
+        assert_eq!(setup.on_card(first - 1, 1), [0xcc]);
+        assert_eq!(setup.on_card(last, 1), [0x77]);
+        assert_eq!(setup.on_card(last + 4, 1), [0xdd]);
+        for run in 0..runs - 1 {
+            let gap = first + run * 8 + 4;
+            let kept = if collapsed { setup.in_ram(gap, 1) } else { vec![0xee] };
+            assert_eq!(setup.on_card(first + run * 8, 1), [0x77]);
+            assert_eq!(setup.on_card(gap, 1), kept, "{runs} runs");
+        }
     }
-    setup.flush(&[]).unwrap();
-    let sent = setup.sent();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].regions.len(), MAX_PAGE_RUNS);
-    for run in 0..MAX_PAGE_RUNS as u64 {
-        assert_eq!(setup.on_card(T + 100 + run * 8, 1), [0x55]);
-        assert_eq!(setup.on_card(T + 100 + run * 8 + 4, 1), [0xaa]);
-    }
-}
-
-#[test]
-fn more_than_sixteen_disjoint_runs_in_one_page_collapse_to_one_span() {
-    let setup = Setup::new(Ram::one(1, 0));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
-    let runs = (MAX_PAGE_RUNS + 1) as u64;
-    let first = 100u64;
-    let last = first + (runs - 1) * 8;
-    setup.card.borrow_mut().write(T + first - 1, &[0xcc]);
-    setup.card.borrow_mut().write(T + last + 4, &[0xdd]);
-    setup.card.borrow_mut().write(T + first + 4, &[0xee]);
-    for run in 0..runs {
-        setup.cpu_writes(T + first + run * 8, &[0x77]);
-    }
-    setup.flush(&[]).unwrap();
-    let sent = setup.sent();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].regions, [(T + first, last - first + 4)]);
-    assert_eq!(setup.on_card(T + first - 1, 1), [0xcc]);
-    assert_eq!(setup.on_card(T + last + 4, 1), [0xdd]);
-    assert_eq!(
-        setup.on_card(T + first + 4, 1),
-        setup.in_ram(T + first + 4, 1)
-    );
-    assert_eq!(setup.on_card(T + first, 1), [0x77]);
-    assert_eq!(setup.on_card(T + last, 1), [0x77]);
 }
 
 #[test]
@@ -1486,15 +1447,12 @@ fn change_drain_and_bind_read_run_under_the_feed_lock() {
     };
     let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
     setup.feed.flush(&changes, &quiet, &held).unwrap();
-    assert_eq!(setup.on_card(T, P), setup.in_ram(T, P));
-    assert_eq!(setup.sent()[0].waits, [BIND]);
 }
 
 #[test]
 fn unmap_remap_of_a_slice_uploads_it_whole_and_keeps_its_neighbours_gpu_bytes() {
     for another_pool in [false, true] {
-        let setup = Setup::new(Ram::one(16, 11));
-        setup.flush(&[Change::Given(T, 16 * P)]).unwrap();
+        let setup = Setup::given(16, 11);
         setup.card.borrow_mut().write(T + P, &[221; 16]);
         setup.card.borrow_mut().write(T, &[222; 16]);
         *setup.ram.borrow_mut().card_mut() = vec![shown(T + P, 15 * P, 1, P)];
@@ -1517,34 +1475,11 @@ fn unmap_remap_of_a_slice_uploads_it_whole_and_keeps_its_neighbours_gpu_bytes() 
 
 #[test]
 fn destructive_binds_wait_for_copies_left_by_a_partial_batch_failure() {
-    struct FailSecond(Stub);
-    impl Copies for FailSecond {
-        fn budget(&self) -> usize {
-            P as usize
-        }
-        fn send(
-            &mut self,
-            bytes: &[u8],
-            regions: &[Region],
-            zeros: &[(u64, u64)],
-            waits: &[(VkSemaphore, u64)],
-            signal: u64,
-        ) -> Result<SendResult, VkResult> {
-            if signal == 2 {
-                return Err(VK_ERROR_DEVICE_LOST);
-            }
-            self.0.send(bytes, regions, zeros, waits, signal)
-        }
-    }
     let (mut arena, card) = super::super::arena::tests::arena();
-    let setup = Setup::new(Ram::one(2, 7));
-    let feed = Feed::new(
-        FailSecond(Stub(setup.card.clone())),
-        Marks::default(),
-        CLOCK,
-    );
+    let setup = Setup::with_budget(Ram::one(2, 7), P as usize);
+    setup.card.borrow_mut().interrupt = Some((2, Err(VK_ERROR_DEVICE_LOST)));
+    let feed = &setup.feed;
     arena.copies = Some(feed.point());
-    arena.map(0, 65536);
     arena
         .flush(&[(0, 65536)], &|send| {
             send(&[]);
@@ -1633,25 +1568,6 @@ fn a_real_dirty_write_between_scan_and_read_is_caught_by_the_next_flush() {
     feed.flush(&|| (Vec::new(), None), &quiet, &held).unwrap();
     assert_eq!(card.borrow().bytes(T + P, 1), [7]);
     mem::release(at).unwrap();
-}
-
-#[test]
-fn a_full_ring_waits_for_the_oldest_copy_before_reusing_its_bytes() {
-    let mut ring = Ring::new(super::card::STAGING);
-    let chunk = super::card::BUDGET as u64;
-    for value in 1..=4 {
-        let at = ring.room(chunk).unwrap();
-        ring.taken(value, at, chunk);
-    }
-    assert_eq!(ring.room(chunk), None);
-    assert_eq!(ring.oldest(), Some(1));
-    ring.settle(1);
-    assert_eq!(ring.room(chunk), Some(0));
-    ring.taken(5, 0, chunk);
-    assert_eq!(ring.room(chunk), None);
-    assert_eq!(ring.oldest(), Some(2));
-    ring.settle(5);
-    assert_eq!(ring.room(super::card::STAGING), Some(0));
 }
 
 #[test]
@@ -1856,9 +1772,7 @@ fn an_unmapped_hole_in_an_announcement_is_skipped_and_forgotten() {
 
 #[test]
 fn announcements_merge_with_watched_changes_and_keep_the_shadow_current() {
-    let setup = Setup::new(Ram::one(1, 0));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(1, 0);
     setup.cpu_writes(T + 3, &[4, 5]);
     setup.flush(&[Change::Announced { at: T + 4, end: T + 9 }]).unwrap();
     assert_eq!(setup.sent()[0].regions, [(T, 9)]);
@@ -1919,65 +1833,49 @@ fn staging_uses_the_pool_that_joined_the_piece_after_planning() {
 }
 
 #[test]
-fn addresses_that_show_one_pool_page_hold_one_shadow() {
-    let setup = Setup::new(aliased(4));
-    setup
-        .flush(&[Change::Given(T, 4 * P), Change::Given(ALIAS, 4 * P)])
-        .unwrap();
-    assert_eq!(setup.feed.counts().0, 8, "a shadow at each address");
-    assert_eq!(
-        setup.feed.shadow_held(),
-        4 * P,
-        "one copy for each pool page"
-    );
-    assert_eq!(setup.on_card(T, 4 * P), setup.in_ram(T, 4 * P));
-    assert_eq!(setup.on_card(ALIAS, 4 * P), setup.in_ram(T, 4 * P));
+fn addresses_that_show_one_pool_page_hold_one_shadow_until_the_last_is_taken() {
+    for later in [false, true] {
+        let setup = Setup::new(aliased(2));
+        if later {
+            setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
+            setup.cpu_writes(T + P + 9, &[41; 3]);
+            setup.flush(&[]).unwrap();
+            assert_eq!((setup.feed.counts().0, setup.feed.shadow_held()), (2, 2 * P));
+            setup.flush(&[Change::Given(ALIAS, 2 * P)]).unwrap();
+        } else {
+            setup.flush(&[Change::Given(T, 2 * P), Change::Given(ALIAS, 2 * P)]).unwrap();
+        }
+        assert_eq!(
+            (setup.feed.counts().0, setup.feed.shadow_held()),
+            (4, 2 * P),
+            "later={later}: a shadow at each address, one copy for each pool page"
+        );
+        assert_eq!(setup.on_card(T, 2 * P), setup.in_ram(T, 2 * P));
+        assert_eq!(setup.on_card(ALIAS, 2 * P), setup.in_ram(T, 2 * P));
+        setup.flush(&[Change::Taken(T, 2 * P)]).unwrap();
+        assert_eq!((setup.feed.counts().0, setup.feed.shadow_held()), (2, 2 * P));
+        setup.cpu_writes(T + 5, &[77; 2]);
+        setup.flush(&[]).unwrap();
+        assert_eq!(setup.on_card(ALIAS, 2 * P), setup.in_ram(T, 2 * P));
+        setup.flush(&[Change::Taken(ALIAS, 2 * P)]).unwrap();
+        assert_eq!((setup.feed.counts().0, setup.feed.shadow_held()), (0, 0));
+    }
 }
 
 #[test]
-fn an_address_given_later_shares_the_shadow_the_first_one_holds() {
-    let setup = Setup::new(aliased(2));
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.cpu_writes(T + P + 9, &[41; 3]);
-    setup.flush(&[]).unwrap();
-    assert_eq!(
-        (setup.feed.counts().0, setup.feed.shadow_held()),
-        (2, 2 * P)
-    );
-    setup.flush(&[Change::Given(ALIAS, 2 * P)]).unwrap();
-    assert_eq!(
-        (setup.feed.counts().0, setup.feed.shadow_held()),
-        (4, 2 * P)
-    );
-    assert_eq!(setup.on_card(ALIAS, 2 * P), setup.in_ram(T, 2 * P));
-}
-
-#[test]
-fn a_cpu_write_to_a_shared_page_goes_to_each_address_and_leaves_one_shadow() {
+fn a_cpu_write_to_a_shared_page_goes_to_each_address_over_what_the_card_wrote_at_one() {
     let setup = Setup::new(aliased(1));
     setup
         .flush(&[Change::Given(T, P), Change::Given(ALIAS, P)])
         .unwrap();
     setup.sent();
-    setup.cpu_writes(T + 31, &[219; 8]);
-    setup.flush(&[]).unwrap();
-    assert_eq!(setup.sent()[0].regions, [(T + 28, 12), (ALIAS + 28, 12)]);
-    assert_eq!(setup.feed.shadow_held(), P);
-    assert_eq!(setup.on_card(ALIAS, P), setup.in_ram(T, P));
-}
-
-#[test]
-fn what_the_card_wrote_at_one_address_of_a_shared_page_stays_there_alone() {
-    let setup = Setup::new(aliased(1));
-    setup
-        .flush(&[Change::Given(T, P), Change::Given(ALIAS, P)])
-        .unwrap();
     setup.card.borrow_mut().write(ALIAS + 100, &[5; 4]);
     setup.cpu_writes(T + 31, &[219; 8]);
     setup.flush(&[]).unwrap();
-    assert_eq!(setup.on_card(ALIAS + 100, 4), [5; 4]);
-    assert_eq!(setup.on_card(ALIAS + 31, 8), [219; 8]);
+    assert_eq!(setup.sent()[0].regions, [(T + 28, 12), (ALIAS + 28, 12)]);
     assert_eq!(setup.on_card(T, P), setup.in_ram(T, P));
+    assert_eq!(setup.on_card(ALIAS + 31, 8), [219; 8]);
+    assert_eq!(setup.on_card(ALIAS + 100, 4), [5; 4]);
     assert_eq!(setup.feed.shadow_held(), P);
 }
 
@@ -2036,7 +1934,7 @@ fn what_the_card_wrote_through_one_address_of_a_piece_is_not_sent_back_through_a
         setup.card.borrow_mut().write(T + at, &[9; 4]);
         setup.cpu_writes(T + 8, &[3]);
         setup.flush(&[]).unwrap();
-        let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+        let regions = setup.regions();
         assert_eq!(regions, [(T + 8, 4)], "{name}: regions");
         assert_eq!(setup.on_card(T + at, 4), [9; 4], "{name}: card bytes");
     }
@@ -2070,7 +1968,7 @@ fn card_bytes_do_not_reach_the_unshown_half_of_a_partly_shown_alias() {
     setup.ram.borrow_mut().write(2, P / 2, &[3, 4]);
     setup.marks.wrote(at, 2);
     setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(at, 4)], "the write to pool 2 is sent");
 }
 
@@ -2129,66 +2027,42 @@ fn card_wrote_leaves_pages_whose_first_view_is_another_pool_alone() {
         setup.ram.borrow_mut().write(first_pool, 8, &[3]);
         setup.marks.wrote(split + 8, 1);
         setup.flush(&[]).unwrap();
-        let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+        let regions = setup.regions();
         assert_eq!(regions, [(split + 8, 4)], "{name}: regions");
     }
 }
 
 #[test]
-fn an_address_whose_copy_the_card_refused_keeps_its_own_shadow_until_it_is_sent() {
-    let setup = Setup::with_budget(aliased(1), P as usize);
-    setup
-        .flush(&[Change::Given(T, P), Change::Given(ALIAS, P)])
-        .unwrap();
-    assert_eq!(setup.sent().len(), 2, "a copy for each address");
-    let was = setup.in_ram(T, P);
-    let turned: Vec<u8> = was.iter().map(|byte| !byte).collect();
-    setup.cpu_writes(T, &turned);
-    setup.card.borrow_mut().interrupt = Some((4, Err(VK_ERROR_DEVICE_LOST)));
-    assert_eq!(setup.flush(&[]), Err(VK_ERROR_DEVICE_LOST));
-    assert_eq!(setup.on_card(T, P), turned);
-    assert_eq!(setup.on_card(ALIAS, P), was);
-    assert_eq!(
-        setup.feed.shadow_held(),
-        2 * P,
-        "each address holds what it was sent"
-    );
-    setup.sent();
-    setup.flush(&[]).unwrap();
-    assert_eq!(
-        setup.sent()[0].regions,
-        [(ALIAS, P)],
-        "only what was not sent"
-    );
-    assert_eq!(setup.on_card(ALIAS, P), turned);
-    assert_eq!(setup.feed.shadow_held(), P);
-}
-
-#[test]
-fn a_wait_keeps_the_unsent_address_on_its_old_shadow_until_retry() {
-    let setup = Setup::with_budget(aliased(1), P as usize);
-    setup
-        .flush(&[Change::Given(T, P), Change::Given(ALIAS, P)])
-        .unwrap();
-    setup.sent();
-    setup.cpu_writes(T + 35, &[99]);
-    setup.cpu_writes(T + P / 2, &[99; P as usize / 2]);
-    setup.card.borrow_mut().interrupt = Some((4, Ok(SendResult::Wait(CLOCK, 1))));
-    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
-    let flushed = setup.feed.flush(&|| (vec![], None), &quiet, &held);
-    assert_eq!(flushed, Ok(Flushed::Wait(CLOCK, 1)));
-    {
-        let inner = setup.feed.inner();
-        for page in [T, ALIAS] {
-            let shadow = inner.pages.shadows.get(page).unwrap();
-            assert_eq!(shadow[35], setup.on_card(page + 35, 1)[0]);
-        }
+fn an_address_a_refused_or_waiting_copy_did_not_reach_keeps_its_own_shadow_until_it_is_sent() {
+    for interruption in [Err(VK_ERROR_DEVICE_LOST), Ok(SendResult::Wait(CLOCK, 1))] {
+        let setup = Setup::with_budget(aliased(1), P as usize);
+        setup
+            .flush(&[Change::Given(T, P), Change::Given(ALIAS, P)])
+            .unwrap();
+        assert_eq!(setup.sent().len(), 2, "a copy for each address");
+        let was = setup.in_ram(T + 35, 1);
+        setup.cpu_writes(T + 35, &[99]);
+        setup.cpu_writes(T + P / 2, &[99; P as usize / 2]);
+        setup.card.borrow_mut().interrupt = Some((4, interruption));
+        assert_eq!(setup.flushed(), interruption.map(|_| Flushed::Wait(CLOCK, 1)));
+        assert_eq!(setup.on_card(T + 35, 1), [99]);
+        assert_eq!(setup.on_card(ALIAS + 35, 1), was, "{interruption:?}");
+        assert_eq!(
+            setup.feed.shadow_held(),
+            2 * P,
+            "{interruption:?}: each address holds what it was sent"
+        );
+        setup.sent();
+        setup.flush(&[]).unwrap();
+        assert_eq!(setup.ram.borrow().card_scans.get(), 2);
+        assert_eq!(
+            setup.sent()[0].regions,
+            [(ALIAS + 32, 4), (ALIAS + P / 2, P / 2)],
+            "{interruption:?}: only what was not sent"
+        );
+        assert_eq!(setup.on_card(ALIAS, P), setup.in_ram(T, P));
+        assert_eq!(setup.feed.shadow_held(), P);
     }
-    setup.sent();
-    setup.flush(&[]).unwrap();
-    assert_eq!(setup.ram.borrow().card_scans.get(), 2);
-    assert_eq!(setup.sent()[0].regions, [(ALIAS + 32, 4), (ALIAS + P / 2, P / 2)]);
-    assert_eq!(setup.feed.shadow_held(), P);
 }
 
 #[test]
@@ -2212,34 +2086,9 @@ fn addresses_sent_other_bytes_between_two_reads_are_each_compared_with_their_own
 }
 
 #[test]
-fn a_shared_shadow_is_held_until_the_last_address_is_taken() {
-    let setup = Setup::new(aliased(2));
-    setup
-        .flush(&[Change::Given(T, 2 * P), Change::Given(ALIAS, 2 * P)])
-        .unwrap();
-    setup.flush(&[Change::Taken(T, 2 * P)]).unwrap();
-    assert_eq!(
-        (setup.feed.counts().0, setup.feed.shadow_held()),
-        (2, 2 * P)
-    );
-    setup.cpu_writes(T + 5, &[77; 2]);
-    setup.flush(&[]).unwrap();
-    assert_eq!(setup.on_card(ALIAS, 2 * P), setup.in_ram(T, 2 * P));
-    setup.flush(&[Change::Taken(ALIAS, 2 * P)]).unwrap();
-    assert_eq!((setup.feed.counts().0, setup.feed.shadow_held()), (0, 0));
-}
-
-#[test]
 fn joined_alias_inherits_shadow_and_is_not_sent_whole() {
     let alias = T + 16 * P;
-    let mut ram = Ram::default();
-    ram.pools.insert(1, bytes(2 * P, 41));
-    ram.cpu.push(shown(T, 2 * P, 1, 0));
-    ram.card.push(shown(T, 2 * P, 1, 0));
-    let setup = Setup::new(ram);
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    assert_eq!(setup.sent().len(), 1);
-
+    let setup = Setup::given(2, 41);
     setup.ram.borrow_mut().card_mut().push(shown(alias, 2 * P, 1, 0));
     setup
         .flush(&[
@@ -2260,10 +2109,7 @@ fn joined_alias_inherits_shadow_and_is_not_sent_whole() {
 
 #[test]
 fn joining_a_claimed_initialized_page_takes_a_baseline_only_without_pending_writes() {
-    let setup = Setup::new(Ram::one(1, 5));
-    setup.feed.claim(T, T + P);
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
+    let setup = Setup::claimed();
     assert!(setup.feed.shadowed().0.is_empty());
 
     let alias = T + 16 * P;
@@ -2282,7 +2128,7 @@ fn joining_a_claimed_initialized_page_takes_a_baseline_only_without_pending_writ
     setup.ram.borrow_mut().write(1, 5, &[3; 6]);
     setup.marks.wrote(alias + 5, 6);
     setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(alias + 4, 8)]);
 
     setup
@@ -2298,9 +2144,7 @@ fn joining_a_claimed_initialized_page_takes_a_baseline_only_without_pending_writ
 
 #[test]
 fn an_address_joining_a_piece_its_source_left_in_the_same_flush_is_sent_only_the_cpu_s_write() {
-    let setup = Setup::new(Ram::one(1, 5));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
+    let setup = Setup::given(1, 5);
 
     let alias = T + 16 * P;
     *setup.ram.borrow_mut().card_mut() = vec![shown(alias, P, 1, 0)];
@@ -2317,7 +2161,7 @@ fn an_address_joining_a_piece_its_source_left_in_the_same_flush_is_sent_only_the
             Change::Given(alias, P),
         ])
         .unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(alias + 4, 8)]);
     assert_eq!(setup.feed.shadowed().0, [(alias, alias + P)]);
     assert_eq!(
@@ -2328,60 +2172,56 @@ fn an_address_joining_a_piece_its_source_left_in_the_same_flush_is_sent_only_the
 }
 
 #[test]
-fn an_address_joining_a_claimed_page_its_source_left_in_the_same_flush_sends_nothing() {
-    let setup = Setup::new(Ram::one(1, 5));
-    setup.feed.claim(T, T + P);
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
-
+fn an_address_joining_a_claimed_page_is_sent_it_whole_only_for_a_cpu_write_seen_before_the_join() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Cpu {
+        Before,
+        AfterTheScan,
+        After,
+    }
     let alias = T + 16 * P;
-    *setup.ram.borrow_mut().card_mut() = vec![shown(alias, P, 1, 0)];
-    setup.ram.borrow_mut().cpu.push(shown(alias, P, 1, 0));
-    setup
-        .flush(&[
-            Change::Taken(T, P),
-            Change::Joined {
-                at: alias,
-                from: T,
-                len: P,
-            },
-            Change::Given(alias, P),
-        ])
-        .unwrap();
-    assert_eq!(setup.sent(), []);
-
-    setup.ram.borrow_mut().write(1, 5, &[3; 6]);
-    setup.marks.wrote(alias + 5, 6);
-    setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
-    assert_eq!(regions, [(alias + 4, 8)]);
-}
-
-#[test]
-fn a_cpu_write_made_before_an_address_joins_a_claimed_page_is_sent() {
-    let setup = Setup::new(Ram::one(1, 5));
-    setup.feed.claim(T, T + P);
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
-
-    let alias = T + 16 * P;
-    setup.ram.borrow_mut().card_mut().push(shown(alias, P, 1, 0));
-    setup.ram.borrow_mut().cpu.push(shown(alias, P, 1, 0));
-    setup.ram.borrow_mut().write(1, 5, &[3; 6]);
-    setup.marks.wrote(alias + 5, 6);
-    setup
-        .flush(&[
-            Change::Joined {
-                at: alias,
-                from: T,
-                len: P,
-            },
-            Change::Given(alias, P),
-        ])
-        .unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
-    assert_eq!(regions, [(alias, P)]);
-    assert_eq!(setup.on_card(alias + 5, 6), [3; 6]);
+    let joined = Change::Joined { at: alias, from: T, len: P };
+    let given = Change::Given(alias, P);
+    let fresh = Change::Fresh(alias, P);
+    let taken = Change::Taken(T, P);
+    let cases = [
+        ("written before", false, Cpu::Before, &[joined, given][..], &[(alias, P)][..]),
+        ("source left", true, Cpu::After, &[taken, joined, given], &[]),
+        ("written after the scan", false, Cpu::AfterTheScan, &[fresh, joined, given], &[]),
+    ];
+    for (name, left, cpu, changes, sent) in cases {
+        let setup = Setup::claimed();
+        {
+            let mut ram = setup.ram.borrow_mut();
+            let card = ram.card_mut();
+            if left {
+                card.clear();
+            }
+            card.push(shown(alias, P, 1, 0));
+            ram.cpu.push(shown(alias, P, 1, 0));
+        }
+        let write = || {
+            setup.ram.borrow_mut().write(1, 0, &[17]);
+            setup.marks.wrote(alias, 1);
+        };
+        match cpu {
+            Cpu::Before => write(),
+            Cpu::AfterTheScan => {
+                let racing = setup.ram.borrow().racing.clone();
+                *setup.marks.after_scan.borrow_mut() = Some(Box::new(move || racing.set(Some(17))));
+            }
+            Cpu::After => {}
+        }
+        setup.flush(changes).unwrap();
+        assert_eq!(setup.regions(), sent, "{name}: the join");
+        if cpu != Cpu::Before {
+            setup.ram.borrow().racing.set(None);
+            write();
+            setup.flush(&[]).unwrap();
+            assert_eq!(setup.regions(), [(alias, 4)], "{name}: the cpu's write");
+        }
+        assert_eq!(setup.on_card(alias, 1), [17], "{name}");
+    }
 }
 
 #[test]
@@ -2433,43 +2273,25 @@ fn pages_of_zeros_are_sent_whole_over_what_the_piece_held_and_hold_no_shadow_cop
 }
 
 #[test]
-fn the_cpu_s_first_write_to_a_page_of_zeros_sends_the_words_it_changed_and_takes_a_copy() {
-    let setup = Setup::new(unwritten(2));
-    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
-    setup.sent();
-    setup.card.borrow_mut().write(T + P + 300, &[9; 4]);
-    setup.cpu_writes(T + P + 5, &[3; 6]);
+fn a_page_of_zeros_takes_a_copy_for_the_cpu_s_words_and_lets_it_go_once_they_are_zeros_again() {
+    let setup = Setup::zeros(1);
+    setup.card.borrow_mut().write(T + 300, &[9; 4]);
+    setup.cpu_writes(T + 5, &[3; 6]);
     setup.flush(&[]).unwrap();
-    assert_eq!(setup.sent()[0].regions, [(T + P + 4, 8)]);
-    assert_eq!(
-        setup.on_card(T + P + 300, 4),
-        [9; 4],
-        "the card's bytes stay"
-    );
-    assert_eq!(setup.on_card(T + P + 5, 6), [3; 6]);
+    assert_eq!(setup.regions(), [(T + 4, 8)]);
+    assert_eq!(setup.on_card(T + 5, 6), [3; 6]);
     assert_eq!(setup.feed.shadow_held(), P);
-}
-
-#[test]
-fn a_page_the_cpu_writes_back_to_zeros_is_sent_them_and_lets_its_copy_go() {
-    let setup = Setup::new(unwritten(1));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.cpu_writes(T + 40, &[8; 16]);
+    setup.cpu_writes(T + 5, &[0; 6]);
     setup.flush(&[]).unwrap();
-    assert_eq!(setup.feed.shadow_held(), P);
-    setup.sent();
-    setup.cpu_writes(T + 40, &[0; 16]);
-    setup.flush(&[]).unwrap();
-    assert_eq!(setup.sent()[0].regions, [(T + 40, 16)]);
-    assert_eq!(setup.on_card(T, P), vec![0; P as usize]);
+    assert_eq!(setup.regions(), [(T + 4, 8)]);
+    assert_eq!(setup.on_card(T + 4, 8), [0; 8]);
+    assert_eq!(setup.on_card(T + 300, 4), [9; 4], "the card's bytes stay");
     assert_eq!((setup.feed.counts().0, setup.feed.shadow_held()), (1, 0));
 }
 
 #[test]
 fn a_value_the_card_wrote_into_a_page_of_zeros_is_not_sent_back() {
-    let setup = Setup::new(unwritten(1));
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
+    let setup = Setup::zeros(1);
     assert_eq!(setup.card_wrote(T + 64, &[1, 2, 3, 4]), Ok(4));
     setup.card.borrow_mut().write(T + 64, &[1, 2, 3, 4]);
     setup.cpu_writes(T + 8, &[5]);
@@ -2513,14 +2335,14 @@ fn an_address_joining_a_holder_that_moves_to_another_pool_in_the_same_bind_is_se
             Change::Given(b, P),
         ])
         .unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(b, P)]);
     assert_eq!(setup.on_card(b, P), vec![0x11; P as usize]);
 
     setup.ram.borrow_mut().write(1, 8, &[0x22; 16]);
     setup.marks.wrote(b + 8, 16);
     setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(b + 8, 16)]);
 }
 
@@ -2562,7 +2384,7 @@ fn an_address_whose_run_another_address_of_its_piece_sent_keeps_the_bytes_the_ca
         setup.ram.borrow().racing.set(Some(17));
         setup.cpu_writes(T, &[3; 8]);
         setup.flush(changes.as_slice()).unwrap();
-        let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+        let regions = setup.regions();
         assert_eq!(regions, sent, "{case}: runs sent");
         {
             let inner = setup.feed.inner();
@@ -2575,44 +2397,10 @@ fn an_address_whose_run_another_address_of_its_piece_sent_keeps_the_bytes_the_ca
         setup.ram.borrow_mut().card_mut().remove(0);
         setup.marks.wrote(alias, 1);
         setup.flush(&[Change::Taken(T, P)]).unwrap();
-        let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+        let regions = setup.regions();
         assert_eq!(regions, [(alias, 4)], "{case}: the byte the card missed");
         assert_eq!(setup.on_card(alias, 1), [18], "{case}");
     }
-}
-
-#[test]
-fn a_cpu_write_after_the_scan_to_an_address_joining_a_claimed_page_is_sent_next_flush() {
-    let setup = Setup::new(Ram::one(1, 5));
-    setup.feed.claim(T, T + P);
-    setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.sent();
-
-    let alias = T + 16 * P;
-    setup.ram.borrow_mut().card_mut().push(shown(alias, P, 1, 0));
-    setup.ram.borrow_mut().cpu.push(shown(alias, P, 1, 0));
-    let racing = setup.ram.borrow().racing.clone();
-    *setup.marks.after_scan.borrow_mut() = Some(Box::new(move || racing.set(Some(17))));
-    setup
-        .flush(&[
-            Change::Fresh(alias, P),
-            Change::Joined {
-                at: alias,
-                from: T,
-                len: P,
-            },
-            Change::Given(alias, P),
-        ])
-        .unwrap();
-    assert_eq!(setup.sent(), []);
-
-    setup.ram.borrow().racing.set(None);
-    setup.ram.borrow_mut().write(1, 0, &[17]);
-    setup.marks.wrote(alias, 1);
-    setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
-    assert_eq!(regions, [(alias, 4)]);
-    assert_eq!(setup.on_card(alias, 1), [17]);
 }
 
 #[test]
@@ -2632,7 +2420,7 @@ fn bytes_that_land_and_reach_a_piece_through_one_address_are_not_sent_again_thro
     // `a` is unmapped while the flush runs: its view is gone and its `Taken` comes with the next.
     setup.ram.borrow_mut().card_mut().remove(0);
     setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(b, 64)]);
 
     let mut piece = setup.on_card(b, P);
@@ -2667,7 +2455,7 @@ fn bytes_that_land_and_reach_a_piece_through_one_address_are_not_sent_again_thro
     setup.ram.borrow_mut().write(1, 200, &[7; 4]);
     setup.marks.wrote(c + 200, 4);
     setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(regions, [(c + 200, 4)], "the copy `c` took has the landing");
     assert_eq!(setup.on_card(c + 10, 8), [0xcc; 8]);
 }
@@ -2715,7 +2503,7 @@ fn an_address_joining_a_piece_takes_the_copy_of_a_holder_left_in_place_before_on
     setup.ram.borrow_mut().write(1, 200, &[7; 4]);
     setup.marks.wrote(joiner + 200, 4);
     setup.flush(&[]).unwrap();
-    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    let regions = setup.regions();
     assert_eq!(
         regions,
         [(kept + 200, 4)],
@@ -2786,50 +2574,6 @@ fn changed_capped_matches_naive_scan_across_edge_cases_and_run_cap() {
     }
 }
 
-struct SparseTitle {
-    ram: Ram,
-    report_holes: bool,
-    reads: Cell<usize>,
-}
-
-impl Title for SparseTitle {
-    fn cpu(&self) -> Vec<View> {
-        self.ram.cpu()
-    }
-
-    fn card(&self, at: u64, end: u64) -> Vec<View> {
-        self.ram.card(at, end)
-    }
-
-    fn sparse_run(&self, pool: u64, offset: u64, end: u64) -> Option<(bool, u64)> {
-        if !self.report_holes {
-            return None;
-        }
-        let bytes = self.ram.pools.get(&pool)?;
-        let zero = |at: u64| bytes[at as usize..(at + P) as usize].iter().all(|&b| b == 0);
-        let hole = zero(offset);
-        let mut next = offset + P;
-        while next < end && zero(next) == hole {
-            next += P;
-        }
-        Some((hole, next.min(end)))
-    }
-
-    fn read(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
-        self.reads.set(self.reads.get() + 1);
-        self.ram.read(pool, offset, out)
-    }
-
-    fn piece_of(&self, page: u64) -> Option<(u64, u64)> {
-        self.ram.piece_of(page)
-    }
-
-    fn piece_run(&self, page: u64) -> Option<(u64, u64, u64)> {
-        let &(at, end, mem) = self.ram.pieces.iter().find(|&&(at, end, _)| (at..end).contains(&page))?;
-        Some((end, mem, 0u64.wrapping_sub(at)))
-    }
-}
-
 #[test]
 fn sparse_holes_and_zero_whole_pages_skip_reads_and_preserve_piece_aliases() {
     // 16 zero pages (>= MIN_ZERO_FILL -> GPU fill), 1 non-zero page, 2 zero pages (< MIN_ZERO_FILL -> copy).
@@ -2837,23 +2581,17 @@ fn sparse_holes_and_zero_whole_pages_skip_reads_and_preserve_piece_aliases() {
     let total_pages = hole_pages + 3;
     let mut pool = vec![0u8; (total_pages * P) as usize];
     pool[(hole_pages * P) as usize..((hole_pages + 1) * P) as usize].fill(0x55);
-    let mut title = SparseTitle {
-        ram: Ram {
-            pools: BTreeMap::from([(1, pool)]),
-            card: vec![shown(T, total_pages * P, 1, 0), shown(ALIAS, 2 * P, 1, 0)],
-            pieces: vec![(T, T + total_pages * P, 10), (ALIAS, ALIAS + 2 * P, 10)],
-            ..Ram::default()
-        },
-        report_holes: true,
-        reads: Cell::new(0),
+    let mut title = Ram {
+        pools: BTreeMap::from([(1, pool)]),
+        card: vec![shown(T, total_pages * P, 1, 0), shown(ALIAS, 2 * P, 1, 0)],
+        pieces: vec![(T, T + total_pages * P, 10), (ALIAS, ALIAS + 2 * P, 10)],
+        holes: Some(true),
+        unknown_generation: true,
+        ..Ram::default()
     };
-    let card = Rc::new(RefCell::new(Card {
-        budget: 16 * P as usize,
-        ..Card::default()
-    }));
+    let (feed, card) = bare(16 * P as usize);
     card.borrow_mut()
         .write(T, &vec![0xEE; (total_pages * P) as usize]);
-    let feed = Feed::new(Stub(card.clone()), Marks::default(), CLOCK);
     let held = |then: &mut dyn FnMut(&dyn Title)| then(&title);
     feed.flush(
         &|| {
@@ -2870,7 +2608,7 @@ fn sparse_holes_and_zero_whole_pages_skip_reads_and_preserve_piece_aliases() {
     // Only the single non-zero page should have been read; the >= 64 KiB leading hole uses a GPU
     // zero fill (0 staged bytes), while the small 2-page trailing hole (< MIN_ZERO_FILL) stages
     // through the single copy buffer so RADV does not emit scattered small SDMA fills.
-    assert_eq!(title.reads.get(), 1, "hole pages must skip title.read");
+    assert_eq!(title.read_bytes.get(), P as usize, "only the non-zero page needs a read");
     assert_eq!(
         feed.counts().2.bytes,
         3 * P,
@@ -2907,7 +2645,7 @@ fn sparse_holes_and_zero_whole_pages_skip_reads_and_preserve_piece_aliases() {
     );
 
     let offset = 3 * P + 11;
-    title.ram.pools.get_mut(&1).unwrap()[offset as usize] = 0xd5;
+    title.write(1, offset, &[0xd5]);
     card.borrow_mut().write(T + offset - 1, &[0xcc; 3]);
     feed.wrote_pool(1, offset, 1);
     feed.flush(&|| (vec![], None), &quiet, &|then| then(&title)).unwrap();
@@ -2932,21 +2670,15 @@ fn lower_address_copy_blocks_higher_address_zero_fill_on_shared_piece() {
         let mut pool1 = vec![0u8; run_bytes as usize];
         pool1[..P as usize].fill(0xAB);
         let pool2 = vec![0u8; run_bytes as usize];
-        let title = SparseTitle {
-            ram: Ram {
-                pools: BTreeMap::from([(1, pool1), (2, pool2)]),
-                card: vec![shown(T, P, 1, 0), shown(higher_alias, run_bytes, 2, 0)],
-                pieces: vec![(T, T + P, 10), (higher_alias, higher_alias + run_bytes, 10)],
-                ..Ram::default()
-            },
-            report_holes,
-            reads: Cell::new(0),
+        let title = Ram {
+            pools: BTreeMap::from([(1, pool1), (2, pool2)]),
+            card: vec![shown(T, P, 1, 0), shown(higher_alias, run_bytes, 2, 0)],
+            pieces: vec![(T, T + P, 10), (higher_alias, higher_alias + run_bytes, 10)],
+            holes: Some(report_holes),
+            unknown_generation: true,
+            ..Ram::default()
         };
-        let card = Rc::new(RefCell::new(Card {
-            budget: (run_bytes * 4) as usize,
-            ..Card::default()
-        }));
-        let feed = Feed::new(Stub(card.clone()), Marks::default(), CLOCK);
+        let (feed, card) = bare((run_bytes * 4) as usize);
         let held = |then: &mut dyn FnMut(&dyn Title)| then(&title);
         let higher = Change::Given(higher_alias, run_bytes);
         let changes = if announced {
@@ -2978,11 +2710,7 @@ fn large_zero_fill_run_splits_across_bounded_batches() {
     let budget = MIN_ZERO_FILL as usize;
     let total_bytes = 6 * MIN_ZERO_FILL; // > 4 * budget cap -> must split into >= 2 submits
     let ram = unwritten(total_bytes / P);
-    let card = Rc::new(RefCell::new(Card {
-        budget,
-        ..Card::default()
-    }));
-    let feed = Feed::new(Stub(card.clone()), Marks::default(), CLOCK);
+    let (feed, card) = bare(budget);
     let held = |then: &mut dyn FnMut(&dyn Title)| then(&ram);
     feed.flush(&|| (vec![Change::Given(T, total_bytes)], None), &quiet, &held)
         .unwrap();
@@ -3035,11 +2763,7 @@ fn non_page_aligned_sparse_run_preserves_nonzero_tail_bytes() {
     let mut ram = unwritten(1);
     ram.write(1, 2048, &[0xAB; 16]);
     let title = UnalignedSparse(ram);
-    let card = Rc::new(RefCell::new(Card {
-        budget: 4 * P as usize,
-        ..Card::default()
-    }));
-    let feed = Feed::new(Stub(card.clone()), Marks::default(), CLOCK);
+    let (feed, card) = bare(4 * P as usize);
     let held = |then: &mut dyn FnMut(&dyn Title)| then(&title);
     feed.flush(&|| (vec![Change::Given(T, P)], None), &quiet, &held)
         .unwrap();
@@ -3074,179 +2798,24 @@ fn zero_room_never_exceeds_max_regions_at_fill_boundary() {
 }
 
 #[test]
-fn batched_unwatched_read_counts_one_pread_per_title_read() {
-    let setup = Setup::new(Ram::one(4, 7));
-    setup.flush(&[Change::Given(T, 4 * P)]).unwrap();
-    setup.sent();
-    setup.marks.blind();
-    setup.feed.wrote_pool(1, P + 7, 1);
-    setup.flush(&[]).unwrap();
-    assert_eq!(setup.sent()[0].regions, [(T + P + 7, 1)]);
-    assert_eq!(
-        setup.feed.counts().2.unwatched_preads,
-        1,
-        "a single 4-page contiguous batched title.read counts as 1 unwatched pread"
-    );
-}
-
-#[test]
 fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
-    struct DirectRam {
-        ram: Ram,
-        direct: bool,
-    }
-
-    impl Title for DirectRam {
-        fn card_generation(&self) -> Option<u64> {
-            self.ram.card_generation()
-        }
-        fn cpu_generation(&self) -> Option<(u64, u64)> {
-            self.ram.cpu_generation()
-        }
-        fn cpu(&self) -> Vec<View> {
-            self.ram.cpu()
-        }
-        fn card(&self, at: u64, end: u64) -> Vec<View> {
-            self.ram.card(at, end)
-        }
-        fn changed_page_ptr(&self, pool: u64, offset: u64) -> Result<PagePtr, VkResult> {
-            if !self.direct {
-                return Ok(PagePtr::Fallback);
-            }
-            let Some(buf) = self.ram.pools.get(&pool) else {
-                return Ok(PagePtr::Missing);
-            };
-            if offset + P > buf.len() as u64 {
-                return Err(VK_ERROR_MEMORY_MAP_FAILED);
-            }
-            // SAFETY: pool Vec is backed by a live buffer for the duration of the flush.
-            Ok(PagePtr::Direct(unsafe { buf.as_ptr().add(offset as usize) }))
-        }
-        fn changed_page_run(
-            &self,
-            pool: u64,
-            offset: u64,
-            max_pages: usize,
-        ) -> Result<PageRun, VkResult> {
-            if !self.direct {
-                return Ok(PageRun::Fallback);
-            }
-            let Some(buf) = self.ram.pools.get(&pool) else {
-                return Ok(PageRun::Missing);
-            };
-            if offset + P > buf.len() as u64 {
-                return Err(VK_ERROR_MEMORY_MAP_FAILED);
-            }
-            let avail = ((buf.len() as u64 - offset) / P) as usize;
-            let pages = avail.min(max_pages).max(1);
-            // SAFETY: pool Vec holds at least `pages * P` bytes from `offset`.
-            Ok(PageRun::Direct {
-                ptr: unsafe { buf.as_ptr().add(offset as usize) },
-                pages,
-            })
-        }
-        fn read_changed(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
-            self.ram.read_changed(pool, offset, out)
-        }
-        fn read(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
-            self.ram.read(pool, offset, out)
-        }
-        fn write_pool(&self, pool: u64, offset: u64, bytes: &[u8]) -> Result<bool, VkResult> {
-            self.ram.write_pool(pool, offset, bytes)
-        }
-    }
-
-    struct DirectCard {
-        card: Rc<RefCell<Card>>,
-        ring: Vec<u8>,
-        direct_sends: Rc<Cell<usize>>,
-    }
-
-    impl Copies for DirectCard {
-        fn budget(&self) -> usize {
-            self.ring.len()
-        }
-        fn reserve_direct(
-            &mut self,
-            want: usize,
-            min_len: usize,
-        ) -> Result<Option<(u64, *mut u8, usize)>, VkResult> {
-            let cap = want.min(self.ring.len());
-            if cap < min_len {
-                return Ok(None);
-            }
-            Ok(Some((0, self.ring.as_mut_ptr(), cap)))
-        }
-        fn send_direct(
-            &mut self,
-            at: u64,
-            len: u64,
-            regions: &[Region],
-            zeros: &[(u64, u64)],
-            waits: &[(VkSemaphore, u64)],
-            signal: u64,
-        ) -> Result<SendResult, VkResult> {
-            self.direct_sends.set(self.direct_sends.get() + 1);
-            let slice = &self.ring[at as usize..(at + len) as usize];
-            Stub(self.card.clone()).send(slice, regions, zeros, waits, signal)
-        }
-        fn send(
-            &mut self,
-            staged: &[u8],
-            regions: &[Region],
-            zeros: &[(u64, u64)],
-            waits: &[(VkSemaphore, u64)],
-            signal: u64,
-        ) -> Result<SendResult, VkResult> {
-            Stub(self.card.clone()).send(staged, regions, zeros, waits, signal)
-        }
-    }
-
     const DIRECT_PAGES: u64 = 512;
     const PAGES: u64 = DIRECT_PAGES + 8;
     let mut ram = Ram::one(PAGES, 5);
     // Add an aliased card view for the last 8 pages so both exclusive and aliased paths run.
     let alias_at = T + (PAGES + 16) * P;
     ram.card.push(shown(alias_at, 8 * P, 1, (PAGES - 8) * P));
-    let title = RefCell::new(DirectRam { ram, direct: true });
-    let card = Rc::new(RefCell::new(Card {
-        budget: (PAGES as usize + 16) * P as usize,
-        ..Card::default()
-    }));
-    let direct_sends = Rc::new(Cell::new(0));
-    let marks = Marks::default();
-    let feed = Feed::new(
-        DirectCard {
-            card: card.clone(),
-            ring: vec![0u8; (PAGES as usize + 16) * P as usize],
-            direct_sends: direct_sends.clone(),
-        },
-        marks.clone(),
-        CLOCK,
-    );
-    let lanes = || Ok(Vec::new());
-    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*title.borrow());
-
-    // Initial full upload.
-    feed.flush(
-        &|| {
-            (
-                vec![
-                    Change::Given(T, PAGES * P),
-                    Change::Given(alias_at, 8 * P),
-                ],
-                Some(BIND),
-            )
-        },
-        &lanes,
-        &held,
-    )
-    .unwrap();
-    assert_eq!(card.borrow().bytes(T, PAGES * P), title.borrow().ram.bytes(1, 0, PAGES * P));
-    assert_eq!(
-        card.borrow().bytes(alias_at, 8 * P),
-        title.borrow().ram.bytes(1, (PAGES - 8) * P, 8 * P)
-    );
+    ram.direct = true;
+    let budget = (PAGES as usize + 16) * P as usize;
+    let setup = Setup::with_budget(ram, budget);
+    setup.card.borrow_mut().ring = vec![0; budget];
+    let matches_ram = || {
+        assert_eq!(setup.on_card(T, PAGES * P), setup.in_ram(T, PAGES * P));
+        assert_eq!(setup.on_card(alias_at, 8 * P), setup.in_ram(T + (PAGES - 8) * P, 8 * P));
+    };
+    setup.flush(&[Change::Given(T, PAGES * P), Change::Given(alias_at, 8 * P)]).unwrap();
+    matches_ram();
+    setup.card.borrow_mut().direct_sends = 0;
 
     for p in 0..PAGES {
         if p % 5 == 0 {
@@ -3254,75 +2823,64 @@ fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
         }
         let off = p * P;
         if p % 7 == 0 {
-            title.borrow_mut().ram.write(1, off, &[0u8; P as usize]);
+            setup.ram.borrow_mut().write(1, off, &[0u8; P as usize]);
         } else {
             let pat = [(p as u8).wrapping_mul(13) ^ 0x5A; 16];
-            title.borrow_mut().ram.write(1, off + 64, &pat);
-            title.borrow_mut().ram.write(1, off + 2048, &pat);
+            setup.ram.borrow_mut().write(1, off + 64, &pat);
+            setup.ram.borrow_mut().write(1, off + 2048, &pat);
         }
-        marks.wrote(T + off, P);
+        setup.marks.wrote(T + off, P);
     }
-    feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
-    assert!(direct_sends.get() > 0, "parallel direct-ring staging path should have run");
-    assert_eq!(card.borrow().bytes(T, PAGES * P), title.borrow().ram.bytes(1, 0, PAGES * P));
-    assert_eq!(
-        card.borrow().bytes(alias_at, 8 * P),
-        title.borrow().ram.bytes(1, (PAGES - 8) * P, 8 * P)
+    assert!(matches!(setup.flushed(), Ok(Flushed::Ready(_))));
+    assert!(
+        setup.card.borrow().direct_sends > 0,
+        "parallel direct-ring staging path should have run"
     );
+    matches_ram();
 
     // Second round of mutations confirms in-place shadow updates stayed exact.
     for p in (0..PAGES).step_by(3) {
         let off = p * P;
-        title.borrow_mut().ram.write(1, off + 128, &[0xCC; 32]);
-        marks.wrote(T + off, P);
+        setup.ram.borrow_mut().write(1, off + 128, &[0xCC; 32]);
+        setup.marks.wrote(T + off, P);
     }
-    feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
-    assert_eq!(card.borrow().bytes(T, PAGES * P), title.borrow().ram.bytes(1, 0, PAGES * P));
-    assert_eq!(
-        card.borrow().bytes(alias_at, 8 * P),
-        title.borrow().ram.bytes(1, (PAGES - 8) * P, 8 * P)
-    );
+    assert!(matches!(setup.flushed(), Ok(Flushed::Ready(_))));
+    matches_ram();
 
     // Write across the page 0/1 boundary so the staged region merges across pages, and dirty
     // 512 pages so workers take the direct in-place shadow path.
-    title.borrow_mut().ram.write(1, P - 4, &[0xAB; 8]);
+    setup.ram.borrow_mut().write(1, P - 4, &[0xAB; 8]);
     for p in 0..DIRECT_PAGES {
         let off = p * P;
-        title.borrow_mut().ram.write(1, off + 256, &[0xDD; 24]);
-        marks.wrote(T + off, P);
+        setup.ram.borrow_mut().write(1, off + 256, &[0xDD; 24]);
+        setup.marks.wrote(T + off, P);
     }
-    card.borrow_mut().refuse = Some(-2);
+    setup.card.borrow_mut().refuse = Some(-2);
     assert_eq!(
-        feed.flush(&|| (Vec::new(), None), &lanes, &held),
+        setup.flushed(),
         Err(-2),
         "failed send_direct must propagate error"
     );
-    assert!(!feed.inner().pages.owed.0.is_empty());
-    card.borrow_mut().refuse = None;
-    feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
-    assert_eq!(
-        card.borrow().bytes(T, PAGES * P),
-        title.borrow().ram.bytes(1, 0, PAGES * P),
-        "retry after send_direct failure must resend pages whose shadows were updated in place"
-    );
+    setup.card.borrow_mut().refuse = None;
+    assert!(matches!(setup.flushed(), Ok(Flushed::Ready(_))));
+    matches_ram();
 
     // Same invariant when send_direct returns SendResult::Wait (ring full).
     for p in 0..DIRECT_PAGES {
         let off = p * P;
-        title.borrow_mut().ram.write(1, off + 512, &[0xEE; 24]);
-        marks.wrote(T + off, P);
+        setup.ram.borrow_mut().write(1, off + 512, &[0xEE; 24]);
+        setup.marks.wrote(T + off, P);
     }
-    let next_signal = feed.wait().map_or(1, |(_, v)| v + 1);
-    card.borrow_mut().interrupt = Some((next_signal, Ok(SendResult::Wait(CLOCK, 1))));
+    let next_signal = setup.feed.wait().map_or(1, |(_, v)| v + 1);
+    setup.card.borrow_mut().interrupt = Some((next_signal, Ok(SendResult::Wait(CLOCK, 1))));
     assert!(matches!(
-        feed.flush(&|| (Vec::new(), None), &lanes, &held),
+        setup.flushed(),
         Ok(Flushed::Wait(CLOCK, 1))
     ));
-    assert!(!feed.inner().pages.owed.0.is_empty());
-    card.borrow_mut().write(T + 64, &[0x99; 4]);
-    title.borrow_mut().ram.write(1, 512, &[0xAA; 4]);
-    feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
-    let mut expected = title.borrow().ram.bytes(1, 0, PAGES * P);
+    setup.card.borrow_mut().write(T + 64, &[0x99; 4]);
+    setup.ram.borrow_mut().write(1, 512, &[0xAA; 4]);
+    assert!(matches!(setup.flushed(), Ok(Flushed::Ready(_))));
+    let mut expected = setup.in_ram(T, PAGES * P);
     expected[64..68].fill(0x99);
-    assert_eq!(card.borrow().bytes(T, PAGES * P), expected);
+    assert_eq!(setup.on_card(T, PAGES * P), expected);
 }

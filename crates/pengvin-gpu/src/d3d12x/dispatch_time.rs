@@ -89,10 +89,6 @@ pub fn select(game: &Path, indices: &[u32]) -> Result<(), String> {
         }))
         .map_err(|_| "compute selection already set".to_string())
 }
-pub(super) fn studying() -> bool {
-    STUDY.get().is_some()
-}
-
 pub fn start() {
     DRAW_ACTIVE.store(DRAW.get().is_some(), Ordering::Relaxed);
     if STUDY.get().is_some() {
@@ -259,7 +255,7 @@ impl<T: Copy> Queries<T> {
                 return true;
             }
             let ns =
-                (b.saturating_sub(a) as f64 * f64::from(vk.ctx.timestamp_period_ns)).round() as u64;
+                (b.saturating_sub(a) as f64 * f64::from(vk.ctx.properties.limits.timestamp_period)).round() as u64;
             if ns > 0 {
                 record(*item, ns);
             }

@@ -413,62 +413,6 @@ impl VkCopies {
         }
     }
 
-    fn submit(
-        &self,
-        cmd: VkCommandBuffer,
-        waits: &[(VkSemaphore, u64)],
-        signal: u64,
-    ) -> Result<(), VkResult> {
-        let point = |semaphore, value| VkSemaphoreSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            pNext: std::ptr::null(),
-            semaphore,
-            value,
-            stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            deviceIndex: 0,
-        };
-        let mut stack_waits = [point(VK_NULL_HANDLE, 0); 8];
-        let mut heap_waits = Vec::new();
-        let waits_slice: &[VkSemaphoreSubmitInfo] = if waits.len() <= stack_waits.len() {
-            for (dst, &(semaphore, value)) in stack_waits.iter_mut().zip(waits) {
-                *dst = point(semaphore, value);
-            }
-            &stack_waits[..waits.len()]
-        } else {
-            heap_waits.extend(waits.iter().map(|&(semaphore, value)| point(semaphore, value)));
-            &heap_waits
-        };
-        let signal = point(self.clock, signal);
-        let cmd = VkCommandBufferSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            pNext: std::ptr::null(),
-            commandBuffer: cmd,
-            deviceMask: 0,
-        };
-        let submit = VkSubmitInfo2 {
-            sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            pNext: std::ptr::null(),
-            flags: 0,
-            waitSemaphoreInfoCount: waits_slice.len() as u32,
-            pWaitSemaphoreInfos: waits_slice.as_ptr(),
-            commandBufferInfoCount: 1,
-            pCommandBufferInfos: &cmd,
-            signalSemaphoreInfoCount: 1,
-            pSignalSemaphoreInfos: &signal,
-        };
-        let queue = self.queue.lock();
-        let sent = unsafe { (self.queue_submit2)(*queue, 1, &submit, VK_NULL_HANDLE) };
-        if sent == VK_SUCCESS {
-            crate::vk::probe::submitted_batches(*queue, self.queue.family(), self.queue.index(), std::slice::from_ref(&submit));
-        }
-        drop(queue);
-        if sent == VK_SUCCESS {
-            Ok(())
-        } else {
-            Err(sent)
-        }
-    }
-
     /// # Safety
     ///
     /// The device still exists, has finished every copy, and is sent no more.
@@ -533,7 +477,7 @@ impl Copies for VkCopies {
         let cmd = self.command()?;
         let sent = self
             .record(cmd, at, regions, zeros)
-            .and_then(|()| self.submit(cmd, waits, signal));
+            .and_then(|()| self.queue.submit_copy(self.queue_submit2, cmd, waits, (self.clock, signal)));
         match sent {
             Ok(()) => {
                 if len != 0 {
@@ -576,23 +520,7 @@ impl Copies for VkCopies {
             }
             at
         };
-        let cmd = self.command()?;
-        let sent = self
-            .record(cmd, at, regions, zeros)
-            .and_then(|()| self.submit(cmd, waits, signal));
-        match sent {
-            Ok(()) => {
-                if len != 0 {
-                    self.ring.taken(signal, at, len);
-                }
-                self.running.push_back((signal, cmd));
-                Ok(SendResult::Ok)
-            }
-            Err(result) => {
-                self.spare.push(cmd);
-                Err(result)
-            }
-        }
+        self.send_direct(at, len, regions, zeros, waits, signal)
     }
 }
 

@@ -52,17 +52,21 @@ impl Save {
         Ok(())
     }
 
+    fn installed() -> Result<Self> {
+        Self::read(&storage::root().join("benchmark-save"))
+    }
+
     pub fn stage(blobs: &Path) -> Result<()> {
         if Self::read(&blobs.join(ID)).is_ok() {
             return Ok(());
         }
-        Self::read(&storage::root().join("benchmark-save"))
+        Self::installed()
             .context("The benchmark save is missing or damaged.")?
             .store(blobs)
     }
 
     pub fn local() -> Option<Self> {
-        Self::cached().or_else(|| Self::read(&storage::root().join("benchmark-save")).ok())
+        Self::cached().or_else(|| Self::installed().ok())
     }
 
     pub fn cached() -> Option<Self> {

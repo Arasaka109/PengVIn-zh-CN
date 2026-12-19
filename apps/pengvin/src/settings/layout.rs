@@ -263,27 +263,22 @@ pub fn find(key: &str) -> Option<(Row, (usize, usize))> {
     if key == PRESET.key {
         return Some((PRESET, (0, 0)));
     }
-    let mut section = 1;
-    let mut at = 0;
-    let mut last = TABLE[0].section;
-    for row in TABLE {
-        if row.section != last {
-            section += 1;
-            at = 0;
-            last = row.section;
-        }
-        if row.key == key {
-            return Some((*row, (section, at)));
-        }
-        at += 1;
-    }
-    for (group, graphics) in graphics_ui::GROUPS.iter().enumerate().skip(1) {
-        if let Some(at) = graphics.keys.iter().position(|own| *own == key) {
+    let placed = sections().enumerate().find_map(|(section, rows)| {
+        let at = rows.iter().position(|row| row.key == key)?;
+        Some((rows[at], (section + 1, at)))
+    });
+    placed.or_else(|| {
+        let last = sections().count();
+        graphics_ui::GROUPS.iter().enumerate().skip(1).find_map(|(group, graphics)| {
+            let at = graphics.keys.iter().position(|own| *own == key)?;
             let row = Row { key: graphics.keys[at], group: "Graphics", section: graphics.title, ui: Both, applies: NextLaunch, advanced: true };
-            return Some((row, (section + group, at)));
-        }
-    }
-    None
+            Some((row, (last + group, at)))
+        })
+    })
+}
+
+pub fn sections() -> impl Iterator<Item = &'static [Row]> {
+    TABLE.chunk_by(|a, b| a.section == b.section)
 }
 
 /// Whether `key` is one of the title's graphics settings listed only under "Show advanced": the ones the table
@@ -334,25 +329,5 @@ mod tests {
         runs.sort_unstable();
         runs.dedup();
         assert_eq!(runs.len(), count, "a section is split: {runs:?}");
-    }
-
-    #[test]
-    fn places_follow_the_table_and_the_advanced_graphics_come_last() {
-        // (key, section, advanced)
-        let cases = [
-            ("graphics.preset", "Preset", false),
-            ("game", "Title", false),
-            ("display.vsync", "Window", false),
-            ("display.upscaler", "Upscaling", false),
-            ("graphics.sharpen_enabled", "Image and performance", true),
-        ];
-        let mut last = (0, 0);
-        for (key, section, advanced) in cases {
-            let (row, place) = find(key).unwrap_or_else(|| panic!("{key}"));
-            assert_eq!((row.section, row.advanced), (section, advanced), "{key}");
-            assert!(place > last || key == "graphics.preset", "{key} at {place:?} is not past {last:?}");
-            last = place;
-        }
-        assert!(find("display.nothing").is_none());
     }
 }

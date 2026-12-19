@@ -1,62 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
-use std::process::{Command, Stdio};
-use pengvin_probe::Mutex;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
+use pengvin_probe::Mutex;
 use pengvin_shader::spirv::rect_gs::{PixelReads, RectGsError, pixel_reads, rect_list_gs};
 
-const OP_ENTRY_POINT: u32 = 15;
-const OP_FUNCTION: u32 = 54;
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "support/spirv.rs"]
+mod spv;
+
 const MODEL_VERTEX: u32 = 0;
 const MODEL_FRAGMENT: u32 = 4;
 const MODEL_COMPUTE: u32 = 5;
-
-fn exec_model(words: &[u32]) -> Option<u32> {
-    let mut at = 5;
-    while at < words.len() {
-        let (op, count) = (words[at] & 0xffff, (words[at] >> 16) as usize);
-        if count == 0 || at + count > words.len() || op == OP_FUNCTION {
-            return None;
-        }
-        if op == OP_ENTRY_POINT && count >= 2 {
-            return Some(words[at + 1]);
-        }
-        at += count;
-    }
-    None
-}
-
-fn invalid(bytes: &[u8]) -> Option<String> {
-    let mut child = match Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(e) => return Some(format!("spirv-val failed: {e}")),
-    };
-    // A module spirv-val rejects early closes its input before all of it is written.
-    let _ = child.stdin.take().expect("piped").write_all(bytes);
-    match child.wait_with_output() {
-        Ok(out) if out.status.success() => None,
-        Ok(out) => Some(
-            String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .next()
-                .unwrap_or("spirv-val failed")
-                .to_owned(),
-        ),
-        Err(e) => Some(format!("spirv-val failed: {e}")),
-    }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 fn class(e: &RectGsError) -> String {
     match e {
@@ -136,7 +92,7 @@ impl Walk {
             let kind = if words.is_empty() {
                 Kind::Untranslated
             } else {
-                match exec_model(&words) {
+                match spv::entry_model(&words) {
                     Some(MODEL_VERTEX) => Kind::Vertex,
                     Some(MODEL_FRAGMENT) => Kind::Pixel,
                     Some(MODEL_COMPUTE) => Kind::Compute,
@@ -203,8 +159,8 @@ impl Walk {
         self.counts.pairs += 1;
         let label = format!(
             "{}/{}",
-            hex(&vertex_key),
-            pixel.map_or_else(|| "-".to_owned(), |key| hex(&key))
+            cli::hex(&vertex_key),
+            pixel.map_or_else(|| "-".to_owned(), |key| cli::hex(&key))
         );
         let reads = match pixel {
             None => Ok(PixelReads::default()),
@@ -255,12 +211,7 @@ fn main() {
     while let Some(arg) = args.next() {
         if arg == "--target" {
             let Some(name) = args.next() else { usage() };
-            let Some(target) = name
-                .to_str()
-                .and_then(pengvin_gpu::d3d12x::precompile::named_target)
-            else {
-                usage()
-            };
+            let Some(target) = cli::named_target(&name) else { usage() };
             named = Some(target);
         } else if arg == "--list" {
             let Some(file) = args.next() else { usage() };
@@ -272,15 +223,7 @@ fn main() {
         }
     }
     let Some(game) = game else { usage() };
-    if let Err(e) = Command::new("spirv-val")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        eprintln!("spirv-val (SPIRV-Tools) not found: {e}");
-        std::process::exit(2);
-    }
+    cli::or_exit(spv::validator(), 2);
     if let Some(named) = named {
         pengvin_gpu::d3d12x::precompile::translate_for(named);
     }
@@ -291,23 +234,11 @@ fn main() {
 
     let passed = Mutex::new(0usize);
     let failed: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    let (send, receive) = sync_channel::<(String, Vec<u32>)>(64);
-    let receive = Mutex::new(receive);
-    let walked = std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
-            scope.spawn(|| {
-                loop {
-                    let Ok((label, words)) = receive.lock().unwrap().recv() else {
-                        return;
-                    };
-                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    match invalid(&bytes) {
-                        None => *passed.lock().unwrap() += 1,
-                        Some(reason) => failed.lock().unwrap().push((label, reason)),
-                    }
-                }
-            });
-        }
+    let check = |(label, words): (String, Vec<u32>)| match spv::validate(&spv::bytes(&words)) {
+        Ok(()) => *passed.lock().unwrap() += 1,
+        Err(reason) => failed.lock().unwrap().push((label, reason)),
+    };
+    let walked = spv::validating(check, |send| {
         let mut walk = Walk::new(send);
         let jobs = pengvin_gpu::d3d12x::precompile::translation_requests(
             game.as_ref(),
@@ -318,13 +249,7 @@ fn main() {
         let (counts, lines) = walk.finish();
         jobs.map(|_| (counts, lines))
     });
-    let (counts, mut lines) = match walked {
-        Ok(walked) => walked,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
-    };
+    let (counts, mut lines) = cli::or_exit(walked, 2);
     let passed = passed.into_inner().unwrap();
     let mut failed = failed.into_inner().unwrap();
     failed.sort();

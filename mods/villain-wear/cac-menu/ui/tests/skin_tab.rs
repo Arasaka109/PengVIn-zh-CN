@@ -1,20 +1,15 @@
 //! The Skin tab: its place on the rail (right after Body, only while skin tone is on), Tab / LB / RB highlight then
-//! Accept opens it, and its swatches and Reset by pad. One test (the shared skin state is process-global). Skipped when
-//! the system fonts are missing.
+//! Accept opens it, and its swatches and Reset by pad. One test (the shared skin state is process-global).
+
+mod common;
+use common::*;
 
 use std::sync::Arc;
-
 use cac_body_pure::skin as sk;
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input, Key, Tab, TABS};
+use cac_ui::app::{Hit, Input, Key, Tab, TABS};
 use cac_ui::canvas::Canvas;
 use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
-
-fn step(app: &mut App, cv: &mut Canvas, keys: &[Key]) {
-    let i = Input { keys: keys.to_vec(), pad: true, dt_ms: 16, ..Input::default() };
-    app.frame(&i, cv);
-}
 
 #[test]
 fn skin_is_its_own_tab_after_body() {
@@ -22,9 +17,8 @@ fn skin_is_its_own_tab_after_body() {
     assert_eq!(TABS[body + 1].0, Tab::Skin, "Skin sits right after Body on the rail");
     assert_eq!(TABS[body + 1].1, "Skin");
 
-    let Ok(tx) = Text::load_system() else { return };
     let catalog = Arc::new(Catalog::from_tsv("1\tU\tHats & Caps\tAlpha Hat\n").unwrap());
-    let mut app = App::new(Box::new(MockBackend::new(catalog, &[], Gender::Female)), tx, Gender::Female);
+    let mut app = start_app_with(MockBackend::new(catalog, &[], Gender::Female), Gender::Female);
     let mut cv = Canvas::new(1920, 1080);
     sk::lock().enabled = false;
     for _ in 0..4 {
@@ -42,7 +36,7 @@ fn skin_is_its_own_tab_after_body() {
         step(&mut app, &mut cv, &[]);
     }
     assert!(app.tab_shown(Tab::Skin));
-    let click = Input { mouse: Some(app.tab_pos(Tab::Body)), click: true, dt_ms: 16, ..Input::default() };
+    let click = Input { mouse: Some(app.pos(Hit::Tab(Tab::Body)).unwrap()), click: true, dt_ms: 16, ..Input::default() };
     app.frame(&click, &mut cv);
     step(&mut app, &mut cv, &[]);
     assert_eq!(app.tab, Tab::Body);

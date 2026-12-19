@@ -80,12 +80,17 @@ impl Session {
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
-fn list(value: &Value) -> impl Iterator<Item = &Value> {
-    value.as_array().into_iter().flatten()
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[][..], Vec::as_slice)
 }
-fn date(value: &Value, time_only: bool) -> String {
-    value
-        .as_u64()
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    items(value).iter()
+}
+fn collects(settings: &Value, key: &str) -> bool {
+    list(&settings["collect"]).any(|c| c == key)
+}
+fn date(seconds: Option<u64>, time_only: bool) -> String {
+    seconds
         .and_then(|n| chrono_lite(UNIX_EPOCH + Duration::from_secs(n), time_only))
         .unwrap_or_default()
 }
@@ -115,6 +120,18 @@ fn dimensions(value: &Value) -> Option<String> {
 }
 fn label(v: &Value) -> String {
     text(v).replace('_', " ")
+}
+fn title_case(mut words: String) -> String {
+    if let Some(first) = words.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    words
+}
+fn readable(name: &str) -> String {
+    if name == "citysweep" {
+        return "City sweep".into();
+    }
+    title_case(name.replace(['-', '_'], " "))
 }
 pub(super) fn fact(label: &str, value: impl AsRef<str>) -> RunFact {
     RunFact {
@@ -150,7 +167,7 @@ fn category(v: &Value) -> &'static str {
     };
     match settings["scenario"].as_str() {
         Some("device") => "Device initialization",
-        Some("shader_replay") if list(&settings["collect"]).any(|c| c == "gpu") => {
+        Some("shader_replay") if collects(settings, "gpu") => {
             "Compute dispatch"
         }
         Some("shader_replay") => "Compute compilation",
@@ -162,12 +179,7 @@ fn category(v: &Value) -> &'static str {
     }
 }
 fn name(v: &impl clap::ValueEnum) -> String {
-    let mut name = v.to_possible_value().unwrap().get_name().replace('-', " ");
-    if name == "citysweep" {
-        return "City sweep".into();
-    }
-    name[..1].make_ascii_uppercase();
-    name
+    readable(v.to_possible_value().unwrap().get_name())
 }
 fn collectors(settings: &Value) -> String {
     list(&settings["collect"])
@@ -183,22 +195,21 @@ fn collectors(settings: &Value) -> String {
         .join("\n")
 }
 fn purpose(settings: &Value, variants: usize, passes: usize) -> &'static str {
-    let collects = |key: &str| list(&settings["collect"]).any(|c| c == key);
     match text(&settings["scenario"]) {
         "device" => "Vulkan startup time",
         "compilation" if settings["cache"] == "incremental" => "Shader cache update time",
         "compilation" => "Shader preparation time",
-        "shader_replay" if collects("gpu") => "Compute shader GPU time",
+        "shader_replay" if collects(settings, "gpu") => "Compute shader GPU time",
         "shader_replay" => "Compute pipeline compilation time",
         "startup" => "Time to first launch",
         "visual" => "Scene image comparison",
         "stability" => "Route completion and crashes",
         _ if list(&settings["metrics"]).any(|m| m["name"] == "fg.low") => "Frame generation with and without a frame cap",
         _ if list(&settings["metrics"]).any(|m| m["name"] == "gpu.draw_ms") => "GPU time per draw",
-        _ if collects("frames") && variants > 1 => "Frame rates across setups",
-        _ if collects("frames") && passes > 1 => "Frame rate variation between passes",
-        _ if collects("frames") => "Frame times and frame rates",
-        _ if collects("memory") => "Peak RAM and VRAM usage",
+        _ if collects(settings, "frames") && variants > 1 => "Frame rates across setups",
+        _ if collects(settings, "frames") && passes > 1 => "Frame rate variation between passes",
+        _ if collects(settings, "frames") => "Frame times and frame rates",
+        _ if collects(settings, "memory") => "Peak RAM and VRAM usage",
         _ => "Route performance",
     }
 }
@@ -347,8 +358,10 @@ fn offer(
     let bytes = row.offer.bytes;
     let settings = &experiment.settings;
     let mut facts = Vec::new();
-    let configs: Vec<_> = (0..variants)
-        .map(|i| serde_json::to_value(experiment.config(i)).unwrap_or_default())
+    let configs: Vec<_> = experiment
+        .configs()
+        .iter()
+        .map(|config| serde_json::to_value(config).unwrap_or_default())
         .collect();
     let builds = experiment
         .plan
@@ -370,7 +383,7 @@ fn offer(
     if settings.launches_title()
         && let Some(display) = display
     {
-        use pengvin_loader::frame_rate::{Interval, title_rate};
+        use pengvin_game::frame_rate::{Interval, title_rate};
         let limit = match display.frame_interval {
             Interval::Title => "Title default".into(),
             Interval::Ms(0.) => "Uncapped".into(),
@@ -540,11 +553,7 @@ fn disk_size(bytes: u64) -> String {
     }
 }
 fn capitalized(v: &Value) -> String {
-    let mut word = label(v);
-    if let Some(first) = word.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    word
+    title_case(label(v))
 }
 
 fn control_label(key: &str) -> String {
@@ -727,7 +736,8 @@ fn pass_label(names: &[String], pass: &Value, index: usize, count: usize) -> Str
     }
 }
 fn timestamp(row: &Value) -> String {
-    format!("{}  {}", date(&row["at"], false), date(&row["at"], true))
+    let at = row["at"].as_u64();
+    format!("{}  {}", date(at, false), date(at, true))
 }
 fn measured(row: &Value) -> String {
     let ms = row["measured_ms"].as_u64().unwrap_or_else(|| {
@@ -806,11 +816,7 @@ fn extra_label(key: &str) -> String {
             .replace("cpu.thread.", "CPU ")
             .replace(['.', '_'], " "),
     };
-    let mut label = words;
-    if let Some(first) = label.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    label
+    title_case(words)
 }
 fn reading_value(value: f64, unit: &str) -> String {
     match unit {
@@ -1008,10 +1014,15 @@ fn result(row: &Value) -> RunResult {
     let hardware = &row["hardware"];
     let gpu = text(&hardware["gpu"]);
     let variants = list(metrics).count();
-    let configs = row["configs"].as_array().map_or(&[][..], Vec::as_slice);
-    let builds = row["builds"].as_array().map_or(&[][..], Vec::as_slice);
+    let configs = items(&row["configs"]);
+    let builds = items(&row["builds"]);
     let names = setups(configs, builds, passes_title(row), &row["names"]).names;
     let prefix = |v: &Value| setup(&names, number(v, "variant") as usize);
+    let setup_name = |v: &Value| {
+        names
+            .get(number(v, "variant") as usize)
+            .map_or("", String::as_str)
+    };
     let shader_study = row["settings"]["scenario"] == "compilation";
     let incremental = row["settings"]["cache"] == "incremental";
     let mut conditions = Vec::new();
@@ -1281,7 +1292,7 @@ fn result(row: &Value) -> RunResult {
         }
         if number(pass, "samples") > 0 && passes == 1 {
             conditions.push(fact("Frame times", pass["samples"].to_string()));
-        } else if pass["samples"] == 0 && list(&row["settings"]["collect"]).any(|c| c == "frames") {
+        } else if pass["samples"] == 0 && collects(&row["settings"], "frames") {
             facts.push(fact(&format!("{id}Frames"), "No samples"));
         }
     }
@@ -1501,9 +1512,7 @@ fn result(row: &Value) -> RunResult {
                 } else {
                     String::new()
                 }),
-                variant: s(names
-                    .get(number(m, "variant") as usize)
-                    .map_or("", String::as_str)),
+                variant: s(setup_name(m)),
                 reading: s(v.map_or_else(|| "–".into(), |v| reading_value(v, text(&spec["unit"])))),
                 level: if bars {
                     v.map_or(-1., |v| (v / max) as f32)
@@ -1531,9 +1540,7 @@ fn result(row: &Value) -> RunResult {
             }
             rows.push(ExperimentMetric {
                 label: s(if i == 0 { title } else { "" }),
-                variant: s(names
-                    .get(number(m, "variant") as usize)
-                    .map_or("", String::as_str)),
+                variant: s(setup_name(m)),
                 reading: s(cell),
                 level: v / scale.max(0.001),
             });
@@ -1560,6 +1567,12 @@ fn step(stage: Stage, short: bool) -> i32 {
         Stage::Uploading if short => 2,
         Stage::Uploading => 3,
         _ => 0,
+    }
+}
+fn versions(stage: Stage, mode: Mode, device: bool) -> bool {
+    match stage {
+        Stage::PreparingShaders => mode == Mode::Performance && !device,
+        _ => step(stage, false) == 0,
     }
 }
 fn status(stage: Stage, device: bool) -> &'static str {
@@ -1770,10 +1783,10 @@ impl App {
         }
         let pass = progress.pass;
         let total = progress.total;
-        let warm = progress.mode == Mode::Performance && !device;
+        let per_version = versions(progress.stage, progress.mode, device);
         session.held = false;
-        session.can_pause = warm && step == 1;
-        let unit = if step == 0 || (step == 1 && warm) {
+        session.can_pause = per_version && step == 1;
+        let unit = if per_version {
             "Version"
         } else {
             "Pass"
@@ -1860,10 +1873,7 @@ impl App {
             } => self.experiment_progress(id, &title, device, progress, tasks),
             Event::Automatic(limit) => ui.set_session(RunStatus {
                 automatic: limit.is_some(),
-                until: s(limit
-                    .and_then(TimeLimit::deadline)
-                    .and_then(|n| chrono_lite(UNIX_EPOCH + Duration::from_secs(n), true))
-                    .unwrap_or_default()),
+                until: s(date(limit.and_then(TimeLimit::deadline), true)),
                 ..ui.get_session()
             }),
             Event::Held => {
@@ -2109,7 +2119,7 @@ impl App {
                 dirty.insert(id);
             }
         }
-        for row in data["results"].as_array().into_iter().flatten().rev() {
+        for row in items(&data["results"]).iter().rev() {
             let id = number(row, "id");
             let mut run = admin_run(row);
             if let Some(info) = cache.queue.get(&id) {
@@ -2273,7 +2283,7 @@ fn relevant(key: &str, settings: &Value) -> bool {
             key,
             "preparation" | "preparation_mad" | "compiled" | "cached" | "failed" | "shader_ram"
         ),
-        "shader_replay" if !list(&settings["collect"]).any(|v| v == "gpu") => {
+        "shader_replay" if !collects(settings, "gpu") => {
             matches!(key, "preparation" | "preparation_mad" | "shader_ram")
         }
         _ => !matches!(key, "device_ms"),
@@ -2320,6 +2330,9 @@ fn selected(run: &AdminRun, k: usize, variant: usize) -> f32 {
         return MISSING;
     }
     run.values.row_data(k + stride * variant).unwrap_or(MISSING)
+}
+fn present(run: &AdminRun, k: usize, variants: usize) -> bool {
+    (0..variants).any(|i| selected(run, k, i) != MISSING)
 }
 fn middle(values: impl Iterator<Item = f32>) -> f32 {
     let mut v = values.filter(|x| *x != MISSING).collect::<Vec<_>>();
@@ -2391,7 +2404,7 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
     }
     for row in &mut rows {
         let base = selected(row, k, reference);
-        if count > 1 && (0..count).any(|i| selected(row, k, i) != MISSING) {
+        if count > 1 && present(row, k, count) {
             row.measurements = model(
                 (0..count)
                     .map(|i| {
@@ -2429,7 +2442,7 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
     }
     let sample = rows
         .iter()
-        .filter(|r| r.counted && (0..count).any(|i| selected(r, k, i) != MISSING))
+        .filter(|r| r.counted && present(r, k, count))
         .collect::<Vec<_>>();
     entry.samples = sample.len() as i32;
     entry.medians = model(
@@ -2660,7 +2673,7 @@ fn admin_experiment(
     let scenario = text(&settings["scenario"]);
     let device = scenario == "device";
     let compilation = matches!(scenario, "compilation" | "shader_replay")
-        && !list(&settings["collect"]).any(|v| v == "gpu");
+        && !collects(settings, "gpu");
     let mut indices = Vec::new();
     for (k, &(key, _, _)) in METRICS.iter().enumerate() {
         if !relevant(key, settings) {
@@ -2680,9 +2693,7 @@ fn admin_experiment(
     }
     let extra: Vec<_> = list(&settings["metrics"]).collect();
     let mut recorded = (METRICS.len()..METRICS.len() + extra.len())
-        .filter(|&k| runs.iter().any(|run| {
-            (0..measured.len()).any(|i| selected(run, k, i) != MISSING)
-        }))
+        .filter(|&k| runs.iter().any(|run| present(run, k, measured.len())))
         .collect::<Vec<_>>();
     recorded.sort_by_key(|&k| match text(&extra[k - METRICS.len()]["name"]) {
         "fg.low" | "gpu.draw_ms" => 0,
@@ -2691,8 +2702,8 @@ fn admin_experiment(
         _ => 3,
     });
     indices.splice(0..0, recorded.into_iter().map(|k| k as i32));
-    let configs = row["configs"].as_array().map_or(&[][..], Vec::as_slice);
-    let builds = row["builds"].as_array().map_or(&[][..], Vec::as_slice);
+    let configs = items(&row["configs"]);
+    let builds = items(&row["builds"]);
     let Setups {
         names,
         facts: config,
@@ -2726,12 +2737,7 @@ fn admin_experiment(
         facts.insert(0, sequence);
     }
     if !device && !compilation {
-        let route = match scenario {
-            "rush_hour" => "Rush hour".into(),
-            "citysweep" => "City sweep".into(),
-            _ => capitalized(&settings["scenario"]),
-        };
-        facts.insert(0, fact("Route", route));
+        facts.insert(0, fact("Route", readable(scenario)));
     }
     let key = row["id"].to_string();
     let title = text(&row["title"]);
@@ -2805,6 +2811,8 @@ fn admin_machine(row: &Value, cache: &Studio) -> StudioMachine {
     let online = row["online"] == true;
     let device = current.is_some_and(|c| c["settings"]["scenario"] == "device");
     let phase = serde_json::from_value::<Stage>(p["stage"].clone()).unwrap_or(Stage::Reserving);
+    let mode = serde_json::from_value::<Mode>(p["mode"].clone()).unwrap_or_default();
+    let compile = mode == Mode::Compilation;
     let stage = if running {
         status(phase, device)
     } else if id.is_some() {
@@ -2815,8 +2823,7 @@ fn admin_machine(row: &Value, cache: &Studio) -> StudioMachine {
         "Offline"
     };
     let pass = number(p, "pass");
-    let version = matches!(text(&p["stage"]), "downloading" | "building")
-        || (p["stage"] == "preparing_shaders" && p["mode"] == "performance");
+    let version = running && versions(phase, mode, device);
     let index = (pass - 1).max(0) as usize;
     let resolution = current.and_then(|c| {
         let i = if version {
@@ -2890,8 +2897,8 @@ fn admin_machine(row: &Value, cache: &Studio) -> StudioMachine {
             .or_else(|| p["observed"].as_i64())
             .unwrap_or(-1) as i32,
         observed: p["observed"].is_number(),
-        step: step(phase, p["mode"] == "compilation" || device),
-        phases: phases(p["mode"] == "compilation", device, p["mode"] == "first_use"),
+        step: step(phase, compile || device),
+        phases: phases(compile, device, mode == Mode::FirstUse),
         seen: number(row, "seen") as i32,
         advanced: p["shaders"]["advanced"].as_i64().unwrap_or(-1) as i32,
         shader_stats: match &p["shaders"]["counts"] {

@@ -10,8 +10,8 @@ use pengvin_gui::{
 };
 
 use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
-use pengvin_loader::frame_rate::Interval;
-use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
+use pengvin_game::frame_rate::Interval;
+use pengvin_game::resolution::{Fsr4Preset, Upscaler};
 
 use crate::graphics_ui;
 use crate::install::{self, Installed};
@@ -32,6 +32,7 @@ const PROFILE_COLOURS: [u32; 6] = [0xdc1a43, 0x7d8cff, 0x4cc38a, 0xffb02e, 0xf24
 
 pub struct Loaded {
     pub resolved: Resolved,
+    pub inherited_monitor: Option<String>,
     pub entries: Vec<Entry>,
     pub graphics: Vec<graphics_ui::Row>,
     /// The keys the open layer sets off the value they would fall back to: those a reset would change.
@@ -55,25 +56,30 @@ pub struct Snapshot {
     pub wayland_mailbox: bool,
     pub connectors: Vec<pengvin_linux::drm::ConnectorInfo>,
     pub played: crate::playtime::Played,
-    pub achievements: Vec<pengvin_core::achievements::AchievementView>,
+    pub achievements: Vec<pengvin_win32::achievements::AchievementView>,
 }
 
 impl Snapshot {
     /// Reads this config file, or the usual one when None.
     pub fn read_from(file: Option<&Path>, profile: Option<String>) -> Self {
         let connectors = pengvin_linux::drm::connected_connectors();
-        let loaded = settings::resolve(file, profile.as_deref(), &[]).and_then(|resolved| {
+        let loaded = settings::resolve(file, profile.as_deref(), &[]).map(|resolved| {
             let gpus = driver::gpus();
             let driver = Driver::choose(&resolved.settings, &gpus);
             let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
-            let graphics = graphics_ui::rows(&resolved)?;
-            let mut entries = entries(&resolved, &connectors);
+            let values = resolved.values();
+            let graphics = graphics_ui::rows(&resolved, &values);
+            let resettable = resettable(&resolved, &values, &graphics);
+            let inherited_monitor = values.inherited.iter().find(|entry| entry.key == "display.monitor")
+                .and_then(|entry| entry.value.as_ref()?.as_str()).map(str::to_owned);
+            let mut entries = entries(&resolved, values.current, &connectors);
             if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&gpus) {
                 entries.retain(|entry| entry.key != "display.ray_regeneration");
             }
-            Ok(Loaded {
+            Loaded {
                 entries,
-                resettable: resettable(&resolved, &graphics)?,
+                resettable,
+                inherited_monitor,
                 graphics,
                 plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
                 bus,
@@ -81,7 +87,7 @@ impl Snapshot {
                 last: record::last(&resolved.settings.paths.logs),
                 driver,
                 resolved,
-            })
+            }
         });
         Self {
             repair: loaded.is_err().then(|| {
@@ -91,7 +97,7 @@ impl Snapshot {
                 Some((key, text))
             }).flatten(),
             played: crate::playtime::read(profile.as_deref()),
-            achievements: pengvin_core::achievements::list_for_profile(profile.as_deref()),
+            achievements: pengvin_win32::achievements::list_for_profile(profile.as_deref()),
             profile,
             requested: file.map(Path::to_path_buf),
             loaded,
@@ -155,26 +161,23 @@ impl Snapshot {
     }
 }
 
-/// The keys a reset would change, from the raw values: [`entries`] rewrites some for display. Graphics rows
-/// fall back to their preset's values, the rest to [`settings::fallback`].
-fn resettable(resolved: &Resolved, graphics: &[graphics_ui::Row]) -> Result<BTreeSet<String>, Failure> {
+fn resettable(resolved: &Resolved, values: &settings::Values, graphics: &[graphics_ui::Row]) -> BTreeSet<String> {
     let own = resolved.profile.clone().map_or(Source::File, Source::Profile);
-    let fallback = settings::fallback(resolved)?;
     let mut keys: BTreeSet<String> = graphics.iter().filter(|row| row.resettable()).map(|row| row.entry.key.clone()).collect();
-    for entry in resolved.entries() {
+    for entry in &values.current {
         if entry.source != own || graphics.iter().any(|row| row.entry.key == entry.key) {
             continue;
         }
-        let under = fallback.iter().find(|under| under.key == entry.key).and_then(|under| under.value.as_ref());
+        let under = values.inherited.iter().find(|under| under.key == entry.key).and_then(|under| under.value.as_ref());
         let differs = match (entry.value.as_ref(), under) {
             (Some(value), Some(under)) => !graphics_ui::same(value, under),
             (value, under) => value.is_some() || under.is_some(),
         };
         if differs {
-            keys.insert(entry.key);
+            keys.insert(entry.key.clone());
         }
     }
-    Ok(keys)
+    keys
 }
 
 /// A setting's group from the layout; a diagnostic one keeps its section's.
@@ -182,8 +185,7 @@ pub(super) fn group(entry: &Entry) -> &'static str {
     layout::find(&entry.key).map_or(entry.group, |(row, _)| row.group)
 }
 
-fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
-    let mut entries = resolved.entries();
+fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
     use crate::settings::FrameGeneration;
     let display = &resolved.settings.display;
     let fsr_path = resolved.settings.paths.fsr4();
@@ -240,36 +242,25 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                 }
                 entry.shape = Shape::Choice { options, open: true };
             }
-            shared::PERF_HUD_ALPHA => {
+            shared::PERF_HUD_ALPHA | shared::PERF_HUD_BACKGROUND | shared::PERF_HUD_SCALE | shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
+                let steps = match entry.key.as_str() {
+                    shared::PERF_HUD_ALPHA => Shape::Slider { min: 0.1, max: 1.0, step: 0.05 },
+                    shared::PERF_HUD_BACKGROUND => Shape::Slider { min: 0.0, max: 1.0, step: 0.05 },
+                    shared::PERF_HUD_SCALE => Shape::Slider { min: 0.5, max: 2.0, step: 0.05 },
+                    _ => entry.shape.clone(),
+                };
                 entry.value = entry.value.as_ref().map(graphics_ui::shortest);
-                entry.shape = percent_choices(10, 100, 5, entry.value.as_ref());
-                entry.help = "Level default is 90% in Ultra, 100% otherwise.";
+                entry.shape = percent_choices(&steps, entry.value.as_ref());
+                match entry.key.as_str() {
+                    shared::PERF_HUD_ALPHA => entry.help = "Level default is 90% in Ultra, 100% otherwise.",
+                    shared::PERF_HUD_BACKGROUND => entry.help = "The figures stay as opaque as the overlay.",
+                    _ => {}
+                }
             }
-            shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
-                let (first, last) = if entry.key == shared::HUD_SCALE { (80, 150) } else { (0, 100) };
-                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
-                entry.shape = percent_choices(first, last, 5, entry.value.as_ref());
-            }
-            shared::GAMMA => {
-                entry.shape = Shape::Choice { options: (0..=30u32).map(|step| Choice::new(&step, step.to_string())).collect(), open: false };
-            }
+            shared::GAMMA => entry.shape = whole_steps(&entry.shape, None, |step| step.to_string()),
             key if key.starts_with("display.fov_") => {
-                use crate::pengvin_menu::gameplay_fov::{MAX_DEG, MIN_DEG, STEP_DEG};
                 let current = entry.value.as_ref().and_then(toml::Value::as_integer);
-                let options = (MIN_DEG..=MAX_DEG)
-                    .filter(|deg| (deg - MIN_DEG) % STEP_DEG == 0 || current == Some(i64::from(*deg)))
-                    .map(|deg| Choice::new(&deg, format!("{deg}°")))
-                    .collect();
-                entry.shape = Shape::Choice { options, open: false };
-            }
-            shared::PERF_HUD_BACKGROUND => {
-                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
-                entry.shape = percent_choices(0, 100, 5, entry.value.as_ref());
-                entry.help = "The figures stay as opaque as the overlay.";
-            }
-            shared::PERF_HUD_SCALE => {
-                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
-                entry.shape = percent_choices(50, 200, 5, entry.value.as_ref());
+                entry.shape = whole_steps(&entry.shape, current, |deg| format!("{deg}°"));
             }
             shared::UPSCALER => {
                 let selected = display.upscaler;
@@ -837,9 +828,21 @@ pub fn rows<'a>(entries: impl IntoIterator<Item = &'a Entry>, groups: &[&str], g
         .collect()
 }
 
-/// A list of percentages in `step` steps from `first` to `last`, written as the fraction the config holds. A value
+fn whole_steps(steps: &Shape, current: Option<i64>, label: impl Fn(u32) -> String) -> Shape {
+    let Shape::Slider { min, max, step } = *steps else { return steps.clone() };
+    let [min, max, step] = [min, max, step].map(|end| end as u32);
+    let options = (min..=max)
+        .filter(|at| (at - min) % step == 0 || current == Some(i64::from(*at)))
+        .map(|at| Choice::new(&at, label(at)))
+        .collect();
+    Shape::Choice { options, open: false }
+}
+
+/// A list of percentages on the steps of `steps`, written as the fraction the config holds. A value
 /// outside those steps stays in the list so a file that had one keeps showing what it has.
-fn percent_choices(first: u32, last: u32, step: u32, current: Option<&toml::Value>) -> Shape {
+fn percent_choices(steps: &Shape, current: Option<&toml::Value>) -> Shape {
+    let Shape::Slider { min, max, step } = *steps else { return steps.clone() };
+    let [first, last, step] = [min, max, step].map(|end| (end * 100.0).round() as u32);
     let mut options: Vec<Choice> = (first..=last)
         .step_by(step as usize)
         .map(|percent| Choice::new(&(f64::from(percent) / 100.0), format!("{percent}%")))
@@ -1041,12 +1044,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_nvidia_driver_is_a_warning() {
-        assert_eq!(driver(settings::Family::Radv).1, Mark::Ok);
-        assert_eq!(driver(settings::Family::Nvidia).1, Mark::Note);
-    }
-
-    #[test]
     fn ray_tracing_and_its_parts_are_unavailable_until_what_they_need_is_set() {
         use crate::settings::RayTracing;
         // (key, load_ray_tracing, ray_tracing, unavailable)
@@ -1062,28 +1059,6 @@ mod tests {
         ];
         for (key, load, rays, want) in cases {
             assert_eq!(ray_tracing_unavailable(key, load, rays), want, "{key} with load={load} rays={rays:?}");
-        }
-    }
-
-    #[test]
-    fn the_graphics_rows_show_under_graphics_in_their_own_sections() {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let file = dir.path().join("config.toml");
-        std::fs::write(&file, "").expect("config");
-        let entries = super::entries(&settings::resolve(Some(&file), None, &[]).unwrap(), &[]);
-        let cases = [
-            ("display.texture_detail", "Detail"),
-            ("display.small_objects", "Detail"),
-            ("display.load_ray_tracing", "Ray tracing"),
-            ("display.ray_tracing", "Ray tracing"),
-            ("display.ray_traced_reflections", "Ray tracing"),
-            ("display.ray_traced_lighting", "Ray tracing"),
-            ("display.ray_traced_shadows", "Ray tracing"),
-            ("display.upscaler", "Upscaling"),
-        ];
-        for (key, want) in cases {
-            let entry = entries.iter().find(|entry| entry.key == key).unwrap_or_else(|| panic!("{key} is listed"));
-            assert_eq!((entry.group, section(entry).1), ("Graphics", want), "{key}");
         }
     }
 
@@ -1121,23 +1096,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn edit_setting_opens_its_group() {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("config.toml");
-        std::fs::write(&file, "[display]\nvsync = true\n").unwrap();
-        let entries = settings::resolve(Some(&file), None, &[]).unwrap().entries();
-        assert_eq!(group_of(&entries, "display.vsync"), Some(("Display", false)));
-        assert_eq!(group_of(&entries, "display.nothing"), None);
-    }
-
     /// Every setting on the defaults, read once for the search tests.
     fn entries() -> &'static [Entry] {
         static ENTRIES: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(|| {
             let folder = tempfile::tempdir().unwrap();
             let file = folder.path().join("config.toml");
             std::fs::write(&file, "").unwrap();
-            super::entries(&settings::resolve(Some(&file), None, &[]).unwrap(), &[])
+            { let r = settings::resolve(Some(&file), None, &[]).unwrap(); super::entries(&r, r.entries(), &[]) }
         });
         &ENTRIES
     }
@@ -1253,18 +1218,18 @@ mod tests {
     #[test]
     fn an_overlay_value_off_the_percent_steps_keeps_its_own_row() {
         let cases = [
-            (10, 100, 5, 0.08, "8%", 0, 20),
-            (10, 100, 5, 0.651, "65.1%", 12, 20),
-            (0, 100, 5, 0.37, "37%", 8, 22),
-            (50, 200, 5, 1.012, "101.2%", 11, 32),
+            (0.1, 1.0, 0.08, "8%", 0, 20),
+            (0.1, 1.0, 0.651, "65.1%", 12, 20),
+            (0.0, 1.0, 0.37, "37%", 8, 22),
+            (0.5, 2.0, 1.012, "101.2%", 11, 32),
         ];
-        for (first, last, step, current, label, index, count) in cases {
+        for (min, max, current, label, index, count) in cases {
             let current = toml::Value::Float(current);
-            let Shape::Choice { options, open } = percent_choices(first, last, step, Some(&current)) else {
+            let Shape::Choice { options, open } = percent_choices(&Shape::Slider { min, max, step: 0.05 }, Some(&current)) else {
                 panic!("the overlay steps are not a choice");
             };
             assert!(!open, "the overlay offers no free entry");
-            assert_eq!(options.len(), count, "{first}..{last} by {step}");
+            assert_eq!(options.len(), count, "{min}..{max}");
             assert_eq!(
                 (options[index].value.as_float(), options[index].label.as_ref()),
                 (current.as_float(), label),

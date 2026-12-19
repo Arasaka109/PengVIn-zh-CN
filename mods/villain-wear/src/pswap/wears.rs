@@ -20,9 +20,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use super::hook::{self, Patch, Regs};
-use super::mem;
 use super::settings::{self, Wardrobe};
+use crate::hook::{self, Patch, Regs};
+use crate::mem;
 
 fn say(text: std::fmt::Arguments) {
     super::log(&text.to_string());
@@ -78,8 +78,7 @@ const MOST_LOOKS: usize = 128;
 const VICKI_KEY: u64 = 0x6307_3d1e_e4a0_783a;
 const BASE_SKIN_OFF: [u32; 4] = [0x5981_b546, 0x5445_1fcd, 0x11a1_bdcf, 0xb987_1841];
 
-const LUCIA_KEY: u64 = 0x6b13_b6b4_3f95_9856;
-const JASON_KEY: u64 = 0xfbf1_dae4_1545_b75d;
+const LEAD_EYE: [u32; 2] = [0x9b09_8d4e, 0x9035_5d25];
 
 /// Lucia's own body parts (bodypart components of her wardrobe that cs_vicki's has not).
 #[rustfmt::skip]
@@ -166,7 +165,6 @@ pub const NOT_FOUND: usize = 3;
 pub struct Lead {
     index: usize,
     name: &'static str,
-    key: u64,
     /// The lead's own model: its record and number, and its own default look (16 bytes of
     /// ours); 0 until the title's model map has it.
     record: AtomicUsize,
@@ -216,11 +214,10 @@ pub struct Lead {
 }
 
 impl Lead {
-    const fn new(index: usize, name: &'static str, key: u64) -> Lead {
+    const fn new(index: usize, name: &'static str) -> Lead {
         Lead {
             index,
             name,
-            key,
             record: AtomicUsize::new(0),
             number: AtomicUsize::new(NO_MODEL as usize),
             own_look: AtomicUsize::new(0),
@@ -249,7 +246,7 @@ impl Lead {
     }
 }
 
-static LEADS: [Lead; settings::LEADS] = [Lead::new(0, "Lucia", LUCIA_KEY), Lead::new(1, "Jason", JASON_KEY)];
+static LEADS: [Lead; settings::LEADS] = [Lead::new(0, "Lucia"), Lead::new(1, "Jason")];
 
 /// Villain Wear 12-13: put lead `index`'s chosen look on again at the next tick, even with its number unchanged (an
 /// Outfits card of the look already chosen, worn over a custom combination).
@@ -269,8 +266,9 @@ pub fn dress_pending() -> bool {
 
 /// What the tick dresses lead `lead` for: (character key, look, as the title has them).
 fn wanted(lead: &Lead) -> (u64, usize, bool) {
-    let key = settings::character(lead.index).key;
-    (key, settings::look(lead.index), settings::restore() || key == 0)
+    let cfg = settings::current();
+    let s = &cfg.menu.leads[lead.index];
+    (s.who.key, s.look, cfg.menu.restore || s.who.key == 0)
 }
 
 pub fn prefetch_story(lead: usize, key: u64) {
@@ -297,6 +295,20 @@ pub fn extra_looks(lead: usize) -> usize {
 
 fn at(rva: usize) -> usize {
     BASE.load(Relaxed) + rva
+}
+
+fn put(slot: &AtomicUsize, look: &[u8; 16]) -> usize {
+    let ours = match slot.load(Relaxed) {
+        0 => {
+            let fresh: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
+            slot.store(fresh.as_ptr() as usize, Relaxed);
+            fresh.as_ptr() as usize
+        }
+        there => there,
+    };
+    // SAFETY: the 16 bytes of ours for this lead's look, written on the title's own thread.
+    unsafe { std::ptr::copy_nonoverlapping(look.as_ptr(), ours as *mut u8, 12) };
+    ours
 }
 
 #[derive(Clone, Copy)]
@@ -401,17 +413,19 @@ fn request_look_async(state: u32) {
 #[repr(C, align(16))]
 struct Align16<const N: usize>([u8; N]);
 
+fn key_of(look: usize) -> Option<Align16<16>> {
+    if look < 0x1_0000 || !ready() {
+        return None;
+    }
+    let mut key = Align16([0u8; 16]);
+    mem::bytes(look, &mut key.0[..12]).then_some(key)
+}
+
 /// Non-blocking, fault-guarded look asset request (`RequestMetaPedAsset`, `+0x007a_0e80`).
 /// Replaces blocking `LOAD_LOOK` (`+0x05ba_fa20`), which trips `int3` (`0x80000003`) when the streaming scratch buffer
 /// lock is held.
-fn ask_files(_number: u32, look: usize) {
-    if look < 0x1_0000 || BASE.load(Relaxed) == 0 {
-        return;
-    }
-    let mut key = Align16([0u8; 16]);
-    if !mem::bytes(look, &mut key.0[..12]) {
-        return;
-    }
+fn ask_files(look: usize) {
+    let Some(key) = key_of(look) else { return };
     let mut out = Align16([0u8; 32]);
     let pos = Align16([0u8; 16]);
     let (done, failed) = (Align16([0u8; 32]), Align16([0u8; 32]));
@@ -425,13 +439,7 @@ fn ask_files(_number: u32, look: usize) {
 
 /// Whether the look's files are currently resident (`IsResident`, `+0x019e_4dd0`), fault-guarded.
 fn is_resident(look: usize) -> bool {
-    if look < 0x1_0000 || BASE.load(Relaxed) == 0 {
-        return false;
-    }
-    let mut key = Align16([0u8; 16]);
-    if !mem::bytes(look, &mut key.0[..12]) {
-        return false;
-    }
+    let Some(key) = key_of(look) else { return false };
     type IsResident = unsafe extern "win64" fn(*const u8) -> u8;
     // SAFETY: IsResident reading our aligned copy of the 12-byte look key; fault-guarded.
     let f: IsResident = unsafe { std::mem::transmute(at(IS_RESIDENT)) };
@@ -474,7 +482,7 @@ impl Lead {
         if self.record.load(Relaxed) != 0 {
             return true;
         }
-        let Some(own) = lookup(self.key) else {
+        let Some(own) = lookup(settings::LEAD_KEYS[self.index]) else {
             return false;
         };
         if self.busy.swap(true, Relaxed) {
@@ -496,7 +504,7 @@ impl Lead {
         // owner 12-13 crash (Apply Vicki; the 2 s retry): `known` and `take` call game code, which needs the title's
         // thread block (GS base); other threads only read the last answer
         if !on_game_thread() {
-            return key != 0 && !settings::restore() && self.record.load(Relaxed) != 0 && self.other.load(Relaxed) == key && self.status.load(Relaxed) == READY;
+            return self.record.load(Relaxed) != 0 && self.taken(key);
         }
         if key == 0 || settings::restore() || !self.known() {
             return false;
@@ -514,6 +522,10 @@ impl Lead {
         let taken = self.take(key);
         self.busy.store(false, Relaxed);
         taken
+    }
+
+    fn taken(&self, key: u64) -> bool {
+        key != 0 && !settings::restore() && self.other.load(Relaxed) == key && self.status.load(Relaxed) == READY
     }
 
     /// Takes the character of `key`: counts its looks, takes the one asked for into our 16
@@ -541,27 +553,8 @@ impl Lead {
             )); }
             return false;
         }
-        // The look asked for: one of the character's own, or the one the mod adds after them
-        // (Vicki's base skin); if that cannot be made, her last look.
-        let asked = settings::look(self.index).min(count - 1 + extra_looks(self.index));
-        let skin = if asked == count { self.base_skin(other.number, count, filed) } else { None };
-        let index = if skin.is_some() { count } else { asked.min(count - 1) };
-        let new = skin.unwrap_or_else(|| look_of(other.number, index).0);
-        let look = match self.look.load(Relaxed) {
-            0 => {
-                let fresh: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
-                self.look.store(fresh.as_ptr() as usize, Relaxed);
-                fresh.as_ptr() as usize
-            }
-            there => there,
-        };
-        // SAFETY: the 16 bytes of ours for this lead's look, written on the title's own thread.
-        unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
-        self.skin_worn.store(skin.is_some(), Relaxed);
-        if skin.is_none() {
-            ask_files(self.number.load(Relaxed) as u32, look);
-            self.note_pieces(look, who);
-        }
+        let (index, new, skin, _) = self.choose(other.number, count, filed);
+        self.wear(&new, skin);
         self.filed.store(filed as usize, Relaxed);
         self.looks.store(count, Relaxed);
         // `loaded` is left as it is: the files are asked for again when the lead's ped is
@@ -618,7 +611,7 @@ impl Lead {
         say(format_args!("  the title was asked to dress the player's ped at {player:#x} in {what}: {}", if done != 0 { "taken" } else { "refused" }));
         if done != 0 && crate::preview_copy::WANT.load(Relaxed) {
             crate::coll_dress::mark_player_pairs_stale();
-            crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+            crate::fitting::rebase();
         }
         done != 0
     }
@@ -632,42 +625,53 @@ impl Lead {
         let Some(other) = lookup(self.other.load(Relaxed)) else {
             return;
         };
-        let count = self.looks.load(Relaxed).max(1);
-        let asked = settings::look(self.index).min(count - 1 + extra_looks(self.index));
-        let skin = if asked == count { self.base_skin(other.number, count, self.filed.load(Relaxed) as u32) } else { None };
-        let index = if skin.is_some() { count } else { asked.min(count - 1) };
-        let new = match skin {
-            Some(made) => made,
-            None => {
-                let (new, under) = look_of(other.number, index);
-                if under as usize != self.filed.load(Relaxed) {
-                    say(format_args!("{} wears: {} has no look {index}: the look stays as it is", self.name, settings::character(self.index).name));
-                    return;
-                }
-                new
-            }
-        };
-        let look = self.look.load(Relaxed);
-        // SAFETY: the 16 bytes of ours for this lead's look, written on the title's own thread.
-        unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
-        self.skin_worn.store(skin.is_some(), Relaxed);
-        if skin.is_none() {
-            ask_files(self.number.load(Relaxed) as u32, look);
-            self.note_pieces(look, settings::character(self.index).name);
+        let filed = self.filed.load(Relaxed) as u32;
+        let (index, new, skin, under) = self.choose(other.number, self.looks.load(Relaxed).max(1), filed);
+        if under != filed {
+            say(format_args!("{} wears: {} has no look {index}: the look stays as it is", self.name, settings::character(self.index).name));
+            return;
         }
+        let look = self.wear(&new, skin);
         say(format_args!(
             "{} wears: the look is now {:02x?} ({}, look {index}{})",
             self.name,
             &new[..12],
             settings::character(self.index).name,
-            if skin.is_some() { ", the base skin" } else { "" }
+            if skin { ", the base skin" } else { "" }
         ));
         // Assets are requested asynchronously, so retry in `tick()` until resident and taken.
-        let what = if skin.is_some() { "the base skin" } else { "the other look" };
+        self.dress_now(look, if skin { "the base skin" } else { "the other look" }, false);
+    }
+
+    fn dress_now(&self, look: usize, what: &str, own: bool) {
         let dressed = is_resident(look) && self.dress_player(look, what);
-        self.retry_own.store(false, Relaxed);
+        self.retry_own.store(own, Relaxed);
         self.retry_seen_res.store(false, Relaxed);
         self.dress_retry.store(if dressed { 0 } else { DRESS_RETRY_TICKS }, Relaxed);
+    }
+
+    fn choose(&self, number: u32, count: usize, filed: u32) -> (usize, [u8; 16], bool, u32) {
+        // The look asked for: one of the character's own, or the one the mod adds after them
+        // (Vicki's base skin); if that cannot be made, her last look.
+        let asked = settings::look(self.index).min(count - 1 + extra_looks(self.index));
+        if asked == count {
+            if let Some(made) = self.base_skin(number, count, filed) {
+                return (count, made, true, filed);
+            }
+        }
+        let index = asked.min(count - 1);
+        let (new, under) = look_of(number, index);
+        (index, new, false, under)
+    }
+
+    fn wear(&self, new: &[u8; 16], skin: bool) -> usize {
+        let look = put(&self.look, new);
+        self.skin_worn.store(skin, Relaxed);
+        if !skin {
+            ask_files(look);
+            self.note_pieces(look);
+        }
+        look
     }
 
     /// The look whose files the worn look needs: itself, or for the base skin the character's
@@ -682,66 +686,36 @@ impl Lead {
     fn base_skin(&self, number: u32, count: usize, filed: u32) -> Option<[u8; 16]> {
         let who = settings::character(self.index).name;
         let (last, _) = look_of(number, count - 1);
-        let files = match self.skin_files.load(Relaxed) {
-            0 => {
-                let fresh: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
-                self.skin_files.store(fresh.as_ptr() as usize, Relaxed);
-                fresh.as_ptr() as usize
-            }
-            there => there,
-        };
-        // SAFETY: 16 bytes of ours, written on the title's own thread.
-        unsafe { std::ptr::copy_nonoverlapping(last.as_ptr(), files as *mut u8, 12) };
-        ask_files(self.number.load(Relaxed) as u32, files);
+        let files = put(&self.skin_files, &last);
+        ask_files(files);
         let Some(whole) = look_pieces(files as u64).filter(|p| !p.is_empty()) else {
             say(format_args!("{} wears: {who}'s base skin: the pieces of look {} could not be read: not made", self.name, count - 1));
             return None;
         };
         let pieces: Pieces = whole.iter().filter(|p| !BASE_SKIN_OFF.contains(&p.0)).copied().collect();
         let c = composer();
-        let mut out = Sixteen([0; 16]);
-        let (place, blocks) = (Sixteen([0; 16]), [[0u8; 32]; 2]);
         let stale = self.skin_stale.swap(false, Relaxed);
-        let mut made = false;
+        let mut made = None;
         // SAFETY: on the title's own thread, under the title's lock for its composer, with a state
         // that is ours; every call including lock/unlock is fault-guarded.
-        if crate::guard::guarded(|| unsafe { (c.lock)(c.the_lock) }).is_ok() {
+        let _ = c.locked(|| {
             let _ = crate::guard::guarded(|| unsafe {
                 let mut state = self.skin_state.load(Relaxed) as u32;
                 if state != 0 && stale {
                     // The state of the session before is given back first.
-                    (c.clear)(state);
-                    (c.release)(state);
+                    c.drop_state(state);
                     state = 0;
                     self.skin_state.store(0, Relaxed);
                 }
                 if state == 0 {
-                    let (mut fresh, mut reused) = (0u32, 0u8);
-                    (c.alloc)(&mut fresh, &mut reused, 1);
-                    if fresh != 0 && fresh != u32::MAX {
-                        state = fresh;
-                    }
+                    state = c.new_state().unwrap_or(0);
                     self.skin_state.store(state as usize, Relaxed);
                 }
                 if state != 0 {
-                    (c.clear)(state);
-                    for piece in &pieces {
-                        let pair = [piece.0, piece.1];
-                        (c.add)(pair.as_ptr(), state, 0, 0);
-                    }
-                    let entry = (c.entry_of)(state) as usize;
-                    if entry >= 0x1_0000 && mem::u32(entry + 4).is_some() {
-                        if mem::u32(entry + 4) == Some(0) {
-                            ((entry + 4) as *mut u32).write_unaligned(filed ^ 0x5a5a_0015);
-                        }
-                        (c.recompute)(entry as u64);
-                        (c.make)(out.0.as_mut_ptr(), entry as u64, 1, place.0.as_ptr(), blocks[0].as_ptr(), blocks[1].as_ptr());
-                        made = out.0[..8] != [0u8; 8];
-                    }
+                    made = c.make_look(state, &pieces, filed ^ 0x5a5a_0015);
                 }
             });
-            let _ = crate::guard::guarded(|| unsafe { (c.unlock)(c.the_lock) });
-        }
+        });
         say(format_args!(
             "{} wears: {who}'s base skin: look {} has {} pieces, {} left out, {} put together: {}",
             self.name,
@@ -749,16 +723,17 @@ impl Lead {
             whole.len(),
             whole.len() - pieces.len(),
             pieces.len(),
-            if made { format!("the look made is {:02x?}", &out.0[..12]) } else { "no look came of it".to_string() }
+            match made {
+                Some(out) => format!("the look made is {:02x?}", &out[..12]),
+                None => "no look came of it".to_string(),
+            }
         ));
-        if !made {
-            return None;
-        }
+        let made = made?;
         if let Ok(mut held) = self.wearing_pieces.try_lock() {
             *held = pieces;
         }
         self.skin_made.store(true, Relaxed);
-        Some(out.0)
+        Some(made)
     }
 
     /// In a new session the base skin's look is gone with the session before: made again at
@@ -768,18 +743,17 @@ impl Lead {
             return;
         }
         let key = settings::character(self.index).key;
-        if key == 0 || settings::restore() || self.other.load(Relaxed) != key || self.status.load(Relaxed) != READY {
+        if !self.taken(key) {
             return;
         }
-        let (Some(other), look) = (lookup(key), self.look.load(Relaxed)) else {
+        let Some(other) = lookup(key) else {
             return;
         };
         // Tried once a session: if it cannot be made, the look of the session before stays in
         // the 16 bytes and the guard decides.
         self.skin_made.store(true, Relaxed);
         if let Some(made) = self.base_skin(other.number, self.looks.load(Relaxed).max(1), self.filed.load(Relaxed) as u32) {
-            // SAFETY: the 16 bytes of ours for this lead's look, written on the title's own thread.
-            unsafe { std::ptr::copy_nonoverlapping(made.as_ptr(), look as *mut u8, 12) };
+            put(&self.look, &made);
         }
     }
 
@@ -789,11 +763,8 @@ impl Lead {
         if !self.known() || own == 0 {
             return;
         }
-        ask_files(self.number.load(Relaxed) as u32, own);
-        let dressed = is_resident(own) && self.dress_player(own, "their own default look");
-        self.retry_own.store(true, Relaxed);
-        self.retry_seen_res.store(false, Relaxed);
-        self.dress_retry.store(if dressed { 0 } else { DRESS_RETRY_TICKS }, Relaxed);
+        ask_files(own);
+        self.dress_now(own, "their own default look", true);
     }
 
     /// Has the title load the look's files for the lead's model if this session has not yet.
@@ -802,7 +773,7 @@ impl Lead {
             return;
         }
         let files = if look as usize == self.look.load(Relaxed) { self.files_look() } else { look as usize };
-        ask_files(self.number.load(Relaxed) as u32, files);
+        ask_files(files);
         say(format_args!("{} wears: a new session: the look's files were asked for again", self.name));
     }
 
@@ -920,18 +891,14 @@ impl Lead {
             let whole = look_pieces(own)?;
             let held = whole.iter().filter(|p| pieces.contains(p)).count();
             let bodiless = !whole.is_empty() && held * 3 < whole.len() * 2;
-            let id = mem::u32(appearance as usize).unwrap_or(0);
-            if let Ok(mut said) = GUARDED.try_lock() {
-                if !said.contains(&(id, filed)) && said.len() < 4096 {
-                    said.push((id, filed));
-                    say(format_args!(
-                        "{} wears: the title's outfit id {id:#010x} filed {filed:#010x} ({} pieces) holds {held} of his own default look's {}: {}",
-                        self.name,
-                        pieces.len(),
-                        whole.len(),
-                        if bodiless { "no body in it, his own default look is put on in its place" } else { "left as it is" }
-                    ));
-                }
+            if let Some(id) = first_time(appearance, filed) {
+                say(format_args!(
+                    "{} wears: the title's outfit id {id:#010x} filed {filed:#010x} ({} pieces) holds {held} of his own default look's {}: {}",
+                    self.name,
+                    pieces.len(),
+                    whole.len(),
+                    if bodiless { "no body in it, his own default look is put on in its place" } else { "left as it is" }
+                ));
             }
             return bodiless.then_some(own);
         }
@@ -955,13 +922,8 @@ impl Lead {
         // itself, and with "at most four more" allowed, looks 13, 14 and the base skin came out
         // dressed. Such pieces are now kept out of the state as it is put together
         // (`piece_added`, `KEPT_STATE`), so the title's outfit is the worn look to the piece.
-        if composed && mode == Wardrobe::Off {
-            if let Some(pieces) = look_pieces(appearance) {
-                let (held, of) = self.of_worn(&pieces);
-                if of > 0 && held == of && pieces.len() == of {
-                    return None;
-                }
-            }
+        if composed && mode == Wardrobe::Off && self.same_as_worn(appearance) {
+            return None;
         }
         if composed {
             if mode != Wardrobe::Off {
@@ -992,15 +954,11 @@ impl Lead {
                     return None;
                 }
                 if bodiless {
-                    let id = mem::u32(appearance as usize).unwrap_or(0);
-                    if let Ok(mut said) = GUARDED.try_lock() {
-                        if !said.contains(&(id, filed)) && said.len() < 4096 {
-                            said.push((id, filed));
-                            say(format_args!(
-                                "{} wears: the title's outfit id {id:#010x} filed {filed:#010x} holds no body ({held} of the worn look's {of} pieces): the worn look is put on in its place",
-                                self.name
-                            ));
-                        }
+                    if let Some(id) = first_time(appearance, filed) {
+                        say(format_args!(
+                            "{} wears: the title's outfit id {id:#010x} filed {filed:#010x} holds no body ({held} of the worn look's {of} pieces): the worn look is put on in its place",
+                            self.name
+                        ));
                     }
                 }
             }
@@ -1014,12 +972,8 @@ impl Lead {
         // was back in the character's plain look and hair ("picking up a bag or using
         // parachute/body armour causes the clothes to change back", reported 2026-12-06).
         if mem::u8(appearance as usize + 8).is_some_and(|k| k & 0xf == 1) {
-            let id = mem::u32(appearance as usize).unwrap_or(0);
-            if let Ok(mut said) = GUARDED.try_lock() {
-                if !said.contains(&(id, filed)) && said.len() < 4096 {
-                    said.push((id, filed));
-                    say(format_args!("{} wears: a piece the title adds by itself ({id:08x}:{filed:08x}, a look of kind 1) is left to the title", self.name));
-                }
+            if let Some(id) = first_time(appearance, filed) {
+                say(format_args!("{} wears: a piece the title adds by itself ({id:08x}:{filed:08x}, a look of kind 1) is left to the title", self.name));
             }
             return None;
         }
@@ -1034,14 +988,13 @@ impl Lead {
     /// puts together is replaced by the look picked), and what the title does by the lead's
     /// model may not happen. Takes effect when the ped is next built (a load). No side effects.
     fn body_theirs(&self) -> bool {
-        let key = settings::character(self.index).key;
-        settings::body_theirs(self.index)
-            && key != 0
+        let cfg = settings::current();
+        let s = &cfg.menu.leads[self.index];
+        let key = s.who.key;
+        s.body
             // Never the other lead's model: a ped of it is that lead's.
             && !settings::LEAD_KEYS.contains(&key)
-            && !settings::restore()
-            && self.other.load(Relaxed) == key
-            && self.status.load(Relaxed) == READY
+            && self.taken(key)
             && self.other_number.load(Relaxed) != NO_MODEL as usize
     }
 
@@ -1071,13 +1024,8 @@ impl Lead {
         // outfits are made of the lead's clothing, which does not fit another model (the user saw
         // Jason on Raul's body invisible with the wardrobe on, 2026-12-09). On a character's own
         // body the lead always wears the character's outfits; only the no-flicker rule stays.
-        if kind == 3 {
-            if let Some(pieces) = look_pieces(appearance) {
-                let (held, of) = self.of_worn(&pieces);
-                if of > 0 && held == of && pieces.len() == of {
-                    return None;
-                }
-            }
+        if kind == 3 && self.same_as_worn(appearance) {
+            return None;
         }
         Some(look)
     }
@@ -1088,7 +1036,7 @@ impl Lead {
         if self.body_asked.swap(true, Relaxed) {
             return;
         }
-        ask_files(self.other_number.load(Relaxed) as u32, self.files_look());
+        ask_files(self.files_look());
         say(format_args!(
             "{} wears: body: theirs (experimental): the look's files were asked for, for {}'s own model {}",
             self.name,
@@ -1102,8 +1050,9 @@ impl Lead {
     /// the title built and dressed the character's ped in one of its ordinary looks, and with
     /// the lead's own default look in its place the ped showed as Lucia.
     fn played(&self) -> bool {
-        let key = settings::character(self.index).key;
-        settings::swap_places() && !settings::body_theirs(self.index) && key != 0 && !settings::restore() && self.other.load(Relaxed) == key && self.status.load(Relaxed) == READY
+        let cfg = settings::current();
+        let s = &cfg.menu.leads[self.index];
+        cfg.places && !s.body && self.taken(s.who.key)
     }
 
     /// "Swap places": the look to put on a ped of the character this lead plays as, in place of
@@ -1128,12 +1077,19 @@ impl Lead {
         if number == NO_MODEL as usize || own == 0 || self.stand_in_asked.swap(true, Relaxed) {
             return;
         }
-        ask_files(number as u32, own);
+        ask_files(own);
         say(format_args!(
             "swap places: {}'s own look's files were asked for, for {}'s model {number}",
             self.name,
             settings::character(self.index).name
         ));
+    }
+
+    fn same_as_worn(&self, appearance: u64) -> bool {
+        look_pieces(appearance).is_some_and(|pieces| {
+            let (held, of) = self.of_worn(&pieces);
+            of > 0 && held == of && pieces.len() == of
+        })
     }
 
     /// How many pieces of the look the lead wears `pieces` holds, and how many that look has.
@@ -1145,7 +1101,7 @@ impl Lead {
     }
 
     /// Reads the pieces of the look the lead now wears, for the guard, and writes them down.
-    fn note_pieces(&self, look: usize, _who: &str) {
+    fn note_pieces(&self, look: usize) {
         let pieces = look_pieces(look as u64).unwrap_or_default();
         if let Ok(mut held) = self.wearing_pieces.try_lock() {
             *held = pieces;
@@ -1202,6 +1158,15 @@ fn part_of_hers(pieces: &[(u32, u32)]) -> bool {
     seen.iter().any(|(_, whole)| whole.as_ref().is_some_and(|w| lucias_body(w) && pieces.iter().all(|p| w.contains(p))))
 }
 
+fn first_time(appearance: u64, filed: u32) -> Option<u32> {
+    let id = mem::u32(appearance as usize).unwrap_or(0);
+    let mut said = GUARDED.try_lock().ok()?;
+    (!said.contains(&(id, filed)) && said.len() < 4096).then(|| {
+        said.push((id, filed));
+        id
+    })
+}
+
 /// A look's pieces as text for the log: `component:wardrobe` in hex.
 fn shown(pieces: &[(u32, u32)]) -> String {
     pieces.iter().map(|(c, w)| format!("{c:08x}:{w:08x}")).collect::<Vec<_>>().join(" ")
@@ -1238,56 +1203,38 @@ pub(crate) fn compose(asked: *const u8) -> Result<Option<Pieces>, String> {
     if !ready() {
         return Err("the title is not located yet".into());
     }
-    type Alloc = unsafe extern "win64" fn(*mut u32, *mut u8, u8);
-    type OnState = unsafe extern "win64" fn(u32);
-    type AddLook = unsafe extern "win64" fn(u32, *const u8, u8, u32) -> u8;
-    type Get = unsafe extern "win64" fn(u32) -> u64;
-    type Lock = unsafe extern "win64" fn(usize);
-    // SAFETY: the title's routines (see playermodel.rs), with the arguments read for them.
-    let (alloc, release, clear, add_look, get, lock, unlock): (Alloc, OnState, OnState, AddLook, Get, Lock, Lock) = unsafe {
-        (
-            std::mem::transmute(at(0x01ad_8d40)),
-            std::mem::transmute(at(0x01ad_8a70)),
-            std::mem::transmute(at(0x0277_50b0)),
-            std::mem::transmute(at(0x0277_5560)),
-            std::mem::transmute(at(0x0277_2490)),
-            std::mem::transmute(at(0x0000_4b40)),
-            std::mem::transmute(at(0x04d9_dab0)),
-        )
-    };
-    let the_lock = at(0x0789_5ab8);
+    let c = composer();
     let text = |what: &str, f: crate::guard::Fault| format!("{what} code {:#010x} at {:#x}", f.code, f.address);
     // SAFETY (every call): the lock is taken and left as the title's composing routine does, the state is ours until
     // given back; each call guarded on its own.
-    crate::guard::guarded(|| unsafe { lock(the_lock) }).map_err(|f| text("lock", f))?;
-    let (mut state, mut reused) = (0u32, 0u8);
-    let (sp, rp) = (&mut state as *mut u32, &mut reused as *mut u8);
-    let mut out: Result<Option<Pieces>, String> = Ok(None);
-    match crate::guard::guarded(|| unsafe { alloc(sp, rp, 1) }) {
-        Err(f) => out = Err(text("alloc", f)),
-        Ok(()) if state != 0 && state != u32::MAX => {
-            let entry = crate::guard::guarded(|| unsafe { clear(state) })
-                .and_then(|_| crate::guard::guarded(|| unsafe { add_look(state, asked, 0, 0) }))
-                .and_then(|_| crate::guard::guarded(|| unsafe { get(state) } as usize));
+    c.locked(|| match crate::guard::guarded(|| unsafe { c.new_state() }) {
+        Err(f) => Err(text("alloc", f)),
+        Ok(Some(state)) => {
+            let entry = crate::guard::guarded(|| unsafe {
+                (c.clear)(state);
+                (c.add_look)(state, asked, 0, 0);
+                (c.entry_of)(state) as usize
+            });
             // the state goes back even after a composer fault (a slot never given back is lost for the session)
-            match entry {
-                Err(f) => out = Err(text("composer", f)),
-                Ok(e) if e >= 0x1_0000 => {
-                    if let (Some(count), Some(pairs)) = (mem::u32(e + 0x4c).filter(|n| *n <= 128), mem::u64(e + 0x50)) {
-                        out = Ok((0..count as usize).map(|i| Some((mem::u32(pairs as usize + i * 8)?, mem::u32(pairs as usize + i * 8 + 4)?))).collect());
-                    }
-                }
-                Ok(_) => {}
-            }
-            let back = crate::guard::guarded(|| unsafe { clear(state) }).and_then(|_| crate::guard::guarded(|| unsafe { release(state) }));
-            if let (Err(f), true) = (back, out.is_ok()) {
-                out = Err(text("release", f));
+            let out = match entry {
+                Err(f) => Err(text("composer", f)),
+                Ok(e) if e >= 0x1_0000 => Ok(entry_pieces(e, 128)),
+                Ok(_) => Ok(None),
+            };
+            match crate::guard::guarded(|| unsafe { c.drop_state(state) }) {
+                Err(f) if out.is_ok() => Err(text("release", f)),
+                _ => out,
             }
         }
-        Ok(()) => {} // no state free: unreadable now
-    }
-    let _ = crate::guard::guarded(|| unsafe { unlock(the_lock) });
-    out
+        Ok(None) => Ok(None),
+    })
+    .unwrap_or_else(|f| Err(text("lock", f)))
+}
+
+fn entry_pieces(entry: usize, most: u32) -> Option<Pieces> {
+    let count = mem::u32(entry + 0x4c).filter(|n| *n <= most)?;
+    let pairs = mem::u64(entry + 0x50)? as usize;
+    (0..count as usize).map(|i| Some((mem::u32(pairs + i * 8)?, mem::u32(pairs + i * 8 + 4)?))).collect()
 }
 
 /// The pieces of the look at `asked` ({component, wardrobe} pairs), opened with the title's own
@@ -1342,6 +1289,7 @@ struct Composer {
     release: unsafe extern "win64" fn(u32),
     clear: unsafe extern "win64" fn(u32),
     add: unsafe extern "win64" fn(*const u32, u32, u8, u8) -> u8,
+    add_look: unsafe extern "win64" fn(u32, *const u8, u8, u32) -> u8,
     entry_of: unsafe extern "win64" fn(u32) -> u64,
     recompute: unsafe extern "win64" fn(u64),
     make: unsafe extern "win64" fn(*mut u8, u64, u8, *const u8, *const u8, *const u8),
@@ -1357,10 +1305,11 @@ fn composer() -> Composer {
             alloc: std::mem::transmute(at(0x01ad_8d40)),
             release: std::mem::transmute(at(0x01ad_8a70)),
             clear: std::mem::transmute(at(0x0277_50b0)),
-            add: std::mem::transmute(at(0x01d8_e120)),
+            add: std::mem::transmute(at(ADD_PIECE)),
+            add_look: std::mem::transmute(at(0x0277_5560)),
             entry_of: std::mem::transmute(at(0x0277_2490)),
             recompute: std::mem::transmute(at(0x0277_43b0)),
-            make: std::mem::transmute(at(0x007a_0e80)),
+            make: std::mem::transmute(at(REQUEST_METAPED_ASSET)),
             lock: std::mem::transmute(at(0x0000_4b40)),
             unlock: std::mem::transmute(at(0x04d9_dab0)),
             the_lock: at(0x0789_5ab8),
@@ -1368,8 +1317,49 @@ fn composer() -> Composer {
     }
 }
 
-#[repr(C, align(16))]
-struct Sixteen([u8; 16]);
+impl Composer {
+    fn locked<R>(&self, f: impl FnOnce() -> R) -> Result<R, crate::guard::Fault> {
+        crate::guard::guarded(|| unsafe { (self.lock)(self.the_lock) })?;
+        let out = f();
+        let _ = crate::guard::guarded(|| unsafe { (self.unlock)(self.the_lock) });
+        Ok(out)
+    }
+
+    unsafe fn new_state(&self) -> Option<u32> {
+        let (mut state, mut reused) = (0u32, 0u8);
+        unsafe { (self.alloc)(&mut state, &mut reused, 1) };
+        (state != 0 && state != u32::MAX).then_some(state)
+    }
+
+    unsafe fn drop_state(&self, state: u32) {
+        unsafe {
+            (self.clear)(state);
+            (self.release)(state);
+        }
+    }
+
+    unsafe fn make_look(&self, state: u32, pieces: &[(u32, u32)], filed: u32) -> Option<[u8; 16]> {
+        unsafe {
+            (self.clear)(state);
+            for piece in pieces {
+                let pair = [piece.0, piece.1];
+                (self.add)(pair.as_ptr(), state, 0, 0);
+            }
+            let entry = (self.entry_of)(state) as usize;
+            if entry < 0x1_0000 || mem::u32(entry + 4).is_none() {
+                return None;
+            }
+            if mem::u32(entry + 4) == Some(0) {
+                ((entry + 4) as *mut u32).write_unaligned(filed);
+            }
+            (self.recompute)(entry as u64);
+            let mut out = Align16([0u8; 16]);
+            let (place, blocks) = (Align16([0u8; 16]), [[0u8; 32]; 2]);
+            (self.make)(out.0.as_mut_ptr(), entry as u64, 1, place.0.as_ptr(), blocks[0].as_ptr(), blocks[1].as_ptr());
+            (out.0[..8] != [0u8; 8]).then_some(out.0)
+        }
+    }
+}
 
 fn wears_said(lead: &Lead, what: &str, appearance: u64, ped: u64, asker: u64) {
     let n = WEARS_SAID.fetch_add(1, Relaxed);
@@ -1413,12 +1403,12 @@ fn ready_early() {
 /// has the lead's model, but Wear dresses it item by item; swapping those dresses for the played character's whole look
 /// took every picked item off again (owner 12-13: every capture card failed item_not_worn).
 fn is_preview_copy(ped: u64) -> bool {
-    crate::preview_copy::is_any_copy(ped as usize)
+    crate::preview_copy::is_our_ped(ped as usize)
 }
 
 /// Entry of the routine that dresses a ped that exists: `rcx` the ped, `rdx` the appearance.
 unsafe extern "win64" fn outfit_entered(regs: *mut Regs) {
-    if crate::vise_link::save_loading(BASE.load(Relaxed)) {
+    if loading() {
         return;
     }
     let regs = unsafe { &mut *regs };
@@ -1464,19 +1454,37 @@ unsafe extern "win64" fn outfit_entered(regs: *mut Regs) {
     // Cutscene eyes (owner 12-13) + Lead-scope player eyes: swap the vanilla eye item for the private eye child
     // on cutscene clones of the player's model AND on the local player whenever Protagonist Swap is dressing them
     // or Lead-scope eye colour is active. Preview copy is already skipped above; partner lead is never dyed.
-    let lp = local_player();
-    let lead_eye_active = !crate::eye_colour::is_global_scope() && crate::add_items::EYE_ON.load(Relaxed);
-    let eye_eligible = lp >= 0x1_0000
-        && mem::u64(lp as usize + 0x20) == record
-        && (regs.rcx != lp || wearing || lead_eye_active);
-    if eye_eligible {
-        if let Some(look) = eye_look(lead, regs.rdx) {
-            if EYE_LOOK_SAID.fetch_add(1, Relaxed) < 40 {
-                say(format_args!("eye colour: ped {:#x} of {}'s model is dressed in look {:#010x} filed {:#010x} with the eye child in it (instead of look {:#010x})", regs.rcx, lead.name, mem::u32(look as usize).unwrap_or(0), mem::u32(look as usize + 4).unwrap_or(0), mem::u32(regs.rdx as usize).unwrap_or(0)));
-            }
-            regs.rdx = look;
-        }
+    if player_of(lead).is_some_and(|lp| regs.rcx != lp || wearing || lead_eyes()) {
+        let ped = regs.rcx;
+        eye_in(lead, regs, || format!("ped {ped:#x} of {}'s model is dressed", lead.name));
     }
+}
+
+fn loading() -> bool {
+    crate::vise_link::save_loading(BASE.load(Relaxed))
+}
+
+fn lead_eyes() -> bool {
+    !crate::eye_colour::is_global_scope() && crate::add_items::EYE_ON.load(Relaxed)
+}
+
+fn player_of(lead: &Lead) -> Option<u64> {
+    let (lp, record) = (local_player(), lead.record.load(Relaxed) as u64);
+    (lp >= 0x1_0000 && record >= 0x1_0000 && mem::u64(lp as usize + 0x20) == Some(record)).then_some(lp)
+}
+
+fn eye_in(lead: &Lead, regs: &mut Regs, who: impl FnOnce() -> String) {
+    let Some(look) = eye_look(lead, regs.rdx) else { return };
+    if EYE_LOOK_SAID.fetch_add(1, Relaxed) < 40 {
+        say(format_args!(
+            "eye colour: {} in look {:#010x} filed {:#010x} with the eye child in it (instead of look {:#010x})",
+            who(),
+            mem::u32(look as usize).unwrap_or(0),
+            mem::u32(look as usize + 4).unwrap_or(0),
+            mem::u32(regs.rdx as usize).unwrap_or(0)
+        ));
+    }
+    regs.rdx = look;
 }
 
 /// Looks made for the cutscene eye: the asked look's (id, filed), the state of ours the made look lives in (0: the look
@@ -1510,15 +1518,11 @@ pub fn on_save_load() {
     }
     let c = composer();
     // SAFETY: releases our own composer states under the title's composer lock, fault-guarded.
-    if crate::guard::guarded(|| unsafe { (c.lock)(c.the_lock) }).is_ok() {
+    let _ = c.locked(|| {
         for st in states {
-            let _ = crate::guard::guarded(|| unsafe {
-                (c.clear)(st);
-                (c.release)(st);
-            });
+            let _ = crate::guard::guarded(|| unsafe { c.drop_state(st) });
         }
-        let _ = crate::guard::guarded(|| unsafe { (c.unlock)(c.the_lock) });
-    }
+    });
 }
 
 /// Drops cached `EYE_LOOKS` misses (`state == 0`) so looks checked before `EYE_SWAP` was populated are retried.
@@ -1527,7 +1531,7 @@ pub fn clear_eye_look_misses() {
 }
 
 pub(crate) fn item_is_eye(base: usize, item: u32) -> bool {
-    if crate::add_items_logic::is_eye_child(item) || matches!(item, 0x9b09_8d4e | 0x9035_5d25) {
+    if crate::add_items_logic::is_eye_child(item) || LEAD_EYE.contains(&item) {
         return true;
     }
     if base == 0 {
@@ -1562,7 +1566,7 @@ fn fallback_eye_for(lead: &Lead, base: usize) -> u32 {
             }
         }
     }
-    if lead.index == 1 { 0x9035_5d25 } else { 0x9b09_8d4e }
+    LEAD_EYE[lead.index]
 }
 
 /// While the player's eye colour is on (or when a saved look is missing its eye item because a previous save
@@ -1612,57 +1616,34 @@ fn eye_look(lead: &Lead, asked: u64) -> Option<u64> {
         return None;
     }
     let c = composer();
-    let mut out = Sixteen([0; 16]);
-    let (place, blocks) = (Sixteen([0; 16]), [[0u8; 32]; 2]);
-    let mut made_ok = false;
+    let mut out = None;
     let mut state_used = 0u32;
     // the oldest made look gives its state back when the kept ones are as many as allowed
     let evicted = EYE_LOOKS.try_lock().ok().and_then(|mut m| if m.iter().filter(|e| e.1 != 0).count() >= EYE_LOOKS_MAX { m.iter().position(|e| e.1 != 0).map(|i| m.remove(i)) } else { None });
     // SAFETY: as `base_skin`: the title's thread, the composer's lock, a state of ours; every call including
     // lock/unlock is fault-guarded.
-    if crate::guard::guarded(|| unsafe { (c.lock)(c.the_lock) }).is_ok() {
+    let _ = c.locked(|| {
         let _ = crate::guard::guarded(|| unsafe {
             if let Some((_, st, _)) = evicted {
-                (c.clear)(st);
-                (c.release)(st);
+                c.drop_state(st);
             }
-            let (mut fresh, mut reused) = (0u32, 0u8);
-            (c.alloc)(&mut fresh, &mut reused, 1);
-            if fresh != 0 && fresh != u32::MAX {
+            if let Some(fresh) = c.new_state() {
                 state_used = fresh;
-                (c.clear)(fresh);
-                for piece in &pieces {
-                    let pair = [piece.0, piece.1];
-                    (c.add)(pair.as_ptr(), fresh, 0, 0);
-                }
-                let entry = (c.entry_of)(fresh) as usize;
-                if entry >= 0x1_0000 && mem::u32(entry + 4).is_some() {
-                    if mem::u32(entry + 4) == Some(0) {
-                        ((entry + 4) as *mut u32).write_unaligned(key.1 ^ 0x5a5a_0016);
-                    }
-                    (c.recompute)(entry as u64);
-                    (c.make)(out.0.as_mut_ptr(), entry as u64, 1, place.0.as_ptr(), blocks[0].as_ptr(), blocks[1].as_ptr());
-                    made_ok = out.0[..8] != [0u8; 8];
-                }
-                if !made_ok {
-                    (c.clear)(fresh);
-                    (c.release)(fresh);
+                out = c.make_look(fresh, &pieces, key.1 ^ 0x5a5a_0016);
+                if out.is_none() {
+                    c.drop_state(fresh);
                     state_used = 0;
                 }
             }
         });
-        let _ = crate::guard::guarded(|| unsafe { (c.unlock)(c.the_lock) });
-    }
-    say(format_args!("eye colour: look {:#010x} filed {:#010x}: {} pieces, eye child put in: {}", key.0, key.1, pieces.len(), if made_ok { format!("made {:02x?}", &out.0[..12]) } else { "no look came of it".to_string() }));
-    let keep: &'static mut Sixteen = Box::leak(Box::new(Sixteen(out.0)));
-    let ptr = keep.0.as_ptr() as usize;
+    });
+    say(format_args!("eye colour: look {:#010x} filed {:#010x}: {} pieces, eye child put in: {}", key.0, key.1, pieces.len(), match out { Some(look) => format!("made {:02x?}", &look[..12]), None => "no look came of it".to_string() }));
+    let ptr = out.map(|look| Box::leak(Box::new(Align16(look))).0.as_ptr() as usize);
     if let Ok(mut made) = EYE_LOOKS.try_lock() {
         // a failed make is not tried again for this look
-        made.push((key, if made_ok { state_used } else { 0 }, ptr));
+        made.push((key, if ptr.is_some() { state_used } else { 0 }, ptr.unwrap_or(0)));
     }
-    if !made_ok {
-        return None;
-    }
+    let ptr = ptr?;
     request_look_async(state_used);
     Some(ptr as u64)
 }
@@ -1680,7 +1661,7 @@ static NEUTRAL: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU3
 static KEPT_OUT_SAID: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "win64" fn piece_added(regs: *mut Regs) {
-    if crate::vise_link::save_loading(BASE.load(Relaxed)) {
+    if loading() {
         return;
     }
     let regs = unsafe { &mut *regs };
@@ -1720,27 +1701,21 @@ unsafe extern "win64" fn piece_added(regs: *mut Regs) {
 const FINISH_STATE: usize = 0x0277_3c10;
 const FINISH_STATE_PROLOGUE: [u8; 19] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00];
 
-/// The items a state holds now: the pairs behind `+0x50` of its entry, `+0x4c` of them.
-fn state_items(entry: usize) -> Pieces {
-    let (Some(count), Some(pairs)) = (mem::u32(entry + 0x4c).filter(|n| *n <= 255), mem::u64(entry + 0x50)) else {
-        return Vec::new();
-    };
-    (0..count as usize).filter_map(|i| Some((mem::u32(pairs as usize + i * 8)?, mem::u32(pairs as usize + i * 8 + 4)?))).collect()
+fn listed(list: u64) -> Vec<u32> {
+    let count = mem::u32(list as usize + 4).unwrap_or(0).min(8) as usize;
+    let ids = mem::u64(list as usize + 8).unwrap_or(0) as usize;
+    (0..count).filter_map(|i| mem::u32(ids + i * 4)).collect()
 }
 
 unsafe extern "win64" fn state_finished(regs: *mut Regs) {
-    if crate::vise_link::save_loading(BASE.load(Relaxed)) {
+    if loading() {
         return;
     }
     let regs = unsafe { &*regs };
-    let handle = regs.rcx as u32;
-    let list = |at: u64| (mem::u32(at as usize + 4).unwrap_or(0).min(8) as usize, mem::u64(at as usize + 8).unwrap_or(0) as usize);
-    let (ids, ids_at) = list(regs.rdx);
     // Test 18: with look 14 loaded, the reported save's script dresses the lead through this
     // routine as well as through the merge (the ids are states: seen [0x150046, 0x70047]), and
     // Lucia's tank top came in here. The listed states get the same treatment as there.
-    let listed: Vec<u32> = (0..ids).filter_map(|i| mem::u32(ids_at + i * 4)).collect();
-    fit_states(handle, regs.ret, &listed, "finish");
+    fit_states(regs.rcx as u32, regs.ret, &listed(regs.rdx), "finish");
 }
 
 /// TEST 13 (2026-12-07 night). Test 12 showed the fight in the reported save does not go
@@ -1760,14 +1735,11 @@ const MERGE_STATES: usize = 0x027a_4e60;
 static MERGES_SAID: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "win64" fn states_merged(regs: *mut Regs) {
-    if crate::vise_link::save_loading(BASE.load(Relaxed)) {
+    if loading() {
         return;
     }
     let regs = unsafe { &*regs };
-    let count = mem::u32(regs.rdx as usize + 4).unwrap_or(0).min(8) as usize;
-    let at = mem::u64(regs.rdx as usize + 8).unwrap_or(0) as usize;
-    let ids: Vec<u32> = (0..count).filter_map(|i| mem::u32(at + i * 4)).collect();
-    fit_states(regs.rcx as u32, regs.ret, &ids, "merge");
+    fit_states(regs.rcx as u32, regs.ret, &listed(regs.rdx), "merge");
 }
 /// The states the title is about to put the state `new` together from (`ids`: the first is the
 /// base, the others are laid over it), made to give the look a lead wears with the wardrobe
@@ -1779,13 +1751,8 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     let c = composer();
     let items_of = |id: u32| -> Pieces {
         // SAFETY: the title's own getter for a state's entry, under the title's lock for its composer.
-        let entry = unsafe {
-            (c.lock)(c.the_lock);
-            let entry = (c.entry_of)(id) as usize;
-            (c.unlock)(c.the_lock);
-            entry
-        };
-        if entry < 0x1_0000 { Vec::new() } else { state_items(entry) }
+        let entry = c.locked(|| crate::guard::guarded(|| unsafe { (c.entry_of)(id) } as usize)).ok().and_then(Result::ok).unwrap_or(0);
+        if entry < 0x1_0000 { Vec::new() } else { entry_pieces(entry, 255).unwrap_or_default() }
     };
     let base = items_of(ids[0]);
     let said = MERGES_SAID.fetch_add(1, Relaxed) < 300;
@@ -1883,7 +1850,7 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
 unsafe extern "win64" fn dress_called(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     regs.rax = 0;
-    if crate::vise_link::save_loading(BASE.load(Relaxed)) {
+    if loading() {
         return;
     }
     if regs.rcx < 0x1_0000 || is_preview_copy(regs.rcx) {
@@ -1974,7 +1941,7 @@ unsafe extern "win64" fn dress_called(regs: *mut Regs) {
 const RECORD_IDENTITY: usize = 0x174;
 const RECORD_BRAWL: usize = 0x25c;
 /// The identity each lead's own record must hold: checked before anything is written.
-const LEAD_IDENTITY: [u32; 2] = [0xd058_819f, 0x072b_3ff4];
+const LEAD_IDENTITY: [u32; 2] = [crate::target_logic::CHAR_LUCIA, crate::target_logic::CHAR_JASON];
 /// Test 24: was 3 s. The user saw (2026-12-09) the lead switched TO after a load come up with a red
 /// health bar and no voice, while the lead played at the load was right: the title reads the record
 /// again when a lead becomes the player, long after 3 s. So the words stay lent while the lead is
@@ -1993,11 +1960,19 @@ struct Lent {
     when: std::time::Instant,
 }
 
+fn write_u32(address: usize, value: u32) -> bool {
+    mem::write_bytes(address, &value.to_le_bytes())
+}
+
+fn brawl_of(record: usize) -> Option<u32> {
+    (record >= 0x1_0000).then(|| mem::u32(record + RECORD_BRAWL)).flatten()
+}
+
 /// Puts back everything `l` lent.
 fn give_back_words(l: &Lent) -> bool {
-    let mut done = mem::write_u32(l.record + RECORD_IDENTITY, l.identity) && mem::write_u32(l.record + RECORD_BRAWL, l.brawl);
+    let mut done = write_u32(l.record + RECORD_IDENTITY, l.identity) && write_u32(l.record + RECORD_BRAWL, l.brawl);
     for (off, v) in &l.extra {
-        done &= mem::write_u32(l.record + off, *v);
+        done &= write_u32(l.record + off, *v);
     }
     done
 }
@@ -2031,8 +2006,8 @@ fn body_lend(lead: &Lead) {
         ));
         return;
     }
-    let (brawl, whose) = match settings::moves(lead.index) {
-        1 => match Some(LEADS[1 - lead.index].record.load(Relaxed)).filter(|r| *r >= 0x1_0000).and_then(|r| mem::u32(r + RECORD_BRAWL)) {
+    let (brawl, whose) = match settings::current().moves[lead.index] {
+        1 => match brawl_of(LEADS[1 - lead.index].record.load(Relaxed)) {
             Some(b) => (b, "the other lead's"),
             None => (own_brawl, "the lead's own (the other lead's model is not known yet)"),
         },
@@ -2049,7 +2024,7 @@ fn body_lend(lead: &Lead) {
         })
         .collect();
     let _ = differ;
-    let done = mem::write_u32(other + RECORD_IDENTITY, own_identity) && mem::write_u32(other + RECORD_BRAWL, brawl);
+    let done = write_u32(other + RECORD_IDENTITY, own_identity) && write_u32(other + RECORD_BRAWL, brawl);
     say(format_args!(
         "{}: body: theirs: the character's record gets the lead's identity {own_identity:08x} (was {their_identity:08x}) and the moves {brawl:08x}, {whose} (was {their_brawl:08x}; the lead's own {own_brawl:08x}): {}",
         lead.name,
@@ -2059,14 +2034,14 @@ fn body_lend(lead: &Lead) {
     let other_kept: Vec<(usize, u32)> = lent[1 - lead.index].as_ref().filter(|l| l.record == other).map(|l| l.extra.clone()).unwrap_or_default();
     let mut extra = Vec::new();
     let mut said = Vec::new();
-    for off in settings::lend_extra() {
+    for &off in &settings::current().extra {
         if off == RECORD_IDENTITY || off == RECORD_BRAWL || off >= 0x2a0 || off % 4 != 0 {
             continue;
         }
         let Some(mine) = mem::u32(own + off) else { continue };
         let theirs = other_kept.iter().find(|e| e.0 == off).map(|e| e.1).or_else(|| mem::u32(other + off));
         let Some(theirs) = theirs else { continue };
-        if mem::write_u32(other + off, mine) {
+        if write_u32(other + off, mine) {
             extra.push((off, theirs));
             said.push(format!("+{off:#x} {theirs:08x}->{mine:08x}"));
         }
@@ -2118,34 +2093,34 @@ fn own_moves(lead: &Lead, active: bool) {
     }
     let Ok(mut kept) = OWN_MOVES.try_lock() else { return };
     let original = |i: usize, kept: &[Option<u32>; 2]| -> Option<u32> {
-        kept[i].or_else(|| Some(LEADS[i].record.load(Relaxed)).filter(|r| *r >= 0x1_0000).and_then(|r| mem::u32(r + RECORD_BRAWL)))
+        kept[i].or_else(|| brawl_of(LEADS[i].record.load(Relaxed)))
     };
     let Some(mine) = original(lead.index, &kept) else { return };
     let want = if !active {
         mine
     } else {
-        match settings::moves(lead.index) {
+        match settings::current().moves[lead.index] {
             1 => original(1 - lead.index, &kept).unwrap_or(mine),
-            2 => Some(lead.other_record.load(Relaxed)).filter(|r| *r >= 0x1_0000 && settings::character(lead.index).key != 0).and_then(|r| mem::u32(r + RECORD_BRAWL)).unwrap_or(mine),
+            2 if settings::character(lead.index).key != 0 => brawl_of(lead.other_record.load(Relaxed)).unwrap_or(mine),
             _ => mine,
         }
     };
     if want == mine {
         if kept[lead.index].take().is_some() {
-            mem::write_u32(own + RECORD_BRAWL, mine);
+            write_u32(own + RECORD_BRAWL, mine);
             say(format_args!("{}: moves: their own again", lead.name));
         }
         return;
     }
     kept[lead.index] = Some(mine);
-    if mem::write_u32(own + RECORD_BRAWL, want) {
+    if write_u32(own + RECORD_BRAWL, want) {
         say(format_args!("{}: moves: {want:08x} on their own body (their own {mine:08x})", lead.name));
     }
 }
 
 /// Entry of the routine that builds a ped dressed: `ecx` the model number, `rdx` the appearance.
 unsafe extern "win64" fn build_entered(regs: *mut Regs) {
-    if crate::vise_link::save_loading(BASE.load(Relaxed)) {
+    if loading() {
         return;
     }
     let regs = unsafe { &mut *regs };
@@ -2159,12 +2134,13 @@ unsafe extern "win64" fn build_entered(regs: *mut Regs) {
         return;
     };
     let wearing = lead.wearing();
-    if !(wearing && lead.body_theirs()) {
+    let theirs = wearing && lead.body_theirs();
+    if !theirs {
         // Built as themselves, or in a look on their own model: nothing of theirs stays lent.
         body_give_back(Some(lead.index), false);
     }
-    own_moves(lead, !(wearing && lead.body_theirs()) && !settings::restore());
-    if wearing && lead.body_theirs() {
+    own_moves(lead, !theirs && !settings::restore());
+    if theirs {
         // "Body: theirs": the model's number is the character's, the look the one picked.
         let (other, look) = (lead.other_number.load(Relaxed) as u64, lead.look.load(Relaxed) as u64);
         lead.body_files();
@@ -2183,26 +2159,8 @@ unsafe extern "win64" fn build_entered(regs: *mut Regs) {
     }
     // Cutscene / build-time eyes (matching `outfit_entered`): swap the vanilla eye item for the private eye child
     // on built lead/clone peds matching the local player's model whenever Lead-scope eye colour is active.
-    let lp = local_player();
-    let lead_rec = lead.record.load(Relaxed) as u64;
-    if lp >= 0x1_0000
-        && lead_rec >= 0x1_0000
-        && mem::u64(lp as usize + 0x20) == Some(lead_rec)
-        && !crate::eye_colour::is_global_scope()
-        && crate::add_items::EYE_ON.load(Relaxed)
-    {
-        if let Some(look) = eye_look(lead, regs.rdx) {
-            if EYE_LOOK_SAID.fetch_add(1, Relaxed) < 40 {
-                say(format_args!(
-                    "eye colour: built {} ped in look {:#010x} filed {:#010x} with the eye child in it (instead of look {:#010x})",
-                    lead.name,
-                    mem::u32(look as usize).unwrap_or(0),
-                    mem::u32(look as usize + 4).unwrap_or(0),
-                    mem::u32(regs.rdx as usize).unwrap_or(0),
-                ));
-            }
-            regs.rdx = look;
-        }
+    if player_of(lead).is_some() && lead_eyes() {
+        eye_in(lead, regs, || format!("built {} ped", lead.name));
     }
 }
 
@@ -2213,21 +2171,19 @@ unsafe extern "win64" fn create_entered(_regs: *mut Regs) {
     }
     MERGES_SAID.store(0, Relaxed);
     KEPT_OUT_SAID.store(0, Relaxed);
-    KEPT_STATE.store(0, Relaxed);
     // Release composer states made for the cutscene eye before clearing.
     on_save_load();
     for lead in &LEADS {
-        lead.dress_retry.store(0, Relaxed);
         // Asked for at once, and again when the lead's ped is built (`files_this_session`):
         // the title puts the save's outfit together from what is loaded by then.
         if lead.wearing() {
-            ask_files(lead.number.load(Relaxed) as u32, lead.files_look());
+            ask_files(lead.files_look());
             say(format_args!("{} wears: a session starts: the look's files are asked for", lead.name));
         } else if settings::swapped(lead.index) && !settings::restore() && lead.known() && lead.own_look.load(Relaxed) != 0 {
             // A lead who is themselves again after playing as someone else: their own look's
             // files, asked for as early as a worn look's are, so that the title has them when it
             // puts the save's outfit together.
-            ask_files(lead.number.load(Relaxed) as u32, lead.own_look.load(Relaxed));
+            ask_files(lead.own_look.load(Relaxed));
             say(format_args!("{} is themselves again: a session starts: their own look's files are asked for", lead.name));
         }
         lead.loaded.store(false, Relaxed);
@@ -2281,7 +2237,7 @@ pub(crate) fn tick_now() {
             if let Some(other) = lookup(pf_key) {
                 let (look, count) = look_of(other.number, 0);
                 if count > 0 && !is_resident(look.as_ptr() as usize) {
-                    ask_files(lead.number.load(Relaxed) as u32, look.as_ptr() as usize);
+                    ask_files(look.as_ptr() as usize);
                 }
             }
         }
@@ -2314,7 +2270,7 @@ pub(crate) fn tick_now() {
                         }
                     }
                     RetryAction::ReAsk => {
-                        ask_files(lead.number.load(Relaxed) as u32, files_look);
+                        ask_files(files_look);
                     }
                     RetryAction::Wait | RetryAction::Done => {}
                 }
@@ -2382,7 +2338,7 @@ pub fn install(base: usize) -> Result<(), String> {
         Ok(patch) => patches.push(patch),
         Err(why) => say(format_args!("test 13: the hook on merge-states was not placed: {why}")),
     }
-    hook::write_live(&patches)?;
+    hook::write_live(&patches).map_err(|e| e.to_string())?;
     say(format_args!("{} hooks placed (dress, build, repeat filter, session, every frame, add-a-piece, finish-a-state, merge-states)", patches.len()));
     Ok(())
 }

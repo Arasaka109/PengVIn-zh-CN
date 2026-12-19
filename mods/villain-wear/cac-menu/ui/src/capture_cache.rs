@@ -646,10 +646,9 @@ pub fn split_dir(src: &Path, dst: &Path, max_part: u64) -> Result<(usize, usize)
     }
     let mut keys: Vec<Key> = rows.keys().copied().collect();
     keys.sort_by_key(|k| (rows[k].offset, *k));
-    let mut out: Vec<Vec<u8>> = vec![PACK_MAGIC.to_vec()];
+    let mut out = PACK_MAGIC.to_vec();
     let mut done: HashMap<(u64, u32), u64> = HashMap::new();
     let mut new_rows: HashMap<Key, Row> = HashMap::new();
-    let mut sizes: Vec<u64> = Vec::new();
     let mut flushed = 0u64;
     let mut part_idx = 0usize;
     let flush = |idx: usize, buf: &[u8]| -> Result<(), String> { std::fs::write(dst.join(part_name(idx)), buf).map_err(|e| e.to_string()) };
@@ -665,15 +664,14 @@ pub fn split_dir(src: &Path, dst: &Path, max_part: u64) -> Result<(usize, usize)
                 if PACK_MAGIC.len() as u64 + b.len() as u64 > max_part {
                     return Err(format!("part size {max_part} is below one blob"));
                 }
-                if out[0].len() as u64 + b.len() as u64 > max_part {
-                    flush(part_idx, &out[0])?;
-                    flushed += out[0].len() as u64;
-                    sizes.push(out[0].len() as u64);
+                if out.len() as u64 + b.len() as u64 > max_part {
+                    flush(part_idx, &out)?;
+                    flushed += out.len() as u64;
                     part_idx += 1;
-                    out[0] = PACK_MAGIC.to_vec();
+                    out = PACK_MAGIC.to_vec();
                 }
-                let g = flushed + out[0].len() as u64;
-                out[0].extend_from_slice(&b);
+                let g = flushed + out.len() as u64;
+                out.extend_from_slice(&b);
                 done.insert((r.offset, r.len), g);
                 g
             }
@@ -681,10 +679,9 @@ pub fn split_dir(src: &Path, dst: &Path, max_part: u64) -> Result<(usize, usize)
         r.offset = g;
         new_rows.insert(k, r);
     }
-    flush(part_idx, &out[0])?;
-    sizes.push(out[0].len() as u64);
+    flush(part_idx, &out)?;
     std::fs::write(dst.join(INDEX), compact(&new_rows)).map_err(|e| e.to_string())?;
-    Ok((new_rows.len(), sizes.len()))
+    Ok((new_rows.len(), part_idx + 1))
 }
 
 fn read_index(dir: &Path, pack_len: u64) -> Result<(HashMap<Key, Row>, Loaded), String> {
@@ -726,24 +723,6 @@ impl Lru {
     }
 }
 
-/// The capture folder as the browser sees it: the index rows and a few decoded pictures.
-fn load_sibling_cutout(dir: &Path) -> (Option<PathBuf>, HashMap<Key, Row>) {
-    let Some(cdir) = dir.parent().map(|p| p.join(CUTOUT_DIR)) else {
-        return (None, HashMap::new());
-    };
-    if cdir == dir || !cdir.is_dir() {
-        return (None, HashMap::new());
-    }
-    let pack_len = pack_total_len(&cdir);
-    if pack_len == 0 {
-        return (None, HashMap::new());
-    }
-    match read_index(&cdir, pack_len) {
-        Ok((rows, _)) if !rows.is_empty() => (Some(cdir), rows),
-        _ => (None, HashMap::new()),
-    }
-}
-
 /// What the decoded-picture cache says about a key.
 enum Hit {
     Bad,
@@ -751,30 +730,47 @@ enum Hit {
     Miss,
 }
 
-pub struct CaptureCache {
-    dir: PathBuf,
-    cutout_dir: Option<PathBuf>,
+struct Shelf {
     packs: PackSet,
-    cutout_packs: Option<PackSet>,
     rows: RwLock<HashMap<Key, Row>>,
-    cutout_rows: RwLock<HashMap<Key, Row>>,
+}
+
+impl Shelf {
+    fn new(dir: &Path, rows: HashMap<Key, Row>) -> Shelf {
+        Shelf { packs: PackSet::open(dir), rows: RwLock::new(rows) }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.read().map_or(0, |r| r.len())
+    }
+
+    fn ok_since(&self, k: Key) -> Option<u64> {
+        self.rows.read().ok()?.get(&k).filter(|r| r.qc == Qc::Ok).map(|r| r.captured)
+    }
+}
+
+fn card_picture(r: &Row, px: Arc<[u8]>) -> Picture {
+    Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None }
+}
+
+/// The capture folder as the browser sees it: the index rows and a few decoded pictures.
+pub struct CaptureCache {
+    raw: Shelf,
+    cutout: Option<Shelf>,
     lru: Mutex<Lru>,
 }
 
 impl CaptureCache {
     pub fn new(dir: &Path, rows: HashMap<Key, Row>) -> CaptureCache {
-        let (cutout_dir, cutout_rows) = load_sibling_cutout(dir);
-        let packs = PackSet::open(dir);
-        let cutout_packs = cutout_dir.as_ref().map(|d| PackSet::open(d));
-        CaptureCache {
-            dir: dir.to_path_buf(),
-            cutout_dir,
-            packs,
-            cutout_packs,
-            rows: RwLock::new(rows),
-            cutout_rows: RwLock::new(cutout_rows),
-            lru: Mutex::new(Lru::default()),
-        }
+        let cutout = dir.parent().map(|p| p.join(CUTOUT_DIR)).filter(|c| c != dir && c.is_dir()).and_then(|c| {
+            let len = pack_total_len(&c);
+            if len == 0 {
+                return None;
+            }
+            let (rows, _) = read_index(&c, len).ok()?;
+            (!rows.is_empty()).then(|| Shelf::new(&c, rows))
+        });
+        CaptureCache { raw: Shelf::new(dir, rows), cutout, lru: Mutex::new(Lru::default()) }
     }
 
     /// Reads the folder without writing anything (a missing folder is an empty cache).
@@ -785,11 +781,11 @@ impl CaptureCache {
     }
 
     pub fn cutout_len(&self) -> usize {
-        self.cutout_rows.read().map_or(0, |r| r.len())
+        self.cutout.as_ref().map_or(0, Shelf::len)
     }
 
     pub fn len(&self) -> usize {
-        self.rows.read().map_or(0, |r| r.len())
+        self.raw.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -797,23 +793,23 @@ impl CaptureCache {
     }
 
     pub fn keys(&self) -> Vec<Key> {
-        self.rows.read().map_or(Vec::new(), |r| r.keys().copied().collect())
+        self.raw.rows.read().map_or(Vec::new(), |r| r.keys().copied().collect())
     }
 
     pub fn row(&self, k: Key) -> Option<Row> {
-        self.rows.read().ok()?.get(&k).cloned()
+        self.raw.rows.read().ok()?.get(&k).cloned()
     }
 
     /// A new or replaced capture (its blob and line are durable): the next `picture_for` reads it.
     pub fn insert(&self, r: Row) {
         let k = r.key();
-        if let Ok(mut rows) = self.rows.write() {
+        if let Ok(mut rows) = self.raw.rows.write() {
             if rows.len() < MAX_ROWS || rows.contains_key(&k) {
                 rows.insert(k, r);
             }
         }
         // A freshly captured card supersedes any older cutout until `cards-cutout.py` runs again.
-        if let Ok(mut crows) = self.cutout_rows.write() {
+        if let Some(Ok(mut crows)) = self.cutout.as_ref().map(|c| c.rows.write()) {
             crows.remove(&k);
         }
         if let Ok(mut l) = self.lru.lock() {
@@ -824,51 +820,29 @@ impl CaptureCache {
 
     /// Index-only check: true when `k` has an `Ok` capture in either the cutout or raw index (no disk I/O, no LRU).
     pub fn has_ok(&self, k: Key) -> bool {
-        if self.cutout_dir.is_some()
-            && self.cutout_rows.read().is_ok_and(|rows| rows.get(&k).is_some_and(|r| r.qc == Qc::Ok))
-        {
-            return true;
-        }
-        self.rows.read().is_ok_and(|rows| rows.get(&k).is_some_and(|r| r.qc == Qc::Ok))
+        self.cutout.as_ref().is_some_and(|c| c.ok_since(k).is_some()) || self.raw.ok_since(k).is_some()
     }
 
     /// The capture of `k` as a card picture, when its check passed and its blob reads, hashes and decodes.
     /// Prefers the background-removed cutout when present in the sibling `villain-wear-captures-cutout` folder
     /// and at least as recent as the raw capture.
     pub fn picture_for(&self, k: Key) -> Option<Picture> {
-        let raw_captured = self.rows.read().ok().and_then(|rows| rows.get(&k).filter(|r| r.qc == Qc::Ok).map(|r| r.captured));
-        if let Some(cdir) = &self.cutout_dir {
-            let mut crow = None;
-            if let Ok(rows) = self.cutout_rows.read() {
-                if let Some(r) = rows.get(&k).filter(|r| r.qc == Qc::Ok && raw_captured.is_none_or(|ts| r.captured >= ts)) {
-                    if let Hit::Px(px) = self.lru_hit(k, false) {
-                        return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None });
-                    }
-                    crow = Some(r.clone());
-                }
-            }
-            if let Some(r) = crow {
-                if let Some(px) = self.pixels_from(cdir, &r, false) {
-                    return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None });
-                }
-            }
-        }
+        let raw_at = self.raw.ok_since(k);
+        self.cutout.as_ref().and_then(|c| self.shown(c, k, raw_at, false)).or_else(|| self.shown(&self.raw, k, None, true))
+    }
+
+    fn shown(&self, shelf: &Shelf, k: Key, since: Option<u64>, mark_bad: bool) -> Option<Picture> {
         let r = {
-            let rows = self.rows.read().ok()?;
-            let r = rows.get(&k)?;
-            if r.qc != Qc::Ok {
-                return None;
-            }
+            let rows = shelf.rows.read().ok()?;
+            let r = rows.get(&k).filter(|r| r.qc == Qc::Ok && since.is_none_or(|t| r.captured >= t))?;
             // a decoded picture is usually there already: no copy of the row then
-            match self.lru_hit(k, true) {
+            match self.lru_hit(k, mark_bad) {
                 Hit::Bad => return None,
-                Hit::Px(px) => return Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None }),
-                Hit::Miss => {}
+                Hit::Px(px) => return Some(card_picture(r, px)),
+                Hit::Miss => r.clone(),
             }
-            r.clone()
         };
-        let px = self.pixels_from(&self.dir, &r, true)?;
-        Some(Picture { head_framed: head_framed(&r.view, r.captured), img: CardImg { w: r.w, h: r.h, rgba: px }, kind: ImageKind::GarmentIcon, shared_from: None, verified: true, mesh_only: false, suspect: false, sock: None })
+        self.decode(shelf, &r, mark_bad).map(|px| card_picture(&r, px))
     }
 
     /// The cached pixels of `k` (touched as most recently used), or that it is known bad, or neither.
@@ -886,16 +860,10 @@ impl CaptureCache {
         }
     }
 
-    fn pixels_from(&self, dir: &Path, r: &Row, mark_bad: bool) -> Option<Arc<[u8]>> {
+    fn decode(&self, shelf: &Shelf, r: &Row, mark_bad: bool) -> Option<Arc<[u8]>> {
         let k = r.key();
-        match self.lru_hit(k, mark_bad) {
-            Hit::Bad => return None,
-            Hit::Px(px) => return Some(px),
-            Hit::Miss => {}
-        }
         let decoded = (|| {
-            let set = if self.cutout_dir.as_deref() == Some(dir) { self.cutout_packs.as_ref()? } else { &self.packs };
-            let b = set.read(r.offset, r.len as usize)?;
+            let b = shelf.packs.read(r.offset, r.len as usize)?;
             if sha256::sha256(&b) != r.sha256 {
                 return None;
             }
@@ -1259,7 +1227,6 @@ mod tests {
         let (w, h, d) = decode_blob(&blob).unwrap();
         assert_eq!((w, h), (CARD_W, CARD_H));
         assert_eq!(d, back);
-        eprintln!("bc1+deflate photo-like 96x120: {} bytes (raw BC1 {}), mean err {mean:.2}, max {max}", blob.len(), CARD_W * CARD_H / 2);
     }
 
     /// A cut-out capture (tools/cards-cutout.py: background texels BC1-transparent) decodes with alpha 0 there and is

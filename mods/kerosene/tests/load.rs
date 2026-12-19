@@ -13,7 +13,6 @@ use pengvin_mod::{
     ABI_VERSION, EntryFn, HostApi, ModCallbacks, Utf8,
     hooks::{MemoryApi, NativesApi},
     input::{InputApi, Pad, PadVendor},
-    overlay::{MeshVertex, Overlay},
 };
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -78,9 +77,6 @@ static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Faults PengVIn's router (here: the stand-in below) was handed.
 static ROUTED: AtomicUsize = AtomicUsize::new(0);
-static OVERLAY_RECTS: AtomicUsize = AtomicUsize::new(0);
-static OVERLAY_TEXTS: AtomicUsize = AtomicUsize::new(0);
-
 fn missing() -> ! {
     eprintln!("the port called a host function the stand-in does not provide");
     std::process::abort()
@@ -227,231 +223,6 @@ fn mock_host_api(
             window_focused: input_window_focused,
         });
         h.assume_init()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-mod mock_overlay_fns {
-    use super::*;
-
-    pub unsafe extern "C" fn rect(
-        _: usize,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-    ) {
-        OVERLAY_RECTS.fetch_add(1, SeqCst);
-    }
-    pub unsafe extern "C" fn outline(
-        _: usize,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-    ) {
-    }
-    pub unsafe extern "C" fn line(
-        _: usize,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-    ) {
-    }
-    pub unsafe extern "C" fn text(
-        _: usize,
-        _: f32,
-        _: f32,
-        _: Utf8,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: i32,
-    ) {
-        OVERLAY_TEXTS.fetch_add(1, SeqCst);
-    }
-    pub unsafe extern "C" fn measure(_: usize, _: Utf8, _: f32, _: *mut f32, _: *mut f32) {}
-    pub unsafe extern "C" fn image(
-        _: usize,
-        _: Utf8,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-    ) -> i32 {
-        1
-    }
-    pub unsafe extern "C" fn push_clip(_: usize, _: f32, _: f32, _: f32, _: f32) {}
-    pub unsafe extern "C" fn pop_clip(_: usize) {}
-    pub unsafe extern "C" fn canvas_create(_: usize, _: u32, _: u32) -> u32 {
-        0
-    }
-    pub unsafe extern "C" fn canvas_update(
-        _: usize,
-        _: u32,
-        _: *const u8,
-        _: usize,
-        _: u32,
-    ) -> i32 {
-        0
-    }
-    pub unsafe extern "C" fn canvas_draw(
-        _: usize,
-        _: u32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-    ) -> i32 {
-        0
-    }
-    pub unsafe extern "C" fn canvas_destroy(_: usize, _: u32) {}
-    pub unsafe extern "C" fn image_release(_: usize, _: Utf8) -> i32 {
-        0
-    }
-    pub unsafe extern "C" fn image_load_memory(
-        _: usize,
-        _: u64,
-        _: *const u8,
-        _: usize,
-        _: *mut u32,
-        _: *mut u32,
-    ) -> i32 {
-        0
-    }
-    pub unsafe extern "C" fn image_draw_memory(
-        _: usize,
-        _: u64,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: i32,
-    ) -> i32 {
-        0
-    }
-    pub unsafe extern "C" fn image_release_memory(_: usize, _: u64) -> i32 {
-        0
-    }
-    pub unsafe extern "C" fn canvas_update_rect(
-        _: usize,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: *const u8,
-        _: usize,
-        _: u32,
-    ) -> i32 {
-        0
-    }
-    pub unsafe extern "C" fn circle(
-        _: usize,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-    ) {
-    }
-    pub unsafe extern "C" fn triangle(
-        _: usize,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-    ) {
-    }
-    pub unsafe extern "C" fn rect_gradient(
-        _: usize,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: *const [f32; 4],
-    ) {
-    }
-    pub unsafe extern "C" fn draw_mesh(
-        _: usize,
-        _: u32,
-        _: *const MeshVertex,
-        _: usize,
-        _: *const u32,
-        _: usize,
-    ) {
-    }
-}
-
-fn mock_overlay(width: f32, height: f32) -> Overlay {
-    Overlay {
-        size: size_of::<Overlay>() as u32,
-        ctx: 0,
-        width,
-        height,
-        rect: mock_overlay_fns::rect,
-        outline: mock_overlay_fns::outline,
-        line: mock_overlay_fns::line,
-        text: mock_overlay_fns::text,
-        measure: mock_overlay_fns::measure,
-        image: mock_overlay_fns::image,
-        push_clip: mock_overlay_fns::push_clip,
-        pop_clip: mock_overlay_fns::pop_clip,
-        canvas_create: mock_overlay_fns::canvas_create,
-        canvas_update: mock_overlay_fns::canvas_update,
-        canvas_draw: mock_overlay_fns::canvas_draw,
-        canvas_destroy: mock_overlay_fns::canvas_destroy,
-        image_add: mock_overlay_fns::image,
-        image_release: mock_overlay_fns::image_release,
-        image_load_memory: mock_overlay_fns::image_load_memory,
-        image_draw_memory: mock_overlay_fns::image_draw_memory,
-        image_release_memory: mock_overlay_fns::image_release_memory,
-        canvas_update_rect: mock_overlay_fns::canvas_update_rect,
-        canvas_draw_add: mock_overlay_fns::canvas_draw,
-        circle: mock_overlay_fns::circle,
-        triangle: mock_overlay_fns::triangle,
-        rect_gradient: mock_overlay_fns::rect_gradient,
-        draw_mesh: mock_overlay_fns::draw_mesh,
     }
 }
 
@@ -667,17 +438,11 @@ fn the_port_loads_once_guards_its_own_faults_and_runs_scripts_across_threads() {
     })
     .join()
     .unwrap();
-    // SAFETY: release F4 and replay committed 2D primitives onto a mock Overlay.
-    unsafe {
-        let _ = on_key(user, 0x73, false, 0, 0);
-        let surface = mock_overlay(1280.0, 720.0);
-        overlay(user, &raw const surface);
-    }
-    assert!(
-        OVERLAY_RECTS.load(SeqCst) > 0 || OVERLAY_TEXTS.load(SeqCst) > 0,
-        "opening the menu with F4 emitted no overlay primitives: {}",
-        log_lines()
-    );
+    unsafe { on_key(user, 0x73, false, 0, 0) };
+    let frame = pengvin_canvas::ModCanvas::default()
+        .render((1280, 720), |surface| unsafe { overlay(user, surface) })
+        .unwrap_or_else(|| panic!("no menu after F4: {}", log_lines()));
+    assert!(frame.pixels.iter().any(|p| p[3] > 0));
 
     // Clean shutdown: Kerosene detaches and cancels all script fibers.
     // SAFETY: final lifecycle call before `host` drops.

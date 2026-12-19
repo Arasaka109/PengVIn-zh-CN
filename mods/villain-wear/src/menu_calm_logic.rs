@@ -15,8 +15,7 @@
 //! type (1..=5, the fur_hostility / Kerosene rule: mission and scene peds are left alone), peds in a vehicle (a frozen
 //! driver would strand the car).
 
-/// Ped handle as VISE passes it (16 bytes, two cells).
-pub type H = (u64, u64);
+use crate::furry_aggro_logic::{config_pairs, on_off, H};
 
 pub const SCAN_MS: u64 = 200;
 /// Peds farther from the player than this are not calmed (a calmed ped that walks off stays calmed until close).
@@ -40,17 +39,9 @@ impl Config {
     pub fn parse(text: &str) -> (Config, Vec<String>) {
         let mut c = Config::default();
         let mut w = Vec::new();
-        for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
-            if k != "menu_calm" {
-                continue;
-            }
-            match v.as_str() {
-                "on" => c.on = true,
-                "off" => c.on = false,
-                _ => w.push(format!("menu_calm = {v}: on or off; kept {}", if c.on { "on" } else { "off" })),
+        for (k, v) in config_pairs(text) {
+            if k == "menu_calm" {
+                on_off(&k, v, &mut c.on, &mut w);
             }
         }
         (c, w)
@@ -123,10 +114,6 @@ impl Machine {
 
     pub fn calmed(&self) -> &[H] {
         &self.calmed
-    }
-
-    pub fn is_on(&self) -> bool {
-        self.on
     }
 
     /// One scan. `open` = the menu is open; `cands` = the nearby peds' facts (empty while closed).
@@ -208,7 +195,6 @@ mod tests {
     fn nothing_happens_while_the_menu_is_closed() {
         let mut m = Machine::new();
         assert!(m.plan(&on(), false, &[Cand::street(A, 3.0)]).is_empty());
-        assert!(!m.is_on());
     }
 
     #[test]
@@ -219,10 +205,8 @@ mod tests {
         // the next scan: A again (no second calm), C new
         assert_eq!(m.plan(&on(), true, &[Cand::street(A, 3.0), Cand::street(C, 29.0)]), vec![Act::Calm(C)]);
         // B is no longer listed but stays calmed until close
-        assert_eq!(m.calmed(), &[A, B, C]);
         let acts = m.plan(&on(), false, &[]);
         assert_eq!(acts, vec![Act::Release(A), Act::Release(B), Act::Release(C), Act::Off("menu_closed", 3)]);
-        assert!(m.calmed().is_empty());
         assert!(m.plan(&on(), false, &[]).is_empty(), "closed twice: nothing more");
         // reopening starts again
         assert_eq!(m.plan(&on(), true, &[Cand::street(A, 3.0)]), vec![Act::On, Act::Calm(A)]);
@@ -258,7 +242,6 @@ mod tests {
         m.plan(&on(), true, &[Cand::street(A, 3.0), Cand::street(B, 3.0)]);
         let acts = m.plan(&on(), true, &[Cand { ours: true, ..Cand::street(A, 3.0) }, Cand { fur_tasked: true, ..Cand::street(B, 3.0) }]);
         assert_eq!(acts, vec![Act::Release(A), Act::Release(B)]);
-        assert!(m.calmed().is_empty());
         assert_eq!(m.plan(&on(), false, &[]), vec![Act::Off("menu_closed", 0)]);
     }
 

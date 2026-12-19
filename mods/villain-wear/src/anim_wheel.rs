@@ -55,28 +55,7 @@ use crate::input::hooks;
 use crate::preview_copy::{handle_args, now_ms, player, H};
 use crate::vise_link::invoke;
 
-mod nat {
-    pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
-    pub const IS_PED_ON_FOOT: u64 = 0x4C80_A64D_FE01_1982;
-    pub const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
-    pub const IS_SCREEN_FADED_OUT: u64 = 0x20D0_07B8_0AB8_D37F;
-    pub const IS_PLAYER_SWITCH_IN_PROGRESS: u64 = 0xAD68_86E2_12DF_34E0;
-    pub const GET_PLAYER_INDEX: u64 = 0x26A8_372B_B81C_7A4F;
-    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
-    pub const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
-    pub const IS_PED_FALLING: u64 = 0x0E3B_205C_046D_5EFD;
-    pub const IS_ENTITY_IN_AIR: u64 = 0xB68D_FF49_7791_C813;
-    pub const IS_ENTITY_IN_WATER: u64 = 0x53BB_98DC_221A_3EDA;
-    pub const IS_PED_SWIMMING: u64 = 0xED6A_4B3D_621C_D89C;
-    pub const IS_PED_CLIMBING: u64 = 0xB740_19DC_AC17_34B0;
-    pub const IS_PED_JUMPING: u64 = 0xFF5F_4068_3125_43A6;
-    pub const IS_PED_IN_COMBAT: u64 = 0x9959_D871_B7A6_0E03;
-    pub const IS_PED_IN_MELEE_COMBAT: u64 = 0xE152_AEA6_B1DF_64D3;
-    pub const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
-    pub const IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D;
-    pub const IS_PLAYER_FREE_AIMING: u64 = 0xB41E_3162_6C90_6982;
-    pub const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
-}
+use crate::nat;
 
 /// While an animation plays (or the wheel is open): the player is checked this often.
 const CHECK_EVERY_MS: u64 = 250;
@@ -109,28 +88,6 @@ fn ask(r: Req) {
     if let Ok(mut q) = REQ.lock() {
         *q = Some(r);
     }
-}
-
-static OPENER_GATE: aw::AtomicChordGate = aw::AtomicChordGate::new();
-
-/// True when the standalone animation wheel is enabled and its configured gamepad opener chord is currently active
-/// (with its first button held before the rest).
-pub fn opener_pad_down(buttons: u16) -> bool {
-    if !ON.load(Acquire) {
-        return false;
-    }
-    CFG.get().is_some_and(|c| {
-        c.mode == Mode::Standalone && c.pad.is_some_and(|chord| OPENER_GATE.step_active(chord, buttons))
-    })
-}
-
-/// True when the animation wheel is enabled and its configured keyboard opener key is currently held.
-pub fn opener_key_down(down: &[u8]) -> bool {
-    if !ON.load(Acquire) {
-        return false;
-    }
-    CFG.get()
-        .is_some_and(|c| c.key.is_some_and(|vk| vk <= 255 && down.contains(&(vk as u8))))
 }
 
 pub fn configure(host: pengvin_mod::Host, cfg_text: &str, canvas: bool) {
@@ -603,22 +560,6 @@ pub fn game_axes_hidden() -> bool {
     GAME_ON.load(Relaxed) && hooks::now_ms() < HIDE_AXES_UNTIL.load(Relaxed)
 }
 
-/// XInput: hides from a filled XINPUT_STATE what our page uses.
-pub fn game_filter_xinput(b: &mut [u8]) {
-    if b.len() < cac_input_pure::xinput::STATE_SIZE {
-        return;
-    }
-    let hide = game_hidden_buttons();
-    if hide != 0 {
-        let o = cac_input_pure::xinput::GAMEPAD_OFF;
-        let w = u16::from_le_bytes([b[o], b[o + 1]]) & !hide;
-        b[o..o + 2].copy_from_slice(&w.to_le_bytes());
-    }
-    if game_axes_hidden() {
-        b[6..16].fill(0);
-    }
-}
-
 fn game_lb_held(now: u64) -> bool {
     GAME.lock().ok().and_then(|g| g.as_ref().map(|g| g.merge.get(now) & aw::pad::LB != 0)).unwrap_or(false)
 }
@@ -733,7 +674,7 @@ fn checks(me: H) -> aw::Checks {
         shooting: b(nat::IS_PED_SHOOTING, &h),
         aiming: b(nat::IS_PED_AIMING, &h),
         free_aiming: player.and_then(|p| b(nat::IS_PLAYER_FREE_AIMING, &[p])),
-        model_busy: crate::model_swap::BUSY.load(Relaxed),
+        model_busy: crate::model_swap::busy(),
     }
 }
 

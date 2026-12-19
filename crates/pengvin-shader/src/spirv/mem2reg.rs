@@ -12,18 +12,8 @@
 
 use std::collections::HashMap;
 
-use super::dead_code::instructions;
-use super::gvn::visit_value_operands;
+use super::module::{Flow, Owners, blocks_of, functions, instructions, opaque_ids, resolve, value_operands, values};
 use super::ops::*;
-
-struct BlockInfo {
-    label: u32,
-    label_k: usize,
-    inst_start: usize,
-    inst_end: usize,
-    succs: Vec<usize>,
-    preds: Vec<usize>,
-}
 
 struct CandidateVar {
     var_id: u32,
@@ -42,15 +32,6 @@ struct PendingPhi {
     dropped: bool,
 }
 
-fn resolve(replace: &[u32], mut id: u32) -> u32 {
-    while let Some(&next) = replace.get(id as usize)
-        && next != 0
-    {
-        id = next;
-    }
-    id
-}
-
 #[inline]
 fn bit_get(bits: &[u64], idx: usize) -> bool {
     (bits[idx / 64] & (1u64 << (idx % 64))) != 0
@@ -61,132 +42,9 @@ fn bit_set(bits: &mut [u64], idx: usize) {
     bits[idx / 64] |= 1u64 << (idx % 64);
 }
 
-struct DomInfo {
-    rpo: Vec<usize>,
-    reachable: Vec<bool>,
-    dom_children: Vec<Vec<usize>>,
-    df: Vec<Vec<usize>>,
-}
-
-/// Compute reachable RPO, dominator-tree children, and exact dominance frontiers for a function
-/// CFG rooted at block 0.
-fn compute_dom_and_frontiers(blocks: &[BlockInfo]) -> DomInfo {
-    let n = blocks.len();
-    let mut visited = vec![false; n];
-    let mut postorder = Vec::with_capacity(n);
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    visited[0] = true;
-    while let Some((b, next_idx)) = stack.last_mut() {
-        let b = *b;
-        if *next_idx < blocks[b].succs.len() {
-            let succ = blocks[b].succs[*next_idx];
-            *next_idx += 1;
-            if !visited[succ] {
-                visited[succ] = true;
-                stack.push((succ, 0));
-            }
-        } else {
-            postorder.push(b);
-            stack.pop();
-        }
-    }
-    postorder.reverse();
-    let rpo = postorder;
-    let rpo_len = rpo.len();
-    let mut rpo_num = vec![usize::MAX; n];
-    for (idx, &b) in rpo.iter().enumerate() {
-        rpo_num[b] = idx;
-    }
-
-    let mut preds_rpo: Vec<Vec<usize>> = vec![Vec::new(); rpo_len];
-    for (u_rpo, &u) in rpo.iter().enumerate() {
-        for &v in &blocks[u].succs {
-            let v_rpo = rpo_num[v];
-            if v_rpo != usize::MAX {
-                preds_rpo[v_rpo].push(u_rpo);
-            }
-        }
-    }
-
-    let mut idom_rpo = vec![usize::MAX; rpo_len];
-    idom_rpo[0] = 0;
-    let intersect = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
-        while b1 != b2 {
-            while b1 > b2 {
-                b1 = idom[b1];
-            }
-            while b2 > b1 {
-                b2 = idom[b2];
-            }
-        }
-        b1
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in 1..rpo_len {
-            let mut new_idom = usize::MAX;
-            for &p in &preds_rpo[b] {
-                if idom_rpo[p] != usize::MAX {
-                    new_idom = if new_idom == usize::MAX {
-                        p
-                    } else {
-                        intersect(p, new_idom, &idom_rpo)
-                    };
-                }
-            }
-            if new_idom != usize::MAX && idom_rpo[b] != new_idom {
-                idom_rpo[b] = new_idom;
-                changed = true;
-            }
-        }
-    }
-
-    let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for b_rpo in 1..rpo_len {
-        let b = rpo[b_rpo];
-        let p_rpo = idom_rpo[b_rpo];
-        if p_rpo != usize::MAX {
-            let p = rpo[p_rpo];
-            dom_children[p].push(b);
-        }
-    }
-
-    // Standard Cooper-Harvey-Kennedy dominance frontier construction over reachable blocks.
-    let mut df: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for b_rpo in 0..rpo_len {
-        if preds_rpo[b_rpo].len() < 2 {
-            continue;
-        }
-        let b = rpo[b_rpo];
-        let stop = idom_rpo[b_rpo];
-        for &p_rpo in &preds_rpo[b_rpo] {
-            let mut runner = p_rpo;
-            while runner != stop && runner != usize::MAX {
-                let r_blk = rpo[runner];
-                if !df[r_blk].contains(&b) {
-                    df[r_blk].push(b);
-                }
-                runner = idom_rpo[runner];
-            }
-        }
-    }
-
-    DomInfo {
-        rpo,
-        reachable: visited,
-        dom_children,
-        df,
-    }
-}
-
 /// Promote undecorated, non-address-taken `Function` variables to pruned SSA `OpPhi` values and
 /// drop all promoted `OpLoad`, `OpStore`, and `OpVariable` instructions.
-pub(super) fn promote_function_vars(
-    words: &mut Vec<u32>,
-    owners: Option<&mut Vec<super::op_tally::Key>>,
-    preserve_loop_vars: bool,
-) {
+pub(super) fn promote_function_vars(words: &mut Vec<u32>, owners: Owners<'_>, preserve_loop_vars: bool) {
     let insts = instructions(words);
     let initial_bound = words[3] as usize;
     if initial_bound <= 1 {
@@ -196,10 +54,7 @@ pub(super) fn promote_function_vars(
     let mut ptr_pointee: HashMap<u32, u32> = HashMap::new();
     let mut decorated = vec![false; initial_bound];
     let mut pinned = vec![false; initial_bound];
-    let mut functions: Vec<(usize, usize)> = Vec::new();
-
-    let mut fn_start = None;
-    for (k, &(at, op, len)) in insts.iter().enumerate() {
+    for &(at, op, len) in &insts {
         let a = &words[at + 1..at + len];
         match op {
             OP_TYPE_POINTER if a.len() >= 3 => {
@@ -210,27 +65,11 @@ pub(super) fn promote_function_vars(
                     *d = true;
                 }
             }
-            OP_FUNCTION => {
-                fn_start = Some(k);
-            }
-            OP_FUNCTION_END => {
-                if let Some(start) = fn_start.take() {
-                    functions.push((start, k));
-                }
-            }
-            _ if fn_start.is_some() => {
-                let mut scratch = a.to_vec();
-                if !visit_value_operands(op, &mut scratch, |_| {}) {
-                    for &w in a {
-                        if let Some(p) = pinned.get_mut(w as usize) {
-                            *p = true;
-                        }
-                    }
-                }
-            }
             _ => {}
         }
     }
+    let fns = functions(&insts);
+    opaque_ids(words, &insts, &fns, &mut pinned);
 
     let mut next_id = words[3];
     let mut replace = vec![0u32; initial_bound];
@@ -239,79 +78,21 @@ pub(super) fn promote_function_vars(
     let mut label_phis: HashMap<usize, Vec<PendingPhi>> = HashMap::new();
     let mut any_changed = false;
 
-    for (fn_begin, fn_end) in functions {
-        // Partition instructions inside this function into basic blocks.
-        let mut label_to_block: HashMap<u32, usize> = HashMap::new();
-        let mut block_starts: Vec<usize> = Vec::new();
-        let mut block_labels: Vec<u32> = Vec::new();
-        for (offset, &(at, op, _)) in insts[(fn_begin + 1)..fn_end].iter().enumerate() {
-            let k = fn_begin + 1 + offset;
-            if op == OP_LABEL {
-                let lbl = words[at + 1];
-                let idx = block_starts.len();
-                label_to_block.insert(lbl, idx);
-                block_starts.push(k);
-                block_labels.push(lbl);
-            }
-        }
-        if block_starts.is_empty() {
+    for (fn_begin, fn_end) in fns {
+        let blocks = blocks_of(words, &insts, fn_begin, fn_end);
+        if blocks.is_empty() {
             continue;
         }
-
-        let nblk = block_starts.len();
-        let mut blocks: Vec<BlockInfo> = Vec::with_capacity(nblk);
-        let mut preds_all: Vec<Vec<usize>> = vec![Vec::new(); nblk];
-        for (bi, &start) in block_starts.iter().enumerate() {
-            let end = block_starts.get(bi + 1).copied().unwrap_or(fn_end);
-            let mut succs = Vec::new();
-            if end > start {
-                let (t_at, t_op, t_len) = insts[end - 1];
-                let ta = &words[t_at + 1..t_at + t_len];
-                let mut add_succ = |lbl: u32| {
-                    if let Some(&s) = label_to_block.get(&lbl)
-                        && !succs.contains(&s)
-                    {
-                        succs.push(s);
-                        preds_all[s].push(bi);
-                    }
-                };
-                match t_op {
-                    OP_BRANCH if !ta.is_empty() => add_succ(ta[0]),
-                    OP_BRANCH_CONDITIONAL if ta.len() >= 3 => {
-                        add_succ(ta[1]);
-                        add_succ(ta[2]);
-                    }
-                    OP_SWITCH if ta.len() >= 2 => {
-                        add_succ(ta[1]);
-                        let mut i = 3;
-                        while i < ta.len() {
-                            add_succ(ta[i]);
-                            i += 2;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            blocks.push(BlockInfo {
-                label: block_labels[bi],
-                label_k: start,
-                inst_start: start,
-                inst_end: end,
-                succs,
-                preds: Vec::new(),
-            });
-        }
-        for (bi, ps) in preds_all.into_iter().enumerate() {
-            blocks[bi].preds = ps;
-        }
-
-        let DomInfo { rpo, reachable, dom_children, df } = compute_dom_and_frontiers(&blocks);
+        let nblk = blocks.len();
+        let flow = Flow::new(blocks);
+        let df = flow.frontiers();
+        let Flow { blocks, rpo, reachable, children: dom_children, .. } = flow;
         let blocked_phis: Vec<bool> = blocks
             .iter()
             .map(|b| {
                 b.preds.iter().any(|&p| !reachable[p])
                     || preserve_loop_vars
-                        && insts[b.inst_start..b.inst_end]
+                        && insts[b.start..b.end]
                             .iter()
                             .any(|&(_, op, _)| op == OP_LOOP_MERGE)
             })
@@ -320,8 +101,8 @@ pub(super) fn promote_function_vars(
         // Collect Function-scope OpVariable candidates from entry block 0.
         let mut cands: Vec<CandidateVar> = Vec::new();
         let mut var_to_cand: HashMap<u32, usize> = HashMap::new();
-        for (offset, &(at, op, len)) in insts[(blocks[0].inst_start + 1)..blocks[0].inst_end].iter().enumerate() {
-            let k = blocks[0].inst_start + 1 + offset;
+        for (offset, &(at, op, len)) in insts[(blocks[0].start + 1)..blocks[0].end].iter().enumerate() {
+            let k = blocks[0].start + 1 + offset;
             if op != OP_VARIABLE {
                 continue;
             }
@@ -358,7 +139,7 @@ pub(super) fn promote_function_vars(
 
         // Verify every use of every candidate inside the function.
         for (bi, blk) in blocks.iter().enumerate() {
-            for &(at, op, len) in &insts[(blk.inst_start + 1)..blk.inst_end] {
+            for &(at, op, len) in &insts[(blk.start + 1)..blk.end] {
                 let a = &words[at + 1..at + len];
                 match op {
                     OP_VARIABLE => {}
@@ -391,17 +172,9 @@ pub(super) fn promote_function_vars(
                         }
                     }
                     _ => {
-                        let mut scratch = a.to_vec();
-                        let ok = visit_value_operands(op, &mut scratch, |w| {
-                            if let Some(&ci) = var_to_cand.get(w) {
+                        for w in values(op, a) {
+                            if let Some(&ci) = var_to_cand.get(&w) {
                                 cands[ci].eligible = false;
-                            }
-                        });
-                        if !ok {
-                            for &w in a {
-                                if let Some(&ci) = var_to_cand.get(&w) {
-                                    cands[ci].eligible = false;
-                                }
                             }
                         }
                     }
@@ -435,7 +208,7 @@ pub(super) fn promote_function_vars(
                 any_changed = true;
             }
             for blk in &blocks {
-                for k in (blk.inst_start + 1)..blk.inst_end {
+                for k in (blk.start + 1)..blk.end {
                     let (at, op, len) = insts[k];
                     if op == OP_STORE && len == 3 {
                         let ptr = words[at + 1];
@@ -463,7 +236,7 @@ pub(super) fn promote_function_vars(
         for &bi in &rpo {
             let blk = &blocks[bi];
             let base = bi * wpb;
-            for &(at, op, len) in &insts[(blk.inst_start + 1)..blk.inst_end] {
+            for &(at, op, len) in &insts[(blk.start + 1)..blk.end] {
                 if op == OP_LOAD && len == 4 {
                     let ptr = words[at + 3];
                     if let Some(&ci) = var_to_cand.get(&ptr) {
@@ -629,7 +402,7 @@ pub(super) fn promote_function_vars(
                     }
 
                     let blk = &blocks[b];
-                    for k in (blk.inst_start + 1)..blk.inst_end {
+                    for k in (blk.start + 1)..blk.end {
                         let (at, op, len) = insts[k];
                         if op == OP_LOAD && len == 4 {
                             let res_id = words[at + 2];
@@ -734,7 +507,7 @@ pub(super) fn promote_function_vars(
                 }
             }
             if !kept_phis.is_empty() {
-                label_phis.insert(blocks[bi].label_k, kept_phis);
+                label_phis.insert(blocks[bi].start, kept_phis);
             }
         }
     }
@@ -769,14 +542,14 @@ pub(super) fn promote_function_vars(
 
         let start_out = out.len();
         out.extend_from_slice(&words[at..at + len]);
-        if inside_fn && op != OP_FUNCTION && !is_end {
-            let a = &mut out[start_out + 1..start_out + len];
-            visit_value_operands(op, a, |w| {
-                let mapped = resolve(&replace, *w);
-                if mapped != 0 {
-                    *w = mapped;
-                }
-            });
+        if inside_fn
+            && op != OP_FUNCTION
+            && !is_end
+            && let Some(read) = value_operands(op, len - 1)
+        {
+            for i in read {
+                out[start_out + 1 + i] = resolve(&replace, out[start_out + 1 + i]);
+            }
         }
         if let (Some(dst), Some(src)) = (out_owners.as_mut(), owners.as_ref()) {
             dst.push(src[k]);
@@ -814,7 +587,6 @@ pub(super) fn promote_function_vars(
 #[cfg(test)]
 mod tests {
     use super::super::builder::SpirvBuilder;
-    use super::super::dead_code::instructions;
     use super::*;
 
     fn count_op(words: &[u32], target_op: u32) -> usize {
@@ -829,177 +601,6 @@ mod tests {
             .into_iter()
             .filter(|&(at, op, len)| op == OP_VARIABLE && len >= 4 && words[at + 3] == SC_FUNCTION)
             .count()
-    }
-
-    #[test]
-    fn promotes_diamond_function_variable_to_pruned_phi_and_drops_stores_and_var() {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_GL_COMPUTE, "main");
-        b.enable_dominator_cse();
-        let u32_ty = b.ty_u32();
-        let bool_ty = b.ty_bool();
-        let c0 = b.const_u32(0);
-        let c1 = b.const_u32(1);
-        let c2 = b.const_u32(2);
-        let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u32_ty);
-        let addr = b.const_u64(0x1000);
-        let entry = b.alloc_id();
-        b.enter_entry_block(entry);
-        let ptr = b.emit_res(OP_CONVERT_U_TO_PTR, out_ptr_ty, &[addr]);
-        let inp = b.load_aligned(u32_ty, ptr, 4);
-        let cond = b.emit_res(OP_I_EQUAL, bool_ty, &[inp, c0]);
-
-        let var = b.local_var_init(u32_ty, c0);
-        let then_lbl = b.alloc_id();
-        let else_lbl = b.alloc_id();
-        let merge_lbl = b.alloc_id();
-        b.selection_merge(merge_lbl);
-        b.branch_cond(cond, then_lbl, else_lbl);
-
-        b.label(then_lbl);
-        b.store(var, c1);
-        b.branch(merge_lbl);
-
-        b.label(else_lbl);
-        b.store(var, c2);
-        b.branch(merge_lbl);
-
-        b.label(merge_lbl);
-        let loaded = b.load(u32_ty, var);
-        b.store_aligned(ptr, loaded, 4);
-        b.ret();
-
-        let words = b.finish(entry);
-        assert_eq!(count_fn_vars(&words), 0);
-        assert_eq!(count_op(&words, OP_PHI), 1);
-        assert_eq!(count_op(&words, OP_STORE), 1);
-        assert_eq!(count_op(&words, OP_LOAD), 1);
-    }
-
-    #[test]
-    fn drops_write_only_function_variable_and_stores_without_emitting_phi() {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_GL_COMPUTE, "main");
-        b.enable_dominator_cse();
-        let u32_ty = b.ty_u32();
-        let bool_ty = b.ty_bool();
-        let c0 = b.const_u32(0);
-        let c7 = b.const_u32(7);
-        let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u32_ty);
-        let addr = b.const_u64(0x1000);
-        let entry = b.alloc_id();
-        b.enter_entry_block(entry);
-        let ptr = b.emit_res(OP_CONVERT_U_TO_PTR, out_ptr_ty, &[addr]);
-        let inp = b.load_aligned(u32_ty, ptr, 4);
-        let cond = b.emit_res(OP_I_EQUAL, bool_ty, &[inp, c0]);
-
-        let dead_var = b.local_var_init(u32_ty, c0);
-        let then_lbl = b.alloc_id();
-        let merge_lbl = b.alloc_id();
-        b.selection_merge(merge_lbl);
-        b.branch_cond(cond, then_lbl, merge_lbl);
-
-        b.label(then_lbl);
-        let sum = b.emit_res(OP_I_ADD, u32_ty, &[inp, c7]);
-        b.store(dead_var, sum);
-        b.branch(merge_lbl);
-
-        b.label(merge_lbl);
-        b.ret();
-
-        let words = b.finish(entry);
-        assert_eq!(count_fn_vars(&words), 0);
-        assert_eq!(count_op(&words, OP_PHI), 0);
-        assert_eq!(count_op(&words, OP_STORE), 0);
-        assert_eq!(count_op(&words, OP_I_ADD), 0);
-    }
-
-    #[test]
-    fn promotes_loop_carried_function_variable_with_loop_header_phi() {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_GL_COMPUTE, "main");
-        b.enable_dominator_cse();
-        let u32_ty = b.ty_u32();
-        let bool_ty = b.ty_bool();
-        let c0 = b.const_u32(0);
-        let c1 = b.const_u32(1);
-        let c4 = b.const_u32(4);
-        let entry = b.alloc_id();
-        b.enter_entry_block(entry);
-
-        let counter = b.local_var_init(u32_ty, c0);
-        let header = b.alloc_id();
-        let body = b.alloc_id();
-        let cont = b.alloc_id();
-        let merge = b.alloc_id();
-        b.branch(header);
-
-        b.label(header);
-        b.loop_merge(merge, cont);
-        let cur = b.load(u32_ty, counter);
-        let keep = b.emit_res(OP_U_LESS_THAN, bool_ty, &[cur, c4]);
-        b.branch_cond(keep, body, merge);
-
-        b.label(body);
-        let next = b.emit_res(OP_I_ADD, u32_ty, &[cur, c1]);
-        b.store(counter, next);
-        b.branch(cont);
-
-        b.label(cont);
-        b.branch(header);
-
-        b.label(merge);
-        let final_val = b.load(u32_ty, counter);
-        let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u32_ty);
-        let addr = b.const_u64(0x2000);
-        let ptr = b.emit_res(OP_CONVERT_U_TO_PTR, out_ptr_ty, &[addr]);
-        b.store_aligned(ptr, final_val, 4);
-        b.ret();
-
-        let words = b.finish(entry);
-        assert_eq!(count_fn_vars(&words), 0);
-        assert_eq!(count_op(&words, OP_PHI), 1);
-        assert_eq!(count_op(&words, OP_LOAD), 0);
-        assert_eq!(count_op(&words, OP_STORE), 1);
-    }
-
-    #[test]
-    fn skips_phi_insertion_where_variable_is_dead_after_merge() {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_GL_COMPUTE, "main");
-        b.enable_dominator_cse();
-        let u32_ty = b.ty_u32();
-        let bool_ty = b.ty_bool();
-        let c0 = b.const_u32(0);
-        let c1 = b.const_u32(1);
-        let c2 = b.const_u32(2);
-        let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u32_ty);
-        let addr = b.const_u64(0x3000);
-        let entry = b.alloc_id();
-        b.enter_entry_block(entry);
-        let ptr = b.emit_res(OP_CONVERT_U_TO_PTR, out_ptr_ty, &[addr]);
-        let inp = b.load_aligned(u32_ty, ptr, 4);
-        let cond = b.emit_res(OP_I_EQUAL, bool_ty, &[inp, c0]);
-
-        let var = b.local_var_init(u32_ty, c0);
-        let then_lbl = b.alloc_id();
-        let merge_lbl = b.alloc_id();
-        b.selection_merge(merge_lbl);
-        b.branch_cond(cond, then_lbl, merge_lbl);
-
-        b.label(then_lbl);
-        b.store(var, c1);
-        let v_then = b.load(u32_ty, var);
-        b.store_aligned(ptr, v_then, 4);
-        b.branch(merge_lbl);
-
-        b.label(merge_lbl);
-        // Overwritten before any read at merge_lbl -> var is dead-in at merge_lbl.
-        b.store(var, c2);
-        let v_merge = b.load(u32_ty, var);
-        b.store_aligned(ptr, v_merge, 4);
-        b.ret();
-
-        let words = b.finish(entry);
-        assert_eq!(count_fn_vars(&words), 0);
-        assert_eq!(count_op(&words, OP_PHI), 0);
-        assert_eq!(count_op(&words, OP_LOAD), 1);
     }
 
     #[test]

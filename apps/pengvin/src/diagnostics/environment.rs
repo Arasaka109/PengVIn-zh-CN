@@ -136,7 +136,7 @@ pub(super) fn initial(session: &Session) -> Environment {
     let mut env = system(settings, plan.driver.family);
     env.memory_limit_mib = plan.scope.then_some(plan.memory_max_mib);
     env.mods = Some(settings.title.mods.as_ref().map_or(0, |path| {
-        pengvin_loader::mods::discover_packages(path)
+        pengvin_runtime::mods::discover_packages(path)
             .load_order
             .len()
             .min(u16::MAX as usize) as u16
@@ -159,7 +159,7 @@ pub fn manual(
         env.integrated = Some(adapter.integrated);
         env.vram_mib = u32::try_from(adapter.local_vram_mib).ok();
     }
-    if let Some(pengvin_loader::resolution::Output::Size(w, h)) = settings.display.output {
+    if let Some(pengvin_game::resolution::Output::Size(w, h)) = settings.display.output {
         env.output = Some([w, h]);
     }
     env.upscaler = label(settings.display.upscaler);

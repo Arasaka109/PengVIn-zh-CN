@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::{Acquire, Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
 use cac_body_pure::addon_panel::{self as ap, PanelSpec, PanelValues};
@@ -947,7 +947,7 @@ pub fn panels_menu_tick(is_female: bool) {
     if hooks.is_empty() {
         return;
     }
-    let model = crate::preview_copy::TARGET_MODEL.load(Acquire);
+    let model = crate::target::status().model;
     let tex_on = crate::host().is_some_and(|h| h.gpu_ext().tex_enabled());
     for h in hooks {
         let (ui_val, ui_hov) = {
@@ -995,7 +995,7 @@ pub fn panels_wear_save() {
     if hooks.is_empty() {
         return;
     }
-    let model = crate::preview_copy::TARGET_MODEL.load(Acquire);
+    let model = crate::target::status().model;
     for h in hooks {
         let val = {
             let mut g = ap::lock();

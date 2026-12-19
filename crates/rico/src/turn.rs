@@ -62,7 +62,7 @@ pub fn active() -> bool {
 
 pub fn owns_mouse() -> bool {
     active() && BASE.load(Ordering::Relaxed) != 0
-        && !crate::keyboard_events::LURING.load(Ordering::Relaxed)
+        && !crate::keyboard_events::capture().lure
 }
 
 /// `sens` is the run's mouse sensitivity (`input.mouse_sensitivity`): it scales the counts the camera turns by,
@@ -310,7 +310,7 @@ enum CameraExchange {
 
 pub fn request_player_look_snapshot() -> bool {
     if !BENCHMARK_CAMERA_BOUND.load(Ordering::Acquire)
-        || crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
+        || crate::keyboard_events::capture().vehicle
     {
         return false;
     }
@@ -375,7 +375,7 @@ fn exchange_player_look(s: usize) {
         return;
     }
     let mut exchange = BENCHMARK_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
-    let in_vehicle = crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed);
+    let in_vehicle = crate::keyboard_events::capture().vehicle;
     match &*exchange {
         CameraExchange::Capture if !in_vehicle => {
             // SAFETY: base_eval is reading the same live component before the title consumes it.
@@ -398,7 +398,7 @@ unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
     crate::keyboard_events::flush_pending_reorder_if_owner();
     let s = block.wrapping_sub(0x40);
     if VEHICLE_HOLDING.load(Ordering::Relaxed)
-        && crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
+        && crate::keyboard_events::capture().vehicle
         && !reveal_key_held()
         && player_look_state() == Some(s)
         && !title_steers()
@@ -607,7 +607,7 @@ fn title_steers() -> bool {
             key_hold,
             alt,
             weapon,
-            veh = crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed),
+            veh = crate::keyboard_events::capture().vehicle,
             last_set_by = last.unwrap_or("-"),
             longest_gap_ms = gap.as_millis(),
             "mouse turn: the title points the camera (the mouse pushes the right stick)"
@@ -897,7 +897,7 @@ fn count_set(site: usize, ours: bool, skipped: bool) {
         tracing::info!(
             target: "turn",
             sets = %rows.join(" "),
-            veh = crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed),
+            veh = crate::keyboard_events::capture().vehicle,
             aim = aiming_now(),
             "mouse turn: the title's look state sets in the last second (caller:all/the mouse's look state/skipped)"
         );

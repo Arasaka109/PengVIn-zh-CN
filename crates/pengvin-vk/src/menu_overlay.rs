@@ -1,15 +1,12 @@
 use std::sync::{Arc, Mutex};
 
-use pengvin_core::{achievements, exit_sign};
+use pengvin_core::hud::ToastView;
 
 use crate::hud::encode;
 use crate::hud::font::{self, Atlas, Font};
 use crate::hud::paint::{Align, Canvas, Colour};
 use crate::hud::theme::{ACCENT, LINE, MUTED, PAGE, RAISED, TEXT, WELL};
-use crate::vk::compose::{PerfHud, Plane, Space};
-use crate::vk::context::{VkBufferAlloc, VkContext};
-use crate::vk::ffi::*;
-use crate::vk::image::{NativeImage, NativeImageDesc};
+use crate::vk::ffi::VkExtent2D;
 
 const CONTROL: Colour = Colour(0x22, 0x1f, 0x23, 255);
 const ACCENT_SOFT: Colour = Colour(0xff, 0x6f, 0x8a, 255);
@@ -18,275 +15,35 @@ const ICON_RED_CHIP_BG: Colour = Colour(0x36, 0x14, 0x1b, 255);
 const ICON_RED_CHIP_TEXT: Colour = Colour(0xf4, 0x5c, 0x72, 255);
 const PANEL_BG_ALPHA: u8 = 240;
 
-struct Uploaded<K> {
-    key: K,
-    image: Arc<NativeImage>,
-    placement: [f32; 4],
+pub enum Notice {
+    Exit(f32, u32),
+    Toast(ToastView),
 }
 
-impl<K> Uploaded<K> {
-    fn hud(&self) -> PerfHud<'_> {
-        PerfHud {
-            plane: Plane {
-                image: &self.image,
-                space: Space::Srgb,
-                source: None,
-                placement: Some(self.placement),
-                key: None,
-            },
-            query: None,
-        }
-    }
-}
-
-type ToastKey = (String, u8, u8, u8, (u32, u32));
-
-pub(crate) struct Overlay {
-    exit: Option<Uploaded<(u32, (u32, u32))>>,
-    toast: Option<Uploaded<ToastKey>>,
-    exit_staging: Vec<Option<VkBufferAlloc>>,
-    toast_staging: Vec<Option<VkBufferAlloc>>,
-    retired: Vec<Vec<Arc<NativeImage>>>,
-}
-
-impl Overlay {
-    pub(crate) fn new(frames_in_flight: usize) -> Self {
-        Self {
-            exit: None,
-            toast: None,
-            exit_staging: (0..frames_in_flight).map(|_| None).collect(),
-            toast_staging: (0..frames_in_flight).map(|_| None).collect(),
-            retired: (0..frames_in_flight).map(|_| Vec::new()).collect(),
-        }
-    }
-
-    pub(crate) fn prepare(
-        &mut self,
-        ctx: &'static VkContext,
-        cmd: VkCommandBuffer,
-        slot: usize,
-        extent: VkExtent2D,
-    ) {
-        if let Some(bucket) = self.retired.get_mut(slot) {
-            bucket.clear();
-        }
-        let output = (extent.width, extent.height);
-
-        match exit_sign::shown() {
-            Some(held) => {
-                let step = (held.clamp(0.0, 1.0) * 120.0).round() as u32;
-                let key = (step, output);
-                if self.exit.as_ref().is_none_or(|cur| cur.key != key)
-                    && let Some(surface) = paint_exit_surface(held, extent)
-                {
-                    let old_image = self.exit.as_ref().map(|cur| Arc::clone(&cur.image));
-                    if let Some((image, retired)) = upload_surface(
-                        ctx,
-                        cmd,
-                        &mut self.exit_staging[slot],
-                        old_image,
-                        &surface,
-                    ) {
-                        if let Some(old) = retired
-                            && let Some(bucket) = self.retired.get_mut(slot)
-                        {
-                            bucket.push(old);
-                        }
-                        self.exit = Some(Uploaded {
-                            key,
-                            image,
-                            placement: surface.placement(extent),
-                        });
-                    }
-                }
+impl Notice {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        let step = |value: f32, steps: f32| (value.clamp(0.0, 1.0) * steps).round() as u8;
+        match (self, other) {
+            (Self::Exit(a, left), Self::Exit(b, right)) => left == right && step(*a, 120.0) == step(*b, 120.0),
+            (Self::Toast(a), Self::Toast(b)) => {
+                Arc::ptr_eq(&a.content, &b.content)
+                    && step(a.alpha, 60.0) == step(b.alpha, 60.0)
+                    && step(a.slide, 60.0) == step(b.slide, 60.0)
+                    && step(a.progress, 120.0) == step(b.progress, 120.0)
             }
-            None => {
-                if let Some(old) = self.exit.take()
-                    && let Some(bucket) = self.retired.get_mut(slot)
-                {
-                    bucket.push(old.image);
-                }
-            }
-        }
-
-        match achievements::shown_toast() {
-            Some(toast) => {
-                let a_step = (toast.alpha.clamp(0.0, 1.0) * 60.0).round() as u8;
-                let s_step = (toast.slide.clamp(0.0, 1.0) * 60.0).round() as u8;
-                let p_step = (toast.progress.clamp(0.0, 1.0) * 120.0).round() as u8;
-                let key = (toast.id.clone(), a_step, s_step, p_step, output);
-                if self.toast.as_ref().is_none_or(|cur| cur.key != key)
-                    && let Some(surface) = paint_achievement_toast(&toast, extent)
-                {
-                    let old_image = self.toast.as_ref().map(|cur| Arc::clone(&cur.image));
-                    if let Some((image, retired)) = upload_surface(
-                        ctx,
-                        cmd,
-                        &mut self.toast_staging[slot],
-                        old_image,
-                        &surface,
-                    ) {
-                        if let Some(old) = retired
-                            && let Some(bucket) = self.retired.get_mut(slot)
-                        {
-                            bucket.push(old);
-                        }
-                        self.toast = Some(Uploaded {
-                            key,
-                            image,
-                            placement: surface.placement(extent),
-                        });
-                    }
-                }
-            }
-            None => {
-                if let Some(old) = self.toast.take()
-                    && let Some(bucket) = self.retired.get_mut(slot)
-                {
-                    bucket.push(old.image);
-                }
-            }
+            _ => false,
         }
     }
 
-    pub(crate) fn planes(&self) -> [Option<PerfHud<'_>>; 2] {
-        [
-            self.exit.as_ref().map(Uploaded::hud),
-            self.toast.as_ref().map(Uploaded::hud),
-        ]
+    pub(crate) fn paint(&self, extent: VkExtent2D) -> Option<((u32, u32), [f32; 4], Vec<[u8; 4]>)> {
+        let surface = match self {
+            Self::Exit(held, left) => paint_exit_surface(*held, *left, extent),
+            Self::Toast(toast) => paint_achievement_toast(toast, extent),
+        }?;
+        let pixels = encode::plane_pixels(&surface.canvas, 255, PANEL_BG_ALPHA, Some(&surface.alpha));
+        let size = (surface.canvas.width as u32, surface.canvas.height as u32);
+        Some((size, surface.placement(extent), pixels))
     }
-
-    pub(crate) fn invalidate_upload(&mut self, slot: usize) {
-        if let Some(old) = self.exit.take()
-            && let Some(bucket) = self.retired.get_mut(slot)
-        {
-            bucket.push(old.image);
-        }
-        if let Some(old) = self.toast.take()
-            && let Some(bucket) = self.retired.get_mut(slot)
-        {
-            bucket.push(old.image);
-        }
-    }
-
-    pub(crate) fn destroy(&mut self, ctx: &VkContext) {
-        self.exit = None;
-        self.toast = None;
-        for bucket in &mut self.retired {
-            bucket.clear();
-        }
-        for held in self.exit_staging.iter_mut().chain(self.toast_staging.iter_mut()) {
-            if let Some(buffer) = held.take() {
-                ctx.destroy_buffer_alloc(buffer);
-            }
-        }
-    }
-}
-
-fn upload_surface(
-    ctx: &'static VkContext,
-    cmd: VkCommandBuffer,
-    staging: &mut Option<VkBufferAlloc>,
-    existing: Option<Arc<NativeImage>>,
-    surface: &Surface,
-) -> Option<(Arc<NativeImage>, Option<Arc<NativeImage>>)> {
-    let pixels = encode::plane_pixels(&surface.canvas, 255, PANEL_BG_ALPHA, Some(&surface.alpha));
-    let bytes = pixels.len() as u64 * 4;
-    if staging.as_ref().is_none_or(|b| b.size < bytes) {
-        if let Some(small) = staging.take() {
-            ctx.destroy_buffer_alloc(small);
-        }
-        let made = ctx
-            .create_buffer(
-                bytes,
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                false,
-            )
-            .inspect_err(|e| tracing::warn!("exit overlay: no staging buffer: {e}"))
-            .ok()?;
-        *staging = Some(made);
-    }
-    let buffer = staging.as_ref().filter(|b| !b.mapped.is_null())?;
-    // SAFETY: the slot's fence completed before `prepare`, and `buffer` holds `bytes`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(pixels.as_ptr().cast::<u8>(), buffer.mapped, pixels.len() * 4);
-    }
-    let (width, height) = (surface.canvas.width as u32, surface.canvas.height as u32);
-    let mut retired = None;
-    let (image, previous) = match existing {
-        Some(img) if (img.desc.width, img.desc.height) == (width, height) => {
-            (img, VK_IMAGE_LAYOUT_GENERAL)
-        }
-        other => {
-            retired = other;
-            let made = NativeImage::create(ctx, NativeImageDesc::tex2d(28, width, height, 1))
-                .inspect_err(|e| tracing::warn!("exit overlay: image unavailable: {e}"))
-                .ok()?;
-            (Arc::new(made), VK_IMAGE_LAYOUT_UNDEFINED)
-        }
-    };
-    let to_transfer = |old, new, src_stage, src_access, dst_stage, dst_access| {
-        crate::vk::retile::cmd_transition_image(
-            ctx,
-            cmd,
-            image.image,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            old,
-            new,
-            src_stage,
-            src_access,
-            dst_stage,
-            dst_access,
-        );
-    };
-    to_transfer(
-        previous,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-        VK_ACCESS_2_TRANSFER_WRITE_BIT,
-    );
-    let region = VkBufferImageCopy2 {
-        sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-        pNext: std::ptr::null(),
-        bufferOffset: 0,
-        bufferRowLength: 0,
-        bufferImageHeight: 0,
-        imageSubresource: VkImageSubresourceLayers {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            mipLevel: 0,
-            baseArrayLayer: 0,
-            layerCount: 1,
-        },
-        imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-        imageExtent: VkExtent3D {
-            width,
-            height,
-            depth: 1,
-        },
-    };
-    let copy = VkCopyBufferToImageInfo2 {
-        sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-        pNext: std::ptr::null(),
-        srcBuffer: buffer.buffer,
-        dstImage: image.image,
-        dstImageLayout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        regionCount: 1,
-        pRegions: &region,
-    };
-    // SAFETY: `buffer` and `image` are valid and `cmd` is recording outside a render pass.
-    unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &copy) };
-    to_transfer(
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_IMAGE_LAYOUT_GENERAL,
-        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-        VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-    );
-    Some((image, retired))
 }
 
 pub(crate) struct Surface {
@@ -313,7 +70,7 @@ impl Surface {
     }
 }
 
-pub(crate) fn paint_exit_surface(held: f32, extent: VkExtent2D) -> Option<Surface> {
+pub(crate) fn paint_exit_surface(held: f32, left: u32, extent: VkExtent2D) -> Option<Surface> {
     if extent.width < 200 || extent.height < 120 {
         return None;
     }
@@ -346,11 +103,7 @@ pub(crate) fn paint_exit_surface(held: f32, extent: VkExtent2D) -> Option<Surfac
     let ix = shadow + pad;
     let right = shadow + card_w - pad;
     let label = if held >= 1.0 { "Exiting..." } else { "Hold to exit" };
-    let countdown = if held >= 1.0 {
-        "0 s".to_string()
-    } else {
-        format!("{} s", exit_sign::seconds_left(held))
-    };
+    let countdown = format!("{left} s");
     let text_y = shadow + accent_h + px(24.0);
     canvas.text(ix, text_y, Font::Value, label, TEXT, Align::Left, 0);
     canvas.text(right, text_y, Font::Value, &countdown, ACCENT_SOFT, Align::Right, 0);
@@ -371,7 +124,7 @@ pub(crate) fn paint_exit_surface(held: f32, extent: VkExtent2D) -> Option<Surfac
 }
 
 pub(crate) fn paint_achievement_toast(
-    toast: &achievements::ToastView,
+    toast: &ToastView,
     extent: VkExtent2D,
 ) -> Option<Surface> {
     if extent.width < 320 || extent.height < 180 || toast.alpha <= 0.01 {
@@ -420,14 +173,14 @@ pub(crate) fn paint_achievement_toast(
     let badge_cy = mid_y as f32;
     let ring_t = (1.8 * scale).max(1.5);
     fill_circle(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r, RAISED);
-    if !toast
+    if !toast.content
         .icon
         .as_deref()
         .is_some_and(|path| draw_badge_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r - ring_t * 0.4, path))
     {
         draw_trophy_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_d as f32 * 0.45, scale, ICON_RED);
     }
-    if toast.gamerscore == 0 {
+    if toast.content.gamerscore == 0 {
         // Platinum highlight: soft pulsing red radial glow all around the circular badge.
         let pulse = 0.5 + 0.5 * ((1.0 - toast.progress) * std::f32::consts::TAU).sin();
         for (step, base_alpha) in [(1.0f32, 92.0f32), (2.2, 46.0), (3.5, 22.0)] {
@@ -446,10 +199,10 @@ pub(crate) fn paint_achievement_toast(
     stroke_circle(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r, ring_t, ICON_RED);
 
     // Right gamerscore / Platinum chip
-    let chip_label = if toast.gamerscore == 0 {
+    let chip_label = if toast.content.gamerscore == 0 {
         "Platinum".to_string()
     } else {
-        format!("+{} G", toast.gamerscore)
+        format!("+{} G", toast.content.gamerscore)
     };
     let chip_h = px(26.0).max(px(20.0));
     let chip_pad_x = px(11.0);
@@ -491,8 +244,8 @@ pub(crate) fn paint_achievement_toast(
     let text_room = left_room.min(right_room) * 2;
 
     const NAME_SIZE_MULT: f64 = 1.25;
-    let name_line = canvas.fit_scaled_text(Font::Value, &toast.name, NAME_SIZE_MULT, text_room);
-    let desc_line = canvas.fit_text(Font::Label, &toast.description, text_room);
+    let name_line = canvas.fit_scaled_text(Font::Value, &toast.content.name, NAME_SIZE_MULT, text_room);
+    let desc_line = canvas.fit_text(Font::Label, &toast.content.description, text_room);
 
     let big_atlas = font::atlases().last().expect("atlases non-empty");
     let big_scale =
@@ -1030,7 +783,7 @@ mod tests {
         let extent = VkExtent2D { width: 1920, height: 1080 };
         let accent = [ACCENT.0, ACCENT.1, ACCENT.2];
         let count_accent = |held: f32| {
-            let surface = paint_exit_surface(held, extent).unwrap();
+            let surface = paint_exit_surface(held, 1, extent).unwrap();
             surface.canvas.pixels.iter().filter(|&&p| p == accent).count()
         };
         let empty = count_accent(0.0);
@@ -1044,12 +797,14 @@ mod tests {
     #[test]
     fn achievement_toast_renders_inside_bounds_and_respects_fade() {
         let extent = VkExtent2D { width: 1920, height: 1080 };
-        let full = achievements::ToastView {
-            id: "1".into(),
-            name: "Welcome to the Coast".into(),
-            description: "Complete the opening prologue.".into(),
-            gamerscore: 15,
-            icon: None,
+        let full = ToastView {
+            content: Arc::new(pengvin_core::hud::Toast {
+                id: "1".into(),
+                name: "Welcome to the Coast".into(),
+                description: "Complete the opening prologue.".into(),
+                gamerscore: 15,
+                icon: None,
+            }),
             alpha: 1.0,
             slide: 0.0,
             progress: 1.0,
@@ -1069,7 +824,7 @@ mod tests {
         assert!(((sb - st) - (lb - lt)).abs() < 0.005, "height fraction should match across 4:3 and 4K");
         assert!(((ub - ut) - (lb - lt)).abs() < 0.005, "height fraction should match across 21:9 and 4K");
 
-        let mid = achievements::ToastView { progress: 0.5, ..full.clone() };
+        let mid = ToastView { progress: 0.5, ..full.clone() };
         let mid_surface = paint_achievement_toast(&mid, extent).expect("mid toast paints");
         assert_ne!(surface.canvas.pixels, mid_surface.canvas.pixels, "progress bar shrinks cleanly");
 
@@ -1078,36 +833,31 @@ mod tests {
         image::RgbaImage::from_pixel(16, 16, image::Rgba([0x22, 0xbb, 0x44, 0xff]))
             .save(&icon_path)
             .unwrap();
-        let with_icon = achievements::ToastView {
-            icon: Some(icon_path.to_string_lossy().into_owned()),
-            ..full.clone()
-        };
+        let mut with_icon = full.clone();
+        Arc::make_mut(&mut with_icon.content).icon = Some(icon_path.to_string_lossy().into_owned());
         let icon_surface = paint_achievement_toast(&with_icon, extent).expect("icon toast paints");
         assert_ne!(surface.canvas.pixels, icon_surface.canvas.pixels, "cached icon paints inside badge");
 
         // Missing or unreadable icon paths cache the failure and fall back cleanly to trophy rendering.
         let broken_path = dir.path().join("corrupt.png");
         std::fs::write(&broken_path, b"not-an-image").unwrap();
-        let broken_icon = achievements::ToastView {
-            icon: Some(broken_path.to_string_lossy().into_owned()),
-            ..full.clone()
-        };
+        let mut broken_icon = full.clone();
+        Arc::make_mut(&mut broken_icon.content).icon = Some(broken_path.to_string_lossy().into_owned());
         let fallback_surface = paint_achievement_toast(&broken_icon, extent).expect("broken icon falls back");
         assert_eq!(fallback_surface.canvas.pixels, surface.canvas.pixels);
         std::fs::write(&broken_path, std::fs::read(&icon_path).unwrap()).unwrap();
         let cached_miss_surface = paint_achievement_toast(&broken_icon, extent).expect("negative cache avoids re-open");
         assert_eq!(cached_miss_surface.canvas.pixels, surface.canvas.pixels);
 
-        let no_desc = achievements::ToastView { description: String::new(), ..full.clone() };
+        let mut no_desc = full.clone();
+        Arc::make_mut(&mut no_desc.content).description = String::new();
         assert!(paint_achievement_toast(&no_desc, extent).is_some());
 
-        let long_name = achievements::ToastView {
-            name: "A Very Long Achievement Name That Should Truncate Cleanly".into(),
-            ..full.clone()
-        };
+        let mut long_name = full.clone();
+        Arc::make_mut(&mut long_name.content).name = "A Very Long Achievement Name That Should Truncate Cleanly".into();
         assert!(paint_achievement_toast(&long_name, extent).is_some());
 
-        let hidden = achievements::ToastView { alpha: 0.0, ..full };
+        let hidden = ToastView { alpha: 0.0, ..full };
         assert!(paint_achievement_toast(&hidden, extent).is_none());
     }
 }

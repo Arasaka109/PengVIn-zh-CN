@@ -1,6 +1,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::gfx10::effects::{self, Sgprs, Vgprs};
 use crate::gfx10::{Encoding, Fields, Instruction, NULL, Operand};
 
 use super::cfg::{BasicBlock, Cfg, Terminator};
@@ -113,7 +114,7 @@ enum CommitDecision {
 struct Callback {
     body: CallbackBody,
     cand_t_reg: Reg,
-    cand_inv_d_reg: Option<Reg>,
+    cand_inv_d_reg: Reg,
     cand_u_reg: Option<Reg>,
     cand_v_reg: Option<Reg>,
     cand_ff_reg: Option<Reg>,
@@ -122,11 +123,7 @@ struct Callback {
     cand_flag_regs: Vec<Reg>,
     cand_flag_init: u32,
     committed_t_old_reg: Reg,
-    committed_tri_old_reg: Option<Reg>,
-    committed_inst_old_reg: Option<Reg>,
-    committed_u_old_reg: Option<Reg>,
-    committed_v_old_reg: Option<Reg>,
-    committed_ff_old_reg: Option<Reg>,
+    committed_old_regs: [Option<Reg>; 5],
     commit_decision: CommitDecision,
     abort_on_commit: bool,
     prebound_sgpr_masks: Vec<(u8, PreboundLane)>,
@@ -198,6 +195,93 @@ pub(crate) struct Plan {
     query_slot: Vec<usize>,
 }
 
+fn vector_regs(op: &Operand) -> Vec<u8> {
+    match *op {
+        Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg.saturating_add(k)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn is_bvh(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some("image_bvh64_intersect_ray" | "image_bvh_intersect_ray")
+    )
+}
+
+fn query_sentinel(qidx: usize) -> u32 {
+    ((qidx as u32) + 1) << 3
+}
+
+impl CallbackBody {
+    fn sites(&self) -> impl Iterator<Item = (usize, &Instruction)> {
+        let (inline, sub) = match self {
+            Self::Inline { orig_block, insts } => (Some((*orig_block, insts)), None),
+            Self::Blocks { sub_cfg } => (None, Some(&**sub_cfg)),
+        };
+        let inline = inline
+            .into_iter()
+            .flat_map(|(b, insts)| insts.iter().map(move |inst| (b, inst)));
+        let blocks = sub.into_iter().flat_map(|sub| {
+            sub.cfg
+                .blocks
+                .iter()
+                .zip(&sub.orig_block_ids)
+                .flat_map(|(blk, &b)| blk.insts.iter().map(move |inst| (b, inst)))
+        });
+        inline.chain(blocks)
+    }
+
+    fn sites_mut(&mut self) -> impl Iterator<Item = (usize, &mut Instruction)> {
+        let (inline, sub) = match self {
+            Self::Inline { orig_block, insts } => (Some((*orig_block, insts)), None),
+            Self::Blocks { sub_cfg } => (None, Some(&mut **sub_cfg)),
+        };
+        let inline = inline
+            .into_iter()
+            .flat_map(|(b, insts)| insts.iter_mut().map(move |inst| (b, inst)));
+        let blocks = sub.into_iter().flat_map(|sub| {
+            sub.cfg
+                .blocks
+                .iter_mut()
+                .zip(&sub.orig_block_ids)
+                .flat_map(|(blk, &b)| blk.insts.iter_mut().map(move |inst| (b, inst)))
+        });
+        inline.chain(blocks)
+    }
+
+    fn instructions(&self) -> impl Iterator<Item = &Instruction> {
+        self.sites().map(|(_, inst)| inst)
+    }
+}
+
+impl Callback {
+    fn bound_regs(&self, wave64: bool) -> impl Iterator<Item = Reg> {
+        let prebound = self.prebound_sgpr_masks.iter().flat_map(move |&(c, _)| {
+            [Reg::S(c), Reg::S(c.saturating_add(1))]
+                .into_iter()
+                .take(1 + usize::from(wave64))
+        });
+        [
+            self.cand_t_reg,
+            self.committed_t_old_reg,
+            self.cand_inv_d_reg,
+        ]
+        .into_iter()
+        .chain(
+            [self.cand_u_reg, self.cand_v_reg, self.cand_ff_reg]
+                .into_iter()
+                .flatten(),
+        )
+        .chain(self.committed_old_regs.into_iter().flatten())
+        .chain(self.cand_tri_regs.iter().copied())
+        .chain(self.cand_inst_regs.iter().copied())
+        .chain(self.cand_flag_regs.iter().copied())
+        .chain(prebound)
+        .chain(self.forwarded_regs.iter().map(|&(dst, _)| dst))
+    }
+}
+
 impl Plan {
     pub(crate) fn is_active(&self) -> bool {
         !self.query_list.is_empty()
@@ -212,10 +296,7 @@ impl Plan {
         for q in &self.query_list {
             for &b in &q.loop_blocks {
                 for inst in &cfg.blocks[b].insts {
-                    if matches!(
-                        inst.name(),
-                        Some("image_bvh64_intersect_ray" | "image_bvh_intersect_ray")
-                    ) {
+                    if is_bvh(inst.name()) {
                         out.insert(inst.offset);
                     }
                 }
@@ -228,308 +309,115 @@ impl Plan {
         self.query_list.iter().any(|q| q.callback.is_some())
     }
 
-    #[cfg(test)]
-    pub(crate) fn query_count(&self) -> usize {
-        self.query_list.len()
-    }
-
     pub(crate) fn callback_insts(&self) -> impl Iterator<Item = &Instruction> {
-        self.query_list.iter().flat_map(|q| {
-            q.callback.iter().flat_map(|cb| match &cb.body {
-                CallbackBody::Inline { insts, .. } => insts.iter().collect::<Vec<_>>(),
-                CallbackBody::Blocks { sub_cfg } => sub_cfg
-                    .cfg
-                    .blocks
-                    .iter()
-                    .flat_map(|b| b.insts.iter())
-                    .collect::<Vec<_>>(),
-            })
-        })
+        self.query_list.iter().filter_map(|q| q.callback.as_ref()).flat_map(|cb| cb.body.instructions())
     }
 
     pub(crate) fn written_vgprs(&self, wave64: bool) -> Vec<u8> {
         let mut regs = BTreeSet::new();
         for q in &self.query_list {
-            for &(r, _) in &q.live_outs {
+            let acc_regs = q.accumulators.iter().flat_map(|acc| {
+                [acc.header_reg, acc.next_reg]
+                    .into_iter()
+                    .chain(acc.in_loop_regs.iter().copied())
+                    .chain(acc.out_regs.iter().copied())
+            });
+            for r in q.live_outs.iter().map(|&(r, _)| r).chain(acc_regs) {
                 if let Reg::V(v) = r {
                     regs.insert(v);
                 }
             }
-            for acc in &q.accumulators {
-                if let Reg::V(v) = acc.header_reg {
-                    regs.insert(v);
-                }
-                if let Reg::V(v) = acc.next_reg {
-                    regs.insert(v);
-                }
-                for &r in acc.in_loop_regs.iter().chain(acc.out_regs.iter()) {
-                    if let Reg::V(v) = r {
-                        regs.insert(v);
-                    }
-                }
-            }
         }
         for inst in self.callback_insts() {
-            match inst.fields(wave64) {
-                Fields::Valu(v) => {
-                    if let Some(Operand::Vector { reg, dwords }) = v.dst {
-                        for k in 0..dwords {
-                            regs.insert(reg.saturating_add(k));
-                        }
-                    }
-                }
-                Fields::Flat {
-                    dst: Some(Operand::Vector { reg, dwords }),
-                    ..
-                }
-                | Fields::Ds {
-                    dst: Some(Operand::Vector { reg, dwords }),
-                    ..
-                }
-                | Fields::Buffer {
-                    data: Some(Operand::Vector { reg, dwords }),
-                    ..
-                } => {
-                    for k in 0..dwords {
-                        regs.insert(reg.saturating_add(k));
-                    }
-                }
-                Fields::Image {
-                    data: Operand::Vector { reg, dwords },
-                    ..
-                } => {
-                    for k in 0..dwords {
-                        regs.insert(reg.saturating_add(k));
-                    }
-                }
-                _ => {}
+            let written = match inst.fields(wave64) {
+                Fields::Valu(v) => v.dst,
+                Fields::Flat { dst, .. }
+                | Fields::Ds { dst, .. }
+                | Fields::Buffer { data: dst, .. } => dst,
+                Fields::Image { data, .. } => Some(data),
+                _ => None,
+            };
+            if let Some(op) = written {
+                regs.extend(vector_regs(&op));
             }
         }
         regs.into_iter().collect()
     }
 
-    pub(crate) fn collect_block_reads(
-        &self,
-        block_id: usize,
-        wave64: bool,
-        sgpr: &mut [bool; 128],
-        vgpr: &mut [bool; 256],
-        scc: &mut bool,
-    ) {
-        let mark_reg =
-            |r: Reg, sgpr: &mut [bool; 128], vgpr: &mut [bool; 256], scc: &mut bool| match r {
-                Reg::S(c) => {
-                    if (c as usize) < 128 {
-                        sgpr[c as usize] = true;
-                    }
-                }
-                Reg::V(v) => {
-                    vgpr[v as usize] = true;
-                }
-                Reg::Scc => {
-                    *scc = true;
-                }
-            };
-        let mark_input =
-            |src: InputSrc, sgpr: &mut [bool; 128], vgpr: &mut [bool; 256], scc: &mut bool| {
-                if let InputSrc::Reg(r) = src {
-                    mark_reg(r, sgpr, vgpr, scc);
-                }
-            };
-
-        if let Some(&qidx) = self.by_header.get(&block_id) {
-            let q = &self.query_list[qidx];
-            sgpr[126] = true;
-            if wave64 {
-                sgpr[127] = true;
-            }
-            mark_input(q.tlas.base_lo, sgpr, vgpr, scc);
-            mark_input(q.tlas.base_hi, sgpr, vgpr, scc);
-            for src in q.origin_srcs {
-                mark_input(src, sgpr, vgpr, scc);
-            }
-            for src in q.dir_srcs {
-                mark_input(src, sgpr, vgpr, scc);
-            }
-            mark_input(q.tmax_src, sgpr, vgpr, scc);
-            if let TMin::Reg(r) = q.tmin {
-                mark_reg(r, sgpr, vgpr, scc);
-            }
-            match q.instance_mask {
-                InstanceMask::Const(_) => {}
-                InstanceMask::Reg(r) | InstanceMask::RegShr24(r) => mark_reg(r, sgpr, vgpr, scc),
-            }
-            if let Some(r) = q.dyn_ray_flags {
-                mark_reg(r, sgpr, vgpr, scc);
-            }
-            if let Some(sr) = q.active_mask_sgpr {
-                if (sr as usize) < 128 {
-                    sgpr[sr as usize] = true;
-                }
-                if wave64 && (sr.saturating_add(1) as usize) < 128 {
-                    sgpr[sr.saturating_add(1) as usize] = true;
-                }
-            }
-            for acc in &q.accumulators {
-                mark_reg(acc.header_reg, sgpr, vgpr, scc);
-                mark_reg(acc.next_reg, sgpr, vgpr, scc);
-            }
-            if let Some(cb) = &q.callback {
-                for &r in &cb.saved_invariants {
-                    mark_reg(r, sgpr, vgpr, scc);
-                }
-                for &(_, src_r) in &cb.forwarded_regs {
-                    mark_reg(src_r, sgpr, vgpr, scc);
-                }
-                if let CommitDecision::Mask { mask_reg, .. } = cb.commit_decision {
-                    if (mask_reg as usize) < 128 {
-                        sgpr[mask_reg as usize] = true;
-                    }
-                    if wave64 && (mask_reg.saturating_add(1) as usize) < 128 {
-                        sgpr[mask_reg.saturating_add(1) as usize] = true;
-                    }
-                }
-                let scan_inst = |inst: &Instruction,
-                                 sgpr: &mut [bool; 128],
-                                 vgpr: &mut [bool; 256],
-                                 scc: &mut bool| {
-                    let name = inst.name().unwrap_or("");
-                    let fields = inst.fields(wave64);
-                    let mut sw = [false; 128];
-                    let (sr, _) =
-                        super::cfg::collect_liveness_rw(inst, &fields, name, wave64, sgpr, &mut sw);
-                    *scc |= sr;
-                    let mut vk = [false; 256];
-                    super::cfg::collect_vgpr_liveness_rw(inst, &fields, name, false, vgpr, &mut vk);
-                };
-                match &cb.body {
-                    CallbackBody::Inline { insts, .. } => {
-                        for inst in insts {
-                            scan_inst(inst, sgpr, vgpr, scc);
-                        }
-                    }
-                    CallbackBody::Blocks { sub_cfg } => {
-                        for blk in &sub_cfg.cfg.blocks {
-                            for inst in &blk.insts {
-                                scan_inst(inst, sgpr, vgpr, scc);
-                            }
-                            if let Terminator::Branch { cond_op, .. } = blk.term {
-                                match cond_op {
-                                    "s_cbranch_scc0" | "s_cbranch_scc1" => *scc = true,
-                                    "s_cbranch_vccz" | "s_cbranch_vccnz" => {
-                                        sgpr[106] = true;
-                                        if wave64 {
-                                            sgpr[107] = true;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
+    pub(crate) fn vector_inputs(&self, block: usize, wave64: bool) -> Vgprs {
+        let mut reads = Vgprs::NONE;
+        if let Some(queries) = self.merged_by_block.get(&block) {
+            for &i in queries {
+                reads.insert(self.merged_queries[i].inst_reg);
             }
         }
-        if let Some(midxs) = self.merged_by_block.get(&block_id) {
-            for &midx in midxs {
-                let r = self.merged_queries[midx].inst_reg;
-                vgpr[r as usize] = true;
+        let Some(&idx) = self.by_header.get(&block) else { return reads };
+        let q = &self.query_list[idx];
+        let mut mark = |r| {
+            if let Reg::V(v) = r {
+                reads.insert(v);
+            }
+        };
+        for src in [q.tlas.base_lo, q.tlas.base_hi, q.tmax_src].into_iter().chain(q.origin_srcs).chain(q.dir_srcs) {
+            if let InputSrc::Reg(r) = src {
+                mark(r);
             }
         }
+        if let TMin::Reg(r) = q.tmin {
+            mark(r);
+        }
+        if let InstanceMask::Reg(r) | InstanceMask::RegShr24(r) = q.instance_mask {
+            mark(r);
+        }
+        if let Some(r) = q.dyn_ray_flags {
+            mark(r);
+        }
+        for acc in &q.accumulators {
+            mark(acc.header_reg);
+            mark(acc.next_reg);
+        }
+        if let Some(cb) = &q.callback {
+            for &r in &cb.saved_invariants {
+                mark(r);
+            }
+            for &(_, src) in &cb.forwarded_regs {
+                mark(src);
+            }
+            for inst in cb.body.instructions() {
+                let (input, _) = effects::vgprs(&inst.fields(wave64), inst.name().unwrap_or("")).live(false);
+                reads = reads.or(input);
+            }
+        }
+        reads
     }
 
-    pub(crate) fn collect_block_sgpr_writes(
-        &self,
-        block_id: usize,
-        wave64: bool,
-        written: &mut [bool; 128],
-    ) {
-        let Some(&qidx) = self.by_header.get(&block_id) else {
-            return;
-        };
-        let q = &self.query_list[qidx];
-        let mark_reg = |r: Reg, written: &mut [bool; 128]| {
-            if let Reg::S(c) = r
-                && usize::from(c) < 106
-            {
-                written[usize::from(c)] = true;
-            }
-        };
-        let mark_mask = |sr: u8, written: &mut [bool; 128]| {
-            if usize::from(sr) < 106 {
-                written[usize::from(sr)] = true;
-            }
-            if wave64 && usize::from(sr.saturating_add(1)) < 106 {
-                written[usize::from(sr.saturating_add(1))] = true;
+    pub(crate) fn scalar_writes(&self, block: usize, wave64: bool) -> u128 {
+        let Some(&idx) = self.by_header.get(&block) else { return 0 };
+        let q = &self.query_list[idx];
+        let mut written = Sgprs::NONE;
+        let mark_reg = |r: Reg, written: &mut Sgprs| {
+            if let Reg::S(c) = r {
+                *written = written.or(Sgprs::pair(c, false));
             }
         };
         for &(r, _) in &q.live_outs {
-            mark_reg(r, written);
+            mark_reg(r, &mut written);
         }
         for acc in &q.accumulators {
-            mark_reg(acc.header_reg, written);
+            mark_reg(acc.header_reg, &mut written);
             for &r in acc.in_loop_regs.iter().chain(acc.out_regs.iter()) {
-                mark_reg(r, written);
+                mark_reg(r, &mut written);
             }
         }
         if let Some(cb) = &q.callback {
-            for &(sr, _) in &cb.prebound_sgpr_masks {
-                mark_mask(sr, written);
+            for r in cb.bound_regs(wave64) {
+                mark_reg(r, &mut written);
             }
-            for &(dst_r, _) in &cb.forwarded_regs {
-                mark_reg(dst_r, written);
-            }
-            mark_reg(cb.cand_t_reg, written);
-            mark_reg(cb.committed_t_old_reg, written);
-            for r in [
-                cb.cand_inv_d_reg,
-                cb.cand_u_reg,
-                cb.cand_v_reg,
-                cb.cand_ff_reg,
-                cb.committed_tri_old_reg,
-                cb.committed_inst_old_reg,
-                cb.committed_u_old_reg,
-                cb.committed_v_old_reg,
-                cb.committed_ff_old_reg,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                mark_reg(r, written);
-            }
-            for &r in cb
-                .cand_tri_regs
-                .iter()
-                .chain(cb.cand_inst_regs.iter())
-                .chain(cb.cand_flag_regs.iter())
-            {
-                mark_reg(r, written);
-            }
-            let scan_inst = |inst: &Instruction, written: &mut [bool; 128]| {
-                let name = inst.name().unwrap_or("");
-                let fields = inst.fields(wave64);
-                let mut sr = [false; 128];
-                let mut sw = [false; 128];
-                super::cfg::collect_sgpr_rw(&fields, name, &mut sr, &mut sw);
-                for c in 0..106 {
-                    written[c] |= sw[c];
-                }
-            };
-            match &cb.body {
-                CallbackBody::Inline { insts, .. } => {
-                    for inst in insts {
-                        scan_inst(inst, written);
-                    }
-                }
-                CallbackBody::Blocks { sub_cfg } => {
-                    for blk in &sub_cfg.cfg.blocks {
-                        for inst in &blk.insts {
-                            scan_inst(inst, written);
-                        }
-                    }
-                }
+            for inst in cb.body.instructions() {
+                written = written.or(effects::operands(&inst.fields(wave64), inst.name().unwrap_or("")).write);
             }
         }
+        written.0 & Sgprs::ALLOCATABLE.0
     }
 
     pub(crate) fn apply_to_cfg(&mut self, cfg: &mut Cfg, wave64: bool) {
@@ -557,19 +445,7 @@ impl Plan {
         }
 
         let n = cfg.blocks.len();
-        let mut reachable = vec![false; n];
-        if n > 0 {
-            let mut stack = vec![0usize];
-            reachable[0] = true;
-            while let Some(u) = stack.pop() {
-                for v in cfg.successors(u) {
-                    if v < n && !reachable[v] {
-                        reachable[v] = true;
-                        stack.push(v);
-                    }
-                }
-            }
-        }
+        let reachable = flood(n, vec![0], |b| cfg.successors(b));
         for b in 0..n {
             if !reachable[b] {
                 cfg.blocks[b].insts.clear();
@@ -672,16 +548,6 @@ impl Plan {
                 }
             }
         }
-        let flood = |starts: &mut Vec<usize>, next: &dyn Fn(usize) -> Vec<usize>| {
-            let mut seen = vec![false; n];
-            while let Some(b) = starts.pop() {
-                if b < n && !seen[b] {
-                    seen[b] = true;
-                    starts.extend(next(b));
-                }
-            }
-            seen
-        };
         let mut owner: HashMap<usize, usize> = HashMap::new();
         for q in &self.query_list {
             for &b in &q.loop_blocks {
@@ -705,9 +571,9 @@ impl Plan {
             .query_list
             .iter()
             .zip(uses)
-            .map(|(q, mut u)| {
-                let from = flood(&mut vec![q.header], &|b| cfg.successors(b));
-                let to = flood(&mut u, &|b| preds[b].clone());
+            .map(|(q, u)| {
+                let from = flood(n, vec![q.header], |b| cfg.successors(b));
+                let to = flood(n, u, |b| preds[b].clone());
                 from.iter().zip(&to).map(|(&f, &t)| f && t).collect()
             })
             .collect();
@@ -724,58 +590,54 @@ impl Plan {
     }
 }
 
-fn make_stub_inst(orig: &Instruction, val: u32, wave64: bool) -> Instruction {
-    let nop = || Instruction::new(orig.offset, Encoding::Sopp, 0x00, vec![0xBF80_0000]);
-    let inline_src = |k: u32| -> Option<u32> {
-        if k <= 64 {
-            Some(128 + k)
-        } else {
-            None
+fn flood(n: usize, mut starts: Vec<usize>, next: impl Fn(usize) -> Vec<usize>) -> Vec<bool> {
+    let mut seen = vec![false; n];
+    while let Some(b) = starts.pop() {
+        if b < n && !seen[b] {
+            seen[b] = true;
+            starts.extend(next(b));
         }
-    };
+    }
+    seen
+}
+
+fn make_stub_inst(orig: &Instruction, val: u32, wave64: bool) -> Instruction {
     let name = orig.name().unwrap_or("");
-    let fields = orig.fields(wave64);
-    match fields {
+    let (encoding, opcode, mov) = match orig.fields(wave64) {
         Fields::Smem {
             data: Some(Operand::Scalar { code, dwords }),
             ..
-        } if !name.contains("store") && code != NULL && code < 106 && dwords == 1 => {
-            if let Some(src) = inline_src(val) {
-                let w0 = 0xBE80_0000 | (u32::from(code) << 16) | (0x03 << 8) | src;
-                Instruction::new(orig.offset, Encoding::Sop1, 0x03, vec![w0])
-            } else {
-                let w0 = 0xBE80_0000 | (u32::from(code) << 16) | (0x03 << 8) | 0xFF;
-                Instruction::new(orig.offset, Encoding::Sop1, 0x03, vec![w0, val])
-            }
-        }
+        } if !name.contains("store") && code != NULL && code < 106 && dwords == 1 => (
+            Encoding::Sop1,
+            0x03,
+            0xBE80_0000 | (u32::from(code) << 16) | (0x03 << 8),
+        ),
         Fields::Flat {
             dst: Some(Operand::Vector { reg, dwords: 1 }),
             ..
-        } => {
-            if let Some(src) = inline_src(val) {
-                let w0 = 0x7E00_0000 | (u32::from(reg) << 17) | (0x01 << 9) | src;
-                Instruction::new(orig.offset, Encoding::Vop1, 0x01, vec![w0])
-            } else {
-                let w0 = 0x7E00_0000 | (u32::from(reg) << 17) | (0x01 << 9) | 0xFF;
-                Instruction::new(orig.offset, Encoding::Vop1, 0x01, vec![w0, val])
-            }
-        }
-        _ => nop(),
-    }
+        } => (
+            Encoding::Vop1,
+            0x01,
+            0x7E00_0000 | (u32::from(reg) << 17) | (0x01 << 9),
+        ),
+        _ => return Instruction::new(orig.offset, Encoding::Sopp, 0x00, vec![0xBF80_0000]),
+    };
+    let words = if val <= 64 {
+        vec![mov | (128 + val)]
+    } else {
+        vec![mov | 0xFF, val]
+    };
+    Instruction::new(orig.offset, encoding, opcode, words)
 }
 
 pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
     crate::dependencies::record(0);
     let mut plan = Plan::default();
 
-    let has_bvh = cfg.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i.name(),
-                Some("image_bvh64_intersect_ray" | "image_bvh_intersect_ray")
-            )
-        })
-    });
+    let has_bvh = cfg
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| is_bvh(i.name())));
     if !has_bvh {
         return plan;
     }
@@ -786,13 +648,11 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
 
     let mut bvh64_sites: Vec<Site> = Vec::new();
     let mut bvh32_sites: Vec<Site> = Vec::new();
-    let mut all_global_loads: Vec<Site> = Vec::new();
     for &b in &ir.rpo_order {
         for (i, inst) in ir.blocks[b].insts.iter().enumerate() {
             match inst.name() {
                 "image_bvh64_intersect_ray" => bvh64_sites.push((b, i)),
                 "image_bvh_intersect_ray" => bvh32_sites.push((b, i)),
-                n if n.starts_with("global_load_") => all_global_loads.push((b, i)),
                 _ => {}
             }
         }
@@ -802,7 +662,7 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
     let mut claimed_blocks: HashSet<usize> = HashSet::new();
 
     for bvh_site in bvh64_sites {
-        if let Ok(cand) = analyze_bvh64_structure(cfg, &ir, &ex, bvh_site, &claimed_blocks) {
+        if let Ok(cand) = analyze_bvh64_structure(&ir, &ex, bvh_site, &claimed_blocks) {
             claimed_blocks.extend(cand.loop_blocks.iter().copied());
             candidates.push(cand);
         }
@@ -810,20 +670,14 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
 
     let mut bvh32_outer_candidates: Vec<(Site, usize, HashSet<usize>)> = Vec::new();
     for bvh_site in bvh32_sites {
-        if let Some((h, body)) = ir.innermost_loop_containing(bvh_site.0) {
-            let cnt = body
-                .iter()
-                .flat_map(|&b| ir.blocks[b].insts.iter())
-                .filter(|i| i.name().starts_with("image_bvh"))
-                .count();
-            if cnt == 2 {
-                bvh32_outer_candidates.push((bvh_site, h, body));
-            }
+        if let Some((h, body)) = ir.innermost_loop_containing(bvh_site.0)
+            && bvh_count(&ir, &body) == 2
+        {
+            bvh32_outer_candidates.push((bvh_site, h, body));
         }
     }
     for (outer_bvh, outer_header, outer_blocks) in bvh32_outer_candidates {
         if let Ok(cand) = analyze_bvh32_structure(
-            cfg,
             &ir,
             &ex,
             outer_bvh,
@@ -843,13 +697,12 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
     let cand_meta: Vec<(Vec<usize>, Vec<(Value, usize)>)> = candidates
         .iter()
         .map(|other| {
-            let cb_blocks: HashSet<usize> = match &other.tri_info.callback {
-                Some(cb) => match &cb.kind {
-                    RawCallbackKind::Blocks { blocks, .. } => blocks.iter().copied().collect(),
-                    RawCallbackKind::Inline { .. } => HashSet::new(),
-                },
-                None => HashSet::new(),
-            };
+            let cb_blocks = other
+                .tri_info
+                .callback
+                .as_ref()
+                .map(|cb| cb.kind.blocks())
+                .unwrap_or_default();
             let non_cb_blocks: Vec<usize> = other
                 .loop_blocks
                 .iter()
@@ -878,10 +731,10 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
                 }
             };
             for c in 0..3 {
-                seed_input(&mut seeds, other.origin_vals[c]);
-                seed_input(&mut seeds, other.dir_vals[c]);
+                seed_input(&mut seeds, other.ray.origin_vals[c]);
+                seed_input(&mut seeds, other.ray.dir_vals[c]);
             }
-            seed_input(&mut seeds, other.tmax_val);
+            seed_input(&mut seeds, other.ray.tmax_val);
             if let Some(v) = other.tlas_info.base_lo_val {
                 seed_input(&mut seeds, v);
             }
@@ -901,8 +754,7 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
                 seeds.push((df, other.header));
             }
             if let Some(cb) = &other.tri_info.callback {
-                let cb_sites_set: HashSet<Site> =
-                    raw_callback_sites(&ir, cb).into_iter().collect();
+                let cb_sites_set: HashSet<Site> = cb.sites.iter().copied().collect();
                 for phi in &ir.blocks[other.header].phis {
                     if matches!(phi.reg, Reg::V(_))
                         && other.tri_info.flags_phi != Some(phi.value)
@@ -923,17 +775,12 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
                     seed_input(&mut seeds, src_v);
                 }
             }
-            if other.active_mask.is_some() {
-                for hp in [
-                    other.tri_info.hit_tri_phi,
-                    other.tri_info.hit_inst_phi,
-                    other.tri_info.hit_u_phi,
-                    other.tri_info.hit_v_phi,
-                    other.tri_info.hit_ff_phi,
-                ]
-                .into_iter()
-                .flatten()
-                {
+            if other
+                .bvh32
+                .as_ref()
+                .is_some_and(|w| w.active_mask.is_some())
+            {
+                for hp in other.tri_info.hit_phis.into_iter().flatten() {
                     seed_input(&mut seeds, hp);
                 }
             }
@@ -956,7 +803,9 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
                 }
                 let (ref non_cb_blocks, ref seeds) = cand_meta[j];
                 other_skipped.extend(non_cb_blocks.iter().copied());
-                other_dead_sites.extend(other.bvh32_preloop_dead.iter().copied());
+                if let Some(walk) = &other.bvh32 {
+                    other_dead_sites.extend(walk.preloop_dead.iter().copied());
+                }
                 other_seeds.extend_from_slice(seeds);
             }
 
@@ -967,7 +816,6 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
                 &other_skipped,
                 &other_dead_sites,
                 &other_seeds,
-                &all_global_loads,
                 &mut meets,
             ) {
                 Ok(fin) => {
@@ -986,7 +834,7 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
     }
 
     let mut all_lifted_blocks: HashSet<usize> = HashSet::new();
-    let mut surviving_bvh32: Vec<(usize, Option<Site>, Vec<Value>)> = Vec::new();
+    let mut surviving_bvh32: Vec<(Option<Site>, Vec<Value>)> = Vec::new();
     let mut surviving_meta: Vec<SurvivingMeta> = Vec::new();
     let mut raw_dead_sites: HashMap<Site, u32> = HashMap::new();
     let mut raw_attr_loads: HashMap<Site, AttrLoad> = HashMap::new();
@@ -998,8 +846,9 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
 
         let qidx = plan.query_list.len();
         all_lifted_blocks.extend(cand.loop_blocks.iter().copied());
-        if cand.is_bvh32 {
-            surviving_bvh32.push((cand.header, cand.tlas_root_load, cand.bvh32_preloop_regs));
+        let active_mask = cand.bvh32.as_ref().and_then(|walk| walk.active_mask);
+        if let Some(walk) = cand.bvh32 {
+            surviving_bvh32.push((walk.root_load, walk.preloop_regs));
         }
 
         let input_src = |v: Value| -> InputSrc {
@@ -1012,30 +861,22 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
             }
         };
 
-        let origin_srcs = [
-            input_src(cand.origin_vals[0]),
-            input_src(cand.origin_vals[1]),
-            input_src(cand.origin_vals[2]),
-        ];
-        let dir_srcs = [
-            input_src(cand.dir_vals[0]),
-            input_src(cand.dir_vals[1]),
-            input_src(cand.dir_vals[2]),
-        ];
-        let tmax_src = input_src(cand.tmax_val);
+        let origin_srcs = cand.ray.origin_vals.map(input_src);
+        let dir_srcs = cand.ray.dir_vals.map(input_src);
+        let tmax_src = input_src(cand.ray.tmax_val);
 
         let tlas = TlasVaSrc {
-            base_lo: match cand.tlas_info.base_lo_val {
-                Some(v) => input_src(v),
-                None => InputSrc::Const(0),
-            },
-            base_hi: match cand.tlas_info.base_hi_val {
-                Some(v) => input_src(v),
-                None => InputSrc::Const(0),
-            },
+            base_lo: cand
+                .tlas_info
+                .base_lo_val
+                .map_or(InputSrc::Const(0), input_src),
+            base_hi: cand
+                .tlas_info
+                .base_hi_val
+                .map_or(InputSrc::Const(0), input_src),
         };
 
-        let active_mask_sgpr = cand.active_mask.and_then(|v| match ir.val_reg(v) {
+        let active_mask_sgpr = active_mask.and_then(|v| match ir.val_reg(v) {
             Reg::S(c) => Some(c),
             _ => None,
         });
@@ -1057,27 +898,14 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
             .accumulators
             .iter()
             .map(|a| {
-                let mut in_loop_regs: Vec<Reg> = a
-                    .in_loop_vals
-                    .iter()
-                    .map(|&v| ir.val_reg(v))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                let hdr_reg = ir.val_reg(a.header_phi);
-                in_loop_regs.retain(|&r| r != hdr_reg);
-                let out_regs: Vec<Reg> = a
-                    .out_vals
-                    .iter()
-                    .map(|&v| ir.val_reg(v))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+                let header_reg = ir.val_reg(a.header_phi);
+                let mut in_loop_regs = ir.sorted_regs(&a.in_loop_vals);
+                in_loop_regs.retain(|&r| r != header_reg);
                 Accumulator {
-                    header_reg: hdr_reg,
+                    header_reg,
                     next_reg: ir.val_reg(a.next_val),
                     in_loop_regs,
-                    out_regs,
+                    out_regs: ir.sorted_regs(&a.out_vals),
                 }
             })
             .collect();
@@ -1144,7 +972,7 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
         );
     }
 
-    for (_hdr, root_load, preloop_regs) in surviving_bvh32 {
+    for (root_load, preloop_regs) in surviving_bvh32 {
         if let Some(rl) = root_load {
             raw_dead_sites.insert(rl, 1);
         }
@@ -1164,29 +992,12 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
         let Some(cb) = &mut q.callback else {
             continue;
         };
-        match &mut cb.body {
-            CallbackBody::Inline { orig_block, insts } => {
-                for inst in insts.iter_mut() {
-                    let key = (*orig_block, inst.offset);
-                    if !plan.attr_loads.contains_key(&key)
-                        && let Some(&stub_val) = plan.dead_sites.get(&key)
-                    {
-                        *inst = make_stub_inst(inst, stub_val, wave64);
-                    }
-                }
-            }
-            CallbackBody::Blocks { sub_cfg } => {
-                for (sub_b, blk) in sub_cfg.cfg.blocks.iter_mut().enumerate() {
-                    let orig_b = sub_cfg.orig_block_ids[sub_b];
-                    for inst in &mut blk.insts {
-                        let key = (orig_b, inst.offset);
-                        if !plan.attr_loads.contains_key(&key)
-                            && let Some(&stub_val) = plan.dead_sites.get(&key)
-                        {
-                            *inst = make_stub_inst(inst, stub_val, wave64);
-                        }
-                    }
-                }
+        for (orig_block, inst) in cb.body.sites_mut() {
+            let key = (orig_block, inst.offset);
+            if !plan.attr_loads.contains_key(&key)
+                && let Some(&stub_val) = plan.dead_sites.get(&key)
+            {
+                *inst = make_stub_inst(inst, stub_val, wave64);
             }
         }
     }
@@ -1201,8 +1012,6 @@ fn lower_raw_callback(
     loop_blocks: &HashSet<usize>,
     accumulators: &[Accumulator],
 ) -> Callback {
-    let cb_sites = raw_callback_sites(ir, rcb);
-
     let body = match &rcb.kind {
         RawCallbackKind::Inline { block, start, end } => CallbackBody::Inline {
             orig_block: *block,
@@ -1218,29 +1027,6 @@ fn lower_raw_callback(
             }
         }
     };
-
-    let dedup_regs = |vals: &[Value]| -> Vec<Reg> {
-        vals.iter()
-            .map(|&v| ir.val_reg(v))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    };
-
-    let cand_t_reg = ir.val_reg(rcb.cand_t);
-    let cand_inv_d_reg = rcb.cand_inv_d.map(|v| ir.val_reg(v));
-    let cand_u_reg = rcb.cand_u.map(|v| ir.val_reg(v));
-    let cand_v_reg = rcb.cand_v.map(|v| ir.val_reg(v));
-    let cand_ff_reg = rcb.cand_ff.map(|v| ir.val_reg(v));
-    let cand_tri_regs = dedup_regs(&rcb.cand_tris);
-    let cand_inst_regs = dedup_regs(&rcb.cand_insts);
-    let cand_flag_regs = dedup_regs(&rcb.cand_flags);
-    let committed_t_old_reg = ir.val_reg(rcb.committed_t_old);
-    let committed_tri_old_reg = rcb.committed_tri_old.map(|v| ir.val_reg(v));
-    let committed_inst_old_reg = rcb.committed_inst_old.map(|v| ir.val_reg(v));
-    let committed_u_old_reg = rcb.committed_u_old.map(|v| ir.val_reg(v));
-    let committed_v_old_reg = rcb.committed_v_old.map(|v| ir.val_reg(v));
-    let committed_ff_old_reg = rcb.committed_ff_old.map(|v| ir.val_reg(v));
 
     let prebound_sgpr_masks: Vec<(u8, PreboundLane)> = rcb
         .prebound_lanes
@@ -1260,73 +1046,6 @@ fn lower_raw_callback(
         .into_iter()
         .collect();
 
-    let mut written_in_cb: HashSet<Reg> = HashSet::new();
-    for &site in &cb_sites {
-        for &(r, _) in &ir.inst(site).writes {
-            if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
-                written_in_cb.insert(r);
-            }
-        }
-    }
-    written_in_cb.insert(cand_t_reg);
-    written_in_cb.insert(committed_t_old_reg);
-    for r in [
-        cand_inv_d_reg,
-        cand_u_reg,
-        cand_v_reg,
-        cand_ff_reg,
-        committed_tri_old_reg,
-        committed_inst_old_reg,
-        committed_u_old_reg,
-        committed_v_old_reg,
-        committed_ff_old_reg,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        written_in_cb.insert(r);
-    }
-    written_in_cb.extend(cand_tri_regs.iter().copied());
-    written_in_cb.extend(cand_inst_regs.iter().copied());
-    written_in_cb.extend(cand_flag_regs.iter().copied());
-    for &(c, _) in &prebound_sgpr_masks {
-        written_in_cb.insert(Reg::S(c));
-        if ir.wave64 {
-            written_in_cb.insert(Reg::S(c.saturating_add(1)));
-        }
-    }
-    for &(d, _) in &forwarded_regs {
-        written_in_cb.insert(d);
-    }
-
-    let acc_regs: HashSet<Reg> = accumulators
-        .iter()
-        .flat_map(|a| {
-            std::iter::once(a.header_reg)
-                .chain(a.in_loop_regs.iter().copied())
-                .chain(std::iter::once(a.next_reg))
-        })
-        .collect();
-
-    let mut saved_invariants_set: BTreeSet<Reg> = BTreeSet::new();
-    for &site in &cb_sites {
-        for &(r, rv) in &ir.inst(site).reads {
-            if matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1)
-                || r == Reg::Scc
-                || acc_regs.contains(&r)
-            {
-                continue;
-            }
-            let defined_before_loop = !ir
-                .def_block
-                .get(&rv)
-                .is_some_and(|b| loop_blocks.contains(b));
-            if defined_before_loop && written_in_cb.contains(&r) {
-                saved_invariants_set.insert(r);
-            }
-        }
-    }
-
     let commit_decision = match rcb.commit_decision {
         RawCommitDecision::Always => CommitDecision::Always,
         RawCommitDecision::Never => CommitDecision::Never,
@@ -1344,29 +1063,57 @@ fn lower_raw_callback(
         },
     };
 
-    Callback {
+    let mut callback = Callback {
         body,
-        cand_t_reg,
-        cand_inv_d_reg,
-        cand_u_reg,
-        cand_v_reg,
-        cand_ff_reg,
-        cand_tri_regs,
-        cand_inst_regs,
-        cand_flag_regs,
+        cand_t_reg: ir.val_reg(rcb.cand_t),
+        cand_inv_d_reg: ir.val_reg(rcb.cand_inv_d),
+        cand_u_reg: rcb.cand_u.map(|v| ir.val_reg(v)),
+        cand_v_reg: rcb.cand_v.map(|v| ir.val_reg(v)),
+        cand_ff_reg: rcb.cand_ff.map(|v| ir.val_reg(v)),
+        cand_tri_regs: ir.sorted_regs(&rcb.cand_tris),
+        cand_inst_regs: ir.sorted_regs(&rcb.cand_insts),
+        cand_flag_regs: ir.sorted_regs(&rcb.cand_flags),
         cand_flag_init: rcb.cand_flag_init,
-        committed_t_old_reg,
-        committed_tri_old_reg,
-        committed_inst_old_reg,
-        committed_u_old_reg,
-        committed_v_old_reg,
-        committed_ff_old_reg,
+        committed_t_old_reg: ir.val_reg(rcb.committed_t_old),
+        committed_old_regs: rcb.committed_old.map(|old| old.map(|v| ir.val_reg(v))),
         commit_decision,
         abort_on_commit: rcb.abort_on_commit,
         prebound_sgpr_masks,
-        saved_invariants: saved_invariants_set.into_iter().collect(),
+        saved_invariants: Vec::new(),
         forwarded_regs,
+    };
+
+    let mut written_in_cb: HashSet<Reg> = callback.bound_regs(ir.wave64).collect();
+    for &site in &rcb.sites {
+        for &(r, _) in &ir.inst(site).writes {
+            if !r.is_exec() && r != Reg::Scc {
+                written_in_cb.insert(r);
+            }
+        }
     }
+
+    let acc_regs: HashSet<Reg> = accumulators
+        .iter()
+        .flat_map(|a| {
+            std::iter::once(a.header_reg)
+                .chain(a.in_loop_regs.iter().copied())
+                .chain(std::iter::once(a.next_reg))
+        })
+        .collect();
+
+    let mut saved_invariants: BTreeSet<Reg> = BTreeSet::new();
+    for &site in &rcb.sites {
+        for &(r, rv) in &ir.inst(site).reads {
+            if r.is_exec() || r == Reg::Scc || acc_regs.contains(&r) {
+                continue;
+            }
+            if !ir.defined_in(rv, loop_blocks) && written_in_cb.contains(&r) {
+                saved_invariants.insert(r);
+            }
+        }
+    }
+    callback.saved_invariants = saved_invariants.into_iter().collect();
+    callback
 }
 
 fn build_callback_sub_cfg(cfg: &Cfg, blocks: &[usize], merge_block: usize) -> CallbackSubCfg {

@@ -5,6 +5,8 @@ use cac_core::TryOnStatus;
 use crate::app::*;
 use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
+use crate::page::Page;
+use crate::model_confirm::ConfirmButton;
 use crate::icons::{category_icon, icon, Icon};
 use crate::models::{colour_of, is_swatch_category, swatch_of, variation_summary, with_game_colour, Pattern, Swatch};
 use crate::text::Weight;
@@ -74,9 +76,9 @@ impl App {
     /// it, with the controller's own button names (Xbox or PlayStation).
     fn hints(&self, g: &mut Gfx, left: f32, right: f32, bar_y: f32) {
         // on a card with variations A opens its strip first; inside the strip B returns to the grid
-        let on_variations = self.area().is_some() && self.zone == Zone::Grid && self.results.get(self.focus).is_some_and(|&m| self.opens_strip(m));
+        let on_variations = self.area().is_some() && matches!(self.cursor(), Hit::Card(_)) && self.results.get(self.focus).is_some_and(|&m| self.opens_strip(m));
         let mouse_on_variations = matches!(self.hit, Hit::Card(i) if self.results.get(i).is_some_and(|&m| self.opens_strip(m)));
-        let in_strip = self.area().is_some() && self.zone == Zone::Variants;
+        let in_strip = self.area().is_some() && self.in_strip();
         let open = self.strip_for.is_some() && self.area().is_some();
         let keep = if in_strip { "Keep" } else if on_variations || mouse_on_variations { "Variations" } else { "Keep" };
         let back = if in_strip || open { "Close" } else { "Revert" };
@@ -152,27 +154,10 @@ impl App {
         g.cv.reset_clip();
         self.draw_rail(g);
         match self.tab {
-            Tab::Clothing | Tab::Hair | Tab::Makeup | Tab::Headwear | Tab::Accessories | Tab::Tattoos | Tab::Addon | Tab::Fur => self.draw_browser(g),
+            _ if self.area().is_some() => self.draw_browser(g),
             Tab::Looks => self.draw_looks(g),
-            Tab::Body if crate::body_panel::enabled() => {
-                self.header(g, "Body", "Shape and proportions");
-                self.body_sliders.draw(g, self.geo.grid, self.device == Device::Pad);
-            }
-            Tab::Skin => {
-                self.header(g, "Skin", "Skin tone and how it matches across the body");
-                self.skin_sliders.draw(g, self.geo.grid, self.device == Device::Pad);
-            }
-            Tab::Body => self.draw_locked_sliders(g, "Body", "Shape and proportions", &["Height", "Torso", "Shoulders", "Arms", "Waist", "Hips", "Legs", "Chest"]),
-            // Face sliders (face_sculpt = on): Modmee's bone controls (KLVS and Z-ROX)
-            Tab::Face if crate::face_panel::enabled() => {
-                self.header(g, "Face", "Each feature is its own control");
-                self.face_sliders.draw(g, self.geo.grid, self.device == Device::Pad);
-            }
-            Tab::Eyes => {
-                self.header(g, "Eyes", "Eye colour and the eyes' shape");
-                self.eye_sliders.draw(g, self.geo.grid, self.device == Device::Pad);
-            }
-            Tab::Face => {
+            Tab::Body if !crate::body_panel::enabled() => self.draw_locked_sliders(g, "Body", "Shape and proportions", &["Height", "Torso", "Shoulders", "Arms", "Waist", "Hips", "Legs", "Chest"]),
+            Tab::Face if !crate::body_panel::face_enabled() => {
                 self.header(g, "Face", "Each feature is its own control");
                 let r = self.face_notice_rect(self.page_panel());
                 g.rrect(r, RADIUS, WARNING.faded(0.12));
@@ -181,13 +166,12 @@ impl App {
                 g.paragraph("Face editing is not available yet", Rect::new(r.x + 72.0, r.y + 16.0, r.w - 96.0, 60.0), T_BODY, Weight::Regular, IVORY, 3);
             }
             Tab::Character => self.draw_character(g),
-            Tab::Settings => {
-                self.header(g, "Settings", "Options for the title world");
-                self.settings.draw(g, self.geo.grid, self.device == Device::Pad);
-            }
-            Tab::Animations => {
-                self.header(g, "Animations", "Plays on the preview character");
-                self.anims.draw(g, self.geo.grid, self.device == Device::Pad);
+            _ => {
+                if let Some(p) = self.tab_page() {
+                    let (title, sub) = self.pages.get(p).header();
+                    self.header(g, title, sub);
+                    self.draw_page(g, p);
+                }
             }
         }
         // the studio panel is docked to the right (over the browser panel and the right third of the stage)
@@ -214,39 +198,29 @@ impl App {
     /// The Wear confirm card over everything (owner 12-10: "Wear this look? Your character's outfit changes."). Wear is
     /// focused when it opens: A wears, B cancels. Nothing while it is not shown.
     fn draw_wear_confirm(&self, g: &mut Gfx) {
-        let Some(focus) = self.wear_confirm else { return };
-        g.rrect(Rect::new(0.0, 0.0, self.geo.w, self.geo.h), 0.0, Color::rgba(0, 150));
-        let l = self.wear_confirm_layout();
-        let hover = self.mouse_px.map(|(x, y)| (x / self.scale, y / self.scale));
-        g.rrect(l.card, RADIUS, GRAPHITE);
-        g.stroke(l.card, RADIUS, 2.0, CHAMPAGNE);
+        let Some(focus) = self.wear_confirm_focus() else { return };
         let closing = self.wear_card_for_close();
         let (title, body, no) = if closing {
             ("Wear this look before leaving?", "Wear puts it on your character. Just exit leaves your character unchanged. Esc / B stays in the menu.", "Just exit")
         } else {
             ("Wear this look?", "Your character's outfit changes.", "Cancel")
         };
-        g.text_in(title, l.title, T_SECTION, Weight::Semibold, IVORY, Align::Left);
-        g.paragraph(body, l.body, T_BODY, Weight::Regular, MIST, 4);
         let b = |x: PadButton| pad_label(self.pad_style, x);
         // closing: both buttons answer with A on the focused one; B / Esc stays in the menu
         let (wear, cancel) = match (self.device == Device::Pad, closing) {
             (true, false) => (format!("Wear ({})", b(PadButton::A)), format!("Cancel ({})", b(PadButton::B))),
             _ => ("Wear".to_string(), no.to_string()),
         };
-        for (which, label) in [(crate::model_confirm::ConfirmButton::Keep, cancel.as_str()), (crate::model_confirm::ConfirmButton::Apply, wear.as_str())] {
-            let r = l.rect_of(which);
-            let hov = hover.is_some_and(|(x, y)| r.contains(x, y));
-            let (fill, fg) = match which {
-                crate::model_confirm::ConfirmButton::Apply => (if hov { CHAMPAGNE_HI } else { CHAMPAGNE }, GRAPHITE),
-                crate::model_confirm::ConfirmButton::Keep => (if hov { STEEL_HI } else { STEEL }, IVORY),
-            };
-            g.rrect(r, RADIUS, fill);
-            if focus == which {
-                g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, IVORY);
-            }
-            g.text_in(label, r, T_BODY, Weight::Semibold, fg, Align::Center);
-        }
+        self.draw_confirm_card(g, focus, CHAMPAGNE, (title, body), 4, [(cancel.as_str(), STEEL, STEEL_HI, IVORY), (wear.as_str(), CHAMPAGNE, CHAMPAGNE_HI, GRAPHITE)]);
+    }
+
+    fn draw_confirm_card(&self, g: &mut Gfx, focus: ConfirmButton, edge: Color, text: (&str, &str), lines: usize, buttons: [(&str, Color, Color, Color); 2]) {
+        g.rrect(Rect::new(0.0, 0.0, self.geo.w, self.geo.h), 0.0, Color::rgba(0, 150));
+        let hover = match self.hit {
+            Hit::Confirm(b) => Some(b),
+            _ => None,
+        };
+        crate::model_confirm::draw(g, &self.wear_confirm_layout(), text, edge, lines, buttons, focus, hover);
     }
 
     /// The canvas columns that hold the stage (every pixel the centre rect touches), in whole pixels.
@@ -316,24 +290,6 @@ impl App {
         }
     }
 
-    fn edge_fade_c(&self, g: &mut Gfx, r: Rect, left: bool, chevron: bool) {
-        let steps = 14;
-        let sw = r.w / steps as f32;
-        for k in 0..steps {
-            // opaque at the edge, clear towards the row
-            let t = (k as f32 + 0.5) / steps as f32;
-            let a = if left { 1.0 - t } else { t };
-            g.rrect(Rect::new(r.x + k as f32 * sw, r.y, sw + 0.5, r.h), 0.0, SLATE.with_alpha((235.0 * a.powf(0.8)) as u8));
-        }
-        if !chevron {
-            return;
-        }
-        let (cx, cy) = (if left { r.x + 14.0 } else { r.right() - 14.0 }, r.y + r.h / 2.0);
-        let k = if left { 1.0 } else { -1.0 };
-        g.line(cx + 4.0 * k, cy - 7.0, cx - 4.0 * k, cy, 2.5, MIST);
-        g.line(cx - 4.0 * k, cy, cx + 4.0 * k, cy + 7.0, 2.5, MIST);
-    }
-
     /// The studio's own pointer (the title's is unusable while the studio owns input).
     fn draw_pointer(&self, g: &mut Gfx, x: f32, y: f32) {
         let s = g.s;
@@ -367,8 +323,8 @@ impl App {
         g.text(&byline, sx + PAD + 62.0, 52.0 + dy, T_CAPTION, Weight::Regular, MIST_DIM);
         // current look and its state
         let lx = sx + self.geo.rail.w.max(RAIL_W) + 40.0;
-        g.text(&self.look_name, lx, 28.0 + dy, T_SECTION, Weight::Semibold, IVORY);
-        let nw = g.text_w(&self.look_name, T_SECTION, Weight::Semibold);
+        g.text(&self.lead.look_name, lx, 28.0 + dy, T_SECTION, Weight::Semibold, IVORY);
+        let nw = g.text_w(&self.lead.look_name, T_SECTION, Weight::Semibold);
         let (chip, tone) = self.look_chip();
         let col = Self::tone_colour(tone);
         let cw = g.text_w(chip, T_CAPTION, Weight::Semibold) + 36.0;
@@ -406,10 +362,8 @@ impl App {
                 g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI.with_alpha((lit * 255.0) as u8));
             }
         }
-        if self.device == Device::Pad && self.zone == Zone::TopBar {
-            if let Some((_, r)) = geo.btns.get(self.zone_idx) {
-                g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
-            }
+        if let Some((_, r)) = geo.btns.iter().find(|(b, _)| self.ring(Hit::Btn(*b))) {
+            g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
         }
     }
 
@@ -421,7 +375,7 @@ impl App {
             let (tab, fallback, ic) = TABS[i];
             let label = Self::tab_label(tab, fallback);
             let sel = tab == self.tab;
-            let hover = self.hit == Hit::Tab(i);
+            let hover = self.hit == Hit::Tab(tab);
             if sel {
                 g.rrect(*r, RADIUS, SLATE_HI);
                 g.rrect(Rect::new(r.x, r.y + 14.0, 5.0, r.h - 28.0), 2.5, CHAMPAGNE);
@@ -495,6 +449,10 @@ impl App {
         }
     }
 
+    fn draw_page(&self, g: &mut Gfx, p: Page) {
+        self.pages.get(p).draw(g, self.geo.grid, &self.page_env(p), self.device == Device::Pad);
+    }
+
     fn header(&self, g: &mut Gfx, title: &str, sub: &str) -> f32 {
         let p = self.geo.panel;
         g.text(title, p.x + PAD, p.y + PAD, T_TITLE, Weight::Semibold, IVORY);
@@ -512,7 +470,7 @@ impl App {
         g.rrect(geo.search, RADIUS, if hov || focused { STEEL_HI } else { STEEL });
         if focused {
             g.stroke(geo.search, RADIUS, 2.5, CHAMPAGNE);
-        } else if self.device == Device::Pad && self.zone == Zone::Search {
+        } else if self.ring(Hit::Search) {
             g.stroke(geo.search.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
         }
         icon(g, Icon::Search, geo.search.x + 30.0, geo.search.y + geo.search.h / 2.0, 24.0, if focused { CHAMPAGNE } else { MIST });
@@ -569,7 +527,7 @@ impl App {
             let sel = if *i >= self.cats.len() { self.category.is_none() } else { self.cats.get(*i).is_some_and(|c| Some(&c.0) == self.category.as_ref()) };
             let hover = self.hit == Hit::Chip(*i);
             g.rrect(*r, r.h / 2.0, if sel { CHAMPAGNE } else if hover { STEEL_HI } else { STEEL });
-            if self.device == Device::Pad && self.zone == Zone::Chips && self.zone_idx == *i {
+            if self.ring(Hit::Chip(*i)) {
                 g.stroke(r.inset(-3.0), 27.0, 3.0, CHAMPAGNE_HI);
             }
             let (name, count) = if *i >= self.cats.len() {
@@ -595,27 +553,6 @@ impl App {
             }
         }
         g.unclip();
-        // more chips past either edge: the row fades into the panel there, with a chevron (the row scrolls)
-        let cc = geo.chips_clip;
-        // with the scroll buttons there the fades carry no chevron of their own (owner 2026-12-10: two ">" side by side)
-        let chev = geo.chip_prev.is_none();
-        if self.chip_scroll > 0.5 {
-            self.edge_fade_c(g, Rect::new(cc.x - 2.0, cc.y - 4.0, 56.0, cc.h + 8.0), true, chev);
-        }
-        if geo.chips_total_w - self.chip_scroll > cc.w + 0.5 {
-            self.edge_fade_c(g, Rect::new(cc.right() - 54.0, cc.y - 4.0, 56.0, cc.h + 8.0), false, chev);
-        }
-        // the scroll buttons, always there while the row is wider than the panel (dim at the end they cannot go past)
-        for (r, left, can) in [(geo.chip_prev, true, self.chip_scroll > 0.5), (geo.chip_next, false, geo.chips_total_w - self.chip_scroll > cc.w + 0.5)] {
-            let Some(r) = r else { continue };
-            let hover = self.hit == Hit::ChipScroll(if left { -1 } else { 1 });
-            g.rrect(r, 22.0, if hover && can { STEEL.faded(0.9) } else { STEEL.faded(0.5) });
-            let c = if can { IVORY } else { MIST_DIM.faded(0.5) };
-            let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            let k = if left { 1.0 } else { -1.0 };
-            g.line(cx + 4.0 * k, cy - 7.0, cx - 4.0 * k, cy, 2.5, c);
-            g.line(cx - 4.0 * k, cy, cx + 4.0 * k, cy + 7.0, 2.5, c);
-        }
         // toggles
         let labels = crate::app::TOGGLE_LABELS;
         let states = [self.fits_body, self.in_look, self.show_unnamed, self.show_unavailable];
@@ -630,7 +567,7 @@ impl App {
                 g.ring(r.x + 22.0, r.y + r.h / 2.0, 7.0, 1.5, MIST_DIM);
             }
             g.text_in(labels[i], Rect::new(r.x + 38.0, r.y, r.w - 44.0, r.h), T_CAPTION + 2.0, Weight::Regular, if on { IVORY } else { MIST }, Align::Left);
-            if self.device == Device::Pad && self.zone == Zone::Toggles && self.zone_idx == i {
+            if self.ring(Hit::Toggle(i)) {
                 g.stroke(r.inset(-3.0), 25.0, 3.0, CHAMPAGNE_HI);
             }
         }
@@ -665,7 +602,7 @@ impl App {
         if let Some(r) = geo.wear_label {
             g.text("WEARING NOW", r.x, r.y + 2.0, T_CAPTION, Weight::Semibold, MIST_DIM);
         }
-        for (i, (p, r)) in geo.wear.iter().enumerate() {
+        for (p, r) in &geo.wear {
             let hover = self.hit == Hit::Wear(*p);
             g.rrect(*r, RADIUS, STEEL);
             let name = self.worn_label(p.item);
@@ -675,7 +612,7 @@ impl App {
                 g.rrect(xr, 8.0, DANGER.faded(0.9));
             }
             icon(g, Icon::Close, xr.x + 20.0, xr.y + xr.h / 2.0, 16.0, if hover { GRAPHITE } else { MIST });
-            if self.device == Device::Pad && self.zone == Zone::Wear && self.zone_idx == i {
+            if self.ring(Hit::Wear(*p)) {
                 g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
             }
         }
@@ -686,35 +623,8 @@ impl App {
         }
         // grid
         g.clip(Rect::new(geo.grid.x - 6.0, geo.grid.y - 6.0, geo.grid.w + 12.0, geo.grid.h + 12.0));
-        if self.hair_colour_shown() {
-            // the Hair tab's "Any colour" chip: the colour wheel instead of cards
-            self.hair_colour.draw(g, geo.grid, self.fur_palettes(), self.device == Device::Pad);
-            g.unclip();
-            return;
-        }
-        if self.garment_dye_shown() {
-            // the Clothing tab's "Garment Dye" chip: live per-piece RGB dyeing
-            self.garment_dye.draw(g, geo.grid, self.device == Device::Pad);
-            g.unclip();
-            return;
-        }
-        if self.grillz_color_shown() {
-            // the Accessories tab's "Grillz Color" chip: live custom RGB Grillz tint
-            self.grillz_color.draw(g, geo.grid, self.device == Device::Pad);
-            g.unclip();
-            return;
-        }
-        if let Some(idx) = self.addon_panel_shown() {
-            // external add-on customizer panel: spectrum wheel + preset swatches + 3 sliders
-            self.addon_panel.draw(idx, g, geo.grid, self.device == Device::Pad);
-            g.unclip();
-            return;
-        }
-        if let Some(item) = self.fur_colour_open_item() {
-            // the Fur tab's per-card zone colourway picker instead of cards
-            if let Some(pv) = self.fur_picker_view(item) {
-                self.fur_colour.draw(g, geo.grid, &pv, self.device == Device::Pad);
-            }
+        if let Some(p) = self.page() {
+            self.draw_page(g, p);
             g.unclip();
             return;
         }
@@ -794,7 +704,10 @@ impl App {
             Hit::CardChip(i, v) if self.results.get(i) == Some(&m) => Some(v),
             _ => None,
         });
-        let pad_v = (self.device == Device::Pad && self.zone == Zone::Variants && self.style_focus.is_none()).then_some(self.zone_idx);
+        let pad_v = match self.cursor() {
+            Hit::Swatch(v) if self.device == Device::Pad => Some(v),
+            _ => None,
+        };
         let shown = hov_v.or(pad_v).unwrap_or_else(|| self.variant_of(m)).min(model.items.len() - 1);
         let label = if model.variants[shown].is_empty() { format!("{} {}", model.name, shown + 1) } else { model.variants[shown].clone() };
         let label = match self.card_style(m, model.items[shown]) {
@@ -847,7 +760,7 @@ impl App {
         self.draw_style_row(g, m);
         if let Some(zr) = self.geo.strip_zones {
             let hov = self.hit == Hit::StripZones;
-            let pad = self.device == Device::Pad && self.zone == Zone::Variants && self.zones_focus;
+            let pad = self.ring(Hit::StripZones);
             let fill = if pad || hov { STEEL_HI.mix(CHAMPAGNE, 0.28) } else { STEEL_HI.mix(CHAMPAGNE, 0.14) };
             g.rrect(zr, zr.h / 2.0, fill);
             g.stroke(zr, zr.h / 2.0, if pad || hov { 2.0 } else { 1.2 }, if pad || hov { CHAMPAGNE } else { Color::rgba(0xFFFFFF, 55) });
@@ -870,7 +783,10 @@ impl App {
             Hit::Style(k) => Some(k),
             _ => None,
         };
-        let pad_k = if self.device == Device::Pad && self.zone == Zone::Variants { self.style_focus } else { None };
+        let pad_k = match self.cursor() {
+            Hit::Style(k) if self.device == Device::Pad => Some(k),
+            _ => None,
+        };
         for (k, pr) in &geo.styles {
             let Some(st) = styles.get(*k) else { continue };
             let on = Some(*k) == cur;
@@ -1091,7 +1007,10 @@ impl App {
             Hit::Swatch(v) if strip_open => Some(v),
             _ => None,
         };
-        let from_pad = (strip_open && self.device == Device::Pad && self.zone == Zone::Variants).then_some(self.zone_idx);
+        let from_pad = match self.cursor() {
+            Hit::Swatch(v) if strip_open && self.device == Device::Pad => Some(v),
+            _ => None,
+        };
         let from_try = match &self.view.status {
             TryOnStatus::Previewing(p) | TryOnStatus::Loading(p) => model.items.iter().position(|&i| i == p.item),
             _ => None,
@@ -1144,7 +1063,7 @@ impl App {
             let pulse = if loading { 0.55 + 0.45 * ((self.anim_now() as f32 / 300.0).sin() * 0.5 + 0.5) } else { 1.0 };
             g.dashed(r.inset(1.0), RADIUS, 2.5, 10.0, 7.0, (self.anim_now() as f32 / 45.0) % 17.0, CHAMPAGNE.faded(pulse));
         }
-        if self.device == Device::Pad && self.focus == idx {
+        if self.ring(Hit::Card(idx)) {
             // focus is ivory and set off the card, never gold: gold means trying (dashed) or worn (solid)
             g.stroke(r.inset(-5.0), RADIUS + 5.0, 3.0, IVORY);
         }
@@ -1364,7 +1283,7 @@ impl App {
                 self.item_chip(g, cx, cy, cr.w / 2.0, model.items[*v], &swatch_of(&model.variants[*v], model.kinds[*v], *v), fade);
                 // a ring marks the worn variation (gold) and the one the card shows, but only while the card is in use
                 // (hovered, focused or trying): an idle card's default variation is not a selection
-                let active = t > 0.02 || previewing || loading || (self.device == Device::Pad && self.focus == idx);
+                let active = t > 0.02 || previewing || loading || self.ring(Hit::Card(idx));
                 if Some(*v) == eq {
                     g.ring(cx, cy, cr.w / 2.0 + 3.5, 2.0, CHAMPAGNE);
                 } else if Some(*v) == hov || (hov.is_none() && *v == sel && active) {
@@ -1378,7 +1297,7 @@ impl App {
                 let pr = Rect::new(mr.x, mr.y - 3.0 * t, pw, mr.h);
                 g.rrect(pr, mr.h / 2.0, STEEL_HI.mix(MIST, 0.12).faded(fade));
                 g.text_in(&text, pr, T_CAPTION - 2.0, Weight::Semibold, IVORY.faded(fade), Align::Center);
-            } else if t > 0.02 || (self.device == Device::Pad && self.focus == idx) {
+            } else if t > 0.02 || self.ring(Hit::Card(idx)) {
                 // subtle affordance on hovered/focused multi-variation cards so clicking to open swatches is discoverable (M05)
                 let text = "Swatches \u{25be}";
                 let pw = g.text_w(text, T_CAPTION - 3.0, Weight::Semibold) + 14.0;
@@ -1488,7 +1407,7 @@ impl App {
         } else if t > 0.05 {
             g.ring(cx, cy, 37.0, 2.0, MIST.faded(t));
         }
-        if self.device == Device::Pad && self.focus == idx {
+        if self.ring(Hit::Card(idx)) {
             // focus is ivory and set off the card, never gold: gold means trying (dashed) or worn (solid)
             g.stroke(r.inset(-5.0), RADIUS + 5.0, 3.0, IVORY);
         }
@@ -1534,7 +1453,7 @@ impl App {
     }
 
     fn focus_ring(&self, g: &mut Gfx, c: Ctl, r: Rect, rad: f32) {
-        if self.device == Device::Pad && self.ctl_focus == Some(c) {
+        if self.ring(Hit::Ctl(c)) {
             g.stroke(r.inset(-3.0), rad + 3.0, 3.0, CHAMPAGNE_HI);
         }
     }
@@ -1686,28 +1605,9 @@ impl App {
     /// Cancel is focused when it opens: A on it changes nothing.
     fn draw_target_confirm(&self, g: &mut Gfx) {
         let (Some(c), Some(focus)) = (self.target_confirm_open(), self.target_confirm_focus()) else { return };
-        g.rrect(Rect::new(0.0, 0.0, self.geo.w, self.geo.h), 0.0, Color::rgba(0, 150));
-        let l = self.wear_confirm_layout();
-        let hover = self.mouse_px.map(|(x, y)| (x / self.scale, y / self.scale));
-        g.rrect(l.card, RADIUS, GRAPHITE);
-        g.stroke(l.card, RADIUS, 2.0, WARNING);
-        g.text_in(&c.title(), l.title, T_SECTION, Weight::Semibold, IVORY, Align::Left);
-        g.paragraph(&c.body(), l.body, T_BODY, Weight::Regular, MIST, 5);
         let b = |x: PadButton| pad_label(self.pad_style, x);
         let (yes, cancel) = if self.device == Device::Pad { (format!("{} ({})", c.yes(), b(PadButton::A)), format!("Cancel ({})", b(PadButton::B))) } else { (c.yes().to_string(), "Cancel".to_string()) };
-        for (which, label) in [(crate::model_confirm::ConfirmButton::Keep, cancel.as_str()), (crate::model_confirm::ConfirmButton::Apply, yes.as_str())] {
-            let r = l.rect_of(which);
-            let hov = hover.is_some_and(|(x, y)| r.contains(x, y));
-            let (fill, fg) = match which {
-                crate::model_confirm::ConfirmButton::Apply => (if hov { DANGER } else { DANGER.faded(0.8) }, IVORY),
-                crate::model_confirm::ConfirmButton::Keep => (if hov { CHAMPAGNE_HI } else { CHAMPAGNE }, GRAPHITE),
-            };
-            g.rrect(r, RADIUS, fill);
-            if focus == which {
-                g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, IVORY);
-            }
-            g.text_in(label, r, T_BODY, Weight::Semibold, fg, Align::Center);
-        }
+        self.draw_confirm_card(g, focus, WARNING, (c.title().as_str(), c.body().as_str()), 5, [(cancel.as_str(), CHAMPAGNE, CHAMPAGNE_HI, GRAPHITE), (yes.as_str(), DANGER.faded(0.8), DANGER, IVORY)]);
     }
 
     fn draw_looks(&self, g: &mut Gfx) {
@@ -1740,40 +1640,23 @@ impl App {
         self.focus_ring(g, Ctl::ClearOutfit, b[2], RADIUS);
         // saved looks (up to 16 per character model: Lucia / Jason)
         let who = self.who().0.to_uppercase();
-        let hdr = format!("SAVED LOOKS — {who} ({} / {})", self.saved.len(), crate::app::MAX_LOOKS_PER_LEAD);
+        let hdr = format!("SAVED LOOKS — {who} ({} / {})", self.lead.saved.len(), crate::app::MAX_LOOKS_PER_LEAD);
         g.text(&hdr, p.x + PAD, p.y + 358.0, T_CAPTION, Weight::Semibold, MIST_DIM);
-        if self.saved.is_empty() {
+        if self.lead.saved.is_empty() {
             let r = Rect::new(p.x + PAD, p.y + 392.0, p.w - 2.0 * PAD, 160.0);
             g.rrect(r, RADIUS, STEEL.faded(0.45));
             icon(g, Icon::Looks, r.x + r.w / 2.0, r.y + 44.0, 36.0, MIST_DIM);
             g.text_in("No saved looks yet", Rect::new(r.x, r.y + 76.0, r.w, 32.0), T_BODY + 2.0, Weight::Semibold, MIST, Align::Center);
             g.text_in("Save up to 16 looks for each character.", Rect::new(r.x, r.y + 114.0, r.w, 28.0), T_CAPTION + 1.0, Weight::Regular, MIST_DIM, Align::Center);
-            if let Some((_, r)) = self.geo.look_btns.iter().find(|(a, _)| *a == LookAct::New) {
-                self.button(g, *r, "Save new look", Icon::Save, self.can_save(), self.hit == Hit::LookBtn(LookAct::New), true);
-                self.focus_ring(g, Ctl::LookBtn(LookAct::New), *r, RADIUS);
-            }
-            if let Some((_, r)) = self.geo.look_btns.iter().find(|(a, _)| *a == LookAct::PhotoSpot) {
-                self.button(g, *r, "Set photo spot", Icon::Looks, true, self.hit == Hit::LookBtn(LookAct::PhotoSpot), false);
-                self.focus_ring(g, Ctl::LookBtn(LookAct::PhotoSpot), *r, RADIUS);
-            }
-            for (a, label) in [(LookAct::Export, "Export"), (LookAct::Import, "Import")] {
-                if let Some((_, r)) = self.geo.look_btns.iter().find(|(b, _)| *b == a) {
-                    self.button(g, *r, label, Icon::Looks, true, self.hit == Hit::LookBtn(a), false);
-                    self.focus_ring(g, Ctl::LookBtn(a), *r, RADIUS);
-                }
-            }
-            g.unclip();
-            self.page_scrollbar(g);
-            return;
         }
         for (i, r) in self.geo.looks.iter().enumerate() {
-            let sel = i == self.look_sel && (self.ctl_focus.is_none() || matches!(self.ctl_focus, Some(Ctl::LookBtn(_))));
+            let sel = i == self.lead.look_sel && !matches!(self.cursor(), Hit::Ctl(c) if !matches!(c, Ctl::LookBtn(_)));
             let hover = self.hit == Hit::Look(i);
             g.rrect(*r, RADIUS, if sel { STEEL_HI } else if hover { STEEL } else { STEEL.faded(0.6) });
             if sel {
                 g.stroke(*r, RADIUS, 2.0, CHAMPAGNE.faded(0.7));
             }
-            let (name, look) = &self.saved[i];
+            let (name, look) = &self.lead.saved[i];
             g.text(name, r.x + 20.0, r.y + 12.0, T_BODY + 2.0, Weight::Semibold, IVORY);
             let pieces = look.outfit.len();
             let sub = match &look.model {
@@ -1785,16 +1668,17 @@ impl App {
                 g.text_in("Current", Rect::new(r.right() - 140.0, r.y, 120.0, r.h), T_CAPTION + 1.0, Weight::Semibold, SUCCESS, Align::Right);
             }
         }
-        let full = self.saved.len() >= crate::app::MAX_LOOKS_PER_LEAD;
+        let full = self.lead.saved.len() >= crate::app::MAX_LOOKS_PER_LEAD;
         for (a, r) in &self.geo.look_btns {
-            let hover = self.hit == Hit::LookBtn(*a);
+            let hover = self.hit == Hit::Ctl(Ctl::LookBtn(*a));
             match a {
                 LookAct::Apply => self.button(g, *r, "Apply", Icon::Check, true, hover, true),
                 LookAct::Overwrite => self.button(g, *r, "Update", Icon::Save, self.can_save(), hover, false),
                 LookAct::Delete => {
-                    let label = if self.confirm_delete == Some(self.look_sel) { "Confirm" } else { "Delete" };
+                    let label = if self.confirm_delete == Some(self.lead.look_sel) { "Confirm" } else { "Delete" };
                     self.button(g, *r, label, Icon::Close, true, hover, false)
                 }
+                LookAct::New if self.lead.saved.is_empty() => self.button(g, *r, "Save new look", Icon::Save, self.can_save(), hover, true),
                 LookAct::New => {
                     let label = if full { "Full" } else { "Save new" };
                     self.button(g, *r, label, Icon::Save, !full && self.can_save(), hover, false)

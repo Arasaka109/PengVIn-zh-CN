@@ -8,12 +8,12 @@
 //! fault, config off or DLL stop: FREEZE_ENTITY_POSITION FALSE and SET_BLOCKING_OF_NON_TEMPORARY_EVENTS FALSE on exactly
 //! the recorded handles that still exist. Probe events `menu_calm_on` / `menu_calm_off` carry the counts.
 //!
-//! Exclusions reuse fur_hostility's facts and natives (its `nat` and `story`): the player, IS_PED_A_PLAYER, the
+//! Exclusions reuse fur_hostility's facts and natives (fur_hostility::natives): the player, IS_PED_A_PLAYER, the
 //! secondary player ped (other protagonist), preview_copy::own_peds (copy and parlor ped; a scan is skipped when that
 //! list cannot be read), peds fur_hostility has tasked, non-humans (furry_aggro's predators), dead peds, story
 //! characters, population types outside 1..=5, peds in a vehicle.
 //!
-//! Natives (all inside guard::guarded). Shared with fur_hostility.rs (cited there): PLAYER_PED_ID,
+//! Natives (all inside guard::guarded). Shared through fur_hostility::natives (cited there): PLAYER_PED_ID,
 //! GET_IS_LOADING_SCREEN_ACTIVE, GET_PED_NEARBY_PEDS, DOES_ENTITY_EXIST, IS_ENTITY_A_PED, IS_PED_A_PLAYER,
 //! IS_ENTITY_DEAD, IS_PED_HUMAN, GET_ENTITY_COORDS, GET_ENTITY_POPULATION_TYPE, IS_PED_IN_ANY_VEHICLE,
 //! VI_GET_SECONDARY_PLAYER_PED, CLEAR_PED_TASKS. New here (VISE MIT, ~/third-party/upstream-review-20261210/vise/docs):
@@ -28,21 +28,17 @@
 //! UNVERIFIED in the title: that frozen ambient peds hold still without sliding, that blocking events stops a fight from
 //! starting, and that the ambient AI takes the peds back after the release.
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering::*;
 use std::sync::{Mutex, OnceLock};
 
-use crate::fur_hostility::nat;
+use crate::ambient::{self as nv, Log, R, call};
 use crate::menu_calm_logic::{self as cl, Act, Cand};
-use crate::preview_copy::{base, H};
-use crate::vise_link::invoke;
+use crate::preview_copy::H;
 
 const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
 const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834C_DF67_555C_B075;
-const MAX_ARRAY: u64 = 512;
-const MAX_EXAMINED: usize = 64;
 const LOG_PER_EVENT: u32 = 40;
 
 static CFG: OnceLock<cl::Config> = OnceLock::new();
@@ -52,43 +48,15 @@ struct State {
     m: cl::Machine,
     next_scan: u64,
     stopped: bool,
-    logged: HashMap<&'static str, u32>,
+    log: Log,
     /// Calm acts that failed (refused or faulted) since the menu opened, for the off line.
     failed: u32,
     /// Player ped protected while the menu is open (frozen, invincible, blocking events); restored on close.
     calmed_player: Option<(H, bool)>,
 }
 
-#[derive(Debug)]
-#[allow(dead_code)] // read through Debug in the fault line
-enum Bad {
-    Fault(&'static str, crate::guard::Fault),
-    Refused(&'static str),
-}
-
-type R<T> = Result<T, Bad>;
-
-fn call(name: &'static str, hash: u64, args: &[u64]) -> R<[u64; 4]> {
-    match crate::guard::guarded(|| invoke(hash, args)) {
-        Ok(Some(r)) => Ok(r),
-        Ok(None) => Err(Bad::Refused(name)),
-        Err(f) => Err(Bad::Fault(name, f)),
-    }
-}
-
-fn yes(name: &'static str, hash: u64, args: &[u64]) -> R<bool> {
-    call(name, hash, args).map(|r| r[0] as u32 != 0)
-}
-
-fn log_ev(st: &mut State, ev: &'static str, kv: Vec<(&'static str, String)>) {
-    let n = st.logged.entry(ev).or_insert(0);
-    *n += 1;
-    if *n > LOG_PER_EVENT {
-        return;
-    }
-    let line = kv.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
-    crate::log(&format!("{ev}: {line}"));
-    crate::probe_live::emit_ext(ev, &kv.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>());
+fn flag(name: &'static str, hash: u64, h: H, on: bool) -> bool {
+    call(name, hash, &[h.0, h.1, on as u64]).is_ok()
 }
 
 /// Main thread at load.
@@ -110,11 +78,11 @@ pub fn tick() {
     let now = crate::preview_copy::now_ms();
     let Some(cfg) = CFG.get() else { return };
     let Ok(mut slot) = STATE.try_lock() else { return };
-    let st = slot.get_or_insert_with(|| State { m: cl::Machine::new(), next_scan: 0, stopped: false, logged: HashMap::new(), failed: 0, calmed_player: None });
+    let st = slot.get_or_insert_with(|| State { m: cl::Machine::new(), next_scan: 0, stopped: false, log: Log::new(LOG_PER_EVENT), failed: 0, calmed_player: None });
     if st.m.disabled || st.stopped {
         return;
     }
-    if crate::gate_feed::SHUTDOWN.load(Relaxed) {
+    if crate::stopping() {
         st.stopped = true;
         release_player(st);
         let acts = st.m.release_all("dll_stopping");
@@ -145,7 +113,7 @@ pub fn tick() {
             release_player(st);
             let acts = st.m.fault();
             run(st, &acts);
-            log_ev(st, "menu_calm_fault", vec![("detail", format!("{b:?}; off for this session"))]);
+            st.log.kv("menu_calm_fault", vec![("detail", format!("{b:?}; off for this session"))]);
         }
     }
 }
@@ -158,24 +126,23 @@ fn calm_player(st: &mut State, me: H) {
     }
     release_player(st);
     let freeze = !crate::world_freeze::SESSION.load(Relaxed);
-    let _ = call("CLEAR_PED_TASKS", nat::CLEAR_PED_TASKS, &[me.0, me.1, 0]);
-    let _ = call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[me.0, me.1, 1]);
-    let _ = call("SET_ENTITY_INVINCIBLE", SET_ENTITY_INVINCIBLE, &[me.0, me.1, 1]);
+    let _ = nv::clear_tasks(me);
+    flag("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, me, true);
+    flag("SET_ENTITY_INVINCIBLE", SET_ENTITY_INVINCIBLE, me, true);
     if freeze {
-        let _ = call("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, &[me.0, me.1, 1]);
+        flag("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, me, true);
     }
     st.calmed_player = Some((me, freeze));
 }
 
 fn release_player(st: &mut State) {
     let Some((h, froze)) = st.calmed_player.take() else { return };
-    let alive = yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[h.0, h.1]).unwrap_or(false);
-    if alive {
+    if nv::exists(h).unwrap_or(false) {
         if froze && !crate::world_freeze::SESSION.load(Relaxed) {
-            let _ = call("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, &[h.0, h.1, 0]);
+            flag("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, h, false);
         }
-        let _ = call("SET_ENTITY_INVINCIBLE", SET_ENTITY_INVINCIBLE, &[h.0, h.1, 0]);
-        let _ = call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 0]);
+        flag("SET_ENTITY_INVINCIBLE", SET_ENTITY_INVINCIBLE, h, false);
+        flag("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, h, false);
     }
 }
 
@@ -184,110 +151,68 @@ fn run(st: &mut State, acts: &[Act]) {
         match *a {
             Act::On => {
                 st.failed = 0;
-                log_ev(st, "menu_calm_on", vec![("radius_m", format!("{}", cl::RADIUS_M))]);
+                st.log.kv("menu_calm_on", vec![("radius_m", format!("{}", cl::RADIUS_M))]);
             }
             Act::Calm(h) => {
                 // a refusal or fault on one ped costs only that ped (it stays recorded: the release is harmless)
-                let cleared = call("CLEAR_PED_TASKS_IMMEDIATELY", CLEAR_PED_TASKS_IMMEDIATELY, &[h.0, h.1, 0, 0]).is_ok()
-                    || call("CLEAR_PED_TASKS", nat::CLEAR_PED_TASKS, &[h.0, h.1, 0]).is_ok();
-                let ok = cleared
-                    & call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 1]).is_ok()
-                    & call("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, &[h.0, h.1, 1]).is_ok();
+                let cleared = call("CLEAR_PED_TASKS_IMMEDIATELY", CLEAR_PED_TASKS_IMMEDIATELY, &[h.0, h.1, 0, 0]).is_ok() || nv::clear_tasks(h).is_ok();
+                let ok = cleared & flag("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, h, true) & flag("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, h, true);
                 if !ok {
                     st.failed += 1;
                 }
                 let n = st.m.calmed().len();
-                log_ev(st, "menu_calm_ped", vec![("ped", hx(h)), ("ok", ok.to_string()), ("calmed", n.to_string())]);
+                st.log.kv("menu_calm_ped", vec![("ped", nv::hx(h)), ("ok", ok.to_string()), ("calmed", n.to_string())]);
             }
             Act::Release(h) => {
-                let alive = yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[h.0, h.1]).unwrap_or(false);
-                if alive {
-                    let _ = call("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, &[h.0, h.1, 0]);
-                    let _ = call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 0]);
+                if nv::exists(h).unwrap_or(false) {
+                    flag("FREEZE_ENTITY_POSITION", FREEZE_ENTITY_POSITION, h, false);
+                    flag("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, h, false);
                 }
             }
             Act::Off(why, n) => {
                 let failed = st.failed;
-                log_ev(st, "menu_calm_off", vec![("why", why.to_string()), ("released", n.to_string()), ("failed", failed.to_string())]);
+                st.log.kv("menu_calm_off", vec![("why", why.to_string()), ("released", n.to_string()), ("failed", failed.to_string())]);
             }
         }
     }
 }
 
-fn hx(h: H) -> String {
-    format!("{:x}:{:x}", h.0, h.1)
-}
-
-fn coords(h: H) -> R<[f32; 3]> {
-    let r = call("GET_ENTITY_COORDS", nat::GET_ENTITY_COORDS, &[h.0, h.1, 0])?;
-    Ok(crate::furry_aggro_logic::coords_from_cells(r[0], r[1]))
-}
-
 /// The player handle and nearby peds' facts, or None when this scan should be skipped.
 fn scan(st: &mut State) -> R<Option<(H, Vec<Cand>)>> {
-    if base() == 0 || !crate::vise_link::attached() || crate::model_swap::BUSY.load(Relaxed) {
-        return Ok(None);
-    }
-    if yes("GET_IS_LOADING_SCREEN_ACTIVE", nat::GET_IS_LOADING_SCREEN_ACTIVE, &[])? {
-        return Ok(None);
-    }
-    let r = call("PLAYER_PED_ID", nat::PLAYER_PED_ID, &[])?;
-    let me: H = (r[0], r[1]);
-    if (me.0 | me.1) == 0 {
-        return Ok(None);
-    }
+    let Some(me) = nv::player()? else { return Ok(None) };
     // our own peds and fur_hostility's: a list that cannot be read now skips the scan (never calm the copy by accident)
     let Some(ours) = crate::preview_copy::own_peds_checked() else { return Ok(None) };
     let Some(fur) = crate::fur_hostility::tasked_peds() else { return Ok(None) };
-    let pos = coords(me)?;
-    let mut buf = [0u64; 8];
-    call("GET_PED_NEARBY_PEDS", nat::GET_PED_NEARBY_PEDS, &[me.0, me.1, buf.as_mut_ptr() as u64, 0xFFFF_FFFF])?;
-    // SAFETY: our own buffer; the title wrote its first cell behind the compiler's back
-    let arr = unsafe { std::ptr::read_volatile(buf.as_ptr()) } as usize;
-    let count = if arr < 0x10000 { None } else { crate::mem::u64(arr + 0x10) };
-    let Some(count) = count.filter(|c| *c <= MAX_ARRAY) else {
-        log_ev(st, "menu_calm_nearby_unreadable", vec![("array", format!("0x{arr:x}"))]);
+    let near = nv::nearby(me, &mut st.log, "menu_calm_nearby_unreadable")?;
+    if near.is_empty() {
         return Ok(Some((me, Vec::new())));
-    };
-    let partner = match call("VI_GET_SECONDARY_PLAYER_PED", nat::GET_SECONDARY_PLAYER_PED, &[]) {
-        Ok(r) => Some((r[0], r[1])).filter(|h| (h.0 | h.1) != 0),
-        Err(Bad::Refused(_)) => None,
-        Err(b) => return Err(b),
-    };
+    }
+    let partner = nv::partner()?;
     let mut out: Vec<Cand> = Vec::new();
-    for i in 0..(count as usize).min(MAX_EXAMINED) {
-        let (Some(a), Some(b)) = (crate::mem::u64(arr + 0x28 + i * 16), crate::mem::u64(arr + 0x30 + i * 16)) else { break };
-        let h: H = (a, b);
-        if (a | b) == 0 || h == me || out.iter().any(|c| c.h == h) {
-            continue;
-        }
-        if !yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[a, b])? || !yes("IS_ENTITY_A_PED", nat::IS_ENTITY_A_PED, &[a, b])? {
-            continue;
-        }
-        let mut c = Cand::street(h, crate::furry_aggro_logic::dist2(pos, coords(h)?).sqrt());
+    for (h, dist2) in near {
+        let mut c = Cand::street(h, dist2.sqrt());
         c.ours = ours.contains(&h);
         c.fur_tasked = fur.contains(&h);
-        c.player_or_protagonist = Some(h) == partner || yes("IS_PED_A_PLAYER", nat::IS_PED_A_PLAYER, &[a, b])?;
+        c.player_or_protagonist = nv::player_or_protagonist(h, partner)?;
         if c.dist_m > cl::RADIUS_M || c.ours || c.fur_tasked || c.player_or_protagonist {
             out.push(c);
             continue;
         }
-        c.dead = yes("IS_ENTITY_DEAD", nat::IS_ENTITY_DEAD, &[a, b])?;
+        c.dead = nv::dead(h)?;
         if c.dead {
             out.push(c);
             continue;
         }
-        c.human = yes("IS_PED_HUMAN", nat::IS_PED_HUMAN, &[a, b])?;
-        c.in_combat = yes("IS_PED_IN_COMBAT", nat::IS_PED_IN_COMBAT, &[a, b, me.0, me.1]).unwrap_or(false);
+        c.human = nv::human(h)?;
+        c.in_combat = nv::fighting(h, me).unwrap_or(false);
         if !c.human && !c.in_combat {
             out.push(c);
             continue;
         }
-        let pop = call("GET_ENTITY_POPULATION_TYPE", nat::GET_ENTITY_POPULATION_TYPE, &[a, b])?[0] as u32;
-        c.street = (1..=5).contains(&pop);
+        c.street = nv::street(h)?;
         let candidate = (c.human && c.street) || c.in_combat;
-        c.story = candidate && crate::fur_hostility::is_story_ped(h).unwrap_or(true);
-        c.in_vehicle = candidate && !c.story && yes("IS_PED_IN_ANY_VEHICLE", nat::IS_PED_IN_ANY_VEHICLE, &[a, b, 0, 0, 0])?;
+        c.story = candidate && nv::story(h).unwrap_or(true);
+        c.in_vehicle = candidate && !c.story && nv::in_any_vehicle(h)?;
         out.push(c);
     }
     Ok(Some((me, out)))

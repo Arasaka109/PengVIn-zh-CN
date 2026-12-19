@@ -1,9 +1,3 @@
-//! Garment-capture self-test probes (findings/BR-probe-build.md), the PURE part: config and item-list parsing, the
-//! log line format, the hat journal, read-only memory walks over a `Mem` reader, the E1 gate verdict and the E1 hat
-//! machine (driven through `cac_core::Game`, the try-on stack's game trait). No Windows types and no game access here:
-//! the DLL side (`probe_live.rs`) supplies the reader, the `Game` (`live::LiveGame`, wired) and the files. Host-tested
-//! by `dll/probe-pure` (`#[path]` include).
-//!
 //! Switches (villain-wear-render.txt beside the DLL, all default OFF; `frame_hook = on` is required for either):
 //! - `probe_e0 = on`: read-only rounds on the frame hook thread (player ped, entity id, metaped type, worn list, inventory
 //!   pointer, body-fit lookup 0x65FB0 for a fixed item list). No game memory written, no equip.
@@ -14,22 +8,43 @@
 //! Evidence for every address: findings/A-wardrobe.md s1-s3, findings/BL-game-render.md s1/s7, D-models-vehicles.md
 //! line 21 (metaped type), and the disassembly re-read for this build (BR s4).
 
-use cac_core::{Game, GameError, Piece};
+use cac_core::Piece;
+
+use crate::fitting::{self, Ask, Seen};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GameError {
+    /// The title is not in a state to answer (no player ped yet, a loading screen).
+    NotReady,
+    /// This build cannot do it (routine not proven, or not implemented yet).
+    Unsupported,
+    /// The title refused the request.
+    Refused(&'static str),
+    /// A fault was caught while calling the title; the feature should be switched off.
+    Fault(&'static str),
+}
+
+pub trait Game {
+    /// Asks the title to load a piece's files. Safe to repeat.
+    fn request(&mut self, piece: Piece) -> Result<(), GameError>;
+    /// Whether the piece's files are loaded.
+    fn resident(&mut self, piece: Piece) -> Result<bool, GameError>;
+    /// Puts a loaded piece on, next to what is worn (the title queues the change as a job).
+    fn equip(&mut self, piece: Piece) -> Result<(), GameError>;
+    /// Takes the piece with this item id off.
+    fn unequip(&mut self, item: u32) -> Result<(), GameError>;
+}
 
 // ------------------------------------------------------------------------------------------------ addresses (RVAs)
 
 /// Local player CPed pointer (global). A-wardrobe s2, probe.rs, gate_feed.rs (Experiment 1 PROVEN readable).
-pub const PLAYER_PED_PTR: usize = 0x0ab5_6e38;
+pub const PLAYER_PED_PTR: usize = pengvin_mod::title::PLAYER_PED;
 /// Player vehicle pointer (nonzero = in a vehicle). Experiment 1 (gate_signals.rs).
 pub const VEHICLE_PTR: usize = 0x0ab7_60c8;
 /// Pause byte: 0 running, 1 pause menu or phone, 2 load or menu transition. Experiment 1.
 pub const GAME_PAUSED_BYTE: usize = 0x0744_6278;
 /// Per-metaped-type item tables: `[this] + type*0x30` (metaped_lookup_item 0x65FB0, disassembly).
 pub const METAPED_TABLES: usize = 0x0ab5_66c0;
-/// Entity component pool (0xFE83B0 / 0x4DD490 disassembly): stride u32, index map u16[], slab table (start, size) x col.
-pub const POOL_STRIDE: usize = 0x0abb_eecc;
-pub const POOL_MAP: usize = 0x0abb_eed8;
-pub const POOL_SLABS: usize = 0x0abb_eee8;
 /// Component columns: MetaPed (0xFE83B0 adds 7, slab +0x70/+0x78), inventory (0x4DD490 adds 0x26, slab +0x260/+0x268).
 pub const COL_METAPED: u32 = 7;
 pub const COL_INVENTORY: u32 = 0x26;
@@ -96,26 +111,24 @@ pub struct Prologue {
     pub name: &'static str,
     pub rva: usize,
     pub bytes: &'static [u8],
-    /// Needed only by `probe_hat` (writes); E0 needs only the lookup.
-    pub hat_only: bool,
     /// Needed only by `probe_force_save`.
     pub force_only: bool,
 }
 
 pub const PROLOGUES: [Prologue; 12] = [
-    Prologue { name: "metaped_lookup_item", rva: FN_LOOKUP, bytes: &[0x0f, 0xb6, 0xc1, 0x48, 0x8d, 0x0c, 0x40, 0xc1, 0xe1, 0x04], hat_only: false, force_only: false },
-    Prologue { name: "BuildItemKey", rva: FN_BUILD_KEY, bytes: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc0], hat_only: true, force_only: false },
-    Prologue { name: "RequestAsset", rva: FN_REQUEST, bytes: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x78, 0x4c, 0x89, 0xc8], hat_only: true, force_only: false },
-    Prologue { name: "IsResident", rva: FN_RESIDENT, bytes: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce], hat_only: true, force_only: false },
-    Prologue { name: "DirectEquipItem", rva: FN_EQUIP, bytes: &[0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00], hat_only: true, force_only: false },
-    Prologue { name: "RemoveMetaPedItem", rva: FN_REMOVE, bytes: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc3], hat_only: true, force_only: false },
-    Prologue { name: "lock_enter", rva: FN_LOCK_ENTER, bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28], hat_only: true, force_only: true },
-    Prologue { name: "autosave_request", rva: FN_AUTOSAVE, bytes: &[0x48, 0x83, 0xec, 0x28, 0xe8, 0x37, 0x00, 0x00, 0x00, 0x84, 0xc0], hat_only: true, force_only: true },
-    Prologue { name: "lock_leave", rva: FN_LOCK_LEAVE, bytes: &[0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a], hat_only: true, force_only: true },
+    Prologue { name: "metaped_lookup_item", rva: FN_LOOKUP, bytes: &[0x0f, 0xb6, 0xc1, 0x48, 0x8d, 0x0c, 0x40, 0xc1, 0xe1, 0x04], force_only: false },
+    Prologue { name: "BuildItemKey", rva: FN_BUILD_KEY, bytes: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc0], force_only: false },
+    Prologue { name: "RequestAsset", rva: FN_REQUEST, bytes: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x78, 0x4c, 0x89, 0xc8], force_only: false },
+    Prologue { name: "IsResident", rva: FN_RESIDENT, bytes: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce], force_only: false },
+    Prologue { name: "DirectEquipItem", rva: FN_EQUIP, bytes: &[0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00], force_only: false },
+    Prologue { name: "RemoveMetaPedItem", rva: FN_REMOVE, bytes: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc3], force_only: false },
+    Prologue { name: "lock_enter", rva: FN_LOCK_ENTER, bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28], force_only: true },
+    Prologue { name: "autosave_request", rva: FN_AUTOSAVE, bytes: &[0x48, 0x83, 0xec, 0x28, 0xe8, 0x37, 0x00, 0x00, 0x00, 0x84, 0xc0], force_only: true },
+    Prologue { name: "lock_leave", rva: FN_LOCK_LEAVE, bytes: &[0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a], force_only: true },
     // the parts of 0x4B40 the probe's own try-enter repeats: the thread id read, the free-word cmpxchg, the count store
-    Prologue { name: "lock_enter_tid_read", rva: 0x4b52, bytes: &[0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x00, 0x8b, 0xb8, 0x54, 0x14, 0x00, 0x00], hat_only: true, force_only: true },
-    Prologue { name: "lock_enter_cmpxchg", rva: 0x4bab, bytes: &[0x49, 0xbe, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x4c, 0x39, 0xf3, 0x75, 0x0f, 0x4c, 0x89, 0xf0, 0xf0, 0x4c, 0x0f, 0xb1, 0x3e], hat_only: true, force_only: true },
-    Prologue { name: "lock_enter_count", rva: 0x4bdf, bytes: &[0xc7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00], hat_only: true, force_only: true },
+    Prologue { name: "lock_enter_tid_read", rva: 0x4b52, bytes: &[0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x00, 0x8b, 0xb8, 0x54, 0x14, 0x00, 0x00], force_only: true },
+    Prologue { name: "lock_enter_cmpxchg", rva: 0x4bab, bytes: &[0x49, 0xbe, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x4c, 0x39, 0xf3, 0x75, 0x0f, 0x4c, 0x89, 0xf0, 0xf0, 0x4c, 0x0f, 0xb1, 0x3e], force_only: true },
+    Prologue { name: "lock_enter_count", rva: 0x4bdf, bytes: &[0xc7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00], force_only: true },
 ];
 
 /// RVA of the title thread-id read inside 0x4B40 (`mov rax, gs:[0x58]; mov rsi, rcx; mov rax, [rax]; mov edi, [rax+0x1454]`).
@@ -142,65 +155,24 @@ pub fn host_tls_thunk_disp(t: &[u8; 17]) -> Option<u32> {
     (d % 8 == 0 && d < 0x8000).then_some(d)
 }
 
-/// Names of the prologues that do not match (`read` reads image bytes at an RVA). Empty = all match.
-pub fn prologue_mismatches(read: &mut dyn FnMut(usize, &mut [u8]) -> bool, hat: bool, force: bool) -> Vec<&'static str> {
-    let mut bad = Vec::new();
-    for p in PROLOGUES.iter().filter(|p| (hat || !p.hat_only) && (force || !p.force_only)) {
-        let mut b = vec![0u8; p.bytes.len()];
-        if !read(p.rva, &mut b) || (b != p.bytes && !(p.rva == TID_READ_RVA && host_patched_load(&b, p.bytes))) {
-            bad.push(p.name);
-        }
-    }
-    bad
+/// The prologues that do not match (`read` reads image bytes at an RVA), each read once. Empty = all match.
+pub fn prologue_mismatches(read: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Vec<&'static Prologue> {
+    PROLOGUES
+        .iter()
+        .filter(|p| {
+            let mut b = vec![0u8; p.bytes.len()];
+            !read(p.rva, &mut b) || (b != p.bytes && !(p.rva == TID_READ_RVA && host_patched_load(&b, p.bytes)))
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------------------------------------ memory reader
 
 /// A reader that fails instead of faulting (the DLL's is ReadProcessMemory on its own process).
-pub trait Mem {
-    fn bytes(&self, address: usize, out: &mut [u8]) -> bool;
-    fn u8(&self, a: usize) -> Option<u8> {
-        let mut b = [0; 1];
-        self.bytes(a, &mut b).then(|| b[0])
-    }
-    fn u16(&self, a: usize) -> Option<u16> {
-        let mut b = [0; 2];
-        self.bytes(a, &mut b).then(|| u16::from_le_bytes(b))
-    }
-    fn u32(&self, a: usize) -> Option<u32> {
-        let mut b = [0; 4];
-        self.bytes(a, &mut b).then(|| u32::from_le_bytes(b))
-    }
-    fn u64(&self, a: usize) -> Option<u64> {
-        let mut b = [0; 8];
-        self.bytes(a, &mut b).then(|| u64::from_le_bytes(b))
-    }
-}
+pub use pengvin_mod::title::{Mem, plausible};
 
-/// A plausible user-mode pointer (the 0x10000 floor is Menyoo's and mem.rs's).
-pub fn plausible(v: u64) -> Option<usize> {
-    (0x1_0000..0x7FFF_FFFF_0000).contains(&v).then_some(v as usize)
-}
-
-/// The component of entity `ent` in column `col`, read the way 0xFE83B0 / 0x4DD490 compute it. `Ok(None)` = the title
-/// would return null (not a ped-class handle, or no component); `Err` = a read failed or a pointer is implausible.
 pub fn component(m: &dyn Mem, base: usize, ent: u32, col: u32) -> Result<Option<usize>, &'static str> {
-    if ent & 0x3e_0000 != 0x6_0000 {
-        return Ok(None);
-    }
-    let stride = m.u32(base + POOL_STRIDE).ok_or("pool_stride_unreadable")?;
-    let map = plausible(m.u64(base + POOL_MAP).ok_or("pool_map_unreadable")?).ok_or("pool_map_implausible")?;
-    // 32-bit arithmetic, as the title's imul/add on ecx
-    let index = (ent & 0x1_ffff).wrapping_mul(stride).wrapping_add(col) as usize;
-    let w = m.u16(map + index * 2).ok_or("pool_index_unreadable")?;
-    if w == 0xffff {
-        return Ok(None);
-    }
-    let slabs = plausible(m.u64(base + POOL_SLABS).ok_or("pool_slabs_unreadable")?).ok_or("pool_slabs_implausible")?;
-    let start = m.u64(slabs + col as usize * 16).ok_or("slab_start_unreadable")?;
-    let size = m.u64(slabs + col as usize * 16 + 8).ok_or("slab_size_unreadable")?;
-    let elem = u64::from(w).wrapping_mul(size).wrapping_add(start);
-    plausible(elem).map(Some).ok_or("component_implausible")
+    pengvin_mod::title::component(m, base, ent, col, pengvin_mod::title::Access::Probe)
 }
 
 /// The result of the per-type item table lookup (0x65FB0 = 0x3E24460 on `[0xAB566C0] + type*0x30`).
@@ -601,6 +573,11 @@ impl ProbeConfig {
         let flag = |k: &str| config_value(text, k).is_some_and(|v| v.eq_ignore_ascii_case("on"));
         c.e0 = flag("probe_e0");
         c.hat = flag("probe_hat");
+        let on = |slot: &mut bool, k: &str| {
+            if let Some(v) = config_value(text, k) {
+                *slot = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
+            }
+        };
         let mut num = |k: &str, lo: u32, hi: u32, slot: &mut u32| {
             if let Some(v) = config_value(text, k) {
                 match v.parse::<u32>() {
@@ -659,29 +636,13 @@ impl ProbeConfig {
                 _ => warn.push(format!("probe_hat_alt_model={v} is not a nonzero hex model key")),
             }
         }
-        if let Some(v) = config_value(text, "probe_capture") {
-            c.capture = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
-        if let Some(v) = config_value(text, "probe_capture_dir") {
-            if !v.is_empty() {
-                c.capture_dir = Some(v.to_string());
-            }
-        }
-        if let Some(v) = config_value(text, "probe_scene") {
-            c.scene = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
-        if let Some(v) = config_value(text, "model_swap") {
-            c.model_swap = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
-        if let Some(v) = config_value(text, "noon") {
-            c.noon = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
-        if let Some(v) = config_value(text, "section_cam") {
-            c.section_cam = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
-        if let Some(v) = config_value(text, "preview_copy") {
-            c.preview_copy = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
+        on(&mut c.capture, "probe_capture");
+        c.capture_dir = config_value(text, "probe_capture_dir").filter(|s| !s.is_empty()).map(str::to_owned);
+        on(&mut c.scene, "probe_scene");
+        on(&mut c.model_swap, "model_swap");
+        on(&mut c.noon, "noon");
+        on(&mut c.section_cam, "section_cam");
+        on(&mut c.preview_copy, "preview_copy");
         if let Some(v) = config_value(text, "preview_dress") {
             match v.to_ascii_lowercase().as_str() {
                 "collection" | "on" => c.dress_collection = true,
@@ -689,15 +650,9 @@ impl ProbeConfig {
                 _ => warn.push(format!("preview_dress={v} must be collection or pieces; collection kept")),
             }
         }
-        if let Some(v) = config_value(text, "preview_dress_single") {
-            c.dress_single = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
-        if let Some(v) = config_value(text, "auto_hide") {
-            c.auto_hide = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
-        if let Some(v) = config_value(text, "probe_takeover") {
-            c.takeover = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
-        }
+        on(&mut c.dress_single, "preview_dress_single");
+        on(&mut c.auto_hide, "auto_hide");
+        on(&mut c.takeover, "probe_takeover");
         if let Some(v) = config_value(text, "takeover_items") {
             let ids: Vec<Option<u32>> = v.split(',').map(|t| parse_hex_u32(t).filter(|x| *x != 0)).collect();
             if !ids.is_empty() && ids.len() <= 64 && ids.iter().all(Option::is_some) {
@@ -847,20 +802,6 @@ pub fn format_line(seq: u64, ts: &str, ms: u64, frame: u64, ev: &str, kv: &[(&st
         s.push_str(&clean(v));
     }
     s
-}
-
-/// Parses a probe line back into `(key, value)` pairs in order (the tag excluded). `None` if it is not a probe line.
-pub fn parse_line(line: &str) -> Option<Vec<(String, String)>> {
-    let rest = line.trim_end().strip_prefix(LOG_TAG)?.strip_prefix(' ')?;
-    let mut out = Vec::new();
-    for tok in rest.split(' ') {
-        let (k, v) = tok.split_once('=')?;
-        if k.is_empty() || v.is_empty() {
-            return None;
-        }
-        out.push((k.to_string(), v.to_string()));
-    }
-    Some(out)
 }
 
 pub fn hex32(v: u32) -> String {
@@ -1027,13 +968,12 @@ impl Journal {
     }
 }
 
-/// What a journal found at start-up means for `probe_hat`.
-pub fn journal_blocks(text: Option<&str>) -> Option<String> {
-    let t = text?;
-    match Journal::parse(t) {
+/// What a journal found at start-up (as `Journal::parse` read it) means for `probe_hat`.
+pub fn journal_blocks(left: Option<&Result<Journal, String>>) -> Option<String> {
+    match left? {
         Ok(j) if j.state.clean() => None,
         Ok(j) => Some(format!("journal_left_state_{}", j.state.name())),
-        Err(e) => Some(format!("journal_unreadable_{}", clean(&e))),
+        Err(e) => Some(format!("journal_unreadable_{}", clean(e))),
     }
 }
 
@@ -1164,7 +1104,7 @@ pub trait HatEnv {
     fn write_journal(&mut self, j: &Journal) -> bool;
     fn log(&mut self, ev: &str, kv: &[(&str, String)]);
     /// Ownership evidence for `item` at a stage (`B0` before the equip, `B1` after it is verified). Reads only.
-    fn ownership(&mut self, _stage: &str, _item: u32) {}
+    fn ownership(&mut self, stage: &str, item: u32);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1300,9 +1240,13 @@ impl HatMachine {
         ok
     }
 
-    fn finish(&mut self, v: Verdict, env: &mut dyn HatEnv) {
+    fn settle(&mut self, v: Verdict, env: &mut dyn HatEnv) {
         env.log("hat_done", &[("verdict", v.word().into()), ("reason", v.reason()), ("item", hex32(self.plan.item))]);
         self.verdict = Some(v);
+    }
+
+    fn finish(&mut self, v: Verdict, env: &mut dyn HatEnv) {
+        self.settle(v, env);
         self.phase = Phase::Done;
     }
 
@@ -1403,12 +1347,10 @@ impl HatMachine {
                     snapshot: worn.iter().map(|w| (w.item, w.cat)).collect(),
                 };
                 env.log("hat_snapshot", &[("ped", hex64(s.ped as u64)), ("ent", hex32(s.ent)), ("type", mtype.to_string()), ("count", worn.len().to_string()), ("items", item_list(&items_of(worn)))]);
-                let written = env.write_journal(&j);
-                env.log("hat_journal", &[("state", JState::Snapshot.name().into()), ("written", if written { "yes" } else { "no" }.into())]);
-                if !written {
+                self.journal = Some(j);
+                if !self.set_state(JState::Snapshot, env) {
                     return self.finish(refuse("journal_write_failed"), env);
                 }
-                self.journal = Some(j);
                 env.ownership("B0", plan.item);
                 match env.game().request(plan.piece()) {
                     Ok(()) => {
@@ -1536,9 +1478,7 @@ impl HatMachine {
                     None => {
                         self.set_state(JState::Held, env);
                         env.log("hat_hold", &[("hold_ms", "forever".into())]);
-                        let v = Verdict::Held { pack_seen: pack_at.is_some() };
-                        env.log("hat_done", &[("verdict", v.word().into()), ("reason", v.reason()), ("item", hex32(plan.item))]);
-                        self.verdict = Some(v);
+                        self.settle(Verdict::Held { pack_seen: pack_at.is_some() }, env);
                         self.phase = Phase::Hold { until: None, pause_noted: false, last_items: now_items };
                     }
                 }
@@ -1980,7 +1920,7 @@ impl ForceSave {
 /// valid mask +0x30. UNVERIFIED for this build: the watcher logs the raw header once and refuses implausible values.
 pub const PED_POOL_PTR: usize = 0x0abb_6918;
 /// The final camera block (Modmee CV_FINAL, AC2). Layout unknown: logged raw.
-pub const CAM_FINAL: usize = 0x0a02_cf40;
+pub const CAM_FINAL: usize = pengvin_mod::title::CAMERA;
 pub const CAM_BYTES: usize = 0x80;
 /// Studio-shot globals (findings/BV s3.2): record count, page pointer, the `StudioShotOutput_%d` counter.
 pub const STUDIO_COUNT: usize = 0x0766_6a28;
@@ -2016,12 +1956,7 @@ pub fn slot_live(flag: u32, mask: u32) -> bool {
 }
 
 /// Sector-packed position: local x, local y, world z, i16 sector x, i16 sector y (32 m sectors).
-pub fn unpack_sector_pos(raw: &[u8; 16]) -> [f32; 3] {
-    let f = |o: usize| f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
-    let sx = i16::from_le_bytes([raw[12], raw[13]]);
-    let sy = i16::from_le_bytes([raw[14], raw[15]]);
-    [f(0) + f32::from(sx) * 32.0, f(4) + f32::from(sy) * 32.0, f(8)]
-}
+pub use pengvin_mod::title::unpack as unpack_sector_pos;
 
 pub fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
@@ -2164,10 +2099,19 @@ pub enum TPhase {
     Stopped(&'static str),
 }
 
+impl TPhase {
+    fn item(&self) -> Option<u32> {
+        match self {
+            TPhase::Requesting { item, .. } | TPhase::Showing { item, .. } => Some(*item),
+            _ => None,
+        }
+    }
+}
+
 /// Dresses the wardrobe's stand-in with one item at a time. The caller points the title adapter at `StandIn::ped` before
 /// each step; the machine refuses a stand-in that is the player.
 pub struct Takeover {
-    /// A hovered worn chip's piece, left off the shown base (`TakeoverCmd::PreviewOff`).
+    /// A hovered worn chip's piece, left off the shown base (`Op::PreviewOff`).
     preview_off: Option<u32>,
     items: Vec<u32>,
     idx: usize,
@@ -2176,6 +2120,8 @@ pub struct Takeover {
     /// The stand-in being dressed: (ped, entity id). A recreated copy at the same pool slot has a new entity id.
     target: Option<(usize, u32)>,
     pub phase: TPhase,
+    pub(crate) capture_due: bool,
+    pub(crate) capture_skips: Vec<u32>,
     /// The item this machine put on, and on which stand-in. Kept while the stand-in is briefly out of sight, so a
     /// returning copy gets it taken off before the next item (equip is additive).
     worn_by_us: Option<(u32, (usize, u32))>,
@@ -2183,7 +2129,12 @@ pub struct Takeover {
     not_ready: u32,
     /// The menu's pick, when there is one: shown instead of the list, kept (no cycling) until the next pick.
     pinned: Option<u32>,
-    pick_seq: u32,
+    pick_id: u32,
+    pick_told: bool,
+    asked: bool,
+    epoch: u32,
+    session_of: Option<(u64, usize, u32)>,
+    seen: Vec<(u32, Seen)>,
     /// The stand-in's own outfit when it was first targeted. Equipping one of ours makes the title drop whatever held
     /// that slot (a hairstyle, a hat); once ours comes off, anything of this list that is missing is put back, so
     /// browsing never strips the copy (owner, 2026-12-10: hair colour on a copy whose hairstyle a pick had evicted).
@@ -2213,8 +2164,8 @@ pub struct Takeover {
     /// Variants of base pieces that came with a kept outfit of the Outfits category (item, variant): they win over the
     /// player's own when the base is dressed or worn. Empty for the player's own outfit.
     base_vars: Vec<(u32, u32)>,
-    /// A Keep / Combine that arrived before its item landed: (item, combine).
-    pending_keep: Option<(u32, bool)>,
+    /// A Keep / Combine that arrived before its item landed: (item, combine, ask).
+    pending_keep: Option<(u32, bool, u32)>,
     /// What each kept piece pushed out of the base (item, the pieces it replaced, their variants): taking the item off
     /// puts them back (owner 12-13: "remove it and put back on the item it replaced"). Newest last, at most 64.
     displaced: Vec<DisplacedEntry>,
@@ -2222,9 +2173,6 @@ pub struct Takeover {
     displaced_key: u64,
     /// The outfit the copy had when it was first taken (the player's): what Reset goes back to.
     start: Vec<u32>,
-    /// A rebase of the same character (a look picked in the model menu, owner 12-13: Reset did nothing after it): the
-    /// start it had, kept for the stand-in taken again, so Reset still goes back to the outfit worn at menu open.
-    rebase_start: Option<(u64, Vec<u32>)>,
     /// Whole-outfit dressing (findings/CL-collection-dressing.md): this stand-in is dressed by one outfit collection per
     /// look (base, or base with the preview in its slot), applied by the copy's script; false = piece by piece.
     coll: bool,
@@ -2285,8 +2233,6 @@ pub struct Takeover {
     misses: Vec<(u64, u32, u8)>,
     /// Items missing after two separate previews, not handed to the caller yet (`take_dropped`).
     dropped_new: Vec<(u32, u8)>,
-    /// `auto_hide` (default off): drops are logged but not handed on (`take_dropped` stays empty).
-    auto_hide: bool,
     dropped_all: Vec<u64>,
     /// Fur picks the title did not show on a body (never dropped, only marked: `take_unshown`).
     unshown_new: Vec<(u32, u8)>,
@@ -2303,13 +2249,8 @@ pub struct Takeover {
     hat_hair: Option<HatHairFn>,
     /// The card capture's next item whose look was last handed to the dress link to load ahead (`TAKEOVER_PREFETCH`).
     prefetched: Option<u32>,
-    /// Whether the last posted look was a parlor look (`parlor_on`): a change re-shows the current pick once.
-    parlor_shown: bool,
-    /// Whether the last posted look was stripped for an active external add-on tab (`addon_tab_on`): leaving redraws clothes.
-    addon_tab_shown: bool,
-    mask_hide_tab_shown: bool,
-    capture_updo_shown: bool,
-    /// A `TakeoverCmd::Rebase` is waiting for pswap to dress the player: the step clock at the first step since (None
+    shown: Modes,
+    /// A `rebase` is waiting for pswap to dress the player: the step clock at the first step since (None
     /// until then). The copy is left alone while it is set.
     rebase_wait: Option<Option<u64>>,
     /// `pswap::wears::dress_pending`, injectable for tests.
@@ -2526,22 +2467,6 @@ pub trait DressLink {
     }
 }
 
-/// No whole-outfit dressing (the wardrobe's own copy, the tests of the piece-by-piece path).
-pub struct NoDress;
-
-impl DressLink for NoDress {
-    fn ready(&mut self, _: usize) -> Result<(), String> {
-        Err("off".into())
-    }
-    fn post(&mut self, _: u32, _: usize, _: &[u32]) {}
-    fn poll(&mut self, _: u32) -> DressAnswer {
-        DressAnswer::Unavailable("off".into())
-    }
-    fn category(&mut self, _: u8, _: u32) -> Option<u32> {
-        None
-    }
-}
-
 /// Catalog categories whose items stack: a preview or keep of one never replaces another of the same category
 /// (several tattoos, earrings, rings, bracelets, chains, makeup layers, nails worn at once). "Other" and
 /// "Other (grooming)" are mixed bags (INFERRED: no conflict known). Watches are single (one wrist piece).
@@ -2583,7 +2508,7 @@ pub fn slot_group(cat: &str) -> Option<&str> {
     })
 }
 
-/// Torso, back and arm cover: stripped from the look while a tattoo of those areas is previewed.
+/// Torso, back and arm cover: stripped from the look while a tattoo of those areas, a bra or a bikini top is previewed.
 pub const TATTOO_STRIP_TOP: [&str; 12] = [
     "T-Shirts & Tops",
     "Shirts",
@@ -2639,6 +2564,20 @@ pub fn addon_tab_on() -> bool {
 
 pub fn mask_hide_tab_on() -> bool {
     MASK_HIDE_TAB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Modes {
+    parlor: bool,
+    addon_tab: bool,
+    mask_hide_tab: bool,
+    capture_updo: bool,
+}
+
+impl Modes {
+    fn now() -> Modes {
+        Modes { parlor: parlor_on(), addon_tab: addon_tab_on(), mask_hide_tab: mask_hide_tab_on(), capture_updo: capture_updo_on() }
+    }
 }
 
 /// Temporarily hides worn masks (category `"Masks"` or mask slot `7505ef42`) while on Hair, Eyes, or Face tabs.
@@ -2778,19 +2717,17 @@ pub const MODEL_ANATOMY_SLOTS: [u32; 32] = [
 /// Returns `true` if `item`'s known engine slot (`COPY_SLOTS` or `people_slots::learned_slot`)
 /// is a character-model anatomy slot (`MODEL_ANATOMY_SLOTS`).
 pub fn is_model_anatomy_piece(item: u32) -> bool {
-    let slot = COPY_SLOTS
-        .try_lock()
-        .ok()
-        .and_then(|g| g.iter().find(|p| p.0 == item).map(|p| p.1))
-        .or_else(|| crate::people_slots::learned_slot(item));
-    slot.is_some_and(|s| MODEL_ANATOMY_SLOTS.contains(&s))
+    worn_slot(item).is_some_and(|s| MODEL_ANATOMY_SLOTS.contains(&s))
+}
+
+fn worn_slot(item: u32) -> Option<u32> {
+    COPY_SLOTS.try_lock().ok().and_then(|g| g.iter().find(|p| p.0 == item).map(|p| p.1)).or_else(|| crate::people_slots::learned_slot(item))
 }
 
 /// Owner 12-13 (hair did not go on Mandy; her bikini changed for a tattoo): a piece no catalog or body table knows
 /// gets the catalog category of the slot it is worn in (the stand-in's worn list, else a slot learned from people).
 pub fn worn_piece_category(item: u32) -> Option<String> {
-    let slot = COPY_SLOTS.try_lock().ok().and_then(|g| g.iter().find(|p| p.0 == item).map(|p| p.1)).or_else(|| crate::people_slots::learned_slot(item))?;
-    worn_slot_category(slot).map(str::to_string)
+    worn_slot_category(worn_slot(item)?).map(str::to_string)
 }
 
 pub fn worn_slot_category(slot: u32) -> Option<&'static str> {
@@ -3056,10 +2993,7 @@ pub fn cover_bare(c: &mut Composed, preview_cat: Option<&str>, gender: Option<ca
             c.look.dedup();
         }
     }
-    let replaced_cover = c.replaced.iter().any(|&i| {
-        cat(i).as_deref().is_some_and(|k| ONE_PIECE.contains(&k) || UPPER_COVER.contains(&k) || LOWER_COVER.contains(&k))
-    });
-    if c.stripped.is_empty() && !replaced_cover {
+    if c.stripped.is_empty() && !c.replaced.iter().any(|&i| cat(i).as_deref().is_some_and(is_cover)) {
         return;
     }
     cover_bare_pieces(&mut c.look, gender, cat);
@@ -3113,20 +3047,6 @@ pub const TATTOO_STRIP_LEGS: [&str; 10] = [
 ];
 /// Outer layers over underwear bottoms: stripped while underwear (briefs, bikini bottoms) is previewed.
 pub const UNDERWEAR_STRIP_LOWER: [&str; 8] = ["Pants", "Shorts", "Skirts", "Dresses & Jumpsuits", "Coveralls & Unitards", "Outfits & Uniforms", "Animal Suits", "Bodysuits & Swimsuits"];
-/// Outer layers over a bra or bikini top: stripped while one is previewed.
-pub const UNDERWEAR_STRIP_UPPER: [&str; 12] = [
-    "T-Shirts & Tops",
-    "Shirts",
-    "Hoodies",
-    "Sweatshirts",
-    "Jackets & Coats",
-    "Vests & Gilets",
-    "Body Armor",
-    "Dresses & Jumpsuits",
-    "Coveralls & Unitards",
-    "Outfits & Uniforms", "Animal Suits",
-    "Bodysuits & Swimsuits",
-];
 /// Neck and head cover: stripped while a neck or head tattoo is previewed.
 pub const TATTOO_STRIP_NECK: [&str; 4] = ["Masks", "Hats & Caps", "Helmets", "Necklaces & Chains"];
 /// Upper-body worn slots (Menyoo names.json cat_hash; parlor_logic COVERING_SLOTS' tops plus gloves): a piece with no
@@ -3155,7 +3075,7 @@ pub fn tattoo_strip(cat: &str) -> &'static [&'static str] {
         // underwear is shown uncovered too (owner 12-10 run 12: "underwear should strip other clothing"); a keep still
         // goes under the saved outfit
         "Underwear" | "Bikini Bottoms & Leggings" => &UNDERWEAR_STRIP_LOWER,
-        "Bras & Bikini Tops" => &UNDERWEAR_STRIP_UPPER,
+        "Bras & Bikini Tops" => &TATTOO_STRIP_TOP,
         // hair and face are shown uncovered (owner 12-10 run 12: "mask should be taken off when trying to apply new
         // hairs/facial hair")
         "Hairstyles" | "Hair Color" => &["Masks", "Hats & Caps", "Helmets"],
@@ -3207,26 +3127,8 @@ fn outfit_keeps_category(cat: &str) -> bool {
             | "Fingernails"
             | "Toenails"
             | "Grills"
-    ) || cat == "Tattoos"
-        || cat.ends_with(" Tattoos")
+    ) || is_tattoo_category(cat)
 }
-
-/// The look of a whole outfit (the Outfits category, findings/CR-outfits.md) over `base`: the outfit's pieces, plus the
-/// base pieces it does not take the place of. A base piece goes when it is clothing (a catalogued category an outfit does
-/// not keep, `outfit_keeps_category`, and not an extension layer), or when an outfit piece holds its slot (the same
-/// catalog slot group, `slot_group`; the same game slot "slot:<hex>" for pieces outside the catalog). Hair, face,
-/// nails, makeup, tattoos, the bare layers and every piece of unknown category (head, eyes, teeth, body meshes) stay
-/// unless the outfit brings its own for that slot, so a look that lists no hair never leaves the copy bald.
-/// INFERRED (not run): an outfit of the same model brings body pieces the copy can wear (CR 3). The outfit's pieces are
-/// never cut for the COLL_MAX_ITEMS bound; base pieces are, last first.
-/// Over our own appearance swap (`OVER_APPEARANCE`, appearance.rs: Lucia wearing Vicki's look) the outfit's Lucia body
-/// parts are left out (`cac_core::outfits::over_body`) and so is its hairstyle: the look's body, head, skin and hair stay
-/// and only the clothes change (owner 12-11). A hairstyle the owner picks is a preview of its own (`compose_look`), not
-/// an outfit card, so it still goes on.
-/// Another model than the player's is played (model_swap sets it): its own looks are whole compositions of pieces the
-/// player catalog does not file, so an outfit card replaces every base piece it does not name (run 38, Raul: his born
-/// pieces were kept under each look, "a combined clipshow"; `outfit_look`).
-pub static OWN_MODEL_LOOKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The edited body wears another character's look through the appearance swap (appearance.rs sets it each tick): an
 /// outfit card's own body parts and hairstyle are left out (`outfit_look_for`).
@@ -3244,7 +3146,7 @@ pub fn outfit_look(base: &[u32], outfit: &[u32], cat: &mut dyn FnMut(u32) -> Opt
     }
     // a person tried on (not played yet) dresses from that model's own pieces too: the last outfit's go (owner 12-16:
     // kept outfits piled up to 117 pieces and the title dropped the tops)
-    let other = OWN_MODEL_LOOKS.load(std::sync::atomic::Ordering::Relaxed) || crate::model_swap::foreign_catalog();
+    let other = crate::model_swap::playing_other() || crate::model_swap::foreign_catalog();
     outfit_look_for(base, outfit, cat, other)
 }
 
@@ -3309,10 +3211,7 @@ pub const APPEARANCE_KEEPS_CATEGORY: &str = "Hairstyles";
 /// Which bare areas a clothing category covers: (upper, lower). Upper = tops, bras and bikini tops, dresses and
 /// full-body pieces; lower = pants, shorts, skirts, leggings, underwear, swimwear bottoms, dresses and full-body pieces.
 pub fn covers(cat: &str) -> (bool, bool) {
-    let full = matches!(cat, "Dresses & Jumpsuits" | "Coveralls & Unitards" | "Outfits & Uniforms" | "Animal Suits" | "Bodysuits & Swimsuits");
-    let upper = full || matches!(cat, "T-Shirts & Tops" | "Shirts" | "Hoodies" | "Sweatshirts" | "Jackets & Coats" | "Vests & Gilets" | "Body Armor" | "Bras & Bikini Tops");
-    let lower = full || matches!(cat, "Pants" | "Shorts" | "Skirts" | "Leggings" | "Underwear" | "Bikini Bottoms & Leggings");
-    (upper, lower)
+    (cat == "Bras & Bikini Tops" || TATTOO_STRIP_TOP.contains(&cat), LOWER_COVER.contains(&cat))
 }
 
 /// The look as drawn (against clipping): extension-managed body layers stay in the base, but while covered by upper
@@ -3448,15 +3347,6 @@ fn covers_body(cat: &str) -> bool {
 /// (12-16: the bandeau and our own bra were learned that way and then stripped from every look).
 static UNDRAWN_COVER: std::sync::Mutex<Vec<(u8, u32)>> = std::sync::Mutex::new(Vec::new());
 
-/// The body the learning is about: a piece that does not draw on one body may draw on the other.
-fn undrawn_body() -> u8 {
-    match edited_body() {
-        Some(cac_core::Gender::Male) => 1,
-        Some(_) => 2,
-        None => 0,
-    }
-}
-
 /// The lead's own hairstyle (from their outfit at takeover), worn in place of one the title leaves off (0: unknown).
 pub static LEAD_HAIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -3479,7 +3369,7 @@ pub static UNDRAWN_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub fn note_undrawn_cover(items: &[u32]) -> bool {
     let mut v = UNDRAWN_COVER.lock().unwrap_or_else(|e| e.into_inner());
     let mut new = false;
-    let body = undrawn_body();
+    let body = body_byte();
     for &i in items {
         if !v.contains(&(body, i)) && v.len() < 2048 {
             v.push((body, i));
@@ -3494,7 +3384,7 @@ pub fn note_undrawn_cover(items: &[u32]) -> bool {
 
 /// Clothes the title left off a look this session.
 pub fn undrawn_items() -> Vec<u32> {
-    let body = undrawn_body();
+    let body = body_byte();
     UNDRAWN_COVER.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(b, _)| *b == body).map(|(_, i)| *i).collect()
 }
 
@@ -3660,23 +3550,6 @@ pub fn compose_look(base: &[u32], preview: Option<u32>, strip: bool, cat: &mut d
     Composed { look, replaced, stripped }
 }
 
-/// (item, variant) pairs for INSERT_OUTFIT_COLLECTION_ITEM: each item with the variant the player wears it in (read
-/// from the player's own outfit collection), else the default variant DEFAULT_PACK. Also how many had the player's.
-pub fn with_vars(look: &[u32], player: &[(u32, u32)]) -> (Vec<(u32, u32)>, usize) {
-    let mut known = 0;
-    let pairs = look
-        .iter()
-        .map(|i| match player.iter().find(|(h, _)| h == i) {
-            Some((_, v)) if *v != 0 => {
-                known += 1;
-                (*i, *v)
-            }
-            _ => (*i, DEFAULT_PACK),
-        })
-        .collect();
-    (pairs, known)
-}
-
 /// As `with_vars`, with `over` first: the variants an outfit of the Outfits category gives its own pieces (a previewed
 /// outfit's, then the kept outfits' of the base), wear styles and hat hair (`look_style_vars`). A variant 0 there
 /// means the default and is passed over; `HAIR_UNHIDDEN` takes the player's variant unless it is the hat variant.
@@ -3732,7 +3605,7 @@ pub fn fix_fur_default_vars(pairs: &mut [(u32, u32)], no_default_var: &dyn Fn(u3
         if let Some(&(_, fallback)) = NO_DEFAULT_EXTRA.iter().find(|&&(id, _)| id == i) {
             return fallback.or_else(|| no_default_var(i));
         }
-        if FUR_ITEMS.get().is_some_and(|f| f.binary_search(&i).is_ok()) {
+        if is_fur(i) {
             return no_default_var(i);
         }
         None
@@ -3804,70 +3677,6 @@ pub fn coll_key(r0: u64, r1: u64) -> Option<(u64, u64)> {
     (k != (0, 0)).then_some(k)
 }
 
-/// What the menu asks of the takeover besides the hovered pick (`TAKEOVER_PICK`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TakeoverCmd {
-    /// A / click / Enter: the previewed item stays; the copy's outfit with it becomes the base.
-    Keep(u32),
-    /// Held A / Shift+Enter: like Keep, and whatever it pushed off goes back on too.
-    Combine(u32),
-    /// Click / A on a worn piece: it comes off the base (undoable).
-    Remove(u32),
-    Undo,
-    Redo,
-    /// Back to the outfit the copy started with, whatever was kept since (undoable).
-    Reset,
-    /// The look was worn: what the copy wears now is where Reset goes back to (owner 12-17: Reset after Wear went
-    /// back to the look from before the Wear).
-    Worn,
-    /// The card capture (findings/CI): the preview with this pick sequence comes off and nothing is shown instead (the
-    /// copy goes back to its base outfit). Ignored when a newer pick was adopted. Sequence 0 (no pick yet) also ends
-    /// the default cycle. Never touches the base, the undo history or a pending keep of another pick.
-    ClearPick(u32),
-    /// A None / Default card (Modmee ui2, cac_core::wardrobe_reset): the oldest change of `KIND_CHANGES` becomes one
-    /// base change (its pieces off, its pieces on), undoable as one step like the menu's.
-    KindChange,
-    /// Re-dresses the current base/preview look with updated live colourways (even while inside the Zones panel).
-    Refresh,
-    /// A worn chip hovered (owner 12-13): the copy shows its base without this piece; None ends it. Never touches the
-    /// base or the undo history; ignored while an item is previewed.
-    PreviewOff(Option<u32>),
-    /// The lead now plays another character (owner 12-13: Apply in the model menu showed only after leaving it): after
-    /// a few ticks (Protagonist Swap dresses the player and the copy first) the stand-in is taken again from what it
-    /// and the player wear, and this key's look book page (the old character's look) is dropped.
-    Rebase,
-    /// Saved Looks / Quick Outfit: replaces the base whole-outfit from the oldest entry of `APPLIED_LOOKS` (undoable).
-    ApplyLook,
-}
-
-/// The None / Default changes waiting for the takeover: (items off, (item, variant) on), oldest first.
-pub static KIND_CHANGES: std::sync::Mutex<Vec<(Vec<u32>, Vec<(u32, u32)>)>> = std::sync::Mutex::new(Vec::new());
-
-/// Saved looks waiting for the takeover (`TakeoverCmd::ApplyLook`): `(items, vars)`, oldest first.
-pub static APPLIED_LOOKS: std::sync::Mutex<Vec<(Vec<u32>, Vec<(u32, u32)>)>> = std::sync::Mutex::new(Vec::new());
-
-/// Queues a saved look and its command (UI thread).
-pub fn push_apply_look(items: Vec<u32>, vars: Vec<(u32, u32)>) {
-    if let Ok(mut q) = APPLIED_LOOKS.lock() {
-        if q.len() < 16 {
-            q.push((items, vars));
-            drop(q);
-            push_takeover_cmd(TakeoverCmd::ApplyLook);
-        }
-    }
-}
-
-/// Queues a None / Default change and its command (UI thread).
-pub fn push_kind_change(off: Vec<u32>, on: Vec<(u32, u32)>) {
-    if let Ok(mut q) = KIND_CHANGES.lock() {
-        if q.len() < 16 {
-            q.push((off, on));
-            drop(q);
-            push_takeover_cmd(TakeoverCmd::KindChange);
-        }
-    }
-}
-
 /// The base after a None / Default change: `off` items leave, `on` items join (in their variants). Pure.
 pub fn base_after_kind_change(base: &[u32], vars: &[(u32, u32)], off: &[u32], on: &[(u32, u32)]) -> (Vec<u32>, Vec<(u32, u32)>) {
     let mut b: Vec<u32> = base.iter().copied().filter(|x| !off.contains(x)).collect();
@@ -3892,9 +3701,13 @@ pub static FUR_ITEMS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new()
 /// Items put on through a crossfit apply (not on the fur list, e.g. a twin): never dropped either.
 static CROSSFIT_ITEMS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
+fn is_fur(item: u32) -> bool {
+    FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok())
+}
+
 /// A fur item or one a crossfit apply put on: marked when not shown, never auto-dropped.
 fn is_fur_or_crossfit(item: u32) -> bool {
-    FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok()) || CROSSFIT_ITEMS.lock().is_ok_and(|c| c.contains(&item))
+    is_fur(item) || CROSSFIT_ITEMS.lock().is_ok_and(|c| c.contains(&item))
 }
 
 fn note_crossfit(item: u32) {
@@ -3925,13 +3738,8 @@ fn note_wear_refused(item: u32) {
 }
 
 /// A fur pick swapped for its twin made for the edited body's rig, before the fit check (owner 12-12).
-fn fur_rig(item: u32, log: &mut dyn FnMut(&str, &[(&str, String)])) -> u32 {
-    let female = match edited_body() {
-        Some(cac_core::Gender::Female) => true,
-        Some(cac_core::Gender::Male) => false,
-        _ => return item,
-    };
-    if !FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok()) {
+fn fur_rig(item: u32, female: bool, log: &mut dyn FnMut(&str, &[(&str, String)])) -> u32 {
+    if !is_fur(item) {
         return item;
     }
     match cac_core::fur::rig_twin(item, female) {
@@ -3946,12 +3754,7 @@ fn fur_rig(item: u32, log: &mut dyn FnMut(&str, &[(&str, String)])) -> u32 {
 
 /// A hairstyle made for the other body's head swapped for the same cut made for the edited body (Modmee 0.31.17 Mullet
 /// fit, owner 12-13): only pairs checked in the title (`cac_core::hairfit::CHECKED`). Logged as `takeover_hair_rig`.
-fn hair_rig(item: u32, log: &mut dyn FnMut(&str, &[(&str, String)])) -> u32 {
-    let female = match edited_body() {
-        Some(cac_core::Gender::Female) => true,
-        Some(cac_core::Gender::Male) => false,
-        _ => return item,
-    };
+fn hair_rig(item: u32, female: bool, log: &mut dyn FnMut(&str, &[(&str, String)])) -> u32 {
     match cac_core::hairfit::rig_twin(item, female) {
         Some(t) => {
             log("takeover_hair_rig", &[("item", format!("{item:08x}")), ("use", format!("{t:08x}")), ("body", if female { "female" } else { "male" }.into())]);
@@ -3962,9 +3765,9 @@ fn hair_rig(item: u32, log: &mut dyn FnMut(&str, &[(&str, String)])) -> u32 {
 }
 
 fn fur_misfit(item: u32, mtype: u8, fit: &mut dyn FnMut(u8, u32) -> FitAnswer, log: &mut dyn FnMut(&str, &[(&str, String)])) -> Option<u32> {
-    let is_fur = FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok());
-    let twin_fits = if is_fur { cac_core::fur::twin(item).and_then(|t| fit(mtype, t).ok().flatten()) } else { None };
-    match cac_core::fur::crossfit(item, is_fur, twin_fits) {
+    let fur = is_fur(item);
+    let twin_fits = if fur { cac_core::fur::twin(item).and_then(|t| fit(mtype, t).ok().flatten()) } else { None };
+    match cac_core::fur::crossfit(item, fur, twin_fits) {
         cac_core::fur::CrossFit::Refuse => None,
         cac_core::fur::CrossFit::UseTwin(t) => {
             log("takeover_fur_crossfit", &[("item", format!("{item:08x}")), ("use", format!("{t:08x}")), ("why", "twin_fits".into())]);
@@ -3978,21 +3781,6 @@ fn fur_misfit(item: u32, mtype: u8, fit: &mut dyn FnMut(u8, u32) -> FitAnswer, l
         }
     }
 }
-
-/// Commands from the UI thread, drained by the title thread each scene tick (`try_lock`: never waits).
-pub static TAKEOVER_CMDS: std::sync::Mutex<Vec<TakeoverCmd>> = std::sync::Mutex::new(Vec::new());
-
-pub fn push_takeover_cmd(c: TakeoverCmd) {
-    if let Ok(mut q) = TAKEOVER_CMDS.lock() {
-        if q.len() < 64 {
-            q.push(c);
-        }
-    }
-}
-
-/// The Villain Wear menu's pick for the takeover: (sequence << 32) | item id, 0 = none yet. Written by the UI thread
-/// (hover or commit of a garment), read by the takeover on the title's frame thread; the latest pick wins.
-pub static TAKEOVER_PICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The loaded protagonist's body for the menu's "Fits my body" filter: 0 unknown, 1 male (Jason), 2 female (Lucia).
 /// Written by the scene watcher, read by the UI thread.
@@ -4124,60 +3912,6 @@ pub fn body_of_mtype(mtype: u8) -> u8 {
     if mtype == 0 { 1 } else { 2 }
 }
 
-pub fn set_takeover_pick(item: u32) {
-    set_takeover_pick_styled(item, 0);
-}
-
-/// The menu's wear style for its pick (findings/CS-wear-styles.md): (item << 32) | variant, 0 = none. Written before
-/// `TAKEOVER_PICK` by the UI thread, read with it by the takeover (`style_of_pick`).
-pub static TAKEOVER_STYLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A pick with the wear style chosen for it in the menu (`var` 0: none chosen, the item keeps its own: a kept style,
-/// the player's, else the default; the default variant itself is a choice like any other).
-pub fn set_takeover_pick_styled(item: u32, var: u32) {
-    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-    TAKEOVER_STYLE.store(if var == 0 { 0 } else { (u64::from(item) << 32) | u64::from(var) }, SeqCst);
-    let seq = ((TAKEOVER_PICK.load(Relaxed) >> 32) as u32).wrapping_add(1).max(1);
-    TAKEOVER_PICK.store((u64::from(seq) << 32) | u64::from(item), SeqCst);
-}
-
-/// The pick word that means "no pick" (item 0, a new sequence): the takeover ignores it and `bump_takeover_pick` has
-/// nothing to re-fire. Pure.
-pub fn cleared_pick(cur: u64) -> u64 {
-    u64::from(((cur >> 32) as u32).wrapping_add(1).max(1)) << 32
-}
-
-/// Forgets the last pick (owner 12-17: after Restore Original the Eyes tab's colour bump re-fired the old pick and the
-/// last outfit showed on the copy again): called where the look the pick belonged to is gone.
-pub fn clear_takeover_pick() {
-    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-    TAKEOVER_STYLE.store(0, SeqCst);
-    TAKEOVER_PICK.store(cleared_pick(TAKEOVER_PICK.load(Relaxed)), SeqCst);
-}
-
-/// Re-triggers the current preview or base look (e.g. after a colourway book change or `add_items` colourway creation).
-pub fn bump_takeover_pick() {
-    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-    let cur = TAKEOVER_PICK.load(Relaxed);
-    let item = cur as u32;
-    if item != 0 {
-        let seq = ((cur >> 32) as u32).wrapping_add(1).max(1);
-        TAKEOVER_PICK.store((u64::from(seq) << 32) | u64::from(item), SeqCst);
-    }
-    push_takeover_cmd(TakeoverCmd::Refresh);
-}
-
-/// The variant a style word gives `item` (0 = none: the word is for another item, or empty).
-pub fn style_of_pick(style: u64, item: u32) -> u32 {
-    if (style >> 32) as u32 == item { style as u32 } else { 0 }
-}
-
-/// (sequence, item) of a packed pick; None before the first pick.
-pub fn unpack_pick(v: u64) -> Option<(u32, u32)> {
-    let seq = (v >> 32) as u32;
-    (seq != 0).then_some((seq, v as u32))
-}
-
 /// NotReady answers retried before an item is skipped.
 pub const TAKEOVER_NOT_READY_RETRIES: u32 = 4;
 /// Base pieces put back per takeover tick (the title's equip queue turns away a burst).
@@ -4185,7 +3919,7 @@ pub const RESTORE_PER_TICK: usize = 16;
 /// A new copy is dressed as the player before the first preview, for at most this many ticks (owner 12-10 r17p:
 /// "default jason gets loaded still": the base went on 6 a tick and only between previews, so it never caught up).
 pub const DRESS_TICKS: u16 = 24;
-/// Longest a `TakeoverCmd::Rebase` waits for pswap to dress the player before the copy is taken anyway.
+/// Longest a `rebase` waits for pswap to dress the player before the copy is taken anyway.
 pub const REBASE_TIMEOUT_MS: u64 = 1500;
 /// Refusals of one base piece before it is given up (about 15 s at the takeover's 500 ms tick).
 pub const RESTORE_REFUSALS: u8 = 30;
@@ -4207,15 +3941,38 @@ fn not_drawn_revert(pinned: Option<u32>, item: u32, no: u32, preview_no: u32, jo
     pinned == Some(item) && no == preview_no && !job_in_flight
 }
 
-/// The start outfit kept across a rebase (`Takeover::rebase_start`): only for the same character (`key`) and when its
-/// look page was not restored from the book (that page has its own start).
-fn kept_start(kept: Option<&(u64, Vec<u32>)>, key: u64, restored: bool) -> Option<Vec<u32>> {
-    kept.filter(|(k, _)| !restored && *k == key).map(|(_, st)| st.clone())
+fn item_or_dash(item: Option<u32>) -> String {
+    item.map_or("-".into(), |i| format!("{i:08x}"))
+}
+
+fn copy_slots() -> Vec<(u32, u32)> {
+    COPY_SLOTS.try_lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn copy_slot(slots: &[(u32, u32)], item: u32) -> Option<u32> {
+    slots.iter().find(|p| p.0 == item).map(|p| p.1).or_else(|| crate::people_slots::learned_slot(item))
+}
+
+fn is_cover(cat: &str) -> bool {
+    UPPER_COVER.contains(&cat) || LOWER_COVER.contains(&cat)
+}
+
+fn bump(counts: &mut Vec<(u32, u8)>, item: u32) -> u8 {
+    match counts.iter_mut().find(|(i, _)| *i == item) {
+        Some((_, n)) => {
+            *n += 1;
+            *n
+        }
+        None => {
+            counts.push((item, 1));
+            1
+        }
+    }
 }
 
 impl Takeover {
     pub fn new(items: Vec<u32>, cycle_s: u32, resident_s: u32) -> Takeover {
-        Takeover { items, idx: 0, cycle_ms: u64::from(cycle_s) * 1000, resident_ms: u64::from(resident_s) * 1000, target: None, phase: TPhase::Idle, worn_by_us: None, not_ready: 0, pinned: None, pick_seq: 0, baseline: Vec::new(), restore_failed: Vec::new(), restore_tries: Vec::new(), own_worn: Vec::new(), restore_refused: Vec::new(), restore_loading: Vec::new(), dressing: 0, shed: Vec::new(), ours: Vec::new(), undo: Vec::new(), redo: Vec::new(), base_vars: Vec::new(), pending_keep: None, displaced: Vec::new(), displaced_key: 0, preview_off: None, rebase_wait: None, pending_fn: crate::pswap::wears::dress_pending, installed_fn: || crate::pswap::INSTALLED.load(std::sync::atomic::Ordering::Acquire), start: Vec::new(), rebase_start: None, coll: false, coll_job: None, coll_applied: None, coll_seq: 0, coll_base_fails: 0, coll_dressed: false, coll_off: None, coll_stalled: false, coll_check: None, coll_pairs: None, single_off: None, whole_next: None, single_swap: Vec::new(), newest_on: Vec::new(), checked_new: Vec::new(), miss_pending: None, catalog: None, slot_seen: Vec::new(), preview_no: 0, colour_redone: None, recolour: None, last_grillz_rev: crate::grillz_logic::tint_revision(), last_grillz_reapply_ms: 0, misses: Vec::new(), dropped_new: Vec::new(), auto_hide: false, dropped_all: Vec::new(), unshown_new: Vec::new(), look_key: 0, target_key: 0, book: Vec::new(), pick_style: None, hat_hair: None, prefetched: None, parlor_shown: false, addon_tab_shown: false, mask_hide_tab_shown: false, capture_updo_shown: false, parlor: None, parlor_target: false, parlor_refused: None, place: None }
+        Takeover { items, capture_due: false, capture_skips: Vec::new(), idx: 0, cycle_ms: u64::from(cycle_s) * 1000, resident_ms: u64::from(resident_s) * 1000, target: None, phase: TPhase::Idle, worn_by_us: None, not_ready: 0, pinned: None, pick_id: 0, pick_told: true, asked: false, epoch: 1, session_of: None, seen: Vec::new(), baseline: Vec::new(), restore_failed: Vec::new(), restore_tries: Vec::new(), own_worn: Vec::new(), restore_refused: Vec::new(), restore_loading: Vec::new(), dressing: 0, shed: Vec::new(), ours: Vec::new(), undo: Vec::new(), redo: Vec::new(), base_vars: Vec::new(), pending_keep: None, displaced: Vec::new(), displaced_key: 0, preview_off: None, rebase_wait: None, pending_fn: crate::pswap::wears::dress_pending, installed_fn: || crate::pswap::INSTALLED.load(std::sync::atomic::Ordering::Acquire), start: Vec::new(), coll: false, coll_job: None, coll_applied: None, coll_seq: 0, coll_base_fails: 0, coll_dressed: false, coll_off: None, coll_stalled: false, coll_check: None, coll_pairs: None, single_off: None, whole_next: None, single_swap: Vec::new(), newest_on: Vec::new(), checked_new: Vec::new(), miss_pending: None, catalog: None, slot_seen: Vec::new(), preview_no: 0, colour_redone: None, recolour: None, last_grillz_rev: crate::grillz_logic::tint_revision(), last_grillz_reapply_ms: 0, misses: Vec::new(), dropped_new: Vec::new(), dropped_all: Vec::new(), unshown_new: Vec::new(), look_key: 0, target_key: 0, book: Vec::new(), pick_style: None, hat_hair: None, prefetched: None, shown: Modes::default(), parlor: None, parlor_target: false, parlor_refused: None, place: None }
     }
 
     /// The character the next stand-in edits (the look book's key; 0 = no book: start from what it wears). A stand-in
@@ -4252,11 +4009,6 @@ impl Takeover {
         self.parlor_refused.as_deref()
     }
 
-    /// The current target is the parlor copy.
-    pub fn on_parlor(&self) -> bool {
-        self.parlor_target && self.target.is_some()
-    }
-
     /// The takeover holds a look book page for the edited lead (or edits them now): only then may the parlor copy
     /// stand in, so Keep, Undo and Wear write the lead's book and never take Mandy's own look as a base.
     pub fn parlor_book_ready(&self) -> bool {
@@ -4291,10 +4043,275 @@ impl Takeover {
         self.book.iter().find(|(k, _)| *k == key).map(|(_, s)| s)
     }
 
-    /// The menu closed: the pages belong to that session (the next opening starts from what each lead wears).
-    pub fn clear_book(&mut self) {
-        if !self.book.is_empty() {
-            self.book.clear();
+    fn plan_dressing(&mut self, whole: bool, log: &mut dyn FnMut(&str, &[(&str, String)])) {
+        self.dressing = if !whole && self.baseline != self.own_worn { DRESS_TICKS } else { 0 };
+        if self.dressing > 0 {
+            log("takeover_dressing", &[("base", self.baseline.len().to_string()), ("own", self.own_worn.len().to_string()), ("mode", "per_piece".into())]);
+        }
+    }
+
+    pub fn menu_opened(&mut self) {
+        self.book.clear();
+        self.idx = self.items.len();
+        self.begin_session();
+        self.session_of = self.target.map(|who| self.identity(who));
+    }
+
+    fn identity(&self, who: (usize, u32)) -> (u64, usize, u32) {
+        if self.look_key != 0 { (self.look_key, 0, 0) } else { (0, who.0, who.1) }
+    }
+
+    pub fn bind_session(&mut self, stand: Option<&StandIn>) {
+        let Some(stand) = stand else { return };
+        let identity = self.identity((stand.ped, stand.ent));
+        if self.session_of.is_some_and(|previous| previous != identity) {
+            self.begin_session();
+        }
+        self.session_of = Some(identity);
+    }
+
+    pub fn session(&self) -> u32 {
+        if self.stopped() || self.session_of.is_none() { 0 } else { self.epoch }
+    }
+
+    pub fn take_seen(&mut self) -> Vec<(u32, Seen)> {
+        std::mem::take(&mut self.seen)
+    }
+
+    fn begin_session(&mut self) {
+        self.drop_asks(Seen::Stale);
+        self.pick_style = None;
+        self.preview_off = None;
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.session_of = None;
+    }
+
+    fn answer(&mut self, id: u32, seen: Seen) {
+        if id != 0 {
+            self.seen.push((id, seen));
+        }
+    }
+
+    fn tell_pick(&mut self, seen: Seen) {
+        if !self.pick_told {
+            self.pick_told = true;
+            self.answer(self.pick_id, seen);
+        }
+    }
+
+    fn drop_pick(&mut self, seen: Seen) {
+        self.tell_pick(seen);
+        self.pinned = None;
+        self.pick_id = 0;
+    }
+
+    fn drop_keep(&mut self, seen: Seen) {
+        if let Some((_, _, id)) = self.pending_keep.take() {
+            self.answer(id, seen);
+        }
+    }
+
+    fn drop_asks(&mut self, seen: Seen) {
+        self.drop_pick(seen);
+        self.drop_keep(seen);
+    }
+
+    fn keep_on_pick(&self) -> bool {
+        self.pending_keep.is_some_and(|k| Some(k.0) == self.pinned)
+    }
+
+    fn style_of(&self, item: u32) -> u32 {
+        self.pick_style.filter(|(i, _)| *i == item).map_or(0, |s| s.1)
+    }
+
+    fn refuse_pick(&mut self) {
+        if self.keep_on_pick() {
+            self.drop_keep(Seen::Refused);
+        }
+        self.drop_pick(Seen::Refused);
+    }
+
+    fn finish_keep(&mut self, item: u32, seen: Seen) {
+        self.drop_pick(if self.pinned == Some(item) && seen == Seen::Kept { Seen::Shown } else { Seen::Replaced });
+        self.drop_keep(seen);
+        self.phase = TPhase::Idle;
+    }
+
+    fn base_changed(&mut self) {
+        self.forget_restores();
+        self.drop_asks(Seen::Replaced);
+        self.phase = TPhase::Idle;
+    }
+
+    fn redress(&mut self) {
+        self.coll_applied = None;
+        self.coll_dressed = false;
+        self.coll_pairs = None;
+    }
+
+    fn leave_target(&mut self) {
+        self.phase = TPhase::Idle;
+        self.not_ready = 0;
+        self.drop_look();
+    }
+
+    fn drop_look(&mut self) {
+        self.coll_job = None;
+        self.coll_applied = None;
+        self.coll_check = None;
+        self.coll_pairs = None;
+        self.single_swap.clear();
+    }
+
+    fn put_on(&mut self, item: u32, who: (usize, u32)) {
+        self.worn_by_us = Some((item, who));
+        if !self.ours.contains(&item) {
+            self.ours.push(item);
+        }
+    }
+
+    fn skip_wear(&mut self, item: u32) {
+        note_wear_refused(item);
+        if self.capture_skips.len() < 32 {
+            self.capture_skips.push(item);
+        }
+    }
+
+    fn now_showing(&mut self, item: u32, now: u64) {
+        self.capture_due = true;
+        self.not_ready = 0;
+        self.phase = TPhase::Showing { item, since: now, equipped: now, reequips: 0 };
+        self.tell_pick(Seen::Shown);
+    }
+
+    fn cycle_done(&mut self, since: u64, now: u64) -> bool {
+        let done = self.pinned.is_none() && now.saturating_sub(since) >= self.cycle_ms;
+        if done {
+            self.idx += 1;
+            self.phase = TPhase::Idle;
+        }
+        done
+    }
+
+    fn cycle_pick(&mut self, mtype: u8, fit: &mut dyn FnMut(u8, u32) -> FitAnswer, log: &mut dyn FnMut(&str, &[(&str, String)])) -> Option<u32> {
+        let first = self.idx;
+        while let Some(&item) = self.items.get(self.idx) {
+            match fit(mtype, item) {
+                Err(()) => {
+                    self.stop("fault", log);
+                    return None;
+                }
+                Ok(Some(false)) => self.idx += 1,
+                Ok(_) => return Some(item),
+            }
+        }
+        if first == 0 {
+            self.stop("no_item_fits", log);
+        }
+        None
+    }
+
+    fn request_preview(&mut self, item: u32, now: u64, game: &mut dyn Game, log: &mut dyn FnMut(&str, &[(&str, String)])) {
+        match game.request(piece(item)) {
+            Ok(()) => {
+                self.not_ready = 0;
+                self.phase = TPhase::Requesting { item, since: now };
+                self.restore_tries.clear();
+            }
+            Err(e) => self.failed(item, "request", e, log),
+        }
+    }
+
+    fn preview(&mut self, item: u32, now: u64, s: &StandIn, dress: &mut dyn DressLink, log: &mut dyn FnMut(&str, &[(&str, String)])) {
+        self.not_ready = 0;
+        self.phase = TPhase::Requesting { item, since: now };
+        self.preview_no = self.preview_no.wrapping_add(1);
+        self.coll_post(now, Some(item), Post::Change, s, dress, log)
+    }
+
+    fn take_mat_dirty(&self) -> bool {
+        self.coll_job.is_none() && MAT_OVERRIDE_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    fn grillz_due(&self, now: u64) -> Option<u64> {
+        let rev = crate::grillz_logic::tint_revision();
+        (rev != self.last_grillz_rev && self.coll_job.is_none() && now.saturating_sub(self.last_grillz_reapply_ms) >= 120).then_some(rev)
+    }
+
+    fn grillz_redo(&mut self, item: u32, rev: u64, now: u64, log: &mut dyn FnMut(&str, &[(&str, String)])) {
+        self.last_grillz_reapply_ms = now;
+        log("takeover_grillz_tint_reapply", &[("item", format!("{item:08x}")), ("rev", rev.to_string())]);
+        self.whole_next = Some("grillz_tint");
+    }
+
+    fn forget_restores(&mut self) {
+        self.restore_failed.clear();
+        self.restore_tries.clear();
+        self.restore_refused.clear();
+        self.restore_loading.clear();
+    }
+
+    fn idle_redress(&mut self, now: u64, s: &StandIn, log: &mut dyn FnMut(&str, &[(&str, String)])) -> Option<(Option<u32>, Post)> {
+        if let Some(rev) = self.grillz_due(now) {
+            self.last_grillz_rev = rev;
+            if let Some(g) = s.worn.as_ref().and_then(|w| w.iter().copied().find(|&it| crate::grillz_logic::is_recolorable_grill(it))) {
+                self.grillz_redo(g, rev, now, log);
+                return Some((Some(g), Post::Again));
+            }
+        }
+        let updo = capture_updo_on();
+        if self.pinned.is_none() && updo != self.shown.capture_updo && self.coll_job.is_none() {
+            log("takeover_updo", &[("on", updo.to_string())]);
+            return Some((None, Post::Change));
+        }
+        None
+    }
+
+    fn fit_pick(&mut self, item: u32, mtype: u8, fit: &mut dyn FnMut(u8, u32) -> FitAnswer, log: &mut dyn FnMut(&str, &[(&str, String)])) -> Option<u32> {
+        // an add-on preset or an outfit is no item: nothing for the title's fit lookup; virtual add-on cards check their anchor
+        let female = match edited_body() {
+            Some(cac_core::Gender::Female) => Some(true),
+            Some(cac_core::Gender::Male) => Some(false),
+            _ => None,
+        };
+        let mut item = match female.filter(|_| !is_whole_look(item)) {
+            Some(f) => hair_rig(fur_rig(item, f, log), f, log),
+            None => item,
+        };
+        let bypass_fit = is_whole_look(item) || self.known_cat(item).is_some_and(|c| matches!(c.as_str(), "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes" | "Makeup" | "Fingernails" | "Toenails" | "Nails" | "Grills"));
+        let fits = if bypass_fit { Ok(None) } else { fit(mtype, cac_core::addon::fit_anchor(item)) };
+        let Ok(fits) = fits else {
+            self.stop("fault", log);
+            return None;
+        };
+        if fits == Some(false) {
+            let Some(use_item) = fur_misfit(item, mtype, fit, log) else {
+                log("takeover_misfit", &[("item", format!("{item:08x}")), ("mtype", mtype.to_string())]);
+                self.skip_wear(item);
+                self.refuse_pick();
+                return None;
+            };
+            item = use_item;
+        }
+        Some(item)
+    }
+
+    fn show(&mut self, id: u32, item: u32, var: u32, told: bool) {
+        let current = self.phase.item();
+        let old = self.style_of(item);
+        if self.keep_on_pick() && self.pinned != Some(item) {
+            self.drop_keep(Seen::Replaced);
+        }
+        self.drop_pick(Seen::Replaced);
+        self.pick_style = (var != 0).then_some((item, var));
+        self.pinned = Some(item);
+        self.pick_id = id;
+        self.pick_told = told;
+        if current != Some(item) || old != var {
+            self.phase = TPhase::Idle;
+            self.not_ready = 0;
+        } else if matches!(self.phase, TPhase::Showing { .. }) {
+            self.tell_pick(Seen::Shown);
         }
     }
 
@@ -4303,17 +4320,13 @@ impl Takeover {
         self.catalog = Some(f);
     }
 
-    /// Items found dropped since the last call (missing from the worn list after DROPPED_AFTER separate previews).
-    /// Each with the body it was dropped on (`body_byte`): a piece refused on one body stays on the other.
-    pub fn set_auto_hide(&mut self, on: bool) {
-        self.auto_hide = on;
-    }
-
     /// Items the takeover could not wear (skipped, misfit, dropped) since the last call, for the menu's WORN badge.
     pub fn take_wear_refused() -> Vec<u32> {
         std::mem::take(&mut *WEAR_REFUSED.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Items found dropped since the last call (missing from the worn list after DROPPED_AFTER separate previews).
+    /// Each with the body it was dropped on (`body_byte`): a piece refused on one body stays on the other.
     pub fn take_dropped(&mut self) -> Vec<(u32, u8)> {
         std::mem::take(&mut self.dropped_new)
     }
@@ -4338,7 +4351,7 @@ impl Takeover {
     }
 
     /// The look for `item` over the base: catalog first, then the dress link's slot (remembered for Keep).
-    fn compose(&mut self, item: Option<u32>, strip: bool, mtype: u8, dress: &mut dyn DressLink) -> Composed {
+    fn compose(&mut self, item: Option<u32>, modes: Modes, mtype: u8, dress: &mut dyn DressLink) -> Composed {
         // the parlor copy: Mandy's clean look plus Lucia's tattoos and the preview (Lucia's base itself is never put on
         // Mandy); a bikini piece over the preview's place off for this look only
         let parlor = self.parlor_target;
@@ -4349,13 +4362,13 @@ impl Takeover {
             return crate::parlor_logic::mandy_look(&display, item, clear, p, place, &mut |i| self.known_cat(i));
         }
         let base = self.baseline.clone();
+        let body = edited_body();
+        let female = body == Some(cac_core::Gender::Female);
         let mut seen: Vec<(u32, String)> = Vec::new();
         let catalog = self.catalog.as_ref();
-        let c = compose_look(&base, item, strip, &mut |i| {
-            if let Some(c) = catalog.and_then(|f| f(i)) {
-                return Some(c);
-            }
-            if let Some(c) = worn_piece_category(i) {
+        let cat_of = |i: u32| catalog.and_then(|f| f(i)).or_else(|| worn_piece_category(i));
+        let c = compose_look(&base, item, true, &mut |i| {
+            if let Some(c) = cat_of(i) {
                 return Some(c);
             }
             let c = dress.category(mtype, i).map(|c| format!("slot:{c:x}"))?;
@@ -4364,8 +4377,7 @@ impl Takeover {
         });
         let mut c = c;
         // a woman's torso, back or arm tattoo preview: her chest stays covered, parlor style
-        if strip && edited_body() == Some(cac_core::Gender::Female) {
-            let cat_of = |i: u32| catalog.and_then(|f| f(i)).or_else(|| worn_piece_category(i));
+        if female {
             let top_area = item.and_then(cat_of).is_some_and(|pc| tattoo_strip(&pc).contains(&"T-Shirts & Tops") && pc.ends_with(" Tattoos"));
             let has_bra = c.look.iter().any(|&i| cat_of(i).as_deref() == Some("Bras & Bikini Tops"));
             if top_area && !has_bra && !c.look.contains(&PARLOR_BRA) {
@@ -4374,12 +4386,11 @@ impl Takeover {
             }
         }
         // External add-on tab strip mode: strip clothing while on the add-on tab without altering base
-        if strip && addon_tab_on() {
+        if modes.addon_tab {
             let mut strip_cat = |i: u32| strip_category(i, catalog, &mut seen, &self.slot_seen, mtype, &mut *dress);
             addon_tab_look(&mut c, &mut strip_cat);
-        } else if strip && parlor_on() {
+        } else if modes.parlor {
             // parlor mode (the Tattoos tab, the capture's tattoo block): every shown look the parlor's, once per mode
-            let female = edited_body() == Some(cac_core::Gender::Female);
             let clear = PARLOR_CAPTURE.load(std::sync::atomic::Ordering::Relaxed);
             // her clothes come off only once Mandy's bikini can go on (else she would show bare, owner 12-13)
             let cover_ok = !female || crate::pack_hold::parlor_cover_known();
@@ -4391,10 +4402,10 @@ impl Takeover {
             } else {
                 crate::probe_live::emit_ext("parlor_wait", &[("why", "mandy_bikini_not_known_yet".into())]);
             }
-        } else if strip && mask_hide_tab_on() && !item.is_some_and(|i| cac_core::mat_override::preset_of(i).is_some()) {
+        } else if modes.mask_hide_tab && !item.is_some_and(|i| cac_core::mat_override::preset_of(i).is_some()) {
             let mut strip_cat = |i: u32| strip_category(i, catalog, &mut seen, &self.slot_seen, mtype, &mut *dress);
             mask_hide_look(&mut c, &mut strip_cat);
-        } else if strip && capture_updo_on() && edited_body() == Some(cac_core::Gender::Female) {
+        } else if modes.capture_updo && female {
             let mut strip_cat = |i: u32| strip_category(i, catalog, &mut seen, &self.slot_seen, mtype, &mut *dress);
             let mut dropped = Vec::new();
             c.look.retain(|&i| {
@@ -4414,10 +4425,9 @@ impl Takeover {
             }
         }
         // a strip (or replacing a covering garment) never leaves the character unclothed (except on an add-on tab)
-        if !addon_tab_on() {
-            let body = edited_body();
-            let pc = item.and_then(|i| catalog.and_then(|f| f(i)).or_else(|| worn_piece_category(i)));
-            cover_bare(&mut c, pc.as_deref(), body, &mut |i| catalog.and_then(|f| f(i)).or_else(|| worn_piece_category(i)));
+        if !modes.addon_tab {
+            let pc = item.and_then(cat_of);
+            cover_bare(&mut c, pc.as_deref(), body, &mut |i| cat_of(i));
         }
         for (i, c) in seen {
             if !self.slot_seen.iter().any(|(x, _)| *x == i) {
@@ -4435,37 +4445,10 @@ impl Takeover {
         c
     }
 
-    /// What Wear puts on the player: the base with the covered bare layers left out (`hide_covered`).
-    pub fn wear_look(&self) -> Vec<u32> {
-        hide_covered(&self.baseline, &mut |i| self.known_cat(i)).0
-    }
-
-    /// A pick from the menu (`unpack_pick`). A new pick replaces whatever is shown or on its way; the same pick again,
-    /// or the item already shown, changes nothing.
-    pub fn adopt(&mut self, pick: Option<(u32, u32)>) {
-        self.adopt_styled(pick, 0);
-    }
-
-    /// As `adopt`, with the menu's style word (`TAKEOVER_STYLE`, `style_of_pick`): a style for the picked item is
-    /// shown with it; the same item in another style is shown again (a style change is a new look).
-    pub fn adopt_styled(&mut self, pick: Option<(u32, u32)>, style: u64) {
-        let Some((seq, item)) = pick else { return };
-        if seq == self.pick_seq || self.stopped() || item == 0 {
-            return;
-        }
-        self.pick_seq = seq;
-        let current = match self.phase {
-            TPhase::Requesting { item, .. } | TPhase::Showing { item, .. } => Some(item),
-            _ => None,
-        };
-        let var = style_of_pick(style, item);
-        let old = self.pick_style.filter(|(i, _)| *i == item).map_or(0, |s| s.1);
-        self.pick_style = (var != 0).then_some((item, var));
-        self.pinned = Some(item);
-        if current != Some(item) || old != var {
-            self.phase = TPhase::Idle;
-            self.not_ready = 0;
-        }
+    pub fn wear_look(&self) -> (Vec<u32>, Vec<(u32, u32)>) {
+        let pieces = hide_covered(&self.baseline, &mut |i| self.known_cat(i)).0;
+        let variants = self.post_vars_for(&pieces, None);
+        (pieces, variants)
     }
 
     /// Replaces the cycle list (the default list narrowed to the loaded body); preserves a cleared/stopped cycle.
@@ -4527,20 +4510,9 @@ impl Takeover {
         look_style_vars(look, preview, &self.look_vars(item), &mut |i| self.known_cat(i), hat)
     }
 
-    /// The variants Wear dresses the player with: the base's own (styles, kept outfits) and the hat's hair, for
-    /// `wear_look` (published to `player_wear` as its `over`).
-    pub fn wear_vars(&self) -> Vec<(u32, u32)> {
-        self.post_vars_for(&self.wear_look(), None)
-    }
-
     /// Hair items with the hidden hat variant (from the style table): a look with headwear hides them (`look_style_vars`).
     pub fn set_hat_hair(&mut self, f: HatHairFn) {
         self.hat_hair = Some(f);
-    }
-
-    /// The style of the current pick, if the menu chose one: (item, variant).
-    pub fn pick_style(&self) -> Option<(u32, u32)> {
-        self.pick_style
     }
 
     pub fn stopped(&self) -> bool {
@@ -4549,11 +4521,11 @@ impl Takeover {
 
     /// The shown pick's one colour re-apply is due (fur or DK black-prone item, worn, ~1 s on, not yet done).
     fn colour_due(&self, item: u32, gone: bool, shown_ms: u64) -> bool {
-        let is_fur = FUR_ITEMS.get().is_some_and(|f| f.binary_search(&item).is_ok());
-        cac_core::fur::colour_reapply_due(item, is_fur, gone, shown_ms, self.colour_redone == Some((item, self.preview_no)))
+        cac_core::fur::colour_reapply_due(item, is_fur(item), gone, shown_ms, self.colour_redone == Some((item, self.preview_no)))
     }
 
     fn stop(&mut self, why: &'static str, log: &mut dyn FnMut(&str, &[(&str, String)])) {
+        self.drop_asks(Seen::Stale);
         self.phase = TPhase::Stopped(why);
         log("takeover_stopped", &[("reason", why.into())]);
     }
@@ -4566,9 +4538,9 @@ impl Takeover {
             GameError::NotReady if self.not_ready < TAKEOVER_NOT_READY_RETRIES => self.not_ready += 1,
             e => {
                 log("takeover_skip", &[("item", format!("{item:08x}")), ("at", at.into()), ("why", format!("{e:?}"))]);
-                note_wear_refused(item);
-                if self.pinned == Some(item) {
-                    self.pinned = None; // the pick failed: wait for the next one, never retry it in a loop
+                self.skip_wear(item);
+                if self.pinned == Some(item) || (self.pinned.is_some() && self.phase.item() == Some(item)) {
+                    self.refuse_pick();
                 }
                 self.not_ready = 0;
                 self.idx += 1;
@@ -4577,92 +4549,74 @@ impl Takeover {
         }
     }
 
-    /// A menu command (see `TakeoverCmd`), with the copy's worn list as read this tick.
-    pub fn command(&mut self, c: TakeoverCmd, worn: Option<&[u32]>, log: &mut dyn FnMut(&str, &[(&str, String)])) {
-        if let TakeoverCmd::ClearPick(seq) = c {
-            // also while the copy is out of sight: a pinned capture pick must not come back on the next copy
-            if !self.stopped() && seq == self.pick_seq {
-                self.pinned = None;
-                self.pending_keep = None;
-                self.not_ready = 0;
+    pub fn rebase(&mut self, log: &mut dyn FnMut(&str, &[(&str, String)])) {
+        if self.stopped() {
+            return;
+        }
+        self.begin_session();
+        self.book.clear();
+        self.target = None;
+        self.target_key = 0;
+        self.worn_by_us = None;
+        self.redress();
+        self.phase = TPhase::Idle;
+        self.rebase_wait = Some(None);
+        log("takeover_rebase_asked", &[("key", format!("0x{:x}", self.look_key))]);
+    }
+
+    pub fn apply(&mut self, ask: Ask, worn: Option<&[u32]>, log: &mut dyn FnMut(&str, &[(&str, String)])) {
+        let Ask { id, epoch, op } = ask;
+        if epoch != self.epoch || self.stopped() {
+            return self.answer(id, Seen::Stale);
+        }
+        match op {
+            fitting::Op::Show { item, style } => {
+                self.asked = true;
+                self.show(id, item, style, false);
+            }
+            fitting::Op::Clear(owner) => {
+                self.asked = true;
                 self.idx = self.items.len();
-                self.phase = TPhase::Idle;
-                log("takeover_clear", &[("seq", seq.to_string())]);
-            }
-            return;
-        }
-        if let TakeoverCmd::Rebase = c {
-            // Must run even while `self.target` is None (e.g. right after ModelBrowser's `end_model_preview()`):
-            // drop ALL cached look-book pages immediately so the incoming `me` copy never restores the previous
-            // swapped character's outfit, and wait (`rebase_wait`) for pswap to dress the player before the copy re-reads.
-            if !self.stopped() {
-                self.book.clear();
-                self.rebase_start = None;
-                self.target = None;
-                self.target_key = 0;
-                self.worn_by_us = None;
-                self.preview_off = None;
-                self.coll_applied = None;
-                self.coll_dressed = false;
-                self.coll_pairs = None;
-                self.phase = TPhase::Idle;
-                self.rebase_wait = Some(None);
-                // an outfit card is the character's own look N: after a character change the same id is the new
-                // character's look N (owner 12-16: Outfit 1 kept on Lucia came back on each Random character as
-                // their 5-piece look 1, no body, an invisible preview)
-                if self.pinned.is_some_and(cac_core::outfits::is_outfit) {
-                    log("takeover_outfit_pick_dropped", &[("item", format!("{:08x}", self.pinned.unwrap_or(0)))]);
-                    self.pinned = None;
-                    self.pending_keep = None;
-                    self.pick_style = None;
-                    self.idx = self.items.len();
-                }
-                log("takeover_rebase_asked", &[("key", format!("0x{:x}", self.look_key))]);
-            }
-            return;
-        }
-        if self.stopped() || self.target.is_none() {
-            if c == TakeoverCmd::KindChange {
-                // no copy to change: the change is dropped with its command (a later one must not take it)
-                if let Ok(mut q) = KIND_CHANGES.lock() {
-                    if !q.is_empty() {
-                        q.remove(0);
+                let mine = self.pinned.is_some() && owner.is_none_or(|o| o == self.pick_id);
+                match self.pending_keep.filter(|k| Some(k.0) == self.pinned).map(|k| k.2) {
+                    Some(keep) if mine => {
+                        self.tell_pick(Seen::Replaced);
+                        self.pick_id = keep;
+                        self.pick_told = true;
+                        self.answer(id, Seen::Clean);
                     }
-                }
-            } else if c == TakeoverCmd::ApplyLook {
-                if let Ok(mut q) = APPLIED_LOOKS.lock() {
-                    if !q.is_empty() {
-                        q.remove(0);
+                    _ if mine => {
+                        self.drop_pick(Seen::Replaced);
+                        self.not_ready = 0;
+                        self.phase = TPhase::Idle;
+                        self.answer(id, Seen::Off);
+                        log("takeover_clear", &[("id", id.to_string())]);
                     }
+                    _ => self.answer(id, Seen::Clean),
                 }
             }
-            return;
-        }
-        match c {
-            TakeoverCmd::ClearPick(_) => {}
-            TakeoverCmd::Refresh => {
-                self.coll_applied = None;
-                self.coll_dressed = false;
-                self.coll_pairs = None;
+            _ if self.target.is_none() => self.answer(id, Seen::Stale),
+            fitting::Op::Refresh => {
+                self.redress();
                 self.phase = TPhase::Idle;
             }
-            TakeoverCmd::KindChange => {
-                let change = KIND_CHANGES.lock().ok().and_then(|mut q| (!q.is_empty()).then(|| q.remove(0)));
-                if let Some((off, on)) = change {
-                    let (b, v) = base_after_kind_change(&self.baseline, &self.base_vars, &off, &on);
-                    if b != self.baseline || v != self.base_vars {
-                        self.push_base(b, v);
-                    }
-                    self.newest_on = on.iter().map(|(i, _)| *i).collect();
-                    self.pinned = None;
-                    self.pending_keep = None;
-                    self.phase = TPhase::Idle;
-                    let on_ids: Vec<u32> = on.iter().map(|(i, _)| *i).collect();
-                    log("takeover_kind_change", &[("off", off.len().to_string()), ("on", on.len().to_string()), ("base", self.baseline.len().to_string()), ("on_ids", item_list(&on_ids))]);
+            fitting::Op::KindChange(off, on) => {
+                let (b, v) = base_after_kind_change(&self.baseline, &self.base_vars, &off, &on);
+                if b != self.baseline || v != self.base_vars {
+                    self.push_base(b, v);
                 }
+                self.newest_on = on.iter().map(|(i, _)| *i).collect();
+                self.base_changed();
+                let on_ids: Vec<u32> = on.iter().map(|(i, _)| *i).collect();
+                log("takeover_kind_change", &[("off", off.len().to_string()), ("on", on.len().to_string()), ("base", self.baseline.len().to_string()), ("on_ids", item_list(&on_ids))]);
             }
-            TakeoverCmd::Keep(item) | TakeoverCmd::Combine(item) => {
-                let combine = matches!(c, TakeoverCmd::Combine(_));
+            fitting::Op::Keep { item, style, combine } => {
+                self.asked = true;
+                if self.pinned != Some(item) || self.style_of(item) != style {
+                    self.show(id, item, style, true);
+                }
+                self.drop_keep(Seen::Replaced);
+                self.pending_keep = Some((item, combine, id));
                 // on the copy now is enough: whether our preview put it there or it came back by itself (run 05: no
                 // keep ever landed while the preview had moved on to the next pick)
                 let landed = worn.is_some_and(|w| pick_on_copy(&self.phase, item, w));
@@ -4673,48 +4627,26 @@ impl Takeover {
                     && crate::outfits_logic::worn_outfits(&crate::outfits_logic::snapshot().1, &self.baseline).contains(&item)
                     && crate::outfits_logic::outfit_pairs(item).is_some_and(|p| self.baseline.iter().all(|b| p.iter().any(|(i, _)| i == b) || is_model_anatomy_piece(*b)))
                 {
-                    self.pinned = None;
-                    self.pending_keep = None;
-                    self.phase = TPhase::Idle;
+                    self.finish_keep(item, Seen::Kept);
                     log("outfit_keep_noop", &[("outfit", format!("{item:08x}")), ("base", self.baseline.len().to_string())]);
                     return;
                 }
                 log("takeover_cmd", &[("keep", format!("{item:08x}")), ("combine", combine.to_string()), ("on_copy", landed.to_string()), ("ours", self.worn_by_us.map_or("-".into(), |(i, _)| format!("{i:08x}")))]);
                 if landed {
                     self.keep(item, combine, worn.unwrap_or_default(), log);
-                } else {
-                    self.pending_keep = Some((item, combine)); // applied when it lands
                 }
             }
-            TakeoverCmd::Rebase => {}
-            TakeoverCmd::ApplyLook => {
-                let entry = APPLIED_LOOKS.lock().ok().and_then(|mut q| (!q.is_empty()).then(|| q.remove(0)));
-                let Some((raw_items, mut vars)) = entry else { return };
-                let copy_slots = COPY_SLOTS.try_lock().map(|g| g.clone()).unwrap_or_default();
-                let slot_of = |item: u32| {
-                    copy_slots
-                        .iter()
-                        .find(|p| p.0 == item)
-                        .map(|p| p.1)
-                        .or_else(|| crate::people_slots::learned_slot(item))
-                };
-                let is_eye_piece = |item: u32| {
-                    slot_of(item).is_some_and(|s| EYE_SLOTS.contains(&s))
-                        || crate::add_items_logic::is_eye_child(item)
-                };
+            fitting::Op::ApplyLook(raw_items, mut vars) => {
+                let copy_slots = copy_slots();
+                let slot_of = |item: u32| copy_slot(&copy_slots, item);
+                let is_eye_piece = |item: u32| slot_of(item).is_some_and(|s| EYE_SLOTS.contains(&s)) || crate::add_items_logic::is_eye_child(item);
+                let anatomy = |item: u32| slot_of(item).is_some_and(|s| MODEL_ANATOMY_SLOTS.contains(&s)) || (self.catalog.is_some() && self.known_cat(item).is_none() && !is_eye_piece(item));
                 let mut items: Vec<u32> = Vec::with_capacity(raw_items.len());
                 for i in raw_items {
                     if i == 0 || (0xB0D1_0001..=0xB0D1_0003).contains(&i) {
                         continue;
                     }
-                    let is_model_slot = slot_of(i).is_some_and(|s| MODEL_ANATOMY_SLOTS.contains(&s));
-                    let is_uncatalogued_anatomy = self.catalog.is_some()
-                        && self.known_cat(i).is_none()
-                        && !is_eye_piece(i);
-                    if is_model_slot || is_uncatalogued_anatomy {
-                        continue;
-                    }
-                    if !items.contains(&i) {
+                    if !anatomy(i) && !items.contains(&i) {
                         items.push(i);
                     }
                 }
@@ -4727,10 +4659,7 @@ impl Takeover {
                     if items.contains(&b) {
                         continue;
                     }
-                    let is_eye = is_eye_piece(b);
-                    let is_model_anatomy = slot_of(b).is_some_and(|slot| MODEL_ANATOMY_SLOTS.contains(&slot))
-                        || (self.catalog.is_some() && self.known_cat(b).is_none() && !is_eye);
-                    if !is_model_anatomy && !(is_eye && !look_has_eye) {
+                    if !anatomy(b) && !(is_eye_piece(b) && !look_has_eye) {
                         continue;
                     }
                     items.push(b);
@@ -4748,22 +4677,16 @@ impl Takeover {
                 }
                 vars.retain(|(i, v)| *v != 0 && !(0xB0D1_0001..=0xB0D1_0003).contains(i) && items.contains(i));
                 self.push_base_with_displaced(items, vars, Vec::new());
-                self.restore_failed.clear();
-                self.restore_tries.clear();
-                self.restore_refused.clear();
-                self.restore_loading.clear();
-                self.pinned = None;
-                self.pending_keep = None;
+                self.base_changed();
                 self.preview_off = None;
-                self.phase = TPhase::Idle;
                 self.whole_next = Some("saved_look");
                 log("takeover_apply_look", &[("base", self.baseline.len().to_string()), ("vars", self.base_vars.len().to_string())]);
             }
-            TakeoverCmd::PreviewOff(item) => {
+            fitting::Op::PreviewOff(item) => {
                 self.preview_off = item;
-                log("takeover_preview_off", &[("item", item.map_or("-".into(), |i| format!("{i:08x}")))]);
+                log("takeover_preview_off", &[("item", item_or_dash(item))]);
             }
-            TakeoverCmd::Remove(item) => {
+            fitting::Op::Remove(item) => {
                 self.preview_off = None;
                 // a worn piece taken off: strip it and leave it removed (undoable); never put back
                 // previously displaced items, and fall back to parlor underwear only if bare.
@@ -4773,56 +4696,37 @@ impl Takeover {
                     let vars: Vec<(u32, u32)> = self.base_vars.iter().copied().filter(|(i, _)| *i != item).collect();
                     let mut displaced = self.displaced.clone();
                     displaced.retain(|d| d.0 != item);
-                    let removed_cover = self.known_cat(item).as_deref().is_some_and(|k| {
-                        LOWER_COVER.contains(&k) || UPPER_COVER.contains(&k) || ONE_PIECE.contains(&k)
-                    }) || matches!(item, PARLOR_BRIEF_F | PARLOR_BRIEF_M | PARLOR_BRA);
+                    let removed_cover = self.known_cat(item).as_deref().is_some_and(is_cover) || matches!(item, PARLOR_BRIEF_F | PARLOR_BRIEF_M | PARLOR_BRA);
                     if removed_cover && !addon_tab_on() {
                         cover_bare_pieces(&mut b, edited_body(), &mut |i| self.known_cat(i));
                     }
                     self.push_base_with_displaced(b, vars, displaced);
-                    self.pinned = None;
-                    self.pending_keep = None;
-                    self.phase = TPhase::Idle;
+                    self.base_changed();
                 }
                 log("takeover_remove", &[("item", format!("{item:08x}")), ("base", self.baseline.len().to_string())]);
             }
-            TakeoverCmd::Reset => {
+            fitting::Op::Reset => {
                 if self.baseline != self.start || !self.base_vars.is_empty() {
                     self.push_base_with_displaced(self.start.clone(), Vec::new(), Vec::new());
                 } else {
                     self.displaced.clear();
                 }
-                self.restore_failed.clear();
-                self.restore_tries.clear();
-                self.restore_refused.clear();
-                self.restore_loading.clear();
-                self.pinned = None;
-                self.pending_keep = None;
-                self.phase = TPhase::Idle;
+                self.base_changed();
                 // Reset is the one base change dressed whole (owner 12-12): the copy goes back to its start cleanly
                 self.whole_next = Some("reset");
                 log("takeover_reset", &[("base", self.baseline.len().to_string())]);
             }
-            TakeoverCmd::Worn => {
+            fitting::Op::Worn => {
                 self.start = self.baseline.clone();
                 log("takeover_worn_start", &[("base", self.baseline.len().to_string())]);
             }
-            TakeoverCmd::Undo | TakeoverCmd::Redo => {
-                let (from, to) = if c == TakeoverCmd::Undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+            fitting::Op::Undo | fitting::Op::Redo => {
+                let undo = op == fitting::Op::Undo;
+                let (from, to) = if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
                 let Some((b, v, d)) = from.pop() else { return };
-                to.push((
-                    std::mem::replace(&mut self.baseline, b),
-                    std::mem::replace(&mut self.base_vars, v),
-                    std::mem::replace(&mut self.displaced, d),
-                ));
-                self.restore_failed.clear();
-                self.restore_tries.clear();
-                self.restore_refused.clear();
-                self.restore_loading.clear();
-                self.pinned = None; // the preview comes off; the copy goes to that outfit
-                self.pending_keep = None;
-                self.phase = TPhase::Idle;
-                log(if c == TakeoverCmd::Undo { "takeover_undo" } else { "takeover_redo" }, &[("base", self.baseline.len().to_string())]);
+                to.push((std::mem::replace(&mut self.baseline, b), std::mem::replace(&mut self.base_vars, v), std::mem::replace(&mut self.displaced, d)));
+                self.base_changed();
+                log(if undo { "takeover_undo" } else { "takeover_redo" }, &[("base", self.baseline.len().to_string())]);
             }
         }
     }
@@ -4835,14 +4739,12 @@ impl Takeover {
         let outfit = cac_core::outfits::is_outfit(item);
         let combine = combine && !outfit;
         if outfit && crate::outfits_logic::outfit_pairs(item).is_none() {
-            self.pinned = None;
-            self.pending_keep = None;
-            self.phase = TPhase::Idle;
+            self.finish_keep(item, Seen::Refused);
             log("outfit_skip", &[("outfit", format!("{item:08x}")), ("why", "keep_not_in_table".into())]);
             return;
         }
         // the wear style chosen for this item in the menu (0: none chosen, the item keeps its own)
-        let style = self.pick_style.filter(|(i, _)| *i == item).map_or(0, |s| s.1);
+        let style = self.style_of(item);
         // a kept piece in another style: the base keeps its pieces, the piece's variant changes (undoable)
         if item != 0 && style != 0 && !outfit && self.baseline.contains(&item) && !self.base_vars.contains(&(item, style)) {
             let mut vars: Vec<(u32, u32)> = vec![(item, style)];
@@ -4850,9 +4752,7 @@ impl Takeover {
             let base = self.baseline.clone();
             self.push_base(base, vars);
             self.worn_by_us = None;
-            self.pinned = None;
-            self.pending_keep = None;
-            self.phase = TPhase::Idle;
+            self.finish_keep(item, Seen::Kept);
             log("takeover_keep_style", &[("item", format!("{item:08x}")), ("var", format!("{style:08x}"))]);
             return;
         }
@@ -4860,9 +4760,7 @@ impl Takeover {
         // mask needed five Undos)
         if item != 0 && self.baseline.contains(&item) {
             self.worn_by_us = None;
-            self.pinned = None;
-            self.pending_keep = None;
-            self.phase = TPhase::Idle;
+            self.finish_keep(item, Seen::Kept);
             log("takeover_keep_already", &[("item", format!("{item:08x}"))]);
             return;
         }
@@ -4870,14 +4768,8 @@ impl Takeover {
             let mut b = self.baseline.clone();
             let mut removed = Vec::new();
             if item != 0 {
-                let copy_slots = COPY_SLOTS.try_lock().map(|g| g.clone()).unwrap_or_default();
-                let slot_of = |id: u32| {
-                    copy_slots
-                        .iter()
-                        .find(|p| p.0 == id)
-                        .map(|p| p.1)
-                        .or_else(|| crate::people_slots::learned_slot(id))
-                };
+                let copy_slots = copy_slots();
+                let slot_of = |id: u32| copy_slot(&copy_slots, id);
                 if let Some(item_slot) = slot_of(item) {
                     b.retain(|&x| {
                         if x != item && slot_of(x) == Some(item_slot) {
@@ -4908,18 +4800,12 @@ impl Takeover {
             let base = self.baseline.clone();
             let mut c = compose_look(&base, Some(item), false, &mut |i| self.known_cat(i));
             if item != 0 && !outfit {
-                let copy_slots = COPY_SLOTS.try_lock().map(|g| g.clone()).unwrap_or_default();
-                let slot_of = |id: u32| {
-                    copy_slots
-                        .iter()
-                        .find(|p| p.0 == id)
-                        .map(|p| p.1)
-                        .or_else(|| crate::people_slots::learned_slot(id))
-                };
+                let copy_slots = copy_slots();
+                let slot_of = |id: u32| copy_slot(&copy_slots, id);
                 let item_slot = slot_of(item);
                 let item_cat = self.known_cat(item);
                 let cover: &[&str] = match item_cat.as_deref() {
-                    Some("Bras & Bikini Tops") => &UNDERWEAR_STRIP_UPPER,
+                    Some("Bras & Bikini Tops") => &TATTOO_STRIP_TOP,
                     Some("Underwear" | "Bikini Bottoms & Leggings") => &UNDERWEAR_STRIP_LOWER,
                     _ => &[],
                 };
@@ -4934,7 +4820,7 @@ impl Takeover {
                     if !cover.is_empty() {
                         let xc = self.known_cat(x);
                         let covered = xc.as_deref().is_some_and(|k| cover.contains(&k) || slot_covers(cover, k))
-                            || (cover == &UNDERWEAR_STRIP_UPPER && slot_of(x).is_some_and(|s| TOP_COVER_SLOTS.contains(&s)));
+                            || (cover == &TATTOO_STRIP_TOP && slot_of(x).is_some_and(|s| TOP_COVER_SLOTS.contains(&s)));
                         if covered {
                             c.replaced.push(x);
                             return false;
@@ -4950,25 +4836,14 @@ impl Takeover {
         if !combine && !addon_tab_on() {
             let is_addon_item = self.known_cat(item).is_some_and(|c| cac_core::addon::is_addon_category(&c));
             if !is_addon_item {
-                let replaced_one_pieces: Vec<u32> = replaced
-                    .iter()
-                    .copied()
-                    .filter(|&i| self.known_cat(i).as_deref().is_some_and(|k| ONE_PIECE.contains(&k)))
-                    .collect();
-                if !replaced_one_pieces.is_empty() {
-                    for op in &replaced_one_pieces {
-                        if let Some(k) = displaced.iter().position(|d| d.0 == *op) {
-                            let (_, pieces, old_vars) = displaced.remove(k);
-                            let put = put_back(&mut base, &pieces, &mut |i| self.known_cat(i));
-                            restored_vars.extend(old_vars.iter().copied().filter(|(i, _)| put.contains(i)));
-                        }
+                for op in replaced.iter().copied().filter(|&i| self.known_cat(i).as_deref().is_some_and(|k| ONE_PIECE.contains(&k))) {
+                    if let Some(k) = displaced.iter().position(|d| d.0 == op) {
+                        let (_, pieces, old_vars) = displaced.remove(k);
+                        let put = put_back(&mut base, &pieces, &mut |i| self.known_cat(i));
+                        restored_vars.extend(old_vars.iter().copied().filter(|(i, _)| put.contains(i)));
                     }
                 }
-                let replaced_cover = !replaced_one_pieces.is_empty()
-                    || replaced.iter().any(|&i| {
-                        self.known_cat(i).as_deref().is_some_and(|k| UPPER_COVER.contains(&k) || LOWER_COVER.contains(&k))
-                    });
-                if replaced_cover {
+                if replaced.iter().any(|&i| self.known_cat(i).as_deref().is_some_and(is_cover)) {
                     cover_bare_pieces(&mut base, edited_body(), &mut |i| self.known_cat(i));
                 }
             }
@@ -5003,14 +4878,9 @@ impl Takeover {
             // instead of leaving the preview copy with only the last hovered item (M08).
             MAT_OVERRIDE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.restore_failed.clear();
-        self.restore_tries.clear();
-                self.restore_refused.clear();
-                self.restore_loading.clear();
+        self.forget_restores();
         self.worn_by_us = None; // it stays on: no longer a preview
-        self.pinned = None;
-        self.pending_keep = None;
-        self.phase = TPhase::Idle;
+        self.finish_keep(item, Seen::Kept);
         log(if combine { "takeover_combine" } else { "takeover_keep" }, &[("item", format!("{item:08x}")), ("base", self.baseline.len().to_string())]);
     }
 
@@ -5054,10 +4924,11 @@ impl Takeover {
         if n >= DROPPED_AFTER {
             note_wear_refused(item);
             self.dropped_all.push(key);
-            if self.auto_hide {
+            let hidden = crate::dropped::AUTO_HIDE.load(std::sync::atomic::Ordering::Relaxed);
+            if hidden {
                 self.dropped_new.push((item, body));
             }
-            log("takeover_dropped", &[("item", format!("{item:08x}")), ("previews", n.to_string()), ("body", body.to_string()), ("hidden", if self.auto_hide { "yes" } else { "no" }.into())]);
+            log("takeover_dropped", &[("item", format!("{item:08x}")), ("previews", n.to_string()), ("body", body.to_string()), ("hidden", if hidden { "yes" } else { "no" }.into())]);
         }
     }
 
@@ -5160,21 +5031,13 @@ impl Takeover {
     /// Posts one look: the base, or the base with `item` in its slot. Never while another is unanswered. A change
     /// after the first dress is dressed piece by piece when it can be (`dress_mode`), else posted whole to the script.
     fn coll_post(&mut self, now: u64, item: Option<u32>, how: Post, s: &StandIn, dress: &mut dyn DressLink, log: &mut dyn FnMut(&str, &[(&str, String)])) {
-        self.parlor_shown = parlor_on();
-        self.addon_tab_shown = addon_tab_on();
-        self.mask_hide_tab_shown = mask_hide_tab_on();
-        self.capture_updo_shown = capture_updo_on();
-        let Composed { mut look, replaced, stripped } = self.compose(item, true, s.mtype, dress);
+        let modes = Modes::now();
+        self.shown = modes;
+        let Composed { mut look, replaced, stripped } = self.compose(item, modes, s.mtype, dress);
         if let (None, Some(off)) = (item, self.preview_off) {
             look.retain(|i| *i != off); // a hovered worn chip (PreviewOff)
-            if !addon_tab_on() {
-                let off_covered = self
-                    .known_cat(off)
-                    .as_deref()
-                    .is_some_and(|k| UPPER_COVER.contains(&k) || LOWER_COVER.contains(&k));
-                if off_covered {
-                    cover_bare_pieces(&mut look, edited_body(), &mut |i| self.known_cat(i));
-                }
+            if !modes.addon_tab && self.known_cat(off).as_deref().is_some_and(is_cover) {
+                cover_bare_pieces(&mut look, edited_body(), &mut |i| self.known_cat(i));
             }
         }
         self.strip_mask_hair(&mut look, s.mtype, dress);
@@ -5210,10 +5073,10 @@ impl Takeover {
             "takeover_coll_post",
             &[
                 ("seq", seq.to_string()),
-                ("item", item.map_or("-".into(), |i| format!("{i:08x}"))),
+                ("item", item_or_dash(item)),
                 ("pieces", look.len().to_string()),
-                ("replaced", if replaced.is_empty() { "-".into() } else { item_list(&replaced) }),
-                ("stripped", if stripped.is_empty() { "-".into() } else { item_list(&stripped) }),
+                ("replaced", item_list(&replaced)),
+                ("stripped", item_list(&stripped)),
             ],
         );
         let vars = self.post_vars_for(&look, item);
@@ -5229,18 +5092,18 @@ impl Takeover {
                     "takeover_dress_mode",
                     &[
                         ("seq", seq.to_string()),
-                        ("item", item.map_or("-".into(), |i| format!("{i:08x}"))),
+                        ("item", item_or_dash(item)),
                         ("dress_mode", "single".into()),
                         ("reason", if matches!(how, Post::Again) { "reequip".into() } else { "change".into() }),
                         ("add", if plan.add.is_empty() { "-".into() } else { plan.add.iter().map(|(i, v)| format!("{i:08x}:{v:08x}")).collect::<Vec<_>>().join(",") }),
-                        ("remove", if plan.remove.is_empty() { "-".into() } else { item_list(&plan.remove) }),
-                        ("swap", if plan.swap.is_empty() { "-".into() } else { item_list(&plan.swap) }),
+                        ("remove", item_list(&plan.remove)),
+                        ("swap", item_list(&plan.swap)),
                     ],
                 );
                 Some(SingleWork { plan, pairs, requested: false })
             }
             Err(why) => {
-                log("takeover_dress_mode", &[("seq", seq.to_string()), ("item", item.map_or("-".into(), |i| format!("{i:08x}"))), ("dress_mode", "collection".into()), ("reason", clean(&why)), ("pieces", look.len().to_string())]);
+                log("takeover_dress_mode", &[("seq", seq.to_string()), ("item", item_or_dash(item)), ("dress_mode", "collection".into()), ("reason", clean(&why)), ("pieces", look.len().to_string())]);
                 dress.post_vars(seq, s.ped, &look, &vars);
                 None
             }
@@ -5323,10 +5186,7 @@ impl Takeover {
         self.phase = TPhase::Idle;
         self.not_ready = 0;
         log("takeover_coll_fallback", &[("reason", clean(why))]);
-        self.dressing = if !self.coll_dressed && self.baseline != self.own_worn { DRESS_TICKS } else { 0 };
-        if self.dressing > 0 {
-            log("takeover_dressing", &[("base", self.baseline.len().to_string()), ("own", self.own_worn.len().to_string()), ("mode", "per_piece".into())]);
-        }
+        self.plan_dressing(self.coll_dressed, log);
     }
 
     /// One takeover tick in whole-outfit mode: never an equip or unequip; every change is one look posted to the copy's
@@ -5357,8 +5217,12 @@ impl Takeover {
                     ],
                 );
                 self.coll_check = None;
+                let addon = cac_core::addon::is_loaded();
+                let capture = crate::card_capture::is_on();
+                let foreign = crate::model_swap::foreign_catalog();
+                let learn = !addon && !capture && !foreign;
                 // a character's own outfit the title left pieces off: their underwear from now on, so never bare (owner 12-16)
-                if !missing.is_empty() && crate::model_swap::foreign_catalog() && !cac_core::addon::is_loaded() && !crate::card_capture::is_on() && crate::coll_dress::under_npc(true) {
+                if !missing.is_empty() && foreign && !addon && !capture && crate::coll_dress::under_npc(true) {
                     log("takeover_npc_underwear", &[("missing", item_list(&missing[..missing.len().min(6)]))]);
                     return self.coll_post(now, shown.map(|(i, _)| i), Post::Whole("npc_underwear"), s, dress, log);
                 }
@@ -5366,7 +5230,7 @@ impl Takeover {
                 // body: Random and the cards leave it out from now on (owner 12-17: "remove known bad items from random").
                 // Older base pieces never are (owner 12-17: banned shorts stayed off after the menu reopened); pieces that
                 // lost their slot to a newer one already left the look before the dress (`slot_losers`)
-                if !cac_core::addon::is_loaded() && !crate::card_capture::is_on() && !crate::model_swap::foreign_catalog() {
+                if learn {
                     let bad: Vec<u32> = missing.iter().copied().filter(|i| self.checked_new.contains(i) && self.known_cat(*i).is_some_and(|c| covers_body(&c))).collect();
                     if note_undrawn_cover(&bad) {
                         log("takeover_new_undrawn", &[("items", item_list(&bad))]);
@@ -5375,7 +5239,7 @@ impl Takeover {
                 // base clothes the title left off (slot unknown before the dress, or refused) leave the base and the look
                 // goes on again, so the underwear covers what they left bare. Never a session ban: the same piece is
                 // worn again whenever it is picked (owner 12-17: banned shorts stayed off after the menu reopened)
-                if !cac_core::addon::is_loaded() && !crate::card_capture::is_on() && !crate::model_swap::foreign_catalog() {
+                if learn {
                     let bare: Vec<u32> = missing.iter().copied().filter(|i| self.baseline.contains(i) && self.known_cat(*i).is_some_and(|c| covers_body(&c))).collect();
                     if !bare.is_empty() {
                         self.baseline.retain(|i| !bare.contains(i));
@@ -5386,7 +5250,7 @@ impl Takeover {
                 }
                 // a hairstyle the title left off left the lead bald: it stays out, and the lead's own hair goes back on
                 // (owner 12-16: Random character gave bald NPC looks)
-                if !crate::card_capture::is_on() && !crate::model_swap::foreign_catalog() {
+                if !capture && !foreign {
                     let hair: Vec<u32> = missing.iter().copied().filter(|i| self.known_cat(*i).as_deref() == Some("Hairstyles")).collect();
                     if let Some(own) = self.own_worn.iter().copied().find(|i| self.known_cat(*i).as_deref() == Some("Hairstyles") && !hair.contains(i)) {
                         LEAD_HAIR.store(own, std::sync::atomic::Ordering::Relaxed);
@@ -5429,13 +5293,11 @@ impl Takeover {
                         self.miss_pending = None;
                         self.preview_missed(item, no, body_byte(), log);
                         // owner 12-13: a try-on the title does not draw never leaves the copy bare; it goes back to
-                        // the base (what is worn plus the last kept choices), dressed whole. The same pick is never
-                        // adopted again (`pick_seq`), so this does not loop.
+                        // the base (what is worn plus the last kept choices), dressed whole.
                         // (only while that readback is still about the preview on the copy: a newer pick, or a look in
                         // flight for the same item in another style, is not undone by the older readback)
                         if not_drawn_revert(self.pinned, item, no, self.preview_no, self.coll_job.is_some()) {
-                            self.pinned = None;
-                            self.pending_keep = None;
+                            self.refuse_pick();
                             self.not_ready = 0;
                             self.idx = self.items.len();
                             self.phase = TPhase::Idle;
@@ -5472,7 +5334,7 @@ impl Takeover {
                         "takeover_coll_applied",
                         &[
                             ("seq", job.seq.to_string()),
-                            ("item", job.item.map_or("-".into(), |i| format!("{i:08x}"))),
+                            ("item", item_or_dash(job.item)),
                             ("pieces", asked.to_string()),
                             ("refused", refused.to_string()),
                             ("wait_ms", now.saturating_sub(job.since).to_string()),
@@ -5514,14 +5376,10 @@ impl Takeover {
                                 self.failed(item, "collection", GameError::Refused("preview_all_refused"), log);
                                 return self.coll_post(now, None, Post::Whole("preview_refused"), s, dress, log);
                             }
-                            self.worn_by_us = Some((item, who));
-                            if !self.ours.contains(&item) {
-                                self.ours.push(item);
-                            }
+                            self.put_on(item, who);
                             if let TPhase::Requesting { item: i, since } = self.phase {
                                 if i == item {
-                                    self.not_ready = 0;
-                                    self.phase = TPhase::Showing { item, since: now, equipped: now, reequips: 0 };
+                                    self.now_showing(item, now);
                                     log("takeover_shown", &[("item", format!("{item:08x}")), ("ped", format!("0x{:x}", s.ped)), ("wait_ms", now.saturating_sub(since).to_string()), ("mode", mode.into())]);
                                 }
                             }
@@ -5533,13 +5391,13 @@ impl Takeover {
                 DressAnswer::Failed(why) if job.single.is_some() => {
                     // the same look whole: nothing of a half-done change is left (the collection replaces the outfit)
                     self.coll_job = None;
-                    log("takeover_single_failed", &[("seq", job.seq.to_string()), ("item", job.item.map_or("-".into(), |i| format!("{i:08x}"))), ("why", clean(&why)), ("wait_ms", now.saturating_sub(job.since).to_string())]);
+                    log("takeover_single_failed", &[("seq", job.seq.to_string()), ("item", item_or_dash(job.item)), ("why", clean(&why)), ("wait_ms", now.saturating_sub(job.since).to_string())]);
                     self.coll_pairs = None;
                     return self.coll_post(now, job.item, Post::Whole("single_failed"), s, dress, log);
                 }
                 DressAnswer::Failed(why) => {
                     self.coll_job = None;
-                    log("takeover_coll_failed", &[("seq", job.seq.to_string()), ("item", job.item.map_or("-".into(), |i| format!("{i:08x}"))), ("why", clean(&why))]);
+                    log("takeover_coll_failed", &[("seq", job.seq.to_string()), ("item", item_or_dash(job.item)), ("why", clean(&why))]);
                     match job.item {
                         None => {
                             self.coll_base_fails += 1;
@@ -5548,8 +5406,7 @@ impl Takeover {
                             }
                         }
                         Some(item) => {
-                            let on_it = matches!(self.phase, TPhase::Requesting { item: i, .. } | TPhase::Showing { item: i, .. } if i == item);
-                            if on_it {
+                            if self.phase.item() == Some(item) {
                                 self.failed(item, "collection", GameError::Refused("collection_apply_failed"), log);
                             }
                         }
@@ -5573,15 +5430,14 @@ impl Takeover {
                 self.phase = TPhase::Idle;
             }
             TPhase::Showing { item, since, equipped, reequips } => {
-                if self.pinned.is_none() && now.saturating_sub(since) >= self.cycle_ms {
-                    self.idx += 1;
-                    self.phase = TPhase::Idle;
+                if self.cycle_done(since, now) {
                     return;
                 }
                 // parlor mode, add-on tab strip, or live per-part RGB material override changed: re-show current pick once
-                let mat_dirty = self.coll_job.is_none() && MAT_OVERRIDE_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel);
-                if (parlor_on() != self.parlor_shown || addon_tab_on() != self.addon_tab_shown || mask_hide_tab_on() != self.mask_hide_tab_shown || capture_updo_on() != self.capture_updo_shown || mat_dirty) && self.coll_job.is_none() {
-                    log("takeover_parlor", &[("on", parlor_on().to_string()), ("addon_tab", addon_tab_on().to_string()), ("updo", capture_updo_on().to_string()), ("mat_dirty", mat_dirty.to_string()), ("item", format!("{item:08x}"))]);
+                let mat_dirty = self.take_mat_dirty();
+                let modes = Modes::now();
+                if (modes != self.shown || mat_dirty) && self.coll_job.is_none() {
+                    log("takeover_parlor", &[("on", modes.parlor.to_string()), ("addon_tab", modes.addon_tab.to_string()), ("updo", modes.capture_updo.to_string()), ("mat_dirty", mat_dirty.to_string()), ("item", format!("{item:08x}"))]);
                     return self.coll_post(now, Some(item), if mat_dirty { Post::Whole("material") } else { Post::Change }, s, dress, log);
                 }
                 // a piece put on alone, settled: dressed whole once so its colour is applied too
@@ -5602,7 +5458,7 @@ impl Takeover {
                     && !cac_core::outfits::is_outfit(next)
                 {
                     self.prefetched = Some(next);
-                    let look = self.compose(Some(next), true, s.mtype, dress).look;
+                    let look = self.compose(Some(next), Modes::now(), s.mtype, dress).look;
                     let vars = self.post_vars_for(&look, Some(next));
                     log("takeover_prefetch", &[("item", format!("{next:08x}")), ("pieces", look.len().to_string())]);
                     dress.prefetch(s.ped, &look, &vars);
@@ -5611,17 +5467,9 @@ impl Takeover {
                     && s.worn
                         .as_ref()
                         .is_some_and(|w| !w.contains(&item) && !crate::add_items_logic::worn_has_skin_child(w, item));
-                let grillz_rev = crate::grillz_logic::tint_revision();
-                if self.coll_job.is_none()
-                    && !is_whole_look(item)
-                    && crate::grillz_logic::is_recolorable_grill(item)
-                    && grillz_rev != self.last_grillz_rev
-                    && now.saturating_sub(self.last_grillz_reapply_ms) >= 120
-                {
-                    self.last_grillz_rev = grillz_rev;
-                    self.last_grillz_reapply_ms = now;
-                    log("takeover_grillz_tint_reapply", &[("item", format!("{item:08x}")), ("rev", grillz_rev.to_string())]);
-                    self.whole_next = Some("grillz_tint");
+                if let Some(rev) = self.grillz_due(now).filter(|_| !is_whole_look(item) && crate::grillz_logic::is_recolorable_grill(item)) {
+                    self.last_grillz_rev = rev;
+                    self.grillz_redo(item, rev, now, log);
                     self.phase = TPhase::Showing { item, since, equipped: now, reequips };
                     return self.coll_post(now, Some(item), Post::Again, s, dress, log);
                 }
@@ -5644,98 +5492,36 @@ impl Takeover {
                 self.coll_post(now, Some(item), Post::Again, s, dress, log);
             }
             TPhase::Idle => {
-                let grillz_rev = crate::grillz_logic::tint_revision();
-                if grillz_rev != self.last_grillz_rev
-                    && self.coll_job.is_none()
-                    && now.saturating_sub(self.last_grillz_reapply_ms) >= 120
-                {
-                    self.last_grillz_rev = grillz_rev;
-                    if let Some(&g_item) = s
-                        .worn
-                        .as_ref()
-                        .and_then(|w| w.iter().find(|&&it| crate::grillz_logic::is_recolorable_grill(it)))
-                    {
-                        self.last_grillz_reapply_ms = now;
-                        log("takeover_grillz_tint_reapply", &[("item", format!("{g_item:08x}")), ("rev", grillz_rev.to_string())]);
-                        self.whole_next = Some("grillz_tint");
-                        return self.coll_post(now, Some(g_item), Post::Again, s, dress, log);
-                    }
-                }
-                if self.pinned.is_none() && capture_updo_on() != self.capture_updo_shown && self.coll_job.is_none() {
-                    log("takeover_updo", &[("on", capture_updo_on().to_string())]);
-                    return self.coll_post(now, None, Post::Change, s, dress, log);
+                if let Some(post) = self.idle_redress(now, s, log) {
+                    return self.coll_post(now, post.0, post.1, s, dress, log);
                 }
                 if let Some(item) = self.pinned {
                     // an outfit that is not in the table (the placeholder card, a table read again since): nothing shown
                     if cac_core::outfits::is_outfit(item) && crate::outfits_logic::outfit_pairs(item).is_none() {
                         log("outfit_skip", &[("outfit", format!("{item:08x}")), ("why", "not_in_table".into())]);
-                        self.pinned = None;
+                        self.refuse_pick();
                         return;
                     }
-                    // an add-on preset or an outfit is no item: nothing for the title's fit lookup; virtual add-on cards check their anchor
-                    let mut item = if is_whole_look(item) { item } else { hair_rig(fur_rig(item, log), log) };
-                    let fit_id = cac_core::addon::fit_anchor(item);
-                    let bypass_fit = is_whole_look(item)
-                        || self.known_cat(item).is_some_and(|c| {
-                            matches!(
-                                c.as_str(),
-                                "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes" | "Makeup" | "Fingernails" | "Toenails" | "Nails" | "Grills"
-                            )
-                        });
-                    match if bypass_fit { Ok(None) } else { fit(s.mtype, fit_id) } {
-                        Err(()) => return self.stop("fault", log),
-                        Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log) {
-                            Some(use_item) => item = use_item,
-                            None => {
-                                log("takeover_misfit", &[("item", format!("{item:08x}")), ("mtype", s.mtype.to_string())]);
-                                note_wear_refused(item);
-                                self.pinned = None;
-                                return;
-                            }
-                        },
-                        Ok(_) => {}
+                    if let Some(item) = self.fit_pick(item, s.mtype, fit, log) {
+                        self.preview(item, now, s, dress, log);
                     }
-                    self.not_ready = 0;
-                    self.phase = TPhase::Requesting { item, since: now };
-                    self.preview_no = self.preview_no.wrapping_add(1);
-                    return self.coll_post(now, Some(item), Post::Change, s, dress, log);
+                    return;
                 }
-                let n = self.items.len();
-                if self.pick_seq == 0 && self.idx < n {
-                    let first = self.idx;
-                    let mut chosen = None;
-                    while self.idx < n {
-                        let it = self.items[self.idx];
-                        match fit(s.mtype, it) {
-                            Err(()) => return self.stop("fault", log),
-                            Ok(Some(false)) => self.idx += 1,
-                            Ok(_) => {
-                                chosen = Some(it);
-                                break;
-                            }
-                        }
+                if !self.asked && self.idx < self.items.len() {
+                    if let Some(item) = self.cycle_pick(s.mtype, fit, log) {
+                        self.preview(item, now, s, dress, log);
                     }
-                    let Some(item) = chosen else {
-                        if first == 0 {
-                            return self.stop("no_item_fits", log);
-                        }
-                        return; // the rest of the round did not fit: the base look below on the next tick
-                    };
-                    self.not_ready = 0;
-                    self.phase = TPhase::Requesting { item, since: now };
-                    self.preview_no = self.preview_no.wrapping_add(1);
-                    return self.coll_post(now, Some(item), Post::Change, s, dress, log);
+                    return;
                 }
                 // nothing previewed: the copy wears its base (after a clear, an undo, a reset, a keep)
                 // (a style change of a base piece, an undo of one, changes the variants only: posted too)
-                let mut base = self.compose(None, true, s.mtype, dress).look;
+                let mut base = self.compose(None, Modes::now(), s.mtype, dress).look;
                 if let Some(off) = self.preview_off {
                     base.retain(|i| *i != off); // a hovered worn chip: shown without that piece
                 }
                 self.strip_mask_hair(&mut base, s.mtype, dress);
                 let vars = self.post_vars_for(&base, None);
-                let mat_dirty = self.coll_job.is_none() && MAT_OVERRIDE_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel);
-                if mat_dirty {
+                if self.take_mat_dirty() {
                     self.coll_post(now, None, Post::Whole("material"), s, dress, log);
                 } else if self.coll_applied.as_ref() != Some(&(base, vars)) {
                     self.coll_post(now, None, Post::Change, s, dress, log);
@@ -5765,14 +5551,8 @@ impl Takeover {
             self.stash();
             if let Some((ped, _)) = self.target.take() {
                 log("takeover_lost", &[("ped", format!("0x{ped:x}"))]);
-                self.phase = TPhase::Idle;
-                self.not_ready = 0;
                 // an unanswered look belongs to that copy; the next one starts from its base look again
-                self.coll_job = None;
-                self.coll_applied = None;
-                self.coll_check = None;
-                self.coll_pairs = None;
-                self.single_swap.clear();
+                self.leave_target();
             }
             return;
         };
@@ -5790,33 +5570,17 @@ impl Takeover {
                 return;
             }
             self.rebase_wait = None;
-            let k = self.look_key;
-            self.rebase_start = None;
-            self.book.clear();
-            self.target = None;
-            self.target_key = 0; // nothing of the old character's look is stashed
-            self.worn_by_us = None;
-            self.preview_off = None;
-            self.coll_applied = None;
-            self.coll_dressed = false;
-            self.coll_pairs = None;
-            log("takeover_rebase", &[("key", format!("0x{k:x}")), ("base", s.base.as_ref().or(s.worn.as_ref()).map_or(0, |b| b.len()).to_string())]);
+            log("takeover_rebase", &[("key", format!("0x{:x}", self.look_key)), ("base", s.base.as_ref().or(s.worn.as_ref()).map_or(0, |b| b.len()).to_string())]);
         }
-        if self.target != Some(who) {
+        if self.target != Some(who) || self.target_key != self.look_key {
             self.stash();
             log("takeover_target", &[("ped", format!("0x{:x}", s.ped)), ("ent", s.ent.to_string()), ("mtype", s.mtype.to_string()), ("worn", s.worn.as_ref().map_or("unreadable".into(), |w| w.len().to_string()))]);
             self.target = Some(who);
-            self.phase = TPhase::Idle;
-            self.not_ready = 0;
+            self.leave_target();
             if self.worn_by_us.is_some_and(|(_, on)| on != who) {
                 self.worn_by_us = None; // another copy: ours went with the old one
             }
-            self.coll_job = None;
-            self.coll_applied = None;
-            self.coll_check = None;
-            self.coll_pairs = None;
             self.single_off = None;
-            self.single_swap.clear();
             self.coll_dressed = false;
             self.prefetched = None;
             self.coll_base_fails = 0;
@@ -5834,43 +5598,29 @@ impl Takeover {
             let mut restored = false;
             // a copy that already wears ours (it came back) keeps the baseline it had
             if self.worn_by_us.is_none() {
-                self.baseline = s.base.clone().or_else(|| s.worn.clone()).unwrap_or_default();
                 self.own_worn = s.worn.clone().unwrap_or_default();
-                self.start = self.baseline.clone();
-                self.restore_failed.clear();
-                self.restore_tries.clear();
-                self.restore_refused.clear();
-                self.restore_loading.clear();
-                self.dressing = if !self.coll && self.baseline != self.own_worn { DRESS_TICKS } else { 0 };
+                self.forget_restores();
                 self.shed.clear();
-                if self.dressing > 0 {
-                    log("takeover_dressing", &[("base", self.baseline.len().to_string()), ("own", self.own_worn.len().to_string()), ("mode", "per_piece".into())]);
-                }
                 self.ours.clear();
-                self.undo.clear();
-                self.redo.clear();
-                self.base_vars.clear();
-                self.pending_keep = None;
+                self.drop_keep(Seen::Stale);
                 // this character's page from earlier in the session (Jason / Lucia edit swap): its look comes back
-                if let Some(pg) = (self.look_key != 0).then(|| self.look_page(self.look_key).cloned()).flatten() {
-                    restored = true;
-                    self.baseline = pg.baseline;
-                    self.start = pg.start;
-                    self.undo = pg.undo;
-                    self.redo = pg.redo;
-                    self.base_vars = pg.base_vars;
-                    self.displaced = pg.displaced;
-                    self.dressing = if !self.coll && self.baseline != self.own_worn { DRESS_TICKS } else { 0 };
+                let page = (self.look_key != 0).then(|| self.look_page(self.look_key).cloned()).flatten();
+                restored = page.is_some();
+                let pg = page.unwrap_or_else(|| {
+                    let base = s.base.clone().or_else(|| s.worn.clone()).unwrap_or_default();
+                    LookState { start: base.clone(), baseline: base, displaced: std::mem::take(&mut self.displaced), ..LookState::default() }
+                });
+                self.baseline = pg.baseline;
+                self.start = pg.start;
+                self.undo = pg.undo;
+                self.redo = pg.redo;
+                self.base_vars = pg.base_vars;
+                self.displaced = pg.displaced;
+                self.plan_dressing(self.coll, log);
+                if restored {
                     log("takeover_book_restored", &[("key", format!("0x{:x}", self.look_key)), ("base", self.baseline.len().to_string()), ("undo", self.undo.len().to_string())]);
                 }
-                // the same character taken again after a rebase: Reset keeps going back to the menu-open outfit
-                if let Some(st) = kept_start(self.rebase_start.as_ref(), self.look_key, restored) {
-                    log("takeover_start_kept", &[("key", format!("0x{:x}", self.look_key)), ("start", st.len().to_string()), ("base", self.baseline.len().to_string())]);
-                    self.start = st;
-                }
             }
-            // consumed by the first stand-in after the rebase, whichever character it is (never kept for a later one)
-            self.rebase_start = None;
             self.target_key = self.look_key;
             // the parlor copy (Mandy) stands in only with the lead's book page in hand and whole-outfit dressing on
             self.parlor_target = self.parlor.as_ref().is_some_and(|p| (p.ped, p.ent) == who);
@@ -5895,7 +5645,7 @@ impl Takeover {
             }
         }
         // a keep that was asked before its item was on the copy: kept the moment it is (any phase)
-        if let (Some((k, combine)), Some(w)) = (self.pending_keep, s.worn.as_ref()) {
+        if let (Some((k, combine, _)), Some(w)) = (self.pending_keep, s.worn.as_ref()) {
             if pick_on_copy(&self.phase, k, w) {
                 let w = w.clone();
                 return self.keep(k, combine, &w, log);
@@ -5911,11 +5661,7 @@ impl Takeover {
             self.coll_stalled = false;
             self.coll = true;
             self.coll_dressed = false;
-            self.coll_job = None;
-            self.coll_applied = None;
-            self.coll_check = None;
-            self.coll_pairs = None;
-            self.single_swap.clear();
+            self.drop_look();
             self.worn_by_us = None;
             self.restore_tries.clear();
             self.restore_failed.clear();
@@ -5928,9 +5674,8 @@ impl Takeover {
         // a whole outfit is one collection: piece by piece it is not shown (whole-outfit dressing is off for this copy)
         if let Some(o) = self.pinned.filter(|i| cac_core::outfits::is_outfit(*i)) {
             log("outfit_skip", &[("outfit", format!("{o:08x}")), ("why", "needs_collection_dressing".into())]);
-            self.pinned = None;
-            self.pending_keep = None;
-            if matches!(self.phase, TPhase::Requesting { item, .. } | TPhase::Showing { item, .. } if item == o) {
+            self.refuse_pick();
+            if self.phase.item() == Some(o) {
                 self.phase = TPhase::Idle;
             }
         }
@@ -5938,26 +5683,8 @@ impl Takeover {
         match self.phase.clone() {
             TPhase::Stopped(_) => {}
             TPhase::Idle => {
-                let grillz_rev = crate::grillz_logic::tint_revision();
-                if grillz_rev != self.last_grillz_rev
-                    && self.coll_job.is_none()
-                    && now.saturating_sub(self.last_grillz_reapply_ms) >= 120
-                {
-                    self.last_grillz_rev = grillz_rev;
-                    if let Some(&g_item) = s
-                        .worn
-                        .as_ref()
-                        .and_then(|w| w.iter().find(|&&it| crate::grillz_logic::is_recolorable_grill(it)))
-                    {
-                        self.last_grillz_reapply_ms = now;
-                        log("takeover_grillz_tint_reapply", &[("item", format!("{g_item:08x}")), ("rev", grillz_rev.to_string())]);
-                        self.whole_next = Some("grillz_tint");
-                        return self.coll_post(now, Some(g_item), Post::Again, s, dress, log);
-                    }
-                }
-                if self.pinned.is_none() && capture_updo_on() != self.capture_updo_shown && self.coll_job.is_none() {
-                    log("takeover_updo", &[("on", capture_updo_on().to_string())]);
-                    return self.coll_post(now, None, Post::Change, s, dress, log);
+                if let Some(post) = self.idle_redress(now, s, log) {
+                    return self.coll_post(now, post.0, post.1, s, dress, log);
                 }
                 // our previous item comes off first (also before any stop below)
                 let mut just_off = None;
@@ -6030,14 +5757,7 @@ impl Takeover {
                                             Err(GameError::Fault(_)) => return self.stop("fault", log),
                                             _ => {}
                                         }
-                                        let n = self.restore_loading.iter_mut().find(|(i, _)| *i == m).map(|(_, n)| {
-                                            *n += 1;
-                                            *n
-                                        });
-                                        let n = n.unwrap_or_else(|| {
-                                            self.restore_loading.push((m, 1));
-                                            1
-                                        });
+                                        let n = bump(&mut self.restore_loading, m);
                                         if n >= RESTORE_LOAD_TICKS {
                                             log("takeover_restore_failed", &[("item", format!("{m:08x}")), ("why", "not_resident".into()), ("asks", n.to_string())]);
                                             self.restore_failed.push(m);
@@ -6051,24 +5771,12 @@ impl Takeover {
                                     Ok(()) => {
                                         equipped_any = true; // only a piece that went on holds up the previews a tick
                                         log("takeover_restore", &[("item", format!("{m:08x}"))]);
-                                        match self.restore_tries.iter_mut().find(|(i, _)| *i == m) {
-                                            Some((_, n)) => *n += 1,
-                                            None => self.restore_tries.push((m, 1)),
-                                        }
+                                        bump(&mut self.restore_tries, m);
                                         self.restore_refused.retain(|(i, _)| *i != m);
                                     }
                                     Err(GameError::Fault(_)) => return self.stop("fault", log),
                                     Err(e) => {
-                                        let n = match self.restore_refused.iter_mut().find(|(i, _)| *i == m) {
-                                            Some((_, n)) => {
-                                                *n += 1;
-                                                *n
-                                            }
-                                            None => {
-                                                self.restore_refused.push((m, 1));
-                                                1
-                                            }
-                                        };
+                                        let n = bump(&mut self.restore_refused, m);
                                         if n >= RESTORE_REFUSALS {
                                             log("takeover_restore_failed", &[("item", format!("{m:08x}")), ("why", format!("{e:?}")), ("asks", n.to_string())]);
                                             self.restore_failed.push(m);
@@ -6082,10 +5790,7 @@ impl Takeover {
                                 log("takeover_base_own", &[("refused", self.restore_failed.len().to_string()), ("own", self.own_worn.len().to_string())]);
                                 self.baseline = self.own_worn.clone();
                                 self.start = self.baseline.clone();
-                                self.restore_failed.clear();
-                                self.restore_tries.clear();
-                self.restore_refused.clear();
-                self.restore_loading.clear();
+                                self.forget_restores();
                             }
                             if equipped_any {
                                 if self.dressing > 0 {
@@ -6118,79 +5823,20 @@ impl Takeover {
                         }
                     }
                 }
-                if let Some(item) = self.pinned {
-                    let mut item = hair_rig(fur_rig(item, log), log);
-                    let fit_id = cac_core::addon::fit_anchor(item);
-                    let bypass_fit = self.known_cat(item).is_some_and(|c| {
-                        matches!(
-                            c.as_str(),
-                            "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes" | "Makeup" | "Fingernails" | "Toenails" | "Nails" | "Grills"
-                        )
-                    });
-                    match if bypass_fit { Ok(None) } else { fit(s.mtype, fit_id) } {
-                        Err(()) => return self.stop("fault", log),
-                        Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log) {
-                            Some(use_item) => item = use_item,
-                            None => {
-                                // a pick that does not fit this body: said once, then nothing until the next pick
-                                log("takeover_misfit", &[("item", format!("{item:08x}")), ("mtype", s.mtype.to_string())]);
-                                note_wear_refused(item);
-                                self.pinned = None;
-                                return;
-                            }
-                        },
-                        Ok(_) => {}
-                    }
-                    match game.request(piece(item)) {
-                        Ok(()) => {
-                            self.not_ready = 0;
-                            self.phase = TPhase::Requesting { item, since: now };
-                            self.restore_tries.clear(); // a new preview: the base's put-back counts start again
-                        }
-                        Err(e) => self.failed(item, "request", e, log),
-                    }
-                    return;
-                }
-                if self.pick_seq != 0 {
-                    return; // the menu is in charge: no list cycling once it has picked
-                }
-                if self.idx >= n {
-                    return; // one round of the list, then the copy is left as it is
-                }
-                let mut chosen = None;
-                for _ in 0..n {
-                    if self.idx >= n {
-                        return;
-                    }
-                    let it = self.items[self.idx % n];
-                    match fit(s.mtype, it) {
-                        Err(()) => return self.stop("fault", log),
-                        Ok(Some(false)) => self.idx += 1,
-                        Ok(_) => {
-                            chosen = Some(it);
-                            break;
-                        }
-                    }
-                }
-                let Some(item) = chosen else { return self.stop("no_item_fits", log) };
-                match game.request(piece(item)) {
-                    Ok(()) => {
-                        self.not_ready = 0;
-                        self.phase = TPhase::Requesting { item, since: now };
-                        self.restore_tries.clear(); // a new preview: the base's put-back counts start again
-                    }
-                    Err(e) => self.failed(item, "request", e, log),
+                let pick = match self.pinned {
+                    Some(item) => self.fit_pick(item, s.mtype, fit, log),
+                    None if self.asked || self.idx >= n => None,
+                    None => self.cycle_pick(s.mtype, fit, log),
+                };
+                if let Some(item) = pick {
+                    self.request_preview(item, now, game, log);
                 }
             }
             TPhase::Requesting { item, since } => match game.resident(piece(item)) {
                 Ok(true) => match game.equip(piece(item)) {
                     Ok(()) => {
-                        self.worn_by_us = Some((item, who));
-                        if !self.ours.contains(&item) {
-                            self.ours.push(item);
-                        }
-                        self.not_ready = 0;
-                        self.phase = TPhase::Showing { item, since: now, equipped: now, reequips: 0 };
+                        self.put_on(item, who);
+                        self.now_showing(item, now);
                         log("takeover_shown", &[("item", format!("{item:08x}")), ("ped", format!("0x{:x}", s.ped)), ("wait_ms", now.saturating_sub(since).to_string())]);
                     }
                     Err(e) => self.failed(item, "equip", e, log),
@@ -6200,16 +5846,8 @@ impl Takeover {
                 Err(e) => self.failed(item, "resident", e, log),
             },
             TPhase::Showing { item, since, equipped, reequips } => {
-                if self.pinned.is_none() && now.saturating_sub(since) >= self.cycle_ms {
-                    self.idx += 1;
-                    self.phase = TPhase::Idle;
+                if self.cycle_done(since, now) {
                     return;
-                }
-                if let (Some((k, combine)), Some(w)) = (self.pending_keep, s.worn.as_ref()) {
-                    if k == item && w.contains(&item) {
-                        let w = w.clone();
-                        return self.keep(item, combine, &w, log);
-                    }
                 }
                 let gone = s.worn.as_ref().is_some_and(|w| !w.contains(&item));
                 if self.colour_due(item, gone, now.saturating_sub(equipped)) {
@@ -6346,12 +5984,6 @@ mod parlor_diag_tests {
     }
 
     #[test]
-    fn only_headwear_shares_the_hair_slot() {
-        assert!(super::is_headwear_cat("Hats & Caps") && super::is_headwear_cat("Masks") && super::is_headwear_cat("Helmets"));
-        assert!(!super::is_headwear_cat("Hairstyles") && !super::is_headwear_cat("Shirts"));
-    }
-
-    #[test]
     fn a_kit_just_taken_off_stays_out_of_the_worn_base_for_five_seconds() {
         let mut l = Vec::new();
         super::taken_off_update(&mut l, &[1, 2], &[3], 1_000);
@@ -6480,19 +6112,26 @@ mod revert_rebase_tests {
         assert!(!not_drawn_revert(Some(7), 7, 3, 4, false));
         assert!(!not_drawn_revert(Some(7), 7, 3, 3, true));
     }
-
-    #[test]
-    fn a_rebase_start_is_kept_for_the_same_character_only() {
-        let kept = (0xAB_u64, vec![1u32, 2, 3]);
-        assert_eq!(kept_start(Some(&kept), 0xAB, false), Some(vec![1, 2, 3]));
-        assert_eq!(kept_start(Some(&kept), 0xCD, false), None, "another character");
-        assert_eq!(kept_start(Some(&kept), 0xAB, true), None, "its look page has its own start");
-        assert_eq!(kept_start(None, 0xAB, false), None);
-    }
 }
 
 #[cfg(test)]
 mod edited_body_code_tests {
+    struct NoGame;
+    impl Game for NoGame {
+        fn request(&mut self, _: Piece) -> Result<(), GameError> {
+            Ok(())
+        }
+        fn resident(&mut self, _: Piece) -> Result<bool, GameError> {
+            Ok(true)
+        }
+        fn equip(&mut self, _: Piece) -> Result<(), GameError> {
+            Ok(())
+        }
+        fn unequip(&mut self, _: u32) -> Result<(), GameError> {
+            Ok(())
+        }
+    }
+
     use super::*;
     use cac_core::Gender::{Female, Male};
 
@@ -6528,27 +6167,6 @@ mod edited_body_code_tests {
                 None
             }
         }
-        struct NoGame;
-        impl Game for NoGame {
-            fn body(&mut self) -> Result<cac_core::Gender, GameError> {
-                Err(GameError::Fault("unused"))
-            }
-            fn worn(&mut self) -> Result<Vec<Piece>, GameError> {
-                Ok(Vec::new())
-            }
-            fn request(&mut self, _: Piece) -> Result<(), GameError> {
-                Ok(())
-            }
-            fn resident(&mut self, _: Piece) -> Result<bool, GameError> {
-                Ok(true)
-            }
-            fn equip(&mut self, _: Piece) -> Result<(), GameError> {
-                Ok(())
-            }
-            fn unequip(&mut self, _: u32) -> Result<(), GameError> {
-                Ok(())
-            }
-        }
         let _g = TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_copy_slots(Vec::new());
         // a combine test (same lock) leaves the material re-dress flag set; it would add a fourth dress here
@@ -6573,15 +6191,6 @@ mod edited_body_code_tests {
     }
 
     #[test]
-    fn a_cleared_pick_is_a_newer_pick_of_nothing() {
-        let cur = (7u64 << 32) | 0x1234;
-        let c = cleared_pick(cur);
-        assert_eq!(unpack_pick(c), Some((8, 0)), "newer sequence, item 0: the takeover ignores it");
-        assert_eq!(unpack_pick(cleared_pick(u64::from(u32::MAX) << 32)), Some((1, 0)), "sequence 0 means no pick, never produced");
-        assert_eq!(unpack_pick(cleared_pick(0)), Some((1, 0)));
-    }
-
-    #[test]
     fn takeover_apply_look_replaces_base_sets_whole_next_and_is_undoable() {
         let _g = TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_copy_slots(Vec::new());
@@ -6596,18 +6205,8 @@ mod edited_body_code_tests {
             _ => None, // 0xA001 = uncatalogued head/anatomy
         }));
         let mut noop = |_: &str, _: &[(&str, String)]| {};
-        // Clear any stray entries before pushing.
-        if let Ok(mut q) = APPLIED_LOOKS.lock() {
-            q.clear();
-        }
-        push_apply_look(
-            vec![0xB0D1_0001, 0xB0D1_0002, 0x2001, 0x2002],
-            vec![(0xB0D1_0001, 0x9999), (0x2001, 0x5555_0001)],
-        );
-        // Drain the queued TakeoverCmd::ApplyLook from TAKEOVER_CMDS so other tests stay clean.
-        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
-
-        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        let look = fitting::Op::ApplyLook(vec![0xB0D1_0001, 0xB0D1_0002, 0x2001, 0x2002], vec![(0xB0D1_0001, 0x9999), (0x2001, 0x5555_0001)]);
+        t.apply(Ask { id: 1, epoch: t.epoch, op: look }, None, &mut noop);
         // Mock BASE_PIECES stripped, new clothing applied, essential head 0xA001 preserved.
         assert!(!t.baseline().contains(&0xB0D1_0001));
         assert!(!t.baseline().contains(&0xB0D1_0002));
@@ -6620,13 +6219,13 @@ mod edited_body_code_tests {
         assert!(t.displaced.is_empty());
 
         // Undo restores previous baseline, base_vars, and displaced snapshot in one step.
-        t.command(TakeoverCmd::Undo, None, &mut noop);
+        t.apply(Ask { id: 2, epoch: t.epoch, op: fitting::Op::Undo }, None, &mut noop);
         assert_eq!(t.baseline(), &[0xA001, 0x1001]);
         assert!(t.base_vars().is_empty());
         assert_eq!(t.displaced, vec![(0x1001, vec![0x0999], Vec::new())]);
 
         // Redo re-applies the saved look and clears displaced again.
-        t.command(TakeoverCmd::Redo, None, &mut noop);
+        t.apply(Ask { id: 3, epoch: t.epoch, op: fitting::Op::Redo }, None, &mut noop);
         assert!(t.baseline().contains(&0x2001));
         assert!(t.baseline().contains(&0x2002));
         assert!(t.baseline().contains(&0xA001));
@@ -6662,7 +6261,6 @@ mod edited_body_code_tests {
     fn swapped_character_outfit_look_renders_whole_without_look0_bleed_or_hair_strip() {
         use std::sync::atomic::Ordering::Relaxed;
         let prev_over = OVER_APPEARANCE.swap(true, Relaxed);
-        let prev_own = OWN_MODEL_LOOKS.swap(false, Relaxed);
         let prev_swap = crate::outfits_logic::swap();
         crate::outfits_logic::set_swap(Some(crate::outfits_logic::SwapOf {
             lead: 0,
@@ -6686,7 +6284,6 @@ mod edited_body_code_tests {
 
         crate::outfits_logic::set_swap(prev_swap);
         OVER_APPEARANCE.store(prev_over, Relaxed);
-        OWN_MODEL_LOOKS.store(prev_own, Relaxed);
 
         assert_eq!(c.look, vec![0x1099, 0x2002, 0x3002], "Look N renders whole with its hair and zero Look 0 bleed-through");
         assert_eq!(c.replaced, vec![0x1001, 0x1002, 0x2001, 0x3001]);
@@ -6694,28 +6291,11 @@ mod edited_body_code_tests {
 
     #[test]
     fn rebase_clears_stale_book_even_when_target_is_none() {
+        const KEY: u64 = 0x6b13_b6b4_3f95_9856;
         let mut t = Takeover::new(vec![], 0, 0);
-        t.book.push((
-            0x6b13_b6b4_3f95_9856,
-            LookState {
-                baseline: vec![0x1111, 0x2222],
-                start: vec![0x1111, 0x2222],
-                undo: vec![],
-                redo: vec![],
-                base_vars: vec![],
-                displaced: vec![],
-            },
-        ));
-        assert!(t.target.is_none());
-        let mut logged = false;
-        t.command(TakeoverCmd::Rebase, None, &mut |ev, _| {
-            if ev == "takeover_rebase_asked" {
-                logged = true;
-            }
-        });
-        assert!(logged);
-        assert!(t.book.is_empty(), "stale book page dropped so incoming copy never restores previous character");
-        assert!(t.rebase_wait.is_some());
+        t.book.push((KEY, LookState { baseline: vec![0x1111, 0x2222], start: vec![0x1111, 0x2222], ..LookState::default() }));
+        t.rebase(&mut |_, _| {});
+        assert!(t.look_page(KEY).is_none(), "stale book page dropped so incoming copy never restores previous character");
     }
 
     fn rebase_rig() -> (Takeover, StandIn) {
@@ -6727,25 +6307,17 @@ mod edited_body_code_tests {
     }
 
     fn rebase_step(t: &mut Takeover, s: &StandIn, now: u64) -> Vec<String> {
-        struct NoGame;
-        impl Game for NoGame {
-            fn body(&mut self) -> Result<cac_core::Gender, GameError> {
-                Err(GameError::Fault("unused"))
+        struct NoDress;
+        impl DressLink for NoDress {
+            fn ready(&mut self, _: usize) -> Result<(), String> {
+                Err("off".into())
             }
-            fn worn(&mut self) -> Result<Vec<Piece>, GameError> {
-                Ok(Vec::new())
+            fn post(&mut self, _: u32, _: usize, _: &[u32]) {}
+            fn poll(&mut self, _: u32) -> DressAnswer {
+                DressAnswer::Unavailable("off".into())
             }
-            fn request(&mut self, _: Piece) -> Result<(), GameError> {
-                Ok(())
-            }
-            fn resident(&mut self, _: Piece) -> Result<bool, GameError> {
-                Ok(true)
-            }
-            fn equip(&mut self, _: Piece) -> Result<(), GameError> {
-                Ok(())
-            }
-            fn unequip(&mut self, _: u32) -> Result<(), GameError> {
-                Ok(())
+            fn category(&mut self, _: u8, _: u32) -> Option<u32> {
+                None
             }
         }
         let mut lines = Vec::new();
@@ -6758,7 +6330,7 @@ mod edited_body_code_tests {
     #[test]
     fn rebase_waits_for_pswap_then_completes_once_dressed() {
         let (mut t, s) = rebase_rig();
-        t.command(TakeoverCmd::Rebase, None, &mut |_, _| {});
+        t.rebase(&mut |_, _| {});
         for ms in [0, 500, 1000] {
             let l = rebase_step(&mut t, &s, ms);
             assert!(l.is_empty(), "no rebase, no repair while pending: {l:?}");
@@ -6773,7 +6345,7 @@ mod edited_body_code_tests {
     #[test]
     fn rebase_completes_after_timeout_while_still_pending() {
         let (mut t, s) = rebase_rig();
-        t.command(TakeoverCmd::Rebase, None, &mut |_, _| {});
+        t.rebase(&mut |_, _| {});
         assert!(rebase_step(&mut t, &s, 10_000).is_empty());
         assert!(rebase_step(&mut t, &s, 10_000 + REBASE_TIMEOUT_MS - 1).is_empty());
         let l = rebase_step(&mut t, &s, 10_000 + REBASE_TIMEOUT_MS);
@@ -6781,21 +6353,17 @@ mod edited_body_code_tests {
     }
 
     #[test]
-    fn rebase_is_immediate_with_nothing_to_dress() {
-        let (mut t, s) = rebase_rig();
-        t.pending_fn = || false;
-        t.command(TakeoverCmd::Rebase, None, &mut |_, _| {});
-        let l = rebase_step(&mut t, &s, 0);
-        assert!(l.contains(&"takeover_rebase".to_string()), "{l:?}");
-    }
-
-    #[test]
-    fn rebase_is_immediate_without_pswap() {
-        let (mut t, s) = rebase_rig();
-        t.installed_fn = || false;
-        t.command(TakeoverCmd::Rebase, None, &mut |_, _| {});
-        let l = rebase_step(&mut t, &s, 0);
-        assert!(l.contains(&"takeover_rebase".to_string()), "{l:?}");
+    fn rebase_is_immediate_with_nothing_to_dress_or_without_pswap() {
+        let yes: fn() -> bool = || true;
+        let no: fn() -> bool = || false;
+        for (case, (pending, installed)) in [(no, yes), (yes, no)].into_iter().enumerate() {
+            let (mut t, s) = rebase_rig();
+            t.pending_fn = pending;
+            t.installed_fn = installed;
+            t.rebase(&mut |_, _| {});
+            let l = rebase_step(&mut t, &s, 0);
+            assert!(l.contains(&"takeover_rebase".to_string()), "case {case}: {l:?}");
+        }
     }
 
     #[test]
@@ -6886,15 +6454,8 @@ mod edited_body_code_tests {
         }));
         let mut noop = |_: &str, _: &[(&str, String)]| {};
 
-        if let Ok(mut q) = APPLIED_LOOKS.lock() {
-            q.clear();
-        }
-        push_apply_look(
-            vec![OTHER_HEAD, OTHER_BODY, OTHER_UNCAT_ANAT, LOOK_SHIRT, LOOK_TATTOO, LOOK_HAIR, LOOK_EYES],
-            vec![(OTHER_HEAD, 0x1111), (LOOK_SHIRT, 0x2222)],
-        );
-        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
-        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        let look = fitting::Op::ApplyLook(vec![OTHER_HEAD, OTHER_BODY, OTHER_UNCAT_ANAT, LOOK_SHIRT, LOOK_TATTOO, LOOK_HAIR, LOOK_EYES], vec![(OTHER_HEAD, 0x1111), (LOOK_SHIRT, 0x2222)]);
+        t.apply(Ask { id: 1, epoch: t.epoch, op: look }, None, &mut noop);
 
         // Current model anatomy preserved; other character's head/body/uncatalogued anatomy stripped.
         assert!(t.baseline().contains(&CUR_HEAD));
@@ -6913,9 +6474,7 @@ mod edited_body_code_tests {
 
         // Applying a look with NO eye piece preserves the current character's eyes.
         t.baseline = vec![CUR_HEAD, CUR_BODY, CUR_EYES, CUR_SHIRT];
-        push_apply_look(vec![OTHER_HEAD, LOOK_SHIRT], Vec::new());
-        let _ = TAKEOVER_CMDS.try_lock().map(|mut q| q.clear());
-        t.command(TakeoverCmd::ApplyLook, None, &mut noop);
+        t.apply(Ask { id: 2, epoch: t.epoch, op: fitting::Op::ApplyLook(vec![OTHER_HEAD, LOOK_SHIRT], Vec::new()) }, None, &mut noop);
         assert!(t.baseline().contains(&CUR_HEAD));
         assert!(t.baseline().contains(&CUR_BODY));
         assert!(t.baseline().contains(&CUR_EYES));

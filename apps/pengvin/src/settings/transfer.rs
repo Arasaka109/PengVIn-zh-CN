@@ -4,11 +4,11 @@
 use std::path::Path;
 
 use pengvin_core::config::{Entry, Origins, Section, Shape, Source};
-use pengvin_loader::graphics_settings::{Graphics, Preset};
+use pengvin_game::graphics_settings::{Graphics, Preset};
 use toml::Value;
 
 use super::retired::{self, Part};
-use super::{Resolved, Settings, console_preset, layer_of, layout, parsed};
+use super::{Resolved, Settings, console_preset, layout, parsed};
 
 /// The key that marks a file as an export: every other key it holds is a setting.
 const MARK: &str = "settings";
@@ -99,10 +99,7 @@ pub fn import(text: &str, resolved: &Resolved) -> Result<Import, String> {
     let mut entries = Vec::new();
     defaults.entries("", &Origins::default(), &mut entries);
 
-    let inherited = match &resolved.profile {
-        Some(_) => inherited(&resolved.file)?,
-        None => Origins::default(),
-    };
+    let (_, inherited) = resolved.inherited();
     let (mut changes, mut refused, mut found) = (Vec::new(), Vec::new(), false);
     for entry in &entries {
         let given = Part::get(&table, &entry.key);
@@ -133,14 +130,6 @@ pub fn import(text: &str, resolved: &Resolved) -> Result<Import, String> {
         return Err("This file has no settings to import.".to_owned());
     }
     Ok(Import { changes, unknown: if mark.is_some() { leaves(&table) } else { 0 }, refused })
-}
-
-/// Which settings the top of the config file sets, for every profile to inherit.
-fn inherited(file: &Path) -> Result<Origins, String> {
-    let text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
-    let (mut settings, mut origins) = (Settings::default(), Origins::default());
-    settings.apply(&layer_of(&text)?, "", &Source::File, &mut origins);
-    Ok(origins)
 }
 
 #[cfg(test)]

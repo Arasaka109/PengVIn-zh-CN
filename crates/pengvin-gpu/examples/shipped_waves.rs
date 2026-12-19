@@ -7,6 +7,9 @@ use pengvin_shader::{
     native::{HwStage, lane_mask_width, native_programs},
 };
 
+#[path = "support/cli.rs"]
+mod cli;
+
 #[derive(Default)]
 struct Census {
     containers: usize,
@@ -102,11 +105,5 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(why) => {
-            eprintln!("{why}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    cli::exit_code(run())
 }

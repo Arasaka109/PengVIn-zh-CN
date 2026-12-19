@@ -1,6 +1,5 @@
 use pengvin_formats::texture::{Desc, Dimension, Layout, Pipes, Swizzle};
 
-use super::compose::{Composer, Output, Plane, Space};
 use super::context::VkContext;
 use super::ffi::*;
 use super::image::{NativeImage, NativeImageDesc, dxgi_format_info};
@@ -42,7 +41,7 @@ fn pager_upload_changes_only_the_gpu_copy_across_queues_until_the_redirect_is_re
     let original = fill_pattern(BLOCK, 1);
     // SAFETY: this test owns both mappings for the complete block.
     unsafe { std::ptr::copy_nonoverlapping(original.as_ptr(), at as *mut u8, BLOCK) };
-    let (memory, _) = um::pager_memory(BLOCK, false).expect("a pager block");
+    let (memory, _) = um::pager_memory(BLOCK, um::PagerRequest::Prefetch).expect("a pager block");
     let buffer = um::keep_cpu_buffer(memory, len, VK_BUFFER_USAGE_TRANSFER_DST_BIT).unwrap();
     assert!(um::map_gpu_only_keep_cpu(memory, 0, BLOCK, at));
     for (queue, seed) in [(compute, 2), (graphics, 3), (compute, 4)] {
@@ -72,8 +71,6 @@ fn pager_upload_changes_only_the_gpu_copy_across_queues_until_the_redirect_is_re
     })
     .unwrap();
     assert!(read(&readback, len) == original, "GPU sees the CPU's bytes again");
-    ctx.destroy_buffer_alloc(upload);
-    ctx.destroy_buffer_alloc(readback);
     um::disown(at);
 }
 
@@ -187,7 +184,7 @@ fn verify_gpu_retile_bit_exact(
                 mip,
                 0,
                 layers,
-                RetileParams::swizzled_with_xor(swizzle, pipes, pipe_bank_xor),
+                RetileParams::Swizzled { swizzle, pipes, pipe_bank_xor },
             )?;
         }
 
@@ -210,35 +207,16 @@ fn verify_gpu_retile_bit_exact(
     for (mip, layer, exp) in &expected {
         let (tw, th, td) = dst_img.mip_extent(*mip);
         ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-            let region = VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                bufferOffset: 0,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers {
-                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mipLevel: *mip,
-                    baseArrayLayer: if is_3d { 0 } else { *layer },
-                    layerCount: 1,
-                },
-                imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                imageExtent: VkExtent3D {
-                    width: tw,
-                    height: th,
-                    depth: td,
-                },
-            };
-            let copy = VkCopyImageToBufferInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                pNext: std::ptr::null(),
-                srcImage: dst_img.image,
-                srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dstBuffer: readback_buf.buffer,
-                regionCount: 1,
-                pRegions: &region,
-            };
-            unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
+            let region = VkBufferImageCopy2::packed(
+                0,
+                VkImageSubresourceLayers::single(
+                    VK_IMAGE_ASPECT_COLOR_BIT,
+                    *mip,
+                    if is_3d { 0 } else { *layer },
+                ),
+                [tw, th, td],
+            );
+            unsafe { ctx.image_to_buffer(cmd, (dst_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), readback_buf.buffer, &[region]) };
             Ok(())
         })
         .expect("copy image to readback buffer");
@@ -264,8 +242,6 @@ fn verify_gpu_retile_bit_exact(
         }
     }
 
-    ctx.destroy_buffer_alloc(readback_buf);
-    ctx.destroy_buffer_alloc(src_buf);
 }
 
 /// Runs one `spirv-val` per module, all at once.
@@ -406,18 +382,10 @@ fn gpu_retile_multi_mip_2d_bit_exact() {
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             );
-            let mut flips_va = None;
             let mut last_pipe = VK_NULL_HANDLE;
+            let mut upload = retiler.upload(cmd, src_buf.device_address, &dst_img, &layout, &mut last_pipe);
             for chunk in all_mips.chunks(MULTI_MAX_MIPS) {
-                retiler.record_retile_multi_2d(
-                    cmd,
-                    src_buf.device_address,
-                    &dst_img,
-                    chunk,
-                    &layout,
-                    &mut flips_va,
-                    &mut last_pipe,
-                )?;
+                upload.batch(chunk.iter().copied().map(Some)).record()?;
             }
             cmd_transition_image(
                 ctx,
@@ -439,31 +407,12 @@ fn gpu_retile_multi_mip_2d_bit_exact() {
             let tw = (w >> mip).max(1);
             let th = (h >> mip).max(1);
             ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-                let region = VkBufferImageCopy2 {
-                    sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                    pNext: std::ptr::null(),
-                    bufferOffset: 0,
-                    bufferRowLength: 0,
-                    bufferImageHeight: 0,
-                    imageSubresource: VkImageSubresourceLayers {
-                        aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        mipLevel: *mip,
-                        baseArrayLayer: 0,
-                        layerCount: 1,
-                    },
-                    imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                    imageExtent: VkExtent3D { width: tw, height: th, depth: 1 },
-                };
-                let copy = VkCopyImageToBufferInfo2 {
-                    sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                    pNext: std::ptr::null(),
-                    srcImage: dst_img.image,
-                    srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    dstBuffer: readback_buf.buffer,
-                    regionCount: 1,
-                    pRegions: &region,
-                };
-                unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
+                let region = VkBufferImageCopy2::packed(
+                    0,
+                    VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, *mip, 0),
+                    [tw, th, 1],
+                );
+                unsafe { ctx.image_to_buffer(cmd, (dst_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), readback_buf.buffer, &[region]) };
                 Ok(())
             })
             .expect("readback");
@@ -475,8 +424,6 @@ fn gpu_retile_multi_mip_2d_bit_exact() {
             );
         }
 
-        ctx.destroy_buffer_alloc(readback_buf);
-        ctx.destroy_buffer_alloc(src_buf);
     }
 }
 
@@ -532,457 +479,23 @@ fn gpu_retiler_is_bit_exact_across_formats_swizzles_and_dimensions() {
     }
 }
 
-fn compose_attachment_view(ctx: &VkContext, image: &NativeImage) -> VkImageView {
-    let view_info = VkImageViewCreateInfo {
-        sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        image: image.image,
-        viewType: VK_IMAGE_VIEW_TYPE_2D,
-        format: image.format_info.vk_format,
-        components: VkComponentMapping::default(),
-        subresourceRange: VkImageSubresourceRange {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel: 0,
-            levelCount: 1,
-            baseArrayLayer: 0,
-            layerCount: 1,
-        },
-    };
-    let mut dst_view = VK_NULL_HANDLE;
-    assert_eq!(
-        unsafe {
-            (ctx.dev.create_image_view)(ctx.device, &view_info, std::ptr::null(), &mut dst_view)
-        },
-        VK_SUCCESS
-    );
-    dst_view
-}
-
-#[test]
-fn present_compose_rgba_to_bgra() {
-    let ctx = VkContext::global().expect("VkContext::global");
-    let retiler = GpuRetiler::new(ctx).expect("GpuRetiler::new");
-    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).expect("Composer::new");
-
-    let w = 16u32;
-    let h = 16u32;
-    let src_img =
-        NativeImage::create(ctx, NativeImageDesc::tex2d(28, w, h, 1)).unwrap();
-    let mut dst_desc = NativeImageDesc::tex2d(87, w, h, 1);
-    dst_desc.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    let dst_img = NativeImage::create(ctx, dst_desc).unwrap();
-    let dst_view = compose_attachment_view(ctx, &dst_img);
-
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for _ in 0..(w * h) {
-        pixels.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-    }
-    let src_buf = ctx
-        .create_buffer(
-            pixels.len() as u64,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            true,
-        )
-        .unwrap();
-    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), src_buf.mapped, pixels.len()) };
-
-    let rb = ctx
-        .create_buffer(
-            pixels.len() as u64,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
-        )
-        .unwrap();
-
-    ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-        cmd_transition_image(
-            ctx,
-            cmd,
-            src_img.image,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_2_NONE,
-            VK_ACCESS_2_NONE,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        );
-        retiler.record_retile(
-            cmd,
-            src_buf.device_address,
-            &src_img,
-            0,
-            0,
-            1,
-            RetileParams::linear(w * 4, u64::from(w * h * 4)),
-        )?;
-        composer.record(
-            cmd,
-            &[Plane {
-                image: &src_img,
-                space: Space::Srgb,
-                source: None,
-                placement: None,
-                key: None,
-            }],
-            dst_img.image,
-            dst_view,
-            VkExtent2D {
-                width: w,
-                height: h,
-            },
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            true,
-            None,
-            &[],
-        );
-        let region = VkBufferImageCopy2 {
-            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
-            bufferOffset: 0,
-            bufferRowLength: 0,
-            bufferImageHeight: 0,
-            imageSubresource: VkImageSubresourceLayers {
-                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mipLevel: 0,
-                baseArrayLayer: 0,
-                layerCount: 1,
-            },
-            imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-            imageExtent: VkExtent3D {
-                width: w,
-                height: h,
-                depth: 1,
-            },
-        };
-        let copy = VkCopyImageToBufferInfo2 {
-            sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-            pNext: std::ptr::null(),
-            srcImage: dst_img.image,
-            srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            dstBuffer: rb.buffer,
-            regionCount: 1,
-            pRegions: &region,
-        };
-        unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
-        Ok(())
-    })
-    .unwrap();
-
-    let got = unsafe { std::slice::from_raw_parts(rb.mapped, pixels.len()) };
-    for px in got.as_chunks::<4>().0 {
-        assert_eq!(px, &[0x33, 0x22, 0x11, 0x44]);
-    }
-
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, dst_view, std::ptr::null()) };
-    ctx.destroy_buffer_alloc(rb);
-    ctx.destroy_buffer_alloc(src_buf);
-}
-
-fn pq_encode_code(nits: f64) -> u32 {
-    let m1 = 2610.0 / 16384.0;
-    let m2 = 2523.0 / 32.0;
-    let c1 = 3424.0 / 4096.0;
-    let c2 = 2413.0 / 128.0;
-    let c3 = 2392.0 / 128.0;
-    let l = (nits / 10_000.0).clamp(0.0, 1.0).powf(m1);
-    (((c1 + c2 * l) / (1.0 + c3 * l)).powf(m2) * 1023.0).round() as u32
-}
-
-fn pq_decode_code(code: u32) -> f64 {
-    let m1 = 2610.0 / 16384.0;
-    let m2 = 2523.0 / 32.0;
-    let c1 = 3424.0 / 4096.0;
-    let c2 = 2413.0 / 128.0;
-    let c3 = 2392.0 / 128.0;
-    let v = f64::from(code) / 1023.0;
-    let p = v.powf(1.0 / m2);
-    10_000.0 * ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1)
-}
-
-fn pq10_pixel(rgb: u32, alpha: u32) -> [u8; 4] {
-    let packed = rgb | (rgb << 10) | (rgb << 20) | (alpha << 30);
-    packed.to_le_bytes()
-}
-
-fn upload_hdr_test_image(
-    ctx: &'static VkContext,
-    composer: &Composer,
-    retiler: &GpuRetiler,
-    scene_pixels: &[u8],
-    scene_extent: VkExtent2D,
-    overlay_pixels: &[u8],
-    overlay_extent: VkExtent2D,
-) -> Vec<u8> {
-    let scene = NativeImage::create(
-        ctx,
-        NativeImageDesc::tex2d(24, scene_extent.width, scene_extent.height, 1),
-    )
-    .expect("create packed PQ scene image");
-    let overlay = NativeImage::create(
-        ctx,
-        NativeImageDesc::tex2d(28, overlay_extent.width, overlay_extent.height, 1),
-    )
-    .expect("create SDR overlay image");
-    assert_eq!(scene_pixels.len(), (scene_extent.width * scene_extent.height * 4) as usize);
-    assert_eq!(overlay_pixels.len(), (overlay_extent.width * overlay_extent.height * 4) as usize);
-
-    let upload = |pixels: &[u8]| {
-        let buffer = ctx
-            .create_buffer(
-                pixels.len() as u64,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                true,
-            )
-            .expect("create HDR fixture upload buffer");
-        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), buffer.mapped.cast(), pixels.len()) };
-        buffer
-    };
-    let scene_upload = upload(scene_pixels);
-    let overlay_upload = upload(overlay_pixels);
-
-    let mut target_desc = NativeImageDesc::tex2d(24, overlay_extent.width, overlay_extent.height, 1);
-    target_desc.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    let target = NativeImage::create(ctx, target_desc).expect("create packed HDR output image");
-    let target_view = compose_attachment_view(ctx, &target);
-    let bytes = (overlay_extent.width * overlay_extent.height * 4) as usize;
-    let readback = ctx
-        .create_buffer(
-            bytes as u64,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
-        )
-        .expect("create HDR fixture readback buffer");
-
-    ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-        for image in [&scene, &overlay] {
-            cmd_transition_image(
-                ctx,
-                cmd,
-                image.image,
-                VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_2_NONE,
-                VK_ACCESS_2_NONE,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            );
-        }
-        retiler.record_retile(
-            cmd,
-            scene_upload.device_address,
-            &scene,
-            0,
-            0,
-            1,
-            RetileParams::linear(
-                scene_extent.width * 4,
-                u64::from(scene_extent.width * scene_extent.height * 4),
-            ),
-        )?;
-        retiler.record_retile(
-            cmd,
-            overlay_upload.device_address,
-            &overlay,
-            0,
-            0,
-            1,
-            RetileParams::linear(
-                overlay_extent.width * 4,
-                u64::from(overlay_extent.width * overlay_extent.height * 4),
-            ),
-        )?;
-        // PresentX can give the HUD first. Resolve it exactly as the presenter does.
-        let mut planes = [
-            Plane { image: &overlay, source: None, placement: None, space: Space::Srgb, key: None },
-            Plane { image: &scene, source: None, placement: None, space: Space::Pq, key: None },
-        ];
-        super::compose::scene_first(&mut planes);
-        assert_eq!(planes.last().unwrap().space, Space::Srgb);
-        let composition = composer.prepare_hdr10(&planes, overlay_extent)?;
-        composer.record_prepared_hdr10(
-            cmd,
-            &composition,
-            target.image,
-            target_view,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            None,
-            &[],
-        );
-        let region = VkBufferImageCopy2 {
-            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
-            bufferOffset: 0,
-            bufferRowLength: 0,
-            bufferImageHeight: 0,
-            imageSubresource: VkImageSubresourceLayers {
-                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mipLevel: 0,
-                baseArrayLayer: 0,
-                layerCount: 1,
-            },
-            imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-            imageExtent: VkExtent3D {
-                width: overlay_extent.width,
-                height: overlay_extent.height,
-                depth: 1,
-            },
-        };
-        let copy = VkCopyImageToBufferInfo2 {
-            sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-            pNext: std::ptr::null(),
-            srcImage: target.image,
-            srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            dstBuffer: readback.buffer,
-            regionCount: 1,
-            pRegions: &region,
-        };
-        unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
-        Ok(())
-    })
-    .expect("compose and read back HDR fixture");
-
-    let result = unsafe { std::slice::from_raw_parts(readback.mapped.cast::<u8>(), bytes) }.to_vec();
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, target_view, std::ptr::null()) };
-    ctx.destroy_buffer_alloc(readback);
-    ctx.destroy_buffer_alloc(overlay_upload);
-    ctx.destroy_buffer_alloc(scene_upload);
-    result
-}
-
-fn assert_rgb10_near(packed: u32, expected: [u32; 3], context: &str) {
-    assert_eq!(packed >> 30, 3, "{context}: output must be opaque");
-    let actual = [
-        packed & 0x3ff,
-        (packed >> 10) & 0x3ff,
-        (packed >> 20) & 0x3ff,
-    ];
-    for (channel, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
-        assert!(
-            actual.abs_diff(expected) <= 3,
-            "{context}: channel {channel}, actual {actual}, expected {expected} (packed {packed:#010x})"
-        );
-    }
-}
-
-#[test]
-fn present_compose_hdr10_sdr_overlay_and_linear_resampling() {
-    let ctx = VkContext::global().expect("VkContext::global");
-    let retiler = GpuRetiler::new(ctx).expect("GpuRetiler::new");
-    let composer =
-        Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).expect("Composer::new");
-
-    let scene_code = pq_encode_code(100.0);
-    let scene_pixels: Vec<_> = (0..4)
-        .chain(0..4)
-        .flat_map(|alpha| pq10_pixel(scene_code, alpha))
-        .collect();
-    let overlay_pixels: Vec<_> = [[0, 0, 0, 0]; 4]
-        .into_iter()
-        .chain([[128, 0, 0, 128]; 4])
-        .flatten()
-        .collect();
-    let extent = VkExtent2D {
-        width: 8,
-        height: 1,
-    };
-    let output = upload_hdr_test_image(
-        ctx,
-        &composer,
-        &retiler,
-        &scene_pixels,
-        extent,
-        &overlay_pixels,
-        extent,
-    );
-    let pixels = output
-        .as_chunks::<4>().0.iter()
-        .map(|px| u32::from_le_bytes(*px))
-        .collect::<Vec<_>>();
-    let scene_nits = pq_decode_code(scene_code);
-    let alpha = 128.0 / 255.0;
-    let matrix_red = [0.6274, 0.0691, 0.0164];
-    let blend = matrix_red.map(|coefficient| {
-        let over = coefficient * 203.0 * alpha;
-        scene_nits * (1.0 - alpha) + over
-    });
-    let expected_scene = pq_encode_code(scene_nits);
-    for &pixel in &pixels[..4] {
-        assert_rgb10_near(
-            pixel,
-            [expected_scene; 3],
-            "transparent overlay preserves neutral PQ scene",
-        );
-    }
-    for &pixel in &pixels[4..] {
-        assert_rgb10_near(
-            pixel,
-            blend.map(pq_encode_code),
-            "half-alpha SDR red blends in linear BT.2020 at 203-nit white",
-        );
-    }
-
-    let light_code = pq_encode_code(400.0);
-    let black = pq10_pixel(0, 3);
-    let light = pq10_pixel(light_code, 3);
-    // At (1, 1) a unit footprint covers half or a quarter of the bright column
-    // when enlarging. Reducing 3:2 covers half a texel out of a width of 1.5.
-    let row = [black, light, black];
-    for (src, dst, coverage) in [(2, 3, 0.5), (2, 4, 0.25), (3, 2, 1.0 / 3.0)] {
-        let scene = row[..src as usize].repeat(src as usize);
-        let output = upload_hdr_test_image(
-            ctx,
-            &composer,
-            &retiler,
-            scene.as_flattened(),
-            VkExtent2D { width: src, height: src },
-            &vec![0; (dst * dst * 4) as usize],
-            VkExtent2D { width: dst, height: dst },
-        );
-        let pixel = u32::from_le_bytes(output.as_chunks::<4>().0[dst as usize + 1]);
-        let expected = pq_encode_code(pq_decode_code(light_code) * coverage);
-        assert_rgb10_near(pixel, [expected; 3], &format!("linear PQ coverage at (1, 1) scaling {src} to {dst}"));
-    }
-}
-
 #[test]
 fn compose_shaders_valid() {
-    use super::compose::{Filter, Transfer, fragment_spirv, plane_filters, vertex_spirv};
-    let mut all = vec![("vertex".to_string(), vertex_spirv())];
-    // Every variant a composer builds: the HDR grid's texel and area filters, sRGB views and
-    // premultiplied planes only of SDR planes, and the grid's PQ encode alone.
-    let transfers = [Transfer::Sdr, Transfer::PqToSdr, Transfer::LinearizeSdr, Transfer::DecodePq];
-    for transfer in transfers {
-        let sdr_plane = matches!(transfer, Transfer::Sdr | Transfer::LinearizeSdr);
-        let grid = matches!(transfer, Transfer::LinearizeSdr | Transfer::DecodePq);
-        for srgb_view in [false, true].into_iter().filter(|&v| sdr_plane || !v) {
-            for over in [false, true] {
-                for filter in plane_filters(grid) {
-                    all.push((
-                        format!("fragment {transfer:?} srgb={srgb_view} over={over} filter={filter:?}"),
-                        fragment_spirv(srgb_view, over, filter, transfer, None),
-                    ));
-                    // The corrected bottom planes of an SDR target.
-                    if !over && !grid {
-                        let grade = super::compose::grade::Grade::new(super::compose::grade::Asked::DEFAULT);
-                        all.push((
-                            format!("fragment {transfer:?} srgb={srgb_view} corrected filter={filter:?}"),
-                            fragment_spirv(srgb_view, over, filter, transfer, grade),
-                        ));
-                    }
-                }
-            }
+    use super::compose::plane_filters;
+    let mut all = vec![
+        ("vertex".to_string(), builtin!("quad")),
+        ("unchanged".to_string(), builtin!("unchanged")),
+        ("SDR".to_string(), builtin!("combine")),
+        ("HDR".to_string(), builtin!("combine_hdr")),
+        ("cut vertex".to_string(), builtin!("cut_vertex")),
+        ("cut fragment".to_string(), builtin!("cut_pixel")),
+        ("motion".to_string(), builtin!("flow")),
+    ];
+    for filter in [false, true].into_iter().flat_map(plane_filters) {
+        let words = filter.shader();
+        if !all.iter().any(|(_, shader)| *shader == words) {
+            all.push((format!("fragment {filter:?}"), words));
         }
-    }
-    all.push(("fragment EncodePq".to_string(), fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodePq, None)));
-    for (name, words) in &all {
-        assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic");
     }
     assert_spirv_val_accepts(&all);
 }
@@ -1032,25 +545,16 @@ fn shadow_pair_exposes_every_depth_texel_as_color_and_back() {
             .create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false)
             .unwrap();
         let aspects = [VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_COLOR_BIT];
-        let region = |aspect| VkBufferImageCopy2 {
-            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
-            bufferOffset: 0,
-            bufferRowLength: 0,
-            bufferImageHeight: 0,
-            imageSubresource: VkImageSubresourceLayers {
+        let region = |aspect| VkBufferImageCopy2::packed(
+            0,
+            VkImageSubresourceLayers {
                 aspectMask: aspect,
                 mipLevel: 0,
                 baseArrayLayer: 0,
                 layerCount: layers,
             },
-            imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-            imageExtent: VkExtent3D {
-                width,
-                height,
-                depth: 1,
-            },
-        };
+            [width, height, 1],
+        );
         ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
             for i in 0..2 {
                 cmd_transition_image(
@@ -1075,27 +579,9 @@ fn shadow_pair_exposes_every_depth_texel_as_color_and_back() {
             // SAFETY: the upload buffer holds exactly this pattern, between submissions.
             unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), upload.mapped, expected.len()) };
             ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-                let up = VkCopyBufferToImageInfo2 {
-                    sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-                    pNext: std::ptr::null(),
-                    srcBuffer: upload.buffer,
-                    dstImage: pair[src].image,
-                    dstImageLayout: general,
-                    regionCount: 1,
-                    pRegions: &region(aspects[src]),
-                };
-                unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &up) };
+                unsafe { ctx.buffer_to_image(cmd, upload.buffer, (pair[src].image, general), &[region(aspects[src])]) };
                 super::arena::tests::for_a_copy(ctx, cmd);
-                let down = VkCopyImageToBufferInfo2 {
-                    sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                    pNext: std::ptr::null(),
-                    srcImage: pair[dst].image,
-                    srcImageLayout: general,
-                    dstBuffer: read.buffer,
-                    regionCount: 1,
-                    pRegions: &region(aspects[dst]),
-                };
-                unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &down) };
+                unsafe { ctx.image_to_buffer(cmd, (pair[dst].image, general), read.buffer, &[region(aspects[dst])]) };
                 super::arena::tests::for_the_cpu(ctx, cmd);
                 Ok(())
             })
@@ -1108,7 +594,5 @@ fn shadow_pair_exposes_every_depth_texel_as_color_and_back() {
                 );
             }
         }
-        ctx.destroy_buffer_alloc(upload);
-        ctx.destroy_buffer_alloc(read);
     }
 }

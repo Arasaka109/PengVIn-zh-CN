@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use pengvin_probe::Mutex;
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use crate::crt::{invalid_parameter, refuse};
 
 type File = *mut c_void;
 
@@ -17,25 +19,23 @@ unsafe extern "C" {
     static stdout: File;
     static stderr: File;
     fn fclose(f: File) -> c_int;
-    fn fflush(f: File) -> c_int;
-    fn fgetc(f: File) -> c_int;
-    fn fputc(c: c_int, f: File) -> c_int;
-    fn fputs(s: *const c_char, f: File) -> c_int;
     fn fread(p: *mut c_void, size: usize, n: usize, f: File) -> usize;
-    fn fwrite(p: *const c_void, size: usize, n: usize, f: File) -> usize;
     fn fseeko(f: File, offset: i64, whence: c_int) -> c_int;
     fn ftello(f: File) -> i64;
-    fn rewind(f: File);
     fn setvbuf(f: File, buf: *mut c_char, mode: c_int, size: usize) -> c_int;
-    fn ungetc(c: c_int, f: File) -> c_int;
     fn ferror(f: File) -> c_int;
     fn flockfile(f: File);
     fn funlockfile(f: File);
 }
 
-fn invalid_parameter() {
-    // SAFETY: the CRT's handler for an invalid parameter.
-    unsafe { crate::crt::_invalid_parameter_noinfo() };
+crate::crt::host_calls! {
+    fflush(f: File) -> c_int;
+    fgetc(f: File) -> c_int;
+    fputc(c: c_int, f: File) -> c_int;
+    fputs(s: *const c_char, f: File) -> c_int;
+    fwrite(p: *const c_void, size: usize, n: usize, f: File) -> usize;
+    rewind(f: File);
+    ungetc(c: c_int, f: File) -> c_int;
 }
 
 pub(crate) unsafe extern "win64" fn __acrt_iob_func(n: u32) -> File {
@@ -79,7 +79,7 @@ pub(crate) unsafe extern "win64" fn _get_stream_buffer_pointers(
         invalid_parameter();
         return libc::EINVAL;
     }
-    let mut map = STREAM_POINTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::locked(&STREAM_POINTERS);
     let entry = map.get_or_insert_with(HashMap::new).entry(file as usize).or_insert_with(|| {
         Shared(Box::new(StreamPointers {
             base: std::ptr::null_mut(),
@@ -108,12 +108,10 @@ pub(crate) unsafe extern "win64" fn win_fclose(file: File) -> c_int {
         invalid_parameter();
         return EOF;
     }
-    if let Some(map) = STREAM_POINTERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(map) = crate::locked(&STREAM_POINTERS).as_mut() {
         map.remove(&(file as usize));
     }
-    let buffer = STREAM_BUFFERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let buffer = crate::locked(&STREAM_BUFFERS)
         .as_mut()
         .and_then(|map| map.remove(&(file as usize)));
     // SAFETY: a glibc stream the title holds.
@@ -122,27 +120,12 @@ pub(crate) unsafe extern "win64" fn win_fclose(file: File) -> c_int {
     closed
 }
 
-pub(crate) unsafe extern "win64" fn win_fflush(file: File) -> c_int {
-    // SAFETY: as above; null flushes every stream, as in both CRTs.
-    unsafe { fflush(file) }
-}
-
-pub(crate) unsafe extern "win64" fn win_fgetc(file: File) -> c_int {
-    // SAFETY: as above.
-    unsafe { fgetc(file) }
-}
-
 pub(crate) unsafe extern "win64" fn win_fgetwc(file: File) -> u32 {
     // SAFETY: as above.
-    match unsafe { fgetc(file) } {
+    match unsafe { host::fgetc(file) } {
         EOF => WEOF,
         c => c as u32,
     }
-}
-
-pub(crate) unsafe extern "win64" fn win_fputc(c: c_int, file: File) -> c_int {
-    // SAFETY: as above.
-    unsafe { fputc(c, file) }
 }
 
 pub(crate) unsafe extern "win64" fn win_fputwc(c: u32, file: File) -> u32 {
@@ -152,15 +135,10 @@ pub(crate) unsafe extern "win64" fn win_fputwc(c: u32, file: File) -> u32 {
         return WEOF;
     }
     // SAFETY: as above.
-    match unsafe { fputc(c as c_int, file) } {
+    match unsafe { host::fputc(c as c_int, file) } {
         EOF => WEOF,
         _ => c,
     }
-}
-
-pub(crate) unsafe extern "win64" fn win_fputs(s: *const c_char, file: File) -> c_int {
-    // SAFETY: as above, with the caller's NUL-terminated string.
-    unsafe { fputs(s, file) }
 }
 
 pub(crate) unsafe extern "win64" fn win_fread(p: *mut c_void, size: usize, n: usize, file: File) -> usize {
@@ -169,11 +147,6 @@ pub(crate) unsafe extern "win64" fn win_fread(p: *mut c_void, size: usize, n: us
     let _opened = pengvin_linux::mem::dirty::open(p as usize, size.saturating_mul(n));
     // SAFETY: as above, with the caller's buffer.
     unsafe { fread(p, size, n, file) }
-}
-
-pub(crate) unsafe extern "win64" fn win_fwrite(p: *const c_void, size: usize, n: usize, file: File) -> usize {
-    // SAFETY: as above.
-    unsafe { fwrite(p, size, n, file) }
 }
 
 pub(crate) unsafe extern "win64" fn win_fseek(file: File, offset: c_int, whence: c_int) -> c_int {
@@ -227,16 +200,6 @@ pub(crate) unsafe extern "win64" fn win_fsetpos(file: File, pos: *const i64) -> 
     unsafe { fseeko(file, *pos, libc::SEEK_SET) }
 }
 
-pub(crate) unsafe extern "win64" fn win_rewind(file: File) {
-    // SAFETY: as above.
-    unsafe { rewind(file) }
-}
-
-fn setvbuf_refused() -> c_int {
-    crate::crt::set_host_errno(libc::EINVAL);
-    invalid_parameter();
-    -1
-}
 
 /// `setvbuf`: MSVC's `_IOFBF` 0, `_IOLBF` 0x40, `_IONBF` 4 to glibc's 0, 1, 2; buffered streams always get a host buffer.
 pub(crate) unsafe extern "win64" fn win_setvbuf(file: File, _buf: *mut c_char, mode: c_int, size: usize) -> c_int {
@@ -244,10 +207,10 @@ pub(crate) unsafe extern "win64" fn win_setvbuf(file: File, _buf: *mut c_char, m
         0x0000 => libc::_IOFBF,
         0x0040 => libc::_IOLBF,
         0x0004 => libc::_IONBF,
-        _ => return setvbuf_refused(),
+        _ => return refuse(libc::EINVAL, -1),
     };
     if file.is_null() || (mode != libc::_IONBF && !(2..=i32::MAX as usize).contains(&size)) {
-        return setvbuf_refused();
+        return refuse(libc::EINVAL, -1);
     }
     let mut own = Vec::<u8>::new();
     if mode != libc::_IONBF && own.try_reserve_exact(size).is_err() {
@@ -263,7 +226,7 @@ pub(crate) unsafe extern "win64" fn win_setvbuf(file: File, _buf: *mut c_char, m
         flockfile(file);
         let set = setvbuf(file, host, mode, size);
         let replaced = (set == 0).then(|| {
-            let mut buffers = STREAM_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut buffers = crate::locked(&STREAM_BUFFERS);
             let buffers = buffers.get_or_insert_with(HashMap::new);
             match mode {
                 libc::_IONBF => buffers.remove(&(file as usize)),
@@ -276,17 +239,12 @@ pub(crate) unsafe extern "win64" fn win_setvbuf(file: File, _buf: *mut c_char, m
     }
 }
 
-pub(crate) unsafe extern "win64" fn win_ungetc(c: c_int, file: File) -> c_int {
-    // SAFETY: as above.
-    unsafe { ungetc(c, file) }
-}
-
 pub(crate) unsafe extern "win64" fn win_ungetwc(c: u32, file: File) -> u32 {
     if c == WEOF || c > 0xFF {
         return WEOF;
     }
     // SAFETY: as above.
-    match unsafe { ungetc(c as c_int, file) } {
+    match unsafe { host::ungetc(c as c_int, file) } {
         EOF => WEOF,
         _ => c,
     }
@@ -294,9 +252,7 @@ pub(crate) unsafe extern "win64" fn win_ungetwc(c: u32, file: File) -> u32 {
 
 pub(crate) unsafe extern "win64" fn win_ferror(file: File) -> c_int {
     if file.is_null() {
-        crate::crt::set_host_errno(libc::EINVAL);
-        invalid_parameter();
-        return 0;
+        return refuse(libc::EINVAL, 0);
     }
     // SAFETY: as above.
     c_int::from(unsafe { ferror(file) } != 0)
@@ -317,22 +273,25 @@ fn open_fd(fd: c_int) -> bool {
     if fd >= 0 && unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1 {
         return true;
     }
-    crate::crt::set_host_errno(libc::EBADF);
-    invalid_parameter();
-    false
+    refuse(libc::EBADF, false)
+}
+
+fn settled(fd: c_int, buf: *const c_void, count: u32) -> Option<c_int> {
+    if !open_fd(fd) {
+        return Some(-1);
+    }
+    if count == 0 {
+        return Some(0);
+    }
+    if buf.is_null() || count > i32::MAX as u32 {
+        return Some(refuse(libc::EINVAL, -1));
+    }
+    None
 }
 
 pub(crate) unsafe extern "win64" fn _read(fd: c_int, buf: *mut c_void, count: u32) -> c_int {
-    if !open_fd(fd) {
-        return -1;
-    }
-    if count == 0 {
-        return 0;
-    }
-    if buf.is_null() || count > i32::MAX as u32 {
-        crate::crt::set_host_errno(libc::EINVAL);
-        invalid_parameter();
-        return -1;
+    if let Some(answer) = settled(fd, buf, count) {
+        return answer;
     }
     // The kernel writes into the caller's buffer: write-watched card pages are opened for it.
     let _opened = pengvin_linux::mem::dirty::open(buf as usize, count as usize);
@@ -353,16 +312,8 @@ pub(crate) unsafe extern "win64" fn _read(fd: c_int, buf: *mut c_void, count: u3
 }
 
 pub(crate) unsafe extern "win64" fn _write(fd: c_int, buf: *const c_void, count: u32) -> c_int {
-    if !open_fd(fd) {
-        return -1;
-    }
-    if count == 0 {
-        return 0;
-    }
-    if buf.is_null() || count > i32::MAX as u32 {
-        crate::crt::set_host_errno(libc::EINVAL);
-        invalid_parameter();
-        return -1;
+    if let Some(answer) = settled(fd, buf, count) {
+        return answer;
     }
     let mut done = 0usize;
     while done < count as usize {
@@ -439,14 +390,14 @@ pub(crate) unsafe extern "win64" fn __p__commode() -> *mut c_int {
 
 /// `_fmode`: the default translation mode of new streams. Streams here are opened as glibc's,
 /// which never translate, so binary (0x8000) is what every stream does.
-static FMODE: Mutex<c_int> = Mutex::new(0x8000);
+static FMODE: AtomicI32 = AtomicI32::new(0x8000);
 
 pub(crate) unsafe extern "win64" fn _set_fmode(mode: c_int) -> c_int {
     if mode != 0x4000 && mode != 0x8000 {
         invalid_parameter();
         return libc::EINVAL;
     }
-    *FMODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    FMODE.store(mode, Ordering::Relaxed);
     0
 }
 
@@ -456,46 +407,30 @@ pub(crate) unsafe extern "win64" fn _get_fmode(out: *mut c_int) -> c_int {
         return libc::EINVAL;
     }
     // SAFETY: the caller's pointer.
-    unsafe { *out = *FMODE.lock().unwrap_or_else(|e| e.into_inner()) };
+    unsafe { *out = FMODE.load(Ordering::Relaxed) };
     0
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "__acrt_iob_func" => __acrt_iob_func as *const () as usize,
-        "_get_stream_buffer_pointers" => _get_stream_buffer_pointers as *const () as usize,
+    resolve_exports! { name;
+        __acrt_iob_func, _get_stream_buffer_pointers, _fseeki64, _ftelli64, _read, _write, _close,
+        _lseeki64, _lock_file, _unlock_file, __p__commode, _set_fmode, _get_fmode,
+        fflush, fputs, fwrite, rewind, ungetc;
         "fclose" => win_fclose as *const () as usize,
-        "fflush" => win_fflush as *const () as usize,
-        "fgetc" | "getc" => win_fgetc as *const () as usize,
+        "fgetc" | "getc" => fgetc as *const () as usize,
         "fgetwc" | "getwc" => win_fgetwc as *const () as usize,
-        "fputc" | "putc" => win_fputc as *const () as usize,
+        "fputc" | "putc" => fputc as *const () as usize,
         "fputwc" | "putwc" => win_fputwc as *const () as usize,
-        "fputs" => win_fputs as *const () as usize,
         "fread" => win_fread as *const () as usize,
-        "fwrite" => win_fwrite as *const () as usize,
         "fseek" => win_fseek as *const () as usize,
-        "_fseeki64" => _fseeki64 as *const () as usize,
         "ftell" => win_ftell as *const () as usize,
-        "_ftelli64" => _ftelli64 as *const () as usize,
         "fgetpos" => win_fgetpos as *const () as usize,
         "fsetpos" => win_fsetpos as *const () as usize,
-        "rewind" => win_rewind as *const () as usize,
         "setvbuf" => win_setvbuf as *const () as usize,
-        "ungetc" => win_ungetc as *const () as usize,
         "ungetwc" => win_ungetwc as *const () as usize,
         "ferror" => win_ferror as *const () as usize,
-        "_read" => _read as *const () as usize,
-        "_write" => _write as *const () as usize,
-        "_close" => _close as *const () as usize,
-        "_lseeki64" => _lseeki64 as *const () as usize,
-        "_lock_file" => _lock_file as *const () as usize,
-        "_unlock_file" => _unlock_file as *const () as usize,
-        "__p__commode" => __p__commode as *const () as usize,
-        "_set_fmode" => _set_fmode as *const () as usize,
-        "_get_fmode" => _get_fmode as *const () as usize,
         _ => return crate::ucrt::resolve(_dll, name),
-    };
-    Some(addr)
+    }
 }
 
 #[cfg(test)]
@@ -559,9 +494,9 @@ mod tests {
             }
             drop(handler);
             assert_eq!(win_setvbuf(file, std::ptr::null_mut(), 0x4, usize::MAX), 0);
-            assert_eq!(win_fgetc(file), c_int::from(b'k'));
+            assert_eq!(fgetc(file), c_int::from(b'k'));
             assert_eq!(win_setvbuf(file, std::ptr::null_mut(), 0, 2), 0);
-            assert_eq!(win_fgetc(file), c_int::from(b'e'));
+            assert_eq!(fgetc(file), c_int::from(b'e'));
             assert_eq!(win_fclose(file), 0);
         }
     }
@@ -584,7 +519,7 @@ mod tests {
             assert!(!file.is_null());
             assert_eq!(win_setvbuf(file, (at + PAGE) as *mut c_char, 0, PAGE), 0);
             dirty::reset(at, 4 * PAGE).unwrap();
-            assert_eq!(win_fgetc(file), c_int::from(b'w'));
+            assert_eq!(fgetc(file), c_int::from(b'w'));
             assert_eq!(win_fgetwc(file), u32::from(b'a'));
             assert_eq!(win_fclose(file), 0);
         }

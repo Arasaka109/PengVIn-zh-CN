@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn game_page_covers_the_middle_shows_tabs_and_close() {
-        let Ok(mut tx) = Text::embedded() else { return };
+        let mut tx = Text::embedded().unwrap();
         crate::gfx::trace_text(true);
         let mut cv = Canvas::new(1280, 720);
         cv.clear(Color::rgba(0, 0));
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn draws_every_slice_count_inside_the_screen_and_leaves_corners_clear() {
-        let Ok(mut tx) = Text::embedded() else { return };
+        let mut tx = Text::embedded().unwrap();
         crate::gfx::trace_text(true);
         for n in 0..=8 {
             let mut cv = Canvas::new(1280, 720);

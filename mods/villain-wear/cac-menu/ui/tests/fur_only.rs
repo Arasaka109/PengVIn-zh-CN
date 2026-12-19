@@ -1,29 +1,21 @@
 //! Fur items show only on the Fur tab (owner 12-11 run 37: "the fur masks are still appearing in the regular masks
 //! tab"): no other tab (Clothing, Hair, Headwear, Accessories, Tattoos, Addon) lists a card holding a fur item, not
-//! even in a search there. Skipped when the system fonts are missing.
+//! even in a search there.
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
 use cac_core::{Catalog, Gender};
 use cac_core::models::LUCIA_KEY;
-use cac_ui::app::{App, Input, Key, Tab};
+use cac_ui::app::{Hit, App, Input, Key, Tab};
 use cac_ui::canvas::Canvas;
-use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
 
 const CATALOG: &str = "1\tU\tMasks\tPlain Mask\n2\tU\tMasks\tRabbit mask\n3\tU\tTails\tTail A\n4\tU\tShoes\tShoes\n5\tU\tAnimal Suits\tSuit\n6\tU\tGloves\tNovelty gloves\n\
 7\tU\tHairstyles\tRabbit ears hair\n8\tU\tHairstyles\tPlain bob\n9\tU\tArm Tattoos\tRabbit tattoo\na\tU\tArm Tattoos\tRose tattoo\n\
 b\tU\tExt Props\tRabbit fur prop\nc\tU\tExt Props\tPlain prop\nd\tU\tHats & Caps\tRabbit hat\n";
 
-fn frames(app: &mut App, cv: &mut Canvas, n: usize) {
-    for _ in 0..n {
-        app.frame(&Input { dt_ms: 16, ..Input::default() }, cv);
-    }
-}
-
 #[test]
 fn fur_items_are_listed_on_the_fur_tab_only() {
-    let Ok(tx) = Text::load_system() else { return };
     cac_core::addon::register(cac_core::addon::AddonTab {
         label: "Extras".into(),
         categories: vec![("Ext Props".into(), "Props".into())],
@@ -39,10 +31,7 @@ fn fur_items_are_listed_on_the_fur_tab_only() {
         preview_strip_cat: Box::new(|_, _| false),
         category_view: Box::new(|_| None),
     });
-    let c = Catalog::from_tsv(CATALOG).unwrap();
-    let mut backend = MockBackend::new(Arc::new(c), &[], Gender::Female);
-    backend.game_mut().slow = false;
-    let mut app = App::new(Box::new(backend), tx, Gender::Female);
+    let mut app = start_app(Catalog::from_tsv(CATALOG).unwrap(), &[], Gender::Female);
     let mut cv = Canvas::new(1920, 1080);
     // fur (catalog ids are hex): the rabbit mask, tail, suit, gloves, plus fur pieces filed under hair, tattoos, addon
     // and hats
@@ -63,7 +52,7 @@ fn fur_items_are_listed_on_the_fur_tab_only() {
         }
     };
     for tab in [Tab::Clothing, Tab::Hair, Tab::Headwear, Tab::Accessories, Tab::Tattoos, Tab::Addon, Tab::Fur] {
-        let p = app.tab_pos(tab);
+        let p = app.pos(Hit::Tab(tab)).unwrap();
         app.frame(&Input { mouse: Some(p), dt_ms: 16, ..Input::default() }, &mut cv);
         app.frame(&Input { mouse: Some(p), click: true, dt_ms: 16, ..Input::default() }, &mut cv);
         frames(&mut app, &mut cv, 4);

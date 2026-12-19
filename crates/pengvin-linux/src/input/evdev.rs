@@ -827,22 +827,12 @@ mod tests {
     use super::{VIEW, create_and_touchpad};
 
     #[test]
-    fn create_is_the_camera_and_the_touchpad_the_map_while_the_touchpad_reads() {
+    fn create_is_the_camera_while_the_touchpad_reads_and_the_map_otherwise() {
         let mut down = false;
+        assert_eq!(create_and_touchpad(VIEW, &mut down, None), (VIEW, false), "no touchpad");
+        assert_eq!(create_and_touchpad(0, &mut down, Some(Some(true))), (VIEW, false));
         assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, true));
         assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, false), "a hold is one press");
-        assert_eq!(create_and_touchpad(0, &mut down, Some(Some(true))), (VIEW, false));
-    }
-
-    #[test]
-    fn create_stays_the_map_without_a_touchpad() {
-        let mut down = false;
-        assert_eq!(create_and_touchpad(VIEW, &mut down, None), (VIEW, false));
-    }
-
-    #[test]
-    fn a_failed_touchpad_read_keeps_create_as_the_map_and_recovery_does_not_replay_a_held_press() {
-        let mut down = false;
         assert_eq!(create_and_touchpad(VIEW, &mut down, Some(None)), (VIEW, false), "failed read: Create is View");
         assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, false), "still held: no camera change");
         assert_eq!(create_and_touchpad(0, &mut down, Some(Some(false))), (0, false));

@@ -5,8 +5,6 @@
 //! On the title's script thread (VISE tick), one job at a time:
 //! 1. guards: the title's pause byte (2 = load / menu transition), loading screen, screen faded or fading, a character
 //!    switch in progress, the player dead, a model change in flight. Any of them refuses (or stops a job midway);
-//! 2. the base look: the takeover's base as published (`publish_base`), else the preview copy's worn list (the menu
-//!    takes the preview off when the confirm opens, so the copy wears its base; UNVERIFIED that it has by then);
 //! 3. (a) persistent: the played character's inventory wardrobe (Kerosene wardrobe.cpp `load`): unequip the catalog
 //!    pieces the look does not have, equip the owned pieces it has, one per tick (Kerosene `applyList`, WAIT(0) between),
 //!    with _INVENTORY_EQUIP_ITEM_WITH_GUID and reason 0 (Kerosene's default). The body item is never touched (Kerosene
@@ -34,57 +32,18 @@
 //! is needed beyond the fade / loading / cutscene checks (ANIMSCENE::_IS_CUTSCENE_PLAYING 0x5729033625EDA6F2, as
 //! mask_vignette.rs and Modmee 0.31.4 dressgate.inc use it; its meaning for this build is INFERRED, findings/DM).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
+use crate::coll_dress;
 use crate::player_wear_logic::{self as wl, Owned, Plan, Rec, Wardrobe};
-use crate::preview_copy::{base, player, rd, site_ok, Site, H};
+use crate::preview_copy::{base, player, H};
 use crate::probe_logic as pl;
 use crate::vise_link::invoke;
 
-mod nat {
-    // Kerosene wardrobe.cpp
-    pub const GET_INVENTORY_ID: u64 = 0x5C09_919C_EC2D_CB5D; // (Ped) -> int
-    pub const GUID_FROM_ITEM: u64 = 0xE7A3_7576_7792_02C1; // (inv, parent*, item, slot, out*) -> BOOL
-    pub const GET_ITEM: u64 = 0x3B54_6F76_68FF_1710; // (inv, guid*, out*, BOOL) -> BOOL
-    pub const GET_CHILD: u64 = 0xD4C7_C4BB_3265_B7A0; // (inv, guid*, index, out*) -> BOOL
-    pub const EQUIP: u64 = 0x7AD8_9F2F_8CBC_EE1D; // (inv, guid*, BOOL on, Hash reason) -> int
-    pub const GET_PERSCHAR_INDEX_FROM_PED_INDEX: u64 = 0xC2AF_EF69_CD5E_1C47; // (Ped) -> PersChar
-    pub const PERSCHAR_CHARACTER_HASH: u64 = 0xE14D_40F7_F7B2_B95D; // (PersChar) -> Hash
-    pub const GET_STORY_OUTFIT: u64 = 0x8213_FCAC_2369_AA2B; // (Hash character) -> Hash (read only)
-    // guards (Kerosene sdk natives.h; the first three as body_shape.rs uses them)
-    pub const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A_64F3_8E2B_40A7;
-    pub const IS_SCREEN_FADED_OUT: u64 = 0x20D0_07B8_0AB8_D37F;
-    pub const IS_SCREEN_FADING_OUT: u64 = 0x1847_72FF_FD0C_6410;
-    pub const IS_PLAYER_SWITCH_IN_PROGRESS: u64 = 0xAD68_86E2_12DF_34E0;
-    pub const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2; // () -> bool (ANIMSCENE, as mask_vignette.rs)
-    pub const IS_SAVE_IN_PROGRESS: u64 = 0xF5B0_5E48_C919_637E; // () -> bool
-    pub const IS_AUTOSAVE_QUEUED: u64 = 0x0F62_045B_14D3_B3B1; // () -> bool
-    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
-    // outfit collections (as coll_dress.rs; VISE)
-    pub const REQUEST_OUTFIT_COLLECTION: u64 = 0xF3C8_7E2F_9F2F_F6B1;
-    pub const INSERT_OUTFIT_COLLECTION_ITEM: u64 = 0x7022_29C7_0178_11F7;
-    pub const RELEASE_OUTFIT_COLLECTION: u64 = 0x8D7F_C247_5110_7432;
-    pub const COPY_PED_OUTFIT_TO_COLLECTION: u64 = 0xB50C_7619_AE6B_8700;
-    pub const GET_APPEARANCE_OF_OUTFIT_COLLECTION: u64 = 0xAFA0_9F8B_EEEE_7FB7;
-    pub const HAS_OUTFIT_REQUEST_LOADED: u64 = 0xFCB8_DFE9_6657_55DB;
-    pub const APPLY_INVENTORY_ITEM_TO_PED: u64 = 0x33E8_0177_B03D_A5B6;
-    pub const FORCE_APPLY_OUTFIT_FROM_COLL: u64 = 0x445E_49C5_5E96_BD9E;
-    pub const FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL: u64 = 0xE8D8_0305_04D1_80D3;
-}
+use crate::nat;
 
-/// Game routines and data as coll_dress.rs / body_shape.rs use them (game_scarlett_master.exe 1.0.2.1; Modmee).
-const S_OUTFIT_REQUEST: Site = Site { rva: 0x0279_93D0, bytes: [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00, 0x89, 0xce, 0x48, 0x8d] };
-const S_OUTFIT_LOOKUP: Site = Site { rva: 0x0277_2490, bytes: [0x0f, 0xb7, 0xc1, 0x3b, 0x05, 0x3b, 0x10, 0x13, 0x05, 0x73, 0x21, 0xc1, 0xe0, 0x07, 0x48, 0x8d] };
-const S_LOCK_ENTER: Site = Site { rva: 0x0000_4B40, bytes: [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69, 0x1c, 0x48] };
-const S_LOCK_LEAVE: Site = Site { rva: 0x04D9_DAB0, bytes: [0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff] };
-const RVA_OUTFIT_LOCK: usize = 0x0789_5AB8;
 const RVA_PAUSE_BYTE: usize = 0x0744_6278;
-const OUTFIT_ITEM_COUNT: usize = 76;
-const OUTFIT_ITEMS: usize = 80;
-const OWNER_SCRIPT: i32 = 6;
-/// The live look that does not load in this long is given up (as coll_dress).
-const LIVE_LOAD_MS: u64 = 15_000;
 /// Equip calls per script tick (Kerosene waits a frame after each).
 const EQUIP_PER_TICK: usize = 1;
 /// Kerosene's bounds on the inventory walk.
@@ -95,38 +54,69 @@ const MAX_WARDROBE_KIDS: u32 = 8192;
 /// _INVENTORY_EQUIP_ITEM_WITH_GUID reason (Kerosene's default argument). UNVERIFIED which reason the title's own wardrobe uses.
 const EQUIP_REASON: u64 = 0;
 
-/// The menu's confirmed Wear (UI thread sets, script thread takes).
-static REQUEST: AtomicBool = AtomicBool::new(false);
-/// The takeover's base look, when it publishes it (frame thread).
-static BASE: Mutex<Option<Vec<u32>>> = Mutex::new(None);
-/// The variants a kept outfit (Outfits category) gives the base's pieces (frame thread): they win over the player's.
-static BASE_VARS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
-/// The player's outfit when the menu opened (the first base published this session): Reset after a Wear puts it back
-/// (owner 12-10 run 12: "reset should also reset my look back to what it was before opening Villain Wear"). One per
-/// edited character (the look book key, `set_look_key`): Jason's and Lucia's starts are kept apart.
-static START: Mutex<Vec<(u64, Vec<u32>)>> = Mutex::new(Vec::new());
-/// The takeover's look book key for the base being published (frame thread).
-static KEY: AtomicU64 = AtomicU64::new(0);
-/// The stand-in (CPed*) the published base belongs to (0: not said).
-static BASE_FOR: AtomicUsize = AtomicUsize::new(0);
-static RESTORE: AtomicBool = AtomicBool::new(false);
+#[derive(Clone)]
+struct Outfit {
+    pieces: Vec<u32>,
+    variants: Vec<(u32, u32)>,
+}
+
+struct Published {
+    stand: usize,
+    key: u64,
+    look: Outfit,
+}
+
+struct Request {
+    look: Option<Outfit>,
+    target: Target,
+    whole: bool,
+    eyes: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Target {
+    pub session: u32,
+    live: u64,
+    key: u64,
+    kind: Option<crate::target::Kind>,
+    lead: Option<bool>,
+    player: Option<bool>,
+    model: u64,
+}
+
+pub(crate) fn target() -> Target {
+    let s = crate::target::status();
+    Target { session: session(), live: crate::coll_dress::PLAYER_MODEL.load(Acquire), key: s.key(), kind: s.kind, lead: s.lead_male(), player: s.played_male, model: s.npc_model() }
+}
+
+static BASE: Mutex<(u32, Option<Published>)> = Mutex::new((0, None));
+static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
 /// The model the menu-less eye dress was last started for (0: none since the last load); see `live_eye_tick`.
 static LIVE_EYE_DONE: AtomicU64 = AtomicU64::new(0);
-/// The job being started is the menu-less eye dress: the live player's own worn list is its base look.
-static LIVE_EYE_START: AtomicBool = AtomicBool::new(false);
 /// The Villain Wear catalog (the adult wardrobe), sorted: only these pieces are ever equipped or taken off.
 static CATALOG: OnceLock<Vec<u32>> = OnceLock::new();
 /// Results for the menu's status line: (text, good).
 static NOTES: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
-/// Until this time (ms) the next live build is all or nothing: a saved outfit put on the player (startup outfit, Put on
-/// now) that the title refuses any piece of is not worn at all (owner 12-17: 13 refused pieces left Lucia in underwear).
-static STRICT_UNTIL: AtomicU64 = AtomicU64::new(0);
 
-/// `request()` for a whole saved outfit: none of it is worn when the title refuses a piece.
-pub fn request_whole() {
-    STRICT_UNTIL.store(crate::preview_copy::now_ms() + 15_000, Relaxed);
-    request();
+impl Target {
+    pub fn apply(self, pieces: Vec<u32>, variants: Vec<(u32, u32)>, whole: bool) {
+        use crate::fitting::{Op, ask_in};
+        if self != target() {
+            return;
+        }
+        save_changes();
+        ask_in(self.session, Op::ApplyLook(pieces.clone(), variants.clone()));
+        enqueue(self, Some(Outfit { pieces, variants }), whole, false);
+    }
+}
+
+fn enqueue(target: Target, look: Option<Outfit>, whole: bool, eyes: bool) {
+    let request = Request { look, target, whole, eyes };
+    let mut pending = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if !eyes || pending.is_none() {
+        *pending = Some(request);
+    }
 }
 
 fn emit(ev: &str, kv: &[(&str, String)]) {
@@ -141,23 +131,11 @@ fn tell(s: &str, good: bool) {
     }
 }
 
-/// UI thread: the confirmed Wear press. A second press while a job runs is dropped (logged by the job).
-/// UI thread: Reset after a Wear this session: the player goes back to the outfit they had when the menu opened.
-pub fn request_restore() {
-    RESTORE.store(true, Release);
-    REQUEST.store(true, Release);
-    emit("player_wear_restore_requested", &[]);
-}
-
 /// UI thread: a confirmed Wear with no outfit change (eyes, face, body or bounce only): those are saved and the player
 /// is not dressed again — except under `Lead` eye scope when an eye colour changed or `EYE_ON` is active while the
 /// player is not yet wearing an eye child (`0xfffb00c0+`), which swaps the private eye child onto the player via a dress.
 pub fn request_saves_only() {
-    crate::body_shape::wear_save();
-    crate::face_sculpt::wear_save();
-    crate::fitness::wear_save();
-    let eye_changed = crate::eye_colour::wear_save();
-    crate::addon_host::panels_wear_save();
+    let eye_changed = save_changes();
     let global = crate::eye_colour::is_global_scope();
     let eye_on = crate::add_items::EYE_ON.load(Relaxed);
     let has_child = if !global && !eye_changed && eye_on { player_wears_eye_child() } else { false };
@@ -165,8 +143,10 @@ pub fn request_saves_only() {
     // eye goes on with the look (coll_dress::covered; owner 12-17: default eyes + Wear left empty sockets)
     let no_eye = player_has_no_eye();
     if no_eye || saves_only_needs_eye_wear(eye_changed, global, eye_on, has_child) {
-        RESTORE.store(false, Release);
-        REQUEST.store(true, Release);
+        let who = target();
+        let look = current(who.session);
+        let eyes = look.is_none();
+        enqueue(who, look, false, eyes);
         emit("player_wear_requested", &[("why", "eye_colour".into())]);
     } else {
         emit("player_wear_saves_only", &[]);
@@ -204,21 +184,32 @@ fn player_wears_eye_child() -> bool {
         .is_some_and(|(w, _)| w.iter().any(|p| crate::add_items_logic::is_eye_child(p.item)))
 }
 
-pub fn request() {
-    RESTORE.store(false, Release);
+fn save_changes() -> bool {
     crate::body_shape::wear_save();
     crate::face_sculpt::wear_save();
     crate::fitness::wear_save();
-    crate::eye_colour::wear_save();
+    let eye_changed = crate::eye_colour::wear_save();
     crate::addon_host::panels_wear_save();
-    REQUEST.store(true, Release);
+    eye_changed
+}
+
+pub fn request() -> bool {
+    let who = target();
+    let Some(look) = current(who.session) else {
+        tell("Wear: the look is not ready yet. Nothing changed.", false);
+        return false;
+    };
+    save_changes();
+    crate::fitting::ask_in(who.session, crate::fitting::Op::Worn);
+    enqueue(who, Some(look), false, false);
     emit("player_wear_requested", &[]);
+    true
 }
 
 /// UI thread: what to show in the status line since the last call.
 /// A Wear is asked for or in flight (the appearance watcher leaves the player alone meanwhile).
 pub(crate) fn busy() -> bool {
-    REQUEST.load(Relaxed) || JOB.try_lock().map_or(true, |j| j.is_some())
+    REQUEST.try_lock().map_or(true, |q| q.is_some()) || JOB.try_lock().map_or(true, |j| j.is_some())
 }
 
 pub fn take_notes() -> Vec<(String, bool)> {
@@ -233,102 +224,50 @@ pub fn set_catalog(ids: impl Iterator<Item = u32>) {
     let _ = CATALOG.set(v);
 }
 
-/// Frame thread: the takeover's base look (what Undo / Redo / Reset / Keep leave the copy in). Optional: without it
-/// the copy's worn list is used. UNWIRED: needs one call in probe_live's takeover (see findings/CM-wear-on-player.md).
-#[allow(dead_code)]
-/// The base look last published (the menu marks those cards as worn); `None` before the first.
+pub fn session() -> u32 {
+    BASE.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+fn current(epoch: u32) -> Option<Outfit> {
+    let guard = BASE.lock().unwrap_or_else(|e| e.into_inner());
+    let b = guard.1.as_ref()?;
+    let s = crate::target::status();
+    (epoch != 0 && epoch == guard.0 && b.key == s.key()
+        && (b.stand == s.copy || b.stand == s.parlor))
+        .then(|| b.look.clone())
+}
+
 pub fn published_base() -> Option<Vec<u32>> {
-    BASE.try_lock().ok().and_then(|b| b.clone())
+    Some(current(session())?.pieces)
 }
 
-/// The base outfit variants last published (`BASE_VARS`).
-pub fn published_vars() -> Vec<(u32, u32)> {
-    BASE_VARS.try_lock().ok().map(|v| v.clone()).unwrap_or_default()
+pub fn apply_card(pieces: Vec<u32>) {
+    let who = target();
+    let variants = current(who.session).map_or_else(Vec::new, |b| b.variants);
+    who.apply(pieces, variants, false);
 }
 
-/// The base look last published combined with its variants (`DEFAULT_PACK` when no variant is set).
-pub fn published_pairs() -> Option<Vec<cac_core::Piece>> {
-    let base = BASE.try_lock().ok()?.clone()?;
-    let vars = BASE_VARS.try_lock().ok().map(|v| v.clone()).unwrap_or_default();
-    Some(
-        base.into_iter()
-            .map(|item| {
-                let pack = vars
-                    .iter()
-                    .find(|(i, _)| *i == item)
-                    .map(|(_, v)| *v)
-                    .filter(|v| *v != 0)
-                    .unwrap_or(cac_core::DEFAULT_PACK);
-                cac_core::Piece { item, pack }
-            })
-            .collect(),
-    )
+pub fn published_pairs(epoch: u32) -> Option<Vec<cac_core::Piece>> {
+    let Outfit { pieces, variants } = current(epoch)?;
+    Some(pieces.into_iter().map(|item| {
+        let pack = variants.iter().find(|(i, _)| *i == item).map(|(_, v)| *v).filter(|v| *v != 0).unwrap_or(cac_core::DEFAULT_PACK);
+        cac_core::Piece { item, pack }
+    }).collect())
 }
 
-/// UI thread: atomically publishes both base items and variants before `request()` (race-free quick-outfit apply).
-pub fn publish_base_and_vars(items: &[u32], vars: &[(u32, u32)]) {
-    let mut b = BASE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut v = BASE_VARS.lock().unwrap_or_else(|e| e.into_inner());
-    *b = Some(items.to_vec());
-    *v = vars.to_vec();
-    BASE_FOR.store(crate::preview_copy::COPY_PED.load(Acquire), Release);
-}
-
-/// Frame thread: the edited character's look book key and stand-in, before `publish_base`.
-pub fn set_look_key(key: u64, stand_in: usize) {
-    KEY.store(key, Relaxed);
-    BASE_FOR.store(stand_in, Relaxed);
-}
-
-/// The base last published for this stand-in, with its variants (a person's kept look, preview_copy).
 pub fn published_base_for(stand_in: usize) -> Option<(Vec<u32>, Vec<(u32, u32)>)> {
-    if stand_in == 0 || BASE_FOR.load(Relaxed) != stand_in {
-        return None;
-    }
-    let b = published_base()?;
-    let v = BASE_VARS.try_lock().ok().map(|v| v.clone()).unwrap_or_default();
-    (BASE_FOR.load(Relaxed) == stand_in).then_some((b, v))
+    let guard = BASE.lock().ok()?;
+    let b = guard.1.as_ref()?;
+    (stand_in != 0 && stand_in == b.stand && b.key == crate::target::status().key()).then(|| (b.look.pieces.clone(), b.look.variants.clone()))
 }
 
-pub fn publish_base(look: &[u32]) {
-    let key = KEY.load(Relaxed);
-    if let Ok(mut s) = START.try_lock() {
-        if look.len() >= 4 && !s.iter().any(|(k, _)| *k == key) && s.len() < 8 {
-            let slots = crate::probe_logic::COPY_SLOTS.try_lock().map(|g| g.clone()).unwrap_or_default();
-            if slots.is_empty() || crate::fitness::has_valid_anatomy(&slots) {
-                s.push((key, look.to_vec()));
-            }
-        }
-    }
-    if let Ok(mut b) = BASE.try_lock() {
-        if b.as_deref() != Some(look) {
-            *b = Some(look.to_vec());
-        }
-    }
+pub fn publish(session: u32, stand: usize, key: u64, look: Option<(Vec<u32>, Vec<(u32, u32)>)>) {
+    let base = look.filter(|_| session != 0 && stand != 0).map(|(pieces, variants)| Published { stand, key, look: Outfit { pieces, variants } });
+    *BASE.lock().unwrap_or_else(|e| e.into_inner()) = (session, base);
 }
 
-/// Frame thread: the base's outfit variants (`Takeover::base_vars`).
-pub fn publish_vars(vars: &[(u32, u32)]) {
-    if let Ok(mut b) = BASE_VARS.try_lock() {
-        if b.as_slice() != vars {
-            *b = vars.to_vec();
-        }
-    }
-}
-
-/// The menu closed: a published base belongs to that session only.
 pub fn forget_base() {
-    if let Ok(mut b) = BASE.lock() {
-        *b = None;
-    }
-    if let Ok(mut v) = BASE_VARS.lock() {
-        v.clear();
-    }
-    if let Ok(mut s) = START.lock() {
-        s.clear();
-    }
-    BASE_FOR.store(0, Relaxed);
-    KEY.store(0, Relaxed);
+    *BASE.lock().unwrap_or_else(|e| e.into_inner()) = (0, None);
     LIVE_EYE_DONE.store(0, Relaxed);
 }
 
@@ -351,7 +290,7 @@ fn live_worn_items() -> Option<Vec<u32>> {
 fn live_eye_tick() {
     let model = crate::coll_dress::PLAYER_MODEL.load(Relaxed);
     let eye_on = crate::add_items::EYE_ON.load(Relaxed);
-    if model == 0 || !eye_on || LIVE_EYE_DONE.load(Relaxed) == model || REQUEST.load(Relaxed) {
+    if model == 0 || !eye_on || LIVE_EYE_DONE.load(Relaxed) == model {
         return;
     }
     let Some(me) = player() else { return };
@@ -384,9 +323,7 @@ fn live_eye_tick() {
         return;
     }
     LIVE_EYE_DONE.store(model, Relaxed);
-    LIVE_EYE_START.store(true, Release);
-    RESTORE.store(false, Release);
-    REQUEST.store(true, Release);
+    enqueue(target(), None, false, true);
     emit("player_wear_requested", &[("why", "eye_colour_at_load".into()), ("model", pl::hex64(model))]);
 }
 
@@ -428,9 +365,7 @@ struct Job {
     call_failed: Vec<u32>,
     /// Look pieces that are NOT persistent (not owned, refused, or no wardrobe): live look only.
     live_only: Vec<u32>,
-    /// The start outfit goes back (Reset after a Wear): no kept outfit's variants apply.
-    restore: bool,
-    /// Snapshot of `BASE_VARS` taken at `start()` so closing the menu mid-job cannot wipe kept-outfit variants.
+    whole: bool,
     base_vars: Vec<(u32, u32)>,
     /// Earliest timestamp when `live_begin` started waiting for `add_items::eye_wants_pending()` (bounded 2 s).
     eye_wait_since: Option<u64>,
@@ -474,7 +409,7 @@ pub(crate) fn blocked(me: H) -> Option<&'static str> {
             return Some(why);
         }
     }
-    if crate::model_swap::BUSY.load(Relaxed) {
+    if crate::model_swap::busy() {
         return Some("model_change");
     }
     None
@@ -542,37 +477,16 @@ fn load_wardrobe(inv: i32, male: bool) -> Result<Vec<Owned>, &'static str> {
     Ok(std::mem::take(&mut found[i].items))
 }
 
-/// The base look and where it came from.
-fn base_look(restore: bool) -> Option<(Vec<u32>, &'static str)> {
-    if LIVE_EYE_START.load(Acquire) {
-        return live_worn_items().map(|w| (w, "live_worn"));
+fn base_look(request: Request) -> Option<(Outfit, &'static str)> {
+    if request.eyes {
+        return Some((Outfit { pieces: live_worn_items()?, variants: Vec::new() }, "live_worn"));
     }
-    if restore {
-        let key = KEY.load(Relaxed);
-        if let Some(s) = START.lock().ok().and_then(|s| s.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())).filter(|s| !s.is_empty()) {
-            return Some((s, "start_outfit"));
-        }
-    }
-    if let Some(b) = BASE.lock().ok().and_then(|b| b.clone()).filter(|b| !b.is_empty()) {
-        // the base must be the edited character's: accept either the lead copy or the Mandy parlor copy
-        let bf = BASE_FOR.load(Relaxed);
-        if bf != 0 && bf != crate::preview_copy::COPY_PED.load(Acquire) && bf != crate::preview_copy::PARLOR_PED.load(Acquire) {
-            return None;
-        }
-        return Some((b, "takeover_base"));
-    }
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
-    if copy == 0 {
-        return None;
-    }
-    let r = pl::read_ped(&crate::live::ProcMem, base(), copy);
-    let worn = r.meta.and_then(|m| pl::read_worn(&crate::live::ProcMem, m).ok()).map(|(w, _)| pl::items_of(&w))?;
-    (!worn.is_empty()).then_some((worn, "copy_worn"))
+    Some((request.look.filter(|l| !l.pieces.is_empty())?, "takeover_base"))
 }
 
 /// The preview copy's worn list with each piece's slot (item, slot), for naming uncatalogued pieces; empty without a copy.
 pub fn copy_worn_slots() -> Vec<(u32, u32)> {
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = crate::target::status().copy;
     if copy == 0 {
         return Vec::new();
     }
@@ -580,7 +494,7 @@ pub fn copy_worn_slots() -> Vec<(u32, u32)> {
     r.meta.and_then(|m| pl::read_worn(&crate::live::ProcMem, m).ok()).map(|(w, _)| w.iter().map(|w| (w.item, w.cat)).collect()).unwrap_or_default()
 }
 
-fn start(now: u64, restore: bool) -> Option<Job> {
+fn start(now: u64, request: Request) -> Option<Job> {
     let Some(me) = player() else {
         emit("player_wear_refused", &[("why", "no_player".into())]);
         tell("Wear: no player character right now. Nothing changed.", false);
@@ -592,10 +506,14 @@ fn start(now: u64, restore: bool) -> Option<Job> {
         return None;
     }
     // the menu's target (target.rs): a person is dressed directly already; the other lead is dressed here
-    let target = crate::target::status().kind;
+    if request.target != target() {
+        tell("Wear: the character changed.", false);
+        return None;
+    }
+    let target = request.target.kind;
+    let whole = request.whole;
     if target.is_some_and(|k| k.is_npc()) {
-        RESTORE.store(false, Relaxed);
-        emit("target_wear_npc", &[("pieces", BASE.lock().ok().and_then(|b| b.as_ref().map(|b| b.len())).unwrap_or(0).to_string())]);
+        emit("target_wear_npc", &[("pieces", request.look.as_ref().map_or(0, |b| b.pieces.len()).to_string())]);
         tell("This person wears the look now and keeps it when the menu closes (people have no wardrobe to save it in).", true);
         return None;
     }
@@ -615,13 +533,13 @@ fn start(now: u64, restore: bool) -> Option<Job> {
     } else {
         (me, Who::Player, "")
     };
-    let Some((mut look, source)) = base_look(restore) else {
+    let Some((Outfit { pieces: mut look, variants: base_vars }, source)) = base_look(request) else {
         emit("player_wear_refused", &[("why", "no_base_look".into())]);
         tell("Wear: the look is not ready yet. Nothing changed.", false);
         return None;
     };
     // owner 12-13: the previous character's own pieces (stock tattoos, skin) do not carry over to the new character
-    if whom == Who::Player && source != "start_outfit" && source != "live_worn" {
+    if whom == Who::Player && source != "live_worn" {
         let copy_slots = copy_worn_slots();
         let off = crate::appearance::shed_now(&copy_slots);
         if !off.is_empty() {
@@ -638,9 +556,8 @@ fn start(now: u64, restore: bool) -> Option<Job> {
     // (only the lead whose character the Outfits table holds: never the other lead's Protagonist Swap settings)
     // (the menu-less eye dress puts back what is worn: no pick, no Protagonist Swap change)
     let swap = crate::outfits_logic::swap().filter(|s| source != "live_worn" && partner_lead.is_none_or(|l| l == s.lead));
-    let picked = pl::unpack_pick(pl::TAKEOVER_PICK.load(Relaxed)).map(|(_, i)| i);
+    let picked = crate::fitting::picked();
     if let Some((s, index)) = crate::outfits_logic::swap_pick(&crate::outfits_logic::snapshot().1, swap, &look, picked) {
-        RESTORE.store(false, Relaxed);
         let same = crate::pswap::settings::look(s.lead) == usize::from(index);
         crate::pswap::settings::set_look(s.lead, usize::from(index));
         if same {
@@ -653,8 +570,7 @@ fn start(now: u64, restore: bool) -> Option<Job> {
     // any other look over a Protagonist Swap character is a custom combination: with the title's wardrobe off,
     // Protagonist Swap would put the character's outfit back over it at the next dressing, so the wardrobe goes on
     // (Lucia: AUTO, her own body stays out; Jason: ON; the menu's ON in Protagonist Swap)
-    // (a Restore puts back how the session started: it changes no Protagonist Swap setting)
-    if let Some(s) = swap.filter(|_| source != "start_outfit") {
+    if let Some(s) = swap {
         use crate::pswap::settings::{self as ps, Wardrobe as W};
         if ps::wardrobe(s.lead) == W::Off {
             ps::set_wardrobe(s.lead, if s.lead == 0 { W::Auto } else { W::On });
@@ -662,10 +578,10 @@ fn start(now: u64, restore: bool) -> Option<Job> {
             tell(&format!("Now a custom outfit over {}: the title's wardrobe is on again, so it stays on.", s.name), true);
         }
     }
-    let pick = pl::unpack_pick(pl::TAKEOVER_PICK.load(Relaxed));
+    let pick = crate::fitting::picked();
     emit(
         "player_wear_base",
-        &[("source", source.into()), ("pieces", look.len().to_string()), ("pick_in_look", pick.is_some_and(|(_, i)| look.contains(&i)).to_string()), ("catalog", CATALOG.get().map_or(0, |c| c.len()).to_string())],
+        &[("source", source.into()), ("pieces", look.len().to_string()), ("pick_in_look", pick.is_some_and(|i| look.contains(&i)).to_string()), ("catalog", CATALOG.get().map_or(0, |c| c.len()).to_string())],
     );
     if CATALOG.get().is_none_or(|c| c.is_empty()) {
         emit("player_wear_refused", &[("why", "no_catalog".into())]);
@@ -674,7 +590,7 @@ fn start(now: u64, restore: bool) -> Option<Job> {
     }
     let ch = invoke(nat::GET_PERSCHAR_INDEX_FROM_PED_INDEX, &[who.0, who.1])
         .filter(|r| (r[0] | r[1]) != 0)
-        .and_then(|pc| invoke(nat::PERSCHAR_CHARACTER_HASH, &[pc[0], pc[1]]))
+        .and_then(|pc| invoke(nat::GET_PERSCHAR_INFO_HASH, &[pc[0], pc[1]]))
         .map_or(0, |r| r[0] as u32);
     // the other lead: by its model (checked in resolve_partner), never the played character's hash
     // owner 12-13: with Lucia playing Mandy (Protagonist Swap) the title answers hash 0; that read as male, Jason's
@@ -686,14 +602,14 @@ fn start(now: u64, restore: bool) -> Option<Job> {
     } else {
         wl::male_of_character(ch)
     };
-    if let Some(o) = invoke(nat::GET_STORY_OUTFIT, &[u64::from(if male { wl::CHAR_JASON } else { wl::CHAR_LUCIA })]).map(|r| r[0] as u32).filter(|o| *o != 0) {
+    if let Some(o) = invoke(nat::GET_PERSCHAR_OUTFIT, &[u64::from(if male { wl::CHAR_JASON } else { wl::CHAR_LUCIA })]).map(|r| r[0] as u32).filter(|o| *o != 0) {
         // read only: a mission outfit may win over the wardrobe the next time the title dresses the character (Kerosene)
         emit("player_wear_story_outfit", &[("outfit", pl::hex32(o))]);
     }
-    let inv = crate::target::call(nat::GET_INVENTORY_ID, &[who.0, who.1]).map_or(-1, |r| r[0] as u32 as i32);
+    let inv = nat::call(nat::GET_INVENTORY_ID, &[who.0, who.1]).map_or(-1, |r| r[0] as u32 as i32);
     if whom == Who::Partner {
         // CQ D7: stop if the other lead's inventory is the played character's (a fallback hit) or missing
-        let mine = crate::target::call(nat::GET_INVENTORY_ID, &[me.0, me.1]).map_or(-1, |r| r[0] as u32 as i32);
+        let mine = nat::call(nat::GET_INVENTORY_ID, &[me.0, me.1]).map_or(-1, |r| r[0] as u32 as i32);
         emit("player_wear_partner_inventory", &[("inv", inv.to_string()), ("player_inv", mine.to_string()), ("lead", name.into())]);
         if inv >= 0 && crate::target_logic::partner_inventory_ok(inv, mine).is_err() {
             emit("player_wear_refused", &[("why", "partner_inventory_is_players".into())]);
@@ -702,11 +618,10 @@ fn start(now: u64, restore: bool) -> Option<Job> {
         }
     }
     let wardrobe = if inv == -1 { Err("this ped has no inventory (model change?)") } else { load_wardrobe(inv, male) };
-    let base_vars = if source == "start_outfit" { Vec::new() } else { BASE_VARS.lock().map(|v| v.clone()).unwrap_or_default() };
     // never worn nude (owner 12-16): underwear for an uncovered chest or hips, as on the preview copy. Only on the live
     // look: the wardrobe plan and the worn base keep the look as chosen.
     let shown = crate::coll_dress::covered(&look);
-    let mut job = Job { me, who, whom, name, look: shown, inv, male, before: Vec::new(), plan: None, calls: Vec::new(), call_failed: Vec::new(), live_only: Vec::new(), restore: source == "start_outfit", base_vars, eye_wait_since: None, step: Step::Live, pairs: Vec::new() };
+    let mut job = Job { me, who, whom, name, look: shown, inv, male, before: Vec::new(), plan: None, calls: Vec::new(), call_failed: Vec::new(), live_only: Vec::new(), whole, base_vars, eye_wait_since: None, step: Step::Live, pairs: Vec::new() };
     match wardrobe {
         Ok(items) => match wl::plan(&items, &look, &in_catalog) {
             Ok(p) => {
@@ -749,24 +664,22 @@ pub fn tick() {
     live_eye_tick();
     let now = crate::preview_copy::now_ms();
     let Ok(mut slot) = JOB.try_lock() else { return };
-    if REQUEST.swap(false, AcqRel) {
-        let restore = RESTORE.swap(false, AcqRel);
+    let pending = REQUEST.try_lock().ok().and_then(|mut q| q.take());
+    if let Some(request) = pending {
         if slot.is_some() {
             emit("player_wear_busy", &[]);
-            LIVE_EYE_START.store(false, Release);
             tell("Wear: still wearing the last look.", false);
         } else {
-            *slot = start(now, restore);
-            LIVE_EYE_START.store(false, Release);
+            *slot = start(now, request);
         }
     }
     let Some(job) = slot.as_mut() else { return };
     // the other lead's ped is asked again every tick (Kerosene metaped.cpp: a ped streamed out under a pending request
     // crashed the title): gone or another ped now, the job stops; what the wardrobe took is kept by the title
-    let partner_gone = job.whom == Who::Partner && (!crate::preview_copy::exists(job.who) || crate::target::call(crate::target::nat::GET_PARTNER_PED, &[]).map(|r| (r[0], r[1])) != Some(job.who));
+    let partner_gone = job.whom == Who::Partner && (!crate::preview_copy::exists(job.who) || nat::call(nat::GET_PARTNER_PED, &[]).map(|r| (r[0], r[1])) != Some(job.who));
     if partner_gone {
         if let Some(c) = live_coll(job) {
-            release(c);
+            coll_dress::coll_release(c);
         }
         emit("player_wear_aborted", &[("why", "partner_gone".into()), ("calls_done", calls_done(job).to_string())]);
         tell(&format!("Wear stopped: {} left the world. Their wardrobe keeps what was saved so far.", job.name), false);
@@ -776,7 +689,7 @@ pub fn tick() {
     if let Some(why) = blocked(job.me) {
         // a guard came up midway: stop, say what is done (the equips so far are kept by the title)
         if let Some(c) = live_coll(job) {
-            release(c);
+            coll_dress::coll_release(c);
         }
         emit("player_wear_aborted", &[("why", why.into()), ("calls_done", calls_done(job).to_string())]);
         tell("Wear stopped: the title is busy (loading or a cutscene). Try again.", false);
@@ -845,26 +758,14 @@ fn step(j: &mut Job, now: u64) -> Option<bool> {
             None
         }
         Step::Live => live_begin(j, now),
-        Step::LiveWait { coll, key, since } => match invoke(nat::HAS_OUTFIT_REQUEST_LOADED, &[key.0, key.1]) {
-            None => {
-                release(coll);
-                emit("player_wear_live_failed", &[("why", "HAS_OUTFIT_REQUEST_LOADED refused by VISE".into())]);
-                Some(finish(j, false))
+        Step::LiveWait { coll, key, since } => {
+            let done = coll_dress::apply_poll(j.who, coll, key, since, now)?;
+            match &done {
+                Ok(()) => emit("player_wear_live_applied", &[("how", "request".into()), ("load_ms", now.saturating_sub(since).to_string())]),
+                Err(why) => emit("player_wear_live_failed", &[("why", pl::clean(why))]),
             }
-            Some(r) if r[0] as u32 != 0 => {
-                let applied = invoke(nat::APPLY_INVENTORY_ITEM_TO_PED, &[j.who.0, j.who.1, key.0, key.1, 0]);
-                release(coll);
-                let ok = applied.is_some_and(|r| r[0] as u32 != 0);
-                emit(if ok { "player_wear_live_applied" } else { "player_wear_live_failed" }, &[("how", "request".into()), ("load_ms", now.saturating_sub(since).to_string()), ("ret", applied.map_or("vise_refused".into(), |r| (r[0] as u32).to_string()))]);
-                Some(finish(j, ok))
-            }
-            Some(_) if now.saturating_sub(since) > LIVE_LOAD_MS => {
-                release(coll);
-                emit("player_wear_live_failed", &[("why", "the look did not load in 15 s".into())]);
-                Some(finish(j, false))
-            }
-            Some(_) => None,
-        },
+            Some(finish(j, done.is_ok()))
+        }
     }
 }
 
@@ -876,7 +777,7 @@ fn list(v: &[u32]) -> String {
 /// coll_dress does for the copy; without the request routine the force apply (Modmee apply_mode 0).
 fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
     let look = wl::live_look(&j.look);
-    let player_pairs = match capture(j.who) {
+    let player_pairs = match coll_dress::capture(j.who) {
         Ok(p) => p,
         Err(e) => {
             emit("player_wear_live_failed", &[("why", pl::clean(&e))]);
@@ -888,7 +789,6 @@ fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
         emit("player_wear_live_skipped", &[("why", "player variants unreadable".into())]);
         return Some(finish(j, false));
     }
-    // a kept outfit's own variants first (snapshotted at `start()`; none when the restore puts the start outfit back)
     let (mut pairs, known) = pl::with_vars_over(&look[..look.len().min(pl::COLL_MAX_ITEMS)], &j.base_vars, &player_pairs);
     pl::fix_fur_default_vars(&mut pairs, &crate::no_default_var);
     let body = Some(if j.male { cac_core::Gender::Male } else { cac_core::Gender::Female });
@@ -902,7 +802,7 @@ fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
             return None;
         }
     }
-    let c = match coll_new() {
+    let c = match coll_dress::coll_new() {
         Err(e) => {
             emit("player_wear_live_failed", &[("why", pl::clean(&e))]);
             return Some(finish(j, false));
@@ -917,7 +817,7 @@ fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
     for (item, var) in &mut pairs {
         match invoke(nat::INSERT_OUTFIT_COLLECTION_ITEM, &[u64::from(c), pl::coll_pair(*item, *var)]) {
             None => {
-                release(c);
+                coll_dress::coll_release(c);
                 emit("player_wear_live_failed", &[("why", "INSERT_OUTFIT_COLLECTION_ITEM refused by VISE".into())]);
                 return Some(finish(j, false));
             }
@@ -944,22 +844,21 @@ fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
             }
         }
     }
-    let whole = STRICT_UNTIL.swap(0, Relaxed) > crate::preview_copy::now_ms();
     j.pairs = pairs.iter().copied().filter(|(i, _)| !refused.contains(i)).collect();
     emit("player_wear_live_built", &[("pieces", pairs.len().to_string()), ("player_vars", known.to_string()), ("refused", refused.len().to_string()), ("refused_items", list(&refused))]);
-    if whole && !refused.is_empty() {
-        release(c);
+    if j.whole && !refused.is_empty() {
+        coll_dress::coll_release(c);
         emit("player_wear_live_failed", &[("why", "a saved outfit with refused pieces: what is worn stays".into())]);
         crate::log(&format!("saved_looks: not worn, the title refused {} of its {} pieces; what is worn stays", refused.len(), pairs.len()));
         return Some(finish(j, false));
     }
     if refused.len() >= pairs.len() {
-        release(c);
+        coll_dress::coll_release(c);
         emit("player_wear_live_failed", &[("why", "every piece refused".into())]);
         return Some(finish(j, false));
     }
-    if pl::own_pieces_lost(pl::OWN_MODEL_LOOKS.load(Relaxed), pairs.len() as u32, refused.len() as u32) {
-        release(c);
+    if pl::own_pieces_lost(crate::model_swap::playing_other(), pairs.len() as u32, refused.len() as u32) {
+        coll_dress::coll_release(c);
         emit("player_wear_live_failed", &[("why", "model own pieces refused".into())]);
         return Some(finish(j, false));
     }
@@ -967,33 +866,21 @@ fn live_begin(j: &mut Job, now: u64) -> Option<bool> {
         // Publish OWNERS_OUTFIT before OUTFIT_REQUEST so pswap's outfit_entered hook lets our Wear look pass through.
         crate::appearance::note_worn(&j.pairs);
     }
-    let b = base();
-    if b != 0 && site_ok(b, &S_OUTFIT_REQUEST) {
-        let (done, failed) = ([0u64; 4], [0u64; 4]);
-        // SAFETY: the title's outfit request (bytes checked), a live collection id, two zeroed delegate blocks (Modmee
-        // internal_request, as coll_dress); guarded.
-        let f: extern "win64" fn(u32, i32, *const u64, *const u64) -> u8 = unsafe { std::mem::transmute(b + S_OUTFIT_REQUEST.rva) };
-        let Ok(rq) = crate::guard::guarded(|| f(c, OWNER_SCRIPT, done.as_ptr(), failed.as_ptr())) else {
-            release(c);
-            emit("player_wear_live_failed", &[("why", "OUTFIT_REQUEST faulted".into())]);
-            return Some(finish(j, false));
-        };
-        let key = invoke(nat::GET_APPEARANCE_OF_OUTFIT_COLLECTION, &[u64::from(c)]).and_then(|r| pl::coll_key(r[0], r[1]));
-        if let Some(key) = key {
-            emit("player_wear_live_requested", &[("request", rq.to_string())]);
-            j.step = Step::LiveWait { coll: c, key, since: now };
-            return None;
+    match coll_dress::apply_begin(c, j.who) {
+        Ok(coll_dress::Apply::Wait { coll, key, request }) => {
+            emit("player_wear_live_requested", &[("request", request.to_string())]);
+            j.step = Step::LiveWait { coll, key, since: now };
+            None
         }
-        emit("player_wear_live_no_key", &[("request", rq.to_string())]);
+        Ok(coll_dress::Apply::Done(ok)) => {
+            emit(if ok { "player_wear_live_applied" } else { "player_wear_live_failed" }, &[("how", "force".into())]);
+            Some(finish(j, ok))
+        }
+        Err(why) => {
+            emit("player_wear_live_failed", &[("why", pl::clean(&why))]);
+            Some(finish(j, false))
+        }
     }
-    let ov = invoke(nat::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL, &[u64::from(c), 0, j.who.0, j.who.1, 0, 0, 0]);
-    let ok = match ov {
-        Some(r) if r[0] as u32 != 0 => true,
-        _ => invoke(nat::FORCE_APPLY_OUTFIT_FROM_COLL, &[u64::from(c), 0, j.who.0, j.who.1, 0]).is_some_and(|r| r[0] as u32 != 0),
-    };
-    release(c);
-    emit(if ok { "player_wear_live_applied" } else { "player_wear_live_failed" }, &[("how", "force".into())]);
-    Some(finish(j, ok))
 }
 
 /// The end of a job: one summary line and one status line for the menu. `live` = the live look went on.
@@ -1029,63 +916,6 @@ fn finish(j: &mut Job, live: bool) -> bool {
         (false, _, false) => tell("Wear failed: nothing could go on. See the log.", false),
     }
     persistent || live
-}
-
-// ------------------------------------------------------------------------------------------ collections (coll_dress)
-
-fn coll_new() -> Result<Option<u32>, String> {
-    let r = invoke(nat::REQUEST_OUTFIT_COLLECTION, &[]).ok_or("REQUEST_OUTFIT_COLLECTION refused by VISE")?;
-    let c = r[0] as u32;
-    Ok(pl::coll_valid(c).then_some(c))
-}
-
-fn release(c: u32) {
-    if pl::coll_valid(c) {
-        let _ = invoke(nat::RELEASE_OUTFIT_COLLECTION, &[u64::from(c)]);
-    }
-}
-
-/// The collection's (item, variant) pairs under the title's outfit lock (as coll_dress `coll_items`; Modmee).
-fn coll_items(c: u32) -> Option<Vec<(u32, u32)>> {
-    let b = base();
-    if b == 0 || !site_ok(b, &S_OUTFIT_LOOKUP) || !site_ok(b, &S_LOCK_ENTER) || !site_ok(b, &S_LOCK_LEAVE) {
-        return None;
-    }
-    // SAFETY: the title's routines, first bytes checked above; every call guarded.
-    let enter: extern "win64" fn(usize) = unsafe { std::mem::transmute(b + S_LOCK_ENTER.rva) };
-    let leave: extern "win64" fn(usize) = unsafe { std::mem::transmute(b + S_LOCK_LEAVE.rva) };
-    let lookup: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(b + S_OUTFIT_LOOKUP.rva) };
-    let lock = b + RVA_OUTFIT_LOCK;
-    crate::guard::guarded(|| enter(lock)).ok()?;
-    let e = crate::guard::guarded(|| lookup(c)).unwrap_or(0);
-    let mut out = None;
-    if e >= 0x10000 {
-        if let (Some(n), Some(p)) = (crate::mem::u32(e + OUTFIT_ITEM_COUNT), rd(e + OUTFIT_ITEMS)) {
-            let n = (n as usize).min(pl::COLL_MAX_ITEMS);
-            let mut raw = vec![0u8; n * 8];
-            if n == 0 || crate::mem::bytes(p, &mut raw) {
-                out = Some(raw.chunks_exact(8).map(|k| (u32::from_le_bytes([k[0], k[1], k[2], k[3]]), u32::from_le_bytes([k[4], k[5], k[6], k[7]]))).collect());
-            }
-        }
-    }
-    let _ = crate::guard::guarded(|| leave(lock));
-    out
-}
-
-/// The player's own pairs (its variants). Err: a native refused.
-fn capture(me: H) -> Result<Vec<(u32, u32)>, String> {
-    let Some(c) = coll_new()? else { return Ok(Vec::new()) };
-    let ok = invoke(nat::COPY_PED_OUTFIT_TO_COLLECTION, &[me.0, me.1, u64::from(c)]);
-    let items = match ok {
-        None => {
-            release(c);
-            return Err("COPY_PED_OUTFIT_TO_COLLECTION refused by VISE".into());
-        }
-        Some(r) if r[0] as u32 != 0 => coll_items(c).unwrap_or_default(),
-        Some(_) => Vec::new(),
-    };
-    release(c);
-    Ok(items)
 }
 
 /// True when any active save/load memory signal is non-zero (`SIG_AUTOSAVE` is sticky after the first autosave and is

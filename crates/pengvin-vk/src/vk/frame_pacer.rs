@@ -18,7 +18,8 @@ use std::ptr::null;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use pengvin_probe::Mutex;
+use pengvin_probe::{Mutex, MutexGuard};
+use super::{Submission, SubmitBatch, VkQueueHandle};
 use smallvec::SmallVec;
 
 use super::context::VkContext;
@@ -103,9 +104,9 @@ fn supported(ctx: &VkContext) -> bool {
         && super::shown::device_domains(ctx).contains(&VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR)
         && ctx.host_query_reset
         && ctx.dev.reset_query_pool.is_some()
-        && (36..=64).contains(&ctx.graphics_timestamp_valid_bits)
-        && ctx.timestamp_period_ns.is_finite()
-        && ctx.timestamp_period_ns > 0.0
+        && (36..=64).contains(&ctx.timestamp_bits(ctx.graphics_queue().family()))
+        && ctx.properties.limits.timestamp_period.is_finite()
+        && ctx.properties.limits.timestamp_period > 0.0
 }
 
 fn pacer(ctx: &'static VkContext) -> Option<&'static GpuPacer> {
@@ -162,23 +163,10 @@ pub(crate) fn end_frame(ctx: &'static VkContext) {
     }
 }
 
-/// Instrument a `vkQueueSubmit2` on `graphics_queue` when the title-frame GPU pacer is active.
-///
-/// # Safety
-/// Caller must hold `ctx.graphics_queue().lock()` and provide valid Vulkan `submits` and `fence`.
-pub unsafe fn submit2(
+pub(super) fn submit_marked(
     ctx: &VkContext,
-    queue: VkQueue,
-    submits: &[VkSubmitInfo2],
-    fence: VkFence,
-) -> VkResult {
-    unsafe { submit_marked(ctx, queue, submits, fence, false) }
-}
-
-pub(super) unsafe fn submit_marked(
-    ctx: &VkContext,
-    queue: VkQueue,
-    submits: &[VkSubmitInfo2],
+    queue: &MutexGuard<'_, VkQueue>,
+    submits: &[Submission<'_>],
     fence: VkFence,
     composition: bool,
 ) -> VkResult {
@@ -187,20 +175,15 @@ pub(super) unsafe fn submit_marked(
             if let Some(Some(p)) = PACER.get()
                 && std::ptr::eq(p.ctx, ctx)
             {
-                return unsafe { p.submit2(queue, submits, fence, composition) };
+                return p.submit2(queue, submits, fence, composition);
             }
         }
-        WAIT if submits.iter().any(|s| s.commandBufferInfoCount != 0)
-            && submits.iter().all(|s| s.flags == 0) =>
-        {
+        WAIT if submits.iter().any(|s| !s.cmds.is_empty()) => {
             if let Some(Some(c)) = COMPLETION.get()
                 && std::ptr::eq(c.ctx, ctx)
             {
                 let value = c.submitted.load(Ordering::Relaxed) + 1;
-                let mut wrapped = SmallVec::<[VkSubmitInfo2; 4]>::from_slice(submits);
-                let result = unsafe {
-                    submit_signaling(ctx, queue, &mut wrapped, fence, c.semaphore, value)
-                };
+                let result = VkQueueHandle::issue(ctx, queue, submits, fence, Some((c.semaphore, value)));
                 if result == VK_SUCCESS {
                     c.submitted.store(value, Ordering::Release);
                 }
@@ -209,41 +192,7 @@ pub(super) unsafe fn submit_marked(
         }
         _ => (),
     }
-    unsafe { (ctx.dev.queue_submit2)(queue, submits.len() as u32, submits.as_ptr(), fence) }
-}
-
-unsafe fn submit_signaling(
-    ctx: &VkContext,
-    queue: VkQueue,
-    wrapped: &mut [VkSubmitInfo2],
-    fence: VkFence,
-    semaphore: VkSemaphore,
-    signal_value: u64,
-) -> VkResult {
-    let last = wrapped
-        .iter_mut()
-        .rfind(|s| s.commandBufferInfoCount != 0)
-        .unwrap();
-    let mut signals = SmallVec::<[VkSemaphoreSubmitInfo; 4]>::new();
-    if last.signalSemaphoreInfoCount != 0 {
-        signals.extend_from_slice(unsafe {
-            std::slice::from_raw_parts(
-                last.pSignalSemaphoreInfos,
-                last.signalSemaphoreInfoCount as usize,
-            )
-        });
-    }
-    signals.push(VkSemaphoreSubmitInfo {
-        sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        pNext: null(),
-        semaphore,
-        value: signal_value,
-        stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        deviceIndex: 0,
-    });
-    last.signalSemaphoreInfoCount = signals.len() as u32;
-    last.pSignalSemaphoreInfos = signals.as_ptr();
-    unsafe { (ctx.dev.queue_submit2)(queue, wrapped.len() as u32, wrapped.as_ptr(), fence) }
+    VkQueueHandle::issue(ctx, queue, submits, fence, None)
 }
 
 /// Instrument a Vulkan 1.0 `vkQueueSubmit` on `graphics_queue` (used by AMD's FSR FG swapchain callback)
@@ -254,20 +203,21 @@ unsafe fn submit_signaling(
 /// Caller must hold `ctx.graphics_queue().lock()` and provide valid `VkSubmitInfo` array and `fence`.
 pub(crate) unsafe fn submit1(
     ctx: &VkContext,
-    queue: VkQueue,
+    queue: &MutexGuard<'_, VkQueue>,
     count: u32,
     submits: *const VkSubmitInfo,
     fence: VkFence,
     raw_submit: unsafe extern "system" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult,
 ) -> VkResult {
     if !is_active() || count == 0 || submits.is_null() {
-        return unsafe { raw_submit(queue, count, submits.cast(), fence) };
+        return unsafe { raw_submit(**queue, count, submits.cast(), fence) };
     }
     let slice = unsafe { std::slice::from_raw_parts(submits, count as usize) };
     let Some(translated) = (unsafe { translate_submit_info(slice) }) else {
-        return unsafe { raw_submit(queue, count, submits.cast(), fence) };
+        return unsafe { raw_submit(**queue, count, submits.cast(), fence) };
     };
-    unsafe { submit2(ctx, queue, &translated.submits, fence) }
+    let batches: SmallVec<[_; 4]> = translated.iter().map(SubmitBatch::view).collect();
+    submit_marked(ctx, queue, &batches, fence, false)
 }
 
 /// Calibrated GPU-to-host clock mapping (identical EMA drift model to Mesa `vk_frame_pacer_calibrate`).
@@ -431,9 +381,9 @@ struct PacerState {
 
 struct GpuPacer {
     ctx: &'static VkContext,
-    _cmd_pool: VkCommandPool,
-    query_pool: VkQueryPool,
-    cmd_buffers: Vec<VkCommandBuffer>,
+    _cmd_pool: super::commands::CommandPool<'static>,
+    query_pool: super::Timestamps,
+    cmd_buffers: [VkCommandBuffer; MAX_QUERIES],
     semaphore: VkSemaphore,
     state: Mutex<PacerState>,
     controller: Mutex<Controller>,
@@ -455,118 +405,35 @@ impl GpuPacer {
             tracing::warn!(
                 calibrated = ctx.extensions.calibrated_timestamps,
                 host_query_reset = ctx.host_query_reset,
-                gfx_ts_bits = ctx.graphics_timestamp_valid_bits,
-                period = ctx.timestamp_period_ns,
+                gfx_ts_bits = ctx.timestamp_bits(ctx.graphics_queue().family()),
+                period = ctx.properties.limits.timestamp_period,
                 "GPU-Timed: unavailable on this Vulkan device"
             );
             return None;
         }
         let reset_query_pool = ctx.dev.reset_query_pool?;
-        let family = ctx.graphics_queue().family();
+        Self::record(ctx, reset_query_pool).map_err(|e| {
+            tracing::warn!(?e, "title-frame GPU pacer: timestamp setup failed");
+        }).ok()
+    }
 
-        let pool_ci = VkCommandPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            pNext: null(),
-            flags: 0,
-            queueFamilyIndex: family,
-        };
-        let mut cmd_pool = VK_NULL_HANDLE;
-        let res =
-            unsafe { (ctx.dev.create_command_pool)(ctx.device, &pool_ci, null(), &mut cmd_pool) };
-        if res != VK_SUCCESS {
-            tracing::warn!(res, "title-frame GPU pacer: vkCreateCommandPool failed");
-            return None;
-        }
-
-        let qp_ci = VkQueryPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            pNext: null(),
-            flags: 0,
-            queryType: VK_QUERY_TYPE_TIMESTAMP,
-            queryCount: MAX_QUERIES as u32,
-            pipelineStatistics: 0,
-        };
-        let mut query_pool = VK_NULL_HANDLE;
-        let res =
-            unsafe { (ctx.dev.create_query_pool)(ctx.device, &qp_ci, null(), &mut query_pool) };
-        if res != VK_SUCCESS {
-            unsafe { (ctx.dev.destroy_command_pool)(ctx.device, cmd_pool, null()) };
-            tracing::warn!(res, "title-frame GPU pacer: vkCreateQueryPool failed");
-            return None;
-        }
-        unsafe { reset_query_pool(ctx.device, query_pool, 0, MAX_QUERIES as u32) };
-
-        let alloc_info = VkCommandBufferAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            pNext: null(),
-            commandPool: cmd_pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            commandBufferCount: MAX_QUERIES as u32,
-        };
-        let mut cmd_buffers = vec![0usize as VkCommandBuffer; MAX_QUERIES];
-        let res = unsafe {
-            (ctx.dev.allocate_command_buffers)(ctx.device, &alloc_info, cmd_buffers.as_mut_ptr())
-        };
-        if res != VK_SUCCESS {
-            unsafe {
-                (ctx.dev.destroy_query_pool)(ctx.device, query_pool, null());
-                (ctx.dev.destroy_command_pool)(ctx.device, cmd_pool, null());
-            }
-            tracing::warn!(
-                res,
-                "title-frame GPU pacer: vkAllocateCommandBuffers failed"
-            );
-            return None;
-        }
-
-        let begin_info = VkCommandBufferBeginInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            pNext: null(),
-            flags: 0,
-            pInheritanceInfo: null(),
-        };
+    fn record(ctx: &'static VkContext, reset: PFN_vkResetQueryPool) -> Result<Self, super::VkError> {
+        let (cmd_pool, cmd_buffers) = ctx.commands::<MAX_QUERIES>(ctx.graphics_queue(), 0)?;
+        let mut query_pool = super::Timestamps::new(ctx, MAX_QUERIES as u32)?;
+        query_pool.reset(reset);
         for (idx, &cmd) in cmd_buffers.iter().enumerate() {
             let stage = if idx % 2 == 0 {
                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
             } else {
                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT
             };
-            let ok = unsafe {
-                (ctx.dev.begin_command_buffer)(cmd, &begin_info) == VK_SUCCESS && {
-                    (ctx.dev.cmd_write_timestamp2)(cmd, stage, query_pool, idx as u32);
-                    (ctx.dev.end_command_buffer)(cmd) == VK_SUCCESS
-                }
-            };
-            if !ok {
-                unsafe {
-                    (ctx.dev.destroy_query_pool)(ctx.device, query_pool, null());
-                    (ctx.dev.destroy_command_pool)(ctx.device, cmd_pool, null());
-                }
-                tracing::warn!(
-                    idx,
-                    "title-frame GPU pacer: failed to pre-record timestamp command buffer"
-                );
-                return None;
-            }
+            ctx.begin_commands(cmd, 0)?;
+            unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, stage, query_pool.raw, idx as u32) };
+            super::VkError::check("vkEndCommandBuffer", unsafe { (ctx.dev.end_command_buffer)(cmd) })?;
         }
-
-        let semaphore = match ctx.create_timeline_semaphore(0) {
-            Ok(s) => s,
-            Err(e) => {
-                unsafe {
-                    (ctx.dev.destroy_query_pool)(ctx.device, query_pool, null());
-                    (ctx.dev.destroy_command_pool)(ctx.device, cmd_pool, null());
-                }
-                tracing::warn!(
-                    ?e,
-                    "title-frame GPU pacer: create_timeline_semaphore failed"
-                );
-                return None;
-            }
-        };
-
-        let calibration = Calibration::new(0, 0, f64::from(ctx.timestamp_period_ns));
-        Some(Self {
+        let semaphore = ctx.create_timeline_semaphore(0)?;
+        let calibration = Calibration::new(0, 0, f64::from(ctx.properties.limits.timestamp_period));
+        Ok(Self {
             ctx,
             _cmd_pool: cmd_pool,
             query_pool,
@@ -604,14 +471,14 @@ impl GpuPacer {
             let Some(reset) = self.ctx.dev.reset_query_pool else {
                 return false;
             };
-            unsafe { reset(self.ctx.device, self.query_pool, 0, MAX_QUERIES as u32) };
+            unsafe { reset(self.ctx.device, self.query_pool.raw, 0, MAX_QUERIES as u32) };
             st.queries.clear();
             st.next_query = 0;
         }
         let Some((dev_ts, host_ts)) = read_calibrated_pair(self.ctx) else {
             return false;
         };
-        st.calibration = Calibration::new(dev_ts, host_ts, f64::from(self.ctx.timestamp_period_ns));
+        st.calibration = Calibration::new(dev_ts, host_ts, f64::from(self.ctx.properties.limits.timestamp_period));
         st.active_frame = Some(FrameRecord::default());
         st.edges = self.ctx.host().gfx11_0() || self.ctx.radeon_8060s();
         st.enabled = true;
@@ -650,20 +517,16 @@ impl GpuPacer {
         }
     }
 
-    unsafe fn submit2(
+    fn submit2(
         &self,
-        queue: VkQueue,
-        submits: &[VkSubmitInfo2],
+        queue: &MutexGuard<'_, VkQueue>,
+        submits: &[Submission<'_>],
         fence: VkFence,
         composition: bool,
     ) -> VkResult {
-        let raw = || unsafe {
-            (self.ctx.dev.queue_submit2)(queue, submits.len() as u32, submits.as_ptr(), fence)
-        };
-        let pairs = submits
-            .iter()
-            .filter(|s| s.commandBufferInfoCount != 0)
-            .count();
+        let raw = || VkQueueHandle::issue(self.ctx, queue, submits, fence, None);
+        let work = || submits.iter().filter(|s| !s.cmds.is_empty());
+        let pairs = work().count();
         if pairs == 0 {
             return raw();
         }
@@ -682,7 +545,6 @@ impl GpuPacer {
         if frame.incomplete
             || frame.pairs + pairs > MAX_SUBMISSIONS / 2
             || st.queries.len() + pairs > MAX_SUBMISSIONS
-            || submits.iter().any(|s| s.flags != 0)
         {
             frame.incomplete = true;
             st.active_frame = Some(frame);
@@ -694,56 +556,29 @@ impl GpuPacer {
             frame.composition = Some(frame.pairs + pairs - 1);
         }
         let signal_value = st.semaphore_value + 1;
-        let mut wrapped = SmallVec::<[VkSubmitInfo2; 4]>::from_slice(submits);
-        let total = submits
-            .iter()
-            .map(|s| s.commandBufferInfoCount as usize)
-            .sum::<usize>();
-        let mut cmds =
-            SmallVec::<[VkCommandBufferSubmitInfo; 16]>::with_capacity(total + 2 * pairs);
-        let mut next = st.next_query;
-        let timestamp = |idx: u32| VkCommandBufferSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            pNext: null(),
-            commandBuffer: self.cmd_buffers[idx as usize],
-            deviceMask: 0,
-        };
-        for batch in wrapped.iter_mut().filter(|s| s.commandBufferInfoCount != 0) {
-            let original = unsafe {
-                std::slice::from_raw_parts(
-                    batch.pCommandBufferInfos,
-                    batch.commandBufferInfoCount as usize,
-                )
-            };
+        let total = work().map(|s| s.cmds.len()).sum::<usize>();
+        let mut cmds = SmallVec::<[_; 16]>::with_capacity(total + 2 * pairs);
+        let timestamp = |idx| VkCommandBufferSubmitInfo::command(self.cmd_buffers[idx]);
+        for (i, batch) in work().enumerate() {
+            let next = (st.next_query as usize + 2 * i) % MAX_QUERIES;
             cmds.push(timestamp(next));
-            cmds.extend_from_slice(original);
+            cmds.extend_from_slice(batch.cmds);
             cmds.push(timestamp(next + 1));
-            next = (next + 2) % MAX_QUERIES as u32;
         }
         let mut remaining = cmds.as_slice();
-        for batch in wrapped.iter_mut().filter(|s| s.commandBufferInfoCount != 0) {
-            batch.commandBufferInfoCount += 2;
-            batch.pCommandBufferInfos = remaining.as_ptr();
-            remaining = &remaining[batch.commandBufferInfoCount as usize..];
+        let mut wrapped = SmallVec::<[_; 4]>::from_slice(submits);
+        for batch in wrapped.iter_mut().filter(|s| !s.cmds.is_empty()) {
+            (batch.cmds, remaining) = remaining.split_at(batch.cmds.len() + 2);
         }
         let submit_ts = crate::frame::monotonic_ns();
-        let result = unsafe {
-            submit_signaling(
-                self.ctx,
-                queue,
-                &mut wrapped,
-                fence,
-                self.semaphore,
-                signal_value,
-            )
-        };
+        let result = VkQueueHandle::issue(self.ctx, queue, &wrapped, fence, Some((self.semaphore, signal_value)));
         if result == VK_SUCCESS {
-            for batch in submits.iter().filter(|s| s.commandBufferInfoCount != 0) {
+            for batch in work() {
                 let query_idx = st.next_query;
                 st.queries.push_back(QuerySlot {
                     query_idx,
                     submit_ts,
-                    cmds: batch.commandBufferInfoCount,
+                    cmds: batch.cmds.len() as u32,
                 });
                 st.next_query = (query_idx + 2) % MAX_QUERIES as u32;
             }
@@ -795,21 +630,9 @@ impl GpuPacer {
                 let count = remaining.len().min(MAX_QUERIES - start as usize);
                 let (run, rest) = remaining.split_at_mut(count);
                 if valid {
-                    let result = unsafe {
-                        (self.ctx.dev.get_query_pool_results)(
-                            self.ctx.device,
-                            self.query_pool,
-                            start,
-                            count as u32,
-                            size_of_val(run),
-                            run.as_mut_ptr().cast(),
-                            size_of::<u64>() as VkDeviceSize,
-                            VK_QUERY_RESULT_64_BIT,
-                        )
-                    };
-                    valid = result == VK_SUCCESS;
+                    valid = self.query_pool.read(start, run, 0) == VK_SUCCESS;
                 }
-                unsafe { reset(self.ctx.device, self.query_pool, start, count as u32) };
+                unsafe { reset(self.ctx.device, self.query_pool.raw, start, count as u32) };
                 remaining = rest;
                 start = 0;
             }
@@ -822,7 +645,7 @@ impl GpuPacer {
                 continue;
             }
             let stamps = &mut gpu_ts[..frame.pairs * 2];
-            let bits = self.ctx.graphics_timestamp_valid_bits;
+            let bits = self.ctx.timestamp_bits(self.ctx.graphics_queue().family());
             if bits < 64 {
                 let now = crate::frame::monotonic_ns();
                 let half_wrap = (1u64 << (bits - 1)) as f64 * calibration.timestamp_period_ns;
@@ -891,7 +714,7 @@ impl GpuPacer {
                 let ticks = st.calibration.ticks_near(
                     dev_ts,
                     host_ts,
-                    self.ctx.graphics_timestamp_valid_bits,
+                    self.ctx.timestamp_bits(self.ctx.graphics_queue().family()),
                 );
                 st.calibration.update(ticks, host_ts);
             }
@@ -1070,14 +893,6 @@ fn compute_frame_metrics(
     ))
 }
 
-/// Owned backing storage for a `VkSubmitInfo` → `VkSubmitInfo2` translation.
-struct TranslatedSubmits {
-    submits: Vec<VkSubmitInfo2>,
-    _waits: Vec<Vec<VkSemaphoreSubmitInfo>>,
-    _cmds: Vec<Vec<VkCommandBufferSubmitInfo>>,
-    _signals: Vec<Vec<VkSemaphoreSubmitInfo>>,
-}
-
 #[repr(C)]
 struct BaseInStructure {
     s_type: VkStructureType,
@@ -1087,12 +902,14 @@ struct BaseInStructure {
 /// Translate Vulkan 1.0 `VkSubmitInfo` batches into `VkSubmitInfo2`.
 /// Supports optional `VkTimelineSemaphoreSubmitInfo` in `pNext`; returns `None` if an unknown `pNext`
 /// struct is present so the caller can fall back safely to raw `vkQueueSubmit`.
-unsafe fn translate_submit_info(submits: &[VkSubmitInfo]) -> Option<TranslatedSubmits> {
-    let mut out_submits = Vec::with_capacity(submits.len());
-    let mut out_waits = Vec::with_capacity(submits.len());
-    let mut out_cmds = Vec::with_capacity(submits.len());
-    let mut out_signals = Vec::with_capacity(submits.len());
+unsafe fn translate_submit_info(submits: &[VkSubmitInfo]) -> Option<Vec<SubmitBatch>> {
+    unsafe fn list<'a, T>(_: &'a VkSubmitInfo, ptr: *const T, n: u32) -> Option<&'a [T]> {
+        if n == 0 { return Some(&[]); }
+        if ptr.is_null() { return None; }
+        Some(unsafe { std::slice::from_raw_parts(ptr, n as usize) })
+    }
 
+    let mut batches = Vec::with_capacity(submits.len());
     for s in submits {
         let mut timeline: Option<&VkTimelineSemaphoreSubmitInfo> = None;
         let mut next = s.pNext;
@@ -1108,118 +925,35 @@ unsafe fn translate_submit_info(submits: &[VkSubmitInfo]) -> Option<TranslatedSu
             }
         }
 
-        let wait_vals = timeline
-            .filter(|t| t.waitSemaphoreValueCount > 0 && !t.pWaitSemaphoreValues.is_null())
-            .map(|t| unsafe {
-                std::slice::from_raw_parts(
-                    t.pWaitSemaphoreValues,
-                    t.waitSemaphoreValueCount as usize,
+        let (waits, stages, cmds, signals) = unsafe {
+            (
+                list(s, s.pWaitSemaphores, s.waitSemaphoreCount)?,
+                list(s, s.pWaitDstStageMask, s.waitSemaphoreCount)?,
+                list(s, s.pCommandBuffers, s.commandBufferCount)?,
+                list(s, s.pSignalSemaphores, s.signalSemaphoreCount)?,
+            )
+        };
+        let (before, after) = match timeline {
+            Some(t) => unsafe {
+                (
+                    list(s, t.pWaitSemaphoreValues, t.waitSemaphoreValueCount).unwrap_or_default(),
+                    list(s, t.pSignalSemaphoreValues, t.signalSemaphoreValueCount).unwrap_or_default(),
                 )
-            });
-        let sig_vals = timeline
-            .filter(|t| t.signalSemaphoreValueCount > 0 && !t.pSignalSemaphoreValues.is_null())
-            .map(|t| unsafe {
-                std::slice::from_raw_parts(
-                    t.pSignalSemaphoreValues,
-                    t.signalSemaphoreValueCount as usize,
-                )
-            });
-
-        let mut waits = Vec::with_capacity(s.waitSemaphoreCount as usize);
-        if s.waitSemaphoreCount > 0 {
-            if s.pWaitSemaphores.is_null() || s.pWaitDstStageMask.is_null() {
-                return None;
-            }
-            let sems = unsafe {
-                std::slice::from_raw_parts(s.pWaitSemaphores, s.waitSemaphoreCount as usize)
-            };
-            let stages = unsafe {
-                std::slice::from_raw_parts(s.pWaitDstStageMask, s.waitSemaphoreCount as usize)
-            };
-            for (i, &semaphore) in sems.iter().enumerate() {
-                waits.push(VkSemaphoreSubmitInfo {
-                    sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                    pNext: null(),
-                    semaphore,
-                    value: wait_vals.and_then(|v| v.get(i).copied()).unwrap_or(0),
-                    stageMask: u64::from(stages[i]),
-                    deviceIndex: 0,
-                });
-            }
-        }
-
-        let mut cmds = Vec::with_capacity(s.commandBufferCount as usize);
-        if s.commandBufferCount > 0 {
-            if s.pCommandBuffers.is_null() {
-                return None;
-            }
-            let cbs = unsafe {
-                std::slice::from_raw_parts(s.pCommandBuffers, s.commandBufferCount as usize)
-            };
-            for &cb in cbs {
-                cmds.push(VkCommandBufferSubmitInfo {
-                    sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-                    pNext: null(),
-                    commandBuffer: cb,
-                    deviceMask: 0,
-                });
-            }
-        }
-
-        let mut signals = Vec::with_capacity(s.signalSemaphoreCount as usize);
-        if s.signalSemaphoreCount > 0 {
-            if s.pSignalSemaphores.is_null() {
-                return None;
-            }
-            let sems = unsafe {
-                std::slice::from_raw_parts(s.pSignalSemaphores, s.signalSemaphoreCount as usize)
-            };
-            for (i, &semaphore) in sems.iter().enumerate() {
-                signals.push(VkSemaphoreSubmitInfo {
-                    sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                    pNext: null(),
-                    semaphore,
-                    value: sig_vals.and_then(|v| v.get(i).copied()).unwrap_or(0),
-                    stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    deviceIndex: 0,
-                });
-            }
-        }
-
-        out_submits.push(VkSubmitInfo2 {
-            sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            pNext: null(),
-            flags: 0,
-            waitSemaphoreInfoCount: waits.len() as u32,
-            pWaitSemaphoreInfos: if waits.is_empty() {
-                null()
-            } else {
-                waits.as_ptr()
             },
-            commandBufferInfoCount: cmds.len() as u32,
-            pCommandBufferInfos: if cmds.is_empty() {
-                null()
-            } else {
-                cmds.as_ptr()
-            },
-            signalSemaphoreInfoCount: signals.len() as u32,
-            pSignalSemaphoreInfos: if signals.is_empty() {
-                null()
-            } else {
-                signals.as_ptr()
-            },
+            None => (&[][..], &[][..]),
+        };
+        let point = |i: usize, semaphore, values: &[u64]| {
+            VkSemaphoreSubmitInfo::point(semaphore, values.get(i).copied().unwrap_or(0))
+        };
+        batches.push(SubmitBatch {
+            waits: waits.iter().zip(stages).enumerate().map(|(i, (&semaphore, &stage))| {
+                VkSemaphoreSubmitInfo { stageMask: stage.into(), ..point(i, semaphore, before) }
+            }).collect(),
+            cmds: cmds.iter().copied().map(VkCommandBufferSubmitInfo::command).collect(),
+            signals: signals.iter().enumerate().map(|(i, &sem)| point(i, sem, after)).collect(),
         });
-        out_waits.push(waits);
-        out_cmds.push(cmds);
-        out_signals.push(signals);
     }
-
-    Some(TranslatedSubmits {
-        submits: out_submits,
-        _waits: out_waits,
-        _cmds: out_cmds,
-        _signals: out_signals,
-    })
+    Some(batches)
 }
 
 #[cfg(test)]

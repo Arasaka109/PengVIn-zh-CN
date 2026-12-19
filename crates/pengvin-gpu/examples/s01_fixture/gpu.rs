@@ -1,40 +1,21 @@
 //! Vulkan attachments and pipeline setup shared by the pixel audit examples.
-use pengvin_gpu::vk::ffi::*;
-use pengvin_gpu::vk::harness::STAGE_MESH;
-use pengvin_gpu::vk::{NativeImage, NativeImageDesc, VkContext, VkError, cmd_transition_image};
+use std::cell::{Ref, RefCell};
 
+use pengvin_gpu::vk::ffi::*;
+use pengvin_gpu::vk::harness::{Drawn, Shader, STAGE_MESH};
+use pengvin_gpu::vk::{
+    NativeImage, NativeImageDesc, VkBufferAlloc, VkContext, VkError, cmd_transition_image,
+};
+
+#[path = "../support/spirv.rs"]
+mod spv;
+
+pub(super) const SPACE_BASE: u64 = 0x1000_0000;
+pub(super) const ARGUMENTS: u64 = SPACE_BASE + 0x30000;
 pub(super) const FORMATS: [u32; 6] = [29, 28, 28, 28, 34, 28];
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct StencilFace {
-    fail: u32,
-    pass: u32,
-    depth_fail: u32,
-    compare: u32,
-    compare_mask: u32,
-    write_mask: u32,
-    reference: u32,
-}
-
-#[repr(C)]
-struct DepthState {
-    kind: VkStructureType,
-    next: *const std::ffi::c_void,
-    flags: u32,
-    test: u32,
-    write: u32,
-    compare: u32,
-    bounds: u32,
-    stencil: u32,
-    front: StencilFace,
-    back: StencilFace,
-    min: f32,
-    max: f32,
-}
-
-#[repr(C)]
-pub(super) struct IndirectInfo {
+struct IndirectInfo {
     pub(super) kind: u32,
     pub(super) next: *const std::ffi::c_void,
     pub(super) address: u64,
@@ -43,8 +24,8 @@ pub(super) struct IndirectInfo {
     pub(super) flags: u32,
     pub(super) draw_count: u32,
 }
-pub(super) type Indirect = unsafe extern "system" fn(VkCommandBuffer, *const IndirectInfo);
-pub(super) type Pipeline = (VkPipeline, VkPipelineLayout);
+type Indirect = unsafe extern "system" fn(VkCommandBuffer, *const IndirectInfo);
+pub(super) type Pipeline = Drawn;
 
 pub(super) struct Targets {
     pub(super) ctx: &'static VkContext,
@@ -56,6 +37,16 @@ pub(super) struct Targets {
 }
 
 impl Targets {
+    pub(super) fn area(&self) -> VkRect2D {
+        VkRect2D {
+            offset: VkOffset2D { x: 0, y: 0 },
+            extent: VkExtent2D {
+                width: self.width,
+                height: self.height,
+            },
+        }
+    }
+
     pub(super) fn new(ctx: &'static VkContext, width: u32, height: u32) -> Self {
         let colours: Vec<_> = FORMATS
             .iter()
@@ -73,13 +64,7 @@ impl Targets {
                     VK_IMAGE_VIEW_TYPE_2D,
                     img.format_info.vk_format,
                     VkComponentMapping::default(),
-                    VkImageSubresourceRange {
-                        aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        baseMipLevel: 0,
-                        levelCount: 1,
-                        baseArrayLayer: 0,
-                        layerCount: 1,
-                    },
+                    VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1),
                 )
                 .unwrap()
             })
@@ -147,35 +132,12 @@ impl Targets {
             ])
             .enumerate()
         {
-            let region = VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                bufferOffset: base + i as u64 * plane,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers {
-                    aspectMask: aspect,
-                    mipLevel: 0,
-                    baseArrayLayer: 0,
-                    layerCount: 1,
-                },
-                imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                imageExtent: VkExtent3D {
-                    width: self.width,
-                    height: self.height,
-                    depth: 1,
-                },
-            };
-            let copy = VkCopyImageToBufferInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                pNext: std::ptr::null(),
-                srcImage: image.image,
-                srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dstBuffer: back,
-                regionCount: 1,
-                pRegions: &region,
-            };
-            unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
+            let region = VkBufferImageCopy2::packed(
+                base + i as u64 * plane,
+                VkImageSubresourceLayers::single(aspect, 0, 0),
+                [self.width, self.height, 1],
+            );
+            unsafe { ctx.image_to_buffer(cmd, (image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), back, &[region]) };
         }
     }
 }
@@ -187,6 +149,225 @@ impl Drop for Targets {
         }
     }
 }
+
+pub(super) struct Readback {
+    ctx: &'static VkContext,
+    buffer: RefCell<Option<VkBufferAlloc>>,
+}
+
+impl Readback {
+    pub(super) fn new(ctx: &'static VkContext) -> Self {
+        Self {
+            ctx,
+            buffer: RefCell::new(None),
+        }
+    }
+
+    pub(super) fn at_least(&self, bytes: u64) -> Result<Ref<'_, VkBufferAlloc>, VkError> {
+        let mut slot = self.buffer.borrow_mut();
+        if slot.as_ref().is_none_or(|b| b.size < bytes) {
+            *slot = None;
+            let usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            let make = |props| self.ctx.create_buffer(bytes, usage, props, false);
+            *slot = Some(make(host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT).or_else(|_| make(host))?);
+        }
+        drop(slot);
+        Ok(Ref::map(self.buffer.borrow(), |b| b.as_ref().unwrap()))
+    }
+}
+
+pub(super) struct Queries {
+    ctx: &'static VkContext,
+    pub(super) pool: VkQueryPool,
+    count: u32,
+}
+
+impl Queries {
+    pub(super) fn new(
+        ctx: &'static VkContext,
+        kind: u32,
+        count: u32,
+        statistics: VkFlags,
+    ) -> Result<Self, VkError> {
+        let info = VkQueryPoolCreateInfo {
+            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            queryType: kind,
+            queryCount: count,
+            pipelineStatistics: statistics,
+        };
+        let mut pool = VK_NULL_HANDLE;
+        VkError::check("vkCreateQueryPool", unsafe {
+            (ctx.dev.create_query_pool)(ctx.device, &info, std::ptr::null(), &mut pool)
+        })?;
+        Ok(Self { ctx, pool, count })
+    }
+
+    pub(super) fn reset(&self, cmd: VkCommandBuffer) {
+        unsafe { (self.ctx.dev.cmd_reset_query_pool)(cmd, self.pool, 0, self.count) };
+    }
+
+    pub(super) fn read(&self, out: &mut [u64], stride: u64) -> Result<(), VkError> {
+        let flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+        let (ctx, size) = (self.ctx, std::mem::size_of_val(out));
+        VkError::check("vkGetQueryPoolResults", unsafe {
+            (ctx.dev.get_query_pool_results)(ctx.device, self.pool, 0, self.count, size, out.as_mut_ptr().cast(), stride, flags)
+        })
+    }
+}
+
+impl Drop for Queries {
+    fn drop(&mut self) {
+        unsafe { (self.ctx.dev.destroy_query_pool)(self.ctx.device, self.pool, std::ptr::null()) };
+    }
+}
+
+pub(super) struct Draw<'a> {
+    pub(super) pipeline: &'a Pipeline,
+    pub(super) area: VkRect2D,
+    pub(super) push: [u32; 64],
+    pub(super) mask: u8,
+    pub(super) draws: u32,
+}
+
+pub(super) struct Commands {
+    pub(super) ctx: &'static VkContext,
+    set_mask: PFN_vkCmdSetQuadMaskPENGVIN,
+    indirect: Indirect,
+    pub(super) readback: Readback,
+}
+
+impl Commands {
+    pub(super) fn new(ctx: &'static VkContext) -> Result<Self, &'static str> {
+        let find = ctx.inst.get_device_proc_addr;
+        unsafe {
+            Ok(Self {
+                ctx,
+                readback: Readback::new(ctx),
+                set_mask: load_device_fn(find, ctx.device, c"vkCmdSetQuadMaskPENGVIN")
+                    .ok_or("hardware quad mask unavailable")?,
+                indirect: load_device_fn(find, ctx.device, c"vkCmdDrawMeshTasksIndirect2EXT")
+                    .ok_or("indirect mesh unavailable")?,
+            })
+        }
+    }
+
+    pub(super) fn render<'a>(
+        &self,
+        cmd: VkCommandBuffer,
+        targets: &Targets,
+        depth_clear: f32,
+        stencil: u32,
+        calls: impl IntoIterator<Item = Draw<'a>>,
+    ) {
+        let ctx = self.ctx;
+        let att =
+            |view: VkImageView, layout: VkImageLayout, clear: [f32; 4]| VkRenderingAttachmentInfo {
+                sType: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                pNext: std::ptr::null(),
+                imageView: view,
+                imageLayout: layout,
+                resolveMode: VK_RESOLVE_MODE_NONE,
+                resolveImageView: VK_NULL_HANDLE,
+                resolveImageLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+                loadOp: VK_ATTACHMENT_LOAD_OP_CLEAR,
+                storeOp: VK_ATTACHMENT_STORE_OP_STORE,
+                clearValue: VkClearValue {
+                    color: VkClearColorValue { float32: clear },
+                },
+            };
+        let colours: [VkRenderingAttachmentInfo; FORMATS.len()] = std::array::from_fn(|i| {
+            att(
+                targets.views[i],
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                [0.; 4],
+            )
+        });
+        let depth = att(
+            targets.depth.dsv_view.unwrap(),
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            [depth_clear, f32::from_bits(stencil), 0., 0.],
+        );
+        let rendering = VkRenderingInfo {
+            sType: VK_STRUCTURE_TYPE_RENDERING_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            renderArea: targets.area(),
+            layerCount: 1,
+            viewMask: 0,
+            colorAttachmentCount: colours.len() as u32,
+            pColorAttachments: colours.as_ptr(),
+            pDepthAttachment: &depth,
+            pStencilAttachment: &depth,
+        };
+
+        let args = IndirectInfo {
+            kind: 1_000_318_009, // VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR
+            next: std::ptr::null(),
+            address: pengvin_gpu::um::to_gpu_va(ARGUMENTS),
+            size: 12,
+            stride: 12,
+            flags: 8, // VK_ADDRESS_COMMAND_UNKNOWN_STORAGE_BUFFER_USAGE_BIT_KHR
+            draw_count: 1,
+        };
+        unsafe {
+            (ctx.dev.cmd_begin_rendering)(cmd, &rendering);
+            for Draw {
+                pipeline,
+                area,
+                push,
+                mask,
+                draws,
+            } in calls
+            {
+                let vp = VkViewport {
+                    x: area.offset.x as f32,
+                    y: area.offset.y as f32 + area.extent.height as f32,
+                    width: area.extent.width as f32,
+                    height: -(area.extent.height as f32),
+                    minDepth: 0.0,
+                    maxDepth: 1.0,
+                };
+                let samples = (0..4).fold(0u64, |m, k| {
+                    if mask & (1 << k) == 0 {
+                        m
+                    } else {
+                        m | (0xffffu64 << (16 * k))
+                    }
+                });
+                (ctx.dev.cmd_set_viewport)(cmd, 0, 1, &vp);
+                (ctx.dev.cmd_set_scissor)(cmd, 0, 1, &area);
+                (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipeline);
+                (self.set_mask)(cmd, samples);
+                (ctx.dev.cmd_push_constants)(
+                    cmd,
+                    pipeline.layout(),
+                    VK_SHADER_STAGE_ALL,
+                    0,
+                    256,
+                    push.as_ptr().cast(),
+                );
+                for _ in 0..draws {
+                    (self.indirect)(cmd, &args);
+                }
+            }
+            (ctx.dev.cmd_end_rendering)(cmd);
+        }
+    }
+}
+
+pub(super) fn production(dir: &std::path::Path, stage: &str) -> Vec<u32> {
+    let bytes =
+        std::fs::read(dir.join(format!("production-{stage}.spv"))).expect("production export");
+    spv::words(&bytes)
+}
+
+pub(super) fn sha256(words: &[u32]) -> String {
+    spv::sha256(&spv::bytes(words))
+}
+
 pub(super) fn build_pipeline(
     ctx: &'static VkContext,
     targets: &Targets,
@@ -194,204 +375,10 @@ pub(super) fn build_pipeline(
     ps_words: &[u32],
     depth_compare: u32,
     stencil_reference: u32,
-) -> Result<(VkPipeline, VkPipelineLayout), VkError> {
-    let range = VkPushConstantRange {
-        stageFlags: VK_SHADER_STAGE_ALL,
-        offset: 0,
-        size: 256,
-    };
-    let linfo = VkPipelineLayoutCreateInfo {
-        sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        setLayoutCount: 0,
-        pSetLayouts: std::ptr::null(),
-        pushConstantRangeCount: 1,
-        pPushConstantRanges: &range,
-    };
-    let mut layout = VK_NULL_HANDLE;
-    VkError::check("vkCreatePipelineLayout", unsafe {
-        (ctx.dev.create_pipeline_layout)(ctx.device, &linfo, std::ptr::null(), &mut layout)
-    })?;
-    let mk_mod = |words: &[u32]| -> Result<VkShaderModule, VkError> {
-        let mi = VkShaderModuleCreateInfo {
-            sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            codeSize: std::mem::size_of_val(words),
-            pCode: words.as_ptr(),
-        };
-        let mut m = VK_NULL_HANDLE;
-        VkError::check("vkCreateShaderModule", unsafe {
-            (ctx.dev.create_shader_module)(ctx.device, &mi, std::ptr::null(), &mut m)
-        })?;
-        Ok(m)
-    };
-    let ms_mod = mk_mod(ms_words)?;
-    let ps_mod = mk_mod(ps_words)?;
-    let sz64 = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-        sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-        pNext: std::ptr::null(),
-        requiredSubgroupSize: 64,
-    };
+) -> Result<Pipeline, VkError> {
     let stages = [
-        VkPipelineShaderStageCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            pNext: (&raw const sz64).cast(),
-            flags: 0,
-            stage: STAGE_MESH,
-            module: ms_mod,
-            pName: c"main".as_ptr(),
-            pSpecializationInfo: std::ptr::null(),
-        },
-        VkPipelineShaderStageCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            pNext: (&raw const sz64).cast(),
-            flags: 0,
-            stage: VK_SHADER_STAGE_FRAGMENT_BIT,
-            module: ps_mod,
-            pName: c"main".as_ptr(),
-            pSpecializationInfo: std::ptr::null(),
-        },
+        Shader { stage: STAGE_MESH, lanes: Some(64), words: ms_words },
+        Shader { stage: VK_SHADER_STAGE_FRAGMENT_BIT, lanes: Some(64), words: ps_words },
     ];
-    let viewport = VkPipelineViewportStateCreateInfo {
-        sType: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        viewportCount: 1,
-        pViewports: std::ptr::null(),
-        scissorCount: 1,
-        pScissors: std::ptr::null(),
-    };
-    let raster = VkPipelineRasterizationStateCreateInfo {
-        sType: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        depthClampEnable: VK_FALSE,
-        rasterizerDiscardEnable: VK_FALSE,
-        polygonMode: VK_POLYGON_MODE_FILL,
-        cullMode: VK_CULL_MODE_NONE,
-        frontFace: 1,
-        depthBiasEnable: VK_FALSE,
-        depthBiasConstantFactor: 0.0,
-        depthBiasClamp: 0.0,
-        depthBiasSlopeFactor: 0.0,
-        lineWidth: 1.0,
-    };
-    let multisample = VkPipelineMultisampleStateCreateInfo {
-        sType: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        rasterizationSamples: 1,
-        sampleShadingEnable: VK_FALSE,
-        minSampleShading: 0.0,
-        pSampleMask: std::ptr::null(),
-        alphaToCoverageEnable: VK_FALSE,
-        alphaToOneEnable: VK_FALSE,
-    };
-    let face = StencilFace {
-        pass: 2, // VK_STENCIL_OP_REPLACE
-        compare: VK_COMPARE_OP_ALWAYS,
-        compare_mask: 255,
-        write_mask: 255,
-        reference: stencil_reference,
-        ..StencilFace::default()
-    };
-    let depth = DepthState {
-        kind: 25,
-        next: std::ptr::null(),
-        flags: 0,
-        test: 1,
-        write: 1,
-        compare: depth_compare,
-        bounds: VK_FALSE,
-        stencil: VK_TRUE,
-        front: face,
-        back: face,
-        min: 0.0,
-        max: 1.0,
-    };
-    let attachments: Vec<VkPipelineColorBlendAttachmentState> = targets
-        .colours
-        .iter()
-        .map(|_| VkPipelineColorBlendAttachmentState {
-            blendEnable: VK_FALSE,
-            srcColorBlendFactor: 1,
-            dstColorBlendFactor: 0,
-            colorBlendOp: 0,
-            srcAlphaBlendFactor: 1,
-            dstAlphaBlendFactor: 0,
-            alphaBlendOp: 0,
-            colorWriteMask: VK_COLOR_COMPONENT_RGBA,
-        })
-        .collect();
-    let blend = VkPipelineColorBlendStateCreateInfo {
-        sType: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        logicOpEnable: VK_FALSE,
-        logicOp: 0,
-        attachmentCount: attachments.len() as u32,
-        pAttachments: attachments.as_ptr(),
-        blendConstants: [0.0; 4],
-    };
-    let dyn_states = [VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR];
-    let dynamic = VkPipelineDynamicStateCreateInfo {
-        sType: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        dynamicStateCount: dyn_states.len() as u32,
-        pDynamicStates: dyn_states.as_ptr(),
-    };
-    let formats: Vec<VkFormat> = targets
-        .colours
-        .iter()
-        .map(|c| c.format_info.vk_format)
-        .collect();
-    let rendering = VkPipelineRenderingCreateInfo {
-        sType: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        pNext: std::ptr::null(),
-        viewMask: 0,
-        colorAttachmentCount: formats.len() as u32,
-        pColorAttachmentFormats: formats.as_ptr(),
-        depthAttachmentFormat: targets.depth.format_info.vk_format,
-        stencilAttachmentFormat: targets.depth.format_info.vk_format,
-    };
-    let info = VkGraphicsPipelineCreateInfo {
-        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        pNext: (&raw const rendering).cast(),
-        flags: 0,
-        stageCount: stages.len() as u32,
-        pStages: stages.as_ptr(),
-        pVertexInputState: std::ptr::null(),
-        pInputAssemblyState: std::ptr::null(),
-        pTessellationState: std::ptr::null(),
-        pViewportState: &viewport,
-        pRasterizationState: &raster,
-        pMultisampleState: &multisample,
-        pDepthStencilState: (&raw const depth).cast(),
-        pColorBlendState: &blend,
-        pDynamicState: &dynamic,
-        layout,
-        renderPass: VK_NULL_HANDLE,
-        subpass: 0,
-        basePipelineHandle: VK_NULL_HANDLE,
-        basePipelineIndex: -1,
-    };
-    let mut pipeline = VK_NULL_HANDLE;
-    let res = VkError::check("vkCreateGraphicsPipelines", unsafe {
-        (ctx.dev.create_graphics_pipelines)(
-            ctx.device,
-            VK_NULL_HANDLE,
-            1,
-            &info,
-            std::ptr::null(),
-            &mut pipeline,
-        )
-    });
-    unsafe {
-        (ctx.dev.destroy_shader_module)(ctx.device, ms_mod, std::ptr::null());
-        (ctx.dev.destroy_shader_module)(ctx.device, ps_mod, std::ptr::null());
-    }
-    res.map(|()| (pipeline, layout))
+    Drawn::with_stencil(ctx, &stages, &targets.colours, &targets.depth, depth_compare, stencil_reference)
 }

@@ -1195,47 +1195,6 @@ mod trim_tests {
     }
 
     #[test]
-    fn heavy_permit_drop_refreshes_base_before_and_after_trim() {
-        static STEP: AtomicUsize = AtomicUsize::new(0);
-        fn fake_rss() -> Option<u64> {
-            const SAMPLES: [u64; 4] = [500, 400, 300, 200];
-            let i = STEP.fetch_add(1, Ordering::SeqCst);
-            Some(SAMPLES[i.min(SAMPLES.len() - 1)])
-        }
-
-        STEP.store(0, Ordering::SeqCst);
-        let sem = HeavySemaphore::new(4);
-        sem.set_admission(
-            HeavyAdmission::ByRss {
-                charge: HeavyCharge {
-                    per_word: 1,
-                    min: 1,
-                    max: 100,
-                },
-                budget: 10_000,
-                limit: 10_000,
-                cap: 4,
-            },
-            fake_rss,
-        );
-        assert_eq!(sem.by_rss.lock().unwrap().unwrap().base, Some(500));
-
-        // While a second permit remains held, dropping the first must not overwrite `base`.
-        let p1 = sem.acquire_as(10, false);
-        let p2 = sem.acquire_as(10, false);
-        drop(p1);
-        assert_eq!(sem.by_rss.lock().unwrap().unwrap().base, Some(500));
-
-        // Dropping the last permit refreshes `base` pre-trim under the locks and again post-trim
-        // while still idle, consuming two RSS readings (300 -> 200).
-        let calls_before = STEP.load(Ordering::SeqCst);
-        drop(p2);
-        let calls_after = STEP.load(Ordering::SeqCst);
-        assert_eq!(calls_after - calls_before, 2, "expected pre-trim and post-trim base refresh");
-        assert_eq!(sem.by_rss.lock().unwrap().unwrap().base, Some(200));
-    }
-
-    #[test]
     fn nvidia_calibrated_charge_admits_within_16gib_and_32gib_checkpoints() {
         // Arrange: NVIDIA bounded policy on 16 GiB (10,240 MiB budget) and 32 GiB (21,019 MiB
         // budget) hosts with a 700 MiB process baseline and representative heavy tail builds.

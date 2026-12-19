@@ -1,20 +1,13 @@
 //! The Settings page (owner 12-11): last on the rail, reached by mouse and by the tab keys, and its rows change the
-//! shared values at once (cac_core::menu_settings). Skipped when the system fonts are missing.
+//! shared values at once (cac_core::menu_settings).
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
 use cac_core::menu_settings::{self as ms, Values, NPC, NPC_RADIUS};
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input, Key, Tab, TABS};
+use cac_ui::app::{Hit, App, Input, Key, Tab, TABS};
 use cac_ui::canvas::Canvas;
-use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
-
-fn frames(app: &mut App, cv: &mut Canvas, n: usize) {
-    for _ in 0..n {
-        app.frame(&Input { dt_ms: 16, ..Input::default() }, cv);
-    }
-}
 
 fn keys(app: &mut App, cv: &mut Canvas, k: &[Key]) {
     app.frame(&Input { keys: k.to_vec(), dt_ms: 16, ..Input::default() }, cv);
@@ -24,16 +17,12 @@ fn keys(app: &mut App, cv: &mut Canvas, k: &[Key]) {
 #[test]
 fn settings_is_last_on_the_rail_and_changes_apply_live() {
     assert_eq!(TABS.last().map(|t| t.0), Some(Tab::Settings));
-    let Ok(tx) = Text::load_system() else { return };
     ms::install(Values::default());
-    let c = Catalog::from_tsv("1\tU\tShoes\tShoes\n").unwrap();
-    let mut backend = MockBackend::new(Arc::new(c), &[], Gender::Female);
-    backend.game_mut().slow = false;
-    let mut app = App::new(Box::new(backend), tx, Gender::Female);
+    let mut app = start_app(Catalog::from_tsv("1\tU\tShoes\tShoes\n").unwrap(), &[], Gender::Female);
     let mut cv = Canvas::new(1920, 1080);
     frames(&mut app, &mut cv, 3);
     // mouse: the rail entry
-    let p = app.tab_pos(Tab::Settings);
+    let p = app.pos(Hit::Tab(Tab::Settings)).unwrap();
     app.frame(&Input { mouse: Some(p), dt_ms: 16, ..Input::default() }, &mut cv);
     app.frame(&Input { mouse: Some(p), click: true, dt_ms: 16, ..Input::default() }, &mut cv);
     frames(&mut app, &mut cv, 3);

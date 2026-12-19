@@ -5,7 +5,6 @@
 use cac_core::{Piece, TryOnStatus};
 
 use crate::app::App;
-use crate::camera_ui;
 use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
 use crate::icons::{category_icon, Icon};
@@ -172,7 +171,9 @@ impl App {
             }
         }
         // above the camera rows (three of them in a narrow stage), whether or not they are shown
-        let cam_top = camera_ui::layout(self.camera_area()).buttons.iter().map(|(_, r)| r.y).fold(c.bottom(), f32::min);
+        let area = self.camera_area();
+        let rows = if (area.w - 20.0) / 7.0 - 10.0 >= 104.0 { 2.0 } else { 3.0 };
+        let cam_top = (area.bottom() - (rows * 52.0 + (rows - 1.0) * 10.0 + 8.0 + 28.0) - 12.0).max(area.y);
         let cap_y = (c.bottom() - 190.0).min(cam_top - 34.0);
         g.text_in("Stand-in figure. In the title, your own character appears here.", Rect::new(c.x + 12.0, cap_y, c.w - 24.0, 24.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Center);
     }
@@ -181,9 +182,7 @@ impl App {
     fn draw_stage_labels(&self, g: &mut Gfx) {
         let c = self.geo.centre;
         let cx = c.x + c.w / 2.0;
-        let ro = self.presenter.readout();
-        let name = if ro.model_key == ro.protagonist.key() { ro.protagonist.name().to_string() } else { format!("{} (model {:#x})", ro.protagonist.name(), ro.model_key) };
-        let name = name.as_str();
+        let name = if self.body == cac_core::Gender::Female { "Lucia" } else { "Jason" };
         if self.overlay {
             let w = g.text_w(name, T_SECTION, Weight::Semibold) + 40.0;
             g.rrect(Rect::new(cx - w / 2.0, c.y + 16.0, w, 40.0), 20.0, SLATE.with_alpha(190));
@@ -208,26 +207,6 @@ impl App {
             let r = Rect::new(cx - w / 2.0, c.y + 58.0, w, 34.0);
             g.rrect(r, 17.0, fill);
             g.text_in(text, r, T_CAPTION, Weight::Semibold, fg, Align::Center);
-        }
-        // camera widget: live only while the studio is Active, otherwise locked with its reason. The widget is not
-        // drawn (nor hit) while the studio panel is open (the panel is docked to the right and owns the input).
-        if self.camera_widget_shown && !self.dock_open() {
-            let l = camera_ui::layout(self.camera_area());
-            let w = self.camera_widget();
-            let hover = if let crate::app::Hit::Cam(a) = self.hit { Some(a) } else { None };
-            camera_ui::draw_with(g, &l, &w, hover, self.camera_focus(), &self.camera_hint_text(), self.overlay);
-            if w.is_ready() && self.studio_active() {
-                // what the camera was asked to do (read from the presenter), and whether the title confirmed it
-                let text = camera_ui::readout_text_applied(&ro, self.camera_applied());
-                if let Some((_, first)) = l.buttons.first() {
-                    let tw = g.text_w(&text, T_CAPTION, Weight::Regular) + 28.0;
-                    let r = Rect::new(cx - tw / 2.0, first.y - 36.0, tw, 28.0);
-                    if self.overlay {
-                        g.rrect(r, 14.0, SLATE.with_alpha(190));
-                    }
-                    g.text_in(&text, r, T_CAPTION, Weight::Regular, MIST, Align::Center);
-                }
-            }
         }
     }
 }

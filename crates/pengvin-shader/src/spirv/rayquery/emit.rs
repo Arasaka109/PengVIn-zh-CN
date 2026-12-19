@@ -7,6 +7,13 @@ use super::*;
 
 const SEQUENTIAL_WALK: &str = "pengvin.sequential_walk";
 
+fn slot(slots: &mut Vec<Option<u32>>, at: usize) -> &mut Option<u32> {
+    if slots.len() <= at {
+        slots.resize(at + 1, None);
+    }
+    &mut slots[at]
+}
+
 impl<'a> LoweringCtx<'a> {
     fn rq_enable_ray_query(&mut self) {
         self.b.add_capability(CAP_RAY_QUERY_KHR);
@@ -21,10 +28,7 @@ impl<'a> LoweringCtx<'a> {
 
     fn rq_var(&mut self, query: usize) -> u32 {
         let stack = self.rq.query_slot(query);
-        if self.rq_vars.len() <= stack {
-            self.rq_vars.resize(stack + 1, None);
-        }
-        if let Some(id) = self.rq_vars[stack] {
+        if let Some(id) = *slot(&mut self.rq_vars, stack) {
             return id;
         }
         self.rq_enable_ray_query();
@@ -36,10 +40,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn rq_inited_var(&mut self, qidx: usize) -> u32 {
-        if self.rq_inited_vars.len() <= qidx {
-            self.rq_inited_vars.resize(qidx + 1, None);
-        }
-        if let Some(id) = self.rq_inited_vars[qidx] {
+        if let Some(id) = *slot(&mut self.rq_inited_vars, qidx) {
             return id;
         }
         let bool_ty = self.b.ty_bool();
@@ -50,10 +51,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn rq_merge_sel_var(&mut self, midx: usize) -> u32 {
-        if self.rq_merge_sel_vars.len() <= midx {
-            self.rq_merge_sel_vars.resize(midx + 1, None);
-        }
-        if let Some(id) = self.rq_merge_sel_vars[midx] {
+        if let Some(id) = *slot(&mut self.rq_merge_sel_vars, midx) {
             return id;
         }
         let u32_ty = self.b.ty_u32();
@@ -79,7 +77,9 @@ impl<'a> LoweringCtx<'a> {
     /// query itself and the walk's RayQuery variable is free for later walks.
     fn rq_copy_merged_attrs(&mut self, qidx: usize) {
         let mut kinds: Vec<AttrKind> = Vec::new();
-        for al in self.rq.attr_loads.values() {
+        let mut loads: Vec<_> = self.rq.attr_loads.iter().collect();
+        loads.sort_by_key(|&(&site, _)| site);
+        for (_, al) in loads {
             if let AttrSource::Merged(m) = al.source
                 && !matches!(al.kind, AttrKind::ConstU32(_))
                 && self.rq.merged_queries[m].queries.contains(&qidx)
@@ -154,8 +154,100 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn rq_top_level_structure(&mut self, host_tlas_bda: u32) -> u32 {
-        let accel_ty = self.b.ty_accel_struct();
+        let accel_ty = self.b.ty_acceleration_structure();
         self.b.emit_res(OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR, accel_ty, &[host_tlas_bda])
+    }
+
+    fn rq_local(&mut self, ty: u32, init: u32, value: u32) -> u32 {
+        let var = self.b.local_var_init(ty, init);
+        self.b.store(var, value);
+        var
+    }
+
+    fn rq_stash(&mut self, reg: Reg) -> u32 {
+        let value = self.rq_read_reg(reg);
+        let u32_ty = self.b.ty_u32();
+        let c0 = self.b.const_u32(0);
+        self.rq_local(u32_ty, c0, value)
+    }
+
+    fn rq_initialize(&mut self, rq_var: u32, host_tlas_bda: u32, ray: [u32; 6]) {
+        let accel = self.rq_top_level_structure(host_tlas_bda);
+        let [ray_flags, cull_mask, origin, tmin, dir, tmax] = ray;
+        self.b.emit(
+            OP_RAY_QUERY_INITIALIZE_KHR,
+            &[rq_var, accel, ray_flags, cull_mask, origin, tmin, dir, tmax],
+        );
+    }
+
+    fn rq_any_lane(&mut self, lane: u32) -> Result<(u32, u32, u32), SpirvError> {
+        let (lo, hi) = self.rq_wave_ballot(lane)?;
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let c0 = self.b.const_u32(0);
+        let any_u32 = if self.wave64 {
+            self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi])
+        } else {
+            lo
+        };
+        let any = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[any_u32, c0]);
+        Ok((any, lo, hi))
+    }
+
+    fn rq_is_triangle(&mut self, rq_var: u32, inter: u32, triangle: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let kind = self.b.emit_res(
+            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
+            u32_ty,
+            &[rq_var, inter],
+        );
+        let want = self.b.const_u32(triangle);
+        self.b.emit_res(OP_I_EQUAL, bool_ty, &[kind, want])
+    }
+
+    fn rq_t_bits(&mut self, rq_var: u32, inter: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let f32_ty = self.b.ty_f32();
+        let t = self.b.emit_res(
+            OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
+            f32_ty,
+            &[rq_var, inter],
+        );
+        self.b.bitcast(u32_ty, t)
+    }
+
+    fn rq_bary(&mut self, rq_var: u32, inter: u32) -> u32 {
+        let f32_ty = self.b.ty_f32();
+        let vec2_ty = self.b.ty_vec(f32_ty, 2);
+        self.b.emit_res(
+            OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
+            vec2_ty,
+            &[rq_var, inter],
+        )
+    }
+
+    fn rq_bary_bits(&mut self, bary: u32, component: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let f32_ty = self.b.ty_f32();
+        let value = self.b.composite_extract(f32_ty, bary, component);
+        self.b.bitcast(u32_ty, value)
+    }
+
+    fn rq_front_face(&mut self, rq_var: u32, inter: u32) -> u32 {
+        let bool_ty = self.b.ty_bool();
+        self.b.emit_res(
+            OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
+            bool_ty,
+            &[rq_var, inter],
+        )
+    }
+
+    fn rq_face_byte(&mut self, front: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let c_fe = self.b.const_u32(0xFE);
+        let c_ff_byte = self.b.const_u32(0xFF);
+        self.b.select(u32_ty, front, c_fe, c_ff_byte)
     }
 
     pub(crate) fn emit_ray_query(&mut self, qidx: usize) -> Result<(), SpirvError> {
@@ -166,10 +258,10 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let u64_ty = self.b.ty_u64();
         let f32_ty = self.b.ty_f32();
-        let vec2_ty = self.b.ty_vec(f32_ty, 2);
+        self.b.ty_vec(f32_ty, 2);
         let vec3_ty = self.b.ty_vec(f32_ty, 3);
         let bool_ty = self.b.ty_bool();
-        self.b.ty_accel_struct();
+        self.b.ty_acceleration_structure();
 
         let c0 = self.b.const_u32(0);
         let c1 = self.b.const_u32(1);
@@ -188,21 +280,13 @@ impl<'a> LoweringCtx<'a> {
             .b
             .emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[shifted_va, c8_64]);
 
-        let ox_u = self.rq_read_input(q.origin_srcs[0]);
-        let oy_u = self.rq_read_input(q.origin_srcs[1]);
-        let oz_u = self.rq_read_input(q.origin_srcs[2]);
-        let ox = self.b.bitcast(f32_ty, ox_u);
-        let oy = self.b.bitcast(f32_ty, oy_u);
-        let oz = self.b.bitcast(f32_ty, oz_u);
-        let origin_vec = self.b.composite_construct(vec3_ty, &[ox, oy, oz]);
-
-        let dx_u = self.rq_read_input(q.dir_srcs[0]);
-        let dy_u = self.rq_read_input(q.dir_srcs[1]);
-        let dz_u = self.rq_read_input(q.dir_srcs[2]);
-        let dx = self.b.bitcast(f32_ty, dx_u);
-        let dy = self.b.bitcast(f32_ty, dy_u);
-        let dz = self.b.bitcast(f32_ty, dz_u);
-        let dir_vec = self.b.composite_construct(vec3_ty, &[dx, dy, dz]);
+        let mut vec3_of = |srcs: [InputSrc; 3]| {
+            let bits = srcs.map(|src| self.rq_read_input(src));
+            let [x, y, z] = bits.map(|word| self.b.bitcast(f32_ty, word));
+            self.b.composite_construct(vec3_ty, &[x, y, z])
+        };
+        let origin_vec = vec3_of(q.origin_srcs);
+        let dir_vec = vec3_of(q.dir_srcs);
 
         let tmax_u32 = self.rq_read_input(q.tmax_src);
         let tmax_f32 = self.b.bitcast(f32_ty, tmax_u32);
@@ -231,23 +315,23 @@ impl<'a> LoweringCtx<'a> {
         let const_flags = self.b.const_u32(q.const_ray_flags);
         let ray_flags = if let Some(df_reg) = q.dyn_ray_flags {
             let mut dyn_mask: u32 = 0xF7;
-            if (q.const_ray_flags & ray_flag::FORCE_OPAQUE) != 0 {
-                dyn_mask &= !ray_flag::FORCE_NON_OPAQUE;
-            }
-            if (q.const_ray_flags & ray_flag::FORCE_NON_OPAQUE) != 0 {
-                dyn_mask &= !ray_flag::FORCE_OPAQUE;
-            }
-            if (q.const_ray_flags & ray_flag::CULL_BACK_FACING_TRIANGLES) != 0 {
-                dyn_mask &= !ray_flag::CULL_FRONT_FACING_TRIANGLES;
-            }
-            if (q.const_ray_flags & ray_flag::CULL_FRONT_FACING_TRIANGLES) != 0 {
-                dyn_mask &= !ray_flag::CULL_BACK_FACING_TRIANGLES;
-            }
-            if (q.const_ray_flags & ray_flag::CULL_OPAQUE) != 0 {
-                dyn_mask &= !ray_flag::CULL_NON_OPAQUE;
-            }
-            if (q.const_ray_flags & ray_flag::CULL_NON_OPAQUE) != 0 {
-                dyn_mask &= !ray_flag::CULL_OPAQUE;
+            for (set, conflicting) in [
+                (ray_flag::FORCE_OPAQUE, ray_flag::FORCE_NON_OPAQUE),
+                (ray_flag::FORCE_NON_OPAQUE, ray_flag::FORCE_OPAQUE),
+                (
+                    ray_flag::CULL_BACK_FACING_TRIANGLES,
+                    ray_flag::CULL_FRONT_FACING_TRIANGLES,
+                ),
+                (
+                    ray_flag::CULL_FRONT_FACING_TRIANGLES,
+                    ray_flag::CULL_BACK_FACING_TRIANGLES,
+                ),
+                (ray_flag::CULL_OPAQUE, ray_flag::CULL_NON_OPAQUE),
+                (ray_flag::CULL_NON_OPAQUE, ray_flag::CULL_OPAQUE),
+            ] {
+                if (q.const_ray_flags & set) != 0 {
+                    dyn_mask &= !conflicting;
+                }
             }
             let dyn_raw = self.rq_read_reg(df_reg);
             let mask_flags = self.b.const_u32(dyn_mask);
@@ -256,6 +340,9 @@ impl<'a> LoweringCtx<'a> {
         } else {
             const_flags
         };
+        let ray = [
+            ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, tmax_f32,
+        ];
 
         let mut lane_active = self.exec_active();
         if let Some(sr) = q.active_mask_sgpr {
@@ -314,20 +401,15 @@ impl<'a> LoweringCtx<'a> {
             .b
             .select(bool_ty, lane_active, has_valid_tlas, prev_inited);
         self.b.store(rq_inited_var, next_inited);
-        let lane_active_var = self.b.local_var_init(bool_ty, c_false);
-        self.b.store(lane_active_var, lane_active);
-        let valid_tlas_var = self.b.local_var_init(bool_ty, c_false);
-        self.b.store(valid_tlas_var, has_valid_tlas);
-        let tmax_in_var = self.b.local_var_init(u32_ty, c0);
-        self.b.store(tmax_in_var, tmax_u32);
+        let lane_active_var = self.rq_local(bool_ty, c_false, lane_active);
+        let valid_tlas_var = self.rq_local(bool_ty, c_false, has_valid_tlas);
+        let tmax_in_var = self.rq_local(u32_ty, c0, tmax_u32);
 
-        let mut acc_vars: Vec<u32> = Vec::with_capacity(q.accumulators.len());
-        for acc in &q.accumulators {
-            let init_v = self.rq_read_reg(acc.header_reg);
-            let var = self.b.local_var_init(u32_ty, c0);
-            self.b.store(var, init_v);
-            acc_vars.push(var);
-        }
+        let acc_vars: Vec<u32> = q
+            .accumulators
+            .iter()
+            .map(|acc| self.rq_stash(acc.header_reg))
+            .collect();
 
         if let Some(cb) = &q.callback {
             let saved_exec_lo_var = self.b.local_var_init(u32_ty, c0);
@@ -342,39 +424,28 @@ impl<'a> LoweringCtx<'a> {
                 None
             };
 
-            let mut inv_vars: Vec<(Reg, u32)> = Vec::with_capacity(cb.saved_invariants.len());
-            for &r in &cb.saved_invariants {
-                let val = self.rq_read_reg(r);
-                let var = self.b.local_var_init(u32_ty, c0);
-                self.b.store(var, val);
-                inv_vars.push((r, var));
-            }
-            let mut fwd_vars: Vec<(Reg, u32)> = Vec::with_capacity(cb.forwarded_regs.len());
-            for &(dst_r, src_r) in &cb.forwarded_regs {
-                let val = self.rq_read_reg(src_r);
-                let var = self.b.local_var_init(u32_ty, c0);
-                self.b.store(var, val);
-                fwd_vars.push((dst_r, var));
-            }
+            let inv_vars: Vec<(Reg, u32)> = cb
+                .saved_invariants
+                .iter()
+                .map(|&r| (r, self.rq_stash(r)))
+                .collect();
+            let fwd_vars: Vec<(Reg, u32)> = cb
+                .forwarded_regs
+                .iter()
+                .map(|&(dst_r, src_r)| (dst_r, self.rq_stash(src_r)))
+                .collect();
 
             let init_lbl = self.b.alloc_id();
             let after_init = self.b.alloc_id();
             self.b.selection_merge(after_init);
             self.b.branch_cond(can_trace, init_lbl, after_init);
             self.b.label(init_lbl);
-            let accel = self.rq_top_level_structure(host_tlas_bda);
-            self.b.emit(
-                OP_RAY_QUERY_INITIALIZE_KHR,
-                &[
-                    rq_var, accel, ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, tmax_f32,
-                ],
-            );
+            self.rq_initialize(rq_var, host_tlas_bda, ray);
             self.b.branch(after_init);
             self.b.label(after_init);
             self.invalidate_cache();
 
-            let lane_more_var = self.b.local_var_init(bool_ty, c_false);
-            self.b.store(lane_more_var, can_trace);
+            let lane_more_var = self.rq_local(bool_ty, c_false, can_trace);
             let cand_is_tri_var = self.b.local_var_init(bool_ty, c_false);
             let commit_var = self.b.local_var_init(bool_ty, c_false);
 
@@ -409,13 +480,7 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(chk_tri_lbl);
             let c_cand = self.b.const_u32(RQ_INTERSECTION_CANDIDATE);
-            let ctype = self.b.emit_res(
-                OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
-                u32_ty,
-                &[rq_var, c_cand],
-            );
-            let c_cand_tri = self.b.const_u32(RQ_CANDIDATE_TRIANGLE);
-            let is_tri = self.b.emit_res(OP_I_EQUAL, bool_ty, &[ctype, c_cand_tri]);
+            let is_tri = self.rq_is_triangle(rq_var, c_cand, RQ_CANDIDATE_TRIANGLE);
             self.b.store(cand_is_tri_var, is_tri);
             self.b.branch(after_chk_tri);
 
@@ -426,15 +491,7 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
 
             let lane_more_now = self.b.load(bool_ty, lane_more_var);
-            let (more_lo, more_hi) = self.rq_wave_ballot(lane_more_now)?;
-            let more_any_u32 = if self.wave64 {
-                self.b.emit_res(OP_BITWISE_OR, u32_ty, &[more_lo, more_hi])
-            } else {
-                more_lo
-            };
-            let any_more = self
-                .b
-                .emit_res(OP_I_NOT_EQUAL, bool_ty, &[more_any_u32, c0]);
+            let (any_more, _, _) = self.rq_any_lane(lane_more_now)?;
             let stay_lbl = self.b.alloc_id();
             self.b.selection_merge(stay_lbl);
             self.b.branch_cond(any_more, stay_lbl, loop_merge);
@@ -443,13 +500,7 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
 
             let cand_tri_now = self.b.load(bool_ty, cand_is_tri_var);
-            let (cb_lo, cb_hi) = self.rq_wave_ballot(cand_tri_now)?;
-            let cb_any_u32 = if self.wave64 {
-                self.b.emit_res(OP_BITWISE_OR, u32_ty, &[cb_lo, cb_hi])
-            } else {
-                cb_lo
-            };
-            let any_cb = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[cb_any_u32, c0]);
+            let (any_cb, cb_lo, cb_hi) = self.rq_any_lane(cand_tri_now)?;
             let run_cb_lbl = self.b.alloc_id();
             let after_cb = self.b.alloc_id();
             self.b.selection_merge(after_cb);
@@ -467,8 +518,7 @@ impl<'a> LoweringCtx<'a> {
                     PreboundLane::Const(true) => self.b.load(bool_ty, cand_is_tri_var),
                     PreboundLane::Const(false) => c_false,
                     PreboundLane::CandFrontFace => {
-                        let ff_var = self.b.local_var_init(bool_ty, c_false);
-                        self.b.store(ff_var, c_false);
+                        let ff_var = self.rq_local(bool_ty, c_false, c_false);
                         let is_c = self.b.load(bool_ty, cand_is_tri_var);
                         let ff_t = self.b.alloc_id();
                         let ff_m = self.b.alloc_id();
@@ -476,11 +526,7 @@ impl<'a> LoweringCtx<'a> {
                         self.b.branch_cond(is_c, ff_t, ff_m);
                         self.b.label(ff_t);
                         let c_cand = self.b.const_u32(RQ_INTERSECTION_CANDIDATE);
-                        let ff = self.b.emit_res(
-                            OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
-                            bool_ty,
-                            &[rq_var, c_cand],
-                        );
+                        let ff = self.rq_front_face(rq_var, c_cand);
                         self.b.store(ff_var, ff);
                         self.b.branch(ff_m);
                         self.b.label(ff_m);
@@ -495,17 +541,17 @@ impl<'a> LoweringCtx<'a> {
                 }
             }
 
-            for &(r, var) in &inv_vars {
-                if matches!(r, Reg::S(_)) {
-                    let v = self.b.load(u32_ty, var);
-                    self.rq_write_reg_raw(r, v);
-                }
-            }
-            for &(dst_r, var) in &fwd_vars {
-                if matches!(dst_r, Reg::S(_)) {
-                    let v = self.b.load(u32_ty, var);
-                    self.rq_write_reg_raw(dst_r, v);
-                }
+            let restored = |scalar: bool| {
+                inv_vars
+                    .iter()
+                    .chain(&fwd_vars)
+                    .filter(move |(r, _)| matches!(r, Reg::S(_)) == scalar)
+                    .copied()
+                    .collect::<Vec<(Reg, u32)>>()
+            };
+            for (r, var) in restored(true) {
+                let v = self.b.load(u32_ty, var);
+                self.rq_write_reg_raw(r, v);
             }
 
             let is_cand_setup = self.b.load(bool_ty, cand_is_tri_var);
@@ -516,20 +562,12 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(setup_lbl);
             self.invalidate_cache();
-            for &(r, var) in &inv_vars {
-                if !matches!(r, Reg::S(_)) {
-                    let v = self.b.load(u32_ty, var);
-                    self.rq_write_reg_raw(r, v);
-                }
+            for (r, var) in restored(false) {
+                let v = self.b.load(u32_ty, var);
+                self.rq_write_reg_raw(r, v);
             }
-            for &(dst_r, var) in &fwd_vars {
-                if !matches!(dst_r, Reg::S(_)) {
-                    let v = self.b.load(u32_ty, var);
-                    self.rq_write_reg_raw(dst_r, v);
-                }
-            }
-            for (k, acc) in q.accumulators.iter().enumerate() {
-                let v = self.b.load(u32_ty, acc_vars[k]);
+            for (acc, &var) in q.accumulators.iter().zip(&acc_vars) {
+                let v = self.b.load(u32_ty, var);
                 self.rq_write_reg_raw(acc.header_reg, v);
                 for &ir in &acc.in_loop_regs {
                     self.rq_write_reg_raw(ir, v);
@@ -537,55 +575,29 @@ impl<'a> LoweringCtx<'a> {
             }
 
             let c_cand = self.b.const_u32(RQ_INTERSECTION_CANDIDATE);
-            let cand_t_f = self.b.emit_res(
-                OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
-                f32_ty,
-                &[rq_var, c_cand],
-            );
-            let cand_t_u = self.b.bitcast(u32_ty, cand_t_f);
-            self.rq_write_reg_raw(cb.cand_t_reg, cand_t_u);
+            let cand_t = self.rq_t_bits(rq_var, c_cand);
+            self.rq_write_reg_raw(cb.cand_t_reg, cand_t);
 
-            if cb.cand_inv_d_reg.is_some() || cb.cand_ff_reg.is_some() {
-                let ff = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
-                    bool_ty,
-                    &[rq_var, c_cand],
-                );
-                if let Some(inv_r) = cb.cand_inv_d_reg {
-                    let pos1 = self.b.const_u32(1.0f32.to_bits());
-                    let neg1 = self.b.const_u32((-1.0f32).to_bits());
-                    let inv_val = self.b.select(u32_ty, ff, pos1, neg1);
-                    self.rq_write_reg_raw(inv_r, inv_val);
-                }
-                if let Some(ff_r) = cb.cand_ff_reg {
-                    let c_fe = self.b.const_u32(0xFE);
-                    let c_ff_byte = self.b.const_u32(0xFF);
-                    let ff_val = self.b.select(u32_ty, ff, c_fe, c_ff_byte);
-                    self.rq_write_reg_raw(ff_r, ff_val);
-                }
+            let front = self.rq_front_face(rq_var, c_cand);
+            let pos1 = self.b.const_u32(1.0f32.to_bits());
+            let neg1 = self.b.const_u32((-1.0f32).to_bits());
+            let inv_val = self.b.select(u32_ty, front, pos1, neg1);
+            self.rq_write_reg_raw(cb.cand_inv_d_reg, inv_val);
+            if let Some(ff_r) = cb.cand_ff_reg {
+                let ff_val = self.rq_face_byte(front);
+                self.rq_write_reg_raw(ff_r, ff_val);
             }
             if cb.cand_u_reg.is_some() || cb.cand_v_reg.is_some() {
-                let bary = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
-                    vec2_ty,
-                    &[rq_var, c_cand],
-                );
-                if let Some(u_r) = cb.cand_u_reg {
-                    let bu = self.b.composite_extract(f32_ty, bary, 0);
-                    let bu_u = self.b.bitcast(u32_ty, bu);
-                    self.rq_write_reg_raw(u_r, bu_u);
-                }
-                if let Some(v_r) = cb.cand_v_reg {
-                    let bv = self.b.composite_extract(f32_ty, bary, 1);
-                    let bv_u = self.b.bitcast(u32_ty, bv);
-                    self.rq_write_reg_raw(v_r, bv_u);
+                let bary = self.rq_bary(rq_var, c_cand);
+                for (component, reg) in [cb.cand_u_reg, cb.cand_v_reg].into_iter().enumerate() {
+                    if let Some(r) = reg {
+                        let bits = self.rq_bary_bits(bary, component as u32);
+                        self.rq_write_reg_raw(r, bits);
+                    }
                 }
             }
-            let sentinel = self.b.const_u32(((qidx as u32) + 1) << 3);
-            for &r in &cb.cand_tri_regs {
-                self.rq_write_reg_raw(r, sentinel);
-            }
-            for &r in &cb.cand_inst_regs {
+            let sentinel = self.b.const_u32(query_sentinel(qidx));
+            for &r in cb.cand_tri_regs.iter().chain(&cb.cand_inst_regs) {
                 self.rq_write_reg_raw(r, sentinel);
             }
             let flag_init = self.b.const_u32(cb.cand_flag_init);
@@ -593,14 +605,9 @@ impl<'a> LoweringCtx<'a> {
                 self.rq_write_reg_raw(r, flag_init);
             }
 
+            let [tri_old, inst_old, u_old, v_old, ff_old] = cb.committed_old_regs;
             let c_comm = self.b.const_u32(RQ_INTERSECTION_COMMITTED);
-            let comm_ty = self.b.emit_res(
-                OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
-                u32_ty,
-                &[rq_var, c_comm],
-            );
-            let c_comm_tri = self.b.const_u32(RQ_COMMITTED_TRIANGLE);
-            let has_comm = self.b.emit_res(OP_I_EQUAL, bool_ty, &[comm_ty, c_comm_tri]);
+            let has_comm = self.rq_is_triangle(rq_var, c_comm, RQ_COMMITTED_TRIANGLE);
             let comm_hit_lbl = self.b.alloc_id();
             let comm_miss_lbl = self.b.alloc_id();
             let comm_merge = self.b.alloc_id();
@@ -609,46 +616,24 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(comm_hit_lbl);
             self.invalidate_cache();
-            let old_t_f = self.b.emit_res(
-                OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
-                f32_ty,
-                &[rq_var, c_comm],
-            );
-            let old_t_u = self.b.bitcast(u32_ty, old_t_f);
-            self.rq_write_reg_raw(cb.committed_t_old_reg, old_t_u);
-            if let Some(r) = cb.committed_tri_old_reg {
+            let old_t = self.rq_t_bits(rq_var, c_comm);
+            self.rq_write_reg_raw(cb.committed_t_old_reg, old_t);
+            for r in [tri_old, inst_old].into_iter().flatten() {
                 self.rq_write_reg_raw(r, sentinel);
             }
-            if let Some(r) = cb.committed_inst_old_reg {
-                self.rq_write_reg_raw(r, sentinel);
-            }
-            if cb.committed_u_old_reg.is_some() || cb.committed_v_old_reg.is_some() {
-                let obary = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
-                    vec2_ty,
-                    &[rq_var, c_comm],
-                );
-                if let Some(r) = cb.committed_u_old_reg {
-                    let ou = self.b.composite_extract(f32_ty, obary, 0);
-                    let ou_u = self.b.bitcast(u32_ty, ou);
-                    self.rq_write_reg_raw(r, ou_u);
-                }
-                if let Some(r) = cb.committed_v_old_reg {
-                    let ov = self.b.composite_extract(f32_ty, obary, 1);
-                    let ov_u = self.b.bitcast(u32_ty, ov);
-                    self.rq_write_reg_raw(r, ov_u);
+            if u_old.is_some() || v_old.is_some() {
+                let bary = self.rq_bary(rq_var, c_comm);
+                for (component, reg) in [u_old, v_old].into_iter().enumerate() {
+                    if let Some(r) = reg {
+                        let bits = self.rq_bary_bits(bary, component as u32);
+                        self.rq_write_reg_raw(r, bits);
+                    }
                 }
             }
-            if let Some(r) = cb.committed_ff_old_reg {
-                let off = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
-                    bool_ty,
-                    &[rq_var, c_comm],
-                );
-                let c_fe = self.b.const_u32(0xFE);
-                let c_ff_byte = self.b.const_u32(0xFF);
-                let off_val = self.b.select(u32_ty, off, c_fe, c_ff_byte);
-                self.rq_write_reg_raw(r, off_val);
+            if let Some(r) = ff_old {
+                let front = self.rq_front_face(rq_var, c_comm);
+                let face = self.rq_face_byte(front);
+                self.rq_write_reg_raw(r, face);
             }
             self.b.branch(comm_merge);
 
@@ -656,19 +641,10 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
             let tmax_in_val = self.b.load(u32_ty, tmax_in_var);
             self.rq_write_reg_raw(cb.committed_t_old_reg, tmax_in_val);
-            if let Some(r) = cb.committed_tri_old_reg {
+            for r in [tri_old, inst_old, u_old, v_old].into_iter().flatten() {
                 self.rq_write_reg_raw(r, c0);
             }
-            if let Some(r) = cb.committed_inst_old_reg {
-                self.rq_write_reg_raw(r, c0);
-            }
-            if let Some(r) = cb.committed_u_old_reg {
-                self.rq_write_reg_raw(r, c0);
-            }
-            if let Some(r) = cb.committed_v_old_reg {
-                self.rq_write_reg_raw(r, c0);
-            }
-            if let Some(r) = cb.committed_ff_old_reg {
+            if let Some(r) = ff_old {
                 let c_ff_byte = self.b.const_u32(0xFF);
                 self.rq_write_reg_raw(r, c_ff_byte);
             }
@@ -719,9 +695,9 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(after_commit);
             self.invalidate_cache();
-            for (k, acc) in q.accumulators.iter().enumerate() {
+            for (acc, &var) in q.accumulators.iter().zip(&acc_vars) {
                 let next_v = self.rq_read_reg(acc.next_reg);
-                self.b.store(acc_vars[k], next_v);
+                self.b.store(var, next_v);
             }
             self.b.branch(after_post);
 
@@ -757,13 +733,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.branch_cond(can_trace, trace_lbl, after_trace);
 
             self.b.label(trace_lbl);
-            let accel = self.rq_top_level_structure(host_tlas_bda);
-            self.b.emit(
-                OP_RAY_QUERY_INITIALIZE_KHR,
-                &[
-                    rq_var, accel, ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, tmax_f32,
-                ],
-            );
+            self.rq_initialize(rq_var, host_tlas_bda, ray);
             let p_hdr = self.b.alloc_id();
             let p_cont = self.b.alloc_id();
             let p_merge = self.b.alloc_id();
@@ -793,28 +763,21 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
 
         let valid_tlas_now = self.b.load(bool_ty, valid_tlas_var);
-        let has_hit_var = self.b.local_var_init(bool_ty, c_false);
-        self.b.store(has_hit_var, c_false);
+        let has_hit_var = self.rq_local(bool_ty, c_false, c_false);
         let chk_hit = self.b.alloc_id();
         let after_chk_hit = self.b.alloc_id();
         self.b.selection_merge(after_chk_hit);
         self.b.branch_cond(valid_tlas_now, chk_hit, after_chk_hit);
         self.b.label(chk_hit);
         let c_comm = self.b.const_u32(RQ_INTERSECTION_COMMITTED);
-        let comm_ty = self.b.emit_res(
-            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
-            u32_ty,
-            &[rq_var, c_comm],
-        );
-        let c_comm_tri = self.b.const_u32(RQ_COMMITTED_TRIANGLE);
-        let hit_b = self.b.emit_res(OP_I_EQUAL, bool_ty, &[comm_ty, c_comm_tri]);
+        let hit_b = self.rq_is_triangle(rq_var, c_comm, RQ_COMMITTED_TRIANGLE);
         self.b.store(has_hit_var, hit_b);
         self.b.branch(after_chk_hit);
         self.b.label(after_chk_hit);
         self.invalidate_cache();
 
         let has_hit = self.b.load(bool_ty, has_hit_var);
-        let sentinel = self.b.const_u32(((qidx as u32) + 1) << 3);
+        let sentinel = self.b.const_u32(query_sentinel(qidx));
 
         for &(reg, kind) in &q.live_outs {
             match kind {
@@ -832,8 +795,8 @@ impl<'a> LoweringCtx<'a> {
                 _ => {}
             }
         }
-        for (k, acc) in q.accumulators.iter().enumerate() {
-            let v = self.b.load(u32_ty, acc_vars[k]);
+        for (acc, &var) in q.accumulators.iter().zip(&acc_vars) {
+            let v = self.b.load(u32_ty, var);
             for &r in &acc.out_regs {
                 self.rq_write_reg_raw(r, v);
             }
@@ -864,50 +827,19 @@ impl<'a> LoweringCtx<'a> {
             for &(reg, kind) in &q.live_outs {
                 match kind {
                     LiveOutKind::CommittedRayT => {
-                        let t_u = *t_cache.get_or_insert_with(|| {
-                            let tf = self.b.emit_res(
-                                OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
-                                f32_ty,
-                                &[rq_var, c_comm],
-                            );
-                            self.b.bitcast(u32_ty, tf)
-                        });
+                        let t_u = *t_cache.get_or_insert_with(|| self.rq_t_bits(rq_var, c_comm));
                         self.rq_write_reg_raw(reg, t_u);
                     }
-                    LiveOutKind::CommittedBaryU => {
-                        let bary = *bary_cache.get_or_insert_with(|| {
-                            self.b.emit_res(
-                                OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
-                                vec2_ty,
-                                &[rq_var, c_comm],
-                            )
-                        });
-                        let bu = self.b.composite_extract(f32_ty, bary, 0);
-                        let bu_u = self.b.bitcast(u32_ty, bu);
-                        self.rq_write_reg_raw(reg, bu_u);
-                    }
-                    LiveOutKind::CommittedBaryV => {
-                        let bary = *bary_cache.get_or_insert_with(|| {
-                            self.b.emit_res(
-                                OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
-                                vec2_ty,
-                                &[rq_var, c_comm],
-                            )
-                        });
-                        let bv = self.b.composite_extract(f32_ty, bary, 1);
-                        let bv_u = self.b.bitcast(u32_ty, bv);
-                        self.rq_write_reg_raw(reg, bv_u);
+                    LiveOutKind::CommittedBaryU | LiveOutKind::CommittedBaryV => {
+                        let bary = *bary_cache.get_or_insert_with(|| self.rq_bary(rq_var, c_comm));
+                        let component = u32::from(kind == LiveOutKind::CommittedBaryV);
+                        let bits = self.rq_bary_bits(bary, component);
+                        self.rq_write_reg_raw(reg, bits);
                     }
                     LiveOutKind::CommittedFrontFace => {
                         let ff_u = *ff_cache.get_or_insert_with(|| {
-                            let ff = self.b.emit_res(
-                                OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
-                                bool_ty,
-                                &[rq_var, c_comm],
-                            );
-                            let c_fe = self.b.const_u32(0xFE);
-                            let c_ff_byte = self.b.const_u32(0xFF);
-                            self.b.select(u32_ty, ff, c_fe, c_ff_byte)
+                            let front = self.rq_front_face(rq_var, c_comm);
+                            self.rq_face_byte(front)
                         });
                         self.rq_write_reg_raw(reg, ff_u);
                     }
@@ -934,7 +866,6 @@ impl<'a> LoweringCtx<'a> {
         self.b.label(after_lo);
         self.invalidate_cache();
         self.rq_copy_merged_attrs(qidx);
-        let _ = c1;
         Ok(())
     }
 
@@ -1067,7 +998,7 @@ impl<'a> LoweringCtx<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let cond = self.eval_branch_cond(cond_op);
+                    let cond = self.eval_branch_cond(&cond_op);
                     let tc = self.b.const_u32(taken as u32);
                     let fc = self.b.const_u32(not_taken as u32);
                     let next = self.b.select(u32_ty, cond, tc, fc);
@@ -1332,12 +1263,9 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let c0 = self.b.const_u32(0);
         let n_words = usize::from(dwords).clamp(1, 4);
-        let mut out_vars = Vec::with_capacity(n_words);
-        for _ in 0..n_words {
-            let v = self.b.local_var_init(u32_ty, c0);
-            self.b.store(v, c0);
-            out_vars.push(v);
-        }
+        let out_vars: Vec<u32> = (0..n_words)
+            .map(|_| self.rq_local(u32_ty, c0, c0))
+            .collect();
 
         match al.source {
             AttrSource::Single(qidx) => {
@@ -1353,7 +1281,7 @@ impl<'a> LoweringCtx<'a> {
                 let cases: Vec<(u32, u32)> = queries
                     .iter()
                     .enumerate()
-                    .map(|(i, &qidx)| ((((qidx as u32) + 1) << 3), case_lbls[i]))
+                    .map(|(i, &qidx)| (query_sentinel(qidx), case_lbls[i]))
                     .collect();
                 self.b.selection_merge(sw_merge);
                 self.b.switch(sel, def_lbl, &cases);
@@ -1447,6 +1375,12 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
     }
 
+    fn rq_store_getter(&mut self, op: u32, rq_var: u32, inter: u32, out: u32) {
+        let u32_ty = self.b.ty_u32();
+        let v = self.b.emit_res(op, u32_ty, &[rq_var, inter]);
+        self.b.store(out, v);
+    }
+
     fn emit_rq_attr_getter(
         &mut self,
         rq_var: u32,
@@ -1457,30 +1391,24 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let f32_ty = self.b.ty_f32();
         match kind {
-            AttrKind::InstanceId => {
-                let v = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
-                    u32_ty,
-                    &[rq_var, inter],
-                );
-                self.b.store(out_vars[0], v);
-            }
-            AttrKind::InstanceIndex => {
-                let v = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
-                    u32_ty,
-                    &[rq_var, inter],
-                );
-                self.b.store(out_vars[0], v);
-            }
-            AttrKind::InstanceContribution => {
-                let v = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_OFFSET_KHR,
-                    u32_ty,
-                    &[rq_var, inter],
-                );
-                self.b.store(out_vars[0], v);
-            }
+            AttrKind::InstanceId => self.rq_store_getter(
+                OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
+                rq_var,
+                inter,
+                out_vars[0],
+            ),
+            AttrKind::InstanceIndex => self.rq_store_getter(
+                OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+                rq_var,
+                inter,
+                out_vars[0],
+            ),
+            AttrKind::InstanceContribution => self.rq_store_getter(
+                OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_OFFSET_KHR,
+                rq_var,
+                inter,
+                out_vars[0],
+            ),
             AttrKind::GeometryIndexShl8 => {
                 let g = self.b.emit_res(
                     OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
@@ -1491,14 +1419,12 @@ impl<'a> LoweringCtx<'a> {
                 let shl = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[g, c8]);
                 self.b.store(out_vars[0], shl);
             }
-            AttrKind::PrimitiveIndex => {
-                let v = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
-                    u32_ty,
-                    &[rq_var, inter],
-                );
-                self.b.store(out_vars[0], v);
-            }
+            AttrKind::PrimitiveIndex => self.rq_store_getter(
+                OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+                rq_var,
+                inter,
+                out_vars[0],
+            ),
             AttrKind::ObjToWorldRow(row) => {
                 let mat_ty = self.b.ty_mat4x3_f32();
                 let o2w = self.b.emit_res(

@@ -615,13 +615,7 @@ fn an_alias_gets_its_views_on_the_image_the_store_picks() {
                 viewType: VK_IMAGE_VIEW_TYPE_2D,
                 format,
                 components: VkComponentMapping::default(),
-                subresourceRange: VkImageSubresourceRange {
-                    aspectMask: aspect,
-                    baseMipLevel: 0,
-                    levelCount: 1,
-                    baseArrayLayer: 0,
-                    layerCount: 1,
-                },
+                subresourceRange: VkImageSubresourceRange::whole(aspect, 1, 1),
             };
             let mut view = VK_NULL_HANDLE;
             let made = unsafe { (ctx.dev.create_image_view)(ctx.device, &vi, std::ptr::null(), &mut view) };

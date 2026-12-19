@@ -1,5 +1,6 @@
 use super::{
     Result, Stage,
+    arena::Arena,
     scene::NO_POINTS,
     workloads::{Cases, Draw, SIZE, Sample},
 };
@@ -9,10 +10,7 @@ use pengvin_gpu::vk::{
     harness::{Call, Canvas, Drawn, Runner, STAGE_MESH, Shader},
     host,
 };
-use pengvin_shader::{
-    Target,
-    spirv::indexed_abi::{BINDING_GLOBALS, RuntimeGlobals},
-};
+use pengvin_shader::Target;
 
 const PIXELS: usize = (SIZE * SIZE) as usize;
 
@@ -233,128 +231,6 @@ impl Lab<'_> {
     }
 }
 
-/// A rebased title's memory: one arena, title address `a` at byte `a` of it, and the uniform with the arena's
-/// device address that the translated shaders read at set 0. Holds what `new` has made so far, so that dropping it
-/// after a failed step frees exactly that.
-struct Arena {
-    ctx: &'static VkContext,
-    arena: Option<VkBufferAlloc>,
-    globals: Option<VkBufferAlloc>,
-    layout: VkDescriptorSetLayout,
-    pool: VkDescriptorPool,
-    set: VkDescriptorSet,
-}
-
-impl Arena {
-    fn new(ctx: &'static VkContext, runs: &[(u64, &[u8])]) -> std::result::Result<Self, VkError> {
-        let mut arena = Self {
-            ctx,
-            arena: None,
-            globals: None,
-            layout: VK_NULL_HANDLE,
-            pool: VK_NULL_HANDLE,
-            set: VK_NULL_HANDLE,
-        };
-        let size = runs.iter().map(|&(at, bytes)| at + bytes.len() as u64).max().unwrap_or(0);
-        let coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let memory =
-            arena.arena.insert(ctx.create_buffer(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, coherent, true)?);
-        let globals = arena.globals.insert(ctx.create_buffer(
-            size_of::<RuntimeGlobals>() as u64,
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            coherent,
-            false,
-        )?);
-        unsafe {
-            memory.mapped.write_bytes(0, size as usize);
-            for &(at, bytes) in runs {
-                memory.mapped.add(at as usize).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-            }
-            globals.mapped.cast::<RuntimeGlobals>().write(RuntimeGlobals {
-                arena_gpu_va: memory.device_address,
-                space_size: size,
-                ..RuntimeGlobals::default()
-            });
-        }
-        let binding = VkDescriptorSetLayoutBinding {
-            binding: BINDING_GLOBALS,
-            descriptorType: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            descriptorCount: 1,
-            stageFlags: VK_SHADER_STAGE_ALL,
-            pImmutableSamplers: std::ptr::null(),
-        };
-        let info = VkDescriptorSetLayoutCreateInfo {
-            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            bindingCount: 1,
-            pBindings: &binding,
-        };
-        VkError::check("vkCreateDescriptorSetLayout", unsafe {
-            (ctx.dev.create_descriptor_set_layout)(ctx.device, &info, std::ptr::null(), &mut arena.layout)
-        })?;
-        let size = VkDescriptorPoolSize {
-            r#type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            descriptorCount: 1,
-        };
-        let info = VkDescriptorPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            maxSets: 1,
-            poolSizeCount: 1,
-            pPoolSizes: &size,
-        };
-        VkError::check("vkCreateDescriptorPool", unsafe {
-            (ctx.dev.create_descriptor_pool)(ctx.device, &info, std::ptr::null(), &mut arena.pool)
-        })?;
-        let info = VkDescriptorSetAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            descriptorPool: arena.pool,
-            descriptorSetCount: 1,
-            pSetLayouts: &arena.layout,
-        };
-        VkError::check("vkAllocateDescriptorSets", unsafe {
-            (ctx.dev.allocate_descriptor_sets)(ctx.device, &info, &mut arena.set)
-        })?;
-        let globals = arena.globals.as_ref().unwrap();
-        let buffer = VkDescriptorBufferInfo {
-            buffer: globals.buffer,
-            offset: 0,
-            range: globals.size,
-        };
-        let write = VkWriteDescriptorSet {
-            sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            pNext: std::ptr::null(),
-            dstSet: arena.set,
-            dstBinding: BINDING_GLOBALS,
-            dstArrayElement: 0,
-            descriptorCount: 1,
-            descriptorType: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            pImageInfo: std::ptr::null(),
-            pBufferInfo: &buffer,
-            pTexelBufferView: std::ptr::null(),
-        };
-        unsafe { (ctx.dev.update_descriptor_sets)(ctx.device, 1, &write, 0, std::ptr::null()) };
-        Ok(arena)
-    }
-}
-
-impl Drop for Arena {
-    fn drop(&mut self) {
-        let ctx = self.ctx;
-        // Vulkan ignores a null pool or layout, what a failed `new` leaves; the pool frees its set.
-        unsafe {
-            (ctx.dev.destroy_descriptor_pool)(ctx.device, self.pool, std::ptr::null());
-            (ctx.dev.destroy_descriptor_set_layout)(ctx.device, self.layout, std::ptr::null());
-        }
-        for buffer in [self.globals.take(), self.arena.take()].into_iter().flatten() {
-            ctx.destroy_buffer_alloc(buffer);
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     ctx: &'static VkContext,
@@ -371,12 +247,7 @@ pub fn run(
     }
     let rebased = target.addresses == pengvin_shader::Addresses::Rebased;
     let lanes = host::wave_lanes(true, target.wave64);
-    let cap = &ctx.subgroup_size_props;
-    if !(ctx.subgroup_size_control
-        && cap.requiredSubgroupSizeStages & STAGE_MESH != 0
-        && cap.minSubgroupSize <= lanes
-        && cap.maxSubgroupSize >= lanes)
-    {
+    if ctx.subgroups.required(STAGE_MESH, lanes).is_none() {
         return Err(format!("{lanes}-lane mesh workgroups unavailable").into());
     }
     println!(
@@ -393,7 +264,7 @@ pub fn run(
         // The prefixes follow the scene in the arena, at title addresses like everything the shader reads.
         let pointers = u64::from(base) + bytes as u64;
         let cases = Cases::build(base, stage, pointers);
-        let arena = Arena::new(ctx, &[(u64::from(base), &data), (pointers, &cases.prefixes)])?;
+        let arena = Arena::new(ctx, &[(u64::from(base), &data), (pointers, &cases.prefixes)], 0, VK_SHADER_STAGE_ALL, &[])?;
         let r = Runner::new(ctx)?;
         for format in FORMATS {
             let compile = |words: &[u32], canvas: &Canvas| {
@@ -418,7 +289,6 @@ pub fn run(
                 errors.push(format!("{format:?}: {e}"));
             }
         }
-        ctx.destroy_buffer_alloc(prefix);
         r.unplace(u64::from(base), bytes)?;
     }
     if !errors.is_empty() {

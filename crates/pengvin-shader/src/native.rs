@@ -64,6 +64,8 @@
 //! 0x12 16-byte blobs (0x10 is the shader hash).
 //! Unknown versions are rejected so a format change shows up as an error.
 
+use std::borrow::Cow;
+
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
@@ -160,7 +162,7 @@ pub fn float_mode(rsrc1: u32) -> u8 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeProgram {
+pub struct NativeProgram<C = Vec<u8>> {
     pub stage: HwStage,
     pub wave64: bool,
     pub vgprs: u16,
@@ -169,21 +171,44 @@ pub struct NativeProgram {
     pub layout: Vec<RootParam>,
     pub used: Vec<UsedResource>,
     pub io: StageIo,
-    pub code: Vec<u8>,
+    pub code: C,
 }
 
-impl NativeProgram {
-    pub fn patched_code(&self) -> Vec<u8> {
-        let mut code = self.code.clone();
+impl<C> NativeProgram<C> {
+    pub fn map_code<T>(self, f: impl FnOnce(C) -> T) -> NativeProgram<T> {
+        NativeProgram {
+            stage: self.stage,
+            wave64: self.wave64,
+            vgprs: self.vgprs,
+            float_mode: self.float_mode,
+            layout: self.layout,
+            used: self.used,
+            io: self.io,
+            code: f(self.code),
+        }
+    }
+
+    pub fn patched<'a>(&'a self) -> Cow<'a, [u8]>
+    where
+        &'a C: Into<Cow<'a, [u8]>>,
+    {
+        let mut code = (&self.code).into();
         if let StageIo::Ps { patches, .. } = &self.io {
-            for p in patches {
-                let at = p.offset as usize * 4;
-                for (i, word) in p.code.iter().enumerate() {
-                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+            for patch in patches {
+                let start = patch.offset as usize * 4;
+                for (i, word) in patch.code.iter().enumerate() {
+                    let at = start + 4 * i;
+                    code.to_mut()[at..at + 4].copy_from_slice(&word.to_le_bytes());
                 }
             }
         }
         code
+    }
+}
+
+impl NativeProgram {
+    pub fn patched_code(&self) -> Vec<u8> {
+        self.patched().into_owned()
     }
 }
 
@@ -336,18 +361,6 @@ impl ComputeIo {
         };
         let ids = [take(7), take(8), take(9)];
         (ids, take(10))
-    }
-
-    /// SGPRs the hardware initializes: the user SGPRs, the enabled system
-    /// ones, then the scratch wave offset when scratch is enabled (bit 0).
-    pub fn initialized_sgprs(&self) -> u8 {
-        let (ids, info) = self.system_sgprs();
-        let end = ids.into_iter().chain([info]).flatten().map(|s| s + 1).max();
-        end.unwrap_or(0).max(self.user_sgprs()) + (self.rsrc2 & 1) as u8
-    }
-
-    pub fn thread_id_vgprs(&self) -> u8 {
-        (self.rsrc2 >> 11 & 3) as u8 + 1
     }
 
     pub fn lds_bytes(&self) -> u32 {
@@ -950,7 +963,6 @@ pub mod header {
     pub const SHADER_MASK: usize = 0x078;
     pub const PS_W32: u32 = 1 << 15;
     pub const CB_BLEND_CONTROL: usize = 0x0d0;
-    pub const SX_BLEND_OPT: usize = 0x100;
     pub const CB_COLOR_CONTROL: usize = 0x07c;
     pub const PA_CL_CLIP_CNTL: usize = 0x09c;
     pub const PA_SU_SC_MODE_CNTL: usize = 0x0a0;

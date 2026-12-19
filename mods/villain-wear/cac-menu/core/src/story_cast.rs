@@ -6,8 +6,6 @@
 use std::collections::HashMap;
 
 pub const FILE: &str = "villain-wear-story-cast.tsv";
-/// Protagonist Swap's settings file, re-read by it while the title runs.
-pub const SWAP_INI: &str = "protagonist-swap.ini";
 
 #[derive(Default, Debug, Clone)]
 pub struct StoryCast {
@@ -33,49 +31,10 @@ impl StoryCast {
         (StoryCast { ids }, bad)
     }
 
-    pub fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
-
     /// Protagonist Swap's id for a model key, when it is story cast.
     pub fn id_of(&self, key: u64) -> Option<&str> {
         self.ids.get(&key).map(String::as_str)
     }
-}
-
-/// Protagonist Swap's settings text with `lead` (`lucia` / `jason`) dressed as `id` (the lead's own name = back to
-/// themselves): `<lead> = id`, `<lead>_look = 0` and `<lead>_body = own` set, every other line kept as it was.
-pub fn swap_ini_with(text: &str, lead: &str, id: &str) -> String {
-    let want = [(lead.to_string(), id.to_string()), (format!("{lead}_look"), "0".into()), (format!("{lead}_body"), "own".into())];
-    let mut seen = [false; 3];
-    let mut out: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let key = l.split('=').next().map(str::trim).unwrap_or("");
-            if l.trim_start().starts_with(';') || !l.contains('=') {
-                return l.to_string();
-            }
-            match want.iter().position(|(k, _)| k == key) {
-                Some(i) => {
-                    seen[i] = true;
-                    format!("{} = {}", want[i].0, want[i].1)
-                }
-                None => l.to_string(),
-            }
-        })
-        .collect();
-    for (i, (k, v)) in want.iter().enumerate() {
-        if !seen[i] {
-            out.push(format!("{k} = {v}"));
-        }
-    }
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
 }
 
 #[cfg(test)]
@@ -88,13 +47,5 @@ mod tests {
         assert_eq!(bad, 2);
         assert_eq!(c.id_of(0x6307_3d1e_e4a0_783a), Some("vicki"));
         assert_eq!(c.id_of(0x1), None);
-    }
-
-    #[test]
-    fn ini_edit_keeps_other_lines() {
-        let t = "; comment lucia = no\nmod = on\nlucia = lucia\nlucia_look = 3\njason = cal\n";
-        let s = swap_ini_with(t, "lucia", "vicki");
-        assert_eq!(s, "; comment lucia = no\nmod = on\nlucia = vicki\nlucia_look = 0\njason = cal\nlucia_body = own\n");
-        assert!(swap_ini_with(&s, "lucia", "lucia").contains("lucia = lucia\n"));
     }
 }

@@ -15,7 +15,7 @@ use std::time::Instant;
 
 
 use crate::hook::{self, Regs};
-use crate::{guard, log, mem, runtime};
+use crate::{guard, log, mem};
 
 use crate::ident::FRAME_SITE as SITE;
 
@@ -64,8 +64,6 @@ static RING_SEQ: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
 static RING_TID: [AtomicU32; RING] = [const { AtomicU32::new(0) }; RING];
 static RING_NS: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
 
-/// Image size of the title (PE header), for telling title frames from others in a backtrace.
-const IMAGE_SIZE: usize = 0x0B06_D000;
 /// RVAs from findings/H and J (static analysis, unproven at run time).
 const TITLE_TLS_INDEX: usize = 0x06E0_8B2C;
 const LOCKS: [(&str, usize); 3] = [("stream", 0x074F_C280), ("recursive-A", 0x0789_5A98), ("recursive-B", 0x0958_85C0)];
@@ -137,24 +135,6 @@ pub(crate) fn teb(offset: usize) -> u64 {
 const SUMMARY_AT: [u64; 4] = [600, 6000, 60_000, 600_000];
 /// Entries (besides each thread's first) at which this thread's state and backtrace are logged.
 const PROBE_AT: [u64; 6] = [1, 2, 3, 50, 600, 6000];
-
-/// A return address as a title RVA with a tag for the two thread roles named in findings/H.
-fn frame_text(addr: usize) -> String {
-    let base = BASE.load(Relaxed);
-    if base != 0 && addr >= base && addr < base + IMAGE_SIZE {
-        let rva = addr - base;
-        let tag = if (0x0081_2620..=0x0081_2764).contains(&rva) {
-            "(update-thread job graph)"
-        } else if (0x0221_5EA0..0x0221_5F00).contains(&rva) {
-            "(title thread trampoline)"
-        } else {
-            ""
-        };
-        format!("R+{rva:x}{tag}")
-    } else {
-        format!("{addr:#x}")
-    }
-}
 
 fn backtrace() -> String {
     "n/a".into()
@@ -267,7 +247,7 @@ fn diagnostics(e: &cac_core::FrameEntry, tid: u32, now: u64) {
 }
 
 /// Called from the thunk on the title's frame thread, with the title's registers saved. Nothing may
-/// unwind out of it: a panic is caught, logged, and switches the creator off.
+/// unwind out of it: a panic is caught and logged.
 unsafe extern "win64" fn tick(_regs: *mut Regs) {
     let tid = mem::current_tid();
     let started = now_ns();
@@ -300,24 +280,6 @@ unsafe extern "win64" fn tick(_regs: *mut Regs) {
         if let Err(fault) = guard::guarded(crate::pswap::wears::tick_now) {
             log(&format!("frame hook: FAULT {:#010x} at {:#x} (touching {:#x}) in pswap::wears::tick_now", fault.code, fault.address, fault.data));
         }
-        if let Some(rt) = runtime::get() {
-            if !rt.is_off() {
-                match guard::guarded(|| rt.pump()) {
-                    Ok(()) => {}
-                    Err(fault) if fault.code == guard::PANIC => {
-                        let dropped = rt.switch_off();
-                        log(&format!("frame hook: a job PANICKED; the creator is off for this session ({dropped} jobs dropped)"));
-                    }
-                    Err(fault) => {
-                        let dropped = rt.switch_off();
-                        log(&format!(
-                            "frame hook: FAULT {:#010x} at {:#x} (touching {:#x}) while running a job; the creator is off for this session ({dropped} jobs dropped)",
-                            fault.code, fault.address, fault.data
-                        ));
-                    }
-                }
-            }
-        }
         // the self-test probes (probe_e0 / probe_hat; `active` is false unless one is switched on and armed)
         if crate::probe_live::active() {
             if let Err(fault) = guard::guarded(crate::probe_live::tick) {
@@ -326,9 +288,6 @@ unsafe extern "win64" fn tick(_regs: *mut Regs) {
         }
     });
     if outcome.is_err() {
-        if let Some(rt) = runtime::get() {
-            rt.switch_off();
-        }
-        log("frame hook: the frame code PANICKED; the creator is off for this session");
+        log("frame hook: the frame code PANICKED");
     }
 }

@@ -20,10 +20,7 @@ pub fn available() -> bool {
 }
 
 pub(super) fn failed(why: &str) {
-    if !FAILED.swap(true, Ordering::AcqRel) {
-        release_inputs();
-        tracing::error!(why, "XeFG disabled; presenting rendered frames")
-    }
+    turn_off(&FAILED, "XeFG", why);
 }
 
 pub(super) struct Engine {

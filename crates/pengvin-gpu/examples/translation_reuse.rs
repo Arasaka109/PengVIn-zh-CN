@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(game) = args.next() else {
@@ -34,13 +37,7 @@ fn main() {
             requests.push(id);
         },
     );
-    let jobs = match jobs {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
+    let jobs = cli::or_exit(jobs, 1);
     println!(
         "{jobs} jobs queued, {} with stages to translate: {} requests for {} distinct stages ({:.1} s)",
         jobs_with_stages.len(),

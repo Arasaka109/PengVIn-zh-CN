@@ -7,11 +7,6 @@
 
 #![allow(non_snake_case, static_mut_refs, clippy::all)]
 
-// Not run on purpose (wears.rs VICKI_KEY: the user wants look 14 left as the title has it); kept for the owner's decision.
-#[allow(dead_code)]
-mod datapatch;
-pub(crate) mod hook;
-pub(crate) mod mem;
 pub(crate) mod roster;
 pub(crate) mod settings;
 pub(crate) mod wears;

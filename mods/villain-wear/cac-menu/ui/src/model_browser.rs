@@ -14,8 +14,10 @@ use std::collections::{HashMap, VecDeque};
 use cac_core::model_facts::{derive, DerivedFacts, ModelClass};
 use cac_core::models::{Level, Mechanism, ModelCatalog, Protagonist, Verdict, JASON_KEY, LUCIA_KEY};
 
+use crate::app::Key;
 use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
+use crate::nav::Spots;
 use crate::text::Weight;
 use crate::theme::*;
 
@@ -24,7 +26,6 @@ use crate::theme::*;
 pub enum BrowserAction {
     Select(u64),
     SetMechanism(Mechanism),
-    ToggleExperimental(bool),
     /// Apply the selected model by the chosen mechanism (only ever queued when the verdict allows it).
     Apply { key: u64, mechanism: Mechanism, protagonist: Protagonist },
     /// Restore the current protagonist's own model and the look from before the first change.
@@ -140,8 +141,9 @@ pub enum Target {
     Row,
     SwitchBack,
     Mechanism(Mechanism),
-    Experimental,
     Apply,
+    Entry(usize),
+    Star(usize),
 }
 
 /// One of the three appearance states, as the host describes it.
@@ -248,7 +250,6 @@ pub struct BrowserLayout {
     pub card: Rect,
     pub mech_label: Rect,
     pub mechs: Vec<(Mechanism, Rect)>,
-    pub experimental: Rect,
     pub apply: Rect,
     pub apply_note: Rect,
     pub state_header: Rect,
@@ -259,24 +260,27 @@ pub struct BrowserLayout {
 }
 
 impl BrowserLayout {
-    pub fn rect_of(&self, t: Target, cursor: usize) -> Option<Rect> {
-        match t {
-            Target::Search => Some(self.search),
-            Target::Kind(k) => self.kinds.iter().find(|(x, _)| *x == k).map(|(_, r)| *r),
-            Target::Level(k) => self.levels.iter().find(|(x, _)| *x == k).map(|(_, r)| *r),
-            Target::ShowUnnamed => Some(self.show_unnamed),
-            Target::ShowVehicles => Some(self.show_vehicles),
-            Target::Row => self.rows.iter().find(|(i, _)| *i == cursor).map(|(_, r)| *r),
-            Target::SwitchBack => Some(self.switch_back),
-            Target::Mechanism(m) => self.mechs.iter().find(|(x, _)| *x == m).map(|(_, r)| *r),
-            Target::Experimental => Some(self.experimental),
-            Target::Apply => Some(self.apply),
+    pub fn spots(&self, cursor: usize) -> Spots<Target> {
+        let mut s = Spots::default();
+        for &(i, r) in &self.rows {
+            s.push(Target::Star(i), star_rect(r).intersect(&self.list));
+            s.push(Target::Entry(i), r.intersect(&self.list));
         }
+        s.push(Target::Search, self.search);
+        s.0.extend(self.kinds.iter().map(|&(k, r)| (Target::Kind(k), r)));
+        s.0.extend(self.levels.iter().map(|&(k, r)| (Target::Level(k), r)));
+        s.push(Target::ShowUnnamed, self.show_unnamed);
+        s.push(Target::ShowVehicles, self.show_vehicles);
+        s.push(Target::Row, self.rows.iter().find(|(i, _)| *i == cursor).map_or(self.list, |(_, r)| *r));
+        s.push(Target::SwitchBack, self.switch_back);
+        s.0.extend(self.mechs.iter().map(|&(m, r)| (Target::Mechanism(m), r)));
+        s.push(Target::Apply, self.apply);
+        s
     }
 
     /// Every control rect (not the list rows), for overlap and containment checks.
     pub fn controls(&self) -> Vec<Rect> {
-        let mut v = vec![self.search, self.show_unnamed, self.show_vehicles, self.list, self.strip, self.switch_back, self.card, self.experimental, self.apply];
+        let mut v = vec![self.search, self.show_unnamed, self.show_vehicles, self.list, self.strip, self.switch_back, self.card, self.apply];
         v.extend(self.kinds.iter().map(|c| c.1));
         v.extend(self.levels.iter().map(|c| c.1));
         v.extend(self.mechs.iter().map(|c| c.1));
@@ -327,7 +331,6 @@ pub struct ModelBrowser {
     /// The query's words, lowercased once per `set_query` (the filter runs for every entry on every keystroke).
     words: Vec<String>,
     mechanism: Mechanism,
-    experimental: bool,
     selected: Option<u64>,
     /// Entry indexes passing the filters, in list order.
     visible: Vec<usize>,
@@ -335,8 +338,6 @@ pub struct ModelBrowser {
     cursor: usize,
     pub list_scroll: f32,
     pub page_scroll: f32,
-    /// Show the focus ring (set by keys and pad, cleared by a click).
-    pub focus_visible: bool,
     /// Scroll the focused control into view on the next draw (set by keys; a wheel scroll must not be undone).
     reveal: bool,
     queue: VecDeque<BrowserAction>,
@@ -387,16 +388,12 @@ impl ModelBrowser {
             query: String::new(),
             words: Vec::new(),
             mechanism: Mechanism::AppearanceReplacement,
-            // owner 12-10 run 12: "allow experimental ... shouldn't even be an option": every model that is not
-            // Blocked can be applied (Experimental ones still ask to confirm first); the toggle is gone
-            experimental: true,
             selected: None,
             visible: Vec::new(),
             focus: Target::Search,
             cursor: 0,
             list_scroll: 0.0,
             page_scroll: 0.0,
-            focus_visible: false,
             reveal: true,
             queue: VecDeque::new(),
             pending_apply: false,
@@ -410,12 +407,6 @@ impl ModelBrowser {
     }
 
     // ---- state -----------------------------------------------------------------------------------------------
-
-    /// Presses a control as the pad's A would (scripted drivers and tests).
-    pub fn press(&mut self, t: Target) {
-        self.focus = t;
-        self.activate(t);
-    }
 
     pub fn entries(&self) -> &[BrowserEntry] {
         &self.entries
@@ -464,9 +455,6 @@ impl ModelBrowser {
     }
     pub fn mechanism(&self) -> Mechanism {
         self.mechanism
-    }
-    pub fn experimental(&self) -> bool {
-        self.experimental
     }
     pub fn selected(&self) -> Option<u64> {
         self.selected
@@ -580,7 +568,6 @@ impl ModelBrowser {
     /// Puts the keyboard focus on the search field (the `/` key). Typed text reaches the query only while it has it.
     pub fn focus_search(&mut self) {
         self.focus = Target::Search;
-        self.focus_visible = true;
         self.reveal = true;
     }
 
@@ -676,7 +663,7 @@ impl ModelBrowser {
         if Some(k) == self.view.protagonist.key() {
             return Err("This is the current character's own model. Use Switch back to restore it.".into());
         }
-        gate_reason(self.verdict_of(e), self.experimental).map_err(|s| s.to_string())?;
+        gate_reason(self.verdict_of(e), true).map_err(|s| s.to_string())?;
         Ok((k, self.mechanism))
     }
 
@@ -796,11 +783,17 @@ impl ModelBrowser {
                 }
             }
             Target::Mechanism(m) => self.set_mechanism(m),
-            Target::Experimental => {
-                self.experimental = !self.experimental;
-                self.push(BrowserAction::ToggleExperimental(self.experimental));
-            }
             Target::Apply => self.do_apply(),
+            Target::Entry(i) => {
+                self.focus = Target::Row;
+                self.select_row(i);
+            }
+            Target::Star(i) => {
+                if let Some(&e) = self.visible.get(i) {
+                    let key = self.entries[e].key;
+                    self.toggle_favourite(key);
+                }
+            }
         }
     }
 
@@ -831,7 +824,6 @@ impl ModelBrowser {
 
     /// Keyboard and controller.
     pub fn key(&mut self, k: BrowserKey) {
-        self.focus_visible = true;
         self.reveal = true;
         if !self.targets().contains(&self.focus) {
             self.focus = Target::Search;
@@ -882,60 +874,31 @@ impl ModelBrowser {
     /// selection is"): the nearest control in that direction, the list rows first move the cursor inside the list.
     /// Without a layout it falls back to `key`.
     pub fn key_spatial(&mut self, k: BrowserKey, l: &BrowserLayout) {
-        let (dx, dy): (f32, f32) = match k {
-            BrowserKey::Up => (0.0, -1.0),
-            BrowserKey::Down => (0.0, 1.0),
-            BrowserKey::Left => (-1.0, 0.0),
-            BrowserKey::Right => (1.0, 0.0),
+        let key = match k {
+            BrowserKey::Up => Key::Up,
+            BrowserKey::Down => Key::Down,
+            BrowserKey::Left => Key::Left,
+            BrowserKey::Right => Key::Right,
             _ => return self.key(k),
         };
-        self.focus_visible = true;
         self.reveal = true;
-        if !self.targets().contains(&self.focus) {
+        let targets = self.targets();
+        if !targets.contains(&self.focus) {
             self.focus = Target::Search;
         }
         let n = self.visible.len();
-        if self.focus == Target::Row && dy != 0.0 {
-            let c = self.cursor as isize + dy as isize;
+        if self.focus == Target::Row && matches!(key, Key::Up | Key::Down) {
+            let c = self.cursor as isize + if key == Key::Down { 1 } else { -1 };
             if c >= 0 && (c as usize) < n {
                 self.cursor = c as usize;
                 return;
             }
         }
-        let rect = |t: Target| if t == Target::Row { l.rect_of(t, self.cursor).or(Some(l.list)) } else { l.rect_of(t, self.cursor) };
-        let Some(from) = rect(self.focus) else { return self.key(k) };
-        let (fx, fy) = (from.x + from.w / 2.0, from.y + from.h / 2.0);
-        let mut best: Option<(f32, Target)> = None;
-        for t in self.targets() {
-            if t == self.focus {
-                continue;
-            }
-            let Some(r) = rect(t) else { continue };
-            // ahead: the whole rect past the near edge of ours (a little overlap allowed)
-            let ahead = match (dx as i32, dy as i32) {
-                (0, -1) => r.bottom() <= from.y + 4.0,
-                (0, 1) => r.y >= from.bottom() - 4.0,
-                (-1, 0) => r.right() <= from.x + 4.0,
-                _ => r.x >= from.right() - 4.0,
-            };
-            if !ahead {
-                continue;
-            }
-            let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            // along the direction, plus how far off to the side (zero while the two overlap on that axis)
-            let (along, side) = if dy != 0.0 {
-                let gap = (r.x - from.right()).max(from.x - r.right()).max(0.0);
-                ((cy - fy).abs(), gap + (cx - fx).abs() * 0.1)
-            } else {
-                let gap = (r.y - from.bottom()).max(from.y - r.bottom()).max(0.0);
-                ((cx - fx).abs(), gap + (cy - fy).abs() * 0.1)
-            };
-            let score = along + side * 3.0;
-            if best.is_none_or(|(b, _)| score < b) {
-                best = Some((score, t));
-            }
+        let spots = l.spots(self.cursor).only(|t| targets.contains(&t));
+        if !spots.has(self.focus) {
+            return self.key(k);
         }
-        if let Some((_, t)) = best {
+        if let Some(t) = spots.toward(self.focus, key, true, 3.0) {
             self.focus = t;
             if t == Target::Row && n > 0 {
                 self.cursor = self.cursor.min(n - 1);
@@ -943,36 +906,13 @@ impl ModelBrowser {
         }
     }
 
-    /// A click at a canvas point (design units) against a layout from `layout`/`draw` of the same state.
-    pub fn click(&mut self, l: &BrowserLayout, x: f32, y: f32) {
-        self.focus_visible = false;
-        if !l.area.contains(x, y) {
-            return;
-        }
-        if l.list.contains(x, y) {
-            if let Some(&(i, r)) = l.rows.iter().find(|(_, r)| r.contains(x, y)) {
-                if star_rect(r).contains(x, y) {
-                    let key = self.entries[self.visible[i]].key;
-                    self.toggle_favourite(key);
-                    return;
-                }
-                self.focus = Target::Row;
-                self.select_row(i);
-            }
-            return;
-        }
-        let hit = [Target::Search, Target::ShowUnnamed, Target::ShowVehicles, Target::SwitchBack, Target::Apply]
-            .into_iter()
-            .chain(KindFilter::ALL.iter().map(|&k| Target::Kind(k)))
-            .chain(LevelFilter::ALL.iter().map(|&k| Target::Level(k)))
-            .chain([Mechanism::AppearanceReplacement, Mechanism::EntitySwap].into_iter().map(Target::Mechanism))
-            .find(|&t| l.rect_of(t, self.cursor).is_some_and(|r| r.contains(x, y)));
-        if let Some(t) = hit {
+    pub fn press(&mut self, t: Target) {
+        if !matches!(t, Target::Entry(_) | Target::Star(_)) {
             self.focus = t;
-            // a click in the search box only focuses it (typing follows); Accept on it is what moves to the list
-            if t != Target::Search {
-                self.activate(t);
-            }
+        }
+        // a click in the search box only focuses it (typing follows); Accept on it is what moves to the list
+        if t != Target::Search {
+            self.activate(t);
         }
     }
 
@@ -1088,7 +1028,6 @@ impl ModelBrowser {
         let (rects, end) = flow(&ws, rx, y, rw, MECH_H, 8.0);
         l.mechs = [Mechanism::AppearanceReplacement, Mechanism::EntitySwap].into_iter().zip(rects).collect();
         y = end + GAP;
-        l.experimental = Rect::new(rx, y, 0.0, 0.0); // no toggle (always allowed)
         l.apply = Rect::new(rx, y, rw, BTN_H);
         y += BTN_H + 6.0;
         let note = self.apply_note();
@@ -1124,19 +1063,10 @@ impl ModelBrowser {
         }
     }
 
-    /// How far the page (narrow) or the detail column (wide) can scroll.
-    pub fn max_page_scroll(&self, g: Option<&Gfx<'_>>, area: Rect) -> f32 {
-        (self.layout(g, area).content_h - area.h).max(0.0)
-    }
-
     // ---- drawing ---------------------------------------------------------------------------------------------
 
-    fn ring(&self, t: Target) -> bool {
-        self.focus_visible && self.focus == t
-    }
-
     /// Draws the browser into `area` and returns its layout (for `click` and `scroll_by`).
-    pub fn draw(&mut self, g: &mut Gfx, area: Rect, hover: Option<(f32, f32)>) -> BrowserLayout {
+    pub fn draw(&mut self, g: &mut Gfx, area: Rect, hover: Option<Target>, pad: bool) -> BrowserLayout {
         // one layout per draw: `content_h` and `max_list_scroll` do not depend on the scroll offsets, so the first
         // layout gives the limits and is reused unless a scroll offset really moved
         let mut l = self.layout(Some(&*g), area);
@@ -1162,7 +1092,7 @@ impl ModelBrowser {
         }
         let page_target = !matches!(self.focus, Target::Search | Target::Kind(_) | Target::Level(_) | Target::ShowUnnamed | Target::ShowVehicles | Target::Row) || !l.wide;
         if page_target && reveal {
-            if let Some(r) = l.rect_of(self.focus, self.cursor) {
+            if let Some(r) = l.spots(self.cursor).rect(self.focus) {
                 let (top, bot) = (area.y + 8.0, area.bottom() - 8.0);
                 let d = if r.y < top { r.y - top } else if r.bottom() > bot { r.bottom() - bot } else { 0.0 };
                 if d != 0.0 {
@@ -1174,17 +1104,18 @@ impl ModelBrowser {
             l = self.layout(Some(&*g), area);
         }
         g.clip(area);
-        self.draw_all(g, &l, hover);
+        self.draw_all(g, &l, hover, pad);
         g.unclip();
         l
     }
 
-    fn draw_all(&self, g: &mut Gfx, l: &BrowserLayout, hover: Option<(f32, f32)>) {
-        let hov = |r: Rect| hover.is_some_and(|(x, y)| r.contains(x, y) && l.area.contains(x, y));
+    fn draw_all(&self, g: &mut Gfx, l: &BrowserLayout, hover: Option<Target>, pad: bool) {
+        let hov = |t: Target| hover == Some(t);
+        let ring = |t: Target| pad && self.focus == t;
         // search
         g.rrect(l.search, RADIUS, SLATE);
         let focused = self.focus == Target::Search;
-        if self.ring(Target::Search) {
+        if ring(Target::Search) {
             g.stroke(l.search, RADIUS, 3.0, CHAMPAGNE);
         }
         let inner = Rect::new(l.search.x + 16.0, l.search.y, l.search.w - 32.0, l.search.h);
@@ -1196,13 +1127,13 @@ impl ModelBrowser {
         }
         // chips and toggles
         for (k, r) in &l.kinds {
-            self.chip_button(g, *r, k.label(), self.kind == *k, self.ring(Target::Kind(*k)), hov(*r));
+            self.chip_button(g, *r, k.label(), self.kind == *k, ring(Target::Kind(*k)), hov(Target::Kind(*k)));
         }
         for (k, r) in &l.levels {
-            self.chip_button(g, *r, k.label(), self.level == *k, self.ring(Target::Level(*k)), hov(*r));
+            self.chip_button(g, *r, k.label(), self.level == *k, ring(Target::Level(*k)), hov(Target::Level(*k)));
         }
-        self.chip_button(g, l.show_unnamed, &self.toggle_label(Target::ShowUnnamed), self.show_unnamed, self.ring(Target::ShowUnnamed), hov(l.show_unnamed));
-        self.chip_button(g, l.show_vehicles, &self.toggle_label(Target::ShowVehicles), self.show_vehicles, self.ring(Target::ShowVehicles), hov(l.show_vehicles));
+        self.chip_button(g, l.show_unnamed, &self.toggle_label(Target::ShowUnnamed), self.show_unnamed, ring(Target::ShowUnnamed), hov(Target::ShowUnnamed));
+        self.chip_button(g, l.show_vehicles, &self.toggle_label(Target::ShowVehicles), self.show_vehicles, ring(Target::ShowVehicles), hov(Target::ShowVehicles));
         // list
         g.rrect(l.list, RADIUS, SLATE.faded(0.6));
         g.clip(l.list.intersect(&l.area));
@@ -1213,11 +1144,11 @@ impl ModelBrowser {
             let e = &self.entries[self.visible[*i]];
             let sel = self.selected == Some(e.key);
             let cur = *i == self.cursor;
-            g.rrect(*r, RADIUS - 2.0, if sel { SLATE_HI } else if hov(*r) { STEEL } else { SLATE });
+            g.rrect(*r, RADIUS - 2.0, if sel { SLATE_HI } else if hov(Target::Entry(*i)) || hov(Target::Star(*i)) { STEEL } else { SLATE });
             if sel {
                 g.rrect(Rect::new(r.x, r.y + 6.0, 5.0, r.h - 12.0), 2.0, CHAMPAGNE);
             }
-            if cur && self.ring(Target::Row) {
+            if cur && ring(Target::Row) {
                 g.stroke(*r, RADIUS - 2.0, 3.0, CHAMPAGNE);
             }
             let v = self.verdict_of(e);
@@ -1267,7 +1198,7 @@ impl ModelBrowser {
         };
         g.text_in(who, l.title, T_SECTION, Weight::Semibold, IVORY, Align::Left);
         let can = self.can_switch_back() && !self.pending_switch;
-        draw_button(g, l.switch_back, &self.switch_back_label(), can, self.ring(Target::SwitchBack), hov(l.switch_back));
+        draw_button(g, l.switch_back, &self.switch_back_label(), can, ring(Target::SwitchBack), hov(Target::SwitchBack));
         // selected card
         g.rrect(l.card, RADIUS, SLATE);
         let c_in = Rect::new(l.card.x + PADI, l.card.y + 12.0, l.card.w - 2.0 * PADI, l.card.h - 24.0);
@@ -1289,26 +1220,11 @@ impl ModelBrowser {
         // mechanism
         g.text_in("MECHANISM", l.mech_label, T_CAPTION - 2.0, Weight::Semibold, MIST_DIM, Align::Left);
         for (m, r) in &l.mechs {
-            self.chip_button(g, *r, mechanism_label(*m), self.mechanism == *m, self.ring(Target::Mechanism(*m)), hov(*r));
-        }
-        // experimental toggle: not shown (always allowed)
-        let e = l.experimental;
-        if e.w > 0.0 {
-        g.rrect(e, RADIUS, if hov(e) { STEEL } else { SLATE });
-        if self.ring(Target::Experimental) {
-            g.stroke(e, RADIUS, 3.0, CHAMPAGNE);
-        }
-        let bx = Rect::new(e.x + 14.0, e.y + 12.0, 24.0, 24.0);
-        g.stroke(bx, 5.0, 2.0, if self.experimental { WARNING } else { MIST_DIM });
-        if self.experimental {
-            g.rrect(bx.inset(5.0), 3.0, WARNING);
-        }
-        let lab = if self.experimental { "Allow experimental: on" } else { "Allow experimental: off" };
-        g.text_in(lab, Rect::new(e.x + 50.0, e.y, e.w - 62.0, e.h), T_BODY, Weight::Semibold, IVORY, Align::Left);
+            self.chip_button(g, *r, mechanism_label(*m), self.mechanism == *m, ring(Target::Mechanism(*m)), hov(Target::Mechanism(*m)));
         }
         // apply
         let ok = self.apply_state().is_ok() && !self.pending_apply;
-        draw_button(g, l.apply, "Apply", ok, self.ring(Target::Apply), hov(l.apply));
+        draw_button(g, l.apply, "Apply", ok, ring(Target::Apply), hov(Target::Apply));
         g.paragraph(&self.apply_note(), l.apply_note, T_CAPTION, Weight::Regular, if ok { MIST } else { MIST_DIM }, 3);
         // appearance states
         g.text_in("APPEARANCE STATE", l.state_header, T_CAPTION - 2.0, Weight::Semibold, MIST_DIM, Align::Left);

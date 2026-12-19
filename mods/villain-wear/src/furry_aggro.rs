@@ -11,14 +11,14 @@
 //! 2. worn items: the player's metaped worn list (probe_logic read_worn, read-only memory), checked against the list;
 //! 3. nearby peds: GET_PED_NEARBY_PEDS writes a pointer to the title's managed array into the first cell (Kerosene
 //!    game.cpp scanManaged: count at +0x10, 16-byte refs from qword 5); the array is read with ReadProcessMemory;
-//! 4. per ped: exists, is a ped, not a player, not dead (IS_ENTITY_DEAD, never IS_PED_DEAD_OR_DYING: Kerosene saw it
-//!    hang the title on every-tick scans), distance, then IS_PED_HUMAN, model, predator test, IS_PED_IN_COMBAT;
+//! 4. per ped: exists, is a ped, distance, not a player, not dead (IS_ENTITY_DEAD, never IS_PED_DEAD_OR_DYING: Kerosene
+//!    saw it hang the title on every-tick scans), then IS_PED_HUMAN, model, predator test, IS_PED_IN_COMBAT;
 //! 5. the machine (furry_aggro_logic::Machine) says which peds to trigger once and which to clear.
 //!
 //! Attack start (owner change 12-10: once per predator, the title's AI runs it): `furry_aggro_task = charge` (default)
 //! TASK_COMBAT_ANIMAL_CHARGE_PED(ped, player, 0, TRUE) as Kerosene animals.cpp calls it; `combat` TASK_COMBAT_PED(ped,
-//! player, 0, 0, 0, 0) as Kerosene engine_vicehook.cpp `fight` calls it. Undo: CLEAR_PED_TASKS(ped, FALSE, FALSE)
-//! only on peds we triggered, only if they still exist and are not dead.
+//! player, 0, 0, 0, 0) as Kerosene engine_vicehook.cpp `fight` calls it. Undo: CLEAR_PED_TASKS(ped, FALSE) only on
+//! peds we triggered, only if they still exist and are not dead.
 //!
 //! Every native call is inside `guard::guarded`; a fault, or VISE refusing a native the feature needs, turns the
 //! feature off for the session after clearing what we triggered (logged once). Logs: `furry_aggro_*` lines in
@@ -32,42 +32,20 @@
 //! pointer); IS_PED_HUMAN on animals; GET_IS_PREDATOR semantics (logged per model, default source is the static list);
 //! which model key form GET_ENTITY_MODEL returns (both catalog forms are listed); that the charge task makes a
 //! predator attack and hurt the player, and how long it runs; that IS_PED_IN_COMBAT(ped, player) is true while the
-//! charge runs (if not, an in-range predator is triggered again every 3 s); CLEAR_PED_TASKS taking two BOOLs in this
-//! build (VISE audit reads one; the extra cell is ignored); that a VISE tick still runs after DLL_PROCESS_DETACH;
+//! charge runs (if not, an in-range predator is triggered again every 3 s); that a VISE tick still runs after
+//! DLL_PROCESS_DETACH;
 //! what the two BOOLs of HAS_ENTITY_CLEAR_LOS_TO_ENTITY select (passed 0, 0) and that it is true for a predator in
 //! plain view (if it is never true, nothing triggers: furry_aggro_trigger lines stop appearing).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
+use crate::ambient::{self as nv, Log, R};
 use crate::furry_aggro_logic::{self as fl, Act, Cand, Why};
 use crate::preview_copy::{base, H};
 use crate::probe_logic as pl;
-use crate::vise_link::invoke;
 
-mod nat {
-    // Kerosene sdk/vicehook/inc/natives.h and game.cpp; all present in VISE profile natives.1.0.2.1.json
-    pub const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77; // as preview_copy.rs
-    pub const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A_64F3_8E2B_40A7;
-    pub const GET_PED_NEARBY_PEDS: u64 = 0x8173_B594_DC07_0A03; // (Ped, Any* out, int ignoreType)
-    pub const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914; // (Entity) -> BOOL
-    pub const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E; // (Entity) -> BOOL
-    pub const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB; // (Ped) -> BOOL
-    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077; // (Entity) -> BOOL
-    pub const IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2; // (Ped) -> BOOL
-    pub const IS_PED_IN_COMBAT: u64 = 0x9959_D871_B7A6_0E03; // (Ped, Ped target) -> BOOL
-    pub const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C; // (Entity) -> model key
-    pub const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9; // (Entity, BOOL alive) -> Vector3 cells
-    pub const GET_IS_PREDATOR: u64 = 0x9F5C_8751_A026_B099; // (Entity) -> BOOL; name inferred (VISE pass3, MEDIUM)
-    pub const TASK_COMBAT_ANIMAL_CHARGE_PED: u64 = 0x3066_0C97_11C5_5BEB; // (Ped, Ped target, Any, BOOL)
-    pub const TASK_COMBAT_PED: u64 = 0xF845_3B7B_0E99_1B7B; // (Ped, Ped target, Hash, int, int, int)
-    pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED; // (Ped, BOOL, BOOL)
-    // owner 12-11: line of sight. VISE natives.1.0.2.1.json (hash, RVA 0x03C0D2C0); layout h,h,b,b->b in VISE
-    // docs/re-shards/sweep-ped-entity-player-1.0.2.1.md:1053 (corroborated); Kerosene natives.h:1056 (Entity, Entity,
-    // BOOL, BOOL). The two BOOLs' meaning is UNVERIFIED (passed 0, 0). Shared with fur_hostility.rs.
-    pub const HAS_ENTITY_CLEAR_LOS_TO_ENTITY: u64 = 0xD2DC_5E53_0320_0848;
-}
+use crate::nat;
 
 /// Config `furry_aggro = on` (default off); set by `configure`.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -79,54 +57,14 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 pub const LIST_FILE: &str = "villain-wear-furry.tsv";
 const LOG_PER_EVENT: u32 = 30;
 const MAX_MODELS_LOGGED: usize = 96;
-/// Most array entries looked at per scan (Kerosene refuses counts over 512).
-const MAX_ARRAY: u64 = 512;
-const MAX_EXAMINED: usize = 64;
 
 struct State {
     m: fl::Machine,
     next_scan: u64,
     furry_was: Option<bool>,
-    logged: HashMap<&'static str, u32>,
+    log: Log,
     models: Vec<u64>,
     stopped_why: Option<&'static str>,
-}
-
-/// A native failed: `Fault` = the guard caught a hardware fault (or panic); `Refused` = VISE refused the call.
-#[derive(Debug)]
-#[allow(dead_code)] // fields are read through Debug in the fault log line
-enum Bad {
-    Fault(&'static str, crate::guard::Fault),
-    Refused(&'static str),
-}
-
-type R<T> = Result<T, Bad>;
-
-fn call(name: &'static str, hash: u64, args: &[u64]) -> R<[u64; 4]> {
-    match crate::guard::guarded(|| invoke(hash, args)) {
-        Ok(Some(r)) => Ok(r),
-        Ok(None) => Err(Bad::Refused(name)),
-        Err(f) => Err(Bad::Fault(name, f)),
-    }
-}
-
-fn yes(name: &'static str, hash: u64, args: &[u64]) -> R<bool> {
-    call(name, hash, args).map(|r| r[0] as u32 != 0)
-}
-
-fn log_ev(st: &mut State, ev: &'static str, detail: String) {
-    let n = st.logged.entry(ev).or_insert(0);
-    *n += 1;
-    if *n > LOG_PER_EVENT {
-        return;
-    }
-    let tail = if *n == LOG_PER_EVENT { " (last line of this event this session)" } else { "" };
-    crate::log(&format!("{ev}: {detail}{tail}"));
-    crate::probe_live::emit_ext(ev, &[("detail", detail)]);
-}
-
-fn hx(h: H) -> String {
-    format!("{:x}:{:x}", h.0, h.1)
 }
 
 /// Main thread at load: config and the furry list. With `furry_aggro` off this only logs one line.
@@ -171,7 +109,7 @@ fn live_cfg(cfg: &fl::Config) -> fl::Config {
 pub fn tick() {
     let Some(cfg) = CFG.get() else { return };
     let Ok(mut slot) = STATE.try_lock() else { return };
-    let st = slot.get_or_insert_with(|| State { m: fl::Machine::default(), next_scan: 0, furry_was: None, logged: HashMap::new(), models: Vec::new(), stopped_why: None });
+    let st = slot.get_or_insert_with(|| State { m: fl::Machine::default(), next_scan: 0, furry_was: None, log: Log::new(LOG_PER_EVENT), models: Vec::new(), stopped_why: None });
     if st.m.disabled {
         return;
     }
@@ -179,7 +117,7 @@ pub fn tick() {
     // the Settings page's live values (owner 12-11) over the render config, once the host installed them
     let cfg = &live_cfg(cfg);
     // feature, menu open, or DLL stopping: clear what we triggered, once
-    let stop = if crate::gate_feed::SHUTDOWN.load(Relaxed) {
+    let stop = if crate::stopping() {
         Some("dll_stopping")
     } else if !ENABLED.load(Acquire) || !cfg.on {
         Some("feature_off")
@@ -193,7 +131,7 @@ pub fn tick() {
             st.stopped_why = Some(why);
             let acts = st.m.clear_all(Why::Stopped);
             run_clears(st, &acts);
-            log_ev(st, "furry_aggro_stopped", format!("why={why} cleared={}", acts.len()));
+            st.log.detail("furry_aggro_stopped", format!("why={why} cleared={}", acts.len()));
         }
         return;
     }
@@ -206,49 +144,31 @@ pub fn tick() {
     if let Err(b) = scan(st, cfg, now) {
         let acts = st.m.fault();
         run_clears(st, &acts);
-        log_ev(st, "furry_aggro_fault", format!("{b:?}; feature off for this session, cleared {} peds we triggered", acts.len()));
+        st.log.detail("furry_aggro_fault", format!("{b:?}; feature off for this session, cleared {} peds we triggered", acts.len()));
     }
 }
 
 fn scan(st: &mut State, cfg: &fl::Config, now: u64) -> R<()> {
-    if base() == 0 || !crate::vise_link::attached() {
-        return Ok(());
-    }
-    if crate::model_swap::BUSY.load(Relaxed) || yes("GET_IS_LOADING_SCREEN_ACTIVE", nat::GET_IS_LOADING_SCREEN_ACTIVE, &[])? {
-        return Ok(()); // keep state, look again later
-    }
-    let r = call("PLAYER_PED_ID", nat::PLAYER_PED_ID, &[])?;
-    let me: H = (r[0], r[1]);
-    if (me.0 | me.1) == 0 {
-        return Ok(());
-    }
+    let Some(me) = nv::player()? else { return Ok(()) };
     // the player as an animal (Menyoo / Kerosene swap): off until human again
-    let player_human = yes("IS_PED_HUMAN", nat::IS_PED_HUMAN, &[me.0, me.1])?;
-    let furry = player_human && wearing_furry();
+    let (player_human, furry) = in_fur(me)?;
     if st.furry_was != Some(furry) {
         st.furry_was = Some(furry);
-        log_ev(st, "furry_aggro_worn", format!("furry={furry} player_human={player_human}"));
+        st.log.detail("furry_aggro_worn", format!("furry={furry} player_human={player_human}"));
     }
     let cands = if furry { nearby(st, cfg, me)? } else { Vec::new() };
     let acts = st.m.plan(furry, &cands, cfg.radius_m, now);
     // clears first: a trigger that fails below takes the fault path, which clears only peds still tracked
     run_clears(st, &acts);
     for a in &acts {
-        match *a {
-            Act::Trigger(h, why) => {
-                let res = match cfg.task {
-                    fl::TaskKind::Charge => call("TASK_COMBAT_ANIMAL_CHARGE_PED", nat::TASK_COMBAT_ANIMAL_CHARGE_PED, &[h.0, h.1, me.0, me.1, 0, 1]),
-                    fl::TaskKind::Combat => call("TASK_COMBAT_PED", nat::TASK_COMBAT_PED, &[h.0, h.1, me.0, me.1, 0, 0, 0, 0]),
-                };
-                if let Err(b) = res {
-                    // still tracked by the machine, so the fault path clears it too
-                    return Err(b);
-                }
-                let d = cands.iter().find(|c| c.h == h).map_or(-1.0, |c| c.dist2.sqrt());
-                log_ev(st, "furry_aggro_trigger", format!("ped={} why={} dist_m={d:.1} task={:?}", hx(h), why.as_str(), cfg.task));
-            }
-            Act::Clear(..) => {}
+        let Act::Trigger(h, why) = *a else { continue };
+        // still tracked by the machine, so the fault path clears it too
+        match cfg.task {
+            fl::TaskKind::Charge => nv::call("TASK_COMBAT_ANIMAL_CHARGE_PED", nat::TASK_COMBAT_ANIMAL_CHARGE_PED, &[h.0, h.1, me.0, me.1, 0, 1]).map(drop)?,
+            fl::TaskKind::Combat => nv::combat(h, me)?,
         }
+        let d = cands.iter().find(|c| c.h == h).map_or(-1.0, |c| c.dist2.sqrt());
+        st.log.detail("furry_aggro_trigger", format!("ped={} why={} dist_m={d:.1} task={:?}", nv::hx(h), why.as_str(), cfg.task));
     }
     Ok(())
 }
@@ -258,15 +178,18 @@ fn scan(st: &mut State, cfg: &fl::Config, now: u64) -> R<()> {
 fn run_clears(st: &mut State, acts: &[Act]) {
     for a in acts {
         let Act::Clear(h, why) = *a else { continue };
-        let alive = yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[h.0, h.1]).unwrap_or(false)
-            && !yes("IS_ENTITY_DEAD", nat::IS_ENTITY_DEAD, &[h.0, h.1]).unwrap_or(true);
-        let res = if alive { Some(call("CLEAR_PED_TASKS", nat::CLEAR_PED_TASKS, &[h.0, h.1, 0, 0]).is_ok()) } else { None };
-        log_ev(st, "furry_aggro_clear", format!("ped={} why={} cleared={}", hx(h), why.as_str(), match res { Some(true) => "yes", Some(false) => "failed", None => "gone_or_dead" }));
+        let res = nv::restore(h);
+        st.log.detail("furry_aggro_clear", format!("ped={} why={} cleared={res}", nv::hx(h), why.as_str()));
     }
 }
 
-/// The REAL player's worn list (read from the player's metaped) holds a fur item. Also used by fur_hostility.rs.
-pub(crate) fn wearing_furry() -> bool {
+pub(crate) fn in_fur(me: H) -> R<(bool, bool)> {
+    let human = nv::human(me)?;
+    Ok((human, human && wearing_furry()))
+}
+
+/// The REAL player's worn list (read from the player's metaped) holds a fur item.
+fn wearing_furry() -> bool {
     let Some(set) = FURRY.get() else { return false };
     let r = pl::read_player(&crate::live::ProcMem, base());
     // unreadable worn list counts as not worn (conservative: clears)
@@ -274,52 +197,23 @@ pub(crate) fn wearing_furry() -> bool {
     fl::wearing_furry(&worn, set)
 }
 
-fn coords(h: H) -> R<[f32; 3]> {
-    let r = call("GET_ENTITY_COORDS", nat::GET_ENTITY_COORDS, &[h.0, h.1, 0])?;
-    Ok(fl::coords_from_cells(r[0], r[1]))
-}
-
 /// The nearby peds as candidates (tracked ones included whatever their distance; others only within radius + 2 m).
 fn nearby(st: &mut State, cfg: &fl::Config, me: H) -> R<Vec<Cand>> {
-    let pos = coords(me)?;
-    let mut buf = [0u64; 8];
-    call("GET_PED_NEARBY_PEDS", nat::GET_PED_NEARBY_PEDS, &[me.0, me.1, buf.as_mut_ptr() as u64, 0xFFFF_FFFF])?;
-    // SAFETY: our own buffer; the title wrote its first cell behind the compiler's back
-    let arr = unsafe { std::ptr::read_volatile(buf.as_ptr()) } as usize;
-    let count = if arr < 0x10000 { None } else { crate::mem::u64(arr + 0x10) };
-    let Some(count) = count.filter(|c| *c <= MAX_ARRAY) else {
-        log_ev(st, "furry_aggro_nearby_unreadable", format!("array=0x{arr:x}"));
-        return Ok(Vec::new());
-    };
     let keep = cfg.radius_m + fl::HYSTERESIS_M;
     let mut out = Vec::new();
-    for i in 0..count as usize {
-        if i >= MAX_EXAMINED {
-            break;
-        }
-        let (Some(a), Some(b)) = (crate::mem::u64(arr + 0x28 + i * 16), crate::mem::u64(arr + 0x30 + i * 16)) else { break };
-        let h: H = (a, b);
-        if (a | b) == 0 || h == me || out.iter().any(|c: &Cand| c.h == h) {
+    for (h, dist2) in nv::nearby(me, &mut st.log, "furry_aggro_nearby_unreadable")? {
+        if !st.m.is_tracked(h) && dist2 > keep * keep {
             continue;
         }
-        if !yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[a, b])?
-            || !yes("IS_ENTITY_A_PED", nat::IS_ENTITY_A_PED, &[a, b])?
-            || yes("IS_PED_A_PLAYER", nat::IS_PED_A_PLAYER, &[a, b])?
-            || yes("IS_ENTITY_DEAD", nat::IS_ENTITY_DEAD, &[a, b])?
-        {
+        if nv::is_player(h)? || nv::dead(h)? {
             continue;
         }
-        let d2 = fl::dist2(pos, coords(h)?);
-        let tracked = st.m.is_tracked(h);
-        if !tracked && d2 > keep * keep {
-            continue;
-        }
-        let human = yes("IS_PED_HUMAN", nat::IS_PED_HUMAN, &[a, b])?;
+        let human = nv::human(h)?;
         let predator = if human { false } else { predator(st, cfg, h)? };
-        let in_combat = yes("IS_PED_IN_COMBAT", nat::IS_PED_IN_COMBAT, &[a, b, me.0, me.1])?;
+        let in_combat = nv::fighting(h, me)?;
         // line of sight (owner 12-11) only where it can matter: a predator
-        let los = predator && yes("HAS_ENTITY_CLEAR_LOS_TO_ENTITY", nat::HAS_ENTITY_CLEAR_LOS_TO_ENTITY, &[a, b, me.0, me.1, 0, 0])?;
-        out.push(Cand { h, human, predator, dist2: d2, in_combat, los });
+        let los = predator && nv::clear_los(h, me)?;
+        out.push(Cand { h, human, predator, dist2, in_combat, los });
     }
     Ok(out)
 }
@@ -327,12 +221,8 @@ fn nearby(st: &mut State, cfg: &fl::Config, me: H) -> R<Vec<Cand>> {
 /// Predator test for an animal: GET_IS_PREDATOR (refused = unavailable, not a fault) and/or the static list, as
 /// `furry_aggro_source` says. One log line per model: model key, list name, native answer, decision.
 fn predator(st: &mut State, cfg: &fl::Config, h: H) -> R<bool> {
-    let model = call("GET_ENTITY_MODEL", nat::GET_ENTITY_MODEL, &[h.0, h.1])?[0];
-    let native = match call("GET_IS_PREDATOR", nat::GET_IS_PREDATOR, &[h.0, h.1]) {
-        Ok(r) => Some(r[0] as u32 != 0),
-        Err(Bad::Refused(_)) => None,
-        Err(b) => return Err(b),
-    };
+    let model = nv::model(h)?;
+    let native = nv::maybe("GET_IS_PREDATOR", nat::GET_IS_PREDATOR, &[h.0, h.1])?.map(|r| r[0] as u32 != 0);
     let list = fl::in_static_list(model);
     let (yes_, by) = fl::decide(cfg.source, native, list);
     if !st.models.contains(&model) && st.models.len() < MAX_MODELS_LOGGED {
@@ -342,8 +232,7 @@ fn predator(st: &mut State, cfg: &fl::Config, h: H) -> R<bool> {
             fl::static_name(model).unwrap_or("-"),
             native.map_or("unavailable".into(), |n| n.to_string())
         );
-        crate::log(&format!("furry_aggro_model: {line}"));
-        crate::probe_live::emit_ext("furry_aggro_model", &[("detail", line)]);
+        nv::emit("furry_aggro_model", line);
     }
     Ok(yes_)
 }

@@ -1,6 +1,7 @@
-use crate::gfx10::{BVH_A16_HALVES, Instruction, Operand};
+use crate::gfx10::{BVH_A16_HALVES, Fields, Filter, ImageOp, Instruction, Lod, Operand, image_dimensions};
 
 use super::{HostGfx, RayNodes, SpirvError};
+use super::image_indexed::IndexedImage;
 use super::lower::LoweringCtx;
 use super::ops::*;
 
@@ -69,55 +70,394 @@ impl<'a> LoweringCtx<'a> {
         self.b.phi(ty, &[(sampled, tail), (skipped, head)])
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn lower_image(
-        &mut self,
-        inst: &Instruction,
-        name: &str,
-        data: Operand,
-        addr: &[Operand],
-        rsrc: Operand,
-        sampler: Option<Operand>,
-        dmask: u8,
-        dim: u8,
-        _unorm: bool,
-        r128: bool,
-        a16: bool,
-        d16: bool,
-        _tfe: bool,
-        _lwe: bool,
-    ) -> Result<(), SpirvError> {
-        if name == "image_bvh64_intersect_ray" || name == "image_bvh_intersect_ray" {
-            return self.lower_bvh_intersect(inst, name, data, addr, rsrc, a16);
+    pub(crate) fn lower_image(&mut self, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), SpirvError> {
+        let &Fields::Image { op, data, ref addr, rsrc, sampler, dmask, dim, r128, a16, d16, cache, .. } = fields else {
+            unreachable!()
+        };
+        if self.harness.is_some() {
+            self.harness_image(inst, name, data, addr, rsrc, sampler);
+            return Ok(());
         }
-
-        if self.opts.target.descriptors == super::Descriptors::Indexed {
-            return self.lower_image_indexed(
-                inst, name, data, addr, rsrc, sampler, dmask, dim, r128, a16, d16,
-            );
+        if let ImageOp::Ray { wide } = op {
+            return self.lower_bvh_intersect(inst, name, data, addr, rsrc, a16, wide);
         }
+        let Operand::Vector { reg: data_reg, .. } = data else {
+            return Ok(());
+        };
 
+        let indexed = self.opts.target.descriptors == super::Descriptors::Indexed;
         let u32_ty = self.b.ty_u32();
-        let i32_ty = self.b.ty_i32();
+        self.b.ty_i32();
         let f32_ty = self.b.ty_f32();
-        let vec4_ty = self.b.ty_vec4_f32();
-        let ivec4_ty = self.b.ty_ivec4();
+        let vec4_ty = if indexed {
+            self.b.ty_bool();
+            self.b.ty_uvec4();
+            self.b.ty_vec4_f32()
+        } else {
+            let vec4_ty = self.b.ty_vec4_f32();
+            self.b.ty_ivec4();
+            vec4_ty
+        };
         let uvec4_ty = self.b.ty_uvec4();
         let zero_u = self.b.const_u32(0);
-        let zero_i = self.b.const_i32(0);
+        self.b.const_i32(0);
         let zero_f = self.b.const_f32(0.0);
 
-        let addr_regs = flatten_addr_vgprs(addr);
-        let mut addr_words: Vec<u32> = Vec::with_capacity(addr_regs.len());
-        for &r in &addr_regs {
-            addr_words.push(self.read_vgpr(r));
+        let addr_words: Vec<u32> = flatten_addr_vgprs(addr).map(|r| self.read_vgpr(r)).collect();
+        let desc = if indexed {
+            self.indexed_image_desc(inst, op, rsrc, sampler, dim, d16)
+        } else {
+            self.raw_image_desc(inst, rsrc, sampler, r128)
+        };
+
+        let raw_dim = gfx10_dim_to_raw_desc(dim);
+        let (coord_cnt, grad_cnt) = image_dimensions(dim);
+        let is_ms = matches!(dim, 6 | 7);
+        let halves = d16 && !indexed;
+
+        if let ImageOp::Sample(filter) = op {
+            let s = self.sample_operands(filter, &addr_words, coord_cnt, grad_cnt, dmask, a16);
+            let res_v4 = match desc {
+                ImageDesc::Raw { tsharp: host8, ssharp: s4, non_uniform } => {
+                    let offset_packed = s.offset.unwrap_or(zero_u);
+                    let mut coord_arr = s.coords;
+                    let offset_native = s.offset.is_none() || self.opts.target.gfx.gfx10();
+                    let fold_offset = filter.gather
+                        && filter.lod == Lod::Level
+                        && !offset_native
+                        && matches!(raw_dim, RAW_DESC_DIM_1D | RAW_DESC_DIM_2D | RAW_DESC_DIM_1D_ARRAY | RAW_DESC_DIM_2D_ARRAY);
+                    if fold_offset && !self.opts.strip_custom_ext_for_validation {
+                        self.fold_gather_offset(&host8, raw_dim, non_uniform, s.lod, offset_packed, &mut coord_arr);
+                    }
+
+                    let op_kind = match filter.lod {
+                        _ if filter.gather => RAW_DESC_SAMPLE_GATHER4,
+                        Lod::Gradients => RAW_DESC_SAMPLE_GRAD,
+                        Lod::Bias => RAW_DESC_SAMPLE_BIAS,
+                        Lod::Level | Lod::Zero => RAW_DESC_SAMPLE_LOD,
+                        Lod::Implicit => RAW_DESC_SAMPLE_NORMAL,
+                    };
+                    let mut flags = raw_dim | (op_kind << 4) | (s.component << 12) | (RAW_DESC_RET_F32 << 14);
+                    if filter.shadow {
+                        flags |= RAW_DESC_FLAG_SHADOW;
+                    }
+                    if s.offset.is_some() && !fold_offset {
+                        flags |= RAW_DESC_FLAG_OFFSET;
+                    }
+                    if filter.clamp {
+                        flags |= RAW_DESC_FLAG_MIN_LOD;
+                    }
+                    if non_uniform {
+                        flags |= RAW_DESC_FLAG_NON_UNIFORM;
+                    }
+                    if filter.gather && filter.lod == Lod::Level && (offset_native || fold_offset) {
+                        flags |= RAW_DESC_FLAG_GATHER_LOD;
+                    }
+                    if filter.gather && filter.lod == Lod::Bias && offset_native {
+                        flags |= RAW_DESC_FLAG_GATHER_BIAS;
+                    }
+
+                    let coords_v = self.b.composite_construct(vec4_ty, &coord_arr);
+                    let aux_v = self
+                        .b
+                        .composite_construct(vec4_ty, &[s.lod, zero_f, s.dref, s.min_lod]);
+                    let ddx_v = self.b.composite_construct(vec4_ty, &s.ddx);
+                    let ddy_v = self.b.composite_construct(vec4_ty, &s.ddy);
+                    let s_sharp = self.b.composite_construct(uvec4_ty, &s4);
+
+                    let implicit = op.implicit_lod() && !non_uniform;
+                    if halves {
+                        flags |= RAW_DESC_FLAG_D16;
+                    }
+                    let res_ty = if halves { self.b.ty_uvec2() } else { vec4_ty };
+                    self.in_the_quad(implicit, data_reg, res_ty, |ctx| {
+                        if ctx.opts.strip_custom_ext_for_validation {
+                            return ctx.b.const_null(res_ty);
+                        }
+                        ctx.uses_raw_desc = true;
+                        let uvec8_ty = ctx.b.ty_uvec8();
+                        let t_sharp = ctx.b.composite_construct(uvec8_ty, &host8);
+                        let flags_c = ctx.b.const_u32(flags);
+                        let ext = ctx.b.radv_raw_desc_ext();
+                        let args = [flags_c, t_sharp, s_sharp, coords_v, aux_v, ddx_v, ddy_v, offset_packed];
+                        if ctx.opts.separate_sun_depth
+                            && ctx.opts.stage == super::ShaderStage::Compute
+                            && ctx.opts.harness.is_none()
+                            && ctx.opts.variants.is_none()
+                            && raw_dim == RAW_DESC_DIM_2D
+                            && !d16
+                            && matches!(name, "image_sample_lz" | "image_sample_c_lz")
+                            && let Some(center) = super::c2::atlas_center(&ctx.plan.program, inst.offset, rsrc)
+                        {
+                            let xy = [ctx.read_vgpr(center), ctx.read_vgpr(center + 1)];
+                            return super::c2::sample(&mut ctx.b, ext, args, coord_arr, xy);
+                        }
+                        ctx.b.ext_inst(res_ty, ext, RADV_RAW_DESC_SAMPLE, &args)
+                    })
+                }
+                ImageDesc::Indexed(bound) => self.indexed_sample(&bound, s),
+            };
+
+            if halves {
+                self.write_image_halves(data_reg, res_v4, if filter.gather { 0xf } else { dmask });
+            } else {
+                self.write_image_result(data_reg, res_v4, dmask, d16, filter.gather, None);
+            }
+        } else if matches!(op, ImageOp::Size | ImageOp::QueryLod) {
+            let is_lod = op == ImageOp::QueryLod;
+            let coords = if is_lod && (!indexed || self.opts.stage == super::ShaderStage::Pixel) {
+                self.components(&mut addr_words.as_slice(), coord_cnt, false, a16, Component::Float).0
+            } else {
+                let mut at = [zero_f; 4];
+                if !indexed {
+                    at[0] = self.b.bitcast(f32_ty, addr_words.first().copied().unwrap_or(zero_u));
+                }
+                at
+            };
+            let res_v4 = match desc {
+                ImageDesc::Raw { tsharp: host8, ssharp: s4, non_uniform } => {
+                    let op_kind = if is_lod {
+                        RAW_DESC_QUERY_GET_LOD
+                    } else {
+                        RAW_DESC_QUERY_RESINFO
+                    };
+                    let ret_ty_flag = if is_lod {
+                        RAW_DESC_RET_F32
+                    } else {
+                        RAW_DESC_RET_U32
+                    };
+                    let mut flags = raw_dim | (op_kind << 4) | (ret_ty_flag << 14);
+                    if non_uniform {
+                        flags |= RAW_DESC_FLAG_NON_UNIFORM;
+                    }
+                    let coords_v = self.b.composite_construct(vec4_ty, &coords);
+                    let s_sharp = self.b.composite_construct(uvec4_ty, &s4);
+                    let ret_spirv_ty = if is_lod { vec4_ty } else { uvec4_ty };
+
+                    self.in_the_quad(is_lod && !non_uniform, data_reg, ret_spirv_ty, |ctx| {
+                        if ctx.opts.strip_custom_ext_for_validation {
+                            return ctx.b.const_null(ret_spirv_ty);
+                        }
+                        ctx.uses_raw_desc = true;
+                        let uvec8_ty = ctx.b.ty_uvec8();
+                        let t_sharp = ctx.b.composite_construct(uvec8_ty, &host8);
+                        let flags_c = ctx.b.const_u32(flags);
+                        let ext = ctx.b.radv_raw_desc_ext();
+                        ctx.b.ext_inst(ret_spirv_ty, ext, RADV_RAW_DESC_QUERY, &[flags_c, t_sharp, s_sharp, coords_v])
+                    })
+                }
+                ImageDesc::Indexed(bound) if is_lod => self.indexed_lod(&bound, coords),
+                ImageDesc::Indexed(bound) => self.indexed_resinfo(&bound, &addr_words),
+            };
+
+            if is_lod {
+                self.write_image_result(data_reg, res_v4, dmask, d16, false, None);
+            } else {
+                let mut reg_i = 0u8;
+                for c in 0..4u32 {
+                    if (dmask >> c) & 1 != 0 {
+                        let u = self.b.composite_extract(u32_ty, res_v4, c);
+                        self.write_vgpr(data_reg.saturating_add(reg_i), u);
+                        reg_i += 1;
+                    }
+                }
+            }
+        } else if let ImageOp::Load { mip: has_mip } = op {
+            let (coord_arr, lod_or_sample) = self.texel_operands(&addr_words, coord_cnt, a16, has_mip, is_ms);
+            let res_v4 = match desc {
+                ImageDesc::Raw { tsharp: host8, non_uniform, .. } => {
+                    let op_kind = if is_ms {
+                        RAW_DESC_FETCH_TXF_MS
+                    } else {
+                        RAW_DESC_FETCH_TXF
+                    };
+                    let mut flags = raw_dim | (op_kind << 4) | (RAW_DESC_RET_F32 << 14);
+                    if non_uniform {
+                        flags |= RAW_DESC_FLAG_NON_UNIFORM;
+                    }
+                    if self.coherent {
+                        flags |= RAW_DESC_FLAG_COHERENT;
+                    }
+                    if d16 {
+                        flags |= RAW_DESC_FLAG_D16;
+                    }
+                    let res_ty = if d16 { self.b.ty_uvec2() } else { vec4_ty };
+                    let ivec4_ty = self.b.ty_ivec4();
+                    let coords_v = self.b.composite_construct(ivec4_ty, &coord_arr);
+
+                    if self.opts.strip_custom_ext_for_validation {
+                        self.b.const_null(res_ty)
+                    } else {
+                        self.uses_raw_desc = true;
+                        let uvec8_ty = self.b.ty_uvec8();
+                        let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
+                        let flags_c = self.b.const_u32(flags);
+                        let ext = self.b.radv_raw_desc_ext();
+                        if (has_mip || is_ms) && !self.coherent {
+                            self.b.ext_inst(
+                                res_ty,
+                                ext,
+                                RADV_RAW_DESC_FETCH,
+                                &[flags_c, t_sharp, coords_v, lod_or_sample, zero_u],
+                            )
+                        } else {
+                            self.b.ext_inst(
+                                res_ty,
+                                ext,
+                                RADV_RAW_DESC_UAV_LOAD,
+                                &[flags_c, t_sharp, coords_v, lod_or_sample],
+                            )
+                        }
+                    }
+                }
+                ImageDesc::Indexed(bound) => self.indexed_load(&bound, has_mip, coord_arr, lod_or_sample),
+            };
+
+            if halves {
+                self.write_image_halves(data_reg, res_v4, dmask);
+            } else {
+                let ints = self.d16_integer_class(desc, d16);
+                self.write_image_result(data_reg, res_v4, dmask, d16, false, ints);
+            }
+        } else if let ImageOp::Store { mip } = op {
+            let has_mip = !indexed && mip;
+            let (coord_arr, lod_or_sample) = self.texel_operands(&addr_words, coord_cnt, a16, has_mip, is_ms);
+            let data_v4 = if halves {
+                self.read_image_store_halves(data_reg, dmask)
+            } else {
+                let ints = self.d16_integer_class(desc, d16);
+                self.read_image_store_vec4(data_reg, dmask, ints)
+            };
+
+            match desc {
+                ImageDesc::Raw { tsharp: host8, non_uniform, .. } => {
+                    let ivec4_ty = self.b.ty_ivec4();
+                    let coords_v = self.b.composite_construct(ivec4_ty, &coord_arr);
+                    let mut flags = raw_dim | (RAW_DESC_RET_F32 << 14);
+                    if d16 {
+                        flags |= RAW_DESC_FLAG_D16;
+                    }
+                    if non_uniform {
+                        flags |= RAW_DESC_FLAG_NON_UNIFORM;
+                    }
+                    if self.coherent {
+                        flags |= RAW_DESC_FLAG_COHERENT;
+                    }
+
+                    if !self.opts.strip_custom_ext_for_validation {
+                        self.uses_raw_desc = true;
+                        let uvec8_ty = self.b.ty_uvec8();
+                        let void_ty = self.b.ty_void();
+                        let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
+                        let flags_c = self.b.const_u32(flags);
+                        let ext = self.b.radv_raw_desc_ext();
+                        self.emit_guarded(|ctx| {
+                            let _ = ctx.b.ext_inst(
+                                void_ty,
+                                ext,
+                                RADV_RAW_DESC_UAV_STORE,
+                                &[flags_c, t_sharp, coords_v, lod_or_sample, data_v4],
+                            );
+                        });
+                    }
+                }
+                ImageDesc::Indexed(bound) => self.indexed_store(&bound, coord_arr, lod_or_sample, data_v4),
+            }
+        } else if op == ImageOp::Atomic {
+            let op_kind = match image_atomic_op_kind(name) {
+                Some(op_kind) => op_kind,
+                None if indexed => RAW_DESC_ATOMIC_ADD,
+                None => {
+                    return Err(SpirvError::UnsupportedOpcode {
+                        offset: inst.offset,
+                        opcode: name.to_string(),
+                    });
+                }
+            };
+            let (coord_arr, sample) = self.texel_operands(&addr_words, coord_cnt, a16, false, is_ms);
+
+            let is_cmpswap = op_kind == RAW_DESC_ATOMIC_CMPSWAP;
+            let wide = !indexed && dmask == if is_cmpswap { 0xf } else { 0x3 };
+            let words = if wide { 2 } else { 1 };
+            let value = |ctx: &mut Self, at: u8| {
+                let lo = ctx.read_vgpr(data_reg.saturating_add(at));
+                if wide {
+                    let hi = ctx.read_vgpr(data_reg.saturating_add(at + 1));
+                    ctx.pack_u64(lo, hi)
+                } else {
+                    lo
+                }
+            };
+            // In GFX10 image_atomic_cmpswap: vdata[0]=src(swap), vdata[1]=cmp.
+            // In RADV.raw_desc case 6 (nir_bindless_image_atomic_swap): data0=cmp, data1=swap.
+            let operands = |ctx: &mut Self, zero_v: u32| {
+                if is_cmpswap {
+                    (value(ctx, words), value(ctx, 0))
+                } else {
+                    (value(ctx, 0), zero_v)
+                }
+            };
+            let (value_ty, res_var) = match desc {
+                ImageDesc::Raw { tsharp: host8, non_uniform, .. } => {
+                    let ivec4_ty = self.b.ty_ivec4();
+                    let coords_v = self.b.composite_construct(ivec4_ty, &coord_arr);
+                    let value_ty = if wide { self.b.ty_u64() } else { u32_ty };
+                    let zero_v = if wide { self.b.const_u64(0) } else { zero_u };
+                    let (data0, data1) = operands(self, zero_v);
+                    let mut flags = raw_dim | (op_kind << 4) | (RAW_DESC_RET_U32 << 14);
+                    if non_uniform {
+                        flags |= RAW_DESC_FLAG_NON_UNIFORM;
+                    }
+
+                    let res_var = self.b.result_var(value_ty, zero_v);
+                    if !self.opts.strip_custom_ext_for_validation {
+                        self.uses_raw_desc = true;
+                        let uvec8_ty = self.b.ty_uvec8();
+                        let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
+                        let flags_c = self.b.const_u32(flags);
+                        let ext = self.b.radv_raw_desc_ext();
+                        self.emit_guarded(|ctx| {
+                            let r = ctx.b.ext_inst(
+                                value_ty,
+                                ext,
+                                RADV_RAW_DESC_UAV_ATOMIC,
+                                &[flags_c, t_sharp, coords_v, sample, data0, data1],
+                            );
+                            ctx.b.assign(res_var, r);
+                        });
+                    }
+                    (value_ty, res_var)
+                }
+                ImageDesc::Indexed(bound) => {
+                    let sample = if is_ms { self.b.bitcast(u32_ty, sample) } else { zero_u };
+                    let (data0, data1) = operands(self, zero_u);
+                    (u32_ty, self.indexed_atomic(&bound, coord_arr, sample, op_kind, data0, data1))
+                }
+            };
+            if cache.glc {
+                let r = self.b.reload(value_ty, res_var);
+                if wide {
+                    let (lo, hi) = self.unpack_u64(r);
+                    self.write_vgpr(data_reg, lo);
+                    self.write_vgpr(data_reg.saturating_add(1), hi);
+                } else {
+                    self.write_vgpr(data_reg, r);
+                }
+            }
+        } else {
+            return Err(SpirvError::UnsupportedOpcode {
+                offset: inst.offset,
+                opcode: name.to_string(),
+            });
         }
 
-        let (t_words, rsrc_is_vgpr) = self.read_desc_words(&rsrc, if r128 { 4 } else { 8 });
-        let mut t8 = [zero_u; 8];
-        for (i, &w) in t_words.iter().take(8).enumerate() {
-            t8[i] = w;
-        }
+        Ok(())
+    }
+
+    fn raw_image_desc(&mut self, inst: &Instruction, rsrc: Operand, sampler: Option<Operand>, r128: bool) -> ImageDesc {
+        let u32_ty = self.b.ty_u32();
+        let zero_u = self.b.const_u32(0);
+        let (mut t8, rsrc_is_vgpr) = self.read_desc_words::<8>(rsrc, if r128 { 4 } else { 8 });
         let host8 = match rsrc {
             Operand::Scalar { code, .. } if self.tsharps.direct.contains(&inst.offset) => {
                 for word in super::tsharp::MOVED {
@@ -138,483 +478,14 @@ impl<'a> LoweringCtx<'a> {
             host8
         };
 
-        let (s_words, samp_is_vgpr) = match sampler {
-            Some(s_op) => self.read_desc_words(&s_op, 4),
-            None => (vec![zero_u; 4], false),
+        let (mut s4, samp_is_vgpr) = match sampler {
+            Some(s_op) => self.read_desc_words(s_op, 4),
+            None => ([zero_u; 4], false),
         };
-        let mut s4 = [zero_u; 4];
-        for (i, &w) in s_words.iter().take(4).enumerate() {
-            s4[i] = w;
-        }
-        if self.literal_samplers.contains(&inst.offset) {
+        if self.literal_samplers.contains_key(&inst.offset) {
             s4 = self.gfx10_ssharp_to_host(s4);
         }
-        let non_uniform = rsrc_is_vgpr || samp_is_vgpr;
-
-        let raw_dim = gfx10_dim_to_raw_desc(dim);
-        let (coord_cnt, grad_cnt) = gfx10_dim_coord_grad_counts(dim);
-
-        let Operand::Vector { reg: data_reg, .. } = data else {
-            return Ok(());
-        };
-
-        if name.starts_with("image_sample") || name.starts_with("image_gather4") {
-            let is_gather = name.starts_with("image_gather4");
-            let suffix = name
-                .strip_prefix("image_sample")
-                .or_else(|| name.strip_prefix("image_gather4"))
-                .unwrap_or("");
-            let tokens: Vec<&str> = suffix.split('_').filter(|t| !t.is_empty()).collect();
-            let has_offset = tokens.contains(&"o");
-            let has_bias = tokens.contains(&"b");
-            let is_shadow = tokens.contains(&"c");
-            let has_grad = tokens.contains(&"d") || tokens.contains(&"cd");
-            let has_lod = tokens.contains(&"l");
-            let is_lz = tokens.contains(&"lz");
-            let has_clamp = tokens.contains(&"cl");
-
-            // Unpack GFX10 MIMG address sequence:
-            // [offset] [bias] [z_compare] [ddx, ddy] [coords] [lod] [clamp]
-            let mut cursor = AddrCursor::new(&addr_words);
-            let offset_packed = if has_offset {
-                cursor.next_u32(zero_u)
-            } else {
-                zero_u
-            };
-            let bias_f = if has_bias {
-                let u = cursor.next_u32(zero_u);
-                self.b.bitcast(f32_ty, u)
-            } else {
-                zero_f
-            };
-            let dref_f = if is_shadow {
-                let u = cursor.next_u32(zero_u);
-                self.b.bitcast(f32_ty, u)
-            } else {
-                zero_f
-            };
-            let mut ddx_arr = [zero_f; 4];
-            let mut ddy_arr = [zero_f; 4];
-            if has_grad {
-                // `_g16` packs the derivatives as halves even without a16.
-                if a16 || tokens.contains(&"g16") {
-                    let g_x = self.unpack_a16_floats(&mut cursor, grad_cnt);
-                    let g_y = self.unpack_a16_floats(&mut cursor, grad_cnt);
-                    ddx_arr[..grad_cnt].copy_from_slice(&g_x[..grad_cnt]);
-                    ddy_arr[..grad_cnt].copy_from_slice(&g_y[..grad_cnt]);
-                } else {
-                    for d in &mut ddx_arr[..grad_cnt] {
-                        let u = cursor.next_u32(zero_u);
-                        *d = self.b.bitcast(f32_ty, u);
-                    }
-                    for d in &mut ddy_arr[..grad_cnt] {
-                        let u = cursor.next_u32(zero_u);
-                        *d = self.b.bitcast(f32_ty, u);
-                    }
-                }
-            }
-            let mut coord_arr = [zero_f; 4];
-            if a16 {
-                let cs = self.unpack_a16_floats(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&cs[..coord_cnt]);
-            } else {
-                for coord in &mut coord_arr[..coord_cnt] {
-                    let u = cursor.next_u32(zero_u);
-                    *coord = self.b.bitcast(f32_ty, u);
-                }
-            }
-            let lod_f = if has_lod {
-                if a16 {
-                    self.unpack_a16_floats(&mut cursor, 1)[0]
-                } else {
-                    let u = cursor.next_u32(zero_u);
-                    self.b.bitcast(f32_ty, u)
-                }
-            } else {
-                zero_f
-            };
-            let min_lod_f = if has_clamp {
-                if a16 {
-                    self.unpack_a16_floats(&mut cursor, 1)[0]
-                } else {
-                    let u = cursor.next_u32(zero_u);
-                    self.b.bitcast(f32_ty, u)
-                }
-            } else {
-                zero_f
-            };
-
-            let offset_native = !has_offset || self.opts.target.gfx.gfx10();
-            let fold_offset = is_gather
-                && has_lod
-                && !offset_native
-                && matches!(raw_dim, RAW_DESC_DIM_1D | RAW_DESC_DIM_2D | RAW_DESC_DIM_1D_ARRAY | RAW_DESC_DIM_2D_ARRAY);
-            if fold_offset && !self.opts.strip_custom_ext_for_validation {
-                self.fold_gather_offset(&host8, raw_dim, non_uniform, lod_f, offset_packed, &mut coord_arr);
-            }
-
-            let op_kind = if is_gather {
-                RAW_DESC_SAMPLE_GATHER4
-            } else if has_grad {
-                RAW_DESC_SAMPLE_GRAD
-            } else if has_bias {
-                RAW_DESC_SAMPLE_BIAS
-            } else if has_lod || is_lz {
-                RAW_DESC_SAMPLE_LOD
-            } else {
-                RAW_DESC_SAMPLE_NORMAL
-            };
-            let gather_comp: u32 = if is_gather {
-                if dmask & 1 != 0 {
-                    0
-                } else if dmask & 2 != 0 {
-                    1
-                } else if dmask & 4 != 0 {
-                    2
-                } else {
-                    3
-                }
-            } else {
-                0
-            };
-
-            let mut flags = raw_dim | (op_kind << 4) | (gather_comp << 12) | (RAW_DESC_RET_F32 << 14);
-            if is_shadow {
-                flags |= RAW_DESC_FLAG_SHADOW;
-            }
-            if has_offset && !fold_offset {
-                flags |= RAW_DESC_FLAG_OFFSET;
-            }
-            if has_clamp {
-                flags |= RAW_DESC_FLAG_MIN_LOD;
-            }
-            if non_uniform {
-                flags |= RAW_DESC_FLAG_NON_UNIFORM;
-            }
-            if is_gather && has_lod && (offset_native || fold_offset) {
-                flags |= RAW_DESC_FLAG_GATHER_LOD;
-            }
-            if is_gather && has_bias && offset_native {
-                flags |= RAW_DESC_FLAG_GATHER_BIAS;
-            }
-
-            let aux_x = if has_bias { bias_f } else { lod_f };
-            let coords_v = self.b.composite_construct(vec4_ty, &coord_arr);
-            let aux_v = self
-                .b
-                .composite_construct(vec4_ty, &[aux_x, zero_f, dref_f, min_lod_f]);
-            let ddx_v = self.b.composite_construct(vec4_ty, &ddx_arr);
-            let ddy_v = self.b.composite_construct(vec4_ty, &ddy_arr);
-            let s_sharp = self.b.composite_construct(uvec4_ty, &s4);
-
-            let implicit = !has_grad && !has_lod && !is_lz && !non_uniform;
-            let halves = d16;
-            if halves {
-                flags |= RAW_DESC_FLAG_D16;
-            }
-            let res_ty = if halves { self.b.ty_uvec2() } else { vec4_ty };
-            let res_v4 = self.in_the_quad(implicit, data_reg, res_ty, |ctx| {
-                if ctx.opts.strip_custom_ext_for_validation {
-                    return ctx.b.const_null(res_ty);
-                }
-                ctx.uses_raw_desc = true;
-                let uvec8_ty = ctx.b.ty_uvec8();
-                let t_sharp = ctx.b.composite_construct(uvec8_ty, &host8);
-                let flags_c = ctx.b.const_u32(flags);
-                let ext = ctx.b.radv_raw_desc_ext();
-                let args = [flags_c, t_sharp, s_sharp, coords_v, aux_v, ddx_v, ddy_v, offset_packed];
-                if ctx.opts.separate_sun_depth
-                    && ctx.opts.stage == super::ShaderStage::Compute
-                    && ctx.opts.harness.is_none()
-                    && ctx.opts.variants.is_none()
-                    && raw_dim == RAW_DESC_DIM_2D
-                    && !d16
-                    && matches!(name, "image_sample_lz" | "image_sample_c_lz")
-                    && let Some(center) = super::c2::atlas_center(&ctx.plan.program, inst.offset, rsrc)
-                {
-                    let xy = [ctx.read_vgpr(center), ctx.read_vgpr(center + 1)];
-                    return super::c2::sample(&mut ctx.b, ext, args, coord_arr, xy);
-                }
-                ctx.b.ext_inst(res_ty, ext, RADV_RAW_DESC_SAMPLE, &args)
-            });
-
-            if halves {
-                self.write_image_halves(data_reg, res_v4, if is_gather { 0xf } else { dmask });
-            } else {
-                self.write_image_result_vec4(data_reg, res_v4, dmask, d16, is_gather);
-            }
-        } else if name == "image_get_resinfo" || name == "image_get_lod" {
-            let is_lod = name == "image_get_lod";
-            let op_kind = if is_lod {
-                RAW_DESC_QUERY_GET_LOD
-            } else {
-                RAW_DESC_QUERY_RESINFO
-            };
-            let ret_ty_flag = if is_lod {
-                RAW_DESC_RET_F32
-            } else {
-                RAW_DESC_RET_U32
-            };
-            let mut flags = raw_dim | (op_kind << 4) | (ret_ty_flag << 14);
-            if non_uniform {
-                flags |= RAW_DESC_FLAG_NON_UNIFORM;
-            }
-            let mut coord_arr = [zero_f; 4];
-            if is_lod && a16 {
-                let mut cursor = AddrCursor::new(&addr_words);
-                let coords = self.unpack_a16_floats(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&coords);
-            } else {
-                for (i, &w) in addr_words.iter().take(4).enumerate() {
-                    coord_arr[i] = self.b.bitcast(f32_ty, w);
-                }
-            }
-            let coords_v = self.b.composite_construct(vec4_ty, &coord_arr);
-            let s_sharp = self.b.composite_construct(uvec4_ty, &s4);
-            let ret_spirv_ty = if is_lod { vec4_ty } else { uvec4_ty };
-
-            let res_v4 = self.in_the_quad(is_lod && !non_uniform, data_reg, ret_spirv_ty, |ctx| {
-                if ctx.opts.strip_custom_ext_for_validation {
-                    return ctx.b.const_null(ret_spirv_ty);
-                }
-                ctx.uses_raw_desc = true;
-                let uvec8_ty = ctx.b.ty_uvec8();
-                let t_sharp = ctx.b.composite_construct(uvec8_ty, &host8);
-                let flags_c = ctx.b.const_u32(flags);
-                let ext = ctx.b.radv_raw_desc_ext();
-                ctx.b.ext_inst(ret_spirv_ty, ext, RADV_RAW_DESC_QUERY, &[flags_c, t_sharp, s_sharp, coords_v])
-            });
-
-            if is_lod {
-                self.write_image_result_vec4(data_reg, res_v4, dmask, d16, false);
-            } else {
-                let mut reg_i = 0u8;
-                for c in 0..4u32 {
-                    if (dmask >> c) & 1 != 0 {
-                        let u = self.b.composite_extract(u32_ty, res_v4, c);
-                        self.write_vgpr(data_reg.saturating_add(reg_i), u);
-                        reg_i += 1;
-                    }
-                }
-            }
-        } else if name.starts_with("image_load") {
-            let has_mip = name.contains("_mip");
-            let is_ms = dim == 6 || dim == 7;
-            let mut cursor = AddrCursor::new(&addr_words);
-            let mut coord_arr = [zero_i; 4];
-            if a16 {
-                let cs = self.unpack_a16_ints(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&cs[..coord_cnt]);
-            } else {
-                for coord in &mut coord_arr[..coord_cnt] {
-                    let u = cursor.next_u32(zero_u);
-                    *coord = self.b.bitcast(i32_ty, u);
-                }
-            }
-            let lod_or_sample = if has_mip {
-                if a16 {
-                    self.unpack_a16_ints(&mut cursor, 1)[0]
-                } else {
-                    let u = cursor.next_u32(zero_u);
-                    self.b.bitcast(i32_ty, u)
-                }
-            } else if is_ms {
-                coord_arr[coord_cnt.saturating_sub(1)]
-            } else {
-                zero_i
-            };
-
-            let op_kind = if is_ms {
-                RAW_DESC_FETCH_TXF_MS
-            } else {
-                RAW_DESC_FETCH_TXF
-            };
-            let mut flags = raw_dim | (op_kind << 4) | (RAW_DESC_RET_F32 << 14);
-            if non_uniform {
-                flags |= RAW_DESC_FLAG_NON_UNIFORM;
-            }
-            if self.coherent {
-                flags |= RAW_DESC_FLAG_COHERENT;
-            }
-            if d16 {
-                flags |= RAW_DESC_FLAG_D16;
-            }
-            let res_ty = if d16 { self.b.ty_uvec2() } else { vec4_ty };
-            let coords_v = self.b.composite_construct(ivec4_ty, &coord_arr);
-
-            let res_v4 = if self.opts.strip_custom_ext_for_validation {
-                self.b.const_null(res_ty)
-            } else {
-                self.uses_raw_desc = true;
-                let uvec8_ty = self.b.ty_uvec8();
-                let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
-                let flags_c = self.b.const_u32(flags);
-                let ext = self.b.radv_raw_desc_ext();
-                if (has_mip || is_ms) && !self.coherent {
-                    self.b.ext_inst(
-                        res_ty,
-                        ext,
-                        RADV_RAW_DESC_FETCH,
-                        &[flags_c, t_sharp, coords_v, lod_or_sample, zero_u],
-                    )
-                } else {
-                    self.b.ext_inst(
-                        res_ty,
-                        ext,
-                        RADV_RAW_DESC_UAV_LOAD,
-                        &[flags_c, t_sharp, coords_v, lod_or_sample],
-                    )
-                }
-            };
-
-            if d16 {
-                self.write_image_halves(data_reg, res_v4, dmask);
-            } else {
-                self.write_image_result(data_reg, res_v4, dmask, false, false);
-            }
-        } else if name.starts_with("image_store") {
-            let has_mip = name.contains("_mip");
-            let mut cursor = AddrCursor::new(&addr_words);
-            let mut coord_arr = [zero_i; 4];
-            if a16 {
-                let cs = self.unpack_a16_ints(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&cs[..coord_cnt]);
-            } else {
-                for coord in &mut coord_arr[..coord_cnt] {
-                    let u = cursor.next_u32(zero_u);
-                    *coord = self.b.bitcast(i32_ty, u);
-                }
-            }
-            let lod_or_sample = if has_mip {
-                if a16 {
-                    self.unpack_a16_ints(&mut cursor, 1)[0]
-                } else {
-                    let u = cursor.next_u32(zero_u);
-                    self.b.bitcast(i32_ty, u)
-                }
-            } else if dim == 6 || dim == 7 {
-                coord_arr[coord_cnt.saturating_sub(1)]
-            } else {
-                zero_i
-            };
-
-            let data_v4 = if d16 { self.read_image_store_halves(data_reg, dmask) } else { self.read_image_store_vec4(data_reg, dmask) };
-            let coords_v = self.b.composite_construct(ivec4_ty, &coord_arr);
-
-            let mut flags = raw_dim | (RAW_DESC_RET_F32 << 14);
-            if d16 {
-                flags |= RAW_DESC_FLAG_D16;
-            }
-            if non_uniform {
-                flags |= RAW_DESC_FLAG_NON_UNIFORM;
-            }
-            if self.coherent {
-                flags |= RAW_DESC_FLAG_COHERENT;
-            }
-
-            if !self.opts.strip_custom_ext_for_validation {
-                self.uses_raw_desc = true;
-                let uvec8_ty = self.b.ty_uvec8();
-                let void_ty = self.b.ty_void();
-                let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
-                let flags_c = self.b.const_u32(flags);
-                let ext = self.b.radv_raw_desc_ext();
-                self.emit_guarded(|ctx| {
-                    let _ = ctx.b.ext_inst(
-                        void_ty,
-                        ext,
-                        RADV_RAW_DESC_UAV_STORE,
-                        &[flags_c, t_sharp, coords_v, lod_or_sample, data_v4],
-                    );
-                });
-            }
-        } else if name.starts_with("image_atomic_") {
-            let Some(op_kind) = image_atomic_op_kind(name) else {
-                return Err(SpirvError::UnsupportedOpcode {
-                    offset: inst.offset,
-                    opcode: name.to_string(),
-                });
-            };
-            let mut cursor = AddrCursor::new(&addr_words);
-            let mut coord_arr = [zero_i; 4];
-            if a16 {
-                let cs = self.unpack_a16_ints(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&cs[..coord_cnt]);
-            } else {
-                for coord in &mut coord_arr[..coord_cnt] {
-                    let u = cursor.next_u32(zero_u);
-                    *coord = self.b.bitcast(i32_ty, u);
-                }
-            }
-            let sample = if dim == 6 || dim == 7 {
-                coord_arr[coord_cnt.saturating_sub(1)]
-            } else {
-                zero_i
-            };
-            let coords_v = self.b.composite_construct(ivec4_ty, &coord_arr);
-
-            let is_cmpswap = op_kind == RAW_DESC_ATOMIC_CMPSWAP;
-            let wide = dmask == if is_cmpswap { 0xf } else { 0x3 };
-            let words = if wide { 2 } else { 1 };
-            let value_ty = if wide { self.b.ty_u64() } else { u32_ty };
-            let zero_v = if wide { self.b.const_u64(0) } else { zero_u };
-            let value = |ctx: &mut Self, at: u8| {
-                let lo = ctx.read_vgpr(data_reg.saturating_add(at));
-                if wide {
-                    let hi = ctx.read_vgpr(data_reg.saturating_add(at + 1));
-                    ctx.pack_u64(lo, hi)
-                } else {
-                    lo
-                }
-            };
-            // In GFX10 image_atomic_cmpswap: vdata[0]=src(swap), vdata[1]=cmp.
-            // In RADV.raw_desc case 6 (nir_bindless_image_atomic_swap): data0=cmp, data1=swap.
-            let (data0, data1) = if is_cmpswap {
-                (value(self, words), value(self, 0))
-            } else {
-                (value(self, 0), zero_v)
-            };
-            let mut flags = raw_dim | (op_kind << 4) | (RAW_DESC_RET_U32 << 14);
-            if non_uniform {
-                flags |= RAW_DESC_FLAG_NON_UNIFORM;
-            }
-
-            let res_var = self.b.temp_var(value_ty, zero_v);
-            if !self.opts.strip_custom_ext_for_validation {
-                self.uses_raw_desc = true;
-                let uvec8_ty = self.b.ty_uvec8();
-                let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
-                let flags_c = self.b.const_u32(flags);
-                let ext = self.b.radv_raw_desc_ext();
-                self.emit_guarded(|ctx| {
-                    let r = ctx.b.ext_inst(
-                        value_ty,
-                        ext,
-                        RADV_RAW_DESC_UAV_ATOMIC,
-                        &[flags_c, t_sharp, coords_v, sample, data0, data1],
-                    );
-                    ctx.b.store(res_var, r);
-                });
-            }
-            let glc = (inst.words.first().copied().unwrap_or(0) >> 13) & 1 != 0;
-            if glc {
-                let r = self.b.load(value_ty, res_var);
-                if wide {
-                    let (lo, hi) = self.unpack_u64(r);
-                    self.write_vgpr(data_reg, lo);
-                    self.write_vgpr(data_reg.saturating_add(1), hi);
-                } else {
-                    self.write_vgpr(data_reg, r);
-                }
-            }
-        } else {
-            return Err(SpirvError::UnsupportedOpcode {
-                offset: inst.offset,
-                opcode: name.to_string(),
-            });
-        }
-
-        Ok(())
+        ImageDesc::Raw { tsharp: host8, ssharp: s4, non_uniform: rsrc_is_vgpr || samp_is_vgpr }
     }
 
     fn lower_bvh_intersect(
@@ -625,6 +496,7 @@ impl<'a> LoweringCtx<'a> {
         addr: &[Operand],
         rsrc: Operand,
         a16: bool,
+        wide: bool,
     ) -> Result<(), SpirvError> {
         if self.opts.target.ray_nodes == super::RayNodes::Structures {
             return Err(SpirvError::Lowering(format!(
@@ -639,9 +511,8 @@ impl<'a> LoweringCtx<'a> {
         let uvec4_ty = self.b.ty_uvec4();
         let zero_u = self.b.const_u32(0);
 
-        let (d_words, _) = self.read_desc_words(&rsrc, 4);
-        let word = |k: usize| d_words.get(k).copied().unwrap_or(zero_u);
-        let (mut w1, mut w3) = (word(1), word(3));
+        let (descriptor, _) = self.read_desc_words(rsrc, 4);
+        let [w0, mut w1, w2, mut w3] = descriptor;
         if self.opts.target.gfx.gfx10() {
             let mask = self.b.const_u32(!(1 << 27));
             w3 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w3, mask]);
@@ -653,37 +524,34 @@ impl<'a> LoweringCtx<'a> {
         }
         let desc = self
             .b
-            .composite_construct(uvec4_ty, &[word(0), w1, word(2), w3]);
+            .composite_construct(uvec4_ty, &[w0, w1, w2, w3]);
 
-        let addr_regs = flatten_addr_vgprs(addr);
-        let mut addr_words: Vec<u32> = Vec::with_capacity(addr_regs.len());
-        for &r in &addr_regs {
-            addr_words.push(self.read_vgpr(r));
-        }
-        let mut cursor = AddrCursor::new(&addr_words);
+        let addr_words: Vec<u32> = flatten_addr_vgprs(addr).map(|r| self.read_vgpr(r)).collect();
+        let mut cursor = addr_words.into_iter();
+        let mut next = || cursor.next().unwrap_or(zero_u);
 
-        let node_u64 = if name == "image_bvh64_intersect_ray" {
-            let lo = cursor.next_u32(zero_u);
-            let hi = cursor.next_u32(zero_u);
+        let node_u64 = if wide {
+            let lo = next();
+            let hi = next();
             self.pack_u64(lo, hi)
         } else {
-            let lo = cursor.next_u32(zero_u);
+            let lo = next();
             self.b.emit_res(OP_U_CONVERT, u64_ty, &[lo])
         };
 
-        let tmax_u = cursor.next_u32(zero_u);
+        let tmax_u = next();
         let tmax_f = self.b.bitcast(f32_ty, tmax_u);
 
-        let ox = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
-        let oy = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
-        let oz = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
+        let ox = self.b.bitcast(f32_ty, next());
+        let oy = self.b.bitcast(f32_ty, next());
+        let oz = self.b.bitcast(f32_ty, next());
         let origin = self.b.composite_construct(vec3_ty, &[ox, oy, oz]);
 
         let (dir, inv_dir) = if a16 {
             let vec2_ty = self.b.ty_vec2_f32();
             let pairs: Vec<u32> = (0..3)
                 .map(|_| {
-                    let word = cursor.next_u32(zero_u);
+                    let word = next();
                     self.b.glsl(vec2_ty, GLSL_UNPACK_HALF_2X16, &[word])
                 })
                 .collect();
@@ -696,12 +564,12 @@ impl<'a> LoweringCtx<'a> {
                 self.b.composite_construct(vec3_ty, &[h[3], h[4], h[5]]),
             )
         } else {
-            let dx = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
-            let dy = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
-            let dz = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
-            let ix = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
-            let iy = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
-            let iz = self.b.bitcast(f32_ty, cursor.next_u32(zero_u));
+            let dx = self.b.bitcast(f32_ty, next());
+            let dy = self.b.bitcast(f32_ty, next());
+            let dz = self.b.bitcast(f32_ty, next());
+            let ix = self.b.bitcast(f32_ty, next());
+            let iy = self.b.bitcast(f32_ty, next());
+            let iz = self.b.bitcast(f32_ty, next());
             (
                 self.b.composite_construct(vec3_ty, &[dx, dy, dz]),
                 self.b.composite_construct(vec3_ty, &[ix, iy, iz]),
@@ -709,7 +577,7 @@ impl<'a> LoweringCtx<'a> {
         };
 
         let res_v4 = if self.opts.target.ray_nodes == RayNodes::Lowered {
-            self.lowered_intersect([word(0), word(1), word(2), word(3)], node_u64, tmax_f, origin, dir, inv_dir)
+            self.lowered_intersect(descriptor, node_u64, tmax_f, origin, dir, inv_dir)
         } else if self.opts.strip_custom_ext_for_validation {
             self.b.const_null(uvec4_ty)
         } else {
@@ -897,65 +765,79 @@ impl<'a> LoweringCtx<'a> {
         [s[0], w1, w2, w3]
     }
 
-    pub(super) fn read_desc_words(&mut self, op: &Operand, count: usize) -> (Vec<u32>, bool) {
-        let mut out = Vec::with_capacity(count);
-        match *op {
-            Operand::Scalar { code, .. } => {
-                for k in 0..count {
-                    out.push(self.read_sgpr(code.saturating_add(k as u8)));
-                }
-                (out, false)
-            }
-            Operand::Vector { reg, .. } => {
-                for k in 0..count {
-                    out.push(self.read_vgpr(reg.saturating_add(k as u8)));
-                }
-                (out, true)
-            }
-            _ => {
-                let z = self.b.const_u32(0);
-                (vec![z; count], false)
-            }
+    pub(super) fn read_desc_words<const N: usize>(&mut self, op: Operand, count: usize) -> ([u32; N], bool) {
+        let mut out = [self.b.const_u32(0); N];
+        for (k, slot) in out[..count].iter_mut().enumerate() {
+            *slot = match op {
+                Operand::Scalar { code, .. } => self.read_sgpr(code.saturating_add(k as u8)),
+                Operand::Vector { reg, .. } => self.read_vgpr(reg.saturating_add(k as u8)),
+                _ => break,
+            };
         }
+        (out, matches!(op, Operand::Vector { .. }))
     }
 
-    pub(super) fn unpack_a16_floats(&mut self, cursor: &mut AddrCursor, count: usize) -> Vec<u32> {
-        let f32_ty = self.b.ty_f32();
-        let vec2_ty = self.b.ty_vec2_f32();
-        let zero_u = self.b.const_u32(0);
-        let mut out = Vec::with_capacity(count);
-        let mut i = 0;
-        while i < count {
-            let word = cursor.next_u32(zero_u);
-            let pair = self.b.glsl(vec2_ty, GLSL_UNPACK_HALF_2X16, &[word]);
-            out.push(self.b.composite_extract(f32_ty, pair, 0));
-            if i + 1 < count {
-                out.push(self.b.composite_extract(f32_ty, pair, 1));
+    fn components(&mut self, words: &mut &[u32], coords: usize, tail: bool, halves: bool, kind: Component) -> ([u32; 4], u32) {
+        let uint = self.b.ty_u32();
+        let zero = self.b.const_u32(0);
+        let (ty, empty) = match kind {
+            Component::Float => (self.b.ty_f32(), self.b.const_f32(0.0)),
+            Component::Integer => (self.b.ty_i32(), self.b.const_i32(0)),
+        };
+        let count = coords + usize::from(tail);
+        let mut out = [empty; 5];
+        for part in out[..count].chunks_mut(if halves { 2 } else { 1 }) {
+            let word = words.split_off_first().copied().unwrap_or(zero);
+            if !halves {
+                part[0] = self.b.bitcast(ty, word);
+            } else if matches!(kind, Component::Float) {
+                let pair_ty = self.b.ty_vec2_f32();
+                let pair = self.b.glsl(pair_ty, GLSL_UNPACK_HALF_2X16, &[word]);
+                for (i, v) in part.iter_mut().enumerate() {
+                    *v = self.b.composite_extract(ty, pair, i as u32);
+                }
+            } else {
+                let mask = self.b.const_u32(0xffff);
+                let shift = self.b.const_u32(16);
+                let lo = self.b.emit_res(OP_BITWISE_AND, uint, &[word, mask]);
+                part[0] = self.b.bitcast(ty, lo);
+                if let Some(hi) = part.get_mut(1) {
+                    let value = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, uint, &[word, shift]);
+                    *hi = self.b.bitcast(ty, value);
+                }
             }
-            i += 2;
         }
-        out
+        let last = std::mem::replace(&mut out[coords], empty);
+        ([out[0], out[1], out[2], out[3]], last)
     }
 
-    pub(super) fn unpack_a16_ints(&mut self, cursor: &mut AddrCursor, count: usize) -> Vec<u32> {
-        let u32_ty = self.b.ty_u32();
-        let i32_ty = self.b.ty_i32();
+    fn texel_operands(&mut self, mut words: &[u32], coords: usize, halves: bool, mip: bool, ms: bool) -> ([u32; 4], u32) {
+        let (at, level) = self.components(&mut words, coords, mip, halves, Component::Integer);
+        (at, if ms && !mip { at[coords - 1] } else { level })
+    }
+
+    fn sample_operands(&mut self, filter: Filter, mut words: &[u32], coords: usize, grads: usize, dmask: u8, a16: bool) -> Sample {
         let zero_u = self.b.const_u32(0);
-        let m16 = self.b.const_u32(0xFFFF);
-        let c16 = self.b.const_u32(16);
-        let mut out = Vec::with_capacity(count);
-        let mut i = 0;
-        while i < count {
-            let word = cursor.next_u32(zero_u);
-            let lo = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[word, m16]);
-            out.push(self.b.bitcast(i32_ty, lo));
-            if i + 1 < count {
-                let hi = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[word, c16]);
-                out.push(self.b.bitcast(i32_ty, hi));
-            }
-            i += 2;
+        let zero_f = self.b.const_f32(0.0);
+        let offset = filter.offset.then(|| words.split_off_first().copied().unwrap_or(zero_u));
+        let mut scalar = |present| if present {
+            self.components(&mut words, 1, false, false, Component::Float).0[0]
+        } else { zero_f };
+        let bias = scalar(filter.lod == Lod::Bias);
+        let dref = scalar(filter.shadow);
+        let mut gradient = || if filter.lod == Lod::Gradients {
+            self.components(&mut words, grads, false, a16 || filter.g16, Component::Float).0
+        } else { [zero_f; 4] };
+        let ddx = gradient();
+        let ddy = gradient();
+        let extra = filter.clamp || filter.lod == Lod::Level;
+        let (coords, last) = self.components(&mut words, coords, extra, a16, Component::Float);
+        Sample {
+            filter, coords, ddx, ddy, offset, dref,
+            component: if filter.gather { (dmask & 0xf).trailing_zeros().min(3) } else { 0 },
+            lod: if filter.lod == Lod::Level { last } else { bias },
+            min_lod: if filter.clamp { last } else { zero_f },
         }
-        out
     }
 
     fn fold_gather_offset(&mut self, t8: &[u32; 8], raw_dim: u32, non_uniform: bool, lod: u32, offset_packed: u32, coords: &mut [u32; 4]) {
@@ -1045,15 +927,7 @@ impl<'a> LoweringCtx<'a> {
         self.b.composite_construct(uvec2_ty, &[lo, hi])
     }
 
-    pub(super) fn write_image_result_vec4(&mut self, dst_reg: u8, res_v4: u32, dmask: u8, d16: bool, is_gather: bool) {
-        self.write_image_result_with_ints(dst_reg, res_v4, dmask, d16, is_gather, None);
-    }
-
-    fn write_image_result(&mut self, dst_reg: u8, res_v4: u32, dmask: u8, d16: bool, is_gather: bool) {
-        self.write_image_result_with_ints(dst_reg, res_v4, dmask, d16, is_gather, None);
-    }
-
-    pub(super) fn write_image_result_with_ints(
+    fn write_image_result(
         &mut self,
         dst_reg: u8,
         res_v4: u32,
@@ -1112,11 +986,7 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
-    fn read_image_store_vec4(&mut self, src_reg: u8, dmask: u8) -> u32 {
-        self.read_image_store_vec4_with_ints(src_reg, dmask, None)
-    }
-
-    pub(super) fn read_image_store_vec4_with_ints(
+    fn read_image_store_vec4(
         &mut self,
         src_reg: u8,
         dmask: u8,
@@ -1160,35 +1030,38 @@ impl<'a> LoweringCtx<'a> {
     }
 }
 
-pub(super) struct AddrCursor<'a> {
-    words: &'a [u32],
-    pos: usize,
+#[derive(Clone, Copy)]
+pub(super) enum ImageDesc {
+    Raw { tsharp: [u32; 8], ssharp: [u32; 4], non_uniform: bool },
+    Indexed(IndexedImage),
 }
 
-impl<'a> AddrCursor<'a> {
-    pub(super) fn new(words: &'a [u32]) -> Self {
-        Self { words, pos: 0 }
-    }
-    pub(super) fn next_u32(&mut self, fallback: u32) -> u32 {
-        if let Some(&w) = self.words.get(self.pos) {
-            self.pos += 1;
-            w
-        } else {
-            fallback
-        }
-    }
+#[derive(Clone, Copy)]
+pub(super) struct Sample {
+    pub filter: Filter,
+    pub coords: [u32; 4],
+    pub ddx: [u32; 4],
+    pub ddy: [u32; 4],
+    pub offset: Option<u32>,
+    pub dref: u32,
+    pub lod: u32,
+    pub min_lod: u32,
+    pub component: u32,
 }
 
-pub(crate) fn flatten_addr_vgprs(addr: &[Operand]) -> Vec<u8> {
-    let mut regs = Vec::new();
-    for op in addr {
-        if let Operand::Vector { reg, dwords } = *op {
-            for k in 0..dwords {
-                regs.push(reg.saturating_add(k));
-            }
-        }
-    }
-    regs
+enum Component {
+    Float,
+    Integer,
+}
+
+pub(crate) fn flatten_addr_vgprs(addr: &[Operand]) -> impl Iterator<Item = u8> {
+    addr.iter().flat_map(|op| {
+        let (reg, count) = match *op {
+            Operand::Vector { reg, dwords } => (reg, dwords),
+            _ => (0, 0),
+        };
+        (0..count).map(move |k| reg.saturating_add(k))
+    })
 }
 
 fn gfx10_dim_to_raw_desc(dim: u8) -> u32 {
@@ -1205,21 +1078,7 @@ fn gfx10_dim_to_raw_desc(dim: u8) -> u32 {
     }
 }
 
-pub(super) fn gfx10_dim_coord_grad_counts(dim: u8) -> (usize, usize) {
-    match dim & 7 {
-        0 => (1, 1),
-        1 => (2, 2),
-        2 => (3, 3),
-        3 => (3, 2),
-        4 => (2, 1),
-        5 => (3, 2),
-        6 => (3, 2),
-        7 => (4, 2),
-        _ => (2, 2),
-    }
-}
-
-pub(super) fn image_atomic_op_kind(name: &str) -> Option<u32> {
+fn image_atomic_op_kind(name: &str) -> Option<u32> {
     Some(match name.strip_prefix("image_atomic_")? {
         "swap" => RAW_DESC_ATOMIC_SWAP,
         "cmpswap" => RAW_DESC_ATOMIC_CMPSWAP,

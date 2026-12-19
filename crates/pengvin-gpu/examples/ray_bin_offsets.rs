@@ -6,22 +6,21 @@
 //! After activation, --expect-selected also verifies the production callback.
 //! --fallback-off and --fallback-software-buffers check translated fallback in
 //! separate processes because the backend translation target is fixed once.
-#[allow(dead_code)]
-#[path = "../src/d3d12x/shipped.rs"]
-mod shipped;
-
 #[path = "../src/d3d12x/native/ray_bin_offsets.rs"]
 mod matcher;
+#[path = "support/export.rs"]
+mod export;
+use export::spv;
+use pengvin_gpu::d3d12x::shipped;
 
 use pengvin_gpu::{
     d3d12x::{encode_typed_buffer_vsharp, precompile},
     vk::{VkContext, ffi::*, harness::Runner},
 };
 use pengvin_shader::{
-    HostGfx, ShaderOptions, fspx_compute_slices, spirv::table_cbv_resources,
+    HostGfx, ShaderOptions, Target, fspx_compute_slices, spirv::table_cbv_resources,
     translate_gfx10_to_spirv,
 };
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const SHIPPED_ROOTS: &[u8] = include_bytes!("../../../first-uses/native-roots.bin");
@@ -47,29 +46,25 @@ const CONSUMER_COORDS: usize = CONSUMER_CLASSES + CONSUMER_TILES * 128 + 16;
 const CONSUMER_BYTES: usize =
     ((CONSUMER_COORDS + CONSUMER_TILES * CONSUMER_PAGE + 16) * 4).next_multiple_of(65536);
 
-fn words_to_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|x| x.to_le_bytes()).collect()
+fn ptr(base: u32, i: usize) -> u32 {
+    base + 4 * i as u32
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+fn typed(base: u32, at: usize, len: usize) -> [u32; 4] {
+    encode_typed_buffer_vsharp(ptr(base, at).into(), len as u32, 4, 42, 0x1688)
 }
 
 fn fixture(base: u32, tiles: usize, case: usize) -> Vec<u32> {
-    let ptr = |i: usize| base + 4 * i as u32;
-    let typed = |at, len| encode_typed_buffer_vsharp(ptr(at).into(), len, 4, 42, 0x1688);
     let mut m = vec![SENTINEL; ARENA / 4];
-    m[..4].copy_from_slice(&typed(COUNTS, (tiles * 8) as u32));
+    m[..4].copy_from_slice(&typed(base, COUNTS, tiles * 8));
     m[8..12].copy_from_slice(&typed(
+        base,
         JOBS,
         if case == 11 && tiles <= 64 { 9 } else { 4096 },
     ));
-    m[16..20].copy_from_slice(&[ptr(COUNTER), 0, 4, 0x3101_4fac]);
-    m[24..28].copy_from_slice(&typed(OFFSETS, (tiles * 8) as u32));
-    m[32..36].copy_from_slice(&[ptr(CONSTANTS), 0x10_0000, 32, 0x2_403c]);
+    m[16..20].copy_from_slice(&[ptr(base, COUNTER), 0, 4, 0x3101_4fac]);
+    m[24..28].copy_from_slice(&typed(base, OFFSETS, tiles * 8));
+    m[32..36].copy_from_slice(&[ptr(base, CONSTANTS), 0x10_0000, 32, 0x2_403c]);
     m[CONSTANTS + 36] = tiles as u32;
     m[CONSTANTS + 37] = 1;
     m[CONSTANTS + 125] = if case == 12 { 4095 } else { 1 };
@@ -189,23 +184,21 @@ fn diff_count(a: &[u32], b: &[u32]) -> (usize, Option<(usize, u32, u32)>) {
     (n, first)
 }
 
-fn run_one(
+fn run(
     runner: &Runner,
     pipe: VkPipeline,
     push: &[u32; 64],
     groups: [u32; 3],
     mapped: *mut u32,
-    input: &[u32],
-) -> Vec<u32> {
+    data: &mut [u32],
+) {
     unsafe {
-        mapped.copy_from_nonoverlapping(input.as_ptr(), input.len());
+        mapped.copy_from_nonoverlapping(data.as_ptr(), data.len());
     }
     runner.dispatch_title(pipe, push, groups).unwrap();
-    let mut out = vec![0u32; input.len()];
     unsafe {
-        mapped.copy_to_nonoverlapping(out.as_mut_ptr(), out.len());
+        mapped.copy_to_nonoverlapping(data.as_mut_ptr(), data.len());
     }
-    out
 }
 
 fn exercise_consumer(
@@ -213,8 +206,8 @@ fn exercise_consumer(
     dense: bool,
     mut dispatch: impl FnMut(bool, &[u32; 64], u32, &mut [u32]),
 ) {
-    let ptr = |i: usize| base + 4 * i as u32;
-    let typed = |at, len| encode_typed_buffer_vsharp(ptr(at).into(), len as u32, 4, 42, 0x1688);
+    let ptr = |i: usize| ptr(base, i);
+    let typed = |at, len| typed(base, at, len);
     let mut buffer = fixture(base, CONSUMER_TILES, 14);
     buffer.resize(CONSUMER_BYTES / 4, SENTINEL);
     buffer[CONSTANTS + 18] = 16;
@@ -301,33 +294,16 @@ fn exercise_consumer(
     );
 }
 
-fn median(vals: &mut [f64]) -> f64 {
+fn median_p95(mut vals: Vec<f64>) -> (f64, f64) {
     vals.sort_by(|a, b| a.total_cmp(b));
     let n = vals.len();
-    if n % 2 == 1 {
+    let median = if n % 2 == 1 {
         vals[n / 2]
     } else {
         0.5 * (vals[n / 2 - 1] + vals[n / 2])
-    }
-}
-
-fn p95(vals: &mut [f64]) -> f64 {
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let idx = (((vals.len() as f64) - 1.0) * 0.95).round() as usize;
-    vals[idx.min(vals.len() - 1)]
-}
-
-fn time_one(
-    runner: &Runner,
-    pipe: VkPipeline,
-    push: &[u32; 64],
-    mapped: *mut u32,
-    input: &[u32],
-) -> f64 {
-    unsafe {
-        mapped.copy_from_nonoverlapping(input.as_ptr(), input.len());
-    }
-    runner.time_title(pipe, push, [1, 1, 1], 0, 1).unwrap()[0] * 1e-3 // us
+    };
+    let idx = (((n as f64) - 1.0) * 0.95).round() as usize;
+    (median, vals[idx.min(n - 1)])
 }
 
 fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
@@ -387,56 +363,45 @@ fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str =
+        "usage: ray_bin_offsets TITLE_DIR [--parity-only] [--candidate-first] [--expect-selected]";
     let args = std::env::args().skip(1);
     let mut title_dir_str: Option<String> = None;
     let mut parity_only = false;
     let mut candidate_first = false;
     let mut expect_selected = false;
-    let mut fallback = None;
+    let mut fallback: Option<(&str, fn(&mut Target))> = None;
     for arg in args {
         match arg.as_str() {
             "--parity-only" => parity_only = true,
             "--candidate-first" => candidate_first = true,
             "--expect-selected" => expect_selected = true,
-            "--fallback-off" => fallback = Some("fast shaders off"),
-            "--fallback-software-buffers" => fallback = Some("native buffers unavailable"),
-            _ if title_dir_str.is_none() => title_dir_str = Some(arg),
-            _ => {
-                return Err(format!(
-                    "unexpected argument: {arg} (usage: ray_bin_offsets TITLE_DIR [--parity-only] [--candidate-first] [--expect-selected])"
-                )
-                .into());
+            "--fallback-off" => fallback = Some(("fast shaders off", |t| t.fast_shaders = false)),
+            "--fallback-software-buffers" => {
+                fallback = Some(("native buffers unavailable", |t| {
+                    t.gfx11_native_buffers = false
+                }))
             }
+            _ if title_dir_str.is_none() => title_dir_str = Some(arg),
+            _ => return Err(format!("unexpected argument: {arg} ({USAGE})").into()),
         }
     }
-    let title_dir_str = title_dir_str.ok_or(
-        "usage: ray_bin_offsets TITLE_DIR [--parity-only] [--candidate-first] [--expect-selected]",
-    )?;
+    let title_dir_str = title_dir_str.ok_or(USAGE)?;
     let title_dir = Path::new(&title_dir_str);
 
     let db = shipped::Shipped::open(title_dir)?;
     let e = db.compute(473)?;
-    let code_sha = sha256_hex(e.code);
+    let code_sha = spv::sha256(e.code);
     println!("compute:473 code_bytes={} sha256={code_sha}", e.code.len());
 
-    let rows = SHIPPED_ROOTS
-        .strip_prefix(b"PVROOT01")
-        .ok_or("native-roots magic")?;
-    let source = e.source();
-    let root = rows
-        .as_chunks::<37>()
-        .0
-        .iter()
-        .find(|r| r[..32] == source)
-        .ok_or("compute:473 root flags missing")?;
-    let flags = (root[32] != 0).then(|| u32::from_le_bytes(root[33..37].try_into().unwrap()));
+    let flags = export::root_flags(SHIPPED_ROOTS, e.source(), "compute:473")?;
     let prog = fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)?;
     let patched = prog.patched_code();
     let base_opts = ShaderOptions::from_native(&prog);
     println!(
         "compute:473 root_flags={flags:?} patched_len={} patched_sha256={} wave64={} vgprs={} float_mode={:#x} rsrc2={:#x} user_sgprs={} lds={} workgroup={:?} table_cbvs={:?}",
         patched.len(),
-        sha256_hex(&patched),
+        spv::sha256(&patched),
         prog.wave64,
         prog.vgprs,
         prog.float_mode,
@@ -451,24 +416,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut target = ctx.host().shader_target().ok_or("no host target")?;
     println!(
         "Device: {} | target={target:?} | ts_period={}ns",
-        ctx.device_name, ctx.timestamp_period_ns
+        ctx.device_name, ctx.properties.limits.timestamp_period
     );
     assert!(
         target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers && target.native_lanes(),
         "requires GFX11 raw native buffers and native wave64"
     );
-    match fallback {
-        Some("fast shaders off") => target.fast_shaders = false,
-        Some("native buffers unavailable") => target.gfx11_native_buffers = false,
-        None => {}
-        _ => unreachable!(),
+    if let Some((_, disable)) = fallback {
+        disable(&mut target);
     }
     precompile::translate_for(target);
 
     let opts = ShaderOptions {
         target,
         table_cbvs: table_cbv_resources(&prog.used).into(),
-        ..ShaderOptions::from_native(&prog)
+        ..base_opts
     };
     if fallback.is_none() {
         verify_matcher(&patched, &opts);
@@ -493,33 +455,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env!("OUT_DIR"),
         "/ray_bin_offsets.identity.native.spv"
     ));
-    let candidate: Vec<u32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes)
-        .collect();
-    let mut selected = Vec::new();
-    let skipped =
-        precompile::translation_requests_asked(title_dir, &[], &[473], |named, _, tr| {
-            println!(
-                "Production request 473: {} program={:?}",
-                named.what, named.native
-            );
-            selected = tr().1;
-        })?;
-    assert!(
-        skipped.is_empty() && !selected.is_empty(),
-        "473 export failed: {skipped:?}"
-    );
+    let candidate = spv::words(bytes);
+    let request = |index: usize| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let mut words = Vec::new();
+        let skipped =
+            precompile::translation_requests_asked(title_dir, &[], &[index], |named, _, tr| {
+                println!(
+                    "Production request {index}: {} program={:?}",
+                    named.what, named.native
+                );
+                words = tr().1;
+            })?;
+        assert!(
+            skipped.is_empty() && !words.is_empty(),
+            "{index} export failed: {skipped:?}"
+        );
+        Ok(words)
+    };
+    let selected = request(473)?;
 
     assert_eq!(
-        selected,
+        &selected,
         if expect_selected && fallback.is_none() {
-            candidate.clone()
+            &candidate
         } else {
-            control.clone()
+            &control
         },
         "unexpected production selection"
     );
@@ -535,37 +495,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     assert!(skipped_siblings.is_empty(), "{skipped_siblings:?}");
-    if let Some(label) = fallback {
+    if let Some((label, _)) = fallback {
         assert_ne!(selected, candidate);
         println!("production fallback verified against direct translation: {label}");
         return Ok(());
     }
 
-    let mut consumer_spv = Vec::new();
-    let skipped_c =
-        precompile::translation_requests_asked(title_dir, &[], &[502], |named, _, tr| {
-            println!(
-                "Production request 502: {} program={:?}",
-                named.what, named.native
-            );
-            consumer_spv = tr().1;
-        })?;
-    assert!(
-        skipped_c.is_empty() && !consumer_spv.is_empty(),
-        "502 export failed: {skipped_c:?}"
-    );
-
-    let ctrl_bytes = words_to_bytes(&control);
-    let cand_bytes = words_to_bytes(&candidate);
-    let ctrl_sha = sha256_hex(&ctrl_bytes);
-    let cand_sha = sha256_hex(&cand_bytes);
+    let consumer_spv = request(502)?;
     println!(
-        "control  (direct GFX11 translator): {} words, sha256={ctrl_sha}",
-        control.len()
+        "control  (direct GFX11 translator): {} words, sha256={}",
+        control.len(),
+        spv::sha256(&spv::bytes(&control))
     );
     println!(
-        "candidate (shared native module)  : {} words, sha256={cand_sha}",
-        candidate.len()
+        "candidate (shared native module)  : {} words, sha256={}",
+        candidate.len(),
+        spv::sha256(&spv::bytes(&candidate))
     );
     assert_ne!(control, candidate, "ERROR: candidate equals control (A/A)!");
 
@@ -587,18 +532,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "translator-first"
         }
     );
+    let create = |words: &[u32], wave64| runner.pipeline_for_target(words, wave64, &target);
     let (pipe_a, pipe_b) = if candidate_first {
-        let b = runner.pipeline_for_target(&candidate, true, &target)?;
-        (runner.pipeline_for_target(&control, true, &target)?, b)
+        let b = create(&candidate, true)?;
+        (create(&control, true)?, b)
     } else {
-        let a = runner.pipeline_for_target(&control, true, &target)?;
-        (a, runner.pipeline_for_target(&candidate, true, &target)?)
+        let a = create(&control, true)?;
+        (a, create(&candidate, true)?)
     };
-    let pipe_consumer = runner.pipeline_for_target(&consumer_spv, false, &target)?;
+    let pipe_consumer = create(&consumer_spv, false)?;
+    let both = |input: &[u32], tiles: usize| {
+        [pipe_a, pipe_b].map(|pipe| {
+            let mut out = input.to_vec();
+            run(
+                &runner,
+                pipe,
+                &push,
+                [tiles as u32 / 64 + 1, 1, 1],
+                mapped,
+                &mut out,
+            );
+            out
+        })
+    };
 
     // 1) All three 8/7/9 typed descriptor checks from #2535 comments 7707342337 / 7709294987 / 7709825676
     println!("\n=== 1. Typed descriptor 8/7/9 checks (full 128 KiB arena) ===");
-    let mut saved_879: Vec<(u32, Vec<u32>, Vec<u32>)> = Vec::new();
+    let mut saved_879: Vec<[Vec<u32>; 2]> = Vec::new();
     for (word, want_cnt) in [
         (0x1101_4204u32, 8u32),
         (0x1101_4200u32, 7u32),
@@ -609,8 +569,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         input[3] = word;
         input[COUNTS + 1] = 1;
         input[COUNTS + 4] = 1;
-        let out_a = run_one(&runner, pipe_a, &push, [1, 1, 1], mapped, &input);
-        let out_b = run_one(&runner, pipe_b, &push, [1, 1, 1], mapped, &input);
+        let [out_a, out_b] = both(&input, 1);
         let (diffs, first) = diff_count(&out_a, &out_b);
         println!(
             "  w3={word:#010x}: counter A={}/B={} (want {want_cnt}), offsets[5]={}/{}, jobs[7]={:#x}/{:#x}, jobs[8]={:#x}/{:#x}, diffs={diffs} {first:?}",
@@ -626,14 +585,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(out_a[COUNTER], want_cnt, "translator counter mismatch");
         assert_eq!(out_b[COUNTER], want_cnt, "candidate counter mismatch");
         assert_eq!(diffs, 0, "8/7/9 arena mismatch for {word:#010x}");
-        saved_879.push((word, out_a, out_b));
+        saved_879.push([out_a, out_b]);
     }
     // Negative controls on comparator + 8/7/9 sensitivity (includes descriptor word input[3])
-    let (d_zero, _) = diff_count(&saved_879[0].1, &saved_879[1].1);
-    let (d_mode3, _) = diff_count(&saved_879[0].1, &saved_879[2].1);
-    let mut perturbed = saved_879[0].2.clone();
+    let (d_zero, _) = diff_count(&saved_879[0][0], &saved_879[1][0]);
+    let (d_mode3, _) = diff_count(&saved_879[0][0], &saved_879[2][0]);
+    let mut perturbed = saved_879[0][1].clone();
     perturbed[JOBS + 7] ^= 1;
-    let (d_flip, _) = diff_count(&saved_879[0].1, &perturbed);
+    let (d_flip, _) = diff_count(&saved_879[0][0], &perturbed);
     println!(
         "  negative controls: mode1_X vs mode1_zero={d_zero} dwords (8 output + 1 desc), mode1_X vs mode3_X={d_mode3} dwords (5 output + 1 desc), 1-bit flip={d_flip} dwords"
     );
@@ -643,306 +602,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 2) Extended typed descriptor matrix: component mapping, ADD_TID_ENABLE, OOB modes, alignment, formats
     println!("\n=== 2. Extended typed descriptor matrix ===");
-    let mut ext_cases: Vec<(&str, usize, Vec<u32>)> = Vec::new();
-    let ptr = |i: usize| base + 4 * i as u32;
-    let mk_counts_case = |tiles: usize, w0: u32, stride: u32, num_rec: u32, w3: u32| -> Vec<u32> {
-        let mut m = fixture(base, tiles, 13);
-        m[0] = w0;
-        m[1] = (stride & 0x3fff) << 16;
-        m[2] = num_rec;
-        m[3] = w3;
+    let w3 = |mode: u32, fmt: u32, sel: u32| (mode << 28) | (1 << 24) | (fmt << 12) | 0x200 | sel;
+    let tid = w3(1, 20, 4) | (1 << 23);
+    let ext_cases: &[(&str, usize, u32, u32, u32, u32)] = &[
+        // Component selectors on R32_UINT (fmt=20, 1-ch) with partial bounds (d.z=4) so both IB and OOB lanes run
+        ("r32u_sel0_zero", 2, 0, 4, 4, w3(1, 20, 0)),
+        ("r32u_sel1_const1_ib_oob", 2, 0, 4, 4, w3(1, 20, 1)),
+        ("r32u_sel4_x", 2, 0, 4, 4, w3(1, 20, 4)),
+        ("r32u_sel5_missing_y", 2, 0, 4, 4, w3(1, 20, 5)),
+        ("r32u_sel6_missing_z", 2, 0, 4, 4, w3(1, 20, 6)),
+        ("r32u_sel7_fillW_ib_oob", 2, 0, 4, 4, w3(1, 20, 7)),
+        // ADD_TID_ENABLE (bit 23 = 1) across 1, 6, 33, 64 tiles
+        ("add_tid_1tile", 1, 0, 4, 64, tid),
+        ("add_tid_6tiles", 6, 0, 4, 64, tid),
+        ("add_tid_33tiles_oob_cut", 33, 0, 4, 200, tid),
+        ("add_tid_64tiles", 64, 0, 4, 512, tid),
+        // OOB modes 0, 1, 2, 3 edge cases
+        ("mode0_stride2_lt_4_disabled", 2, 0, 2, 16, w3(0, 20, 4)),
+        ("mode0_stride4_enabled", 2, 0, 4, 5, w3(0, 20, 4)),
+        ("mode1_rec0_disabled", 2, 0, 4, 0, w3(1, 20, 4)),
+        ("mode2_rec0_disabled", 2, 0, 4, 0, w3(2, 20, 4)),
+        ("mode2_rec1_unindexed", 2, 0, 4, 1, w3(2, 20, 4)),
+        ("mode3_rec3_lt_4_disabled", 2, 0, 4, 3, w3(3, 20, 4)),
+        ("mode3_rec4_unindexed", 2, 0, 4, 4, w3(3, 20, 4)),
+        // Alignment, base bias, stride 0
+        ("align_base_plus4_ok", 2, 4, 4, 10, w3(1, 20, 4)),
+        ("align_base_plus2_misaligned_4b", 2, 2, 4, 10, w3(1, 20, 4)),
+        ("align_stride2_misaligned_4b", 2, 0, 2, 10, w3(1, 20, 4)),
+        ("stride0_repeat", 2, 4, 0, 10, w3(1, 20, 4)),
+        // Invalid formats (0, 78, 127) with sel=1, 4, 7
+        ("fmt0_sel4", 2, 0, 4, 16, w3(1, 0, 4)),
+        ("fmt0_sel1", 2, 0, 4, 16, w3(1, 0, 1)),
+        ("fmt0_sel7", 2, 0, 4, 16, w3(1, 0, 7)),
+        ("fmt78_sel4", 2, 0, 4, 16, w3(1, 78, 4)),
+        ("fmt127_sel7", 2, 0, 4, 16, w3(1, 127, 7)),
+        // Valid multi-size / multi-channel / GFX10-only formats
+        ("fmt5_r8u_stride1", 2, 0, 1, 12, w3(1, 5, 4)),
+        ("fmt5_r8u_base_plus1", 2, 1, 1, 12, w3(1, 5, 4)),
+        ("fmt11_r16u_stride2", 2, 0, 2, 12, w3(1, 11, 4)),
+        ("fmt11_r16u_base_plus2", 2, 2, 2, 12, w3(1, 11, 4)),
+        (
+            "fmt11_r16u_base_plus1_misaligned",
+            2,
+            1,
+            2,
+            12,
+            w3(1, 11, 4),
+        ),
+        ("fmt27_r16g16u_sel4_x", 2, 0, 4, 10, w3(1, 27, 4)),
+        ("fmt27_r16g16u_sel5_y", 2, 0, 4, 10, w3(1, 27, 5)),
+        ("fmt27_r16g16u_sel6_missing_z", 2, 0, 4, 10, w3(1, 27, 6)),
+        ("fmt27_r16g16u_sel7_fillW", 2, 0, 4, 10, w3(1, 27, 7)),
+        // GFX10-only integer formats (34 = 11_11_10_UINT 3-ch, 41 = 10_11_11_UINT 3-ch) + 48 (2_10_10_10_UINT 4-ch) + 62 (R32G32_UINT 2-ch)
+        ("fmt34_gfx10only_3ch_sel4_x", 2, 0, 4, 10, w3(1, 34, 4)),
+        ("fmt34_gfx10only_3ch_sel6_z", 2, 0, 4, 10, w3(1, 34, 6)),
+        ("fmt34_gfx10only_3ch_sel7_fillW", 2, 0, 4, 10, w3(1, 34, 7)),
+        ("fmt41_gfx10only_3ch_sel5_y", 2, 0, 4, 10, w3(1, 41, 5)),
+        ("fmt41_gfx10only_3ch_sel7_fillW", 2, 0, 4, 10, w3(1, 41, 7)),
+        ("fmt48_2_10_10_10u_4ch_sel7_w", 2, 0, 4, 10, w3(1, 48, 7)),
+        ("fmt62_r32g32u_sel5_y", 2, 0, 8, 10, w3(1, 62, 5)),
+        ("fmt62_r32g32u_sel7_fillW", 2, 0, 8, 10, w3(1, 62, 7)),
+    ];
+    for &(name, tiles, bias, stride, num_rec, word3) in ext_cases {
+        let mut input = fixture(base, tiles, 13);
+        input[0] = ptr(base, COUNTS) + bias;
+        input[1] = (stride & 0x3fff) << 16;
+        input[2] = num_rec;
+        input[3] = word3;
         // Put small nonzero values across COUNTS so all formats/lanes exercise distinct data
         for i in 0..512 {
-            m[COUNTS + i] = match i % 8 {
-                0 => 0,
-                1 => 1,
-                2 => 2,
-                3 => 3,
-                4 => 5,
-                5 => 0x0002_0001,
-                6 => 0x0102_0003,
-                _ => 33,
-            };
+            input[COUNTS + i] = [0, 1, 2, 3, 5, 0x0002_0001, 0x0102_0003, 33][i % 8];
         }
-        m
-    };
-
-    // Component selectors on R32_UINT (fmt=20, 1-ch) with partial bounds (d.z=4) so both IB and OOB lanes run
-    for (name, sel) in [
-        ("r32u_sel0_zero", 0u32),
-        ("r32u_sel1_const1_ib_oob", 1),
-        ("r32u_sel4_x", 4),
-        ("r32u_sel5_missing_y", 5),
-        ("r32u_sel6_missing_z", 6),
-        ("r32u_sel7_fillW_ib_oob", 7),
-    ] {
-        ext_cases.push((
-            name,
-            2,
-            mk_counts_case(
-                2,
-                ptr(COUNTS),
-                4,
-                4,
-                (1 << 28) | (1 << 24) | (20 << 12) | 0x200 | sel,
-            ),
-        ));
-    }
-    // ADD_TID_ENABLE (bit 23 = 1) across 1, 6, 33, 64 tiles
-    for (name, tiles, rec) in [
-        ("add_tid_1tile", 1usize, 64u32),
-        ("add_tid_6tiles", 6, 64),
-        ("add_tid_33tiles_oob_cut", 33, 200),
-        ("add_tid_64tiles", 64, 512),
-    ] {
-        ext_cases.push((
-            name,
-            tiles,
-            mk_counts_case(
-                tiles,
-                ptr(COUNTS),
-                4,
-                rec,
-                (1 << 28) | (1 << 24) | (1 << 23) | (20 << 12) | 0x204,
-            ),
-        ));
-    }
-    // OOB modes 0, 1, 2, 3 edge cases
-    ext_cases.push((
-        "mode0_stride2_lt_4_disabled",
-        2,
-        mk_counts_case(2, ptr(COUNTS), 2, 16, (1 << 24) | (20 << 12) | 0x204),
-    ));
-    ext_cases.push((
-        "mode0_stride4_enabled",
-        2,
-        mk_counts_case(2, ptr(COUNTS), 4, 5, (1 << 24) | (20 << 12) | 0x204),
-    ));
-    ext_cases.push((
-        "mode1_rec0_disabled",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS),
-            4,
-            0,
-            (1 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "mode2_rec0_disabled",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS),
-            4,
-            0,
-            (2 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "mode2_rec1_unindexed",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS),
-            4,
-            1,
-            (2 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "mode3_rec3_lt_4_disabled",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS),
-            4,
-            3,
-            (3 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "mode3_rec4_unindexed",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS),
-            4,
-            4,
-            (3 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    // Alignment, base bias, stride 0
-    ext_cases.push((
-        "align_base_plus4_ok",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS) + 4,
-            4,
-            10,
-            (1 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "align_base_plus2_misaligned_4b",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS) + 2,
-            4,
-            10,
-            (1 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "align_stride2_misaligned_4b",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS),
-            2,
-            10,
-            (1 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "stride0_repeat",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS) + 4,
-            0,
-            10,
-            (1 << 28) | (1 << 24) | (20 << 12) | 0x204,
-        ),
-    ));
-    // Invalid formats (0, 78, 127) with sel=1, 4, 7
-    for (name, fmt, sel) in [
-        ("fmt0_sel4", 0u32, 4u32),
-        ("fmt0_sel1", 0, 1),
-        ("fmt0_sel7", 0, 7),
-        ("fmt78_sel4", 78, 4),
-        ("fmt127_sel7", 127, 7),
-    ] {
-        ext_cases.push((
-            name,
-            2,
-            mk_counts_case(
-                2,
-                ptr(COUNTS),
-                4,
-                16,
-                (1 << 28) | (1 << 24) | (fmt << 12) | 0x200 | sel,
-            ),
-        ));
-    }
-    // Valid multi-size / multi-channel / GFX10-only formats
-    ext_cases.push((
-        "fmt5_r8u_stride1",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS),
-            1,
-            12,
-            (1 << 28) | (1 << 24) | (5 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "fmt5_r8u_base_plus1",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS) + 1,
-            1,
-            12,
-            (1 << 28) | (1 << 24) | (5 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "fmt11_r16u_stride2",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS),
-            2,
-            12,
-            (1 << 28) | (1 << 24) | (11 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "fmt11_r16u_base_plus2",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS) + 2,
-            2,
-            12,
-            (1 << 28) | (1 << 24) | (11 << 12) | 0x204,
-        ),
-    ));
-    ext_cases.push((
-        "fmt11_r16u_base_plus1_misaligned",
-        2,
-        mk_counts_case(
-            2,
-            ptr(COUNTS) + 1,
-            2,
-            12,
-            (1 << 28) | (1 << 24) | (11 << 12) | 0x204,
-        ),
-    ));
-    for (name, sel) in [
-        ("fmt27_r16g16u_sel4_x", 4u32),
-        ("fmt27_r16g16u_sel5_y", 5),
-        ("fmt27_r16g16u_sel6_missing_z", 6),
-        ("fmt27_r16g16u_sel7_fillW", 7),
-    ] {
-        ext_cases.push((
-            name,
-            2,
-            mk_counts_case(
-                2,
-                ptr(COUNTS),
-                4,
-                10,
-                (1 << 28) | (1 << 24) | (27 << 12) | 0x200 | sel,
-            ),
-        ));
-    }
-    // GFX10-only integer formats (34 = 11_11_10_UINT 3-ch, 41 = 10_11_11_UINT 3-ch) + 48 (2_10_10_10_UINT 4-ch) + 62 (R32G32_UINT 2-ch)
-    for (name, fmt, sel) in [
-        ("fmt34_gfx10only_3ch_sel4_x", 34u32, 4u32),
-        ("fmt34_gfx10only_3ch_sel6_z", 34, 6),
-        ("fmt34_gfx10only_3ch_sel7_fillW", 34, 7),
-        ("fmt41_gfx10only_3ch_sel5_y", 41, 5),
-        ("fmt41_gfx10only_3ch_sel7_fillW", 41, 7),
-        ("fmt48_2_10_10_10u_4ch_sel7_w", 48, 7),
-        ("fmt62_r32g32u_sel5_y", 62, 5),
-        ("fmt62_r32g32u_sel7_fillW", 62, 7),
-    ] {
-        let mut m = mk_counts_case(
-            2,
-            ptr(COUNTS),
-            if fmt == 62 { 8 } else { 4 },
-            10,
-            (1 << 28) | (1 << 24) | (fmt << 12) | 0x200 | sel,
-        );
-        if matches!(fmt, 34 | 41 | 48) {
+        if matches!((word3 >> 12) & 0x7f, 34 | 41 | 48) {
             for i in 0..64 {
-                m[COUNTS + i] = if i % 2 == 0 { 0x0040_0801 } else { 0x0080_1002 };
+                input[COUNTS + i] = if i % 2 == 0 { 0x0040_0801 } else { 0x0080_1002 };
             }
         }
-        ext_cases.push((name, 2, m));
-    }
-
-    let mut ext_passed = 0usize;
-    for (name, tiles, input) in &ext_cases {
-        let groups = [(*tiles as u32) / 64 + 1, 1, 1];
-        let out_a = run_one(&runner, pipe_a, &push, groups, mapped, input);
-        let out_b = run_one(&runner, pipe_b, &push, groups, mapped, input);
+        let [out_a, out_b] = both(&input, tiles);
         let (diffs, first) = diff_count(&out_a, &out_b);
         if diffs != 0 {
             panic!(
@@ -950,10 +686,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out_a[COUNTER], out_b[COUNTER]
             );
         }
-        ext_passed += 1;
     }
     println!(
-        "  extended typed descriptor matrix: {ext_passed}/{} exact (0 differing dwords)",
+        "  extended typed descriptor matrix: {0}/{0} exact (0 differing dwords)",
         ext_cases.len()
     );
 
@@ -967,9 +702,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut direct_single_group = 0usize;
     for (n, case) in boundaries.chain(dense) {
         let input = fixture(base, n, case);
-        let groups = [n as u32 / 64 + 1, 1, 1];
-        let out_a = run_one(&runner, pipe_a, &push, groups, mapped, &input);
-        let out_b = run_one(&runner, pipe_b, &push, groups, mapped, &input);
+        let [out_a, out_b] = both(&input, n);
         check(input.clone(), &out_a, n);
         check(input, &out_b, n);
         if n <= 64 {
@@ -993,124 +726,94 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for dense_mode in [false, true] {
             exercise_consumer(base, dense_mode, |next, args, x, data| {
                 let active = if next { pipe_consumer } else { pipe };
-                unsafe {
-                    mapped.copy_from_nonoverlapping(data.as_ptr(), data.len());
-                }
-                runner.dispatch_title(active, args, [x, 1, 1]).unwrap();
-                unsafe {
-                    mapped.copy_to_nonoverlapping(data.as_mut_ptr(), data.len());
-                }
+                run(&runner, active, args, [x, 1, 1], mapped, data);
             });
         }
     }
 
     if parity_only {
         println!("\n(--parity-only: skipping Section 5 GPU timing)");
-        runner.destroy(pipe_a);
-        runner.destroy(pipe_b);
-        runner.destroy(pipe_consumer);
-        return Ok(());
-    }
+    } else {
+        // 5) Paired interleaved ABBA / BAAB + A/A GPU timing on GFX11
+        println!(
+            "\n=== 5. Paired interleaved ABBA/BAAB + A/A GPU timing (single dispatch, fresh reset) ==="
+        );
+        let shapes = [
+            ("dense_uniform_16384", 14usize),
+            ("dense_diag_131072", 15usize),
+            ("dense_skewed_127903", 16usize),
+            ("dense_moderate_2049", 17usize),
+            ("light_3x2_sparse", 18usize),
+        ];
+        let blocks_per_order = 32usize;
+        let mut total_dense_wins = 0usize;
+        let mut total_dense_pairs = 0usize;
+        let mut max_abs_aa_pct = 0.0f64;
 
-    // 5) Paired interleaved ABBA / BAAB + A/A GPU timing on GFX11
-    println!(
-        "\n=== 5. Paired interleaved ABBA/BAAB + A/A GPU timing (single dispatch, fresh reset) ==="
-    );
-    let shapes = [
-        ("dense_uniform_16384", 14usize),
-        ("dense_diag_131072", 15usize),
-        ("dense_skewed_127903", 16usize),
-        ("dense_moderate_2049", 17usize),
-        ("light_3x2_sparse", 18usize),
-    ];
-    let blocks_per_order = 32usize;
-    let mut total_dense_wins = 0usize;
-    let mut total_dense_pairs = 0usize;
-    let mut max_abs_aa_pct = 0.0f64;
-
-    for (shape_name, case) in shapes {
-        let input = fixture(base, 6, case);
-        // Warm up both pipelines
-        for _ in 0..8 {
-            let _ = time_one(&runner, pipe_a, &push, mapped, &input);
-            let _ = time_one(&runner, pipe_b, &push, mapped, &input);
-        }
-        for start in 0..2 {
-            let orders: [(&str, [bool; 4]); 3] = if start == 0 {
-                [
-                    ("ABBA", [false, true, true, false]),
-                    ("BAAB", [true, false, false, true]),
-                    ("AAAA", [false, false, false, false]),
-                ]
-            } else {
-                [
-                    ("BAAB", [true, false, false, true]),
-                    ("ABBA", [false, true, true, false]),
-                    ("AAAA", [false, false, false, false]),
-                ]
-            };
-            for (ord_name, seq) in orders {
-                let mut a_meds = Vec::with_capacity(blocks_per_order);
-                let mut b_meds = Vec::with_capacity(blocks_per_order);
-                let mut wins = 0usize;
-                for block in 0..blocks_per_order {
-                    let mut t = [0.0f64; 4];
-                    for (k, &is_b) in seq.iter().enumerate() {
-                        let p = if is_b { pipe_b } else { pipe_a };
-                        t[k] = time_one(&runner, p, &push, mapped, &input);
-                    }
-                    println!(
-                        "sample,{shape_name},{start},{ord_name},{block},{:.6},{:.6},{:.6},{:.6}",
-                        t[0], t[1], t[2], t[3]
-                    );
-                    if ord_name == "AAAA" {
-                        let first_pair = 0.5 * (t[0] + t[3]);
-                        let mid_pair = 0.5 * (t[1] + t[2]);
-                        a_meds.push(first_pair);
-                        b_meds.push(mid_pair);
-                    } else if ord_name == "ABBA" {
-                        let ta = 0.5 * (t[0] + t[3]);
-                        let tb = 0.5 * (t[1] + t[2]);
-                        a_meds.push(ta);
-                        b_meds.push(tb);
-                        if tb < ta {
-                            wins += 1;
-                        }
-                    } else {
-                        let tb = 0.5 * (t[0] + t[3]);
-                        let ta = 0.5 * (t[1] + t[2]);
-                        a_meds.push(ta);
-                        b_meds.push(tb);
-                        if tb < ta {
-                            wins += 1;
-                        }
-                    }
+        for (shape_name, case) in shapes {
+            let input = fixture(base, 6, case);
+            let time = |pipe| {
+                unsafe {
+                    mapped.copy_from_nonoverlapping(input.as_ptr(), input.len());
                 }
-                let ma = median(&mut a_meds.clone());
-                let mb = median(&mut b_meds.clone());
-                let pa95 = p95(&mut a_meds.clone());
-                let pb95 = p95(&mut b_meds.clone());
-                let pct = (mb / ma - 1.0) * 100.0;
-                if ord_name == "AAAA" {
-                    max_abs_aa_pct = max_abs_aa_pct.max(pct.abs());
-                    println!(
-                        "  {shape_name:<20} start={start} AAAA: outer={ma:7.3}us inner={mb:7.3}us delta={pct:+6.2}%"
-                    );
-                } else {
-                    if case < 18 {
-                        total_dense_wins += wins;
-                        total_dense_pairs += blocks_per_order;
+                runner.time_title(pipe, &push, [1, 1, 1], 0, 1).unwrap()[0] * 1e-3 // us
+            };
+            // Warm up both pipelines
+            for _ in 0..8 {
+                time(pipe_a);
+                time(pipe_b);
+            }
+            for start in 0..2 {
+                let mut orders = ["ABBA", "BAAB", "AAAA"];
+                orders.swap(0, start);
+                for ord_name in orders {
+                    let mut a_meds = Vec::with_capacity(blocks_per_order);
+                    let mut b_meds = Vec::with_capacity(blocks_per_order);
+                    let mut wins = 0usize;
+                    for block in 0..blocks_per_order {
+                        let t: Vec<f64> = ord_name
+                            .bytes()
+                            .map(|arm| time(if arm == b'B' { pipe_b } else { pipe_a }))
+                            .collect();
+                        println!(
+                            "sample,{shape_name},{start},{ord_name},{block},{:.6},{:.6},{:.6},{:.6}",
+                            t[0], t[1], t[2], t[3]
+                        );
+                        let outer = 0.5 * (t[0] + t[3]);
+                        let inner = 0.5 * (t[1] + t[2]);
+                        let (ta, tb) = if ord_name.starts_with('B') {
+                            (inner, outer)
+                        } else {
+                            (outer, inner)
+                        };
+                        a_meds.push(ta);
+                        b_meds.push(tb);
+                        wins += usize::from(tb < ta);
                     }
-                    println!(
-                        "  {shape_name:<20} start={start} {ord_name}: A={ma:7.3}us (p95={pa95:7.3}) B={mb:7.3}us (p95={pb95:7.3}) delta={pct:+6.2}% wins={wins}/{blocks_per_order}"
-                    );
+                    let (ma, pa95) = median_p95(a_meds);
+                    let (mb, pb95) = median_p95(b_meds);
+                    let pct = (mb / ma - 1.0) * 100.0;
+                    if ord_name == "AAAA" {
+                        max_abs_aa_pct = max_abs_aa_pct.max(pct.abs());
+                        println!(
+                            "  {shape_name:<20} start={start} AAAA: outer={ma:7.3}us inner={mb:7.3}us delta={pct:+6.2}%"
+                        );
+                    } else {
+                        if case < 18 {
+                            total_dense_wins += wins;
+                            total_dense_pairs += blocks_per_order;
+                        }
+                        println!(
+                            "  {shape_name:<20} start={start} {ord_name}: A={ma:7.3}us (p95={pa95:7.3}) B={mb:7.3}us (p95={pb95:7.3}) delta={pct:+6.2}% wins={wins}/{blocks_per_order}"
+                        );
+                    }
                 }
             }
         }
+        println!(
+            "\nSUMMARY: dense_wins={total_dense_wins}/{total_dense_pairs}, max_abs_AA_median={max_abs_aa_pct:.2}%"
+        );
     }
-    println!(
-        "\nSUMMARY: dense_wins={total_dense_wins}/{total_dense_pairs}, max_abs_AA_median={max_abs_aa_pct:.2}%"
-    );
 
     runner.destroy(pipe_a);
     runner.destroy(pipe_b);

@@ -343,6 +343,13 @@ pub(crate) unsafe extern "C" fn capture_stack_back_trace(caller: &mut Context) -
     written as u64
 }
 
+pub fn caller(rip: usize, rsp: usize) -> Option<[usize; 2]> {
+    let mut context = Context { rip: rip as u64, ..Default::default() };
+    context.gpr[RSP] = rsp as u64;
+    frames_from(&mut context).next()?;
+    (context.rsp() > rsp as u64).then_some([context.rsp() as usize, context.rip as usize])
+}
+
 pub(crate) fn frames_from(context: &mut Context) -> impl Iterator<Item = u64> + '_ {
     let memory = Process::new();
     let mut done = false;

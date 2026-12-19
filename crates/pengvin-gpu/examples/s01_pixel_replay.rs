@@ -7,17 +7,14 @@
 
 #[path = "s01_fixture/gpu.rs"]
 mod gpu;
-use gpu::FORMATS;
-use gpu::{Indirect, IndirectInfo, Pipeline, Targets, build_pipeline};
+use gpu::{ARGUMENTS, Commands, Draw, FORMATS, Pipeline, Queries, SPACE_BASE, Targets, build_pipeline, production};
 use std::path::PathBuf;
 
 use pengvin_gpu::vk::descriptors::SamplerDesc;
 use pengvin_gpu::vk::ffi::*;
 use pengvin_gpu::vk::harness::{Runner, SAMPLED};
-use pengvin_gpu::vk::{NativeImage, NativeImageDesc, VkContext, VkError};
+use pengvin_gpu::vk::{NativeImage, NativeImageDesc, VkContext};
 use sha2::{Digest, Sha256};
-
-const SPACE_BASE: u64 = 0x1000_0000;
 
 // Sub-regions inside identity-mapped 32-bit GPU space:
 const SCENE_TABLE: u64 = SPACE_BASE; // 16 KiB descriptor table
@@ -70,15 +67,18 @@ fn write_f32(addr: u64, off: usize, val: f32) {
     write_u32(addr, off, val.to_bits());
 }
 
+fn write_words(addr: u64, off: usize, words: &[u32]) {
+    for (i, &word) in words.iter().enumerate() {
+        write_u32(addr, off + i * 4, word);
+    }
+}
+
 fn write_vsharp(table: u64, off: usize, base: u64, num_records: u32, stride: u32) {
     let w0 = base as u32;
     let w1 = ((base >> 32) as u32 & 0xffff) | ((stride & 0x3fff) << 16);
     let w2 = num_records;
     let w3 = 0x3101_6facu32; // GFX10.3 raw32
-    write_u32(table, off, w0);
-    write_u32(table, off + 4, w1);
-    write_u32(table, off + 8, w2);
-    write_u32(table, off + 12, w3);
+    write_words(table, off, &[w0, w1, w2, w3]);
 }
 
 fn texel_bytes(seed: u32, count_rgba: usize) -> Vec<u8> {
@@ -151,9 +151,7 @@ fn prepare_indices(shape: Geometry) {
         records,
         0x1101_4204,
     ];
-    for (i, word) in words.into_iter().enumerate() {
-        write_u32(TSHARP_HEAP, 32 * slot as usize + i * 4, word);
-    }
+    write_words(TSHARP_HEAP, 32 * slot as usize, &words);
     for g in 0..shape.groups {
         write_u32(buf, 4 * g as usize, 0);
         write_u32(buf, 4 * (first + g) as usize, 2 * shape.groups - 1 - g);
@@ -516,49 +514,16 @@ fn populate_scene_buffers(
             }
         }
     };
-    write_mat4(
-        world,
-        0,
-        [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-    );
-    write_mat4(
-        world,
-        64,
-        [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.02, -0.01, 0.0, 1.0],
-        ],
-    );
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let mut moved = identity;
+    moved[3] = [0.02, -0.01, 0.0, 1.0];
+    write_mat4(world, 0, identity);
+    write_mat4(world, 64, moved);
 
     // 7. ViewProj (+352) and PrevViewProj (+416) at B_VIEW: identity clip space
     let view = buf_addr(B_VIEW);
-    write_mat4(
-        view,
-        352,
-        [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-    );
-    write_mat4(
-        view,
-        416,
-        [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-    );
+    write_mat4(view, 352, identity);
+    write_mat4(view, 416, identity);
 
     // 8. Parts table at B_PARTS: layer -> part index (0..7), +1024 = part base 0
     let parts = buf_addr(B_PARTS);
@@ -661,144 +626,31 @@ fn populate_scene_buffers(
     }
 }
 
-// The three indirect group counts live in identity-mapped memory.
-// Use the same indirect call as d3d12x/list/deferred.rs, never a multi-draw.
-const ARGUMENTS: u64 = SPACE_BASE + 0x30000;
 const MARK: u8 = 0xa5;
 
-struct Commands {
-    ctx: &'static VkContext,
-    set_mask: PFN_vkCmdSetQuadMaskPENGVIN,
-    indirect: Indirect,
-}
-
 impl Commands {
-    fn new(ctx: &'static VkContext) -> Self {
-        let find = ctx.inst.get_device_proc_addr;
-        unsafe {
-            Self {
-                ctx,
-                set_mask: load_device_fn(find, ctx.device, c"vkCmdSetQuadMaskPENGVIN")
-                    .expect("hardware quad masking"),
-                indirect: load_device_fn(find, ctx.device, c"vkCmdDrawMeshTasksIndirect2EXT")
-                    .expect("indirect mesh draws"),
-            }
-        }
-    }
-
     fn draw(
         &self,
         cmd: VkCommandBuffer,
         targets: &Targets,
-        pipeline: Pipeline,
+        pipeline: &Pipeline,
         push: &[u32; 64],
         mask: u8,
         draws: u32,
     ) {
-        let ctx = self.ctx;
-        let (pipe, lay) = pipeline;
-        let samples = (0..4).fold(0u64, |m, k| {
-            if mask & (1 << k) == 0 {
-                m
-            } else {
-                m | (0xffffu64 << (16 * k))
-            }
-        });
-        let args = IndirectInfo {
-            kind: 1_000_318_009, // VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR
-            next: std::ptr::null(),
-            address: pengvin_gpu::um::to_gpu_va(ARGUMENTS),
-            size: 12,
-            stride: 12,
-            flags: 8, // VK_ADDRESS_COMMAND_UNKNOWN_STORAGE_BUFFER_USAGE_BIT_KHR
-            draw_count: 1,
+        let call = Draw {
+            pipeline,
+            area: targets.area(),
+            push: *push,
+            mask,
+            draws,
         };
-        let area = VkRect2D {
-            offset: VkOffset2D { x: 0, y: 0 },
-            extent: VkExtent2D {
-                width: targets.width,
-                height: targets.height,
-            },
-        };
-        let vp = VkViewport {
-            x: 0.0,
-            y: targets.height as f32,
-            width: targets.width as f32,
-            height: -(targets.height as f32),
-            minDepth: 0.0,
-            maxDepth: 1.0,
-        };
-        let att =
-            |view: VkImageView, layout: VkImageLayout, clear: f32| VkRenderingAttachmentInfo {
-                sType: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                pNext: std::ptr::null(),
-                imageView: view,
-                imageLayout: layout,
-                resolveMode: VK_RESOLVE_MODE_NONE,
-                resolveImageView: VK_NULL_HANDLE,
-                resolveImageLayout: VK_IMAGE_LAYOUT_UNDEFINED,
-                loadOp: VK_ATTACHMENT_LOAD_OP_CLEAR,
-                storeOp: VK_ATTACHMENT_STORE_OP_STORE,
-                clearValue: VkClearValue {
-                    color: [clear, 0.0, 0.0, 0.0],
-                },
-            };
-        let colours: Vec<VkRenderingAttachmentInfo> = targets
-            .views
-            .iter()
-            .map(|v| att(*v, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0.0))
-            .collect();
-        let depth = att(
-            targets.depth.dsv_view.unwrap(),
-            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            1.0,
-        );
-        let rendering = VkRenderingInfo {
-            sType: VK_STRUCTURE_TYPE_RENDERING_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            renderArea: area,
-            layerCount: 1,
-            viewMask: 0,
-            colorAttachmentCount: colours.len() as u32,
-            pColorAttachments: colours.as_ptr(),
-            pDepthAttachment: &depth,
-            pStencilAttachment: &depth,
-        };
-
-        unsafe {
-            (ctx.dev.cmd_begin_rendering)(cmd, &rendering);
-            (ctx.dev.cmd_set_viewport)(cmd, 0, 1, &vp);
-            (ctx.dev.cmd_set_scissor)(cmd, 0, 1, &area);
-            (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-            (self.set_mask)(cmd, samples);
-            (ctx.dev.cmd_push_constants)(
-                cmd,
-                lay,
-                VK_SHADER_STAGE_ALL,
-                0,
-                256,
-                push.as_ptr().cast(),
-            );
-            for _ in 0..draws {
-                (self.indirect)(cmd, &args);
-            }
-            (ctx.dev.cmd_end_rendering)(cmd);
-        }
+        self.render(cmd, targets, 1., 0, [call]);
     }
 }
 
 const ARM: [&str; 4] = ["stock0", "candidate0", "stock1", "candidate1"];
 const PLANES: [&str; 8] = ["RT0", "RT1", "RT2", "RT3", "RT4", "RT5", "D32", "S8"];
-
-fn destroy(ctx: &VkContext, arms: &[Pipeline]) {
-    for &(pipe, layout) in arms {
-        unsafe {
-            (ctx.dev.destroy_pipeline)(ctx.device, pipe, std::ptr::null());
-            (ctx.dev.destroy_pipeline_layout)(ctx.device, layout, std::ptr::null());
-        }
-    }
-}
 
 fn plane(data: &[u8], i: usize) -> &[u8] {
     let pixels = data.len() / 29;
@@ -822,14 +674,7 @@ fn verify(
     let pixels = w * targets.height as usize;
     let size = pixels * 29; // six RGBA8 or RG16, D32, S8
     let bytes = size * arms.len();
-    let back = ctx
-        .create_buffer(
-            bytes as u64,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
-        )
-        .unwrap();
+    let back = cmds.readback.at_least(bytes as u64).unwrap();
     let mut full = vec![];
     let mut at_one = None;
     let mut digest = Sha256::new();
@@ -839,7 +684,7 @@ fn verify(
         .chain(timed.map(|w| (w.mask, w.draws)));
     for (mask, repeat) in draws {
         ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-            for (i, &arm) in arms.iter().enumerate() {
+            for (i, arm) in arms.iter().enumerate() {
                 targets.transition(ctx, cmd, false);
                 cmds.draw(cmd, targets, arm, push, mask, repeat);
                 targets.copy(ctx, cmd, back.buffer, (i * size) as u64);
@@ -945,7 +790,6 @@ fn verify(
             Sha256::digest(plane(reference, 5))
         );
     }
-    ctx.destroy_buffer_alloc(back);
     digest.finalize().into()
 }
 
@@ -980,23 +824,11 @@ fn times(
     reverse: bool,
 ) {
     let ctx = cmds.ctx;
-    let bits = ctx.graphics_timestamp_valid_bits;
-    assert!((1..=64).contains(&bits) && ctx.timestamp_period_ns > 0.);
+    let bits = ctx.timestamp_bits(ctx.graphics_queue().family());
+    assert!((1..=64).contains(&bits) && ctx.properties.limits.timestamp_period > 0.);
     let valid = u64::MAX >> (64 - bits);
     let count = (2 * ROUNDS * PAIRS.len() * 8) as u32;
-    let pool_info = VkQueryPoolCreateInfo {
-        sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        queryType: VK_QUERY_TYPE_TIMESTAMP,
-        queryCount: count,
-        pipelineStatistics: 0,
-    };
-    let mut pool = VK_NULL_HANDLE;
-    VkError::check("timestamps", unsafe {
-        (ctx.dev.create_query_pool)(ctx.device, &pool_info, std::ptr::null(), &mut pool)
-    })
-    .unwrap();
+    let pool = Queries::new(ctx, VK_QUERY_TYPE_TIMESTAMP, count, 0).unwrap();
     let mut ticks = vec![0u64; count as usize];
     let mut order = Vec::with_capacity((count / 8) as usize);
     for block in 0..=BLOCKS {
@@ -1012,39 +844,25 @@ fn times(
             }
         }
         ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-            unsafe {
-                (ctx.dev.cmd_reset_query_pool)(cmd, pool, 0, count);
-            }
+            pool.reset(cmd);
             for (i, &arm) in order.iter().flat_map(|(_, _, _, items)| items).enumerate() {
                 targets.transition(ctx, cmd, false);
                 let stamp = |q| unsafe {
                     (ctx.dev.cmd_write_timestamp2)(
                         cmd,
                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                        pool,
+                        pool.pool,
                         q,
                     )
                 };
                 stamp(2 * i as u32);
-                cmds.draw(cmd, targets, arms[arm], push, work.mask, work.draws);
+                cmds.draw(cmd, targets, &arms[arm], push, work.mask, work.draws);
                 stamp(2 * i as u32 + 1);
             }
             Ok(())
         })
         .unwrap();
-        VkError::check("read timestamp pairs", unsafe {
-            (ctx.dev.get_query_pool_results)(
-                ctx.device,
-                pool,
-                0,
-                count,
-                ticks.len() * 8,
-                ticks.as_mut_ptr().cast(),
-                8,
-                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
-            )
-        })
-        .unwrap();
+        pool.read(&mut ticks, 8).unwrap();
         // Discard the first full block. Keep each consecutive quartet intact.
         for (&(a, b, ba, _), row) in order.iter().zip(ticks.as_chunks::<8>().0) {
             let delta: [u64; 4] =
@@ -1062,7 +880,7 @@ fn times(
                     ARM[a],
                     ARM[b],
                     if ba { "BAAB" } else { "ABBA" },
-                    ctx.timestamp_period_ns,
+                    ctx.properties.limits.timestamp_period,
                     delta[0],
                     delta[1],
                     delta[2],
@@ -1071,7 +889,6 @@ fn times(
             }
         }
     }
-    unsafe { (ctx.dev.destroy_query_pool)(ctx.device, pool, std::ptr::null()) };
 }
 
 struct Work {
@@ -1106,45 +923,21 @@ fn stats(
     const CLIP_OUT: u32 = 0x40;
     const PS_INVOCATIONS: u32 = 0x80;
     const MS_INVOCATIONS: u32 = 0x1000;
-    let spec = VkQueryPoolCreateInfo {
-        sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        queryType: PIPELINE_STATISTICS,
-        queryCount: 4,
-        pipelineStatistics: CLIP_IN | CLIP_OUT | PS_INVOCATIONS | MS_INVOCATIONS,
-    };
-    let mut pool = VK_NULL_HANDLE;
-    VkError::check("statistics", unsafe {
-        (ctx.dev.create_query_pool)(ctx.device, &spec, std::ptr::null(), &mut pool)
-    })
-    .unwrap();
+    let statistics = CLIP_IN | CLIP_OUT | PS_INVOCATIONS | MS_INVOCATIONS;
+    let pool = Queries::new(ctx, PIPELINE_STATISTICS, 4, statistics).unwrap();
     ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-        unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, pool, 0, 4) };
-        for (i, &arm) in arms.iter().enumerate() {
+        pool.reset(cmd);
+        for (i, arm) in arms.iter().enumerate() {
             targets.transition(ctx, cmd, false);
-            unsafe { begin(cmd, pool, i as u32, 0) };
+            unsafe { begin(cmd, pool.pool, i as u32, 0) };
             cmds.draw(cmd, targets, arm, push, mask, 1);
-            unsafe { end(cmd, pool, i as u32) };
+            unsafe { end(cmd, pool.pool, i as u32) };
         }
         Ok(())
     })
     .unwrap();
     let mut result = [[0u64; 4]; 4];
-    VkError::check("read pipeline statistics", unsafe {
-        (ctx.dev.get_query_pool_results)(
-            ctx.device,
-            pool,
-            0,
-            4,
-            std::mem::size_of_val(&result),
-            result.as_mut_ptr().cast(),
-            32,
-            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
-        )
-    })
-    .unwrap();
-    unsafe { (ctx.dev.destroy_query_pool)(ctx.device, pool, std::ptr::null()) };
+    pool.read(result.as_flattened_mut(), 32).unwrap();
     result
 }
 
@@ -1299,11 +1092,7 @@ fn main() {
     println!("SKINNING enabled={skinned}");
     let ctx = VkContext::global().expect("Vulkan context");
     let runner = Runner::new(ctx).expect("Runner::new");
-    {
-        runner
-            .declare((4 << 20, 1 << 37))
-            .expect("declare identity space");
-    }
+    runner.declare((4 << 20, 1 << 37)).expect("declare identity space");
     let host = ctx.host();
     println!(
         "GPU: {:?} (native_mix_f16={})",
@@ -1320,19 +1109,10 @@ fn main() {
         target.native_lanes() && !target.quad_mask_word,
         "requires native lanes and hardware quad masking"
     );
-    let module = |dir: &std::path::Path, stage: &str| -> Vec<u32> {
-        let bytes =
-            std::fs::read(dir.join(format!("production-{stage}.spv"))).expect("production export");
-        assert_eq!(bytes.len() % 4, 0);
-        bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect()
-    };
-    let ms_tr = module(&stock_dir, "ms");
-    let ms_nat_words = module(&candidate_dir, "ms");
-    let ps_tr = module(&stock_dir, "ps");
-    let ps_nat_words = module(&candidate_dir, "ps");
+    let ms_tr = production(&stock_dir, "ms");
+    let ms_nat_words = production(&candidate_dir, "ms");
+    let ps_tr = production(&stock_dir, "ps");
+    let ps_nat_words = production(&candidate_dir, "ps");
     assert_eq!(
         ms_tr, ms_nat_words,
         "the production translated mesh must stay unchanged"
@@ -1351,14 +1131,10 @@ fn main() {
         ("candidate mesh", &ms_nat_words),
         ("candidate pixel", &ps_nat_words),
     ] {
-        let mut h = Sha256::new();
-        for word in words {
-            h.update(word.to_le_bytes());
-        }
-        println!("{stage} sha256={:x}", h.finalize());
+        println!("{stage} sha256={}", gpu::sha256(words));
     }
 
-    let commands = Commands::new(ctx);
+    let commands = Commands::new(ctx).expect("mesh and hardware quad masking");
     let small = Targets::new(ctx, 256, 256);
     let compile = |ms: &[u32], ps: &[u32]| {
         build_pipeline(ctx, &small, ms, ps, VK_COMPARE_OP_ALWAYS, u32::from(MARK)).unwrap()
@@ -1394,31 +1170,14 @@ fn main() {
         write_u32(ARGUMENTS, 4 * i, 1);
     }
     // Wire V# descriptors into sceneTable, modelTable, uniformTable
-    let sz = BUF_STRIDE as u32;
-    write_vsharp(SCENE_TABLE, 0x0a0, buf_addr(B_GEOMETRY), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0x1c0, buf_addr(B_S1C0), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0x520, buf_addr(B_S520), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0x540, buf_addr(B_S540), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0x5c0, buf_addr(B_S5C0), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0x600, buf_addr(B_UV_XFORM), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0x640, buf_addr(B_S640), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0x6e0, buf_addr(B_S6E0), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0xa00, buf_addr(B_VARIANTS), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0xaa0, buf_addr(B_PART_BIAS), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0xac0, buf_addr(B_MATERIAL), sz / 4, 4);
-    write_vsharp(SCENE_TABLE, 0xb20, buf_addr(B_OBJECTS), sz / 4, 4);
-
-    write_vsharp(MODEL_TABLE, 0x000, buf_addr(B_INSTANCE), sz / 4, 4);
-    write_vsharp(MODEL_TABLE, 0x040, buf_addr(B_M040), sz / 4, 4);
-    write_vsharp(MODEL_TABLE, 0x060, buf_addr(B_M060), sz / 4, 4);
-    write_vsharp(MODEL_TABLE, 0x0a0, buf_addr(B_MESHLET), sz / 4, 4);
-    write_vsharp(MODEL_TABLE, 0x0c0, buf_addr(B_M0C0), sz / 4, 4);
-    write_vsharp(MODEL_TABLE, 0x0e0, buf_addr(B_WORLD), sz / 4, 4);
-    write_vsharp(MODEL_TABLE, 0x100, buf_addr(B_PARTS), sz / 4, 4);
-    write_vsharp(MODEL_TABLE, 0x120, buf_addr(B_VIEW), sz / 4, 4);
-    write_vsharp(MODEL_TABLE, 0x140, buf_addr(B_FLAGS), sz / 4, 4);
-
-    write_vsharp(UNIFORM_TABLE, 0x000, buf_addr(B_UNIFORMS), sz / 4, 4);
+    let scene = [0x0a0, 0x1c0, 0x520, 0x540, 0x5c0, 0x600, 0x640, 0x6e0, 0xa00, 0xaa0, 0xac0, 0xb20];
+    let model = [0x000, 0x040, 0x060, 0x0a0, 0x0c0, 0x0e0, 0x100, 0x120, 0x140];
+    let tables = (scene.map(|at| (SCENE_TABLE, at)).into_iter())
+        .chain(model.map(|at| (MODEL_TABLE, at)))
+        .chain([(UNIFORM_TABLE, 0)]);
+    for (slot, (table, at)) in tables.enumerate() {
+        write_vsharp(table, at, buf_addr(slot), BUF_STRIDE as u32 / 4, 4);
+    }
     // Create 16 2D textures (indices 0..16) and 8 2D_ARRAY textures (indices 16..24)
     let mut textures: Vec<NativeImage> = Vec::new();
     let t_2d_count = 16u32;
@@ -1433,9 +1192,7 @@ fn main() {
         let tsharp = ctx
             .descriptors()
             .sampled_image_tsharp(img.default_view, SAMPLED);
-        for (w_i, &w) in tsharp.iter().enumerate() {
-            write_u32(TSHARP_HEAP, (k as usize) * 32 + w_i * 4, w);
-        }
+        write_words(TSHARP_HEAP, (k as usize) * 32, &tsharp);
         textures.push(img);
     }
     for k in 0..t_arr_count {
@@ -1447,9 +1204,7 @@ fn main() {
             .descriptors()
             .sampled_image_tsharp(img.default_view, SAMPLED);
         let idx = (t_arr_base + k) as usize;
-        for (w_i, &w) in tsharp.iter().enumerate() {
-            write_u32(TSHARP_HEAP, idx * 32 + w_i * 4, w);
-        }
+        write_words(TSHARP_HEAP, idx * 32, &tsharp);
         textures.push(img);
     }
     // Mirror valid 2D T#s into indices 24..512 just in case any random table lookup hits higher index
@@ -1465,40 +1220,14 @@ fn main() {
     let linear = SamplerDesc::default();
     let s_descs = [
         (0x400usize, linear),
-        (
-            0x430,
-            SamplerDesc {
-                address_u: 2,
-                address_v: 2,
-                address_w: 2,
-                ..linear
-            },
-        ),
-        (
-            0x470,
-            SamplerDesc {
-                mag_filter: 0,
-                min_filter: 0,
-                mipmap_mode: 0,
-                ..linear
-            },
-        ),
-        (
-            0x4b0,
-            SamplerDesc {
-                address_u: 1,
-                address_v: 1,
-                address_w: 1,
-                ..linear
-            },
-        ),
+        (0x430, SamplerDesc { address_u: 2, address_v: 2, address_w: 2, ..linear }),
+        (0x470, SamplerDesc { mag_filter: 0, min_filter: 0, mipmap_mode: 0, ..linear }),
+        (0x4b0, SamplerDesc { address_u: 1, address_v: 1, address_w: 1, ..linear }),
     ];
     let mut samplers = Vec::new();
     for (off, desc) in s_descs {
         let (samp, ssharp) = ctx.descriptors().sampler_ssharp(&desc).expect("ssharp");
-        for (w_i, &w) in ssharp.iter().enumerate() {
-            write_u32(SSHARP_HEAP, off + w_i * 4, w);
-        }
+        write_words(SSHARP_HEAP, off, &ssharp);
         samplers.push(samp);
     }
 
@@ -1516,313 +1245,26 @@ fn main() {
         p
     };
 
-    #[allow(clippy::type_complexity)]
-    let cases: &[(&str, u32, f32, bool, bool, bool, u32, (f32, f32, f32, f32))] = &[
-        (
-            "s49=0x3ffff (ALL OFF)",
-            0x0003_ffff,
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit  2 ON (0x3fffb)",
-            0x0003_ffff ^ (1 << 2),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit  4 ON (0x3ffef)",
-            0x0003_ffff ^ (1 << 4),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit  6 ON (0x3ffbf)",
-            0x0003_ffff ^ (1 << 6),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit  7 ON (0x3ff7f)",
-            0x0003_ffff ^ (1 << 7),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit  8 ON (0x3feff)",
-            0x0003_ffff ^ (1 << 8),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit  9 ON (0x3fdff)",
-            0x0003_ffff ^ (1 << 9),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit 10 ON (0x3fbff)",
-            0x0003_ffff ^ (1 << 10),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit 12 ON (0x3efff)",
-            0x0003_ffff ^ (1 << 12),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit 13 ON (0x3dfff)",
-            0x0003_ffff ^ (1 << 13),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit 14 ON (0x3bfff)",
-            0x0003_ffff ^ (1 << 14),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit 16 ON (0x2ffff)",
-            0x0003_ffff ^ (1 << 16),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "only bit 17 ON (0x1ffff)",
-            0x0003_ffff ^ (1 << 17),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "s49=0x00004 (all except bit 2)",
-            0x0000_0004,
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 4 OFF",
-            0x0000_0004 | (1 << 4),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 6 OFF",
-            0x0000_0004 | (1 << 6),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 7 OFF",
-            0x0000_0004 | (1 << 7),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 8 OFF",
-            0x0000_0004 | (1 << 8),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 9 OFF",
-            0x0000_0004 | (1 << 9),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 10 OFF",
-            0x0000_0004 | (1 << 10),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 12 OFF",
-            0x0000_0004 | (1 << 12),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 13 OFF",
-            0x0000_0004 | (1 << 13),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 14 OFF",
-            0x0000_0004 | (1 << 14),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 16 OFF",
-            0x0000_0004 | (1 << 16),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "0x00004 | bit 17 OFF",
-            0x0000_0004 | (1 << 17),
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "s49=0x00000 (ALL ON)",
-            0x0000_0000,
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "s49=0x00000 (altUV+snorm+nonrot+uvxf)",
-            0x0000_0000,
-            0.0,
-            false,
-            false,
-            true,
-            0,
-            (-1.0, -1.0, 1.0, 1.0),
-        ),
-        (
-            "partial-wave edge tris (ALL ON)",
-            0x0000_0000,
-            1.0,
-            true,
-            true,
-            false,
-            0,
-            (-0.73, -0.41, 0.69, 0.83),
-        ),
-    ];
+    const FEATURES: [u32; 11] = [4, 6, 7, 8, 9, 10, 12, 13, 14, 16, 17];
+    let full = [-1.0, -1.0, 1.0, 1.0];
+    let plain = |name: String, s49: u32| (name, s49, 1.0, true, true, false, full);
+    let mut cases = vec![plain("s49=0x3ffff (ALL OFF)".into(), 0x3_ffff)];
+    cases.extend([2].into_iter().chain(FEATURES).map(|b| {
+        plain(format!("only bit {b:>2} ON ({:#07x})", 0x3_ffff ^ 1 << b), 0x3_ffff ^ 1 << b)
+    }));
+    cases.push(plain("s49=0x00004 (all except bit 2)".into(), 4));
+    cases.extend(FEATURES.map(|b| plain(format!("0x00004 | bit {b} OFF"), 4 | 1 << b)));
+    cases.push(plain("s49=0x00000 (ALL ON)".into(), 0));
+    cases.push(("s49=0x00000 (altUV+snorm+nonrot+uvxf)".into(), 0, 0.0, false, false, true, full));
+    cases.push(("partial-wave edge tris (ALL ON)".into(), 0, 1.0, true, true, false, [-0.73, -0.41, 0.69, 0.83]));
+    let all_masks: Vec<u8> = (0..16).rev().collect();
 
     if !multi {
         println!("\n=== BIT-FOR-BIT PARITY SUITE (256x256, 6 MRTs + D32/S8) ===");
-        for &(name, s49, s63, uv_f32, rot_frame, uv_xform, draw_mode, (x0, y0, x1, y1)) in cases {
-            build_meshlet_grid(GRID, [x0, y0, x1, y1], uv_f32, rot_frame, skinned);
-            populate_scene_buffers(
-                t_2d_count,
-                t_arr_base,
-                t_arr_count,
-                s49,
-                s63,
-                256,
-                256,
-                uv_xform,
-            );
-            verify(
-                &commands,
-                &small,
-                &arms,
-                &make_push(draw_mode, 0),
-                name,
-                &(0..16).rev().collect::<Vec<_>>(),
-                None,
-            );
+        for (name, s49, s63, uv_f32, rot_frame, uv_xform, bounds) in &cases {
+            build_meshlet_grid(GRID, *bounds, *uv_f32, *rot_frame, skinned);
+            populate_scene_buffers(t_2d_count, t_arr_base, t_arr_count, *s49, *s63, 256, 256, *uv_xform);
+            verify(&commands, &small, &arms, &make_push(0, 0), name, &all_masks, None);
         }
         println!("PARITY {} scenes x 16 masks", cases.len());
     }
@@ -1831,68 +1273,16 @@ fn main() {
     let mut work = if multi {
         multi_meshlet()
     } else {
-        vec![
-            Work {
-                shape: GRID,
-                name: "tiny",
-                w: 256,
-                h: 256,
-                radius: 0.03125,
-                mask: 15,
-                material: 0x15554,
-                draws: 128,
-            },
-            Work {
-                shape: GRID,
-                name: "small",
-                w: 256,
-                h: 256,
-                radius: 0.15,
-                mask: 15,
-                material: 0x15554,
-                draws: 64,
-            },
-            Work {
-                shape: GRID,
-                name: "medium",
-                w: 256,
-                h: 256,
-                radius: 1.,
-                mask: 15,
-                material: 0x15554,
-                draws: 16,
-            },
-            Work {
-                shape: GRID,
-                name: "half",
-                w: 256,
-                h: 256,
-                radius: 1.,
-                mask: 9,
-                material: 0x15554,
-                draws: 16,
-            },
-            Work {
-                shape: GRID,
-                name: "large",
-                w: 2288,
-                h: 960,
-                radius: 1.,
-                mask: 15,
-                material: 0x15554,
-                draws: 2,
-            },
-            Work {
-                shape: GRID,
-                name: "large_all",
-                w: 2288,
-                h: 960,
-                radius: 1.,
-                mask: 15,
-                material: 0,
-                draws: 2,
-            },
+        [
+            ("tiny", 256, 256, 0.03125, 15, 0x15554, 128),
+            ("small", 256, 256, 0.15, 15, 0x15554, 64),
+            ("medium", 256, 256, 1., 15, 0x15554, 16),
+            ("half", 256, 256, 1., 9, 0x15554, 16),
+            ("large", 2288, 960, 1., 15, 0x15554, 2),
+            ("large_all", 2288, 960, 1., 15, 0, 2),
         ]
+        .map(|(name, w, h, radius, mask, material, draws)| Work { shape: GRID, name, w, h, radius, mask, material, draws })
+        .into()
     };
     if let Some(coverage) = coverage.as_ref() {
         assert!(
@@ -1914,27 +1304,10 @@ fn main() {
     let large = (!multi).then(|| Targets::new(ctx, 2288, 960));
     let inputs = |scene: &Work| {
         let r = scene.radius;
-        let ry = if matches!(scene.shape.layout, Layout::OneTile) {
-            r * 0.75
-        } else {
-            r
-        };
+        let ry = if matches!(scene.shape.layout, Layout::OneTile) { r * 0.75 } else { r };
         build_meshlet_grid(scene.shape, [-r, -ry, r, ry], true, true, skinned);
-        populate_scene_buffers(
-            t_2d_count,
-            t_arr_base,
-            t_arr_count,
-            scene.material,
-            1.,
-            scene.w,
-            scene.h,
-            false,
-        );
-        let target = if scene.w == small.width {
-            &small
-        } else {
-            large.as_ref().unwrap()
-        };
+        populate_scene_buffers(t_2d_count, t_arr_base, t_arr_count, scene.material, 1., scene.w, scene.h, false);
+        let target = if scene.w == small.width { &small } else { large.as_ref().unwrap() };
         assert_eq!((target.width, target.height), (scene.w, scene.h));
         prepare_indices(scene.shape);
         (target, make_push(scene.shape.mode, 0))
@@ -1944,45 +1317,21 @@ fn main() {
         let masks = if scene.zero_pixels() {
             vec![15]
         } else if multi {
-            (0..16).rev().collect()
+            all_masks.clone()
         } else if scene.mask == 15 {
             vec![15, 1]
         } else {
             vec![15, 1, scene.mask]
         };
         census(&commands, targets, &arms, &push, scene);
-        let original = verify(
-            &commands,
-            targets,
-            &arms,
-            &push,
-            scene.name,
-            &masks,
-            Some(scene),
-        );
+        let run = |name: &str| verify(&commands, targets, &arms, &push, name, &masks, Some(scene));
+        let original = run(scene.name);
         if skinned {
             patch_skin_weights(scene.shape, true);
-            let control = verify(
-                &commands,
-                targets,
-                &arms,
-                &push,
-                &format!("{}-one-bone", scene.name),
-                &masks,
-                Some(scene),
-            );
+            let control = run(&format!("{}-one-bone", scene.name));
             assert_ne!(original, control, "skin weights must affect GPU output");
             patch_skin_weights(scene.shape, false);
-            let restored = verify(
-                &commands,
-                targets,
-                &arms,
-                &push,
-                scene.name,
-                &masks,
-                Some(scene),
-            );
-            assert_eq!(original, restored, "skin control must restore exact output");
+            assert_eq!(original, run(scene.name), "skin control must restore exact output");
             println!("SKIN_CONTROL {} changed=true restored=true", scene.name);
         }
     }
@@ -2001,48 +1350,16 @@ fn main() {
                 <[u8; 32]>::from(digest.finalize())
             };
             let frozen = frozen_inputs();
-            let masks = if scene.mask == 15 {
-                vec![15]
-            } else {
-                vec![15, scene.mask]
-            };
-            let before = verify(
-                &commands,
-                targets,
-                &arms,
-                &push,
-                scene.name,
-                &masks,
-                Some(scene),
-            );
+            let masks = if scene.mask == 15 { vec![15] } else { vec![15, scene.mask] };
+            let run = || verify(&commands, targets, &arms, &push, scene.name, &masks, Some(scene));
+            let before = run();
             times(&commands, targets, &arms, &push, scene, reverse);
-            let after = verify(
-                &commands,
-                targets,
-                &arms,
-                &push,
-                scene.name,
-                &masks,
-                Some(scene),
-            );
-            assert_eq!(
-                before, after,
-                "outputs changed across timing: {}",
-                scene.name
-            );
-            assert_eq!(
-                frozen,
-                frozen_inputs(),
-                "input arena changed: {}",
-                scene.name
-            );
-            println!(
-                "TIMING_PARITY {} exact=true input_unchanged=true",
-                scene.name
-            );
+            assert_eq!(before, run(), "outputs changed across timing: {}", scene.name);
+            assert_eq!(frozen, frozen_inputs(), "input arena changed: {}", scene.name);
+            println!("TIMING_PARITY {} exact=true input_unchanged=true", scene.name);
         }
     }
-    destroy(ctx, &arms);
+    drop(arms);
     for sampler in samplers {
         unsafe { (ctx.dev.destroy_sampler)(ctx.device, sampler, std::ptr::null()) };
     }

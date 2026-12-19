@@ -2,7 +2,6 @@ mod common;
 
 use common::*;
 
-use pengvin_gpu::host_rt::console_blas::extract_triangles;
 use pengvin_shader::gfx10::exec::Program;
 use pengvin_shader::harness::asm::Arg;
 use pengvin_shader::harness::dispatch::{self, PAGE, Shadow};
@@ -251,13 +250,9 @@ fn gen_scene_rays(seed: u64, count: usize, cull_mask: u32, ray_flags: u32, tmax:
 }
 
 #[test]
-fn offline_console_bvh4_decode_and_interpreter_sanity() {
+fn the_bvh4_walk_reports_the_nearest_triangle_and_distance() {
     let blas = single_blas(48);
     let console = build_console_blas(&blas);
-
-    let decoded = extract_triangles(&console.bytes).expect("decode console BLAS");
-    assert_eq!(decoded.geometries.len(), 1);
-    assert_eq!(decoded.geometries[0].triangle_count(), 48);
 
     let rays = gen_scene_rays(0x1111, 64, 0xff, RAY_FLAG_OPAQUE, 64.0);
     let interp = run_console_bvh64_cpu(&console.bytes, console.root_ptr, &rays);

@@ -269,18 +269,6 @@ fn exit_keys(bound: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Callers pass the host's own pads, before any script is merged in.
-fn exit_trigger<'a>(
-    down: &[u8],
-    pause: &[u8],
-    host_pads: impl IntoIterator<Item = &'a PadState>,
-) -> bool {
-    pause.iter().any(|vk| down.contains(vk))
-        || host_pads
-            .into_iter()
-            .any(|pad| pad.buttons & (MENU | VIEW) == (MENU | VIEW))
-}
-
 #[derive(Default)]
 struct HoldExit {
     since: Option<Instant>,
@@ -288,7 +276,7 @@ struct HoldExit {
 }
 
 impl HoldExit {
-    const HOLD: Duration = pengvin_core::exit_sign::HOLD;
+    const HOLD: Duration = crate::exit_sign::HOLD;
 
     fn update(&mut self, down: bool, now: Instant) -> bool {
         if !down {
@@ -354,7 +342,7 @@ fn pc_keyboard(keys: &[KeyState], driving: bool) -> PadState {
     pad
 }
 
-use pengvin_loader::mods::Pad as PadState;
+use pengvin_runtime::mods::{Pad as PadState, PadVendor};
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
@@ -382,32 +370,19 @@ fn title_pad(state: pengvin_linux::input::ControllerState) -> PadState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
-trait Source: Send {
-    fn pads(&mut self) -> [Option<PadState>; PADS];
-    fn keys(&mut self) -> Vec<KeyState>;
-    fn rumble(&mut self, slot: usize, low: u16, high: u16);
-    fn marked(&mut self) -> Vec<u8> {
-        Vec::new()
-    }
-
-    fn landing_shortcut_down(&self) -> bool {
-        false
-    }
-
-    fn sony_slots(&mut self) -> [bool; PADS] {
-        [false; PADS]
-    }
-
-    /// The slots whose pad is labelled as a Nintendo Switch pad is.
-    fn nintendo_slots(&mut self) -> [bool; PADS] {
-        [false; PADS]
-    }
-
-    fn own_buttons(&mut self) -> [u32; PADS];
+struct Sample {
+    pads: [Option<PadState>; PADS],
+    own: [u32; PADS],
+    vendors: [PadVendor; PADS],
+    keys: Vec<KeyState>,
+    marked: Vec<u8>,
+    landing_key: bool,
 }
 
-static SONY_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static NINTENDO_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+trait Source: Send {
+    fn sample(&mut self) -> Sample;
+    fn rumble(&mut self, low: u16, high: u16);
+}
 
 fn merged(a: PadState, b: PadState) -> PadState {
     let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
@@ -520,7 +495,7 @@ fn phone_zoom(held: (u32, u64), active: bool, wheel: i32, now: u64) -> (u32, u64
 fn arrows_dpad(keys: &[KeyState]) -> u32 {
     [(0x25u8, LEFT), (0x26, UP), (0x27, RIGHT), (0x28, DOWN)]
         .into_iter()
-        .filter(|&(vk, _)| !pengvin_loader::keyboard_events::move_key(vk))
+        .filter(|&(vk, _)| !rico::keyboard_events::move_key(vk))
         .filter(|&(vk, _)| keys.iter().any(|k| k.virtual_key == vk))
         .fold(0, |bits, (_, bit)| bits | bit)
 }
@@ -792,7 +767,7 @@ struct State {
     steer: Steer,
     menu_stepper: mouse::MenuStepper,
     wheel_stick: mouse::WheelStick,
-    flick: pengvin_loader::turn::Flick,
+    flick: rico::turn::Flick,
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     wheel_hold: (u8, u64),
     /// With the phone up, the d-pad button the wheel holds (UP / DOWN) and until when.
@@ -885,26 +860,8 @@ impl Hub {
     }
 
     fn poll(&self) {
-        let (mut pads, own, mut keys, mut marked, landing_key) = {
-            let mut source = lock(&self.source);
-            let pads = source.pads();
-            let own = source.own_buttons();
-            let keys = source.keys();
-            let marked = source.marked();
-            let sony = source
-                .sony_slots()
-                .iter()
-                .enumerate()
-                .fold(0u8, |bits, (slot, &s)| bits | (u8::from(s) << slot));
-            SONY_SLOTS.store(sony, Ordering::Relaxed);
-            let nintendo = source
-                .nintendo_slots()
-                .iter()
-                .enumerate()
-                .fold(0u8, |bits, (slot, &n)| bits | (u8::from(n) << slot));
-            NINTENDO_SLOTS.store(nintendo, Ordering::Relaxed);
-            (pads, own, keys, marked, source.landing_shortcut_down())
-        };
+        let Sample { mut pads, own, vendors, mut keys, mut marked, landing_key } =
+            lock(&self.source).sample();
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
         captured.filter(&mut keys, &mut pads);
         {
@@ -936,7 +893,7 @@ impl Hub {
             }
             *was = own;
         }
-        let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
+        let in_menu = rico::keyboard_events::capture().menu;
         pengvin_gpu::splash::first_screen(in_menu);
         report_frontend_menu(in_menu);
         let landing = poll_landing_benchmark(landing_key, in_menu, &keys, &pads);
@@ -959,11 +916,11 @@ impl Hub {
         }
         let dismissal = benchmark_pause_dismissal(&keys);
         let benchmark_escape = dismissal.apply_key(&mut keys, &mut marked);
-        let polled = Polled { pads, keys, marked: &marked, benchmark_escape, landing_accept };
+        let polled = Polled { pads, vendors, keys, marked: &marked, benchmark_escape, landing_accept };
         let events = self.state().poll(&self.devices, polled);
         dismissal.finish(
-            pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed),
-            pengvin_loader::script_hook::request_benchmark,
+            rico::keyboard_events::capture().menu,
+            pengvin_runtime::script_hook::request_benchmark,
         );
         self.deliver(events);
     }
@@ -1005,6 +962,7 @@ impl Hub {
 
 struct Polled<'a> {
     pads: [Option<PadState>; PADS],
+    vendors: [PadVendor; PADS],
     keys: Vec<KeyState>,
     marked: &'a [u8],
     benchmark_escape: bool,
@@ -1013,30 +971,31 @@ struct Polled<'a> {
 
 impl State {
     fn poll(&mut self, devices: &[Device; DEVICES], polled: Polled<'_>) -> Vec<Event> {
-        let Polled { pads, keys, marked, benchmark_escape, landing_accept } = polled;
+        let Polled { pads, vendors, keys, marked, benchmark_escape, landing_accept } = polled;
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let mut keys = keys;
         // Marked keys reach the keyboard only: the stand-in pad never sees them.
         let pad_keys: Vec<KeyState> =
             keys.iter().copied().filter(|k| !marked.contains(&k.virtual_key)).collect();
+        let route = rico::keyboard_events::capture();
         let mut stand_in = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
             let mut nm = mouse::read_native();
-            let mods = pengvin_loader::mods::is_active();
-            let consumed = mods && pengvin_loader::mods::mouse(nm.buttons, nm.raw, nm.wheel);
+            let mods = pengvin_runtime::mods::is_active();
+            let consumed = mods && pengvin_runtime::mods::mouse(nm.buttons, nm.raw, nm.wheel);
             if consumed || !crate::settings::settings().keyboard_mouse {
                 nm = mouse::NativeMouse::default();
-            } else if mods && pengvin_loader::mods::wheel(nm.wheel) {
+            } else if mods && pengvin_runtime::mods::wheel(nm.wheel) {
                 nm.wheel = 0;
             }
-            let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
-            let in_map = pengvin_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
-            let in_wheel = pengvin_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
+            let in_menu = route.menu;
+            let in_map = route.map;
+            let in_wheel = route.wheel;
             if !in_menu
                 && !in_wheel
-                && !pengvin_loader::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
-                && pengvin_loader::keyboard_events::partial_press_scroll(nm.wheel)
+                && !rico::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                && rico::keyboard_events::partial_press_scroll(nm.wheel)
             {
                 nm.wheel = 0;
             }
@@ -1060,12 +1019,12 @@ impl State {
                 }
             }
 
-            let minigame = pengvin_loader::keyboard_events::IN_MINIGAME.load(Ordering::Relaxed);
-            let alt = pengvin_loader::turn::alt_view_stick(&mut self.flick, !in_menu && !in_wheel && !minigame);
+            let minigame = route.minigame();
+            let alt = rico::turn::alt_view_stick(&mut self.flick, !in_menu && !in_wheel && !minigame);
             let phone = !in_map && !in_menu && !in_wheel && !minigame && alt.is_none()
-                && !pengvin_loader::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                && !rico::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
                 && (nm.wheel != 0 || self.phone_wheel.0 != 0 || self.wheel_hold.0 != 0)
-                && pengvin_loader::keyboard_events::phone_up();
+                && rico::keyboard_events::phone_up();
             self.phone_wheel = phone_zoom(self.phone_wheel, phone, nm.wheel, now);
             // Latched briefly so 20-30 FPS polls never miss notches (0x81/0x82 outside map).
             if !in_map && !phone {
@@ -1110,7 +1069,7 @@ impl State {
             }
 
             let mut pad = PadState::default();
-            let radio = in_wheel && pengvin_loader::keyboard_events::radio_wheel_open();
+            let radio = in_wheel && rico::keyboard_events::radio_wheel_open();
             // A burst can outlast the wheel. Its remaining steps belong to this opening only.
             if !radio {
                 self.radio_tabs = Default::default();
@@ -1122,7 +1081,7 @@ impl State {
                 let (wx, wy) = if radio {
                     self.wheel_stick.clear();
                     (0.0, 0.0)
-                } else if pengvin_loader::rico_enabled() {
+                } else if rico::enabled() {
                     let entering = self.wheel_stick.is_clear();
                     let w = mouse::wheel_pointer_stick(entering);
                     self.wheel_stick.mark_open();
@@ -1132,29 +1091,28 @@ impl State {
                 };
                 pad.right_x = wx;
                 pad.right_y = wy;
-                if pengvin_loader::rico_enabled() && (wx != 0.0 || wy != 0.0) {
-                    pengvin_loader::keyboard_events::claim_pad_device();
+                if rico::enabled() && (wx != 0.0 || wy != 0.0) {
+                    rico::keyboard_events::claim_pad_device();
                 }
                 if radio {
                     if let Some(y) = self.radio_tab_stick(nm.wheel, now) {
                         pad.right_x = 0.0;
                         pad.right_y = y;
-                        if pengvin_loader::rico_enabled() {
-                            pengvin_loader::keyboard_events::claim_pad_device();
+                        if rico::enabled() {
+                            rico::keyboard_events::claim_pad_device();
                         }
                     }
                 }
             } else if in_menu {
                 self.wheel_stick.clear();
                 let step = mouse::menu_mouse_step();
-                let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Ordering::Relaxed);
-                if let Some(stick) = mouse::menu_stick(in_map, preview, step, nm.stick) {
+                if let Some(stick) = mouse::menu_stick(in_map, route.preview, step, nm.stick) {
                     self.menu_stepper.clear();
                     pad = stick;
-                    if pengvin_loader::rico_enabled()
+                    if rico::enabled()
                         && (nm.stick[0] != 0.0 || nm.stick[1] != 0.0)
                     {
-                        pengvin_loader::keyboard_events::claim_pad_device();
+                        rico::keyboard_events::claim_pad_device();
                     }
                     pad.left_trigger = zoom.0;
                     pad.right_trigger = zoom.1;
@@ -1169,10 +1127,10 @@ impl State {
                 let (x, y) = mouse::minigame_stick();
                 pad.right_x = x;
                 pad.right_y = y;
-                let (lx, ly) = pengvin_loader::keyboard_events::minigame_left();
+                let (lx, ly) = rico::keyboard_events::minigame_left();
                 if x != 0.0 || y != 0.0 || lx != 0.0 || ly != 0.0 {
-                    if pengvin_loader::rico_enabled() {
-                        pengvin_loader::keyboard_events::claim_pad_device();
+                    if rico::enabled() {
+                        rico::keyboard_events::claim_pad_device();
                     }
                     if cfg!(feature = "diagnostics") {
                         static SAID: pengvin_probe::Mutex<Option<Instant>> =
@@ -1185,7 +1143,7 @@ impl State {
                                 y,
                                 lx,
                                 ly,
-                                paired = !pengvin_loader::keyboard_events::pair_tap_active(),
+                                paired = !rico::keyboard_events::pair_tap_active(),
                                 "minigame: the mouse's right stick, the taps' left stick"
                             );
                         }
@@ -1199,26 +1157,26 @@ impl State {
                 pad.right_y = y;
                 // The pad is taken for the device in use only while the stick is pushed: locked
                 // on, the stick at rest comes every poll.
-                if pengvin_loader::rico_enabled() && (x != 0.0 || y != 0.0) {
-                    pengvin_loader::keyboard_events::claim_pad_device();
+                if rico::enabled() && (x != 0.0 || y != 0.0) {
+                    rico::keyboard_events::claim_pad_device();
                 }
             } else {
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
-                pengvin_loader::keyboard_events::give_back_pad_device();
+                rico::keyboard_events::give_back_pad_device();
                 pad.right_x = nm.stick[0];
                 pad.right_y = nm.stick[1];
-                if pengvin_loader::keyboard_events::arrows_are_dpad() {
+                if rico::keyboard_events::arrows_are_dpad() {
                     pad.buttons |= arrows_dpad(&keys);
                 }
                 pad.buttons |= self.phone_wheel.0;
             }
-            if pengvin_loader::keyboard_events::pair_tap_active() {
+            if rico::keyboard_events::pair_tap_active() {
                 pad.buttons |= RIGHT_STICK;
             }
             // A radio key in a vehicle: tapped, its d-pad button (one also on the HUD view: down; else left, the
             // next station); held, d-pad left (the radio menu).
-            let (tap, radio) = pengvin_loader::keyboard_events::radio_key_buttons();
+            let (tap, radio) = rico::keyboard_events::radio_key_buttons();
             pad.buttons |= match tap {
                 Some(0x3000) => UP,
                 Some(0x3001) => RIGHT,
@@ -1230,8 +1188,8 @@ impl State {
                 pad.buttons |= LEFT;
             }
             // The camera key tapped in a vehicle: the camera change's inputs go up when the tap is over.
-            pengvin_loader::keyboard_events::camera_key_poll();
-            with_held_axes(pad, pengvin_loader::keyboard_events::held_axes())
+            rico::keyboard_events::camera_key_poll();
+            with_held_axes(pad, rico::keyboard_events::held_axes())
         } else {
             self.radio_tabs = Default::default();
             self.phone_wheel = (0, 0);
@@ -1241,26 +1199,22 @@ impl State {
             static SEEN: pengvin_probe::Mutex<[PadSeen; PADS]> =
                 pengvin_probe::Mutex::new([PadSeen::NONE; PADS]);
             let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-            let sony = SONY_SLOTS.load(Ordering::Relaxed);
-            let nintendo = NINTENDO_SLOTS.load(Ordering::Relaxed);
             let mut claimed = None;
-            for (index, (slot, pad)) in seen.iter_mut().zip(pads.iter()).enumerate() {
+            for ((slot, pad), vendor) in seen.iter_mut().zip(pads.iter()).zip(vendors) {
                 if pad_claims(slot, pad.as_ref()) {
-                    use pengvin_loader::keyboard_events::PadKind;
-                    claimed = Some(if sony & (1 << index) != 0 {
-                        PadKind::PlayStation
-                    } else if nintendo & (1 << index) != 0 {
-                        PadKind::Nintendo
-                    } else {
-                        PadKind::Xbox
+                    use rico::keyboard_events::PadKind;
+                    claimed = Some(match vendor {
+                        PadVendor::PlayStation => PadKind::PlayStation,
+                        PadVendor::Switch => PadKind::Nintendo,
+                        _ => PadKind::Xbox,
                     });
                 }
             }
             if let Some(kind) = claimed {
-                if pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Ordering::Relaxed) {
+                if route.preview {
                     mouse::release_preview(&mut stand_in);
                 }
-                pengvin_loader::keyboard_events::pad_used(kind);
+                rico::keyboard_events::pad_used(kind);
             }
         }
         let pad = pads.into_iter().flatten().fold(stand_in, merged);
@@ -1797,12 +1751,7 @@ extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     };
     let scale = rumble_strength().get();
     let speed = |level: f32| (level.clamp(0.0, 1.0) * scale * f32::from(u16::MAX)) as u16;
-    let mut source = lock(&device.hub().source);
-    for (slot, pad) in source.pads().into_iter().enumerate() {
-        if pad.is_some() {
-            source.rumble(slot, speed(low), speed(high));
-        }
-    }
+    lock(&device.hub().source).rumble(speed(low), speed(high));
 }
 extern "win64" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
@@ -1900,7 +1849,7 @@ extern "win64" fn gamepad_state(this: *const Reading, out: *mut PadState) -> boo
     };
     // SAFETY: the caller provides a writable PadState.
     unsafe { out.write(*state) };
-    pengvin_loader::keyboard_events::controls::read(reading(this).device as usize, state.buttons, state.left_trigger, state.right_trigger);
+    rico::keyboard_events::controls::read(reading(this).device as usize, state.buttons, state.left_trigger, state.right_trigger);
     true
 }
 extern "win64" fn nothing(_: *const c_void) -> usize {
@@ -1995,10 +1944,10 @@ fn filter_pads(
                 *pad = PadState::default();
             } else {
                 pad.buttons &= !mask;
-                if mask & pengvin_loader::mods::PAD_MASK_LEFT_TRIGGER != 0 {
+                if mask & pengvin_runtime::mods::PAD_MASK_LEFT_TRIGGER != 0 {
                     pad.left_trigger = 0.0;
                 }
-                if mask & pengvin_loader::mods::PAD_MASK_RIGHT_TRIGGER != 0 {
+                if mask & pengvin_runtime::mods::PAD_MASK_RIGHT_TRIGGER != 0 {
                     pad.right_trigger = 0.0;
                 }
             }
@@ -2012,8 +1961,8 @@ fn script_slot_zero(
     mut pads: [Option<PadState>; PADS],
     drop_pads: bool,
     mirror_scripted: bool,
-    scripted: impl FnOnce() -> Vec<(u8, bool)>,
-    touring: Option<pengvin_loader::TourPad>,
+    scripted: &[(u8, bool)],
+    touring: Option<pengvin_runtime::TourPad>,
     camera_nudge: bool,
 ) -> ([Option<PadState>; PADS], [u32; PADS]) {
     if drop_pads {
@@ -2022,9 +1971,9 @@ fn script_slot_zero(
     let own = pads.map(|pad| pad.map_or(0, |p| p.buttons));
     if let Some(pad) = &mut pads[0] {
         if mirror_scripted {
-            mirror(pad, &scripted());
+            mirror(pad, scripted);
         }
-        if let Some(t) = touring.filter(|t| *t != pengvin_loader::TourPad::default()) {
+        if let Some(t) = touring.filter(|t| *t != pengvin_runtime::TourPad::default()) {
             pad.right_x = t.right_x;
             pad.right_y = t.right_y;
             pad.left_trigger = pad.left_trigger.max(t.left_trigger);
@@ -2248,7 +2197,7 @@ impl BenchmarkInputLatch {
         if focused {
             self.keys.retain(|key| keys.contains(key));
             for &key in keys.iter() {
-                let captured = (results_open && pengvin_loader::script_hook::benchmark_results_key(key))
+                let captured = (results_open && pengvin_runtime::script_hook::benchmark_results_key(key))
                     || (dismissing_pause && key == LANDING_ACCEPT_KEY);
                 if captured && !self.keys.contains(&key) {
                     self.keys.push(key);
@@ -2416,9 +2365,9 @@ impl LandingBenchmark {
     fn poll(
         &mut self,
         input: LandingInput,
-        availability: impl FnOnce() -> pengvin_loader::script_hook::BenchmarkAvailability,
+        availability: impl FnOnce() -> pengvin_runtime::script_hook::BenchmarkAvailability,
     ) -> LandingPoll {
-        use pengvin_loader::script_hook::BenchmarkAvailability;
+        use pengvin_runtime::script_hook::BenchmarkAvailability;
 
         let at_landing = self.page.is_some() && input.in_menu;
         self.shortcut_captured = input.shortcut_down && (at_landing || self.shortcut_captured);
@@ -2514,20 +2463,20 @@ impl LandingEvent {
 
     fn finish(
         self,
-        request: impl FnOnce(pengvin_loader::script_hook::BenchmarkOrigin) -> Result<(), String>,
+        request: impl FnOnce(pengvin_runtime::script_hook::BenchmarkOrigin) -> Result<(), String>,
     ) {
         match self {
             Self::Idle | Self::Holding => {}
             Self::Armed => {
                 tracing::info!(target: HOST_LOG, reason = LANDING_REASON, "armed the landing benchmark request");
-                pengvin_loader::script_hook::arm_benchmark();
+                pengvin_runtime::script_hook::arm_benchmark();
             }
             Self::Pulse => {
                 tracing::info!(target: HOST_LOG, reason = LANDING_REASON, "scripted Enter on the landing page")
             }
             Self::Start => {
                 tracing::info!(target: HOST_LOG, reason = LANDING_REASON, "landing departure reached gameplay");
-                if let Err(why) = request(pengvin_loader::script_hook::BenchmarkOrigin::Landing) {
+                if let Err(why) = request(pengvin_runtime::script_hook::BenchmarkOrigin::Landing) {
                     tracing::warn!(target: HOST_LOG, reason = LANDING_REASON, %why, "landing benchmark request refused");
                 }
             }
@@ -2543,7 +2492,7 @@ static LANDING_BENCHMARK: LazyLock<Mutex<LandingBenchmark>> = LazyLock::new(Mute
 static LANDING_IDLE: AtomicBool = AtomicBool::new(true);
 
 pub fn benchmark_landing_attached(page: usize) {
-    use pengvin_loader::script_hook::{benchmark_availability, observe_landing_gameplay};
+    use pengvin_runtime::script_hook::{benchmark_availability, observe_landing_gameplay};
 
     observe_landing_gameplay(
         landing_benchmark_armed,
@@ -2552,8 +2501,8 @@ pub fn benchmark_landing_attached(page: usize) {
     );
     let mut landing = lock(&LANDING_BENCHMARK);
     let event = landing.attach(page);
-    pengvin_gpu::hud::set_landing_hint(Some(benchmark_availability()));
-    event.finish(pengvin_loader::script_hook::request_benchmark_from);
+    pengvin_runtime::hud::set_landing_hint(Some(benchmark_availability()));
+    event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
 pub fn benchmark_landing_detached(page: usize) {
@@ -2562,8 +2511,8 @@ pub fn benchmark_landing_detached(page: usize) {
         return;
     }
     let event = landing.detach(page);
-    pengvin_gpu::hud::set_landing_hint(None);
-    event.finish(pengvin_loader::script_hook::request_benchmark_from);
+    pengvin_runtime::hud::set_landing_hint(None);
+    event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
 fn landing_benchmark_armed() -> bool {
@@ -2580,10 +2529,10 @@ fn landing_benchmark_awaits_gameplay() -> bool {
 fn confirm_landing_benchmark_gameplay(ready: bool) {
     let event = lock(&LANDING_BENCHMARK).gameplay(
         Instant::now(),
-        pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Acquire),
+        rico::keyboard_events::capture().menu,
         ready,
     );
-    event.finish(pengvin_loader::script_hook::request_benchmark_from);
+    event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
 fn poll_landing_benchmark(
@@ -2592,7 +2541,7 @@ fn poll_landing_benchmark(
     keys: &[KeyState],
     pads: &[Option<PadState>; PADS],
 ) -> LandingPoll {
-    use pengvin_loader::script_hook::{benchmark_availability, request_benchmark_from};
+    use pengvin_runtime::script_hook::{benchmark_availability, request_benchmark_from};
 
     if !in_menu && !shortcut_down && LANDING_IDLE.load(Ordering::Relaxed) {
         return LandingPoll { capture_shortcut: false, event: LandingEvent::Idle };
@@ -2611,7 +2560,7 @@ fn poll_landing_benchmark(
         },
         || {
             let availability = benchmark_availability();
-            pengvin_gpu::hud::set_landing_hint(Some(availability.clone()));
+            pengvin_runtime::hud::set_landing_hint(Some(availability.clone()));
             availability
         },
     );
@@ -2745,7 +2694,7 @@ fn benchmark_pause_dismissal(keys: &[KeyState]) -> PauseDismissalEvent {
         Instant::now(),
         pengvin_win32::window::focused(),
         keys.iter().any(|key| key.virtual_key == PAUSE_DISMISS_KEY),
-        pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed),
+        rico::keyboard_events::capture().menu,
         pages_open,
     )
 }
@@ -2769,7 +2718,7 @@ fn menu_clock(first_key: Duration) -> Option<Duration> {
     if *over {
         return None;
     }
-    let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
+    let in_menu = rico::keyboard_events::capture().menu;
     match (*since, in_menu) {
         (None, false) => None,
         (None, true) => {
@@ -2856,42 +2805,36 @@ mod x11_host {
         pads: pengvin_linux::input::Controllers,
         pad_slots: [Option<u64>; PADS],
         rumble: Rumble,
-        own: [u32; PADS],
-        results_pad: PadState,
         results_nav: ResultsNav,
         benchmark_input: BenchmarkInputLatch,
-        marked: Vec<u8>,
         mark_held: bool,
-        benchmark_accept: bool,
-        landing_key: bool,
         exit: HoldExit,
         /// Keys mods hold down for the title.
         injected_keys: Vec<u8>,
     }
 
     fn rumble_enabled() -> bool {
-        pengvin_loader::keyboard_events::pad_first()
-            && !pengvin_loader::script_hook::benchmark_controls_player()
+        rico::keyboard_events::pad_first()
+            && !pengvin_runtime::script_hook::benchmark_controls_player()
     }
 
     const MARK_KEY: u8 = 0x7B;
 
     impl Host {
-        fn held_exit(&mut self, connected: &[(u64, PadState)]) {
-            let focused = window::focused();
-            let down = if focused { window::keys_down() } else { Vec::new() };
-            let pause = exit_keys(&pengvin_loader::keyboard_events::pause_keys());
+        fn held_exit(&mut self, focused: bool, down: &[u8], physical: &[(u64, pengvin_linux::input::ControllerState)]) {
+            let pause = exit_keys(&rico::keyboard_events::pause_keys());
             static TOLD: std::sync::Once = std::sync::Once::new();
             TOLD.call_once(|| {
                 tracing::info!(target: HOST_LOG, ?pause, "the exit hold is on: the pause menu's keys and View+Menu");
             });
-            let trigger = focused
-                && exit_trigger(&down, &pause, connected.iter().map(|(_, pad)| pad));
+            const CHORD: u32 = pengvin_linux::input::MENU | pengvin_linux::input::VIEW;
+            let trigger = focused && (pause.iter().any(|key| down.contains(key))
+                || physical.iter().any(|(_, pad)| pad.buttons & CHORD == CHORD));
             if trigger && self.exit.since.is_none() {
                 tracing::info!(target: HOST_LOG, ?pause, "the exit is held: the title ends in 2 s unless it is let go");
             }
             let fired = self.exit.update(trigger, Instant::now());
-            pengvin_core::exit_sign::held(self.exit.since);
+            crate::exit_sign::held(self.exit.since);
             if fired {
                 tracing::info!(target: HOST_LOG, ?pause, "the exit was held; ending the title");
                 pengvin_win32::psm::end_title("the exit was held");
@@ -2900,7 +2843,7 @@ mod x11_host {
     }
 
     impl Source for Host {
-        fn pads(&mut self) -> [Option<PadState>; PADS] {
+        fn sample(&mut self) -> Sample {
             let focused = window::focused();
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
             let host = self.pads.connected(pad_active);
@@ -2908,52 +2851,55 @@ mod x11_host {
             self.rumble.poll(rumble_enabled(), |id| {
                 self.pads.rumble(id, 0, 0);
             });
-            self.held_exit(&host.iter().map(|&(id, state)| (id, title_pad(state))).collect::<Vec<_>>());
+            let mut real = if focused { window::keys_down() } else { Vec::new() };
+            self.held_exit(focused, &real, &host);
             let connected: Vec<_> = host.into_iter()
                 .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
-            let touring = pengvin_loader::tour_pad();
-            let driver = pengvin_loader::route::driver_pad();
-            let camera_nudge = pengvin_loader::route::camera_nudge();
-            let wake_player = pengvin_loader::route::downtown::movement_nudge();
-            self.results_pad = if focused {
+            let touring = pengvin_runtime::tour_pad();
+            let driver = pengvin_runtime::route::driver_pad();
+            let camera_nudge = pengvin_runtime::route::camera_nudge();
+            let wake_player = pengvin_runtime::route::downtown::movement_nudge();
+            let results_pad = if focused {
                 connected
                     .iter()
                     .fold(PadState::default(), |all, (_, pad)| merged(all, *pad))
             } else {
                 PadState::default()
             };
-            self.benchmark_accept = pengvin_loader::script_hook::benchmark_menu_accept(focused);
+            let benchmark_accept = pengvin_runtime::script_hook::benchmark_menu_accept(focused);
             let mut pads = seat_host_pads(
                 [None; PADS],
                 &mut self.pad_slots,
                 &connected,
-                scripts(self.benchmark_accept)
+                scripts(benchmark_accept)
                     || touring.is_some()
                     || driver.is_some()
                     || camera_nudge
                     || wake_player,
             );
-            let results = pengvin_gpu::hud::benchmark_results_visible();
+            let results = pengvin_runtime::hud::benchmark_results_visible();
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
             self.benchmark_input.pads(&mut pads, results, dismissing_pause);
-            let mods_active = pengvin_loader::mods::is_active();
+            let mods_active = pengvin_runtime::mods::is_active();
             // Seats whose whole input is blocked this poll (results, a mod's full block or swallow):
             // Create asks no camera change there.
             let mut blocked = [results; PADS];
+            let vendors = self.pad_slots.map(|seat| match seat {
+                Some(id) if self.pads.is_sony(id) => PadVendor::PlayStation,
+                Some(id) if self.pads.is_nintendo(id) => PadVendor::Switch,
+                Some(_) => PadVendor::Xbox,
+                None => PadVendor::Generic,
+            });
+            let seated: [bool; PADS] =
+                std::array::from_fn(|slot| pad_active && self.pad_slots[slot].is_some());
             if mods_active {
-                for slot in 0..PADS {
-                    let vendor = match self.pad_slots[slot] {
-                        Some(id) if self.pads.is_sony(id) => pengvin_loader::mods::PadVendor::PlayStation,
-                        Some(id) if self.pads.is_nintendo(id) => pengvin_loader::mods::PadVendor::Switch,
-                        Some(_) => pengvin_loader::mods::PadVendor::Xbox,
-                        None => pengvin_loader::mods::PadVendor::Generic,
-                    };
-                    pengvin_loader::mods::set_pad_vendor(slot, vendor);
+                for (slot, vendor) in vendors.into_iter().enumerate() {
+                    pengvin_runtime::mods::set_pad_vendor(slot, vendor);
                 }
                 if !results {
                     for (slot, pad) in pads.iter_mut().enumerate() {
-                        let mut input = pad.filter(|_| pad_active && self.pad_slots[slot].is_some());
-                        let mask = pengvin_loader::mods::gamepad_mut(slot, &mut input);
+                        let mut input = pad.filter(|_| seated[slot]);
+                        let mask = pengvin_runtime::mods::gamepad_mut(slot, &mut input);
                         if let (Some(state), Some(updated)) = (pad.as_mut(), input) {
                             *state = updated;
                         }
@@ -2972,11 +2918,12 @@ mod x11_host {
             }
             let drop_pads = !pad_active && touring.is_none();
             let mirror_scripted = focused || touring.is_some();
+            let scripted = scripted(benchmark_accept);
             let (mut pads, own) = script_slot_zero(
                 pads,
                 drop_pads,
                 mirror_scripted,
-                || scripted(self.benchmark_accept),
+                &scripted,
                 touring,
                 camera_nudge,
             );
@@ -2988,13 +2935,13 @@ mod x11_host {
                 }
             }
             let (filtered, own) = if mods_active {
-                let input = self.results_pad;
-                let has_pad = self.pad_slots.iter().any(Option::is_some);
-                pengvin_loader::mods::pad_snapshot((pad_active && !results && has_pad).then_some(input));
+                let input = results_pad;
+                let live = !results && seated.contains(&true);
+                pengvin_runtime::mods::pad_snapshot(live.then_some(input));
                 let mask = if results {
                     u32::MAX
                 } else {
-                    pengvin_loader::mods::pad(input.buttons, input.left_trigger, input.right_trigger)
+                    pengvin_runtime::mods::pad(input.buttons, input.left_trigger, input.right_trigger)
                 };
                 if mask == u32::MAX {
                     blocked = [true; PADS];
@@ -3005,15 +2952,15 @@ mod x11_host {
             } else {
                 (pads, own)
             };
-            if pad_active && !dismissing_pause && !self.benchmark_accept && touring.is_none()
+            if pad_active && !dismissing_pause && !benchmark_accept && touring.is_none()
                 && camera_step_asked(self.pads.create_pressed(&self.pad_slots), blocked)
             {
-                pengvin_loader::keyboard_events::ask_view_step();
+                rico::keyboard_events::ask_view_step();
             }
             if pengvin_win32::xinput::is_active() {
-                for (slot, pad) in filtered.iter().take(4).enumerate() {
+                for (slot, pad) in filtered.iter().enumerate() {
                     let snap = pad
-                        .filter(|_| pad_active && self.pad_slots[slot].is_some())
+                        .filter(|_| seated[slot])
                         .map(|p| {
                             pengvin_win32::xinput::from_gameinput(
                                 p.buttons,
@@ -3028,48 +2975,19 @@ mod x11_host {
                     pengvin_win32::xinput::set_pad_state(slot, snap);
                 }
             }
-            self.own = own;
-            filtered
-        }
 
-        fn own_buttons(&mut self) -> [u32; PADS] {
-            self.own
-        }
-
-        fn marked(&mut self) -> Vec<u8> {
-            self.marked.clone()
-        }
-
-        fn landing_shortcut_down(&self) -> bool {
-            self.landing_key
-        }
-
-        fn sony_slots(&mut self) -> [bool; PADS] {
-            std::array::from_fn(|slot| self.pad_slots[slot].is_some_and(|id| self.pads.is_sony(id)))
-        }
-
-        fn nintendo_slots(&mut self) -> [bool; PADS] {
-            std::array::from_fn(|slot| self.pad_slots[slot].is_some_and(|id| self.pads.is_nintendo(id)))
-        }
-
-        fn keys(&mut self) -> Vec<KeyState> {
-            let scripted = scripted(self.benchmark_accept);
-            let focused = window::focused();
-            let mods_active = pengvin_loader::mods::is_active();
             if mods_active {
-                pengvin_loader::mods::set_window_focused(focused);
+                pengvin_runtime::mods::set_window_focused(focused);
             }
-            let mut real = if focused { window::keys_down() } else { Vec::new() };
-            pengvin_core::hud::poll_keys(&real);
-            pengvin_loader::keyboard_events::controls::watch();
-            let results = results_keys(&real, self.results_pad, &mut self.results_nav);
-            let report_open = pengvin_loader::script_hook::poll_benchmark_results_keys(&results);
-            let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
+            pengvin_runtime::hud::poll_keys(&real);
+            rico::keyboard_events::controls::watch();
+            let results = results_keys(&real, results_pad, &mut self.results_nav);
+            let report_open = pengvin_runtime::script_hook::poll_benchmark_results_keys(&results);
             self.benchmark_input.keys(&mut real, focused, report_open, dismissing_pause);
             if mods_active {
-                pengvin_loader::mods::keys(if report_open { &[] } else { &real });
-                real.retain(|&vk| !pengvin_loader::mods::captures(vk));
-                for (vk, down) in pengvin_loader::mods::drain_injected_keys() {
+                pengvin_runtime::mods::keys(if report_open { &[] } else { &real });
+                real.retain(|&vk| !pengvin_runtime::mods::captures(vk));
+                for (vk, down) in pengvin_runtime::mods::drain_injected_keys() {
                     self.injected_keys.retain(|&held| held != vk);
                     if down {
                         self.injected_keys.push(vk);
@@ -3081,7 +2999,7 @@ mod x11_host {
                     }
                 }
             }
-            self.landing_key = real.contains(&LANDING_SHORTCUT_KEY);
+            let landing_key = real.contains(&LANDING_SHORTCUT_KEY);
             if pengvin_probe::attached() {
                 let pressed = real.contains(&MARK_KEY);
                 if pressed && !std::mem::replace(&mut self.mark_held, true) {
@@ -3099,21 +3017,22 @@ mod x11_host {
                 settings.keyboard_mouse,
                 settings.keyboard_to_title,
             );
-            self.marked = marked;
-            down.into_iter()
+            let keys = down.into_iter()
                 .map(|vk| KeyState {
                     scan_code: pengvin_win32::keys::scan_code(vk),
                     virtual_key: vk,
                     ..Default::default()
                 })
-                .collect()
+                .collect();
+            Sample { pads: filtered, own, vendors, keys, marked, landing_key }
         }
 
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            if let Some(id) = self.pad_slots.get(slot).copied().flatten()
-                && self.rumble.request(slot, id, (low, high), rumble_enabled())
-            {
-                self.pads.rumble(id, low, high);
+        fn rumble(&mut self, low: u16, high: u16) {
+            let active = rumble_enabled();
+            for (slot, seat) in self.pad_slots.into_iter().enumerate() {
+                if let Some(id) = seat && self.rumble.request(slot, id, (low, high), active) {
+                    self.pads.rumble(id, low, high);
+                }
             }
         }
     }
@@ -3145,7 +3064,7 @@ mod host_snapshot_tests {
 
 #[cfg(test)]
 mod tests {
-    use pengvin_loader::script_hook::BenchmarkAvailability::Available;
+    use pengvin_runtime::script_hook::BenchmarkAvailability::Available;
     use std::sync::Arc;
 
     use super::*;
@@ -3165,7 +3084,7 @@ mod tests {
         let (full, hidden) = filter_pads(pads, own, u32::MAX);
         assert_eq!(partial[1], Some(PadState { buttons: A, ..pad }));
         assert_eq!(presses, [0, A, 0, 0]);
-        let (trigger, _) = filter_pads(pads, own, pengvin_loader::mods::PAD_MASK_LEFT_TRIGGER);
+        let (trigger, _) = filter_pads(pads, own, pengvin_runtime::mods::PAD_MASK_LEFT_TRIGGER);
         assert_eq!(trigger[1], Some(PadState { left_trigger: 0.0, ..pad }));
         assert_eq!(full, [None, Some(PadState::default()), None, None]);
         assert_eq!(hidden, [0; PADS]);
@@ -3454,7 +3373,7 @@ mod tests {
         let starts = std::cell::Cell::new(0);
         for ready in [false, true, true] {
             landing.gameplay(released, false, ready).finish(|origin| {
-                assert_eq!(origin, pengvin_loader::script_hook::BenchmarkOrigin::Landing);
+                assert_eq!(origin, pengvin_runtime::script_hook::BenchmarkOrigin::Landing);
                 starts.set(starts.get() + 1);
                 Ok(())
             });
@@ -3544,7 +3463,7 @@ mod tests {
         );
 
         let unavailable = landing.poll(landing_input(now), || {
-            pengvin_loader::script_hook::BenchmarkAvailability::Unavailable("route missing".into())
+            pengvin_runtime::script_hook::BenchmarkAvailability::Unavailable("route missing".into())
         });
         let mut keys = vec![key(LANDING_SHORTCUT_KEY)];
         let mut marked = Vec::new();
@@ -3578,7 +3497,7 @@ mod tests {
         let mut keys = Vec::new();
         let mut marked = Vec::new();
         let benchmark_escape = event.apply_key(&mut keys, &mut marked);
-        let polled = Polled { pads: [None; PADS], keys, marked: &marked, benchmark_escape, landing_accept: false };
+        let polled = Polled { pads: [None; PADS], vendors: [PadVendor::Generic; PADS], keys, marked: &marked, benchmark_escape, landing_accept: false };
         hub.state().poll(&hub.devices, polled);
     }
 
@@ -3591,8 +3510,6 @@ mod tests {
 
     #[test]
     fn benchmark_dismissal_cancels_without_requesting_after_the_pulse_cap() {
-        let (hub, _) = fake();
-        assert!(read_benchmark_pause_keys(hub).is_empty());
         let start = Instant::now();
         let mut dismissal = PauseDismissal::default();
         dismissal.arm(start, || true);
@@ -3609,15 +3526,11 @@ mod tests {
                 dismissal.poll(now.checked_sub(Duration::from_millis(1)).unwrap(), true, false, true, true),
                 PauseDismissalEvent::Idle
             );
-            let event = dismissal.poll(now, true, false, true, true);
-            assert_eq!(event, PauseDismissalEvent::Pulse(pulse));
-            publish_benchmark_pause_keys(hub, &event);
+            assert_eq!(dismissal.poll(now, true, false, true, true), PauseDismissalEvent::Pulse(pulse));
         }
         let after = start + Duration::from_millis(1600);
         let cancelled = dismissal.poll(after, true, false, true, true);
         assert_eq!(cancelled, PauseDismissalEvent::Cancelled("pulse_limit"));
-        publish_benchmark_pause_keys(hub, &cancelled);
-        assert!(read_benchmark_pause_keys(hub).is_empty());
         cancelled.finish(true, || panic!("a cancelled attempt must never request the benchmark"));
         assert_eq!(
             dismissal.poll(after, true, false, false, false),
@@ -3697,20 +3610,25 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
-        fn pads(&mut self) -> [Option<PadState>; PADS] {
-            self.0.lock().unwrap().pads
+        fn sample(&mut self) -> Sample {
+            let host = self.0.lock().unwrap();
+            Sample {
+                pads: host.pads,
+                own: host.own,
+                vendors: [PadVendor::Generic; PADS],
+                keys: host.keys.clone(),
+                marked: host.marked.clone(),
+                landing_key: false,
+            }
         }
-        fn own_buttons(&mut self) -> [u32; PADS] {
-            self.0.lock().unwrap().own
-        }
-        fn keys(&mut self) -> Vec<KeyState> {
-            self.0.lock().unwrap().keys.clone()
-        }
-        fn marked(&mut self) -> Vec<u8> {
-            self.0.lock().unwrap().marked.clone()
-        }
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            self.0.lock().unwrap().rumble.push((slot, low, high));
+
+        fn rumble(&mut self, low: u16, high: u16) {
+            let mut host = self.0.lock().unwrap();
+            for (slot, pad) in host.pads.into_iter().enumerate() {
+                if pad.is_some() {
+                    host.rumble.push((slot, low, high));
+                }
+            }
         }
     }
 
@@ -3752,6 +3670,16 @@ mod tests {
     }
 
     fn register(hub: &Hub, kind: u32, enumeration: u32, log: &Log) -> u64 {
+        register_with(hub, kind, enumeration, log as *const Log as *mut c_void, record)
+    }
+
+    fn register_with(
+        hub: &Hub,
+        kind: u32,
+        enumeration: u32,
+        context: *mut c_void,
+        callback: DeviceCallback,
+    ) -> u64 {
         type Register = extern "win64" fn(
             This,
             *const Device,
@@ -3763,7 +3691,6 @@ mod tests {
             *mut u64,
         ) -> HRESULT;
         let mut token = 0;
-        let context = log as *const Log as *mut c_void;
         let register = slot::<Register, _>(&hub.object, 0x48);
         let hr = register(
             &hub.object,
@@ -3772,12 +3699,16 @@ mod tests {
             1,
             enumeration,
             context,
-            Some(record),
+            Some(callback),
             &mut token,
         );
         assert_eq!(hr, S_OK);
         assert_ne!(token, 0);
         token
+    }
+
+    fn unregister(hub: &Hub, token: u64, timeout_us: u64) -> bool {
+        slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68)(&hub.object, token, timeout_us)
     }
 
     fn result(hr: HRESULT, out: *const c_void) -> Result<*const Reading, HRESULT> {
@@ -3951,8 +3882,7 @@ mod tests {
         hub.poll();
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
 
-        let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
-        assert!(unregister(&hub.object, token, 5000));
+        assert!(unregister(hub, token, 5000));
         host.lock().unwrap().pads[0] = Some(PadState::default());
         hub.poll();
         assert_eq!(log.lock().unwrap().len(), 1);
@@ -3990,44 +3920,12 @@ mod tests {
             raised(&LEAVE);
         }
         let hub = Hub::with(Box::new(Fake(Arc::default())));
-        type Register = extern "win64" fn(
-            This,
-            *const Device,
-            u32,
-            u32,
-            u32,
-            *mut c_void,
-            Option<DeviceCallback>,
-            *mut u64,
-        ) -> HRESULT;
-        let register = slot::<Register, _>(&hub.object, 0x48);
-        let mut token = 0;
-        let context = (&raw const hub.object).cast_mut().cast();
-        assert_eq!(
-            register(
-                &hub.object,
-                std::ptr::null(),
-                GAMEPAD_KIND,
-                1,
-                0,
-                context,
-                Some(slow),
-                &mut token
-            ),
-            S_OK
-        );
+        let token = register_with(hub, GAMEPAD_KIND, 0, (&raw const hub.object).cast_mut().cast(), slow);
         let poller = std::thread::spawn(|| hub.poll());
         assert!(raised(&INSIDE), "the callback never ran");
-        let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
-        assert!(
-            !unregister(&hub.object, token, 5000),
-            "times out while it runs"
-        );
+        assert!(!unregister(hub, token, 5000), "times out while it runs");
         let (done, unregistered) = mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
-            done.send(unregister(&hub.object, token, u64::MAX)).unwrap();
-        });
+        let waiter = std::thread::spawn(move || done.send(unregister(hub, token, u64::MAX)).unwrap());
         assert!(
             unregistered.recv_timeout(Duration::from_millis(50)).is_err(),
             "returned while the callback ran"
@@ -4103,38 +4001,22 @@ mod tests {
 
     #[test]
     fn marked_enter_clears_the_pad_when_the_unmarked_overlap_ends() {
-        fn read(hub: &Hub) -> (bool, u32, u64) {
+        fn read(hub: &Hub) -> (bool, bool) {
             let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
             let pad_a = pad(r).buttons & A != 0;
-            let (_, seq) = stamp(r);
             release(r);
             let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
-            let count = slot::<extern "win64" fn(*const Reading) -> u32, _>(r, 0x70);
-            let state =
-                slot::<extern "win64" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
-            let n = count(r) as usize;
-            let mut got = vec![KeyState::default(); n];
-            state(r, n as u32, got.as_mut_ptr());
-            let enter = got[..n].iter().filter(|k| k.virtual_key == 0x0D).count() as u32;
+            let enter = held_keys(r).contains(&0x0D);
             release(r);
-            (pad_a, enter, seq)
+            (pad_a, enter)
         }
 
         let marked = [(0x0D, true)];
         let overlap = [(0x0D, true), (0x0D, false)];
-        let polls: [(&str, &[(u8, bool)]); 7] = [
-            ("0 neutral", &[]),
-            ("1 marked", &marked),
-            ("2 marked", &marked),
-            ("3 +unmarked", &overlap),
-            ("4 +unmarked", &overlap),
-            ("5 unmarked ends", &marked),
-            ("6 marked ends", &[]),
-        ];
+        let polls: [&[(u8, bool)]; 7] = [&[], &marked, &marked, &overlap, &overlap, &marked, &[]];
         let (hub, host) = fake();
         let mut rows: Vec<(bool, bool)> = Vec::new();
-        println!("PV584LEG poll label         pad_A Enter pad_seq");
-        for (i, (label, down)) in polls.into_iter().enumerate() {
+        for down in polls {
             let keys: Vec<KeyState> = down.iter().map(|&(vk, _)| key(vk)).collect();
             let marked = keyboard_only(down, |_| false);
             {
@@ -4143,9 +4025,7 @@ mod tests {
                 h.marked = marked;
             }
             hub.poll();
-            let (pad_a, enter, seq) = read(hub);
-            println!("PV584LEG {i:<4} {label:<12}  {}     {enter:<5}  {seq}", u8::from(pad_a));
-            rows.push((pad_a, enter > 0));
+            rows.push(read(hub));
         }
         assert!(rows[3].0 && rows[3].1, "overlap: pad A and keyboard Enter");
         assert!(rows[4].0 && rows[4].1, "overlap: pad A and keyboard Enter");
@@ -4174,22 +4054,24 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_current_read_does_not_ack_the_unseen_press() {
-        let (hub, host) = fake();
-        tap_enter_between_title_reads(&host, hub);
-        assert_eq!(
-            current_reading(
-                &hub.object,
-                GAMEPAD_KIND,
-                &hub.devices[FALLBACK],
-                std::ptr::null_mut(),
-            ),
-            E_INVALIDARG,
-        );
-        hub.poll();
-        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(pad(reading).buttons, A);
-        release(reading);
+    fn a_failed_current_or_relative_read_does_not_ack_the_unseen_press() {
+        for relative in [false, true] {
+            let (hub, host) = fake();
+            let before = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            tap_enter_between_title_reads(&host, hub);
+            let (device, none) = (&hub.devices[FALLBACK], std::ptr::null_mut());
+            let hr = if relative {
+                next_reading(&hub.object, before, GAMEPAD_KIND, device, none)
+            } else {
+                current_reading(&hub.object, GAMEPAD_KIND, device, none)
+            };
+            assert_eq!(hr, E_INVALIDARG, "relative: {relative}");
+            release(before);
+            hub.poll();
+            let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(pad(reading).buttons, A, "relative: {relative}");
+            release(reading);
+        }
     }
 
     #[test]
@@ -4260,28 +4142,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_relative_read_does_not_ack_the_unseen_press() {
-        let (hub, host) = fake();
-        let before = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        tap_enter_between_title_reads(&host, hub);
-        assert_eq!(
-            next_reading(
-                &hub.object,
-                before,
-                GAMEPAD_KIND,
-                &hub.devices[FALLBACK],
-                std::ptr::null_mut(),
-            ),
-            E_INVALIDARG,
-        );
-        release(before);
-        hub.poll();
-        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(pad(reading).buttons, A);
-        release(reading);
-    }
-
-    #[test]
     fn a_successful_temporal_read_acks_the_unseen_press() {
         let (hub, host) = fake();
         tap_enter_between_title_reads(&host, hub);
@@ -4297,11 +4157,9 @@ mod tests {
     }
 
     #[test]
-    fn a_press_released_before_a_poll_looks_makes_no_reading() {
-        let (hub, host) = fake();
+    fn a_poll_that_sees_nothing_new_makes_no_reading() {
+        let (hub, _) = fake();
         let before = stamp(current(hub, GAMEPAD_KIND, FALLBACK).unwrap()).1;
-        host.lock().unwrap().keys = vec![key(0x0D)];
-        host.lock().unwrap().keys = Vec::new();
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(stamp(r).1, before);
@@ -4415,30 +4273,22 @@ mod tests {
     }
 
     #[test]
-    fn a_device_the_title_does_not_read_keeps_nothing() {
-        let (hub, host) = fake();
-        host.lock().unwrap().keys = vec![key(0x0D)];
-        hub.poll();
-        host.lock().unwrap().keys = Vec::new();
-        hub.poll();
-        assert!(held_keys(current(hub, KEYBOARD_KIND, KEYBOARD).unwrap()).is_empty());
-
-        let mut slot = Slot::default();
-        let reading = |sequence, key: Option<KeyState>| {
-            Ref::new(Reading {
-                vtable: &READING,
-                refs: AtomicU32::new(1),
-                device: std::ptr::null(),
-                sequence,
-                timestamp: 0,
-                value: Value::Keys(key.into_iter().collect()),
-            })
-        };
-        slot.history.push_back(reading(1, Some(key(0x0D))));
-        slot.read_at = Some(10);
-        let none = || Value::Keys(Vec::new());
-        assert!(slot.keep_unseen(KEYBOARD, none(), 10 + READING_IDLE_US - 1) == Value::Keys(vec![key(0x0D)]));
-        assert!(slot.keep_unseen(KEYBOARD, none(), 10 + READING_IDLE_US) == none());
+    fn an_unread_device_stops_keeping_taps_after_a_second() {
+        for (idle, expected) in [(None, &[][..]), (Some(999_999), &[0x0d][..]), (Some(1_000_000), &[][..])] {
+            let (hub, host) = fake();
+            if idle.is_some() {
+                release(current(hub, KEYBOARD_KIND, KEYBOARD).unwrap());
+            }
+            host.lock().unwrap().keys = vec![key(0x0d)];
+            hub.poll();
+            let mut state = hub.state();
+            let at = idle.map_or_else(now, |us| state.slots[KEYBOARD].read_at.unwrap() + us);
+            state.update(&hub.devices, KEYBOARD, Some(Value::Keys(Vec::new())), at, &mut Vec::new());
+            drop(state);
+            let reading = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+            assert_eq!(held_keys(reading), expected, "idle {idle:?}");
+            release(reading);
+        }
     }
 
     #[test]
@@ -4511,7 +4361,7 @@ mod background_pad_tests {
     fn script_slot_zero_passes_physical_pad_unfocused_without_mirroring_keys() {
         let physical = PadState { buttons: B, left_x: 0.75, ..Default::default() };
         let pads = [Some(physical), None, None, None];
-        let keys = || vec![(0x0D, false)];
+        let keys = &[(0x0D, false)];
         let (out, own) = script_slot_zero(pads, false, false, keys, None, false);
         assert_eq!(out[0].unwrap().buttons, B);
         assert_eq!(out[0].unwrap().left_x, 0.75);

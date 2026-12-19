@@ -110,7 +110,7 @@ impl Store {
             None => {
                 self.made.fetch_add(1, Relaxed);
                 // SAFETY: a layout of more than zero bytes.
-                let at = unsafe { std::alloc::alloc(layout(cap)) };
+                let at = unsafe { std::alloc::alloc_zeroed(layout(cap)) };
                 if at.is_null() {
                     std::alloc::handle_alloc_error(layout(cap));
                 }

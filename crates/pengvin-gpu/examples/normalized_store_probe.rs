@@ -1,6 +1,10 @@
 use std::{fs, path::PathBuf};
-use pengvin_gpu::vk::{VkContext, harness::Runner};
-use pengvin_shader::{ShaderOptions, ShaderStage, translate_gfx10_to_spirv};
+use pengvin_gpu::vk::VkContext;
+use pengvin_shader::native::ComputeIo;
+use pengvin_shader::{HostGfx, translate_gfx10_to_spirv};
+
+#[path = "support/card.rs"]
+mod card;
 
 const INPUT: u64 = 0x10_0000_0000;
 const OUTPUT: u64 = INPUT + 0x0040_0000;
@@ -71,11 +75,9 @@ fn code(fmt: u32, static_format: bool) -> Vec<u8> {
 fn main() {
     let dir = std::env::args_os().nth(1).map(PathBuf::from);
     let ctx = VkContext::global().unwrap();
-    let runner = Runner::new(ctx).unwrap();
-    runner.declare((1 << 22, 1 << 37)).unwrap();
-    runner
-        .place(&[(INPUT, vec![0; BYTES]), (OUTPUT, vec![0; BYTES])])
-        .unwrap();
+    let runner = card::identity(ctx, &[(INPUT, vec![0; BYTES]), (OUTPUT, vec![0; BYTES])]).unwrap();
+    let io = ComputeIo { rsrc2: (16 << 1) | (1 << 7), threads: [32, 1, 1] };
+    let opt = card::compute(io, false, 0, ctx.host().shader_facts.target(HostGfx::Gfx10_3));
     let mut errors = 0;
     for (name, fmt, len, comps_mask) in [
         ("unorm16", 7, 2usize, 0xffffu32),
@@ -112,15 +114,6 @@ fn main() {
                 INPUT as u32,
                 (INPUT >> 32) as u32,
             ]);
-            let opt = ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: false,
-                workgroup_size: [32, 1, 1],
-                user_sgpr_count: 16,
-                compute_rsrc2: (16 << 1) | (1 << 7),
-                target: ctx.host().shader_facts.target(pengvin_shader::HostGfx::Gfx10_3),
-                ..ShaderOptions::default()
-            };
             let shader = translate_gfx10_to_spirv(&code(fmt, static_format), &opt).unwrap();
             let pipeline = runner.pipeline(&shader.words, false).unwrap();
             runner

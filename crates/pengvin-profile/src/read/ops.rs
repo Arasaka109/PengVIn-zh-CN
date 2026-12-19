@@ -33,8 +33,7 @@ pub fn ops(recording: &Recording, cpu: &Cpu<'_>) -> Result<String, String> {
     let Some(rows) = recording.table("ops", from, to).filter(|rows| !rows.is_empty()) else {
         return Err("no tagged instructions were recorded: run with --set profiling.ops=true, on an AMD processor, with the kernel helper".to_owned());
     };
-    let def = recording.facts.get("ops");
-    let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+    let get = |name: &str| recording.column("ops", &rows, name);
     let (frames, retires, latencies, flags) = (get("frame"), get("retire"), get("latency"), get("flags"));
     let symbols = recording.symbols();
     let mut by: HashMap<u32, Row> = HashMap::new();

@@ -1,32 +1,14 @@
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use pengvin_probe::Mutex;
 
 use pengvin_gpu::vk::host::nvidia_target;
+use pengvin_probe::Mutex;
 use pengvin_shader::ShaderStage;
 use pengvin_shader::harness::corpus::{Stage, stages};
 use pengvin_shader::spirv::{program_id, uniform_w64_census};
 
-fn spirv_val(bytes: &[u8]) -> &'static str {
-    let Ok(mut child) = Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return "no-spirv-val";
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(bytes);
-    }
-    match child.wait() {
-        Ok(s) if s.success() => "valid",
-        _ => "INVALID",
-    }
-}
+#[path = "support/spirv.rs"]
+mod spv;
 
 struct Out {
     line: String,
@@ -39,7 +21,7 @@ fn run(id: u32, pipelines: usize, s: &Stage, validate: bool, spv_out: Option<&Pa
     o.target = nvidia_target();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| uniform_w64_census(&s.code, &o)));
     let (path, refused, cond, yields, offsets, shape, hif, hy, val, err) = match r {
-        Err(_) => ("panic", "", "", String::new(), String::new(), String::new(), 0, 0, "-", "panic".to_string()),
+        Err(_) => ("panic", "", String::new(), String::new(), String::new(), String::new(), 0, 0, "-", "panic".to_string()),
         Ok((out, c)) => {
             let mut by: BTreeMap<&str, usize> = BTreeMap::new();
             for (_, why) in &c.refused_arm_yields {
@@ -59,7 +41,12 @@ fn run(id: u32, pipelines: usize, s: &Stage, validate: bool, spv_out: Option<&Pa
                     if let Some(dir) = spv_out {
                         let _ = std::fs::write(dir.join(format!("{id:08x}.spv")), &bytes);
                     }
-                    (if validate { spirv_val(&bytes) } else { "-" }, "-".to_string())
+                    let val = match validate.then(|| spv::validate(&bytes)) {
+                        None => "-",
+                        Some(Ok(())) => "valid",
+                        Some(Err(_)) => "INVALID",
+                    };
+                    (val, "-".to_string())
                 }
                 Err(e) => ("-", format!("{e}").replace(['\t', '\n'], " ")),
             };
@@ -79,7 +66,7 @@ fn run(id: u32, pipelines: usize, s: &Stage, validate: bool, spv_out: Option<&Pa
         line: format!(
             "{id:08x}\t{pipelines}\t{stage}\t{path}\t{}\t{}\t{}\t{}\t{}\t{hif}\t{hy}\t{val}\t{err}\t{}",
             dash(refused),
-            dash(cond),
+            dash(&cond),
             dash(&yields),
             dash(&offsets),
             dash(&shape),
@@ -104,6 +91,10 @@ fn main() {
     let validate = args.iter().any(|a| a == "--validate");
     let compute = args.iter().any(|a| a == "--compute");
     let spv_out = flag("--spv-out").map(PathBuf::from);
+    if validate && let Err(e) = spv::validator() {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
     if let Some(d) = &spv_out {
         std::fs::create_dir_all(d).expect("spv-out dir");
     }

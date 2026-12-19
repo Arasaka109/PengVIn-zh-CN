@@ -1,4 +1,4 @@
-use super::dead_code::{PURE, instructions};
+use super::module::{Owners, UNREAD, instructions, pure, rewrite};
 use super::ops::*;
 use std::ops::Range;
 
@@ -14,15 +14,12 @@ fn inputs(op: u32, n: usize) -> Option<Range<usize>> {
         OP_FUNCTION | OP_FUNCTION_END | OP_LABEL | OP_SELECTION_MERGE | OP_LOOP_MERGE
         | OP_BRANCH => 0..0,
         OP_PHI | OP_COPY_OBJECT => 2..n,
-        _ if PURE.contains(&op) => 2..n,
+        _ if pure(op) & UNREAD != 0 => 2..n,
         _ => return None,
     })
 }
 
-pub(super) fn simplify_module(
-    words: &mut Vec<u32>,
-    mut owners: Option<&mut Vec<super::op_tally::Key>>,
-) {
+pub(super) fn simplify_module(words: &mut Vec<u32>, mut owners: Owners<'_>) {
     for _ in 0..8 {
         if !simplify_once(words, owners.as_deref_mut()) {
             break;
@@ -30,7 +27,7 @@ pub(super) fn simplify_module(
     }
 }
 
-fn simplify_once(words: &mut Vec<u32>, owners: Option<&mut Vec<super::op_tally::Key>>) -> bool {
+fn simplify_once(words: &mut Vec<u32>, owners: Owners<'_>) -> bool {
     let insts = instructions(words);
     let mut replace = vec![0u32; words[3] as usize];
     let mut branches = Vec::new();
@@ -108,139 +105,28 @@ fn simplify_once(words: &mut Vec<u32>, owners: Option<&mut Vec<super::op_tally::
         return false;
     }
     let mut branches = branches.into_iter().peekable();
-    let mut write = 5;
-    let mut kept = 0;
-    let mut owners = owners;
-    for (k, &(at, op, len)) in insts.iter().enumerate() {
-        if (matches!(op, OP_PHI | OP_COPY_OBJECT) && replace[words[at + 2] as usize] != 0)
-            || (op == OP_NAME && replace[words[at + 1] as usize] != 0)
+    rewrite(words, owners, &insts, |k, inst| {
+        let op = inst[0] & 0xffff;
+        if (matches!(op, OP_PHI | OP_COPY_OBJECT) && replace[inst[2] as usize] != 0)
+            || (op == OP_NAME && replace[inst[1] as usize] != 0)
             || branches.peek() == Some(&k)
         {
-            continue;
+            return 0;
         }
         if branches.next_if(|&merge| merge + 1 == k).is_some() {
-            let target = words[at + 2];
-            words[write] = (2 << 16) | OP_BRANCH;
-            words[write + 1] = target;
-            write += 2;
-        } else {
-            if let Some(range) = inputs(op, len - 1) {
-                for word in &mut words[at + 1..at + len][range] {
-                    let id = replace[*word as usize];
-                    if id != 0 {
-                        *word = id;
-                    }
+            inst[0] = (2 << 16) | OP_BRANCH;
+            inst[1] = inst[2];
+            return 2;
+        }
+        if let Some(range) = inputs(op, inst.len() - 1) {
+            for word in &mut inst[1..][range] {
+                let id = replace[*word as usize];
+                if id != 0 {
+                    *word = id;
                 }
             }
-            words.copy_within(at..at + len, write);
-            write += len;
         }
-        if let Some(keys) = owners.as_deref_mut() {
-            keys[kept] = keys[k];
-        }
-        kept += 1;
-    }
-    words.truncate(write);
-    if let Some(keys) = owners {
-        keys.truncate(kept);
-    }
+        inst.len()
+    });
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn count_op(words: &[u32], op: u32) -> usize {
-        instructions(words)
-            .into_iter()
-            .filter(|&(_, o, _)| o == op)
-            .count()
-    }
-
-    #[test]
-    fn simplifies_trivial_phi_copy_and_identical_selection_merge() {
-        // Minimal valid-header SPIR-V module with:
-        // - OpConstantTrue (id 4)
-        // - OpConstant (id 5) = 42
-        // - OpSelectionMerge %merge None; OpBranchConditional %4 %merge %merge
-        // - %merge: OpPhi %u32 %phi (%5 %entry) -> %5
-        // - OpSelect %u32 %sel %4 %phi %phi -> %5
-        // - OpCopyObject %u32 %copy %sel -> %5
-        let mut words = vec![
-            0x07230203,
-            0x00010000,
-            0,
-            16,
-            0,
-            // OpTypeVoid %1
-            (2 << 16) | 19,
-            1,
-            // OpTypeFunction %2 %1
-            (3 << 16) | 33,
-            2,
-            1,
-            // OpTypeBool %3
-            (2 << 16) | 20,
-            3,
-            // OpConstantTrue %3 %4
-            (3 << 16) | OP_CONSTANT_TRUE,
-            3,
-            4,
-            // OpTypeInt %6 32 0
-            (4 << 16) | 21,
-            6,
-            32,
-            0,
-            // OpConstant %6 %5 42
-            (4 << 16) | 43,
-            6,
-            5,
-            42,
-            // OpFunction %1 %7 0 %2
-            (5 << 16) | OP_FUNCTION,
-            1,
-            7,
-            0,
-            2,
-            // OpLabel %8 (entry)
-            (2 << 16) | 248,
-            8,
-            // OpSelectionMerge %9 0
-            (3 << 16) | OP_SELECTION_MERGE,
-            9,
-            0,
-            // OpBranchConditional %4 %9 %9
-            (4 << 16) | OP_BRANCH_CONDITIONAL,
-            4,
-            9,
-            9,
-            // OpLabel %9 (merge)
-            (2 << 16) | 248,
-            9,
-            // OpPhi %6 %10 %5 %8
-            (5 << 16) | OP_PHI,
-            6,
-            10,
-            5,
-            8,
-            // OpCopyObject %6 %12 %10
-            (4 << 16) | OP_COPY_OBJECT,
-            6,
-            12,
-            10,
-            // OpReturn
-            (1 << 16) | 253,
-            // OpFunctionEnd
-            (1 << 16) | OP_FUNCTION_END,
-        ];
-
-        simplify_module(&mut words, None);
-
-        assert_eq!(count_op(&words, OP_SELECTION_MERGE), 0);
-        assert_eq!(count_op(&words, OP_BRANCH_CONDITIONAL), 0);
-        assert_eq!(count_op(&words, OP_BRANCH), 1);
-        assert_eq!(count_op(&words, OP_PHI), 0);
-        assert_eq!(count_op(&words, OP_COPY_OBJECT), 0);
-    }
 }

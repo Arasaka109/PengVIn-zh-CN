@@ -1,4 +1,6 @@
-use super::cfg::{self, BasicBlock, Cfg, Terminator};
+use crate::spirv::cfg::Cond;
+use super::cfg::{BasicBlock, Cfg, Terminator};
+use crate::gfx10::effects::{self, Sgprs};
 use super::{ShaderOptions, ShaderStage};
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 
@@ -8,7 +10,7 @@ struct Fetch {
     offset: u8,
     descriptor: u8,
     remaining: u8,
-    scratch: [bool; 128],
+    scratch: Sgprs,
 }
 
 fn scalar(reg: u8) -> Operand {
@@ -22,7 +24,7 @@ fn sop(i: &Instruction, name: &str, reg: u8, operands: &[Operand]) -> bool {
 
 fn fetch(block: &BasicBlock, wide: bool) -> Option<Fetch> {
     use Operand::{Const, Literal, Scalar};
-    let Terminator::Branch { cond_op: "s_cbranch_scc1", taken, not_taken } = block.term else {
+    let Terminator::Branch { cond_op: Cond::Op("s_cbranch_scc1"), taken, not_taken } = block.term else {
         return None;
     };
     let ops = &block.insts;
@@ -93,17 +95,17 @@ fn fetch(block: &BasicBlock, wide: bool) -> Option<Fetch> {
             return None;
         }
     }
-    let mut scratch = [false; 128];
-    for s in [key, ptr, ptr + 1, d, d + 1, d + 2, d + 3] {
-        scratch[s as usize] = true;
-    }
-    if scratch[heap as usize] || scratch[remaining as usize] || heap == remaining {
+    let scratch = Sgprs::pair(key, false)
+        .or(Sgprs::pair(ptr, true))
+        .or(Sgprs::pair(d, true))
+        .or(Sgprs::pair(d + 2, true));
+    if scratch.has(heap as usize) || scratch.has(remaining as usize) || heap == remaining {
         return None;
     }
     Some(Fetch { index, heap, offset, descriptor: d, remaining, scratch })
 }
 
-fn intervening_writes(i: &Instruction, inputs: &[bool; 256]) -> Option<[bool; 128]> {
+fn intervening_writes(i: &Instruction, inputs: &[bool; 256]) -> Option<Sgprs> {
     let name = i.name()?;
     let fields = i.fields(false);
     if !matches!(fields, Fields::Valu(_))
@@ -131,9 +133,7 @@ fn intervening_writes(i: &Instruction, inputs: &[bool; 256]) -> Option<[bool; 12
     {
         return None;
     }
-    let mut written = [false; 128];
-    cfg::collect_liveness_rw(i, &fields, name, false, &mut [false; 128], &mut written);
-    Some(written)
+    Some(effects::sgprs(&fields, name, false).write)
 }
 
 struct Pair {
@@ -148,7 +148,7 @@ fn pair(cfg: &Cfg, first: usize) -> Option<Pair> {
     let wide = fetch(&blocks[first], true)?;
     let before = &blocks[first.checked_sub(1)?];
     let guard = blocks.get(first + 1)?;
-    let Terminator::Branch { cond_op: "s_cbranch_scc0", taken, .. } = guard.term else {
+    let Terminator::Branch { cond_op: Cond::Op("s_cbranch_scc0"), taken, .. } = guard.term else {
         return None;
     };
     let setup = blocks.get(taken)?;
@@ -183,7 +183,7 @@ fn pair(cfg: &Cfg, first: usize) -> Option<Pair> {
         }
     }
     let test =
-        guard.insts.iter().rev().find(|i| cfg::inst_writes_scc(i.name().unwrap_or_default()))?;
+        guard.insts.iter().rev().find(|i| crate::gfx10::effects::writes_scc(i.name().unwrap_or_default()))?;
     if test.name()? != "s_bitcmp0_b32" {
         return None;
     }
@@ -195,8 +195,8 @@ fn pair(cfg: &Cfg, first: usize) -> Option<Pair> {
     let saved = restore.words[0] as u8;
     if saved >= 106
         || flag >= 106
-        || wide.scratch[saved as usize]
-        || wide.scratch[flag as usize]
+        || wide.scratch.has(saved as usize)
+        || wide.scratch.has(flag as usize)
         || [saved, flag].contains(&wide.remaining)
     {
         return None;
@@ -204,12 +204,11 @@ fn pair(cfg: &Cfg, first: usize) -> Option<Pair> {
     let start = before.insts.iter().rposition(|i| i.words == restore.words)?;
     let mut armed = false;
     for i in &before.insts[start + 1..] {
-        let mut s = [false; 128];
-        cfg::collect_liveness_rw(i, &i.fields(false), i.name()?, false, &mut [false; 128], &mut s);
-        if s[126] || s[saved as usize] {
+        let s = effects::sgprs(&i.fields(false), i.name()?, false).write;
+        if s.has(126) || s.has(saved as usize) {
             return None;
         }
-        if s[wide.remaining as usize] {
+        if s.has(wide.remaining as usize) {
             armed = sop(i, "s_mov_b32", wide.remaining, &[scalar(126)]);
         }
     }
@@ -223,30 +222,31 @@ fn pair(cfg: &Cfg, first: usize) -> Option<Pair> {
     inputs[wide.offset as usize] = true;
     for i in guard.insts.iter().chain(&setup.insts) {
         let s = intervening_writes(i, &inputs)?;
-        if s[126] {
+        if s.has(126) {
             if i != restore {
                 return None;
             }
             restored = true;
         }
-        if s[narrow.remaining as usize] {
+        if s.has(narrow.remaining as usize) {
             ready = restored && sop(i, "s_mov_b32", narrow.remaining, &[scalar(126)]);
         }
-        if s[wide.heap as usize] || s[flag as usize] || s[saved as usize] {
+        if s.has(wide.heap as usize) || s.has(flag as usize) || s.has(saved as usize) {
             return None;
         }
     }
     if !ready {
         return None;
     }
-    let (live, _, _, _) = cfg.compute_sgpr_liveness(false, |_, _, _| {});
-    if narrow.scratch.iter().zip(live.get(second + 1)?).any(|(&writes, &used)| writes && used) {
+    let (live, _) = cfg.compute_sgpr_liveness(false);
+    let needed = live.get(second + 1)?.regs;
+    if narrow.scratch.overlaps(needed) {
         return None;
     }
     Some(Pair { first, second, test: test.clone(), descriptor: wide.descriptor })
 }
 
-pub(super) fn fuse(cfg: &mut Cfg, opts: &ShaderOptions) {
+pub(super) fn fuse(cfg: &mut std::borrow::Cow<'_, Cfg>, opts: &ShaderOptions) {
     if opts.stage != ShaderStage::Compute
         || opts.wave64
         || !opts.target.fast_shaders
@@ -269,6 +269,7 @@ pub(super) fn fuse(cfg: &mut Cfg, opts: &ShaderOptions) {
     else {
         return;
     };
+    let cfg = cfg.to_mut();
     let mut later = cfg.blocks[second].insts.split_off(13);
     let tail = &mut cfg.blocks[second];
     tail.insts.clear();
@@ -303,5 +304,5 @@ pub(super) fn fuse(cfg: &mut Cfg, opts: &ShaderOptions) {
     cuts[first] = vec![17, 19];
     cfg.split_blocks(cuts);
     cfg.blocks[first].term =
-        Terminator::Branch { cond_op: "s_cbranch_scc1", taken: first + 2, not_taken: first + 1 };
+        Terminator::Branch { cond_op: Cond::Op("s_cbranch_scc1"), taken: first + 2, not_taken: first + 1 };
 }

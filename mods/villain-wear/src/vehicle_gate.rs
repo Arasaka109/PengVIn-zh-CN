@@ -3,12 +3,12 @@
 //! published as an atomic fact; the overlay thread checks it (overlay.rs, the single open path SINK.take_toggle, which
 //! F3 and the RB + D-pad Left chord both feed). No native for "entering/exiting" is used: none is verified in our
 //! docs, so the fact flips when the title reports the ped in the vehicle.
-//! Native: hash, layout and citation are fur_hostility.rs's (nat::IS_PED_IN_ANY_VEHICLE, natives-verified-1.0.2.1.md:279).
+//! Native: hash, layout and citation are fur_hostility::natives's (IS_PED_IN_ANY_VEHICLE, natives-verified-1.0.2.1.md:279).
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
+use crate::ambient as nv;
 use crate::vehicle_gate_logic as vg;
-use crate::vise_link::invoke;
 
 const SCAN_MS: u64 = 100;
 
@@ -36,18 +36,15 @@ pub fn tick() {
         return;
     }
     NEXT.store(now + SCAN_MS, Relaxed);
-    if crate::preview_copy::base() == 0 || !crate::vise_link::attached() || crate::gate_feed::SHUTDOWN.load(Relaxed) {
-        return;
-    }
-    if crate::model_swap::BUSY.load(Relaxed) {
+    if crate::stopping() || !nv::ready() {
         return; // keep the last fact; it goes stale into unknown
     }
-    let me = match crate::guard::guarded(|| invoke(crate::fur_hostility::PLAYER_PED_ID, &[])) {
-        Ok(Some(r)) if (r[0] | r[1]) != 0 => (r[0], r[1]),
-        _ => return publish(vg::UNKNOWN, now),
-    };
-    let code = match crate::guard::guarded(|| invoke(crate::fur_hostility::IS_PED_IN_ANY_VEHICLE, &[me.0, me.1, 0, 0, 0])) {
-        Ok(Some(r)) => if r[0] as u32 != 0 { vg::IN_VEHICLE } else { vg::ON_FOOT },
+    let code = match nv::player_ped() {
+        Ok(Some(me)) => match nv::in_any_vehicle(me) {
+            Ok(true) => vg::IN_VEHICLE,
+            Ok(false) => vg::ON_FOOT,
+            Err(_) => vg::UNKNOWN,
+        },
         _ => vg::UNKNOWN,
     };
     publish(code, now);

@@ -22,12 +22,11 @@ mod overlay;
 mod probe;
 mod probe_live;
 #[allow(dead_code)]
+mod fitting;
 mod probe_logic;
 mod parlor_logic;
 mod parlor;
 mod gate_feed;
-mod live_world;
-mod studio_link;
 mod wears;
 mod pswap;
 mod wears_logic;
@@ -78,7 +77,6 @@ mod appearance_logic;
 mod photo_spot_logic;
 mod cam_frame;
 mod vise_link;
-mod runtime;
 mod dropped;
 #[allow(dead_code)]
 mod recolor_logic;
@@ -92,6 +90,8 @@ mod eye_colour;
 mod addon_host;
 mod furry_aggro;
 mod furry_aggro_logic;
+mod nat;
+mod ambient;
 mod fur_hostility;
 mod vehicle_gate;
 mod vehicle_gate_logic;
@@ -136,7 +136,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cac_core::{BaseTable, Catalog, SlotBook};
+use cac_core::{BaseTable, Catalog};
 use pengvin_mod::input::Pad;
 use pengvin_mod::{Host, LogLevel, NativeMod};
 
@@ -325,7 +325,6 @@ pub(crate) fn has_hat_hair(item: u32) -> bool {
 
 const STYLES_FILE: &str = "villain-wear-styles.tsv";
 const MAX_CATALOG_BYTES: u64 = 24 * 1024 * 1024;
-const MAX_SLOTS_BYTES: u64 = 2 * 1024 * 1024;
 
 fn read_small(path: &Path, max: u64) -> Result<String, String> {
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
@@ -364,20 +363,6 @@ pub(crate) fn local_timestamp() -> String {
 
 /// Model menu "dress as": names the story cast id for the played lead in `protagonist-swap.ini`, which the built-in
 /// Protagonist Swap (`pswap`) reads again every second.
-/// Protagonist Swap's file with `lead` (`lucia` / `jason`) as the person of `key` on that person's own body (applies at
-/// the save-load under way: a character of the other body worn by a model change, owner 12-16).
-pub(crate) fn protag_swap_body_theirs(lead: &str, key: u64) -> Result<(), String> {
-    if !PROTAG_SWAP_LOADED.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("Protagonist Swap is not loaded".into());
-    }
-    let lead_index = match lead {
-        "lucia" => 0,
-        "jason" => 1,
-        _ => return Err(format!("unknown lead `{lead}`")),
-    };
-    crate::pswap::settings::set_person_body_theirs(lead_index, key)
-}
-
 pub(crate) fn protag_swap_dress(id: Option<&str>) -> Result<&'static str, String> {
     use std::sync::atomic::Ordering::Relaxed;
     if !PROTAG_SWAP_LOADED.load(Relaxed) {
@@ -431,10 +416,12 @@ pub(crate) fn read_data_or_builtin(name: &str, max: u64) -> Option<String> {
     }
     if name == STYLES_FILE {
         static STYLES_ZLIB: &[u8] = include_bytes!("../data/villain-wear-styles.tsv.zlib");
-        if let Some(raw) = cac_body_pure::iris_bc7::zlib_inflate(STYLES_ZLIB, 2_527_945) {
-            if let Ok(text) = String::from_utf8(raw) {
-                return Some(text);
-            }
+        const SIZE: usize = 2_527_945;
+        if let Ok(raw) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(STYLES_ZLIB, SIZE)
+            && raw.len() == SIZE
+            && let Ok(text) = String::from_utf8(raw)
+        {
+            return Some(text);
         }
     }
     builtin_data(name).map(str::to_owned)
@@ -472,7 +459,7 @@ pub(crate) fn log(line: &str) {
     let mut text = format!("{}  {line}", local_timestamp());
     // the file is written by its own thread: a game-thread hook that logs never waits on a file open (a Windows
     // virus scan can make that milliseconds); without the thread the line is written here as before
-    if let Some(tx) = LOG_TX.get_or_init(start_log_writer) {
+    if let Some(tx) = LOG_TX.get_or_init(|| spawn_appender("villain-wear-log", "villain-wear.log", std::time::Duration::ZERO)) {
         match tx.send(text) {
             Ok(()) => return,
             Err(back) => text = back.0,
@@ -483,11 +470,10 @@ pub(crate) fn log(line: &str) {
 
 static LOG_TX: OnceLock<Option<std::sync::mpsc::Sender<String>>> = OnceLock::new();
 
-/// The `villain-wear.log` writer: lines that arrive together go out in one open and write.
-fn start_log_writer() -> Option<std::sync::mpsc::Sender<String>> {
+fn spawn_appender(thread: &str, file: &'static str, pause: std::time::Duration) -> Option<std::sync::mpsc::Sender<String>> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::Builder::new()
-        .name("villain-wear-log".into())
+        .name(thread.into())
         .spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 while let Ok(first) = rx.recv() {
@@ -495,7 +481,10 @@ fn start_log_writer() -> Option<std::sync::mpsc::Sender<String>> {
                     while let Ok(more) = rx.try_recv() {
                         batch.push(more);
                     }
-                    append_beside("villain-wear.log", &batch);
+                    append_beside(file, &batch);
+                    if !pause.is_zero() {
+                        std::thread::park_timeout(pause);
+                    }
                 }
             }));
         })
@@ -595,14 +584,6 @@ fn load_catalog() -> Catalog {
     all
 }
 
-fn load_slots() -> SlotBook {
-    let Some(path) = beside_read("cac-outfits.txt") else { return SlotBook::new() };
-    read_small(&path, MAX_SLOTS_BYTES)
-        .ok()
-        .and_then(|text| SlotBook::parse(&text).ok())
-        .unwrap_or_default()
-}
-
 /// True while the Wear studio owns input (the menu is open).
 pub fn studio_open() -> bool {
     input::hooks::studio_open()
@@ -624,10 +605,10 @@ pub(crate) fn finish_startup_after_addons() {
     if let Some(data_dir) = DATA_DIR.get() {
         addon_host::init_registered_addons(data_dir);
     }
-    let rt = runtime::start(load_catalog(), load_slots());
-    let _ = CATALOG.set(rt.catalog.clone());
+    let catalog = std::sync::Arc::new(load_catalog());
+    let _ = CATALOG.set(catalog.clone());
     dropped::load();
-    overlay::start(rt.catalog.clone());
+    overlay::start(catalog);
     let cfg = read_render_cfg();
     let (probe_cfg, _) = probe_logic::ProbeConfig::parse(&cfg);
     anim_play::configure(&cfg, probe_cfg.preview_copy);
@@ -698,12 +679,7 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
     if wears_logic::parse_flag(&cfg, "probe") {
         probe::start(game);
     }
-    if wears_logic::parse_flag(&cfg, "gate_feed") {
-        gate_feed::start(game);
-    }
-    if wears_logic::parse_flag(&cfg, "studio_adapter") {
-        gate_feed::start_adapter(game);
-    }
+    gate_feed::start(game, wears_logic::parse_flag(&cfg, "gate_feed"), wears_logic::parse_flag(&cfg, "studio_adapter"));
 
     if frame_hook_on && frame::code_ready(game) {
         match frame::install(game) {
@@ -718,12 +694,7 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
         }
     }
 
-    let script_host_off = cfg.lines().any(|line| {
-        let line = line.split('#').next().unwrap_or("").trim();
-        line.split_once('=').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("script_host") && v.trim().eq_ignore_ascii_case("off")
-        })
-    });
+    let script_host_off = cfg.lines().any(|line| probe_logic::config_value(line, "script_host").is_some_and(|v| v.eq_ignore_ascii_case("off")));
     if script_host_off {
         log("vise_link: script host off (script_host = off in villain-wear-render.txt)");
     } else {

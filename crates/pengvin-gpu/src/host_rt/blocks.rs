@@ -330,11 +330,11 @@ pub(crate) enum Placement {
     Identity { straddle: bool },
 }
 
-pub(crate) fn place(rehydrate: bool, in_place_mode: bool, found: Found) -> Placement {
+pub(crate) fn place(rehydrate: bool, in_place_mode: bool, found: impl FnOnce() -> Found) -> Placement {
     if rehydrate || !in_place_mode {
         return Placement::Pool;
     }
-    match found {
+    match found() {
         Found::Made { va } => Placement::Block { va },
         Found::Straddle => Placement::Identity { straddle: true },
         Found::Outside | Found::Unmade => Placement::Identity { straddle: false },

@@ -201,7 +201,7 @@ fn named(words: &[u32; 8]) -> Option<Named> {
     }
     match held(words) {
         Held::Tsharp => {
-            let base = u64::from(words[0]) << 8 | u64::from(words[1] & 0xff) << 40;
+            let base = super::descriptors::native::decode_tsharp_base_va([words[0], words[1]]);
             return (base != 0).then_some(Named::Image(base));
         }
         Held::ImageHandle => return None,

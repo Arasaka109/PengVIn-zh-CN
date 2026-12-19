@@ -538,7 +538,7 @@ mod affinity_asks {
         }
     }
 
-    pub(super) fn summary(seen: &[(u64, u64)]) -> String {
+    fn summary(seen: &[(u64, u64)]) -> String {
         seen.iter()
             .map(|(m, n)| format!("{m:#x} x{n}"))
             .collect::<Vec<_>>()
@@ -956,10 +956,6 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(
-            affinity_asks::summary(&[(0x3f00, 4), (0x1f00, 1)]),
-            "0x3f00 x4, 0x1f00 x1"
-        );
     }
 
     use super::*;

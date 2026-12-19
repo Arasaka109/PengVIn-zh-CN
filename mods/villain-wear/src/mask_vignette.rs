@@ -31,14 +31,7 @@ use crate::vise_link::invoke;
 /// Per-item overrides beside the DLL (optional): `hex_item class`, class mascot / gas / full / ski / ski_slot / none.
 pub const OVERRIDE_FILE: &str = "villain-wear-mask-vignette.tsv";
 
-mod nat {
-    // VISE 0.4.0 profile natives.1.0.2.1.json (all present); see findings/DM-mask-vignette.md for each one's evidence
-    pub const IS_IN_FULL_FIRST_PERSON_MODE: u64 = 0x6BA5_5EF6_A2A1_54F5; // () -> bool
-    pub const IS_GAMEPLAY_CAM_RENDERING: u64 = 0xB7CB_1BED_799F_158E; // () -> bool
-    pub const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2; // () -> bool
-    pub const IS_SCREEN_FADED_OUT: u64 = 0x20D0_07B8_0AB8_D37F; // () -> bool
-    pub const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A_64F3_8E2B_40A7; // () -> bool (as furry_aggro)
-}
+use crate::nat;
 
 static TABLE: OnceLock<Table> = OnceLock::new();
 /// The last facts and when they were read (`now_ms`).

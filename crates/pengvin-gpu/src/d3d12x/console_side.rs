@@ -56,10 +56,6 @@ impl ConsoleSide for D3d12x {
         sync::hold(cmd, thing);
     }
 
-    fn retire_submitted(&self, thing: Box<dyn Send>) {
-        sync::retire_submitted(thing);
-    }
-
     fn retire_since(&self, thing: Box<dyn Send>, born: u64) {
         sync::retire_since(thing, born);
     }

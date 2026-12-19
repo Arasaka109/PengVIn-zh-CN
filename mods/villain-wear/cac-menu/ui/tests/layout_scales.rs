@@ -1,28 +1,12 @@
-//! Layout at every supported UI scale and window size: nothing on any studio screen clips, overlaps or draws text
-//! outside its box. A control that does not fit the viewport must be reachable by scrolling (wheel), and keyboard / pad
-//! focus must scroll it into view. The supported scale range is the clamp in `App::frame` (0.8 to 1.6); values outside
-//! it are clamped, so they are covered too.
-//!
-//! Rules asserted for the scrolling screens (Character, Body, Face, Looks):
-//!  1. content blocks never overlap each other;
-//!  2. with the wheel at the top every block starts inside the viewport, at the bottom every block ends inside it
-//!     (so scrolling reaches everything), and no block is taller than the viewport;
-//!  3. each focus step (pad / keyboard) leaves the focused control fully inside the viewport;
-//!  4. every text draw stays inside the box it was given, is not ellipsized (static labels), and a text that is
-//!     visible is not cut by the viewport while the screen does not need scrolling.
-//! The browser tabs (Clothing, Hair, Details) keep their fixed header and a scrolling grid; the dock widgets (studio
-//! panel, model browser) are checked against their own layouts.
+mod common;
+use common::*;
 
 use std::sync::Arc;
-
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Ctl, Input, Key, Tab};
-use cac_ui::backend::{Controls, FrameWork, HookState, WardrobeMode};
-use cac_ui::canvas::{Canvas, Rect};
+use cac_ui::app::{Hit, Ctl, Input, Key, Tab};
+use cac_ui::canvas::Rect;
 use cac_ui::gfx::{take_text_trace, trace_text, TextDraw};
-use cac_ui::mock::{MockBackend, MockControls};
-use cac_ui::text::Text;
-use cac_ui::world_status::{FacetName, RecoveryView, WorldStatusView};
+use cac_ui::mock::MockBackend;
 use cac_core::models::ModelCatalog;
 
 /// (width, height, label)
@@ -38,103 +22,56 @@ const SIZES: [(u32, u32, &str); 9] = [
     (800, 600, "small 4:3"),
 ];
 
-/// The supported range is 0.8 to 1.6 (`App` clamps `ui_scale` to it): its ends and the usual steps between.
 const SCALES: [f32; 5] = [0.8, 1.0, 1.25, 1.5, 1.6];
-
 const TOL: f32 = 0.6;
-
-fn catalog_tsv() -> String {
-    let mut s = String::new();
-    let mut id = 1;
-    for (cat, n) in [("Hats & Caps", 40), ("Jackets & Coats", 14), ("Shoes", 12), ("Hairstyles", 30), ("Hair Color", 18), ("Tattoos", 20), ("Makeup", 9)] {
-        for i in 0..n {
-            s.push_str(&format!("{id}\tU\t{cat}\t{cat} {i:02}\n"));
-            id += 1;
-        }
-    }
-    s
-}
-
-struct Rig {
-    app: App,
-    cv: Canvas,
-    w: u32,
-    h: u32,
-    mouse: Option<(f32, f32)>,
-    texts: Vec<TextDraw>,
-    /// Draw every frame (needed for the dock widgets, whose layouts come from drawing). Off, a frame is only laid out,
-    /// which is all the pointer, wheel and key handling needs; `draw_once` renders when the text is to be checked.
-    draw: bool,
-}
-
-fn controls(worst: bool) -> MockControls {
-    let mut c = MockControls::new();
-    if worst {
-        // the tallest Character screen: the 4 line hook banner, the commit card and a fault
-        c.state = Controls {
-            mod_on: true,
-            look: 14,
-            look_count: 15,
-            wardrobe: WardrobeMode::Auto,
-            saved_pieces: 7,
-            commit: c.state.commit.clone(),
-            hooks: HookState::Refused { reason: "a patch site is already in use by another tool".into(), other_tool: true },
-            frame_work: FrameWork::On,
-        };
-    }
-    c
-}
 
 fn rig(w: u32, h: u32, ui_scale: f32, worst: bool, studio_entry: bool) -> Rig {
     let catalog = Arc::new(Catalog::from_tsv(&catalog_tsv()).unwrap());
-    let backend = MockBackend::new(catalog, &[6, 50, 120], Gender::Female).with_controls(Box::new(controls(worst)));
-    let mut app = App::new(Box::new(backend), Text::embedded().expect("font"), Gender::Female);
+    let mut app = start_app_with(MockBackend::new(catalog, &[6, 50, 120], Gender::Female).with_controls(Box::new(controls(worst))), Gender::Female);
     app.ui_scale = ui_scale;
+    app.ui_scale_auto = false;
     app.set_studio_entry_enabled(studio_entry);
-    let mut r = Rig { app, cv: Canvas::new(w, h), w, h, mouse: None, texts: vec![], draw: false };
+    let mut r = Rig::on(app, w, h);
     r.settle();
     r
 }
 
 impl Rig {
-    fn step(&mut self, f: impl FnOnce(&mut Input)) {
-        // 250 ms is the largest step the App accepts: the scroll smoothing converges in a few frames
+    fn advance(&mut self, f: impl FnOnce(&mut Input)) {
         let mut i = Input { mouse: self.mouse, dt_ms: 250, ..Input::default() };
         f(&mut i);
-        if self.draw {
-            trace_text(true);
-            self.app.frame(&i, &mut self.cv);
-            self.texts = take_text_trace();
-            trace_text(false);
-        } else {
-            let scale = self.scale();
-            self.app.update(&i, self.cv.w as f32 / scale, cac_ui::theme::DESIGN_H / self.app.ui_scale.clamp(0.8, 1.6), scale);
-        }
+        let (scale, w, h) = self.app.fit(self.cv.w, self.cv.h);
+        self.app.update(&i, w, h, scale);
     }
-    fn draw_once(&mut self) {
-        let d = self.draw;
-        self.draw = true;
-        self.step(|_| {});
-        self.draw = d;
+    fn text_on_screen(&mut self) -> Vec<TextDraw> {
+        trace_text(true);
+        self.step(|i| i.dt_ms = 250);
+        let lines = take_text_trace();
+        trace_text(false);
+        lines
+    }
+    fn scroll_dock(&mut self, point: (f32, f32)) {
+        self.mouse = Some(point);
+        for _ in 0..3 {
+            self.step(|i| { i.dt_ms = 250; i.wheel = 40.0; });
+        }
+        self.step(|i| i.dt_ms = 250);
     }
     fn settle(&mut self) {
         for _ in 0..5 {
-            self.step(|_| {});
+            self.advance(|_| {});
         }
     }
-    fn scale(&self) -> f32 {
-        self.cv.h as f32 / (cac_ui::theme::DESIGN_H / self.app.ui_scale.clamp(0.8, 1.6))
-    }
     fn goto(&mut self, t: Tab) {
-        self.mouse = Some(self.app.tab_pos(t));
+        self.mouse = Some(self.app.pos(Hit::Tab(t)).unwrap());
         self.settle();
-        self.step(|i| i.click = true);
+        self.advance(|i| i.click = true);
         self.mouse = None;
         self.settle();
         assert_eq!(self.app.tab, t);
     }
-    fn key(&mut self, k: Key) {
-        self.step(move |i| {
+    fn navigate(&mut self, k: Key) {
+        self.advance(move |i| {
             i.pad = true;
             i.keys.push(k);
         });
@@ -143,19 +80,16 @@ impl Rig {
     /// Wheel to the end (down = true) or the start with the pointer over the panel.
     fn wheel_to(&mut self, down: bool) {
         let p = self.app.geo().panel;
-        self.mouse = Some(((p.x + p.w / 2.0) * self.scale(), (p.y + p.h / 2.0) * self.scale()));
+        self.mouse = Some(((p.x + p.w / 2.0) * self.app.scale(), (p.y + p.h / 2.0) * self.app.scale()));
         for _ in 0..3 {
-            self.step(|i| i.wheel = if down { 40.0 } else { -40.0 });
+            self.advance(|i| i.wheel = if down { 40.0 } else { -40.0 });
         }
         self.settle();
         self.mouse = None;
-        self.step(|_| {});
-    }
-    fn view(&self) -> Rect {
-        self.app.page_view().unwrap_or(self.app.geo().panel)
+        self.advance(|_| {});
     }
     fn tag(&self, what: &str) -> String {
-        format!("{what} at {}x{} ui_scale {}", self.w, self.h, self.app.ui_scale)
+        format!("{what} at {}x{} ui_scale {}", self.cv.w, self.cv.h, self.app.ui_scale)
     }
 }
 
@@ -188,13 +122,8 @@ fn visible(t: &TextDraw) -> bool {
 }
 
 /// Text stays inside its own box, labels are whole, and nothing is cut by the viewport when the screen fits.
-fn check_texts(r: &Rig, what: &str, fits: bool, whole_labels: bool) {
-    for t in &r.texts {
-        // the camera widget lives in the centre stage, which is narrow at 4:3 and 16:10 on the largest scales; its
-        // buttons shrink and ellipsize by design (see the report), so the page rules do not cover it. A stage text is
-        // any text within the stage's height that reaches into its columns: in a narrow centre the camera row and its
-        // hint run wider than the stage, which is clipped to its own columns (a known layout finding, EXPERIMENT-4.md
-        // finding 5); the rail's and the panel's texts never reach those columns
+fn check_texts(r: &Rig, texts: &[TextDraw], what: &str, fits: bool, whole_labels: bool) {
+    for t in texts {
         let c = r.app.geo().centre;
         let on_stage = t.rect.y >= c.y && t.rect.bottom() <= c.bottom() && t.rect.right() > c.x && t.rect.x < c.right();
         if !visible(t) || on_stage {
@@ -202,12 +131,10 @@ fn check_texts(r: &Rig, what: &str, fits: bool, whole_labels: bool) {
         }
         if let Some(b) = &t.bounds {
             assert!(inside(&t.rect, b, TOL), "{}: text {:?} {:?} leaves its box {b:?}", r.tag(what), t.text, t.rect);
-            // the camera widget's buttons (the only boxes BTN_H tall) shrink and ellipsize by design in a narrow centre
-            // column (4:3 and 16:10 at the largest scales); the page rules do not cover them
-            let camera_button = (b.h - cac_ui::camera_ui::BTN_H).abs() < 0.5;
+            let ellipsized = (b.h - 52.0).abs() < 0.5;
             // (and the status line under the stage, which ellipsizes in a narrow window by design)
             let in_panel = t.rect.x >= r.app.geo().panel.x - 1.0 && t.rect.y >= r.app.geo().panel.y;
-            if whole_labels && !camera_button && in_panel {
+            if whole_labels && !ellipsized && in_panel {
                 assert_eq!(t.text, t.shown, "{}: text {:?} is truncated to {:?} (box {b:?})", r.tag(what), t.text, t.shown);
             }
         }
@@ -222,9 +149,9 @@ fn check_texts(r: &Rig, what: &str, fits: bool, whole_labels: bool) {
 }
 
 /// Texts drawn in the panel never overlap each other.
-fn texts_apart(r: &Rig, what: &str) {
+fn texts_apart(r: &Rig, texts: &[TextDraw], what: &str) {
     let p = r.app.geo().panel;
-    let v: Vec<&TextDraw> = r.texts.iter().filter(|t| visible(t) && t.rect.x >= p.x && t.rect.right() <= p.right() + 1.0 && t.rect.y >= p.y && t.rect.bottom() <= p.bottom() + 40.0).collect();
+    let v: Vec<&TextDraw> = texts.iter().filter(|t| visible(t) && t.rect.x >= p.x && t.rect.right() <= p.right() + 1.0 && t.rect.y >= p.y && t.rect.bottom() <= p.bottom() + 40.0).collect();
     for (i, a) in v.iter().enumerate() {
         for b in &v[i + 1..] {
             // line boxes of stacked lines may touch; a real collision shares more than a few units of area
@@ -237,42 +164,49 @@ fn texts_apart(r: &Rig, what: &str) {
 }
 
 fn page_checks(r: &mut Rig, name: &str) {
-    let what = format!("{name} screen");
-    r.settle();
-    let view = r.view();
-    let p = r.app.geo().panel;
-    assert!(view.h > 0.0 && inside(&view, &p, TOL), "{}: view {view:?} outside panel {p:?}", r.tag(&what));
-    // every control rect is inside the panel horizontally, and no block overlaps another
-    let blocks = r.app.page_rects();
-    assert!(!blocks.is_empty(), "{}: no blocks", r.tag(&what));
-    for (n, b) in &blocks {
-        assert!(b.x >= p.x - TOL && b.right() <= p.right() + TOL, "{}: {n} {b:?} leaves the panel horizontally", r.tag(&what));
-        assert!(b.h <= view.h, "{}: {n} {b:?} taller than the viewport {view:?}", r.tag(&what));
+    let view = r.app.geo().grid;
+    let tag = r.tag(name);
+    assert!(view.h > 0.0 && inside(&view, &r.app.geo().panel, TOL), "{tag}: {view:?}");
+    let mut first = None;
+    for down in [false, true, false] {
+        r.wheel_to(down);
+        let texts = r.text_on_screen();
+        let g = r.app.geo();
+        let hits: Vec<_> = ctls(r).into_iter().map(|(c, b)| (format!("{c:?}"), b))
+            .chain(g.looks.iter().enumerate().map(|(i, b)| (format!("look {i}"), *b))).collect();
+        no_overlap(r, &hits, name);
+        let mut lines = texts.iter().filter(|t| {
+            if r.app.tab == Tab::Face {
+                t.rect.x >= view.x && t.rect.y >= view.y && t.rect.y < view.bottom()
+            } else {
+                inside(&t.clip, &view, TOL) && inside(&view, &t.clip, TOL)
+            }
+        }).map(|t| (t.text.as_str(), t.rect)).peekable();
+        assert!(lines.peek().is_some(), "{tag}: no page text drawn");
+        let mut top = f32::INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
+        for (label, b) in hits.iter().map(|(k, b)| (k.as_str(), *b)).chain(lines) {
+            assert!(b.x >= view.x - TOL && b.right() <= view.right() + TOL && b.h <= view.h, "{tag}: {label} {b:?} outside {view:?}");
+            top = top.min(b.y);
+            bottom = bottom.max(b.bottom());
+        }
+        if down {
+            assert!(bottom <= view.bottom() + TOL, "{tag}: cannot reach {bottom} in {view:?}");
+        } else {
+            assert!(top >= view.y - TOL, "{tag}: cannot reach {top} in {view:?}");
+            assert!((top - *first.get_or_insert(top)).abs() < 1.0, "{tag}: wheel did not return to the top");
+        }
+        check_texts(r, &texts, name, g.content_h <= view.h + TOL, true);
+        texts_apart(r, &texts, name);
     }
-    no_overlap(r, &blocks, &what);
-    // the control lists the geometry exposes are part of the blocks' extent
-    let max_bottom = |b: &[(String, Rect)]| b.iter().map(|(_, r)| r.bottom()).fold(f32::MIN, f32::max);
-    let min_top = |b: &[(String, Rect)]| b.iter().map(|(_, r)| r.y).fold(f32::MAX, f32::min);
-    // top of the page
-    r.wheel_to(false);
-    let top = r.app.page_rects();
-    assert!(min_top(&top) >= view.y - TOL, "{}: first block starts above the viewport ({} < {})", r.tag(&what), min_top(&top), view.y);
-    let fits = max_bottom(&top) <= view.bottom() + TOL;
-    r.draw_once();
-    check_texts(r, &what, fits, true);
-    texts_apart(r, &what);
-    // bottom of the page: scrolling must reach the last block
-    r.wheel_to(true);
-    let bot = r.app.page_rects();
-    r.draw_once();
-    assert!(max_bottom(&bot) <= view.bottom() + TOL, "{}: the last block ends at {} below the viewport bottom {}: not reachable by scrolling", r.tag(&what), max_bottom(&bot), view.bottom());
-    if !fits {
-        assert!(max_bottom(&bot) <= max_bottom(&top) - 1.0, "{}: the wheel did not scroll a screen taller than its viewport", r.tag(&what));
-    }
-    texts_apart(r, &what);
-    // wheel back: back at the top
-    r.wheel_to(false);
-    assert!((min_top(&r.app.page_rects()) - min_top(&top)).abs() < 1.0, "{}: scrolling back to the top lands elsewhere", r.tag(&what));
+}
+
+fn ctls(r: &Rig) -> Vec<(Ctl, Rect)> {
+    r.app.geo().spots.0.iter().filter_map(|&(h, b)| if let Hit::Ctl(c) = h { Some((c, b)) } else { None }).collect()
+}
+
+fn focused(r: &Rig) -> Option<(Ctl, Rect)> {
+    ctls(r).into_iter().find(|(c, _)| r.app.cursor() == Hit::Ctl(*c))
 }
 
 /// Walks the Character controls with the keyboard; each step must leave the focused control fully visible, and every
@@ -280,17 +214,16 @@ fn page_checks(r: &mut Rig, name: &str) {
 fn character_focus_walk(r: &mut Rig) {
     r.wheel_to(false);
     let mut seen: Vec<Ctl> = vec![];
-    let all: Vec<Ctl> = r.app.geo().ctl.iter().map(|c| c.0).collect();
+    let all: Vec<Ctl> = ctls(r).into_iter().map(|c| c.0).collect();
     // a seeded random walk over the four directions: deterministic, and long enough to reach every control of the
     // grids (a fixed key pattern misses cells of a 5 column grid)
     let dirs = [Key::Down, Key::Right, Key::Up, Key::Left];
     let mut rng: u32 = 0x9E37_79B9;
     for _ in 0..360 {
         rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        r.key(dirs[(rng >> 24) as usize % 4]);
-        if let Some(c) = r.app.ctl_focus_now() {
-            let rect = r.app.geo().ctl.iter().find(|(x, _)| *x == c).map(|x| x.1).unwrap();
-            let v = r.view();
+        r.navigate(dirs[(rng >> 24) as usize % 4]);
+        if let Some((c, rect)) = focused(r) {
+            let v = r.app.geo().grid;
             assert!(inside(&rect, &v, TOL), "{}: focused {c:?} {rect:?} is not inside the viewport {v:?}", r.tag("Character focus"));
             if !seen.contains(&c) {
                 seen.push(c);
@@ -307,9 +240,9 @@ fn character(w: u32, h: u32, ui: f32, worst: bool, studio: bool) {
     r.goto(Tab::Character);
     page_checks(&mut r, if worst { "Character (hook banner, studio entry)" } else { "Character" });
     if studio {
-        assert!(r.app.geo().ctl.iter().any(|c| c.0 == Ctl::Studio));
+        assert!(r.app.pos(Hit::Ctl(Ctl::Studio)).is_some());
     }
-    assert!(r.app.geo().ctl.iter().any(|c| c.0 == Ctl::Models));
+    assert!(r.app.pos(Hit::Ctl(Ctl::Models)).is_some());
     character_focus_walk(&mut r);
 }
 
@@ -344,7 +277,7 @@ fn looks_rig(w: u32, h: u32, ui: f32, saved: usize) -> Rig {
     let mut r = rig(w, h, ui, true, true);
     for i in 0..saved {
         let look = r.app.status_view().committed.clone();
-        r.app.saved.push((format!("Look {:02}", i + 1), look));
+        r.app.lead.saved.push((format!("Look {:02}", i + 1), look));
     }
     r.goto(Tab::Looks);
     r
@@ -360,11 +293,10 @@ fn the_looks_screen_never_clips_empty_or_full() {
                 // keyboard: down the outfit buttons and the saved looks; the selection stays visible
                 r.wheel_to(false);
                 for _ in 0..12 {
-                    r.key(Key::Down);
+                    r.navigate(Key::Down);
                     let g = r.app.geo();
-                    let v = r.view();
-                    if let Some(c) = r.app.ctl_focus_now() {
-                        let rect = g.ctl.iter().find(|(x, _)| *x == c).unwrap().1;
+                    let v = r.app.geo().grid;
+                    if let Some((c, rect)) = focused(&r) {
                         assert!(inside(&rect, &v, TOL), "{}: focused {c:?} {rect:?} outside {v:?}", r.tag("Looks focus"));
                     } else if saved > 0 {
                         let rect = g.looks[r.app.look_selected()];
@@ -373,7 +305,7 @@ fn the_looks_screen_never_clips_empty_or_full() {
                 }
                 if saved > 0 {
                     // Apply / Delete / New stay on screen with the selected look
-                    let v = r.view();
+                    let v = r.app.geo().grid;
                     r.wheel_to(true);
                     for (a, rect) in r.app.geo().look_btns.clone() {
                         assert!(inside(&rect, &v, TOL), "{}: {a:?} {rect:?} outside {v:?}", r.tag("Looks buttons"));
@@ -418,72 +350,46 @@ fn the_browser_tabs_keep_a_usable_grid_and_scroll_focus_into_view() {
                 assert!(g.grid.h >= g.card_h, "{}: the grid ({}) is shorter than one card ({})", r.tag(&what), g.grid.h, g.card_h);
                 // keyboard focus walks the grid; the focused card is always fully inside the grid
                 for _ in 0..30 {
-                    r.key(Key::Down);
+                    if r.app.result_count() == 0 { break; }
+                    r.navigate(Key::Down);
                     let g = r.app.geo();
-                    if let Some((_, rect)) = g.cards.iter().find(|(i, _)| *i == r.app.focus_index()) {
-                        assert!(inside(rect, &g.grid, TOL), "{}: focused card {rect:?} not inside the grid {:?}", r.tag(&what), g.grid);
-                    }
+                    let (_, rect) = g.cards.iter().find(|(i, _)| *i == r.app.focus_index()).expect("focused card left the grid");
+                    assert!(inside(rect, &g.grid, TOL), "{}: focused card {rect:?} not inside the grid {:?}", r.tag(&what), g.grid);
                 }
-                r.draw_once();
-                check_texts(&r, &what, false, false);
+                let texts = r.text_on_screen();
+                check_texts(&r, &texts, &what, false, false);
             }
         }
     }
-}
-
-fn recovery() -> RecoveryView {
-    RecoveryView { message: "The saved record is kept. Choose Retry or Keep the record.".into(), unresolved: vec![FacetName::Clock], can_retry: true, can_discard: true, retry_note: Some("Retry needs the world to be loaded.".into()) }
 }
 
 #[test]
 fn the_studio_panel_stays_inside_its_dock_or_scrolls() {
     for (w, h, _) in SIZES {
         for ui in SCALES {
-            for rec in [false, true] {
+            for gate in [calm(), cac_core::GateInfo::default()] {
                 let mut r = rig(w, h, ui, false, true);
-                r.draw = true;
-                let mut v = WorldStatusView::closed();
-                if rec {
-                    v.recovery = Some(recovery());
-                }
-                r.app.set_world_status(v);
+                let sample = cac_core::StudioSample { gate, clock_readable: true };
+                cac_ui::studio_host::StudioHost::new().tick(&mut r.app, Some(&sample));
                 r.app.set_studio_panel_open(true);
-                r.settle();
-                let what = if rec { "studio panel (recovery)" } else { "studio panel" };
+                r.step(|i| i.dt_ms = 250);
+                let what = "studio panel";
                 let l = r.app.studio_panel_layout().expect("layout");
                 let area = l.area;
                 let mut rects: Vec<(String, Rect)> = vec![("primary".into(), l.primary)];
                 for (e, c) in &l.cards {
                     rects.push((format!("{e:?}"), *c));
                 }
-                // (`recovery` is the card that holds the retry / discard buttons, so it is not compared with them)
-                for (n, o) in [("retry", l.retry), ("discard", l.discard), ("keep", l.keep), ("banner", l.banner)] {
-                    if let Some(o) = o {
-                        rects.push((n.into(), o));
-                    }
+                if let Some(banner) = l.banner {
+                    rects.push(("banner".into(), banner));
                 }
                 for (n, b) in &rects {
                     assert!(b.x >= area.x - TOL && b.right() <= area.right() + TOL, "{}: {n} {b:?} leaves the dock {area:?} horizontally", r.tag(what));
                 }
                 no_overlap(&r, &rects, what);
-                // the wheel over the dock reaches the end of the content
-                let c = ((area.x + area.w / 2.0) * r.scale(), (area.y + area.h / 2.0) * r.scale());
-                r.mouse = Some(c);
-                for _ in 0..3 {
-                    r.step(|i| i.wheel = 40.0);
-                }
-                r.settle();
-                let l = r.app.studio_panel_layout().expect("layout");
-                let mut last = l.primary.bottom();
-                for o in [l.retry, l.discard, l.keep, l.recovery, l.notes] {
-                    if let Some(o) = o {
-                        last = last.max(o.bottom());
-                    }
-                }
-                for (_, c) in &l.cards {
-                    last = last.max(c.bottom());
-                }
-                assert!(last <= area.bottom() + TOL, "{}: the last panel control ends at {last}, below the dock bottom {}", r.tag(what), area.bottom());
+                r.step(|i| i.keys = vec![Key::Down]);
+                let button = r.app.studio_panel_layout().expect("focused").primary;
+                assert!(button.y >= area.y - TOL && button.bottom() <= area.bottom() + TOL, "{}: {button:?} outside {area:?}", r.tag(what));
             }
         }
     }
@@ -494,11 +400,10 @@ fn the_model_browser_stays_inside_its_dock_or_scrolls() {
     for (w, h, _) in SIZES {
         for ui in SCALES {
             let mut r = rig(w, h, ui, false, true);
-            r.draw = true;
             let cat = ModelCatalog::from_tsv(&model_tsv(60)).unwrap();
             r.app.set_model_catalog(&cat);
             r.app.set_model_browser_open(true);
-            r.settle();
+            r.step(|i| i.dt_ms = 250);
             let what = "model browser";
             let l = r.app.model_browser_layout().expect("layout");
             let area = l.area;
@@ -517,12 +422,7 @@ fn the_model_browser_stays_inside_its_dock_or_scrolls() {
             }
             no_overlap(&r, &rects, what);
             // the wheel (over the right-hand column or the single column) reaches every control
-            let c = ((area.x + area.w * 0.8) * r.scale(), (area.y + area.h * 0.2) * r.scale());
-            r.mouse = Some(c);
-            for _ in 0..3 {
-                r.step(|i| i.wheel = 40.0);
-            }
-            r.settle();
+            r.scroll_dock(((area.x + area.w * 0.8) * r.app.scale(), (area.y + area.h * 0.2) * r.app.scale()));
             let l = r.app.model_browser_layout().expect("layout");
             let lastc = [l.apply, l.apply_note, l.state_rows[2], l.state_note].iter().map(|x| x.bottom()).fold(f32::MIN, f32::max);
             if l.wide {

@@ -1,13 +1,14 @@
+use crate::spirv::cfg::Cond;
+use crate::gfx10::effects;
 use crate::gfx10::{Fields, Operand};
 
 use super::super::cfg::Terminator::{Branch, End, Jump};
-use super::super::cfg::{BasicBlock, Cfg, Region, collect_sgpr_rw_with_implicit};
+use super::super::cfg::{BasicBlock, Cfg, Region};
 
 const CMPX_GT_U32: u32 = 0x7da8_0102;
 const SAVE_EXEC: u32 = 0xbeea_037e;
 const RESTORE_EXEC: u32 = 0xbefe_036a;
 const VCC: usize = 106;
-const EXEC: usize = 126;
 
 struct Entry {
     branch: usize,
@@ -62,15 +63,10 @@ fn preserves_mask(load: &BasicBlock) -> Option<()> {
     for inst in &load.insts {
         let name = inst.name()?;
         let fields = inst.fields(false);
-        let mut writes = [false; 128];
-        collect_sgpr_rw_with_implicit(&fields, name, false, &mut [false; 128], &mut writes);
-        if writes[EXEC]
-            || name.starts_with("v_cmpx_")
-            || name.contains("saveexec")
-            || name.contains("wrexec")
-        {
+        if effects::exec(inst, &fields, name, false).write {
             return None;
         }
+        let writes = effects::sgprs(&fields, name, false).write;
         let mut copy = None;
         if name == "s_mov_b32"
             && let Fields::Sop {
@@ -83,9 +79,9 @@ fn preserves_mask(load: &BasicBlock) -> Option<()> {
         {
             copy = Some(usize::from(to));
         }
-        for (reg, written) in writes.into_iter().enumerate() {
-            if written {
-                saved[reg] = copy == Some(reg);
+        for (reg, slot) in saved.iter_mut().enumerate() {
+            if writes.has(reg) {
+                *slot = copy == Some(reg);
             }
         }
     }
@@ -109,7 +105,7 @@ pub(in crate::spirv) fn resolve_head(code: &[u8], cfg: &Cfg) -> Option<(usize, R
         0
     } else {
         let Branch {
-            cond_op: "s_cbranch_execz",
+            cond_op: Cond::Op("s_cbranch_execz"),
             taken: 2,
             not_taken: 1,
         } = entry.term
@@ -130,14 +126,14 @@ pub(in crate::spirv) fn resolve_head(code: &[u8], cfg: &Cfg) -> Option<(usize, R
         preserves_mask(load)?;
         head.push(Region::If {
             header: 0,
-            cond_op: "s_cbranch_execz",
+            cond_op: Cond::Op("s_cbranch_execz"),
             then_body: Box::new(Region::Seq(Vec::new())),
             else_body: Some(Box::new(Region::Block(1))),
         });
         2
     };
     let Branch {
-        cond_op: "s_cbranch_execz",
+        cond_op: Cond::Op("s_cbranch_execz"),
         taken,
         not_taken,
     } = blocks[header].term
@@ -174,7 +170,7 @@ pub(in crate::spirv) fn resolve_head(code: &[u8], cfg: &Cfg) -> Option<(usize, R
     }
     head.push(Region::If {
         header,
-        cond_op: "s_cbranch_execz",
+        cond_op: Cond::Op("s_cbranch_execz"),
         then_body: Box::new(Region::Return),
         else_body: None,
     });

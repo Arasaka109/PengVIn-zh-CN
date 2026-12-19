@@ -1,6 +1,25 @@
 #version 460
+#extension GL_EXT_shader_image_load_formatted : require
+
+uint unpack_shadow(uint value, uint scale) {
+    uint raw = value & 63u;
+    return (raw * raw * scale + 1984u) / 3969u;
+}
+
+#ifdef PLAIN
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform readonly uimage2D src;
+layout(binding = 1) uniform writeonly uimage2D dst;
+layout(push_constant) uniform Size { uvec2 extent; } pc;
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(at, pc.extent))) return;
+    uint value = unpack_shadow(imageLoad(src, ivec2(at)).r, 255u);
+    imageStore(dst, ivec2(at), uvec4(value, 0, 0, 0));
+}
+#else
 // The RT local shadow composite, part 2 of 2 (port of rt_local_shadow_resolve.comp of Hufflez's Linux build).
-// Edit, then run tools/rt-shadow-shaders.sh; resolve.spv is what the crate embeds.
 //
 // One 8x8 group per work item of scan.comp, walked grid-stride over a fixed dispatch (Hufflez's dispatches
 // indirectly on the count, which can pass the group count limit): the primary texel unpacked from
@@ -48,9 +67,9 @@ void main() {
 
         uint value;
         if (item.x >= 256u) {
-            uint raw = imageLoad(u_prim_atlas, slot_origin(item.x - 256u, pc.prim_pitch) + lid).r & 63u;
+            uint raw = imageLoad(u_prim_atlas, slot_origin(item.x - 256u, pc.prim_pitch) + lid).r;
             uint scale = pc.product != 0u ? s_val : 255u;
-            value = (raw * raw * scale + 1984u) / 3969u;
+            value = unpack_shadow(raw, scale);
             if (pc.product == 0u)
                 value = min(value, s_val);
         } else {
@@ -62,3 +81,4 @@ void main() {
             imageStore(u_dst_atlas, dst, uvec4(value, 0u, 0u, 0u));
     }
 }
+#endif

@@ -1,72 +1,40 @@
-//! A mock game with believable delays (cold pieces load for a while, equips and take-offs land a few frames
-//! later), a studio over it, and the `Backend` the prototype runs on. Nothing here touches a real game.
-
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use cac_core::{Appearance, Catalog, Game, GameError, Gender, Outfit, Piece, SaveGate, SaveWait, Studio, TryOnInput};
+use cac_core::{Appearance, Catalog, Gender, Outfit, Piece, SaveWait, ShowOutcome, TryOn, TryOnCommand, TryOnInput};
 
 use crate::backend::{Backend, CommitInfo, Controls, ControlsApi, FrameWork, HookState, View, WardrobeMode, LOOKS};
 
-/// Simulated frame length.
 const TICK_MS: u32 = 16;
 
-pub struct MockGame {
-    pub worn: Vec<Piece>,
-    pending_on: Vec<(Piece, u64)>,
-    ready_at: HashMap<Piece, u64>,
-    pub clock: u64,
-    pub body: Gender,
-    /// Frames a cold piece needs to load: derived from its id so a page of cards loads unevenly, like streaming.
-    pub slow: bool,
+const QUEUE: usize = 64;
+
+enum Change {
+    Load(Piece),
+    Wear(Piece),
+    TakeOff(u32),
+    Settle,
 }
 
-impl MockGame {
-    pub fn new(worn: Vec<Piece>, body: Gender) -> MockGame {
-        let ready_at = worn.iter().map(|p| (*p, 0)).collect();
-        MockGame { worn, pending_on: vec![], ready_at, clock: 0, body, slow: true }
-    }
-
-    fn load_frames(&self, p: Piece) -> u64 {
-        if !self.slow {
-            return 2;
-        }
-        // 8..70 frames (0.13 s .. 1.1 s), with an occasional cold one near 3 s
-        let h = (p.item.wrapping_mul(2654435761) >> 7) % 100;
-        if h < 6 {
-            180
-        } else {
-            8 + (h as u64 * 62) / 100
-        }
-    }
+struct Dressing {
+    changes: VecDeque<Change>,
+    next: u64,
+    deadline: u64,
+    visible: bool,
+    outcome: ShowOutcome,
 }
 
-impl Game for MockGame {
-    fn body(&mut self) -> Result<Gender, GameError> {
-        Ok(self.body)
-    }
-    fn worn(&mut self) -> Result<Vec<Piece>, GameError> {
-        let now = self.clock;
-        let (landed, rest): (Vec<_>, Vec<_>) = self.pending_on.drain(..).partition(|(_, at)| *at <= now);
-        self.pending_on = rest;
-        self.worn.extend(landed.into_iter().map(|(p, _)| p));
-        Ok(self.worn.clone())
-    }
-    fn request(&mut self, p: Piece) -> Result<(), GameError> {
-        let at = self.clock + self.load_frames(p);
-        self.ready_at.entry(p).or_insert(at);
-        Ok(())
-    }
-    fn resident(&mut self, p: Piece) -> Result<bool, GameError> {
-        Ok(self.ready_at.get(&p).is_some_and(|&at| at <= self.clock))
-    }
-    fn equip(&mut self, p: Piece) -> Result<(), GameError> {
-        self.pending_on.push((p, self.clock + 4));
-        Ok(())
-    }
-    fn unequip(&mut self, item: u32) -> Result<(), GameError> {
-        self.worn.retain(|p| p.item != item);
-        Ok(())
+enum Request {
+    Queued(Appearance),
+    Dressing(Dressing),
+    Cancelled,
+}
+
+impl Request {
+    fn cancel(&mut self) {
+        if !matches!(self, Self::Dressing(job) if job.visible) {
+            *self = Self::Cancelled;
+        }
     }
 }
 
@@ -141,10 +109,15 @@ impl ControlsApi for MockControls {
 
 pub struct MockBackend {
     controls: Box<dyn ControlsApi>,
-    catalog: Arc<Catalog>,
-    studio: Studio,
-    game: MockGame,
-    now_ms: u64,
+    session: TryOn,
+    jobs: VecDeque<(u64, Request)>,
+    prefetch: VecDeque<Piece>,
+    worn: Vec<Piece>,
+    arrivals: Vec<(Piece, u64)>,
+    ready_at: HashMap<Piece, u64>,
+    clock: u64,
+    body: Gender,
+    pub slow: bool,
     acc_ms: u32,
 }
 
@@ -160,10 +133,15 @@ impl MockBackend {
         look.outfit = Outfit::from_pieces(pieces.iter().copied());
         MockBackend {
             controls: Box::new(MockControls::new()),
-            studio: Studio::new(catalog.clone(), look),
-            game: MockGame::new(pieces, body),
-            catalog,
-            now_ms: 0,
+            session: TryOn::new(catalog, look),
+            jobs: VecDeque::new(),
+            prefetch: VecDeque::new(),
+            ready_at: pieces.iter().map(|p| (*p, 0)).collect(),
+            arrivals: Vec::new(),
+            worn: pieces,
+            body,
+            clock: 0,
+            slow: true,
             acc_ms: 0,
         }
     }
@@ -174,45 +152,172 @@ impl MockBackend {
         self
     }
 
-    pub fn game_mut(&mut self) -> &mut MockGame {
-        &mut self.game
+    fn load_frames(&self, p: Piece) -> u64 {
+        if !self.slow {
+            return 2;
+        }
+        // 8..70 frames (0.13 s .. 1.1 s), with an occasional cold one near 3 s
+        let h = (p.item.wrapping_mul(2654435761) >> 7) % 100;
+        if h < 6 {
+            180
+        } else {
+            8 + (h as u64 * 62) / 100
+        }
+    }
+
+    fn load(&mut self, piece: Piece) -> u64 {
+        let at = self.clock + self.load_frames(piece);
+        *self.ready_at.entry(piece).or_insert(at)
+    }
+
+    fn accept(&mut self, commands: Vec<TryOnCommand>) {
+        for command in commands {
+            match command {
+                TryOnCommand::Show { generation, look } if self.jobs.len() < QUEUE => {
+                    self.jobs.push_back((generation, Request::Queued(look)));
+                }
+                TryOnCommand::Show { generation, .. } => {
+                    let more = self.session.refused(generation, self.now());
+                    self.accept(more);
+                }
+                TryOnCommand::Cancel { generation } => {
+                    if let Some((_, request)) = self.jobs.iter_mut().find(|(id, _)| *id == generation) {
+                        request.cancel();
+                    }
+                }
+                TryOnCommand::Prefetch(pieces) => {
+                    self.prefetch.extend(pieces);
+                    self.prefetch.drain(..self.prefetch.len().saturating_sub(QUEUE));
+                }
+            }
+        }
+    }
+
+    fn plan(&self, look: Appearance) -> Dressing {
+        let category = |item| self.session.catalog().get(item).map(|i| i.category.as_str()).filter(|s| !s.is_empty());
+        let mut refused = Vec::new();
+        let mut wanted = Vec::new();
+        for &piece in look.outfit.pieces() {
+            if let Some(item) = self.session.catalog().get(piece.item).filter(|i| !i.gender.fits(self.body)) {
+                refused.push(item.category.as_str());
+            } else {
+                wanted.push(piece);
+            }
+        }
+        let mut remove = Vec::new();
+        for p in &self.worn {
+            if !wanted.contains(p) && !remove.contains(&p.item) && self.session.catalog().get(p.item).is_some()
+                && !category(p.item).is_some_and(|c| refused.contains(&c))
+            {
+                remove.push(p.item);
+            }
+        }
+        let mut add: Vec<_> = wanted.iter().copied().filter(|p| !self.worn.contains(p)).collect();
+        add.extend(wanted.into_iter().filter(|p| self.worn.contains(p) && self.worn.iter().any(|w| w.item == p.item && w != p)));
+        let mut changes: VecDeque<_> = add.iter().copied().map(Change::Load).collect();
+        for piece in add {
+            let repack = remove.contains(&piece.item);
+            if repack {
+                remove.retain(|&id| id != piece.item);
+                changes.push_back(Change::TakeOff(piece.item));
+            }
+            changes.push_back(Change::Wear(piece));
+            if let Some(slot) = category(piece.item) {
+                changes.extend(remove.extract_if(.., |id| category(*id) == Some(slot)).map(Change::TakeOff));
+            }
+            if repack {
+                changes.push_back(Change::Settle);
+            }
+        }
+        changes.extend(remove.into_iter().map(Change::TakeOff));
+        let outcome = if !refused.is_empty() {
+            ShowOutcome::Failed
+        } else if changes.is_empty() {
+            ShowOutcome::Clean
+        } else {
+            ShowOutcome::Applied
+        };
+        changes.extend((0..look.sliders().len() + usize::from(look.height_cm.is_some())).map(|_| Change::Settle));
+        Dressing { changes, next: self.clock, deadline: self.clock + 6000, visible: false, outcome }
+    }
+
+    fn now(&self) -> u64 {
+        self.clock * u64::from(TICK_MS)
+    }
+
+    fn frame(&mut self) {
+        self.clock += 1;
+        self.worn.extend(self.arrivals.extract_if(.., |(_, at)| *at <= self.clock).map(|(p, _)| p));
+        let commands = self.session.tick(self.now());
+        self.accept(commands);
+        for _ in 0..2 {
+            let Some(piece) = self.prefetch.pop_front() else { break };
+            self.load(piece);
+        }
+        let Some((generation, request)) = self.jobs.pop_front() else { return };
+        let mut job = match request {
+            Request::Queued(look) => self.plan(look),
+            Request::Dressing(job) => job,
+            Request::Cancelled => return self.finish(generation, ShowOutcome::Cancelled),
+        };
+        if job.next <= self.clock {
+            let Some(change) = job.changes.pop_front() else { return self.finish(generation, job.outcome) };
+            job.visible |= !matches!(change, Change::Load(_));
+            job.next = match change {
+                Change::Load(piece) => self.load(piece).max(self.clock + 1) + 1,
+                Change::TakeOff(id) => {
+                    self.worn.retain(|p| p.item != id);
+                    self.clock + 2
+                }
+                Change::Wear(piece) => {
+                    self.arrivals.push((piece, self.clock + 4));
+                    self.clock + if self.worn.iter().any(|p| p.item == piece.item) { 2 } else { 5 }
+                }
+                Change::Settle => self.clock + 1,
+            };
+        }
+        if self.clock < job.deadline {
+            self.jobs.push_front((generation, Request::Dressing(job)));
+        } else {
+            self.finish(generation, ShowOutcome::Uncertain);
+        }
+    }
+
+    fn finish(&mut self, generation: u64, outcome: ShowOutcome) {
+        let commands = self.session.completed(generation, outcome, self.now());
+        self.accept(commands);
     }
 }
 
 impl Backend for MockBackend {
     fn catalog(&self) -> &Arc<Catalog> {
-        &self.catalog
+        self.session.catalog()
     }
 
     fn view(&self) -> View {
-        let mut actual = self.game.worn.clone();
-        actual.extend(self.game.pending_on.iter().filter(|(_, at)| *at <= self.game.clock).map(|(p, _)| *p));
         View {
-            status: self.studio.status(),
-            preview: self.studio.preview_piece(),
-            committed: self.studio.committed().clone(),
-            actual,
-            safe_to_save: self.studio.session().safe_to_save(),
+            status: self.session.status(),
+            preview: self.session.preview_piece(),
+            committed: self.session.committed().clone(),
+            actual: self.worn.clone(),
+            safe_to_save: self.session.safe_to_save(),
         }
     }
 
     fn send(&mut self, input: TryOnInput) {
-        self.studio.input(input, self.now_ms);
+        let commands = self.session.input(input, self.now());
+        self.accept(commands);
     }
 
     fn set_committed(&mut self, look: Appearance) {
-        self.studio.set_committed(look, self.now_ms);
+        let commands = self.session.set_committed(look);
+        self.accept(commands);
     }
 
     fn try_save(&mut self) -> Result<Appearance, SaveWait> {
-        match self.studio.request_save(&mut self.game, self.now_ms) {
-            SaveGate::Go(token) => {
-                let look = self.studio.committed().clone();
-                self.studio.end_save(token);
-                Ok(look)
-            }
-            SaveGate::Wait(w) => Err(w),
-        }
+        let (gate, commands) = self.session.request_save(&self.worn, self.now());
+        self.accept(commands);
+        gate
     }
 
     fn controls(&self) -> Controls {
@@ -227,9 +332,7 @@ impl Backend for MockBackend {
         self.acc_ms += dt_ms.min(250);
         while self.acc_ms >= TICK_MS {
             self.acc_ms -= TICK_MS;
-            self.now_ms += TICK_MS as u64;
-            self.game.clock += 1;
-            self.studio.frame(&mut self.game, self.now_ms);
+            self.frame();
         }
     }
 }

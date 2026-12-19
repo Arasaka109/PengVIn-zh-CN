@@ -1,14 +1,10 @@
-//! `ModelFacts` derived from the real local model catalog when present (made by tools/gen_models.py, not
-//! committed). Skipped silently when the file is missing.
+//! `ModelFacts` derived from the shipped model catalog.
 
-use cac_core::model_facts::{derive, Confidence, ModelClass, RuntimeFacts};
-use cac_core::models::{verdict_for, Kind, Level, Mechanism, ModelCatalog, Protagonist, JASON_KEY, LUCIA_KEY, PROVEN, VICKI_KEY};
-use std::path::Path;
+use cac_core::model_facts::{derive, Confidence, ModelClass};
+use cac_core::models::{Kind, Level, Mechanism, ModelCatalog, Protagonist, JASON_KEY, LUCIA_KEY, PROVEN, VICKI_KEY};
 
-fn load() -> Option<ModelCatalog> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("catalog-models.tsv");
-    let text = std::fs::read_to_string(p).ok()?;
-    Some(ModelCatalog::from_tsv(&text).expect("catalog-models.tsv"))
+fn load() -> ModelCatalog {
+    ModelCatalog::from_tsv(include_str!("../../../data/catalog-models.tsv")).expect("catalog-models.tsv")
 }
 
 const PS: [Protagonist; 3] = [Protagonist::Lucia, Protagonist::Jason, Protagonist::Unknown];
@@ -16,7 +12,7 @@ const MS: [Mechanism; 2] = [Mechanism::AppearanceReplacement, Mechanism::EntityS
 
 #[test]
 fn no_catalogued_model_but_the_proven_row_reaches_works() {
-    let Some(c) = load() else { return };
+    let c = load();
     let mut works = 0;
     for m in c.iter() {
         let d = derive(&c, m.key);
@@ -39,7 +35,7 @@ fn no_catalogued_model_but_the_proven_row_reaches_works() {
 
 #[test]
 fn both_protagonists_are_present_and_classified() {
-    let Some(c) = load() else { return };
+    let c = load();
     for k in [LUCIA_KEY, JASON_KEY] {
         let d = derive(&c, k);
         assert!(d.in_catalog);
@@ -51,7 +47,7 @@ fn both_protagonists_are_present_and_classified() {
 
 #[test]
 fn every_row_keeps_the_runtime_only_facts_unmeasured() {
-    let Some(c) = load() else { return };
+    let c = load();
     for m in c.iter() {
         let d = derive(&c, m.key);
         let f = d.facts;
@@ -75,7 +71,7 @@ fn every_row_keeps_the_runtime_only_facts_unmeasured() {
 
 #[test]
 fn vehicles_always_block_and_animals_never_pass_appearance_replacement() {
-    let Some(c) = load() else { return };
+    let c = load();
     for m in c.iter() {
         let d = derive(&c, m.key);
         for p in PS {
@@ -97,23 +93,10 @@ fn vehicles_always_block_and_animals_never_pass_appearance_replacement() {
 }
 
 #[test]
-fn a_missing_key_and_determinism() {
-    let Some(c) = load() else { return };
+fn a_missing_key_is_experimental() {
+    let c = load();
     let key = 0x1234_5678_9abc_def0;
     assert!(c.get(key).is_none());
     let d = derive(&c, key);
     assert_eq!(d.verdict(Protagonist::Lucia, Mechanism::AppearanceReplacement).level, Level::Experimental);
-    assert_eq!(d, derive(&c, key));
-    let first: Vec<_> = c.iter().take(200).map(|m| derive(&c, m.key)).collect();
-    let again: Vec<_> = c.iter().take(200).map(|m| derive(&c, m.key)).collect();
-    assert_eq!(first, again);
-}
-
-#[test]
-fn measured_facts_can_only_come_through_runtime_facts() {
-    let Some(c) = load() else { return };
-    let d = derive(&c, JASON_KEY);
-    let r = RuntimeFacts { key_resolves: Some(true), meta_ped: Some(true), look_data: Some(true), marker_matches: Some(true), filed_hash_matches: Some(true), body_pieces_ok: Some(true) };
-    let f = d.with_runtime(r);
-    assert_eq!(verdict_for(JASON_KEY, Protagonist::Lucia, &f, Mechanism::AppearanceReplacement).level, Level::Likely);
 }

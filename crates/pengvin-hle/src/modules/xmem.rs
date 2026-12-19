@@ -663,6 +663,10 @@ impl Section {
         Some(*self.store.get_or_init(|| store))
     }
 
+    fn id(&self, index: usize) -> u64 {
+        (self.handle as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ index as u64
+    }
+
     fn shown(&self, from: usize, len: usize) -> Vec<std::ops::Range<usize>> {
         self.store()
             .and_then(|store| pengvin_linux::mem::showing(store, from as u64, len).ok())
@@ -780,7 +784,7 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let stock = n.min(pengvin_loader::ultrawide::STOCK_POOL_PAGES);
+    let stock = n.min(pengvin_game::ultrawide::STOCK_POOL_PAGES);
     const STEP: usize = 16 * MIB / PAGE;
     let sizes = std::iter::once(stock).chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP)));
     let Some(sections) = sizes.map(Section::allocate).collect::<Option<Vec<_>>>() else {
@@ -815,6 +819,8 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    PAGE_GENERATION.fetch_add(1, Ordering::Release);
+    super::dstorage::pages_changed();
     1
 }
 
@@ -834,99 +840,114 @@ pub(crate) extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize
         .iter()
         .filter_map(|number| table.pages.remove(number))
         .collect();
+    PAGE_GENERATION.fetch_add(1, Ordering::Release);
     drop(table);
+    super::dstorage::pages_changed();
     drop(gone);
     1
 }
 
-fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
-    match runs_in(&page_table(), pages, offset, len)? {
-        Ok(runs) => Some(runs),
-        Err(page) => {
-            tracing::warn!(
-                page,
-                offset,
-                len,
-                "a physical page the title does not own (any more)"
-            );
-            None
-        }
-    }
+static PAGE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn page_generation() -> u64 {
+    PAGE_GENERATION.load(Ordering::Acquire)
 }
 
-/// [`runs`] from a table the caller holds: `Err` with the first page the title no longer owns, `None` if the range does not fit the list.
-fn runs_in(table: &Pages, pages: &[usize], offset: usize, len: usize) -> Option<Result<Vec<(Slice, usize)>, usize>> {
-    let end = offset.checked_add(len)?;
-    let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let mut runs: Vec<(Slice, usize)> = Vec::new();
-    for page in pages {
-        let Some(slice) = table.pages.get(page) else {
-            return Some(Err(*page));
-        };
-        match runs.last_mut() {
-            Some((first, n))
-                if Arc::ptr_eq(&first.section, &slice.section)
-                    && slice.index == first.index + *n =>
-            {
-                *n += 1;
-            }
-            _ => runs.push((slice.clone(), 1)),
-        }
-    }
-    Some(Ok(runs))
-}
-
-pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
-    let table = page_table();
-    pages
-        .get(offset / PAGE..(offset + len).div_ceil(PAGE))
-        .is_some_and(|pages| pages.iter().all(|page| table.pages.contains_key(page)))
-}
-
-/// A hold keeps the sections alive even if the title removes their page numbers or replaces their views.
-pub(crate) struct PhysicalWrite {
-    runs: Vec<(Slice, usize)>,
+struct Run {
+    first: Slice,
     offset: usize,
     len: usize,
+    address: usize,
+}
+
+#[derive(Debug)]
+pub(super) enum PageError {
+    Pending,
+    Invalid,
+}
+
+pub(super) struct PhysicalWrite {
+    runs: Vec<Run>,
+    len: usize,
+    generation: u64,
 }
 
 impl PhysicalWrite {
-    pub(crate) fn resolve(pages: &[usize], offset: usize, len: usize) -> Option<Self> {
-        let runs = runs(pages, offset, len)?;
-        Some(Self { runs, offset, len })
+    pub(super) fn resolve(pages: &[usize], offset: usize, len: usize) -> Result<Self, PageError> {
+        let end = offset.checked_add(len).ok_or(PageError::Invalid)?;
+        let numbers = pages.get(offset / PAGE..end.div_ceil(PAGE)).ok_or(PageError::Invalid)?;
+        let mut runs: Vec<Run> = Vec::new();
+        let table = page_table();
+        let generation = page_generation();
+        let mut left = len;
+        for (i, number) in numbers.iter().enumerate() {
+            let slice = table.pages.get(number).ok_or(PageError::Pending)?;
+            let within = if i == 0 { offset % PAGE } else { 0 };
+            let bytes = left.min(PAGE - within);
+            let offset = slice.index * PAGE + within;
+            match runs.last_mut() {
+                Some(run) if Arc::ptr_eq(&run.first.section, &slice.section)
+                    && run.offset + run.len == offset => run.len += bytes,
+                _ => runs.push(Run { first: slice.clone(), offset, len: bytes, address: 0 }),
+            }
+            left -= bytes;
+        }
+        drop(table);
+        for run in &mut runs {
+            let within = run.offset % PAGE;
+            let pages = (within + run.len).div_ceil(PAGE);
+            run.address = run.first.section.window(run.first.index, pages).ok_or(PageError::Invalid)? + within;
+        }
+        Ok(Self { runs, len, generation })
     }
 
-    pub(crate) fn copy(&self, data: &[u8]) -> bool {
+    pub(super) fn current(&self, numbers: &[usize]) -> bool {
+        self.generation == page_generation() || {
+            let table = page_table();
+            numbers.iter().all(|number| table.pages.contains_key(number))
+        }
+    }
+
+    pub(super) fn copy(&self, data: &[u8]) -> bool {
         if data.len() != self.len {
             return false;
         }
-        let (mut within, mut done) = (self.offset % PAGE, 0);
-        for (slice, n) in &self.runs {
-            let k = (n * PAGE - within).min(data.len() - done);
-            let Some(at) = slice.section.window(slice.index, *n) else {
-                return false;
-            };
-            // SAFETY: the hold owns the pool's view. Other title uses race as on the console.
+        let mut done = 0;
+        for run in &self.runs {
             unsafe {
-                std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k)
+                std::ptr::copy_nonoverlapping(data[done..].as_ptr(), run.address as *mut u8, run.len)
             };
-            (within, done) = (0, done + k);
+            done += run.len;
         }
         true
     }
 
-    /// The bytes [`Self::copy`] writes, as (store, offset, bytes) runs of the sections it holds.
-    pub(crate) fn stored(&self) -> Vec<(pengvin_linux::mem::Store, u64, u64)> {
-        let (mut within, mut done) = (self.offset % PAGE, 0);
-        let mut stored = Vec::new();
-        for (slice, n) in &self.runs {
-            let k = (n * PAGE - within).min(self.len - done);
-            if let Some(store) = slice.section.store() {
-                stored.push((store, (slice.index * PAGE + within) as u64, k as u64));
+    pub(super) fn stored(&self) -> impl Iterator<Item = (pengvin_linux::mem::Store, u64, u64)> + '_ {
+        self.runs.iter().filter_map(|run| {
+            Some((run.first.section.store()?, run.offset as u64, run.len as u64))
+        })
+    }
+
+    pub(super) fn shown(&self, mut visit: impl FnMut(u64, &[(usize, usize)])) {
+        let mut shown: Vec<(usize, usize)> = Vec::new();
+        for run in &self.runs {
+            let section = &run.first.section;
+            let end = run.offset + run.len;
+            for index in run.first.index..end.div_ceil(PAGE) {
+                let lo = (index * PAGE).max(run.offset);
+                let len = ((index + 1) * PAGE).min(end) - lo;
+                let mut views = section.shown(lo, len);
+                views.sort_unstable_by_key(|view| view.start);
+                shown.clear();
+                for range in views {
+                    match shown.last_mut() {
+                        Some((start, n)) if *start + *n == range.start => *n += range.len(),
+                        _ => shown.push((range.start, range.len())),
+                    }
+                }
+                visit(section.id(index), &shown);
             }
-            (within, done) = (0, done + k);
         }
-        stored
     }
 }
 
@@ -956,44 +977,6 @@ pub(crate) fn pages_over(window: &mut [u8], store: pengvin_linux::mem::Store) ->
             number
         })
         .collect()
-}
-
-/// The title addresses showing bytes `[offset, offset + len)` of `pages`, byte for byte (the title packs several small textures into one page and fills each with its own request),
-/// as runs (address, bytes) in address order; empty if no view shows them.
-pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
-    let Some(end) = offset.checked_add(len) else {
-        return Vec::new();
-    };
-    let first = offset / PAGE;
-    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
-        return Vec::new();
-    };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        touched
-            .iter()
-            .map(|page| table.pages.get(page).cloned())
-            .collect()
-    };
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
-    for (i, slice) in slices.iter().enumerate() {
-        let Some(slice) = slice else {
-            continue;
-        };
-        let lo = if i == 0 { offset % PAGE } else { 0 };
-        let hi = (end - (first + i) * PAGE).min(PAGE);
-        let shown = slice.section.shown(slice.index * PAGE + lo, hi - lo);
-        pieces.extend(shown.into_iter().map(|range| (range.start, range.len())));
-    }
-    pieces.sort_unstable();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, bytes) in pieces {
-        match runs.last_mut() {
-            Some((start, n)) if *start + *n == at => *n += bytes,
-            _ => runs.push((at, bytes)),
-        }
-    }
-    runs
 }
 
 /// Windows `THREAD_PRIORITY_ABOVE_NORMAL` (1) and the corresponding Linux nice target (`-5`).
@@ -1105,8 +1088,7 @@ pub(crate) extern "win64" fn XMemMapPhysicalPages(
 }
 
 fn slice_id(slice: &Slice) -> u64 {
-    let (section, index) = slice.key();
-    (section as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ index as u64
+    slice.section.id(slice.index)
 }
 
 /// An identity of each physical page that stays with it whatever address shows it.
@@ -1976,7 +1958,7 @@ mod tests {
             );
             let hold = PhysicalWrite::resolve(&[number], PAGE - 1, 1).unwrap();
             assert_eq!(XMemFreePhysicalPages(1, &number), 1);
-            assert!(!pages_known(&[number], PAGE - 1, 1));
+            assert!(matches!(PhysicalWrite::resolve(&[number], PAGE - 1, 1), Err(PageError::Pending)));
             assert!(hold.copy(&[i as u8 + 1]));
             holds.push(hold);
         }

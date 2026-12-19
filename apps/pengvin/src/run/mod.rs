@@ -158,7 +158,7 @@ pub struct Args {
     /// file or built-in:downtown; config/scenes/downtown.txt has the grammar. The shots are written to
     /// the run's own folder beside its log, and the run fails unless every step ran.
     #[arg(long, value_name = "SCENE", value_parser = scene::parse)]
-    scene: Option<pengvin_loader::route::Text<pengvin_loader::route::Scenes>>,
+    scene: Option<pengvin_runtime::route::Text<pengvin_runtime::route::Scenes>>,
     /// Show the resolved config, where each value came from and the command, and run nothing.
     #[arg(long)]
     dry_run: bool,
@@ -205,13 +205,6 @@ pub(crate) fn refused(reporter: &Reporter, failures: &[Failure]) -> ExitCode {
     ExitCode::from(failures.first().map_or(1, Failure::code))
 }
 
-/// Where this run's PengVIn menu writes, and which of the keys it reads a `--set` gave.
-pub(crate) fn menu_written(resolved: &crate::settings::Resolved) -> crate::settings::Written {
-    // No menu row, but it changes what the graphics rows show.
-    let unlisted: &[&str] = &["title.console"];
-    resolved.written(&[crate::pengvin_menu::shared::KEYS, crate::graphics_ui::KEYS, unlisted].concat())
-}
-
 pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, title_args: &[String], probes: Option<RawFd>) -> Spec<TitleHandoff> {
     Spec {
         unit: plan.scope.then(|| Unit {
@@ -232,7 +225,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
             compute: vec![],
             settings: plan.settings.clone(),
             decided: plan.decided.clone(),
-            written: menu_written(resolved),
+            written: resolved.written(),
             exe: plan.game.exe(),
             profile: resolved.profile.clone(),
             probes,
@@ -291,7 +284,7 @@ struct Wanted<'a> {
     title_args: &'a [String],
     profiling: bool,
     bench: Option<Bench>,
-    scene: Option<pengvin_loader::route::Text<pengvin_loader::route::Scenes>>,
+    scene: Option<pengvin_runtime::route::Text<pengvin_runtime::route::Scenes>>,
 }
 
 pub(crate) fn emit(event: pengvin_core::measurement::Event<&pengvin_gpu::light::Batch>) {

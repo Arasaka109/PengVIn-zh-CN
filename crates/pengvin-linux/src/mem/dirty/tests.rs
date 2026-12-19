@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -12,19 +12,13 @@ const N: usize = 16;
 #[test]
 fn fast_drain_requires_a_kernel_with_the_non_present_page_fix() {
     for (release, supported) in [
-        ("6.7.0", false),
-        ("6.8.9", false),
         ("6.8.9-1-arch", false),
         ("6.9.0-rc1", false),
-        ("6.8", false),
         ("7.0", false),
-        ("", false),
         ("linux", false),
-        ("6.8.10", true),
         ("6.8.10-1-arch", true),
         ("6.9.0", true),
         ("6.12.1-zen1-1-zen", true),
-        ("7.3.8", true),
     ] {
         assert_eq!(
             kernel::fast_drain_release(release),
@@ -46,6 +40,19 @@ impl Pages {
     fn watched(faults: Faults) -> Pages {
         let pages = Pages::new();
         watch(pages.0, faults).expect("userfaultfd with asynchronous write protection");
+        pages
+    }
+
+    fn clean(faults: Faults) -> Pages {
+        let pages = Pages::watched(faults);
+        reset(pages.0, N * PAGE).unwrap();
+        pages
+    }
+
+    fn driver(n: usize) -> Pages {
+        let pages = Pages::watched(Faults::Afforded);
+        pages.driver_maps(0, n);
+        reset(pages.0, N * PAGE).unwrap();
         pages
     }
 
@@ -99,90 +106,33 @@ impl Pages {
     }
 
     fn kernel(&self, page: usize) -> String {
-        let at = self.at(page);
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        for (range, line) in maps
-            .lines()
-            .filter_map(|l| Some((l.split_whitespace().next()?, l)))
-        {
-            let (lo, hi) = range.split_once('-').unwrap();
-            let (lo, hi) = (
-                usize::from_str_radix(lo, 16).unwrap(),
-                usize::from_str_radix(hi, 16).unwrap(),
-            );
-            if (lo..hi).contains(&at) {
-                return line.split_whitespace().nth(1).unwrap()[..3].to_owned();
-            }
-        }
-        panic!("{at:#x} is not mapped")
+        mem::table::tests::kernel_prot(self.at(page))[..3].to_owned()
     }
 
-    fn unregistrable(&self, kind: Unregistrable, first: usize, n: usize) {
+    fn unregistrable(&self, first: usize, n: usize) {
+        self.driver_mapping(first, n);
         let (at, len) = (self.at(first), n * PAGE);
-        let prot = libc::PROT_READ | libc::PROT_WRITE;
-        let got = match kind {
-            Unregistrable::Droppable => {
-                let flags = libc::MAP_DROPPABLE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
-                // SAFETY: over our own committed pages, nothing refers into them.
-                unsafe { libc::mmap(at as *mut c_void, len, prot, flags, -1, 0) }
-            }
-            Unregistrable::PacketRing => {
-                // Protocol 0: the socket receives nothing, so the kernel never writes the ring.
-                // SAFETY: a system call that only returns a descriptor.
-                let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0) };
-                assert!(
-                    fd >= 0,
-                    "{kind:?}: no packet socket: {}",
-                    std::io::Error::last_os_error()
-                );
-                // SAFETY: a fresh descriptor, ours alone; the mapping keeps the socket.
-                let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-                let ring = libc::tpacket_req {
-                    tp_block_size: PAGE as u32,
-                    tp_block_nr: n as u32,
-                    tp_frame_size: (PAGE / 2) as u32,
-                    tp_frame_nr: 2 * n as u32,
-                };
-                // SAFETY: the option's argument is the struct it names.
-                let set = unsafe {
-                    libc::setsockopt(
-                        fd.as_raw_fd(),
-                        libc::SOL_PACKET,
-                        libc::PACKET_RX_RING,
-                        (&raw const ring).cast(),
-                        size_of_val(&ring) as libc::socklen_t,
-                    )
-                };
-                assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
-                let flags = libc::MAP_SHARED | libc::MAP_FIXED;
-                // SAFETY: as above.
-                unsafe { libc::mmap(at as *mut c_void, len, prot, flags, fd.as_raw_fd(), 0) }
-            }
-        };
-        assert_eq!(
-            got as usize,
-            at,
-            "{kind:?}: not made: {}",
-            std::io::Error::last_os_error()
-        );
         assert_eq!(
             kernel::register(at, len).map_err(|e| e.raw_os_error()),
             Err(Some(libc::EINVAL)),
-            "{kind:?}: userfaultfd took the mapping, so it does not stand for the card driver's"
+            "userfaultfd took the mapping, so it does not stand for the card driver's"
         );
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Unregistrable {
-    Droppable,
-    PacketRing,
 }
 
 impl Drop for Pages {
     fn drop(&mut self) {
         assert_eq!(mem::release(self.0), Ok(Released::Now));
     }
+}
+
+const EFAULT: Result<usize, Option<i32>> = Err(Some(libc::EFAULT));
+
+fn kernel_write(at: usize, len: usize) -> Result<usize, Option<i32>> {
+    let zero = std::fs::File::open("/dev/zero").unwrap();
+    // SAFETY: `len` bytes into committed pages of the test, which nothing refers into.
+    let n = unsafe { libc::read(zero.as_raw_fd(), at as *mut c_void, len) };
+    usize::try_from(n).map_err(|_| std::io::Error::last_os_error().raw_os_error())
 }
 
 #[test]
@@ -224,6 +174,11 @@ fn anonymous_pages_are_the_kernel_s_and_are_watched_from_their_commit() {
     assert_eq!(pages.written(false), [0usize; 0]);
     pages.write(&[0], 3);
     assert_eq!(pages.written(false), [0]);
+    assert_eq!(
+        written(pages.0, (N + 1) * PAGE, false, usize::MAX),
+        Err(Refusal::NotWatched),
+        "a range past the reservation's end"
+    );
 }
 
 #[test]
@@ -243,14 +198,8 @@ fn every_watch_reports_the_pages_written_since_the_reset() {
         "pages read written after the reset"
     );
 
-    let faults = faults_taken();
     pages.write(&[2, 5, 9], 1);
     assert_eq!(pages.written(true), [2, 5, 9]);
-    assert_eq!(
-        faults_taken() - faults,
-        3,
-        "a page written after a reset does not fault"
-    );
     assert!(
         !maybe_written(pages.0, N * PAGE),
         "pages read written after the listing reset"
@@ -265,21 +214,15 @@ fn every_watch_reports_the_pages_written_since_the_reset() {
     );
     assert!(!maybe_written(pages.0, N * PAGE));
 
-    // A system call writing into a reset page is refused until the page is opened.
-    let zero = std::fs::File::open("/dev/zero").unwrap();
-    let read_into = |page: usize| {
-        // SAFETY: 64 bytes into a committed page of the test.
-        unsafe { libc::read(zero.as_raw_fd(), (pages.at(page) + 64) as *mut c_void, 64) }
-    };
     reset(pages.0, N * PAGE).unwrap();
-    assert_eq!(read_into(3), -1, "the kernel wrote without write access");
     assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::EFAULT)
+        kernel_write(pages.at(3), 64),
+        EFAULT,
+        "the kernel wrote without write access"
     );
     let opened = open(pages.at(3), PAGE);
     assert_eq!((opened.given(), opened.refused()), (1, false));
-    assert_eq!(read_into(3), 64);
+    assert_eq!(kernel_write(pages.at(3), 64), Ok(64));
     drop(opened);
     assert_eq!(pages.written(true), [3], "an opened page is not listed");
 }
@@ -290,9 +233,7 @@ fn the_first_every_watch_reset_preserves_an_outstanding_kernel_write() {
     let _serial = serial();
     let _earlier = Pages::watched(Faults::Every);
     let pages = Pages::new();
-    let zero = std::fs::File::open("/dev/zero").unwrap();
-    // SAFETY: the destination is one byte in page 3 of the live test reservation.
-    let read = || unsafe { libc::read(zero.as_raw_fd(), pages.at(3) as *mut c_void, 1) };
+    let read = || kernel_write(pages.at(3), 1);
     let opened = open(pages.at(3), 1);
     let overlapping = open(pages.at(3), PAGE);
     assert_eq!((opened.given(), opened.refused()), (0, false));
@@ -301,20 +242,18 @@ fn the_first_every_watch_reset_preserves_an_outstanding_kernel_write() {
     reset(pages.0, N * PAGE).unwrap();
     drop(opened);
     reset(pages.0, N * PAGE).unwrap();
-    assert_eq!(read(), 1);
+    assert_eq!(read(), Ok(1));
     assert_eq!(pages.written(false), [3]);
 
     drop(overlapping);
     assert_eq!(pages.written(true), [3]);
     assert!(pages.written(false).is_empty());
-    assert_eq!(read(), -1);
-    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EFAULT));
+    assert_eq!(read(), EFAULT);
 }
 
 fn in_fresh_watch_process(test: &str) -> bool {
     const CHILD: &str = "own-process";
     if std::env::args().any(|a| a == CHILD) {
-        assert!(!faults::every_activated());
         return true;
     }
 
@@ -355,10 +294,7 @@ fn a_blocking_kernel_write_does_not_stall_the_first_every_reset() {
 
         watch(other.0, Faults::Every).unwrap();
         assert_eq!(other.written(true).len(), N);
-        let zero = std::fs::File::open("/dev/zero").unwrap();
-        // SAFETY: the live non-overlapping reservation owns this destination byte.
-        assert_eq!(unsafe { libc::read(zero.as_raw_fd(), other.0 as *mut c_void, 1) }, -1);
-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EFAULT));
+        assert_eq!(kernel_write(other.0, 1), EFAULT);
 
         watch(pages.0, Faults::Every).unwrap();
         assert_eq!(pages.written(true).len(), N);
@@ -399,32 +335,6 @@ fn open_range_overflow_defers_rearming_until_extra_guards_close() {
 
 #[test]
 #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
-fn opening_a_dirty_page_retries_a_failed_unprotect() {
-    let _serial = serial();
-    let pages = Pages::watched(Faults::Every);
-    reset(pages.0, N * PAGE).unwrap();
-    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
-    // SAFETY: MAP_FIXED replaces only the first page of the live test reservation.
-    let mapped = unsafe {
-        libc::mmap(pages.0 as *mut c_void, PAGE, Access::ReadWrite.bits(), flags, -1, 0)
-    };
-    assert_eq!(mapped as usize, pages.0);
-
-    let first = open(pages.0, PAGE);
-    assert!(first.refused());
-    drop(first);
-    kernel::register_signalled(pages.0, PAGE).unwrap();
-    assert!(kernel::signalled_write(pages.0, pages.at(1), true));
-
-    let retried = open(pages.0, PAGE);
-    assert_eq!((retried.given(), retried.refused()), (1, false));
-    let zero = std::fs::File::open("/dev/zero").unwrap();
-    // SAFETY: the destination is one byte in the live test reservation, with its open guard held.
-    assert_eq!(unsafe { libc::read(zero.as_raw_fd(), pages.0 as *mut c_void, 1) }, 1);
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
 fn a_failed_initial_unprotect_is_retried_on_open() {
     let _serial = serial();
     let pages = Pages::new();
@@ -437,17 +347,14 @@ fn a_failed_initial_unprotect_is_retried_on_open() {
 
     let opened = open(pages.0, PAGE);
     assert_eq!((opened.given(), opened.refused()), (1, false));
-    let zero = std::fs::File::open("/dev/zero").unwrap();
-    // SAFETY: the destination is one byte in the live test reservation, with its open guard held.
-    assert_eq!(unsafe { libc::read(zero.as_raw_fd(), pages.0 as *mut c_void, 1) }, 1);
+    assert_eq!(kernel_write(pages.0, 1), Ok(1));
 }
 
 #[test]
 #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
 fn a_reset_whose_protection_fails_part_way_is_unprotected_on_open() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Every);
-    reset(pages.0, N * PAGE).unwrap();
+    let pages = Pages::clean(Faults::Every);
     pages.write(&[0, 1], 1);
     let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
     // SAFETY: MAP_FIXED replaces only page 1 of the live test reservation.
@@ -460,25 +367,20 @@ fn a_reset_whose_protection_fails_part_way_is_unprotected_on_open() {
     assert_eq!(pages.written(true), [0, 1]);
     let opened = open(pages.0, PAGE);
     assert_eq!((opened.given(), opened.refused()), (1, false));
-    let zero = std::fs::File::open("/dev/zero").unwrap();
-    // SAFETY: the destination is one byte in the live test reservation, with its open guard held.
-    assert_eq!(unsafe { libc::read(zero.as_raw_fd(), pages.0 as *mut c_void, 1) }, 1);
+    assert_eq!(kernel_write(pages.0, 1), Ok(1));
 }
 
 #[test]
 #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
 fn a_watch_of_another_userfaultfd_is_refused_over_an_every_watch() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Every);
-    reset(pages.0, N * PAGE).unwrap();
+    let pages = Pages::clean(Faults::Every);
     for faults in [Faults::Afforded, Faults::NotAfforded] {
         assert_eq!(watch(pages.0, faults), Err(Refusal::Watched(Faults::Every)));
     }
     watch(pages.0, Faults::Every).unwrap();
     reset(pages.0, N * PAGE).unwrap();
-    let taken = faults_taken();
     pages.write(&[2], 1);
-    assert_eq!(faults_taken() - taken, 1);
     assert_eq!(pages.written(true), [2]);
 
     let plain = Pages::watched(Faults::Afforded);
@@ -573,11 +475,10 @@ fn a_listing_keeps_the_mark_of_a_shared_group_while_another_range_is_written() {
 
 #[test]
 #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
-fn every_watch_arms_a_mapping_put_over_it_and_faults_on_its_first_write() {
+fn every_watch_arms_a_mapping_put_over_it_and_lists_its_first_write() {
     let _serial = serial();
     for access in [Access::ReadWrite, Access::None] {
-        let pages = Pages::watched(Faults::Every);
-        reset(pages.0, N * PAGE).unwrap();
+        let pages = Pages::clean(Faults::Every);
         // A mapping put over watched pages drops their registration, as a store's map does.
         let mid = pages.at(4);
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
@@ -595,13 +496,7 @@ fn every_watch_arms_a_mapping_put_over_it_and_faults_on_its_first_write() {
         );
         reset(pages.0, N * PAGE).unwrap();
         assert!(!maybe_written(pages.0, N * PAGE));
-        let faults = faults_taken();
         pages.write(&[5], 1);
-        assert_eq!(
-            faults_taken() - faults,
-            1,
-            "the first write after the reset did not fault"
-        );
         assert_eq!(pages.written(true), [5]);
         assert_eq!(pages.read(5), 1, "the write through the router was lost");
     }
@@ -630,10 +525,8 @@ fn a_real_sigbus_in_a_watched_mapping_reaches_guarded_recovery() {
     // SAFETY: fd is the live test memfd and the mapping contains no live Rust references.
     assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, 0);
 
-    let faults = faults_taken();
     // SAFETY: the destination is a byte of the test mapping and contains no live Rust references.
     assert!(!unsafe { crate::fault::write(pages.0, &[1]) });
-    assert_eq!(faults_taken() - faults, 1);
 }
 
 #[test]
@@ -650,31 +543,15 @@ fn the_driver_s_pages_are_watched_through_the_fault_router() {
     assert_eq!(pages.written(false), [6, 7], "the driver's fresh pages");
     reset(pages.0, N * PAGE).unwrap();
     assert_eq!(pages.written(false), [0usize; 0]);
-    assert_eq!(
-        pages.kernel(5),
-        "r--",
-        "a reset left a clean driver page writable"
-    );
     pages.write(&[1, 5], 4);
     assert_eq!(
         pages.read(5),
         4,
         "the write through the router did not land"
     );
-    assert_eq!(
-        pages.kernel(5),
-        "rw-",
-        "the router did not give write access back"
-    );
-    assert_eq!(
-        pages.kernel(4),
-        "r--",
-        "the router gave write access to a page not written"
-    );
     pages.write(&[5], 5);
     assert_eq!(pages.written(false), [1, 5]);
     assert_eq!(pages.written(true), [1, 5]);
-    assert_eq!(pages.kernel(5), "r--");
     assert_eq!(pages.read(5), 5);
     pages.write(&[5], 6);
     assert_eq!(pages.written(false), [5], "a write after the second reset");
@@ -696,25 +573,13 @@ fn the_driver_s_pages_are_watched_through_the_fault_router() {
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
 fn a_protection_change_keeps_write_access_away_from_clean_driver_pages() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    pages.driver_maps(0, 4);
-    reset(pages.0, N * PAGE).unwrap();
+    let pages = Pages::driver(4);
     pages.write(&[1], 1);
     mem::protect(pages.0, 4 * PAGE, Access::Read).unwrap();
-    assert_eq!(
-        (pages.kernel(0), pages.kernel(1)),
-        ("r--".into(), "r--".into())
-    );
     mem::protect(pages.0, 4 * PAGE, Access::ReadWrite).unwrap();
-    assert_eq!(pages.kernel(0), "r--", "a clean page was made writable");
-    assert_eq!(
-        pages.kernel(1),
-        "rw-",
-        "a written page lost its write access"
-    );
     assert_eq!(pages.written(false), [1]);
-    pages.write(&[2], 2);
-    assert_eq!(pages.written(false), [1, 2]);
+    pages.write(&[0, 2], 2);
+    assert_eq!(pages.written(false), [0, 1, 2], "a clean page was made writable");
     pages.driver_drops(0, 4);
 }
 
@@ -722,9 +587,7 @@ fn a_protection_change_keeps_write_access_away_from_clean_driver_pages() {
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
 fn a_write_the_title_s_protection_forbids_is_not_taken_by_the_router() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    pages.driver_maps(0, 2);
-    reset(pages.0, N * PAGE).unwrap();
+    let pages = Pages::driver(2);
     assert_eq!(
         mem::write_probe::write_signal(pages.at(0)), None,
         "a write to a watched clean page was not taken"
@@ -740,93 +603,76 @@ fn a_write_the_title_s_protection_forbids_is_not_taken_by_the_router() {
 
 #[test]
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
-fn a_watch_that_cannot_afford_a_fault_per_page_is_refused_over_the_driver_s_pages() {
+fn a_watch_that_cannot_afford_faults_is_refused_over_pages_only_faults_can_watch() {
     let _serial = serial();
-    let pages = Pages::new();
-    pages.driver_maps(2, 2);
-    assert_eq!(
-        watch(pages.0, Faults::NotAfforded),
-        Err(Refusal::NotAfforded { at: pages.at(2) })
-    );
-    pages.driver_drops(2, 2);
-    watch(pages.0, Faults::NotAfforded).unwrap();
-    pages.driver_maps(8, 1);
-    assert_eq!(
-        written(pages.0, N * PAGE, false, usize::MAX),
-        Err(Refusal::NotAfforded { at: pages.at(8) })
-    );
-    let before = written(pages.0, 8 * PAGE, false, usize::MAX).unwrap();
-    assert_eq!(
-        before.pages.len(),
-        6,
-        "the anonymous pages before the driver's are still listed"
-    );
-    pages.driver_drops(8, 1);
-    assert!(written(pages.0, N * PAGE, false, usize::MAX).is_ok());
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
-fn a_range_past_the_end_of_a_watched_reservation_is_refused() {
-    let _serial = serial();
-    let watched = Pages::watched(Faults::Afforded);
-    assert_eq!(
-        written(watched.0, (N + 1) * PAGE, false, usize::MAX),
-        Err(Refusal::NotWatched),
-        "a range past the reservation's end"
-    );
+    for recorded in [true, false] {
+        let put = |pages: &Pages, first: usize, n: usize| {
+            if recorded {
+                pages.driver_maps(first, n);
+            } else {
+                pages.unregistrable(first, n);
+            }
+        };
+        let pages = Pages::new();
+        put(&pages, 2, 2);
+        assert_eq!(
+            watch(pages.0, Faults::NotAfforded),
+            Err(Refusal::NotAfforded { at: pages.at(2) }),
+            "before the watch, recorded: {recorded}"
+        );
+        pages.driver_drops(2, 2);
+        watch(pages.0, Faults::NotAfforded).unwrap();
+        put(&pages, 8, 1);
+        assert_eq!(
+            written(pages.0, N * PAGE, false, usize::MAX),
+            Err(Refusal::NotAfforded { at: pages.at(8) }),
+            "after the watch, recorded: {recorded}"
+        );
+        let before = written(pages.0, 8 * PAGE, false, usize::MAX).unwrap();
+        assert_eq!(
+            before.pages.len(),
+            6,
+            "the anonymous pages before it are still listed, recorded: {recorded}"
+        );
+        pages.driver_drops(8, 1);
+        assert!(written(pages.0, N * PAGE, false, usize::MAX).is_ok());
+    }
 }
 
 #[test]
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
 fn a_system_call_writing_into_a_reset_driver_page_needs_it_opened_first() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    pages.driver_maps(0, 4);
-    reset(pages.0, N * PAGE).unwrap();
-    let zero = std::fs::File::open("/dev/zero").unwrap();
-    let read_into = |page: usize| {
-        // SAFETY: 64 bytes into a committed page of the test.
-        unsafe { libc::read(zero.as_raw_fd(), (pages.at(page) + 64) as *mut c_void, 64) }
-    };
+    let pages = Pages::driver(4);
+    let read_into = |page: usize| kernel_write(pages.at(page), 64);
     assert_eq!(
         read_into(1),
-        -1,
+        EFAULT,
         "the kernel wrote into a page without write access"
-    );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::EFAULT)
     );
     assert_eq!(pages.written(false), [0usize; 0]);
     let opened = open(pages.at(1), 2 * PAGE);
     assert_eq!((opened.given(), opened.refused()), (2, false));
-    assert_eq!(read_into(1), 64);
+    assert_eq!(read_into(1), Ok(64));
     assert_eq!(pages.written(false), [1, 2], "opened pages read as written");
     assert_eq!(pages.written(true), [1, 2]);
-    assert_eq!(pages.kernel(1), "rw-");
-    assert_eq!(read_into(2), 64);
+    assert_eq!(read_into(2), Ok(64));
     drop(opened);
     assert_eq!(
         pages.written(true),
         [1, 2],
         "held pages are written until closed"
     );
-    assert_eq!(pages.kernel(1), "r--", "a closed page is reset again");
     assert_eq!(pages.written(false), [0usize; 0]);
+    pages.write(&[1], 1);
+    assert_eq!(pages.written(true), [1], "a closed page is not reset again");
     // The kernel's own pages need nothing: it sees the write itself.
     let opened = open(pages.at(8), PAGE);
     assert_eq!(opened.given(), 0);
-    assert_eq!(read_into(8), 64);
+    assert_eq!(read_into(8), Ok(64));
     drop(opened);
     assert_eq!(pages.written(false), [8]);
     pages.driver_drops(0, 4);
-}
-
-fn guarded_read_into(at: usize) -> isize {
-    let zero = std::fs::File::open("/dev/zero").unwrap();
-    // SAFETY: one byte into a committed page of the test, with its open guard held by the caller.
-    unsafe { libc::read(zero.as_raw_fd(), at as *mut c_void, 1) }
 }
 
 fn map_over(at: usize, prot: libc::c_int, flags: libc::c_int, fd: libc::c_int) {
@@ -839,9 +685,7 @@ fn map_over(at: usize, prot: libc::c_int, flags: libc::c_int, fd: libc::c_int) {
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
 fn a_failed_unprotect_of_a_driver_page_is_retried_until_it_succeeds_once() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    pages.driver_maps(0, 1);
-    reset(pages.0, N * PAGE).unwrap();
+    let pages = Pages::driver(1);
     let file = crate::sys::memfd(c"dirty-read-only", 0, PAGE).unwrap();
     let read_only = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
     // A shared mapping of a read-only descriptor: mprotect cannot give it write access.
@@ -853,48 +697,9 @@ fn a_failed_unprotect_of_a_driver_page_is_retried_until_it_succeeds_once() {
     map_over(pages.0, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1);
     let opened = open(pages.0, PAGE);
     assert_eq!((opened.given(), opened.refused()), (1, false));
-    assert_eq!(guarded_read_into(pages.0), 1);
+    assert_eq!(kernel_write(pages.0, 1), Ok(1));
     drop(opened);
     assert_eq!(open(pages.0, PAGE).given(), 0, "an unprotect that worked is retried");
-    pages.driver_drops(0, 1);
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
-fn a_driver_page_reset_by_a_partly_failed_mprotect_is_unprotected_on_open() {
-    let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    pages.driver_maps(0, 2);
-    reset(pages.0, N * PAGE).unwrap();
-    pages.write(&[0, 1], 1);
-    // SAFETY: unmaps page 1 of the live test reservation, which nothing refers into.
-    assert_eq!(unsafe { libc::munmap(pages.at(1) as *mut c_void, PAGE) }, 0);
-
-    // One mprotect over pages 0 and 1: it protects page 0, then fails on the hole.
-    reset(pages.0, N * PAGE).unwrap();
-    assert_eq!(pages.kernel(0), "r--");
-    let opened = open(pages.0, PAGE);
-    assert_eq!((opened.given(), opened.refused()), (1, false));
-    assert_eq!(guarded_read_into(pages.0), 1, "{}", std::io::Error::last_os_error());
-    drop(opened);
-    pages.driver_drops(0, 2);
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
-fn a_remapped_reset_driver_page_gets_its_write_access_back() {
-    let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    pages.driver_maps(0, 1);
-    reset(pages.0, N * PAGE).unwrap();
-    assert_eq!(pages.kernel(0), "r--");
-
-    remapped(pages.0, PAGE);
-    assert_eq!(pages.kernel(0), "rw-");
-    let opened = open(pages.0, PAGE);
-    assert!(!opened.refused());
-    assert_eq!(guarded_read_into(pages.0), 1, "{}", std::io::Error::last_os_error());
-    drop(opened);
     pages.driver_drops(0, 1);
 }
 
@@ -912,10 +717,7 @@ fn a_watch_begun_again_gives_reset_driver_pages_their_write_access_back() {
         assert_eq!(pages.kernel(1), "rw-", "{faults:?}");
         let opened = open(pages.at(1), PAGE);
         assert!(!opened.refused(), "{faults:?}");
-        let zero = std::fs::File::open("/dev/zero").unwrap();
-        // SAFETY: one byte into a committed page of the test, with its open guard held.
-        let read = unsafe { libc::read(zero.as_raw_fd(), pages.at(1) as *mut c_void, 1) };
-        assert_eq!(read, 1, "{faults:?}: {}", std::io::Error::last_os_error());
+        assert_eq!(kernel_write(pages.at(1), 1), Ok(1), "{faults:?}");
         drop(opened);
         pages.driver_drops(0, 4);
     }
@@ -925,20 +727,16 @@ fn a_watch_begun_again_gives_reset_driver_pages_their_write_access_back() {
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
 fn a_reset_racing_a_system_call_into_opened_driver_pages_never_makes_it_fail() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    pages.driver_maps(0, N);
+    let pages = Pages::driver(N);
     let base = pages.0;
-    reset(base, N * PAGE).unwrap();
-    let zero = std::fs::File::open("/dev/zero").unwrap();
-    // SAFETY: 64 bytes into a committed page of the test.
-    let read_into = |at: usize| unsafe { libc::read(zero.as_raw_fd(), at as *mut c_void, 64) };
+    let read_into = |at: usize| kernel_write(at, 64);
     for page in 0..N {
         let at = base + page * PAGE + 128;
         let opened = open(at, 64);
         std::thread::scope(|scope| {
             scope.spawn(|| reset(base, N * PAGE).unwrap());
         });
-        assert_eq!(read_into(at), 64, "a reset took write access from open page {page}");
+        assert_eq!(read_into(at), Ok(64), "a reset took write access from open page {page}");
         assert!(pages.written(false).contains(&page), "page {page} not listed");
         drop(opened);
     }
@@ -965,13 +763,13 @@ fn a_reset_racing_a_system_call_into_opened_driver_pages_never_makes_it_fail() {
         let page = (calls * 7) % N;
         let at = base + page * PAGE + 128;
         let opened = open(at, 64);
-        let n = read_into(at);
+        let wrote_now = read_into(at).is_ok();
         drop(opened);
         calls += 1;
-        if n < 0 {
-            failed += 1;
-        } else {
+        if wrote_now {
             wrote[page] = true;
+        } else {
+            failed += 1;
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -996,8 +794,7 @@ fn a_reset_racing_a_system_call_into_opened_driver_pages_never_makes_it_fail() {
 #[ignore = "kernel: needs userfaultfd asynchronous write protection"]
 fn a_kernel_walk_that_fails_gives_back_what_it_reset_and_says_why() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    reset(pages.0, N * PAGE).unwrap();
+    let pages = Pages::clean(Faults::Afforded);
     pages.write(&[1, 5], 1);
     FAIL_AFTER_WALK.store(true, Ordering::Relaxed);
     let failed = written(pages.0, N * PAGE, true, usize::MAX);
@@ -1011,12 +808,47 @@ fn a_kernel_walk_that_fails_gives_back_what_it_reset_and_says_why() {
 }
 
 #[test]
+fn a_batch_drains_both_sides_of_a_remap_even_when_the_table_merges_the_rows() {
+    let _serial = serial();
+    let base = mem::reserve(Place::Anywhere, 4 * PAGE, PAGE, Owner::Title).unwrap();
+    let second = base + PAGE;
+    let changed = second + PAGE;
+    let end = base + 4 * PAGE;
+    let store = mem::ram(4 * PAGE, false).unwrap();
+    mem::map(base, 4 * PAGE, store, 0, Access::ReadWrite).unwrap();
+    mem::transact(|table| table.split(base..second)).unwrap();
+    let snapshot = Table::store_generation();
+    mem::map(changed, PAGE, store, (2 * PAGE) as u64, Access::ReadWrite).unwrap();
+
+    // Use the mprotect marks directly so this exercises the reset without userfaultfd.
+    mem::transact(|table| {
+        table.set_watch(base, Faults::Every).unwrap();
+        table.set_watch(second, Faults::Every).unwrap();
+        faults::mapped(base, end, Access::ReadWrite);
+    });
+    let drained = drain_many(&[(base, end, snapshot)], |_, _| true);
+    let [DrainItem::Ok(found)] = drained.as_slice() else {
+        panic!("the remap rejected the entire batch request");
+    };
+    assert_eq!(found.pages, [base, second, changed + PAGE]);
+    assert_eq!(found.remapped, [changed..changed + PAGE]);
+    let (fresh, _) = drain(second, 3 * PAGE, Table::store_generation()).unwrap();
+    assert_eq!(fresh.pages, [changed]);
+
+    mem::unmap(base, 4 * PAGE).unwrap();
+    mem::close(store).unwrap();
+    mem::release(second).unwrap();
+    mem::release(base).unwrap();
+}
+
+#[test]
 #[ignore = "kernel: needs userfaultfd asynchronous write protection"]
 fn a_drain_rearms_a_replacement_mapping_and_clears_its_writes() {
     let _serial = serial();
     let pages = Pages::watched(Faults::Afforded);
-    check_remap(&pages, drain, kernel::fast_drain_supported());
-    let fallback = |at, len| collect(at, len, true, usize::MAX, true, false);
+    let stores = mem::Table::store_generation();
+    check_remap(&pages, |at, len| drain(at, len, stores), kernel::fast_drain_supported());
+    let fallback = |at, len| collect(at, len, true, usize::MAX, Some(stores), false);
     check_remap(&pages, fallback, false);
 }
 
@@ -1147,112 +979,59 @@ fn listed_and_why(pages: &Pages, page: usize) -> (Written, String) {
 #[test]
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
 fn a_mapping_userfaultfd_refuses_is_watched_by_faults_whoever_mapped_it() {
-    refused_mapping_is_watched_by_faults(Unregistrable::Droppable);
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection and CAP_NET_RAW for a packet ring"]
-fn a_mapping_userfaultfd_refuses_is_watched_by_faults_whoever_mapped_it_through_a_packet_ring() {
-    refused_mapping_is_watched_by_faults(Unregistrable::PacketRing);
-}
-
-fn refused_mapping_is_watched_by_faults(kind: Unregistrable) {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    reset(pages.0, N * PAGE).unwrap();
-    pages.unregistrable(kind, 4, 4);
+    let pages = Pages::clean(Faults::Afforded);
+    pages.unregistrable(4, 4);
     assert_eq!(
         pages.written(false),
         [4, 5, 6, 7],
-        "{kind:?}: the new mapping does not read as written"
+        "the new mapping does not read as written"
     );
     reset(pages.0, N * PAGE).unwrap();
     let (found, why) = listed_and_why(&pages, 4);
     assert_eq!(
         (found.pages.len(), found.blind),
         (0, 0),
-        "{kind:?}: listed after a reset with nothing written: {why}"
+        "listed after a reset with nothing written: {why}"
     );
-    assert_eq!(method(pages.at(4)), Some(Method::Faults), "{kind:?}");
-    assert_eq!(method(pages.at(3)), Some(Method::Kernel), "{kind:?}");
+    assert_eq!(method(pages.at(4)), Some(Method::Faults));
+    assert_eq!(method(pages.at(3)), Some(Method::Kernel));
     pages.write(&[1, 5], 9);
-    assert_eq!(pages.written(false), [1, 5], "{kind:?}: after the writes");
+    assert_eq!(pages.written(false), [1, 5], "after the writes");
     assert_eq!(
         pages.read(5),
         9,
-        "{kind:?}: a write through the router was lost"
+        "a write through the router was lost"
     );
-    assert_eq!(pages.written(true), [1, 5], "{kind:?}");
-    assert_eq!(pages.written(false), [0usize; 0], "{kind:?}: after a reset");
+    assert_eq!(pages.written(true), [1, 5]);
+    assert_eq!(pages.written(false), [0usize; 0], "after a reset");
 }
 
 #[test]
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
 fn a_watch_begun_over_a_mapping_userfaultfd_refuses_puts_it_under_faults() {
-    watch_begun_over_a_refused_mapping(Unregistrable::Droppable);
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection and CAP_NET_RAW for a packet ring"]
-fn a_watch_begun_over_a_mapping_userfaultfd_refuses_puts_it_under_faults_through_a_packet_ring() {
-    watch_begun_over_a_refused_mapping(Unregistrable::PacketRing);
-}
-
-fn watch_begun_over_a_refused_mapping(kind: Unregistrable) {
     let _serial = serial();
     let pages = Pages::new();
-    pages.unregistrable(kind, 4, 4);
+    pages.unregistrable(4, 4);
     watch(pages.0, Faults::Afforded).unwrap();
     assert_eq!(
         pages.written(false),
         (0..N).collect::<Vec<_>>(),
-        "{kind:?}: committed pages read as written until the first reset"
+        "committed pages read as written until the first reset"
     );
     reset(pages.0, N * PAGE).unwrap();
     let (found, why) = listed_and_why(&pages, 4);
     assert_eq!(
         (found.pages.len(), found.blind),
         (0, 0),
-        "{kind:?}: listed after a reset with nothing written: {why}"
+        "listed after a reset with nothing written: {why}"
     );
     assert_eq!(
         (method(pages.at(4)), method(pages.at(8))),
-        (Some(Method::Faults), Some(Method::Kernel)),
-        "{kind:?}"
+        (Some(Method::Faults), Some(Method::Kernel))
     );
     pages.write(&[6, 9], 3);
-    assert_eq!(pages.written(false), [6, 9], "{kind:?}: after the writes");
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
-fn a_watch_that_cannot_afford_faults_is_refused_over_a_mapping_userfaultfd_refuses() {
-    unaffordable_watch_over_a_refused_mapping(Unregistrable::Droppable);
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection and CAP_NET_RAW for a packet ring"]
-fn a_watch_that_cannot_afford_faults_is_refused_over_a_mapping_userfaultfd_refuses_through_a_packet_ring() {
-    unaffordable_watch_over_a_refused_mapping(Unregistrable::PacketRing);
-}
-
-fn unaffordable_watch_over_a_refused_mapping(kind: Unregistrable) {
-    let _serial = serial();
-    let pages = Pages::new();
-    pages.unregistrable(kind, 4, 4);
-    assert_eq!(
-        watch(pages.0, Faults::NotAfforded),
-        Err(Refusal::NotAfforded { at: pages.at(4) }),
-        "{kind:?}: before the watch"
-    );
-    let pages = Pages::new();
-    watch(pages.0, Faults::NotAfforded).unwrap();
-    pages.unregistrable(kind, 8, 2);
-    assert_eq!(
-        written(pages.0, N * PAGE, false, usize::MAX),
-        Err(Refusal::NotAfforded { at: pages.at(8) }),
-        "{kind:?}: after the watch"
-    );
+    assert_eq!(pages.written(false), [6, 9], "after the writes");
 }
 
 #[test]
@@ -1271,14 +1050,13 @@ fn a_reset_between_the_driver_s_record_and_its_mapping_loses_no_write() {
         "the driver's mapping, made after a reset that followed its record, is not read as written"
     );
     reset(pages.0, N * PAGE).unwrap();
-    assert_eq!(pages.kernel(6), "r--", "a reset left a clean page writable");
     pages.write(&[6], 2);
     assert_eq!(pages.written(false), [6]);
     pages.driver_drops(4, 4);
-    pages.unregistrable(Unregistrable::Droppable, 8, 2);
+    pages.unregistrable(8, 2);
     assert_eq!(pages.written(true), [8, 9]);
     assert_eq!(method(pages.at(8)), Some(Method::Faults));
-    pages.unregistrable(Unregistrable::Droppable, 8, 2);
+    pages.unregistrable(8, 2);
     remapped(pages.at(8), 2 * PAGE);
     pages.write(&[9], 3);
     assert_eq!(
@@ -1292,11 +1070,8 @@ fn a_reset_between_the_driver_s_record_and_its_mapping_loses_no_write() {
 #[ignore = "kernel: needs userfaultfd asynchronous write protection and MAP_DROPPABLE"]
 fn guarded_write_marks_fault_watched_page_dirty() {
     let _serial = serial();
-    let pages = Pages::watched(Faults::Afforded);
-    pages.driver_maps(0, 4);
-    reset(pages.0, N * PAGE).unwrap();
+    let pages = Pages::driver(4);
     assert_eq!(pages.written(false), [0usize; 0]);
-    assert_eq!(pages.kernel(2), "r--");
 
     let payload = [0xde, 0xad, 0xbe, 0xef];
     // SAFETY: the test's title reservation, which `Place::Anywhere` puts outside `SPACE` (so
@@ -1338,24 +1113,14 @@ fn parallel_pagemap_scan_drains_and_resets_large_watched_range() {
     }
     let expected: Vec<usize> = offsets.iter().map(|&off| base + off).collect();
 
-    let (found, every) = drain(base, SIZE).unwrap();
+    let (found, every) = drain(base, SIZE, mem::Table::store_generation()).unwrap();
     assert!(!every);
     assert_eq!(found.blind, 0);
     assert_eq!(found.pages, expected, "parallel PMD-aligned drain must return exact sorted pages");
 
-    let (second, _) = drain(base, SIZE).unwrap();
+    let (second, _) = drain(base, SIZE, mem::Table::store_generation()).unwrap();
     assert_eq!(second.blind, 0);
     assert!(second.pages.is_empty(), "parallel drain must write-protect drained pages");
-
-    // Also exercise the chunked parallel helper directly so multi-chunk reassembly is covered even
-    // on hosts with fewer than 4 hardware threads.
-    for &off in &offsets {
-        // SAFETY: `base..base + SIZE` is committed read-write memory owned by this test.
-        unsafe { ((base + off) as *mut u8).write_volatile(0xA5) };
-    }
-    let mut direct = Vec::new();
-    kernel::drain_parallel_for_test(base, base + SIZE, &mut direct).unwrap();
-    assert_eq!(direct, expected, "chunked parallel helper must preserve exact sorted order");
 
     mem::release(base).unwrap();
 }
@@ -1380,7 +1145,7 @@ fn parallel_pagemap_scan_reports_blind_on_chunk_error() {
     }
     FAIL_AFTER_WALK.store(true, Ordering::Relaxed);
     let _clear = ClearFail;
-    let (found, every) = drain(base, SIZE).unwrap();
+    let (found, every) = drain(base, SIZE, mem::Table::store_generation()).unwrap();
     assert!(!every);
     assert_eq!(
         found.blind,

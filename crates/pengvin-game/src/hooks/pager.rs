@@ -1,7 +1,8 @@
 //! The title's pager and what it leaves in streamed memory (NV05).
 //! Adapted from Vesuvite `larp-game` `hooks/writes.rs` and `hooks/systems.rs` at `08f1e73`.
 
-use super::{CallSite, Check, Checks, Function};
+use super::checks;
+use super::{CallSite, Function};
 
 /// The streaming pager's statements about its physical chunks, the bytes
 /// the GPU reads of a streamed resource.
@@ -197,109 +198,23 @@ pub struct ReadbackCalls {
     pub plain_size: usize,
 }
 
-impl Checks for StreamedChunks {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        // Every field is named, as in `Pieces`.
-        let Self {
-            place,
-            place_caller,
-            release,
-            release_map,
-            release_tiny,
-            allocate_tiny,
-            mark_tiny,
-            slab_free,
-            slab_free_slot: _,
-            window_a: _,
-            window_size: _,
-            window_b: _,
-            vertex_copy_fills,
-        } = self;
-        place.push(group, "place", out);
-        place_caller.push(group, "place_caller", out);
-        release.push(group, "release", out);
-        release_map.push(group, "release_map", out);
-        release_tiny.push(group, "release_tiny", out);
-        allocate_tiny.push(group, "allocate_tiny", out);
-        mark_tiny.push(group, "mark_tiny", out);
-        slab_free.push(group, "slab_free", out);
-        for (i, f) in vertex_copy_fills.iter().enumerate() {
-            f.push(group, &format!("vertex_copy_fills[{i}]"), out);
-        }
-    }
-}
+checks! { StreamedChunks {
+    place, place_caller, release, release_map, release_tiny, allocate_tiny, mark_tiny, slab_free,
+    vertex_copy_fills,
+} ignoring { slab_free_slot, window_a, window_size, window_b } }
 
-impl Checks for StreamPager {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        // Every field is named, as in `Pieces`.
-        let Self {
-            init,
-            alloc_map,
-            free_map,
-            span_encode,
-            record_mapping,
-            range_alloc,
-            range_free,
-            range_busy,
-            mapping_journal_checks,
-            page_list_probe,
-            pool_handle: _,
-            readback_dest,
-            readback_calls: _,
-            readback_window_check,
-            block_totals: _,
-            lock: _,
-            lock_fn: _,
-            unlock_fn: _,
-            used: _,
-            budget: _,
-            starved: _,
-            peak: _,
-            categories: _,
-            prereserved: _,
-            prereserved_b: _,
-            prereserved_b_load,
-            prereserved_size: _,
-            window_a: _,
-            window_size: _,
-            window_b: _,
-        } = self;
-        init.push(group, "init", out);
-        out.push(Check {
-            group,
-            entry: "prereserved_b_load".into(),
-            rva: prereserved_b_load.0,
-            expect: prereserved_b_load.1,
-        });
-        alloc_map.push(group, "alloc_map", out);
-        free_map.push(group, "free_map", out);
-        span_encode.push(group, "span_encode", out);
-        record_mapping.push(group, "record_mapping", out);
-        range_alloc.push(group, "range_alloc", out);
-        range_free.push(group, "range_free", out);
-        range_busy.push(group, "range_busy", out);
-        for (index, &(rva, expect)) in mapping_journal_checks.iter().enumerate() {
-            out.push(Check {
-                group,
-                entry: format!("mapping_journal_checks[{index}]"),
-                rva,
-                expect,
-            });
-        }
-        page_list_probe.push(group, "page_list_probe", out);
-        readback_dest.push(group, "readback_dest", out);
-        out.push(Check {
-            group,
-            entry: "readback_window_check".into(),
-            rva: readback_window_check.0,
-            expect: readback_window_check.1,
-        });
-    }
-}
+checks! { StreamPager {
+    init, prereserved_b_load, alloc_map, free_map, span_encode, record_mapping, range_alloc,
+    range_free, range_busy, mapping_journal_checks, page_list_probe, readback_dest,
+    readback_window_check,
+} ignoring {
+    pool_handle, readback_calls, block_totals, lock, lock_fn, unlock_fn, used, budget, starved,
+    peak, categories, prereserved, prereserved_b, prereserved_size, window_a, window_size, window_b,
+} }
 
 #[cfg(test)]
 mod placement_tests {
-    use crate::{RETAIL_BLAKE3, hooks::table::HOOKS};
+    use crate::{RETAIL_BLAKE3, hooks::rel32, hooks::table::HOOKS};
 
     fn map() -> Vec<u8> {
         let mut bytes = vec![0; 16 + 3 * 24];
@@ -329,29 +244,16 @@ mod placement_tests {
     fn page_list_probe_checks_the_declared_pool_handle() {
         let pager = HOOKS[0].stream_pager.unwrap();
         let probe = pager.page_list_probe;
-        let displacement = i32::from_le_bytes(probe.entry[3..7].try_into().unwrap());
-        assert_eq!(
-            (probe.rva + 8).wrapping_add_signed(displacement as isize),
-            pager.pool_handle
-        );
+        assert_eq!(rel32(probe.rva + 8, probe.entry, 3), pager.pool_handle);
     }
 
     #[test]
     fn the_range_allocator_calls_the_pagers_block_allocator() {
         let pager = HOOKS[0].stream_pager.unwrap();
-        let entry = pager.range_alloc.entry;
-        let displacement = i32::from_le_bytes(entry[5..9].try_into().unwrap());
-        assert_eq!(
-            (pager.range_alloc.rva + 9).wrapping_add_signed(displacement as isize),
-            0x221_B9E0
-        );
+        let (alloc, free) = (pager.range_alloc, pager.range_free);
+        assert_eq!(rel32(alloc.rva + 9, alloc.entry, 5), 0x221_B9E0);
         // The free adds window A to its argument: the displacement names the window_a global.
-        let entry = pager.range_free.entry;
-        let displacement = i32::from_le_bytes(entry[3..7].try_into().unwrap());
-        assert_eq!(
-            (pager.range_free.rva + 7).wrapping_add_signed(displacement as isize),
-            pager.window_a
-        );
+        assert_eq!(rel32(free.rva + 7, free.entry, 3), pager.window_a);
     }
 
     #[test]

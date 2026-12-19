@@ -265,10 +265,6 @@ pub fn ftz_probe_failures(outputs: &[u32]) -> Vec<(&'static str, u32)> {
     bad
 }
 
-pub fn ftz_probe_passed(outputs: &[u32]) -> bool {
-    ftz_probe_failures(outputs).is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,10 +442,10 @@ mod tests {
             0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000,
             0x8000_0000, 0x0000_0000, 0x0080_0000,
         ];
-        assert!(ftz_probe_passed(&expected));
+        assert!(ftz_probe_failures(&expected).is_empty());
         // If mul(+denorm, +1.0) preserved the denormal, the probe rejects.
         expected[4] = 0x0000_0001;
-        assert!(!ftz_probe_passed(&expected));
+        assert!(!ftz_probe_failures(&expected).is_empty());
     }
 
     #[test]

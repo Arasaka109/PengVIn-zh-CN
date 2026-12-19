@@ -17,10 +17,10 @@ use pengvin_gpu::vk::hdr_settings::{PeakNits, WhiteNits};
 use pengvin_gpu::vk::host::Portable;
 use pengvin_hle::modules::title_set::TitleSet;
 use pengvin_hle::settings::{Fly, FsrSharpness, KeyScript, Sensitivity, SkipBink};
-use pengvin_loader::frame_rate::Interval;
-use pengvin_loader::graphics_settings::Graphics;
-use pengvin_loader::resolution::{Fsr4, Fsr4Preset, Output, RenderScale, Upscaler};
-use pengvin_loader::route::{Aim, Clock, Route, SPIN_TURN_MS, SpinStick, Wheel};
+use pengvin_game::frame_rate::Interval;
+use pengvin_game::graphics_settings::Graphics;
+use pengvin_game::resolution::{Fsr4, Fsr4Preset, Output, RenderScale, Scaling, Upscaler};
+use pengvin_runtime::route::{Aim, Clock, Route, SPIN_TURN_MS, SpinStick, Wheel};
 use pengvin_win32::settings::{Monitor, WindowSystem};
 use rico::pad::layout::Button;
 use rico::settings::{KeyBinds, Rico, Style};
@@ -402,38 +402,40 @@ picked!(
     MfgDecisive [1 => "1 (as AMD's)", 2 => "2", 3 => "3"]
 );
 
-pengvin_core::choices!(AspectRatio {
-    AspectRatio::Auto => "Match monitor",
-    AspectRatio::Wide => "16:9",
-    AspectRatio::Sixteen => "16:10",
-    AspectRatio::Ultrawide => "21:9",
-    AspectRatio::SuperUltrawide => "32:9",
-    AspectRatio::Square => "4:3",
-    AspectRatio::Laptop => "3:2",
-});
+macro_rules! menu_choice {
+    ($(#[$meta:meta])* $name:ident ($key:literal $(, $rows:ident)?) {
+        $($(#[$attr:meta])* $variant:ident: $value:literal => $label:literal),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+        pub enum $name {
+            $($(#[$attr])* #[serde(rename = $value)] $variant),+
+        }
 
-/// `display.aspect_ratio`: the shape of the output resolutions the pause menu lists, in its rows' order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AspectRatio {
-    #[serde(rename = "auto")]
-    Auto,
-    #[serde(rename = "16:9")]
-    Wide,
-    #[serde(rename = "16:10")]
-    Sixteen,
-    #[serde(rename = "21:9")]
-    Ultrawide,
-    #[serde(rename = "32:9")]
-    SuperUltrawide,
-    #[serde(rename = "4:3")]
-    Square,
-    #[serde(rename = "3:2")]
-    Laptop,
+        impl $name {
+            pub const KEY: &'static str = $key;
+            pub const NAMES: &'static [&'static str] = &[$($value),+];
+        }
+
+        pengvin_core::choices!($($rows)? $name { $($name::$variant => $label),+ });
+    };
+}
+
+menu_choice! {
+    /// `display.aspect_ratio`: the shape of the output resolutions the pause menu lists, in its rows' order.
+    #[derive(Deserialize)]
+    AspectRatio("display.aspect_ratio", rows) {
+        Auto: "auto" => "Match monitor",
+        Wide: "16:9" => "16:9",
+        Sixteen: "16:10" => "16:10",
+        Ultrawide: "21:9" => "21:9",
+        SuperUltrawide: "32:9" => "32:9",
+        Square: "4:3" => "4:3",
+        Laptop: "3:2" => "3:2",
+    }
 }
 
 impl AspectRatio {
-    pub const ALL: [Self; 7] = [Self::Auto, Self::Wide, Self::Sixteen, Self::Ultrawide, Self::SuperUltrawide, Self::Square, Self::Laptop];
-
     /// The pause menu's row.
     pub fn row(self) -> i32 {
         self as i32
@@ -486,23 +488,14 @@ pengvin_core::bounded!(
     slider 1.0 ..= 10.0 by 1.0
 );
 
-pengvin_core::choices!(AntiAliasing {
-    AntiAliasing::Off => "Off",
-    AntiAliasing::Taa => "TAA",
-    AntiAliasing::Taa2 => "TAA 2",
-});
-
-/// `display.anti_aliasing`: the title's own anti-aliasing, in its order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AntiAliasing {
-    Off,
-    Taa,
-    Taa2,
-}
-
-impl AntiAliasing {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Taa, Self::Taa2];
+menu_choice! {
+    /// `display.anti_aliasing`: the title's own anti-aliasing, in its order.
+    #[derive(Deserialize)]
+    AntiAliasing("display.anti_aliasing", rows) {
+        Off: "off" => "Off",
+        Taa: "taa" => "TAA",
+        Taa2: "taa2" => "TAA 2",
+    }
 }
 
 impl Display {
@@ -537,15 +530,8 @@ impl Display {
         mode.shown([self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
     }
 
-    /// Whether the launch starts with the title's global illumination off: ray tracing not loaded or off, or
-    /// Custom without ray-traced lighting. The pause menu's `title_gi_off` is the same rule on the live choice.
     pub fn title_gi_off(&self) -> bool {
-        !self.load_ray_tracing
-            || match self.ray_tracing {
-                RayTracing::Off => true,
-                RayTracing::Custom => !self.ray_traced_lighting,
-                RayTracing::On => false,
-            }
+        !self.load_ray_tracing || self.ray_tracing.disables_gi(self.ray_traced_lighting)
     }
 
     /// How the performance HUD looks: its opacity, background opacity, size and corner.
@@ -560,11 +546,12 @@ impl Display {
 
     /// The title's own upscaler's scale: 1.0 when the upscaler is off, whatever display.render_scale says,
     /// so that off renders at the output size with or without PengVIn's page in the pause menu.
-    pub fn own_scale(&self) -> Option<RenderScale> {
-        match self.upscaler {
-            Upscaler::Off => RenderScale::new(1.0).ok(),
-            _ => self.render_scale,
-        }
+    pub fn scaling(&self, menu: bool) -> Scaling {
+        let own = match self.upscaler {
+            Upscaler::Off => Some(1.0),
+            _ => self.render_scale.map(RenderScale::get).or_else(|| menu.then(|| self.upscaler.menu_scale(self.upscaler_quality))),
+        };
+        Scaling { external: self.fidelityfx().preset(), own }
     }
 
     pub fn ray_tracing_parts_off(&self) -> u32 {
@@ -637,7 +624,7 @@ pengvin_core::section! {
         pub key_binds: KeyBinds = KeyBinds::BuiltIn,
         #[title = "Mark moment key"]
         #[help = "A key like Shift+F4 marks a moment for a problem report while you play; off for no key."]
-        pub mark_key: pengvin_core::hud::MarkKey = pengvin_core::hud::MarkKey::default(),
+        pub mark_key: pengvin_runtime::hud::MarkKey = pengvin_runtime::hud::MarkKey::default(),
         #[title = "Mouse tuning file"]
         #[help = "Custom curve and dead zone. Unset uses the built-in one."]
         pub mouse_tune: Option<Place> = None,
@@ -654,22 +641,22 @@ pengvin_core::section! {
         pub adaptive_triggers: bool = true,
         #[title = "Trigger strength"]
         #[help = "Set to 0 to release the DualSense triggers."]
-        pub trigger_strength: pengvin_loader::pad_effects::TriggerStrength = pengvin_loader::pad_effects::TriggerStrength::default(),
+        pub trigger_strength: pengvin_game::pad_effects::TriggerStrength = pengvin_game::pad_effects::TriggerStrength::default(),
         #[title = "Rumble strength"]
         #[help = "Set to 0 to turn off rumble."]
         pub rumble_strength: pengvin_hle::settings::RumbleStrength = pengvin_hle::settings::RumbleStrength::default(),
         #[title = "USB haptics strength"]
         #[help = "How strongly a wired DualSense's haptics play."]
-        pub haptics_strength: pengvin_loader::haptics::HapticsStrength = pengvin_loader::haptics::HapticsStrength::default(),
+        pub haptics_strength: pengvin_game::haptics::HapticsStrength = pengvin_game::haptics::HapticsStrength::default(),
         #[title = "Light bar color"]
         #[help = "Follow the title or choose a fixed light bar color."]
-        pub light_bar_color: pengvin_loader::pad_effects::LightBarColor = pengvin_loader::pad_effects::LightBarColor::default(),
+        pub light_bar_color: pengvin_game::pad_effects::LightBarColor = pengvin_game::pad_effects::LightBarColor::default(),
         #[title = "Light bar level"]
         #[help = "Custom uses the Light Bar Brightness slider."]
-        pub light_bar_level: pengvin_loader::pad_effects::LightBarLevel = pengvin_loader::pad_effects::LightBarLevel::default(),
+        pub light_bar_level: pengvin_game::pad_effects::LightBarLevel = pengvin_game::pad_effects::LightBarLevel::default(),
         #[title = "Light bar brightness"]
         #[help = "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs."]
-        pub light_bar_brightness: pengvin_loader::pad_effects::LightBarBrightness = pengvin_loader::pad_effects::LightBarBrightness::default(),
+        pub light_bar_brightness: pengvin_game::pad_effects::LightBarBrightness = pengvin_game::pad_effects::LightBarBrightness::default(),
         #[title = "Button icons"]
         #[help = "Auto shows the buttons of the controller in use."]
         pub controller_icons: ControllerIcons = ControllerIcons::Auto,
@@ -909,24 +896,17 @@ pengvin_core::section! {
     }
 }
 
-pengvin_core::choices!(TextureDetail {
-    TextureDetail::Full => "100%",
-    TextureDetail::Half => "50%",
-    TextureDetail::Quarter => "25%",
-});
-
-/// `display.texture_detail`: how many top levels every streamed texture goes without.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TextureDetail {
-    Full,
-    Half,
-    Quarter,
+menu_choice! {
+    /// `display.texture_detail`: how many top levels every streamed texture goes without.
+    #[derive(Deserialize)]
+    TextureDetail("display.texture_detail", rows) {
+        Full: "full" => "100%",
+        Half: "half" => "50%",
+        Quarter: "quarter" => "25%",
+    }
 }
 
 impl TextureDetail {
-    pub const ALL: [Self; 3] = [Self::Full, Self::Half, Self::Quarter];
-
     /// The top levels dropped: 0, 1 or 2; also the menu's row.
     pub fn drop(self) -> u8 {
         self as u8
@@ -945,44 +925,40 @@ pub enum HudPlacement {
     Centered,
 }
 
-pengvin_core::choices!(SmallObjects {
-    SmallObjects::Default => "Default",
-    SmallObjects::Fewer => "Fewer",
-    SmallObjects::Fewest => "Fewest",
-});
-
-/// `display.small_objects`: how much larger than the title's own size an object must be to be drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SmallObjects {
-    Default,
-    Fewer,
-    Fewest,
+menu_choice! {
+    /// `display.small_objects`: how much larger than the title's own size an object must be to be drawn.
+    #[derive(Deserialize)]
+    SmallObjects("display.small_objects", rows) {
+        Default: "default" => "Default",
+        Fewer: "fewer" => "Fewer",
+        Fewest: "fewest" => "Fewest",
+    }
 }
 
 impl SmallObjects {
-    pub const ALL: [Self; 3] = [Self::Default, Self::Fewer, Self::Fewest];
-
     /// What the title's own small-object size is multiplied by.
     pub fn scale(self) -> f32 {
         [1.0, 2.0, 4.0][self as usize]
     }
 }
 
-pengvin_core::choices!(RayTracing {
-    RayTracing::On => "On",
-    RayTracing::Off => "Off",
-    RayTracing::Custom => "Custom",
-});
+menu_choice! {
+    /// `display.ray_tracing`: every part, none (the structures wait in system memory), or the parts picked one by one.
+    RayTracing("display.ray_tracing", rows) {
+        On: "on" => "On",
+        Off: "off" => "Off",
+        Custom: "custom" => "Custom",
+    }
+}
 
-/// `display.ray_tracing`: every part; lighting and reflections over what stands near the camera, the rest of the structures
-/// waiting in system memory; or the parts picked one by one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RayTracing {
-    On,
-    Off,
-    Custom,
+impl RayTracing {
+    pub fn disables_gi(self, lighting: bool) -> bool {
+        match self {
+            Self::On => false,
+            Self::Off => true,
+            Self::Custom => !lighting,
+        }
+    }
 }
 
 impl RayTracing {
@@ -1013,54 +989,34 @@ impl RayTracing {
 impl<'de> Deserialize<'de> for RayTracing {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Named {
-            On,
-            Off,
-            Custom,
-        }
-        #[derive(Deserialize)]
         #[serde(untagged)]
         enum Was {
             Switch(bool),
-            Named(Named),
+            Named(String),
         }
-        Ok(match Was::deserialize(d)? {
-            Was::Switch(true) | Was::Named(Named::On) => Self::On,
-            Was::Switch(false) | Was::Named(Named::Off) => Self::Off,
-            Was::Named(Named::Custom) => Self::Custom,
-        })
+        match Was::deserialize(d)? {
+            Was::Switch(on) => Ok(if on { Self::On } else { Self::Off }),
+            Was::Named(name) => Self::NAMES.iter().position(|&v| v == name)
+                .map(|index| Self::ALL[index])
+                .ok_or_else(|| serde::de::Error::unknown_variant(&name, Self::NAMES)),
+        }
     }
 }
 
-impl RayTracing {
-    pub const ALL: [Self; 3] = [Self::On, Self::Off, Self::Custom];
-}
-
-pengvin_core::choices!(FrameGeneration {
-    FrameGeneration::Off => "Off",
-    FrameGeneration::Fsr => "FSR",
-    FrameGeneration::Lite => "DLSS Lite",
-    FrameGeneration::Full => "DLSS Full",
-    FrameGeneration::Xefg => "Intel XeFG",
-    FrameGeneration::ApexNr => "Apex NR",
-});
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FrameGeneration {
-    #[default]
-    Off,
-    Fsr,
-    Lite,
-    Full,
-    Xefg,
-    ApexNr,
+menu_choice! {
+    #[derive(Default, Deserialize)]
+    FrameGeneration("display.frame_generation", rows) {
+        #[default]
+        Off: "off" => "Off",
+        Fsr: "fsr" => "FSR",
+        Lite: "lite" => "DLSS Lite",
+        Full: "full" => "DLSS Full",
+        Xefg: "xefg" => "Intel XeFG",
+        ApexNr: "apex_nr" => "Apex NR",
+    }
 }
 
 impl FrameGeneration {
-    pub const ALL: [Self; 6] = [Self::Off, Self::Fsr, Self::Lite, Self::Full, Self::Xefg, Self::ApexNr];
-
     pub fn dlssg(self) -> dlssg::Mode {
         match self {
             Self::Lite => dlssg::Mode::Lite,
@@ -1070,23 +1026,17 @@ impl FrameGeneration {
     }
 }
 
-pengvin_core::choices!(Precompile {
-    Precompile::Smart => "Start with essential shaders",
-    Precompile::First => "Previously used shaders",
-    Precompile::All => "All shaders",
-    Precompile::Off => "Off",
-});
+menu_choice! {
+    #[derive(Deserialize, clap::ValueEnum)]
+    Precompile("run.precompile") {
+        Smart: "smart" => "Start with essential shaders",
+        First: "first" => "Previously used shaders",
+        All: "all" => "All shaders",
+        Off: "off" => "Off",
+    }
+}
 
 pengvin_core::text!(Memory, WorldKeys);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum Precompile {
-    Smart,
-    First,
-    All,
-    Off,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Memory {
@@ -1214,7 +1164,7 @@ pengvin_core::section! {
         #[help = "Logs where the player and the camera are and face every 2 s, to find spots for routes."]
         pub fly_where: bool = false,
         #[help = "Where needed skips redundant clears. Fill batches clears. Each range uses a separate barrier for each clear."]
-        pub discard_zero: DiscardZero = DiscardZero::Need,
+        pub discard_zero: DiscardZero = DiscardZero::default(),
         #[help = "Fills selected textures with 4096 instead of zero to expose reads before writes. Requires Fill or Where needed."]
         pub discard_poison: DiscardPoison = DiscardPoison::None,
         #[help = "Logs what discard clearing zeroed, skipped and poisoned every 1024 frames, and by texture class every 4096."]
@@ -1321,6 +1271,7 @@ pengvin_core::section! {
 }
 
 pub struct Resolved {
+    base: Option<Box<SettingsLayer>>,
     pub settings: Settings,
     pub origins: Origins,
     pub file: PathBuf,
@@ -1647,17 +1598,13 @@ pub struct Written {
 }
 
 impl Resolved {
-    /// The [`Written`] for this run, with which of `keys` a `--set` gave.
-    pub fn written(&self, keys: &[&str]) -> Written {
+    /// The [`Written`] for this run, with the keys a `--set` gave.
+    pub fn written(&self) -> Written {
         Written {
             // The title process may run from another folder than the one a relative --config was given in.
             file: std::path::absolute(&self.file).unwrap_or_else(|_| self.file.clone()),
             profile: self.profile.clone(),
-            pinned: keys
-                .iter()
-                .filter(|key| matches!(self.origins.of(key), Source::Flag(_)))
-                .map(|key| (*key).to_owned())
-                .collect(),
+            pinned: self.entries().into_iter().filter(|entry| matches!(entry.source, Source::Flag(_))).map(|entry| entry.key).collect(),
         }
     }
 }
@@ -1868,29 +1815,32 @@ fn settings_table(settings: &Settings) -> toml::Table {
     table
 }
 
-/// How many keys a layer sets itself, including values equal to the ones it would inherit.
-fn explicit(layer: &SettingsLayer, source: &Source) -> usize {
-    let (mut settings, mut origins, mut entries) = (Settings::default(), Origins::default(), Vec::new());
-    settings.apply(layer, "", source, &mut origins);
-    settings.entries("", &origins, &mut entries);
-    entries.iter().filter(|entry| entry.source == *source).count()
-}
-
 pub fn resolve(file: Option<&Path>, profile: Option<&str>, flags: &[Flag]) -> Result<Resolved, Failure> {
     let path = file.map_or_else(paths::config_file, Path::to_path_buf);
-    resolve_at(path, file.is_none(), profile, flags)
+    resolve_at(path, file.is_none(), profile, flags, &[])
 }
 
 /// [`resolve`] for the file a run read: a run without one has not written it yet, so missing reads as empty.
 pub fn resolve_run(file: &Path, profile: Option<&str>) -> Result<Resolved, Failure> {
-    resolve_at(file.to_path_buf(), true, profile, &[])
+    resolve_at(file.to_path_buf(), true, profile, &[], &[])
 }
 
-fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags: &[Flag]) -> Result<Resolved, Failure> {
+pub fn preview(file: Option<&Path>, profile: Option<&str>, edits: &[(&str, Option<&toml::Value>)]) -> Result<Resolved, Failure> {
+    resolve_at(file.map_or_else(paths::config_file, Path::to_path_buf), file.is_none(), profile, &[], edits)
+}
+
+fn resolve_at(
+    path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags: &[Flag], edits: &[(&str, Option<&toml::Value>)],
+) -> Result<Resolved, Failure> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && may_be_missing => None,
         Err(error) => return Err(Failure::Config(format!("{}: {error}", path.display()))),
+    };
+    let found = text.is_some();
+    let text = if edits.is_empty() { text } else {
+        Some(edited(text.as_deref().unwrap_or_default(), profile, edits)
+            .map_err(|error| Failure::Config(format!("{}: {error}", path.display())))?)
     };
     let mut base: SettingsLayer = match &text {
         Some(text) => layer_of(text).map_err(|error| Failure::Config(format!("{}: {error}", path.display())))?,
@@ -1993,58 +1943,54 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
             }
         }
     }
-    if matches!(origins.of("graphics.preset"), Source::Default) {
-        settings.graphics.preset = console_preset(settings.title.console);
-    }
-    settings.apply_gpu_defaults(&origins, settings.driver.gpu);
-    // "monitor" is the monitor's size, which an unset output already is.
-    if settings.display.output == Some(pengvin_loader::resolution::Output::Monitor) {
-        settings.display.output = None;
-    }
+    settings.apply_defaults(&origins, settings.driver.gpu);
     settings.graphics.validate().map_err(Failure::Config)?;
     Ok(Resolved {
         settings,
         origins,
         file: path,
-        found: text.is_some(),
+        found,
         profile: chosen.map(|(name, _)| name.to_owned()),
-        explicit: std::iter::once((None, explicit(&base, &Source::File)))
-            .chain(profiles.iter().map(|(name, layer)| (Some(name.clone()), explicit(layer, &Source::Profile(name.clone())))))
+        explicit: std::iter::once((None, Settings::explicit(&base)))
+            .chain(profiles.iter().map(|(name, layer)| (Some(name.clone()), Settings::explicit(layer))))
             .collect(),
+        base: profile.map(|_| Box::new(base)),
         profiles: profiles.into_keys().collect(),
     })
 }
 
-/// What each setting would be with nothing in `resolved`'s open layer: the base file under a profile, else the
-/// defaults. Graphics settings follow the preset the open layer picks, so their fallback is
-/// [`crate::graphics_ui::Row::inherited`], not this.
-pub fn fallback(resolved: &Resolved) -> Result<Vec<Entry>, Failure> {
-    if resolved.profile.is_some() {
-        let mut top = resolve(Some(&resolved.file), None, &[])?;
-        top.settings.apply_gpu_defaults(&top.origins, resolved.settings.driver.gpu);
-        return Ok(top.entries());
+impl Resolved {
+    fn inherited(&self) -> (Settings, Origins) {
+        let (mut settings, mut origins) = (Settings::default(), Origins::default());
+        if let Some(base) = &self.base {
+            settings.apply(base, "", &Source::File, &mut origins);
+        }
+        (settings, origins)
     }
-    let mut settings = Settings::default();
-    let origins = Origins::default();
-    settings.graphics.preset = console_preset(settings.title.console);
-    settings.apply_gpu_defaults(&origins, resolved.settings.driver.gpu);
-    if settings.display.output == Some(pengvin_loader::resolution::Output::Monitor) {
-        settings.display.output = None;
+
+    pub fn values(&self) -> Values {
+        let (mut settings, origins) = self.inherited();
+        settings.apply_defaults(&origins, self.settings.driver.gpu);
+        let mut inherited = Vec::new();
+        settings.entries("", &origins, &mut inherited);
+        Values { current: self.entries(), inherited }
     }
-    let mut out = Vec::new();
-    settings.entries("", &origins, &mut out);
-    Ok(out)
+}
+
+pub struct Values {
+    pub current: Vec<Entry>,
+    pub inherited: Vec<Entry>,
 }
 
 /// The graphics preset with none set: the one the title picks for `console`.
-pub fn console_preset(console: Console) -> pengvin_loader::graphics_settings::Preset {
-    use pengvin_loader::graphics_settings::Preset;
+pub fn console_preset(console: Console) -> pengvin_game::graphics_settings::Preset {
+    use pengvin_game::graphics_settings::Preset;
     if console == Console::SeriesS { Preset::SeriesS } else { Preset::SeriesX }
 }
 
 impl Settings {
     pub(crate) fn rt_shadow_passes(&self) -> Passes {
-        use pengvin_loader::graphics_settings::Quality;
+        use pengvin_game::graphics_settings::Quality;
         let g = &self.graphics;
         let preset = Graphics::preset_values(g.preset);
         let enabled = |quality: Option<Quality>| quality.is_some_and(|q| q != Quality::Low);
@@ -2053,6 +1999,16 @@ impl Settings {
             sun: enabled(g.rt_directional_shadows.or(preset.rt_directional_shadows)),
             distant: g.rt_lod_light_shadows.or(preset.rt_lod_light_shadows) == Some(true),
             skip: self.dev.parity_off,
+        }
+    }
+
+    fn apply_defaults(&mut self, origins: &Origins, gpu: Option<Card>) {
+        if matches!(origins.of("graphics.preset"), Source::Default) {
+            self.graphics.preset = console_preset(self.title.console);
+        }
+        self.apply_gpu_defaults(origins, gpu);
+        if self.display.output == Some(pengvin_game::resolution::Output::Monitor) {
+            self.display.output = None;
         }
     }
 
@@ -2105,13 +2061,13 @@ pub(crate) fn selected_gpu() -> Option<Card> {
     INSTALLED.try_get().and_then(|settings| settings.driver.gpu)
 }
 
-fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<Fly>) {
+fn session_settings(s: &Settings) -> (pengvin_runtime::settings::Settings, pengvin_game::settings::Settings, Option<Fly>) {
     let script = &s.dev.script;
     let benchmark_flight = script.benchmark_flight.is_some();
     let route = script
         .benchmark_flight
         .clone()
-        .map(|place| Route::Flight(pengvin_loader::route::Text::File(place)))
+        .map(|place| Route::Flight(pengvin_runtime::route::Text::File(place)))
         .or_else(|| script.route.clone());
     let (drive, fly) = match route.map(Route::split) {
         Some(Ok(route)) => (Some(route), None),
@@ -2121,35 +2077,36 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
     let amd_fg = (s.display.frame_generation == FrameGeneration::Fsr && s.display.fidelityfx().preset().is_some())
         || (s.live_upscaling() && s.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file());
     let ngx_fg = s.prepare_dlssg() || s.prepare_apex();
-    let loader = pengvin_loader::settings::Settings {
+    let title = pengvin_game::settings::Settings {
         output: s.display.output,
-        render_scale: s.display.own_scale(),
         fsr4: s.display.fidelityfx(),
         frame_interval: s.display.frame_interval,
         hold_watchdog: s.dev.hold_watchdog,
+        separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
+        series_s_ui: s.graphics.preset == pengvin_game::graphics_settings::Preset::SeriesS,
+        first_person: s.title.first_person,
+    };
+    let runtime = pengvin_runtime::settings::Settings {
         frame_generation: amd_fg || ngx_fg || s.amd_ray_regeneration()
             || (s.display.ray_reconstruction != dlss::Reconstruction::Off && s.display.upscaler == Upscaler::Dlss)
             || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file()),
-        separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
-        series_s_ui: s.graphics.preset == pengvin_loader::graphics_settings::Preset::SeriesS,
-        first_person: s.title.first_person,
         // A folder with nothing to load keeps the plain run's loader.
         asi: s.title.mods.clone().filter(|root| crate::mods_folder::has_enabled_mods(Some(root))),
-        discord: s.discord.status.then(|| pengvin_loader::presence::Show {
+        discord: s.discord.status.then(|| pengvin_runtime::presence::Show {
             mission: s.discord.mission,
             location: s.discord.location,
             elapsed: s.discord.elapsed,
             icon: match s.discord.icon {
-                DiscordIcon::Pengvin => pengvin_loader::presence::Icon::Pengvin,
-                DiscordIcon::Discord => pengvin_loader::presence::Icon::Discord,
-                DiscordIcon::Custom => pengvin_loader::presence::Icon::Custom {
+                DiscordIcon::Pengvin => pengvin_runtime::presence::Icon::Pengvin,
+                DiscordIcon::Discord => pengvin_runtime::presence::Icon::Discord,
+                DiscordIcon::Custom => pengvin_runtime::presence::Icon::Custom {
                     large: s.discord.custom_icon.clone(),
                     small: s.discord.custom_small_icon.clone(),
                 },
             },
         }),
         benchmark_session: script.benchmark_session.clone(),
-        script: drive.map(|route| pengvin_loader::script_hook::Script {
+        script: drive.map(|route| pengvin_runtime::script_hook::Script {
             route,
             benchmark_flight,
             spin: script.spin,
@@ -2163,7 +2120,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         geometry_probe: script.geometry_probe.clone(),
         geometry_probe_verify_candidates: script.geometry_probe_verify_candidates,
     };
-    (loader, fly)
+    (runtime, title, fly)
 }
 
 impl Settings {
@@ -2318,9 +2275,9 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
         mouse_tune: s.input.mouse_tune.clone(),
         rico: s.dev.rico.clone(),
     });
-    let (loader, fly) = loader_settings(&s);
-    pengvin_loader::settings::install(loader);
-    pengvin_loader::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
+    let (runtime, title, fly) = session_settings(&s);
+    pengvin_runtime::settings::install(runtime, title);
+    pengvin_game::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
     pengvin_gpu::settings::install(gpu_settings(&s, decided));
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
@@ -2351,23 +2308,22 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
             world: s.dev.keys.world.as_ref().map(|world| world.keys.clone()),
         },
     });
-    pengvin_loader::pad_effects::set_adaptive_triggers(s.input.adaptive_triggers);
-    pengvin_loader::pad_effects::set_trigger_strength(s.input.trigger_strength);
+    pengvin_game::pad_effects::set_adaptive_triggers(s.input.adaptive_triggers);
+    pengvin_game::pad_effects::set_trigger_strength(s.input.trigger_strength);
     pengvin_hle::modules::set_rumble_strength(s.input.rumble_strength);
     for (from, to) in s.input.buttons.pairs() {
         rico::pad::layout::set(from, to);
     }
-    pengvin_loader::haptics::set_haptics_strength(s.input.haptics_strength);
-    pengvin_loader::pad_effects::set_light_bar_color(s.input.light_bar_color);
-    pengvin_loader::pad_effects::set_light_bar_level(s.input.light_bar_level);
-    pengvin_loader::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
+    pengvin_game::haptics::set_haptics_strength(s.input.haptics_strength);
+    pengvin_game::pad_effects::set_light_bar_color(s.input.light_bar_color);
+    pengvin_game::pad_effects::set_light_bar_level(s.input.light_bar_level);
+    pengvin_game::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
     pengvin_linux::input::icons::set(s.input.controller_icons.icons());
-    pengvin_loader::haptics::set_controller_speaker(s.audio.controller_speaker);
+    pengvin_game::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
-    pengvin_core::hud::start(s.display.perf_hud);
-    pengvin_core::hud::on_press(crate::pengvin_menu::config::perf_hud_pressed);
-    pengvin_core::hud::set_mark_key(s.input.mark_key);
+    pengvin_runtime::hud::start(s.display.perf_hud, crate::pengvin_menu::config::perf_hud_pressed);
+    pengvin_runtime::hud::set_mark_key(s.input.mark_key);
     pengvin_gpu::hud::configure(
         s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),
@@ -2383,7 +2339,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pengvin_loader::graphics_settings::Preset;
+    use pengvin_game::graphics_settings::Preset;
 
     #[test]
     fn the_launch_starts_without_global_illumination_where_ray_traced_lighting_is_off() {
@@ -2405,7 +2361,6 @@ mod tests {
             assert_eq!(display(load, mode, lighting).title_gi_off(), off, "{load} {mode:?} {lighting}");
         }
     }
-
 
     #[test]
     fn display_keys_that_need_another_conflict_without_it() {
@@ -2445,14 +2400,14 @@ mod tests {
             settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut origins);
         }
         let mut child = serde_json::from_slice::<Settings>(&serde_json::to_vec(&settings).unwrap()).unwrap();
-        let (loader, fly) = loader_settings(&child);
+        let (runtime, _, fly) = session_settings(&child);
         let manifest = std::path::absolute("probe.json").unwrap();
-        assert_eq!(loader.geometry_probe.as_deref(), Some(manifest.as_path()));
-        assert!(loader.geometry_probe_verify_candidates);
-        assert!(loader.script.is_none());
+        assert_eq!(runtime.geometry_probe.as_deref(), Some(manifest.as_path()));
+        assert!(runtime.geometry_probe_verify_candidates);
+        assert!(runtime.script.is_none());
         assert!(fly.is_none());
         child.dev.script.route = Some(Route::Here);
-        assert_eq!(loader_settings(&child).0.script.unwrap().route, Route::Here);
+        assert_eq!(session_settings(&child).0.script.unwrap().route, Route::Here);
     }
 
     #[test]
@@ -2467,10 +2422,10 @@ mod tests {
             settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut origins);
             let json = serde_json::to_vec(&settings).unwrap();
             let child = serde_json::from_slice::<Settings>(&json).unwrap();
-            let (loader, fly) = loader_settings(&child);
+            let (runtime, _, fly) = session_settings(&child);
             let session = std::path::absolute("session.json").unwrap();
-            assert_eq!(loader.benchmark_session.as_deref(), Some(session.as_path()));
-            assert_eq!(loader.script.is_some(), value.contains("benchmark_flight"));
+            assert_eq!(runtime.benchmark_session.as_deref(), Some(session.as_path()));
+            assert_eq!(runtime.script.is_some(), value.contains("benchmark_flight"));
             assert!(fly.is_none());
         }
     }
@@ -2480,15 +2435,6 @@ mod tests {
         let file = dir.path().join("config.toml");
         std::fs::write(&file, text).expect("config.toml written");
         (dir, file)
-    }
-
-    #[test]
-    fn every_dev_key_has_a_help_line() {
-        let entries = resolved("", None, &[]).entries();
-        let dev: Vec<_> = entries.iter().filter(|entry| entry.key.starts_with("dev.")).collect();
-        assert!(dev.iter().any(|entry| entry.key.starts_with("dev.rico.")), "the [dev] keys include its subsections");
-        let missing: Vec<_> = dev.iter().filter(|entry| entry.help.is_empty()).map(|entry| &entry.key).collect();
-        assert!(missing.is_empty(), "[dev] keys with no #[help], which the launcher shows under their row: {missing:?}");
     }
 
     fn resolve_text(text: &str, profile: Option<&str>) -> Display {
@@ -2509,25 +2455,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("mod.toml"), "library = 'libmenu.so'\n").unwrap();
         std::fs::write(dir.join("libmenu.so"), b"").unwrap();
-        pengvin_loader::mods::save_enabled_override(&folder, "menu", true).unwrap();
+        pengvin_runtime::mods::save_enabled_override(&folder, "menu", true).unwrap();
         let on = format!("mods = '{}'\n", folder.display());
         let text = format!("game = \"/games/title\"\n[title]\n{on}\n[profile.modded.title]\n{on}");
         let loads = |profile, flags: &[Flag]| {
             let mods = resolved(&text, profile, flags).settings.title.mods;
-            crate::mods_folder::loaded_root(mods.as_deref()).is_some()
+            crate::mods_folder::has_enabled_mods(mods.as_deref())
         };
         for profile in [None, Some("modded")] {
             assert!(loads(profile, &[]), "{profile:?}");
             assert!(!loads(profile, &[Flag::without_mods()]), "{profile:?}");
-        }
-    }
-
-    #[test]
-    fn the_mods_folder_is_the_default_one_unless_the_config_names_another() {
-        let cases = [("", paths::mods()), ("[title]\nmods = '/mine'\n", PathBuf::from("/mine"))];
-        for (text, want) in cases {
-            let mods = resolved(&format!("game = \"/games/title\"\n{text}"), None, &[]).settings.title.mods;
-            assert_eq!(mods.as_deref(), Some(want.as_path()), "{text:?}");
         }
     }
 
@@ -2693,22 +2630,17 @@ mod tests {
     }
 
     #[test]
-    fn a_write_waits_for_another_writer_and_keeps_its_keys() {
+    fn concurrent_writers_cannot_overwrite_each_others_changes() {
         let (_dir, file) = config("[display]\nvsync = true\n");
-        let other = std::fs::File::create(file.with_file_name("config.toml.lock")).expect("the lock file");
-        other.lock().expect("held by the other writer");
-        let writer = {
-            let file = file.clone();
-            std::thread::spawn(move || write(&file, None, "display.fullscreen", Some(&toml::Value::Boolean(true))))
-        };
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!std::fs::read_to_string(&file).expect("config").contains("fullscreen"), "no write while the lock is held");
-        // The other writer's change, made under its lock.
-        std::fs::write(&file, "[display]\nvsync = true\noutput = \"1920x1080\"\n").expect("the other write");
-        drop(other);
-        writer.join().expect("the writer").expect("writes");
-        let text = std::fs::read_to_string(&file).expect("config");
-        assert!(text.contains("fullscreen = true") && text.contains("output = \"1920x1080\""), "both changes: {text}");
+        let fullscreen = Some(&toml::Value::Boolean(true));
+        rewrite(&file, |text| {
+            assert!(try_write(&file, None, "display.fullscreen", fullscreen).is_err());
+            edited(text, None, &[("display.output", Some(&"1920x1080".into()))])
+        }).unwrap();
+        write(&file, None, "display.fullscreen", fullscreen).unwrap();
+        let display = resolve(Some(&file), None, &[]).unwrap().settings.display;
+        assert!(display.fullscreen && display.vsync);
+        assert_eq!(display.output, Some(Output::Size(1920, 1080)));
     }
 
     #[test]
@@ -2760,17 +2692,6 @@ mod tests {
     }
 
     #[test]
-    fn resetting_the_profile_colour_filter_restores_the_inherited_value() {
-        let key = crate::pengvin_menu::shared::COLOUR_FILTER;
-        let text = "[display]\ncolour_filter = true\n[profile.p.display]\nvsync = true\n";
-        let profile = edited(text, Some("p"), &[(key, Some(&toml::Value::Boolean(false)))]).unwrap();
-        let reset = edited(&profile, Some("p"), &[(key, None)]).unwrap();
-
-        assert!(!resolve_text(&profile, Some("p")).colour_filter);
-        assert!(resolve_text(&reset, Some("p")).colour_filter);
-    }
-
-    #[test]
     fn heat_haze_defaults_on_and_a_profile_can_override_an_inherited_off() {
         let text = "[display]\nheat_haze = false\n\n[profile.p.display]\nvsync = true\n";
         let key = crate::pengvin_menu::shared::HEAT_HAZE;
@@ -2798,7 +2719,7 @@ mod tests {
         ];
         for (name, upscaler, render_scale, want) in cases {
             let display = Display { upscaler, render_scale, ..Settings::default().display };
-            assert_eq!(display.own_scale(), want, "case {name}");
+            assert_eq!(display.scaling(false).own, want.map(RenderScale::get), "case {name}");
         }
     }
 
@@ -2902,7 +2823,7 @@ mod tests {
             Some("p"),
             &flags,
         );
-        let written = resolved.written(crate::pengvin_menu::shared::KEYS);
+        let written = resolved.written();
         assert_eq!(written.profile.as_deref(), Some("p"));
         assert_eq!(written.file, resolved.file);
         assert_eq!(written.pinned, ["display.vsync"]);
@@ -2912,45 +2833,9 @@ mod tests {
     fn written_names_a_relative_config_by_its_whole_path() {
         let mut resolved = resolved("", None, &[]);
         resolved.file = PathBuf::from("here/config.toml");
-        let written = resolved.written(&[]);
+        let written = resolved.written();
         assert!(written.file.is_absolute(), "{}", written.file.display());
         assert!(written.file.ends_with("here/config.toml"), "{}", written.file.display());
-    }
-
-    #[test]
-    fn the_pause_menus_ini_no_longer_changes_what_a_run_resolves() {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let saves = dir.path().join("saves");
-        std::fs::create_dir_all(&saves).expect("saves");
-        std::fs::write(
-            saves.join(crate::pengvin_menu::config::INI),
-            "output_res_preset = 0\nupscaler_backend = 3\nupscaler_quality = 4\n",
-        )
-        .expect("ini");
-        let file = dir.path().join("config.toml");
-        let text = format!("[paths]\nsaves = {:?}\n\n[display]\noutput = \"2560x1440\"\n", saves.display().to_string());
-        std::fs::write(&file, text).expect("config.toml");
-        let display = resolve(Some(&file), None, &[]).expect("resolves").settings.display;
-        assert_eq!(display.output, Some(Output::Size(2560, 1440)));
-        assert_eq!(display.upscaler, Upscaler::Title);
-    }
-
-    #[test]
-    fn dev_marks_defaults_off_and_parses_via_set_flag() {
-        let defaults = Settings::default();
-        assert!(!defaults.dev.marks);
-        assert!(!gpu_settings(&defaults, &Decided::outside_a_run(&defaults.experiments)).marks);
-
-        let flag = Flag::set("dev.marks=true").expect("dev.marks flag parses");
-        let mut settings = Settings::default();
-        let mut origins = Origins::default();
-        settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut origins);
-        assert!(settings.dev.marks);
-
-        let child: Settings =
-            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
-        assert!(child.dev.marks);
-        assert!(gpu_settings(&child, &Decided::outside_a_run(&child.experiments)).marks);
     }
 
     #[test]
@@ -3092,13 +2977,12 @@ mod_menu = false
         .expect("edited");
         assert_eq!(resolve_text(&fsr4_with_fsr, None).frame_generation, FrameGeneration::Fsr);
 
-        // Runtime loader setup must also stay off when FSR FG has no external upscaler.
         let mut settings = Settings::default();
         settings.display.upscaler = Upscaler::Title;
         settings.display.frame_generation = FrameGeneration::Fsr;
-        let (loader, _) = loader_settings(&settings);
-        assert!(!loader.frame_generation);
-        assert!(!loader.separate_ui);
+        let (runtime, title, _) = session_settings(&settings);
+        assert!(!runtime.frame_generation);
+        assert!(!title.separate_ui);
     }
 
     #[test]

@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 use pengvin_gpu::d3d12x::DumpCompile;
 
+#[path = "support/spirv.rs"]
+mod spv;
+
 struct Row {
     name: String,
     result: DumpCompile,
@@ -34,9 +37,9 @@ fn line(label: &str, mut v: Vec<Duration>) {
     );
 }
 
-fn write_rows(
+fn write_rows<'a>(
     path: Option<&std::path::Path>,
-    rows: impl IntoIterator<Item = (String, Result<DumpCompile, String>)>,
+    rows: impl IntoIterator<Item = (&'a str, &'a DumpCompile)>,
 ) {
     let Some(path) = path else {
         return;
@@ -44,10 +47,7 @@ fn write_rows(
     let mut f = std::io::BufWriter::new(std::fs::File::create(path).expect("tsv"));
     writeln!(f, "pipeline\tkind\tstage\tnative_code_bytes\tspirv_words\ttranslate_ms\tvkCreate_ms\tplan\tblocks\tdispatch_entries\tback_edges\tmodifies_exec\ttranslate_cpu_ms\tvkCreate_cpu_ms\tprogram\tcode_array_bytes\tisa_bytes\tvgprs\tsgprs\tspilled_vgprs\tspilled_sgprs\tscratch").expect("write tsv header");
     for (name, result) in rows {
-        let Ok(result) = result else {
-            continue;
-        };
-        for s in result.stages {
+        for s in &result.stages {
             let sh = s.shape;
             writeln!(
                 f,
@@ -77,26 +77,6 @@ fn write_rows(
             )
             .expect("write tsv row");
         }
-    }
-}
-
-fn spirv_val(words: &[u32]) -> Result<(), String> {
-    let mut child = std::process::Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let _ = stdin.write_all(&bytes);
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
 }
 
@@ -211,12 +191,11 @@ fn main() {
                 eprintln!("shipped {idx}: {e}");
             }
         }
-        write_rows(
-            tsv.as_deref(),
-            results
-                .into_iter()
-                .map(|(idx, result)| (format!("shipped_{idx}"), result)),
-        );
+        let named: Vec<(String, &DumpCompile)> = results
+            .iter()
+            .filter_map(|(idx, result)| Some((format!("shipped_{idx}"), result.as_ref().ok()?)))
+            .collect();
+        write_rows(tsv.as_deref(), named.iter().map(|(name, result)| (name.as_str(), *result)));
         return;
     }
 
@@ -276,17 +255,14 @@ fn main() {
                         Ok(Ok(mut result)) => {
                             for st in &mut result.stages {
                                 if let (Some(dir), Some(words)) = (&dump, &st.validation) {
-                                    let bytes: Vec<u8> =
-                                        words.iter().flat_map(|w| w.to_le_bytes()).collect();
                                     let _ = std::fs::write(
                                         dir.join(format!("{name}.{:?}.spv", st.stage)),
-                                        bytes,
+                                        spv::bytes(words),
                                     );
                                 }
                                 if let Some(words) = st.validation.take()
-                                    && let Err(e) = spirv_val(&words)
+                                    && let Err(first) = spv::validate(&spv::bytes(&words))
                                 {
-                                    let first = e.lines().next().unwrap_or("").to_string();
                                     errors
                                         .lock()
                                         .unwrap()
@@ -413,41 +389,7 @@ fn main() {
         );
     }
 
-    if let Some(path) = tsv {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).expect("tsv"));
-        writeln!(f, "pipeline\tkind\tstage\tnative_code_bytes\tspirv_words\ttranslate_ms\tvkCreate_ms\tplan\tblocks\tdispatch_entries\tback_edges\tmodifies_exec\ttranslate_cpu_ms\tvkCreate_cpu_ms\tprogram\tcode_array_bytes\tisa_bytes\tvgprs\tsgprs\tspilled_vgprs\tspilled_sgprs\tscratch").expect("write tsv header");
-        for r in &fresh {
-            for s in &r.result.stages {
-                let sh = s.shape;
-                let _ = writeln!(
-                    f,
-                    "{}\t{}\t{:?}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    r.name,
-                    r.result.kind,
-                    s.stage,
-                    s.native_code_bytes,
-                    s.words,
-                    s.translate.as_secs_f64() * 1e3,
-                    r.result.compile.as_secs_f64() * 1e3,
-                    sh.map_or("?", |x| x.plan),
-                    sh.map_or(0, |x| x.blocks),
-                    sh.map_or(0, |x| x.dispatch_entries),
-                    sh.map_or(0, |x| x.back_edges),
-                    sh.is_some_and(|x| x.modifies_exec),
-                    s.translate_cpu.as_secs_f64() * 1e3,
-                    r.result.compile_cpu.as_secs_f64() * 1e3,
-                    s.program,
-                    s.code_array_bytes,
-                    s.isa.map_or(0, |i| i.code_bytes),
-                    s.isa.map_or(0, |i| i.vgprs),
-                    s.isa.map_or(0, |i| i.sgprs),
-                    s.isa.map_or(0, |i| i.spilled_vgprs),
-                    s.isa.map_or(0, |i| i.spilled_sgprs),
-                    s.isa.map_or(0, |i| i.scratch_per_wave),
-                );
-            }
-        }
-    }
+    write_rows(tsv.as_deref(), fresh.iter().map(|r| (r.name.as_str(), &r.result)));
 
     let err_map = errors.lock().unwrap();
     if !err_map.is_empty() {

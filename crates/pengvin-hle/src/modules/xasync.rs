@@ -1642,6 +1642,43 @@ mod tests {
         crate::modules::xgameruntime::method(&OBJECT, offset)
     }
 
+    fn new_queue(work: u32, completion: u32) -> *const Queue {
+        let mut queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(work, completion, &mut queue), S_OK);
+        queue
+    }
+
+    fn composite(queue: *const Queue) -> *const Queue {
+        let (mut work, mut completion, mut out) = (std::ptr::null(), std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueGetPort(queue, WORK, &mut work), S_OK);
+        assert_eq!(XTaskQueueGetPort(queue, COMPLETION, &mut completion), S_OK);
+        assert_eq!(XTaskQueueCreateComposite(work, completion, &mut out), S_OK);
+        out
+    }
+
+    fn new_block(queue: *const Queue, callback: Option<CompletionRoutine>) -> AsyncBlock {
+        AsyncBlock {
+            queue,
+            context: std::ptr::null_mut(),
+            callback,
+            internal: [0; 4],
+        }
+    }
+
+    fn begin(block: *mut AsyncBlock, context: *mut c_void, identity: *const c_void, provider: Provider) -> HRESULT {
+        XAsyncBegin(block, context, identity, std::ptr::null(), Some(provider))
+    }
+
+    fn submit(queue: *const Queue, delay_ms: u32, context: *mut c_void, callback: Callback) -> HRESULT {
+        XTaskQueueSubmitDelayedCallback(queue, WORK, delay_ms, context, Some(callback))
+    }
+
+    fn take_result<T>(block: *mut AsyncBlock, identity: *const c_void, out: &mut T) -> (HRESULT, usize) {
+        let mut used = 0;
+        let hr = XAsyncGetResult(block, identity, size_of::<T>(), (out as *mut T).cast(), &mut used);
+        (hr, used)
+    }
+
     static RAN: AtomicU32 = AtomicU32::new(0);
     extern "win64" fn count(context: *mut c_void, canceled: bool) {
         RAN.fetch_add(
@@ -1712,24 +1749,15 @@ mod tests {
         extern "win64" fn idle(_: u32, _: *const ProviderData) -> HRESULT {
             S_OK
         }
-        let fresh = || AsyncBlock {
-            queue: std::ptr::null(),
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        };
         let (none, identity) = (std::ptr::null_mut(), 0x1e as *const c_void);
-        let begin = |block: &mut AsyncBlock, provider: Provider| {
-            XAsyncBegin(block, none, identity, std::ptr::null(), Some(provider))
-        };
 
-        let mut block = fresh();
-        assert_eq!(begin(&mut block, left), S_OK);
+        let mut block = new_block(std::ptr::null(), None);
+        assert_eq!(begin(&mut block, none, identity, left), S_OK);
         assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
-        assert_eq!(begin(&mut block, left), E_INVALIDARG);
+        assert_eq!(begin(&mut block, none, identity, left), E_INVALIDARG);
         assert_eq!(CLEANED.load(Ordering::SeqCst), 0);
 
-        block = fresh();
+        block = new_block(std::ptr::null(), None);
         assert_eq!(finished_with(&mut block, identity, Ok(vec![9])), S_OK);
         assert_eq!(CLEANED.load(Ordering::SeqCst), 1, "the call left behind");
         let mut value = 0u8;
@@ -1737,35 +1765,20 @@ mod tests {
         assert_eq!(value, 9);
         assert!(active_call(&mut block).is_none());
 
-        let mut block = fresh();
-        assert_eq!(begin(&mut block, idle), S_OK);
-        block = fresh();
-        assert_eq!(begin(&mut block, left), E_INVALIDARG);
+        let mut block = new_block(std::ptr::null(), None);
+        assert_eq!(begin(&mut block, none, identity, idle), S_OK);
+        block = new_block(std::ptr::null(), None);
+        assert_eq!(begin(&mut block, none, identity, left), E_INVALIDARG);
         XAsyncComplete(&mut block, E_ABORT, 0);
         assert!(active_call(&mut block).is_none());
     }
 
     #[test]
-    fn async_calls_complete_and_return_results() {
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(1, 0, &mut q), S_OK);
-        let mut block = AsyncBlock {
-            queue: q,
-            context: std::ptr::null_mut(),
-            callback: Some(completed),
-            internal: [0; 4],
-        };
+    fn async_calls_complete_and_return_results_once() {
+        let q = new_queue(1, 0);
+        let mut block = new_block(q, Some(completed));
         let identity = 0x1d as *const c_void;
-        assert_eq!(
-            XAsyncBegin(
-                &mut block,
-                42 as *mut c_void,
-                identity,
-                std::ptr::null(),
-                Some(provider)
-            ),
-            S_OK
-        );
+        assert_eq!(begin(&mut block, 42 as *mut c_void, identity, provider), S_OK);
         assert_eq!(XAsyncGetStatus(&mut block, true), S_OK);
         let mut size = 0;
         assert_eq!(XAsyncGetResultSize(&mut block, &mut size), S_OK);
@@ -1774,21 +1787,16 @@ mod tests {
         assert!(XTaskQueueDispatch(q, COMPLETION, INFINITE));
         assert_eq!(COMPLETED.load(Ordering::SeqCst), 1);
 
-        let mut value = 0u64;
         let mut small = 0u32;
-        let out = (&mut small as *mut u32).cast();
-        assert_eq!(
-            XAsyncGetResult(&mut block, identity, 4, out, std::ptr::null_mut()),
-            E_NOT_SUFFICIENT_BUFFER
-        );
-        let out = (&mut value as *mut u64).cast();
-        let mut used = 0;
-        assert_eq!(
-            XAsyncGetResult(&mut block, identity, 8, out, &mut used),
-            S_OK
-        );
-        assert_eq!((value, used), (42, 8));
+        assert_eq!(take_result(&mut block, identity, &mut small).0, E_NOT_SUFFICIENT_BUFFER);
+        let mut value = 0u64;
+        assert_eq!(take_result(&mut block, identity, &mut value), (S_OK, 8));
+        assert_eq!(value, 42);
         assert!(active_call(&mut block).is_none(), "the call ends with its result");
+        assert_eq!(take_result(&mut block, identity, &mut value).0, E_ILLEGAL_METHOD_CALL);
+        assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
+        assert_eq!(XAsyncGetResultSize(&mut block, &mut size), S_OK);
+        assert_eq!(size, 8);
         XTaskQueueCloseHandle(q);
     }
 
@@ -1801,16 +1809,9 @@ mod tests {
 
     fn reused_block(queue: *const Queue, reuse: &Reuse) -> AsyncBlock {
         AsyncBlock {
-            queue,
             context: std::ptr::from_ref(reuse).cast_mut().cast(),
-            callback: Some(begin_next),
-            internal: [0; 4],
+            ..new_block(queue, Some(begin_next))
         }
-    }
-
-    fn begin(block: *mut AsyncBlock, context: *mut c_void, provider: Provider) -> HRESULT {
-        let none = std::ptr::null();
-        XAsyncBegin(block, context, none, none.cast(), Some(provider))
     }
 
     extern "win64" fn begin_next(block: *mut AsyncBlock) {
@@ -1819,7 +1820,7 @@ mod tests {
         // SAFETY: as above.
         let reuse = unsafe { &*context.cast::<Reuse>() };
         if reuse.completions.fetch_add(1, Ordering::SeqCst) == 0 {
-            let hr = begin(block, context, next_call);
+            let hr = begin(block, context, std::ptr::null(), next_call);
             reuse.next_begun.store(hr == S_OK, Ordering::SeqCst);
         }
     }
@@ -1847,54 +1848,37 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_calls_work_result_leaves_the_next_call_alone() {
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 3, &mut q), S_OK);
-        let reuse = Reuse::default();
-        let mut block = reused_block(q, &reuse);
-        assert_eq!(begin(&mut block, std::ptr::null_mut(), ends_itself), S_OK);
-        assert_eq!(XAsyncSchedule(&mut block, 0), S_OK);
-        assert!(XTaskQueueDispatch(q, WORK, 0));
-        assert!(reuse.next_begun.load(Ordering::SeqCst));
-        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
-        assert_eq!(reuse.completions.load(Ordering::SeqCst), 1);
+    fn a_call_ended_by_its_work_or_a_cancel_leaves_the_next_call_alone() {
+        for cancel in [false, true] {
+            let q = new_queue(0, 3);
+            let reuse = Reuse::default();
+            let mut block = reused_block(q, &reuse);
+            assert_eq!(begin(&mut block, std::ptr::null_mut(), std::ptr::null(), ends_itself), S_OK);
+            assert_eq!(XAsyncSchedule(&mut block, 0), S_OK);
+            if cancel {
+                XAsyncCancel(&mut block);
+            } else {
+                assert!(XTaskQueueDispatch(q, WORK, 0));
+            }
+            assert!(reuse.next_begun.load(Ordering::SeqCst), "cancel: {cancel}");
+            assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING, "cancel: {cancel}");
+            if cancel {
+                assert!(XTaskQueueDispatch(q, WORK, 0));
+                assert!(!reuse.next_worked.load(Ordering::SeqCst));
+                assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+            }
+            assert_eq!(reuse.completions.load(Ordering::SeqCst), 1, "cancel: {cancel}");
 
-        XAsyncCancel(&mut block);
-        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
-        XTaskQueueCloseHandle(q);
-    }
-
-    #[test]
-    fn a_canceled_call_leaves_the_next_call_alone() {
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 3, &mut q), S_OK);
-        let reuse = Reuse::default();
-        let mut block = reused_block(q, &reuse);
-        assert_eq!(begin(&mut block, std::ptr::null_mut(), ends_itself), S_OK);
-        assert_eq!(XAsyncSchedule(&mut block, 0), S_OK);
-        XAsyncCancel(&mut block);
-        assert!(reuse.next_begun.load(Ordering::SeqCst));
-        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
-        assert!(XTaskQueueDispatch(q, WORK, 0));
-        assert!(!reuse.next_worked.load(Ordering::SeqCst));
-        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
-        assert_eq!(reuse.completions.load(Ordering::SeqCst), 1);
-
-        XAsyncCancel(&mut block);
-        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
-        XTaskQueueCloseHandle(q);
+            XAsyncCancel(&mut block);
+            assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT, "cancel: {cancel}");
+            XTaskQueueCloseHandle(q);
+        }
     }
 
     #[test]
     fn a_canceled_pending_call_leaves_the_next_call_alone() {
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
-        let mut block = AsyncBlock {
-            queue: q,
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        };
+        let q = new_queue(0, 0);
+        let mut block = new_block(q, None);
         let identity = 0x78 as *const c_void;
         thread_local! {
             static HELD_TO_EXIT: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
@@ -1949,43 +1933,18 @@ mod tests {
                 _ => S_OK,
             }
         }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
-        let mut block = AsyncBlock {
-            queue: q,
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        };
+        let q = new_queue(0, 0);
+        let mut block = new_block(q, None);
         let identity = 0x77 as *const c_void;
-        assert_eq!(
-            XAsyncBegin(
-                &mut block,
-                std::ptr::null_mut(),
-                identity,
-                std::ptr::null(),
-                Some(provider)
-            ),
-            S_OK
-        );
+        assert_eq!(begin(&mut block, std::ptr::null_mut(), identity, provider), S_OK);
         assert!(XTaskQueueDispatch(q, WORK, 0));
         assert_eq!(XAsyncGetStatus(&mut block, false), S_FALSE);
         let mut size = 0;
         assert_eq!(XAsyncGetResultSize(&mut block, &mut size), S_FALSE);
         assert_eq!(size, 8);
         let mut value = 0u64;
-        let mut used = 0;
-        assert_eq!(
-            XAsyncGetResult(
-                &mut block,
-                identity,
-                8,
-                (&mut value as *mut u64).cast(),
-                &mut used
-            ),
-            S_OK
-        );
-        assert_eq!((value, used), (0x1234, 8));
+        assert_eq!(take_result(&mut block, identity, &mut value), (S_OK, 8));
+        assert_eq!(value, 0x1234);
         assert!(
             active_call(&raw mut block).is_none(),
             "the call ends with its result"
@@ -2016,42 +1975,17 @@ mod tests {
                 _ => S_OK,
             }
         }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
-        let mut block = AsyncBlock {
-            queue: q,
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        };
+        let q = new_queue(0, 0);
+        let mut block = new_block(q, None);
         let identity = 0x78 as *const c_void;
-        assert_eq!(
-            XAsyncBegin(
-                &mut block,
-                std::ptr::null_mut(),
-                identity,
-                std::ptr::null(),
-                Some(provider),
-            ),
-            S_OK
-        );
+        assert_eq!(begin(&mut block, std::ptr::null_mut(), identity, provider), S_OK);
         assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
         XAsyncCancel(&mut block);
         assert_eq!(CANCELS.load(Ordering::SeqCst), 0);
         assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
         let mut byte = 0u8;
-        let mut used = 0;
-        assert_eq!(
-            XAsyncGetResult(
-                &mut block,
-                identity,
-                1,
-                (&mut byte as *mut u8).cast(),
-                &mut used,
-            ),
-            S_OK
-        );
-        assert_eq!((byte, used), (0x5a, 1));
+        assert_eq!(take_result(&mut block, identity, &mut byte), (S_OK, 1));
+        assert_eq!(byte, 0x5a);
         XTaskQueueCloseHandle(q);
     }
 
@@ -2060,12 +1994,7 @@ mod tests {
         extern "win64" fn work(_: *mut AsyncBlock) -> HRESULT {
             E_ABORT
         }
-        let mut block = AsyncBlock {
-            queue: std::ptr::null(),
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        };
+        let mut block = new_block(std::ptr::null(), None);
         assert_eq!(
             slot::<extern "win64" fn(This, *mut AsyncBlock, Option<Work>) -> HRESULT>(0x30)(
                 &OBJECT,
@@ -2089,17 +2018,10 @@ mod tests {
         extern "win64" fn releases(_: *mut c_void, _: bool) {
             SECOND.raise();
         }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        let q = new_queue(1, 1);
         let none = std::ptr::null_mut();
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(waits)),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(releases)),
-            S_OK
-        );
+        assert_eq!(submit(q, 0, none, waits), S_OK);
+        assert_eq!(submit(q, 0, none, releases), S_OK);
         assert!(FIRST.wait(), "the first callback never saw the second run");
         XTaskQueueCloseHandle(q);
     }
@@ -2123,21 +2045,14 @@ mod tests {
         }
         let run_one = |queue, nth| {
             let context = (&raw const sender).cast_mut().cast();
-            assert_eq!(
-                XTaskQueueSubmitDelayedCallback(queue, WORK, 0, context, Some(ran)),
-                S_OK
-            );
+            assert_eq!(submit(queue, 0, context, ran), S_OK);
             assert!(runs.recv_timeout(Duration::from_secs(5)).is_ok(), "callback {nth} did not run");
         };
         let (long, short) = (Duration::from_secs(5), Duration::from_millis(200));
         let none = std::ptr::null_mut();
 
-        let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
-        assert_eq!(XTaskQueueCreate(0, 0, &mut a), S_OK);
-        let (mut work, mut completion) = (std::ptr::null(), std::ptr::null());
-        assert_eq!(XTaskQueueGetPort(a, WORK, &mut work), S_OK);
-        assert_eq!(XTaskQueueGetPort(a, COMPLETION, &mut completion), S_OK);
-        assert_eq!(XTaskQueueCreateComposite(work, completion, &mut b), S_OK);
+        let a = new_queue(0, 0);
+        let b = composite(a);
 
         let ended = dispatcher(a);
         run_one(a, 1);
@@ -2158,33 +2073,30 @@ mod tests {
     }
 
     #[test]
-    fn terminate_cancels_what_is_queued() {
-        static TERMINATED: AtomicBool = AtomicBool::new(false);
+    fn terminate_cancels_what_its_queue_holds_and_refuses_more() {
+        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        extern "win64" fn record(_: *mut c_void, canceled: bool) {
+            lock(&EVENTS).push(if canceled { "canceled" } else { "ran" });
+        }
         extern "win64" fn terminated(_: *mut c_void) {
-            TERMINATED.store(true, Ordering::SeqCst);
+            lock(&EVENTS).push("terminated");
         }
-        extern "win64" fn note(context: *mut c_void, canceled: bool) {
-            // SAFETY: the test passes a pointer to its flag.
-            unsafe { *context.cast::<bool>() = canceled };
-        }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
-        let mut canceled = false;
-        let flag = (&mut canceled as *mut bool).cast();
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, flag, Some(note)),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueTerminate(q, true, std::ptr::null_mut(), Some(terminated)),
-            S_OK
-        );
-        assert!(canceled && TERMINATED.load(Ordering::SeqCst));
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, flag, Some(note)),
-            E_ABORT
-        );
+        let (q, other) = (new_queue(0, 0), new_queue(0, 0));
+        let none = std::ptr::null_mut();
+        assert_eq!(submit(q, 0, none, record), S_OK);
+        assert_eq!(submit(q, 60_000, none, record), S_OK);
+        assert_eq!(submit(other, 30, none, record), S_OK);
+        assert_eq!(XTaskQueueTerminate(q, true, none, Some(terminated)), S_OK);
+        assert_eq!(*lock(&EVENTS), ["canceled", "canceled", "terminated"]);
+        let armed = queue(q).unwrap();
+        assert!(lock(&armed.delayed).is_empty(), "a canceled callback can still be delivered");
+        assert_eq!(TimerWheel::pending_for(&armed), 0, "its timer is still armed");
+        drop(armed);
+        assert_eq!(submit(q, 0, none, record), E_ABORT);
+        assert!(XTaskQueueDispatch(other, WORK, 2000), "another queue's timer was canceled");
+        assert_eq!(*lock(&EVENTS), ["canceled", "canceled", "terminated", "ran"]);
         XTaskQueueCloseHandle(q);
+        XTaskQueueCloseHandle(other);
     }
 
     #[test]
@@ -2196,32 +2108,15 @@ mod tests {
             // SAFETY: the test passes a pointer to an AtomicBool.
             unsafe { &*context.cast::<AtomicBool>() }.store(canceled, Ordering::SeqCst);
         }
+        let flag = |canceled: &'static AtomicBool| -> *mut c_void { std::ptr::from_ref(canceled).cast_mut().cast() };
 
-        let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
-        assert_eq!(XTaskQueueCreate(0, 0, &mut a), S_OK);
+        let a = new_queue(0, 0);
         let mut work = std::ptr::null();
         assert_eq!(XTaskQueueGetPort(a, WORK, &mut work), S_OK);
+        let mut b = std::ptr::null();
         assert_eq!(XTaskQueueCreateComposite(work, work, &mut b), S_OK);
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(
-                a,
-                WORK,
-                0,
-                (&A_CANCELED as *const AtomicBool).cast_mut().cast(),
-                Some(record)
-            ),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(
-                b,
-                WORK,
-                0,
-                (&B_CANCELED as *const AtomicBool).cast_mut().cast(),
-                Some(record)
-            ),
-            S_OK
-        );
+        assert_eq!(submit(a, 0, flag(&A_CANCELED), record), S_OK);
+        assert_eq!(submit(b, 0, flag(&B_CANCELED), record), S_OK);
 
         assert_eq!(
             XTaskQueueTerminate(b, true, std::ptr::null_mut(), None),
@@ -2261,19 +2156,11 @@ mod tests {
             TERMINATION_CALLBACK.store(true, Ordering::SeqCst);
         }
 
-        let (mut q, none) = (std::ptr::null(), std::ptr::null_mut());
-        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
-        let q_addr = q as usize;
+        let q = new_queue(1, 1);
         // The sibling first: `caller` terminates the queue, so a submit after it
         // can find the queue terminating already and get `E_ABORT`.
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(sibling)),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, q_addr as *mut c_void, Some(caller)),
-            S_OK
-        );
+        assert_eq!(submit(q, 0, std::ptr::null_mut(), sibling), S_OK);
+        assert_eq!(submit(q, 0, q.cast_mut().cast(), caller), S_OK);
         assert!(CALLER_ENTERED.wait());
         assert!(SIBLING_ENTERED.wait());
         assert!(!TERMINATION_RETURNED.within(Duration::from_millis(50)));
@@ -2285,108 +2172,51 @@ mod tests {
     }
 
     #[test]
-    fn terminate_cancels_delayed_callbacks() {
-        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
-        extern "win64" fn delayed(_: *mut c_void, canceled: bool) {
-            lock(&EVENTS).push(if canceled { "canceled" } else { "ran" });
-        }
-        extern "win64" fn terminated(_: *mut c_void) {
-            lock(&EVENTS).push("terminated");
-        }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
-        let none = std::ptr::null_mut();
-        let hr = XTaskQueueSubmitDelayedCallback(q, WORK, 60_000, none, Some(delayed));
-        assert_eq!(hr, S_OK);
-        assert_eq!(XTaskQueueTerminate(q, true, none, Some(terminated)), S_OK);
-        assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
-        let armed = queue(q).unwrap();
-        assert!(lock(&armed.delayed).is_empty(), "a canceled callback can still be delivered");
-        assert_eq!(TimerWheel::pending_for(&armed), 0, "its timer is still armed");
-        drop(armed);
-        XTaskQueueCloseHandle(q);
-    }
-
-    #[test]
-    fn terminate_without_wait_defers_callback_until_pool_work_finishes() {
-        use std::sync::mpsc;
-        static ENTERED: Flag = Flag::new();
-        static RELEASE: Flag = Flag::new();
-        static TERMINATED: Flag = Flag::new();
-        extern "win64" fn blocked(_: *mut c_void, canceled: bool) {
+    fn terminate_calls_back_only_once_running_pool_work_ends() {
+        extern "win64" fn blocked(context: *mut c_void, canceled: bool) {
             assert!(!canceled);
-            ENTERED.raise();
-            RELEASE.wait();
+            let [entered, release, _, _] = unsafe { &*context.cast::<[Flag; 4]>() };
+            entered.raise();
+            release.wait();
         }
-        extern "win64" fn terminated(_: *mut c_void) {
-            TERMINATED.raise();
+        extern "win64" fn canceled(context: *mut c_void, cancel: bool) {
+            assert!(cancel);
+            unsafe { &*context.cast::<Flag>() }.raise();
         }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(blocked)),
-            S_OK
-        );
-        assert!(ENTERED.wait(), "pool callback did not start");
-        let (done_tx, done_rx) = mpsc::channel();
-        let q_addr = q as usize;
-        std::thread::spawn(move || {
-            let result = XTaskQueueTerminate(
-                q_addr as *const Queue,
-                false,
-                std::ptr::null_mut(),
-                Some(terminated),
-            );
-            let _ = done_tx.send(result);
-        });
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap(), S_OK);
-        assert!(!TERMINATED.is_up());
-        RELEASE.raise();
-        assert!(TERMINATED.wait());
-        XTaskQueueCloseHandle(q);
-    }
-
-    #[test]
-    fn terminate_with_wait_waits_for_pool_work_and_callback() {
-        use std::sync::mpsc;
-        static ENTERED: Flag = Flag::new();
-        static RELEASE: Flag = Flag::new();
-        static TERMINATED: Flag = Flag::new();
-        extern "win64" fn blocked(_: *mut c_void, canceled: bool) {
-            assert!(!canceled);
-            ENTERED.raise();
-            RELEASE.wait();
+        extern "win64" fn terminated(context: *mut c_void) {
+            unsafe { &*context.cast::<Flag>() }.raise();
         }
-        extern "win64" fn terminated(_: *mut c_void) {
-            TERMINATED.raise();
+        static FLAGS: [[Flag; 4]; 2] = [const { [const { Flag::new() }; 4] }; 2];
+        for wait in [false, true] {
+            let flags = &FLAGS[usize::from(wait)];
+            let [entered, release, closing, ended] = flags;
+            let context = std::ptr::from_ref(flags) as usize;
+            let q = new_queue(1, 0);
+            assert_eq!(XTaskQueueSubmitDelayedCallback(q, 1, 0, std::ptr::from_ref(closing).cast_mut().cast(), Some(canceled)), S_OK);
+            assert_eq!(submit(q, 0, context as *mut c_void, blocked), S_OK);
+            assert!(entered.wait(), "pool callback did not start");
+            let (returned, terminate) = std::sync::mpsc::channel();
+            let q_addr = q as usize;
+            std::thread::spawn(move || {
+                let hr = XTaskQueueTerminate(q_addr as *const Queue, wait, std::ptr::from_ref(ended).cast_mut().cast(), Some(terminated));
+                let _ = returned.send(hr);
+            });
+            assert!(closing.wait());
+            if wait {
+                assert_eq!(terminate.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+            } else {
+                assert_eq!(terminate.recv_timeout(Duration::from_secs(1)), Ok(S_OK));
+            }
+            assert!(!ended.is_up(), "wait: {wait}");
+            release.raise();
+            if wait {
+                assert_eq!(terminate.recv_timeout(Duration::from_secs(1)), Ok(S_OK));
+                assert!(ended.is_up());
+            } else {
+                assert!(ended.wait());
+            }
+            XTaskQueueCloseHandle(q);
         }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(blocked)),
-            S_OK
-        );
-        assert!(ENTERED.wait(), "pool callback did not start");
-        let (started_tx, started_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let q_addr = q as usize;
-        std::thread::spawn(move || {
-            let _ = started_tx.send(());
-            let result = XTaskQueueTerminate(
-                q_addr as *const Queue,
-                true,
-                std::ptr::null_mut(),
-                Some(terminated),
-            );
-            let _ = done_tx.send(result);
-        });
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
-        assert!(!TERMINATED.is_up());
-        RELEASE.raise();
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap(), S_OK);
-        assert!(TERMINATED.is_up());
-        XTaskQueueCloseHandle(q);
     }
 
     /// Puts a task in the pool's queue and keeps every worker, also the ones other tests left, from taking it until this is dropped.
@@ -2420,8 +2250,7 @@ mod tests {
         extern "win64" fn terminated(_: *mut c_void) {
             TERMINATED.raise();
         }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        let q = new_queue(1, 1);
         let queue = queue(q).unwrap();
         let task = Task::new((&CANCELED as *const AtomicBool).cast_mut().cast(), queued);
         let task = queue.lifecycle.accept(task).expect("queue is open");
@@ -2442,116 +2271,6 @@ mod tests {
     }
 
     #[test]
-    fn async_block_inline_state_reuses_cleanly_without_leaks() {
-        static CLEANUPS: AtomicU32 = AtomicU32::new(0);
-        extern "win64" fn payload_provider(op: u32, data: *const ProviderData) -> HRESULT {
-            // SAFETY: runtime passes valid provider data; context holds a u32 payload value.
-            let data = unsafe { &*data };
-            match op {
-                OP_BEGIN => {
-                    XAsyncComplete(data.block, S_OK, 4);
-                    S_OK
-                }
-                OP_GET_RESULT => {
-                    // SAFETY: runtime checked buffer >= 4 bytes.
-                    unsafe { data.buffer.cast::<u32>().write(data.context as u32) };
-                    S_OK
-                }
-                OP_CLEANUP => {
-                    CLEANUPS.fetch_add(1, Ordering::SeqCst);
-                    S_OK
-                }
-                _ => S_OK,
-            }
-        }
-
-        let identity = 0x99 as *const c_void;
-        let mut block = AsyncBlock {
-            queue: std::ptr::null(),
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        };
-
-        let mut expected_cleanups = 0u32;
-        for round in 0..6u32 {
-            assert_eq!(
-                XAsyncBegin(
-                    &mut block,
-                    (0x100 + round) as *mut c_void,
-                    identity,
-                    std::ptr::null(),
-                    Some(payload_provider),
-                ),
-                S_OK
-            );
-            let id = inline_call_id(&mut block).expect("active inline tag");
-            assert_ne!(id, 0);
-            assert_eq!(
-                block.internal[3],
-                block_cookie(&raw const block as usize, id)
-            );
-
-            assert_eq!(
-                XAsyncBegin(
-                    &mut block,
-                    std::ptr::null_mut(),
-                    identity,
-                    std::ptr::null(),
-                    Some(payload_provider),
-                ),
-                E_INVALIDARG
-            );
-
-            match round % 3 {
-                0 => {
-                    let mut out = 0u32;
-                    let mut used = 0usize;
-                    assert_eq!(
-                        XAsyncGetResult(
-                            &mut block,
-                            identity,
-                            4,
-                            (&mut out as *mut u32).cast(),
-                            &mut used,
-                        ),
-                        S_OK
-                    );
-                    assert_eq!((out, used), (0x100 + round, 4));
-                    expected_cleanups += 1;
-                    assert_eq!(CLEANUPS.load(Ordering::SeqCst), expected_cleanups);
-                    assert_eq!(inline_call_id(&mut block), None);
-                    assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
-                    let mut size = 0usize;
-                    assert_eq!(XAsyncGetResultSize(&mut block, &mut size), S_OK);
-                    assert_eq!(size, 4);
-                    assert_eq!(
-                        XAsyncGetResult(
-                            &mut block,
-                            identity,
-                            4,
-                            (&mut out as *mut u32).cast(),
-                            &mut used,
-                        ),
-                        E_ILLEGAL_METHOD_CALL
-                    );
-                }
-                1 => {
-                    block.internal = [0; 4];
-                    expected_cleanups += 1;
-                }
-                _ => {
-                    block.internal = [0xDEAD, 0xBEEF, 0xCAFE, 0xBABE];
-                    expected_cleanups += 1;
-                }
-            }
-        }
-        assert_eq!(finished(&mut block, identity, S_OK), S_OK);
-        assert_eq!(CLEANUPS.load(Ordering::SeqCst), expected_cleanups);
-        assert!(active_call(&mut block).is_none());
-    }
-
-    #[test]
     fn timer_wheel_orders_delayed_callbacks_and_wakes_early_for_shorter_deadlines() {
         static ORDER: Mutex<Vec<u32>> = Mutex::new(Vec::new());
         extern "win64" fn record(ctx: *mut c_void, canceled: bool) {
@@ -2560,61 +2279,11 @@ mod tests {
             }
         }
 
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
-        lock(&ORDER).clear();
-
+        let q = new_queue(0, 0);
         let started = Instant::now();
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(
-                q,
-                WORK,
-                5000,
-                std::ptr::without_provenance_mut(999),
-                Some(record)
-            ),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(
-                q,
-                WORK,
-                90,
-                std::ptr::without_provenance_mut(3),
-                Some(record)
-            ),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(
-                q,
-                WORK,
-                20,
-                std::ptr::without_provenance_mut(1),
-                Some(record)
-            ),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(
-                q,
-                WORK,
-                55,
-                std::ptr::without_provenance_mut(2),
-                Some(record)
-            ),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(
-                q,
-                WORK,
-                20,
-                std::ptr::without_provenance_mut(11),
-                Some(record)
-            ),
-            S_OK
-        );
+        for (delay, id) in [(5000, 999), (90, 3), (20, 1), (55, 2), (20, 11)] {
+            assert_eq!(submit(q, delay, std::ptr::without_provenance_mut(id), record), S_OK);
+        }
 
         for _ in 0..4 {
             assert!(
@@ -2627,58 +2296,11 @@ mod tests {
             "timer wheel should wake early instead of waiting for the 5s timer"
         );
         assert_eq!(*lock(&ORDER), [1, 11, 2, 3]);
-
-        let arc_q = queue(q).unwrap();
-        assert_eq!(TimerWheel::pending_for(&arc_q), 1);
         assert_eq!(
             XTaskQueueTerminate(q, true, std::ptr::null_mut(), None),
             S_OK
         );
-        assert_eq!(
-            TimerWheel::pending_for(&arc_q),
-            0,
-            "terminated queue timers must be purged from the timer wheel"
-        );
-        drop(arc_q);
         XTaskQueueCloseHandle(q);
-    }
-
-    #[test]
-    fn timer_wheel_termination_cancels_only_target_queue() {
-        static A_CANCELED: AtomicU32 = AtomicU32::new(0);
-        static B_RAN: AtomicU32 = AtomicU32::new(0);
-        extern "win64" fn on_a(_: *mut c_void, canceled: bool) {
-            if canceled {
-                A_CANCELED.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        extern "win64" fn on_b(_: *mut c_void, canceled: bool) {
-            if !canceled {
-                B_RAN.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let (mut qa, mut qb) = (std::ptr::null(), std::ptr::null());
-        assert_eq!(XTaskQueueCreate(0, 0, &mut qa), S_OK);
-        assert_eq!(XTaskQueueCreate(0, 0, &mut qb), S_OK);
-        let none = std::ptr::null_mut();
-
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(qa, WORK, 4000, none, Some(on_a)),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(qb, WORK, 30, none, Some(on_b)),
-            S_OK
-        );
-
-        assert_eq!(XTaskQueueTerminate(qa, true, none, None), S_OK);
-        assert_eq!(A_CANCELED.load(Ordering::SeqCst), 1);
-        assert!(XTaskQueueDispatch(qb, WORK, 2000));
-        assert_eq!(B_RAN.load(Ordering::SeqCst), 1);
-
-        XTaskQueueCloseHandle(qa);
-        XTaskQueueCloseHandle(qb);
     }
 
     #[test]
@@ -2709,22 +2331,9 @@ mod tests {
             release_cleanup: Barrier::new(2),
             cleanups: AtomicU32::new(0),
         });
-        let mut block = Box::new(AsyncBlock {
-            queue: std::ptr::null(),
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        });
-        assert_eq!(
-            XAsyncBegin(
-                block.as_mut(),
-                Arc::as_ptr(&sync).cast_mut().cast(),
-                std::ptr::null(),
-                std::ptr::null(),
-                Some(slow_cleanup_provider),
-            ),
-            S_OK
-        );
+        let mut block = Box::new(new_block(std::ptr::null(), None));
+        let context = Arc::as_ptr(&sync).cast_mut().cast();
+        assert_eq!(begin(block.as_mut(), context, std::ptr::null(), slow_cleanup_provider), S_OK);
 
         let block_addr = block.as_mut() as *mut AsyncBlock as usize;
         let completer = std::thread::spawn(move || {
@@ -2761,8 +2370,7 @@ mod tests {
         extern "win64" fn noop(_: *mut c_void, _: bool) {}
 
         for _ in 0..32 {
-            let mut q = std::ptr::null();
-            assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+            let q = new_queue(0, 0);
             let arc_q = queue(q).unwrap();
             let q_addr = q as usize;
             let barrier = Arc::new(Barrier::new(2));
@@ -2771,13 +2379,7 @@ mod tests {
             let submitter = std::thread::spawn(move || {
                 b1.wait();
                 for _ in 0..16 {
-                    let _ = XTaskQueueSubmitDelayedCallback(
-                        q_addr as *const Queue,
-                        WORK,
-                        10_000,
-                        std::ptr::null_mut(),
-                        Some(noop),
-                    );
+                    let _ = submit(q_addr as *const Queue, 10_000, std::ptr::null_mut(), noop);
                 }
             });
 
@@ -2845,41 +2447,46 @@ mod tests {
     }
 
     #[test]
-    fn delayed_async_work_after_the_last_close_completes_on_the_completion_port() {
+    fn a_completion_after_the_last_close_waits_for_the_completion_port() {
         let _scan = lock(&PORT_SCAN);
         static ROUTINE: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
         extern "win64" fn routine(_: *mut AsyncBlock) {
             *lock(&ROUTINE) = Some(std::thread::current().id());
         }
+        static CLOSED: Flag = Flag::new();
+        /// Its work completes the call after the last close, from a thread of its own.
+        extern "win64" fn elsewhere(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_DO_WORK {
+                // SAFETY: the runtime passes valid provider data.
+                let block = unsafe { (*data).block } as usize;
+                std::thread::spawn(move || {
+                    CLOSED.wait();
+                    XAsyncComplete(block as *mut AsyncBlock, S_OK, 0);
+                });
+                return E_PENDING;
+            }
+            S_OK
+        }
         /// Begins without scheduling; its work's `S_OK` completes the call.
         extern "win64" fn later(_: u32, _: *const ProviderData) -> HRESULT {
             S_OK
         }
-        // Work runs where it is delivered; completions wait for a dispatch.
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(3, 0, &mut q), S_OK);
-        let (mut work, mut completion) = (std::ptr::null(), std::ptr::null());
-        assert_eq!(XTaskQueueGetPort(q, WORK, &mut work), S_OK);
-        assert_eq!(XTaskQueueGetPort(q, COMPLETION, &mut completion), S_OK);
-        let mut q2 = std::ptr::null();
-        assert_eq!(XTaskQueueCreateComposite(work, completion, &mut q2), S_OK);
-        let mut block = AsyncBlock {
-            queue: q,
-            context: std::ptr::null_mut(),
-            callback: Some(routine),
-            internal: [0; 4],
-        };
-        let identity = 0x1f as *const c_void;
-        let none = std::ptr::null_mut();
-        assert_eq!(XAsyncBegin(&mut block, none, identity, std::ptr::null(), Some(later)), S_OK);
-        assert_eq!(XAsyncSchedule(&mut block, 30), S_OK);
-        XTaskQueueCloseHandle(q);
-        let at = &raw mut block;
-        assert_eq!(status_when_done(at), S_OK);
-        assert_eq!(*lock(&ROUTINE), None, "the completion waits for its port");
-        assert!(XTaskQueueDispatch(q2, COMPLETION, 2000));
-        assert_eq!(*lock(&ROUTINE), Some(std::thread::current().id()));
-        XTaskQueueCloseHandle(q2);
+        for (provider, delay) in [(elsewhere as Provider, 0), (later as Provider, 30)] {
+            *lock(&ROUTINE) = None;
+            let q = new_queue(3, 0);
+            let q2 = composite(q);
+            let mut block = new_block(q, Some(routine));
+            let identity = 0x1f as *const c_void;
+            assert_eq!(begin(&mut block, std::ptr::null_mut(), identity, provider), S_OK);
+            assert_eq!(XAsyncSchedule(&mut block, delay), S_OK);
+            XTaskQueueCloseHandle(q);
+            CLOSED.raise();
+            assert_eq!(status_when_done(&raw mut block), S_OK, "delay {delay}");
+            assert_eq!(*lock(&ROUTINE), None, "delay {delay}: the completion waits for its port");
+            assert!(XTaskQueueDispatch(q2, COMPLETION, 2000));
+            assert_eq!(*lock(&ROUTINE), Some(std::thread::current().id()));
+            XTaskQueueCloseHandle(q2);
+        }
     }
 
     #[test]
@@ -2900,19 +2507,17 @@ mod tests {
                 DISPATCHED.raise();
             }
         }
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let q = new_queue(0, 0);
         let mut token = 0;
         let none = std::ptr::null_mut();
         assert_eq!(XTaskQueueRegisterMonitor(q, none, Some(monitor), &mut token), S_OK);
-        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 30, none, Some(work)), S_OK);
+        assert_eq!(submit(q, 30, none, work), S_OK);
         XTaskQueueCloseHandle(q);
         assert!(DISPATCHED.wait());
         assert_eq!(RAN.load(Ordering::SeqCst), 1);
         // One timer thread delivers in turn: once a later entry has run, it has let go of this queue.
-        let mut later = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(3, 3, &mut later), S_OK);
-        assert_eq!(XTaskQueueSubmitDelayedCallback(later, WORK, 1, none, Some(swept)), S_OK);
+        let later = new_queue(3, 3);
+        assert_eq!(submit(later, 1, none, swept), S_OK);
         assert!(SWEPT.wait());
         assert!(queue(q).is_none(), "the closed handle is still accepted");
         XTaskQueueCloseHandle(later);
@@ -2921,8 +2526,7 @@ mod tests {
     #[test]
     fn a_closed_queue_handle_is_refused_and_never_reused() {
         let _scan = lock(&PORT_SCAN);
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let q = new_queue(0, 0);
         let mut port = std::ptr::null();
         assert_eq!(XTaskQueueGetPort(q, WORK, &mut port), S_OK);
         let mut composite = std::ptr::null();
@@ -2937,59 +2541,9 @@ mod tests {
         XTaskQueueCloseHandle(again);
         XTaskQueueCloseHandle(composite);
         assert_eq!(XTaskQueueCreateComposite(port, port, &mut again), E_INVALIDARG);
-        let mut next = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut next), S_OK);
+        let next = new_queue(0, 0);
         assert_ne!(next, q);
         assert!(queue(q).is_none());
         XTaskQueueCloseHandle(next);
-    }
-
-    #[test]
-    fn a_completion_from_another_thread_after_the_last_close_goes_to_the_completion_port() {
-        let _scan = lock(&PORT_SCAN);
-        static ROUTINE: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
-        extern "win64" fn routine(_: *mut AsyncBlock) {
-            *lock(&ROUTINE) = Some(std::thread::current().id());
-        }
-        static CLOSED: Flag = Flag::new();
-        /// Its work completes the call after the last close, from a thread of its own.
-        extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-            if op == OP_DO_WORK {
-                // SAFETY: the runtime passes valid provider data.
-                let block = unsafe { (*data).block } as usize;
-                std::thread::spawn(move || {
-                    CLOSED.wait();
-                    XAsyncComplete(block as *mut AsyncBlock, S_OK, 0);
-                });
-                return E_PENDING;
-            }
-            S_OK
-        }
-        // Work runs where it is delivered; completions wait for a dispatch.
-        let mut q = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(3, 0, &mut q), S_OK);
-        let (mut work, mut completion) = (std::ptr::null(), std::ptr::null());
-        assert_eq!(XTaskQueueGetPort(q, WORK, &mut work), S_OK);
-        assert_eq!(XTaskQueueGetPort(q, COMPLETION, &mut completion), S_OK);
-        let mut q2 = std::ptr::null();
-        assert_eq!(XTaskQueueCreateComposite(work, completion, &mut q2), S_OK);
-        let mut block = AsyncBlock {
-            queue: q,
-            context: std::ptr::null_mut(),
-            callback: Some(routine),
-            internal: [0; 4],
-        };
-        let identity = 0x2f as *const c_void;
-        let none = std::ptr::null_mut();
-        assert_eq!(XAsyncBegin(&mut block, none, identity, std::ptr::null(), Some(provider)), S_OK);
-        assert_eq!(XAsyncSchedule(&mut block, 0), S_OK);
-        XTaskQueueCloseHandle(q);
-        let at = &raw mut block;
-        CLOSED.raise();
-        assert_eq!(status_when_done(at), S_OK);
-        assert_eq!(*lock(&ROUTINE), None, "the completion waits for its port");
-        assert!(XTaskQueueDispatch(q2, COMPLETION, 2000));
-        assert_eq!(*lock(&ROUTINE), Some(std::thread::current().id()));
-        XTaskQueueCloseHandle(q2);
     }
 }

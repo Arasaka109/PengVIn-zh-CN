@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
-use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
+use crate::gfx10::exec::Program;
 use crate::harness::asm::program;
 use crate::merge::merge;
 
-use super::super::{ShaderOptions, ShaderStage, VARIANT, translate_gfx10_to_spirv};
-use super::{assert_spirv_valid, eval_spirv_lane0_traced_with_push};
+use super::super::{ShaderOptions, VARIANT, translate_gfx10_to_spirv};
+use super::{Words, assert_spirv_valid, console, eval_spirv_lane0_traced_with_push};
 
 const OUT: u32 = 0x2000_0000;
 
@@ -70,23 +70,7 @@ fn whole(body: Vec<Vec<u32>>) -> Vec<u8> {
 }
 
 fn interpreted(code: &[u8], s0: u32) -> u32 {
-    struct Nothing;
-    impl Host for Nothing {
-        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-            false
-        }
-        fn writable(&mut self, _: u64, _: usize) -> bool {
-            true
-        }
-    }
-    let code = Program::new(code, false).unwrap();
-    let mut wave = Wave::new(0);
-    wave.s[usize::from(EXEC)] = u32::MAX;
-    wave.s[0] = s0;
-    let mut host = Nothing;
-    let mut machine = Machine::new(&code, wave, &mut host);
-    machine.run().unwrap();
-    machine.wave.v[8][0]
+    console(&Program::new(code, false).unwrap(), &mut Words(&[]), |w| w.s[0] = s0).v[8][0]
 }
 
 #[test]
@@ -131,12 +115,9 @@ fn each_program_of_a_merge_with_flow_of_its_own_computes_what_it_does_alone() {
         let codes: Vec<Vec<u8>> = bodies.into_iter().map(whole).collect();
         let merged = merge(&codes.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap_or_else(|e| panic!("{what}: {e}"));
         let options = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
             user_sgpr_count: 1,
             variants: Some(merged.variants.clone()),
-            ..ShaderOptions::default()
+            ..super::single_wave32()
         };
 
         // Act

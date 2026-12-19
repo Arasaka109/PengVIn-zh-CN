@@ -1,31 +1,27 @@
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pengvin_gpu::vk::VkContext;
 use pengvin_gpu::vk::ffi::{
-    VK_NULL_HANDLE, VK_PIPELINE_COMPILE_REQUIRED,
+    VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_NULL_HANDLE, VK_PIPELINE_COMPILE_REQUIRED,
     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
     VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, VK_SUCCESS, VkComputePipelineCreateInfo, VkDevice,
+    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, VK_SUCCESS, VkComputePipelineCreateInfo,
+    PFN_vkGetShaderModuleCreateInfoIdentifierEXT,
     VkPipeline, VkPipelineLayout, VkPipelineLayoutCreateInfo, VkPipelineShaderStageCreateInfo,
-    VkResult, VkShaderModule, VkShaderModuleCreateInfo,
+    VkResult, VkShaderModule, VkShaderModuleCreateInfo, VkShaderModuleIdentifier,
 };
+
+#[path = "support/cli.rs"]
+mod cli;
 
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT: u32 =
     1_000_462_002;
 const VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT: u32 = 1_000_462_003;
-
-#[repr(C)]
-struct VkShaderModuleIdentifier {
-    s_type: u32,
-    p_next: *mut c_void,
-    identifier_size: u32,
-    identifier: [u8; 32],
-}
 
 #[repr(C)]
 struct VkPipelineShaderStageModuleIdentifierCreateInfo {
@@ -34,12 +30,6 @@ struct VkPipelineShaderStageModuleIdentifierCreateInfo {
     identifier_size: u32,
     p_identifier: *const u8,
 }
-
-type PfnGetShaderModuleCreateInfoIdentifierEXT = unsafe extern "C" fn(
-    VkDevice,
-    *const VkShaderModuleCreateInfo,
-    *mut VkShaderModuleIdentifier,
-);
 
 fn minimal_compute_spirv(nonce: u32) -> Vec<u32> {
     vec![
@@ -89,15 +79,6 @@ fn minimal_compute_spirv(nonce: u32) -> Vec<u32> {
     ]
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
-}
-
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
         return Err(format!("odd hex length {}", s.len()));
@@ -116,13 +97,8 @@ fn parse_u32_hex(s: &str) -> Result<u32, String> {
     u32::from_str_radix(trimmed, 16).map_err(|e| format!("bad hex u32 {s:?}: {e}"))
 }
 
-fn load_get_identifier(ctx: &VkContext) -> Option<PfnGetShaderModuleCreateInfoIdentifierEXT> {
-    if !ctx.extensions.shader_module_identifier {
-        return None;
-    }
-    let name: &CStr = c"vkGetShaderModuleCreateInfoIdentifierEXT";
-    let ptr = unsafe { (ctx.inst.get_device_proc_addr)(ctx.device, name.as_ptr()) }?;
-    Some(unsafe { std::mem::transmute::<unsafe extern "system" fn(), PfnGetShaderModuleCreateInfoIdentifierEXT>(ptr) })
+fn hex_arg(s: &str) -> u32 {
+    cli::or_exit(parse_u32_hex(s), 2)
 }
 
 fn make_empty_layout(ctx: &VkContext) -> Result<VkPipelineLayout, String> {
@@ -146,14 +122,18 @@ fn make_empty_layout(ctx: &VkContext) -> Result<VkPipelineLayout, String> {
     }
 }
 
-fn make_module(ctx: &VkContext, words: &[u32]) -> Result<VkShaderModule, String> {
-    let info = VkShaderModuleCreateInfo {
+fn module_info(words: &[u32]) -> VkShaderModuleCreateInfo {
+    VkShaderModuleCreateInfo {
         sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         pNext: std::ptr::null(),
         flags: 0,
         codeSize: std::mem::size_of_val(words),
         pCode: words.as_ptr(),
-    };
+    }
+}
+
+fn make_module(ctx: &VkContext, words: &[u32]) -> Result<VkShaderModule, String> {
+    let info = module_info(words);
     let mut module = VK_NULL_HANDLE;
     let res = unsafe {
         (ctx.dev.create_shader_module)(ctx.device, &info, std::ptr::null(), &mut module)
@@ -167,24 +147,18 @@ fn make_module(ctx: &VkContext, words: &[u32]) -> Result<VkShaderModule, String>
 
 fn module_identifier(
     ctx: &VkContext,
-    get: PfnGetShaderModuleCreateInfoIdentifierEXT,
+    get: PFN_vkGetShaderModuleCreateInfoIdentifierEXT,
     words: &[u32],
 ) -> Vec<u8> {
-    let info = VkShaderModuleCreateInfo {
-        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        codeSize: std::mem::size_of_val(words),
-        pCode: words.as_ptr(),
-    };
+    let info = module_info(words);
     let mut out = VkShaderModuleIdentifier {
-        s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT,
-        p_next: std::ptr::null_mut(),
-        identifier_size: 0,
+        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT,
+        pNext: std::ptr::null_mut(),
+        identifierSize: 0,
         identifier: [0; 32],
     };
     unsafe { get(ctx.device, &info, &mut out) };
-    let len = (out.identifier_size as usize).min(out.identifier.len());
+    let len = (out.identifierSize as usize).min(out.identifier.len());
     out.identifier[..len].to_vec()
 }
 
@@ -255,7 +229,7 @@ fn status_label(res: VkResult) -> &'static str {
 fn child_compile(nonce_spv: u32, nonce_id: u32) -> Result<(), String> {
     let ctx = VkContext::global().map_err(|e| format!("VkContext::global: {e}"))?;
     let layout = make_empty_layout(ctx)?;
-    let get_id = load_get_identifier(ctx);
+    let get_id = ctx.module_identifier_fn();
 
     let spv_words = minimal_compute_spirv(nonce_spv);
     let spv_mod = make_module(ctx, &spv_words)?;
@@ -272,7 +246,7 @@ fn child_compile(nonce_spv: u32, nonce_id: u32) -> Result<(), String> {
     let (id_hex, same_id_res, same_id_us) = if let Some(get) = get_id {
         let id = module_identifier(ctx, get, &id_words);
         let (res, us) = run_compute_pipeline(ctx, layout, VK_NULL_HANDLE, Some(&id), true);
-        (hex_encode(&id), Some(res), us)
+        (cli::hex(&id), Some(res), us)
     } else {
         (String::new(), None, 0)
     };
@@ -326,22 +300,13 @@ struct ArmSpec<'a> {
 }
 
 fn count_dir_entries(dir: &std::path::Path) -> usize {
-    fn walk(p: &std::path::Path) -> usize {
-        let Ok(rd) = std::fs::read_dir(p) else {
-            return 0;
-        };
-        let mut n = 0;
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                n += walk(&path);
-            } else {
-                n += 1;
-            }
-        }
-        n
-    }
-    walk(dir)
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|entry| entry.path())
+        .map(|path| if path.is_dir() { count_dir_entries(&path) } else { 1 })
+        .sum()
 }
 
 struct RestorePerms(std::path::PathBuf);
@@ -379,8 +344,6 @@ fn check_status(arm: &str, field: &str, actual: &str, expect_hit: bool) -> Resul
 }
 
 fn run_arm(exe: &std::path::Path, root: &std::path::Path, arm: &ArmSpec<'_>) -> Result<(), String> {
-    const VK_DRIVER_ID_NVIDIA_PROPRIETARY: u32 = 4;
-
     let cache_dir = root.join(arm.name);
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("create {}: {e}", arm.name))?;
     let _restore = if arm.readonly {
@@ -398,26 +361,27 @@ fn run_arm(exe: &std::path::Path, root: &std::path::Path, arm: &ArmSpec<'_>) -> 
     let nonce_spv = arm.nonce_base;
     let nonce_id = arm.nonce_base ^ 0x5a5a_5a5a;
 
-    let compile_out = Command::new(exe)
-        .args([
-            "--child-compile",
-            &format!("{nonce_spv:08x}"),
-            &format!("{nonce_id:08x}"),
-        ])
-        .env("__GL_SHADER_DISK_CACHE", arm.disk_cache)
-        .env("__GL_SHADER_DISK_CACHE_PATH", &cache_dir)
-        .env("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
-        .output()
-        .map_err(|e| format!("spawn compile child: {e}"))?;
-    if !compile_out.status.success() {
-        return Err(format!(
-            "arm {} compile child failed ({:?}): {}",
-            arm.name,
-            compile_out.status,
-            String::from_utf8_lossy(&compile_out.stderr)
-        ));
-    }
-    let compile_stdout = String::from_utf8_lossy(&compile_out.stdout);
+    let child = |what: &str, args: [&str; 3]| -> Result<String, String> {
+        let out = Command::new(exe)
+            .args(args)
+            .env("__GL_SHADER_DISK_CACHE", arm.disk_cache)
+            .env("__GL_SHADER_DISK_CACHE_PATH", &cache_dir)
+            .env("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
+            .output()
+            .map_err(|e| format!("spawn {what} child: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "arm {} {what} child failed ({:?}): {}",
+                arm.name,
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    let spv_hex = format!("{nonce_spv:08x}");
+    let compile_stdout = child("compile", ["--child-compile", &spv_hex, &format!("{nonce_id:08x}")])?;
     let id_hex = kv_value(&compile_stdout, "module_id").unwrap_or("").to_owned();
     let driver_id: u32 = kv_value(&compile_stdout, "driver_id")
         .and_then(|s| s.parse().ok())
@@ -430,36 +394,17 @@ fn run_arm(exe: &std::path::Path, root: &std::path::Path, arm: &ArmSpec<'_>) -> 
     }
     println!("  [disk] files_in_cache_dir={}", count_dir_entries(&cache_dir));
 
-    let probe_out = Command::new(exe)
-        .args([
-            "--child-probe",
-            &format!("{nonce_spv:08x}"),
-            &id_hex,
-        ])
-        .env("__GL_SHADER_DISK_CACHE", arm.disk_cache)
-        .env("__GL_SHADER_DISK_CACHE_PATH", &cache_dir)
-        .env("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
-        .output()
-        .map_err(|e| format!("spawn probe child: {e}"))?;
-    if !probe_out.status.success() {
-        return Err(format!(
-            "arm {} probe child failed ({:?}): {}",
-            arm.name,
-            probe_out.status,
-            String::from_utf8_lossy(&probe_out.stderr)
-        ));
-    }
-    let probe_stdout = String::from_utf8_lossy(&probe_out.stdout);
+    let probe_stdout = child("probe", ["--child-probe", &spv_hex, &id_hex])?;
     for line in probe_stdout.lines() {
         println!("  [probe]   {line}");
     }
 
     for (src, fields) in [
         (
-            compile_stdout.as_ref(),
+            compile_stdout.as_str(),
             &["pre_probe_spv", "compile_spv", "same_proc_probe_spv", "compile_id", "same_proc_probe_id"][..],
         ),
-        (probe_stdout.as_ref(), &["cross_proc_probe_id", "cross_proc_probe_spv"][..]),
+        (probe_stdout.as_str(), &["cross_proc_probe_id", "cross_proc_probe_spv"][..]),
     ] {
         for &field in fields {
             if let Some(val) = kv_value(src, field)
@@ -483,23 +428,20 @@ fn run_arm(exe: &std::path::Path, root: &std::path::Path, arm: &ArmSpec<'_>) -> 
     }
 
     let expect_hit = arm.disk_cache == "1" && !arm.readonly;
-    for (src, field) in [
-        (compile_stdout.as_ref(), "same_proc_probe_spv"),
-        (probe_stdout.as_ref(), "cross_proc_probe_spv"),
-    ] {
+    let mut checked = vec![
+        (compile_stdout.as_str(), "same_proc_probe_spv"),
+        (probe_stdout.as_str(), "cross_proc_probe_spv"),
+    ];
+    if has_id {
+        checked.extend([
+            (compile_stdout.as_str(), "same_proc_probe_id"),
+            (probe_stdout.as_str(), "cross_proc_probe_id"),
+        ]);
+    }
+    for (src, field) in checked {
         let actual = kv_value(src, field)
             .ok_or_else(|| format!("arm {}: missing {field} in child output", arm.name))?;
         check_status(arm.name, field, actual, expect_hit)?;
-    }
-    if has_id {
-        for (src, field) in [
-            (compile_stdout.as_ref(), "same_proc_probe_id"),
-            (probe_stdout.as_ref(), "cross_proc_probe_id"),
-        ] {
-            let actual = kv_value(src, field)
-                .ok_or_else(|| format!("arm {}: missing {field} in child output", arm.name))?;
-            check_status(arm.name, field, actual, expect_hit)?;
-        }
     }
     Ok(())
 }
@@ -513,18 +455,7 @@ fn main() {
                     eprintln!("usage: --child-compile <nonce_spv_hex> <nonce_id_hex>");
                     std::process::exit(2);
                 }
-                let n_spv = parse_u32_hex(&args[1]).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                });
-                let n_id = parse_u32_hex(&args[2]).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                });
-                if let Err(e) = child_compile(n_spv, n_id) {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
+                cli::or_exit(child_compile(hex_arg(&args[1]), hex_arg(&args[2])), 1);
                 return;
             }
             "--child-probe" => {
@@ -532,14 +463,7 @@ fn main() {
                     eprintln!("usage: --child-probe <nonce_spv_hex> <id_hex>");
                     std::process::exit(2);
                 }
-                let n_spv = parse_u32_hex(&args[1]).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                });
-                if let Err(e) = child_probe(n_spv, &args[2]) {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
+                cli::or_exit(child_probe(hex_arg(&args[1]), &args[2]), 1);
                 return;
             }
             _ => {}
@@ -547,10 +471,7 @@ fn main() {
     }
 
     let base_nonce = if args.len() == 2 && args[0] == "--nonce" {
-        parse_u32_hex(&args[1]).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        })
+        hex_arg(&args[1])
     } else if args.is_empty() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -569,25 +490,11 @@ fn main() {
     std::fs::create_dir_all(&root).expect("create temp probe root");
 
     let arms = [
-        ArmSpec {
-            name: "disk_cache_on",
-            disk_cache: "1",
-            readonly: false,
-            nonce_base: base_nonce ^ 0x1111_0001,
-        },
-        ArmSpec {
-            name: "disk_cache_off",
-            disk_cache: "0",
-            readonly: false,
-            nonce_base: base_nonce ^ 0x2222_0002,
-        },
-        ArmSpec {
-            name: "disk_cache_readonly",
-            disk_cache: "1",
-            readonly: true,
-            nonce_base: base_nonce ^ 0x3333_0003,
-        },
-    ];
+        ("disk_cache_on", "1", false, 0x1111_0001u32),
+        ("disk_cache_off", "0", false, 0x2222_0002),
+        ("disk_cache_readonly", "1", true, 0x3333_0003),
+    ]
+    .map(|(name, disk_cache, readonly, salt)| ArmSpec { name, disk_cache, readonly, nonce_base: base_nonce ^ salt });
 
     let mut failed = false;
     for arm in &arms {

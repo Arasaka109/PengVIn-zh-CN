@@ -10,6 +10,7 @@ use cac_core::menu_settings::{self as ms, Kind, Values, DEFS};
 use crate::app::Key;
 use crate::canvas::Rect;
 use crate::gfx::{Align, Gfx};
+use crate::page::{Env, Panel, Pointer};
 use crate::text::Weight;
 use crate::theme::*;
 
@@ -127,12 +128,6 @@ impl SettingsPanel {
         self.clamp_scroll(view);
     }
 
-    /// Pad / keyboard: (used here, what to apply).
-    /// The first row has the focus (Up from here goes to the top bar).
-    pub fn at_top(&self) -> bool {
-        self.focus == 0
-    }
-
     pub fn key_on(&mut self, view: Rect, k: Key) -> (bool, Option<Act>) {
         let n = self.rows().len();
         let row = self.focus();
@@ -210,28 +205,6 @@ impl SettingsPanel {
         (false, None)
     }
 
-    pub fn key(&mut self, view: Rect, k: Key) -> bool {
-        let (used, act) = self.key_on(view, k);
-        if let Some(a) = act {
-            apply(a);
-        }
-        used
-    }
-
-    pub fn update(&mut self, view: Rect, mouse: Option<(f32, f32)>, click: bool, wheel: f32) -> bool {
-        let (used, act) = self.pointer_on(view, mouse, click, wheel);
-        if let Some(a) = act {
-            apply(a);
-        }
-        used
-    }
-
-    /// `pad`: the pad / keyboard is the active device, so the focus ring shows.
-    pub fn draw(&self, g: &mut Gfx, view: Rect, pad: bool) {
-        let (vals, _) = ms::snapshot();
-        self.draw_values(g, view, pad, &vals);
-    }
-
     fn draw_values(&self, g: &mut Gfx, view: Rect, pad: bool, vals: &Values) {
         g.clip(view);
         g.text_in("Changes apply at once and are kept for the next game.", Rect::new(view.x + PAD, view.y + 6.0, view.w - 2.0 * PAD, 48.0), T_BODY - 2.0, Weight::Regular, MIST_DIM, Align::Left);
@@ -287,6 +260,36 @@ impl SettingsPanel {
         }
         g.unclip();
         g.unclip();
+    }
+}
+
+impl Panel for SettingsPanel {
+    fn header(&self) -> (&'static str, &'static str) {
+        ("Settings", "Options for the title world")
+    }
+
+    fn at_top(&self) -> bool {
+        self.focus == 0
+    }
+
+    fn key(&mut self, view: Rect, _env: &Env, k: Key) -> bool {
+        let (used, act) = self.key_on(view, k);
+        if let Some(a) = act {
+            apply(a);
+        }
+        used
+    }
+
+    fn pointer(&mut self, view: Rect, _env: &Env, p: Pointer) -> (bool, bool) {
+        let (used, act) = self.pointer_on(view, p.mouse, p.click, p.wheel);
+        if let Some(a) = act {
+            apply(a);
+        }
+        (used, true)
+    }
+
+    fn draw(&self, g: &mut Gfx, view: Rect, _env: &Env, pad: bool) {
+        self.draw_values(g, view, pad, &ms::snapshot().0);
     }
 }
 

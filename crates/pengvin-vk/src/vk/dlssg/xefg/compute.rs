@@ -3,15 +3,14 @@ use super::{
     programs::Kernel,
     *,
 };
+use crate::vk::context::Sampler;
+use crate::vk::compute::Compute as Pass;
 use crate::vk::{VkBufferAlloc, VkError};
 use std::ptr::null;
 
 struct Pipeline {
-    ctx: &'static VkContext,
-    set: VkDescriptorSetLayout,
-    layout: VkPipelineLayout,
-    pipeline: VkPipeline,
-    sampler: VkSampler,
+    pass: Pass,
+    sampler: Option<Sampler<'static>>,
 }
 
 fn typed_outputs(words: &[u32], hdr: bool) -> Vec<u32> {
@@ -45,55 +44,17 @@ fn typed_outputs(words: &[u32], hdr: bool) -> Vec<u32> {
 
 impl Pipeline {
     fn new(ctx: &'static VkContext, kernel: &Kernel, hdr: bool) -> Result<Self, VkError> {
-        let mut p = Self {
-            ctx,
-            set: 0,
-            layout: 0,
-            pipeline: 0,
-            sampler: 0,
-        };
-        let vk = &ctx.dev;
-        let dev = ctx.device;
         let program = kernel.program;
-        let bindings: Vec<_> = program
-            .bindings
-            .iter()
-            .map(|&(binding, descriptor_type)| VkDescriptorSetLayoutBinding {
-                binding,
-                descriptorType: descriptor_type,
-                descriptorCount: 1,
-                stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
-                pImmutableSamplers: null(),
-            })
-            .collect();
-        let set = VkDescriptorSetLayoutCreateInfo {
-            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            pNext: null(),
-            flags: VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-            bindingCount: bindings.len() as u32,
-            pBindings: bindings.as_ptr(),
-        };
-        VkError::check("XeFG descriptor layout", unsafe {
-            (vk.create_descriptor_set_layout)(dev, &set, null(), &mut p.set)
-        })?;
         let push = VkPushConstantRange {
             stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
             offset: 0,
             size: program.push,
         };
-        let layout = VkPipelineLayoutCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            pNext: null(),
-            flags: 0,
-            setLayoutCount: 1,
-            pSetLayouts: &p.set,
-            pushConstantRangeCount: 1,
-            pPushConstantRanges: &push,
-        };
-        VkError::check("XeFG pipeline layout", unsafe {
-            (vk.create_pipeline_layout)(dev, &layout, null(), &mut p.layout)
-        })?;
-        if let Some(s) = kernel.sampler {
+        let bindings: Vec<_> = program.bindings.iter()
+            .map(|&(slot, kind)| binding(slot, kind, VK_SHADER_STAGE_COMPUTE_BIT))
+            .collect();
+        let layout = ctx.push_layout(&bindings, &[push])?;
+        let sampler = if let Some(s) = kernel.sampler {
             let info = VkSamplerCreateInfo {
                 sType: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                 magFilter: (s.filter >> 2) & 1,
@@ -108,65 +69,12 @@ impl Pipeline {
                 borderColor: s.border_color * 2,
                 ..unsafe { std::mem::zeroed() }
             };
-            VkError::check("XeFG sampler", unsafe {
-                (vk.create_sampler)(dev, &info, null(), &mut p.sampler)
-            })?;
-        }
-        let code = typed_outputs(&program.words, hdr);
-        let module_info = VkShaderModuleCreateInfo {
-            sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            pNext: null(),
-            flags: 0,
-            codeSize: code.len() * 4,
-            pCode: code.as_ptr(),
+            Some(ctx.sampler(&info)?)
+        } else {
+            None
         };
-        let mut module = 0;
-        VkError::check("XeFG shader", unsafe {
-            (vk.create_shader_module)(dev, &module_info, null(), &mut module)
-        })?;
-        let stage = VkPipelineShaderStageCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            pNext: null(),
-            flags: 0,
-            stage: VK_SHADER_STAGE_COMPUTE_BIT,
-            module,
-            pName: c"main".as_ptr(),
-            pSpecializationInfo: null(),
-        };
-        let compute = VkComputePipelineCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            pNext: null(),
-            flags: 0,
-            stage,
-            layout: p.layout,
-            basePipelineHandle: 0,
-            basePipelineIndex: -1,
-        };
-        let status = unsafe {
-            (vk.create_compute_pipelines)(
-                dev,
-                ctx.pipeline_cache(),
-                1,
-                &compute,
-                null(),
-                &mut p.pipeline,
-            )
-        };
-        unsafe { (vk.destroy_shader_module)(dev, module, null()) };
-        VkError::check("XeFG pipeline", status)?;
-        Ok(p)
-    }
-}
-impl Drop for Pipeline {
-    fn drop(&mut self) {
-        let dev = self.ctx.device;
-        let vk = &self.ctx.dev;
-        unsafe {
-            (vk.destroy_pipeline)(dev, self.pipeline, null());
-            (vk.destroy_pipeline_layout)(dev, self.layout, null());
-            (vk.destroy_descriptor_set_layout)(dev, self.set, null());
-            (vk.destroy_sampler)(dev, self.sampler, null());
-        }
+        let pass = Pass::new(layout, &typed_outputs(&program.words, hdr))?;
+        Ok(Self { pass, sampler })
     }
 }
 
@@ -184,12 +92,6 @@ impl Drop for Compute {
     fn drop(&mut self) {
         for &view in self.arrays.values() {
             unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, null()) }
-        }
-        for b in std::mem::take(&mut self.buffers)
-            .into_values()
-            .chain(self.upload.take())
-        {
-            self.ctx.destroy_buffer_alloc(b)
         }
     }
 }
@@ -371,7 +273,7 @@ impl Compute {
                         cmd,
                         img.image,
                         VK_IMAGE_LAYOUT_GENERAL,
-                        &[0.; 4],
+                        &VkClearColorValue { float32: [0.; 4] },
                         1,
                         &img.range(),
                     )
@@ -379,31 +281,8 @@ impl Compute {
                 continue;
             }
             let upload = self.upload.as_ref().ok_or("XeFG: missing noise texture")?;
-            let r = VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                imageSubresource: VkImageSubresourceLayers {
-                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mipLevel: 0,
-                    baseArrayLayer: 0,
-                    layerCount: 1,
-                },
-                imageExtent: VkExtent3D {
-                    width: img.size[0],
-                    height: img.size[1],
-                    depth: 1,
-                },
-                ..unsafe { std::mem::zeroed() }
-            };
-            let info = VkCopyBufferToImageInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-                pNext: null(),
-                srcBuffer: upload.buffer,
-                dstImage: img.image,
-                dstImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-                regionCount: 1,
-                pRegions: &r,
-            };
-            unsafe { (self.ctx.dev.cmd_copy_buffer_to_image2)(cmd, &info) };
+            let region = buffer_region(0, VK_IMAGE_ASPECT_COLOR_BIT, img.size);
+            unsafe { self.ctx.buffer_to_image(cmd, upload.buffer, (img.image, VK_IMAGE_LAYOUT_GENERAL), &[region]) };
         }
         for (&i, b) in &self.buffers {
             if tensors[i - 8].data.is_empty() {
@@ -487,9 +366,6 @@ impl Compute {
         ops: &[Op],
     ) -> Result<(), String> {
         let vk = &self.ctx.dev;
-        let bind = vk
-            .cmd_push_descriptor_set_khr
-            .ok_or("XeFG: no push descriptors")?;
         for op in ops {
             barrier(self.ctx, cmd, &[]);
             let (kernel, groups, views, push) = match op {
@@ -529,10 +405,7 @@ impl Compute {
                         w.pBufferInfo = &buffers[i];
                     }
                     VK_DESCRIPTOR_TYPE_SAMPLER => {
-                        if p.sampler == 0 {
-                            return Err("XeFG: no sampler".into());
-                        }
-                        images[i].sampler = p.sampler;
+                        images[i].sampler = p.sampler.as_ref().ok_or("XeFG: no sampler")?.raw;
                         w.pImageInfo = &images[i];
                     }
                     _ => {
@@ -556,24 +429,7 @@ impl Compute {
                 }
             }
             unsafe {
-                (vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-                bind(
-                    cmd,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
-                    p.layout,
-                    0,
-                    views.len() as u32,
-                    writes.as_ptr(),
-                );
-                (vk.cmd_push_constants)(
-                    cmd,
-                    p.layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
-                    0,
-                    program.push,
-                    push.as_ptr().cast(),
-                );
-                (vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+                p.pass.dispatch(cmd, &writes[..views.len()], &push[..program.push as usize / 4], groups);
             }
         }
         Ok(())

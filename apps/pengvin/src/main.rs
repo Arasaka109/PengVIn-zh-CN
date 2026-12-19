@@ -15,7 +15,8 @@ mod inspect;
 #[cfg(feature = "launcher")]
 mod install;
 mod light;
-mod mips;
+mod logging;
+use pengvin_game::mips;
 #[cfg(feature = "launcher")]
 mod mod_browser;
 #[cfg(feature = "launcher")]
@@ -24,7 +25,9 @@ mod mods_folder;
 mod openxbl;
 mod pengvin_menu;
 mod playtime;
+mod policy;
 mod profiling;
+mod replay;
 mod revision;
 mod run;
 mod settings;
@@ -35,6 +38,7 @@ mod slot2;
 mod space;
 mod stream_pager;
 mod shadows;
+mod frame_input;
 mod title;
 mod upscaler_replay;
 mod tree_lod;
@@ -233,14 +237,14 @@ fn main() -> ExitCode {
         pengvin_linux::programs::serve(offline);
     }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
-    let _logging = pengvin_core::logging::init();
+    let _logging = crate::logging::init();
     if !isolates_its_network() {
-        pengvin_core::logging::start_writer();
+        crate::logging::start_writer();
     }
-    pengvin_linux::sys::register_exit_flush(pengvin_core::logging::flush);
+    pengvin_linux::sys::register_exit_flush(crate::logging::flush);
     pengvin_linux::crash::register_log_pending(
-        pengvin_core::logging::pending_flag(),
-        pengvin_core::logging::pending_bytes(),
+        crate::logging::pending_flag(),
+        crate::logging::pending_bytes(),
     );
     if let Some(Err(why)) = window {
         tracing::error!("{why}");
@@ -272,14 +276,14 @@ fn game(resolved: &settings::Resolved) -> Result<run::plan::GameDir> {
 static CHANNEL: std::sync::OnceLock<run::channel::Channel> = std::sync::OnceLock::new();
 
 fn device_lost(why: &str) {
-    pengvin_loader::constant_heap::at_device_loss();
+    pengvin_game::constant_heap::at_device_loss();
     if let Some(channel) = CHANNEL.get() {
         channel.send(&run::channel::Message::DeviceLost { why: why.to_owned() });
     }
 }
 
-fn route_ended(end: &pengvin_loader::route::End) {
-    use pengvin_loader::route::End;
+fn route_ended(end: &pengvin_runtime::route::End) {
+    use pengvin_runtime::route::End;
     if let Some(channel) = CHANNEL.get() {
         channel.flush_instruments();
         channel.send(&match end {
@@ -408,7 +412,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             if let Some(inputs) = handoff.instruments {
                 if !inputs.points.is_empty() {
-                    pengvin_loader::route::scene::on_dwell(|entering| {
+                    pengvin_runtime::route::scene::on_dwell(|entering| {
                         if let Some(channel) = CHANNEL.get() {
                             channel.send(&run::channel::Message::Dwell {
                                 entering,
@@ -425,7 +429,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
-            pengvin_loader::route::on_end(route_ended);
+            pengvin_runtime::route::on_end(route_ended);
             if handoff.study_gpu {
                 pengvin_gpu::light::enable_study_gpu();
             }
@@ -433,7 +437,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_gpu::light::enable_allocations();
             }
             if handoff.measurement && handoff.settings.run.performance_history {
-                pengvin_loader::route::on_view(|mut view| {
+                pengvin_runtime::route::on_view(|mut view| {
                     view.at_us = pengvin_gpu::light::at_us();
                     if let Some(channel) = CHANNEL.get() {
                         channel.send(&run::channel::Message::View(view));
@@ -441,13 +445,13 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 });
             }
             if handoff.settings.run.performance_history {
-                pengvin_loader::route::on_progress(|permille| {
+                pengvin_runtime::route::on_progress(|permille| {
                     pengvin_gpu::d3d12x::dispatch_time::progress(permille);
                     if let Some(channel) = CHANNEL.get() {
                         channel.send(&run::channel::Message::RouteProgress { permille });
                     }
                 });
-                pengvin_loader::route::on_marker(|| {
+                pengvin_runtime::route::on_marker(|| {
                     pengvin_gpu::d3d12x::dispatch_time::start();
                     if let Some(channel) = CHANNEL.get() {
                         channel.send(&run::channel::Message::RouteMarker { at_us: pengvin_gpu::light::at_us() });
@@ -482,8 +486,8 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_linux::thread::log_to(path);
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
-            pengvin_core::achievements::set_active_profile(handoff.profile.as_deref());
-            pengvin_core::achievements::set_popups(handoff.settings.title.achievement_popups);
+            pengvin_win32::achievements::set_active_profile(handoff.profile.as_deref());
+            pengvin_win32::achievements::set_popups(handoff.settings.title.achievement_popups);
             pengvin_hle::modules::audio::sink::install_achievement_chime();
             let execution = title::run(&handoff.exe, title::Mode::Execute { play });
             if let Some(channel) = CHANNEL.get() {
@@ -506,7 +510,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let channel = run::channel::Channel::adopt(channel_fd);
             settings::install(&handoff.settings, &handoff.decided);
             pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
-            pengvin_core::logging::start_writer();
+            crate::logging::start_writer();
             let exit = shaders::step(handoff, &channel);
             channel.flush_instruments();
             return Ok(exit);

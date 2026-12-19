@@ -75,7 +75,7 @@ fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>) -> Vec<U
 
 impl Update {
     /// Puts it on its row: the version it updates to under the title, and what updating changes.
-    fn mark(&self, row: &mut ModEntry) {
+    pub(super) fn mark(&self, row: &mut ModEntry) {
         let to = Some(self.to.as_str()).filter(|to| !to.is_empty() && *to != self.from);
         if row.problem.is_empty() {
             row.caption = s(to.map_or_else(|| "Update available".to_owned(), |to| format!("Update to {to}")));
@@ -94,16 +94,8 @@ impl App {
     pub(super) fn mark_updates(&self) {
         let mut shelf = self.mods.borrow_mut();
         let shelf = &mut *shelf;
-        if shelf.browser.snapshot.is_some() {
-            let found = catalogued(&shelf.all, &shelf.browser.statuses);
-            shelf.updates.retain(|update| matches!(update.via, Via::Build(_)));
-            shelf.updates.extend(found);
-        }
-        for row in &mut shelf.all {
-            if let Some(update) = shelf.updates.iter().find(|update| row.file == update.file) {
-                update.mark(row);
-            }
-        }
+        shelf.updates.retain(|update| matches!(update.via, Via::Build(_)));
+        shelf.updates.extend(catalogued(&shelf.all, &shelf.browser.statuses));
     }
 
     /// Updates the row `file`, when it has an update and nothing else is running.

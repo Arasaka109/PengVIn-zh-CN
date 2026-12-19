@@ -5,7 +5,7 @@
 mod readers;
 mod watch;
 
-use super::{ACTION_ARRAY, ACTION_COUNT, source_slot};
+use super::{ActionTable, read32, source_actions as bound};
 
 const SOURCES: std::ops::RangeInclusive<u32> = 0x3000..=0x3013;
 
@@ -29,36 +29,6 @@ pub(super) fn start(base: usize) {
         }
         Err(e) => tracing::warn!(target: "rico::listen", error = %e, "listen did not start"),
     }
-}
-
-fn read32(at: usize) -> u32 {
-    // SAFETY: words of the title's input system objects, read only (as the deep binds read them).
-    unsafe { std::ptr::read_volatile(at as *const u32) }
-}
-
-fn read(at: usize) -> usize {
-    // SAFETY: as in `read32`.
-    unsafe { std::ptr::read_volatile(at as *const usize) }
-}
-
-fn bound(base: usize, code: u32) -> Vec<(u32, usize)> {
-    let Some(slot) = source_slot(base, code) else {
-        return Vec::new();
-    };
-    let array = read(base + ACTION_ARRAY);
-    let mut out = Vec::new();
-    for list in [slot + 8, slot + 0x18] {
-        let data = read(list + 8);
-        for i in 0..(read32(list + 4) as usize).min(64) {
-            let binding = read(data + 8 * i);
-            // SAFETY: the binding's action index (u16 at +0x18), read only.
-            let index =
-                usize::from(unsafe { std::ptr::read_volatile((binding + 0x18) as *const u16) });
-            let action = array + index * 0x160;
-            out.push((read32(action + 0x128), action));
-        }
-    }
-    out
 }
 
 fn down(vk: u16) -> bool {
@@ -103,7 +73,7 @@ fn run(base: usize) {
         if refreshed.elapsed() > std::time::Duration::from_millis(500) || watched.is_empty() {
             refreshed = std::time::Instant::now();
             for code in SOURCES {
-                for (id, action) in bound(base, code) {
+                for (id, action) in bound(code) {
                     if !watched.iter().any(|w| w.0 == code && w.2 == action) {
                         watched.push((
                             code,
@@ -150,29 +120,19 @@ fn log_round(base: usize, round: u32) {
         if audit.is_empty() {
             continue;
         }
-        let line: Vec<String> = audit
-            .iter()
-            .map(|&(id, vk, _)| match vk {
-                Some(vk) => format!("{id:08x}={vk:#x}"),
-                None => format!("{id:08x}=-"),
-            })
-            .collect();
-        tracing::info!(target: "rico::listen", round, source = format_args!("{code:#x}"), keys = %line.join(" "), "listen: binding audit (action=key)");
+        tracing::info!(target: "rico::listen", round, source = format_args!("{code:#x}"), keys = %super::audit_text(&audit).join(" "), "listen: binding audit (action=key)");
         if let Some((shown, ids)) = super::borrowed_prompt_key(&audit) {
             let ids: Vec<String> = ids.iter().map(|id| format!("{id:08x}")).collect();
             tracing::info!(target: "rico::listen", round, source = format_args!("{code:#x}"), shown = format_args!("{shown:#x}"), n = ids.len(), actions = %ids.join(" "), "listen: prompt key borrowed (shown key does not drive these)");
         }
     }
-    let array = read(base + ACTION_ARRAY);
-    let count = read32(base + ACTION_COUNT) as usize;
-    let active: Vec<String> = (0..count)
-        .map(|i| array + i * 0x160)
+    let active: Vec<String> = ActionTable::read(base).objects()
         .filter(|&a| read32(a + 0x158) & 2 != 0)
         .map(|a| format!("{:08x}/{:x}", read32(a + 0x128), read32(a + 0x158)))
         .collect();
     tracing::info!(target: "rico::listen", round, n = active.len(), actions = %active.join(" "), "listen: active actions");
     for code in SOURCES {
-        let ids: Vec<String> = bound(base, code)
+        let ids: Vec<String> = bound(code)
             .iter()
             .map(|&(id, a)| format!("{id:08x}/{:x}", read32(a + 0x158)))
             .collect();
@@ -252,7 +212,7 @@ mod icons {
                 std::ptr::read_volatile((list + 0x2f) as *const u8),
             )
         };
-        let minigame = super::super::IN_MINIGAME.load(Ordering::Relaxed);
+        let minigame = super::super::capture().minigame();
         let key = format!("{ids:?} {bytes:?} {wrapper} {b2d:#x} {b2f:#x} {minigame}");
         static SEEN: pengvin_probe::Mutex<Vec<String>> = pengvin_probe::Mutex::new(Vec::new());
         let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());

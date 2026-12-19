@@ -7,7 +7,7 @@ use pengvin_gpu::{
     external::xess::{self, View},
     vk::VkContext,
 };
-use pengvin_loader::resolution::Fsr4Preset;
+use pengvin_game::resolution::Fsr4Preset;
 use pengvin_probe::Mutex;
 use std::{
     collections::BTreeMap,
@@ -38,6 +38,10 @@ pub(super) fn offer(dir: &Path, quality: Fsr4Preset) -> Result<(), String> {
         .map_err(|_request| "XeSS already requested")?;
     xess::offer();
     Ok(())
+}
+
+pub fn available() -> bool {
+    API.get().is_some()
 }
 
 pub(crate) fn requested() -> bool {
@@ -373,7 +377,7 @@ fn dispatch(
     if ctx.frames == 0
         || pengvin_gpu::upscaler::dispatch().provider() != pengvin_gpu::upscaler::Provider::Xess
     {
-        pengvin_gpu::upscaler::xess(&api.version, ctx.preset);
+        pengvin_gpu::upscaler::xess(&api.version, ctx.preset.short_name());
     }
     if ctx.frames == 0 {
         tracing::info!(render=?d.render_size,output=?ctx.output,"XeSS: first xessVKExecute on the title command buffer");

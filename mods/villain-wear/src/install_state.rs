@@ -40,15 +40,6 @@ impl InstallState {
         }
     }
 
-    /// Our patches are live or may be: no other install may touch the same sites.
-    pub fn holds_patches(self) -> bool {
-        matches!(self, InstallState::Installing | InstallState::Installed | InstallState::Degraded | InstallState::FailedModified)
-    }
-
-    pub fn may_retry(self) -> bool {
-        matches!(self, InstallState::NotInstalled | InstallState::FailedBeforeModification)
-    }
-
     /// The hooks work.
     pub fn is_working(self) -> bool {
         matches!(self, InstallState::Installed | InstallState::Degraded)
@@ -82,15 +73,6 @@ impl Installer {
     /// Why the last attempt failed, or a note for `Degraded`; empty otherwise.
     pub fn detail(&self) -> String {
         self.detail.try_lock().map(|d| d.clone()).unwrap_or_default()
-    }
-
-    /// Every thread that would not resume runs again: `Degraded` becomes `Installed`. No effect in any other state.
-    pub fn recovered(&self) -> bool {
-        let ok = self.state.compare_exchange(InstallState::Degraded as u8, InstallState::Installed as u8, AcqRel, Acquire).is_ok();
-        if ok {
-            self.set_detail(String::new());
-        }
-        ok
     }
 
     fn set_detail(&self, text: String) {

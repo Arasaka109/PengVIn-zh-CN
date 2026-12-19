@@ -121,14 +121,25 @@ pub struct Tables {
     rank4: [u8; 64],
     rank5: [u8; 64],
     ctrl7: [u16; 512],
-    bc1: Box<[ColorBlock; HISTORY + 1]>,
-    bc3: Vec<Plain>,
-    bc4: Vec<Plain>,
-    bc5: Vec<Plain>,
-    bc6: Vec<(Bc6Ep, Bc6Ix)>,
-    bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    bc1: Ring<ColorBlock>,
+    bc2: Ring<Bc2State>,
+    bc3: Ring<Plain>,
+    bc4: Ring<Plain>,
+    bc5: Ring<Plain>,
+    bc6: Ring<(Bc6Ep, Bc6Ix)>,
+    bc7: Ring<(Bc7Ep, Bc7Ix)>,
     /// The same tables for fast-bcpack, when they parse there.
     fast: Option<fast_bcpack::Tables>,
+}
+
+type Ring<T> = Box<[T; HISTORY + 1]>;
+
+fn ring<T: Copy + Default>(mut entry: impl FnMut(usize) -> T) -> Ring<T> {
+    let mut ring = Box::new([T::default(); HISTORY + 1]);
+    for (k, slot) in ring[1..HISTORY].iter_mut().rev().enumerate() {
+        *slot = entry(k);
+    }
+    ring
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -176,10 +187,6 @@ impl Tables {
             return Err(Error("table file has the wrong size"));
         }
         let mut r = Reader(bytes);
-        let mut freq = [[0u32; BUCKETS]; MODELS];
-        let mut start = [[0u32; BUCKETS + 1]; MODELS];
-        let mut bucket = Box::new([[0u8; 256]; MODELS]);
-        let mut recip = [[0u64; BUCKETS]; MODELS];
         let blank = ModelTable {
             buckets: [BucketEntry {
                 last_slot: u16::MAX,
@@ -188,44 +195,40 @@ impl Tables {
             window: [0; 256],
         };
         let mut models = Box::new([blank; MODELS]);
-        for m in 0..MODELS {
-            for f in &mut freq[m] {
-                *f = u32::from(r.u16());
-            }
+        for (m, table) in models.iter_mut().enumerate() {
+            let freq: [u32; BUCKETS] = std::array::from_fn(|_| u32::from(r.u16()));
             // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
             let used = m / 16 + 2;
+            let mut start = [1u32 << 16; BUCKETS + 1];
             let mut at = 0u32;
             for b in 0..used {
-                if freq[m][b] == 0 {
+                if freq[b] == 0 {
                     return Err(Error("a model has an empty bucket"));
                 }
-                start[m][b] = at;
-                recip[m][b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
-                at += freq[m][b] << b.saturating_sub(1);
+                start[b] = at;
+                at += freq[b] << b.saturating_sub(1);
             }
             if at != 1 << 16 {
                 return Err(Error("a model does not tile 65536"));
             }
-            start[m][used..].fill(1 << 16);
-            for (window, b) in bucket[m].iter_mut().enumerate() {
+            for (window, b) in table.window.iter_mut().enumerate() {
                 let first = (window as u32) << 8;
-                *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+                *b = start[1..].iter().filter(|&&s| s <= first).count() as u8;
             }
-            let mut table = ModelTable {
-                buckets: blank.buckets,
-                window: bucket[m],
-            };
             for b in 0..used {
                 table.buckets[b] = BucketEntry {
                     // Bucket 0 holds one symbol, so its quotient is always 0: no reciprocal.
-                    recip: if b == 0 { 0 } else { recip[m][b] },
-                    eff_start: if b == 0 { 1 } else { start[m][b] as u16 },
-                    eff_freq: (if b == 0 { freq[m][0] - 1 } else { freq[m][b] }) as u16,
-                    last_slot: (start[m][b + 1] - 1) as u16,
+                    recip: if b == 0 {
+                        0
+                    } else {
+                        (1u64 << 32).div_ceil(u64::from(freq[b]))
+                    },
+                    eff_start: if b == 0 { 1 } else { start[b] as u16 },
+                    eff_freq: (if b == 0 { freq[0] - 1 } else { freq[b] }) as u16,
+                    last_slot: (start[b + 1] - 1) as u16,
                     base_sym: if b == 0 { 0 } else { 1 << (b - 1) },
                 };
             }
-            models[m] = table;
         }
         let rank1 = r
             .bytes()
@@ -239,69 +242,58 @@ impl Tables {
             *c = r.u16();
         }
         let mut plain = |ep: usize, ix: usize| {
-            (0..DICTIONARY)
-                .map(|_| {
-                    let mut p = Plain::default();
-                    for v in &mut p.ep[..ep] {
-                        *v = r.u8();
-                    }
-                    for v in &mut p.ix[..ix] {
-                        *v = r.u8();
-                    }
-                    p
-                })
-                .collect::<Vec<_>>()
+            let mut p = Plain::default();
+            for v in &mut p.ep[..ep] {
+                *v = r.u8();
+            }
+            for v in &mut p.ix[..ix] {
+                *v = r.u8();
+            }
+            p
         };
-        let mut bc1 = Box::new([ColorBlock::default(); HISTORY + 1]);
-        for (i, block) in plain(6, 16).into_iter().enumerate() {
-            bc1[HISTORY - 1 - i] = ColorBlock::from_plain(block);
-        }
-        let bc3 = plain(8, 32);
-        let bc4 = plain(2, 16);
-        let bc5 = plain(4, 32);
-        let bc6 = (0..DICTIONARY)
-            .map(|_| {
-                // The endpoint entry's mode byte plays no part in decoding.
-                r.u8();
-                let mut ep = Bc6Ep::default();
-                for v in ep.e.as_flattened_mut() {
-                    *v = r.u16();
-                }
-                let mut ix = Bc6Ix {
-                    mode: r.u8(),
-                    ..Default::default()
-                };
-                for v in &mut ix.ix {
-                    *v = r.u16() as i16;
-                }
-                (ep, ix)
-            })
-            .collect();
-        let bc7 = (0..DICTIONARY)
-            .map(|_| {
-                let mut ep = Bc7Ep {
-                    ctrl: r.u16(),
-                    ..Default::default()
-                };
-                for v in ep.rows.as_flattened_mut() {
-                    *v = r.u16();
-                }
-                let widths = [r.u8(), r.u8()];
-                // 32 indices follow the widths. In every entry but the first
-                // the word of pixel 0 equals the widths; it is an index all
-                // the same, not a repeat to skip.
-                let ix = widths.map(|width| {
-                    std::array::from_fn(|_| {
-                        let v = r.u16();
-                        match width {
-                            1..=16 => ((v << (16 - width)) >> 8) as u8,
-                            _ => 0,
-                        }
-                    })
-                });
-                (ep, ix)
-            })
-            .collect();
+        let bc1 = ring(|_| ColorBlock::from_plain(plain(6, 16)));
+        let bc3 = ring(|_| plain(8, 32));
+        let bc4 = ring(|_| plain(2, 16));
+        let bc5 = ring(|_| plain(4, 32));
+        let bc6 = ring(|_| {
+            // The endpoint entry's mode byte plays no part in decoding.
+            r.u8();
+            let mut ep = Bc6Ep::default();
+            for v in ep.e.as_flattened_mut() {
+                *v = r.u16();
+            }
+            let mut ix = Bc6Ix {
+                mode: r.u8(),
+                ..Default::default()
+            };
+            for v in &mut ix.ix {
+                *v = r.u16() as i16;
+            }
+            (ep, ix)
+        });
+        let bc7 = ring(|_| {
+            let mut ep = Bc7Ep {
+                ctrl: r.u16(),
+                ..Default::default()
+            };
+            for v in ep.rows.as_flattened_mut() {
+                *v = r.u16();
+            }
+            let widths = [r.u8(), r.u8()];
+            // 32 indices follow the widths. In every entry but the first
+            // the word of pixel 0 equals the widths; it is an index all
+            // the same, not a repeat to skip.
+            let ix = widths.map(|width| {
+                std::array::from_fn(|_| {
+                    let v = r.u16();
+                    match width {
+                        1..=16 => ((v << (16 - width)) >> 8) as u8,
+                        _ => 0,
+                    }
+                })
+            });
+            (ep, ix)
+        });
         Ok(Tables {
             models,
             rank1,
@@ -311,6 +303,7 @@ impl Tables {
             rank5,
             ctrl7,
             bc1,
+            bc2: ring(|k| bc2_tables::DICTIONARY[k]),
             bc3,
             bc4,
             bc5,
@@ -344,17 +337,6 @@ pub fn use_fast(on: bool) {
     FAST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg(test)]
-fn decode_forced_path(
-    bc: u8,
-    src: &[u8],
-    dst: &mut [u8],
-    tables: &Tables,
-    vector: bool,
-) -> Result<(), Error> {
-    decode_impl(bc, src, dst, tables, vector)
-}
-
 fn decode_impl(
     bc: u8,
     src: &[u8],
@@ -383,9 +365,8 @@ fn decode_impl(
     let stride = widths.len() * per;
     let records_len = blocks * stride;
     with_records(records_len + RECORD_SLACK, |records| {
-        if vector && bc != 2 && avx2::usable() {
-            let mut vector_lanes = Lanes::new(widths, per, src);
-            vector_lanes.run(tables, records, blocks, true)?;
+        if vector && avx2::usable() {
+            Lanes::new(widths, per, src).run(tables, records, blocks, true)?;
         } else {
             let mut next = src.iter().copied();
             lanes(
@@ -402,10 +383,17 @@ fn decode_impl(
         let t = tables;
         match bc {
             1 => bc1(records, out, t),
-            2 => bc2(records, out),
-            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            2 => bc2(records, out, &t.bc2),
+            3 => plain(records, out, &t.bc3, &BC3, bc3_pack, |s, ix| {
+                pairs(&t.rank3a, &s[6..14], &mut ix[..16]);
+                quads(&t.rank3c, &s[20..24], &mut ix[16..]);
+            }),
+            4 => plain(records, out, &t.bc4, &BC4, bc4_pack, |s, ix| {
+                pairs(&t.rank4, &s[4..12], &mut ix[..16]);
+            }),
+            5 => plain(records, out, &t.bc5, &BC5, bc5_pack, |s, ix| {
+                pairs(&t.rank5, &s[8..24], ix);
+            }),
             6 => bc6(records, out, &t.bc6),
             _ => bc7(records, out, t),
         }
@@ -440,6 +428,7 @@ struct Lanes<'a> {
     out: [u32; 16],
     symbols: [u32; 16],
     width: [u8; 16],
+    /// 0 header, 1 length (low byte), 2 length high byte, 3 payload.
     phase: [u8; 16],
     model: [u8; 16],
     latched: u32,
@@ -498,6 +487,40 @@ impl<'a> Lanes<'a> {
         assert!(records.len() >= count * self.n * self.per + RECORD_SLACK);
         // SAFETY: the processor has AVX2 and POPCNT, checked above.
         unsafe { avx2::run(self, t, records, count, final_chunk) }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, t: &Tables, j: usize) {
+        let bit = 1 << j;
+        if self.payload & bit == 0 {
+            self.header(t, j);
+            return;
+        }
+        let mut x = self.x[j];
+        if x < LOW && self.latched & bit != 0 {
+            self.latched &= !bit;
+            self.left[j] = self.left[j].wrapping_sub(1);
+            x = x << 8 | self.latch[j];
+        }
+        let drained = self.left[j] == 0;
+        self.need = if drained || self.latched & bit != 0 {
+            self.need & !bit
+        } else {
+            self.need | bit
+        };
+        if x > LOW {
+            let (sym, next) = decode_symbol(&t.models[usize::from(self.model[j])], x);
+            self.x[j] = next;
+            self.out[j] = sym.into();
+            self.holding |= bit;
+        } else if !drained {
+            // At exactly 2^24 the lane neither reads nor decodes again; only a
+            // lane that has delivered its symbols may end up there.
+            self.x[j] = x;
+        } else {
+            // The fragment ends; a byte read in this step does not reach the carried state.
+            self.end(j);
+        }
     }
 
     #[cold]
@@ -561,83 +584,6 @@ impl<'a> Lanes<'a> {
 }
 
 
-#[derive(Clone, Copy, Default)]
-struct Lane {
-    width: u8,
-    /// 0 header, 1 length (low byte), 2 length high byte, 3 payload.
-    phase: u8,
-    long: bool,
-    reset: bool,
-    model: u8,
-    need: bool,
-    latch: Option<u8>,
-    out: Option<u8>,
-    stalled: bool,
-    x: u32,
-    left: u32,
-}
-
-impl Lane {
-    #[inline(always)]
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
-        if self.phase != 3 {
-            let Some(b) = self.latch.take() else {
-                return Ok(());
-            };
-            self.need = true;
-            match self.phase {
-                0 => {
-                    // The top two bits shrink the alphabet; width >= 3.
-                    let group = self.width - (b >> 6);
-                    self.model = group * 16 + (b & 15);
-                    self.reset = b & 0x10 != 0;
-                    self.long = b & 0x20 != 0;
-                    self.left = 0;
-                    self.phase = 1;
-                }
-                1 if self.long => {
-                    self.left = b.into();
-                    self.phase = 2;
-                }
-                1 => {
-                    self.left = u32::from(b) + 1;
-                    self.phase = 3;
-                }
-                _ => {
-                    self.left = (u32::from(b) << 8 | self.left) + 257;
-                    self.phase = 3;
-                }
-            }
-            return Ok(());
-        }
-        let mut x = self.x;
-        if x < LOW
-            && let Some(b) = self.latch.take()
-        {
-            self.left = self.left.wrapping_sub(1);
-            x = x << 8 | u32::from(b);
-        }
-        self.need = self.left != 0 && self.latch.is_none();
-        if x > LOW {
-            let (sym, next) = decode_symbol(&t.models[usize::from(self.model)], x);
-            self.x = next;
-            self.out = Some(sym);
-        } else if self.left != 0 {
-            // At exactly 2^24 the lane neither reads nor decodes again; only a
-            // lane that has delivered its symbols may end up there.
-            self.x = x;
-        } else {
-            // The fragment ends; a byte read in this step does not reach the carried state.
-            self.phase = 0;
-            self.need = self.latch.is_none();
-            if self.reset {
-                self.x = 0;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The bucket holding `slot`: the first whose last slot is not below it. The
 /// window table gives the bucket of the window's first slot; the buckets that
 /// end before `slot` are stepped over.
@@ -683,57 +629,55 @@ fn lanes(
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
 ) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); 16];
-    let lanes = &mut lanes[..widths.len()];
-    for (lane, &width) in lanes.iter_mut().zip(widths) {
-        lane.width = width;
-        lane.need = true;
-    }
-    let stride = widths.len() * per;
-    let full = (1u32 << widths.len()) - 1;
-    let (mut pos, mut done, mut idle) = (0, 0u32, 0);
-    let mut at = 0;
+    let mut l = Lanes::new(widths, per, &[]);
+    let full = l.need;
+    let stride = l.n * per;
+    let (mut pos, mut at) = (0, 0);
     while pos < blocks * per {
         let (mut taken, mut moved) = (0, false);
-        for (j, lane) in lanes.iter_mut().enumerate() {
+        for j in 0..l.n {
             let bit = 1 << j;
             let before = taken;
-            if !lane.stalled {
-                lane.step(t)?;
+            if l.stalled & bit == 0 {
+                l.step(t, j);
             }
-            let waiting = lane.out.is_some() && done & bit != 0;
+            let waiting = l.holding & l.done & bit != 0;
             // A lane that has delivered its last symbol takes no more bytes: they are the others'.
-            let over = done & bit != 0 && pos + 1 == blocks * per;
-            if lane.need && !waiting && !over && taken < ROUND_BYTES {
+            let over = l.done & bit != 0 && pos + 1 == blocks * per;
+            if l.need & bit != 0 && !waiting && !over && taken < ROUND_BYTES {
                 // Past the end nothing arrives.
                 if let Some(b) = fetch(j) {
-                    lane.latch = Some(b);
+                    l.latch[j] = b.into();
+                    l.latched |= bit;
                     taken += 1;
                 }
             }
-            lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
-            if !lane.stalled
-                && let Some(sym) = lane.out.take()
-            {
-                records[at + j * per] = sym;
-                done |= bit;
-                moved = true;
+            if (l.need & bit != 0 && before >= ROUND_BYTES) || waiting {
+                l.stalled |= bit;
+            } else {
+                l.stalled &= !bit;
+                if l.holding & bit != 0 {
+                    l.holding &= !bit;
+                    records[at + j * per] = l.out[j] as u8;
+                    l.done |= bit;
+                    moved = true;
+                }
             }
         }
-        if done == full {
+        if l.done == full {
             pos += 1;
             at += if pos.is_multiple_of(per) {
                 stride - per + 1
             } else {
                 1
             };
-            done = 0;
+            l.done = 0;
             moved = true;
         }
         // Nothing read and nothing delivered for a few rounds: no lane can go on.
-        idle = if taken > 0 || moved { 0 } else { idle + 1 };
-        if idle > 3 {
-            return Err(Error("the stream ends early or is corrupt"));
+        l.idle = if taken > 0 || moved { 0 } else { l.idle + 1 };
+        if l.idle > 3 {
+            return Err(STUCK);
         }
     }
     Ok(())
@@ -742,7 +686,7 @@ fn lanes(
 
 fn references(s: &[u8], paired: bool) -> (usize, usize) {
     let (d, ix) = if paired {
-        (interleave(s[0], s[1]), interleave(s[2], s[3]))
+        (interleave(s[0], s[1]) as u8, interleave(s[2], s[3]) as u8)
     } else {
         (s[0], s[1])
     };
@@ -750,19 +694,39 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
     (usize::from(ix.wrapping_add(delta)), usize::from(ix))
 }
 
-fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
+fn interleave(a: u8, b: u8) -> u16 {
+    let spread = |v: u8| {
+        let v = u16::from(v);
+        let v = (v | v << 4) & 0x0f0f;
+        let v = (v | v << 2) & 0x3333;
+        (v | v << 1) & 0x5555
+    };
     spread(a) | spread(b) << 1
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
 /// block into the dictionary.
-fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> &'a T {
-    match r {
-        0 => zero,
-        r if r <= i => &history[(i - r) % HISTORY],
-        r => &dictionary[r - i - 1],
+fn predict<'a, T: Copy>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    ring: &[T; HISTORY + 1],
+    paired: bool,
+    mut block: impl FnMut(&[u8], &T, &T, &mut [u8]) -> Result<T, Error>,
+) -> Result<(), Error> {
+    let mut history = Box::new(*ring);
+    for (i, (s, out)) in records.zip(out).enumerate() {
+        let (ep, ix) = references(s, paired);
+        let slot = |r: usize| {
+            if r == 0 {
+                HISTORY
+            } else {
+                i.wrapping_sub(r) % HISTORY
+            }
+        };
+        let v = block(s, &history[slot(ep)], &history[slot(ix)], out)?;
+        history[i % HISTORY] = v;
     }
+    Ok(())
 }
 
 /// Zigzag residual (0, -1, 1, -2, ...) modulo 2^bits.
@@ -772,12 +736,12 @@ fn zz(v: u8, bits: u32) -> u8 {
 }
 
 struct Widths {
-    ep: [u8; 8],
+    ep: &'static [(usize, u32)],
     ix: [u8; 32],
     paired: bool,
 }
 
-const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
+const fn widths(ep: &'static [(usize, u32)], ix3: usize, ix2: usize, paired: bool) -> Widths {
     let mut ix = [0; 32];
     let mut k = 0;
     while k < ix3 + ix2 {
@@ -787,35 +751,45 @@ const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
     Widths { ep, ix, paired }
 }
 
-const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
-const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
-const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
+// Colour lanes carry each channel's two endpoints together.
+const BC3: Widths = widths(
+    &[
+        (14, 5),
+        (16, 6),
+        (18, 5),
+        (15, 5),
+        (17, 6),
+        (19, 5),
+        (4, 8),
+        (5, 8),
+    ],
+    16,
+    16,
+    true,
+);
+const BC4: Widths = widths(&[(2, 8), (3, 8)], 16, 0, false);
+const BC5: Widths = widths(&[(4, 8), (5, 8), (6, 8), (7, 8)], 32, 0, true);
 
 fn plain<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
-    dictionary: &[Plain],
+    ring: &[Plain; HISTORY + 1],
     w: &Widths,
-    residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
+    indices: impl Fn(&[u8], &mut [u8; 32]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
-    let zero = Plain::default();
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
-        let mut v = residual(s);
-        for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
-            *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+    predict(records, out, ring, w.paired, |s, ep, ix, block| {
+        let mut v = Plain::default();
+        for ((v, r), &(at, bits)) in v.ep.iter_mut().zip(&ep.ep).zip(w.ep) {
+            *v = zz(s[at], bits).wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
         }
-        for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
+        indices(s, &mut v.ix);
+        for ((v, r), bits) in v.ix.iter_mut().zip(&ix.ix).zip(w.ix) {
             *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
         }
-        history[i % HISTORY] = v;
         pack(&v, block);
-    }
-    Ok(())
+        Ok(v)
+    })
 }
 
 fn quads(rank: &[u8; 256], s: &[u8], ix: &mut [u8]) {
@@ -869,67 +843,19 @@ fn bc1<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = *t.bc1;
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, false);
-        let slot = |r: usize| {
-            if r == 0 {
-                HISTORY
-            } else {
-                i.wrapping_sub(r) % HISTORY
-            }
-        };
-        let ep = history[slot(ep_ref)].endpoints;
-        let ix = history[slot(ix_ref)].indices;
+    predict(records, out, &t.bc1, false, |s, ep, ix, block| {
         let raw = u64::from_le_bytes(s[2..10].try_into().unwrap());
         let signs = (raw & 0x0101_0101_0101) * 255;
         let delta = ((raw >> 1) ^ signs) & ColorBlock::WIDTHS;
-        let endpoints = (ep + delta) & ColorBlock::WIDTHS;
+        let endpoints = (ep.endpoints + delta) & ColorBlock::WIDTHS;
         let quad = |at: usize| t.rank1[usize::from(s[at])];
         let bits = quad(8) | quad(9) << 4 | quad(10) << 16 | quad(11) << 20;
-        let carry = (bits & ix & 0x5555_5555) << 1;
-        let indices = bits ^ ix ^ carry;
+        let carry = (bits & ix.indices & 0x5555_5555) << 1;
+        let indices = bits ^ ix.indices ^ carry;
         let value = ColorBlock { endpoints, indices };
-        history[i % HISTORY] = value;
         value.write(block);
-    }
-    Ok(())
-}
-
-fn bc3_residual(t: &Tables, s: &[u8]) -> Plain {
-    // Colour lanes carry each channel's two endpoints together.
-    let mut v = Plain {
-        ep: [
-            zz(s[14], 5),
-            zz(s[16], 6),
-            zz(s[18], 5),
-            zz(s[15], 5),
-            zz(s[17], 6),
-            zz(s[19], 5),
-            zz(s[4], 8),
-            zz(s[5], 8),
-        ],
-        ..Default::default()
-    };
-    pairs(&t.rank3a, &s[6..14], &mut v.ix[..16]);
-    quads(&t.rank3c, &s[20..24], &mut v.ix[16..]);
-    v
-}
-
-fn bc4_residual(t: &Tables, s: &[u8]) -> Plain {
-    let mut v = Plain::default();
-    v.ep[..2].copy_from_slice(&[zz(s[2], 8), zz(s[3], 8)]);
-    pairs(&t.rank4, &s[4..12], &mut v.ix[..16]);
-    v
-}
-
-fn bc5_residual(t: &Tables, s: &[u8]) -> Plain {
-    let mut v = Plain::default();
-    for k in 0..4 {
-        v.ep[k] = zz(s[4 + k], 8);
-    }
-    pairs(&t.rank5, &s[8..24], &mut v.ix);
-    v
+        Ok(value)
+    })
 }
 
 const BC1_CODE: [u32; 4] = [0, 2, 3, 1];
@@ -980,14 +906,10 @@ type Bc2State = ([u8; 16], [u8; 6], [u8; 16]);
 fn bc2<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
+    ring: &[Bc2State; HISTORY + 1],
 ) -> Result<(), Error> {
-    let zero: Bc2State = ([0; 16], [0; 6], [0; 16]);
-    let mut history = vec![zero; HISTORY];
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, true);
-        let ep = *pick(i, ep_ref, &history[..], &bc2_tables::DICTIONARY[..], &zero);
-        let ix = *pick(i, ix_ref, &history[..], &bc2_tables::DICTIONARY[..], &zero);
-        let mut v = zero;
+    predict(records, out, ring, true, |s, ep, ix, block| {
+        let mut v: Bc2State = Default::default();
         for (p, a) in v.0.iter_mut().enumerate() {
             *a = ep.0[p].wrapping_add(zz(s[4 + p], 4)) & 15;
         }
@@ -995,22 +917,23 @@ fn bc2<'a>(
             let bits = if c == 1 { 6 } else { 5 };
             for e in 0..2 {
                 let p = 3 * e + c;
-                v.1[p] = ep.1[p].wrapping_add(zz(s[20 + 2 * c + e], bits)) & ((1u8 << bits) - 1);
+                let residual = zz(s[20 + 2 * c + e], bits);
+                v.1[p] = ep.1[p].wrapping_add(residual) & ((1u8 << bits) - 1);
             }
         }
         for q in 0..4 {
             let base = (q >> 1) * 8 + (q & 1) * 2;
+            let rank = bc2_tables::RANK[usize::from(s[26 + q])];
             for (k, offset) in [0, 1, 4, 5].into_iter().enumerate() {
                 let p = base + offset;
-                v.2[p] = ix.2[p].wrapping_add(bc2_tables::RANK[usize::from(s[26 + q])][k]) & 3;
+                v.2[p] = ix.2[p].wrapping_add(rank[k]) & 3;
             }
         }
         let alpha = (0..16).fold(0u64, |acc, p| acc | u64::from(v.0[p] ^ 8) << (4 * p));
         block[..8].copy_from_slice(&alpha.to_le_bytes());
         bc1_color(&v.1, &v.2, &mut block[8..]);
-        history[i % HISTORY] = v;
-    }
-    Ok(())
+        Ok(v)
+    })
 }
 
 fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
@@ -1126,29 +1049,12 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
-const BC7_RESIDUALS: [[u8; 2]; 256] = {
-    const fn residual(byte: u8) -> u8 {
-        let upper = ((byte >> 2) & 1) | ((byte >> 3) & 2) | ((byte >> 4) & 4);
-        upper ^ (byte & 1).wrapping_neg()
-    }
-    let mut pairs = [[0; 2]; 256];
-    let mut i = 0;
-    while i < pairs.len() {
-        pairs[i] = [residual((i >> 1) as u8), residual(i as u8)];
-        i += 1;
-    }
-    pairs
-};
-
 fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
-    let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, true);
+    predict(records, out, &t.bc7, true, |s, (r, _), (_, rx), block| {
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
             return Err(Error("unused BC7 control code"));
@@ -1182,7 +1088,6 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -1199,31 +1104,24 @@ fn bc7<'a>(
             });
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix::default();
         for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
             if bits[set] == 0 {
                 continue;
             }
-            let mut residuals = offsets.map(|at| {
-                [
-                    BC7_RESIDUALS[usize::from(s[at])],
-                    BC7_RESIDUALS[usize::from(s[at + 1])],
-                ]
-            });
-            for pair in &mut residuals[3] {
-                pair.swap(0, 1);
-            }
+            let bytes = offsets.map(|at| [s[at], s[at + 1]]);
+            let residuals: [[i16; 2]; 8] =
+                std::array::from_fn(|b| nibbles(bytes.as_flattened()[b], b < 6));
             let scale = 1u8 << (8 - bits[set]);
-            let values = residuals.as_flattened().as_flattened();
+            let values = residuals.as_flattened();
             ix[set] = std::array::from_fn(|p| {
-                rx[set][p].wrapping_add(values[p].wrapping_mul(scale)) & scale.wrapping_neg()
+                let v = (values[p] as u8).wrapping_mul(scale);
+                rx[set][p].wrapping_add(v) & scale.wrapping_neg()
             });
         }
-        history[i % HISTORY] = (ep, ix);
         bc7_pack(&ep, &ix, prec, block);
-    }
-    Ok(())
+        Ok((ep, ix))
+    })
 }
 
 fn bc7_indices<const WIDTH: u32>(values: &[u8; 16], mut anchors: u32) -> u64 {
@@ -1459,32 +1357,19 @@ fn bc6_index_bits(mode: u8) -> u8 {
 fn bc6<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
-    dictionary: &[(Bc6Ep, Bc6Ix)],
+    ring: &[(Bc6Ep, Bc6Ix); HISTORY + 1],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
-    let zero = (
-        Bc6Ep::default(),
-        Bc6Ix {
-            mode: 11,
-            ..Default::default()
-        },
-    );
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
-    let wide = |a: u8, b: u8| {
-        (0..8).fold(0u16, |acc, k| {
-            acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
-        })
-    };
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, true);
+    predict(records, out, ring, true, |s, (r, _), (_, rx), block| {
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
             return Err(Error("BC6H mode out of range"));
         }
         let two = mode < 11;
         let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
-        let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
-        let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
+        let wide = |at: usize| z(interleave(s[at], s[at + 1]));
+        let e0 = [wide(4), wide(6), wide(8)];
+        let e1 = [wide(10), wide(12), wide(14)];
         let (e2, e3) = if two {
             (
                 [s[16], s[18], s[20]].map(|v| z(v.into())),
@@ -1493,7 +1378,6 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1517,7 +1401,6 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1529,7 +1412,6 @@ fn bc6<'a>(
                 ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
             }
         }
-        history[i % HISTORY] = (ep, ix);
         let field = |k: usize, c: usize| {
             let sh = if k == 0 { shift[0] } else { shift[1 + c] };
             u64::from((ep.e[k][c] ^ 0x8000) >> sh)
@@ -1555,8 +1437,8 @@ fn bc6<'a>(
             w.put(v.into(), u32::from(bits) - u32::from(short));
         }
         block.copy_from_slice(&w.v.to_le_bytes());
-    }
-    Ok(())
+        Ok((ep, ix))
+    })
 }
 
 #[cfg(test)]
@@ -1987,18 +1869,16 @@ mod tests {
                         if x <= LOW {
                             continue;
                         }
-                        let mut lane = Lane {
-                            phase: 3,
-                            model,
-                            x,
-                            left: 1,
-                            ..Default::default()
-                        };
-                        lane.step(&t).unwrap();
+                        let mut lane = Lanes::new(&[3], 1, &[]);
+                        lane.payload = 1;
+                        lane.model[0] = model;
+                        lane.x[0] = x;
+                        lane.left[0] = 1;
+                        lane.step(&t, 0);
                         let (sym, next) = reference_decode(&freq, &start, x);
                         assert_eq!(
-                            (lane.out, lane.x),
-                            (Some(sym), next),
+                            (lane.holding, lane.out[0], lane.x[0]),
+                            (1, u32::from(sym), next),
                             "model {model} x {x:#x}"
                         );
                     }
@@ -2301,8 +2181,8 @@ mod tests {
             let block = if bc == 1 || bc == 4 { 8 } else { 16 };
             let mut scalar = vec![0xa5; blocks * block];
             let mut vector = scalar.clone();
-            let sr = decode_forced_path(bc, src, &mut scalar, t, false);
-            let vr = decode_forced_path(bc, src, &mut vector, t, true);
+            let sr = decode_impl(bc, src, &mut scalar, t, false);
+            let vr = decode_impl(bc, src, &mut vector, t, true);
             assert_eq!(sr, vr, "BC{bc} {label}: scalar/vector result");
             assert_eq!(scalar, vector, "BC{bc} {label}: scalar/vector destination");
         }

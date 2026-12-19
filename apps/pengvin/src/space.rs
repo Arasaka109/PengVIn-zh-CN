@@ -20,8 +20,7 @@ const FILES_PER_RM: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Source {
-    /// The installer's checkout (`<data home>/build`) and cargo's target folder (`<data home>/target`).
-    Builds { root: PathBuf, target: PathBuf },
+    Builds { root: PathBuf, folder: PathBuf },
     /// A run logs folder.
     Logs { folder: PathBuf },
 }
@@ -77,14 +76,13 @@ impl Cleanup {
     /// The folder every removed path is in.
     pub fn folder(&self) -> &Path {
         match &self.source {
-            Source::Builds { target, .. } => target,
-            Source::Logs { folder } => folder,
+            Source::Builds { folder, .. } | Source::Logs { folder } => folder,
         }
     }
 
     fn plan(&self) -> Result<Option<Self>> {
         match &self.source {
-            Source::Builds { root, target } => builds_in(root, target),
+            Source::Builds { .. } => builds(),
             Source::Logs { folder } => logs(folder),
         }
     }
@@ -144,10 +142,40 @@ pub fn confirm(approved: &Cleanup) -> Result<Confirmed> {
     })
 }
 
-/// The installed PengVIn's earlier builds, if its checkout and target folder are there.
 pub fn builds() -> Result<Option<Cleanup>> {
     let home = paths::data_home();
-    builds_in(&home.join("build"), &home.join("target"))
+    let root = crate::install::installed()
+        .and_then(|installed| {
+            let folder = installed.exe.parent()?;
+            let versions = crate::install::versions().canonicalize().ok()?;
+            (folder.parent() == Some(&versions)).then(|| crate::mod_builds::installed_root(folder))
+        })
+        .unwrap_or_else(|| home.join("build"));
+    let manifest = root.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Ok(None);
+    }
+    no_links_above(std::slice::from_ref(&manifest), root.parent().context("missing source directory")?)?;
+    let mut commands = Vec::new();
+    let mut removed = Vec::new();
+    let mut folder = None;
+    for target in [home.join("staging/target"), home.join("target")] {
+        if !target.is_dir() {
+            continue;
+        }
+        no_links_above(&[target.join("release")], &home)?;
+        let command = clean(&manifest, &target);
+        let paths = preview(&root, &target, &command)?;
+        if !paths.is_empty() {
+            no_links_above(&paths, &target)?;
+            folder = Some(if commands.is_empty() { target } else { home.clone() });
+            commands.push(command);
+            removed.extend(paths);
+        }
+    }
+    let Some(folder) = folder else { return Ok(None) };
+    let (bytes, files) = measure(&removed);
+    Ok(Some(Cleanup { source: Source::Builds { root, folder }, commands, removed, bytes, files }))
 }
 
 fn clean(manifest: &Path, target: &Path) -> Vec<OsString> {
@@ -168,26 +196,7 @@ fn clean(manifest: &Path, target: &Path) -> Vec<OsString> {
     command
 }
 
-/// What `cargo clean --workspace` removes: every build of PengVIn's own crates, mods included,
-/// which the next update or mod build makes again. The crates PengVIn uses from crates.io stay.
-/// cargo lists the paths itself, in a dry run of the same command.
-fn builds_in(root: &Path, target: &Path) -> Result<Option<Cleanup>> {
-    let manifest = root.join("Cargo.toml");
-    if !manifest.is_file() || !target.is_dir() {
-        return Ok(None);
-    }
-    for folder in [root, target] {
-        let linked = fs::symlink_metadata(folder)
-            .with_context(|| folder.display().to_string())?
-            .file_type()
-            .is_symlink();
-        ensure!(
-            !linked,
-            "{} is a link to another folder, so PengVIn does not clean it.",
-            folder.display()
-        );
-    }
-    let command = clean(&manifest, target);
+fn preview(root: &Path, target: &Path, command: &[OsString]) -> Result<Vec<PathBuf>> {
     let output = Command::new(&command[0])
         .args(&command[1..2])
         .args(["--dry-run", "--verbose"])
@@ -206,22 +215,7 @@ fn builds_in(root: &Path, target: &Path) -> Result<Option<Cleanup>> {
             .unwrap_or("no output");
         bail!("cargo could not list the earlier builds: {}", why.trim());
     }
-    let removed = listed(&String::from_utf8_lossy(&output.stdout), target)?;
-    if removed.is_empty() {
-        return Ok(None);
-    }
-    no_links_above(&removed, target)?;
-    let (bytes, files) = measure(&removed);
-    Ok(Some(Cleanup {
-        source: Source::Builds {
-            root: root.to_path_buf(),
-            target: target.to_path_buf(),
-        },
-        commands: vec![command],
-        removed,
-        bytes,
-        files,
-    }))
+    listed(&String::from_utf8_lossy(&output.stdout), target)
 }
 
 /// The paths a dry run of `cargo clean --release` lists, one a line. Every one must be inside

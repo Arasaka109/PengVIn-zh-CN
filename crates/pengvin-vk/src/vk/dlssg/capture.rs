@@ -3,17 +3,17 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::path::Path;
+use std::sync::{Arc, mpsc};
 
 use crate::vk::context::{VkBufferAlloc, VkContext};
 use crate::vk::ffi::*;
 
-use super::{COLOUR, Inputs, OwnImage, Prepare, barrier};
+use super::{COLOUR, Inputs, OwnImage, Prepare, barrier, buffer_region};
 
 const MAGIC: &[u8; 8] = b"PVFG0001";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileHeader {
     pub width: u32,
     pub height: u32,
@@ -106,60 +106,29 @@ impl FrameMeta {
     pub const SIZE: usize = 104;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-        let mut buf = [0u8; Self::SIZE];
         let v = &self.values;
+        let floats = v.jitter.into_iter().chain(v.motion_scale).chain([v.near, v.far, v.fov]).map(f32::to_bits);
+        let camera = v.camera.unwrap_or_default().into_iter().flatten().map(f32::to_bits);
+        let words = v.render.into_iter().chain(floats).chain([v.upscaler_flags, u32::from(v.camera.is_some())]).chain(camera);
+        let mut buf = [0u8; Self::SIZE];
         buf[0..8].copy_from_slice(&self.title_frame.to_le_bytes());
-        let mut off = 8;
-        let mut put = |x: u32| {
-            buf[off..off + 4].copy_from_slice(&x.to_le_bytes());
-            off += 4;
-        };
-        put(v.render[0]);
-        put(v.render[1]);
-        put(v.jitter[0].to_bits());
-        put(v.jitter[1].to_bits());
-        put(v.motion_scale[0].to_bits());
-        put(v.motion_scale[1].to_bits());
-        put(v.near.to_bits());
-        put(v.far.to_bits());
-        put(v.fov.to_bits());
-        put(v.upscaler_flags);
-        put(u32::from(v.camera.is_some()));
-        let cam = v.camera.unwrap_or([[0.0; 3]; 4]);
-        for row in cam {
-            for c in row {
-                put(c.to_bits());
-            }
+        for (at, word) in buf[8..].chunks_exact_mut(4).zip(words) {
+            at.copy_from_slice(&word.to_le_bytes());
         }
-        debug_assert_eq!(off, 100);
         buf
     }
 
     pub fn from_bytes(buf: &[u8; Self::SIZE]) -> Self {
-        let title_frame = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let mut off = 8;
-        let mut get = || {
-            let x = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-            off += 4;
-            x
-        };
-        let render = [get(), get()];
-        let jitter = [f32::from_bits(get()), f32::from_bits(get())];
-        let motion_scale = [f32::from_bits(get()), f32::from_bits(get())];
-        let near = f32::from_bits(get());
-        let far = f32::from_bits(get());
-        let fov = f32::from_bits(get());
-        let upscaler_flags = get();
-        let has_camera = get() != 0;
-        let mut cam = [[0.0f32; 3]; 4];
-        for row in &mut cam {
-            for c in row {
-                *c = f32::from_bits(get());
-            }
-        }
-        debug_assert_eq!(off, 100);
+        let mut words = buf[8..].as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w));
+        let mut next = || words.next().unwrap_or_default();
+        let render = [next(), next()];
+        let [jitter, motion_scale] = [(); 2].map(|()| [f32::from_bits(next()), f32::from_bits(next())]);
+        let [near, far, fov] = [(); 3].map(|()| f32::from_bits(next()));
+        let upscaler_flags = next();
+        let has_camera = next() != 0;
+        let camera = [[(); 3]; 4].map(|row| row.map(|()| f32::from_bits(next())));
         Self {
-            title_frame,
+            title_frame: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
             values: Prepare {
                 render,
                 jitter,
@@ -168,7 +137,7 @@ impl FrameMeta {
                 far,
                 fov,
                 upscaler_flags,
-                camera: has_camera.then_some(cam),
+                camera: has_camera.then_some(camera),
                 // Not in the capture format: what FSR frame generation alone reads.
                 frame_ms: 0.0,
                 metres: 0.0,
@@ -215,12 +184,13 @@ impl Reader {
         let mut mbuf = [0u8; FrameMeta::SIZE];
         self.file.read_exact(&mut mbuf).map_err(|e| format!("frame {}: {e}", self.read))?;
         let meta = FrameMeta::from_bytes(&mbuf);
-        let mut color = vec![0u8; self.header.color_bytes()];
-        let mut depth = vec![0u8; self.header.depth_bytes()];
-        let mut motion = vec![0u8; self.header.motion_bytes()];
-        self.file.read_exact(&mut color).map_err(|e| format!("frame {} color: {e}", self.read))?;
-        self.file.read_exact(&mut depth).map_err(|e| format!("frame {} depth: {e}", self.read))?;
-        self.file.read_exact(&mut motion).map_err(|e| format!("frame {} motion: {e}", self.read))?;
+        let mut read = |what: &str, bytes: usize| {
+            let mut buf = vec![0u8; bytes];
+            self.file.read_exact(&mut buf).map(|()| buf).map_err(|e| format!("frame {} {what}: {e}", self.read))
+        };
+        let color = read("color", self.header.color_bytes())?;
+        let depth = read("depth", self.header.depth_bytes())?;
+        let motion = read("motion", self.header.motion_bytes())?;
         self.read += 1;
         Ok(Some(CapturedFrame { meta, color, depth, motion }))
     }
@@ -236,294 +206,242 @@ impl Reader {
     }
 }
 
-struct SlotBuffer {
-    alloc: VkBufferAlloc,
-    pending: Option<FrameMeta>,
+pub(super) fn readback_buffer(ctx: &'static VkContext, bytes: u64) -> Result<VkBufferAlloc, crate::vk::VkError> {
+    let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    ctx.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, false)
+        .or_else(|_| ctx.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false))
 }
 
-const MANUAL_MAX_FRAMES: u32 = 1500;
+struct Writer {
+    tx: mpsc::SyncSender<Option<Vec<u8>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
 
-/// Asynchronous live recorder attached to `Generator`. Copies `back`, `depth`, and `motion` into
-/// per-slot host-visible readback buffers on the GPU, then hands completed frames to a background
-/// writer thread once the slot's fence has passed.
+impl Writer {
+    fn open(path: &Path, capacity: usize, header: impl Fn(u32, u32) -> [u8; 64] + Send + 'static) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = File::create(path)?;
+        file.write_all(&header(0, 0))?;
+        let path = path.to_owned();
+        let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(capacity);
+        let worker = std::thread::Builder::new().name("pengvin-capture".into()).spawn(move || {
+            let write = || -> std::io::Result<u32> {
+                let mut out = BufWriter::with_capacity(4 * 1024 * 1024, file);
+                let mut count = 0;
+                let mut first = None;
+                let mut duration = 0;
+                while let Ok(Some(frame)) = rx.recv() {
+                    let now = std::time::Instant::now();
+                    duration = now.duration_since(*first.get_or_insert(now)).as_millis().min(u32::MAX as u128) as u32;
+                    out.write_all(&frame)?;
+                    count += 1;
+                }
+                out.seek(SeekFrom::Start(0))?;
+                out.write_all(&header(count, duration))?;
+                out.flush()?;
+                Ok(count)
+            };
+            match write() {
+                Ok(frames) => tracing::info!(%frames, path = %path.display(), "Capture written"),
+                Err(why) => tracing::warn!(%why, path = %path.display(), "Capture write failed"),
+            }
+        })?;
+        Ok(Self { tx, worker: Some(worker) })
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.tx.send(None);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub struct Pending<const N: usize> {
+    writer: Arc<Writer>,
+    meta: [u8; N],
+    pub bytes: usize,
+    remaining: u32,
+}
+
+impl<const N: usize> Pending<N> {
+    pub fn send(self, pixels: &[u8]) {
+        let mut frame = Vec::with_capacity(N + self.bytes);
+        frame.extend_from_slice(&self.meta);
+        frame.extend_from_slice(pixels);
+        let _ = self.writer.tx.send(Some(frame));
+    }
+}
+
+pub struct Recording<H> {
+    cfg: &'static crate::settings::Capture,
+    skip: u32,
+    remaining: u32,
+    stream: Option<(H, Arc<Writer>)>,
+}
+
+impl<H: Copy + PartialEq + Send + 'static> Recording<H> {
+    pub fn new(cfg: &'static crate::settings::Capture, frames: u32) -> Self {
+        Self { cfg, skip: cfg.skip, remaining: frames, stream: None }
+    }
+
+    pub fn ready(&mut self) -> bool {
+        if let Some((_, writer)) = &self.stream && writer.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            self.stop();
+        }
+        if self.remaining == 0 || (self.cfg.on_measured && !crate::frame::benchmark_measured_active()) {
+            return false;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        true
+    }
+
+    pub fn stop(&mut self) {
+        self.remaining = 0;
+        self.stream = None;
+    }
+
+    pub fn next<const N: usize>(&mut self, header: H, meta: [u8; N], bytes: usize, capacity: usize,
+        encode: fn(H, u32, u32) -> [u8; 64],
+    ) -> Option<Pending<N>> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.stream.is_none() {
+            let path = self.cfg.path.as_ref();
+            match Writer::open(path, capacity, move |n, ms| encode(header, n, ms)) {
+                Ok(writer) => self.stream = Some((header, Arc::new(writer))),
+                Err(why) => {
+                    tracing::warn!(%why, path = %path.display(), "Could not start capture");
+                    self.stop();
+                    return None;
+                }
+            }
+        }
+        let (current, writer) = self.stream.as_ref()?;
+        if header != *current {
+            tracing::warn!("Capture stopped because the image layout changed");
+            self.stop();
+            return None;
+        }
+        self.remaining -= 1;
+        let pending = Pending { writer: Arc::clone(writer), meta, bytes, remaining: self.remaining };
+        if self.remaining == 0 {
+            self.stop();
+        }
+        Some(pending)
+    }
+}
+
+pub fn capture_images(ctx: &VkContext, cmd: VkCommandBuffer, buffer: VkBuffer, images: &[(VkImage, usize, VkFlags, [u32; 2])]) {
+    for &(image, offset, aspect, size) in images {
+        let region = buffer_region(offset, aspect, size);
+        unsafe { ctx.image_to_buffer(cmd, (image, VK_IMAGE_LAYOUT_GENERAL), buffer, &[region]) };
+    }
+}
+
+struct SlotBuffer {
+    alloc: VkBufferAlloc,
+    pending: Option<Pending<{ FrameMeta::SIZE }>>,
+}
+
 pub(crate) struct Recorder {
     ctx: &'static VkContext,
-    path: PathBuf,
-    target_frames: u32,
-    skip_frames: u32,
-    on_measured: bool,
-    seen: u32,
-    queued: u32,
-    waiting_hotkey: bool,
-    stopped: bool,
+    recording: Recording<FileHeader>,
+    waiting: bool,
     last_toggles: u8,
-    header: Option<FileHeader>,
     slots: Vec<Option<SlotBuffer>>,
-    tx: Option<mpsc::SyncSender<CapturedFrame>>,
-    writer: Option<std::thread::JoinHandle<()>>,
-    failed: bool,
 }
 
 impl Recorder {
     pub fn from_settings(ctx: &'static VkContext, slot_count: usize) -> Option<Self> {
         let cfg = crate::settings::settings().fg_capture.as_ref()?;
-        let path = PathBuf::from(cfg.path.as_ref());
-        let waiting_hotkey = cfg.frames == 0;
-        let target_frames = if waiting_hotkey { MANUAL_MAX_FRAMES } else { cfg.frames };
-        let last_toggles = pengvin_core::hud::fg_capture_toggles();
-        tracing::info!(
-            path = %path.display(),
-            frames = target_frames,
-            skip = cfg.skip,
-            manual_hotkey = waiting_hotkey,
-            "Frame generation capture armed (Shift+F9 to start/stop)"
-        );
+        let waiting = cfg.frames == 0;
+        let frames = if waiting { 1500 } else { cfg.frames };
+        tracing::info!(path = %cfg.path.as_ref().display(), frames, skip = cfg.skip, manual_hotkey = waiting,
+            "Frame generation capture armed (Shift+F9 to start/stop)");
         Some(Self {
             ctx,
-            path,
-            target_frames,
-            skip_frames: cfg.skip,
-            on_measured: cfg.on_measured,
-            seen: 0,
-            queued: 0,
-            waiting_hotkey,
-            stopped: false,
-            last_toggles,
-            header: None,
+            recording: Recording::new(cfg, frames),
+            waiting,
+            last_toggles: crate::frame::hud().capture_toggles,
             slots: (0..slot_count).map(|_| None).collect(),
-            tx: None,
-            writer: None,
-            failed: false,
         })
     }
 
-    fn poll_hotkey(&mut self) {
-        let now = pengvin_core::hud::fg_capture_toggles();
-        if now == self.last_toggles {
-            return;
-        }
-        self.last_toggles = now;
-        if self.stopped {
-            return;
-        }
-        if self.waiting_hotkey || self.seen < self.skip_frames {
-            self.waiting_hotkey = false;
-            self.skip_frames = self.seen;
-            tracing::info!(path = %self.path.display(), max_frames = self.target_frames, "Frame generation capture STARTED (Shift+F9)");
-        } else if self.queued > 0 {
-            self.stopped = true;
-            tracing::info!(frames = self.queued, path = %self.path.display(), "Frame generation capture STOPPED (Shift+F9)");
-        }
-    }
-
-    /// Collects the completed readback from `slot` (called in `Generator::begin`, after `slot`'s
-    /// fence has passed) and sends it to the background writer thread.
     pub fn collect(&mut self, slot: usize) {
-        let Some(header) = self.header else { return };
         let Some(Some(sb)) = self.slots.get_mut(slot) else { return };
-        let Some(meta) = sb.pending.take() else { return };
-        let (cb, db, mb) = (header.color_bytes(), header.depth_bytes(), header.motion_bytes());
-        let total = cb + db + mb;
+        let Some(frame) = sb.pending.take() else { return };
         // SAFETY: `slot`'s GPU submission has finished; `alloc` is host-visible and coherent.
-        let src = unsafe { std::slice::from_raw_parts(sb.alloc.mapped, total) };
-        let frame = CapturedFrame {
-            meta,
-            color: src[..cb].to_vec(),
-            depth: src[cb..cb + db].to_vec(),
-            motion: src[cb + db..total].to_vec(),
-        };
-        if let Some(tx) = &self.tx
-            && tx.send(frame).is_err()
-        {
-            self.failed = true;
-        }
-        if (self.stopped || self.queued >= self.target_frames)
-            && self.slots.iter().all(|s| s.as_ref().is_none_or(|b| b.pending.is_none()))
-        {
-            self.tx = None;
-        }
+        let src = unsafe { std::slice::from_raw_parts(sb.alloc.mapped, frame.bytes) };
+        frame.send(src);
     }
 
-    /// Records GPU-to-staging copies of `back`, `inputs.depth`, and `inputs.motion` into `slot`'s
-    /// readback buffer. All three images must already be in `VK_IMAGE_LAYOUT_GENERAL`.
     pub(super) fn record(&mut self, cmd: VkCommandBuffer, slot: usize, back: &OwnImage, inputs: &Inputs, values: Prepare, title_frame: u64) {
-        self.poll_hotkey();
-        if self.failed || self.stopped || self.waiting_hotkey || self.queued >= self.target_frames {
+        let rec = &mut self.recording;
+        let now = crate::frame::hud().capture_toggles;
+        if now != self.last_toggles {
+            self.last_toggles = now;
+            if self.waiting || rec.skip > 0 {
+                self.waiting = false;
+                rec.skip = 0;
+                tracing::info!("Frame generation capture STARTED (Shift+F9)");
+            } else if rec.stream.is_some() {
+                rec.stop();
+                tracing::info!("Frame generation capture STOPPED (Shift+F9)");
+            }
+        }
+        if self.waiting || !rec.ready() {
             return;
         }
-        if self.on_measured && !crate::frame::benchmark_measured_active() {
-            return;
-        }
-        self.seen += 1;
-        if self.seen <= self.skip_frames {
-            return;
-        }
-        let wanted = FileHeader {
-            width: back.size[0],
-            height: back.size[1],
-            depth_size: inputs.depth.size,
-            motion_size: inputs.motion.size,
-            color_format: back.format,
-            depth_format: inputs.depth.format,
-            depth_aspect: inputs.depth.aspect,
-            motion_format: inputs.motion.format,
-            frame_count: 0,
-            duration_ms: 0,
+        let header = FileHeader {
+            width: back.size[0], height: back.size[1], depth_size: inputs.depth.size, motion_size: inputs.motion.size,
+            color_format: back.format, depth_format: inputs.depth.format, depth_aspect: inputs.depth.aspect,
+            motion_format: inputs.motion.format, frame_count: 0, duration_ms: 0,
         };
-        if let Some(existing) = self.header {
-            if existing.width != wanted.width
-                || existing.height != wanted.height
-                || existing.depth_size != wanted.depth_size
-                || existing.motion_size != wanted.motion_size
-            {
-                tracing::warn!("Frame generation capture: resolution changed mid-capture; stopping capture");
-                self.queued = self.target_frames;
-                return;
-            }
-        } else {
-            if let Err(why) = self.start_writer(wanted) {
-                tracing::warn!(%why, "Frame generation capture: could not start writer");
-                self.failed = true;
-                return;
-            }
-            self.header = Some(wanted);
-        }
-        let header = self.header.unwrap();
-        let (cb, db, mb) = (header.color_bytes(), header.depth_bytes(), header.motion_bytes());
-        let total = (cb + db + mb) as u64;
+        let (cb, db) = (header.color_bytes(), header.depth_bytes());
+        let total = cb + db + header.motion_bytes();
+        let meta = FrameMeta { title_frame, values };
+        let Some(frame) = rec.next(header, meta.to_bytes(), total, 64, |h, frame_count, duration_ms| {
+            FileHeader { frame_count, duration_ms, ..h }.to_bytes()
+        }) else { return };
         if self.slots[slot].is_none() {
-            let cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-            let fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            match self
-                .ctx
-                .create_buffer(total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, cached, false)
-                .or_else(|_| self.ctx.create_buffer(total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, fallback, false))
-            {
+            match readback_buffer(self.ctx, total as u64) {
                 Ok(alloc) => self.slots[slot] = Some(SlotBuffer { alloc, pending: None }),
                 Err(why) => {
                     tracing::warn!(%why, "Frame generation capture: could not allocate readback buffer");
-                    self.failed = true;
+                    rec.stop();
                     return;
                 }
             }
         }
         let Some(sb) = self.slots[slot].as_mut() else { return };
-        let region = |offset: usize, aspect: VkFlags, size: [u32; 2]| VkBufferImageCopy2 {
-            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
-            bufferOffset: offset as u64,
-            bufferRowLength: 0,
-            bufferImageHeight: 0,
-            imageSubresource: VkImageSubresourceLayers { aspectMask: aspect, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 },
-            imageOffset: VkOffset3D::default(),
-            imageExtent: VkExtent3D { width: size[0], height: size[1], depth: 1 },
-        };
-        for (image, r) in [
-            (back.image, region(0, COLOUR.aspectMask, back.size)),
-            (inputs.depth.image, region(cb, inputs.depth.aspect, inputs.depth.size)),
-            (inputs.motion.image, region(cb + db, COLOUR.aspectMask, inputs.motion.size)),
-        ] {
-            let info = VkCopyImageToBufferInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                pNext: std::ptr::null(),
-                srcImage: image,
-                srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-                dstBuffer: sb.alloc.buffer,
-                regionCount: 1,
-                pRegions: &r,
-            };
-            // SAFETY: recording command buffer; `image` is in GENERAL and `sb.alloc` is live for `slot`.
-            unsafe { (self.ctx.dev.cmd_copy_image_to_buffer2)(cmd, &info) };
-        }
+        capture_images(self.ctx, cmd, sb.alloc.buffer, &[
+            (back.image, 0, COLOUR.aspectMask, back.size),
+            (inputs.depth.image, cb, inputs.depth.aspect, inputs.depth.size),
+            (inputs.motion.image, cb + db, COLOUR.aspectMask, inputs.motion.size),
+        ]);
         barrier(self.ctx, cmd, &[]);
-        sb.pending = Some(FrameMeta { title_frame, values });
-        self.queued += 1;
-        if self.queued == self.target_frames {
-            tracing::info!(frames = self.queued, path = %self.path.display(), "Frame generation capture: queued final frame");
-        }
+        sb.pending = Some(frame);
     }
 
-    fn start_writer(&mut self, header: FileHeader) -> Result<(), String> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        let mut file = File::create(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
-        file.write_all(&header.to_bytes()).map_err(|e| format!("{}: {e}", self.path.display()))?;
-        let path = self.path.clone();
-        let target = self.target_frames;
-        let (tx, rx) = mpsc::sync_channel::<CapturedFrame>(64);
-        let writer = std::thread::Builder::new()
-            .name("pengvin-fg-capture".into())
-            .spawn(move || {
-                let mut w = BufWriter::with_capacity(16 * 1024 * 1024, file);
-                let mut count = 0u32;
-                let mut hdr = header;
-                let mut first_at: Option<std::time::Instant> = None;
-                let mut last_at: Option<std::time::Instant> = None;
-                while let Ok(frame) = rx.recv() {
-                    let now = std::time::Instant::now();
-                    first_at.get_or_insert(now);
-                    last_at = Some(now);
-                    if w.write_all(&frame.meta.to_bytes()).is_err()
-                        || w.write_all(&frame.color).is_err()
-                        || w.write_all(&frame.depth).is_err()
-                        || w.write_all(&frame.motion).is_err()
-                    {
-                        tracing::warn!(path = %path.display(), "Frame generation capture: write failed");
-                        return;
-                    }
-                    count += 1;
-                    if count == target {
-                        let _ = w.flush();
-                        hdr.frame_count = count;
-                        hdr.duration_ms = first_at
-                            .zip(last_at)
-                            .map_or(0, |(a, b)| b.duration_since(a).as_millis().min(u32::MAX as u128) as u32);
-                        let f = w.get_mut();
-                        let _ = f.seek(SeekFrom::Start(0));
-                        let _ = f.write_all(&hdr.to_bytes());
-                        let _ = f.flush();
-                        let _ = f.seek(SeekFrom::End(0));
-                    }
-                }
-                if w.flush().is_ok()
-                    && let Ok(mut f) = w.into_inner()
-                {
-                    hdr.frame_count = count;
-                    hdr.duration_ms = first_at
-                        .zip(last_at)
-                        .map_or(0, |(a, b)| b.duration_since(a).as_millis().min(u32::MAX as u128) as u32);
-                    let _ = f.seek(SeekFrom::Start(0));
-                    let _ = f.write_all(&hdr.to_bytes());
-                    let _ = f.flush();
-                }
-                tracing::info!(frames = count, path = %path.display(), "Frame generation capture finished");
-            })
-            .map_err(|e| format!("writer thread: {e}"))?;
-        self.tx = Some(tx);
-        self.writer = Some(writer);
-        Ok(())
-    }
-
-    /// Collects any remaining slots (caller must have waited for the graphics queue to go idle)
-    /// and closes the file cleanly.
     pub fn finish(&mut self) {
-        for slot in 0..self.slots.len() {
-            self.collect(slot);
+        self.recording.stop();
+        let mut pending: Vec<_> = self.slots.iter().enumerate().filter_map(|(i, s)| {
+            Some((s.as_ref()?.pending.as_ref()?.remaining, i))
+        }).collect();
+        pending.sort_unstable_by_key(|&(left, _)| std::cmp::Reverse(left));
+        for (_, i) in pending {
+            self.collect(i);
         }
-        self.tx = None;
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
-        for slot in &mut self.slots {
-            if let Some(sb) = slot.take() {
-                self.ctx.destroy_buffer_alloc(sb.alloc);
-            }
-        }
+        self.slots.clear();
     }
 }
 

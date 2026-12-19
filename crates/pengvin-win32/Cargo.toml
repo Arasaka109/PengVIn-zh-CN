@@ -15,7 +15,13 @@ libc.workspace = true
 tracing.workspace = true
 pengvin-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
+x11-dl = "2.21"
+x11rb = { version = "0.13.2", features = ["dl-libxcb", "randr", "screensaver"] }
 pengvin-linux.workspace = true
 
 [lints]

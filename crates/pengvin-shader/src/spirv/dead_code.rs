@@ -4,16 +4,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::module::{Owners, UNREAD, instructions, pure, rewrite};
 use super::ops::*;
 
 /// GLSL.std.450 instructions that write through a pointer operand.
 const GLSL_MODF: u32 = 35;
 const GLSL_FREXP: u32 = 51;
 
-pub(super) fn drop_dead_code(
-    words: &mut Vec<u32>,
-    owners: Option<&mut Vec<super::op_tally::Key>>,
-) {
+pub(super) fn drop_dead_code(words: &mut Vec<u32>, owners: Owners<'_>) {
     let insts = instructions(words);
     let mut sc_of_ptr_ty: HashMap<u32, u32> = HashMap::new();
     let mut ty_of: HashMap<u32, u32> = HashMap::new();
@@ -37,7 +35,7 @@ pub(super) fn drop_dead_code(
         match op {
             OP_LOAD => a.len() == 3 && matches!(class(a[2]), Some(SC_FUNCTION | SC_INPUT | SC_UNIFORM | SC_PUSH_CONSTANT)),
             OP_EXT_INST => Some(a[2]) == glsl && !matches!(a[3], GLSL_MODF | GLSL_FREXP),
-            _ => PURE.contains(&op),
+            _ => pure(op) & UNREAD != 0,
         }
     };
     let bound = words[3] as usize;
@@ -55,13 +53,13 @@ pub(super) fn drop_dead_code(
         }
         let a = &words[at + 1..at + len];
         inside = op != OP_FUNCTION_END;
-        let pure = removable(op, a);
-        if pure {
+        let droppable = removable(op, a);
+        if droppable {
             def[a[1] as usize] = k;
             queue.push(k);
         }
         // Literals can look like uses, but only values below the bound can name a result.
-        for &id in &a[if pure { 2 } else { 0 }..] {
+        for &id in &a[if droppable { 2 } else { 0 }..] {
             if let Some(count) = uses.get_mut(id as usize) {
                 *count += 1;
             }
@@ -89,49 +87,11 @@ pub(super) fn drop_dead_code(
     if removed.is_empty() {
         return;
     }
-    let mut out = Vec::with_capacity(words.len());
-    let mut out_owners = owners.as_ref().map(|o| Vec::with_capacity(o.len()));
-    out.extend_from_slice(&words[..5]);
-    for (k, &(at, op, len)) in insts.iter().enumerate() {
-        let names_removed = matches!(op, OP_NAME | OP_DECORATE | OP_DECORATE_ID) && removed.contains(&words[at + 1]);
-        if !dead[k] && !names_removed {
-            out.extend_from_slice(&words[at..at + len]);
-            if let (Some(dst), Some(src)) = (out_owners.as_mut(), owners.as_ref()) {
-                dst.push(src[k]);
-            }
-        }
-    }
-    *words = out;
-    if let (Some(dst), Some(src)) = (owners, out_owners) {
-        *dst = src;
-    }
-}
-
-/// Instructions with a result type and id and no side effect.
-pub(super) const PURE: &[u32] = &[
-    OP_ACCESS_CHAIN, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_VECTOR_EXTRACT_DYNAMIC, OP_SELECT, OP_BITCAST,
-    OP_COPY_OBJECT, OP_PHI, OP_U_CONVERT, OP_S_CONVERT, OP_F_CONVERT, OP_CONVERT_F_TO_U, OP_CONVERT_F_TO_S,
-    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_CONVERT_U_TO_PTR, OP_I_ADD, OP_I_SUB, OP_I_MUL, OP_S_NEGATE, OP_NOT,
-    OP_F_ADD, OP_F_SUB, OP_F_MUL, OP_F_DIV, OP_F_NEGATE, OP_SHIFT_RIGHT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC,
-    OP_SHIFT_LEFT_LOGICAL, OP_BITWISE_OR, OP_BITWISE_XOR, OP_BITWISE_AND, OP_BITFIELD_INSERT, OP_BITFIELD_S_EXTRACT,
-    OP_BITFIELD_U_EXTRACT, OP_BIT_COUNT, OP_I_EQUAL, OP_I_NOT_EQUAL, OP_U_GREATER_THAN, OP_S_GREATER_THAN,
-    OP_U_GREATER_THAN_EQUAL, OP_S_GREATER_THAN_EQUAL, OP_U_LESS_THAN, OP_S_LESS_THAN, OP_U_LESS_THAN_EQUAL,
-    OP_S_LESS_THAN_EQUAL, OP_LOGICAL_EQUAL, OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR, OP_LOGICAL_AND, OP_LOGICAL_NOT,
-    OP_IS_NAN, OP_IS_INF, OP_F_ORD_EQUAL, OP_F_UNORD_EQUAL, OP_F_ORD_NOT_EQUAL, OP_F_UNORD_NOT_EQUAL,
-    OP_F_ORD_LESS_THAN, OP_F_UNORD_LESS_THAN, OP_F_ORD_GREATER_THAN, OP_F_UNORD_GREATER_THAN,
-    OP_F_ORD_LESS_THAN_EQUAL, OP_F_UNORD_LESS_THAN_EQUAL, OP_F_ORD_GREATER_THAN_EQUAL,
-    OP_F_UNORD_GREATER_THAN_EQUAL,
-];
-
-pub(super) fn instructions(words: &[u32]) -> Vec<(usize, u32, usize)> {
-    let mut out = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let len = (words[at] >> 16) as usize;
-        out.push((at, words[at] & 0xffff, len));
-        at += len;
-    }
-    out
+    rewrite(words, owners, &insts, |k, inst| {
+        let names_removed =
+            matches!(inst[0] & 0xffff, OP_NAME | OP_DECORATE | OP_DECORATE_ID) && removed.contains(&inst[1]);
+        if dead[k] || names_removed { 0 } else { inst.len() }
+    });
 }
 
 #[test]
@@ -177,33 +137,4 @@ fn dead_code_removal_keeps_physical_loads_helper_queries_group_ops_and_pointer_w
         .map(|&(at, _, _)| words[at + 4])
         .collect();
     assert_eq!(glsl, [GLSL_MODF, GLSL_FREXP]);
-}
-
-#[test]
-fn dropping_a_phi_revisits_the_value_on_its_back_edge() {
-    use super::builder::SpirvBuilder;
-
-    let mut b = SpirvBuilder::new(EXEC_MODEL_FRAGMENT, "main");
-    let entry = b.alloc_id();
-    let header = b.alloc_id();
-    let back = b.alloc_id();
-    let exit = b.alloc_id();
-    let next = b.alloc_id();
-    let uint = b.ty_u32();
-    let one = b.const_u32(1);
-    let cond = b.const_bool(false);
-    b.branch(header);
-    b.label(header);
-    b.phi(uint, &[(one, entry), (next, back)]);
-    b.loop_merge(exit, back);
-    b.branch_cond(cond, back, exit);
-    b.label(back);
-    b.emit(OP_EXT_INST, &[uint, next, b.glsl_std450, GLSL_FIND_U_MSB, one]);
-    b.branch(header);
-    b.label(exit);
-    b.emit(OP_RETURN, &[]);
-
-    let words = b.finish(entry);
-
-    assert!(!instructions(&words).iter().any(|&(_, op, _)| op == OP_EXT_INST));
 }

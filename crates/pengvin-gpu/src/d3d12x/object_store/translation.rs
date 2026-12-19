@@ -4,6 +4,10 @@ use rusqlite::params;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+thread_local! {
+    static PREVIOUS: std::cell::Cell<Option<Box<pengvin_shader::spirv::Decoded>>> = const { std::cell::Cell::new(None) };
+}
+
 const MAX_MODULE: usize = 128 << 20;
 
 pub(in crate::d3d12x) struct Module {
@@ -15,14 +19,10 @@ fn signature(paths: u64) -> Key {
     let mut h = blake3::Hasher::new();
     h.update(b"pengvin-unpatched-v1");
     h.update(&paths.to_le_bytes());
-    for word in dependencies::COMMON {
-        h.update(&word.to_le_bytes());
-    }
-    for (index, pair) in dependencies::PATHS.iter().enumerate() {
+    h.update(&dependencies::COMMON);
+    for (index, stamp) in dependencies::PATHS.iter().enumerate() {
         if paths & (1 << index) != 0 {
-            for word in pair {
-                h.update(&word.to_le_bytes());
-            }
+            h.update(stamp);
         }
     }
     *h.finalize().as_bytes()
@@ -81,14 +81,16 @@ impl Module {
     pub(in crate::d3d12x) fn translate(
         catalog: Option<&Catalog>,
         recipe: &Key,
-        run: impl FnOnce() -> Result<pengvin_shader::CompiledShader, String>,
+        shader: &super::super::backend::Recipe<'_>,
     ) -> Result<Self, String> {
         let _claim = catalog.and_then(|c| c.claim("translation", recipe));
         if let Some(hit) = catalog.and_then(|c| c.read_translation(recipe)) {
             return Ok(hit);
         }
         let start = Instant::now();
-        let (result, paths) = dependencies::trace(run);
+        let mut previous = PREVIOUS.take();
+        let (result, paths) = dependencies::trace(|| shader.compile(&mut previous));
+        PREVIOUS.set(previous);
         let compiled = result?;
         let module = Self {
             words: compiled.words,

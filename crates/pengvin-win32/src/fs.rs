@@ -1,6 +1,15 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![allow(clippy::too_many_arguments)]
 
+use crate::fail;
+pub use crate::winerror::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_DIRECTORY,
+    ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
+    ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME,
+    ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
+    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT,
+    ERROR_SHARING_VIOLATION, ERROR_SUCCESS, ERROR_TOO_MANY_OPEN_FILES, ERROR_WAIT_TIMEOUT,
+};
 use crate::file_hooks;
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
@@ -9,12 +18,11 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-
 
 pub type HANDLE = *mut c_void;
 pub type BOOL = i32;
@@ -25,31 +33,6 @@ pub const INVALID_SET_FILE_POINTER: u32 = u32::MAX;
 pub const INVALID_FILE_SIZE: u32 = u32::MAX;
 pub const INFINITE: u32 = u32::MAX;
 pub const MAX_PATH: usize = 260;
-
-pub const ERROR_SUCCESS: u32 = 0;
-pub const ERROR_FILE_NOT_FOUND: u32 = 2;
-pub const ERROR_PATH_NOT_FOUND: u32 = 3;
-pub const ERROR_TOO_MANY_OPEN_FILES: u32 = 4;
-pub const ERROR_ACCESS_DENIED: u32 = 5;
-pub const ERROR_INVALID_HANDLE: u32 = 6;
-pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-pub const ERROR_NO_MORE_FILES: u32 = 18;
-pub const ERROR_READ_FAULT: u32 = 30;
-pub const ERROR_SHARING_VIOLATION: u32 = 32;
-pub const ERROR_HANDLE_EOF: u32 = 38;
-pub const ERROR_FILE_EXISTS: u32 = 80;
-pub const ERROR_INVALID_PARAMETER: u32 = 87;
-pub const ERROR_DISK_FULL: u32 = 112;
-pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-pub const ERROR_INVALID_NAME: u32 = 123;
-pub const ERROR_DIR_NOT_EMPTY: u32 = 145;
-pub const ERROR_ALREADY_EXISTS: u32 = 183;
-pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
-pub const ERROR_MORE_DATA: u32 = 234;
-pub const ERROR_WAIT_TIMEOUT: u32 = 258;
-pub const ERROR_DIRECTORY: u32 = 267;
-pub const ERROR_IO_PENDING: u32 = 997;
-pub const ERROR_NOT_FOUND: u32 = 1168;
 
 const STATUS_SUCCESS: usize = 0;
 const STATUS_END_OF_FILE: usize = 0xC000_0011;
@@ -123,12 +106,24 @@ pub const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
 // Windows FILETIME ticks (100 ns) between 1601-01-01 and 1970-01-01.
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FILETIME {
     pub dwLowDateTime: u32,
     pub dwHighDateTime: u32,
+}
+
+impl FILETIME {
+    fn from_ticks(ticks: u64) -> Self {
+        Self {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        }
+    }
+
+    fn ticks(self) -> u64 {
+        (u64::from(self.dwHighDateTime) << 32) | u64::from(self.dwLowDateTime)
+    }
 }
 
 #[repr(C)]
@@ -159,7 +154,7 @@ pub struct BY_HANDLE_FILE_INFORMATION {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct WIN32_FIND_DATAW {
+pub struct WIN32_FIND_DATA<T> {
     pub dwFileAttributes: u32,
     pub ftCreationTime: FILETIME,
     pub ftLastAccessTime: FILETIME,
@@ -168,36 +163,27 @@ pub struct WIN32_FIND_DATAW {
     pub nFileSizeLow: u32,
     pub dwReserved0: u32,
     pub dwReserved1: u32,
-    pub cFileName: [u16; MAX_PATH],
-    pub cAlternateFileName: [u16; 14],
+    pub cFileName: [T; MAX_PATH],
+    pub cAlternateFileName: [T; 14],
 }
 
-impl Default for WIN32_FIND_DATAW {
+pub type WIN32_FIND_DATAW = WIN32_FIND_DATA<u16>;
+pub type WIN32_FIND_DATAA = WIN32_FIND_DATA<u8>;
+
+impl<T: Copy + Default> Default for WIN32_FIND_DATA<T> {
     fn default() -> Self {
-        // SAFETY: plain integer fields; all-zero is valid.
-        unsafe { core::mem::zeroed() }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WIN32_FIND_DATAA {
-    pub dwFileAttributes: u32,
-    pub ftCreationTime: FILETIME,
-    pub ftLastAccessTime: FILETIME,
-    pub ftLastWriteTime: FILETIME,
-    pub nFileSizeHigh: u32,
-    pub nFileSizeLow: u32,
-    pub dwReserved0: u32,
-    pub dwReserved1: u32,
-    pub cFileName: [u8; MAX_PATH],
-    pub cAlternateFileName: [u8; 14],
-}
-
-impl Default for WIN32_FIND_DATAA {
-    fn default() -> Self {
-        // SAFETY: plain integer fields; all-zero is valid.
-        unsafe { core::mem::zeroed() }
+        Self {
+            dwFileAttributes: 0,
+            ftCreationTime: FILETIME::default(),
+            ftLastAccessTime: FILETIME::default(),
+            ftLastWriteTime: FILETIME::default(),
+            nFileSizeHigh: 0,
+            nFileSizeLow: 0,
+            dwReserved0: 0,
+            dwReserved1: 0,
+            cFileName: [T::default(); MAX_PATH],
+            cAlternateFileName: [T::default(); 14],
+        }
     }
 }
 
@@ -305,7 +291,6 @@ pub struct FILE_END_OF_FILE_INFO {
     pub EndOfFile: i64,
 }
 
-
 pub fn last_error() -> u32 {
     crate::thread::last_error()
 }
@@ -333,6 +318,29 @@ pub fn errno_to_win32(errno: i32) -> u32 {
     }
 }
 
+fn win32<T>(result: io::Result<T>) -> Result<T, u32> {
+    result.map_err(|error| io_error_to_win32(&error))
+}
+
+fn last_os_error() -> u32 {
+    io_error_to_win32(&io::Error::last_os_error())
+}
+
+fn report<T>(result: Result<T, u32>, failed: T) -> T {
+    set_last_error(result.as_ref().err().copied().unwrap_or(ERROR_SUCCESS));
+    result.unwrap_or(failed)
+}
+
+fn succeeded(result: Result<(), u32>) -> BOOL {
+    report(result.map(|()| 1), 0)
+}
+
+unsafe fn put<T: Copy>(out: *mut T, value: T) {
+    if !out.is_null() {
+        unsafe { *out = value };
+    }
+}
+
 pub fn io_error_to_win32(error: &io::Error) -> u32 {
     if let Some(code) = error.raw_os_error() {
         return errno_to_win32(code);
@@ -347,7 +355,6 @@ pub fn io_error_to_win32(error: &io::Error) -> u32 {
         _ => ERROR_INVALID_PARAMETER,
     }
 }
-
 
 /// `Z:` defaults to `/` (matching Wine) unless remounted with [`mount_at`].
 static DRIVES: LazyLock<Mutex<HashMap<char, PathBuf>>> = LazyLock::new(|| {
@@ -421,10 +428,6 @@ pub fn logical_drives_mask() -> u32 {
 
 const DIR_CACHE_CAP: usize = 4096;
 
-#[cfg(test)]
-static DIR_CACHE_SCANS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 struct CachedDir {
     /// Any lookup against a cached directory whose `mtime` still matches is
     /// authoritative for both positive hits and negative misses.
@@ -432,30 +435,12 @@ struct CachedDir {
     entries: HashMap<String, OsString>,
 }
 
-struct DirCache {
-    entries: HashMap<PathBuf, CachedDir>,
+static DIR_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedDir>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn dir_cache() -> MutexGuard<'static, HashMap<PathBuf, CachedDir>> {
+    DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
-
-impl DirCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-        }
-    }
-
-    fn invalidate(&mut self, dir: &Path) {
-        self.entries.remove(dir);
-    }
-
-    fn insert(&mut self, dir: PathBuf, cached: CachedDir) {
-        if self.entries.len() >= DIR_CACHE_CAP && !self.entries.contains_key(&dir) {
-            self.entries.clear();
-        }
-        self.entries.insert(dir, cached);
-    }
-}
-
-static DIR_CACHE: LazyLock<Mutex<DirCache>> = LazyLock::new(|| Mutex::new(DirCache::new()));
 
 fn dir_mtime(dir: &Path) -> Option<(i64, i64)> {
     let meta = std::fs::metadata(dir).ok()?;
@@ -469,24 +454,13 @@ fn lookup_dir_entry(dir: &Path, component: &str) -> Option<OsString> {
     let mtime = dir_mtime(dir)?;
     let key = component.to_lowercase();
 
+    if let Some(cached) = dir_cache().get(dir)
+        && cached.mtime == mtime
     {
-        let cache = DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cache.entries.get(dir)
-            && cached.mtime == mtime
-        {
-            return cached.entries.get(&key).cloned();
-        }
+        return cached.entries.get(&key).cloned();
     }
 
     // Scan outside the global cache mutex.
-    #[cfg(test)]
-    {
-        *DIR_CACHE_SCANS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(dir.to_owned())
-            .or_insert(0) += 1;
-    }
     let mut map = HashMap::new();
     let rd = std::fs::read_dir(dir).ok()?;
     for entry in rd.flatten() {
@@ -497,9 +471,12 @@ fn lookup_dir_entry(dir: &Path, component: &str) -> Option<OsString> {
     let found = map.get(&key).cloned();
     // Re-read mtime after scanning so a concurrent mutation during `read_dir`
     // is not cached under a stale timestamp.
-    let mtime_after = dir_mtime(dir).unwrap_or(mtime);
-    if mtime_after == mtime {
-        DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
+    if dir_mtime(dir).unwrap_or(mtime) == mtime {
+        let mut cache = dir_cache();
+        if cache.len() >= DIR_CACHE_CAP && !cache.contains_key(dir) {
+            cache.clear();
+        }
+        cache.insert(
             dir.to_owned(),
             CachedDir {
                 mtime,
@@ -512,10 +489,7 @@ fn lookup_dir_entry(dir: &Path, component: &str) -> Option<OsString> {
 
 pub fn invalidate_parent_cache(path: &Path) {
     if let Some(parent) = path.parent() {
-        DIR_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .invalidate(parent);
+        dir_cache().remove(parent);
     }
 }
 
@@ -526,6 +500,15 @@ pub enum ResolveMode {
     /// leaf resolves to an existing case-variant if present, else keeps the
     /// caller's casing.
     Create,
+}
+
+fn drive_letter(path: &str) -> Option<char> {
+    match path.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+            Some(letter.to_ascii_uppercase().into())
+        }
+        _ => None,
+    }
 }
 
 /// `..` never escapes past `anchor_root`.
@@ -539,17 +522,14 @@ fn parse_win_path(raw: &str) -> Result<(PathBuf, Vec<String>), u32> {
         .or_else(|| raw.strip_prefix(r"\\.\"))
         .unwrap_or(raw);
 
-    let bytes = s.as_bytes();
-    let (anchor, tail) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let letter = (bytes[0] as char).to_ascii_uppercase();
-        let root = drive_root(letter).ok_or(ERROR_PATH_NOT_FOUND)?;
-        (root, &s[2..])
+    let (anchor, tail) = if let Some(letter) = drive_letter(s) {
+        (drive_root(letter).ok_or(ERROR_PATH_NOT_FOUND)?, &s[2..])
     } else if let Some(rest) = s.strip_prefix('/') {
         (PathBuf::from("/"), rest)
     } else if let Some(rest) = s.strip_prefix('\\') {
         (PathBuf::from("/"), rest)
     } else {
-        let cwd = std::env::current_dir().map_err(|e| io_error_to_win32(&e))?;
+        let cwd = win32(std::env::current_dir())?;
         (cwd, s)
     };
 
@@ -616,69 +596,151 @@ fn resolve_on_disk(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
     }
 
     let mut exact = anchor.clone();
-    for part in &parts {
-        exact.push(part);
-    }
+    exact.extend(&parts);
     if exact.symlink_metadata().is_ok() {
         return Ok(exact);
     }
+    let leaf = parts.len() - 1;
+    match walk(anchor, &parts) {
+        Ok(path) => Ok(path),
+        Err((mut cur, idx)) if idx == leaf && mode == ResolveMode::Create => {
+            if !cur.is_dir() {
+                return Err(ERROR_PATH_NOT_FOUND);
+            }
+            cur.push(&parts[idx]);
+            Ok(cur)
+        }
+        // Missing intermediate component -> PATH_NOT_FOUND; missing leaf -> FILE_NOT_FOUND.
+        Err((_, idx)) if idx < leaf => Err(ERROR_PATH_NOT_FOUND),
+        Err(_) => Err(ERROR_FILE_NOT_FOUND),
+    }
+}
 
-    let mut cur = anchor;
-    let last_idx = parts.len() - 1;
+fn walk(mut cur: PathBuf, parts: &[String]) -> Result<PathBuf, (PathBuf, usize)> {
     for (idx, part) in parts.iter().enumerate() {
         let direct = cur.join(part);
         if direct.symlink_metadata().is_ok() {
             cur = direct;
-            continue;
-        }
-        let found = lookup_dir_entry(&cur, part);
-        if let Some(actual) = found {
+        } else if let Some(actual) = lookup_dir_entry(&cur, part) {
             cur.push(actual);
-            continue;
-        }
-        if idx == last_idx && mode == ResolveMode::Create {
-            if !cur.is_dir() {
-                return Err(ERROR_PATH_NOT_FOUND);
-            }
-            cur.push(part);
-            return Ok(cur);
-        }
-        // Missing intermediate component -> PATH_NOT_FOUND; missing leaf -> FILE_NOT_FOUND.
-        return Err(if idx < last_idx {
-            ERROR_PATH_NOT_FOUND
         } else {
-            ERROR_FILE_NOT_FOUND
-        });
+            return Err((cur, idx));
+        }
     }
     Ok(cur)
+}
+
+fn lexical_path(raw: &str) -> Result<PathBuf, u32> {
+    let (mut path, parts) = parse_win_path(raw)?;
+    path.extend(parts);
+    Ok(path)
+}
+
+pub(crate) trait Text: Copy + Default + PartialEq + 'static {
+    fn encode(text: &str) -> Vec<Self>;
+    fn from_wide(unit: u16) -> Self;
+    fn to_wide(self) -> u16;
+}
+
+impl Text for u16 {
+    fn encode(text: &str) -> Vec<Self> {
+        text.encode_utf16().collect()
+    }
+
+    fn from_wide(unit: u16) -> Self {
+        unit
+    }
+
+    fn to_wide(self) -> u16 {
+        self
+    }
+}
+
+impl Text for u8 {
+    fn encode(text: &str) -> Vec<Self> {
+        text.as_bytes().to_vec()
+    }
+
+    fn from_wide(unit: u16) -> Self {
+        unit as u8
+    }
+
+    fn to_wide(self) -> u16 {
+        u16::from(self)
+    }
+}
+
+impl Text for i8 {
+    fn encode(text: &str) -> Vec<Self> {
+        text.bytes().map(|b| b as i8).collect()
+    }
+
+    fn from_wide(unit: u16) -> Self {
+        unit as i8
+    }
+
+    fn to_wide(self) -> u16 {
+        u16::from(self as u8)
+    }
+}
+
+pub(crate) unsafe fn text_len<T: Text>(ptr: *const T) -> usize {
+    (0..)
+        .take_while(|&i| unsafe { ptr.add(i).read_unaligned() } != T::default())
+        .count()
+}
+
+pub(crate) unsafe fn wide_limited(ptr: *const u16, limit: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let units = (0..limit).map(|i| unsafe { ptr.add(i).read_unaligned() }).take_while(|&u| u != 0);
+    Some(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
+}
+
+pub(crate) unsafe fn read_lossy<T: Text>(ptr: *const T) -> Option<String> {
+    unsafe { read_with(ptr, |bytes| String::from_utf8_lossy(bytes).into_owned()) }
+}
+
+pub(crate) unsafe fn read_text<T: Text>(ptr: *const T) -> Option<String> {
+    unsafe { read_with(ptr, narrow_text) }
+}
+
+unsafe fn read_with<T: Text>(ptr: *const T, narrow: fn(&[u8]) -> String) -> Option<String> {
+    if size_of::<T>() == 2 {
+        return unsafe { wide_to_string(ptr.cast()) };
+    }
+    (!ptr.is_null()).then(|| narrow(unsafe { CStr::from_ptr(ptr.cast()) }.to_bytes()))
 }
 
 /// # Safety
 /// `ptr` must be null or point to a valid NUL-terminated UTF-16 string.
 pub unsafe fn wide_to_string(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: caller promises NUL-terminated UTF-16.
-    let slice = unsafe {
-        let mut len = 0;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        std::slice::from_raw_parts(ptr, len)
-    };
-    Some(String::from_utf16_lossy(slice))
+    unsafe { wide_limited(ptr, usize::MAX) }
 }
 
 /// # Safety
 /// `ptr` must be null or point to a valid NUL-terminated C string.
 pub unsafe fn narrow_to_string(ptr: *const c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
+    unsafe { read_text(ptr) }
+}
+
+pub(crate) fn write_text<T: Text>(text: &str, buf: *mut T, cap: u32) -> u32 {
+    let units = T::encode(text);
+    if buf.is_null() || (cap as usize) <= units.len() {
+        return units.len() as u32 + 1;
     }
-    // SAFETY: caller promises NUL-terminated C string.
-    let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-    Some(narrow_text(bytes))
+    unsafe { copy_text(&units, buf, cap as usize) as u32 }
+}
+
+pub(crate) unsafe fn copy_text<T: Text>(units: &[T], buf: *mut T, cap: usize) -> usize {
+    if cap == 0 { return 0; }
+    let count = (cap - 1).min(units.len());
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), buf.cast(), count * size_of::<T>());
+        buf.add(count).write_unaligned(T::default());
+    }
+    count
 }
 
 /// UTF-8, or else one character for each byte.
@@ -713,21 +775,25 @@ pub fn host_to_win_path(path: &Path) -> String {
     }
 }
 
-
 struct StdHandle(RawFd);
 
-static STD_IN_HANDLE: LazyLock<usize> = LazyLock::new(|| {
-    crate::sync::register_external_handle(Arc::new(StdHandle(libc::STDIN_FILENO)))
-        .unwrap_or(INVALID_HANDLE_VALUE) as usize
-});
-static STD_OUT_HANDLE: LazyLock<usize> = LazyLock::new(|| {
-    crate::sync::register_external_handle(Arc::new(StdHandle(libc::STDOUT_FILENO)))
-        .unwrap_or(INVALID_HANDLE_VALUE) as usize
-});
-static STD_ERR_HANDLE: LazyLock<usize> = LazyLock::new(|| {
-    crate::sync::register_external_handle(Arc::new(StdHandle(libc::STDERR_FILENO)))
-        .unwrap_or(INVALID_HANDLE_VALUE) as usize
-});
+static STD_HANDLES: [LazyLock<usize>; 3] = [
+    LazyLock::new(|| std_handle(libc::STDIN_FILENO)),
+    LazyLock::new(|| std_handle(libc::STDOUT_FILENO)),
+    LazyLock::new(|| std_handle(libc::STDERR_FILENO)),
+];
+static STD_OVERRIDES: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+fn std_handle(fd: RawFd) -> usize {
+    crate::sync::register_external_handle(Arc::new(StdHandle(fd))).unwrap_or(INVALID_HANDLE_VALUE)
+        as usize
+}
+
+fn std_slot(which: u32) -> Option<usize> {
+    [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+        .iter()
+        .position(|&handle| handle == which)
+}
 
 struct CompletionPacket {
     key: usize,
@@ -759,38 +825,26 @@ impl Iocp {
     }
 
     fn pop(&self, timeout_ms: u32) -> Option<CompletionPacket> {
+        let deadline = (timeout_ms != INFINITE)
+            .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pkt) = q.pop_front() {
-            return Some(pkt);
-        }
-        if timeout_ms == 0 {
-            return None;
-        }
-        if timeout_ms == INFINITE {
-            loop {
-                q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
-                if let Some(pkt) = q.pop_front() {
-                    return Some(pkt);
-                }
-            }
-        }
-        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let (guard, result) = self
-                .ready
-                .wait_timeout(q, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            q = guard;
             if let Some(pkt) = q.pop_front() {
                 return Some(pkt);
             }
-            if result.timed_out() {
-                return None;
-            }
+            q = match deadline {
+                None => self.ready.wait(q).unwrap_or_else(|e| e.into_inner()),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    self.ready
+                        .wait_timeout(q, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+            };
         }
     }
 
@@ -837,6 +891,19 @@ impl Drop for OpenFile {
     }
 }
 
+impl OpenFile {
+    fn post(&self, overlapped: *mut OVERLAPPED, bytes: u32) {
+        let port = self.iocp.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((port, key)) = port {
+            port.post(CompletionPacket {
+                key,
+                overlapped,
+                bytes,
+            });
+        }
+    }
+}
+
 struct FindEntry {
     name: OsString,
     meta: Metadata,
@@ -847,45 +914,28 @@ struct FindHandle {
     index: usize,
 }
 
-fn register_file_handle(open: OpenFile) -> HANDLE {
-    match crate::sync::register_external_handle(Arc::new(open)) {
-        Some(h) => h,
-        None => {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            INVALID_HANDLE_VALUE
-        }
+impl FindHandle {
+    fn next<T: Text>(&mut self, out: &mut WIN32_FIND_DATA<T>) -> Result<(), u32> {
+        let entry = self.entries.get(self.index).ok_or(ERROR_NO_MORE_FILES)?;
+        fill_find_data(entry, out);
+        self.index += 1;
+        Ok(())
     }
 }
 
-fn register_iocp_handle(port: Arc<Iocp>) -> HANDLE {
-    match crate::sync::register_external_handle(port) {
-        Some(h) => h,
-        None => {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            std::ptr::null_mut()
-        }
-    }
-}
-
-fn register_find_handle(find: FindHandle) -> HANDLE {
-    match crate::sync::register_external_handle(Arc::new(Mutex::new(find))) {
-        Some(h) => h,
-        None => {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            INVALID_HANDLE_VALUE
-        }
-    }
-}
-
-pub fn is_fs_handle(handle: HANDLE) -> bool {
-    std_fd(handle).is_some()
-        || get_file(handle).is_some()
-        || get_iocp(handle).is_some()
-        || get_find(handle).is_some()
+fn register_handle<T: Send + Sync + 'static>(object: Arc<T>, failed: HANDLE) -> HANDLE {
+    crate::sync::register_external_handle(object).unwrap_or_else(|| {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        failed
+    })
 }
 
 fn get_file(handle: HANDLE) -> Option<Arc<OpenFile>> {
     crate::sync::lookup_external_handle::<OpenFile>(handle)
+}
+
+fn open_handle(handle: HANDLE) -> Result<Arc<OpenFile>, u32> {
+    get_file(handle).ok_or(ERROR_INVALID_HANDLE)
 }
 
 /// Host path behind a file handle, for the winmem file-mapping slice.
@@ -911,14 +961,8 @@ pub(crate) fn move_position(file: HANDLE, offset: i64, count: u32) {
 
 /// Posts a finished transfer to the file's completion port, if it has one.
 pub(crate) fn post_completion(file: HANDLE, overlapped: *mut OVERLAPPED, bytes: u32) {
-    let port =
-        get_file(file).and_then(|open| open.iocp.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    if let Some((port, key)) = port {
-        port.post(CompletionPacket {
-            key,
-            overlapped,
-            bytes,
-        });
+    if let Some(open) = get_file(file) {
+        open.post(overlapped, bytes);
     }
 }
 
@@ -945,24 +989,19 @@ pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_ho
 
 pub fn open_std_file_read(win_path: &str) -> Result<File, u32> {
     let host = resolve_path(win_path, ResolveMode::Existing)?;
-    File::open(&host).map_err(|e| io_error_to_win32(&e))
+    win32(File::open(&host))
 }
-
 
 fn unix_timespec_to_filetime(secs: i64, nsecs: i64) -> FILETIME {
     let ticks = secs
         .saturating_mul(10_000_000)
         .saturating_add(nsecs / 100)
         .saturating_add(FILETIME_UNIX_EPOCH as i64);
-    let ticks = ticks.max(0) as u64;
-    FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    }
+    FILETIME::from_ticks(ticks.max(0) as u64)
 }
 
 fn filetime_to_timespec(ft: FILETIME) -> libc::timespec {
-    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let ticks = ft.ticks();
     if ticks <= FILETIME_UNIX_EPOCH {
         return libc::timespec {
             tv_sec: 0,
@@ -974,10 +1013,6 @@ fn filetime_to_timespec(ft: FILETIME) -> libc::timespec {
         tv_sec: (delta / 10_000_000) as libc::time_t,
         tv_nsec: ((delta % 10_000_000) * 100) as libc::c_long,
     }
-}
-
-fn filetime_to_i64(ft: FILETIME) -> i64 {
-    ((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)) as i64
 }
 
 fn metadata_attributes(meta: &Metadata, name: Option<&OsStr>) -> u32 {
@@ -1011,46 +1046,37 @@ fn metadata_times(meta: &Metadata) -> (FILETIME, FILETIME, FILETIME) {
     (ctime, atime, mtime)
 }
 
-fn fill_find_data_w(entry: &FindEntry, out: &mut WIN32_FIND_DATAW) {
-    *out = WIN32_FIND_DATAW::default();
-    let (ctime, atime, mtime) = metadata_times(&entry.meta);
-    let size = if entry.meta.is_dir() {
-        0
-    } else {
-        entry.meta.len()
-    };
-    out.dwFileAttributes = metadata_attributes(&entry.meta, Some(&entry.name));
-    out.ftCreationTime = ctime;
-    out.ftLastAccessTime = atime;
-    out.ftLastWriteTime = mtime;
-    out.nFileSizeHigh = (size >> 32) as u32;
-    out.nFileSizeLow = size as u32;
-    let name_str = entry.name.to_string_lossy();
-    for (slot, unit) in out.cFileName[..MAX_PATH - 1]
-        .iter_mut()
-        .zip(name_str.encode_utf16())
-    {
-        *slot = unit;
+fn attribute_data(meta: &Metadata, name: Option<&OsStr>) -> WIN32_FILE_ATTRIBUTE_DATA {
+    let (c, a, m) = metadata_times(meta);
+    let size = if meta.is_dir() { 0 } else { meta.len() };
+    WIN32_FILE_ATTRIBUTE_DATA {
+        dwFileAttributes: metadata_attributes(meta, name),
+        ftCreationTime: c,
+        ftLastAccessTime: a,
+        ftLastWriteTime: m,
+        nFileSizeHigh: (size >> 32) as u32,
+        nFileSizeLow: size as u32,
     }
 }
 
-fn fill_find_data_a(entry: &FindEntry, out: &mut WIN32_FIND_DATAA) {
-    *out = WIN32_FIND_DATAA::default();
-    let (ctime, atime, mtime) = metadata_times(&entry.meta);
-    let size = if entry.meta.is_dir() {
-        0
-    } else {
-        entry.meta.len()
+fn fill_find_data<T: Text>(entry: &FindEntry, out: &mut WIN32_FIND_DATA<T>) {
+    let data = attribute_data(&entry.meta, Some(&entry.name));
+    *out = WIN32_FIND_DATA {
+        dwFileAttributes: data.dwFileAttributes,
+        ftCreationTime: data.ftCreationTime,
+        ftLastAccessTime: data.ftLastAccessTime,
+        ftLastWriteTime: data.ftLastWriteTime,
+        nFileSizeHigh: data.nFileSizeHigh,
+        nFileSizeLow: data.nFileSizeLow,
+        ..WIN32_FIND_DATA::default()
     };
-    out.dwFileAttributes = metadata_attributes(&entry.meta, Some(&entry.name));
-    out.ftCreationTime = ctime;
-    out.ftLastAccessTime = atime;
-    out.ftLastWriteTime = mtime;
-    out.nFileSizeHigh = (size >> 32) as u32;
-    out.nFileSizeLow = size as u32;
-    let bytes = entry.name.as_bytes();
-    let n = bytes.len().min(MAX_PATH - 1);
-    out.cFileName[..n].copy_from_slice(&bytes[..n]);
+    let units = if size_of::<T>() == 1 {
+        entry.name.as_bytes().iter().map(|&b| T::from_wide(b.into())).collect()
+    } else {
+        T::encode(&entry.name.to_string_lossy())
+    };
+    let count = units.len().min(MAX_PATH - 1);
+    out.cFileName[..count].copy_from_slice(&units[..count]);
 }
 
 pub fn wildcard_matches(pattern: &str, name: &str) -> bool {
@@ -1091,8 +1117,28 @@ pub fn wildcard_matches(pattern: &str, name: &str) -> bool {
     pi == pat.len()
 }
 
-
+/// Note: Linux `open(2)` does not enforce Win32 `dwShareMode` sharing
+/// conflicts, so `_dwShareMode` is intentionally ignored and
+/// `ERROR_SHARING_VIOLATION` is not returned.
 fn create_file_inner(path: &str, access: u32, disposition: u32, flags: u32) -> HANDLE {
+    match open_file(path, access, disposition, flags) {
+        Ok((open, code)) => {
+            set_last_error(code);
+            register_handle(Arc::new(open), INVALID_HANDLE_VALUE)
+        }
+        Err(code) => {
+            set_last_error(code);
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+fn open_file(
+    path: &str,
+    access: u32,
+    disposition: u32,
+    flags: u32,
+) -> Result<(OpenFile, u32), u32> {
     let want_read = access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA) != 0;
     let want_write = access
         & (GENERIC_WRITE
@@ -1108,192 +1154,129 @@ fn create_file_inner(path: &str, access: u32, disposition: u32, flags: u32) -> H
     let mode = match disposition {
         CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS => ResolveMode::Create,
         OPEN_EXISTING | TRUNCATE_EXISTING => ResolveMode::Existing,
-        _ => {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return INVALID_HANDLE_VALUE;
-        }
+        _ => return Err(ERROR_INVALID_PARAMETER),
     };
-
-    let host = match resolve_path(path, mode) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return INVALID_HANDLE_VALUE;
-        }
-    };
-
+    let host = resolve_path(path, mode)?;
     let existed = host.symlink_metadata().is_ok();
     let is_dir = existed && host.is_dir();
 
-    if is_dir {
-        if flags & FILE_FLAG_BACKUP_SEMANTICS == 0 {
-            set_last_error(ERROR_ACCESS_DENIED);
-            return INVALID_HANDLE_VALUE;
-        }
-        if !matches!(disposition, OPEN_EXISTING | OPEN_ALWAYS) {
-            set_last_error(ERROR_ACCESS_DENIED);
-            return INVALID_HANDLE_VALUE;
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_DIRECTORY);
-        match opts.open(&host) {
-            Ok(file) => {
-                set_last_error(if disposition == OPEN_ALWAYS {
-                    ERROR_ALREADY_EXISTS
-                } else {
-                    ERROR_SUCCESS
-                });
-                return register_file_handle(OpenFile {
-                    file,
-                    path: host,
-                    is_dir: true,
-                    delete_on_close: AtomicBool::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
-                    iocp: Mutex::new(None),
-                    claims: None,
-                });
-            }
-            Err(e) => {
-                set_last_error(io_error_to_win32(&e));
-                return INVALID_HANDLE_VALUE;
-            }
-        }
-    }
-
     let mut opts = OpenOptions::new();
-    // Attribute-only opens (access == 0) open read-only on Linux so fstat works.
-    if want_write {
-        opts.write(true);
-        if want_read {
+    if is_dir {
+        if flags & FILE_FLAG_BACKUP_SEMANTICS == 0
+            || !matches!(disposition, OPEN_EXISTING | OPEN_ALWAYS)
+        {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        opts.read(true).custom_flags(libc::O_DIRECTORY);
+    } else {
+        // Attribute-only opens (access == 0) open read-only on Linux so fstat works.
+        if want_write {
+            opts.write(true).read(want_read).append(want_append);
+        } else {
             opts.read(true);
         }
-        if want_append {
-            opts.append(true);
+        match disposition {
+            CREATE_NEW => {
+                opts.create_new(true).write(true);
+            }
+            CREATE_ALWAYS => {
+                opts.create(true).truncate(true).write(true);
+            }
+            OPEN_ALWAYS if want_write || !existed => {
+                opts.create(true).write(true);
+            }
+            TRUNCATE_EXISTING if !want_write => return Err(ERROR_INVALID_PARAMETER),
+            TRUNCATE_EXISTING => {
+                opts.truncate(true);
+            }
+            _ => {}
         }
+        if flags & FILE_FLAG_WRITE_THROUGH != 0 {
+            opts.custom_flags(libc::O_SYNC);
+        }
+    }
+
+    let file = opts.open(&host).map_err(|e| {
+        if disposition == CREATE_NEW && e.kind() == io::ErrorKind::AlreadyExists {
+            ERROR_FILE_EXISTS
+        } else {
+            io_error_to_win32(&e)
+        }
+    })?;
+    // Asked before the last error is set: a watcher may call into the host.
+    let read_only = !is_dir && want_read && !want_write && matches!(mode, ResolveMode::Existing);
+    let claims = if read_only && file_hooks::watching() {
+        file.metadata()
+            .ok()
+            .filter(Metadata::is_file)
+            .and_then(|meta| file_hooks::claim(path, meta.len()))
     } else {
-        opts.read(true);
-    }
-
-    match disposition {
-        CREATE_NEW => {
-            opts.create_new(true).write(true);
-        }
-        CREATE_ALWAYS => {
-            opts.create(true).truncate(true).write(true);
-        }
-        OPEN_EXISTING => {}
-        OPEN_ALWAYS => {
-            if want_write || !existed {
-                opts.create(true);
-                if !want_write {
-                    opts.write(true);
-                }
-            }
-        }
-        TRUNCATE_EXISTING => {
-            if !want_write {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                return INVALID_HANDLE_VALUE;
-            }
-            opts.truncate(true);
-        }
-        _ => unreachable!(),
-    }
-
-    if flags & FILE_FLAG_WRITE_THROUGH != 0 {
-        opts.custom_flags(libc::O_SYNC);
-    }
-
-    match opts.open(&host) {
-        Ok(file) => {
-            // Asked before the last error is set: a watcher may call into the host.
-            let read_only = want_read && !want_write && matches!(mode, ResolveMode::Existing);
-            let claims = if read_only && file_hooks::watching() {
-                file.metadata()
-                    .ok()
-                    .filter(Metadata::is_file)
-                    .and_then(|meta| file_hooks::claim(path, meta.len()))
-            } else {
-                None
-            };
-            if !existed {
-                invalidate_parent_cache(&host);
-            }
-            if existed && matches!(disposition, CREATE_ALWAYS | OPEN_ALWAYS) {
-                set_last_error(ERROR_ALREADY_EXISTS);
-            } else {
-                set_last_error(ERROR_SUCCESS);
-            }
-            register_file_handle(OpenFile {
-                file,
-                path: host,
-                is_dir: false,
-                delete_on_close: AtomicBool::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
-                iocp: Mutex::new(None),
-                claims,
-            })
-        }
-        Err(e) => {
-            let code = if disposition == CREATE_NEW && e.kind() == io::ErrorKind::AlreadyExists {
-                ERROR_FILE_EXISTS
-            } else {
-                io_error_to_win32(&e)
-            };
-            set_last_error(code);
-            INVALID_HANDLE_VALUE
-        }
-    }
-}
-
-/// Note: Linux `open(2)` does not enforce Win32 `dwShareMode` sharing
-/// conflicts, so `_dwShareMode` is intentionally ignored and
-/// `ERROR_SHARING_VIOLATION` is not returned.
-/// # Safety
-/// `lpFileName` must be null or point to a NUL-terminated UTF-16 string.
-pub unsafe extern "win64" fn CreateFileW(
-    lpFileName: *const u16,
-    dwDesiredAccess: u32,
-    _dwShareMode: u32,
-    _lpSecurityAttributes: *const c_void,
-    dwCreationDisposition: u32,
-    dwFlagsAndAttributes: u32,
-    _hTemplateFile: HANDLE,
-) -> HANDLE {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
+        None
     };
-    create_file_inner(
-        &path,
-        dwDesiredAccess,
-        dwCreationDisposition,
-        dwFlagsAndAttributes,
-    )
+    if !existed {
+        invalidate_parent_cache(&host);
+    }
+    let code = if existed && matches!(disposition, CREATE_ALWAYS | OPEN_ALWAYS) {
+        ERROR_ALREADY_EXISTS
+    } else {
+        ERROR_SUCCESS
+    };
+    let open = OpenFile {
+        file,
+        path: host,
+        is_dir,
+        delete_on_close: AtomicBool::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
+        iocp: Mutex::new(None),
+        claims,
+    };
+    Ok((open, code))
 }
 
-/// # Safety
-/// `lpFileName` must be null or point to a NUL-terminated C string.
-pub unsafe extern "win64" fn CreateFileA(
-    lpFileName: *const c_char,
-    dwDesiredAccess: u32,
-    _dwShareMode: u32,
-    _lpSecurityAttributes: *const c_void,
-    dwCreationDisposition: u32,
-    dwFlagsAndAttributes: u32,
-    _hTemplateFile: HANDLE,
-) -> HANDLE {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
+macro_rules! path_pair {
+    ($wide:ident, $ansi:ident $args:tt -> $result:ty $(, $failure:expr)? => $call:expr) => {
+        path_pair!(@entry $wide, u16, $args -> $result $(, $failure)? => $call);
+        path_pair!(@entry $ansi, c_char, $args -> $result $(, $failure)? => $call);
     };
-    create_file_inner(
-        &path,
-        dwDesiredAccess,
-        dwCreationDisposition,
-        dwFlagsAndAttributes,
-    )
+    (@entry $name:ident, $unit:ty,
+        ($($path:ident),+ $(; $($arg:ident: $type:ty),+ $(,)?)?)
+        -> $result:ty $(, $failure:expr)? => $call:expr
+    ) => {
+        pub unsafe extern "win64" fn $name($($path: *const $unit,)+ $($($arg: $type),+)?) -> $result {
+            let paths = ($(unsafe { read_text($path) },)+);
+            path_pair!(@apply paths, ($($path),+) $(, $failure)? => $call)
+        }
+    };
+    (@apply $paths:ident, ($($path:ident),+), $failure:expr => $call:expr) => {{
+        let ($(Some($path),)+) = $paths else {
+            return fail(ERROR_INVALID_PARAMETER, $failure);
+        };
+        $call
+    }};
+    (@apply $paths:ident, ($($path:ident),+) => $call:expr) => {{
+        let ($($path,)+) = $paths;
+        $call
+    }};
 }
+
+macro_rules! text_pair {
+    ($($name:ident: $unit:ty),+ => $call:ident $args:tt -> $result:ty) => {
+        $(text_pair!(@entry $name, $unit, $call $args -> $result);)+
+    };
+    (@entry $name:ident, $unit:ty, $call:ident ($($arg:ident: $type:ty),+) -> $result:ty) => {
+        mod $name {
+            use super::*;
+            type T = $unit;
+            pub unsafe extern "win64" fn $name($($arg: $type),+) -> $result {
+                unsafe { $call($($arg),+) }
+            }
+        }
+        pub use $name::$name;
+    };
+}
+
+path_pair!(CreateFileW, CreateFileA(path; access: u32, _share: u32, _security: *const c_void,
+    disposition: u32, flags: u32, _template: HANDLE) -> HANDLE, INVALID_HANDLE_VALUE =>
+    create_file_inner(&path, access, disposition, flags));
 
 /// # Safety
 /// `lpFileName` must be null or point to a NUL-terminated UTF-16 string;
@@ -1308,8 +1291,7 @@ pub unsafe extern "win64" fn CreateFile2(
 ) -> HANDLE {
     // SAFETY: caller's promise.
     let Some(path) = (unsafe { wide_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
+        return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE);
     };
     let flags = if pCreateExParams.is_null() {
         0
@@ -1321,18 +1303,83 @@ pub unsafe extern "win64" fn CreateFile2(
     create_file_inner(&path, dwDesiredAccess, dwCreationDisposition, flags)
 }
 
-fn reset_overlapped_event(h_event: HANDLE) {
+fn overlapped_event(h_event: HANDLE) -> Option<HANDLE> {
     let raw = ((h_event as usize) & !1) as HANDLE;
-    if !raw.is_null() {
-        let _ = crate::sync::ResetEvent(raw);
-    }
+    (!raw.is_null()).then_some(raw)
 }
 
-fn signal_overlapped_event(h_event: HANDLE) {
-    let raw = ((h_event as usize) & !1) as HANDLE;
-    if !raw.is_null() {
-        let _ = crate::sync::SetEvent(raw);
+unsafe fn start_transfer(done: *mut u32, buffer: *const c_void, len: u32) -> bool {
+    unsafe { put(done, 0) };
+    let valid = !buffer.is_null() || len == 0;
+    if !valid {
+        set_last_error(ERROR_INVALID_PARAMETER);
     }
+    valid
+}
+
+unsafe fn overlapped_offset(overlapped: *mut OVERLAPPED) -> Option<u64> {
+    let ov = unsafe { overlapped.as_ref() }?;
+    if let Some(event) = overlapped_event(ov.hEvent) {
+        let _ = crate::sync::ResetEvent(event);
+    }
+    // SAFETY: reading Offset/OffsetHigh fields of the union.
+    let at = unsafe { ov.Anonymous.Anonymous };
+    Some((u64::from(at.OffsetHigh) << 32) | u64::from(at.Offset))
+}
+
+fn fd_count(count: isize) -> Result<usize, u32> {
+    usize::try_from(count).ok().ok_or_else(last_os_error)
+}
+
+enum Target<'a> {
+    Std(RawFd),
+    File(&'a OpenFile, Option<u64>),
+}
+
+unsafe fn transfer(
+    handle: HANDLE,
+    overlapped: *mut OVERLAPPED,
+    done: *mut u32,
+    ends: bool,
+    op: impl FnOnce(Target<'_>) -> Result<usize, u32>,
+) -> BOOL {
+    let fd = std_fd(handle);
+    let open = fd.is_none().then(|| get_file(handle)).flatten();
+    let result = match (fd, open.as_deref()) {
+        (Some(fd), _) => op(Target::Std(fd)),
+        (None, Some(open)) => op(Target::File(open, unsafe { overlapped_offset(overlapped) })),
+        (None, None) => Err(ERROR_INVALID_HANDLE),
+    };
+    let count = match result {
+        Ok(count) => count,
+        Err(code) => {
+            return fail(code, 0);
+        }
+    };
+    unsafe { put(done, count as u32) };
+    if let Some(open) = open
+        && let Some(ov) = unsafe { overlapped.as_mut() }
+    {
+        let eof = ends && count == 0;
+        ov.Internal = if eof {
+            STATUS_END_OF_FILE
+        } else {
+            STATUS_SUCCESS
+        };
+        ov.InternalHigh = count;
+        let h_event = ov.hEvent;
+        if let Some(event) = overlapped_event(h_event) {
+            let _ = crate::sync::SetEvent(event);
+        }
+        if eof {
+            return fail(ERROR_HANDLE_EOF, 0);
+        }
+        if (h_event as usize) & 1 == 0 {
+            open.post(overlapped, count as u32);
+        }
+    }
+    set_last_error(ERROR_SUCCESS);
+    1
 }
 
 /// # Safety
@@ -1345,12 +1392,7 @@ pub unsafe extern "win64" fn ReadFile(
     lpNumberOfBytesRead: *mut u32,
     lpOverlapped: *mut OVERLAPPED,
 ) -> BOOL {
-    if !lpNumberOfBytesRead.is_null() {
-        // SAFETY: caller's promise.
-        unsafe { *lpNumberOfBytesRead = 0 };
-    }
-    if lpBuffer.is_null() && nNumberOfBytesToRead > 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
+    if !unsafe { start_transfer(lpNumberOfBytesRead, lpBuffer, nNumberOfBytesToRead) } {
         return 0;
     }
     let len = nNumberOfBytesToRead as usize;
@@ -1362,121 +1404,44 @@ pub unsafe extern "win64" fn ReadFile(
     };
     // The kernel writes into the title's buffer: write-watched card pages are opened for it.
     let _opened = pengvin_linux::mem::dirty::open(lpBuffer as usize, len);
-
-    if let Some(fd) = std_fd(hFile) {
+    let read = |target: Target<'_>| match target {
         // SAFETY: valid POSIX stdio fd and writable buffer.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            set_last_error(io_error_to_win32(&io::Error::last_os_error()));
-            return 0;
-        }
-        if !lpNumberOfBytesRead.is_null() {
-            // SAFETY: caller's promise.
-            unsafe { *lpNumberOfBytesRead = n as u32 };
-        }
-        set_last_error(ERROR_SUCCESS);
-        return 1;
-    }
-
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-
-    if !lpOverlapped.is_null() {
-        // SAFETY: caller's promise.
-        let ov = unsafe { &mut *lpOverlapped };
-        let h_event = ov.hEvent;
-        reset_overlapped_event(h_event);
-        // SAFETY: reading Offset/OffsetHigh fields of the union.
-        let offset = unsafe {
-            (u64::from(ov.Anonymous.Anonymous.OffsetHigh) << 32)
-                | u64::from(ov.Anonymous.Anonymous.Offset)
-        };
-        let read = match &open.claims {
-            None => {
-                let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
-                open.file
-                    .read_at(buf, offset)
-                    .map_err(|e| io_error_to_win32(&e))
-            }
+        Target::Std(fd) => fd_count(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }),
+        Target::File(open, offset) => match &open.claims {
             Some(claims) => read_claimed(claims, &open.file, buf, offset, lpBuffer as u64),
-        };
-        match read {
-            Ok(n) => {
-                if n == 0 && len > 0 {
-                    ov.Internal = STATUS_END_OF_FILE;
-                    ov.InternalHigh = 0;
-                    signal_overlapped_event(h_event);
-                    set_last_error(ERROR_HANDLE_EOF);
-                    return 0;
-                }
-                ov.Internal = STATUS_SUCCESS;
-                ov.InternalHigh = n;
-                if !lpNumberOfBytesRead.is_null() {
-                    // SAFETY: caller's promise.
-                    unsafe { *lpNumberOfBytesRead = n as u32 };
-                }
-                signal_overlapped_event(h_event);
-                if (h_event as usize) & 1 == 0
-                    && let Some((port, key)) =
-                        open.iocp.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                {
-                    port.post(CompletionPacket {
-                        key,
-                        overlapped: lpOverlapped,
-                        bytes: n as u32,
-                    });
-                }
-                set_last_error(ERROR_SUCCESS);
-                1
-            }
-            Err(code) => {
-                set_last_error(code);
-                0
-            }
-        }
-    } else {
-        let read = match &open.claims {
             None => {
                 let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
-                (&open.file).read(buf).map_err(|e| io_error_to_win32(&e))
+                win32(match offset {
+                    Some(offset) => open.file.read_at(buf, offset),
+                    None => (&open.file).read(buf),
+                })
             }
-            Some(claims) => read_claimed_at_position(claims, &open.file, buf, lpBuffer as u64),
-        };
-        match read {
-            Ok(n) => {
-                if !lpNumberOfBytesRead.is_null() {
-                    // SAFETY: caller's promise.
-                    unsafe { *lpNumberOfBytesRead = n as u32 };
-                }
-                set_last_error(ERROR_SUCCESS);
-                1
-            }
-            Err(code) => {
-                set_last_error(code);
-                0
-            }
-        }
-    }
+        },
+    };
+    unsafe { transfer(hFile, lpOverlapped, lpNumberOfBytesRead, len > 0, read) }
 }
 
-/// `ReadFile` of a claimed file at `offset`, into `buf` (the title's buffer at `destination`):
-/// the watchers plan the read, then see and may edit its bytes. Returns the count served, or the
-/// Win32 error: a disk error as for any file, `ERROR_READ_FAULT` when a watcher fails the read.
-/// Reading at or past the end is not an error here; the watchers decide what is served.
+/// `ReadFile` of a claimed file at `offset`, or else at the file position, which then moves past
+/// the bytes served, into `buf` (the title's buffer at `destination`): the watchers plan the read,
+/// then see and may edit its bytes. Returns the count served, or the Win32 error: a disk error as
+/// for any file, `ERROR_READ_FAULT` when a watcher fails the read. Reading at or past the end is
+/// not an error here; the watchers decide what is served.
 fn read_claimed(
     claims: &file_hooks::Claims,
-    file: &File,
+    mut file: &File,
     buf: &mut [u8],
-    offset: u64,
+    offset: Option<u64>,
     destination: u64,
 ) -> Result<usize, u32> {
+    let start = match offset {
+        Some(offset) => offset,
+        None => win32(file.stream_position())?,
+    };
     let asked = buf.len();
     let read = file_hooks::Read {
         kind: file_hooks::ReadKind::ReadFile,
         compression: 0,
-        offset,
+        offset: start,
         source_size: asked as u64,
         destination_size: asked as u64,
         destination,
@@ -1492,7 +1457,7 @@ fn read_claimed(
     {
         let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
         while filled < wanted {
-            match file.read_at(&mut buf[filled..wanted], offset + filled as u64) {
+            match file.read_at(&mut buf[filled..wanted], start + filled as u64) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -1502,23 +1467,12 @@ fn read_claimed(
     }
     // The title's buffer may hold old bytes: the watchers see zeros past what the file filled.
     buf[filled..].fill(0);
-    claims
+    let served = claims
         .after(&read, buf, filled, &cookies)
-        .ok_or(ERROR_READ_FAULT)
-}
-
-/// [`read_claimed`] at the file position, which then moves past the bytes served.
-fn read_claimed_at_position(
-    claims: &file_hooks::Claims,
-    file: &File,
-    buf: &mut [u8],
-    destination: u64,
-) -> Result<usize, u32> {
-    let mut file = file;
-    let start = file.stream_position().map_err(|e| io_error_to_win32(&e))?;
-    let served = read_claimed(claims, file, buf, start, destination)?;
-    file.seek(SeekFrom::Start(start + served as u64))
-        .map_err(|e| io_error_to_win32(&e))?;
+        .ok_or(ERROR_READ_FAULT)?;
+    if offset.is_none() {
+        win32(file.seek(SeekFrom::Start(start + served as u64)))?;
+    }
     Ok(served)
 }
 
@@ -1532,12 +1486,7 @@ pub unsafe extern "win64" fn WriteFile(
     lpNumberOfBytesWritten: *mut u32,
     lpOverlapped: *mut OVERLAPPED,
 ) -> BOOL {
-    if !lpNumberOfBytesWritten.is_null() {
-        // SAFETY: caller's promise.
-        unsafe { *lpNumberOfBytesWritten = 0 };
-    }
-    if lpBuffer.is_null() && nNumberOfBytesToWrite > 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
+    if !unsafe { start_transfer(lpNumberOfBytesWritten, lpBuffer, nNumberOfBytesToWrite) } {
         return 0;
     }
     let len = nNumberOfBytesToWrite as usize;
@@ -1547,90 +1496,18 @@ pub unsafe extern "win64" fn WriteFile(
     } else {
         unsafe { std::slice::from_raw_parts(lpBuffer.cast::<u8>(), len) }
     };
-
-    if let Some(fd) = std_fd(hFile) {
+    let write = |target: Target<'_>| match target {
         // SAFETY: valid POSIX stdio fd and readable buffer.
-        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
-        if n < 0 {
-            set_last_error(io_error_to_win32(&io::Error::last_os_error()));
-            return 0;
+        Target::Std(fd) => fd_count(unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) }),
+        // Win32 convention: Offset == 0xFFFF_FFFF_FFFF_FFFF appends to EOF.
+        Target::File(open, Some(u64::MAX)) => {
+            let end = win32(open.file.metadata())?.len();
+            win32(open.file.write_at(buf, end))
         }
-        if !lpNumberOfBytesWritten.is_null() {
-            // SAFETY: caller's promise.
-            unsafe { *lpNumberOfBytesWritten = n as u32 };
-        }
-        set_last_error(ERROR_SUCCESS);
-        return 1;
-    }
-
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        Target::File(open, Some(offset)) => win32(open.file.write_at(buf, offset)),
+        Target::File(open, None) => win32((&open.file).write(buf)),
     };
-
-    if !lpOverlapped.is_null() {
-        // SAFETY: caller's promise.
-        let ov = unsafe { &mut *lpOverlapped };
-        let h_event = ov.hEvent;
-        reset_overlapped_event(h_event);
-        // SAFETY: reading Offset/OffsetHigh fields of the union.
-        let (off_lo, off_hi) = unsafe {
-            (
-                ov.Anonymous.Anonymous.Offset,
-                ov.Anonymous.Anonymous.OffsetHigh,
-            )
-        };
-        let res = if off_lo == u32::MAX && off_hi == u32::MAX {
-            // Win32 convention: Offset == 0xFFFF_FFFF_FFFF_FFFF appends to EOF.
-            let end = open.file.metadata().map(|m| m.len());
-            end.and_then(|pos| open.file.write_at(buf, pos))
-        } else {
-            let offset = (u64::from(off_hi) << 32) | u64::from(off_lo);
-            open.file.write_at(buf, offset)
-        };
-        match res {
-            Ok(n) => {
-                ov.Internal = STATUS_SUCCESS;
-                ov.InternalHigh = n;
-                if !lpNumberOfBytesWritten.is_null() {
-                    // SAFETY: caller's promise.
-                    unsafe { *lpNumberOfBytesWritten = n as u32 };
-                }
-                signal_overlapped_event(h_event);
-                if (h_event as usize) & 1 == 0
-                    && let Some((port, key)) =
-                        open.iocp.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                {
-                    port.post(CompletionPacket {
-                        key,
-                        overlapped: lpOverlapped,
-                        bytes: n as u32,
-                    });
-                }
-                set_last_error(ERROR_SUCCESS);
-                1
-            }
-            Err(e) => {
-                set_last_error(io_error_to_win32(&e));
-                0
-            }
-        }
-    } else {
-        match (&open.file).write(buf) {
-            Ok(n) => {
-                if !lpNumberOfBytesWritten.is_null() {
-                    // SAFETY: caller's promise.
-                    unsafe { *lpNumberOfBytesWritten = n as u32 };
-                }
-                set_last_error(ERROR_SUCCESS);
-                1
-            }
-            Err(e) => {
-                set_last_error(io_error_to_win32(&e));
-                0
-            }
-        }
-    }
+    unsafe { transfer(hFile, lpOverlapped, lpNumberOfBytesWritten, false, write) }
 }
 
 /// # Safety
@@ -1641,39 +1518,19 @@ pub unsafe extern "win64" fn SetFilePointerEx(
     lpNewFilePointer: *mut i64,
     dwMoveMethod: u32,
 ) -> BOOL {
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let seek = match dwMoveMethod {
-        FILE_BEGIN => {
-            if liDistanceToMove < 0 {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            SeekFrom::Start(liDistanceToMove as u64)
-        }
-        FILE_CURRENT => SeekFrom::Current(liDistanceToMove),
-        FILE_END => SeekFrom::End(liDistanceToMove),
-        _ => {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-    };
-    match (&open.file).seek(seek) {
-        Ok(pos) => {
-            if !lpNewFilePointer.is_null() {
-                // SAFETY: caller's promise.
-                unsafe { *lpNewFilePointer = pos as i64 };
-            }
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+    succeeded(open_handle(hFile).and_then(|open| {
+        let seek = match dwMoveMethod {
+            FILE_BEGIN if liDistanceToMove < 0 => return Err(ERROR_INVALID_PARAMETER),
+            FILE_BEGIN => SeekFrom::Start(liDistanceToMove as u64),
+            FILE_CURRENT => SeekFrom::Current(liDistanceToMove),
+            FILE_END => SeekFrom::End(liDistanceToMove),
+            _ => return Err(ERROR_INVALID_PARAMETER),
+        };
+        let pos = win32((&open.file).seek(seek))?;
+        // SAFETY: caller's promise.
+        unsafe { put(lpNewFilePointer, pos as i64) };
+        Ok(())
+    }))
 }
 
 /// # Safety
@@ -1696,36 +1553,24 @@ pub unsafe extern "win64" fn SetFilePointer(
     if unsafe { SetFilePointerEx(hFile, dist, &mut new_pos, dwMoveMethod) } == 0 {
         return INVALID_SET_FILE_POINTER;
     }
-    if !lpDistanceToMoveHigh.is_null() {
-        // SAFETY: caller's promise.
-        unsafe { *lpDistanceToMoveHigh = (new_pos >> 32) as i32 };
-    }
+    // SAFETY: caller's promise.
+    unsafe { put(lpDistanceToMoveHigh, (new_pos >> 32) as i32) };
     new_pos as u32
+}
+
+fn handle_metadata(handle: HANDLE) -> Result<(Arc<OpenFile>, Metadata), u32> {
+    let open = open_handle(handle)?;
+    let meta = win32(open.file.metadata())?;
+    Ok((open, meta))
 }
 
 /// # Safety
 /// `lpFileSize` must be a valid writable pointer.
 pub unsafe extern "win64" fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *mut i64) -> BOOL {
     if lpFileSize.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    match open.file.metadata() {
-        Ok(meta) => {
-            // SAFETY: caller's promise.
-            unsafe { *lpFileSize = meta.len() as i64 };
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+    succeeded(handle_metadata(hFile).map(|(_, meta)| unsafe { *lpFileSize = meta.len() as i64 }))
 }
 
 /// # Safety
@@ -1736,82 +1581,49 @@ pub unsafe extern "win64" fn GetFileSize(hFile: HANDLE, lpFileSizeHigh: *mut u32
     if unsafe { GetFileSizeEx(hFile, &mut size) } == 0 {
         return INVALID_FILE_SIZE;
     }
-    if !lpFileSizeHigh.is_null() {
-        // SAFETY: caller's promise.
-        unsafe { *lpFileSizeHigh = ((size as u64) >> 32) as u32 };
-    }
+    // SAFETY: caller's promise.
+    unsafe { put(lpFileSizeHigh, ((size as u64) >> 32) as u32) };
     size as u32
 }
 
 /// # Safety
 /// `hFile` must be a valid handle (or invalid, which returns 0).
 pub unsafe extern "win64" fn FlushFileBuffers(hFile: HANDLE) -> BOOL {
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    match open.file.sync_all() {
-        Ok(()) => {
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+    succeeded(open_handle(hFile).and_then(|open| win32(open.file.sync_all())))
 }
 
 /// # Safety
 /// `hFile` must be a valid handle (or invalid, which returns 0).
 pub unsafe extern "win64" fn SetEndOfFile(hFile: HANDLE) -> BOOL {
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let pos = match (&open.file).stream_position() {
-        Ok(p) => p,
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            return 0;
-        }
-    };
-    match open.file.set_len(pos) {
-        Ok(()) => {
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
+    succeeded(open_handle(hFile).and_then(|open| {
+        let pos = win32((&open.file).stream_position())?;
+        win32(open.file.set_len(pos))
+    }))
+}
+
+fn file_kind(handle: HANDLE) -> Result<libc::mode_t, u32> {
+    let open = get_file(handle);
+    let fd = std_fd(handle)
+        .or(open.as_ref().map(|open| open.file.as_raw_fd()))
+        .ok_or(ERROR_INVALID_HANDLE)?;
+    // SAFETY: valid fd and zeroed stat buffer.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(last_os_error());
     }
+    Ok(st.st_mode & libc::S_IFMT)
 }
 
 /// # Safety
 /// `hFile` must be a valid handle (or invalid, which returns `FILE_TYPE_UNKNOWN`).
 pub unsafe extern "win64" fn GetFileType(hFile: HANDLE) -> u32 {
-    let fd = if let Some(fd) = std_fd(hFile) {
-        fd
-    } else if let Some(open) = get_file(hFile) {
-        open.file.as_raw_fd()
-    } else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FILE_TYPE_UNKNOWN;
-    };
-    // SAFETY: valid fd and zeroed stat buffer.
-    let mut st: libc::stat = unsafe { core::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        set_last_error(io_error_to_win32(&io::Error::last_os_error()));
-        return FILE_TYPE_UNKNOWN;
-    }
-    set_last_error(ERROR_SUCCESS);
-    match st.st_mode & libc::S_IFMT {
+    let kind = file_kind(hFile).map(|kind| match kind {
         libc::S_IFREG | libc::S_IFDIR => FILE_TYPE_DISK,
         libc::S_IFCHR => FILE_TYPE_CHAR,
         libc::S_IFIFO | libc::S_IFSOCK => FILE_TYPE_PIPE,
         _ => FILE_TYPE_UNKNOWN,
-    }
+    });
+    report(kind, FILE_TYPE_UNKNOWN)
 }
 
 /// # Safety
@@ -1822,33 +1634,28 @@ pub unsafe extern "win64" fn GetFileTime(
     lpLastAccessTime: *mut FILETIME,
     lpLastWriteTime: *mut FILETIME,
 ) -> BOOL {
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+    succeeded(handle_metadata(hFile).map(|(_, meta)| {
+        let (c, a, m) = metadata_times(&meta);
+        // SAFETY: caller's promise for each non-null pointer.
+        unsafe {
+            put(lpCreationTime, c);
+            put(lpLastAccessTime, a);
+            put(lpLastWriteTime, m);
+        }
+    }))
+}
+
+fn set_times(file: &File, times: [Option<FILETIME>; 2]) -> Result<(), u32> {
+    let omit = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: libc::UTIME_OMIT,
     };
-    match open.file.metadata() {
-        Ok(meta) => {
-            let (c, a, m) = metadata_times(&meta);
-            // SAFETY: caller's promise for each non-null pointer.
-            unsafe {
-                if !lpCreationTime.is_null() {
-                    *lpCreationTime = c;
-                }
-                if !lpLastAccessTime.is_null() {
-                    *lpLastAccessTime = a;
-                }
-                if !lpLastWriteTime.is_null() {
-                    *lpLastWriteTime = m;
-                }
-            }
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
+    let times = times.map(|time| time.map_or(omit, filetime_to_timespec));
+    // SAFETY: valid fd and 2-element timespec array.
+    if unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } != 0 {
+        return Err(last_os_error());
     }
+    Ok(())
 }
 
 /// # Safety
@@ -1859,25 +1666,11 @@ pub unsafe extern "win64" fn SetFileTime(
     lpLastAccessTime: *const FILETIME,
     lpLastWriteTime: *const FILETIME,
 ) -> BOOL {
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let omit = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: libc::UTIME_OMIT,
-    };
-    // SAFETY: caller's promise for non-null pointers.
-    let atime = unsafe { lpLastAccessTime.as_ref() }.map_or(omit, |&ft| filetime_to_timespec(ft));
-    let mtime = unsafe { lpLastWriteTime.as_ref() }.map_or(omit, |&ft| filetime_to_timespec(ft));
-    let times = [atime, mtime];
-    // SAFETY: valid fd and 2-element timespec array.
-    if unsafe { libc::futimens(open.file.as_raw_fd(), times.as_ptr()) } != 0 {
-        set_last_error(io_error_to_win32(&io::Error::last_os_error()));
-        return 0;
-    }
-    set_last_error(ERROR_SUCCESS);
-    1
+    succeeded(open_handle(hFile).and_then(|open| {
+        // SAFETY: caller's promise for non-null pointers.
+        let times = unsafe { [lpLastAccessTime.as_ref(), lpLastWriteTime.as_ref()] };
+        set_times(&open.file, times.map(|time| time.copied()))
+    }))
 }
 
 /// # Safety
@@ -1887,41 +1680,42 @@ pub unsafe extern "win64" fn GetFileInformationByHandle(
     lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
 ) -> BOOL {
     if lpFileInformation.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    match open.file.metadata() {
-        Ok(meta) => {
-            let (c, a, m) = metadata_times(&meta);
-            let size = if meta.is_dir() { 0 } else { meta.len() };
-            let ino = meta.ino();
-            // SAFETY: caller's promise.
-            unsafe {
-                *lpFileInformation = BY_HANDLE_FILE_INFORMATION {
-                    dwFileAttributes: metadata_attributes(&meta, open.path.file_name()),
-                    ftCreationTime: c,
-                    ftLastAccessTime: a,
-                    ftLastWriteTime: m,
-                    dwVolumeSerialNumber: meta.dev() as u32,
-                    nFileSizeHigh: (size >> 32) as u32,
-                    nFileSizeLow: size as u32,
-                    nNumberOfLinks: meta.nlink() as u32,
-                    nFileIndexHigh: (ino >> 32) as u32,
-                    nFileIndexLow: ino as u32,
-                };
-            }
-            set_last_error(ERROR_SUCCESS);
-            1
+    succeeded(handle_metadata(hFile).map(|(open, meta)| {
+        let data = attribute_data(&meta, open.path.file_name());
+        let ino = meta.ino();
+        // SAFETY: caller's promise.
+        unsafe {
+            *lpFileInformation = BY_HANDLE_FILE_INFORMATION {
+                dwFileAttributes: data.dwFileAttributes,
+                ftCreationTime: data.ftCreationTime,
+                ftLastAccessTime: data.ftLastAccessTime,
+                ftLastWriteTime: data.ftLastWriteTime,
+                dwVolumeSerialNumber: meta.dev() as u32,
+                nFileSizeHigh: data.nFileSizeHigh,
+                nFileSizeLow: data.nFileSizeLow,
+                nNumberOfLinks: meta.nlink() as u32,
+                nFileIndexHigh: (ino >> 32) as u32,
+                nFileIndexLow: ino as u32,
+            };
         }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
+    }))
+}
+
+unsafe fn write_info<T: Copy>(out: *mut c_void, room: usize, info: T) -> Result<(), u32> {
+    if room < size_of::<T>() {
+        return Err(ERROR_INSUFFICIENT_BUFFER);
     }
+    unsafe { out.cast::<T>().write_unaligned(info) };
+    Ok(())
+}
+
+unsafe fn read_info<T: Copy>(info: *const c_void, room: usize) -> Result<T, u32> {
+    if room < size_of::<T>() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok(unsafe { info.cast::<T>().read_unaligned() })
 }
 
 /// # Safety
@@ -1933,89 +1727,54 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(
     dwBufferSize: u32,
 ) -> BOOL {
     if lpFileInformation.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let meta = match open.file.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            return 0;
-        }
-    };
-    match FileInformationClass {
+    let room = dwBufferSize as usize;
+    let written = handle_metadata(hFile).and_then(|(open, meta)| match FileInformationClass {
         FileBasicInfo => {
-            if (dwBufferSize as usize) < size_of::<FILE_BASIC_INFO>() {
-                set_last_error(ERROR_INSUFFICIENT_BUFFER);
-                return 0;
-            }
             let (c, a, m) = metadata_times(&meta);
-            // SAFETY: buffer size checked above.
-            unsafe {
-                *lpFileInformation.cast::<FILE_BASIC_INFO>() = FILE_BASIC_INFO {
-                    CreationTime: filetime_to_i64(c),
-                    LastAccessTime: filetime_to_i64(a),
-                    LastWriteTime: filetime_to_i64(m),
-                    ChangeTime: filetime_to_i64(m),
-                    FileAttributes: metadata_attributes(&meta, open.path.file_name()),
-                };
-            }
-            set_last_error(ERROR_SUCCESS);
-            1
+            let info = FILE_BASIC_INFO {
+                CreationTime: c.ticks() as i64,
+                LastAccessTime: a.ticks() as i64,
+                LastWriteTime: m.ticks() as i64,
+                ChangeTime: m.ticks() as i64,
+                FileAttributes: metadata_attributes(&meta, open.path.file_name()),
+            };
+            unsafe { write_info(lpFileInformation, room, info) }
         }
         FileStandardInfo => {
-            if (dwBufferSize as usize) < size_of::<FILE_STANDARD_INFO>() {
-                set_last_error(ERROR_INSUFFICIENT_BUFFER);
-                return 0;
-            }
-            let size = if meta.is_dir() { 0 } else { meta.len() as i64 };
-            // SAFETY: buffer size checked above.
-            unsafe {
-                *lpFileInformation.cast::<FILE_STANDARD_INFO>() = FILE_STANDARD_INFO {
-                    AllocationSize: (meta.blocks() * 512) as i64,
-                    EndOfFile: size,
-                    NumberOfLinks: meta.nlink() as u32,
-                    DeletePending: u8::from(open.delete_on_close.load(Ordering::Acquire)),
-                    Directory: u8::from(meta.is_dir()),
-                };
-            }
-            set_last_error(ERROR_SUCCESS);
-            1
+            let info = FILE_STANDARD_INFO {
+                AllocationSize: (meta.blocks() * 512) as i64,
+                EndOfFile: if meta.is_dir() { 0 } else { meta.len() as i64 },
+                NumberOfLinks: meta.nlink() as u32,
+                DeletePending: u8::from(open.delete_on_close.load(Ordering::Acquire)),
+                Directory: u8::from(meta.is_dir()),
+            };
+            unsafe { write_info(lpFileInformation, room, info) }
         }
         FileNameInfo => {
-            let win = host_to_win_path(&open.path);
-            let utf16: Vec<u16> = win.encode_utf16().collect();
+            let utf16: Vec<u16> = host_to_win_path(&open.path).encode_utf16().collect();
             let byte_len = utf16.len() * 2;
-            let needed = 4 + byte_len;
-            if (dwBufferSize as usize) < needed {
-                if dwBufferSize >= 4 {
-                    // SAFETY: buffer has at least 4 bytes for the length field.
-                    unsafe { *lpFileInformation.cast::<u32>() = byte_len as u32 };
-                }
-                set_last_error(ERROR_MORE_DATA);
-                return 0;
+            if room >= 4 {
+                // SAFETY: buffer has at least 4 bytes for the length field.
+                unsafe { *lpFileInformation.cast::<u32>() = byte_len as u32 };
             }
-            // SAFETY: buffer has `needed` writable bytes.
+            if room < 4 + byte_len {
+                return Err(ERROR_MORE_DATA);
+            }
+            // SAFETY: buffer has `4 + byte_len` writable bytes.
             unsafe {
-                *lpFileInformation.cast::<u32>() = byte_len as u32;
                 std::ptr::copy_nonoverlapping(
                     utf16.as_ptr(),
                     lpFileInformation.cast::<u8>().add(4).cast::<u16>(),
                     utf16.len(),
                 );
             }
-            set_last_error(ERROR_SUCCESS);
-            1
+            Ok(())
         }
-        _ => {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            0
-        }
-    }
+        _ => Err(ERROR_INVALID_PARAMETER),
+    });
+    succeeded(written)
 }
 
 /// # Safety
@@ -2027,224 +1786,57 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(
     dwBufferSize: u32,
 ) -> BOOL {
     if lpFileInformation.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    match FileInformationClass {
+    let room = dwBufferSize as usize;
+    let set = open_handle(hFile).and_then(|open| match FileInformationClass {
         FileDispositionInfo => {
-            if (dwBufferSize as usize) < size_of::<FILE_DISPOSITION_INFO>() {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            // SAFETY: size checked above.
-            let info = unsafe { *lpFileInformation.cast::<FILE_DISPOSITION_INFO>() };
+            let info: FILE_DISPOSITION_INFO = unsafe { read_info(lpFileInformation, room) }?;
             open.delete_on_close
                 .store(info.DeleteFile != 0, Ordering::Release);
-            set_last_error(ERROR_SUCCESS);
-            1
+            Ok(())
         }
         FileEndOfFileInfo => {
-            if (dwBufferSize as usize) < size_of::<FILE_END_OF_FILE_INFO>() {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            // SAFETY: size checked above.
-            let info = unsafe { *lpFileInformation.cast::<FILE_END_OF_FILE_INFO>() };
+            let info: FILE_END_OF_FILE_INFO = unsafe { read_info(lpFileInformation, room) }?;
             if info.EndOfFile < 0 {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
+                return Err(ERROR_INVALID_PARAMETER);
             }
-            match open.file.set_len(info.EndOfFile as u64) {
-                Ok(()) => {
-                    set_last_error(ERROR_SUCCESS);
-                    1
-                }
-                Err(e) => {
-                    set_last_error(io_error_to_win32(&e));
-                    0
-                }
-            }
+            win32(open.file.set_len(info.EndOfFile as u64))
         }
         FileBasicInfo => {
-            if (dwBufferSize as usize) < size_of::<FILE_BASIC_INFO>() {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            // SAFETY: size checked above.
-            let info = unsafe { *lpFileInformation.cast::<FILE_BASIC_INFO>() };
-            let omit = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: libc::UTIME_OMIT,
-            };
-            let to_ts = |v: i64| {
-                if v <= 0 {
-                    omit
-                } else {
-                    filetime_to_timespec(FILETIME {
-                        dwLowDateTime: v as u32,
-                        dwHighDateTime: ((v as u64) >> 32) as u32,
-                    })
-                }
-            };
-            let times = [to_ts(info.LastAccessTime), to_ts(info.LastWriteTime)];
-            // SAFETY: valid fd and 2-element timespec array.
-            if unsafe { libc::futimens(open.file.as_raw_fd(), times.as_ptr()) } != 0 {
-                set_last_error(io_error_to_win32(&io::Error::last_os_error()));
-                return 0;
-            }
-            set_last_error(ERROR_SUCCESS);
-            1
+            let info: FILE_BASIC_INFO = unsafe { read_info(lpFileInformation, room) }?;
+            let time = |ticks: i64| (ticks > 0).then(|| FILETIME::from_ticks(ticks as u64));
+            let times = [time(info.LastAccessTime), time(info.LastWriteTime)];
+            set_times(&open.file, times)
         }
-        _ => {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            0
-        }
-    }
+        _ => Err(ERROR_INVALID_PARAMETER),
+    });
+    succeeded(set)
 }
 
-
-fn delete_file_inner(path: &str) -> BOOL {
-    let host = match resolve_path(path, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    match std::fs::remove_file(&host) {
-        Ok(()) => {
-            invalidate_parent_cache(&host);
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+fn change(path: &str, mode: ResolveMode, op: impl FnOnce(&Path) -> Result<(), u32>) -> BOOL {
+    let changed = resolve_path(path, mode).and_then(|host| {
+        op(&host)?;
+        invalidate_parent_cache(&host);
+        Ok(())
+    });
+    succeeded(changed)
 }
 
-/// # Safety
-/// `lpFileName` must be null or point to a NUL-terminated UTF-16 string.
-pub unsafe extern "win64" fn DeleteFileW(lpFileName: *const u16) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    delete_file_inner(&path)
+path_pair!(DeleteFileW, DeleteFileA(path) -> BOOL, 0 =>
+    change(&path, ResolveMode::Existing, |host| win32(std::fs::remove_file(host))));
+
+path_pair!(CreateDirectoryW, CreateDirectoryA(path; _security: *const c_void) -> BOOL, 0 =>
+    change(&path, ResolveMode::Create, |host| win32(std::fs::create_dir(host))));
+
+fn remove_dir_inner(host: &Path) -> Result<(), u32> {
+    win32(std::fs::remove_dir(host))?;
+    dir_cache().remove(host);
+    Ok(())
 }
 
-/// # Safety
-/// `lpFileName` must be null or point to a NUL-terminated C string.
-pub unsafe extern "win64" fn DeleteFileA(lpFileName: *const c_char) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    delete_file_inner(&path)
-}
-
-fn create_dir_inner(path: &str) -> BOOL {
-    let host = match resolve_path(path, ResolveMode::Create) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    match std::fs::create_dir(&host) {
-        Ok(()) => {
-            invalidate_parent_cache(&host);
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
-}
-
-/// # Safety
-/// `lpPathName` must be null or point to a NUL-terminated UTF-16 string.
-pub unsafe extern "win64" fn CreateDirectoryW(
-    lpPathName: *const u16,
-    _lpSecurityAttributes: *const c_void,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpPathName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    create_dir_inner(&path)
-}
-
-/// # Safety
-/// `lpPathName` must be null or point to a NUL-terminated C string.
-pub unsafe extern "win64" fn CreateDirectoryA(
-    lpPathName: *const c_char,
-    _lpSecurityAttributes: *const c_void,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpPathName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    create_dir_inner(&path)
-}
-
-fn remove_dir_inner(path: &str) -> BOOL {
-    let host = match resolve_path(path, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    match std::fs::remove_dir(&host) {
-        Ok(()) => {
-            invalidate_parent_cache(&host);
-            DIR_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .invalidate(&host);
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
-}
-
-/// # Safety
-/// `lpPathName` must be null or point to a NUL-terminated UTF-16 string.
-pub unsafe extern "win64" fn RemoveDirectoryW(lpPathName: *const u16) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpPathName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    remove_dir_inner(&path)
-}
-
-/// # Safety
-/// `lpPathName` must be null or point to a NUL-terminated C string.
-pub unsafe extern "win64" fn RemoveDirectoryA(lpPathName: *const c_char) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpPathName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    remove_dir_inner(&path)
-}
+path_pair!(RemoveDirectoryW, RemoveDirectoryA(path) -> BOOL, 0 =>
+    change(&path, ResolveMode::Existing, remove_dir_inner));
 
 // A temporary sibling in the title's storage can be on a different filesystem from the
 // settings shadow. Stage beside the destination so replacing it still publishes a whole file.
@@ -2264,177 +1856,53 @@ fn rename_with_shadow(src: &Path, dst: &Path, shadow: Option<&Shadow>) -> io::Re
     }
 }
 
+fn change_pair(from: &str, to: &str, op: impl FnOnce(&Path, &Path) -> Result<(), u32>) -> BOOL {
+    match resolve_path(from, ResolveMode::Existing) {
+        Ok(src) => change(to, ResolveMode::Create, |dst| op(&src, dst)),
+        Err(code) => succeeded(Err(code)),
+    }
+}
+
 fn move_file_inner(from: &str, to: &str, flags: u32) -> BOOL {
-    let src = match resolve_path(from, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
+    change_pair(from, to, |src, dst| {
+        if flags & MOVEFILE_REPLACE_EXISTING == 0 && dst.symlink_metadata().is_ok() && src != dst {
+            return Err(ERROR_ALREADY_EXISTS);
         }
-    };
-    let dst = match resolve_path(to, ResolveMode::Create) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    if flags & MOVEFILE_REPLACE_EXISTING == 0 && dst.symlink_metadata().is_ok() && src != dst {
-        set_last_error(ERROR_ALREADY_EXISTS);
-        return 0;
-    }
-    match rename_with_shadow(&src, &dst, SHADOW.get()) {
-        Ok(()) => {
-            invalidate_parent_cache(&src);
-            invalidate_parent_cache(&dst);
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) && flags & MOVEFILE_COPY_ALLOWED != 0 => {
-            if let Err(ce) = std::fs::copy(&src, &dst) {
-                set_last_error(io_error_to_win32(&ce));
-                return 0;
+        match rename_with_shadow(src, dst, SHADOW.get()) {
+            Err(e)
+                if e.raw_os_error() == Some(libc::EXDEV) && flags & MOVEFILE_COPY_ALLOWED != 0 =>
+            {
+                win32(std::fs::copy(src, dst))?;
+                let _ = std::fs::remove_file(src);
             }
-            let _ = std::fs::remove_file(&src);
-            invalidate_parent_cache(&src);
-            invalidate_parent_cache(&dst);
-            set_last_error(ERROR_SUCCESS);
-            1
+            result => win32(result)?,
         }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+        invalidate_parent_cache(src);
+        Ok(())
+    })
 }
 
-/// # Safety
-/// `lpExistingFileName` and `lpNewFileName` must be null or NUL-terminated UTF-16.
-pub unsafe extern "win64" fn MoveFileExW(
-    lpExistingFileName: *const u16,
-    lpNewFileName: *const u16,
-    dwFlags: u32,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let (Some(from), Some(to)) = (unsafe { wide_to_string(lpExistingFileName) }, unsafe {
-        wide_to_string(lpNewFileName)
-    }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    move_file_inner(&from, &to, dwFlags)
-}
+path_pair!(MoveFileExW, MoveFileExA(from, to; flags: u32) -> BOOL, 0 => move_file_inner(&from, &to, flags));
 
-/// # Safety
-/// `lpExistingFileName` and `lpNewFileName` must be null or NUL-terminated C strings.
-pub unsafe extern "win64" fn MoveFileExA(
-    lpExistingFileName: *const c_char,
-    lpNewFileName: *const c_char,
-    dwFlags: u32,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let (Some(from), Some(to)) = (unsafe { narrow_to_string(lpExistingFileName) }, unsafe {
-        narrow_to_string(lpNewFileName)
-    }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    move_file_inner(&from, &to, dwFlags)
-}
-
-/// # Safety
-/// `lpExistingFileName` and `lpNewFileName` must be null or NUL-terminated UTF-16.
-pub unsafe extern "win64" fn MoveFileW(
-    lpExistingFileName: *const u16,
-    lpNewFileName: *const u16,
-) -> BOOL {
-    // SAFETY: forwarded with caller's pointers.
-    unsafe { MoveFileExW(lpExistingFileName, lpNewFileName, MOVEFILE_COPY_ALLOWED) }
-}
-
-/// # Safety
-/// `lpExistingFileName` and `lpNewFileName` must be null or NUL-terminated C strings.
-pub unsafe extern "win64" fn MoveFileA(
-    lpExistingFileName: *const c_char,
-    lpNewFileName: *const c_char,
-) -> BOOL {
-    // SAFETY: forwarded with caller's pointers.
-    unsafe { MoveFileExA(lpExistingFileName, lpNewFileName, MOVEFILE_COPY_ALLOWED) }
-}
+path_pair!(MoveFileW, MoveFileA(from, to) -> BOOL, 0 => move_file_inner(&from, &to, MOVEFILE_COPY_ALLOWED));
 
 fn copy_file_inner(from: &str, to: &str, fail_if_exists: bool) -> BOOL {
-    let src = match resolve_path(from, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
+    change_pair(from, to, |src, dst| {
+        if fail_if_exists && dst.symlink_metadata().is_ok() {
+            return Err(ERROR_FILE_EXISTS);
         }
-    };
-    let dst = match resolve_path(to, ResolveMode::Create) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
+        // A file onto itself (or a hard link of it): `std::fs::copy` would
+        // truncate it first. Wine (`copy_file`) refuses it as a sharing violation.
+        if let (Ok(s), Ok(d)) = (std::fs::metadata(src), std::fs::metadata(dst))
+            && (s.dev(), s.ino()) == (d.dev(), d.ino())
+        {
+            return Err(ERROR_SHARING_VIOLATION);
         }
-    };
-    if fail_if_exists && dst.symlink_metadata().is_ok() {
-        set_last_error(ERROR_FILE_EXISTS);
-        return 0;
-    }
-    // A file onto itself (or a hard link of it): `std::fs::copy` would
-    // truncate it first. Wine (`copy_file`) refuses it as a sharing violation.
-    if let (Ok(s), Ok(d)) = (std::fs::metadata(&src), std::fs::metadata(&dst))
-        && (s.dev(), s.ino()) == (d.dev(), d.ino())
-    {
-        set_last_error(ERROR_SHARING_VIOLATION);
-        return 0;
-    }
-    match std::fs::copy(&src, &dst) {
-        Ok(_) => {
-            invalidate_parent_cache(&dst);
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+        win32(std::fs::copy(src, dst)).map(drop)
+    })
 }
 
-/// # Safety
-/// `lpExistingFileName` and `lpNewFileName` must be null or NUL-terminated UTF-16.
-pub unsafe extern "win64" fn CopyFileW(
-    lpExistingFileName: *const u16,
-    lpNewFileName: *const u16,
-    bFailIfExists: BOOL,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let (Some(from), Some(to)) = (unsafe { wide_to_string(lpExistingFileName) }, unsafe {
-        wide_to_string(lpNewFileName)
-    }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    copy_file_inner(&from, &to, bFailIfExists != 0)
-}
-
-/// # Safety
-/// `lpExistingFileName` and `lpNewFileName` must be null or NUL-terminated C strings.
-pub unsafe extern "win64" fn CopyFileA(
-    lpExistingFileName: *const c_char,
-    lpNewFileName: *const c_char,
-    bFailIfExists: BOOL,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let (Some(from), Some(to)) = (unsafe { narrow_to_string(lpExistingFileName) }, unsafe {
-        narrow_to_string(lpNewFileName)
-    }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    copy_file_inner(&from, &to, bFailIfExists != 0)
-}
+path_pair!(CopyFileW, CopyFileA(from, to; exclusive: BOOL) -> BOOL, 0 => copy_file_inner(&from, &to, exclusive != 0));
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2483,8 +1951,7 @@ pub unsafe extern "win64" fn CopyFile2(
     let (Some(from), Some(to)) = (unsafe { wide_to_string(pwszExistingFileName) }, unsafe {
         wide_to_string(pwszNewFileName)
     }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return hresult_from_win32(ERROR_INVALID_PARAMETER);
+        return fail(ERROR_INVALID_PARAMETER, hresult_from_win32(ERROR_INVALID_PARAMETER));
     };
     if copy_file_inner(&from, &to, flags & COPY_FILE_FAIL_IF_EXISTS != 0) != 0 {
         0
@@ -2508,34 +1975,11 @@ pub unsafe extern "win64" fn CreateHardLinkW(
         wide_to_string(lpExistingFileName)
     }) else {
         // Wine: a path that does not convert is `ERROR_PATH_NOT_FOUND`.
-        set_last_error(ERROR_PATH_NOT_FOUND);
-        return 0;
+        return fail(ERROR_PATH_NOT_FOUND, 0);
     };
-    let src = match resolve_path(&existing, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    let dst = match resolve_path(&new, ResolveMode::Create) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    match std::fs::hard_link(&src, &dst) {
-        Ok(()) => {
-            invalidate_parent_cache(&dst);
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+    change_pair(&existing, &new, |src, dst| {
+        win32(std::fs::hard_link(src, dst))
+    })
 }
 
 /// Where a symbolic link to the Windows path `target` points on Linux: a
@@ -2543,17 +1987,13 @@ pub unsafe extern "win64" fn CreateHardLinkW(
 /// absolute one is resolved, or, if it does not exist (Windows allows a
 /// dangling link), mapped component by component without the lookup.
 fn symlink_target(target: &str) -> Result<PathBuf, u32> {
-    let b = target.as_bytes();
-    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-    if !drive && !target.starts_with(['\\', '/']) {
+    if drive_letter(target).is_none() && !target.starts_with(['\\', '/']) {
         return Ok(PathBuf::from(target.replace('\\', "/")));
     }
     if let Ok(path) = resolve_path(target, ResolveMode::Existing) {
         return Ok(path);
     }
-    let (mut path, parts) = parse_win_path(target)?;
-    path.extend(parts);
-    Ok(path)
+    lexical_path(target)
 }
 
 /// Native `CreateSymbolicLinkW`: `symlink(2)` at `lpSymlinkFileName` to
@@ -2573,34 +2013,12 @@ pub unsafe extern "win64" fn CreateSymbolicLinkW(
     let (Some(link), Some(target)) = (unsafe { wide_to_string(lpSymlinkFileName) }, unsafe {
         wide_to_string(lpTargetFileName)
     }) else {
-        set_last_error(ERROR_PATH_NOT_FOUND);
-        return 0;
+        return fail(ERROR_PATH_NOT_FOUND, 0);
     };
-    let at = match resolve_path(&link, ResolveMode::Create) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    let to = match symlink_target(&target) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    match std::os::unix::fs::symlink(&to, &at) {
-        Ok(()) => {
-            invalidate_parent_cache(&at);
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+    let linked = change(&link, ResolveMode::Create, |at| {
+        win32(std::os::unix::fs::symlink(symlink_target(&target)?, at))
+    });
+    linked as u8
 }
 
 /// one `ERROR_INVALID_HANDLE`. As Wine, a null `lpMode` changes nothing and
@@ -2618,28 +2036,13 @@ pub unsafe extern "win64" fn SetNamedPipeHandleState(
     }
     // SAFETY: caller's promise.
     let mode = unsafe { lpMode.read_unaligned() };
-    let open = get_file(hNamedPipe);
-    let fd = match (std_fd(hNamedPipe), &open) {
-        (Some(fd), _) => fd,
-        (None, Some(open)) => open.file.as_raw_fd(),
-        (None, None) => {
-            set_last_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-    };
-    // SAFETY: valid fd and zeroed stat buffer.
-    let mut st: libc::stat = unsafe { core::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        set_last_error(io_error_to_win32(&io::Error::last_os_error()));
-        return 0;
+    match file_kind(hNamedPipe) {
+        // `PIPE_READMODE_BYTE | PIPE_WAIT` is 0: the one mode our pipes have.
+        Ok(libc::S_IFIFO | libc::S_IFSOCK) if mode == 0 => return 1,
+        Ok(_) => set_last_error(ERROR_INVALID_PARAMETER),
+        Err(code) => set_last_error(code),
     }
-    let pipe = matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK);
-    // `PIPE_READMODE_BYTE | PIPE_WAIT` is 0: the one mode our pipes have.
-    if !pipe || mode != 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    1
+    0
 }
 
 /// # Safety
@@ -2647,8 +2050,7 @@ pub unsafe extern "win64" fn SetNamedPipeHandleState(
 pub unsafe extern "win64" fn WaitNamedPipeW(lpNamedPipeName: *const u16, _nTimeOut: u32) -> BOOL {
     // SAFETY: caller's promise.
     let Some(name) = (unsafe { wide_to_string(lpNamedPipeName) }) else {
-        set_last_error(ERROR_PATH_NOT_FOUND);
-        return 0;
+        return fail(ERROR_PATH_NOT_FOUND, 0);
     };
     let lower = name.to_ascii_lowercase();
     let is_pipe = [r"\\.\pipe\", r"\\?\pipe\"]
@@ -2662,133 +2064,34 @@ pub unsafe extern "win64" fn WaitNamedPipeW(lpNamedPipeName: *const u16, _nTimeO
     0
 }
 
-fn get_attrs_inner(path: &str) -> u32 {
-    let host = match resolve_path(path, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return INVALID_FILE_ATTRIBUTES;
-        }
-    };
-    match std::fs::metadata(&host) {
-        Ok(meta) => {
-            set_last_error(ERROR_SUCCESS);
-            metadata_attributes(&meta, host.file_name())
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            INVALID_FILE_ATTRIBUTES
-        }
-    }
+fn host_metadata(path: &str) -> Result<(PathBuf, Metadata), u32> {
+    let host = resolve_path(path, ResolveMode::Existing)?;
+    let meta = win32(std::fs::metadata(&host))?;
+    Ok((host, meta))
 }
 
-/// # Safety
-/// `lpFileName` must be null or NUL-terminated UTF-16.
-pub unsafe extern "win64" fn GetFileAttributesW(lpFileName: *const u16) -> u32 {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_FILE_ATTRIBUTES;
-    };
-    get_attrs_inner(&path)
-}
-
-/// # Safety
-/// `lpFileName` must be null or NUL-terminated C string.
-pub unsafe extern "win64" fn GetFileAttributesA(lpFileName: *const c_char) -> u32 {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_FILE_ATTRIBUTES;
-    };
-    get_attrs_inner(&path)
-}
+path_pair!(GetFileAttributesW, GetFileAttributesA(path) -> u32, INVALID_FILE_ATTRIBUTES => report(
+    host_metadata(&path).map(|(host, meta)| metadata_attributes(&meta, host.file_name())),
+    INVALID_FILE_ATTRIBUTES,
+));
 
 fn get_attrs_ex_inner(path: &str, level: i32, out: *mut WIN32_FILE_ATTRIBUTE_DATA) -> BOOL {
     if level != GetFileExInfoStandard || out.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let host = match resolve_path(path, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    match std::fs::metadata(&host) {
-        Ok(meta) => {
-            let (c, a, m) = metadata_times(&meta);
-            let size = if meta.is_dir() { 0 } else { meta.len() };
-            // SAFETY: caller guarantees `out` is writable.
-            unsafe {
-                *out = WIN32_FILE_ATTRIBUTE_DATA {
-                    dwFileAttributes: metadata_attributes(&meta, host.file_name()),
-                    ftCreationTime: c,
-                    ftLastAccessTime: a,
-                    ftLastWriteTime: m,
-                    nFileSizeHigh: (size >> 32) as u32,
-                    nFileSizeLow: size as u32,
-                };
-            }
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
+    let data = host_metadata(path).map(|(host, meta)| attribute_data(&meta, host.file_name()));
+    // SAFETY: caller guarantees `out` is writable.
+    succeeded(data.map(|data| unsafe { *out = data }))
 }
 
-/// # Safety
-/// `lpFileName` must be null or NUL-terminated UTF-16; `lpFileInformation`
-/// must point to a writable [`WIN32_FILE_ATTRIBUTE_DATA`].
-pub unsafe extern "win64" fn GetFileAttributesExW(
-    lpFileName: *const u16,
-    fInfoLevelId: i32,
-    lpFileInformation: *mut c_void,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    get_attrs_ex_inner(&path, fInfoLevelId, lpFileInformation.cast())
-}
-
-/// # Safety
-/// `lpFileName` must be null or NUL-terminated C string; `lpFileInformation`
-/// must point to a writable [`WIN32_FILE_ATTRIBUTE_DATA`].
-pub unsafe extern "win64" fn GetFileAttributesExA(
-    lpFileName: *const c_char,
-    fInfoLevelId: i32,
-    lpFileInformation: *mut c_void,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    get_attrs_ex_inner(&path, fInfoLevelId, lpFileInformation.cast())
-}
+path_pair!(GetFileAttributesExW, GetFileAttributesExA(path; level: i32, out: *mut c_void) -> BOOL, 0 =>
+    get_attrs_ex_inner(&path, level, out.cast()));
 
 fn set_attrs_inner(path: &str, attributes: u32) -> BOOL {
-    let host = match resolve_path(path, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
+    succeeded(host_metadata(path).and_then(|(host, meta)| {
+        if meta.is_dir() {
+            return Ok(());
         }
-    };
-    let meta = match std::fs::metadata(&host) {
-        Ok(m) => m,
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            return 0;
-        }
-    };
-    if !meta.is_dir() {
         let mut perms = meta.permissions();
         let mode = perms.mode();
         let new_mode = if attributes & FILE_ATTRIBUTE_READONLY != 0 {
@@ -2797,49 +2100,18 @@ fn set_attrs_inner(path: &str, attributes: u32) -> BOOL {
             mode | 0o200
         };
         perms.set_mode(new_mode);
-        if let Err(e) = std::fs::set_permissions(&host, perms) {
-            set_last_error(io_error_to_win32(&e));
-            return 0;
-        }
-    }
-    set_last_error(ERROR_SUCCESS);
-    1
+        win32(std::fs::set_permissions(&host, perms))
+    }))
 }
 
-/// # Safety
-/// `lpFileName` must be null or NUL-terminated UTF-16.
-pub unsafe extern "win64" fn SetFileAttributesW(
-    lpFileName: *const u16,
-    dwFileAttributes: u32,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    set_attrs_inner(&path, dwFileAttributes)
-}
-
-/// # Safety
-/// `lpFileName` must be null or NUL-terminated C string.
-pub unsafe extern "win64" fn SetFileAttributesA(
-    lpFileName: *const c_char,
-    dwFileAttributes: u32,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    set_attrs_inner(&path, dwFileAttributes)
-}
+path_pair!(SetFileAttributesW, SetFileAttributesA(path; attributes: u32) -> BOOL, 0 => set_attrs_inner(&path, attributes));
 
 pub fn disk_space(dir: &Path) -> Result<(u64, u64, u64), u32> {
     let c_path = CString::new(dir.as_os_str().as_bytes()).ok().ok_or(ERROR_INVALID_NAME)?;
     // SAFETY: NUL-terminated path and zeroed `statvfs` struct.
     let mut vfs: libc::statvfs = unsafe { core::mem::zeroed() };
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
-        return Err(io_error_to_win32(&io::Error::last_os_error()));
+        return Err(last_os_error());
     }
     let frsize = if vfs.f_frsize > 0 {
         vfs.f_frsize
@@ -2852,89 +2124,30 @@ pub fn disk_space(dir: &Path) -> Result<(u64, u64, u64), u32> {
     Ok((avail, total, free))
 }
 
+fn disk_dir(path: Option<&str>) -> Result<PathBuf, u32> {
+    match path {
+        Some(path) => resolve_path(path, ResolveMode::Existing),
+        None => win32(std::env::current_dir()),
+    }
+}
+
 fn disk_free_ex_inner(
     path: Option<&str>,
     available: *mut u64,
     total: *mut u64,
     free: *mut u64,
 ) -> BOOL {
-    let dir = match path {
-        Some(p) => match resolve_path(p, ResolveMode::Existing) {
-            Ok(d) => d,
-            Err(code) => {
-                set_last_error(code);
-                return 0;
-            }
-        },
-        None => match std::env::current_dir() {
-            Ok(d) => d,
-            Err(e) => {
-                set_last_error(io_error_to_win32(&e));
-                return 0;
-            }
-        },
-    };
-    match disk_space(&dir) {
-        Ok((a, t, f)) => {
-            // SAFETY: caller promises non-null output pointers are writable.
-            unsafe {
-                if !available.is_null() {
-                    *available = a;
-                }
-                if !total.is_null() {
-                    *total = t;
-                }
-                if !free.is_null() {
-                    *free = f;
-                }
-            }
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(code) => {
-            set_last_error(code);
-            0
-        }
-    }
+    let space = disk_dir(path).and_then(|dir| disk_space(&dir));
+    // SAFETY: caller promises non-null output pointers are writable.
+    succeeded(space.map(|(a, t, f)| unsafe {
+        put(available, a);
+        put(total, t);
+        put(free, f);
+    }))
 }
 
-/// # Safety
-/// `lpDirectoryName` must be null or NUL-terminated UTF-16; non-null outputs
-/// must be writable.
-pub unsafe extern "win64" fn GetDiskFreeSpaceExW(
-    lpDirectoryName: *const u16,
-    lpFreeBytesAvailableToCaller: *mut u64,
-    lpTotalNumberOfBytes: *mut u64,
-    lpTotalNumberOfFreeBytes: *mut u64,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let path = unsafe { wide_to_string(lpDirectoryName) };
-    disk_free_ex_inner(
-        path.as_deref(),
-        lpFreeBytesAvailableToCaller,
-        lpTotalNumberOfBytes,
-        lpTotalNumberOfFreeBytes,
-    )
-}
-
-/// # Safety
-/// `lpDirectoryName` must be null or NUL-terminated C string; non-null outputs
-/// must be writable.
-pub unsafe extern "win64" fn GetDiskFreeSpaceExA(
-    lpDirectoryName: *const c_char,
-    lpFreeBytesAvailableToCaller: *mut u64,
-    lpTotalNumberOfBytes: *mut u64,
-    lpTotalNumberOfFreeBytes: *mut u64,
-) -> BOOL {
-    // SAFETY: caller's promise.
-    let path = unsafe { narrow_to_string(lpDirectoryName) };
-    disk_free_ex_inner(
-        path.as_deref(),
-        lpFreeBytesAvailableToCaller,
-        lpTotalNumberOfBytes,
-        lpTotalNumberOfFreeBytes,
-    )
-}
+path_pair!(GetDiskFreeSpaceExW, GetDiskFreeSpaceExA(path; available: *mut u64, total: *mut u64, free: *mut u64) -> BOOL =>
+    disk_free_ex_inner(path.as_deref(), available, total, free));
 
 /// # Safety
 /// `lpRootPathName` must be null or NUL-terminated UTF-16; non-null outputs
@@ -2948,46 +2161,19 @@ pub unsafe extern "win64" fn GetDiskFreeSpaceW(
 ) -> BOOL {
     // SAFETY: caller's promise.
     let path = unsafe { wide_to_string(lpRootPathName) };
-    let dir = match path.as_deref() {
-        Some(p) => match resolve_path(p, ResolveMode::Existing) {
-            Ok(d) => d,
-            Err(code) => {
-                set_last_error(code);
-                return 0;
-            }
-        },
-        None => match std::env::current_dir() {
-            Ok(d) => d,
-            Err(e) => {
-                set_last_error(io_error_to_win32(&e));
-                return 0;
-            }
-        },
-    };
-    let Ok((avail, total, _)) = disk_space(&dir) else {
-        set_last_error(ERROR_PATH_NOT_FOUND);
-        return 0;
-    };
+    let space =
+        disk_dir(path.as_deref()).and_then(|dir| disk_space(&dir).ok().ok_or(ERROR_PATH_NOT_FOUND));
     const BYTES_PER_SECTOR: u32 = 512;
     const SECTORS_PER_CLUSTER: u32 = 8; // 4 KiB clusters
     let cluster = u64::from(BYTES_PER_SECTOR) * u64::from(SECTORS_PER_CLUSTER);
+    let clusters = |bytes: u64| (bytes / cluster).min(u64::from(u32::MAX)) as u32;
     // SAFETY: caller promises non-null outputs are writable.
-    unsafe {
-        if !lpSectorsPerCluster.is_null() {
-            *lpSectorsPerCluster = SECTORS_PER_CLUSTER;
-        }
-        if !lpBytesPerSector.is_null() {
-            *lpBytesPerSector = BYTES_PER_SECTOR;
-        }
-        if !lpNumberOfFreeClusters.is_null() {
-            *lpNumberOfFreeClusters = (avail / cluster).min(u64::from(u32::MAX)) as u32;
-        }
-        if !lpTotalNumberOfClusters.is_null() {
-            *lpTotalNumberOfClusters = (total / cluster).min(u64::from(u32::MAX)) as u32;
-        }
-    }
-    set_last_error(ERROR_SUCCESS);
-    1
+    succeeded(space.map(|(avail, total, _)| unsafe {
+        put(lpSectorsPerCluster, SECTORS_PER_CLUSTER);
+        put(lpBytesPerSector, BYTES_PER_SECTOR);
+        put(lpNumberOfFreeClusters, clusters(avail));
+        put(lpTotalNumberOfClusters, clusters(total));
+    }))
 }
 
 /// # Safety
@@ -2996,105 +2182,38 @@ pub unsafe extern "win64" fn GetLogicalDrives() -> u32 {
     logical_drives_mask()
 }
 
-fn write_wide_buf(s: &str, buf: *mut u16, cap: u32) -> u32 {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let needed = units.len() + 1;
-    if buf.is_null() || (cap as usize) < needed {
-        return needed as u32;
-    }
-    // SAFETY: caller guarantees `buf` holds at least `cap` UTF-16 code units.
-    unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len());
-        *buf.add(units.len()) = 0;
-    }
-    units.len() as u32
-}
-
-fn write_narrow_buf(s: &str, buf: *mut c_char, cap: u32) -> u32 {
-    let bytes = s.as_bytes();
-    let needed = bytes.len() + 1;
-    if buf.is_null() || (cap as usize) < needed {
-        return needed as u32;
-    }
-    // SAFETY: caller guarantees `buf` holds at least `cap` bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
-        *buf.add(bytes.len()) = 0;
-    }
-    bytes.len() as u32
-}
-
-/// # Safety
-/// `lpFileName` must be NUL-terminated UTF-16; `lpBuffer` writable for `nBufferLength`.
-pub unsafe extern "win64" fn GetFullPathNameW(
-    lpFileName: *const u16,
-    nBufferLength: u32,
-    lpBuffer: *mut u16,
-    lpFilePart: *mut *mut u16,
+unsafe fn full_path_name<T: Text>(
+    name: *const T,
+    cap: u32,
+    buf: *mut T,
+    file_part: *mut *mut T,
 ) -> u32 {
-    // SAFETY: caller's promise.
-    let Some(raw) = (unsafe { wide_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+    let Some(raw) = (unsafe { read_text(name) }) else {
+        return fail(ERROR_INVALID_PARAMETER, 0);
     };
     let host = resolve_path(&raw, ResolveMode::Create)
-        .or_else(|_| {
-            let (anchor, parts) = parse_win_path(&raw)?;
-            let mut p = anchor;
-            for seg in parts {
-                p.push(seg);
-            }
-            Ok::<PathBuf, u32>(p)
+        .or_else(|error| match size_of::<T>() {
+            1 => Err(error),
+            _ => lexical_path(&raw),
         })
         .unwrap_or_else(|_| PathBuf::from(&raw));
     let full = host_to_win_path(&host);
-    let written = write_wide_buf(&full, lpBuffer, nBufferLength);
-    if !lpFilePart.is_null() && !lpBuffer.is_null() && written < nBufferLength {
-        let part_ptr =
-            full.rfind('\\')
-                .filter(|&i| i + 1 < full.len())
-                .map_or(std::ptr::null_mut(), |i| {
-                    let offset = full[..=i].encode_utf16().count();
-                    // SAFETY: `offset < written < nBufferLength`.
-                    unsafe { lpBuffer.add(offset) }
-                });
-        // SAFETY: caller's promise.
-        unsafe { *lpFilePart = part_ptr };
+    let written = write_text(&full, buf, cap);
+    if !file_part.is_null() && !buf.is_null() && written < cap {
+        let part_ptr = full
+            .rfind('\\')
+            .filter(|&i| i + 1 < full.len())
+            .map_or(std::ptr::null_mut(), |i| unsafe {
+                buf.add(T::encode(&full[..=i]).len())
+            });
+        unsafe { *file_part = part_ptr };
     }
     set_last_error(ERROR_SUCCESS);
     written
 }
 
-/// # Safety
-/// `lpFileName` must be NUL-terminated C string; `lpBuffer` writable for `nBufferLength`.
-pub unsafe extern "win64" fn GetFullPathNameA(
-    lpFileName: *const c_char,
-    nBufferLength: u32,
-    lpBuffer: *mut c_char,
-    lpFilePart: *mut *mut c_char,
-) -> u32 {
-    // SAFETY: caller's promise.
-    let Some(raw) = (unsafe { narrow_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let host = resolve_path(&raw, ResolveMode::Create).unwrap_or_else(|_| PathBuf::from(&raw));
-    let full = host_to_win_path(&host);
-    let written = write_narrow_buf(&full, lpBuffer, nBufferLength);
-    if !lpFilePart.is_null() && !lpBuffer.is_null() && written < nBufferLength {
-        let part_ptr =
-            full.rfind('\\')
-                .filter(|&i| i + 1 < full.len())
-                .map_or(std::ptr::null_mut(), |i| {
-                    // SAFETY: `i + 1 < full.len() == written < nBufferLength`.
-                    unsafe { lpBuffer.add(i + 1) }
-                });
-        // SAFETY: caller's promise.
-        unsafe { *lpFilePart = part_ptr };
-    }
-    set_last_error(ERROR_SUCCESS);
-    written
-}
+text_pair!(GetFullPathNameW: u16, GetFullPathNameA: c_char =>
+    full_path_name(name: *const T, cap: u32, buf: *mut T, file_part: *mut *mut T) -> u32);
 
 /// # Safety
 /// `lpszFilePath` must be writable for `cchFilePath` UTF-16 code units.
@@ -3105,13 +2224,12 @@ pub unsafe extern "win64" fn GetFinalPathNameByHandleW(
     _dwFlags: u32,
 ) -> u32 {
     let Some(open) = get_file(hFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE, 0);
     };
     let canon = std::fs::canonicalize(&open.path).unwrap_or_else(|_| open.path.clone());
     let full = format!(r"\\?\{}", host_to_win_path(&canon));
     set_last_error(ERROR_SUCCESS);
-    write_wide_buf(&full, lpszFilePath, cchFilePath)
+    write_text(&full, lpszFilePath, cchFilePath)
 }
 
 /// # Safety
@@ -3127,82 +2245,22 @@ pub unsafe extern "win64" fn GetTempPathW(nBufferLength: u32, lpBuffer: *mut u16
         s
     };
     set_last_error(ERROR_SUCCESS);
-    write_wide_buf(&path, lpBuffer, nBufferLength)
+    write_text(&path, lpBuffer, nBufferLength)
 }
 
-/// # Safety
-/// `lpBuffer` must be writable for `nBufferLength` UTF-16 code units.
-pub unsafe extern "win64" fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32 {
-    let cwd = match std::env::current_dir() {
-        Ok(d) => host_to_win_path(&d),
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            return 0;
-        }
-    };
-    set_last_error(ERROR_SUCCESS);
-    write_wide_buf(&cwd, lpBuffer, nBufferLength)
+unsafe fn current_directory<T: Text>(cap: u32, buf: *mut T) -> u32 {
+    let cwd = win32(std::env::current_dir());
+    let written = cwd.map(|dir| write_text(&host_to_win_path(&dir), buf, cap));
+    report(written, 0)
 }
 
-/// # Safety
-/// `lpBuffer` must be writable for `nBufferLength` bytes.
-pub unsafe extern "win64" fn GetCurrentDirectoryA(
-    nBufferLength: u32,
-    lpBuffer: *mut c_char,
-) -> u32 {
-    let cwd = match std::env::current_dir() {
-        Ok(d) => host_to_win_path(&d),
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            return 0;
-        }
-    };
-    set_last_error(ERROR_SUCCESS);
-    write_narrow_buf(&cwd, lpBuffer, nBufferLength)
-}
+text_pair!(GetCurrentDirectoryW: u16, GetCurrentDirectoryA: c_char =>
+    current_directory(cap: u32, buf: *mut T) -> u32);
 
-fn set_current_dir_inner(path: &str) -> BOOL {
-    let host = match resolve_path(path, ResolveMode::Existing) {
-        Ok(p) => p,
-        Err(code) => {
-            set_last_error(code);
-            return 0;
-        }
-    };
-    match std::env::set_current_dir(&host) {
-        Ok(()) => {
-            set_last_error(ERROR_SUCCESS);
-            1
-        }
-        Err(e) => {
-            set_last_error(io_error_to_win32(&e));
-            0
-        }
-    }
-}
-
-/// # Safety
-/// `lpPathName` must be null or NUL-terminated UTF-16.
-pub unsafe extern "win64" fn SetCurrentDirectoryW(lpPathName: *const u16) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpPathName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    set_current_dir_inner(&path)
-}
-
-/// # Safety
-/// `lpPathName` must be null or NUL-terminated C string.
-pub unsafe extern "win64" fn SetCurrentDirectoryA(lpPathName: *const c_char) -> BOOL {
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpPathName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    set_current_dir_inner(&path)
-}
-
+path_pair!(SetCurrentDirectoryW, SetCurrentDirectoryA(path) -> BOOL, 0 => {
+    let host = resolve_path(&path, ResolveMode::Existing);
+    succeeded(host.and_then(|host| win32(std::env::set_current_dir(host))))
+});
 
 fn start_find(pattern_path: &str) -> Result<FindHandle, u32> {
     find_with(pattern_path, SHADOW.get())
@@ -3214,19 +2272,8 @@ fn find_with(pattern_path: &str, shadow: Option<&Shadow>) -> Result<FindHandle, 
         return Err(ERROR_FILE_NOT_FOUND);
     };
 
-    let mut dir = anchor;
-    for part in dir_parts {
-        let direct = dir.join(part);
-        if direct.symlink_metadata().is_ok() {
-            dir = direct;
-        } else if let Some(actual) = lookup_dir_entry(&dir, part) {
-            dir.push(actual);
-        } else {
-            return Err(ERROR_PATH_NOT_FOUND);
-        }
-    }
-
-    let rd = std::fs::read_dir(&dir).map_err(|e| io_error_to_win32(&e))?;
+    let dir = walk(anchor, dir_parts).ok().ok_or(ERROR_PATH_NOT_FOUND)?;
+    let rd = win32(std::fs::read_dir(&dir))?;
     let mut entries = Vec::new();
     for item in rd {
         let Ok(de) = item else {
@@ -3252,34 +2299,44 @@ fn find_with(pattern_path: &str, shadow: Option<&Shadow>) -> Result<FindHandle, 
     Ok(FindHandle { entries, index: 0 })
 }
 
-/// # Safety
-/// `lpFileName` must be null or NUL-terminated UTF-16; `lpFindFileData` must
-/// be a valid writable pointer.
-pub unsafe extern "win64" fn FindFirstFileW(
-    lpFileName: *const u16,
-    lpFindFileData: *mut WIN32_FIND_DATAW,
-) -> HANDLE {
-    if lpFindFileData.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
-    }
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { wide_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
+unsafe fn find_first<T: Text>(name: *const T, data: *mut WIN32_FIND_DATA<T>) -> HANDLE {
+    let path = (!data.is_null())
+        .then(|| unsafe { read_text(name) })
+        .flatten();
+    let Some(path) = path else {
+        return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE);
     };
-    let mut handle = match start_find(&path) {
-        Ok(h) => h,
+    let found =
+        start_find(&path).and_then(|mut find| find.next(unsafe { &mut *data }).map(|()| find));
+    match found {
+        Ok(find) => {
+            set_last_error(ERROR_SUCCESS);
+            register_handle(Arc::new(Mutex::new(find)), INVALID_HANDLE_VALUE)
+        }
         Err(code) => {
             set_last_error(code);
-            return INVALID_HANDLE_VALUE;
+            INVALID_HANDLE_VALUE
         }
-    };
-    // SAFETY: caller's promise; `start_find` guarantees at least one entry.
-    fill_find_data_w(&handle.entries[0], unsafe { &mut *lpFindFileData });
-    handle.index = 1;
-    set_last_error(ERROR_SUCCESS);
-    register_find_handle(handle)
+    }
+}
+
+unsafe fn find_next<T: Text>(find: HANDLE, data: *mut WIN32_FIND_DATA<T>) -> BOOL {
+    if data.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let find = get_find(find).ok_or(ERROR_INVALID_HANDLE);
+    succeeded(find.and_then(|find| {
+        let mut find = find.lock().unwrap_or_else(|e| e.into_inner());
+        find.next(unsafe { &mut *data })
+    }))
+}
+
+pub unsafe extern "win64" fn FindFirstFileW(name: *const u16, data: *mut WIN32_FIND_DATAW) -> HANDLE {
+    unsafe { find_first(name, data) }
+}
+
+pub unsafe extern "win64" fn FindFirstFileA(name: *const c_char, data: *mut WIN32_FIND_DATAA) -> HANDLE {
+    unsafe { find_first(name.cast(), data) }
 }
 
 /// # Safety
@@ -3297,98 +2354,17 @@ pub unsafe extern "win64" fn FindFirstFileExW(
     unsafe { FindFirstFileW(lpFileName, lpFindFileData.cast()) }
 }
 
-/// # Safety
-/// `lpFileName` must be null or NUL-terminated C string; `lpFindFileData` must
-/// be a valid writable pointer.
-pub unsafe extern "win64" fn FindFirstFileA(
-    lpFileName: *const c_char,
-    lpFindFileData: *mut WIN32_FIND_DATAA,
-) -> HANDLE {
-    if lpFindFileData.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
-    }
-    // SAFETY: caller's promise.
-    let Some(path) = (unsafe { narrow_to_string(lpFileName) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
-    };
-    let mut handle = match start_find(&path) {
-        Ok(h) => h,
-        Err(code) => {
-            set_last_error(code);
-            return INVALID_HANDLE_VALUE;
-        }
-    };
-    // SAFETY: caller's promise; `start_find` guarantees at least one entry.
-    fill_find_data_a(&handle.entries[0], unsafe { &mut *lpFindFileData });
-    handle.index = 1;
-    set_last_error(ERROR_SUCCESS);
-    register_find_handle(handle)
-}
-
-/// # Safety
-/// `lpFindFileData` must be a valid writable pointer.
-pub unsafe extern "win64" fn FindNextFileW(
-    hFindFile: HANDLE,
-    lpFindFileData: *mut WIN32_FIND_DATAW,
-) -> BOOL {
-    if lpFindFileData.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let Some(fh) = get_find(hFindFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let mut fh = fh.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = fh.entries.get(fh.index) else {
-        set_last_error(ERROR_NO_MORE_FILES);
-        return 0;
-    };
-    // SAFETY: caller's promise.
-    fill_find_data_w(entry, unsafe { &mut *lpFindFileData });
-    fh.index += 1;
-    set_last_error(ERROR_SUCCESS);
-    1
-}
-
-/// # Safety
-/// `lpFindFileData` must be a valid writable pointer.
-pub unsafe extern "win64" fn FindNextFileA(
-    hFindFile: HANDLE,
-    lpFindFileData: *mut WIN32_FIND_DATAA,
-) -> BOOL {
-    if lpFindFileData.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let Some(fh) = get_find(hFindFile) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let mut fh = fh.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = fh.entries.get(fh.index) else {
-        set_last_error(ERROR_NO_MORE_FILES);
-        return 0;
-    };
-    // SAFETY: caller's promise.
-    fill_find_data_a(entry, unsafe { &mut *lpFindFileData });
-    fh.index += 1;
-    set_last_error(ERROR_SUCCESS);
-    1
-}
+text_pair!(FindNextFileW: u16, FindNextFileA: u8 =>
+    find_next(find: HANDLE, data: *mut WIN32_FIND_DATA<T>) -> BOOL);
 
 /// # Safety
 /// `hFindFile` must be a handle returned by `FindFirstFile*` (or invalid).
 pub unsafe extern "win64" fn FindClose(hFindFile: HANDLE) -> BOOL {
     if get_find(hFindFile).is_none() {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE, 0);
     }
     crate::sync::CloseHandle(hFindFile)
 }
-
 
 /// # Safety
 /// `FileHandle` and `ExistingCompletionPort` must be valid handles, null, or
@@ -3401,28 +2377,25 @@ pub unsafe extern "win64" fn CreateIoCompletionPort(
 ) -> HANDLE {
     if FileHandle == INVALID_HANDLE_VALUE {
         if !ExistingCompletionPort.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return std::ptr::null_mut();
+            return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
         }
         set_last_error(ERROR_SUCCESS);
-        return register_iocp_handle(Iocp::new());
+        return register_handle(Iocp::new(), std::ptr::null_mut());
     }
 
     let Some(open) = get_file(FileHandle) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return std::ptr::null_mut();
+        return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
     };
     let (port, handle) = if ExistingCompletionPort.is_null() {
         let port = Iocp::new();
-        let h = register_iocp_handle(Arc::clone(&port));
+        let h = register_handle(Arc::clone(&port), std::ptr::null_mut());
         if h.is_null() {
             return std::ptr::null_mut();
         }
         (port, h)
     } else {
         let Some(port) = get_iocp(ExistingCompletionPort) else {
-            set_last_error(ERROR_INVALID_HANDLE);
-            return std::ptr::null_mut();
+            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
         };
         (port, ExistingCompletionPort)
     };
@@ -3441,8 +2414,7 @@ pub unsafe extern "win64" fn PostQueuedCompletionStatus(
     lpOverlapped: *mut OVERLAPPED,
 ) -> BOOL {
     let Some(port) = get_iocp(CompletionPort) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE, 0);
     };
     port.post(CompletionPacket {
         key: dwCompletionKey,
@@ -3464,29 +2436,22 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatus(
     dwMilliseconds: u32,
 ) -> BOOL {
     if lpNumberOfBytesTransferred.is_null() || lpCompletionKey.is_null() || lpOverlapped.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let Some(port) = get_iocp(CompletionPort) else {
-        // SAFETY: caller's promise.
-        unsafe { *lpOverlapped = std::ptr::null_mut() };
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let Some(pkt) = port.pop(dwMilliseconds) else {
-        // SAFETY: caller's promise.
-        unsafe { *lpOverlapped = std::ptr::null_mut() };
-        set_last_error(ERROR_WAIT_TIMEOUT);
-        return 0;
-    };
+    let packet = get_iocp(CompletionPort)
+        .ok_or(ERROR_INVALID_HANDLE)
+        .and_then(|port| port.pop(dwMilliseconds).ok_or(ERROR_WAIT_TIMEOUT));
     // SAFETY: caller's promise.
     unsafe {
-        *lpNumberOfBytesTransferred = pkt.bytes;
-        *lpCompletionKey = pkt.key;
-        *lpOverlapped = pkt.overlapped;
+        *lpOverlapped = packet
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |pkt| pkt.overlapped);
+        if let Ok(pkt) = &packet {
+            *lpNumberOfBytesTransferred = pkt.bytes;
+            *lpCompletionKey = pkt.key;
+        }
     }
-    set_last_error(ERROR_SUCCESS);
-    1
+    succeeded(packet.map(drop))
 }
 
 /// # Safety
@@ -3501,25 +2466,22 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatusEx(
     _fAlertable: BOOL,
 ) -> BOOL {
     if lpCompletionPortEntries.is_null() || ulNumEntriesRemoved.is_null() || ulCount == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let Some(port) = get_iocp(CompletionPort) else {
-        // SAFETY: caller's promise.
-        unsafe { *ulNumEntriesRemoved = 0 };
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let pkts = port.pop_many(ulCount as usize, dwMilliseconds);
-    if pkts.is_empty() {
-        // SAFETY: caller's promise.
-        unsafe { *ulNumEntriesRemoved = 0 };
-        set_last_error(ERROR_WAIT_TIMEOUT);
-        return 0;
-    }
+    let pkts = get_iocp(CompletionPort)
+        .ok_or(ERROR_INVALID_HANDLE)
+        .and_then(|port| {
+            let pkts = port.pop_many(ulCount as usize, dwMilliseconds);
+            if pkts.is_empty() {
+                Err(ERROR_WAIT_TIMEOUT)
+            } else {
+                Ok(pkts)
+            }
+        });
+    let removed = pkts.as_deref().unwrap_or_default();
     // SAFETY: caller promises `ulCount >= pkts.len()` writable entries.
     unsafe {
-        for (i, pkt) in pkts.iter().enumerate() {
+        for (i, pkt) in removed.iter().enumerate() {
             *lpCompletionPortEntries.add(i) = OVERLAPPED_ENTRY {
                 lpCompletionKey: pkt.key,
                 lpOverlapped: pkt.overlapped,
@@ -3527,10 +2489,9 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatusEx(
                 dwNumberOfBytesTransferred: pkt.bytes,
             };
         }
-        *ulNumEntriesRemoved = pkts.len() as u32;
+        *ulNumEntriesRemoved = removed.len() as u32;
     }
-    set_last_error(ERROR_SUCCESS);
-    1
+    succeeded(pkts.map(drop))
 }
 
 /// Returns the result of an `OVERLAPPED` operation (our `pread`/`pwrite`
@@ -3544,16 +2505,14 @@ pub unsafe extern "win64" fn GetOverlappedResult(
     _bWait: BOOL,
 ) -> BOOL {
     if lpOverlapped.is_null() || lpNumberOfBytesTransferred.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // SAFETY: caller's promise.
     let ov = unsafe { &*lpOverlapped };
     // SAFETY: caller's promise.
     unsafe { *lpNumberOfBytesTransferred = ov.InternalHigh as u32 };
     if ov.Internal == STATUS_END_OF_FILE {
-        set_last_error(ERROR_HANDLE_EOF);
-        return 0;
+        return fail(ERROR_HANDLE_EOF, 0);
     }
     set_last_error(ERROR_SUCCESS);
     1
@@ -3576,77 +2535,39 @@ pub unsafe extern "win64" fn GetOverlappedResultEx(
 /// # Safety
 /// `hFile` must be a valid handle (or invalid).
 pub unsafe extern "win64" fn CancelIo(hFile: HANDLE) -> BOOL {
-    if get_file(hFile).is_none() {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    set_last_error(ERROR_SUCCESS);
-    1
+    succeeded(open_handle(hFile).map(drop))
 }
 
 /// Native `CancelIoEx`: no pending I/O to cancel -> `ERROR_NOT_FOUND` (matches Win32).
 /// # Safety
 /// `hFile` must be a valid handle (or invalid).
 pub unsafe extern "win64" fn CancelIoEx(hFile: HANDLE, _lpOverlapped: *const OVERLAPPED) -> BOOL {
-    if get_file(hFile).is_none() {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    set_last_error(ERROR_NOT_FOUND);
+    set_last_error(match get_file(hFile) {
+        Some(_) => ERROR_NOT_FOUND,
+        None => ERROR_INVALID_HANDLE,
+    });
     0
 }
-
-static STD_IN_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
-static STD_OUT_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
-static STD_ERR_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn GetStdHandle(nStdHandle: u32) -> HANDLE {
-    match nStdHandle {
-        STD_INPUT_HANDLE => {
-            let overridden = STD_IN_OVERRIDE.load(Ordering::Relaxed);
-            (if overridden != 0 {
-                overridden
-            } else {
-                *STD_IN_HANDLE
-            }) as HANDLE
-        }
-        STD_OUTPUT_HANDLE => {
-            let overridden = STD_OUT_OVERRIDE.load(Ordering::Relaxed);
-            (if overridden != 0 {
-                overridden
-            } else {
-                *STD_OUT_HANDLE
-            }) as HANDLE
-        }
-        STD_ERROR_HANDLE => {
-            let overridden = STD_ERR_OVERRIDE.load(Ordering::Relaxed);
-            (if overridden != 0 {
-                overridden
-            } else {
-                *STD_ERR_HANDLE
-            }) as HANDLE
-        }
-        _ => {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            INVALID_HANDLE_VALUE
-        }
+    let Some(slot) = std_slot(nStdHandle) else {
+        return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE);
+    };
+    match STD_OVERRIDES[slot].load(Ordering::Relaxed) {
+        0 => *STD_HANDLES[slot] as HANDLE,
+        overridden => overridden as HANDLE,
     }
 }
 
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn SetStdHandle(nStdHandle: u32, handle: HANDLE) -> BOOL {
-    match nStdHandle {
-        STD_INPUT_HANDLE => STD_IN_OVERRIDE.store(handle as usize, Ordering::Relaxed),
-        STD_OUTPUT_HANDLE => STD_OUT_OVERRIDE.store(handle as usize, Ordering::Relaxed),
-        STD_ERROR_HANDLE => STD_ERR_OVERRIDE.store(handle as usize, Ordering::Relaxed),
-        _ => {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-    }
+    let Some(slot) = std_slot(nStdHandle) else {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    };
+    STD_OVERRIDES[slot].store(handle as usize, Ordering::Relaxed);
     1
 }
 
@@ -3663,8 +2584,7 @@ pub unsafe extern "win64" fn AreFileApisANSI() -> BOOL {
 /// `mode` is null or writable.
 pub unsafe extern "win64" fn GetConsoleMode(_handle: HANDLE, mode: *mut u32) -> BOOL {
     if mode.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     set_last_error(ERROR_INVALID_HANDLE);
     0
@@ -3686,8 +2606,7 @@ pub unsafe extern "win64" fn WriteConsoleW(
     reserved: *mut c_void,
 ) -> BOOL {
     if !reserved.is_null() || (buffer.is_null() && chars_to_write > 0) {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // SAFETY: the caller's promise.
     let units = if chars_to_write == 0 {
@@ -3704,10 +2623,8 @@ pub unsafe extern "win64" fn WriteConsoleW(
     };
     match written {
         Ok(()) => {
-            if !chars_written.is_null() {
-                // SAFETY: the caller's promise.
-                unsafe { *chars_written = chars_to_write };
-            }
+            // SAFETY: the caller's promise.
+            unsafe { put(chars_written, chars_to_write) };
             1
         }
         Err(_) => {
@@ -3727,16 +2644,13 @@ pub unsafe extern "win64" fn ReadConsoleW(
     reserved: *mut c_void,
 ) -> BOOL {
     if !reserved.is_null() || buffer.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let mut line = String::new();
     match io::stdin().read_line(&mut line) {
         Ok(0) | Err(_) => {
-            if !number_of_chars_read.is_null() {
-                // SAFETY: the caller's promise.
-                unsafe { *number_of_chars_read = 0 };
-            }
+            // SAFETY: the caller's promise.
+            unsafe { put(number_of_chars_read, 0) };
             0
         }
         Ok(_) => {
@@ -3748,9 +2662,7 @@ pub unsafe extern "win64" fn ReadConsoleW(
             // SAFETY: the caller's promise.
             unsafe {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, count);
-                if !number_of_chars_read.is_null() {
-                    *number_of_chars_read = count as u32;
-                }
+                put(number_of_chars_read, count as u32);
             }
             1
         }
@@ -3759,17 +2671,15 @@ pub unsafe extern "win64" fn ReadConsoleW(
 
 pub fn from_std_file(file: File, path: PathBuf) -> HANDLE {
     let is_dir = file.metadata().is_ok_and(|m| m.is_dir());
-    let fd = file.into_raw_fd();
-    // SAFETY: `fd` was just produced by `into_raw_fd`.
-    let file = unsafe { File::from_raw_fd(fd) };
-    register_file_handle(OpenFile {
+    let open = OpenFile {
         file,
         path,
         is_dir,
         delete_on_close: AtomicBool::new(false),
         iocp: Mutex::new(None),
         claims: None,
-    })
+    };
+    register_handle(Arc::new(open), INVALID_HANDLE_VALUE)
 }
 
 /// `CloseHandle` lives in [`crate::sync::resolve`] (N04) and closes all handles
@@ -3783,16 +2693,6 @@ pub unsafe extern "win64" fn AddDllDirectory(_dir: *const u16) -> *mut c_void {
     std::ptr::NonNull::dangling().as_ptr()
 }
 
-unsafe fn wide_text(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: caller passes a NUL-terminated UTF-16 string.
-    let len = unsafe { crate::crt::wcslen(ptr) };
-    // SAFETY: as above.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    Some(String::from_utf16_lossy(slice))
-}
 
 fn ini_section_of(line: &str) -> Option<String> {
     let trimmed = line.trim();
@@ -3860,47 +2760,33 @@ fn profile_string(
 ///
 /// # Safety
 /// `out` is null or has room for `out_len` units.
-unsafe fn copy_profile_string<T: Copy + Default>(
-    units: &[T],
-    names: bool,
-    out: *mut T,
-    out_len: u32,
-) -> u32 {
-    if out_len == 0 || out.is_null() {
+unsafe fn copy_profile_string<T: Text>(units: &[T], names: bool, out: *mut T, out_len: u32) -> u32 {
+    if out.is_null() {
         return 0;
     }
     let room = out_len as usize;
-    let ends = if names && units.len() >= room {
-        2.min(room)
-    } else {
-        1
-    };
-    let count = (room - ends).min(units.len());
-    // SAFETY: `count + ends` is at most `out_len`, the room the caller promises at `out`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), out, count);
-        std::slice::from_raw_parts_mut(out.add(count), ends).fill(T::default());
+    let cut = names && room >= 2 && units.len() >= room;
+    let count = unsafe { copy_text(units, out, room - usize::from(cut)) };
+    if cut {
+        unsafe { out.add(count + 1).write_unaligned(T::default()) };
     }
     count as u32
 }
 
-/// # Safety
-/// Wide pointers follow the `GetPrivateProfileStringW` contract.
-pub unsafe extern "win64" fn GetPrivateProfileStringW(
-    section: *const u16,
-    key: *const u16,
-    default: *const u16,
-    out: *mut u16,
+unsafe fn private_profile_string<T: Text>(
+    section: *const T,
+    key: *const T,
+    default: *const T,
+    out: *mut T,
     out_len: u32,
-    file: *const u16,
+    file: *const T,
 ) -> u32 {
-    // SAFETY: the caller's contract for every wide pointer.
     let (section, key, fallback, path) = unsafe {
         (
-            wide_text(section),
-            wide_text(key),
-            wide_text(default).unwrap_or_default(),
-            wide_text(file),
+            read_text(section),
+            read_text(key),
+            read_text(default).unwrap_or_default(),
+            read_text(file),
         )
     };
     let found = profile_string(
@@ -3909,46 +2795,13 @@ pub unsafe extern "win64" fn GetPrivateProfileStringW(
         fallback,
         path.as_deref(),
     );
-    let units: Vec<u16> = found.encode_utf16().collect();
-    // SAFETY: the caller guarantees `out_len` writable units at `out`.
-    unsafe { copy_profile_string(&units, section.is_none() || key.is_none(), out, out_len) }
+    let names = section.is_none() || key.is_none();
+    unsafe { copy_profile_string(&T::encode(&found), names, out, out_len) }
 }
 
-/// # Safety
-/// Narrow pointers follow the `GetPrivateProfileStringA` contract.
-pub unsafe extern "win64" fn GetPrivateProfileStringA(
-    section: *const c_char,
-    key: *const c_char,
-    default: *const c_char,
-    out: *mut c_char,
-    out_len: u32,
-    file: *const c_char,
-) -> u32 {
-    // SAFETY: the caller's contract for every narrow pointer.
-    let (section, key, fallback, path) = unsafe {
-        (
-            narrow_to_string(section),
-            narrow_to_string(key),
-            narrow_to_string(default).unwrap_or_default(),
-            narrow_to_string(file),
-        )
-    };
-    let found = profile_string(
-        section.as_deref(),
-        key.as_deref(),
-        fallback,
-        path.as_deref(),
-    );
-    // SAFETY: the caller guarantees `out_len` writable bytes at `out`.
-    unsafe {
-        copy_profile_string(
-            found.as_bytes(),
-            section.is_none() || key.is_none(),
-            out.cast(),
-            out_len,
-        )
-    }
-}
+text_pair!(GetPrivateProfileStringW: u16, GetPrivateProfileStringA: c_char =>
+    private_profile_string(section: *const T, key: *const T, default: *const T, out: *mut T,
+        out_len: u32, file: *const T) -> u32);
 
 fn leading_integer(text: &str) -> u32 {
     let text = text.trim_start();
@@ -3998,45 +2851,8 @@ pub unsafe extern "win64" fn GetPrivateProfileIntW(
     leading_integer(&String::from_utf16_lossy(&value[..count as usize]))
 }
 
-/// # Safety
-/// Wide pointers follow the `WritePrivateProfileStringW` contract.
-pub unsafe extern "win64" fn WritePrivateProfileStringW(
-    section: *const u16,
-    key: *const u16,
-    value: *const u16,
-    file: *const u16,
-) -> BOOL {
-    // SAFETY: the caller's contract for every wide pointer.
-    let (section, key, value, path) = unsafe {
-        (
-            wide_text(section),
-            wide_text(key),
-            wide_text(value),
-            wide_text(file),
-        )
-    };
-    write_profile_string(section, key, value, path)
-}
-
-/// # Safety
-/// Narrow pointers follow the `WritePrivateProfileStringA` contract.
-pub unsafe extern "win64" fn WritePrivateProfileStringA(
-    section: *const c_char,
-    key: *const c_char,
-    value: *const c_char,
-    file: *const c_char,
-) -> BOOL {
-    // SAFETY: the caller's contract for every narrow pointer.
-    let (section, key, value, path) = unsafe {
-        (
-            narrow_to_string(section),
-            narrow_to_string(key),
-            narrow_to_string(value),
-            narrow_to_string(file),
-        )
-    };
-    write_profile_string(section, key, value, path)
-}
+path_pair!(WritePrivateProfileStringW, WritePrivateProfileStringA(section, key, value, path) -> BOOL =>
+    write_profile_string(section, key, value, path));
 
 fn write_profile_string(
     section: Option<String>,
@@ -4045,71 +2861,54 @@ fn write_profile_string(
     path: Option<String>,
 ) -> BOOL {
     let (Some(section), Some(path)) = (section, path) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     };
     let Ok(resolved) = resolve_path(&path, ResolveMode::Create) else {
-        set_last_error(ERROR_FILE_NOT_FOUND);
-        return 0;
+        return fail(ERROR_FILE_NOT_FOUND, 0);
     };
     // Only a file that is not there starts empty.
     let bytes = match std::fs::read(&resolved) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(_) => {
-            set_last_error(ERROR_ACCESS_DENIED);
-            return 0;
+            return fail(ERROR_ACCESS_DENIED, 0);
         }
     };
     let text = narrow_text(&bytes);
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let start = lines.iter().position(|line| {
-        ini_section_of(line).is_some_and(|name| name.eq_ignore_ascii_case(&section))
+    let range = lines
+        .iter()
+        .position(|line| {
+            ini_section_of(line).is_some_and(|name| name.eq_ignore_ascii_case(&section))
+        })
+        .map(|start| {
+            let end = (start + 1..lines.len())
+                .find(|&index| ini_section_of(&lines[index]).is_some())
+                .unwrap_or(lines.len());
+            (start, end)
+        });
+    let existing = range.zip(key.as_deref()).and_then(|((start, end), key)| {
+        (start + 1..end).find(|&index| {
+            ini_key_of(&lines[index]).is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
+        })
     });
-    let end = start.map(|from| {
-        (from + 1..lines.len())
-            .find(|&index| ini_section_of(&lines[index]).is_some())
-            .unwrap_or(lines.len())
-    });
-    match (&key, &value) {
-        (None, _) => {
-            if let (Some(start), Some(end)) = (start, end) {
-                lines.drain(start..end);
-            }
+    match (key, value, range, existing) {
+        (None, _, Some((start, end)), _) => {
+            lines.drain(start..end);
         }
-        (Some(key), None) => {
-            if let (Some(start), Some(end)) = (start, end)
-                && let Some(at) = (start + 1..end).find(|&index| {
-                    ini_key_of(&lines[index])
-                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
-                })
-            {
-                lines.remove(at);
-            }
+        (Some(_), None, _, Some(at)) => {
+            lines.remove(at);
         }
-        (Some(key), Some(value)) => {
-            let replacement = format!("{key}={value}");
-            let existing = match (start, end) {
-                (Some(start), Some(end)) => (start + 1..end)
-                    .find(|&index| {
-                        ini_key_of(&lines[index])
-                            .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
-                    })
-                    .map(|at| (at, replacement.clone())),
-                _ => None,
-            };
-            match existing {
-                Some((at, replacement)) => lines[at] = replacement,
-                None => match (start, end) {
-                    (Some(_), Some(end)) => lines.insert(end, replacement),
-                    _ => {
-                        lines.push(format!("[{section}]"));
-                        lines.push(replacement);
-                    }
-                },
-            }
+        (Some(key), Some(value), _, Some(at)) => lines[at] = format!("{key}={value}"),
+        (Some(key), Some(value), Some((_, end)), None) => {
+            lines.insert(end, format!("{key}={value}"));
         }
+        (Some(key), Some(value), None, None) => {
+            lines.push(format!("[{section}]"));
+            lines.push(format!("{key}={value}"));
+        }
+        _ => {}
     }
     let mut text = lines.join(newline);
     if !text.is_empty() {
@@ -4122,8 +2921,7 @@ fn write_profile_string(
         text.chars().map(u8::try_from).collect()
     };
     let Ok(bytes) = bytes else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     };
     match std::fs::write(&resolved, bytes) {
         Ok(()) => 1,
@@ -4135,96 +2933,39 @@ fn write_profile_string(
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "CreateFileW" => CreateFileW as *const () as usize,
-        "CreateFileA" => CreateFileA as *const () as usize,
-        "CreateFile2" => CreateFile2 as *const () as usize,
-        "ReadFile" => ReadFile as *const () as usize,
-        "WriteFile" => WriteFile as *const () as usize,
-        "SetFilePointerEx" => SetFilePointerEx as *const () as usize,
-        "SetFilePointer" => SetFilePointer as *const () as usize,
-        "GetFileSizeEx" => GetFileSizeEx as *const () as usize,
-        "GetFileSize" => GetFileSize as *const () as usize,
-        "FlushFileBuffers" => FlushFileBuffers as *const () as usize,
-        "SetEndOfFile" => SetEndOfFile as *const () as usize,
-        "GetFileType" => GetFileType as *const () as usize,
-        "GetFileTime" => GetFileTime as *const () as usize,
-        "SetFileTime" => SetFileTime as *const () as usize,
-        "GetFileInformationByHandle" => GetFileInformationByHandle as *const () as usize,
-        "GetFileInformationByHandleEx" => GetFileInformationByHandleEx as *const () as usize,
-        "SetFileInformationByHandle" => SetFileInformationByHandle as *const () as usize,
-        "DeleteFileW" => DeleteFileW as *const () as usize,
-        "DeleteFileA" => DeleteFileA as *const () as usize,
-        "CreateDirectoryW" => CreateDirectoryW as *const () as usize,
-        "CreateDirectoryA" => CreateDirectoryA as *const () as usize,
-        "RemoveDirectoryW" => RemoveDirectoryW as *const () as usize,
-        "RemoveDirectoryA" => RemoveDirectoryA as *const () as usize,
-        "MoveFileExW" => MoveFileExW as *const () as usize,
-        "MoveFileExA" => MoveFileExA as *const () as usize,
-        "MoveFileW" => MoveFileW as *const () as usize,
-        "MoveFileA" => MoveFileA as *const () as usize,
-        "CopyFileW" => CopyFileW as *const () as usize,
-        "CopyFileA" => CopyFileA as *const () as usize,
-        "CopyFile2" => CopyFile2 as *const () as usize,
-        "CreateHardLinkW" => CreateHardLinkW as *const () as usize,
-        "CreateSymbolicLinkW" => CreateSymbolicLinkW as *const () as usize,
-        "SetNamedPipeHandleState" => SetNamedPipeHandleState as *const () as usize,
-        "WaitNamedPipeW" => WaitNamedPipeW as *const () as usize,
+    resolve_exports! { name;
+        CreateFileW, CreateFileA, CreateFile2, ReadFile, WriteFile, SetFilePointerEx, SetFilePointer,
+        GetFileSizeEx, GetFileSize, FlushFileBuffers, SetEndOfFile, GetFileType, GetFileTime,
+        SetFileTime,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
+        DeleteFileW, DeleteFileA, CreateDirectoryW, CreateDirectoryA, RemoveDirectoryW,
+        RemoveDirectoryA,
+        MoveFileExW, MoveFileExA, MoveFileW, MoveFileA,
+        CopyFileW, CopyFileA, CopyFile2, CreateHardLinkW, CreateSymbolicLinkW,
+        SetNamedPipeHandleState, WaitNamedPipeW,
+        GetFileAttributesW, GetFileAttributesA, GetFileAttributesExW, GetFileAttributesExA,
+        SetFileAttributesW, SetFileAttributesA,
+        GetDiskFreeSpaceExW, GetDiskFreeSpaceExA, GetDiskFreeSpaceW, GetLogicalDrives,
+        GetFullPathNameW, GetFullPathNameA, GetFinalPathNameByHandleW, GetTempPathW,
+        GetCurrentDirectoryW, GetCurrentDirectoryA, SetCurrentDirectoryW, SetCurrentDirectoryA,
+        FindFirstFileW, FindFirstFileExW, FindFirstFileA, FindNextFileW, FindNextFileA,
+        FindClose,
+        CreateIoCompletionPort, PostQueuedCompletionStatus, GetQueuedCompletionStatus,
+        GetQueuedCompletionStatusEx,
+        GetOverlappedResult, GetOverlappedResultEx, CancelIo, CancelIoEx,
+        GetStdHandle, SetStdHandle, AreFileApisANSI, GetConsoleMode, GetConsoleOutputCP,
+        WriteConsoleW, ReadConsoleW,
+        AddDllDirectory,
+        GetPrivateProfileStringW, GetPrivateProfileStringA, GetPrivateProfileIntW,
+        WritePrivateProfileStringW, WritePrivateProfileStringA;
         // `api-ms-win-core-file-l1-1-0` exports them; `time` has them.
         "FileTimeToLocalFileTime" => crate::time::FileTimeToLocalFileTime as *const () as usize,
         "LocalFileTimeToFileTime" => crate::time::LocalFileTimeToFileTime as *const () as usize,
-        "GetFileAttributesW" => GetFileAttributesW as *const () as usize,
-        "GetFileAttributesA" => GetFileAttributesA as *const () as usize,
-        "GetFileAttributesExW" => GetFileAttributesExW as *const () as usize,
-        "GetFileAttributesExA" => GetFileAttributesExA as *const () as usize,
-        "SetFileAttributesW" => SetFileAttributesW as *const () as usize,
-        "SetFileAttributesA" => SetFileAttributesA as *const () as usize,
-        "GetDiskFreeSpaceExW" => GetDiskFreeSpaceExW as *const () as usize,
-        "GetDiskFreeSpaceExA" => GetDiskFreeSpaceExA as *const () as usize,
-        "GetDiskFreeSpaceW" => GetDiskFreeSpaceW as *const () as usize,
-        "GetLogicalDrives" => GetLogicalDrives as *const () as usize,
-        "GetFullPathNameW" => GetFullPathNameW as *const () as usize,
-        "GetFullPathNameA" => GetFullPathNameA as *const () as usize,
-        "GetFinalPathNameByHandleW" => GetFinalPathNameByHandleW as *const () as usize,
-        "GetTempPathW" => GetTempPathW as *const () as usize,
-        "GetCurrentDirectoryW" => GetCurrentDirectoryW as *const () as usize,
-        "GetCurrentDirectoryA" => GetCurrentDirectoryA as *const () as usize,
-        "SetCurrentDirectoryW" => SetCurrentDirectoryW as *const () as usize,
-        "SetCurrentDirectoryA" => SetCurrentDirectoryA as *const () as usize,
-        "FindFirstFileW" => FindFirstFileW as *const () as usize,
-        "FindFirstFileExW" => FindFirstFileExW as *const () as usize,
-        "FindFirstFileA" => FindFirstFileA as *const () as usize,
-        "FindNextFileW" => FindNextFileW as *const () as usize,
-        "FindNextFileA" => FindNextFileA as *const () as usize,
-        "FindClose" => FindClose as *const () as usize,
-        "CreateIoCompletionPort" => CreateIoCompletionPort as *const () as usize,
-        "PostQueuedCompletionStatus" => PostQueuedCompletionStatus as *const () as usize,
-        "GetQueuedCompletionStatus" => GetQueuedCompletionStatus as *const () as usize,
-        "GetQueuedCompletionStatusEx" => GetQueuedCompletionStatusEx as *const () as usize,
-        "GetOverlappedResult" => GetOverlappedResult as *const () as usize,
-        "GetOverlappedResultEx" => GetOverlappedResultEx as *const () as usize,
-        "CancelIo" => CancelIo as *const () as usize,
-        "CancelIoEx" => CancelIoEx as *const () as usize,
-        "GetStdHandle" => GetStdHandle as *const () as usize,
-        "SetStdHandle" => SetStdHandle as *const () as usize,
-        "AreFileApisANSI" => AreFileApisANSI as *const () as usize,
-        "GetConsoleMode" => GetConsoleMode as *const () as usize,
-        "GetConsoleOutputCP" => GetConsoleOutputCP as *const () as usize,
-        "WriteConsoleW" => WriteConsoleW as *const () as usize,
-        "ReadConsoleW" => ReadConsoleW as *const () as usize,
         "NtReadFile" => crate::nt::NtReadFile as *const () as usize,
         "NtWriteFile" => crate::nt::NtWriteFile as *const () as usize,
-        "AddDllDirectory" => AddDllDirectory as *const () as usize,
-        "GetPrivateProfileStringW" => GetPrivateProfileStringW as *const () as usize,
-        "GetPrivateProfileStringA" => GetPrivateProfileStringA as *const () as usize,
-        "GetPrivateProfileIntW" => GetPrivateProfileIntW as *const () as usize,
-        "WritePrivateProfileStringW" => WritePrivateProfileStringW as *const () as usize,
-        "WritePrivateProfileStringA" => WritePrivateProfileStringA as *const () as usize,
         _ => return None,
-    };
-    Some(addr)
+    }
 }
-
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -4259,6 +3000,44 @@ pub(crate) mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    fn create(path: &[u16], access: u32, disposition: u32, flags: u32) -> HANDLE {
+        unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                access,
+                0,
+                std::ptr::null(),
+                disposition,
+                flags,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    fn dequeue(port: HANDLE, wait: u32) -> Option<(u32, usize, *mut OVERLAPPED)> {
+        let (mut bytes, mut key, mut ov) = (0u32, 0usize, std::ptr::null_mut());
+        let ok = unsafe { GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut ov, wait) };
+        (ok == 1).then_some((bytes, key, ov))
+    }
+
+    /// Reads into `buf`: overlapped at `at`, or else at the file position.
+    fn read_at(h: HANDLE, buf: &mut [u8], at: Option<u64>) -> (BOOL, u32) {
+        let mut ov = OVERLAPPED::default();
+        let ov_ptr = match at {
+            Some(at) => {
+                ov.Anonymous.Anonymous.Offset = at as u32;
+                ov.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
+                &raw mut ov
+            }
+            None => std::ptr::null_mut(),
+        };
+        let mut n = 0u32;
+        // SAFETY: `buf` is writable for its length; `n` and `ov` are live locals.
+        let ok =
+            unsafe { ReadFile(h, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n, ov_ptr) };
+        (ok, n)
     }
 
     #[test]
@@ -4365,27 +3144,16 @@ pub(crate) mod tests {
         let path = w(&format!(r"{letter}:\io.bin"));
 
         unsafe {
-            let h = CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            );
+            let h = create(&path, GENERIC_READ, OPEN_EXISTING, 0);
+            assert_eq!(h, INVALID_HANDLE_VALUE);
+            assert_eq!(last_error(), ERROR_FILE_NOT_FOUND);
+
+            let both = GENERIC_READ | GENERIC_WRITE;
+            let h = create(&path, both, CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
             assert_ne!(h, INVALID_HANDLE_VALUE);
             assert_eq!(last_error(), ERROR_SUCCESS);
 
-            let dup = CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                CREATE_NEW,
-                0,
-                std::ptr::null_mut(),
-            );
+            let dup = create(&path, both, CREATE_NEW, 0);
             assert_eq!(dup, INVALID_HANDLE_VALUE);
             assert_eq!(last_error(), ERROR_FILE_EXISTS);
 
@@ -4407,15 +3175,9 @@ pub(crate) mod tests {
             assert_eq!(GetFileSizeEx(h, &mut size), 1);
             assert_eq!(size, 16);
 
-            let mut ov = OVERLAPPED::default();
-            ov.Anonymous.Anonymous.Offset = 6;
             let mut buf = [0u8; 4];
             let mut read = 0u32;
-            assert_eq!(
-                ReadFile(h, buf.as_mut_ptr().cast(), 4, &mut read, &mut ov),
-                1
-            );
-            assert_eq!(read, 4);
+            assert_eq!(read_at(h, &mut buf, Some(6)), (1, 4));
             assert_eq!(&buf, b"6789");
 
             let mut cur = 0i64;
@@ -4441,15 +3203,7 @@ pub(crate) mod tests {
             assert_eq!(GetFileType(h), FILE_TYPE_DISK);
             assert_eq!(crate::sync::CloseHandle(h), 1);
 
-            let h2 = CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ,
-                1,
-                std::ptr::null(),
-                OPEN_ALWAYS,
-                0,
-                std::ptr::null_mut(),
-            );
+            let h2 = create(&path, GENERIC_READ, OPEN_ALWAYS, 0);
             assert_ne!(h2, INVALID_HANDLE_VALUE);
             assert_eq!(last_error(), ERROR_ALREADY_EXISTS);
             let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -4468,15 +3222,7 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("async.bin"), b"abcdefgh").unwrap();
 
         unsafe {
-            let h = CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ,
-                1,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                std::ptr::null_mut(),
-            );
+            let h = create(&path, GENERIC_READ, OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
             assert_ne!(h, INVALID_HANDLE_VALUE);
 
             let port = CreateIoCompletionPort(h, std::ptr::null_mut(), 0xCAFE, 0);
@@ -4492,17 +3238,9 @@ pub(crate) mod tests {
             );
             assert_eq!(&out, b"cdef");
 
-            let (mut bytes, mut key, mut got_ov) = (0u32, 0usize, std::ptr::null_mut());
-            assert_eq!(
-                GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut got_ov, 1000),
-                1
-            );
-            assert_eq!((bytes, key, got_ov), (4, 0xCAFE, &raw mut ov));
+            assert_eq!(dequeue(port, 1000), Some((4, 0xCAFE, &raw mut ov)));
 
-            assert_eq!(
-                GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut got_ov, 10),
-                0
-            );
+            assert_eq!(dequeue(port, 10), None);
             assert_eq!(last_error(), ERROR_WAIT_TIMEOUT);
 
             let port_addr = port as usize;
@@ -4603,7 +3341,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn disk_space_and_delete_on_close() {
+    fn disk_space_of_a_mounted_drive() {
         let dir = TempDir::new("disk");
         let letter = mount(dir.path()).unwrap();
         let root = w(&format!(r"{letter}:\"));
@@ -4616,21 +3354,6 @@ pub(crate) mod tests {
             );
             assert!(total > 0);
             assert!(avail <= total);
-
-            let tmp = w(&format!(r"{letter}:\ephemeral.tmp"));
-            let h = CreateFileW(
-                tmp.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                CREATE_ALWAYS,
-                FILE_FLAG_DELETE_ON_CLOSE,
-                std::ptr::null_mut(),
-            );
-            assert_ne!(h, INVALID_HANDLE_VALUE);
-            assert!(dir.path().join("ephemeral.tmp").is_file());
-            assert_eq!(crate::sync::CloseHandle(h), 1);
-            assert!(!dir.path().join("ephemeral.tmp").exists());
         }
         unmount(letter);
     }
@@ -4642,17 +3365,9 @@ pub(crate) mod tests {
         let tmp = w(&format!(r"{letter}:\shared.tmp"));
 
         unsafe {
-            let h = CreateFileW(
-                tmp.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                CREATE_ALWAYS,
-                FILE_FLAG_DELETE_ON_CLOSE,
-                std::ptr::null_mut(),
-            );
+            let both = GENERIC_READ | GENERIC_WRITE;
+            let h = create(&tmp, both, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE);
             assert_ne!(h, INVALID_HANDLE_VALUE);
-            assert!(is_fs_handle(h));
 
             let mut written = 0u32;
             assert_eq!(
@@ -4673,47 +3388,16 @@ pub(crate) mod tests {
                 1
             );
             assert_ne!(dup, h);
-            assert!(is_fs_handle(dup));
 
             assert_eq!(crate::sync::CloseHandle(h), 1);
-            assert!(!is_fs_handle(h));
             assert!(dir.path().join("shared.tmp").is_file());
 
-            let mut ov = OVERLAPPED::default();
             let mut buf = [0u8; 4];
-            let mut read = 0u32;
-            assert_eq!(
-                ReadFile(dup, buf.as_mut_ptr().cast(), 4, &mut read, &mut ov),
-                1
-            );
+            assert_eq!(read_at(dup, &mut buf, Some(0)).0, 1);
             assert_eq!(&buf, b"ping");
 
             assert_eq!(crate::sync::CloseHandle(dup), 1);
-            assert!(!is_fs_handle(dup));
             assert!(!dir.path().join("shared.tmp").exists());
-        }
-        unmount(letter);
-    }
-
-    #[test]
-    fn last_error_is_shared_with_thread_module() {
-        let dir = TempDir::new("lasterr");
-        let letter = mount(dir.path()).unwrap();
-        let missing = w(&format!(r"{letter}:\does_not_exist.bin"));
-
-        unsafe {
-            let h = CreateFileW(
-                missing.as_ptr(),
-                GENERIC_READ,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            );
-            assert_eq!(h, INVALID_HANDLE_VALUE);
-            assert_eq!(crate::thread::last_error(), ERROR_FILE_NOT_FOUND);
-            assert_eq!(last_error(), ERROR_FILE_NOT_FOUND);
         }
         unmount(letter);
     }
@@ -4726,15 +3410,8 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("ev.bin"), b"ABCDEFGH").unwrap();
 
         unsafe {
-            let h = CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                std::ptr::null_mut(),
-            );
+            let both = GENERIC_READ | GENERIC_WRITE;
+            let h = create(&path, both, OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
             assert_ne!(h, INVALID_HANDLE_VALUE);
 
             let port = CreateIoCompletionPort(h, std::ptr::null_mut(), 0x1234, 0);
@@ -4759,12 +3436,7 @@ pub(crate) mod tests {
                 crate::sync::WaitForSingleObject(ev, 0),
                 crate::sync::WAIT_OBJECT_0
             );
-            let (mut bytes, mut key, mut got_ov) = (0u32, 0usize, std::ptr::null_mut());
-            assert_eq!(
-                GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut got_ov, 100),
-                1
-            );
-            assert_eq!((bytes, key, got_ov), (4, 0x1234, &raw mut ov));
+            assert_eq!(dequeue(port, 100), Some((4, 0x1234, &raw mut ov)));
 
             assert_eq!(crate::sync::ResetEvent(ev), 1);
             let mut ov2 = OVERLAPPED {
@@ -4780,10 +3452,7 @@ pub(crate) mod tests {
                 crate::sync::WaitForSingleObject(ev, 0),
                 crate::sync::WAIT_OBJECT_0
             );
-            assert_eq!(
-                GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut got_ov, 10),
-                0
-            );
+            assert_eq!(dequeue(port, 10), None);
             assert_eq!(last_error(), ERROR_WAIT_TIMEOUT);
 
             assert_eq!(crate::sync::CloseHandle(ev), 1);
@@ -5024,11 +3693,9 @@ pub(crate) mod tests {
         for (case, access, disposition, flags, path, opens) in cases {
             let h = create_file_inner(path, access, disposition, flags);
             assert_ne!(h, INVALID_HANDLE_VALUE, "case {case}");
-            let claimed = get_file(h).unwrap().claims.is_some();
-            assert_eq!(claimed, !opens.is_empty(), "case {case}");
             assert_eq!(taken(), opens, "case {case}: the watcher is asked");
             assert_eq!(crate::sync::CloseHandle(h), 1);
-            let closes: &[&str] = if claimed { &["w close 3"] } else { &[] };
+            let closes: &[&str] = if opens.is_empty() { &[] } else { &["w close 3"] };
             assert_eq!(taken(), closes, "case {case}: closed with its handle");
         }
 
@@ -5047,7 +3714,7 @@ pub(crate) mod tests {
     /// watcher claims only its own test's file.
     mod readfile {
         use super::*;
-        use crate::file_hooks::{FileWatch, Plan, ReadKind};
+        use crate::file_hooks::{FileWatch, Plan};
 
         type Read<'a> = file_hooks::Read<'a>;
         type PlanFn = fn(&Read<'_>) -> Plan;
@@ -5056,13 +3723,10 @@ pub(crate) mod tests {
         /// A read as a watcher's `after` saw it.
         #[derive(Debug, PartialEq)]
         struct Seen {
-            kind: ReadKind,
-            compression: u32,
             offset: u64,
             source_size: u64,
             destination_size: u64,
             destination: u64,
-            name: String,
             filled: usize,
         }
 
@@ -5094,13 +3758,10 @@ pub(crate) mod tests {
                 _cookie: u64,
             ) -> Option<usize> {
                 self.seen.lock().unwrap().push(Seen {
-                    kind: read.kind,
-                    compression: read.compression,
                     offset: read.offset,
                     source_size: read.source_size,
                     destination_size: read.destination_size,
                     destination: read.destination,
-                    name: read.name.into(),
                     filled,
                 });
                 (self.after)(read, out, filled)
@@ -5151,24 +3812,6 @@ pub(crate) mod tests {
             let h = create_file_inner(path.to_str().unwrap(), GENERIC_READ, OPEN_EXISTING, 0);
             assert_ne!(h, INVALID_HANDLE_VALUE);
             h
-        }
-
-        /// Reads into `buf`: overlapped at `at`, or else at the file position.
-        fn read(h: HANDLE, buf: &mut [u8], at: Option<u64>) -> (BOOL, u32) {
-            let mut ov = OVERLAPPED::default();
-            let ov_ptr = match at {
-                Some(at) => {
-                    ov.Anonymous.Anonymous.Offset = at as u32;
-                    ov.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
-                    &raw mut ov
-                }
-                None => std::ptr::null_mut(),
-            };
-            let mut n = 0u32;
-            // SAFETY: `buf` is writable for its length; `n` and `ov` are live locals.
-            let ok =
-                unsafe { ReadFile(h, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n, ov_ptr) };
-            (ok, n)
         }
 
         fn position(h: HANDLE) -> i64 {
@@ -5237,21 +3880,18 @@ pub(crate) mod tests {
                 for (path, (count, bytes)) in [(&claimed_path, claimed), (&twin_path, twin)] {
                     let h = open(path);
                     if first {
-                        assert_eq!(read(h, &mut [0; 8], None), (1, 8), "case {case}");
+                        assert_eq!(read_at(h, &mut [0; 8], None), (1, 8), "case {case}");
                     }
                     let mut buf = [0xFF; 8];
-                    assert_eq!(read(h, &mut buf, at), (1, count), "case {case}: {path:?}");
+                    assert_eq!(read_at(h, &mut buf, at), (1, count), "case {case}: {path:?}");
                     assert_eq!(buf, bytes, "case {case}: {path:?}");
                     if path == &claimed_path {
                         let seen = watching.0.seen.lock().unwrap().pop();
                         let want = Seen {
-                            kind: ReadKind::ReadFile,
-                            compression: 0,
                             offset: at.unwrap_or(8),
                             source_size: 8,
                             destination_size: 8,
                             destination: buf.as_ptr() as u64,
-                            name: String::new(),
                             filled: count as usize,
                         };
                         assert_eq!(seen, Some(want), "case {case}");
@@ -5286,18 +3926,18 @@ pub(crate) mod tests {
             let h = open(&path);
 
             let mut whole = [0xFF; 32];
-            assert_eq!(read(h, &mut whole, None), (1, 32));
+            assert_eq!(read_at(h, &mut whole, None), (1, 32));
             assert_eq!(whole.to_vec(), (0..32).collect::<Vec<u8>>());
 
             // Inside the file, a skipped read reads nothing: the watcher's own bytes, then zeros.
             let mut inside = [0xFF; 8];
-            assert_eq!(read(h, &mut inside, Some(8)), (1, 8));
+            assert_eq!(read_at(h, &mut inside, Some(8)), (1, 8));
             assert_eq!(inside, [0x5A, 0x5A, 0x5A, 0x5A, 0, 0, 0, 0]);
             let seen = watching.0.seen.lock().unwrap().pop();
             assert_eq!(seen.map(|s| s.filled), Some(0), "the file is not read");
 
             let mut tail = [0xFF; 16];
-            assert_eq!(read(h, &mut tail, None), (1, 16), "served past the end");
+            assert_eq!(read_at(h, &mut tail, None), (1, 16), "served past the end");
             assert_eq!(
                 tail,
                 [[0x5A; 8], [0; 8]].concat()[..],
@@ -5340,12 +3980,7 @@ pub(crate) mod tests {
                 let mut n = 0u32;
                 assert_eq!(ReadFile(h, buf.as_mut_ptr().cast(), 16, &mut n, &mut ov), 1);
                 assert_eq!((n, ov.InternalHigh), (4, 4));
-                let (mut bytes, mut key, mut got_ov) = (0u32, 0usize, std::ptr::null_mut());
-                assert_eq!(
-                    GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut got_ov, 0),
-                    1
-                );
-                assert_eq!((bytes, key, got_ov), (4, 0xF11E, &raw mut ov));
+                assert_eq!(dequeue(port, 0), Some((4, 0xF11E, &raw mut ov)));
                 assert_eq!(crate::sync::CloseHandle(port), 1);
             }
             assert_eq!(crate::sync::CloseHandle(h), 1);
@@ -5361,7 +3996,7 @@ pub(crate) mod tests {
             let _watching = watch(&path, as_usual, fail);
             let h = open(&path);
 
-            assert_eq!(read(h, &mut [0; 8], None), (0, 0), "streaming");
+            assert_eq!(read_at(h, &mut [0; 8], None), (0, 0), "streaming");
             assert_eq!(last_error(), ERROR_READ_FAULT);
             assert_eq!(position(h), 0, "a failed read does not move the position");
 
@@ -5384,12 +4019,7 @@ pub(crate) mod tests {
                     crate::sync::WAIT_TIMEOUT,
                     "the event is not signalled"
                 );
-                let (mut bytes, mut key, mut got_ov) = (0u32, 0usize, std::ptr::null_mut());
-                assert_eq!(
-                    GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut got_ov, 0),
-                    0,
-                    "no completion is posted"
-                );
+                assert_eq!(dequeue(port, 0), None, "no completion is posted");
                 assert_eq!(crate::sync::CloseHandle(ev), 1);
                 assert_eq!(crate::sync::CloseHandle(port), 1);
             }

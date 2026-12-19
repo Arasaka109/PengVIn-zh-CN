@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use pengvin_linux::{clock, futex};
 
+use super::super::lock;
 use super::{AudioSpec, SharedState, SpatialPass, apply_volume_and_mute, mix_add_f32};
 
 const PW_DIRECTION_OUTPUT: c_int = 1;
@@ -43,15 +44,7 @@ static STREAM_STATE: (Mutex<StreamStatus>, Condvar) = (
     Condvar::new(),
 );
 
-struct HubEntry {
-    generation: u64,
-    rate: u32,
-    channel_mask: u32,
-    sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
-    stream: Weak<StreamGuard>,
-}
-
-static HUB: Mutex<Option<HubEntry>> = Mutex::new(None);
+static HUB: Mutex<Option<Weak<StreamGuard>>> = Mutex::new(None);
 
 pub(crate) fn native_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -102,7 +95,7 @@ impl Pacer {
         if !shared.wakes() || now < self.next {
             return false;
         }
-        let ring = shared.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = lock(&shared.ring);
         let drained = shared.pw_drained_frames.load(Ordering::Acquire);
         let cycle = u64::from(shared.pw_last_cycle_frames.load(Ordering::Acquire));
         let pass = ring.spatial_pass;
@@ -175,28 +168,18 @@ fn notify_loop(
                 }
             }
         }
-        let snapshot = sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let snapshot = lock(&sinks).clone();
         let mut until = None::<Duration>;
         for shared in snapshot {
-            let mut pacer = shared.pw_pacer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pacer = lock(&shared.pw_pacer);
             let now = clock::monotonic();
             let wake = pacer.request(&shared, now);
             if pacer.next > now {
                 until = Some(until.map_or(pacer.next, |at| at.min(pacer.next)));
             }
             drop(pacer);
-            if !wake {
-                continue;
-            }
-            let cb = shared
-                .period_callback
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(cb) = cb
-                && shared.wakes()
-            {
-                cb();
+            if wake {
+                shared.call_back();
             }
         }
         deadline = until.map_or(clock::Deadline::Never, clock::Deadline::Monotonic);
@@ -207,8 +190,8 @@ fn notify_loop(
 /// `FAILED` so failed startup cannot leave `ACTIVE` stuck true and paused stale callbacks cannot
 /// overwrite the new generation.
 fn claim_generation() -> u64 {
-    let (lock, cv) = &STREAM_STATE;
-    let mut status = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (slot, cv) = &STREAM_STATE;
+    let mut status = lock(slot);
     status.generation += 1;
     status.state = 0;
     ACTIVE.store(false, Ordering::Release);
@@ -218,8 +201,8 @@ fn claim_generation() -> u64 {
 }
 
 fn wait_streaming(generation: u64, timeout: Duration) -> bool {
-    let (lock, cv) = &STREAM_STATE;
-    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (slot, cv) = &STREAM_STATE;
+    let guard = lock(slot);
     let (status, _) = match cv.wait_timeout_while(guard, timeout, |s| {
         s.generation == generation
             && s.state != PW_STREAM_STATE_STREAMING
@@ -374,6 +357,9 @@ struct CallbackData {
 }
 
 struct StreamGuard {
+    sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
+    rate: u32,
+    channel_mask: u32,
     generation: u64,
     failed: Arc<AtomicBool>,
     registered: bool,
@@ -397,26 +383,24 @@ unsafe impl Sync for StreamGuard {}
 
 pub(super) struct Handle {
     sink_id: u64,
-    sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
-    _stream: Arc<StreamGuard>,
+    stream: Arc<StreamGuard>,
 }
 
 impl Handle {
     pub(super) fn is_live(&self) -> bool {
-        !self._stream.failed.load(Ordering::Acquire)
+        !self.stream.failed.load(Ordering::Acquire)
     }
-
 
     /// Per-stream failure latch so fallback workers still observe an error on their stream
     /// generation even if a newer stream opens and clears the global `FAILED` flag first.
     pub(super) fn failed_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self._stream.failed)
+        Arc::clone(&self.stream.failed)
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        let mut list = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = lock(&self.stream.sinks);
         list.retain(|s| s.id != self.sink_id);
         let remaining = list.len();
         drop(list);
@@ -436,8 +420,8 @@ unsafe extern "C" fn on_state(data: *mut c_void, old: c_int, state: c_int, error
         cb.failed.store(true, Ordering::Release);
     }
     let accepted = {
-        let (lock, cv) = &STREAM_STATE;
-        let mut status = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (slot, cv) = &STREAM_STATE;
+        let mut status = lock(slot);
         if status.generation != generation {
             false
         } else {
@@ -685,56 +669,33 @@ fn open_with(
     if !(1..=8).contains(&spec.channels) {
         return Err(format!("{} channels: up to 8 are native", spec.channels));
     }
-    let mut hub = HUB.lock().unwrap_or_else(|e| e.into_inner());
-    // Check `!native_failed()`, liveness (`strong_count() > 0`), and `format_matches(...)`
-    // before upgrading `entry.stream`: dropping the last `Arc<StreamGuard>` while holding `HUB`
-    // would self-deadlock in `StreamGuard::drop`.
+    let mut hub = lock(&HUB);
     if !native_failed()
-        && let Some(entry) = hub.as_ref()
-        && entry.stream.strong_count() > 0
+        && let Some(stream) = hub.as_ref().and_then(Weak::upgrade)
     {
-        format_matches(entry.rate, entry.channel_mask, spec)?;
-        if let Some(stream) = entry.stream.upgrade() {
-            let sink_id = shared.id;
-            let count = {
-                let mut list = entry.sinks.lock().unwrap_or_else(|e| e.into_inner());
-                list.push(shared);
-                list.len()
-            };
-            let sinks = Arc::clone(&entry.sinks);
-            drop(hub);
-            tracing::info!(
-                id = sink_id,
-                rate = spec.sample_rate,
-                channels = spec.channels,
-                sinks = count,
-                "audio pw-native: attached sink to shared stream"
-            );
-            return Ok(Handle {
-                sink_id,
-                sinks,
-                _stream: stream,
-            });
-        }
+        drop(hub);
+        format_matches(stream.rate, stream.channel_mask, spec)?;
+        let sink_id = shared.id;
+        let count = {
+            let mut list = lock(&stream.sinks);
+            list.push(shared);
+            list.len()
+        };
+        tracing::info!(
+            id = sink_id,
+            rate = spec.sample_rate,
+            channels = spec.channels,
+            sinks = count,
+            "audio pw-native: attached sink to shared stream"
+        );
+        return Ok(Handle { sink_id, stream });
     }
 
     *hub = None;
     let sink_id = shared.id;
-    let sinks = Arc::new(Mutex::new(vec![shared]));
-    let stream = Arc::new(make_stream(spec, Arc::clone(&sinks))?);
-    *hub = Some(HubEntry {
-        generation: stream.generation,
-        rate: spec.sample_rate,
-        channel_mask: spec.channel_mask,
-        sinks: Arc::clone(&sinks),
-        stream: Arc::downgrade(&stream),
-    });
-    drop(hub);
-    Ok(Handle {
-        sink_id,
-        sinks,
-        _stream: stream,
-    })
+    let stream = Arc::new(make_stream(spec, Arc::new(Mutex::new(vec![shared])))?);
+    *hub = Some(Arc::downgrade(&stream));
+    Ok(Handle { sink_id, stream })
 }
 
 fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Result<StreamGuard, String> {
@@ -750,8 +711,8 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
     let loop_start: PtrToInt = sym(lib, "pw_thread_loop_start")?;
     let loop_stop: PtrToVoid = sym(lib, "pw_thread_loop_stop")?;
     let loop_destroy: PtrToVoid = sym(lib, "pw_thread_loop_destroy")?;
-    let lock: PtrToVoid = sym(lib, "pw_thread_loop_lock")?;
-    let unlock: PtrToVoid = sym(lib, "pw_thread_loop_unlock")?;
+    let lock_loop: PtrToVoid = sym(lib, "pw_thread_loop_lock")?;
+    let unlock_loop: PtrToVoid = sym(lib, "pw_thread_loop_unlock")?;
     let props_new: PropsNewString = sym(lib, "pw_properties_new_string")?;
     let stream_new: StreamNewSimple = sym(lib, "pw_stream_new_simple")?;
     let connect: StreamConnect = sym(lib, "pw_stream_connect")?;
@@ -848,6 +809,9 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
     };
 
     let mut guard = StreamGuard {
+        sinks: Arc::clone(&sinks),
+        rate: spec.sample_rate,
+        channel_mask: spec.channel_mask,
         generation,
         failed: Arc::clone(&failed),
         registered: false,
@@ -858,8 +822,8 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
         destroy_stream,
         stop_loop: loop_stop,
         destroy_loop: loop_destroy,
-        lock,
-        unlock,
+        lock: lock_loop,
+        unlock: unlock_loop,
         notifier: None,
     };
     if !wait_streaming(generation, STREAMING_TIMEOUT) {
@@ -882,8 +846,8 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
     guard.notifier = Some((stop, notifier));
 
     let started_ok = {
-        let (lock, _) = &STREAM_STATE;
-        let status = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (slot, _) = &STREAM_STATE;
+        let status = lock(slot);
         if status.generation == generation && status.state == PW_STREAM_STATE_STREAMING {
             ACTIVE.store(true, Ordering::Release);
             true
@@ -905,12 +869,10 @@ impl Drop for StreamGuard {
     fn drop(&mut self) {
         // Serialize teardown against `pw_native::open` under `HUB` once the guard has been
         // handed out (`registered == true`); early failures inside `open_stream` already hold `HUB`.
-        let mut hub = self
-            .registered
-            .then(|| HUB.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut hub = self.registered.then(|| lock(&HUB));
         {
-            let (lock, _) = &STREAM_STATE;
-            let status = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (slot, _) = &STREAM_STATE;
+            let status = lock(slot);
             if status.generation == self.generation {
                 ACTIVE.store(false, Ordering::Release);
             }
@@ -933,12 +895,10 @@ impl Drop for StreamGuard {
             let callbacks = state.rt.into_inner().callbacks;
             tracing::info!(callbacks, "audio pw-native: stream closed");
         }
-        // Compare by generation without upgrading `entry.stream`: upgrading a newer stream's
-        // `Weak` while holding `HUB` could drop its last `Arc` and recursively lock `HUB`.
         if let Some(hub) = hub.as_mut()
             && hub
                 .as_ref()
-                .is_some_and(|entry| entry.generation == self.generation)
+                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
         {
             **hub = None;
         }
@@ -1018,6 +978,7 @@ mod tests {
                 }),
                 ctrl_cv: Condvar::new(),
                 running: AtomicBool::new(true),
+                paused: AtomicBool::new(false),
                 volume_bits: AtomicU32::new(1.0_f32.to_bits()),
                 muted: AtomicBool::new(false),
                 frames_played: AtomicU64::new(0),
@@ -1111,6 +1072,7 @@ mod tests {
             }),
             ctrl_cv: Condvar::new(),
             running: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
             volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             muted: AtomicBool::new(false),
             frames_played: AtomicU64::new(0),
@@ -1149,8 +1111,11 @@ mod tests {
         sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
     ) -> StreamGuard {
         let failed = Arc::new(AtomicBool::new(false));
-        let state = make_test_state(generation, Arc::clone(&failed), sinks);
+        let state = make_test_state(generation, Arc::clone(&failed), Arc::clone(&sinks));
         StreamGuard {
+            sinks,
+            rate: AudioSpec::default().sample_rate,
+            channel_mask: AudioSpec::default().channel_mask,
             generation,
             failed,
             registered: true,
@@ -1169,13 +1134,13 @@ mod tests {
 
     #[test]
     fn stale_generation_drop_and_state_callback_do_not_clobber_active_stream() {
-        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        *HUB.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _serial = lock(&TEST_LOCK);
+        *lock(&HUB) = None;
 
         let stale_gen = claim_generation();
         let active_gen = claim_generation();
         {
-            let mut status = STREAM_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut status = lock(&STREAM_STATE.0);
             status.state = PW_STREAM_STATE_STREAMING;
             ACTIVE.store(true, Ordering::Release);
             FAILED.store(false, Ordering::Release);
@@ -1194,7 +1159,7 @@ mod tests {
         assert!(native_active());
         assert!(!native_failed());
         assert_eq!(
-            STREAM_STATE.0.lock().unwrap_or_else(|e| e.into_inner()).state,
+            lock(&STREAM_STATE.0).state,
             PW_STREAM_STATE_STREAMING
         );
 
@@ -1203,7 +1168,7 @@ mod tests {
         drop(stale_guard);
         assert!(native_active());
         assert_eq!(
-            STREAM_STATE.0.lock().unwrap_or_else(|e| e.into_inner()).state,
+            lock(&STREAM_STATE.0).state,
             PW_STREAM_STATE_STREAMING
         );
 
@@ -1212,7 +1177,7 @@ mod tests {
         drop(active_guard);
         assert!(!native_active());
         assert_eq!(
-            STREAM_STATE.0.lock().unwrap_or_else(|e| e.into_inner()).state,
+            lock(&STREAM_STATE.0).state,
             0
         );
 
@@ -1220,7 +1185,7 @@ mod tests {
         // skipping ACTIVE teardown cannot leave ACTIVE permanently stuck true.
         let old_gen = claim_generation();
         {
-            let mut status = STREAM_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut status = lock(&STREAM_STATE.0);
             status.state = PW_STREAM_STATE_STREAMING;
             ACTIVE.store(true, Ordering::Release);
         }
@@ -1235,8 +1200,8 @@ mod tests {
     fn populated_hub_error_and_drop_paths_never_self_deadlock() {
         use std::sync::Barrier;
 
-        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        *HUB.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _serial = lock(&TEST_LOCK);
+        *lock(&HUB) = None;
 
         let spec48 = AudioSpec::default();
         let spec44 = AudioSpec {
@@ -1247,7 +1212,7 @@ mod tests {
         let start_fake = |_: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>| {
             let generation = claim_generation();
             {
-                let mut status = STREAM_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut status = lock(&STREAM_STATE.0);
                 status.state = PW_STREAM_STATE_STREAMING;
                 ACTIVE.store(true, Ordering::Release);
             }
@@ -1259,7 +1224,7 @@ mod tests {
         let mismatch = open_with(spec44, make_test_shared(2), start_fake);
         assert!(mismatch.is_err());
         assert!(native_active());
-        assert!(HUB.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert!(lock(&HUB).is_some());
 
         // A spatial sink sharing the first stream has one queued period left when it fails.
         let frames = spec48.period_frames as usize;
@@ -1267,7 +1232,6 @@ mod tests {
             AudioSpec { reserve_frames: spec48.period_frames, ..spec48 },
             || panic!("expected the existing native stream"),
             None,
-            Duration::from_millis(100),
             true,
             "spatial",
         )
@@ -1276,7 +1240,7 @@ mod tests {
         assert_eq!(spatial.write_f32(&vec![0.5; samples]), frames);
         assert_eq!(spatial.write_f32(&vec![0.5; samples]), frames);
         {
-            let mut ring = spatial.shared.ring.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ring = lock(&spatial.shared.ring);
             assert_eq!(ring.read_frames(&mut vec![0.0; samples]), frames);
         }
 
@@ -1285,7 +1249,7 @@ mod tests {
         // Also verify generation A's per-stream failure latch survives generation B clearing FAILED.
         unsafe {
             on_state(
-                h1._stream.state.cast(),
+                h1.stream.state.cast(),
                 PW_STREAM_STATE_STREAMING,
                 PW_STREAM_STATE_ERROR,
                 c"stream A failed".as_ptr(),
@@ -1304,16 +1268,10 @@ mod tests {
         // would defer it for the next mixer cycle, but this sink lost that stream.
         assert_eq!(spatial.write_f32(&vec![0.0; samples]), frames);
         drop(spatial);
-        let new_gen = h2._stream.generation;
+        let current = Arc::as_ptr(&h2.stream);
         drop(h1);
         assert!(native_active());
-        assert_eq!(
-            HUB.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(|e| e.generation),
-            Some(new_gen)
-        );
+        assert_eq!(lock(&HUB).as_ref().map(Weak::as_ptr), Some(current));
 
         // 3) Failed replacement clears ACTIVE and HUB cleanly even when old handle drops after.
         FAILED.store(true, Ordering::Release);
@@ -1325,7 +1283,7 @@ mod tests {
         assert!(!native_active());
         drop(h2);
         assert!(!native_active());
-        assert!(HUB.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(lock(&HUB).is_none());
 
         // 4) Concurrent drop + open_with on format mismatch and FAILED recovery (previously
         // triggered self-deadlock when the temporary upgraded Arc dropped last under HUB).
@@ -1354,7 +1312,7 @@ mod tests {
             };
             assert!(res.is_err());
             dropper.join().expect("dropper must not deadlock");
-            assert!(HUB.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+            assert!(lock(&HUB).is_none());
             assert!(!native_active());
         }
     }

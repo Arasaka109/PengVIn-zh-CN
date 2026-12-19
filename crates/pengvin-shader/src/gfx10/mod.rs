@@ -7,14 +7,16 @@
 //! 111000 MUBUF   111010 MTBUF  111100 MIMG  111101 SMEM  111110 EXP
 //! ```
 
+pub(crate) mod blocks;
+pub(crate) mod effects;
 pub mod exec;
 mod fields;
 mod opcodes;
 pub mod samplers;
 pub(crate) mod sp3;
 
-pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
-pub(crate) use fields::BVH_A16_HALVES;
+pub use fields::{Cache, Dpp, Fields, Filter, ImageOp, Lod, NULL, Operand, Sdwa, Valu};
+pub(crate) use fields::{BVH_A16_HALVES, image_dimensions, inline};
 
 use crate::ShaderError;
 use smallvec::SmallVec;
@@ -58,13 +60,12 @@ pub struct Instruction {
 
 impl Instruction {
     pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
-        Self {
-            offset,
-            encoding,
-            opcode,
-            words: SmallVec::from_vec(words),
-            name: name(encoding, opcode),
-        }
+        Self::of(offset, encoding, opcode, SmallVec::from_vec(words))
+    }
+
+    fn of(offset: usize, encoding: Encoding, opcode: u16, words: Words) -> Self {
+        let name = name(encoding, opcode);
+        Self { offset, encoding, opcode, words, name }
     }
 
     pub fn name(&self) -> Option<&'static str> {
@@ -214,28 +215,33 @@ fn far_jump<'a>(
     setpc: &Instruction,
     len: usize,
 ) -> Result<Option<usize>, ShaderError> {
-    let n = setpc.words[0] & 0xFF;
+    let sop = |inst: &Instruction| match inst.fields(false) {
+        Fields::Sop { dst, src, .. } => (dst, src),
+        _ => (None, Vec::new()),
+    };
+    let Some(&Operand::Scalar { code: n, .. }) = sop(setpc).1.first() else {
+        return Ok(None);
+    };
     let mut delta = None;
     let mut at = setpc.offset;
     for _ in 0..4 {
-        let Some(prev) = before(at) else {
+        let Some(prev) = before(at).filter(|p| p.offset + 4 * p.words.len() == at) else {
             break;
         };
-        if prev.offset + 4 * prev.words.len() != at {
-            break;
-        }
-        let w = prev.words[0];
-        let (sdst, ssrc0, ssrc1) = ((w >> 16) & 0x7F, w & 0xFF, (w >> 8) & 0xFF);
-        match (prev.encoding, prev.name()) {
-            (Encoding::Sop2, Some(op @ ("s_add_u32" | "s_sub_u32")))
-                if sdst == n && ssrc0 == n && ssrc1 == 0xFF && delta.is_none() =>
+        match (prev.name(), sop(prev)) {
+            (Some(op @ ("s_add_u32" | "s_sub_u32")), (Some(Operand::Scalar { code: d, .. }), src))
+                if d == n && delta.is_none() =>
             {
-                // The low dword of a signed 64-bit offset: a backward jump
-                // adds a negative one (its high dword is -1).
-                let literal = i64::from(prev.words[1] as i32);
-                delta = Some(if op == "s_add_u32" { literal } else { -literal });
+                if let [Operand::Scalar { code, .. }, Operand::Literal(literal)] = src[..]
+                    && code == n
+                {
+                    // The low dword of a signed 64-bit offset: a backward jump
+                    // adds a negative one (its high dword is -1).
+                    let literal = i64::from(literal as i32);
+                    delta = Some(if op == "s_add_u32" { literal } else { -literal });
+                }
             }
-            (Encoding::Sop1, Some("s_getpc_b64")) if sdst == n => {
+            (Some("s_getpc_b64"), (Some(Operand::Scalar { code: d, .. }), _)) if d == n => {
                 let Some(delta) = delta else { break };
                 // s_getpc_b64 yields the address of the instruction after it.
                 return usize::try_from(prev.offset as i64 + 4 + delta)
@@ -342,19 +348,8 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
-    let opcode = opcode as u16;
-    let mut words = SmallVec::new();
-    words.push(w);
-    for i in 1..len {
-        words.push(word(i)?);
-    }
-    Ok(Instruction {
-        offset,
-        encoding,
-        opcode,
-        words,
-        name: name(encoding, opcode),
-    })
+    let words = (0..len).map(word).collect::<Result<Words, _>>()?;
+    Ok(Instruction::of(offset, encoding, opcode as u16, words))
 }
 
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {

@@ -3,10 +3,7 @@ use std::sync::Arc;
 
 pub const GOING_FRAMES: u64 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Content {
-    pub name_hash: u64,
-}
+pub use pengvin_core::gpu::streamed::Content;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Name {
@@ -16,13 +13,8 @@ pub struct Name {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Room {
-    pub used: u64,
-    pub target: u64,
-    pub reserve: u64,
-    pub heaps: u64,
-    pub taken: u64,
-    /// True when the card has room for another texture-heap block under the spill headroom.
-    pub card_block_fits: bool,
+    pub card: u64,
+    pub spilled: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +64,7 @@ pub struct Store<T> {
     tick: u64,
     kept_bytes: u64,
     kept_spilled_bytes: u64,
-    going: VecDeque<(u64, u64)>,
+    going: VecDeque<(u64, Keep)>,
     looks: u64,
     cap: u64,
     limit: u64,
@@ -133,11 +125,12 @@ impl<T> Store<T> {
             if s.users == 0 {
                 if s.spilled {
                     self.kept_spilled.remove(&s.since);
+                    self.going.push_back((self.looks, Keep::Spilled(s.bytes)));
                     self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
                 } else {
                     self.kept.remove(&s.since);
                     self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-                    self.going.push_back((self.looks, s.bytes));
+                    self.going.push_back((self.looks, Keep::Card(s.bytes)));
                 }
                 if let Some(s) = self.by_name.remove(&name) {
                     gone.push(s.texture);
@@ -253,7 +246,7 @@ impl<T> Store<T> {
         self.looks += 1;
         let now = self.looks;
         self.going.retain(|&(at, _)| now < at + GOING_FRAMES);
-        let Some(room) = room else {
+        let Some(mut room) = room else {
             self.stats.no_budget += 1;
             self.limit = 0;
             self.trim_to_limit(gone);
@@ -261,23 +254,17 @@ impl<T> Store<T> {
         };
         self.limit = self.cap;
         self.trim_to_limit(gone);
-        let asked = room
-            .used
-            .saturating_add(room.reserve)
-            .saturating_sub(room.target);
-        if asked == 0 {
-            if room.card_block_fits {
-                while self.drop_oldest_spilled(gone).is_some() {}
+        for &(_, freed) in &self.going {
+            match freed {
+                Keep::Card(n) => room.card = room.card.saturating_sub(n),
+                Keep::Spilled(n) => room.spilled = room.spilled.saturating_sub(n),
             }
-            return;
         }
-        let going: u64 = self.going.iter().map(|g| g.1).sum();
-        let mut free = room.heaps.saturating_sub(room.taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(gone) else {
-                break;
-            };
-            free += bytes;
+        for (spilled, mut need) in [(false, room.card), (true, room.spilled)] {
+            while need != 0 {
+                let Some(bytes) = self.drop_oldest(spilled, gone) else { break };
+                need = need.saturating_sub(bytes);
+            }
         }
     }
 
@@ -304,34 +291,30 @@ impl<T> Store<T> {
     fn trim_to_limit(&mut self, gone: &mut Vec<Arc<T>>) {
         while self.kept_bytes > self.limit || (self.limit == 0 && !self.kept.is_empty()) {
             self.spare_reused();
-            if self.drop_oldest(gone).is_none() {
+            if self.drop_oldest(false, gone).is_none() {
                 break;
             }
         }
         while self.kept_spilled_bytes > self.limit
             || (self.limit == 0 && !self.kept_spilled.is_empty())
         {
-            if self.drop_oldest_spilled(gone).is_none() {
+            if self.drop_oldest(true, gone).is_none() {
                 break;
             }
         }
     }
 
-    fn drop_oldest(&mut self, gone: &mut Vec<Arc<T>>) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+    fn drop_oldest(&mut self, spilled: bool, gone: &mut Vec<Arc<T>>) -> Option<u64> {
+        let (queue, total) = if spilled {
+            (&mut self.kept_spilled, &mut self.kept_spilled_bytes)
+        } else {
+            (&mut self.kept, &mut self.kept_bytes)
+        };
+        let (_, name) = queue.pop_first()?;
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((self.looks, s.bytes));
-        self.stats.dropped += 1;
-        self.stats.dropped_bytes += s.bytes;
-        gone.push(s.texture);
-        Some(s.bytes)
-    }
-
-    fn drop_oldest_spilled(&mut self, gone: &mut Vec<Arc<T>>) -> Option<u64> {
-        let (_, name) = self.kept_spilled.pop_first()?;
-        let s = self.by_name.remove(&name)?;
-        self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
+        *total = total.saturating_sub(s.bytes);
+        let freed = if spilled { Keep::Spilled(s.bytes) } else { Keep::Card(s.bytes) };
+        self.going.push_back((self.looks, freed));
         self.stats.dropped += 1;
         self.stats.dropped_bytes += s.bytes;
         gone.push(s.texture);
@@ -367,14 +350,7 @@ mod tests {
     const MB: u64 = 1 << 20;
 
     fn room(free: u64, past: u64) -> Option<Room> {
-        Some(Room {
-            used: 10_000 * MB + past,
-            target: 10_000 * MB,
-            reserve: 0,
-            heaps: 1_000 * MB + free,
-            taken: 1_000 * MB,
-            card_block_fits: false,
-        })
+        Some(Room { card: past.saturating_sub(free), spilled: 0 })
     }
 
     fn store(cap_mb: u64) -> Store<Tex> {
@@ -625,22 +601,8 @@ mod tests {
         // Arrange
         let mut s = store(4 * MB);
         let mut gone = Vec::new();
-        let tight = Some(Room {
-            used: 3 * MB,
-            target: 4 * MB,
-            reserve: 0,
-            heaps: 0,
-            taken: 0,
-            card_block_fits: false,
-        });
-        let roomy = Some(Room {
-            used: MB,
-            target: 4 * MB,
-            reserve: 0,
-            heaps: 0,
-            taken: 0,
-            card_block_fits: true,
-        });
+        let tight = Some(Room::default());
+        let roomy = Some(Room { card: 0, spilled: u64::MAX });
         s.look(tight, &mut gone);
         let sp = Arc::new(Tex(Some(Keep::Spilled(MB))));
         let card = Arc::new(Tex(Some(Keep::Card(MB))));

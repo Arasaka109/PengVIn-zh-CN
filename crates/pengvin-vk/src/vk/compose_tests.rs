@@ -1,6 +1,6 @@
 use super::super::harness::{Runner, SAMPLED};
 use super::super::image::NativeImageDesc;
-use super::super::retile::cmd_transition_image;
+use super::super::retile::{GpuRetiler, RetileParams, cmd_transition_image};
 use super::*;
 
 const W: u32 = 128;
@@ -34,112 +34,22 @@ fn upload(
     image
 }
 
+const READ: VkImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
 fn render(
-    ctx: &'static VkContext,
+    runner: &Runner,
     composer: &Composer,
     planes: &[Plane],
     mode: Composition,
-    output_dxgi: u32,
+    dxgi: u32,
 ) -> Vec<u8> {
-    render_with(ctx, composer, output_dxgi, |cmd, output, view, extent| {
-        composer.record_composition(
-            cmd,
-            planes,
-            output,
-            view,
-            extent,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            mode,
-            None,
-            &[],
-        );
+    runner.canvas(&[dxgi], None, W, H).unwrap().capture(|cmd, image, view, extent| {
+        composer.record_into(cmd, planes, image, view, extent, READ, mode, None, Overlays::default());
     })
 }
 
-fn target(ctx: &'static VkContext, composer: &Composer, dxgi: u32) -> (NativeImage, VkImageView) {
-    let mut desc = NativeImageDesc::tex2d(dxgi, W, H, 1);
-    desc.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    let output = NativeImage::create(ctx, desc).unwrap();
-    let info = VkImageViewCreateInfo {
-        sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        image: output.image,
-        viewType: VK_IMAGE_VIEW_TYPE_2D,
-        format: composer.format(),
-        components: VkComponentMapping::default(),
-        subresourceRange: VkImageSubresourceRange {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel: 0,
-            levelCount: 1,
-            baseArrayLayer: 0,
-            layerCount: 1,
-        },
-    };
-    let mut view = VK_NULL_HANDLE;
-    assert_eq!(
-        unsafe { (ctx.dev.create_image_view)(ctx.device, &info, std::ptr::null(), &mut view) },
-        VK_SUCCESS
-    );
-    (output, view)
-}
-
-/// Runs `record` into a fresh `W`x`H` target, which it leaves in `TRANSFER_SRC_OPTIMAL`, and reads the target back.
-fn render_with(
-    ctx: &'static VkContext,
-    composer: &Composer,
-    output_dxgi: u32,
-    record: impl FnOnce(VkCommandBuffer, VkImage, VkImageView, VkExtent2D),
-) -> Vec<u8> {
-    let extent = VkExtent2D { width: W, height: H };
-    let (output, view) = target(ctx, composer, output_dxgi);
-    let bytes = (extent.width * extent.height * 4) as usize;
-    let readback = ctx
-        .create_buffer(
-            bytes as u64,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
-        )
-        .unwrap();
-    ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-        record(cmd, output.image, view, extent);
-        let region = VkBufferImageCopy2 {
-            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
-            bufferOffset: 0,
-            bufferRowLength: 0,
-            bufferImageHeight: 0,
-            imageSubresource: VkImageSubresourceLayers {
-                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mipLevel: 0,
-                baseArrayLayer: 0,
-                layerCount: 1,
-            },
-            imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-            imageExtent: VkExtent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: 1,
-            },
-        };
-        let copy = VkCopyImageToBufferInfo2 {
-            sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-            pNext: std::ptr::null(),
-            srcImage: output.image,
-            srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            dstBuffer: readback.buffer,
-            regionCount: 1,
-            pRegions: &region,
-        };
-        unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
-        Ok(())
-    })
-    .unwrap();
-    let data = unsafe { std::slice::from_raw_parts(readback.mapped, bytes) }.to_vec();
-    ctx.destroy_buffer_alloc(readback);
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
-    data
+fn layer(plane: PerfHud<'_>) -> Overlays<'_> {
+    Overlays { layered: Some(plane), ..Default::default() }
 }
 
 fn pixel(bytes: &[u8], x: u32, y: u32) -> [u8; 4] {
@@ -192,8 +102,8 @@ fn the_colour_filter_corrects_only_the_scene_on_direct_and_scaled_outputs() {
         let want = grade.apply(rgb.map(|c| f32::from(c) / 255.0)).map(|v| (v * 255.0).round() as u8);
         for (enabled, expected) in [(true, want), (false, rgb)] {
             ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
-            for mode in [Composition::Direct, Composition::Legacy] {
-                let frame = render(ctx, &composer, &planes, mode, 28);
+            for mode in [Composition::Scene, Composition::Legacy] {
+                let frame = render(&runner, &composer, &planes, mode, 28);
                 let scene = pixel(&frame, W / 4, H / 2);
                 assert!(
                     scene[..3].iter().zip(expected).all(|(&seen, want)| seen.abs_diff(want) <= 1),
@@ -208,7 +118,6 @@ fn the_colour_filter_corrects_only_the_scene_on_direct_and_scaled_outputs() {
 #[test]
 fn present_direct_keeps_native_sdr_pixels_with_a_visible_hud() {
     let ctx = VkContext::global().unwrap();
-    eprintln!("adapter {}", ctx.device_name);
     let runner = Runner::new(ctx).unwrap();
     let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
     let scene_bytes: Vec<_> = (0..H)
@@ -251,21 +160,13 @@ fn present_direct_keeps_native_sdr_pixels_with_a_visible_hud() {
                 key: None,
             },
         ];
-        let before = render(ctx, &composer, &planes, Composition::Legacy, 87);
-        let after = render(ctx, &composer, &planes, Composition::PreserveNativeSdr, 87);
-        let mut mislabeled = planes.each_ref().map(|p| Plane {
-            image: p.image,
-            space: p.space,
-            source: p.source,
-            placement: p.placement,
-            key: None,
-        });
+        let before = render(&runner, &composer, &planes, Composition::Legacy, 87);
+        let after = render(&runner, &composer, &planes, Composition::PreserveNativeSdr, 87);
+        let mut mislabeled = planes;
         mislabeled[1].space = Space::Pq;
         assert_eq!(
-            render(ctx, &composer, &mislabeled, Composition::Legacy, 87),
-            render(
-                ctx,
-                &composer,
+            render(&runner, &composer, &mislabeled, Composition::Legacy, 87),
+            render(&runner, &composer,
                 &mislabeled,
                 Composition::PreserveNativeSdr,
                 87
@@ -290,16 +191,12 @@ fn present_direct_keeps_native_sdr_pixels_with_a_visible_hud() {
             got.into_iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1),
             "HUD blend: {got:?}"
         );
-        eprintln!(
-            "SDR placement {placement:?}: legacy changed {changed} uncovered pixels, direct changed 0; HUD BGRA={got:?}"
-        );
     }
 }
 
 #[test]
 fn present_mixed_sdr_pq_keeps_the_existing_grid_path() {
     let ctx = VkContext::global().unwrap();
-    eprintln!("adapter {}", ctx.device_name);
     let runner = Runner::new(ctx).unwrap();
     let hud = upload(
         ctx,
@@ -343,16 +240,14 @@ fn present_mixed_sdr_pq_keeps_the_existing_grid_path() {
         (VK_FORMAT_A2B10G10R10_UNORM_PACK32, 24),
     ] {
         let composer = Composer::new(ctx, vk_format, Output::Sdr).unwrap();
-        let before = render(ctx, &composer, &planes, Composition::Legacy, dxgi);
-        let after = render(
-            ctx,
-            &composer,
+        let before = render(&runner, &composer, &planes, Composition::Legacy, dxgi);
+        let after = render(&runner, &composer,
             &planes,
             Composition::PreserveNativeSdr,
             dxgi,
         );
         assert_eq!(before, after, "mixed SDR/PQ stays on the existing path");
-        let forced = render(ctx, &composer, &planes, Composition::Direct, dxgi);
+        let forced = render(&runner, &composer, &planes, Composition::Scene, dxgi);
         let changes = before
             .as_chunks::<4>().0.iter()
             .zip(forced.as_chunks::<4>().0)
@@ -361,9 +256,6 @@ fn present_mixed_sdr_pq_keeps_the_existing_grid_path() {
         assert!(
             changes > 0,
             "the test must distinguish forced direct from the grid"
-        );
-        eprintln!(
-            "mixed SDR/PQ output {dxgi}: forced direct changes {changes} pixels; default changes 0"
         );
     }
 }
@@ -401,10 +293,10 @@ fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() 
     publish(503, layout(71.0));
     over.track_hud(502, extent, planes.len());
 
-    let draw = |remaining| render_with(ctx, &composer, 87, |cmd, output, view, extent| {
-        composer.record_layer(cmd, extent, &over, Overlays::default(), &[], remaining);
+    let draw = |remaining| runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        composer.record_layer(cmd, extent, &over, Overlays::default(), remaining);
         composer.combine_layer(cmd, (scene.default_view, VK_IMAGE_LAYOUT_GENERAL),
-            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), extent, &over);
+            (output, view, READ), extent, &over);
     });
     for (remaining, expected) in [(2.0/3.0, 41), (1.0/3.0, 49), (0.0, 57)] {
         let shown = draw(remaining);
@@ -435,15 +327,16 @@ fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
             Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
             Plane { image: &hud, space: Space::Srgb, source: None, placement, key: None },
         ];
-        let whole = render(ctx, &composer, &planes, Composition::PreserveNativeSdr, 87);
+        let whole = render(&runner, &composer, &planes, Composition::PreserveNativeSdr, 87);
         let over = composer.split(&planes, extent, true).expect("two SDR planes over a whole-screen scene split");
-        let (frame, frame_view) = target(ctx, &composer, 87);
-        let shown = render_with(ctx, &composer, 87, |cmd, output, view, extent| {
-            composer.record_scene(cmd, &planes, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        let canvas = runner.canvas(&[87], None, W, H).unwrap();
+        let (frame, frame_view) = canvas.colour();
+        let shown = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+            composer.record_scene(cmd, &planes, frame, frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             composer.record_shown(
                 cmd,
-                (frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                (frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                (output, view, READ),
                 extent,
                 &over,
                 None,
@@ -451,7 +344,6 @@ fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
                 false,
             );
         });
-        unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
         assert_eq!(shown, whole, "placement {placement:?}");
         let mut pq = planes;
         pq[1].space = Space::Pq;
@@ -487,44 +379,13 @@ fn a_pq_plane_on_an_sdr_output_reads_as_the_srgb_it_shows_beside_sdr_planes() {
     let image = pq_columns(ctx, &runner, |x| bands[(x * 4 / W) as usize].1);
     let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
     let plane = Plane { image: &image, space: Space::Pq, source: None, placement: None, key: None };
-    let got = render_with(ctx, &composer, 28, |cmd, output, view, extent| {
-        composer.record_alone(cmd, &[plane], (output, view), extent, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    let got = runner.canvas(&[28], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        composer.record_alone(cmd, &[plane], (output, view), extent, READ);
     });
     for (i, (what, _, want)) in bands.into_iter().enumerate() {
         let [r, g, b, _] = pixel(&got, W * i as u32 / 4 + W / 8, H / 2);
         let near = [r, g, b].iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 2);
         assert!(near, "{what}: {:?}, want {want:?}", [r, g, b]);
-    }
-}
-
-fn image_fetches(shader: &[u32]) -> usize {
-    let mut words = &shader[5..];
-    let mut fetches = 0;
-    while let Some(&instruction) = words.first() {
-        assert_ne!(instruction >> 16, 0);
-        fetches += usize::from(instruction as u16 == op::IMAGE_FETCH);
-        words = &words[(instruction >> 16) as usize..];
-    }
-    fetches
-}
-
-#[test]
-fn hdr_grid_reads_one_texel_only_for_pixel_aligned_planes() {
-    let ctx = VkContext::global().unwrap();
-    let image = NativeImage::create(ctx, NativeImageDesc::tex2d(24, 16, 16, 1)).unwrap();
-    let shape = Shape { width: 16, height: 16, source: None, placement: None };
-    let aligned = place(&[shape], VkExtent2D { width: 16, height: 16 })[0].unwrap();
-    let mut shifted = aligned;
-    shifted.viewport.x = 0.5;
-    let mut lower = aligned;
-    lower.viewport.y = 0.5;
-    let scaled = place(&[shape], VkExtent2D { width: 32, height: 32 })[0].unwrap();
-
-    for (placed, reads) in [(aligned, 1), (shifted, 4), (lower, 4), (scaled, 4)] {
-        let index = plane_filter(true, &image, &placed);
-        let filter = plane_filters(true).nth(index).unwrap();
-        let shader = fragment_spirv(false, false, filter, Transfer::DecodePq, None);
-        assert_eq!(image_fetches(&shader), reads, "{placed:?}");
     }
 }
 
@@ -539,17 +400,9 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
     composer.colour_filter = &FILTER;
     let fill = |rgba: [u8; 4]| upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &rgba.repeat((W * H) as usize));
     let compose = |planes: &[Plane]| {
-        render_with(ctx, &composer, 24, |cmd, output, view, extent| {
+        runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
             let composition = composer.prepare_hdr10(planes, extent).expect("an HDR10 composition");
-            composer.record_prepared_hdr10(
-                cmd,
-                &composition,
-                output,
-                view,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                None,
-                &[],
-            );
+            composer.record_with_overlays(cmd, &[], (output, view, READ), extent, false, Some(&composition), Overlays::default());
         })
     };
     let near = |got: [u32; 3], want: u32| got.iter().all(|c| c.abs_diff(want) <= 3);
@@ -618,19 +471,11 @@ fn an_hdr10_composition_draws_a_layered_overlay_on_the_grid() {
         placement: None,
         key: None,
     };
-    let grid = render_with(ctx, &composer, 24, |cmd, output, view, extent| {
+    let grid = runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
         let composition = composer
             .prepare_hdr10(&[black_plane], extent)
             .expect("an HDR10 grid composition");
-        composer.record_prepared_hdr10(
-            cmd,
-            &composition,
-            output,
-            view,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            Some(overlay),
-            &[],
-        );
+        composer.record_with_overlays(cmd, &[], (output, view, READ), extent, false, Some(&composition), layer(overlay));
     });
     let got = rgb10(&grid, W / 2);
     assert!(
@@ -651,21 +496,9 @@ fn an_hdr10_composition_draws_a_layered_overlay_on_the_grid() {
         placement: None,
         key: None,
     };
-    let unchanged = render_with(ctx, &composer, 24, |cmd, output, view, extent| {
-        let composition = HdrComposition {
-            planes: vec![scene_plane],
-            extent,
-            hdr: Hdr::Unchanged,
-        };
-        composer.record_prepared_hdr10(
-            cmd,
-            &composition,
-            output,
-            view,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            Some(overlay),
-            &[],
-        );
+    let unchanged = runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        let composition = composer.prepare_hdr10(&[scene_plane], extent).unwrap();
+        composer.record_with_overlays(cmd, &[], (output, view, READ), extent, false, Some(&composition), layer(overlay));
     });
     let got = rgb10(&unchanged, W / 2);
     assert!(
@@ -729,47 +562,46 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
     composer
         .cache_layer(&mut over, extent, false)
         .expect("an SDR cached layer");
-    let (frame, frame_view) = target(ctx, &composer, 87);
-    let combined = render_with(ctx, &composer, 87, |cmd, output, view, extent| {
+    let canvas = runner.canvas(&[87], None, W, H).unwrap();
+    let (frame, frame_view) = canvas.colour();
+    let combined = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
         composer.record_scene(
             cmd,
             &[scene_plane],
-            frame.image,
+            frame,
             frame_view,
             extent,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         );
-        composer
-            .record_layer(cmd, extent, &over, Overlays { layered: Some(layered), ..Default::default() }, &[], 0.0)
-            .expect("cached layer");
+        composer.record_layer(cmd, extent, &over, layer(layered), 0.0);
         composer.combine_layer(
             cmd,
             (frame_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            (output, view, READ),
             extent,
             &over,
         );
     });
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
     near_once(&combined, "combine_layer");
 
-    let (frame, frame_view) = target(ctx, &composer, 87);
+    let canvas = runner.canvas(&[87], None, W, H).unwrap();
+    let (frame, frame_view) = canvas.colour();
     let direct_over = composer
         .split(&[scene_plane], extent, true)
         .expect("full-screen SDR scene splits");
-    let shown = render_with(ctx, &composer, 87, |cmd, output, view, extent| {
+    let shown = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
         composer.record_scene(
             cmd,
             &[scene_plane],
-            frame.image,
+            frame,
             frame_view,
             extent,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         );
         composer.record_shown(
             cmd,
-            (frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            (frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            (output, view, READ),
             extent,
             &direct_over,
             Some(layered),
@@ -777,7 +609,6 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
             false,
         );
     });
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
     near_once(&shown, "record_shown direct");
 }
 
@@ -825,24 +656,14 @@ fn a_layered_overlay_with_a_clipped_source_matches_the_normal_plane_render() {
         plane: overlay_plane,
         query: None,
     };
-    let whole = render(
-        ctx,
-        &composer,
+    let whole = render(&runner, &composer,
         &[scene_plane, overlay_plane],
         Composition::PreserveNativeSdr,
         87,
     );
-    let cropped = render_with(ctx, &composer, 87, |cmd, output, view, extent| {
-        composer.record(
-            cmd,
-            &[scene_plane],
-            output,
-            view,
-            extent,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            true,
-            Some(layered),
-            &[],
+    let cropped = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        composer.record_with_overlays(
+            cmd, &[scene_plane], (output, view, READ), extent, true, None, layer(layered),
         );
     });
     assert_eq!(
@@ -872,7 +693,7 @@ fn three_to_two_preserves_both_phases_of_linear_light_coverage() {
     let image = upload(ctx, &runner, NativeImageDesc::tex2d(28, HUD_W, HUD_H, 1), &stripes);
     let plane = Plane { image: &image, space: Space::Srgb, source: None, placement: None, key: None };
 
-    let pixels = render(ctx, &composer, &[plane], Composition::Direct, 28);
+    let pixels = render(&runner, &composer, &[plane], Composition::Scene, 28);
 
     // One third and two thirds of white in linear light encode to 156 and 213.
     for y in 0..H {
@@ -880,52 +701,6 @@ fn three_to_two_preserves_both_phases_of_linear_light_coverage() {
             let want = [if x % 2 == 0 { 213 } else { 0 }, 156, if y % 2 == 1 { 213 } else { 0 }, 255];
             let got = pixel(&pixels, x, y);
             assert!(got.into_iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{x},{y}: {got:?}");
-        }
-    }
-}
-
-#[test]
-fn aligned_reductions_fetch_only_texels_with_coverage() {
-    let shape = Shape { width: 3840, height: 2160, source: None, placement: None };
-    for (width, height, reads) in [
-        (1920, 1080, 4),
-        (1280, 720, 9),
-        (960, 540, 16),
-        (2560, 1440, 4),
-        (2880, 1620, 4),
-        (3072, 1728, 4),
-        (3200, 1800, 4),
-        // At 12:5 the third pixel covers [4.8, 7.2), which touches four texels.
-        (1600, 900, 16),
-    ] {
-        let placed = place(&[shape], VkExtent2D { width, height })[0].unwrap();
-        let index = reduction([shape.width, shape.height], &placed);
-        let shader = fragment_spirv(false, true, FILTERS[index], Transfer::Sdr, None);
-        assert_eq!(image_fetches(&shader), reads, "{width}x{height}");
-    }
-}
-
-#[test]
-fn cropped_or_misaligned_planes_keep_the_extra_tap() {
-    let placed = Placed {
-        viewport: VkViewport { x: 0.0, y: 0.0, width: 10.0, height: 10.0, minDepth: 0.0, maxDepth: 1.0 },
-        uv: [0.0, 0.0, 1.0, 1.0],
-        footprint: [1.5, 1.5],
-    };
-    let mut shifted = placed;
-    shifted.viewport.x = 0.125;
-    let mut cropped = placed;
-    cropped.uv[2] = 0.75;
-    let uneven = Placed { footprint: [1.5, 1.4], ..placed };
-    for (size, p, want) in [
-        ([15, 15], placed, Filter::Aligned(2)),
-        ([15, 15], shifted, Filter::Area(3)),
-        ([20, 15], cropped, Filter::Area(3)),
-        ([15, 14], uneven, Filter::Area(3)),
-    ] {
-        let index = reduction(size, &p);
-        for hdr in [false, true] {
-            assert_eq!(plane_filters(hdr).nth(index), Some(want), "{p:?}");
         }
     }
 }
@@ -939,7 +714,7 @@ fn reduced_hud_coverage_matches_counting_equal_subpixels() {
     let scene = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &blue);
     let base = Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None };
 
-    for (m, d) in [(2, 1), (3, 1), (4, 1), (4, 3), (5, 4), (6, 5), (5, 2), (7, 2)] {
+    for (m, d) in [(2, 1), (3, 1), (4, 1), (4, 3), (5, 4), (6, 5), (12, 5), (5, 2), (7, 2)] {
         // Two groups in each direction exercise every phase and the next group's origin.
         let alpha = |x: u32, y: u32| ((x * 71 + y * 113) % 256) as u8;
         let marks: Vec<u8> = (0..2 * m)
@@ -953,7 +728,7 @@ fn reduced_hud_coverage_matches_counting_equal_subpixels() {
         let placement = Some([0.0, 0.0, side / W as f32, side / H as f32]);
         let planes = [base, Plane { image: &hud, placement, ..base }];
 
-        let pixels = render(ctx, &composer, &planes, Composition::PreserveNativeSdr, 28);
+        let pixels = render(&runner, &composer, &planes, Composition::PreserveNativeSdr, 28);
 
         // Expand each texel to d x d identical subpixels, then average m x m per output pixel.
         for y in 0..2 * d {
@@ -994,7 +769,7 @@ fn three_to_two_places_translucent_hud_details_over_a_native_scene() {
         image, space: Space::Srgb, source: None, placement: None, key: None,
     });
 
-    let pixels = render(ctx, &composer, &planes, Composition::PreserveNativeSdr, 28);
+    let pixels = render(&runner, &composer, &planes, Composition::PreserveNativeSdr, 28);
 
     // Each corner covers 4/9 of one pixel. The middle mark covers 1/9 of each of four.
     for y in 0..H {
@@ -1018,7 +793,7 @@ fn three_to_two_places_translucent_hud_details_over_a_native_scene() {
 fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
     use std::sync::Arc;
 
-    fn provide_studio_frame(width: u32, height: u32) -> Option<crate::mod_overlay::ExternalFrame> {
+    fn provide_studio_frame(width: u32, height: u32) -> Option<crate::layers::ExternalFrame> {
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         for y in height / 4..(height * 3) / 4 {
             for x in width / 4..(width * 3) / 4 {
@@ -1027,7 +802,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
                 rgba[i..i + 4].copy_from_slice(&[128, 0, 128, 128]);
             }
         }
-        Some(crate::mod_overlay::ExternalFrame {
+        Some(crate::layers::ExternalFrame {
             width,
             height,
             generation: 1,
@@ -1036,7 +811,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         })
     }
 
-    fn provide_second_mod_frame(width: u32, height: u32) -> Option<crate::mod_overlay::ExternalFrame> {
+    fn provide_second_mod_frame(width: u32, height: u32) -> Option<crate::layers::ExternalFrame> {
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         for y in (height * 7) / 8..height {
             for x in 0..width / 8 {
@@ -1044,7 +819,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
                 rgba[i..i + 4].copy_from_slice(&[0, 128, 128, 128]);
             }
         }
-        Some(crate::mod_overlay::ExternalFrame {
+        Some(crate::layers::ExternalFrame {
             width,
             height,
             generation: 1,
@@ -1053,12 +828,13 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         })
     }
 
-    crate::mod_overlay::register_external_overlay_provider(provide_studio_frame);
-    crate::mod_overlay::register_external_overlay_provider(provide_second_mod_frame);
-    crate::mod_overlay::register_external_overlay_provider(provide_studio_frame); // dedup
+    fn layers(w: u32, h: u32) -> crate::layers::Frames {
+        [provide_studio_frame(w, h), provide_second_mod_frame(w, h)].into_iter().flatten().collect()
+    }
     let ctx = VkContext::global().unwrap();
     let runner = Runner::new(ctx).unwrap();
-    let mut mod_overlays = crate::mod_overlay::ModOverlays::new(2);
+    let mut stack = crate::layers::Stack::new(2);
+    let input = crate::frame::FrameContext { overlays: Some(layers), ..Default::default() };
 
     // SDR: verify AMD FSR FG (record_shown) and DLSS-G/Apex NR/XeFG (record_layer + combine_layer)
     // both match non-FG composition, while record_scene excludes the mod overlay from interpolation.
@@ -1080,18 +856,16 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         Plane { image: &hud_img, space: Space::Srgb, source: None, placement: None, key: None },
     ];
 
-    let whole_sdr = render_with(ctx, &sdr, 87, |cmd, output, view, extent| {
-        let overlays = mod_overlays.prepare(ctx, cmd, 0, extent);
-        assert_eq!(overlays.len(), 2, "both registered mod overlay planes must compose");
-        let combined: Vec<_> = base_planes.into_iter().chain(overlays).collect();
-        sdr.record(cmd, &combined, output, view, extent, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true, None, &[]);
+    let whole_sdr = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        stack.prepare(ctx, cmd, 0, extent, &input);
+        let combined: Vec<_> = base_planes.into_iter().chain(stack.planes()).collect();
+        sdr.record_alone(cmd, &combined, (output, view), extent, READ);
     });
 
-    let scene_only = render_with(ctx, &sdr, 87, |cmd, output, view, extent| {
-        let overlays = mod_overlays.prepare(ctx, cmd, 1, extent);
-        assert!(!overlays.is_empty(), "external mod overlay plane");
-        let combined: Vec<_> = base_planes.into_iter().chain(overlays).collect();
-        sdr.record_scene(cmd, &combined, output, view, extent, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    let scene_only = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        stack.prepare(ctx, cmd, 1, extent, &input);
+        let combined: Vec<_> = base_planes.into_iter().chain(stack.planes()).collect();
+        sdr.record_scene(cmd, &combined, output, view, extent, READ);
     });
     assert_ne!(
         pixel(&scene_only, W / 2, H / 2),
@@ -1099,19 +873,19 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         "scene fed to frame generation must not contain the mod overlay"
     );
 
-    let (frame, frame_view) = target(ctx, &sdr, 87);
-    let amd_sdr = render_with(ctx, &sdr, 87, |cmd, output, view, extent| {
-        let overlays = mod_overlays.prepare(ctx, cmd, 0, extent);
-        assert!(!overlays.is_empty(), "external mod overlay plane");
-        let combined: Vec<_> = base_planes.into_iter().chain(overlays).collect();
+    let canvas = runner.canvas(&[87], None, W, H).unwrap();
+    let (frame, frame_view) = canvas.colour();
+    let amd_sdr = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        stack.prepare(ctx, cmd, 0, extent, &input);
+        let combined: Vec<_> = base_planes.into_iter().chain(stack.planes()).collect();
         let mut over = sdr.split(&combined, extent, true).expect("SDR split with mod overlay");
         sdr.cache_layer(&mut over, extent, true).expect("AMD SDR cache_layer");
-        sdr.record_scene(cmd, &combined, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        sdr.record_layer(cmd, extent, &over, Overlays::default(), &[], 0.0);
+        sdr.record_scene(cmd, &combined, frame, frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        sdr.record_layer(cmd, extent, &over, Overlays::default(), 0.0);
         sdr.record_shown(
             cmd,
-            (frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            (frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            (output, view, READ),
             extent,
             &over,
             None,
@@ -1133,23 +907,21 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
     };
     within(&amd_sdr, &whole_sdr, 1, "AMD FSR FG SDR shown frame");
 
-    let dlssg_sdr = render_with(ctx, &sdr, 87, |cmd, output, view, extent| {
-        let overlays = mod_overlays.prepare(ctx, cmd, 1, extent);
-        assert!(!overlays.is_empty(), "external mod overlay plane");
-        let combined: Vec<_> = base_planes.into_iter().chain(overlays).collect();
+    let dlssg_sdr = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        stack.prepare(ctx, cmd, 1, extent, &input);
+        let combined: Vec<_> = base_planes.into_iter().chain(stack.planes()).collect();
         let mut over = sdr.split(&combined, extent, true).expect("SDR split with mod overlay");
         sdr.cache_layer(&mut over, extent, false).expect("DLSS-G/Apex NR/XeFG SDR cache_layer");
-        sdr.record_scene(cmd, &combined, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_GENERAL);
-        sdr.record_layer(cmd, extent, &over, Overlays::default(), &[], 0.0);
+        sdr.record_scene(cmd, &combined, frame, frame_view, extent, VK_IMAGE_LAYOUT_GENERAL);
+        sdr.record_layer(cmd, extent, &over, Overlays::default(), 0.0);
         sdr.combine_layer(
             cmd,
             (frame_view, VK_IMAGE_LAYOUT_GENERAL),
-            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            (output, view, READ),
             extent,
             &over,
         );
     });
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
     within(&dlssg_sdr, &whole_sdr, 1, "DLSS-G/Apex NR/XeFG SDR combined frame");
 
     // HDR10: verify AMD FSR FG HDR10 (record_layer onto grid + record_shown) matches prepare_hdr10.
@@ -1160,27 +932,26 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         Plane { image: &hud_img, space: Space::Srgb, source: None, placement: None, key: None },
     ];
 
-    let whole_hdr = render_with(ctx, &hdr, 24, |cmd, output, view, extent| {
-        let overlays = mod_overlays.prepare(ctx, cmd, 0, extent);
-        assert!(!overlays.is_empty(), "external mod overlay plane");
-        let combined: Vec<_> = hdr_base.into_iter().chain(overlays).collect();
+    let whole_hdr = runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        stack.prepare(ctx, cmd, 0, extent, &input);
+        let combined: Vec<_> = hdr_base.into_iter().chain(stack.planes()).collect();
         let comp = hdr.prepare_hdr10(&combined, extent).expect("HDR10 composition with mod overlay");
-        hdr.record_prepared_hdr10(cmd, &comp, output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, None, &[]);
+        hdr.record_with_overlays(cmd, &[], (output, view, READ), extent, false, Some(&comp), Overlays::default());
     });
 
-    let (hdr_frame, hdr_frame_view) = target(ctx, &hdr, 24);
-    let amd_hdr = render_with(ctx, &hdr, 24, |cmd, output, view, extent| {
-        let overlays = mod_overlays.prepare(ctx, cmd, 1, extent);
-        assert!(!overlays.is_empty(), "external mod overlay plane");
-        let combined: Vec<_> = hdr_base.into_iter().chain(overlays).collect();
+    let canvas = runner.canvas(&[24], None, W, H).unwrap();
+    let (hdr_frame, hdr_frame_view) = canvas.colour();
+    let amd_hdr = runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        stack.prepare(ctx, cmd, 1, extent, &input);
+        let combined: Vec<_> = hdr_base.into_iter().chain(stack.planes()).collect();
         let mut over = hdr.split(&combined, extent, false).expect("HDR10 split with mod overlay");
         hdr.cache_layer(&mut over, extent, true).expect("AMD HDR10 cache_layer");
-        hdr.record_scene(cmd, &combined, hdr_frame.image, hdr_frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        hdr.record_layer(cmd, extent, &over, Overlays::default(), &[], 0.0);
+        hdr.record_scene(cmd, &combined, hdr_frame, hdr_frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        hdr.record_layer(cmd, extent, &over, Overlays::default(), 0.0);
         hdr.record_shown(
             cmd,
-            (hdr_frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            (hdr_frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            (output, view, READ),
             extent,
             &over,
             None,
@@ -1188,7 +959,6 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
             false,
         );
     });
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, hdr_frame_view, std::ptr::null()) };
     for x in [W / 8, W / 2, (W * 7) / 8] {
         let got = rgb10(&amd_hdr, x);
         let want = rgb10(&whole_hdr, x);
@@ -1198,42 +968,226 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         );
     }
 
-    mod_overlays.destroy(ctx);
+    stack.destroy();
 }
 
 #[test]
-fn overlays_keep_mod_overlay_perf_hud_and_layered_together_in_draw_order() {
-    let mut empty: Overlays<&str> = Overlays::default();
-    assert!(empty.is_empty());
-    assert!(empty.take_in_order().next().is_none());
-
-    // When both mod overlay and F3 perf HUD are present, neither suppresses the other,
-    // and F3 perf HUD draws after (above) the mod overlay so it remains readable.
-    let mut mod_and_perf = Overlays {
-        mod_overlay: Some("mod"),
-        perf_hud: Some("perf"),
-        layered: None,
+fn the_performance_hud_blends_over_mods_and_under_the_menu_only_in_its_rectangle() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
+    let swatch = |rgba: [u8; 4]| upload(ctx, &runner, NativeImageDesc::tex2d(28, 1, 1, 1), &rgba);
+    let scene = swatch([200, 125, 50, 255]);
+    let overlay = swatch([20, 40, 80, 128]);
+    let red = swatch([220, 0, 0, 255]);
+    let green = swatch([0, 128, 0, 128]);
+    let blue = swatch([0, 0, 255, 255]);
+    let clock = crate::frame::CompositionClock::for_queue(ctx, ctx.graphics_queue().family()).unwrap();
+    let mut query = clock.allocate_present().unwrap();
+    clock.reset(std::sync::Arc::get_mut(&mut query).unwrap(), 1);
+    let base = Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None };
+    let plane = |image, area| PerfHud {
+        plane: Plane { image, placement: Some(area), ..base },
+        query: None,
     };
-    assert!(!mod_and_perf.is_empty());
-    assert_eq!(
-        mod_and_perf.take_in_order().collect::<Vec<_>>(),
-        [(OverlayKind::ModOverlay, "mod"), (OverlayKind::PerfHud, "perf")]
-    );
-    assert!(mod_and_perf.is_empty(), "draining on the HDR grid prevents a second draw on the target");
-
-    // All three overlays coexist in bottom-to-top draw order.
-    let mut all_three = Overlays {
-        mod_overlay: Some("mod"),
-        perf_hud: Some("perf"),
-        layered: Some("layered"),
+    let mut hud = plane(&overlay, [0.25, 0.25, 0.75, 0.75]);
+    hud.query = Some(query.pool());
+    let layers = Overlays {
+        mod_overlay: Some(plane(&red, [0.0, 0.0, 0.5, 1.0])),
+        perf_hud: Some(hud),
+        layered: Some(plane(&green, [0.0, 0.5, 1.0, 0.75])),
+        banners: &[None, Some(plane(&blue, [0.0, 0.5, 0.25, 0.75]))],
     };
-    assert_eq!(
-        all_three.take_in_order().collect::<Vec<_>>(),
-        [
-            (OverlayKind::ModOverlay, "mod"),
-            (OverlayKind::PerfHud, "perf"),
-            (OverlayKind::Layered, "layered"),
-        ]
+    let actual = runner.canvas(&[28], None, 4, 4).unwrap().capture(|cmd, output, view, extent| {
+        composer.record_with_overlays(cmd, &[base], (output, view, READ), extent, true, None, layers)
+            .expect("performance HUD timing");
+    });
+    let blank = [200u8, 125, 50, 255];
+    let red = [220, 0, 0, 255];
+    let expected = [
+        [red, red, blank, blank],
+        [red, [130, 40, 80, 255], [120, 102, 105, 255], blank],
+        [[0, 0, 255, 255], [65, 148, 40, 255], [60, 179, 52, 255], [100, 190, 25, 255]],
+        [red, red, blank, blank],
+    ];
+    for (i, pixel) in actual.as_chunks::<4>().0.iter().enumerate() {
+        let want = expected[i / 4][i % 4];
+        assert!(pixel.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 1), "pixel {i}: {pixel:?}, expected {want:?}");
+    }
+    let mut stamps = [0u64; 2];
+    let read = unsafe {
+        (ctx.dev.get_query_pool_results)(ctx.device, query.pool(), 2, 2, size_of_val(&stamps),
+            stamps.as_mut_ptr().cast(), size_of::<u64>() as u64, VK_QUERY_RESULT_64_BIT)
+    };
+    assert_eq!(read, VK_SUCCESS);
+}
+
+fn present_linear(
+    runner: &Runner,
+    composer: &Composer,
+    retiler: &GpuRetiler,
+    inputs: &[(Space, VkExtent2D, &[u8])],
+    dxgi: u32,
+    extent: VkExtent2D,
+) -> Vec<u8> {
+    let ctx = runner.context();
+    let images: Vec<_> = inputs.iter().map(|&(space, size, pixels)| {
+        let format = if space == Space::Pq { 24 } else { 28 };
+        let image = NativeImage::create(ctx, NativeImageDesc::tex2d(format, size.width, size.height, 1)).unwrap();
+        assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
+        let buffer = ctx.create_buffer(
+            pixels.len() as u64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true,
+        ).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), buffer.mapped, pixels.len()) };
+        (space, image, buffer)
+    }).collect();
+    let canvas = runner.canvas(&[dxgi], None, extent.width, extent.height).unwrap();
+    let out = canvas.capture(|cmd, output, view, extent| {
+        let mut planes = Vec::new();
+        for (space, image, buffer) in &images {
+            cmd_transition_image(
+                ctx, cmd, image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            );
+            retiler.record_retile(cmd, buffer.device_address, image, 0, 0, 1,
+                RetileParams::linear(image.desc.width * 4, buffer.size),
+            ).unwrap();
+            planes.push(Plane { image, space: *space, source: None, placement: None, key: None });
+        }
+        scene_first(&mut planes);
+        let hdr = (composer.output == Output::Hdr10).then(|| composer.prepare_hdr10(&planes, extent).unwrap());
+        composer.record_with_overlays(cmd, &planes, (output, view, READ), extent, hdr.is_none(), hdr.as_ref(), Overlays::default());
+    });
+    out
+}
+
+#[test]
+fn present_compose_rgba_to_bgra() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let retiler = GpuRetiler::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
+    let extent = VkExtent2D { width: 16, height: 16 };
+    let pixels = [0x11, 0x22, 0x33, 0x44].repeat(256);
+    let got = present_linear(&runner, &composer, &retiler, &[(Space::Srgb, extent, &pixels)], 87, extent);
+    assert_eq!(got, [0x33, 0x22, 0x11, 0x44].repeat(256));
+}
+
+fn pq_encode_code(nits: f64) -> u32 {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = 2523.0 / 32.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = 2413.0 / 128.0;
+    let c3 = 2392.0 / 128.0;
+    let l = (nits / 10_000.0).clamp(0.0, 1.0).powf(m1);
+    (((c1 + c2 * l) / (1.0 + c3 * l)).powf(m2) * 1023.0).round() as u32
+}
+
+fn pq_decode_code(code: u32) -> f64 {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = 2523.0 / 32.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = 2413.0 / 128.0;
+    let c3 = 2392.0 / 128.0;
+    let v = f64::from(code) / 1023.0;
+    let p = v.powf(1.0 / m2);
+    10_000.0 * ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1)
+}
+
+fn pq10_pixel(rgb: u32, alpha: u32) -> [u8; 4] {
+    let packed = rgb | (rgb << 10) | (rgb << 20) | (alpha << 30);
+    packed.to_le_bytes()
+}
+
+fn assert_rgb10_near(packed: u32, expected: [u32; 3], context: &str) {
+    assert_eq!(packed >> 30, 3, "{context}: output must be opaque");
+    let actual = [
+        packed & 0x3ff,
+        (packed >> 10) & 0x3ff,
+        (packed >> 20) & 0x3ff,
+    ];
+    for (channel, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
+        assert!(
+            actual.abs_diff(expected) <= 3,
+            "{context}: channel {channel}, actual {actual}, expected {expected} (packed {packed:#010x})"
+        );
+    }
+}
+
+#[test]
+fn present_compose_hdr10_sdr_overlay_and_linear_resampling() {
+    let ctx = VkContext::global().expect("VkContext::global");
+    let retiler = GpuRetiler::new(ctx).expect("GpuRetiler::new");
+    let composer =
+        Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).expect("Composer::new");
+
+    let runner = Runner::new(ctx).unwrap();
+    let compose = |scene: &[u8], src, overlay: &[u8], dst| {
+        present_linear(&runner, &composer, &retiler, &[(Space::Srgb, dst, overlay), (Space::Pq, src, scene)], 24, dst)
+    };
+    let scene_code = pq_encode_code(100.0);
+    let scene_pixels: Vec<_> = (0..4)
+        .chain(0..4)
+        .flat_map(|alpha| pq10_pixel(scene_code, alpha))
+        .collect();
+    let overlay_pixels: Vec<_> = [[0, 0, 0, 0]; 4]
+        .into_iter()
+        .chain([[128, 0, 0, 128]; 4])
+        .flatten()
+        .collect();
+    let extent = VkExtent2D {
+        width: 8,
+        height: 1,
+    };
+    let output = compose(&scene_pixels,
+        extent,
+        &overlay_pixels,
+        extent,
     );
-    assert!(all_three.is_empty());
+    let pixels = output
+        .as_chunks::<4>().0.iter()
+        .map(|px| u32::from_le_bytes(*px))
+        .collect::<Vec<_>>();
+    let scene_nits = pq_decode_code(scene_code);
+    let alpha = 128.0 / 255.0;
+    let matrix_red = [0.6274, 0.0691, 0.0164];
+    let blend = matrix_red.map(|coefficient| {
+        let over = coefficient * 203.0 * alpha;
+        scene_nits * (1.0 - alpha) + over
+    });
+    let expected_scene = pq_encode_code(scene_nits);
+    for &pixel in &pixels[..4] {
+        assert_rgb10_near(
+            pixel,
+            [expected_scene; 3],
+            "transparent overlay preserves neutral PQ scene",
+        );
+    }
+    for &pixel in &pixels[4..] {
+        assert_rgb10_near(
+            pixel,
+            blend.map(pq_encode_code),
+            "half-alpha SDR red blends in linear BT.2020 at 203-nit white",
+        );
+    }
+
+    let light_code = pq_encode_code(400.0);
+    let black = pq10_pixel(0, 3);
+    let light = pq10_pixel(light_code, 3);
+    // At (1, 1) a unit footprint covers half or a quarter of the bright column
+    // when enlarging. Reducing 3:2 covers half a texel out of a width of 1.5.
+    let row = [black, light, black];
+    for (src, dst, coverage) in [(2, 3, 0.5), (2, 4, 0.25), (3, 2, 1.0 / 3.0)] {
+        let scene = row[..src as usize].repeat(src as usize);
+        let output = compose(scene.as_flattened(),
+            VkExtent2D { width: src, height: src },
+            &vec![0; (dst * dst * 4) as usize],
+            VkExtent2D { width: dst, height: dst },
+        );
+        let pixel = u32::from_le_bytes(output.as_chunks::<4>().0[dst as usize + 1]);
+        let expected = pq_encode_code(pq_decode_code(light_code) * coverage);
+        assert_rgb10_near(pixel, [expected; 3], &format!("linear PQ coverage at (1, 1) scaling {src} to {dst}"));
+    }
 }

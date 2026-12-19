@@ -29,7 +29,6 @@ const NAT_PRESET_REQUEST: u64 = 0x50A8_8363_10CB_8585;
 const NAT_PRESET_READY: u64 = 0xD63B_4184_9A13_96D8;
 const NAT_PRESET_RENDER: u64 = 0x07F7_AC55_3636_FE1F;
 
-const RVA_PLAYER_PED: usize = 0x0AB5_6E38;
 const RVA_PED_POOL: usize = 0x0AB5_7D08;
 const JASON_MODEL: u64 = 0xFBF1_DAE4_1545_B75D;
 const LUCIA_MODEL: u64 = 0x6B13_B6B4_3F95_9856;
@@ -58,12 +57,6 @@ pub fn on_save_load() {
     }
 }
 
-pub fn force_redraw(slot: usize) {
-    if let Ok(mut m) = machine().try_lock() {
-        m.force_redraw(slot);
-    }
-}
-
 fn ped_look_hash(b: usize, ped_ptr: usize) -> u64 {
     if b == 0 || ped_ptr < 0x1_0000 {
         return 0;
@@ -78,34 +71,7 @@ fn ped_look_hash(b: usize, ped_ptr: usize) -> u64 {
 /// Finds the other protagonist (Jason/Lucia) in the ped pool, excluding `player_ped`.
 fn find_partner_ped_ptr(b: usize, player_ped: usize) -> (usize, u64) {
     let Some(pool) = rd(b + RVA_PED_POOL) else { return (0, 0) };
-    let (Some(storage), Some(stride), Some(cap), Some(slots), Some(mask)) = (
-        rd(pool),
-        crate::mem::u32(pool + 8),
-        crate::mem::u32(pool + 12),
-        rd(pool + 0x28),
-        crate::mem::u32(pool + 0x30),
-    ) else {
-        return (0, 0);
-    };
-    if !(0x40..=0x4000).contains(&stride) || cap == 0 || cap > 16384 || mask == 0 {
-        return (0, 0);
-    }
-    for i in 0..cap as usize {
-        let Some(st) = crate::mem::u32(slots + i * 4) else { break };
-        if st & mask != mask {
-            continue;
-        }
-        let p = storage + i * stride as usize;
-        if p == player_ped {
-            continue;
-        }
-        let Some(arch) = rd(p + 0x20) else { continue };
-        let Some(model) = crate::mem::u64(arch + 0x60) else { continue };
-        if model == JASON_MODEL || model == LUCIA_MODEL {
-            return (p, model);
-        }
-    }
-    (0, 0)
+    crate::preview_copy::find_in_pool(pool, player_ped, &[JASON_MODEL, LUCIA_MODEL]).unwrap_or_default()
 }
 
 struct PedInfo {
@@ -115,7 +81,7 @@ struct PedInfo {
 }
 
 fn ped_of(b: usize, slot: usize) -> Option<PedInfo> {
-    let player_ptr = rd(b + RVA_PLAYER_PED).unwrap_or(0);
+    let player_ptr = rd(b + pl::PLAYER_PED_PTR).unwrap_or(0);
     if slot == 0 {
         let ped = vise_link::invoke(NAT_PLAYER_PED_ID, &[])?;
         let idx = vise_link::invoke(NAT_PLAYER_INDEX, &[])?;

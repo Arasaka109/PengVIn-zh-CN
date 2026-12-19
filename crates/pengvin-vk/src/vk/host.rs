@@ -1,13 +1,12 @@
 use pengvin_shader::HostGfx;
 
-use super::context::{UmFeatures, VkContext};
+use super::context::{Subgroups, UmFeatures, VkContext};
 use super::image::FormatSupport;
 use super::ffi::{
     VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
-    VK_MEMORY_PROPERTY_PROTECTED_BIT, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-    VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
+    VK_MEMORY_PROPERTY_PROTECTED_BIT,
     VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV, VK_SHADER_STAGE_COMPUTE_BIT,
     VK_UM_IDENTITY_HEAP_SIZE_RADV, VkPhysicalDeviceMemoryProperties,
     VkPhysicalDeviceProperties, VkResult,
@@ -319,10 +318,6 @@ impl ArenaFacts {
         };
         let hidden = |kind: u32| flags(kind) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT == 0;
         (0..types.len() as u32).rev().filter(binds).max_by_key(|&kind| (hidden(kind), size(kind)))
-    }
-
-    pub fn sparse_limits(props: &VkPhysicalDeviceProperties) -> (u64, bool) {
-        (props.limitsAndSparse[56 / 8], props.limitsAndSparse[520 / 8] as u32 != 0)
     }
 
     pub const fn missing(&self, span: u64) -> Option<ArenaMissing> {
@@ -876,16 +871,12 @@ pengvin_core::choices!(Portable {
 });
 
 impl Descriptors {
-    fn of(unified_memory: bool, portable: Portable) -> Self {
+    pub(super) fn of(unified_memory: bool, portable: Portable) -> Self {
         if unified_memory && portable == Portable::Off {
             Self::Native
         } else {
             Self::Indexed
         }
-    }
-
-    pub(super) fn before_device(driver_maps_title_memory: bool) -> Self {
-        Self::of(driver_maps_title_memory, crate::settings::settings().portable)
     }
 }
 
@@ -1084,24 +1075,14 @@ pub struct TargetCaps {
 }
 
 impl TargetCaps {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
         unified_memory: bool,
-        subgroup_size_control: bool,
-        compute_full_subgroups: bool,
-        required_subgroup_size_stages: u32,
-        min_subgroup_size: u32,
-        max_subgroup_size: u32,
+        subgroups: Subgroups,
         vulkan_memory_model: bool,
         compute_derivative_groups: [bool; 2],
         fragment_barycentric: bool,
     ) -> Self {
-        let compute_subgroups = subgroup_size_control
-            && compute_full_subgroups
-            && (required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
-        let has_lanes = |lanes: u32| {
-            compute_subgroups && lanes >= min_subgroup_size && lanes <= max_subgroup_size
-        };
+        let has_lanes = |lanes| subgroups.full && subgroups.required(VK_SHADER_STAGE_COMPUTE_BIT, lanes).is_some();
         Self {
             compute_wave64: has_lanes(64),
             compute_wave32_paired: has_lanes(32) && vulkan_memory_model,
@@ -1175,7 +1156,9 @@ pub fn nvidia_target() -> pengvin_shader::Target {
     let mut base = pengvin_shader::Target { turns: false, quad_mask_word: true, ..pengvin_shader::Target::default() };
     ShaderFacts::resolve(VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, false, NVIDIA_F32_DENORMALS, 49_152, 28_672, 32_768)
         .apply(&mut base);
-    let caps = TargetCaps::resolve(false, true, true, VK_SHADER_STAGE_COMPUTE_BIT, 32, 32, true, [true, true], true);
+    let caps = TargetCaps::resolve(false, Subgroups {
+        control: true, full: true, stages: VK_SHADER_STAGE_COMPUTE_BIT, min: 32, max: 32,
+    }, true, [true; 2], true);
     caps.supported_targets(base, false)[0]
 }
 
@@ -1227,9 +1210,7 @@ pub struct Host {
 
 impl Host {
     pub(super) fn resolve(ctx: &VkContext) -> Self {
-        let mut properties: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-        unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut properties) };
-
+        let properties = &ctx.properties;
         let caps = ctx.um_caps();
         tracing::info!("{}", caps.line(ctx.driver_id));
         let unified = caps.features;
@@ -1251,11 +1232,7 @@ impl Host {
         );
         let target_caps = TargetCaps::resolve(
             unified.is_some(),
-            ctx.subgroup_size_control,
-            ctx.compute_full_subgroups,
-            ctx.subgroup_size_props.requiredSubgroupSizeStages,
-            ctx.subgroup_size_props.minSubgroupSize,
-            ctx.subgroup_size_props.maxSubgroupSize,
+            ctx.subgroups,
             ctx.vulkan_memory_model,
             ctx.extensions.compute_derivative_groups,
             ctx.extensions.fragment_shader_barycentric,
@@ -1279,14 +1256,14 @@ impl Host {
         let pci_pdev = ctx.pci_address.map(pci_pdev);
         let amdgpu_info = pci_pdev
             .as_deref()
-            .filter(|_| properties.vendorID == MenuFacts::VENDOR_AMD)
+            .filter(|_| properties.vendor_id == MenuFacts::VENDOR_AMD)
             .and_then(pengvin_linux::drm::amdgpu_device_info_at_pci);
         let mut shader_facts = ShaderFacts::resolve(
             ctx.driver_id,
             ctx.extensions.shader_stencil_export,
             ctx.shader_rounding_mode_rtz_f16,
             ctx.f32_denormals,
-            ctx.max_compute_lds,
+            ctx.properties.limits.max_compute_shared_memory_size,
             ctx.max_mesh_lds,
             ctx.max_task_lds,
         );
@@ -1298,11 +1275,11 @@ impl Host {
         }
         Self {
             card: Card {
-                vendor: properties.vendorID,
-                device: properties.deviceID,
-                pipeline_cache_uuid: properties.pipelineCacheUUID,
+                vendor: properties.vendor_id,
+                device: properties.device_id,
+                pipeline_cache_uuid: properties.pipeline_cache_uuid,
             },
-            menu: MenuFacts::resolve(properties.vendorID, properties.deviceID, &ctx.device_name),
+            menu: MenuFacts::resolve(properties.vendor_id, properties.device_id, &ctx.device_name),
             pci_pdev,
             amdgpu_info,
             native_mix_f16: caps.native_mix_f16,
@@ -1321,7 +1298,7 @@ impl Host {
             sparse_images: ctx.sparse_images,
             provider,
             unified,
-            descriptors: Descriptors::of(unified.is_some(), crate::settings::settings().portable),
+            descriptors: Descriptors::of(unified.is_some(), ctx.portable),
             title_memory,
             no_arena,
             arena,
@@ -1341,10 +1318,10 @@ impl Host {
         properties: &VkPhysicalDeviceProperties,
         memory: &VkPhysicalDeviceMemoryProperties,
     ) -> u64 {
-        let kind = match properties.deviceType {
-            VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 3,
-            VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 2,
-            VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 1,
+        let kind = match properties.device_type {
+            ash::vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+            ash::vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+            ash::vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
             _ => 0,
         };
         let local_mib = Self::local_vram_mib(memory);
@@ -1667,11 +1644,13 @@ mod tests {
             shader_facts: ShaderFacts::resolve(facts.driver, true, true, if facts.driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY { NVIDIA_F32_DENORMALS } else { RADV_F32_DENORMALS }, 0, 0, 0),
             target_caps: TargetCaps::resolve(
                 facts.unified.is_some(),
-                facts.size_control,
-                facts.full_subgroups,
-                facts.stages,
-                facts.lanes.0,
-                facts.lanes.1,
+                Subgroups {
+                    control: facts.size_control,
+                    full: facts.full_subgroups,
+                    stages: facts.stages,
+                    min: facts.lanes.0,
+                    max: facts.lanes.1,
+                },
                 facts.memory_model,
                 [true; 2],
                 true,

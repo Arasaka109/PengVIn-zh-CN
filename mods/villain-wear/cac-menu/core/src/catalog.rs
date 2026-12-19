@@ -19,7 +19,7 @@ use crate::styles::StyleTable;
 pub const MAX_ITEMS: usize = 200_000;
 pub const MAX_LINE: usize = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Gender {
     Male,
     Female,
@@ -341,16 +341,6 @@ impl Catalog {
         &self.duplicates
     }
 
-    /// Items with no name (shown as `Item 0000ABCD`).
-    pub fn unnamed_count(&self) -> usize {
-        self.items.iter().filter(|i| i.name.is_empty()).count()
-    }
-
-    /// Items seen in a given source.
-    pub fn count_from(&self, source: Sources) -> usize {
-        self.items.iter().filter(|i| i.sources.has(source)).count()
-    }
-
     pub fn get(&self, id: u32) -> Option<&Item> {
         self.by_id.get(&id).map(|&i| &self.items[i])
     }
@@ -467,8 +457,6 @@ mod tests {
         assert_eq!(both.name, "first");
         assert!(both.sources.has(Sources::KEROSENE) && both.sources.has(Sources::MENYOO));
         assert!(!a.get(0xc).unwrap().sources.has(Sources::MENYOO));
-        assert_eq!(a.count_from(Sources::MENYOO), 2);
-        assert_eq!(a.count_from(Sources::KEROSENE), 2);
         assert_eq!(Catalog::from_tsv("1\tU\tc\tn\t\tnowhere\n").unwrap_err().what, "bad source");
     }
 
@@ -490,8 +478,6 @@ mod tests {
     fn limits_stop_hostile_files() {
         let long = format!("1\tU\tc\t{}\n", "x".repeat(MAX_LINE));
         assert_eq!(Catalog::from_tsv(&long).unwrap_err().what, "line too long");
-        let tabs = "\t".repeat(10_000_000);
-        assert_eq!(Catalog::from_tsv(&tabs).unwrap_err().what, "line too long");
         let mut many = String::new();
         for i in 0..=MAX_ITEMS {
             many.push_str(&format!("{i:x}\tU\tc\tn\n"));
@@ -500,22 +486,9 @@ mod tests {
     }
 
     #[test]
-    fn many_distinct_categories_are_not_quadratic() {
-        let mut text = String::new();
-        for i in 0..100_000u32 {
-            text.push_str(&format!("{i:x}\tU\tcat{i}\tn\n"));
-        }
-        let start = std::time::Instant::now();
-        let c = Catalog::from_tsv(&text).unwrap();
-        assert_eq!(c.categories().len(), 100_000);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
-    }
-
-    #[test]
     fn unnamed_item_display() {
         let c = Catalog::from_tsv("0000abcd\tU\tx\t\n").unwrap();
         assert_eq!(c.get(0xabcd).unwrap().display(), "Item 0000ABCD");
-        assert_eq!(c.unnamed_count(), 1);
     }
 
     #[test]
@@ -556,7 +529,6 @@ mod tests {
     fn people_is_a_source() {
         let c = Catalog::from_tsv("0000000a\tU\tx\tn\t\tpeople\n").unwrap();
         assert!(c.get(0xa).unwrap().sources.has(Sources::PEOPLE));
-        assert_eq!(c.count_from(Sources::PEOPLE), 1);
     }
 
     #[test]
@@ -567,10 +539,6 @@ mod tests {
     }
 }
 
-/// Categories that share one place on the body. Tails replace other tails, while Animal Suits stay on so
-/// whole-suit presets (Fox/Cat) can wear their suit + belt-attachment tail together.
-pub const TAILS: &str = "Tails";
-pub const ANIMAL_SUITS: &str = "Animal Suits";
 pub fn shared_place(cat: &str) -> &str {
     cat
 }

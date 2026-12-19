@@ -1,7 +1,7 @@
 
 use crate::gfx::{Contour, Point};
 
-use super::art::{BLACK, Face, TextFonts, WHITE, polygon, set_text};
+use super::art::{BLACK, Face, TextFonts, WHITE, orient, polygon, set_text};
 
 /// The title's pictures that have a Sony counterpart, by number (its table +0x619d170: the face
 /// buttons Y B A X are 0x3004..0x3007, then L1 L2 L3 R1 R2 R3, Start and Back).
@@ -18,10 +18,6 @@ fn point(x: f64, y: f64) -> Point {
     }
 }
 
-fn contour(points: &[Point]) -> Option<Contour> {
-    polygon(points)
-}
-
 fn circle(cx: f64, cy: f64, r: f64) -> Option<Contour> {
     let points: Vec<Point> = (0..64)
         .map(|i| {
@@ -29,7 +25,7 @@ fn circle(cx: f64, cy: f64, r: f64) -> Option<Contour> {
             point(cx + r * a.cos(), cy + r * a.sin())
         })
         .collect();
-    contour(&points)
+    polygon(&points)
 }
 
 fn rounded(x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> Option<Contour> {
@@ -46,7 +42,7 @@ fn rounded(x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> Option<Contour> {
             points.push(point(cx + r * a.cos(), cy + r * a.sin()));
         }
     }
-    contour(&points)
+    polygon(&points)
 }
 
 /// The convex polygon `corners` (clockwise on screen) with each corner rounded to radius `r`, then grown by
@@ -77,14 +73,14 @@ fn rounded_polygon(corners: &[(f64, f64)], r: f64, grow: f64) -> Option<Contour>
             points.push(point(cx + (r + grow) * a.cos(), cy + (r + grow) * a.sin()));
         }
     }
-    contour(&points)
+    polygon(&points)
 }
 
 fn plus(half: f64, width: f64, degrees: f64) -> Option<Contour> {
     let (s, c) = degrees.to_radians().sin_cos();
     let w = width / 2.0;
     let at = |x: f64, y: f64| point(MID + x * c - y * s, MID + x * s + y * c);
-    contour(&[
+    polygon(&[
         at(-w, -half),
         at(w, -half),
         at(w, -w),
@@ -108,48 +104,35 @@ fn triangle(cy: f64, r: f64) -> Option<Contour> {
             point(MID + r * a.cos(), cy + r * a.sin())
         })
         .collect();
-    contour(&points)
+    polygon(&points)
 }
 
-fn label(
-    text: &str,
-    cap: f64,
-    centre: (i16, i16),
-    fonts: &dyn TextFonts,
-) -> Option<([u8; 4], Vec<Contour>)> {
-    let contours = set_text(text, Face::Bold, cap, centre, 1.0, fonts)?;
-    Some((BLACK, super::art::orient(contours)))
+fn label(text: &str, cap: f64, centre: (i16, i16), fonts: &dyn TextFonts) -> Option<([u8; 4], Vec<Contour>)> {
+    Some((BLACK, orient(set_text(text, Face::Bold, cap, centre, 1.0, fonts)?)))
 }
 
 fn face(symbol: Vec<Contour>) -> Option<Layers> {
+    Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), (BLACK, orient(symbol))])
+}
+
+fn shoulder(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
+    Some(vec![(WHITE, vec![rounded(60.0, 300.0, 1220.0, 980.0, 230.0)?]), label(text, 430.0, (640, 640), fonts)?])
+}
+
+fn stick(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
     Some(vec![
         (WHITE, vec![circle(MID, MID, 600.0)?]),
-        (BLACK, super::art::orient(symbol)),
+        (BLACK, orient(vec![circle(MID, MID, 530.0)?, circle(MID, MID, 470.0)?])),
+        label(text, 380.0, (640, 640), fonts)?,
     ])
 }
 
 pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
     const STROKE: f64 = 105.0;
-    let shoulder = |text: &str| -> Option<Layers> {
-        Some(vec![
-            (WHITE, vec![rounded(60.0, 300.0, 1220.0, 980.0, 230.0)?]),
-            label(text, 430.0, (640, 640), fonts)?,
-        ])
-    };
     let trigger = |text: &str| -> Option<Layers> {
         Some(vec![
             (WHITE, vec![rounded(170.0, 80.0, 1110.0, 1200.0, 330.0)?]),
             label(text, 430.0, (640, 660), fonts)?,
-        ])
-    };
-    let stick = |text: &str| -> Option<Layers> {
-        Some(vec![
-            (WHITE, vec![circle(MID, MID, 600.0)?]),
-            (
-                BLACK,
-                super::art::orient(vec![circle(MID, MID, 530.0)?, circle(MID, MID, 470.0)?]),
-            ),
-            label(text, 380.0, (640, 640), fonts)?,
         ])
     };
     match number {
@@ -166,12 +149,12 @@ pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
             triangle(700.0, 370.0)?,
             triangle(700.0, 370.0 - 2.0 * STROKE)?,
         ]),
-        34 => shoulder("L1"),
-        36 => shoulder("R1"),
+        34 => shoulder("L1", fonts),
+        36 => shoulder("R1", fonts),
         35 => trigger("L2"),
         37 => trigger("R2"),
-        16 => stick("L3"),
-        25 => stick("R3"),
+        16 => stick("L3", fonts),
+        25 => stick("R3", fonts),
         // The PS5's Options glyph: the button standing up, a tilted capsule under a cap of three bars, each
         // part white inside a black outline. Overlapping parts are layers of their own.
         38 => {
@@ -189,7 +172,7 @@ pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
                     })
                     .map(|(x, y)| point(cx + x * c - y * s, cy + x * s + y * c))
                     .collect();
-                contour(&points)
+                polygon(&points)
             };
             let mut bars = Vec::new();
             for (top, bottom) in [(75.0, 165.0), (205.0, 295.0), (335.0, 420.0)] {
@@ -222,38 +205,19 @@ pub(crate) fn nintendo_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers>
     let letter = |text: &str| -> Option<Layers> {
         Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), label(text, 620.0, (640, 640), fonts)?])
     };
-    let shoulder = |text: &str| -> Option<Layers> {
-        Some(vec![
-            (WHITE, vec![rounded(60.0, 300.0, 1220.0, 980.0, 230.0)?]),
-            label(text, 430.0, (640, 640), fonts)?,
-        ])
-    };
-    let stick = |text: &str| -> Option<Layers> {
-        Some(vec![
-            (WHITE, vec![circle(MID, MID, 600.0)?]),
-            (
-                BLACK,
-                super::art::orient(vec![circle(MID, MID, 530.0)?, circle(MID, MID, 470.0)?]),
-            ),
-            label(text, 380.0, (640, 640), fonts)?,
-        ])
-    };
-    let round_sign = |sign: Vec<Contour>| -> Option<Layers> {
-        Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), (BLACK, super::art::orient(sign))])
-    };
     match number {
         30 => letter("B"),
         31 => letter("A"),
         32 => letter("Y"),
         33 => letter("X"),
-        34 => shoulder("L"),
-        36 => shoulder("R"),
-        35 => shoulder("ZL"),
-        37 => shoulder("ZR"),
-        16 => stick("L"),
-        25 => stick("R"),
-        39 => round_sign(vec![rounded(330.0, 585.0, 950.0, 695.0, 55.0)?]),
-        38 => round_sign(vec![plus(310.0, 110.0, 0.0)?]),
+        34 => shoulder("L", fonts),
+        36 => shoulder("R", fonts),
+        35 => shoulder("ZL", fonts),
+        37 => shoulder("ZR", fonts),
+        16 => stick("L", fonts),
+        25 => stick("R", fonts),
+        39 => face(vec![rounded(330.0, 585.0, 950.0, 695.0, 55.0)?]),
+        38 => face(vec![plus(310.0, 110.0, 0.0)?]),
         _ => None,
     }
 }

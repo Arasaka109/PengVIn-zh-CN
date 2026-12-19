@@ -85,29 +85,29 @@ impl Resource {
         if self.dimension == Dimension::Tex1d && self.paired() {
             return None;
         }
-        let f = super::format(self.format)?;
+        let (bytes, block) = super::format(self.format)?;
         let whole = match self.format {
             19..=22 => 8,
             44..=47 => 4,
             118 | 119 => 2,
             120 => 1,
-            _ => f.bytes,
+            _ => bytes,
         };
         let depth = self.flags & DEPTH_STENCIL != 0 && self.dimension == Dimension::Tex2d;
-        let single = |usage| Some(vec![(usage, f.bytes, f.block)]);
+        let single = |usage| Some(vec![(usage, bytes, block)]);
         match self.format {
-            _ if self.dimension == Dimension::Tex3d => Some(vec![(USAGE_DATA, whole, f.block)]),
+            _ if self.dimension == Dimension::Tex3d => Some(vec![(USAGE_DATA, whole, block)]),
             22 | 47 | 120 if self.samples <= 1 && depth && mips > 1 => {
                 Some(vec![(USAGE_DEPTH, 0, 1), (USAGE_STENCIL, 1, 1)])
             }
             19 | 20 | 22 | 44 | 45 | 47 | 118 | 120 if depth => {
-                Some(vec![(USAGE_DEPTH, f.bytes, 1), (USAGE_STENCIL, 1, 1)])
+                Some(vec![(USAGE_DEPTH, bytes, 1), (USAGE_STENCIL, 1, 1)])
             }
             22 | 47 | 120 if self.samples <= 1 && !depth => {
                 Some(vec![(USAGE_LUMA, 0, 1), (USAGE_CHROMA, 1, 1)])
             }
             19 | 20 | 44 | 45 | 118 if self.samples <= 1 => {
-                Some(vec![(USAGE_LUMA, f.bytes, 1), (USAGE_CHROMA, 1, 1)])
+                Some(vec![(USAGE_LUMA, bytes, 1), (USAGE_CHROMA, 1, 1)])
             }
             19 | 20 | 22 | 44 | 45 | 47 | 118 | 120 => None,
             21 | 46 | 119 if !depth || mips > 1 => Some(vec![(USAGE_DATA, whole, 1)]),
@@ -139,7 +139,7 @@ pub struct MipReport {
     pub tail: [u32; 3],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlaneReport {
     pub usage: u32,
     pub data: Option<usize>,
@@ -283,7 +283,7 @@ impl Texture {
                 offset,
                 stencil: matches!(usage, USAGE_STENCIL | USAGE_CHROMA),
                 usage,
-                layout,
+                layout: layout.into(),
             });
         }
         let last = planes.last().ok_or(Error::Invalid)?;
@@ -307,15 +307,8 @@ impl Texture {
         let mips = first.mips.len() as u32;
         let empty = self.empty.map(|usage| PlaneReport {
             usage,
-            data: None,
-            size: 0,
-            slice_size: 0,
-            offset: 0,
-            alignment: 0,
-            element_bytes: 0,
-            standard_mips: 0,
-            tail_mips: 0,
             mips: vec![MipReport::default(); mips as usize],
+            ..PlaneReport::default()
         });
         let planes = empty
             .into_iter()

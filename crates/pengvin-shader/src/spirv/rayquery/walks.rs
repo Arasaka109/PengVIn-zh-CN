@@ -1,5 +1,6 @@
 
-use super::super::cfg::{Cfg, Terminator};
+use super::super::cfg::Cfg;
+use super::{is_bvh, vector_regs};
 use crate::gfx10::{Fields, Operand};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,20 +58,11 @@ fn block_end(cfg: &Cfg, b: usize) -> usize {
     next.unwrap_or_else(|| block.insts.last().map_or(block.offset, |i| i.offset + 4 * i.words.len()))
 }
 
-fn successors(term: &Terminator) -> Vec<usize> {
-    match *term {
-        Terminator::Jump(t) => vec![t],
-        Terminator::Branch { taken, not_taken, .. } => vec![taken, not_taken],
-        Terminator::Call { target, ret_block, .. } => vec![target, ret_block],
-        Terminator::IndirectJump { .. } | Terminator::End => vec![],
-    }
-}
-
 pub fn rayquery_walks(code: &[u8], wave64: bool) -> Result<Vec<RayWalk>, super::super::SpirvError> {
     let cfg = Cfg::build(code, wave64, 0)?;
     let mut ends: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for (b, block) in cfg.blocks.iter().enumerate() {
-        for s in successors(&block.term) {
+        for s in cfg.successors(b) {
             if s < cfg.blocks.len() && cfg.blocks[s].offset <= block.offset {
                 let end = ends.entry(cfg.blocks[s].offset).or_insert(0);
                 *end = (*end).max(block_end(&cfg, b));
@@ -81,17 +73,11 @@ pub fn rayquery_walks(code: &[u8], wave64: bool) -> Result<Vec<RayWalk>, super::
     let mut walks = Vec::new();
     for block in &cfg.blocks {
         for inst in &block.insts {
-            let Some(name) = inst.name() else { continue };
-            if name != "image_bvh64_intersect_ray" && name != "image_bvh_intersect_ray" {
+            if !is_bvh(inst.name()) {
                 continue;
             }
             let Fields::Image { data, addr, .. } = inst.fields(wave64) else { continue };
-            let mut regs = Vec::new();
-            for op in &addr {
-                if let Operand::Vector { reg, dwords } = *op {
-                    regs.extend((0..dwords).map(|k| reg.saturating_add(k)));
-                }
-            }
+            let regs: Vec<u8> = addr.iter().flat_map(vector_regs).collect();
             let result = match data {
                 Operand::Vector { reg, .. } => reg,
                 _ => 0,
@@ -99,7 +85,7 @@ pub fn rayquery_walks(code: &[u8], wave64: bool) -> Result<Vec<RayWalk>, super::
             let span = loops.iter().filter(|&&(head, end)| head <= inst.offset && inst.offset < end).min_by_key(|&&(head, end)| end - head).copied();
             let mut walk = RayWalk {
                 at: inst.offset,
-                bvh64: name == "image_bvh64_intersect_ray",
+                bvh64: inst.name() == Some("image_bvh64_intersect_ray"),
                 span,
                 addr: regs,
                 result,
@@ -129,8 +115,7 @@ pub fn rayquery_walks(code: &[u8], wave64: bool) -> Result<Vec<RayWalk>, super::
                             walk.capped = true;
                         }
                     }
-                    let _ = b;
-                    for s in successors(&other.term) {
+                    for s in cfg.successors(b) {
                         if s < cfg.blocks.len() && !inside(cfg.blocks[s].offset) && !walk.exits.contains(&cfg.blocks[s].offset) {
                             walk.exits.push(cfg.blocks[s].offset);
                         }
@@ -151,13 +136,6 @@ pub fn rayquery_walks(code: &[u8], wave64: bool) -> Result<Vec<RayWalk>, super::
     Ok(walks)
 }
 
-fn vgprs(op: &Operand) -> Vec<u8> {
-    match *op {
-        Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg.saturating_add(k)).collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn constant(op: &Operand) -> Option<i64> {
     match *op {
         Operand::Const(c @ 128..=192) => Some(i64::from(c) - 128),
@@ -168,17 +146,17 @@ fn constant(op: &Operand) -> Option<i64> {
 }
 
 fn vgpr_uses(fields: &Fields) -> (Vec<u8>, Vec<u8>) {
-    let all = |ops: &[&Option<Operand>]| ops.iter().filter_map(|o| o.as_ref()).flat_map(vgprs).collect::<Vec<u8>>();
+    let all = |ops: &[&Option<Operand>]| ops.iter().filter_map(|o| o.as_ref()).flat_map(vector_regs).collect::<Vec<u8>>();
     match fields {
-        Fields::Valu(v) => (v.src.iter().flat_map(vgprs).collect(), v.dst.as_ref().map(vgprs).unwrap_or_default()),
-        Fields::Flat { dst, addr, data, .. } => (all(&[addr, data]), dst.as_ref().map(vgprs).unwrap_or_default()),
-        Fields::Buffer { data, addr, .. } => (vgprs(addr), data.as_ref().map(vgprs).unwrap_or_default()),
+        Fields::Valu(v) => (v.src.iter().flat_map(vector_regs).collect(), v.dst.as_ref().map(vector_regs).unwrap_or_default()),
+        Fields::Flat { dst, addr, data, .. } => (all(&[addr, data]), dst.as_ref().map(vector_regs).unwrap_or_default()),
+        Fields::Buffer { data, addr, .. } => (vector_regs(addr), data.as_ref().map(vector_regs).unwrap_or_default()),
         Fields::Ds { dst, addr, data, .. } => {
-            let mut r = addr.as_ref().map(vgprs).unwrap_or_default();
-            r.extend(data.iter().flat_map(vgprs));
-            (r, dst.as_ref().map(vgprs).unwrap_or_default())
+            let mut r = addr.as_ref().map(vector_regs).unwrap_or_default();
+            r.extend(data.iter().flat_map(vector_regs));
+            (r, dst.as_ref().map(vector_regs).unwrap_or_default())
         }
-        Fields::Image { data, addr, .. } => (addr.iter().flat_map(vgprs).collect(), vgprs(data)),
+        Fields::Image { data, addr, .. } => (addr.iter().flat_map(vector_regs).collect(), vector_regs(data)),
         _ => (Vec::new(), Vec::new()),
     }
 }
@@ -222,8 +200,8 @@ fn after_walk(cfg: &Cfg, wave64: bool, walk: &mut RayWalk, (head, end): (usize, 
             let name = inst.name().unwrap_or("");
             if name.starts_with("global_load") || name.starts_with("flat_load") || name.starts_with("buffer_load") {
                 let (addr, at_offset) = match &fields {
-                    Fields::Flat { addr, offset, .. } => (addr.as_ref().map(vgprs).unwrap_or_default(), i64::from(*offset)),
-                    Fields::Buffer { addr, offset, .. } => (vgprs(addr), i64::from(*offset)),
+                    Fields::Flat { addr, offset, .. } => (addr.as_ref().map(vector_regs).unwrap_or_default(), i64::from(*offset)),
+                    Fields::Buffer { addr, offset, .. } => (vector_regs(addr), i64::from(*offset)),
                     _ => (Vec::new(), 0),
                 };
                 if let Some(&(root, off)) = addr.iter().find_map(|r| st.from.get(r)) {
@@ -247,7 +225,7 @@ fn after_walk(cfg: &Cfg, wave64: bool, walk: &mut RayWalk, (head, end): (usize, 
                 }
             }
         }
-        for s in successors(&cfg.blocks[b].term) {
+        for s in cfg.successors(b) {
             if s < cfg.blocks.len() {
                 stack.push((s, st.clone()));
             }

@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "The benchmark implementation uses these evidence types after the contract lands."
-)]
-
 pub(crate) mod cli;
 pub(crate) mod export;
 pub(crate) mod matrix;
@@ -15,35 +10,6 @@ pub(crate) mod stats;
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 5;
-
-#[derive(Debug)]
-pub enum Error {
-    NotImplemented,
-    Io(std::io::Error),
-    Json(serde_json::Error),
-    InvalidEvidence(String),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotImplemented => f.write_str("benchmark implementation is pending"),
-            Self::Io(error) => error.fmt(f),
-            Self::Json(error) => error.fmt(f),
-            Self::InvalidEvidence(reason) => f.write_str(reason),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::Json(error) => Some(error),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -65,14 +31,6 @@ pub struct MonotonicNs(pub u64);
 #[serde(rename_all = "snake_case")]
 pub enum Clock {
     Monotonic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PresentOutcome {
-    Accepted,
-    Rejected,
-    NoSurface,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,14 +106,14 @@ pub struct FocusLoss {
 }
 
 impl FocusLoss {
-    pub(crate) fn clip(self, (start, end): stats::Window) -> Option<Self> {
-        let start_ns = self.start_ns.max(start);
-        let end_ns = self.end_ns.min(end);
+    pub(crate) fn clip(self, window: stats::Window) -> Option<Self> {
+        let start_ns = self.start_ns.max(MonotonicNs(window.start_ns));
+        let end_ns = self.end_ns.min(MonotonicNs(window.end_ns));
         (start_ns < end_ns).then_some(Self { start_ns, end_ns })
     }
 }
 
-pub use pengvin_core::measurement::{GpuTimingStatus, PresentTiming, PresentWork};
+pub use pengvin_core::measurement::{GpuTimingStatus, PresentOutcome, PresentTiming, PresentWork};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudLevel {
@@ -196,43 +154,14 @@ impl Evidence {
 
 impl From<pengvin_gpu::frame::PresentSample> for Event {
     fn from(sample: pengvin_gpu::frame::PresentSample) -> Self {
-        use pengvin_gpu::frame::{GpuTimingStatus as RuntimeStatus, PresentOutcome as GpuOutcome};
-
-        let outcome = match sample.outcome {
-            GpuOutcome::Accepted => PresentOutcome::Accepted,
-            GpuOutcome::Rejected => PresentOutcome::Rejected,
-            GpuOutcome::NoSurface => PresentOutcome::NoSurface,
-        };
         Self {
             seq: sample.seq,
             at_ns: MonotonicNs(sample.at_ns),
             kind: EventKind::Present {
                 present_id: PresentId(sample.present_id),
-                outcome,
-                work: Some(PresentWork {
-                    draws: sample.draws,
-                    urgent_compiles: sample.urgent_compiles,
-                    urgent_links: sample.urgent_links,
-                    hold_ns: sample.hold_ns,
-                }),
-                timing: PresentTiming {
-                    sim_to_present_ns: sample.timing.sim_to_present_ns,
-                    cpu_busy_ns: sample.timing.cpu_busy_ns,
-                    gpu_busy_ns: sample.timing.gpu_busy_ns,
-                    gpu_span_ns: sample.timing.gpu_span_ns,
-                    gfx_busy_ns: sample.timing.gfx_busy_ns,
-                    gpu_status: match sample.timing.gpu_status {
-                        RuntimeStatus::Measured => GpuTimingStatus::Measured,
-                        RuntimeStatus::IncompleteWindow => GpuTimingStatus::IncompleteWindow,
-                        RuntimeStatus::MissingQuery => GpuTimingStatus::MissingQuery,
-                        RuntimeStatus::NoCommonDomain => GpuTimingStatus::NoCommonDomain,
-                    },
-                    title_queries_lost: sample.timing.title_queries_lost,
-                    composition_gpu_span_ns: sample.timing.composition_gpu_span_ns,
-                    composition_query_lost: sample.timing.composition_query_lost,
-                    hud_cpu_present_ns: sample.timing.hud_cpu_present_ns,
-                    hud_gpu_compose_ns: sample.timing.hud_gpu_compose_ns,
-                },
+                outcome: sample.outcome,
+                work: Some(sample.work()),
+                timing: sample.timing,
             },
         }
     }

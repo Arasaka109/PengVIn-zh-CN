@@ -1,4 +1,5 @@
-use super::{Check, Checks, Function};
+use super::Function;
+use super::checks;
 
 /// Retail `frame_render_phase_invoke` detour and phase labels.
 /// Ported from gamingwithhomie/larp.
@@ -12,8 +13,4 @@ pub struct RenderPhases {
     pub names: &'static [(u32, &'static str)],
 }
 
-impl Checks for RenderPhases {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        self.invoke.push(group, "invoke", out);
-    }
-}
+checks! { RenderPhases { invoke } ignoring { id, names } }

@@ -1,16 +1,17 @@
 //! `pengvin fg-replay`: offline deterministic A/B comparison of Vulkan frame generation backends
 //! (Intel XeFG, NVIDIA DLSS-G Full/Lite) on identical captured `.pvfg` gameplay frames.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use pengvin_gpu::vk::context::VkContext;
 use pengvin_gpu::vk::dlssg::capture::{FileHeader, Reader};
-use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, diff_heatmap_rgba, run_backend};
+use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, run_backend};
 use pengvin_gpu::vk::dlssg::{self, Mode, Shown};
+
+use crate::replay::Export;
 
 #[derive(Parser, Debug)]
 pub struct Args {
@@ -56,96 +57,6 @@ fn configure_vulkan_env(settings: &crate::settings::Settings) {
         // SAFETY: called before Vulkan or worker threads start.
         unsafe { std::env::set_var("NVXRT_CACHE", cache) };
     }
-}
-
-struct FfmpegPipe {
-    child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
-}
-
-impl FfmpegPipe {
-    fn spawn(out_mp4: &Path, width: u32, height: u32, fps: f64) -> Result<Self> {
-        let fps_str = format!("{fps:.3}");
-        let mut child = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s",
-                &format!("{width}x{height}"),
-                "-r",
-                &fps_str,
-                "-i",
-                "-",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "14",
-                "-pix_fmt",
-                "yuv420p",
-            ])
-            .arg(out_mp4)
-            .stdin(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("failed to start ffmpeg for {}", out_mp4.display()))?;
-        let stdin = child.stdin.take();
-        Ok(Self { child, stdin })
-    }
-
-    fn write_frame(&mut self, rgba: &[u8]) -> Result<()> {
-        if let Some(stdin) = &mut self.stdin {
-            stdin.write_all(rgba).context("writing frame to ffmpeg")?;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<()> {
-        drop(self.stdin.take());
-        let status = self.child.wait().context("waiting for ffmpeg")?;
-        if !status.success() {
-            bail!("ffmpeg exited with {status}");
-        }
-        Ok(())
-    }
-}
-
-fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-s",
-            &format!("{width}x{height}"),
-            "-i",
-            "-",
-            "-vf",
-            "format=rgb24",
-            "-frames:v",
-            "1",
-        ])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to start ffmpeg for {}", path.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(rgba).context("writing PNG frame to ffmpeg")?;
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("ffmpeg PNG export exited with {status}");
-    }
-    Ok(())
 }
 
 fn build_side_by_side_video(out_dir: &Path, a: &BackendSpec, b: &BackendSpec, fps: f64) -> Result<PathBuf> {
@@ -200,32 +111,6 @@ fn build_side_by_side_video(out_dir: &Path, a: &BackendSpec, b: &BackendSpec, fp
         }
     }
     Ok(out)
-}
-
-fn compute_vmaf_ffmpeg(gen_mp4: &Path, gt_mp4: &Path) -> Option<f64> {
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"])
-        .arg(gen_mp4)
-        .arg("-i")
-        .arg(gt_mp4)
-        .args(["-lavfi", "libvmaf=log_fmt=json:log_path=-", "-f", "null", "-"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for line in stderr.lines().rev() {
-        if let Some(pos) = line.find("VMAF score:") {
-            let rest = line[pos + "VMAF score:".len()..].trim();
-            if let Ok(val) = rest.split_whitespace().next().unwrap_or("").parse::<f64>()
-                && val.is_finite()
-            {
-                return Some(val);
-            }
-        }
-    }
-    None
 }
 
 fn print_summary(header: &FileHeader, stride: usize, reports: &[(BackendReport, Option<f64>)]) {
@@ -344,13 +229,9 @@ pub fn run(args: Args) -> Result<()> {
 
     let ctx = VkContext::global().map_err(|e| anyhow::anyhow!("VkContext::global: {e}"))?;
     let out_dir = args.out.clone().unwrap_or_else(|| args.capture.with_extension("replay"));
-    std::fs::create_dir_all(&out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
-    let frames_dir = out_dir.join("frames");
-    std::fs::create_dir_all(&frames_dir)?;
-
     let sample_step = (frames.len() / args.stride.max(1)) / 2;
+    let mut export = Export::new(&out_dir, [header.width, header.height], args.video, sample_step)?;
     let mut reports = Vec::new();
-    let mut saved_gt_png = false;
 
     let source_fps = args
         .source_fps
@@ -377,69 +258,38 @@ pub fn run(args: Args) -> Result<()> {
         } else {
             println!("Replaying {} ...", spec.display_name());
         }
-        let mp4_path = out_dir.join(format!("{}.mp4", spec.label()));
-        let want_vmaf = args.stride == spec.multiplier && args.stride >= 2;
-        let mut pipe = if args.video || want_vmaf {
-            Some(FfmpegPipe::spawn(&mp4_path, header.width, header.height, vid_fps)?)
-        } else {
-            None
-        };
-        let gt_mp4_path = out_dir.join(format!("ground_truth_{}x.mp4", spec.multiplier));
-        let mut gt_pipe = if want_vmaf {
-            Some(FfmpegPipe::spawn(&gt_mp4_path, header.width, header.height, vid_fps)?)
-        } else {
-            None
-        };
+        let label = spec.label();
+        let paired = args.stride == spec.multiplier && args.stride >= 2;
+        let mut video = (args.video || paired).then(|| export.video(&label, vid_fps)).transpose()?;
+        let mut reference = paired
+            .then(|| export.video(&format!("ground_truth_{}x", spec.multiplier), vid_fps))
+            .transpose()?;
         let report = run_backend(ctx, &header, &frames, spec, args.stride, |step| {
-            if want_vmaf {
-                if let (Some(p), Some(gp)) = (&mut pipe, &mut gt_pipe) {
-                    for (gen_img, gt_img) in step.generated_rgba.iter().zip(step.ground_truth_rgba.iter()) {
-                        p.write_frame(gen_img).map_err(|e| e.to_string())?;
-                        gp.write_frame(gt_img).map_err(|e| e.to_string())?;
+            if let Some(video) = &mut video {
+                if let Some(reference) = &mut reference {
+                    for (frame, real) in step.generated_rgba.iter().zip(step.ground_truth_rgba) {
+                        video.frame(frame)?;
+                        reference.frame(real)?;
                     }
-                }
-            } else if let Some(p) = &mut pipe {
-                for gen_img in step.generated_rgba {
-                    p.write_frame(gen_img).map_err(|e| e.to_string())?;
-                }
-                if args.stride == 1 {
-                    p.write_frame(step.real_rgba).map_err(|e| e.to_string())?;
+                } else {
+                    for frame in step.generated_rgba {
+                        video.frame(frame)?;
+                    }
+                    if args.stride == 1 {
+                        video.frame(step.real_rgba)?;
+                    }
                 }
             }
-            if step.step == sample_step
-                && let Some(gen0) = step.generated_rgba.first()
-            {
-                let png = frames_dir.join(format!("{}_step{:04}.png", spec.label(), step.step));
-                let _ = save_rgba_png(&png, header.width, header.height, gen0);
-                if let Some(gt) = step.ground_truth_rgba.first() {
-                    let heatmap = diff_heatmap_rgba(gen0, gt);
-                    let hm_png = frames_dir.join(format!("{}_step{:04}_heatmap.png", spec.label(), step.step));
-                    let _ = save_rgba_png(&hm_png, header.width, header.height, &heatmap);
-                    if !saved_gt_png {
-                        let gt_png = frames_dir.join(format!("ground_truth_step{:04}.png", step.step));
-                        let _ = save_rgba_png(&gt_png, header.width, header.height, gt);
-                        saved_gt_png = true;
-                    }
-                }
+            if let Some(frame) = step.generated_rgba.first() {
+                let real = step.ground_truth_rgba.first().map(|&rgba| ("ground_truth", rgba));
+                export.sample(step.step, &label, frame, real);
             }
             Ok(())
         })
         .map_err(anyhow::Error::msg)?;
-        if let Some(p) = pipe {
-            p.finish()?;
-        }
-        if let Some(gp) = gt_pipe {
-            gp.finish()?;
-        }
-        let vmaf = if want_vmaf && mp4_path.is_file() && gt_mp4_path.is_file() {
-            let score = compute_vmaf_ffmpeg(&mp4_path, &gt_mp4_path);
-            if !args.video {
-                let _ = std::fs::remove_file(&mp4_path);
-                let _ = std::fs::remove_file(&gt_mp4_path);
-            }
-            score
-        } else {
-            None
+        let vmaf = match video {
+            Some(video) => video.score(reference.as_mut())?,
+            None => None,
         };
         reports.push((report, vmaf));
     }

@@ -26,7 +26,7 @@ pub enum Fsr4Model {
     Lite,
 }
 
-pengvin_core::choices!(Fsr4Model {
+pengvin_core::choices!(rows Fsr4Model {
     Fsr4Model::Auto => "Auto",
     Fsr4Model::Fp8 => "FP8",
     Fsr4Model::Int8 => "INT8",
@@ -35,8 +35,6 @@ pengvin_core::choices!(Fsr4Model {
 });
 
 impl Fsr4Model {
-    pub const ALL: [Self; 5] = [Self::Auto, Self::Fp8, Self::Int8, Self::Int8Rdna2, Self::Lite];
-
     /// The name the performance overlay and logs give the network.
     pub fn short(self) -> &'static str {
         match self {

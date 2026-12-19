@@ -325,7 +325,7 @@ impl App {
                 }
             };
             let changes: Vec<(&str, Option<&Value>)> = picked.iter().map(|(key, value)| (key.as_str(), value.as_ref())).collect();
-            let result = crate::settings::write_all(&file, dialog.profile.as_deref(), &changes);
+            let result = self.save(&file, &changes);
             self.show_transfer();
             let ok = result.is_ok();
             self.wrote(result);

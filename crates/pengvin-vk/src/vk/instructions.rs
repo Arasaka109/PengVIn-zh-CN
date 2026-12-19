@@ -1150,5 +1150,4 @@ fn planned_wave64_compute_programs_match_the_console_on_the_card() {
         );
     }
 
-    card.runner.context().destroy_buffer_alloc(out_buf);
 }

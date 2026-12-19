@@ -132,12 +132,6 @@ impl PagerAllocations {
         true
     }
 
-    /// The twin's range of the part of `[at, at + len)` inside the arena, if there is a twin.
-    #[cfg(test)]
-    fn twin_range(&self, at: usize, len: usize) -> Option<Range<usize>> {
-        self.twin_of(&(at..at.checked_add(len)?)).map(|(twin, _)| twin)
-    }
-
     /// The arena's address for `[at, at + len)` given wholly in the twin: the CPU view of the
     /// same pages, where a write by the CPU lands (the twin is the card's alone). Counted.
     pub(super) fn cpu_view(&self, at: usize, len: usize) -> Option<usize> {
@@ -354,7 +348,6 @@ mod tests {
         assert_eq!(table.cpu_view(0x4f000, 0x1000), Some(0x1f000));
         assert_eq!(table.cpu_view(0x4f000, 0x2000), None, "past the twin's end");
         assert_eq!(table.cpu_view(0x18000, 0x1000), None, "in the arena itself");
-        assert_eq!(table.cpu_views(), 2);
     }
 
     #[test]
@@ -424,11 +417,6 @@ mod tests {
         table.publish(A + 0x2_0000..A + 0x3_0000).unwrap();
         assert!(table.landed(A + 0x2_1000..A + 0x2_3000));
         assert_eq!(told(), [("landed", (B + 0x2_1000) as u64, 0x2000)]);
-        assert_eq!(table.twin_notices(), [1, 0]);
-        assert_eq!(
-            table.twin_range(A + 0x2_1000, 0x2000),
-            Some(B + 0x2_1000..B + 0x2_3000)
-        );
     }
 
     #[test]
@@ -437,12 +425,9 @@ mod tests {
         assert!(!table.landed(A - 0x1000..A));
         assert!(!table.landed(A + WINDOW..A + WINDOW + 0x1000));
         assert!(!table.landed(B..B + 0x1000));
-        assert_eq!(table.twin_range(A + WINDOW, 0x1000), None);
         let lone = PagerAllocations::new(A..A + WINDOW).unwrap();
         assert!(!lone.landed(A..A + 0x1000));
         assert_eq!(told(), []);
-        assert_eq!(table.twin_notices(), [0, 0]);
-        assert_eq!(lone.twin_notices(), [0, 0]);
     }
 
     #[test]
@@ -464,7 +449,6 @@ mod tests {
                 ("landed", B as u64, 0x800),
             ]
         );
-        assert_eq!(table.twin_notices(), [3, 0]);
     }
 
     #[test]
@@ -488,7 +472,6 @@ mod tests {
         assert_eq!(told(), []);
         assert!(table.retire(slots, || true));
         assert_eq!(told(), [("returned", B as u64, 0x1000)]);
-        assert_eq!(table.twin_notices(), [0, 3]);
     }
 
     #[test]

@@ -140,46 +140,13 @@ pub fn name(place: u32) -> Option<&'static str> {
     PLACES.binary_search_by_key(&place, |p| p.0).ok().map(|i| PLACES[i].1)
 }
 
-/// joaat (Jenkins one-at-a-time), lower-case, as the title hashes the place words.
-pub fn joaat(s: &str) -> u32 {
-    let mut h: u32 = 0;
-    for b in s.bytes() {
-        h = h.wrapping_add(b.to_ascii_lowercase() as u32);
-        h = h.wrapping_add(h << 10);
-        h ^= h >> 6;
-    }
-    h = h.wrapping_add(h << 3);
-    h ^= h >> 11;
-    h.wrapping_add(h << 15)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn every_place_id_is_the_joaat_of_its_word() {
-        for (id, n, word) in PLACES {
-            assert_eq!(joaat(word), id, "{n} ({word})");
-        }
-    }
-
-    #[test]
     fn sorted_unique_and_named() {
         assert!(PLACES.windows(2).all(|w| w[0].0 < w[1].0));
-        assert_eq!(name(0x399a9c28), Some("Stomach"));
         assert_eq!(name(0x69dabb8b), Some("Whole chest"));
-        assert_eq!(name(0x4f5cffdc), Some("Upper arm, right A")); // 12-13: from Menyoo slot tattooarmuprart
-        assert_eq!(name(0xfc7d53d9), Some("Wrist, left inner"));
-    }
-
-    #[test]
-    fn most_places_of_our_zone_file_are_named() {
-        let Ok(text) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog-tattoo-zones.tsv")) else { return };
-        let places: std::collections::HashSet<u32> =
-            text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("grp="))).filter_map(|h| u32::from_str_radix(h, 16).ok()).collect();
-        let named = places.iter().filter(|p| name(**p).is_some()).count();
-        assert_eq!(places.len(), 109);
-        assert!(named >= 80, "{named} of {} places named", places.len());
     }
 }

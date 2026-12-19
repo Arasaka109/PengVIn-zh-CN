@@ -134,6 +134,48 @@ impl ValFact {
         }
     }
 
+    fn sentinel(&self) -> Option<Value> {
+        match self {
+            Self::InstPtr { sentinel, .. }
+            | Self::InstNodeIdx { sentinel, .. }
+            | Self::InstNodeByteOff { sentinel, .. }
+            | Self::InstAddr { sentinel, .. }
+            | Self::BlasBase { sentinel, .. }
+            | Self::BlasAddr { sentinel, .. }
+            | Self::TriAddr { sentinel, .. } => *sentinel,
+            _ => None,
+        }
+    }
+
+    fn with_hit(&self, origin: HitOrigin, sentinel: Option<Value>) -> Self {
+        match *self {
+            Self::InstPtr { .. } => Self::InstPtr { origin, sentinel },
+            Self::InstNodeIdx { .. } => Self::InstNodeIdx { origin, sentinel },
+            Self::InstNodeByteOff { .. } => Self::InstNodeByteOff { origin, sentinel },
+            Self::InstAddr { off, .. } => Self::InstAddr {
+                origin,
+                sentinel,
+                off,
+            },
+            Self::BlasBase { .. } => Self::BlasBase { origin, sentinel },
+            Self::BlasAddr { off, .. } => Self::BlasAddr {
+                origin,
+                sentinel,
+                off,
+            },
+            Self::TriPtr { .. } => Self::TriPtr { origin },
+            Self::TriNodeIdx { .. } => Self::TriNodeIdx { origin },
+            Self::TriNodeByteOff { .. } => Self::TriNodeByteOff { origin },
+            Self::TriNodePrimIdOff { .. } => Self::TriNodePrimIdOff { origin },
+            Self::TriAddr { off, .. } => Self::TriAddr {
+                origin,
+                sentinel,
+                off,
+            },
+            _ => Self::Tainted { origin },
+        }
+    }
+
     fn join(a: &Self, b: &Self, def_val: Value) -> Self {
         if a == b {
             return a.clone();
@@ -144,160 +186,18 @@ impl ValFact {
         if !a.hit_origin().is_none() && b.hit_origin().is_none() {
             return a.clone();
         }
-        let merge_sentinel = |sa: Option<Value>, sb: Option<Value>, joined: &HitOrigin| -> Option<Value> {
-            match joined {
-                HitOrigin::Single(_) => sa.or(sb),
-                HitOrigin::Multi(_) => {
-                    if sa == sb && sa.is_some() {
-                        sa
-                    } else {
-                        None
-                    }
-                }
-                HitOrigin::None => None,
-            }
-        };
+        if Self::same_variant_shape(a, b) {
+            let origin = a.hit_origin().join(&b.hit_origin());
+            let (sa, sb) = (a.sentinel(), b.sentinel());
+            let sentinel = match (a, &origin) {
+                (Self::InstPtr { .. }, HitOrigin::Multi(_)) => Some(def_val),
+                (Self::InstPtr { .. }, _) | (_, HitOrigin::Single(_)) => sa.or(sb),
+                (_, HitOrigin::Multi(_)) if sa == sb => sa,
+                _ => None,
+            };
+            return a.with_hit(origin, sentinel);
+        }
         match (a, b) {
-            (
-                Self::InstPtr {
-                    origin: oa,
-                    sentinel: sa,
-                },
-                Self::InstPtr {
-                    origin: ob,
-                    sentinel: sb,
-                },
-            ) => {
-                let origin = oa.join(ob);
-                let sentinel = match &origin {
-                    HitOrigin::Multi(_) => Some(def_val),
-                    _ => sa.or(*sb),
-                };
-                Self::InstPtr { origin, sentinel }
-            }
-            (
-                Self::InstNodeIdx {
-                    origin: oa,
-                    sentinel: sa,
-                },
-                Self::InstNodeIdx {
-                    origin: ob,
-                    sentinel: sb,
-                },
-            ) => {
-                let origin = oa.join(ob);
-                Self::InstNodeIdx {
-                    sentinel: merge_sentinel(*sa, *sb, &origin),
-                    origin,
-                }
-            }
-            (
-                Self::InstNodeByteOff {
-                    origin: oa,
-                    sentinel: sa,
-                },
-                Self::InstNodeByteOff {
-                    origin: ob,
-                    sentinel: sb,
-                },
-            ) => {
-                let origin = oa.join(ob);
-                Self::InstNodeByteOff {
-                    sentinel: merge_sentinel(*sa, *sb, &origin),
-                    origin,
-                }
-            }
-            (
-                Self::InstAddr {
-                    origin: oa,
-                    sentinel: sa,
-                    off: fa,
-                },
-                Self::InstAddr {
-                    origin: ob,
-                    sentinel: sb,
-                    off: fb,
-                },
-            ) if fa == fb => {
-                let origin = oa.join(ob);
-                Self::InstAddr {
-                    sentinel: merge_sentinel(*sa, *sb, &origin),
-                    origin,
-                    off: *fa,
-                }
-            }
-            (
-                Self::BlasBase {
-                    origin: oa,
-                    sentinel: sa,
-                },
-                Self::BlasBase {
-                    origin: ob,
-                    sentinel: sb,
-                },
-            ) => {
-                let origin = oa.join(ob);
-                Self::BlasBase {
-                    sentinel: merge_sentinel(*sa, *sb, &origin),
-                    origin,
-                }
-            }
-            (
-                Self::BlasAddr {
-                    origin: oa,
-                    sentinel: sa,
-                    off: fa,
-                },
-                Self::BlasAddr {
-                    origin: ob,
-                    sentinel: sb,
-                    off: fb,
-                },
-            ) if fa == fb => {
-                let origin = oa.join(ob);
-                Self::BlasAddr {
-                    sentinel: merge_sentinel(*sa, *sb, &origin),
-                    origin,
-                    off: *fa,
-                }
-            }
-            (Self::TriPtr { origin: oa }, Self::TriPtr { origin: ob }) => Self::TriPtr {
-                origin: oa.join(ob),
-            },
-            (Self::TriNodeIdx { origin: oa }, Self::TriNodeIdx { origin: ob }) => {
-                Self::TriNodeIdx {
-                    origin: oa.join(ob),
-                }
-            }
-            (Self::TriNodeByteOff { origin: oa }, Self::TriNodeByteOff { origin: ob }) => {
-                Self::TriNodeByteOff {
-                    origin: oa.join(ob),
-                }
-            }
-            (Self::TriNodePrimIdOff { origin: oa }, Self::TriNodePrimIdOff { origin: ob }) => {
-                Self::TriNodePrimIdOff {
-                    origin: oa.join(ob),
-                }
-            }
-            (
-                Self::TriAddr {
-                    origin: oa,
-                    sentinel: sa,
-                    off: fa,
-                },
-                Self::TriAddr {
-                    origin: ob,
-                    sentinel: sb,
-                    off: fb,
-                },
-            ) if fa == fb => {
-                let origin = oa.join(ob);
-                Self::TriAddr {
-                    sentinel: merge_sentinel(*sa, *sb, &origin),
-                    origin,
-                    off: *fa,
-                }
-            }
             (Self::TlasShr8Lo { queries: qa }, Self::TlasShr8Lo { queries: qb }) => {
                 let mut queries = qa.clone();
                 queries.extend(qb.iter().copied());
@@ -532,6 +432,13 @@ fn run_attr_dataflow(
         e.len() != before
     };
 
+    let inherit_excluded = |map: &mut HashMap<Value, Vec<Bool>>, from: Value, to: Value| -> bool {
+        match map.get(&from).cloned() {
+            Some(conds) => add_excluded(map, to, &conds),
+            None => false,
+        }
+    };
+
     let update_fact = |facts: &mut HashMap<Value, ValFact>, dst: Value, cand: ValFact| -> bool {
         if pinned_seeds.contains(&dst) {
             return false;
@@ -690,9 +597,7 @@ fn run_attr_dataflow(
                             w,
                             ValFact::BlasBase { origin, sentinel },
                         );
-                        if let Some(ec) = excluded_arms.get(&resolved).cloned() {
-                            changed |= add_excluded(&mut excluded_arms, w, &ec);
-                        }
+                        changed |= inherit_excluded(&mut excluded_arms, resolved, w);
                     }
                     continue;
                 }
@@ -743,9 +648,7 @@ fn run_attr_dataflow(
                             lookup_fact(ir, ex, &facts, src_v, site, meets)
                         {
                             changed |= update_fact(&mut facts, w, f);
-                            if let Some(ec) = excluded_arms.get(&resolved).cloned() {
-                                changed |= add_excluded(&mut excluded_arms, w, &ec);
-                            }
+                            changed |= inherit_excluded(&mut excluded_arms, resolved, w);
                         }
                     }
                     continue;
@@ -814,9 +717,7 @@ fn run_attr_dataflow(
                                 lookup_fact(ir, ex, &facts, s, site, meets)
                         {
                             changed |= update_fact(&mut facts, w, f);
-                            if let Some(ec) = excluded_arms.get(&resolved).cloned() {
-                                changed |= add_excluded(&mut excluded_arms, w, &ec);
-                            }
+                            changed |= inherit_excluded(&mut excluded_arms, resolved, w);
                         }
                     }
                     continue;
@@ -833,18 +734,8 @@ fn run_attr_dataflow(
 
                 if let Some((dst, f, resolved_srcs)) = produced {
                     changed |= update_fact(&mut facts, dst, f);
-                    let mut prop_excl: Vec<Bool> = Vec::new();
                     for rv in resolved_srcs.into_iter().flatten() {
-                        if let Some(ec) = excluded_arms.get(&rv) {
-                            for &c in ec {
-                                if !prop_excl.contains(&c) {
-                                    prop_excl.push(c);
-                                }
-                            }
-                        }
-                    }
-                    if !prop_excl.is_empty() {
-                        changed |= add_excluded(&mut excluded_arms, dst, &prop_excl);
+                        changed |= inherit_excluded(&mut excluded_arms, rv, dst);
                     }
                     continue;
                 }
@@ -868,7 +759,7 @@ fn run_attr_dataflow(
                     } else {
                         for &(rr, rv) in &inst.reads {
                             if !matches!(rr, Reg::Scc)
-                                && !matches!(rr, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                                && !rr.is_exec()
                                 && let Some((_, f)) =
                                     lookup_fact(ir, ex, &facts, rv, site, meets)
                             {
@@ -878,8 +769,7 @@ fn run_attr_dataflow(
                     }
                     if !acc.is_none() {
                         for &(wr, wv) in &inst.writes {
-                            if matches!(wr, Reg::V(_))
-                                || matches!(wr, Reg::S(c) if c != EXEC && c != EXEC + 1)
+                            if matches!(wr, Reg::V(_)) || (matches!(wr, Reg::S(_)) && !wr.is_exec())
                             {
                                 changed |= update_fact(
                                     &mut facts,
@@ -928,6 +818,25 @@ fn excluded_arms_unsat_at_load(
     true
 }
 
+fn tri_addr(
+    blas: &HitOrigin,
+    sentinel: Option<Value>,
+    tri: &HitOrigin,
+    off: TriNodeOff,
+) -> ValFact {
+    let origin = blas.join(tri);
+    let sentinel = if origin != *blas && matches!(origin, HitOrigin::Multi(_)) {
+        None
+    } else {
+        sentinel
+    };
+    ValFact::TriAddr {
+        origin,
+        sentinel,
+        off,
+    }
+}
+
 fn transfer_inst(
     ir: &SsaProg,
     ex: &ExecInfo,
@@ -939,174 +848,122 @@ fn transfer_inst(
     let name = inst.name();
     let get = |v: Value, meets: &mut Meets| lookup_fact(ir, ex, facts, v, site, meets);
 
-    match (name, &inst.fields) {
+    let copied = match (name, &inst.fields) {
         ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(val)) if !val.src.is_empty() => {
-            let s = read_op(inst, &val.src[0])?;
-            let w = primary_write(inst)?;
-            return get(s, meets).map(|(rs, f)| (w, f, [Some(rs), None]));
+            Some(&val.src[0])
         }
-        ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
-            let s = read_op(inst, &src[0])?;
-            let w = primary_write(inst)?;
-            return get(s, meets).map(|(rs, f)| (w, f, [Some(rs), None]));
-        }
+        ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => Some(&src[0]),
         ("v_lshrrev_b32" | "v_lshlrev_b32", Fields::Valu(val))
             if val.src.len() >= 2 && const_u32(&val.src[0]) == Some(0) =>
         {
-            let s = read_op(inst, &val.src[1])?;
-            let w = primary_write(inst)?;
-            return get(s, meets).map(|(rs, f)| (w, f, [Some(rs), None]));
+            Some(&val.src[1])
         }
         ("s_lshr_b32" | "s_lshl_b32", Fields::Sop { src, .. })
             if src.len() >= 2 && const_u32(&src[1]) == Some(0) =>
         {
-            let s = read_op(inst, &src[0])?;
-            let w = primary_write(inst)?;
-            return get(s, meets).map(|(rs, f)| (w, f, [Some(rs), None]));
+            Some(&src[0])
         }
-        ("v_and_b32", Fields::Valu(val)) if val.src.len() >= 2 => {
-            for (c_idx, v_idx) in [(0, 1), (1, 0)] {
-                if let Some(mask) = const_u32(&val.src[c_idx])
-                    && let Some(s) = read_op(inst, &val.src[v_idx])
-                    && let Some((rs, f)) = get(s, meets)
-                {
-                    if mask == u32::MAX {
-                        let w = primary_write(inst)?;
-                        return Some((w, f, [Some(rs), None]));
-                    }
-                    if mask == 0xffff_ff00
-                        && matches!(f, ValFact::TlasLo { off: 0, .. })
-                    {
-                        let w = primary_write(inst)?;
-                        return Some((w, f, [Some(rs), None]));
-                    }
-                }
-            }
-        }
-        ("s_and_b32", Fields::Sop { src, .. }) if src.len() >= 2 => {
-            for (c_idx, v_idx) in [(0, 1), (1, 0)] {
-                if let Some(mask) = const_u32(&src[c_idx])
-                    && let Some(s) = read_op(inst, &src[v_idx])
-                    && let Some((rs, f)) = get(s, meets)
-                {
-                    if mask == u32::MAX {
-                        let w = primary_write(inst)?;
-                        return Some((w, f, [Some(rs), None]));
-                    }
-                    if mask == 0xffff_ff00
-                        && matches!(f, ValFact::TlasLo { off: 0, .. })
-                    {
-                        let w = primary_write(inst)?;
-                        return Some((w, f, [Some(rs), None]));
-                    }
-                }
-            }
-        }
-        ("v_cndmask_b32", Fields::Valu(val)) if val.src.len() >= 2 => {
-            let w = primary_write(inst)?;
-            let r0 = read_op(inst, &val.src[0]).and_then(|s| get(s, meets));
-            let r1 = read_op(inst, &val.src[1]).and_then(|s| get(s, meets));
-            let c0 = const_u32(&val.src[0]);
-            let c1 = const_u32(&val.src[1]);
-            if let Some((rs1, ValFact::PrimIdSubtriOff)) = &r1
-                && c0 == Some(52)
-            {
-                return Some((w, ValFact::PrimIdSubtriOff, [Some(*rs1), None]));
-            }
-            if let Some((rs0, ValFact::PrimIdSubtriOff)) = &r0
-                && c1 == Some(52)
-            {
-                return Some((w, ValFact::PrimIdSubtriOff, [Some(*rs0), None]));
-            }
-            let is_zero0 = c0 == Some(0)
-                || read_op(inst, &val.src[0]).and_then(|v| ir.const_val(v)) == Some(0);
-            let is_zero1 = c1 == Some(0)
-                || read_op(inst, &val.src[1]).and_then(|v| ir.const_val(v)) == Some(0);
-            match (r0, r1) {
-                (Some((rs0, a)), Some((rs1, b))) => {
-                    return Some((w, ValFact::join(&a, &b, w), [Some(rs0), Some(rs1)]));
-                }
-                (Some((rs0, a)), None) if is_zero1 || a.hit_origin().is_none() => {
-                    return Some((w, a, [Some(rs0), None]));
-                }
-                (None, Some((rs1, b))) if is_zero0 || b.hit_origin().is_none() => {
-                    return Some((w, b, [Some(rs1), None]));
-                }
-                _ => {}
-            }
-            return None;
-        }
-        _ => {}
+        _ => None,
+    };
+    if let Some(op) = copied {
+        let s = read_op(inst, op)?;
+        let w = primary_write(inst)?;
+        return get(s, meets).map(|(rs, f)| (w, f, [Some(rs), None]));
     }
 
-    match (name, &inst.fields) {
+    let anded = match (name, &inst.fields) {
+        ("v_and_b32", Fields::Valu(val)) if val.src.len() >= 2 => Some(&val.src),
+        ("s_and_b32", Fields::Sop { src, .. }) if src.len() >= 2 => Some(src),
+        _ => None,
+    };
+    if let Some(srcs) = anded {
+        for (c_idx, v_idx) in [(0, 1), (1, 0)] {
+            if let Some(mask) = const_u32(&srcs[c_idx])
+                && let Some(s) = read_op(inst, &srcs[v_idx])
+                && let Some((rs, f)) = get(s, meets)
+                && (mask == u32::MAX
+                    || (mask == 0xffff_ff00 && matches!(f, ValFact::TlasLo { off: 0, .. })))
+            {
+                let w = primary_write(inst)?;
+                return Some((w, f, [Some(rs), None]));
+            }
+        }
+    }
+
+    if name == "v_cndmask_b32"
+        && let Fields::Valu(val) = &inst.fields
+        && val.src.len() >= 2
+    {
+        let w = primary_write(inst)?;
+        let r0 = read_op(inst, &val.src[0]).and_then(|s| get(s, meets));
+        let r1 = read_op(inst, &val.src[1]).and_then(|s| get(s, meets));
+        let c0 = const_u32(&val.src[0]);
+        let c1 = const_u32(&val.src[1]);
+        if let Some((rs1, ValFact::PrimIdSubtriOff)) = &r1
+            && c0 == Some(52)
+        {
+            return Some((w, ValFact::PrimIdSubtriOff, [Some(*rs1), None]));
+        }
+        if let Some((rs0, ValFact::PrimIdSubtriOff)) = &r0
+            && c1 == Some(52)
+        {
+            return Some((w, ValFact::PrimIdSubtriOff, [Some(*rs0), None]));
+        }
+        let is_zero0 =
+            c0 == Some(0) || read_op(inst, &val.src[0]).and_then(|v| ir.const_val(v)) == Some(0);
+        let is_zero1 =
+            c1 == Some(0) || read_op(inst, &val.src[1]).and_then(|v| ir.const_val(v)) == Some(0);
+        match (r0, r1) {
+            (Some((rs0, a)), Some((rs1, b))) => {
+                return Some((w, ValFact::join(&a, &b, w), [Some(rs0), Some(rs1)]));
+            }
+            (Some((rs0, a)), None) if is_zero1 || a.hit_origin().is_none() => {
+                return Some((w, a, [Some(rs0), None]));
+            }
+            (None, Some((rs1, b))) if is_zero0 || b.hit_origin().is_none() => {
+                return Some((w, b, [Some(rs1), None]));
+            }
+            _ => {}
+        }
+        return None;
+    }
+
+    let node_index = match (name, &inst.fields) {
         ("v_lshrrev_b32", Fields::Valu(val))
             if val.src.len() >= 2 && const_u32(&val.src[0]) == Some(3) =>
         {
-            let s = read_op(inst, &val.src[1])?;
-            let w = primary_write(inst)?;
-            let (rs, f) = get(s, meets)?;
-            return match f {
-                ValFact::InstPtr { origin, sentinel } => {
-                    Some((w, ValFact::InstNodeIdx { origin, sentinel }, [Some(rs), None]))
-                }
-                ValFact::TriPtr { origin } => {
-                    Some((w, ValFact::TriNodeIdx { origin }, [Some(rs), None]))
-                }
-                _ => None,
-            };
+            Some(&val.src[1])
         }
         ("s_lshr_b32", Fields::Sop { src, .. })
             if src.len() >= 2 && const_u32(&src[1]) == Some(3) =>
         {
-            let s = read_op(inst, &src[0])?;
-            let w = primary_write(inst)?;
-            let (rs, f) = get(s, meets)?;
-            return match f {
-                ValFact::InstPtr { origin, sentinel } => {
-                    Some((w, ValFact::InstNodeIdx { origin, sentinel }, [Some(rs), None]))
-                }
-                ValFact::TriPtr { origin } => {
-                    Some((w, ValFact::TriNodeIdx { origin }, [Some(rs), None]))
-                }
-                _ => None,
-            };
+            Some(&src[0])
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(op) = node_index {
+        let s = read_op(inst, op)?;
+        let w = primary_write(inst)?;
+        let (rs, f) = get(s, meets)?;
+        return match f {
+            ValFact::InstPtr { origin, sentinel } => Some((
+                w,
+                ValFact::InstNodeIdx { origin, sentinel },
+                [Some(rs), None],
+            )),
+            ValFact::TriPtr { origin } => {
+                Some((w, ValFact::TriNodeIdx { origin }, [Some(rs), None]))
+            }
+            _ => None,
+        };
     }
 
-    match (name, &inst.fields) {
+    let widened = match (name, &inst.fields) {
         ("v_lshlrev_b64", Fields::Valu(val)) if val.src.len() >= 2 => {
-            let sh = const_u32(&val.src[0])?;
-            let s = read_op_word(inst, &val.src[1], 0)?;
-            let Operand::Vector { reg, .. } = val.dst? else {
+            let Some(Operand::Vector { reg, .. }) = val.dst else {
                 return None;
             };
-            let w = inst.write(Reg::V(reg))?;
-            let (rs, f) = get(s, meets)?;
-            return match (sh, f) {
-                (6, ValFact::InstNodeIdx { origin, sentinel }) => Some((
-                    w,
-                    ValFact::InstNodeByteOff { origin, sentinel },
-                    [Some(rs), None],
-                )),
-                (6, ValFact::TriNodeIdx { origin }) => {
-                    Some((w, ValFact::TriNodeByteOff { origin }, [Some(rs), None]))
-                }
-                (8, ValFact::TlasShr8Lo { queries }) => {
-                    Some((w, ValFact::TlasLo { queries, off: 0 }, [Some(rs), None]))
-                }
-                (8, ValFact::BlasBase { origin, sentinel }) => Some((
-                    w,
-                    ValFact::BlasAddr {
-                        origin,
-                        sentinel,
-                        off: 0,
-                    },
-                    [Some(rs), None],
-                )),
-                _ => None,
-            };
+            Some((&val.src[0], &val.src[1], Reg::V(reg)))
         }
         (
             "s_lshl_b64",
@@ -1115,36 +972,37 @@ fn transfer_inst(
                 dst: Some(Operand::Scalar { code, .. }),
                 ..
             },
-        ) if src.len() >= 2 => {
-            let sh = const_u32(&src[1])?;
-            let s = read_op_word(inst, &src[0], 0)?;
-            let w = inst.write(Reg::S(*code))?;
-            let (rs, f) = get(s, meets)?;
-            return match (sh, f) {
-                (6, ValFact::InstNodeIdx { origin, sentinel }) => Some((
-                    w,
-                    ValFact::InstNodeByteOff { origin, sentinel },
-                    [Some(rs), None],
-                )),
-                (6, ValFact::TriNodeIdx { origin }) => {
-                    Some((w, ValFact::TriNodeByteOff { origin }, [Some(rs), None]))
-                }
-                (8, ValFact::TlasShr8Lo { queries }) => {
-                    Some((w, ValFact::TlasLo { queries, off: 0 }, [Some(rs), None]))
-                }
-                (8, ValFact::BlasBase { origin, sentinel }) => Some((
-                    w,
-                    ValFact::BlasAddr {
-                        origin,
-                        sentinel,
-                        off: 0,
-                    },
-                    [Some(rs), None],
-                )),
-                _ => None,
-            };
-        }
-        _ => {}
+        ) if src.len() >= 2 => Some((&src[1], &src[0], Reg::S(*code))),
+        _ => None,
+    };
+    if let Some((amount, value, dst)) = widened {
+        let sh = const_u32(amount)?;
+        let s = read_op_word(inst, value, 0)?;
+        let w = inst.write(dst)?;
+        let (rs, f) = get(s, meets)?;
+        return match (sh, f) {
+            (6, ValFact::InstNodeIdx { origin, sentinel }) => Some((
+                w,
+                ValFact::InstNodeByteOff { origin, sentinel },
+                [Some(rs), None],
+            )),
+            (6, ValFact::TriNodeIdx { origin }) => {
+                Some((w, ValFact::TriNodeByteOff { origin }, [Some(rs), None]))
+            }
+            (8, ValFact::TlasShr8Lo { queries }) => {
+                Some((w, ValFact::TlasLo { queries, off: 0 }, [Some(rs), None]))
+            }
+            (8, ValFact::BlasBase { origin, sentinel }) => Some((
+                w,
+                ValFact::BlasAddr {
+                    origin,
+                    sentinel,
+                    off: 0,
+                },
+                [Some(rs), None],
+            )),
+            _ => None,
+        };
     }
 
     if let Some((base_v, k)) = peel_const_byte_offset_step(inst)
@@ -1196,20 +1054,9 @@ fn transfer_inst(
                     }),
                     Some(ValFact::TriNodeByteOff { origin: ot }),
                 ) => {
-                    let joined = ob.join(ot);
-                    let eff_sentinel =
-                        if joined != *ob && matches!(joined, HitOrigin::Multi(_)) {
-                            None
-                        } else {
-                            *sentinel
-                        };
                     return Some((
                         w,
-                        ValFact::TriAddr {
-                            origin: joined,
-                            sentinel: eff_sentinel,
-                            off: TriNodeOff::Fixed(*off),
-                        },
+                        tri_addr(ob, *sentinel, ot, TriNodeOff::Fixed(*off)),
                         srcs,
                     ));
                 }
@@ -1233,20 +1080,9 @@ fn transfer_inst(
                     }),
                     Some(ValFact::TriNodePrimIdOff { origin: ot }),
                 ) => {
-                    let joined = ob.join(ot);
-                    let eff_sentinel =
-                        if joined != *ob && matches!(joined, HitOrigin::Multi(_)) {
-                            None
-                        } else {
-                            *sentinel
-                        };
                     return Some((
                         w,
-                        ValFact::TriAddr {
-                            origin: joined,
-                            sentinel: eff_sentinel,
-                            off: TriNodeOff::PrimIdDynamic,
-                        },
+                        tri_addr(ob, *sentinel, ot, TriNodeOff::PrimIdDynamic),
                         srcs,
                     ));
                 }
@@ -1276,6 +1112,44 @@ fn transfer_inst(
     None
 }
 
+fn walk_facts(
+    query: usize,
+    tlas_shr8_lo_vals: &HashSet<Value>,
+    tlas_lo_vals: &HashSet<Value>,
+    inst_vals: &HashSet<Value>,
+    tri_vals: &HashSet<Value>,
+) -> Vec<(Value, ValFact)> {
+    let queries = BTreeSet::from([query]);
+    let origin = HitOrigin::Single(query);
+    let shr8 = tlas_shr8_lo_vals.iter().map(|&v| {
+        let fact = ValFact::TlasShr8Lo {
+            queries: queries.clone(),
+        };
+        (v, fact)
+    });
+    let lo = tlas_lo_vals.iter().map(|&v| {
+        let fact = ValFact::TlasLo {
+            queries: queries.clone(),
+            off: 0,
+        };
+        (v, fact)
+    });
+    let inst = inst_vals.iter().map(|&v| {
+        let fact = ValFact::InstPtr {
+            origin: origin.clone(),
+            sentinel: Some(v),
+        };
+        (v, fact)
+    });
+    let tri = tri_vals.iter().map(|&v| {
+        let fact = ValFact::TriPtr {
+            origin: origin.clone(),
+        };
+        (v, fact)
+    });
+    shr8.chain(lo).chain(inst).chain(tri).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn find_candidate_attr_loads(
     ir: &SsaProg,
@@ -1292,42 +1166,15 @@ pub(super) fn find_candidate_attr_loads(
     if cand_inst_roots.is_empty() || cb_sites.is_empty() {
         return Ok(());
     }
-    let mut seeds: HashMap<Value, ValFact> = HashMap::new();
-    let q0_set: BTreeSet<usize> = [0].into_iter().collect();
-    for &v in &tlas.tlas_shr8_lo_vals {
-        seeds.insert(
-            v,
-            ValFact::TlasShr8Lo {
-                queries: q0_set.clone(),
-            },
-        );
-    }
-    for &v in &tlas.tlas_lo_vals {
-        seeds.insert(
-            v,
-            ValFact::TlasLo {
-                queries: q0_set.clone(),
-                off: 0,
-            },
-        );
-    }
-    for &v in cand_inst_roots {
-        seeds.insert(
-            v,
-            ValFact::InstPtr {
-                origin: HitOrigin::Single(0),
-                sentinel: Some(v),
-            },
-        );
-    }
-    for &v in cand_tri_roots {
-        seeds.insert(
-            v,
-            ValFact::TriPtr {
-                origin: HitOrigin::Single(0),
-            },
-        );
-    }
+    let seeds: HashMap<Value, ValFact> = walk_facts(
+        0,
+        &tlas.tlas_shr8_lo_vals,
+        &tlas.tlas_lo_vals,
+        cand_inst_roots,
+        cand_tri_roots,
+    )
+    .into_iter()
+    .collect();
 
     let all_blocks: HashSet<usize> = (0..ir.blocks.len()).collect();
     let df = run_attr_dataflow(ir, ex, &all_blocks, seeds, meets);
@@ -1462,44 +1309,15 @@ pub(super) fn resolve_post_loop_attr_loads(
     };
 
     for (qidx, meta) in surviving.iter().enumerate() {
-        let qset: BTreeSet<usize> = [qidx].into_iter().collect();
-        for &v in &meta.tlas_shr8_lo_vals {
-            seed_fact(
-                &mut seeds,
-                v,
-                ValFact::TlasShr8Lo {
-                    queries: qset.clone(),
-                },
-            );
-        }
-        for &v in &meta.tlas_lo_vals {
-            seed_fact(
-                &mut seeds,
-                v,
-                ValFact::TlasLo {
-                    queries: qset.clone(),
-                    off: 0,
-                },
-            );
-        }
-        for &v in &meta.committed_inst_vals {
-            seed_fact(
-                &mut seeds,
-                v,
-                ValFact::InstPtr {
-                    origin: HitOrigin::Single(qidx),
-                    sentinel: Some(v),
-                },
-            );
-        }
-        for &v in &meta.committed_tri_vals {
-            seed_fact(
-                &mut seeds,
-                v,
-                ValFact::TriPtr {
-                    origin: HitOrigin::Single(qidx),
-                },
-            );
+        let facts = walk_facts(
+            qidx,
+            &meta.tlas_shr8_lo_vals,
+            &meta.tlas_lo_vals,
+            &meta.committed_inst_vals,
+            &meta.committed_tri_vals,
+        );
+        for (v, f) in facts {
+            seed_fact(&mut seeds, v, f);
         }
     }
 
@@ -1580,115 +1398,73 @@ pub(super) fn resolve_post_loop_attr_loads(
             let Some(addr_lo) = read_op_word(inst, addr_op, 0) else {
                 continue;
             };
-            let fact = lookup_fact(ir, ex, &df.facts, addr_lo, site, meets);
-
-            if let Some((resolved_lo, ref f)) = fact {
-                let origin = f.hit_origin();
-                if origin.is_none() {
-                    continue;
-                }
-                if !excluded_arms_unsat_at_load(ex, &df.excluded_arms, resolved_lo, site, meets) {
-                    unrewritten.push((
-                        b,
-                        inst.offset,
-                        format!(
-                            "B{b}({:#x}): {} (one-sided PHI non-zero arm reachable at load, queries={:?})",
-                            inst.offset,
-                            inst.name(),
-                            origin.to_vec()
-                        ),
-                    ));
-                    continue;
-                }
-                match classify_load(inst.name(), f, *inst_off) {
-                    ClassifiedLoad::Attr(kind, arm_origin, arm_sentinel) => {
-                        match resolve_source(&arm_origin, arm_sentinel, b, plan) {
-                            Ok(source) => {
-                                raw_attr_loads.insert(
-                                    site,
-                                    AttrLoad {
-                                        source,
-                                        candidate: false,
-                                        kind,
-                                    },
-                                );
-                            }
-                            Err(reason) => {
-                                unrewritten.push((
-                                    b,
-                                    inst.offset,
-                                    format!(
-                                        "B{b}({:#x}): {} ({reason})",
-                                        inst.offset,
-                                        inst.name()
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    ClassifiedLoad::BlasBaseDead(_, _) => {
-                        raw_dead_sites.insert(site, 0);
-                    }
-                    ClassifiedLoad::TriVertex(arm_origin, arm_sentinel) => {
-                        match resolve_source(&arm_origin, arm_sentinel, b, plan) {
-                            Ok(source) => {
-                                vertex_loads_by_block
-                                    .entry(b)
-                                    .or_default()
-                                    .push((site, source));
-                            }
-                            Err(reason) => {
-                                unrewritten.push((
-                                    b,
-                                    inst.offset,
-                                    format!(
-                                        "B{b}({:#x}): {} ({reason})",
-                                        inst.offset,
-                                        inst.name()
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    ClassifiedLoad::NotHit => {
-                        unrewritten.push((
-                            b,
-                            inst.offset,
-                            format!(
-                                "B{b}({:#x}): {} (queries={:?}, fact={f:?})",
-                                inst.offset,
-                                inst.name(),
-                                origin.to_vec()
-                            ),
-                        ));
-                    }
-                    ClassifiedLoad::Unsupported(reason) => {
-                        unrewritten.push((
-                            b,
-                            inst.offset,
-                            format!(
-                                "B{b}({:#x}): {} ({reason}, queries={:?})",
-                                inst.offset,
-                                inst.name(),
-                                origin.to_vec()
-                            ),
-                        ));
-                    }
-                }
-            } else if let Some(addr_hi) = read_op_word(inst, addr_op, 1)
-                && let Some((_, hi_fact)) = lookup_fact(ir, ex, &df.facts, addr_hi, site, meets)
-                && !hi_fact.hit_origin().is_none()
-            {
+            let mut refuse = |detail: String| {
                 unrewritten.push((
                     b,
                     inst.offset,
-                    format!(
-                        "B{b}({:#x}): {} (hi-word hit taint, queries={:?})",
-                        inst.offset,
-                        inst.name(),
-                        hi_fact.hit_origin().to_vec()
-                    ),
+                    format!("B{b}({:#x}): {} ({detail})", inst.offset, inst.name()),
                 ));
+            };
+            let Some((resolved_lo, f)) = lookup_fact(ir, ex, &df.facts, addr_lo, site, meets)
+            else {
+                if let Some(addr_hi) = read_op_word(inst, addr_op, 1)
+                    && let Some((_, hi_fact)) = lookup_fact(ir, ex, &df.facts, addr_hi, site, meets)
+                    && !hi_fact.hit_origin().is_none()
+                {
+                    refuse(format!(
+                        "hi-word hit taint, queries={:?}",
+                        hi_fact.hit_origin().to_vec()
+                    ));
+                }
+                continue;
+            };
+            let origin = f.hit_origin();
+            if origin.is_none() {
+                continue;
+            }
+            if !excluded_arms_unsat_at_load(ex, &df.excluded_arms, resolved_lo, site, meets) {
+                refuse(format!(
+                    "one-sided PHI non-zero arm reachable at load, queries={:?}",
+                    origin.to_vec()
+                ));
+                continue;
+            }
+            match classify_load(inst.name(), &f, *inst_off) {
+                ClassifiedLoad::Attr(kind, arm_origin, arm_sentinel) => {
+                    match resolve_source(&arm_origin, arm_sentinel, b, plan) {
+                        Ok(source) => {
+                            raw_attr_loads.insert(
+                                site,
+                                AttrLoad {
+                                    source,
+                                    candidate: false,
+                                    kind,
+                                },
+                            );
+                        }
+                        Err(reason) => refuse(reason),
+                    }
+                }
+                ClassifiedLoad::TriVertex(arm_origin, arm_sentinel) => {
+                    match resolve_source(&arm_origin, arm_sentinel, b, plan) {
+                        Ok(source) => {
+                            vertex_loads_by_block
+                                .entry(b)
+                                .or_default()
+                                .push((site, source));
+                        }
+                        Err(reason) => refuse(reason),
+                    }
+                }
+                ClassifiedLoad::BlasBaseDead(_, _) => {
+                    raw_dead_sites.insert(site, 0);
+                }
+                ClassifiedLoad::NotHit => {
+                    refuse(format!("queries={:?}, fact={f:?}", origin.to_vec()));
+                }
+                ClassifiedLoad::Unsupported(reason) => {
+                    refuse(format!("{reason}, queries={:?}", origin.to_vec()));
+                }
             }
         }
     }
@@ -1754,32 +1530,23 @@ fn classify_load(op: &str, fact: &ValFact, inst_off: i16) -> ClassifiedLoad {
             off,
         } => {
             let byte_off = off.saturating_add(inst_off_u32);
-            match (op, byte_off) {
-                ("global_load_dword", 48) => {
-                    ClassifiedLoad::Attr(AttrKind::InstanceId, origin.clone(), *sentinel)
-                }
-                ("global_load_dword", 52) => {
-                    ClassifiedLoad::Attr(AttrKind::InstanceContribution, origin.clone(), *sentinel)
-                }
-                ("global_load_dword", 112) => {
-                    ClassifiedLoad::Attr(AttrKind::InstanceIndex, origin.clone(), *sentinel)
-                }
+            let kind = match (op, byte_off) {
+                ("global_load_dword", 48) => AttrKind::InstanceId,
+                ("global_load_dword", 52) => AttrKind::InstanceContribution,
+                ("global_load_dword", 112) => AttrKind::InstanceIndex,
                 ("global_load_dword", 60) => {
-                    ClassifiedLoad::BlasBaseDead(origin.clone(), *sentinel)
+                    return ClassifiedLoad::BlasBaseDead(origin.clone(), *sentinel);
                 }
-                ("global_load_dwordx4" | "global_load_dwordx3", 0) => {
-                    ClassifiedLoad::Attr(AttrKind::ObjToWorldRow(0), origin.clone(), *sentinel)
+                ("global_load_dwordx4" | "global_load_dwordx3", 0 | 16 | 32) => {
+                    AttrKind::ObjToWorldRow((byte_off / 16) as u8)
                 }
-                ("global_load_dwordx4" | "global_load_dwordx3", 16) => {
-                    ClassifiedLoad::Attr(AttrKind::ObjToWorldRow(1), origin.clone(), *sentinel)
+                _ => {
+                    return ClassifiedLoad::Unsupported(format!(
+                        "unsupported instance node load {op} at offset {byte_off}"
+                    ));
                 }
-                ("global_load_dwordx4" | "global_load_dwordx3", 32) => {
-                    ClassifiedLoad::Attr(AttrKind::ObjToWorldRow(2), origin.clone(), *sentinel)
-                }
-                _ => ClassifiedLoad::Unsupported(format!(
-                    "unsupported instance node load {op} at offset {byte_off}"
-                )),
-            }
+            };
+            ClassifiedLoad::Attr(kind, origin.clone(), *sentinel)
         }
         ValFact::BlasAddr {
             origin,
@@ -1807,25 +1574,22 @@ fn classify_load(op: &str, fact: &ValFact, inst_off: i16) -> ClassifiedLoad {
                 TriNodeOff::Fixed(o) => TriNodeOff::Fixed(o.saturating_add(inst_off_u32)),
                 other => other,
             };
-            match (op, eff_off) {
-                ("global_load_dword", TriNodeOff::Fixed(48)) => {
-                    ClassifiedLoad::Attr(AttrKind::GeometryIndexShl8, origin.clone(), *sentinel)
-                }
+            let kind = match (op, eff_off) {
+                ("global_load_dword", TriNodeOff::Fixed(48)) => AttrKind::GeometryIndexShl8,
                 ("global_load_dword", TriNodeOff::Fixed(52) | TriNodeOff::PrimIdDynamic) => {
-                    ClassifiedLoad::Attr(AttrKind::PrimitiveIndex, origin.clone(), *sentinel)
+                    AttrKind::PrimitiveIndex
                 }
-                ("global_load_dword", TriNodeOff::Fixed(60)) => ClassifiedLoad::Attr(
-                    AttrKind::ConstU32(0x0404_0404),
-                    origin.clone(),
-                    *sentinel,
-                ),
+                ("global_load_dword", TriNodeOff::Fixed(60)) => AttrKind::ConstU32(0x0404_0404),
                 ("global_load_dwordx3", TriNodeOff::VertexDynamic) => {
-                    ClassifiedLoad::TriVertex(origin.clone(), *sentinel)
+                    return ClassifiedLoad::TriVertex(origin.clone(), *sentinel);
                 }
-                _ => ClassifiedLoad::Unsupported(format!(
-                    "unsupported BLAS triangle node load {op} at {eff_off:?}"
-                )),
-            }
+                _ => {
+                    return ClassifiedLoad::Unsupported(format!(
+                        "unsupported BLAS triangle node load {op} at {eff_off:?}"
+                    ));
+                }
+            };
+            ClassifiedLoad::Attr(kind, origin.clone(), *sentinel)
         }
         ValFact::Union(items) => {
             let mut matched: Option<ClassifiedLoad> = None;
@@ -1959,38 +1723,18 @@ fn classify_tri_vertex_loads(
 }
 
 fn peel_const_byte_offset_step(inst: &SsaInst) -> Option<(Value, u32)> {
-    match (inst.name(), &inst.fields) {
-        ("v_or_b32" | "v_add_co_u32" | "v_add_nc_u32", Fields::Valu(val)) if val.src.len() >= 2 => {
-            if let Some(k) = const_u32(&val.src[0])
-                && k < 256
-                && let Some(r) = read_op(inst, &val.src[1])
-            {
-                return Some((r, k));
-            }
-            if let Some(k) = const_u32(&val.src[1])
-                && k < 256
-                && let Some(r) = read_op(inst, &val.src[0])
-            {
-                return Some((r, k));
-            }
-        }
-        ("s_or_b32" | "s_add_u32", Fields::Sop { src, .. }) if src.len() >= 2 => {
-            if let Some(k) = const_u32(&src[0])
-                && k < 256
-                && let Some(r) = read_op(inst, &src[1])
-            {
-                return Some((r, k));
-            }
-            if let Some(k) = const_u32(&src[1])
-                && k < 256
-                && let Some(r) = read_op(inst, &src[0])
-            {
-                return Some((r, k));
-            }
-        }
-        _ => {}
+    let srcs = match (inst.name(), &inst.fields) {
+        ("v_or_b32" | "v_add_co_u32" | "v_add_nc_u32", Fields::Valu(val)) => &val.src,
+        ("s_or_b32" | "s_add_u32", Fields::Sop { src, .. }) => src,
+        _ => return None,
+    };
+    if srcs.len() < 2 {
+        return None;
     }
-    None
+    [(0, 1), (1, 0)].into_iter().find_map(|(c, r)| {
+        let k = const_u32(&srcs[c]).filter(|&k| k < 256)?;
+        Some((read_op(inst, &srcs[r])?, k))
+    })
 }
 
 pub(super) fn strip_const_byte_offset(

@@ -1,5 +1,9 @@
-use pengvin_gpu::vk::{VkContext, harness::Runner};
-use pengvin_shader::{ShaderOptions, translate_gfx10_to_spirv};
+use pengvin_gpu::vk::VkContext;
+use pengvin_shader::native::ComputeIo;
+use pengvin_shader::translate_gfx10_to_spirv;
+
+#[path = "support/card.rs"]
+mod card;
 
 // Synthetic GFX1030 fixture, assembled with llvm-mc -mcpu=gfx1030 -mattr=+wavefrontsize64.
 const CODE: &[u32] = &[
@@ -78,15 +82,8 @@ fn main() {
     } else {
         VkContext::global().unwrap().host().shader_facts.target(pengvin_shader::HostGfx::Gfx10_3)
     };
-    let options = ShaderOptions {
-        target,
-        workgroup_size: [8, 8, 1],
-        wave64: true,
-        vgprs: 16,
-        user_sgpr_count: 7,
-        compute_rsrc2: (7 << 1) | (1 << 7) | (1 << 11),
-        ..Default::default()
-    };
+    let io = ComputeIo { rsrc2: (7 << 1) | (1 << 7) | (1 << 11), threads: [8, 8, 1] };
+    let options = card::compute(io, true, 16, target);
     let code: Vec<u8> = CODE.iter().flat_map(|w| w.to_le_bytes()).collect();
     let compiled =
         translate_gfx10_to_spirv(&code, &options).expect("translate synthetic tile shader");
@@ -99,15 +96,11 @@ fn main() {
     }
     let ctx = VkContext::global().unwrap();
     println!("Adapter: {}", ctx.device_name);
-    let runner = Runner::new(ctx).unwrap();
-    runner.declare((4 << 20, 1 << 37)).unwrap();
     let mut input = vec![0; 4096];
     for (i, &(ox, oy)) in ORIGINS.iter().enumerate() {
         input[4 * i..4 * i + 4].copy_from_slice(&((oy << 16) | ox).to_le_bytes());
     }
-    runner
-        .place(&[(INPUT, input), (OUTPUT, vec![0xff; 4096])])
-        .unwrap();
+    let runner = card::identity(ctx, &[(INPUT, input), (OUTPUT, vec![0xff; 4096])]).unwrap();
     let mut push = [0u32; 64];
     push[..6].copy_from_slice(&[
         INPUT as u32,

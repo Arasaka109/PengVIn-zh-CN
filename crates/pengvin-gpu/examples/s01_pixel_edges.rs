@@ -1,11 +1,12 @@
 //! S01/S12 pixel parity using the maintainer's procedural smoke and edge controls.
+#[allow(dead_code)]
 #[path = "s01_fixture/gpu.rs"]
 mod gpu;
-use gpu::{Indirect, IndirectInfo, Pipeline, Targets, build_pipeline};
+use gpu::{ARGUMENTS, Commands, Draw, Pipeline, Targets, build_pipeline, production};
 use pengvin_gpu::vk::descriptors::SamplerDesc;
 use pengvin_gpu::vk::ffi::*;
 use pengvin_gpu::vk::harness::{Runner as HardwareRunner, SAMPLED};
-use pengvin_gpu::vk::{NativeImage, NativeImageDesc, VkContext, VkError};
+use pengvin_gpu::vk::{NativeImage, NativeImageDesc, VkContext};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[path = "s01_fixture/compare.rs"]
 mod compare;
@@ -15,7 +16,6 @@ mod scene;
 mod skin;
 use compare::Frame;
 use scene::{BASE, CASES, Push, SIDE};
-const SPACE_BASE: u64 = 0x1000_0000;
 const HIDDEN: usize = 63;
 const MASKS: [u32; 5] = [1, 2, 4, 8, 6];
 mod translate {
@@ -26,15 +26,11 @@ mod translate {
 }
 type Canvas = Targets;
 type Pipes = Vec<[Pipeline; 2]>;
-// The three indirect group counts live in identity-mapped memory.
-// Use the same indirect call as d3d12x/list/deferred.rs, never a multi-draw.
-const ARGUMENTS: u64 = SPACE_BASE + 0x30000;
-
 fn textures(
     runner: &Runner,
     side: usize,
 ) -> Result<(Vec<NativeImage>, [[u32; 8]; 5], [[u32; 4]; 2])> {
-    let ctx = runner.context();
+    let ctx = runner.gpu.context();
     let mut textures = Vec::new();
     let mut table = [[0; 8]; 5];
     for (i, slot) in table.iter_mut().enumerate() {
@@ -64,7 +60,7 @@ fn textures(
                 }
             }
         }
-        let image = runner.texture(desc, &bytes)?;
+        let image = runner.gpu.texture(desc, &bytes)?;
         let t = ctx
             .descriptors()
             .sampled_image_tsharp(image.default_view, SAMPLED);
@@ -91,13 +87,14 @@ fn textures(
 }
 struct Input {
     _textures: Vec<NativeImage>,
-    memory: Vec<u8>,
+    runs: Vec<(u64, Vec<u8>)>,
     sets: Vec<Vec<Push>>,
 }
 impl Input {
     fn new(r: Option<&Runner>, skinned: bool) -> Result<Self> {
         let mut images = Vec::new();
-        let mut memory = Vec::new();
+        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut end = BASE;
         let mut sets = Vec::new();
         for (tex, views) in [(16, &[0][..]), (256, &[64, 128, 256][..])] {
             let (held, table, samplers) = match r {
@@ -106,7 +103,7 @@ impl Input {
             };
             images.extend(held);
             for &size in views {
-                let origin = BASE + memory.len() as u32;
+                let origin = end;
                 let (mut bytes, mut pushes) = scene::build(origin, &table, &samplers);
                 scene::check(origin, &bytes, &pushes);
                 if size != 0 {
@@ -115,24 +112,31 @@ impl Input {
                 if skinned {
                     skin::patch(&mut bytes, &pushes);
                 }
-                memory.extend(bytes);
+                end += bytes.len() as u32;
+                runs.push((u64::from(origin), bytes));
                 sets.push(pushes);
             }
         }
         if let Some(r) = r {
-            r.place(&[(BASE as u64, memory.clone())])?;
+            r.gpu.place(&runs)?;
         }
         Ok(Self {
             _textures: images,
-            memory,
+            runs,
             sets,
         })
     }
+    fn first(&self) -> &[u8] {
+        &self.runs[0].1
+    }
     fn restore(&self) {
-        let mapped =
-            unsafe { std::slice::from_raw_parts_mut(BASE as usize as *mut u8, self.memory.len()) };
-        let same = mapped == self.memory;
-        mapped.copy_from_slice(&self.memory);
+        let mut same = true;
+        for (at, memory) in &self.runs {
+            let mapped =
+                unsafe { std::slice::from_raw_parts_mut(*at as usize as *mut u8, memory.len()) };
+            same &= mapped == memory.as_slice();
+            mapped.copy_from_slice(memory);
+        }
         assert!(same, "read-only input modified during render");
     }
 }
@@ -192,7 +196,7 @@ fn smoke(r: &Runner, canvas: &Canvas, pipes: &Pipes, input: &Input) -> Result<()
                 id,
                 push: words,
             }];
-            let draw = |arm| r.render(pipes, canvas, &call, &[arm], 0, true).map(|o| o.1);
+            let draw = |arm| r.render(pipes, canvas, &call, arm);
             let a = draw(0)?;
             report.oracle(case, mask, &a)?;
             let b = draw(1)?;
@@ -237,7 +241,7 @@ fn smoke(r: &Runner, canvas: &Canvas, pipes: &Pipes, input: &Input) -> Result<()
                 id,
                 push: words,
             }];
-            let draw = |arm| r.render(pipes, canvas, &tile, &[arm], 0, true).map(|a| a.1);
+            let draw = |arm| r.render(pipes, canvas, &tile, arm);
             let a = draw(0)?;
             compare::coverage(&a[6], mask)?;
             let b = draw(1)?;
@@ -255,24 +259,24 @@ fn edge_cases(
     input: &Input,
     skinned: bool,
 ) -> Result<()> {
-    let mut cases = input.memory[..16 * scene::STRIDE].to_vec();
+    let mut cases = input.first()[..16 * scene::STRIDE].to_vec();
     let pushes = scene::edge(&mut cases, input.sets[0][15], skinned);
     let dest = unsafe { std::slice::from_raw_parts_mut(BASE as usize as *mut u8, cases.len()) };
     assert_eq!(dest.len(), cases.len());
-    assert!(dest == &input.memory[..cases.len()]);
+    assert!(dest == &input.first()[..cases.len()]);
     dest.copy_from_slice(&cases);
     let mut run = || -> Result<()> {
         let width = 4 * SIDE;
         let tile_plane = |f: &Frame, plane: usize, k: usize| -> Vec<u8> {
             let x = (k % 4) * SIDE;
             let y = (k / 4) * SIDE;
-            (y..y + SIDE)
-                .flat_map(|row| {
-                    f[plane][4 * (row * width + x)..4 * (row * width + x + SIDE)]
-                        .iter()
-                        .copied()
-                })
-                .collect()
+            let mut tile = Vec::with_capacity(4 * SIDE * SIDE);
+            for row in y..y + SIDE {
+                tile.extend_from_slice(
+                    &f[plane][4 * (row * width + x)..4 * (row * width + x + SIDE)],
+                );
+            }
+            tile
         };
         for id in 0..pipes.len() {
             let mut anchor = None;
@@ -304,10 +308,7 @@ fn edge_cases(
                         }
                     })
                     .collect();
-                let draw = |arm| {
-                    r.render(pipes, canvas, &calls, &[arm], 0, true)
-                        .map(|o| o.1)
-                };
+                let draw = |arm| r.render(pipes, canvas, &calls, arm);
                 let a = draw(0)?;
                 let b = draw(1)?;
                 let name = format!("edge skinned={skinned} id={id} round={round}");
@@ -381,114 +382,32 @@ fn edge_cases(
     if result.is_ok() {
         assert!(dest == cases);
     }
-    dest.copy_from_slice(&input.memory[..cases.len()]);
+    dest.copy_from_slice(&input.first()[..cases.len()]);
     result
 }
 
 struct Runner {
     gpu: HardwareRunner,
-    set_mask: PFN_vkCmdSetQuadMaskPENGVIN,
-    indirect: Indirect,
+    commands: Commands,
 }
 impl Runner {
-    fn context(&self) -> &'static VkContext {
-        self.gpu.context()
-    }
-    fn texture(
-        &self,
-        desc: NativeImageDesc,
-        bytes: &[u8],
-    ) -> std::result::Result<NativeImage, VkError> {
-        self.gpu.texture(desc, bytes)
-    }
-    fn place(&self, chunks: &[(u64, Vec<u8>)]) -> std::result::Result<(), VkError> {
-        self.gpu.place(chunks)
-    }
-    fn render(
-        &self,
-        pipes: &Pipes,
-        canvas: &Canvas,
-        calls: &[Tile],
-        arms: &[usize],
-        warm: usize,
-        read: bool,
-    ) -> Result<(Vec<f64>, Frame)> {
-        assert_eq!(arms.len(), 1);
-        assert_eq!(warm, 0);
-        assert!(read);
-        let ctx = self.context();
+    fn render(&self, pipes: &Pipes, canvas: &Canvas, calls: &[Tile], arm: usize) -> Result<Frame> {
+        let ctx = self.gpu.context();
         let pixels = (canvas.width * canvas.height) as usize;
-        let back = ctx.create_buffer(
-            (29 * pixels) as u64,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
-        )?;
+        let back = self.commands.readback.at_least((29 * pixels) as u64)?;
         ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
             canvas.transition(ctx, cmd, false);
-            let attachment = |view, layout, clear| VkRenderingAttachmentInfo {
-                sType: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                pNext: std::ptr::null(),
-                imageView: view,
-                imageLayout: layout,
-                resolveMode: VK_RESOLVE_MODE_NONE,
-                resolveImageView: VK_NULL_HANDLE,
-                resolveImageLayout: VK_IMAGE_LAYOUT_UNDEFINED,
-                loadOp: VK_ATTACHMENT_LOAD_OP_CLEAR,
-                storeOp: VK_ATTACHMENT_STORE_OP_STORE,
-                clearValue: VkClearValue { color: clear },
-            };
-            let colours: Vec<_> = canvas
-                .views
-                .iter()
-                .map(|v| attachment(*v, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, [0.; 4]))
-                .collect();
-            // VkClearDepthStencilValue overlays the first two 32-bit words.
-            let depth = attachment(
-                canvas.depth.dsv_view.unwrap(),
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                [0., f32::from_bits(90), 0., 0.],
-            );
-            let rendering = VkRenderingInfo {
-                sType: VK_STRUCTURE_TYPE_RENDERING_INFO,
-                pNext: std::ptr::null(),
-                flags: 0,
-                renderArea: VkRect2D {
-                    offset: VkOffset2D { x: 0, y: 0 },
-                    extent: VkExtent2D {
-                        width: canvas.width,
-                        height: canvas.height,
-                    },
-                },
-                layerCount: 1,
-                viewMask: 0,
-                colorAttachmentCount: colours.len() as u32,
-                pColorAttachments: colours.as_ptr(),
-                pDepthAttachment: &depth,
-                pStencilAttachment: &depth,
-            };
-            let args = IndirectInfo {
-                kind: 1_000_318_009,
-                next: std::ptr::null(),
-                address: pengvin_gpu::um::to_gpu_va(ARGUMENTS),
-                size: 12,
-                stride: 12,
-                flags: 8,
-                draw_count: 1,
-            };
-            unsafe {
-                (ctx.dev.cmd_begin_rendering)(cmd, &rendering);
-                for tile in calls {
-                    let (pipeline, layout) = pipes[tile.id][arms[0]];
-                    let vp = VkViewport {
-                        x: tile.x as f32,
-                        y: (tile.y + tile.size) as f32,
-                        width: tile.size as f32,
-                        height: -(tile.size as f32),
-                        minDepth: 0.,
-                        maxDepth: 1.,
-                    };
-                    let scissor = VkRect2D {
+            let tiles = calls.iter().map(|tile| {
+                assert!(
+                    tile.x + tile.size <= canvas.width as usize
+                        && tile.y + tile.size <= canvas.height as usize
+                );
+                let mut push = tile.push;
+                let hidden = std::mem::take(&mut push[HIDDEN]);
+                assert!(hidden < 16);
+                Draw {
+                    pipeline: &pipes[tile.id][arm],
+                    area: VkRect2D {
                         offset: VkOffset2D {
                             x: tile.x as i32,
                             y: tile.y as i32,
@@ -497,38 +416,13 @@ impl Runner {
                             width: tile.size as u32,
                             height: tile.size as u32,
                         },
-                    };
-                    assert!(
-                        tile.x + tile.size <= canvas.width as usize
-                            && tile.y + tile.size <= canvas.height as usize
-                    );
-                    let mut push = tile.push;
-                    let hidden = push[HIDDEN];
-                    assert!(hidden < 16);
-                    push[HIDDEN] = 0;
-                    let mask = (0..4).fold(u64::MAX, |m, lane| {
-                        if hidden & (1 << lane) != 0 {
-                            m & !(0xffffu64 << (16 * lane))
-                        } else {
-                            m
-                        }
-                    });
-                    (ctx.dev.cmd_set_viewport)(cmd, 0, 1, &vp);
-                    (ctx.dev.cmd_set_scissor)(cmd, 0, 1, &scissor);
-                    (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-                    (self.set_mask)(cmd, mask);
-                    (ctx.dev.cmd_push_constants)(
-                        cmd,
-                        layout,
-                        VK_SHADER_STAGE_ALL,
-                        0,
-                        256,
-                        push.as_ptr().cast(),
-                    );
-                    (self.indirect)(cmd, &args);
+                    },
+                    push,
+                    mask: !hidden as u8 & 15,
+                    draws: 1,
                 }
-                (ctx.dev.cmd_end_rendering)(cmd);
-            }
+            });
+            self.commands.render(cmd, canvas, 0., 90, tiles);
             canvas.copy(ctx, cmd, back.buffer, 0);
             Ok(())
         })?;
@@ -536,10 +430,8 @@ impl Runner {
         let frame: Frame = (0..7)
             .map(|i| bytes[4 * pixels * i..4 * pixels * (i + 1)].to_vec())
             .collect();
-        let stencil_result = stencil(&frame[6], &bytes[28 * pixels..29 * pixels]);
-        ctx.destroy_buffer_alloc(back);
-        stencil_result?;
-        Ok((Vec::new(), frame))
+        stencil(&frame[6], &bytes[28 * pixels..29 * pixels])?;
+        Ok(frame)
     }
 }
 fn main() -> Result<()> {
@@ -555,26 +447,15 @@ fn main() -> Result<()> {
     };
     let stock = std::path::Path::new(&args[0]);
     let candidate = std::path::Path::new(&args[1]);
-    let load = |p: &std::path::Path| -> Result<Vec<u32>> {
-        let b = std::fs::read(p)?;
-        assert_eq!(b.len() % 4, 0);
-        Ok(b.chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-            .collect())
-    };
-    let mesh = load(&stock.join("production-ms.spv"))?;
-    assert_eq!(mesh, load(&candidate.join("production-ms.spv"))?);
-    let pixels = [
-        load(&stock.join("production-ps.spv"))?,
-        load(&candidate.join("production-ps.spv"))?,
-    ];
+    let mesh = production(stock, "ms");
+    assert_eq!(mesh, production(candidate, "ms"));
+    let pixels = [production(stock, "ps"), production(candidate, "ps")];
     for (label, words) in [
         ("mesh", &mesh),
         ("stock_pixel", &pixels[0]),
         ("candidate_pixel", &pixels[1]),
     ] {
-        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        println!("{label} sha256={}", translate::hash(&bytes));
+        println!("{label} sha256={}", gpu::sha256(words));
     }
     let ctx = VkContext::global()?;
     let target = ctx.host().shader_target().ok_or("missing shader target")?;
@@ -587,52 +468,21 @@ fn main() -> Result<()> {
         arguments[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
     }
     gpu.place(&[(ARGUMENTS, arguments)])?;
-    let find = ctx.inst.get_device_proc_addr;
     let r = Runner {
         gpu,
-        set_mask: unsafe {
-            load_device_fn(find, ctx.device, c"vkCmdSetQuadMaskPENGVIN")
-                .ok_or("hardware quad mask unavailable")?
-        },
-        indirect: unsafe {
-            load_device_fn(find, ctx.device, c"vkCmdDrawMeshTasksIndirect2EXT")
-                .ok_or("indirect mesh unavailable")?
-        },
+        commands: Commands::new(ctx)?,
     };
     compare::controls();
     let input = Input::new(Some(&r), skinned)?;
     let small = Targets::new(ctx, 64, 64);
     let edge = Targets::new(ctx, 256, 256);
-    let pipes = vec![[
-        build_pipeline(
-            ctx,
-            &small,
-            &mesh,
-            &pixels[0],
-            VK_COMPARE_OP_GREATER_OR_EQUAL,
-            0,
-        )?,
-        build_pipeline(
-            ctx,
-            &small,
-            &mesh,
-            &pixels[1],
-            VK_COMPARE_OP_GREATER_OR_EQUAL,
-            0,
-        )?,
-    ]];
+    let build = |pixel: &[u32]| build_pipeline(ctx, &small, &mesh, pixel, VK_COMPARE_OP_GREATER_OR_EQUAL, 0);
+    let pipes = vec![[build(&pixels[0])?, build(&pixels[1])?]];
     smoke(&r, &small, &pipes, &input)?;
     input.restore();
     edge_cases(&r, &edge, &pipes, &input, skinned)?;
     input.restore();
-    for pair in pipes {
-        for (pipe, layout) in pair {
-            unsafe {
-                (ctx.dev.destroy_pipeline)(ctx.device, pipe, std::ptr::null());
-                (ctx.dev.destroy_pipeline_layout)(ctx.device, layout, std::ptr::null());
-            }
-        }
-    }
+    drop(pipes);
     println!(
         "{} hardware-mask smoke and edge suite passed; stencil checked on every readback",
         if skinned { "S12" } else { "S01" }

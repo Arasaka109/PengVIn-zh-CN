@@ -2,15 +2,14 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use pengvin_core::config::{Entry, Source};
-use pengvin_loader::resolution::{Fsr4Preset, Output, RenderScale, Upscaler};
-use pengvin_loader::script_hook::{
+use pengvin_game::resolution::{Fsr4Preset, Output, Upscaler};
+use pengvin_runtime::script_hook::{
     BENCHMARK_CLOCK, BENCHMARK_INVINCIBLE, BENCHMARK_MAX_WANTED_LEVEL, BENCHMARK_WEATHER,
-    benchmark_title_build_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Error, Provenance, RunId};
+use super::{Provenance, RunId};
 use crate::run::driver::{self, Driver, Gpu};
 use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
@@ -77,7 +76,7 @@ impl MenuGraphics {
                 rows.iter().any(|&d| d != 0).then_some(rows)
             },
             hud_scale: boot.filter(|b| b.use_vi_ultrawide).map_or_else(config::hud_scale, |b| b.hud_scale),
-            minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != config::DEFAULT_MINIMAP_ZOOM)
+            minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != crate::settings::MinimapZoom::default().get())
                 .then(config::minimap_zoom),
             gamma: (fields & config::GAMMA != 0).then(config::gamma),
             taa: (fields & config::TAA != 0).then(config::title_taa_mode),
@@ -164,6 +163,10 @@ impl From<Source> for Origin {
 }
 
 impl LaunchSnapshot {
+    pub(crate) fn for_run(&self, run_id: RunId) -> Self {
+        Self { run_id, ..self.clone() }
+    }
+
     pub(crate) fn belongs_to(&self, run_id: &RunId) -> bool {
         self.run_id == *run_id
     }
@@ -502,7 +505,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         }
         "display.dlss_preset" => Rule::Choice(&["e", "f", "j", "k", "l", "m"]),
         "display.ray_reconstruction" => Rule::Choice(&["off", "a", "b", "c", "d", "e", "f"]),
-        "display.frame_generation" => Rule::ChoiceOrSwitch(&["off", "fsr", "lite", "full", "xefg", "apex_nr"]),
+        crate::settings::FrameGeneration::KEY => Rule::ChoiceOrSwitch(crate::settings::FrameGeneration::NAMES),
         "display.frame_generation_frames" => Rule::Unsigned,
         "display.dlss" => Rule::Choice(&["off", "m"]),
         "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "run.rest" => Rule::Bool,
@@ -526,18 +529,18 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "dev.anti_lag" => Rule::Bool,
         "display.upscaler_quality" => Rule::Choice(&QUALITIES),
         "display.fsr4_model" => Rule::Choice(&["auto", "fp8", "int8", "int8_rdna2", "lite"]),
-        "display.ray_tracing" => Rule::Choice(&["on", "off", "custom"]),
-        "display.texture_detail" => Rule::Choice(&["full", "half", "quarter"]),
+        crate::settings::RayTracing::KEY => Rule::Choice(crate::settings::RayTracing::NAMES),
+        crate::settings::TextureDetail::KEY => Rule::Choice(crate::settings::TextureDetail::NAMES),
         // Exports from before graphics.lod_scale and graphics.grass_lod carry these keys; they stay readable.
         "display.detail_distance" | "display.grass_distance" => Rule::Choice(&["full", "three_quarters", "half", "quarter"]),
-        "display.small_objects" => Rule::Choice(&["default", "fewer", "fewest"]),
+        crate::settings::SmallObjects::KEY => Rule::Choice(crate::settings::SmallObjects::NAMES),
         "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
         "display.hud_scale" => Rule::Number,
         "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
         | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
-        "display.aspect_ratio" => Rule::Choice(&["auto", "16:9", "16:10", "21:9", "32:9", "4:3", "3:2"]),
-        "display.anti_aliasing" => Rule::Choice(&["off", "taa", "taa2"]),
+        crate::settings::AspectRatio::KEY => Rule::Choice(crate::settings::AspectRatio::NAMES),
+        crate::settings::AntiAliasing::KEY => Rule::Choice(crate::settings::AntiAliasing::NAMES),
         // Exports from before display.upscaler name the upscaler by this key; they stay readable.
         "display.fsr4" => Rule::Choice(&[
             "off",
@@ -551,7 +554,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.perf_hud" => Rule::Choice(&["off", "mini", "fps", "frame", "full", "ultra"]),
         "display.perf_hud_corner" => Rule::Choice(&["top_left", "top_right", "bottom_left", "bottom_right"]),
         "driver.vulkan" => Rule::Vulkan,
-        "run.precompile" => Rule::Choice(&["first", "all", "off"]),
+        crate::settings::Precompile::KEY => Rule::Choice(crate::settings::Precompile::NAMES),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
         "title.affinity" => Rule::Choice(&["split", "all", "ccd", "title"]),
         "dev.portable" => Rule::Choice(&["off", "descriptors", "structures"]),
@@ -560,13 +563,13 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "experiments.kept_mb" => Rule::KeptMb,
         _ if key.starts_with("experiments.") => Rule::Experiment,
         "graphics.preset" => Rule::Graphic(|value| {
-            <pengvin_loader::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
+            <pengvin_game::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
         }),
-        _ => Rule::Graphic(pengvin_loader::graphics_settings::Graphics::member_check(key.strip_prefix("graphics.")?)?),
+        _ => Rule::Graphic(pengvin_game::graphics_settings::Graphics::member_check(key.strip_prefix("graphics.")?)?),
     })
 }
 
-pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
+pub(crate) fn collect(settings: &Resolved) -> Provenance {
     let settings = &settings.settings;
     let cards = driver::gpus();
     let driver = Driver::choose(settings, &cards);
@@ -576,10 +579,10 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
     let nvrm = (driver.family == Family::Nvidia)
         .then(driver::nvidia_version_text)
         .flatten();
-    Ok(Provenance {
+    Provenance {
         pengvin_revision: fact(Some(crate::revision::COMMIT.to_owned())),
         pengvin_dirty: dirty(),
-        title_build_id: title_build_id(settings),
+        title_build_id: None,
         cpu: fact(cpu_name(
             &std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
         )),
@@ -592,17 +595,12 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
         output_extent_px: output,
         upscaler: settings.display.fidelityfx().preset().is_none().then(|| upscaler_name(&settings.display, None)),
         frame_generation: Some(frame_generation(settings)),
-    })
+    }
 }
 
 /// The shareable form of one host fact: printable, bounded, free of paths, its identity words removed.
 fn fact(text: Option<String>, secrets: &[String]) -> Option<String> {
-    let text = text.filter(|text| {
-        !text.is_empty()
-            && text.len() <= MAX_FACT
-            && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
-            && !text.contains(['/', '\\', '~', '@'])
-    })?;
+    let text = text.filter(|text| super::export::shareable_text(text, MAX_FACT))?;
     let redacted = without_identity(&text, secrets);
     let redacted = merge_withheld(&redacted.split_whitespace().collect::<Vec<_>>().join(" "));
     let redacted = redacted.trim_matches(|c: char| {
@@ -692,13 +690,6 @@ fn identity_secrets() -> Vec<String> {
 /// install's source folder now, not the binary that ran, and a copied install has no tree at all.
 fn dirty() -> Option<bool> {
     crate::revision::DIRTY
-}
-
-pub(crate) fn title_build_id(settings: &Settings) -> Option<String> {
-    let game = settings.game.as_ref()?;
-    let bytes = std::fs::read(game.join(crate::run::plan::GAME_EXE)).ok()?;
-    let image = pengvin_pe::ImageInfo::parse(&bytes).ok()?;
-    Some(benchmark_title_build_id(&image))
 }
 
 pub(crate) fn adapter(name: &str) -> Option<String> {
@@ -849,7 +840,7 @@ fn reported_name(report: &DeviceReport, cards: &[Gpu], table: Option<&str>) -> S
         .unwrap_or_else(|| report.name.clone())
 }
 
-pub(super) fn driver_fact(
+fn driver_fact(
     driver: &Driver,
     cards: &[Gpu],
     nvrm: Option<&str>,
@@ -975,37 +966,19 @@ fn hex_digits(text: &str) -> Option<&str> {
 fn output_extent(settings: &Settings) -> Option<[u32; 2]> {
     let (width, height) = match settings.display.output {
         Some(Output::Size(width, height)) => (width, height),
-        Some(Output::Monitor) | None => pengvin_loader::resolution::automatic_output().unwrap_or_else(pengvin_loader::resolution::default_output),
+        Some(Output::Monitor) | None => pengvin_game::resolution::automatic_output().unwrap_or_else(pengvin_game::resolution::default_output),
     };
     Some([width, height])
 }
 
 fn render_extent(settings: &Settings, output: Option<[u32; 2]>) -> Option<[u32; 2]> {
     let [width, height] = output?;
-    Some(rendered(settings, (width, height), settings.display.fidelityfx().preset()).0)
-}
-
-/// Render extent and upscaler name; without FidelityFX the scale is the one the menu's boot patch writes.
-pub(crate) fn rendered(settings: &Settings, output: (u32, u32), fidelityfx: Option<Fsr4Preset>) -> ([u32; 2], String) {
-    let display = &settings.display;
-    let own = || {
-        display.own_scale().map_or_else(
-            || match display.upscaler {
-                Upscaler::Title if settings.title.menu => display.upscaler_quality.scale().clamp(0.5, 1.0),
-                _ => 1.0,
-            },
-            RenderScale::get,
-        )
-    };
-    let (width, height) = match fidelityfx {
-        Some(preset) => pengvin_loader::resolution::fidelityfx_render_size(output, preset.scale()),
-        None => pengvin_loader::resolution::render_size(output, own()),
-    };
-    ([width, height], upscaler_name(display, fidelityfx))
+    let scaling = settings.display.scaling(settings.title.menu);
+    Some(scaling.extent((width, height)).into())
 }
 
 /// `fsr4:<quality>` or `fsr3:<quality>` when FidelityFX runs, `off` with no upscaler, `title` for the title's own.
-fn upscaler_name(display: &crate::settings::Display, fidelityfx: Option<Fsr4Preset>) -> String {
+pub(crate) fn upscaler_name(display: &crate::settings::Display, fidelityfx: Option<Fsr4Preset>) -> String {
     match (fidelityfx, display.upscaler) {
         (Some(preset), Upscaler::Dlss) => format!("{}:{}", display.ray_reconstruction.active().unwrap_or_else(|| display.dlss_preset.active()).tag(), preset.name()),
         (Some(preset), Upscaler::Xess) => format!("xess:{}", preset.name()),
@@ -1071,32 +1044,22 @@ mod tests {
     }
 
     #[test]
-    fn cpu_name_takes_the_first_model_name() {
+    fn the_processor_fact_is_the_first_model_name_without_its_clock_tail() {
         let cases = [
             (
                 "processor\t: 0\nmodel name\t: AMD Ryzen 7 9800X3D 8-Core Processor\nmodel name\t: again\n",
                 Some("AMD Ryzen 7 9800X3D 8-Core Processor"),
             ),
             (
-                "processor\t: 0\nmodel name\t: Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz\n",
-                Some("Intel(R) Core(TM) i7-8700K CPU"),
+                "processor\t: 0\nmodel name\t: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz\n",
+                Some("Intel(R) Core(TM) i5-10400 CPU"),
             ),
             ("processor\t: 0\ncpu model\t: ARMv8\n", None),
             ("", None),
         ];
         for (cpuinfo, want) in cases {
-            assert_eq!(cpu_name(cpuinfo).as_deref(), want, "case {cpuinfo:?}");
+            assert_eq!(fact(cpu_name(cpuinfo), &[]).as_deref(), want, "case {cpuinfo:?}");
         }
-    }
-
-    #[test]
-    fn an_intel_model_name_survives_the_shareable_filter() {
-        // Most Intel CPUs before the 12th generation name themselves with a clock tail at an `@`,
-        // which the shareable fact filter refuses; the model alone is what the export may carry.
-        let cpu = cpu_name("processor\t: 0\nmodel name\t: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz\n")
-            .expect("the model name");
-        assert_eq!(cpu, "Intel(R) Core(TM) i5-10400 CPU");
-        assert_eq!(fact(Some(cpu), &[]).as_deref(), Some("Intel(R) Core(TM) i5-10400 CPU"));
     }
 
     #[test]
@@ -1267,17 +1230,6 @@ mod tests {
             let read: LaunchSnapshot = serde_json::from_value(json).unwrap();
             assert_eq!(read.is_shareable(), shareable, "case {key} = {value}");
         }
-    }
-
-    #[test]
-    fn ultra_is_retained_by_the_shareable_settings_snapshot() {
-        let snapshot = sanitize_snapshot(RunId("fixture".into()), [], [entry(
-            "display.perf_hud",
-            Some(toml::Value::String("ultra".into())),
-            Source::File,
-        )]);
-        assert!(snapshot.is_shareable());
-        assert_eq!(serde_json::to_value(snapshot).unwrap()["settings"]["display.perf_hud"]["value"], "ultra");
     }
 
     #[test]

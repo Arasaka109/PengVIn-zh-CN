@@ -16,13 +16,8 @@ pub fn refused_calls() -> u64 {
     REFUSED.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-thread_local!(static REFUSED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
-
 fn count_refusal() {
     REFUSED.fetch_add(1, Ordering::Relaxed);
-    #[cfg(test)]
-    REFUSED_HERE.set(REFUSED_HERE.get() + 1);
 }
 
 fn refuse(function: &str) {

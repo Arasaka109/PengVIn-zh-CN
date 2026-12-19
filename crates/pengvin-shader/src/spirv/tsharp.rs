@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use smallvec::SmallVec;
 
-use super::cfg::{self, Cfg};
+use super::cfg::Cfg;
+use crate::gfx10::effects;
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 
 const SGPRS: usize = 128;
@@ -290,8 +291,7 @@ fn back(want: &mut Wanted, inst: &Instruction, wave64: bool, found: Option<&mut 
         Fields::Ds { dst, .. } => *dst,
         _ => None,
     };
-    let (mut read, mut written) = ([false; SGPRS], [false; SGPRS]);
-    cfg::collect_sgpr_rw(&fields, name, &mut read, &mut written);
+    let written = effects::operands(&fields, name).write;
     if let Some(found) = found {
         if let Some(Operand::Vector { reg, dwords }) = into
             && !matches!(fields, Fields::Valu(_))
@@ -308,7 +308,7 @@ fn back(want: &mut Wanted, inst: &Instruction, wave64: bool, found: Option<&mut 
             _ => None,
         };
         for c in 0..SGPRS {
-            if !written[c] || want.sgprs[c] == 0 {
+            if !written.has(c) || want.sgprs[c] == 0 {
                 continue;
             }
             match load {
@@ -332,7 +332,7 @@ fn back(want: &mut Wanted, inst: &Instruction, wave64: bool, found: Option<&mut 
         }
     }
     for c in 0..SGPRS {
-        if written[c] {
+        if written.has(c) {
             want.sgprs[c] = 0;
         }
     }
@@ -388,11 +388,10 @@ fn forward(kept: &mut Kept, inst: &Instruction, wave64: bool, found: &Tsharps) -
         }
         return carries;
     }
-    let (mut read, mut written) = ([false; SGPRS], [false; SGPRS]);
-    cfg::collect_sgpr_rw(&fields, name, &mut read, &mut written);
+    let written = effects::operands(&fields, name).write;
     let load = u32::try_from(inst.offset).ok();
     for c in 0..SGPRS {
-        if written[c] || kept[c].is_some_and(|old| Some(old.load) == load) {
+        if written.has(c) || kept[c].is_some_and(|old| Some(old.load) == load) {
             kept[c] = None;
         }
     }
@@ -516,9 +515,8 @@ fn never_loaded<'a>(cfg: &'a Cfg, wave64: bool, found: &Tsharps) -> Vec<&'a Inst
                 _ => {}
             }
         }
-        let (mut read, mut written) = ([false; SGPRS], [false; SGPRS]);
-        cfg::collect_sgpr_rw(&fields, name, &mut read, &mut written);
-        for c in (0..SGPRS).filter(|&c| written[c]) {
+        let written = effects::operands(&fields, name).write;
+        for c in written.regs() {
             may.sgprs[c] = false;
         }
         if let (Some(starts), Fields::Smem { data: Some(data), .. }) = (found.loads.get(&inst.offset), &fields)

@@ -1,6 +1,7 @@
 //! Where everything of the HUD goes. Lengths are in HUD units (a pixel at 1080 rows).
 
 use pengvin_core::hud::Level;
+use pengvin_core::measurement::benchmark::BenchmarkAvailability;
 
 use super::font::{Atlas, Font};
 use super::model::Times;
@@ -547,26 +548,26 @@ pub(crate) fn frame_number_row_bounds(canvas: &Canvas, at: (i32, i32)) -> (usize
 }
 
 /// Chooses one overlay for the whole present, including its backdrop.
-pub(crate) enum BenchmarkLayer {
+#[derive(Clone, Default)]
+pub enum BenchmarkLayer {
+    #[default]
     None,
     Curtain,
-    Landing(std::sync::Arc<pengvin_loader::script_hook::BenchmarkAvailability>),
+    Landing(std::sync::Arc<BenchmarkAvailability>),
     PreparationError(std::sync::Arc<str>),
     /// The gym screens' typing test (`keyboard_events::typing`): the word to type, large.
-    Typing(pengvin_loader::keyboard_events::TypingView),
+    Typing(super::TypingView),
     Results(
         std::sync::Arc<super::results::Report>,
-        std::sync::Arc<super::results::ExportStatus>,
+        super::results::ResultsExport,
         usize,
     ),
 }
 
 pub(super) fn landing_hint(
     output: (u32, u32),
-    availability: &pengvin_loader::script_hook::BenchmarkAvailability,
+    availability: &BenchmarkAvailability,
 ) -> Canvas {
-    use pengvin_loader::script_hook::BenchmarkAvailability;
-
     let reason = match availability {
         BenchmarkAvailability::Available => None,
         BenchmarkAvailability::Unavailable(reason) => Some(reason.as_str()),
@@ -601,7 +602,7 @@ const TYPING_DIM: Colour = Colour(150, 150, 150, 255);
 ///
 /// The word is the HUD's largest type drawn larger still: smoothed between its texels, then made
 /// sharp again around half coverage. A word too wide for the picture is drawn smaller.
-pub(super) fn typing_panel(output: (u32, u32), view: pengvin_loader::keyboard_events::TypingView) -> (Canvas, Vec<u8>) {
+pub(super) fn typing_panel(output: (u32, u32), view: super::TypingView) -> (Canvas, Vec<u8>) {
     let atlas = super::font::atlas_for_rows(output.1);
     let big = super::font::atlases().last().unwrap_or(atlas);
     // Sizes are given as they are on 1440 rows.
@@ -727,25 +728,6 @@ fn edged(ink: &Canvas, radius: i32) -> Vec<u8> {
         }
     }
     alpha
-}
-
-impl BenchmarkLayer {
-    pub(super) fn choose(
-        curtain: bool,
-        results: impl FnOnce() -> Option<(
-            std::sync::Arc<super::results::Report>,
-            std::sync::Arc<super::results::ExportStatus>,
-            usize,
-        )>,
-    ) -> Self {
-        if curtain {
-            Self::Curtain
-        } else if let Some((report, export, focus)) = results() {
-            Self::Results(report, export, focus)
-        } else {
-            Self::None
-        }
-    }
 }
 
 #[cfg(test)]
@@ -889,7 +871,7 @@ mod tests {
     /// `TYPING_PANEL_PICTURE=/file.png` also writes the panel for a look.
     #[test]
     fn the_typing_word_has_no_panel_dims_typed_letters_and_rings_the_next() {
-        use pengvin_loader::keyboard_events::TypingView;
+        use crate::hud::TypingView;
         let count = |canvas: &Canvas, colour: [u8; 3]| canvas.pixels.iter().filter(|&&p| p == colour).count();
         let (light, dim) = ([255; 3], [150; 3]);
         let view = |typed| TypingView { word: "QUADS", typed, lowering: false, waiting: false };

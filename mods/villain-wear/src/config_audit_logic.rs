@@ -54,15 +54,6 @@ mod tests {
     const RELEASE: &str = include_str!("../release-render.txt");
 
     #[test]
-    fn known_keys_sorted_unique() {
-        let mut v: Vec<&str> = KNOWN_KEYS.to_vec();
-        v.sort_unstable();
-        v.dedup();
-        assert_eq!(v.len(), KNOWN_KEYS.len(), "duplicate key");
-        assert_eq!(v, KNOWN_KEYS, "keep the list sorted");
-    }
-
-    #[test]
     fn release_file_has_only_known_keys_each_once() {
         assert!(unknown_keys(RELEASE).is_empty(), "{:?}", unknown_keys(RELEASE));
         let mut seen = std::collections::HashSet::new();

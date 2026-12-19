@@ -39,10 +39,9 @@ pub(crate) fn segments(recording: &Recording) -> Segments {
     let Some(rows) = recording.table("checkpoints", 0, u64::MAX) else {
         return out;
     };
-    let def = recording.facts.get("checkpoints");
-    let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+    let get = |name: &str| recording.column("checkpoints", &rows, name);
     let (ids, steps) = (get("id"), get("step"));
-    let code = def.map_or(0, |def| def.code);
+    let code = recording.facts.get("checkpoints").map_or(0, |def| def.code);
     let mut going: HashMap<u64, u64> = HashMap::new();
     let mut arrived: HashMap<u64, u64> = HashMap::new();
     let mut order: Vec<(u64, u64)> = (0..rows.len()).map(|i| (rows.t[i], i as u64)).collect();
@@ -102,8 +101,7 @@ fn kind_group(kind: Option<Kind>) -> &'static str {
 fn work(recording: &Recording, from: u64, to: u64, wanted: &dyn Fn(u32) -> bool) -> Work {
     let mut out = Work { frames: recording.frames_in(from, to).len() as u64, ..Work::default() };
     if let Some(rows) = recording.table("cpu counters", from, to) {
-        let def = recording.facts.get("cpu counters");
-        let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+        let get = |name: &str| recording.column("cpu counters", &rows, name);
         let (instructions, cycles) = (get("instructions"), get("cycles"));
         for (i, &stream) in rows.stream.iter().enumerate() {
             if wanted(stream) {
@@ -195,7 +193,12 @@ fn grouped(recording: &Recording, by: Option<By>, from: u64, to: u64, per: f64, 
     out
 }
 
-fn side(recording: &Recording, frames: Option<(u64, u64)>, thread: Option<&str>, by: Option<By>) -> Result<Side, String> {
+fn framed(recording: &Recording, frames: Option<(u64, u64)>) -> Result<bool, String> {
+    let (from, to) = recording.window(frames)?;
+    Ok(recording.frames_in(from, to).iter().any(|f| recording.steady_stamps(f.frame).is_some()))
+}
+
+fn side(recording: &Recording, frames: Option<(u64, u64)>, thread: Option<&str>, by: Option<By>, framed: bool) -> Result<Side, String> {
     let (from, to) = recording.window(frames)?;
     let mask = recording.streams(thread)?;
     let wanted = |stream: u32| mask.as_ref().is_none_or(|mask| mask.get(stream as usize).copied().unwrap_or(false));
@@ -206,7 +209,10 @@ fn side(recording: &Recording, frames: Option<(u64, u64)>, thread: Option<&str>,
         [first, .., last] => last.at + last.took - first.at,
         [only] => only.took,
     };
-    let per = if times.count > 0 { times.count as f64 } else { length as f64 / 1e9 };
+    if !framed && length == 0 {
+        return Err("the selected recording has no elapsed time".to_owned());
+    }
+    let per = if framed { times.count as f64 } else { length as f64 / 1e9 };
     let cpu = sampled(recording, &Cpu { frames, thread, under: None, limit: 0, json: false })?;
     let symbols = cpu.symbols;
     let mut modules: BTreeMap<String, f64> = BTreeMap::new();
@@ -344,12 +350,20 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
     let matched: Vec<(u64, u8)> = route_a.keys().filter(|key| route_b.contains_key(key)).copied().collect();
     let (frames_a, frames_b) = match ask.frames {
         Some(frames) => (Some(frames), Some(frames)),
-        None => (aligned(before, &matched, &route_a), aligned(after, &matched, &route_b)),
+        None if route_a.is_empty() && route_b.is_empty() => (None, None),
+        None => {
+            let (a, b) = (aligned(before, &matched, &route_a), aligned(after, &matched, &route_b));
+            if a.is_none() || b.is_none() {
+                return Err("no shared checkpoint has frames in both runs; select a range with --frames".to_owned());
+            }
+            (a, b)
+        }
     };
     let by = ask.by.filter(|by| *by != By::Checkpoint);
+    let framed = framed(before, frames_a)? && framed(after, frames_b)?;
     let (a, b) = std::thread::scope(|scope| {
-        let first = scope.spawn(|| side(before, frames_a, thread, by));
-        let second = side(after, frames_b, thread, by);
+        let first = scope.spawn(|| side(before, frames_a, thread, by, framed));
+        let second = side(after, frames_b, thread, by, framed);
         (first.join().unwrap_or_else(|_| Err("reading the first recording failed".to_owned())), second)
     });
     let (a, b) = (a?, b?);
@@ -366,7 +380,6 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
             ));
         }
     }
-    let framed = a.times.count > 0 && b.times.count > 0;
     let unit = if framed { "a frame" } else { "a second" };
     let mut out = String::new();
     let _ = writeln!(out, "before   run {} · {} · commit {}", a.run, length(a.length), a.commit);
@@ -390,11 +403,7 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
         let _ = writeln!(out, "! one of them has no frames: everything below is {unit} of the recording");
     }
     match (ask.frames, matched.len(), route_a.len().max(route_b.len())) {
-        (Some(_), ..) => {}
-        (None, 0, 0) => {}
-        (None, 0, _) => {
-            let _ = writeln!(out, "! the two runs share no checkpoint: compared whole");
-        }
+        (Some(_), ..) | (None, 0, _) => {}
         (None, shared, most) => {
             let _ = writeln!(
                 out,
@@ -452,6 +461,7 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
         }
     }
     let show = |nanos: f64| ms(nanos as u64);
+    let described = |side: &Side, frames: Option<(u64, u64)>| json!({"run": side.run, "commit": side.commit, "seconds": side.length as f64 / 1e9, "sample_loss_ceiling": side.lost, "frames": frames});
     let mut rows = Vec::new();
     let mut work_rows: Vec<(String, f64, f64)> = Vec::new();
     let per_frame = |work: &Work, value: u64| value as f64 / work.frames.max(1) as f64;
@@ -513,8 +523,8 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
         table(&mut out, &title, &moved(&from_a, &from_b, limit, least), shown, &mut rows, kind);
         if json {
             let value = json!({
-                "before": {"run": a.run, "commit": a.commit, "frames": frames_a},
-                "after": {"run": b.run, "commit": b.commit, "frames": frames_b},
+                "before": described(&a, frames_a),
+                "after": described(&b, frames_b),
                 "per": unit,
                 "frames": frame_rows,
                 "checkpoints": checkpoint_rows,
@@ -541,8 +551,8 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
     table(&mut out, &format!("counted, {unit}"), &moved(&a.counted, &b.counted, limit, 0.01), count, &mut rows, "count");
     if json {
         let value = json!({
-            "before": {"run": a.run, "commit": a.commit, "seconds": a.length as f64 / 1e9, "sample_loss_ceiling": a.lost, "frames": frames_a},
-            "after": {"run": b.run, "commit": b.commit, "seconds": b.length as f64 / 1e9, "sample_loss_ceiling": b.lost, "frames": frames_b},
+            "before": described(&a, frames_a),
+            "after": described(&b, frames_b),
             "per": unit,
             "frames": frame_rows,
             "checkpoints": checkpoint_rows,

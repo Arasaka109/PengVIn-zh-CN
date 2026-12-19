@@ -1,13 +1,12 @@
 use super::*;
 use pengvin_win32::vk_thunk;
-use sha2::{Digest, Sha256};
 
 pub const DLL: &str = "nvngx_dlssg.dll";
 pub const PROVIDER: &str = "Apex Neural Rendering FG/dlssg";
 pub const SHA: &str = "138abe36a55003847dcf2b18c5e208138fb8e542b263cfeeb36613f362cee6f6";
 
 pub fn verify(image: &[u8]) -> bool {
-    format!("{:x}", Sha256::digest(image)) == SHA
+    sha256(image) == SHA
 }
 
 pub fn has_models(dir: &Path) -> bool {
@@ -40,10 +39,7 @@ pub fn available() -> bool {
 }
 
 pub(super) fn failed(why: &str) {
-    if !FAILED.swap(true, Ordering::AcqRel) {
-        release_inputs();
-        tracing::error!(why, "Apex NR disabled; presenting rendered frames");
-    }
+    turn_off(&FAILED, "Apex NR", why);
 }
 
 type Init = unsafe extern "win64" fn(
@@ -72,9 +68,9 @@ struct Api {
     release: Release,
 }
 
-pub unsafe fn install(base: usize) -> Result<(), String> {
+pub unsafe fn install(resolve: impl Fn(&str) -> Option<usize>) -> Result<(), String> {
     let get = |name: &str| {
-        pengvin_loader::proc_address(base, name, &|_, _| None)
+        resolve(name)
             .ok_or_else(|| format!("Apex NR: missing {name}"))
     };
     let api = unsafe {
@@ -115,23 +111,11 @@ struct WindowsVtable {
     reset: unsafe extern "win64" fn(*mut Params),
 }
 
-macro_rules! accessors {
-    ($($set:ident, $get:ident: $t:ty;)*) => {$(
-        unsafe extern "win64" fn $set(p: *mut Params, name: *const c_char, value: $t) {
-            unsafe { super::$set(p, name, value) }
-        }
-        unsafe extern "win64" fn $get(p: *const Params, name: *const c_char, out: *mut $t) -> u32 {
-            unsafe { super::$get(p, name, out) }
-        }
-    )*};
+unsafe extern "win64" fn set<T: Kind>(p: *mut Params, name: *const c_char, value: T) {
+    unsafe { super::set(p, name, value) }
 }
-accessors! {
-    set_ptr, get_ptr: *mut c_void;
-    set_i32, get_i32: i32;
-    set_u32, get_u32: u32;
-    set_f64, get_f64: f64;
-    set_f32, get_f32: f32;
-    set_u64, get_u64: u64;
+unsafe extern "win64" fn get<T: Kind>(p: *const Params, name: *const c_char, out: *mut T) -> u32 {
+    unsafe { super::get(p, name, out) }
 }
 unsafe extern "win64" fn reset(p: *mut Params) {
     unsafe { super::reset(p) }
@@ -139,22 +123,22 @@ unsafe extern "win64" fn reset(p: *mut Params) {
 
 pub(super) fn params() -> Box<Params> {
     static VTABLE: WindowsVtable = WindowsVtable {
-        set_ptr,
-        set_d3d12: set_ptr,
-        set_d3d11: set_ptr,
-        set_i32,
-        set_u32,
-        set_f64,
-        set_f32,
-        set_u64,
-        get_ptr,
-        get_d3d12: get_ptr,
-        get_d3d11: get_ptr,
-        get_i32,
-        get_u32,
-        get_f64,
-        get_f32,
-        get_u64,
+        set_ptr: set::<*mut c_void>,
+        set_d3d12: set::<*mut c_void>,
+        set_d3d11: set::<*mut c_void>,
+        set_i32: set::<i32>,
+        set_u32: set::<u32>,
+        set_f64: set::<f64>,
+        set_f32: set::<f32>,
+        set_u64: set::<u64>,
+        get_ptr: get::<*mut c_void>,
+        get_d3d12: get::<*mut c_void>,
+        get_d3d11: get::<*mut c_void>,
+        get_i32: get::<i32>,
+        get_u32: get::<u32>,
+        get_f64: get::<f64>,
+        get_f32: get::<f32>,
+        get_u64: get::<u64>,
         reset,
     };
     let mut params = Params::new();

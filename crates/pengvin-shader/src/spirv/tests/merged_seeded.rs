@@ -4,13 +4,13 @@
 
 use std::collections::HashMap;
 
-use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
-use crate::harness::asm::{Arg, Mods, assemble, program};
+use crate::gfx10::exec::Program;
+use crate::harness::asm::{Arg, program};
 use crate::merge::merge;
 
 use super::super::merged::keeps_facts;
-use super::super::{ShaderOptions, ShaderStage, VARIANT, translate_gfx10_to_spirv};
-use super::{assert_spirv_valid, eval_spirv_lane0_traced_with_push};
+use super::super::{ShaderOptions, VARIANT, translate_gfx10_to_spirv};
+use super::{Words, asm, assert_spirv_valid, console, eval_spirv_lane0_traced_with_push, s_mov, v_mov};
 
 const OUT: u32 = 0x2000_0000;
 
@@ -28,10 +28,6 @@ impl Rng {
     fn word(&mut self) -> u32 {
         (self.below(1 << 16) as u32) << 16 | self.below(1 << 16) as u32
     }
-}
-
-fn asm(name: &str, dst: Arg, src: &[Arg]) -> Vec<u32> {
-    assemble(name, Some(dst), src, Mods::default()).unwrap_or_else(|| panic!("{name}"))
 }
 
 /// A piece of a body: instructions, or a jump forward over the next few pieces.
@@ -63,9 +59,9 @@ fn render(items: &[Item]) -> Vec<u32> {
 
 /// `v8` folds `v1`-`v5`.
 fn fold() -> Vec<u32> {
-    let mut words = asm("v_mov_b32", Arg::V(8), &[Arg::V(1)]);
+    let mut words = asm("v_mov_b32", Some(Arg::V(8)), &[Arg::V(1)]);
     for (op, r) in [("v_add_nc_u32", 2), ("v_xor_b32", 3), ("v_add_nc_u32", 4), ("v_xor_b32", 5)] {
-        words.extend(asm(op, Arg::V(8), &[Arg::V(r), Arg::V(8)]));
+        words.extend(asm(op, Some(Arg::V(8)), &[Arg::V(r), Arg::V(8)]));
     }
     words
 }
@@ -99,11 +95,11 @@ fn instruction(rng: &mut Rng) -> Vec<u32> {
     match rng.below(12) {
         k @ 0..9 => {
             let (dst, a) = (v(rng), if rng.below(4) == 0 { s(rng) } else { v(rng) });
-            asm(VALU[k], dst, &[a, v(rng)])
+            asm(VALU[k], Some(dst), &[a, v(rng)])
         }
-        9 => asm("v_mov_b32", v(rng), &[s(rng)]),
-        10 => asm("s_add_u32", s(rng), &[s(rng), s(rng)]),
-        _ => asm("s_mov_b32", s(rng), &[Arg::Lit(rng.word())]),
+        9 => asm("v_mov_b32", Some(v(rng)), &[s(rng)]),
+        10 => asm("s_add_u32", Some(s(rng)), &[s(rng), s(rng)]),
+        _ => asm("s_mov_b32", Some(s(rng)), &[Arg::Lit(rng.word())]),
     }
 }
 
@@ -128,8 +124,8 @@ fn edited(body: &[Item], rng: &mut Rng) -> Vec<Item> {
 /// s_cbranch_scc1` over `tail`; then `v8` folds `v1`-`v5` and is stored.
 fn whole(inputs: &[Vec<u32>], head: &[Item], tail: &[Item]) -> Vec<u8> {
     let tail = render(tail);
-    let mut words = asm("v_mov_b32", Arg::V(10), &[Arg::Lit(OUT)]);
-    words.extend(asm("v_mov_b32", Arg::V(11), &[Arg::Lit(0)]));
+    let mut words = v_mov(10, OUT);
+    words.extend(v_mov(11, 0));
     words.extend(inputs.concat());
     words.extend(render(head));
     words.push(0xBF0A_0B0A); // s_cmp_lt_u32 s10, s11
@@ -140,22 +136,7 @@ fn whole(inputs: &[Vec<u32>], head: &[Item], tail: &[Item]) -> Vec<u8> {
 }
 
 fn interpreted(code: &[u8]) -> u32 {
-    struct Nothing;
-    impl Host for Nothing {
-        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-            false
-        }
-        fn writable(&mut self, _: u64, _: usize) -> bool {
-            true
-        }
-    }
-    let code = Program::new(code, false).unwrap();
-    let mut wave = Wave::new(0);
-    wave.s[usize::from(EXEC)] = u32::MAX;
-    let mut host = Nothing;
-    let mut machine = Machine::new(&code, wave, &mut host);
-    machine.run().unwrap();
-    machine.wave.v[8][0]
+    console(&Program::new(code, false).unwrap(), &mut Words(&[]), |_| {}).v[8][0]
 }
 
 #[test]
@@ -178,23 +159,23 @@ fn nvidia_structured_merged_variants_match_interpreter_for_folded_branches_and_p
     let store_v8_end = || vec![vec![0xDC70_8000, 0x007D_080A]]; // global_store_dword v[10:11], v8, off (OUT in v10)
     let init_out = || {
         vec![
-            asm("v_mov_b32", Arg::V(10), &[Arg::Lit(OUT)]),
-            asm("v_mov_b32", Arg::V(11), &[Arg::Lit(0)]),
+            v_mov(10, OUT),
+            v_mov(11, 0),
         ]
     };
 
     // Case 1: Guarded fallthrough branch ladder (variant-only s_cbranch_scc0 with different
     // targets + anchor_after_ends) exercising compound `variant_M & s_cbranch_scc0` lowering.
     let cmp_eq = |imm: u32| {
-        assemble("s_cmp_eq_u32", None, &[Arg::S(10), Arg::Lit(imm)], Mods::default()).unwrap()
+        asm("s_cmp_eq_u32", None, &[Arg::S(10), Arg::Lit(imm)])
     };
     let build_ladder = |start_s10: u32, extra_add: bool| -> Vec<u8> {
         let mut ops = init_out();
-        ops.push(asm("s_mov_b32", Arg::S(10), &[Arg::Lit(start_s10)]));
-        ops.push(asm("v_mov_b32", Arg::V(8), &[Arg::Lit(100)]));
+        ops.push(s_mov(10, start_s10));
+        ops.push(v_mov(8, 100));
         let steps = 8usize;
-        let add_step = asm("v_add_nc_u32", Arg::V(8), &[Arg::V(8), Arg::Lit(7)]);
-        let extra = asm("v_add_nc_u32", Arg::V(8), &[Arg::V(8), Arg::Lit(1000)]);
+        let add_step = asm("v_add_nc_u32", Some(Arg::V(8)), &[Arg::V(8), Arg::Lit(7)]);
+        let extra = asm("v_add_nc_u32", Some(Arg::V(8)), &[Arg::V(8), Arg::Lit(1000)]);
         for i in 0..steps {
             let cmp = cmp_eq(i as u32);
             let mut rem = 0usize;
@@ -213,7 +194,7 @@ fn nvidia_structured_merged_variants_match_interpreter_for_folded_branches_and_p
             ops.push(extra);
         }
         for k in 1..=24u32 {
-            ops.push(asm("v_xor_b32", Arg::V(8), &[Arg::V(8), Arg::Lit(k)]));
+            ops.push(asm("v_xor_b32", Some(Arg::V(8)), &[Arg::V(8), Arg::Lit(k)]));
         }
         ops.extend(store_v8_end());
         program(&ops)
@@ -224,12 +205,12 @@ fn nvidia_structured_merged_variants_match_interpreter_for_folded_branches_and_p
     // back-edge.
     let build_loop = |skip_first: bool, count: u32| -> Vec<u8> {
         let mut ops = init_out();
-        ops.push(asm("s_mov_b32", Arg::S(10), &[Arg::Lit(count)]));
-        ops.push(asm("v_mov_b32", Arg::V(8), &[Arg::Lit(1)]));
-        let pad_add = asm("v_add_nc_u32", Arg::V(8), &[Arg::V(8), Arg::Lit(10)]);
-        let body_add = asm("v_add_nc_u32", Arg::V(8), &[Arg::V(8), Arg::Lit(3)]);
-        let dec = asm("s_sub_u32", Arg::S(10), &[Arg::S(10), Arg::Lit(1)]);
-        let cmp_zero = assemble("s_cmp_eq_u32", None, &[Arg::S(10), Arg::Lit(0)], Mods::default()).unwrap();
+        ops.push(s_mov(10, count));
+        ops.push(v_mov(8, 1));
+        let pad_add = asm("v_add_nc_u32", Some(Arg::V(8)), &[Arg::V(8), Arg::Lit(10)]);
+        let body_add = asm("v_add_nc_u32", Some(Arg::V(8)), &[Arg::V(8), Arg::Lit(3)]);
+        let dec = asm("s_sub_u32", Some(Arg::S(10)), &[Arg::S(10), Arg::Lit(1)]);
+        let cmp_zero = asm("s_cmp_eq_u32", None, &[Arg::S(10), Arg::Lit(0)]);
         let back = -((pad_add.len() + body_add.len() + dec.len() + cmp_zero.len() + 1) as i16);
         if skip_first {
             ops.push(s_branch(pad_add.len() as i16));
@@ -240,7 +221,7 @@ fn nvidia_structured_merged_variants_match_interpreter_for_folded_branches_and_p
         ops.push(cmp_zero);
         ops.push(s_cbranch_scc0(back));
         for k in 1..=20u32 {
-            ops.push(asm("v_xor_b32", Arg::V(8), &[Arg::V(8), Arg::Lit(k)]));
+            ops.push(asm("v_xor_b32", Some(Arg::V(8)), &[Arg::V(8), Arg::Lit(k)]));
         }
         ops.extend(store_v8_end());
         program(&ops)
@@ -261,14 +242,11 @@ fn nvidia_structured_merged_variants_match_interpreter_for_folded_branches_and_p
         let programs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
         let merged = merge(&programs).unwrap_or_else(|e| panic!("{name}: merge failed: {e}"));
         let mut options = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            variants: Some(merged.variants.clone()),
-            ..ShaderOptions::default()
+            variants: Some(merged.variants),
+            ..super::single_wave32()
         };
         options.target.nvidia_shapes = true;
-        keeps_facts(&programs, &merged, &options)
+        keeps_facts(&programs, &merged.code, &options)
             .unwrap_or_else(|e| panic!("{name}: keeps_facts failed: {e}"));
         let (cfg, _) = super::super::lifted(&merged.code, &options).unwrap();
         assert!(
@@ -302,16 +280,16 @@ fn each_seed_computes_what_its_programs_do_alone(seeds: u64, nvidia_shapes: bool
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let head: Vec<Item> = (0..3 + rng.below(6)).map(|_| item(&mut rng)).collect();
         let tail: Vec<Item> = (0..2 + rng.below(5)).map(|_| item(&mut rng)).collect();
-        let mut shared: Vec<Vec<u32>> = (1..=5u8).map(|r| asm("v_mov_b32", Arg::V(r), &[Arg::Lit(rng.word())])).collect();
+        let mut shared: Vec<Vec<u32>> = (1..=5u8).map(|r| v_mov(r, rng.word())).collect();
         for r in 12..=13u8 {
-            shared.push(asm("s_mov_b32", Arg::S(r), &[Arg::Lit(rng.word())]));
+            shared.push(s_mov(r, rng.word()));
         }
         let codes: Vec<Vec<u8>> = (0..2 + rng.below(3))
             .map(|_| {
                 // s10 and s11, which the shared branch compares, are each program's own.
                 let mut inputs = shared.clone();
                 for r in 10..=11u8 {
-                    inputs.push(asm("s_mov_b32", Arg::S(r), &[Arg::Lit(rng.word() % 4)]));
+                    inputs.push(s_mov(r, rng.word() % 4));
                 }
                 whole(&inputs, &edited(&head, &mut rng), &edited(&tail, &mut rng))
             })
@@ -319,14 +297,11 @@ fn each_seed_computes_what_its_programs_do_alone(seeds: u64, nvidia_shapes: bool
         let programs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
         let Ok(merged) = merge(&programs) else { continue };
         let mut options = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            variants: Some(merged.variants.clone()),
-            ..ShaderOptions::default()
+            variants: Some(merged.variants),
+            ..super::single_wave32()
         };
         options.target.nvidia_shapes = nvidia_shapes;
-        if keeps_facts(&programs, &merged, &options).is_err() {
+        if keeps_facts(&programs, &merged.code, &options).is_err() {
             continue;
         }
         kept += 1;

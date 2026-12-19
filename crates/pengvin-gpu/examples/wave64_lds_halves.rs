@@ -1,10 +1,12 @@
 use pengvin_gpu::vk::VkContext;
-use pengvin_gpu::vk::harness::Runner;
 use pengvin_shader::gfx10::exec::Program;
 use pengvin_shader::harness::asm::{Arg, Mods, assemble, program};
 use pengvin_shader::harness::dispatch::{self, Shadow};
 use pengvin_shader::native::ComputeIo;
-use pengvin_shader::{HostGfx, ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv};
+use pengvin_shader::{HostGfx, translate_gfx10_to_spirv};
+
+#[path = "support/card.rs"]
+mod card;
 
 const OUT: u64 = 0x10_0300_0000;
 const BYTES: usize = 64 * 4;
@@ -29,13 +31,12 @@ const EXEC_HI: u8 = 127;
 const WAIT_LGKM: u32 = 0xBF8C_C07F;
 const BARRIER: u32 = 0xBF8A_0000;
 
-fn expected(lane: u32, (lower, upper): (u32, u32)) -> u32 {
-    0xd267_0000 | lane << 8 | 1 << 7 | (upper - lower)
+fn total((lower, upper): (u32, u32), weighted: bool) -> u32 {
+    if weighted { (lower..upper).map(|lane| lane + 1).sum::<u32>() } else { upper - lower }
 }
 
-fn expected_weighted(lane: u32, (lower, upper): (u32, u32)) -> u32 {
-    let count = (lower..upper).map(|lane| lane + 1).sum::<u32>();
-    0xd267_0000 | lane << 8 | 1 << 7 | count
+fn expected(lane: u32, interval: (u32, u32), weighted: bool) -> u32 {
+    0xd267_0000 | lane << 8 | 1 << 7 | total(interval, weighted)
 }
 
 fn lanes(lower: u32, upper: u32) -> u64 {
@@ -109,28 +110,6 @@ fn code(interval: (u32, u32), weighted: bool) -> Vec<u8> {
     program(&insts)
 }
 
-fn options(target: Target) -> ShaderOptions {
-    ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
-        vgprs: 32,
-        workgroup_size: IO.threads,
-        lds_bytes: IO.lds_bytes(),
-        user_sgpr_count: 12,
-        compute_rsrc2: IO.rsrc2,
-        target,
-        ..ShaderOptions::default()
-    }
-}
-
-fn memory(addr: u64, out: &mut [u8]) -> bool {
-    let inside = addr >= OUT && addr + out.len() as u64 <= OUT + PAGE as u64;
-    if inside {
-        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
-    }
-    inside
-}
-
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .as_chunks::<4>().0.iter()
@@ -142,20 +121,16 @@ fn main() {
     let ctx = VkContext::global().expect("Vulkan");
     let host = ctx.host().generation().unwrap_or(HostGfx::Gfx12);
     let target = ctx.host().shader_facts.target(host);
-    let runner = Runner::new(ctx).expect("harness runner");
-    runner
-        .declare((4 << 20, 1 << 37))
-        .expect("the driver maps memory at chosen addresses (VK_DRIVER_FILES of the patched Mesa)");
-    runner
-        .place(&[(OUT, vec![0; PAGE])])
-        .expect("the output at its address");
+    let runner = card::identity(ctx, &[(OUT, vec![0; PAGE])]).expect(card::MAPPED);
     println!(
         "this card is {host:?}; the pipeline asks for 64-lane subgroups; 64 lanes per group, one group"
     );
 
+    let cases = INTERVALS.map(|i| (i, false)).into_iter().chain(WEIGHTED_INTERVALS.map(|i| (i, true)));
     let mut failed = 0;
-    for interval @ (lower, upper) in INTERVALS {
-        let bytes = code(interval, false);
+    for (interval @ (lower, upper), weighted) in cases {
+        let label = if weighted { "weighted " } else { "" };
+        let bytes = code(interval, weighted);
         let decoded = Program::new(&bytes, true).expect("the program decodes");
         let names: Vec<&str> = decoded.insts.iter().filter_map(|i| i.name()).collect();
         for want in [
@@ -166,93 +141,28 @@ fn main() {
             "s_barrier",
         ] {
             assert!(
-                names.contains(&want),
+                weighted || names.contains(&want),
                 "{want} is not in the program: {names:?}"
             );
         }
-        let compiled =
-            translate_gfx10_to_spirv(&bytes, &options(target)).expect("the program translates");
+        let options = card::compute(IO, true, 32, target);
+        let compiled = translate_gfx10_to_spirv(&bytes, &options).expect("the program translates");
         let pipeline = runner
             .pipeline(&compiled.words, true)
             .expect("the program builds");
         let mut push = [0u32; 64];
-        push[2..4].copy_from_slice(&[OUT as u32, (OUT >> 32) as u32]);
+        card::address(&mut push, 2, OUT);
 
         // The interpreter first: its shadow keeps the sentinel where a lane never stores.
-        let out = unsafe { std::slice::from_raw_parts_mut(OUT as *mut u32, 64) };
-        out.fill(SENTINEL);
-        let mut shadow = Shadow::new(memory);
-        let ran = dispatch::Dispatch::new(&decoded, &IO, &push).run([1, 1, 1], &mut shadow, 1 << 16);
-        let model = match (&ran.stuck, shadow.written.get(&OUT)) {
-            (None, Some(written)) => words(&written.bytes[..BYTES]),
-            (stuck, _) => {
-                println!(
-                    "[{lower},{upper}): the interpreter stopped: {}",
-                    stuck
-                        .as_ref()
-                        .map_or("no store".to_string(), |s| s.trap.to_string())
-                );
-                vec![SENTINEL; 64]
-            }
-        };
-
-        out.fill(SENTINEL);
-        runner
-            .dispatch_title(pipeline, &push, [1, 1, 1])
-            .expect("the dispatch");
-        let card = out.to_vec();
-        runner.destroy(pipeline);
-
-        let count = |values: &[u32]| {
-            (0..64u32)
-                .filter(|&lane| values[lane as usize] == expected(lane, interval))
-                .count()
-        };
-        let (card_ok, model_ok) = (count(&card), count(&model));
-        let card_never = (0..64).filter(|&lane| card[lane] == SENTINEL).count();
-        println!(
-            "[{lower},{upper}) expected count {}: card {card_ok}/64 (never stored: {card_never}), interpreter {model_ok}/64",
-            upper - lower
-        );
-        for lane in (0..64u32)
-            .filter(|&lane| {
-                card[lane as usize] != expected(lane, interval)
-                    || model[lane as usize] != expected(lane, interval)
-            })
-            .take(8)
-        {
-            println!(
-                "  lane {lane}: expected {:08x}, card {:08x}, interpreter {:08x}",
-                expected(lane, interval),
-                card[lane as usize],
-                model[lane as usize]
-            );
-        }
-        if card_ok != 64 || model_ok != 64 {
-            failed += 1;
-        }
-    }
-
-    for interval @ (lower, upper) in WEIGHTED_INTERVALS {
-        let bytes = code(interval, true);
-        let decoded = Program::new(&bytes, true).expect("the program decodes");
-        let compiled =
-            translate_gfx10_to_spirv(&bytes, &options(target)).expect("the program translates");
-        let pipeline = runner
-            .pipeline(&compiled.words, true)
-            .expect("the program builds");
-        let mut push = [0u32; 64];
-        push[2..4].copy_from_slice(&[OUT as u32, (OUT >> 32) as u32]);
-
         let page = unsafe { std::slice::from_raw_parts_mut(OUT as *mut u32, PAGE / 4) };
         page.fill(SENTINEL);
-        let mut shadow = Shadow::new(memory);
+        let mut shadow = Shadow::new(card::mapped(&[(OUT, PAGE as u64)]));
         let ran = dispatch::Dispatch::new(&decoded, &IO, &push).run([1, 1, 1], &mut shadow, 1 << 16);
         let model = match (&ran.stuck, shadow.written.get(&OUT)) {
             (None, Some(written)) => words(&written.bytes[..BYTES]),
             (stuck, _) => {
                 println!(
-                    "weighted [{lower},{upper}): the interpreter stopped: {}",
+                    "{label}[{lower},{upper}): the interpreter stopped: {}",
                     stuck
                         .as_ref()
                         .map_or("no store".to_string(), |s| s.trap.to_string())
@@ -284,31 +194,40 @@ fn main() {
 
         let count = |values: &[u32]| {
             (0..64u32)
-                .filter(|&lane| values[lane as usize] == expected_weighted(lane, interval))
+                .filter(|&lane| values[lane as usize] == expected(lane, interval, weighted))
                 .count()
         };
         let (card_ok, model_ok) = (count(&card), count(&model));
-        let expected_count = (lower..upper).map(|lane| lane + 1).sum::<u32>();
-        println!(
-            "weighted [{lower},{upper}) expected sum {expected_count}: card {card_ok}/64, interpreter {model_ok}/64; output-page sentinel card {}, interpreter {}",
-            if card_tail_ok { "intact" } else { "changed" },
-            if model_tail_ok { "intact" } else { "changed" },
-        );
+        let intact = |ok: bool| if ok { "intact" } else { "changed" };
+        if weighted {
+            println!(
+                "weighted [{lower},{upper}) expected sum {}: card {card_ok}/64, interpreter {model_ok}/64; output-page sentinel card {}, interpreter {}",
+                total(interval, true),
+                intact(card_tail_ok),
+                intact(model_tail_ok),
+            );
+        } else {
+            let card_never = (0..64).filter(|&lane| card[lane] == SENTINEL).count();
+            println!(
+                "[{lower},{upper}) expected count {}: card {card_ok}/64 (never stored: {card_never}), interpreter {model_ok}/64",
+                upper - lower
+            );
+        }
         for lane in (0..64u32)
             .filter(|&lane| {
-                card[lane as usize] != expected_weighted(lane, interval)
-                    || model[lane as usize] != expected_weighted(lane, interval)
+                card[lane as usize] != expected(lane, interval, weighted)
+                    || model[lane as usize] != expected(lane, interval, weighted)
             })
             .take(8)
         {
             println!(
                 "  lane {lane}: expected {:08x}, card {:08x}, interpreter {:08x}",
-                expected_weighted(lane, interval),
+                expected(lane, interval, weighted),
                 card[lane as usize],
                 model[lane as usize]
             );
         }
-        if card_ok != 64 || model_ok != 64 || !card_tail_ok || !model_tail_ok {
+        if card_ok != 64 || model_ok != 64 || weighted && (!card_tail_ok || !model_tail_ok) {
             failed += 1;
         }
     }

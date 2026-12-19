@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, path::Path};
 use pengvin_shader::{FourCC, gfx10, native::native_programs};
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     let (Some(game), Some(prefix)) = (args.next(), args.next()) else {
@@ -42,11 +45,5 @@ fn main() -> std::process::ExitCode {
             }
         },
     );
-    match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(why) => {
-            eprintln!("{why}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    cli::exit_code(result)
 }

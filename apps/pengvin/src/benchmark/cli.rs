@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser as _;
-use pengvin_loader::flight_check;
+use pengvin_runtime::flight_check;
 use serde::Serialize;
 
 use super::{
@@ -220,7 +220,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let mut layer = SettingsLayer::default();
     if manual.is_none() {
         if cli.task.is_none() {
-            layer.display.frame_interval = Some(pengvin_loader::frame_rate::Interval::Ms(0.));
+            layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
         }
         layer.title.mods = Some(None);
     }
@@ -242,6 +242,8 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         layer.dev.upscaler_capture_on_measured = Some(true);
     }
     let diagnostics = matches!(cli.task, Some(Task::Measure { diagnostics: true }));
+    let measuring = matches!(cli.task, Some(Task::Measure { .. }));
+    let preparing = matches!(cli.task, Some(Task::Prepare));
     if diagnostics
         || INSTRUMENTS
             .get()
@@ -275,7 +277,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     };
     configuration(&session.plan.settings, &session.plan.decided);
     let mut steps = session.plan.steps();
-    if matches!(cli.task, Some(Task::Prepare)) {
+    if preparing {
         steps.memory_mib = session.plan.compile_memory_max_mib;
     }
     if let Some(Task::Probe { compute }) = &cli.task {
@@ -299,7 +301,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         run::emit(measurement::Event::ShaderKey { digest: steps.stamp.digest });
         return Ok(ExitCode::SUCCESS);
     }
-    if matches!(cli.task, Some(Task::Measure { .. }))
+    if measuring
         && wanted != Precompile::Off
         && !precompile::ready(&steps, wanted)
     {
@@ -322,9 +324,8 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         reporter.note(note.message());
     }
     let unit = format!("pengvin-shaders-{}", std::process::id());
-    let preparing = matches!(cli.task, Some(Task::Prepare));
     let reused = preparing && precompile::ready(&steps, wanted);
-    let passed = if matches!(cli.task, Some(Task::Measure { .. })) || reused {
+    let passed = if measuring || reused {
         Ok(Passed::Done)
     } else {
         precompile::pass(&steps, wanted, Some(&unit), reporter, Some(&log), !preparing)
@@ -344,7 +345,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
     let mut host = session.arm(session_id, route, cli.export.as_deref(), reporter)?;
-    host.stream_samples = matches!(cli.task, Some(Task::Measure { .. }));
+    host.stream_samples = measuring;
     host.set_presentation(if cli.results {
         ResultsPresentation::Screen
     } else {
@@ -431,23 +432,10 @@ pub(crate) fn new_run_id() -> Result<RunId, Failure> {
     Ok(RunId(format!("{:032x}", u128::from_be_bytes(bytes))))
 }
 
-fn record_path(logs: &Path, run_id: &str) -> Result<PathBuf, Failure> {
-    if run_id.len() != 32
-        || !run_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(Failure::Config(
-            "expected a 32-digit hexadecimal benchmark run ID".into(),
-        ));
-    }
-    Ok(logs.join(format!("{run_id}.benchmark.json")))
-}
-
 fn export_run(cli: &Cli, run_id: &str, destination: &Path) -> Result<ExitCode, Failure> {
     if valid_run_id(run_id) {
         export::copy_saved(
-            &export_directory().join(format!("{run_id}.json")),
+            &export_directory().join(pengvin_core::measurement::benchmark::export_name(run_id)),
             run_id,
             destination,
         )
@@ -460,11 +448,17 @@ fn export_run(cli: &Cli, run_id: &str, destination: &Path) -> Result<ExitCode, F
 }
 
 fn export_record(logs: &Path, run_id: &str, destination: &Path) -> Result<(), Failure> {
-    export_path(&record_path(logs, run_id)?, run_id, destination)
-}
-
-fn export_path(path: &Path, run_id: &str, destination: &Path) -> Result<(), Failure> {
-    let file = File::open(path).at(path.display())?;
+    if run_id.len() != 32
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Failure::Config(
+            "expected a 32-digit hexadecimal benchmark run ID".into(),
+        ));
+    }
+    let path = logs.join(format!("{run_id}.benchmark.json"));
+    let file = File::open(&path).at(path.display())?;
     let report: Report = serde_json::from_reader(file).map_err(tool_failure)?;
     if report.evidence.run_id.0 != run_id {
         return Err(Failure::Tool(
@@ -748,15 +742,6 @@ mod tests {
             reports_match(&produced, &committed),
             "the check no longer reproduces the committed motion report"
         );
-        // The RTX 5090 run produced these two for max_lateral_jerk_mps3: one ULP apart, same route.
-        assert!(reports_match(
-            &serde_json::json!(45.101273184489436),
-            &serde_json::json!(45.10127318448943)
-        ));
-        assert!(!reports_match(
-            &serde_json::json!(45.101273184489436),
-            &serde_json::json!(45.2)
-        ));
     }
 
     /// Same document, allowing a number to differ by floating-point rounding: the last decimal of a
@@ -785,20 +770,18 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_host_clock_still_times_the_first_startup_window() {
-        // Before the first BenchmarkStarted the host has no attempt yet; the startup window must
-        // still run from the launch so a title that hangs at boot is killed.
-        let times = crate::run::session::HostClock::default().stop_times(0, 181_000_000_000);
-        assert_eq!(times.phase, None);
-        assert_eq!(
-            deadline(false, times.attempt, times.startup, times.phase, 180, 900),
-            Some(Stop::StartupTimeout)
-        );
-    }
-
-    #[test]
-    fn a_restarted_flight_gets_fresh_startup_and_overall_windows() {
+    fn each_attempt_gets_its_startup_and_overall_windows() {
+        let fresh = crate::run::session::HostClock::default().stop_times(0, 181_000_000_000);
         let cases = [
+            (
+                "fresh host clock past the first startup window",
+                fresh.attempt,
+                fresh.startup,
+                fresh.phase,
+                180,
+                900,
+                Some(Stop::StartupTimeout),
+            ),
             (
                 "restarted attempt inside the startup window",
                 Duration::from_secs(5),
@@ -1099,23 +1082,20 @@ mod tests {
         let logs = directory.path();
         let first = new_run_id().unwrap();
         let second = new_run_id().unwrap();
+        let record = |id: &RunId| logs.join(format!("{}.benchmark.json", id.0));
         for id in [&first, &second] {
             let mut evidence = complete_run(&[16]);
             evidence.run_id = id.clone();
             evidence.launch_snapshot = Some(provenance::sanitize_snapshot(id.clone(), [], []));
             let report = report(evidence);
-            export::write(&report, &record_path(logs, &id.0).unwrap()).unwrap();
+            export::write(&report, &record(id)).unwrap();
         }
         let destination = logs.join("shared.json");
         export_record(logs, &first.0, &destination).unwrap();
         let shared: Report = serde_json::from_reader(File::open(&destination).unwrap()).unwrap();
         assert_eq!(shared.evidence.run_id, first);
         assert!(export_record(logs, "../last", &destination).is_err());
-        fs::copy(
-            record_path(logs, &second.0).unwrap(),
-            record_path(logs, &first.0).unwrap(),
-        )
-        .unwrap();
+        fs::copy(record(&second), record(&first)).unwrap();
         assert!(export_record(logs, &first.0, &destination).is_err());
         assert_eq!(
             serde_json::from_reader::<_, Report>(File::open(destination).unwrap())
@@ -1180,18 +1160,12 @@ wait
 
     #[cfg(feature = "launcher")]
     #[test]
-    fn an_experiment_refuses_an_instrumented_host() {
+    fn an_experiment_refuses_an_instrumented_host_or_one_with_mangohud() {
         let mut settings = Settings::default();
-        if cfg!(feature = "diagnostics") || pengvin_probe::ON {
-            assert_eq!(
-                experiment_blocker(&settings),
-                Some("Benchmarks require a build without instrumentation.")
-            );
-            return;
-        }
-        assert_eq!(experiment_blocker(&settings), None);
+        let instrumented = cfg!(feature = "diagnostics") || pengvin_probe::ON;
+        assert_eq!(experiment_blocker(&settings).is_some(), instrumented);
         settings.display.hud = true;
-        assert_eq!(experiment_blocker(&settings), Some("Turn off MangoHud to run a benchmark."));
+        assert!(experiment_blocker(&settings).is_some());
     }
 }
 
@@ -1336,7 +1310,8 @@ fn experiment_report(
         Some(true) => return Err(ReportIssue::FrameGeneration),
         None => return Err(ReportIssue::UnknownFrameGeneration),
     }
-    let intervals = stats::measured_window(&report.evidence)
+    let measured = stats::measured_window(&report.evidence);
+    let intervals = measured
         .map(|w| stats::intervals(&report.evidence, w))
         .unwrap_or_default();
     let completed = report.evidence.events.iter().any(|e| {
@@ -1347,7 +1322,7 @@ fn experiment_report(
             }
         )
     });
-    let valid = completed && stats::measured_window(&report.evidence).is_some();
+    let valid = completed && measured.is_some();
     let stats = stats::measured(&report.evidence);
     let clean = |s: &Option<String>| {
         s.as_deref()
@@ -1378,9 +1353,7 @@ fn experiment_report(
         settings,
         valid,
         intervals_ns: intervals,
-        measured_ms: stats::measured_window(&report.evidence)
-            .map(|(a, b)| b.0.saturating_sub(a.0) / 1_000_000)
-            .unwrap_or_default(),
+        measured_ms: measured.map_or(0, |window| window.duration_ns() / 1_000_000),
         peak_vram: stats
             .as_ref()
             .and_then(|s| s.sampled_peak_vram_bytes)

@@ -29,8 +29,6 @@ const COMPACT_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const COMPACT_PINNED_COOLDOWN: Duration = Duration::from_secs(30);
 const COMPACT_INVALID_BASE_COOLDOWN: Duration = Duration::from_secs(8);
 const COMPACT_INVALID_MAX_COOLDOWN: Duration = Duration::from_secs(60);
-const COMPACT_GTT_MIN_FREE: u64 = 3072 << 20;
-const COMPACT_GTT_HIGH_WATER: u64 = 12288 << 20;
 const CALLER_PAGES_MIN_BLOCK: u64 = 8 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,18 +56,10 @@ impl CompactPolicy {
     }
 
     fn from_budget(sample: crate::d3d12x::accounts::BudgetSample) -> Self {
-        if sample.vram_total == 0 {
-            return Self::tight();
-        }
-        let vram_reserve = crate::d3d12x::accounts::vram_reserve_bytes(sample.vram_total);
-        let vram_free = sample.vram_total.saturating_sub(sample.vram_used);
-        let gtt_pressured = sample.gtt_total > 0
-            && (sample.gtt_total.saturating_sub(sample.gtt_used) < COMPACT_GTT_MIN_FREE
-                || sample.gtt_used > COMPACT_GTT_HIGH_WATER);
-        if sample.evicted_vram == 0 && !gtt_pressured && vram_free >= (vram_reserve * 3) / 4 {
-            Self::comfortable()
-        } else {
+        if sample.vram_total == 0 || sample.tight() {
             Self::tight()
+        } else {
+            Self::comfortable()
         }
     }
 }
@@ -227,8 +217,6 @@ pub struct Allocation {
     zeroed: bool,
     aliasable: bool,
     used_for: Option<ImageUse>,
-    /// The title let go of the image this holds; the bytes come back once the card is done with it.
-    returning: AtomicBool,
 }
 
 impl Allocation {
@@ -258,7 +246,6 @@ impl Allocation {
             zeroed: false,
             aliasable,
             used_for: None,
-            returning: AtomicBool::new(false),
         }
     }
 
@@ -341,7 +328,6 @@ impl Allocation {
             zeroed: self.zeroed,
             aliasable: false,
             used_for: self.used_for,
-            returning: AtomicBool::new(false),
         };
         if let Some(used_for) = self.used_for {
             IN_USE.sub(used_for, self.size);
@@ -363,18 +349,87 @@ impl Allocation {
             IN_USE.sub(used_for, self.size);
         }
     }
+}
 
-    /// Whether the title has let go of the image this holds. Card-only bytes on their way back are room
-    /// [`Heap::card_block`] may count on: a title that rebuilds its render targets makes the new ones before
-    /// the card is done with the old.
-    pub(crate) fn set_returning(&self, on: bool) {
-        let card_only = HEAP.get().is_some_and(|heap| is_card_only(heap.ctx, self.memory_type));
-        if card_only && self.returning.swap(on, Ordering::AcqRel) != on {
-            if on {
-                RETURNING.left(self.size);
-            } else {
-                RETURNING.back(self.size);
+struct ImageBlock {
+    tally: Option<super::image::Tally>,
+    allocation: Allocation,
+    owners: Option<(Mutex<usize>, &'static Mutex<Returning>)>,
+}
+
+pub struct ImageMemory {
+    block: std::sync::Arc<ImageBlock>,
+    primary: bool,
+    released: AtomicBool,
+}
+
+impl std::ops::Deref for ImageMemory {
+    type Target = Allocation;
+
+    fn deref(&self) -> &Allocation {
+        &self.block.allocation
+    }
+}
+
+impl ImageMemory {
+    pub(super) fn new(allocation: Allocation, tally: Option<super::image::Tally>) -> Self {
+        let owners = HEAP.get().filter(|h| is_card_only(h.ctx, allocation.memory_type)).map(|h| {
+            let heap = h.ctx.memory_properties.memoryTypes[allocation.memory_type as usize].heapIndex;
+            (Mutex::new(1), &h.returning[heap as usize])
+        });
+        Self { block: std::sync::Arc::new(ImageBlock { allocation, owners, tally }), primary: true, released: AtomicBool::new(false) }
+    }
+
+    pub(super) fn primary_tally(&self) -> Option<&super::image::Tally> {
+        self.block.tally.as_ref().filter(|_| self.primary)
+    }
+
+    pub(super) fn last(&self) -> bool {
+        std::sync::Arc::strong_count(&self.block) == 1
+    }
+
+    pub(super) fn set_returning(&self, on: bool) {
+        let Some((owners, returning)) = &self.block.owners else { return };
+        let mut owners = locked(owners);
+        if self.released.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        if on {
+            *owners -= 1;
+            if *owners == 0 {
+                locked(returning).left(self.size);
             }
+        } else {
+            if *owners == 0 {
+                locked(returning).back(self.size);
+            }
+            *owners += 1;
+        }
+    }
+}
+
+impl Clone for ImageMemory {
+    fn clone(&self) -> Self {
+        let binding = Self { block: self.block.clone(), primary: false, released: AtomicBool::new(true) };
+        binding.set_returning(false);
+        binding
+    }
+}
+
+impl Drop for ImageMemory {
+    fn drop(&mut self) {
+        if !*self.released.get_mut() && !self.last() {
+            self.set_returning(true);
+        }
+    }
+}
+
+impl Drop for ImageBlock {
+    fn drop(&mut self) {
+        if let Some((owners, returning)) = &mut self.owners
+            && *owners.get_mut().unwrap_or_else(|e| e.into_inner()) == 0
+        {
+            locked(returning).back(self.allocation.size);
         }
     }
 }
@@ -382,33 +437,26 @@ impl Allocation {
 /// Card-only bytes of images the title has let go of that are not back in their blocks yet, and the part of
 /// them blocks have already grown on. A byte is spent once: what grows past the budget never exceeds what
 /// is on its way back.
+#[derive(Default)]
 struct Returning {
-    bytes: AtomicU64,
-    spent: AtomicU64,
+    bytes: u64,
+    spent: u64,
 }
 
-static RETURNING: Returning = Returning::new();
-
 impl Returning {
-    const fn new() -> Self {
-        Self { bytes: AtomicU64::new(0), spent: AtomicU64::new(0) }
+    fn left(&mut self, bytes: u64) {
+        self.bytes += bytes;
     }
 
-    fn left(&self, bytes: u64) {
-        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+    fn back(&mut self, bytes: u64) {
+        self.bytes -= bytes;
+        self.spent = self.spent.min(self.bytes);
     }
 
-    fn back(&self, bytes: u64) {
-        let rest = self.bytes.fetch_sub(bytes, Ordering::AcqRel) - bytes;
-        self.spent.fetch_min(rest, Ordering::AcqRel);
-    }
-
-    /// Takes `bytes` of the room on its way back, or None when less than that is unspent. Callers hold
-    /// [`Heap::card_growth`], so two growths never take the same bytes.
-    fn spend(&self, bytes: u64) -> Option<u64> {
-        let unspent = self.bytes.load(Ordering::Acquire).saturating_sub(self.spent.load(Ordering::Acquire));
+    fn spend(&mut self, bytes: u64) -> Option<u64> {
+        let unspent = self.bytes - self.spent;
         (unspent >= bytes).then(|| {
-            self.spent.fetch_add(bytes, Ordering::AcqRel);
+            self.spent += bytes;
             unspent
         })
     }
@@ -417,9 +465,6 @@ impl Returning {
 impl Drop for Allocation {
     fn drop(&mut self) {
         self.uncount();
-        if *self.returning.get_mut() {
-            RETURNING.back(self.size);
-        }
         if let Some(heap) = HEAP.get() {
             heap.give_back(self);
         }
@@ -1692,6 +1737,7 @@ struct Heap {
     kinds: Vec<Mutex<Kind>>,
     card_room: Vec<AtomicBool>,
     card_growth: Mutex<[u64; 16]>,
+    returning: [Mutex<Returning>; 16],
     growth_done: Condvar,
     bell: (Mutex<bool>, Condvar),
     woke: Condvar,
@@ -1716,6 +1762,7 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
             space: count as u32 + 1,
             kinds: (0..count + 2).map(|_| Mutex::new(Kind::default())).collect(),
             card_growth: Mutex::new([0; 16]),
+            returning: std::array::from_fn(|_| Mutex::new(Returning::default())),
             growth_done: Condvar::new(),
             card_room: (0..count as u32 + 2)
                 .map(|k| AtomicBool::new(k as usize >= count || !device_local(ctx, k) || ctx.device_local_fits(k, card_block)))
@@ -2044,10 +2091,6 @@ pub fn finish_drain_target(target: &DrainTarget, had_aborts: bool, had_invalid_a
 pub fn grown_inline() -> u64 {
     HEAP.get()
         .map_or(0, |heap| heap.grown_on_caller.load(Ordering::Relaxed))
-}
-
-pub fn images_used() -> u64 {
-    images_used_and_resident().0
 }
 
 pub fn images_used_and_resident() -> (u64, u64) {
@@ -2651,7 +2694,7 @@ impl Heap {
         let address = if backing.address != 0 { backing.address as u64 + at } else { 0 };
         let window = if backing.window != 0 { backing.window + at as usize } else { 0 };
         let zeroed = kind == self.pages && unknown.is_empty();
-        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None, returning: AtomicBool::new(false) })
+        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None })
     }
 
     fn finish_packed_take(
@@ -2711,12 +2754,17 @@ impl Heap {
         let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
         let index = heap as usize;
         let mut pending = locked(&self.card_growth);
+        let mut borrowed = None;
         while !self.ctx.device_local_fits(kind, pending[index].saturating_add(bytes)) {
             if pending[index] != 0 {
                 pending = self.growth_done.wait(pending).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
-            if let Some(returning) = RETURNING.spend(bytes) {
+            let mut room = locked(&self.returning[index]);
+            let prior = room.spent;
+            if let Some(returning) = room.spend(bytes) {
+                borrowed = Some(prior);
+                drop(room);
                 static TIMES: AtomicU64 = AtomicU64::new(0);
                 let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if times.is_power_of_two() {
@@ -2725,6 +2773,7 @@ impl Heap {
                 }
                 break;
             }
+            drop(room);
             self.card_room[kind as usize].store(false, Ordering::Release);
             if !reclaim || !crate::console_side::trim_heap(heap, true) || !self.ctx.device_local_fits(kind, bytes) {
                 return None;
@@ -2734,6 +2783,10 @@ impl Heap {
         pending[index] = pending[index].checked_add(bytes)?;
         drop(pending);
         let block = self.make_block(kind, bytes);
+        if block.is_none() && let Some(prior) = borrowed {
+            let mut room = locked(&self.returning[index]);
+            room.spent = room.spent.min(prior);
+        }
         locked(&self.card_growth)[index] -= bytes;
         self.growth_done.notify_all();
         block
@@ -3210,7 +3263,7 @@ mod tests {
 
     #[test]
     fn room_on_its_way_back_is_spent_once_and_never_past_what_is_left() {
-        let r = Returning::new();
+        let mut r = Returning::default();
         assert_eq!(r.spend(1), None, "nothing is on its way back");
         r.left(100);
         assert_eq!(r.spend(60), Some(100));
@@ -3802,7 +3855,7 @@ mod zero_tests {
 
     #[test]
     fn a_split_allocation_keeps_its_unknown_bytes_and_zeroed_mark_per_part() {
-        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None, returning: AtomicBool::new(false) };
+        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None };
         let mut rest = a.split(4 * PAGE).unwrap();
         assert_eq!(a.window, 0x1000_0000);
         assert_eq!(rest.window, 0x1000_0000 + (4 * PAGE) as usize);
@@ -3828,7 +3881,6 @@ mod zero_tests {
             zeroed: false,
             aliasable: false,
             used_for: None,
-            returning: AtomicBool::new(false),
         };
         let b = Allocation {
             memory: 7,
@@ -3842,7 +3894,6 @@ mod zero_tests {
             zeroed: false,
             aliasable: false,
             used_for: None,
-            returning: AtomicBool::new(false),
         };
         assert!(a.can_merge_with(&b));
         a.merge_adjacent(b);

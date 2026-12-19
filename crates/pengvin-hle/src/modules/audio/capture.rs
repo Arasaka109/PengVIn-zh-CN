@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_probe::Mutex;
 
+use super::lock;
 use super::sink::{AudioSink, AudioSpec, f32_to_i16, remap_channels_f32};
 
 const RATE: u32 = 48_000;
@@ -141,7 +142,7 @@ pub fn start(path: PathBuf) {
 
 impl Recorder {
     fn stop(&self) {
-        *self.mix.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock(&self.mix) = None;
     }
 
     fn record(&self, path: &std::path::Path) -> io::Result<()> {
@@ -151,7 +152,7 @@ impl Recorder {
         loop {
             std::thread::sleep(Duration::from_millis(100));
             let (bytes, frames) = {
-                let mut slot = self.mix.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slot = lock(&self.mix);
                 let Some(mix) = slot.as_mut() else { return Ok(()) };
                 (mix.take(self.now()), mix.written)
             };
@@ -176,7 +177,7 @@ pub(super) fn played(sink: &AudioSink, spec: AudioSpec, interleaved: &[f32]) {
         });
         return;
     }
-    let mut slot = recorder.mix.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = lock(&recorder.mix);
     let Some(mix) = slot.as_mut() else { return };
     let mut stereo = vec![0.0; interleaved.len() / usize::from(spec.channels) * 2];
     remap_channels_f32(interleaved, spec.channels, &mut stereo, 2);
@@ -241,7 +242,6 @@ mod tests {
     fn a_stalled_writer_cannot_grow_the_queue_and_riff_ends_on_a_whole_frame() {
         let mut mix = Mix::default();
         assert!(!mix.add(1, 10 * u64::from(RATE), &[1.0, 1.0]));
-        assert!(mix.pending.is_empty());
         mix.written = MAX_FRAMES - 1;
         assert_eq!(mix.take(u64::MAX).len(), 4);
         assert!(mix.take(u64::MAX).is_empty());

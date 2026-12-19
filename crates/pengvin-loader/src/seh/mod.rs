@@ -68,16 +68,16 @@ pub(crate) const UNW_FLAG_CHAININFO: u32 = 4;
 pub(crate) const CONTEXT_FULL_SEGMENTS: u32 = 0x0010_000F;
 
 /// The x64 registers in unwind-code order, as `Context::gpr` holds them.
-pub(crate) const RAX: usize = 0;
-pub(crate) const RCX: usize = 1;
-pub(crate) const RDX: usize = 2;
+pub const RAX: usize = 0;
+pub const RCX: usize = 1;
+pub const RDX: usize = 2;
 pub(crate) const RBX: usize = 3;
-pub(crate) const RSP: usize = 4;
+pub const RSP: usize = 4;
 pub(crate) const RBP: usize = 5;
 pub(crate) const RSI: usize = 6;
 pub(crate) const RDI: usize = 7;
-pub(crate) const R8: usize = 8;
-pub(crate) const R9: usize = 9;
+pub const R8: usize = 8;
+pub const R9: usize = 9;
 pub(crate) const R12: usize = 12;
 pub(crate) const R13: usize = 13;
 pub(crate) const R14: usize = 14;

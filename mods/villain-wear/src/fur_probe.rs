@@ -64,18 +64,6 @@ pub fn configure(base: usize, cfg_text: &str) {
     }
 }
 
-/// DllMain DETACH (loader lock: no logging, no locks). Puts the tint back if our store is still there.
-pub fn unload() {
-    if !W_LIVE.swap(false, AcqRel) {
-        return;
-    }
-    let at = W_ADDR.load(Acquire);
-    if mem::u32(at) == Some(W_NEW.load(Acquire)) {
-        let orig = W_ORIG.load(Acquire).to_le_bytes();
-        let _ = mem::write_bytes(at, &orig);
-    }
-}
-
 struct Ctx {
     base: usize,
     item: u32,
@@ -206,7 +194,7 @@ fn expect(pal: &cac_core::fur_palette::PaletteTable, palette: u32, tint: [u8; 4]
 
 fn seen(ctx: &Ctx, start: Instant) -> FurSeen {
     let item = ctx.item;
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = crate::target::status().copy;
     let pr = read_player(&ProcMem, ctx.base);
     let player_wears = (pr.ped != 0).then_some(()).and(pr.meta).and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| w.iter().any(|x| x.item == item));
     let (mut copy_wears, mut dress) = (None, None);
@@ -230,7 +218,7 @@ fn seen(ctx: &Ctx, start: Instant) -> FurSeen {
         copy_wears,
         player_wears,
         dress,
-        unloading: crate::gate_feed::SHUTDOWN.load(Relaxed),
+        unloading: crate::stopping(),
     }
 }
 

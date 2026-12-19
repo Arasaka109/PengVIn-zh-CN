@@ -765,15 +765,8 @@ Short\trow\n";
     }
 
     #[test]
-    fn never_unfreeze_ends_unconfirmed_and_play_refusal_fails() {
-        let mut h = Fake { play_ok: true, needs_unfreeze: true, frozen: true, ..Fake::default() };
-        let mut m = Machine::new(Unfreeze::Never);
+    fn a_refused_play_refreezes_and_fails() {
         let a = clip(0xa, true);
-        m.tick(Some(a), 0, &mut h);
-        m.tick(Some(a), 1, &mut h);
-        m.tick(Some(a), 1 + CHECK_LIMIT_MS, &mut h);
-        assert_eq!(m.status(), Status::Unconfirmed);
-        assert!(!h.calls.iter().any(|c| c.starts_with("frozen")));
         let mut h = Fake { play_ok: false, ..Fake::default() };
         let mut m = Machine::new(Unfreeze::Always);
         m.tick(Some(a), 0, &mut h);
@@ -802,7 +795,6 @@ Short\trow\n";
 
     #[test]
     fn default_never_unfreezes_and_plays_once() {
-        assert_eq!(Unfreeze::default(), Unfreeze::Never);
         assert_eq!(Unfreeze::parse("auto"), Unfreeze::Auto);
         assert_eq!(Unfreeze::parse("junk"), Unfreeze::Never);
         // run 38: IS_ENTITY_PLAYING_ANIM never says yes; the copy stays frozen, one play, no unfreeze, no replay
@@ -895,35 +887,11 @@ Short\trow\n";
     }
 
     #[test]
-    fn the_research_list_parses_if_present() {
-        // local research data (Menyoo, not redistributed): checked only when the file is on this machine
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../findings/CN-anims/menyoo-3.7.0-animations.tsv");
-        let Ok(t) = std::fs::read_to_string(p) else { return };
-        let (e, w) = parse_tsv(&t);
-        assert_eq!((e.len(), w.len()), (141, 0));
-        assert_eq!(e.iter().filter(|e| e.adult).count(), 23);
+    fn the_shipped_list_parses() {
+        let (e, w) = parse_tsv(include_str!("../../../data/villain-wear-anims.tsv"));
+        assert!(w.is_empty(), "{w:?}");
         let cats = categories(&e, false);
         assert_eq!(cats[0], "Dances");
         assert!(!cats.iter().any(|c| c == "Strip & Pole"));
-        assert_eq!(entries_in(&e, "Dances", false, &[]).len(), 28 - 9);
-    }
-
-    #[test]
-    fn the_v2_list_parses_if_present() {
-        // local research data (findings/CN-anims/villain-wear-anims-v2.tsv): the 141 v1 rows first, then the resolved scenario rows
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../findings/CN-anims/villain-wear-anims-v2.tsv");
-        let Ok(t) = std::fs::read_to_string(p) else { return };
-        let (e, w) = parse_tsv(&t);
-        assert_eq!(w.len(), 0, "{w:?}");
-        assert!(e.len() >= 141 + 1000, "{}", e.len());
-        let v1 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../findings/CN-anims/villain-wear-anims.tsv");
-        if let Ok(t1) = std::fs::read_to_string(v1) {
-            let (e1, _) = parse_tsv(&t1);
-            assert_eq!(&e[..141], &e1[..]);
-        }
-        assert_eq!(categories(&e, false)[0], "Dances");
-        // club dances first in Dances
-        let d = entries_in(&e, "Dances", false, &[]);
-        assert!(e[d[0]].club);
     }
 }

@@ -1,4 +1,4 @@
-pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
+pub fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
     let [a, b, c, d] = rel.to_le_bytes();
     Some([0xe9, a, b, c, d])
@@ -6,11 +6,11 @@ pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
 
 const INSTRUCTION: usize = 15;
 
-pub(crate) fn place_near(what: &str, at: usize, bytes: &[u8]) -> Option<usize> {
+pub fn place_near(what: &str, at: usize, bytes: &[u8]) -> Option<usize> {
     place_near_reaching(what, at..at + INSTRUCTION, bytes)
 }
 
-pub(crate) fn place_near_reaching(
+pub fn place_near_reaching(
     what: &str,
     reach: std::ops::Range<usize>,
     bytes: &[u8],
@@ -28,7 +28,7 @@ pub(crate) fn place_near_reaching(
     Some(place.as_ptr() as usize)
 }
 
-pub(crate) unsafe fn emit_near_stub(
+pub unsafe fn emit_near_stub(
     what: &str,
     at: usize,
     build: impl FnOnce(usize) -> Option<Vec<u8>>,
@@ -36,7 +36,7 @@ pub(crate) unsafe fn emit_near_stub(
     emit_near_stub_reaching(what, at, at..at + 5, build)
 }
 
-pub(crate) fn emit_near_stub_reaching(
+pub fn emit_near_stub_reaching(
     what: &str,
     at: usize,
     reach: std::ops::Range<usize>,
@@ -64,7 +64,7 @@ pub(crate) fn emit_near_stub_reaching(
     made
 }
 
-pub(crate) fn absolute_jump(to: usize) -> [u8; 14] {
+pub fn absolute_jump(to: usize) -> [u8; 14] {
     let mut jump = [0; 14];
     jump[..2].copy_from_slice(&[0xff, 0x25]);
     jump[6..].copy_from_slice(&to.to_le_bytes());
@@ -73,7 +73,7 @@ pub(crate) fn absolute_jump(to: usize) -> [u8; 14] {
 
 /// # Safety
 /// The image is mapped at `base` for `size` bytes and can be written before it runs.
-pub(crate) unsafe fn redirect_calls(
+pub unsafe fn redirect_calls(
     base: usize,
     size: usize,
     calls: &[(usize, usize, usize)],

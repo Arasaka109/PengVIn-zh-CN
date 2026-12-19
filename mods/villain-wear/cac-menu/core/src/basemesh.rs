@@ -137,19 +137,6 @@ impl BaseTable {
     pub fn duplicates(&self) -> usize {
         self.duplicates
     }
-
-    /// Rows per evidence: (mesh, name, split).
-    pub fn evidence_counts(&self) -> (usize, usize, usize) {
-        let mut c = (0, 0, 0);
-        for r in self.rows.values() {
-            match r.evidence {
-                Evidence::Mesh => c.0 += 1,
-                Evidence::Name => c.1 += 1,
-                Evidence::Split => c.2 += 1,
-            }
-        }
-        c
-    }
 }
 
 /// A Menyoo numbered name ("Bob Hairstyle #01"): each number is its own piece in the source, so such items are never
@@ -176,7 +163,6 @@ mod tests {
         assert_eq!(t.get(0xa).unwrap(), &BaseRow { base: "jacket_a".into(), evidence: Evidence::Mesh, kind: Some(VariantKind::Solid) });
         assert_eq!(t.get(0xb).unwrap().kind, Some(VariantKind::Pattern));
         assert_eq!(t.get(0xc).unwrap().kind, None);
-        assert_eq!(t.evidence_counts(), (1, 1, 1));
     }
 
     #[test]
@@ -202,8 +188,6 @@ mod tests {
     fn limits_stop_hostile_files() {
         let long = format!("1\tb\tmesh\t{}\n", "x".repeat(MAX_LINE));
         assert_eq!(BaseTable::from_tsv(&long).unwrap_err().what, "line too long");
-        let tabs = "\t".repeat(10_000_000);
-        assert_eq!(BaseTable::from_tsv(&tabs).unwrap_err().what, "line too long");
         let mut many = String::new();
         for i in 0..=MAX_ITEMS {
             many.push_str(&format!("{i:x}\tb\tmesh\n"));

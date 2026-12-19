@@ -107,10 +107,6 @@ fn call_label(number: u64, ioctl: u64) -> String {
     if ioctl != 0 && name == "ioctl" { format!("ioctl {}", ioctl_name(ioctl)) } else { name }
 }
 
-fn column<'a>(recording: &Recording, table: &str, rows: &'a super::facts::Rows, name: &str) -> &'a [u64] {
-    recording.facts.get(table).and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[], Vec::as_slice)
-}
-
 #[derive(Default)]
 struct Called {
     count: u64,
@@ -123,9 +119,9 @@ fn frames_between(recording: &Recording, from: u64, to: u64) -> u64 {
     recording.frames_in(from, to).len().max(1) as u64
 }
 
-fn top(threads: &HashMap<u32, u64>, total: u64, name: &dyn Fn(u32) -> String, most: usize) -> String {
-    let mut sorted: Vec<(u32, u64)> = threads.iter().map(|(&who, &took)| (who, took)).collect();
-    sorted.sort_by_key(|&(who, took)| (std::cmp::Reverse(took), who));
+fn top<K: Ord>(shares: &HashMap<K, u64>, total: u64, name: impl Fn(&K) -> String, most: usize) -> String {
+    let mut sorted: Vec<(&K, u64)> = shares.iter().map(|(who, &took)| (who, took)).collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let mut parts: Vec<String> = sorted.iter().take(most).map(|&(who, took)| format!("{} {}", name(who), percent(took, total))).collect();
     if sorted.len() > most {
         parts.push(format!("{} more", sorted.len() - most));
@@ -150,19 +146,23 @@ fn filter<'a>(recording: &'a Recording, ask: &'a Ask<'_>) -> Result<impl Fn(u32,
     })
 }
 
+fn totals(recording: &Recording, from: u64, to: u64, mut each: impl FnMut(u32, u64, u64, u64, u64) -> Result<(), String>) -> Result<bool, String> {
+    let totals = recording.table("syscall totals", from, to).unwrap_or_default();
+    let [numbers, ioctls, counts, tooks] = ["number", "ioctl", "count", "took"].map(|name| recording.column("syscall totals", &totals, name));
+    for i in 0..totals.len() {
+        each(totals.stream[i], numbers[i], ioctls[i], counts.get(i).copied().unwrap_or(0), tooks[i])?;
+    }
+    Ok(!totals.is_empty())
+}
+
 pub(crate) fn syscall_time(recording: &Recording, from: u64, to: u64, wanted: &dyn Fn(u32) -> bool) -> HashMap<String, u64> {
     let mut out: HashMap<String, u64> = HashMap::new();
-    let totals = recording.table("syscall totals", from, to).unwrap_or_default();
-    let (numbers, ioctls, tooks) = (
-        column(recording, "syscall totals", &totals, "number"),
-        column(recording, "syscall totals", &totals, "ioctl"),
-        column(recording, "syscall totals", &totals, "took"),
-    );
-    for i in 0..totals.len() {
-        if wanted(totals.stream[i]) {
-            *out.entry(call_label(numbers[i], ioctls[i])).or_default() += tooks[i];
+    let _ = totals(recording, from, to, |stream, number, ioctl, _, took| {
+        if wanted(stream) {
+            *out.entry(call_label(number, ioctl)).or_default() += took;
         }
-    }
+        Ok(())
+    });
     out
 }
 
@@ -180,29 +180,21 @@ pub fn syscalls(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> 
             })
         }
     };
-    let totals = recording.table("syscall totals", from, to).unwrap_or_default();
-    let (numbers, ioctls, counts, tooks) = (
-        column(recording, "syscall totals", &totals, "number"),
-        column(recording, "syscall totals", &totals, "ioctl"),
-        column(recording, "syscall totals", &totals, "count"),
-        column(recording, "syscall totals", &totals, "took"),
-    );
-    for i in 0..totals.len() {
-        let label = call_label(numbers[i], ioctls[i]);
-        if !keep(totals.stream[i], &fields(&label, None))? {
-            continue;
+    let whole = totals(recording, from, to, |stream, number, ioctl, count, took| {
+        let label = call_label(number, ioctl);
+        if keep(stream, &fields(&label, None))? {
+            let row = called.entry(label).or_default();
+            row.count += count;
+            row.took += took;
+            *row.threads.entry(stream).or_default() += took;
         }
-        let row = called.entry(label).or_default();
-        row.count += counts[i];
-        row.took += tooks[i];
-        *row.threads.entry(totals.stream[i]).or_default() += tooks[i];
-    }
-    let whole = !totals.is_empty();
+        Ok(())
+    })?;
     let slow = recording.table("syscalls", from, to).unwrap_or_default();
     let (numbers, ioctls, tooks) = (
-        column(recording, "syscalls", &slow, "number"),
-        column(recording, "syscalls", &slow, "ioctl"),
-        column(recording, "syscalls", &slow, "took"),
+        recording.column("syscalls", &slow, "number"),
+        recording.column("syscalls", &slow, "ioctl"),
+        recording.column("syscalls", &slow, "took"),
     );
     for i in 0..slow.len() {
         let label = call_label(numbers[i], ioctls[i]);
@@ -227,7 +219,7 @@ pub fn syscalls(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> 
     for (_, row) in &mut sorted {
         row.slow.sort_unstable();
     }
-    let name = |stream: u32| recording.named(stream);
+    let name = |&stream: &u32| recording.named(stream);
     if ask.json {
         let value = json!({
             "by": "syscall",
@@ -303,7 +295,7 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
         });
         (held.join().ok().flatten(), wakes.join().unwrap_or_default(), slow.join().unwrap_or_default(), switched.join().unwrap_or_default(), found)
     });
-    let wakers = column(recording, "wakes", &wakes_rows, "waker");
+    let wakers = recording.column("wakes", &wakes_rows, "waker");
     let mut wakes: HashMap<u32, Vec<(u64, u32)>> = HashMap::new();
     for i in 0..wakes_rows.len() {
         wakes.entry(wakes_rows.stream[i]).or_default().push((wakes_rows.t[i], wakers[i] as u32));
@@ -311,7 +303,7 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     for list in wakes.values_mut() {
         list.sort_unstable();
     }
-    let (numbers, ioctls, tooks) = (column(recording, "syscalls", &slow, "number"), column(recording, "syscalls", &slow, "ioctl"), column(recording, "syscalls", &slow, "took"));
+    let (numbers, ioctls, tooks) = (recording.column("syscalls", &slow, "number"), recording.column("syscalls", &slow, "ioctl"), recording.column("syscalls", &slow, "took"));
     let mut calls: HashMap<u32, Vec<(u64, u64, String)>> = HashMap::new();
     for i in 0..slow.len() {
         calls.entry(slow.stream[i]).or_default().push((slow.t[i], slow.t[i] + tooks[i], call_label(numbers[i], ioctls[i])));
@@ -405,15 +397,7 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     for (_, row) in &mut sorted {
         row.each.sort_unstable();
     }
-    let woke = |row: &Waited, most: usize| {
-        let mut list: Vec<(&String, &u64)> = row.wakers.iter().collect();
-        list.sort_by_key(|&(who, took)| (std::cmp::Reverse(*took), who.clone()));
-        let mut parts: Vec<String> = list.iter().take(most).map(|(who, took)| format!("{who} {}", percent(**took, row.took))).collect();
-        if list.len() > most {
-            parts.push(format!("{} more", list.len() - most));
-        }
-        parts.join(", ")
-    };
+    let woke = |row: &Waited, most: usize| top(&row.wakers, row.took, String::clone, most);
     if ask.json {
         let value = json!({
             "by": "wait",

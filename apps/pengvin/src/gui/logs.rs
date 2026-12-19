@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use pengvin_core::logging::{self, Level, Line};
+use crate::logging::{self, Level, Line};
 
 pub const SHOWN: usize = 300;
 const KEPT: usize = 4000;

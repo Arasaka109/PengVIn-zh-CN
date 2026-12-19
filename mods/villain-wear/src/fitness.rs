@@ -40,25 +40,23 @@ fn char_hash(lead: usize) -> u32 {
     if lead == 0 { CHAR_LUCIA } else { CHAR_JASON }
 }
 
-fn invoke(hash: u64, args: &[u64]) -> Option<[u64; 4]> {
-    crate::guard::guarded(|| crate::vise_link::invoke(hash, args)).ok().flatten()
-}
+use crate::nat;
 
 fn char_id(lead: usize) -> Option<i32> {
-    let r = invoke(N_CHAR_ID, &[u64::from(char_hash(lead))])?;
+    let r = nat::call(N_CHAR_ID, &[u64::from(char_hash(lead))])?;
     let id = r[0] as i32;
     (id >= 0).then_some(id)
 }
 
 fn get_char_attr(cid: i32, attr: i32) -> Option<i32> {
-    let r = invoke(N_ATTR_GET, &[cid as u64, attr as u64])?;
+    let r = nat::call(N_ATTR_GET, &[cid as u64, attr as u64])?;
     let v = r[0] as i32;
     (0..=ATTR_MAX_SANE).contains(&v).then_some(v)
 }
 
 fn set_char_attr(cid: i32, attr: i32, rank: i32) {
     if get_char_attr(cid, attr) != Some(rank) {
-        let _ = invoke(N_ATTR_SET, &[cid as u64, attr as u64, rank as u64]);
+        let _ = nat::call(N_ATTR_SET, &[cid as u64, attr as u64, rank as u64]);
     }
 }
 
@@ -66,9 +64,9 @@ fn set_ped_attr(h: (u64, u64), attr: i32, rank: i32) {
     if (h.0 | h.1) == 0 {
         return;
     }
-    let cur = invoke(N_PED_ATTR_GET, &[h.0, h.1, attr as u64]).map(|r| r[0] as i32);
+    let cur = nat::call(N_PED_ATTR_GET, &[h.0, h.1, attr as u64]).map(|r| r[0] as i32);
     if cur != Some(rank) {
-        let _ = invoke(N_PED_ATTR_SET, &[h.0, h.1, attr as u64, rank as u64]);
+        let _ = nat::call(N_PED_ATTR_SET, &[h.0, h.1, attr as u64, rank as u64]);
     }
 }
 
@@ -109,7 +107,7 @@ pub fn tick(copy_h: Option<(u64, u64)>, player_h: Option<(u64, u64)>) {
         }
     }
 
-    let model = crate::preview_copy::TARGET_MODEL.load(Acquire);
+    let model = crate::target::status().model;
     if model == 0 {
         return;
     }
@@ -224,14 +222,6 @@ pub fn preserve_fitness_slot(live_slots: &[(u32, u32)], look: &mut Vec<u32>) -> 
     }
 }
 
-/// Headless / bodiless failsafe (Kerosene 0.12.0 `failsafe.cpp:72-99`): returns true when `slots` includes a head
-/// slot (`heads`) and at least 4 worn pieces, preventing a broken headless/bodiless state from being saved as a valid
-/// outfit or restore baseline.
-pub fn has_valid_anatomy(slots: &[(u32, u32)]) -> bool {
-    const HEAD_SLOTS: [u32; 3] = [0x378A_D10C, 0xC43C_D230, 0x6132_6BC9];
-    slots.len() >= 4 && slots.iter().any(|&(item, cat)| item != 0 && HEAD_SLOTS.contains(&cat))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,12 +235,5 @@ mod tests {
         // Already present: no duplicate
         assert_eq!(preserve_fitness_slot(&live, &mut look), None);
         assert_eq!(look.len(), 2);
-    }
-
-    #[test]
-    fn valid_anatomy_requires_head_and_four_pieces() {
-        assert!(!has_valid_anatomy(&[(1, 0x378A_D10C), (2, 1), (3, 2)]));
-        assert!(!has_valid_anatomy(&[(1, 1), (2, 2), (3, 3), (4, 4)]));
-        assert!(has_valid_anatomy(&[(1, 0x378A_D10C), (2, 1), (3, 2), (4, 3)]));
     }
 }

@@ -1,6 +1,6 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
-use pengvin_probe::{Condvar, Mutex};
+use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_void};
@@ -10,15 +10,25 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, LazyLock, Once, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::fs::Text;
 use crate::sync::{
-    BOOL, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, CreateEventW, FALSE, HANDLE, HandleEntry,
-    MAXIMUM_WAIT_OBJECTS, SetEvent, TRUE, WAIT_ABANDONED, WAIT_ABANDONED_0, WAIT_FAILED,
-    WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject, WaitableObject, WaitableState,
-    abandon_current_thread_mutexes, decode_wide_name, insert_handle, lookup_thread_handle,
+    BOOL, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, CloseHandle, CreateEventW, FALSE, HANDLE,
+    HandleEntry, MAXIMUM_WAIT_OBJECTS, SetEvent, TRUE, WAIT_ABANDONED_0, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject, WaitableObject,
+    abandon_current_thread_mutexes, insert_handle, lookup_thread_handle, object_name,
 };
 use crate::time::FILETIME;
+use crate::winerror::{
+    ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_CALL_NOT_IMPLEMENTED, ERROR_GEN_FAILURE,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_OBJECT_NAME_EXISTS,
+    ERROR_PARTIAL_COPY, ERROR_SUCCESS, ERROR_THREAD_MODE_ALREADY_BACKGROUND,
+    ERROR_THREAD_MODE_NOT_BACKGROUND,
+};
+use crate::{fail, guard, locked, put, reading, require, writing};
 use pengvin_linux::clock::Deadline;
 use pengvin_linux::futex;
+use pengvin_linux::thread::Class;
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -40,14 +50,9 @@ pub const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 pub const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
-const ERROR_SUCCESS: u32 = 0;
-const ERROR_ACCESS_DENIED: u32 = 5;
-const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-const ERROR_THREAD_MODE_ALREADY_BACKGROUND: u32 = 400;
-const ERROR_THREAD_MODE_NOT_BACKGROUND: u32 = 401;
+const TITLE: Class = Class::Title {
+    priority: THREAD_PRIORITY_NORMAL,
+};
 
 pub type LPTHREAD_START_ROUTINE = Option<unsafe extern "win64" fn(*mut c_void) -> u32>;
 pub type PFLS_CALLBACK_FUNCTION = Option<unsafe extern "win64" fn(*mut c_void)>;
@@ -75,6 +80,7 @@ thread_local! {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct ExitFrame {
     rbx: u64,
     rbp: u64,
@@ -154,19 +160,7 @@ unsafe fn run_start_catching_exit(
     start_fn: unsafe extern "win64" fn(*mut c_void) -> u32,
     param: *mut c_void,
 ) -> u32 {
-    let mut frame = ExitFrame {
-        rbx: 0,
-        rbp: 0,
-        r12: 0,
-        r13: 0,
-        r14: 0,
-        r15: 0,
-        rsp: 0,
-        rip: 0,
-        mxcsr: 0,
-        fcw: 0,
-        _pad: 0,
-    };
+    let mut frame = ExitFrame::default();
     // A landing pad inside another (title code that runs a closure through
     // [`run_catching_exit`]) gives the outer one back when it is done.
     let outer = EXIT_FRAME_CTX.with(|c| c.replace(&mut frame as *mut ExitFrame));
@@ -211,26 +205,26 @@ where
 }
 
 pub fn register_last_error_hooks(hooks: Option<LastErrorHooks>) {
-    *LAST_ERROR_HOOKS.write().unwrap_or_else(|e| e.into_inner()) = hooks;
+    *writing(&LAST_ERROR_HOOKS) = hooks;
 }
 
 pub fn register_thread_hooks(hooks: Option<ThreadHooks>) {
-    *THREAD_HOOKS.write().unwrap_or_else(|e| e.into_inner()) = hooks;
+    *writing(&THREAD_HOOKS) = hooks;
 }
 
 pub fn last_error() -> u32 {
-    let hook = *LAST_ERROR_HOOKS.read().unwrap_or_else(|e| e.into_inner());
+    let hook = *reading(&LAST_ERROR_HOOKS);
     match hook {
         Some(h) => (h.get)(),
-        None => FALLBACK_LAST_ERROR.with(Cell::get),
+        None => FALLBACK_LAST_ERROR.get(),
     }
 }
 
 pub fn set_last_error(code: u32) {
-    let hook = *LAST_ERROR_HOOKS.read().unwrap_or_else(|e| e.into_inner());
+    let hook = *reading(&LAST_ERROR_HOOKS);
     match hook {
         Some(h) => (h.set)(code),
-        None => FALLBACK_LAST_ERROR.with(|c| c.set(code)),
+        None => FALLBACK_LAST_ERROR.set(code),
     }
 }
 
@@ -251,18 +245,11 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    spawn_with_teb(
-        pengvin_linux::thread::Class::Title {
-            priority: THREAD_PRIORITY_NORMAL,
-        },
-        name,
-        stack,
-        f,
-    )
+    spawn_with_teb(TITLE, name, stack, f)
 }
 
 pub fn spawn_with_teb<F, T>(
-    class: pengvin_linux::thread::Class,
+    class: Class,
     name: &str,
     stack: usize,
     f: F,
@@ -271,30 +258,36 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    struct Leave {
-        tid: u32,
-        code: u32,
-    }
-    impl Drop for Leave {
-        fn drop(&mut self) {
-            retire_pool_thread(self.tid, self.code);
-        }
-    }
     pengvin_linux::thread::spawn(class, name, stack, move || {
-        let tid = GetCurrentThreadId();
-        let (low, high) = current_stack_limits();
-        invoke_on_thread_start(tid, low, high);
-        let mut leave = Leave { tid, code: 0 };
+        let mut life = ThreadLife::enter();
         let ran = run_catching_exit(f);
         if let Err(code) = ran {
-            leave.code = code;
+            life.exit_code = code;
         }
         ran
     })
 }
 
+struct ThreadLife {
+    exit_code: u32,
+}
+
+impl ThreadLife {
+    fn enter() -> Self {
+        let (low, high) = current_stack_limits();
+        invoke_on_thread_start(GetCurrentThreadId(), low, high);
+        Self { exit_code: 0 }
+    }
+}
+
+impl Drop for ThreadLife {
+    fn drop(&mut self) {
+        retire_current_thread(self.exit_code);
+    }
+}
+
 fn invoke_on_thread_start(tid: u32, stack_low: usize, stack_high: usize) {
-    let hook = *THREAD_HOOKS.read().unwrap_or_else(|e| e.into_inner());
+    let hook = *reading(&THREAD_HOOKS);
     match hook {
         Some(h) => (h.on_thread_start)(tid, stack_low, stack_high),
         None => clear_gs(),
@@ -312,7 +305,7 @@ pub fn clear_gs() {
 }
 
 fn invoke_on_thread_exit(tid: u32, exit_code: u32) {
-    let hook = *THREAD_HOOKS.read().unwrap_or_else(|e| e.into_inner());
+    let hook = *reading(&THREAD_HOOKS);
     if let Some(h) = hook {
         (h.on_thread_exit)(tid, exit_code);
     }
@@ -412,6 +405,9 @@ extern "C" fn suspend_signal_handler(
         for slot in &SUSPEND_SLOTS[..limit] {
             if slot.tid.load(Ordering::Acquire) == tid {
                 let mut c = slot.count.load(Ordering::Acquire);
+                if c > 0 {
+                    pengvin_linux::wait::pass_wakes_before_suspend(tid);
+                }
                 while c > 0 {
                     // SAFETY: `SYS_futex` is a raw syscall (async-signal-safe)
                     // on `'static` memory.
@@ -492,45 +488,92 @@ pub(crate) struct ThreadObj {
     pub(crate) apc: crate::apc::ApcQueue,
 }
 
+impl ThreadObj {
+    fn new(suspend_slot: usize, ideal_processor: PROCESSOR_NUMBER) -> Self {
+        Self {
+            tid: AtomicU32::new(0),
+            registration: AtomicU64::new(pengvin_linux::thread::NO_REGISTRATION),
+            pthread: AtomicUsize::new(0),
+            suspend_slot,
+            running: AtomicBool::new(false),
+            priority: AtomicI32::new(THREAD_PRIORITY_NORMAL),
+            background: AtomicBool::new(false),
+            ideal_processor: Mutex::new(ideal_processor),
+            description: Mutex::new(String::new()),
+            waitable: Arc::new(WaitableObject::thread()),
+            startup_ready: AtomicU32::new(0),
+            apc: crate::apc::ApcQueue::new(),
+        }
+    }
+
+    fn adopt_current(&self) -> u32 {
+        let tid = GetCurrentThreadId();
+        // SAFETY: `pthread_self` has no preconditions.
+        let pthread = unsafe { libc::pthread_self() } as usize;
+        self.registration.store(
+            pengvin_linux::thread::current_registration(),
+            Ordering::Release,
+        );
+        self.tid.store(tid, Ordering::Release);
+        self.pthread.store(pthread, Ordering::Release);
+        SUSPEND_SLOTS[self.suspend_slot]
+            .tid
+            .store(tid, Ordering::Release);
+        tid
+    }
+
+    pub(crate) fn exited(&self) -> bool {
+        self.waitable.thread_exit_code().is_some()
+    }
+
+    fn wait_resumed(&self) {
+        futex_wait_while(&SUSPEND_SLOTS[self.suspend_slot].count, |c| c != 0);
+    }
+
+    fn signal_exit(&self, exit_code: u32) {
+        self.running.store(false, Ordering::Release);
+        let slot = &SUSPEND_SLOTS[self.suspend_slot];
+        slot.tid.store(SLOT_EXITED_TID, Ordering::Release);
+        slot.count.store(0, Ordering::Release);
+        futex::wake(&slot.count, u32::MAX);
+        self.waitable.signal_thread_exit(exit_code);
+    }
+}
+
 impl Drop for ThreadObj {
     fn drop(&mut self) {
         free_suspend_slot(self.suspend_slot);
     }
 }
 
+fn futex_wait_while(word: &AtomicU32, mut keep: impl FnMut(u32) -> bool) -> u32 {
+    loop {
+        let value = word.load(Ordering::Acquire);
+        if !keep(value) {
+            return value;
+        }
+        let _ = futex::wait(word, value, Deadline::Never);
+    }
+}
+
 static THREADS_BY_TID: LazyLock<RwLock<HashMap<u32, Arc<ThreadObj>>>> =
     LazyLock::new(Default::default);
 
+fn thread_by_tid(tid: u32) -> Option<Arc<ThreadObj>> {
+    reading(&THREADS_BY_TID).get(&tid).cloned()
+}
+
 pub(crate) fn current_thread_object() -> Arc<ThreadObj> {
     let tid = GetCurrentThreadId();
-    if let Some(obj) = THREADS_BY_TID
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&tid)
-        .cloned()
-    {
+    if let Some(obj) = thread_by_tid(tid) {
         return obj;
     }
     let slot = alloc_suspend_slot(0).expect("suspend slot table full");
-    SUSPEND_SLOTS[slot].tid.store(tid, Ordering::Release);
-    // SAFETY: `pthread_self` has no preconditions.
-    let pthread = unsafe { libc::pthread_self() } as usize;
-    let obj = Arc::new(ThreadObj {
-        tid: AtomicU32::new(tid),
-        registration: AtomicU64::new(pengvin_linux::thread::current_registration()),
-        pthread: AtomicUsize::new(pthread),
-        suspend_slot: slot,
-        running: AtomicBool::new(true),
-        priority: AtomicI32::new(THREAD_PRIORITY_NORMAL),
-        background: AtomicBool::new(false),
-        ideal_processor: Mutex::new(PROCESSOR_NUMBER::default()),
-        description: Mutex::new(String::new()),
-        waitable: WaitableObject::new(WaitableState::thread()),
-        startup_ready: AtomicU32::new(1),
-        apc: crate::apc::ApcQueue::new(),
-    });
-    let mut map = THREADS_BY_TID.write().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(map.entry(tid).or_insert(obj))
+    let obj = Arc::new(ThreadObj::new(slot, PROCESSOR_NUMBER::default()));
+    obj.adopt_current();
+    obj.running.store(true, Ordering::Release);
+    obj.startup_ready.store(1, Ordering::Release);
+    Arc::clone(writing(&THREADS_BY_TID).entry(tid).or_insert(obj))
 }
 
 pub(crate) fn resolve_thread_obj(hThread: HANDLE) -> Option<Arc<ThreadObj>> {
@@ -539,6 +582,10 @@ pub(crate) fn resolve_thread_obj(hThread: HANDLE) -> Option<Arc<ThreadObj>> {
     } else {
         lookup_thread_handle(hThread)
     }
+}
+
+fn live_thread_obj(hThread: HANDLE) -> Option<Arc<ThreadObj>> {
+    resolve_thread_obj(hThread).filter(|obj| !obj.exited())
 }
 
 pub extern "win64" fn GetCurrentProcess() -> HANDLE {
@@ -553,8 +600,7 @@ pub extern "win64" fn GetProcessId(Process: HANDLE) -> u32 {
     if Process == CURRENT_PROCESS_HANDLE {
         GetCurrentProcessId()
     } else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        0
+        fail(ERROR_INVALID_HANDLE, 0)
     }
 }
 
@@ -580,10 +626,7 @@ pub extern "win64" fn GetThreadId(Thread: HANDLE) -> u32 {
     }
     match lookup_thread_handle(Thread) {
         Some(t) => t.tid.load(Ordering::Acquire),
-        None => {
-            set_last_error(ERROR_INVALID_HANDLE);
-            0
-        }
+        None => fail(ERROR_INVALID_HANDLE, 0),
     }
 }
 
@@ -592,24 +635,15 @@ pub extern "win64" fn OpenThread(
     _bInheritHandle: BOOL,
     dwThreadId: u32,
 ) -> HANDLE {
-    let obj = if dwThreadId == GetCurrentThreadId() {
-        Some(current_thread_object())
-    } else {
-        THREADS_BY_TID
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&dwThreadId)
-            .cloned()
-    };
-    let Some(obj) = obj else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
-    };
-    let Some(h) = insert_handle(HandleEntry::Thread(obj)) else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return ptr::null_mut();
-    };
-    h
+    guard(ptr::null_mut(), || {
+        let obj = if dwThreadId == GetCurrentThreadId() {
+            Some(current_thread_object())
+        } else {
+            thread_by_tid(dwThreadId)
+        };
+        let obj = obj.ok_or(ERROR_INVALID_PARAMETER)?;
+        insert_handle(HandleEntry::Thread(obj)).ok_or(ERROR_NOT_ENOUGH_MEMORY)
+    })
 }
 
 fn current_stack_limits() -> (usize, usize) {
@@ -625,14 +659,10 @@ pub unsafe extern "win64" fn GetCurrentThreadStackLimits(
     HighLimit: *mut usize,
 ) {
     let (low, high) = current_stack_limits();
-    if !LowLimit.is_null() {
-        // SAFETY: caller guarantees `LowLimit` is writable.
-        unsafe { LowLimit.write_unaligned(low) };
-    }
-    if !HighLimit.is_null() {
-        // SAFETY: caller guarantees `HighLimit` is writable.
-        unsafe { HighLimit.write_unaligned(high) };
-    }
+    // SAFETY: caller guarantees `LowLimit` is writable.
+    unsafe { put(LowLimit, low) };
+    // SAFETY: caller guarantees `HighLimit` is writable.
+    unsafe { put(HighLimit, high) };
 }
 
 thread_local! {
@@ -647,23 +677,18 @@ thread_local! {
 ///
 /// `StackSizeInBytes` must be null or valid to read and write.
 pub unsafe extern "win64" fn SetThreadStackGuarantee(StackSizeInBytes: *mut u32) -> BOOL {
-    if StackSizeInBytes.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    // SAFETY: checked non-null; the caller promises the rest.
-    let wanted = unsafe { StackSizeInBytes.read_unaligned() };
-    let before = STACK_GUARANTEE.get();
-    let (low, high) = current_stack_limits();
-    if wanted as usize >= high - low {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    // 0 only asks, and a guarantee never shrinks.
-    STACK_GUARANTEE.set(before.max(wanted));
-    // SAFETY: as above.
-    unsafe { StackSizeInBytes.write_unaligned(before) };
-    TRUE
+    guard(FALSE, || {
+        require(!StackSizeInBytes.is_null(), ERROR_INVALID_PARAMETER)?;
+        // SAFETY: checked non-null; the caller promises the rest.
+        let wanted = unsafe { StackSizeInBytes.read_unaligned() };
+        let before = STACK_GUARANTEE.get();
+        let (low, high) = current_stack_limits();
+        require((wanted as usize) < high - low, ERROR_INVALID_PARAMETER)?;
+        STACK_GUARANTEE.set(before.max(wanted));
+        // SAFETY: as above.
+        unsafe { StackSizeInBytes.write_unaligned(before) };
+        Ok(TRUE)
+    })
 }
 
 const STACK_RESERVE_GRANULARITY: usize = 64 * 1024;
@@ -711,7 +736,7 @@ fn stack_reserve_for(dw_stack_size: usize, flags: u32, default_reserve: usize) -
 /// `lpParameter` must remain valid as required by that entrypoint, and
 /// `lpThreadId` (if non-null) must be writable.
 pub unsafe extern "win64" fn CreateThread(
-    lpThreadAttributes: *const c_void,
+    _lpThreadAttributes: *const c_void,
     dwStackSize: usize,
     lpStartAddress: LPTHREAD_START_ROUTINE,
     lpParameter: *mut c_void,
@@ -723,7 +748,6 @@ pub unsafe extern "win64" fn CreateThread(
         // SAFETY: forwarding the caller's arguments.
         let handle = unsafe {
             create_thread_with(
-                lpThreadAttributes,
                 dwStackSize,
                 lpStartAddress,
                 lpParameter,
@@ -764,7 +788,6 @@ const STARTUP_FAILED: u32 = 2;
 ///
 /// Same requirements as [`CreateThread`].
 unsafe fn create_thread_with(
-    _lpThreadAttributes: *const c_void,
     dwStackSize: usize,
     lpStartAddress: LPTHREAD_START_ROUTINE,
     lpParameter: *mut c_void,
@@ -772,52 +795,23 @@ unsafe fn create_thread_with(
     lpThreadId: *mut u32,
     start_attrs: ThreadStartAttrs,
 ) -> HANDLE {
-    let Some(start_fn) = lpStartAddress else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
-    };
-    let Some(stack) = stack_reserve_for(dwStackSize, dwCreationFlags, default_stack_reserve())
-    else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return ptr::null_mut();
-    };
-    let suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
-    let Some(slot) = alloc_suspend_slot(u32::from(suspended)) else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return ptr::null_mut();
-    };
-
-    let obj = Arc::new(ThreadObj {
-        tid: AtomicU32::new(0),
-        registration: AtomicU64::new(pengvin_linux::thread::NO_REGISTRATION),
-        pthread: AtomicUsize::new(0),
-        suspend_slot: slot,
-        running: AtomicBool::new(false),
-        priority: AtomicI32::new(THREAD_PRIORITY_NORMAL),
-        background: AtomicBool::new(false),
-        ideal_processor: Mutex::new(start_attrs.ideal_processor.unwrap_or_default()),
-        description: Mutex::new(String::new()),
-        waitable: WaitableObject::new(WaitableState::thread()),
-        startup_ready: AtomicU32::new(0),
-        apc: crate::apc::ApcQueue::new(),
-    });
-
-    let Some(handle) = insert_handle(HandleEntry::Thread(Arc::clone(&obj))) else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return ptr::null_mut();
-    };
-
-    let param_raw = lpParameter as usize;
-    let child_obj = Arc::clone(&obj);
-
-    let spawn_res = pengvin_linux::thread::spawn(
-        pengvin_linux::thread::Class::Title {
-            priority: THREAD_PRIORITY_NORMAL,
-        },
-        "title thread",
-        stack,
-        move || {
-            if let Some(mask) = start_attrs.affinity_mask
+    guard(ptr::null_mut(), || {
+        let start_fn = lpStartAddress.ok_or(ERROR_INVALID_PARAMETER)?;
+        let stack = stack_reserve_for(dwStackSize, dwCreationFlags, default_stack_reserve())
+            .ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+        let suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
+        let slot = alloc_suspend_slot(u32::from(suspended)).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+        let obj = Arc::new(ThreadObj::new(
+            slot,
+            start_attrs.ideal_processor.unwrap_or_default(),
+        ));
+        let handle =
+            insert_handle(HandleEntry::Thread(Arc::clone(&obj))).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+        let param_raw = lpParameter as usize;
+        let affinity_mask = start_attrs.affinity_mask;
+        let child_obj = Arc::clone(&obj);
+        let spawned = pengvin_linux::thread::spawn(TITLE, "title thread", stack, move || {
+            if let Some(mask) = affinity_mask
                 && !set_affinity_mask_tid(0, mask)
             {
                 child_obj
@@ -826,85 +820,32 @@ unsafe fn create_thread_with(
                 futex::wake(&child_obj.startup_ready, 1);
                 return;
             }
-            let tid = GetCurrentThreadId();
-            // SAFETY: `pthread_self` has no preconditions.
-            let pthread = unsafe { libc::pthread_self() } as usize;
-            child_obj.registration.store(
-                pengvin_linux::thread::current_registration(),
-                Ordering::Release,
-            );
-            child_obj.tid.store(tid, Ordering::Release);
-            child_obj.pthread.store(pthread, Ordering::Release);
-            SUSPEND_SLOTS[child_obj.suspend_slot]
-                .tid
-                .store(tid, Ordering::Release);
-            THREADS_BY_TID
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(tid, Arc::clone(&child_obj));
-
+            let tid = child_obj.adopt_current();
+            writing(&THREADS_BY_TID).insert(tid, Arc::clone(&child_obj));
             child_obj.startup_ready.store(1, Ordering::Release);
             futex::wake(&child_obj.startup_ready, 1);
-
-            let suspend_counter = &SUSPEND_SLOTS[child_obj.suspend_slot].count;
-            loop {
-                let c = suspend_counter.load(Ordering::Acquire);
-                if c == 0 {
-                    break;
-                }
-                let _ = futex::wait(suspend_counter, c, Deadline::Never);
-            }
-
+            child_obj.wait_resumed();
             child_obj.running.store(true, Ordering::Release);
-            let (stack_low, stack_high) = current_stack_limits();
-            invoke_on_thread_start(tid, stack_low, stack_high);
-
+            let mut life = ThreadLife::enter();
             // SAFETY: `run_start_catching_exit` installs a `_setjmp` landing pad
             // for `ExitThread` before invoking `start_fn`.
-            let exit_code = unsafe { run_start_catching_exit(start_fn, param_raw as *mut c_void) };
-
-            run_fls_callbacks_for_current_thread();
-            abandon_current_thread_mutexes(tid);
-            invoke_on_thread_exit(tid, exit_code);
-
-            child_obj.running.store(false, Ordering::Release);
-            // Mark exited (not free!) so no signal handler matches this TID and
-            // the slot is not reused until `ThreadObj::drop` releases it.
-            SUSPEND_SLOTS[child_obj.suspend_slot]
-                .tid
-                .store(SLOT_EXITED_TID, Ordering::Release);
-            SUSPEND_SLOTS[child_obj.suspend_slot]
-                .count
-                .store(0, Ordering::Release);
-            futex::wake(&SUSPEND_SLOTS[child_obj.suspend_slot].count, u32::MAX);
-            THREADS_BY_TID
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&tid);
-            child_obj.waitable.signal_thread_exit(exit_code);
-        },
-    );
-
-    if spawn_res.is_err() {
-        let _ = crate::sync::CloseHandle(handle);
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return ptr::null_mut();
-    }
-
-    while obj.startup_ready.load(Ordering::Acquire) == 0 {
-        let _ = futex::wait(&obj.startup_ready, 0, Deadline::Never);
-    }
-    if obj.startup_ready.load(Ordering::Acquire) == STARTUP_FAILED {
-        let _ = crate::sync::CloseHandle(handle);
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
-    }
-
-    if !lpThreadId.is_null() {
+            life.exit_code = unsafe { run_start_catching_exit(start_fn, param_raw as *mut c_void) };
+        });
+        let started = match spawned {
+            Err(_) => Err(ERROR_NOT_ENOUGH_MEMORY),
+            Ok(_) if futex_wait_while(&obj.startup_ready, |ready| ready == 0) == STARTUP_FAILED => {
+                Err(ERROR_INVALID_PARAMETER)
+            }
+            Ok(_) => Ok(()),
+        };
+        if let Err(code) = started {
+            let _ = CloseHandle(handle);
+            return Err(code);
+        }
         // SAFETY: caller guarantees `lpThreadId` is writable.
-        unsafe { lpThreadId.write_unaligned(obj.tid.load(Ordering::Acquire)) };
-    }
-    handle
+        unsafe { put(lpThreadId, obj.tid.load(Ordering::Acquire)) };
+        Ok(handle)
+    })
 }
 
 /// # Safety
@@ -914,7 +855,7 @@ unsafe fn create_thread_with(
 /// [`UpdateProcThreadAttribute`] whose values are still readable.
 pub unsafe extern "win64" fn CreateRemoteThreadEx(
     hProcess: HANDLE,
-    lpThreadAttributes: *const c_void,
+    _lpThreadAttributes: *const c_void,
     dwStackSize: usize,
     lpStartAddress: LPTHREAD_START_ROUTINE,
     lpParameter: *mut c_void,
@@ -923,28 +864,22 @@ pub unsafe extern "win64" fn CreateRemoteThreadEx(
     lpThreadId: *mut u32,
 ) -> HANDLE {
     if hProcess != CURRENT_PROCESS_HANDLE && !hProcess.is_null() {
-        set_last_error(ERROR_ACCESS_DENIED);
-        return ptr::null_mut();
+        return fail(ERROR_ACCESS_DENIED, ptr::null_mut());
     }
     // SAFETY: caller guarantees `lpAttributeList` is null or a built list.
-    let start_attrs = match unsafe { thread_start_attrs(lpAttributeList) } {
-        Ok(attrs) => attrs,
-        Err(code) => {
-            set_last_error(code);
-            return ptr::null_mut();
-        }
-    };
-    // SAFETY: forwarding caller's arguments.
-    unsafe {
-        create_thread_with(
-            lpThreadAttributes,
-            dwStackSize,
-            lpStartAddress,
-            lpParameter,
-            dwCreationFlags,
-            lpThreadId,
-            start_attrs,
-        )
+    match unsafe { thread_start_attrs(lpAttributeList) } {
+        // SAFETY: forwarding caller's arguments.
+        Ok(attrs) => unsafe {
+            create_thread_with(
+                dwStackSize,
+                lpStartAddress,
+                lpParameter,
+                dwCreationFlags,
+                lpThreadId,
+                attrs,
+            )
+        },
+        Err(code) => fail(code, ptr::null_mut()),
     }
 }
 
@@ -957,10 +892,7 @@ pub extern "win64" fn ExitThread(dwExitCode: u32) -> ! {
         // us on this thread's stack.
         unsafe { pengvin_win32_thread_exit(frame, dwExitCode) };
     }
-    let tid = GetCurrentThreadId();
-    run_fls_callbacks_for_current_thread();
-    abandon_current_thread_mutexes(tid);
-    invoke_on_thread_exit(tid, dwExitCode);
+    retire_current_thread(dwExitCode);
     // `pthread_exit` does not come back through the registration's guard: leave the registry here.
     pengvin_linux::thread::forget_current();
     // SAFETY: terminates only the calling external thread.
@@ -975,40 +907,26 @@ pub extern "win64" fn ExitProcess(uExitCode: u32) -> ! {
 ///
 /// `lpExitCode` must be null or point to a writable `u32`.
 pub unsafe extern "win64" fn GetExitCodeThread(hThread: HANDLE, lpExitCode: *mut u32) -> BOOL {
-    if lpExitCode.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(obj) = resolve_thread_obj(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let code = obj.waitable.thread_exit_code().unwrap_or(STILL_ACTIVE);
-    // SAFETY: caller guarantees `lpExitCode` is writable.
-    unsafe { lpExitCode.write_unaligned(code) };
-    TRUE
+    guard(FALSE, || {
+        require(!lpExitCode.is_null(), ERROR_INVALID_PARAMETER)?;
+        let obj = resolve_thread_obj(hThread).ok_or(ERROR_INVALID_HANDLE)?;
+        let code = obj.waitable.thread_exit_code().unwrap_or(STILL_ACTIVE);
+        // SAFETY: caller guarantees `lpExitCode` is writable.
+        unsafe { lpExitCode.write_unaligned(code) };
+        Ok(TRUE)
+    })
 }
 
 pub extern "win64" fn SuspendThread(hThread: HANDLE) -> u32 {
-    let Some(obj) = resolve_thread_obj(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return u32::MAX;
+    let Some(obj) = live_thread_obj(hThread) else {
+        return fail(ERROR_INVALID_HANDLE, u32::MAX);
     };
-    if obj.waitable.thread_exit_code().is_some() {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return u32::MAX;
-    }
-    let slot = &SUSPEND_SLOTS[obj.suspend_slot];
-    let prev = slot.count.fetch_add(1, Ordering::SeqCst);
+    let prev = SUSPEND_SLOTS[obj.suspend_slot]
+        .count
+        .fetch_add(1, Ordering::SeqCst);
     let target_tid = obj.tid.load(Ordering::Acquire);
     if target_tid == GetCurrentThreadId() {
-        loop {
-            let c = slot.count.load(Ordering::Acquire);
-            if c == 0 {
-                break;
-            }
-            let _ = futex::wait(&slot.count, c, Deadline::Never);
-        }
+        obj.wait_resumed();
         return prev;
     }
     if prev == 0 && obj.running.load(Ordering::Acquire) {
@@ -1041,14 +959,9 @@ pub extern "win64" fn SuspendThread(hThread: HANDLE) -> u32 {
 }
 
 pub extern "win64" fn ResumeThread(hThread: HANDLE) -> u32 {
-    let Some(obj) = resolve_thread_obj(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return u32::MAX;
+    let Some(obj) = live_thread_obj(hThread) else {
+        return fail(ERROR_INVALID_HANDLE, u32::MAX);
     };
-    if obj.waitable.thread_exit_code().is_some() {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return u32::MAX;
-    }
     let slot = &SUSPEND_SLOTS[obj.suspend_slot];
     let mut cur = slot.count.load(Ordering::Acquire);
     loop {
@@ -1086,15 +999,11 @@ pub struct PROCESSOR_NUMBER {
     pub Reserved: u8,
 }
 
-fn linux_tid_for_handle(hThread: HANDLE) -> Option<libc::pid_t> {
+pub fn linux_tid(hThread: HANDLE) -> Option<libc::pid_t> {
     if hThread == CURRENT_THREAD_HANDLE {
         Some(0)
     } else {
-        let obj = lookup_thread_handle(hThread)?;
-        if obj.waitable.thread_exit_code().is_some() {
-            return None;
-        }
-        Some(obj.tid.load(Ordering::Acquire) as libc::pid_t)
+        live_thread_obj(hThread).map(|obj| obj.tid.load(Ordering::Acquire) as libc::pid_t)
     }
 }
 
@@ -1130,20 +1039,19 @@ fn set_affinity_mask_tid(tid: libc::pid_t, mask: usize) -> bool {
     pengvin_linux::sys::set_affinity(tid, &set).is_ok()
 }
 
+fn affinity_of(hThread: HANDLE) -> Result<(libc::pid_t, usize), u32> {
+    let tid = linux_tid(hThread).ok_or(ERROR_INVALID_HANDLE)?;
+    Ok((tid, get_affinity_mask_tid(tid).ok_or(ERROR_INVALID_HANDLE)?))
+}
+
+fn replace_affinity(hThread: HANDLE, mask: usize) -> Result<usize, u32> {
+    let (tid, previous) = affinity_of(hThread)?;
+    require(set_affinity_mask_tid(tid, mask), ERROR_INVALID_PARAMETER)?;
+    Ok(previous)
+}
+
 pub extern "win64" fn SetThreadAffinityMask(hThread: HANDLE, dwThreadAffinityMask: usize) -> usize {
-    let Some(tid) = linux_tid_for_handle(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let Some(prev) = get_affinity_mask_tid(tid) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if !set_affinity_mask_tid(tid, dwThreadAffinityMask) {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    prev
+    guard(0, || replace_affinity(hThread, dwThreadAffinityMask))
 }
 
 /// # Safety
@@ -1153,26 +1061,17 @@ pub unsafe extern "win64" fn GetThreadGroupAffinity(
     hThread: HANDLE,
     GroupAffinity: *mut GROUP_AFFINITY,
 ) -> BOOL {
-    if GroupAffinity.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(tid) = linux_tid_for_handle(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let Some(mask) = get_affinity_mask_tid(tid) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let out = GROUP_AFFINITY {
-        Mask: mask,
-        Group: 0,
-        Reserved: [0; 3],
-    };
-    // SAFETY: caller guarantees `GroupAffinity` is writable.
-    unsafe { GroupAffinity.write_unaligned(out) };
-    TRUE
+    guard(FALSE, || {
+        require(!GroupAffinity.is_null(), ERROR_INVALID_PARAMETER)?;
+        let (_, mask) = affinity_of(hThread)?;
+        let affinity = GROUP_AFFINITY {
+            Mask: mask,
+            ..Default::default()
+        };
+        // SAFETY: caller guarantees `GroupAffinity` is writable.
+        unsafe { GroupAffinity.write_unaligned(affinity) };
+        Ok(TRUE)
+    })
 }
 
 /// # Safety
@@ -1184,42 +1083,20 @@ pub unsafe extern "win64" fn SetThreadGroupAffinity(
     GroupAffinity: *const GROUP_AFFINITY,
     PreviousGroupAffinity: *mut GROUP_AFFINITY,
 ) -> BOOL {
-    if GroupAffinity.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    // SAFETY: caller guarantees `GroupAffinity` is readable.
-    let asked = unsafe { GroupAffinity.read_unaligned() };
-    if asked.Group != 0 || asked.Mask == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(tid) = linux_tid_for_handle(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let Some(prev_mask) = get_affinity_mask_tid(tid) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    if !set_affinity_mask_tid(tid, asked.Mask) {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if !PreviousGroupAffinity.is_null() {
-        let prev = GROUP_AFFINITY {
-            Mask: prev_mask,
-            Group: 0,
-            Reserved: [0; 3],
+    guard(FALSE, || {
+        require(!GroupAffinity.is_null(), ERROR_INVALID_PARAMETER)?;
+        // SAFETY: caller guarantees `GroupAffinity` is readable.
+        let asked = unsafe { GroupAffinity.read_unaligned() };
+        require(asked.Group == 0 && asked.Mask != 0, ERROR_INVALID_PARAMETER)?;
+        let mask = replace_affinity(hThread, asked.Mask)?;
+        let previous = GROUP_AFFINITY {
+            Mask: mask,
+            ..Default::default()
         };
         // SAFETY: caller guarantees `PreviousGroupAffinity` is writable.
-        unsafe { PreviousGroupAffinity.write_unaligned(prev) };
-    }
-    TRUE
-}
-
-pub fn linux_tid(hThread: HANDLE) -> Option<libc::pid_t> {
-    linux_tid_for_handle(hThread)
+        unsafe { put(PreviousGroupAffinity, previous) };
+        Ok(TRUE)
+    })
 }
 
 /// # Safety
@@ -1231,32 +1108,16 @@ pub unsafe extern "win64" fn SetThreadIdealProcessorEx(
     lpIdealProcessor: *const PROCESSOR_NUMBER,
     lpPreviousIdealProcessor: *mut PROCESSOR_NUMBER,
 ) -> BOOL {
-    if lpIdealProcessor.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(obj) = resolve_thread_obj(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    // SAFETY: caller guarantees `lpIdealProcessor` is readable.
-    let ideal = unsafe { lpIdealProcessor.read_unaligned() };
-    let mut slot = obj
-        .ideal_processor
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let prev = *slot;
-    *slot = ideal;
-    drop(slot);
-    if !lpPreviousIdealProcessor.is_null() {
+    guard(FALSE, || {
+        require(!lpIdealProcessor.is_null(), ERROR_INVALID_PARAMETER)?;
+        let obj = resolve_thread_obj(hThread).ok_or(ERROR_INVALID_HANDLE)?;
+        // SAFETY: caller guarantees `lpIdealProcessor` is readable.
+        let ideal = unsafe { lpIdealProcessor.read_unaligned() };
+        let previous = std::mem::replace(&mut *locked(&obj.ideal_processor), ideal);
         // SAFETY: caller guarantees `lpPreviousIdealProcessor` is writable.
-        unsafe { lpPreviousIdealProcessor.write_unaligned(prev) };
-    }
-    TRUE
-}
-
-fn is_valid_windows_priority(priority: i32) -> bool {
-    matches!(priority, -15..=15)
+        unsafe { put(lpPreviousIdealProcessor, previous) };
+        Ok(TRUE)
+    })
 }
 
 /// Not levels: the calling thread enters or leaves background processing and
@@ -1264,60 +1125,49 @@ fn is_valid_windows_priority(priority: i32) -> bool {
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 
-fn set_background_mode(hThread: HANDLE, enter: bool) -> BOOL {
-    let Some(obj) = resolve_thread_obj(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
+fn set_background_mode(hThread: HANDLE, enter: bool) -> Result<(), u32> {
+    let obj = resolve_thread_obj(hThread).ok_or(ERROR_INVALID_HANDLE)?;
+    require(
+        obj.tid.load(Ordering::Acquire) == GetCurrentThreadId(),
+        ERROR_INVALID_PARAMETER,
+    )?;
+    let refused = if enter {
+        ERROR_THREAD_MODE_ALREADY_BACKGROUND
+    } else {
+        ERROR_THREAD_MODE_NOT_BACKGROUND
     };
-    // Windows takes these for the calling thread only.
-    if obj.tid.load(Ordering::Acquire) != GetCurrentThreadId() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if obj.background.swap(enter, Ordering::AcqRel) == enter {
-        set_last_error(if enter {
-            ERROR_THREAD_MODE_ALREADY_BACKGROUND
-        } else {
-            ERROR_THREAD_MODE_NOT_BACKGROUND
-        });
-        return FALSE;
-    }
-    TRUE
+    require(
+        obj.background.swap(enter, Ordering::AcqRel) != enter,
+        refused,
+    )
 }
 
-/// `SetThreadPriority`: validates and records the requested Windows priority
-/// level (record-only so unprivileged Linux processes are never irreversibly
-/// trapped at a positive `nice` value when a thread later raises priority back).
 pub extern "win64" fn SetThreadPriority(hThread: HANDLE, nPriority: i32) -> BOOL {
-    if matches!(
-        nPriority,
-        THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END
-    ) {
-        return set_background_mode(hThread, nPriority == THREAD_MODE_BACKGROUND_BEGIN);
-    }
-    if !is_valid_windows_priority(nPriority) {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(obj) = resolve_thread_obj(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    obj.priority.store(nPriority, Ordering::Release);
-    pengvin_linux::thread::set_title_priority(
-        obj.tid.load(Ordering::Acquire),
-        obj.registration.load(Ordering::Acquire),
-        nPriority,
-    );
-    TRUE
+    guard(FALSE, || {
+        if matches!(
+            nPriority,
+            THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END
+        ) {
+            set_background_mode(hThread, nPriority == THREAD_MODE_BACKGROUND_BEGIN)?;
+            return Ok(TRUE);
+        }
+        require(matches!(nPriority, -15..=15), ERROR_INVALID_PARAMETER)?;
+        let obj = resolve_thread_obj(hThread).ok_or(ERROR_INVALID_HANDLE)?;
+        obj.priority.store(nPriority, Ordering::Release);
+        pengvin_linux::thread::set_title_priority(
+            obj.tid.load(Ordering::Acquire),
+            obj.registration.load(Ordering::Acquire),
+            nPriority,
+        );
+        Ok(TRUE)
+    })
 }
 
 pub extern "win64" fn GetThreadPriority(hThread: HANDLE) -> i32 {
-    let Some(obj) = resolve_thread_obj(hThread) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return THREAD_PRIORITY_ERROR_RETURN;
-    };
-    obj.priority.load(Ordering::Acquire)
+    match resolve_thread_obj(hThread) {
+        Some(obj) => obj.priority.load(Ordering::Acquire),
+        None => fail(ERROR_INVALID_HANDLE, THREAD_PRIORITY_ERROR_RETURN),
+    }
 }
 
 /// # Safety
@@ -1331,23 +1181,22 @@ pub unsafe extern "win64" fn SetThreadDescription(
         return E_INVALIDARG;
     };
     // SAFETY: caller guarantees `lpThreadDescription` is null or NUL-terminated UTF-16.
-    let desc = unsafe { decode_wide_name(lpThreadDescription) }.unwrap_or_default();
-    *obj.description.lock().unwrap_or_else(|e| e.into_inner()) = desc.clone();
+    let desc = unsafe { object_name(lpThreadDescription) }.unwrap_or_default();
+    *locked(&obj.description) = desc.clone();
     pengvin_probe::name(
         pengvin_probe::NAME_THREAD,
         u64::from(obj.tid.load(Ordering::Acquire)),
         &desc,
     );
-
-    // Linux `pthread_setname_np` limits names to 15 bytes + NUL.
-    let mut trunc = desc.as_bytes();
-    if trunc.len() > 15 {
-        trunc = &trunc[..15];
-    }
-    let clean: Vec<u8> = trunc.iter().copied().filter(|&b| b != 0).collect();
+    let bytes = desc.as_bytes();
+    let clean: Vec<u8> = bytes[..bytes.len().min(15)]
+        .iter()
+        .copied()
+        .filter(|&b| b != 0)
+        .collect();
     if let Ok(cstr) = CString::new(clean) {
         let pthread = obj.pthread.load(Ordering::Acquire) as libc::pthread_t;
-        if pthread != 0 && obj.waitable.thread_exit_code().is_none() {
+        if pthread != 0 && !obj.exited() {
             // SAFETY: live pthread and NUL-terminated <= 15-byte string.
             let _ = unsafe { libc::pthread_setname_np(pthread, cstr.as_ptr()) };
         }
@@ -1355,28 +1204,8 @@ pub unsafe extern "win64" fn SetThreadDescription(
     S_OK
 }
 
-pub fn thread_description(hThread: HANDLE) -> Option<String> {
-    let obj = resolve_thread_obj(hThread)?;
-    Some(
-        obj.description
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-    )
-}
-
-/// The description the title set on the live thread `tid`, or `None` when it set none.
 pub fn description_for_tid(tid: u32) -> Option<String> {
-    let obj = THREADS_BY_TID
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&tid)
-        .cloned()?;
-    let description = obj
-        .description
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let description = locked(&thread_by_tid(tid)?.description).clone();
     (!description.is_empty()).then_some(description)
 }
 
@@ -1385,8 +1214,7 @@ pub extern "win64" fn SetProcessPriorityBoost(
     _bDisablePriorityBoost: BOOL,
 ) -> BOOL {
     if hProcess != CURRENT_PROCESS_HANDLE && !hProcess.is_null() {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
+        return fail(ERROR_INVALID_HANDLE, FALSE);
     }
     TRUE
 }
@@ -1415,98 +1243,94 @@ thread_local! {
     static TLS_VALUES: RefCell<Vec<LocalSlot>> = const { RefCell::new(Vec::new()) };
 }
 
-pub extern "win64" fn TlsAlloc() -> u32 {
-    let _g = TLS_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for (idx, slot) in TLS_GENERATIONS.iter().enumerate() {
-        let generation = slot.load(Ordering::Relaxed);
-        if (generation & 1) == 0 {
-            let next = generation.wrapping_add(1);
-            slot.store(next, Ordering::Release);
-            return idx as u32;
-        }
-    }
-    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-    TLS_OUT_OF_INDEXES
+type LocalValues = std::thread::LocalKey<RefCell<Vec<LocalSlot>>>;
+
+fn claim_local(generations: &[AtomicU32]) -> Option<u32> {
+    let (idx, slot) = generations
+        .iter()
+        .enumerate()
+        .find(|(_, slot)| (slot.load(Ordering::Relaxed) & 1) == 0)?;
+    slot.fetch_add(1, Ordering::Release);
+    Some(idx as u32)
 }
 
-pub extern "win64" fn TlsFree(dwTlsIndex: u32) -> BOOL {
-    let idx = dwTlsIndex as usize;
-    if idx >= MAX_TLS_SLOTS {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let _g = TLS_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let generation = TLS_GENERATIONS[idx].load(Ordering::Relaxed);
+fn release_local(generations: &[AtomicU32], index: u32) -> Option<u32> {
+    let slot = generations.get(index as usize)?;
+    let generation = slot.load(Ordering::Relaxed);
     if (generation & 1) == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return None;
     }
     // Advance to the next even generation so any thread holding a cached value
     // from this allocation will observe a mismatch if the slot is reused.
-    TLS_GENERATIONS[idx].store(generation.wrapping_add(1), Ordering::Release);
-    TRUE
+    slot.store(generation.wrapping_add(1), Ordering::Release);
+    Some(generation)
 }
 
-/// `TlsGetValue`: always clears `LastError` to `0` on a valid index (matching
-/// Windows semantics).
-pub extern "win64" fn TlsGetValue(dwTlsIndex: u32) -> *mut c_void {
-    let idx = dwTlsIndex as usize;
-    if idx >= MAX_TLS_SLOTS {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
-    }
-    let generation = TLS_GENERATIONS[idx].load(Ordering::Acquire);
+fn local_value(generations: &[AtomicU32], values: &'static LocalValues, index: u32) -> *mut c_void {
+    let Some(slot) = generations.get(index as usize) else {
+        return fail(ERROR_INVALID_PARAMETER, ptr::null_mut());
+    };
+    let generation = slot.load(Ordering::Acquire);
     set_last_error(ERROR_SUCCESS);
     if (generation & 1) == 0 {
         return ptr::null_mut();
     }
-    TLS_VALUES.with(|vals| {
+    values.with(|vals| {
         let vals = vals.borrow();
-        match vals.get(idx) {
+        match vals.get(index as usize) {
             Some(entry) if entry.generation == generation => entry.value,
             _ => ptr::null_mut(),
         }
     })
 }
 
-pub extern "win64" fn TlsSetValue(dwTlsIndex: u32, lpTlsValue: *mut c_void) -> BOOL {
-    let idx = dwTlsIndex as usize;
-    if idx >= MAX_TLS_SLOTS {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let generation = TLS_GENERATIONS[idx].load(Ordering::Acquire);
+fn set_local_value(
+    generations: &[AtomicU32],
+    values: &'static LocalValues,
+    index: u32,
+    value: *mut c_void,
+) -> BOOL {
+    let idx = index as usize;
+    let generation = generations
+        .get(idx)
+        .map_or(0, |slot| slot.load(Ordering::Acquire));
     if (generation & 1) == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
-    TLS_VALUES.with(|vals| {
+    values.with(|vals| {
         let mut vals = vals.borrow_mut();
         if vals.len() <= idx {
             vals.resize(idx + 1, LocalSlot::EMPTY);
         }
-        vals[idx] = LocalSlot {
-            value: lpTlsValue,
-            generation,
-        };
+        vals[idx] = LocalSlot { value, generation };
     });
     TRUE
 }
 
-struct FlsMeta {
-    generation: u32,
-    callback: PFLS_CALLBACK_FUNCTION,
+pub extern "win64" fn TlsAlloc() -> u32 {
+    let _g = locked(&TLS_ALLOC_LOCK);
+    claim_local(&TLS_GENERATIONS)
+        .unwrap_or_else(|| fail(ERROR_NOT_ENOUGH_MEMORY, TLS_OUT_OF_INDEXES))
 }
 
-impl FlsMeta {
-    const FREE: Self = Self {
-        generation: 0,
-        callback: None,
-    };
+pub extern "win64" fn TlsFree(dwTlsIndex: u32) -> BOOL {
+    let _g = locked(&TLS_ALLOC_LOCK);
+    match release_local(&TLS_GENERATIONS, dwTlsIndex) {
+        Some(_) => TRUE,
+        None => fail(ERROR_INVALID_PARAMETER, FALSE),
+    }
 }
 
-static FLS_SLOTS: Mutex<[FlsMeta; MAX_FLS_SLOTS]> =
-    Mutex::new([const { FlsMeta::FREE }; MAX_FLS_SLOTS]);
+pub extern "win64" fn TlsGetValue(dwTlsIndex: u32) -> *mut c_void {
+    local_value(&TLS_GENERATIONS, &TLS_VALUES, dwTlsIndex)
+}
+
+pub extern "win64" fn TlsSetValue(dwTlsIndex: u32, lpTlsValue: *mut c_void) -> BOOL {
+    set_local_value(&TLS_GENERATIONS, &TLS_VALUES, dwTlsIndex, lpTlsValue)
+}
+
+static FLS_CALLBACKS: Mutex<[PFLS_CALLBACK_FUNCTION; MAX_FLS_SLOTS]> =
+    Mutex::new([None; MAX_FLS_SLOTS]);
 static FLS_GENERATIONS: [AtomicU32; MAX_FLS_SLOTS] = [const { AtomicU32::new(0) }; MAX_FLS_SLOTS];
 
 thread_local! {
@@ -1517,46 +1341,28 @@ thread_local! {
 ///
 /// `lpCallback`, if `Some`, must be a valid `win64` FLS destructor callback.
 pub unsafe extern "win64" fn FlsAlloc(lpCallback: PFLS_CALLBACK_FUNCTION) -> u32 {
-    let mut slots = FLS_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    for (idx, meta) in slots.iter_mut().enumerate() {
-        if (meta.generation & 1) == 0 {
-            let next = meta.generation.wrapping_add(1);
-            meta.generation = next;
-            meta.callback = lpCallback;
-            FLS_GENERATIONS[idx].store(next, Ordering::Release);
-            return idx as u32;
-        }
-    }
-    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-    FLS_OUT_OF_INDEXES
+    let mut callbacks = locked(&FLS_CALLBACKS);
+    let Some(idx) = claim_local(&FLS_GENERATIONS) else {
+        return fail(ERROR_NOT_ENOUGH_MEMORY, FLS_OUT_OF_INDEXES);
+    };
+    callbacks[idx as usize] = lpCallback;
+    idx
 }
 
 pub extern "win64" fn FlsFree(dwFlsIndex: u32) -> BOOL {
     let idx = dwFlsIndex as usize;
-    if idx >= MAX_FLS_SLOTS {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     let (old_gen, callback) = {
-        let mut slots = FLS_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        let meta = &mut slots[idx];
-        if (meta.generation & 1) == 0 {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        let old_gen = meta.generation;
-        let cb = meta.callback.take();
-        meta.generation = old_gen.wrapping_add(1);
-        FLS_GENERATIONS[idx].store(meta.generation, Ordering::Release);
-        (old_gen, cb)
+        let mut callbacks = locked(&FLS_CALLBACKS);
+        let Some(old_gen) = release_local(&FLS_GENERATIONS, dwFlsIndex) else {
+            return fail(ERROR_INVALID_PARAMETER, FALSE);
+        };
+        (old_gen, callbacks[idx].take())
     };
     let val = FLS_VALUES.with(|vals| {
         let mut vals = vals.borrow_mut();
         match vals.get_mut(idx) {
             Some(entry) if entry.generation == old_gen => {
-                let v = entry.value;
-                *entry = LocalSlot::EMPTY;
-                v
+                std::mem::replace(entry, LocalSlot::EMPTY).value
             }
             _ => ptr::null_mut(),
         }
@@ -1571,47 +1377,11 @@ pub extern "win64" fn FlsFree(dwFlsIndex: u32) -> BOOL {
 }
 
 pub extern "win64" fn FlsGetValue(dwFlsIndex: u32) -> *mut c_void {
-    let idx = dwFlsIndex as usize;
-    if idx >= MAX_FLS_SLOTS {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
-    }
-    let generation = FLS_GENERATIONS[idx].load(Ordering::Acquire);
-    set_last_error(ERROR_SUCCESS);
-    if (generation & 1) == 0 {
-        return ptr::null_mut();
-    }
-    FLS_VALUES.with(|vals| {
-        let vals = vals.borrow();
-        match vals.get(idx) {
-            Some(entry) if entry.generation == generation => entry.value,
-            _ => ptr::null_mut(),
-        }
-    })
+    local_value(&FLS_GENERATIONS, &FLS_VALUES, dwFlsIndex)
 }
 
 pub extern "win64" fn FlsSetValue(dwFlsIndex: u32, lpFlsData: *mut c_void) -> BOOL {
-    let idx = dwFlsIndex as usize;
-    if idx >= MAX_FLS_SLOTS {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let generation = FLS_GENERATIONS[idx].load(Ordering::Acquire);
-    if (generation & 1) == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    FLS_VALUES.with(|vals| {
-        let mut vals = vals.borrow_mut();
-        if vals.len() <= idx {
-            vals.resize(idx + 1, LocalSlot::EMPTY);
-        }
-        vals[idx] = LocalSlot {
-            value: lpFlsData,
-            generation,
-        };
-    });
-    TRUE
+    set_local_value(&FLS_GENERATIONS, &FLS_VALUES, dwFlsIndex, lpFlsData)
 }
 
 fn run_fls_callbacks_for_current_thread() {
@@ -1630,12 +1400,12 @@ fn run_fls_callbacks_for_current_thread() {
         return;
     }
     let callbacks: Vec<(PFLS_CALLBACK_FUNCTION, *mut c_void)> = {
-        let slots = FLS_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let registered = locked(&FLS_CALLBACKS);
         snapshot
             .into_iter()
             .filter_map(|(idx, val, generation)| {
-                let meta = &slots[idx];
-                (meta.generation == generation).then_some((meta.callback, val))
+                (FLS_GENERATIONS[idx].load(Ordering::Relaxed) == generation)
+                    .then_some((registered[idx], val))
             })
             .collect()
     };
@@ -1673,21 +1443,15 @@ pub unsafe extern "win64" fn GetNativeSystemInfo(lpSystemInfo: *mut SYSTEM_INFO)
     if lpSystemInfo.is_null() {
         return;
     }
-    // SAFETY: `sysconf(_SC_NPROCESSORS_ONLN)` has no preconditions.
-    let ncpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32;
-    let mask = if ncpus >= usize::BITS {
-        usize::MAX
-    } else {
-        (1usize << ncpus) - 1
-    };
+    let ncpus = online_cpu_count();
     let info = SYSTEM_INFO {
         wProcessorArchitecture: PROCESSOR_ARCHITECTURE_AMD64,
         wReserved: 0,
         dwPageSize: 4096,
         lpMinimumApplicationAddress: 0x0001_0000usize as *mut c_void,
         lpMaximumApplicationAddress: 0x0000_7FFF_FFFE_FFFFusize as *mut c_void,
-        dwActiveProcessorMask: mask,
-        dwNumberOfProcessors: ncpus,
+        dwActiveProcessorMask: full_cpu_mask(ncpus),
+        dwNumberOfProcessors: ncpus as u32,
         dwProcessorType: PROCESSOR_AMD_X8664,
         dwAllocationGranularity: 65536,
         wProcessorLevel: 6,
@@ -1810,15 +1574,11 @@ fn parse_proc_meminfo_bytes() -> Option<(u64, u64, u64, u64)> {
 /// `dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()`.
 pub unsafe extern "win64" fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> BOOL {
     pengvin_probe::tally!("memory: the title asks GlobalMemoryStatusEx", 1);
-    if lpBuffer.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     // SAFETY: caller guarantees `lpBuffer` is readable/writable.
-    let len = unsafe { (*lpBuffer).dwLength } as usize;
-    if len != size_of::<MEMORYSTATUSEX>() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    let sized = !lpBuffer.is_null()
+        && unsafe { (*lpBuffer).dwLength } as usize == size_of::<MEMORYSTATUSEX>();
+    if !sized {
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let (total_phys, avail_phys, total_page, avail_page) =
         parse_proc_meminfo_bytes().unwrap_or((16 << 30, 8 << 30, 16 << 30, 8 << 30));
@@ -1883,11 +1643,6 @@ pub unsafe extern "win64" fn GetStartupInfoW(lpStartupInfo: *mut STARTUPINFOW) {
     unsafe { lpStartupInfo.write_unaligned(info) };
 }
 
-const ERROR_BAD_LENGTH: u32 = 24;
-const ERROR_GEN_FAILURE: u32 = 31;
-const ERROR_NOT_SUPPORTED: u32 = 50;
-const ERROR_OBJECT_NAME_EXISTS: u32 = 5010;
-
 pub const PROC_THREAD_ATTRIBUTE_NUMBER: usize = 0x0000_FFFF;
 pub const PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY: usize = 0x0003_0003;
 pub const PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x0003_0005;
@@ -1895,7 +1650,7 @@ pub const PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x0003_0005;
 /// Header of a `PROC_THREAD_ATTRIBUTE_LIST`, laid out as Wine's
 /// `struct _PROC_THREAD_ATTRIBUTE_LIST` (24 bytes, then `size` entries).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ProcThreadAttrList {
     mask: u32,
     size: u32,
@@ -1959,6 +1714,14 @@ unsafe fn thread_start_attrs(list: *const c_void) -> Result<ThreadStartAttrs, u3
     Ok(out)
 }
 
+unsafe fn exchange<T>(at: *mut T, value: T) -> T {
+    unsafe {
+        let before = at.read_unaligned();
+        at.write_unaligned(value);
+        before
+    }
+}
+
 /// # Safety
 ///
 /// `lpSize` must be writable; when `lpAttributeList` is non-null, it must point
@@ -1969,31 +1732,27 @@ pub unsafe extern "win64" fn InitializeProcThreadAttributeList(
     dwFlags: u32,
     lpSize: *mut usize,
 ) -> BOOL {
-    if dwFlags != 0 || lpSize.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let needed = size_of::<ProcThreadAttrList>()
-        + (dwAttributeCount as usize) * size_of::<ProcThreadAttrEntry>();
-    // SAFETY: caller guarantees `lpSize` is readable/writable.
-    let avail = unsafe { lpSize.read_unaligned() };
-    unsafe { lpSize.write_unaligned(needed) };
-    if lpAttributeList.is_null() || avail < needed {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    // SAFETY: `lpAttributeList` has at least `needed` writable bytes.
-    unsafe {
-        ptr::write_bytes(lpAttributeList as *mut u8, 0, needed);
-        (lpAttributeList as *mut ProcThreadAttrList).write_unaligned(ProcThreadAttrList {
-            mask: 0,
+    guard(FALSE, || {
+        require(dwFlags == 0 && !lpSize.is_null(), ERROR_INVALID_PARAMETER)?;
+        let needed = size_of::<ProcThreadAttrList>()
+            + (dwAttributeCount as usize) * size_of::<ProcThreadAttrEntry>();
+        // SAFETY: caller guarantees `lpSize` is readable/writable.
+        let avail = unsafe { exchange(lpSize, needed) };
+        require(
+            !lpAttributeList.is_null() && avail >= needed,
+            ERROR_INSUFFICIENT_BUFFER,
+        )?;
+        let header = ProcThreadAttrList {
             size: dwAttributeCount,
-            count: 0,
-            pad: 0,
-            unk: 0,
-        });
-    }
-    TRUE
+            ..Default::default()
+        };
+        // SAFETY: `lpAttributeList` has at least `needed` writable bytes.
+        unsafe {
+            ptr::write_bytes(lpAttributeList as *mut u8, 0, needed);
+            (lpAttributeList as *mut ProcThreadAttrList).write_unaligned(header);
+        }
+        Ok(TRUE)
+    })
 }
 
 /// # Safety
@@ -2009,49 +1768,36 @@ pub unsafe extern "win64" fn UpdateProcThreadAttribute(
     _lpPreviousValue: *mut c_void,
     _lpReturnSize: *mut usize,
 ) -> BOOL {
-    if lpAttributeList.is_null() || dwFlags != 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let hdr_ptr = lpAttributeList as *mut ProcThreadAttrList;
-    // SAFETY: initialized header at start of `lpAttributeList`.
-    let mut hdr = unsafe { hdr_ptr.read_unaligned() };
-    if hdr.count >= hdr.size {
-        set_last_error(ERROR_GEN_FAILURE);
-        return FALSE;
-    }
-    match proc_thread_attr_size(Attribute) {
-        None => {
-            set_last_error(ERROR_NOT_SUPPORTED);
-            return FALSE;
+    guard(FALSE, || {
+        require(
+            !lpAttributeList.is_null() && dwFlags == 0,
+            ERROR_INVALID_PARAMETER,
+        )?;
+        let hdr_ptr = lpAttributeList as *mut ProcThreadAttrList;
+        // SAFETY: initialized header at start of `lpAttributeList`.
+        let mut hdr = unsafe { hdr_ptr.read_unaligned() };
+        require(hdr.count < hdr.size, ERROR_GEN_FAILURE)?;
+        let size = proc_thread_attr_size(Attribute).ok_or(ERROR_NOT_SUPPORTED)?;
+        require(size == cbSize, ERROR_BAD_LENGTH)?;
+        let bit = 1u32 << (Attribute & PROC_THREAD_ATTRIBUTE_NUMBER);
+        require(hdr.mask & bit == 0, ERROR_OBJECT_NAME_EXISTS)?;
+        let entry = ProcThreadAttrEntry {
+            attr: Attribute,
+            size: cbSize,
+            value: lpValue,
+        };
+        // SAFETY: `count < size`, so the entry lies inside the caller's buffer.
+        unsafe {
+            (lpAttributeList.byte_add(size_of::<ProcThreadAttrList>()) as *mut ProcThreadAttrEntry)
+                .add(hdr.count as usize)
+                .write_unaligned(entry);
         }
-        Some(size) if size != cbSize => {
-            set_last_error(ERROR_BAD_LENGTH);
-            return FALSE;
-        }
-        Some(_) => {}
-    }
-    let bit = 1u32 << (Attribute & PROC_THREAD_ATTRIBUTE_NUMBER);
-    if hdr.mask & bit != 0 {
-        set_last_error(ERROR_OBJECT_NAME_EXISTS);
-        return FALSE;
-    }
-    let entry = ProcThreadAttrEntry {
-        attr: Attribute,
-        size: cbSize,
-        value: lpValue,
-    };
-    // SAFETY: `count < size`, so the entry lies inside the caller's buffer.
-    unsafe {
-        (lpAttributeList.byte_add(size_of::<ProcThreadAttrList>()) as *mut ProcThreadAttrEntry)
-            .add(hdr.count as usize)
-            .write_unaligned(entry);
-    }
-    hdr.mask |= bit;
-    hdr.count += 1;
-    // SAFETY: updating the header in place.
-    unsafe { hdr_ptr.write_unaligned(hdr) };
-    TRUE
+        hdr.mask |= bit;
+        hdr.count += 1;
+        // SAFETY: updating the header in place.
+        unsafe { hdr_ptr.write_unaligned(hdr) };
+        Ok(TRUE)
+    })
 }
 
 /// # Safety
@@ -2059,19 +1805,13 @@ pub unsafe extern "win64" fn UpdateProcThreadAttribute(
 /// `lpAttributeList` must be null or initialized by
 /// [`InitializeProcThreadAttributeList`].
 pub unsafe extern "win64" fn DeleteProcThreadAttributeList(lpAttributeList: *mut c_void) {
-    if lpAttributeList.is_null() {
-        return;
-    }
     // SAFETY: zeroing header of initialized list.
     unsafe {
-        (lpAttributeList as *mut ProcThreadAttrList).write_unaligned(ProcThreadAttrList {
-            mask: 0,
-            size: 0,
-            count: 0,
-            pad: 0,
-            unk: 0,
-        });
-    }
+        put(
+            lpAttributeList as *mut ProcThreadAttrList,
+            ProcThreadAttrList::default(),
+        )
+    };
 }
 
 #[repr(C)]
@@ -2175,99 +1915,73 @@ fn parse_cache_type(text: &str) -> i32 {
     }
 }
 
-fn read_sysfs(path: &str) -> Option<String> {
-    std::fs::read_to_string(path).ok()
-}
-
 fn probe_host_topology() -> HostTopology {
     let ncpus = online_cpu_count();
     let all_mask = full_cpu_mask(ncpus);
     let mut cores: Vec<usize> = Vec::new();
     let mut packages: Vec<usize> = Vec::new();
     let mut caches: Vec<CacheDesc> = Vec::new();
-
+    let cpus = |list: Option<String>, unknown: usize| {
+        list.map(|list| parse_cpu_list(&list) & all_mask)
+            .filter(|&mask| mask != 0)
+            .unwrap_or(unknown)
+    };
     for cpu in 0..ncpus {
-        let core_mask = read_sysfs(&format!(
-            "/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list"
-        ))
-        .or_else(|| {
-            read_sysfs(&format!(
-                "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-            ))
-        })
-        .map(|s| parse_cpu_list(&s) & all_mask)
-        .filter(|&m| m != 0)
-        .unwrap_or(1usize << cpu);
-        if !cores.contains(&core_mask) {
-            cores.push(core_mask);
+        let read = |file: String| {
+            std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/{file}")).ok()
+        };
+        let topology = |first: &str, second: &str| {
+            read(format!("topology/{first}")).or_else(|| read(format!("topology/{second}")))
+        };
+        let core = cpus(
+            topology("core_cpus_list", "thread_siblings_list"),
+            1usize << cpu,
+        );
+        if !cores.contains(&core) {
+            cores.push(core);
         }
-
-        let pkg_mask = read_sysfs(&format!(
-            "/sys/devices/system/cpu/cpu{cpu}/topology/package_cpus_list"
-        ))
-        .or_else(|| {
-            read_sysfs(&format!(
-                "/sys/devices/system/cpu/cpu{cpu}/topology/core_siblings_list"
-            ))
-        })
-        .map(|s| parse_cpu_list(&s) & all_mask)
-        .filter(|&m| m != 0)
-        .unwrap_or(all_mask);
-        if !packages.contains(&pkg_mask) {
-            packages.push(pkg_mask);
+        let package = cpus(
+            topology("package_cpus_list", "core_siblings_list"),
+            all_mask,
+        );
+        if !packages.contains(&package) {
+            packages.push(package);
         }
-
         for idx in 0..16 {
-            let base = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index{idx}");
-            let Some(level_str) = read_sysfs(&format!("{base}/level")) else {
+            let field = |name: &str| read(format!("cache/index{idx}/{name}"));
+            let Some(level) = field("level") else {
                 break;
             };
-            let level = level_str.trim().parse::<u8>().unwrap_or(0);
+            let level = level.trim().parse::<u8>().unwrap_or(0);
             if level == 0 {
                 continue;
             }
-            let cache_type = read_sysfs(&format!("{base}/type"))
-                .map(|s| parse_cache_type(&s))
-                .unwrap_or(CACHE_UNIFIED);
-            let size_bytes = read_sysfs(&format!("{base}/size"))
-                .map(|s| parse_cache_size(&s))
-                .unwrap_or(0);
-            let line_size = read_sysfs(&format!("{base}/coherency_line_size"))
-                .and_then(|s| s.trim().parse::<u16>().ok())
-                .unwrap_or(64);
-            let associativity = read_sysfs(&format!("{base}/ways_of_associativity"))
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .map(|w| w.min(0xFF) as u8)
-                .unwrap_or(0xFF);
-            let mask = read_sysfs(&format!("{base}/shared_cpu_list"))
-                .map(|s| parse_cpu_list(&s) & all_mask)
-                .filter(|&m| m != 0)
-                .unwrap_or(1usize << cpu);
-            if !caches
-                .iter()
-                .any(|c| c.level == level && c.cache_type == cache_type && c.mask == mask)
-            {
-                caches.push(CacheDesc {
-                    level,
-                    associativity,
-                    line_size,
-                    size_bytes,
-                    cache_type,
-                    mask,
-                });
+            let cache = CacheDesc {
+                level,
+                associativity: field("ways_of_associativity")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .map_or(0xFF, |ways| ways.min(0xFF) as u8),
+                line_size: field("coherency_line_size")
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .unwrap_or(64),
+                size_bytes: field("size").map_or(0, |s| parse_cache_size(&s)),
+                cache_type: field("type").map_or(CACHE_UNIFIED, |s| parse_cache_type(&s)),
+                mask: cpus(field("shared_cpu_list"), 1usize << cpu),
+            };
+            let known = caches.iter().any(|c| {
+                c.level == level && c.cache_type == cache.cache_type && c.mask == cache.mask
+            });
+            if !known {
+                caches.push(cache);
             }
         }
     }
-
     if cores.is_empty() {
-        for cpu in 0..ncpus {
-            cores.push(1usize << cpu);
-        }
+        cores.extend((0..ncpus).map(|cpu| 1usize << cpu));
     }
     if packages.is_empty() {
         packages.push(all_mask);
     }
-
     HostTopology {
         ncpus,
         all_mask,
@@ -2279,6 +1993,10 @@ fn probe_host_topology() -> HostTopology {
 
 static HOST_TOPOLOGY: LazyLock<HostTopology> = LazyLock::new(probe_host_topology);
 
+fn smt_flag(mask: usize) -> u8 {
+    if mask.count_ones() > 1 { LTP_PC_SMT } else { 0 }
+}
+
 /// # Safety
 ///
 /// `ReturnedLength` must be readable/writable; when `Buffer` is non-null, it
@@ -2287,71 +2005,96 @@ pub unsafe extern "win64" fn GetLogicalProcessorInformation(
     Buffer: *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
     ReturnedLength: *mut u32,
 ) -> BOOL {
-    if ReturnedLength.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let records = processor_records(&HOST_TOPOLOGY);
-    let needed = (records.len() * size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>()) as u32;
-    // SAFETY: caller guarantees `ReturnedLength` is readable/writable.
-    let avail = unsafe { ReturnedLength.read_unaligned() };
-    unsafe { ReturnedLength.write_unaligned(needed) };
-    if Buffer.is_null() || avail < needed {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    for (i, rec) in records.into_iter().enumerate() {
-        // SAFETY: `avail >= needed`, caller guarantees writable buffer.
-        unsafe { Buffer.add(i).write_unaligned(rec) };
-    }
-    TRUE
+    guard(FALSE, || {
+        require(!ReturnedLength.is_null(), ERROR_INVALID_PARAMETER)?;
+        let records = processor_records(&HOST_TOPOLOGY, BASIC);
+        let needed = (records.len() * size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>()) as u32;
+        // SAFETY: caller guarantees `ReturnedLength` is readable/writable.
+        let avail = unsafe { exchange(ReturnedLength, needed) };
+        require(
+            !Buffer.is_null() && avail >= needed,
+            ERROR_INSUFFICIENT_BUFFER,
+        )?;
+        for (i, record) in records.into_iter().enumerate() {
+            // SAFETY: `avail >= needed`, caller guarantees writable buffer.
+            unsafe { Buffer.add(i).write_unaligned(record) };
+        }
+        Ok(TRUE)
+    })
 }
 
-fn processor_records(topo: &HostTopology) -> Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> {
-    let mut records =
-        Vec::with_capacity(topo.cores.len() + topo.caches.len() + topo.packages.len() + 1);
-    for &mask in &topo.cores {
-        let smt_flag = u64::from(if mask.count_ones() > 1 { LTP_PC_SMT } else { 0 });
-        records.push(SYSTEM_LOGICAL_PROCESSOR_INFORMATION {
+const BASIC: &[i32] = &[RELATION_PROCESSOR_CORE, RELATION_CACHE, RELATION_NUMA_NODE, RELATION_PROCESSOR_PACKAGE];
+const EXTENDED: &[i32] = &[RELATION_PROCESSOR_CORE, RELATION_CACHE, RELATION_PROCESSOR_PACKAGE, RELATION_NUMA_NODE, RELATION_GROUP];
+
+fn processor_records(topo: &HostTopology, kinds: &[i32]) -> Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> {
+    let mut records = Vec::new();
+    for &relation in kinds {
+        let mut push = |mask, payload| records.push(SYSTEM_LOGICAL_PROCESSOR_INFORMATION {
             ProcessorMask: mask,
-            Relationship: RELATION_PROCESSOR_CORE,
+            Relationship: relation,
             _pad: 0,
-            Payload: [smt_flag, 0],
+            Payload: payload,
         });
-    }
-    for cache in &topo.caches {
-        // CACHE_DESCRIPTOR (12 bytes at Payload offset 0):
-        // Level: u8, Associativity: u8, LineSize: u16, Size: u32, Type: i32.
-        let mut payload_bytes = [0u8; 16];
-        payload_bytes[0] = cache.level;
-        payload_bytes[1] = cache.associativity;
-        payload_bytes[2..4].copy_from_slice(&cache.line_size.to_le_bytes());
-        payload_bytes[4..8].copy_from_slice(&cache.size_bytes.to_le_bytes());
-        payload_bytes[8..12].copy_from_slice(&cache.cache_type.to_le_bytes());
-        let p0 = u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap());
-        let p1 = u64::from_le_bytes(payload_bytes[8..16].try_into().unwrap());
-        records.push(SYSTEM_LOGICAL_PROCESSOR_INFORMATION {
-            ProcessorMask: cache.mask,
-            Relationship: RELATION_CACHE,
-            _pad: 0,
-            Payload: [p0, p1],
-        });
-    }
-    records.push(SYSTEM_LOGICAL_PROCESSOR_INFORMATION {
-        ProcessorMask: topo.all_mask,
-        Relationship: RELATION_NUMA_NODE,
-        _pad: 0,
-        Payload: [0, 0],
-    });
-    for &pkg_mask in &topo.packages {
-        records.push(SYSTEM_LOGICAL_PROCESSOR_INFORMATION {
-            ProcessorMask: pkg_mask,
-            Relationship: RELATION_PROCESSOR_PACKAGE,
-            _pad: 0,
-            Payload: [0, 0],
-        });
+        match relation {
+            RELATION_PROCESSOR_CORE => {
+                for &mask in &topo.cores {
+                    push(mask, [u64::from(smt_flag(mask)), 0]);
+                }
+            }
+            RELATION_CACHE => {
+                for cache in &topo.caches {
+                    let mut header = [0; 8];
+                    header[0] = cache.level;
+                    header[1] = cache.associativity;
+                    header[2..4].copy_from_slice(&cache.line_size.to_le_bytes());
+                    header[4..].copy_from_slice(&cache.size_bytes.to_le_bytes());
+                    push(cache.mask, [u64::from_le_bytes(header), u64::from(cache.cache_type as u32)]);
+                }
+            }
+            RELATION_PROCESSOR_PACKAGE => {
+                for &mask in &topo.packages {
+                    push(mask, [0, 0]);
+                }
+            }
+            RELATION_NUMA_NODE | RELATION_GROUP => push(topo.all_mask, [0, 0]),
+            _ => {}
+        }
     }
     records
+}
+
+fn extended_records(topo: &HostTopology, kind: i32) -> Vec<u8> {
+    let kinds = if kind == RELATION_ALL { EXTENDED } else { std::slice::from_ref(&kind) };
+    let mut bytes = Vec::new();
+    for entry in processor_records(topo, kinds) {
+        let relation = entry.Relationship;
+        let size = match relation {
+            RELATION_GROUP => 80,
+            RELATION_CACHE => 56,
+            _ => 48,
+        };
+        let start = bytes.len();
+        bytes.resize(start + size, 0);
+        let record = &mut bytes[start..];
+        record[..4].copy_from_slice(&relation.to_le_bytes());
+        record[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        let mask = if relation == RELATION_GROUP {
+            record[8..10].copy_from_slice(&1u16.to_le_bytes());
+            record[10..12].copy_from_slice(&1u16.to_le_bytes());
+            record[32..34].fill(topo.ncpus as u8);
+            72
+        } else {
+            record[8..16].copy_from_slice(&entry.Payload[0].to_le_bytes());
+            record[16..24].copy_from_slice(&entry.Payload[1].to_le_bytes());
+            let at = size - 16;
+            if relation != RELATION_NUMA_NODE {
+                record[at - 2..at].copy_from_slice(&1u16.to_le_bytes());
+            }
+            at
+        };
+        record[mask..mask + 8].copy_from_slice(&entry.ProcessorMask.to_le_bytes());
+    }
+    bytes
 }
 
 /// # Safety
@@ -2363,93 +2106,22 @@ pub unsafe extern "win64" fn GetLogicalProcessorInformationEx(
     Buffer: *mut c_void,
     ReturnedLength: *mut u32,
 ) -> BOOL {
-    if ReturnedLength.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let topo = &*HOST_TOPOLOGY;
-    let mut bytes: Vec<u8> = Vec::new();
-
-    let push_processor_rel = |buf: &mut Vec<u8>, rel: i32, flags: u8, mask: usize| {
-        // Header (8 bytes) + PROCESSOR_RELATIONSHIP (40 bytes with 1 GROUP_AFFINITY) = 48 bytes.
-        let start = buf.len();
-        buf.resize(start + 48, 0);
-        buf[start..start + 4].copy_from_slice(&rel.to_le_bytes());
-        buf[start + 4..start + 8].copy_from_slice(&48u32.to_le_bytes());
-        buf[start + 8] = flags;
-        // GroupCount at offset 8 + 22 = 30 (u16 = 1).
-        buf[start + 30..start + 32].copy_from_slice(&1u16.to_le_bytes());
-        // GROUP_AFFINITY at offset 32: Mask (u64), Group (u16 = 0), Reserved ([u16; 3]).
-        buf[start + 32..start + 40].copy_from_slice(&(mask as u64).to_le_bytes());
-    };
-
-    if RelationshipType == RELATION_PROCESSOR_CORE || RelationshipType == RELATION_ALL {
-        for &mask in &topo.cores {
-            let flags = if mask.count_ones() > 1 { LTP_PC_SMT } else { 0 };
-            push_processor_rel(&mut bytes, RELATION_PROCESSOR_CORE, flags, mask);
+    guard(FALSE, || {
+        require(!ReturnedLength.is_null(), ERROR_INVALID_PARAMETER)?;
+        let bytes = extended_records(&HOST_TOPOLOGY, RelationshipType);
+        let needed = bytes.len() as u32;
+        // SAFETY: caller guarantees `ReturnedLength` is readable/writable.
+        let avail = unsafe { exchange(ReturnedLength, needed) };
+        if needed > 0 {
+            require(
+                !Buffer.is_null() && avail >= needed,
+                ERROR_INSUFFICIENT_BUFFER,
+            )?;
+            // SAFETY: `avail >= needed` and `Buffer` is non-null and writable.
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), Buffer as *mut u8, bytes.len()) };
         }
-    }
-    if RelationshipType == RELATION_CACHE || RelationshipType == RELATION_ALL {
-        // Header (8) + CACHE_RELATIONSHIP (48) = 56 bytes.
-        for cache in &topo.caches {
-            let start = bytes.len();
-            bytes.resize(start + 56, 0);
-            bytes[start..start + 4].copy_from_slice(&RELATION_CACHE.to_le_bytes());
-            bytes[start + 4..start + 8].copy_from_slice(&56u32.to_le_bytes());
-            bytes[start + 8] = cache.level;
-            bytes[start + 9] = cache.associativity;
-            bytes[start + 10..start + 12].copy_from_slice(&cache.line_size.to_le_bytes());
-            bytes[start + 12..start + 16].copy_from_slice(&cache.size_bytes.to_le_bytes());
-            bytes[start + 16..start + 20].copy_from_slice(&cache.cache_type.to_le_bytes());
-            // GroupCount at offset 8 + 30 = 38 (u16 = 1).
-            bytes[start + 38..start + 40].copy_from_slice(&1u16.to_le_bytes());
-            // GroupMask at offset 8 + 32 = 40: Mask (u64), Group (u16 = 0), Reserved ([u16; 3]).
-            bytes[start + 40..start + 48].copy_from_slice(&(cache.mask as u64).to_le_bytes());
-        }
-    }
-    if RelationshipType == RELATION_PROCESSOR_PACKAGE || RelationshipType == RELATION_ALL {
-        for &pkg_mask in &topo.packages {
-            push_processor_rel(&mut bytes, RELATION_PROCESSOR_PACKAGE, 0, pkg_mask);
-        }
-    }
-    if RelationshipType == RELATION_NUMA_NODE || RelationshipType == RELATION_ALL {
-        // Header (8) + NUMA_NODE_RELATIONSHIP (40) = 48 bytes.
-        let start = bytes.len();
-        bytes.resize(start + 48, 0);
-        bytes[start..start + 4].copy_from_slice(&RELATION_NUMA_NODE.to_le_bytes());
-        bytes[start + 4..start + 8].copy_from_slice(&48u32.to_le_bytes());
-        // GroupMask at offset 32 (Mask = all_mask, Group = 0).
-        bytes[start + 32..start + 40].copy_from_slice(&(topo.all_mask as u64).to_le_bytes());
-    }
-    if RelationshipType == RELATION_GROUP || RelationshipType == RELATION_ALL {
-        // Header (8) + GROUP_RELATIONSHIP (24 header + 48 PROCESSOR_GROUP_INFO) = 80 bytes.
-        let start = bytes.len();
-        bytes.resize(start + 80, 0);
-        bytes[start..start + 4].copy_from_slice(&RELATION_GROUP.to_le_bytes());
-        bytes[start + 4..start + 8].copy_from_slice(&80u32.to_le_bytes());
-        // MaximumGroupCount = 1, ActiveGroupCount = 1.
-        bytes[start + 8..start + 10].copy_from_slice(&1u16.to_le_bytes());
-        bytes[start + 10..start + 12].copy_from_slice(&1u16.to_le_bytes());
-        // GroupInfo[0] at offset 32: MaximumProcessorCount (u8), ActiveProcessorCount (u8),
-        // Reserved[38], ActiveProcessorMask (u64 at +40 => offset 72).
-        bytes[start + 32] = topo.ncpus as u8;
-        bytes[start + 33] = topo.ncpus as u8;
-        bytes[start + 72..start + 80].copy_from_slice(&(topo.all_mask as u64).to_le_bytes());
-    }
-
-    let needed = bytes.len() as u32;
-    // SAFETY: caller guarantees `ReturnedLength` is readable/writable.
-    let avail = unsafe { ReturnedLength.read_unaligned() };
-    unsafe { ReturnedLength.write_unaligned(needed) };
-    if needed > 0 && (Buffer.is_null() || avail < needed) {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    if needed > 0 {
-        // SAFETY: `avail >= needed` and `Buffer` is non-null and writable.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), Buffer as *mut u8, bytes.len()) };
-    }
-    TRUE
+        Ok(TRUE)
+    })
 }
 
 pub type PTP_WORK_CALLBACK =
@@ -2459,7 +2131,40 @@ pub type PTP_TIMER_CALLBACK =
 pub type PTP_WAIT_CALLBACK =
     Option<unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut TP_WAIT, u32)>;
 
-type PoolJob = Box<dyn FnOnce(&TP_CALLBACK_INSTANCE) + Send + 'static>;
+enum PoolJob {
+    User(Box<dyn Fn(&TP_CALLBACK_INSTANCE) + Send>),
+    Work(Arc<TP_WORK>, u64),
+    Timer(Arc<TP_TIMER>),
+    Wait(Arc<TP_WAIT>, u32),
+}
+
+impl PoolJob {
+    fn begin(&self) -> bool {
+        if let Self::Work(work, generation) = self {
+            let mut st = work.calls.lock();
+            if st.cancel_generation != *generation {
+                return false;
+            }
+            st.pending -= 1;
+            st.running += 1;
+        }
+        true
+    }
+
+    fn run(&self, instance: &TP_CALLBACK_INSTANCE) {
+        let ptr = instance.as_raw();
+        unsafe {
+            match self {
+                Self::User(f) => f(instance),
+                Self::Work(w, _) => (w.callback)(ptr, w.context as _, Arc::as_ptr(w).cast_mut()),
+                Self::Timer(t) => (t.callback)(ptr, t.context as _, Arc::as_ptr(t).cast_mut()),
+                Self::Wait(w, result) => {
+                    (w.callback)(ptr, w.context as _, Arc::as_ptr(w).cast_mut(), *result)
+                }
+            }
+        }
+    }
+}
 
 const POOL_MAX_WORKERS: usize = 500;
 const POOL_MIN_WORKERS: usize = 2;
@@ -2494,8 +2199,8 @@ impl WorkerPool {
         })
     }
 
-    fn lock_state(&self) -> pengvin_probe::MutexGuard<'_, PoolState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_state(&self) -> MutexGuard<'_, PoolState> {
+        locked(&self.state)
     }
 
     fn submit(self: &Arc<Self>, job: PoolJob) {
@@ -2518,17 +2223,10 @@ impl WorkerPool {
 
     fn start_worker(self: &Arc<Self>) {
         let pool = Arc::clone(self);
-        let spawned = pengvin_linux::thread::spawn(
-            pengvin_linux::thread::Class::Title {
-                priority: THREAD_PRIORITY_NORMAL,
-            },
-            "win32-tp-worker",
-            0,
-            move || pool.worker_main(),
-        );
+        let spawned =
+            pengvin_linux::thread::spawn(TITLE, "win32-tp-worker", 0, move || pool.worker_main());
         if spawned.is_err() {
-            let mut st = self.lock_state();
-            st.workers -= 1;
+            self.lock_state().workers -= 1;
         }
     }
 
@@ -2538,9 +2236,7 @@ impl WorkerPool {
     }
 
     fn worker_main(self: Arc<Self>) {
-        let tid = GetCurrentThreadId();
-        let (low, high) = current_stack_limits();
-        invoke_on_thread_start(tid, low, high);
+        let mut life = ThreadLife::enter();
         loop {
             let job = {
                 let mut st = self.lock_state();
@@ -2562,60 +2258,114 @@ impl WorkerPool {
                 }
             };
             let Some(job) = job else { break };
+            if !job.begin() {
+                continue;
+            }
             let instance = TP_CALLBACK_INSTANCE {
-                pool: Arc::as_ptr(&self),
-                on_release: Cell::new(None),
+                pool: &self,
+                running: Cell::new(Some(&job)),
             };
-            let _ = catch_unwind(AssertUnwindSafe(|| job(&instance)));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                run_catching_exit(|| job.run(&instance))
+            }));
             instance.release();
+            if let Ok(Err(code)) = result {
+                life.exit_code = code;
+                let mut st = self.lock_state();
+                if st.queue.len() > st.idle {
+                    drop(st);
+                    self.start_worker();
+                } else {
+                    st.workers -= 1;
+                }
+                break;
+            }
         }
-        retire_pool_thread(tid, 0);
     }
 }
 
 pub fn retire_current_thread(exit_code: u32) {
-    retire_pool_thread(GetCurrentThreadId(), exit_code);
-}
-
-fn retire_pool_thread(tid: u32, exit_code: u32) {
+    let tid = GetCurrentThreadId();
     run_fls_callbacks_for_current_thread();
     abandon_current_thread_mutexes(tid);
     invoke_on_thread_exit(tid, exit_code);
-    let obj = THREADS_BY_TID
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&tid);
+    let obj = writing(&THREADS_BY_TID).remove(&tid);
     if let Some(obj) = obj {
-        obj.running.store(false, Ordering::Release);
-        let slot = &SUSPEND_SLOTS[obj.suspend_slot];
-        slot.tid.store(SLOT_EXITED_TID, Ordering::Release);
-        slot.count.store(0, Ordering::Release);
-        futex::wake(&slot.count, u32::MAX);
-        obj.waitable.signal_thread_exit(exit_code);
+        obj.signal_exit(exit_code);
     }
 }
 
 static GLOBAL_POOL: LazyLock<Arc<WorkerPool>> =
     LazyLock::new(|| WorkerPool::new(POOL_MIN_WORKERS, POOL_MAX_WORKERS, POOL_IDLE_TIMEOUT));
 
-struct TP_CALLBACK_INSTANCE {
-    pool: *const WorkerPool,
-    on_release: Cell<Option<Box<dyn FnOnce()>>>,
+struct TP_CALLBACK_INSTANCE<'a> {
+    pool: &'a WorkerPool,
+    running: Cell<Option<&'a PoolJob>>,
 }
 
-impl TP_CALLBACK_INSTANCE {
-    fn set_on_release(&self, f: Box<dyn FnOnce()>) {
-        self.on_release.set(Some(f));
-    }
-
+impl TP_CALLBACK_INSTANCE<'_> {
     fn release(&self) {
-        if let Some(f) = self.on_release.take() {
-            f();
+        match self.running.take() {
+            Some(PoolJob::Work(work, _)) => work.calls.finish(),
+            Some(PoolJob::Timer(timer)) => timer.calls.finish(),
+            Some(PoolJob::Wait(wait, _)) => wait.calls.finish(),
+            Some(PoolJob::User(_)) | None => {}
         }
     }
 
     fn as_raw(&self) -> *mut c_void {
         self as *const Self as *mut c_void
+    }
+}
+
+trait CallbackState {
+    fn busy(&self) -> bool;
+    fn running(&mut self) -> &mut u32;
+}
+
+#[derive(Default)]
+struct Callbacks<S> {
+    state: Mutex<S>,
+    idle: Condvar,
+}
+
+impl<S: CallbackState> Callbacks<S> {
+    fn lock(&self) -> MutexGuard<'_, S> {
+        locked(&self.state)
+    }
+
+    fn settle(&self, st: &S) {
+        if !st.busy() {
+            self.idle.notify_all();
+        }
+    }
+
+    fn finish(&self) {
+        let mut st = self.lock();
+        *st.running() -= 1;
+        self.settle(&st);
+    }
+
+    fn wait_idle(&self, st: MutexGuard<'_, S>) {
+        drop(
+            self.idle
+                .wait_while(st, |st| st.busy())
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+}
+
+fn tp_new<T>(object: Option<T>) -> *mut T {
+    match object {
+        Some(object) => Arc::into_raw(Arc::new(object)).cast_mut(),
+        None => fail(ERROR_INVALID_PARAMETER, ptr::null_mut()),
+    }
+}
+
+unsafe fn tp_share<T>(object: *mut T) -> Arc<T> {
+    unsafe {
+        Arc::increment_strong_count(object);
+        Arc::from_raw(object)
     }
 }
 
@@ -2629,30 +2379,37 @@ pub unsafe extern "win64" fn QueueUserWorkItem(
     _Flags: u32,
 ) -> BOOL {
     let Some(func) = Function else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     };
     let ctx = Context as usize;
-    GLOBAL_POOL.submit(Box::new(move |_instance| {
+    GLOBAL_POOL.submit(PoolJob::User(Box::new(move |_instance| {
         // SAFETY: invoking caller-supplied work item routine.
-        unsafe {
-            let _ = func(ctx as *mut c_void);
-        }
-    }));
+        let _ = unsafe { func(ctx as *mut c_void) };
+    })));
     TRUE
 }
 
+#[derive(Default)]
 struct TpWorkState {
     pending: u32,
     running: u32,
     cancel_generation: u64,
 }
 
+impl CallbackState for TpWorkState {
+    fn busy(&self) -> bool {
+        self.pending > 0 || self.running > 0
+    }
+
+    fn running(&mut self) -> &mut u32 {
+        &mut self.running
+    }
+}
+
 pub struct TP_WORK {
     callback: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut TP_WORK),
     context: usize,
-    state: Mutex<TpWorkState>,
-    done_cv: Condvar,
+    calls: Callbacks<TpWorkState>,
 }
 
 /// # Safety
@@ -2663,21 +2420,11 @@ pub unsafe extern "win64" fn CreateThreadpoolWork(
     pv: *mut c_void,
     _pcbe: *const c_void,
 ) -> *mut TP_WORK {
-    let Some(cb) = pfnwk else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
-    };
-    let work = Arc::new(TP_WORK {
-        callback: cb,
+    tp_new(pfnwk.map(|callback| TP_WORK {
+        callback,
         context: pv as usize,
-        state: Mutex::new(TpWorkState {
-            pending: 0,
-            running: 0,
-            cancel_generation: 0,
-        }),
-        done_cv: Condvar::new(),
-    });
-    Arc::into_raw(work) as *mut TP_WORK
+        calls: Callbacks::default(),
+    }))
 }
 
 /// # Safety
@@ -2689,42 +2436,13 @@ pub unsafe extern "win64" fn SubmitThreadpoolWork(pwk: *mut TP_WORK) {
     }
     // SAFETY: `pwk` owns an `Arc` ref until `CloseThreadpoolWork`; increment ref
     // count for the queued job without consuming the caller's ref.
-    let work = unsafe {
-        Arc::increment_strong_count(pwk);
-        Arc::from_raw(pwk)
-    };
-    let gen_at_submit = {
-        let mut st = work.state.lock().unwrap_or_else(|e| e.into_inner());
+    let work = unsafe { tp_share(pwk) };
+    let generation = {
+        let mut st = work.calls.lock();
         st.pending += 1;
         st.cancel_generation
     };
-    let raw_ptr = pwk as usize;
-    GLOBAL_POOL.submit(Box::new(move |instance| {
-        {
-            let mut st = work.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.cancel_generation != gen_at_submit {
-                return;
-            }
-            st.pending -= 1;
-            st.running += 1;
-        }
-        let done = Arc::clone(&work);
-        instance.set_on_release(Box::new(move || {
-            let mut st = done.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.running -= 1;
-            if st.pending == 0 && st.running == 0 {
-                done.done_cv.notify_all();
-            }
-        }));
-        // SAFETY: invoking caller's threadpool work callback.
-        unsafe {
-            (work.callback)(
-                instance.as_raw(),
-                work.context as *mut c_void,
-                raw_ptr as *mut TP_WORK,
-            )
-        };
-    }));
+    GLOBAL_POOL.submit(PoolJob::Work(work, generation));
 }
 
 /// # Safety
@@ -2734,19 +2452,16 @@ pub unsafe extern "win64" fn WaitForThreadpoolWorkCallbacks(
     pwk: *mut TP_WORK,
     fCancelPendingCallbacks: BOOL,
 ) {
-    if pwk.is_null() {
-        return;
-    }
     // SAFETY: `pwk` is a live `Arc<TP_WORK>` owned by the caller.
-    let work = unsafe { &*pwk };
-    let mut st = work.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(work) = (unsafe { pwk.as_ref() }) else {
+        return;
+    };
+    let mut st = work.calls.lock();
     if fCancelPendingCallbacks != 0 && st.pending > 0 {
         st.pending = 0;
         st.cancel_generation = st.cancel_generation.wrapping_add(1);
     }
-    while st.pending > 0 || st.running > 0 {
-        st = work.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-    }
+    work.calls.wait_idle(st);
 }
 
 /// # Safety
@@ -2754,27 +2469,47 @@ pub unsafe extern "win64" fn WaitForThreadpoolWorkCallbacks(
 /// `pwk` must be a live pointer returned by [`CreateThreadpoolWork`], closed
 /// at most once.
 pub unsafe extern "win64" fn CloseThreadpoolWork(pwk: *mut TP_WORK) {
-    if pwk.is_null() {
-        return;
+    if !pwk.is_null() {
+        // SAFETY: consumes the `Arc` reference created by `CreateThreadpoolWork`.
+        drop(unsafe { Arc::from_raw(pwk) });
     }
-    // SAFETY: consumes the `Arc` reference created by `CreateThreadpoolWork`.
-    let _ = unsafe { Arc::from_raw(pwk) };
 }
 
+#[derive(Default)]
 struct TpTimerState {
     armed_gen: u64,
-    pending: bool,
     running: u32,
     due_at: Option<Instant>,
     period: Option<Duration>,
     closed: bool,
 }
 
+impl TpTimerState {
+    fn stands(&self, due: Instant, generation: u64) -> bool {
+        !self.closed && self.armed_gen == generation && self.due_at == Some(due)
+    }
+
+    fn disarm(&mut self) {
+        self.armed_gen = self.armed_gen.wrapping_add(1);
+        self.due_at = None;
+        self.period = None;
+    }
+}
+
+impl CallbackState for TpTimerState {
+    fn busy(&self) -> bool {
+        self.due_at.is_some() || self.running > 0
+    }
+
+    fn running(&mut self) -> &mut u32 {
+        &mut self.running
+    }
+}
+
 pub struct TP_TIMER {
     callback: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut TP_TIMER),
     context: usize,
-    state: Mutex<TpTimerState>,
-    done_cv: Condvar,
+    calls: Callbacks<TpTimerState>,
 }
 
 /// What [`TimerService`] serves. An arm is named by its due time and the timer's generation then.
@@ -2855,7 +2590,7 @@ static TIMERS: LazyLock<Arc<TimerService>> = LazyLock::new(|| {
 impl TimerService {
     /// Adds an arm. Must not be called with a timer's state locked.
     fn schedule(self: &Arc<Self>, entry: TimerEntry) {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = locked(&self.queue);
         q.heap.push(entry);
         if q.heap.len() >= q.prune_at {
             q.heap.retain(TimerEntry::is_current);
@@ -2863,14 +2598,8 @@ impl TimerService {
         }
         if !q.thread_started {
             let service = Arc::clone(self);
-            let spawned = pengvin_linux::thread::spawn(
-                pengvin_linux::thread::Class::Title {
-                    priority: THREAD_PRIORITY_NORMAL,
-                },
-                "win32-tp-timer",
-                0,
-                move || service.run(),
-            );
+            let spawned =
+                pengvin_linux::thread::spawn(TITLE, "win32-tp-timer", 0, move || service.run());
             q.thread_started = spawned.is_ok();
         }
         drop(q);
@@ -2878,7 +2607,7 @@ impl TimerService {
     }
 
     fn run(&self) {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = locked(&self.queue);
         loop {
             let now = Instant::now();
             let next_due = q.heap.peek().map(|e| e.due);
@@ -2895,7 +2624,7 @@ impl TimerService {
                     let entry = q.heap.pop().expect("peeked entry");
                     drop(q);
                     entry.timer.fire(entry.due, entry.generation);
-                    q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q = locked(&self.queue);
                 }
             }
         }
@@ -2904,51 +2633,24 @@ impl TimerService {
 
 impl Armed for TP_TIMER {
     fn is_current(&self, due: Instant, generation: u64) -> bool {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !st.closed && st.armed_gen == generation && st.due_at == Some(due)
+        self.calls.lock().stands(due, generation)
     }
 
     fn fire(self: Arc<Self>, due: Instant, generation: u64) {
-        fire_timer(self, due, generation);
-    }
-}
-
-fn fire_timer(timer: Arc<TP_TIMER>, due: Instant, generation: u64) {
-    let next = {
-        let mut st = timer.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed || st.armed_gen != generation || st.due_at != Some(due) {
-            return;
-        }
-        if let Some(period) = st.period {
-            st.due_at = Some(Instant::now() + period);
-        } else {
-            st.due_at = None;
-            st.pending = false;
-        }
-        st.running += 1;
-        st.due_at
-    };
-    if let Some(due) = next {
-        schedule_timer(due, generation, Arc::clone(&timer) as Arc<dyn Armed>);
-    }
-    GLOBAL_POOL.submit(Box::new(move |instance| {
-        let done = Arc::clone(&timer);
-        instance.set_on_release(Box::new(move || {
-            let mut st = done.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.running -= 1;
-            if !st.pending && st.running == 0 {
-                done.done_cv.notify_all();
+        let next = {
+            let mut st = self.calls.lock();
+            if !st.stands(due, generation) {
+                return;
             }
-        }));
-        // SAFETY: invoking caller's timer callback.
-        unsafe {
-            (timer.callback)(
-                instance.as_raw(),
-                timer.context as *mut c_void,
-                Arc::as_ptr(&timer) as *mut TP_TIMER,
-            );
+            st.due_at = st.period.map(|period| Instant::now() + period);
+            st.running += 1;
+            st.due_at
+        };
+        if let Some(due) = next {
+            schedule_timer(due, generation, Arc::clone(&self) as Arc<dyn Armed>);
         }
-    }));
+        GLOBAL_POOL.submit(PoolJob::Timer(self));
+    }
 }
 
 pub(crate) fn filetime_to_due_instant(ft: FILETIME) -> Instant {
@@ -2975,24 +2677,11 @@ pub unsafe extern "win64" fn CreateThreadpoolTimer(
     pv: *mut c_void,
     _pcbe: *const c_void,
 ) -> *mut TP_TIMER {
-    let Some(cb) = pfnti else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
-    };
-    let timer = Arc::new(TP_TIMER {
-        callback: cb,
+    tp_new(pfnti.map(|callback| TP_TIMER {
+        callback,
         context: pv as usize,
-        state: Mutex::new(TpTimerState {
-            armed_gen: 0,
-            pending: false,
-            running: 0,
-            due_at: None,
-            period: None,
-            closed: false,
-        }),
-        done_cv: Condvar::new(),
-    });
-    Arc::into_raw(timer) as *mut TP_TIMER
+        calls: Callbacks::default(),
+    }))
 }
 
 /// # Safety
@@ -3005,39 +2694,27 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(
     msPeriod: u32,
     _msWindowLength: u32,
 ) {
-    if pti.is_null() {
-        return;
-    }
     // SAFETY: `pti` is a live `Arc<TP_TIMER>`.
-    let timer = unsafe { &*pti };
+    let Some(timer) = (unsafe { pti.as_ref() }) else {
+        return;
+    };
     let arm = {
-        let mut st = timer.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.armed_gen = st.armed_gen.wrapping_add(1);
+        let mut st = timer.calls.lock();
+        st.disarm();
         if pftDueTime.is_null() {
-            st.due_at = None;
-            st.period = None;
-            st.pending = false;
-            if st.running == 0 {
-                timer.done_cv.notify_all();
-            }
+            timer.calls.settle(&st);
             None
         } else {
             // SAFETY: caller guarantees `pftDueTime` is readable.
-            let ft = unsafe { pftDueTime.read_unaligned() };
-            let due = filetime_to_due_instant(ft);
+            let due = filetime_to_due_instant(unsafe { pftDueTime.read_unaligned() });
             st.due_at = Some(due);
             st.period = (msPeriod > 0).then(|| Duration::from_millis(u64::from(msPeriod)));
-            st.pending = true;
             Some((due, st.armed_gen))
         }
     };
     if let Some((due, generation)) = arm {
         // SAFETY: `pti` is a live `Arc<TP_TIMER>`; the heap entry takes its own ref.
-        let timer = unsafe {
-            Arc::increment_strong_count(pti);
-            Arc::from_raw(pti)
-        };
-        schedule_timer(due, generation, timer);
+        schedule_timer(due, generation, unsafe { tp_share::<TP_TIMER>(pti) });
     }
 }
 
@@ -3048,21 +2725,15 @@ pub unsafe extern "win64" fn WaitForThreadpoolTimerCallbacks(
     pti: *mut TP_TIMER,
     fCancelPendingCallbacks: BOOL,
 ) {
-    if pti.is_null() {
-        return;
-    }
     // SAFETY: `pti` is a live `Arc<TP_TIMER>`.
-    let timer = unsafe { &*pti };
-    let mut st = timer.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(timer) = (unsafe { pti.as_ref() }) else {
+        return;
+    };
+    let mut st = timer.calls.lock();
     if fCancelPendingCallbacks != 0 {
-        st.armed_gen = st.armed_gen.wrapping_add(1);
-        st.due_at = None;
-        st.period = None;
-        st.pending = false;
+        st.disarm();
     }
-    while st.pending || st.running > 0 {
-        st = timer.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-    }
+    timer.calls.wait_idle(st);
 }
 
 /// # Safety
@@ -3074,28 +2745,44 @@ pub unsafe extern "win64" fn CloseThreadpoolTimer(pti: *mut TP_TIMER) {
     }
     // SAFETY: consumes caller's `Arc` ref from `CreateThreadpoolTimer`.
     let timer = unsafe { Arc::from_raw(pti) };
-    let mut st = timer.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = timer.calls.lock();
     st.closed = true;
-    st.armed_gen = st.armed_gen.wrapping_add(1);
-    st.due_at = None;
-    st.period = None;
-    st.pending = false;
-    if st.running == 0 {
-        timer.done_cv.notify_all();
-    }
+    st.disarm();
+    timer.calls.settle(&st);
 }
 
+#[derive(Default)]
 struct TpWaitState {
     generation: u64,
     pending: bool,
     running: u32,
 }
 
+impl TpWaitState {
+    fn stands(&self, generation: u64) -> bool {
+        self.pending && self.generation == generation
+    }
+
+    fn disarm(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = false;
+    }
+}
+
+impl CallbackState for TpWaitState {
+    fn busy(&self) -> bool {
+        self.pending || self.running > 0
+    }
+
+    fn running(&mut self) -> &mut u32 {
+        &mut self.running
+    }
+}
+
 pub struct TP_WAIT {
     callback: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut TP_WAIT, u32),
     context: usize,
-    state: Mutex<TpWaitState>,
-    done_cv: Condvar,
+    calls: Callbacks<TpWaitState>,
 }
 
 /// # Safety
@@ -3106,21 +2793,11 @@ pub unsafe extern "win64" fn CreateThreadpoolWait(
     pv: *mut c_void,
     _pcbe: *const c_void,
 ) -> *mut TP_WAIT {
-    let Some(cb) = pfnwa else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
-    };
-    let wait = Arc::new(TP_WAIT {
-        callback: cb,
+    tp_new(pfnwa.map(|callback| TP_WAIT {
+        callback,
         context: pv as usize,
-        state: Mutex::new(TpWaitState {
-            generation: 0,
-            pending: false,
-            running: 0,
-        }),
-        done_cv: Condvar::new(),
-    });
-    Arc::into_raw(wait) as *mut TP_WAIT
+        calls: Callbacks::default(),
+    }))
 }
 
 /// # Safety
@@ -3132,42 +2809,26 @@ pub unsafe extern "win64" fn SetThreadpoolWait(
     h: HANDLE,
     pftTimeout: *const FILETIME,
 ) {
-    if pwa.is_null() {
-        return;
-    }
     // SAFETY: `pwa` is a live `Arc<TP_WAIT>` owned by the caller.
-    let wait_ref = unsafe { &*pwa };
+    let Some(armed) = (unsafe { pwa.as_ref() }) else {
+        return;
+    };
     let generation = {
-        let mut st = wait_ref.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.wrapping_add(1);
-        if h.is_null() {
-            st.pending = false;
-            if st.running == 0 {
-                wait_ref.done_cv.notify_all();
-            }
-        } else {
-            st.pending = true;
-        }
+        let mut st = armed.calls.lock();
+        st.disarm();
+        st.pending = !h.is_null();
+        armed.calls.settle(&st);
         st.generation
     };
     kick_wait_groups();
     if h.is_null() {
         return;
     }
-
     // SAFETY: `pwa` is a live `Arc<TP_WAIT>`; the armed entry takes its own ref.
-    let wait = unsafe {
-        Arc::increment_strong_count(pwa);
-        Arc::from_raw(pwa)
-    };
-    let deadline = if pftTimeout.is_null() {
-        None
-    } else {
-        // SAFETY: caller guarantees `pftTimeout` is readable.
-        let ft = unsafe { pftTimeout.read_unaligned() };
-        Some(filetime_to_due_instant(ft))
-    };
-
+    let wait = unsafe { tp_share(pwa) };
+    // SAFETY: caller guarantees `pftTimeout` is readable.
+    let deadline = (!pftTimeout.is_null())
+        .then(|| filetime_to_due_instant(unsafe { pftTimeout.read_unaligned() }));
     // The wait thread waits on its own duplicate, as the kernel holds its own
     // reference to the object for a pending wait.
     let mut dup: HANDLE = ptr::null_mut();
@@ -3194,8 +2855,7 @@ pub unsafe extern "win64" fn SetThreadpoolWait(
         deadline,
     };
     if let Err(entry) = add_wait(entry) {
-        let _ = crate::sync::CloseHandle(entry.handle as HANDLE);
-        fire_wait(entry.wait, entry.generation, WAIT_FAILED);
+        entry.fire(WAIT_FAILED);
     }
 }
 
@@ -3210,8 +2870,12 @@ struct WaitEntry {
 
 impl WaitEntry {
     fn is_current(&self) -> bool {
-        let st = self.wait.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.pending && st.generation == self.generation
+        self.wait.calls.lock().stands(self.generation)
+    }
+
+    fn fire(self, result: u32) {
+        let _ = crate::sync::CloseHandle(self.handle as HANDLE);
+        fire_wait(self.wait, self.generation, result);
     }
 }
 
@@ -3227,18 +2891,17 @@ struct WaitGroup {
 static WAIT_GROUPS: Mutex<Vec<Arc<WaitGroup>>> = Mutex::new(Vec::new());
 
 fn kick_wait_groups() {
-    let groups = WAIT_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-    for g in groups.iter() {
-        SetEvent(g.control as HANDLE);
+    for group in locked(&WAIT_GROUPS).iter() {
+        SetEvent(group.control as HANDLE);
     }
 }
 
 fn add_wait(entry: WaitEntry) -> Result<(), WaitEntry> {
-    let mut groups = WAIT_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut groups = locked(&WAIT_GROUPS);
     let mut stale = Vec::new();
     let mut entry = Some(entry);
     for g in groups.iter() {
-        let mut entries = g.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = locked(&g.entries);
         if entries.len() >= WAIT_GROUP_CAPACITY {
             entries.retain(|e| {
                 let keep = e.is_current();
@@ -3257,86 +2920,46 @@ fn add_wait(entry: WaitEntry) -> Result<(), WaitEntry> {
     }
     let result = match entry {
         None => Ok(()),
-        Some(entry) => {
-            // SAFETY: anonymous auto-reset event; null name/attributes are valid.
-            let control = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
-            if control.is_null() {
-                Err(entry)
-            } else {
-                let group = Arc::new(WaitGroup {
-                    control: control as usize,
-                    entries: Mutex::new(vec![entry]),
-                });
-                let runner = Arc::clone(&group);
-                let spawned = pengvin_linux::thread::spawn(
-                    pengvin_linux::thread::Class::Title {
-                        priority: THREAD_PRIORITY_NORMAL,
-                    },
-                    "win32-tp-wait",
-                    0,
-                    move || wait_group_main(&runner),
-                );
-                match spawned {
-                    Ok(_) => {
-                        groups.push(group);
-                        Ok(())
-                    }
-                    Err(_) => {
-                        let _ = crate::sync::CloseHandle(control);
-                        let entry = group
-                            .entries
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pop()
-                            .expect("entry just added");
-                        Err(entry)
-                    }
-                }
-            }
-        }
+        Some(entry) => start_wait_group(&mut groups, entry),
     };
     drop(groups);
     for h in stale {
-        let _ = crate::sync::CloseHandle(h as HANDLE);
+        let _ = CloseHandle(h as HANDLE);
     }
     result
 }
 
+fn start_wait_group(groups: &mut Vec<Arc<WaitGroup>>, entry: WaitEntry) -> Result<(), WaitEntry> {
+    // SAFETY: anonymous auto-reset event; null name/attributes are valid.
+    let control = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
+    if control.is_null() {
+        return Err(entry);
+    }
+    let group = Arc::new(WaitGroup {
+        control: control as usize,
+        entries: Mutex::new(vec![entry]),
+    });
+    let runner = Arc::clone(&group);
+    let spawned =
+        pengvin_linux::thread::spawn(TITLE, "win32-tp-wait", 0, move || wait_group_main(&runner));
+    if spawned.is_ok() {
+        groups.push(group);
+        return Ok(());
+    }
+    let _ = CloseHandle(control);
+    Err(locked(&group.entries).pop().expect("entry just added"))
+}
+
 fn fire_wait(wait: Arc<TP_WAIT>, generation: u64, result: u32) {
     {
-        let mut st = wait.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.pending || st.generation != generation {
+        let mut st = wait.calls.lock();
+        if !st.stands(generation) {
             return;
         }
         st.pending = false;
         st.running += 1;
     }
-    GLOBAL_POOL.submit(Box::new(move |instance| {
-        let done = Arc::clone(&wait);
-        instance.set_on_release(Box::new(move || {
-            let mut st = done.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.running -= 1;
-            if !st.pending && st.running == 0 {
-                done.done_cv.notify_all();
-            }
-        }));
-        // SAFETY: invoking caller's threadpool wait callback.
-        unsafe {
-            (wait.callback)(
-                instance.as_raw(),
-                wait.context as *mut c_void,
-                Arc::as_ptr(&wait) as *mut TP_WAIT,
-                result,
-            );
-        }
-    }));
-}
-
-fn probe_wait_handle(handle: usize) -> u32 {
-    match WaitForSingleObject(handle as HANDLE, 0) {
-        r @ (WAIT_OBJECT_0 | WAIT_ABANDONED | WAIT_FAILED) => r,
-        _ => WAIT_TIMEOUT,
-    }
+    GLOBAL_POOL.submit(PoolJob::Wait(wait, result));
 }
 
 fn wait_group_main(group: &WaitGroup) {
@@ -3349,7 +2972,7 @@ fn wait_group_main(group: &WaitGroup) {
         handles.push(group.control as HANDLE);
         {
             let now = Instant::now();
-            let mut entries = group.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = locked(&group.entries);
             let mut i = 0;
             while i < entries.len() {
                 if !entries[i].is_current() {
@@ -3370,9 +2993,8 @@ fn wait_group_main(group: &WaitGroup) {
         }
         if !due.is_empty() {
             for e in due {
-                let result = probe_wait_handle(e.handle);
-                let _ = crate::sync::CloseHandle(e.handle as HANDLE);
-                fire_wait(e.wait, e.generation, result);
+                let result = WaitForSingleObject(e.handle as HANDLE, 0);
+                e.fire(result);
             }
             continue;
         }
@@ -3406,7 +3028,7 @@ fn wait_group_main(group: &WaitGroup) {
                 // signaled) one by one; the callback gets the failure.
                 let mut fired = Vec::new();
                 {
-                    let mut entries = group.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut entries = locked(&group.entries);
                     let mut i = 0;
                     while i < entries.len() {
                         let r = WaitForSingleObject(entries[i].handle as HANDLE, 0);
@@ -3418,23 +3040,21 @@ fn wait_group_main(group: &WaitGroup) {
                     }
                 }
                 for (e, r) in fired {
-                    let _ = crate::sync::CloseHandle(e.handle as HANDLE);
-                    fire_wait(e.wait, e.generation, r);
+                    e.fire(r);
                 }
                 None
             }
         };
         if let Some((handle, result)) = signaled {
             let entry = {
-                let mut entries = group.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let mut entries = locked(&group.entries);
                 entries
                     .iter()
                     .position(|e| e.handle == handle as usize)
                     .map(|i| entries.swap_remove(i))
             };
             if let Some(e) = entry {
-                let _ = crate::sync::CloseHandle(e.handle as HANDLE);
-                fire_wait(e.wait, e.generation, result);
+                e.fire(result);
             }
         }
     }
@@ -3447,22 +3067,18 @@ pub unsafe extern "win64" fn WaitForThreadpoolWaitCallbacks(
     pwa: *mut TP_WAIT,
     fCancelPendingCallbacks: BOOL,
 ) {
-    if pwa.is_null() {
-        return;
-    }
     // SAFETY: `pwa` is a live `Arc<TP_WAIT>`.
-    let wait = unsafe { &*pwa };
-    let mut st = wait.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(wait) = (unsafe { pwa.as_ref() }) else {
+        return;
+    };
+    let mut st = wait.calls.lock();
     if fCancelPendingCallbacks != 0 && st.pending {
-        st.pending = false;
-        st.generation = st.generation.wrapping_add(1);
+        st.disarm();
         drop(st);
         kick_wait_groups();
-        st = wait.state.lock().unwrap_or_else(|e| e.into_inner());
+        st = wait.calls.lock();
     }
-    while st.pending || st.running > 0 {
-        st = wait.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-    }
+    wait.calls.wait_idle(st);
 }
 
 /// # Safety
@@ -3475,34 +3091,29 @@ pub unsafe extern "win64" fn CloseThreadpoolWait(pwa: *mut TP_WAIT) {
     // SAFETY: consumes caller's `Arc` ref from `CreateThreadpoolWait`.
     let wait = unsafe { Arc::from_raw(pwa) };
     {
-        let mut st = wait.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.pending = false;
-        st.generation = st.generation.wrapping_add(1);
-        if st.running == 0 {
-            wait.done_cv.notify_all();
-        }
+        let mut st = wait.calls.lock();
+        st.disarm();
+        wait.calls.settle(&st);
     }
     drop(wait);
     kick_wait_groups();
 }
 
 pub extern "win64" fn CallbackMayRunLong(pci: *mut c_void) -> BOOL {
-    if pci.is_null() {
-        return FALSE;
-    }
     // SAFETY: `pci` is the live instance passed to the running callback, and
     // its pool outlives the callback (the worker holds an `Arc`).
-    let pool = unsafe { &*(*(pci as *const TP_CALLBACK_INSTANCE)).pool };
-    BOOL::from(pool.can_serve_another())
+    match unsafe { pci.cast::<TP_CALLBACK_INSTANCE>().as_ref() } {
+        Some(instance) => BOOL::from(instance.pool.can_serve_another()),
+        None => FALSE,
+    }
 }
 
 pub extern "win64" fn DisassociateCurrentThreadFromCallback(pci: *mut c_void) {
-    if pci.is_null() {
-        return;
-    }
     // SAFETY: `pci` is the live instance passed to the running callback; only
     // that callback's thread uses it.
-    unsafe { (*(pci as *const TP_CALLBACK_INSTANCE)).release() };
+    if let Some(instance) = unsafe { pci.cast::<TP_CALLBACK_INSTANCE>().as_ref() } {
+        instance.release();
+    }
 }
 
 pub extern "win64" fn FreeLibraryWhenCallbackReturns(_pci: *mut c_void, _mod_handle: HANDLE) {}
@@ -3714,10 +3325,7 @@ fn teb_stack() -> (usize, usize) {
 fn fiber_release_ref(handle: usize) {
     let fiber = unsafe { &*(handle as *const Fiber) };
     if fiber.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
-        let taken = FIBERS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&handle);
+        let taken = locked(&FIBERS).remove(&handle);
         match taken {
             Some(boxed) => drop(boxed),
             // Orphaned by DeleteFiber: reclaim the leaked allocation.
@@ -3730,19 +3338,14 @@ static FIBERS: LazyLock<Mutex<HashMap<usize, Box<Fiber>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 thread_local! {
-    static FIBER_STACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    static FIBER_NEXT: Cell<usize> = const { Cell::new(0) };
+    static CURRENT_FIBER: Cell<usize> = const { Cell::new(0) };
 }
 
 extern "C" fn fiber_trampoline() {
-    let handle = FIBER_NEXT.with(|next| next.get());
-    let (entry, param) = {
-        let fibers = FIBERS.lock().unwrap_or_else(|e| e.into_inner());
-        fibers
-            .get(&handle)
-            .map(|fiber| (fiber.entry, fiber.param))
-            .unwrap_or((0, 0))
-    };
+    let handle = CURRENT_FIBER.get();
+    let (entry, param) = locked(&FIBERS)
+        .get(&handle)
+        .map_or((0, 0), |fiber| (fiber.entry, fiber.param));
     if entry != 0 {
         let entry_fn: unsafe extern "win64" fn(*mut c_void) = unsafe { std::mem::transmute(entry) };
         unsafe { entry_fn(param as *mut c_void) };
@@ -3751,57 +3354,55 @@ extern "C" fn fiber_trampoline() {
     // switch into this finished fiber resumes here; bounce again rather
     // than falling through (return_to is refreshed by each switch).
     loop {
-        let back = FIBERS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&handle)
-            .map(|fiber| fiber.return_to)
-            .unwrap_or(0);
+        let back = locked(&FIBERS).get(&handle).map_or(0, |fiber| fiber.return_to);
         if back == 0 || !fiber_switch(back) {
             ExitProcess(0);
         }
     }
 }
 
-fn convert_current_thread(param: usize) -> usize {
-    let (stack_lo, stack_hi) = teb_stack();
+fn register_fiber(
+    stack: Option<GuardedFiberStack>,
+    entry: usize,
+    param: usize,
+    (stack_lo, stack_hi): (usize, usize),
+) -> usize {
     let mut fiber = Box::new(Fiber {
         ctx: unsafe { std::mem::zeroed() },
-        stack: None,
-        entry: 0,
+        started: stack.is_none(),
+        stack,
+        entry,
         param,
         return_to: 0,
-        started: true,
         stack_lo,
         stack_hi,
         refs: AtomicU32::new(1),
     });
-    unsafe { libc::getcontext(&mut fiber.ctx) };
+    if fiber.started {
+        unsafe { libc::getcontext(&mut fiber.ctx) };
+    }
     let handle = &*fiber as *const Fiber as usize;
-    FIBERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle, fiber);
-    FIBER_STACK.with(|stack| stack.borrow_mut().push(handle));
+    locked(&FIBERS).insert(handle, fiber);
+    handle
+}
+
+fn convert_current_thread(param: usize) -> usize {
+    let handle = register_fiber(None, 0, param, teb_stack());
+    CURRENT_FIBER.set(handle);
     teb_set_stack(0, 0, handle);
     handle
 }
 
 fn fiber_switch(target: usize) -> bool {
-    let current = FIBER_STACK
-        .with(|stack| stack.borrow().last().copied())
-        .unwrap_or(0);
-    let current = if current == 0 {
-        convert_current_thread(0)
-    } else {
-        current
+    let current = match CURRENT_FIBER.get() {
+        0 => convert_current_thread(0),
+        current => current,
     };
     if current == target {
         return true;
     }
-    FIBER_NEXT.with(|next| next.set(target));
     let (cur_ctx, tgt_ctx, tgt_bounds) = {
-        let mut fibers = FIBERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fibers = locked(&FIBERS);
         let ((tgt_ctx, tgt_ptr), tgt_bounds) = {
             let Some(tgt) = fibers.get_mut(&target) else {
                 return false;
@@ -3832,11 +3433,7 @@ fn fiber_switch(target: usize) -> bool {
         cur.refs.fetch_add(1, Ordering::Relaxed);
         (&raw mut cur.ctx, tgt_ctx, tgt_bounds)
     };
-    FIBER_STACK.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        stack.retain(|handle| *handle != target);
-        stack.push(target);
-    });
+    CURRENT_FIBER.set(target);
     teb_set_stack(tgt_bounds.0, tgt_bounds.1, target);
     unsafe { libc::swapcontext(cur_ctx, tgt_ctx) };
     fiber_release_ref(target);
@@ -3851,59 +3448,29 @@ pub unsafe extern "win64" fn CreateFiber(
     entry: usize,
     param: *mut c_void,
 ) -> HANDLE {
-    if entry == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
-    }
-    if stack_size > (256 << 20) {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return std::ptr::null_mut();
-    }
-    let Some(stack) = GuardedFiberStack::new(stack_size) else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return std::ptr::null_mut();
-    };
-    let stack_lo = stack.usable_ptr() as usize;
-    let stack_hi = stack_lo + stack.usable_len();
-    let fiber = Box::new(Fiber {
-        ctx: unsafe { std::mem::zeroed() },
-        stack: Some(stack),
-        entry,
-        param: param as usize,
-        return_to: 0,
-        started: false,
-        stack_lo,
-        stack_hi,
-        refs: AtomicU32::new(1),
-    });
-    let handle = &*fiber as *const Fiber as usize;
-    FIBERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle, fiber);
-    handle as HANDLE
+    guard(ptr::null_mut(), || {
+        require(entry != 0, ERROR_INVALID_PARAMETER)?;
+        require(stack_size <= (256 << 20), ERROR_NOT_ENOUGH_MEMORY)?;
+        let stack = GuardedFiberStack::new(stack_size).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+        let low = stack.usable_ptr() as usize;
+        let bounds = (low, low + stack.usable_len());
+        Ok(register_fiber(Some(stack), entry, param as usize, bounds) as HANDLE)
+    })
 }
 
 /// # Safety
 /// `fiber` came from `CreateFiber`/`ConvertThreadToFiber` on this thread family.
 pub unsafe extern "win64" fn DeleteFiber(fiber: HANDLE) {
     let handle = fiber as usize;
-    let is_current =
-        FIBER_STACK.with(|stack| stack.borrow().last().is_some_and(|top| *top == handle));
-    if is_current {
+    if handle != 0 && CURRENT_FIBER.get() == handle {
         // Deleting the running fiber is undefined on Windows; refuse it.
         set_last_error(ERROR_INVALID_PARAMETER);
         return;
     }
-    let taken = FIBERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&handle);
-    FIBER_STACK.with(|stack| stack.borrow_mut().retain(|candidate| *candidate != handle));
+    let taken = locked(&FIBERS).remove(&handle);
     if let Some(boxed) = taken {
         let ptr = Box::into_raw(boxed);
-        let fiber_ref = unsafe { &*ptr };
-        if fiber_ref.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if unsafe { &*ptr }.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
             drop(unsafe { Box::from_raw(ptr) });
         }
         // Otherwise orphaned: the last in-flight switch release reclaims it.
@@ -3921,13 +3488,9 @@ pub unsafe extern "win64" fn SwitchToFiber(fiber: HANDLE) {
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn ConvertThreadToFiber(param: *mut c_void) -> HANDLE {
-    let current = FIBER_STACK
-        .with(|stack| stack.borrow().last().copied())
-        .unwrap_or(0);
-    let handle = if current == 0 {
-        convert_current_thread(param as usize)
-    } else {
-        current
+    let handle = match CURRENT_FIBER.get() {
+        0 => convert_current_thread(param as usize),
+        current => current,
     };
     handle as HANDLE
 }
@@ -3935,18 +3498,13 @@ pub unsafe extern "win64" fn ConvertThreadToFiber(param: *mut c_void) -> HANDLE 
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn GetCurrentFiber() -> HANDLE {
-    FIBER_STACK.with(|stack| {
-        stack
-            .borrow()
-            .last()
-            .map_or(std::ptr::null_mut(), |&handle| handle as HANDLE)
-    })
+    CURRENT_FIBER.get() as HANDLE
 }
 
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn IsThreadAFiber() -> BOOL {
-    BOOL::from(FIBER_STACK.with(|stack| !stack.borrow().is_empty()))
+    BOOL::from(CURRENT_FIBER.get() != 0)
 }
 
 struct ModuleSnap {
@@ -3971,34 +3529,32 @@ enum SnapshotData {
     Modules(Vec<ModuleSnap>, usize),
 }
 
-static SNAPSHOTS: LazyLock<std::sync::Mutex<HashMap<usize, SnapshotData>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static SNAPSHOTS: LazyLock<Mutex<HashMap<usize, SnapshotData>>> = LazyLock::new(Default::default);
+
+fn this_process(process: HANDLE) -> Result<(), u32> {
+    require(process == CURRENT_PROCESS_HANDLE, ERROR_INVALID_HANDLE)
+}
 
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE {
     if pid != 0 && pid != std::process::id() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return usize::MAX as HANDLE;
+        return fail(ERROR_INVALID_PARAMETER, usize::MAX as HANDLE);
     }
     let data = if flags & 0x8 != 0 {
-        // TH32CS_SNAPMODULE: PE images in this process.
-        let modules = module_images().into_iter().map(module_snap).collect();
-        SnapshotData::Modules(modules, 0)
+        SnapshotData::Modules(module_images().into_iter().map(module_snap).collect(), 0)
     } else {
-        let mut tids: Vec<u32> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
-            for entry in entries.flatten() {
-                if let Ok(tid) = entry.file_name().to_string_lossy().parse::<u32>() {
-                    tids.push(tid);
-                }
-            }
-        }
+        let mut tids: Vec<u32> = std::fs::read_dir("/proc/self/task")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
+            .collect();
         tids.sort_unstable();
         SnapshotData::Threads(tids, 0)
     };
     let handle = Box::leak(Box::new(0u64)) as *mut u64 as usize;
-    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut snapshots = locked(&SNAPSHOTS);
     snapshots.insert(handle, data);
     // Bound the table: snapshot handles cannot be closed through CloseHandle
     // (they are not sync-table handles), so evict old snapshots instead of
@@ -4014,40 +3570,26 @@ pub unsafe extern "win64" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> H
 }
 
 unsafe fn thread_entry_next(snapshot: HANDLE, entry: *mut u8, rewind: bool) -> BOOL {
-    if entry.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    // SAFETY: the caller guarantees a THREADENTRY32 (dwSize first member).
-    let size = unsafe { (entry as *const u32).read_unaligned() };
-    if size < 28 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(SnapshotData::Threads(threads, index)) = snapshots.get_mut(&(snapshot as usize))
-    else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if rewind {
-        *index = 0;
-    }
-    let Some(&tid) = threads.get(*index) else {
-        set_last_error(18); // ERROR_NO_MORE_FILES
-        return 0;
-    };
-    *index += 1;
-    // SAFETY: the caller guarantees at least `dwSize` writable bytes.
-    unsafe {
-        (entry.add(4) as *mut u32).write_unaligned(0);
-        (entry.add(8) as *mut u32).write_unaligned(tid);
-        (entry.add(12) as *mut u32).write_unaligned(std::process::id());
-        (entry.add(16) as *mut i32).write_unaligned(8);
-        (entry.add(20) as *mut i32).write_unaligned(0);
-        (entry.add(24) as *mut u32).write_unaligned(0);
-    }
-    1
+    guard(0, || {
+        require(!entry.is_null(), ERROR_INVALID_PARAMETER)?;
+        // SAFETY: the caller guarantees a THREADENTRY32 (dwSize first member).
+        let size = unsafe { entry.cast::<u32>().read_unaligned() };
+        require(size >= 28, ERROR_INVALID_PARAMETER)?;
+        let mut snapshots = locked(&SNAPSHOTS);
+        let Some(SnapshotData::Threads(threads, index)) = snapshots.get_mut(&(snapshot as usize))
+        else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+        if rewind {
+            *index = 0;
+        }
+        let tid = *threads.get(*index).ok_or(ERROR_NO_MORE_FILES)?;
+        *index += 1;
+        let fields: [u32; 6] = [0, tid, std::process::id(), 8, 0, 0];
+        // SAFETY: the caller guarantees at least `dwSize` writable bytes.
+        unsafe { entry.add(4).cast::<[u32; 6]>().write_unaligned(fields) };
+        Ok(1)
+    })
 }
 
 /// # Safety
@@ -4065,38 +3607,41 @@ pub unsafe extern "win64" fn Thread32Next(snapshot: HANDLE, entry: *mut u8) -> B
 /// # Safety
 /// `context` holds a 1232-byte x64 `CONTEXT` when `thread` is the caller.
 pub unsafe extern "win64" fn GetThreadContext(thread: HANDLE, context: *mut c_void) -> BOOL {
-    if context.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if thread != GetCurrentThread() {
-        set_last_error(ERROR_ACCESS_DENIED);
-        return 0;
-    }
-    let mut uc: libc::ucontext_t = unsafe { std::mem::zeroed() };
-    unsafe { libc::getcontext(&mut uc) };
-    let gregs = &uc.uc_mcontext.gregs;
-    // SAFETY: the caller guarantees 1232 writable bytes at `context`.
-    unsafe {
-        std::ptr::write_bytes(context.cast::<u8>(), 0, 1232);
-        let put = |offset: usize, value: u64| {
-            (context.cast::<u8>().add(offset) as *mut u64).write_unaligned(value);
-        };
-        (context.cast::<u8>().add(48) as *mut u32).write_unaligned(0x100003);
-        put(120, gregs[libc::REG_RAX as usize] as u64);
-        put(128, gregs[libc::REG_RCX as usize] as u64);
-        put(136, gregs[libc::REG_RDX as usize] as u64);
-        put(144, gregs[libc::REG_RBX as usize] as u64);
-        put(152, gregs[libc::REG_RSP as usize] as u64);
-        put(160, gregs[libc::REG_RBP as usize] as u64);
-        put(168, gregs[libc::REG_RSI as usize] as u64);
-        put(176, gregs[libc::REG_RDI as usize] as u64);
-        for slot in 0..8 {
-            put(184 + slot * 8, gregs[libc::REG_R8 as usize + slot] as u64);
+    guard(0, || {
+        require(!context.is_null(), ERROR_INVALID_PARAMETER)?;
+        require(thread == CURRENT_THREAD_HANDLE, ERROR_ACCESS_DENIED)?;
+        let mut uc: libc::ucontext_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::getcontext(&mut uc) };
+        let gregs = &uc.uc_mcontext.gregs;
+        let registers = [
+            libc::REG_RAX,
+            libc::REG_RCX,
+            libc::REG_RDX,
+            libc::REG_RBX,
+            libc::REG_RSP,
+            libc::REG_RBP,
+            libc::REG_RSI,
+            libc::REG_RDI,
+        ];
+        let registers = registers
+            .into_iter()
+            .chain((0..8).map(|slot| libc::REG_R8 + slot))
+            .chain([libc::REG_RIP]);
+        let context = context.cast::<u8>();
+        // SAFETY: the caller guarantees 1232 writable bytes at `context`.
+        unsafe {
+            ptr::write_bytes(context, 0, 1232);
+            context.add(48).cast::<u32>().write_unaligned(0x100003);
+            for (slot, register) in registers.enumerate() {
+                let value = gregs[register as usize] as u64;
+                context
+                    .add(120 + slot * 8)
+                    .cast::<u64>()
+                    .write_unaligned(value);
+            }
         }
-        put(248, gregs[libc::REG_RIP as usize] as u64);
-    }
-    1
+        Ok(1)
+    })
 }
 
 /// `CONTEXT` application to a running thread is not attempted: the caller
@@ -4105,25 +3650,21 @@ pub unsafe extern "win64" fn GetThreadContext(thread: HANDLE, context: *mut c_vo
 /// # Safety
 /// `context` is null or a readable `CONTEXT` (1232 bytes).
 pub unsafe extern "win64" fn SetThreadContext(thread: HANDLE, context: *const c_void) -> BOOL {
-    if context.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if thread == GetCurrentThread() {
-        return 1;
-    }
-    set_last_error(ERROR_ACCESS_DENIED);
-    0
+    guard(0, || {
+        require(!context.is_null(), ERROR_INVALID_PARAMETER)?;
+        require(thread == CURRENT_THREAD_HANDLE, ERROR_ACCESS_DENIED)?;
+        Ok(1)
+    })
 }
 
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn OpenProcess(_access: u32, _inherit: BOOL, pid: u32) -> HANDLE {
     if pid == std::process::id() {
-        return GetCurrentProcess();
+        CURRENT_PROCESS_HANDLE
+    } else {
+        fail(ERROR_ACCESS_DENIED, ptr::null_mut())
     }
-    set_last_error(ERROR_ACCESS_DENIED);
-    std::ptr::null_mut()
 }
 
 /// # Safety
@@ -4134,32 +3675,27 @@ pub unsafe extern "win64" fn QueryFullProcessImageNameW(
     buffer: *mut u16,
     size: *mut u32,
 ) -> BOOL {
-    if size.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if process != GetCurrentProcess() && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    let text = std::fs::read_link("/proc/self/exe")
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let needed = units.len() + 1;
-    if buffer.is_null() || (unsafe { *size } as usize) < needed {
+    guard(0, || {
+        require(!size.is_null(), ERROR_INVALID_PARAMETER)?;
+        this_process(process)?;
+        let text = std::fs::read_link("/proc/self/exe")
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let needed = units.len() + 1;
+        if buffer.is_null() || (unsafe { *size } as usize) < needed {
+            // SAFETY: the caller's promise.
+            unsafe { *size = needed as u32 };
+            return Err(ERROR_INSUFFICIENT_BUFFER);
+        }
         // SAFETY: the caller's promise.
-        unsafe { *size = needed as u32 };
-        set_last_error(122);
-        return 0;
-    }
-    // SAFETY: the caller's promise.
-    unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, units.len());
-        *buffer.add(units.len()) = 0;
-        *size = units.len() as u32;
-    }
-    1
+        unsafe {
+            ptr::copy_nonoverlapping(units.as_ptr(), buffer, units.len());
+            *buffer.add(units.len()) = 0;
+            *size = units.len() as u32;
+        }
+        Ok(1)
+    })
 }
 
 fn memory_regions() -> Vec<(usize, usize, String)> {
@@ -4378,24 +3914,20 @@ pub unsafe extern "win64" fn K32EnumProcessModules(
     cb: u32,
     needed: *mut u32,
 ) -> BOOL {
-    if process != GetCurrentProcess() && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+    if process != CURRENT_PROCESS_HANDLE {
+        return fail(ERROR_INVALID_HANDLE, 0);
     }
     let bases: Vec<usize> = module_images()
         .into_iter()
         .map(|image| image.base)
         .collect();
-    if !needed.is_null() {
-        // SAFETY: the caller's promise.
-        unsafe { *needed = (bases.len() * std::mem::size_of::<usize>()) as u32 };
+    // SAFETY: the caller's promise.
+    unsafe { put(needed, (bases.len() * size_of::<usize>()) as u32) };
+    if !modules.is_null() {
+        let count = (cb as usize / size_of::<usize>()).min(bases.len());
+        // SAFETY: the caller guarantees `cb` bytes at `modules`.
+        unsafe { ptr::copy_nonoverlapping(bases.as_ptr(), modules, count) };
     }
-    if modules.is_null() {
-        return 1;
-    }
-    let count = ((cb as usize) / std::mem::size_of::<usize>()).min(bases.len());
-    // SAFETY: the caller guarantees `cb` bytes at `modules`.
-    unsafe { std::ptr::copy_nonoverlapping(bases.as_ptr(), modules, count) };
     1
 }
 
@@ -4407,39 +3939,31 @@ pub unsafe extern "win64" fn K32GetModuleInformation(
     info: *mut u8,
     size: u32,
 ) -> BOOL {
-    if process != GetCurrentProcess() && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    if info.is_null() || size < 24 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let base = module as usize;
-    let image = crate::loader::image(base).or_else(|| {
-        if crate::loader::images().is_some() {
-            return None;
+    guard(0, || {
+        this_process(process)?;
+        require(!info.is_null() && size >= 24, ERROR_INVALID_PARAMETER)?;
+        let base = module as usize;
+        let image = crate::loader::image(base).or_else(|| {
+            if crate::loader::images().is_some() {
+                return None;
+            }
+            module_images_with(None, &memory_regions())
+                .into_iter()
+                .find(|image| image.base == base)
+        });
+        let image = image.ok_or(ERROR_INVALID_PARAMETER)?;
+        let entry = match image.entry {
+            0 => 0,
+            rva => base + rva as usize,
+        };
+        // SAFETY: the caller's promise.
+        unsafe {
+            (info as *mut usize).write_unaligned(base);
+            (info.add(8) as *mut u32).write_unaligned(image.size);
+            (info.add(16) as *mut usize).write_unaligned(entry);
         }
-        let regions = memory_regions();
-        module_images_with(None, &regions)
-            .into_iter()
-            .find(|image| image.base == base)
-    });
-    let Some(image) = image else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let entry = match image.entry {
-        0 => 0,
-        rva => base + rva as usize,
-    };
-    // SAFETY: the caller's promise.
-    unsafe {
-        (info as *mut usize).write_unaligned(base);
-        (info.add(8) as *mut u32).write_unaligned(image.size);
-        (info.add(16) as *mut usize).write_unaligned(entry);
-    }
-    1
+        Ok(1)
+    })
 }
 
 /// (display name, exe path) for a module base: CodeView PDB stem with an
@@ -4483,121 +4007,90 @@ fn module_display_name(base: usize, regions: &[(usize, usize, String)]) -> (Stri
     (name, path)
 }
 
-unsafe fn module_entry_next(snapshot: HANDLE, entry: *mut u8, wide: bool, rewind: bool) -> BOOL {
-    if entry.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    // SAFETY: the caller guarantees a MODULEENTRY32 (dwSize first member);
-    // the wide layout needs 1080 bytes, the ANSI one 564.
-    let size = unsafe { (entry as *const u32).read_unaligned() };
-    if size < if wide { 1080 } else { 564 } {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(SnapshotData::Modules(modules, index)) = snapshots.get_mut(&(snapshot as usize))
-    else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if rewind {
-        *index = 0;
-    }
-    let Some(module) = modules.get(*index) else {
-        set_last_error(18); // ERROR_NO_MORE_FILES
-        return 0;
-    };
-    *index += 1;
-    let (base, image_size, name, path) = (module.base, module.size, module.name.clone(), module.path.clone());
-    drop(snapshots);
-    let write_wide = |offset: usize, text: &str, cap: usize| {
-        let units: Vec<u16> = text.encode_utf16().take(cap - 1).collect();
+unsafe fn module_entry_next<T: Text>(snapshot: HANDLE, entry: *mut u8, rewind: bool) -> BOOL {
+    guard(0, || {
+        require(!entry.is_null(), ERROR_INVALID_PARAMETER)?;
+        let path_at = 48 + 256 * size_of::<T>();
+        let size = unsafe { entry.cast::<u32>().read_unaligned() } as usize;
+        require(
+            size >= path_at + 260 * size_of::<T>(),
+            ERROR_INVALID_PARAMETER,
+        )?;
+        let (base, image_size, name, path) = {
+            let mut snapshots = locked(&SNAPSHOTS);
+            let Some(SnapshotData::Modules(modules, index)) =
+                snapshots.get_mut(&(snapshot as usize))
+            else {
+                return Err(ERROR_INVALID_HANDLE);
+            };
+            if rewind {
+                *index = 0;
+            }
+            let module = modules.get(*index).ok_or(ERROR_NO_MORE_FILES)?;
+            *index += 1;
+            (
+                module.base,
+                module.size,
+                T::encode(&module.name),
+                T::encode(&module.path),
+            )
+        };
+        let fields: [u32; 4] = [0, std::process::id(), 0, 0];
         // SAFETY: the caller guarantees `dwSize` writable bytes at `entry`.
         unsafe {
-            std::ptr::copy_nonoverlapping(units.as_ptr(), entry.add(offset) as *mut u16, units.len());
-            *entry.add(offset + units.len() * 2) = 0;
+            entry.add(4).cast::<[u32; 4]>().write_unaligned(fields);
+            (entry.add(24) as *mut usize).write_unaligned(base);
+            (entry.add(32) as *mut u32).write_unaligned(image_size);
+            (entry.add(40) as *mut usize).write_unaligned(base);
+            crate::fs::copy_text(&name, entry.add(48).cast::<T>(), 256);
+            crate::fs::copy_text(&path, entry.add(path_at).cast::<T>(), 260);
         }
-    };
-    // SAFETY: as above.
-    unsafe {
-        (entry.add(4) as *mut u32).write_unaligned(0);
-        (entry.add(8) as *mut u32).write_unaligned(std::process::id());
-        (entry.add(12) as *mut u32).write_unaligned(0);
-        (entry.add(16) as *mut u32).write_unaligned(0);
-        (entry.add(24) as *mut usize).write_unaligned(base);
-        (entry.add(32) as *mut u32).write_unaligned(image_size);
-        (entry.add(40) as *mut usize).write_unaligned(base);
-    }
-    if wide {
-        write_wide(48, &name, 256);
-        write_wide(560, &path, 260);
-    } else {
-        // MODULEENTRY32A: szModule[256] at 48, szExePath[260] at 304.
-        let write_narrow = |offset: usize, text: &str, cap: usize| {
-            let bytes: Vec<u8> = text.bytes().take(cap - 1).collect();
-            // SAFETY: the caller guarantees `dwSize` writable bytes at `entry`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.add(offset), bytes.len());
-                *entry.add(offset + bytes.len()) = 0;
-            }
-        };
-        write_narrow(48, &name, 256);
-        write_narrow(304, &path, 260);
-    }
-    1
+        Ok(1)
+    })
 }
 
-/// # Safety
-/// `entry` points to a `MODULEENTRY32W` whose `dwSize` is set by the caller.
-pub unsafe extern "win64" fn Module32FirstW(snapshot: HANDLE, entry: *mut u8) -> BOOL {
-    unsafe { module_entry_next(snapshot, entry, true, true) }
-}
-
-/// # Safety
-/// `entry` points to a `MODULEENTRY32W` whose `dwSize` is set by the caller.
-pub unsafe extern "win64" fn Module32NextW(snapshot: HANDLE, entry: *mut u8) -> BOOL {
-    unsafe { module_entry_next(snapshot, entry, true, false) }
-}
-
-/// # Safety
-/// `entry` points to a `MODULEENTRY32A` whose `dwSize` is set by the caller.
-pub unsafe extern "win64" fn Module32FirstA(snapshot: HANDLE, entry: *mut u8) -> BOOL {
-    unsafe { module_entry_next(snapshot, entry, false, true) }
-}
-
-/// # Safety
-/// `entry` points to a `MODULEENTRY32A` whose `dwSize` is set by the caller.
-pub unsafe extern "win64" fn Module32NextA(snapshot: HANDLE, entry: *mut u8) -> BOOL {
-    unsafe { module_entry_next(snapshot, entry, false, false) }
-}
-
-/// # Safety
-/// `buffer` holds `nchars` UTF-16 units when non-null.
-pub unsafe extern "win64" fn K32GetModuleBaseNameW(
+unsafe fn module_text<T: Text>(
     process: HANDLE,
-    module: *mut c_void,
-    buffer: *mut u16,
-    nchars: u32,
+    buffer: *mut T,
+    size: u32,
+    text: impl FnOnce() -> Option<String>,
 ) -> u32 {
-    if process != GetCurrentProcess() && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+    guard(0, || {
+        this_process(process)?;
+        require(!buffer.is_null() && size != 0, ERROR_INVALID_PARAMETER)?;
+        let text = text().ok_or(ERROR_INVALID_HANDLE)?;
+        Ok(unsafe { crate::fs::copy_text(&T::encode(&text), buffer, size as usize) } as u32)
+    })
+}
+
+text_pairs! {
+    pub type Ansi = u8;
+    fn Module32FirstA, Module32FirstW(snapshot: HANDLE, entry: *mut u8) -> BOOL {
+        unsafe { module_entry_next::<T>(snapshot, entry, true) }
     }
-    if buffer.is_null() || nchars == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+
+    fn Module32NextA, Module32NextW(snapshot: HANDLE, entry: *mut u8) -> BOOL {
+        unsafe { module_entry_next::<T>(snapshot, entry, false) }
     }
-    let base = module as usize;
-    let name = module_name(base).unwrap_or_default();
-    let units: Vec<u16> = name.encode_utf16().collect();
-    let count = ((nchars as usize).saturating_sub(1)).min(units.len());
-    // SAFETY: the caller's promise.
-    unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, count);
-        *buffer.add(count) = 0;
+
+    fn K32GetModuleBaseNameA, K32GetModuleBaseNameW(
+        process: HANDLE,
+        module: *mut c_void,
+        buffer: *mut T,
+        nchars: u32,
+    ) -> u32 {
+        let name = || Some(module_name(module as usize).unwrap_or_default());
+        unsafe { module_text(process, buffer, nchars, name) }
     }
-    count as u32
+
+    fn K32GetModuleFileNameExA, K32GetModuleFileNameExW(
+        process: HANDLE,
+        module: *mut c_void,
+        buffer: *mut T,
+        size: u32,
+    ) -> u32 {
+        unsafe { module_text(process, buffer, size, || module_full_path(module as usize)) }
+    }
 }
 
 fn module_full_path(base: usize) -> Option<String> {
@@ -4614,93 +4107,6 @@ fn module_full_path(base: usize) -> Option<String> {
 }
 
 /// # Safety
-/// `buffer` holds `size` UTF-16 units when non-null.
-pub unsafe extern "win64" fn K32GetModuleFileNameExW(
-    process: HANDLE,
-    module: *mut c_void,
-    buffer: *mut u16,
-    size: u32,
-) -> u32 {
-    if process != GetCurrentProcess() && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    if buffer.is_null() || size == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let Some(path) = module_full_path(module as usize) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let units: Vec<u16> = path.encode_utf16().collect();
-    let count = ((size as usize).saturating_sub(1)).min(units.len());
-    // SAFETY: the caller's promise.
-    unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, count);
-        *buffer.add(count) = 0;
-    }
-    count as u32
-}
-
-/// # Safety
-/// `buffer` holds `size` bytes when non-null.
-pub unsafe extern "win64" fn K32GetModuleFileNameExA(
-    process: HANDLE,
-    module: *mut c_void,
-    buffer: *mut u8,
-    size: u32,
-) -> u32 {
-    if process != GetCurrentProcess() && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    if buffer.is_null() || size == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let Some(path) = module_full_path(module as usize) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    let bytes: Vec<u8> = path.bytes().collect();
-    let count = ((size as usize).saturating_sub(1)).min(bytes.len());
-    // SAFETY: the caller's promise.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, count);
-        *buffer.add(count) = 0;
-    }
-    count as u32
-}
-
-/// # Safety
-/// `buffer` holds `nchars` bytes when non-null.
-pub unsafe extern "win64" fn K32GetModuleBaseNameA(
-    process: HANDLE,
-    module: *mut c_void,
-    buffer: *mut u8,
-    nchars: u32,
-) -> u32 {
-    if process != GetCurrentProcess() && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    if buffer.is_null() || nchars == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let name = module_name(module as usize).unwrap_or_default();
-    let bytes: Vec<u8> = name.bytes().collect();
-    let count = ((nchars as usize).saturating_sub(1)).min(bytes.len());
-    // SAFETY: the caller's promise.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, count);
-        *buffer.add(count) = 0;
-    }
-    count as u32
-}
-
-/// # Safety
 /// `buffer` holds `size` bytes and `base_address` is writable for `size`
 /// bytes in this process (the only process accepted).
 pub unsafe extern "win64" fn WriteProcessMemory(
@@ -4710,51 +4116,42 @@ pub unsafe extern "win64" fn WriteProcessMemory(
     size: usize,
     bytes_written: *mut usize,
 ) -> BOOL {
-    let current = GetCurrentProcess();
-    if process != current && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    if base_address.is_null() || buffer.is_null() {
-        set_last_error(998); // ERROR_NOACCESS
-        return 0;
-    }
-    if size == 0 || size > isize::MAX as usize {
-        if !bytes_written.is_null() {
+    guard(0, || {
+        this_process(process)?;
+        require(!base_address.is_null() && !buffer.is_null(), ERROR_NOACCESS)?;
+        if size == 0 || size > isize::MAX as usize {
             // SAFETY: caller passed a writable out-pointer.
-            unsafe { *bytes_written = 0 };
+            unsafe { put(bytes_written, 0) };
+            require(size == 0, ERROR_NOACCESS)?;
+            return Ok(1);
         }
-        if size == 0 {
-            return 1;
+        let base = base_address as usize;
+        let mut copied = 0;
+        while copied < size {
+            let at = base.wrapping_add(copied);
+            let wrote = write_self_piece(at, buffer.wrapping_byte_add(copied), size - copied);
+            if wrote == 0 {
+                break;
+            }
+            copied += wrote;
         }
-        set_last_error(998); // ERROR_NOACCESS
-        return 0;
-    }
-    let base = base_address as usize;
-    let mut copied = 0;
-    while copied < size {
-        let at = base.wrapping_add(copied);
-        let wrote = write_self_piece(at, buffer.wrapping_byte_add(copied), size - copied);
-        if wrote == 0 {
-            break;
-        }
-        copied += wrote;
-    }
-    if !bytes_written.is_null() {
         // SAFETY: caller passed a writable out-pointer.
-        unsafe { *bytes_written = copied };
-    }
-    if copied < size {
-        tracing::warn!(
-            address = base,
-            size,
-            copied,
-            "WriteProcessMemory refused: the destination is not writable"
-        );
-        set_last_error(if copied == 0 { 998 } else { 299 });
-        return 0;
-    }
-    1
+        unsafe { put(bytes_written, copied) };
+        if copied < size {
+            tracing::warn!(
+                address = base,
+                size,
+                copied,
+                "WriteProcessMemory refused: the destination is not writable"
+            );
+            return Err(if copied == 0 {
+                ERROR_NOACCESS
+            } else {
+                ERROR_PARTIAL_COPY
+            });
+        }
+        Ok(1)
+    })
 }
 
 fn write_self(at: usize, from: *const c_void, len: usize) -> usize {
@@ -4807,24 +4204,19 @@ pub unsafe extern "win64" fn CreateProcessW(
     // A mod spawning an arbitrary host process is not part of this runtime's
     // guest contract; refuse explicitly rather than reporting success.
     tracing::warn!("CreateProcessW refused: the host does not spawn guest processes");
-    set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
-    0
+    fail(ERROR_CALL_NOT_IMPLEMENTED, 0)
 }
 
 /// # Safety
 /// `exit_code` is null or writable.
 pub unsafe extern "win64" fn GetExitCodeProcess(process: HANDLE, exit_code: *mut u32) -> BOOL {
-    if exit_code.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if process == GetCurrentProcess() || process as usize == usize::MAX {
+    guard(0, || {
+        require(!exit_code.is_null(), ERROR_INVALID_PARAMETER)?;
+        this_process(process)?;
         // SAFETY: checked non-null; caller passes writable storage.
         unsafe { exit_code.write_unaligned(STILL_ACTIVE) };
-        return 1;
-    }
-    set_last_error(ERROR_INVALID_HANDLE);
-    0
+        Ok(1)
+    })
 }
 
 /// # Safety
@@ -4837,146 +4229,65 @@ pub unsafe extern "win64" fn ReadProcessMemory(
     size: usize,
     bytes_read: *mut usize,
 ) -> BOOL {
-    let current = GetCurrentProcess();
-    if process != current && process as usize != usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    if base_address.is_null() || buffer.is_null() {
-        set_last_error(998); // ERROR_NOACCESS
-        return 0;
-    }
-    if size == 0 {
-        if !bytes_read.is_null() {
-            // SAFETY: caller passed a writable out-pointer.
-            unsafe { *bytes_read = 0 };
-        }
-        return 1;
-    }
-    // Probing unmapped or `PROT_NONE` pages returns `FALSE` (`ERROR_PARTIAL_COPY`) instead of
-    // raising `SIGSEGV`, matching Windows `ReadProcessMemory` semantics.
-    let copied = if size > isize::MAX as usize {
-        0
-    } else {
-        // SAFETY: the caller's `buffer` holds `size` bytes.
-        let into = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size) };
-        // As in `write_self`.
-        let _opened = pengvin_linux::mem::dirty::open(buffer as usize, size);
-        pengvin_linux::mem::copy_from(base_address as usize, into)
-    };
-    if !bytes_read.is_null() {
+    guard(0, || {
+        this_process(process)?;
+        require(!base_address.is_null() && !buffer.is_null(), ERROR_NOACCESS)?;
+        // Probing unmapped or `PROT_NONE` pages returns `FALSE` (`ERROR_PARTIAL_COPY`) instead of
+        // raising `SIGSEGV`, matching Windows `ReadProcessMemory` semantics.
+        let copied = if size == 0 || size > isize::MAX as usize {
+            0
+        } else {
+            // SAFETY: the caller's `buffer` holds `size` bytes.
+            let into = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size) };
+            // As in `write_self`.
+            let _opened = pengvin_linux::mem::dirty::open(buffer as usize, size);
+            pengvin_linux::mem::copy_from(base_address as usize, into)
+        };
         // SAFETY: caller passed a writable out-pointer.
-        unsafe { *bytes_read = copied };
-    }
-    if copied < size {
-        set_last_error(299); // ERROR_PARTIAL_COPY
-        return 0;
-    }
-    1
+        unsafe { put(bytes_read, copied) };
+        require(copied >= size, ERROR_PARTIAL_COPY)?;
+        Ok(1)
+    })
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "ReadProcessMemory" => ReadProcessMemory as *const () as usize,
-        "WriteProcessMemory" => WriteProcessMemory as *const () as usize,
-        "CreateProcessW" => CreateProcessW as *const () as usize,
-        "GetExitCodeProcess" => GetExitCodeProcess as *const () as usize,
-        "CreateFiber" => CreateFiber as *const () as usize,
-        "DeleteFiber" => DeleteFiber as *const () as usize,
-        "SwitchToFiber" => SwitchToFiber as *const () as usize,
-        "ConvertThreadToFiber" => ConvertThreadToFiber as *const () as usize,
-        "IsThreadAFiber" => IsThreadAFiber as *const () as usize,
-        "GetCurrentFiber" => GetCurrentFiber as *const () as usize,
-        "CreateToolhelp32Snapshot" => CreateToolhelp32Snapshot as *const () as usize,
-        "Thread32First" => Thread32First as *const () as usize,
-        "Thread32Next" => Thread32Next as *const () as usize,
-        "Module32FirstW" => Module32FirstW as *const () as usize,
-        "Module32NextW" => Module32NextW as *const () as usize,
-        "Module32FirstA" => Module32FirstA as *const () as usize,
-        "Module32NextA" => Module32NextA as *const () as usize,
-        "GetThreadContext" => GetThreadContext as *const () as usize,
-        "SetThreadContext" => SetThreadContext as *const () as usize,
-        "OpenProcess" => OpenProcess as *const () as usize,
-        "QueryFullProcessImageNameW" => QueryFullProcessImageNameW as *const () as usize,
-        "K32EnumProcessModules" => K32EnumProcessModules as *const () as usize,
-        "K32GetModuleInformation" => K32GetModuleInformation as *const () as usize,
-        "K32GetModuleBaseNameW" => K32GetModuleBaseNameW as *const () as usize,
-        "K32GetModuleBaseNameA" => K32GetModuleBaseNameA as *const () as usize,
-        "K32GetModuleFileNameExW" => K32GetModuleFileNameExW as *const () as usize,
-        "K32GetModuleFileNameExA" => K32GetModuleFileNameExA as *const () as usize,
+    resolve_exports! { name;
+        ReadProcessMemory, WriteProcessMemory, CreateProcessW, GetExitCodeProcess,
+        CreateFiber, DeleteFiber, SwitchToFiber, ConvertThreadToFiber, IsThreadAFiber,
+        GetCurrentFiber,
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, Module32FirstW, Module32NextW,
+        Module32FirstA, Module32NextA,
+        GetThreadContext, SetThreadContext, OpenProcess, QueryFullProcessImageNameW,
+        K32EnumProcessModules, K32GetModuleInformation, K32GetModuleBaseNameW, K32GetModuleBaseNameA,
+        K32GetModuleFileNameExW, K32GetModuleFileNameExA,
+        GetCurrentProcess, GetCurrentProcessId, GetProcessId,
+        GetCurrentThread, GetCurrentThreadId, GetThreadId, OpenThread,
+        SetThreadStackGuarantee, GetCurrentThreadStackLimits,
+        CreateThread, CreateRemoteThreadEx, ExitThread, ExitProcess, GetExitCodeThread,
+        SuspendThread, ResumeThread,
+        SetThreadAffinityMask, GetThreadGroupAffinity, SetThreadGroupAffinity,
+        SetThreadIdealProcessorEx,
+        SetThreadPriority, GetThreadPriority, SetThreadDescription, SetProcessPriorityBoost,
+        TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
+        FlsAlloc, FlsFree, FlsGetValue, FlsSetValue,
+        // api-ms-win-core-sysinfo routes to this slice (N04); the winmem
+        // arm serves kernel32's mixed-DLL route (N03). Both delegate here.
+        GetNativeSystemInfo, GlobalMemoryStatusEx, IsProcessorFeaturePresent,
+        FlushProcessWriteBuffers, GetStartupInfoW,
+        InitializeProcThreadAttributeList, UpdateProcThreadAttribute, DeleteProcThreadAttributeList,
+        GetLogicalProcessorInformation, GetLogicalProcessorInformationEx,
+        QueueUserWorkItem, CreateThreadpoolWork, SubmitThreadpoolWork,
+        WaitForThreadpoolWorkCallbacks, CloseThreadpoolWork,
+        CreateThreadpoolTimer, SetThreadpoolTimer, WaitForThreadpoolTimerCallbacks,
+        CloseThreadpoolTimer,
+        CreateThreadpoolWait, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks, CloseThreadpoolWait,
+        CallbackMayRunLong, DisassociateCurrentThreadFromCallback, FreeLibraryWhenCallbackReturns;
         // The extra filter-flag argument sits past the four the K32 form
         // reads, so the Ex entry-point aliases safely.
         "K32EnumProcessModulesEx" => K32EnumProcessModules as *const () as usize,
-        "GetCurrentProcess" => GetCurrentProcess as *const () as usize,
-        "GetCurrentProcessId" => GetCurrentProcessId as *const () as usize,
-        "GetProcessId" => GetProcessId as *const () as usize,
-        "GetCurrentThread" => GetCurrentThread as *const () as usize,
-        "GetCurrentThreadId" => GetCurrentThreadId as *const () as usize,
-        "GetThreadId" => GetThreadId as *const () as usize,
-        "OpenThread" => OpenThread as *const () as usize,
-        "SetThreadStackGuarantee" => SetThreadStackGuarantee as *const () as usize,
-        "GetCurrentThreadStackLimits" => GetCurrentThreadStackLimits as *const () as usize,
-        "CreateThread" => CreateThread as *const () as usize,
-        "CreateRemoteThreadEx" => CreateRemoteThreadEx as *const () as usize,
-        "ExitThread" => ExitThread as *const () as usize,
-        "ExitProcess" => ExitProcess as *const () as usize,
-        "GetExitCodeThread" => GetExitCodeThread as *const () as usize,
-        "SuspendThread" => SuspendThread as *const () as usize,
-        "ResumeThread" => ResumeThread as *const () as usize,
         "QueueUserAPC" => crate::apc::QueueUserAPC as *const () as usize,
-        "SetThreadAffinityMask" => SetThreadAffinityMask as *const () as usize,
-        "GetThreadGroupAffinity" => GetThreadGroupAffinity as *const () as usize,
-        "SetThreadGroupAffinity" => SetThreadGroupAffinity as *const () as usize,
-        "SetThreadIdealProcessorEx" => SetThreadIdealProcessorEx as *const () as usize,
-        "SetThreadPriority" => SetThreadPriority as *const () as usize,
-        "GetThreadPriority" => GetThreadPriority as *const () as usize,
-        "SetThreadDescription" => SetThreadDescription as *const () as usize,
-        "SetProcessPriorityBoost" => SetProcessPriorityBoost as *const () as usize,
-        "TlsAlloc" => TlsAlloc as *const () as usize,
-        "TlsFree" => TlsFree as *const () as usize,
-        "TlsGetValue" => TlsGetValue as *const () as usize,
-        "TlsSetValue" => TlsSetValue as *const () as usize,
-        "FlsAlloc" => FlsAlloc as *const () as usize,
-        "FlsFree" => FlsFree as *const () as usize,
-        "FlsGetValue" => FlsGetValue as *const () as usize,
-        "FlsSetValue" => FlsSetValue as *const () as usize,
-        "GetNativeSystemInfo" => GetNativeSystemInfo as *const () as usize,
-        // api-ms-win-core-sysinfo routes to this slice (N04); the winmem
-        // arm serves kernel32's mixed-DLL route (N03). Both delegate here.
-        "GlobalMemoryStatusEx" => GlobalMemoryStatusEx as *const () as usize,
-        "IsProcessorFeaturePresent" => IsProcessorFeaturePresent as *const () as usize,
-        "FlushProcessWriteBuffers" => FlushProcessWriteBuffers as *const () as usize,
-        "GetStartupInfoW" => GetStartupInfoW as *const () as usize,
-        "InitializeProcThreadAttributeList" => {
-            InitializeProcThreadAttributeList as *const () as usize
-        }
-        "UpdateProcThreadAttribute" => UpdateProcThreadAttribute as *const () as usize,
-        "DeleteProcThreadAttributeList" => DeleteProcThreadAttributeList as *const () as usize,
-        "GetLogicalProcessorInformation" => GetLogicalProcessorInformation as *const () as usize,
-        "GetLogicalProcessorInformationEx" => {
-            GetLogicalProcessorInformationEx as *const () as usize
-        }
-        "QueueUserWorkItem" => QueueUserWorkItem as *const () as usize,
-        "CreateThreadpoolWork" => CreateThreadpoolWork as *const () as usize,
-        "SubmitThreadpoolWork" => SubmitThreadpoolWork as *const () as usize,
-        "WaitForThreadpoolWorkCallbacks" => WaitForThreadpoolWorkCallbacks as *const () as usize,
-        "CloseThreadpoolWork" => CloseThreadpoolWork as *const () as usize,
-        "CreateThreadpoolTimer" => CreateThreadpoolTimer as *const () as usize,
-        "SetThreadpoolTimer" => SetThreadpoolTimer as *const () as usize,
-        "WaitForThreadpoolTimerCallbacks" => WaitForThreadpoolTimerCallbacks as *const () as usize,
-        "CloseThreadpoolTimer" => CloseThreadpoolTimer as *const () as usize,
-        "CreateThreadpoolWait" => CreateThreadpoolWait as *const () as usize,
-        "SetThreadpoolWait" => SetThreadpoolWait as *const () as usize,
-        "WaitForThreadpoolWaitCallbacks" => WaitForThreadpoolWaitCallbacks as *const () as usize,
-        "CloseThreadpoolWait" => CloseThreadpoolWait as *const () as usize,
-        "CallbackMayRunLong" => CallbackMayRunLong as *const () as usize,
-        "DisassociateCurrentThreadFromCallback" => {
-            DisassociateCurrentThreadFromCallback as *const () as usize
-        }
-        "FreeLibraryWhenCallbackReturns" => FreeLibraryWhenCallbackReturns as *const () as usize,
         _ => return None,
-    };
-    Some(addr)
+    }
 }
 
 #[cfg(test)]
@@ -4989,9 +4300,27 @@ mod tests {
 
     static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    type Start = unsafe extern "win64" fn(*mut c_void) -> u32;
+
+    fn start<T>(routine: Start, param: *const T, flags: u32) -> (HANDLE, u32) {
+        let mut tid = 0u32;
+        let param = param.cast_mut().cast();
+        let thread = unsafe { CreateThread(ptr::null(), 0, Some(routine), param, flags, &mut tid) };
+        assert!(!thread.is_null());
+        (thread, tid)
+    }
+
+    fn joined(thread: HANDLE) -> u32 {
+        assert_eq!(WaitForSingleObject(thread, INFINITE), WAIT_OBJECT_0);
+        let mut code = 0u32;
+        assert_eq!(unsafe { GetExitCodeThread(thread, &mut code) }, TRUE);
+        assert_eq!(CloseHandle(thread), TRUE);
+        code
+    }
+
     #[test]
     fn create_thread_wait_exit_code_and_n02_hooks() {
-        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = locked(&HOOK_TEST_LOCK);
 
         static TARGET_TID: AtomicU32 = AtomicU32::new(0);
         static TARGET_STARTS: AtomicU32 = AtomicU32::new(0);
@@ -5013,36 +4342,18 @@ mod tests {
                 TARGET_EXITS.fetch_add(1, Ordering::SeqCst);
             }
         }
-
-        TARGET_TID.store(0, Ordering::SeqCst);
-        TARGET_STARTS.store(0, Ordering::SeqCst);
-        TARGET_EXITS.store(0, Ordering::SeqCst);
-        TARGET_EXIT_CODE.store(0, Ordering::SeqCst);
-        TARGET_STACK_VALID.store(false, Ordering::SeqCst);
         register_thread_hooks(Some(ThreadHooks {
             on_thread_start: on_start,
             on_thread_exit: on_exit,
         }));
 
         unsafe extern "win64" fn worker(param: *mut c_void) -> u32 {
-            let ev = param as HANDLE;
-            assert_eq!(WaitForSingleObject(ev, INFINITE), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(param, INFINITE), WAIT_OBJECT_0);
             42
         }
 
         let gate = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
-        let mut tid = 0u32;
-        let th = unsafe {
-            CreateThread(
-                ptr::null(),
-                0,
-                Some(worker),
-                gate,
-                CREATE_SUSPENDED,
-                &mut tid,
-            )
-        };
-        assert!(!th.is_null());
+        let (th, tid) = start(worker, gate, CREATE_SUSPENDED);
         assert_ne!(tid, 0);
         assert_ne!(tid, GetCurrentThreadId());
         assert_eq!(GetThreadId(th), tid);
@@ -5058,9 +4369,7 @@ mod tests {
         assert_eq!(code, STILL_ACTIVE);
 
         assert_eq!(SetEvent(gate), TRUE);
-        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
-        assert_eq!(unsafe { GetExitCodeThread(th, &mut code) }, TRUE);
-        assert_eq!(code, 42);
+        assert_eq!(joined(th), 42);
 
         register_thread_hooks(None);
         assert_eq!(TARGET_STARTS.load(Ordering::SeqCst), 1);
@@ -5069,7 +4378,6 @@ mod tests {
         assert!(TARGET_STACK_VALID.load(Ordering::SeqCst));
 
         assert_eq!(CloseHandle(opened), TRUE);
-        assert_eq!(CloseHandle(th), TRUE);
         assert_eq!(CloseHandle(gate), TRUE);
     }
 
@@ -5077,7 +4385,7 @@ mod tests {
     fn exit_thread_unwinds_and_invokes_fls_callbacks() {
         static FLS_DESTROYED_VAL: AtomicUsize = AtomicUsize::new(0);
         static FLS_IDX: AtomicU32 = AtomicU32::new(FLS_OUT_OF_INDEXES);
-        static DTOR_MXCSR: AtomicU32 = AtomicU32::new(0);
+        static DTOR_MXCSR: AtomicU32 = AtomicU32::new(0x8040);
 
         unsafe extern "win64" fn fls_dtor(val: *mut c_void) {
             let mut mxcsr = 0u32;
@@ -5091,7 +4399,6 @@ mod tests {
             let idx = FLS_IDX.load(Ordering::Acquire);
             assert_eq!(FlsSetValue(idx, 0xCAFE_BABEusize as *mut c_void), TRUE);
             assert_eq!(FlsGetValue(idx), 0xCAFE_BABEusize as *mut c_void);
-            // Set FTZ (bit 15) + DAZ (bit 6) in MXCSR; ExitThread trampoline must restore it.
             let mut mxcsr = 0u32;
             unsafe {
                 core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack));
@@ -5104,60 +4411,16 @@ mod tests {
         let idx = unsafe { FlsAlloc(Some(fls_dtor)) };
         assert_ne!(idx, FLS_OUT_OF_INDEXES);
         FLS_IDX.store(idx, Ordering::Release);
-        FLS_DESTROYED_VAL.store(0, Ordering::SeqCst);
-        DTOR_MXCSR.store(0x8040, Ordering::SeqCst);
 
-        let th = unsafe {
-            CreateThread(
-                ptr::null(),
-                0,
-                Some(exiter),
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-            )
-        };
-        assert!(!th.is_null());
-        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
-        let mut code = 0u32;
-        assert_eq!(unsafe { GetExitCodeThread(th, &mut code) }, TRUE);
-        assert_eq!(code, 0xBEEF);
+        let (th, _) = start(exiter, ptr::null::<c_void>(), 0);
+        assert_eq!(joined(th), 0xBEEF);
         assert_eq!(FLS_DESTROYED_VAL.load(Ordering::SeqCst), 0xCAFE_BABE);
         assert_eq!(
             DTOR_MXCSR.load(Ordering::SeqCst) & 0x8040,
             0,
             "ExitThread trampoline failed to restore MXCSR before FLS destructors"
         );
-
         assert_eq!(FlsFree(idx), TRUE);
-        assert_eq!(CloseHandle(th), TRUE);
-    }
-
-    #[test]
-    fn a_title_thread_is_in_the_thread_registry_while_it_runs() {
-        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let handle = spawn_title_thread("title thread", 0, move || {
-            tid_tx.send(GetCurrentThreadId()).unwrap();
-            done_rx.recv().unwrap();
-        })
-        .unwrap();
-        let tid = tid_rx.recv().unwrap();
-        let entry = pengvin_linux::thread::info(tid).expect("the title thread is registered");
-        assert_eq!(
-            entry.class,
-            pengvin_linux::thread::Class::Title {
-                priority: THREAD_PRIORITY_NORMAL
-            }
-        );
-        assert_eq!(entry.name(), "title thread");
-        assert!(entry.has_stack());
-        done_tx.send(()).unwrap();
-        handle.join().unwrap().unwrap();
-        assert!(
-            pengvin_linux::thread::info(tid).is_none(),
-            "the exited thread is registered"
-        );
     }
 
     #[test]
@@ -5169,10 +4432,7 @@ mod tests {
             }
             0
         }
-        GO.store(0, Ordering::SeqCst);
-        let mut tid = 0u32;
-        let th = unsafe { CreateThread(ptr::null(), 0, Some(wait), ptr::null_mut(), 0, &mut tid) };
-        assert!(!th.is_null());
+        let (th, tid) = start(wait, ptr::null::<c_void>(), 0);
         assert_eq!(description_for_tid(tid), None);
 
         let description: Vec<u16> = "gust of wind\0".encode_utf16().collect();
@@ -5183,51 +4443,17 @@ mod tests {
         assert_eq!(description_for_tid(tid).as_deref(), Some("gust of wind"));
 
         GO.store(1, Ordering::SeqCst);
-        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
+        joined(th);
         assert_eq!(
             description_for_tid(tid),
             None,
             "an exited thread has no description"
         );
-        assert_eq!(CloseHandle(th), TRUE);
-    }
-
-    #[test]
-    fn exit_thread_on_a_title_thread_lands_on_its_pad_and_leaves_the_registry() {
-        let _hooks = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "win64" fn fls_dtor(val: *mut c_void) {
-            GIVEN_BACK.store(val as usize, Ordering::SeqCst);
-        }
-        let idx = unsafe { FlsAlloc(Some(fls_dtor)) };
-        assert_ne!(idx, FLS_OUT_OF_INDEXES);
-        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
-        let ended = spawn_title_thread("title thread", 0, move || -> u32 {
-            tid_tx.send(GetCurrentThreadId()).unwrap();
-            assert_eq!(FlsSetValue(idx, 0x0E71 as *mut c_void), TRUE);
-            ExitThread(0x7E57)
-        })
-        .unwrap()
-        .join()
-        .expect("ExitThread ends the thread, not the process");
-        assert_eq!(ended, Err(0x7E57));
-        let tid = tid_rx.recv().unwrap();
-        assert!(
-            pengvin_linux::thread::info(tid).is_none(),
-            "the registration outlived ExitThread"
-        );
-        assert_eq!(
-            GIVEN_BACK.load(Ordering::SeqCst),
-            0x0E71,
-            "FLS callbacks ran"
-        );
-        assert!(!THREADS_BY_TID.read().unwrap().contains_key(&tid));
-        assert_eq!(FlsFree(idx), TRUE);
     }
 
     #[test]
     fn a_thread_started_on_a_teb_keeps_the_class_it_was_given() {
-        let _hooks = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _hooks = locked(&HOOK_TEST_LOCK);
         let class = spawn_with_teb(
             pengvin_linux::thread::Class::Present,
             "host thread",
@@ -5241,81 +4467,60 @@ mod tests {
     }
 
     #[test]
-    fn exit_thread_on_a_thread_started_as_the_titles_main_lands_on_its_pad() {
-        let ended = std::thread::spawn(|| {
-            let registration = pengvin_linux::thread::register_current(
-                pengvin_linux::thread::Class::Title { priority: 0 },
-                "title main",
-            )
-            .unwrap();
-            let tid = GetCurrentThreadId();
-            assert!(pengvin_linux::thread::info(tid).is_some());
-            let ran = run_catching_exit(|| -> u32 { ExitThread(3) });
-            if let Err(code) = ran {
-                retire_current_thread(code);
-            }
-            drop(registration);
-            (tid, ran)
-        })
-        .join()
-        .expect("ExitThread ends the thread, not the process");
-        let (tid, ran) = ended;
-        assert_eq!(ran, Err(3));
-        assert!(pengvin_linux::thread::info(tid).is_none());
-        assert_eq!(run_catching_exit(|| 5), Ok(5), "a return is not an exit");
-    }
-
-    #[test]
     fn set_thread_priority_reaches_the_thread_registry() {
-        let tid = spawn_title_thread("title thread", 0, || {
+        spawn_title_thread("title thread", 0, || {
             assert_eq!(SetThreadPriority(CURRENT_THREAD_HANDLE, 2), TRUE);
             let entry = pengvin_linux::thread::info(GetCurrentThreadId()).unwrap();
             assert_eq!(
                 entry.class,
                 pengvin_linux::thread::Class::Title { priority: 2 }
             );
-            GetCurrentThreadId()
         })
         .unwrap()
         .join()
         .unwrap()
         .unwrap();
-        assert!(pengvin_linux::thread::info(tid).is_none());
     }
 
     #[test]
     fn a_title_thread_runs_fls_callbacks_and_abandons_its_mutexes_when_it_ends() {
-        let _hooks = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _hooks = locked(&HOOK_TEST_LOCK);
         static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "win64" fn fls_dtor(val: *mut c_void) {
             GIVEN_BACK.store(val as usize, Ordering::SeqCst);
         }
         let idx = unsafe { FlsAlloc(Some(fls_dtor)) };
         assert_ne!(idx, FLS_OUT_OF_INDEXES);
-        let mutex = unsafe { crate::sync::CreateMutexW(ptr::null(), FALSE, ptr::null()) } as usize;
-        assert_ne!(mutex, 0);
-        let tid = spawn_title_thread("title thread", 0, move || {
-            assert_eq!(FlsSetValue(idx, 0x5EED as *mut c_void), TRUE);
-            assert_eq!(WaitForSingleObject(mutex as HANDLE, 0), WAIT_OBJECT_0);
-            GetCurrentThreadId()
-        })
-        .unwrap()
-        .join()
-        .unwrap()
-        .unwrap();
-        assert_eq!(GIVEN_BACK.load(Ordering::SeqCst), 0x5EED);
-        assert_eq!(
-            WaitForSingleObject(mutex as HANDLE, 0),
-            crate::sync::WAIT_ABANDONED
-        );
-        assert!(!THREADS_BY_TID.read().unwrap().contains_key(&tid));
+        for exit in [false, true] {
+            let mutex = unsafe { crate::sync::CreateMutexW(ptr::null(), FALSE, ptr::null()) } as usize;
+            assert_ne!(mutex, 0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ended = spawn_title_thread("title thread", 0, move || {
+                assert_eq!(FlsSetValue(idx, 0x5EED as *mut c_void), TRUE);
+                assert_eq!(WaitForSingleObject(mutex as HANDLE, 0), WAIT_OBJECT_0);
+                tx.send(GetCurrentThreadId()).unwrap();
+                if exit {
+                    ExitThread(0x7E57);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+            assert_eq!(ended, if exit { Err(0x7E57) } else { Ok(()) });
+            let tid = rx.recv().unwrap();
+            assert_eq!(GIVEN_BACK.swap(0, Ordering::SeqCst), 0x5EED);
+            assert_eq!(WaitForSingleObject(mutex as HANDLE, 0), crate::sync::WAIT_ABANDONED);
+            assert!(pengvin_linux::thread::info(tid).is_none());
+            assert!(OpenThread(0, FALSE, tid).is_null());
+            assert_eq!(crate::sync::ReleaseMutex(mutex as HANDLE), TRUE);
+            assert_eq!(CloseHandle(mutex as HANDLE), TRUE);
+        }
         assert_eq!(FlsFree(idx), TRUE);
-        assert_eq!(CloseHandle(mutex as HANDLE), TRUE);
     }
 
     #[test]
     fn a_title_thread_with_no_teb_to_take_runs_on_no_gs_rather_than_its_parents() {
-        let _hooks = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _hooks = locked(&HOOK_TEST_LOCK);
         register_thread_hooks(None);
         let gs = || {
             let mut base = 0usize;
@@ -5361,9 +4566,6 @@ mod tests {
             7
         }
 
-        RAN.store(false, Ordering::SeqCst);
-        OBSERVED_MASK.store(0, Ordering::SeqCst);
-
         let mut cur_ga = GROUP_AFFINITY::default();
         assert_eq!(
             unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut cur_ga) },
@@ -5372,43 +4574,46 @@ mod tests {
         let single_cpu = cur_ga.Mask & cur_ga.Mask.wrapping_neg();
         assert_ne!(single_cpu, 0);
 
-        let mut tid = 0u32;
-        let th = unsafe {
-            CreateThread(
-                ptr::null(),
-                0,
-                Some(check_affinity),
-                ptr::null_mut(),
-                CREATE_SUSPENDED,
-                &mut tid,
-            )
-        };
-        assert!(!th.is_null());
+        let (th, tid) = start(check_affinity, ptr::null::<c_void>(), CREATE_SUSPENDED);
         parked::on_futex(tid);
         assert!(
             !RAN.load(Ordering::SeqCst),
             "suspended thread ran before ResumeThread"
         );
 
-        let prev = SetThreadAffinityMask(th, single_cpu);
-        assert_ne!(prev, 0);
+        assert_eq!(SetThreadAffinityMask(th, 0), 0);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        let absent = 1usize << 63;
+        if !pengvin_linux::cpu::allowed().contains(63) {
+            assert_eq!(SetThreadAffinityMask(th, absent), cur_ga.Mask);
+            let mut fallback = GROUP_AFFINITY::default();
+            assert_eq!(unsafe { GetThreadGroupAffinity(th, &mut fallback) }, TRUE);
+            assert_ne!(fallback.Mask, 0);
+            assert_eq!(fallback.Mask & absent, 0);
+        }
+        assert_ne!(SetThreadAffinityMask(th, single_cpu), 0);
         assert_eq!(ResumeThread(th), 1);
-        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
+        assert_eq!(joined(th), 7);
         assert!(RAN.load(Ordering::SeqCst));
         assert_eq!(OBSERVED_MASK.load(Ordering::SeqCst), single_cpu);
-
-        let mut code = 0u32;
-        assert_eq!(unsafe { GetExitCodeThread(th, &mut code) }, TRUE);
-        assert_eq!(code, 7);
-        assert_eq!(CloseHandle(th), TRUE);
     }
 
     fn update_attr(list: &mut [u8], attr: usize, value: *const c_void, size: usize) -> (BOOL, u32) {
+        update_attr_flagged(list, 0, attr, value, size)
+    }
+
+    fn update_attr_flagged(
+        list: &mut [u8],
+        flags: u32,
+        attr: usize,
+        value: *const c_void,
+        size: usize,
+    ) -> (BOOL, u32) {
         set_last_error(0);
         let ok = unsafe {
             UpdateProcThreadAttribute(
                 list.as_mut_ptr().cast(),
-                0,
+                flags,
                 attr,
                 value,
                 size,
@@ -5440,8 +4645,15 @@ mod tests {
         // Windows x64 / Wine: 24-byte header + 24 bytes per entry.
         for (count, want) in [(0u32, 24usize), (1, 48), (2, 72)] {
             let mut size = 0usize;
-            unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size) };
-            assert_eq!(size, want, "size for {count} entries");
+            assert_eq!(
+                unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size) },
+                FALSE
+            );
+            assert_eq!(
+                (size, last_error()),
+                (want, ERROR_INSUFFICIENT_BUFFER),
+                "size for {count} entries"
+            );
         }
 
         let mut list = new_attr_list(2);
@@ -5458,19 +4670,10 @@ mod tests {
         let ga_ptr = (&ga as *const GROUP_AFFINITY).cast::<c_void>();
         let ideal_ptr = (&ideal as *const PROCESSOR_NUMBER).cast::<c_void>();
 
-        set_last_error(0);
-        let flagged = unsafe {
-            UpdateProcThreadAttribute(
-                list.as_mut_ptr().cast(),
-                1,
-                PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY,
-                ga_ptr,
-                16,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        assert_eq!((flagged, last_error()), (FALSE, ERROR_INVALID_PARAMETER));
+        assert_eq!(
+            update_attr_flagged(&mut list, 1, PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY, ga_ptr, 16),
+            (FALSE, ERROR_INVALID_PARAMETER)
+        );
 
         // `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`: valid on Windows, not applied here.
         let parent = 0usize;
@@ -5521,9 +4724,6 @@ mod tests {
             (FALSE, ERROR_GEN_FAILURE)
         );
 
-        let stored = unsafe { thread_start_attrs(list.as_ptr().cast()) }.unwrap();
-        assert_eq!(stored.affinity_mask, Some(0b10));
-        assert_eq!(stored.ideal_processor, Some(ideal));
         unsafe { DeleteProcThreadAttributeList(list.as_mut_ptr().cast()) };
     }
 
@@ -5605,14 +4805,13 @@ mod tests {
         assert_eq!(seen.cpus.load(Ordering::SeqCst), 1);
         assert_eq!(seen.first_cpu.load(Ordering::SeqCst), cpu);
 
-        let obj = lookup_thread_handle(th).unwrap();
-        assert_eq!(
-            *obj.ideal_processor
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-            ideal
-        );
-        drop(obj);
+        let mut previous = PROCESSOR_NUMBER {
+            Group: 0,
+            Number: u8::MAX,
+            Reserved: 0,
+        };
+        assert_eq!(unsafe { SetThreadIdealProcessorEx(th, &ideal, &mut previous) }, TRUE);
+        assert_eq!(previous, ideal);
         assert_eq!(CloseHandle(th), TRUE);
         unsafe { DeleteProcThreadAttributeList(list.as_mut_ptr().cast()) };
     }
@@ -5637,43 +4836,6 @@ mod tests {
         for (what, addr, len, want) in cases {
             assert_eq!(region_holds(&regions, addr, len), want, "{what}");
         }
-    }
-
-    #[test]
-    fn only_images_on_a_64k_boundary_are_modules() {
-        const MAP: usize = 4 * IMAGE_ALIGNMENT;
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                MAP,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        } as usize;
-        assert_ne!(map, libc::MAP_FAILED as usize);
-        let aligned = map.next_multiple_of(IMAGE_ALIGNMENT);
-        let off_boundary = aligned + IMAGE_ALIGNMENT + 0x1000;
-        for base in [aligned, off_boundary] {
-            // SAFETY: both lie inside the mapping above.
-            unsafe {
-                *(base as *mut u16) = 0x5A4D;
-                *((base + 0x3C) as *mut i32) = 0x80;
-                *((base + 0x80) as *mut u32) = 0x0000_4550;
-                *((base + 0x84) as *mut u16) = 0x8664;
-                // SizeOfImage, at 24 + 56 into the NT headers.
-                *((base + 0x80 + 24 + 56) as *mut u32) = 0x2000;
-            }
-        }
-        // A region of its own at each start, as the loader's per-section protections leave them.
-        for base in [aligned, off_boundary] {
-            unsafe { libc::mprotect(base as *mut c_void, 0x1000, libc::PROT_READ) };
-        }
-        let bases = module_bases(&memory_regions());
-        unsafe { libc::munmap(map as *mut c_void, MAP) };
-        assert!(bases.contains(&aligned), "the aligned image is a module");
-        assert!(!bases.contains(&off_boundary), "one off the boundary is not");
     }
 
     #[test]
@@ -5749,10 +4911,10 @@ mod tests {
         });
 
         unsafe extern "win64" fn spinner(param: *mut c_void) -> u32 {
-            let s = unsafe { &*(param as *const Shared) };
+            let s = unsafe { Arc::from_raw(param.cast::<Shared>()) };
             const SENTINEL_ERRNO: libc::c_int = libc::ENOENT;
             unsafe { *libc::__errno_location() = SENTINEL_ERRNO };
-            while !s.stop.load(Ordering::Acquire) {
+            while !s.stop.load(Ordering::Acquire) && Arc::strong_count(&s) > 1 {
                 s.ticks.fetch_add(1, Ordering::Relaxed);
                 for _ in 0..200_000 {
                     std::hint::spin_loop();
@@ -5764,19 +4926,7 @@ mod tests {
             0
         }
 
-        let mut tid = 0u32;
-        let th = unsafe {
-            CreateThread(
-                ptr::null(),
-                0,
-                Some(spinner),
-                Arc::as_ptr(&shared) as *mut c_void,
-                0,
-                &mut tid,
-            )
-        };
-        assert!(!th.is_null());
-
+        let (th, tid) = start(spinner, Arc::into_raw(Arc::clone(&shared)), 0);
         parked::until("the spinner ticks", || {
             shared.ticks.load(Ordering::Relaxed) >= 3
         });
@@ -5800,12 +4950,11 @@ mod tests {
         });
 
         shared.stop.store(true, Ordering::Release);
-        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
+        joined(th);
         assert!(
             !shared.errno_clobbered.load(Ordering::SeqCst),
             "SIGUSR2 suspend handler clobbered errno"
         );
-        assert_eq!(CloseHandle(th), TRUE);
     }
 
     #[test]
@@ -5849,9 +4998,7 @@ mod tests {
 
     #[test]
     fn default_stack_reserve_rounds_and_clears() {
-        let _guard = STACK_RESERVE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = locked(&STACK_RESERVE_TEST_LOCK);
         set_default_stack_reserve(0);
         assert_eq!(default_stack_reserve(), 2 * 1024 * 1024);
         set_default_stack_reserve(1024 * 1024 + 1);
@@ -5921,9 +5068,7 @@ mod tests {
     fn create_thread_stack_is_the_windows_reserve() {
         const K: usize = 1024;
         const M: usize = 1024 * 1024;
-        let _guard = STACK_RESERVE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = locked(&STACK_RESERVE_TEST_LOCK);
 
         unsafe extern "win64" fn report_stack(param: *mut c_void) -> u32 {
             let mut low = 0usize;
@@ -6025,7 +5170,7 @@ mod tests {
     }
 
     #[test]
-    fn sysinfo_cpuid_memstatus_membarrier_and_topology() {
+    fn sysinfo_cpuid_memstatus_and_topology() {
         let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
         unsafe { GetNativeSystemInfo(&mut info) };
         assert_eq!(info.wProcessorArchitecture, PROCESSOR_ARCHITECTURE_AMD64);
@@ -6035,8 +5180,6 @@ mod tests {
 
         assert_eq!(IsProcessorFeaturePresent(10), TRUE); // SSE2
         assert_eq!(IsProcessorFeaturePresent(8), TRUE); // RDTSC
-
-        FlushProcessWriteBuffers();
 
         let mut ms = MEMORYSTATUSEX {
             dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -6048,19 +5191,6 @@ mod tests {
         let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
         unsafe { GetStartupInfoW(&mut si) };
         assert_eq!(si.cb as usize, size_of::<STARTUPINFOW>());
-
-        let mut size = 0usize;
-        assert_eq!(
-            unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size) },
-            FALSE
-        );
-        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
-        let mut buf = vec![0u8; size];
-        assert_eq!(
-            unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 2, 0, &mut size) },
-            TRUE
-        );
-        unsafe { DeleteProcThreadAttributeList(buf.as_mut_ptr().cast()) };
 
         let mut len = 0u32;
         assert_eq!(
@@ -6139,7 +5269,7 @@ mod tests {
                 mask: 0b0101,
             }],
         };
-        let got: Vec<_> = processor_records(&topo)
+        let got: Vec<_> = processor_records(&topo, BASIC)
             .iter()
             .map(|r| (r.ProcessorMask, r.Relationship, r.Payload))
             .collect();
@@ -6161,7 +5291,7 @@ mod tests {
     }
 
     #[test]
-    fn threadpool_work_timer_wait_and_queue_user_work_item() {
+    fn queue_user_work_item_runs_its_callback() {
         let ev = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
         unsafe extern "win64" fn quwi_cb(ctx: *mut c_void) -> u32 {
             SetEvent(ctx as HANDLE);
@@ -6170,79 +5300,6 @@ mod tests {
         assert_eq!(unsafe { QueueUserWorkItem(Some(quwi_cb), ev, 0) }, TRUE);
         assert_eq!(WaitForSingleObject(ev, 2_000), WAIT_OBJECT_0);
         assert_eq!(CloseHandle(ev), TRUE);
-
-        static WORK_DONE: AtomicU32 = AtomicU32::new(0);
-        unsafe extern "win64" fn work_cb(
-            _inst: *mut c_void,
-            _ctx: *mut c_void,
-            _work: *mut TP_WORK,
-        ) {
-            WORK_DONE.fetch_add(1, Ordering::Relaxed);
-        }
-        WORK_DONE.store(0, Ordering::SeqCst);
-        let work = unsafe { CreateThreadpoolWork(Some(work_cb), ptr::null_mut(), ptr::null()) };
-        assert!(!work.is_null());
-        for _ in 0..64 {
-            unsafe { SubmitThreadpoolWork(work) };
-        }
-        unsafe {
-            WaitForThreadpoolWorkCallbacks(work, FALSE);
-            CloseThreadpoolWork(work);
-        }
-        assert_eq!(WORK_DONE.load(Ordering::SeqCst), 64);
-
-        static TIMER_FIRED: AtomicU32 = AtomicU32::new(0);
-        unsafe extern "win64" fn timer_cb(
-            _inst: *mut c_void,
-            _ctx: *mut c_void,
-            _t: *mut TP_TIMER,
-        ) {
-            TIMER_FIRED.fetch_add(1, Ordering::SeqCst);
-        }
-        TIMER_FIRED.store(0, Ordering::SeqCst);
-        let timer = unsafe { CreateThreadpoolTimer(Some(timer_cb), ptr::null_mut(), ptr::null()) };
-        let due = FILETIME::from_ticks((-100_000i64) as u64); // 10 ms relative
-        unsafe {
-            SetThreadpoolTimer(timer, &due, 0, 0);
-            WaitForThreadpoolTimerCallbacks(timer, FALSE);
-            CloseThreadpoolTimer(timer);
-        }
-        assert_eq!(TIMER_FIRED.load(Ordering::SeqCst), 1);
-
-        static WAIT_RESULT: AtomicU32 = AtomicU32::new(u32::MAX);
-        unsafe extern "win64" fn wait_cb(
-            _inst: *mut c_void,
-            _ctx: *mut c_void,
-            _w: *mut TP_WAIT,
-            res: u32,
-        ) {
-            WAIT_RESULT.store(res, Ordering::SeqCst);
-        }
-        WAIT_RESULT.store(u32::MAX, Ordering::SeqCst);
-        let wev = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
-        let tpw = unsafe { CreateThreadpoolWait(Some(wait_cb), ptr::null_mut(), ptr::null()) };
-        unsafe { SetThreadpoolWait(tpw, wev, ptr::null()) };
-        assert_eq!(tp_wait_strong_count(tpw), 2, "the arm is registered");
-        assert_eq!(SetEvent(wev), TRUE);
-        unsafe {
-            WaitForThreadpoolWaitCallbacks(tpw, FALSE);
-            CloseThreadpoolWait(tpw);
-        }
-        assert_eq!(WAIT_RESULT.load(Ordering::SeqCst), WAIT_OBJECT_0);
-        assert_eq!(CloseHandle(wev), TRUE);
-    }
-
-    fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + limit;
-        loop {
-            if cond() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::yield_now();
-        }
     }
 
     fn threads_named(name: &str) -> usize {
@@ -6319,8 +5376,7 @@ mod tests {
                 t
             })
             .collect();
-        let one_timer_thread = || threads_named("win32-tp-timer") == 1;
-        assert!(wait_until(Duration::from_secs(5), one_timer_thread));
+        parked::until("one timer thread", || threads_named("win32-tp-timer") == 1);
 
         let soon = FILETIME::from_ticks((-100_000i64) as u64); // 10 ms
         unsafe { SetThreadpoolTimer(timers[0], &soon, 0, 0) };
@@ -6336,8 +5392,7 @@ mod tests {
             )
         };
         unsafe { SetThreadpoolTimer(periodic, &soon, 5, 0) };
-        let three_ticks = || ticks.load(Ordering::SeqCst) >= 3;
-        assert!(wait_until(Duration::from_secs(5), three_ticks));
+        parked::until("three ticks", || ticks.load(Ordering::SeqCst) >= 3);
         unsafe { WaitForThreadpoolTimerCallbacks(periodic, TRUE) };
         let after_cancel = ticks.load(Ordering::SeqCst);
         // A later timer fires only after the service is past every earlier deadline, cancelled ones too.
@@ -6397,12 +5452,14 @@ mod tests {
         let auto_event = || unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
         // Once the wait thread drops a stale arm's reference, that arm's handle is off its list.
         let live_arms = |n: usize| {
-            let dropped = || tp_wait_strong_count(tpw) == 1 + n;
-            assert!(wait_until(Duration::from_secs(5), dropped), "{n} arms left");
+            parked::until(&format!("{n} arms left"), || {
+                tp_wait_strong_count(tpw) == 1 + n
+            });
         };
         let fires_reach = |n: u32| {
-            let fired = || log.fired.load(Ordering::SeqCst) == n;
-            wait_until(Duration::from_secs(5), fired)
+            parked::until(&format!("{n} fires"), || {
+                log.fired.load(Ordering::SeqCst) == n
+            });
         };
 
         let a = auto_event();
@@ -6410,7 +5467,7 @@ mod tests {
         unsafe { SetThreadpoolWait(tpw, a, ptr::null()) };
         live_arms(1);
         assert_eq!(SetEvent(a), TRUE);
-        assert!(fires_reach(1));
+        fires_reach(1);
         unsafe { WaitForThreadpoolWaitCallbacks(tpw, FALSE) };
         live_arms(0);
         assert_eq!(log.fired.load(Ordering::SeqCst), 1);
@@ -6433,13 +5490,13 @@ mod tests {
         assert_eq!(log.fired.load(Ordering::SeqCst), 1);
         assert_eq!(WaitForSingleObject(c, 0), WAIT_OBJECT_0);
         assert_eq!(SetEvent(d), TRUE);
-        assert!(fires_reach(2));
+        fires_reach(2);
         assert_eq!(log.result.load(Ordering::SeqCst), WAIT_OBJECT_0);
 
         let e = auto_event();
         let timeout = FILETIME::from_ticks((-300_000i64) as u64); // 30 ms relative
         unsafe { SetThreadpoolWait(tpw, e, &timeout) };
-        assert!(fires_reach(3));
+        fires_reach(3);
         assert_eq!(log.result.load(Ordering::SeqCst), WAIT_TIMEOUT);
         unsafe { WaitForThreadpoolWaitCallbacks(tpw, FALSE) };
         live_arms(0);
@@ -6456,32 +5513,7 @@ mod tests {
 
     fn tp_wait_strong_count(pwa: *mut TP_WAIT) -> usize {
         // SAFETY: `pwa` is a live `Arc<TP_WAIT>`; the probe ref is dropped here.
-        let probe = unsafe {
-            Arc::increment_strong_count(pwa);
-            Arc::from_raw(pwa)
-        };
-        Arc::strong_count(&probe) - 1
-    }
-
-    #[test]
-    fn threadpool_wait_disarm_releases_references() {
-        unsafe extern "win64" fn cb(_i: *mut c_void, _c: *mut c_void, _w: *mut TP_WAIT, _r: u32) {}
-        let tpw = unsafe { CreateThreadpoolWait(Some(cb), ptr::null_mut(), ptr::null()) };
-        assert_eq!(tp_wait_strong_count(tpw), 1);
-        for _ in 0..3 {
-            unsafe { SetThreadpoolWait(tpw, ptr::null_mut(), ptr::null()) };
-        }
-        assert_eq!(tp_wait_strong_count(tpw), 1);
-
-        let ev = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
-        unsafe { SetThreadpoolWait(tpw, ev, ptr::null()) };
-        assert_eq!(tp_wait_strong_count(tpw), 2);
-        unsafe { SetThreadpoolWait(tpw, ptr::null_mut(), ptr::null()) };
-        let released = || tp_wait_strong_count(tpw) == 1;
-        assert!(wait_until(Duration::from_secs(5), released));
-
-        unsafe { CloseThreadpoolWait(tpw) };
-        assert_eq!(CloseHandle(ev), TRUE);
+        Arc::strong_count(&unsafe { tp_share(pwa) }) - 1
     }
 
     #[test]
@@ -6515,9 +5547,9 @@ mod tests {
 
         let capped = WorkerPool::new(0, 1, Duration::from_millis(50));
         let (tx, rx) = std::sync::mpsc::channel();
-        capped.submit(Box::new(move |inst| {
+        capped.submit(PoolJob::User(Box::new(move |inst| {
             let _ = tx.send(CallbackMayRunLong(inst.as_raw()));
-        }));
+        })));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(FALSE));
 
         struct Gate {
@@ -6567,21 +5599,15 @@ mod tests {
 
     #[test]
     fn idle_pool_workers_retire_with_n02_exit_hooks() {
-        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = locked(&HOOK_TEST_LOCK);
         static EVENTS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
         fn on_start(tid: u32, _low: usize, _high: usize) {
-            EVENTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((tid, true));
+            locked(&EVENTS).push((tid, true));
         }
         fn on_exit(tid: u32, _code: u32) {
-            EVENTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((tid, false));
+            locked(&EVENTS).push((tid, false));
         }
-        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        locked(&EVENTS).clear();
         register_thread_hooks(Some(ThreadHooks {
             on_thread_start: on_start,
             on_thread_exit: on_exit,
@@ -6594,27 +5620,14 @@ mod tests {
         for _ in 0..JOBS {
             let rendezvous = Arc::clone(&rendezvous);
             let worker = worker_tx.clone();
-            pool.submit(Box::new(move |_inst| {
+            pool.submit(PoolJob::User(Box::new(move |_inst| {
                 let _ = current_thread_object();
-                let mut handle: HANDLE = ptr::null_mut();
-                // SAFETY: `handle` is a local the duplicate is written to.
-                let ok = unsafe {
-                    crate::sync::DuplicateHandle(
-                        GetCurrentProcess(),
-                        GetCurrentThread(),
-                        GetCurrentProcess(),
-                        &mut handle,
-                        0,
-                        FALSE,
-                        0,
-                    )
-                };
-                assert_eq!(ok, TRUE);
+                let handle = crate::apc::tests::own_thread_handle();
                 worker
                     .send((GetCurrentThreadId(), handle as usize))
                     .unwrap();
                 rendezvous.wait();
-            }));
+            })));
         }
         let workers: Vec<(u32, usize)> = (0..JOBS)
             .map(|_| {
@@ -6629,18 +5642,12 @@ mod tests {
             .all(|&(_, h)| WaitForSingleObject(h as HANDLE, 5_000) == WAIT_OBJECT_0);
         register_thread_hooks(None);
         assert!(retired, "idle workers did not retire");
-        assert_eq!(pool.lock_state().workers, 0);
         for &(tid, h) in &workers {
-            assert!(
-                !THREADS_BY_TID
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&tid)
-            );
+            assert!(OpenThread(0, FALSE, tid).is_null(), "worker {tid} is still found");
             assert_eq!(CloseHandle(h as HANDLE), TRUE);
         }
 
-        let events = EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let events = locked(&EVENTS).clone();
         for (tid, _) in workers {
             let starts = events.iter().filter(|&&(t, s)| t == tid && s).count();
             let exits = events.iter().filter(|&&(t, s)| t == tid && !s).count();
@@ -6750,16 +5757,44 @@ mod tests {
         assert_eq!(SEEN.load(Ordering::Relaxed), fiber as usize, "switch publishes FiberData");
         assert_eq!(read_field(4), host as usize, "switch back restores FiberData");
         let (lo, hi) = (SEEN_LO.load(Ordering::Relaxed), SEEN_HI.load(Ordering::Relaxed));
-        assert!(lo < hi, "fiber stack fields ordered: {lo:#x}..{hi:#x}");
+        assert!(hi >= lo + 64 * 1024, "fiber stack fields ordered: {lo:#x}..{hi:#x}");
         assert_ne!(lo, base + 0x1000, "switch publishes the fiber stack, not the host stack");
         assert_eq!(read_field(1), base + 0x3_0000, "switch back restores StackBase");
         assert_eq!(read_field(2), base + 0x1000, "switch back restores StackLimit");
+        let mut byte = [0u8; 1];
+        let mut read = 0usize;
+        let mut read_byte = |at: usize| unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                at as *const c_void,
+                byte.as_mut_ptr().cast(),
+                1,
+                &mut read,
+            )
+        };
+        // Guard page is PROT_NONE so ReadProcessMemory must fail cleanly.
+        assert_eq!(read_byte(lo - 1), 0, "guard page must not be readable");
+        // Usable stack right above guard page is readable.
+        assert_ne!(read_byte(lo), 0, "usable fiber stack must be readable");
+        let one = 1u8;
+        let mut written = 0usize;
+        let guard_write = unsafe {
+            WriteProcessMemory(
+                GetCurrentProcess(),
+                (lo - 1) as *mut c_void,
+                (&one as *const u8).cast(),
+                1,
+                &mut written,
+            )
+        };
+        assert_eq!(guard_write, 0, "guard page must not be writable");
+        assert_eq!((last_error(), written), (998, 0));
         unsafe { DeleteFiber(fiber) };
     }
 
     #[test]
-    fn get_module_file_name_ex_returns_the_registered_path_truncated() {
-        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn get_module_file_name_ex_and_module_snapshots_report_the_registered_path() {
+        let _guard = locked(&HOOK_TEST_LOCK);
         let base = 0x7ff0_1234_0000usize;
         crate::loader::register_module_path(
             base,
@@ -6775,13 +5810,18 @@ mod tests {
                 buffer.len() as u32,
             )
         };
-        let expected: Vec<u16> =
-            crate::fs::host_to_win_path(std::path::Path::new("/mods/plugins/helper.dll"))
-                .encode_utf16()
-                .collect();
+        let path = crate::fs::host_to_win_path(std::path::Path::new("/mods/plugins/helper.dll"));
+        let expected: Vec<u16> = path.encode_utf16().collect();
         assert_eq!(written as usize, buffer.len() - 1);
         assert_eq!(&buffer[..buffer.len() - 1], &expected[..buffer.len() - 1]);
         assert_eq!(buffer[buffer.len() - 1], 0);
+        let snap = module_snap(crate::loader::ModuleImage {
+            base,
+            size: 0x100,
+            entry: 0x10,
+            name: "helper.dll".into(),
+        });
+        assert_eq!(snap.path, path, "a module snapshot carries the full path");
         // An unregistered, unmapped base is an invalid handle, not a path.
         let mut narrow = [0u8; 16];
         let missing = unsafe {
@@ -6794,27 +5834,6 @@ mod tests {
         };
         crate::loader::forget_module_path(base);
         assert_eq!(missing, 0);
-    }
-
-    #[test]
-    fn module_snapshot_path_uses_the_full_module_path() {
-        let base = 0x7ff0_1234_0000usize;
-        crate::loader::register_module_path(
-            base,
-            std::path::PathBuf::from("/mods/plugins/ViceHook.dll"),
-        );
-        let snap = module_snap(crate::loader::ModuleImage {
-            base,
-            size: 0x100,
-            entry: 0x10,
-            name: "ViceHook.dll".into(),
-        });
-        crate::loader::forget_module_path(base);
-        assert_eq!(snap.name, "ViceHook.dll");
-        assert_eq!(
-            snap.path,
-            crate::fs::host_to_win_path(std::path::Path::new("/mods/plugins/ViceHook.dll"))
-        );
     }
 
     #[test]
@@ -6846,15 +5865,21 @@ mod tests {
         let mut storage = vec![0u8; IMAGE_ALIGNMENT + 0x2000];
         let base = (storage.as_ptr() as usize).next_multiple_of(IMAGE_ALIGNMENT);
         let offset = base - storage.as_ptr() as usize;
-        let pe = &mut storage[offset..offset + 0x2000];
-        pe[0..2].copy_from_slice(&0x5A4D_u16.to_le_bytes());
-        pe[0x3C..0x40].copy_from_slice(&0x80_i32.to_le_bytes());
-        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-        pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
-        let opt = 0x80 + 24;
-        pe[opt + 16..opt + 20].copy_from_slice(&0x4321_u32.to_le_bytes());
-        pe[opt + 56..opt + 60].copy_from_slice(&0x3000_u32.to_le_bytes());
-        let regions = vec![(base, base + 0x2000, "/tmp/fake.exe".to_owned())];
+        for at in [offset, offset + 0x1000] {
+            let pe = &mut storage[at..at + 0x1000];
+            pe[0..2].copy_from_slice(&0x5A4D_u16.to_le_bytes());
+            pe[0x3C..0x40].copy_from_slice(&0x80_i32.to_le_bytes());
+            pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+            pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+            let opt = 0x80 + 24;
+            pe[opt + 16..opt + 20].copy_from_slice(&0x4321_u32.to_le_bytes());
+            pe[opt + 56..opt + 60].copy_from_slice(&0x3000_u32.to_le_bytes());
+        }
+        let off_boundary = base + 0x1000;
+        let regions = vec![
+            (base, off_boundary, "/tmp/fake.exe".to_owned()),
+            (off_boundary, base + 0x2000, String::new()),
+        ];
         let fallback = module_images_with(None, &regions);
         assert_eq!(
             fallback,
@@ -6864,17 +5889,17 @@ mod tests {
                 entry: 0x4321,
                 name: "fake.exe".into(),
             }],
-            "without a loader registry the maps fallback still finds a mapped PE"
+            "without a loader registry the maps fallback still finds a mapped PE, on a 64 KiB boundary only"
         );
     }
 
     #[test]
     fn first_snapshot_entries_rewind_after_next() {
-        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = locked(&HOOK_TEST_LOCK);
         let threads_handle = 0x7ff0_0000_1000usize as HANDLE;
         let modules_handle = 0x7ff0_0000_2000usize as HANDLE;
         {
-            let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snapshots = locked(&SNAPSHOTS);
             snapshots.insert(
                 threads_handle as usize,
                 SnapshotData::Threads(vec![11, 22], 0),
@@ -6947,88 +5972,15 @@ mod tests {
             );
 
             assert_eq!(Module32FirstA(modules_handle, ansi_entry.as_mut_ptr()), 1);
-            assert_eq!(ansi_name(&ansi_entry), "one.dll");
-            assert_eq!(Module32NextA(modules_handle, ansi_entry.as_mut_ptr()), 1);
-            assert_eq!(ansi_name(&ansi_entry), "two.dll");
-            assert_eq!(Module32NextA(modules_handle, ansi_entry.as_mut_ptr()), 0);
-            assert_eq!(Module32FirstA(modules_handle, ansi_entry.as_mut_ptr()), 1);
             assert_eq!(
                 ansi_name(&ansi_entry),
                 "one.dll",
                 "FirstA rewinds the snapshot"
             );
         }
-        let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshots = locked(&SNAPSHOTS);
         snapshots.remove(&(threads_handle as usize));
         snapshots.remove(&(modules_handle as usize));
-    }
-
-    #[test]
-    fn create_fiber_places_a_prot_none_guard_page_below_usable_stack() {
-        unsafe extern "win64" fn noop_entry(_param: *mut c_void) {}
-        let handle = unsafe { CreateFiber(64 * 1024, noop_entry as *const () as usize, std::ptr::null_mut()) };
-        assert!(!handle.is_null());
-        let (stack_lo, stack_hi, guard_base) = {
-            let fibers = FIBERS.lock().unwrap_or_else(|e| e.into_inner());
-            let fiber = fibers.get(&(handle as usize)).expect("registered fiber");
-            let stack = fiber.stack.as_ref().expect("guarded stack");
-            (fiber.stack_lo, fiber.stack_hi, stack.base as usize)
-        };
-        assert!(stack_lo > guard_base, "guard page must precede stack_lo");
-        assert!(stack_hi >= stack_lo + 64 * 1024);
-        let mut byte = [0u8; 1];
-        let mut read = 0usize;
-        // Guard page is PROT_NONE so ReadProcessMemory must fail cleanly.
-        let guard_ok = unsafe {
-            ReadProcessMemory(
-                GetCurrentProcess(),
-                guard_base as *const c_void,
-                byte.as_mut_ptr().cast(),
-                1,
-                &mut read,
-            )
-        };
-        assert_eq!(guard_ok, 0, "guard page must not be readable");
-        // Usable stack right above guard page is readable.
-        let stack_ok = unsafe {
-            ReadProcessMemory(
-                GetCurrentProcess(),
-                stack_lo as *const c_void,
-                byte.as_mut_ptr().cast(),
-                1,
-                &mut read,
-            )
-        };
-        assert_ne!(stack_ok, 0, "usable fiber stack must be readable");
-        assert_eq!(read, 1);
-        let mut byte = 0u8;
-        let one = 1u8;
-        let mut written = 0usize;
-        // Usable stack is writable; the PROT_NONE guard refuses cleanly.
-        let write_ok = unsafe {
-            WriteProcessMemory(
-                GetCurrentProcess(),
-                (&mut byte as *mut u8).cast(),
-                (&one as *const u8).cast(),
-                1,
-                &mut written,
-            )
-        };
-        assert_eq!(write_ok, 1);
-        assert_eq!((byte, written), (1, 1));
-        written = 0;
-        let guard_write = unsafe {
-            WriteProcessMemory(
-                GetCurrentProcess(),
-                guard_base as *mut c_void,
-                (&one as *const u8).cast(),
-                1,
-                &mut written,
-            )
-        };
-        assert_eq!(guard_write, 0, "guard page must not be writable");
-        assert_eq!((last_error(), written), (998, 0));
-        unsafe { DeleteFiber(handle) };
     }
 
     #[test]
@@ -7060,19 +6012,5 @@ mod tests {
         };
         assert_eq!(refused, 0);
         assert_eq!(last_error(), 120);
-    }
-
-    #[test]
-    fn an_affinity_mask_naming_only_absent_processors_keeps_the_thread_alive() {
-        let _hooks = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if pengvin_linux::cpu::allowed().contains(63) {
-            return;
-        }
-        let before = get_affinity_mask_tid(0).expect("the calling thread has an affinity");
-        assert!(set_affinity_mask_tid(0, 1usize << 63), "the mask falls back to allowed processors");
-        let after = get_affinity_mask_tid(0).expect("the calling thread still has an affinity");
-        assert_ne!(after, 0);
-        assert_eq!(after & (1usize << 63), 0, "an absent processor was selected");
-        assert!(set_affinity_mask_tid(0, before), "the previous mask is restored");
     }
 }

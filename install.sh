@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=bd66bedcb0c35edd55cee7e90a3a0a9e207dce47
-unstable_base=1fce0e4197be672b726489cf843772180e146ce9
+unstable_base=810bf2e8b5418484fcf95f73cbf6bb52252f2387
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -24,9 +24,7 @@ step() {
 }
 
 progress() {
-  if [[ $mode == --update && $report == --progress ]]; then
-    printf '::pengvin::%s\n' "$*"
-  fi
+  [[ $mode != --update || -z $report ]] || printf '::pengvin::%s\n' "$*"
 }
 
 contained() {
@@ -263,31 +261,82 @@ $action
 EOF
 }
 
-check_out() {
-  repository "$build" && git -C "$build" checkout -q -f --detach "$release" 2>/dev/null &&
-    git -C "$build" clean -qfdx
+open_installed() {
+  local reply pid ready
+  exec {reply}< <(exec setsid "$pengvin" gui --report-opened 0>&1 1>/dev/null 2>&1 9>&-)
+  pid=$!
+  if IFS= read -r -n 1 -t 30 ready <&"$reply" && [[ $ready == $'\1' ]]; then
+    exec {reply}<&-
+    opened=true
+    return 0
+  fi
+  exec {reply}<&-
+  kill -KILL "$pid" 2>/dev/null || :
+  wait "$pid" 2>/dev/null || :
+  return 1
+}
+
+install_release() {
+  local kept current=$data/current code=0 previous= legacy=false
+  kept=$(readlink "$current") || kept=
+  rm -rf -- "$build"
+  git clone -q --local --no-checkout "$src" "$build" && git -C "$build" checkout -q --detach "$release" ||
+    stop "Cannot check out the signed source." 30
+  require_build_tools
+  [[ $clean == false ]] || clean_builds
+  if [[ -f $build/scripts/install-release.sh ]]; then
+    (cd "$build" && bash scripts/install-release.sh "$target" "$report") || code=$?
+  else
+    legacy=true
+    if [[ -n $kept && -d $current ]]; then
+      previous=$(readlink -f "$current")
+      rm -rf -- "$data/staging/previous"
+      cp -al -- "$previous" "$data/staging/previous" || stop "Cannot keep the installed version." 40
+    fi
+    (build_release) || code=$?
+  fi
+  progress confirm
+  if ((code == 0)) && installed && "$pengvin" --version >/dev/null; then
+    if $legacy; then
+      if [[ -n $restore ]]; then
+        git -C "$src" checkout -q --detach "$release" || code=30
+      fi
+      rm -rf -- "$data/staging/old-source"
+      if ((code == 0)) && [[ -e $data/build ]]; then mv -T "$data/build" "$data/staging/old-source" || code=40; fi
+      if ((code == 0)) && ! mv -T "$build" "$data/build"; then
+        [[ ! -e $data/staging/old-source ]] || mv -T "$data/staging/old-source" "$data/build"
+        code=40
+      fi
+    fi
+    if ! $legacy && [[ $mode == install && -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then
+      record_channel
+      open_installed || code=40
+    fi
+    if ((code == 0)); then
+      rm -rf -- "$data/staging/previous" "$data/staging/old-source"
+      return 0
+    fi
+  fi
+  if [[ -n $kept ]]; then
+    if [[ -n $previous && ! -e $previous ]]; then mv -T "$data/staging/previous" "$previous"; fi
+    ln -sfT "$kept" "$data/.current" && mv -T "$data/.current" "$current" || stop "Cannot restore the previous version." 40
+  elif [[ -L $current ]]; then
+    rm -f -- "$current"
+  fi
+  ((code == 0)) || exit "$code"
+  stop "The new version did not start." 40
 }
 
 build_release() {
-  if ! check_out; then
-    rm -rf "$build"
-    git clone -q --shared --no-checkout "$src" "$build" && check_out || stop "Cannot check out the signed source." 30
-  fi
-  if [[ -n $restore ]]; then
-    git -C "$src" checkout -q --detach "$release" || stop "Cannot check out the signed source." 30
-  fi
-  require_build_tools
-  save_revision
   progress build
-  [[ $clean == false ]] || clean_builds
   step "Building PengVIn"
-  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
-  "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
+  (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked -p pengvin) || stop "Build failed." 40
+  "$target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
   progress install
   # Cheat Menu, Villain Wear and Kerosene build here only when switched on; the launcher builds
   # the others when a player switches them on.
-  if [[ $("$data/target/release/pengvin" install --help 2>/dev/null) == *--source* ]]; then
-    "$data/target/release/pengvin" install --source "$build" || stop "Installation failed." 40
+  if [[ $("$target/release/pengvin" install --help 2>/dev/null) == *--source* ]]; then
+    "$target/release/pengvin" install --source "$build" || stop "Installation failed." 40
   else
     install_older
   fi
@@ -297,10 +346,13 @@ build_release() {
 # another. With --clean-builds cargo removes them first; the crates PengVIn uses from crates.io stay.
 # A failed clean leaves at most part of them, which the build makes again, so the update goes on.
 clean_builds() {
-  [[ -d $data/target && ! -L $data/target && ! -L $build ]] || return 0
-  local command=(cargo clean --release --workspace --locked --offline --manifest-path "$build/Cargo.toml" --target-dir "$data/target")
-  step "Removing earlier builds: ${command[*]}"
-  (cd "$build" && "${command[@]}") >&2 || printf 'Earlier builds were not removed.\n' >&2
+  local folder command
+  for folder in "$target" "$data/target"; do
+    [[ -d $folder && ! -L $folder && ! -L $build ]] || continue
+    command=(cargo clean --release --workspace --locked --offline --manifest-path "$build/Cargo.toml" --target-dir "$folder")
+    step "Removing earlier builds: ${command[*]}"
+    (cd "$build" && "${command[@]}") >&2 || printf 'Earlier builds were not removed.\n' >&2
+  done
 }
 
 # Builds before on-demand mod builds take no --source: build their mods here, as they expect.
@@ -311,13 +363,13 @@ install_older() {
   done
   if ((${#mods[@]})); then
     step "Building built-in mods"
-    (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked "${mods[@]}") || stop "Build failed." 40
+    (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked "${mods[@]}") || stop "Build failed." 40
   fi
   local kerosene=()
   if [[ -f $build/mods/kerosene/Cargo.toml ]] && build_kerosene; then
     kerosene=(--kerosene "$build/mods/kerosene")
   fi
-  "$data/target/release/pengvin" install ${kerosene[@]+"${kerosene[@]}"} || stop "Installation failed." 40
+  "$target/release/pengvin" install ${kerosene[@]+"${kerosene[@]}"} || stop "Installation failed." 40
 }
 
 build_kerosene() {
@@ -327,7 +379,7 @@ build_kerosene() {
     return 1
   fi
   step "Building Kerosene"
-  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p kerosene) && return
+  (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked -p kerosene) && return
   printf 'Kerosene did not build, so it is not installed.\n' >&2
   return 1
 }
@@ -358,8 +410,8 @@ main() {
   local data=${XDG_DATA_HOME:-}
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
-  local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=install report= tool release
-  local branch=main option tip restore= history=false sources=false refresh=false synced=false store signed previous
+  local src=$data/src build=$data/staging/source target=$data/staging/target pengvin=$data/current/pengvin mode=install report= tool release
+  local branch=main option tip restore= history=false sources=false refresh=false synced=false opened=false store signed previous
   local rad rad_shown typed clean=false
   local args=("$@")
   case ${1:-} in
@@ -394,11 +446,11 @@ main() {
     enter_box "${args[@]}"
   fi
   if [[ $mode != --check ]]; then
-    mkdir -p "$data"
+    mkdir -p "$data/staging"
     exec 9>>"$data/update.lock"
     flock -n 9 || stop "Another update is running." 14
-    if [[ -d $src/target && ! -L $src/target && ! -e $data/target ]]; then
-      mv -T "$src/target" "$data/target" 2>/dev/null || :
+    if [[ -d $src/target && ! -L $src/target && ! -e $target ]]; then
+      mv -T "$src/target" "$target" 2>/dev/null || :
     fi
   fi
   [[ $mode != install ]] || step "Looking for the latest signed release"
@@ -434,18 +486,13 @@ main() {
       stop "That build is not in the $branch history." 30
     release=$restore
   fi
-  if installed; then
-    save_revision
-  else
-    build_release
-    progress confirm
-    installed || stop "The installed version does not match the signed release." 40
-  fi
+  save_revision
+  if ! installed; then install_release; fi
   record_channel
   [[ $mode == install ]] || return 0
   exec 9>&-
   if [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then
-    setsid -f "$pengvin" gui </dev/null >/dev/null 2>&1
+    $opened || setsid -f "$pengvin" gui </dev/null >/dev/null 2>&1
     step "PengVIn is open, and it is in your application menu from now on"
   else
     step "PengVIn is in your application menu"

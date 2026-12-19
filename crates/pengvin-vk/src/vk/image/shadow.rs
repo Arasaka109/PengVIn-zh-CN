@@ -58,6 +58,7 @@ impl NativeImage {
                 p.usage,
                 p.tiling,
                 std::ptr::null(),
+                &ctx.shared_families,
             )
         });
         let mut images = [VK_NULL_HANDLE; 2];

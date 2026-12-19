@@ -30,13 +30,6 @@ pub struct Outfit {
     pieces: Vec<Piece>,
 }
 
-/// What it takes to turn one outfit into another.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Diff {
-    pub remove: Vec<Piece>,
-    pub add: Vec<Piece>,
-}
-
 impl Outfit {
     pub fn new() -> Outfit {
         Outfit::default()
@@ -65,10 +58,6 @@ impl Outfit {
         self.pieces.is_empty()
     }
 
-    pub fn contains_item(&self, item: u32) -> bool {
-        self.pieces.iter().any(|p| p.item == item)
-    }
-
     /// Puts a piece on. Pieces of the same catalog category are taken off first (the title adds a
     /// piece next to what is there, so hair, hats and colours would otherwise pile up). An item the
     /// catalog does not know only replaces the same item. Returns the pieces that were replaced.
@@ -93,24 +82,6 @@ impl Outfit {
         let before = self.pieces.len();
         self.pieces.retain(|p| p.item != item);
         self.pieces.len() != before
-    }
-
-    /// Changes needed to go from `self` (what is worn) to `target`: pieces not in the target come off,
-    /// pieces the target has and `self` lacks go on; the rest stays untouched.
-    pub fn diff_to(&self, target: &Outfit) -> Diff {
-        Diff {
-            remove: self.pieces.iter().filter(|p| !target.pieces.contains(p)).copied().collect(),
-            add: target.pieces.iter().filter(|p| !self.pieces.contains(p)).copied().collect(),
-        }
-    }
-
-    /// Reads the Vicky mod's `vicky-outfit.txt`: `;` comments, then `component variant` hex pairs.
-    /// Stops at `MAX_PIECES` pieces.
-    pub fn from_legacy(text: &str) -> Outfit {
-        Outfit::from_pieces(text.lines().filter(|l| !l.trim_start().starts_with(';')).filter_map(|l| {
-            let mut it = l.split_whitespace().map(|x| u32::from_str_radix(x, 16));
-            Some(Piece { item: it.next()?.ok()?, pack: it.next()?.ok()? })
-        }).take(MAX_PIECES))
     }
 }
 
@@ -160,23 +131,7 @@ mod tests {
         assert_eq!(o.len(), 2);
         assert!(o.take_off(1));
         assert!(!o.take_off(1));
-        assert!(o.contains_item(2));
-    }
-
-    #[test]
-    fn diff_leaves_shared_pieces_alone() {
-        let worn = Outfit::from_pieces([Piece::new(1), Piece::new(3)]);
-        let target = Outfit::from_pieces([Piece::new(3), Piece::new(2)]);
-        let d = worn.diff_to(&target);
-        assert_eq!(d.remove, vec![Piece::new(1)]);
-        assert_eq!(d.add, vec![Piece::new(2)]);
-        assert_eq!(worn.diff_to(&worn), Diff::default());
-    }
-
-    #[test]
-    fn reads_legacy_file() {
-        let o = Outfit::from_legacy("; saved\n9d40f390 44e21c90\nc84d8134 00000007\nbad line\n\n");
-        assert_eq!(o.pieces(), &[Piece { item: 0x9d40f390, pack: DEFAULT_PACK }, Piece { item: 0xc84d8134, pack: 7 }]);
+        assert_eq!(o.pieces(), &[Piece::new(2)]);
     }
 
     #[test]
@@ -186,7 +141,6 @@ mod tests {
         assert_eq!(o.put_on(&c, Piece::new(0x7fe398da)), vec![Piece::new(0x918a3c27)], "one tail at a time");
         assert!(o.put_on(&c, Piece::new(0x6df7e091)).is_empty(), "animal suit keeps belt-attachment tail");
         assert_eq!(o.put_on(&c, Piece::new(0x918a3c27)), vec![Piece::new(0x7fe398da)], "new tail replaces old tail only");
-        assert!(o.contains_item(0x6df7e091));
-        assert!(o.contains_item(1));
+        assert_eq!(o.pieces(), &[Piece::new(1), Piece::new(0x6df7e091), Piece::new(0x918a3c27)]);
     }
 }

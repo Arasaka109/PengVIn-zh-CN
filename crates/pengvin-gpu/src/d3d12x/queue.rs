@@ -72,7 +72,7 @@ impl Drop for CommandQueue {
 }
 
 enum Op {
-    Execute(Vec<VkCommandBuffer>),
+    Execute(sync::Batch),
     Signal { fence: fence::FenceRef, sem: VkSemaphore, value: u64 },
     /// The planes, the title's frame current at PresentX (Anti-Lag's PRESENT index), and the token of the frame
     /// presented (its flip wait waits for it).
@@ -775,7 +775,7 @@ fn drain(mut order: OrderGuard) {
                         let send = |order| {
                             let mut point = None;
                             let mut order = unlocked_submit(order, key, lane, Some(given), || {
-                                point = execute_now(lane, &cmds, &points, wait_fences, staged, rider.as_ref(), mark, feed);
+                                point = execute_now(lane, cmds, &points, wait_fences, staged, rider.as_ref(), mark, feed);
                             });
                             if let Some(point) = point {
                                 order.sent(point, &marks);
@@ -1259,7 +1259,7 @@ fn may_ride(a8_copy: bool, dma_lane: bool, readback: bool) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn execute_now(
     lane: usize,
-    cmds: &[VkCommandBuffer],
+    cmds: sync::Batch,
     waits: &[(VkSemaphore, u64)],
     fences: Vec<fence::FenceRef>,
     staged: Option<Arc<list::a8_copy::Copy>>,
@@ -1405,10 +1405,10 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
     let mut hold = None;
     for &l in lists {
         list::append_recording(l, &mut batch, |cmds, next| {
-            pending.push(Pending::new(Vec::new(), hold.replace(next), Op::Execute(cmds)));
+            pending.push(Pending::new(Vec::new(), hold.replace(next), Op::Execute(cmds.into())));
         });
     }
-    pending.push(Pending::new(Vec::new(), hold, Op::Execute(batch)));
+    pending.push(Pending::new(Vec::new(), hold, Op::Execute(batch.into())));
     // Kept from here, not from the send: a batch can wait behind a fence past the present it
     // belongs to, and both the run and the boundary must be the ones current at this call.
     let reported = pending
@@ -1425,8 +1425,8 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
     }
     pending[0].waits = waits;
     if reported != 0 {
-        sync::defer_batches(pending.iter_mut().filter_map(|item| match &item.op {
-            Op::Execute(cmds) => Some((cmds.as_slice(), &mut item.dependencies)),
+        sync::defer_batches(pending.iter_mut().filter_map(|item| match &mut item.op {
+            Op::Execute(cmds) => Some((cmds, &mut item.dependencies)),
             _ => None,
         }));
     }
@@ -1635,9 +1635,9 @@ extern "win64" fn present(
         if plane.count > 0 && !plane.resources.is_null() {
             let res = unsafe { *plane.resources };
             if let Some(made) = resource::made(res) {
-                let _ = textures::ensure_registered(made.address, &made.desc, textures::Claim { call: "a present", mip: 0 });
+                let image = textures::acquire(&made, textures::Claim { call: "a present", mip: 0 });
                 resolved.push(backend::PresentPlane {
-                    image: textures::lookup_native(made.address, &made.desc),
+                    image: image.map(|(_, kept)| kept),
                     space,
                     source: unsafe { plane.source.as_ref() }.copied(),
                     placement: unsafe { plane.placement.as_ref() }.copied(),
@@ -1666,7 +1666,7 @@ extern "win64" fn present(
         && let Some(call) = timing.as_mut().and_then(crate::frame::PresentCall::queued)
     {
         if let Some(vk) = backend::get() {
-            let _ = vk.present_native(&[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)), &mut Vec::new());
+            let _ = vk.present_native(&crate::frame::FrameContext::default(), &[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)), &mut Vec::new());
         } else {
             drop(call.begin(0));
         }
@@ -1835,7 +1835,7 @@ mod tests {
         let gate = Gate::new(8, 3, 1, u64::MAX, true).unwrap();
         let queued = [
             Pending::new(vec![wait], None, Op::Present(vec![], 0, None, 0, None)),
-            Pending::new(vec![], Some(Hold::Memory(gate)), Op::Execute(vec![1])),
+            Pending::new(vec![], Some(Hold::Memory(gate)), Op::Execute(vec![1].into())),
             Pending::new(vec![], None, Op::Present(vec![], 0, None, 0, None)),
         ];
         let mut coverage = crate::vk::arena::FeedState::default();
@@ -1851,12 +1851,12 @@ mod tests {
     #[test]
     fn popping_a_wait_without_a_scan_invalidates_the_following_submission() {
         let object = crate::object::Object::new(&RIDER_TABLE);
-        for op in [signal_op(&object, 2), Op::Execute(vec![])] {
+        for op in [signal_op(&object, 2), Op::Execute(vec![].into())] {
             let wait = FenceWait { fence: fence::FenceRef::new(&raw const object), sem: 3, value: 1 };
             let mut order = Order::default();
             take_in(&mut order, 1, 0, vec![
                 Pending::new(vec![wait], None, op),
-                Pending::new(vec![], None, Op::Execute(vec![1])),
+                Pending::new(vec![], None, Op::Execute(vec![1].into())),
             ]);
             let mut coverage = crate::vk::arena::FeedState::default();
             coverage.ready(coverage.begin(None).unwrap(), order.given);
@@ -1881,7 +1881,7 @@ mod tests {
         let line = |ops: Vec<Pending>| Line { lane: 0, ops: VecDeque::from(ops), busy: false, in_flight_given: None };
         let mut order = Order::default();
 
-        order.lines.insert(1, line(vec![Pending::new(Vec::new(), None, signal_op(&object, 5)), Pending::new(Vec::new(), None, Op::Execute(vec![1]))]));
+        order.lines.insert(1, line(vec![Pending::new(Vec::new(), None, signal_op(&object, 5)), Pending::new(Vec::new(), None, Op::Execute(vec![1].into()))]));
         let rider = order.rider(1).expect("the signal rides");
         assert_eq!((rider.1, rider.2), (9, 5));
         assert_eq!(order.lines[&1].ops.len(), 1);
@@ -2074,11 +2074,11 @@ mod tests {
     #[test]
     fn in_flight_submit_holds_later_mapping_barrier_and_same_lane_work() {
         let mut order = Order::default();
-        let mut q2_op = Pending::new(Vec::new(), None, Op::Execute(vec![1]));
+        let mut q2_op = Pending::new(Vec::new(), None, Op::Execute(vec![1].into()));
         q2_op.given = 12;
         order.lines.insert(1, Line { lane: 0, ops: VecDeque::new(), busy: true, in_flight_given: Some(10) });
         order.lines.insert(2, Line { lane: 0, ops: VecDeque::from([q2_op]), busy: false, in_flight_given: None });
-        order.lines.insert(3, Line { lane: 1, ops: VecDeque::from([Pending::new(Vec::new(), None, Op::Execute(vec![2]))]), busy: false, in_flight_given: None });
+        order.lines.insert(3, Line { lane: 1, ops: VecDeque::from([Pending::new(Vec::new(), None, Op::Execute(vec![2].into()))]), busy: false, in_flight_given: None });
         order.lane_busy[0] = true;
 
         assert!(order.earlier_in_flight(3, 11));
@@ -2136,7 +2136,7 @@ mod tests {
             2,
             Line {
                 lane: 1,
-                ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2]))]),
+                ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2].into()))]),
                 busy: false,
                 in_flight_given: None,
             },
@@ -2168,7 +2168,7 @@ mod tests {
             2,
             Line {
                 lane: 1,
-                ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2]))]),
+                ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2].into()))]),
                 busy: false,
                 in_flight_given: None,
             },
@@ -2262,9 +2262,9 @@ mod tests {
     #[test]
     fn a_held_list_with_structure_work_tells_each_kind_of_hold_once() {
         let mut order = Order::default();
-        let mut work = Pending::new(Vec::new(), None, Op::Execute(vec![1]));
+        let mut work = Pending::new(Vec::new(), None, Op::Execute(vec![1].into()));
         work.structures = Some(Holds::default());
-        let plain = Pending::new(Vec::new(), None, Op::Execute(vec![2]));
+        let plain = Pending::new(Vec::new(), None, Op::Execute(vec![2].into()));
         let line = |op| Line { lane: 0, ops: VecDeque::from([op]), busy: false, in_flight_given: None };
         order.lines.insert(1, line(work));
         order.lines.insert(2, line(plain));
@@ -2291,7 +2291,7 @@ mod tests {
         let dst_dropped = Arc::new(AtomicBool::new(false));
         let src_handle = backend::NativeImageHandle {
             image: 1,
-            format: crate::vk::ffi::VK_FORMAT_R8_UNORM as u32,
+            format: crate::vk::ffi::VK_FORMAT_R8_UNORM,
             width: 4,
             height: 2,
             depth: 1,
@@ -2302,22 +2302,11 @@ mod tests {
         };
         let dst_handle = backend::NativeImageHandle {
             image: 2,
-            format: crate::vk::ffi::VK_FORMAT_A8_UNORM_KHR as u32,
+            format: crate::vk::ffi::VK_FORMAT_A8_UNORM_KHR,
             ..src_handle
         };
-        let sub = backend::VkImageSubresourceLayers {
-            aspect_mask: backend::VK_IMAGE_ASPECT_COLOR_BIT,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let region = backend::VkImageCopy {
-            src_subresource: sub,
-            dst_subresource: sub,
-            src_offset: backend::VkOffset3D::default(),
-            dst_offset: backend::VkOffset3D::default(),
-            extent: backend::VkExtent3D { width: 4, height: 2, depth: 1 },
-        };
+        let sub = backend::VkImageSubresourceLayers::single(backend::VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+        let region = backend::VkImageCopy2::whole(sub, sub, [4, 2, 1]);
         let copy = Arc::new(
             list::a8_copy::Copy::for_test(
                 Arc::new(DropFlag(Arc::clone(&src_dropped))),
@@ -2337,7 +2326,7 @@ mod tests {
             7,
             Line {
                 lane: 0,
-                ops: VecDeque::from([Pending::new(Vec::new(), Some(hold), Op::Execute(Vec::new()))]),
+                ops: VecDeque::from([Pending::new(Vec::new(), Some(hold), Op::Execute(Vec::new().into()))]),
                 busy: false,
                 in_flight_given: None,
             },

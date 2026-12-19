@@ -87,7 +87,7 @@ struct Chunks {
 }
 
 impl Stamps {
-    fn allocate(ctx: &VkContext) -> Option<VkBufferAlloc> {
+    fn allocate(ctx: &'static VkContext) -> Option<VkBufferAlloc> {
         let bytes = u64::from(CHUNK) * u64::from(PER_BUFFER) * 8;
         let visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let make = |props| ctx.create_shared_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, props, true);
@@ -96,7 +96,6 @@ impl Stamps {
             .inspect_err(|why| tracing::warn!(%why, "profiling: no memory for the card's stamps"))
             .ok()?;
         if buffer.mapped.is_null() || buffer.device_address == 0 {
-            ctx.destroy_buffer_alloc(buffer);
             tracing::warn!("profiling: the card's stamps have no address");
             return None;
         }
@@ -298,12 +297,8 @@ fn start() -> Option<Probe> {
         tracing::warn!("profiling: device and monotonic raw clocks cannot be calibrated together; GPU times unavailable");
         return None;
     };
-    let period_fs = (f64::from(ctx.timestamp_period_ns) * 1_000_000.0) as u64;
-    let mut count = 0u32;
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, std::ptr::null_mut()) };
-    let mut props = vec![super::ffi::VkQueueFamilyProperties::default(); count as usize];
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, props.as_mut_ptr()) };
-    let families = props
+    let period_fs = (f64::from(ctx.properties.limits.timestamp_period) * 1_000_000.0) as u64;
+    let families = ctx.queue_families
         .iter()
         .map(|family| match family.queueFlags {
             flags if flags & super::ffi::VK_QUEUE_GRAPHICS_BIT != 0 => QueueKind::Graphics,
@@ -324,13 +319,12 @@ fn start() -> Option<Probe> {
             let hooks = HOOKS.get_or_init(|| Hooks { schema: pengvin_probe::facts::digest(), user: std::ptr::null_mut(), fact, state, room, deep, origin });
             let result = unsafe { set(ctx.device, hooks) };
             if result != 0 {
-                ctx.destroy_buffer_alloc(stamps);
                 tracing::warn!(result, schema = hooks.schema, "profiling: RADV rejected the GPU timestamp schema; rebuild with matching probe hooks");
                 return None;
             }
             Stamper::Driver { begin, tag, end, stamps: Box::new(Stamps::new(stamps)) }
         }
-        (None, None, None, None) => Stamper::Queries(Box::new(queries::start(ctx, &props)?)),
+        (None, None, None, None) => Stamper::Queries(Box::new(queries::start(ctx)?)),
         _ => {
             tracing::warn!("profiling: incomplete driver stamp interface; GPU times unavailable");
             return None;
@@ -340,12 +334,9 @@ fn start() -> Option<Probe> {
     let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-card-stamps", 0, move || read(receiver));
     if let Err(why) = spawned {
         match stamper {
-            Stamper::Driver { stamps, .. } => {
+            Stamper::Driver { .. } => {
                 if let Some(set) = set {
                     unsafe { set(ctx.device, std::ptr::null()) };
-                }
-                for stamp in stamps.buffers.into_iter().filter_map(OnceLock::into_inner) {
-                    ctx.destroy_buffer_alloc(stamp);
                 }
             }
             Stamper::Queries(queries) => queries.destroy(),
@@ -592,16 +583,25 @@ pub fn ending(cmd: VkCommandBuffer) {
     }
 }
 
-pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::ffi::VkSubmitInfo2]) {
+pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::Submission<'_>]) {
+    submitted_with_copies(queue, family, index, batches, |_, _, _| {});
+}
+
+pub fn submitted_with_copies(
+    queue: VkQueue,
+    family: u32,
+    index: u32,
+    batches: &[super::Submission<'_>],
+    mut copied: impl FnMut(u64, u64, u32),
+) {
     if made().is_none() {
         return;
     }
     for batch in batches {
-        let cmds = (0..batch.commandBufferInfoCount as usize).map(|at| unsafe { (*batch.pCommandBufferInfos.add(at)).commandBuffer });
-        let wait = (0..batch.waitSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pWaitSemaphoreInfos.add(at) });
-        let signal = (0..batch.signalSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pSignalSemaphoreInfos.add(at) });
-        let semaphores = wait.map(|s| (s.semaphore, s.value, s.stageMask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stageMask, true)));
-        submitted(queue, family, index, cmds, semaphores, |_, _, _| {});
+        let cmds = batch.cmds.iter().map(|cmd| cmd.commandBuffer);
+        let waits = batch.waits.iter().map(|s| (s.semaphore, s.value, s.stageMask, false));
+        let signals = batch.signals.iter().map(|s| (s.semaphore, s.value, s.stageMask, true));
+        submitted(queue, family, index, cmds, waits.chain(signals), &mut copied);
     }
 }
 

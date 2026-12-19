@@ -30,7 +30,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use crate::vise_link::invoke;
+use crate::ambient::{Bad, call, emit as log};
 use crate::world_freeze_logic as l;
 
 const SET_TIME_SCALE: u64 = 0xAF7A_B7A9_697D_509F;
@@ -73,27 +73,12 @@ struct St {
 }
 static ST: Mutex<St> = Mutex::new(St { on: false, scale: None, weather: false, exposure: None, exposure_logged: false, slow: None });
 
-struct Fault(&'static str, String);
-
-fn call(name: &'static str, hash: u64, args: &[u64]) -> Result<[u64; 4], Fault> {
-    match crate::guard::guarded(|| invoke(hash, args)) {
-        Ok(Some(r)) => Ok(r),
-        Ok(None) => Err(Fault(name, "refused by VISE".into())),
-        Err(f) => Err(Fault(name, format!("fault {:#x} at {:#x}", f.code, f.address))),
-    }
-}
-
 fn f32_arg(v: f32) -> u64 {
     u64::from(v.to_bits())
 }
 
 fn f32_ret(r: [u64; 4]) -> f32 {
     f32::from_bits(r[0] as u32)
-}
-
-fn log(ev: &str, detail: String) {
-    crate::log(&format!("{ev}: {detail}"));
-    crate::probe_live::emit_ext(ev, &[("detail", detail)]);
 }
 
 /// Main thread at load (lib.rs, after `card_capture::configure`).
@@ -120,11 +105,6 @@ pub fn set_slow(x: Option<f32>) {
 fn slow_now() -> Option<f32> {
     let b = SLOW.load(Relaxed);
     (b != 0).then(|| f32::from_bits(b)).filter(|s| s.is_finite() && *s > 0.0)
-}
-
-/// DllMain DLL_PROCESS_DETACH: a flag only; the next script tick, if any, puts everything back.
-pub fn unload() {
-    UNLOADING.store(true, Relaxed);
 }
 
 /// An animation preview is selected on the copy (Animations tab). Same short lock anim_play::tick takes.
@@ -167,7 +147,7 @@ pub fn tick(menu_open: bool) {
     HELD.store(st.on, Relaxed);
 }
 
-fn on(st: &mut St, cfg: &l::Config) -> Result<(), Fault> {
+fn on(st: &mut St, cfg: &l::Config) -> Result<(), Bad> {
     st.on = true;
     let mut said = Vec::new();
     let before = call("_GET_SCRIPT_TIME_SCALE", GET_SCRIPT_TIME_SCALE, &[]).ok().map(f32_ret);
@@ -213,7 +193,7 @@ fn exposure_on(st: &mut St) -> String {
             format!("exposure held ({EXPOSURE_VAR} 0, game had {})", game.map_or("unread".into(), |v| format!("{v:.2}")))
         }
         Ok(_) => format!("exposure not held ({EXPOSURE_VAR} refused: unknown name or no free override slot)"),
-        Err(f) => format!("exposure not held ({} {})", f.0, f.1),
+        Err(f) => format!("exposure not held ({} {})", f.name(), f.detail()),
     }
 }
 
@@ -223,20 +203,20 @@ fn off(st: &mut St, why: &str) {
     if let Some((clear, var)) = st.exposure.take() {
         said.push(match call("_CLEAR_TIMECYCLE_VAR_OVERRIDE", clear, &[u64::from(var)]) {
             Ok(_) => "exposure given back".into(),
-            Err(f) => format!("exposure NOT given back ({} {})", f.0, f.1),
+            Err(f) => format!("exposure NOT given back ({} {})", f.name(), f.detail()),
         });
     }
     if std::mem::take(&mut st.weather) {
         said.push(match call("_SET_WEATHER_TYPE_FROZEN", SET_WEATHER_TYPE_FROZEN, &[0]) {
             Ok(_) => "weather unfrozen".into(),
-            Err(f) => format!("weather NOT unfrozen ({} {})", f.0, f.1),
+            Err(f) => format!("weather NOT unfrozen ({} {})", f.name(), f.detail()),
         });
     }
     if let Some(before) = st.scale.take() {
         let s = l::restore_scale(before);
         said.push(match call("SET_TIME_SCALE", SET_TIME_SCALE, &[f32_arg(s)]) {
             Ok(_) => format!("time_scale back to {s:.2}"),
-            Err(f) => format!("time_scale NOT put back ({} {})", f.0, f.1),
+            Err(f) => format!("time_scale NOT put back ({} {})", f.name(), f.detail()),
         });
     }
     st.on = false;
@@ -245,8 +225,8 @@ fn off(st: &mut St, why: &str) {
     log("world_freeze_off", said.join(", "));
 }
 
-fn fail(st: &mut St, f: Fault) {
+fn fail(st: &mut St, f: Bad) {
     DISABLED.store(true, Relaxed);
-    log("world_freeze_fault", format!("{}: {}; putting everything back, freeze off for this session", f.0, f.1));
+    log("world_freeze_fault", format!("{}: {}; putting everything back, freeze off for this session", f.name(), f.detail()));
     off(st, "fault");
 }

@@ -21,8 +21,6 @@ use crate::probe_logic::config_value;
 pub const KEY: &str = "pack_hold";
 /// The table beside the DLL (repo copy at the cac-menu root, made by tools/gen_pack_owners.py).
 pub const FILE: &str = "villain-wear-pack-owners.tsv";
-/// The card note while the owner's pack loads.
-pub const LOADING_NOTE: &str = "Loading...";
 
 /// `pack_hold = off|on` (default ON for owner testing; anything else is on, with a warning).
 pub fn parse_mode(cfg_text: &str) -> (bool, Option<String>) {
@@ -80,19 +78,12 @@ pub fn still_unavailable(unavailable: impl IntoIterator<Item = u32>, owners: &Ow
     v
 }
 
-/// (item, owner key) for every item of `look` that has an owner.
-pub fn owned(look: &[u32], owners: &Owners) -> Vec<(u32, u64)> {
-    look.iter().filter_map(|i| owners.get(i).map(|o| (*i, o.key))).collect()
-}
-
 // ---------------------------------------------------------------------------------------------------- timings
 
 /// The look request alone gets this long; then the model + outfit request is added (Kerosene: looks in ~0.5 s).
 pub const LOOK_FALLBACK_MS: u64 = 4_000;
 /// The look request is asked again this often while the items are not in (Kerosene: each second).
 pub const LOOK_REASK_MS: u64 = 1_000;
-/// A dress waits at most this long for an owner, then goes on without (Modmee: 8-9 s).
-pub const WAIT_MS: u64 = 9_000;
 /// Asked, not in for this long: asked again (Modmee). While in, the look request is renewed this often too.
 pub const REASK_MS: u64 = 15_000;
 /// Let go this long after the last use (Modmee).
@@ -150,12 +141,6 @@ pub enum Route {
 }
 
 impl Route {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Route::Look => "look",
-            Route::Model => "model",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,17 +223,6 @@ impl Table {
         }
         h.phase = Phase::Asked { since: now, look_at: now, model_at: None, reasks: 0, resident_at: None };
         vec![Act::Ask { owner, item, route: Route::Look, again: false }]
-    }
-
-    /// Wants every owned item of a look about to be dressed; true: dress now (no owner of it is still loading within
-    /// `WAIT_MS` of its first ask).
-    pub fn gate(&mut self, items: &[(u32, u64)], now: u64) -> (bool, Vec<Act>) {
-        let mut acts = Vec::new();
-        for &(item, owner) in items {
-            acts.extend(self.want(owner, item, now));
-        }
-        let wait = items.iter().any(|(_, o)| matches!(self.holds.get(o).map(|h| h.phase), Some(Phase::Asked { since, .. }) if now.saturating_sub(since) < WAIT_MS));
-        (!wait, acts)
     }
 
     /// Refuses `owner` now (a request could not be made, or the items did not come): back-off and release.
@@ -432,17 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn owners_parse_and_availability() {
-        let (o, bad) = parse_owners("# h\n7fe398da\tc10b46c5b409c8e8\tie_polcc_m_00\tfur pack 2571\nzz\t1\n0x0dfc4319\t0520920fdf951443\n");
-        assert_eq!(bad, vec![3]);
-        assert_eq!(o[&TAIL], Owner { key: CHASE, name: "ie_polcc_m_00".into() });
-        assert_eq!(o[&0x0dfc_4319].key, 0x0520_920f_df95_1443);
-        assert_eq!(still_unavailable([TAIL, 0xed18_ae9d], &o, true), vec![0xed18_ae9d]);
-        assert_eq!(still_unavailable([TAIL, 0xed18_ae9d], &o, false), vec![TAIL, 0xed18_ae9d]);
-        assert_eq!(owned(&[1, TAIL, 2], &o), vec![(TAIL, CHASE)]);
-    }
-
-    #[test]
     fn the_repo_owner_table_parses_and_covers_the_unavailable_list() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         let Ok(text) = std::fs::read_to_string(format!("{dir}/{FILE}")) else { return };
@@ -462,73 +425,6 @@ mod tests {
             assert!(still_unavailable(ids.iter().copied(), &o, true).is_empty(), "every unavailable id has an owner");
             assert_eq!(still_unavailable(ids, &o, false).len(), 15);
         }
-    }
-
-    #[test]
-    fn look_first_then_resident() {
-        let mut t = Table::default();
-        let a = t.want(CHASE, TAIL, 0);
-        assert_eq!(a, vec![Act::Ask { owner: CHASE, item: TAIL, route: Route::Look, again: false }]);
-        assert!(t.want(CHASE, TAIL, 10).is_empty(), "one ask per hold");
-        assert_eq!(t.shown(CHASE), Shown::Loading);
-        let (go, _) = t.gate(&[(TAIL, CHASE)], 500);
-        assert!(!go, "a dress waits while the owner loads");
-        let a = t.tick(1_000, |_, _| Seen::default());
-        assert_eq!(asks(&a, Route::Look), 1, "look re-asked each second");
-        let a = t.tick(1_500, |o, items| {
-            assert_eq!((o, items), (CHASE, &[TAIL][..]));
-            Seen { resident: true, known: true }
-        });
-        assert_eq!(a, vec![Act::Resident { owner: CHASE, ms: 1_500 }]);
-        assert_eq!(t.shown(CHASE), Shown::Ready);
-        assert!(t.gate(&[(TAIL, CHASE)], 1_600).0);
-    }
-
-    #[test]
-    fn model_fallback_reask_then_refusal_and_backoff() {
-        let mut t = Table::default();
-        t.want(CHASE, TAIL, 0);
-        let mut model = 0;
-        let mut now = 0;
-        let mut refused = None;
-        while now < 60_000 && refused.is_none() {
-            now += 500;
-            t.want(CHASE, TAIL, now);
-            for a in t.tick(now, |_, _| Seen::default()) {
-                match a {
-                    Act::Ask { route: Route::Model, again, .. } => {
-                        if model == 0 {
-                            assert_eq!(now, LOOK_FALLBACK_MS, "model route after the look's time");
-                            assert!(!again);
-                        }
-                        model += 1;
-                        t.model_asked(CHASE);
-                    }
-                    Act::Refused { backoff_ms, .. } => refused = Some((now, backoff_ms)),
-                    _ => {}
-                }
-            }
-            if now == WAIT_MS - 500 {
-                assert!(!t.gate(&[(TAIL, CHASE)], now).0);
-            }
-            if now == WAIT_MS {
-                assert!(t.gate(&[(TAIL, CHASE)], now).0, "the dress goes on without after 9 s");
-            }
-        }
-        assert_eq!(model, 1 + REASKS as usize);
-        let (at, b) = refused.unwrap();
-        assert_eq!(at, LOOK_FALLBACK_MS + REASK_MS * (u64::from(REASKS) + 1));
-        assert_eq!(b, 60_000);
-        assert_eq!(t.shown(CHASE), Shown::Failed);
-        assert!(!t.holds[&CHASE].model_held);
-        // no ask during the back-off; after it, the next want asks again
-        assert!(t.want(CHASE, TAIL, at + 59_000).is_empty());
-        assert_eq!(asks(&t.want(CHASE, TAIL, at + 60_000), Route::Look), 1);
-        // the next refusal doubles
-        let a = t.refuse(CHASE, "x", at + 61_000);
-        assert!(matches!(a[0], Act::Refused { backoff_ms: 120_000, .. }));
-        assert_eq!(backoff_ms(4), 16 * 60_000);
-        assert_eq!(backoff_ms(9), 16 * 60_000);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
@@ -140,38 +140,82 @@ pub(crate) struct Kept {
 
 const KEPT: usize = 4096;
 
-#[derive(Default)]
-pub(crate) struct Gones {
-    by: HashMap<u64, (u64, Kept)>,
+pub(crate) struct Recent<T> {
+    by: BTreeMap<u64, (u64, T)>,
     order: VecDeque<(u64, u64)>,
     notes: u64,
+}
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Recent<T> {
+    pub(crate) const fn new() -> Self {
+        Self { by: BTreeMap::new(), order: VecDeque::new(), notes: 0 }
+    }
+
+    pub(crate) fn note(&mut self, va: u64, value: T) -> (Option<T>, Option<(u64, T)>) {
+        self.notes += 1;
+        let replaced = self.by.insert(va, (self.notes, value)).map(|(_, old)| old);
+        self.order.push_back((self.notes, va));
+        let mut forgotten = None;
+        if self.order.len() > KEPT
+            && let Some((note, old)) = self.order.pop_front()
+            // A newer note of the same address is not this one's to take.
+            && self.by.get(&old).is_some_and(|&(kept, _)| kept == note)
+        {
+            forgotten = self.by.remove(&old).map(|(_, value)| (old, value));
+        }
+        (replaced, forgotten)
+    }
+
+    pub(crate) fn notes(&self) -> u64 {
+        self.notes
+    }
+
+    pub(crate) fn get(&self, va: u64) -> Option<&T> {
+        self.by.get(&va).map(|(_, value)| value)
+    }
+
+    pub(crate) fn remove(&mut self, va: u64) -> Option<T> {
+        self.by.remove(&va).map(|(_, value)| value)
+    }
+
+    pub(crate) fn range_mut(&mut self, start: u64, end: u64) -> impl Iterator<Item = (u64, &mut T)> {
+        self.by.range_mut(start..end).map(|(&va, (_, value))| (va, value))
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
+        self.by.values().map(|(_, value)| value)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.by.len()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Gones {
+    by: Recent<Kept>,
     live: HashMap<u64, u64>,
 }
 
 impl Gones {
     pub(crate) fn note(&mut self, va: u64, gone: Gone, when: u64) {
-        self.notes += 1;
         let built = self.live.remove(&va);
-        self.by.insert(va, (self.notes, Kept { gone, when, built }));
-        self.order.push_back((self.notes, va));
-        while self.order.len() > KEPT {
-            let Some((note, va)) = self.order.pop_front() else { break };
-            // A newer note of the same address is not this one's to take.
-            if self.by.get(&va).is_some_and(|&(kept, _)| kept == note) {
-                self.by.remove(&va);
-            }
-        }
+        self.by.note(va, Kept { gone, when, built });
     }
 
     pub(crate) fn built(&mut self, va: u64, tick: u64) {
-        if !self.by.is_empty() {
-            self.by.remove(&va);
-        }
+        self.by.remove(va);
         self.live.insert(va, tick);
     }
 
     pub(crate) fn of(&self, va: u64) -> Option<Kept> {
-        self.by.get(&va).map(|&(_, kept)| kept)
+        self.by.get(va).copied()
     }
 }
 

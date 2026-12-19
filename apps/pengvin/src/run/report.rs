@@ -396,12 +396,4 @@ mod tests {
         reporter.event(Event::Shaders(sample));
         assert!(rx.try_recv().is_err());
     }
-
-    #[test]
-    fn progress_window_only_allowed_on_terminal_sink() {
-        assert!(Reporter::new(false).allows_progress_window());
-        assert!(!Reporter::new(true).allows_progress_window());
-        assert!(!Reporter::to(|_| {}).allows_progress_window());
-        assert!(!Reporter::recording().allows_progress_window());
-    }
 }

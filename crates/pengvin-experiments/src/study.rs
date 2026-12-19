@@ -1,6 +1,9 @@
-use crate::model::{Collector, Config, Experiment, Settings};
+use crate::model::{Config, DAY_US, Experiment, Settings, printable};
 use anyhow::{Result, ensure};
-use pengvin_core::measurement::{Instruments, Readings, instruments::Reduction};
+use pengvin_core::measurement::{
+    Instruments, Readings,
+    instruments::{Reading, Reduction},
+};
 
 const LIVE_READINGS: usize = 1 << 20;
 use serde::{Deserialize, Serialize};
@@ -208,7 +211,18 @@ fn identifier(key: &str) -> bool {
         })
 }
 
+fn reading_valid(r: &Reading, count: usize) -> bool {
+    usize::from(r.metric) < count
+        && r.at_us <= DAY_US
+        && r.value.is_finite()
+        && r.value.abs() <= 1e30
+}
+
 impl Config {
+    pub fn precompile_off(&self) -> bool {
+        matches!(self.precompile, Some(Precompile::Off))
+    }
+
     pub fn normalize(&mut self) -> Result<()> {
         self.validate_controls()?;
         let take = |set: &mut std::collections::BTreeMap<String, Scalar>, key: &str| {
@@ -284,13 +298,19 @@ impl Settings {
         self.metrics.iter().filter(move |m| m.phase == phase)
     }
 
-    pub fn instruments(&self, phase: Phase, config: &Config, passes: usize) -> Option<Instruments> {
+    pub fn draw_metric(&self) -> Option<(usize, &Metric)> {
+        self.names(Phase::Run)
+            .enumerate()
+            .find(|(_, m)| m.name == "gpu.draw_ms")
+    }
+
+    pub fn instruments(&self, phase: Phase, config: &Config, pixels: usize) -> Option<Instruments> {
         let dispatch = self.dispatch.as_ref().filter(|_| phase == Phase::Run);
         let metrics = self
             .names(phase)
             .map(|m| m.name.clone())
             .collect::<Vec<_>>();
-        let precompile_off = matches!(config.precompile, Some(Precompile::Off));
+        let precompile_off = config.precompile_off();
         if !self.configuration
             && !precompile_off
             && metrics.is_empty()
@@ -299,15 +319,16 @@ impl Settings {
         {
             return None;
         }
+        let gameplay = matches!(phase, Phase::Run | Phase::Diagnostic);
         Some(Instruments {
             configuration: self.configuration,
-            points: if matches!(phase, Phase::Run | Phase::Diagnostic) {
+            points: if gameplay {
                 self.points.clone()
             } else {
                 Vec::new()
             },
-            pixels: pengvin_core::measurement::scene::PIXELS / passes.max(1),
-            shots: if matches!(phase, Phase::Run | Phase::Diagnostic) {
+            pixels,
+            shots: if gameplay {
                 self.shots.clone()
             } else {
                 Vec::new()
@@ -377,7 +398,7 @@ impl Settings {
                     Phase::Run => self.launches_title(),
                     Phase::Prepare => !self.probe(),
                     Phase::Probe => self.probe(),
-                    Phase::Diagnostic => self.collect.contains(&Collector::Allocations),
+                    Phase::Diagnostic => self.diagnostic(),
                 },
                 "{} requests a phase that won't run",
                 metric.name
@@ -412,12 +433,7 @@ impl Settings {
             && (count != 0 || (data.rows.is_empty() && data.dropped == 0))
             && (data.configuration.is_empty()
                 || (self.configuration && configuration_valid(&data.configuration)))
-            && data.rows.iter().all(|r| {
-                usize::from(r.metric) < count
-                    && r.at_us <= 86_400_000_000
-                    && r.value.is_finite()
-                    && r.value.abs() <= 1e30
-            })
+            && data.rows.iter().all(|r| reading_valid(r, count))
     }
 }
 
@@ -425,7 +441,7 @@ fn configuration_valid(config: &std::collections::BTreeMap<String, String>) -> b
     config.len() <= 256
         && config
             .iter()
-            .all(|(k, v)| identifier(k) && v.len() <= 160 && !v.chars().any(char::is_control))
+            .all(|(k, v)| identifier(k) && printable(v, 160))
 }
 
 pub fn receive(
@@ -450,10 +466,7 @@ pub fn receive(
     ensure!(
         count > 0
             && incoming.rows.len() <= 128
-            && incoming.rows.iter().all(|r| usize::from(r.metric) < count
-                && r.at_us <= 86_400_000_000
-                && r.value.is_finite()
-                && r.value.abs() <= 1e30),
+            && incoming.rows.iter().all(|r| reading_valid(r, count)),
         "invalid measurement batch"
     );
     let remaining = LIVE_READINGS.saturating_sub(output.rows.len());
@@ -473,18 +486,15 @@ impl Experiment {
             return;
         }
         let metrics = self.settings.names(phase).collect::<Vec<_>>();
-        if let Some((start, end)) = bounds {
-            data.rows.retain(|row| {
-                metrics[row.metric as usize].window == Window::Full
-                    || (start..=end).contains(&row.at_us)
-            });
-        }
+        data.rows.retain(|row| {
+            metrics[row.metric as usize].bounds(bounds).is_some_and(|range| range.contains(&row.at_us))
+        });
         let limit = self.settings.reading_limit(self, phase);
         if data.rows.len() <= limit {
             return;
         }
         let mut rows = std::mem::take(&mut data.rows);
-        rows.sort_unstable_by_key(|r| (r.metric, r.at_us));
+        rows.sort_by_key(|r| (r.metric, r.at_us));
         let mut rest = rows.as_slice();
         let mut groups = Vec::new();
         for (i, m) in metrics.iter().enumerate() {
@@ -516,23 +526,31 @@ impl Experiment {
 }
 
 impl Metric {
-    pub(crate) fn reduce_rows(
+    pub(crate) fn bounds(&self, measured: Option<(u64, u64)>) -> Option<std::ops::RangeInclusive<u64>> {
+        match self.window {
+            Window::Full => Some(0..=u64::MAX),
+            Window::Measured => measured.map(|(start, end)| start..=end),
+        }
+    }
+
+    pub(crate) fn value(
         &self,
         data: &Readings,
         index: usize,
-        bounds: Option<(u64, u64)>,
+        measured: Option<(u64, u64)>,
     ) -> Option<f64> {
+        let bounds = self.bounds(measured)?;
         if let Some(all) = data.full.get(index) {
             return all.value;
         }
         self.reduce(data.rows.iter().filter(|r| {
             r.metric as usize == index
-                && bounds.is_none_or(|(start, end)| (start..=end).contains(&r.at_us))
+                && bounds.contains(&r.at_us)
         }))
     }
     fn reduce<'a>(
         &self,
-        rows: impl Iterator<Item = &'a pengvin_core::measurement::instruments::Reading> + Clone,
+        rows: impl Iterator<Item = &'a Reading> + Clone,
     ) -> Option<f64> {
         let values = rows.clone().map(|r| r.value);
         match self.reduce {
@@ -572,12 +590,12 @@ impl crate::model::Execution {
                     .filter(|p| p.variant == variant);
                 match metric.phase {
                     Phase::Prepare => crate::model::median(
-                        preparations.filter_map(|p| metric.reduce_rows(&p.readings, index, None)),
+                        preparations.filter_map(|p| metric.value(&p.readings, index, None)),
                     ),
                     Phase::Probe => crate::model::median(
                         preparations
                             .flat_map(|p| &p.probes)
-                            .filter_map(|p| metric.reduce_rows(&p.readings, index, None)),
+                            .filter_map(|p| metric.value(&p.readings, index, None)),
                     ),
                     phase => crate::model::median(
                         self.traces
@@ -585,13 +603,7 @@ impl crate::model::Execution {
                             .filter(|t| {
                                 t.variant == variant && t.diagnostic == (phase == Phase::Diagnostic)
                             })
-                            .filter_map(|t| {
-                                let bounds = match metric.window {
-                                    Window::Full => None,
-                                    Window::Measured => Some((t.start_us?, t.end_us?)),
-                                };
-                                metric.reduce_rows(&t.readings, index, bounds)
-                            }),
+                            .filter_map(|t| metric.value(&t.readings, index, t.measured())),
                     ),
                 }
             })

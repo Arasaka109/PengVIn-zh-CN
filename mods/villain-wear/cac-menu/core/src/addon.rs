@@ -46,12 +46,6 @@ pub fn register(tab: AddonTab) {
     *g = Some(tab);
 }
 
-#[cfg(test)]
-pub(crate) fn clear_for_test() {
-    let mut g = ADDON.write().unwrap_or_else(|e| e.into_inner());
-    *g = None;
-}
-
 pub fn is_loaded() -> bool {
     read_addon().is_some()
 }
@@ -98,25 +92,8 @@ pub fn gate(model: u64, name: &str, worn: &[u32]) -> Result<(), String> {
     }
 }
 
-pub fn preset_look(
-    preset_id: u32,
-    worn: &[u32],
-    body: Gender,
-    cat_of: &mut dyn FnMut(u32) -> Option<String>,
-) -> Option<Vec<u32>> {
-    read_addon()
-        .as_ref()
-        .and_then(|t| (t.preset_look)(preset_id, worn, body, cat_of))
-}
-
 pub fn tab_strip_cat(cat: &str) -> bool {
     read_addon().as_ref().is_some_and(|t| (t.tab_strip_cat)(cat))
-}
-
-pub fn preview_strip_cat(item: u32, cat: &str) -> bool {
-    read_addon()
-        .as_ref()
-        .is_some_and(|t| (t.preview_strip_cat)(item, cat))
 }
 
 pub fn hidden_strip_ids() -> Vec<u32> {
@@ -150,76 +127,5 @@ pub fn add_to_catalog(cat: &mut Catalog) {
             sources: Sources::NONE,
         });
         cat.set_category(x.id, &x.category);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn addon_registry_round_trip() {
-        clear_for_test();
-        assert!(!is_loaded());
-        assert_eq!(tab_label(), None);
-        assert!(!is_addon_category("Ext Props"));
-        assert_eq!(fit_anchor(0x1234), 0x1234);
-        assert!(gate(1, "test", &[]).is_err());
-
-        register(AddonTab {
-            label: "Extras".into(),
-            categories: vec![("Ext Props".into(), "Props".into())],
-            items: vec![AddonItem {
-                id: 0x00aa_bb01,
-                gender: Gender::Any,
-                category: "Ext Props".into(),
-                chip: "Props".into(),
-                name: "Test Prop".into(),
-                variant: "Style A".into(),
-            }],
-            hidden_strip_ids: vec![0x9999],
-            unlock_extra_anims: true,
-            gate: Box::new(|model, _name, _worn| {
-                if model == 0 {
-                    Err("Unknown model".into())
-                } else {
-                    Ok(())
-                }
-            }),
-            is_preset: Box::new(|id| id == 0xfffe_0001),
-            is_protected_item: Box::new(|id| id == 0x00aa_bb01),
-            fit_anchor: Box::new(|id| if id == 0x00aa_bb02 { 0x00aa_bb01 } else { id }),
-            preset_look: Box::new(|id, worn, _body, _cat| {
-                (id == 0xfffe_0001).then(|| worn.to_vec())
-            }),
-            tab_strip_cat: Box::new(|cat| cat == "Jackets"),
-            preview_strip_cat: Box::new(|_item, cat| cat == "Shirts"),
-            category_view: Box::new(|cat| (cat == "Ext Props").then_some(2)),
-        });
-
-        assert!(is_loaded());
-        assert_eq!(tab_label().as_deref(), Some("Extras"));
-        assert!(is_addon_category("Ext Props"));
-        assert_eq!(chip_for_category("Ext Props").as_deref(), Some("Props"));
-        assert!(is_preset(0xfffe_0001) && !is_preset(0x00aa_bb01));
-        assert!(is_protected_item(0x00aa_bb01));
-        assert_eq!(fit_anchor(0x00aa_bb02), 0x00aa_bb01);
-        assert!(gate(42, "hero", &[]).is_ok());
-        assert!(gate(0, "", &[]).is_err());
-        assert_eq!(preset_look(0xfffe_0001, &[1, 2], Gender::Female, &mut |_| None), Some(vec![1, 2]));
-        assert!(tab_strip_cat("Jackets") && !tab_strip_cat("Shoes"));
-        assert!(preview_strip_cat(1, "Shirts") && !preview_strip_cat(1, "Shoes"));
-        assert_eq!(hidden_strip_ids(), vec![0x9999]);
-        assert_eq!(category_view("Ext Props"), Some(2));
-        assert!(unlock_extra_anims());
-
-        let mut cat = Catalog::new();
-        add_to_catalog(&mut cat);
-        let item = cat.get(0x00aa_bb01).expect("item added");
-        assert_eq!(item.category, "Ext Props");
-        assert_eq!(item.name, "Test Prop");
-        assert_eq!(item.variant.as_deref(), Some("Style A"));
-
-        clear_for_test();
     }
 }

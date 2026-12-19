@@ -13,11 +13,14 @@ pub struct Seal {
     signature: iroh::Signature,
 }
 
-pub fn authorities() -> impl Iterator<Item = iroh::PublicKey> {
-    include_str!("../signers")
-        .lines()
+pub fn keys(list: &'static str, invalid: &'static str) -> impl Iterator<Item = iroh::PublicKey> {
+    list.lines()
         .filter_map(|s| s.split_whitespace().next())
-        .map(|s| s.parse().expect("invalid experiment signer"))
+        .map(move |s| s.parse().expect(invalid))
+}
+
+pub fn authorities() -> impl Iterator<Item = iroh::PublicKey> {
+    keys(include_str!("../signers"), "invalid experiment signer")
 }
 
 fn message(id: i64, exp: &Experiment, expires: u64, audience: &str) -> Result<Vec<u8>> {

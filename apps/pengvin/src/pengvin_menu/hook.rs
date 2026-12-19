@@ -21,7 +21,7 @@ unsafe extern "win64" fn hk_minimap_zoom(radar: usize) -> f32 {
     let original: extern "win64" fn(usize) -> f32 =
         unsafe { std::mem::transmute(ORIG_MINIMAP_ZOOM.load(Ordering::Acquire)) };
     let zoom = original(radar);
-    let steps = super::config::minimap_zoom() - super::config::DEFAULT_MINIMAP_ZOOM;
+    let steps = super::config::minimap_zoom() - crate::settings::MinimapZoom::default().get();
     zoom * (1.0 + steps as f32 * 0.1)
 }
 

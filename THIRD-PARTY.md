@@ -521,7 +521,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 The performance HUD comes from the native Linux build of the title by Hufflez:
 
-- `crates/pengvin-vk/src/hud/font.bin` is that build's
+- `crates/pengvin-canvas/src/font.bin` is that build's
   `native/host/gfx/perf_hud_font.bin`, unchanged, and so is the Cheat Menu's
   copy, `mods/cheat-menu/src/font.bin`;
 - the layout, palette and statistics in `crates/pengvin-vk/src/hud/` are a
@@ -568,7 +568,7 @@ denoisers' missing 1/9 in `crates/pengvin-gpu/src/d3d12x/rt_shadow_denoise.rs` (
 
 ## Inter
 
-`crates/pengvin-vk/src/hud/font.bin` and its copy `mods/cheat-menu/src/font.bin` hold glyphs of Inter rasterised as 8-bit
+`crates/pengvin-canvas/src/font.bin` and its copy `mods/cheat-menu/src/font.bin` hold glyphs of Inter rasterised as 8-bit
 coverage atlases (source: <https://github.com/rsms/inter>, SIL OFL 1.1).
 The license text is the SIL Open Font License 1.1 reproduced above under
 "Cal Sans"; it applies to these glyphs with this copyright notice:

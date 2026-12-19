@@ -97,29 +97,6 @@ pub fn chunk_bytes(tag: &str, at: usize, data: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Parses a .bin back into (tag, address, bytes); stops at the first malformed chunk (the offline reader's contract).
-#[cfg(test)]
-pub fn parse_chunks(b: &[u8]) -> Vec<(String, u64, &[u8])> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i + 3 <= b.len() && &b[i..i + 2] == b"FC" {
-        let tl = b[i + 2] as usize;
-        let h = i + 3 + tl;
-        if h + 12 > b.len() {
-            break;
-        }
-        let tag = String::from_utf8_lossy(&b[i + 3..h]).into_owned();
-        let at = u64::from_le_bytes(b[h..h + 8].try_into().unwrap_or_default());
-        let len = u32::from_le_bytes(b[h + 8..h + 12].try_into().unwrap_or_default()) as usize;
-        if h + 12 + len > b.len() {
-            break;
-        }
-        out.push((tag, at, &b[h + 12..h + 12 + len]));
-        i = h + 12 + len;
-    }
-    out
-}
-
 /// How many bytes of a vertex block to dump: up to the largest stream offset plus a tail per vertex.
 pub fn vb_extent(hdr: &[u8], n: u32) -> usize {
     let mut mx = 0x80usize;
@@ -528,7 +505,7 @@ pub fn tick() {
     if b == 0 {
         return;
     }
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = crate::target::status().copy;
     let player = rd(b + RVA_PLAYER_PED).unwrap_or(0);
     let mut subjects: Vec<(&'static str, usize)> = Vec::new();
     if copy != 0 && crate::preview_copy::WANT.load(Relaxed) {
@@ -636,18 +613,8 @@ mod tests {
     }
 
     #[test]
-    fn chunks_round_trip() {
-        let mut b = Vec::new();
-        b.extend(chunk_bytes("node:el3:l0:d1", 0x1234_5678, &[1, 2, 3]));
-        b.extend(chunk_bytes("vb:x", 0xABC0_0000, &[9; 40]));
-        let c = parse_chunks(&b);
-        assert_eq!(c.len(), 2);
-        assert_eq!(c[0].0, "node:el3:l0:d1");
-        assert_eq!(c[0].1, 0x1234_5678);
-        assert_eq!(c[0].2, &[1, 2, 3]);
-        assert_eq!(c[1].2.len(), 40);
-        // truncated chunk stops the parse
-        assert_eq!(parse_chunks(&b[..b.len() - 1]).len(), 1);
+    fn chunk_contains_the_address_and_payload_size_in_little_endian() {
+        assert_eq!(chunk_bytes("vb:x", 0x1234_5678, &[1, 2, 3]), b"FC\x04vb:x\x78\x56\x34\x12\0\0\0\0\x03\0\0\0\x01\x02\x03");
     }
 
     #[test]

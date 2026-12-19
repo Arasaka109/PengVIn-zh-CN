@@ -1,8 +1,6 @@
 //! Lock order: `g_tex_mip_lock -> gate -> model handles -> model queue`; `gate -> views registry -> set 0 slots -> release_slots view shard -> slot map shard -> split-heap dirty blocks -> host registry`.
-//! The cached levels' table comes before the model's handles; the other per-handle tables and counters are leaves.
 //! A blocking `level` read must hold no `Recorded`, lane submit lock or `clocks.prologue`.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -17,9 +15,9 @@ pub use crate::d3d12x::streamed_textures::kept::{Content, Room, Stats as KeptSta
 pub use crate::d3d12x::streamed_textures::{Destination, Hold, Kind, Premise, Range, Unshown, UnshownWhy};
 
 use crate::d3d12x::descriptors::handle_views::HandleView;
-use crate::d3d12x::descriptors::handle_views::card::CardViews;
+use crate::d3d12x::descriptors::handle_views::card::Card;
 use crate::d3d12x::descriptors::handle_views::native::NativeViews;
-use crate::d3d12x::descriptors::handle_views::seam::{Card, HandleViews};
+use crate::d3d12x::descriptors::handle_views::seam::HandleViews;
 use crate::d3d12x::descriptors::slot;
 use crate::d3d12x::host_textures::send::{Recorded, Sent, Shows};
 use crate::d3d12x::host_textures::{HostTexture, HostTextures, Model, Shown, pieces, readback};
@@ -27,51 +25,33 @@ use crate::vk::ffi::VkCommandBuffer;
 use crate::vk::image::{NativeImageDesc, dxgi_format_info};
 use crate::vk::retile::GpuRetiler;
 
-/// The console description of a texture, 56 bytes (a D3D12 resource description).
-pub type Desc = [u32; 14];
+pub use pengvin_core::gpu::streamed::{Desc, Loaded, MipStream, Note, Reader};
 
+static FRONT: OnceLock<Box<Front>> = OnceLock::new();
 
-static FRONT: OnceLock<Box<dyn Facade>> = OnceLock::new();
-
-fn front() -> Option<&'static dyn Facade> {
-    FRONT.get().map(|f| &**f)
+fn front() -> Option<&'static Front> {
+    FRONT.get().map(Box::as_ref)
 }
 
-fn front_asserted(entry: &str) -> Option<&'static dyn Facade> {
-    let front = front();
-    debug_assert!(
-        front.is_some(),
-        "streamed::{entry} before streamed::start: the install checks streamed::started() first"
-    );
-    front
-}
-
-pub fn start() -> Result<(), String> {
-    if FRONT.get().is_some() {
-        return Ok(());
+pub fn start() -> Result<&'static dyn MipStream, String> {
+    if let Some(front) = front() {
+        return Ok(front);
     }
     let backend = crate::d3d12x::backend::get().ok_or("no Vulkan backend")?;
-    backend.retiler().ok_or("no compute retiler")?;
     let ctx = backend.ctx;
-    let front: Box<dyn Facade> = match &backend.descriptors {
-        crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) => {
-            let views = HandleViews::after_lists(CardViews::new(ctx, indexed));
-            let hosts = HostTextures::after_submissions(ctx);
-            let front = Front::new(hosts, views, range_shape).making_by(maker());
-            front.keep(kept_cap(), true, card_room);
-            Box::new(front)
-        }
-        crate::d3d12x::descriptors::DescriptorBackend::Native(native) => {
-            let views =
-                HandleViews::native_after_lists(NativeViews::new(ctx, native));
-            let hosts = HostTextures::after_submissions(ctx);
-            let front = Front::new(hosts, views, range_shape).making_by(maker());
-            front.keep(kept_cap(), false, card_room);
-            Box::new(front)
-        }
-    };
-    let _ = FRONT.set(front);
-    Ok(())
+    ctx.retiler().map_err(|why| why.to_string())?;
+    let service = FRONT.get_or_init(|| {
+        let hosts = HostTextures::after_submissions(ctx);
+        let card = match &backend.descriptors {
+            crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) => Card::Indexed(ctx, indexed.clone()),
+            crate::d3d12x::descriptors::DescriptorBackend::Native(native) => Card::Native(Box::new(NativeViews::new(ctx, native))),
+        };
+        let share_shown = matches!(card, Card::Indexed(..));
+        let front = Front::new(hosts, HandleViews::after_lists(card), maker());
+        front.keep(kept_cap(), share_shown, card_room);
+        Box::new(front)
+    });
+    Ok(service.as_ref())
 }
 
 pub fn started() -> bool {
@@ -86,7 +66,7 @@ pub(crate) fn retry_pins() {
 
 pub(crate) fn footprint() -> Option<(crate::vk::texture_heap::Stats, u64)> {
     let front = front()?;
-    Some((front.heap_stats(), front.model().read_bytes()))
+    Some((front.heap_stats(), front.model.read_bytes()))
 }
 
 pub(crate) fn trim_heap(heap: u32, urgent: bool) -> bool {
@@ -164,64 +144,26 @@ fn card_room(hosts: &HostTextures) -> Option<Room> {
     let heap = (0..heaps.len())
         .filter(|&h| heaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
         .max_by_key(|&h| heaps[h].size)?;
-    let (target, used) = ctx.heap_budget(heap as u32)?;
-    if target == 0 {
-        return None;
-    }
+    let room = ctx.measured_heap(heap as u32)?;
+    let physical = crate::d3d12x::accounts::cached_budget_sample();
     let blocks = hosts.heap().stats();
-    let card_block_fits = used
-        .saturating_add(ctx.heap_headroom(heap as u32))
-        .saturating_add(crate::vk::texture_heap::BLOCK)
-        <= target;
+    let unused = blocks.block_bytes.saturating_sub(blocks.used_bytes);
+    let spilled = blocks.spilled_block_bytes.saturating_sub(blocks.spilled_used_bytes);
     Some(Room {
-        used,
-        target,
-        reserve: crate::d3d12x::accounts::vram_reserve_bytes(heaps[heap].size),
-        heaps: blocks.block_bytes,
-        taken: blocks.used_bytes,
-        card_block_fits,
+        card: room.reclaim(physical).saturating_sub(unused),
+        spilled: if room.optional(physical) >= crate::vk::texture_heap::BLOCK {
+            u64::MAX
+        } else {
+            physical.gtt_deficit().saturating_sub(spilled)
+        },
     })
 }
 
-
-#[derive(Clone, Debug)]
-pub struct Shape {
-    pub dxgi: u32,
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-    pub levels: u32,
-    pub slices: u32,
-    pub cube: bool,
-    pub volume: bool,
-    pub size: u64,
-    pub(crate) full: NativeImageDesc,
-}
-
-impl Shape {
-    pub fn plain(&self, level: u32, slice: u32) -> Result<PlainLayout, ReadError> {
-        let info = dxgi_format_info(self.dxgi).ok_or(ReadError::Format {
-            dxgi: self.dxgi,
-            why: "no format information",
-        })?;
-        readback::plain(&self.full, &info, self.full.usage, 0, level, slice)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ShapeError {
+#[derive(Debug, PartialEq, Eq)]
+enum ShapeError {
     Dimension(u32),
     Format(u32),
     Layout(String),
-}
-
-pub fn shape(desc: &Desc) -> Result<Shape, ShapeError> {
-    describe(desc).map(|(shape, _)| shape)
-}
-
-pub fn can_hold(desc: &Desc) -> bool {
-    describe(desc).is_ok()
 }
 
 fn resource_desc(desc: &Desc) -> crate::resource::ResourceDesc {
@@ -233,14 +175,9 @@ fn resource_desc(desc: &Desc) -> crate::resource::ResourceDesc {
     }
 }
 
-fn shaped(desc: &Desc) -> Result<(Shape, Arc<Layout>), ShapeError> {
-    let (shape, console) = describe(desc)?;
-    Ok((shape, shared_layout(console)))
-}
-
-fn describe(desc: &Desc) -> Result<(Shape, Arc<Texture>), ShapeError> {
+fn describe(desc: &Desc, shift: u32) -> Result<Shaped, ShapeError> {
     use crate::vk::ffi::VK_SAMPLE_COUNT_1_BIT;
-    let d = resource_desc(desc);
+    let mut d = resource_desc(desc);
     let (line, volume) = match d.dimension {
         2 => (true, false),
         3 => (false, false),
@@ -287,40 +224,24 @@ fn describe(desc: &Desc) -> Result<(Shape, Arc<Texture>), ShapeError> {
             layout.desc.mips
         )));
     }
-    let shape = Shape {
-        dxgi,
-        width,
-        height,
-        depth: if volume { pieces } else { 1 },
-        levels,
-        slices: if volume { 1 } else { pieces },
-        cube: full.is_cube,
-        volume,
-        size: layout.size,
-        full,
+    let layout = if shift == 0 {
+        layout.clone()
+    } else {
+        if shift >= levels {
+            return Err(ShapeError::Layout(format!("shifted by {shift}: past its {levels} levels")));
+        }
+        d.width = (d.width >> shift).max(1);
+        d.height = (d.height >> shift).max(1);
+        d.mip_levels -= shift as u16;
+        let shifted = crate::resource::texture_layout(&d).ok_or_else(|| {
+            ShapeError::Layout(format!("the layout library gives none shifted by {shift}"))
+        })?;
+        one_plane(&shifted)?.clone()
     };
-    Ok((shape, console))
+    Ok(Shaped { full, layout, shift, kept: Retained::default() })
 }
 
-fn shifted_layout(desc: &Desc, first: u32) -> Result<Arc<Layout>, ShapeError> {
-    let mut d = resource_desc(desc);
-    if first >= u32::from(d.mip_levels) {
-        return Err(ShapeError::Layout(format!(
-            "shifted by {first}: past its {} levels",
-            d.mip_levels
-        )));
-    }
-    d.width = (d.width >> first).max(1);
-    d.height = (d.height >> first).max(1);
-    d.mip_levels -= first as u16;
-    let console = crate::resource::texture_layout(&d).ok_or_else(|| {
-        ShapeError::Layout(format!("the layout library gives none shifted by {first}"))
-    })?;
-    one_plane(&console)?;
-    Ok(shared_layout(console))
-}
-
-fn one_plane(console: &Texture) -> Result<&Layout, ShapeError> {
+fn one_plane(console: &Texture) -> Result<&Arc<Layout>, ShapeError> {
     let [plane] = console.planes.as_slice() else {
         return Err(ShapeError::Layout(format!(
             "{} planes: a host texture has one",
@@ -330,124 +251,15 @@ fn one_plane(console: &Texture) -> Result<&Layout, ShapeError> {
     Ok(&plane.layout)
 }
 
-fn shared_layout(console: Arc<Texture>) -> Arc<Layout> {
-    type Plane = Option<(Arc<Texture>, Arc<Layout>)>;
-    thread_local! {
-        static PLANES: std::cell::RefCell<[Plane; 64]> =
-            const { std::cell::RefCell::new([const { None }; 64]) };
-    }
-    PLANES.with_borrow_mut(|cache| {
-        let address = Arc::as_ptr(&console).addr();
-        let index = ((address >> 5) ^ (address >> 11)) % cache.len();
-        let slot = &mut cache[index];
-        if let Some((known, layout)) = slot
-            && Arc::ptr_eq(known, &console)
-        {
-            return layout.clone();
-        }
-        let layout = Arc::new(console.planes[0].layout.clone());
-        *slot = Some((console, layout.clone()));
-        layout
-    })
-}
-
-pub(crate) struct RangeShape {
-    pub(crate) shape: Shape,
-    pub(crate) layout: Arc<Layout>,
-    pub(crate) shift: u32,
-}
-
-fn range_shape(range: &Range) -> Result<RangeShape, ShapeError> {
+fn range_shape(range: &Range) -> Result<Shaped, ShapeError> {
     // A whole range's levels from `first` are a prefix of the full layout (smallest levels first per slice),
     // but where the title views the range shifted, its bytes are the shifted description's image.
-    if matches!(range.kind, Kind::Whole) && range.shifted && range.first > 0 {
-        return Ok(RangeShape {
-            shape: shape(&range.desc)?,
-            layout: shifted_layout(&range.desc, range.first)?,
-            shift: range.first,
-        });
-    }
-    let (shape, layout) = shaped(&range.desc)?;
-    Ok(RangeShape {
-        shape,
-        layout,
-        shift: 0,
-    })
+    let shift = if range.kind == Kind::Whole && range.shifted { range.first } else { 0 };
+    describe(&range.desc, shift)
 }
-
-
-pub fn hand_out(range: &Range) -> u64 {
-    front().map_or(HANDLE, |f| f.hand_out(range))
-}
-
-pub fn set_levels(handle: u64, first: u32) {
-    if let Some(f) = front_asserted("set_levels") {
-        f.set_levels(handle, first)
-    }
-}
-
-pub fn hand_out_named(range: &Range, content: Content) -> u64 {
-    front().map_or(HANDLE, |f| f.hand_out_named(range, content))
-}
-
-pub fn wants_reads(handle: u64) -> bool {
-    front().is_none_or(|f| f.wants_reads(handle))
-}
-
-pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
-    front()
-        .expect("streamed::read_into before streamed::start: the install checks streamed::started() first")
-        .read_into(handle, offset, len)
-}
-
-pub fn issued(handle: u64) {
-    if let Some(f) = front_asserted("issued") {
-        f.issued(handle)
-    }
-}
-
-pub fn reads_pending(handle: u64) -> bool {
-    front().is_some_and(|f| f.model().reads_pending(handle))
-}
-
-pub fn shown(handle: u64) -> Option<u32> {
-    front()?.model().shown(handle).map(|(first, _)| first)
-}
-
-pub fn kind(handle: u64) -> Option<Kind> {
-    front()?.model().kind(handle)
-}
-
-pub fn release(handle: u64) {
-    if let Some(f) = front_asserted("release") {
-        f.release(handle)
-    }
-}
-
-pub fn release_batch(handles: &[u64]) {
-    if handles.is_empty() {
-        return;
-    }
-    if let Some(f) = front_asserted("release_batch") {
-        f.release_batch(handles)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Loaded<'a> {
-    pub texture: usize,
-    pub desc: Desc,
-    pub bytes: &'a [u8],
-    pub row_prefix: usize,
-}
-
-pub fn hand_out_loaded(loaded: &Loaded) -> u64 {
-    front().map_or(HANDLE, |f| f.hand_out_loaded(loaded))
-}
-
 
 pub fn destination(at: usize, len: usize) -> Destination {
-    front().map_or(Destination::Title, |f| f.model().destination(at, len))
+    front().map_or(Destination::Title, |f| f.model.destination(at, len))
 }
 
 pub fn landed(into: Destination, ok: bool) {
@@ -456,33 +268,6 @@ pub fn landed(into: Destination, ok: bool) {
         None => debug_assert!(!matches!(into, Destination::Buffer(_))),
     }
 }
-
-
-pub fn level(handle: u64, level: u32, slice: u32) -> Result<Plain, ReadError> {
-    match front() {
-        Some(f) => f.level(handle, level, slice),
-        None => Err(ReadError::NotShown { handle }),
-    }
-}
-
-pub fn try_level(handle: u64, level: u32, slice: u32) -> Result<Option<Plain>, ReadError> {
-    match front() {
-        Some(f) => f.try_level(handle, level, slice),
-        None => Err(ReadError::NotShown { handle }),
-    }
-}
-
-pub fn cached_level0(handle: u64) -> Result<Arc<Plain>, ReadError> {
-    match front() {
-        Some(f) => f.cached_level0(handle),
-        None => Err(ReadError::NotShown { handle }),
-    }
-}
-
-pub fn row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
-    front()?.row_prefix(handle, len)
-}
-
 
 pub(crate) fn publish_view(view: &HandleView, at: u64) -> Option<[u32; 8]> {
     front()?.publish_view(view, at)
@@ -530,63 +315,6 @@ pub(crate) fn make_shows(shows: Shows, pending: bool) {
     front()
         .expect("streamed::make_shows before streamed::start")
         .make_shows(shows, pending)
-}
-
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Reader {
-    Fill,
-    BcLevel0,
-    WindLevels,
-    RowsFromMemory,
-    Ramp,
-    ReadbackOnce,
-    GpuAddress,
-}
-
-impl Reader {
-    pub const ALL: [Reader; 7] = [
-        Reader::Fill,
-        Reader::BcLevel0,
-        Reader::WindLevels,
-        Reader::RowsFromMemory,
-        Reader::Ramp,
-        Reader::ReadbackOnce,
-        Reader::GpuAddress,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Reader::Fill => "fill",
-            Reader::BcLevel0 => "bc_level0",
-            Reader::WindLevels => "wind_levels",
-            Reader::RowsFromMemory => "rows",
-            Reader::Ramp => "ramp",
-            Reader::ReadbackOnce => "readback_once",
-            Reader::GpuAddress => "gpu_address",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Note {
-    MipAtReader(Reader),
-    StaleAtReader(Reader),
-    LevelMeasures { reader: Reader },
-    NotForReader(Reader),
-    TrackedLoadedOnStore,
-    LoadedNoShapeOnStore,
-    Format121To124 { dxgi: u32 },
-    /// A resource object asked at a mip handle (class description byte 0xC bit 0x10 set): given none.
-    ObjectAtMip,
-}
-
-pub fn note(what: Note) {
-    if let Some(f) = front_asserted("note") {
-        f.note(what)
-    }
 }
 
 pub const REFUSALS: [&str; 6] = [
@@ -891,7 +619,16 @@ impl LoadedMemory {
     }
 }
 
-struct Shaped {
+#[derive(Default)]
+struct Retained {
+    prefix: Option<Arc<[u8]>>,
+    memory: Option<LoadedMemory>,
+    level0: Option<Arc<Plain>>,
+    tracked: bool,
+}
+
+pub(crate) struct Shaped {
+    kept: Retained,
     full: NativeImageDesc,
     layout: Arc<Layout>,
     shift: u32,
@@ -954,194 +691,33 @@ fn load<const N: usize>(at: &[AtomicU64; N]) -> [u64; N] {
     std::array::from_fn(|i| at[i].load(Relaxed))
 }
 
-pub(crate) trait Facade: Send + Sync {
-    fn model(&self) -> &Model;
-    fn hand_out(&self, range: &Range) -> u64;
-    fn set_levels(&self, handle: u64, first: u32);
-    fn hand_out_named(&self, range: &Range, content: Content) -> u64;
-    fn wants_reads(&self, handle: u64) -> bool;
-    fn read_into(&self, handle: u64, offset: u64, len: u64) -> *mut u8;
-    fn issued(&self, handle: u64);
-    fn made(&self, handle: u64, change: u64, texture: &HostTexture);
-    fn release(&self, handle: u64);
-    fn release_batch(&self, handles: &[u64]);
-    fn hand_out_loaded(&self, loaded: &Loaded) -> u64;
-    fn landed(&self, into: Destination, ok: bool);
-    fn level(&self, handle: u64, level: u32, slice: u32) -> Result<Plain, ReadError>;
-    fn try_level(&self, handle: u64, level: u32, slice: u32) -> Result<Option<Plain>, ReadError>;
-    fn cached_level0(&self, handle: u64) -> Result<Arc<Plain>, ReadError>;
-    fn row_prefix(&self, handle: u64, len: usize) -> Option<Arc<[u8]>>;
-    fn publish_view(&self, view: &HandleView, at: u64) -> Option<[u32; 8]>;
-    fn at_handle(&self, handle: u64) -> AtHandle;
-    fn queued(&self) -> bool;
-    fn record(&self, retiler: &GpuRetiler, cmd: VkCommandBuffer) -> Recorded<'_>;
-    fn submitted(&self, recorded: Recorded<'_>) -> (Sent, Shows);
-    fn make_shows(&self, shows: Shows, pending: bool);
-    fn first_shows(&self, shows: Shows) -> (Shows, Shows);
-    fn note(&self, what: Note);
-    fn stats(&self) -> Stats;
-    fn retry_pins(&self);
-    fn heap_stats(&self) -> crate::vk::texture_heap::Stats;
-    fn trim_heap(&self, heap: u32, urgent: bool) -> bool;
-    fn restage_overrides(&self) -> bool;
-}
-
-impl<C: Card<Texture = HostTexture>> Facade for Front<C> {
-    fn model(&self) -> &Model {
-        &self.model
-    }
-    fn hand_out(&self, range: &Range) -> u64 {
-        Front::hand_out(self, range)
-    }
-    fn set_levels(&self, handle: u64, first: u32) {
-        Front::set_levels(self, handle, first)
-    }
-    fn hand_out_named(&self, range: &Range, content: Content) -> u64 {
-        Front::hand_out_named(self, range, content)
-    }
-    fn wants_reads(&self, handle: u64) -> bool {
-        Front::wants_reads(self, handle)
-    }
-    fn read_into(&self, handle: u64, offset: u64, len: u64) -> *mut u8 {
-        Front::read_into(self, handle, offset, len)
-    }
-    fn issued(&self, handle: u64) {
-        Front::issued(self, handle)
-    }
-    fn made(&self, handle: u64, change: u64, texture: &HostTexture) {
-        Front::made(self, handle, change, texture)
-    }
-    fn release(&self, handle: u64) {
-        Front::release(self, handle)
-    }
-    fn release_batch(&self, handles: &[u64]) {
-        Front::release_batch(self, handles)
-    }
-    fn hand_out_loaded(&self, loaded: &Loaded) -> u64 {
-        Front::hand_out_loaded(self, loaded)
-    }
-    fn landed(&self, into: Destination, ok: bool) {
-        Front::landed(self, into, ok)
-    }
-    fn level(&self, handle: u64, level: u32, slice: u32) -> Result<Plain, ReadError> {
-        Front::level(self, handle, level, slice)
-    }
-    fn try_level(&self, handle: u64, level: u32, slice: u32) -> Result<Option<Plain>, ReadError> {
-        Front::try_level(self, handle, level, slice)
-    }
-    fn cached_level0(&self, handle: u64) -> Result<Arc<Plain>, ReadError> {
-        Front::cached_level0(self, handle)
-    }
-    fn row_prefix(&self, handle: u64, len: usize) -> Option<Arc<[u8]>> {
-        Front::row_prefix(self, handle, len)
-    }
-    fn publish_view(&self, view: &HandleView, at: u64) -> Option<[u32; 8]> {
-        Front::publish_view(self, view, at)
-    }
-    fn at_handle(&self, handle: u64) -> AtHandle {
-        Front::at_handle(self, handle)
-    }
-    fn queued(&self) -> bool {
-        self.model.queued()
-    }
-    fn record(&self, retiler: &GpuRetiler, cmd: VkCommandBuffer) -> Recorded<'_> {
-        Front::record(self, retiler, cmd)
-    }
-    fn submitted(&self, recorded: Recorded<'_>) -> (Sent, Shows) {
-        Front::submitted(self, recorded)
-    }
-    fn make_shows(&self, shows: Shows, pending: bool) {
-        Front::make_shows(self, shows, pending)
-    }
-    fn first_shows(&self, shows: Shows) -> (Shows, Shows) {
-        shows.split(|handle| !self.views.showing(handle))
-    }
-    fn note(&self, what: Note) {
-        self.counts.note(what)
-    }
-    fn stats(&self) -> Stats {
-        Front::stats(self)
-    }
-    fn retry_pins(&self) {
-        self.views.retry_pins();
-    }
-    fn heap_stats(&self) -> crate::vk::texture_heap::Stats {
-        self.hosts.heap().stats()
-    }
-    fn restage_overrides(&self) -> bool {
-        Front::restage_overrides(self)
-    }
-    fn trim_heap(&self, heap: u32, urgent: bool) -> bool {
-        let mut freed = 0;
-        while freed < 64 << 20 && self.hosts.heap().trim_one(heap, urgent) {
-            freed += crate::vk::texture_heap::BLOCK;
-        }
-        freed != 0
-    }
-}
-
-pub(crate) struct Front<C: Card<Texture = HostTexture>> {
+pub(crate) struct Front {
     model: Model,
     hosts: Arc<HostTextures>,
-    views: HandleViews<C>,
-    shape: fn(&Range) -> Result<RangeShape, ShapeError>,
+    views: HandleViews,
     gate: Mutex<()>,
-    shaped: Mutex<HashMap<u64, Shaped>>,
-    prefixes: Mutex<HashMap<u64, Arc<[u8]>>>,
-    memories: Mutex<HashMap<u64, LoadedMemory>>,
-    level0: Mutex<HashMap<u64, Arc<Plain>>>,
     counts: Counts,
-    sender: Sender,
+    #[cfg(test)]
+    submit: Option<fn(&Self)>,
     maker: Maker,
     kept: OnceLock<fn(&HostTextures) -> Option<Room>>,
     overrides: crate::d3d12x::texture_override::Tracker,
 }
 
-enum Sender {
-    Prologue,
-    #[cfg(test)]
-    Test(TestSend),
-}
-
-#[cfg(test)]
-type TestSend = Box<dyn Fn(&mut dyn FnMut(&GpuRetiler, VkCommandBuffer)) -> bool + Send + Sync>;
-
-impl<C: Card<Texture = HostTexture>> Front<C> {
-    pub(crate) fn new(
-        hosts: Arc<HostTextures>,
-        views: HandleViews<C>,
-        shape: fn(&Range) -> Result<RangeShape, ShapeError>,
-    ) -> Self {
+impl Front {
+    fn new(hosts: Arc<HostTextures>, views: HandleViews, maker: Maker) -> Self {
         Self {
             model: Model::default(),
             hosts,
             views,
-            shape,
             gate: Mutex::new(()),
-            shaped: Mutex::new(HashMap::new()),
-            prefixes: Mutex::new(HashMap::new()),
-            memories: Mutex::new(HashMap::new()),
-            level0: Mutex::new(HashMap::new()),
             counts: Counts::default(),
-            sender: Sender::Prologue,
-            maker: Maker::Here,
+            #[cfg(test)]
+            submit: None,
+            maker,
             kept: OnceLock::new(),
             overrides: Default::default(),
         }
-    }
-
-    fn making_by(mut self, maker: Maker) -> Self {
-        self.maker = maker;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sending_by(
-        mut self,
-        send: impl Fn(&mut dyn FnMut(&GpuRetiler, VkCommandBuffer)) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        self.sender = Sender::Test(Box::new(send));
-        self
     }
 
     pub(crate) fn keep(
@@ -1157,55 +733,8 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         tracing::info!(mb = cap >> 20, share_shown, "streamed: kept textures on");
     }
 
-    pub(crate) fn hand_out_named(&self, range: &Range, content: Content) -> u64 {
-        // A texture the override recolours (a fur mask, an eye in scope) is never shared through
-        // the kept store: its bytes are read, cached and recoloured per handle.
-        if range.kind != Kind::Loaded
-            && content.name_hash != 0
-            && crate::d3d12x::texture_override::enabled()
-            && crate::d3d12x::texture_override::tracks_name(content.name_hash)
-        {
-            let handle = self.hand_out(range);
-            if handle != HANDLE {
-                let shaped = locked(&self.shaped)
-                    .get(&handle)
-                    .map(|s| (s.layout.clone(), s.shift, s.full.dxgi_format));
-                if let Some((layout, shift, dxgi)) = shaped {
-                    let _ = self.overrides.track(handle, content.name_hash, &layout, shift, dxgi);
-                }
-            }
-            return handle;
-        }
-        // A name hash of 0 names nothing: treated as unnamed so nameless textures never share an entry.
-        if range.kind == Kind::Loaded || self.kept.get().is_none() || content.name_hash == 0 {
-            return self.hand_out(range);
-        }
-        if let Some(handle) = self.model.hand_out_kept(range, content) {
-            self.views.open(handle);
-            if let Ok(rs) = (self.shape)(range) {
-                let shaped = Shaped {
-                    full: rs.shape.full,
-                    layout: rs.layout,
-                    shift: rs.shift,
-                };
-                locked(&self.shaped).insert(handle, shaped);
-            }
-            self.handed(range.kind);
-            return handle;
-        }
-        let handle = self.hand_out(range);
-        if handle != HANDLE {
-            self.model.named(handle, content);
-        }
-        handle
-    }
-
-    pub(crate) fn wants_reads(&self, handle: u64) -> bool {
-        self.kept.get().is_none() || self.model.wants_reads(handle)
-    }
-
     fn texture(&self, range: &Range, first: u32) -> (Option<Arc<HostTexture>>, Option<Shaped>) {
-        let rs = match (self.shape)(range) {
+        let rs = match range_shape(range) {
             Ok(rs) => rs,
             Err(why) => {
                 add(&self.counts.no_texture[0]);
@@ -1237,17 +766,16 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
                 return (None, None);
             }
         };
-        let shaped = Shaped {
-            full: rs.shape.full,
-            layout: rs.layout,
-            shift: rs.shift,
-        };
+        (self.create_texture(&rs, first), Some(rs))
+    }
+
+    fn create_texture(&self, shaped: &Shaped, first: u32) -> Option<Arc<HostTexture>> {
         match self.hosts.create(&shaped.full, first) {
-            Ok(t) => (Some(t), Some(shaped)),
+            Ok(t) => Some(t),
             Err(why) => {
                 add(&self.counts.no_texture[1]);
                 tracing::debug!(%why, "streamed: the card refused a texture");
-                (None, Some(shaped))
+                None
             }
         }
     }
@@ -1269,7 +797,16 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         add(&self.counts.mip_no_shape);
     }
 
-    pub(crate) fn hand_out(&self, range: &Range) -> u64 {
+    fn attach(&self, handle: u64, shaped: Shaped) {
+        let data = Box::new(shaped);
+        self.model.data(handle, |_, slot| *slot = Some(data));
+    }
+
+    fn details<R>(&self, handle: u64, read: impl FnOnce(&Shaped) -> R) -> Option<R> {
+        self.model.data(handle, |_, slot| slot.as_deref().map(read)).flatten()
+    }
+
+    fn mip(&self, range: &Range, name: Option<u64>) -> u64 {
         if range.kind == Kind::Loaded {
             return self.model.hand_out(range, None);
         }
@@ -1282,323 +819,15 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             self.exhausted();
         } else {
             self.views.open(handle);
-            if let Some(shaped) = shaped {
-                locked(&self.shaped).insert(handle, shaped);
+            if let Some(mut shaped) = shaped {
+                if let Some(name) = name {
+                    shaped.kept.tracked = self.overrides.track(handle, name, &shaped.layout, shaped.shift, shaped.full.dxgi_format).is_ok();
+                }
+                self.attach(handle, shaped);
             }
             self.handed(range.kind);
         }
         handle
-    }
-
-    pub(crate) fn set_levels(&self, handle: u64, first: u32) {
-        add(&self.counts.set_levels);
-        if self.kept.get().is_some() && self.model.set_levels_kept(handle, first) {
-            return;
-        }
-        let texture = match self.model.kind(handle) {
-            Some(Kind::InPlace) => {
-                let full = locked(&self.shaped).get(&handle).map(|s| s.full);
-                full.and_then(|full| match self.hosts.create(&full, first) {
-                    Ok(t) => Some(t),
-                    Err(why) => {
-                        add(&self.counts.no_texture[1]);
-                        tracing::debug!(%why, "streamed: the card refused a texture");
-                        None
-                    }
-                })
-            }
-            _ => None,
-        };
-        self.model.set_levels(handle, first, texture);
-    }
-
-    pub(crate) fn read_into(&self, handle: u64, offset: u64, len: u64) -> *mut u8 {
-        add(&self.counts.reads_asked);
-        self.model.read_into(handle, offset, len)
-    }
-
-    pub(crate) fn issued(&self, handle: u64) {
-        add(&self.counts.issued);
-        let Some((change, texture)) = self.model.issued_unless(handle, |t| !t.placed()) else {
-            return;
-        };
-        let unmade = match &self.maker {
-            Maker::Worker(send) => match send.send((handle, change, texture)) {
-                Ok(()) => return,
-                Err(unsent) => unsent.0,
-            },
-            Maker::Here => (handle, change, texture),
-        };
-        let (handle, change, texture) = unmade;
-        self.made(handle, change, &texture);
-    }
-
-    fn made(&self, handle: u64, change: u64, texture: &HostTexture) {
-        let ok = texture.image().is_some();
-        if ok {
-            self.views.make_ready(handle, texture.first(), texture);
-        }
-        self.model.made(handle, change, ok);
-    }
-
-    pub(crate) fn release(&self, handle: u64) {
-        let live = self.model.kind(handle).is_some();
-        if cfg!(feature = "diagnostics")
-            && live
-            && self.views.unshown_with_views(handle)
-            && let Some((why, life)) = self.model.unshown_why(handle)
-        {
-            let i = UnshownWhy::ALL.iter().position(|u| *u == why).unwrap_or(0);
-            add(&self.counts.released_unshown_why[i]);
-            let secs = life.map_or(0, |life| life.as_secs());
-            add(&self.counts.released_unshown_life[usize::from(secs >= 1) + usize::from(secs >= 10)]);
-        }
-        self.model.release(handle);
-        self.views.release(handle);
-        self.overrides.forget(handle);
-        let shaped = locked(&self.shaped).remove(&handle);
-        let prefix = locked(&self.prefixes).remove(&handle);
-        let c = &self.counts;
-        if let Some(memory) = locked(&self.memories).remove(&handle) {
-            memory.uncount(c);
-        }
-        let level0 = locked(&self.level0).remove(&handle);
-        if let Some(prefix) = &prefix {
-            c.prefix_bytes.fetch_sub(prefix.len() as u64, Relaxed);
-        }
-        if let Some(level0) = &level0 {
-            c.level0_bytes.fetch_sub(level0.bytes.len() as u64, Relaxed);
-        }
-        drop((shaped, prefix, level0));
-        if live {
-            add(&self.counts.released);
-        }
-    }
-
-    pub(crate) fn release_batch(&self, handles: &[u64]) {
-        if handles.len() <= 1 {
-            for &h in handles {
-                self.release(h);
-            }
-            return;
-        }
-        let mut live_count = 0u64;
-        for &handle in handles {
-            let live = self.model.kind(handle).is_some();
-            if cfg!(feature = "diagnostics")
-                && live
-                && self.views.unshown_with_views(handle)
-                && let Some((why, life)) = self.model.unshown_why(handle)
-            {
-                let i = UnshownWhy::ALL.iter().position(|u| *u == why).unwrap_or(0);
-                add(&self.counts.released_unshown_why[i]);
-                let secs = life.map_or(0, |life| life.as_secs());
-                add(&self.counts.released_unshown_life[usize::from(secs >= 1) + usize::from(secs >= 10)]);
-            }
-            self.model.release(handle);
-            if live {
-                live_count += 1;
-            }
-        }
-        self.views.release_batch(handles);
-        let c = &self.counts;
-        let mut dropped_shaped = Vec::new();
-        {
-            let mut map = locked(&self.shaped);
-            for &handle in handles {
-                if let Some(v) = map.remove(&handle) {
-                    dropped_shaped.push(v);
-                }
-            }
-        }
-        let mut dropped_prefix = Vec::new();
-        {
-            let mut map = locked(&self.prefixes);
-            for &handle in handles {
-                if let Some(v) = map.remove(&handle) {
-                    c.prefix_bytes.fetch_sub(v.len() as u64, Relaxed);
-                    dropped_prefix.push(v);
-                }
-            }
-        }
-        {
-            let mut map = locked(&self.memories);
-            for &handle in handles {
-                if let Some(memory) = map.remove(&handle) {
-                    memory.uncount(c);
-                }
-            }
-        }
-        let mut dropped_level0 = Vec::new();
-        {
-            let mut map = locked(&self.level0);
-            for &handle in handles {
-                if let Some(v) = map.remove(&handle) {
-                    c.level0_bytes.fetch_sub(v.bytes.len() as u64, Relaxed);
-                    dropped_level0.push(v);
-                }
-            }
-        }
-        drop((dropped_shaped, dropped_prefix, dropped_level0));
-        if live_count != 0 {
-            c.released.fetch_add(live_count, Relaxed);
-        }
-    }
-
-    pub(crate) fn hand_out_loaded(&self, loaded: &Loaded) -> u64 {
-        let bytes = loaded.bytes;
-        let mut range = Range {
-            kind: Kind::Loaded,
-            texinfo: loaded.texture,
-            class: 0,
-            desc: loaded.desc,
-            first: 0,
-            size: bytes.len() as u64,
-            levels: 0,
-            slices: 0,
-            shifted: false,
-        };
-        let (mut texture, shaped) = self.texture(&range, 0);
-        if texture.as_ref().is_some_and(|t| t.image().is_none()) {
-            texture = None;
-        }
-        let mut staged = None;
-        let mut unstaged = false;
-        let mut ramp = None;
-        if let (Some(into), Some(s)) = (&texture, &shaped) {
-            range.levels = s.full.mip_levels.max(1);
-            range.slices = if s.full.image_type == crate::vk::ffi::VK_IMAGE_TYPE_3D {
-                1
-            } else {
-                s.full.array_layers.max(1)
-            };
-            let len = bytes.len() as u64;
-            let held = pieces::held(&s.layout, s.shift, (0, range.levels), 0, len);
-            if held.misplaced {
-                let at = loaded.texture;
-                self.model.premise(Premise::Place, || {
-                    format!(
-                        "loaded texture {at:#x}: {len:#x} bytes hold some of its levels in part \
-                         or none whole: those are not uploaded"
-                    )
-                });
-            }
-            if !held.pieces.is_empty() {
-                if s.full.dxgi_format == 28
-                    && s.shift == 0
-                    && s.layout.desc.depth == 1
-                    && !held.misplaced
-                    && len >= s.layout.size
-                    && len <= 64 * 1024
-                {
-                    ramp = Some(Arc::<[u8]>::from(bytes));
-                }
-                staged = self.hosts.stage_bytes(
-                    ramp.as_deref().unwrap_or(bytes),
-                    &s.layout,
-                    s.shift,
-                    &held.pieces,
-                );
-                if let Some(staged) = &staged {
-                    into.make_retile_views(staged);
-                }
-                unstaged = staged.is_none();
-            } else {
-                let at = loaded.texture;
-                self.model.premise(Premise::Unlanded, || {
-                    format!("loaded texture {at:#x}: its bytes were not staged")
-                });
-            }
-        }
-        if unstaged {
-            texture = None;
-        }
-        if texture.is_none() {
-            return HANDLE;
-        }
-        let handle = {
-            let _gate = locked(&self.gate);
-            let handle = self.model.hand_out_loaded(&range, texture, staged);
-            if handle != HANDLE {
-                self.views.open(handle);
-            }
-            handle
-        };
-        if handle == HANDLE {
-            self.exhausted();
-        } else {
-            if let Some(shaped) = shaped {
-                locked(&self.shaped).insert(handle, shaped);
-            }
-            let c = &self.counts;
-            if loaded.row_prefix > 0 {
-                let prefix: Arc<[u8]> = bytes[..loaded.row_prefix.min(bytes.len())].into();
-                c.prefix_bytes.fetch_add(prefix.len() as u64, Relaxed);
-                if let Some(old) = locked(&self.prefixes).insert(handle, prefix) {
-                    c.prefix_bytes.fetch_sub(old.len() as u64, Relaxed);
-                }
-            }
-            if !bytes.is_empty() {
-                let ramp = ramp.filter(|source| {
-                    c.level0_bytes
-                        .try_update(Relaxed, Relaxed, |used| {
-                            let next = used + source.len() as u64;
-                            (next <= 16 * 1024 * 1024).then_some(next)
-                        })
-                        .is_ok()
-                });
-                let memory = LoadedMemory {
-                    at: bytes.as_ptr() as u64,
-                    len: bytes.len() as u64,
-                    ramp,
-                };
-                c.loaded_title_bytes.fetch_add(memory.len, Relaxed);
-                if let Some(old) = locked(&self.memories).insert(handle, memory) {
-                    old.uncount(c);
-                }
-            }
-            self.handed(Kind::Loaded);
-        }
-        handle
-    }
-
-    pub(crate) fn landed(&self, into: Destination, ok: bool) {
-        let Some(landed) = self.model.landed(into, ok) else {
-            return;
-        };
-        let layout = locked(&self.shaped)
-            .get(&landed.handle)
-            .map(|s| (s.layout.clone(), s.shift));
-        match layout {
-            Some((layout, shift)) => {
-                self.views
-                    .make_ready(landed.handle, landed.texture.first(), &landed.texture);
-                let handle = landed.handle;
-                if crate::d3d12x::texture_override::enabled() && self.overrides.tracks(handle) {
-                    let overrides = &self.overrides;
-                    self.hosts.stage_with(&self.model, landed, &layout, shift, |bytes, at, pieces| {
-                        overrides.landing(handle, bytes, at, pieces)
-                    })
-                } else {
-                    self.hosts.stage(&self.model, landed, &layout, shift)
-                }
-            }
-            None => self.model.detiled(landed, std::iter::empty(), None),
-        }
-    }
-
-    /// Re-stages the tracked mask textures whose colours changed (the texture override's worker
-    /// thread). Gives whether any is left for a later pass.
-    pub(crate) fn restage_overrides(&self) -> bool {
-        let now = std::time::Instant::now();
-        let (due, mut later) = self.overrides.due(now);
-        for handle in due {
-            if !self.restage_override(handle, now) {
-                self.overrides.deferred(handle, now);
-                later = true;
-            }
-        }
-        later
     }
 
     /// A new texture for what `handle` shows, from the cached original bytes recoloured: staged,
@@ -1608,7 +837,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         let Some((first, _)) = self.model.shown(handle) else {
             return false;
         };
-        let Some(full) = locked(&self.shaped).get(&handle).map(|s| s.full) else {
+        let Some(full) = self.details(handle, |s| s.full) else {
             return false;
         };
         let Some(restage) = self.overrides.build(handle, first) else {
@@ -1655,78 +884,21 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         read
     }
 
-    pub(crate) fn level(&self, handle: u64, level: u32, slice: u32) -> Result<Plain, ReadError> {
-        debug_assert!(
-            !crate::d3d12x::host_textures::send::recorded_held(),
-            "streamed::level with a Recorded held by this thread: its submission would wait for \
-             the read"
-        );
-        debug_assert!(
-            !crate::d3d12x::sync::holds_submit_locks(),
-            "streamed::level with a lane's submit lock or clocks.prologue held by this thread"
-        );
-        match self.hosts.read_shown(&self.model, handle, level, slice) {
-            Err(ReadError::Unsent { .. }) => {
-                self.send_now();
-                add(&self.counts.reads_flushed);
-                let again = self.hosts.read_shown(&self.model, handle, level, slice);
-                self.read(again)
-            }
-            read => self.read(read),
-        }
-    }
-
     fn send_now(&self) {
-        match &self.sender {
-            Sender::Prologue => {
-                debug_assert!(
-                    front().is_some_and(|f| std::ptr::addr_eq(f, self)),
-                    "Front::send_now by the prologue on a front start did not make"
-                );
-                if let Err(res) = crate::d3d12x::sync::send_streamed_now() {
-                    tracing::warn!(res, "streamed: the ops' own prologue was not sent");
-                }
-            }
-            #[cfg(test)]
-            Sender::Test(send) => {
-                let mut recorded = None;
-                let sent = send(&mut |retiler, cmd| recorded = Some(self.record(retiler, cmd)));
-                match (sent, recorded) {
-                    (true, Some(recorded)) => {
-                        let (sent, shows) = self.submitted(recorded);
-                        self.make_shows(shows, false);
-                        drop(sent);
-                    }
-                    (_, recorded) => drop(recorded),
-                }
-            }
+        #[cfg(test)]
+        if let Some(submit) = self.submit {
+            return submit(self);
         }
-    }
-
-    pub(crate) fn try_level(
-        &self,
-        handle: u64,
-        level: u32,
-        slice: u32,
-    ) -> Result<Option<Plain>, ReadError> {
-        if self.model.kind(handle).is_none() {
-            return self.read(Err(ReadError::NotShown { handle })).map(Some);
+        debug_assert!(front().is_some_and(|f| std::ptr::addr_eq(f, self)));
+        if let Err(res) = crate::d3d12x::sync::send_streamed_now() {
+            tracing::warn!(res, "streamed: the ops' own prologue was not sent");
         }
-        let Some((_, texture)) = self.model.shown(handle) else {
-            add(&self.counts.not_yet);
-            return Ok(None);
-        };
-        if !matches!(texture.shown(), Shown::Submitted | Shown::Made) {
-            add(&self.counts.not_yet);
-            return Ok(None);
-        }
-        self.read(self.hosts.read_level(&texture, level, slice))
-            .map(Some)
     }
 
     fn loaded_ramp(&self, handle: u64) -> Option<Plain> {
-        let source = locked(&self.memories).get(&handle)?.ramp.clone()?;
-        let tiled = locked(&self.shaped).get(&handle)?.layout.clone();
+        let (source, tiled) = self.details(handle, |s| {
+            Some((s.kept.memory.as_ref()?.ramp.clone()?, s.layout.clone()))
+        })??;
         let (_, texture) = self.model.shown(handle)?;
         if texture.left_out() || !matches!(texture.shown(), Shown::Submitted | Shown::Made) {
             return None;
@@ -1755,84 +927,6 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         Some(Plain { layout, bytes })
     }
 
-    pub(crate) fn cached_level0(&self, handle: u64) -> Result<Arc<Plain>, ReadError> {
-        if let Some(plain) = locked(&self.level0).get(&handle) {
-            return Ok(plain.clone());
-        }
-        let plain = Arc::new(match self.loaded_ramp(handle) {
-            Some(ramp) => self.read(Ok(ramp))?,
-            None => self.level(handle, 0, 0)?,
-        });
-        // Kept only for a handle still live, asked under the cache's lock (release drops the model's record, then the cached level). Lock order: cache, then model handles.
-        let mut cache = locked(&self.level0);
-        if self.model.kind(handle).is_none() {
-            return Ok(plain);
-        }
-        let len = plain.bytes.len() as u64;
-        let kept = cache.entry(handle).or_insert_with(|| {
-            self.counts.level0_bytes.fetch_add(len, Relaxed);
-            plain
-        });
-        Ok(kept.clone())
-    }
-
-    pub(crate) fn row_prefix(&self, handle: u64, len: usize) -> Option<Arc<[u8]>> {
-        let prefix = locked(&self.prefixes).get(&handle).cloned()?;
-        let size = locked(&self.shaped)
-            .get(&handle)
-            .map_or(usize::MAX, |s| s.layout.size as usize);
-        (prefix.len() >= len.min(size)).then_some(prefix)
-    }
-
-    pub(crate) fn at_handle(&self, handle: u64) -> AtHandle {
-        match self.model.kind(handle) {
-            Some(Kind::Whole | Kind::InPlace) => {
-                self.counts.note(Note::ObjectAtMip);
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::info!(
-                        "streamed: a resource object asked at mip handle {handle:#x}: none made \
-                         (said once; counted as objects_at_mip)"
-                    )
-                });
-                AtHandle::Mip
-            }
-            Some(Kind::Loaded) => {
-                let Some(memory) = locked(&self.memories).get(&handle).map(|m| m.at) else {
-                    self.model.premise(Premise::OtherKind, || {
-                        format!(
-                            "a resource object asked at loaded handle {handle:#x}, which keeps no \
-                             title memory: refused"
-                        )
-                    });
-                    return AtHandle::Refused;
-                };
-                add(&self.counts.objects_at_loaded);
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::info!(
-                        "streamed: a resource object asked at loaded handle {handle:#x} (the \
-                         title's promotion of a placed texture): made at its title memory \
-                         {memory:#x} on the Store path, the handle kept (said once; counted as \
-                         objects_at_loaded)"
-                    )
-                });
-                AtHandle::Loaded { memory }
-            }
-            None => AtHandle::Dead,
-        }
-    }
-
-    pub(crate) fn publish_view(&self, view: &HandleView, at: u64) -> Option<[u32; 8]> {
-        let words = self.views.publish(view, at, |words, store| {
-            slot::publish_handle_slot(at, words, store)
-        });
-        if words.is_none() {
-            add(&self.counts.views_null);
-        }
-        words
-    }
-
     /// Takes the views' registry, lets it go, then the model: never both locks at once.
     fn stuck(&self, longer: std::time::Duration) -> (u64, [u64; 10]) {
         let (waiting, stuck) = self.views.waiting(crate::clock::Instant::now(), longer);
@@ -1855,30 +949,6 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             by[i] += 1;
         }
         (waiting, by)
-    }
-
-    pub(crate) fn record(&self, retiler: &GpuRetiler, cmd: VkCommandBuffer) -> Recorded<'_> {
-        if let Some(room) = self.kept.get() {
-            self.model.kept_look(room(&self.hosts));
-        }
-        self.hosts.heap().trim_spilled();
-        let ops = {
-            let _gate = locked(&self.gate);
-            self.model.take()
-        };
-        self.hosts.record(&self.model, retiler, cmd, ops)
-    }
-
-    pub(crate) fn submitted(&self, recorded: Recorded<'_>) -> (Sent, Shows) {
-        recorded.submitted()
-    }
-
-    pub(crate) fn make_shows(&self, shows: Shows, pending: bool) {
-        shows.made(&mut &self.views, pending)
-    }
-
-    pub(crate) fn stats(&self) -> Stats {
-        self.stats_stuck_after(STUCK_AFTER)
     }
 
     pub(crate) fn stats_stuck_after(&self, longer: std::time::Duration) -> Stats {
@@ -1937,7 +1007,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             released_unshown: v.released_unshown,
             released_unshown_why: load(&c.released_unshown_why),
             released_unshown_life: load(&c.released_unshown_life),
-            arm: self.views.card().arm_counts(),
+            arm: self.views.arm_counts(),
             premises: self.model.premises(),
             buffered: self.model.buffered(),
             freed_refused: self.model.freed_refused(),
@@ -1971,6 +1041,448 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             waiting,
             stuck,
         }
+    }
+}
+
+impl MipStream for Front {
+    fn hand_out(&self, range: &Range, content: Content) -> u64 {
+        // A texture the override recolours (a fur mask, an eye in scope) is never shared through
+        // the kept store: its bytes are read, cached and recoloured per handle.
+        if range.kind != Kind::Loaded
+            && content.name_hash != 0
+            && crate::d3d12x::texture_override::enabled()
+            && crate::d3d12x::texture_override::tracks_name(content.name_hash)
+        {
+            return self.mip(range, Some(content.name_hash));
+        }
+        // A name hash of 0 names nothing: treated as unnamed so nameless textures never share an entry.
+        if range.kind == Kind::Loaded || self.kept.get().is_none() || content.name_hash == 0 {
+            return self.mip(range, None);
+        }
+        if let Some(handle) = self.model.hand_out_kept(range, content) {
+            self.views.open(handle);
+            if let Ok(rs) = range_shape(range) {
+                self.attach(handle, rs);
+            }
+            self.handed(range.kind);
+            return handle;
+        }
+        let handle = self.mip(range, None);
+        if handle != HANDLE {
+            self.model.named(handle, content);
+        }
+        handle
+    }
+
+    fn hand_out_loaded(&self, loaded: Loaded<'_>) -> Option<u64> {
+        let mut shaped = describe(&loaded.desc, 0).ok()?;
+        let Some(texture) = self.create_texture(&shaped, 0).filter(|t| t.image().is_some()) else {
+            return Some(HANDLE);
+        };
+        let bytes = (loaded.bytes)();
+        let len = bytes.len() as u64;
+        let range = Range {
+            kind: Kind::Loaded,
+            texinfo: loaded.texture,
+            class: 0,
+            desc: loaded.desc,
+            first: 0,
+            size: len,
+            levels: shaped.full.mip_levels,
+            slices: shaped.full.array_layers,
+            shifted: false,
+        };
+        let mut staged = None;
+        let mut ramp = None;
+        let held = pieces::held(&shaped.layout, 0, (0, range.levels), 0, len);
+        if held.misplaced {
+            let at = loaded.texture;
+            self.model.premise(Premise::Place, || {
+                format!(
+                    "loaded texture {at:#x}: {len:#x} bytes hold some of its levels in part \
+                     or none whole: those are not uploaded"
+                )
+            });
+        }
+        if !held.pieces.is_empty() {
+            if shaped.full.dxgi_format == 28
+                && shaped.layout.desc.depth == 1
+                && !held.misplaced
+                && len >= shaped.layout.size
+                && len <= 64 * 1024
+            {
+                ramp = Some(Arc::<[u8]>::from(bytes));
+            }
+            staged = self.hosts.stage_bytes(
+                ramp.as_deref().unwrap_or(bytes),
+                &shaped.layout,
+                0,
+                &held.pieces,
+            );
+            let Some(source) = &staged else {
+                return Some(HANDLE);
+            };
+            texture.make_retile_views(source);
+        } else {
+            let at = loaded.texture;
+            self.model.premise(Premise::Unlanded, || {
+                format!("loaded texture {at:#x}: its bytes were not staged")
+            });
+        }
+        let handle = {
+            let _gate = locked(&self.gate);
+            let handle = self.model.hand_out_loaded(&range, Some(texture), staged);
+            if handle != HANDLE {
+                self.views.open(handle);
+            }
+            handle
+        };
+        if handle == HANDLE {
+            self.exhausted();
+        } else {
+            let c = &self.counts;
+            if loaded.row_prefix > 0 {
+                let prefix: Arc<[u8]> = bytes[..loaded.row_prefix.min(bytes.len())].into();
+                c.prefix_bytes.fetch_add(prefix.len() as u64, Relaxed);
+                shaped.kept.prefix = Some(prefix);
+            }
+            if !bytes.is_empty() {
+                let ramp = ramp.filter(|source| {
+                    c.level0_bytes
+                        .try_update(Relaxed, Relaxed, |used| {
+                            let next = used + source.len() as u64;
+                            (next <= 16 * 1024 * 1024).then_some(next)
+                        })
+                        .is_ok()
+                });
+                let memory = LoadedMemory {
+                    at: bytes.as_ptr() as u64,
+                    len: bytes.len() as u64,
+                    ramp,
+                };
+                c.loaded_title_bytes.fetch_add(memory.len, Relaxed);
+                shaped.kept.memory = Some(memory);
+            }
+            self.attach(handle, shaped);
+            self.handed(Kind::Loaded);
+        }
+        Some(handle)
+    }
+
+    fn wants_reads(&self, handle: u64) -> bool {
+        self.kept.get().is_none() || self.model.wants_reads(handle)
+    }
+
+    fn set_levels(&self, handle: u64, first: u32) {
+        add(&self.counts.set_levels);
+        if self.kept.get().is_some() && self.model.set_levels_kept(handle, first) {
+            return;
+        }
+        let full = self.model.data(handle, |kind, slot| {
+            (kind == Kind::InPlace).then(|| slot.as_ref().map(|s| s.full)).flatten()
+        }).flatten();
+        let texture = full.and_then(|full| match self.hosts.create(&full, first) {
+            Ok(t) => Some(t),
+            Err(why) => {
+                add(&self.counts.no_texture[1]);
+                tracing::debug!(%why, "streamed: the card refused a texture");
+                None
+            }
+        });
+        self.model.set_levels(handle, first, texture);
+    }
+
+    fn read_into(&self, handle: u64, offset: u64, len: u64) -> *mut u8 {
+        add(&self.counts.reads_asked);
+        self.model.read_into(handle, offset, len)
+    }
+
+    fn issued(&self, handle: u64) {
+        add(&self.counts.issued);
+        let Some((change, texture)) = self.model.issued_unless(handle, |t| !t.placed()) else {
+            return;
+        };
+        let unmade = match &self.maker {
+            Maker::Worker(send) => match send.send((handle, change, texture)) {
+                Ok(()) => return,
+                Err(unsent) => unsent.0,
+            },
+            Maker::Here => (handle, change, texture),
+        };
+        let (handle, change, texture) = unmade;
+        self.made(handle, change, &texture);
+    }
+
+    fn reads_pending(&self, handle: u64) -> bool {
+        self.model.reads_pending(handle)
+    }
+
+    fn shown(&self, handle: u64) -> Option<u32> {
+        self.model.shown(handle).map(|(first, _)| first)
+    }
+
+    fn kind(&self, handle: u64) -> Option<Kind> {
+        self.model.kind(handle)
+    }
+
+    fn release(&self, handles: &[u64]) {
+        if handles.is_empty() {
+            return;
+        }
+        let c = &self.counts;
+        let mut released = 0;
+        for &handle in handles {
+            if cfg!(feature = "diagnostics")
+                && self.views.unshown_with_views(handle)
+                && let Some((why, life)) = self.model.unshown_why(handle)
+            {
+                let i = UnshownWhy::ALL.iter().position(|u| *u == why).unwrap_or(0);
+                add(&c.released_unshown_why[i]);
+                let secs = life.map_or(0, |life| life.as_secs());
+                add(&c.released_unshown_life[usize::from(secs >= 1) + usize::from(secs >= 10)]);
+            }
+            let Some(data) = self.model.release(handle) else { continue };
+            released += 1;
+            let Some(shaped) = data else { continue };
+            let kept = &shaped.kept;
+            if kept.tracked {
+                self.overrides.forget(handle);
+            }
+            if let Some(memory) = &kept.memory {
+                memory.uncount(c);
+            }
+            if let Some(prefix) = &kept.prefix {
+                c.prefix_bytes.fetch_sub(prefix.len() as u64, Relaxed);
+            }
+            if let Some(plain) = &kept.level0 {
+                c.level0_bytes.fetch_sub(plain.bytes.len() as u64, Relaxed);
+            }
+        }
+        self.views.release_batch(handles);
+        if released != 0 {
+            c.released.fetch_add(released, Relaxed);
+        }
+    }
+
+    fn level(&self, handle: u64, level: u32, slice: u32) -> Result<Plain, ReadError> {
+        debug_assert!(
+            !crate::d3d12x::host_textures::send::recorded_held(),
+            "streamed::level with a Recorded held by this thread: its submission would wait for \
+             the read"
+        );
+        debug_assert!(
+            !crate::d3d12x::sync::holds_submit_locks(),
+            "streamed::level with a lane's submit lock or clocks.prologue held by this thread"
+        );
+        match self.hosts.read_shown(&self.model, handle, level, slice) {
+            Err(ReadError::Unsent { .. }) => {
+                self.send_now();
+                add(&self.counts.reads_flushed);
+                let again = self.hosts.read_shown(&self.model, handle, level, slice);
+                self.read(again)
+            }
+            read => self.read(read),
+        }
+    }
+
+    fn try_level(
+        &self,
+        handle: u64,
+        level: u32,
+        slice: u32,
+    ) -> Result<Option<Plain>, ReadError> {
+        if self.model.kind(handle).is_none() {
+            return self.read(Err(ReadError::NotShown { handle })).map(Some);
+        }
+        let Some((_, texture)) = self.model.shown(handle) else {
+            add(&self.counts.not_yet);
+            return Ok(None);
+        };
+        if !matches!(texture.shown(), Shown::Submitted | Shown::Made) {
+            add(&self.counts.not_yet);
+            return Ok(None);
+        }
+        self.read(self.hosts.read_level(&texture, level, slice))
+            .map(Some)
+    }
+
+    fn cached_level0(&self, handle: u64) -> Result<Arc<Plain>, ReadError> {
+        if let Some(plain) = self.details(handle, |s| s.kept.level0.clone()).flatten() {
+            return Ok(plain);
+        }
+        let plain = Arc::new(match self.loaded_ramp(handle) {
+            Some(ramp) => self.read(Ok(ramp))?,
+            None => self.level(handle, 0, 0)?,
+        });
+        let kept = self.model.data(handle, |_, slot| {
+            let level = &mut slot.as_mut()?.kept.level0;
+            if let Some(cached) = level {
+                return Some(cached.clone());
+            }
+            self.counts.level0_bytes.fetch_add(plain.bytes.len() as u64, Relaxed);
+            *level = Some(plain.clone());
+            None
+        });
+        Ok(kept.flatten().unwrap_or(plain))
+    }
+
+    fn row_prefix(&self, handle: u64, len: usize) -> Option<Arc<[u8]>> {
+        self.details(handle, |s| {
+            let prefix = s.kept.prefix.as_ref()?;
+            (prefix.len() >= len.min(s.layout.size as usize)).then(|| prefix.clone())
+        })?
+    }
+
+    fn note(&self, what: Note) {
+        self.counts.note(what)
+    }
+
+    fn log_stats(&self) {
+        tracing::info!("{}", self.stats().line());
+    }
+}
+
+impl Front {
+    fn made(&self, handle: u64, change: u64, texture: &HostTexture) {
+        let ok = texture.image().is_some();
+        if ok {
+            self.views.make_ready(handle, texture.first(), texture);
+        }
+        self.model.made(handle, change, ok);
+    }
+
+    fn landed(&self, into: Destination, ok: bool) {
+        let Some(landed) = self.model.landed(into, ok) else {
+            return;
+        };
+        let layout = self.details(landed.handle, |s| (s.layout.clone(), s.shift, s.kept.tracked));
+        match layout {
+            Some((layout, shift, tracked)) => {
+                self.views
+                    .make_ready(landed.handle, landed.texture.first(), &landed.texture);
+                let handle = landed.handle;
+                if tracked && crate::d3d12x::texture_override::enabled() {
+                    let overrides = &self.overrides;
+                    self.hosts.stage_with(&self.model, landed, &layout, shift, |bytes, at, pieces| {
+                        overrides.landing(handle, bytes, at, pieces)
+                    })
+                } else {
+                    self.hosts.stage(&self.model, landed, &layout, shift)
+                }
+            }
+            None => self.model.detiled(landed, std::iter::empty(), None),
+        }
+    }
+
+    fn publish_view(&self, view: &HandleView, at: u64) -> Option<[u32; 8]> {
+        let words = self.views.publish(view, at, |words, store| {
+            slot::publish_handle_slot(at, words, store)
+        });
+        if words.is_none() {
+            add(&self.counts.views_null);
+        }
+        words
+    }
+
+    fn at_handle(&self, handle: u64) -> AtHandle {
+        match self.model.kind(handle) {
+            Some(Kind::Whole | Kind::InPlace) => {
+                self.counts.note(Note::ObjectAtMip);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "streamed: a resource object asked at mip handle {handle:#x}: none made \
+                         (said once; counted as objects_at_mip)"
+                    )
+                });
+                AtHandle::Mip
+            }
+            Some(Kind::Loaded) => {
+                let Some(memory) = self.details(handle, |s| s.kept.memory.as_ref().map(|m| m.at)).flatten() else {
+                    self.model.premise(Premise::OtherKind, || {
+                        format!(
+                            "a resource object asked at loaded handle {handle:#x}, which keeps no \
+                             title memory: refused"
+                        )
+                    });
+                    return AtHandle::Refused;
+                };
+                add(&self.counts.objects_at_loaded);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "streamed: a resource object asked at loaded handle {handle:#x} (the \
+                         title's promotion of a placed texture): made at its title memory \
+                         {memory:#x} on the Store path, the handle kept (said once; counted as \
+                         objects_at_loaded)"
+                    )
+                });
+                AtHandle::Loaded { memory }
+            }
+            None => AtHandle::Dead,
+        }
+    }
+
+    fn queued(&self) -> bool {
+        self.model.queued()
+    }
+
+    fn record(&self, retiler: &GpuRetiler, cmd: VkCommandBuffer) -> Recorded<'_> {
+        if let Some(room) = self.kept.get() {
+            self.model.kept_look(room(&self.hosts));
+        }
+        self.hosts.heap().trim_spilled();
+        let ops = {
+            let _gate = locked(&self.gate);
+            self.model.take()
+        };
+        self.hosts.record(&self.model, retiler, cmd, ops)
+    }
+
+    fn submitted(&self, recorded: Recorded<'_>) -> (Sent, Shows) {
+        recorded.submitted()
+    }
+
+    fn make_shows(&self, shows: Shows, pending: bool) {
+        shows.made(&mut &self.views, pending)
+    }
+
+    fn first_shows(&self, shows: Shows) -> (Shows, Shows) {
+        shows.split(|handle| !self.views.showing(handle))
+    }
+
+    fn stats(&self) -> Stats {
+        self.stats_stuck_after(STUCK_AFTER)
+    }
+
+    fn retry_pins(&self) {
+        self.views.retry_pins();
+    }
+
+    fn heap_stats(&self) -> crate::vk::texture_heap::Stats {
+        self.hosts.heap().stats()
+    }
+
+    fn trim_heap(&self, heap: u32, urgent: bool) -> bool {
+        let mut freed = 0;
+        while freed < 64 << 20 && self.hosts.heap().trim_one(heap, urgent) {
+            freed += crate::vk::texture_heap::BLOCK;
+        }
+        freed != 0
+    }
+
+    /// Re-stages the tracked mask textures whose colours changed (the texture override's worker
+    /// thread). Gives whether any is left for a later pass.
+    fn restage_overrides(&self) -> bool {
+        let now = std::time::Instant::now();
+        let (due, mut later) = self.overrides.due(now);
+        for handle in due {
+            if !self.restage_override(handle, now) {
+                self.overrides.deferred(handle, now);
+                later = true;
+            }
+        }
+        later
     }
 }
 

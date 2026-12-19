@@ -671,50 +671,6 @@ fn hash_random_multiword_changes_no_collision_in_ten_million() {
 // 3. focus.rs
 // ---------------------------------------------------------------------------------------------------
 #[test]
-#[ignore = "models the ORIGINAL two-atomic focus design; fails by construction on the fixed one"]
-fn defect_model_of_original_focus_stale_watchdog_trip_undoes_a_fresh_open() {
-    // Models the ORIGINAL two-atomic design (always fails there; the patched design has no such interleaving,
-    // see defect_real_* for the real-code check).
-    // Watchdog (owner()): a1 load owner==1, a2 load heartbeat (stale 0), a3 CAS(1->0).
-    // Open: b1 store heartbeat(10_000), b2 store owner=1. Start: opened at 0, nobody polled since.
-    // Enumerate all interleavings; a fresh open must never end with owner == Game.
-    let mut bad = vec![];
-    for mask in 0u32..(1 << 5) {
-        if mask.count_ones() != 3 {
-            continue; // bit set = A step, clear = B step
-        }
-        let (mut owner, mut hb) = (1u8, 0u64);
-        let (mut a_hb, mut a_pc, mut b_pc) = (0u64, 0, 0);
-        let mut a_go = false;
-        for s in 0..5 {
-            if mask & (1 << s) != 0 {
-                match a_pc {
-                    0 => a_go = owner == 1,
-                    1 => a_hb = hb,
-                    _ => {
-                        if a_go && 10_000u64.saturating_sub(a_hb) > WATCHDOG_MS && owner == 1 {
-                            owner = 0;
-                        }
-                    }
-                }
-                a_pc += 1;
-            } else {
-                if b_pc == 0 {
-                    hb = 10_000;
-                } else {
-                    owner = 1;
-                }
-                b_pc += 1;
-            }
-        }
-        if owner == 0 {
-            bad.push(format!("{mask:05b}"));
-        }
-    }
-    assert!(bad.is_empty(), "fresh open undone by a stale trip in schedules (1=watchdog step): {bad:?}");
-}
-
-#[test]
 fn defect_real_stale_watchdog_trip_undoes_a_fresh_open_stress() {
     // Probabilistic version on the real code; the window is a few nanoseconds, so a pass proves nothing.
     let f = Arc::new(Focus::new());

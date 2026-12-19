@@ -1,8 +1,5 @@
 #![allow(dead_code)]
 
-use pengvin_gpu::host_rt::console_blas::{
-    HEADER_FLAG_IS_BLAS, HEADER_SIZE, HEADER_VERSION, LEAF_FLAG_OPAQUE, NODE_PTR_INVALID, NODE_UNIT,
-};
 use pengvin_shader::harness::asm::{Arg, END, Mods, assemble};
 
 pub const MISS: u32 = u32::MAX;
@@ -200,6 +197,11 @@ pub fn union_bounds(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> ([f32; 
 }
 
 pub fn build_console_blas(blas: &BlasSpec) -> ConsoleBvh4 {
+    const HEADER_SIZE: usize = 64;
+    const NODE_UNIT: usize = 64;
+    const HEADER_VERSION: u32 = 6;
+    const HEADER_FLAG_IS_BLAS: u32 = 0x8000_0000;
+
     struct LeafItem {
         ptr: u32,
         bounds: ([f32; 3], [f32; 3]),
@@ -220,7 +222,7 @@ pub fn build_console_blas(blas: &BlasSpec) -> ConsoleBvh4 {
                 }
             }
             // +0x30: geometry_index << 8 | flags
-            let g_word = ((g_idx as u32) << 8) | (u32::from(geom.opaque) * LEAF_FLAG_OPAQUE);
+            let g_word = ((g_idx as u32) << 8) | u32::from(geom.opaque);
             bytes[at + 0x30..at + 0x34].copy_from_slice(&g_word.to_le_bytes());
             // +0x34: prim0, +0x38: prim1 (unused -> PRIMITIVE_DROPPED)
             bytes[at + 0x34..at + 0x38].copy_from_slice(&(p_idx as u32).to_le_bytes());
@@ -310,7 +312,7 @@ pub fn build_console_blas(blas: &BlasSpec) -> ConsoleBvh4 {
     }
 
     let root_ptr = if items.is_empty() {
-        NODE_PTR_INVALID
+        u32::MAX
     } else {
         let (rp, _) = build_node(&mut bytes, &mut items);
         rp

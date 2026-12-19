@@ -21,8 +21,7 @@ pub mod speakers;
 pub mod wasapi;
 pub mod xaudio2;
 
-const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
-const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+use self::wasapi::{E_FAIL, E_OUTOFMEMORY};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -52,11 +51,17 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
 const APU_BASE: u32 = 0x0001_0000;
 
 impl Heap {
-    fn take(&mut self, size: u32, align: u32) -> Option<u32> {
-        if self.free.is_empty() && !self.created {
-            self.free.insert(APU_BASE, u32::MAX);
+    fn create(&mut self) -> bool {
+        if self.created {
+            return false;
         }
         self.created = true;
+        self.free.insert(APU_BASE, u32::MAX);
+        true
+    }
+
+    fn take(&mut self, size: u32, align: u32) -> Option<u32> {
+        self.create();
         let (start, end, apu) = self.free.iter().find_map(|(&start, &end)| {
             let apu = start.checked_next_multiple_of(align)?;
             (apu.checked_add(size)? <= end).then_some((start, end, apu))
@@ -122,12 +127,9 @@ pub(crate) extern "win64" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRE
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
-    if heap.created {
+    if !lock(&HEAP).create() {
         return ALREADY_ALLOCATED;
     }
-    heap.created = true;
-    heap.free.insert(APU_BASE, u32::MAX);
     S_OK
 }
 
@@ -146,11 +148,7 @@ fn heap_map(ptr: usize) -> u32 {
 }
 
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let block = &heap.blocks[&host];
-    (apu < start.saturating_add(block.size.max(1) as u32))
-        .then(|| (host + (apu - start) as usize) as *mut u8)
+    heap_bytes(&lock(&HEAP), apu, 1).map(<[u8]>::as_mut_ptr)
 }
 
 fn heap_bytes<'a>(heap: &Heap, apu: u32, len: usize) -> Option<&'a mut [u8]> {
@@ -313,8 +311,6 @@ struct Voice {
     consumed: usize,
     skip: usize,
     ended: bool,
-    #[cfg(test)]
-    produced: usize,
 }
 
 impl Voice {
@@ -438,8 +434,6 @@ impl Xma {
             consumed: 0,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
-            #[cfg(test)]
-            produced: 0,
         });
         drop(slot);
         wake_decoder();
@@ -557,10 +551,6 @@ fn refill(context: Context, voice: &mut Voice, heap: &Heap) -> bool {
             *pair = sample.to_le_bytes();
         }
         voice.consumed += SAMPLES_PER_BLOCK;
-        #[cfg(test)]
-        {
-            voice.produced += SAMPLES_PER_BLOCK / context.channels();
-        }
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
         // The read block is the title's: taken modulo the ring, else one past the end is never met and a looping stream
@@ -1160,20 +1150,17 @@ mod tests {
         submit(ENABLE_XMA, &[1]);
         xma().pump();
         assert_eq!(context.field(0, 27, 5), 0);
-        assert_eq!(context.field(1, 31, 1), 0);
         // SAFETY: the ring.
         let ring = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), 0x400) };
         assert!(ring.iter().all(|&b| b == 0));
 
-        for _ in 0..20 {
+        for blocks in (4..=24).step_by(4) {
+            assert_eq!(context.field(1, 31, 1), 0, "full ring after {blocks} blocks");
             submit(ADVANCE_XMA_READ, &[1, 4]);
             xma().pump();
-            if context.field(2, 31, 1) == 1 && context.field(1, 31, 1) == 1 {
-                break;
-            }
         }
-        let produced = |x: &Xma| lock(&x.voices[1]).as_ref().map(|v| v.produced);
-        assert_eq!(produced(&xma()), Some(26 * SAMPLES_PER_BLOCK));
+        assert_eq!(context.field(0, 27, 5), 2, "two blocks after six full rings");
+        assert_eq!(context.field(1, 31, 1), 1);
         assert_eq!(context.field(0, 20, 2), 0, "input used up");
         assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
 
@@ -1182,7 +1169,6 @@ mod tests {
         assert_eq!(context.field(9, 0, 5), 2);
 
         submit(DISABLE_XMA, &[1]);
-        assert_eq!(produced(&xma()), None);
         (m.release)(acp);
         ApuFree(input);
         ApuFree(output);
@@ -1220,7 +1206,6 @@ mod tests {
             consumed: 0,
             skip: 0,
             ended: false,
-            produced: 0,
         };
         let mut step = |expect_next: u32| {
             let before = voice.pcm.len();

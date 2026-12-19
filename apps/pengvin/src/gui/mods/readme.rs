@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use image::{ImageReader, Limits};
 use pengvin_gui::slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, StyledText, VecModel};
 use pengvin_gui::{BlockKind, ReadmeBlock};
-use pengvin_loader::mods::{self, ModFile};
+use pengvin_runtime::mods::{self, ModFile};
 use pulldown_cmark::{BlockQuoteKind, Event, Options, Parser, Tag, TagEnd};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 
@@ -142,7 +142,7 @@ pub(super) fn find(root: &Path, item: &ModFile) -> Option<PathBuf> {
     if item.packaged {
         return named(folder, "README.md");
     }
-    let library = if item.path.extension() == Some(OsStr::new("disabled")) {
+    let library = if library::disabled(&item.path) {
         library::other_name(&item.path, false).ok()?
     } else {
         item.path.clone()
@@ -168,14 +168,28 @@ pub(super) fn named(folder: &Path, name: &str) -> Option<PathBuf> {
     found.first().map(|file| folder.join(file))
 }
 
-/// Parses an embedded Markdown README with optional bundled pictures.
-pub(super) fn parse_inline(text: &str, pictures: &[(&str, &[u8])]) -> Vec<Block> {
-    parse(text, &mut |dest| {
-        pictures
-            .iter()
-            .find(|(name, _)| *name == dest)
-            .and_then(|(_, bytes)| decode_picture(bytes))
-    })
+pub(super) type Pictures = &'static [(&'static str, &'static [u8])];
+
+pub(super) enum Text {
+    File(PathBuf),
+    Inline(&'static str, Pictures),
+}
+
+impl Text {
+    pub(super) fn read(self, known: Option<&Stamp>, gallery: bool) -> Option<(Stamp, Vec<Block>, Vec<Picture>)> {
+        match self {
+            Text::File(path) => read(&path, known, gallery),
+            Text::Inline(text, pictures) => known.is_none().then(|| {
+                let blocks = parse(text, &mut |dest| {
+                    pictures
+                        .iter()
+                        .find(|(name, _)| *name == dest)
+                        .and_then(|(_, bytes)| decode_picture(bytes))
+                });
+                (Stamp::default(), blocks, Vec::new())
+            }),
+        }
+    }
 }
 
 /// The README at `path` and, when `gallery`, the pictures in `images/` beside it; `None` when it

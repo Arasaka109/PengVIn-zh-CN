@@ -1,6 +1,5 @@
 //! Pure logic of the card capture's photo session (owner 12-10: captures need "a bright area with good lighting for
-//! consistent photos"; chosen spot: Southpoint Airfield). The title side is `photo_spot.rs`. Std only, host-tested by
-//! `card-capture-pure/` (`cargo +1.98.1 test --offline`).
+//! consistent photos"; chosen spot: Southpoint Airfield). The title side is `photo_spot.rs`.
 //!
 //! * `Config`: `card_capture_session = on|off` (default off), `photo_spot = x,y[,z]`, `photo_heading` (degrees),
 //!   `photo_fade = on|off` (default off, UNVERIFIED natives), `photo_weather` (default am_clear), `photo_stream_ms`.
@@ -16,6 +15,9 @@
 //! _GET_SUNSET_TIME and the timecycle's sun scalar), so the default is 0 and UNVERIFIED: the section camera stands in
 //! front of the copy, so the sun is behind the camera when the copy faces the sun (at noon in Leonida, ~25 N, the
 //! sun is to the south: heading 180 by GTA V's convention of 0 = north, counter-clockwise; UNVERIFIED in this game).
+
+use crate::card_capture_logic::setting;
+use crate::probe_logic::config_value as value;
 
 /// Kerosene data/locations.txt L1562 "Southpoint Airfield" (gtadb.org, CC BY 4.0).
 pub const DEFAULT_X: f32 = -2776.2;
@@ -77,18 +79,6 @@ impl Default for Config {
     }
 }
 
-fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut out = None;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once('=') else { continue };
-        if k.trim().eq_ignore_ascii_case(key) {
-            out = Some(v.trim());
-        }
-    }
-    out
-}
-
 fn onoff(v: &str) -> Option<bool> {
     match v.to_ascii_lowercase().as_str() {
         "on" | "1" | "yes" | "true" => Some(true),
@@ -122,47 +112,15 @@ impl Config {
     pub fn parse(text: &str) -> (Config, Vec<String>) {
         let mut c = Config::default();
         let mut w = Vec::new();
-        if let Some(v) = value(text, "card_capture_session") {
-            match onoff(v) {
-                Some(b) => c.session = b,
-                None => w.push(format!("card_capture_session = {v:?}: on or off; off used")),
-            }
-        }
-        if let Some(v) = value(text, "photo_spot") {
-            match parse_xyz(v) {
-                Some((x, y, z)) => {
-                    c.spot.x = x;
-                    c.spot.y = y;
-                    c.spot.z = z;
-                }
-                None => w.push(format!("photo_spot = {v:?}: x,y or x,y,z on the map; Southpoint Airfield used")),
-            }
-        }
-        if let Some(v) = value(text, "photo_heading") {
-            match finite(v) {
-                Some(h) => c.spot.heading_deg = h.rem_euclid(360.0),
-                None => w.push(format!("photo_heading = {v:?}: degrees; {DEFAULT_HEADING_DEG} used")),
-            }
-        }
-        if let Some(v) = value(text, "photo_fade") {
-            match onoff(v) {
-                Some(b) => c.fade = b,
-                None => w.push(format!("photo_fade = {v:?}: on or off; off used")),
-            }
-        }
-        if let Some(v) = value(text, "photo_weather") {
-            if !v.is_empty() && v.len() <= 48 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                c.weather = v.to_ascii_lowercase();
-            } else {
-                w.push(format!("photo_weather = {v:?}: a weather type name; {DEFAULT_WEATHER} used"));
-            }
-        }
-        if let Some(v) = value(text, "photo_stream_ms") {
-            match v.parse::<u64>() {
-                Ok(ms) if (STREAM_MIN_MS..=STREAM_MAX_MS).contains(&ms) => c.stream_ms = ms,
-                _ => w.push(format!("photo_stream_ms = {v:?}: {STREAM_MIN_MS} to {STREAM_MAX_MS}; {STREAM_MS} used")),
-            }
-        }
+        c.session = setting(text, "card_capture_session", &mut w, "on or off; off used", onoff).unwrap_or(c.session);
+        let spot = setting(text, "photo_spot", &mut w, "x,y or x,y,z on the map; Southpoint Airfield used", parse_xyz);
+        (c.spot.x, c.spot.y, c.spot.z) = spot.unwrap_or((c.spot.x, c.spot.y, c.spot.z));
+        c.spot.heading_deg = setting(text, "photo_heading", &mut w, &format!("degrees; {DEFAULT_HEADING_DEG} used"), finite).map_or(c.spot.heading_deg, |h| h.rem_euclid(360.0));
+        c.fade = setting(text, "photo_fade", &mut w, "on or off; off used", onoff).unwrap_or(c.fade);
+        let weather = |v: &str| (!v.is_empty() && v.len() <= 48 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then(|| v.to_ascii_lowercase());
+        c.weather = setting(text, "photo_weather", &mut w, &format!("a weather type name; {DEFAULT_WEATHER} used"), weather).unwrap_or(c.weather);
+        let stream = |v: &str| v.parse().ok().filter(|ms| (STREAM_MIN_MS..=STREAM_MAX_MS).contains(ms));
+        c.stream_ms = setting(text, "photo_stream_ms", &mut w, &format!("{STREAM_MIN_MS} to {STREAM_MAX_MS}; {STREAM_MS} used"), stream).unwrap_or(c.stream_ms);
         (c, w)
     }
 }
@@ -196,23 +154,15 @@ impl SpotFile {
 
     pub fn format(&self) -> String {
         let z = self.spot.z.unwrap_or(0.0);
+        let (by, wins, source) = match self.source {
+            Source::Set => ("the Set photo spot button", "always", "set"),
+            Source::GroundFind => ("the first ground find at the configured spot", "only while photo_spot names the same x, y", "ground_find"),
+        };
         format!(
-            "# Villain Wear photo spot for the card capture session. Written by the title ({}); overrides photo_spot and\n\
-             # photo_heading in villain-wear-render.txt ({}). z is where the character's root stands (ground + 1 m).\n\
+            "# Villain Wear photo spot for the card capture session. Written by the title ({by}); overrides photo_spot and\n\
+             # photo_heading in villain-wear-render.txt ({wins}). z is where the character's root stands (ground + 1 m).\n\
              # Delete this file to go back to the config.\n\
-             source = {}\nx = {:.2}\ny = {:.2}\nz = {:.2}\nheading_deg = {:.1}\n",
-            match self.source {
-                Source::Set => "the Set photo spot button",
-                Source::GroundFind => "the first ground find at the configured spot",
-            },
-            match self.source {
-                Source::Set => "always",
-                Source::GroundFind => "only while photo_spot names the same x, y",
-            },
-            match self.source {
-                Source::Set => "set",
-                Source::GroundFind => "ground_find",
-            },
+             source = {source}\nx = {:.2}\ny = {:.2}\nz = {:.2}\nheading_deg = {:.1}\n",
             self.spot.x,
             self.spot.y,
             z,
@@ -400,8 +350,6 @@ pub struct In {
     /// The card capture waits for the session (menu open, owner idle, copy dressed, something left to capture) or
     /// captures in it.
     pub want: bool,
-    /// The owner touched the menu since the last tick.
-    pub owner_input: bool,
     /// Only asked for when `Session::needs_start()`: the player's place, or why a session may not start.
     pub start: Option<Result<Place, &'static str>>,
     /// Ground under the spot (probe from 1000 m down), asked while finding or holding.
@@ -446,7 +394,7 @@ enum Ph {
     FadeOut { since: u64 },
     Find(GroundFind),
     Exact(ExactHold),
-    Stream { since: u64 },
+    Stream { since: u64, at: Place },
     Copy { since: u64 },
     Freeze { since: u64 },
     Settle { since: u64 },
@@ -477,29 +425,20 @@ pub struct Session {
     /// The last session's home: a session that starts near it goes home to it, not to where the player was put back
     /// (owner 12-16: each Random moved her 0.2 m forward until she fell into the water).
     last_home: Option<Place>,
-    at: Option<Place>,
     started: u64,
     why: &'static str,
     faded: bool,
     world: bool,
     weather: bool,
-    /// After the owner's input ended a session, a new one waits until the owner is quiet for `OWNER_QUIET_MS` (or
-    /// `want` drops).
-    backoff: bool,
-    owner_at: u64,
     refused: Option<&'static str>,
     refused_at: u64,
     /// A fault: off for the rest of the title session (after the way back).
-    pub disabled: bool,
-    pub sessions: u32,
+    disabled: bool,
 }
-
-/// Quiet time after the owner's last input before a session the owner ended starts again (ms).
-pub const OWNER_QUIET_MS: u64 = 5_000;
 
 impl Session {
     pub fn new(cfg: Config, spot: Spot, source: &'static str) -> Session {
-        Session { cfg, spot, source, ph: Ph::Idle, home: None, last_home: None, at: None, started: 0, why: "", faded: false, world: false, weather: false, backoff: false, owner_at: 0, refused: None, refused_at: 0, disabled: false, sessions: 0 }
+        Session { cfg, spot, source, ph: Ph::Idle, home: None, last_home: None, started: 0, why: "", faded: false, world: false, weather: false, refused: None, refused_at: 0, disabled: false }
     }
 
     /// A new spot (the Set photo spot button); used from the next session.
@@ -510,7 +449,7 @@ impl Session {
 
     /// The title side reads the checks and the player's place this tick.
     pub fn needs_start(&self, now: u64, want: bool) -> bool {
-        self.ph == Ph::Idle && want && !self.backoff && !self.disabled && (self.refused.is_none() || now.saturating_sub(self.refused_at) >= REFUSE_RETRY_MS)
+        self.ph == Ph::Idle && want && !self.disabled && (self.refused.is_none() || now.saturating_sub(self.refused_at) >= REFUSE_RETRY_MS)
     }
 
     /// The player is away from home (or on the way): the title side probes and holds.
@@ -522,12 +461,10 @@ impl Session {
         self.ph == Ph::Ready
     }
 
-    /// The title side asks the ground probe this tick.
-    pub fn wants_probe(&self) -> bool {
-        matches!(self.ph, Ph::Find(_) | Ph::Exact(_) | Ph::Back(..))
+    pub fn away(&self) -> bool {
+        !matches!(self.ph, Ph::Idle | Ph::BackFade { .. } | Ph::Back(..) | Ph::Watch { .. })
     }
 
-    /// Where the probe looks (x, y) this tick.
     pub fn probe_xy(&self) -> Option<(f32, f32)> {
         match self.ph {
             Ph::Find(_) | Ph::Exact(_) => Some((self.spot.x, self.spot.y)),
@@ -538,21 +475,18 @@ impl Session {
 
     /// A native faulted: the way back now (each step of it on its own), then off for the title session.
     pub fn fault(&mut self, now: u64, what: &str) -> Vec<Act> {
-        self.disabled = true;
-        let mut out = vec![Act::Log("photo_session_fault", format!("{what}; going back, session off for this run"))];
-        if self.active() && !matches!(self.ph, Ph::BackFade { .. } | Ph::Back(..) | Ph::Watch { .. }) {
-            self.go_back(now, "fault", &mut out);
+        let mut out = Vec::new();
+        if std::mem::replace(&mut self.disabled, true) {
+            out.push(Act::Ready(false));
+            if self.active() {
+                self.why = "fault_on_the_way_back";
+                self.end(now, &mut out);
+            }
+            return out;
         }
-        out
-    }
-
-    /// A fault on the way back too: stop where things are (the player let go), session off.
-    pub fn abandon(&mut self, now: u64) -> Vec<Act> {
-        self.disabled = true;
-        let mut out = vec![Act::Ready(false)];
-        if self.active() {
-            self.why = "fault_on_the_way_back";
-            self.end(now, &mut out);
+        out.push(Act::Log("photo_session_fault", format!("{what}; going back, session off for this run")));
+        if self.away() {
+            self.go_back(now, "fault", &mut out);
         }
         out
     }
@@ -562,27 +496,14 @@ impl Session {
     }
 
     fn go_spot(&mut self, now: u64, out: &mut Vec<Act>) {
-        match self.spot.z {
-            Some(z) => {
-                let p = self.spot_place(z);
-                out.push(Act::Put(p));
-                out.push(Act::Collision(p.pos));
-                self.ph = Ph::Exact(ExactHold::new(now, 250, 3_000));
-            }
-            None => {
-                let p = self.spot_place(GroundFind::first_hold());
-                out.push(Act::Put(p));
-                out.push(Act::Collision(p.pos));
-                self.ph = Ph::Find(GroundFind::new(now));
-            }
-        }
+        hold_at(out, self.spot_place(self.spot.z.unwrap_or(GroundFind::first_hold())));
+        self.ph = if self.spot.z.is_some() { Ph::Exact(ExactHold::new(now, 250, 3_000)) } else { Ph::Find(GroundFind::new(now)) };
     }
 
     fn landed(&mut self, now: u64, z: f32, out: &mut Vec<Act>) {
         let p = self.spot_place(z);
         out.push(Act::Put(p));
-        self.at = Some(p);
-        self.ph = Ph::Stream { since: now };
+        self.ph = Ph::Stream { since: now, at: p };
     }
 
     /// Everything given back in reverse order, then the player put back home.
@@ -607,8 +528,7 @@ impl Session {
     fn put_home(&mut self, now: u64, out: &mut Vec<Act>) {
         match self.home {
             Some(h) => {
-                out.push(Act::Put(h));
-                out.push(Act::Collision(h.pos));
+                hold_at(out, h);
                 // `h` is the player's own coords (its origin); SET_ENTITY_COORDS sets a ped down a metre above the
                 // place asked for, and the frozen copy does not fall (owner 12-12 PengVIn run 26110: the copy stood
                 // 1 m in the air after the card photos), so it is asked a metre lower, as preview_copy does.
@@ -626,34 +546,18 @@ impl Session {
         }
         out.push(Act::Log("photo_session_end", format!("why={} after_ms={}", self.why, now.saturating_sub(self.started))));
         self.ph = Ph::Idle;
-        self.at = None;
-        // only the owner's input backs off (the session does not start again until the capture stops wanting it).
-        // A session that ended because the capture paused for a moment (12-14 overnight run: one no_preview_copy tick)
-        // must start again while the capture waits for it, or the capture waits on "photo_session" for ever.
-        self.backoff = self.why == "owner_input";
     }
 
     pub fn step(&mut self, i: &In) -> Vec<Act> {
         let mut out = Vec::new();
         let now = i.now;
-        if i.owner_input {
-            self.owner_at = now;
-        }
-        // the owner let go: the capture still wants the session, so it starts again (12-17 unattended run: one
-        // pointer move left the capture waiting on "photo_session" until the title was restarted)
-        if !i.want || now.saturating_sub(self.owner_at) >= OWNER_QUIET_MS {
-            self.backoff = false;
-        }
         // a refusal is only forgotten when the capture stops wanting the session: forgetting it while the owner is
         // idle would drop the REFUSE_RETRY_MS throttle and log "photo_session_refused" on every tick
         if !i.want {
             self.refused = None;
         }
-        // any owner input, or the capture no longer wanting the session: back home
-        let away = matches!(self.ph, Ph::FadeOut { .. } | Ph::Find(_) | Ph::Exact(_) | Ph::Stream { .. } | Ph::Copy { .. } | Ph::Freeze { .. } | Ph::Settle { .. } | Ph::Ready);
-        if away && (i.owner_input || !i.want) {
-            let why = if i.owner_input { "owner_input" } else if self.ph == Ph::Ready { "finished_or_paused" } else { "not_wanted" };
-            self.go_back(now, why, &mut out);
+        if self.away() && !i.want {
+            self.go_back(now, if self.ph == Ph::Ready { "finished_or_paused" } else { "not_wanted" }, &mut out);
             return out;
         }
         match self.ph {
@@ -673,7 +577,6 @@ impl Session {
                         self.last_home = Some(home);
                         self.home = Some(home);
                         self.started = now;
-                        self.sessions += 1;
                         out.push(Act::Log(
                             "photo_session_start",
                             format!(
@@ -707,9 +610,7 @@ impl Session {
             }
             Ph::Find(mut g) => match g.step(now, i.probe, i.loaded) {
                 GStep::Hold(z) => {
-                    let p = self.spot_place(z);
-                    out.push(Act::Put(p));
-                    out.push(Act::Collision(p.pos));
+                    hold_at(&mut out, self.spot_place(z));
                     self.ph = Ph::Find(g);
                 }
                 GStep::Done { ground, said, ms } => {
@@ -732,11 +633,9 @@ impl Session {
             },
             Ph::Exact(mut h) => {
                 let z = self.spot.z.unwrap_or(0.0);
-                let p = self.spot_place(z);
                 match h.step(now, i.probe.is_some(), i.loaded) {
                     None => {
-                        out.push(Act::Put(p));
-                        out.push(Act::Collision(p.pos));
+                        hold_at(&mut out, self.spot_place(z));
                         self.ph = Ph::Exact(h);
                     }
                     Some(ok) => {
@@ -745,15 +644,11 @@ impl Session {
                     }
                 }
             }
-            Ph::Stream { since } => {
-                if let Some(p) = self.at {
-                    out.push(Act::Collision(p.pos));
-                }
+            Ph::Stream { since, at } => {
+                out.push(Act::Collision(at.pos));
                 if now.saturating_sub(since) >= self.cfg.stream_ms {
                     out.push(Act::Log("photo_session_streamed", format!("waited_ms={} collision={}", now.saturating_sub(since), if i.loaded { "loaded" } else { "not_reported" })));
-                    if let Some(p) = self.at {
-                        out.push(Act::MoveCopy(p));
-                    }
+                    out.push(Act::MoveCopy(at));
                     self.ph = Ph::Copy { since: now };
                 }
             }
@@ -798,8 +693,7 @@ impl Session {
                 let home = self.home.expect("Back has a home");
                 match h.step(now, i.probe.is_some(), i.loaded) {
                     None => {
-                        out.push(Act::Put(home));
-                        out.push(Act::Collision(home.pos));
+                        hold_at(&mut out, home);
                         self.ph = Ph::Back(h, rescues);
                     }
                     Some(ok) => {
@@ -819,8 +713,7 @@ impl Session {
                 if sank && rescues < 2 {
                     out.push(Act::Log("photo_session_sank", format!("z={:.2} home_z={:.2}: put back", i.player_z.unwrap_or(0.0), home.pos[2])));
                     out.push(Act::Hold(true));
-                    out.push(Act::Put(home));
-                    out.push(Act::Collision(home.pos));
+                    hold_at(&mut out, home);
                     self.ph = Ph::Back(ExactHold::new(now, 500, 3_000), rescues + 1);
                 } else if now >= until || sank {
                     self.end(now, &mut out);
@@ -829,6 +722,11 @@ impl Session {
         }
         out
     }
+}
+
+fn hold_at(out: &mut Vec<Act>, p: Place) {
+    out.push(Act::Put(p));
+    out.push(Act::Collision(p.pos));
 }
 
 #[cfg(test)]
@@ -994,7 +892,7 @@ mod tests {
         let a = s.step(&In { start: Some(Ok(HOME)), ..base(0) });
         assert!(has(&a, |x| matches!(x, Act::Hold(true))));
         assert!(has(&a, |x| matches!(x, Act::Put(p) if p.pos == [DEFAULT_X, DEFAULT_Y, 40.0])));
-        assert!(s.wants_probe() && s.probe_xy() == Some((DEFAULT_X, DEFAULT_Y)));
+        assert!(s.probe_xy() == Some((DEFAULT_X, DEFAULT_Y)));
         // the ground answers at 2.0 and the title says loaded; copy moves; freeze holds
         let all = run(&mut s, &mut t, |now, _| In { probe: Some(2.0), loaded: true, copy_moved: true, freeze_on: true, ..base(now) }, |s, _| s.ready());
         assert!(has(&all, |x| matches!(x, Act::SaveSpot(sp) if sp.z == Some(3.0))), "first ground find persisted");
@@ -1023,8 +921,10 @@ mod tests {
         assert!(!has(&a, |x| matches!(x, Act::SaveSpot(_))));
     }
 
+    /// 12-14 overnight run (batch 2 stall): one tick without the capture wanting the session (a no_preview_copy blip)
+    /// sent it home; the capture wanted it again at once and kept wanting it, but the session never started again.
     #[test]
-    fn owner_input_anywhere_goes_back_at_once() {
+    fn the_capture_letting_go_anywhere_goes_back_and_a_new_session_may_start() {
         for ticks in [1usize, 5, 80, 200] {
             let mut s = session(Some(3.0), true);
             s.step(&In { start: Some(Ok(HOME)), ..base(0) });
@@ -1034,54 +934,17 @@ mod tests {
                 s.step(&In { loaded: true, faded_out: true, copy_moved: true, freeze_on: true, ..base(t) });
             }
             t += 50;
-            let a = s.step(&In { owner_input: true, ..base(t) });
+            let a = s.step(&In { want: false, ..base(t) });
             assert!(matches!(a[0], Act::Ready(false)), "{ticks}: {a:?}");
             let all = run(&mut s, &mut t, |now, _| In { faded_out: true, loaded: true, player_z: Some(30.0), ..base(now) }, |s, _| !s.active());
             let all: Vec<Act> = a.into_iter().chain(all).collect();
             assert!(has(&all, |x| matches!(x, Act::Put(p) if *p == HOME)), "{ticks}");
             assert!(has(&all, |x| matches!(x, Act::FadeIn)), "{ticks}: the screen always comes back");
-            assert!(has(&all, |x| matches!(x, Act::Log("photo_session_end", d) if d.contains("owner_input"))));
+            let why = if ticks == 200 { "finished_or_paused" } else { "not_wanted" };
+            assert!(has(&all, |x| matches!(x, Act::Log("photo_session_end", d) if d.contains(why))), "{ticks}");
+            assert!(!s.needs_start(t + 50, false));
+            assert!(s.needs_start(t + 50, true), "{ticks}: the capture waits again, so the session starts again");
         }
-    }
-
-    /// 12-14 overnight run (batch 2 stall): one tick without the capture wanting the session (a no_preview_copy blip)
-    /// sent it home; the capture wanted it again at once and kept wanting it, but the session never started again.
-    #[test]
-    fn a_session_ended_by_a_pause_blip_starts_again_while_the_capture_waits() {
-        let mut s = session(Some(3.0), true);
-        s.step(&In { start: Some(Ok(HOME)), ..base(0) });
-        let mut t = 0;
-        for _ in 0..200 {
-            t += 50;
-            s.step(&In { loaded: true, faded_out: true, copy_moved: true, freeze_on: true, ..base(t) });
-        }
-        t += 50;
-        let a = s.step(&In { want: false, ..base(t) });
-        assert!(matches!(a[0], Act::Ready(false)), "{a:?}");
-        let all = run(&mut s, &mut t, |now, _| In { faded_out: true, loaded: true, player_z: Some(30.0), ..base(now) }, |s, _| !s.active());
-        assert!(has(&all, |x| matches!(x, Act::Log("photo_session_end", d) if d.contains("finished_or_paused"))));
-        assert!(s.needs_start(t + 50, true), "the capture still waits: the session must start again");
-    }
-
-    #[test]
-    fn after_owner_input_the_session_waits_until_the_capture_lets_go() {
-        let mut s = session(Some(3.0), true);
-        s.step(&In { start: Some(Ok(HOME)), ..base(0) });
-        let mut t = 50;
-        s.step(&In { loaded: true, faded_out: true, copy_moved: true, freeze_on: true, ..base(t) });
-        t += 50;
-        s.step(&In { owner_input: true, ..base(t) });
-        run(&mut s, &mut t, |now, _| In { faded_out: true, loaded: true, player_z: Some(30.0), ..base(now) }, |s, _| !s.active());
-        s.step(&In { owner_input: true, ..base(t) });
-        assert!(!s.needs_start(t + 50, true), "the owner took over: no new session while the owner is busy");
-        s.step(&In { want: false, ..base(t + 100) });
-        assert!(s.needs_start(t + 150, true), "the capture let go");
-        s.step(&In { owner_input: true, ..base(t + 200) });
-        s.backoff = true;
-        s.step(&In { ..base(t + 200 + OWNER_QUIET_MS - 1) });
-        assert!(!s.needs_start(t + 200 + OWNER_QUIET_MS - 1, true), "owner still close");
-        s.step(&In { ..base(t + 200 + OWNER_QUIET_MS) });
-        assert!(s.needs_start(t + 200 + OWNER_QUIET_MS, true), "owner quiet: the session starts again while the capture still wants it");
     }
 
     #[test]
@@ -1125,7 +988,8 @@ mod tests {
         assert!(!s.needs_start(t + 10_000, true), "off for the run");
         let mut s = session(Some(3.0), false);
         s.step(&In { start: Some(Ok(HOME)), ..base(0) });
-        let a = s.abandon(10);
+        s.fault(10, "SET_ENTITY_COORDS: fault");
+        let a = s.fault(20, "FREEZE_ENTITY_POSITION: fault");
         assert!(has(&a, |x| matches!(x, Act::Hold(false))) && !s.active());
     }
 
@@ -1134,8 +998,8 @@ mod tests {
         let mut s = session(Some(3.0), false);
         s.step(&In { start: Some(Ok(HOME)), ..base(0) });
         let mut t = 50;
-        s.step(&In { owner_input: true, ..base(t) });
-        let all = run(&mut s, &mut t, |now, _| In { loaded: true, player_z: Some(10.0), ..base(now) }, |s, _| !s.active());
+        s.step(&In { want: false, ..base(t) });
+        let all = run(&mut s, &mut t, |now, _| In { want: false, loaded: true, player_z: Some(10.0), ..base(now) }, |s, _| !s.active());
         let n = all.iter().filter(|x| matches!(x, Act::Log("photo_session_sank", _))).count();
         assert_eq!(n, 2);
     }

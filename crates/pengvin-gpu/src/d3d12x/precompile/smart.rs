@@ -19,7 +19,7 @@ pub(super) fn essentials(uses: &mut Vec<Use>, history: &Past) {
     });
 }
 
-pub(super) fn priorities(
+fn priorities(
     uses: &[Use],
     jobs: &[Option<Job>],
     history: &Past,
@@ -41,6 +41,27 @@ pub(super) fn priorities(
     result
 }
 
+pub(super) fn ordered(
+    jobs: Vec<Job>,
+    first: usize,
+    uses: &[Use],
+    use_jobs: &[Option<Job>],
+    history: &Past,
+    costs: &HashMap<[u8; 32], u64>,
+) -> Vec<(u8, Job)> {
+    let priority = priorities(uses, use_jobs, history, costs);
+    let mut ranked: Vec<(u8, u64, Job)> = jobs
+        .into_iter()
+        .enumerate()
+        .map(|(index, job)| {
+            let (tier, score) = priority.get(&job).copied().unwrap_or((if index < first { 1 } else { 2 }, 0));
+            (tier, score, job)
+        })
+        .collect();
+    ranked.sort_by_key(|&(tier, score, _)| (tier, Reverse(score)));
+    ranked.into_iter().map(|(tier, _, job)| (tier, job)).collect()
+}
+
 pub(in crate::d3d12x) fn continue_when_idle(game: &Path) -> Result<(), String> {
     let Some(vk) = super::super::backend::initialized().filter(|v| v.keeps_objects()) else {
         return Ok(());
@@ -50,44 +71,17 @@ pub(in crate::d3d12x) fn continue_when_idle(game: &Path) -> Result<(), String> {
     };
     let (mut uses, _, _) = first_use::uses();
     let history = catalog.history();
-    let support = crate::vk::image::format_support();
-    let mut known = HashSet::new();
-    uses.retain(|u| known.insert(u.key));
-    for u in &mut uses {
-        u.targets = first_use::host_targets(u.targets, support);
-    }
+    first_use::to_host(&mut uses);
     warm::yield_to_title();
     let db = Shipped::open(game)?;
-    let roots = first_use::roots();
-    let (graphics, compute) = sources(&db)?;
-    let mut by_source = HashMap::new();
-    for (i, entry) in compute.into_iter().enumerate() {
-        if let Ok(key) = entry
-            && roots.contains_key(&key)
-        {
-            by_source.entry(key).or_insert(Job::Compute(i, false));
-        }
-    }
-    for (i, entry) in graphics.into_iter().enumerate() {
-        if let Ok(key) = entry {
-            by_source.entry(key).or_insert(Job::Graphics(i));
-        }
-    }
-    let origins = first_use::origins();
-    let bvh = BTreeMap::new();
-    let (mut jobs, use_jobs, _) = plan_jobs(&uses, &by_source, &origins, &bvh, false);
+    let (programs, _) = Programs::open(db, uses)?;
+    let (jobs, use_jobs, first) = plan_jobs(&programs, false);
     let costs = catalog.costs();
-    let priority = priorities(&uses, &use_jobs, &history, &costs);
-    jobs.sort_by_key(|job| {
-        priority
-            .get(job)
-            .map_or((2, Reverse(0)), |(tier, score)| (*tier, Reverse(*score)))
-    });
-    let programs = Programs::new(db, roots, by_source, uses, origins, bvh);
+    let jobs = ordered(jobs, first, &programs.uses, &use_jobs, &history, &costs);
     let blocked = catalog.blocked();
     let mut built = HashSet::new();
     let mut total = 0;
-    for job in jobs {
+    for (_, job) in jobs {
         warm::yield_to_title();
         if !vk.keeps_objects() {
             break;

@@ -277,6 +277,7 @@ mod x86 {
         match (l.n, l.per) {
             (12, 1) => unpack::<12, 1>(l, t, records, count, final_chunk),
             (12, 2) => unpack::<12, 2>(l, t, records, count, final_chunk),
+            (15, 2) => unpack::<15, 2>(l, t, records, count, final_chunk),
             (16, 2) => unpack::<16, 2>(l, t, records, count, final_chunk),
             _ => unreachable!(),
         }

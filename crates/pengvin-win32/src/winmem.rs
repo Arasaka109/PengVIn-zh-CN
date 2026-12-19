@@ -9,6 +9,11 @@ use std::ops::Range;
 
 use pengvin_linux::mem::{self, Access, Owner, PAGE, Place, Refused, State, Table};
 
+use crate::fail;
+use crate::winerror::{
+    ERROR_BAD_LENGTH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
+};
 use crate::watch;
 
 pub const GRANULARITY: usize = 64 << 10;
@@ -231,12 +236,6 @@ pub struct MEMORY_BASIC_INFORMATION {
     pub Protect: PAGE_PROTECTION_FLAGS,
     pub Type: PAGE_TYPE,
 }
-impl Default for MEMORY_BASIC_INFORMATION {
-    fn default() -> Self {
-        // SAFETY: integers and raw pointers; all zero is valid.
-        unsafe { core::mem::zeroed() }
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -245,24 +244,12 @@ pub struct MEM_ADDRESS_REQUIREMENTS {
     pub HighestEndingAddress: *mut c_void,
     pub Alignment: usize,
 }
-impl Default for MEM_ADDRESS_REQUIREMENTS {
-    fn default() -> Self {
-        // SAFETY: integers and raw pointers; all zero is valid.
-        unsafe { core::mem::zeroed() }
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MEM_EXTENDED_PARAMETER {
     pub Anonymous1: MEM_EXTENDED_PARAMETER_0,
     pub Anonymous2: MEM_EXTENDED_PARAMETER_1,
-}
-impl Default for MEM_EXTENDED_PARAMETER {
-    fn default() -> Self {
-        // SAFETY: integers and raw pointers; all zero is valid.
-        unsafe { core::mem::zeroed() }
-    }
 }
 
 #[repr(C)]
@@ -280,12 +267,26 @@ pub union MEM_EXTENDED_PARAMETER_1 {
     pub Handle: HANDLE,
     pub ULong: u32,
 }
-impl Default for MEM_EXTENDED_PARAMETER_1 {
-    fn default() -> Self {
-        // SAFETY: integers and raw pointers; all zero is valid.
-        unsafe { core::mem::zeroed() }
-    }
+
+macro_rules! zeroed_default {
+    ($($ty:ty),+) => {
+        $(
+            impl Default for $ty {
+                fn default() -> Self {
+                    // SAFETY: integers and raw pointers; all zero is valid.
+                    unsafe { core::mem::zeroed() }
+                }
+            }
+        )+
+    };
 }
+
+zeroed_default!(
+    MEMORY_BASIC_INFORMATION,
+    MEM_ADDRESS_REQUIREMENTS,
+    MEM_EXTENDED_PARAMETER,
+    MEM_EXTENDED_PARAMETER_1
+);
 
 fn errno() -> libc::c_int {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -557,7 +558,7 @@ fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<i32> {
 /// `file` is null/`INVALID_HANDLE_VALUE` (anonymous) or a file handle from
 /// the fs slice. The returned handle outlives its views; closing it is not
 /// tracked (mappings are reclaimed at process exit).
-pub unsafe fn CreateFileMappingW(
+pub unsafe extern "win64" fn CreateFileMappingW(
     file: *mut c_void,
     _attrs: *const c_void,
     protect: PAGE_PROTECTION_FLAGS,
@@ -566,31 +567,26 @@ pub unsafe fn CreateFileMappingW(
     _name: *const u16,
 ) -> *mut c_void {
     let Some(prot) = mapping_protect(protect) else {
-        crate::thread::set_last_error(87);
-        return std::ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     };
     let size = ((u64::from(max_hi)) << 32) | u64::from(max_lo);
     let (fd, len) = if file.is_null() || file as usize == usize::MAX {
         if size == 0 {
-            crate::thread::set_last_error(87);
-            return std::ptr::null_mut();
+            return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
         }
         (-1, size as usize)
     } else {
         let Some(path) = crate::fs::handle_path(file) else {
-            crate::thread::set_last_error(6);
-            return std::ptr::null_mut();
+            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
         };
         let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-            crate::thread::set_last_error(87);
-            return std::ptr::null_mut();
+            return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
         };
         let writable = prot & libc::PROT_WRITE != 0;
         // SAFETY: `cpath` is a valid C string for the call.
         let fd = unsafe { libc::open(cpath.as_ptr(), if writable { libc::O_RDWR } else { libc::O_RDONLY }) };
         if fd < 0 {
-            crate::thread::set_last_error(2);
-            return std::ptr::null_mut();
+            return fail(ERROR_FILE_NOT_FOUND, std::ptr::null_mut());
         }
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `st` is a valid out-pointer.
@@ -604,8 +600,7 @@ pub unsafe fn CreateFileMappingW(
         (fd, len)
     };
     if len == 0 {
-        crate::thread::set_last_error(87);
-        return std::ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     }
     // SAFETY: `fd` is -1 (anonymous) or an owned fd from above.
     let ptr = unsafe {
@@ -622,8 +617,7 @@ pub unsafe fn CreateFileMappingW(
         if fd >= 0 {
             unsafe { libc::close(fd) };
         }
-        crate::thread::set_last_error(8);
-        return std::ptr::null_mut();
+        return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
     }
     let boxed = Box::new(FileMapping {
         ptr: ptr.cast::<u8>(),
@@ -648,25 +642,21 @@ fn map_view(
 ) -> *mut c_void {
     let mut mappings = FILE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mapping) = mappings.get_mut(&(handle as usize)) else {
-        crate::thread::set_last_error(6);
-        return std::ptr::null_mut();
+        return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
     };
-    if offset > mapping.len {
-        crate::thread::set_last_error(998); // ERROR_NOACCESS
-        return std::ptr::null_mut();
-    }
-    let len = if size == 0 { mapping.len - offset } else { size };
-    if len == 0 || offset + len > mapping.len {
-        crate::thread::set_last_error(998);
-        return std::ptr::null_mut();
+    let Some(remaining) = mapping.len.checked_sub(offset) else {
+        return fail(ERROR_NOACCESS, std::ptr::null_mut());
+    };
+    let len = if size == 0 { remaining } else { size };
+    if len == 0 || len > remaining {
+        return fail(ERROR_NOACCESS, std::ptr::null_mut());
     }
     const FILE_MAP_READ: u32 = 1;
     const FILE_MAP_WRITE: u32 = 2;
     const FILE_MAP_EXECUTE: u32 = 4;
     const FILE_MAP_COPY: u32 = 8;
     if access & 0xF == 0 {
-        crate::thread::set_last_error(87);
-        return std::ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     }
     let mut prot = libc::PROT_NONE;
     if access & FILE_MAP_READ != 0 || access & FILE_MAP_COPY != 0 {
@@ -702,8 +692,7 @@ fn map_view(
         )
     };
     if ptr == libc::MAP_FAILED {
-        crate::thread::set_last_error(8);
-        return std::ptr::null_mut();
+        return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
     }
     mapping.views.push((ptr as usize, len));
     ptr
@@ -711,25 +700,28 @@ fn map_view(
 
 /// # Safety
 /// `handle` came from `CreateFileMappingW`.
-pub unsafe fn MapViewOfFile(
+pub unsafe extern "win64" fn MapViewOfFile(
     handle: *mut c_void,
     access: u32,
     offset_hi: u32,
     offset_lo: u32,
     size: usize,
 ) -> *mut c_void {
-    map_view(
-        handle,
-        access,
-        ((u64::from(offset_hi)) << 32 | u64::from(offset_lo)) as usize,
-        size,
-        std::ptr::null_mut(),
-    )
+    unsafe {
+        MapViewOfFileEx(
+            handle,
+            access,
+            offset_hi,
+            offset_lo,
+            size,
+            std::ptr::null_mut(),
+        )
+    }
 }
 
 /// # Safety
 /// `handle` came from `CreateFileMappingW`; `preferred` is a hint only.
-pub unsafe fn MapViewOfFileEx(
+pub unsafe extern "win64" fn MapViewOfFileEx(
     handle: *mut c_void,
     access: u32,
     offset_hi: u32,
@@ -748,7 +740,7 @@ pub unsafe fn MapViewOfFileEx(
 
 /// # Safety
 /// `ptr` came from `MapViewOfFile`/`MapViewOfFileEx`.
-pub unsafe fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
+pub unsafe extern "win64" fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
     let mut mappings = FILE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
     for mapping in mappings.values_mut() {
         if let Some(at) = mapping
@@ -766,14 +758,14 @@ pub unsafe fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
             return 1;
         }
     }
-    crate::thread::set_last_error(87);
+    crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
     0
 }
 
 /// # Safety
 ///
 /// As [`VirtualAlloc2`].
-pub unsafe fn VirtualAlloc(
+pub unsafe extern "win64" fn VirtualAlloc(
     lpaddress: *const c_void,
     dwsize: usize,
     flallocationtype: VIRTUAL_ALLOCATION_TYPE,
@@ -796,7 +788,7 @@ pub unsafe fn VirtualAlloc(
 /// # Safety
 ///
 /// Nothing may still use the memory given back.
-pub unsafe fn VirtualFree(
+pub unsafe extern "win64" fn VirtualFree(
     lpaddress: *mut c_void,
     dwsize: usize,
     dwfreetype: VIRTUAL_FREE_TYPE,
@@ -831,7 +823,7 @@ pub unsafe fn VirtualFree(
 ///
 /// `lpfloldprotect` is writable, and no live Rust reference may rely on
 /// the access taken away.
-pub unsafe fn VirtualProtect(
+pub unsafe extern "win64" fn VirtualProtect(
     lpaddress: *const c_void,
     dwsize: usize,
     flnewprotect: PAGE_PROTECTION_FLAGS,
@@ -859,7 +851,7 @@ pub unsafe fn VirtualProtect(
 /// # Safety
 ///
 /// `lpbuffer` is writable for `dwlength` bytes.
-pub unsafe fn VirtualQuery(
+pub unsafe extern "win64" fn VirtualQuery(
     lpaddress: *const c_void,
     lpbuffer: *mut MEMORY_BASIC_INFORMATION,
     dwlength: usize,
@@ -1003,31 +995,27 @@ pub unsafe fn ResetWriteWatch(lpbaseaddress: *const c_void, dwregionsize: usize)
 static LOCAL: pengvin_probe::Mutex<std::collections::BTreeSet<usize>> =
     pengvin_probe::Mutex::new(std::collections::BTreeSet::new());
 
-pub fn local_alloc(bytes: usize, zeroed: bool) -> *mut c_void {
-    // A zero-byte block is still a block (Windows hands one out).
-    let bytes = bytes.max(1);
-    // SAFETY: plain allocations.
-    let p = unsafe {
+fn heap_block(bytes: usize, zeroed: bool) -> *mut c_void {
+    // SAFETY: allocator contract as in `crate::crt`.
+    unsafe {
         if zeroed {
-            libc::calloc(1, bytes)
+            crate::crt::calloc(1, bytes)
         } else {
-            libc::malloc(bytes)
+            crate::crt::malloc(bytes)
         }
-    };
+    }
+}
+
+pub fn local_alloc(bytes: usize, zeroed: bool) -> *mut c_void {
+    let p = heap_block(bytes, zeroed);
     if !p.is_null() {
-        LOCAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(p as usize);
+        crate::locked(&LOCAL).insert(p as usize);
     }
     p
 }
 
 fn local_free(p: *mut c_void) -> bool {
-    let ours = LOCAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(p as usize));
+    let ours = crate::locked(&LOCAL).remove(&(p as usize));
     if ours {
         // SAFETY: `malloc`/`calloc` memory, taken out of the set once.
         unsafe { libc::free(p) };
@@ -1037,11 +1025,6 @@ fn local_free(p: *mut c_void) -> bool {
 
 pub mod exports {
     use super::*;
-
-    const ERROR_INVALID_HANDLE: u32 = 6;
-    const ERROR_BAD_LENGTH: u32 = 24;
-    const ERROR_INVALID_PARAMETER: u32 = 87;
-    const ERROR_NOACCESS: u32 = 998;
 
     /// stays null. Anything else is not freed: it comes back, with
     /// `ERROR_INVALID_HANDLE` (Wine, `LocalFree`). Moveable handles are
@@ -1053,16 +1036,7 @@ pub mod exports {
         if hMem.is_null() || local_free(hMem) {
             return std::ptr::null_mut();
         }
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        hMem
-    }
-
-    /// # Safety
-    ///
-    /// As [`LocalFree`].
-    pub unsafe extern "win64" fn GlobalFree(hMem: *mut c_void) -> *mut c_void {
-        // SAFETY: the caller's promise.
-        unsafe { LocalFree(hMem) }
+        fail(ERROR_INVALID_HANDLE, hMem)
     }
 
     /// # Safety
@@ -1091,32 +1065,8 @@ pub mod exports {
         0
     }
 
-    /// # Safety
-    ///
-    /// As [`super::VirtualProtect`].
-    pub unsafe extern "win64" fn VirtualProtect(
-        lpaddress: *const c_void,
-        dwsize: usize,
-        flnewprotect: PAGE_PROTECTION_FLAGS,
-        lpfloldprotect: *mut PAGE_PROTECTION_FLAGS,
-    ) -> BOOL {
-        // SAFETY: the caller's promise, forwarded unchanged.
-        unsafe { super::VirtualProtect(lpaddress, dwsize, flnewprotect, lpfloldprotect) }
-    }
-
-    /// # Safety
-    ///
-    /// As [`super::VirtualQuery`].
-    pub unsafe extern "win64" fn VirtualQuery(
-        lpaddress: *const c_void,
-        lpbuffer: *mut MEMORY_BASIC_INFORMATION,
-        dwlength: usize,
-    ) -> usize {
-        // SAFETY: the caller's promise, forwarded unchanged.
-        unsafe { super::VirtualQuery(lpaddress, lpbuffer, dwlength) }
-    }
-
     const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
+    const GMEM_ZEROINIT: u32 = 0x40;
     const PROCESS_HEAP: usize = 1;
 
     /// The one heap every handle names; allocations delegate to the CRT slices.
@@ -1135,14 +1085,7 @@ pub mod exports {
         flags: u32,
         dwbytes: usize,
     ) -> *mut c_void {
-        // SAFETY: allocator contract as in `crate::crt`.
-        unsafe {
-            if flags & HEAP_ZERO_MEMORY != 0 {
-                crate::crt::calloc(1.max(dwbytes), 1)
-            } else {
-                crate::crt::malloc(dwbytes.max(1))
-            }
-        }
+        heap_block(dwbytes, flags & HEAP_ZERO_MEMORY != 0)
     }
 
     /// # Safety
@@ -1169,44 +1112,14 @@ pub mod exports {
         dwbytes: usize,
     ) -> *mut c_void {
         // SAFETY: the caller's promise; `calloc`/`realloc` are the CRT slice's.
-        unsafe {
-            let old = if mem.is_null() {
-                0
-            } else {
-                crate::crt::_msize(mem)
-            };
-            let next = crate::crt::realloc(mem, dwbytes.max(1));
-            if !next.is_null() && flags & HEAP_ZERO_MEMORY != 0 && dwbytes > old {
-                std::ptr::write_bytes(next.cast::<u8>().add(old), 0, dwbytes - old);
-            }
-            next
-        }
-    }
-
-    /// Every heap is the process heap here; the token only needs to be stable.
-    ///
-    /// # Safety
-    /// None needed; `unsafe` matches `windows-sys`.
-    pub unsafe extern "win64" fn HeapCreate(
-        _flags: u32,
-        _initial_size: usize,
-        _maximum_size: usize,
-    ) -> *mut c_void {
-        PROCESS_HEAP as *mut c_void
+        unsafe { crate::crt::resize(mem, dwbytes, flags & HEAP_ZERO_MEMORY != 0) }
     }
 
     /// # Safety
     ///
     /// The returned block holds `dwbytes` bytes until `GlobalFree`.
     pub unsafe extern "win64" fn GlobalAlloc(flags: u32, dwbytes: usize) -> *mut c_void {
-        // SAFETY: allocator contract as in `crate::crt`.
-        unsafe {
-            if flags & 0x40 != 0 {
-                crate::crt::calloc(1.max(dwbytes), 1)
-            } else {
-                crate::crt::malloc(dwbytes.max(1))
-            }
-        }
+        heap_block(dwbytes, flags & GMEM_ZEROINIT != 0)
     }
 
     /// # Safety
@@ -1221,23 +1134,9 @@ pub mod exports {
     /// `hmem` came from `GlobalAlloc`.
     pub unsafe extern "win64" fn GlobalUnlock(hmem: *mut c_void) -> BOOL {
         if hmem.is_null() {
-            crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            return fail(ERROR_INVALID_PARAMETER, 0);
         }
         1
-    }
-
-    /// # Safety
-    ///
-    /// As [`super::VirtualAlloc`].
-    pub unsafe extern "win64" fn VirtualAlloc(
-        lpaddress: *const c_void,
-        dwsize: usize,
-        flallocationtype: VIRTUAL_ALLOCATION_TYPE,
-        flprotect: PAGE_PROTECTION_FLAGS,
-    ) -> *mut c_void {
-        // SAFETY: the caller's promise, forwarded unchanged.
-        unsafe { super::VirtualAlloc(lpaddress, dwsize, flallocationtype, flprotect) }
     }
 
     /// # Safety
@@ -1249,92 +1148,7 @@ pub mod exports {
         flags: u32,
     ) -> *mut c_void {
         // SAFETY: the caller's promise; mirrors HeapReAlloc on the process heap.
-        unsafe {
-            let old = if mem.is_null() {
-                0
-            } else {
-                crate::crt::_msize(mem)
-            };
-            let next = crate::crt::realloc(mem, bytes.max(1));
-            if !next.is_null() && flags & 0x40 != 0 && bytes > old {
-                std::ptr::write_bytes(next.cast::<u8>().add(old), 0, bytes - old);
-            }
-            next
-        }
-    }
-
-    /// # Safety
-    ///
-    /// As [`crate::thread::GlobalMemoryStatusEx`].
-    pub unsafe extern "win64" fn GlobalMemoryStatusEx(lpbuffer: *mut u8) -> BOOL {
-        // SAFETY: forwarded unchanged.
-        unsafe {
-            crate::thread::GlobalMemoryStatusEx(lpbuffer.cast::<crate::thread::MEMORYSTATUSEX>())
-        }
-    }
-
-    /// # Safety
-    ///
-    /// As [`super::CreateFileMappingW`].
-    pub unsafe extern "win64" fn CreateFileMappingW(
-        file: *mut c_void,
-        attrs: *const c_void,
-        protect: PAGE_PROTECTION_FLAGS,
-        max_hi: u32,
-        max_lo: u32,
-        name: *const u16,
-    ) -> *mut c_void {
-        // SAFETY: forwarded unchanged.
-        unsafe { super::CreateFileMappingW(file, attrs, protect, max_hi, max_lo, name) }
-    }
-
-    /// # Safety
-    ///
-    /// As [`super::MapViewOfFile`].
-    pub unsafe extern "win64" fn MapViewOfFile(
-        handle: *mut c_void,
-        access: u32,
-        offset_hi: u32,
-        offset_lo: u32,
-        size: usize,
-    ) -> *mut c_void {
-        // SAFETY: forwarded unchanged.
-        unsafe { super::MapViewOfFile(handle, access, offset_hi, offset_lo, size) }
-    }
-
-    /// # Safety
-    ///
-    /// As [`super::MapViewOfFileEx`].
-    pub unsafe extern "win64" fn MapViewOfFileEx(
-        handle: *mut c_void,
-        access: u32,
-        offset_hi: u32,
-        offset_lo: u32,
-        size: usize,
-        preferred: *mut c_void,
-    ) -> *mut c_void {
-        // SAFETY: forwarded unchanged.
-        unsafe { super::MapViewOfFileEx(handle, access, offset_hi, offset_lo, size, preferred) }
-    }
-
-    /// # Safety
-    ///
-    /// As [`super::UnmapViewOfFile`].
-    pub unsafe extern "win64" fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
-        // SAFETY: forwarded unchanged.
-        unsafe { super::UnmapViewOfFile(ptr) }
-    }
-
-    /// # Safety
-    ///
-    /// As [`super::VirtualFree`].
-    pub unsafe extern "win64" fn VirtualFree(
-        lpaddress: *mut c_void,
-        dwsize: usize,
-        dwfreetype: VIRTUAL_FREE_TYPE,
-    ) -> BOOL {
-        // SAFETY: the caller's promise, forwarded unchanged.
-        unsafe { super::VirtualFree(lpaddress, dwsize, dwfreetype) }
+        unsafe { crate::crt::resize(mem, bytes, flags & GMEM_ZEROINIT != 0) }
     }
 
     /// # Safety
@@ -1354,32 +1168,18 @@ pub mod exports {
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "LocalFree" => exports::LocalFree as *const () as usize,
-        "GlobalFree" => exports::GlobalFree as *const () as usize,
-        "VirtualAlloc" => exports::VirtualAlloc as *const () as usize,
-        "VirtualFree" => exports::VirtualFree as *const () as usize,
-        "CreateFileMappingW" => exports::CreateFileMappingW as *const () as usize,
-        "MapViewOfFile" => exports::MapViewOfFile as *const () as usize,
-        "MapViewOfFileEx" => exports::MapViewOfFileEx as *const () as usize,
-        "UnmapViewOfFile" => exports::UnmapViewOfFile as *const () as usize,
-        "VirtualProtect" => exports::VirtualProtect as *const () as usize,
-        "VirtualQuery" => exports::VirtualQuery as *const () as usize,
-        "GetProcessHeap" => exports::GetProcessHeap as *const () as usize,
-        "HeapAlloc" => exports::HeapAlloc as *const () as usize,
-        "HeapFree" => exports::HeapFree as *const () as usize,
-        "HeapReAlloc" => exports::HeapReAlloc as *const () as usize,
-        "HeapSize" => exports::HeapSize as *const () as usize,
-        "HeapCreate" => exports::HeapCreate as *const () as usize,
-        "GlobalAlloc" => exports::GlobalAlloc as *const () as usize,
-        "GlobalLock" => exports::GlobalLock as *const () as usize,
-        "GlobalUnlock" => exports::GlobalUnlock as *const () as usize,
-        "GlobalReAlloc" => exports::GlobalReAlloc as *const () as usize,
-        "GlobalMemoryStatusEx" => exports::GlobalMemoryStatusEx as *const () as usize,
-        "VirtualQueryEx" => exports::VirtualQueryEx as *const () as usize,
+    use exports::*;
+    resolve_exports! { name;
+        VirtualAlloc, VirtualFree,
+        CreateFileMappingW, MapViewOfFile, MapViewOfFileEx, UnmapViewOfFile, VirtualProtect,
+        VirtualQuery,
+        HeapAlloc, HeapFree, HeapReAlloc, HeapSize,
+        GlobalAlloc, GlobalLock, GlobalUnlock, GlobalReAlloc, VirtualQueryEx;
+        "LocalFree" | "GlobalFree" => LocalFree as *const () as usize,
+        "GetProcessHeap" | "HeapCreate" => GetProcessHeap as *const () as usize,
+        "GlobalMemoryStatusEx" => crate::thread::GlobalMemoryStatusEx as *const () as usize,
         _ => return None,
-    };
-    Some(addr)
+    }
 }
 
 #[cfg(test)]
@@ -1409,13 +1209,7 @@ pub(crate) mod tests {
         pub(crate) const LEN: usize = 4 * PAGE;
 
         pub(crate) fn new() -> DriverPages {
-            let base = alloc(
-                0,
-                GRANULARITY,
-                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-                PAGE_READWRITE,
-            );
-            assert_ne!(base, 0);
+            let base = watched_alloc(GRANULARITY);
             let at = base + 4 * PAGE;
             let flags = libc::MAP_DROPPABLE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
             let prot = libc::PROT_READ | libc::PROT_WRITE;
@@ -1485,6 +1279,17 @@ pub(crate) mod tests {
     fn free(at: usize, size: usize, kind: u32) -> BOOL {
         // SAFETY: test-owned memory, no references into it.
         unsafe { VirtualFree(at as *mut c_void, size, kind) }
+    }
+
+    fn watched_alloc(len: usize) -> usize {
+        let at = alloc(
+            0,
+            len,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        );
+        assert_ne!(at, 0);
+        at
     }
 
     fn requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EXTENDED_PARAMETER {
@@ -1689,33 +1494,19 @@ pub(crate) mod tests {
         let base = alloc(0, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE);
         assert_ne!(base, 0);
         assert_eq!(query(base).State, MEM_COMMIT);
-        let mut old = 0;
-        // SAFETY: no references into the page.
-        assert_eq!(
-            unsafe { VirtualProtect(base as *const c_void, PAGE, PAGE_READONLY, &mut old) },
-            1
-        );
-        assert_eq!(old, PAGE_READWRITE);
+        assert_eq!(protect(base, PAGE, PAGE_READONLY), (1, PAGE_READWRITE));
         assert!(write_faults(base));
         assert!(!write_faults(base + PAGE));
         assert_eq!(query(base).Protect, PAGE_READONLY);
-        // SAFETY: as above.
         assert_eq!(
-            unsafe { VirtualProtect(base as *const c_void, PAGE, PAGE_EXECUTE_READ, &mut old) },
-            1
+            protect(base, PAGE, PAGE_EXECUTE_READ),
+            (1, PAGE_READONLY)
         );
-        assert_eq!(old, PAGE_READONLY);
         let past = base + 2 * PAGE;
-        // SAFETY: as above.
+        assert_eq!(protect(past, PAGE, PAGE_READWRITE).0, 0);
+        assert_eq!(protect(base, PAGE, 0x104).0, 0);
+        // SAFETY: no references into the page.
         unsafe {
-            assert_eq!(
-                VirtualProtect(past as *const c_void, PAGE, PAGE_READWRITE, &mut old),
-                0
-            );
-            assert_eq!(
-                VirtualProtect(base as *const c_void, PAGE, 0x104, &mut old),
-                0
-            );
             assert_eq!(
                 VirtualProtect(
                     base as *const c_void,
@@ -1956,13 +1747,7 @@ pub(crate) mod tests {
     fn write_watch_lists_exactly_the_pages_written_a_page_at_a_time() {
         let _serial = serial();
         let len = 4 * GRANULARITY;
-        let at = alloc(
-            0,
-            len,
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-            PAGE_READWRITE,
-        );
-        assert_ne!(at, 0);
+        let at = watched_alloc(len);
         assert_eq!(
             watched(at, len, 0, len / PAGE),
             Some((vec![], PAGE as u32)),
@@ -1983,12 +1768,7 @@ pub(crate) mod tests {
     fn the_reset_flag_and_reset_write_watch_clear_and_later_writes_are_seen_again() {
         let _serial = serial();
         let len = GRANULARITY;
-        let at = alloc(
-            0,
-            len,
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-            PAGE_READWRITE,
-        );
+        let at = watched_alloc(len);
         poke(at, &[PAGE, 7 * PAGE]);
         let (first, _) = watched(at, len, WRITE_WATCH_FLAG_RESET, 16).unwrap();
         assert_eq!(first, [PAGE, 7 * PAGE]);
@@ -2006,18 +1786,8 @@ pub(crate) mod tests {
         assert_eq!(listed(at, len), [7 * PAGE], "a read without the flag reset");
         assert_eq!(reset_watch(at, len), 0);
         assert_eq!(listed(at, len), [0usize; 0]);
-        let mut old = 0;
-        // SAFETY: no references into the pages.
-        unsafe {
-            assert_eq!(
-                VirtualProtect(at as *const c_void, len, PAGE_READONLY, &mut old),
-                1
-            );
-            assert_eq!(
-                VirtualProtect(at as *const c_void, len, PAGE_READWRITE, &mut old),
-                1
-            );
-        }
+        assert_eq!(protect(at, len, PAGE_READONLY).0, 1);
+        assert_eq!(protect(at, len, PAGE_READWRITE).0, 1);
         poke(at, &[2 * PAGE]);
         assert_eq!(listed(at, len), [2 * PAGE]);
         assert_eq!(free(at, 0, MEM_RELEASE), 1);
@@ -2027,12 +1797,7 @@ pub(crate) mod tests {
     fn a_full_array_lists_the_first_pages_and_keeps_the_rest_for_the_next_call() {
         let _serial = serial();
         let len = GRANULARITY;
-        let at = alloc(
-            0,
-            len,
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-            PAGE_READWRITE,
-        );
+        let at = watched_alloc(len);
         poke(at, &[0, 2 * PAGE, 5 * PAGE, 9 * PAGE]);
         let (first, _) = watched(at, len, WRITE_WATCH_FLAG_RESET, 2).unwrap();
         assert_eq!(first, [0, 2 * PAGE]);
@@ -2075,12 +1840,7 @@ pub(crate) mod tests {
     fn the_card_driver_s_pages_are_listed_once_written_and_not_before() {
         let _serial = serial();
         let len = GRANULARITY;
-        let at = alloc(
-            0,
-            len,
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-            PAGE_READWRITE,
-        );
+        let at = watched_alloc(len);
         let over = at + 4 * PAGE;
         let flags = libc::MAP_DROPPABLE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
         let prot = libc::PROT_READ | libc::PROT_WRITE;
@@ -2117,19 +1877,9 @@ pub(crate) mod tests {
             [4 * PAGE, 6 * PAGE],
             "writes after the second reset"
         );
-        let mut old = 0;
         assert_eq!(reset_watch(at, len), 0);
-        // SAFETY: no references into the pages.
-        unsafe {
-            assert_eq!(
-                VirtualProtect(over as *const c_void, 3 * PAGE, PAGE_READONLY, &mut old),
-                1
-            );
-            assert_eq!(
-                VirtualProtect(over as *const c_void, 3 * PAGE, PAGE_READWRITE, &mut old),
-                1
-            );
-        }
+        assert_eq!(protect(over, 3 * PAGE, PAGE_READONLY).0, 1);
+        assert_eq!(protect(over, 3 * PAGE, PAGE_READWRITE).0, 1);
         assert_eq!(
             listed(at, len),
             [0usize; 0],
@@ -2460,25 +2210,16 @@ pub(crate) mod tests {
         assert_eq!(free(base, 0, MEM_RELEASE), 1);
     }
 
-    fn is_local(p: *mut c_void) -> bool {
-        LOCAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(p as usize))
-    }
-
     #[test]
     fn local_free_takes_back_local_alloc_blocks_only() {
         use crate::thread::{last_error, set_last_error};
         let p = local_alloc(64, true);
         assert!(!p.is_null());
-        assert!(is_local(p));
         // SAFETY: 64 zeroed bytes just allocated.
         let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, 64) };
         assert!(bytes.iter().all(|&b| b == 0));
         // SAFETY: our block, not used after.
         assert!(unsafe { exports::LocalFree(p) }.is_null());
-        assert!(!is_local(p));
         set_last_error(0);
         // SAFETY: not ours, so nothing is freed.
         assert_eq!(unsafe { exports::LocalFree(p) }, p);
@@ -2487,16 +2228,15 @@ pub(crate) mod tests {
         let foreign = &mut on_stack as *mut u64 as *mut c_void;
         set_last_error(0);
         // SAFETY: as above.
-        assert_eq!(unsafe { exports::GlobalFree(foreign) }, foreign);
+        assert_eq!(unsafe { exports::LocalFree(foreign) }, foreign);
         assert_eq!(last_error(), 6);
         // SAFETY: null is a no-op.
         assert!(unsafe { exports::LocalFree(std::ptr::null_mut()) }.is_null());
 
         let q = local_alloc(0, false);
-        assert!(is_local(q));
+        assert!(!q.is_null());
         // SAFETY: our block.
-        assert!(unsafe { exports::GlobalFree(q) }.is_null());
-        assert!(!is_local(q));
+        assert!(unsafe { exports::LocalFree(q) }.is_null());
     }
 
     #[test]
@@ -2528,8 +2268,8 @@ pub(crate) mod tests {
             assert_eq!((n, error), (0, 6), "{other:#x}");
             assert!(info.BaseAddress.is_null());
         }
-        assert_eq!(query_ex(usize::MAX, len - 1).0, 0);
-        assert_eq!(query_ex(usize::MAX, len - 1).1, 24);
+        let (n, error, _) = query_ex(usize::MAX, len - 1);
+        assert_eq!((n, error), (0, 24));
         assert_eq!(free(base, 0, MEM_RELEASE), 1);
     }
 }

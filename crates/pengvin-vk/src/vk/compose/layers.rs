@@ -15,14 +15,6 @@ const DISCARD: (VkImageLayout, VkFlags64, VkFlags64) = (
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
     VK_ACCESS_2_NONE,
 );
-const WRITTEN: VkMemoryBarrier2 = VkMemoryBarrier2 {
-    sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-    pNext: std::ptr::null(),
-    srcStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-    srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
-    dstStageMask: VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-    dstAccessMask: VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-};
 
 pub(crate) struct Over<'a> {
     planes: Vec<(Plane<'a>, Placed)>,
@@ -144,7 +136,6 @@ impl Composer {
             Composition::Scene,
             hdr,
             Overlays::default(),
-            &[],
         );
     }
 
@@ -163,8 +154,7 @@ impl Composer {
         cmd: VkCommandBuffer,
         extent: VkExtent2D,
         over: &Over,
-        mut overlays: Overlays<PerfHud<'_>>,
-        extra: &[Option<PerfHud<'_>>],
+        overlays: Overlays<'_>,
         remaining: f32,
     ) -> Option<u64> {
         let layer = over.cached.as_ref()?;
@@ -176,20 +166,10 @@ impl Composer {
         );
         self.begin_clearing(cmd, layer.view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR, 0.0);
         self.draw_over(cmd, onto, over, remaining);
-        let mut cost = None;
-        for (kind, overlay) in overlays.take_in_order() {
-            let draw_cost = self.draw_perf_hud(cmd, onto, extent, overlay);
-            if kind == OverlayKind::PerfHud || cost.is_none() {
-                cost = Some(draw_cost);
-            }
-        }
-        for overlay in extra.iter().flatten() {
-            let overlay_cost = self.draw_perf_hud(cmd, onto, extent, *overlay);
-            cost = Some(cost.map_or(overlay_cost, |c| c + overlay_cost));
-        }
+        let elapsed = self.draw_overlays(cmd, onto, extent, overlays);
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
         self.barrier(cmd, None, &[transition(layer.image, DRAWN, SAMPLED)]);
-        cost
+        elapsed.hud.map(|hud| hud + elapsed.banners)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -204,10 +184,11 @@ impl Composer {
         overlays: &[Option<PerfHud<'_>>],
         generated: bool,
     ) {
+        let layers = Overlays { layered, banners: overlays, ..Default::default() };
         let remaining = if generated { 0.5 } else { 0.0 };
         if let Some((source, view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
             if over.moving() {
-                self.record_layer(cmd, extent, over, Overlays { layered, ..Default::default() }, overlays, remaining);
+                self.record_layer(cmd, extent, over, layers, remaining);
             }
             copy_shown(self.ctx, cmd, frame, (source, SAMPLED), extent);
             self.combine_layer(cmd, (view, SAMPLED.0), output, extent, over);
@@ -218,12 +199,7 @@ impl Composer {
         self.barrier(cmd, Some(&WRITTEN), &[]);
         self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
         self.draw_over(cmd, 0, over, remaining);
-        if let Some(layered) = layered {
-            self.draw_perf_hud(cmd, 0, extent, layered);
-        }
-        for overlay in overlays.iter().flatten() {
-            self.draw_perf_hud(cmd, 0, extent, *overlay);
-        }
+        self.draw_overlays(cmd, 0, extent, layers);
         self.finish_frame(cmd, image, layout);
     }
 

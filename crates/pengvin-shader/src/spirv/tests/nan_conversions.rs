@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 
-use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
+use crate::gfx10::exec::Program;
 use crate::harness::asm::{Arg, Mods, assemble, program};
 use crate::native::FLOAT_MODE;
 
 use super::super::ops::{
     OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR, OP_I_EQUAL, OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_U_GREATER_THAN,
 };
-use super::super::{ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv};
-use super::{assert_spirv_valid, eval_spirv_lane0_traced, spirv_ops};
+use super::super::{ShaderOptions, Target, translate_gfx10_to_spirv};
+use super::{Words, checked, console, eval_spirv_lane0_traced, spirv_ops, v_mov};
 
 const OUT: u64 = 0x2000_0000;
 const FIRST: u8 = 8;
@@ -19,43 +19,30 @@ fn canonical() -> Target {
 }
 
 fn conversions(name: &str, operands: usize, inputs: &[[u32; 2]], mods: Mods) -> Vec<Vec<u32>> {
-    let mov = |dst: u8, value: u32| assemble("v_mov_b32", Some(Arg::V(dst)), &[Arg::Lit(value)], Mods::default()).unwrap();
     let mut words = Vec::new();
     for (k, &[x, y]) in inputs.iter().enumerate() {
         let dst = FIRST + k as u8;
-        words.extend([mov(2, x), mov(3, y), mov(dst, 0)]);
+        words.extend([v_mov(2, x), v_mov(3, y), v_mov(dst, 0)]);
         words.push(assemble(name, Some(Arg::V(dst)), &[Arg::V(2), Arg::V(3)][..operands], mods).unwrap());
     }
     words
 }
 
 fn interpreted(body: &[Vec<u32>], n: usize, float_mode: u8) -> Vec<u32> {
-    struct Nothing;
-    impl Host for Nothing {
-        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-            false
-        }
-    }
-    let code = Program::new(&program(body), false).unwrap().starting(float_mode);
-    let mut wave = Wave::new(0);
-    wave.s[usize::from(EXEC)] = u32::MAX;
-    let mut host = Nothing;
-    let mut machine = Machine::new(&code, wave, &mut host);
-    machine.run().unwrap();
-    (0..n).map(|k| machine.wave.v[usize::from(FIRST) + k][0]).collect()
+    let end = console(&Program::new(&program(body), false).unwrap().starting(float_mode), &mut Words(&[]), |_| {});
+    (0..n).map(|k| end.v[usize::from(FIRST) + k][0]).collect()
 }
 
 fn translated(body: &[Vec<u32>], n: usize, float_mode: u8, target: Target) -> Vec<Option<u32>> {
     let mut words = body.to_vec();
-    words.push(assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-    words.push(assemble("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(0)], Mods::default()).unwrap());
+    words.push(v_mov(0, OUT as u32));
+    words.push(v_mov(1, 0));
     for k in 0..n as u32 {
         // global_store_dword v[0:1], v(FIRST + k), off offset:4k
         words.push(vec![0xDC70_8000 | (4 * k), 0x007D_0000 | (u32::from(FIRST) + k) << 8]);
     }
-    let options = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], float_mode, target, ..ShaderOptions::default() };
-    let compiled = translate_gfx10_to_spirv(&program(&words), &options).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    let options = ShaderOptions { float_mode, target, ..super::single_wave32() };
+    let compiled = checked(&program(&words), &options);
     let mut mem: HashMap<u64, u32> = (0..n as u64).map(|k| (OUT + 4 * k, 0xdead_beef)).collect();
     let undefined = eval_spirv_lane0_traced(&compiled.words, &mut mem);
     (0..n as u64).map(|k| (!(0..4).any(|b| undefined.contains(&(OUT + 4 * k + b)))).then(|| mem[&(OUT + 4 * k)])).collect()
@@ -170,7 +157,7 @@ fn a_half_converts_to_a_16_bit_norm_with_nan_zero_and_one_rounding() {
 #[test]
 fn a_host_keeping_nan_payloads_converts_without_a_nan_test() {
     let count = |code: &[u8], target, ops: &[u32]| {
-        let options = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], target, ..ShaderOptions::default() };
+        let options = ShaderOptions { target, ..super::single_wave32() };
         let compiled = translate_gfx10_to_spirv(code, &options).unwrap();
         spirv_ops(&compiled.words).filter(|(op, _)| ops.contains(op)).count()
     };

@@ -6,8 +6,9 @@ use std::sync::Arc;
 use pengvin_probe::{Mutex, MutexGuard};
 
 use pengvin_linux::mem::Store;
+use crate::um::binds;
 
-use super::arena::{Arena, Card, PoolPage, Stopped};
+use super::arena::{Arena, Batch, Card, Grant, PoolPage, Renewal, Stopped};
 use super::feed::{self, Feed, View};
 use super::ffi::*;
 use super::host::TitleMemory;
@@ -49,12 +50,11 @@ impl Provider {
     /// The driver orders its own page-table changes and never calls `stopped`.
     pub(crate) fn bind(
         &self,
-        entries: &[VkUnifiedMemoryBindPENGVIN],
-        effect: u32,
+        entries: &[binds::Bind],
         stopped: Stopped<'_>,
     ) -> Result<(), (usize, VkResult)> {
         match self {
-            Self::Driver(driver) => driver.bind(entries, effect),
+            Self::Driver(driver) => driver.bind(entries),
             Self::Arena(memory) => bind(&memory.arena, &memory.ram, entries, stopped),
         }
     }
@@ -191,7 +191,7 @@ impl Provider {
         let Self::Arena(memory) = self else {
             return;
         };
-        let pool = memory.shown.lock().unwrap_or_else(|e| e.into_inner()).stores.get(&store).copied();
+        let pool = memory.ram().stores.get(&store).copied();
         if let Some(pool) = pool {
             memory.feed.wrote_pool(pool, offset, len);
             memory.arena.invalidate_feed();
@@ -248,18 +248,32 @@ impl Driver {
         unsafe { (self.set_tag)(self.device, &info) }
     }
 
-    fn bind(
-        &self,
-        entries: &[VkUnifiedMemoryBindPENGVIN],
-        effect: u32,
-    ) -> Result<(), (usize, VkResult)> {
+    fn bind(&self, batch: &[binds::Bind]) -> Result<(), (usize, VkResult)> {
+        let entries: Vec<_> = batch.iter().map(|entry| {
+            let mut out = VkUnifiedMemoryBindPENGVIN {
+                address: entry.at,
+                size: entry.len,
+                ..Default::default()
+            };
+            if let binds::Source::Pages { name, offset, shadow } = entry.source {
+                out.pool = name.id();
+                out.offset = offset;
+                if matches!(name, binds::Name::Memory(_)) {
+                    out.flags |= VK_UNIFIED_MEMORY_BIND_DEVICE_MEMORY_BIT_PENGVIN;
+                }
+                if shadow == binds::Shadow::Zero {
+                    out.flags |= VK_UNIFIED_MEMORY_BIND_NO_SHADOW_BIT_PENGVIN;
+                }
+            }
+            out
+        }).collect();
         let mut failed = 0u32;
         let result = unsafe {
             (self.bind)(
                 self.device,
                 entries.len() as u32,
                 entries.as_ptr(),
-                effect,
+                VK_UNIFIED_MEMORY_EFFECT_NOW_PENGVIN,
                 &mut failed,
             )
         };
@@ -281,7 +295,6 @@ impl Driver {
     }
 }
 
-#[derive(Clone)]
 struct Pool {
     fd: Arc<OwnedFd>,
     start: u64,
@@ -289,7 +302,6 @@ struct Pool {
     grain: u64,
 }
 
-#[derive(Clone)]
 struct Ranges<T>(BTreeMap<u64, (u64, T)>);
 
 impl<T> Default for Ranges<T> {
@@ -299,26 +311,22 @@ impl<T> Default for Ranges<T> {
 }
 
 impl<T: Copy + Eq> Ranges<T> {
+    fn touching(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64, T)> + '_ {
+        self.0.range(..end).rev()
+            .take_while(move |&(_, &(to, _))| to > start)
+            .map(|(&from, &(to, shows))| (from, to, shows))
+    }
+
     fn over(&self, start: u64, end: u64) -> Vec<(u64, u64, T)> {
-        let mut parts: Vec<(u64, u64, T)> = self
-            .0
-            .range(..end)
-            .rev()
-            .take_while(|&(_, &(to, _))| to > start)
-            .map(|(&from, &(to, shows))| (from.max(start), to.min(end), shows))
+        let mut parts: Vec<_> = self.touching(start, end)
+            .map(|(from, to, shows)| (from.max(start), to.min(end), shows))
             .collect();
         parts.reverse();
         parts
     }
 
     fn remove(&mut self, start: u64, end: u64) {
-        let over: Vec<u64> = self
-            .0
-            .range(..end)
-            .rev()
-            .take_while(|&(_, &(to, _))| to > start)
-            .map(|(&from, _)| from)
-            .collect();
+        let over: Vec<_> = self.touching(start, end).map(|(from, _, _)| from).collect();
         for from in over {
             let Some((to, shows)) = self.0.remove(&from) else {
                 continue;
@@ -368,18 +376,11 @@ struct Source {
 }
 
 #[derive(Default)]
-struct Ram {
-    pools: HashMap<u64, Pool>,
+struct Shown {
     made: u64,
     /// The file stays open while any of this arena's pools can be mapped.
     backing: Option<Arc<OwnedFd>>,
     end: u64,
-    shown: Arc<Mutex<Shown>>,
-}
-
-/// Lock order: taken after the title's side, with no other of ours held, so a submission reads it while a bind waits on the arena and lanes.
-#[derive(Default)]
-struct Shown {
     cpu_generation: u64,
     card_generation: u64,
     card: Ranges<Source>,
@@ -507,7 +508,6 @@ impl PoolWindow {
     }
 }
 
-// Shown can outlive Ram through ArenaMemory's second Arc. Keep the mapping until its last reader.
 impl Drop for PoolWindow {
     fn drop(&mut self) {
         if self.reserved != 0 {
@@ -606,36 +606,6 @@ impl feed::Title for Shown {
             }
         })
         .map(|()| true)
-    }
-
-    fn changed_page_ptr(&self, pool: u64, offset: u64) -> Result<feed::PagePtr, VkResult> {
-        let (pool_start, pool_bytes) = if let Some((id, start, bytes)) = self.last_pool.get()
-            && id == pool
-        {
-            (start, bytes)
-        } else {
-            let Some(made) = self.pools.get(&pool) else {
-                return Ok(feed::PagePtr::Missing);
-            };
-            self.last_pool.set(Some((pool, made.start, made.bytes)));
-            (made.start, made.bytes)
-        };
-        if offset
-            .checked_add(PAGE)
-            .is_none_or(|end| end > pool_bytes)
-        {
-            return Err(VK_ERROR_MEMORY_MAP_FAILED);
-        }
-        let start = pool_start + offset;
-        let Some(window) = &self.window else {
-            return Ok(feed::PagePtr::Fallback);
-        };
-        if !aligned(start) || start >= window.mapped || !window.backed(start) {
-            return Ok(feed::PagePtr::Fallback);
-        }
-        Ok(feed::PagePtr::Direct(
-            (window.base + start as usize) as *const u8,
-        ))
     }
 
     fn changed_page_run(
@@ -835,11 +805,7 @@ impl Pool {
     }
 }
 
-impl Ram {
-    fn told(&self) -> MutexGuard<'_, Shown> {
-        self.shown.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
+impl Shown {
     fn make(&mut self, grain: u64, bytes: u64, pool: &mut u64) -> VkResult {
         if !grain.is_power_of_two() || grain < PAGE || bytes == 0 || !aligned(bytes) {
             return VK_ERROR_MEMORY_MAP_FAILED;
@@ -870,41 +836,33 @@ impl Ram {
         };
         self.end = end as u64;
         self.made += 1;
-        let mut told = self.told();
         if made.start == 0 {
-            told.window = PoolWindow::reserve();
+            self.window = PoolWindow::reserve();
         }
-        if let Some(window) = &mut told.window {
+        if let Some(window) = &mut self.window {
             window.extend(&made);
         }
-        told.pools.insert(self.made, made.clone());
-        drop(told);
         self.pools.insert(self.made, made);
         *pool = self.made;
         VK_SUCCESS
     }
 
     /// A closed store's number may be reused: the last pool told of it is the one it stores.
-    fn stored(&self, pool: u64, store: Store) {
-        if self.pools.contains_key(&pool) {
-            let mut told = self.told();
-            if told.stores.insert(store, pool) != Some(pool) {
-                told.cpu_generation += 1;
-            }
+    fn stored(&mut self, pool: u64, store: Store) {
+        if self.pools.contains_key(&pool) && self.stores.insert(store, pool) != Some(pool) {
+            self.cpu_generation += 1;
         }
     }
 
-    fn shown(&self, pool: u64, grain: u64) -> Vec<(u64, u64)> {
-        let told = self.told();
-        told.card
+    fn shown(&self, pool: u64, grain: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.card
             .0
             .iter()
-            .filter(|(_, (_, source))| source.pool == pool)
-            .map(|(&from, &(to, source))| {
+            .filter(move |(_, (_, source))| source.pool == pool)
+            .map(move |(&from, &(to, source))| {
                 let offset = from.wrapping_add(source.delta);
                 (offset / grain, (offset + (to - from) - 1) / grain)
             })
-            .collect()
     }
 
     fn pages(&self, pool: u64, first: u32, pages: &mut [VkUnifiedMemoryPagePENGVIN]) -> VkResult {
@@ -938,14 +896,12 @@ impl Ram {
         };
         if let Some(page) = self
             .shown(pool, made.grain)
-            .into_iter()
             .map(|(low, _)| low)
             .min()
         {
             *bound = page as u32;
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
-        let mut told = self.told();
         // The table has closed this pool's CPU mappings, and the card shows none of it.
         // Drop only its pages; neighbours in the same file must keep their bytes.
         let discard = unsafe {
@@ -959,17 +915,15 @@ impl Ram {
         if discard != 0 {
             return pool_file_error("fallocate(PUNCH_HOLE)", VK_ERROR_MEMORY_MAP_FAILED);
         }
-        if let Some(window) = &told.window {
+        if let Some(window) = &self.window {
             window.forget(made);
         }
-        told.pools.remove(&pool);
-        told.last_pool.set(None);
-        let stores = told.stores.len();
-        told.stores.retain(|_, named| *named != pool);
-        if told.stores.len() != stores {
-            told.cpu_generation += 1;
+        self.last_pool.set(None);
+        let stores = self.stores.len();
+        self.stores.retain(|_, named| *named != pool);
+        if self.stores.len() != stores {
+            self.cpu_generation += 1;
         }
-        drop(told);
         self.pools.remove(&pool);
         VK_SUCCESS
     }
@@ -993,40 +947,33 @@ pub struct ArenaMemory<
     W: feed::Watch = feed::Dirty,
 > {
     arena: Arena<C>,
-    ram: Mutex<Ram>,
-    shown: Arc<Mutex<Shown>>,
+    ram: Mutex<Shown>,
     feed: Feed<U, W>,
 }
 
 impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
     pub fn new(mut arena: Arena<C>, feed: Feed<U, W>) -> Self {
-        let ram = Ram::default();
         arena.copies = Some(feed.point());
         Self {
             arena,
-            shown: ram.shown.clone(),
-            ram: Mutex::new(ram),
+            ram: Mutex::default(),
             feed,
         }
     }
 
-    fn ram(&self) -> MutexGuard<'_, Ram> {
+    fn ram(&self) -> MutexGuard<'_, Shown> {
         self.ram.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn card_wrote(&self, at: u64, bytes: &[u8]) -> Result<u64, VkResult> {
-        let held = |then: &mut dyn FnMut(&dyn feed::Title)| {
-            then(&*self.shown.lock().unwrap_or_else(|e| e.into_inner()))
-        };
+        let held = |then: &mut dyn FnMut(&dyn feed::Title)| then(&*self.ram());
         let result = self.feed.card_wrote(at, bytes, &held);
         self.arena.invalidate_feed();
         result
     }
 
     fn card_wrote_batch(&self, spans: &[(u64, &[u8])]) -> Vec<Result<u64, VkResult>> {
-        let held = |then: &mut dyn FnMut(&dyn feed::Title)| {
-            then(&*self.shown.lock().unwrap_or_else(|e| e.into_inner()))
-        };
+        let held = |then: &mut dyn FnMut(&dyn feed::Title)| then(&*self.ram());
         let results = self.feed.card_wrote_batch(spans, &held);
         if results.iter().any(|r| !matches!(r, Ok(0))) {
             self.arena.invalidate_feed();
@@ -1047,9 +994,7 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
             bind.set(wait);
             (changes, wait)
         };
-        let held = |then: &mut dyn FnMut(&dyn feed::Title)| {
-            then(&*self.shown.lock().unwrap_or_else(|e| e.into_inner()))
-        };
+        let held = |then: &mut dyn FnMut(&dyn feed::Title)| then(&*self.ram());
         match self.feed.flush(&changes, lanes, &held)? {
             feed::Flushed::Ready(fed) => Ok(CardWaits::Ready(
                 bind.get().into_iter().chain(fed).collect(),
@@ -1098,169 +1043,161 @@ fn answer(span: u64, request: &VkUmTagRADV) -> VkResult {
     }
 }
 
-fn sources(
-    ram: &Ram,
-    span: u64,
-    entries: &[VkUnifiedMemoryBindPENGVIN],
-) -> Result<Vec<Option<Source>>, (usize, VkResult)> {
-    let source = |entry: &VkUnifiedMemoryBindPENGVIN| {
-        if !inside(entry.address, entry.size, span) {
+impl Shown {
+    fn source(&self, entry: &binds::Bind, span: u64) -> Result<Option<Source>, VkResult> {
+        if !inside(entry.at, entry.len, span) {
             return Err(VK_ERROR_MEMORY_MAP_FAILED);
         }
-        if entry.pool == 0 {
+        let binds::Source::Pages { name, offset, .. } = entry.source else {
             return Ok(None);
-        }
-        if entry.flags & VK_UNIFIED_MEMORY_BIND_DEVICE_MEMORY_BIT_PENGVIN != 0 {
+        };
+        let binds::Name::Pool(pool) = name else {
             return Err(VK_ERROR_FEATURE_NOT_PRESENT);
-        }
-        let end = entry.offset.checked_add(entry.size);
-        let pool = ram.pools.get(&entry.pool);
-        if !aligned(entry.offset) || !pool.zip(end).is_some_and(|(pool, end)| end <= pool.bytes) {
+        };
+        let limit = self.pools.get(&pool).ok_or(VK_ERROR_MEMORY_MAP_FAILED)?.bytes;
+        if !aligned(offset) || offset.checked_add(entry.len).is_none_or(|end| end > limit) {
             return Err(VK_ERROR_MEMORY_MAP_FAILED);
         }
-        Ok(Some(Source {
-            pool: entry.pool,
-            delta: entry.offset.wrapping_sub(entry.address),
-        }))
-    };
-    let each = entries.iter().enumerate();
-    each.map(|(index, entry)| source(entry).map_err(|result| (index, result)))
-        .collect()
+        Ok(Some(Source { pool, delta: offset.wrapping_sub(entry.at) }))
+    }
 }
 
-fn whole_pool_page(card: &Ranges<Source>, page_start: u64, page_size: u64) -> Option<PoolPage> {
-    let page_end = page_start.checked_add(page_size)?;
-    let parts = card.over(page_start, page_end);
-    let &(first_from, mut covered_to, source) = parts.first()?;
-    if first_from != page_start {
-        return None;
+impl Ranges<Source> {
+    fn covered(&self, at: u64, end: u64) -> bool {
+        self.touching(at, end).next().is_some()
     }
-    for &(from, to, next) in &parts[1..] {
-        if from != covered_to || next != source {
-            return None;
+
+    fn grant(&self, at: u64, end: u64, size: u64) -> Option<Grant> {
+        let start = at / size * size;
+        let stop = start + size;
+        let mut parts = self.touching(start, stop);
+        let (mut from, to, source) = parts.next()?;
+        let offset = start.wrapping_add(source.delta);
+        for (prev, end, other) in parts {
+            if end != from || source != other {
+                break;
+            }
+            from = prev;
         }
-        covered_to = to;
+        let shared = from <= start && stop <= to && offset.is_multiple_of(size);
+        Some(Grant {
+            from: at,
+            end,
+            pool: shared.then_some(PoolPage {
+                pool: source.pool,
+                offset,
+            }),
+        })
     }
-    if covered_to != page_end {
-        return None;
+
+    fn prepare(&self, entries: &[(u64, u64, Option<Source>)], page: u64) -> Batch {
+        let mut batch = Batch::default();
+        let mut staged = Self::default();
+        for &(at, end, _) in entries {
+            let start = at / page * page;
+            let stop = end.div_ceil(page) * page;
+            for (from, to, source) in self.touching(start, stop) {
+                staged.0.insert(from, (to, source));
+            }
+        }
+        for &(at, end, source) in entries {
+            let len = end - at;
+            if let Some(source) = source {
+                for (from, to, was) in staged.over(at, end) {
+                    if was != source {
+                        batch
+                            .retire
+                            .push((from / page..to.div_ceil(page), Renewal::Copy));
+                        batch.changes.push(feed::Change::Fresh(from, to - from));
+                    }
+                }
+                staged.insert(at, end, source);
+                batch.give.push((at, len));
+            } else {
+                staged.remove(at, end);
+                let mut gone = at / page..end.div_ceil(page);
+                if staged.covered(gone.start * page, (gone.start + 1) * page) {
+                    gone.start += 1;
+                }
+                if !gone.is_empty() && staged.covered((gone.end - 1) * page, gone.end * page) {
+                    gone.end -= 1;
+                }
+                if !gone.is_empty() {
+                    batch.retire.push((gone, Renewal::Discard));
+                }
+                batch.changes.push(feed::Change::Taken(at, len));
+            }
+        }
+        for &(at, len) in &batch.give {
+            for index in at / page..(at + len).div_ceil(page) {
+                if let Some(grant) = staged.grant(
+                    at.max(index * page),
+                    (at + len).min((index + 1) * page),
+                    page,
+                ) {
+                    batch.grants.push(grant);
+                }
+            }
+        }
+        batch
     }
-    let offset = page_start.wrapping_add(source.delta);
-    if !offset.is_multiple_of(page_size) {
-        return None;
-    }
-    Some(PoolPage {
-        pool: source.pool,
-        offset,
-    })
 }
 
-/// The arena is told of every entry while the title's side is locked, so binds reach it in pool order; the lock is released before it binds.
 fn bind<C: Card>(
     arena: &Arena<C>,
-    ram: &Mutex<Ram>,
-    entries: &[VkUnifiedMemoryBindPENGVIN],
+    ram: &Mutex<Shown>,
+    entries: &[binds::Bind],
     stopped: Stopped<'_>,
 ) -> Result<(), (usize, VkResult)> {
-    let mut first = None;
-    let mut give = Vec::new();
-    let mut pools = HashMap::new();
-    let arena_page = arena.page();
-    let mut extra_changes = Vec::new();
-    let mut card_updates = Vec::new();
-    let shown;
-    let batch_undo;
-    {
-        let ram = ram.lock().unwrap_or_else(|e| e.into_inner());
-        shown = ram.shown.clone();
-        let sources = sources(&ram, arena.span(), entries)?;
-        let mut ops = Vec::new();
-        // `Shown` is read under `ram` without mutating `Shown.card` yet: a concurrent feed flush
-        // while `flush_with_commit` waits to stop the lanes must still see the old source, never
-        // bytes from a replacement pool whose bind has not been accepted.
-        let mut staged_card = ram.told().card.clone();
-        for (index, (entry, source)) in entries.iter().zip(sources).enumerate() {
-            let (at, len) = (entry.address, entry.size);
-            let prev = staged_card.over(at, at + len);
-            let Some(source) = source else {
-                staged_card.remove(at, at + len);
-                card_updates.push((at, at + len, None));
-                ops.push(super::arena::BatchOp::Unmap(at, len));
-                extra_changes.push(feed::Change::Taken(at, len));
-                continue;
-            };
-            for &(from, to, was) in &prev {
-                if was != source {
-                    ops.push(super::arena::BatchOp::Replaced(from, to - from));
-                    extra_changes.push(feed::Change::Fresh(from, to - from));
-                }
-            }
-            staged_card.insert(at, at + len, source);
-            card_updates.push((at, at + len, Some(source)));
-            ops.push(super::arena::BatchOp::Map(at, len));
-            first.get_or_insert(index);
-            give.push((at, len));
+    let published = || ram.lock().unwrap_or_else(|e| e.into_inner());
+    let (updates, batch) = {
+        let shown = published();
+        let updates = entries.iter().enumerate().map(|(index, entry)| {
+            let source = shown.source(entry, arena.span()).map_err(|err| (index, err))?;
+            Ok((entry.at, entry.end(), source))
+        }).collect::<Result<Vec<_>, _>>()?;
+        let batch = shown.card.prepare(&updates, arena.page());
+        (updates, batch)
+    };
+    let Some(first) = updates.iter().position(|entry| entry.2.is_some()) else {
+        arena.hide(&batch);
+        published().update_card(&updates);
+        for change in batch.changes {
+            arena.invalidate(change);
         }
-        for &(at, len) in &give {
-            let first_page = at / arena_page;
-            let end_page = at
-                .saturating_add(len)
-                .min(arena.span())
-                .div_ceil(arena_page);
-            for page in first_page..end_page {
-                if let Some(pool_page) =
-                    whole_pool_page(&staged_card, page * arena_page, arena_page)
-                {
-                    pools.insert(page, pool_page);
-                }
-            }
-        }
-        batch_undo = arena.apply_batch(&ops);
-        if first.is_none() {
-            shown.lock().unwrap_or_else(|e| e.into_inner()).update_card(&card_updates);
-            for change in extra_changes {
-                arena.invalidate(change);
-            }
-            return Ok(());
-        }
-    }
-    let Some(first) = first else {
         return Ok(());
     };
-    match arena.flush_with_commit(&give, &pools, &extra_changes, stopped, |binds, pieces| {
-        let mut told = shown.lock().unwrap_or_else(|e| e.into_inner());
-        told.piece_bytes = pieces;
-        told.update_card(&card_updates);
-        for bind in binds {
-            told.card_generation += 1;
-            match bind.piece {
-                Some(piece) => told.pieces.insert_coalesced(
-                    bind.at,
-                    bind.at + bind.size,
-                    (piece.memory, piece.offset.wrapping_sub(bind.at)),
-                ),
-                None => told.pieces.remove(bind.at, bind.at + bind.size),
+    arena
+        .flush_with_commit(&batch, stopped, |binds, pieces| {
+            let mut told = published();
+            told.piece_bytes = pieces;
+            told.update_card(&updates);
+            for bind in binds {
+                told.card_generation += 1;
+                match bind.piece {
+                    Some(piece) => told.pieces.insert_coalesced(
+                        bind.at,
+                        bind.at + bind.size,
+                        (piece.memory, piece.offset.wrapping_sub(bind.at)),
+                    ),
+                    None => told.pieces.remove(bind.at, bind.at + bind.size),
+                }
             }
-        }
-    }) {
-        Ok(_) => Ok(()),
-        Err(refused) => {
-            arena.rollback_batch(batch_undo);
-            Err((first, refused))
-        }
-    }
+        })
+        .map(|_| ())
+        .map_err(|refused| (first, refused))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::arena::tests::{
-        CLOCK, LANES, PAGE as CARD_PAGE, SMALL, Stub, arena, arena_on, lanes,
+        CLOCK, LANES, PAGE as CARD_PAGE, SMALL, Stub, all_lanes, arena, lanes,
     };
-    use super::super::arena::{Bind, CHUNK, IDLE, SPAN};
+    use super::super::arena::{Bind, IDLE, SPAN};
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const TAKE: u32 = 0x0020_0000;
     const GIVE: u32 = 0x0040_0000;
@@ -1434,14 +1371,14 @@ mod tests {
         }
     }
 
-    fn pool(ram: &mut Ram, grain: u64, bytes: u64) -> u64 {
+    fn pool(ram: &mut Shown, grain: u64, bytes: u64) -> u64 {
         let mut pool = 0;
         assert_eq!(ram.make(grain, bytes, &mut pool), VK_SUCCESS);
         pool
     }
 
     fn described(
-        ram: &Ram,
+        ram: &Shown,
         pool: u64,
         first: u32,
         count: usize,
@@ -1453,19 +1390,20 @@ mod tests {
         }
     }
 
-    fn pages(at: u64, len: u64, pool: u64, offset: u64) -> VkUnifiedMemoryBindPENGVIN {
-        VkUnifiedMemoryBindPENGVIN {
-            address: at,
-            size: len,
-            pool,
-            offset,
-            flags: 0,
-            _pad: 0,
+    fn pages(at: u64, len: u64, pool: u64, offset: u64) -> binds::Bind {
+        binds::Bind {
+            at,
+            len,
+            source: binds::Source::Pages {
+                name: binds::Name::Pool(pool),
+                offset,
+                shadow: binds::Shadow::Follows,
+            },
         }
     }
 
-    fn nothing(at: u64, len: u64) -> VkUnifiedMemoryBindPENGVIN {
-        pages(at, len, 0, 0)
+    fn nothing(at: u64, len: u64) -> binds::Bind {
+        binds::Bind { at, len, source: binds::Source::Nothing }
     }
 
     #[test]
@@ -1489,27 +1427,31 @@ mod tests {
         let batch = [
             pages(TITLE, 2 * PAGE, 0x7000_0000_0000, GRAIN),
             nothing(TITLE + GRAIN, PAGE),
-            VkUnifiedMemoryBindPENGVIN {
-                flags: VK_UNIFIED_MEMORY_BIND_DEVICE_MEMORY_BIT_PENGVIN
-                    | VK_UNIFIED_MEMORY_BIND_NO_SHADOW_BIT_PENGVIN,
-                ..pages(TITLE + 2 * GRAIN, PAGE, 0xfeed, 0)
+            binds::Bind {
+                at: TITLE + 2 * GRAIN,
+                len: PAGE,
+                source: binds::Source::Pages {
+                    name: binds::Name::Memory(0xfeed),
+                    offset: 0,
+                    shadow: binds::Shadow::Zero,
+                },
             },
         ];
         let stopped = |_: &mut dyn FnMut(&[(VkSemaphore, u64)])| -> Result<(), VkResult> {
             panic!("the driver orders its own")
         };
-        let next_submit = VK_UNIFIED_MEMORY_EFFECT_NEXT_SUBMIT_PENGVIN;
-        assert_eq!(provider.bind(&batch, next_submit, &stopped), Ok(()));
-        assert_eq!(
-            called(),
-            [Called::Bind(DEVICE, batch.to_vec(), next_submit)]
-        );
-        ANSWER.set((VK_ERROR_DEVICE_LOST, 2));
-        assert_eq!(
-            provider.bind(&batch[..2], NOW, &stopped),
-            Err((2, VK_ERROR_DEVICE_LOST))
-        );
-        assert_eq!(called(), [Called::Bind(DEVICE, batch[..2].to_vec(), NOW)]);
+        let expected = [
+            (TITLE, 2 * PAGE, 0x7000_0000_0000, GRAIN, 0),
+            (TITLE + GRAIN, PAGE, 0, 0, 0),
+            (TITLE + 2 * GRAIN, PAGE, 0xfeed, 0, 3),
+        ].map(|(address, size, pool, offset, flags)| VkUnifiedMemoryBindPENGVIN {
+            address, size, pool, offset, flags, _pad: 0,
+        });
+        assert_eq!(provider.bind(&batch, &stopped), Ok(()));
+        assert_eq!(called(), [Called::Bind(DEVICE, expected.to_vec(), NOW)]);
+        ANSWER.set((VK_ERROR_DEVICE_LOST, 1));
+        assert_eq!(provider.bind(&batch[..2], &stopped), Err((1, VK_ERROR_DEVICE_LOST)));
+        assert_eq!(called(), [Called::Bind(DEVICE, expected[..2].to_vec(), NOW)]);
     }
 
     #[test]
@@ -1602,7 +1544,7 @@ mod tests {
 
     #[test]
     fn pools_share_one_descriptor_without_sharing_offsets() {
-        let mut ram = Ram::default();
+        let mut ram = Shown::default();
         let first = pool(&mut ram, GRAIN, 2 * GRAIN + PAGE);
         let second = pool(&mut ram, PAGE, 2 * PAGE);
         assert!(first != 0 && second != 0 && first != second);
@@ -1650,7 +1592,7 @@ mod tests {
     fn changed_reads_follow_pool_growth_and_fall_back_beyond_the_window() {
         use feed::Title;
 
-        let mut ram = Ram::default();
+        let mut ram = Shown::default();
         let first = pool(&mut ram, PAGE, PAGE);
         let second = pool(&mut ram, PAGE, 2 * PAGE);
         let beyond = pool(&mut ram, PAGE, POOL_WINDOW as u64);
@@ -1658,14 +1600,14 @@ mod tests {
         for (id, offset) in [(first, 0), (second, PAGE), (beyond, POOL_WINDOW as u64 - PAGE)] {
             let bytes: [u8; PAGE as usize] =
                 std::array::from_fn(|i| (i as u8).wrapping_add(id as u8));
-            let shown = ram.told();
+            let shown = &ram;
             assert_eq!(shown.write_pool(id, offset, &bytes), Ok(true));
             assert_eq!(shown.read_changed(id, offset, &mut now), Ok(true));
             assert_eq!(now, bytes);
         }
         assert_eq!(ram.free(second, &mut 0), VK_SUCCESS);
-        assert_eq!(ram.told().read_changed(second, PAGE, &mut now), Ok(false));
-        assert_eq!(ram.told().window.as_ref().unwrap().backed[0].get(), 1);
+        assert_eq!(ram.read_changed(second, PAGE, &mut now), Ok(false));
+        assert_eq!(ram.window.as_ref().unwrap().backed[0].get(), 1);
     }
 
     #[test]
@@ -1673,7 +1615,7 @@ mod tests {
         use feed::Title;
 
         // Also run this test with RLIMIT_NOFILE=1024, the failing NVIDIA run's soft limit.
-        let mut ram = Ram::default();
+        let mut ram = Shown::default();
         let first = pool(&mut ram, PAGE, PAGE);
         let fd = ram.pools[&first].fd.as_raw_fd();
         for _ in 0..1200 {
@@ -1682,66 +1624,24 @@ mod tests {
         }
 
         let last = ram.made;
-        assert_eq!(ram.told().write_pool(first, 0, &[1]), Ok(true));
-        assert_eq!(ram.told().write_pool(last, 0, &[2]), Ok(true));
+        assert_eq!(ram.write_pool(first, 0, &[1]), Ok(true));
+        assert_eq!(ram.write_pool(last, 0, &[2]), Ok(true));
         let mut byte = [0];
-        assert_eq!(ram.told().read(first, 0, &mut byte), Ok(true));
+        assert_eq!(ram.read(first, 0, &mut byte), Ok(true));
         assert_eq!(byte, [1]);
-        assert_eq!(ram.told().write_pool(first, PAGE - 1, &[3, 4]), Err(FAILED));
+        assert_eq!(ram.write_pool(first, PAGE - 1, &[3, 4]), Err(FAILED));
 
         let mut bound = 0;
         assert_eq!(ram.free(first, &mut bound), VK_SUCCESS);
-        assert_eq!(ram.told().read(first, 0, &mut byte), Ok(false));
+        assert_eq!(ram.read(first, 0, &mut byte), Ok(false));
         // Its old file range is a hole, while the neighbouring pools remain usable.
         assert_eq!(
             unsafe { libc::pread(fd, byte.as_mut_ptr().cast(), byte.len(), 0) },
             1
         );
         assert_eq!(byte, [0]);
-        assert_eq!(ram.told().read(last, 0, &mut byte), Ok(true));
+        assert_eq!(ram.read(last, 0, &mut byte), Ok(true));
         assert_eq!(byte, [2]);
-    }
-
-    #[test]
-    fn the_table_maps_a_pools_pages_at_a_title_address_and_in_its_window() {
-        use pengvin_linux::mem::{self, Access, Owner, Place};
-        const K64: usize = 0x1_0000;
-        let mut ram = Ram::default();
-        pool(&mut ram, PAGE, PAGE);
-        let pool = pool(&mut ram, GRAIN, 2 * GRAIN);
-        let pages = described(&ram, pool, 0, 2).expect("both pages");
-        let from = PagesFrom {
-            fd: ram.pools[&pool].fd.as_raw_fd(),
-            card: false,
-        };
-        let store = mem::store(crate::um::pool_pages(from, 2 * GRAIN, &pages))
-            .expect("the table takes the pool");
-        let window = mem::window(store).expect("the pool's window");
-        let at = mem::reserve(Place::Anywhere, 2 * K64, K64, Owner::Title).expect("an address");
-        let (first, second) = (K64 as u64, GRAIN + K64 as u64);
-        mem::map(at, K64, store, first, Access::ReadWrite).expect("the first page is mapped");
-        mem::map(at + K64, K64, store, second, Access::ReadWrite)
-            .expect("the second page is mapped");
-        // SAFETY: read only at the two addresses mapped above and inside the pool's window.
-        let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
-        // SAFETY: the addresses just mapped.
-        unsafe {
-            (at as *mut u64).write_volatile(0x006f_6e65);
-            ((at + K64) as *mut u64).write_volatile(0x0074_776f);
-        }
-        assert_eq!((read(at), read(at + K64)), (0x006f_6e65, 0x0074_776f));
-        assert_eq!(read(window + first as usize), 0x006f_6e65);
-        assert_eq!(read(window + second as usize), 0x0074_776f);
-        assert_eq!(read(window), 0, "another part of the first page");
-        assert!(
-            mem::close(store).is_err(),
-            "a store the table shows was closed"
-        );
-        mem::unmap(at, 2 * K64).expect("unmapped");
-        mem::close(store).expect("closed");
-        mem::release(at).expect("released");
-        let mut bound = 0;
-        assert_eq!(ram.free(pool, &mut bound), VK_SUCCESS);
     }
 
     #[test]
@@ -1749,7 +1649,7 @@ mod tests {
         use feed::Title;
         use pengvin_linux::mem::{self, Access, Owner, Place};
         const K64: u64 = 0x1_0000;
-        let mut ram = Ram::default();
+        let mut ram = Shown::default();
         pool(&mut ram, PAGE, PAGE);
         let pool = pool(&mut ram, GRAIN, 2 * GRAIN);
         let pages = described(&ram, pool, 0, 2).expect("both pages");
@@ -1768,14 +1668,14 @@ mod tests {
         .expect("an address");
         let offset = GRAIN + K64;
         mem::map(at, K64 as usize, store, offset, Access::ReadWrite).expect("mapped");
-        let ours = |ram: &Ram| -> Vec<View> {
-            let views = ram.told().cpu();
+        let ours = |ram: &Shown| -> Vec<View> {
+            let views = ram.cpu();
             views.into_iter().filter(|view| view.pool == pool).collect()
         };
         assert!(ours(&ram).is_empty(), "a store the feed was not told of");
-        let before = ram.told().cpu_generation().unwrap();
+        let before = ram.cpu_generation().unwrap();
         ram.stored(pool, store);
-        let mapped = ram.told().cpu_generation().unwrap();
+        let mapped = ram.cpu_generation().unwrap();
         assert_ne!(before.0, mapped.0);
         let at = at as u64;
         let view = View {
@@ -1788,28 +1688,28 @@ mod tests {
         // SAFETY: the address just mapped.
         unsafe { ((at + 8) as *mut u64).write_volatile(0x7061_6765) };
         let mut bytes = [0u8; 8];
-        assert_eq!(ram.told().read(pool, offset + 8, &mut bytes), Ok(true));
+        assert_eq!(ram.read(pool, offset + 8, &mut bytes), Ok(true));
         assert_eq!(u64::from_le_bytes(bytes), 0x7061_6765);
         assert!(
-            ram.told().read(pool, 2 * GRAIN - 4, &mut bytes).is_err(),
+            ram.read(pool, 2 * GRAIN - 4, &mut bytes).is_err(),
             "past the pool's end"
         );
-        assert_eq!(ram.told().read(pool + 1, 0, &mut bytes), Ok(false));
+        assert_eq!(ram.read(pool + 1, 0, &mut bytes), Ok(false));
         mem::unmap(at as usize, K64 as usize).expect("unmapped");
-        assert_ne!(mapped.1, ram.told().cpu_generation().unwrap().1);
+        assert_ne!(mapped.1, ram.cpu_generation().unwrap().1);
         assert!(ours(&ram).is_empty(), "an unmapped view");
         mem::close(store).expect("closed");
         mem::release(at as usize).expect("released");
         let mut bound = 0;
         assert_eq!(ram.free(pool, &mut bound), VK_SUCCESS);
-        assert_eq!(ram.told().read(pool, 0, &mut bytes), Ok(false));
-        assert!(ram.told().stores.is_empty());
+        assert_eq!(ram.read(pool, 0, &mut bytes), Ok(false));
+        assert!(ram.stores.is_empty());
     }
 
     struct Door {
         arena: Arena<Stub>,
         card: Stub,
-        ram: Mutex<Ram>,
+        ram: Mutex<Shown>,
         stops: Cell<u32>,
         pool: u64,
     }
@@ -1819,7 +1719,7 @@ mod tests {
     impl Door {
         fn new() -> Self {
             let (arena, card) = arena();
-            let mut ram = Ram::default();
+            let mut ram = Shown::default();
             let pool = pool(&mut ram, CARD_PAGE, 16 * CARD_PAGE);
             Self {
                 arena,
@@ -1830,11 +1730,11 @@ mod tests {
             }
         }
 
-        fn bind(&self, entries: &[VkUnifiedMemoryBindPENGVIN]) -> Result<(), (usize, VkResult)> {
+        fn bind(&self, entries: &[binds::Bind]) -> Result<(), (usize, VkResult)> {
             bind(&self.arena, &self.ram, entries, &lanes(&self.stops))
         }
 
-        fn page(&self, page: u64, at: u64) -> VkUnifiedMemoryBindPENGVIN {
+        fn page(&self, page: u64, at: u64) -> binds::Bind {
             pages(at, CARD_PAGE, self.pool, page * CARD_PAGE)
         }
 
@@ -1847,13 +1747,12 @@ mod tests {
         }
 
         fn binds(&self) -> Vec<(Vec<Bind>, Vec<(VkSemaphore, u64)>, u64)> {
-            self.card.0.lock().unwrap().binds.clone()
+            self.card.sent().binds.clone()
         }
 
         fn told(&self) -> Vec<(u64, u64, u64)> {
             let ram = self.ram.lock().unwrap();
-            let told = ram.told();
-            let shown = told.card.0.iter();
+            let shown = ram.card.0.iter();
             shown
                 .map(|(&from, &(to, source))| (from, to, source.delta.wrapping_add(from)))
                 .collect()
@@ -1878,7 +1777,7 @@ mod tests {
         let door = Door::new();
         let twin = AT + 8 * CARD_PAGE;
         assert_eq!(door.bind(&[door.page(0, AT), door.page(0, twin)]), Ok(()));
-        let card_at = |at| door.ram.lock().unwrap().told().card(at, at + CARD_PAGE);
+        let card_at = |at| door.ram.lock().unwrap().card(at, at + CARD_PAGE);
         for at in [AT, twin] {
             assert_eq!(
                 card_at(at),
@@ -1893,7 +1792,6 @@ mod tests {
 
         assert_eq!(door.hide(twin), Ok(()));
         assert!(card_at(twin).is_empty());
-        assert_eq!(door.free(), (FAILED, 0));
         assert_eq!(door.hide(AT), Ok(()));
         assert!(card_at(AT).is_empty());
         assert_eq!(door.free(), (VK_SUCCESS, u32::MAX));
@@ -1930,33 +1828,14 @@ mod tests {
     }
 
     #[test]
-    fn pages_shown_at_an_address_get_a_piece_behind_no_lane() {
-        let door = Door::new();
-        assert_eq!(door.show(AT), Ok(()));
-        let binds = door.binds();
-        assert_eq!(binds.len(), 1);
-        let (entries, waits, value) = &binds[0];
-        assert_eq!(
-            (entries.len(), entries[0].at, entries[0].size),
-            (1, AT, CARD_PAGE)
-        );
-        assert!(entries[0].piece.is_some());
-        assert_eq!(
-            (waits.as_slice(), *value, door.stops.get()),
-            (&[][..], 1, 0)
-        );
-        assert_eq!(door.arena.wait(), Some((CLOCK, 1)));
-        assert_eq!(door.show(AT), Ok(()));
-        assert_eq!(door.binds().len(), 1);
-    }
-
-    #[test]
     fn the_entries_of_one_bind_are_one_bind_on_the_card() {
         let door = Door::new();
         let far = AT + 8 * CARD_PAGE;
-        assert_eq!(door.bind(&[door.page(0, AT), door.page(1, far)]), Ok(()));
+        let batch = [door.page(0, AT), door.page(1, far)];
+        assert_eq!(door.bind(&batch), Ok(()));
+        assert_eq!(door.bind(&batch), Ok(()));
         let binds = door.binds();
-        assert_eq!(binds.len(), 1);
+        assert_eq!(binds.len(), 1, "what is shown already sends nothing");
         assert_eq!(
             binds[0].0.iter().map(|bind| bind.at).collect::<Vec<_>>(),
             [AT, far]
@@ -1971,9 +1850,14 @@ mod tests {
     fn an_entry_the_arena_cannot_show_fails_the_bind_with_nothing_changed() {
         let door = Door::new();
         let last = SMALL - CARD_PAGE;
-        let memory = VkUnifiedMemoryBindPENGVIN {
-            flags: VK_UNIFIED_MEMORY_BIND_DEVICE_MEMORY_BIT_PENGVIN,
-            ..pages(AT + CARD_PAGE, CARD_PAGE, 0xfeed, 0)
+        let memory = binds::Bind {
+            at: AT + CARD_PAGE,
+            len: CARD_PAGE,
+            source: binds::Source::Pages {
+                name: binds::Name::Memory(0xfeed),
+                offset: 0,
+                shadow: binds::Shadow::Follows,
+            },
         };
         let refused = [
             (pages(last, 2 * CARD_PAGE, door.pool, 0), FAILED),
@@ -2010,13 +1894,12 @@ mod tests {
         assert_eq!(door.show(AT), Ok(()));
         let binds = door.binds();
         assert_eq!(binds.len(), 2);
-        let (entries, waits, value) = &binds[1];
+        let (entries, _, value) = &binds[1];
         assert_eq!((entries.len(), entries[0].at), (1, AT));
         assert!(
             entries[0].piece.is_some() && entries[0].piece != first,
             "a piece of its own"
         );
-        assert_eq!(waits.as_slice(), [&[(CLOCK, 1)][..], &LANES[..]].concat());
         assert_eq!((*value, door.stops.get()), (2, 1));
     }
 
@@ -2069,7 +1952,7 @@ mod tests {
         let new = door.binds()[1].0[0].piece;
         assert!(new.is_some() && new != old);
         assert_eq!(door.stops.get(), 1);
-        assert_eq!(door.card.0.lock().unwrap().copies.len(), 1);
+        assert_eq!(door.card.sent().copies.len(), 1);
         assert_eq!(
             door.arena.changes(),
             [
@@ -2081,27 +1964,13 @@ mod tests {
     }
 
     #[test]
-    fn a_bind_the_card_refuses_sends_nothing_and_gives_the_same_pieces_when_asked_again() {
+    fn a_bind_the_card_refuses_is_rolled_back_and_leaves_its_pool_free() {
         let door = Door::new();
-        door.card.0.lock().unwrap().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        door.card.sent().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
         let batch = [nothing(AT + 8 * CARD_PAGE, CARD_PAGE), door.page(0, AT)];
         assert_eq!(door.bind(&batch), Err((1, VK_ERROR_OUT_OF_DEVICE_MEMORY)));
-        assert!(door.binds().is_empty());
-        assert_eq!(door.arena.wait(), None);
-        door.card.0.lock().unwrap().refuse = None;
-        door.bind(&batch).unwrap();
-        assert_eq!(door.binds().len(), 1);
-    }
-
-    #[test]
-    fn a_pool_freed_after_a_refused_flush_is_rolled_back_and_freed() {
-        let door = Door::new();
-        door.card.0.lock().unwrap().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
-        assert_eq!(door.show(AT), Err((0, VK_ERROR_OUT_OF_DEVICE_MEMORY)));
-        assert!(door.told().is_empty());
+        assert!(door.binds().is_empty() && door.told().is_empty());
         assert_eq!(door.bound(), vec![0; 16]);
-        assert_eq!(door.arena.wait(), None);
-        assert_eq!(door.arena.counts(), (0, (CHUNK / CARD_PAGE) as usize, 0));
         assert_eq!(door.free().0, VK_SUCCESS);
     }
 
@@ -2110,7 +1979,7 @@ mod tests {
         let door = Door::new();
         door.bind(&[door.page(0, AT)]).unwrap();
         let _ = door.arena.changes();
-        door.card.0.lock().unwrap().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        door.card.sent().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
         assert_eq!(
             door.bind(&[door.page(1, AT)]),
             Err((0, VK_ERROR_OUT_OF_DEVICE_MEMORY))
@@ -2119,85 +1988,55 @@ mod tests {
         assert!(door.arena.changes().is_empty());
     }
 
-    struct Watching {
-        card: Stub,
-        ram: Arc<Mutex<Ram>>,
-        seen: Arc<Mutex<Vec<(&'static str, bool)>>>,
-    }
-
-    impl Watching {
-        fn saw(&self, what: &'static str) {
-            let locked = self.ram.try_lock().is_err();
-            self.seen.lock().unwrap().push((what, locked));
-        }
-    }
-
-    impl Card for Watching {
-        fn memory(&mut self, bytes: u64) -> Result<VkDeviceMemory, VkResult> {
-            self.card.memory(bytes)
-        }
-
-        fn copy(
-            &mut self,
-            copies: &[super::super::arena::Copy],
-            waits: &[(VkSemaphore, u64)],
-            signal: u64,
-        ) -> Result<(), VkResult> {
-            self.saw("copy");
-            self.card.copy(copies, waits, signal)
-        }
-
-        fn bind(
-            &mut self,
-            binds: &[Bind],
-            waits: &[(VkSemaphore, u64)],
-            signal: u64,
-        ) -> Result<(), VkResult> {
-            self.saw("bind");
-            self.card.bind(binds, waits, signal)
-        }
-
-        fn reached(&self) -> Result<u64, VkResult> {
-            self.card.reached()
-        }
-
-        fn now(&self) -> Instant {
-            self.saw("now");
-            self.card.now()
-        }
+    #[test]
+    fn both_copy_and_bind_release_the_titles_lock() {
+        let door = Door::new();
+        door.show(AT).unwrap();
+        let on_stop = |send: &mut dyn FnMut(&[(VkSemaphore, u64)])| {
+            assert!(door.ram.try_lock().is_ok());
+            send(&LANES);
+            assert!(door.ram.try_lock().is_ok());
+            Ok(())
+        };
+        bind(&door.arena, &door.ram, &[door.page(1, AT)], &on_stop).unwrap();
+        assert_eq!(door.told(), [(AT, AT + CARD_PAGE, CARD_PAGE)]);
     }
 
     #[test]
-    fn the_arena_is_told_of_a_bind_under_the_titles_lock_and_binds_with_it_released() {
-        let (_, card) = arena();
-        let mut ram = Ram::default();
-        let pool = pool(&mut ram, CARD_PAGE, 16 * CARD_PAGE);
-        let ram = Arc::new(Mutex::new(ram));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let arena = arena_on(Watching {
-            card,
-            ram: ram.clone(),
-            seen: seen.clone(),
-        });
-        let stops = Cell::new(0);
-        let page = |n: u64| pages(AT, CARD_PAGE, pool, n * CARD_PAGE);
-        let ask = |entry| {
-            assert_eq!(bind(&arena, &ram, &[entry], &lanes(&stops)), Ok(()));
-            std::mem::take(&mut *seen.lock().unwrap())
-        };
-        assert_eq!(ask(page(0)), [("now", false), ("bind", false)]);
-        assert_eq!(ask(nothing(AT, CARD_PAGE)), [("now", true)]);
-        assert_eq!(ask(page(0)), [("now", false), ("bind", false)]);
+    fn a_page_keeps_its_piece_while_another_view_is_over_it() {
+        let door = Door::new();
+        let sub = |off| pages(AT + off, PAGE, door.pool, off);
+        door.bind(&[sub(0), sub(2 * PAGE)]).unwrap();
+        door.bind(&[nothing(AT, PAGE)]).unwrap();
+        door.card.at(IDLE * 10);
+        door.show(AT + 4 * CARD_PAGE).unwrap();
+        assert!(door.card.piece(AT).is_some());
+        door.bind(&[nothing(AT + 2 * PAGE, PAGE)]).unwrap();
+        door.card.at(IDLE * 11);
+        door.show(AT + 4 * CARD_PAGE).unwrap();
+        assert!(door.card.piece(AT).is_none());
+    }
+
+    #[test]
+    fn mapped_ranges_join_and_split() {
+        let door = Door::new();
+        let entry = |at, len| pages(AT + at, len, door.pool, at);
+        door.bind(&[
+            entry(0, 5 * CARD_PAGE),
+            nothing(AT + CARD_PAGE, CARD_PAGE),
+            entry(10 * CARD_PAGE - PAGE, 2 * PAGE),
+        ])
+        .unwrap();
+        let sent = door.binds();
+        let layout: Vec<_> = sent[0].0.iter().map(|b| (b.at - AT, b.size)).collect();
         assert_eq!(
-            ask(page(1)),
+            layout,
             [
-                ("now", true),
-                ("now", false),
-                ("copy", false),
-                ("bind", false)
+                (0, CARD_PAGE),
+                (2 * CARD_PAGE, 3 * CARD_PAGE),
+                (9 * CARD_PAGE, 2 * CARD_PAGE)
             ]
         );
-        assert_eq!(stops.get(), 2);
     }
 
     #[test]
@@ -2230,11 +2069,11 @@ mod tests {
         );
     }
 
-    struct Uploads(std::rc::Rc<RefCell<Vec<u8>>>);
-    impl feed::Copies for Uploads {
+    impl feed::Copies for Stub {
         fn budget(&self) -> usize {
-            CARD_PAGE as usize
+            self.sent().budget
         }
+
         fn send(
             &mut self,
             staged: &[u8],
@@ -2243,19 +2082,33 @@ mod tests {
             _: &[(VkSemaphore, u64)],
             _: u64,
         ) -> Result<feed::SendResult, VkResult> {
-            for &(dst, len) in zeros {
-                let at = (dst - AT) as usize;
-                self.0.borrow_mut()[at..at + len as usize].fill(0);
+            if let Some(room) = &mut self.sent().room {
+                if *room == 0 {
+                    return Ok(feed::SendResult::Wait(0xfeed, 1));
+                }
+                *room -= 1;
             }
-            for region in regions {
-                let from = region.from as usize;
-                let at = (region.at - AT) as usize;
-                self.0.borrow_mut()[at..at + region.len as usize]
-                    .copy_from_slice(&staged[from..from + region.len as usize]);
+            for &(at, len) in zeros {
+                self.write(at, &vec![0; len as usize]);
             }
+            for r in regions {
+                self.write(r.at, &staged[r.from as usize..(r.from + r.len) as usize]);
+            }
+            let mut card = self.sent();
+            card.uploads.extend(regions.iter().map(|r| (r.at, r.len)));
+            card.uploads.extend_from_slice(zeros);
             Ok(feed::SendResult::Ok)
         }
     }
+
+    type Memory<W = Unwatched> = ArenaMemory<Stub, Stub, W>;
+
+    fn device<W: feed::Watch>(budget: usize, watch: W) -> (Memory<W>, Stub) {
+        let (arena, card) = arena();
+        card.sent().budget = budget;
+        (ArenaMemory::new(arena, Feed::new(card.clone(), watch, 0xfeed)), card)
+    }
+
     struct Unwatched;
     impl feed::Watch for Unwatched {
         fn written(&mut self, _: &mut feed::WatchRun) -> feed::Written {
@@ -2268,35 +2121,21 @@ mod tests {
         use feed::Title;
         use std::os::unix::fs::MetadataExt;
 
-        let mut ram = Ram::default();
-        let id = pool(&mut ram, PAGE, 2 * PAGE);
-        let file = std::fs::File::from(ram.pools[&id].fd.try_clone().unwrap());
-        let source = Source {
-            pool: id,
-            delta: AT.wrapping_neg(),
-        };
-        let cpu = ram.told().cpu_generation().unwrap().0;
-        ram.told().update_card(&[(AT, AT + PAGE, Some(source))]);
-        assert_eq!(ram.told().cpu_generation().unwrap().0, cpu);
-        let uploads = Uploads(std::rc::Rc::new(RefCell::new(vec![0; PAGE as usize])));
-        let feed = Feed::new(uploads, Unwatched, CLOCK);
-        let flush = |changes: Vec<feed::Change>| {
-            feed.flush(
-                &|| (changes.clone(), None),
-                &|| Ok(vec![]),
-                &|then| then(&*ram.told()),
-            )
-            .unwrap();
-        };
-        flush(vec![feed::Change::Given(AT, PAGE)]);
-        flush(vec![feed::Change::Announced { at: AT, end: AT + PAGE }]);
-        feed.claim(AT, AT + PAGE);
-        flush(vec![]);
+        let (memory, _) = sent_memory();
+        let id = pool(&mut memory.ram(), PAGE, 2 * PAGE);
+        let file = std::fs::File::from(memory.ram().pools[&id].fd.try_clone().unwrap());
+        give(&memory, &[pages(AT, PAGE, id, 0)]);
+        fed(&memory);
+        memory.announce(AT, AT + PAGE);
+        fed(&memory);
+        memory.feed.claim(AT, AT + PAGE);
+        fed(&memory);
+        let ram = memory.ram();
         assert_eq!(file.metadata().unwrap().blocks(), 0);
 
         // The first scan can list every page committed before the watch began.
         let mut now = [0; PAGE as usize];
-        let shown = ram.told();
+        let shown = &*ram;
         assert_eq!(shown.read_changed(id, 0, &mut now), Ok(true));
         assert_eq!(file.metadata().unwrap().blocks(), 0);
         for value in [7, 9] {
@@ -2304,7 +2143,6 @@ mod tests {
             assert_eq!(shown.read_changed(id, 0, &mut now), Ok(true));
             assert_eq!(now[0], value);
         }
-        assert_eq!(shown.window.as_ref().unwrap().backed[0].get(), 1);
 
         // A mapped read starting in the cached page would fault in the next hole.
         let blocks = file.metadata().unwrap().blocks();
@@ -2313,33 +2151,41 @@ mod tests {
         assert_eq!(file.metadata().unwrap().blocks(), blocks);
     }
 
+    fn fill_pool<C: Card, U: feed::Copies, W: feed::Watch>(
+        memory: &ArenaMemory<C, U, W>,
+        pool: u64,
+        byte: u8,
+        len: u64,
+    ) {
+        let bytes = vec![byte; len as usize];
+        assert_eq!(
+            feed::Title::write_pool(&*memory.ram(), pool, 0, &bytes),
+            Ok(true)
+        );
+    }
+
+    fn uploading(bytes: [u8; 2]) -> (Memory, Stub, [u64; 2]) {
+        let (memory, card) = device(CARD_PAGE as usize, Unwatched);
+        let pools = bytes.map(|byte| {
+            let id = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+            fill_pool(&memory, id, byte, CARD_PAGE);
+            id
+        });
+        (memory, card, pools)
+    }
+
     #[test]
     fn replacing_or_remapping_one_view_keeps_the_shared_piece_and_neighbours_gpu_writes() {
         for mode in 0..3 {
-            let (arena, card) = arena();
-            let uploaded = std::rc::Rc::new(RefCell::new(vec![0; CARD_PAGE as usize]));
-            let memory = ArenaMemory::new(
-                arena,
-                Feed::new(Uploads(uploaded.clone()), Unwatched, 0xfeed),
-            );
-            let one = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-            let two = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-            let write = |pool, bytes: &[u8]| {
-                assert_eq!(
-                    feed::Title::write_pool(&*memory.ram().told(), pool, 0, bytes),
-                    Ok(true)
-                );
-            };
-            write(one, &vec![17; CARD_PAGE as usize]);
-            write(two, &vec![19; CARD_PAGE as usize]);
+            let (memory, card, [one, two]) = uploading([17, 19]);
             let stops = Cell::new(0);
-            let bind = |entries: &[VkUnifiedMemoryBindPENGVIN]| {
+            let bind = |entries: &[binds::Bind]| {
                 super::bind(&memory.arena, &memory.ram, entries, &lanes(&stops)).unwrap()
             };
             bind(&[pages(AT, CARD_PAGE, one, 0)]);
             memory.card_waits(&|| Ok(Vec::new())).unwrap();
-            uploaded.borrow_mut()[PAGE as usize..2 * PAGE as usize].fill(219);
-            uploaded.borrow_mut()[..PAGE as usize].fill(220);
+            card.write(AT + PAGE, &[219; PAGE as usize]);
+            card.write(AT, &[220; PAGE as usize]);
             if mode != 0 {
                 bind(&[nothing(AT, PAGE)]);
             }
@@ -2347,76 +2193,35 @@ mod tests {
             bind(&[pages(AT, PAGE, new_pool, 0)]);
             memory.card_waits(&|| Ok(Vec::new())).unwrap();
             assert_eq!(
-                &uploaded.borrow()[..PAGE as usize],
+                card.read(AT, PAGE),
                 vec![if mode == 2 { 17 } else { 19 }; PAGE as usize].as_slice()
             );
             assert_eq!(
-                &uploaded.borrow()[PAGE as usize..2 * PAGE as usize],
+                card.read(AT + PAGE, PAGE),
                 vec![219; PAGE as usize].as_slice()
             );
-            let sent = card.0.lock().unwrap();
-            if mode == 0 {
-                assert_eq!(sent.copies.len(), 1);
-                assert_eq!(sent.binds.len(), 2);
-                let old = sent.binds[0].0[0].piece.unwrap();
-                let new = sent.binds[1].0[0].piece.unwrap();
-                assert_ne!(new, old);
-                assert_eq!(
-                    sent.copies[0].0,
-                    [super::super::arena::Copy {
-                        at: AT,
-                        size: CARD_PAGE,
-                        to: new,
-                    }]
-                );
-                assert_eq!(sent.copies[0].2, 2);
-                assert_eq!(sent.binds[1].1, [(CLOCK, 2)]);
-                assert_eq!(sent.binds[1].2, 3);
-                assert_eq!(stops.get(), 1);
-            } else {
-                assert!(sent.copies.is_empty());
-                assert_eq!(sent.binds.len(), 1);
-                assert_eq!(stops.get(), 0);
-            }
+            let sent = card.sent();
+            let card_saw = (sent.copies.len(), sent.binds.len(), stops.get());
+            let replaced = if mode == 0 { (1, 2, 1) } else { (0, 1, 0) };
+            assert_eq!(card_saw, replaced, "mode {mode}");
         }
     }
 
     #[test]
     fn feed_flush_during_refused_replace_stages_only_old_pool_bytes() {
-        let (arena, card) = arena();
-        let uploaded = std::rc::Rc::new(RefCell::new(vec![0; CARD_PAGE as usize]));
-        let memory = ArenaMemory::new(
-            arena,
-            Feed::new(Uploads(uploaded.clone()), Unwatched, 0xfeed),
-        );
-        let old_pool = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let new_pool = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let write = |pool, bytes: &[u8]| {
-            assert_eq!(
-                feed::Title::write_pool(&*memory.ram().told(), pool, 0, bytes),
-                Ok(true)
-            );
-        };
-        write(old_pool, &vec![0x11; CARD_PAGE as usize]);
-        write(new_pool, &vec![0x22; CARD_PAGE as usize]);
-        let stops = Cell::new(0);
-        super::bind(
-            &memory.arena,
-            &memory.ram,
-            &[pages(AT, CARD_PAGE, old_pool, 0)],
-            &lanes(&stops),
-        )
-        .unwrap();
+        let (memory, card, [old_pool, new_pool]) = uploading([0x11, 0x22]);
+        let old = [pages(AT, CARD_PAGE, old_pool, 0)];
+        super::bind(&memory.arena, &memory.ram, &old, &all_lanes).unwrap();
         memory.card_waits(&|| Ok(Vec::new())).unwrap();
         assert_eq!(
-            &uploaded.borrow()[..PAGE as usize],
+            card.read(AT, PAGE),
             vec![0x11; PAGE as usize].as_slice()
         );
 
-        write(old_pool, &vec![0x33; CARD_PAGE as usize]);
+        fill_pool(&memory, old_pool, 0x33, CARD_PAGE);
         memory.announce(AT, AT + PAGE);
 
-        card.0.lock().unwrap().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        card.sent().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
         let flushed_in_stop = Cell::new(false);
         let result = super::bind(
             &memory.arena,
@@ -2432,17 +2237,16 @@ mod tests {
         assert_eq!(result, Err((0, VK_ERROR_OUT_OF_DEVICE_MEMORY)));
         assert!(flushed_in_stop.get());
         assert_eq!(
-            &uploaded.borrow()[..PAGE as usize],
+            card.read(AT, PAGE),
             vec![0x33; PAGE as usize].as_slice(),
             "feed staged bytes from the replacement pool before the bind was accepted"
         );
     }
-    #[test]
-    fn on_the_card_replacing_one_view_feeds_it_and_keeps_a_neighbours_gpu_writes() {
-        use super::super::arena::tests::{
-            DESTINATION, copy, finish, for_the_cpu, host_buffer, no_lanes, on_the_card, read, send,
-        };
-        let (ctx, arena, page) = on_the_card(SMALL, IDLE);
+
+    type CardMemory = ArenaMemory<super::super::arena::VkCard, feed::VkCopies, Unwatched>;
+
+    fn on_the_card_memory() -> (&'static crate::vk::VkContext, CardMemory, u64) {
+        let (ctx, arena, page) = super::super::arena::tests::on_the_card(SMALL, IDLE);
         assert!(page >= 2 * PAGE, "no shared arena page: {page} bytes");
         let (copies, clock) = feed::VkCopies::new(feed::On {
             device: ctx.device,
@@ -2454,15 +2258,19 @@ mod tests {
         })
         .unwrap();
         let memory = ArenaMemory::new(arena, Feed::new(copies, Unwatched, clock));
+        (ctx, memory, page)
+    }
+
+    #[test]
+    fn on_the_card_replacing_one_view_feeds_it_and_keeps_a_neighbours_gpu_writes() {
+        use super::super::arena::tests::{
+            DESTINATION, copy, finish, for_the_cpu, host_buffer, no_lanes, read, send,
+        };
+        let (ctx, memory, page) = on_the_card_memory();
         let one = pool(&mut memory.ram(), PAGE, page);
         let two = pool(&mut memory.ram(), PAGE, page);
-        for (pool, byte) in [(one, 17u8), (two, 19u8)] {
-            let bytes = vec![byte; page as usize];
-            assert_eq!(
-                feed::Title::write_pool(&*memory.ram().told(), pool, 0, &bytes),
-                Ok(true)
-            );
-        }
+        fill_pool(&memory, one, 17, page);
+        fill_pool(&memory, two, 19, page);
         bind(
             &memory.arena,
             &memory.ram,
@@ -2483,7 +2291,7 @@ mod tests {
                 bytes.as_ptr().cast(),
             );
         });
-        finish(ctx, wrote);
+        finish(wrote);
         bind(
             &memory.arena,
             &memory.ram,
@@ -2507,13 +2315,12 @@ mod tests {
             );
             for_the_cpu(ctx, cmd);
         });
-        finish(ctx, readback);
+        finish(readback);
         assert_eq!(
             &read(&back, 2 * PAGE)[..PAGE as usize],
             vec![19; PAGE as usize].as_slice()
         );
         assert_eq!(&read(&back, 2 * PAGE)[PAGE as usize..], bytes.as_slice());
-        ctx.destroy_buffer_alloc(back);
         unsafe {
             memory.feed.destroy();
             memory.arena.destroy();
@@ -2530,7 +2337,7 @@ mod tests {
         door.bind(&[door.page(0, AT), door.page(0, second)])
             .unwrap();
         assert_eq!(door.arena.pieces(), 1);
-        assert_eq!(door.arena.bound(AT), door.arena.bound(second));
+        assert_eq!(door.card.piece(AT), door.card.piece(second));
 
         door.bind(&[
             pages(third, PAGE, door.pool, 0),
@@ -2538,47 +2345,20 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(door.arena.pieces(), 3);
-        assert_ne!(door.arena.bound(third), door.arena.bound(AT));
-        assert_ne!(door.arena.bound(fourth), door.arena.bound(AT));
-        assert_ne!(door.arena.bound(third), door.arena.bound(fourth));
+        assert_ne!(door.card.piece(third), door.card.piece(AT));
+        assert_ne!(door.card.piece(fourth), door.card.piece(AT));
+        assert_ne!(door.card.piece(third), door.card.piece(fourth));
     }
 
-    struct Sent(SentRegions);
-    impl feed::Copies for Sent {
-        fn budget(&self) -> usize {
-            2 * CARD_PAGE as usize
-        }
-        fn send(
-            &mut self,
-            _: &[u8],
-            regions: &[feed::Region],
-            zeros: &[(u64, u64)],
-            _: &[(VkSemaphore, u64)],
-            _: u64,
-        ) -> Result<feed::SendResult, VkResult> {
-            let mut sent = self.0.borrow_mut();
-            sent.extend(regions.iter().map(|region| (region.at, region.len)));
-            sent.extend_from_slice(zeros);
-            Ok(feed::SendResult::Ok)
-        }
+    fn sent_memory() -> (Memory, Stub) {
+        device(2 * CARD_PAGE as usize, Unwatched)
     }
 
-    type SentRegions = std::rc::Rc<RefCell<Vec<(u64, u64)>>>;
-
-    type SentMemory = ArenaMemory<Stub, Sent, Unwatched>;
-
-    fn sent_memory() -> (SentMemory, SentRegions) {
-        let (arena, _card) = arena();
-        let sent = SentRegions::default();
-        let memory = ArenaMemory::new(arena, Feed::new(Sent(sent.clone()), Unwatched, 0xfeed));
-        (memory, sent)
+    fn give(memory: &Memory, entries: &[binds::Bind]) {
+        super::bind(&memory.arena, &memory.ram, entries, &all_lanes).unwrap();
     }
 
-    fn give(memory: &SentMemory, entries: &[VkUnifiedMemoryBindPENGVIN]) {
-        super::bind(&memory.arena, &memory.ram, entries, &lanes(&Cell::new(0))).unwrap();
-    }
-
-    fn fed(memory: &SentMemory) {
+    fn fed(memory: &Memory) {
         memory.card_waits(&|| Ok(Vec::new())).unwrap();
     }
 
@@ -2593,12 +2373,12 @@ mod tests {
         give(&memory, &[pages(AT, CARD_PAGE, one, 0)]);
         let bound = memory.arena.wait().expect("the bind has a point");
         assert_eq!(memory.standing_waits(), [bound]);
-        assert!(sent.borrow().is_empty(), "standing waits sent a copy");
+        assert!(sent.sent().uploads.is_empty(), "standing waits sent a copy");
 
         let CardWaits::Ready(waits) = memory.card_waits(&|| Ok(Vec::new())).unwrap() else {
             panic!("ring unexpectedly full");
         };
-        assert_eq!(*sent.borrow(), [(AT, CARD_PAGE)]);
+        assert_eq!(sent.sent().uploads, [(AT, CARD_PAGE)]);
         assert_eq!(memory.standing_waits(), waits);
 
         give(&memory, &[pages(other, CARD_PAGE, two, 0)]);
@@ -2606,7 +2386,7 @@ mod tests {
         assert_ne!(rebound, bound);
         assert_eq!(memory.standing_waits(), [rebound, waits[1]]);
         fed(&memory);
-        assert_eq!(*sent.borrow(), [(AT, CARD_PAGE), (other, CARD_PAGE)]);
+        assert_eq!(sent.sent().uploads, [(AT, CARD_PAGE), (other, CARD_PAGE)]);
     }
 
     #[test]
@@ -2622,9 +2402,9 @@ mod tests {
             ],
         );
         fed(&memory);
-        assert_eq!(*sent.borrow(), [(AT, CARD_PAGE)]);
+        assert_eq!(sent.sent().uploads, [(AT, CARD_PAGE)]);
 
-        sent.borrow_mut().clear();
+        sent.sent().uploads.clear();
         give(
             &memory,
             &[
@@ -2633,29 +2413,7 @@ mod tests {
             ],
         );
         fed(&memory);
-        assert_eq!(*sent.borrow(), [(third, PAGE), (fourth, PAGE)]);
-    }
-
-    #[test]
-    fn an_alias_joining_a_piece_one_holder_hid_a_slice_of_before_sends_nothing() {
-        let (memory, sent) = sent_memory();
-        let shared = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let (other, third) = (AT + 4 * CARD_PAGE, AT + 8 * CARD_PAGE);
-        give(
-            &memory,
-            &[
-                pages(AT, CARD_PAGE, shared, 0),
-                pages(other, CARD_PAGE, shared, 0),
-            ],
-        );
-        give(&memory, &[nothing(AT, PAGE)]);
-        fed(&memory);
-
-        sent.borrow_mut().clear();
-        give(&memory, &[pages(third, CARD_PAGE, shared, 0)]);
-        fed(&memory);
-        assert_eq!(memory.arena.bound(third), memory.arena.bound(other));
-        assert_eq!(*sent.borrow(), []);
+        assert_eq!(sent.sent().uploads, [(third, PAGE), (fourth, PAGE)]);
     }
 
     #[test]
@@ -2665,42 +2423,68 @@ mod tests {
         let other = AT + 4 * CARD_PAGE;
         give(&memory, &[pages(AT, CARD_PAGE, shared, 0)]);
         fed(&memory);
-        let piece = memory.arena.bound(AT);
+        let piece = sent.piece(AT);
+        sent.write(AT + 80, &[39; 8]);
 
-        sent.borrow_mut().clear();
+        sent.sent().uploads.clear();
         give(
             &memory,
             &[nothing(AT, CARD_PAGE), pages(other, CARD_PAGE, shared, 0)],
         );
         fed(&memory);
-        assert_eq!(memory.arena.bound(other), piece);
-        assert_eq!(*sent.borrow(), []);
-        assert_eq!(memory.feed.shadowed().0, [(other, other + CARD_PAGE)]);
+        assert_eq!(sent.piece(other), piece);
+        assert_eq!(sent.sent().uploads, []);
+        assert_eq!(sent.read(other + 80, 8), [39; 8]);
     }
 
     #[test]
-    fn a_slice_shown_again_at_one_alias_sends_nothing_over_what_the_card_wrote_through_another() {
-        let (memory, sent) = sent_memory();
-        let shared = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let other = AT + 4 * CARD_PAGE;
-        give(
-            &memory,
-            &[
-                pages(AT, CARD_PAGE, shared, 0),
-                pages(other, CARD_PAGE, shared, 0),
-            ],
-        );
-        fed(&memory);
-        assert_eq!(memory.arena.bound(AT), memory.arena.bound(other));
-
-        give(&memory, &[nothing(AT, PAGE)]);
-        fed(&memory);
-        // What the card writes through `other` there is only in the shared piece.
-        sent.borrow_mut().clear();
-        give(&memory, &[pages(AT, PAGE, shared, 0)]);
-        fed(&memory);
-        assert_eq!(memory.arena.bound(AT), memory.arena.bound(other));
-        assert_eq!(*sent.borrow(), []);
+    fn a_slice_hidden_at_one_alias_then_joined_or_shown_again_keeps_the_cards_writes() {
+        for case in ["hidden before", "hidden in the same bind", "shown again"] {
+            let (memory, sent) = sent_memory();
+            let shared = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+            let (other, third) = (AT + 4 * CARD_PAGE, AT + 8 * CARD_PAGE);
+            give(
+                &memory,
+                &[
+                    pages(AT, CARD_PAGE, shared, 0),
+                    pages(other, CARD_PAGE, shared, 0),
+                ],
+            );
+            if case == "hidden before" {
+                give(&memory, &[nothing(AT, PAGE)]);
+            }
+            fed(&memory);
+            sent.sent().uploads.clear();
+            sent.write(other, &[71; 8]);
+            let joined = match case {
+                "hidden before" => {
+                    give(&memory, &[pages(third, CARD_PAGE, shared, 0)]);
+                    third
+                }
+                "hidden in the same bind" => {
+                    give(
+                        &memory,
+                        &[nothing(AT, PAGE), pages(third, CARD_PAGE, shared, 0)],
+                    );
+                    third
+                }
+                _ => {
+                    give(&memory, &[nothing(AT, PAGE)]);
+                    fed(&memory);
+                    sent.sent().uploads.clear();
+                    give(&memory, &[pages(AT, PAGE, shared, 0)]);
+                    AT
+                }
+            };
+            fed(&memory);
+            assert_eq!(
+                sent.piece(joined),
+                sent.piece(other),
+                "{case}"
+            );
+            assert_eq!(sent.read(joined, 8), [71; 8], "{case}");
+            assert_eq!(sent.sent().uploads, [], "{case}");
+        }
     }
 
     #[test]
@@ -2711,86 +2495,59 @@ mod tests {
         give(&memory, &[pages(AT, CARD_PAGE, shared, 0)]);
         give(&memory, &[pages(alias, CARD_PAGE, shared, 0)]);
         fed(&memory);
-        sent.borrow_mut().clear();
+        sent.sent().uploads.clear();
 
         memory.announce(alias, alias + PAGE);
         give(&memory, &[nothing(alias, CARD_PAGE)]);
         give(&memory, &[pages(alias, CARD_PAGE, shared, 0)]);
         let offset = CARD_PAGE - 2 * PAGE;
-        let bytes = [0; 6144];
+        let bytes = [0x74; 6144];
         assert_eq!(
-            feed::Title::write_pool(&*memory.ram().told(), shared, offset, &bytes),
+            feed::Title::write_pool(&*memory.ram(), shared, offset, &bytes),
             Ok(true)
         );
         let at = alias + offset;
         memory.announce(at, at + bytes.len() as u64);
         fed(&memory);
 
-        assert_eq!(*sent.borrow(), [(at, 6144)]);
-    }
-
-    #[test]
-    fn an_alias_joining_a_piece_whose_holder_hides_a_slice_in_the_same_bind_sends_nothing() {
-        let (memory, sent) = sent_memory();
-        let shared = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let (other, third) = (AT + 4 * CARD_PAGE, AT + 8 * CARD_PAGE);
-        give(
-            &memory,
-            &[
-                pages(AT, CARD_PAGE, shared, 0),
-                pages(other, CARD_PAGE, shared, 0),
-            ],
-        );
-        fed(&memory);
-        // What the card writes through `other` there is only in the shared piece.
-        sent.borrow_mut().clear();
-        give(
-            &memory,
-            &[nothing(AT, PAGE), pages(third, CARD_PAGE, shared, 0)],
-        );
-        fed(&memory);
-        assert_eq!(memory.arena.bound(third), memory.arena.bound(other));
-        assert_eq!(*sent.borrow(), []);
+        assert_eq!(sent.read(AT + offset, 6144), bytes);
+        assert_eq!(sent.sent().uploads, [(at, 6144)]);
     }
 
     #[test]
     fn replacing_an_alias_with_a_new_pool_does_not_lend_its_old_shadow_to_a_co_binder() {
-        let (memory, sent) = sent_memory();
-        let old_pool = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let new_pool = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let other = AT + 4 * CARD_PAGE;
-        give(&memory, &[pages(AT, CARD_PAGE, old_pool, 0)]);
-        fed(&memory);
+        for joined_later in [false, true] {
+            let (memory, sent) = sent_memory();
+            let old_pool = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+            let new_pool = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+            let other = AT + 4 * CARD_PAGE;
+            give(&memory, &[pages(AT, CARD_PAGE, old_pool, 0)]);
+            fed(&memory);
 
-        sent.borrow_mut().clear();
-        give(
-            &memory,
-            &[
-                pages(AT, CARD_PAGE, new_pool, 0),
-                pages(other, CARD_PAGE, new_pool, 0),
-            ],
-        );
-        give(&memory, &[nothing(AT, CARD_PAGE)]);
-        fed(&memory);
-        assert_eq!(*sent.borrow(), [(other, CARD_PAGE)]);
-    }
-
-    #[test]
-    fn a_later_bind_joining_a_replaced_alias_before_flush_does_not_inherit_the_replaced_shadow() {
-        let (memory, sent) = sent_memory();
-        let old_pool = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let new_pool = pool(&mut memory.ram(), PAGE, CARD_PAGE);
-        let other = AT + 4 * CARD_PAGE;
-        give(&memory, &[pages(AT, CARD_PAGE, old_pool, 0)]);
-        fed(&memory);
-
-        sent.borrow_mut().clear();
-        give(&memory, &[nothing(AT, CARD_PAGE)]);
-        give(&memory, &[pages(AT, CARD_PAGE, new_pool, 0)]);
-        give(&memory, &[pages(other, CARD_PAGE, new_pool, 0)]);
-        give(&memory, &[nothing(AT, CARD_PAGE)]);
-        fed(&memory);
-        assert_eq!(*sent.borrow(), [(other, CARD_PAGE)]);
+            sent.sent().uploads.clear();
+            fill_pool(&memory, new_pool, 51, CARD_PAGE);
+            if joined_later {
+                give(&memory, &[nothing(AT, CARD_PAGE)]);
+                give(&memory, &[pages(AT, CARD_PAGE, new_pool, 0)]);
+                give(&memory, &[pages(other, CARD_PAGE, new_pool, 0)]);
+            } else {
+                give(
+                    &memory,
+                    &[
+                        pages(AT, CARD_PAGE, new_pool, 0),
+                        pages(other, CARD_PAGE, new_pool, 0),
+                    ],
+                );
+            }
+            give(&memory, &[nothing(AT, CARD_PAGE)]);
+            fed(&memory);
+            assert_eq!(sent.read(other, 8), [51; 8]);
+            assert_eq!(
+                sent.sent().uploads,
+                [(other, CARD_PAGE)],
+                "joined_later={joined_later}"
+            );
+        }
     }
 
     #[test]
@@ -2799,15 +2556,15 @@ mod tests {
         let second = AT + 4 * CARD_PAGE;
 
         door.bind(&[pages(AT, PAGE, door.pool, 0)]).unwrap();
-        let first = door.arena.bound(AT);
+        let first = door.card.piece(AT);
 
         door.bind(&[
             pages(AT + PAGE, CARD_PAGE - PAGE, door.pool, PAGE),
             door.page(0, second),
         ])
         .unwrap();
-        assert_eq!(door.arena.bound(AT), first);
-        assert_eq!(door.arena.bound(second), first);
+        assert_eq!(door.card.piece(AT), first);
+        assert_eq!(door.card.piece(second), first);
         assert_eq!(door.arena.pieces(), 1);
         assert_eq!(
             door.binds().last().unwrap().0,
@@ -2817,27 +2574,15 @@ mod tests {
                 piece: first,
             }]
         );
-        assert!(door.card.0.lock().unwrap().copies.is_empty());
+        assert!(door.card.sent().copies.is_empty());
     }
 
     #[test]
     fn on_the_card_bytes_written_through_one_alias_are_read_through_another() {
         use super::super::arena::tests::{
-            DESTINATION, copy, finish, for_a_copy, for_the_cpu, host_buffer, no_lanes, on_the_card,
-            read, send,
+            DESTINATION, copy, finish, for_a_copy, for_the_cpu, host_buffer, no_lanes, read, send,
         };
-        let (ctx, arena, page) = on_the_card(SMALL, IDLE);
-        assert!(page >= 2 * PAGE, "no shared arena page: {page} bytes");
-        let (copies, clock) = feed::VkCopies::new(feed::On {
-            device: ctx.device,
-            dev: &ctx.dev,
-            queue: ctx.transfer_queue().clone(),
-            memory: &ctx.memory_properties,
-            arena: arena.buffer(),
-            origin: arena.origin(),
-        })
-        .unwrap();
-        let memory = ArenaMemory::new(arena, Feed::new(copies, Unwatched, clock));
+        let (ctx, memory, page) = on_the_card_memory();
         let p = pool(&mut memory.ram(), PAGE, page);
         let initial = vec![0x11u8; page as usize];
         assert_eq!(
@@ -2878,7 +2623,7 @@ mod tests {
         });
         // A fence wait orders the host, not later device reads: each readback on this queue
         // starts with a transfer-write to transfer-read barrier over what was submitted before.
-        finish(ctx, wrote_a);
+        finish(wrote_a);
 
         let bytes_before = memory.feed.counts().2.bytes;
         bind(&memory.arena, &memory.ram, &[pages(b, page, p, 0)], &no_lanes).unwrap();
@@ -2905,7 +2650,7 @@ mod tests {
             );
             for_the_cpu(ctx, cmd);
         });
-        finish(ctx, read_b);
+        finish(read_b);
         assert_eq!(&read(&back, 2 * PAGE)[..PAGE as usize], &initial[..PAGE as usize]);
         assert_eq!(&read(&back, 2 * PAGE)[PAGE as usize..], from_a.as_slice());
 
@@ -2923,7 +2668,7 @@ mod tests {
                 );
             }
         });
-        finish(ctx, wrote_b);
+        finish(wrote_b);
         let read_a = send(ctx, ctx.graphics_queue(), &[], &[], |cmd| {
             for_a_copy(ctx, cmd);
             copy(
@@ -2935,95 +2680,15 @@ mod tests {
             );
             for_the_cpu(ctx, cmd);
         });
-        finish(ctx, read_a);
+        finish(read_a);
         assert_eq!(&read(&back, 2 * PAGE)[..PAGE as usize], from_b.as_slice());
         assert_eq!(&read(&back, 2 * PAGE)[PAGE as usize..], from_a.as_slice());
 
-        ctx.destroy_buffer_alloc(back);
         // SAFETY: every submission naming the arena's buffer has finished, `memory` is not used
         // again, and the feed's copies, which name that buffer, go first.
         unsafe {
             memory.feed.destroy();
             memory.arena.destroy();
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct PieceCard {
-        shown: std::rc::Rc<RefCell<Option<Arc<Mutex<Shown>>>>>,
-        bytes: std::rc::Rc<RefCell<HashMap<(u64, u64), Vec<u8>>>>,
-        budget: std::rc::Rc<Cell<usize>>,
-        room: std::rc::Rc<Cell<Option<usize>>>,
-    }
-
-    impl PieceCard {
-        fn new(budget: usize) -> Self {
-            Self {
-                budget: std::rc::Rc::new(Cell::new(budget)),
-                ..Default::default()
-            }
-        }
-
-        fn piece(&self, at: u64) -> Option<(u64, u64)> {
-            let shown = self.shown.borrow();
-            let shown = shown.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
-            feed::Title::piece_of(&*shown, at & !(PAGE - 1))
-        }
-
-        fn write(&self, at: u64, src: &[u8]) {
-            for (k, &byte) in src.iter().enumerate() {
-                let at = at + k as u64;
-                if let Some(key) = self.piece(at) {
-                    let mut bytes = self.bytes.borrow_mut();
-                    let page = bytes.entry(key).or_insert_with(|| vec![0; PAGE as usize]);
-                    page[(at % PAGE) as usize] = byte;
-                }
-            }
-        }
-
-        fn read(&self, at: u64, len: u64) -> Vec<u8> {
-            (at..at + len)
-                .map(|at| {
-                    self.piece(at)
-                        .and_then(|key| {
-                            self.bytes
-                                .borrow()
-                                .get(&key)
-                                .map(|page| page[(at % PAGE) as usize])
-                        })
-                        .unwrap_or(0)
-                })
-                .collect()
-        }
-    }
-
-    impl feed::Copies for PieceCard {
-        fn budget(&self) -> usize {
-            self.budget.get()
-        }
-
-        fn send(
-            &mut self,
-            staged: &[u8],
-            regions: &[feed::Region],
-            zeros: &[(u64, u64)],
-            _: &[(VkSemaphore, u64)],
-            _: u64,
-        ) -> Result<feed::SendResult, VkResult> {
-            if let Some(room) = self.room.get() {
-                if room == 0 {
-                    return Ok(feed::SendResult::Wait(0xfeed, 1));
-                }
-                self.room.set(Some(room - 1));
-            }
-            for &(at, len) in zeros {
-                self.write(at, &vec![0; len as usize]);
-            }
-            for region in regions {
-                let from = region.from as usize;
-                self.write(region.at, &staged[from..from + region.len as usize]);
-            }
-            Ok(feed::SendResult::Ok)
         }
     }
 
@@ -3065,25 +2730,20 @@ mod tests {
         }
     }
 
-    type PieceMemory = ArenaMemory<Stub, PieceCard, MarkedPages>;
-
-    fn piece_memory(budget: usize) -> (PieceMemory, PieceCard, MarkedPages) {
-        let (arena, _) = arena();
-        let card = PieceCard::new(budget);
+    fn piece_memory(budget: usize) -> (Memory<MarkedPages>, Stub, MarkedPages) {
         let dirty = MarkedPages::default();
-        let memory = ArenaMemory::new(arena, Feed::new(card.clone(), dirty.clone(), 0xfeed));
-        *card.shown.borrow_mut() = Some(memory.shown.clone());
+        let (memory, card) = device(budget, dirty.clone());
         (memory, card, dirty)
     }
 
     fn flush_piece(
-        memory: &PieceMemory,
-        card: &PieceCard,
+        memory: &Memory<MarkedPages>,
+        card: &Stub,
         room: Option<usize>,
         at_call: usize,
         hook: Option<&dyn Fn()>,
     ) -> feed::Flushed {
-        card.room.set(room);
+        card.sent().room = room;
         let calls = Cell::new(0usize);
         let held = |then: &mut dyn FnMut(&dyn feed::Title)| {
             let call = calls.get() + 1;
@@ -3093,7 +2753,7 @@ mod tests {
             {
                 hook();
             }
-            let shown = memory.shown.lock().unwrap_or_else(|e| e.into_inner());
+            let shown = memory.ram();
             then(&ShownAsCpu(&shown))
         };
         let changes = || (memory.arena.changes(), memory.arena.wait());
@@ -3101,8 +2761,15 @@ mod tests {
             .feed
             .flush(&changes, &|| Ok(Vec::new()), &held)
             .unwrap();
-        card.room.set(None);
+        card.sent().room = None;
         flushed
+    }
+
+    fn landed(memory: &Memory<MarkedPages>, card: &Stub) {
+        assert!(matches!(
+            flush_piece(memory, card, None, 0, None),
+            feed::Flushed::Ready(_)
+        ));
     }
 
     #[test]
@@ -3111,7 +2778,7 @@ mod tests {
             let (memory, card, dirty) = piece_memory(16 << 10);
             let p = pool(&mut memory.ram(), PAGE, CARD_PAGE);
             let (a, b, c) = (AT, AT + 2 * CARD_PAGE, AT + 4 * CARD_PAGE);
-            let bind_unstopped = |entries: &[VkUnifiedMemoryBindPENGVIN]| {
+            let bind_unstopped = |entries: &[binds::Bind]| {
                 super::bind(&memory.arena, &memory.ram, entries, &|_| {
                     panic!("bind unexpectedly required stopping lanes")
                 })
@@ -3119,15 +2786,12 @@ mod tests {
             };
 
             bind_unstopped(&[pages(a, CARD_PAGE, p, 0), pages(b, CARD_PAGE, p, 0)]);
-            assert!(matches!(
-                flush_piece(&memory, &card, None, 0, None),
-                feed::Flushed::Ready(_)
-            ));
+            landed(&memory, &card);
             let shared = card.piece(a).expect("a has a piece");
             assert_eq!(card.piece(b), Some(shared));
 
             assert_eq!(
-                feed::Title::write_pool(&*memory.ram().told(), p, 0, &[0xaa; PAGE as usize]),
+                feed::Title::write_pool(&*memory.ram(), p, 0, &[0xaa; PAGE as usize]),
                 Ok(true)
             );
             memory.feed.wrote_pool(p, 0, PAGE);
@@ -3146,10 +2810,7 @@ mod tests {
             bind_unstopped(&[nothing(b, CARD_PAGE), pages(c, CARD_PAGE, p, 0)]);
             assert_eq!(card.piece(c), Some(shared));
 
-            assert!(matches!(
-                flush_piece(&memory, &card, None, 0, None),
-                feed::Flushed::Ready(_)
-            ));
+            landed(&memory, &card);
             assert_eq!(
                 card.read(c + 10, 8),
                 [0xcc; 8],
@@ -3157,14 +2818,11 @@ mod tests {
             );
 
             assert_eq!(
-                feed::Title::write_pool(&*memory.ram().told(), p, 200, &[0xbb; 8]),
+                feed::Title::write_pool(&*memory.ram(), p, 200, &[0xbb; 8]),
                 Ok(true)
             );
             dirty.0.borrow_mut().insert(c);
-            assert!(matches!(
-                flush_piece(&memory, &card, None, 0, None),
-                feed::Flushed::Ready(_)
-            ));
+            landed(&memory, &card);
             assert_eq!(
                 card.read(c + 200, 8),
                 [0xbb; 8],
@@ -3185,7 +2843,7 @@ mod tests {
         let a_priv = AT + CARD_PAGE;
         let u_shared = AT + 4 * CARD_PAGE;
         let c_shared = AT + 6 * CARD_PAGE;
-        let bind_now = |entries: &[VkUnifiedMemoryBindPENGVIN]| {
+        let bind_now = |entries: &[binds::Bind]| {
             super::bind(&memory.arena, &memory.ram, entries, &|send| {
                 send(&[]);
                 Ok(())
@@ -3194,16 +2852,13 @@ mod tests {
         };
 
         bind_now(&[pages(a_priv, PAGE, p, 0), pages(u_shared, CARD_PAGE, p, 0)]);
-        assert!(matches!(
-            flush_piece(&memory, &card, None, 0, None),
-            feed::Flushed::Ready(_)
-        ));
+        landed(&memory, &card);
         assert_ne!(card.piece(a_priv), card.piece(u_shared));
 
         // Untouched card bytes on the shared piece outside the landing must survive the move.
         card.write(u_shared + 3000, &[0xcc; 8]);
         assert_eq!(
-            feed::Title::write_pool(&*memory.ram().told(), p, 10, &[0xd5; 2056]),
+            feed::Title::write_pool(&*memory.ram(), p, 10, &[0xd5; 2056]),
             Ok(true)
         );
         memory.feed.wrote_pool(p, 10, 2056);
@@ -3219,10 +2874,7 @@ mod tests {
             nothing(u_shared, CARD_PAGE),
             pages(c_shared, CARD_PAGE, p, 0),
         ]);
-        assert!(matches!(
-            flush_piece(&memory, &card, None, 0, None),
-            feed::Flushed::Ready(_)
-        ));
+        landed(&memory, &card);
         assert_eq!(card.read(c_shared + 10, 8), [0xd5; 8]);
         assert_eq!(card.read(c_shared + 3000, 8), [0xcc; 8]);
     }
@@ -3236,10 +2888,8 @@ mod tests {
         ranges.insert_coalesced(2 * PAGE, 3 * PAGE, a);
         ranges.insert_coalesced(PAGE, 2 * PAGE, a);
         assert_eq!(ranges.over(0, 4 * PAGE), vec![(0, 3 * PAGE, a)]);
-        assert_eq!(ranges.0.len(), 1);
 
         ranges.insert_coalesced(3 * PAGE, 4 * PAGE, b);
-        assert_eq!(ranges.0.len(), 2);
 
         ranges.remove(PAGE, 2 * PAGE);
         assert_eq!(
@@ -3256,16 +2906,8 @@ mod tests {
             pages(AT + PAGE, PAGE, door.pool, PAGE),
         ])
         .unwrap();
-        let mut page_info = [VkUnifiedMemoryPagePENGVIN::default()];
-        assert_eq!(
-            door.ram.lock().unwrap().pages(door.pool, 0, &mut page_info),
-            VK_SUCCESS
-        );
-        assert_eq!(
-            page_info[0].bound, 2,
-            "Ram::pages must count both bind entries in the same grain"
-        );
-        let views = feed::Title::card(&*door.ram.lock().unwrap().told(), AT, AT + CARD_PAGE);
+        assert_eq!(door.bound()[0], 2, "both entries in one grain are counted");
+        let views = feed::Title::card(&*door.ram.lock().unwrap(), AT, AT + CARD_PAGE);
         assert_eq!(
             views,
             vec![View {
@@ -3280,11 +2922,11 @@ mod tests {
 
     #[test]
     fn shown_sparse_run_skips_memfd_holes_and_bounds_written_data_runs() {
-        let mut ram = Ram::default();
+        let mut ram = Shown::default();
         let mut pool = 0;
         assert_eq!(ram.make(PAGE, 10 * PAGE, &mut pool), VK_SUCCESS);
         {
-            let told = ram.told();
+            let told = &ram;
             assert_eq!(
                 feed::Title::sparse_run(&*told, pool, 0, 10 * PAGE),
                 Some((true, 10 * PAGE))

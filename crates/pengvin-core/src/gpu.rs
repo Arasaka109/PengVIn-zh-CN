@@ -1,3 +1,7 @@
+pub mod phase;
+pub mod shadows;
+pub mod streamed;
+
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct Gpu {

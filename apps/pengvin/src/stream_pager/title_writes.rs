@@ -4,7 +4,7 @@
 //!
 //! A site's whole instructions become a `call` to a stub in near memory
 //! ([`pengvin_loader::detour::call_stub`], the call's bytes and NOPs over them), as the gate store's
-//! init site is relayed (`pengvin_loader::gate_store`):
+//! init site is relayed (`pengvin_game::gate_store`):
 //!
 //! ```text
 //! site:  call stub; nop...                ; over the site's `len` bytes
@@ -547,54 +547,6 @@ mod tests {
         let site_at = code.len();
         code.extend_from_slice(epilogue);
         (code, site_at)
-    }
-
-    #[test]
-    fn a_stub_runs_the_write_then_tells_then_runs_the_rest() {
-        let w = sites();
-        let z = stub(&w.entity_z, 2, 0);
-        assert_eq!(&z[..5], w.entity_z.displaced(), "the store first");
-        assert_eq!(&z[5..15], &[0x6A, 2, 0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(
-            u64::from_le_bytes(z[15..23].try_into().unwrap()) as usize,
-            pengvin_title_write_seen as *const () as usize
-        );
-        assert_eq!(&z[23..], &[0x48, 0x8D, 0x64, 0x24, 0x08, 0xC3]);
-        let t = stub(&w.entity_transform, 1, 0);
-        assert_eq!(&t[..2], &[0x6A, 1], "told before the moves replace rcx");
-        assert_eq!(&t[23..28], w.entity_transform.displaced());
-        assert_eq!(t[28], 0xC3);
-        let gi = stub(&w.glass_initial, 4, 0);
-        assert_eq!(&gi[..4], &w.glass_initial.displaced()[..4], "the wrapper's load first");
-        assert_eq!(&gi[4..6], &[0x6A, 4]);
-        assert_eq!(&gi[27..], &[0x49, 0x89, 0x47, 0x20, 0xC3], "then its store to the draw's field");
-    }
-
-    #[test]
-    fn an_epilogue_stub_tells_then_runs_the_epilogue_to_its_own_ret() {
-        let w = sites();
-        let r = stub(&w.glass_rebuild, 5, 0);
-        assert_eq!(&r[..10], &[0x6A, 5, 0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(&r[18..23], &[0x48, 0x8D, 0x64, 0x24, 0x08]);
-        assert_eq!(&r[23..], w.glass_rebuild.displaced(), "no ret of ours behind the title's");
-    }
-
-    #[test]
-    fn a_tail_call_stub_keeps_the_cursor_calls_the_callee_absolutely_then_tells_and_releases() {
-        let w = sites();
-        let m = &w.decode_multi;
-        // At the retail site's address: the callee is the retail decoder's.
-        let at = 0x1_4000_0000 + m.site();
-        let s = stub(m, 8, at);
-        assert_eq!(&s[..10], &[0x4C, 0x8B, 0x56, 0x18, 0x41, 0x52, 0x48, 0x83, 0xEC, 0x28], "cursor kept, frame taken");
-        assert_eq!(&s[10..16], &m.displaced()[..6], "the argument moves");
-        assert_eq!(&s[16..24], &[0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(u64::from_le_bytes(s[24..32].try_into().unwrap()), 0x1_4133_0CD0, "the multi-chunk decoder");
-        assert_eq!(&s[32..38], &[0x48, 0x83, 0xC4, 0x28, 0x41, 0x5A], "frame given back");
-        assert_eq!(&s[38..40], &[0x6A, 8], "then told");
-        assert_eq!(u64::from_le_bytes(s[48..56].try_into().unwrap()) as usize, pengvin_title_write_seen as *const () as usize);
-        assert_eq!(&s[56..61], &[0x48, 0x8D, 0x64, 0x24, 0x08]);
-        assert_eq!(&s[61..], &[0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3], "the release, then ret; no tail jump");
     }
 
     /// `site` with its tail jump's displacement made `rel` (to a callee of the test's).

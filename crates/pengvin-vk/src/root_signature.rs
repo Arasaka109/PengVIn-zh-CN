@@ -1,3 +1,5 @@
+use bytemuck::{Pod, Zeroable};
+
 pub const VERSION_1_0: u32 = 1;
 pub const VERSION_1_1: u32 = 2;
 pub const VERSION_1_2: u32 = 3;
@@ -19,7 +21,17 @@ pub const V10_DEFAULT_RANGE_FLAGS: u32 = 0x1 | 0x2;
 pub const V10_DEFAULT_DESCRIPTOR_FLAGS: u32 = 0x2;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorRange {
+    pub range_type: u32,
+    pub num_descriptors: u32,
+    pub base_shader_register: u32,
+    pub register_space: u32,
+    pub offset_in_descriptors_from_table_start: u32,
+}
+
+#[repr(C)]
+#[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DescriptorRange1 {
     pub range_type: u32,
     pub num_descriptors: u32,
@@ -30,7 +42,7 @@ pub struct DescriptorRange1 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootConstants {
     pub shader_register: u32,
     pub register_space: u32,
@@ -38,7 +50,7 @@ pub struct RootConstants {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootDescriptor1 {
     pub shader_register: u32,
     pub register_space: u32,
@@ -46,7 +58,25 @@ pub struct RootDescriptor1 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq)]
+pub struct StaticSamplerDesc {
+    pub filter: u32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub mip_lod_bias: f32,
+    pub max_anisotropy: u32,
+    pub comparison_func: u32,
+    pub border_color: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub shader_register: u32,
+    pub register_space: u32,
+    pub shader_visibility: u32,
+}
+
+#[repr(C)]
+#[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq)]
 pub struct StaticSamplerDesc1 {
     pub filter: u32,
     pub address_u: u32,
@@ -89,10 +119,8 @@ pub struct ParsedRootSignature {
     pub flags: u32,
 }
 
-fn read_u32(data: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    data.get(at..end)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
+    record(data, at)
 }
 
 fn extract_rts0_strict(data: &[u8]) -> Option<&[u8]> {
@@ -124,129 +152,132 @@ fn extract_rts0_strict(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-pub fn parse_dxbc_rts0(blob: &[u8]) -> Option<ParsedRootSignature> {
-    let r = extract_rts0_strict(blob)?;
-    if r.len() < 24 {
-        return None;
+fn record<T: Pod>(data: &[u8], at: usize) -> Option<T> {
+    Some(bytemuck::pod_read_unaligned(
+        data.get(at..at.checked_add(size_of::<T>())?)?,
+    ))
+}
+
+fn records<T: Pod>(
+    data: &[u8],
+    at: u32,
+    count: u32,
+) -> Option<impl ExactSizeIterator<Item = T> + '_> {
+    let start = if count == 0 { 0 } else { at as usize };
+    let bytes = (count as usize).checked_mul(size_of::<T>())?;
+    let data = data.get(start..start.checked_add(bytes)?)?;
+    Some(
+        data.chunks_exact(size_of::<T>())
+            .map(bytemuck::pod_read_unaligned),
+    )
+}
+
+impl From<DescriptorRange> for DescriptorRange1 {
+    fn from(r: DescriptorRange) -> Self {
+        Self {
+            range_type: r.range_type,
+            num_descriptors: r.num_descriptors,
+            base_shader_register: r.base_shader_register,
+            register_space: r.register_space,
+            flags: V10_DEFAULT_RANGE_FLAGS,
+            offset_in_descriptors_from_table_start: r.offset_in_descriptors_from_table_start,
+        }
     }
-    let version = read_u32(r, 0)?;
+}
+
+impl From<DescriptorRange1> for DescriptorRange {
+    fn from(r: DescriptorRange1) -> Self {
+        Self {
+            range_type: r.range_type,
+            num_descriptors: r.num_descriptors,
+            base_shader_register: r.base_shader_register,
+            register_space: r.register_space,
+            offset_in_descriptors_from_table_start: r.offset_in_descriptors_from_table_start,
+        }
+    }
+}
+
+pub fn table_ranges(
+    data: &[u8],
+    at: usize,
+    version: u32,
+) -> Option<impl Iterator<Item = Option<DescriptorRange1>> + '_> {
+    let [count, offset] = record::<[u32; 2]>(data, at)?;
+    let start = offset as usize;
+    Some((0..count as usize).map(move |index| {
+        if version == VERSION_1_0 {
+            record::<DescriptorRange>(data, start + index * size_of::<DescriptorRange>())
+                .map(Into::into)
+        } else {
+            record(data, start + index * size_of::<DescriptorRange1>())
+        }
+    }))
+}
+
+pub fn parse_dxbc_rts0(blob: &[u8]) -> Option<ParsedRootSignature> {
+    let data = extract_rts0_strict(blob)?;
+    let [version, count, params, sampler_count, sampler_at, flags] = record::<[u32; 6]>(data, 0)?;
     if !version_supported(version) {
         return None;
     }
-    let param_count = read_u32(r, 4)? as usize;
-    let param_off = read_u32(r, 8)? as usize;
-    let sampler_count = read_u32(r, 12)? as usize;
-    let sampler_off = read_u32(r, 16)? as usize;
-    let flags = read_u32(r, 20)?;
-
-    if param_count > 0 && param_off.checked_add(param_count.checked_mul(12)?)? > r.len() {
-        return None;
-    }
-    let mut parameters = Vec::with_capacity(param_count);
-    for i in 0..param_count {
-        let base = param_off + 12 * i;
-        let kind = read_u32(r, base)?;
-        let visibility = read_u32(r, base + 4)?;
-        let data_off = read_u32(r, base + 8)? as usize;
+    let params = records::<[u32; 3]>(data, params, count)?;
+    let mut parameters = Vec::with_capacity(params.len());
+    for [kind, visibility, offset] in params {
+        let at = offset as usize;
         let body = match kind {
             PARAM_DESCRIPTOR_TABLE => {
-                let range_count = read_u32(r, data_off)? as usize;
-                let range_off = read_u32(r, data_off + 4)? as usize;
-                let stride = if version == VERSION_1_0 { 20 } else { 24 };
-                if range_count > 0
-                    && range_off.checked_add(range_count.checked_mul(stride)?)? > r.len()
-                {
-                    return None;
-                }
-                let mut ranges = Vec::with_capacity(range_count);
-                for j in 0..range_count {
-                    let at = range_off + stride * j;
-                    let range_type = read_u32(r, at)?;
-                    if range_type > RANGE_SAMPLER {
-                        return None;
-                    }
-                    let num_descriptors = read_u32(r, at + 4)?;
-                    let base_shader_register = read_u32(r, at + 8)?;
-                    let register_space = read_u32(r, at + 12)?;
-                    let (range_flags, offset_in_descriptors_from_table_start) =
-                        if version == VERSION_1_0 {
-                            (V10_DEFAULT_RANGE_FLAGS, read_u32(r, at + 16)?)
-                        } else {
-                            (read_u32(r, at + 16)?, read_u32(r, at + 20)?)
-                        };
-                    ranges.push(DescriptorRange1 {
-                        range_type,
-                        num_descriptors,
-                        base_shader_register,
-                        register_space,
-                        flags: range_flags,
-                        offset_in_descriptors_from_table_start,
-                    });
-                }
+                let ranges = table_ranges(data, at, version)?
+                    .map(|r| r.filter(|r| r.range_type <= RANGE_SAMPLER))
+                    .collect::<Option<_>>()?;
                 ParsedParam::Table(ranges)
             }
-            PARAM_32BIT_CONSTANTS => ParsedParam::Constants(RootConstants {
-                shader_register: read_u32(r, data_off)?,
-                register_space: read_u32(r, data_off + 4)?,
-                num_32bit_values: read_u32(r, data_off + 8)?,
-            }),
+            PARAM_32BIT_CONSTANTS => ParsedParam::Constants(record(data, at)?),
             PARAM_CBV | PARAM_SRV | PARAM_UAV => {
-                let shader_register = read_u32(r, data_off)?;
-                let register_space = read_u32(r, data_off + 4)?;
-                let desc_flags = if version == VERSION_1_0 {
-                    V10_DEFAULT_DESCRIPTOR_FLAGS
-                } else {
-                    read_u32(r, data_off + 8)?
-                };
-                ParsedParam::Descriptor {
-                    kind,
-                    desc: RootDescriptor1 {
+                let desc = if version == VERSION_1_0 {
+                    let [shader_register, register_space] = record::<[u32; 2]>(data, at)?;
+                    RootDescriptor1 {
                         shader_register,
                         register_space,
-                        flags: desc_flags,
-                    },
-                }
+                        flags: V10_DEFAULT_DESCRIPTOR_FLAGS,
+                    }
+                } else {
+                    record(data, at)?
+                };
+                ParsedParam::Descriptor { kind, desc }
             }
             _ => return None,
         };
         parameters.push(ParsedParameter { visibility, body });
     }
-
-    let sampler_stride = if version == VERSION_1_2 { 56 } else { 52 };
-    if sampler_count > 0
-        && sampler_off.checked_add(sampler_count.checked_mul(sampler_stride)?)? > r.len()
-    {
-        return None;
-    }
-    let mut samplers = Vec::with_capacity(sampler_count);
-    for i in 0..sampler_count {
-        let at = sampler_off + sampler_stride * i;
-        samplers.push(StaticSamplerDesc1 {
-            filter: read_u32(r, at)?,
-            address_u: read_u32(r, at + 4)?,
-            address_v: read_u32(r, at + 8)?,
-            address_w: read_u32(r, at + 12)?,
-            mip_lod_bias: f32::from_bits(read_u32(r, at + 16)?),
-            max_anisotropy: read_u32(r, at + 20)?,
-            comparison_func: read_u32(r, at + 24)?,
-            border_color: read_u32(r, at + 28)?,
-            min_lod: f32::from_bits(read_u32(r, at + 32)?),
-            max_lod: f32::from_bits(read_u32(r, at + 36)?),
-            shader_register: read_u32(r, at + 40)?,
-            register_space: read_u32(r, at + 44)?,
-            shader_visibility: read_u32(r, at + 48)?,
-            flags: if version == VERSION_1_2 {
-                read_u32(r, at + 52)?
-            } else {
-                0
-            },
-        });
-    }
-
+    let samplers = if version == VERSION_1_2 {
+        records(data, sampler_at, sampler_count)?.collect()
+    } else {
+        records::<StaticSamplerDesc>(data, sampler_at, sampler_count)?
+            .map(StaticSamplerDesc1::from)
+            .collect()
+    };
     Some(ParsedRootSignature {
         version,
         parameters,
         samplers,
         flags,
     })
+}
+
+const _: () =
+    assert!(std::mem::offset_of!(StaticSamplerDesc1, flags) == size_of::<StaticSamplerDesc>());
+
+impl From<StaticSamplerDesc> for StaticSamplerDesc1 {
+    fn from(desc: StaticSamplerDesc) -> Self {
+        let mut value = Self::zeroed();
+        bytemuck::bytes_of_mut(&mut value)[..size_of::<StaticSamplerDesc>()]
+            .copy_from_slice(bytemuck::bytes_of(&desc));
+        value
+    }
+}
+
+impl From<StaticSamplerDesc1> for StaticSamplerDesc {
+    fn from(desc: StaticSamplerDesc1) -> Self {
+        bytemuck::pod_read_unaligned(&bytemuck::bytes_of(&desc)[..size_of::<Self>()])
+    }
 }

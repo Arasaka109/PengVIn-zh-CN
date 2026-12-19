@@ -1,16 +1,15 @@
 //! Generic external add-on tab tests: hidden unless an add-on is loaded, enabled, and passes its gate;
-//! lists only the edited body's items in registered category order. Skipped when system fonts are missing.
+//! lists only the edited body's items in registered category order.
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
 use cac_core::addon::{AddonItem, AddonTab};
 use cac_core::minor_facts::{CHILD_ITEMS, CHILD_MODELS};
 use cac_core::models::{JASON_KEY, LUCIA_KEY};
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input, Key, Tab};
+use cac_ui::app::{Hit, App, Input, Key, Tab};
 use cac_ui::canvas::Canvas;
-use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
 
 const CATALOG: &str = "1\tU\tShirts\tAlpha Shirt\n2\tF\tPants\tJeans\n";
 const PRESET_A: u32 = 0xfffe_0a01;
@@ -69,31 +68,22 @@ fn register_sample_addon() {
     });
 }
 
-fn rig(body: Gender, start: &[u32]) -> Option<(App, Canvas)> {
+fn rig(body: Gender, start: &[u32]) -> (App, Canvas) {
     register_sample_addon();
-    let tx = Text::load_system().ok()?;
     let mut c = Catalog::from_tsv(CATALOG).unwrap();
     cac_core::addon::add_to_catalog(&mut c);
-    let mut backend = MockBackend::new(Arc::new(c), start, body);
-    backend.game_mut().slow = false;
-    Some((App::new(Box::new(backend), tx, body), Canvas::new(1920, 1080)))
-}
-
-fn frames(app: &mut App, cv: &mut Canvas, n: usize) {
-    for _ in 0..n {
-        app.frame(&Input { dt_ms: 16, ..Input::default() }, cv);
-    }
+    (start_app(c, start, body), Canvas::new(1920, 1080))
 }
 
 fn click_tab(app: &mut App, cv: &mut Canvas, t: Tab) {
-    let p = app.tab_pos(t);
+    let p = app.pos(Hit::Tab(t)).unwrap();
     app.frame(&Input { mouse: Some(p), dt_ms: 16, ..Input::default() }, cv);
     app.frame(&Input { mouse: Some(p), click: true, dt_ms: 16, ..Input::default() }, cv);
     frames(app, cv, 3);
 }
 
 fn click_all(app: &mut App, cv: &mut Canvas) {
-    let p = app.chip_pos("All").expect("All chip");
+    let p = app.pos(app.chip_named("All")).expect("All chip");
     app.frame(&Input { mouse: Some(p), dt_ms: 16, ..Input::default() }, cv);
     app.frame(&Input { mouse: Some(p), click: true, dt_ms: 16, ..Input::default() }, cv);
     frames(app, cv, 3);
@@ -107,7 +97,7 @@ fn names(app: &App) -> Vec<String> {
 
 #[test]
 fn hidden_by_default_and_without_model() {
-    let Some((mut app, mut cv)) = rig(Gender::Female, &[]) else { return };
+    let (mut app, mut cv) = rig(Gender::Female, &[]);
     frames(&mut app, &mut cv, 2);
     assert!(!app.tab_shown(Tab::Addon), "off by default");
     click_tab(&mut app, &mut cv, Tab::Addon);
@@ -122,7 +112,7 @@ fn hidden_by_default_and_without_model() {
 
 #[test]
 fn addon_tab_filters_by_body_and_gate() {
-    let Some((mut app, mut cv)) = rig(Gender::Female, &[]) else { return };
+    let (mut app, mut cv) = rig(Gender::Female, &[]);
     app.set_addon(true);
     app.set_addon_model(Some(LUCIA_KEY));
     frames(&mut app, &mut cv, 2);
@@ -132,13 +122,13 @@ fn addon_tab_filters_by_body_and_gate() {
     click_all(&mut app, &mut cv);
     assert_eq!(names(&app), vec!["Female Badge", "Preset Alpha"]);
     for chip in ["Presets", "Props"] {
-        assert!(app.chip_pos(chip).is_some(), "chip {chip}");
+        assert!(app.pos(app.chip_named(chip)).is_some(), "chip {chip}");
     }
     app.set_addon_model(Some(CHILD_MODELS[0]));
     assert!(!app.tab_shown(Tab::Addon));
     assert_eq!(app.tab, Tab::Character);
 
-    let Some((mut app_m, mut cv_m)) = rig(Gender::Male, &[]) else { return };
+    let (mut app_m, mut cv_m) = rig(Gender::Male, &[]);
     app_m.set_addon(true);
     app_m.set_addon_model(Some(JASON_KEY));
     frames(&mut app_m, &mut cv_m, 2);

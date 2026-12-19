@@ -49,7 +49,6 @@ const NODE: usize = 0x400;
 const MAX_SEEN: usize = 4000;
 
 static ON: AtomicBool = AtomicBool::new(false);
-static UNLOADED: AtomicBool = AtomicBool::new(false);
 static NEXT_MS: AtomicU64 = AtomicU64::new(0);
 static CFG: Mutex<Option<Config>> = Mutex::new(None);
 static DATA: OnceLock<Option<Data>> = OnceLock::new();
@@ -774,7 +773,7 @@ pub fn tick() {
         reset_state(st);
     }
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = crate::target::status().copy;
     // Player uses PLAYER_BODY; preview copy uses edited_body() (follows PLAYER_BODY unless another target is edited).
     // A ped whose body is not known never gets a patch.
     let player_rig = Rig::of_body(match crate::probe_logic::PLAYER_BODY.load(Relaxed) {
@@ -1315,31 +1314,4 @@ fn reset_state(st: &mut State) {
     st.last_chest_sig = u64::MAX;
     st.mix_cache.clear();
     st.rig_sig = 0;
-}
-
-/// Unload: originals back where our bytes still are (try_lock, no heap alloc or logging under loader lock).
-pub fn unload() {
-    ON.store(false, Relaxed);
-    if UNLOADED.swap(true, AcqRel) {
-        return;
-    }
-    if let Ok(st) = STATE.try_lock() {
-        for o in &st.ours {
-            if holds(o.at, &o.put) {
-                let _ = crate::mem::write_bytes(o.at, &o.orig);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod slow_pass_tests {
-    use super::*;
-
-    #[test]
-    fn a_quick_pass_logs_nothing_and_a_slow_one_names_its_long_phases() {
-        assert_eq!(slow_pass_line(SLOW_PASS_US - 1, &[("walk_models", 49_000)]), None);
-        let l = slow_pass_line(2_097_000, &[("twins", 200), ("walk_models", 1_900_000), ("maps", 1_000)]).unwrap();
-        assert_eq!(l, "mesh_patch: slow pass 2097 ms: walk_models 1900 ms maps 1 ms");
-    }
 }

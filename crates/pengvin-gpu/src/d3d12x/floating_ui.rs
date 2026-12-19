@@ -72,7 +72,7 @@ pub(super) fn draw(
         && viewport.width == image.width as f32
         && viewport.height.abs() == image.height as f32;
     let inset = if screen_space {
-        pengvin_loader::ultrawide::hud_inset(image.width, image.height)
+        crate::frame::hud_inset(image.width, image.height)
     } else {
         None
     };

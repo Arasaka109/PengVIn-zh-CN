@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ pub(super) use native::{minigame_stick, read, read_native, release_preview, samp
 
 /// Only once the runtime has started RICO on the title: the title subscribes nothing to its keyboard, so without RICO's relay no key reaches it.
 pub(super) fn native_input() -> bool {
-    pengvin_loader::keyboard_events::started()
+    rico::keyboard_events::started()
 }
 
 pub(super) fn sensitivity() -> f32 {
@@ -20,8 +20,8 @@ pub(super) fn sensitivity() -> f32 {
 }
 
 fn aiming() -> bool {
-    if pengvin_loader::rico_enabled() {
-        return pengvin_loader::turn::aiming_now();
+    if rico::enabled() {
+        return rico::turn::aiming_now();
     }
     right_button_down()
 }
@@ -113,7 +113,7 @@ impl Motion {
 pub(super) fn menu_mouse_step() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !pengvin_loader::rico_enabled() || rico::settings::settings().rico.menu_mouse_step
+        !rico::enabled() || rico::settings::settings().rico.menu_mouse_step
     })
 }
 
@@ -279,15 +279,11 @@ static DRIVING: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(true);
 
 fn in_wheel() -> bool {
-    pengvin_loader::keyboard_events::IN_WHEEL.load(Relaxed)
-}
-
-fn aiming_cue() -> bool {
-    pengvin_loader::keyboard_events::CUE_AIM_ACTIVE.load(Relaxed)
+    rico::keyboard_events::capture().wheel
 }
 
 fn in_minigame() -> bool {
-    pengvin_loader::keyboard_events::IN_MINIGAME.load(Relaxed)
+    rico::keyboard_events::capture().minigame()
 }
 
 const MINIGAME_COUNTS: f32 = 400.0;
@@ -315,7 +311,7 @@ fn wheel_slot_stick(pointer: (f32, f32)) -> (f32, f32) {
 }
 
 fn wheel_units(width: f32, height: f32) -> (f32, f32, f32) {
-    wheel_layout(width, height, pengvin_loader::ultrawide::live_output_aspect())
+    wheel_layout(width, height, pengvin_game::ultrawide::live_output_aspect())
 }
 
 fn wheel_layout(width: f32, height: f32, aspect: Option<f32>) -> (f32, f32, f32) {
@@ -329,18 +325,16 @@ fn wheel_layout(width: f32, height: f32, aspect: Option<f32>) -> (f32, f32, f32)
 }
 
 fn route_motion(minigame: &mut Option<(f32, f32)>, dx: f32, dy: f32) {
-    if in_minigame() {
+    let route = rico::keyboard_events::capture();
+    if route.minigame() {
         let (x, y) = minigame.unwrap_or_default();
         *minigame = Some(within_circle(
             x + dx / MINIGAME_COUNTS,
             y - dy / MINIGAME_COUNTS,
         ));
-    } else if !in_wheel()
-        && (!pengvin_loader::keyboard_events::IN_MENU.load(Relaxed)
-            || pengvin_loader::keyboard_events::IN_FREE_MOVE.load(Relaxed))
-    {
-        pengvin_loader::turn::feed(
-            if aiming_cue() { 0.0 } else { dx },
+    } else if !route.wheel && (!route.menu || route.free_move) {
+        rico::turn::feed(
+            if route.cue { 0.0 } else { dx },
             dy,
             sensitivity(),
             crate::settings::settings().mouse_aim_sensitivity.get(),
@@ -447,8 +441,9 @@ pub(super) fn menu_stick(map: bool, preview: bool, step: bool, [x, y]: [f32; 2])
 }
 
 fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
-    if pengvin_loader::turn::owns_mouse() && !pengvin_loader::keyboard_events::IN_MENU.load(Relaxed) && !in_wheel() {
-        if aiming_cue() {
+    let route = rico::keyboard_events::capture();
+    if rico::turn::owns_mouse() && !route.menu && !route.wheel {
+        if route.cue {
             // Only horizontal motion belongs to the cue. Vertical motion still goes to look.
             motion.pending[1] = 0.0;
             motion.velocity[1] = 0.0;
@@ -466,17 +461,13 @@ fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
     }
     let [right_x, right_y] = motion.sample_frame(Instant::now(), sensitivity());
     if native_input() {
-        let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Relaxed);
-        let in_map = pengvin_loader::keyboard_events::IN_MAP.load(Relaxed);
-        let in_wheel = pengvin_loader::keyboard_events::IN_WHEEL.load(Relaxed);
         let mut pad = base;
-        if in_wheel {
+        if route.wheel {
             return pad;
         }
-        if in_menu {
-            let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Relaxed);
+        if route.menu {
             let x = motion.preview.as_ref().map_or(right_x, Preview::stick);
-            return menu_stick(in_map, preview, menu_mouse_step(), [x, right_y])
+            return menu_stick(route.map, route.preview, menu_mouse_step(), [x, right_y])
                 .map_or(base, |stick| merged(base, stick));
         }
         // Never clobber an active physical gamepad's right stick with zero mouse delta.

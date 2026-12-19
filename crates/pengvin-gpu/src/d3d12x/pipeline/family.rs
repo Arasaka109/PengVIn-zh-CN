@@ -13,17 +13,23 @@ use super::{
     StageSize, VK_SHADER_STAGE_COMPUTE_BIT, Why, backend, compute_key, compute_options,
     compute_stage_input, objects, store_objects,
 };
-use crate::d3d12x::native;
+use super::{Program, Recipe};
 
 const MAX_WORDS: usize = 620_000;
 
-pub(super) fn eligible(code: &[u8], opts: &ShaderOptions) -> bool {
-    opts.target.nvidia_shapes
-        && opts.stage == ShaderStage::Compute
+pub(super) fn eligible(recipe: &Recipe<'_>) -> bool {
+    let opts = &recipe.options;
+    opts.stage == ShaderStage::Compute
         && !opts.wave64
         && opts.workgroup_size == [32, 1, 1]
         && !opts.dispatch_threads
         && opts.variants.is_none()
+        && ordinary(recipe)
+}
+
+pub(super) fn ordinary(recipe: &Recipe<'_>) -> bool {
+    let opts = &recipe.options;
+    opts.target.nvidia_shapes
         && opts.probe.is_none()
         && opts.harness.is_none()
         && opts.card_check.is_none()
@@ -31,8 +37,7 @@ pub(super) fn eligible(code: &[u8], opts: &ShaderOptions) -> bool {
         && opts.rq_part_off.is_none()
         && !opts.long_sun_depth
         && !opts.separate_sun_depth
-        && native::select(code, opts).is_none()
-        && !native::needs_low_gi_fix(code, opts)
+        && matches!(recipe.program, Program::Title)
 }
 
 fn candidate(cs: &NativeProgram) -> Option<(&[u8], ShaderOptions)> {
@@ -42,8 +47,8 @@ fn candidate(cs: &NativeProgram) -> Option<(&[u8], ShaderOptions)> {
     }
     let code = &cs.code;
     let prefix = resolve_prefix(code)?;
-    let opts = backend::shader_options(code, &compute_options(cs, false), false);
-    eligible(code, &opts).then_some((prefix, opts))
+    let recipe = Recipe::resolve(code.as_slice(), cs.stage, compute_options(cs, false));
+    eligible(&recipe).then_some((prefix, recipe.options))
 }
 
 pub(crate) fn family_candidate(cs: &NativeProgram) -> Option<[u8; 32]> {
@@ -153,21 +158,8 @@ fn build(members: &[&NativeProgram]) -> Result<Built, Why> {
             programs(members)
         )
     });
-    let spirv = Arc::new(Ok(words));
-    let (object, made) = objects::stage(
-        vk,
-        &family.input,
-        &|key| vk.stored_object(key),
-        &|_| None,
-        &|| Arc::clone(&spirv),
-    )
-    .map_err(Why::Driver)?;
-    let stage = MadeStage {
-        object,
-        made,
-        took: started.elapsed(),
-        program: program_id(&members[0].code),
-    };
+    let stage = family_object(vk, &family.input, words, program_id(&members[0].code), started)?;
+    let made = stage.made;
     store_objects(vk, &[stage]).map_err(|why| {
         tracing::warn!(%why, "a compute family binary was not stored");
         Why::NotStored("a compute family binary was not stored")
@@ -213,7 +205,7 @@ pub(crate) fn keep_pixel_family(
         .pixel_family(inputs, &words, &table, layout)
         .map_err(|error| Why::Translation(error.to_string()))?;
     drop(table);
-    let stage = graphics_object(vk, &family.input, words, program, started)?;
+    let stage = family_object(vk, &family.input, words, program, started)?;
     store_objects(vk, &[stage])
         .map_err(|_| Why::NotStored("a pixel family binary was not stored"))?;
     vk.store_pixel_family(&family)
@@ -236,14 +228,14 @@ pub(crate) fn keep_mesh_family(
         .mesh_family(inputs, &words, &table)
         .map_err(|error| Why::Translation(error.to_string()))?;
     drop(table);
-    let stage = graphics_object(vk, &family.input, words, program, started)?;
+    let stage = family_object(vk, &family.input, words, program, started)?;
     store_objects(vk, &[stage])
         .map_err(|_| Why::NotStored("a mesh family binary was not stored"))?;
     vk.store_mesh_family(&family)
         .map_err(|_| Why::NotStored("a mesh family table or alias was not stored"))
 }
 
-fn graphics_object(
+fn family_object(
     vk: &backend::VkBackend,
     input: &StageInput,
     words: Vec<u32>,
@@ -326,9 +318,7 @@ impl Binding {
 
     pub(super) fn specialize_compute(self: &Arc<Self>, program: Arc<CompactCompute>) {
         self.specialize(move |vk, shared| {
-            let mut options = super::compact_compute_options(&program, false);
-            let stage =
-                super::make_compute(vk, &program.patched_code(), &mut options, &mut |_| {}).ok()?;
+            let stage = super::Recipe::compute(&program, false).make(vk, &mut |_| {}).ok()?;
             let bound = Bound::compute(Arc::clone(&stage.object))
                 .ok()?
                 .of_programs(shared.bound.programs());
@@ -345,18 +335,12 @@ impl Binding {
         let programs = Arc::clone(&template.programs);
         let state = template.state.clone();
         self.specialize(move |vk, shared| {
-            let (staged, keys) = super::staged_programs(&programs, &state, &targets);
-            let stages = super::graphics_stages(
-                vk,
-                &programs,
-                &targets,
-                &staged,
-                &keys,
-                || key,
-                |plan, make| plan.iter().map(make).collect::<Result<Vec<_>, _>>(),
-            )
-            .ok()?
-            .ok()?;
+            let stages = super::Staging::new(&programs, &state, &targets)
+                .stages(vk, || key, |plan, make| {
+                    plan.iter().map(make).collect::<Result<Vec<_>, _>>()
+                })
+                .ok()?
+                .ok()?;
             let objects = stages
                 .iter()
                 .map(|stage| Arc::clone(&stage.object))

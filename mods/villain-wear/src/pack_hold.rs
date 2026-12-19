@@ -211,11 +211,6 @@ pub fn configure(cfg_text: &str) {
     crate::log(&format!("pack_hold: {}", if on { "on" } else { "off" }));
 }
 
-/// DllMain DETACH (loader lock: a flag only).
-pub fn unload() {
-    SHUTDOWN.store(true, Relaxed);
-}
-
 /// Save-load teardown: release every held model request and clear cached pack/look state immediately.
 pub fn on_save_load(base: usize) {
     if PARLOR_BY.swap(0, Relaxed) != 0 {
@@ -415,7 +410,7 @@ pub fn tick() {
 fn parlor_wants(s: &mut State, now: u64) -> Vec<Act> {
     let owner = crate::parlor_logic::MANDY_MODEL;
     let holder = crate::preview_copy::mandy_holder();
-    let cur = crate::preview_copy::current().map_or(0, |(p, _)| p);
+    let cur = crate::vise_link::script().map_or(0, |s| s.program);
     let by = PARLOR_BY.load(Relaxed);
     if by == 0 {
         if holder == 0 {

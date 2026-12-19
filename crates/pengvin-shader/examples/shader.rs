@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use pengvin_shader::gfx10::Fields;
 use pengvin_shader::gfx10::exec::Program;
-use pengvin_shader::harness::corpus::{Stage, render_state, stages, used_resources};
+use pengvin_shader::harness::corpus::{self, Stage, render_state, stages, used_resources};
 use pengvin_shader::harness::writers;
 use pengvin_shader::spirv::program_id;
 
@@ -61,6 +62,13 @@ fn fail(text: &str) -> ! {
     std::process::exit(2);
 }
 
+fn write(path: &Path, bytes: &[u8]) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(path, bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+}
+
 fn hex(text: &str) -> Option<usize> {
     usize::from_str_radix(text.trim_start_matches("0x"), 16).ok()
 }
@@ -79,14 +87,12 @@ fn index(dump: &Path) -> Vec<(u32, String, String)> {
                 .collect();
         }
     }
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut found = Vec::new();
-    for dir in &dirs {
-        for stage in stages(dir) {
-            found.push((program_id(&stage.code), stage.label.to_owned(), stage.pso));
-        }
-    }
+    let found: Vec<(u32, String, String)> = corpus::psos(dump)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|dir| stages(dir))
+        .map(|stage| (program_id(&stage.code), stage.label.to_owned(), stage.pso))
+        .collect();
     let mut text = format!("{}\n", count + usize::from(!cached.exists()));
     for (id, label, pso) in &found {
         text.push_str(&format!("{id:08x}\t{label}\t{pso}\n"));
@@ -96,77 +102,67 @@ fn index(dump: &Path) -> Vec<(u32, String, String)> {
 }
 
 fn wholewave(dump: &Path) {
-    use std::collections::BTreeMap;
-    use pengvin_shader::gfx10::Fields;
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut seen = BTreeSet::new();
     let mut by_stage: BTreeMap<&str, [u64; 6]> = BTreeMap::new();
     let mut unknown_by_first: BTreeMap<String, u64> = BTreeMap::new();
-    for dir in &dirs {
-        for stage in stages(dir) {
-            if !seen.insert(program_id(&stage.code)) {
-                continue;
+    for stage in corpus::programs(&corpus::psos(dump).unwrap_or_default()) {
+        let Ok(program) = Program::new(&stage.code, stage.options.wave64) else {
+            continue;
+        };
+        let known = pengvin_shader::spirv::whole_wave_reductions(&stage.code, stage.options.wave64).unwrap_or_default();
+        let (mut all_on, mut regions, mut reads, mut first) = (false, 0u64, 0u64, None);
+        let (mut start, mut reading, mut other) = (0usize, None::<String>, 0u64);
+        let mut close = |start: usize, end: usize, reading: &Option<String>, other: &mut u64| {
+            if let Some(form) = reading
+                && !known.iter().any(|&k| k > start && k < end)
+            {
+                *other += 1;
+                *unknown_by_first.entry(form.clone()).or_default() += 1;
             }
-            let Ok(program) = Program::new(&stage.code, stage.options.wave64) else {
-                continue;
-            };
-            let known = pengvin_shader::spirv::whole_wave_reductions(&stage.code, stage.options.wave64).unwrap_or_default();
-            let (mut all_on, mut regions, mut reads, mut first) = (false, 0u64, 0u64, None);
-            let (mut start, mut reading, mut other) = (0usize, None::<String>, 0u64);
-            let mut close = |start: usize, end: usize, reading: &Option<String>, other: &mut u64| {
-                if let Some(form) = reading
-                    && !known.iter().any(|&k| k > start && k < end)
-                {
-                    *other += 1;
-                    *unknown_by_first.entry(form.clone()).or_default() += 1;
-                }
-            };
-            for (inst, fields) in program.insts.iter().zip(&program.fields) {
-                let name = inst.name().unwrap_or("");
-                let text = inst.text(stage.options.wave64);
-                if name.starts_with("s_or_saveexec") && text.ends_with(", -1") {
-                    if all_on {
-                        close(start, inst.offset, &reading, &mut other);
-                    }
-                    all_on = true;
-                    regions += 1;
-                    (start, reading) = (inst.offset, None);
-                } else if all_on && name.starts_with("s_mov_b") && (text.contains(" exec_lo,") || text.contains(" exec,")) {
-                    all_on = false;
+        };
+        for (inst, fields) in program.insts.iter().zip(&program.fields) {
+            let name = inst.name().unwrap_or("");
+            let text = inst.text(stage.options.wave64);
+            if name.starts_with("s_or_saveexec") && text.ends_with(", -1") {
+                if all_on {
                     close(start, inst.offset, &reading, &mut other);
-                } else if all_on
-                    && (matches!(fields, Fields::Valu(v) if v.dpp.is_some())
-                        || name.contains("permlane")
-                        || name.contains("readlane")
-                        || name.starts_with("ds_swizzle")
-                        || name.starts_with("ds_bpermute")
-                        || name.starts_with("ds_permute"))
-                {
-                    reads += 1;
-                    reading.get_or_insert_with(|| format!("{} {}", stage.label, name));
-                    first.get_or_insert(inst.offset);
                 }
+                all_on = true;
+                regions += 1;
+                (start, reading) = (inst.offset, None);
+            } else if all_on && name.starts_with("s_mov_b") && (text.contains(" exec_lo,") || text.contains(" exec,")) {
+                all_on = false;
+                close(start, inst.offset, &reading, &mut other);
+            } else if all_on
+                && (matches!(fields, Fields::Valu(v) if v.dpp.is_some())
+                    || name.contains("permlane")
+                    || name.contains("readlane")
+                    || name.starts_with("ds_swizzle")
+                    || name.starts_with("ds_bpermute")
+                    || name.starts_with("ds_permute"))
+            {
+                reads += 1;
+                reading.get_or_insert_with(|| format!("{} {}", stage.label, name));
+                first.get_or_insert(inst.offset);
             }
-            if all_on {
-                close(start, usize::MAX, &reading, &mut other);
-            }
-            let row = by_stage.entry(stage.label).or_default();
-            row[0] += 1;
-            if reads > 0 {
-                row[1] += 1;
-                row[2] += regions;
-                row[3] += reads;
-                row[4] += u64::from(other > 0);
-                row[5] += other;
-                println!(
-                    "{:08x} {} of {}: {regions} all-lanes regions, {reads} reads of other lanes in them, the first at {:#x}; {other} not a reduction the lowering knows",
-                    program_id(&stage.code),
-                    stage.label,
-                    stage.pso,
-                    first.unwrap_or(0)
-                );
-            }
+        }
+        if all_on {
+            close(start, usize::MAX, &reading, &mut other);
+        }
+        let row = by_stage.entry(stage.label).or_default();
+        row[0] += 1;
+        if reads > 0 {
+            row[1] += 1;
+            row[2] += regions;
+            row[3] += reads;
+            row[4] += u64::from(other > 0);
+            row[5] += other;
+            println!(
+                "{:08x} {} of {}: {regions} all-lanes regions, {reads} reads of other lanes in them, the first at {:#x}; {other} not a reduction the lowering knows",
+                program_id(&stage.code),
+                stage.label,
+                stage.pso,
+                first.unwrap_or(0)
+            );
         }
     }
     for (label, [programs, with, regions, reads, unknown, unknown_regions]) in by_stage {
@@ -183,46 +179,42 @@ fn wholewave(dump: &Path) {
 type Forms = BTreeMap<String, (u64, u64)>;
 
 fn census_forms(dump: &Path, uses: Option<&str>, cases: &[String]) -> (usize, Forms) {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut seen = BTreeSet::new();
+    let dirs: Vec<PathBuf> = corpus::psos(dump)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|dir| cases.is_empty() || dir.file_name().and_then(|s| s.to_str()).is_some_and(|name| cases.iter().any(|case| case == name)))
+        .collect();
+    let mut programs = 0;
     let mut forms = Forms::new();
-    for dir in &dirs {
-        if !cases.is_empty() && dir.file_name().and_then(|s| s.to_str()).is_none_or(|name| !cases.iter().any(|case| case == name)) {
+    for stage in corpus::programs(&dirs) {
+        programs += 1;
+        let Ok(program) = Program::new(&stage.code, stage.options.wave64).map(|p| p.starting(stage.options.float_mode)) else {
+            continue;
+        };
+        if let Some(name) = uses {
+            let at: Vec<usize> = program.insts.iter().filter(|i| i.name() == Some(name)).map(|i| i.offset).collect();
+            for inst in program.insts.iter().filter(|i| i.name() == Some(name)) {
+                let text = inst.text(stage.options.wave64);
+                let shape: String = text.split(' ').map(|w| if w.starts_with('v') || w.starts_with("s[") || (w.starts_with('s') && w[1..].trim_end_matches(',').parse::<u32>().is_ok()) { "r" } else { w }).collect::<Vec<_>>().join(" ");
+                forms.entry(shape).or_default().0 += 1;
+            }
+            if !at.is_empty() {
+                let first: Vec<String> = at.iter().take(6).map(|o| format!("{o:#x}")).collect();
+                println!("{:08x} {} of {}: {} at {}", program_id(&stage.code), stage.label, stage.pso, at.len(), first.join(" "));
+            }
             continue;
         }
-        for stage in stages(dir) {
-            if !seen.insert(program_id(&stage.code)) {
-                continue;
-            }
-            let Ok(program) = Program::new(&stage.code, stage.options.wave64).map(|p| p.starting(stage.options.float_mode)) else {
-                continue;
-            };
-            if let Some(name) = uses {
-                let at: Vec<usize> = program.insts.iter().filter(|i| i.name() == Some(name)).map(|i| i.offset).collect();
-                for inst in program.insts.iter().filter(|i| i.name() == Some(name)) {
-                    let text = inst.text(stage.options.wave64);
-                    let shape: String = text.split(' ').map(|w| if w.starts_with('v') || w.starts_with("s[") || (w.starts_with('s') && w[1..].trim_end_matches(',').parse::<u32>().is_ok()) { "r" } else { w }).collect::<Vec<_>>().join(" ");
-                    forms.entry(shape).or_default().0 += 1;
-                }
-                if !at.is_empty() {
-                    let first: Vec<String> = at.iter().take(6).map(|o| format!("{o:#x}")).collect();
-                    println!("{:08x} {} of {}: {} at {}", program_id(&stage.code), stage.label, stage.pso, at.len(), first.join(" "));
-                }
-                continue;
-            }
-            let mut here = BTreeSet::new();
-            for (inst, fields) in program.insts.iter().zip(&program.fields) {
-                let form = pengvin_shader::gfx10::form(inst, fields);
-                let count = forms.entry(form.clone()).or_default();
-                count.0 += 1;
-                if here.insert(form) {
-                    count.1 += 1;
-                }
+        let mut here = BTreeSet::new();
+        for (inst, fields) in program.insts.iter().zip(&program.fields) {
+            let form = pengvin_shader::gfx10::form(inst, fields);
+            let count = forms.entry(form.clone()).or_default();
+            count.0 += 1;
+            if here.insert(form) {
+                count.1 += 1;
             }
         }
     }
-    (seen.len(), forms)
+    (programs, forms)
 }
 
 fn census(dump: &Path, uses: Option<&str>) {
@@ -307,9 +299,7 @@ fn container_stages(code: &[u8], what: &str) -> Vec<Stage> {
 }
 
 fn barriers(dump: &Path) {
-    use std::collections::BTreeMap;
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
+    let dirs = corpus::psos(dump).unwrap_or_default();
     let mut seen = BTreeSet::new();
     let mut rows: BTreeMap<&str, [u64; 6]> = BTreeMap::new();
     for dir in &dirs {
@@ -368,67 +358,58 @@ fn barriers(dump: &Path) {
 }
 
 fn rayquery(dump: &Path) {
-    use std::collections::BTreeMap;
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut seen = BTreeSet::new();
     let mut forms: BTreeMap<String, (u64, BTreeSet<u32>)> = BTreeMap::new();
     let mut getter_forms: BTreeMap<String, (u64, BTreeSet<u32>)> = BTreeMap::new();
-    for dir in &dirs {
-        for stage in stages(dir) {
-            let id = program_id(&stage.code);
-            if !seen.insert(id) {
-                continue;
-            }
-            let Ok(walks) = pengvin_shader::spirv::rayquery_walks(&stage.code, stage.options.wave64) else {
-                continue;
-            };
-            if walks.is_empty() {
-                continue;
-            }
-            println!("{id:08x} {} of {}: {} intersects, wave{}", stage.label, stage.pso, walks.len(), if stage.options.wave64 { 64 } else { 32 });
-            for w in &walks {
-                let ray = w.ray().map_or_else(
-                    || format!("address {:?}", w.addr),
-                    |r| format!("node v{:?} extent v{} origin v{:?} dir v{:?} inv v{:?}", r.node, r.extent, r.origin, r.dir, r.inv_dir),
-                );
-                let span = w.span.map_or_else(|| "no loop".to_owned(), |(a, b)| format!("loop {a:#06x}..{b:#06x}"));
-                let exits: Vec<String> = w.exits.iter().map(|e| format!("{e:#06x}")).collect();
-                println!(
-                    "  {:#06x} {} -> v{}: {span}, {ray}; pushes {} pops {} instance loads {}{}; exits {}",
-                    w.at,
-                    if w.bvh64 { "bvh64" } else { "bvh" },
-                    w.result,
-                    w.pushes,
-                    w.pops,
-                    w.instance_loads,
-                    if w.capped { ", capped" } else { "" },
-                    if exits.is_empty() { "none".to_owned() } else { exits.join(" ") }
-                );
-                let getters: Vec<String> = w.getters.iter().map(|g| format!("{:#06x} v{}{:+}", g.at, g.root, g.offset)).collect();
-                println!(
-                    "    results v{:?}; getters {}",
-                    w.results,
-                    if getters.is_empty() { "none".to_owned() } else { getters.join(", ") }
-                );
-                let mut offsets: Vec<i64> = w.getters.iter().map(|g| g.offset).collect();
-                offsets.sort_unstable();
-                offsets.dedup();
-                let entry = getter_forms.entry(format!("{offsets:?}")).or_default();
-                entry.0 += 1;
-                entry.1.insert(id);
-                let form = format!(
-                    "{}{}, {} exit{}, {}",
-                    if w.instance_loads > 0 { "instance step" } else { "one level" },
-                    if w.capped { ", capped" } else { "" },
-                    w.exits.len(),
-                    if w.exits.len() == 1 { "" } else { "s" },
-                    if w.span.is_some() { "in a loop" } else { "no loop" }
-                );
-                let entry = forms.entry(form).or_default();
-                entry.0 += 1;
-                entry.1.insert(id);
-            }
+    for stage in corpus::programs(&corpus::psos(dump).unwrap_or_default()) {
+        let id = program_id(&stage.code);
+        let Ok(walks) = pengvin_shader::spirv::rayquery_walks(&stage.code, stage.options.wave64) else {
+            continue;
+        };
+        if walks.is_empty() {
+            continue;
+        }
+        println!("{id:08x} {} of {}: {} intersects, wave{}", stage.label, stage.pso, walks.len(), if stage.options.wave64 { 64 } else { 32 });
+        for w in &walks {
+            let ray = w.ray().map_or_else(
+                || format!("address {:?}", w.addr),
+                |r| format!("node v{:?} extent v{} origin v{:?} dir v{:?} inv v{:?}", r.node, r.extent, r.origin, r.dir, r.inv_dir),
+            );
+            let span = w.span.map_or_else(|| "no loop".to_owned(), |(a, b)| format!("loop {a:#06x}..{b:#06x}"));
+            let exits: Vec<String> = w.exits.iter().map(|e| format!("{e:#06x}")).collect();
+            println!(
+                "  {:#06x} {} -> v{}: {span}, {ray}; pushes {} pops {} instance loads {}{}; exits {}",
+                w.at,
+                if w.bvh64 { "bvh64" } else { "bvh" },
+                w.result,
+                w.pushes,
+                w.pops,
+                w.instance_loads,
+                if w.capped { ", capped" } else { "" },
+                if exits.is_empty() { "none".to_owned() } else { exits.join(" ") }
+            );
+            let getters: Vec<String> = w.getters.iter().map(|g| format!("{:#06x} v{}{:+}", g.at, g.root, g.offset)).collect();
+            println!(
+                "    results v{:?}; getters {}",
+                w.results,
+                if getters.is_empty() { "none".to_owned() } else { getters.join(", ") }
+            );
+            let mut offsets: Vec<i64> = w.getters.iter().map(|g| g.offset).collect();
+            offsets.sort_unstable();
+            offsets.dedup();
+            let entry = getter_forms.entry(format!("{offsets:?}")).or_default();
+            entry.0 += 1;
+            entry.1.insert(id);
+            let form = format!(
+                "{}{}, {} exit{}, {}",
+                if w.instance_loads > 0 { "instance step" } else { "one level" },
+                if w.capped { ", capped" } else { "" },
+                w.exits.len(),
+                if w.exits.len() == 1 { "" } else { "s" },
+                if w.span.is_some() { "in a loop" } else { "no loop" }
+            );
+            let entry = forms.entry(form).or_default();
+            entry.0 += 1;
+            entry.1.insert(id);
         }
     }
     println!("form\twalks\tprograms");
@@ -442,32 +423,23 @@ fn rayquery(dump: &Path) {
 }
 
 fn regions(dump: &Path) {
-    use std::collections::BTreeMap;
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut seen = BTreeSet::new();
     let mut programs: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     let mut pairs: BTreeMap<(String, String), (u64, BTreeSet<u32>, String)> = BTreeMap::new();
-    for dir in &dirs {
-        for stage in stages(dir) {
-            let id = program_id(&stage.code);
-            if !seen.insert(id) {
-                continue;
-            }
-            let Ok(reads) = pengvin_shader::spirv::region_reads(&stage.code, stage.options.wave64, stage.options.stage, stage.options.dispatch_threads) else {
-                continue;
-            };
-            let row = programs.entry(stage.label).or_default();
-            row.0 += 1;
-            row.1 += u64::from(!reads.is_empty());
-            for (wrote_at, writer, read_at, reader, reg) in reads {
-                let generic = |n: &str| n.split('_').take(2).collect::<Vec<_>>().join("_");
-                let entry = pairs.entry((generic(&writer), generic(&reader))).or_insert_with(|| (0, BTreeSet::new(), String::new()));
-                entry.0 += 1;
-                entry.1.insert(id);
-                if entry.2.is_empty() {
-                    entry.2 = format!("{id:08x} {} of {}: {writer} at {wrote_at:#x}, s{reg}, {reader} at {read_at:#x}", stage.label, stage.pso);
-                }
+    for stage in corpus::programs(&corpus::psos(dump).unwrap_or_default()) {
+        let id = program_id(&stage.code);
+        let Ok(reads) = pengvin_shader::spirv::region_reads(&stage.code, stage.options.wave64, stage.options.stage, stage.options.dispatch_threads) else {
+            continue;
+        };
+        let row = programs.entry(stage.label).or_default();
+        row.0 += 1;
+        row.1 += u64::from(!reads.is_empty());
+        for (wrote_at, writer, read_at, reader, reg) in reads {
+            let generic = |n: &str| n.split('_').take(2).collect::<Vec<_>>().join("_");
+            let entry = pairs.entry((generic(&writer), generic(&reader))).or_insert_with(|| (0, BTreeSet::new(), String::new()));
+            entry.0 += 1;
+            entry.1.insert(id);
+            if entry.2.is_empty() {
+                entry.2 = format!("{id:08x} {} of {}: {writer} at {wrote_at:#x}, s{reg}, {reader} at {read_at:#x}", stage.label, stage.pso);
             }
         }
     }
@@ -484,7 +456,6 @@ fn regions(dump: &Path) {
 }
 
 fn depth(dump: &Path, pipelines: bool) {
-    use std::collections::BTreeMap;
     use pengvin_shader::native::DepthClass;
     struct Seen {
         class: DepthClass,
@@ -493,14 +464,12 @@ fn depth(dump: &Path, pipelines: bool) {
         stencil: u64,
         neither: u64,
     }
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
     let mut programs: BTreeMap<(u32, u32), Option<Seen>> = BTreeMap::new();
     let mut rows: BTreeMap<(DepthClass, u32, bool, bool, bool), (u64, String)> = BTreeMap::new();
     if pipelines {
         println!("pipeline\tprogram\tDB_SHADER_CONTROL\tclass\tstores or atomics\twrites depth\twrites stencil");
     }
-    for dir in &dirs {
+    for dir in &corpus::psos(dump).unwrap_or_default() {
         for stage in stages(dir) {
             if stage.label != "ps" {
                 continue;
@@ -571,50 +540,42 @@ fn depth(dump: &Path, pipelines: bool) {
 }
 
 fn rounding(dump: &Path) {
-    use std::collections::BTreeMap;
     use pengvin_shader::spirv::{HalfRounding, follows_half_rounding, half_results, half_rounding};
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut seen = BTreeSet::new();
     let mut rows: BTreeMap<(u8, bool, &'static str), (u64, String)> = BTreeMap::new();
     let mut left: BTreeMap<&'static str, (u64, u64, String)> = BTreeMap::new();
     let mut places: BTreeMap<&'static str, [u64; 4]> = BTreeMap::new();
-    for dir in &dirs {
-        for stage in stages(dir) {
-            let id = program_id(&stage.code);
-            if !seen.insert((id, stage.options.float_mode)) {
-                continue;
+    let dirs = corpus::psos(dump).unwrap_or_default();
+    for stage in corpus::distinct(&dirs, |stage| (program_id(&stage.code), stage.options.float_mode)) {
+        let id = program_id(&stage.code);
+        let (Ok(program), Ok(rounding)) = (Program::new(&stage.code, stage.options.wave64), half_rounding(&stage.code, stage.options.wave64, stage.options.float_mode)) else {
+            continue;
+        };
+        let writes = program.insts.iter().filter_map(|i| i.name()).any(|n| n == "s_round_mode" || n.starts_with("s_setreg"));
+        let first = || format!("{id:08x} of {}", stage.pso);
+        let how = match &rounding {
+            HalfRounding::Nearest => "to nearest: the host's default",
+            HalfRounding::TowardZero => "toward zero: the host's mode for the whole program",
+            HalfRounding::Kept { left } if left.is_empty() => "both ways or not known: each rounded by the field before it",
+            HalfRounding::Kept { .. } => "both ways or not known, with results left to nearest",
+        };
+        if matches!(rounding, HalfRounding::Kept { .. }) {
+            for (_, name, field) in half_results(&stage.code, stage.options.wave64, stage.options.float_mode).unwrap_or_default() {
+                let by = match field {
+                    Some(0) => 0,
+                    Some(3) => 1,
+                    None => 2,
+                    Some(_) => 3,
+                };
+                places.entry(name).or_default()[by] += 1;
             }
-            let (Ok(program), Ok(rounding)) = (Program::new(&stage.code, stage.options.wave64), half_rounding(&stage.code, stage.options.wave64, stage.options.float_mode)) else {
-                continue;
-            };
-            let writes = program.insts.iter().filter_map(|i| i.name()).any(|n| n == "s_round_mode" || n.starts_with("s_setreg"));
-            let first = || format!("{id:08x} of {}", stage.pso);
-            let how = match &rounding {
-                HalfRounding::Nearest => "to nearest: the host's default",
-                HalfRounding::TowardZero => "toward zero: the host's mode for the whole program",
-                HalfRounding::Kept { left } if left.is_empty() => "both ways or not known: each rounded by the field before it",
-                HalfRounding::Kept { .. } => "both ways or not known, with results left to nearest",
-            };
-            if matches!(rounding, HalfRounding::Kept { .. }) {
-                for (_, name, field) in half_results(&stage.code, stage.options.wave64, stage.options.float_mode).unwrap_or_default() {
-                    let by = match field {
-                        Some(0) => 0,
-                        Some(3) => 1,
-                        None => 2,
-                        Some(_) => 3,
-                    };
-                    places.entry(name).or_default()[by] += 1;
-                }
-            }
-            rows.entry((stage.options.float_mode, writes, how)).or_insert_with(|| (0, first())).0 += 1;
-            if let HalfRounding::Kept { left: places } = rounding {
-                let mut programs = BTreeSet::new();
-                for (_, name) in places {
-                    let row = left.entry(name).or_insert_with(|| (0, 0, first()));
-                    row.0 += u64::from(programs.insert(name));
-                    row.1 += 1;
-                }
+        }
+        rows.entry((stage.options.float_mode, writes, how)).or_insert_with(|| (0, first())).0 += 1;
+        if let HalfRounding::Kept { left: places } = rounding {
+            let mut programs = BTreeSet::new();
+            for (_, name) in places {
+                let row = left.entry(name).or_insert_with(|| (0, 0, first()));
+                row.0 += u64::from(programs.insert(name));
+                row.1 += 1;
             }
         }
     }
@@ -633,48 +594,38 @@ fn rounding(dump: &Path) {
 }
 
 fn partial(dump: &Path) {
-    use std::collections::BTreeMap;
-    use pengvin_shader::gfx10::Fields;
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut seen = BTreeSet::new();
     let mut rows: BTreeMap<&str, [u64; 3]> = BTreeMap::new();
-    for dir in &dirs {
-        for stage in stages(dir) {
-            let id = program_id(&stage.code);
-            if !seen.insert(id) {
-                continue;
+    for stage in corpus::programs(&corpus::psos(dump).unwrap_or_default()) {
+        let id = program_id(&stage.code);
+        let Ok(program) = Program::new(&stage.code, stage.options.wave64).map(|p| p.starting(stage.options.float_mode)) else {
+            continue;
+        };
+        let lanes = if stage.options.wave64 { 64 } else { 32 };
+        let threads: u32 = stage.options.workgroup_size.iter().map(|&t| t.max(1)).product();
+        let row = rows.entry(stage.label).or_default();
+        row[0] += 1;
+        if threads.is_multiple_of(lanes) || stage.label == "ps" {
+            continue;
+        }
+        row[1] += 1;
+        let mut reads: BTreeMap<String, usize> = BTreeMap::new();
+        for (inst, fields) in program.insts.iter().zip(&program.fields) {
+            let name = inst.name().unwrap_or("?");
+            let dpp = matches!(fields, Fields::Valu(v) if v.dpp.is_some());
+            let cross = dpp
+                || name.starts_with("v_permlane")
+                || name == "v_readlane_b32"
+                || name.starts_with("ds_swizzle")
+                || name.starts_with("ds_bpermute")
+                || name.starts_with("ds_permute");
+            if cross {
+                *reads.entry(if dpp { "dpp".to_owned() } else { name.to_owned() }).or_default() += 1;
             }
-            let Ok(program) = Program::new(&stage.code, stage.options.wave64).map(|p| p.starting(stage.options.float_mode)) else {
-                continue;
-            };
-            let lanes = if stage.options.wave64 { 64 } else { 32 };
-            let threads: u32 = stage.options.workgroup_size.iter().map(|&t| t.max(1)).product();
-            let row = rows.entry(stage.label).or_default();
-            row[0] += 1;
-            if threads.is_multiple_of(lanes) || stage.label == "ps" {
-                continue;
-            }
-            row[1] += 1;
-            let mut reads: BTreeMap<String, usize> = BTreeMap::new();
-            for (inst, fields) in program.insts.iter().zip(&program.fields) {
-                let name = inst.name().unwrap_or("?");
-                let dpp = matches!(fields, Fields::Valu(v) if v.dpp.is_some());
-                let cross = dpp
-                    || name.starts_with("v_permlane")
-                    || name == "v_readlane_b32"
-                    || name.starts_with("ds_swizzle")
-                    || name.starts_with("ds_bpermute")
-                    || name.starts_with("ds_permute");
-                if cross {
-                    *reads.entry(if dpp { "dpp".to_owned() } else { name.to_owned() }).or_default() += 1;
-                }
-            }
-            if !reads.is_empty() {
-                row[2] += 1;
-                let list: Vec<String> = reads.iter().map(|(n, k)| format!("{n} {k}")).collect();
-                println!("{id:08x} {} of {}: wave{lanes}, {threads} threads, last wave {} of {lanes} lanes: {}", stage.label, stage.pso, threads % lanes, list.join(", "));
-            }
+        }
+        if !reads.is_empty() {
+            row[2] += 1;
+            let list: Vec<String> = reads.iter().map(|(n, k)| format!("{n} {k}")).collect();
+            println!("{id:08x} {} of {}: wave{lanes}, {threads} threads, last wave {} of {lanes} lanes: {}", stage.label, stage.pso, threads % lanes, list.join(", "));
         }
     }
     println!("stage\tprograms\tlast wave partly empty\tand reading other lanes");
@@ -691,7 +642,6 @@ fn plain(text: &str) -> String {
 }
 
 fn listing(root: &Path) {
-    use std::collections::BTreeMap;
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
         if dir.join("listing.txt").exists() {
             found.push(dir.to_owned());
@@ -789,22 +739,13 @@ const SILICON_USAGE: &str = "shader silicon cases|table|run|check|program ...
   program job FIXTURE WARMUP ITERS OUT the fixture as a job for the card runner's dispatch";
 
 fn silicon_programs(dump: &Path) -> Vec<(Vec<u8>, bool, u8)> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut seen = BTreeSet::new();
-    let mut programs = Vec::new();
-    for dir in &dirs {
-        for stage in stages(dir) {
-            if seen.insert(program_id(&stage.code)) {
-                programs.push((stage.code, stage.options.wave64, stage.options.float_mode));
-            }
-        }
-    }
-    programs
+    corpus::programs(&corpus::psos(dump).unwrap_or_default())
+        .map(|stage| (stage.code, stage.options.wave64, stage.options.float_mode))
+        .collect()
 }
 
 fn silicon_report(fixture: &pengvin_shader::harness::silicon::Fixture, all: bool, only: &[String]) -> bool {
-    use pengvin_shader::harness::silicon::{CLASSES, Form, NEAREST, Verdict, inputs_at, judge, lacks};
+    use pengvin_shader::harness::silicon::{CLASSES, Form, NEAREST, Verdict, judge, lacks};
     print!("{}", fixture.info);
     let lacked = fixture.records.iter().filter(|r| lacks(&fixture.info, &r.case)).count();
     if lacked > 0 {
@@ -818,8 +759,7 @@ fn silicon_report(fixture: &pengvin_shader::harness::silicon::Fixture, all: bool
             && let Ok(j) = &judged
         {
             for f in j.findings.iter().filter(|f| f.verdict == Verdict::Differs) {
-                let lane = f.lane.map(|l| format!(" lane {l}")).unwrap_or_default();
-                println!("{key}: {} group {}{lane}: card {:08x}, ours {:08x}; {}; inputs {}", f.what, f.group, f.card, f.ours, record.case.label(), inputs_at(record, f.group, f.lane));
+                println!("{key}: {}", f.describe(record));
             }
         }
         by_form.entry(key).or_default().add(record, judged);
@@ -866,12 +806,6 @@ fn silicon_program(args: &[String]) {
     let read = |path: &str| -> Whole {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
         Whole::parse(&text).unwrap_or_else(|e| fail(&format!("{path}: {e}")))
-    };
-    let write = |path: &Path, bytes: &[u8]| {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        std::fs::write(path, bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
     };
     let header = |by: &str| format!("# a whole program: written by `shader silicon program {by}`\n");
     let refuse = |w: &Whole| {
@@ -925,33 +859,21 @@ fn silicon(args: &[String]) {
     let mut only: Vec<String> = Vec::new();
     let mut files = Vec::new();
     let what = args.first().map(String::as_str).unwrap_or_else(|| fail(SILICON_USAGE));
-    let mut k = 1;
-    while k < args.len() {
-        let value = |k: usize| args.get(k + 1).unwrap_or_else(|| fail(SILICON_USAGE)).clone();
-        match args[k].as_str() {
-            "--dump" => dump = PathBuf::from(value(k)),
-            "--cases" => cases_paths.push(PathBuf::from(value(k))),
-            "--out" => out = Some(PathBuf::from(value(k))),
-            "--runner" => runner = Some(value(k)),
-            "--device" => device = Some(value(k)),
-            "--only" => only.push(value(k)),
-            "--interpreter" | "--all" => {
-                if args[k] == "--all" {
-                    all = true;
-                } else {
-                    interpreter = true;
-                }
-                k += 1;
-                continue;
-            }
-            f if !f.starts_with("--") => {
-                files.push(PathBuf::from(f));
-                k += 1;
-                continue;
-            }
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        let mut value = || rest.next().cloned().unwrap_or_else(|| fail(SILICON_USAGE));
+        match arg.as_str() {
+            "--dump" => dump = PathBuf::from(value()),
+            "--cases" => cases_paths.push(PathBuf::from(value())),
+            "--out" => out = Some(PathBuf::from(value())),
+            "--runner" => runner = Some(value()),
+            "--device" => device = Some(value()),
+            "--only" => only.push(value()),
+            "--interpreter" => interpreter = true,
+            "--all" => all = true,
+            f if !f.starts_with("--") => files.push(PathBuf::from(f)),
             _ => fail(SILICON_USAGE),
         }
-        k += 2;
     }
     let write_cases = |path: &Path, cases: &[Case], by: &str| {
         let mut text = format!("# form, wave size, float mode, words, note: written by `shader silicon {by}`\n");
@@ -959,10 +881,7 @@ fn silicon(args: &[String]) {
             text.push_str(&c.line());
             text.push('\n');
         }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        std::fs::write(path, text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        write(path, text.as_bytes());
         let forms: BTreeSet<&str> = cases.iter().map(|c| c.form.as_str()).collect();
         println!("{} cases over {} forms into {}", cases.len(), forms.len(), path.display());
     };
@@ -1058,10 +977,7 @@ fn silicon(args: &[String]) {
                 info.push_str(&format!("STOPPED: {s}\n"));
             }
             let fixture = Fixture { info, records };
-            if let Some(dir) = out.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            std::fs::write(&out, fixture.encode()).unwrap_or_else(|e| fail(&format!("{}: {e}", out.display())));
+            write(&out, &fixture.encode());
             silicon_report(&fixture, all, &[]);
             println!("fixture: {}", out.display());
             if stopped.is_some() {
@@ -1097,11 +1013,10 @@ fn silicon(args: &[String]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("listing") {
-        return listing(Path::new(args.get(1).unwrap_or_else(|| fail(USAGE))));
-    }
-    if args.first().map(String::as_str) == Some("silicon") {
-        return silicon(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some("listing") => return listing(Path::new(args.get(1).unwrap_or_else(|| fail(USAGE)))),
+        Some("silicon") => return silicon(&args[1..]),
+        _ => {}
     }
     let mut what = None;
     let mut dump = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../local/pso-dump"));
@@ -1121,21 +1036,21 @@ fn main() {
     let mut table_constants = false;
     let mut host_gfx = pengvin_shader::HostGfx::Gfx12;
     let mut ray_nodes = None;
-    let mut k = 0;
-    while k < args.len() {
-        let value = |k: usize| args.get(k + 1).unwrap_or_else(|| fail(USAGE)).clone();
-        match args[k].as_str() {
-            "--dump" => dump = PathBuf::from(value(k)),
-            "--stage" => label = Some(value(k)),
-            "--at" => at = Some(hex(&value(k)).unwrap_or_else(|| fail(USAGE))),
-            "--around" => around = value(k).parse().unwrap_or_else(|_| fail(USAGE)),
-            "--writers" => places.push(value(k)),
-            "--uses" => uses = Some(value(k)),
-            "--tested" => tested = Some(PathBuf::from(value(k))),
-            "--case" => cases.push(value(k)),
-            "--spirv" => spirv = Some(PathBuf::from(value(k))),
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let mut value = || rest.next().cloned().unwrap_or_else(|| fail(USAGE));
+        match arg.as_str() {
+            "--dump" => dump = PathBuf::from(value()),
+            "--stage" => label = Some(value()),
+            "--at" => at = Some(hex(&value()).unwrap_or_else(|| fail(USAGE))),
+            "--around" => around = value().parse().unwrap_or_else(|_| fail(USAGE)),
+            "--writers" => places.push(value()),
+            "--uses" => uses = Some(value()),
+            "--tested" => tested = Some(PathBuf::from(value())),
+            "--case" => cases.push(value()),
+            "--spirv" => spirv = Some(PathBuf::from(value())),
             "--host" => {
-                host_gfx = match value(k).as_str() {
+                host_gfx = match value().as_str() {
                     "gfx103" | "gfx10_3" => pengvin_shader::HostGfx::Gfx10_3,
                     "gfx11" => pengvin_shader::HostGfx::Gfx11,
                     "gfx12" => pengvin_shader::HostGfx::Gfx12,
@@ -1143,33 +1058,22 @@ fn main() {
                 }
             }
             "--ray-nodes" => {
-                ray_nodes = Some(match value(k).as_str() {
+                ray_nodes = Some(match value().as_str() {
                     "native" => pengvin_shader::RayNodes::Native,
                     "lowered" => pengvin_shader::RayNodes::Lowered,
                     "structures" => pengvin_shader::RayNodes::Structures,
                     _ => fail(USAGE),
                 })
             }
-            "--plain" | "--counted" | "--full-buffers" | "--pipelines" | "--quad-mask" | "--table-constants" => {
-                match args[k].as_str() {
-                    "--plain" => plain = true,
-                    "--full-buffers" => full_buffers = true,
-                    "--pipelines" => pipelines = true,
-                    "--quad-mask" => quad_mask = true,
-                    "--table-constants" => table_constants = true,
-                    _ => counted = true,
-                }
-                k += 1;
-                continue;
-            }
-            first if what.is_none() && !first.starts_with("--") => {
-                what = Some(first.to_owned());
-                k += 1;
-                continue;
-            }
+            "--plain" => plain = true,
+            "--counted" => counted = true,
+            "--full-buffers" => full_buffers = true,
+            "--pipelines" => pipelines = true,
+            "--quad-mask" => quad_mask = true,
+            "--table-constants" => table_constants = true,
+            first if what.is_none() && !first.starts_with("--") => what = Some(first.to_owned()),
             _ => fail(USAGE),
         }
-        k += 2;
     }
     let Some(what) = what else { fail(USAGE) };
     if let Some(tested) = tested {
@@ -1181,32 +1085,17 @@ fn main() {
     if !cases.is_empty() {
         fail("--case needs --tested");
     }
-    if what == "census" {
-        return census(&dump, uses.as_deref());
-    }
-    if what == "wholewave" {
-        return wholewave(&dump);
-    }
-    if what == "partial" {
-        return partial(&dump);
-    }
-    if what == "depth" {
-        return depth(&dump, pipelines);
-    }
-    if what == "rounding" {
-        return rounding(&dump);
-    }
-    if what == "regions" {
-        return regions(&dump);
-    }
-    if what == "barriers" {
-        return barriers(&dump);
-    }
-    if what == "tsharp" {
-        return tsharp(&dump);
-    }
-    if what == "rayquery" {
-        return rayquery(&dump);
+    match what.as_str() {
+        "census" => return census(&dump, uses.as_deref()),
+        "wholewave" => return wholewave(&dump),
+        "partial" => return partial(&dump),
+        "depth" => return depth(&dump, pipelines),
+        "rounding" => return rounding(&dump),
+        "regions" => return regions(&dump),
+        "barriers" => return barriers(&dump),
+        "tsharp" => return tsharp(&dump),
+        "rayquery" => return rayquery(&dump),
+        _ => {}
     }
     let path = Path::new(&what);
     let mut found: Vec<Stage> = if path.is_dir() {
@@ -1303,30 +1192,21 @@ fn main() {
 
 /// How the dump's programs get their image descriptors, and what the translation of a T# does not follow.
 fn tsharp(dump: &Path) {
-    let mut seen = BTreeSet::new();
-    let (mut images, mut direct) = (0u64, 0u64);
-    for entry in std::fs::read_dir(dump).unwrap_or_else(|e| fail(&format!("{}: {e}", dump.display()))) {
-        let dir = entry.unwrap_or_else(|e| fail(&e.to_string())).path();
-        if !dir.is_dir() {
-            continue;
-        }
-        for stage in stages(&dir) {
-            let id = program_id(&stage.code);
-            let wave64 = stage.options.wave64;
-            if !seen.insert((id, wave64)) {
-                continue;
-            }
-            let (all, kept, missed) = pengvin_shader::spirv::tsharp::census(&stage.code, wave64)
-                .unwrap_or_else(|e| fail(&format!("{id:08x} {} of {}: {e}", stage.label, stage.pso)));
-            images += all as u64;
-            direct += kept as u64;
-            for what in missed {
-                println!("{id:08x} {} of {}: {what}", stage.label, stage.pso);
-            }
+    let (mut programs, mut images, mut direct) = (0, 0u64, 0u64);
+    let dirs = corpus::psos(dump).unwrap_or_else(|e| fail(&format!("{}: {e}", dump.display())));
+    for stage in corpus::distinct(&dirs, |stage| (program_id(&stage.code), stage.options.wave64)) {
+        programs += 1;
+        let id = program_id(&stage.code);
+        let (all, kept, missed) = pengvin_shader::spirv::tsharp::census(&stage.code, stage.options.wave64)
+            .unwrap_or_else(|e| fail(&format!("{id:08x} {} of {}: {e}", stage.label, stage.pso)));
+        images += all as u64;
+        direct += kept as u64;
+        for what in missed {
+            println!("{id:08x} {} of {}: {what}", stage.label, stage.pso);
         }
     }
-    if seen.is_empty() {
+    if programs == 0 {
         fail("no programs found");
     }
-    println!("{} programs, {images} image instructions, {direct} take the card's words as loaded", seen.len());
+    println!("{programs} programs, {images} image instructions, {direct} take the card's words as loaded");
 }

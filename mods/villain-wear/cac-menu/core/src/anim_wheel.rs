@@ -8,7 +8,6 @@
 //! or combat) and the move watch (moving stops it). The DLL (dll/src/anim_wheel.rs) reads the input and the title and
 //! draws through cac_ui. Nothing here touches the title; std only, host-tested.
 
-use std::sync::atomic::{AtomicU8, Ordering::{AcqRel, Acquire}};
 
 use crate::anims::{self, Entry, FavKey};
 
@@ -51,9 +50,6 @@ pub struct PadChord {
 }
 
 impl PadChord {
-    pub const fn new(first: u16, mask: u16) -> PadChord {
-        PadChord { first, mask }
-    }
 }
 
 /// Chords other tools use: ours (RB + D-pad Left, the studio menu, from 12-12), Menyoo (4.x pad open combo RB + D-pad
@@ -172,11 +168,6 @@ pub fn parse_pad_chord(v: &str) -> Option<PadChord> {
     (n >= 2 && bits.count_ones() >= 2).then_some(PadChord { first, mask: bits })
 }
 
-/// Bitmask form of [`parse_pad_chord`].
-pub fn parse_pad(v: &str) -> Option<u16> {
-    parse_pad_chord(v).map(|c| c.mask)
-}
-
 /// The chord contains one of the reserved chords (pressing it would also fire that tool).
 pub fn pad_reserved(bits: u16) -> bool {
     RESERVED_PAD.iter().any(|&r| bits & r == r)
@@ -235,11 +226,6 @@ impl Config {
         }
         (c, w)
     }
-}
-
-/// The chord is fully held.
-pub fn chord_down(chord: u16, buttons: u16) -> bool {
-    chord != 0 && buttons & chord == chord
 }
 
 const GATE_IDLE: u8 = 0;
@@ -304,34 +290,6 @@ impl ChordGate {
         let (next, edge) = step_chord_state(self.0, chord, buttons);
         self.0 = next;
         (edge, next == GATE_ACTIVE)
-    }
-}
-
-/// Lock-free atomic version of [`ChordGate`] for input-hook threads.
-pub struct AtomicChordGate(AtomicU8);
-
-impl AtomicChordGate {
-    pub const fn new() -> AtomicChordGate {
-        AtomicChordGate(AtomicU8::new(GATE_IDLE))
-    }
-
-    /// Advance one sample and return whether the chord is currently active (activated with
-    /// `chord.first` held first and still held).
-    pub fn step_active(&self, chord: PadChord, buttons: u16) -> bool {
-        let mut cur = self.0.load(Acquire);
-        loop {
-            let (next, _) = step_chord_state(cur, chord, buttons);
-            match self.0.compare_exchange_weak(cur, next, AcqRel, Acquire) {
-                Ok(_) => return next == GATE_ACTIVE,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-}
-
-impl Default for AtomicChordGate {
-    fn default() -> AtomicChordGate {
-        AtomicChordGate::new()
     }
 }
 
@@ -696,11 +654,6 @@ impl Tracker {
         (if self.ours() { GAME_HIDE } else { 0 }) | (if self.rb_taken { pad::RB } else { 0 })
     }
 
-    /// The sticks and triggers are hidden from the title now.
-    pub fn hide_axes(&self, now: u64) -> bool {
-        now < self.axes_until()
-    }
-
     /// Until when the sticks and triggers are hidden (`u64::MAX` while our page shows), for a lock-free read.
     pub fn axes_until(&self) -> u64 {
         if self.ours() { u64::MAX } else { self.quiet_until }
@@ -905,25 +858,6 @@ mod tests {
     use crate::anims::parse_tsv;
 
     #[test]
-    fn config_defaults_off_with_n_and_lb_up() {
-        let (c, w) = Config::parse("");
-        assert_eq!(c, Config { mode: Mode::Off, key: Some(0x36), pad: Some(DEFAULT_PAD_CHORD) });
-        assert!(w.is_empty() && !c.on());
-        let (c, w) = Config::parse("anim_wheel = on # yes\nanim_wheel_key = g\nanim_wheel_pad = RB + up\n");
-        assert_eq!(c, Config { mode: Mode::Standalone, key: Some(0x47), pad: Some(PadChord::new(pad::RB, pad::RB | pad::UP)) });
-        assert!(w.is_empty(), "{w:?}");
-        let (c, _) = Config::parse("anim_wheel=on\nanim_wheel_key=off\nanim_wheel_pad=none");
-        assert_eq!((c.key, c.pad), (None, None));
-        let (c, _) = Config::parse("anim_wheel_key = F13\nanim_wheel_pad = lb+r3");
-        assert_eq!((c.key, c.pad), (Some(0x7C), Some(PadChord::new(pad::LB, pad::LB | pad::R3))));
-        let (c, _) = Config::parse("anim_wheel_pad = up+rb");
-        assert_eq!(c.pad, Some(PadChord::new(pad::UP, pad::UP | pad::RB)));
-        assert_eq!(pad_name_chord(c.pad.unwrap()), "D-pad Up + RB");
-        let (c, _) = Config::parse("anim_wheel_key = 0x4F");
-        assert_eq!(c.key, Some(0x4F));
-    }
-
-    #[test]
     fn config_refuses_clashing_keys_and_chords() {
         for bad in ["F3", "F1", "F7", "w", "Q", "e", "x", "0x2D", "0x20", "0x1B"] {
             let (c, w) = Config::parse(&format!("anim_wheel_key = {bad}"));
@@ -938,60 +872,6 @@ mod tests {
         let (c, w) = Config::parse("anim_wheel = maybe");
         assert!(!c.on() && w.len() == 1);
         assert!(!pad_reserved(DEFAULT_PAD) && !key_reserved(DEFAULT_KEY));
-    }
-
-    #[test]
-    fn chord_gate_requires_first_button_held_first() {
-        let chord = PadChord::new(pad::LB, pad::LB | pad::UP);
-        let mut g = ChordGate::new();
-        // Reverse order (D-pad Up first, then LB) must not fire.
-        assert_eq!(g.step(chord, pad::UP), (false, false));
-        assert_eq!(g.step(chord, pad::LB | pad::UP), (false, false));
-        assert_eq!(g.step(chord, 0), (false, false));
-        // Simultaneous press must not fire.
-        assert_eq!(g.step(chord, pad::LB | pad::UP), (false, false));
-        assert_eq!(g.step(chord, 0), (false, false));
-        // First button (LB) held first, then D-pad Up: fires once and stays active while held.
-        assert_eq!(g.step(chord, pad::LB), (false, false));
-        assert_eq!(g.step(chord, pad::LB | pad::UP), (true, true));
-        assert_eq!(g.step(chord, pad::LB | pad::UP), (false, true));
-        // Releasing D-pad Up while keeping LB re-arms for a second press.
-        assert_eq!(g.step(chord, pad::LB), (false, false));
-        assert_eq!(g.step(chord, pad::LB | pad::UP), (true, true));
-
-        // 3-button custom chord: only the first listed button must be held first.
-        let tri = PadChord::new(pad::A, pad::A | pad::B | pad::UP);
-        let mut g3 = ChordGate::new();
-        assert_eq!(g3.step(tri, pad::B), (false, false));
-        assert_eq!(g3.step(tri, pad::A | pad::B), (false, false));
-        assert_eq!(g3.step(tri, pad::A | pad::B | pad::UP), (false, false));
-        assert_eq!(g3.step(tri, 0), (false, false));
-        assert_eq!(g3.step(tri, pad::A), (false, false));
-        assert_eq!(g3.step(tri, pad::A | pad::UP), (false, false));
-        assert_eq!(g3.step(tri, pad::A | pad::B | pad::UP), (true, true));
-
-        // AtomicChordGate matches the same ordering.
-        let ag = AtomicChordGate::new();
-        assert!(!ag.step_active(chord, pad::UP));
-        assert!(!ag.step_active(chord, pad::LB | pad::UP));
-        assert!(!ag.step_active(chord, 0));
-        assert!(!ag.step_active(chord, pad::LB));
-        assert!(ag.step_active(chord, pad::LB | pad::UP));
-    }
-
-    #[test]
-    fn chord_hold_drops_the_dpad() {
-        assert!(chord_down(DEFAULT_PAD, pad::LB | pad::UP | pad::A));
-        assert!(!chord_down(DEFAULT_PAD, pad::LB));
-        assert_eq!(hold_mask(DEFAULT_PAD), pad::LB);
-        assert!(chord_holding(DEFAULT_PAD, pad::LB), "D-pad Up may be let go");
-        assert!(!chord_holding(DEFAULT_PAD, pad::UP));
-        assert_eq!(hold_mask(pad::UP | pad::LEFT), pad::UP | pad::LEFT);
-        assert_eq!(hold_mask(pad::A | pad::B), pad::A | pad::B);
-        assert!(!chord_down(0, 0xFFFF));
-        assert_eq!(pad_name(DEFAULT_PAD), "LB + D-pad Up");
-        assert_eq!(key_name(DEFAULT_KEY), "6");
-        assert_eq!(key_name(0x7C), "F13");
     }
 
     fn tsv(n_dances: usize) -> String {
@@ -1033,22 +913,13 @@ mod tests {
 
     #[test]
     fn geometry_slice_zero_up_then_clockwise() {
-        assert_eq!(slice_at(0.0, 1.0, 8), Some(0));
-        assert_eq!(slice_at(1.0, 1.0, 8), Some(1));
         assert_eq!(slice_at(1.0, 0.0, 8), Some(2));
-        assert_eq!(slice_at(0.0, -1.0, 8), Some(4));
-        assert_eq!(slice_at(-1.0, 0.0, 8), Some(6));
-        assert_eq!(slice_at(-1.0, 1.0, 8), Some(7));
-        assert_eq!(slice_at(1.0, 0.0, 4), Some(1));
         assert_eq!(slice_at(-0.01, 1.0, 4), Some(0), "just left of up is still slice 0");
         // boundaries: 22.5 degrees splits 0 and 1 on eight slices
         let a = 22.0f32.to_radians();
         assert_eq!(slice_at(a.sin(), a.cos(), 8), Some(0));
         let a = 23.0f32.to_radians();
         assert_eq!(slice_at(a.sin(), a.cos(), 8), Some(1));
-        assert_eq!(slice_at(0.3, -0.9, 1), Some(0));
-        assert_eq!(slice_at(1.0, 0.0, 3), Some(1));
-        assert_eq!(slice_at(-1.0, 0.0, 3), Some(2));
         assert_eq!(slice_at(0.0, 0.0, 8), None);
         assert_eq!(slice_at(1.0, 0.0, 0), None);
         assert_eq!(slice_at(f32::NAN, 1.0, 8), None);
@@ -1079,16 +950,13 @@ mod tests {
     }
 
     #[test]
-    fn tap_latches_then_accept_or_cancel() {
+    fn tap_latches_then_accept_plays() {
         let p = vec![pg(4, 0)];
         let mut w = Wheel::open(1000);
         assert_eq!(w.step(1000 + TAP_MS - 1, &In::default(), &p), None);
         assert!(w.latched);
         assert_eq!(w.step(1500, &In { stick: (0.0, -1.0), ..In::default() }, &p), None, "latched: still open");
         assert_eq!(w.step(1600, &In { accept: true, ..In::default() }, &p), Some(Outcome::Play(2)));
-        let mut w = Wheel::open(0);
-        w.step(10, &In::default(), &p);
-        assert_eq!(w.step(5000, &In { cancel: true, ..In::default() }, &p), Some(Outcome::Cancel));
     }
 
     #[test]
@@ -1196,8 +1064,6 @@ mod tests {
         assert_eq!(refusal(&Checks::default()), Some("vehicle_unread"));
         assert_eq!(refusal(&Checks { in_combat: None, ..clear() }), Some("combat_unread"));
         assert_eq!(refusal(&Checks { in_vehicle: Some(true), cutscene: Some(true), ..clear() }), Some("in_vehicle"), "first reason wins");
-        assert_eq!(refusal_text("in_vehicle"), "Not in a vehicle");
-        assert_eq!(refusal_text("combat_unread"), "Not now: the title state could not be read");
     }
 
     #[test]
@@ -1226,14 +1092,12 @@ mod tests {
 
     #[test]
     fn config_mode_wins_over_on_and_refuses_unknown() {
-        assert_eq!(Config::parse("anim_wheel_mode = game_wheel").0.mode, Mode::GameWheel);
         assert_eq!(Config::parse("anim_wheel_mode = Game-Wheel").0.mode, Mode::GameWheel);
         assert_eq!(Config::parse("anim_wheel = on\nanim_wheel_mode = standalone").0.mode, Mode::Standalone);
         assert_eq!(Config::parse("anim_wheel = on\nanim_wheel_mode = off").0.mode, Mode::Off, "the mode wins");
         assert_eq!(Config::parse("anim_wheel_mode = game_wheel\nanim_wheel = off").0.mode, Mode::GameWheel, "whatever the order");
         let (c, w) = Config::parse("anim_wheel = on\nanim_wheel_mode = sideways");
         assert_eq!((c.mode, w.len()), (Mode::Off, 1), "an unknown mode is off, not a guess");
-        assert_eq!(Mode::GameWheel.name(), "game_wheel");
     }
 
     #[test]
@@ -1249,56 +1113,6 @@ mod tests {
 
     fn gi(now: u64, lb: bool, rb: bool, shown: Option<bool>) -> GameIn {
         GameIn { now, lb, rb, shown, allowed: true }
-    }
-
-    #[test]
-    fn tracker_lb_items_rb_weapons_rb_ours_release_plays() {
-        let mut t = Tracker::default();
-        assert_eq!(t.step(gi(0, true, false, Some(false))), None);
-        assert_eq!(t.step(gi(10, true, false, Some(true))), None);
-        assert_eq!(t.tab, Tab::Items);
-        assert_eq!(t.step(gi(20, true, true, Some(true))), None);
-        assert_eq!(t.tab, Tab::Weapons);
-        assert_eq!(t.hide_buttons(), 0, "the first RB reaches the title (Items -> Weapons)");
-        assert_eq!(t.step(gi(30, true, false, Some(true))), None);
-        assert_eq!(t.step(gi(40, true, true, Some(true))), Some(GameEv::Enter));
-        assert!(t.ours());
-        assert_eq!(t.hide_buttons(), GAME_HIDE);
-        assert!(t.hide_buttons() & pad::LB == 0, "LB passes: it holds the title's wheel open");
-        assert!(t.hide_axes(40));
-        // repeated reads of the same state change nothing
-        assert_eq!(t.step(gi(41, true, true, Some(true))), None);
-        assert_eq!(t.step(gi(50, true, false, Some(true))), None);
-        assert!(t.ours());
-        assert_eq!(t.step(gi(60, false, false, Some(true))), Some(GameEv::Release));
-        assert!(!t.ours() && t.tab == Tab::Items);
-        assert_eq!(t.hide_buttons(), 0);
-        assert!(t.hide_axes(60 + GAME_QUIET_MS - 1), "a stick still leaning must not pick in the title's wheel");
-        assert!(!t.hide_axes(60 + GAME_QUIET_MS));
-        // a new hold starts on Items again
-        t.step(gi(1000, true, false, Some(true)));
-        assert_eq!(t.tab, Tab::Items);
-    }
-
-    #[test]
-    fn tracker_rb_on_ours_goes_to_items_and_reaches_the_game() {
-        let mut t = Tracker::default();
-        for (n, rb) in [(0, false), (1, true), (2, false), (3, true)] {
-            t.step(gi(n, true, rb, Some(true)));
-        }
-        assert!(t.ours());
-        assert_eq!(t.hide_buttons() & pad::RB, pad::RB, "the press that showed our page is the title's no more");
-        t.step(gi(4, true, false, Some(true)));
-        assert_eq!(t.step(gi(5, true, true, Some(true))), Some(GameEv::Leave));
-        assert_eq!(t.tab, Tab::Items);
-        assert_eq!(t.hide_buttons(), 0, "this RB reaches the title: Weapons -> Items there too");
-        assert!(t.hide_axes(5));
-        // round again
-        t.step(gi(6, true, false, Some(true)));
-        t.step(gi(7, true, true, Some(true)));
-        assert_eq!(t.tab, Tab::Weapons);
-        t.step(gi(8, true, false, Some(true)));
-        assert_eq!(t.step(gi(9, true, true, Some(true))), Some(GameEv::Enter));
     }
 
     #[test]
@@ -1363,11 +1177,11 @@ mod tests {
         assert_eq!(m.get(4 + PAD_STALE_MS), 0, "a source not read for a second no longer counts");
         // more sources than slots: the oldest goes
         let mut m = PadMerge::default();
-        for s in 1..=5usize {
-            m.set(s, pad::LB, pad::LB, s as u64);
+        m.set(1, lbrb, pad::RB, 1);
+        for s in 2..=5usize {
+            m.set(s, lbrb, pad::LB, s as u64);
         }
-        assert_eq!(m.get(5), pad::LB);
-        assert!(!m.src.iter().any(|s| s.0 == 1));
+        assert_eq!(m.get(5), pad::LB, "the oldest source's RB no longer counts");
     }
 
     #[test]

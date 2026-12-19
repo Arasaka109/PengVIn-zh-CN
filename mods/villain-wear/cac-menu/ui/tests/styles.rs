@@ -2,13 +2,11 @@
 //! (tucked, open, hood up, ...); hovering a style tries the piece on in it, a click or A keeps it; the kept piece keeps
 //! its style through Keep, Undo / Redo / Reset and the look the host saves and wears. Embedded font: these never skip.
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
 use cac_core::{Catalog, Gender, Piece, StyleTable, TryOnStatus as S, DEFAULT_PACK};
-use cac_ui::app::{App, Input, Key, Zone};
-use cac_ui::canvas::Canvas;
-use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
+use cac_ui::app::{Hit, Key};
 
 const TUCKED: u32 = 0x7374_b376;
 const ROLLED: u32 = 0x8b0d_4335;
@@ -31,75 +29,36 @@ fn styles_tsv() -> String {
     s
 }
 
-struct Rig {
-    app: App,
-    cv: Canvas,
-    mouse: Option<(f32, f32)>,
-}
-
 impl Rig {
     fn new(with_styles: bool) -> Rig {
         let mut c = Catalog::from_tsv(CATALOG).unwrap();
         if with_styles {
             c.set_styles(StyleTable::from_tsv(&styles_tsv()).unwrap());
         }
-        let mut b = MockBackend::new(Arc::new(c), &[], Gender::Female);
-        b.game_mut().slow = false;
-        let app = App::new(Box::new(b), Text::embedded().expect("font"), Gender::Female);
-        let mut r = Rig { app, cv: Canvas::new(1920, 1080), mouse: None };
+        let mut r = Rig::on(start_app(c, &[], Gender::Female), 1920, 1080);
         r.idle(100);
         r
     }
-    fn frames(&mut self, ms: u32, f: impl Fn(&mut Input)) {
-        let mut left = ms;
-        while left > 0 {
-            let dt = left.min(16);
-            let mut i = Input { mouse: self.mouse, dt_ms: dt, ..Input::default() };
-            f(&mut i);
-            self.app.frame(&i, &mut self.cv);
-            left -= dt;
-        }
-    }
-    fn idle(&mut self, ms: u32) {
-        self.frames(ms, |_| {});
-    }
-    fn once(&mut self, f: impl Fn(&mut Input)) {
-        let mut i = Input { mouse: self.mouse, dt_ms: 16, ..Input::default() };
-        f(&mut i);
-        self.app.frame(&i, &mut self.cv);
-    }
-    fn click(&mut self) {
-        self.once(|i| i.click = true);
+    fn press(&mut self) {
+        self.click();
         self.idle(50);
-    }
-    fn key(&mut self, k: Key) {
-        self.once(move |i| {
-            i.pad = true;
-            i.keys.push(k);
-        });
-    }
-    fn status(&self) -> S {
-        self.app.status_view().status.clone()
     }
     fn worn(&self) -> Vec<Piece> {
         self.app.status_view().committed.outfit.pieces().to_vec()
     }
-    fn card_holding(&self, item: u32) -> usize {
-        (0..self.app.result_count()).find(|&i| self.app.card_items(i).is_some_and(|v| v.contains(&item))).unwrap_or_else(|| panic!("no card for {item:x}"))
-    }
     /// Clicks the card holding `item`: its strip opens under its row.
     fn open(&mut self, item: u32) -> usize {
         let i = self.card_holding(item);
-        self.mouse = self.app.card_pos(i);
+        self.mouse = self.app.pos(Hit::Card(i));
         self.idle(50);
-        self.click();
+        self.press();
         // the pointer moves a little: the hold after opening ends
         self.mouse = self.mouse.map(|(x, y)| (x + 8.0, y));
         self.idle(50);
         i
     }
     fn pill(&mut self, k: usize) {
-        self.mouse = self.app.style_pill_pos(k);
+        self.mouse = self.app.pos(Hit::Style(k));
         assert!(self.mouse.is_some(), "style pill {k} is not laid out");
         self.idle(700);
     }
@@ -125,12 +84,12 @@ fn hovering_a_style_previews_it_and_a_click_keeps_it() {
     r.open(0x10);
     r.pill(1);
     assert_eq!(r.status(), S::Previewing(Piece { item: 0x10, pack: TUCKED }), "hover tries the tee on tucked");
-    r.click();
+    r.press();
     r.idle(300);
     assert!(r.worn().contains(&Piece { item: 0x10, pack: TUCKED }), "kept tucked: {:?}", r.worn());
     assert_eq!(r.app.take_kept_styled(), vec![(0x10, Some(TUCKED))], "the host hears the style with the keep");
     // the other colour of the card is tried in the same style
-    let blue = r.app.swatch_pos(1).expect("Blue swatch");
+    let blue = r.app.pos(Hit::Swatch(1)).expect("Blue swatch");
     r.mouse = Some(blue);
     r.idle(700);
     assert_eq!(r.status(), S::Previewing(Piece { item: 0x11, pack: TUCKED }));
@@ -141,14 +100,14 @@ fn a_worn_piece_changes_style_instead_of_coming_off_and_undo_brings_the_old_one(
     let mut r = Rig::new(true);
     let i = r.open(0x10);
     r.pill(1);
-    r.click();
+    r.press();
     r.idle(300);
     assert!(r.worn().contains(&Piece { item: 0x10, pack: TUCKED }));
     r.app.take_kept_styled();
     // rolled sleeves on the worn tee: kept in the new style, not taken off
     r.pill(2);
     assert_eq!(r.status(), S::Previewing(Piece { item: 0x10, pack: ROLLED }));
-    r.click();
+    r.press();
     r.idle(300);
     assert!(r.worn().contains(&Piece { item: 0x10, pack: ROLLED }), "{:?}", r.worn());
     assert!(!r.worn().iter().any(|p| p.item == 0x10 && p.pack == TUCKED), "one tee, in one style");
@@ -157,7 +116,7 @@ fn a_worn_piece_changes_style_instead_of_coming_off_and_undo_brings_the_old_one(
     assert_eq!(r.app.style_row(i).map(|x| x.2), Some(2));
     // the default style is a choice too
     r.pill(0);
-    r.click();
+    r.press();
     r.idle(300);
     assert!(r.worn().contains(&Piece { item: 0x10, pack: DEFAULT_PACK }));
     assert_eq!(r.app.take_kept_styled(), vec![(0x10, Some(DEFAULT_PACK))]);
@@ -174,7 +133,7 @@ fn a_worn_piece_changes_style_instead_of_coming_off_and_undo_brings_the_old_one(
     assert!(r.worn().contains(&Piece { item: 0x10, pack: ROLLED }));
     // a hover of the worn tee (no style chosen since the undo) goes out in the style it is worn in
     let c = r.card_holding(0x10);
-    r.mouse = r.app.card_pos(c);
+    r.mouse = r.app.pos(Hit::Card(c));
     r.idle(700);
     assert_eq!(r.status(), S::Previewing(Piece { item: 0x10, pack: ROLLED }));
 }
@@ -188,7 +147,7 @@ fn a_single_version_with_styles_opens_its_strip_and_keeps_a_style() {
     assert_eq!(labels, vec!["Open", "Closed"]);
     r.pill(1);
     assert_eq!(r.status(), S::Previewing(Piece { item: 0x20, pack: CLOSED }));
-    r.click();
+    r.press();
     r.idle(300);
     assert!(r.worn().contains(&Piece { item: 0x20, pack: CLOSED }));
 }
@@ -197,7 +156,7 @@ fn a_single_version_with_styles_opens_its_strip_and_keeps_a_style() {
 fn the_pad_walks_into_the_style_row_and_keeps_a_style() {
     let mut r = Rig::new(true);
     let c = r.card_holding(0x10);
-    while r.app.zone_now() != Zone::Grid {
+    while !matches!(r.app.cursor(), Hit::Card(_)) {
         r.key(Key::Down);
     }
     while r.app.focus_index() != c {
@@ -205,7 +164,7 @@ fn the_pad_walks_into_the_style_row_and_keeps_a_style() {
     }
     r.key(Key::Accept); // keeps the shown colour and opens the strip
     r.idle(300);
-    assert_eq!(r.app.zone_now(), Zone::Variants);
+    assert!(matches!(r.app.cursor(), Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones));
     r.key(Key::Down); // from the only swatch row: into the Style row
     assert!(r.app.style_row(c).is_some());
     r.key(Key::Right);
@@ -219,7 +178,7 @@ fn the_pad_walks_into_the_style_row_and_keeps_a_style() {
     assert_eq!(r.status(), S::Previewing(Piece { item: 0x10, pack: ROLLED }));
     r.key(Key::Accept);
     r.idle(300);
-    assert_eq!(r.app.zone_now(), Zone::Grid);
+    assert!(matches!(r.app.cursor(), Hit::Card(_)));
     assert!(r.worn().contains(&Piece { item: 0x10, pack: ROLLED }), "{:?}", r.worn());
 }
 
@@ -232,9 +191,9 @@ fn without_a_style_table_nothing_changes() {
     r.mouse = None;
     r.idle(50);
     let b = r.card_holding(0x20);
-    r.mouse = r.app.card_pos(b);
+    r.mouse = r.app.pos(Hit::Card(b));
     r.idle(700);
-    r.click();
+    r.press();
     r.idle(300);
     assert!(r.worn().contains(&Piece::new(0x20)));
 }

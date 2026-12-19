@@ -84,15 +84,9 @@ pub fn spec_of(item: u32) -> Option<&'static MatSpec> {
     SPECS.iter().find(|s| s.item == item)
 }
 
-/// Book part ids drawn into a mask's diffuse texture by PengVIn's texture override (villain-wear
-/// `mask_texture.rs`), never by the map-19 worker: the three zones Main, Accent, Trim and the painted eyes.
-pub const TEX_ZONE_PARTS: [u8; 3] = [16, 17, 18];
 pub const TEX_EYE_PART: u8 = 20;
 /// Book part id storing the swappable painted-eye style (`[style_u8, 0, 0]`: 1=Star, 2=Heart, 3=Round).
 pub const TEX_EYE_STYLE_PART: u8 = 21;
-
-/// Swappable eye style ids stored in `TEX_EYE_STYLE_PART`.
-pub const EYE_STYLES: [(u8, &str); 3] = [(1, "Star"), (2, "Heart"), (3, "Round")];
 
 /// True when `item` supports interchangeable stamped eye styles (Fox, M7 Fox, M9 Cat, M6 GS, Mask 4).
 pub fn supports_eye_style(item: u32) -> bool {

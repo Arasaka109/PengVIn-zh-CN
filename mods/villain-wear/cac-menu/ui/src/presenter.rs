@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use cac_core::camera::CameraKeys;
 use cac_render::cursor::{Pointer, PointerFrame};
 use cac_render::{Focus, Owner, Writer};
 
@@ -23,11 +22,6 @@ pub struct RawFrame {
     pub compare_held: bool,
     /// The keys or pad came from a controller or keyboard (not the pointer).
     pub pad: bool,
-    /// Camera keys held this frame (numpad), right stick and trigger zoom, already shaped (dead zone applied, see
-    /// `cac_input_pure::shape`). Neutral by default; the app only acts on them while the studio camera is live.
-    pub cam_keys: CameraKeys,
-    pub cam_stick: (f32, f32),
-    pub cam_trigger: f32,
 }
 
 pub struct Presenter {
@@ -70,14 +64,13 @@ pub const IDLE_FRAME_MS: u32 = 100;
 fn same_input(a: &RawFrame, b: &RawFrame) -> bool {
     let (p, q) = (&a.pointer, &b.pointer);
     p.pos == q.pos && p.left_down == q.left_down && p.right_down == q.right_down && p.middle_down == q.middle_down
-        && a.compare_held == b.compare_held && a.cam_keys == b.cam_keys && a.cam_stick == b.cam_stick && a.cam_trigger == b.cam_trigger
+        && a.compare_held == b.compare_held
 }
 
 /// Whether this frame brings anything new (an event, or a held state or position that differs from the last).
 fn input_arrived(raw: &RawFrame, last: Option<&RawFrame>) -> bool {
     let p = &raw.pointer;
     p.click || p.right_click || p.middle_click || p.wheel != 0.0 || !p.typed.is_empty() || !raw.keys.is_empty() || raw.pad
-        || raw.cam_stick != (0.0, 0.0) || raw.cam_trigger != 0.0
         || last.is_none_or(|l| !same_input(raw, l))
 }
 
@@ -327,9 +320,6 @@ impl Presenter {
             mouse_down: raw.pointer.left_down,
             right_down: raw.pointer.right_down,
             middle_down: raw.pointer.middle_down,
-            cam_keys: raw.cam_keys,
-            cam_stick: raw.cam_stick,
-            cam_trigger: raw.cam_trigger,
             ..Input::default()
         };
         self.app.frame(&input, &mut self.canvas);

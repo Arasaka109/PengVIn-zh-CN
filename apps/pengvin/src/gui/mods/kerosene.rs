@@ -10,12 +10,12 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
 use pengvin_gui::KeroseneSettings;
-use pengvin_gui::slint::{Image, ModelRc, SharedString, VecModel};
-use pengvin_loader::mods;
+use pengvin_gui::slint::Image;
+use pengvin_runtime::mods;
 use tempfile::NamedTempFile;
 
 use super::library::{self, Metadata};
-use super::{Activity, App, open, s};
+use super::{Activity, App, open, s, view};
 
 /// The `.pengvin.mod` metadata of the build `mods/kerosene` makes.
 const NAME: &str = "Kerosene";
@@ -117,9 +117,7 @@ pub(super) fn find(root: &Path, file: &str, label: &str, meta: &Metadata) -> Opt
     }
     let folder = folder(root, file)?;
     let text = read(&folder).ok()?;
-    let languages = languages(&folder);
-    let chosen = value(&text, "language");
-    let language = languages.iter().position(|(code, _)| Some(code.as_bytes()) == chosen).unwrap_or(0);
+    let (languages, language) = languages(&folder, &text);
     let (keys, key) = menu_keys(&text);
     Some(Settings {
         file: folder.join(SETTINGS).is_file(),
@@ -134,14 +132,13 @@ pub(super) fn find(root: &Path, file: &str, label: &str, meta: &Metadata) -> Opt
 
 impl Settings {
     pub(super) fn row(self) -> KeroseneSettings {
-        let strings = |v: Vec<&str>| ModelRc::new(VecModel::from(v.into_iter().map(SharedString::from).collect::<Vec<_>>()));
         let index = |i: usize| i32::try_from(i).unwrap_or(-1);
         KeroseneSettings {
             banner: banner(&self.folder),
             file: self.file,
-            languages: strings(self.languages),
+            languages: view::strings(self.languages),
             language: index(self.language),
-            keys: strings(self.keys),
+            keys: view::strings(self.keys),
             key: index(self.key),
             first: index(self.pad[0]),
             second: index(self.pad[1]),
@@ -251,12 +248,15 @@ fn with_value(text: &[u8], key: &str, value: &str) -> Vec<u8> {
 }
 
 /// The languages Kerosene can show from its folder: English, and those whose locale file is there.
-fn languages(folder: &Path) -> Vec<(&'static str, &'static str)> {
+fn languages(folder: &Path, text: &[u8]) -> (Vec<(&'static str, &'static str)>, usize) {
     let locales = folder.join("locales");
-    LANGUAGES
+    let languages: Vec<_> = LANGUAGES
         .into_iter()
         .filter(|(code, _)| *code == "en-US" || locales.join(format!("{code}.ini")).is_file())
-        .collect()
+        .collect();
+    let chosen = value(text, "language");
+    let shown = languages.iter().position(|(code, _)| Some(code.as_bytes()) == chosen).unwrap_or(0);
+    (languages, shown)
 }
 
 /// A key as Kerosene reads one (keyFromName): its name in any case, or its code as 0x...
@@ -372,9 +372,7 @@ fn pick(pad: [usize; 2], place: usize, button: usize, taken: &[[usize; 2]]) -> O
 /// settings.ini with `language` set to the language named `name`, if Kerosene's folder has it.
 /// The language already shown changes nothing.
 fn set_language(folder: &Path, text: &[u8], name: &str) -> Result<Vec<u8>> {
-    let languages = languages(folder);
-    let chosen = value(text, "language");
-    let shown = languages.iter().position(|(code, _)| Some(code.as_bytes()) == chosen).unwrap_or(0);
+    let (languages, shown) = languages(folder, text);
     let index = languages.iter().position(|(_, n)| *n == name).context("This language is not in Kerosene's folder.")?;
     Ok(if index == shown { text.to_vec() } else { with_value(text, "language", languages[index].0) })
 }
@@ -421,7 +419,7 @@ impl App {
 
     pub(super) fn wire_kerosene(self: &std::rc::Rc<Self>) {
         let ui = self.mods_ui();
-        ui.set_buttons(ModelRc::new(VecModel::from(BUTTONS.map(SharedString::from).to_vec())));
+        ui.set_buttons(view::strings(BUTTONS));
         let me = self.clone();
         ui.on_set_language(move |file, name| me.edit_kerosene(&file, |folder, text| set_language(folder, text, &name)));
         let me = self.clone();

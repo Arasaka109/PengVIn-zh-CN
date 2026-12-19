@@ -4,7 +4,7 @@ use pengvin_core::config::{Entry, Origins, Section};
 use pengvin_probe::Mutex;
 
 use crate::graphics_ui::{self, KEYS, Pick, Row};
-use pengvin_loader::graphics_settings::Preset;
+use pengvin_game::graphics_settings::Preset;
 use crate::run::failure::Failure;
 use crate::settings::{self, Settings, Written};
 
@@ -22,182 +22,39 @@ pub(super) struct MenuRow {
     pub pinned: bool,
 }
 
+enum Field {
+    Graphics(Row),
+    Direct { entry: Entry, inherited: Option<toml::Value> },
+}
+
 struct Item {
     key: &'static str,
-    row: Row,
+    field: Field,
     picks: Vec<Pick>,
     selected: usize,
     /// A `--set` of this run gives the key; the row then holds that value.
     pinned: bool,
 }
 
-static ROWS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
+struct Page {
+    items: Vec<Item>,
+    asked: Option<usize>,
+}
+
+static PAGE: Mutex<Page> = Mutex::new(Page { items: Vec::new(), asked: None });
 
 /// The settings the launcher shows that the pause menu has no row of its own for. Their rows follow the graphics
 /// ones, from `FIRST_SID + KEYS.len()`.
-pub(super) const LISTED: &[&str] = &[
-    "audio.mute",
-    "audio.speakers",
-    "title.skip_bink",
-    "title.add_ons",
-    "title.first_person",
-    "title.splash",
-    "run.warm_objects",
-    "display.window_system",
-    "display.frame_latency",
-    "display.hud",
-    "display.hdr_peak",
-    "display.hdr_ui_white",
-    "display.render_scale",
-    "display.load_ray_tracing",
-    "display.fast_shaders",
-    "input.keyboard_mouse",
-    "input.background_gamepad",
-    "input.buttons.a",
-    "input.buttons.b",
-    "input.buttons.x",
-    "input.buttons.y",
-    "input.buttons.lb",
-    "input.buttons.rb",
-    "input.buttons.lt",
-    "input.buttons.rt",
-    "input.buttons.ls",
-    "input.buttons.rs",
-    "input.buttons.view",
-    "input.buttons.menu",
-    "input.buttons.up",
-    "input.buttons.down",
-    "input.buttons.left",
-    "input.buttons.right",
-    "display.hud_placement",
-];
-
-/// The steps a listed number offers; `None` first is the unset value. Labels are percents for the scales.
-const LISTED_STEPS: &[(&str, &[f64], bool)] = &[
-    ("display.frame_latency", &[1.0, 2.0], false),
-    ("display.hdr_peak", &[400.0, 600.0, 800.0, 1000.0, 1500.0, 2000.0, 4000.0, 10000.0], false),
-    ("display.hdr_ui_white", &[100.0, 150.0, 203.0, 250.0, 300.0, 400.0], false),
-    ("display.render_scale", &[0.5, 0.6, 0.67, 0.75, 0.8, 0.9, 1.0], true),
-];
-
-/// A row of [`LISTED`].
-struct Listed {
-    key: &'static str,
-    entry: Entry,
-    picks: Vec<Pick>,
-    selected: usize,
-    pinned: bool,
+pub(super) fn listed() -> &'static [&'static str] {
+    static LISTED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    LISTED.get_or_init(|| {
+        let rows = settings::layout::sections().flatten();
+        rows.filter(|row| row.ui == settings::layout::Ui::Both && !super::page::placed(row.key)).map(|row| row.key).collect()
+    })
 }
 
-static LISTED_ROWS: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
-
-/// The rows of [`LISTED`] as `resolved` sets them.
-fn listed_rows(resolved: &settings::Resolved, pinned: &[String]) -> Vec<Listed> {
-    let entries = resolved.entries();
-    LISTED
-        .iter()
-        .filter_map(|&key| {
-            let entry = entries.iter().find(|entry| entry.key == key)?.clone();
-            let picks = listed_picks(&entry);
-            let mut row = Listed { key, entry, picks, selected: 0, pinned: pinned.iter().any(|at| at == key) };
-            row.selected = row.at(row.entry.value.as_ref());
-            Some(row)
-        })
-        .collect()
-}
-
-fn listed_picks(entry: &Entry) -> Vec<Pick> {
-    let pick = |value: toml::Value| Pick { label: graphics_ui::label(entry, &value), value: Some(value) };
-    match &entry.shape {
-        pengvin_core::config::Shape::Switch => vec![pick(false.into()), pick(true.into())],
-        pengvin_core::config::Shape::Choice { options, .. } => options.iter().map(|option| pick(option.value.clone())).collect(),
-        _ => {
-            let (steps, percent) = LISTED_STEPS
-                .iter()
-                .find(|(key, ..)| *key == entry.key)
-                .map_or((&[][..], false), |(_, steps, percent)| (*steps, *percent));
-            let whole = entry.value.as_ref().is_some_and(toml::Value::is_integer);
-            let unset = std::iter::once(Pick { value: None, label: "Auto".to_owned() }).filter(|_| entry.value.is_none() || !whole && optional(entry));
-            // A value the file holds off the steps stays a step of its own, so the row shows it and keeps it.
-            let mut steps = steps.to_vec();
-            if let Some(held) = entry.value.as_ref().and_then(toml::Value::as_float)
-                && !steps.is_empty()
-                && !steps.iter().any(|&step| (step - held).abs() < 1e-6)
-            {
-                steps.push(held);
-                steps.sort_by(f64::total_cmp);
-            }
-            unset
-                .chain(steps.into_iter().map(|step| Pick {
-                    label: if percent { format!("{}%", (step * 100.0).round()) } else { format!("{step}") },
-                    value: Some(if whole || entry.key == "display.frame_latency" { toml::Value::Integer(step as i64) } else { toml::Value::Float(step) }),
-                }))
-                .collect()
-        }
-    }
-}
-
-/// Whether the key may be left unset: an `Option` setting, which has no value until set.
-fn optional(entry: &Entry) -> bool {
-    matches!(entry.key.as_str(), "display.hdr_peak" | "display.hdr_ui_white" | "display.render_scale")
-}
-
-impl Listed {
-    /// The pick nearest `value`; the unset pick for none.
-    fn at(&self, value: Option<&toml::Value>) -> usize {
-        let number = |value: &toml::Value| value.as_float().or_else(|| value.as_integer().map(|n| n as f64));
-        match value {
-            None => 0,
-            Some(value) => self
-                .picks
-                .iter()
-                .position(|pick| pick.value.as_ref() == Some(value))
-                .or_else(|| {
-                    let want = number(value)?;
-                    self.picks
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(at, pick)| Some((at, (number(pick.value.as_ref()?)? - want).abs())))
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|(at, _)| at)
-                })
-                .unwrap_or(0),
-        }
-    }
-
-    fn menu_row(&self) -> MenuRow {
-        let mut help = vec![self.entry.help.to_string()];
-        if let Some(pick) = self.picks.get(self.selected)
-            && let Some((_, to)) = settings::button_pair(self.key, pick.value.as_ref())
-        {
-            help.push(settings::button_line(&self.entry.title, to, &pick.label));
-        }
-        if self.pinned {
-            help.push("Launch options override saved settings.".to_owned());
-        }
-        if graphics_ui::next_launch(self.key) {
-            help.push(graphics_ui::NEXT_LAUNCH.to_owned());
-        }
-        help.retain(|line| !line.is_empty());
-        MenuRow {
-            title: self.entry.title.to_string(),
-            help: help.join("\n"),
-            labels: self.picks.iter().map(|pick| pick.label.clone()).collect(),
-            selected: self.selected,
-            pinned: self.pinned,
-        }
-    }
-}
-
-/// The place of a listed row, from its setting id.
-fn listed_place(sid: u32) -> Option<usize> {
-    let at = usize::try_from(sid.checked_sub(FIRST_SID + KEYS.len() as u32)?).ok()?;
-    (at < LISTED.len()).then_some(at)
-}
-
-/// The setting id of `key`'s listed row.
 pub(super) fn listed_sid(key: &str) -> Option<u32> {
-    let at = LISTED_ROWS.lock().ok()?.iter().position(|row| row.key == key)?;
+    let at = listed().iter().position(|&listed| listed == key)?;
     Some(FIRST_SID + (KEYS.len() + at) as u32)
 }
 
@@ -217,69 +74,39 @@ pub(super) fn reload() {
             Vec::new()
         }
     };
-    if let Ok(mut held) = ROWS.lock() {
-        *held = rows;
-    }
-    let listed = settings::written()
-        .and_then(|written| {
-            let resolved = settings::resolve_run(&written.file, written.profile.as_deref()).ok()?;
-            Some(listed_rows(&resolved, &written.pinned))
-        })
-        .unwrap_or_default();
-    if let Ok(mut held) = LISTED_ROWS.lock() {
-        *held = listed;
+    if let Ok(mut page) = PAGE.lock() {
+        *page = Page { items: rows, asked: None };
     }
 }
 
 pub(super) fn row(sid: u32) -> Option<MenuRow> {
-    if let Some(at) = listed_place(sid) {
-        return LISTED_ROWS.lock().ok()?.get(at).map(Listed::menu_row);
-    }
-    let at = place(sid)?;
-    ROWS.lock().ok()?.get(at).map(Item::menu_row)
+    let at = sid.checked_sub(FIRST_SID)? as usize;
+    PAGE.lock().ok()?.items.get(at).map(Item::menu_row)
 }
 
-/// The preset pick waiting for the title's CONFIRM: the index on the preset row's list.
-static ASKED_PRESET: Mutex<Option<usize>> = Mutex::new(None);
-
-/// Picks `index` of the row's labels and queues it for the next save. A preset pick sets every graphics setting,
-/// so it waits for the title's CONFIRM first.
 pub(super) fn choose(sid: u32, index: usize) {
-    if let Some(at) = listed_place(sid) {
-        let change = LISTED_ROWS.lock().ok().and_then(|mut rows| {
-            let row = rows.get_mut(at).filter(|row| !row.pinned && row.selected != index)?;
-            let value = row.picks.get(index)?.value.clone();
-            row.selected = index;
-            Some((row.key, value))
-        });
-        if let Some((key, value)) = change {
-            apply_live(key, value.as_ref());
-            super::config::queue(key, value);
-            super::config::mark_dirty();
-        }
-        return;
-    }
-    if place(sid) == Some(0) {
-        if ROWS.lock().ok().and_then(|rows| rows.first().map(|item| item.pinned)) != Some(false) {
+    let Some(at) = sid.checked_sub(FIRST_SID) else { return };
+    let Ok(mut page) = PAGE.lock() else { return };
+    if at == 0 {
+        if !page.items.first().is_some_and(|item| !item.pinned && index < item.picks.len()) {
             return;
         }
-        if let Ok(mut asked) = ASKED_PRESET.lock() {
-            *asked = Some(index);
-        }
+        page.asked = Some(index);
+        drop(page);
         super::menu::push_preset_confirm_modal();
         return;
     }
-    let change = place(sid).and_then(|at| pick_at(&mut ROWS.lock().ok()?, at, index));
-    if let Some((key, value)) = change {
-        super::config::queue(key, value);
-        super::config::mark_dirty();
-    }
+    let Some((key, value)) = pick_at(&mut page.items, at as usize, index) else { return };
+    drop(page);
+    apply_live(key, value.as_ref());
+    super::config::queue(key, value);
 }
 
-/// The title's answer to the preset question: CONFIRM sets the preset and every graphics setting to its values.
 pub(super) fn answer_preset(confirmed: bool) {
-    let asked = ASKED_PRESET.lock().ok().and_then(|mut asked| asked.take());
-    let fill = asked.filter(|_| confirmed).and_then(|index| fill_preset(&mut ROWS.lock().ok()?, index));
+    let fill = PAGE.lock().ok().and_then(|mut page| {
+        let index = page.asked.take().filter(|_| confirmed)?;
+        fill_preset(&mut page.items, index)
+    });
     if let Some(fill) = fill {
         for (key, value) in &fill {
             if super::config::pinned(key) {
@@ -297,7 +124,6 @@ pub(super) fn answer_preset(confirmed: bool) {
         for (key, value) in fill {
             super::config::queue(key, Some(value));
         }
-        super::config::mark_dirty();
     }
     super::page::show_tab_in_place();
 }
@@ -311,13 +137,10 @@ pub(super) fn sync_slider(sid: u32, reset: bool) {
         SID_MBLUR_SCALE => ("graphics.motion_blur_scale", toml::Value::Float(draft::motion_blur_scale().into())),
         _ => return,
     };
-    let Ok(mut rows) = ROWS.lock() else { return };
-    let Some(item) = rows.iter_mut().find(|item| item.key == key && !item.pinned) else { return };
-    item.row.put((!reset).then_some(&graphics_ui::shortest(&value)));
-    graphics_ui::mark_custom(rows.iter_mut().map(|item| &mut item.row));
-    if let Some(preset) = rows.first_mut() {
-        (preset.picks, preset.selected) = options(&preset.row);
-    }
+    let Ok(mut page) = PAGE.lock() else { return };
+    let Some(item) = page.items.iter_mut().find(|item| item.key == key && !item.pinned) else { return };
+    item.put((!reset).then_some(&graphics_ui::shortest(&value)));
+    refresh(&mut page.items, false);
 }
 
 fn number(value: &toml::Value) -> f32 {
@@ -326,80 +149,57 @@ fn number(value: &toml::Value) -> f32 {
 
 /// Sets the preset at `index` of its row's list and every row to the value it gives; gives the writes.
 fn fill_preset(rows: &mut [Item], index: usize) -> Option<Vec<(&'static str, toml::Value)>> {
-    let preset: Preset = rows.first()?.picks.get(index)?.value.clone()?.try_into().ok()?;
+    let preset: Preset = rows.first().filter(|row| !row.pinned)?.picks.get(index)?.value.clone()?.try_into().ok()?;
     let fill = graphics_ui::preset_fill(preset);
-    for (key, value) in &fill {
-        if let Some(item) = rows.iter_mut().find(|item| item.key == *key && !item.pinned) {
-            item.row.put(Some(value));
+    for (item, (_, value)) in rows.iter_mut().zip(&fill) {
+        if !item.pinned {
+            item.put(Some(value));
         }
     }
-    follow_preset(rows, 0);
+    refresh(rows, true);
     Some(fill)
 }
 
 fn apply_live(key: &str, value: Option<&toml::Value>) {
     if key == "display.hud_placement" {
-        pengvin_loader::ultrawide::center_hud(value.and_then(toml::Value::as_str) == Some("centered"));
+        pengvin_game::ultrawide::center_hud(value.and_then(toml::Value::as_str) == Some("centered"));
     }
     if let Some((from, to)) = settings::button_pair(key, value) {
         rico::pad::layout::set(from, to);
-        pengvin_loader::pad_effects::follow_button_layout();
+        pengvin_game::pad_effects::follow_button_layout();
     }
 }
 
-/// Queues the removal of the row's key and gives the key; None for a pinned row or one that is not a graphics one.
 pub(super) fn reset(sid: u32) -> Option<&'static str> {
-    if let Some(at) = listed_place(sid) {
-        let entries = entries(super::config::inherited_settings());
-        let mut rows = LISTED_ROWS.lock().ok()?;
-        let row = rows.get_mut(at).filter(|row| !row.pinned)?;
-        let value = entries.iter().find(|entry| entry.key == row.key).and_then(|entry| entry.value.clone());
-        row.selected = row.at(value.as_ref());
-        apply_live(row.key, value.as_ref());
-        super::config::queue::<toml::Value>(row.key, None);
-        return Some(row.key);
-    }
-    let at = place(sid)?;
-    let pinned = settings::written().map_or(&[][..], |written| &written.pinned);
-    let key = restore(&mut ROWS.lock().ok()?, pinned, at)?;
+    let at = sid.checked_sub(FIRST_SID)? as usize;
+    let mut page = PAGE.lock().ok()?;
+    let key = restore(&mut page.items, at)?;
+    let value = page.items[at].entry().value.clone();
+    drop(page);
+    apply_live(key, value.as_ref());
     super::config::queue::<toml::Value>(key, None);
     Some(key)
 }
 
-/// Picks `index` on the row at `at` and gives the change to save.
-fn pick_at(
-    rows: &mut [Item],
-    at: usize,
-    index: usize,
-) -> Option<(&'static str, Option<toml::Value>)> {
+fn pick_at(rows: &mut [Item], at: usize, index: usize) -> Option<(&'static str, Option<toml::Value>)> {
     let change = rows.get_mut(at)?.choose(index)?;
-    follow_preset(rows, at);
-    mark_custom(rows);
+    if at < KEYS.len() {
+        refresh(rows, at == 0);
+    }
     Some(change)
 }
 
-/// After the preset row changed, every row shows what it inherits from the new preset.
-fn follow_preset(rows: &mut [Item], at: usize) {
-    if KEYS[at] != "graphics.preset" {
-        return;
+fn refresh(rows: &mut [Item], preset_changed: bool) {
+    if preset_changed && let Some(preset) = rows.first().and_then(|item| item.entry().value.clone()) {
+        for row in rows.iter_mut().filter_map(Item::graphics) {
+            row.follow(&preset);
+        }
     }
-    let preset = rows[at]
-        .row
-        .entry
-        .value
-        .clone()
-        .expect("the preset has a value");
-    for item in rows.iter_mut() {
-        item.row.follow(&preset);
-    }
-    mark_custom(rows);
-}
-
-/// Names the preset "Custom" while a row's value differs from it, and lists every row again.
-fn mark_custom(rows: &mut [Item]) {
-    graphics_ui::mark_custom(rows.iter_mut().map(|item| &mut item.row));
+    graphics_ui::mark_custom(rows.iter_mut().filter_map(Item::graphics));
     for item in rows {
-        (item.picks, item.selected) = options(&item.row);
+        if let Field::Graphics(row) = &item.field {
+            (item.picks, item.selected) = options(row);
+        }
     }
 }
 
@@ -420,63 +220,49 @@ fn options(row: &Row) -> (Vec<Pick>, usize) {
     (picks, selected)
 }
 
-/// Moves the row at `at` to what removing its key leaves and gives the key: none if it is pinned or not loaded.
-fn restore(rows: &mut [Item], pinned: &[String], at: usize) -> Option<&'static str> {
-    let key = KEYS[at];
-    if pinned.iter().any(|pinned| pinned == key) {
-        return None;
+fn restore(rows: &mut [Item], at: usize) -> Option<&'static str> {
+    let item = rows.get_mut(at).filter(|item| !item.pinned)?;
+    let key = item.key;
+    match &mut item.field {
+        Field::Direct { entry, inherited } => {
+            entry.value.clone_from(inherited);
+            (item.picks, item.selected) = graphics_ui::menu_options(entry);
+        }
+        Field::Graphics(row) => {
+            row.put(None);
+            refresh(rows, at == 0);
+        }
     }
-    rows.get_mut(at)?.remove();
-    follow_preset(rows, at);
-    mark_custom(rows);
     Some(key)
 }
 
-fn place(sid: u32) -> Option<usize> {
-    let at = usize::try_from(sid.checked_sub(FIRST_SID)?).ok()?;
-    (at < KEYS.len()).then_some(at)
-}
-
-/// The rows of the run's file and profile; `booted` gives the values of the keys a `--set` pins.
 fn load(written: &Written, booted: &Settings) -> Result<Vec<Item>, Failure> {
-    let resolved = settings::resolve_run(&written.file, written.profile.as_deref())?;
-    // Only a --set of title.console outranks the one the file gives now.
-    let console_pinned = written
-        .pinned
-        .iter()
-        .any(|pinned| pinned == "title.console");
-    // A pinned console decides the preset with none set, as it did at boot.
-    let unset = matches!(resolved.origins.of("graphics.preset"), pengvin_core::config::Source::Default);
-    let console_preset = console_pinned.then(|| settings::console_preset(booted.title.console));
-    let booted = entries(booted);
-    let mut items: Vec<Item> = graphics_ui::rows(&resolved)?
-        .into_iter()
-        .zip(KEYS)
-        .map(|(mut row, &key)| {
-            if let Some(console_preset) = console_preset {
-                row.console_preset = console_preset;
-                if unset && key == "graphics.preset" {
-                    row.entry.value = pengvin_core::config::shown(&console_preset);
-                }
-            }
-            let pin = written.pinned.iter().any(|pinned| pinned == key);
-            let pin = pin.then(|| value_of(&booted, key)).flatten();
-            // A locked row stands at what this run booted with; nothing of that is saved.
-            if let Some(value) = &pin {
-                row.put(Some(value));
-            }
-            let (picks, selected) = options(&row);
-            Item {
-                key,
-                picks,
-                selected,
-                pinned: pin.is_some(),
-                row,
-            }
-        })
-        .collect();
-    // Unset rows take a pinned preset, not the saved one.
-    follow_preset(&mut items, 0);
+    let mut resolved = settings::resolve_run(&written.file, written.profile.as_deref())?;
+    let pinned = |key: &str| written.pinned.iter().any(|pin| pin == key);
+    if pinned("title.console") {
+        resolved.settings.title.console = booted.title.console;
+        if matches!(resolved.origins.of("graphics.preset"), pengvin_core::config::Source::Default) {
+            resolved.settings.graphics.preset = settings::console_preset(booted.title.console);
+        }
+    }
+    let mut values = resolved.values();
+    if !written.pinned.is_empty() {
+        let booted = entries(booted);
+        for entry in values.current.iter_mut().filter(|entry| pinned(&entry.key)) {
+            entry.value = value_of(&booted, &entry.key);
+        }
+    }
+    let mut items: Vec<_> = graphics_ui::rows(&resolved, &values).into_iter().zip(KEYS).map(|(mut row, &key)| {
+        row.here |= pinned(key);
+        Item { key, field: Field::Graphics(row), pinned: pinned(key), picks: Vec::new(), selected: 0 }
+    }).collect();
+    refresh(&mut items, true);
+    for &key in listed() {
+        let entry = values.current.iter().find(|entry| entry.key == key).expect("a menu key is a setting").clone();
+        let inherited = value_of(&values.inherited, key);
+        let (picks, selected) = graphics_ui::menu_options(&entry);
+        items.push(Item { key, field: Field::Direct { entry, inherited }, picks, selected, pinned: pinned(key) });
+    }
     Ok(items)
 }
 
@@ -491,24 +277,51 @@ fn value_of(entries: &[Entry], key: &str) -> Option<toml::Value> {
 }
 
 impl Item {
+    fn entry(&self) -> &Entry {
+        match &self.field {
+            Field::Graphics(row) => &row.entry,
+            Field::Direct { entry, .. } => entry,
+        }
+    }
+
+    fn graphics(&mut self) -> Option<&mut Row> {
+        match &mut self.field {
+            Field::Graphics(row) => Some(row),
+            Field::Direct { .. } => None,
+        }
+    }
+
+    fn put(&mut self, value: Option<&toml::Value>) {
+        match &mut self.field {
+            Field::Graphics(row) => row.put(value),
+            Field::Direct { entry, .. } => entry.value = value.cloned(),
+        }
+    }
+
     fn menu_row(&self) -> MenuRow {
-        let value = self.row.entry.value.as_ref();
-        let warning = graphics_ui::warning(self.key, value);
-        let mut help = vec![self.row.entry.help.to_owned()];
-        help.extend(Some(self.row.source_note()).filter(|note| !note.is_empty()));
-        help.extend(warning.map(str::to_owned));
-        help.extend(value.filter(|_| self.pinned).map(|value| {
-            format!(
-                "Launch options override saved settings ({}).",
-                graphics_ui::label(&self.row.entry, value)
-            )
-        }));
+        let entry = self.entry();
+        let value = entry.value.as_ref();
+        let mut help = vec![entry.help.to_owned()];
+        if let Field::Graphics(row) = &self.field {
+            help.push(row.source_note());
+            help.extend(graphics_ui::warning(self.key, value).map(str::to_owned));
+            if self.pinned && let Some(value) = value {
+                help.push(format!("Launch options override saved settings ({}).", graphics_ui::label(entry, value)));
+            }
+        } else {
+            if let Some((_, to)) = settings::button_pair(self.key, value) {
+                help.push(settings::button_line(&entry.title, to, &self.picks[self.selected].label));
+            }
+            if self.pinned {
+                help.push("Launch options override saved settings.".to_owned());
+            }
+        }
         if graphics_ui::next_launch(self.key) {
             help.push(graphics_ui::NEXT_LAUNCH.to_owned());
         }
         help.retain(|line| !line.is_empty());
         MenuRow {
-            title: self.row.entry.title.clone(),
+            title: entry.title.clone(),
             help: help.join("\n"),
             labels: self.picks.iter().map(|pick| pick.label.clone()).collect(),
             selected: self.selected,
@@ -516,24 +329,14 @@ impl Item {
         }
     }
 
-    /// Moves the row to `index` and gives the change to save: None when pinned, there already or out of the list.
     fn choose(&mut self, index: usize) -> Option<(&'static str, Option<toml::Value>)> {
         if self.pinned || index == self.selected {
             return None;
         }
         let value = self.picks.get(index)?.value.clone();
-        self.row.put(value.as_ref());
+        self.put(value.as_ref());
         self.selected = index;
         Some((self.key, value))
-    }
-
-    fn remove(&mut self) {
-        self.row.put(None);
-        self.selected = self
-            .picks
-            .iter()
-            .position(|pick| pick.value.is_none() || pick.value == self.row.entry.value)
-            .expect("the inherited value is listed");
     }
 }
 
@@ -543,7 +346,7 @@ mod tests {
 
     use super::*;
     use crate::settings::Flag;
-    use pengvin_loader::graphics_settings::Graphics;
+    use pengvin_game::graphics_settings::Graphics;
 
     struct Tree {
         _dir: tempfile::TempDir,
@@ -640,9 +443,7 @@ mod tests {
     #[test]
     fn a_listed_row_offers_its_values_and_stands_at_the_saved_one() {
         let tree = tree("[audio]\nmute = true\n[display]\nrender_scale = 0.7\n", None, &[]);
-        let resolved = settings::resolve_run(&tree.written.file, None).expect("resolves");
-        let rows = listed_rows(&resolved, &[]);
-        assert_eq!(rows.len(), LISTED.len(), "every listed key has a row");
+        let rows = open(&tree);
         let shown = |key: &str| {
             let row = rows.iter().find(|row| row.key == key).expect("a row").menu_row();
             assert!(row.labels.len() >= 2, "{key}: {:?}", row.labels);
@@ -715,7 +516,7 @@ mod tests {
         let mut changes = Vec::new();
         for (key, want) in cases {
             let at = KEYS.iter().position(|at| *at == key).expect("a key");
-            restore(&mut items, &[], at).expect("a row");
+            restore(&mut items, at).expect("a row");
             changes.push((key, None));
             assert_eq!(shown(&mut items, key), want, "{key} at once");
         }
@@ -765,7 +566,7 @@ mod tests {
                     let index = items[0].picks.iter().position(|pick| pick.label == label);
                     pick_at(&mut items, 0, index.expect("offered")).expect("a change")
                 }
-                None => (restore(&mut items, &[], 0).expect("a row"), None),
+                None => (restore(&mut items, 0).expect("a row"), None),
             };
             assert!(
                 view(&items)[1..] != before[1..],
@@ -798,11 +599,11 @@ mod tests {
             &[],
         );
         let mut items = open(&tree);
-        assert_eq!(items.len(), KEYS.len());
+        assert_eq!(items.len(), KEYS.len() + listed().len());
         assert!(
             items
                 .iter()
-                .all(|item| item.menu_row().help.starts_with(item.row.entry.help)
+                .all(|item| item.menu_row().help.starts_with(item.entry().help)
                     && item.menu_row().help.ends_with(graphics_ui::NEXT_LAUNCH) == graphics_ui::next_launch(item.key))
         );
         assert!(
@@ -839,7 +640,7 @@ mod tests {
             pinned: Vec::new(),
         };
         let mut items = load(&written, &Settings::default()).expect("loads without a file");
-        assert_eq!(items.len(), KEYS.len());
+        assert_eq!(items.len(), KEYS.len() + listed().len());
         let picks: Vec<_> = items
             .iter_mut()
             .map(|item| {
@@ -905,7 +706,7 @@ mod tests {
                 .settings;
             let mut items = load(&tree.written, &booted).expect("loads");
             let restored: Vec<_> = (0..KEYS.len())
-                .filter_map(|at| restore(&mut items, &tree.written.pinned, at))
+                .filter_map(|at| restore(&mut items, at))
                 .collect();
             assert_eq!(restored.len(), KEYS.len() - pins.len(), "{profile:?}");
             for (key, _, want) in pins {
@@ -943,7 +744,7 @@ mod tests {
             save(&tree, restored.into_iter().map(|key| (key, None)));
             assert_eq!(saved(), before, "{profile:?}");
         }
-        assert_eq!(restore(&mut [], &[], 0), None, "no row is loaded");
+        assert_eq!(restore(&mut [], 0), None, "no row is loaded");
     }
 
     /// The rows of a run booted with `set` over the text `booted`, read after the file became `saved`.
@@ -954,7 +755,7 @@ mod tests {
             .into_iter()
             .collect();
         let run = settings::resolve(Some(&tree.written.file), None, &flags).expect("resolves");
-        let written = crate::run::menu_written(&run);
+        let written = run.written();
         std::fs::write(&tree.written.file, saved).expect("config.toml");
         let items = load(&written, &run.settings).expect("loads");
         (written, items)
@@ -978,13 +779,13 @@ mod tests {
             let case = format!("--set {set:?}, saved {saved}, preset {preset}");
             let set = set.map(|console| format!("title.console={console}"));
             let (booted, saved) = (text("series-x", preset), text(saved, preset));
-            let (written, mut items) = reopened(&booted, set, &saved);
+            let (_, mut items) = reopened(&booted, set, &saved);
             assert_eq!(
                 shown(&mut items, "graphics.vehicle_hd_count"),
                 want,
                 "{case}"
             );
-            restore(&mut items, &written.pinned, 0).expect("the preset is not pinned");
+            restore(&mut items, 0).expect("the preset is not pinned");
             assert_eq!(
                 shown(&mut items, "graphics.vehicle_hd_count"),
                 removed,

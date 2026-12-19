@@ -201,10 +201,26 @@ impl Gathered<'_> {
         out
     }
 
+    fn of(&self) -> String {
+        if self.what.is_empty() { String::new() } else { format!(" · {}", self.what) }
+    }
+
+    fn sampled_line(&self, samples: u64) -> String {
+        format!("{} samples = {} of cpu{}{}\n", grouped(samples), length(samples * self.period), self.recording.space(), self.of())
+    }
+
+    fn on_stack(&self, function: &str, samples: u64, own: u64) -> String {
+        format!(
+            "{function}: {} ms with it on the stack ({} of the cpu sampled), {} ms in its own code{}\n",
+            ms(samples * self.period),
+            percent(samples, self.total()),
+            ms(own * self.period),
+            self.of()
+        )
+    }
+
     fn header(&self, out: &mut String) {
-        let total = self.total();
-        let of = if self.what.is_empty() { String::new() } else { format!(" · {}", self.what) };
-        let _ = writeln!(out, "{} samples = {} of cpu{}{of}", grouped(total), length(total * self.period), self.recording.space());
+        out.push_str(&self.sampled_line(self.total()));
         self.warn(out);
     }
 
@@ -256,8 +272,7 @@ pub(crate) fn counters(recording: &Recording, cpu: &Cpu<'_>) -> Result<HashMap<S
     let Some(rows) = recording.table("cpu counters", from, to) else {
         return Ok(out);
     };
-    let def = recording.facts.get("cpu counters");
-    let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+    let get = |name: &str| recording.column("cpu counters", &rows, name);
     let columns = [get("instructions"), get("cycles"), get("misses"), get("ran")];
     for (i, &stream) in rows.stream.iter().enumerate() {
         if !mask.as_ref().is_none_or(|mask| mask.get(stream as usize).copied().unwrap_or(false)) {
@@ -479,6 +494,37 @@ impl Printed<'_> {
     }
 }
 
+fn branches(gathered: &Gathered<'_>, root: &Branch, (nearest, depth, least): (bool, usize, f64), names: &dyn Fn(u32) -> String, (head, function, own): (String, Option<String>, u64), json: bool) -> String {
+    let printed = Printed {
+        nearest,
+        period: gathered.period,
+        whole: root.samples,
+        floor: ((root.samples as f64 * least / 100.0).ceil() as u64).max(1),
+        depth,
+        arrow: if nearest { " ← " } else { " → " },
+        names,
+    };
+    let mut out = head;
+    gathered.warn(&mut out);
+    let reads = if nearest { "who called it, each line the callers of the line above" } else { "what it called, each line under its caller" };
+    let _ = writeln!(out, "{:>9} {:>5}  {reads}", "ms", "%");
+    let mut tree = Vec::new();
+    printed.lines(root, 0, &mut out, &mut tree);
+    if !json {
+        return out;
+    }
+    let key = if nearest { "callers" } else { "calls" };
+    let value = json!({
+        "function": function,
+        "ms": (root.samples * gathered.period) as f64 / 1e6,
+        "self_ms": (own * gathered.period) as f64 / 1e6,
+        "of": gathered.what,
+        "sample_loss_ceiling": gathered.recording.sample_loss_ceiling(),
+        key: tree,
+    });
+    format!("{value}\n")
+}
+
 fn matched(symbols: &Symbols, wanted: &[bool]) -> String {
     let mut names: Vec<String> = wanted.iter().enumerate().filter(|(_, found)| **found).map(|(function, _)| symbols.short(function as u32)).collect();
     names.sort();
@@ -512,46 +558,13 @@ pub fn callers(recording: &Recording, name: &str, cpu: &Cpu<'_>, depth: usize, l
         }
         root.add(&path, samples);
     }
-    let total = gathered.total();
     if root.samples == 0 {
         return Err(format!("no sample has {name} on its stack{}", if gathered.what.is_empty() { String::new() } else { format!(" for {}", gathered.what) }));
     }
     let names = |function: u32| if function == u32::MAX { "[the stack was cut here]".to_owned() } else { symbols.short(function) };
-    let printed = Printed {
-        nearest: true,
-        period: gathered.period,
-        whole: root.samples,
-        floor: ((root.samples as f64 * least / 100.0).ceil() as u64).max(1),
-        depth,
-        arrow: " ← ",
-        names: &names,
-    };
-    let mut out = String::new();
-    let of = if gathered.what.is_empty() { String::new() } else { format!(" · {}", gathered.what) };
-    let _ = writeln!(
-        out,
-        "{}: {} ms with it on the stack ({} of the cpu sampled), {} ms in its own code{of}",
-        matched(symbols, &wanted),
-        ms(root.samples * gathered.period),
-        percent(root.samples, total),
-        ms(own * gathered.period),
-    );
-    gathered.warn(&mut out);
-    let _ = writeln!(out, "{:>9} {:>5}  who called it, each line the callers of the line above", "ms", "%");
-    let mut tree = Vec::new();
-    printed.lines(&root, 0, &mut out, &mut tree);
-    if cpu.json {
-        let value = json!({
-            "function": matched(symbols, &wanted),
-            "ms": (root.samples * gathered.period) as f64 / 1e6,
-            "self_ms": (own * gathered.period) as f64 / 1e6,
-            "of": gathered.what,
-            "sample_loss_ceiling": recording.sample_loss_ceiling(),
-            "callers": tree,
-        });
-        return Ok(format!("{value}\n"));
-    }
-    Ok(out)
+    let function = matched(symbols, &wanted);
+    let head = gathered.on_stack(&function, root.samples, own);
+    Ok(branches(&gathered, &root, (true, depth, least), &names, (head, Some(function), own), cpu.json))
 }
 
 pub fn tree(recording: &Recording, name: Option<&str>, cpu: &Cpu<'_>, depth: usize, least: f64) -> Result<String, String> {
@@ -598,46 +611,10 @@ pub fn tree(recording: &Recording, name: Option<&str>, cpu: &Cpu<'_>, depth: usi
         pool if pool & POOL != 0 => format!("thread {}", pool_ids[(pool & !POOL) as usize]),
         function => symbols.short(function),
     };
-    let printed = Printed {
-        nearest: false,
-        period: gathered.period,
-        whole: root.samples,
-        floor: ((root.samples as f64 * least / 100.0).ceil() as u64).max(1),
-        depth,
-        arrow: " → ",
-        names: &names,
+    let function = wanted.as_ref().map(|wanted| matched(symbols, wanted));
+    let head = match &function {
+        Some(function) => gathered.on_stack(function, root.samples, root.own),
+        None => gathered.sampled_line(root.samples),
     };
-    let mut out = String::new();
-    let of = if gathered.what.is_empty() { String::new() } else { format!(" · {}", gathered.what) };
-    match &wanted {
-        Some(wanted) => {
-            let _ = writeln!(
-                out,
-                "{}: {} ms with it on the stack ({} of the cpu sampled), {} ms in its own code{of}",
-                matched(symbols, wanted),
-                ms(root.samples * gathered.period),
-                percent(root.samples, gathered.total()),
-                ms(root.own * gathered.period),
-            );
-        }
-        None => {
-            let _ = writeln!(out, "{} samples = {} of cpu{}{of}", grouped(root.samples), length(root.samples * gathered.period), gathered.recording.space());
-        }
-    }
-    gathered.warn(&mut out);
-    let _ = writeln!(out, "{:>9} {:>5}  what it called, each line under its caller", "ms", "%");
-    let mut inner = Vec::new();
-    printed.lines(&root, 0, &mut out, &mut inner);
-    if cpu.json {
-        let value = json!({
-            "function": wanted.as_ref().map(|wanted| matched(symbols, wanted)),
-            "ms": (root.samples * gathered.period) as f64 / 1e6,
-            "self_ms": (root.own * gathered.period) as f64 / 1e6,
-            "of": gathered.what,
-            "sample_loss_ceiling": recording.sample_loss_ceiling(),
-            "calls": inner,
-        });
-        return Ok(format!("{value}\n"));
-    }
-    Ok(out)
+    Ok(branches(&gathered, &root, (false, depth, least), &names, (head, function, root.own), cpu.json))
 }

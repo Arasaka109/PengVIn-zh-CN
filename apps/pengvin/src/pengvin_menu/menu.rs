@@ -58,15 +58,10 @@ const FN_ALERT_ON_ACTION_RVA: usize = 0x2358620;
 const ALERT_ACT_PRIMARY: u32 = 0xbecd815a;   // Confirm (A / Enter)
 const ALERT_ACT_SECONDARY: u32 = 0x946f81f8; // Cancel  (B / Esc)
 
-const H_EXIT_TITLE: u32 = 0x5056_0801;
-const H_EXIT_BODY: u32 = 0x5056_0802;
-const H_EXIT_CONFIRM: u32 = 0x5056_0803;
-const H_EXIT_CANCEL: u32 = 0x5056_0804;
-const H_RES_TITLE: u32 = 0x5056_0805;
-const H_RES_BODY: u32 = 0x5056_0806;
-const H_RES_BODY_NEXT_LAUNCH: u32 = 0x5056_0807;
-const H_PRESET_TITLE: u32 = 0x5056_0808;
-const H_PRESET_BODY: u32 = 0x5056_0809;
+use super::page::{
+    H_EXIT_TITLE, H_EXIT_BODY, H_EXIT_CONFIRM, H_EXIT_CANCEL,
+    H_RES_TITLE, H_RES_BODY, H_RES_BODY_NEXT_LAUNCH, H_PRESET_TITLE, H_PRESET_BODY,
+};
 
 #[repr(C)]
 struct AlertButtons {
@@ -1014,7 +1009,7 @@ fn push_exit_confirm_modal() {
     let handle = push_confirm_alert(H_EXIT_TITLE, H_EXIT_BODY);
     if handle == 0 {
         super::log("menu: CAlertScreenManager is null -> falling back to direct clean exit");
-        let _ = super::config::save_if_dirty();
+        let _ = super::config::write_back();
         pengvin_win32::psm::end_title("Exit Game from Pause menu");
         return;
     }
@@ -1078,7 +1073,7 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
         pengvin_hle::release_settings_back();
     }
     if confirmed {
-        let _ = super::config::save_if_dirty();
+        let _ = super::config::write_back();
         let reason = if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 {
             "Exit Game confirmed from splash screen"
         } else {
@@ -1204,17 +1199,6 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn page_attach_counts_stay_per_page_id() {
-        let mut attaches = PageAttaches::default();
-        assert_eq!(attaches.count(0x11), 1);
-        assert_eq!(attaches.count(0x22), 1);
-        assert_eq!(attaches.count(0x11), 2);
-        assert_eq!(attaches.count(0x22), 2);
-        assert_eq!(attaches.count(0x11), 3);
-        assert_eq!(attaches.count(0x33), 1);
-    }
 
     #[test]
     fn prompt_desc_label_matches_inline_and_heap_strings() {

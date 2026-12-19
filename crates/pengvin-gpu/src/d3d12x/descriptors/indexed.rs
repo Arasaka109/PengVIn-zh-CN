@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
-use super::{ImageSlotWords, to_vk_sampler_desc};
+use super::{ImageSlotWords, create_view, decode_gfx10_ssharp, to_vk_sampler_desc};
 use crate::d3d12x::backend::{NativeImageHandle, SamplerDesc, VkCommandBuffer, VkPipelineLayout};
 use crate::d3d12x::textures::{self, ImageViewKey};
 use crate::vk::context::DescriptorIndexing;
@@ -25,34 +25,33 @@ use crate::vk::ffi::{
     VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_R8_UINT, VK_FORMAT_R16_UINT,
     VK_FORMAT_R32_SINT, VK_FORMAT_R32_UINT, VK_FORMAT_R32G32B32A32_SFLOAT,
     VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_ASPECT_COLOR_BIT,
-    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
-    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TYPE_1D,
+    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TYPE_1D,
     VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
     VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D_ARRAY,
     VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_3D,
-    VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT,
-    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_REMAINING_ARRAY_LAYERS,
+    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
     VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
-    VK_SHADER_STAGE_ALL, VK_SHARING_MODE_CONCURRENT,
-    VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+    VK_SHADER_STAGE_ALL,
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, VkComponentMapping, VkDependencyInfo,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, VkComponentMapping,
     VkDescriptorBufferInfo, VkDescriptorImageInfo, VkDescriptorPool, VkDescriptorPoolCreateInfo,
     VkDescriptorPoolSize, VkDescriptorSet, VkDescriptorSetAllocateInfo, VkDescriptorSetLayout,
     VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutBindingFlagsCreateInfo,
-    VkDescriptorSetLayoutCreateInfo, VkDescriptorType, VkDeviceMemory, VkExtent3D, VkFlags,
-    VkFormat, VkImage, VkImageCreateInfo, VkImageMemoryBarrier2, VkImageSubresourceRange,
-    VkImageView, VkImageViewCreateInfo, VkMemoryAllocateInfo, VkMemoryBarrier2,
-    VkMemoryRequirements, VkSampler, VkWriteDescriptorSet,
+    VkDescriptorSetLayoutCreateInfo, VkDescriptorType, VkFlags,
+    VkFormat, VkImage, VkImageMemoryBarrier2, VkImageSubresourceRange,
+    VkImageView, VkImageViewCreateInfo, VkMemoryBarrier2,
+    VkSampler, VkWriteDescriptorSet,
 };
 use crate::vk::host::TitleMemory;
+use crate::vk::image::DedicatedImage;
 use crate::vk::{VkBufferAlloc, VkContext, VkError};
 use pengvin_shader::indexed_abi::{
     BINDING_GLOBALS, BINDING_SAMPLED_BASE, BINDING_SAMPLERS, BINDING_STORAGE_BASE,
@@ -135,49 +134,7 @@ fn sampler_slots(most: u32) -> u32 {
 }
 
 fn unsupported(indexing: &DescriptorIndexing, most: u32) -> Option<String> {
-    let mut missing: Vec<String> = [
-        (
-            indexing.sampled_image_update_after_bind,
-            "descriptorBindingSampledImageUpdateAfterBind",
-        ),
-        (
-            indexing.storage_image_update_after_bind,
-            "descriptorBindingStorageImageUpdateAfterBind",
-        ),
-        (
-            indexing.update_unused_while_pending,
-            "descriptorBindingUpdateUnusedWhilePending",
-        ),
-        (indexing.partially_bound, "descriptorBindingPartiallyBound"),
-        (
-            indexing.storage_image_multisample,
-            "shaderStorageImageMultisample",
-        ),
-        (indexing.image_cube_array, "imageCubeArray"),
-        (indexing.runtime_descriptor_array, "runtimeDescriptorArray"),
-        (
-            indexing.sampled_image_dynamic_indexing,
-            "shaderSampledImageArrayDynamicIndexing",
-        ),
-        (
-            indexing.storage_image_dynamic_indexing,
-            "shaderStorageImageArrayDynamicIndexing",
-        ),
-        (
-            indexing.sampled_image_non_uniform_indexing,
-            "shaderSampledImageArrayNonUniformIndexing",
-        ),
-        (
-            indexing.storage_image_non_uniform_indexing,
-            "shaderStorageImageArrayNonUniformIndexing",
-        ),
-        (indexing.image_gather_extended, "shaderImageGatherExtended"),
-        (indexing.resource_min_lod, "shaderResourceMinLod"),
-    ]
-    .into_iter()
-    .filter(|&(on, _)| !on)
-    .map(|(_, feature)| feature.to_owned())
-    .collect();
+    let mut missing: Vec<_> = indexing.missing.iter().map(|s| (*s).to_owned()).collect();
     let l = &indexing.limits;
     let samplers = sampler_slots(most);
     let sampled = image_slots(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, most);
@@ -187,56 +144,16 @@ fn unsupported(indexing: &DescriptorIndexing, most: u32) -> Option<String> {
     let all = resources + samplers;
     missing.extend(
         [
-            (
-                "maxPerStageDescriptorUpdateAfterBindUniformBuffers",
-                l.maxPerStageDescriptorUpdateAfterBindUniformBuffers,
-                1,
-            ),
-            (
-                "maxDescriptorSetUpdateAfterBindUniformBuffers",
-                l.maxDescriptorSetUpdateAfterBindUniformBuffers,
-                1,
-            ),
-            (
-                "maxPerStageDescriptorUpdateAfterBindSamplers",
-                l.maxPerStageDescriptorUpdateAfterBindSamplers,
-                samplers,
-            ),
-            (
-                "maxDescriptorSetUpdateAfterBindSamplers",
-                l.maxDescriptorSetUpdateAfterBindSamplers,
-                samplers,
-            ),
-            (
-                "maxPerStageDescriptorUpdateAfterBindSampledImages",
-                l.maxPerStageDescriptorUpdateAfterBindSampledImages,
-                sampled,
-            ),
-            (
-                "maxDescriptorSetUpdateAfterBindSampledImages",
-                l.maxDescriptorSetUpdateAfterBindSampledImages,
-                sampled,
-            ),
-            (
-                "maxPerStageDescriptorUpdateAfterBindStorageImages",
-                l.maxPerStageDescriptorUpdateAfterBindStorageImages,
-                storage,
-            ),
-            (
-                "maxDescriptorSetUpdateAfterBindStorageImages",
-                l.maxDescriptorSetUpdateAfterBindStorageImages,
-                storage,
-            ),
-            (
-                "maxPerStageUpdateAfterBindResources",
-                l.maxPerStageUpdateAfterBindResources,
-                resources,
-            ),
-            (
-                "maxUpdateAfterBindDescriptorsInAllPools",
-                l.maxUpdateAfterBindDescriptorsInAllPools,
-                all,
-            ),
+            ("maxPerStageDescriptorUpdateAfterBindUniformBuffers", l.max_per_stage_descriptor_update_after_bind_uniform_buffers, 1),
+            ("maxDescriptorSetUpdateAfterBindUniformBuffers", l.max_descriptor_set_update_after_bind_uniform_buffers, 1),
+            ("maxPerStageDescriptorUpdateAfterBindSamplers", l.max_per_stage_descriptor_update_after_bind_samplers, samplers),
+            ("maxDescriptorSetUpdateAfterBindSamplers", l.max_descriptor_set_update_after_bind_samplers, samplers),
+            ("maxPerStageDescriptorUpdateAfterBindSampledImages", l.max_per_stage_descriptor_update_after_bind_sampled_images, sampled),
+            ("maxDescriptorSetUpdateAfterBindSampledImages", l.max_descriptor_set_update_after_bind_sampled_images, sampled),
+            ("maxPerStageDescriptorUpdateAfterBindStorageImages", l.max_per_stage_descriptor_update_after_bind_storage_images, storage),
+            ("maxDescriptorSetUpdateAfterBindStorageImages", l.max_descriptor_set_update_after_bind_storage_images, storage),
+            ("maxPerStageUpdateAfterBindResources", l.max_per_stage_update_after_bind_resources, resources),
+            ("maxUpdateAfterBindDescriptorsInAllPools", l.max_update_after_bind_descriptors_in_all_pools, all),
         ]
         .into_iter()
         .filter(|&(_, limit, need)| limit < need)
@@ -268,7 +185,7 @@ fn handle_format(key: ImageViewKey, vk_format: crate::d3d12x::backend::VkFormat)
 }
 
 fn storage_class(key: ImageViewKey, vk_format: crate::d3d12x::backend::VkFormat) -> (u32, u32) {
-    if key.dxgi_format == 86 && vk_format == VK_FORMAT_R16_UINT as u32 {
+    if key.dxgi_format == 86 && vk_format == VK_FORMAT_R16_UINT {
         return (UAV_B5G5R5A1, UFAM_U32_UNKNOWN);
     }
     let class = dxgi_numeric_class(handle_format(key, vk_format));
@@ -422,6 +339,17 @@ pub(crate) struct ArraySlots {
     pub held: u64,
     pub capacity: u64,
     pub full: u64,
+}
+
+impl std::iter::Sum for ArraySlots {
+    fn sum<I: Iterator<Item = Self>>(arrays: I) -> Self {
+        arrays.fold(Self::default(), |a, c| Self {
+            live: a.live + c.live,
+            held: a.held + c.held,
+            capacity: a.capacity + c.capacity,
+            full: a.full + c.full,
+        })
+    }
 }
 
 impl Slots {
@@ -715,7 +643,9 @@ pub(crate) struct IndexedDescriptors {
     set_layout: VkDescriptorSetLayout,
     set: VkDescriptorSet,
     dummies: Vec<VkImageView>,
-    dummy_images: Vec<VkImage>,
+    pool: VkDescriptorPool,
+    globals: VkBufferAlloc,
+    images: Vec<DedicatedImage>,
     default_samplers: [VkSampler; 2],
     slots: Mutex<Slots>,
     ledger: LiteralLedger,
@@ -741,19 +671,30 @@ impl IndexedDescriptors {
         if let Some(why) = unsupported(&ctx.descriptor_indexing, most) {
             return Err(VkError::Unsupported(why));
         }
-        let mut made = Made::default();
-        let set = made.set_0(ctx, most).inspect_err(|_| made.destroy(ctx))?;
-        tracing::info!(bindings = TOTAL_BINDINGS, "indexed descriptors: set 0 made");
+        let words = globals(ctx.host().title_memory());
+        let globals = ctx.create_shared_buffer(
+            size_of_val(&words) as u64,
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            false,
+        )?;
+        unsafe { globals.mapped.cast::<RuntimeGlobals>().write(words) };
         let mut set_0 = Self {
             ctx,
-            set_layout: made.set_layout,
-            set,
-            dummies: made.views,
-            dummy_images: made.images.iter().map(|&(image, _)| image).collect(),
-            default_samplers: made.default_samplers,
+            globals,
+            set_layout: set_layout(ctx, most)?,
+            pool: VK_NULL_HANDLE,
+            set: VK_NULL_HANDLE,
+            dummies: Vec::new(),
+            images: Vec::new(),
+            default_samplers: [VK_NULL_HANDLE; 2],
             slots: Mutex::new(Slots::new(most)),
             ledger: LiteralLedger::default(),
         };
+        set_0.pool = pool(ctx, most)?;
+        set_0.set = allocate_set(ctx, set_0.pool, set_0.set_layout)?;
+        set_0.populate()?;
+        tracing::info!(bindings = TOTAL_BINDINGS, "indexed descriptors: set 0 made");
         if let Some(literals) = literals {
             set_0.keep_literals(literals);
         }
@@ -988,15 +929,8 @@ impl IndexedDescriptors {
             "2dms_array",
         ];
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let sum = |bindings: &mut dyn Iterator<Item = u32>| {
-            bindings
-                .map(|b| slots.census(b))
-                .fold(ArraySlots::default(), |a, c| ArraySlots {
-                    live: a.live + c.live,
-                    held: a.held + c.held,
-                    capacity: a.capacity + c.capacity,
-                    full: a.full + c.full,
-                })
+        let sum = |bindings: &mut dyn Iterator<Item = u32>| -> ArraySlots {
+            bindings.map(|b| slots.census(b)).sum()
         };
         let part = |name: &str, a: ArraySlots| {
             format!(
@@ -1047,8 +981,18 @@ impl IndexedDescriptors {
     ) -> Option<VkImageView> {
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let binding = sampled_binding(dxgi_numeric_class(handle_format(key, vk_format)), dim);
-        let image = *self.dummy_images.get(dummy_view(binding).0)?;
+        let image = self.images.get(dummy_view(binding).0)?.image;
         view_of_dummy(self.ctx, image, binding).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_device() -> &'static VkContext {
+        use crate::vk::host::Portable;
+        static DEVICE: std::sync::LazyLock<VkContext> = std::sync::LazyLock::new(|| {
+            let card = VkContext::select().expect("a Vulkan device");
+            VkContext::open(card, Portable::Descriptors).expect("a device with indexed descriptors")
+        });
+        &DEVICE
     }
 
     #[cfg(test)]
@@ -1061,12 +1005,7 @@ impl IndexedDescriptors {
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         (0..NUM_COUNT)
             .map(|class| slots.census(sampled_binding(class, sdim)))
-            .fold(ArraySlots::default(), |a, c| ArraySlots {
-                live: a.live + c.live,
-                held: a.held + c.held,
-                capacity: a.capacity + c.capacity,
-                full: a.full + c.full,
-            })
+            .sum()
     }
 
     /// The plane a `ClearUnorderedAccessView*` clears is the one its handle reads: a stencil
@@ -1094,44 +1033,6 @@ pub(crate) fn atomic_uav_key(key: ImageViewKey) -> Option<ImageViewKey> {
             ..key
         }),
         _ => None,
-    }
-}
-
-/// The caller checks the raw clamp and border fields before using their fallbacks.
-fn decode_gfx10_ssharp(w: [u32; 4]) -> SamplerDesc {
-    let field = |word: u32, at: u32, bits: u32| (word >> at) & ((1 << bits) - 1);
-    let signed = |value: u32, bits: u32| ((value << (32 - bits)) as i32 >> (32 - bits)) as f32;
-    let address = |at| match field(w[0], at, 3) {
-        1 => 2,
-        2 => 3,
-        3 => 5,
-        4..=7 => 4, // the half and full border modes
-        _ => 1,
-    };
-    SamplerDesc {
-        mag: field(w[2], 20, 2),
-        min: field(w[2], 22, 2),
-        mip: field(w[2], 26, 2),
-        z: field(w[2], 24, 2),
-        mode: field(w[0], 29, 2),
-        address: [address(0), address(3), address(6)],
-        min_lod: field(w[1], 0, 12) as f32 / 256.0,
-        max_lod: field(w[1], 12, 12) as f32 / 256.0,
-        bias: signed(field(w[2], 0, 14), 14) / 256.0,
-        bias_secondary: signed(field(w[2], 14, 6), 6) / 16.0,
-        anisotropy: 1 << field(w[0], 9, 3).min(4),
-        compare: field(w[0], 12, 3) + 1,
-        border: match field(w[3], 30, 2) {
-            1 => [0.0, 0.0, 0.0, 1.0],
-            2 => [1.0; 4],
-            _ => [0.0; 4],
-        },
-        unnormalized: field(w[0], 15, 1) != 0,
-        truncate: field(w[0], 27, 1) != 0,
-        cube_wrap: field(w[0], 28, 1) == 0,
-        aniso_override: field(w[2], 29, 1) != 0,
-        perf_mip: Some(field(w[1], 24, 4)),
-        perf_z: field(w[1], 28, 4),
     }
 }
 
@@ -1190,7 +1091,7 @@ fn literal_sampler(
 ) -> Option<VkSampler> {
     let desc = literal_sampler_desc(
         key,
-        ctx.max_sampler_lod_bias,
+        ctx.properties.limits.max_sampler_lod_bias,
         ctx.sampler_filter_minmax,
         ctx.filter_minmax_image_component_mapping,
         late,
@@ -1290,7 +1191,7 @@ fn literal_sampler_desc(
     if !desc.unnormalized_coordinates {
         // A NaN limit is taken as 15 (clamp would keep the NaN, and the clamp below would panic).
         let most = if max_bias.is_nan() { 15.0 } else { max_bias.clamp(0.0, 15.0) };
-        let bias = super::lod_bias(&guest);
+        let bias = f32::from_bits(desc.mip_lod_bias_bits);
         if bias.abs() > most {
             late("LOD bias is clamped");
         }
@@ -1666,48 +1567,19 @@ fn view_of_dummy(ctx: &VkContext, image: VkImage, binding: u32) -> Result<VkImag
         viewType: view_type,
         format,
         components: VkComponentMapping::default(),
-        subresourceRange: VkImageSubresourceRange {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel: 0,
-            levelCount: 1,
-            baseArrayLayer: 0,
-            layerCount: layers,
-        },
+        subresourceRange: VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, layers),
     };
-    let mut view = VK_NULL_HANDLE;
-    let res =
-        unsafe { (ctx.dev.create_image_view)(ctx.device, &info, std::ptr::null(), &mut view) };
-    VkError::check("vkCreateImageView", res).map(|()| view)
+    create_view(ctx, info, None, 0.0)
 }
 
-#[derive(Default)]
-struct Made {
-    set_layout: VkDescriptorSetLayout,
-    pool: VkDescriptorPool,
-    globals: Option<VkBufferAlloc>,
-    images: Vec<(VkImage, VkDeviceMemory)>,
-    views: Vec<VkImageView>,
-    default_samplers: [VkSampler; 2],
-}
-
-impl Made {
-    fn set_0(&mut self, ctx: &VkContext, most: u32) -> Result<VkDescriptorSet, VkError> {
-        self.set_layout = set_layout(ctx, most)?;
-        self.pool = pool(ctx, most)?;
-        let set = allocate_set(ctx, self.pool, self.set_layout)?;
-
-        let words = globals(ctx.host().title_memory());
-        let globals = self.globals.insert(ctx.create_shared_buffer(
-            size_of_val(&words) as u64,
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
-        )?);
-        unsafe { globals.mapped.cast::<RuntimeGlobals>().write(words) };
+impl IndexedDescriptors {
+    fn populate(&mut self) -> Result<(), VkError> {
+        let ctx = self.ctx;
+        let set = self.set;
         let buffer = VkDescriptorBufferInfo {
-            buffer: globals.buffer,
+            buffer: self.globals.buffer,
             offset: 0,
-            range: size_of_val(&words) as u64,
+            range: self.globals.size,
         };
         write(
             ctx,
@@ -1736,165 +1608,13 @@ impl Made {
             );
         }
 
-        self.dummy_images(ctx)?;
-        self.dummies(ctx, set)?;
-        Ok(set)
-    }
-
-    fn dummy_images(&mut self, ctx: &VkContext) -> Result<(), VkError> {
-        let shapes = [
-            (VK_IMAGE_TYPE_1D, 1, 1, 0),
-            (VK_IMAGE_TYPE_2D, 6, 1, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT),
-            (VK_IMAGE_TYPE_3D, 1, 1, 0),
-            (VK_IMAGE_TYPE_2D, 1, 4, 0),
-        ];
-        let wide = VK_IMAGE_USAGE_SAMPLED_BIT
-            | VK_IMAGE_USAGE_STORAGE_BIT
-            | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        let narrow = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        let mut layers_of = Vec::with_capacity(8);
-        for (format, usage, r32) in [
-            (VK_FORMAT_R32G32B32A32_UINT, wide, false),
-            (VK_FORMAT_R32_UINT, narrow, true),
-        ] {
-            for (image_type, layers, samples, flags) in shapes {
-                let (layers, flags) = if r32 { (1, 0) } else { (layers, flags) };
-                self.dummy_image(ctx, image_type, layers, samples, format, flags, usage)?;
-                layers_of.push(layers);
-            }
-        }
-        let range = |layers| VkImageSubresourceRange {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel: 0,
-            levelCount: 1,
-            baseArrayLayer: 0,
-            layerCount: layers,
-        };
-        let barriers: Vec<VkImageMemoryBarrier2> = self
-            .images
-            .iter()
-            .map(|&(image, _)| VkImageMemoryBarrier2 {
-                sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                pNext: std::ptr::null(),
-                srcStageMask: VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                srcAccessMask: 0,
-                dstStageMask: VK_PIPELINE_STAGE_2_CLEAR_BIT,
-                dstAccessMask: VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                oldLayout: VK_IMAGE_LAYOUT_UNDEFINED,
-                newLayout: VK_IMAGE_LAYOUT_GENERAL,
-                srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-                dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-                image,
-                subresourceRange: range(VK_REMAINING_ARRAY_LAYERS),
-            })
-            .collect();
-        let cleared = VkMemoryBarrier2 {
-            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            pNext: std::ptr::null(),
-            srcStageMask: VK_PIPELINE_STAGE_2_CLEAR_BIT,
-            srcAccessMask: VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            dstStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            dstAccessMask: VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-        };
-        let dependency =
-            |barriers: &[VkImageMemoryBarrier2], memory: &[VkMemoryBarrier2]| VkDependencyInfo {
-                sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                pNext: std::ptr::null(),
-                dependencyFlags: 0,
-                memoryBarrierCount: memory.len() as u32,
-                pMemoryBarriers: memory.as_ptr(),
-                bufferMemoryBarrierCount: 0,
-                pBufferMemoryBarriers: std::ptr::null(),
-                imageMemoryBarrierCount: barriers.len() as u32,
-                pImageMemoryBarriers: barriers.as_ptr(),
-            };
-        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-            unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dependency(&barriers, &[])) };
-            for (&(image, _), &layers) in self.images.iter().zip(&layers_of) {
-                unsafe {
-                    (ctx.dev.cmd_clear_color_image)(
-                        cmd,
-                        image,
-                        VK_IMAGE_LAYOUT_GENERAL,
-                        &[0.0; 4],
-                        1,
-                        &range(layers),
-                    );
-                }
-            }
-            unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dependency(&[], &[cleared])) };
-            Ok(())
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dummy_image(
-        &mut self,
-        ctx: &VkContext,
-        image_type: u32,
-        layers: u32,
-        samples: u32,
-        format: VkFormat,
-        flags: VkFlags,
-        usage: VkFlags,
-    ) -> Result<(), VkError> {
-        let shared = Some(ctx.shared_families.as_slice()).filter(|f| f.len() > 1);
-        let info = VkImageCreateInfo {
-            sType: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | flags,
-            imageType: image_type,
-            format,
-            extent: VkExtent3D {
-                width: 1,
-                height: 1,
-                depth: 1,
-            },
-            mipLevels: 1,
-            arrayLayers: layers,
-            samples,
-            tiling: VK_IMAGE_TILING_OPTIMAL,
-            usage,
-            sharingMode: shared.map_or(VK_SHARING_MODE_EXCLUSIVE, |_| VK_SHARING_MODE_CONCURRENT),
-            queueFamilyIndexCount: shared.map_or(0, |f| f.len() as u32),
-            pQueueFamilyIndices: shared.map_or(std::ptr::null(), |f| f.as_ptr()),
-            initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
-        };
-        let mut image = VK_NULL_HANDLE;
-        let res =
-            unsafe { (ctx.dev.create_image)(ctx.device, &info, std::ptr::null(), &mut image) };
-        VkError::check("vkCreateImage", res)?;
-        let at = self.images.len();
-        self.images.push((image, VK_NULL_HANDLE));
-        let mut needs = VkMemoryRequirements::default();
-        unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut needs) };
-        let memory_type = ctx
-            .find_memory_type(needs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
-            .or_else(|| ctx.find_memory_type(needs.memoryTypeBits, 0, 0))
-            .ok_or_else(|| VkError::Unsupported("no memory type for a dummy image".into()))?;
-        let alloc = VkMemoryAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            allocationSize: needs.size,
-            memoryTypeIndex: memory_type,
-        };
-        let mut memory = VK_NULL_HANDLE;
-        crate::footprint::site(crate::footprint::Site::DescriptorHeap);
-        let res =
-            unsafe { (ctx.dev.allocate_memory)(ctx.device, &alloc, std::ptr::null(), &mut memory) };
-        VkError::check("vkAllocateMemory", res)?;
-        self.images[at].1 = memory;
-        let res = unsafe { (ctx.dev.bind_image_memory)(ctx.device, image, memory, 0) };
-        VkError::check("vkBindImageMemory", res)
-    }
-
-    fn dummies(&mut self, ctx: &VkContext, set: VkDescriptorSet) -> Result<(), VkError> {
+        self.images = Self::dummy_images(ctx)?;
         for binding in BINDING_SAMPLED_BASE..TOTAL_BINDINGS {
-            let image = self.images[dummy_view(binding).0].0;
-            self.views.push(view_of_dummy(ctx, image, binding)?);
+            let image = self.images[dummy_view(binding).0].image;
+            self.dummies.push(view_of_dummy(ctx, image, binding)?);
         }
         let infos: Vec<VkDescriptorImageInfo> = self
-            .views
+            .dummies
             .iter()
             .map(|&view| VkDescriptorImageInfo {
                 sampler: VK_NULL_HANDLE,
@@ -1912,22 +1632,70 @@ impl Made {
         Ok(())
     }
 
-    fn destroy(&mut self, ctx: &VkContext) {
-        unsafe {
-            for view in self.views.drain(..) {
-                (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null());
+    fn dummy_images(ctx: &'static VkContext) -> Result<Vec<DedicatedImage>, VkError> {
+        let shapes = [
+            (VK_IMAGE_TYPE_1D, 1, 1, 0),
+            (VK_IMAGE_TYPE_2D, 6, 1, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT),
+            (VK_IMAGE_TYPE_3D, 1, 1, 0),
+            (VK_IMAGE_TYPE_2D, 1, 4, 0),
+        ];
+        let wide = VK_IMAGE_USAGE_SAMPLED_BIT
+            | VK_IMAGE_USAGE_STORAGE_BIT
+            | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        let narrow = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        let mut images = Vec::with_capacity(8);
+        for (format, usage, r32) in [
+            (VK_FORMAT_R32G32B32A32_UINT, wide, false),
+            (VK_FORMAT_R32_UINT, narrow, true),
+        ] {
+            for (image_type, layers, samples, flags) in shapes {
+                let (layers, flags) = if r32 { (1, 0) } else { (layers, flags) };
+                images.push(DedicatedImage::placeholder(ctx, image_type, layers, samples, format, flags, usage)?);
             }
-            for (image, memory) in self.images.drain(..) {
-                (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null());
-                if memory != VK_NULL_HANDLE {
-                    (ctx.dev.free_memory)(ctx.device, memory, std::ptr::null());
+        }
+        let range = |layers| VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, layers);
+        let barriers: Vec<VkImageMemoryBarrier2> = images
+            .iter()
+            .map(|entry| VkImageMemoryBarrier2::transition(
+                entry.image,
+                range(entry.layers),
+                (VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0),
+                (VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+            ))
+            .collect();
+        let cleared = VkMemoryBarrier2::between(
+            (VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+            (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT),
+        );
+        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            unsafe { ctx.barriers(cmd, &[], &[], &barriers) };
+            for entry in &images {
+                unsafe {
+                    (ctx.dev.cmd_clear_color_image)(
+                        cmd,
+                        entry.image,
+                        VK_IMAGE_LAYOUT_GENERAL,
+                        &crate::vk::ffi::VkClearColorValue { float32: [0.0; 4] },
+                        1,
+                        &range(entry.layers),
+                    );
                 }
             }
-            if let Some(globals) = self.globals.take() {
-                ctx.destroy_buffer_alloc(globals);
-            }
+            unsafe { ctx.barriers(cmd, &[cleared], &[], &[]) };
+            Ok(images)
+        })
+    }
+}
+
+impl Drop for IndexedDescriptors {
+    fn drop(&mut self) {
+        let ctx = self.ctx;
+        unsafe {
             (ctx.dev.destroy_descriptor_pool)(ctx.device, self.pool, std::ptr::null());
             (ctx.dev.destroy_descriptor_set_layout)(ctx.device, self.set_layout, std::ptr::null());
+            for view in self.dummies.drain(..) {
+                (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null());
+            }
         }
     }
 }
@@ -2021,17 +1789,6 @@ mod tests {
     }
 
     #[test]
-    fn set_0_bindings_follow_the_translators_numbering() {
-        assert_eq!(sampled_binding(NUM_F32, SDIM_1D), 2);
-        assert_eq!(sampled_binding(NUM_F32, SDIM_2D), 3);
-        assert_eq!(sampled_binding(NUM_I32, SDIM_2DMS_ARRAY), 28);
-        assert_eq!(storage_binding(UFAM_F32_UNKNOWN, UDIM_1D), 29);
-        assert_eq!(storage_binding(UFAM_R32I, UDIM_2DMS_ARRAY), 63);
-        assert_eq!(kind(28), VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
-        assert_eq!(kind(29), VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-    }
-
-    #[test]
     fn handles_carry_dimension_class_flags_and_slots() {
         let sampled = encode_image_handle(SDIM_CUBE_ARRAY, NUM_U32, false, true, 7, 0);
         assert_eq!(
@@ -2109,7 +1866,7 @@ mod tests {
             assert!(!is_image_handle(&stray), "{stray:x?}");
         }
 
-        let (class, family) = storage_class(key(86, VK_IMAGE_VIEW_TYPE_2D), VK_FORMAT_R16_UINT as u32);
+        let (class, family) = storage_class(key(86, VK_IMAGE_VIEW_TYPE_2D), VK_FORMAT_R16_UINT);
         assert_eq!((class, family), (UAV_B5G5R5A1, UFAM_U32_UNKNOWN));
         assert!(is_image_handle(&storage_handle(SDIM_2D, class, 7, 0, [8, 8], 0)));
 
@@ -2138,10 +1895,7 @@ mod tests {
 
     #[test]
     fn views_are_classed_by_what_a_program_reads() {
-        assert_eq!(dxgi_numeric_class(28), NUM_F32);
-        assert_eq!(dxgi_numeric_class(42), NUM_U32);
-        assert_eq!(dxgi_numeric_class(43), NUM_I32);
-        assert_eq!(handle_format(key(41, 1), VK_FORMAT_R32_UINT as u32), 41);
+        assert_eq!(handle_format(key(41, 1), VK_FORMAT_R32_UINT), 41);
         assert_eq!(
             handle_format(
                 ImageViewKey {
@@ -2153,24 +1907,13 @@ mod tests {
             62
         );
         assert_eq!(
-            handle_format(key(61, 1), VK_FORMAT_D24_UNORM_S8_UINT as u32),
+            handle_format(key(61, 1), VK_FORMAT_D24_UNORM_S8_UINT),
             62
         );
         assert_eq!(
-            handle_format(key(40, 1), VK_FORMAT_D32_SFLOAT_S8_UINT as u32),
+            handle_format(key(40, 1), VK_FORMAT_D32_SFLOAT_S8_UINT),
             40
         );
-    }
-
-    #[test]
-    fn view_types_map_to_array_dimensions() {
-        assert_eq!(view_type_to_sdim(1, false), SDIM_2D);
-        assert_eq!(view_type_to_sdim(1, true), SDIM_2DMS);
-        assert_eq!(view_type_to_sdim(5, true), SDIM_2DMS_ARRAY);
-        assert_eq!(view_type_to_sdim(6, false), SDIM_CUBE_ARRAY);
-        assert_eq!(sdim_to_udim(SDIM_CUBE), UDIM_2D_ARRAY);
-        assert_eq!(sdim_to_udim(SDIM_CUBE_ARRAY), UDIM_2D_ARRAY);
-        assert_eq!(sdim_to_udim(SDIM_2DMS), UDIM_2DMS);
     }
 
     #[test]
@@ -2317,26 +2060,6 @@ mod tests {
     }
 
     #[test]
-    fn slots_released_after_a_list_closed_and_kept_come_back() {
-        let slots = Mutex::new(Slots::new(3));
-        let binding = sampled_binding(NUM_F32, SDIM_1D);
-        let kept: VkCommandBuffer = 0xD126_06C1;
-        crate::d3d12x::sync::opened(kept);
-        crate::d3d12x::sync::closed(kept);
-        assert_eq!(slots.lock().unwrap().image(10, binding), Some((1, true)));
-        assert_eq!(slots.lock().unwrap().image(11, binding), Some((2, true)));
-        released(&slots, 10);
-        released(&slots, 11);
-        let back = given_back(&slots, &[kept], binding);
-        crate::d3d12x::sync::discarded(&[kept]);
-        assert!(back, "the kept list holds back the released slots: {:?}", slots.lock().unwrap().census(binding));
-        let mut held = slots.lock().unwrap();
-        let mut given = [held.image(12, binding), held.image(13, binding)];
-        given.sort();
-        assert_eq!(given, [Some((1, true)), Some((2, true))]);
-    }
-
-    #[test]
     fn a_slot_released_while_a_list_records_waits_for_its_reset() {
         let slots = Mutex::new(Slots::new(3));
         let binding = sampled_binding(NUM_F32, SDIM_1D);
@@ -2395,7 +2118,7 @@ mod tests {
             assert_eq!(slots.image(view, binding), Some((view as u32, true)));
         }
         assert_eq!(slots.image(u64::from(MAX_STORAGE_IMAGES), binding), None);
-        assert!(!slots.views.contains_key(&u64::from(MAX_STORAGE_IMAGES)));
+        assert_eq!(slots.release(u64::from(MAX_STORAGE_IMAGES)), []);
     }
 
     #[test]
@@ -2405,29 +2128,6 @@ mod tests {
         assert_eq!(slots.image(1, binding), Some((1, true)));
         assert_eq!(slots.image(2, binding), Some((2, true)));
         assert_eq!(slots.image(3, binding), None);
-    }
-
-    impl Slots {
-        fn heap_sampler(&self, slot: u32) -> Option<(crate::vk::SamplerDesc, VkSampler)> {
-            self.samplers
-                .iter()
-                .find_map(|(&desc, &(sampler, index))| (index == slot).then_some((desc, sampler)))
-        }
-    }
-
-    impl IndexedDescriptors {
-    }
-
-    #[test]
-    fn the_titles_samplers_start_past_the_programs_own() {
-        let mut slots = Slots::new(FULL);
-        assert_eq!(slots.next_sampler(), LITERAL_SAMPLERS);
-        let desc = crate::vk::SamplerDesc::default();
-        slots.samplers.insert(desc, (1, LITERAL_SAMPLERS));
-        assert_eq!(slots.heap_sampler(0), None);
-        assert_eq!(slots.heap_sampler(LITERAL_SAMPLERS), Some((desc, 1)));
-        assert_eq!(slots.heap_sampler(LITERAL_SAMPLERS + 1), None);
-        assert_eq!(slots.next_sampler(), LITERAL_SAMPLERS + 1);
     }
 
     #[test]

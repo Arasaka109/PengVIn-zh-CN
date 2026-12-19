@@ -8,9 +8,9 @@ use pengvin_shader::{
     native::{lane_mask_width, native_programs},
 };
 
-#[allow(dead_code, reason = "the pipeline database reader, which the crate does not export")]
-#[path = "../src/d3d12x/shipped.rs"]
-mod shipped;
+use pengvin_gpu::d3d12x::shipped;
+#[path = "support/cli.rs"]
+mod cli;
 
 const RESOLVE: &str = "CS_RaytracingResolve";
 
@@ -641,11 +641,5 @@ fn report(source: &str, analyses: &[(&Program, Analysis)]) {
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(why) => {
-            eprintln!("{why}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    cli::exit_code(run())
 }

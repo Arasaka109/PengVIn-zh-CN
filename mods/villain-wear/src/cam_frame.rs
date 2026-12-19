@@ -419,39 +419,6 @@ mod hair_card_tests {
     }
 
     #[test]
-    fn parlor_override_frames_bone_azimuth_and_distance() {
-        let az = 129.0f32.to_radians();
-        let packed = crate::section_cam::pack_aim_override(az, Some(0.52));
-        let ovr = crate::section_cam::unpack_aim_override_ext(packed);
-        assert!(ovr.is_some());
-        let (unpacked_az, unpacked_d, unpacked_dz, unpacked_raw) = ovr.unwrap();
-        assert!((unpacked_az - az).abs() < 0.002);
-        assert!((unpacked_d.unwrap() - 0.52).abs() < 0.002);
-        assert_eq!(unpacked_dz, 0.0);
-        assert!(!unpacked_raw);
-
-        // Back upper arm L: bone = skel_l_upperarm (lerped 0.3 toward forearm), az = +129 deg, dist = 0.52 m.
-        let aim = u64::from(0x3363_E579u32) | (u64::from(0.52f32.to_bits()) << 32);
-        let (f, _) = compute_framing([0.0, 0.0, 1.0], 0.0, View::Upper, aim, None, ovr, 0.0, true, true, false, false, &stub_bones);
-        assert!((f.dist - 0.52).abs() < 0.002);
-        assert!((f.head - f.front - az).abs() < 0.002);
-        assert!((f.target[0] - (-0.22 + (-0.28 - -0.22) * 0.3)).abs() < 1e-4);
-
-        // Extended override: raw_bone = true skips limb_end lerp and dz raises target vertically.
-        let ext = crate::section_cam::unpack_aim_override_ext(crate::section_cam::pack_aim_override_ext(0.0, Some(0.85), 0.14, true));
-        let (ef, _) = compute_framing([0.0, 0.0, 1.0], 0.0, View::Upper, aim, None, ext, 0.0, true, true, false, false, &stub_bones);
-        assert!((ef.target[0] - (-0.22)).abs() < 1e-4, "raw_bone skips forearm lerp");
-        assert!((ef.target[2] - (1.40 + 0.14)).abs() < 1e-3, "dz shifts target up");
-
-        // Oblique/Ribs L with bone=0: honors parlor azimuth (+100 deg) and distance (0.62 m) on torso target.
-        let rib_az = 100.0f32.to_radians();
-        let rib_ovr = crate::section_cam::unpack_aim_override_ext(crate::section_cam::pack_aim_override(rib_az, Some(0.62)));
-        let (rf, _) = compute_framing([0.0, 0.0, 1.0], 0.0, View::Upper, 0, None, rib_ovr, 0.0, true, true, false, false, &stub_bones);
-        assert!((rf.dist - 0.62).abs() < 0.002);
-        assert!((rf.head - rf.front - rib_az).abs() < 0.002);
-    }
-
-    #[test]
     fn hat_cards_aim_low_enough_for_the_face() {
         let (menu, _) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Hat, 0, None, None, 0.0, false, false, false, false, &stub_bones);
         let (card, _) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Hat, 0, None, None, 0.0, true, false, false, false, &stub_bones);

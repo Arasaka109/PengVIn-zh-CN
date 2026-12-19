@@ -19,7 +19,7 @@ const S_CAM_FINAL_SET: (usize, [u8; 16]) =
 const S_CAM_TO_VIEW: (usize, [u8; 16]) =
     (0x00A8_1B08, [0x48, 0x8d, 0x15, 0x31, 0xb4, 0x5a, 0x09, 0x48, 0x89, 0xf9, 0xe8, 0x99, 0xdd, 0x92, 0x04, 0x48]);
 /// The final camera frame and the routine that copies a frame into it (both referenced by the sites' own code).
-const FINAL_RVA: usize = 0x0A02_CF40;
+const FINAL_RVA: usize = pengvin_mod::title::CAMERA;
 const COPY_RVA: usize = 0x053A_F8B0;
 
 /// Our picture is written (the studio is open and a target is framed).
@@ -338,14 +338,6 @@ pub fn view_of(category: &str) -> View {
     }
 }
 
-/// Item-aware framing: routes toenail/pedicure items inside `"Nails"` to `View::Feet` (`SKEL_L_Foot`/`SKEL_R_Foot`).
-pub fn view_of_item(category: &str, item_name: &str) -> View {
-    if crate::nails_logic::wants_feet_camera(category, item_name) {
-        return View::Feet;
-    }
-    view_of(category)
-}
-
 /// The framing of a whole tab ("All" chosen, no single category), by the tab's label (owner 2026-12-10: Hair with
 /// "All" kept the last view, only "Hairstyles" brought the head in).
 pub fn view_of_tab(tab: &str) -> View {
@@ -395,11 +387,6 @@ pub static MENU_AIM_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub static AIM_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_FACING: AtomicU32 = AtomicU32::new(0);
 static LAST_AIM_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Packs a parlor-calibrated azimuth (radians, 0 = front, + = ped left) and optional distance (metres) for `AIM_OVERRIDE`.
-pub fn pack_aim_override(az_rad: f32, dist_m: Option<f32>) -> u64 {
-    pack_aim_override_ext(az_rad, dist_m, 0.0, false)
-}
 
 /// Packs azimuth, optional distance, vertical offset (`dz_m` metres), and `raw_bone` flag for `AIM_OVERRIDE`.
 pub fn pack_aim_override_ext(az_rad: f32, dist_m: Option<f32>, dz_m: f32, raw_bone: bool) -> u64 {
@@ -494,44 +481,6 @@ pub fn pan_z(dz: f32) {
         return;
     }
     st(&USER_Z, (ld(&USER_Z) + dz).clamp(-0.90, 0.90));
-}
-
-/// A framing button of the camera widget: this view (index) in place of the section's own, while the section stays
-/// the one it was chosen on (`OVERRIDE_ON`); 255 none.
-static OVERRIDE: AtomicU8 = AtomicU8::new(255);
-static OVERRIDE_ON: AtomicU8 = AtomicU8::new(255);
-/// The next change of view comes from the widget: the turn and zoom are kept.
-static KEEP_ORBIT: AtomicBool = AtomicBool::new(false);
-
-/// The camera widget's input (`cac_ui::app::SectionCamInput`), applied in order: reset, framing, angle, then the turn.
-pub fn widget_input(reset: bool, frame: Option<View>, yaw_to: Option<f32>, dyaw: f32, dpitch: f32, zoom: f32) {
-    if reset {
-        OVERRIDE.store(255, Relaxed);
-        orbit_reset();
-    }
-    if let Some(v) = frame {
-        OVERRIDE_ON.store(WANT_VIEW.load(Relaxed), Relaxed);
-        OVERRIDE.store(view_index(v), Relaxed);
-        KEEP_ORBIT.store(LAST_VIEW.load(Relaxed) != view_index(v), Relaxed);
-    }
-    if let Some(y) = yaw_to.filter(|y| y.is_finite()) {
-        st(&USER_YAW, y.rem_euclid(std::f32::consts::TAU));
-        st(&USER_CAM_YAW, 0.0);
-    }
-    orbit(dyaw, dpitch, zoom);
-}
-
-/// The view to frame: the widget's framing while its section is still open, else the section's own.
-fn wanted_view() -> u8 {
-    let want = WANT_VIEW.load(Relaxed);
-    let o = OVERRIDE.load(Relaxed);
-    if o != 255 && OVERRIDE_ON.load(Relaxed) == want && want != 255 {
-        return o;
-    }
-    if o != 255 {
-        OVERRIDE.store(255, Relaxed);
-    }
-    want
 }
 
 pub(crate) fn orbit_reset() {
@@ -680,7 +629,7 @@ pub static GAME_CAMERA: AtomicBool = AtomicBool::new(false);
 
 /// On the script thread (VISE tick): frames the preview copy (else the player) for the wanted section.
 pub fn tick(base: usize, target: Option<(u64, u64)>) {
-    let want = view_from(wanted_view()).filter(|_| ENABLED.load(Relaxed) && !USER_OFF.load(Relaxed) && !GAME_CAMERA.load(Relaxed));
+    let want = view_from(WANT_VIEW.load(Relaxed)).filter(|_| ENABLED.load(Relaxed) && !USER_OFF.load(Relaxed) && !GAME_CAMERA.load(Relaxed));
     let (Some(view), Some(h)) = (want, target) else {
         ON.store(false, Relaxed);
         LAST_VIEW.store(255, Relaxed);
@@ -720,7 +669,7 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
     let shown = LAST_VIEW.swap(view as u8, Relaxed);
     let turned = LAST_FACING.swap(cur_facing, Relaxed) != cur_facing;
     let ovr_changed = LAST_AIM_OVERRIDE.swap(cur_ovr, Relaxed) != cur_ovr;
-    if (shown != view as u8 || turned || ovr_changed) && !KEEP_ORBIT.swap(false, Relaxed) {
+    if shown != view as u8 || turned || ovr_changed {
         orbit_reset();
         if unpack_aim_override(cur_ovr).is_none() {
             st(&USER_YAW, f32::from_bits(cur_facing).rem_euclid(std::f32::consts::TAU));
@@ -750,7 +699,7 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
         let base_head = ld(&TURNTABLE_BASE);
         let cam_head = (base_head + ld(&USER_CAM_YAW)).rem_euclid(std::f32::consts::TAU);
         st(&HEAD, cam_head);
-        if crate::preview_copy::COPY_PED.load(Acquire) != 0 {
+        if crate::target::status().copy != 0 {
             let view_off = f.head - f.front;
             let ped_heading = (base_head - std::f32::consts::FRAC_PI_2 - view_off - user_yaw).rem_euclid(std::f32::consts::TAU);
             let need = LAST_PED_HEAD

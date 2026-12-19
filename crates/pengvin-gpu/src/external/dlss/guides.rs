@@ -64,15 +64,14 @@ pub(super) struct Resources {
     sources: [Option<Arc<NativeImage>>; 3],
 }
 
-fn sampled(va: u64, image: u64, format: i32, size: [u32; 2]) -> Option<Arc<NativeImage>> {
-    let (native, _) = textures::native_at(va, image)?;
+fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<NativeImage>> {
     let desc = &native.desc;
     if [desc.width, desc.height] != size
         || desc.image_type != VK_IMAGE_TYPE_2D
         || desc.array_layers != 1
         || desc.samples != 1
         || native.default_view == 0
-        || native.format_info.vk_format != format
+        || native.format_info.vk_format as i32 != format
         || native.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT == 0
     {
         return None;
@@ -146,13 +145,13 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
     let size = [u.color.description[2], u.color.description[3]];
     let [a, b, c] = material
         .targets
-        .map(|(va, h)| sampled(va, h.image, h.format as i32, size));
+        .map(|(va, h)| sampled(textures::native_at(va, h.image)?.0, h.format as i32, size));
     let held = [a?, b?, c?];
     let images = held.each_ref().map(|i| RawImage {
         image: i.image,
         view: i.default_view,
-        format: i.format_info.vk_format,
-        layout: VK_IMAGE_LAYOUT_GENERAL,
+        format: i.format_info.vk_format as i32,
+        layout: VK_IMAGE_LAYOUT_GENERAL as i32,
         aspect: VK_IMAGE_ASPECT_COLOR_BIT,
         x: 0,
         y: 0,
@@ -164,12 +163,11 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
         {
             return None;
         }
-        sampled(
-            u.input_addresses[i],
-            plane.image,
-            plane.format,
-            frame.render,
-        )
+        let native = &u.inputs.as_ref()?[i];
+        if native.image != plane.image {
+            return None;
+        }
+        sampled(native.clone(), plane.format, frame.render)
     });
     Some(Inputs {
         images,
@@ -201,9 +199,9 @@ pub(crate) fn lighting_materials(
         (m.targets, m.motion)
     };
     Some([
-        sampled(ba, b.image, b.format as i32, size)?,
-        sampled(na, n.image, n.format as i32, size)?,
-        sampled(sa, s.image, s.format as i32, size)?,
-        sampled(ma, motion, crate::vk::ffi::VK_FORMAT_R16G16_SFLOAT, size)?,
+        sampled(textures::native_at(ba, b.image)?.0, b.format as i32, size)?,
+        sampled(textures::native_at(na, n.image)?.0, n.format as i32, size)?,
+        sampled(textures::native_at(sa, s.image)?.0, s.format as i32, size)?,
+        sampled(textures::native_at(ma, motion)?.0, crate::vk::ffi::VK_FORMAT_R16G16_SFLOAT as i32, size)?,
     ])
 }

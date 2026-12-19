@@ -1,6 +1,7 @@
+use crate::compile_glsl as compile;
 use super::{BoundAttachment, CommandList, NativeImageHandle, backend, clear_attachment};
 use crate::vk::ffi::*;
-use crate::vk::harness::{Held, Runner, Seen, Shader, compute_to_host};
+use crate::vk::harness::{Held, Runner, Seen, Shader};
 use crate::vk::{NativeImage, NativeImageDesc, SharedMemoryHeap};
 
 pub(super) const VERTEX: &str = r#"#version 460
@@ -34,25 +35,10 @@ void main() {
 }
 "#;
 
-pub(super) fn compile(stage: &str, source: &str) -> Vec<u32> {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join(format!("shadow.{stage}"));
-    let binary = dir.path().join("shadow.spv");
-    std::fs::write(&input, source).unwrap();
-    let result = std::process::Command::new("glslangValidator")
-        .args(["-V", "--target-env", "vulkan1.3", "-o"])
-        .arg(&binary)
-        .arg(&input)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    std::fs::read(binary).unwrap().as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect()
-}
-
 pub(super) fn handle(image: &NativeImage) -> NativeImageHandle {
     NativeImageHandle {
         image: image.image,
-        format: image.format_info.vk_format as u32,
+        format: image.format_info.vk_format,
         width: image.desc.width,
         height: image.desc.height,
         depth: 1,
@@ -90,14 +76,9 @@ fn shared_shadow_preserves_depth_tests_and_compute_writes_in_one_submission() {
         let depth_view = vk.create_image_view(
             depth.image,
             VK_IMAGE_VIEW_TYPE_2D,
-            VK_FORMAT_D16_UNORM as u32,
+            VK_FORMAT_D16_UNORM,
             backend::VkComponentMapping::default(),
-            backend::VkImageSubresourceRange {
-                aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
-                level_count: 1,
-                layer_count: 1,
-                ..Default::default()
-            },
+            backend::VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1),
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
             0.0,
             false,
@@ -108,7 +89,7 @@ fn shared_shadow_preserves_depth_tests_and_compute_writes_in_one_submission() {
             view: depth_view,
             width, height,
             dxgi_format: 55,
-            format: VK_FORMAT_D16_UNORM as u32,
+            format: VK_FORMAT_D16_UNORM,
             mip: 0,
             first_layer: 0,
             layer_count: 1,
@@ -150,7 +131,7 @@ fn shared_shadow_preserves_depth_tests_and_compute_writes_in_one_submission() {
                 extent: backend::VkExtent2D { width, height },
             };
             let clear = |list: &mut CommandList, depth| {
-                let value = backend::VkClearValue { depth_stencil: backend::VkClearDepthStencilValue { depth, stencil: 0 } };
+                let value = backend::VkClearValue { depthStencil: backend::VkClearDepthStencilValue { depth, stencil: 0 } };
                 assert!(clear_attachment(list, att, true, VK_IMAGE_ASPECT_DEPTH_BIT, value, &[area]));
             };
             clear(&mut list, 1.0);
@@ -166,7 +147,7 @@ fn shared_shadow_preserves_depth_tests_and_compute_writes_in_one_submission() {
                 list.ensure_rendering();
                 let push = [pass as u32, seeds[pass]];
                 unsafe {
-                    (ctx.dev.cmd_push_constants)(cmd, draw.layout, VK_SHADER_STAGE_ALL, 0, 8, push.as_ptr().cast());
+                    (ctx.dev.cmd_push_constants)(cmd, draw.layout(), VK_SHADER_STAGE_ALL, 0, 8, push.as_ptr().cast());
                     (ctx.dev.cmd_draw)(cmd, 3, 1, 0, 0);
                 }
                 list.close_pass();
@@ -174,7 +155,7 @@ fn shared_shadow_preserves_depth_tests_and_compute_writes_in_one_submission() {
             }
             // Even a full overwrite must wait for the last compute read.
             clear(&mut list, 0.0);
-            compute_to_host(ctx, cmd);
+            ctx.compute_to_host(cmd);
             Ok(())
         }).unwrap();
         runner.destroy_native(compute);
@@ -193,7 +174,6 @@ fn shared_shadow_preserves_depth_tests_and_compute_writes_in_one_submission() {
                 assert_eq!(got, *value, "{width}×{height} pass {pass} at ({x},{y})");
                 *value = (*value * 35465 + seed + ((x << 11) ^ y)) & 65535;
             }
-            ctx.destroy_buffer_alloc(log);
         }
     }
     runner.destroy_drawn(draw);

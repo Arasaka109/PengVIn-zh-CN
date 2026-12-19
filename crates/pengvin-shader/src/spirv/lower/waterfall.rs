@@ -1,7 +1,8 @@
 use super::{
     Encoding, Fields, Instruction, LoweringCtx, Operand, RegKey, Region, ShaderStage, SpirvError,
 };
-use crate::spirv::{Addresses, cfg, wave64::extract_single_block_loop};
+use crate::gfx10::effects;
+use crate::spirv::{Addresses, wave64::extract_single_block_loop};
 
 fn sgpr(operand: Operand, width: u8) -> Option<u8> {
     match operand {
@@ -82,9 +83,8 @@ impl<'a> LoweringCtx<'a> {
         }
         let body = &insts[start + 1..end];
         let live = self.sgpr_live_out.get(block)?;
-        let mut reads = [false; 128];
-        let mut writes = [false; 128];
-        writes[usize::from(key)] = true;
+        let mut reads = effects::Sgprs::NONE;
+        let mut writes = effects::Sgprs::pair(key, false);
         let mut scc = false;
         let mut fetch = false;
         let mut output = false;
@@ -125,20 +125,19 @@ impl<'a> LoweringCtx<'a> {
                 }
                 _ => return None,
             }
-            if !scc && cfg::inst_reads_scc(&fields, name) {
+            if !scc && effects::reads_scc(&fields, name) {
                 return None;
             }
-            scc |= cfg::inst_writes_scc(name);
-            cfg::collect_sgpr_rw_with_implicit(&fields, name, false, &mut reads, &mut writes);
+            scc |= effects::writes_scc(name);
+            let regs = effects::sgprs(&fields, name, false);
+            reads = reads.or(regs.read);
+            writes = writes.or(regs.write);
         }
         if !fetch
             || !output
-            || reads[usize::from(remaining)]
-            || writes[usize::from(remaining)]
-            || reads[126]
-            || reads[127]
-            || writes[106..].contains(&true)
-            || writes.iter().zip(live).any(|(&w, &l)| w && l)
+            || reads.or(writes).has(usize::from(remaining))
+            || reads.has(126) || reads.has(127)
+            || writes.minus(effects::Sgprs::ALLOCATABLE.minus(live.regs)).any()
         {
             return None;
         }

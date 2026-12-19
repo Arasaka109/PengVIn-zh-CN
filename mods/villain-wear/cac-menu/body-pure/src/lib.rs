@@ -19,7 +19,6 @@ pub mod fitness;
 pub mod garment_rgb;
 pub mod grillz_color;
 pub mod haircol;
-pub mod iris_bc7;
 pub mod jiggle;
 pub mod shared;
 pub mod skin;
@@ -193,11 +192,6 @@ impl Kind {
 /// True when `id` is one of the offered DOFs (and not forbidden).
 pub fn offered(id: u32) -> bool {
     !forbidden(id) && SLIDERS.iter().any(|s| s.kind.ids().contains(&id))
-}
-
-/// The offered DOF ids, all of them.
-pub fn all_ids() -> Vec<u32> {
-    SLIDERS.iter().flat_map(|s| s.kind.ids()).collect()
 }
 
 // ------------------------------------------------------------------------------------------ overrides and slider maths

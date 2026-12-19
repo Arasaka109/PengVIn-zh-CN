@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pengvin_core::logging;
+use crate::logging;
 use serde::Serialize;
 
 use super::channel::{self, Message};

@@ -8,7 +8,7 @@ use object::read::pe::{
 use crate::layout::{self, dir};
 use crate::{MACHINE_AMD64, PeError};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ImageInfo {
     pub machine: u16,
     /// `IMAGE_FILE_HEADER::Characteristics`.

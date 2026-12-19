@@ -18,106 +18,17 @@
 //! - pre-swap & live safety guards block/auto-revert on save-load, cutscene, fade, switch, arrest, phone (edge-latched),
 //!   and death (backoff-latched). SET_PLAYER_MODEL is inert in free roam and is never used.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::Mutex;
 
 use crate::preview_copy::{
-    ent_bool, exists, handle_args, now_ms, pin_async_task, player, poll_async_task, spawn_begin,
-    spawn_poll, spawn_poll_late, task_token_for, Polled, Spawn, H,
+    ent_bool, exists, handle_args, now_ms, pin_async_task, player, spawn_begin,
+    spawn_poll, task_token_for, Polled, Spawn, Task, H,
 };
+use crate::target_logic::{male_of_char, male_of_model, CHAR_JASON, CHAR_LUCIA};
 use crate::vise_link::invoke;
 
-mod nat {
-    pub const IS_MODEL_A_PED: u64 = 0x292E82253C0F6216;
-    pub const REQUEST_MODEL: u64 = 0x9DB903CF05D701C5;
-    pub const HAS_MODEL_LOADED: u64 = 0x622A2E49ED7C4747;
-    pub const SET_MODEL_AS_NO_LONGER_NEEDED: u64 = 0xD742B065B5269106;
-    pub const CHANGE_PLAYER_PED: u64 = 0x0AB768C90340657C;
-    pub const GET_PLAYER_INDEX: u64 = 0x26A8372BB81C7A4F;
-    pub const VI_GET_PLAYER_CHARACTER_HASH: u64 = 0x6BB683FC651CCE47;
-    pub const GET_ENTITY_MODEL: u64 = 0x6DEF2C9A2589560C;
-    pub const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9;
-    pub const GET_ENTITY_HEADING: u64 = 0x91D0AAF83DCF226A;
-    pub const GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS: u64 = 0x4F1ED7B7E7660CD7;
-    pub const SET_ENTITY_COORDS: u64 = 0xF9F5FD94F97BC258;
-    pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E25C7ADC65CCAE;
-    pub const SET_ENTITY_HEADING: u64 = 0xBA3B9AE430D463F9;
-    pub const SET_ENTITY_VISIBLE: u64 = 0x37B27ED0E86B4B03;
-    pub const IS_ENTITY_VISIBLE: u64 = 0x805BFB3500369134;
-    pub const RESET_ENTITY_ALPHA: u64 = 0xB88626548BB4610B;
-    pub const SET_ENTITY_COLLISION: u64 = 0xF6BAC47309907DF6;
-    pub const FREEZE_ENTITY_POSITION: u64 = 0x294E68AB82610485;
-    pub const SET_ENTITY_INVINCIBLE: u64 = 0x3BD903475A3C78C9;
-    pub const GET_ENTITY_CAN_BE_DAMAGED: u64 = 0x0D0FFA028A20618C;
-    pub const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F179E0F2F92ADD;
-    pub const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xF7D1A79123E63D77;
-    pub const GET_ENTITY_HEALTH: u64 = 0x158C3F087DC97878;
-    pub const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8F3C3EA28A89F;
-    pub const SET_ENTITY_MAX_HEALTH: u64 = 0x7A68274AE9918309;
-    pub const SET_ENTITY_HEALTH: u64 = 0x742054EA53D89812;
-    pub const IS_ENTITY_DEAD: u64 = 0x18AFB44582A4E077;
-    pub const IS_PED_DEAD_OR_DYING: u64 = 0x7736AFC7CCE82124;
-    pub const IS_PED_RAGDOLL: u64 = 0xA7E3A4AAB81B1688;
-    pub const IS_PED_HUMAN: u64 = 0x566D8862467FF9E2;
-    pub const DELETE_PED: u64 = 0x066C9A3A33F10EBF;
-    pub const DELETE_ENTITY: u64 = 0x42E65B68B32C7387;
-    pub const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D157829F6B52FE;
-    pub const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49AC9944BF22DD;
-    pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
-    pub const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834CDF67555CB075;
-    pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3F9C208A4F29D;
-    // Kerosene asplayer.cpp (all verified against profiles/natives.1.0.2.1.json)
-    pub const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9D26A0FB82422FB7;
-    pub const GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH: u64 = 0xE84E1C71BD022F0F;
-    pub const SET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x7D62226D37F58B53;
-    pub const SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH: u64 = 0xAE786617524C0DF9;
-    pub const GET_PED_INTERACTION_PERSONALITY: u64 = 0x4507736D2852C381;
-    pub const SET_PED_INTERACTION_PERSONALITY: u64 = 0xF8EFA055DB37D109;
-    pub const GET_PED_BRAWLING_STYLE: u64 = 0xBBA013AE1394A641;
-    pub const SET_PED_BRAWLING_STYLE: u64 = 0xD7732A927457C33B;
-    pub const GET_ATTRIBUTE_RANK: u64 = 0xD6FBF21F5B371DC1;
-    pub const SET_ATTRIBUTE_BASE_RANK: u64 = 0xA2B82B1AA25ED1FD;
-    pub const SET_PED_HEALTH_CONFIG: u64 = 0xFC4BC5C80947D031;
-    pub const GET_PED_CONFIG_FLAG: u64 = 0x376D4AEC811ACEE7;
-    pub const SET_PED_CONFIG_FLAG: u64 = 0x40BE3B9CE6EC01B3;
-    // Weapons (Kerosene weapons.cpp / spawn.cpp)
-    pub const IS_WEAPON_VALID: u64 = 0xA30CCB4C6C838EE9;
-    pub const IS_PED_CARRYING_WEAPON: u64 = 0x2BD74AAD0D65E791;
-    pub const GET_CURRENT_PED_WEAPON: u64 = 0x465FE2ABC5781BB4;
-    pub const GET_BEST_PED_WEAPON: u64 = 0x7477751D7B7C1671;
-    pub const GET_DEFAULT_UNARMED_WEAPON_HASH: u64 = 0x12D191DEF700EF66;
-    pub const SET_CURRENT_PED_WEAPON: u64 = 0xAB6883F352096D4D;
-    pub const GIVE_ITEM_TO_PED_ASYNC: u64 = 0xF6B90B9A3B4F8493;
-    pub const GET_PED_AMMO_TYPE_FROM_WEAPON: u64 = 0xCD94608B80152C74;
-    pub const GET_MAX_AMMO: u64 = 0x85DF36CC23E9EDD3;
-    pub const SET_PED_AMMO_BY_TYPE: u64 = 0xEE189281A02E1E0F;
-    // PERSCHAR recovery (Kerosene game.cpp + target.rs)
-    pub const GET_PERSCHAR_INDEX_FROM_PED_INDEX: u64 = 0xC2AFEF69CD5E1C47;
-    pub const PERSCHAR_CHARACTER_HASH: u64 = 0xE14D40F7F7B2B95D;
-    pub const GET_PERSISTENT_CHARACTER: u64 = 0xCFF4391AEED220A9;
-    pub const GET_PERSCHAR_PED_INDEX: u64 = 0x9351E011CE38F58E;
-    pub const IS_PERSISTENT_CHARACTER_VALID: u64 = 0x6ECCAA0C7FF20C03;
-    pub const IS_PERSISTENT_CHARACTER_DEAD: u64 = 0x59F8BD2814674C73;
-    pub const REVIVE_PERSCHAR: u64 = 0x687EADEAB6573D32;
-    pub const FORCE_SPAWN_PERSCHAR: u64 = 0x88668B8DF3523C56;
-    pub const FORCE_DESPAWN_PERSCHAR: u64 = 0x093C2D7884DFB077;
-    // Safety guards (Modmee bodyswap.inc + Kerosene game.cpp)
-    pub const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A64F38E2B40A7;
-    pub const IS_SCREEN_FADED_OUT: u64 = 0x20D007B80AB8D37F;
-    pub const IS_SCREEN_FADING_OUT: u64 = 0x184772FFFD0C6410;
-    pub const IS_CUTSCENE_PLAYING: u64 = 0x5729033625EDA6F2;
-    pub const IS_PLAYER_SWITCH_IN_PROGRESS: u64 = 0xAD6886E212DF34E0;
-    pub const CHARACTER_SWAP_ACTIVE: u64 = 0xDDDB538E4C474272;
-    pub const IS_PLAYER_BEING_ARRESTED: u64 = 0x9C3A7C8B37E7C516;
-    pub const IS_SAVE_IN_PROGRESS: u64 = 0xF5B05E48C919637E;
-    pub const IS_AUTOSAVE_QUEUED: u64 = 0x0F62045B14D3B3B1;
-    pub const IS_RUNNING_MOBILE_PHONE: u64 = 0x7D0DA88AD501AD08;
-    pub const IS_CONTROL_PRESSED: u64 = 0x6A8DA5B50C5DE432;
-}
-
-/// Persistent story character hashes (`joaat("player_jason")`, `joaat("player_lucia")`).
-pub const CHAR_JASON: u32 = 0x072B_3FF4;
-pub const CHAR_LUCIA: u32 = 0xD058_819F;
+use crate::nat;
 
 const LOAD_MS: u64 = 8_000;
 const NO_SCRIPT_MS: u64 = 10_000;
@@ -208,32 +119,24 @@ pub enum Ask {
     SwitchBack,
 }
 
-/// One request from the overlay (the latest wins while idle).
 static ASK: Mutex<Option<Ask>> = Mutex::new(None);
 /// Answers for the overlay: (was a switch back, succeeded, plain sentence).
 static DONE: Mutex<Vec<(bool, bool, String)>> = Mutex::new(Vec::new());
 
 pub fn ask(a: Ask) {
-    // one change in flight at a time (owner 12-11): a model is not loaded while another still is; no queue
-    if !crate::target_logic::swap_ask_allowed(BUSY.load(Relaxed) || ASK.lock().map_or(false, |q| q.is_some())) {
-        note("busy", "refused: the previous model is still loading");
-        answer(matches!(a, Ask::SwitchBack), false, "Still loading the previous model; wait for it to finish.");
-        return;
+    {
+        let mut slot = ASK.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() && !busy() {
+            *slot = Some(a);
+            return;
+        }
     }
-    if let Ok(mut q) = ASK.lock() {
-        *q = Some(a);
-    }
+    note("busy", "refused: the previous model is still loading");
+    answer(matches!(a, Ask::SwitchBack), false, "Still loading the previous model; wait for it to finish.");
 }
 
 pub fn take_answers() -> Vec<(bool, bool, String)> {
     DONE.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default()
-}
-
-/// True while a change is in flight or the preview copy has to stay away (it waits for this to go false).
-pub static BUSY: AtomicBool = AtomicBool::new(false);
-
-pub fn busy() -> bool {
-    BUSY.load(Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,7 +147,7 @@ enum RecoverStage {
     RespawnWait,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 enum St {
     Idle,
     /// Waiting for the preview copy to go away, then for the model.
@@ -291,18 +194,15 @@ struct OrphanPed {
     tries: u32,
 }
 
-struct OrphanSpawn {
-    sp: Spawn,
-    thread: usize,
-    since: u64,
-}
-
 struct PendingWeapon {
     ped: H,
     weapon: u32,
-    sp: Spawn,
-    since: u64,
+    task: Task,
 }
+
+type At = ([u64; 2], u32, H, i64);
+
+const NOWHERE: At = ([0; 2], 0, (0, 0), -2);
 
 struct Swap {
     st: St,
@@ -314,22 +214,20 @@ struct Swap {
     parked_borrowed: bool,
     /// The script program every touch comes from (0 before the first spawn).
     owner: usize,
-    /// The exact script thread handle (`vise_link::current_thread()`) that created our ped / hid orig.
     owner_thread: usize,
     /// Last `now_ms()` we saw `owner_thread` run.
     owner_thread_seen: u64,
     /// The story character, hidden while another ped is played.
     original: H,
-    /// The original lead's gender (`Some(Female)` Lucia, `Some(Male)` Jason) before swapping away.
-    original_lead: Option<cac_core::Gender>,
     /// The original story character's `PersChar` hash (`CHAR_JASON` / `CHAR_LUCIA`).
     original_char: u32,
     /// `GET_ENTITY_CAN_BE_DAMAGED(orig)` saved before `hide(orig, true)`.
     orig_can_damage: Option<bool>,
     /// The ped of ours being played (0,0 when the story character is played).
     ours: H,
+    model: u64,
     /// Where the played ped stood when the change began: (pos cells, heading bits, vehicle, seat).
-    at: ([u64; 2], u32, H, i64),
+    at: At,
     show_until: u64,
     next_follow: u64,
     dead_since: u64,
@@ -361,11 +259,11 @@ impl Swap {
             owner_thread: 0,
             owner_thread_seen: 0,
             original: (0, 0),
-            original_lead: None,
             original_char: 0,
             orig_can_damage: None,
             ours: (0, 0),
-            at: ([0; 2], 0, (0, 0), -2),
+            model: 0,
+            at: NOWHERE,
             show_until: 0,
             next_follow: 0,
             dead_since: 0,
@@ -384,65 +282,58 @@ impl Swap {
 
 static STATE: Mutex<Swap> = Mutex::new(Swap::empty());
 static ORPHANS: Mutex<Vec<OrphanPed>> = Mutex::new(Vec::new());
-static ORPHAN_SPAWNS: Mutex<Vec<OrphanSpawn>> = Mutex::new(Vec::new());
 static PENDING_WEAPONS: Mutex<Vec<PendingWeapon>> = Mutex::new(Vec::new());
 static VALID_WEAPONS: Mutex<Option<Vec<u32>>> = Mutex::new(None);
 
-/// Another ped than the story character is played (readable from any thread).
-static PLAYING: AtomicBool = AtomicBool::new(false);
-static ORIGINAL: Mutex<H> = Mutex::new((0, 0));
-/// 0 = None, 1 = Female (Lucia), 2 = Male (Jason).
-static ORIGINAL_LEAD: AtomicU8 = AtomicU8::new(0);
-static ORIGINAL_CHAR: AtomicU32 = AtomicU32::new(0);
-/// Published script owner program & thread for `vise_link` pinning without taking `STATE`.
-static OWNER_PROG: AtomicUsize = AtomicUsize::new(0);
-static OWNER_THREAD: AtomicUsize = AtomicUsize::new(0);
+#[derive(Clone, Copy)]
+struct Active {
+    owner: (usize, usize),
+    busy: bool,
+    played: Option<(H, u32, u64)>,
+}
 
-/// Another ped than the story character is played now (an NPC or a model).
+static ACTIVE: arc_swap::ArcSwapOption<Active> = arc_swap::ArcSwapOption::const_empty();
+
+fn publish(s: &Swap) {
+    let busy = s.st != St::Idle;
+    let played = (s.ours != (0, 0)).then_some((s.original, s.original_char, s.model));
+    ACTIVE.store((busy || played.is_some()).then(|| std::sync::Arc::new(Active {
+        owner: (s.owner, s.owner_thread), busy, played,
+    })));
+}
+
+pub fn busy() -> bool {
+    ACTIVE.load().as_ref().is_some_and(|s| s.busy)
+}
+
+fn played() -> Option<(H, u32, u64)> {
+    ACTIVE.load().as_ref()?.played
+}
+
 pub fn playing_other() -> bool {
-    PLAYING.load(Relaxed)
+    played().is_some()
 }
 
-/// The story lead we swapped away from (`Some(Female)` Lucia, `Some(Male)` Jason), or `None` when not swapped.
 pub fn original_lead() -> Option<cac_core::Gender> {
-    match ORIGINAL_LEAD.load(Relaxed) {
-        1 => Some(cac_core::Gender::Female),
-        2 => Some(cac_core::Gender::Male),
-        _ => None,
+    Some(if male_of_char(played()?.1)? { cac_core::Gender::Male } else { cac_core::Gender::Female })
+}
+
+pub(crate) fn script_owner(copy: usize) -> (usize, usize) {
+    match ACTIVE.load().as_deref() {
+        Some(s) if s.owner.0 != 0 && (s.busy || copy == 0) => s.owner,
+        _ => (copy, 0),
     }
 }
 
-/// The script program `model_swap` needs to tick in (0 when idle and no swap/orphans active).
-pub(crate) fn owner_program() -> usize {
-    if BUSY.load(Relaxed) || PLAYING.load(Relaxed) {
-        OWNER_PROG.load(Relaxed)
-    } else {
-        0
-    }
-}
-
-/// The exact script thread `model_swap` prefers to tick in (0 if any thread of `owner_program`).
-pub(crate) fn owner_thread() -> usize {
-    if BUSY.load(Relaxed) || PLAYING.load(Relaxed) {
-        OWNER_THREAD.load(Relaxed)
-    } else {
-        0
-    }
-}
-
-/// The story character hidden while another ped is played.
 pub(crate) fn original() -> Option<H> {
-    ORIGINAL.try_lock().ok().map(|o| *o).filter(|h| (h.0 | h.1) != 0)
+    played().map(|p| p.0).filter(|h| *h != (0, 0))
 }
-
-/// The played ped is not a player rig (Jason / Lucia): the player wardrobe does not take (run 38, Raul).
-static FOREIGN: AtomicBool = AtomicBool::new(false);
 
 /// The edited model can't wear player clothing: the menu's stand-in while it is open (a character tried on, a
 /// person), else the played model.
 pub fn foreign_catalog() -> bool {
-    match crate::preview_copy::TARGET_MODEL.load(std::sync::atomic::Ordering::Acquire) {
-        0 => FOREIGN.load(Relaxed),
+    match crate::target::status().model {
+        0 => played().is_some_and(|p| !takes_player_catalog(p.2)),
         m => !takes_player_catalog(m),
     }
 }
@@ -450,66 +341,25 @@ pub fn foreign_catalog() -> bool {
 /// Only the two leads' rigs (player_story000_00 / _01) wear the player catalog; every story or ambient model has its
 /// own look book (findings/AF-model-capability-map.md; Raul 0x520920fdf951443 logged missing_ids on every item).
 pub fn takes_player_catalog(model: u64) -> bool {
-    crate::target_logic::male_of_model(model).is_some()
+    male_of_model(model).is_some()
 }
 
-fn encode_lead(lead: Option<cac_core::Gender>) -> u8 {
-    match lead {
-        Some(cac_core::Gender::Female) => 1,
-        Some(cac_core::Gender::Male) => 2,
-        _ => 0,
-    }
-}
-
-fn mark(s: &Swap) {
-    let other = s.ours != (0, 0);
-    FOREIGN.store(other && !takes_player_catalog(model_of(s.ours)), Relaxed);
-    PLAYING.store(other, Relaxed);
-    crate::probe_logic::OWN_MODEL_LOOKS.store(other, Relaxed);
-    ORIGINAL_LEAD.store(if other { encode_lead(s.original_lead) } else { 0 }, Relaxed);
-    ORIGINAL_CHAR.store(if other { s.original_char } else { 0 }, Relaxed);
-    OWNER_PROG.store(s.owner, Relaxed);
-    OWNER_THREAD.store(s.owner_thread, Relaxed);
-    if let Ok(mut o) = ORIGINAL.try_lock() {
-        *o = if other { s.original } else { (0, 0) };
-    }
-}
-
-/// Save-load teardown (called from `vise_link::on_interpret` when `SIG_LOAD == 1`): releases any loading model
-/// reference and resets all swap state so a save-load never deadlocks `BUSY`/`FOREIGN` or touches stale handles.
 pub fn on_save_load() {
-    if let Ok(mut q) = ASK.lock() {
-        *q = None;
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let St::Loading { key, .. } | St::Spawning { key, .. } | St::Switch { key, .. } = s.st {
+        unneeded(key);
     }
-    if let Ok(mut o) = ORPHANS.lock() {
-        o.clear();
-    }
-    if let Ok(mut sp) = ORPHAN_SPAWNS.lock() {
-        sp.clear();
-    }
-    if let Ok(mut w) = PENDING_WEAPONS.lock() {
-        w.clear();
-    }
-    if let Ok(mut s) = STATE.lock() {
-        let release_key = match s.st {
-            St::Loading { key, .. } | St::Spawning { key, .. } | St::Switch { key, .. } if key != 0 => key,
-            _ => 0,
-        };
-        if release_key != 0 {
-            let _ = invoke(nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[release_key]);
-        }
-        *s = Swap::empty();
-    }
-    BUSY.store(false, Release);
-    PLAYING.store(false, Release);
-    FOREIGN.store(false, Release);
-    crate::probe_logic::OWN_MODEL_LOOKS.store(false, Release);
-    ORIGINAL_LEAD.store(0, Release);
-    ORIGINAL_CHAR.store(0, Release);
-    OWNER_PROG.store(0, Release);
-    OWNER_THREAD.store(0, Release);
-    if let Ok(mut o) = ORIGINAL.lock() {
-        *o = (0, 0);
+    ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PENDING_WEAPONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut slot = ASK.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+    *s = Swap::empty();
+    ACTIVE.store(None);
+}
+
+fn unneeded(key: u64) {
+    if key != 0 {
+        let _ = invoke(nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
     }
 }
 
@@ -539,32 +389,23 @@ fn model_of(h: H) -> u64 {
 fn char_of(h: H) -> u32 {
     invoke(nat::GET_PERSCHAR_INDEX_FROM_PED_INDEX, &handle_args(h))
         .filter(|r| (r[0] | r[1]) != 0)
-        .and_then(|pc| invoke(nat::PERSCHAR_CHARACTER_HASH, &[pc[0], pc[1]]))
+        .and_then(|pc| invoke(nat::GET_PERSCHAR_INFO_HASH, &[pc[0], pc[1]]))
         .map_or(0, |r| r[0] as u32)
 }
 
-fn lead_of_char_or_model(ch: u32, model: u64) -> (Option<cac_core::Gender>, u32) {
-    if ch == CHAR_LUCIA {
-        return (Some(cac_core::Gender::Female), CHAR_LUCIA);
-    }
-    if ch == CHAR_JASON {
-        return (Some(cac_core::Gender::Male), CHAR_JASON);
-    }
-    match crate::target_logic::male_of_model(model) {
-        Some(false) => (Some(cac_core::Gender::Female), CHAR_LUCIA),
-        Some(true) => (Some(cac_core::Gender::Male), CHAR_JASON),
-        None => {
-            let pchar = invoke(nat::VI_GET_PLAYER_CHARACTER_HASH, &[0]).map_or(0, |r| r[0] as u32);
-            match pchar {
-                CHAR_LUCIA => (Some(cac_core::Gender::Female), CHAR_LUCIA),
-                CHAR_JASON => (Some(cac_core::Gender::Male), CHAR_JASON),
-                _ => (None, ch),
-            }
-        }
+fn player_char() -> u32 {
+    invoke(nat::VI_GET_PLAYER_CHARACTER_HASH, &[0]).map_or(0, |r| r[0] as u32)
+}
+
+fn lead_char(ch: u32, model: u64) -> u32 {
+    match male_of_char(ch).or_else(|| male_of_model(model)).or_else(|| male_of_char(player_char())) {
+        Some(true) => CHAR_JASON,
+        Some(false) => CHAR_LUCIA,
+        None => ch,
     }
 }
 
-fn snapshot(h: H) -> Option<([u64; 2], u32, H, i64)> {
+fn snapshot(h: H) -> Option<At> {
     let pos = invoke(nat::GET_ENTITY_COORDS, &[h.0, h.1, 0])?;
     let heading = invoke(nat::GET_ENTITY_HEADING, &handle_args(h)).map_or(0, |r| r[0] as u32);
     let veh = invoke(nat::GET_VEHICLE_PED_IS_USING, &[h.0, h.1, 0]).map_or((0, 0), |r| (r[0], r[1]));
@@ -581,11 +422,17 @@ fn snapshot(h: H) -> Option<([u64; 2], u32, H, i64)> {
     Some(([pos[0], pos[1]], heading, veh, seat))
 }
 
-fn offset_beside(h: H, fallback: [u64; 2]) -> [u64; 2] {
+fn standing(s: &Swap, me: H) -> Option<At> {
+    let at = snapshot(me)?;
+    Some(if s.borrowed { beside(me, at) } else { at })
+}
+
+fn beside(h: H, at: At) -> At {
     let off = crate::target_logic::cells_of([1.5, 0.0, 0.0]);
-    invoke(nat::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS, &[h.0, h.1, off[0], off[1]])
+    let pos = invoke(nat::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS, &[h.0, h.1, off[0], off[1]])
         .map(|r| [r[0], r[1]])
-        .unwrap_or(fallback)
+        .unwrap_or(at.0);
+    (pos, at.1, (0, 0), -2)
 }
 
 fn clear_tasks_now(p: H) {
@@ -604,34 +451,29 @@ fn hide_orig(s: &mut Swap, p: H, on: bool, restore_collision: bool) {
         if s.orig_can_damage.is_none() {
             s.orig_can_damage = Some(b(invoke(nat::GET_ENTITY_CAN_BE_DAMAGED, &handle_args(p))));
         }
-        ent_bool(nat::SET_ENTITY_VISIBLE, p, false);
-        let _ = invoke(nat::SET_ENTITY_COLLISION, &[p.0, p.1, 0, 0, 0]);
-        ent_bool(nat::FREEZE_ENTITY_POSITION, p, true);
+        stow(p);
         ent_bool(nat::SET_ENTITY_INVINCIBLE, p, true);
     } else {
-        let can_dmg = s.orig_can_damage.take().unwrap_or(true);
-        ent_bool(nat::SET_ENTITY_VISIBLE, p, true);
-        let _ = invoke(nat::RESET_ENTITY_ALPHA, &handle_args(p));
-        if restore_collision {
-            let _ = invoke(nat::SET_ENTITY_COLLISION, &[p.0, p.1, 1, 1, 0]);
-        }
-        ent_bool(nat::FREEZE_ENTITY_POSITION, p, false);
-        ent_bool(nat::SET_ENTITY_INVINCIBLE, p, false);
-        ent_bool(nat::SET_ENTITY_CAN_BE_DAMAGED, p, can_dmg);
+        unhide(p, restore_collision, s.orig_can_damage.take().unwrap_or(true));
         clear_tasks_now(p);
     }
 }
 
-fn unhide_plain(p: H) {
-    if !exists(p) {
-        return;
-    }
+fn stow(p: H) {
+    ent_bool(nat::SET_ENTITY_VISIBLE, p, false);
+    let _ = invoke(nat::SET_ENTITY_COLLISION, &[p.0, p.1, 0, 0, 0]);
+    ent_bool(nat::FREEZE_ENTITY_POSITION, p, true);
+}
+
+fn unhide(p: H, collision: bool, can_damage: bool) {
     ent_bool(nat::SET_ENTITY_VISIBLE, p, true);
     let _ = invoke(nat::RESET_ENTITY_ALPHA, &handle_args(p));
-    let _ = invoke(nat::SET_ENTITY_COLLISION, &[p.0, p.1, 1, 1, 0]);
+    if collision {
+        let _ = invoke(nat::SET_ENTITY_COLLISION, &[p.0, p.1, 1, 1, 0]);
+    }
     ent_bool(nat::FREEZE_ENTITY_POSITION, p, false);
     ent_bool(nat::SET_ENTITY_INVINCIBLE, p, false);
-    ent_bool(nat::SET_ENTITY_CAN_BE_DAMAGED, p, true);
+    ent_bool(nat::SET_ENTITY_CAN_BE_DAMAGED, p, can_damage);
 }
 
 fn teleport_only(p: H, pos: [u64; 2], heading: u32) {
@@ -639,7 +481,7 @@ fn teleport_only(p: H, pos: [u64; 2], heading: u32) {
     let _ = invoke(nat::SET_ENTITY_HEADING, &[p.0, p.1, u64::from(heading)]);
 }
 
-fn place(p: H, at: ([u64; 2], u32, H, i64)) {
+fn place(p: H, at: At) {
     let (pos, heading, veh, seat) = at;
     if seat >= -1 && exists(veh) {
         let _ = invoke(nat::SET_PED_INTO_VEHICLE, &[p.0, p.1, veh.0, veh.1, seat as i32 as u32 as u64]);
@@ -650,8 +492,28 @@ fn place(p: H, at: ([u64; 2], u32, H, i64)) {
 
 /// CHANGE_PLAYER_PED (0x0AB768C90340657C); `fresh` TRUE for a ped we made, FALSE for one already in the world.
 fn take_control(p: H, fresh: bool) {
-    let idx = invoke(nat::GET_PLAYER_INDEX, &[]).map_or(0, |r| r[0] & 0xFFFF_FFFF);
+    let idx = player_index();
     let _ = crate::guard::guarded(|| invoke(nat::CHANGE_PLAYER_PED, &[idx, p.0, p.1, fresh as u64, 0, 0]));
+}
+
+fn player_index() -> u64 {
+    invoke(nat::GET_PLAYER_INDEX, &[]).map_or(0, |r| r[0] & 0xFFFF_FFFF)
+}
+
+fn health(p: H) -> i32 {
+    invoke(nat::GET_ENTITY_HEALTH, &handle_args(p)).map_or(0, |r| r[0] as u32 as i32)
+}
+
+fn max_health(p: H) -> i32 {
+    invoke(nat::GET_ENTITY_MAX_HEALTH, &[p.0, p.1, 0]).map_or(0, |r| r[0] as u32 as i32)
+}
+
+fn set_health(p: H, hp: i32) {
+    let _ = invoke(nat::SET_ENTITY_HEALTH, &[p.0, p.1, hp as u32 as u64, 0, 0, 0, 0]);
+}
+
+fn set_max_health(p: H, hp: i32) {
+    let _ = invoke(nat::SET_ENTITY_MAX_HEALTH, &[p.0, p.1, hp as u32 as u64]);
 }
 
 // ------------------------------------------------------------------------------------------ asplayer (Kerosene)
@@ -662,7 +524,7 @@ fn read_own_stats(p: H) -> OwnStats {
     o.home = invoke(nat::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &handle_args(p)).map_or(0, |r| r[0] as u32);
     o.personality = invoke(nat::GET_PED_INTERACTION_PERSONALITY, &handle_args(p)).map_or(0, |r| r[0] as u32);
     o.brawl = invoke(nat::GET_PED_BRAWLING_STYLE, &handle_args(p)).map_or(0, |r| r[0] as u32);
-    o.max_health = invoke(nat::GET_ENTITY_MAX_HEALTH, &[p.0, p.1, 0]).map_or(0, |r| r[0] as u32 as i32);
+    o.max_health = max_health(p);
     for (i, &attr) in ATTR_RANKS.iter().enumerate() {
         o.ranks[i] = invoke(nat::GET_ATTRIBUTE_RANK, &[p.0, p.1, attr]).map_or(0, |r| r[0] as u32 as i32);
     }
@@ -715,9 +577,7 @@ fn capture_combat(you: H) -> CombatSnap {
         return CombatSnap::default();
     }
     let own = read_own_stats(you);
-    let health = invoke(nat::GET_ENTITY_HEALTH, &handle_args(you)).map_or(0, |r| r[0] as u32 as i32);
-    let weapons = carried_weapons(you);
-    CombatSnap { valid: true, own, health, weapons }
+    CombatSnap { valid: true, own, health: health(you), weapons: carried_weapons(you) }
 }
 
 fn keep_borrowed_own(s: &mut Swap, p: H) {
@@ -753,52 +613,45 @@ fn equip_fists(p: H) {
     let _ = invoke(nat::SET_CURRENT_PED_WEAPON, &[p.0, p.1, u64::from(fists), 1, 0, 0, 0, 0]);
 }
 
-fn start_weapon_give(p: H, w: u32, now: u64) {
+fn start_weapon_give(p: H, w: u32) {
     if b(invoke(nat::IS_PED_CARRYING_WEAPON, &[p.0, p.1, u64::from(w)])) {
         fill_ammo(p, w);
         return;
     }
-    let Some((prog, _)) = crate::preview_copy::current() else { return };
+    let Some(prog) = crate::vise_link::script().map(|s| s.program) else { return };
     let token = task_token_for(prog, VEHICLE_TASK_TYPE_HASH);
     if token == 0 {
         return;
     }
+    if PENDING_WEAPONS.lock().unwrap_or_else(|e| e.into_inner()).len() >= 32 {
+        return;
+    }
     let args = [p.0, p.1, 0, 0, u64::from(w), GIVE_COUNT_1, GIVE_REASON_DEFAULT, 0, 0, u64::from(token)];
     let Some(r) = invoke(nat::GIVE_ITEM_TO_PED_ASYNC, &args) else { return };
-    let task = r[0] as usize;
-    if let Some(sp) = pin_async_task(task) {
-        if let Ok(mut q) = PENDING_WEAPONS.lock() {
-            if q.len() < 32 {
-                q.push(PendingWeapon { ped: p, weapon: w, sp, since: now });
-            }
-        }
+    if let Some(task) = pin_async_task(r[0] as usize) {
+        PENDING_WEAPONS.lock().unwrap_or_else(|e| e.into_inner()).push(PendingWeapon { ped: p, weapon: w, task });
     }
 }
 
 fn poll_pending_weapons(now: u64) {
-    let Ok(mut q) = PENDING_WEAPONS.lock() else { return };
+    let mut q = PENDING_WEAPONS.lock().unwrap_or_else(|e| e.into_inner());
     let mut i = 0;
     while i < q.len() {
-        if let Some(ok) = poll_async_task(&q[i].sp) {
-            let item = q.swap_remove(i);
-            if ok && exists(item.ped) {
-                fill_ammo(item.ped, item.weapon);
-                if player() == Some(item.ped) {
-                    equip_fists(item.ped);
-                }
+        let Some(ok) = q[i].task.weapon_ready(now) else {
+            i += 1;
+            continue;
+        };
+        let item = q.swap_remove(i);
+        if ok && exists(item.ped) {
+            fill_ammo(item.ped, item.weapon);
+            if player() == Some(item.ped) {
+                equip_fists(item.ped);
             }
-            continue;
         }
-        // Leave running task pinned if it never reports status >= 5 (Kerosene spawn.cpp:154), drop tracking after 15 s
-        if now.saturating_sub(q[i].since) > 15_000 {
-            q.swap_remove(i);
-            continue;
-        }
-        i += 1;
     }
 }
 
-fn apply_combat(s: &mut Swap, np: H, snap: &CombatSnap, borrowed: bool, now: u64) {
+fn apply_combat(s: &mut Swap, np: H, snap: &CombatSnap, borrowed: bool) {
     if !snap.valid || !exists(np) || player() != Some(np) {
         return;
     }
@@ -816,18 +669,7 @@ fn apply_combat(s: &mut Swap, np: H, snap: &CombatSnap, borrowed: bool, now: u64
         read_own_stats(np)
     };
     let animal = !b(invoke(nat::IS_PED_HUMAN, &handle_args(np)));
-    if snap.own.group != 0 {
-        let _ = invoke(nat::SET_PED_RELATIONSHIP_GROUP_HASH, &[np.0, np.1, u64::from(snap.own.group)]);
-    }
-    if snap.own.home != 0 {
-        let _ = invoke(nat::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &[np.0, np.1, u64::from(snap.own.home)]);
-    }
-    if snap.own.personality != 0 {
-        let _ = invoke(nat::SET_PED_INTERACTION_PERSONALITY, &[np.0, np.1, u64::from(snap.own.personality)]);
-    }
-    if snap.own.brawl != 0 && !animal {
-        let _ = invoke(nat::SET_PED_BRAWLING_STYLE, &[np.0, np.1, u64::from(snap.own.brawl)]);
-    }
+    set_identity(np, &snap.own, !animal);
     for (i, &attr) in ATTR_RANKS.iter().enumerate() {
         let want = snap.own.ranks[i];
         if want > 0 && want != before.ranks[i] {
@@ -844,17 +686,15 @@ fn apply_combat(s: &mut Swap, np: H, snap: &CombatSnap, borrowed: bool, now: u64
     }
     let mut max_h = before.max_health;
     if snap.own.max_health > max_h {
-        let _ = invoke(nat::SET_ENTITY_MAX_HEALTH, &[np.0, np.1, snap.own.max_health as u32 as u64]);
+        set_max_health(np, snap.own.max_health);
         max_h = snap.own.max_health;
     }
     if snap.health > 0 && max_h > 0 {
-        let cur_h = invoke(nat::GET_ENTITY_HEALTH, &handle_args(np)).map_or(0, |r| r[0] as u32 as i32);
-        let want_h = snap.health.max(cur_h).min(max_h);
-        let _ = invoke(nat::SET_ENTITY_HEALTH, &[np.0, np.1, want_h as u32 as u64, 0, 0, 0, 0]);
+        set_health(np, snap.health.max(health(np)).min(max_h));
     }
     if !animal {
         for &w in &snap.weapons {
-            start_weapon_give(np, w, now);
+            start_weapon_give(np, w);
         }
         equip_fists(np);
     }
@@ -867,6 +707,21 @@ fn apply_combat(s: &mut Swap, np: H, snap: &CombatSnap, borrowed: bool, now: u64
     );
 }
 
+fn set_identity(p: H, o: &OwnStats, brawl: bool) {
+    if o.group != 0 {
+        let _ = invoke(nat::SET_PED_RELATIONSHIP_GROUP_HASH, &[p.0, p.1, u64::from(o.group)]);
+    }
+    if o.home != 0 {
+        let _ = invoke(nat::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &[p.0, p.1, u64::from(o.home)]);
+    }
+    if o.personality != 0 {
+        let _ = invoke(nat::SET_PED_INTERACTION_PERSONALITY, &[p.0, p.1, u64::from(o.personality)]);
+    }
+    if brawl && o.brawl != 0 {
+        let _ = invoke(nat::SET_PED_BRAWLING_STYLE, &[p.0, p.1, u64::from(o.brawl)]);
+    }
+}
+
 /// A borrowed ped control left: restore its saved stats (`asplayer::release`), then back to the world. Never deleted.
 fn let_go(s: &mut Swap, p: H) {
     let saved = s.borrowed_own.iter().position(|(h, _)| *h == p).map(|i| s.borrowed_own.remove(i).1);
@@ -874,18 +729,7 @@ fn let_go(s: &mut Swap, p: H) {
         return;
     }
     if let Some(o) = saved {
-        if o.group != 0 {
-            let _ = invoke(nat::SET_PED_RELATIONSHIP_GROUP_HASH, &[p.0, p.1, u64::from(o.group)]);
-        }
-        if o.home != 0 {
-            let _ = invoke(nat::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &[p.0, p.1, u64::from(o.home)]);
-        }
-        if o.personality != 0 {
-            let _ = invoke(nat::SET_PED_INTERACTION_PERSONALITY, &[p.0, p.1, u64::from(o.personality)]);
-        }
-        if o.brawl != 0 {
-            let _ = invoke(nat::SET_PED_BRAWLING_STYLE, &[p.0, p.1, u64::from(o.brawl)]);
-        }
+        set_identity(p, &o, true);
         for (i, &attr) in ATTR_RANKS.iter().enumerate() {
             if o.ranks[i] > 0 {
                 let _ = invoke(nat::SET_ATTRIBUTE_BASE_RANK, &[p.0, p.1, attr, o.ranks[i] as u32 as u64]);
@@ -897,17 +741,15 @@ fn let_go(s: &mut Swap, p: H) {
             }
         }
         if o.max_health > 0 {
-            let cur_max = invoke(nat::GET_ENTITY_MAX_HEALTH, &[p.0, p.1, 0]).map_or(0, |r| r[0] as u32 as i32);
-            if cur_max != o.max_health {
-                let _ = invoke(nat::SET_ENTITY_MAX_HEALTH, &[p.0, p.1, o.max_health as u32 as u64]);
+            if max_health(p) != o.max_health {
+                set_max_health(p, o.max_health);
             }
-            let cur_h = invoke(nat::GET_ENTITY_HEALTH, &handle_args(p)).map_or(0, |r| r[0] as u32 as i32);
-            if cur_h > o.max_health {
-                let _ = invoke(nat::SET_ENTITY_HEALTH, &[p.0, p.1, o.max_health as u32 as u64, 0, 0, 0, 0]);
+            if health(p) > o.max_health {
+                set_health(p, o.max_health);
             }
         }
     }
-    unhide_plain(p);
+    unhide(p, true, true);
     note_with("borrowed_released", || format!("{:#x}:{:#x} stays in the world", p.0, p.1));
 }
 
@@ -938,9 +780,7 @@ fn queue_orphan(h: H, owner: usize, thread: usize, now: u64, tries: u32) {
         return;
     }
     // Hide, freeze, disable collision while waiting for creator thread
-    ent_bool(nat::SET_ENTITY_VISIBLE, h, false);
-    let _ = invoke(nat::SET_ENTITY_COLLISION, &[h.0, h.1, 0, 0, 0]);
-    ent_bool(nat::FREEZE_ENTITY_POSITION, h, true);
+    stow(h);
     if let Ok(mut q) = ORPHANS.lock() {
         if !q.iter().any(|o| o.h == h) && q.len() < 32 {
             q.push(OrphanPed { h, owner, thread, since: now, tries });
@@ -965,31 +805,16 @@ fn delete_or_orphan(s: &Swap, p: H, cur_prog: Option<usize>, cur_thread: usize, 
     );
 }
 
-fn drain_orphans(cur_prog: Option<usize>, cur_thread: usize, now: u64) {
-    // 1. Poll timed-out spawn tasks so late-arriving ghost peds get unpinned and deleted.
-    if let Ok(mut sp_q) = ORPHAN_SPAWNS.lock() {
-        let mut i = 0;
-        while i < sp_q.len() {
-            if let Some(res) = spawn_poll_late(&sp_q[i].sp) {
-                let item = sp_q.swap_remove(i);
-                if let Ok(h) = res {
-                    let in_creator = cur_prog == Some(item.sp.owner)
-                        && (item.thread == 0 || cur_thread == item.thread);
-                    if !(in_creator && delete_now(h)) {
-                        queue_orphan(h, item.sp.owner, item.thread, now, u32::from(in_creator));
-                    }
-                    note_with("orphan_spawn_cleaned", || format!("ped={:#x}:{:#x}", h.0, h.1));
-                }
-                continue;
-            }
-            if now.saturating_sub(sp_q[i].since) > ORPHAN_MAX_MS {
-                sp_q.swap_remove(i);
-                continue;
-            }
-            i += 1;
+pub(crate) fn drain_orphans(program: usize, cur_thread: usize) {
+    let cur_prog = Some(program);
+    let now = now_ms();
+    crate::preview_copy::collect_spawns(|h, task| {
+        let owner = cur_prog == Some(task.owner) && cur_thread == task.thread;
+        if player() != Some(h) && !(owner && delete_now(h)) {
+            queue_orphan(h, task.owner, task.thread, now, u32::from(owner));
         }
-    }
-    // 2. Retry deleting orphaned peds whenever their creator script thread ticks.
+        note_with("orphan_spawn_cleaned", || format!("ped={:#x}:{:#x}", h.0, h.1));
+    });
     if let Ok(mut q) = ORPHANS.lock() {
         let mut i = 0;
         while i < q.len() {
@@ -1117,8 +942,7 @@ fn swap_blocked(me: H, forward: bool) -> Option<&'static str> {
     if b(invoke(nat::IS_PLAYER_SWITCH_IN_PROGRESS, &[])) || b(invoke(nat::CHARACTER_SWAP_ACTIVE, &[])) {
         return Some("player_switch");
     }
-    let idx = invoke(nat::GET_PLAYER_INDEX, &[]).map_or(0, |r| r[0] & 0xFFFF_FFFF);
-    if b(invoke(nat::IS_PLAYER_BEING_ARRESTED, &[idx, 1])) {
+    if b(invoke(nat::IS_PLAYER_BEING_ARRESTED, &[player_index(), 1])) {
         return Some("arrest");
     }
     if forward {
@@ -1157,13 +981,8 @@ fn perschar_candidates(s: &Swap) -> Vec<u32> {
         }
     };
     add(s.original_char);
-    match s.original_lead {
-        Some(cac_core::Gender::Female) => add(CHAR_LUCIA),
-        Some(cac_core::Gender::Male) => add(CHAR_JASON),
-        _ => {}
-    }
-    let pchar = invoke(nat::VI_GET_PLAYER_CHARACTER_HASH, &[0]).map_or(0, |r| r[0] as u32);
-    if pchar == CHAR_JASON || pchar == CHAR_LUCIA {
+    let pchar = player_char();
+    if male_of_char(pchar).is_some() {
         add(pchar);
     }
     add(CHAR_JASON);
@@ -1236,30 +1055,85 @@ fn resume_after_cutscene(s: &mut Swap, now: u64) -> bool {
     s.at = at;
     s.t0 = now;
     s.pending_combat = Some(capture_combat(me));
-    BUSY.store(true, Relaxed);
     s.st = St::Switch { key: 0, np: p, borrowed: s.parked_borrowed, since: now };
+    publish(s);
     note_with("resumed_after_cutscene", || format!("ped={:#x}:{:#x}", p.0, p.1));
     true
 }
 
 fn begin_back(s: &mut Swap, now: u64, kill: bool) {
-    BUSY.store(true, Relaxed);
     s.st = St::BackPrep { since: now, kill };
+    publish(s);
 }
 
-fn notify_after_switch_back(restored_lead: Option<cac_core::Gender>, orig: H) {
+fn ask_back(s: &mut Swap, me: H, now: u64) {
+    match swap_blocked(me, false) {
+        Some(why) => refuse(true, why),
+        None => begin_back(s, now, false),
+    }
+}
+
+fn refuse(back: bool, why: &str) {
+    let what = if back { "switch back" } else { "change character" };
+    answer(back, false, &format!("Cannot {what} right now ({}).", why.replace('_', " ")));
+}
+
+fn adopt(s: &mut Swap, owner: usize, thread: usize, now: u64) {
+    if s.owner == 0 {
+        s.owner = owner;
+        s.owner_thread = thread;
+        s.owner_thread_seen = now;
+    }
+    publish(s);
+}
+
+fn notify_after_switch_back(restored_char: u32, orig: H) {
     let model = if exists(orig) { model_of(orig) } else { 0 };
-    if let Some(lead) = restored_lead {
-        let lead_idx = usize::from(lead == cac_core::Gender::Male);
+    if let Some(male) = male_of_char(restored_char) {
         if crate::PROTAG_SWAP_LOADED.load(Relaxed) {
-            crate::pswap::wears::redress(lead_idx);
+            crate::pswap::wears::redress(usize::from(male));
         }
     }
     crate::appearance::nudge();
     if model != 0 {
-        crate::eye_colour::on_player_model_changed(model);
-        crate::addon_host::panels_on_player_model_changed(model);
+        model_changed(model);
     }
+}
+
+fn model_changed(model: u64) {
+    crate::eye_colour::on_player_model_changed(model);
+    crate::addon_host::panels_on_player_model_changed(model);
+}
+
+fn release_ours(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u64) {
+    let ours = s.ours;
+    if s.borrowed {
+        let_go(s, ours);
+    } else {
+        delete_or_orphan(s, ours, cur_prog, cur_thread, now);
+    }
+}
+
+fn forget(s: &mut Swap) {
+    s.ours = (0, 0);
+    s.original = (0, 0);
+    s.original_char = 0;
+    s.orig_can_damage = None;
+    s.borrowed = false;
+    s.back_hp = 0;
+    s.back_max_hp = 0;
+    s.phone_acted = false;
+    s.dead_since = 0;
+    s.dead_backoff_until = 0;
+    s.pending_combat = None;
+    if s.st == St::Idle { publish(s); }
+}
+
+fn give_up(s: &mut Swap, msg: &str) {
+    s.at = NOWHERE;
+    s.st = St::Idle;
+    publish(s);
+    answer(true, false, msg);
 }
 
 fn finish_back(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u64, kill: bool) {
@@ -1270,7 +1144,7 @@ fn finish_back(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u6
     let seat = s.at.3;
     let back_hp = s.back_hp;
     let back_max_hp = s.back_max_hp;
-    let restored_lead = s.original_lead;
+    let restored = s.original_char;
 
     // 1. Clear tasks on orig first so it is immediately under player control.
     clear_tasks_now(orig);
@@ -1279,19 +1153,13 @@ fn finish_back(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u6
     // hidden, frozen and without collision, and played again once the cutscene is over
     let park = std::mem::take(&mut s.cut_park) && exists(ours);
     if park {
-        ent_bool(nat::SET_ENTITY_VISIBLE, ours, false);
-        let _ = invoke(nat::SET_ENTITY_COLLISION, &[ours.0, ours.1, 0, 0, 0]);
-        ent_bool(nat::FREEZE_ENTITY_POSITION, ours, true);
+        stow(ours);
         s.parked = ours;
         s.parked_at = now;
         s.parked_borrowed = was_borrowed;
         note_with("parked_for_cutscene", || format!("ped={:#x}:{:#x}", ours.0, ours.1));
     } else if ours != (0, 0) {
-        if was_borrowed {
-            let_go(s, ours);
-        } else {
-            delete_or_orphan(s, ours, cur_prog, cur_thread, now);
-        }
+        release_ours(s, cur_prog, cur_thread, now);
     }
 
     // 3. Restore visibility, collision, can_be_damaged, alpha on orig.
@@ -1305,94 +1173,34 @@ fn finish_back(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u6
     // 5. Carry health back onto orig (Modmee HP ratio or death transfer).
     if exists(orig) {
         if kill {
-            let _ = invoke(nat::SET_ENTITY_HEALTH, &[orig.0, orig.1, 0, 0, 0, 0, 0]);
-        } else {
-            let orig_max = invoke(nat::GET_ENTITY_MAX_HEALTH, &[orig.0, orig.1, 0]).map_or(0, |r| r[0] as u32 as i32);
-            if let Some(hp) = hp_ratio_restore(back_hp, back_max_hp, orig_max) {
-                let _ = invoke(nat::SET_ENTITY_HEALTH, &[orig.0, orig.1, hp as u32 as u64, 0, 0, 0, 0]);
-            }
+            set_health(orig, 0);
+        } else if let Some(hp) = hp_ratio_restore(back_hp, back_max_hp, max_health(orig)) {
+            set_health(orig, hp);
         }
     }
 
-    s.at = ([0; 2], 0, (0, 0), -2);
-    s.ours = (0, 0);
-    s.original = (0, 0);
-    s.original_lead = None;
-    s.original_char = 0;
-    s.orig_can_damage = None;
-    s.borrowed = false;
-    s.back_hp = 0;
-    s.back_max_hp = 0;
-    s.phone_acted = false;
-    s.dead_since = 0;
-    s.dead_backoff_until = 0;
-    s.pending_combat = None;
-    mark(s);
+    s.at = NOWHERE;
+    forget(s);
     s.st = St::Idle;
-    BUSY.store(false, Relaxed);
-    notify_after_switch_back(restored_lead, orig);
+    publish(s);
+    notify_after_switch_back(restored, orig);
     answer(true, true, "Back to your own character.");
 }
 
 // ------------------------------------------------------------------------------------------ tick & state machine
 
-/// On the title's script thread, through VISE, every script tick (before the preview copy's tick).
-/// A character of the other body worn by a model change (lucia?, model key), kept for the next save-load: Protagonist
-/// Swap then builds the lead as that person on their own body, so the choice outlives the load (owner 12-16). The
-/// model change itself is not kept by a load.
-const NEXT_BODY_FILE: &str = "villain-wear-next-body.txt";
-
-/// Sets (or with None clears) the character kept for the next save-load.
-pub fn next_body(pick: Option<(bool, u64)>) {
-    let text = pick.map_or(String::new(), |(lucia, key)| format!("{} {key:#018x}\n", if lucia { "lucia" } else { "jason" }));
-    if crate::write_beside_atomic(NEXT_BODY_FILE, &text) {
-        note("next_body", &text.trim().replace(' ', "_"));
-    }
-}
-
-/// The save-load began: the kept character goes to Protagonist Swap, once.
-fn next_body_at_load() {
-    let Some(Ok(text)) = crate::read_beside(NEXT_BODY_FILE, 256) else { return };
-    let mut it = text.split_whitespace();
-    let (Some(lead @ ("lucia" | "jason")), Some(key)) = (it.next(), it.next().and_then(|k| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok())) else {
-        return;
-    };
-    match crate::protag_swap_body_theirs(lead, key) {
-        Ok(()) => {
-            note_with("next_body_applied", || format!("{lead}_{key:#x}"));
-            let _ = crate::write_beside_atomic(NEXT_BODY_FILE, "");
-        }
-        Err(e) => {
-            note("next_body_failed", &crate::probe_logic::clean(&e));
-            // Third token counts failed loads; after MAX tries the kept pick is dropped instead of replaying forever.
-            const MAX_TRIES: u32 = 3;
-            let tries = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(0) + 1;
-            if tries >= MAX_TRIES {
-                let _ = crate::write_beside_atomic(NEXT_BODY_FILE, "");
-                note_with("next_body_cleared", || format!("{lead}_{key:#x}_after_{tries}_failures"));
-            } else {
-                let _ = crate::write_beside_atomic(NEXT_BODY_FILE, &format!("{lead} {key:#018x} {tries}\n"));
-            }
-        }
-    }
+fn phase(st: &St) -> (std::mem::Discriminant<St>, Option<RecoverStage>) {
+    (std::mem::discriminant(st), if let St::Recover { stage, .. } = st { Some(*stage) } else { None })
 }
 
 pub fn tick() {
     if !ENABLED.load(Relaxed) {
         return;
     }
-    static LOADING: AtomicBool = AtomicBool::new(false);
-    if crate::vise_link::save_loading(crate::preview_copy::base()) {
-        if !LOADING.swap(true, Relaxed) {
-            next_body_at_load();
-        }
-        return;
-    }
-    LOADING.store(false, Relaxed);
     let now = now_ms();
-    let cur_prog = crate::preview_copy::current().map(|(p, _)| p);
-    let cur_thread = crate::vise_link::current_thread();
-    drain_orphans(cur_prog, cur_thread, now);
+    let Some(script) = crate::vise_link::script() else { return };
+    let cur_prog = Some(script.program);
+    let cur_thread = script.thread;
     poll_pending_weapons(now);
 
     let Ok(mut s) = STATE.try_lock() else { return };
@@ -1402,9 +1210,9 @@ pub fn tick() {
     // no timers between immediate steps: a state that finishes its work hands over in the same tick
     // (BackPrep -> BackWait deliberately waits 300 ms so teleport and CHANGE_PLAYER_PED never share a frame).
     for _ in 0..4 {
-        let before = s.st;
+        let before = phase(&s.st);
         step(&mut s, cur_prog, cur_thread, now);
-        if s.st == before {
+        if phase(&s.st) == before {
             break;
         }
     }
@@ -1424,6 +1232,71 @@ fn in_owner_thread(s: &Swap, cur_prog: Option<usize>, cur_thread: usize, now: u6
     now.saturating_sub(s.owner_thread_seen) > OWNER_THREAD_STALE_MS
 }
 
+fn start(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64, a: Ask) {
+    let Some(me) = player() else {
+        answer(matches!(a, Ask::SwitchBack), false, "No player character right now.");
+        return;
+    };
+    match a {
+        Ask::BecomePed { ped, owner, ours } => {
+            if let Some(why) = swap_blocked(me, true) {
+                refuse(false, why);
+                return;
+            }
+            if player() == Some(ped) || !exists(ped) {
+                answer(false, false, "That person is not there any more.");
+                return;
+            }
+            // a ped the menu made is touched only from the script that made it (preview_copy notes)
+            if ours && s.owner != 0 && owner != 0 && s.owner != owner {
+                answer(false, false, "This NPC was made by another game script; play as a model from Models instead.");
+                return;
+            }
+            adopt(s, if owner != 0 { owner } else { cur.unwrap_or(0) }, cur_thread, now);
+            let Some(at) = standing(s, me) else {
+                answer(false, false, "Your position is unknown right now.");
+                return;
+            };
+            s.at = at;
+            s.t0 = now;
+            keep_borrowed_own(s, ped);
+            s.pending_combat = Some(capture_combat(me));
+            s.st = St::Switch { key: 0, np: ped, borrowed: true, since: now };
+            note_with("asked_ped", || format!("ped={:#x}:{:#x} ours={ours} program={:#x}", ped.0, ped.1, s.owner));
+        }
+        Ask::SwitchBack => {
+            crate::pswap::settings::next_body(None); // back to the lead (or another character chosen): nothing kept for the next load
+            if s.ours == (0, 0) {
+                answer(true, false, "Already your own character.");
+                return;
+            }
+            ask_back(s, me, now);
+        }
+        Ask::Become(key) => {
+            if model_of(me) == key {
+                answer(false, true, "Already this model.");
+                return;
+            }
+            if s.ours != (0, 0) && exists(s.original) && model_of(s.original) == key {
+                ask_back(s, me, now);
+                return;
+            }
+            if let Some(why) = swap_blocked(me, true) {
+                refuse(false, why);
+                return;
+            }
+            if !b(invoke(nat::IS_MODEL_A_PED, &[key])) {
+                answer(false, false, "Not a character model in this game build.");
+                return;
+            }
+            let _ = invoke(nat::REQUEST_MODEL, &[key, 0]);
+            s.t0 = now;
+            s.st = St::Loading { key, since: now };
+            note_with("asked", || format!("model={key:#x} preloaded={}", b(invoke(nat::HAS_MODEL_LOADED, &[key]))));
+        }
+    }
+}
+
 fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
     let in_owner = in_owner_thread(s, cur, cur_thread, now);
     match s.st {
@@ -1437,90 +1310,10 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                     return;
                 }
             }
-            let Some(a) = ASK.lock().ok().and_then(|mut q| q.take()) else { return };
-            let Some(me) = player() else {
-                answer(matches!(a, Ask::SwitchBack), false, "No player character right now.");
-                return;
-            };
-            match a {
-                Ask::BecomePed { ped, owner, ours } => {
-                    if let Some(why) = swap_blocked(me, true) {
-                        answer(false, false, &format!("Cannot change character right now ({}).", why.replace('_', " ")));
-                        return;
-                    }
-                    if player() == Some(ped) || !exists(ped) {
-                        answer(false, false, "That person is not there any more.");
-                        return;
-                    }
-                    // a ped the menu made is touched only from the script that made it (preview_copy notes)
-                    if ours && s.owner != 0 && owner != 0 && s.owner != owner {
-                        answer(false, false, "This NPC was made by another game script; play as a model from Models instead.");
-                        return;
-                    }
-                    if s.owner == 0 {
-                        s.owner = if owner != 0 { owner } else { cur.unwrap_or(0) };
-                        s.owner_thread = cur_thread;
-                        s.owner_thread_seen = now;
-                    }
-                    let Some(mut at) = snapshot(me) else {
-                        answer(false, false, "Your position is unknown right now.");
-                        return;
-                    };
-                    if s.borrowed {
-                        at.0 = offset_beside(me, at.0);
-                        at.2 = (0, 0);
-                        at.3 = -2;
-                    }
-                    s.at = at;
-                    s.t0 = now;
-                    keep_borrowed_own(s, ped);
-                    s.pending_combat = Some(capture_combat(me));
-                    BUSY.store(true, Relaxed);
-                    OWNER_PROG.store(s.owner, Relaxed);
-                    OWNER_THREAD.store(s.owner_thread, Relaxed);
-                    s.st = St::Switch { key: 0, np: ped, borrowed: true, since: now };
-                    note_with("asked_ped", || format!("ped={:#x}:{:#x} ours={ours} program={:#x}", ped.0, ped.1, s.owner));
-                }
-                Ask::SwitchBack => {
-                    next_body(None); // back to the lead (or another character chosen): nothing kept for the next load
-                    if s.ours == (0, 0) {
-                        answer(true, false, "Already your own character.");
-                        return;
-                    }
-                    if let Some(why) = swap_blocked(me, false) {
-                        answer(true, false, &format!("Cannot switch back right now ({}).", why.replace('_', " ")));
-                        return;
-                    }
-                    begin_back(s, now, false);
-                }
-                Ask::Become(key) => {
-                    if model_of(me) == key {
-                        answer(false, true, "Already this model.");
-                        return;
-                    }
-                    if s.ours != (0, 0) && exists(s.original) && model_of(s.original) == key {
-                        if let Some(why) = swap_blocked(me, false) {
-                            answer(true, false, &format!("Cannot switch back right now ({}).", why.replace('_', " ")));
-                            return;
-                        }
-                        begin_back(s, now, false);
-                        return;
-                    }
-                    if let Some(why) = swap_blocked(me, true) {
-                        answer(false, false, &format!("Cannot change character right now ({}).", why.replace('_', " ")));
-                        return;
-                    }
-                    if !b(invoke(nat::IS_MODEL_A_PED, &[key])) {
-                        answer(false, false, "Not a character model in this game build.");
-                        return;
-                    }
-                    let _ = invoke(nat::REQUEST_MODEL, &[key, 0]);
-                    BUSY.store(true, Relaxed);
-                    s.t0 = now;
-                    s.st = St::Loading { key, since: now };
-                    note_with("asked", || format!("model={key:#x} preloaded={}", b(invoke(nat::HAS_MODEL_LOADED, &[key]))));
-                }
-            }
+            let Some(a) = *ASK.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+            start(s, cur, cur_thread, now, a);
+            publish(s);
+            *ASK.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         St::Loading { key, since } => {
             // Check timeout FIRST before !in_owner and before player()/snapshot() early returns (P0-1, P2-2).
@@ -1537,30 +1330,19 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                 return;
             }
             let Some(me) = player() else { return };
-            let Some(mut at) = snapshot(me) else { return };
-            if s.borrowed {
-                at.0 = offset_beside(me, at.0);
-                at.2 = (0, 0);
-                at.3 = -2;
-            }
+            let Some(at) = standing(s, me) else { return };
             match spawn_begin(key, add_half_metre(at.0), at.1) {
                 Ok(None) => {}
                 Ok(Some(sp)) => {
-                    if s.owner == 0 {
-                        s.owner = sp.owner;
-                        s.owner_thread = cur_thread;
-                        s.owner_thread_seen = now;
-                        OWNER_PROG.store(s.owner, Relaxed);
-                        OWNER_THREAD.store(s.owner_thread, Relaxed);
-                    }
+                    adopt(s, sp.owner(), cur_thread, now);
                     s.at = at;
                     s.st = St::Spawning { key, sp };
-                    note_with("spawning", || format!("loaded={loaded} program={:#x} thread={:#x}", sp.owner, cur_thread));
+                    note_with("spawning", || format!("loaded={loaded} program={:#x} thread={:#x}", s.owner, cur_thread));
                 }
                 Err(e) => fail(s, key, &format!("The title refused to make the character ({e}).")),
             }
         }
-        St::Spawning { key, sp } => match spawn_poll(&sp, now) {
+        St::Spawning { key, ref mut sp } => match spawn_poll(sp, now) {
             Polled::Wait => {}
             Polled::Done(np) => {
                 if let Some(me) = player() {
@@ -1569,14 +1351,6 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                 s.st = St::Switch { key, np, borrowed: false, since: now };
             }
             Polled::Failed(e) => {
-                // If timed out, track the pinned spawn task so any late-arriving ped is cleaned up (P2-2).
-                if e.contains("15 s") {
-                    if let Ok(mut q) = ORPHAN_SPAWNS.lock() {
-                        if q.len() < 8 {
-                            q.push(OrphanSpawn { sp, thread: cur_thread, since: now });
-                        }
-                    }
-                }
                 fail(s, key, &format!("The title did not make the character ({e})."));
             }
         },
@@ -1592,9 +1366,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
             if !in_owner {
                 return;
             }
-            if key != 0 {
-                let _ = invoke(nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
-            }
+            unneeded(key);
             if !exists(np) {
                 return fail(s, 0, "The new character vanished before the switch.");
             }
@@ -1605,9 +1377,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
             if s.ours == (0, 0) {
                 let orig = player().unwrap_or((0, 0));
                 s.original = orig;
-                let (lead, ch) = lead_of_char_or_model(char_of(orig), model_of(orig));
-                s.original_lead = lead;
-                s.original_char = ch;
+                s.original_char = lead_char(char_of(orig), model_of(orig));
             }
             if s.pending_combat.is_none() {
                 if let Some(me) = player().filter(|m| *m != np) {
@@ -1630,9 +1400,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                     delete_or_orphan(s, np, cur, cur_thread, now);
                 }
                 if s.ours == (0, 0) {
-                    s.original = (0, 0);
-                    s.original_lead = None;
-                    s.original_char = 0;
+                    forget(s);
                 }
                 s.pending_combat = None;
                 fail(s, 0, "The title did not hand control to the new character.");
@@ -1644,14 +1412,9 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
             if player() != Some(np) {
                 return;
             }
-            let old = s.ours;
             let was_borrowed = s.borrowed;
-            if old != (0, 0) {
-                if was_borrowed {
-                    let_go(s, old);
-                } else {
-                    delete_or_orphan(s, old, cur, cur_thread, now);
-                }
+            if s.ours != (0, 0) {
+                release_ours(s, cur, cur_thread, now);
             }
             let orig = s.original;
             hide_orig(s, orig, true, false);
@@ -1662,16 +1425,16 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
             }
             ent_bool(nat::SET_ENTITY_VISIBLE, np, true);
             if let Some(snap) = s.pending_combat.take() {
-                apply_combat(s, np, &snap, borrowed, now);
+                apply_combat(s, np, &snap, borrowed);
             } else if !borrowed {
-                let max = invoke(nat::GET_ENTITY_MAX_HEALTH, &[np.0, np.1, 0]).map_or(0, |r| r[0] & 0xFFFF_FFFF);
+                let max = max_health(np);
                 if max > 0 {
-                    let _ = invoke(nat::SET_ENTITY_HEALTH, &[np.0, np.1, max, 0, 0, 0, 0]);
+                    set_health(np, max);
                 }
             }
             s.ours = np;
             s.borrowed = borrowed;
-            mark(s);
+            s.model = model_of(np);
             s.show_until = now + RESHOW_MS;
             s.next_follow = now + FOLLOW_MS;
             s.dead_since = 0;
@@ -1679,10 +1442,8 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
             s.phone_acted = false;
             s.switch_btn_was = true;
             s.st = St::Idle;
-            BUSY.store(false, Relaxed);
-            let np_model = model_of(np);
-            crate::eye_colour::on_player_model_changed(np_model);
-            crate::addon_host::panels_on_player_model_changed(np_model);
+            publish(s);
+            model_changed(s.model);
             note_with("timing", || format!("asked_to_done_ms={}", now.saturating_sub(s.t0)));
             answer(
                 false,
@@ -1715,33 +1476,23 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                     Err(msg) => {
                         // Never stay permanently wedged if both orig and ours are gone!
                         if !exists(ours) {
-                            s.ours = (0, 0);
-                            s.original = (0, 0);
-                            s.original_lead = None;
-                            s.original_char = 0;
-                            s.borrowed = false;
-                            mark(s);
+                            forget(s);
                         }
-                        s.at = ([0; 2], 0, (0, 0), -2);
-                        s.st = St::Idle;
-                        BUSY.store(false, Relaxed);
-                        answer(true, false, msg);
+                        give_up(s, msg);
                         return;
                     }
                 }
             }
             let orig = s.original;
             if exists(ours) {
-                s.back_hp = invoke(nat::GET_ENTITY_HEALTH, &handle_args(ours)).map_or(0, |r| r[0] as u32 as i32);
-                s.back_max_hp = invoke(nat::GET_ENTITY_MAX_HEALTH, &[ours.0, ours.1, 0]).map_or(0, |r| r[0] as u32 as i32);
+                s.back_hp = health(ours);
+                s.back_max_hp = max_health(ours);
             }
             let mut at = snapshot(ours).or_else(|| player().and_then(snapshot)).unwrap_or(s.at);
             if s.borrowed {
                 // 1.5 m offset from borrowed NPC to prevent capsule overlap; never pull orig into NPC's vehicle seat.
                 let anchor = if exists(ours) { ours } else { player().unwrap_or(ours) };
-                at.0 = offset_beside(anchor, at.0);
-                at.2 = (0, 0);
-                at.3 = -2;
+                at = beside(anchor, at);
             }
             let into_veh = !s.borrowed && at.3 >= -1 && exists(at.2);
             // Unhide and clear tasks; keep collision off if we are about to seat into a vehicle after deleting `ours`.
@@ -1829,17 +1580,9 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                 RecoverStage::RespawnWait => {
                     if now.saturating_sub(stage_since) >= RECOVER_SPAWN_MS {
                         if !exists(s.ours) {
-                            s.ours = (0, 0);
-                            s.original = (0, 0);
-                            s.original_lead = None;
-                            s.original_char = 0;
-                            s.borrowed = false;
-                            mark(s);
+                            forget(s);
                         }
-                        s.at = ([0; 2], 0, (0, 0), -2);
-                        s.st = St::Idle;
-                        BUSY.store(false, Relaxed);
-                        answer(true, false, "The title would not bring your story character back right now.");
+                        give_up(s, "The title would not bring your story character back right now.");
                     }
                 }
             }
@@ -1852,18 +1595,13 @@ fn abort_back(s: &mut Swap, msg: &str) {
     if exists(orig) && player() != Some(orig) {
         hide_orig(s, orig, true, false);
     }
-    s.at = ([0; 2], 0, (0, 0), -2);
-    s.st = St::Idle;
-    BUSY.store(false, Relaxed);
-    answer(true, false, msg);
+    give_up(s, msg);
 }
 
 fn fail(s: &mut Swap, key: u64, msg: &str) {
-    if key != 0 {
-        let _ = invoke(nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
-    }
+    unneeded(key);
     s.st = St::Idle;
-    BUSY.store(false, Relaxed);
+    publish(s);
     answer(false, false, msg);
 }
 
@@ -1875,23 +1613,11 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
     }
     let me = player();
     if me == Some(s.original) {
-        let orig = s.original;
-        let ours = s.ours;
-        let restored_lead = s.original_lead;
+        let (orig, restored) = (s.original, s.original_char);
         hide_orig(s, orig, false, true);
-        if s.borrowed {
-            let_go(s, ours);
-        } else {
-            delete_or_orphan(s, ours, cur, cur_thread, now);
-        }
-        s.ours = (0, 0);
-        s.original = (0, 0);
-        s.original_lead = None;
-        s.original_char = 0;
-        s.orig_can_damage = None;
-        s.borrowed = false;
-        mark(s);
-        notify_after_switch_back(restored_lead, orig);
+        release_ours(s, cur, cur_thread, now);
+        forget(s);
+        notify_after_switch_back(restored, orig);
         note("released", "the title gave control back to the story character");
         return;
     }
@@ -1899,28 +1625,10 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
     if me != s.ours {
         // External ped replacement (save-load, mission, another mod): unhide orig, release/delete ours, never wedge!
         let orig = s.original;
-        let ours = s.ours;
-        if exists(orig) {
-            hide_orig(s, orig, false, true);
-        }
-        if s.borrowed {
-            let_go(s, ours);
-        } else {
-            delete_or_orphan(s, ours, cur, cur_thread, now);
-        }
-        s.ours = (0, 0);
-        s.original = (0, 0);
-        s.original_lead = None;
-        s.original_char = 0;
-        s.orig_can_damage = None;
-        s.borrowed = false;
-        s.phone_acted = false;
-        s.dead_since = 0;
-        s.dead_backoff_until = 0;
-        mark(s);
-        let me_model = model_of(me);
-        crate::eye_colour::on_player_model_changed(me_model);
-        crate::addon_host::panels_on_player_model_changed(me_model);
+        hide_orig(s, orig, false, true);
+        release_ours(s, cur, cur_thread, now);
+        forget(s);
+        model_changed(model_of(me));
         note("released", "control moved to another ped externally; cleared swap state");
         return;
     }
@@ -1942,8 +1650,7 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
         note("auto_revert", "screen fading out");
         return;
     }
-    let idx = invoke(nat::GET_PLAYER_INDEX, &[]).map_or(0, |r| r[0] & 0xFFFF_FFFF);
-    if b(invoke(nat::IS_PLAYER_BEING_ARRESTED, &[idx, 1])) {
+    if b(invoke(nat::IS_PLAYER_BEING_ARRESTED, &[player_index(), 1])) {
         begin_back(s, now, false);
         note("auto_revert", "player being arrested");
         return;

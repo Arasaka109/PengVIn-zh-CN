@@ -1,25 +1,21 @@
 //! The UI side of the overlay end to end on the mock backend: ownership, published canvases, resize, watchdog,
-//! shutdown. Skipped when the system fonts are missing.
+//! shutdown.
+
+mod common;
+use common::*;
 
 use std::sync::Arc;
-
 use cac_core::{Catalog, Gender};
 use cac_render::cursor::PointerFrame;
 use cac_render::{channel, Focus, Owner, Reader};
-use cac_ui::app::{App, Tab};
-use cac_ui::mock::MockBackend;
+use cac_ui::app::{Hit, Tab};
 use cac_ui::presenter::{Presenter, RawFrame};
-use cac_ui::text::Text;
 
-fn rig() -> Option<(Presenter, Reader, Arc<Focus>)> {
-    let tx = Text::load_system().ok()?;
-    let catalog = Arc::new(Catalog::from_tsv("1\tU\tHats & Caps\tAlpha Hat\n2\tU\tShoes\tBoot\n").unwrap());
-    let mut backend = MockBackend::new(catalog, &[], Gender::Female);
-    backend.game_mut().slow = false;
+fn rig() -> (Presenter, Reader, Arc<Focus>) {
     let (w, r) = channel();
     let focus = Arc::new(Focus::new());
-    let app = App::new(Box::new(backend), tx, Gender::Female);
-    Some((Presenter::new(app, w, focus.clone(), (960, 540)), r, focus))
+    let app = start_app(Catalog::from_tsv("1\tU\tHats & Caps\tAlpha Hat\n2\tU\tShoes\tBoot\n").unwrap(), &[], Gender::Female);
+    (Presenter::new(app, w, focus.clone(), (960, 540)), r, focus)
 }
 
 fn idle() -> RawFrame {
@@ -28,7 +24,7 @@ fn idle() -> RawFrame {
 
 #[test]
 fn closed_means_nothing_is_drawn_published_or_owned() {
-    let Some((mut p, mut r, focus)) = rig() else { return };
+    let (mut p, mut r, focus) = rig();
     for t in 0..30 {
         assert!(!p.tick(t * 16, 16, &idle()));
     }
@@ -39,7 +35,7 @@ fn closed_means_nothing_is_drawn_published_or_owned() {
 
 #[test]
 fn opening_publishes_exact_size_premultiplied_frames_with_a_transparent_centre() {
-    let Some((mut p, mut r, focus)) = rig() else { return };
+    let (mut p, mut r, focus) = rig();
     r.report_target(1280, 720);
     assert!(p.open(0));
     assert!(r.visible() && focus.owner(10) == Owner::Studio);
@@ -59,7 +55,7 @@ fn opening_publishes_exact_size_premultiplied_frames_with_a_transparent_centre()
 
 #[test]
 fn an_unchanged_ui_publishes_nothing_and_the_pointer_moves_only_what_it_touches() {
-    let Some((mut p, mut r, _)) = rig() else { return };
+    let (mut p, mut r, _) = rig();
     r.report_target(960, 540);
     p.open(0);
     let mut now = 0;
@@ -85,7 +81,7 @@ fn an_unchanged_ui_publishes_nothing_and_the_pointer_moves_only_what_it_touches(
 
 #[test]
 fn the_backbuffer_size_the_renderer_reports_is_the_canvas_size() {
-    let Some((mut p, mut r, _)) = rig() else { return };
+    let (mut p, mut r, _) = rig();
     r.report_target(800, 450);
     p.open(0);
     p.tick(16, 16, &idle());
@@ -99,7 +95,7 @@ fn the_backbuffer_size_the_renderer_reports_is_the_canvas_size() {
 
 #[test]
 fn a_stalled_ui_loses_input_and_the_studio_closes_itself() {
-    let Some((mut p, mut r, focus)) = rig() else { return };
+    let (mut p, r, focus) = rig();
     r.report_target(640, 360);
     p.open(0);
     assert!(p.tick(100, 16, &idle()));
@@ -111,7 +107,7 @@ fn a_stalled_ui_loses_input_and_the_studio_closes_itself() {
 
 #[test]
 fn closing_drops_a_trial_and_hands_everything_back() {
-    let Some((mut p, mut r, focus)) = rig() else { return };
+    let (mut p, r, focus) = rig();
     r.report_target(1280, 720);
     p.open(0);
     let mut now = 0u64;
@@ -125,7 +121,7 @@ fn closing_drops_a_trial_and_hands_everything_back() {
     // click the Clothing tab area is the default; hover the first card by moving the pointer to its centre
     let neutral = RawFrame { pointer: PointerFrame { pos: Some((1.0, 1.0)), ..PointerFrame::default() }, ..RawFrame::default() };
     frame(&mut p, &neutral);
-    let pos = p.app().card_pos(0).expect("a card");
+    let pos = p.app().pos(Hit::Card(0)).expect("a card");
     let raw = RawFrame { pointer: PointerFrame { pos: Some(pos), ..PointerFrame::default() }, ..RawFrame::default() };
     for _ in 0..60 {
         frame(&mut p, &raw);
@@ -140,7 +136,7 @@ fn closing_drops_a_trial_and_hands_everything_back() {
 
 #[test]
 fn shutdown_is_final_and_a_dead_renderer_closes_the_studio() {
-    let Some((mut p, r, focus)) = rig() else { return };
+    let (mut p, r, focus) = rig();
     p.open(0);
     p.tick(16, 16, &idle());
     r.close(); // the renderer went away
@@ -154,7 +150,7 @@ fn shutdown_is_final_and_a_dead_renderer_closes_the_studio() {
 #[test]
 fn idle_frames_are_skipped_but_time_still_passes() {
     // Experiment 4 finding 5: every tick redrew the whole canvas, even with nothing happening
-    let Some((mut p, _r, _focus)) = rig() else { return };
+    let (mut p, _r, _focus) = rig();
     assert!(p.open(0));
     let mut t = 0;
     for _ in 0..10 {
@@ -185,7 +181,7 @@ fn idle_frames_are_skipped_but_time_still_passes() {
 #[test]
 fn the_wheel_takes_input_draws_only_the_wheel_and_gives_everything_back() {
     use cac_ui::anim_wheel::{hints, WheelView};
-    let Some((mut p, mut r, focus)) = rig() else { return };
+    let (mut p, mut r, focus) = rig();
     r.report_target(1280, 720);
     assert!(p.open_wheel(0));
     assert!(p.wheel_open() && !p.is_open());
@@ -216,7 +212,7 @@ fn the_wheel_takes_input_draws_only_the_wheel_and_gives_everything_back() {
 #[test]
 fn the_passive_wheel_shows_without_taking_input() {
     use cac_ui::anim_wheel::{game_hints, WheelView};
-    let Some((mut p, mut r, focus)) = rig() else { return };
+    let (mut p, r, focus) = rig();
     r.report_target(1280, 720);
     assert!(p.show_wheel_passive());
     assert!(p.wheel_open() && r.visible());

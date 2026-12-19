@@ -71,8 +71,7 @@ pub fn scroll(notches: i32) -> bool {
 }
 
 fn label(source: u32, fallback: &'static str) -> &'static str {
-    let homes = super::HOME_KEYS.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(&(_, vk)) = homes.iter().find(|&&(button, _)| button == source) else {
+    let Some(vk) = super::home_key(&super::profile().homes, source, true) else {
         return fallback;
     };
     match vk {
@@ -81,7 +80,7 @@ fn label(source: u32, fallback: &'static str) -> &'static str {
         0x7e => "Middle click",
         0x7f => "Mouse 4",
         0x80 => "Mouse 5",
-        _ => crate::prompts::cap_token_for_vk(vk).unwrap_or(fallback),
+        _ => super::key_token(vk).unwrap_or(fallback),
     }
 }
 

@@ -15,6 +15,8 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
+/// The largest movie read for fonts (the font library is 0.9 MB, Series 1.0.2.1).
+const LARGEST_FONT_MOVIE_BYTES: usize = 16 << 20;
 const MOST_DRAWN: usize = 8;
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -29,8 +31,9 @@ const STRING_TEXT_OFFSET_BYTES: usize = 12;
 struct UiString(usize);
 
 /// The start of what the UI runtime passes to describe the movie it wants:
-/// the kind of request and the movie's name. The parent's path follows, and
-/// is not read.
+/// the kind of request (0: the streaming store has just read the movie into
+/// memory; 3: a movie loads it) and the movie's name. The parent's path
+/// follows, and is not read.
 #[repr(C)]
 struct Location {
     kind: u32,
@@ -38,25 +41,6 @@ struct Location {
 }
 
 const _: () = assert!(offset_of!(Location, kind) == 0 && offset_of!(Location, name) == 8);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Request {
-    /// Kind 0: the streaming store has just read the movie into memory.
-    HandedOver,
-    LoadedByAMovie,
-}
-
-impl TryFrom<u32> for Request {
-    type Error = u32;
-
-    fn try_from(kind: u32) -> Result<Self, u32> {
-        match kind {
-            0 => Ok(Self::HandedOver),
-            3 => Ok(Self::LoadedByAMovie),
-            other => Err(other),
-        }
-    }
-}
 
 type BuildAddress = unsafe extern "win64" fn(*mut c_void, *mut UiString, *const Location);
 type AssignString = unsafe extern "win64" fn(*mut UiString, *const c_char);
@@ -102,7 +86,6 @@ struct Stored {
 }
 
 /// A redrawn movie is never freed: the title may read it for as long as it runs.
-/// is never freed: the title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
     refused: Vec<Box<[u8]>>,
@@ -166,15 +149,10 @@ unsafe extern "win64" fn icon_into(code: u32, a: u8, b: u8, list: usize) -> u8 {
 }
 
 unsafe fn replace_function(at: usize, head: &[u8], to: usize) -> bool {
+    let mut jump = [0xffu8, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    jump[6..].copy_from_slice(&(to as u64).to_le_bytes());
     // SAFETY: inside the mapped image; checked before it is changed.
-    unsafe {
-        if std::slice::from_raw_parts(at as *const u8, head.len()) != head {
-            return false;
-        }
-        let mut jump = [0xffu8, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        jump[6..].copy_from_slice(&(to as u64).to_le_bytes());
-        pengvin_linux::mem::patch(at, jump.len(), |bytes| bytes.copy_from_slice(&jump)).is_ok()
-    }
+    unsafe { crate::hooks::patch(at, head, &jump) }
 }
 
 /// # Safety
@@ -243,11 +221,7 @@ impl<'a> InMemory<'a> {
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
-            address,
-            len,
-            tag,
-        })
+        (address != 0).then_some(Self { address, len, tag })
     }
 }
 
@@ -260,44 +234,25 @@ fn address_text(movie: &[u8], name: &str) -> Option<CString> {
     .ok()
 }
 
-struct UiText {
-    bytes: [u8; TEXT_BUFFER_BYTES],
-    len: usize,
-}
-
-impl UiText {
-    fn as_str(&self) -> &str {
-        self.bytes
-            .get(..self.len)
-            .and_then(|text| std::str::from_utf8(text).ok())
-            .unwrap_or_default()
+/// # Safety
+///
+/// `string` is a live UI runtime string that no other thread changes.
+unsafe fn ui_text(string: UiString) -> Option<String> {
+    let block = string.0 & !STRING_FLAG_MASK;
+    if block == 0 {
+        return None;
     }
-
-    /// # Safety
-    ///
-    /// `string` is a live UI runtime string that no other thread changes.
-    unsafe fn read(string: UiString) -> Option<Self> {
-        let block = string.0 & !STRING_FLAG_MASK;
-        if block == 0 {
-            return None;
+    let from = block.checked_add(STRING_TEXT_OFFSET_BYTES)? as *const u8;
+    let mut bytes = Vec::new();
+    for at in 0..TEXT_BUFFER_BYTES {
+        // SAFETY: the text ends in a NUL, and the read stops at it.
+        let byte = unsafe { from.add(at).read() };
+        if byte == 0 {
+            return String::from_utf8(bytes).ok().filter(|text| !text.is_empty());
         }
-        let from = block.checked_add(STRING_TEXT_OFFSET_BYTES)? as *const u8;
-        let mut text = Self {
-            bytes: [0; TEXT_BUFFER_BYTES],
-            len: 0,
-        };
-        for at in 0..TEXT_BUFFER_BYTES {
-            // SAFETY: the text ends in a NUL, and the read stops at it.
-            let byte = unsafe { from.add(at).read() };
-            if byte == 0 {
-                text.len = at;
-                let valid = std::str::from_utf8(text.bytes.get(..at)?).is_ok();
-                return (valid && at > 0).then_some(text);
-            }
-            *text.bytes.get_mut(at)? = byte;
-        }
-        None
+        bytes.push(byte);
     }
+    None
 }
 
 /// # Safety
@@ -348,8 +303,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         host: &glyph,
         host_cap: OnceCell::new(),
     };
-    let result = key_caps_with_art(&original, &glyph, &text);
-    let warning = match result {
+    let warning = match key_caps_with_art(&original, &text) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -358,11 +312,6 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
-            drop(kept);
-            tracing::info!(
-                bytes = redrawn.len(),
-                "prompts: key caps drawn into the icon movie"
-            );
             return Some(redrawn);
         }
         Err(Refusal::NotIconMovie) => return None,
@@ -415,35 +364,16 @@ impl art::TextFonts for KeyCapText<'_> {
     }
 }
 
-/// The largest movie read for fonts (the font library is 0.9 MB, Series 1.0.2.1).
-const LARGEST_FONT_MOVIE_BYTES: usize = 16 << 20;
-
 /// # Safety
 ///
-/// `answer` names bytes the title holds readable for this call.
-unsafe fn take_fonts(answer: &str) {
-    if gamefont::get().is_some() {
-        return;
-    }
-    let Some((fields, _)) = answer
-        .strip_prefix("memory:$")
-        .and_then(|rest| rest.split_once(':'))
-    else {
-        return;
-    };
-    let mut fields = fields.split(',');
-    let (Some(Ok(address)), Some(Ok(len))) = (
-        fields.next().map(|a| usize::from_str_radix(a, 16)),
-        fields.next().map(str::parse::<usize>),
-    ) else {
-        return;
-    };
-    if address == 0 || !(LARGEST_MOVIE_BYTES < len && len <= LARGEST_FONT_MOVIE_BYTES) {
+/// `memory` names bytes the title holds readable for this call.
+unsafe fn take_fonts(memory: &InMemory) {
+    if gamefont::get().is_some() || !(LARGEST_MOVIE_BYTES < memory.len && memory.len <= LARGEST_FONT_MOVIE_BYTES) {
         return;
     }
     // SAFETY: the store has just read the movie into the `len` bytes it names.
-    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, len) };
-    if gfx::names_movie(bytes.first_chunk().expect("len > header"), len) {
+    let bytes = unsafe { std::slice::from_raw_parts(memory.address as *const u8, memory.len) };
+    if gfx::names_movie(bytes.first_chunk().expect("len > header"), memory.len) {
         gamefont::take(bytes);
     }
 }
@@ -470,24 +400,19 @@ unsafe fn keep(memory: &InMemory) {
     });
 }
 
-fn served(memory: &InMemory) -> Option<&'static [u8]> {
-    kept()
+fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
+    let Some(movie) = kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
         .map(|stored| stored.redrawn)
-}
-
-fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    else {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
-    let Some(text) =
-        unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
-    else {
+    let Some(text) = unsafe { ui_text(name) }.and_then(|name| address_text(movie, &name)) else {
         return;
     };
     // SAFETY: the title's own string assignment on the answer string, the
@@ -514,24 +439,30 @@ extern "win64" fn movie_address(this: *mut c_void, out: *mut UiString, location:
     // owns for this call.
     let (Location { kind, name }, answer) =
         unsafe { (location.read_unaligned(), out.read_unaligned()) };
-    let Ok(request) = Request::try_from(kind) else {
-        return;
+    let handed_over = match kind {
+        0 => true,
+        3 => false,
+        _ => return,
     };
     // SAFETY: the answer the title has just assigned, owned by the caller.
-    let Some(answer) = (unsafe { UiText::read(answer) }) else {
+    let Some(answer) = (unsafe { ui_text(answer) }) else {
         return;
     };
-    if request == Request::HandedOver {
+    let Some(memory) = InMemory::parse(&answer) else {
+        return;
+    };
+    if handed_over {
         // SAFETY: the store has just read the movie into the bytes the answer names.
-        unsafe { take_fonts(answer.as_str()) };
+        unsafe { take_fonts(&memory) };
     }
-    let Some(memory) = InMemory::parse(answer.as_str()) else {
+    if !(gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&memory.len) {
         return;
-    };
-    match request {
+    }
+    if handed_over {
         // SAFETY: the store has just read the movie into the bytes it names.
-        Request::HandedOver => unsafe { keep(&memory) },
-        Request::LoadedByAMovie => serve(title, out, name, &memory),
+        unsafe { keep(&memory) };
+    } else {
+        serve(title, out, name, &memory);
     }
 }
 

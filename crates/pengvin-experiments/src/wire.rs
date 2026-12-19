@@ -410,10 +410,13 @@ impl Client {
             anyhow::bail!("experiment is no longer available");
         };
         if *cancel.borrow() {
-            self.ask(Request::Release { lease: lease.id }).await?;
+            self.release(lease.id).await?;
             anyhow::bail!("experiment interrupted");
         }
         Ok(lease)
+    }
+    pub async fn release(&self, lease: String) -> Result<Response> {
+        self.ask(Request::Release { lease }).await
     }
     pub async fn submit(&self, lease: String, execution: Execution) -> Result<Response> {
         Ok(self

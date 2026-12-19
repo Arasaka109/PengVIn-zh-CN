@@ -10,11 +10,6 @@
 //! click) is a pad button nothing else uses; R3 is left alone on purpose because the right stick orbits and a
 //! stick click is easy to hit by accident while orbiting.
 //!
-//! Camera keys (held; they act only while the camera buttons have the focus, see `App`): numpad 4 / 6 / 8 / 2
-//! orbit left / right / up / down and numpad + / - zoom in / out. The arrow keys stay navigation (they choose a
-//! camera button while the camera has the focus). With NumLock off those numpad keys send the arrow / Home / End
-//! codes instead and act as navigation, which is harmless.
-//!
 //! Section camera on / off (owner 12-10 run 12: hair partly missing while our camera draws; the switch shows the
 //! title's own camera for comparison, live, menu open): Numpad * (`VK_MULTIPLY`) and a hold of L3 past
 //! `A_HOLD_MS`. Numpad * is the same with NumLock on or off and nothing else of ours, ViceHook (Insert, backtick),
@@ -23,7 +18,6 @@
 //! L3 is in no chord of ours or of the tools beside us (RB + D-pad Left opens and closes, LB + RB is Menyoo, LB the
 //! Manual 6 clutch, Start Save / Wear). Neither raises a `Key`: the DLL handles them (`section_cam` lives there).
 
-use cac_core::camera::CameraKeys;
 
 use crate::app::Key;
 
@@ -38,10 +32,6 @@ pub const VK_ADD: u16 = 0x6B;
 pub const VK_SUBTRACT: u16 = 0x6D;
 /// Numpad *: the section camera on / off.
 pub const VK_MULTIPLY: u16 = 0x6A;
-
-pub fn is_section_cam_toggle_vk(vk: u16) -> bool {
-    vk == VK_MULTIPLY
-}
 
 pub const PAD_L3: u16 = 0x40;
 /// Pad buttons that are not a `Key`: X is the compare hold (see `RawFrame::compare_held`).
@@ -204,33 +194,17 @@ pub fn l3_key(ev: Option<TapHoldEv>) -> Option<Key> {
 
 /// Start: a tap is Save (on release, so a hold never saves first), a hold past `A_HOLD_MS` is Wear (once, while held).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StartTapHold {
-    down_at: Option<u64>,
-    fired: bool,
-}
+pub struct StartTapHold(TapHold);
 
 impl StartTapHold {
     /// `held` = Start is down this tick. Returns the key due now, if any.
     pub fn step(&mut self, now: u64, held: bool) -> Option<Key> {
-        if held {
-            let since = *self.down_at.get_or_insert(now);
-            if !self.fired && now.saturating_sub(since) >= A_HOLD_MS {
-                self.fired = true;
-                return Some(Key::Wear);
-            }
-            None
-        } else if self.down_at.take().is_some() {
-            let tap = !self.fired;
-            self.fired = false;
-            tap.then_some(Key::Save)
-        } else {
-            None
-        }
+        self.0.step(now, held).map(|e| if e == TapHoldEv::Tap { Key::Save } else { Key::Wear })
     }
 
     /// The studio closed: a hold in progress is forgotten (never fires on the next open).
     pub fn clear(&mut self) {
-        *self = StartTapHold::default();
+        self.0.clear();
     }
 }
 
@@ -307,59 +281,6 @@ impl<T: Copy + PartialEq> ClickHold<T> {
     }
 }
 
-/// The camera keys `CamKeyTracker` acts on, with the text the hint shows for each (key label, what it does). The hint is
-/// built from this table, so it cannot name a key the tracker does not act on (a test walks both).
-pub const CAMERA_KEYS: [(u16, &str, &str); 6] = [
-    (VK_NUMPAD4, "4", "orbit"),
-    (VK_NUMPAD6, "6", "orbit"),
-    (VK_NUMPAD8, "8", "orbit"),
-    (VK_NUMPAD2, "2", "orbit"),
-    (VK_ADD, "+", "zoom"),
-    (VK_SUBTRACT, "-", "zoom"),
-];
-
-/// The orbit and zoom keys of the real key map as one hint phrase, for `App::set_camera_key_hint`
-/// ("Numpad 4 6 8 2 orbit, Numpad + - zoom"). Never a key that is not in `CAMERA_KEYS`.
-pub fn camera_key_hint() -> String {
-    let group = |what: &str| CAMERA_KEYS.iter().filter(|k| k.2 == what).map(|k| k.1).collect::<Vec<_>>().join(" ");
-    format!("Numpad {} orbit, Numpad {} zoom", group("orbit"), group("zoom"))
-}
-
-/// Which camera key a virtual-key code is, if any.
-pub fn is_camera_vk(vk: u16) -> bool {
-    matches!(vk, VK_NUMPAD4 | VK_NUMPAD6 | VK_NUMPAD8 | VK_NUMPAD2 | VK_ADD | VK_SUBTRACT)
-}
-
-/// Tracks which camera keys are held from the key down / up stream. Feed it every key event while the studio is
-/// open; `clear` it when the studio opens or closes (a key released while it was closed is never seen).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CamKeyTracker {
-    held: CameraKeys,
-}
-
-impl CamKeyTracker {
-    pub fn apply(&mut self, vk: u16, down: bool) {
-        let h = &mut self.held;
-        match vk {
-            VK_NUMPAD4 => h.orbit_left = down,
-            VK_NUMPAD6 => h.orbit_right = down,
-            VK_NUMPAD8 => h.orbit_up = down,
-            VK_NUMPAD2 => h.orbit_down = down,
-            VK_ADD => h.zoom_in = down,
-            VK_SUBTRACT => h.zoom_out = down,
-            _ => {}
-        }
-    }
-
-    pub fn keys(&self) -> CameraKeys {
-        self.held
-    }
-
-    pub fn clear(&mut self) {
-        self.held = CameraKeys::default();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,30 +296,6 @@ mod tests {
         assert_eq!(l3_key(l3.step(0, true)), None);
         assert_eq!(l3_key(l3.step(100, false)), Some(Key::StudioFocus));
         assert_eq!(l3_key(l3.step(200, false)), None, "once per tap");
-    }
-
-    #[test]
-    fn section_camera_switch_has_a_free_key_and_the_l3_hold() {
-        // Numpad *: no studio key, no camera key, not the open or compare key
-        assert!(is_section_cam_toggle_vk(VK_MULTIPLY));
-        assert_eq!(key_of(VK_MULTIPLY, false), None);
-        assert_eq!(key_of(VK_MULTIPLY, true), None);
-        assert!(!is_camera_vk(VK_MULTIPLY));
-        assert!(![VK_F3, VK_C, VK_V].contains(&VK_MULTIPLY));
-        // L3 held past A_HOLD_MS switches once; the release after it is no StudioFocus
-        let mut l3 = TapHold::default();
-        assert_eq!(l3.step(0, true), None);
-        assert_eq!(l3.step(A_HOLD_MS - 1, true), None);
-        assert_eq!(l3.step(A_HOLD_MS, true), Some(TapHoldEv::Hold));
-        assert_eq!(l3.step(A_HOLD_MS + 900, true), None, "once per hold");
-        assert_eq!(l3_key(l3.step(A_HOLD_MS + 950, false)), None);
-        // a hold cut by the menu closing never fires later
-        assert_eq!(l3.step(5000, true), None);
-        l3.clear();
-        assert_eq!(l3.step(9000, false), None);
-        // L3 is in no pad chord of ours or of the tools beside us: not LB (0x100), RB (0x200), D-pad, Start, A, R3
-        assert_eq!(PAD_L3 & (0x100 | 0x200 | 0xF | PAD_START | PAD_A | PAD_R3), 0);
-        assert!(PAD_MAP.iter().all(|(bit, _)| *bit != PAD_L3), "L3 raises no edge key");
     }
 
     #[test]
@@ -458,27 +355,6 @@ mod tests {
         assert_eq!(key_of(0xDC, false), Some(Key::Save));
     }
 
-    #[test]
-    fn camera_keys_are_tracked_held_and_cleared() {
-        let mut t = CamKeyTracker::default();
-        assert_eq!(t.keys(), CameraKeys::default());
-        t.apply(VK_NUMPAD4, true);
-        t.apply(VK_ADD, true);
-        t.apply(0x41, true); // an unrelated key changes nothing
-        let k = t.keys();
-        assert!(k.orbit_left && k.zoom_in && !k.orbit_right && !k.zoom_out && !k.orbit_up && !k.orbit_down);
-        t.apply(VK_NUMPAD4, false);
-        assert!(!t.keys().orbit_left && t.keys().zoom_in);
-        t.apply(VK_NUMPAD8, true);
-        t.apply(VK_NUMPAD2, true);
-        t.apply(VK_NUMPAD6, true);
-        t.apply(VK_SUBTRACT, true);
-        t.clear();
-        assert_eq!(t.keys(), CameraKeys::default());
-        for vk in 0u16..=255 {
-            assert_eq!(is_camera_vk(vk), matches!(vk, 0x64 | 0x66 | 0x68 | 0x62 | 0x6B | 0x6D));
-        }
-    }
     #[test]
     fn held_navigation_repeats_and_speeds_up() {
         let mut r = HoldRepeat::default();

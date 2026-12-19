@@ -10,6 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+arc-swap = "1"
 cac-core = { path = "cac-menu/core" }
 cac-render = { path = "cac-menu/render" }
 cac-ui = { path = "cac-menu/ui" }

@@ -188,7 +188,10 @@ impl Host {
         Ok(id)
     }
     pub fn experiment(&self, id: i64) -> Result<Experiment> {
-        storage::experiment(&self.db.query_row(
+        Self::spec(&self.db, id)
+    }
+    fn spec(db: &Connection, id: i64) -> Result<Experiment> {
+        storage::experiment(&db.query_row(
             "SELECT spec FROM experiments WHERE id=?1",
             [id],
             |r| r.get::<_, String>(0),
@@ -307,13 +310,13 @@ impl Host {
                 position: r.get(4)?,
                 id,
                 names: e.plan.names(),
-                configs: (0..e.plan.variants.len()).map(|i| e.config(i)).collect(),
+                configs: e.configs(),
                 builds: e.plan.build_indices(),
                 order: e.plan.order.clone(),
                 title: e.title,
                 filter: e.target,
                 settings: e.settings,
-                passes: e.plan.sequence().len(),
+                passes: e.plan.order.len(),
                 variants: e.plan.builds().len(),
                 per_gpu: e.sample.max_per_gpu,
                 state,
@@ -555,6 +558,20 @@ impl Host {
         db.execute("UPDATE runtime SET elapsed=elapsed+max(0,min(?3-updated,?4)),updated=?3 WHERE participant=?1 AND experiment=?2",params![peer,id,now,TTL])?;
         Ok(())
     }
+    fn touch(db: &Connection, peer: &str, now: i64) -> Result<()> {
+        db.execute(
+            "UPDATE participants SET seen=?2 WHERE id=?1",
+            params![peer, now],
+        )?;
+        Ok(())
+    }
+    fn reset_studio(db: &Connection) -> Result<()> {
+        db.execute(
+            "UPDATE studio_version SET identity=lower(hex(randomblob(12)))",
+            [],
+        )?;
+        Ok(())
+    }
     fn index_samples(db: &mut Connection) -> Result<()> {
         let upgrade = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 3;
         let missing = "SELECT id,result FROM executions LEFT JOIN sample_versions USING(id) WHERE revision IS NULL";
@@ -572,7 +589,7 @@ impl Host {
                 let record = storage::record(row.get_ref(1)?.as_blob()?)?;
                 let exp = &record.lease.offer.experiment;
                 let key: String = row.get(0)?;
-                if record.execution.outcome == Outcome::Completed && record.execution.issue(exp).is_some() {
+                if record.execution.quality_issue(exp).is_some() {
                     excluded.push(key.clone());
                 }
                 revisions.push((key, exp.revision()));
@@ -625,7 +642,7 @@ impl Host {
         for id in reopen {
             tx.execute("UPDATE experiments SET state='open' WHERE id=?1", [id])?;
         }
-        tx.execute("UPDATE studio_version SET identity=lower(hex(randomblob(12)))", [])?;
+        Self::reset_studio(&tx)?;
         if upgrade {
             tx.pragma_update(None, "user_version", 3)?;
         }
@@ -663,10 +680,7 @@ impl Host {
         drop(rows);
         drop(q);
         tx.execute("DROP TABLE IF EXISTS trusted", [])?;
-        tx.execute(
-            "UPDATE studio_version SET identity=lower(hex(randomblob(12)))",
-            [],
-        )?;
+        Self::reset_studio(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -701,10 +715,7 @@ impl Host {
             params![lease, peer, now, TTL],
         )?;
         if changed != 0 {
-            self.db.execute(
-                "UPDATE participants SET seen=?2 WHERE id=?1",
-                params![peer, now],
-            )?;
+            Self::touch(&self.db, peer, now)?;
         }
         Ok(())
     }
@@ -810,7 +821,7 @@ impl Host {
                     let mode = record.lease.offer.experiment.settings.mode();
                     let metrics = record
                         .execution
-                        .study_metrics(&record.lease.offer.experiment);
+                        .metrics(&record.lease.offer.experiment, model::Passes::Study);
                     let outputs = record.execution.measurements.iter().map(|m| {
                         let requested = record.lease.offer.experiment.config(m.variant).resolution;
                         serde_json::json!({"variant":m.variant,"requested":requested,"output":m.settings.output})
@@ -819,10 +830,10 @@ impl Host {
                         "revision": record.lease.offer.experiment.revision(),
                         "outputs": outputs, "cache": record.lease.offer.experiment.settings.cache,
                         "output_mismatch": record.execution.output_mismatch(&record.lease.offer.experiment),
-                        "quality_issue": (record.execution.outcome == Outcome::Completed).then(|| record.execution.issue(&record.lease.offer.experiment)).flatten(),
+                        "quality_issue": record.execution.quality_issue(&record.lease.offer.experiment),
                         "gpu": record.hardware.gpu, "cpu": record.hardware.cpu, "driver": record.hardware.driver,
                         "scenario":record.lease.offer.experiment.settings.scenario,"metrics":metrics,
-                        "measured_ms": record.execution.measurements.iter().map(|m| m.measured_ms).sum::<u64>(),"mode": mode, "failure": record.execution.failure_message(),
+                        "measured_ms": record.execution.measured_ms(),"mode": mode, "failure": record.execution.failure_message(),
                         "stopped": record.execution.stopped
                     });
                     missing.push((id.clone(), preview.to_string()));
@@ -856,7 +867,7 @@ impl Host {
         let mut rows = q.query(params![id, participant])?;
         while let Some(r) = rows.next()? {
             let record = storage::record(&r.get::<_, Vec<u8>>(1)?)?;
-            let mut row = record.view();
+            let mut row = record.view(model::Passes::All);
             if let Some(dir) = images {
                 ensure!(model::hex(&record.lease.id, 32), "invalid result id");
                 row["images"] =
@@ -1060,23 +1071,20 @@ impl Host {
                 if offer.experiment.min_protocol > protocol || expires <= now - RECOVERY {
                     return Ok(Response::Expired);
                 }
+                let window = progress.stage_started.unwrap_or(0)..=progress.elapsed;
                 ensure!(
                     progress.pass <= progress.total
-                        && progress.total <= offer.experiment.plan.sequence().len()
+                        && progress.total <= offer.experiment.plan.order.len()
                         && progress.elapsed <= 345600
                         && progress.stage_started.is_none_or(|t| t <= progress.elapsed)
                         && progress.frames.is_none_or(|f| {
                             progress.stage == model::Stage::Benchmarking
                                 && f.done <= 100_000_000
-                                && (progress.stage_started.unwrap_or(0)..=progress.elapsed)
-                                    .contains(&f.advanced)
+                                && window.contains(&f.advanced)
                                 && f.pace.is_none_or(|pace| {
                                     (1..=offer.experiment.settings.timeout).contains(&pace.expected)
                                         && pace.route.is_none_or(|r| {
-                                            r.permille <= 1000
-                                                && (progress.stage_started.unwrap_or(0)
-                                                    ..=progress.elapsed)
-                                                    .contains(&r.advanced)
+                                            r.permille <= 1000 && window.contains(&r.advanced)
                                         })
                                 })
                         })
@@ -1089,8 +1097,7 @@ impl Host {
                                     .into_iter()
                                     .all(|n| n <= 100_000_000)
                             })
-                            && (progress.stage_started.unwrap_or(0)..=progress.elapsed)
-                                .contains(&s.advanced)),
+                            && window.contains(&s.advanced)),
                     "invalid progress"
                 );
                 if expires <= now {
@@ -1120,10 +1127,7 @@ impl Host {
                     "UPDATE reservations SET expires=?2,progress=?3 WHERE id=?1",
                     params![lease, now + TTL, serde_json::to_string(&progress)?],
                 )?;
-                tx.execute(
-                    "UPDATE participants SET seen=?2 WHERE id=?1",
-                    params![peer, now],
-                )?;
+                Self::touch(&tx, peer, now)?;
                 tx.commit()?;
                 Ok(Response::Accepted)
             }
@@ -1181,11 +1185,7 @@ impl Host {
                 params![peer, offer.id],
                 |r| r.get(0),
             )?;
-            let measured = execution
-                .measurements
-                .iter()
-                .map(|m| m.measured_ms)
-                .sum::<u64>();
+            let measured = execution.measured_ms();
             let prepared = execution.preparations.iter().map(|p| p.millis).sum::<u64>();
             if elapsed
                 < minimum_seconds(&offer.experiment).max(((measured + prepared) / 1000) as i64)
@@ -1196,9 +1196,7 @@ impl Host {
         let id = offer.id;
         let gpu = caps.gpu_key();
         let architecture = serde_json::to_value(caps.hardware.architecture)?;
-        let current = storage::experiment(&tx.query_row(
-            "SELECT spec FROM experiments WHERE id=?1", [id], |row| row.get::<_, String>(0),
-        )?)?;
+        let current = Self::spec(&tx, id)?;
         let outcome = match execution.outcome {
             Outcome::Completed
                 if current.revision() != offer.experiment.revision()
@@ -1273,35 +1271,12 @@ fn minimum_seconds(exp: &Experiment) -> i64 {
         Streaming => 289,
         Aiming => 90,
         Citysweep => 60,
-        Tour => {
-            exp.settings
-                .points
-                .iter()
-                .map(|p| i64::from(p.wait_ms))
-                .sum::<i64>()
-                / 1000
-        }
-        Visual => (exp
-            .settings
-            .shots
-            .iter()
-            .map(|shot| i64::from(shot.wait_ms))
-            .sum::<i64>()
-            / 1000)
-            .max(10),
+        Tour => (model::wait_ms(&exp.settings.points) / 1000) as i64,
+        Visual => ((model::wait_ms(&exp.settings.shots) / 1000) as i64).max(10),
         Startup => 10,
         Device | Compilation | ShaderReplay => 0,
     };
-    per * exp.plan.sequence().len() as i64
-        * if exp
-            .settings
-            .collect
-            .contains(&model::Collector::Allocations)
-        {
-            2
-        } else {
-            1
-        }
+    per * exp.plan.order.len() as i64 * exp.settings.traces_per_pass() as i64
 }
 
 #[derive(Clone)]

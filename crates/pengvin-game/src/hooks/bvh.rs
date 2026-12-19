@@ -1,4 +1,5 @@
-use super::{CallSite, Check, Checks, Function};
+use super::checks;
+use super::{CallSite, Function};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Bvh {
@@ -14,19 +15,4 @@ pub struct Bvh {
     pub free: Function,
 }
 
-impl Checks for Bvh {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        let Self {
-            backing_call,
-            free_call,
-            teardown_call,
-            backing,
-            free,
-        } = self;
-        backing_call.push(group, "backing_call", out);
-        free_call.push(group, "free_call", out);
-        teardown_call.push(group, "teardown_call", out);
-        backing.push(group, "backing", out);
-        free.push(group, "free", out);
-    }
-}
+checks! { Bvh { backing_call, free_call, teardown_call, backing, free } }

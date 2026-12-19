@@ -1,6 +1,8 @@
 //! Fed from unified memory's show path under that module's lock, so it keeps a leaf lock of its own that nothing holds across a call.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
+
+use super::gone::Recent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pages {
@@ -105,15 +107,11 @@ pub struct Tally {
     pub same_shown: u64,
 }
 
-/// How many addresses are kept, as the ledger of what left an address keeps: the oldest leave.
-const KEPT: usize = 4096;
 /// How many things wait to be said: past it the oldest is not said, and the counts still have it.
 const SAID: usize = 64;
 
 pub(crate) struct Hidden {
-    by: BTreeMap<u64, (u64, Seen, Times)>,
-    order: VecDeque<(u64, u64)>,
-    notes: u64,
+    by: Recent<(Seen, Times)>,
     no_view: u64,
     rebuilt: u64,
     same_shown: u64,
@@ -124,9 +122,7 @@ pub(crate) struct Hidden {
 impl Hidden {
     pub(crate) const fn new() -> Self {
         Hidden {
-            by: BTreeMap::new(),
-            order: VecDeque::new(),
-            notes: 0,
+            by: Recent::new(),
             no_view: 0,
             rebuilt: 0,
             same_shown: 0,
@@ -136,19 +132,12 @@ impl Hidden {
     }
 
     pub(crate) fn hid(&mut self, va: u64, pages: Option<Pages>, now: Now) {
-        self.notes += 1;
         self.no_view += u64::from(pages.is_none());
         let seen = Seen { hidden: pages, shows: 0, again: None };
-        let before = self.by.insert(va, (self.notes, seen, Times { hid: now, back: None }));
-        self.over(va, before.map(|(_, _, times)| times), now, Ended::Hidden);
-        self.order.push_back((self.notes, va));
-        while self.order.len() > KEPT {
-            let Some((note, old)) = self.order.pop_front() else { break };
-            // A newer note of the same address is not this one's to take.
-            if self.by.get(&old).is_some_and(|&(kept, _, _)| kept == note) {
-                let left = self.by.remove(&old);
-                self.over(old, left.map(|(_, _, times)| times), now, Ended::Forgotten);
-            }
+        let (before, forgotten) = self.by.note(va, (seen, Times { hid: now, back: None }));
+        self.over(va, before.map(|(_, times)| times), now, Ended::Hidden);
+        if let Some((old, (_, times))) = forgotten {
+            self.over(old, Some(times), now, Ended::Forgotten);
         }
     }
 
@@ -177,7 +166,7 @@ impl Hidden {
     pub(crate) fn shown(&mut self, at: u64, len: u64, pool: u32, offset: u64, now: Now) {
         let end = at.saturating_add(len);
         let (mut say, mut opened, mut closed) = (Vec::new(), 0, 0);
-        for (&va, (_, seen, times)) in self.by.range_mut(at..end) {
+        for (va, (seen, times)) in self.by.range_mut(at, end) {
             let pages = Pages { pool, offset: offset + (va - at) };
             seen.shows = seen.shows.saturating_add(1);
             seen.again = Some(if seen.hidden == Some(pages) {
@@ -203,7 +192,7 @@ impl Hidden {
     }
 
     pub(crate) fn built(&mut self, va: u64, now: Now) {
-        if let Some((_, _, times)) = self.by.remove(&va) {
+        if let Some((_, times)) = self.by.remove(va) {
             self.rebuilt += 1;
             self.over(va, Some(times), now, Ended::Built);
         }
@@ -211,7 +200,7 @@ impl Hidden {
 
     pub(crate) fn let_go(&mut self, start: u64, len: u64, by: Ended, now: Now) {
         let mut say = Vec::new();
-        for (&va, (_, _, times)) in self.by.range_mut(start..start.saturating_add(len)) {
+        for (va, (_, times)) in self.by.range_mut(start, start.saturating_add(len)) {
             if let Some(back) = times.back.take() {
                 say.push(Said::Over { va, stood: now.since(back), by });
             }
@@ -227,7 +216,7 @@ impl Hidden {
     }
 
     pub(crate) fn of(&self, va: u64) -> Option<Seen> {
-        self.by.get(&va).map(|&(_, seen, _)| seen)
+        self.by.get(va).map(|&(seen, _)| seen)
     }
 
     pub(crate) fn open(&self) -> usize {
@@ -239,13 +228,12 @@ impl Hidden {
     }
 
     pub(crate) fn tally(&self) -> Tally {
-        let others = |(_, seen, _): &&(u64, Seen, Times)| matches!(seen.again, Some(Again::Others(_)));
         Tally {
-            ended: self.notes,
+            ended: self.by.notes(),
             no_view: self.no_view,
             rebuilt: self.rebuilt,
             same_back: self.open as u64,
-            others_back: self.by.values().filter(others).count() as u64,
+            others_back: self.by.values().filter(|(seen, _)| matches!(seen.again, Some(Again::Others(_)))).count() as u64,
             same_shown: self.same_shown,
         }
     }

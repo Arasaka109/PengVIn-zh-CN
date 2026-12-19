@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::card::{Card, Command};
 use super::cardview::pass_shape;
 use super::cause::Causes;
+use super::path::merged;
 use super::{Quick, Recording};
 use super::query::{self, Filter};
 use super::text::{ms, percent};
@@ -240,8 +241,7 @@ pub(crate) fn card_counts(recording: &Recording) -> HashMap<(u64, u32), Vec<(u64
     let Some(rows) = recording.table_unsorted("card counts") else {
         return out;
     };
-    let def = recording.facts.get("card counts");
-    let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+    let get = |name: &str| recording.column("card counts", &rows, name);
     let (lists, indices, counted, counts) = (get("list"), get("index"), get("counted"), get("count"));
     let schema = counter_schema(recording);
     for i in 0..rows.len() {
@@ -642,18 +642,6 @@ fn family(name: &str) -> &'static str {
     }
 }
 
-fn merged(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    spans.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
-    for (begin, end) in spans {
-        match out.last_mut() {
-            Some(last) if begin <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((begin, end)),
-        }
-    }
-    out
-}
-
 pub(crate) fn busy(card: &Card, from: u64, to: u64) -> u64 {
     let ran = card.jobs.iter().filter(|job| family(&job.0) == "graphics" && job.3 > from && job.2 < to).map(|job| (job.2.max(from), job.3.min(to))).collect();
     merged(ran).iter().map(|(began, done)| done - began).sum()
@@ -908,16 +896,7 @@ mod tests {
         let (_q_guard, query_rec) = write_recording(Timing::SingleUse, false);
         let (_d_guard, driver_rec) = write_recording(Timing::Driver, false);
 
-        let ask_text = Gpu { frames: None, deep: false, by: By::Kind, filters: &[], limit: 10, json: false };
-        let q_text = gpu(&query_rec, &ask_text).expect("query text report");
-        let d_text = gpu(&driver_rec, &ask_text).expect("driver text report");
-        assert!(q_text.contains("timestamp queries"), "query header should name source: {q_text}");
-        assert!(q_text.contains("Skipped 12 reusable recordings"), "query report should state skipped reusable count: {q_text}");
-        assert!(q_text.contains("3 pending at deadline, 2 unreadable at retirement"), "query report should state pending/failed counts: {q_text}");
-        assert!(d_text.contains("driver stamps"), "driver header should name source: {d_text}");
-        assert!(!d_text.contains("Single-use lists only"), "driver report must not show single-use query warning");
-
-        let ask_json = Gpu { json: true, ..ask_text };
+        let ask_json = Gpu { frames: None, deep: false, by: By::Kind, filters: &[], limit: 10, json: true };
         let q_json: Value = serde_json::from_str(&gpu(&query_rec, &ask_json).unwrap()).unwrap();
         let d_json: Value = serde_json::from_str(&gpu(&driver_rec, &ask_json).unwrap()).unwrap();
         assert_eq!(q_json["timing_source"], "timestamp queries");

@@ -1,3 +1,5 @@
+use pengvin_gui::slint::{ModelRc, SharedString};
+
 use super::*;
 
 fn text(value: Option<&[u8]>) -> Option<String> {

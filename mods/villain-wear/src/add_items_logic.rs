@@ -69,8 +69,6 @@ pub fn parse_mode(cfg_text: &str) -> (Mode, Option<String>) {
 /// the title's own lookup must also answer "absent" before the add (pack tables merged at load included).
 pub const ADDED_FIRST: u32 = 0xFFFB_0001;
 pub const ADDED_LAST: u32 = 0xFFFB_00FF;
-/// The first child id (the fallback of the first twin).
-pub const NEW_ID: u32 = 0xFFFB_0001;
 
 pub fn is_added(id: u32) -> bool {
     (ADDED_FIRST..=ADDED_LAST).contains(&id)
@@ -720,11 +718,6 @@ pub fn apply_live_twins(pairs: &mut [(u32, u32)], body: Option<cac_core::Gender>
     }
 }
 
-/// The card's item for a worn child id (the fallback): the dress readback looks for the card's item.
-pub fn card_item_of(worn: u32, live: &[LiveTwin]) -> u32 {
-    live.iter().find(|t| t.method == Method::ChildItem(worn)).map_or(worn, |t| t.item)
-}
-
 // ------------------------------------------------------------------------------------------------ colourways
 
 // Per-character colourways (findings/DR-fur-suits.md section 2, findings/DX-colour-zones-live.md): one hidden child
@@ -1181,6 +1174,8 @@ pub fn apply_skin_children_with(
 mod tests {
     use super::*;
 
+    const NEW_ID: u32 = ADDED_FIRST;
+
     #[test]
     fn eye_children_take_the_top_of_our_range_and_keep_clear_of_twins() {
         assert!(is_added(EYE_FIRST) && is_added(EYE_LAST) && !is_eye_child(NEW_ID) && !is_colourway(EYE_FIRST));
@@ -1385,47 +1380,6 @@ mod tests {
         raw[0x28] = 1;
         let h = TableHdr::parse(&raw).unwrap();
         assert_eq!((h.cap, h.count, h.groups, h.built), (35_000, 19_900, 2048, 1));
-    }
-
-    #[test]
-    fn one_card_picks_the_variation_by_body() {
-        let none = |_: u32| None;
-        let live = [LiveTwin { item: BEACHY, rig: Rig::Mr1, method: Method::Element }];
-        let look = vec![(BEACHY, DEFAULT_VAR), (0x1111_1111, DEFAULT_VAR)];
-        // Jason / male models: the added mr1 variation
-        let mut p = look.clone();
-        assert_eq!(apply_twins(&mut p, Some(Gender::Male), &live, &none), vec![BEACHY]);
-        assert_eq!(p, vec![(BEACHY, VAR_MR1), (0x1111_1111, DEFAULT_VAR)]);
-        // Lucia: the item's own fr1 default
-        let mut p = look.clone();
-        assert!(apply_twins(&mut p, Some(Gender::Female), &live, &none).is_empty());
-        assert_eq!(p, look);
-        // unknown body: unchanged
-        let mut p = look.clone();
-        assert!(apply_twins(&mut p, None, &live, &none).is_empty());
-        assert_eq!(p, look);
-        // a hat variant or a chosen variation is left alone
-        let mut p = vec![(BEACHY, HAT_VAR)];
-        apply_twins(&mut p, Some(Gender::Male), &live, &none);
-        assert_eq!(p, vec![(BEACHY, HAT_VAR)]);
-        // nothing live: unchanged
-        let mut p = look.clone();
-        assert!(apply_twins(&mut p, Some(Gender::Male), &[], &none).is_empty());
-        // the fallback: the same card dresses the hidden child id on the twin's body
-        let child = [LiveTwin { item: BEACHY, rig: Rig::Mr1, method: Method::ChildItem(NEW_ID) }];
-        let mut p = look.clone();
-        apply_twins(&mut p, Some(Gender::Male), &child, &none);
-        assert_eq!(p[0], (NEW_ID, DEFAULT_VAR));
-        assert_eq!(card_item_of(NEW_ID, &child), BEACHY);
-        assert_eq!(card_item_of(0x1111_1111, &child), 0x1111_1111);
-        // an fr1 twin (fur on Lucia) is the mirror case
-        let fur = [LiveTwin { item: 0x2222_2222, rig: Rig::Fr1, method: Method::Element }];
-        let mut p = vec![(0x2222_2222, DEFAULT_VAR)];
-        apply_twins(&mut p, Some(Gender::Female), &fur, &none);
-        assert_eq!(p, vec![(0x2222_2222, VAR_FR1)]);
-        let mut p = vec![(0x2222_2222, DEFAULT_VAR)];
-        apply_twins(&mut p, Some(Gender::Male), &fur, &none);
-        assert_eq!(p, vec![(0x2222_2222, DEFAULT_VAR)]);
     }
 
     #[test]

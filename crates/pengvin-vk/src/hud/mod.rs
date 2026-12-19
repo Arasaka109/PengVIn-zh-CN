@@ -3,7 +3,7 @@
 //! never generated.
 
 pub(crate) mod encode;
-pub(crate) mod font;
+pub(crate) use pengvin_canvas::font;
 mod layout;
 mod model;
 mod overlay;
@@ -12,21 +12,18 @@ mod results;
 mod stats;
 pub(crate) mod theme;
 
-pub use pengvin_core::bench_stats::SegmentWindow;
-pub use results::{
-    Results, ResultsAction, ResultsExport, ResultsExportState, ResultsHandle, ResultsSettings,
-    SystemInfo, benchmark_results_visible, results_input, show_benchmark_results,
-    update_benchmark_results_export,
-};
+pub use results::{Report, Results, ResultsExport, ResultsSettings, SystemInfo};
 
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, Weak, mpsc};
 
-pub(crate) use layout::BenchmarkLayer;
+use crate::layers::{Layer, Pass};
+
+pub use layout::BenchmarkLayer;
+pub use pengvin_canvas::{ModCanvas, ModFrame};
 
 pub use pengvin_core::hud::Corner;
 use pengvin_core::hud::Level;
-use pengvin_loader::script_hook::BenchmarkAvailability;
+use pengvin_mod::overlay::Overlay;
 
 use crate::vk::context::{VkBufferAlloc, VkContext};
 use crate::vk::compose::Plane;
@@ -171,88 +168,117 @@ impl Request {
     }
 }
 
-struct SampledPanel {
+pub(crate) struct SampledPanel {
+    pub(crate) pixels: Vec<[u8; 4]>,
+    pub(crate) size: (u32, u32),
+    pub(crate) placement: [f32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Encoding(VkFormat, Option<u32>);
+
+impl Encoding {
+    fn encoder(self) -> Option<impl Fn([u8; 3]) -> u32 + Copy> {
+        encode::encoder(self.0, self.1.map(f32::from_bits))
+    }
+}
+
+struct Template {
+    layout: layout::Layout,
+    times: model::Times,
+    encoded: Vec<u32>,
+    dynamic_rows: Vec<(usize, usize)>,
+    runs: Option<Vec<Run>>,
+}
+
+enum Content {
+    Blend(Arc<SampledPanel>),
+    Copy(Box<Template>),
+}
+
+struct Panel {
     request: Request,
-    pixels: Vec<[u8; 4]>,
-    size: (u32, u32),
-    placement: [f32; 4],
+    encoding: Option<Encoding>,
+    built: u64,
+    content: Content,
+}
+
+impl Panel {
+    fn matches(&self, request: Request, encoding: Option<Encoding>) -> bool {
+        self.request.same_surface(request) && self.encoding == encoding
+    }
+}
+
+impl layout::Layout {
+    fn live(&self, canvas: &mut paint::Canvas, frames: &model::Frames, times: &model::Times, frame: u64) {
+        if let Some(graph) = &self.graph {
+            graph.draw(canvas, &frames.columns(graph.columns()), times, self.scale);
+        }
+        if let Some(at) = self.frame_at {
+            layout::frame_number(canvas, at, self.tracking_64, frame);
+        }
+    }
+
+    fn render(mut self, request: Request, encoding: Option<Encoding>, frames: &model::Frames, times: model::Times, frame: u64) -> Option<Content> {
+        if let Some(key) = encoding {
+            let mut encoded = vec![0; self.canvas.pixels.len()];
+            encode_pixels(&mut encoded, &self.canvas.pixels, key.encoder()?);
+            let runs = self.alpha.as_deref().map(|alpha| encode::drawn_runs(alpha, self.canvas.width));
+            let dynamic_rows = dynamic_row_ranges(&self);
+            return Some(Content::Copy(Box::new(Template { layout: self, times, encoded, dynamic_rows, runs })));
+        }
+        if let Some(graph) = &self.graph {
+            graph.draw(&mut self.canvas, &frames.columns(graph.columns()), &times, self.scale);
+        }
+        if let Some(at) = self.frame_at {
+            layout::frame_number(&mut self.canvas, at, self.tracking_64, frame);
+        }
+        let options = appearance();
+        Some(Content::Blend(Arc::new(SampledPanel {
+            pixels: encode::plane_pixels(&self.canvas, options.opacity(request.level), options.background(), self.alpha.as_deref()),
+            placement: options.placement(&self.canvas, self.scale, request.output),
+            size: (self.canvas.width as u32, self.canvas.height as u32),
+        })))
+    }
 }
 
 struct Worker {
-    frames: mpsc::SyncSender<(u64, Request)>,
-    panel: Arc<Mutex<Option<Arc<SampledPanel>>>>,
+    frames: mpsc::SyncSender<(u64, Request, Option<Encoding>)>,
+    panel: Arc<arc_swap::ArcSwapOption<Panel>>,
 }
 
 impl Worker {
     fn spawn(ctx: &'static VkContext) -> Option<Self> {
-        let (frames, input) = mpsc::sync_channel::<(u64, Request)>(1024);
-        let panel = Arc::new(Mutex::new(None));
+        let (frames, input) = mpsc::sync_channel::<(u64, Request, Option<Encoding>)>(1024);
+        let panel = Arc::new(arc_swap::ArcSwapOption::<Panel>::empty());
         let publish = Arc::clone(&panel);
         std::thread::Builder::new().name("performance-hud".into()).spawn(move || {
             let mut stats = stats::Sampler::default();
             let mut frames = model::Frames::default();
             let mut frame = 0;
-            let mut last: Option<std::time::Instant> = None;
-            while let Ok((now, request)) = input.recv() {
-                frames.frame(now, request.shown, request.made);
-                frame += 1;
-                if !enabled(request.level) {
-                    if last.take().is_some() {
-                        *publish.lock().unwrap_or_else(|error| error.into_inner()) = None;
-                        stats = stats::Sampler::default();
-                    }
+            while let Ok((now, request, encoding)) = input.recv() {
+                if request.level == Level::Off {
+                    publish.store(None);
+                    stats = stats::Sampler::default();
                     frames = model::Frames::default();
                     continue;
                 }
-                if last.is_some_and(|built| built.elapsed().as_nanos() < u128::from(REFRESH_NS)) {
+                frames.frame(now, request.shown, request.made);
+                frame += 1;
+                if publish.load().as_ref().is_some_and(|p| p.matches(request, encoding) && now.saturating_sub(p.built) < REFRESH_NS) {
                     continue;
                 }
-                last = Some(std::time::Instant::now());
                 let measurement = crate::frame::begin_hud_sample();
                 let times = frames.times();
                 let figures = stats.gather(ctx, request.output, request.pq, request.level);
-                let atlas = font::atlas_for_rows(request.output.1);
-                let mut layout = layout::lay_out(request.level, atlas, &times, &figures);
-                if let Some(graph) = &layout.graph {
-                    graph.draw(&mut layout.canvas, &frames.columns(graph.columns()), &times, layout.scale);
-                }
-                if let Some(at) = layout.frame_at {
-                    layout::frame_number(&mut layout.canvas, at, layout.tracking_64, frame);
-                }
-                let options = appearance();
-                let picture = Arc::new(SampledPanel {
-                    request,
-                    pixels: encode::plane_pixels(
-                        &layout.canvas,
-                        options.opacity(request.level),
-                        options.background(),
-                        layout.alpha.as_deref(),
-                    ),
-                    placement: options.placement(&layout.canvas, layout.scale, request.output),
-                    size: (layout.canvas.width as u32, layout.canvas.height as u32),
-                });
-                *publish.lock().unwrap_or_else(|error| error.into_inner()) = Some(picture);
+                let layout = layout::lay_out(request.level, font::atlas_for_rows(request.output.1), &times, &figures);
+                let content = layout.render(request, encoding, &frames, times, frame);
+                publish.store(content.map(|content| Arc::new(Panel { request, encoding, built: now, content })));
                 crate::frame::finish_hud_sample(measurement);
             }
         }).inspect_err(|error| tracing::warn!(%error, "performance HUD sampler unavailable")).ok()?;
         Some(Self { frames, panel })
     }
-}
-
-/// The panel painted inline, for the frames AMD shows and for a present AMD generates from.
-struct Panel {
-    level: Level,
-    output: (u32, u32),
-    layout: layout::Layout,
-    /// For a level with no panel behind it, one copy region for each stretch of a row that is drawn, placed
-    /// at the panel's margin.
-    regions: Option<Arc<[VkBufferImageCopy2]>>,
-    times: model::Times,
-    built_ns: u64,
-    encode_key: (VkFormat, Option<u32>),
-    encoded: Vec<u32>,
-    dynamic_rows: Vec<(usize, usize)>,
-    generation: u64,
 }
 
 struct BenchmarkPanel {
@@ -263,40 +289,24 @@ struct BenchmarkPanel {
     regions: Option<Arc<[VkBufferImageCopy2]>>,
 }
 
-static LANDING_HINT: Mutex<Option<Arc<BenchmarkAvailability>>> = Mutex::new(None);
+pub use pengvin_core::hud::TypingView;
 
-pub fn set_landing_hint(availability: Option<BenchmarkAvailability>) {
-    let mut hint = LANDING_HINT.lock().unwrap_or_else(|error| error.into_inner());
-    if hint.as_deref() != availability.as_ref() {
-        *hint = availability.map(Arc::new);
-    }
+#[derive(Default)]
+pub struct Status {
+    pub level: Level,
+    pub capture_toggles: u8,
+}
+
+pub type OverlayDraw = Arc<dyn Fn(&Overlay) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct FrameInput {
+    pub level: Level,
+    pub overlay: Option<OverlayDraw>,
+    pub layer: BenchmarkLayer,
 }
 
 impl BenchmarkLayer {
-    pub(crate) fn for_present() -> Self {
-        let benchmark = Self::choose(
-            pengvin_loader::script_hook::benchmark_curtain_active(),
-            results::snapshot,
-        );
-        if matches!(benchmark, Self::None)
-            && let Some(reason) = pengvin_loader::script_hook::benchmark_preparation_error()
-        {
-            return Self::PreparationError(reason);
-        }
-        if matches!(benchmark, Self::None)
-            && let Some(view) = pengvin_loader::keyboard_events::typing_view()
-        {
-            return Self::Typing(view);
-        }
-        if matches!(benchmark, Self::None)
-            && pengvin_loader::keyboard_events::IN_MENU.load(std::sync::atomic::Ordering::Acquire)
-            && let Some(hint) = LANDING_HINT.lock().unwrap_or_else(|error| error.into_inner()).clone()
-        {
-            return Self::Landing(hint);
-        }
-        benchmark
-    }
-
     fn same_picture(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Curtain, Self::Curtain) => true,
@@ -304,59 +314,30 @@ impl BenchmarkLayer {
             (Self::PreparationError(a), Self::PreparationError(b)) => Arc::ptr_eq(a, b),
             (Self::Typing(a), Self::Typing(b)) => a == b,
             (Self::Results(a, a_export, a_focus), Self::Results(b, b_export, b_focus)) => {
-                Arc::ptr_eq(a, b) && Arc::ptr_eq(a_export, b_export) && a_focus == b_focus
+                Arc::ptr_eq(a, b) && a_export == b_export && a_focus == b_focus
             }
             _ => false,
         }
     }
 }
 
-fn partial_press() -> Option<pengvin_loader::keyboard_events::PartialPressView> {
-    if pengvin_loader::keyboard_events::IN_MENU.load(std::sync::atomic::Ordering::Acquire) {
-        return None;
-    }
-    pengvin_loader::keyboard_events::partial_press_view()
-}
-
-fn draw_overlay(
-    surface: &pengvin_loader::mods::Overlay,
-    mods: bool,
-    partial: Option<&pengvin_loader::keyboard_events::PartialPressView>,
-) {
-    if mods {
-        pengvin_loader::mods::overlay(surface);
-    }
-    if let Some(view) = partial {
-        overlay::partial_press(surface, view);
-    }
-}
-
 pub(crate) struct Hud {
     worker: Option<Worker>,
     worker_refused: bool,
-    mod_images: overlay::Images,
+    mods: ModCanvas,
     worker_on: bool,
-    uploaded: Option<(Arc<SampledPanel>, Arc<NativeImage>)>,
-    held: Vec<Option<Arc<NativeImage>>>,
-    /// Separate upload/staging/held slots for mod overlays so they never overwrite or hide the F3 perf HUD.
-    mod_uploaded: Option<(Arc<SampledPanel>, Arc<NativeImage>)>,
-    mod_held: Vec<Option<Arc<NativeImage>>>,
-    mod_staging: Vec<Option<VkBufferAlloc>>,
+    perf: Layer<Weak<SampledPanel>>,
+    overlay: Layer<Weak<SampledPanel>>,
     benchmark_panel: Option<BenchmarkPanel>,
-    benchmark_uploaded: Vec<Option<(VkFormat, bool)>>,
-    /// One staging buffer a frame in flight: the present's fence says its copy is done.
-    staging: Vec<Option<VkBufferAlloc>>,
-    staging_gen: Vec<u64>,
+    benchmark_uploaded: Vec<Option<Encoding>>,
+    staging_gen: Vec<Option<u64>>,
     scratch: Vec<[u8; 3]>,
-    panel_gen: u64,
+    regions: Option<Arc<[VkBufferImageCopy2]>>,
+    built: Option<u64>,
     /// The benchmark layers' own staging, so their upload never rewrites or destroys the perf HUD's source.
     benchmark_staging: Vec<Option<VkBufferAlloc>>,
-    /// The inline painter's clock, frames and panel for the frames AMD shows.
-    started: Instant,
     frames: model::Frames,
     frame: u64,
-    panel: Option<Panel>,
-    sampler: stats::Sampler,
     /// The panel on the card for the frames AMD shows of one present. Its commands run on the queue after the
     /// present's, so the next present's copy into it waits for them with a barrier.
     shown: Option<VkBufferAlloc>,
@@ -479,10 +460,16 @@ pub(crate) struct Picture {
 }
 
 impl Picture {
-    /// The panel's colours as this picture's texels: on an HDR10 one, white at the UI white (`display.hdr_ui_white`,
-    /// else the compositor's reference white).
-    fn encoder(&self) -> Option<impl Fn([u8; 3]) -> u32 + Copy> {
-        encode::encoder(self.format, self.pq.then(|| crate::vk::hdr_settings::settings().ui_white))
+    fn output(&self) -> (u32, u32) {
+        (self.extent.width, self.extent.height)
+    }
+
+    fn encoding(&self) -> Encoding {
+        Encoding(self.format, self.pq.then(|| crate::vk::hdr_settings::settings().ui_white.to_bits()))
+    }
+
+    fn request(&self, level: Level) -> Request {
+        Request { level, output: self.output(), pq: self.pq, shown: self.shown, made: self.made }
     }
 }
 
@@ -491,173 +478,66 @@ impl Hud {
         Hud {
             worker: None,
             worker_refused: false,
-            mod_images: overlay::Images::default(),
+            mods: ModCanvas::default(),
             worker_on: false,
-            uploaded: None,
-            held: vec![None; frames_in_flight],
-            mod_uploaded: None,
-            mod_held: vec![None; frames_in_flight],
-            mod_staging: (0..frames_in_flight).map(|_| None).collect(),
+            perf: Layer::new(frames_in_flight),
+            overlay: Layer::new(frames_in_flight),
             benchmark_panel: None,
             benchmark_uploaded: vec![None; frames_in_flight],
-            staging: (0..frames_in_flight).map(|_| None).collect(),
-            staging_gen: vec![0; frames_in_flight],
+            staging_gen: vec![None; frames_in_flight],
             scratch: Vec::new(),
-            panel_gen: 0,
+            regions: None,
+            built: None,
             benchmark_staging: (0..frames_in_flight).map(|_| None).collect(),
-            started: Instant::now(),
             frames: model::Frames::default(),
             frame: 0,
-            panel: None,
-            sampler: stats::Sampler::default(),
             shown: None,
             mod_shown: None,
         }
     }
 
-    /// One presented frame: samples the F3 performance HUD panel on the worker, uploads it and hands it to the
-    /// composer as a plane. Dedicated strictly to the performance HUD; mod overlays use [`Self::prepare_mod_overlay`].
-    pub(crate) fn prepare(
-        &mut self,
-        ctx: &'static VkContext,
-        cmd: VkCommandBuffer,
-        slot: usize,
-        picture: &Picture,
-        layer: &BenchmarkLayer,
-        level: Level,
-    ) -> Option<Plane<'_>> {
-        self.held[slot] = None;
-        let request = Request {
-            level,
-            output: (picture.extent.width, picture.extent.height),
-            pq: picture.pq,
-            shown: picture.shown,
-            made: picture.made,
-        };
-        let enabled = enabled(level);
-        if enabled && self.worker.is_none() && !self.worker_refused {
+    fn sample(&mut self, ctx: &'static VkContext, now: u64, request: Request, encoding: Option<Encoding>) -> Option<Arc<Panel>> {
+        let on = enabled(request.level);
+        if !on && !self.worker_on {
+            return None;
+        }
+        if self.worker.is_none() && !self.worker_refused {
             self.worker = Worker::spawn(ctx);
             self.worker_refused = self.worker.is_none();
         }
-        // Off costs nothing per present: the worker hears only the frame that turns it off.
-        let was_on = std::mem::replace(&mut self.worker_on, enabled);
-        if let Some(worker) = self.worker.as_ref()
-            && (enabled || was_on)
-            && worker.frames.try_send((crate::frame::monotonic_ns(), request)).is_err()
-            && !enabled
-        {
-            // The worker missed the frame that turns it off: send it again next present.
-            self.worker_on = true;
-        }
-        if !enabled || !matches!(layer, BenchmarkLayer::None) {
-            return None;
-        }
-        let ready = self
-            .worker
-            .as_ref()?
-            .panel
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .filter(|panel| panel.request.same_surface(request))
-            .cloned()?;
-        self.benchmark_panel = None;
-        if self.uploaded.as_ref().is_none_or(|(panel, _)| !Arc::ptr_eq(panel, &ready)) {
-            self.benchmark_uploaded[slot] = None;
-            let image = Self::upload_panel(ctx, cmd, &mut self.staging[slot], &self.uploaded, &ready, "performance HUD")?;
-            self.uploaded = Some((ready, image));
-        }
-        let (panel, image) = self.uploaded.as_ref()?;
-        self.held[slot] = Some(Arc::clone(image));
-        Some(Plane { image, space: crate::vk::compose::Space::Srgb, source: None, placement: Some(panel.placement), key: None })
+        let worker = self.worker.as_ref()?;
+        let frame = if on { request } else { Request { level: Level::Off, ..request } };
+        let missed = worker.frames.try_send((now, frame, encoding)).is_err();
+        self.worker_on = on || missed;
+        worker.panel.load_full().filter(|p| on && p.matches(request, encoding))
     }
 
-    /// Renders and uploads the mod overlay plane for this frame independently of the F3 performance HUD.
-    pub(crate) fn prepare_mod_overlay(
-        &mut self,
-        ctx: &'static VkContext,
-        cmd: VkCommandBuffer,
-        slot: usize,
-        picture: &Picture,
-        layer: &BenchmarkLayer,
-    ) -> Option<Plane<'_>> {
-        self.mod_held[slot] = None;
-        let (mods, partial) = (pengvin_loader::mods::has_overlay(), partial_press());
-        if !matches!(layer, BenchmarkLayer::None) || (!mods && partial.is_none()) {
-            return None;
-        }
-        let request = Request {
-            level: Level::Off,
-            output: (picture.extent.width, picture.extent.height),
-            pq: picture.pq,
-            shown: picture.shown,
-            made: picture.made,
+    pub(crate) fn prepare(&mut self, pass: Pass, picture: &Picture, layer: &BenchmarkLayer, level: Level) {
+        let ready = self.sample(pass.ctx, crate::frame::monotonic_ns(), picture.request(level), None);
+        let panel = match (layer, ready.as_deref().map(|p| &p.content)) {
+            (BenchmarkLayer::None, Some(Content::Blend(panel))) => Some(panel),
+            _ => None,
         };
-        let ready =
-            overlay::render(request, &mut self.mod_images, |surface| draw_overlay(surface, mods, partial.as_ref())).map(Arc::new)?;
-        if self.mod_uploaded.as_ref().is_none_or(|(panel, _)| !Arc::ptr_eq(panel, &ready)) {
-            let image = Self::upload_panel(ctx, cmd, &mut self.mod_staging[slot], &self.mod_uploaded, &ready, "mod overlay")?;
-            self.mod_uploaded = Some((ready, image));
-        }
-        let (panel, image) = self.mod_uploaded.as_ref()?;
-        self.mod_held[slot] = Some(Arc::clone(image));
-        Some(Plane { image, space: crate::vk::compose::Space::Srgb, source: None, placement: Some(panel.placement), key: None })
+        self.staging_gen[pass.slot] = None;
+        self.perf.panel(pass, panel);
     }
 
-    /// The F3 performance HUD plane prepared for `slot`, if [`Self::prepare`] produced one on this present.
-    pub(crate) fn perf_plane(&self, slot: usize) -> Option<Plane<'_>> {
-        self.held.get(slot)?.as_ref()?;
-        let (panel, image) = self.uploaded.as_ref()?;
-        Some(Plane { image, space: crate::vk::compose::Space::Srgb, source: None, placement: Some(panel.placement), key: None })
+    pub(crate) fn prepare_mod_overlay(&mut self, pass: Pass, picture: &Picture, layer: &BenchmarkLayer, input: &FrameInput) {
+        let output = picture.output();
+        let panel = input.overlay.as_deref().filter(|_| matches!(layer, BenchmarkLayer::None))
+            .and_then(|draw| self.mods.render(output, draw))
+            .map(|frame| Arc::new(SampledPanel::from_frame(frame, output)));
+        self.overlay.panel(pass, panel.as_ref());
     }
 
-    /// The mod overlay plane prepared for `slot`, if [`Self::prepare_mod_overlay`] produced one on this present.
-    pub(crate) fn mod_overlay_plane(&self, slot: usize) -> Option<Plane<'_>> {
-        self.mod_held.get(slot)?.as_ref()?;
-        let (panel, image) = self.mod_uploaded.as_ref()?;
-        Some(Plane { image, space: crate::vk::compose::Space::Srgb, source: None, placement: Some(panel.placement), key: None })
-    }
-
-    fn upload_panel(
-        ctx: &'static VkContext,
-        cmd: VkCommandBuffer,
-        staging: &mut Option<VkBufferAlloc>,
-        uploaded: &Option<(Arc<SampledPanel>, Arc<NativeImage>)>,
-        panel: &SampledPanel,
-        label: &str,
-    ) -> Option<Arc<NativeImage>> {
-        let buffer = Self::buffer(ctx, staging, panel.pixels.len() as u64 * 4)?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(panel.pixels.as_ptr().cast::<u8>(), buffer.mapped, panel.pixels.len() * 4);
-        }
-        let (width, height) = panel.size;
-        let (image, previous) = if let Some((_, image)) = uploaded
-            && (image.desc.width, image.desc.height) == panel.size
-        {
-            (Arc::clone(image), VK_IMAGE_LAYOUT_GENERAL)
-        } else {
-            let made = NativeImage::create(ctx, NativeImageDesc::tex2d(28, width, height, 1))
-                .inspect_err(|error| tracing::warn!(%error, "{label} image unavailable")).ok()?;
-            (Arc::new(made), VK_IMAGE_LAYOUT_UNDEFINED)
-        };
-        let to_transfer = |old, new, src_stage, src_access, dst_stage, dst_access| {
-            crate::vk::retile::cmd_transition_image(ctx, cmd, image.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                old, new, src_stage, src_access, dst_stage, dst_access);
-        };
-        to_transfer(previous, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        record_copy(ctx, cmd, buffer.buffer, image.image, (0, 0), VkExtent2D { width, height });
-        to_transfer(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        Some(image)
+    pub(crate) fn planes(&self) -> (Option<Plane<'_>>, Option<Plane<'_>>) {
+        (self.perf.plane(), self.overlay.plane())
     }
 
     /// One presented frame: records the mod overlay and performance HUD copies into `cmd`, which the caller has
     /// left with the image ready to present. The slot's fence must have been waited for.
-    pub(crate) fn record(&mut self, ctx: &VkContext, cmd: VkCommandBuffer, slot: usize, picture: &Picture) {
-        let (mod_overlay, perf_hud) = self.paint(ctx, slot, picture);
+    pub(crate) fn record(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, slot: usize, picture: &Picture, input: &FrameInput) {
+        let (mod_overlay, perf_hud) = self.paint(ctx, slot, picture, input);
         let output = (picture.extent.width, picture.extent.height);
         for painted in mod_overlay.into_iter().chain(perf_hud) {
             if let Some(at) = painted.place.at(painted.size, output) {
@@ -668,15 +548,15 @@ impl Hud {
 
     /// One presented frame whose shown frames AMD draws later on the same queue: records each panel's copy into
     /// its device-local buffer in `cmd`, for `copy` onto each of them. The slot's fence must have been waited for.
-    pub(crate) fn record_held(&mut self, ctx: &VkContext, cmd: VkCommandBuffer, slot: usize, picture: &Picture) -> HeldPanels {
-        let (mod_painted, perf_painted) = self.paint(ctx, slot, picture);
+    pub(crate) fn record_held(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, slot: usize, picture: &Picture, input: &FrameInput) -> HeldPanels {
+        let (mod_painted, perf_painted) = self.paint(ctx, slot, picture, input);
         let mod_overlay = mod_painted.and_then(|p| Self::copy_to_held(ctx, cmd, &mut self.mod_shown, p, "mod overlay"));
         let perf_hud = perf_painted.and_then(|p| Self::copy_to_held(ctx, cmd, &mut self.shown, p, "performance HUD"));
         HeldPanels { mod_overlay, perf_hud }
     }
 
     fn copy_to_held(
-        ctx: &VkContext,
+        ctx: &'static VkContext,
         cmd: VkCommandBuffer,
         shown: &mut Option<VkBufferAlloc>,
         painted: Painted,
@@ -688,7 +568,7 @@ impl Hud {
             if let Some(small) = shown.take() {
                 // AMD's frames of earlier presents may still read it; a bigger panel is rare (a new level or size).
                 let _ = ctx.graphics_queue().wait_idle(ctx);
-                ctx.destroy_buffer_alloc(small);
+                drop(small);
             }
             let made = ctx.create_buffer(
                 bytes,
@@ -706,27 +586,9 @@ impl Hud {
         }
         let held = shown.as_ref()?.buffer;
         let barrier = |src_stage, src_access, dst_stage, dst_access| {
-            let memory = VkMemoryBarrier2 {
-                sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                pNext: std::ptr::null(),
-                srcStageMask: src_stage,
-                srcAccessMask: src_access,
-                dstStageMask: dst_stage,
-                dstAccessMask: dst_access,
-            };
-            let info = VkDependencyInfo {
-                sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                pNext: std::ptr::null(),
-                dependencyFlags: 0,
-                memoryBarrierCount: 1,
-                pMemoryBarriers: &memory,
-                bufferMemoryBarrierCount: 0,
-                pBufferMemoryBarriers: std::ptr::null(),
-                imageMemoryBarrierCount: 0,
-                pImageMemoryBarriers: std::ptr::null(),
-            };
+            let memory = VkMemoryBarrier2::between((src_stage, src_access), (dst_stage, dst_access));
             // SAFETY: a barrier in a command buffer being recorded.
-            unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &info) };
+            unsafe { ctx.barriers(cmd, &[memory], &[], &[]) };
         };
         // The frames AMD showed of the last present read `held` via vkCmdCopyBufferToImage on this queue.
         barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -739,97 +601,50 @@ impl Hud {
 
     /// Counts the frame and paints both the mod overlay (if active) and the F3 performance HUD (if enabled)
     /// into their own staging buffers for `slot`.
-    fn paint(&mut self, ctx: &VkContext, slot: usize, picture: &Picture) -> (Option<Painted>, Option<Painted>) {
-        let now = self.started.elapsed().as_nanos() as u64;
+    fn paint(&mut self, ctx: &'static VkContext, slot: usize, picture: &Picture, input: &FrameInput) -> (Option<Painted>, Option<Painted>) {
+        let now = crate::frame::monotonic_ns();
         self.frames.frame(now, picture.shown, picture.made);
         self.frame += 1;
-        let level = pengvin_core::hud::level();
-        let mod_overlay = self.paint_mod_overlay(ctx, slot, picture);
-        let perf_hud = self.paint_perf(ctx, slot, picture, level, now);
+        let encoding = picture.encoding();
+        let panel = self.sample(ctx, now, picture.request(input.level), Some(encoding));
+        let mod_overlay = input.overlay.as_deref().and_then(|draw| self.paint_mod_overlay(ctx, slot, picture, draw));
+        let perf_hud = panel.and_then(|p| self.paint_perf(ctx, slot, &p, encoding));
         (mod_overlay, perf_hud)
     }
 
-    fn paint_mod_overlay(&mut self, ctx: &VkContext, slot: usize, picture: &Picture) -> Option<Painted> {
-        let (mods, partial) = (pengvin_loader::mods::has_overlay(), partial_press());
-        if !mods && partial.is_none() {
-            return None;
-        }
-        let output = (picture.extent.width, picture.extent.height);
-        let request = Request { level: Level::Off, output, pq: picture.pq, shown: picture.shown, made: picture.made };
-        let panel = overlay::render(request, &mut self.mod_images, |surface| draw_overlay(surface, mods, partial.as_ref()))?;
+    fn paint_mod_overlay(&mut self, ctx: &'static VkContext, slot: usize, picture: &Picture, draw: impl FnOnce(&Overlay)) -> Option<Painted> {
+        let panel = self.mods.render(picture.output(), draw)?;
         let bytes = panel.pixels.len() as u64 * 4;
-        let buffer = Self::buffer(ctx, self.mod_staging.get_mut(slot)?, bytes)?;
+        let buffer = Self::buffer(ctx, self.overlay.staging(slot)?, bytes, "mod overlay")?;
         // SAFETY: the slot fence has completed and the staging allocation holds the whole crop.
         let dest = unsafe { std::slice::from_raw_parts_mut(buffer.mapped.cast::<u32>(), panel.pixels.len()) };
-        overlay::for_copy(&panel, picture.format, buffer.buffer, dest)
+        overlay::for_copy(&panel, picture.encoding(), buffer.buffer, dest)
     }
 
-    fn paint_perf(&mut self, ctx: &VkContext, slot: usize, picture: &Picture, level: Level, now: u64) -> Option<Painted> {
-        if level == Level::Off {
-            self.panel = None;
-            return None;
+    fn paint_perf(&mut self, ctx: &'static VkContext, slot: usize, ready: &Panel, encoding: Encoding) -> Option<Painted> {
+        let Content::Copy(panel) = &ready.content else { return None };
+        let encode = encoding.encoder()?;
+        let output = ready.request.output;
+        if self.built != Some(ready.built) {
+            self.built = Some(ready.built);
+            self.regions = panel.runs.as_ref().map(|runs| run_regions(runs, panel.layout.canvas.width as u32).into());
         }
-        let encode = picture.encoder()?;
-        let encode_key = (
-            picture.format,
-            picture.pq.then(|| crate::vk::hdr_settings::settings().ui_white.to_bits()),
-        );
-        let output = (picture.extent.width, picture.extent.height);
-        if self.panel.as_ref().is_none_or(|p| p.level != level || p.output != output || now - p.built_ns >= REFRESH_NS) {
-            let times = self.frames.times();
-            let stats = self.sampler.gather(ctx, output, picture.pq, level);
-            let layout = layout::lay_out(level, font::atlas_for_rows(output.1), &times, &stats);
-            // Built with the panel, a few times a second, not for each frame it is copied onto.
-            let regions = layout.alpha.as_deref().map(|alpha| {
-                let runs = encode::drawn_runs(alpha, layout.canvas.width);
-                run_regions(&runs, layout.canvas.width as u32).into()
-            });
-            let dynamic_rows = dynamic_row_ranges(&layout);
-            let mut encoded = self.panel.take().map(|p| p.encoded).unwrap_or_default();
-            encoded.resize(layout.canvas.pixels.len(), 0);
-            encode_pixels(&mut encoded, &layout.canvas.pixels, encode);
-            self.panel_gen += 1;
-            self.panel = Some(Panel {
-                level,
-                output,
-                layout,
-                regions,
-                times,
-                built_ns: now,
-                encode_key,
-                encoded,
-                dynamic_rows,
-                generation: self.panel_gen,
-            });
-        } else if let Some(panel) = self.panel.as_mut()
-            && panel.encode_key != encode_key
-        {
-            panel.encoded.resize(panel.layout.canvas.pixels.len(), 0);
-            encode_pixels(&mut panel.encoded, &panel.layout.canvas.pixels, encode);
-            panel.encode_key = encode_key;
-            self.panel_gen += 1;
-            panel.generation = self.panel_gen;
-        }
-        let panel = self.panel.as_ref()?;
-
         let still = &panel.layout.canvas;
         let place = Place::Corner { corner: appearance().look.corner, margin: panel_margin(panel.layout.scale) };
         let (width, height) = (still.width as u32, still.height as u32);
         place.at(VkExtent2D { width, height }, output)?; // the picture cannot hold this level
 
         let bytes = u64::from(width) * u64::from(height) * 4;
-        let store = Self::upload_store(&mut self.staging, &mut self.benchmark_staging, slot, &BenchmarkLayer::None)?;
+        let store = self.perf.staging(slot)?;
         let prev_mapped = store.as_ref().map(|b| b.mapped);
-        let buffer = Self::buffer(ctx, store, bytes)?;
+        let buffer = Self::buffer(ctx, store, bytes, "performance HUD")?;
         let buffer_recreated = prev_mapped != Some(buffer.mapped);
         // SAFETY: the buffer is mapped, host coherent and at least `bytes` long, and the card is
         // done with it: its slot's fence was waited for.
         let texels = unsafe { std::slice::from_raw_parts_mut(buffer.mapped.cast::<u32>(), still.pixels.len()) };
-        if buffer_recreated || self.staging_gen.get(slot).copied().unwrap_or(0) != panel.generation {
+        if buffer_recreated || self.staging_gen[slot] != self.built {
             texels.copy_from_slice(&panel.encoded);
-            if let Some(slot_gen) = self.staging_gen.get_mut(slot) {
-                *slot_gen = panel.generation;
-            }
+            self.staging_gen[slot] = self.built;
         }
         if !panel.dynamic_rows.is_empty() {
             if self.scratch.len() != still.pixels.len() {
@@ -849,12 +664,7 @@ impl Hud {
                 atlas: still.atlas,
                 surface: None,
             };
-            if let Some(graph) = &panel.layout.graph {
-                graph.draw(&mut canvas, &self.frames.columns(graph.columns()), &panel.times, panel.layout.scale);
-            }
-            if let Some(at) = panel.layout.frame_at {
-                layout::frame_number(&mut canvas, at, panel.layout.tracking_64, self.frame);
-            }
+            panel.layout.live(&mut canvas, &self.frames, &panel.times, self.frame);
             self.scratch = canvas.pixels;
             for &(y0, y1) in &panel.dynamic_rows {
                 let start = y0 * row_w;
@@ -862,12 +672,12 @@ impl Hud {
                 encode_pixels(&mut texels[start..end], &self.scratch[start..end], encode);
             }
         }
-        Some(Painted { buffer: buffer.buffer, place, size: VkExtent2D { width, height }, regions: panel.regions.clone() })
+        Some(Painted { buffer: buffer.buffer, place, size: VkExtent2D { width, height }, regions: self.regions.clone() })
     }
 
     pub(crate) fn record_benchmark(
         &mut self,
-        ctx: &VkContext,
+        ctx: &'static VkContext,
         cmd: VkCommandBuffer,
         slot: usize,
         picture: &Picture,
@@ -876,7 +686,8 @@ impl Hud {
         if matches!(layer, BenchmarkLayer::None) {
             return false;
         }
-        let Some(encode) = picture.encoder() else {
+        let encoding = picture.encoding();
+        let Some(encode) = encoding.encoder() else {
             return false;
         };
         let output = (picture.extent.width, picture.extent.height);
@@ -915,14 +726,13 @@ impl Hud {
         let panel = self.benchmark_panel.as_ref().unwrap();
         let canvas = &panel.canvas;
         let bytes = canvas.pixels.len() as u64 * 4;
-        let store = Self::upload_store(&mut self.staging, &mut self.benchmark_staging, slot, &panel.layer);
+        let store = self.benchmark_staging.get_mut(slot);
         let Some(store) = store else {
             return false;
         };
-        let Some(buffer) = Self::buffer(ctx, store, bytes) else {
+        let Some(buffer) = Self::buffer(ctx, store, bytes, "performance HUD") else {
             return false;
         };
-        let encoding = (picture.format, picture.pq);
         if self.benchmark_uploaded[slot] != Some(encoding) {
             upload(buffer, canvas, encode);
             self.benchmark_uploaded[slot] = Some(encoding);
@@ -951,27 +761,14 @@ impl Hud {
         matches!(panel.layer, BenchmarkLayer::Curtain)
     }
 
-    /// The staging slot a picture painted through this layer uploads from. A benchmark layer has its own
-    /// buffers: its canvas may be bigger than the perf HUD's, and its upload runs in the same command buffer.
-    fn upload_store<'a>(
-        staging: &'a mut [Option<VkBufferAlloc>],
-        benchmark_staging: &'a mut [Option<VkBufferAlloc>],
-        slot: usize,
-        layer: &BenchmarkLayer,
-    ) -> Option<&'a mut Option<VkBufferAlloc>> {
-        let buffers = if matches!(layer, BenchmarkLayer::None) { staging } else { benchmark_staging };
-        buffers.get_mut(slot)
-    }
-
     fn buffer<'a>(
-        ctx: &VkContext,
+        ctx: &'static VkContext,
         held: &'a mut Option<VkBufferAlloc>,
         bytes: u64,
+        label: &str,
     ) -> Option<&'a VkBufferAlloc> {
         if held.as_ref().is_none_or(|b| b.size < bytes) {
-            if let Some(small) = held.take() {
-                ctx.destroy_buffer_alloc(small);
-            }
+            *held = None;
             let made = ctx.create_buffer(
                 bytes,
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -981,7 +778,7 @@ impl Hud {
             match made {
                 Ok(buffer) => *held = Some(buffer),
                 Err(e) => {
-                    tracing::warn!("performance HUD: no staging buffer: {e}");
+                    tracing::warn!("{label}: no staging buffer: {e}");
                     return None;
                 }
             }
@@ -990,32 +787,17 @@ impl Hud {
     }
 
     /// The card must be idle.
-    pub(crate) fn destroy(&mut self, ctx: &VkContext) {
-        self.held.fill(None);
-        self.uploaded = None;
-        self.mod_held.fill(None);
-        self.mod_uploaded = None;
-        for held in self
-            .staging
-            .iter_mut()
-            .chain(self.mod_staging.iter_mut())
-            .chain(self.benchmark_staging.iter_mut())
-        {
-            if let Some(buffer) = held.take() {
-                ctx.destroy_buffer_alloc(buffer);
-            }
-        }
-        if let Some(buffer) = self.shown.take() {
-            ctx.destroy_buffer_alloc(buffer);
-        }
-        if let Some(buffer) = self.mod_shown.take() {
-            ctx.destroy_buffer_alloc(buffer);
-        }
+    pub(crate) fn destroy(&mut self) {
+        self.perf.destroy();
+        self.overlay.destroy();
+        self.benchmark_staging.clear();
+        self.shown = None;
+        self.mod_shown = None;
     }
 
     pub(crate) fn invalidate_upload(&mut self) {
-        self.uploaded = None;
-        self.mod_uploaded = None;
+        self.perf.invalidate();
+        self.overlay.invalidate();
     }
 }
 
@@ -1078,6 +860,47 @@ pub(crate) fn copy(
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
         VK_ACCESS_2_MEMORY_READ_BIT,
     );
+}
+
+/// Records in `cmd` the upload of a `width` by `height` picture of DXGI `format` from `pixels`, through `staging`, into `current`
+/// when it has that size and else into a new image; the image is left to be sampled, in `GENERAL`. The staging is one frame
+/// slot's own and that slot's fence has been waited for, so no earlier copy still reads it. Whoever replaces `current` keeps it
+/// until the frames that sample it are done.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_layer(
+    ctx: &'static VkContext,
+    cmd: VkCommandBuffer,
+    staging: &mut Option<VkBufferAlloc>,
+    current: Option<&Arc<NativeImage>>,
+    format: u32,
+    (width, height): (u32, u32),
+    pixels: &[u8],
+    label: &str,
+) -> Option<Arc<NativeImage>> {
+    let buffer = Hud::buffer(ctx, staging, pixels.len() as u64, label)?;
+    // SAFETY: `Hud::buffer` gave a mapped buffer of at least `pixels.len()` bytes that nothing else reads.
+    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), buffer.mapped, pixels.len()) };
+    let (image, previous) = match current {
+        Some(image) if (image.desc.width, image.desc.height) == (width, height) => (Arc::clone(image), VK_IMAGE_LAYOUT_GENERAL),
+        _ => {
+            let made = NativeImage::create(ctx, NativeImageDesc::tex2d(format, width, height, 1))
+                .inspect_err(|error| tracing::warn!(%error, "{label}: image unavailable"))
+                .ok()?;
+            (Arc::new(made), VK_IMAGE_LAYOUT_UNDEFINED)
+        }
+    };
+    let to = |old, new, src_stage, src_access, dst_stage, dst_access| {
+        crate::vk::retile::cmd_transition_image(ctx, cmd, image.image, VK_IMAGE_ASPECT_COLOR_BIT,
+            old, new, src_stage, src_access, dst_stage, dst_access);
+    };
+    to(previous, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    record_copy(ctx, cmd, buffer.buffer, image.image, (0, 0), VkExtent2D { width, height });
+    to(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    Some(image)
 }
 
 fn record_copy(
@@ -1146,16 +969,11 @@ fn copies(
 fn region(buffer_offset: u64, row_length: u32, offset: (u32, u32), size: VkExtent2D) -> VkBufferImageCopy2 {
     VkBufferImageCopy2 {
         sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-        pNext: std::ptr::null(),
+        pNext: None,
         bufferOffset: buffer_offset,
         bufferRowLength: row_length,
         bufferImageHeight: 0,
-        imageSubresource: VkImageSubresourceLayers {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            mipLevel: 0,
-            baseArrayLayer: 0,
-            layerCount: 1,
-        },
+        imageSubresource: VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0),
         imageOffset: VkOffset3D {
             x: offset.0 as i32,
             y: offset.1 as i32,
@@ -1220,17 +1038,8 @@ fn block_regions(runs: &[Run], width: u32) -> Vec<VkBufferImageCopy2> {
 }
 
 fn record_copies(ctx: &VkContext, cmd: VkCommandBuffer, buffer: VkBuffer, image: VkImage, regions: &[VkBufferImageCopy2]) {
-    let info = VkCopyBufferToImageInfo2 {
-        sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-        pNext: std::ptr::null(),
-        srcBuffer: buffer,
-        dstImage: image,
-        dstImageLayout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        regionCount: regions.len() as u32,
-        pRegions: regions.as_ptr(),
-    };
     // SAFETY: outside a render pass, the buffer holds the regions and the regions are inside the image.
-    unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &info) };
+    unsafe { ctx.buffer_to_image(cmd, buffer, (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), &regions) };
 }
 
 #[cfg(test)]
@@ -1260,7 +1069,7 @@ mod tests {
             .collect();
         assert_eq!(seen, [(2, 0, 3, 2, 8, 10), (7, 1, 1, 1, 68, 10), (2, 3, 3, 1, 128, 10)]);
 
-        let view = pengvin_loader::keyboard_events::TypingView { word: "GLUTES", typed: 2, lowering: false, waiting: false };
+        let view = TypingView { word: "GLUTES", typed: 2, lowering: false, waiting: false };
         let (canvas, alpha) = layout::typing_panel((2560, 1440), view);
         let runs = encode::drawn_runs(&alpha, canvas.width);
         let blocks = block_regions(&runs, canvas.width as u32);
@@ -1270,45 +1079,17 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_layer_stages_its_pixels_apart_from_the_performance_hud_slot() {
-        // Arrange: the two stores a single present slot uses.
-        let mut hud = Hud::new(2);
-        // Act: ask for the same slot as the perf HUD and as a benchmark layer.
-        let performance = std::ptr::from_mut(
-            Hud::upload_store(&mut hud.staging, &mut hud.benchmark_staging, 0, &BenchmarkLayer::None).unwrap(),
-        );
-        let benchmark = std::ptr::from_mut(
-            Hud::upload_store(&mut hud.staging, &mut hud.benchmark_staging, 0, &BenchmarkLayer::Curtain).unwrap(),
-        );
-        // Assert: distinct buffers, so the benchmark upload cannot destroy or rewrite the perf HUD's copy source.
-        assert_ne!(
-            performance, benchmark,
-            "the benchmark layer shares the performance HUD's staging slot"
-        );
-    }
-
-    #[test]
     fn mod_overlay_and_performance_hud_do_not_suppress_each_other() {
-        // Arrange: a HUD with 2 in-flight slots, a mod overlay panel, and a performance HUD panel.
         let mut hud = Hud::new(2);
-        let perf_staging = std::ptr::from_mut(&mut hud.staging[0]);
-        let mod_staging = std::ptr::from_mut(&mut hud.mod_staging[0]);
-        let bench_staging = std::ptr::from_mut(&mut hud.benchmark_staging[0]);
-        assert_ne!(perf_staging, mod_staging, "mod overlay must not share perf HUD staging slot");
-        assert_ne!(mod_staging, bench_staging, "mod overlay must not share benchmark staging slot");
-        assert_eq!(hud.held.len(), 2);
-        assert_eq!(hud.mod_held.len(), 2);
-
         let output = (1920, 1080);
-        let request = Request { level: Level::Fps, output, pq: false, shown: None, made: None };
-        let mod_panel = overlay::render(request, &mut hud.mod_images, |d| unsafe {
+        let mod_panel = hud.mods.render(output, |d| unsafe {
             (d.rect)(d.ctx, 40.0, 40.0, 20.0, 10.0, 1.0, 0.0, 0.0, 1.0, 0.0);
         })
         .expect("mod overlay renders a panel");
         let mut mod_pixels = vec![0u32; mod_panel.pixels.len()];
         let mod_painted = overlay::for_copy(
             &mod_panel,
-            VK_FORMAT_R8G8B8A8_UNORM,
+            Encoding(VK_FORMAT_R8G8B8A8_UNORM, None),
             101,
             &mut mod_pixels,
         )

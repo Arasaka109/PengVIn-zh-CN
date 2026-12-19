@@ -221,7 +221,7 @@ fn watcher() -> Option<&'static Watcher> {
     WATCHER
         .get_or_init(|| {
             let vk = backend::get()?;
-            let wake = vk.create_timeline_semaphore(0)?;
+            let wake = vk.ctx.create_timeline_semaphore(0).ok()?;
             match pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Present, "pengvin-fences", 0, watch_loop) {
                 Ok(handle) => {
                     // SAFETY: `stop_watcher_at_exit` has C linkage and joins the watcher thread
@@ -240,7 +240,7 @@ fn watcher() -> Option<&'static Watcher> {
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not start the fence watcher");
-                    vk.destroy_semaphore(wake);
+                    vk.ctx.destroy_semaphore(wake);
                     None
                 }
             }
@@ -325,7 +325,7 @@ fn watch_loop() {
         };
         drop(finished);
         for sem in retired {
-            vk.destroy_semaphore(sem);
+            vk.ctx.destroy_semaphore(sem);
         }
         if w.stopping.load(Ordering::Acquire) {
             break;
@@ -365,15 +365,15 @@ pub(crate) extern "win64" fn create(
         return object::S_FALSE;
     }
     let sem = match backend::get() {
-        Some(vk) => match vk.create_timeline_semaphore(initial) {
-            Some(s) => s,
-            None => return E_OUTOFMEMORY,
+        Some(vk) => match vk.ctx.create_timeline_semaphore(initial) {
+            Ok(s) => s,
+            Err(_) => return E_OUTOFMEMORY,
         },
         None => VK_NULL_HANDLE,
     };
     let Some(at) = FENCE_ARENA.alloc(FENCE_SLOT, FENCE_SLOT) else {
         if let Some(vk) = backend::get() {
-            vk.destroy_semaphore(sem);
+            vk.ctx.destroy_semaphore(sem);
         }
         return E_OUTOFMEMORY;
     };
@@ -429,7 +429,7 @@ extern "win64" fn fence_release(this: This) -> u32 {
             if let Some(sem) = sem
                 && let Some(vk) = backend::get()
             {
-                vk.destroy_semaphore(sem);
+                vk.ctx.destroy_semaphore(sem);
             }
         }
     }

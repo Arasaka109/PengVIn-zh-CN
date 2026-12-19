@@ -18,8 +18,6 @@ pub struct FitCtl {
     pub lo: f32,
 }
 
-pub const FIT_LO: f32 = -6.0;
-pub const FIT_HI: f32 = 10.0;
 /// Groups from `AXIAL_START` onward stretch along the bone's own axis rather than radially outward.
 pub const AXIAL_START: usize = 6;
 
@@ -224,59 +222,9 @@ impl Values {
         self.0.iter().any(|&v| v != 0.0)
     }
 
-    pub fn set(&mut self, i: usize, v: f32) -> bool {
-        let Some(c) = FIT_CTLS.get(i) else { return false };
-        if !v.is_finite() {
-            return false;
-        }
-        let cl = v.clamp(c.lo, FIT_HI);
-        let changed = self.0[i] != cl;
-        self.0[i] = cl;
-        changed
-    }
-
     pub fn metres(&self, i: usize) -> f32 {
         self.0.get(i).copied().unwrap_or(0.0) * 0.01
     }
-}
-
-pub fn find(key: &str) -> Option<usize> {
-    FIT_CTLS.iter().position(|c| c.key == key)
-}
-
-pub fn file_name(model: u64) -> String {
-    format!("villain-wear-fit-{model:016x}.txt")
-}
-
-pub fn to_text(v: &Values) -> String {
-    let mut s = String::from("# Villain Wear clothes fit (cm) (Modmee v0.37.1, GPL-3.0)\n");
-    for (i, c) in FIT_CTLS.iter().enumerate() {
-        if v.0[i] != 0.0 {
-            s.push_str(&format!("fit {} {:.2}\n", c.key, v.0[i]));
-        }
-    }
-    s
-}
-
-pub fn from_text(text: &str) -> (Values, usize) {
-    let mut v = Values::default();
-    let mut bad = 0;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() == 3 && parts[0] == "fit" {
-            if let (Some(i), Ok(val)) = (find(parts[1]), parts[2].parse::<f32>()) {
-                if v.set(i, val) || val == 0.0 {
-                    continue;
-                }
-            }
-        }
-        bad += 1;
-    }
-    (v, bad)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -348,17 +296,6 @@ mod tests {
         assert!((lift - 0.10).abs() < 1e-5);
         // Clamped to leg slack
         assert!((standing_hip_lift_m(1.25, 1.0, 0.12, false) - 0.12).abs() < 1e-5);
-    }
-
-    #[test]
-    fn file_round_trip() {
-        let mut v = Values::default();
-        v.set(find("chest").unwrap(), 3.5);
-        v.set(find("arms").unwrap(), 2.0);
-        let txt = to_text(&v);
-        let (back, bad) = from_text(&txt);
-        assert_eq!(bad, 0);
-        assert_eq!(back, v);
     }
 
     fn slot(t: [f32; 3]) -> [f32; 12] {
@@ -504,50 +441,5 @@ mod tests {
         for (name, got, want) in cases {
             assert!((got - want).abs() < 1e-5, "{name}: {got}");
         }
-    }
-
-    #[test]
-    fn values_clamp_per_control_and_reject_non_finite() {
-        let mut v = Values::default();
-        let chest = find("chest").unwrap();
-        let arms = find("arms").unwrap();
-        assert!(v.set(chest, 50.0));
-        assert_eq!(v.0[chest], FIT_HI);
-        assert!(v.set(chest, -50.0));
-        assert_eq!(v.0[chest], FIT_LO);
-        assert!(!v.set(chest, -50.0), "same clamped value is not a change");
-        assert!(!v.set(arms, -3.0), "length sliders cannot go below zero");
-        assert_eq!(v.0[arms], 0.0);
-        assert!(!v.set(chest, f32::NAN));
-        assert_eq!(v.0[chest], FIT_LO);
-        assert!(!v.set(N, 1.0), "out-of-range index");
-        assert!(v.any());
-        assert!((v.metres(chest) - -0.06).abs() < 1e-6);
-        assert_eq!(v.metres(N), 0.0);
-        assert!(!Values::default().any());
-    }
-
-    #[test]
-    fn fit_file_parse_clamps_skips_comments_and_counts_bad_lines() {
-        let text = "# header\n\nfit chest 3.5 # trailing\nfit waist 99\nfit nope 1\nfit hips abc\nfit hips\nbogus chest 1\nfit legs 0\n";
-        let (v, bad) = from_text(text);
-        assert_eq!(v.0[find("chest").unwrap()], 3.5);
-        assert_eq!(v.0[find("waist").unwrap()], FIT_HI);
-        assert_eq!(v.0[find("hips").unwrap()], 0.0);
-        assert_eq!(v.0[find("legs").unwrap()], 0.0);
-        assert_eq!(bad, 4, "unknown key, bad number, short line, wrong tag");
-        let (empty, bad) = from_text("");
-        assert_eq!((empty, bad), (Values::default(), 0));
-    }
-
-    #[test]
-    fn fit_file_writes_only_non_zero_sliders_under_the_model_name() {
-        let mut v = Values::default();
-        v.set(find("bust").unwrap(), -2.25);
-        let txt = to_text(&v);
-        let lines: Vec<&str> = txt.lines().filter(|l| !l.starts_with('#')).collect();
-        assert_eq!(lines, ["fit bust -2.25"]);
-        assert_eq!(from_text(&txt).0, v);
-        assert_ne!(file_name(1), file_name(2));
     }
 }

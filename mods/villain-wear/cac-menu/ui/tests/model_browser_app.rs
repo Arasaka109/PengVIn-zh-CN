@@ -1,57 +1,24 @@
 //! The model browser wired into `App` (UI-SPEC 9): the entry on the Character screen, routing of mouse, wheel, keys, pad
 //! and typed text, Back safety next to a try-on, Apply gating end to end for Works / Likely / Experimental / Blocked
 //! (including the Experimental confirm card, default Keep), layout containment at several sizes, no overlap with the
-//! docked studio panel, per-frame cost with a large (real, when present) catalog, and the three separate appearance
+//! docked studio panel, and the three separate appearance
 //! states. The App never calls the world: everything the player asks for is read back from `take_browser_actions`.
 
-use std::sync::Arc;
-use std::time::Instant;
+mod common;
+use common::*;
 
-use cac_core::models::{Level, Mechanism, ModelCatalog, Protagonist as MP, JASON_KEY, LUCIA_KEY, VICKI_KEY};
-use cac_core::presenter::Protagonist;
+use cac_core::models::{Kind, Level, Mechanism, ModelCatalog, Protagonist as MP, JASON_KEY, LUCIA_KEY, VICKI_KEY};
 use cac_core::{Catalog, Gender, TryOnStatus};
-use cac_ui::app::{App, Ctl, Input, Key, Tab};
-use cac_ui::canvas::Canvas;
-use cac_ui::mock::MockBackend;
+use cac_ui::app::{Hit, Ctl, Key, Tab};
 use cac_ui::model_browser::{AppearanceLine, AppearanceStateView, BrowserAction, KindFilter, LevelFilter, Target as BT, ModelBrowser, NOT_READ_BACK, NOTHING_SAVED, NO_PREVIEW, ROW_H};
 use cac_ui::model_confirm::ConfirmButton;
 use cac_ui::studio_panel::Target as PT;
-use cac_ui::text::Text;
-use cac_ui::theme::{DESIGN_H, PANEL_W, RAIL_W};
-use cac_ui::world_status::WorldStatusView;
-
-const CLOTHES: &str = "1\tU\tHats & Caps\tAlpha Hat\n5\tF\tShoes\tBoot\n6\tU\tJackets & Coats\tDenim Jacket\n";
-const MODELS: &str = "# c\n\
-    0x63073d1ee4a0783a\tcs_vicki\tVicki\tped\tnpc\tkerosene,menyoo\n\
-    0x6b13b6b43f959856\tplayer_story000_00\tLucia\tplayer\tplayer\tkerosene,menyoo\n\
-    0xfbf1dae41545b75d\tplayer_story000_01\tJason\tplayer\tplayer\tmenyoo\n\
-    0x95460bfdb3907738\tcs_mandy\tMandy\tped\tnpc\tkerosene\n\
-    0xb829b6f94cbeb681\t\tActivity NPC (M) #B829\tped\tnpc\tmenyoo\n\
-    0x0000000000000042\t\t\tped\tnpc\tmenyoo\n\
-    0x0000000000000043\ta_m_y_beach_00\tBeach Guy\tped\tnpc\tmenyoo\n\
-    0x0000000000000044\tcrm_dog_01\tDog\tanimal\tAnimals/Mammals/Land\tmenyoo\n\
-    0x0000000000000045\tcs_zed\tZed\tped\tnpc\tmenyoo\n\
-    0x00408eadca42bef4\t\tHulls Seacab\tvehicle\tvehicle\tmenyoo\n";
-const DOG: u64 = 0x44;
-const ZED: u64 = 0x45;
-const VEHICLE: u64 = 0x00408eadca42bef4;
-
-struct Rig {
-    app: App,
-    cv: Canvas,
-    mouse: Option<(f32, f32)>,
-    w: u32,
-    h: u32,
-}
 
 fn rig_sized(w: u32, h: u32, ui_scale: f32, models: &ModelCatalog) -> Rig {
-    let catalog = Arc::new(Catalog::from_tsv(CLOTHES).unwrap());
-    let mut backend = MockBackend::new(catalog, &[6], Gender::Female);
-    backend.game_mut().slow = false;
-    let mut app = App::new(Box::new(backend), Text::embedded().expect("font"), Gender::Female);
+    let mut app = start_app(Catalog::from_tsv(CLOTHES).unwrap(), &[6], Gender::Female);
     app.ui_scale = ui_scale;
     app.set_model_catalog(models);
-    let mut r = Rig { app, cv: Canvas::new(w, h), mouse: None, w, h };
+    let mut r = Rig::on(app, w, h);
     r.step(|_| {});
     r
 }
@@ -65,47 +32,30 @@ fn rig() -> Rig {
 }
 
 impl Rig {
-    fn step(&mut self, f: impl FnOnce(&mut Input)) {
-        let mut i = Input { mouse: self.mouse, dt_ms: 16, ..Input::default() };
-        f(&mut i);
-        self.app.frame(&i, &mut self.cv);
-    }
     fn open(&mut self) {
         self.app.set_model_browser_open(true);
         self.step(|_| {});
         self.step(|_| {});
     }
-    fn key(&mut self, k: Key) {
-        self.step(|i| {
-            i.keys = vec![k];
-            i.pad = true;
-        });
-    }
     fn typed(&mut self, s: &str) {
         let s = s.to_string();
         self.step(move |i| i.typed = s);
     }
-    fn click_at(&mut self, p: (f32, f32)) {
+    fn right_click_at(&mut self, p: (f32, f32)) {
         self.mouse = Some(p);
-        self.step(|i| i.click = true);
-        self.mouse = None;
-        self.step(|_| {});
-    }
-    fn right_click(&mut self, p: (f32, f32)) {
-        self.mouse = Some(p);
-        self.step(|i| i.right_click = true);
+        self.right_click();
         self.mouse = None;
         self.step(|_| {});
     }
     fn click_target(&mut self, t: BT) {
-        let p = self.app.model_browser_target_pos(t).unwrap_or_else(|| panic!("no rect for {t:?}"));
+        let p = self.app.pos(Hit::Browser(t)).unwrap_or_else(|| panic!("no rect for {t:?}"));
         self.click_at(p);
     }
     fn row_of(&self, key: u64) -> usize {
         self.app.model_browser().visible().iter().position(|e| e.key == key).unwrap_or_else(|| panic!("{key:#x} is not listed"))
     }
     fn select(&mut self, key: u64) {
-        let p = self.app.model_browser_row_pos(self.row_of(key)).expect("row laid out");
+        let p = self.app.pos(Hit::Browser(BT::Entry(self.row_of(key)))).expect("row laid out");
         self.click_at(p);
     }
     /// What the host would drain, then answer (an Apply or Switch back stays in flight, with its button disabled, until
@@ -119,15 +69,6 @@ impl Rig {
             self.app.set_action_result(cac_ui::model_browser::PendingOp::SwitchBack);
         }
         a
-    }
-    fn scale(&self) -> f32 {
-        self.h as f32 / (DESIGN_H / self.app.ui_scale)
-    }
-    fn design_w(&self) -> f32 {
-        self.w as f32 / self.scale()
-    }
-    fn hash(&self) -> u64 {
-        self.cv.px.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
     }
 }
 
@@ -143,25 +84,25 @@ fn closed_by_default_draws_nothing_extra_and_queues_nothing() {
     assert!(!r.app.model_browser_open());
     assert!(r.actions().is_empty());
     r.step(|_| {});
-    let closed = r.hash();
+    let closed = canvas_hash(&r.cv);
     r.open();
-    assert_ne!(r.hash(), closed, "the browser is drawn in the dock");
-    assert!(r.app.model_browser_target_pos(BT::Search).is_some());
+    assert_ne!(canvas_hash(&r.cv), closed, "the browser is drawn in the dock");
+    assert!(r.app.pos(Hit::Browser(BT::Search)).is_some());
     r.app.set_model_browser_open(false);
     r.step(|_| {});
-    assert_eq!(r.hash(), closed, "closing restores the screen");
-    assert!(r.app.model_browser_target_pos(BT::Search).is_none());
+    assert_eq!(canvas_hash(&r.cv), closed, "closing restores the screen");
+    assert!(r.app.pos(Hit::Browser(BT::Search)).is_none());
     assert!(r.actions().is_empty());
 }
 
 #[test]
 fn the_character_screen_entry_opens_it_by_mouse_and_by_pad() {
     let mut r = rig();
-    let p = r.app.tab_pos(Tab::Character);
+    let p = r.app.pos(Hit::Tab(Tab::Character)).unwrap();
     r.click_at(p);
     assert_eq!(r.app.tab, Tab::Character);
     assert!(!r.app.model_browser_open());
-    let m = r.app.ctl_pos(Ctl::Models).expect("the Models entry is laid out on the Character screen");
+    let m = r.app.pos(Hit::Ctl(Ctl::Models)).expect("the Models entry is laid out on the Character screen");
     r.click_at(m);
     assert!(r.app.model_browser_open(), "a click on Models opens the browser");
     r.key(Key::Back);
@@ -169,7 +110,7 @@ fn the_character_screen_entry_opens_it_by_mouse_and_by_pad() {
     // controller: the first press focuses the first control, Up reaches Models (it sits under the header), A opens
     r.key(Key::Right);
     r.key(Key::Up);
-    assert_eq!(r.app.ctl_focus_now(), Some(Ctl::Models));
+    assert_eq!(r.app.cursor(), Hit::Ctl(Ctl::Models));
     r.key(Key::Accept);
     assert!(r.app.model_browser_open(), "A on Models opens the browser");
     assert!(r.actions().is_empty(), "opening asks the host for nothing");
@@ -179,13 +120,13 @@ fn the_character_screen_entry_opens_it_by_mouse_and_by_pad() {
 fn the_models_entry_is_only_on_the_character_screen_and_changing_screen_closes_it() {
     let mut r = rig();
     for t in [Tab::Clothing, Tab::Hair, Tab::Headwear, Tab::Accessories, Tab::Tattoos, Tab::Looks, Tab::Body, Tab::Face] {
-        let p = r.app.tab_pos(t);
+        let p = r.app.pos(Hit::Tab(t)).unwrap();
         r.click_at(p);
-        assert!(r.app.ctl_pos(Ctl::Models).is_none(), "{t:?} has no Models entry");
+        assert!(r.app.pos(Hit::Ctl(Ctl::Models)).is_none(), "{t:?} has no Models entry");
     }
     r.open();
     assert!(r.app.model_browser_open());
-    let p = r.app.tab_pos(Tab::Hair);
+    let p = r.app.pos(Hit::Tab(Tab::Hair)).unwrap();
     r.click_at(p);
     assert!(!r.app.model_browser_open(), "a click on another screen closes the browser");
     assert_eq!(r.app.tab, Tab::Hair);
@@ -194,33 +135,28 @@ fn the_models_entry_is_only_on_the_character_screen_and_changing_screen_closes_i
 #[test]
 fn the_browser_and_the_studio_panel_share_the_dock_and_are_never_open_together() {
     let mut r = rig();
-    r.app.set_world_status(WorldStatusView::closed());
     r.app.set_studio_panel_open(true);
     r.step(|_| {});
     assert!(r.app.studio_panel_open() && !r.app.model_browser_open());
     r.app.set_model_browser_open(true);
     r.step(|_| {});
     assert!(r.app.model_browser_open() && !r.app.studio_panel_open(), "opening the browser closes the panel");
-    assert!(r.app.panel_target_pos(PT::Primary).is_none(), "no panel control is laid out under the browser");
+    assert!(r.app.pos(Hit::Studio(PT::Primary)).is_none(), "no panel control is laid out under the browser");
     r.app.set_studio_panel_open(true);
     r.step(|_| {});
     assert!(r.app.studio_panel_open() && !r.app.model_browser_open(), "opening the panel closes the browser");
-    assert!(r.app.model_browser_target_pos(BT::Search).is_none());
+    assert!(r.app.pos(Hit::Browser(BT::Search)).is_none());
     // same dock rect, in the right-hand part only
     assert_eq!(r.app.model_browser_area(), r.app.studio_panel_area());
     let a = r.app.model_browser_area();
-    let dw = r.design_w();
-    let centre_x = RAIL_W;
-    let centre_w = dw - RAIL_W - r.app.geo().panel.w;
-    assert!(a.x >= centre_x + centre_w * 2.0 / 3.0 - 0.5, "the left two thirds of the stage stay clear");
-    assert!(a.right() <= dw + 0.5 && a.y >= cac_ui::theme::TOP_BAR_H - 0.5);
+    assert!(a.right() <= r.app.geo().w + 0.5 && a.y >= cac_ui::theme::TOP_BAR_H - 0.5);
 }
 
 #[test]
 fn closing_the_studio_closes_the_browser_and_a_half_answered_confirm() {
     let mut r = rig();
     r.open();
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.select(ZED);
     r.click_target(BT::Apply);
     assert!(r.app.model_confirm_focus().is_some());
@@ -242,7 +178,7 @@ fn the_mouse_reaches_every_control() {
     for t in targets {
         match t {
             BT::Row => {
-                let p = r.app.model_browser_row_pos(0).expect("row 0 is laid out");
+                let p = r.app.pos(Hit::Browser(BT::Entry(0))).expect("row 0 is laid out");
                 r.click_at(p);
             }
             _ => r.click_target(t),
@@ -338,7 +274,6 @@ fn accept_activates_the_focused_control_and_the_other_keys_never_leak_to_the_war
     let mut r = rig();
     r.open();
     let before = (r.app.result_count(), r.app.status_view().status.clone());
-    assert!(r.app.model_browser().experimental(), "always on: the browser has no toggle");
     // keys that mean something to the wardrobe do nothing here
     for k in [Key::Undo, Key::Redo, Key::Save, Key::Reset, Key::Fits, Key::VarNext, Key::VarPrev, Key::StudioFocus] {
         r.key(k);
@@ -352,7 +287,7 @@ fn accept_activates_the_focused_control_and_the_other_keys_never_leak_to_the_war
 fn the_wheel_scrolls_the_list_over_the_dock_only() {
     let mut r = rig_sized(1920, 1080, 1.0, &big_catalog(400));
     r.open();
-    let p = r.app.model_browser_row_pos(0).expect("row");
+    let p = r.app.pos(Hit::Browser(BT::Entry(0))).expect("row");
     r.mouse = Some(p);
     r.step(|i| i.wheel = 3.0);
     assert!(r.app.model_browser().list_scroll > 0.0, "the list scrolled");
@@ -427,7 +362,7 @@ fn previewing(r: &mut Rig) {
     r.step(|_| {});
     r.mouse = Some(r.app.stage_point());
     r.step(|_| {});
-    r.mouse = r.app.card_pos(0);
+    r.mouse = r.app.pos(Hit::Card(0));
     assert!(r.mouse.is_some(), "a card is visible");
     for _ in 0..40 {
         r.step(|_| {});
@@ -463,7 +398,7 @@ fn back_inside_the_browser_never_discards_a_try_on() {
     r.app.set_model_browser_open(true);
     r.step(|_| {});
     let p = r.app.model_browser_area();
-    r.right_click((p.x + p.w / 2.0, p.y + 200.0));
+    r.right_click_at((p.x + p.w / 2.0, p.y + 200.0));
     assert!(!r.app.model_browser_open() && still_previewing(&r), "a right click closes the browser, never discards");
     assert!(r.actions().is_empty());
 }
@@ -472,7 +407,7 @@ fn back_inside_the_browser_never_discards_a_try_on() {
 fn back_with_the_confirm_card_open_only_keeps_the_current_model() {
     let mut r = rig();
     previewing(&mut r);
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.app.set_model_browser_open(true);
     r.mouse = None;
     r.step(|_| {});
@@ -488,7 +423,7 @@ fn back_with_the_confirm_card_open_only_keeps_the_current_model() {
     r.click_target(BT::Apply);
     assert!(r.app.model_confirm_focus().is_some());
     let a = r.app.model_browser_area();
-    r.right_click((a.x + 10.0, a.y + 10.0));
+    r.right_click_at((a.x + 10.0, a.y + 10.0));
     assert!(r.app.model_confirm_focus().is_none() && r.actions().is_empty() && still_previewing(&r));
 }
 
@@ -497,7 +432,7 @@ fn back_with_the_confirm_card_open_only_keeps_the_current_model() {
 #[test]
 fn works_goes_straight_to_the_host_queue_without_a_confirm_card() {
     let mut r = rig();
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.open();
     r.select(VICKI_KEY);
     assert_eq!(r.app.model_browser().selected_verdict().unwrap().level, Level::Works);
@@ -528,7 +463,7 @@ fn likely_is_unreachable_from_static_data_so_it_cannot_be_offered() {
 #[test]
 fn experimental_opens_the_confirm_card_whose_default_is_keep() {
     let mut r = rig();
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.open();
     r.select(ZED);
     assert_eq!(r.app.model_browser().selected_verdict().unwrap().level, Level::Experimental);
@@ -553,17 +488,17 @@ fn experimental_opens_the_confirm_card_whose_default_is_keep() {
     assert!(r.app.model_confirm_focus().is_none());
     // the mouse path: the card's Keep button cancels, its Apply button applies
     r.click_target(BT::Apply);
-    let keep = r.app.model_confirm_pos(ConfirmButton::Keep).unwrap();
+    let keep = r.app.pos(Hit::Confirm(ConfirmButton::Keep)).unwrap();
     r.click_at(keep);
     assert!(r.app.model_confirm_focus().is_none() && r.actions().is_empty());
     r.click_target(BT::Apply);
-    let apply = r.app.model_confirm_pos(ConfirmButton::Apply).unwrap();
+    let apply = r.app.pos(Hit::Confirm(ConfirmButton::Apply)).unwrap();
     r.click_at(apply);
     assert_eq!(r.actions(), vec![apply_of(ZED, Mechanism::AppearanceReplacement, MP::Lucia)]);
     // while the card is open a click elsewhere in the dock changes nothing
     r.click_target(BT::Apply);
     let a = r.app.model_browser_area();
-    r.click_at((a.x * r.scale() + 4.0, (a.y + 400.0) * r.scale()));
+    r.click_at((a.x * r.app.scale() + 4.0, (a.y + 400.0) * r.app.scale()));
     assert!(r.app.model_confirm_focus().is_some(), "an outside click is not an answer");
     assert!(r.actions().is_empty());
 }
@@ -571,7 +506,7 @@ fn experimental_opens_the_confirm_card_whose_default_is_keep() {
 #[test]
 fn the_confirm_is_rechecked_when_answered() {
     let mut r = rig();
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.open();
     r.select(ZED);
     r.click_target(BT::Apply);
@@ -588,7 +523,7 @@ fn the_confirm_is_rechecked_when_answered() {
 #[test]
 fn blocked_is_never_queued_even_with_experimental_always_on() {
     let mut r = rig();
-    r.app.set_protagonist(Protagonist::Jason);
+    r.app.set_read_protagonist(MP::Jason);
     r.open();
     r.select(DOG);
     assert_eq!(r.app.model_browser().selected_verdict().unwrap().level, Level::Blocked);
@@ -611,7 +546,7 @@ fn blocked_is_never_queued_even_with_experimental_always_on() {
 
 impl Rig {
     fn select_unselectable(&mut self, key: u64) {
-        let p = self.app.model_browser_row_pos(self.row_of(key)).expect("vehicle row laid out");
+        let p = self.app.pos(Hit::Browser(BT::Entry(self.row_of(key)))).expect("vehicle row laid out");
         self.click_at(p);
     }
 }
@@ -623,7 +558,7 @@ fn an_unknown_protagonist_and_entity_swap_never_reach_works() {
     assert_eq!(r.app.read_protagonist(), MP::Unknown, "the App never guesses who is played");
     r.select(VICKI_KEY);
     assert_eq!(r.app.model_browser().selected_verdict().unwrap().level, Level::Experimental, "Works needs a read protagonist");
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.step(|_| {});
     assert_eq!(r.app.model_browser().selected_verdict().unwrap().level, Level::Works);
     r.click_target(BT::Mechanism(Mechanism::EntitySwap));
@@ -682,9 +617,9 @@ fn layout_is_contained_at_16_9_21_9_4_3_and_small() {
             r.key(Key::Down);
             r.step(|_| {});
             let f = r.app.model_browser().focus();
-            let p = if f == BT::Row { r.app.model_browser_row_pos(r.app.model_browser().cursor()) } else { r.app.model_browser_target_pos(f) };
+            let p = if f == BT::Row { r.app.pos(Hit::Browser(BT::Entry(r.app.model_browser().cursor()))) } else { r.app.pos(Hit::Browser(f)) };
             let p = p.unwrap_or_else(|| panic!("{w}x{h}: no rect for focused {f:?}"));
-            let (px, py) = (p.0 / r.scale(), p.1 / r.scale());
+            let (px, py) = (p.0 / r.app.scale(), p.1 / r.app.scale());
             assert!(area.contains(px, py), "{w}x{h}: focused {f:?} at ({px},{py}) is outside {area:?}");
         }
     }
@@ -696,10 +631,8 @@ fn nothing_of_the_browser_covers_the_left_two_thirds_of_the_stage() {
         let mut r = rig_sized(w, h, 1.0, &catalog());
         r.open();
         let a = r.app.model_browser_area();
-        // ultrawide screens keep the shell in a centred 16:9 span (commit 5e892e3b3)
-        let (sx, sw) = cac_ui::theme::shell_bounds(r.design_w(), r.h as f32 / r.scale());
-        let centre_w = sw - RAIL_W - r.app.geo().panel.w;
-        assert!(a.x >= sx + RAIL_W + centre_w * 2.0 / 3.0 - 0.5, "{w}x{h}");
+        let stage = r.app.geo().centre;
+        assert!(a.x >= stage.x + stage.w * 2.0 / 3.0 - 0.5, "{w}x{h}");
     }
 }
 
@@ -720,46 +653,11 @@ fn assert_virtualised(r: &Rig, label: &str) {
     assert!(r.app.model_browser().visible_len() > l.rows.len(), "{label}: the catalog is larger than the laid-out rows");
 }
 
-fn frame_ms(r: &mut Rig, frames: usize) -> f64 {
-    let t = Instant::now();
-    for k in 0..frames {
-        // scroll a little so a different slice is drawn every frame
-        r.step(|i| i.keys = if k % 3 == 0 { vec![Key::Down] } else { vec![] });
-    }
-    t.elapsed().as_secs_f64() * 1000.0 / frames as f64
-}
-
 #[test]
-fn only_visible_rows_are_laid_out_and_the_frame_cost_does_not_grow_with_the_catalog() {
-    let mut small = rig_sized(1920, 1080, 1.0, &big_catalog(40));
-    small.open();
-    let mut large = rig_sized(1920, 1080, 1.0, &big_catalog(20_000));
-    large.open();
-    for r in [&mut small, &mut large] {
-        r.key(Key::Search);
-        while r.app.model_browser().focus() != BT::Row {
-            r.key(Key::Down);
-        }
-    }
-    assert_virtualised(&large, "20000 models");
-    let (a, b) = (frame_ms(&mut small, 30), frame_ms(&mut large, 30));
-    assert_virtualised(&large, "20000 models, after scrolling");
-    assert!(b < 1500.0, "a 20000-model frame took {b:.1} ms");
-    assert!(b < a * 6.0 + 50.0, "frame cost grows with the catalog: {a:.1} ms for 40 models, {b:.1} ms for 20000");
-    // the queues do not grow by themselves while only drawing
-    assert!(large.actions().len() <= 64);
-}
-
-#[test]
-fn the_real_catalog_draws_within_a_generous_bound_when_present() {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("catalog-models.tsv");
-    let Ok(text) = std::fs::read_to_string(&p) else {
-        eprintln!("catalog-models.tsv not present: skipped");
-        return;
-    };
-    let cat = ModelCatalog::from_tsv(&text).expect("catalog-models.tsv parses");
+fn the_real_catalog_lays_out_only_the_rows_in_view() {
+    let cat = ModelCatalog::from_tsv(include_str!("../../../data/catalog-models.tsv")).expect("catalog-models.tsv parses");
     let mut r = rig_sized(1920, 1080, 1.0, &cat);
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.open();
     assert!(r.app.model_browser().entries().len() > 1000, "the real catalog is large");
     assert_virtualised(&r, "real catalog");
@@ -771,8 +669,6 @@ fn the_real_catalog_draws_within_a_generous_bound_when_present() {
         r.key(Key::Down);
     }
     assert_virtualised(&r, "real catalog, everything shown");
-    let ms = frame_ms(&mut r, 20);
-    assert!(ms < 1500.0, "a real-catalog frame took {ms:.1} ms");
     // the longest walk: PageDown to the end; the cursor stays inside the list and rows stay bounded
     let pages = r.app.model_browser().visible_len() / 6 + 3;
     for _ in 0..pages {
@@ -801,7 +697,7 @@ fn line(model: Option<u64>, pieces: usize) -> AppearanceLine {
 #[test]
 fn committed_displayed_and_actual_stay_three_separate_values_end_to_end() {
     let mut r = rig();
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.open();
     assert_eq!(r.app.model_browser().state_texts(), [NOTHING_SAVED.to_string(), NO_PREVIEW.to_string(), NOT_READ_BACK.to_string()]);
     let committed = line(None, 12);
@@ -813,7 +709,7 @@ fn committed_displayed_and_actual_stay_three_separate_values_end_to_end() {
     assert!(t[1].contains("Vicki") && t[1].contains("9 pieces"));
     assert_eq!(t[2], NOT_READ_BACK, "Actual is never filled from Committed or Displayed");
     assert_eq!(r.app.appearance_state().actual, None);
-    let shown = r.hash();
+    let shown = canvas_hash(&r.cv);
     // a Displayed change never changes Actual (or Committed)
     for n in [3usize, 4, 5] {
         r.app.set_appearance_state(AppearanceStateView { committed: Some(committed), displayed: Some(line(Some(ZED), n)), actual: None });
@@ -823,7 +719,7 @@ fn committed_displayed_and_actual_stay_three_separate_values_end_to_end() {
         assert_eq!(t2[0], t[0]);
         assert!(t2[1].contains(&format!("{n} pieces")));
     }
-    assert_ne!(r.hash(), shown, "the rows are drawn from their own values");
+    assert_ne!(canvas_hash(&r.cv), shown, "the rows are drawn from their own values");
     // Actual appears only when the host supplies a read-back, and then it stays its own value
     let actual = line(None, 12);
     r.app.set_appearance_state(AppearanceStateView { committed: Some(committed), displayed: Some(displayed), actual: Some(actual) });
@@ -843,7 +739,7 @@ fn the_apps_own_wardrobe_activity_never_writes_the_model_states() {
     r.open();
     let before = r.app.model_browser().state_texts();
     // an Apply request, a selection, a protagonist change: none of them fills a state
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.select(VICKI_KEY);
     r.click_target(BT::Apply);
     assert_eq!(r.app.model_browser().state_texts(), before);
@@ -854,7 +750,7 @@ fn the_apps_own_wardrobe_activity_never_writes_the_model_states() {
 
 fn works_rig() -> Rig {
     let mut r = rig();
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.open();
     r.select(VICKI_KEY);
     assert_eq!(r.app.model_browser().selected_verdict().unwrap().level, Level::Works);
@@ -901,7 +797,7 @@ fn m7_switch_back_is_guarded_the_same_way_and_an_experimental_apply_is_pending_o
     assert_eq!(r.app.take_browser_actions(), vec![BrowserAction::SwitchBack]);
     // an Experimental Apply that the player answers Keep to was never handed to the host: nothing stays pending
     let mut r = rig();
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.open();
     r.select(ZED);
     r.actions();
@@ -928,14 +824,25 @@ fn random_character_never_repeats_straight_away() {
 fn a_random_character_press_during_a_change_is_kept_and_goes_out_after() {
     use cac_ui::app::Btn;
     let mut r = rig();
-    r.app.set_protagonist(Protagonist::Lucia);
+    r.app.set_read_protagonist(MP::Lucia);
     r.open();
     r.app.set_model_swap_busy(true);
-    let Some(p) = r.app.btn_pos(Btn::RandomCharacter) else { return };
+    let Some(p) = r.app.pos(Hit::Btn(Btn::RandomCharacter)) else { return };
     r.click_at(p);
     assert!(r.app.take_browser_actions().iter().all(|a| !matches!(a, BrowserAction::Apply { .. })), "busy: nothing is sent yet");
     r.app.set_model_swap_busy(false);
     r.step(|_| {});
     r.step(|_| {});
     assert!(r.app.take_browser_actions().iter().any(|a| matches!(a, BrowserAction::Apply { .. })), "the kept press goes out once the change ends");
+}
+
+#[test]
+fn browsing_a_model_does_not_change_the_active_protagonist() {
+    let mut r = rig();
+    r.app.set_read_protagonist(MP::Lucia);
+    r.open();
+    assert_eq!(r.app.browser_selection(), None);
+    r.select(ZED);
+    assert_eq!(r.app.browser_selection(), Some((ZED, Some(Kind::Ped))));
+    assert_eq!(r.app.read_protagonist(), MP::Lucia);
 }

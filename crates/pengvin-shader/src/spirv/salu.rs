@@ -2,8 +2,9 @@ use crate::gfx10::{Instruction, NULL, Operand};
 
 use super::SpirvError;
 use super::buffer_modes::KnownModes;
-use super::lower::{CachedSBufferVSharp, LoweringCtx, SaluBoolKind, classify_salu_bool};
+use super::lower::{CachedSBufferVSharp, LoweringCtx, SaluBoolKind, SaluMask, classify_salu_bool};
 use super::ops::*;
+use super::valu::{int_compare, shift_op, unsupported};
 
 impl<'a> LoweringCtx<'a> {
     pub(crate) fn lower_salu(
@@ -29,7 +30,7 @@ impl<'a> LoweringCtx<'a> {
         // booleans (`lane_bool_cache`, `EXEC`, or all-0 / all-1 constants).
         let propagated_bool = if self.lane_bool_elision_enabled()
             && self.lane_bool_pass_active
-            && (self.cur_elide_salu_bool || self.cur_cache_salu_bool)
+            && self.salu_mask != SaluMask::Scalar
             && dst_code < 108
             && (!self.wave64 || dst_code < 107)
             && !self.in_region
@@ -87,7 +88,7 @@ impl<'a> LoweringCtx<'a> {
                     }
                     SaluBoolKind::Xnor => self.b.emit_res(OP_LOGICAL_EQUAL, bool_ty, &[b0, b1]),
                 };
-                if self.cur_elide_salu_bool {
+                if self.salu_mask == SaluMask::Elide {
                     if self.wave64 && dst_code > 0 {
                         self.lane_bool_cache.remove(&(dst_code - 1));
                     }
@@ -108,198 +109,85 @@ impl<'a> LoweringCtx<'a> {
             None
         };
 
-        let write32_nz = |ctx: &mut Self, res: u32| {
-            ctx.write_sgpr(dst_code, res);
-            let nz = ctx.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[res, zero32]);
-            ctx.write_scc(nz);
-        };
-        let write64_nz = |ctx: &mut Self, res: u32| {
-            ctx.write_sgpr64(dst_code, res);
-            let nz = ctx.scc_from_u64_nz(res);
-            ctx.write_scc(nz);
-        };
+        let wide = name.ends_with("64");
+        let ty = if wide { u64_ty } else { u32_ty };
+        let zero = if wide { zero64 } else { zero32 };
+        let simm = i32::from(imm.unwrap_or(0) as i16) as u32;
 
         match name {
-            "s_mov_b32" => {
-                let v = self.read_op_u32(&src[0]);
+            "s_mov_b32" | "s_mov_b64" => {
+                let v = self.read_op_w(&src[0], wide);
                 if let Operand::Scalar { code, .. } = src[0] {
                     self.move_card_words(inst.offset, dst_code, code);
                 }
-                self.write_sgpr(dst_code, v);
-            }
-            "s_mov_b64" => {
-                let v = self.read_op_u64(&src[0]);
-                if let Operand::Scalar { code, .. } = src[0] {
-                    self.move_card_words(inst.offset, dst_code, code);
-                }
-                self.write_sgpr64(dst_code, v);
+                self.write_sgpr_w(dst_code, v, wide);
             }
             "s_movk_i32" => {
-                let v = self.b.const_u32(i32::from(imm.unwrap_or(0) as i16) as u32);
+                let v = self.b.const_u32(simm);
                 self.write_sgpr(dst_code, v);
             }
-            "s_cmov_b32" => {
+            "s_cmov_b32" | "s_cmov_b64" | "s_cmovk_i32" | "s_cselect_b32" | "s_cselect_b64" => {
                 let scc = self.read_scc();
-                let v = self.read_op_u32(&src[0]);
-                let old = self.read_sgpr(dst_code);
-                let res = self.b.select(u32_ty, scc, v, old);
-                self.write_sgpr(dst_code, res);
-            }
-            "s_cmov_b64" => {
-                let scc = self.read_scc();
-                let v = self.read_op_u64(&src[0]);
-                let old = self.read_sgpr64(dst_code);
-                let res = self.b.select(u64_ty, scc, v, old);
-                self.write_sgpr64(dst_code, res);
-            }
-            "s_cmovk_i32" => {
-                let scc = self.read_scc();
-                let v = self.b.const_u32(i32::from(imm.unwrap_or(0) as i16) as u32);
-                let old = self.read_sgpr(dst_code);
-                let res = self.b.select(u32_ty, scc, v, old);
-                self.write_sgpr(dst_code, res);
-            }
-            "s_cselect_b32" => {
-                let scc = self.read_scc();
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let res = self.b.select(u32_ty, scc, a, b);
-                self.write_sgpr(dst_code, res);
-            }
-            "s_cselect_b64" => {
-                let scc = self.read_scc();
-                let a = self.read_op_u64(&src[0]);
-                let b = self.read_op_u64(&src[1]);
-                let res = self.b.select(u64_ty, scc, a, b);
-                self.write_sgpr64(dst_code, res);
+                let a = if name == "s_cmovk_i32" {
+                    self.b.const_u32(simm)
+                } else {
+                    self.read_op_w(&src[0], wide)
+                };
+                let b = if name.starts_with("s_cselect") {
+                    self.read_op_w(&src[1], wide)
+                } else {
+                    self.read_sgpr_w(dst_code, wide)
+                };
+                let res = self.b.select(ty, scc, a, b);
+                self.write_sgpr_w(dst_code, res, wide);
             }
 
-            "s_add_u32" => {
+            "s_add_u32" | "s_sub_u32" | "s_addc_u32" | "s_subb_u32" => {
                 let a = self.read_op_u32(&src[0]);
                 let b = self.read_op_u32(&src[1]);
-                let carry_ty = self.b.ty_carry_result();
-                let pair = self.b.emit_res(OP_I_ADD_CARRY, carry_ty, &[a, b]);
-                let sum = self.b.composite_extract(u32_ty, pair, 0);
-                let carry = self.b.composite_extract(u32_ty, pair, 1);
-                let c = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[carry, zero32]);
-                self.write_sgpr(dst_code, sum);
+                let carry_in = matches!(name, "s_addc_u32" | "s_subb_u32").then(|| self.read_scc());
+                let op = if name.starts_with("s_add") { OP_I_ADD_CARRY } else { OP_I_SUB_BORROW };
+                let (res, c) = self.carry_chain(op, a, b, carry_in);
+                self.write_sgpr(dst_code, res);
                 self.write_scc(c);
             }
-            "s_add_i32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let sum = self.b.emit_res(OP_I_ADD, u32_ty, &[a, b]);
-                let x1 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, sum]);
-                let x2 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[b, sum]);
-                let ov = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[x1, x2]);
-                let sgn = self.b.const_u32(0x8000_0000);
-                let ov_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[ov, sgn]);
-                let scc = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[ov_bit, zero32]);
-                self.write_sgpr(dst_code, sum);
-                self.write_scc(scc);
-            }
-            "s_sub_u32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let carry_ty = self.b.ty_carry_result();
-                let pair = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[a, b]);
-                let diff = self.b.composite_extract(u32_ty, pair, 0);
-                let borrow = self.b.composite_extract(u32_ty, pair, 1);
-                let c = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[borrow, zero32]);
-                self.write_sgpr(dst_code, diff);
-                self.write_scc(c);
-            }
-            "s_sub_i32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let diff = self.b.emit_res(OP_I_SUB, u32_ty, &[a, b]);
-                let x1 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, b]);
-                let x2 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, diff]);
-                let ov = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[x1, x2]);
-                let sgn = self.b.const_u32(0x8000_0000);
-                let ov_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[ov, sgn]);
-                let scc = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[ov_bit, zero32]);
-                self.write_sgpr(dst_code, diff);
-                self.write_scc(scc);
-            }
-            "s_addc_u32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let scc = self.read_scc();
-                let one = self.b.const_u32(1);
-                let cin = self.b.select(u32_ty, scc, one, zero32);
-                let carry_ty = self.b.ty_carry_result();
-                let p1 = self.b.emit_res(OP_I_ADD_CARRY, carry_ty, &[a, b]);
-                let s1 = self.b.composite_extract(u32_ty, p1, 0);
-                let c1 = self.b.composite_extract(u32_ty, p1, 1);
-                let p2 = self.b.emit_res(OP_I_ADD_CARRY, carry_ty, &[s1, cin]);
-                let sum = self.b.composite_extract(u32_ty, p2, 0);
-                let c2 = self.b.composite_extract(u32_ty, p2, 1);
-                let cout = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[c1, c2]);
-                let scc_out = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[cout, zero32]);
-                self.write_sgpr(dst_code, sum);
-                self.write_scc(scc_out);
-            }
-            "s_subb_u32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let scc = self.read_scc();
-                let one = self.b.const_u32(1);
-                let bin = self.b.select(u32_ty, scc, one, zero32);
-                let carry_ty = self.b.ty_carry_result();
-                let p1 = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[a, b]);
-                let d1 = self.b.composite_extract(u32_ty, p1, 0);
-                let b1 = self.b.composite_extract(u32_ty, p1, 1);
-                let p2 = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[d1, bin]);
-                let diff = self.b.composite_extract(u32_ty, p2, 0);
-                let b2 = self.b.composite_extract(u32_ty, p2, 1);
-                let bout = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[b1, b2]);
-                let scc_out = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bout, zero32]);
-                self.write_sgpr(dst_code, diff);
-                self.write_scc(scc_out);
-            }
-            "s_addk_i32" => {
-                let a = self.read_sgpr(dst_code);
-                let b = match self.selected_addend {
-                    Some((site, value)) if site == inst.offset => value,
-                    _ => self.b.const_u32(i32::from(imm.unwrap_or(0) as i16) as u32),
+            "s_add_i32" | "s_sub_i32" | "s_addk_i32" => {
+                let (a, b) = if name == "s_addk_i32" {
+                    let a = self.read_sgpr(dst_code);
+                    let b = match self.selected_addend {
+                        Some((site, value)) if site == inst.offset => value,
+                        _ => self.b.const_u32(simm),
+                    };
+                    (a, b)
+                } else {
+                    (self.read_op_u32(&src[0]), self.read_op_u32(&src[1]))
                 };
-                let sum = self.b.emit_res(OP_I_ADD, u32_ty, &[a, b]);
-                let x1 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, sum]);
-                let x2 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[b, sum]);
+                let sub = name == "s_sub_i32";
+                let res = self.b.emit_res(if sub { OP_I_SUB } else { OP_I_ADD }, u32_ty, &[a, b]);
+                let (x1, x2) = if sub { ([a, b], [a, res]) } else { ([a, res], [b, res]) };
+                let x1 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &x1);
+                let x2 = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &x2);
                 let ov = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[x1, x2]);
                 let sgn = self.b.const_u32(0x8000_0000);
                 let ov_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[ov, sgn]);
                 let scc = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[ov_bit, zero32]);
-                self.write_sgpr(dst_code, sum);
+                self.write_sgpr(dst_code, res);
                 self.write_scc(scc);
             }
-            "s_mul_i32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
+            "s_mul_i32" | "s_mulk_i32" => {
+                let (a, b) = if name == "s_mulk_i32" {
+                    (self.read_sgpr(dst_code), self.b.const_u32(simm))
+                } else {
+                    (self.read_op_u32(&src[0]), self.read_op_u32(&src[1]))
+                };
                 let res = self.b.emit_res(OP_I_MUL, u32_ty, &[a, b]);
                 self.write_sgpr(dst_code, res);
             }
-            "s_mulk_i32" => {
-                let a = self.read_sgpr(dst_code);
-                let b = self.b.const_u32(i32::from(imm.unwrap_or(0) as i16) as u32);
-                let res = self.b.emit_res(OP_I_MUL, u32_ty, &[a, b]);
-                self.write_sgpr(dst_code, res);
-            }
-            "s_mul_hi_u32" => {
+            "s_mul_hi_u32" | "s_mul_hi_i32" => {
                 let a = self.read_op_u32(&src[0]);
                 let b = self.read_op_u32(&src[1]);
-                let carry_ty = self.b.ty_carry_result();
-                let pair = self.b.emit_res(OP_U_MUL_EXTENDED, carry_ty, &[a, b]);
-                let hi = self.b.composite_extract(u32_ty, pair, 1);
-                self.write_sgpr(dst_code, hi);
-            }
-            "s_mul_hi_i32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let carry_ty = self.b.ty_carry_result();
-                let pair = self.b.emit_res(OP_S_MUL_EXTENDED, carry_ty, &[a, b]);
-                let hi = self.b.composite_extract(u32_ty, pair, 1);
+                let op = if name == "s_mul_hi_i32" { OP_S_MUL_EXTENDED } else { OP_U_MUL_EXTENDED };
+                let hi = self.extended_hi(op, a, b);
                 self.write_sgpr(dst_code, hi);
             }
             "s_min_i32" | "s_min_u32" | "s_max_i32" | "s_max_u32" => {
@@ -319,31 +207,23 @@ impl<'a> LoweringCtx<'a> {
             "s_abs_i32" => {
                 let a = self.read_op_u32(&src[0]);
                 let res = self.abs_i32(a);
-                write32_nz(self, res);
+                self.write_sgpr_nz(dst_code, res, wide);
             }
             "s_absdiff_i32" => {
                 let a = self.read_op_u32(&src[0]);
                 let b = self.read_op_u32(&src[1]);
                 let diff = self.b.emit_res(OP_I_SUB, u32_ty, &[a, b]);
                 let res = self.abs_i32(diff);
-                write32_nz(self, res);
+                self.write_sgpr_nz(dst_code, res, wide);
             }
 
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
-                let sh = match name {
-                    "s_lshl1_add_u32" => 1,
-                    "s_lshl2_add_u32" => 2,
-                    "s_lshl3_add_u32" => 3,
-                    _ => 4,
-                };
+                let sh = u32::from(name.as_bytes()[6] - b'0');
                 let a = self.read_op_u32(&src[0]);
                 let b = self.read_op_u32(&src[1]);
                 let csh = self.b.const_u32(sh);
                 let shifted = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[a, csh]);
-                let carry_ty = self.b.ty_carry_result();
-                let pair = self.b.emit_res(OP_I_ADD_CARRY, carry_ty, &[shifted, b]);
-                let sum = self.b.composite_extract(u32_ty, pair, 0);
-                let carry = self.b.composite_extract(u32_ty, pair, 1);
+                let (sum, carry) = self.carry_parts(OP_I_ADD_CARRY, shifted, b);
                 let left = self.b.const_u32(32 - sh);
                 let pushed_out = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[a, left]);
                 let over = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[carry, pushed_out]);
@@ -353,126 +233,40 @@ impl<'a> LoweringCtx<'a> {
             }
 
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
-            | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let res = self.emit_bitwise_32(name, a, b);
-                write32_nz(self, res);
+            | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" | "s_and_b64" | "s_or_b64" | "s_xor_b64"
+            | "s_andn2_b64" | "s_orn2_b64" | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" => {
+                let a = self.read_op_w(&src[0], wide);
+                let b = self.read_op_w(&src[1], wide);
+                let res = self.emit_logic(name, ty, a, b);
+                self.write_sgpr_nz(dst_code, res, wide);
             }
-            "s_not_b32" => {
-                let a = self.read_op_u32(&src[0]);
-                let res = self.b.emit_res(OP_NOT, u32_ty, &[a]);
-                write32_nz(self, res);
-            }
-
-            "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64"
-            | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" => {
-                let a = self.read_op_u64(&src[0]);
-                let b = self.read_op_u64(&src[1]);
-                let res = self.emit_bitwise_64(name, a, b);
-                write64_nz(self, res);
-            }
-            "s_not_b64" => {
-                let a = self.read_op_u64(&src[0]);
-                let res = self.b.emit_res(OP_NOT, u64_ty, &[a]);
-                write64_nz(self, res);
+            "s_not_b32" | "s_not_b64" => {
+                let a = self.read_op_w(&src[0], wide);
+                let res = self.b.emit_res(OP_NOT, ty, &[a]);
+                self.write_sgpr_nz(dst_code, res, wide);
             }
 
-            "s_and_saveexec_b32"
-            | "s_or_saveexec_b32"
-            | "s_xor_saveexec_b32"
-            | "s_andn2_saveexec_b32"
-            | "s_orn2_saveexec_b32"
-            | "s_nand_saveexec_b32"
-            | "s_nor_saveexec_b32"
-            | "s_xnor_saveexec_b32"
-            | "s_andn1_saveexec_b32"
-            | "s_orn1_saveexec_b32" => {
-                let old_exec = self.read_sgpr(126);
-                let s0 = self.read_op_u32(&src[0]);
-                self.write_sgpr(dst_code, old_exec);
-                let new_exec = self.emit_saveexec_32(name, s0, old_exec);
-                self.write_sgpr(126, new_exec);
-                let nz = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[new_exec, zero32]);
-                self.write_scc(nz);
-            }
-            "s_and_saveexec_b64"
-            | "s_or_saveexec_b64"
-            | "s_xor_saveexec_b64"
-            | "s_andn2_saveexec_b64"
-            | "s_orn2_saveexec_b64"
-            | "s_nand_saveexec_b64"
-            | "s_nor_saveexec_b64"
-            | "s_xnor_saveexec_b64"
-            | "s_andn1_saveexec_b64"
-            | "s_orn1_saveexec_b64" => {
-                let old_exec = self.read_sgpr64(126);
-                let s0 = self.read_op_u64(&src[0]);
-                self.write_sgpr64(dst_code, old_exec);
-                let new_exec = self.emit_saveexec_64(name, s0, old_exec);
-                self.write_sgpr64(126, new_exec);
-                let nz = self.scc_from_u64_nz(new_exec);
-                self.write_scc(nz);
-            }
-            "s_andn1_wrexec_b32" | "s_andn2_wrexec_b32" => {
-                let old_exec = self.read_sgpr(126);
-                let s0 = self.read_op_u32(&src[0]);
-                let res = if name == "s_andn1_wrexec_b32" {
-                    let ns0 = self.b.emit_res(OP_NOT, u32_ty, &[s0]);
-                    self.b.emit_res(OP_BITWISE_AND, u32_ty, &[ns0, old_exec])
-                } else {
-                    let ne = self.b.emit_res(OP_NOT, u32_ty, &[old_exec]);
-                    self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, ne])
-                };
-                self.write_sgpr(dst_code, res);
-                self.write_sgpr(126, res);
-                let nz = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[res, zero32]);
-                self.write_scc(nz);
-            }
-            "s_andn1_wrexec_b64" | "s_andn2_wrexec_b64" => {
-                let old_exec = self.read_sgpr64(126);
-                let s0 = self.read_op_u64(&src[0]);
-                let res = if name == "s_andn1_wrexec_b64" {
-                    let ns0 = self.b.emit_res(OP_NOT, u64_ty, &[s0]);
-                    self.b.emit_res(OP_BITWISE_AND, u64_ty, &[ns0, old_exec])
-                } else {
-                    let ne = self.b.emit_res(OP_NOT, u64_ty, &[old_exec]);
-                    self.b.emit_res(OP_BITWISE_AND, u64_ty, &[s0, ne])
-                };
-                self.write_sgpr64(dst_code, res);
-                self.write_sgpr64(126, res);
-                let nz = self.scc_from_u64_nz(res);
+            _ if name.contains("_saveexec_") || name.contains("_wrexec_") => {
+                let saves = name.contains("_saveexec_");
+                let old_exec = self.read_sgpr_w(126, wide);
+                let s0 = self.read_op_w(&src[0], wide);
+                if saves {
+                    self.write_sgpr_w(dst_code, old_exec, wide);
+                }
+                let new_exec = self.emit_logic(name, ty, s0, old_exec);
+                if !saves {
+                    self.write_sgpr_w(dst_code, new_exec, wide);
+                }
+                self.write_sgpr_w(126, new_exec, wide);
+                let nz = self.scc_nonzero(new_exec, wide);
                 self.write_scc(nz);
             }
 
-            "s_wqm_b32" => {
+            "s_wqm_b32" | "s_wqm_b64" => {
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM);
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM_QUAD);
-                let s0 = self.read_op_u32(&src[0]);
-                let bit = self.lane_bit_from_mask(s0, zero32);
-                let scope = self.b.const_u32(SCOPE_SUBGROUP);
-                let dir_h = self.b.const_u32(0);
-                let dir_v = self.b.const_u32(1);
-                let h = self.b.emit_res(
-                    OP_GROUP_NON_UNIFORM_QUAD_SWAP,
-                    bool_ty,
-                    &[scope, bit, dir_h],
-                );
-                let qh = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[bit, h]);
-                let v = self.b.emit_res(
-                    OP_GROUP_NON_UNIFORM_QUAD_SWAP,
-                    bool_ty,
-                    &[scope, qh, dir_v],
-                );
-                let wqm = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[qh, v]);
-                let (lo, _) = self.ballot_lane_bool(wqm, false);
-                write32_nz(self, lo);
-            }
-            "s_wqm_b64" => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM);
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_QUAD);
-                let s0 = self.read_op_u64(&src[0]);
-                let (lo_in, hi_in) = self.unpack_u64(s0);
+                let s0 = self.read_op_w(&src[0], wide);
+                let (lo_in, hi_in) = if wide { self.unpack_u64(s0) } else { (s0, zero32) };
                 let bit = self.lane_bit_from_mask(lo_in, hi_in);
                 let scope = self.b.const_u32(SCOPE_SUBGROUP);
                 let dir_h = self.b.const_u32(0);
@@ -490,65 +284,32 @@ impl<'a> LoweringCtx<'a> {
                 );
                 let wqm = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[qh, v]);
                 let (lo, hi) = self.ballot_lane_bool(wqm, false);
-                let res = self.pack_u64(lo, hi);
-                write64_nz(self, res);
+                let res = if wide { self.pack_u64(lo, hi) } else { lo };
+                self.write_sgpr_nz(dst_code, res, wide);
             }
-            "s_quadmask_b32" => {
-                let s0 = self.read_op_u32(&src[0]);
-                let mut acc = zero32;
-                let c15 = self.b.const_u32(0xF);
-                for q in 0..8u32 {
-                    let sh = self.b.const_u32(q * 4);
-                    let nib = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[s0, sh]);
-                    let m = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[nib, c15]);
-                    let nz = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[m, zero32]);
-                    let bit = self.b.const_u32(1u32 << q);
-                    let add = self.b.select(u32_ty, nz, bit, zero32);
-                    acc = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[acc, add]);
+            "s_quadmask_b32" | "s_quadmask_b64" => {
+                let s0 = self.read_op_w(&src[0], wide);
+                let mut acc = zero;
+                let c15 = self.const_w(0xF, wide);
+                let quads: u64 = if wide { 16 } else { 8 };
+                for q in 0..quads {
+                    let sh = self.const_w(q * 4, wide);
+                    let nib = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[s0, sh]);
+                    let m = self.b.emit_res(OP_BITWISE_AND, ty, &[nib, c15]);
+                    let nz = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[m, zero]);
+                    let bit = self.const_w(1 << q, wide);
+                    let add = self.b.select(ty, nz, bit, zero);
+                    acc = self.b.emit_res(OP_BITWISE_OR, ty, &[acc, add]);
                 }
-                write32_nz(self, acc);
-            }
-            "s_quadmask_b64" => {
-                let s0 = self.read_op_u64(&src[0]);
-                let mut acc = zero64;
-                let c15 = self.b.const_u64(0xF);
-                for q in 0..16u64 {
-                    let sh = self.b.const_u64(q * 4);
-                    let nib = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[s0, sh]);
-                    let m = self.b.emit_res(OP_BITWISE_AND, u64_ty, &[nib, c15]);
-                    let nz = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[m, zero64]);
-                    let bit = self.b.const_u64(1u64 << q);
-                    let add = self.b.select(u64_ty, nz, bit, zero64);
-                    acc = self.b.emit_res(OP_BITWISE_OR, u64_ty, &[acc, add]);
-                }
-                write64_nz(self, acc);
+                self.write_sgpr_nz(dst_code, acc, wide);
             }
 
-            "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
-                let a = self.read_op_u32(&src[0]);
+            "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" | "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
+                let a = self.read_op_w(&src[0], wide);
                 let sh_raw = self.read_op_u32(&src[1]);
-                let m31 = self.b.const_u32(31);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[sh_raw, m31]);
-                let op = match name {
-                    "s_lshl_b32" => OP_SHIFT_LEFT_LOGICAL,
-                    "s_lshr_b32" => OP_SHIFT_RIGHT_LOGICAL,
-                    _ => OP_SHIFT_RIGHT_ARITHMETIC,
-                };
-                let res = self.b.emit_res(op, u32_ty, &[a, sh]);
-                write32_nz(self, res);
-            }
-            "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
-                let a = self.read_op_u64(&src[0]);
-                let sh_raw = self.read_op_u32(&src[1]);
-                let m63 = self.b.const_u32(63);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[sh_raw, m63]);
-                let op = match name {
-                    "s_lshl_b64" => OP_SHIFT_LEFT_LOGICAL,
-                    "s_lshr_b64" => OP_SHIFT_RIGHT_LOGICAL,
-                    _ => OP_SHIFT_RIGHT_ARITHMETIC,
-                };
-                let res = self.b.emit_res(op, u64_ty, &[a, sh]);
-                write64_nz(self, res);
+                let sh = self.bit_index(sh_raw, wide);
+                let res = self.b.emit_res(shift_op(name), ty, &[a, sh]);
+                self.write_sgpr_nz(dst_code, res, wide);
             }
 
             "s_bfe_u32" | "s_bfe_i32" => {
@@ -570,7 +331,7 @@ impl<'a> LoweringCtx<'a> {
                 let ext = self.b.emit_res(right, u32_ty, &[up, above]);
                 let is_zero = self.b.emit_res(OP_I_EQUAL, bool_ty, &[width, zero32]);
                 let res = self.b.select(u32_ty, is_zero, zero32, ext);
-                write32_nz(self, res);
+                self.write_sgpr_nz(dst_code, res, wide);
             }
             "s_bfe_u64" | "s_bfe_i64" => {
                 let a = self.read_op_u64(&src[0]);
@@ -594,92 +355,42 @@ impl<'a> LoweringCtx<'a> {
                 let ext = self.b.emit_res(r_op, u64_ty, &[left, rem]);
                 let is_zero = self.b.emit_res(OP_I_EQUAL, bool_ty, &[width, zero32]);
                 let res = self.b.select(u64_ty, is_zero, zero64, ext);
-                write64_nz(self, res);
+                self.write_sgpr_nz(dst_code, res, wide);
             }
-            "s_bfm_b32" => {
+            "s_bfm_b32" | "s_bfm_b64" => {
                 let w_raw = self.read_op_u32(&src[0]);
                 let o_raw = self.read_op_u32(&src[1]);
-                let m31 = self.b.const_u32(31);
-                let w = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w_raw, m31]);
-                let o = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[o_raw, m31]);
-                let one = self.b.const_u32(1);
-                let sh = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, w]);
-                let mask = self.b.emit_res(OP_I_SUB, u32_ty, &[sh, one]);
-                let res = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[mask, o]);
-                self.write_sgpr(dst_code, res);
+                let res = self.bitfield_mask(w_raw, o_raw, wide);
+                self.write_sgpr_w(dst_code, res, wide);
             }
-            "s_bfm_b64" => {
-                let w_raw = self.read_op_u32(&src[0]);
-                let o_raw = self.read_op_u32(&src[1]);
-                let m63 = self.b.const_u32(63);
-                let w = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w_raw, m63]);
-                let o = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[o_raw, m63]);
-                let one = self.b.const_u64(1);
-                let sh = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[one, w]);
-                let mask = self.b.emit_res(OP_I_SUB, u64_ty, &[sh, one]);
-                let res = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[mask, o]);
-                self.write_sgpr64(dst_code, res);
-            }
-            "s_bitset0_b32" | "s_bitset1_b32" => {
+            "s_bitset0_b32" | "s_bitset1_b32" | "s_bitset0_b64" | "s_bitset1_b64" => {
                 let bit_raw = self.read_op_u32(&src[0]);
-                let old = self.read_sgpr(dst_code);
-                let m31 = self.b.const_u32(31);
-                let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bit_raw, m31]);
-                let one = self.b.const_u32(1);
-                let mask = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, bit]);
-                let res = if name == "s_bitset1_b32" {
-                    self.b.emit_res(OP_BITWISE_OR, u32_ty, &[old, mask])
+                let old = self.read_sgpr_w(dst_code, wide);
+                let bit = self.bit_index(bit_raw, wide);
+                let one = self.const_w(1, wide);
+                let mask = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, ty, &[one, bit]);
+                let res = if name.starts_with("s_bitset1") {
+                    self.b.emit_res(OP_BITWISE_OR, ty, &[old, mask])
                 } else {
-                    let inv = self.b.emit_res(OP_NOT, u32_ty, &[mask]);
-                    self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, inv])
+                    let inv = self.b.emit_res(OP_NOT, ty, &[mask]);
+                    self.b.emit_res(OP_BITWISE_AND, ty, &[old, inv])
                 };
-                self.write_sgpr(dst_code, res);
+                self.write_sgpr_w(dst_code, res, wide);
             }
-            "s_bitset0_b64" | "s_bitset1_b64" => {
-                let bit_raw = self.read_op_u32(&src[0]);
-                let old = self.read_sgpr64(dst_code);
-                let m63 = self.b.const_u32(63);
-                let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bit_raw, m63]);
-                let one = self.b.const_u64(1);
-                let mask = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[one, bit]);
-                let res = if name == "s_bitset1_b64" {
-                    self.b.emit_res(OP_BITWISE_OR, u64_ty, &[old, mask])
+            "s_bcnt1_i32_b32" | "s_bcnt0_i32_b32" | "s_bcnt1_i32_b64" | "s_bcnt0_i32_b64" => {
+                let v = self.read_op_not(&src[0], wide, name.starts_with("s_bcnt0"));
+                let res = if wide {
+                    let (lo, hi) = self.unpack_u64(v);
+                    let c0 = self.b.emit_res(OP_BIT_COUNT, u32_ty, &[lo]);
+                    let c1 = self.b.emit_res(OP_BIT_COUNT, u32_ty, &[hi]);
+                    self.b.emit_res(OP_I_ADD, u32_ty, &[c0, c1])
                 } else {
-                    let inv = self.b.emit_res(OP_NOT, u64_ty, &[mask]);
-                    self.b.emit_res(OP_BITWISE_AND, u64_ty, &[old, inv])
+                    self.b.emit_res(OP_BIT_COUNT, u32_ty, &[v])
                 };
-                self.write_sgpr64(dst_code, res);
-            }
-            "s_bcnt1_i32_b32" | "s_bcnt0_i32_b32" => {
-                let a = self.read_op_u32(&src[0]);
-                let v = if name == "s_bcnt0_i32_b32" {
-                    self.b.emit_res(OP_NOT, u32_ty, &[a])
-                } else {
-                    a
-                };
-                let res = self.b.emit_res(OP_BIT_COUNT, u32_ty, &[v]);
-                write32_nz(self, res);
-            }
-            "s_bcnt1_i32_b64" | "s_bcnt0_i32_b64" => {
-                let a = self.read_op_u64(&src[0]);
-                let v = if name == "s_bcnt0_i32_b64" {
-                    self.b.emit_res(OP_NOT, u64_ty, &[a])
-                } else {
-                    a
-                };
-                let (lo, hi) = self.unpack_u64(v);
-                let c0 = self.b.emit_res(OP_BIT_COUNT, u32_ty, &[lo]);
-                let c1 = self.b.emit_res(OP_BIT_COUNT, u32_ty, &[hi]);
-                let res = self.b.emit_res(OP_I_ADD, u32_ty, &[c0, c1]);
-                write32_nz(self, res);
+                self.write_sgpr_nz(dst_code, res, false);
             }
             "s_ff1_i32_b32" | "s_ff0_i32_b32" => {
-                let a = self.read_op_u32(&src[0]);
-                let v = if name == "s_ff0_i32_b32" {
-                    self.b.emit_res(OP_NOT, u32_ty, &[a])
-                } else {
-                    a
-                };
+                let v = self.read_op_not(&src[0], false, name == "s_ff0_i32_b32");
                 let res = self.b.glsl(u32_ty, GLSL_FIND_I_LSB, &[v]);
                 self.write_sgpr(dst_code, res);
             }
@@ -692,16 +403,10 @@ impl<'a> LoweringCtx<'a> {
                     && self.opts.target.wave64 == super::Wave64::Native
                     && !self.wave_halves =>
             {
-                let a = self.read_op_u64(&src[0]);
-                let v = if name == "s_ff0_i32_b64" {
-                    self.b.emit_res(OP_NOT, u64_ty, &[a])
-                } else {
-                    a
-                };
+                let v = self.read_op_not(&src[0], true, name == "s_ff0_i32_b64");
                 let (lo, hi) = self.unpack_u64(v);
-                let zero = self.b.const_u32(0);
                 let uvec4_ty = self.b.ty_uvec4();
-                let bits = self.b.composite_construct(uvec4_ty, &[lo, hi, zero, zero]);
+                let bits = self.b.composite_construct(uvec4_ty, &[lo, hi, zero32, zero32]);
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM);
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
                 let scope = self.b.const_u32(SCOPE_SUBGROUP);
@@ -718,19 +423,13 @@ impl<'a> LoweringCtx<'a> {
                     at
                 };
                 // No bit set: the find is undefined, the console's answer -1.
-                let zero64 = self.b.const_u64(0);
                 let none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[v, zero64]);
                 let neg1 = self.b.const_u32(u32::MAX);
                 let res = self.b.select(u32_ty, none, neg1, at);
                 self.write_sgpr(dst_code, res);
             }
             "s_ff1_i32_b64" | "s_ff0_i32_b64" => {
-                let a = self.read_op_u64(&src[0]);
-                let v = if name == "s_ff0_i32_b64" {
-                    self.b.emit_res(OP_NOT, u64_ty, &[a])
-                } else {
-                    a
-                };
+                let v = self.read_op_not(&src[0], true, name == "s_ff0_i32_b64");
                 let (lo, hi) = self.unpack_u64(v);
                 let l0 = self.b.glsl(u32_ty, GLSL_FIND_I_LSB, &[lo]);
                 let l1 = self.b.glsl(u32_ty, GLSL_FIND_I_LSB, &[hi]);
@@ -743,51 +442,26 @@ impl<'a> LoweringCtx<'a> {
                 let res = self.b.select(u32_ty, lo_is_none, hi_res, l0);
                 self.write_sgpr(dst_code, res);
             }
-            "s_flbit_i32_b32" => {
+            "s_flbit_i32_b32" | "s_flbit_i32" => {
                 let a = self.read_op_u32(&src[0]);
-                let msb = self.b.glsl(u32_ty, GLSL_FIND_U_MSB, &[a]);
-                let c31 = self.b.const_u32(31);
-                let neg1 = self.b.const_u32(u32::MAX);
-                let clz = self.b.emit_res(OP_I_SUB, u32_ty, &[c31, msb]);
-                let is_none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[msb, neg1]);
-                let res = self.b.select(u32_ty, is_none, neg1, clz);
+                let res = self.leading_zeros(a, name == "s_flbit_i32");
                 self.write_sgpr(dst_code, res);
             }
-            "s_flbit_i32_b64" => {
+            "s_flbit_i32_b64" | "s_flbit_i32_i64" => {
                 let a = self.read_op_u64(&src[0]);
                 let (lo, hi) = self.unpack_u64(a);
+                let (lo, hi) = if name == "s_flbit_i32_i64" {
+                    let c31 = self.b.const_u32(31);
+                    let sign = self.b.emit_res(OP_SHIFT_RIGHT_ARITHMETIC, u32_ty, &[hi, c31]);
+                    let hi_x = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[hi, sign]);
+                    let lo_x = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[lo, sign]);
+                    (lo_x, hi_x)
+                } else {
+                    (lo, hi)
+                };
                 let m_hi = self.b.glsl(u32_ty, GLSL_FIND_U_MSB, &[hi]);
                 let m_lo = self.b.glsl(u32_ty, GLSL_FIND_U_MSB, &[lo]);
                 let c31 = self.b.const_u32(31);
-                let c63 = self.b.const_u32(63);
-                let neg1 = self.b.const_u32(u32::MAX);
-                let clz_hi = self.b.emit_res(OP_I_SUB, u32_ty, &[c31, m_hi]);
-                let clz_lo = self.b.emit_res(OP_I_SUB, u32_ty, &[c63, m_lo]);
-                let lo_none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[m_lo, neg1]);
-                let lo_res = self.b.select(u32_ty, lo_none, neg1, clz_lo);
-                let hi_none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[m_hi, neg1]);
-                let res = self.b.select(u32_ty, hi_none, lo_res, clz_hi);
-                self.write_sgpr(dst_code, res);
-            }
-            "s_flbit_i32" => {
-                let a = self.read_op_u32(&src[0]);
-                let msb = self.b.glsl(u32_ty, GLSL_FIND_S_MSB, &[a]);
-                let c31 = self.b.const_u32(31);
-                let neg1 = self.b.const_u32(u32::MAX);
-                let clz = self.b.emit_res(OP_I_SUB, u32_ty, &[c31, msb]);
-                let is_none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[msb, neg1]);
-                let res = self.b.select(u32_ty, is_none, neg1, clz);
-                self.write_sgpr(dst_code, res);
-            }
-            "s_flbit_i32_i64" => {
-                let a = self.read_op_u64(&src[0]);
-                let (lo, hi) = self.unpack_u64(a);
-                let c31 = self.b.const_u32(31);
-                let sign = self.b.emit_res(OP_SHIFT_RIGHT_ARITHMETIC, u32_ty, &[hi, c31]);
-                let hi_x = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[hi, sign]);
-                let lo_x = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[lo, sign]);
-                let m_hi = self.b.glsl(u32_ty, GLSL_FIND_U_MSB, &[hi_x]);
-                let m_lo = self.b.glsl(u32_ty, GLSL_FIND_U_MSB, &[lo_x]);
                 let c63 = self.b.const_u32(63);
                 let neg1 = self.b.const_u32(u32::MAX);
                 let clz_hi = self.b.emit_res(OP_I_SUB, u32_ty, &[c31, m_hi]);
@@ -811,20 +485,12 @@ impl<'a> LoweringCtx<'a> {
                 let res = self.pack_u64(r_lo, r_hi);
                 self.write_sgpr64(dst_code, res);
             }
-            "s_sext_i32_i8" => {
+            "s_sext_i32_i8" | "s_sext_i32_i16" => {
                 let a = self.read_op_u32(&src[0]);
-                let c8 = self.b.const_u32(8);
+                let width = self.b.const_u32(if name == "s_sext_i32_i8" { 8 } else { 16 });
                 let res = self
                     .b
-                    .emit_res(OP_BITFIELD_S_EXTRACT, u32_ty, &[a, zero32, c8]);
-                self.write_sgpr(dst_code, res);
-            }
-            "s_sext_i32_i16" => {
-                let a = self.read_op_u32(&src[0]);
-                let c16 = self.b.const_u32(16);
-                let res = self
-                    .b
-                    .emit_res(OP_BITFIELD_S_EXTRACT, u32_ty, &[a, zero32, c16]);
+                    .emit_res(OP_BITFIELD_S_EXTRACT, u32_ty, &[a, zero32, width]);
                 self.write_sgpr(dst_code, res);
             }
             "s_bitreplicate_b64_b32" => {
@@ -862,159 +528,84 @@ impl<'a> LoweringCtx<'a> {
                 self.write_sgpr(dst_code, res);
             }
 
-            "s_cmp_eq_i32" | "s_cmp_eq_u32" => {
-                let (a, b) = if let Some((_, reg)) = self.loop_xor.filter(|&(at, _)| at == inst.offset) {
+            "s_cmp_eq_i32" | "s_cmp_eq_u32" | "s_cmp_lg_i32" | "s_cmp_lg_u32" | "s_cmp_gt_i32"
+            | "s_cmp_ge_i32" | "s_cmp_lt_i32" | "s_cmp_le_i32" | "s_cmp_gt_u32" | "s_cmp_ge_u32"
+            | "s_cmp_lt_u32" | "s_cmp_le_u32" | "s_cmp_eq_u64" | "s_cmp_lg_u64" | "s_cmpk_eq_i32"
+            | "s_cmpk_lg_i32" | "s_cmpk_gt_i32" | "s_cmpk_ge_i32" | "s_cmpk_lt_i32"
+            | "s_cmpk_le_i32" | "s_cmpk_eq_u32" | "s_cmpk_lg_u32" | "s_cmpk_gt_u32"
+            | "s_cmpk_ge_u32" | "s_cmpk_lt_u32" | "s_cmpk_le_u32" => {
+                let loop_reg = self
+                    .loop_xor
+                    .filter(|&(at, _)| at == inst.offset && matches!(name, "s_cmp_eq_i32" | "s_cmp_eq_u32"));
+                let rest = name.strip_prefix("s_cmpk_");
+                let (a, b) = if let Some((_, reg)) = loop_reg {
                     (self.read_sgpr(reg), zero32)
+                } else if let Some(rest) = rest {
+                    let a = self.read_op_u32(&src[0]);
+                    let k = if rest.ends_with("_i32") { simm } else { u32::from(imm.unwrap_or(0)) };
+                    (a, self.b.const_u32(k))
                 } else {
-                    (self.read_op_u32(&src[0]), self.read_op_u32(&src[1]))
+                    (self.read_op_w(&src[0], wide), self.read_op_w(&src[1], wide))
                 };
-                let c = self.b.emit_res(OP_I_EQUAL, bool_ty, &[a, b]);
-                self.write_scc(c);
-            }
-            "s_cmp_lg_i32" | "s_cmp_lg_u32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let c = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[a, b]);
-                self.write_scc(c);
-            }
-            "s_cmp_gt_i32" | "s_cmp_ge_i32" | "s_cmp_lt_i32" | "s_cmp_le_i32"
-            | "s_cmp_gt_u32" | "s_cmp_ge_u32" | "s_cmp_lt_u32" | "s_cmp_le_u32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
-                let op = match name {
-                    "s_cmp_gt_i32" => OP_S_GREATER_THAN,
-                    "s_cmp_ge_i32" => OP_S_GREATER_THAN_EQUAL,
-                    "s_cmp_lt_i32" => OP_S_LESS_THAN,
-                    "s_cmp_le_i32" => OP_S_LESS_THAN_EQUAL,
-                    "s_cmp_gt_u32" => OP_U_GREATER_THAN,
-                    "s_cmp_ge_u32" => OP_U_GREATER_THAN_EQUAL,
-                    "s_cmp_lt_u32" => OP_U_LESS_THAN,
-                    _ => OP_U_LESS_THAN_EQUAL,
-                };
+                let (cond, kind) = rest.or_else(|| name.strip_prefix("s_cmp_")).unwrap_or(name).split_at(2);
+                let op = int_compare(cond, kind == "_i32").expect("a listed scalar compare");
                 let c = self.b.emit_res(op, bool_ty, &[a, b]);
                 self.write_scc(c);
             }
-            "s_cmp_eq_u64" | "s_cmp_lg_u64" => {
-                let a = self.read_op_u64(&src[0]);
-                let b = self.read_op_u64(&src[1]);
-                let op = if name == "s_cmp_eq_u64" {
-                    OP_I_EQUAL
-                } else {
-                    OP_I_NOT_EQUAL
-                };
-                let c = self.b.emit_res(op, bool_ty, &[a, b]);
-                self.write_scc(c);
-            }
-            "s_cmpk_eq_i32" | "s_cmpk_lg_i32" | "s_cmpk_gt_i32" | "s_cmpk_ge_i32"
-            | "s_cmpk_lt_i32" | "s_cmpk_le_i32" | "s_cmpk_eq_u32" | "s_cmpk_lg_u32"
-            | "s_cmpk_gt_u32" | "s_cmpk_ge_u32" | "s_cmpk_lt_u32" | "s_cmpk_le_u32" => {
-                let a = self.read_op_u32(&src[0]);
-                let raw_imm = imm.unwrap_or(0);
-                let b = if name.ends_with("_i32") {
-                    self.b.const_u32(i32::from(raw_imm as i16) as u32)
-                } else {
-                    self.b.const_u32(u32::from(raw_imm))
-                };
-                let op = match name {
-                    "s_cmpk_eq_i32" | "s_cmpk_eq_u32" => OP_I_EQUAL,
-                    "s_cmpk_lg_i32" | "s_cmpk_lg_u32" => OP_I_NOT_EQUAL,
-                    "s_cmpk_gt_i32" => OP_S_GREATER_THAN,
-                    "s_cmpk_ge_i32" => OP_S_GREATER_THAN_EQUAL,
-                    "s_cmpk_lt_i32" => OP_S_LESS_THAN,
-                    "s_cmpk_le_i32" => OP_S_LESS_THAN_EQUAL,
-                    "s_cmpk_gt_u32" => OP_U_GREATER_THAN,
-                    "s_cmpk_ge_u32" => OP_U_GREATER_THAN_EQUAL,
-                    "s_cmpk_lt_u32" => OP_U_LESS_THAN,
-                    _ => OP_U_LESS_THAN_EQUAL,
-                };
-                let c = self.b.emit_res(op, bool_ty, &[a, b]);
-                self.write_scc(c);
-            }
-            "s_bitcmp0_b32" | "s_bitcmp1_b32" => {
-                let a = self.read_op_u32(&src[0]);
+            "s_bitcmp0_b32" | "s_bitcmp1_b32" | "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
+                let a = self.read_op_w(&src[0], wide);
                 let bit_raw = self.read_op_u32(&src[1]);
-                let m31 = self.b.const_u32(31);
-                let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bit_raw, m31]);
-                let sh = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[a, bit]);
-                let one = self.b.const_u32(1);
-                let v = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[sh, one]);
-                let op = if name == "s_bitcmp1_b32" {
+                let bit = self.bit_index(bit_raw, wide);
+                let sh = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[a, bit]);
+                let one = self.const_w(1, wide);
+                let v = self.b.emit_res(OP_BITWISE_AND, ty, &[sh, one]);
+                let op = if name.starts_with("s_bitcmp1") {
                     OP_I_NOT_EQUAL
                 } else {
                     OP_I_EQUAL
                 };
-                let c = self.b.emit_res(op, bool_ty, &[v, zero32]);
-                self.write_scc(c);
-            }
-            "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
-                let a = self.read_op_u64(&src[0]);
-                let bit_raw = self.read_op_u32(&src[1]);
-                let m63 = self.b.const_u32(63);
-                let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bit_raw, m63]);
-                let sh = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[a, bit]);
-                let one = self.b.const_u64(1);
-                let v = self.b.emit_res(OP_BITWISE_AND, u64_ty, &[sh, one]);
-                let op = if name == "s_bitcmp1_b64" {
-                    OP_I_NOT_EQUAL
-                } else {
-                    OP_I_EQUAL
-                };
-                let c = self.b.emit_res(op, bool_ty, &[v, zero64]);
+                let c = self.b.emit_res(op, bool_ty, &[v, zero]);
                 self.write_scc(c);
             }
 
-            "s_getpc_b64" => {
+            "s_getpc_b64" | "s_swappc_b64" => {
                 let pc = (inst.offset + 4) as u64;
                 let v = self.b.const_u64(pc);
                 self.write_sgpr64(dst_code, v);
-            }
-            "s_swappc_b64" => {
-                let pc = (inst.offset + 4) as u64;
-                let v = self.b.const_u64(pc);
-                self.write_sgpr64(dst_code, v);
-                self.invalidate_cache();
+                if name == "s_swappc_b64" {
+                    self.invalidate_cache();
+                }
             }
             "s_getreg_b32" => {
                 self.write_sgpr(dst_code, zero32);
             }
-            "s_setreg_imm32_b32" => {
-                let field = imm.unwrap_or(0);
-                let (id, at, size) = (field & 0x3F, u32::from(field >> 6 & 0x1F), u32::from(field >> 11) + 1);
-                let value = inst.words.get(1).copied().unwrap_or(0);
-                if self.half_by_variable && id == 1 && at < 4 && at + size > 2 {
-                    let (mut keep, mut set) = (0u32, 0u32);
-                    for bit in 2..4 {
-                        if bit >= at && bit < at + size {
-                            set |= (value >> (bit - at) & 1) << (bit - 2);
-                        } else {
-                            keep |= 1 << (bit - 2);
-                        }
-                    }
-                    let u32_ty = self.b.ty_u32();
-                    let var = self.round_half_var();
-                    let old = self.b.load(u32_ty, var);
-                    let keep = self.b.const_u32(keep);
-                    let set = self.b.const_u32(set);
-                    let kept = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, keep]);
-                    let new = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[kept, set]);
-                    self.b.store(var, new);
-                }
-            }
-            "s_setreg_b32" => {
+            "s_setreg_imm32_b32" | "s_setreg_b32" => {
                 let field = imm.unwrap_or(0);
                 let (id, at, size) = (field & 0x3F, u32::from(field >> 6 & 0x1F), u32::from(field >> 11) + 1);
                 if self.half_by_variable && id == 1 && at < 4 && at + size > 2 {
-                    let written = (2..4).filter(|&bit| bit >= at && bit < at + size).fold(0u32, |m, bit| m | 1 << (bit - 2));
-                    let u32_ty = self.b.ty_u32();
-                    let value = self.read_op_u32(&src[0]);
-                    let by = self.b.const_u32(at.abs_diff(2));
-                    let placed = self.b.emit_res(if at <= 2 { OP_SHIFT_RIGHT_LOGICAL } else { OP_SHIFT_LEFT_LOGICAL }, u32_ty, &[value, by]);
+                    let bits = (2..4).filter(|&bit| bit >= at && bit < at + size);
+                    let written = bits.clone().fold(0u32, |m, bit| m | 1 << (bit - 2));
+                    let placed = (name == "s_setreg_b32").then(|| {
+                        let value = self.read_op_u32(&src[0]);
+                        let by = self.b.const_u32(at.abs_diff(2));
+                        let shift = if at <= 2 { OP_SHIFT_RIGHT_LOGICAL } else { OP_SHIFT_LEFT_LOGICAL };
+                        self.b.emit_res(shift, u32_ty, &[value, by])
+                    });
                     let var = self.round_half_var();
                     let old = self.b.load(u32_ty, var);
                     let keep = self.b.const_u32(!written & 3);
-                    let written = self.b.const_u32(written);
+                    let set = match placed {
+                        Some(_) => self.b.const_u32(written),
+                        None => {
+                            let value = inst.words.get(1).copied().unwrap_or(0);
+                            self.b.const_u32(bits.fold(0, |m, bit| m | (value >> (bit - at) & 1) << (bit - 2)))
+                        }
+                    };
                     let kept = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, keep]);
-                    let set = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[placed, written]);
+                    let set = match placed {
+                        Some(placed) => self.b.emit_res(OP_BITWISE_AND, u32_ty, &[placed, set]),
+                        None => set,
+                    };
                     let new = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[kept, set]);
                     self.b.store(var, new);
                 }
@@ -1031,12 +622,7 @@ impl<'a> LoweringCtx<'a> {
             | "s_set_gpr_idx_off"
             | "s_set_gpr_idx_mode" => {
             }
-            _ => {
-                return Err(SpirvError::UnsupportedOpcode {
-                    offset: inst.offset,
-                    opcode: name.to_string(),
-                });
-            }
+            _ => return Err(unsupported(inst, name)),
         }
         if let Some(res_b) = propagated_bool {
             self.lane_bool_cache.insert(dst_code, res_b);
@@ -1057,136 +643,134 @@ impl<'a> LoweringCtx<'a> {
         self.b.select(u32_ty, negative, negated, x)
     }
 
-    fn emit_bitwise_32(&mut self, name: &str, a: u32, b: u32) -> u32 {
+    fn read_op_w(&mut self, op: &Operand, wide: bool) -> u32 {
+        if wide { self.read_op_u64(op) } else { self.read_op_u32(op) }
+    }
+
+    fn read_op_not(&mut self, op: &Operand, wide: bool, invert: bool) -> u32 {
+        let v = self.read_op_w(op, wide);
+        if !invert {
+            return v;
+        }
+        let ty = if wide { self.b.ty_u64() } else { self.b.ty_u32() };
+        self.b.emit_res(OP_NOT, ty, &[v])
+    }
+
+    fn read_sgpr_w(&mut self, code: u8, wide: bool) -> u32 {
+        if wide { self.read_sgpr64(code) } else { self.read_sgpr(code) }
+    }
+
+    fn write_sgpr_w(&mut self, code: u8, value: u32, wide: bool) {
+        if wide {
+            self.write_sgpr64(code, value);
+        } else {
+            self.write_sgpr(code, value);
+        }
+    }
+
+    fn const_w(&mut self, value: u64, wide: bool) -> u32 {
+        if wide { self.b.const_u64(value) } else { self.b.const_u32(value as u32) }
+    }
+
+    fn scc_nonzero(&mut self, value: u32, wide: bool) -> u32 {
+        if wide {
+            return self.scc_from_u64_nz(value);
+        }
+        let bool_ty = self.b.ty_bool();
+        let zero = self.b.const_u32(0);
+        self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[value, zero])
+    }
+
+    fn write_sgpr_nz(&mut self, code: u8, value: u32, wide: bool) {
+        self.write_sgpr_w(code, value, wide);
+        let nz = self.scc_nonzero(value, wide);
+        self.write_scc(nz);
+    }
+
+    pub(super) fn carry_parts(&mut self, op: u32, a: u32, b: u32) -> (u32, u32) {
         let u32_ty = self.b.ty_u32();
-        match name {
-            "s_and_b32" => self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, b]),
-            "s_or_b32" => self.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, b]),
-            "s_xor_b32" => self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, b]),
-            "s_andn2_b32" => {
-                let nb = self.b.emit_res(OP_NOT, u32_ty, &[b]);
-                self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, nb])
-            }
-            "s_orn2_b32" => {
-                let nb = self.b.emit_res(OP_NOT, u32_ty, &[b]);
-                self.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, nb])
-            }
-            "s_nand_b32" => {
-                let x = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, b]);
-                self.b.emit_res(OP_NOT, u32_ty, &[x])
-            }
-            "s_nor_b32" => {
-                let x = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, b]);
-                self.b.emit_res(OP_NOT, u32_ty, &[x])
-            }
-            _ => {
-                let x = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, b]);
-                self.b.emit_res(OP_NOT, u32_ty, &[x])
-            }
-        }
+        let carry_ty = self.b.ty_carry_result();
+        let pair = self.b.emit_res(op, carry_ty, &[a, b]);
+        let low = self.b.composite_extract(u32_ty, pair, 0);
+        (low, self.b.composite_extract(u32_ty, pair, 1))
     }
 
-    fn emit_bitwise_64(&mut self, name: &str, a: u32, b: u32) -> u32 {
-        let u64_ty = self.b.ty_u64();
-        match name {
-            "s_and_b64" => self.b.emit_res(OP_BITWISE_AND, u64_ty, &[a, b]),
-            "s_or_b64" => self.b.emit_res(OP_BITWISE_OR, u64_ty, &[a, b]),
-            "s_xor_b64" => self.b.emit_res(OP_BITWISE_XOR, u64_ty, &[a, b]),
-            "s_andn2_b64" => {
-                let nb = self.b.emit_res(OP_NOT, u64_ty, &[b]);
-                self.b.emit_res(OP_BITWISE_AND, u64_ty, &[a, nb])
-            }
-            "s_orn2_b64" => {
-                let nb = self.b.emit_res(OP_NOT, u64_ty, &[b]);
-                self.b.emit_res(OP_BITWISE_OR, u64_ty, &[a, nb])
-            }
-            "s_nand_b64" => {
-                let x = self.b.emit_res(OP_BITWISE_AND, u64_ty, &[a, b]);
-                self.b.emit_res(OP_NOT, u64_ty, &[x])
-            }
-            "s_nor_b64" => {
-                let x = self.b.emit_res(OP_BITWISE_OR, u64_ty, &[a, b]);
-                self.b.emit_res(OP_NOT, u64_ty, &[x])
-            }
-            _ => {
-                let x = self.b.emit_res(OP_BITWISE_XOR, u64_ty, &[a, b]);
-                self.b.emit_res(OP_NOT, u64_ty, &[x])
-            }
-        }
-    }
-
-    fn emit_saveexec_32(&mut self, name: &str, s0: u32, exec: u32) -> u32 {
+    pub(super) fn carry_chain(
+        &mut self,
+        op: u32,
+        a: u32,
+        b: u32,
+        carry_in: Option<u32>,
+    ) -> (u32, u32) {
         let u32_ty = self.b.ty_u32();
-        match name {
-            "s_and_saveexec_b32" => self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, exec]),
-            "s_or_saveexec_b32" => self.b.emit_res(OP_BITWISE_OR, u32_ty, &[s0, exec]),
-            "s_xor_saveexec_b32" => self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[s0, exec]),
-            "s_andn2_saveexec_b32" => {
-                let ne = self.b.emit_res(OP_NOT, u32_ty, &[exec]);
-                self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, ne])
-            }
-            "s_orn2_saveexec_b32" => {
-                let ne = self.b.emit_res(OP_NOT, u32_ty, &[exec]);
-                self.b.emit_res(OP_BITWISE_OR, u32_ty, &[s0, ne])
-            }
-            "s_nand_saveexec_b32" => {
-                let x = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, exec]);
-                self.b.emit_res(OP_NOT, u32_ty, &[x])
-            }
-            "s_nor_saveexec_b32" => {
-                let x = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[s0, exec]);
-                self.b.emit_res(OP_NOT, u32_ty, &[x])
-            }
-            "s_xnor_saveexec_b32" => {
-                let x = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[s0, exec]);
-                self.b.emit_res(OP_NOT, u32_ty, &[x])
-            }
-            "s_andn1_saveexec_b32" => {
-                let ns = self.b.emit_res(OP_NOT, u32_ty, &[s0]);
-                self.b.emit_res(OP_BITWISE_AND, u32_ty, &[ns, exec])
-            }
-            _ => {
-                let ns = self.b.emit_res(OP_NOT, u32_ty, &[s0]);
-                self.b.emit_res(OP_BITWISE_OR, u32_ty, &[ns, exec])
-            }
+        let bool_ty = self.b.ty_bool();
+        let carry_in = carry_in.map(|set| {
+            let one = self.b.const_u32(1);
+            let zero = self.b.const_u32(0);
+            self.b.select(u32_ty, set, one, zero)
+        });
+        let (mut res, mut carry) = self.carry_parts(op, a, b);
+        if let Some(carry_in) = carry_in {
+            let (sum, second) = self.carry_parts(op, res, carry_in);
+            res = sum;
+            carry = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[carry, second]);
         }
+        let zero = self.b.const_u32(0);
+        (res, self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[carry, zero]))
     }
 
-    fn emit_saveexec_64(&mut self, name: &str, s0: u32, exec: u32) -> u32 {
-        let u64_ty = self.b.ty_u64();
-        match name {
-            "s_and_saveexec_b64" => self.b.emit_res(OP_BITWISE_AND, u64_ty, &[s0, exec]),
-            "s_or_saveexec_b64" => self.b.emit_res(OP_BITWISE_OR, u64_ty, &[s0, exec]),
-            "s_xor_saveexec_b64" => self.b.emit_res(OP_BITWISE_XOR, u64_ty, &[s0, exec]),
-            "s_andn2_saveexec_b64" => {
-                let ne = self.b.emit_res(OP_NOT, u64_ty, &[exec]);
-                self.b.emit_res(OP_BITWISE_AND, u64_ty, &[s0, ne])
-            }
-            "s_orn2_saveexec_b64" => {
-                let ne = self.b.emit_res(OP_NOT, u64_ty, &[exec]);
-                self.b.emit_res(OP_BITWISE_OR, u64_ty, &[s0, ne])
-            }
-            "s_nand_saveexec_b64" => {
-                let x = self.b.emit_res(OP_BITWISE_AND, u64_ty, &[s0, exec]);
-                self.b.emit_res(OP_NOT, u64_ty, &[x])
-            }
-            "s_nor_saveexec_b64" => {
-                let x = self.b.emit_res(OP_BITWISE_OR, u64_ty, &[s0, exec]);
-                self.b.emit_res(OP_NOT, u64_ty, &[x])
-            }
-            "s_xnor_saveexec_b64" => {
-                let x = self.b.emit_res(OP_BITWISE_XOR, u64_ty, &[s0, exec]);
-                self.b.emit_res(OP_NOT, u64_ty, &[x])
-            }
-            "s_andn1_saveexec_b64" => {
-                let ns = self.b.emit_res(OP_NOT, u64_ty, &[s0]);
-                self.b.emit_res(OP_BITWISE_AND, u64_ty, &[ns, exec])
-            }
-            _ => {
-                let ns = self.b.emit_res(OP_NOT, u64_ty, &[s0]);
-                self.b.emit_res(OP_BITWISE_OR, u64_ty, &[ns, exec])
-            }
-        }
+    pub(super) fn extended_hi(&mut self, op: u32, a: u32, b: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let carry_ty = self.b.ty_carry_result();
+        let pair = self.b.emit_res(op, carry_ty, &[a, b]);
+        self.b.composite_extract(u32_ty, pair, 1)
+    }
+
+    pub(super) fn bit_index(&mut self, raw: u32, wide: bool) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let mask = self.b.const_u32(if wide { 63 } else { 31 });
+        self.b.emit_res(OP_BITWISE_AND, u32_ty, &[raw, mask])
+    }
+
+    pub(super) fn bitfield_mask(&mut self, w_raw: u32, o_raw: u32, wide: bool) -> u32 {
+        let ty = if wide { self.b.ty_u64() } else { self.b.ty_u32() };
+        let w = self.bit_index(w_raw, wide);
+        let o = self.bit_index(o_raw, wide);
+        let one = self.const_w(1, wide);
+        let sh = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, ty, &[one, w]);
+        let mask = self.b.emit_res(OP_I_SUB, ty, &[sh, one]);
+        self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, ty, &[mask, o])
+    }
+
+    pub(super) fn leading_zeros(&mut self, a: u32, signed: bool) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let find = if signed { GLSL_FIND_S_MSB } else { GLSL_FIND_U_MSB };
+        let msb = self.b.glsl(u32_ty, find, &[a]);
+        let c31 = self.b.const_u32(31);
+        let neg1 = self.b.const_u32(u32::MAX);
+        let clz = self.b.emit_res(OP_I_SUB, u32_ty, &[c31, msb]);
+        let is_none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[msb, neg1]);
+        self.b.select(u32_ty, is_none, neg1, clz)
+    }
+
+    pub(super) fn emit_logic(&mut self, name: &str, ty: u32, a: u32, b: u32) -> u32 {
+        let (op, not_a, not_b, not_res) = match name[2..].split('_').next() {
+            Some("and") => (OP_BITWISE_AND, false, false, false),
+            Some("or") => (OP_BITWISE_OR, false, false, false),
+            Some("xor") => (OP_BITWISE_XOR, false, false, false),
+            Some("andn1") => (OP_BITWISE_AND, true, false, false),
+            Some("orn1") => (OP_BITWISE_OR, true, false, false),
+            Some("andn2") => (OP_BITWISE_AND, false, true, false),
+            Some("orn2") => (OP_BITWISE_OR, false, true, false),
+            Some("nand") => (OP_BITWISE_AND, false, false, true),
+            Some("nor") => (OP_BITWISE_OR, false, false, true),
+            _ => (OP_BITWISE_XOR, false, false, true),
+        };
+        let a = if not_a { self.b.emit_res(OP_NOT, ty, &[a]) } else { a };
+        let b = if not_b { self.b.emit_res(OP_NOT, ty, &[b]) } else { b };
+        let res = self.b.emit_res(op, ty, &[a, b]);
+        if not_res { self.b.emit_res(OP_NOT, ty, &[res]) } else { res }
     }
 
     pub(crate) fn lower_sopp(
@@ -1332,20 +916,14 @@ impl<'a> LoweringCtx<'a> {
         if name.starts_with("s_buffer_") {
             if name.starts_with("s_buffer_load_dword")
                 && let Some(&slot) = self.table_cbv.buffer_loads.get(&inst.offset)
-                && let Some(mut words) = self.load_table_cbv_words(slot, (offset as u32) & !3, dwords)
+                && let Some(words) = self.load_table_cbv_words(slot, (offset as u32) & !3, dwords)
             {
-                self.loaded_tsharps(inst.offset, dst_code, &mut words);
-                for (k, res) in words.into_iter().enumerate() {
-                    self.write_sgpr(dst_code.saturating_add(k as u8), res);
-                }
+                self.write_loaded(inst.offset, dst_code, words);
                 return Ok(());
             }
 
             let Operand::Scalar { code: rsrc_code, .. } = base else {
-                return Err(SpirvError::UnsupportedOpcode {
-                    offset: inst.offset,
-                    opcode: name.to_string(),
-                });
+                return Err(unsupported(inst, name));
             };
 
             let is_store = name.starts_with("s_buffer_store_");
@@ -1355,9 +933,8 @@ impl<'a> LoweringCtx<'a> {
                 let soff = self.read_op_u32(&soffset);
                 let imm_off = self.b.const_u32(offset as u32);
                 let total_off_32 = self.b.emit_res(OP_I_ADD, u32_ty, &[soff, imm_off]);
-                let w0 = self.read_sgpr(rsrc_code);
-                let w1 = self.read_sgpr(rsrc_code.saturating_add(1));
-                let num_records = self.read_sgpr(rsrc_code.saturating_add(2));
+                let [w0, w1, num_records] =
+                    [0, 1, 2].map(|k| self.read_sgpr(rsrc_code.saturating_add(k)));
                 let mask16 = self.b.const_u32(0xFFFF);
                 let hi16 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, mask16]);
                 let base_va = self.pack_u64(w0, hi16);
@@ -1408,9 +985,8 @@ impl<'a> LoweringCtx<'a> {
             let mut card = Vec::new();
             let texture = self.tsharps.loads.contains_key(&inst.offset);
             if self.native_buffers() {
-                let w0 = self.read_sgpr(rsrc_code);
-                let w1 = self.read_sgpr(rsrc_code.saturating_add(1));
-                let num_records = self.read_sgpr(rsrc_code.saturating_add(2));
+                let [w0, w1, num_records] =
+                    [0, 1, 2].map(|k| self.read_sgpr(rsrc_code.saturating_add(k)));
                 let zero = self.b.const_u32(0);
                 let const_soff = match soffset {
                     Operand::Const(125) | Operand::Scalar { code: 125, .. } => Some(0u32),
@@ -1428,15 +1004,13 @@ impl<'a> LoweringCtx<'a> {
                     (self.native_scalar_vsharp(w0, w1, num_records), None, total_const)
                 } else {
                     let soff = self.read_op_u32(&soffset);
+                    let aligned = self.b.const_u32(!3);
+                    let soff_dwords = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[soff, aligned]);
                     if small_imm {
                         // The card bounds soffset + offset against the title's V# as the console does
                         // (vk::instructions::scalar_buffer_loads_end_where_the_console_bounds_them).
-                        let aligned = self.b.const_u32(!3);
-                        let soff_dwords = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[soff, aligned]);
                         (self.native_scalar_vsharp(w0, w1, num_records), Some(soff_dwords), imm_aligned)
                     } else {
-                        let aligned = self.b.const_u32(!3);
-                        let soff_dwords = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[soff, aligned]);
                         let vsharp = self.decode_sbuffer_vsharp([w0, w1, num_records]);
                         let (start_lo, start_hi, records) =
                             self.scalar_window_in_halves(vsharp, soff_dwords, imm_aligned);
@@ -1478,10 +1052,7 @@ impl<'a> LoweringCtx<'a> {
                 }
                 if self.opts.card_check.is_none() {
                     if texture {
-                        self.loaded_tsharps(inst.offset, dst_code, &mut card);
-                        for (k, value) in card.into_iter().enumerate() {
-                            self.write_sgpr(dst_code.saturating_add(k as u8), value);
-                        }
+                        self.write_loaded(inst.offset, dst_code, card);
                     }
                     return Ok(());
                 }
@@ -1501,9 +1072,8 @@ impl<'a> LoweringCtx<'a> {
                 self.b.const_u32(offset as u32)
             };
             let total_off_32 = self.b.emit_res(OP_I_ADD, u32_ty, &[soff, imm_off]);
-            let w0 = self.read_sgpr(rsrc_code);
-            let w1 = self.read_sgpr(rsrc_code.saturating_add(1));
-            let num_records = self.read_sgpr(rsrc_code.saturating_add(2));
+            let [w0, w1, num_records] =
+                [0, 1, 2].map(|k| self.read_sgpr(rsrc_code.saturating_add(k)));
             let vsharp = self.decode_sbuffer_vsharp([w0, w1, num_records]);
             let aligned = self.b.const_u32(!3);
             let base_va = self.pack_u64(vsharp.base_lo, vsharp.hi16);
@@ -1611,10 +1181,7 @@ impl<'a> LoweringCtx<'a> {
                     full = card;
                 }
             }
-            self.loaded_tsharps(inst.offset, dst_code, &mut full);
-            for (k, value) in full.into_iter().enumerate() {
-                self.write_sgpr(dst_code.saturating_add(k as u8), value);
-            }
+            self.write_loaded(inst.offset, dst_code, full);
             return Ok(());
         }
 
@@ -1668,6 +1235,13 @@ impl<'a> LoweringCtx<'a> {
             }
         }
         Ok(())
+    }
+
+    fn write_loaded(&mut self, site: usize, dst: u8, mut words: Vec<u32>) {
+        self.loaded_tsharps(site, dst, &mut words);
+        for (k, value) in words.into_iter().enumerate() {
+            self.write_sgpr(dst.saturating_add(k as u8), value);
+        }
     }
 
     pub(crate) fn decode_sbuffer_vsharp(&mut self, vkey: [u32; 3]) -> CachedSBufferVSharp {
@@ -1780,28 +1354,17 @@ impl<'a> LoweringCtx<'a> {
         let sem = self.b.const_u32(MEM_SEM_NONE);
         if is_64 {
             self.b.add_capability(CAP_INT64_ATOMICS);
-            let u64_ty = self.b.ty_u64();
-            let ptr = self.phys_ptr(addr, u64_ty, 8);
-            let val = self.read_sgpr64(dst_code);
-            let op = atomic_op_from_name(name);
-            let res = self.b.emit_res(op, u64_ty, &[ptr, scope, sem, val]);
-            self.write_sgpr64(dst_code, res);
-        } else {
-            let u32_ty = self.b.ty_u32();
-            let ptr = self.phys_ptr(addr, u32_ty, 4);
-            let val = self.read_sgpr(dst_code);
-            if name.contains("cmpswap") {
-                let cmp = self.read_sgpr(dst_code.saturating_add(1));
-                let res = self
-                    .b
-                    .emit_res(OP_ATOMIC_COMPARE_EXCHANGE, u32_ty, &[ptr, scope, sem, sem, val, cmp]);
-                self.write_sgpr(dst_code, res);
-            } else {
-                let op = atomic_op_from_name(name);
-                let res = self.b.emit_res(op, u32_ty, &[ptr, scope, sem, val]);
-                self.write_sgpr(dst_code, res);
-            }
         }
+        let ty = if is_64 { self.b.ty_u64() } else { self.b.ty_u32() };
+        let ptr = self.phys_ptr(addr, ty, if is_64 { 8 } else { 4 });
+        let val = self.read_sgpr_w(dst_code, is_64);
+        let res = if name.contains("cmpswap") && !is_64 {
+            let cmp = self.read_sgpr(dst_code.saturating_add(1));
+            self.b.emit_res(OP_ATOMIC_COMPARE_EXCHANGE, ty, &[ptr, scope, sem, sem, val, cmp])
+        } else {
+            self.b.emit_res(atomic_op_from_name(name), ty, &[ptr, scope, sem, val])
+        };
+        self.write_sgpr_w(dst_code, res, is_64);
         Ok(())
     }
 }

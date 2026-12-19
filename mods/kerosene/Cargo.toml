@@ -21,6 +21,9 @@ pengvin-mod.workspace = true
 cc = { version = "1.11.3", features = ["parallel"] }
 
 [dev-dependencies]
+pengvin-canvas.workspace = true
+image.workspace = true
+tempfile.workspace = true
 object = { workspace = true, features = ["elf"] }
 serde_json.workspace = true
 

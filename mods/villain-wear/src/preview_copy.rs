@@ -20,11 +20,11 @@
 //! first, bounded; deleted on close from its own script unless kept). The player is hidden only behind a copy. Before a
 //! person is let go its kept look goes back on (the hovered preview comes off; bounded, `npc_settled`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::target_logic::Kind;
+use crate::target::{self, Base, Kind};
 use crate::vise_link::invoke;
 
 /// Config `preview_copy = on` (default off).
@@ -34,46 +34,16 @@ pub static WANT: AtomicBool = AtomicBool::new(false);
 static PREV_WANT: AtomicBool = AtomicBool::new(false);
 /// Clean button pressed in UI: wash blood, dirt, grime, and wetness off the player and preview copy on the script thread.
 pub static CLEAN_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// The copy's CPed* while it stands and may be dressed; 0 otherwise. Read by the takeover on the frame thread.
-pub static COPY_PED: AtomicUsize = AtomicUsize::new(0);
 /// Last `now_ms()` the `St::On` owner script ticked (used to detect save-reload script death).
 static LAST_OWNER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// New copies asked after a lost owner script (`owner_retry`) this session, and the cap.
 static OWNER_RETRY: AtomicU32 = AtomicU32::new(0);
 const OWNER_RETRIES: u32 = 3;
-/// The stand-in's model (the takeover accepts a stand-in of this model, not only the player's), 0 = none.
-pub static TARGET_MODEL: AtomicU64 = AtomicU64::new(0);
-/// Where the takeover's base look comes from: `BASE_PLAYER` (the player's worn list), `BASE_PED_PTR` (the CPed* in
-/// `BASE_PED`: the other lead's real ped) or `BASE_OWN` (what the stand-in wears when first taken: a person).
-pub static BASE_SRC: AtomicU8 = AtomicU8::new(BASE_PLAYER);
-pub static BASE_PED: AtomicUsize = AtomicUsize::new(0);
-/// The takeover's look book key for this stand-in (target_logic::look_key).
-pub static LOOK_KEY: AtomicU64 = AtomicU64::new(0);
-/// The Mandy parlor copy's CPed* while it stands ready beside Lucia's copy (owner 12-11, option A; `parlor.rs`), 0 none.
-/// The takeover dresses it only while `parlor::IN_USE`.
-pub static PARLOR_PED: AtomicUsize = AtomicUsize::new(0);
-pub const BASE_OWN: u8 = 0;
-pub const BASE_PLAYER: u8 = 1;
-pub const BASE_PED_PTR: u8 = 2;
 static SETTLE_SEQ: AtomicU32 = AtomicU32::new(1);
-/// Ped pointer of the parked preview copy while the menu is closed (`COPY_PED` is cleared on close,
-/// but the parked ped stays in the pool wearing the player's mask and must not trip `mesh_patch` shared checks).
-pub static PARKED_COPY_PED: AtomicUsize = AtomicUsize::new(0);
-/// Ped pointer of the parked parlor copy while the menu is closed.
-pub static PARKED_PARLOR_PED: AtomicUsize = AtomicUsize::new(0);
 
-/// True when `p` is any active or parked preview/parlor copy owned by Villain Wear.
 pub fn is_our_ped(p: usize) -> bool {
-    p != 0
-        && (p == COPY_PED.load(Acquire)
-            || p == PARLOR_PED.load(Acquire)
-            || p == PARKED_COPY_PED.load(Acquire)
-            || p == PARKED_PARLOR_PED.load(Acquire))
-}
-
-/// Alias for [`is_our_ped`]: matches any active or parked preview/parlor copy.
-pub fn is_any_copy(p: usize) -> bool {
-    is_our_ped(p)
+    let s = target::status();
+    p != 0 && (s.copy == p || s.parlor == p || s.parked.contains(&p))
 }
 
 /// Config `preview_copy_keep = on|off` (default on, owner 12-11): a lead's copy is parked on close (hidden, frozen, no
@@ -83,64 +53,12 @@ pub static KEEP_ALIVE: AtomicBool = AtomicBool::new(true);
 /// When the copy's own script last ran (preview_copy clock, ms): the takeover's whole-outfit dressing needs it
 /// (probe_live CollLink::alive; live r18e 07:19 it went quiet for 33 s).
 pub static OWNER_SEEN_MS: AtomicU64 = AtomicU64::new(0);
-/// DLL unload asked (DllMain: a flag only): a parked or standing copy is deleted from its script on the next tick.
-static UNLOADING: AtomicBool = AtomicBool::new(false);
 /// A parked copy whose script has not run for this long is forgotten (it cannot be touched from another script).
 const PARKED_OWNER_LOST_MS: u64 = 60_000;
 /// A parked copy is looked at (exists, same player) at most this often while the menu is closed.
 const PARKED_CHECK_MS: u64 = 1_000;
 
-pub(crate) mod nat {
-    pub const PLAYER_PED_ID: u64 = 0x6471F11FF69D8A77;
-    pub const GET_ENTITY_MODEL: u64 = 0x6DEF2C9A2589560C;
-    pub const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9;
-    pub const GET_ENTITY_HEADING: u64 = 0x91D0AAF83DCF226A;
-    pub const DOES_ENTITY_EXIST: u64 = 0xD1F0E9882BD42914;
-    pub const FREEZE_ENTITY_POSITION: u64 = 0x294E68AB82610485;
-    pub const SET_ENTITY_INVINCIBLE: u64 = 0x3BD903475A3C78C9;
-    pub const SET_ENTITY_COMPLETELY_DISABLE_COLLISION: u64 = 0xB7EC78A51FA7F137;
-    pub const SET_ENTITY_VISIBLE: u64 = 0x37B27ED0E86B4B03;
-    pub const RESET_ENTITY_ALPHA: u64 = 0xB88626548BB4610B;
-    pub const DELETE_PED: u64 = 0x066C9A3A33F10EBF;
-    pub const DELETE_ENTITY: u64 = 0x42E65B68B32C7387;
-    pub const CREATE_PED_OUTFIT_VARIANT: u64 = 0x84FAC91ED5FE7B56;
-    pub const SET_ENTITY_COORDS: u64 = 0xF9F5FD94F97BC258;
-    pub const SET_ENTITY_HEADING: u64 = 0xBA3B9AE430D463F9;
-    /// TASK_STAND_STILL(Ped, int ms): -1 holds a plain idle stand (findings/ED-kerosene-vise-deep.md s5.5, PROVEN).
-    pub const TASK_STAND_STILL: u64 = 0x126CE6A66E641EC1;
-    /// CLEAR_PED_TASKS_IMMEDIATELY(Ped, b, b) (VISE natives-verified-1.0.2.1): no task at all, as the parlor copy
-    /// stands (owner 12-12: the face close-up should hold still like the tattoo parlor).
-    pub const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834CDF67555CB075;
-    /// SET_PED_CAN_HEAD_IK(Ped, b) / TASK_CLEAR_LOOK_AT(Ped): the head stops turning to look at things.
-    pub const SET_PED_CAN_HEAD_IK: u64 = 0xD3AACF233EE3E7F6;
-    pub const TASK_CLEAR_LOOK_AT: u64 = 0x4E646976F07FB0E2;
-    /// _IS_CUTSCENE_PLAYING (anim_wheel.rs): no hide is taken back while one plays (it may own the hide).
-    pub const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
-    /// SET_PED_CAN_PLAY_AMBIENT_ANIMS / _AMBIENT_BASE_ANIMS / _GESTURE_ANIMS(Ped, BOOL): off stops the idle
-    /// fidgets TASK_STAND_STILL still plays (VISE native table).
-    pub const SET_PED_CAN_PLAY_AMBIENT_ANIMS: u64 = 0x66DA58F19C8C2ECB;
-    pub const SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS: u64 = 0xEADAB8BFF14FA7A2;
-    pub const SET_PED_CAN_PLAY_GESTURE_ANIMS: u64 = 0xCDFA7FDB450DF3AB;
-    pub const CLEAR_PED_BLOOD_DAMAGE: u64 = 0x5A5BA7E8701DD98A;
-    pub const CLEAR_PED_ENV_DIRT: u64 = 0x597BAD5A9A7A26AA;
-    pub const CLEAR_PED_WETNESS: u64 = 0x255BC181638DF889;
-    pub const CLEAR_PED_SWEAT: u64 = 0xEBD9415696ACCF5C;
-    pub const SET_OUTFIT_DIRT_LEVEL: u64 = 0x93CA7214A2F6FBF2;
-    pub const SET_OUTFIT_WETNESS_LEVEL: u64 = 0xF035151831499B64;
-    pub const SET_PED_HAIR_WETNESS: u64 = 0x10128FD6A87EE4A5;
-    pub const CLEAR_PED_BLOOD_DAMAGE_BY_ZONE: u64 = 0xABF7_260B_A91C_4873;
-    pub const CLEAR_PED_DAMAGE_DECAL_BY_ZONE: u64 = 0x1033_B5D5_ADC3_8651;
-    pub const CLEAR_PED_OVERLAY_DAMAGE_BY_ZONE: u64 = 0x778E_AF02_CB3E_EEEB;
-    pub const CLEAR_PED_WEAR_DECALS_BY_ZONE: u64 = 0xFDF5_C228_1251_A7EC;
-    pub const SET_PED_WETNESS_AMOUNT: u64 = 0x8F17_5D34_0630_0A44;
-    pub const SET_PED_SWEAT: u64 = 0xA69C_82E0_D84F_BFA0;
-    pub const GET_PERSCHAR_INDEX_FROM_PED_INDEX: u64 = 0xC2AF_EF69_CD5E_1C47;
-    pub const GET_PERSCHAR_INFO_HASH: u64 = 0xE14D_40F7_F7B2_B95D;
-    pub const SET_PERSCHAR_DIRT_INTENSITY: u64 = 0x8F56_9CB8_9CA9_B778;
-    pub const SET_PERSCHAR_DIRT_ZONE_LEVEL: u64 = 0x5599_F0AA_2537_F0C7;
-    pub const RESET_SPECIFIC_PERSCHAR_DIRT_ZONE_BY_HASH: u64 = 0x1BEB_B141_206D_576B;
-    pub const RESET_PERSCHAR_DIRT: u64 = 0xB97D_FBC7_24BF_CF47;
-}
+use crate::nat;
 
 /// Game routines called directly, by RVA in game_scarlett_master.exe 1.0.2.1, each checked by its first 16 bytes.
 pub(crate) struct Site {
@@ -150,7 +68,7 @@ pub(crate) struct Site {
 const S_TASK_PIN: Site = Site { rva: 0x0381_A110, bytes: [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0xd7] };
 const S_TASK_UNPIN: Site = Site { rva: 0x0205_D410, bytes: [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x83, 0x39, 0x00] };
 const S_ENTITY_TO_GUID: Site = Site { rva: 0x002A_6520, bytes: [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0xc5, 0xf8, 0x57, 0xc0, 0x48, 0x89, 0xd6] };
-const RVA_PED_POOL: usize = 0x0ABB_6918;
+use crate::probe_logic::PED_POOL_PTR as RVA_PED_POOL;
 const PED_TASK_TYPE_HASH: u64 = 0x50C4_00F3_3D4A_0D55;
 
 const SPAWN_TIMEOUT_MS: u64 = 15_000;
@@ -199,7 +117,6 @@ enum PSt {
 
 /// The Mandy parlor copy: a cs_mandy ped made by the lead copy's script, in the copy's place, unseen until the
 /// takeover dresses it (then the lead copy is unseen instead).
-#[derive(Clone, Copy)]
 struct Parlor {
     st: PSt,
     since: u64,
@@ -237,9 +154,7 @@ struct Copy {
     source: H,
     /// The stand-in's CPed* while it stands.
     ptr: usize,
-    /// Where the takeover's base look comes from (BASE_SRC) and the other lead's CPed* (BASE_PED).
-    base_src: u8,
-    base_ped: usize,
+    wardrobe: Base,
     /// A person this menu created (Create NPC), and whether the owner kept it.
     ours: bool,
     kept: bool,
@@ -273,8 +188,7 @@ const NO_COPY: Copy = Copy {
     kind: Kind::Me,
     source: (0, 0),
     ptr: 0,
-    base_src: BASE_PLAYER,
-    base_ped: 0,
+    wardrobe: Base::Player,
     ours: false,
     kept: false,
     play_after: false,
@@ -288,7 +202,6 @@ const NO_COPY: Copy = Copy {
 
 static STATE: Mutex<Copy> = Mutex::new(NO_COPY);
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-static TLS_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 pub(crate) fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -325,20 +238,8 @@ pub(crate) fn rd(a: usize) -> Option<usize> {
     crate::mem::u64(a).map(|v| v as usize)
 }
 
-fn tls_block(slot: usize) -> Option<usize> {
-    if slot >= 128 {
-        return None;
-    }
-    let arr: usize;
-    // SAFETY: reads this thread's TEB field 0x58 (the TLS array pointer); no memory is written.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) arr, options(nostack, readonly, preserves_flags)) };
-    rd(arr + slot * 8).filter(|b| *b >= 0x10000)
-}
-
-/// The script program running on this thread (vtable slot 4 of the script context at [TLS block + 0x1478]).
-fn program_at(base: usize, size: usize, slot: usize) -> Option<usize> {
-    let b = tls_block(slot)?;
-    let ctx = rd(b + 0x1478)?;
+pub(crate) fn program_at(base: usize, ctx: usize) -> Option<usize> {
+    let size = image_size(base);
     let fb = rd(ctx + 0x40)?;
     let cf = rd(ctx + 0x48)?;
     if cf < fb {
@@ -360,16 +261,6 @@ fn program_at(base: usize, size: usize, slot: usize) -> Option<usize> {
         return None;
     }
     Some(prog)
-}
-
-fn current_program(base: usize, size: usize) -> Option<(usize, usize)> {
-    let s = TLS_SLOT.load(Relaxed);
-    if s < 128 {
-        if let Some(p) = program_at(base, size, s) {
-            return Some((p, s));
-        }
-    }
-    (0..128).find_map(|k| program_at(base, size, k).map(|p| (p, k))).inspect(|(_, k)| TLS_SLOT.store(*k, Relaxed))
 }
 
 /// The script program the preview copy belongs to, 0 when there is none (or the state is busy).
@@ -420,9 +311,14 @@ fn task_token(prog: usize) -> u32 {
     task_token_for(prog, PED_TASK_TYPE_HASH)
 }
 
-fn strong_target(slot: usize, strong: u32) -> Option<usize> {
-    let b = tls_block(slot)?;
-    let heap = rd(b + 0x1470)?;
+fn current_heap() -> Option<usize> {
+    rd(crate::vise_link::script()?.block + 0x1470).filter(|h| *h >= 0x10000)
+}
+
+fn strong_target(heap: usize, strong: u32) -> Option<usize> {
+    if current_heap()? != heap {
+        return None;
+    }
     let slots = rd(heap + 0x1610)?;
     let stride = crate::mem::u32(heap + 0x161C)? as usize;
     if !(8..=0x1000).contains(&stride) {
@@ -447,19 +343,51 @@ pub(crate) fn player() -> Option<H> {
     invoke(nat::PLAYER_PED_ID, &[]).map(|r| (r[0], r[1])).filter(|h| (h.0 | h.1) != 0)
 }
 
-/// A ped the running script asked the title to create (Kerosene spawn.cpp method): the async create's task, pinned,
-/// polled through the script's strong-handle table. `owner` is the script program the ped belongs to.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Spawn {
+#[derive(Debug, PartialEq)]
+pub(crate) struct Task {
     holder: [u64; 4],
-    strong: u32,
-    slot: usize,
+    heap: usize,
     pub owner: usize,
+    pub thread: usize,
     since: u64,
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct Spawn(Option<Task>);
+
 impl Spawn {
-    const NONE: Spawn = Spawn { holder: [0; 4], strong: 0, slot: 0, owner: 0, since: 0 };
+    const NONE: Self = Self(None);
+
+    pub fn owner(&self) -> usize {
+        self.0.as_ref().unwrap().owner
+    }
+}
+
+static ABANDONED: Mutex<Vec<Task>> = Mutex::new(Vec::new());
+
+impl Drop for Spawn {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            ABANDONED.lock().unwrap_or_else(|e| e.into_inner()).push(task);
+        }
+    }
+}
+
+pub(crate) fn collect_spawns(mut discard: impl FnMut(H, &Task)) {
+    let mut tasks = ABANDONED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut i = 0;
+    while i < tasks.len() {
+        let Some(result) = tasks[i].result() else {
+            i += 1;
+            continue;
+        };
+        let task = tasks.swap_remove(i);
+        if let Ok(h) = result {
+            drop(tasks);
+            discard(h, &task);
+            tasks = ABANDONED.lock().unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 pub(crate) enum Polled {
@@ -468,30 +396,25 @@ pub(crate) enum Polled {
     Failed(String),
 }
 
-/// The script program running on this thread and its TLS slot (only from inside the VISE tick).
-pub(crate) fn current() -> Option<(usize, usize)> {
-    let base = base();
-    if base == 0 {
-        return None;
-    }
-    current_program(base, image_size(base))
-}
-
 /// Asks the title for a ped of `model` at `pos` (two cells: x|y, z|w), facing `heading` (f32 radian bits, as
 /// GET_ENTITY_HEADING returns it). `Ok(None)`: the script on this thread has no ped task yet, try a later tick.
 pub(crate) fn spawn_begin(model: u64, pos: [u64; 2], heading: u32) -> Result<Option<Spawn>, String> {
     let base = base();
-    let Some((prog, slot)) = (base != 0).then(|| current_program(base, image_size(base))).flatten() else {
-        waiting("no script program on this thread (TLS scan found none)");
+    let Some(script) = crate::vise_link::script() else {
+        waiting("no active script on this thread");
         return Ok(None);
     };
-    let token = task_token(prog);
+    let Some(heap) = current_heap() else { return Ok(None) };
+    let token = task_token(script.program);
     if token == 0 {
         waiting("the running script has no ped task type");
         return Ok(None);
     }
-    if !site_ok(base, &S_TASK_PIN) || !site_ok(base, &S_TASK_UNPIN) {
+    if !pin_sites_ok(base) {
         return Err("pin/unpin routines are not what this build expects".into());
+    }
+    if ABANDONED.lock().unwrap_or_else(|e| e.into_inner()).len() >= 8 {
+        return Err("previous character requests are still running".into());
     }
     let args = [model, pos[0], pos[1], u64::from(heading), 1, 0, 1, 0, 0, (-15_793_149i32) as u32 as u64, 1, 0, 0, u64::from(token)];
     let Some(r) = invoke(nat::CREATE_PED_OUTFIT_VARIANT, &args) else { return Err("the create call was refused".into()) };
@@ -499,100 +422,74 @@ pub(crate) fn spawn_begin(model: u64, pos: [u64; 2], heading: u32) -> Result<Opt
     if crate::mem::u64(task).is_none() {
         return Err(format!("bad task pointer {task:#x}"));
     }
+    pin(base, task, script, heap).map(|pin| Some(Spawn(Some(pin)))).ok_or_else(|| "could not pin the spawn task".into())
+}
+
+fn pin_sites_ok(base: usize) -> bool {
+    site_ok(base, &S_TASK_PIN) && site_ok(base, &S_TASK_UNPIN)
+}
+
+fn pin(base: usize, task: usize, script: crate::vise_link::Script, heap: usize) -> Option<Task> {
     let mut holder = [0u64; 4];
     let pin: extern "win64" fn(*mut [u64; 4], usize) = unsafe { std::mem::transmute(base + S_TASK_PIN.rva) };
     // SAFETY: the title's task pin (bytes checked) with a 32-byte holder and the task it returned; guarded.
     if crate::guard::guarded(|| pin(&mut holder, task)).is_err() || holder[0] as u32 == 0 {
-        return Err("could not pin the spawn task".into());
+        return None;
     }
-    Ok(Some(Spawn { holder, strong: holder[0] as u32, slot, owner: prog, since: now_ms() }))
+    Some(Task { holder, heap, owner: script.program, thread: script.thread, since: now_ms() })
 }
 
-/// Polls a spawn once. On timeout the task stays pinned: never unpin a running task (heap corruption, Kerosene).
-pub(crate) fn spawn_poll(sp: &Spawn, now: u64) -> Polled {
-    let base = base();
-    if let Some(at) = strong_target(sp.slot, sp.strong) {
-        let q: Vec<u64> = (0..8).map_while(|i| crate::mem::u64(at + i * 8)).collect();
-        if q.len() == 8 {
-            let status = (q[2] >> 16) & 0xFF;
-            if status >= 5 {
-                let unpin: extern "win64" fn(*mut [u64; 4], usize) = unsafe { std::mem::transmute(base + S_TASK_UNPIN.rva) };
-                let mut holder = sp.holder;
-                // SAFETY: the title's unpin (bytes checked at begin) on the holder its pin filled; guarded.
-                let _ = crate::guard::guarded(|| unpin(&mut holder, 0));
-                if status != 5 || q[4] != 0 || (q[5] | q[6]) == 0 {
-                    return Polled::Failed(format!("status={status} error={:#x}", q[4]));
-                }
-                return Polled::Done((q[5], q[6]));
-            }
-        }
+impl Task {
+    fn finished(&self) -> Option<(usize, u64)> {
+        if base() == 0 { return None; }
+        let at = strong_target(self.heap, self.holder[0] as u32)?;
+        let status = (crate::mem::u64(at + 16)? >> 16) & 0xff;
+        (status >= 5).then_some((at, status))
     }
-    if now.saturating_sub(sp.since) > SPAWN_TIMEOUT_MS {
-        return Polled::Failed("no ped in 15 s (the task stays pinned)".into());
+
+    fn unpin(&mut self) {
+        let unpin: extern "win64" fn(*mut [u64; 4], usize) = unsafe { std::mem::transmute(base() + S_TASK_UNPIN.rva) };
+        let _ = crate::guard::guarded(|| unpin(&mut self.holder, 0));
     }
-    Polled::Wait
+
+    fn result(&mut self) -> Option<Result<H, String>> {
+        let (at, status) = self.finished()?;
+        let error = crate::mem::u64(at + 32)?;
+        let result = if status == 5 && error == 0 {
+            (crate::mem::u64(at + 40)?, crate::mem::u64(at + 48)?)
+        } else {
+            (0, 0)
+        };
+        self.unpin();
+        Some(if result == (0, 0) { Err(format!("status={status} error={error:#x}")) } else { Ok(result) })
+    }
+
+    pub fn weapon_ready(&mut self, now: u64) -> Option<bool> {
+        let (_, status) = self.finished()?;
+        self.unpin();
+        Some(status == 5 && now.saturating_sub(self.since) <= SPAWN_TIMEOUT_MS)
+    }
 }
 
-/// Polls a timed-out ped spawn task so a late-arriving ped can be unpinned and deleted instead of leaking.
-/// Returns `None` while still running; `Some(Ok(h))` if a ped arrived; `Some(Err(...))` if the task ended without one.
-pub(crate) fn spawn_poll_late(sp: &Spawn) -> Option<Result<H, String>> {
-    let base = base();
-    if base == 0 {
-        return None;
+pub(crate) fn spawn_poll(sp: &mut Spawn, now: u64) -> Polled {
+    let Some(task) = sp.0.as_mut() else { return Polled::Failed("the task already ended".into()) };
+    if let Some(result) = task.result() {
+        sp.0 = None;
+        return result.map_or_else(Polled::Failed, Polled::Done);
     }
-    let at = strong_target(sp.slot, sp.strong)?;
-    let q: Vec<u64> = (0..8).map_while(|i| crate::mem::u64(at + i * 8)).collect();
-    if q.len() < 8 {
-        return None;
+    if now.saturating_sub(task.since) <= SPAWN_TIMEOUT_MS {
+        return Polled::Wait;
     }
-    let status = (q[2] >> 16) & 0xFF;
-    if status < 5 {
-        return None;
-    }
-    let unpin: extern "win64" fn(*mut [u64; 4], usize) = unsafe { std::mem::transmute(base + S_TASK_UNPIN.rva) };
-    let mut holder = sp.holder;
-    // SAFETY: unpin (bytes checked at begin) on the holder filled by pin; guarded.
-    let _ = crate::guard::guarded(|| unpin(&mut holder, 0));
-    if status != 5 || q[4] != 0 || (q[5] | q[6]) == 0 {
-        return Some(Err(format!("status={status} error={:#x}", q[4])));
-    }
-    Some(Ok((q[5], q[6])))
+    *sp = Spawn::NONE;
+    Polled::Failed("no ped in 15 s (the task stays pinned)".into())
 }
 
-/// Pins an arbitrary async script task returned by natives like `VI_GIVE_ITEM_TO_PED_ASYNC` (Kerosene `spawn.cpp:235`).
-pub(crate) fn pin_async_task(task: usize) -> Option<Spawn> {
+pub(crate) fn pin_async_task(task: usize) -> Option<Task> {
     let base = base();
-    if base == 0 || !site_ok(base, &S_TASK_PIN) || !site_ok(base, &S_TASK_UNPIN) {
+    if base == 0 || !pin_sites_ok(base) || crate::mem::u64(task).is_none() {
         return None;
     }
-    if crate::mem::u64(task).is_none() {
-        return None;
-    }
-    let (prog, slot) = current_program(base, image_size(base))?;
-    let mut holder = [0u64; 4];
-    let pin: extern "win64" fn(*mut [u64; 4], usize) = unsafe { std::mem::transmute(base + S_TASK_PIN.rva) };
-    if crate::guard::guarded(|| pin(&mut holder, task)).is_err() || holder[0] as u32 == 0 {
-        return None;
-    }
-    Some(Spawn { holder, strong: holder[0] as u32, slot, owner: prog, since: now_ms() })
-}
-
-/// Polls a generic pinned async task; returns `Some(status == 5)` once done (`status >= 5`, unpinning it), or `None` while running.
-pub(crate) fn poll_async_task(sp: &Spawn) -> Option<bool> {
-    let base = base();
-    if base == 0 {
-        return None;
-    }
-    let at = strong_target(sp.slot, sp.strong)?;
-    let q2 = crate::mem::u64(at + 16)?;
-    let status = (q2 >> 16) & 0xFF;
-    if status < 5 {
-        return None;
-    }
-    let unpin: extern "win64" fn(*mut [u64; 4], usize) = unsafe { std::mem::transmute(base + S_TASK_UNPIN.rva) };
-    let mut holder = sp.holder;
-    let _ = crate::guard::guarded(|| unpin(&mut holder, 0));
-    Some(status == 5)
+    pin(base, task, crate::vise_link::script()?, current_heap()?)
 }
 
 pub(crate) fn active_copy(ped: usize) -> Option<H> {
@@ -628,29 +525,17 @@ fn waiting(why: &str) {
     }
 }
 
-/// No copy stands and nothing of the copy's is in flight (a model change waits for this).
-pub(crate) fn idle() -> bool {
-    // a parked copy is idle too: after a model change it is found stale and deleted on the next look (Parked)
-    STATE.try_lock().is_ok_and(|c| c.st == St::Off || c.st == St::Parked || c.st == St::Failed && !c.hidden)
-}
-
-/// DllMain DLL_PROCESS_DETACH: a flag only; the next script tick (if any) deletes the copy from its own script.
-pub fn unload() {
-    UNLOADING.store(true, Relaxed);
-}
-
 /// Save-load teardown: release menu wants, active dress jobs, animations, face hold, and (when running inside the
 /// copy's owner script, or when no copy owner exists) delete our preview/parlor peds and release `cs_mandy`.
 /// Safe to call repeatedly while `save_loading(base)` is true until the owner script deletes any remaining copy.
-pub fn on_save_load(base: usize) {
+pub fn on_save_load() {
     WANT.store(false, Release);
     PREV_WANT.store(false, Relaxed);
     CLEAN_REQUESTED.store(false, Relaxed);
     crate::coll_dress::drop_all();
     clear_target();
-    PARKED_COPY_PED.store(0, Release);
-    PARKED_PARLOR_PED.store(0, Release);
-    let cur = (base != 0).then(|| current_program(base, image_size(base))).flatten().map(|(p, _)| p);
+    forget_parked();
+    let cur = crate::vise_link::script().map(|s| s.program);
     let Ok(mut c) = STATE.try_lock() else {
         crate::anim_play::release(None);
         return;
@@ -659,41 +544,16 @@ pub fn on_save_load(base: usize) {
     let held_mandy = MANDY_HELD_BY.load(Relaxed);
     if held_mandy != 0 && (cur == Some(held_mandy) || c.owner == 0) {
         MANDY_HELD_BY.store(0, Relaxed);
-        let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[crate::parlor_logic::MANDY_MODEL]);
+        unload_model(crate::parlor_logic::MANDY_MODEL);
     }
     if in_owner {
         face_hold_release(exists(c.h).then_some(c.h));
         crate::anim_play::release(exists(c.h).then_some(c.h));
         parlor_delete(&mut c);
-        if (c.h.0 | c.h.1) != 0 && exists(c.h) {
-            match c.kind {
-                Kind::Me | Kind::Partner => {
-                    #[repr(align(16))]
-                    struct A([u64; 2]);
-                    let mut a = A([c.h.0, c.h.1]);
-                    let _ = crate::guard::guarded(|| invoke(nat::DELETE_PED, &[std::ptr::addr_of_mut!(a.0) as u64]));
-                }
-                Kind::Create(_) | Kind::Stand(_) => {
-                    if crate::target_logic::may_delete(c.ours, c.kept, c.h, player()) {
-                        delete_ped(c.h);
-                    }
-                    if c.hidden {
-                        set_hidden(&mut c, false);
-                    }
-                }
-                Kind::Nearest => {
-                    let _ = gcall(nat::FREEZE_ENTITY_POSITION, &[c.h.0, c.h.1, 0]);
-                    let _ = gcall(crate::target::nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[c.h.0, c.h.1, 0]);
-                }
-            }
+        if exists(c.h) {
+            retire(&mut c);
         }
-        if c.model != 0
-            && (c.st == St::Loading
-                || c.st == St::Off
-                || (c.st == St::Spawning && (c.kind.is_npc() || c.kind == Kind::Partner)))
-        {
-            let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-        }
+        release_model(&mut c);
         if c.hidden && exists(c.player) {
             set_hidden(&mut c, false);
         }
@@ -719,27 +579,15 @@ pub fn on_save_load(base: usize) {
 pub(crate) fn on_save_load_done() {
     MANDY_HELD_BY.store(0, Relaxed);
     LAST_OWNER_MS.store(0, Relaxed);
-    PARKED_COPY_PED.store(0, Release);
-    PARKED_PARLOR_PED.store(0, Release);
+    forget_parked();
     clear_target();
-    if let Ok(mut c) = STATE.try_lock() {
-        if c.st != St::Off || c.owner != 0 {
-            *c = NO_COPY;
-        }
-    }
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = NO_COPY;
+    ABANDONED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Main thread at load (lib.rs): `preview_copy_keep = off` turns keep-alive off (default on).
 pub fn configure_keep(cfg_text: &str) {
-    let mut keep = true;
-    for line in cfg_text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("preview_copy_keep") {
-                keep = !v.trim().eq_ignore_ascii_case("off");
-            }
-        }
-    }
+    let keep = !crate::probe_logic::config_value(cfg_text, "preview_copy_keep").is_some_and(|v| v.eq_ignore_ascii_case("off"));
     KEEP_ALIVE.store(keep, Relaxed);
 }
 
@@ -748,34 +596,16 @@ pub fn configure_keep(cfg_text: &str) {
 /// `frame_of`, KLVS and Z-ROX, GPL-3.0-or-later). Every read fails instead of faulting (`crate::mem`); only factors the
 /// game can hold (0.8 .. 1.25) are returned, one per model. Any thread.
 pub(crate) fn pool_frames() -> Vec<(u64, f32)> {
-    let base = base();
     let mut out: Vec<(u64, f32)> = Vec::new();
-    // the pool layout is this build's: the same check as `ped_ptr`
-    if base == 0 || !site_ok(base, &S_ENTITY_TO_GUID) {
-        return out;
-    }
-    let Some(pool) = rd(base + RVA_PED_POOL) else { return out };
-    let (Some(storage), Some(stride), Some(cap), Some(slots), Some(mask)) =
-        (rd(pool), crate::mem::u32(pool + 8), crate::mem::u32(pool + 12), rd(pool + 0x28), crate::mem::u32(pool + 0x30))
-    else {
-        return out;
-    };
-    if !(0x40..=0x4000).contains(&stride) || cap == 0 || cap > 16384 || mask == 0 {
-        return out;
-    }
-    for i in 0..cap as usize {
-        let Some(st) = crate::mem::u32(slots + i * 4) else { break };
-        if st & mask != mask {
-            continue;
+    let Some(pool) = PedPool::checked(base()) else { return out };
+    pool.each(|p| {
+        if let (Some(model), Some(f)) = (model_of(p), size_factor(p)) {
+            if model != 0 && !out.iter().any(|(m, _)| *m == model) && out.len() < 1024 {
+                out.push((model, f));
+            }
         }
-        let p = storage + i * stride as usize;
-        let Some(arch) = rd(p + 0x20) else { continue };
-        let (Some(model), Some(bits)) = (crate::mem::u64(arch + 0x60), crate::mem::u32(arch + 0x1CC)) else { continue };
-        let f = f32::from_bits(bits);
-        if model != 0 && cac_core::height::valid(f) && !out.iter().any(|(m, _)| *m == model) && out.len() < 1024 {
-            out.push((model, f));
-        }
-    }
+        true
+    });
     out
 }
 
@@ -847,103 +677,116 @@ fn scan_ped_pool(base: usize) -> PoolScanData {
 
 /// Appends the live peds of the pool at `pool`; false when the header is unusable or a slot state is unreadable.
 fn scan_pool_at(pool: usize, out: &mut Vec<(usize, u64)>) -> bool {
-    let (Some(storage), Some(stride), Some(cap), Some(slots), Some(mask)) =
-        (rd(pool), crate::mem::u32(pool + 8), crate::mem::u32(pool + 12), rd(pool + 0x28), crate::mem::u32(pool + 0x30))
-    else {
-        return false;
-    };
-    if !(0x40..=0x4000).contains(&stride) || cap == 0 || cap > 16384 || mask == 0 {
-        return false;
-    }
-    const BLOCK: usize = 256;
-    let cap = cap as usize;
-    let mut buf = [0u8; BLOCK * 4];
-    let mut i0 = 0;
-    while i0 < cap {
-        let n = BLOCK.min(cap - i0);
-        let whole = crate::mem::bytes(slots + i0 * 4, &mut buf[..n * 4]);
-        for j in 0..n {
-            let st = if whole {
-                u32::from_le_bytes([buf[j * 4], buf[j * 4 + 1], buf[j * 4 + 2], buf[j * 4 + 3]])
-            } else {
-                let Some(st) = crate::mem::u32(slots + (i0 + j) * 4) else { return false };
-                st
-            };
-            if st & mask != mask {
-                continue;
-            }
-            let p = storage + (i0 + j) * stride as usize;
-            let model = rd(p + 0x20).and_then(|arch| crate::mem::u64(arch + 0x60)).unwrap_or(0);
-            out.push((p, model));
+    PedPool::at(pool).is_some_and(|pool| {
+        pool.each(|p| {
+            out.push((p, model_of(p).unwrap_or(0)));
+            true
+        })
+    })
+}
+
+pub(crate) fn find_in_pool(at: usize, except: usize, models: &[u64]) -> Option<(usize, u64)> {
+    let mut found = None;
+    PedPool::at(at)?.each(|ped| {
+        if ped != except && let Some(model) = model_of(ped).filter(|m| models.contains(m)) {
+            found = Some((ped, model));
         }
-        i0 += n;
+        found.is_none()
+    });
+    found
+}
+
+struct PedPool {
+    storage: usize,
+    stride: usize,
+    cap: usize,
+    slots: usize,
+    mask: u32,
+}
+
+impl PedPool {
+    fn at(pool: usize) -> Option<PedPool> {
+        let (Some(storage), Some(stride), Some(cap), Some(slots), Some(mask)) =
+            (rd(pool), crate::mem::u32(pool + 8), crate::mem::u32(pool + 12), rd(pool + 0x28), crate::mem::u32(pool + 0x30))
+        else {
+            return None;
+        };
+        if !(0x40..=0x4000).contains(&stride) || cap == 0 || cap > 16384 || mask == 0 {
+            return None;
+        }
+        Some(PedPool { storage, stride: stride as usize, cap: cap as usize, slots, mask })
     }
-    true
+
+    fn checked(base: usize) -> Option<PedPool> {
+        if base == 0 || !site_ok(base, &S_ENTITY_TO_GUID) {
+            return None;
+        }
+        PedPool::at(rd(base + RVA_PED_POOL)?)
+    }
+
+    fn each(&self, mut f: impl FnMut(usize) -> bool) -> bool {
+        const BLOCK: usize = 256;
+        let mut buf = [0u8; BLOCK * 4];
+        let mut i0 = 0;
+        while i0 < self.cap {
+            let n = BLOCK.min(self.cap - i0);
+            let whole = crate::mem::bytes(self.slots + i0 * 4, &mut buf[..n * 4]);
+            for j in 0..n {
+                let st = if whole {
+                    u32::from_le_bytes([buf[j * 4], buf[j * 4 + 1], buf[j * 4 + 2], buf[j * 4 + 3]])
+                } else {
+                    let Some(st) = crate::mem::u32(self.slots + (i0 + j) * 4) else { return false };
+                    st
+                };
+                if st & self.mask != self.mask {
+                    continue;
+                }
+                if !f(self.storage + (i0 + j) * self.stride) {
+                    return true;
+                }
+            }
+            i0 += n;
+        }
+        true
+    }
+}
+
+fn model_of(ped: usize) -> Option<u64> {
+    rd(ped + 0x20).and_then(|arch| crate::mem::u64(arch + 0x60))
 }
 
 /// Every live ped in the ped pool (CPed*), at most `max` (people_slots: worn slots learned from the people around).
 /// Memory reads only, each failing instead of faulting; the pool layout is checked as `ped_ptr` does. Any thread.
 pub(crate) fn pool_peds(base: usize, max: usize) -> Vec<usize> {
     let mut out = Vec::new();
-    if base == 0 || !site_ok(base, &S_ENTITY_TO_GUID) {
-        return out;
-    }
-    let Some(pool) = rd(base + RVA_PED_POOL) else { return out };
-    let (Some(storage), Some(stride), Some(cap), Some(slots), Some(mask)) =
-        (rd(pool), crate::mem::u32(pool + 8), crate::mem::u32(pool + 12), rd(pool + 0x28), crate::mem::u32(pool + 0x30))
-    else {
-        return out;
-    };
-    if !(0x40..=0x4000).contains(&stride) || cap == 0 || cap > 16384 || mask == 0 {
-        return out;
-    }
-    for i in 0..cap as usize {
-        let Some(st) = crate::mem::u32(slots + i * 4) else { break };
-        if st & mask != mask {
-            continue;
-        }
-        out.push(storage + i * stride as usize);
-        if out.len() >= max {
-            break;
-        }
+    if let Some(pool) = PedPool::checked(base) {
+        pool.each(|p| {
+            out.push(p);
+            out.len() < max
+        });
     }
     out
 }
 
 /// The CPed* of a handle: a walk through the ped pool comparing each ped's handle (not every tick).
 fn ped_ptr(base: usize, h: H, model: u64) -> usize {
-    if !site_ok(base, &S_ENTITY_TO_GUID) {
-        return 0;
-    }
-    let Some(pool) = rd(base + RVA_PED_POOL) else { return 0 };
-    let (Some(storage), Some(stride), Some(cap), Some(slots), Some(mask)) =
-        (rd(pool), crate::mem::u32(pool + 8), crate::mem::u32(pool + 12), rd(pool + 0x28), crate::mem::u32(pool + 0x30))
-    else {
-        return 0;
-    };
-    if !(0x40..=0x4000).contains(&stride) || cap == 0 || cap > 16384 || mask == 0 {
-        return 0;
-    }
+    let Some(pool) = PedPool::checked(base) else { return 0 };
     let f: extern "win64" fn(usize, *mut [u64; 2], i32) = unsafe { std::mem::transmute(base + S_ENTITY_TO_GUID.rva) };
-    for i in 0..cap as usize {
-        let Some(st) = crate::mem::u32(slots + i * 4) else { return 0 };
-        if st & mask != mask {
-            continue;
-        }
-        let p = storage + i * stride as usize;
-        let Some(arch) = rd(p + 0x20) else { continue };
-        if crate::mem::u64(arch + 0x60) != Some(model) {
-            continue;
+    let mut found = 0;
+    pool.each(|p| {
+        if model_of(p) != Some(model) {
+            return true;
         }
         #[repr(align(16))]
         struct A([u64; 2]);
         let mut out = A([0; 2]);
         // SAFETY: the title's entity-to-handle routine (bytes checked), a pool entry and a 16-aligned out buffer; guarded.
         if crate::guard::guarded(|| f(p, &mut out.0, 2)).is_ok() && (out.0[0], out.0[1]) == h {
-            return p;
+            found = p;
         }
-    }
-    0
+        found == 0
+    });
+    found
 }
 
 /// The player was left hidden for the next tried-on character (Stand): shown again in Off if none comes.
@@ -961,16 +804,17 @@ fn hand_over_hidden(c: &mut Copy) {
 }
 
 fn set_hidden(c: &mut Copy, hide: bool) {
-    ent_bool(nat::SET_ENTITY_VISIBLE, c.player, !hide);
-    if !hide {
-        let _ = invoke(nat::RESET_ENTITY_ALPHA, &handle_args(c.player));
+    if hide {
+        ent_bool(nat::SET_ENTITY_VISIBLE, c.player, false);
+    } else {
+        show(c.player);
     }
     c.hidden = hide;
 }
 
-/// A guarded native (target.rs `call`): the person paths use it for every call.
-fn gcall(hash: u64, args: &[u64]) -> Option<[u64; crate::vise_link::MAX_RETURNS]> {
-    crate::target::call(hash, args)
+fn show(h: H) {
+    ent_bool(nat::SET_ENTITY_VISIBLE, h, true);
+    let _ = invoke(nat::RESET_ENTITY_ALPHA, &handle_args(h));
 }
 
 fn npc_note(what: &str, detail: &str) {
@@ -983,22 +827,181 @@ fn npc_note_with(what: &str, detail: impl FnOnce() -> String) {
 
 /// The frame thread's view of the stand-in (takeover): its model, where its base look comes from, its look book key.
 fn publish_target(c: &Copy) {
-    TARGET_MODEL.store(c.model, Release);
-    BASE_SRC.store(c.base_src, Release);
-    BASE_PED.store(c.base_ped, Release);
-    LOOK_KEY.store(crate::target_logic::look_key(c.kind, c.model), Release);
+    target::publish(|s| {
+        s.kind = Some(c.kind);
+        s.copy = c.ptr;
+        s.parlor = 0;
+        s.base = c.wardrobe;
+        s.model = c.model;
+        s.parked = [0; 2];
+        s.kept = c.kept;
+        s.busy = false;
+    });
 }
 
 fn clear_target() {
     face_hold_release(None);
     crate::coll_dress::forget_under_npc();
     crate::eye_colour::forget_copy();
-    COPY_PED.store(0, Release);
-    PARLOR_PED.store(0, Release);
-    TARGET_MODEL.store(0, Release);
-    BASE_SRC.store(BASE_PLAYER, Release);
-    BASE_PED.store(0, Release);
-    LOOK_KEY.store(0, Release);
+    target::publish(|s| {
+        *s = target::Status { parked: s.parked, played_male: s.played_male, playing_other: s.playing_other, ..Default::default() };
+    });
+}
+
+fn unload_model(model: u64) {
+    let _ = nat::call(nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[model]);
+}
+
+fn forget_parked() {
+    target::publish(|s| s.parked = [0; 2]);
+}
+
+fn model_held(c: &Copy) -> bool {
+    c.model != 0 && (matches!(c.st, St::Off | St::Loading) || (c.st == St::Spawning && c.kind != Kind::Me))
+}
+
+fn release_model(c: &mut Copy) {
+    if model_held(c) {
+        unload_model(c.model);
+    }
+}
+
+fn forget_model(c: &mut Copy) {
+    if c.model != 0 {
+        release_model(c);
+        c.model = 0;
+        c.since = 0;
+    }
+}
+
+fn give_up(c: &mut Copy, kind: Kind, why: &str) {
+    if kind == Kind::Me {
+        c.st = St::Failed;
+        return;
+    }
+    release_model(c);
+    *c = NO_COPY;
+    crate::target::refuse(kind, why);
+}
+
+fn kind_note(kind: Kind, what: &str, why: &str) {
+    if kind.is_npc() {
+        npc_note(what, why);
+    } else {
+        note(what, why);
+    }
+}
+
+fn drop_dressing(h: Option<H>) {
+    clear_target();
+    crate::coll_dress::drop_all();
+    crate::anim_play::release(h);
+}
+
+fn reset_lost(c: &mut Copy, what: &str, why: &str) {
+    drop_dressing(None);
+    note(what, why);
+    *c = NO_COPY;
+    LAST_OWNER_MS.store(0, Relaxed);
+}
+
+fn end_showing(c: &mut Copy, now: Option<u64>) {
+    if !c.park {
+        *c = NO_COPY;
+        return;
+    }
+    c.park = false;
+    c.st = St::Parked;
+    if let Some(now) = now {
+        c.since = now;
+        c.hide_at = 0;
+    }
+}
+
+fn delete_call(native: u64, h: H) {
+    #[repr(align(16))]
+    struct A([u64; 2]);
+    let mut a = A([h.0, h.1]);
+    let _ = nat::call(native, &[std::ptr::addr_of_mut!(a.0) as u64]);
+}
+
+fn delete_own(h: H) {
+    delete_call(nat::DELETE_PED, h);
+}
+
+fn delete_copy(c: &mut Copy) {
+    parlor_delete(c);
+    if exists(c.h) {
+        delete_own(c.h);
+    }
+    c.h = (0, 0);
+    c.ptr = 0;
+}
+
+fn retire(c: &mut Copy) -> crate::target_logic::Release {
+    use crate::target_logic::Release as R;
+    let how = crate::target_logic::release_of(c.kind, c.kept);
+    let h = c.h;
+    match how {
+        R::DeleteCopy => delete_copy(c),
+        // only a person this menu created and the owner did not keep; never the played ped
+        R::Delete if crate::target_logic::may_delete(c.ours, c.kept, h, player()) && exists(h) => {
+            delete_ped(h);
+            npc_note_with("deleted", || format!("ped={:#x}:{:#x} gone={}", h.0, h.1, !exists(h)));
+        }
+        R::Delete => npc_note_with("not_deleted", || format!("ped={:#x}:{:#x} ours={} kept={}", h.0, h.1, c.ours, c.kept)),
+        R::LetGo => {
+            if exists(h) {
+                let _ = nat::call(nat::FREEZE_ENTITY_POSITION, &[h.0, h.1, 0]);
+                let _ = nat::call(nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 0]);
+                if c.ours {
+                    // kept: an ordinary person from now on (still a mission entity, so it does not stream out)
+                    let _ = nat::call(nat::SET_ENTITY_INVINCIBLE, &[h.0, h.1, 0]);
+                    ent_bool(nat::SET_ENTITY_VISIBLE, h, true);
+                }
+            }
+            npc_note_with("let_go", || format!("ped={:#x}:{:#x} ours={} kept={} play={}", h.0, h.1, c.ours, c.kept, c.play_after));
+        }
+    }
+    how
+}
+
+fn hold_still(h: H) {
+    ent_bool(nat::FREEZE_ENTITY_POSITION, h, true);
+    ent_bool(nat::SET_ENTITY_INVINCIBLE, h, true);
+    let _ = invoke(nat::SET_ENTITY_COMPLETELY_DISABLE_COLLISION, &[h.0, h.1, 0, 1]);
+}
+
+fn stand_lead(h: H, player: H, now: u64) {
+    hold_still(h);
+    calm(h, player);
+    holster(h, player, now, true);
+    // owner 12-12: the copy should stand still in the menu (and for the card photos), not fidget
+    let _ = invoke(nat::TASK_STAND_STILL, &[h.0, h.1, u64::MAX]);
+    for n in [nat::SET_PED_CAN_PLAY_AMBIENT_ANIMS, nat::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS, nat::SET_PED_CAN_PLAY_GESTURE_ANIMS] {
+        let _ = invoke(n, &[h.0, h.1, 0]);
+    }
+}
+
+fn model_loaded(model: u64) -> bool {
+    nat::call(nat::HAS_MODEL_LOADED, &[model]).is_some_and(|r| r[0] & 0xFF != 0)
+}
+
+// the title sets a new ped down a metre above the place asked for (Modmee creator.inc, log 12-09: asked
+// 2.9, stood at 3.9; owner 12-10: indoors the copy stood in the ceiling): asked a metre lower
+fn spot_of(me: H) -> Option<([u64; 2], u32)> {
+    let pos = invoke(nat::GET_ENTITY_COORDS, &[me.0, me.1, 1])?;
+    let heading = invoke(nat::GET_ENTITY_HEADING, &handle_args(me)).map_or(0, |r| r[0] as u32);
+    let z = f32::from_bits(pos[1] as u32) - 1.0;
+    Some(([pos[0], (pos[1] & !0xFFFF_FFFF) | u64::from(z.to_bits())], heading))
+}
+
+fn set_coords(h: H, xy: u64, z: u64) -> bool {
+    invoke(nat::SET_ENTITY_COORDS, &[h.0, h.1, xy, z, 0, 0, 0, 0, u64::from((-1.0f32).to_bits())]).is_some()
+}
+
+fn put(h: H, xy: u64, z: u64, heading: u32) -> bool {
+    matches!(crate::guard::guarded(|| set_coords(h, xy, z) && invoke(nat::SET_ENTITY_HEADING, &[h.0, h.1, u64::from(heading)]).is_some()), Ok(true))
 }
 
 /// The menu's line about the target (target::status), at most twice a second.
@@ -1008,25 +1011,20 @@ fn publish_status(c: &mut Copy, now: u64) {
     }
     c.next_status = now + 500;
     let played = player().map_or(0, |me| crate::target::model_of(me));
-    let on = c.st == St::On;
-    crate::target::publish(crate::target::Status {
-        kind: on.then_some(c.kind),
-        lead_male: if on && c.kind.uses_copy() { crate::target_logic::male_of_model(c.model) } else { None },
-        played_male: crate::target_logic::male_of_model(played),
-        npc_model: if c.kind.is_npc() { c.model } else { 0 },
-        kept: c.kept,
-        playing_other: crate::model_swap::playing_other(),
-        busy: matches!(c.st, St::Loading | St::Spawning | St::Setup | St::Releasing),
+    let other = crate::model_swap::playing_other();
+    target::publish(|s| {
+        s.played_male = crate::target_logic::male_of_model(played);
+        s.playing_other = other;
+        s.busy = matches!(c.st, St::Loading | St::Spawning | St::Setup | St::Releasing);
+        s.kept = c.kept;
     });
 }
 
 /// Lets go of the stand-in (menu closed, another target, Play as NPC). A person first gets its kept look back (the
 /// hovered preview comes off) when it is not about to be deleted.
 fn release_begin(c: &mut Copy, now: u64, in_owner: bool, why: &str) {
-    clear_target();
-    crate::coll_dress::drop_all();
     // the Animations tab: stopped from the stand-in's own script when it runs now, else only dicts released
-    crate::anim_play::release(in_owner.then_some(c.h));
+    drop_dressing(in_owner.then_some(c.h));
     c.settle = None;
     let deleting = crate::target_logic::release_of(c.kind, c.kept) != crate::target_logic::Release::LetGo;
     if c.kind.is_npc() && !deleting && c.ptr != 0 {
@@ -1059,26 +1057,17 @@ fn release_begin(c: &mut Copy, now: u64, in_owner: bool, why: &str) {
     note("closing", why);
 }
 
-/// Back to Off after a person was let go or deleted (the player was never hidden for a person).
-fn npc_done(c: &mut Copy) {
-    *c = Copy { next_status: 0, ..NO_COPY };
-}
-
 fn delete_ped(h: H) {
-    #[repr(align(16))]
-    struct A([u64; 2]);
-    let _ = gcall(crate::target::nat::SET_ENTITY_AS_MISSION_ENTITY, &[h.0, h.1, 1, 1]);
-    let mut a = A([h.0, h.1]);
-    let _ = gcall(nat::DELETE_PED, &[std::ptr::addr_of_mut!(a.0) as u64]);
+    let _ = nat::call(nat::SET_ENTITY_AS_MISSION_ENTITY, &[h.0, h.1, 1, 1]);
+    delete_own(h);
     if exists(h) {
-        let mut a = A([h.0, h.1]);
-        let _ = gcall(nat::DELETE_ENTITY, &[std::ptr::addr_of_mut!(a.0) as u64]);
+        delete_call(nat::DELETE_ENTITY, h);
     }
 }
 
 /// The partner's ped as `target::resolve_partner` gave it, for the exclusion list (no logging).
 fn partner_handle() -> Option<H> {
-    gcall(crate::target::nat::GET_PARTNER_PED, &[]).map(|r| (r[0], r[1])).filter(|h| (h.0 | h.1) != 0)
+    nat::call(nat::GET_PARTNER_PED, &[]).map(|r| (r[0], r[1])).filter(|h| (h.0 | h.1) != 0)
 }
 
 /// The confirmed Play as NPC: checked now, then the person is let go (kept if ours) and model_swap takes it.
@@ -1141,19 +1130,19 @@ fn clean_ped(h: H, ptr: usize) {
     let _ = invoke(nat::SET_PED_SWEAT, &zero_f);
     // Replicate the in-title shower via PERSCHAR natives (guarded).
     let mut pc_hash_called = 0u64;
-    if let Some(r) = gcall(nat::GET_PERSCHAR_INDEX_FROM_PED_INDEX, &args) {
+    if let Some(r) = nat::call(nat::GET_PERSCHAR_INDEX_FROM_PED_INDEX, &args) {
         let pc = (r[0], r[1]);
         if (pc.0 | pc.1) != 0 {
-            if let Some(hr) = gcall(nat::GET_PERSCHAR_INFO_HASH, &[pc.0, pc.1]) {
+            if let Some(hr) = nat::call(nat::GET_PERSCHAR_INFO_HASH, &[pc.0, pc.1]) {
                 let pc_hash = hr[0] & 0xFFFF_FFFF;
                 if pc_hash != 0 {
                     pc_hash_called = pc_hash;
-                    let _ = gcall(nat::SET_PERSCHAR_DIRT_INTENSITY, &[pc_hash, 0u64]);
+                    let _ = nat::call(nat::SET_PERSCHAR_DIRT_INTENSITY, &[pc_hash, 0u64]);
                     for z in [0xA40C_2AD1u64, 0x6B15_10E2, 0x186C_51D3, 0xBA9D_BD81] {
-                        let _ = gcall(nat::SET_PERSCHAR_DIRT_ZONE_LEVEL, &[pc_hash, z, 0u64]);
-                        let _ = gcall(nat::RESET_SPECIFIC_PERSCHAR_DIRT_ZONE_BY_HASH, &[pc_hash, z]);
+                        let _ = nat::call(nat::SET_PERSCHAR_DIRT_ZONE_LEVEL, &[pc_hash, z, 0u64]);
+                        let _ = nat::call(nat::RESET_SPECIFIC_PERSCHAR_DIRT_ZONE_BY_HASH, &[pc_hash, z]);
                     }
-                    let _ = gcall(nat::RESET_PERSCHAR_DIRT, &[pc_hash]);
+                    let _ = nat::call(nat::RESET_PERSCHAR_DIRT, &[pc_hash]);
                 }
             }
         }
@@ -1189,7 +1178,7 @@ pub fn tick() {
     if !ENABLED.load(Relaxed) {
         return;
     }
-    let want = WANT.load(Relaxed) && !crate::model_swap::BUSY.load(Relaxed);
+    let want = WANT.load(Relaxed) && !crate::model_swap::busy();
     let prev = PREV_WANT.swap(want, Relaxed);
     let just_opened = want && !prev;
     if just_opened {
@@ -1206,10 +1195,9 @@ pub fn tick() {
     if base == 0 {
         return; // the title's image is not found yet
     }
-    let size = image_size(base);
-    let cur = current_program(base, size);
-    mandy_release_if_unused(&c, cur.map(|(p, _)| p), now);
-    let in_owner = c.owner != 0 && cur.is_some_and(|(p, _)| p == c.owner);
+    let cur = crate::vise_link::script().map(|s| s.program);
+    mandy_release_if_unused(&c, cur, now);
+    let in_owner = c.owner != 0 && cur == Some(c.owner);
     if in_owner {
         c.owner_seen = now;
         OWNER_SEEN_MS.store(now, Relaxed);
@@ -1220,17 +1208,12 @@ pub fn tick() {
             if PLAYER_HELD.load(Relaxed) && !(want && matches!(crate::target::wanted(), Kind::Stand(_))) && (in_owner || c.owner == 0) {
                 PLAYER_HELD.store(false, Relaxed);
                 if let Some(me) = player() {
-                    ent_bool(nat::SET_ENTITY_VISIBLE, me, true);
-                    let _ = invoke(nat::RESET_ENTITY_ALPHA, &handle_args(me));
+                    show(me);
                 }
                 ensure_player_shown((0, 0));
             }
             if !want {
-                if c.model != 0 {
-                    let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                    c.model = 0;
-                    c.since = 0;
-                }
+                forget_model(&mut c);
                 if let Ok(mut w) = WAIT_NOTED.lock() {
                     w.clear();
                 }
@@ -1248,118 +1231,84 @@ pub fn tick() {
                 return;
             };
             let kind = crate::target::wanted();
-            if kind != Kind::Partner && c.model != 0 {
-                let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                c.model = 0;
-                c.since = 0;
+            if kind != Kind::Partner {
+                forget_model(&mut c);
             }
             match kind {
                 Kind::Me | Kind::Partner => {
                     let player_model = invoke(nat::GET_ENTITY_MODEL, &handle_args(me)).map_or(0, |r| r[0]);
                     // the other lead (owner 12-11): a copy of THEIR model stands in the player's place, dressed to their
                     // own outfit (read from their real ped), their variants from that ped
-                    let (model, source, base_src, base_ped) = if kind == Kind::Partner {
+                    let (model, source, wardrobe) = if kind == Kind::Partner {
                         if crate::model_swap::playing_other() {
-                            if c.model != 0 {
-                                let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                                *c = NO_COPY;
-                            }
-                            return crate::target::refuse(kind, "switch back to your own character first");
+                            return give_up(&mut c, kind, "switch back to your own character first");
                         }
                         match crate::target::resolve_partner(me) {
-                            Err(why) => {
-                                if c.model != 0 {
-                                    let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                                    *c = NO_COPY;
-                                }
-                                return crate::target::refuse(kind, why);
-                            }
+                            Err(why) => return give_up(&mut c, kind, why),
                             Ok(pt) => {
                                 // the other lead's model is streamed for their parked ped as a rule; asked anyway (bounded)
-                                let loaded = gcall(crate::target::nat::HAS_MODEL_LOADED, &[pt.model]).is_some_and(|r| r[0] & 0xFF != 0);
-                                if !loaded {
+                                if !model_loaded(pt.model) {
                                     if c.model != pt.model || c.since == 0 {
-                                        if c.model != 0 && c.model != pt.model {
-                                            let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                                        }
+                                        forget_model(&mut c);
                                         c.model = pt.model;
                                         c.since = now.max(1);
                                     }
                                     if now.saturating_sub(c.since) > MODEL_LOAD_MS {
-                                        let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[pt.model]);
-                                        *c = NO_COPY;
-                                        return crate::target::refuse(kind, "the other lead's model did not load");
+                                        return give_up(&mut c, kind, "the other lead's model did not load");
                                     }
-                                    let _ = gcall(crate::target::nat::REQUEST_MODEL, &[pt.model, 0]);
+                                    let _ = nat::call(nat::REQUEST_MODEL, &[pt.model, 0]);
                                     waiting("the other lead's model is loading");
                                     return;
                                 }
                                 let pp = ped_ptr(base, pt.ped, pt.model);
                                 if pp == 0 {
-                                    if c.model != 0 {
-                                        let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                                        *c = NO_COPY;
-                                    }
-                                    return crate::target::refuse(kind, "the other lead's character is not loaded");
+                                    return give_up(&mut c, kind, "the other lead's character is not loaded");
                                 }
                                 crate::target::emit("swap_lead_partner", &[("ped", format!("{:#x}:{:#x}", pt.ped.0, pt.ped.1)), ("cped", format!("{pp:#x}")), ("lead", crate::target_logic::lead_name(pt.male).into())]);
-                                (pt.model, pt.ped, BASE_PED_PTR, pp)
+                                (pt.model, pt.ped, Base::Partner(pp))
                             }
                         }
                     } else {
-                        (player_model, me, BASE_PLAYER, 0)
+                        (player_model, me, Base::Player)
                     };
-                    let pos = invoke(nat::GET_ENTITY_COORDS, &[me.0, me.1, 1]);
-                    let heading = invoke(nat::GET_ENTITY_HEADING, &handle_args(me)).map_or(0, |r| r[0] as u32);
-                    let (Some(pos), true) = (pos, model != 0) else {
+                    let (Some((spot, heading)), true) = (spot_of(me), model != 0) else {
                         waiting("no model or position for the player");
                         return;
                     };
-                    // the title sets a new ped down a metre above the place asked for (Modmee creator.inc, log 12-09: asked
-                    // 2.9, stood at 3.9; owner 12-10: indoors the copy stood in the ceiling): asked a metre lower
-                    let z = f32::from_bits(pos[1] as u32) - 1.0;
-                    let zw = (pos[1] & !0xFFFF_FFFF) | u64::from(z.to_bits());
-                    match spawn_begin(model, [pos[0], zw], heading) {
+                    match spawn_begin(model, spot, heading) {
                         Ok(None) => {} // no script with a ped task on this thread yet: wait for one
                         Ok(Some(sp)) => {
-                            *c = Copy { st: St::Spawning, since: now, sp, owner: sp.owner, h: (0, 0), player: me, model, kind, source, base_src, base_ped, ..NO_COPY };
-                            note_with("asked", || format!("model={model:#x} program={:#x} tls_slot={} target={}", sp.owner, sp.slot, kind.tag()));
+                            note_with("asked", || format!("model={model:#x} program={:#x} target={}", sp.owner(), kind.tag()));
+                            *c = Copy { st: St::Spawning, since: now, owner: sp.owner(), sp, h: (0, 0), player: me, model, kind, source, wardrobe, ..NO_COPY };
                         }
                         Err(e) => {
                             note("spawn_failed", &e);
-                            if kind == Kind::Partner {
-                                if c.model != 0 {
-                                    let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                                }
-                                *c = NO_COPY;
-                                return crate::target::refuse(kind, &e);
-                            }
-                            c.st = St::Failed;
+                            give_up(&mut c, kind, &e);
                         }
                     }
                 }
                 Kind::Create(key) | Kind::Stand(key) => {
                     // a person of the chosen model, in front of the player (owner 12-11, behind the menu's confirm), or
                     // in the player's place (Stand: a character tried on, the player untouched until Wear)
-                    match gcall(crate::target::nat::IS_MODEL_A_PED, &[key]) {
+                    match nat::call(nat::IS_MODEL_A_PED, &[key]) {
                         Some(r) if r[0] & 0xFF != 0 => {}
-                        Some(_) => return crate::target::refuse(kind, "not a character model in this title build"),
-                        None => return crate::target::refuse(kind, "IS_MODEL_A_PED refused"),
+                        Some(_) => return give_up(&mut c, kind, "not a character model in this title build"),
+                        None => return give_up(&mut c, kind, "IS_MODEL_A_PED refused"),
                     }
-                    let _ = gcall(crate::target::nat::REQUEST_MODEL, &[key, 0]);
-                    *c = Copy { st: St::Loading, since: now, player: me, model: key, kind, ours: true, base_src: BASE_OWN, ..NO_COPY };
+                    let _ = nat::call(nat::REQUEST_MODEL, &[key, 0]);
+                    *c = Copy { st: St::Loading, since: now, player: me, model: key, kind, ours: true, wardrobe: Base::Stand, ..NO_COPY };
                     npc_note_with("loading", || format!("model={key:#x}"));
                 }
                 Kind::Nearest => {
-                    let Some((prog, _)) = cur else {
-                        waiting("no script program on this thread (TLS scan found none)");
+                    let Some(prog) = cur else {
+                        waiting("no active script on this thread");
                         return;
                     };
                     let ex = crate::target_logic::Exclude { player: me, partner: partner_handle(), copy: None, original: crate::model_swap::original() };
                     match crate::target::nearest(me, &ex, &[]) {
-                        Err(e) => crate::target::refuse(kind, &e),
+                        Err(e) => give_up(&mut c, kind, &e),
                         Ok((h, model)) => {
-                            *c = Copy { st: St::Setup, since: now, owner: prog, h, player: me, model, kind, source: h, base_src: BASE_OWN, ..NO_COPY };
+                            *c = Copy { st: St::Setup, since: now, owner: prog, h, player: me, model, kind, source: h, wardrobe: Base::Stand, ..NO_COPY };
                             npc_note_with("adopted", || format!("ped={:#x}:{:#x} model={model:#x} program={prog:#x}", h.0, h.1));
                         }
                     }
@@ -1373,59 +1322,46 @@ pub fn tick() {
                 return;
             };
             if !want || crate::target::wanted() != c.kind {
-                let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
+                release_model(&mut c);
                 npc_note("load_dropped", "the menu closed or another target was asked");
-                return npc_done(&mut c);
+                *c = NO_COPY;
+                return;
             }
-            let loaded = gcall(crate::target::nat::HAS_MODEL_LOADED, &[key]).is_some_and(|r| r[0] & 0xFF != 0);
+            let loaded = model_loaded(key);
             if !loaded && now.saturating_sub(c.since) < MODEL_LOAD_MS {
-                let _ = gcall(crate::target::nat::REQUEST_MODEL, &[key, 0]);
+                let _ = nat::call(nat::REQUEST_MODEL, &[key, 0]);
                 return;
             }
             let Some(me) = player() else { return };
             // Stand: in the player's own place, a metre lower as for the copy (the title sets a new ped down a metre above)
             let place = if let Kind::Stand(_) = kind {
-                invoke(nat::GET_ENTITY_COORDS, &[me.0, me.1, 1]).map(|p| {
-                    let z = f32::from_bits(p[1] as u32) - 1.0;
-                    let heading = invoke(nat::GET_ENTITY_HEADING, &handle_args(me)).map_or(0, |r| r[0] as u32);
-                    ([p[0], (p[1] & !0xFFFF_FFFF) | u64::from(z.to_bits())], heading)
-                })
+                spot_of(me)
             } else {
                 crate::target::spawn_spot(me)
             };
             let Some((spot, heading)) = place else {
-                let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
-                npc_done(&mut c);
-                return crate::target::refuse(kind, "the spot in front of you is unknown");
+                return give_up(&mut c, kind, "the spot in front of you is unknown");
             };
             match spawn_begin(key, spot, heading) {
                 Ok(None) if now.saturating_sub(c.since) < MODEL_LOAD_MS + NO_SCRIPT_MS => {}
-                Ok(None) => {
-                    let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
-                    npc_done(&mut c);
-                    crate::target::refuse(Kind::Create(key), "no game script could make the person here");
-                }
+                Ok(None) => give_up(&mut c, kind, "no game script could make the person here"),
                 Ok(Some(sp)) => {
+                    npc_note_with("spawning", || format!("model={key:#x} loaded={loaded} program={:#x}", sp.owner()));
+                    c.owner = sp.owner();
                     c.sp = sp;
-                    c.owner = sp.owner;
                     c.st = St::Spawning;
                     c.since = now;
-                    npc_note_with("spawning", || format!("model={key:#x} loaded={loaded} program={:#x}", sp.owner));
                 }
-                Err(e) => {
-                    let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[key]);
-                    npc_done(&mut c);
-                    crate::target::refuse(Kind::Create(key), &e);
-                }
+                Err(e) => give_up(&mut c, kind, &e),
             }
         }
-        St::Spawning => match spawn_poll(&c.sp, now) {
+        St::Spawning => match spawn_poll(&mut c.sp, now) {
             Polled::Wait => {}
             Polled::Done(h) => {
                 c.h = h;
                 if c.kind.is_npc() {
                     c.source = h;
-                    let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
+                    release_model(&mut c);
                     npc_note_with("created", || format!("after {} ms, handle {:#x}:{:#x}", now - c.since, h.0, h.1));
                 } else {
                     note_with("in", || format!("after {} ms, handle {:#x}:{:#x}", now - c.since, h.0, h.1));
@@ -1434,21 +1370,9 @@ pub fn tick() {
                 c.since = now;
             }
             Polled::Failed(e) => {
-                if c.kind.is_npc() {
-                    let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                    let k = c.kind;
-                    npc_note("spawn_refused", &e);
-                    npc_done(&mut c);
-                    return crate::target::refuse(k, &format!("the title did not make the person ({e})"));
-                }
-                note("spawn_refused", &e);
-                if c.kind == Kind::Partner {
-                    let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                    let k = c.kind;
-                    *c = NO_COPY;
-                    return crate::target::refuse(k, &e);
-                }
-                c.st = St::Failed;
+                let kind = c.kind;
+                kind_note(kind, "spawn_refused", &e);
+                give_up(&mut c, kind, &if kind.is_npc() { format!("the title did not make the person ({e})") } else { e });
             }
         },
         St::Setup => {
@@ -1465,11 +1389,10 @@ pub fn tick() {
                         *c = NO_COPY;
                         return;
                     }
-                    if c.kind.is_npc() {
-                        let k = c.kind;
+                    let kind = c.kind;
+                    if kind.is_npc() {
                         npc_note("abandoned", "its script stopped before setup; left in the world");
-                        npc_done(&mut c);
-                        return crate::target::refuse(k, "the title script holding the person stopped");
+                        return give_up(&mut c, kind, "the title script holding the person stopped");
                     }
                     c.st = St::Failed;
                 }
@@ -1477,44 +1400,29 @@ pub fn tick() {
             }
             if !exists(c.h) {
                 note("gone", "the copy disappeared before setup");
-                if c.kind.is_npc() {
-                    let k = c.kind;
-                    npc_done(&mut c);
-                    return crate::target::refuse(k, "the person disappeared");
+                let kind = c.kind;
+                if kind.is_npc() {
+                    return give_up(&mut c, kind, "the person disappeared");
                 }
                 c.st = St::Failed;
                 return;
             }
             if crate::target_logic::setup_stale(want, c.kind, crate::target::wanted()) {
-                match c.kind {
-                    Kind::Create(_) | Kind::Stand(_) => {
-                        delete_ped(c.h);
-                        npc_note("setup_dropped", "menu closed or target changed before setup");
-                        npc_done(&mut c);
-                    }
-                    Kind::Me | Kind::Partner => {
-                        #[repr(align(16))]
-                        struct A([u64; 2]);
-                        let mut a = A([c.h.0, c.h.1]);
-                        let _ = invoke(nat::DELETE_PED, &[std::ptr::addr_of_mut!(a.0) as u64]);
-                        if c.kind == Kind::Partner && c.model != 0 {
-                            let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[c.model]);
-                        }
-                        note("setup_dropped", "menu closed or target changed before setup");
-                        *c = NO_COPY;
-                    }
-                    Kind::Nearest => {
-                        npc_note("setup_dropped", "menu closed or target changed before setup");
-                        npc_done(&mut c);
-                    }
+                if c.kind != Kind::Nearest {
+                    retire(&mut c);
                 }
+                if c.kind == Kind::Partner && c.model != 0 {
+                    unload_model(c.model);
+                }
+                kind_note(c.kind, "setup_dropped", "menu closed or target changed before setup");
+                *c = NO_COPY;
                 return;
             }
             let h = c.h;
             if let Kind::Stand(key) = c.kind {
-                let _ = gcall(crate::target::nat::SET_ENTITY_AS_MISSION_ENTITY, &[h.0, h.1, 1, 1]);
+                let _ = nat::call(nat::SET_ENTITY_AS_MISSION_ENTITY, &[h.0, h.1, 1, 1]);
                 // a person of the street falls over when bumped (owner 12-16 video: stand-ins lying on the ground)
-                let _ = gcall(SET_PED_CAN_RAGDOLL, &[h.0, h.1, 0]);
+                let _ = nat::call(SET_PED_CAN_RAGDOLL, &[h.0, h.1, 0]);
                 // could a lead wear this person's look the Protagonist Swap way (owner 12-16: through cutscenes)
                 let seen = crate::guard::guarded(|| crate::pswap::wears::looks_of(key));
                 npc_note("pswap_looks", &match seen {
@@ -1524,29 +1432,18 @@ pub fn tick() {
                 });
             }
             match c.kind {
-                Kind::Me | Kind::Partner | Kind::Stand(_) => {
-                    ent_bool(nat::FREEZE_ENTITY_POSITION, h, true);
-                    ent_bool(nat::SET_ENTITY_INVINCIBLE, h, true);
-                    let _ = invoke(nat::SET_ENTITY_COMPLETELY_DISABLE_COLLISION, &[h.0, h.1, 0, 1]);
-                    calm(h, c.player);
-                    holster(h, c.player, now, true);
-                    // owner 12-12: the copy should stand still in the menu (and for the card photos), not fidget
-                    let _ = invoke(nat::TASK_STAND_STILL, &[h.0, h.1, u64::MAX]);
-                    for n in [nat::SET_PED_CAN_PLAY_AMBIENT_ANIMS, nat::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS, nat::SET_PED_CAN_PLAY_GESTURE_ANIMS] {
-                        let _ = invoke(n, &[h.0, h.1, 0]);
-                    }
-                }
+                Kind::Me | Kind::Partner | Kind::Stand(_) => stand_lead(h, c.player, now),
                 Kind::Create(_) => {
                     // stands still where it was made, cannot be hurt, does not stream out, does not run off
-                    let _ = gcall(nat::FREEZE_ENTITY_POSITION, &[h.0, h.1, 1]);
-                    let _ = gcall(nat::SET_ENTITY_INVINCIBLE, &[h.0, h.1, 1]);
-                    let _ = gcall(crate::target::nat::SET_ENTITY_AS_MISSION_ENTITY, &[h.0, h.1, 1, 1]);
-                    let _ = gcall(crate::target::nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 1]);
+                    let _ = nat::call(nat::FREEZE_ENTITY_POSITION, &[h.0, h.1, 1]);
+                    let _ = nat::call(nat::SET_ENTITY_INVINCIBLE, &[h.0, h.1, 1]);
+                    let _ = nat::call(nat::SET_ENTITY_AS_MISSION_ENTITY, &[h.0, h.1, 1, 1]);
+                    let _ = nat::call(nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 1]);
                 }
                 Kind::Nearest => {
                     // a person of the world: held still while dressed, given back as it was (never deleted)
-                    let _ = gcall(nat::FREEZE_ENTITY_POSITION, &[h.0, h.1, 1]);
-                    let _ = gcall(crate::target::nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 1]);
+                    let _ = nat::call(nat::FREEZE_ENTITY_POSITION, &[h.0, h.1, 1]);
+                    let _ = nat::call(nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 1]);
                 }
             }
             let p = ped_ptr(base, c.h, c.model);
@@ -1563,7 +1460,6 @@ pub fn tick() {
             }
             c.ptr = p;
             publish_target(&c);
-            COPY_PED.store(p, Release);
             // shown once dressed (coll_dress), not in the model's default clothes; a person of the world is seen already
             c.shown = c.kind == Kind::Nearest;
             c.since = now;
@@ -1578,7 +1474,7 @@ pub fn tick() {
         }
         St::On => {
             let asked = crate::target::wanted();
-            if UNLOADING.load(Relaxed) {
+            if crate::stopping() {
                 return release_begin(&mut c, now, in_owner, "dll unload");
             }
             // Wear on a character tried on (it may close the menu in the same frame): the player becomes it
@@ -1591,18 +1487,13 @@ pub fn tick() {
             if in_owner {
                 LAST_OWNER_MS.store(now, Relaxed);
                 if !exists(c.h) {
-                    clear_target();
-                    crate::coll_dress::drop_all();
-                    parlor_delete(&mut c);
+                    drop_dressing(None);
+                    delete_copy(&mut c);
                     note("gone", "the copy disappeared");
-                    crate::anim_play::release(None);
-                    if c.kind.is_npc() {
-                        let k = c.kind;
-                        npc_done(&mut c);
-                        return crate::target::refuse(k, "the person disappeared");
+                    let kind = c.kind;
+                    if kind.is_npc() {
+                        return give_up(&mut c, kind, "the person disappeared");
                     }
-                    c.h = (0, 0);
-                    c.ptr = 0;
                     c.st = St::Showing;
                     c.since = now;
                     return;
@@ -1615,16 +1506,12 @@ pub fn tick() {
                 // section camera follows it (it frames `target()`). UNVERIFIED: that a frozen ped takes SET_ENTITY_COORDS.
                 if let Some((seq, p)) = crate::photo_spot::COPY_MOVE.try_lock().ok().and_then(|mut m| m.take()) {
                     let xy = u64::from(p.pos[0].to_bits()) | (u64::from(p.pos[1].to_bits()) << 32);
-                    let h = c.h;
-                    let moved = matches!(crate::guard::guarded(|| {
-                        invoke(nat::SET_ENTITY_COORDS, &[h.0, h.1, xy, u64::from(p.pos[2].to_bits()), 0, 0, 0, 0, u64::from((-1.0f32).to_bits())]).is_some()
-                            && invoke(nat::SET_ENTITY_HEADING, &[h.0, h.1, u64::from(p.heading.to_bits())]).is_some()
-                    }), Ok(true));
+                    let moved = put(c.h, xy, u64::from(p.pos[2].to_bits()), p.heading.to_bits());
                     if moved {
                         crate::photo_spot::COPY_MOVED.store(seq, Release);
                         // the parlor copy goes along (the tattoo block may be shot there)
                         if c.parlor.st == PSt::Ready && exists(c.parlor.h) {
-                            let ok = parlor_place(&c);
+                            let ok = place_at(c.parlor.h, c.h);
                             parlor_note_with("moved", || format!("with the copy for the photo session: {}", if ok { "ok" } else { "FAILED" }));
                         }
                     }
@@ -1635,7 +1522,7 @@ pub fn tick() {
                 if parlor_in_use(&c) {
                     crate::coll_dress::tick(c.parlor.h, c.parlor.h, c.parlor.ptr, now);
                 } else {
-                    crate::coll_dress::tick(c.h, c.source, COPY_PED.load(Acquire), now);
+                    crate::coll_dress::tick(c.h, c.source, c.ptr, now);
                 }
                 if c.kind.is_npc() {
                     // the person's kept look (the takeover's base for this stand-in): put back before it is let go
@@ -1702,12 +1589,7 @@ pub fn tick() {
             } else {
                 let last = LAST_OWNER_MS.load(Relaxed);
                 if last != 0 && now.saturating_sub(last) > 3_000 {
-                    clear_target();
-                    crate::coll_dress::drop_all();
-                    crate::anim_play::release(None);
-                    note("save_reload_reset", "copy owner script gone >3s (save reload); respawning copy");
-                    *c = NO_COPY;
-                    LAST_OWNER_MS.store(0, Relaxed);
+                    reset_lost(&mut c, "save_reload_reset", "copy owner script gone >3s (save reload); respawning copy");
                 }
             }
         }
@@ -1739,13 +1621,7 @@ pub fn tick() {
             }
             if !in_owner {
                 if now.saturating_sub(c.since) > 8_000 {
-                    clear_target();
-                    crate::coll_dress::drop_all();
-                    crate::anim_play::release(None);
-                    note("release_abandoned", "copy owner script gone >8s during release; reset to idle");
-                    *c = NO_COPY;
-                    LAST_OWNER_MS.store(0, Relaxed);
-                    return;
+                    return reset_lost(&mut c, "release_abandoned", "copy owner script gone >8s during release; reset to idle");
                 }
                 if now.saturating_sub(c.since) > OWNER_WAIT_LOG_MS && !c.owner_wait_logged {
                     c.owner_wait_logged = true;
@@ -1754,48 +1630,34 @@ pub fn tick() {
                 return;
             }
             use crate::target_logic::Release as R;
-            match crate::target_logic::release_of(c.kind, c.kept) {
-                R::DeleteCopy if crate::target_logic::park_on_close(c.kind, KEEP_ALIVE.load(Relaxed), UNLOADING.load(Relaxed)) && exists(c.h) => {
-                    // kept for the next open (owner 12-11): unseen, still frozen, invincible and without collision
-                    ent_bool(nat::SET_ENTITY_VISIBLE, c.h, false);
-                    parlor_hide(&mut c); // the parlor copy is parked with it (unseen, frozen, no collision)
-                    // owner 12-12: "Fighting invisible NPC when I come out of wear": an unseen ped beside the player is
-                    // still a melee target. Parked 200 m under where it stood (reuse puts it back by the player).
-                    for h in [c.h, c.parlor.h].into_iter().filter(|h| (h.0 | h.1) != 0 && exists(*h)) {
-                        if let Some(p) = invoke(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]) {
-                            let z = f32::from_bits(p[1] as u32) - 200.0;
-                            let _ = invoke(nat::SET_ENTITY_COORDS, &[h.0, h.1, p[0], u64::from(z.to_bits()), 0, 0, 0, 0, u64::from((-1.0f32).to_bits())]);
-                        }
+            if crate::target_logic::park_on_close(c.kind, KEEP_ALIVE.load(Relaxed), crate::stopping()) && exists(c.h) {
+                // kept for the next open (owner 12-11): unseen, still frozen, invincible and without collision
+                ent_bool(nat::SET_ENTITY_VISIBLE, c.h, false);
+                parlor_hide(&mut c); // the parlor copy is parked with it (unseen, frozen, no collision)
+                // owner 12-12: "Fighting invisible NPC when I come out of wear": an unseen ped beside the player is
+                // still a melee target. Parked 200 m under where it stood (reuse puts it back by the player).
+                for h in [c.h, c.parlor.h].into_iter().filter(|h| (h.0 | h.1) != 0 && exists(*h)) {
+                    if let Some(p) = invoke(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]) {
+                        let z = f32::from_bits(p[1] as u32) - 200.0;
+                        set_coords(h, p[0], u64::from(z.to_bits()));
                     }
-                    note_with("parked", || format!("ped={:#x} model={:#x} target={} parlor={:#x}", c.ptr, c.model, c.kind.tag(), c.parlor.ptr));
-                    PARKED_COPY_PED.store(c.ptr, Release);
-                    PARKED_PARLOR_PED.store(c.parlor.ptr, Release);
-                    c.park = true;
-                    c.st = St::Showing;
-                    c.since = now;
                 }
+                note_with("parked", || format!("ped={:#x} model={:#x} target={} parlor={:#x}", c.ptr, c.model, c.kind.tag(), c.parlor.ptr));
+                target::publish(|s| s.parked = [c.ptr, c.parlor.ptr]);
+                c.park = true;
+                c.st = St::Showing;
+                c.since = now;
+                return;
+            }
+            let h = c.h;
+            match retire(&mut c) {
                 R::DeleteCopy => {
-                    parlor_delete(&mut c);
-                    if exists(c.h) {
-                        #[repr(align(16))]
-                        struct A([u64; 2]);
-                        let mut a = A([c.h.0, c.h.1]);
-                        let _ = invoke(nat::DELETE_PED, &[std::ptr::addr_of_mut!(a.0) as u64]);
-                    }
                     note("deleted", "");
-                    c.h = (0, 0);
-                    c.ptr = 0;
                     c.st = St::Showing;
                     c.since = now;
+                    return;
                 }
                 R::Delete => {
-                    // only a person this menu created and the owner did not keep; never the played ped
-                    if crate::target_logic::may_delete(c.ours, c.kept, c.h, player()) && exists(c.h) {
-                        delete_ped(c.h);
-                        npc_note_with("deleted", || format!("ped={:#x}:{:#x} gone={}", c.h.0, c.h.1, !exists(c.h)));
-                    } else {
-                        npc_note_with("not_deleted", || format!("ped={:#x}:{:#x} ours={} kept={}", c.h.0, c.h.1, c.ours, c.kept));
-                    }
                     if c.hidden {
                         hand_over_hidden(&mut c);
                     }
@@ -1803,20 +1665,8 @@ pub fn tick() {
                         // closed without Wear: the player stays who they were, and the menu opens on them next time
                         crate::target::ask(Kind::Me);
                     }
-                    npc_done(&mut c);
                 }
                 R::LetGo => {
-                    let h = c.h;
-                    if exists(h) {
-                        let _ = gcall(nat::FREEZE_ENTITY_POSITION, &[h.0, h.1, 0]);
-                        let _ = gcall(crate::target::nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 0]);
-                        if c.ours {
-                            // kept: an ordinary person from now on (still a mission entity, so it does not stream out)
-                            let _ = gcall(nat::SET_ENTITY_INVINCIBLE, &[h.0, h.1, 0]);
-                            ent_bool(nat::SET_ENTITY_VISIBLE, h, true);
-                        }
-                    }
-                    npc_note_with("let_go", || format!("ped={:#x}:{:#x} ours={} kept={} play={}", h.0, h.1, c.ours, c.kept, c.play_after));
                     if c.hidden {
                         // the player taken over hides itself (model_swap); this script's hide is taken back
                         set_hidden(&mut c, false);
@@ -1825,9 +1675,9 @@ pub fn tick() {
                         crate::model_swap::ask(crate::model_swap::Ask::BecomePed { ped: h, owner: c.owner, ours: c.ours });
                         crate::target::tell("Switching to this person...", true);
                     }
-                    npc_done(&mut c);
                 }
             }
+            *c = NO_COPY;
         }
         St::Showing => {
             if want && c.hidden && matches!(crate::target::wanted(), Kind::Stand(_)) {
@@ -1836,40 +1686,17 @@ pub fn tick() {
                 c.hidden = false;
             }
             if want && !c.hidden {
-                if PLAYER_HELD.load(Relaxed) {
-                    if c.park {
-                        c.park = false;
-                        c.st = St::Parked;
-                    } else {
-                        *c = NO_COPY;
-                    }
-                    return;
+                if !PLAYER_HELD.load(Relaxed) {
+                    ensure_player_shown(c.player);
                 }
-                ensure_player_shown(c.player);
-                if c.park {
-                    // opened again within the show time: the parked copy is taken up at once
-                    c.park = false;
-                    c.st = St::Parked;
-                } else {
-                    // switching to another target while the menu is open: don't sleep SHOW_FOR_MS
-                    *c = NO_COPY;
-                }
-                return;
+                return end_showing(&mut c, None);
             }
             if !crate::target_logic::showing_should_unhide(
                 crate::model_swap::playing_other(),
-                crate::model_swap::BUSY.load(Relaxed),
+                crate::model_swap::busy(),
             ) {
                 c.hidden = false;
-                if c.park {
-                    c.park = false;
-                    c.st = St::Parked;
-                    c.since = now;
-                    c.hide_at = 0;
-                    return;
-                }
-                *c = NO_COPY;
-                return;
+                return end_showing(&mut c, Some(now));
             }
             if c.hidden || now.saturating_sub(c.since) < SHOW_FOR_MS {
                 if in_owner || c.owner == 0 {
@@ -1882,14 +1709,7 @@ pub fn tick() {
             }
             note("shown", "player shown again");
             ensure_player_shown(c.player);
-            if c.park {
-                c.park = false;
-                c.st = St::Parked;
-                c.since = now;
-                c.hide_at = 0;
-                return;
-            }
-            *c = NO_COPY;
+            end_showing(&mut c, Some(now));
         }
         St::Parked => parked(&mut c, now, base, want, in_owner),
         St::Failed => {
@@ -1935,7 +1755,7 @@ fn parlor_wanted(c: &Copy) -> bool {
 
 /// The takeover dresses the parlor copy now.
 fn parlor_in_use(c: &Copy) -> bool {
-    c.parlor.st == PSt::Ready && c.parlor.ptr != 0 && crate::parlor::IN_USE.load(Acquire) && PARLOR_PED.load(Acquire) == c.parlor.ptr
+    c.parlor.st == PSt::Ready && c.parlor.ptr != 0 && crate::parlor::IN_USE.load(Acquire) && target::status().parlor == c.parlor.ptr
 }
 
 fn parlor_give_up(c: &mut Copy, why: &str) {
@@ -1946,13 +1766,10 @@ fn parlor_give_up(c: &mut Copy, why: &str) {
 
 /// Deletes the parlor copy (only from the lead copy's own script) and forgets it.
 fn parlor_delete(c: &mut Copy) {
-    PARLOR_PED.store(0, Release);
-    let p = c.parlor;
-    if (p.h.0 | p.h.1) != 0 && exists(p.h) {
-        #[repr(align(16))]
-        struct A([u64; 2]);
-        let mut a = A([p.h.0, p.h.1]);
-        let _ = crate::guard::guarded(|| invoke(nat::DELETE_PED, &[std::ptr::addr_of_mut!(a.0) as u64]));
+    target::publish(|s| s.parlor = 0);
+    let p = &c.parlor;
+    if exists(p.h) {
+        delete_own(p.h);
         parlor_note_with("deleted", || format!("ped={:#x} gone={}", p.ptr, !exists(p.h)));
     }
     c.parlor = Parlor { lost: p.lost, ..NO_PARLOR };
@@ -1967,20 +1784,13 @@ fn parlor_hide(c: &mut Copy) {
     c.parlor.use_since = 0;
 }
 
-/// Puts the parlor copy exactly where the lead copy stands, facing as it does (a frozen ped takes SET_ENTITY_COORDS:
+/// Puts `who` exactly where `by` stands, facing as it does (a frozen ped takes SET_ENTITY_COORDS:
 /// the photo session and the parked reuse do the same). A metre lower than the lead copy's coords, as in the parked
 /// reuse: SET_ENTITY_COORDS sets a ped down a metre above the place asked for (owner run 37 12-11: the Tattoos tab
 /// brought the character up a metre).
-fn parlor_place(c: &Copy) -> bool {
-    let (h, p) = (c.h, c.parlor.h);
-    let Some(pos) = invoke(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]) else { return false };
-    let heading = invoke(nat::GET_ENTITY_HEADING, &handle_args(h)).map_or(0, |r| r[0] as u32);
-    let z = f32::from_bits(pos[1] as u32) - 1.0;
-    matches!(
-        crate::guard::guarded(|| invoke(nat::SET_ENTITY_COORDS, &[p.0, p.1, pos[0], u64::from(z.to_bits()), 0, 0, 0, 0, u64::from((-1.0f32).to_bits())]).is_some()
-            && invoke(nat::SET_ENTITY_HEADING, &[p.0, p.1, u64::from(heading)]).is_some()),
-        Ok(true)
-    )
+fn place_at(who: H, by: H) -> bool {
+    let Some(([xy, zw], heading)) = spot_of(by) else { return false };
+    put(who, xy, zw & 0xFFFF_FFFF, heading)
 }
 
 /// The lead copy's script, every tick while the copy stands and is shown: spawn the parlor copy once (model loaded
@@ -2019,21 +1829,21 @@ fn mandy_release_if_unused(c: &Copy, cur: Option<usize>, now: u64) {
     // the parlor of another owner never keeps this hold: the copy that made it is gone
     if idle || c.owner != held_by {
         MANDY_HELD_BY.store(0, Relaxed);
-        let _ = gcall(crate::target::nat::SET_MODEL_AS_NO_LONGER_NEEDED, &[crate::parlor_logic::MANDY_MODEL]);
+        unload_model(crate::parlor_logic::MANDY_MODEL);
         // the program is the current one, checked equal to the holder above (one hold, one release, same script)
         parlor_note_with("model_released", || format!("cs_mandy released by program {held_by:#x} ({})", if idle { "no parlor copy" } else { "the copy has another owner" }));
     }
 }
 
 fn parlor_tick(c: &mut Copy, now: u64, base: usize) {
-    let mut p = c.parlor;
-    match p.st {
+    match c.parlor.st {
         PSt::Gone => {}
         PSt::Off => {
             if !parlor_wanted(c) {
                 c.parlor.since = 0; // a load given up: idle again, so cs_mandy is released
                 return;
             }
+            let p = &mut c.parlor;
             let key = crate::parlor_logic::MANDY_MODEL;
             // exactly one request, from this script (parlor_tick runs only inside the copy's owner script), held until
             // `mandy_release_if_unused` releases it from the same script; made even when the model is in already
@@ -2041,14 +1851,14 @@ fn parlor_tick(c: &mut Copy, now: u64, base: usize) {
             // releases or is forgotten (`since` stays 0 meanwhile, so the earlier owner sees the parlor idle).
             match MANDY_HELD_BY.load(Relaxed) {
                 0 => {
-                    let _ = gcall(crate::target::nat::REQUEST_MODEL, &[key, 0]);
+                    let _ = nat::call(nat::REQUEST_MODEL, &[key, 0]);
                     MANDY_HELD_BY.store(c.owner, Relaxed);
                     MANDY_HELD_SEEN.store(now, Relaxed);
                     parlor_note_with("model_held", || format!("cs_mandy requested by program {:#x}", c.owner));
                 }
                 h if h == c.owner => {}
                 _ => {
-                    c.parlor = Parlor { since: 0, ..p };
+                    p.since = 0;
                     return;
                 }
             }
@@ -2057,92 +1867,67 @@ fn parlor_tick(c: &mut Copy, now: u64, base: usize) {
                 parlor_note_with("loading", || format!("model={key:#x}"));
             }
             // polled only: no second request while it loads
-            let loaded = gcall(crate::target::nat::HAS_MODEL_LOADED, &[key]).is_some_and(|r| r[0] & 0xFF != 0);
-            if !loaded {
+            if !model_loaded(key) {
                 if now.saturating_sub(p.since) > MODEL_LOAD_MS {
-                    c.parlor = p;
                     return parlor_give_up(c, "Mandy's model (cs_mandy) did not load in 8 s");
                 }
-                c.parlor = p;
                 return;
             }
             // her pack-only pieces (pack_hold, MANDY_PACK_ITEMS) in the item table before she is made and dressed
-            match crate::pack_hold::parlor_pack(now) {
-                crate::pack_hold_logic::ParlorPack::In => {
-                    if !p.pack_noted {
-                        p.pack_noted = true;
-                        parlor_note_with("pack_in", || format!("her pack-only pieces are known after {} ms", now.saturating_sub(p.since)));
-                    }
-                }
-                crate::pack_hold_logic::ParlorPack::Loading if now.saturating_sub(p.since) < MODEL_LOAD_MS + crate::pack_hold_logic::MANDY_WAIT_MS => {
-                    c.parlor = p;
-                    return;
-                }
-                crate::pack_hold_logic::ParlorPack::Loading => {
-                    if !p.pack_noted {
-                        p.pack_noted = true;
-                        parlor_note("pack_unprotected", "her pack was not asked in time; made without it");
-                    }
-                }
-                crate::pack_hold_logic::ParlorPack::Unprotected(why) => {
-                    if !p.pack_noted {
-                        p.pack_noted = true;
-                        parlor_note("pack_unprotected", why);
-                    }
+            use crate::pack_hold_logic::ParlorPack;
+            let pack = crate::pack_hold::parlor_pack(now);
+            if matches!(pack, ParlorPack::Loading) && now.saturating_sub(p.since) < MODEL_LOAD_MS + crate::pack_hold_logic::MANDY_WAIT_MS {
+                return;
+            }
+            if !p.pack_noted {
+                p.pack_noted = true;
+                match pack {
+                    ParlorPack::In => parlor_note_with("pack_in", || format!("her pack-only pieces are known after {} ms", now.saturating_sub(p.since))),
+                    ParlorPack::Loading => parlor_note("pack_unprotected", "her pack was not asked in time; made without it"),
+                    ParlorPack::Unprotected(why) => parlor_note("pack_unprotected", why),
                 }
             }
-            let h = c.h;
-            let (Some(pos), heading) = (invoke(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]), invoke(nat::GET_ENTITY_HEADING, &handle_args(h)).map_or(0, |r| r[0] as u32)) else {
-                c.parlor = p;
+            // a metre lower: the title sets a new ped down a metre above the place asked for (placed exactly after)
+            let Some((spot, heading)) = spot_of(c.h) else {
                 return;
             };
-            // a metre lower: the title sets a new ped down a metre above the place asked for (placed exactly after)
-            let z = f32::from_bits(pos[1] as u32) - 1.0;
-            let zw = (pos[1] & !0xFFFF_FFFF) | u64::from(z.to_bits());
-            match spawn_begin(key, [pos[0], zw], heading) {
+            match spawn_begin(key, spot, heading) {
                 Ok(None) if now.saturating_sub(p.since) > MODEL_LOAD_MS + NO_SCRIPT_MS => {
-                    c.parlor = p;
                     return parlor_give_up(c, "no game script could make the Mandy copy here");
                 }
                 Ok(None) => {}
-                Ok(Some(sp)) if sp.owner != c.owner => {
+                Ok(Some(sp)) if sp.owner() != c.owner => {
                     // made by another script than the lead copy's: it could not be parked or deleted with it
-                    c.parlor = p;
-                    parlor_note_with("spawn_other_script", || format!("program={:#x} copy={:#x}", sp.owner, c.owner));
+                    parlor_note_with("spawn_other_script", || format!("program={:#x} copy={:#x}", sp.owner(), c.owner));
                     return parlor_give_up(c, "the parlor copy was made by another game script than the preview copy");
                 }
                 Ok(Some(sp)) => {
+                    parlor_note_with("asked", || format!("model={key:#x} program={:#x}", sp.owner()));
                     p.sp = sp;
                     p.st = PSt::Spawning;
                     p.since = now;
-                    parlor_note_with("asked", || format!("model={key:#x} program={:#x}", sp.owner));
                 }
                 Err(e) => {
-                    c.parlor = p;
                     return parlor_give_up(c, &format!("the title did not make Mandy ({e})"));
                 }
             }
         }
-        PSt::Spawning => match spawn_poll(&p.sp, now) {
+        PSt::Spawning => match spawn_poll(&mut c.parlor.sp, now) {
             Polled::Wait => {}
             Polled::Failed(e) => {
-                c.parlor = p;
                 return parlor_give_up(c, &format!("the title did not make Mandy ({e})"));
             }
             Polled::Done(h) => {
-                p.h = h;
+                c.parlor.h = h;
                 // cs_mandy stays requested while her copy lives (released by `mandy_release_if_unused`): 12-12 overnight the title
                 // refused her own head and body pieces on the next collection after her first look was applied (05:45
                 // after 3.6 s, 06:10 after 11 s; run 37 12-11 from the third), the model having been released here at
                 // spawn. Lucia's pieces, whose model is always in, were never refused. UNVERIFIED: live check pending.
                 ent_bool(nat::SET_ENTITY_VISIBLE, h, false);
-                ent_bool(nat::FREEZE_ENTITY_POSITION, h, true);
-                ent_bool(nat::SET_ENTITY_INVINCIBLE, h, true);
-                let _ = invoke(nat::SET_ENTITY_COMPLETELY_DISABLE_COLLISION, &[h.0, h.1, 0, 1]);
-                c.parlor = p;
-                let placed = parlor_place(c);
+                hold_still(h);
+                let placed = place_at(c.parlor.h, c.h);
                 let ptr = ped_ptr(base, h, crate::parlor_logic::MANDY_MODEL);
-                parlor_note_with("in", || format!("after {} ms, handle {:#x}:{:#x} ped={ptr:#x} placed={placed}", now.saturating_sub(p.since), h.0, h.1));
+                parlor_note_with("in", || format!("after {} ms, handle {:#x}:{:#x} ped={ptr:#x} placed={placed}", now.saturating_sub(c.parlor.since), h.0, h.1));
                 if ptr == 0 {
                     return parlor_give_up(c, "the Mandy copy was not found in the title's memory");
                 }
@@ -2164,13 +1949,15 @@ fn parlor_tick(c: &mut Copy, now: u64, base: usize) {
                     return parlor_give_up(c, &format!("height check: Mandy {} of Lucia {} (needs 90 percent)", m.map_or("unread".into(), |v| format!("{v:.3}")), l.map_or("unread".into(), |v| format!("{v:.3}"))));
                 }
                 c.parlor.st = PSt::Ready;
-                PARLOR_PED.store(ptr, Release);
+                target::publish(|s| s.parlor = ptr);
                 return;
             }
         },
         PSt::Ready => {
+            let used = parlor_in_use(c);
+            let p = &mut c.parlor;
             if !exists(p.h) {
-                PARLOR_PED.store(0, Release);
+                target::publish(|s| s.parlor = 0);
                 let lost = p.lost.saturating_add(1);
                 parlor_note_with("gone", || format!("the Mandy copy disappeared ({lost} so far)"));
                 c.parlor = Parlor { lost, ..NO_PARLOR };
@@ -2183,7 +1970,6 @@ fn parlor_tick(c: &mut Copy, now: u64, base: usize) {
                 }
                 return;
             }
-            let used = parlor_in_use(c);
             if used && !p.shown {
                 if p.use_since == 0 {
                     p.use_since = now.max(1);
@@ -2209,7 +1995,6 @@ fn parlor_tick(c: &mut Copy, now: u64, base: usize) {
             }
         }
     }
-    c.parlor = p;
 }
 
 /// A parked copy: kept unseen while the menu is closed (dropped when gone, stale or on unload), taken up again when it
@@ -2218,28 +2003,20 @@ fn parked(c: &mut Copy, now: u64, base: usize, want: bool, in_owner: bool) {
     if crate::vise_link::save_loading(base) {
         return;
     }
-    let unloading = UNLOADING.load(Relaxed);
+    let unloading = crate::stopping();
     if !in_owner {
         // its script must run to touch or delete it; a script that stopped for good takes it nowhere we can reach
         if now.saturating_sub(c.owner_seen) > PARKED_OWNER_LOST_MS || (want && now.saturating_sub(c.owner_seen) > 2_000) {
             note_with("parked_forgotten", || format!("its script has not run for {} ms; a new copy is made when needed", now.saturating_sub(c.owner_seen)));
-            PARKED_COPY_PED.store(0, Release);
-            PARKED_PARLOR_PED.store(0, Release);
+            forget_parked();
             *c = NO_COPY;
         }
         return;
     }
     let drop_it = |c: &mut Copy, why: &str| {
-        parlor_delete(c);
-        if exists(c.h) {
-            #[repr(align(16))]
-            struct A([u64; 2]);
-            let mut a = A([c.h.0, c.h.1]);
-            let _ = invoke(nat::DELETE_PED, &[std::ptr::addr_of_mut!(a.0) as u64]);
-        }
+        delete_copy(c);
         note("parked_dropped", why);
-        PARKED_COPY_PED.store(0, Release);
-        PARKED_PARLOR_PED.store(0, Release);
+        forget_parked();
         *c = NO_COPY;
     };
     if unloading || !KEEP_ALIVE.load(Relaxed) {
@@ -2253,11 +2030,7 @@ fn parked(c: &mut Copy, now: u64, base: usize, want: bool, in_owner: bool) {
         // the player is always seen while the copy is parked (owner 12-11: "character now invisible" after close)
         ensure_player_shown(c.player);
         if !exists(c.h) {
-            note("parked_gone", "the parked copy is gone");
-            parlor_delete(c);
-            PARKED_COPY_PED.store(0, Release);
-            PARKED_PARLOR_PED.store(0, Release);
-            *c = NO_COPY;
+            drop_it(c, "gone");
         } else if player() != Some(c.player) {
             drop_it(c, "player_changed");
         } else if c.kind == crate::target_logic::Kind::Me
@@ -2275,7 +2048,7 @@ fn parked(c: &mut Copy, now: u64, base: usize, want: bool, in_owner: bool) {
     let (same_model, same_source) = match (me, c.kind) {
         (Some(me), Kind::Me) => (invoke(nat::GET_ENTITY_MODEL, &handle_args(me)).is_some_and(|r| r[0] == c.model), true),
         (Some(me), Kind::Partner) => match crate::target::resolve_partner(me) {
-            Ok(pt) => (pt.model == c.model, ped_ptr(base, pt.ped, pt.model) == c.base_ped && c.base_ped != 0),
+            Ok(pt) => (pt.model == c.model, matches!(c.wardrobe, Base::Partner(p) if p != 0 && p == ped_ptr(base, pt.ped, pt.model))),
             Err(_) => (false, false),
         },
         _ => (false, false),
@@ -2294,36 +2067,20 @@ fn parked(c: &mut Copy, now: u64, base: usize, want: bool, in_owner: bool) {
     }
     let Some(me) = me else { return };
     // back in the player's place (exact: SET_ENTITY_COORDS takes the place as given, as the photo session does)
-    let pos = invoke(nat::GET_ENTITY_COORDS, &[me.0, me.1, 1]);
-    let heading = invoke(nat::GET_ENTITY_HEADING, &handle_args(me)).map_or(0, |r| r[0] as u32);
     let h = c.h;
     // a metre lower than the player's coords, as for a new copy: SET_ENTITY_COORDS sets a ped down a metre above the
     // place asked for (live r18e 12-11: the reused copy stood 1 m in the air; the photo session's dz 0.95 too)
-    let moved = pos.is_some_and(|p| {
-        let z = f32::from_bits(p[1] as u32) - 1.0;
-        matches!(
-            crate::guard::guarded(|| invoke(nat::SET_ENTITY_COORDS, &[h.0, h.1, p[0], u64::from(z.to_bits()), 0, 0, 0, 0, u64::from((-1.0f32).to_bits())]).is_some()
-                && invoke(nat::SET_ENTITY_HEADING, &[h.0, h.1, u64::from(heading)]).is_some()),
-            Ok(true)
-        )
-    });
+    let moved = place_at(h, me);
     if !moved {
         return drop_it(c, "not_moved_to_the_player");
     }
-    ent_bool(nat::FREEZE_ENTITY_POSITION, h, true);
-    ent_bool(nat::SET_ENTITY_INVINCIBLE, h, true);
-    let _ = invoke(nat::SET_ENTITY_COMPLETELY_DISABLE_COLLISION, &[h.0, h.1, 0, 1]);
-    calm(h, me);
-    holster(h, me, now, true);
+    stand_lead(h, me, now);
     publish_target(c);
-    COPY_PED.store(c.ptr, Release);
     // the parked parlor copy comes along to the new place (gone or not wanted: deleted, made again when needed)
     if c.parlor.st == PSt::Ready {
-        if exists(c.parlor.h) && parlor_wanted(c) && ped_ptr(base, c.parlor.h, crate::parlor_logic::MANDY_MODEL) == c.parlor.ptr && parlor_place(c) {
-            ent_bool(nat::FREEZE_ENTITY_POSITION, c.parlor.h, true);
-            ent_bool(nat::SET_ENTITY_INVINCIBLE, c.parlor.h, true);
-            let _ = invoke(nat::SET_ENTITY_COMPLETELY_DISABLE_COLLISION, &[c.parlor.h.0, c.parlor.h.1, 0, 1]);
-            PARLOR_PED.store(c.parlor.ptr, Release);
+        if exists(c.parlor.h) && parlor_wanted(c) && ped_ptr(base, c.parlor.h, crate::parlor_logic::MANDY_MODEL) == c.parlor.ptr && place_at(c.parlor.h, c.h) {
+            hold_still(c.parlor.h);
+            target::publish(|s| s.parlor = c.parlor.ptr);
             parlor_note_with("reused", || format!("ped={:#x}", c.parlor.ptr));
         } else {
             parlor_delete(c);
@@ -2348,7 +2105,7 @@ fn current_weapon(h: H) -> Option<u32> {
     #[repr(align(16))]
     struct A([u64; 2]);
     let mut out = A([0, 0]);
-    let r = gcall(crate::target_logic::GET_CURRENT_PED_WEAPON, &[h.0, h.1, std::ptr::addr_of_mut!(out.0) as u64, 0, 0])?;
+    let r = nat::call(crate::target_logic::GET_CURRENT_PED_WEAPON, &[h.0, h.1, std::ptr::addr_of_mut!(out.0) as u64, 0, 0])?;
     (r[0] as u8 != 0).then_some(out.0[0] as u32)
 }
 
@@ -2369,7 +2126,7 @@ fn holster(h: H, player: H, now: u64, first: bool) {
         note_with("weapons", || format!("copy={} player={} (read only; unarmed={:08x})", fmt(read), fmt(current_weapon(player)), tl::WEAPON_UNARMED));
     }
     if tl::holster_due(read, now, 0, true) {
-        let _ = gcall(tl::SET_CURRENT_PED_WEAPON, &tl::holster_args(h));
+        let _ = nat::call(tl::SET_CURRENT_PED_WEAPON, &tl::holster_args(h));
         let after = current_weapon(h);
         note_with("holstered", || format!("copy held {:08x}; now {}", read.unwrap_or(0), after.map_or("unread".to_string(), |w| format!("{w:08x}"))));
     }
@@ -2379,10 +2136,10 @@ fn holster(h: H, player: H, now: u64, first: bool) {
 /// ignores events (SET_BLOCKING_OF_NON_TEMPORARY_EVENTS) and joins the player's relationship group, so neither it nor
 /// people who see it treat the player as an enemy. UNVERIFIED in the title that the copy was the cause.
 fn calm(h: H, player: H) {
-    let _ = gcall(crate::target::nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 1]);
-    let group = gcall(GET_PED_RELATIONSHIP_GROUP_HASH, &[player.0, player.1]).map(|r| r[0] as u32).filter(|g| *g != 0);
+    let _ = nat::call(nat::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[h.0, h.1, 1]);
+    let group = nat::call(GET_PED_RELATIONSHIP_GROUP_HASH, &[player.0, player.1]).map(|r| r[0] as u32).filter(|g| *g != 0);
     if let Some(g) = group {
-        let _ = gcall(SET_PED_RELATIONSHIP_GROUP_HASH, &[h.0, h.1, u64::from(g)]);
+        let _ = nat::call(SET_PED_RELATIONSHIP_GROUP_HASH, &[h.0, h.1, u64::from(g)]);
     }
     note_with("calm", || format!("events_blocked group={}", group.map_or("unread".into(), |g| format!("{g:08x}"))));
 }
@@ -2505,16 +2262,16 @@ fn ensure_player_shown(_was: H) {
         return;
     }
     let Some(me) = player().filter(|p| (p.0 | p.1) != 0) else { return };
-    let visible = gcall(IS_ENTITY_VISIBLE, &handle_args(me)).map(|r| r[0] as u8 != 0);
+    let seen = || nat::call(IS_ENTITY_VISIBLE, &handle_args(me)).map(|r| r[0] as u8 != 0);
+    let visible = seen();
     if visible == Some(false) {
-        ent_bool(nat::SET_ENTITY_VISIBLE, me, true);
-        let _ = invoke(nat::RESET_ENTITY_ALPHA, &handle_args(me));
-        let _ = gcall(SET_ENTITY_COLLISION, &[me.0, me.1, 1, 1, 0]);
-        let mut again = gcall(IS_ENTITY_VISIBLE, &handle_args(me)).map(|r| r[0] as u8 != 0);
+        show(me);
+        let _ = nat::call(SET_ENTITY_COLLISION, &[me.0, me.1, 1, 1, 0]);
+        let mut again = seen();
         let mut untangled = String::new();
-        if again == Some(false) && !gcall(nat::IS_CUTSCENE_PLAYING, &[]).is_some_and(|r| r[0] as u8 != 0) {
+        if again == Some(false) && !nat::call(nat::IS_CUTSCENE_PLAYING, &[]).is_some_and(|r| r[0] as u8 != 0) {
             untangled = format!(", {}", vis_untangle());
-            again = gcall(IS_ENTITY_VISIBLE, &handle_args(me)).map(|r| r[0] as u8 != 0);
+            again = seen();
         }
         note_with("player_visible", || format!("was hidden after close: shown again{untangled}, now visible={}", again.map_or("unread".into(), |v| v.to_string())));
     } else {

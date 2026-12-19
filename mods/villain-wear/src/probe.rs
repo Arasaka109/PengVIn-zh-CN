@@ -183,8 +183,11 @@ fn run(base: usize) {
     let mut lines = prev.len();
     let (mut last_volatile, mut last_alive) = (Instant::now(), Instant::now());
     let mut samples = 0u64;
-    loop {
-        std::thread::sleep(Duration::from_millis(100));
+    while !crate::stopping() {
+        std::thread::park_timeout(Duration::from_millis(100));
+        if crate::stopping() {
+            break;
+        }
         samples += 1;
         let cur = sample(base);
         let flush_volatile = last_volatile.elapsed() >= Duration::from_secs(1);

@@ -4,7 +4,6 @@
 //! attached, and its counts are tallies a recording shows a frame
 //! (`pengvin profiling calls`, "what the runtime counts").
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
@@ -47,26 +46,6 @@ const KEEPS: [u64; 4] = [128, 512, 1024, 2048];
 
 static BEHIND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Asker {
-    /// Our texture level pass (`pengvin::mips::residency`), reading a texture's levels.
-    TextureLevels,
-    Other,
-}
-
-thread_local! {
-    static ASKER: Cell<Asker> = const { Cell::new(Asker::Other) };
-}
-
-/// Runs `f`, the read of a texture's levels, with the requests it enqueues counted as asked by the
-/// texture level pass.
-pub fn texture_levels<R>(f: impl FnOnce() -> R) -> R {
-    let was = ASKER.replace(Asker::TextureLevels);
-    let out = f();
-    ASKER.set(was);
-    out
-}
-
 static LAST: Mutex<Option<HashMap<Key, Last>>> = Mutex::new(None);
 
 fn key(request: &Request) -> Option<Key> {
@@ -98,7 +77,6 @@ pub(super) fn asked(request: &Request) -> Option<Reading> {
         pengvin_probe::tally!("streaming: requests not keyed (memory or other sources)", 1);
         return None;
     };
-    let asker = ASKER.get();
     let decoded = request.options & (ZLIB | BCPACK) != 0;
     let (before, reading) = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -108,7 +86,7 @@ pub(super) fn asked(request: &Request) -> Option<Reading> {
             std::sync::atomic::Ordering::Relaxed,
         );
         let map = last.get_or_insert_with(HashMap::new);
-        let presses = pengvin_loader::route::aim_presses();
+        let presses = pengvin_runtime::route::aim_presses();
         let before = map.get(&key).map(|l| {
             (
                 now.duration_since(l.at),
@@ -137,7 +115,7 @@ pub(super) fn asked(request: &Request) -> Option<Reading> {
     if decoded {
         pengvin_probe::tally!("streaming: decompressed bytes read again", whole);
     }
-    if asker == Asker::TextureLevels {
+    if pengvin_game::mips::reading_levels() {
         pengvin_probe::tally!(
             "streaming: requests read again by the texture level pass",
             1

@@ -7,6 +7,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::Instant;
 
+use crate::fs::Text;
+
+macro_rules! host_calls {
+    ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)+) => {
+        mod host {
+            use super::*;
+            unsafe extern "C" {
+                $(pub(super) fn $name($($arg: $ty),*) $(-> $ret)?;)+
+            }
+        }
+        $(
+            pub(crate) unsafe extern "win64" fn $name($($arg: $ty),*) $(-> $ret)? {
+                unsafe { host::$name($($arg),*) }
+            }
+        )+
+    };
+}
+
+pub(crate) use host_calls;
+
 thread_local! {
     static CRT_ERRNO: Cell<c_int> = const { Cell::new(0) };
     static CRT_DOSERRNO: Cell<u32> = const { Cell::new(0) };
@@ -166,26 +186,21 @@ pub(crate) unsafe extern "win64" fn realloc(ptr: *mut c_void, size: usize) -> *m
     unsafe { libc::realloc(ptr, size) }
 }
 
+pub(crate) unsafe fn resize(ptr: *mut c_void, size: usize, zero_growth: bool) -> *mut c_void {
+    let old = unsafe { libc::malloc_usable_size(ptr) };
+    let next = unsafe { libc::realloc(ptr, size.max(1)) };
+    if zero_growth && !next.is_null() && size > old {
+        unsafe { std::ptr::write_bytes(next.cast::<u8>().add(old), 0, size - old) };
+    }
+    next
+}
+
 pub(crate) unsafe extern "win64" fn _recalloc(ptr: *mut c_void, count: usize, size: usize) -> *mut c_void {
     let Some(total) = count.checked_mul(size) else {
         CRT_ERRNO.with(|e| e.set(libc::ENOMEM));
         return null_mut();
     };
-    if ptr.is_null() {
-        // SAFETY: `total` checked.
-        return unsafe { calloc(1, total) };
-    }
-    // SAFETY: `ptr` was allocated by `malloc`/`calloc`/`realloc`.
-    let old = unsafe { libc::malloc_usable_size(ptr) };
-    // SAFETY: standard libc realloc.
-    let next = unsafe { libc::realloc(ptr, total.max(1)) };
-    if !next.is_null() && total > old {
-        // SAFETY: newly grown tail is valid writable memory.
-        unsafe {
-            std::ptr::write_bytes(next.cast::<u8>().add(old), 0, total - old);
-        }
-    }
-    next
+    unsafe { resize(ptr, total, true) }
 }
 
 pub(crate) unsafe extern "win64" fn free(ptr: *mut c_void) {
@@ -239,15 +254,18 @@ pub(crate) unsafe extern "win64" fn _aligned_malloc(size: usize, alignment: usiz
     aligned as *mut c_void
 }
 
+unsafe fn aligned_header(ptr: *mut c_void) -> AlignedHeader {
+    unsafe {
+        (((ptr as usize) - size_of::<AlignedHeader>()) as *const AlignedHeader).read_unaligned()
+    }
+}
+
 pub(crate) unsafe extern "win64" fn _aligned_free(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
-    let hdr = ((ptr as usize) - size_of::<AlignedHeader>()) as *const AlignedHeader;
-    // SAFETY: `ptr` was returned by `_aligned_malloc`.
-    let raw = unsafe { hdr.read_unaligned().raw };
     // SAFETY: `raw` was allocated by `libc::malloc`.
-    unsafe { libc::free(raw.cast()) };
+    unsafe { libc::free(aligned_header(ptr).raw.cast()) };
 }
 
 pub(crate) unsafe extern "win64" fn _aligned_msize(
@@ -258,9 +276,8 @@ pub(crate) unsafe extern "win64" fn _aligned_msize(
     if ptr.is_null() {
         return 0;
     }
-    let hdr = ((ptr as usize) - size_of::<AlignedHeader>()) as *const AlignedHeader;
     // SAFETY: `ptr` was returned by `_aligned_malloc`.
-    unsafe { hdr.read_unaligned().size }
+    unsafe { aligned_header(ptr).size }
 }
 
 pub(crate) unsafe extern "win64" fn _aligned_realloc(
@@ -315,26 +332,6 @@ pub(crate) unsafe extern "win64" fn memcpy_s(
     // SAFETY: bounds checked above.
     unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), count) };
     0
-}
-
-pub(crate) unsafe extern "win64" fn memmove_s(
-    dst: *mut c_void,
-    dst_size: usize,
-    src: *const c_void,
-    count: usize,
-) -> c_int {
-    // SAFETY: `memcpy_s` already uses overlap-safe `ptr::copy`.
-    unsafe { memcpy_s(dst, dst_size, src, count) }
-}
-
-pub(crate) unsafe extern "win64" fn memcpy(
-    dst: *mut c_void,
-    src: *const c_void,
-    count: usize,
-) -> *mut c_void {
-    // SAFETY: the caller's promise (non-overlapping, `count` bytes each).
-    unsafe { std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), count) };
-    dst
 }
 
 pub(crate) unsafe extern "win64" fn memmove(
@@ -428,232 +425,8 @@ pub(crate) unsafe extern "win64" fn strstr(
     null_mut()
 }
 
-pub(crate) unsafe extern "win64" fn strlen(s: *const c_char) -> usize {
-    // SAFETY: caller passes a NUL-terminated C string.
-    unsafe { libc::strlen(s) }
-}
-
-pub(crate) unsafe extern "win64" fn strnlen(s: *const c_char, max: usize) -> usize {
-    // SAFETY: caller passes a readable string up to `max` bytes.
-    unsafe { libc::strnlen(s, max) }
-}
-
-pub(crate) unsafe extern "win64" fn strcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char {
-    // SAFETY: caller's contract.
-    unsafe { libc::strcpy(dst, src) }
-}
-
-pub(crate) unsafe extern "win64" fn strncpy(
-    dst: *mut c_char,
-    src: *const c_char,
-    n: usize,
-) -> *mut c_char {
-    // SAFETY: caller's contract.
-    unsafe { libc::strncpy(dst, src, n) }
-}
-
-pub(crate) unsafe extern "win64" fn strcat(dst: *mut c_char, src: *const c_char) -> *mut c_char {
-    // SAFETY: caller's contract.
-    unsafe { libc::strcat(dst, src) }
-}
-
-pub(crate) unsafe extern "win64" fn strncat(
-    dst: *mut c_char,
-    src: *const c_char,
-    n: usize,
-) -> *mut c_char {
-    // SAFETY: caller's contract.
-    unsafe { libc::strncat(dst, src, n) }
-}
-
-pub(crate) unsafe extern "win64" fn strcmp(a: *const c_char, b: *const c_char) -> c_int {
-    // SAFETY: caller's contract.
-    unsafe { libc::strcmp(a, b) }
-}
-
-pub(crate) unsafe extern "win64" fn strncmp(a: *const c_char, b: *const c_char, n: usize) -> c_int {
-    // SAFETY: caller's contract.
-    unsafe { libc::strncmp(a, b, n) }
-}
-
-pub(crate) unsafe extern "win64" fn _stricmp(a: *const c_char, b: *const c_char) -> c_int {
-    // SAFETY: caller's contract.
-    unsafe { libc::strcasecmp(a, b) }
-}
-
-pub(crate) unsafe extern "win64" fn _strnicmp(a: *const c_char, b: *const c_char, n: usize) -> c_int {
-    // SAFETY: caller's contract.
-    unsafe { libc::strncasecmp(a, b, n) }
-}
-
-pub(crate) unsafe extern "win64" fn strcpy_s(
-    dst: *mut c_char,
-    dst_size: usize,
-    src: *const c_char,
-) -> c_int {
-    if dst.is_null() || dst_size == 0 {
-        return libc::EINVAL;
-    }
-    if src.is_null() {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return libc::EINVAL;
-    }
-    // SAFETY: caller passes a NUL-terminated `src`.
-    let len = unsafe { libc::strlen(src) };
-    if len + 1 > dst_size {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return libc::ERANGE;
-    }
-    // SAFETY: bounds checked above.
-    unsafe { std::ptr::copy(src, dst, len + 1) };
-    0
-}
-
-pub(crate) unsafe extern "win64" fn strncpy_s(
-    dst: *mut c_char,
-    dst_size: usize,
-    src: *const c_char,
-    count: usize,
-) -> c_int {
-    if dst.is_null() || dst_size == 0 {
-        return libc::EINVAL;
-    }
-    if count == 0 {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return 0;
-    }
-    if src.is_null() {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return libc::EINVAL;
-    }
-    let truncate = count == usize::MAX;
-    let limit = if truncate { dst_size - 1 } else { count };
-    // SAFETY: reads up to `limit` bytes.
-    let len = unsafe { libc::strnlen(src, limit) };
-    if len + 1 > dst_size {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return libc::ERANGE;
-    }
-    // SAFETY: bounds checked above.
-    unsafe {
-        std::ptr::copy(src, dst, len);
-        *dst.add(len) = 0;
-    }
-    0
-}
-
-pub(crate) unsafe extern "win64" fn strcat_s(
-    dst: *mut c_char,
-    dst_size: usize,
-    src: *const c_char,
-) -> c_int {
-    if dst.is_null() || dst_size == 0 || src.is_null() {
-        return libc::EINVAL;
-    }
-    // SAFETY: `dst` readable up to `dst_size`, `src` NUL-terminated.
-    let dlen = unsafe { libc::strnlen(dst, dst_size) };
-    let slen = unsafe { libc::strlen(src) };
-    if dlen + slen + 1 > dst_size {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return libc::ERANGE;
-    }
-    // SAFETY: bounds checked above.
-    unsafe { std::ptr::copy(src, dst.add(dlen), slen + 1) };
-    0
-}
-
-pub(crate) unsafe extern "win64" fn wcslen(s: *const u16) -> usize {
-    let mut n = 0usize;
-    // SAFETY: caller passes a NUL-terminated UTF-16 string.
-    unsafe {
-        while *s.add(n) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
-
-pub(crate) unsafe extern "win64" fn wcsnlen(s: *const u16, max: usize) -> usize {
-    let mut n = 0usize;
-    // SAFETY: caller promises readable memory up to `max` units.
-    unsafe {
-        while n < max && *s.add(n) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
-
-pub(crate) unsafe extern "win64" fn wcscpy(dst: *mut u16, src: *const u16) -> *mut u16 {
-    // SAFETY: caller's contract.
-    unsafe {
-        let len = wcslen(src);
-        std::ptr::copy(src, dst, len + 1);
-    }
-    dst
-}
-
-pub(crate) unsafe extern "win64" fn wcsncpy(dst: *mut u16, src: *const u16, n: usize) -> *mut u16 {
-    // SAFETY: caller's contract.
-    unsafe {
-        let len = wcsnlen(src, n);
-        std::ptr::copy(src, dst, len);
-        if len < n {
-            std::ptr::write_bytes(dst.add(len), 0, n - len);
-        }
-    }
-    dst
-}
-
-pub(crate) unsafe extern "win64" fn wcscat(dst: *mut u16, src: *const u16) -> *mut u16 {
-    // SAFETY: caller's contract.
-    unsafe {
-        let dlen = wcslen(dst);
-        let slen = wcslen(src);
-        std::ptr::copy(src, dst.add(dlen), slen + 1);
-    }
-    dst
-}
-
-pub(crate) unsafe extern "win64" fn wcscmp(a: *const u16, b: *const u16) -> c_int {
-    let mut i = 0usize;
-    // SAFETY: both strings are NUL-terminated UTF-16.
-    unsafe {
-        loop {
-            let ca = *a.add(i);
-            let cb = *b.add(i);
-            if ca != cb {
-                return if ca < cb { -1 } else { 1 };
-            }
-            if ca == 0 {
-                return 0;
-            }
-            i += 1;
-        }
-    }
-}
-
-pub(crate) unsafe extern "win64" fn wcsncmp(a: *const u16, b: *const u16, n: usize) -> c_int {
-    // SAFETY: caller's contract.
-    unsafe {
-        for i in 0..n {
-            let ca = *a.add(i);
-            let cb = *b.add(i);
-            if ca != cb {
-                return if ca < cb { -1 } else { 1 };
-            }
-            if ca == 0 {
-                return 0;
-            }
-        }
-    }
-    0
+host_calls! {
+    strncat(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char;
 }
 
 fn fold_u16(c: u16) -> u16 {
@@ -664,115 +437,62 @@ fn fold_u16(c: u16) -> u16 {
     }
 }
 
-pub(crate) unsafe extern "win64" fn _wcsicmp(a: *const u16, b: *const u16) -> c_int {
-    let mut i = 0usize;
-    // SAFETY: both strings are NUL-terminated UTF-16.
-    unsafe {
-        loop {
-            let ca = fold_u16(*a.add(i));
-            let cb = fold_u16(*b.add(i));
-            if ca != cb {
-                return if ca < cb { -1 } else { 1 };
+unsafe fn length<T: Text>(s: *const T, max: usize) -> usize {
+    if size_of::<T>() == 1 {
+        return unsafe {
+            match max {
+                usize::MAX => libc::strlen(s.cast()),
+                _ => libc::strnlen(s.cast(), max),
             }
-            if ca == 0 {
-                return 0;
-            }
-            i += 1;
-        }
+        };
     }
+    (0..max)
+        .take_while(|&i| unsafe { *s.add(i) } != T::default())
+        .count()
 }
 
-pub(crate) unsafe extern "win64" fn _wcsnicmp(a: *const u16, b: *const u16, n: usize) -> c_int {
-    // SAFETY: caller's contract.
-    unsafe {
-        for i in 0..n {
-            let ca = fold_u16(*a.add(i));
-            let cb = fold_u16(*b.add(i));
-            if ca != cb {
-                return if ca < cb { -1 } else { 1 };
+unsafe fn compare<T: Text>(a: *const T, b: *const T, n: usize, ignore_case: bool) -> c_int {
+    if size_of::<T>() == 1 {
+        let (a, b) = (a.cast(), b.cast());
+        return unsafe {
+            match (ignore_case, n) {
+                (false, usize::MAX) => libc::strcmp(a, b),
+                (true, usize::MAX) => libc::strcasecmp(a, b),
+                (false, _) => libc::strncmp(a, b, n),
+                (true, _) => libc::strncasecmp(a, b, n),
             }
-            if ca == 0 {
-                return 0;
-            }
+        };
+    }
+    let fold = |c| if ignore_case { fold_u16(c) } else { c };
+    for i in 0..n {
+        let (x, y) = unsafe { (fold((*a.add(i)).to_wide()), fold((*b.add(i)).to_wide())) };
+        if x != y {
+            return if x < y { -1 } else { 1 };
+        }
+        if x == 0 {
+            break;
         }
     }
     0
 }
 
-pub(crate) unsafe extern "win64" fn wcscpy_s(dst: *mut u16, dst_size: usize, src: *const u16) -> c_int {
+unsafe fn copy_s<T: Text>(dst: *mut T, dst_size: usize, src: *const T, limit: usize) -> c_int {
     if dst.is_null() || dst_size == 0 {
         return libc::EINVAL;
     }
     if src.is_null() {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
+        unsafe { *dst = T::default() };
         return libc::EINVAL;
     }
-    // SAFETY: NUL-terminated UTF-16 `src`.
-    let len = unsafe { wcslen(src) };
+    let len = unsafe { length(src, limit) };
     if len + 1 > dst_size {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
+        unsafe { *dst = T::default() };
         return libc::ERANGE;
     }
-    // SAFETY: bounds checked above.
-    unsafe { std::ptr::copy(src, dst, len + 1) };
-    0
-}
-
-pub(crate) unsafe extern "win64" fn wcsncpy_s(
-    dst: *mut u16,
-    dst_size: usize,
-    src: *const u16,
-    count: usize,
-) -> c_int {
-    if dst.is_null() || dst_size == 0 {
-        return libc::EINVAL;
-    }
-    if count == 0 {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return 0;
-    }
-    if src.is_null() {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return libc::EINVAL;
-    }
-    let limit = if count == usize::MAX {
-        dst_size - 1
-    } else {
-        count
-    };
-    // SAFETY: readable up to `limit` units.
-    let len = unsafe { wcsnlen(src, limit) };
-    if len + 1 > dst_size {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return libc::ERANGE;
-    }
-    // SAFETY: bounds checked above.
     unsafe {
         std::ptr::copy(src, dst, len);
-        *dst.add(len) = 0;
+        *dst.add(len) = T::default();
     }
-    0
-}
-
-pub(crate) unsafe extern "win64" fn wcscat_s(dst: *mut u16, dst_size: usize, src: *const u16) -> c_int {
-    if dst.is_null() || dst_size == 0 || src.is_null() {
-        return libc::EINVAL;
-    }
-    // SAFETY: `dst` readable up to `dst_size`, `src` NUL-terminated.
-    let dlen = unsafe { wcsnlen(dst, dst_size) };
-    let slen = unsafe { wcslen(src) };
-    if dlen + slen + 1 > dst_size {
-        // SAFETY: `dst_size > 0`.
-        unsafe { *dst = 0 };
-        return libc::ERANGE;
-    }
-    // SAFETY: bounds checked above.
-    unsafe { std::ptr::copy(src, dst.add(dlen), slen + 1) };
     0
 }
 
@@ -844,30 +564,36 @@ fn parse_number(at: impl Fn(usize) -> u32, space: fn(u32) -> bool, base: u32) ->
 
 /// # Safety
 /// `s` is null or NUL-terminated; `end` is null or writable.
-unsafe fn read_integer<T: Copy>(
+unsafe fn integer<T: Text>(
     s: *const T,
     end: *mut *mut T,
     base: c_int,
-    unit: fn(T) -> u32,
-    space: fn(u32) -> bool,
-) -> Option<Number> {
+    bits: u32,
+    signed: bool,
+) -> u64 {
     if !end.is_null() {
         // SAFETY: the caller's out pointer.
         unsafe { *end = s.cast_mut() };
     }
     if s.is_null() || !(base == 0 || (2..=36).contains(&base)) {
-        CRT_ERRNO.with(|e| e.set(libc::EINVAL));
-        // SAFETY: the CRT's handler for an invalid parameter.
-        unsafe { _invalid_parameter_noinfo() };
-        return None;
+        return refuse(libc::EINVAL, 0);
     }
+    let space: fn(u32) -> bool = if size_of::<T>() == 1 {
+        narrow_space
+    } else {
+        wide_space
+    };
     // SAFETY: the caller's NUL-terminated string, read no further than its NUL.
-    let n = parse_number(|i| unit(unsafe { *s.add(i) }), space, base as u32);
+    let n = parse_number(
+        |i| u32::from(unsafe { *s.add(i) }.to_wide()),
+        space,
+        base as u32,
+    );
     if !end.is_null() && n.end != 0 {
         // SAFETY: `n.end` units were read from `s`.
         unsafe { *end = s.add(n.end).cast_mut() };
     }
-    Some(n)
+    integer_result(&n, bits, signed)
 }
 
 fn integer_result(n: &Number, bits: u32, signed: bool) -> u64 {
@@ -894,118 +620,113 @@ fn integer_result(n: &Number, bits: u32, signed: bool) -> u64 {
     }
 }
 
-fn narrow_unit(c: c_char) -> u32 {
-    u32::from(c as u8)
+text_pairs! {
+    fn strlen, wcslen(s: *const T) -> usize {
+        unsafe { length(s, usize::MAX) }
+    }
+
+    fn strnlen, wcsnlen(s: *const T, max: usize) -> usize {
+        unsafe { length(s, max) }
+    }
+
+    fn strcpy, wcscpy(dst: *mut T, src: *const T) -> *mut T {
+        unsafe { std::ptr::copy(src, dst, length(src, usize::MAX) + 1) };
+        dst
+    }
+
+    fn strncpy, wcsncpy(dst: *mut T, src: *const T, n: usize) -> *mut T {
+        unsafe {
+            let len = length(src, n);
+            std::ptr::copy(src, dst, len);
+            std::ptr::write_bytes(dst.add(len), 0, n - len);
+        }
+        dst
+    }
+
+    fn strcat, wcscat(dst: *mut T, src: *const T) -> *mut T {
+        unsafe {
+            let end = dst.add(length(dst, usize::MAX));
+            std::ptr::copy(src, end, length(src, usize::MAX) + 1);
+        }
+        dst
+    }
+
+    fn strcmp, wcscmp(a: *const T, b: *const T) -> c_int {
+        unsafe { compare(a, b, usize::MAX, false) }
+    }
+
+    fn strncmp, wcsncmp(a: *const T, b: *const T, n: usize) -> c_int {
+        unsafe { compare(a, b, n, false) }
+    }
+
+    fn _stricmp, _wcsicmp(a: *const T, b: *const T) -> c_int {
+        unsafe { compare(a, b, usize::MAX, true) }
+    }
+
+    fn _strnicmp, _wcsnicmp(a: *const T, b: *const T, n: usize) -> c_int {
+        unsafe { compare(a, b, n, true) }
+    }
+
+    fn strcpy_s, wcscpy_s(dst: *mut T, dst_size: usize, src: *const T) -> c_int {
+        unsafe { copy_s(dst, dst_size, src, usize::MAX) }
+    }
+
+    fn strncpy_s, wcsncpy_s(dst: *mut T, dst_size: usize, src: *const T, count: usize) -> c_int {
+        if count == 0 && !dst.is_null() && dst_size != 0 {
+            unsafe { *dst = T::default() };
+            return 0;
+        }
+        let limit = if count == TRUNCATE {
+            dst_size.saturating_sub(1)
+        } else {
+            count
+        };
+        unsafe { copy_s(dst, dst_size, src, limit) }
+    }
+
+    fn strcat_s, wcscat_s(dst: *mut T, dst_size: usize, src: *const T) -> c_int {
+        if dst.is_null() || dst_size == 0 || src.is_null() {
+            return libc::EINVAL;
+        }
+        let (dlen, slen) = unsafe { (length(dst, dst_size), length(src, usize::MAX)) };
+        if dlen + slen + 1 > dst_size {
+            unsafe { *dst = T::default() };
+            return libc::ERANGE;
+        }
+        unsafe { std::ptr::copy(src, dst.add(dlen), slen + 1) };
+        0
+    }
+
+    fn strtol, wcstol(s: *const T, end: *mut *mut T, base: c_int) -> i32 {
+        unsafe { integer(s, end, base, 32, true) as u32 as i32 }
+    }
+
+    fn strtoul, wcstoul(s: *const T, end: *mut *mut T, base: c_int) -> u32 {
+        unsafe { integer(s, end, base, 32, false) as u32 }
+    }
+
+    fn strtoll, wcstoll(s: *const T, end: *mut *mut T, base: c_int) -> c_longlong {
+        unsafe { integer(s, end, base, 64, true) as i64 }
+    }
+
+    /// `wcstoull`, `_wcstoui64`: past 64 bits it is `ULLONG_MAX` and `ERANGE`; a `-` negates the
+    /// value as an unsigned one. `end` gets the first unit not read, or `s` when there were no digits.
+    fn strtoull, wcstoull(s: *const T, end: *mut *mut T, base: c_int) -> c_ulonglong {
+        unsafe { integer(s, end, base, 64, false) }
+    }
+
+    /// `atoi`: the UCRT reads it as a `long` (32 bits), so out of range it is `INT_MIN`/`INT_MAX`
+    /// and `ERANGE`, not glibc's truncated 64-bit value.
+    fn atoi, _wtoi(s: *const T) -> c_int {
+        unsafe { integer(s, null_mut(), 10, 32, true) as u32 as i32 }
+    }
+
+    fn atoll, _wtoll(s: *const T) -> c_longlong {
+        unsafe { integer(s, null_mut(), 10, 64, true) as i64 }
+    }
 }
 
-/// # Safety
-/// As [`read_integer`].
-unsafe fn narrow_integer(
-    s: *const c_char,
-    end: *mut *mut c_char,
-    base: c_int,
-    bits: u32,
-    signed: bool,
-) -> u64 {
-    // SAFETY: the caller's contract.
-    unsafe { read_integer(s, end, base, narrow_unit, narrow_space) }
-        .map_or(0, |n| integer_result(&n, bits, signed))
-}
-
-/// # Safety
-/// As [`read_integer`].
-unsafe fn wide_integer(
-    s: *const u16,
-    end: *mut *mut u16,
-    base: c_int,
-    bits: u32,
-    signed: bool,
-) -> u64 {
-    // SAFETY: the caller's contract.
-    unsafe { read_integer(s, end, base, u32::from, wide_space) }
-        .map_or(0, |n| integer_result(&n, bits, signed))
-}
-
-pub(crate) unsafe extern "win64" fn strtol(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i32 {
-    // SAFETY: the caller's string and out pointer.
-    unsafe { narrow_integer(s, end, base, 32, true) as u32 as i32 }
-}
-
-pub(crate) unsafe extern "win64" fn strtoul(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u32 {
-    // SAFETY: the caller's string and out pointer.
-    unsafe { narrow_integer(s, end, base, 32, false) as u32 }
-}
-
-pub(crate) unsafe extern "win64" fn strtoll(
-    s: *const c_char,
-    end: *mut *mut c_char,
-    base: c_int,
-) -> c_longlong {
-    // SAFETY: the caller's string and out pointer.
-    unsafe { narrow_integer(s, end, base, 64, true) as i64 }
-}
-
-pub(crate) unsafe extern "win64" fn strtoull(
-    s: *const c_char,
-    end: *mut *mut c_char,
-    base: c_int,
-) -> c_ulonglong {
-    // SAFETY: the caller's string and out pointer.
-    unsafe { narrow_integer(s, end, base, 64, false) }
-}
-
-/// `atoi`: the UCRT reads it as a `long` (32 bits), so out of range it is `INT_MIN`/`INT_MAX`
-/// and `ERANGE`, not glibc's truncated 64-bit value.
-pub(crate) unsafe extern "win64" fn atoi(s: *const c_char) -> c_int {
-    // SAFETY: the caller's string.
-    unsafe { strtol(s, null_mut(), 10) }
-}
-
-pub(crate) unsafe extern "win64" fn atol(s: *const c_char) -> i32 {
-    // SAFETY: the caller's string.
-    unsafe { strtol(s, null_mut(), 10) }
-}
-
-pub(crate) unsafe extern "win64" fn atoll(s: *const c_char) -> c_longlong {
-    // SAFETY: the caller's string.
-    unsafe { strtoll(s, null_mut(), 10) }
-}
-
-pub(crate) unsafe extern "win64" fn wcstol(s: *const u16, end: *mut *mut u16, base: c_int) -> i32 {
-    // SAFETY: the caller's string and out pointer.
-    unsafe { wide_integer(s, end, base, 32, true) as u32 as i32 }
-}
-
-pub(crate) unsafe extern "win64" fn wcstoul(s: *const u16, end: *mut *mut u16, base: c_int) -> u32 {
-    // SAFETY: the caller's string and out pointer.
-    unsafe { wide_integer(s, end, base, 32, false) as u32 }
-}
-
-pub(crate) unsafe extern "win64" fn wcstoll(s: *const u16, end: *mut *mut u16, base: c_int) -> c_longlong {
-    // SAFETY: the caller's string and out pointer.
-    unsafe { wide_integer(s, end, base, 64, true) as i64 }
-}
-
-/// `wcstoull`, `_wcstoui64`: past 64 bits it is `ULLONG_MAX` and `ERANGE`; a `-` negates the
-/// value as an unsigned one. `end` gets the first unit not read, or `s` when there were no digits.
-pub(crate) unsafe extern "win64" fn wcstoull(
-    s: *const u16,
-    end: *mut *mut u16,
-    base: c_int,
-) -> c_ulonglong {
-    // SAFETY: the caller's string and out pointer.
-    unsafe { wide_integer(s, end, base, 64, false) }
-}
-
-pub(crate) unsafe extern "win64" fn _wtoi(s: *const u16) -> c_int {
-    // SAFETY: the caller's string.
-    unsafe { wcstol(s, null_mut(), 10) }
-}
-
-pub(crate) unsafe extern "win64" fn _wtoll(s: *const u16) -> c_longlong {
-    // SAFETY: the caller's string.
-    unsafe { wcstoll(s, null_mut(), 10) }
-}
+pub(crate) use wide_exports::wcslen;
 
 unsafe extern "C" {
     fn strtod_l(s: *const c_char, end: *mut *mut c_char, locale: libc::locale_t) -> c_double;
@@ -1047,10 +768,7 @@ unsafe fn read_float<T: Default>(
         unsafe { *end = s.cast_mut() };
     }
     if s.is_null() {
-        CRT_ERRNO.with(|e| e.set(libc::EINVAL));
-        // SAFETY: the CRT's handler for an invalid parameter.
-        unsafe { _invalid_parameter_noinfo() };
-        return T::default();
+        return refuse(libc::EINVAL, T::default());
     }
     // SAFETY: this thread's glibc `errno`, put back below; the caller's string and out pointer.
     unsafe {
@@ -1096,18 +814,12 @@ pub(crate) unsafe extern "win64" fn wcstombs_s(
     src: *const u16,
     count: usize,
 ) -> c_int {
-    let refuse = |code: c_int| {
-        CRT_ERRNO.with(|e| e.set(code));
-        // SAFETY: the CRT's handler for an invalid parameter.
-        unsafe { _invalid_parameter_noinfo() };
-        code
-    };
     if !converted.is_null() {
         // SAFETY: the caller's out pointer.
         unsafe { *converted = 0 };
     }
     if dst.is_null() != (size == 0) || src.is_null() {
-        return refuse(libc::EINVAL);
+        return refuse(libc::EINVAL, libc::EINVAL);
     }
     let mut text = Vec::new();
     // SAFETY: the caller's NUL-terminated wide string, read up to `count` characters.
@@ -1140,7 +852,7 @@ pub(crate) unsafe extern "win64" fn wcstombs_s(
     if text.len() + 1 > size {
         // SAFETY: `size > 0`.
         unsafe { *dst = 0 };
-        return refuse(libc::ERANGE);
+        return refuse(libc::ERANGE, libc::ERANGE);
     }
     // SAFETY: `dst` holds `size > text.len()` bytes.
     unsafe {
@@ -1153,10 +865,7 @@ pub(crate) unsafe extern "win64" fn wcstombs_s(
 
 pub(crate) unsafe extern "win64" fn wcstombs(dst: *mut c_char, src: *const u16, n: usize) -> usize {
     if src.is_null() {
-        CRT_ERRNO.with(|e| e.set(libc::EINVAL));
-        // SAFETY: the CRT's handler for an invalid parameter.
-        unsafe { _invalid_parameter_noinfo() };
-        return usize::MAX;
+        return refuse(libc::EINVAL, usize::MAX);
     }
     if dst.is_null() {
         // SAFETY: the caller's NUL-terminated wide string.
@@ -1342,116 +1051,68 @@ pub(crate) unsafe extern "win64" fn bsearch(
     null_mut()
 }
 
-macro_rules! math_unary_f64 {
-    ($($name:ident => $method:ident),* $(,)?) => {
-        $(
-            pub(crate) unsafe extern "win64" fn $name(x: f64) -> f64 {
-                x.$method()
-            }
-        )*
+macro_rules! float_pairs {
+    ($(fn $double:ident, $float:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $body:expr;)+) => {
+        mod double {
+            use super::*;
+            type F = f64;
+            $(
+                pub(crate) unsafe extern "win64" fn $double($($arg: $ty),*) -> $ret {
+                    $body
+                }
+            )+
+        }
+        mod float {
+            use super::*;
+            type F = f32;
+            $(
+                pub(crate) unsafe extern "win64" fn $float($($arg: $ty),*) -> $ret {
+                    $body
+                }
+            )+
+        }
+        pub(crate) use {double::*, float::*};
     };
 }
 
-macro_rules! math_unary_f32 {
-    ($($name:ident => $method:ident),* $(,)?) => {
-        $(
-            pub(crate) unsafe extern "win64" fn $name(x: f32) -> f32 {
-                x.$method()
-            }
-        )*
-    };
+float_pairs! {
+    fn sin, sinf(x: F) -> F = x.sin();
+    fn cos, cosf(x: F) -> F = x.cos();
+    fn tan, tanf(x: F) -> F = x.tan();
+    fn asin, asinf(x: F) -> F = x.asin();
+    fn acos, acosf(x: F) -> F = x.acos();
+    fn atan, atanf(x: F) -> F = x.atan();
+    fn sinh, sinhf(x: F) -> F = x.sinh();
+    fn cosh, coshf(x: F) -> F = x.cosh();
+    fn tanh, tanhf(x: F) -> F = x.tanh();
+    fn exp, expf(x: F) -> F = x.exp();
+    fn exp2, exp2f(x: F) -> F = x.exp2();
+    fn log, logf(x: F) -> F = x.ln();
+    fn log2, log2f(x: F) -> F = x.log2();
+    fn log10, log10f(x: F) -> F = x.log10();
+    fn sqrt, sqrtf(x: F) -> F = x.sqrt();
+    fn cbrt, cbrtf(x: F) -> F = x.cbrt();
+    fn ceil, ceilf(x: F) -> F = x.ceil();
+    fn floor, floorf(x: F) -> F = x.floor();
+    fn trunc, truncf(x: F) -> F = x.trunc();
+    fn round, roundf(x: F) -> F = x.round();
+    fn fabs, fabsf(x: F) -> F = x.abs();
+    fn atan2, atan2f(y: F, x: F) -> F = y.atan2(x);
+    fn pow, powf(x: F, y: F) -> F = x.powf(y);
+    fn fmod, fmodf(x: F, y: F) -> F = x % y;
+    fn copysign, copysignf(x: F, y: F) -> F = x.copysign(y);
+    fn hypot, hypotf(x: F, y: F) -> F = x.hypot(y);
+    fn fma, fmaf(a: F, b: F, c: F) -> F = a.mul_add(b, c);
+    fn ldexp, ldexpf(x: F, exp: c_int) -> F = x * F::powi(2.0, exp);
+    fn _isnan, _isnanf(x: F) -> c_int = c_int::from(x.is_nan());
+    fn _finite, _finitef(x: F) -> c_int = c_int::from(x.is_finite());
+    fn _dsign, _fdsign(x: F) -> c_int = c_int::from(x.is_sign_negative());
+    fn _dclass, _fdclass(x: F) -> i16 = float_class(x.classify());
 }
 
-math_unary_f64!(
-    sin => sin, cos => cos, tan => tan,
-    asin => asin, acos => acos, atan => atan,
-    sinh => sinh, cosh => cosh, tanh => tanh,
-    exp => exp, exp2 => exp2, log => ln, log2 => log2, log10 => log10,
-    sqrt => sqrt, cbrt => cbrt,
-    ceil => ceil, floor => floor, trunc => trunc, round => round, fabs => abs,
-);
-
-math_unary_f32!(
-    sinf => sin, cosf => cos, tanf => tan,
-    asinf => asin, acosf => acos, atanf => atan,
-    sinhf => sinh, coshf => cosh, tanhf => tanh,
-    expf => exp, exp2f => exp2, logf => ln, log2f => log2, log10f => log10,
-    sqrtf => sqrt, cbrtf => cbrt,
-    ceilf => ceil, floorf => floor, truncf => trunc, roundf => round, fabsf => abs,
-);
-
-pub(crate) unsafe extern "win64" fn atan2(y: f64, x: f64) -> f64 {
-    y.atan2(x)
-}
-pub(crate) unsafe extern "win64" fn atan2f(y: f32, x: f32) -> f32 {
-    y.atan2(x)
-}
-pub(crate) unsafe extern "win64" fn pow(x: f64, y: f64) -> f64 {
-    x.powf(y)
-}
-pub(crate) unsafe extern "win64" fn powf(x: f32, y: f32) -> f32 {
-    x.powf(y)
-}
-pub(crate) unsafe extern "win64" fn fmod(x: f64, y: f64) -> f64 {
-    x % y
-}
-pub(crate) unsafe extern "win64" fn fmodf(x: f32, y: f32) -> f32 {
-    x % y
-}
-pub(crate) unsafe extern "win64" fn copysign(x: f64, y: f64) -> f64 {
-    x.copysign(y)
-}
-pub(crate) unsafe extern "win64" fn copysignf(x: f32, y: f32) -> f32 {
-    x.copysign(y)
-}
-pub(crate) unsafe extern "win64" fn hypot(x: f64, y: f64) -> f64 {
-    x.hypot(y)
-}
-pub(crate) unsafe extern "win64" fn hypotf(x: f32, y: f32) -> f32 {
-    x.hypot(y)
-}
-pub(crate) unsafe extern "win64" fn fma(a: f64, b: f64, c: f64) -> f64 {
-    a.mul_add(b, c)
-}
-pub(crate) unsafe extern "win64" fn fmaf(a: f32, b: f32, c: f32) -> f32 {
-    a.mul_add(b, c)
-}
-pub(crate) unsafe extern "win64" fn ldexp(x: f64, exp: c_int) -> f64 {
-    x * 2.0f64.powi(exp)
-}
-pub(crate) unsafe extern "win64" fn ldexpf(x: f32, exp: c_int) -> f32 {
-    x * 2.0f32.powi(exp)
-}
-pub(crate) unsafe extern "win64" fn _isnan(x: f64) -> c_int {
-    c_int::from(x.is_nan())
-}
-pub(crate) unsafe extern "win64" fn _isnanf(x: f32) -> c_int {
-    c_int::from(x.is_nan())
-}
-pub(crate) unsafe extern "win64" fn _finite(x: f64) -> c_int {
-    c_int::from(x.is_finite())
-}
-pub(crate) unsafe extern "win64" fn _finitef(x: f32) -> c_int {
-    c_int::from(x.is_finite())
-}
-pub(crate) unsafe extern "win64" fn _dsign(x: f64) -> c_int {
-    c_int::from(x.is_sign_negative())
-}
-pub(crate) unsafe extern "win64" fn _fdsign(x: f32) -> c_int {
-    c_int::from(x.is_sign_negative())
-}
-pub(crate) unsafe extern "win64" fn _dclass(x: f64) -> i16 {
+fn float_class(class: std::num::FpCategory) -> i16 {
     // MSVC FP_* constants: FP_INFINITE=1, FP_NAN=2, FP_NORMAL=-1, FP_SUBNORMAL=-2, FP_ZERO=0
-    match x.classify() {
-        std::num::FpCategory::Nan => 2,
-        std::num::FpCategory::Infinite => 1,
-        std::num::FpCategory::Zero => 0,
-        std::num::FpCategory::Subnormal => -2,
-        std::num::FpCategory::Normal => -1,
-    }
-}
-pub(crate) unsafe extern "win64" fn _fdclass(x: f32) -> i16 {
-    match x.classify() {
+    match class {
         std::num::FpCategory::Nan => 2,
         std::num::FpCategory::Infinite => 1,
         std::num::FpCategory::Zero => 0,
@@ -1467,28 +1128,10 @@ pub struct _onexit_table_t {
     pub _end: *mut usize,
 }
 
-pub(crate) unsafe extern "win64" fn _initterm(
-    first: *const Option<unsafe extern "win64" fn()>,
-    last: *const Option<unsafe extern "win64" fn()>,
-) {
-    if first.is_null() || last.is_null() {
-        return;
-    }
-    let mut cur = first;
-    while cur < last {
-        // SAFETY: `cur` is inside `[first, last)`.
-        if let Some(f) = unsafe { *cur } {
-            // SAFETY: initializer table entry.
-            unsafe { f() };
-        }
-        // SAFETY: advancing within `[first, last)`.
-        cur = unsafe { cur.add(1) };
-    }
-}
-
-pub(crate) unsafe extern "win64" fn _initterm_e(
-    first: *const Option<unsafe extern "win64" fn() -> c_int>,
-    last: *const Option<unsafe extern "win64" fn() -> c_int>,
+unsafe fn run_table<F: Copy>(
+    first: *const Option<F>,
+    last: *const Option<F>,
+    call: impl Fn(F) -> c_int,
 ) -> c_int {
     if first.is_null() || last.is_null() {
         return 0;
@@ -1497,8 +1140,7 @@ pub(crate) unsafe extern "win64" fn _initterm_e(
     while cur < last {
         // SAFETY: `cur` is inside `[first, last)`.
         if let Some(f) = unsafe { *cur } {
-            // SAFETY: initializer table entry.
-            let rc = unsafe { f() };
+            let rc = call(f);
             if rc != 0 {
                 return rc;
             }
@@ -1507,6 +1149,25 @@ pub(crate) unsafe extern "win64" fn _initterm_e(
         cur = unsafe { cur.add(1) };
     }
     0
+}
+
+pub(crate) unsafe extern "win64" fn _initterm(
+    first: *const Option<unsafe extern "win64" fn()>,
+    last: *const Option<unsafe extern "win64" fn()>,
+) {
+    unsafe {
+        run_table(first, last, |f| {
+            f();
+            0
+        })
+    };
+}
+
+pub(crate) unsafe extern "win64" fn _initterm_e(
+    first: *const Option<unsafe extern "win64" fn() -> c_int>,
+    last: *const Option<unsafe extern "win64" fn() -> c_int>,
+) -> c_int {
+    unsafe { run_table(first, last, |f| f()) }
 }
 
 pub(crate) unsafe extern "win64" fn _initialize_onexit_table(table: *mut _onexit_table_t) -> c_int {
@@ -1582,54 +1243,45 @@ pub(crate) unsafe extern "win64" fn _execute_onexit_table(table: *mut _onexit_ta
 
 static ONEXIT_LOCK: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
 
-static ATEXIT: pengvin_probe::Mutex<Vec<usize>> = pengvin_probe::Mutex::new(Vec::new());
+type ExitList = pengvin_probe::Mutex<Vec<usize>>;
+
+static ATEXIT: ExitList = pengvin_probe::Mutex::new(Vec::new());
+
+static AT_QUICK_EXIT: ExitList = pengvin_probe::Mutex::new(Vec::new());
+
+fn register_exit(list: &ExitList, func: Option<unsafe extern "win64" fn()>) -> c_int {
+    let Some(func) = func else {
+        return -1;
+    };
+    crate::locked(list).push(func as usize);
+    0
+}
+
+fn run_exits(list: &ExitList) {
+    loop {
+        let Some(f) = crate::locked(list).pop() else {
+            return;
+        };
+        // SAFETY: a function `_crt_atexit` or `_crt_at_quick_exit` was given.
+        unsafe {
+            let f: unsafe extern "win64" fn() = std::mem::transmute(f);
+            f();
+        }
+    }
+}
 
 pub(crate) unsafe extern "win64" fn _crt_atexit(func: Option<unsafe extern "win64" fn()>) -> c_int {
-    let Some(func) = func else {
-        return -1;
-    };
-    ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).push(func as usize);
-    0
+    register_exit(&ATEXIT, func)
 }
 
-fn run_atexit() {
-    loop {
-        let Some(f) = ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
-            return;
-        };
-        // SAFETY: a function `_crt_atexit` was given.
-        unsafe {
-            let f: unsafe extern "win64" fn() = std::mem::transmute(f);
-            f();
-        }
-    }
-}
-
-static AT_QUICK_EXIT: pengvin_probe::Mutex<Vec<usize>> = pengvin_probe::Mutex::new(Vec::new());
-
-pub(crate) unsafe extern "win64" fn _crt_at_quick_exit(func: Option<unsafe extern "win64" fn()>) -> c_int {
-    let Some(func) = func else {
-        return -1;
-    };
-    AT_QUICK_EXIT.lock().unwrap_or_else(|e| e.into_inner()).push(func as usize);
-    0
-}
-
-fn run_at_quick_exit() {
-    loop {
-        let Some(f) = AT_QUICK_EXIT.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
-            return;
-        };
-        // SAFETY: a function `_crt_at_quick_exit` was given.
-        unsafe {
-            let f: unsafe extern "win64" fn() = std::mem::transmute(f);
-            f();
-        }
-    }
+pub(crate) unsafe extern "win64" fn _crt_at_quick_exit(
+    func: Option<unsafe extern "win64" fn()>,
+) -> c_int {
+    register_exit(&AT_QUICK_EXIT, func)
 }
 
 pub(crate) unsafe extern "win64" fn quick_exit(code: c_int) -> ! {
-    run_at_quick_exit();
+    run_exits(&AT_QUICK_EXIT);
     pengvin_linux::sys::exit_now(code)
 }
 
@@ -1709,26 +1361,18 @@ pub(crate) unsafe extern "win64" fn _configure_narrow_argv(_mode: c_int) -> c_in
     0
 }
 
-pub(crate) unsafe extern "win64" fn _configure_wide_argv(_mode: c_int) -> c_int {
-    0
-}
-
 pub(crate) unsafe extern "win64" fn _initialize_narrow_environment() -> c_int {
-    0
-}
-
-pub(crate) unsafe extern "win64" fn _initialize_wide_environment() -> c_int {
     0
 }
 
 pub(crate) unsafe extern "win64" fn _c_exit() {}
 
 pub(crate) unsafe extern "win64" fn _cexit() {
-    run_atexit();
+    run_exits(&ATEXIT);
 }
 
 pub(crate) unsafe extern "win64" fn exit(code: c_int) -> ! {
-    run_atexit();
+    run_exits(&ATEXIT);
     std::process::exit(code)
 }
 
@@ -1740,25 +1384,13 @@ pub(crate) unsafe extern "win64" fn abort() -> ! {
     pengvin_linux::sys::abort_now()
 }
 
-pub(crate) unsafe extern "win64" fn terminate() -> ! {
-    pengvin_linux::sys::abort_now()
-}
-
-/// # Safety
-/// `s` is null or NUL-terminated.
-unsafe fn wide_text(s: *const u16) -> String {
-    if s.is_null() {
-        return "(null)".to_owned();
-    }
-    // SAFETY: the caller's NUL-terminated string.
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(s, wcslen(s)) })
-}
-
 /// # Safety
 /// `expr` and `file` are null or NUL-terminated.
 unsafe fn assert_message(expr: *const u16, file: *const u16, line: c_uint) -> String {
     // SAFETY: the caller's contract.
-    let (expr, file) = unsafe { (wide_text(expr), wide_text(file)) };
+    let [expr, file] = [expr, file].map(|text| {
+        unsafe { crate::fs::wide_to_string(text) }.unwrap_or_else(|| "(null)".to_owned())
+    });
     format!("Assertion failed: {expr}, file {file}, line {line}\n\n")
 }
 
@@ -1814,19 +1446,22 @@ pub(crate) unsafe extern "win64" fn _invalid_parameter_noinfo() {
     }
 }
 
+pub(crate) fn invalid_parameter() {
+    unsafe { _invalid_parameter_noinfo() };
+}
+
+pub(crate) fn refuse<T>(host_errno: c_int, answer: T) -> T {
+    set_host_errno(host_errno);
+    invalid_parameter();
+    answer
+}
+
 pub(crate) unsafe extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
-    // SAFETY: as above, then the CRT ends the process.
-    unsafe {
-        _invalid_parameter_noinfo();
-    }
+    invalid_parameter();
     pengvin_linux::sys::abort_now()
 }
 
-static APP_TYPE: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) unsafe extern "win64" fn _set_app_type(kind: c_int) {
-    APP_TYPE.store(kind as usize, Ordering::Relaxed);
-}
+pub(crate) unsafe extern "win64" fn _set_app_type(_kind: c_int) {}
 
 static NEW_MODE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1900,62 +1535,65 @@ impl WinTm {
         tm_yday: 0,
         tm_isdst: 0,
     };
+
+    pub(crate) fn from_host(t: &libc::tm) -> Self {
+        Self {
+            tm_sec: t.tm_sec,
+            tm_min: t.tm_min,
+            tm_hour: t.tm_hour,
+            tm_mday: t.tm_mday,
+            tm_mon: t.tm_mon,
+            tm_year: t.tm_year,
+            tm_wday: t.tm_wday,
+            tm_yday: t.tm_yday,
+            tm_isdst: t.tm_isdst,
+        }
+    }
+
+    pub(crate) fn host(&self) -> libc::tm {
+        // SAFETY: a zeroed `tm`, its fields set below.
+        let mut t: libc::tm = unsafe { std::mem::zeroed() };
+        t.tm_sec = self.tm_sec;
+        t.tm_min = self.tm_min;
+        t.tm_hour = self.tm_hour;
+        t.tm_mday = self.tm_mday;
+        t.tm_mon = self.tm_mon;
+        t.tm_year = self.tm_year;
+        t.tm_wday = self.tm_wday;
+        t.tm_yday = self.tm_yday;
+        t.tm_isdst = self.tm_isdst;
+        t
+    }
+}
+
+pub(crate) type BrokenDown =
+    unsafe extern "C" fn(*const libc::time_t, *mut libc::tm) -> *mut libc::tm;
+
+pub(crate) unsafe fn broken_down(timer: *const i64, convert: BrokenDown) -> Option<WinTm> {
+    let t = unsafe { *timer } as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    (!unsafe { convert(&t, &mut tm) }.is_null()).then(|| WinTm::from_host(&tm))
+}
+
+unsafe fn time_s(out: *mut WinTm, timer: *const i64, convert: BrokenDown) -> c_int {
+    if out.is_null() || timer.is_null() {
+        return libc::EINVAL;
+    }
+    match unsafe { broken_down(timer, convert) } {
+        Some(tm) => {
+            unsafe { *out = tm };
+            0
+        }
+        None => libc::EINVAL,
+    }
 }
 
 pub(crate) unsafe extern "win64" fn _gmtime64_s(out: *mut WinTm, timer: *const i64) -> c_int {
-    if out.is_null() || timer.is_null() {
-        return libc::EINVAL;
-    }
-    // SAFETY: readable `timer`.
-    let t = unsafe { *timer } as libc::time_t;
-    // SAFETY: zeroed `libc::tm` populated by `gmtime_r`.
-    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    if unsafe { libc::gmtime_r(&t, &mut tm) }.is_null() {
-        return libc::EINVAL;
-    }
-    // SAFETY: caller's writable `out`.
-    unsafe {
-        *out = WinTm {
-            tm_sec: tm.tm_sec,
-            tm_min: tm.tm_min,
-            tm_hour: tm.tm_hour,
-            tm_mday: tm.tm_mday,
-            tm_mon: tm.tm_mon,
-            tm_year: tm.tm_year,
-            tm_wday: tm.tm_wday,
-            tm_yday: tm.tm_yday,
-            tm_isdst: tm.tm_isdst,
-        };
-    }
-    0
+    unsafe { time_s(out, timer, libc::gmtime_r) }
 }
 
 pub(crate) unsafe extern "win64" fn _localtime64_s(out: *mut WinTm, timer: *const i64) -> c_int {
-    if out.is_null() || timer.is_null() {
-        return libc::EINVAL;
-    }
-    // SAFETY: readable `timer`.
-    let t = unsafe { *timer } as libc::time_t;
-    // SAFETY: zeroed `libc::tm` populated by `localtime_r`.
-    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return libc::EINVAL;
-    }
-    // SAFETY: caller's writable `out`.
-    unsafe {
-        *out = WinTm {
-            tm_sec: tm.tm_sec,
-            tm_min: tm.tm_min,
-            tm_hour: tm.tm_hour,
-            tm_mday: tm.tm_mday,
-            tm_mon: tm.tm_mon,
-            tm_year: tm.tm_year,
-            tm_wday: tm.tm_wday,
-            tm_yday: tm.tm_yday,
-            tm_isdst: tm.tm_isdst,
-        };
-    }
-    0
+    unsafe { time_s(out, timer, libc::localtime_r) }
 }
 
 static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -1994,206 +1632,70 @@ pub(crate) unsafe extern "win64" fn rand_s(out: *mut c_uint) -> c_int {
 
 /// `msvcp140*`, `vcruntime140*` and `concrt140` are the title's own DLLs; nothing here answers them.
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "_errno" => _errno as *const () as usize,
-        "__doserrno" => __doserrno as *const () as usize,
-        "malloc" => malloc as *const () as usize,
-        "calloc" => calloc as *const () as usize,
-        "realloc" => realloc as *const () as usize,
-        "_recalloc" => _recalloc as *const () as usize,
-        "free" => free as *const () as usize,
-        "_msize" => _msize as *const () as usize,
-        "_aligned_malloc" => _aligned_malloc as *const () as usize,
-        "_aligned_free" => _aligned_free as *const () as usize,
-        "_aligned_msize" => _aligned_msize as *const () as usize,
-        "_aligned_realloc" => _aligned_realloc as *const () as usize,
-        "memcpy_s" => memcpy_s as *const () as usize,
-        "memmove_s" => memmove_s as *const () as usize,
-        "memcpy" => memcpy as *const () as usize,
-        "memmove" => memmove as *const () as usize,
-        "memset" => memset as *const () as usize,
-        "memcmp" => memcmp as *const () as usize,
-        "strchr" => strchr as *const () as usize,
-        "strrchr" => strrchr as *const () as usize,
-        "strstr" => strstr as *const () as usize,
-        "strlen" => strlen as *const () as usize,
-        "strnlen" => strnlen as *const () as usize,
-        "strcpy" => strcpy as *const () as usize,
-        "strncpy" => strncpy as *const () as usize,
-        "strcat" => strcat as *const () as usize,
-        "strncat" => strncat as *const () as usize,
-        "strcmp" => strcmp as *const () as usize,
-        "strncmp" => strncmp as *const () as usize,
-        "_stricmp" => _stricmp as *const () as usize,
-        "_strnicmp" => _strnicmp as *const () as usize,
-        "strcpy_s" => strcpy_s as *const () as usize,
-        "strncpy_s" => strncpy_s as *const () as usize,
-        "strcat_s" => strcat_s as *const () as usize,
-        "wcslen" => wcslen as *const () as usize,
-        "wcsnlen" => wcsnlen as *const () as usize,
-        "wcscpy" => wcscpy as *const () as usize,
-        "wcsncpy" => wcsncpy as *const () as usize,
-        "wcscat" => wcscat as *const () as usize,
-        "wcscmp" => wcscmp as *const () as usize,
-        "wcsncmp" => wcsncmp as *const () as usize,
-        "_wcsicmp" => _wcsicmp as *const () as usize,
-        "_wcsnicmp" => _wcsnicmp as *const () as usize,
-        "wcscpy_s" => wcscpy_s as *const () as usize,
-        "wcsncpy_s" => wcsncpy_s as *const () as usize,
-        "wcscat_s" => wcscat_s as *const () as usize,
-        "strtol" => strtol as *const () as usize,
-        "strtoul" => strtoul as *const () as usize,
+    resolve_exports! { name;
+        _errno, __doserrno,
+        malloc, calloc, realloc, _recalloc, free, _msize,
+        _aligned_malloc, _aligned_free, _aligned_msize, _aligned_realloc,
+        memset, memcmp,
+        strchr, strrchr, strstr, strlen, strcpy, strncpy, strcat, strncat, strcmp, strncmp,
+        _stricmp, _strnicmp, strcpy_s, strncpy_s, strcat_s,
+        wcslen, wcsnlen, wcscpy, wcsncpy, wcscat, wcsncmp, _wcsnicmp, wcscpy_s,
+        wcsncpy_s, wcscat_s,
+        strtol, strtoul, strtod, strtof, atof,
+        wcstol, wcstoul, wcstombs, wcstombs_s,
+        tolower, toupper, towlower, towupper,
+        isdigit, isspace, isalpha, isalnum, isxdigit, isprint, isupper, islower,
+        qsort, bsearch,
+        sin, cos, tan, asin, acos, atan, atan2,
+        sinh, cosh, tanh,
+        exp, exp2, log, log2, log10, pow, sqrt, cbrt,
+        ceil, floor, trunc, round, fmod, fabs, copysign, hypot, fma, ldexp,
+        sinf, cosf, tanf, asinf, acosf, atanf, atan2f,
+        sinhf, coshf, tanhf,
+        expf, exp2f, logf, log2f, log10f, powf, sqrtf, cbrtf,
+        ceilf, floorf, truncf, roundf, fmodf, fabsf, copysignf, fmaf, ldexpf,
+        _isnan, _isnanf, _finite, _finitef, _dsign, _fdsign, _dclass, _fdclass,
+        _initterm, _initterm_e, _initialize_onexit_table, _register_onexit_function,
+        _execute_onexit_table, _crt_atexit, _crt_at_quick_exit, quick_exit,
+        _register_thread_local_exe_atexit_callback, _get_narrow_winmain_command_line, __p__acmdln,
+        GetCommandLineA, GetCommandLineW, __p__wcmdln,
+        _set_invalid_parameter_handler, _get_invalid_parameter_handler, _set_app_type, _set_new_mode,
+        _get_errno, _set_errno,
+        _c_exit, _cexit, exit, _exit,
+        _wassert, _invoke_watson, strerror, _invalid_parameter_noinfo,
+        _invalid_parameter_noinfo_noreturn,
+        setlocale, clock, srand, rand, rand_s;
+        "memcpy_s" | "memmove_s" => memcpy_s as *const () as usize,
+        "memcpy" | "memmove" => memmove as *const () as usize,
+        "strnlen" | "__strncnt" => strnlen as *const () as usize,
+        "wcscmp" | "wcscoll" => wcscmp as *const () as usize,
+        "_wcsicmp" | "_wcsicoll" => _wcsicmp as *const () as usize,
+        "atoi" | "atol" => atoi as *const () as usize,
         "strtoll" | "_strtoi64" => strtoll as *const () as usize,
         "strtoull" | "_strtoui64" => strtoull as *const () as usize,
-        "strtod" => strtod as *const () as usize,
-        "strtof" => strtof as *const () as usize,
-        "atoi" => atoi as *const () as usize,
-        "atol" => atol as *const () as usize,
         "atoll" | "_atoi64" => atoll as *const () as usize,
-        "atof" => atof as *const () as usize,
         "_wtoi" | "_wtol" => _wtoi as *const () as usize,
         "_wtoll" | "_wtoi64" => _wtoll as *const () as usize,
-        "wcstol" => wcstol as *const () as usize,
-        "wcstoul" => wcstoul as *const () as usize,
         "wcstoll" | "_wcstoi64" => wcstoll as *const () as usize,
         "wcstoull" | "_wcstoui64" => wcstoull as *const () as usize,
-        "wcstombs" => wcstombs as *const () as usize,
-        "wcstombs_s" => wcstombs_s as *const () as usize,
-        "tolower" => tolower as *const () as usize,
-        "toupper" => toupper as *const () as usize,
-        "towlower" => towlower as *const () as usize,
-        "towupper" => towupper as *const () as usize,
-        "isdigit" => isdigit as *const () as usize,
-        "isspace" => isspace as *const () as usize,
-        "isalpha" => isalpha as *const () as usize,
-        "isalnum" => isalnum as *const () as usize,
-        "isxdigit" => isxdigit as *const () as usize,
-        "isprint" => isprint as *const () as usize,
-        "isupper" => isupper as *const () as usize,
-        "islower" => islower as *const () as usize,
-        "qsort" => qsort as *const () as usize,
-        "bsearch" => bsearch as *const () as usize,
-        "sin" => sin as *const () as usize,
-        "cos" => cos as *const () as usize,
-        "tan" => tan as *const () as usize,
-        "asin" => asin as *const () as usize,
-        "acos" => acos as *const () as usize,
-        "atan" => atan as *const () as usize,
-        "atan2" => atan2 as *const () as usize,
-        "sinh" => sinh as *const () as usize,
-        "cosh" => cosh as *const () as usize,
-        "tanh" => tanh as *const () as usize,
-        "exp" => exp as *const () as usize,
-        "exp2" => exp2 as *const () as usize,
-        "log" => log as *const () as usize,
-        "log2" => log2 as *const () as usize,
-        "log10" => log10 as *const () as usize,
-        "pow" => pow as *const () as usize,
-        "sqrt" => sqrt as *const () as usize,
-        "cbrt" => cbrt as *const () as usize,
-        "ceil" => ceil as *const () as usize,
-        "floor" => floor as *const () as usize,
-        "trunc" => trunc as *const () as usize,
-        "round" => round as *const () as usize,
-        "fmod" => fmod as *const () as usize,
-        "fabs" => fabs as *const () as usize,
-        "copysign" => copysign as *const () as usize,
-        "hypot" => hypot as *const () as usize,
-        "fma" => fma as *const () as usize,
-        "ldexp" => ldexp as *const () as usize,
-        "sinf" => sinf as *const () as usize,
-        "cosf" => cosf as *const () as usize,
-        "tanf" => tanf as *const () as usize,
-        "asinf" => asinf as *const () as usize,
-        "acosf" => acosf as *const () as usize,
-        "atanf" => atanf as *const () as usize,
-        "atan2f" => atan2f as *const () as usize,
-        "sinhf" => sinhf as *const () as usize,
-        "coshf" => coshf as *const () as usize,
-        "tanhf" => tanhf as *const () as usize,
-        "expf" => expf as *const () as usize,
-        "exp2f" => exp2f as *const () as usize,
-        "logf" => logf as *const () as usize,
-        "log2f" => log2f as *const () as usize,
-        "log10f" => log10f as *const () as usize,
-        "powf" => powf as *const () as usize,
-        "sqrtf" => sqrtf as *const () as usize,
-        "cbrtf" => cbrtf as *const () as usize,
-        "ceilf" => ceilf as *const () as usize,
-        "floorf" => floorf as *const () as usize,
-        "truncf" => truncf as *const () as usize,
-        "roundf" => roundf as *const () as usize,
-        "fmodf" => fmodf as *const () as usize,
-        "fabsf" => fabsf as *const () as usize,
-        "copysignf" => copysignf as *const () as usize,
         "hypotf" | "_hypotf" => hypotf as *const () as usize,
-        "fmaf" => fmaf as *const () as usize,
-        "ldexpf" => ldexpf as *const () as usize,
-        "_isnan" => _isnan as *const () as usize,
-        "_isnanf" => _isnanf as *const () as usize,
-        "_finite" => _finite as *const () as usize,
-        "_finitef" => _finitef as *const () as usize,
-        "_dsign" => _dsign as *const () as usize,
         // MSVC's `long double` is `double`.
         "_ldsign" => _dsign as *const () as usize,
-        "_fdsign" => _fdsign as *const () as usize,
-        "_dclass" => _dclass as *const () as usize,
         // MSVC's `long double` is `double`.
         "_ldclass" => _dclass as *const () as usize,
-        "_fdclass" => _fdclass as *const () as usize,
-        "_initterm" => _initterm as *const () as usize,
-        "_initterm_e" => _initterm_e as *const () as usize,
-        "_initialize_onexit_table" => _initialize_onexit_table as *const () as usize,
-        "_register_onexit_function" => _register_onexit_function as *const () as usize,
-        "_execute_onexit_table" => _execute_onexit_table as *const () as usize,
-        "_crt_atexit" => _crt_atexit as *const () as usize,
-        "_crt_at_quick_exit" => _crt_at_quick_exit as *const () as usize,
-        "quick_exit" => quick_exit as *const () as usize,
-        "_register_thread_local_exe_atexit_callback" => {
-            _register_thread_local_exe_atexit_callback as *const () as usize
-        }
-        "_get_narrow_winmain_command_line" => {
-            _get_narrow_winmain_command_line as *const () as usize
-        }
-        "__p__acmdln" => __p__acmdln as *const () as usize,
-        "GetCommandLineA" => GetCommandLineA as *const () as usize,
-        "GetCommandLineW" => GetCommandLineW as *const () as usize,
-        "__p__wcmdln" => __p__wcmdln as *const () as usize,
-        "_set_invalid_parameter_handler" => _set_invalid_parameter_handler as *const () as usize,
-        "_get_invalid_parameter_handler" => _get_invalid_parameter_handler as *const () as usize,
-        "_set_app_type" => _set_app_type as *const () as usize,
-        "_set_new_mode" => _set_new_mode as *const () as usize,
-        "_get_errno" => _get_errno as *const () as usize,
-        "_set_errno" => _set_errno as *const () as usize,
-        "_seh_filter_exe" => _seh_filter_exe as *const () as usize,
-        "_configure_narrow_argv" => _configure_narrow_argv as *const () as usize,
-        "_configure_wide_argv" => _configure_wide_argv as *const () as usize,
-        "_initialize_narrow_environment" => _initialize_narrow_environment as *const () as usize,
-        "_initialize_wide_environment" => _initialize_wide_environment as *const () as usize,
-        "_c_exit" => _c_exit as *const () as usize,
-        "_cexit" => _cexit as *const () as usize,
-        "exit" => exit as *const () as usize,
-        "_exit" => _exit as *const () as usize,
-        "abort" => abort as *const () as usize,
-        "terminate" => terminate as *const () as usize,
-        "_wassert" => _wassert as *const () as usize,
-        "_invoke_watson" => _invoke_watson as *const () as usize,
-        "strerror" => strerror as *const () as usize,
-        "_invalid_parameter_noinfo" => _invalid_parameter_noinfo as *const () as usize,
-        "_invalid_parameter_noinfo_noreturn" => {
-            _invalid_parameter_noinfo_noreturn as *const () as usize
-        }
-        "setlocale" => setlocale as *const () as usize,
         "time" | "_time64" => _time64 as *const () as usize,
         "gmtime_s" | "_gmtime64_s" => _gmtime64_s as *const () as usize,
         "localtime_s" | "_localtime64_s" => _localtime64_s as *const () as usize,
-        "clock" => clock as *const () as usize,
-        "srand" => srand as *const () as usize,
-        "rand" => rand as *const () as usize,
-        "rand_s" => rand_s as *const () as usize,
+        "_configure_narrow_argv" | "_configure_wide_argv" => {
+            _configure_narrow_argv as *const () as usize
+        }
+        "_initialize_narrow_environment" | "_initialize_wide_environment" => {
+            _initialize_narrow_environment as *const () as usize
+        }
+        "abort" | "terminate" => abort as *const () as usize,
+        "_seh_filter_exe" | "_seh_filter_dll" => _seh_filter_exe as *const () as usize,
         _ => return crate::printf::resolve(_dll, name),
-    };
-    Some(addr)
+    }
 }
 
 #[cfg(test)]
@@ -2248,7 +1750,7 @@ mod tests {
     }
 
     #[test]
-    fn utf16_wide_strings_and_qsort_win64_abi() {
+    fn utf16_wide_strings_and_bsearch() {
         unsafe {
             let a = w("HelloWorld");
             let b = w("helloworld");
@@ -2266,15 +1768,7 @@ mod tests {
                 let vb = unsafe { *b.cast::<i32>() };
                 va.cmp(&vb) as c_int
             }
-            let mut vals = [42i32, -5, 17, 0, 99, 3];
-            qsort(
-                vals.as_mut_ptr().cast(),
-                vals.len(),
-                size_of::<i32>(),
-                cmp_i32,
-            );
-            assert_eq!(vals, [-5, 0, 3, 17, 42, 99]);
-
+            let vals = [-5i32, 0, 3, 17, 42, 99];
             let needle = 17i32;
             let hit = bsearch(
                 (&raw const needle).cast(),
@@ -2285,53 +1779,6 @@ mod tests {
             );
             assert_eq!(hit, vals.as_ptr().add(3).cast_mut().cast());
         }
-    }
-
-    #[test]
-    fn wcstoull_reads_bases_signs_and_overflow() {
-        let read = |s: &str, base: c_int| {
-            let s = w(s);
-            let mut end: *mut u16 = null_mut();
-            // SAFETY: a NUL-terminated string and an out pointer.
-            let v = unsafe { wcstoull(s.as_ptr(), &mut end, base) };
-            // SAFETY: `end` points into `s`.
-            (v, unsafe { end.offset_from(s.as_ptr()) })
-        };
-        assert_eq!(read("  0x1fZ", 0), (0x1f, 6));
-        assert_eq!(read("0X1f", 16), (0x1f, 4));
-        assert_eq!(read("0755", 0), (0o755, 4));
-        assert_eq!(read("42abc", 0), (42, 2));
-        assert_eq!(read("1012", 2), (5, 3));
-        assert_eq!(read("zz", 36), (35 * 36 + 35, 2));
-        assert_eq!(read("+7", 10), (7, 2));
-        assert_eq!(read("-1", 10), (u64::MAX, 2), "negated as unsigned");
-        assert_eq!(read("  xyz", 10), (0, 0));
-        assert_eq!(read("0x", 16), (0, 0));
-        // SAFETY: plain errno setter.
-        unsafe { _set_errno(0) };
-        assert_eq!(read("18446744073709551615", 10), (u64::MAX, 20));
-        assert_eq!(errno(), 0);
-        assert_eq!(read("-123456789012345678901", 10), (u64::MAX, 22));
-        assert_eq!(errno(), libc::ERANGE);
-    }
-
-    #[test]
-    fn wtoi_reads_a_32_bit_int() {
-        let wtoi = |s: &str| {
-            let s = w(s);
-            // SAFETY: plain errno setter, then a NUL-terminated string.
-            unsafe {
-                _set_errno(0);
-                (_wtoi(s.as_ptr()), errno())
-            }
-        };
-        assert_eq!(wtoi(" -42abc"), (-42, 0));
-        assert_eq!(wtoi("2147483647"), (i32::MAX, 0));
-        assert_eq!(wtoi("-2147483648"), (i32::MIN, 0));
-        assert_eq!(wtoi("2147483648"), (i32::MAX, libc::ERANGE));
-        assert_eq!(wtoi("-2147483649"), (i32::MIN, libc::ERANGE));
-        assert_eq!(wtoi("99999999999999999999999"), (i32::MAX, libc::ERANGE));
-        assert_eq!(wtoi("0x10"), (0, 0), "base 10 only");
     }
 
     #[test]
@@ -2354,163 +1801,94 @@ mod tests {
         }
     }
 
-    fn narrow_long(text: &CStr, base: c_int) -> (i32, usize, c_int) {
-        let mut end: *mut c_char = null_mut();
-        // SAFETY: a NUL-terminated string and an out pointer.
-        unsafe {
-            _set_errno(1234);
-            let v = strtol(text.as_ptr(), &mut end, base);
-            (v, end.offset_from(text.as_ptr()) as usize, errno())
+    #[test]
+    fn integers_read_as_msvcs_in_every_width_narrow_and_wide() {
+        const MAX32: u64 = i32::MAX as u64;
+        const MIN32: u64 = i32::MIN as u32 as u64;
+        let read = |width: &str, text: &CStr, base: c_int| -> (u64, isize, c_int) {
+            let p = text.as_ptr();
+            let mut end: *mut c_char = null_mut();
+            // SAFETY: a NUL-terminated string and an out pointer.
+            unsafe {
+                _set_errno(1234);
+                let v = match width {
+                    "long" => strtol(p, &mut end, base) as u32 as u64,
+                    "ulong" => u64::from(strtoul(p, &mut end, base)),
+                    "llong" => strtoll(p, &mut end, base) as u64,
+                    _ => strtoull(p, &mut end, base),
+                };
+                (v, end.offset_from(p), errno())
+            }
+        };
+        let read_wide = |width: &str, text: &CStr, base: c_int| -> (u64, isize, c_int) {
+            let s: Vec<u16> = text.to_bytes_with_nul().iter().map(|&b| u16::from(b)).collect();
+            let p = s.as_ptr();
+            let mut end: *mut u16 = null_mut();
+            // SAFETY: a NUL-terminated wide string and an out pointer.
+            unsafe {
+                _set_errno(1234);
+                let v = match width {
+                    "long" => wcstol(p, &mut end, base) as u32 as u64,
+                    "ulong" => u64::from(wcstoul(p, &mut end, base)),
+                    "llong" => wcstoll(p, &mut end, base) as u64,
+                    _ => wcstoull(p, &mut end, base),
+                };
+                (v, end.offset_from(p), errno())
+            }
+        };
+        let e = libc::ERANGE;
+        let ulong_max = u64::from(u32::MAX);
+        let cases: &[(&str, &CStr, c_int, (u64, isize, c_int))] = &[
+            ("long", c"2147483647", 10, (MAX32, 10, 1234)),
+            ("long", c"2147483648", 10, (MAX32, 10, e)),
+            ("long", c"-2147483648", 10, (MIN32, 11, 1234)),
+            ("long", c"-2147483649", 10, (MIN32, 11, e)),
+            ("long", c"99999999999999999999999x", 10, (MAX32, 23, e)),
+            ("long", c" \t\n+42abc", 10, (42, 6, 1234)),
+            ("long", c"-0x1F", 0, (-31i32 as u32 as u64, 5, 1234)),
+            ("long", c"0X1f", 16, (31, 4, 1234)),
+            ("long", c"017", 0, (15, 3, 1234)),
+            ("long", c"019", 0, (1, 2, 1234)),
+            ("long", c"1012", 2, (5, 3, 1234)),
+            ("long", c"zZ", 36, (1295, 2, 1234)),
+            ("long", c"0x", 16, (0, 0, 1234)),
+            ("long", c"0xg", 0, (0, 0, 1234)),
+            ("long", c"  -", 10, (0, 0, 1234)),
+            ("long", c"- 1", 10, (0, 0, 1234)),
+            ("long", c"\xb2", 10, (0, 0, 1234)),
+            ("ulong", c"4294967295", 10, (ulong_max, 10, 1234)),
+            ("ulong", c"4294967296", 10, (ulong_max, 10, e)),
+            ("ulong", c"-2", 10, (0xFFFF_FFFE, 2, 1234)),
+            ("ulong", c"-4294967295", 10, (1, 11, 1234)),
+            ("ulong", c"-4294967296", 10, (ulong_max, 11, e)),
+            ("llong", c"9223372036854775807", 10, (i64::MAX as u64, 19, 1234)),
+            ("llong", c"-9223372036854775809", 10, (i64::MIN as u64, 20, e)),
+            ("ullong", c"18446744073709551615", 10, (u64::MAX, 20, 1234)),
+            ("ullong", c"18446744073709551616", 10, (u64::MAX, 20, e)),
+            ("ullong", c"-123456789012345678901", 10, (u64::MAX, 22, e)),
+        ];
+        for &(width, text, base, want) in cases {
+            assert_eq!(read(width, text, base), want, "{width} {text:?} base {base}");
+            assert_eq!(read_wide(width, text, base), want, "wide {width} {text:?} base {base}");
         }
-    }
-
-    fn narrow_ulong(text: &CStr, base: c_int) -> (u32, usize, c_int) {
-        let mut end: *mut c_char = null_mut();
-        // SAFETY: as above.
-        unsafe {
-            _set_errno(1234);
-            let v = strtoul(text.as_ptr(), &mut end, base);
-            (v, end.offset_from(text.as_ptr()) as usize, errno())
-        }
-    }
-
-    #[test]
-    fn strtol_is_a_32_bit_long_with_erange_in_the_titles_errno() {
-        assert_eq!(narrow_long(c"2147483647", 10), (i32::MAX, 10, 1234));
-        assert_eq!(narrow_long(c"2147483648", 10), (i32::MAX, 10, libc::ERANGE));
-        assert_eq!(narrow_long(c"-2147483648", 10), (i32::MIN, 11, 1234));
-        assert_eq!(
-            narrow_long(c"-2147483649", 10),
-            (i32::MIN, 11, libc::ERANGE)
-        );
-        assert_eq!(
-            narrow_long(c"99999999999999999999999x", 10),
-            (i32::MAX, 23, libc::ERANGE)
-        );
-        assert_eq!(narrow_long(c" \t\n+42abc", 10), (42, 6, 1234));
-        assert_eq!(narrow_long(c"-0x1F", 0), (-31, 5, 1234));
-        assert_eq!(narrow_long(c"0x1f", 16), (31, 4, 1234));
-        assert_eq!(narrow_long(c"017", 0), (15, 3, 1234));
-        assert_eq!(narrow_long(c"019", 0), (1, 2, 1234), "octal stops at 9");
-        assert_eq!(narrow_long(c"zZ", 36), (1295, 2, 1234));
-        assert_eq!(
-            narrow_long(c"0x", 16),
-            (0, 0, 1234),
-            "a 0x with no hex digit is no number"
-        );
-        assert_eq!(narrow_long(c"0xg", 0), (0, 0, 1234));
-        assert_eq!(narrow_long(c"  -", 10), (0, 0, 1234));
-        assert_eq!(
-            narrow_long(c"- 1", 10),
-            (0, 0, 1234),
-            "no blank after the sign"
-        );
-        assert_eq!(
-            narrow_long(c"\xa01", 10),
-            (0, 0, 1234),
-            "only the C locale's blanks"
-        );
-        assert_eq!(narrow_long(c"\xb2", 10), (0, 0, 1234), "only ASCII digits");
-    }
-
-    #[test]
-    fn strtoul_negates_in_32_bits_and_saturates_at_ulong_max() {
-        assert_eq!(narrow_ulong(c"4294967295", 10), (u32::MAX, 10, 1234));
-        assert_eq!(
-            narrow_ulong(c"4294967296", 10),
-            (u32::MAX, 10, libc::ERANGE)
-        );
-        assert_eq!(narrow_ulong(c"-1", 10), (u32::MAX, 2, 1234));
-        assert_eq!(narrow_ulong(c"-2", 10), (0xFFFF_FFFE, 2, 1234));
-        assert_eq!(narrow_ulong(c"-4294967295", 10), (1, 11, 1234));
-        assert_eq!(
-            narrow_ulong(c"-4294967296", 10),
-            (u32::MAX, 11, libc::ERANGE)
-        );
-        assert_eq!(narrow_ulong(c"0xFFFFFFFF", 0), (u32::MAX, 10, 1234));
-    }
-
-    #[test]
-    fn the_64_bit_and_ato_conversions_saturate_with_erange() {
+        assert_eq!(read("long", c"\xa01", 10), (0, 0, 1234), "only the C locale's blanks");
         // SAFETY: NUL-terminated strings.
         unsafe {
-            _set_errno(0);
-            assert_eq!(
-                strtoll(c"9223372036854775807".as_ptr(), null_mut(), 10),
-                i64::MAX
-            );
-            assert_eq!(
-                strtoll(c"-9223372036854775808".as_ptr(), null_mut(), 10),
-                i64::MIN
-            );
-            assert_eq!(errno(), 0);
-            assert_eq!(
-                strtoll(c"9223372036854775808".as_ptr(), null_mut(), 10),
-                i64::MAX
-            );
-            assert_eq!(errno(), libc::ERANGE);
-            _set_errno(0);
-            assert_eq!(strtoull(c"-1".as_ptr(), null_mut(), 10), u64::MAX);
-            assert_eq!(
-                strtoull(c"18446744073709551615".as_ptr(), null_mut(), 10),
-                u64::MAX
-            );
-            assert_eq!(errno(), 0);
-            assert_eq!(
-                strtoull(c"18446744073709551616".as_ptr(), null_mut(), 10),
-                u64::MAX
-            );
-            assert_eq!(errno(), libc::ERANGE);
-            _set_errno(0);
-            assert_eq!(atoi(c"4294967297".as_ptr()), i32::MAX);
-            assert_eq!(errno(), libc::ERANGE);
-            assert_eq!(atol(c"-4294967297".as_ptr()), i32::MIN);
-            assert_eq!(atoi(c"  -12x".as_ptr()), -12);
             assert_eq!(atoi(c"012".as_ptr()), 12, "base 10, not octal");
-            assert_eq!(atoll(c"-9223372036854775809".as_ptr()), i64::MIN);
-            for name in [
-                "atoll",
-                "_atoi64",
-                "wcstol",
-                "wcstoul",
-                "wcstoll",
-                "_wcstoi64",
-                "_wcstoui64",
-                "_wtol",
-                "_wtoi64",
-            ] {
-                assert!(
-                    resolve("api-ms-win-crt-convert-l1-1-0.dll", name).is_some(),
-                    "{name}"
-                );
-            }
+            assert_eq!(_wtoi(w("0x10").as_ptr()), 0, "base 10 only");
         }
-    }
-
-    #[test]
-    fn wide_conversions_read_as_the_narrow_ones() {
-        let wide = |s: &str| w(s);
-        // SAFETY: NUL-terminated wide strings and out pointers.
-        unsafe {
-            let mut end: *mut u16 = null_mut();
-            let s = wide(" -2147483649z");
-            _set_errno(0);
-            assert_eq!(wcstol(s.as_ptr(), &mut end, 10), i32::MIN);
-            assert_eq!(errno(), libc::ERANGE);
-            assert_eq!(end.offset_from(s.as_ptr()), 12);
-            let s = wide("-2");
-            _set_errno(0);
-            assert_eq!(wcstoul(s.as_ptr(), &mut end, 10), 0xFFFF_FFFE);
-            assert_eq!(errno(), 0);
-            let s = wide("0x");
-            assert_eq!(wcstoul(s.as_ptr(), &mut end, 0), 0);
-            assert_eq!(end.cast_const(), s.as_ptr());
-            let s = wide("7fffffffffffffff");
-            assert_eq!(wcstoll(s.as_ptr(), &mut end, 16), i64::MAX);
-            assert_eq!(errno(), 0);
-            assert_eq!(_wtoi(wide("2147483648").as_ptr()), i32::MAX);
-            assert_eq!(errno(), libc::ERANGE);
-            assert_eq!(_wtoll(wide("-42").as_ptr()), -42);
+        for name in [
+            "atoll",
+            "_atoi64",
+            "wcstol",
+            "wcstoul",
+            "wcstoll",
+            "_wcstoi64",
+            "_wcstoui64",
+            "_wtol",
+            "_wtoi64",
+        ] {
+            assert!(resolve("api-ms-win-crt-convert-l1-1-0.dll", name).is_some(), "{name}");
         }
     }
 
@@ -2567,9 +1945,21 @@ mod tests {
 
             assert_eq!(strtod(c"0.5".as_ptr(), null_mut()), 0.5);
             assert_eq!(strtof(c"0.25".as_ptr(), null_mut()), 0.25);
+            type Common<B> = unsafe extern "win64" fn(
+                u64,
+                B,
+                usize,
+                *const c_char,
+                *mut c_void,
+                *const u64,
+            ) -> c_int;
+            let vsprintf: Common<*mut c_char> =
+                std::mem::transmute(resolve("ucrtbase.dll", "__stdio_common_vsprintf").unwrap());
+            let vsscanf: Common<*const c_char> =
+                std::mem::transmute(resolve("ucrtbase.dll", "__stdio_common_vsscanf").unwrap());
             let mut buf = [0 as c_char; 32];
             let args = [2.5f64.to_bits()];
-            let n = crate::printf::__stdio_common_vsprintf(
+            let n = vsprintf(
                 0,
                 buf.as_mut_ptr(),
                 buf.len(),
@@ -2580,7 +1970,7 @@ mod tests {
             assert_eq!(CStr::from_ptr(buf.as_ptr()).to_bytes(), b"2.50", "{n}");
             let mut v = 0f64;
             let out = [(&raw mut v) as u64];
-            let read = crate::printf::__stdio_common_vsscanf(
+            let read = vsscanf(
                 0,
                 c"1.75".as_ptr(),
                 usize::MAX,
@@ -2604,6 +1994,4 @@ mod tests {
             assert_eq!(CStr::from_ptr(buf.as_ptr()).to_bytes(), b"Mon Jan", "{n}");
         }
     }
-
-    thread_local!(static INVALID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 }

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use pengvin_pe::{ImageInfo, ImportSymbol};
 
-use crate::x86_decode::{Flow, decode_insn};
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
 
 const EXECUTE: u32 = 0x2000_0000;
 const CALL: usize = 6;
@@ -119,9 +119,10 @@ fn poll_at(code: &[u8], at: usize, i: usize, slots: &[usize]) -> Option<Poll> {
     if code.get(i..i + 2)? != [0xff, 0x15] {
         return None;
     }
-    let call = decode_insn(&code[i..], (at + i) as u64)?;
-    let slot = call.ip_rel_memory_address((at + i) as u64) as usize;
-    if call.len != CALL || !slots.contains(&slot) {
+    let mut decoder = Decoder::with_ip(64, &code[i..], (at + i) as u64, DecoderOptions::NONE);
+    let call = decoder.decode();
+    let slot = call.ip_rel_memory_address() as usize;
+    if call.len() != CALL || !slots.contains(&slot) {
         return None;
     }
     let c = i + CALL;
@@ -129,34 +130,29 @@ fn poll_at(code: &[u8], at: usize, i: usize, slots: &[usize]) -> Option<Poll> {
         return None;
     };
     let loops_while = match op {
-        0x39 => 0x7c,
-        0x3b => 0x7f,
+        0x39 => Mnemonic::Jl,
+        0x3b => Mnemonic::Jg,
         _ => return None,
     };
     let until = ((rex & 4) << 1) | ((modrm >> 3) & 7);
     if rex & 0xf8 != 0x48 || !KEPT_ACROSS_CALLS.contains(&until) {
         return None;
     }
-    let compare = decode_insn(&code[c..], (at + c) as u64)?;
-    if !compare.has_memory || compare.is_ip_rel {
+    let compare = decoder.decode();
+    if compare.mnemonic() != Mnemonic::Cmp
+        || compare.is_ip_rel_memory_operand()
+        || !compare.op_kinds().any(|o| o == OpKind::Memory)
+    {
         return None;
     }
     let mut lea = vec![0x48 | (rex & 3), 0x8d, (modrm & 0xc7) | 0x08];
-    lea.extend_from_slice(code.get(c + 3..c + compare.len)?);
+    lea.extend_from_slice(code.get(c + 3..c + compare.len())?);
     let start = i.checked_sub(lea.len())?;
     if code[start..i] != lea[..] {
         return None;
     }
-    let j = c + compare.len;
-    let branch = decode_insn(code.get(j..)?, (at + j) as u64)?;
-    let condition = match code.get(j..j + 2)? {
-        [0x0f, second] => second.wrapping_sub(0x10),
-        [first, _] => *first,
-        _ => return None,
-    };
-    (branch.flow == Flow::ConditionalBranch
-        && condition == loops_while
-        && branch.branch_target == (at + start) as u64)
+    let branch = decoder.decode();
+    (branch.mnemonic() == loops_while && branch.near_branch_target() == (at + start) as u64)
         .then_some(Poll {
             call: at + i,
             until,

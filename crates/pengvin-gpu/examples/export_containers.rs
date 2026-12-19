@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() {
     let usage = || -> ! {
         eprintln!("usage: export_containers GAME_DIR OUT_DIR [--compute K[,K...]] [--graphics K[,K...]]");
@@ -27,18 +30,15 @@ fn main() {
     if compute.is_empty() && graphics.is_empty() {
         usage();
     }
-    let rows = match pengvin_gpu::d3d12x::precompile::export_containers(
-        game.as_ref(),
-        out.as_ref(),
-        &compute,
-        &graphics,
-    ) {
-        Ok(rows) => rows,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
+    let rows = cli::or_exit(
+        pengvin_gpu::d3d12x::precompile::export_containers(
+            game.as_ref(),
+            out.as_ref(),
+            &compute,
+            &graphics,
+        ),
+        1,
+    );
     let mut missing = false;
     for (label, file) in rows {
         match file {

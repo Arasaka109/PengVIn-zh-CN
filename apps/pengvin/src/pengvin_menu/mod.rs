@@ -20,7 +20,7 @@ pub mod ultrawide;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use pengvin_loader::resolution::{self, Output};
+use pengvin_game::resolution::{self, Output, Upscaler};
 use pengvin_probe::Mutex;
 use std::time::Instant;
 
@@ -43,74 +43,39 @@ pub struct BootAppliedState {
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
-static BOOT_STATE: OnceLock<BootAppliedState> = OnceLock::new();
+struct Boot {
+    state: BootAppliedState,
+    mode: resolution::AppliedOutput,
+    scaling: resolution::Scaling,
+    capacity: Option<pengvin_game::pool_sizes::Capacity>,
+}
+
+static BOOT: OnceLock<Boot> = OnceLock::new();
 
 pub fn enabled() -> bool {
     crate::settings::get().title.menu
 }
 
 pub fn boot_state() -> Option<BootAppliedState> {
-    BOOT_STATE.get().copied()
+    BOOT.get().map(|b| b.state)
 }
 
-/// The title's own output sizes: a boot at one of these at 16:9 runs without the VI-Ultrawide patches.
-const STOCK_16_9: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+fn resize(w: u32, h: u32) -> Option<(&'static resolution::AppliedOutput, f64)> {
+    let boot = BOOT.get()?;
+    let hud = f64::from(config::hud_scale());
+    if !ultrawide::fits(boot.capacity, (w, h), ultrawide::running_scale(boot)) {
+        return None;
+    }
+    Some((&boot.mode, hud))
+}
 
-static IMAGE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Whether the title can move to `w`x`h` while it runs: within what the VI-Ultrawide patches allocated at boot,
-/// or between the title's own sizes when it booted without them.
 pub fn output_changes_live(w: u32, h: u32) -> bool {
-    match boot_state() {
-        Some(st) if st.use_vi_ultrawide => pengvin_loader::ultrawide::live_size_fits(w, h, config::hud_scale() as f64),
-        Some(st) if st.sized => resolution::live_output_fits(w, h),
-        Some(_) => STOCK_16_9.contains(&(w, h)),
-        None => false,
-    }
+    resize(w, h).is_some_and(|(mode, hud)| mode.fits(w, h, hud))
 }
 
-/// Readies the title's code for `w`x`h` before its settings change to it; false when it can't change live.
 pub fn apply_live_output(w: u32, h: u32) -> bool {
-    let base = IMAGE_BASE.load(std::sync::atomic::Ordering::Acquire);
-    match boot_state() {
-        Some(st) if st.use_vi_ultrawide && base != 0 => {
-            let aspect = config::aspect_ratio_value(config::aspect_ratio());
-            pengvin_loader::ultrawide::apply_live_size(base, w, h, aspect, config::hud_scale() as f64)
-        }
-        Some(st) if st.sized && base != 0 => resolution::apply_live_output(base, w, h),
-        _ => output_changes_live(w, h),
-    }
-}
-
-pub fn boot_render_scale() -> Option<f32> {
-    ultrawide::boot_render_scale()
-}
-
-pub fn apply_boot_ultrawide(image_base: usize, pool_min: Option<(u64, u64)>) -> bool {
-    IMAGE_BASE.store(image_base, std::sync::atomic::Ordering::Release);
-    let Some(st) = BOOT_STATE.get().copied() else {
-        return false;
-    };
-    if !st.use_vi_ultrawide {
-        return false;
-    }
-    let ok = pengvin_loader::ultrawide::apply_boot_patches(
-        image_base,
-        st.rx,
-        st.ry,
-        st.aspect_override,
-        config::hud_scale() as f64,
-        st.native_pool,
-        pool_min,
-    );
-    log(&format!(
-        "boot: pengvin_loader::ultrawide applied={ok} ({}x{}, hud={:.2}, native_pool={})",
-        st.rx,
-        st.ry,
-        config::hud_scale(),
-        st.native_pool
-    ));
-    ok
+    let aspect = config::aspect_ratio_value(config::aspect_ratio());
+    resize(w, h).is_some_and(|(mode, hud)| mode.apply(w, h, aspect, hud))
 }
 
 pub(crate) fn data_dir() -> PathBuf {
@@ -137,8 +102,8 @@ pub(crate) fn log(line: &str) {
 /// The backend this boot runs for the menu's `ups`: an FSR pick without FSR running is Native, since the menu's
 /// scale for anything but the title's own upscaler is 1.0 (`ultrawide::internal_scale`).
 fn booted_upscaler(ups: i32, fsr_active: bool) -> i32 {
-    let fsr = ups == gpu_caps::UpscalerBackend::Fsr3 as i32 || ups == gpu_caps::UpscalerBackend::Fsr4 as i32;
-    if fsr && !fsr_active { gpu_caps::UpscalerBackend::Native as i32 } else { ups }
+    let fsr = ups == Upscaler::Fsr3 as i32 || ups == Upscaler::Fsr4 as i32;
+    if fsr && !fsr_active { Upscaler::Off as i32 } else { ups }
 }
 
 fn menu_output(output: Option<Output>, aspect_override: Option<f32>) -> Option<(u32, u32)> {
@@ -167,7 +132,7 @@ fn menu_output(output: Option<Output>, aspect_override: Option<f32>) -> Option<(
     Some((rx, ry))
 }
 
-pub fn prepare_boot_output(data_dir: &Path) {
+pub fn resolve_output(data_dir: &Path, fsr_files: bool, shared: bool, scaling: resolution::Scaling) -> BootAppliedState {
     let _ = START_TIME.set(Instant::now());
     let _ = DATA_DIR.set(data_dir.to_path_buf());
     config::load();
@@ -181,13 +146,10 @@ pub fn prepare_boot_output(data_dir: &Path) {
 
     let ups = config::upscaler_backend();
     let qual = config::upscaler_quality();
-    let fsr_files = crate::settings::get().paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
-    let preset = display.fidelityfx().preset().filter(|_| fsr_files || display.upscaler == pengvin_loader::resolution::Upscaler::Xess);
-    let fsr_active = preset.is_some();
-    match preset {
+    match scaling.external {
         Some(preset) => log(&format!(
             "boot: Vulkan upscaler (method={}, quality={})",
-            gpu_caps::UpscalerBackend::from_i32(ups).name(),
+            gpu_caps::name(gpu_caps::upscaler(ups)),
             preset.name()
         )),
         None if display.fidelityfx().preset().is_some() => log(&format!(
@@ -197,15 +159,11 @@ pub fn prepare_boot_output(data_dir: &Path) {
         None => {}
     }
 
-    let is_stock_16_9 = STOCK_16_9.contains(&(rx, ry))
+    let is_stock_16_9 = resolution::MODES.contains(&(rx, ry))
         && aspect_override.is_none_or(|a| (a - (16.0 / 9.0)).abs() < 0.02);
     let use_vi_ultrawide = sized && !is_stock_16_9;
-    let booted = booted_upscaler(ups, fsr_active);
-    let builtin_scaled = booted == gpu_caps::UpscalerBackend::BuiltIn as i32
-        && ultrawide::internal_scale(booted, qual) < 1.0;
-    let native_pool = pengvin_hle::modules::fidelityfx::switching()
-        || (preset.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA)
-            && !builtin_scaled);
+    let booted = booted_upscaler(ups, scaling.external.is_some());
+    let native_pool = shared || scaling.scale() >= 1.0;
     log(&format!(
         "boot: {} -> {} (aspect={}, preset={}, native_pool={native_pool})",
         if use_vi_ultrawide { "VI-Ultrawide mode" } else { "stock 16:9 mode" },
@@ -213,7 +171,7 @@ pub fn prepare_boot_output(data_dir: &Path) {
         config::aspect_ratio_name(aspect_idx),
         config::output_res_name(res_preset)
     ));
-    let _ = BOOT_STATE.set(BootAppliedState {
+    BootAppliedState {
         upscaler: booted,
         fsr_missing: !fsr_files,
         quality: qual,
@@ -225,7 +183,7 @@ pub fn prepare_boot_output(data_dir: &Path) {
         use_vi_ultrawide,
         hud_scale: config::hud_scale(),
         native_pool,
-    });
+    }
 }
 
 pub fn install_graphics(image_base: usize) {
@@ -237,14 +195,19 @@ pub fn install_graphics(image_base: usize) {
     }
 }
 
-pub fn install(image_base: usize, data_dir: &Path) {
-    let _ = START_TIME.set(Instant::now());
-    let _ = DATA_DIR.set(data_dir.to_path_buf());
-    config::load();
+pub fn install(image_base: usize, mut state: BootAppliedState, output: resolution::AppliedOutput, scaling: resolution::Scaling, capacity: Option<pengvin_game::pool_sizes::Capacity>) {
+    state.sized = output.size.is_some();
+    (state.rx, state.ry) = output.size.unwrap_or_else(resolution::default_output);
+    state.use_vi_ultrawide = output.ultrawide();
+    state.upscaler = booted_upscaler(state.upscaler, scaling.external.is_some());
+    if let Some(preset) = scaling.external {
+        state.quality = shared::quality_index(preset);
+    }
+    let _ = BOOT.set(Boot { state, mode: output, scaling, capacity });
     engine::mark_engine_dirty(config::overrides());
     log(&format!(
         "pengvin-menu native (PengVIn fast) installing at image_base={image_base:#x}; data_dir={} ({})",
-        data_dir.display(),
+        data_dir().display(),
         config::summary()
     ));
     hook::install_at(image_base);
@@ -253,15 +216,15 @@ pub fn install(image_base: usize, data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpu_caps::UpscalerBackend as B;
+    use pengvin_game::resolution::Upscaler as B;
 
     #[test]
     fn the_backend_a_boot_records_renders_at_the_scale_that_runs() {
         let cases = [
-            ("FSR 4 without its files", B::Fsr4, false, B::Native),
-            ("FSR 3 without its files", B::Fsr3, false, B::Native),
+            ("FSR 4 without its files", B::Fsr4, false, B::Off),
+            ("FSR 3 without its files", B::Fsr3, false, B::Off),
             ("FSR 4 running", B::Fsr4, true, B::Fsr4),
-            ("the title's own", B::BuiltIn, false, B::BuiltIn),
+            ("the title's own", B::Title, false, B::Title),
         ];
         for (name, ups, fsr_active, want) in cases {
             let booted = booted_upscaler(ups as i32, fsr_active);

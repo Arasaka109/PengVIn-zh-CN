@@ -51,11 +51,7 @@ const PED_RECORD: usize = 0x20;
 const REC_MODEL_KEY: usize = 0x60;
 const PED_ENT: usize = 0x9C;
 
-mod nat {
-    pub const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A_64F3_8E2B_40A7;
-    pub const IS_SCREEN_FADED_OUT: u64 = 0x20D0_07B8_0AB8_D37F;
-    pub const IS_SCREEN_FADING_OUT: u64 = 0x1847_72FF_FD0C_6410;
-}
+use crate::nat;
 
 /// Save this long after the last change.
 /// Longest DOF list believed.
@@ -571,7 +567,7 @@ pub fn tick() {
     let is_blocked = blocked(base);
     let open = st.gate.update(is_blocked, now);
     let player_open = st.player_gate.update(is_blocked, now);
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = crate::target::status().copy;
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
     apply_saved_to_player(base, player, copy, player_open, now);
     let target = match bp::target(copy, player) {

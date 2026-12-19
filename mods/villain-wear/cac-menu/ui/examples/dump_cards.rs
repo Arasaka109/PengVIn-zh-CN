@@ -3,7 +3,7 @@
 use cac_core::{BaseTable, Catalog, Gender};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
     let mut c = Catalog::from_tsv(&std::fs::read_to_string(format!("{root}/catalog-kerosene.tsv")).unwrap()).unwrap();
     c.merge(Catalog::from_tsv(&std::fs::read_to_string(format!("{root}/catalog-menyoo.tsv")).unwrap()).unwrap());
     c.set_bases(BaseTable::from_tsv(&std::fs::read_to_string(format!("{root}/catalog-basemesh.tsv")).unwrap()).unwrap());

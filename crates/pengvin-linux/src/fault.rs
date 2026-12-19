@@ -330,25 +330,6 @@ const REGIONS: usize = 16;
 static REGION_TABLE: [[AtomicUsize; 3]; REGIONS] =
     [const { [const { AtomicUsize::new(0) }; 3] }; REGIONS];
 
-thread_local! {
-    static OWN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
-    static TOOK: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
-    static TRAPS: Cell<u64> = const { Cell::new(0) };
-}
-
-pub fn guard_thread(region: [usize; 3]) -> Result<[usize; 3], String> {
-    install()?;
-    Ok(OWN.replace(region))
-}
-
-pub fn took() -> [usize; 3] {
-    TOOK.replace([0; 3])
-}
-
-pub fn traps() -> u64 {
-    TRAPS.replace(0)
-}
-
 pub fn guard(start: usize, end: usize, exit: usize) -> Result<(), String> {
     install()?;
     let _held = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
@@ -389,28 +370,11 @@ fn regions() -> impl Iterator<Item = Region> {
 /// # Safety
 /// The kernel's arguments to a `SA_SIGINFO` handler.
 unsafe fn guarded(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
-    if sig == SIGTRAP {
-        // A breakpoint, not a single step or hardware breakpoint (`TRAP_TRACE` 2, `TRAP_HWBKPT` 4).
-        let at = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
-        let [start, end, _] = OWN.get();
-        let ours = start != 0 && info.si_code != 2 && info.si_code != 4 && (start..end).contains(&at.wrapping_sub(1));
-        if ours {
-            TRAPS.set(TRAPS.get() + 1);
-        }
-        return ours;
-    }
     if sig != SIGSEGV && sig != SIGBUS {
         return false;
     }
     let err = uc.uc_mcontext.gregs[libc::REG_ERR as usize] as usize;
     let at = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
-    let [start, end, exit] = OWN.get();
-    if start != 0 && (start..end).contains(&at) {
-        // SAFETY: a SIGSEGV or SIGBUS from the kernel carries its address.
-        TOOK.set([at, unsafe { info.si_addr() } as usize, err]);
-        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = exit as i64;
-        return true;
-    }
     match regions().find(|r| (r.start..r.end).contains(&at)) {
         Some(region) => {
             // A write fault on a watched page: `SEGV_ACCERR` (`SEGV`, mprotect) or `BUS_ADRERR`
@@ -523,6 +487,14 @@ core::arch::global_asm!(
     ".type pengvin_linux_guarded_write, @function",
     // rdi: to, rsi: from, rdx: byte count. Returns 1, or 0 from the exit after a fault.
     "pengvin_linux_guarded_write:",
+    "cmp rdx, 4",
+    "jne 4f",
+    "test dil, 3",
+    "jnz 4f",
+    "mov eax, dword ptr [rsi]",
+    "mov dword ptr [rdi], eax",
+    "jmp 3f",
+    "4:",
     "test rdx, rdx",
     "jz 3f",
     "2:",
@@ -600,7 +572,7 @@ fn register_guarded_regions() {
         pengvin_linux_guarded_write as *const () as usize,
         Ordering::Release,
     );
-    ASKED[Order::Guarded as usize].store(bits(&[SIGSEGV, SIGBUS, SIGTRAP]), Ordering::Release);
+    ASKED[Order::Guarded as usize].store(bits(&[SIGSEGV, SIGBUS]), Ordering::Release);
     CONSUMERS[Order::Guarded as usize].store(guarded as Consumer as usize, Ordering::Release);
 }
 
@@ -917,70 +889,6 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.signal(), Some(SIGSEGV), "{stderr}");
         assert!(stderr.contains("a fault inside the Watches"), "{stderr}");
-    }
-
-    core::arch::global_asm!(
-        ".text",
-        ".globl pengvin_linux_test_read_rdi",
-        ".hidden pengvin_linux_test_read_rdi",
-        "pengvin_linux_test_read_rdi:",
-        "mov rax, qword ptr [rdi]",
-        "ret",
-        ".globl pengvin_linux_test_read_rdi_exit",
-        ".hidden pengvin_linux_test_read_rdi_exit",
-        "pengvin_linux_test_read_rdi_exit:",
-        "mov rax, -1",
-        "ret",
-    );
-
-    unsafe extern "C" {
-        fn pengvin_linux_test_read_rdi(at: usize) -> u64;
-        fn pengvin_linux_test_read_rdi_exit();
-    }
-
-    fn read_rdi_region() -> [usize; 3] {
-        let start = pengvin_linux_test_read_rdi as *const () as usize;
-        let exit = pengvin_linux_test_read_rdi_exit as *const () as usize;
-        [start, exit, exit]
-    }
-
-    const THREAD_REGION: &str = "thread-region";
-
-    #[test]
-    fn a_thread_region_takes_its_own_threads_fault_only() {
-        let missing = 4096usize + 8;
-        let region = read_rdi_region();
-        if std::env::args().any(|a| a == THREAD_REGION) {
-            guard_thread(region).unwrap();
-            std::thread::spawn(move || {
-                // SAFETY: none: this fault is the test.
-                unsafe { pengvin_linux_test_read_rdi(missing) }
-            })
-            .join()
-            .unwrap();
-            unreachable!("the other thread's fault ends the process");
-        }
-        assert_eq!(guard_thread(region).unwrap(), [0; 3]);
-        let value = 0x1234_5678_9abc_def0u64;
-        for _ in 0..3 {
-            // SAFETY: a fault in the region resumes at its exit, which returns -1.
-            assert_eq!(unsafe { pengvin_linux_test_read_rdi(missing) }, u64::MAX);
-            let [rip, addr, err] = took();
-            assert_eq!((rip, addr), (region[0], missing));
-            assert_eq!(err & 2, 0, "a read");
-            assert_eq!(took(), [0; 3], "took is taken once");
-            // SAFETY: a readable address.
-            assert_eq!(unsafe { pengvin_linux_test_read_rdi(&raw const value as usize) }, value);
-            assert_eq!(took(), [0; 3]);
-        }
-        assert_eq!(guard_thread([0; 3]).unwrap(), region);
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "fault::tests::a_thread_region_takes_its_own_threads_fault_only", "--nocapture", "--test-threads=1", THREAD_REGION])
-            .output()
-            .unwrap();
-        use std::os::unix::process::ExitStatusExt;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.signal(), Some(SIGSEGV), "{stderr}");
     }
 
     #[test]

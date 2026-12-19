@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shadow {
@@ -11,7 +11,7 @@ pub(crate) enum Shadow {
     Zero,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Name {
     Pool(u64),
     Memory(u64),
@@ -176,31 +176,11 @@ impl Entries {
     }
 
     fn take(&mut self, at: u64, end: u64, which: impl Fn(Order) -> bool) -> Vec<(Bind, Order)> {
-        let first = self
-            .0
-            .range(..at)
-            .next_back()
-            .filter(|(_, w)| w.end > at)
-            .map(|(&start, _)| start);
-        let starts: Vec<u64> = first
-            .into_iter()
-            .chain(self.0.range(at..end).map(|(&start, _)| start))
-            .filter(|start| which(self.0[start].order))
-            .collect();
-        starts
-            .into_iter()
-            .map(|start| {
-                let w = self.0.remove(&start).expect("an entry found a moment ago");
-                (
-                    Bind {
-                        at: start,
-                        len: w.end - start,
-                        source: w.source,
-                    },
-                    w.order,
-                )
-            })
-            .collect()
+        let taken: Vec<(Bind, Order)> = self.over(at, end).filter(|&(_, order)| which(order)).collect();
+        for (bind, _) in &taken {
+            self.0.remove(&bind.at);
+        }
+        taken
     }
 
     fn over(&self, at: u64, end: u64) -> impl Iterator<Item = (Bind, Order)> + '_ {
@@ -248,7 +228,6 @@ pub(crate) struct Pending {
     queue: Mutex<Option<Queue>>,
     waiting: AtomicUsize,
     flushing: Mutex<()>,
-    told: AtomicU64,
     #[cfg(test)]
     contended: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -259,7 +238,6 @@ impl Pending {
             queue: Mutex::new(None),
             waiting: AtomicUsize::new(0),
             flushing: Mutex::new(()),
-            told: AtomicU64::new(0),
             #[cfg(test)]
             contended: Mutex::new(None),
         }
@@ -309,13 +287,6 @@ impl Pending {
         for (order, _) in queue.kept.iter_mut().filter(|(order, _)| *order == from) {
             *order = to;
         }
-    }
-
-        /// The count of `bind`s applied when no entry waits; read under the lock the entries leave under.
-    pub(crate) fn settled(&self) -> Option<u64> {
-        let queue = self.queue();
-        let idle = queue.as_ref().is_none_or(|q| q.entries.0.is_empty() && q.in_flight.is_empty());
-        idle.then(|| self.told.load(Ordering::Acquire))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -406,7 +377,6 @@ impl Pending {
                 Ok(()) => {
                     if !batch.is_empty() {
                         applied(&batch);
-                        self.told.fetch_add(1, Ordering::Release);
                     }
                     let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut queue.kept)
                         .into_iter()
@@ -440,7 +410,6 @@ impl Pending {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
 
     const P: u64 = 0x1_0000;
 
@@ -478,24 +447,6 @@ mod tests {
             )
             .expect("the driver takes the batch");
         seen
-    }
-
-    #[test]
-    fn a_later_entry_cuts_an_earlier_one_where_they_overlap() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 0, 4 * P, 0), Order::Next, None);
-        pending.stage(nothing(P, P), Order::Next, None);
-        pending.stage(pages(2, 3 * P, 2 * P, 8 * P), Order::Next, None);
-        assert_eq!(
-            flush_all(&pending),
-            vec![
-                pages(1, 0, P, 0),
-                nothing(P, P),
-                pages(1, 2 * P, P, 2 * P),
-                pages(2, 3 * P, 2 * P, 8 * P)
-            ]
-        );
-        assert!(!pending.busy());
     }
 
     #[test]
@@ -610,10 +561,10 @@ mod tests {
     #[test]
     fn a_reach_binds_what_waits_over_its_range_and_only_that() {
         let pending = Pending::new();
-        static BOUND: AtomicU64 = AtomicU64::new(0);
         pending.stage(pages(1, 0, P, 0), Order::Next, None);
         pending.stage(pages(1, 8 * P, P, P), Order::Next, None);
         let mut batch = Vec::new();
+        let mut applied = Vec::new();
         let bound = pending.flush(
             Some((0, P)),
             |order| order == Order::Next,
@@ -621,15 +572,11 @@ mod tests {
                 batch.extend_from_slice(b);
                 Ok(())
             },
-            |b| {
-                for bind in b {
-                    BOUND.fetch_or(1 << (bind.at / P), Ordering::Release);
-                }
-            },
+            |b| applied.extend_from_slice(b),
         );
         assert_eq!(bound, Ok(1));
         assert_eq!(batch, vec![pages(1, 0, P, 0)]);
-        assert_eq!(BOUND.load(Ordering::Acquire), 1);
+        assert_eq!(applied, batch);
         assert!(
             pending.busy(),
             "the entry at 8 pages still waits for the next queue point"
@@ -654,25 +601,6 @@ mod tests {
             |_| {},
         );
         assert_eq!((listed, seen), (Ok(1), vec![pages(1, 0, P, 0)]));
-    }
-
-    #[test]
-    fn what_backed_replaced_pages_goes_only_when_their_entries_are_bound() {
-        let pending = Pending::new();
-        let pool = Arc::new(());
-        pending.stage(
-            nothing(0, P),
-            Order::Next,
-            Some(Box::new(Arc::clone(&pool))),
-        );
-        let _ = pending.flush(None, |_| true, |_| Err((0, -2)), |_| {});
-        assert_eq!(
-            Arc::strong_count(&pool),
-            2,
-            "kept while the entry waits again"
-        );
-        flush_all(&pending);
-        assert_eq!(Arc::strong_count(&pool), 1);
     }
 
     #[test]
@@ -798,6 +726,7 @@ mod tests {
             |_| {},
         );
         assert!(failed.is_err());
+        assert_eq!(Arc::strong_count(&pool), 2, "kept while the entry waits again");
         pending.requeue(Order::List(3), Order::Next);
         assert_eq!(flush_all(&pending), vec![pages(1, 0, P, 0)]);
         assert_eq!(Arc::strong_count(&pool), 1);

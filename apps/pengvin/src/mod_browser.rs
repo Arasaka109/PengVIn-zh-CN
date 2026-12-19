@@ -849,14 +849,6 @@ pub fn dependents_of_cached(
     found
 }
 
-/// Lists every mod that requires the mod of the entry `target`, along with whether it is installed.
-#[cfg(test)]
-pub fn dependents_of(catalog: &Catalog, target: &str, mods_root: &Path) -> Vec<DependentInfo> {
-    let statuses = scan_statuses(catalog, mods_root);
-    dependents_of_cached(catalog, target, &statuses)
-}
-
-/// Fetches the live catalog from `source`.
 pub fn fetch_catalog(source: SourceKind) -> Result<CatalogSnapshot> {
     match source {
         SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
@@ -2299,7 +2291,7 @@ pub fn install_mod(
     }
 
     for id in &plan.enable_ids {
-        pengvin_loader::mods::save_enabled_override(mods_root, id, true)
+        pengvin_runtime::mods::save_enabled_override(mods_root, id, true)
             .with_context(|| format!("enabling {id}"))?;
     }
 
@@ -2324,7 +2316,7 @@ pub fn update_mod(
     let kept_off = kept_off(&snapshot.catalog, target, mods_root)?;
     let names = install_mod(snapshot, target, mods_root, mode, on_progress)?;
     for id in kept_off {
-        pengvin_loader::mods::save_enabled_override(mods_root, &id, false).with_context(|| format!("switching {id} off"))?;
+        pengvin_runtime::mods::save_enabled_override(mods_root, &id, false).with_context(|| format!("switching {id} off"))?;
     }
     Ok(names)
 }
@@ -2332,7 +2324,7 @@ pub fn update_mod(
 /// The mods [`update_mod`] leaves switched off after installing the entry `target` in `mods_root`:
 /// with it switched off, it and each mod it needs that is there switched off.
 fn kept_off(catalog: &Catalog, target: &str, mods_root: &Path) -> Result<Vec<String>> {
-    let switched_on = |id: &str| pengvin_loader::mods::switched_on(mods_root, id);
+    let switched_on = |id: &str| pengvin_runtime::mods::switched_on(mods_root, id);
     if switched_on(key_id(target)) {
         return Ok(Vec::new());
     }
@@ -2375,7 +2367,7 @@ pub fn remove_mod(mods_root: &Path, id: &str) -> Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err).with_context(|| folder.display().to_string()),
     }
-    let _ = pengvin_loader::mods::save_enabled_override(mods_root, id, false);
+    let _ = pengvin_runtime::mods::save_enabled_override(mods_root, id, false);
     Ok(())
 }
 
@@ -2562,11 +2554,11 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let palmshift = catalog.get("palmshift").unwrap();
             fake_install(tmp.path(), palmshift, &palmshift.source_tree, "0.1.0");
-            pengvin_loader::mods::save_enabled_override(tmp.path(), "palmshift", palmshift_on).unwrap();
+            pengvin_runtime::mods::save_enabled_override(tmp.path(), "palmshift", palmshift_on).unwrap();
             if vise_there {
                 let vise = catalog.get("vise").unwrap();
                 fake_install(tmp.path(), vise, &vise.source_tree, "1.0.0");
-                pengvin_loader::mods::save_enabled_override(tmp.path(), "vise", vise_on).unwrap();
+                pengvin_runtime::mods::save_enabled_override(tmp.path(), "vise", vise_on).unwrap();
             }
             let got = kept_off(&catalog, "palmshift", tmp.path()).unwrap();
             assert_eq!(got, want, "Palmshift on {palmshift_on}, VISE there {vise_there}, on {vise_on}");
@@ -2647,7 +2639,7 @@ mod tests {
         // Palmshift needs VISE whichever source either comes from: one dependent per mod, picked
         // from the same source as the VISE asked about.
         let dependents = |target: &str| -> Vec<(String, String)> {
-            dependents_of(catalog, target, tmp.path()).into_iter().map(|info| (info.key, info.id)).collect()
+            dependents_of_cached(catalog, target, &scan_statuses(catalog, tmp.path())).into_iter().map(|info| (info.key, info.id)).collect()
         };
         assert_eq!(dependents("vise"), [("palmshift".to_owned(), "palmshift".to_owned())]);
         assert_eq!(dependents(&on_branch("vise")), [(on_branch("palmshift"), "palmshift".to_owned())]);
@@ -2740,7 +2732,7 @@ mod tests {
         );
 
         fake_install(tmp.path(), palmshift, &palmshift.source_tree, "0.1.1");
-        let deps = dependents_of(&catalog, "vise", tmp.path());
+        let deps = dependents_of_cached(&catalog, "vise", &scan_statuses(&catalog, tmp.path()));
         assert_eq!(deps, vec![DependentInfo { key: "palmshift".into(), id: "palmshift".into(), name: "Palmshift".into(), installed: true }]);
     }
 
@@ -2873,7 +2865,7 @@ mod tests {
         let synthesized = fs::read_to_string(mods_root.join("community-addon/mod.toml")).unwrap();
         assert!(synthesized.contains("libcommunity_addon.so"));
         assert!(synthesized.contains("palmshift"));
-        let discovered = pengvin_loader::mods::discover_packages(&mods_root);
+        let discovered = pengvin_runtime::mods::discover_packages(&mods_root);
         let ids: Vec<&str> = discovered.all.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"community-addon"), "loader must parse synthesized mod.toml: {ids:?}");
 

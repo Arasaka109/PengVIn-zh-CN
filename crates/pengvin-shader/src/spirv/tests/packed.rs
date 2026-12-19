@@ -1,44 +1,29 @@
 use std::collections::HashMap;
 
-use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
+use crate::gfx10::exec::Program;
 use crate::harness::asm::{Arg, Mods, assemble, program};
 
-use super::super::{ShaderOptions, ShaderStage, translate_gfx10_to_spirv};
-use super::{assert_spirv_valid, eval_spirv_lane0_traced};
+use super::{Words, checked, console, eval_spirv_lane0_traced, v_mov};
 
 const OUT: u64 = 0x2000_0000;
 const DST: u8 = 8;
 
 fn body(name: &str, srcs: &[Arg], v: [u32; 3], mods: Mods) -> Vec<Vec<u32>> {
-    let mov = |dst: u8, value: u32| assemble("v_mov_b32", Some(Arg::V(dst)), &[Arg::Lit(value)], Mods::default()).unwrap();
-    vec![mov(2, v[0]), mov(3, v[1]), mov(DST, v[2]), assemble(name, Some(Arg::V(DST)), srcs, mods).unwrap()]
+    vec![v_mov(2, v[0]), v_mov(3, v[1]), v_mov(DST, v[2]), assemble(name, Some(Arg::V(DST)), srcs, mods).unwrap()]
 }
 
 fn interpreted(body: &[Vec<u32>]) -> u32 {
-    struct Nothing;
-    impl Host for Nothing {
-        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-            false
-        }
-    }
-    let code = Program::new(&program(body), false).unwrap();
-    let mut wave = Wave::new(0);
-    wave.s[usize::from(EXEC)] = u32::MAX;
-    let mut host = Nothing;
-    let mut machine = Machine::new(&code, wave, &mut host);
-    machine.run().unwrap();
-    machine.wave.v[usize::from(DST)][0]
+    console(&Program::new(&program(body), false).unwrap(), &mut Words(&[]), |_| {}).v[usize::from(DST)][0]
 }
 
 fn translated(body: &[Vec<u32>]) -> u32 {
     let mut words = body.to_vec();
-    words.push(assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-    words.push(assemble("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(0)], Mods::default()).unwrap());
+    words.push(v_mov(0, OUT as u32));
+    words.push(v_mov(1, 0));
     // global_store_dword v[0:1], v(DST), off
     words.push(vec![0xDC70_8000, 0x007D_0000 | u32::from(DST) << 8]);
-    let options = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], ..ShaderOptions::default() };
-    let compiled = translate_gfx10_to_spirv(&program(&words), &options).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    let options = super::single_wave32();
+    let compiled = checked(&program(&words), &options);
     let mut mem = HashMap::from([(OUT, 0xdead_beef)]);
     let undefined = eval_spirv_lane0_traced(&compiled.words, &mut mem);
     assert!(!(0..4).any(|b| undefined.contains(&(OUT + b))), "the result is the host's to pick");

@@ -12,13 +12,14 @@
 //! temporary file and rename before the first game write and at every state change), the optional item list
 //! (`probe_e0_items`, default `villain-wear-probe-items.txt`; the built-in list is used without it).
 
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cac_core::gate_signals::GateSignals;
-use cac_core::{decode_position, Game, RawSignals};
+use cac_core::RawSignals;
 
 use crate::live::{LiveGame, ProcMem, Wire};
 use crate::wears::probe_calls;
@@ -69,16 +70,10 @@ pub(crate) fn emit_ext(ev: &str, kv: &[(&str, String)]) {
     emit(ev, kv);
 }
 
-/// Whether `emit` would still send a line (the writer runs and the line budget is not spent). Callers whose detail
-/// text costs a format ask this first (`emit_lazy`).
-fn line_wanted(lines_so_far: usize, writer_running: bool) -> bool {
-    writer_running && lines_so_far <= MAX_LINES
-}
-
 /// `emit_ext(&format!("{prefix}{what}"), [("detail", detail())])`, where neither string is built when the line would
 /// be dropped (no writer, or the budget is spent).
 pub(crate) fn emit_lazy(prefix: &str, what: &str, detail: impl FnOnce() -> String) {
-    if !line_wanted(LINES.load(Relaxed), TX.get().is_some()) {
+    if TX.get().is_none() || LINES.load(Relaxed) > MAX_LINES {
         return;
     }
     emit(&format!("{prefix}{what}"), &[("detail", detail())]);
@@ -100,20 +95,7 @@ fn emit(ev: &str, kv: &[(&str, String)]) {
 }
 
 fn start_writer() -> bool {
-    let (tx, rx) = channel::<String>();
-    let spawned = std::thread::Builder::new().name("villain-wear-probe-log".into()).spawn(move || {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            while let Ok(first) = rx.recv() {
-                let mut batch = vec![first];
-                while let Ok(more) = rx.try_recv() {
-                    batch.push(more);
-                }
-                crate::append_beside(LOG_FILE, &batch);
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }));
-    });
-    spawned.is_ok() && TX.set(tx).is_ok()
+    crate::spawn_appender("villain-wear-probe-log", LOG_FILE, Duration::from_millis(100)).is_some_and(|tx| TX.set(tx).is_ok())
 }
 
 fn yn(b: bool) -> String {
@@ -132,6 +114,68 @@ fn fit_text(v: Option<bool>) -> String {
 fn lookup_call(base: usize, mtype: u8, item: u32) -> Result<u64, guard::Fault> {
     // the prologue at this RVA was checked in `configure`; the routine only reads the per-type table
     guard::guarded(|| probe_calls::lookup(base, mtype, item))
+}
+
+fn record_fits(record: u64) -> bool {
+    record > 0x1_0000
+}
+
+fn title_lookup(base: usize, lookup_ok: &mut bool, fault: &str, mtype: u8, item: u32) -> FitAnswer {
+    if !*lookup_ok {
+        return Ok(None);
+    }
+    match lookup_call(base, mtype, item) {
+        Ok(v) => Ok(Some(record_fits(v))),
+        Err(f) => {
+            *lookup_ok = false;
+            emit(fault, &[("call", "metaped_lookup_item".into()), ("code", hex32(f.code)), ("at", hex64(f.address as u64))]);
+            Err(())
+        }
+    }
+}
+
+struct PlayerTick {
+    read: PlayerRead,
+    worn: Result<(Vec<WornSlot>, u32), &'static str>,
+}
+
+impl PlayerTick {
+    fn slots(&self) -> Option<&Vec<WornSlot>> {
+        self.worn.as_ref().ok().map(|(w, _)| w)
+    }
+
+    fn items(&self) -> Option<Vec<u32>> {
+        self.slots().map(|w| items_of(w))
+    }
+}
+
+struct Sight {
+    base: usize,
+    player: OnceCell<PlayerTick>,
+    save: OnceCell<SaveSig>,
+    world: OnceCell<(Option<u8>, Option<u64>)>,
+}
+
+impl Sight {
+    fn new(base: usize) -> Sight {
+        Sight { base, player: OnceCell::new(), save: OnceCell::new(), world: OnceCell::new() }
+    }
+
+    fn player(&self) -> &PlayerTick {
+        self.player.get_or_init(|| {
+            let read = read_player(&ProcMem, self.base);
+            let worn = read.meta.ok_or("no_metaped").and_then(|m| read_worn(&ProcMem, m));
+            PlayerTick { read, worn }
+        })
+    }
+
+    fn save(&self) -> SaveSig {
+        *self.save.get_or_init(|| SaveSig::read(&ProcMem, self.base))
+    }
+
+    fn world(&self) -> (Option<u8>, Option<u64>) {
+        *self.world.get_or_init(|| (mem::u8(self.base + GAME_PAUSED_BYTE), mem::u64(self.base + VEHICLE_PTR)))
+    }
 }
 
 struct Round {
@@ -193,8 +237,6 @@ struct Probe {
     scene: Option<Scene>,
     /// The wardrobe takeover (probe_takeover): dresses the stand-in the scene watcher finds, never the player.
     takeover: Option<Takeover>,
-    /// A takeover picture is due on the next tick.
-    cap_takeover_due: bool,
 }
 
 /// One same-model, non-player ped as last logged.
@@ -327,11 +369,11 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
         return;
     }
 
-    let mut read = |rva: usize, out: &mut [u8]| mem::bytes(base + rva, out);
-    let bad = prologue_mismatches(&mut read, true, false);
-    let bad_force = prologue_mismatches(&mut read, true, true);
-    let lookup_ok = !bad.contains(&"metaped_lookup_item");
-    emit("prologues", &[("ok", yn(bad_force.is_empty())), ("mismatch", if bad_force.is_empty() { "-".into() } else { bad_force.join(",") })]);
+    let mismatch = prologue_mismatches(&mut |rva: usize, out: &mut [u8]| mem::bytes(base + rva, out));
+    let bad = mismatch.iter().any(|p| !p.force_only);
+    let bad_force = mismatch.iter().any(|p| p.force_only);
+    let lookup_ok = !mismatch.iter().any(|p| p.rva == FN_LOOKUP);
+    emit("prologues", &[("ok", yn(mismatch.is_empty())), ("mismatch", if mismatch.is_empty() { "-".into() } else { mismatch.iter().map(|p| p.name).collect::<Vec<_>>().join(",") })]);
 
     // the item list
     let (mut items, iw, source) = match crate::read_beside(&cfg.items_file, MAX_ITEMS_BYTES) {
@@ -353,28 +395,27 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
     // the journal a previous run left
     let journal_ok = crate::beside(JOURNAL_FILE).is_some();
     let left = match crate::read_beside(JOURNAL_FILE, 1024 * 1024) {
-        Some(Ok(t)) => Some(t),
-        Some(Err(e)) => Some(format!("unreadable: {e}")),
+        Some(Ok(t)) => Some(Journal::parse(&t)),
+        Some(Err(e)) => Some(Err(format!("unreadable: {e}"))),
         None => None,
     };
-    let left_journal = left.as_deref().and_then(|t| Journal::parse(t).ok());
-    if let Some(t) = left.as_deref() {
-        match Journal::parse(t) {
-            Ok(j) => emit("journal_found", &[("state", j.state.name().into()), ("hat", hex32(j.hat)), ("ped", hex64(j.ped)), ("snapshot_items", j.snapshot.len().to_string())]),
-            Err(e) => emit("journal_found", &[("state", "unreadable".into()), ("why", e)]),
-        }
+    match &left {
+        Some(Ok(j)) => emit("journal_found", &[("state", j.state.name().into()), ("hat", hex32(j.hat)), ("ped", hex64(j.ped)), ("snapshot_items", j.snapshot.len().to_string())]),
+        Some(Err(e)) => emit("journal_found", &[("state", "unreadable".into()), ("why", e.clone())]),
+        None => {}
     }
+    let left_journal = left.as_ref().and_then(|l| l.as_ref().ok());
 
     let mut hat = None;
     if cfg.hat {
         let refuse = if cfg.hat_item.is_none() {
             Some("no_probe_hat_item".into())
-        } else if !bad.is_empty() {
+        } else if bad {
             Some("prologue_mismatch".into())
         } else if !journal_ok {
             Some("no_journal_path".into())
         } else {
-            journal_blocks(left.as_deref())
+            journal_blocks(left.as_ref())
         };
         match (refuse, cfg.plan()) {
             (None, Some(plan)) => {
@@ -388,7 +429,7 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
     if cfg.force_save {
         if hat.is_none() {
             emit("refuse", &[("what", "force_save".into()), ("reason", "hat_not_armed".into())]);
-        } else if bad_force.len() > bad.len() {
+        } else if bad_force {
             emit("refuse", &[("what", "force_save".into()), ("reason", "prologue_mismatch".into())]);
         } else {
             emit("force_save_armed", &[("delay_s", cfg.force_delay_s.to_string()), ("wait_s", cfg.force_wait_s.to_string()), ("timeout_s", cfg.force_timeout_s.to_string())]);
@@ -399,7 +440,7 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
         emit("idle", &[("reason", "nothing_left_to_run".into())]);
         return;
     }
-    let round_stage = if cfg.hat_item.is_none() && left_journal.as_ref().is_some_and(|j| j.state == JState::Held) { "B2" } else { "round" };
+    let round_stage = if cfg.hat_item.is_none() && left_journal.is_some_and(|j| j.state == JState::Held) { "B2" } else { "round" };
     let watch_item = cfg.hat_item.or(left_journal.map(|j| j.hat));
     let e0 = cfg.e0.then(|| E0 {
         next_frame: 1,
@@ -422,7 +463,7 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
             Some("probe_scene_off")
         } else if hat.is_some() {
             Some("probe_hat_on")
-        } else if !bad.is_empty() {
+        } else if bad {
             Some("prologue_mismatch")
         } else {
             None
@@ -432,7 +473,6 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
                 emit("takeover_armed", &[("items", cfg.takeover_items.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(",")), ("cycle_s", cfg.takeover_cycle_s.to_string()), ("radius_m", TAKEOVER_RADIUS_M.to_string())]);
                 let mut t = Takeover::new(cfg.takeover_items.clone(), cfg.takeover_cycle_s, cfg.resident_s);
                 t.set_catalog(Box::new(crate::catalog_category));
-                t.set_auto_hide(cfg.auto_hide);
                 t.set_hat_hair(Box::new(crate::has_hat_hair)); // villain-wear-styles.tsv (findings/CS-wear-styles.md)
                 t.set_place(Box::new(crate::parlor::place_word)); // the Mandy parlor copy's bikini piece over a tattoo
                 takeover = Some(t);
@@ -441,20 +481,17 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
         }
     }
     let writes = hat.is_some() || takeover.is_some();
+    let armed = [("e0", yn(e0.is_some())), ("hat", yn(hat.is_some())), ("scene", yn(scene_on)), ("takeover", yn(takeover.is_some()))];
     let game = LiveGame::wired(Wire { base, ped: 0, ent: 0, mtype: 0, request_flag: cfg.request_flag, lod: cfg.lod, writes });
-    let probe = Probe { base, cfg, items, frame: 0, lookup_ok, signals: GateSignals::new(), e0, hat, game, journal_ok, watch_item, logged_key: None, hat_beat_ms: 0, hat_done_logged: false, cap_dir: None, cap_hold_at: None, cap_hold_shots: 0, sig: None, sig_logged_ms: 0, force, force_wait: None, last_gate: Some("not_sampled"), round_stage, scene: scene_on.then(Scene::default), takeover, cap_takeover_due: false };
+    let probe = Probe { base, cfg, items, frame: 0, lookup_ok, signals: GateSignals::new(), e0, hat, game, journal_ok, watch_item, logged_key: None, hat_beat_ms: 0, hat_done_logged: false, cap_dir: None, cap_hold_at: None, cap_hold_shots: 0, sig: None, sig_logged_ms: 0, force, force_wait: None, last_gate: Some("not_sampled"), round_stage, scene: scene_on.then(Scene::default), takeover };
     match STATE.lock() {
         Ok(mut s) => {
             *s = Some(probe);
             ON.store(true, Relaxed);
-            emit("armed", &[("e0", yn(cfg_e0(&s))), ("hat", yn(s.as_ref().is_some_and(|p| p.hat.is_some()))), ("scene", yn(s.as_ref().is_some_and(|p| p.scene.is_some()))), ("takeover", yn(s.as_ref().is_some_and(|p| p.takeover.is_some())))]);
+            emit("armed", &armed);
         }
         Err(_) => emit("refuse", &[("what", "all".into()), ("reason", "state_lock_poisoned".into())]),
     }
-}
-
-fn cfg_e0(s: &Option<Probe>) -> bool {
-    s.as_ref().is_some_and(|p| p.e0.is_some())
 }
 
 /// The frame hook found `tick` faulting or panicking outside the per-call guards: the probes stop for the session.
@@ -489,14 +526,15 @@ pub fn tick() {
     let Some(p) = guard.as_mut() else { return };
     p.frame += 1;
     FRAME.store(p.frame, Relaxed);
+    let sight = Sight::new(p.base);
     if p.e0.as_ref().is_some_and(|e| !e.done) {
-        e0_frame(p);
+        e0_frame(p, &sight);
     }
     if p.hat.is_some() || p.round_stage == "B2" || p.scene.is_some() {
-        save_sig_frame(p, "change");
+        save_sig_frame(p, &sight);
     }
     if p.force.as_ref().is_some_and(|f| !f.done()) {
-        force_frame(p);
+        force_frame(p, &sight);
     }
     let every = match p.hat.as_ref() {
         Some(h) if h.done() => 0,
@@ -505,9 +543,9 @@ pub fn tick() {
         None => 0,
     };
     if every != 0 && p.frame % every == 0 {
-        hat_frame(p);
+        hat_frame(p, &sight);
     }
-    let scene_tick = p.scene.is_some() && scene_frame(p);
+    let scene_tick = p.scene.is_some() && scene_frame(p, &sight);
     if p.takeover.is_some() && p.scene.is_some() {
         let now = now_ms();
         let fast = !scene_tick
@@ -519,7 +557,7 @@ pub fn tick() {
             );
         if scene_tick || fast {
             TAKEOVER_LAST_MS.store(now, Relaxed);
-            takeover_frame(p, scene_tick);
+            takeover_frame(p, scene_tick, &sight);
         }
     }
     let e0_over = p.e0.as_ref().is_none_or(|e| e.done) && p.scene.is_none();
@@ -532,7 +570,7 @@ pub fn tick() {
 
 // ------------------------------------------------------------------------------------------------ E0
 
-fn e0_frame(p: &mut Probe) {
+fn e0_frame(p: &mut Probe, sight: &Sight) {
     let base = p.base;
     let frame = p.frame;
     let every = u64::from(p.cfg.e0_every);
@@ -543,7 +581,8 @@ fn e0_frame(p: &mut Probe) {
         if frame < e.next_frame {
             return;
         }
-        let pr = read_player(&ProcMem, base);
+        let pt = sight.player();
+        let pr = &pt.read;
         if pr.ped == 0 {
             let why = pr.error.unwrap_or("no_player");
             if e.last_skip != Some(why) {
@@ -570,19 +609,17 @@ fn e0_frame(p: &mut Probe) {
         }
         e.last_skip = None;
         let n = e.rounds + 1;
-        let (worn, skipped, worn_err) = match pr.meta.map(|m| read_worn(&ProcMem, m)) {
-            Some(Ok((w, s))) => (Some(w), s, "-"),
-            Some(Err(er)) => (None, 0, er),
-            None => (None, 0, "no_metaped"),
+        let (worn, skipped, worn_err) = match &pt.worn {
+            Ok((w, s)) => (Some(w), *s, "-"),
+            Err(er) => (None, 0, *er),
         };
         let mut inv_head = vec![0u8; 0x40];
         let inv_ok = pr.inv.is_some_and(|i| mem::bytes(i, &mut inv_head));
         if !inv_ok {
             inv_head.clear();
         }
-        let watch_present = watch.and_then(|h| worn.as_ref().map(|w| w.iter().any(|s| s.item == h)));
-        let pause = mem::u8(base + GAME_PAUSED_BYTE);
-        let vehicle = mem::u64(base + VEHICLE_PTR);
+        let watch_present = watch.and_then(|h| worn.map(|w| w.iter().any(|s| s.item == h)));
+        let (pause, vehicle) = sight.world();
         emit(
             "e0_round",
             &[
@@ -595,7 +632,7 @@ fn e0_frame(p: &mut Probe) {
                 ("marker", pr.marker.map_or("unreadable".into(), hex32)),
                 ("type", pr.mtype.map_or("unknown".into(), |t| t.to_string())),
                 ("meta", opt_hex(pr.meta.map(|m| m as u64))),
-                ("worn_count", worn.as_ref().map_or("unreadable".into(), |w| w.len().to_string())),
+                ("worn_count", worn.map_or("unreadable".into(), |w| w.len().to_string())),
                 ("worn_skipped", skipped.to_string()),
                 ("worn_error", worn_err.into()),
                 ("inv", opt_hex(pr.inv.map(|i| i as u64))),
@@ -609,14 +646,14 @@ fn e0_frame(p: &mut Probe) {
                 ("error", pr.error.unwrap_or("-").into()),
             ],
         );
-        let items = worn.as_ref().map(|w| items_of(w)).unwrap_or_default();
-        let sig = SaveSig::read(&ProcMem, base);
+        let items = pt.items().unwrap_or_default();
+        let sig = sight.save();
         emit("save_sig", &[vec![("reason", "round".to_string()), ("round", n.to_string())], sig.fields()].concat());
         if let (Some(h), Some(inv)) = (watch, pr.inv) {
             ownership_line(inv, &items, p.round_stage, h, Some(n), watch_present);
         }
         let worn_changed = e.prev.as_ref().is_none_or(|pv| pv.worn != items);
-        if let (Some(w), true) = (worn.as_ref(), worn_changed) {
+        if let (Some(w), true) = (worn, worn_changed) {
             for s in w {
                 emit("e0_worn", &[("round", n.to_string()), ("i", s.index.to_string()), ("item", hex32(s.item)), ("cat", hex32(s.cat)), ("words", item_list(&s.words))]);
             }
@@ -659,7 +696,7 @@ fn e0_frame(p: &mut Probe) {
                     r.disagree += 1;
                 }
             }
-            fits[t as usize] = called.map(|c| c > 0x1_0000);
+            fits[t as usize] = called.map(record_fits);
             if fits[t as usize] == Some(true) {
                 r.fit_yes[t as usize] += 1;
             }
@@ -751,7 +788,7 @@ fn e0_frame(p: &mut Probe) {
 struct DllEnv<'a> {
     game: &'a mut LiveGame,
     journal_ok: bool,
-    base: usize,
+    player: &'a PlayerTick,
 }
 
 impl HatEnv for DllEnv<'_> {
@@ -765,10 +802,8 @@ impl HatEnv for DllEnv<'_> {
         emit(ev, kv);
     }
     fn ownership(&mut self, stage: &str, item: u32) {
-        let pr = read_player(&ProcMem, self.base);
-        let worn = pr.meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| items_of(&w)).unwrap_or_default();
-        match pr.inv {
-            Some(inv) => ownership_line(inv, &worn, stage, item, None, None),
+        match self.player.read.inv {
+            Some(inv) => ownership_line(inv, &self.player.items().unwrap_or_default(), stage, item, None, None),
             None => emit("owned", &[("stage", stage.into()), ("item", hex32(item)), ("owned", "unknown".into()), ("owned_guess", "none".into()), ("why", "inventory_unreadable".into())]),
         }
     }
@@ -805,14 +840,14 @@ fn ownership_line(inv: usize, worn: &[u32], stage: &str, item: u32, round: Optio
     );
 }
 
-/// Logs the save signals when they changed since the last line (`reason` = change).
-fn save_sig_frame(p: &mut Probe, reason: &str) {
-    let sig = SaveSig::read(&ProcMem, p.base);
+/// Logs the save signals when they changed since the last line.
+fn save_sig_frame(p: &mut Probe, sight: &Sight) {
+    let sig = sight.save();
     let now = now_ms();
     // a save in progress (state != 0) or a forced save being watched: a line at least every SIG_HEARTBEAT_MS
     let live = sig.state.is_some_and(|s| s != 0) || p.force.as_ref().is_some_and(|f| f.watching());
     let reason = if p.sig != Some(sig) {
-        Some(reason)
+        Some("change")
     } else if live && now.saturating_sub(p.sig_logged_ms) >= SIG_HEARTBEAT_MS {
         Some("heartbeat")
     } else {
@@ -865,12 +900,12 @@ pub fn hook_result(result: &str, detail: &str) {
 }
 
 /// The one forced autosave: waits for the held hat, the gate, a free lock and clear signals, calls once, then watches.
-fn force_frame(p: &mut Probe) {
+fn force_frame(p: &mut Probe, sight: &Sight) {
     let base = p.base;
-    let sig = SaveSig::read(&ProcMem, base);
+    let sig = sight.save();
     let held = p.hat.as_ref().is_some_and(|h| h.holding_forever() && matches!(h.verdict(), Some(Verdict::Held { .. })));
     // the hat machine's gate (sampled every 30 frames in the hold) plus fresh pause and vehicle reads
-    let fresh = mem::u8(base + GAME_PAUSED_BYTE) == Some(0) && mem::u64(base + VEHICLE_PTR) == Some(0);
+    let fresh = sight.world() == (Some(0), Some(0));
     let gate_clear = p.last_gate.is_none() && fresh;
     let lock = mem::u64(base + SAVE_LOCK);
     let tid = game_thread_id(base);
@@ -932,30 +967,29 @@ fn force_frame(p: &mut Probe) {
                 ("state", sig.state.map_or("?".into(), |x| x.to_string())),
             ],
         );
-        if result == "saved" {
-            if let (Some(h), Some(inv)) = (p.watch_item, read_player(&ProcMem, base).inv) {
-                let pr = read_player(&ProcMem, base);
-                let worn = pr.meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| items_of(&w)).unwrap_or_default();
+        if let (true, Some(h)) = (result == "saved", p.watch_item) {
+            let pt = sight.player();
+            if let Some(inv) = pt.read.inv {
+                let worn = pt.items().unwrap_or_default();
                 ownership_line(inv, &worn, "after_save", h, None, Some(worn.contains(&h)));
             }
         }
     }
 }
 
-fn hat_frame(p: &mut Probe) {
+fn hat_frame(p: &mut Probe, sight: &Sight) {
     let base = p.base;
-    let pr = read_player(&ProcMem, base);
-    let ped_raw = mem::u64(base + PLAYER_PED_PTR).map(|x| if x < 0x1_0000 { 0 } else { x });
-    let position = match ped_raw {
-        Some(x) if x != 0 => {
-            let mut b = [0u8; 16];
-            if mem::bytes(x as usize + 0x70, &mut b) { decode_position(&b) } else { None }
-        }
-        _ => None,
-    };
-    let raw = RawSignals { pause_byte: mem::u8(base + GAME_PAUSED_BYTE), vehicle_ptr: mem::u64(base + VEHICLE_PTR), ped_ptr: ped_raw, position };
-    let obs = p.signals.observe(raw);
+    let pt = sight.player();
+    let pr = &pt.read;
     let has_ped = pr.ped != 0;
+    let (pause_byte, vehicle_ptr) = sight.world();
+    let raw = RawSignals {
+        pause_byte,
+        vehicle_ptr,
+        ped_ptr: (has_ped || pr.error.is_none()).then_some(pr.ped as u64),
+        position: if has_ped { pos_of(pr.ped) } else { None },
+    };
+    let obs = p.signals.observe(raw);
     // owner 2026-12-10: the protagonist that loads varies; while the machine still waits (before its first title call
     // that changes anything), switch to the alternate hat when the player is the alternate model
     if let (Some(ai), Some(am), Some(k)) = (p.cfg.hat_alt_item, p.cfg.hat_alt_model, pr.model_key) {
@@ -980,19 +1014,12 @@ fn hat_frame(p: &mut Probe) {
         draw_ok: if has_ped { pr.draw.map(|d| d != 0) } else { None },
         meta_ok: if has_ped { Some(pr.meta.is_some()) } else { None },
     };
-    let worn = pr.meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| w);
+    let worn = pt.slots().cloned();
     let Some(h) = p.hat.as_mut() else { return };
     let item = h.plan.item;
     let fit = match (pr.mtype, p.lookup_ok) {
         // the title's own lookup, only while the machine still decides (before the first call)
-        (Some(t), true) if h.phase_name() == "wait" => match lookup_call(base, t, item) {
-            Ok(v) => Some(v > 0x1_0000),
-            Err(f) => {
-                p.lookup_ok = false;
-                emit("hat_fault", &[("call", "metaped_lookup_item".into()), ("code", hex32(f.code)), ("at", hex64(f.address as u64))]);
-                None
-            }
-        },
+        (Some(t), true) if h.phase_name() == "wait" => title_lookup(base, &mut p.lookup_ok, "hat_fault", t, item).ok().flatten(),
         (Some(_), true) => Some(true),
         _ => None,
     };
@@ -1014,17 +1041,17 @@ fn hat_frame(p: &mut Probe) {
         p.hat_beat_ms = now_ms();
         emit("hat_wait", &[
             ("gate", sense.gate.unwrap_or("-").into()),
-            ("fit", sense.fit.map_or("unknown".into(), |f| if f { "yes" } else { "no" }.into())),
+            ("fit", fit_text(sense.fit)),
             ("mtype", sense.mtype.map_or("unknown".into(), |t| t.to_string())),
             ("worn", sense.worn.as_ref().map_or("unreadable".into(), |w| w.len().to_string())),
             ("item", hex32(h.plan.item)),
-            ("lookup_ok", if p.lookup_ok { "yes" } else { "no" }.into()),
+            ("lookup_ok", yn(p.lookup_ok)),
             ("now_ms", sense.now_ms.to_string()),
         ]);
     }
     let before = h.phase_name();
     {
-        let mut env = DllEnv { game: &mut p.game, journal_ok: p.journal_ok, base };
+        let mut env = DllEnv { game: &mut p.game, journal_ok: p.journal_ok, player: pt };
         h.step(&sense, &mut env);
     }
     if p.game.last_key != p.logged_key {
@@ -1142,6 +1169,13 @@ fn dm(v: [f32; 3]) -> [i32; 3] {
     [(v[0] * 10.0) as i32, (v[1] * 10.0) as i32, (v[2] * 10.0) as i32]
 }
 
+fn moved(a: Option<[i32; 3]>, b: Option<[i32; 3]>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= 5),
+        (a, b) => a != b,
+    }
+}
+
 fn pos_text(v: Option<[i32; 3]>) -> String {
     v.map_or("-".into(), |p| format!("{:.1},{:.1},{:.1}", p[0] as f32 / 10.0, p[1] as f32 / 10.0, p[2] as f32 / 10.0))
 }
@@ -1151,7 +1185,7 @@ fn worn_text(w: &Option<Vec<u32>>) -> String {
 }
 
 /// Read-only: ReadProcessMemory reads only, no title call, no write.
-fn scene_frame(p: &mut Probe) -> bool {
+fn scene_frame(p: &mut Probe, sight: &Sight) -> bool {
     let ms = now_ms();
     let base = p.base;
     let cap_on = p.cfg.capture;
@@ -1164,7 +1198,8 @@ fn scene_frame(p: &mut Probe) -> bool {
     let mut want_cap: Option<&'static str> = None;
 
     // the player
-    let pr = read_player(&ProcMem, base);
+    let pt = sight.player();
+    let pr = &pt.read;
     sc.player_ped = pr.ped;
     // any played model, not only the two leads: its body marker says male or female (a swapped-in man kept Lucia's
     // body here, and with it bras, female twin shoes and hands, and female hair fits)
@@ -1172,18 +1207,14 @@ fn scene_frame(p: &mut Probe) -> bool {
         PLAYER_BODY.store(b, Relaxed);
     }
     let ppos = (pr.ped != 0).then(|| pos_of(pr.ped)).flatten();
-    let pworn = pr.meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| items_of(&w));
+    let pworn = pt.items();
     let ppos_dm = ppos.map(dm);
     if pworn != sc.player_worn {
         emit("scene_player_worn", &[("ped", hex64(pr.ped as u64)), ("model", opt_hex(pr.model_key)), ("worn", worn_text(&pworn)), ("before", worn_text(&sc.player_worn))]);
         sc.player_worn = pworn;
         want_cap = Some("player_worn");
     }
-    let moved = match (ppos_dm, sc.player_pos) {
-        (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= 5),
-        (a, b) => a != b,
-    };
-    if moved {
+    if moved(ppos_dm, sc.player_pos) {
         sc.player_pos = ppos_dm;
     }
 
@@ -1228,7 +1259,7 @@ fn scene_frame(p: &mut Probe) -> bool {
                         // our own preview copy (the CPed* preview_copy published) is the stand-in whatever it wears:
                         // owner 12-12, played as Jason from a save, the copy was born in Jason's base 37 pieces while
                         // the player wore 97, so the worn-list match refused it (fur, hats, clothing all dead)
-                        let ours = ped == crate::preview_copy::COPY_PED.load(std::sync::atomic::Ordering::Acquire);
+                        let ours = ped == crate::target::status().copy;
                         let born_copy = ours
                             || match sc.twins.iter().find(|o| o.ped == ped) {
                                 Some(o) => o.born_copy,
@@ -1249,11 +1280,7 @@ fn scene_frame(p: &mut Probe) -> bool {
     for t in &twins {
         let old = sc.twins.iter().find(|o| o.ped == t.ped);
         let worn_changed = old.is_none_or(|o| o.worn != t.worn);
-        let moved = old.is_none_or(|o| match (o.pos, t.pos) {
-            (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= 5),
-            (a, b) => a != b,
-        });
-        if worn_changed || moved || old.is_none_or(|o| o.draw != t.draw) {
+        if worn_changed || old.is_none_or(|o| moved(o.pos, t.pos) || o.draw != t.draw) {
             let dist = match (t.pos, ppos_dm) {
                 (Some(a), Some(b)) => format!("{:.2}", distance(a.map(|x| x as f32 / 10.0), b.map(|x| x as f32 / 10.0))),
                 _ => "-".into(),
@@ -1378,7 +1405,7 @@ static MENU_WAS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// The wardrobe takeover, once per scene tick: picks the one stand-in near the player from the watcher's list, reads it
 /// again (same entity, same model as the player, not the player), points the adapter at it and steps the machine.
 /// `scene_tick`: a full scene tick (false: a fast step between them, which leaves the "Fits my body" table alone).
-fn takeover_frame(p: &mut Probe, scene_tick: bool) {
+fn takeover_frame(p: &mut Probe, scene_tick: bool, sight: &Sight) {
     let base = p.base;
     let ms = now_ms();
     if p.takeover.as_ref().is_none_or(|t| t.stopped()) {
@@ -1388,7 +1415,8 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
     let player_ped = sc.player_ped;
     let cands: Vec<Cand> = sc.twins.iter().map(|w| Cand { ped: w.ped, dist_m: w.dist_m, dz_m: w.dz_m, draw: w.draw, born_copy: w.born_copy }).collect();
     let verdict = stand_in_verdict(&cands);
-    let pr = read_player(&ProcMem, base);
+    let pt = sight.player();
+    let pr = &pt.read;
     // People's Pieces by worn slot, once per body type (people_slots.rs, owner 12-12)
     if let Some(kv) = pr.mtype.and_then(|m| crate::people_slots::tick(base, m)) {
         emit("people_slots", &kv);
@@ -1405,47 +1433,33 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
     }
     let Some(t) = p.takeover.as_mut() else { return };
     // the preview copy (menu open, anywhere) comes before any wardrobe copy; its base is the player's outfit
-    let lucia_copy = crate::preview_copy::COPY_PED.load(std::sync::atomic::Ordering::Acquire);
-    let player_slots = pr.meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| w);
+    let preview = crate::target::status();
+    let lucia_copy = preview.copy;
+    let player_slots = pt.slots().cloned();
     // the menu's target (owner 12-11, preview_copy / target.rs): the copy's base is the player's outfit, the other
     // lead's (read from their real ped) or, for a person, what it wears when first taken (None)
-    use std::sync::atomic::Ordering::Acquire;
-    let target_model = crate::preview_copy::TARGET_MODEL.load(Acquire);
-    let base_slots = match crate::preview_copy::BASE_SRC.load(Acquire) {
-        crate::preview_copy::BASE_OWN => None,
-        crate::preview_copy::BASE_PED_PTR => {
-            let bp = crate::preview_copy::BASE_PED.load(Acquire);
-            (bp != 0).then(|| read_ped(&ProcMem, base, bp)).and_then(|r| r.meta).and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| w)
-        }
-        _ => player_slots.clone(),
+    use crate::target::Base;
+    let target_model = preview.model;
+    let base_slots = match preview.base {
+        Base::Stand => None,
+        Base::Partner(bp) => read_ped(&ProcMem, base, bp).meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| w),
+        Base::Player => player_slots.clone(),
     };
     let base_worn = base_slots.as_ref().map(|w| {
         let mut items = items_of(w);
-        if crate::preview_copy::BASE_SRC.load(Acquire) != crate::preview_copy::BASE_PED_PTR {
+        if !matches!(preview.base, Base::Partner(_)) {
             crate::probe_logic::drop_taken_off(&mut items);
         }
         items
     });
     // the parlor copy (owner 12-11, option A: Mandy shows Lucia's tattoos while parlor mode is on): it stands in for the
     // preview copy this tick when `parlor::frame` chooses it; Keep, Undo and Wear stay on Lucia's look book
-    let parlor_ped = crate::preview_copy::PARLOR_PED.load(Acquire);
-    let lucia_mtype = (lucia_copy != 0).then(|| read_ped(&ProcMem, base, lucia_copy).mtype).flatten();
+    let parlor_ped = preview.parlor;
+    let lucia_read = (lucia_copy != 0).then(|| read_ped(&ProcMem, base, lucia_copy));
+    let lucia_mtype = lucia_read.as_ref().and_then(|r| r.mtype);
     let parlor_pick = {
         let lookup_ok = &mut p.lookup_ok;
-        let mut fit = |mtype: u8, item: u32| -> FitAnswer {
-            if !*lookup_ok {
-                return Ok(None);
-            }
-            let lookup_id = cac_core::addon::fit_anchor(item);
-        match lookup_call(base, mtype, lookup_id) {
-                Ok(v) => Ok(Some(v > 0x1_0000)),
-                Err(f) => {
-                    *lookup_ok = false;
-                    emit("parlor_fault", &[("call", "metaped_lookup_item".into()), ("code", hex32(f.code)), ("at", hex64(f.address as u64))]);
-                    Err(())
-                }
-            }
-        };
+        let mut fit = |mtype: u8, item: u32| title_lookup(base, lookup_ok, "parlor_fault", mtype, cac_core::addon::fit_anchor(item));
         if lucia_copy != 0 {
             crate::parlor::frame(base, parlor_ped, lucia_mtype, t, scene_tick, &mut fit)
         } else {
@@ -1458,7 +1472,7 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
     // each worn item's category (its slot), for a preview taking the place of the base item in its slot
     let mut cats: Vec<(u32, u32)> = player_slots.iter().flatten().chain(base_slots.iter().flatten()).map(|w| (w.item, w.cat)).collect();
     let verdict = if copy != 0 && copy != pr.ped { Ok(copy) } else { verdict };
-    let base_of = |ped: usize| if ped == copy && !is_parlor { base_worn.clone() } else { None };
+    let lead_copy = |ped: usize| ped == copy && !is_parlor;
     let mut copy_slots: Option<Vec<(u32, u32)>> = None;
     let stand_in = verdict
         .ok()
@@ -1467,21 +1481,24 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
         // (or the parlor stand-in) is ever dressed, never another ped of the player's model (the mirror's)
         .filter(|ped| !crate::preview_copy::ENABLED.load(std::sync::atomic::Ordering::Relaxed) || (copy != 0 && *ped == copy))
         .and_then(|ped| {
-            let r = read_ped(&ProcMem, base, ped);
+            let r = match lucia_read.as_ref().filter(|r| r.ped == ped) {
+                Some(r) => r.clone(),
+                None => read_ped(&ProcMem, base, ped),
+            };
             // the preview copy may be another model than the player (the other lead, a person): the one it was made of
             let same_model = r.model_key.is_some()
                 && (r.model_key == pr.model_key
-                    || (ped == copy && !is_parlor && target_model != 0 && r.model_key == Some(target_model))
+                    || (lead_copy(ped) && target_model != 0 && r.model_key == Some(target_model))
                     || (ped == copy && is_parlor && r.model_key == Some(crate::parlor_logic::MANDY_MODEL)));
             match (same_model, r.ent, r.mtype) {
                 (true, Some(ent), Some(mtype)) => {
                     let slots = r.meta.and_then(|m| read_worn(&ProcMem, m).ok()).map(|(w, _)| w);
                     cats.extend(slots.iter().flatten().map(|w| (w.item, w.cat)));
-                    if !is_parlor && ped == crate::preview_copy::COPY_PED.load(Acquire) {
+                    if lead_copy(ped) {
                         copy_slots = Some(slots.iter().flatten().map(|w| (w.item, w.cat)).collect());
                     }
                     let worn = slots.as_ref().map(|w| items_of(w));
-                    Some(StandIn { ped, ent, mtype, worn, base: base_of(ped) })
+                    Some(StandIn { ped, ent, mtype, worn, base: if lead_copy(ped) { base_worn.clone() } else { None } })
                 }
                 _ => None,
             }
@@ -1492,32 +1509,14 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
         None => p.game.retarget(0, 0, 0),
     }
     let lookup_ok = &mut p.lookup_ok;
-    let mut fit = |mtype: u8, item: u32| -> FitAnswer {
-        if !*lookup_ok {
-            return Ok(None);
-        }
-        let lookup_id = cac_core::addon::fit_anchor(item);
-        match lookup_call(base, mtype, lookup_id) {
-            Ok(v) => Ok(Some(v > 0x1_0000)),
-            Err(f) => {
-                *lookup_ok = false;
-                emit("takeover_fault", &[("call", "metaped_lookup_item".into()), ("code", hex32(f.code)), ("at", hex64(f.address as u64))]);
-                Err(())
-            }
-        }
-    };
+    let mut fit = |mtype: u8, item: u32| title_lookup(base, lookup_ok, "takeover_fault", mtype, cac_core::addon::fit_anchor(item));
     // the menu's "Fits my body": the title's answer for the loaded body, a slice of the catalog per tick
     if let (true, Some(ft), Some(mt)) = (scene_tick, FIT_TABLE.get(), pr.mtype) {
         if !ft.step(mt, &mut fit) {
             emit("fit_table_stopped", &[("mtype", mt.to_string())]);
         }
     }
-    let mut shown = false;
-    let mut log = |ev: &str, kv: &[(&str, String)]| {
-        shown |= ev == "takeover_shown";
-        crate::card_capture::takeover_event(ev, kv);
-        emit(ev, kv);
-    };
+    let due = std::mem::take(&mut t.capture_due);
     // the default cycle uses only the loaded body's items
     if p.cfg.takeover_items == DEFAULT_TAKEOVER_ITEMS {
         match pr.model_key.map(body_of_model) {
@@ -1528,21 +1527,21 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
     }
     // the per-character look book (Jason / Lucia edit swap): its key for this stand-in; the pages are dropped when the
     // menu opens again
+    let look_key = preview.key();
+    t.set_look_key(look_key);
     let open = crate::preview_copy::WANT.load(Relaxed);
     if open && !MENU_WAS_OPEN.swap(true, Relaxed) {
-        t.clear_book();
+        t.menu_opened();
     } else if !open {
         MENU_WAS_OPEN.store(false, Relaxed);
     }
-    t.set_look_key(crate::preview_copy::LOOK_KEY.load(Acquire));
     crate::probe_logic::set_copy_slots(copy_slots.unwrap_or_else(crate::player_wear::copy_worn_slots));
-    // Load wear style BEFORE pick (matching `set_takeover_pick_styled` writing style then pick).
-    let style = TAKEOVER_STYLE.load(std::sync::atomic::Ordering::SeqCst);
-    let pick = unpack_pick(TAKEOVER_PICK.load(std::sync::atomic::Ordering::SeqCst));
-    t.adopt_styled(pick, style);
-    let cmds: Vec<TakeoverCmd> = TAKEOVER_CMDS.try_lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
-    for c in cmds {
-        t.command(c, stand_in.as_ref().and_then(|s| s.worn.as_deref()), &mut log);
+    if crate::fitting::take_rebase() {
+        t.rebase(&mut emit);
+    }
+    t.bind_session(stand_in.as_ref());
+    for a in crate::fitting::take_asks() {
+        t.apply(a, stand_in.as_ref().and_then(|s| s.worn.as_deref()), &mut emit);
     }
     let player_model = pr.model_key.unwrap_or(0);
     crate::coll_dress::set_player_model(player_model);
@@ -1554,13 +1553,12 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
         copy
     };
     let mut dress = CollLink { copy, base, cats: &cats };
-    t.step(ms, pr.ped, stand_in.as_ref(), &mut fit, &mut p.game, &mut dress, &mut log);
-    // Wear (player_wear) puts on exactly the base look the menu built: the player's outfit plus every keep
-    if !t.baseline().is_empty() {
-        crate::player_wear::set_look_key(crate::preview_copy::LOOK_KEY.load(Acquire), stand_in.as_ref().map_or(0, |s| s.ped));
-        crate::player_wear::publish_base(&t.wear_look()); // covered bare layers left out (hide_covered)
-        crate::player_wear::publish_vars(&t.wear_vars()); // kept styles, a kept outfit's own variants, hat hair
-    }
+    t.step(ms, pr.ped, stand_in.as_ref(), &mut fit, &mut p.game, &mut dress, &mut emit);
+    let session = t.session();
+    let ped = stand_in.as_ref().map_or(0, |s| s.ped);
+    let look = (session != 0 && ped != 0 && !t.baseline().is_empty()).then(|| t.wear_look());
+    crate::player_wear::publish(session, ped, look_key, look);
+    crate::fitting::tell(&t.take_seen());
     for (item, body) in t.take_dropped() {
         crate::dropped::record(item, body);
     }
@@ -1568,7 +1566,7 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
         crate::dropped::note_unshown(item, body);
     }
     let cap_body = crate::card_capture::capture_body(pr.model_key, target_model, stand_in.as_ref().is_some_and(|s| copy != 0 && s.ped == copy), is_parlor);
-    crate::card_capture::takeover_seen(&t.phase, stand_in.as_ref().map(|s| (s.ped, s.ent, s.worn.as_deref())), copy, cap_body, is_parlor);
+    crate::card_capture::takeover_seen(t, stand_in.as_ref().map(|s| (s.ped, s.ent, s.worn.as_deref())), copy, cap_body, is_parlor);
     if t.stopped() {
         let (code, at, data) = crate::live::last_fault();
         if code != 0 {
@@ -1576,36 +1574,7 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
         }
     }
     // the picture one tick (500 ms) after the item went on, so it has streamed in
-    let due = p.cap_takeover_due;
-    p.cap_takeover_due = shown;
     if due && p.cfg.capture {
         capture_now(p, "takeover_shown");
-    }
-}
-
-#[cfg(test)]
-mod lazy_note_tests {
-    use super::*;
-
-    #[test]
-    fn a_line_is_wanted_only_while_the_writer_runs_and_the_budget_lasts() {
-        assert!(line_wanted(0, true));
-        assert!(line_wanted(MAX_LINES, true), "the log_limit line itself is still sent");
-        assert!(!line_wanted(MAX_LINES + 1, true));
-        assert!(!line_wanted(0, false));
-    }
-
-    #[test]
-    fn a_dropped_line_never_builds_its_detail() {
-        // no writer runs in unit tests: the line would be dropped
-        assert!(TX.get().is_none());
-        let built = std::cell::Cell::new(0);
-        for _ in 0..1000 {
-            emit_lazy("hair_colour_", "set", || {
-                built.set(built.get() + 1);
-                format!("target {} hair {:08x}", 1, 2)
-            });
-        }
-        assert_eq!(built.get(), 0);
     }
 }

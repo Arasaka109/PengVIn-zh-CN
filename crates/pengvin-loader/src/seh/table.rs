@@ -225,6 +225,7 @@ pub(crate) unsafe fn add_image(base: usize, size: usize, name: &str) -> Option<u
     add(table)
 }
 
+#[cfg(test)]
 pub(crate) fn remove_image(slot: usize) {
     remove(slot);
 }

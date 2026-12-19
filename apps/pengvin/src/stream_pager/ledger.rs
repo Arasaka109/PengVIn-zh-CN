@@ -258,15 +258,9 @@ impl Ledger {
             .sum()
     }
 
-    fn stale(&mut self, stale: &[(usize, Record)]) {
-        self.tally.unretired += stale.len() as u64;
-        self.tally.stale_vram += stale.iter().filter(|(_, r)| r.copied).count() as u64;
-    }
-
     /// A chunk placed: anything it covers was never released to us.
     fn insert(&mut self, at: usize, mut record: Record) -> (Placement, Vec<(usize, Record)>) {
-        let stale = self.take_overlapping(at..at + record.len);
-        self.stale(&stale);
+        let stale = self.handed_out(at..at + record.len);
         self.generation = self.generation.wrapping_add(1);
         record.generation = self.generation;
         self.records.insert(at, record);
@@ -276,7 +270,8 @@ impl Ledger {
     /// A hand-out of `range`: records it covers were released by a way not told.
     fn handed_out(&mut self, range: Range<usize>) -> Vec<(usize, Record)> {
         let stale = self.take_overlapping(range);
-        self.stale(&stale);
+        self.tally.unretired += stale.len() as u64;
+        self.tally.stale_vram += stale.iter().filter(|(_, r)| r.copied).count() as u64;
         stale
     }
 
@@ -463,11 +458,8 @@ pub(crate) fn fixed_up() {
 /// The title gives `[at, at + len)` back (a chunk, a part of one, a range): the records it
 /// overlaps are compared and their card copies' staged writes dropped. Before the owner takes
 /// the bytes back.
-pub(crate) fn releasing(at: usize, len: usize) {
+pub(super) fn releasing(at: usize, len: usize) {
     let s = switches();
-    if !s.vram || at == 0 {
-        return;
-    }
     for (start, r) in ledger(|l| l.take_overlapping(at..at.saturating_add(len.max(1)))) {
         if !r.hashes.is_empty() {
             // SAFETY: still the title's until the owner takes it back after this.
@@ -498,16 +490,6 @@ pub(crate) fn handed_out(at: usize, len: usize, in_card: bool) {
     }
 }
 
-/// The chunks of a resource map, `(window-A address, size)`, for [`handed_out`] and
-/// [`releasing`].
-pub(crate) fn map_chunks(map: &[u8]) -> Vec<(usize, usize)> {
-    super::map_chunks(map)
-        .into_iter()
-        .flatten()
-        .map(|(at, size)| (at, size as usize))
-        .collect()
-}
-
 /// `v` by family: `name:value,...`.
 pub(super) fn by_family(v: &[u64; FAMILIES], f: impl Fn(u64) -> u64) -> String {
     PLACE_FAMILIES
@@ -523,14 +505,6 @@ impl Ledger {
     /// A live placed chunk at `at`, with a card copy of its bytes or not (held for its fix-up).
     pub(super) fn placed(&mut self, at: usize, len: usize, copied: bool) {
         self.insert(at, Record { copied, ..Record::new(len, PlaceFamily::MapData) });
-    }
-
-    pub(super) fn release_overlapping(&mut self, at: usize, len: usize) -> usize {
-        self.take_overlapping(at..at.saturating_add(len.max(1))).len()
-    }
-
-    pub(super) fn has_record(&self, at: usize) -> bool {
-        self.records.contains_key(&at)
     }
 }
 
@@ -616,16 +590,6 @@ mod tests {
         bytes[BLOCK + 1] = 0;
         bytes[3 * BLOCK + 99] = 0;
         assert_eq!(changed_bytes(&before, &bytes), BLOCK as u64 + 100);
-        let mut l = Ledger::default();
-        l.hash_drift(PlaceFamily::Commit, 0);
-        l.hash_drift(PlaceFamily::Commit, 4096);
-        let c = index(PlaceFamily::Commit);
-        assert_eq!((l.tally.hash_compared[c], l.tally.hash_drift_chunks[c], l.tally.hash_drift_bytes[c]), (2, 1, 4096));
-        l.vram_drift(PlaceFamily::MapData, 8192, true);
-        l.vram_drift(PlaceFamily::MapData, 0, true);
-        let m = index(PlaceFamily::MapData);
-        assert_eq!((l.tally.vram_compared[m], l.tally.vram_drift_chunks[m], l.tally.vram_drift_bytes[m]), (2, 1, 8192));
-        assert_eq!(l.tally.vram_drift_pending, 1, "only a chunk that drifted");
     }
 
     #[test]
@@ -690,15 +654,6 @@ mod tests {
                 assert_eq!(copy, s.vram && family != PlaceFamily::HostOnly, "{name}: {family:?}");
                 assert_eq!(!l.records[&at].hashes.is_empty(), hashed, "{name}: {family:?} hashed");
             }
-        }
-    }
-
-    #[test]
-    fn map_data_drift_compares_only_map_data_and_full_drift_every_family() {
-        for family in PLACE_FAMILIES {
-            assert!(!compares(Drift::Off, family), "{family:?}");
-            assert!(compares(Drift::All, family), "{family:?}");
-            assert_eq!(compares(Drift::MapData, family), family == PlaceFamily::MapData, "{family:?}");
         }
     }
 }

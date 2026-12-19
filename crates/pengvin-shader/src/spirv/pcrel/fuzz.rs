@@ -1882,7 +1882,6 @@ fn sweep_refuses_pc_dependence(seeds: u64) {
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     let (tally, secs) = sweep(0, seeds, threads, 3);
-    eprintln!("pcrel fuzz: {}", tally.summary(secs));
     assert!(tally.violations.is_empty(), "{}", tally.violations.join("\n\n"));
     assert!(3 * tally.executed >= tally.seeds, "too few programs execute at both bases: {}", tally.summary(secs));
     if seeds >= 1000 {
@@ -1897,13 +1896,17 @@ fn case_of(words: &[u32]) -> Case {
     Case { code: w.iter().flat_map(|x| x.to_le_bytes()).collect(), wave64: false, full: true, vgprs: 256, exec: u64::from(u32::MAX), seed: 7, indexed: Vec::new() }
 }
 
-fn analysis_of(case: &Case) -> Result<BTreeMap<usize, usize>, String> {
+fn analysis(case: &Case, start: impl Into<Start>, end: Option<usize>) -> Result<BTreeMap<usize, usize>, String> {
     let cfg = Cfg::build(&case.code, case.wave64, 0).unwrap();
-    let roots = [(Root::ProgramCounter, Some(case.code.len()))];
-    match track(&cfg, &case.code, case.wave64, case.full, 256, &[], &roots) {
+    let shared_from = if case.wave64 { case.vgprs } else { 256 };
+    match track(&cfg, &case.code, case.wave64, start, shared_from, &[], &[(Root::ProgramCounter, end)]) {
         Ok(s) => Ok(s.iter().map(|(at, s)| (*at, s.lowest)).collect()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn analysis_of(case: &Case) -> Result<BTreeMap<usize, usize>, String> {
+    analysis(case, case.full, Some(case.code.len()))
 }
 
 fn seen_scalar(w: &mut Vec<u32>, s: u8) {
@@ -2239,23 +2242,10 @@ fn kept(case: &Case) -> bool {
     }
 }
 
-fn analysis_shared(case: &Case) -> Result<BTreeMap<usize, usize>, String> {
-    let cfg = Cfg::build(&case.code, case.wave64, 0).unwrap();
-    let roots = [(Root::ProgramCounter, Some(case.code.len()))];
-    let shared_from = if case.wave64 { case.vgprs } else { 256 };
-    match track(&cfg, &case.code, case.wave64, case.full, shared_from, &[], &roots) {
-        Ok(s) => Ok(s.iter().map(|(at, s)| (*at, s.lowest)).collect()),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
 #[test]
 fn a_64_bit_shift_in_place_on_a_shared_vgpr_bounds_nothing() {
-    shift_in_place_on_a_shared_vgpr_bounds_nothing(&[0, 4, 8, 12, 16, 20, 32, 48, 64, 0x80, 0x100, 0x200, 0x3fc]);
-}
-
-fn shift_in_place_on_a_shared_vgpr_bounds_nothing(offsets_tried: &[u32]) {
     use crate::harness::asm::Arg::{Code, V};
+    let offsets_tried = [0u32, 4, 8, 12, 16, 20, 32, 48, 64, 0x80, 0x100, 0x200, 0x3fc];
     let program = |r: u8, k: u32| {
         let mut w = vec![GETPC_S0];
         w.extend(Gen::asm("v_mov_b32", Some(V(r)), &[Code(131)]));
@@ -2325,16 +2315,14 @@ fn a_load_of_the_code_by_a_shared_vgpr_is_refused() {
         w.extend([0xE030_1000, 0x8006_0100 | r]); // buffer_load_dword v1, v{r}, s[24:27], 0 offen
         w
     };
-    super::CEILINGS.with(|c| c.set(false));
     let verdicts: Vec<(u32, Result<BTreeMap<usize, usize>, String>)> = [global(40).to_vec(), buffer(40), global(10).to_vec(), buffer(10)]
         .into_iter()
         .zip([40, 40, 10, 10])
         .map(|(mut w, r)| {
             seen_vector(&mut w, 1);
-            (r, analysis_shared(&wave64_of(case_of(&w))))
+            (r, analysis(&wave64_of(case_of(&w)), true, None))
         })
         .collect();
-    super::CEILINGS.with(|c| c.set(true));
     for (r, verdict) in verdicts {
         match (r, verdict) {
             (40, Err(why)) => assert!(why.contains("shared VGPR"), "{why}"),
@@ -2587,10 +2575,8 @@ fn a_pointer_each_turn_of_a_waterfall_leaves_is_in_every_lane_after_it() {
     assert!(analysis_of_some(&every).is_err(), "{}", listing(&every));
 }
 
-fn analysis_of_some(case: &Case) -> Result<(), String> {
-    let cfg = Cfg::build(&case.code, case.wave64, 0).unwrap();
-    let roots = [(Root::ProgramCounter, Some(case.code.len()))];
-    track(&cfg, &case.code, case.wave64, Start::Some, 256, &[], &roots).map(|_| ()).map_err(|e| e.to_string())
+fn analysis_of_some(case: &Case) -> Result<BTreeMap<usize, usize>, String> {
+    analysis(case, Start::Some, Some(case.code.len()))
 }
 
 /// A pointer written where EXEC is, and read from the first lane on.

@@ -60,6 +60,41 @@ pub(crate) enum Wide {
     Fused { product: u32, addend: u32 },
 }
 
+struct HelperFn {
+    name: &'static str,
+    state: super::builder::HelperFuncState,
+    cache: std::collections::HashMap<super::lower::RegKey, u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Num {
+    U16,
+    U32,
+    F16,
+    F32,
+    F64,
+}
+
+impl Num {
+    fn of(name: &str) -> Self {
+        match name.rsplit('_').next() {
+            Some("f16") => Self::F16,
+            Some("f32") => Self::F32,
+            Some("f64") => Self::F64,
+            Some("i16" | "u16" | "b16") => Self::U16,
+            _ => Self::U32,
+        }
+    }
+
+    fn bits(self) -> u32 {
+        match self {
+            Self::U16 | Self::F16 => 16,
+            Self::U32 | Self::F32 => 32,
+            Self::F64 => 64,
+        }
+    }
+}
+
 impl<'a> LoweringCtx<'a> {
     /// `OpGroupNonUniformShuffle` on an inactive lane is undefined on hosts whose shuffle returns stale registers in divergent flow or partial pixel quads, or when a workgroup has partial subgroups (`!every_lane_on_host`).
     /// When guarded, inactive lanes shuffle from `SubgroupLocalInvocationId` and the returned `Option<u32>` is `Some(active)` indicating whether `lane` is active in the hardware subgroup.
@@ -273,19 +308,19 @@ impl<'a> LoweringCtx<'a> {
                 return Ok(());
             }
             "v_readlane_b32" => {
-                if let Operand::Vector { reg, .. } = v.src[0]
+                let res = if let Operand::Vector { reg, .. } = v.src[0]
                     && let Some(lane) = super::execflow::const_lane(&v.src[1], self.wave64)
                     && let Some(lr) = self.lane_regs.get(&reg).copied()
                 {
                     let u32_ty = self.b.ty_u32();
                     let slot = self.lane_slot(reg, lane);
-                    let res = if self.w64.active() {
+                    if self.w64.active() {
                         if lr.pure {
                             self.b.load(u32_ty, slot)
                         } else {
                             let src0 = self.read_op_u32(&v.src[0]);
                             let k = self.b.const_u32(u32::from(lane));
-                            let shuffled = self.w64_shuffle(src0, k);
+                            let (shuffled, _) = self.w64_shuffle(src0, k);
                             let (shuffled, live) = if self.w64_yield_splits_blocks()
                                 && self.lane_live.is_none()
                             {
@@ -310,21 +345,16 @@ impl<'a> LoweringCtx<'a> {
                             let live = self.lane_live_bit(lane);
                             self.b.select(u32_ty, live, shuffled, saved)
                         }
-                    };
-                    if let Some(Operand::Scalar { code, .. }) = v.dst {
-                        self.write_sgpr(code, res);
                     }
-                    return Ok(());
-                }
-                let src0 = self.read_op_u32(&v.src[0]);
-                let lane_raw = self.read_op_u32(&v.src[1]);
-                let u32_ty = self.b.ty_u32();
-                let mask = self.b.const_u32(if self.wave64 { 63 } else { 31 });
-                let lane = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane_raw, mask]);
-                let res = if self.w64.active() {
-                    self.w64_shuffle(src0, lane)
                 } else {
-                    self.safe_subgroup_shuffle(src0, lane)
+                    let src0 = self.read_op_u32(&v.src[0]);
+                    let lane_raw = self.read_op_u32(&v.src[1]);
+                    let lane = self.bit_index(lane_raw, self.wave64);
+                    if self.w64.active() {
+                        self.w64_shuffle(src0, lane).0
+                    } else {
+                        self.safe_subgroup_shuffle(src0, lane)
+                    }
                 };
                 if let Some(Operand::Scalar { code, .. }) = v.dst {
                     self.write_sgpr(code, res);
@@ -346,8 +376,7 @@ impl<'a> LoweringCtx<'a> {
                 let lane_raw = self.read_op_u32(&v.src[1]);
                 let u32_ty = self.b.ty_u32();
                 let bool_ty = self.b.ty_bool();
-                let mask = self.b.const_u32(if self.wave64 { 63 } else { 31 });
-                let target_lane = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane_raw, mask]);
+                let target_lane = self.bit_index(lane_raw, self.wave64);
                 if let Some(Operand::Vector { reg, .. }) = v.dst
                     && self.is_shared_vgpr(reg)
                 {
@@ -454,7 +483,7 @@ impl<'a> LoweringCtx<'a> {
                 if let Some(Operand::Vector { reg, .. }) = v.dst {
                     let fi = v.opsel & 1 != 0;
                     let exec_on = (!fi)
-                        .then(|| self.exec_bit_of_hw_lane(target_lane))
+                        .then(|| self.exec_bit_of_lane(target_lane, true))
                         .flatten();
                     let on = match (hw_on, exec_on) {
                         (Some(a), Some(b)) => Some(self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[a, b])),
@@ -519,26 +548,17 @@ impl<'a> LoweringCtx<'a> {
                     return Ok(());
                 }
                 let c31 = self.b.const_u32(31);
-                let masked = if name == "v_mbcnt_lo_u32_b32" {
-                    let ge32 = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[lane, c32]);
-                    let lo_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane, c31]);
-                    let sh = self
-                        .b
-                        .emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, lo_bit]);
-                    let low_mask = self.b.emit_res(OP_I_SUB, u32_ty, &[sh, one]);
+                let ge32 = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[lane, c32]);
+                let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane, c31]);
+                let sh = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, bit]);
+                let below = self.b.emit_res(OP_I_SUB, u32_ty, &[sh, one]);
+                let mask = if name == "v_mbcnt_lo_u32_b32" {
                     let all_ones = self.b.const_u32(0xFFFF_FFFF);
-                    let mask = self.b.select(u32_ty, ge32, all_ones, low_mask);
-                    self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, mask])
+                    self.b.select(u32_ty, ge32, all_ones, below)
                 } else {
-                    let ge32 = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[lane, c32]);
-                    let hi_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane, c31]);
-                    let sh = self
-                        .b
-                        .emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, hi_bit]);
-                    let hi_mask = self.b.emit_res(OP_I_SUB, u32_ty, &[sh, one]);
-                    let mask = self.b.select(u32_ty, ge32, hi_mask, zero);
-                    self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, mask])
+                    self.b.select(u32_ty, ge32, below, zero)
                 };
+                let masked = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s0, mask]);
                 let cnt = self.b.emit_res(OP_BIT_COUNT, u32_ty, &[masked]);
                 let res = self.b.emit_res(OP_I_ADD, u32_ty, &[cnt, s1]);
                 self.write_valu_dst_u32(v, res);
@@ -573,36 +593,22 @@ impl<'a> LoweringCtx<'a> {
                 self.write_valu_dst_u32(v, res);
             }
 
-            "v_add_f32" => {
+            "v_add_f32" | "v_sub_f32" | "v_subrev_f32" => {
+                let add = name == "v_add_f32";
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
-                let b = if v.clamp { super::c2::mask_operand(self, b, true) } else { b };
+                let b = if v.clamp && add { super::c2::mask_operand(self, b, true) } else { b };
+                let (x, y) = if name == "v_subrev_f32" { (b, a) } else { (a, b) };
                 let r = self
-                    .fold_const_f32_bin(a, b, |x, y| x + y)
-                    .unwrap_or_else(|| self.b.emit_res(OP_F_ADD, f32_ty, &[a, b]));
-                self.write_sum_f32(v, [a, b], r);
-            }
-            "v_sub_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let r = self
-                    .fold_const_f32_bin(a, b, |x, y| x - y)
-                    .unwrap_or_else(|| self.b.emit_res(OP_F_SUB, f32_ty, &[a, b]));
-                self.write_sum_f32(v, [a, b], r);
-            }
-            "v_subrev_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let r = self
-                    .fold_const_f32_bin(b, a, |x, y| x - y)
-                    .unwrap_or_else(|| self.b.emit_res(OP_F_SUB, f32_ty, &[b, a]));
-                self.write_sum_f32(v, [a, b], r);
+                    .fold_const_f32([x, y], |[x, y]| if add { x + y } else { x - y })
+                    .unwrap_or_else(|| self.b.emit_res(if add { OP_F_ADD } else { OP_F_SUB }, f32_ty, &[x, y]));
+                self.write_sum_f32(v, &[a, b], r);
             }
             "v_mul_f32" | "v_mul_legacy_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
                 let r = self
-                    .fold_const_f32_bin(a, b, |x, y| {
+                    .fold_const_f32([a, b], |[x, y]| {
                         crate::gfx10::exec::num::settled(x * y, f64::from(x) * f64::from(y))
                     })
                     .unwrap_or_else(|| self.b.emit_res(OP_F_MUL, f32_ty, &[a, b]));
@@ -632,98 +638,54 @@ impl<'a> LoweringCtx<'a> {
                     self.write_valu_dst_f32_flushed(v, r);
                 }
             }
-            "v_fma_f32" | "v_mad_f32" | "v_mad_legacy_f32" | "v_fma_legacy_f32" => {
+            "v_fma_f32" | "v_mad_f32" | "v_mad_legacy_f32" | "v_fma_legacy_f32" | "v_fmac_f32"
+            | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_legacy_f32" | "v_fmamk_f32" | "v_madmk_f32"
+            | "v_fmaak_f32" | "v_madak_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
                 let b = if v.clamp && name == "v_fma_f32" { super::c2::mask_operand(self, b, false) } else { b };
-                let c = self.read_valu_f32(v, 2);
-                if name == "v_mad_f32" {
+                let c = if name.contains("mac") {
+                    let acc_u = match v.dst {
+                        Some(Operand::Vector { reg, .. }) => self.read_vgpr(reg),
+                        _ => self.b.const_u32(0),
+                    };
+                    let acc_u = self.flush_source(3, acc_u);
+                    self.b.bitcast(f32_ty, acc_u)
+                } else {
+                    self.read_valu_f32(v, 2)
+                };
+                if name.starts_with("v_ma") && !name.contains("legacy") {
                     self.write_mad_f32(v, [a, b, c]);
                 } else {
                     let r = self.emit_fma_f32([a, b, c], name.contains("legacy"));
                     self.write_fused_f32(v, [a, b, c], r);
                 }
             }
-            "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_legacy_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let acc_u = match v.dst {
-                    Some(Operand::Vector { reg, .. }) => self.read_vgpr(reg),
-                    _ => self.b.const_u32(0),
+            "v_min_f32" | "v_max_f32" | "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16"
+            | "v_min_f16" | "v_max_f16" | "v_add_f64" | "v_mul_f64" | "v_min_f64" | "v_max_f64"
+            | "v_mul_lo_u32" | "v_min_i32" | "v_min_u32" | "v_max_i32" | "v_max_u32"
+            | "v_add_nc_u16" | "v_sub_nc_u16" | "v_subrev_nc_u16" | "v_mul_lo_u16" | "v_min_i16"
+            | "v_min_u16" | "v_max_i16" | "v_max_u16" | "v_lshlrev_b16" | "v_lshrrev_b16"
+            | "v_ashrrev_i16" => {
+                let kind = Num::of(name);
+                let a = self.read_num(v, 0, kind);
+                let b = self.read_num(v, 1, kind);
+                let r = self.binary(name, kind, a, b);
+                self.write_num(v, r, kind);
+            }
+            "v_min3_f32" | "v_max3_f32" | "v_med3_f32" | "v_min3_f16" | "v_max3_f16" | "v_med3_f16"
+            | "v_min3_i32" | "v_min3_u32" | "v_max3_i32" | "v_max3_u32" | "v_med3_i32"
+            | "v_med3_u32" | "v_min3_i16" | "v_min3_u16" | "v_max3_i16" | "v_max3_u16"
+            | "v_med3_i16" | "v_med3_u16" => {
+                let kind = Num::of(name);
+                let [a, b, c] = [0, 1, 2].map(|i| self.read_num(v, i, kind));
+                let r = if name == "v_med3_f32" && self.opts.native_rdna3() && !self.flush_f32_inputs {
+                    self.native_med3_f32(a, b, c)
+                } else {
+                    let ty = self.num_ty(kind);
+                    self.three_way(ty, name, [a, b, c])
                 };
-                let acc_u = if self.flush_f32_inputs && !self.fp_clean.src_is_clean(self.at as usize, 3) {
-                    self.flush_f32_input(acc_u)
-                } else {
-                    acc_u
-                };
-                let c = self.b.bitcast(f32_ty, acc_u);
-                if name == "v_mac_f32" {
-                    self.write_mad_f32(v, [a, b, c]);
-                } else {
-                    let r = self.emit_fma_f32([a, b, c], name.contains("legacy"));
-                    self.write_fused_f32(v, [a, b, c], r);
-                }
-            }
-            "v_fmamk_f32" | "v_madmk_f32" | "v_fmaak_f32" | "v_madak_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let c = self.read_valu_f32(v, 2);
-                if name.starts_with("v_fma") {
-                    let r = self.emit_fma_f32([a, b, c], false);
-                    self.write_fused_f32(v, [a, b, c], r);
-                } else {
-                    self.write_mad_f32(v, [a, b, c]);
-                }
-            }
-            "v_min_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let r = self.b.glsl(f32_ty, GLSL_N_MIN, &[a, b]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_max_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let r = self.b.glsl(f32_ty, GLSL_N_MAX, &[a, b]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_min3_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let c = self.read_valu_f32(v, 2);
-                let m = self.b.glsl(f32_ty, GLSL_N_MIN, &[a, b]);
-                let r = self.b.glsl(f32_ty, GLSL_N_MIN, &[m, c]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_max3_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let c = self.read_valu_f32(v, 2);
-                let m = self.b.glsl(f32_ty, GLSL_N_MAX, &[a, b]);
-                let r = self.b.glsl(f32_ty, GLSL_N_MAX, &[m, c]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_med3_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let c = self.read_valu_f32(v, 2);
-                if self.opts.native_rdna3() && !self.flush_f32_inputs {
-                    let r = self.native_med3_f32(a, b, c);
-                    self.write_valu_dst_f32(v, r);
-                    return Ok(());
-                }
-                let lo = self.b.glsl(f32_ty, GLSL_N_MIN, &[a, b]);
-                let hi = self.b.glsl(f32_ty, GLSL_N_MAX, &[a, b]);
-                let t = self.b.glsl(f32_ty, GLSL_N_MIN, &[hi, c]);
-                let middle = self.b.glsl(f32_ty, GLSL_N_MAX, &[lo, t]);
-                let least = self.b.glsl(f32_ty, GLSL_N_MIN, &[lo, c]);
-                let nan_a = self.b.emit_res(OP_IS_NAN, bool_ty, &[a]);
-                let nan_b = self.b.emit_res(OP_IS_NAN, bool_ty, &[b]);
-                let nan_c = self.b.emit_res(OP_IS_NAN, bool_ty, &[c]);
-                let nan_ab = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[nan_a, nan_b]);
-                let nan = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[nan_ab, nan_c]);
-                let r = self.b.select(f32_ty, nan, least, middle);
-                self.write_valu_dst_f32(v, r);
+                self.write_num(v, r, kind);
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 let a = self.read_valu_f32(v, 0);
@@ -745,69 +707,64 @@ impl<'a> LoweringCtx<'a> {
                 }
                 self.write_valu_dst_f32_flushed(v, r);
             }
-            "v_rsq_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = self.b.glsl(f32_ty, GLSL_INVERSE_SQRT, &[a]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_sqrt_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = self.b.glsl(f32_ty, GLSL_SQRT, &[a]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_log_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = if self.opts.target.log2 { self.b.glsl(f32_ty, GLSL_LOG2, &[a]) } else { self.wide_log2(a) };
-                self.write_valu_dst_f32(v, r);
+            "v_rsq_f32" | "v_sqrt_f32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_rndne_f32"
+            | "v_sin_f32" | "v_cos_f32" | "v_log_f32" | "v_fract_f32" | "v_rcp_f16" | "v_rsq_f16"
+            | "v_sqrt_f16" | "v_log_f16" | "v_exp_f16" | "v_sin_f16" | "v_cos_f16" | "v_floor_f16"
+            | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" | "v_fract_f16" | "v_rcp_f64"
+            | "v_rsq_f64" | "v_sqrt_f64" | "v_floor_f64" | "v_ceil_f64" | "v_trunc_f64"
+            | "v_rndne_f64" | "v_fract_f64" => {
+                let kind = Num::of(name);
+                let a = self.read_num(v, 0, kind);
+                let ty = self.num_ty(kind);
+                let r = match name.split('_').nth(1) {
+                    Some("rcp") if kind == Num::F16 && self.opts.target.widen_rcp_f16 => {
+                        let wide = self.b.emit_res(OP_F_CONVERT, f32_ty, &[a]);
+                        let one = self.b.const_f32(1.0);
+                        let q = self.b.emit_res(OP_F_DIV, f32_ty, &[one, wide]);
+                        self.b.emit_res(OP_F_CONVERT, f16_ty, &[q])
+                    }
+                    Some("rcp") => {
+                        let one = self.float_const(kind.bits(), 1.0);
+                        self.b.emit_res(OP_F_DIV, ty, &[one, a])
+                    }
+                    Some("sin") => self.turns(ty, a, RADV_ALU_SIN_TURNS, false),
+                    Some("cos") => self.turns(ty, a, RADV_ALU_COS_TURNS, true),
+                    Some("log") if kind == Num::F32 && !self.opts.target.log2 => self.wide_log2(a),
+                    Some("fract") if kind == Num::F32 => {
+                        let r = self.b.glsl(f32_ty, GLSL_FRACT, &[a]);
+                        let max = self.b.const_f32(f32::from_bits(0x3f7f_ffff));
+                        let above = self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[r, max]);
+                        self.b.select(f32_ty, above, max, r)
+                    }
+                    _ => self.b.glsl(ty, unary_glsl(name), &[a]),
+                };
+                self.write_num(v, r, kind);
             }
             "v_exp_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let r = self.b.glsl(f32_ty, GLSL_EXP2, &[a]);
                 self.write_valu_dst_f32_flushed(v, r);
             }
-            "v_sin_f32" | "v_cos_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = if name == "v_sin_f32" {
-                    self.turns(f32_ty, a, RADV_ALU_SIN_TURNS, false)
+            "v_ldexp_f32" | "v_ldexp_f16" | "v_ldexp_f64" => {
+                let kind = Num::of(name);
+                let a = self.read_num(v, 0, kind);
+                let exp_u = if kind == Num::F16 {
+                    self.read_valu_u16(v, 1)
                 } else {
-                    self.turns(f32_ty, a, RADV_ALU_COS_TURNS, true)
+                    self.read_valu_u32(v, 1)
                 };
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_floor_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = self.b.glsl(f32_ty, GLSL_FLOOR, &[a]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_ceil_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = self.b.glsl(f32_ty, GLSL_CEIL, &[a]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_trunc_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = self.b.glsl(f32_ty, GLSL_TRUNC, &[a]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_rndne_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = self.b.glsl(f32_ty, GLSL_ROUND_EVEN, &[a]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_fract_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let r = self.b.glsl(f32_ty, GLSL_FRACT, &[a]);
-                let max = self.b.const_f32(f32::from_bits(0x3f7f_ffff));
-                let above = self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[r, max]);
-                let r = self.b.select(f32_ty, above, max, r);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_ldexp_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let exp_u = self.read_valu_u32(v, 1);
                 let i32_ty = self.b.ty_i32();
-                let exp_i = self.b.bitcast(i32_ty, exp_u);
-                let mut r = self.b.glsl(f32_ty, GLSL_LDEXP, &[a, exp_i]);
+                let exp_i = if kind == Num::F16 {
+                    self.b.emit_res(OP_S_CONVERT, i32_ty, &[exp_u])
+                } else {
+                    self.b.bitcast(i32_ty, exp_u)
+                };
+                let ty = self.num_ty(kind);
+                let mut r = self.b.glsl(ty, GLSL_LDEXP, &[a, exp_i]);
+                if kind != Num::F32 {
+                    self.write_num(v, r, kind);
+                    return Ok(());
+                }
                 if self.flush_f32 {
                     let ua = self.b.bitcast(u32_ty, a);
                     let c23 = self.b.const_u32(23);
@@ -825,27 +782,33 @@ impl<'a> LoweringCtx<'a> {
                 }
                 self.write_valu_dst_f32_flushed(v, r);
             }
-            "v_frexp_mant_f32" | "v_frexp_exp_i32_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let fr_ty = self.b.ty_frexp_result(f32_ty, 32);
-                let pair = self.b.glsl(fr_ty, GLSL_FREXP_STRUCT, &[a]);
-                if name == "v_frexp_mant_f32" {
-                    let m = self.b.composite_extract(f32_ty, pair, 0);
-                    self.write_valu_dst_f32(v, m);
+            "v_frexp_mant_f32" | "v_frexp_exp_i32_f32" | "v_frexp_mant_f16" | "v_frexp_exp_i16_f16"
+            | "v_frexp_mant_f64" | "v_frexp_exp_i32_f64" => {
+                let kind = Num::of(name);
+                let a = self.read_num(v, 0, kind);
+                let mantissa = name.starts_with("v_frexp_mant");
+                let ty = self.num_ty(kind);
+                let part = self.frexp_part(ty, kind.bits(), a, mantissa);
+                if mantissa {
+                    self.write_num(v, part, kind);
+                } else if kind == Num::F16 {
+                    let e16 = self.b.emit_res(OP_U_CONVERT, u16_ty, &[part]);
+                    self.write_valu_dst_u16(v, e16);
                 } else {
-                    let i32_ty = self.b.ty_i32();
-                    let e = self.b.composite_extract(i32_ty, pair, 1);
-                    let eu = self.b.bitcast(u32_ty, e);
+                    let eu = self.b.bitcast(u32_ty, part);
                     self.write_valu_dst_u32(v, eu);
                 }
             }
-            "v_div_scale_f32" => {
-                let num = self.read_valu_f32(v, 0);
-                let den = self.read_valu_u32(v, 1);
-                let _den = self.f32_source(v, 1, den);
-                let sel = self.read_valu_u32(v, 2);
-                let _sel = self.f32_source(v, 2, sel);
-                self.write_valu_dst_f32(v, num);
+            "v_div_scale_f32" | "v_div_scale_f64" => {
+                let kind = Num::of(name);
+                let num = self.read_num(v, 0, kind);
+                if kind == Num::F32 {
+                    for idx in 1..3 {
+                        let u = self.read_valu_u32(v, idx);
+                        self.f32_source(v, idx, u);
+                    }
+                }
+                self.write_num(v, num, kind);
                 if let Some(Operand::Scalar { code, .. }) = v.carry {
                     let cf = self.b.const_bool(false);
                     self.write_lane_mask(code, cf, false);
@@ -889,15 +852,8 @@ impl<'a> LoweringCtx<'a> {
                 let sign = self.b.const_u32(0x8000_0000);
                 let mut bits = [0u32; 3];
                 for (i, slot) in bits.iter_mut().enumerate() {
-                    let mut u = self.read_valu_u32(v, i);
-                    if (v.abs >> i) & 1 != 0 {
-                        let magnitude = self.b.const_u32(0x7fff_ffff);
-                        u = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, magnitude]);
-                    }
-                    if (v.neg >> i) & 1 != 0 {
-                        u = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[u, sign]);
-                    }
-                    *slot = u;
+                    let u = self.read_valu_u32(v, i);
+                    *slot = self.with_abs_neg(v, i, u, 0x8000_0000);
                 }
                 let [xb, yb, zb] = bits;
                 let returned = match name {
@@ -908,11 +864,7 @@ impl<'a> LoweringCtx<'a> {
                 let [x, y, z] =
                     [0, 1, 2].map(|i| (!self.flush_f32_inputs || returned[i]).then(|| self.b.bitcast(f32_ty, bits[i])));
                 let [fx, fy, fz] = [(0usize, xb, x), (1, yb, y), (2, zb, z)].map(|(idx, u, f)| {
-                    let flushed = if self.flush_f32_inputs && !self.fp_clean.src_is_clean(self.at as usize, idx) {
-                        self.flush_f32_input(u)
-                    } else {
-                        u
-                    };
+                    let flushed = self.flush_source(idx, u);
                     match f {
                         Some(f) if flushed == u => f,
                         _ => self.b.bitcast(f32_ty, flushed),
@@ -974,159 +926,34 @@ impl<'a> LoweringCtx<'a> {
                 self.write_valu_dst_f32(v, r);
             }
 
-            "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_min_f16"
-            | "v_max_f16" => {
+            "v_fma_f16" | "v_mad_f16" | "v_fmaak_f16" | "v_madak_f16" | "v_fmamk_f16" | "v_madmk_f16"
+            | "v_fmac_f16" | "v_mac_f16" => {
                 let a = self.read_valu_f16(v, 0);
                 let b = self.read_valu_f16(v, 1);
-                let r = match name {
-                    "v_add_f16" => self.half_of_two(OP_F_ADD, a, b),
-                    "v_sub_f16" => self.half_of_two(OP_F_SUB, a, b),
-                    "v_subrev_f16" => self.half_of_two(OP_F_SUB, b, a),
-                    "v_mul_f16" => self.half_of_two(OP_F_MUL, a, b),
-                    "v_min_f16" => self.b.glsl(f16_ty, GLSL_N_MIN, &[a, b]),
-                    _ => self.b.glsl(f16_ty, GLSL_N_MAX, &[a, b]),
-                };
-                self.write_valu_dst_f16(v, r);
-            }
-            "v_fma_f16" | "v_mad_f16" | "v_fmaak_f16" | "v_madak_f16" => {
-                let a = self.read_valu_f16(v, 0);
-                let b = self.read_valu_f16(v, 1);
-                let c = self.read_valu_f16(v, 2);
-                let r = self.half_fma(a, b, c);
-                self.write_valu_dst_f16(v, r);
-            }
-            "v_fmamk_f16" | "v_madmk_f16" => {
-                let a = self.read_valu_f16(v, 0);
-                let k = self.read_valu_f16(v, 1);
-                let b = self.read_valu_f16(v, 2);
-                let r = self.half_fma(a, k, b);
-                self.write_valu_dst_f16(v, r);
-            }
-            "v_fmac_f16" | "v_mac_f16" => {
-                let a = self.read_valu_f16(v, 0);
-                let b = self.read_valu_f16(v, 1);
-                let dst_hi = (v.opsel >> 3) & 1 != 0;
-                let acc_u16 = match v.dst {
-                    Some(op) => self.read_op_u16(&op, dst_hi),
-                    None => self.b.const_u16(0),
-                };
-                let c = self.b.bitcast(f16_ty, acc_u16);
-                let r = self.half_fma(a, b, c);
-                self.write_valu_dst_f16(v, r);
-            }
-            "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
-                let a = self.read_valu_f16(v, 0);
-                let b = self.read_valu_f16(v, 1);
-                let c = self.read_valu_f16(v, 2);
-                let r = match name {
-                    "v_min3_f16" => {
-                        let m = self.b.glsl(f16_ty, GLSL_N_MIN, &[a, b]);
-                        self.b.glsl(f16_ty, GLSL_N_MIN, &[m, c])
-                    }
-                    "v_max3_f16" => {
-                        let m = self.b.glsl(f16_ty, GLSL_N_MAX, &[a, b]);
-                        self.b.glsl(f16_ty, GLSL_N_MAX, &[m, c])
-                    }
-                    _ => {
-                        let lo = self.b.glsl(f16_ty, GLSL_N_MIN, &[a, b]);
-                        let hi = self.b.glsl(f16_ty, GLSL_N_MAX, &[a, b]);
-                        let t = self.b.glsl(f16_ty, GLSL_N_MIN, &[hi, c]);
-                        let middle = self.b.glsl(f16_ty, GLSL_N_MAX, &[lo, t]);
-                        let least = self.b.glsl(f16_ty, GLSL_N_MIN, &[lo, c]);
-                        let bool_ty = self.b.ty_bool();
-                        let nan_a = self.b.emit_res(OP_IS_NAN, bool_ty, &[a]);
-                        let nan_b = self.b.emit_res(OP_IS_NAN, bool_ty, &[b]);
-                        let nan_c = self.b.emit_res(OP_IS_NAN, bool_ty, &[c]);
-                        let nan_ab = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[nan_a, nan_b]);
-                        let nan = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[nan_ab, nan_c]);
-                        self.b.select(f16_ty, nan, least, middle)
-                    }
-                };
-                self.write_valu_dst_f16(v, r);
-            }
-            "v_rcp_f16" | "v_rsq_f16" | "v_sqrt_f16" | "v_log_f16" | "v_exp_f16" | "v_sin_f16"
-            | "v_cos_f16" | "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16"
-            | "v_fract_f16" => {
-                let a = self.read_valu_f16(v, 0);
-                let r = match name {
-                    "v_rcp_f16" if self.opts.target.widen_rcp_f16 => {
-                        let wide = self.b.emit_res(OP_F_CONVERT, f32_ty, &[a]);
-                        let one = self.b.const_f32(1.0);
-                        let q = self.b.emit_res(OP_F_DIV, f32_ty, &[one, wide]);
-                        self.b.emit_res(OP_F_CONVERT, f16_ty, &[q])
-                    }
-                    "v_rcp_f16" => {
-                        let one = self.b.const_f16_bits(0x3C00);
-                        self.b.emit_res(OP_F_DIV, f16_ty, &[one, a])
-                    }
-                    "v_rsq_f16" => self.b.glsl(f16_ty, GLSL_INVERSE_SQRT, &[a]),
-                    "v_sqrt_f16" => self.b.glsl(f16_ty, GLSL_SQRT, &[a]),
-                    "v_log_f16" => self.b.glsl(f16_ty, GLSL_LOG2, &[a]),
-                    "v_exp_f16" => self.b.glsl(f16_ty, GLSL_EXP2, &[a]),
-                    "v_sin_f16" => self.turns(f16_ty, a, RADV_ALU_SIN_TURNS, false),
-                    "v_cos_f16" => self.turns(f16_ty, a, RADV_ALU_COS_TURNS, true),
-                    "v_floor_f16" => self.b.glsl(f16_ty, GLSL_FLOOR, &[a]),
-                    "v_ceil_f16" => self.b.glsl(f16_ty, GLSL_CEIL, &[a]),
-                    "v_trunc_f16" => self.b.glsl(f16_ty, GLSL_TRUNC, &[a]),
-                    "v_rndne_f16" => self.b.glsl(f16_ty, GLSL_ROUND_EVEN, &[a]),
-                    _ => self.b.glsl(f16_ty, GLSL_FRACT, &[a]),
-                };
-                self.write_valu_dst_f16(v, r);
-            }
-            "v_ldexp_f16" => {
-                let a = self.read_valu_f16(v, 0);
-                let b16 = self.read_valu_u16(v, 1);
-                let i32_ty = self.b.ty_i32();
-                let exp_i = self.b.emit_res(OP_S_CONVERT, i32_ty, &[b16]);
-                let r = self.b.glsl(f16_ty, GLSL_LDEXP, &[a, exp_i]);
-                self.write_valu_dst_f16(v, r);
-            }
-            "v_frexp_mant_f16" | "v_frexp_exp_i16_f16" => {
-                let a = self.read_valu_f16(v, 0);
-                let fr_ty = self.b.ty_frexp_result(f16_ty, 16);
-                let pair = self.b.glsl(fr_ty, GLSL_FREXP_STRUCT, &[a]);
-                if name == "v_frexp_mant_f16" {
-                    let m = self.b.composite_extract(f16_ty, pair, 0);
-                    self.write_valu_dst_f16(v, m);
+                let c = if name.contains("mac") {
+                    let dst_hi = (v.opsel >> 3) & 1 != 0;
+                    let acc_u16 = match v.dst {
+                        Some(op) => self.read_op_u16(&op, dst_hi),
+                        None => self.b.const_u16(0),
+                    };
+                    self.b.bitcast(f16_ty, acc_u16)
                 } else {
-                    let i32_ty = self.b.ty_i32();
-                    let e = self.b.composite_extract(i32_ty, pair, 1);
-                    let e16 = self.b.emit_res(OP_U_CONVERT, u16_ty, &[e]);
-                    self.write_valu_dst_u16(v, e16);
-                }
+                    self.read_valu_f16(v, 2)
+                };
+                let r = self.half_fma(a, b, c);
+                self.write_valu_dst_f16(v, r);
             }
             "v_pack_b32_f16" => {
                 let mut halves = [0; 2];
                 for (i, half) in halves.iter_mut().enumerate() {
                     let u = self.read_valu_u16(v, i);
-                    let mut w = self.b.emit_res(OP_U_CONVERT, u32_ty, &[u]);
-                    if (v.abs >> i) & 1 != 0 {
-                        let rest = self.b.const_u32(0x7fff);
-                        w = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w, rest]);
-                    }
-                    if (v.neg >> i) & 1 != 0 {
-                        let sign = self.b.const_u32(0x8000);
-                        w = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[w, sign]);
-                    }
-                    *half = w;
+                    let w = self.b.emit_res(OP_U_CONVERT, u32_ty, &[u]);
+                    *half = self.with_abs_neg(v, i, w, 0x8000);
                 }
-                let c16 = self.b.const_u32(16);
-                let hi = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[halves[1], c16]);
-                let res = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[halves[0], hi]);
+                let res = self.pack_halves(halves[0], halves[1]);
                 self.write_valu_dst_u32(v, res);
             }
 
-            "v_add_f64" | "v_mul_f64" | "v_min_f64" | "v_max_f64" => {
-                let a = self.read_valu_f64(v, 0);
-                let b = self.read_valu_f64(v, 1);
-                let r = match name {
-                    "v_add_f64" => self.b.emit_res(OP_F_ADD, f64_ty, &[a, b]),
-                    "v_mul_f64" => self.b.emit_res(OP_F_MUL, f64_ty, &[a, b]),
-                    "v_min_f64" => self.b.glsl(f64_ty, GLSL_N_MIN, &[a, b]),
-                    _ => self.b.glsl(f64_ty, GLSL_N_MAX, &[a, b]),
-                };
-                self.write_valu_dst_f64(v, r);
-            }
             "v_fma_f64" | "v_div_fmas_f64" => {
                 let a = self.read_valu_f64(v, 0);
                 let b = self.read_valu_f64(v, 1);
@@ -1134,68 +961,24 @@ impl<'a> LoweringCtx<'a> {
                 let r = self.b.glsl(f64_ty, GLSL_FMA, &[a, b, c]);
                 self.write_valu_dst_f64(v, r);
             }
-            "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" | "v_floor_f64" | "v_ceil_f64"
-            | "v_trunc_f64" | "v_rndne_f64" | "v_fract_f64" => {
-                let a = self.read_valu_f64(v, 0);
-                let r = match name {
-                    "v_rcp_f64" => {
-                        let one = self.b.const_f64_bits(1.0_f64.to_bits());
-                        self.b.emit_res(OP_F_DIV, f64_ty, &[one, a])
-                    }
-                    "v_rsq_f64" => self.b.glsl(f64_ty, GLSL_INVERSE_SQRT, &[a]),
-                    "v_sqrt_f64" => self.b.glsl(f64_ty, GLSL_SQRT, &[a]),
-                    "v_floor_f64" => self.b.glsl(f64_ty, GLSL_FLOOR, &[a]),
-                    "v_ceil_f64" => self.b.glsl(f64_ty, GLSL_CEIL, &[a]),
-                    "v_trunc_f64" => self.b.glsl(f64_ty, GLSL_TRUNC, &[a]),
-                    "v_rndne_f64" => self.b.glsl(f64_ty, GLSL_ROUND_EVEN, &[a]),
-                    _ => self.b.glsl(f64_ty, GLSL_FRACT, &[a]),
-                };
-                self.write_valu_dst_f64(v, r);
-            }
-            "v_ldexp_f64" => {
-                let a = self.read_valu_f64(v, 0);
-                let exp_u = self.read_valu_u32(v, 1);
-                let i32_ty = self.b.ty_i32();
-                let exp_i = self.b.bitcast(i32_ty, exp_u);
-                let r = self.b.glsl(f64_ty, GLSL_LDEXP, &[a, exp_i]);
-                self.write_valu_dst_f64(v, r);
-            }
-            "v_div_scale_f64" => {
-                let num = self.read_valu_f64(v, 0);
-                self.write_valu_dst_f64(v, num);
-                if let Some(Operand::Scalar { code, .. }) = v.carry {
-                    let cf = self.b.const_bool(false);
-                    self.write_lane_mask(code, cf, false);
-                }
-            }
             "v_div_fixup_f64" => {
                 let r = self.div_fixup_f64(v);
                 self.write_valu_dst_f64(v, r);
             }
-            "v_frexp_mant_f64" | "v_frexp_exp_i32_f64" => {
-                let a = self.read_valu_f64(v, 0);
-                let fr_ty = self.b.ty_frexp_result(f64_ty, 64);
-                let pair = self.b.glsl(fr_ty, GLSL_FREXP_STRUCT, &[a]);
-                if name == "v_frexp_mant_f64" {
-                    let m = self.b.composite_extract(f64_ty, pair, 0);
-                    self.write_valu_dst_f64(v, m);
-                } else {
-                    let i32_ty = self.b.ty_i32();
-                    let e = self.b.composite_extract(i32_ty, pair, 1);
-                    let eu = self.b.bitcast(u32_ty, e);
-                    self.write_valu_dst_u32(v, eu);
-                }
-            }
 
-            "v_cvt_f32_i32" => {
+            "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f64_i32" | "v_cvt_f64_u32" => {
                 let a = self.read_valu_u32(v, 0);
-                let r = self.b.emit_res(OP_CONVERT_S_TO_F, f32_ty, &[a]);
-                self.write_valu_dst_f32(v, r);
-            }
-            "v_cvt_f32_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let r = self.cvt_u32_to_f32(a);
-                self.write_valu_dst_f32(v, r);
+                let wide = name.starts_with("v_cvt_f64");
+                let r = if name.ends_with("_i32") {
+                    self.b.emit_res(OP_CONVERT_S_TO_F, if wide { f64_ty } else { f32_ty }, &[a])
+                } else {
+                    self.cvt_u32_to_float(a, wide)
+                };
+                if wide {
+                    self.write_valu_dst_f64(v, r);
+                } else {
+                    self.write_valu_dst_f32(v, r);
+                }
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" => {
                 let a = self.read_valu_f32(v, 0);
@@ -1232,16 +1015,6 @@ impl<'a> LoweringCtx<'a> {
                 let d = self.b.emit_res(OP_F_CONVERT, f64_ty, &[a]);
                 self.write_valu_dst_f64(v, d);
             }
-            "v_cvt_f64_i32" => {
-                let a = self.read_valu_u32(v, 0);
-                let d = self.b.emit_res(OP_CONVERT_S_TO_F, f64_ty, &[a]);
-                self.write_valu_dst_f64(v, d);
-            }
-            "v_cvt_f64_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let d = self.cvt_u32_to_f64(a);
-                self.write_valu_dst_f64(v, d);
-            }
             "v_cvt_i32_f64" | "v_cvt_u32_f64" => {
                 let a = self.read_valu_f64(v, 0);
                 let signed = name == "v_cvt_i32_f64";
@@ -1265,60 +1038,38 @@ impl<'a> LoweringCtx<'a> {
                 let value = self.b.emit_res(op, u32_ty, &[safe]);
                 self.write_valu_dst_u32(v, value);
             }
-            "v_cvt_f16_i16" => {
+            "v_cvt_f16_i16" | "v_cvt_f16_u16" => {
                 let a = self.read_valu_u16(v, 0);
-                let h = self.half_result(|l| l.b.emit_res(OP_CONVERT_S_TO_F, f16_ty, &[a]), |l| (l.b.emit_res(OP_CONVERT_S_TO_F, f32_ty, &[a]), Wide::F32));
+                let op = if name == "v_cvt_f16_i16" { OP_CONVERT_S_TO_F } else { OP_CONVERT_U_TO_F };
+                let h = self.half_result(|l| l.b.emit_res(op, f16_ty, &[a]), |l| (l.b.emit_res(op, f32_ty, &[a]), Wide::F32));
                 self.write_valu_dst_f16(v, h);
             }
-            "v_cvt_f16_u16" => {
-                let a = self.read_valu_u16(v, 0);
-                let h = self.half_result(|l| l.b.emit_res(OP_CONVERT_U_TO_F, f16_ty, &[a]), |l| (l.b.emit_res(OP_CONVERT_U_TO_F, f32_ty, &[a]), Wide::F32));
-                self.write_valu_dst_f16(v, h);
-            }
-            "v_cvt_i16_f16" | "v_cvt_u16_f16" => {
+            "v_cvt_i16_f16" | "v_cvt_u16_f16" | "v_cvt_norm_i16_f16" | "v_cvt_norm_u16_f16" => {
                 let a = self.read_valu_f16(v, 0);
                 let a = self.half_to_f32_nan_as_zero(a);
-                let (lo, hi, op) = if name == "v_cvt_i16_f16" {
-                    (-32768.0, 32767.0, OP_CONVERT_F_TO_S)
+                let norm = name.starts_with("v_cvt_norm");
+                let (lo, max, op) = if name.contains("_i16") {
+                    (if norm { -1.0 } else { -32768.0 }, 32767.0, OP_CONVERT_F_TO_S)
                 } else {
                     (0.0, 65535.0, OP_CONVERT_F_TO_U)
                 };
                 // SPIR-V leaves a conversion out of range undefined; the console saturates.
                 let lo = self.b.const_f32(lo);
-                let hi = self.b.const_f32(hi);
-                let bounded = self.b.glsl(f32_ty, GLSL_N_CLAMP, &[a, lo, hi]);
+                let hi = self.b.const_f32(if norm { 1.0 } else { max });
+                let mut bounded = self.b.glsl(f32_ty, GLSL_N_CLAMP, &[a, lo, hi]);
+                if norm {
+                    let wide = self.b.emit_res(OP_F_CONVERT, f64_ty, &[bounded]);
+                    let max = self.b.const_f64_bits(f64::from(max).to_bits());
+                    let scaled = self.b.emit_res(OP_F_MUL, f64_ty, &[wide, max]);
+                    let rounded = self.b.glsl(f64_ty, GLSL_ROUND_EVEN, &[scaled]);
+                    bounded = self.b.emit_res(OP_F_CONVERT, f32_ty, &[rounded]);
+                }
                 let wide = self.b.emit_res(op, u32_ty, &[bounded]);
                 let r = self.b.emit_res(OP_U_CONVERT, u16_ty, &[wide]);
                 self.write_valu_dst_u16(v, r);
             }
-            "v_cvt_norm_i16_f16" | "v_cvt_norm_u16_f16" => {
-                let a = self.read_valu_f16(v, 0);
-                let a = self.half_to_f32_nan_as_zero(a);
-                let (lo, max, op) = if name == "v_cvt_norm_i16_f16" {
-                    (-1.0, 32767.0f64, OP_CONVERT_F_TO_S)
-                } else {
-                    (0.0, 65535.0f64, OP_CONVERT_F_TO_U)
-                };
-                let lo = self.b.const_f32(lo);
-                let one = self.b.const_f32(1.0);
-                let bounded = self.b.glsl(f32_ty, GLSL_N_CLAMP, &[a, lo, one]);
-                let f64_ty = self.b.ty_f64();
-                let bounded = self.b.emit_res(OP_F_CONVERT, f64_ty, &[bounded]);
-                let max = self.b.const_f64_bits(max.to_bits());
-                let scaled = self.b.emit_res(OP_F_MUL, f64_ty, &[bounded, max]);
-                let rounded = self.b.glsl(f64_ty, GLSL_ROUND_EVEN, &[scaled]);
-                let rounded = self.b.emit_res(OP_F_CONVERT, f32_ty, &[rounded]);
-                let wide = self.b.emit_res(op, u32_ty, &[rounded]);
-                let r = self.b.emit_res(OP_U_CONVERT, u16_ty, &[wide]);
-                self.write_valu_dst_u16(v, r);
-            }
             "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
-                let sh = match name {
-                    "v_cvt_f32_ubyte0" => 0,
-                    "v_cvt_f32_ubyte1" => 8,
-                    "v_cvt_f32_ubyte2" => 16,
-                    _ => 24,
-                };
+                let sh = 8 * u32::from(name.as_bytes()[name.len() - 1] - b'0');
                 let a = self.read_valu_u32(v, 0);
                 let csh = self.b.const_u32(sh);
                 let c8 = self.b.const_u32(8);
@@ -1346,9 +1097,7 @@ impl<'a> LoweringCtx<'a> {
                     let (a, b) = (self.read_valu_signed(v, 0), self.read_valu_signed(v, 1));
                     let low = self.bits_toward_zero(a);
                     let high = self.bits_toward_zero(b);
-                    let c16 = self.b.const_u32(16);
-                    let high = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[high, c16]);
-                    self.b.emit_res(OP_BITWISE_OR, u32_ty, &[low, high])
+                    self.pack_halves(low, high)
                 } else {
                     let (a, b) = (self.read_valu_f32(v, 0), self.read_valu_f32(v, 1));
                     let vec2_ty = self.b.ty_vec2_f32();
@@ -1357,24 +1106,18 @@ impl<'a> LoweringCtx<'a> {
                 };
                 self.write_valu_dst_u32(v, r);
             }
-            "v_cvt_pknorm_i16_f32" => {
+            "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+                let signed = name == "v_cvt_pknorm_i16_f32";
                 let mut a = self.read_valu_f32(v, 0);
                 let mut b = self.read_valu_f32(v, 1);
-                if !self.opts.target.keeps_nan_payloads {
+                if signed && !self.opts.target.keeps_nan_payloads {
                     a = self.zero_for_nan(v, 0, a);
                     b = self.zero_for_nan(v, 1, b);
                 }
                 let vec2_ty = self.b.ty_vec2_f32();
                 let ab = self.b.composite_construct(vec2_ty, &[a, b]);
-                let r = self.b.glsl(u32_ty, GLSL_PACK_SNORM_2X16, &[ab]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_cvt_pknorm_u16_f32" => {
-                let a = self.read_valu_f32(v, 0);
-                let b = self.read_valu_f32(v, 1);
-                let vec2_ty = self.b.ty_vec2_f32();
-                let ab = self.b.composite_construct(vec2_ty, &[a, b]);
-                let r = self.b.glsl(u32_ty, GLSL_PACK_UNORM_2X16, &[ab]);
+                let pack = if signed { GLSL_PACK_SNORM_2X16 } else { GLSL_PACK_UNORM_2X16 };
+                let r = self.b.glsl(u32_ty, pack, &[ab]);
                 self.write_valu_dst_u32(v, r);
             }
             "v_cvt_pk_i16_i32" => {
@@ -1397,9 +1140,7 @@ impl<'a> LoweringCtx<'a> {
                 let hi_bound = self.b.const_u32(65535);
                 let ac = self.b.glsl(u32_ty, GLSL_U_MIN, &[a, hi_bound]);
                 let bc = self.b.glsl(u32_ty, GLSL_U_MIN, &[b, hi_bound]);
-                let c16 = self.b.const_u32(16);
-                let hi = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[bc, c16]);
-                let r = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[ac, hi]);
+                let r = self.pack_halves(ac, bc);
                 self.write_valu_dst_u32(v, r);
             }
             "v_cvt_pk_u8_f32" => {
@@ -1422,68 +1163,31 @@ impl<'a> LoweringCtx<'a> {
                 self.write_valu_dst_u32(v, r);
             }
 
-            "v_add_nc_u32" => {
+            "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" => {
                 let a = self.read_valu_u32(v, 0);
                 let b = self.read_valu_u32(v, 1);
+                let add = name == "v_add_nc_u32";
+                let (x, y) = if name == "v_subrev_nc_u32" { (b, a) } else { (a, b) };
                 let r = if v.clamp {
-                    let carry_ty = self.b.ty_carry_result();
-                    let p = self.b.emit_res(OP_I_ADD_CARRY, carry_ty, &[a, b]);
-                    let s = self.b.composite_extract(u32_ty, p, 0);
-                    let c = self.b.composite_extract(u32_ty, p, 1);
-                    let zero = self.b.const_u32(0);
-                    let ov = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[c, zero]);
-                    let max_u = self.b.const_u32(u32::MAX);
-                    self.b.select(u32_ty, ov, max_u, s)
+                    let op = if add { OP_I_ADD_CARRY } else { OP_I_SUB_BORROW };
+                    let (res, over) = self.carry_chain(op, x, y, None);
+                    let sat = self.b.const_u32(if add { u32::MAX } else { 0 });
+                    self.b.select(u32_ty, over, sat, res)
                 } else {
-                    self.b.emit_res(OP_I_ADD, u32_ty, &[a, b])
+                    self.b.emit_res(if add { OP_I_ADD } else { OP_I_SUB }, u32_ty, &[x, y])
                 };
                 self.write_valu_dst_u32(v, r);
             }
-            "v_sub_nc_u32" => {
+            "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32"
+            | "v_subrev_co_ci_u32" => {
                 let a = self.read_valu_u32(v, 0);
                 let b = self.read_valu_u32(v, 1);
-                let r = if v.clamp {
-                    let carry_ty = self.b.ty_carry_result();
-                    let p = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[a, b]);
-                    let d = self.b.composite_extract(u32_ty, p, 0);
-                    let bw = self.b.composite_extract(u32_ty, p, 1);
-                    let zero = self.b.const_u32(0);
-                    let uf = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bw, zero]);
-                    self.b.select(u32_ty, uf, zero, d)
-                } else {
-                    self.b.emit_res(OP_I_SUB, u32_ty, &[a, b])
-                };
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_subrev_nc_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let r = if v.clamp {
-                    let carry_ty = self.b.ty_carry_result();
-                    let p = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[b, a]);
-                    let d = self.b.composite_extract(u32_ty, p, 0);
-                    let bw = self.b.composite_extract(u32_ty, p, 1);
-                    let zero = self.b.const_u32(0);
-                    let uf = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bw, zero]);
-                    self.b.select(u32_ty, uf, zero, d)
-                } else {
-                    self.b.emit_res(OP_I_SUB, u32_ty, &[b, a])
-                };
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let carry_ty = self.b.ty_carry_result();
-                let (pair, is_add) = match name {
-                    "v_add_co_u32" => (self.b.emit_res(OP_I_ADD_CARRY, carry_ty, &[a, b]), true),
-                    "v_sub_co_u32" => (self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[a, b]), false),
-                    _ => (self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[b, a]), false),
-                };
-                let mut res = self.b.composite_extract(u32_ty, pair, 0);
-                let c = self.b.composite_extract(u32_ty, pair, 1);
-                let zero = self.b.const_u32(0);
-                let c_bool = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[c, zero]);
+                let carry_in =
+                    name.ends_with("_ci_u32").then(|| self.read_lane_mask_bit(&v.src[2]));
+                let is_add = name.starts_with("v_add");
+                let op = if is_add { OP_I_ADD_CARRY } else { OP_I_SUB_BORROW };
+                let (x, y) = if name.starts_with("v_subrev") { (b, a) } else { (a, b) };
+                let (mut res, c_bool) = self.carry_chain(op, x, y, carry_in);
                 if v.clamp {
                     let sat = self.b.const_u32(if is_add { u32::MAX } else { 0 });
                     res = self.b.select(u32_ty, c_bool, sat, res);
@@ -1497,134 +1201,74 @@ impl<'a> LoweringCtx<'a> {
                     self.write_lane_mask(code, c_bool, false);
                 }
             }
-            "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
+            "v_add3_u32" | "v_and_or_b32" | "v_or3_b32" | "v_xor3_b32" | "v_xad_u32" => {
                 let a = self.read_valu_u32(v, 0);
                 let b = self.read_valu_u32(v, 1);
-                let cin_bool = self.read_lane_mask_bit(&v.src[2]);
-                let one = self.b.const_u32(1);
-                let zero = self.b.const_u32(0);
-                let cin = self.b.select(u32_ty, cin_bool, one, zero);
-                let carry_ty = self.b.ty_carry_result();
-                let (mut res, cout_u) = match name {
-                    "v_add_co_ci_u32" => {
-                        let p1 = self.b.emit_res(OP_I_ADD_CARRY, carry_ty, &[a, b]);
-                        let s1 = self.b.composite_extract(u32_ty, p1, 0);
-                        let c1 = self.b.composite_extract(u32_ty, p1, 1);
-                        let p2 = self.b.emit_res(OP_I_ADD_CARRY, carry_ty, &[s1, cin]);
-                        let s2 = self.b.composite_extract(u32_ty, p2, 0);
-                        let c2 = self.b.composite_extract(u32_ty, p2, 1);
-                        let c = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[c1, c2]);
-                        (s2, c)
-                    }
-                    "v_sub_co_ci_u32" => {
-                        let p1 = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[a, b]);
-                        let d1 = self.b.composite_extract(u32_ty, p1, 0);
-                        let b1 = self.b.composite_extract(u32_ty, p1, 1);
-                        let p2 = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[d1, cin]);
-                        let d2 = self.b.composite_extract(u32_ty, p2, 0);
-                        let b2 = self.b.composite_extract(u32_ty, p2, 1);
-                        let bw = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[b1, b2]);
-                        (d2, bw)
-                    }
-                    _ => {
-                        let p1 = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[b, a]);
-                        let d1 = self.b.composite_extract(u32_ty, p1, 0);
-                        let b1 = self.b.composite_extract(u32_ty, p1, 1);
-                        let p2 = self.b.emit_res(OP_I_SUB_BORROW, carry_ty, &[d1, cin]);
-                        let d2 = self.b.composite_extract(u32_ty, p2, 0);
-                        let b2 = self.b.composite_extract(u32_ty, p2, 1);
-                        let bw = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[b1, b2]);
-                        (d2, bw)
-                    }
+                let c = self.read_valu_u32(v, 2);
+                let (first, second) = match name {
+                    "v_add3_u32" => (OP_I_ADD, OP_I_ADD),
+                    "v_and_or_b32" => (OP_BITWISE_AND, OP_BITWISE_OR),
+                    "v_or3_b32" => (OP_BITWISE_OR, OP_BITWISE_OR),
+                    "v_xor3_b32" => (OP_BITWISE_XOR, OP_BITWISE_XOR),
+                    _ => (OP_BITWISE_XOR, OP_I_ADD),
                 };
-                let cout = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[cout_u, zero]);
-                if v.clamp {
-                    let sat = self.b.const_u32(if name == "v_add_co_ci_u32" {
-                        u32::MAX
-                    } else {
-                        0
-                    });
-                    res = self.b.select(u32_ty, cout, sat, res);
-                }
-                self.write_valu_dst_u32(v, res);
-                let carry_dst = v.carry.unwrap_or(Operand::Scalar {
-                    code: 106,
-                    dwords: 1 + u8::from(self.wave64),
-                });
-                if let Operand::Scalar { code, .. } = carry_dst {
-                    self.write_lane_mask(code, cout, false);
-                }
+                let ab = self.b.emit_res(first, u32_ty, &[a, b]);
+                let r = self.b.emit_res(second, u32_ty, &[ab, c]);
+                self.write_valu_dst_u32(v, r);
             }
-            "v_add3_u32" => {
+            "v_lshl_add_u32" | "v_lshl_or_b32" | "v_add_lshl_u32" => {
                 let a = self.read_valu_u32(v, 0);
                 let b = self.read_valu_u32(v, 1);
                 let c = self.read_valu_u32(v, 2);
-                let ab = self.b.emit_res(OP_I_ADD, u32_ty, &[a, b]);
-                let r = self.b.emit_res(OP_I_ADD, u32_ty, &[ab, c]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_lshl_add_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let m31 = self.b.const_u32(31);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[b, m31]);
-                let s = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[a, sh]);
-                let r = self.b.emit_res(OP_I_ADD, u32_ty, &[s, c]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_add_lshl_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let m31 = self.b.const_u32(31);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[c, m31]);
-                let s = self.b.emit_res(OP_I_ADD, u32_ty, &[a, b]);
-                let r = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[s, sh]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_lshl_or_b32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let m31 = self.b.const_u32(31);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[b, m31]);
-                let s = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[a, sh]);
-                let r = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[s, c]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_mul_lo_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let r = self.b.emit_res(OP_I_MUL, u32_ty, &[a, b]);
+                let r = if name == "v_add_lshl_u32" {
+                    let sh = self.bit_index(c, false);
+                    let s = self.b.emit_res(OP_I_ADD, u32_ty, &[a, b]);
+                    self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[s, sh])
+                } else {
+                    let sh = self.bit_index(b, false);
+                    let s = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[a, sh]);
+                    let op = if name == "v_lshl_add_u32" { OP_I_ADD } else { OP_BITWISE_OR };
+                    self.b.emit_res(op, u32_ty, &[s, c])
+                };
                 self.write_valu_dst_u32(v, r);
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let a = self.read_valu_u32(v, 0);
                 let b = self.read_valu_u32(v, 1);
-                let carry_ty = self.b.ty_carry_result();
                 let op = if name == "v_mul_hi_i32" {
                     OP_S_MUL_EXTENDED
                 } else {
                     OP_U_MUL_EXTENDED
                 };
-                let p = self.b.emit_res(op, carry_ty, &[a, b]);
-                let hi = self.b.composite_extract(u32_ty, p, 1);
+                let hi = self.extended_hi(op, a, b);
                 self.write_valu_dst_u32(v, hi);
             }
-            "v_mul_u32_u24" | "v_mul_hi_u32_u24" | "v_mad_u32_u24" => {
+            "v_mul_u32_u24" | "v_mul_hi_u32_u24" | "v_mad_u32_u24" | "v_mul_i32_i24" | "v_mul_hi_i32_i24"
+            | "v_mad_i32_i24" => {
                 let a = self.read_valu_u32(v, 0);
                 let b = self.read_valu_u32(v, 1);
-                let m24 = self.b.const_u32(0x00FF_FFFF);
-                let a24 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, m24]);
-                let b24 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[b, m24]);
-                let r = if name == "v_mul_hi_u32_u24" {
-                    let carry_ty = self.b.ty_carry_result();
-                    let p = self.b.emit_res(OP_U_MUL_EXTENDED, carry_ty, &[a24, b24]);
-                    self.b.composite_extract(u32_ty, p, 1)
+                let signed = name.ends_with("_i24");
+                let (a24, b24) = if signed {
+                    let zero = self.b.const_u32(0);
+                    let c24 = self.b.const_u32(24);
+                    let a24 = self
+                        .b
+                        .emit_res(OP_BITFIELD_S_EXTRACT, u32_ty, &[a, zero, c24]);
+                    let b24 = self
+                        .b
+                        .emit_res(OP_BITFIELD_S_EXTRACT, u32_ty, &[b, zero, c24]);
+                    (a24, b24)
+                } else {
+                    let m24 = self.b.const_u32(0x00FF_FFFF);
+                    let a24 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, m24]);
+                    let b24 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[b, m24]);
+                    (a24, b24)
+                };
+                let r = if name.starts_with("v_mul_hi") {
+                    self.extended_hi(if signed { OP_S_MUL_EXTENDED } else { OP_U_MUL_EXTENDED }, a24, b24)
                 } else {
                     let prod = self.b.emit_res(OP_I_MUL, u32_ty, &[a24, b24]);
-                    if name == "v_mad_u32_u24" {
+                    if name.starts_with("v_mad") {
                         let c = self.read_valu_u32(v, 2);
                         self.b.emit_res(OP_I_ADD, u32_ty, &[prod, c])
                     } else {
@@ -1633,156 +1277,28 @@ impl<'a> LoweringCtx<'a> {
                 };
                 self.write_valu_dst_u32(v, r);
             }
-            "v_mul_i32_i24" | "v_mul_hi_i32_i24" | "v_mad_i32_i24" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let zero = self.b.const_u32(0);
-                let c24 = self.b.const_u32(24);
-                let a24 = self
-                    .b
-                    .emit_res(OP_BITFIELD_S_EXTRACT, u32_ty, &[a, zero, c24]);
-                let b24 = self
-                    .b
-                    .emit_res(OP_BITFIELD_S_EXTRACT, u32_ty, &[b, zero, c24]);
-                let r = if name == "v_mul_hi_i32_i24" {
-                    let carry_ty = self.b.ty_carry_result();
-                    let p = self.b.emit_res(OP_S_MUL_EXTENDED, carry_ty, &[a24, b24]);
-                    self.b.composite_extract(u32_ty, p, 1)
+            "v_mad_u32_u16" | "v_mad_i32_i16" | "v_mad_u64_u32" | "v_mad_i64_i32" => {
+                let long = name.contains("64");
+                let kind = if long { Num::U32 } else { Num::U16 };
+                let a = self.read_num(v, 0, kind);
+                let b = self.read_num(v, 1, kind);
+                let c = if long { self.read_op_u64(&v.src[2]) } else { self.read_valu_u32(v, 2) };
+                let conv = if name.starts_with("v_mad_i") { OP_S_CONVERT } else { OP_U_CONVERT };
+                let ty = if long { u64_ty } else { u32_ty };
+                let [a, b] = [a, b].map(|x| self.b.emit_res(conv, ty, &[x]));
+                let prod = self.b.emit_res(OP_I_MUL, ty, &[a, b]);
+                let sum = self.b.emit_res(OP_I_ADD, ty, &[prod, c]);
+                if !long {
+                    self.write_valu_dst_u32(v, sum);
                 } else {
-                    let prod = self.b.emit_res(OP_I_MUL, u32_ty, &[a24, b24]);
-                    if name == "v_mad_i32_i24" {
-                        let c = self.read_valu_u32(v, 2);
-                        self.b.emit_res(OP_I_ADD, u32_ty, &[prod, c])
-                    } else {
-                        prod
+                    self.write_valu_dst_u64(v, sum);
+                    if let Some(Operand::Scalar { code, .. }) = v.carry {
+                        let overflow = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[sum, c]);
+                        self.write_lane_mask(code, overflow, false);
                     }
-                };
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_mad_u32_u16" | "v_mad_i32_i16" => {
-                let a = self.read_valu_u16(v, 0);
-                let b = self.read_valu_u16(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let conv = if name == "v_mad_i32_i16" {
-                    OP_S_CONVERT
-                } else {
-                    OP_U_CONVERT
-                };
-                let a32 = self.b.emit_res(conv, u32_ty, &[a]);
-                let b32 = self.b.emit_res(conv, u32_ty, &[b]);
-                let prod = self.b.emit_res(OP_I_MUL, u32_ty, &[a32, b32]);
-                let r = self.b.emit_res(OP_I_ADD, u32_ty, &[prod, c]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_mad_u64_u32" | "v_mad_i64_i32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_op_u64(&v.src[2]);
-                let conv = if name == "v_mad_i64_i32" {
-                    OP_S_CONVERT
-                } else {
-                    OP_U_CONVERT
-                };
-                let a64 = self.b.emit_res(conv, u64_ty, &[a]);
-                let b64 = self.b.emit_res(conv, u64_ty, &[b]);
-                let prod = self.b.emit_res(OP_I_MUL, u64_ty, &[a64, b64]);
-                let sum = self.b.emit_res(OP_I_ADD, u64_ty, &[prod, c]);
-                self.write_valu_dst_u64(v, sum);
-                if let Some(Operand::Scalar { code, .. }) = v.carry {
-                    let overflow = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[sum, c]);
-                    self.write_lane_mask(code, overflow, false);
                 }
             }
-            "v_min_i32" | "v_min_u32" | "v_max_i32" | "v_max_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let op = match name {
-                    "v_min_i32" => GLSL_S_MIN,
-                    "v_min_u32" => GLSL_U_MIN,
-                    "v_max_i32" => GLSL_S_MAX,
-                    _ => GLSL_U_MAX,
-                };
-                let r = self.b.glsl(u32_ty, op, &[a, b]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_min3_i32" | "v_min3_u32" | "v_max3_i32" | "v_max3_u32" | "v_med3_i32"
-            | "v_med3_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let (min_op, max_op) = if name.ends_with("_i32") {
-                    (GLSL_S_MIN, GLSL_S_MAX)
-                } else {
-                    (GLSL_U_MIN, GLSL_U_MAX)
-                };
-                let r = if name.starts_with("v_min3_") {
-                    let m = self.b.glsl(u32_ty, min_op, &[a, b]);
-                    self.b.glsl(u32_ty, min_op, &[m, c])
-                } else if name.starts_with("v_max3_") {
-                    let m = self.b.glsl(u32_ty, max_op, &[a, b]);
-                    self.b.glsl(u32_ty, max_op, &[m, c])
-                } else {
-                    let lo = self.b.glsl(u32_ty, min_op, &[a, b]);
-                    let hi = self.b.glsl(u32_ty, max_op, &[a, b]);
-                    let t = self.b.glsl(u32_ty, min_op, &[hi, c]);
-                    self.b.glsl(u32_ty, max_op, &[lo, t])
-                };
-                self.write_valu_dst_u32(v, r);
-            }
 
-            "v_add_nc_u16" | "v_sub_nc_u16" | "v_subrev_nc_u16" | "v_mul_lo_u16"
-            | "v_min_i16" | "v_min_u16" | "v_max_i16" | "v_max_u16" => {
-                let a = self.read_valu_u16(v, 0);
-                let b = self.read_valu_u16(v, 1);
-                let r = match name {
-                    "v_add_nc_u16" => self.b.emit_res(OP_I_ADD, u16_ty, &[a, b]),
-                    "v_sub_nc_u16" => self.b.emit_res(OP_I_SUB, u16_ty, &[a, b]),
-                    "v_subrev_nc_u16" => self.b.emit_res(OP_I_SUB, u16_ty, &[b, a]),
-                    "v_mul_lo_u16" => self.b.emit_res(OP_I_MUL, u16_ty, &[a, b]),
-                    "v_min_i16" => self.b.glsl(u16_ty, GLSL_S_MIN, &[a, b]),
-                    "v_min_u16" => self.b.glsl(u16_ty, GLSL_U_MIN, &[a, b]),
-                    "v_max_i16" => self.b.glsl(u16_ty, GLSL_S_MAX, &[a, b]),
-                    _ => self.b.glsl(u16_ty, GLSL_U_MAX, &[a, b]),
-                };
-                self.write_valu_dst_u16(v, r);
-            }
-            "v_min3_i16" | "v_min3_u16" | "v_max3_i16" | "v_max3_u16" | "v_med3_i16"
-            | "v_med3_u16" => {
-                let a = self.read_valu_u16(v, 0);
-                let b = self.read_valu_u16(v, 1);
-                let c = self.read_valu_u16(v, 2);
-                let (min_op, max_op) = if name.ends_with("_i16") {
-                    (GLSL_S_MIN, GLSL_S_MAX)
-                } else {
-                    (GLSL_U_MIN, GLSL_U_MAX)
-                };
-                let r = if name.starts_with("v_min3_") {
-                    let m = self.b.glsl(u16_ty, min_op, &[a, b]);
-                    self.b.glsl(u16_ty, min_op, &[m, c])
-                } else if name.starts_with("v_max3_") {
-                    let m = self.b.glsl(u16_ty, max_op, &[a, b]);
-                    self.b.glsl(u16_ty, max_op, &[m, c])
-                } else {
-                    let lo = self.b.glsl(u16_ty, min_op, &[a, b]);
-                    let hi = self.b.glsl(u16_ty, max_op, &[a, b]);
-                    let t = self.b.glsl(u16_ty, min_op, &[hi, c]);
-                    self.b.glsl(u16_ty, max_op, &[lo, t])
-                };
-                self.write_valu_dst_u16(v, r);
-            }
-            "v_lshlrev_b16" | "v_lshrrev_b16" | "v_ashrrev_i16" => {
-                let sh_raw = self.read_valu_u16(v, 0);
-                let val = self.read_valu_u16(v, 1);
-                let m15 = self.b.const_u16(15);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u16_ty, &[sh_raw, m15]);
-                let op = match name {
-                    "v_lshlrev_b16" => OP_SHIFT_LEFT_LOGICAL,
-                    "v_lshrrev_b16" => OP_SHIFT_RIGHT_LOGICAL,
-                    _ => OP_SHIFT_RIGHT_ARITHMETIC,
-                };
-                let r = self.b.emit_res(op, u16_ty, &[val, sh]);
-                self.write_valu_dst_u16(v, r);
-            }
             "v_mad_u16" | "v_mad_i16" => {
                 let a = self.read_valu_u16(v, 0);
                 let b = self.read_valu_u16(v, 1);
@@ -1792,29 +1308,10 @@ impl<'a> LoweringCtx<'a> {
                 self.write_valu_dst_u16(v, r);
             }
 
-            "v_and_b32" => {
+            "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_xnor_b32" => {
                 let a = self.read_valu_u32(v, 0);
                 let b = self.read_valu_u32(v, 1);
-                let r = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, b]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_or_b32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let r = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, b]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_xor_b32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let r = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, b]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_xnor_b32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let x = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, b]);
-                let r = self.b.emit_res(OP_NOT, u32_ty, &[x]);
+                let r = self.emit_logic(name, u32_ty, a, b);
                 self.write_valu_dst_u32(v, r);
             }
             "v_not_b32" => {
@@ -1822,87 +1319,37 @@ impl<'a> LoweringCtx<'a> {
                 let r = self.b.emit_res(OP_NOT, u32_ty, &[a]);
                 self.write_valu_dst_u32(v, r);
             }
-            "v_and_or_b32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let ab = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, b]);
-                let r = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[ab, c]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_or3_b32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let ab = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, b]);
-                let r = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[ab, c]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_xor3_b32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let ab = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, b]);
-                let r = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[ab, c]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_xad_u32" => {
-                let a = self.read_valu_u32(v, 0);
-                let b = self.read_valu_u32(v, 1);
-                let c = self.read_valu_u32(v, 2);
-                let x = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[a, b]);
-                let r = self.b.emit_res(OP_I_ADD, u32_ty, &[x, c]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_lshlrev_b32" | "v_lshrrev_b32" | "v_ashrrev_i32" => {
+            "v_lshlrev_b32" | "v_lshrrev_b32" | "v_ashrrev_i32" | "v_lshlrev_b64" | "v_lshrrev_b64"
+            | "v_ashrrev_i64" => {
+                let wide = name.ends_with("64");
                 let sh_raw = self.read_valu_u32(v, 0);
-                let val = self.read_valu_u32(v, 1);
-                let m31 = self.b.const_u32(31);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[sh_raw, m31]);
-                let op = match name {
-                    "v_lshlrev_b32" => OP_SHIFT_LEFT_LOGICAL,
-                    "v_lshrrev_b32" => OP_SHIFT_RIGHT_LOGICAL,
-                    _ => OP_SHIFT_RIGHT_ARITHMETIC,
+                let val = match name {
+                    "v_ashrrev_i64" => self.read_op_i64(&v.src[1]),
+                    _ if wide => self.read_op_u64(&v.src[1]),
+                    _ => self.read_valu_u32(v, 1),
                 };
-                let r = self.b.emit_res(op, u32_ty, &[val, sh]);
-                self.write_valu_dst_u32(v, r);
+                let sh = self.bit_index(sh_raw, wide);
+                let r = self.b.emit_res(shift_op(name), if wide { u64_ty } else { u32_ty }, &[val, sh]);
+                if wide {
+                    self.write_valu_dst_u64(v, r);
+                } else {
+                    self.write_valu_dst_u32(v, r);
+                }
             }
-            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
-                let sh_raw = self.read_valu_u32(v, 0);
-                let val = if name == "v_ashrrev_i64" { self.read_op_i64(&v.src[1]) } else { self.read_op_u64(&v.src[1]) };
-                let m63 = self.b.const_u32(63);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[sh_raw, m63]);
-                let op = match name {
-                    "v_lshlrev_b64" => OP_SHIFT_LEFT_LOGICAL,
-                    "v_lshrrev_b64" => OP_SHIFT_RIGHT_LOGICAL,
-                    _ => OP_SHIFT_RIGHT_ARITHMETIC,
-                };
-                let r = self.b.emit_res(op, u64_ty, &[val, sh]);
-                self.write_valu_dst_u64(v, r);
-            }
-            "v_alignbit_b32" => {
+            "v_alignbit_b32" | "v_alignbyte_b32" => {
                 let hi = self.read_valu_u32(v, 0);
                 let lo = self.read_valu_u32(v, 1);
                 let sh_raw = self.read_valu_u32(v, 2);
-                let m31 = self.b.const_u32(31);
-                let sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[sh_raw, m31]);
+                let sh = if name == "v_alignbit_b32" {
+                    self.bit_index(sh_raw, false)
+                } else {
+                    let m3 = self.b.const_u32(3);
+                    let c8 = self.b.const_u32(8);
+                    let byte_sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[sh_raw, m3]);
+                    self.b.emit_res(OP_I_MUL, u32_ty, &[byte_sh, c8])
+                };
                 let v64 = self.pack_u64(lo, hi);
                 let shifted = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[v64, sh]);
-                let r = self.b.emit_res(OP_U_CONVERT, u32_ty, &[shifted]);
-                self.write_valu_dst_u32(v, r);
-            }
-            "v_alignbyte_b32" => {
-                let hi = self.read_valu_u32(v, 0);
-                let lo = self.read_valu_u32(v, 1);
-                let sh_raw = self.read_valu_u32(v, 2);
-                let m3 = self.b.const_u32(3);
-                let c8 = self.b.const_u32(8);
-                let byte_sh = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[sh_raw, m3]);
-                let bit_sh = self.b.emit_res(OP_I_MUL, u32_ty, &[byte_sh, c8]);
-                let v64 = self.pack_u64(lo, hi);
-                let shifted = self
-                    .b
-                    .emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[v64, bit_sh]);
                 let r = self.b.emit_res(OP_U_CONVERT, u32_ty, &[shifted]);
                 self.write_valu_dst_u32(v, r);
             }
@@ -1919,22 +1366,15 @@ impl<'a> LoweringCtx<'a> {
             "v_bfm_b32" => {
                 let w_raw = self.read_valu_u32(v, 0);
                 let o_raw = self.read_valu_u32(v, 1);
-                let m31 = self.b.const_u32(31);
-                let w = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w_raw, m31]);
-                let o = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[o_raw, m31]);
-                let one = self.b.const_u32(1);
-                let sh = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, w]);
-                let mask = self.b.emit_res(OP_I_SUB, u32_ty, &[sh, one]);
-                let r = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[mask, o]);
+                let r = self.bitfield_mask(w_raw, o_raw, false);
                 self.write_valu_dst_u32(v, r);
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let a = self.read_valu_u32(v, 0);
                 let o_raw = self.read_valu_u32(v, 1);
                 let w_raw = self.read_valu_u32(v, 2);
-                let m31 = self.b.const_u32(31);
-                let o = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[o_raw, m31]);
-                let w = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w_raw, m31]);
+                let o = self.bit_index(o_raw, false);
+                let w = self.bit_index(w_raw, false);
                 let op = if name == "v_bfe_i32" {
                     OP_BITFIELD_S_EXTRACT
                 } else {
@@ -1977,17 +1417,7 @@ impl<'a> LoweringCtx<'a> {
             }
             "v_ffbh_u32" | "v_ffbh_i32" => {
                 let a = self.read_valu_u32(v, 0);
-                let op = if name == "v_ffbh_i32" {
-                    GLSL_FIND_S_MSB
-                } else {
-                    GLSL_FIND_U_MSB
-                };
-                let msb = self.b.glsl(u32_ty, op, &[a]);
-                let c31 = self.b.const_u32(31);
-                let neg1 = self.b.const_u32(u32::MAX);
-                let clz = self.b.emit_res(OP_I_SUB, u32_ty, &[c31, msb]);
-                let is_none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[msb, neg1]);
-                let r = self.b.select(u32_ty, is_none, neg1, clz);
+                let r = self.leading_zeros(a, name == "v_ffbh_i32");
                 self.write_valu_dst_u32(v, r);
             }
             "v_perm_b32" => {
@@ -2105,14 +1535,93 @@ impl<'a> LoweringCtx<'a> {
                 let acc = self.read_op_u64(&v.src[2]);
                 self.write_valu_dst_u64(v, acc);
             }
-            _ => {
-                return Err(SpirvError::UnsupportedOpcode {
-                    offset: inst.offset,
-                    opcode: name.to_string(),
-                });
-            }
+            _ => return Err(unsupported(inst, name)),
         }
         Ok(())
+    }
+
+    fn three_way(&mut self, ty: u32, name: &str, [a, b, c]: [u32; 3]) -> u32 {
+        let [min, max] = extremes(name);
+        if !name.starts_with("v_med3") {
+            let op = if name.starts_with("v_min3") { min } else { max };
+            let m = self.b.glsl(ty, op, &[a, b]);
+            return self.b.glsl(ty, op, &[m, c]);
+        }
+        let lo = self.b.glsl(ty, min, &[a, b]);
+        let hi = self.b.glsl(ty, max, &[a, b]);
+        let t = self.b.glsl(ty, min, &[hi, c]);
+        let middle = self.b.glsl(ty, max, &[lo, t]);
+        if min != GLSL_N_MIN {
+            return middle;
+        }
+        let least = self.b.glsl(ty, min, &[lo, c]);
+        let bool_ty = self.b.ty_bool();
+        let nan_a = self.b.emit_res(OP_IS_NAN, bool_ty, &[a]);
+        let nan_b = self.b.emit_res(OP_IS_NAN, bool_ty, &[b]);
+        let nan_c = self.b.emit_res(OP_IS_NAN, bool_ty, &[c]);
+        let nan_ab = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[nan_a, nan_b]);
+        let nan = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[nan_ab, nan_c]);
+        self.b.select(ty, nan, least, middle)
+    }
+
+    fn binary(&mut self, name: &str, kind: Num, a: u32, b: u32) -> u32 {
+        let ty = self.num_ty(kind);
+        let op = name.strip_prefix("v_pk_").unwrap_or(&name[2..]);
+        let (int, float) = match op.split('_').next() {
+            Some("add") => (OP_I_ADD, OP_F_ADD),
+            Some("sub" | "subrev") => (OP_I_SUB, OP_F_SUB),
+            Some("mul") => (OP_I_MUL, OP_F_MUL),
+            Some("min") => return self.b.glsl(ty, extremes(name)[0], &[a, b]),
+            Some("max") => return self.b.glsl(ty, extremes(name)[1], &[a, b]),
+            _ => {
+                let m15 = self.b.const_u16(15);
+                let sh = self.b.emit_res(OP_BITWISE_AND, ty, &[a, m15]);
+                return self.b.emit_res(shift_op(name), ty, &[b, sh]);
+            }
+        };
+        let [x, y] = if op.starts_with("subrev") { [b, a] } else { [a, b] };
+        match kind {
+            Num::F16 => self.half_of_two(float, x, y),
+            Num::F32 | Num::F64 => self.b.emit_res(float, ty, &[x, y]),
+            Num::U16 | Num::U32 => self.b.emit_res(int, ty, &[x, y]),
+        }
+    }
+
+    fn num_ty(&mut self, kind: Num) -> u32 {
+        match kind {
+            Num::U16 | Num::U32 => self.b.ty_int(kind.bits(), false),
+            Num::F16 | Num::F32 | Num::F64 => self.b.ty_float(kind.bits()),
+        }
+    }
+
+    fn read_num(&mut self, v: &Valu, idx: usize, kind: Num) -> u32 {
+        match kind {
+            Num::U16 => self.read_valu_u16(v, idx),
+            Num::U32 => self.read_valu_u32(v, idx),
+            Num::F16 => self.read_valu_f16(v, idx),
+            Num::F32 => self.read_valu_f32(v, idx),
+            Num::F64 => self.read_valu_f64(v, idx),
+        }
+    }
+
+    fn write_num(&mut self, v: &Valu, value: u32, kind: Num) {
+        match kind {
+            Num::U16 => self.write_valu_dst_u16(v, value),
+            Num::U32 => self.write_valu_dst_u32(v, value),
+            Num::F16 => self.write_valu_dst_f16(v, value),
+            Num::F32 => self.write_valu_dst_f32(v, value),
+            Num::F64 => self.write_valu_dst_f64(v, value),
+        }
+    }
+
+    fn frexp_part(&mut self, ty: u32, width: u32, a: u32, mantissa: bool) -> u32 {
+        let fr_ty = self.b.ty_frexp_result(ty, width);
+        let pair = self.b.glsl(fr_ty, GLSL_FREXP_STRUCT, &[a]);
+        if mantissa {
+            return self.b.composite_extract(ty, pair, 0);
+        }
+        let i32_ty = self.b.ty_i32();
+        self.b.composite_extract(i32_ty, pair, 1)
     }
 
     /// A half widened to f32, with 0 for a NaN, which is what the console converts to an integer.
@@ -2199,7 +1708,6 @@ impl<'a> LoweringCtx<'a> {
             .strip_prefix("v_cmpx_")
             .or_else(|| name.strip_prefix("v_cmp_"))
             .unwrap_or("");
-        let bool_ty = self.b.ty_bool();
         let u32_ty = self.b.ty_u32();
 
         let pred: u32 = if rest.starts_with("class_") {
@@ -2227,15 +1735,13 @@ impl<'a> LoweringCtx<'a> {
             }
         } else {
             let Some((cond_str, ty_str)) = rest.split_once('_') else {
-                return Err(SpirvError::UnsupportedOpcode {
-                    offset: inst.offset,
-                    opcode: name.to_string(),
-                });
+                return Err(unsupported(inst, name));
             };
             match ty_str {
-                "f32" => {
-                    let a = self.read_valu_f32(v, 0);
-                    let b = self.read_valu_f32(v, 1);
+                "f32" | "f16" | "f64" | "i32" | "u32" | "i16" | "u16" => {
+                    let kind = Num::of(name);
+                    let a = self.read_num(v, 0, kind);
+                    let b = self.read_num(v, 1, kind);
                     let b = if self.opts.long_sun_depth && self.opts.stage == super::ShaderStage::Compute
                         && self.opts.harness.is_none() && self.opts.variants.is_none()
                         && name == "v_cmp_ge_f32" && v.neg & 1 != 0
@@ -2248,27 +1754,11 @@ impl<'a> LoweringCtx<'a> {
                     } else {
                         b
                     };
-                    self.emit_float_cmp(cond_str, a, b)
-                }
-                "f16" => {
-                    let a = self.read_valu_f16(v, 0);
-                    let b = self.read_valu_f16(v, 1);
-                    self.emit_float_cmp(cond_str, a, b)
-                }
-                "f64" => {
-                    let a = self.read_valu_f64(v, 0);
-                    let b = self.read_valu_f64(v, 1);
-                    self.emit_float_cmp(cond_str, a, b)
-                }
-                "i32" | "u32" => {
-                    let a = self.read_valu_u32(v, 0);
-                    let b = self.read_valu_u32(v, 1);
-                    self.emit_int_cmp(cond_str, ty_str == "i32", a, b)
-                }
-                "i16" | "u16" => {
-                    let a = self.read_valu_u16(v, 0);
-                    let b = self.read_valu_u16(v, 1);
-                    self.emit_int_cmp(cond_str, ty_str == "i16", a, b)
+                    if ty_str.starts_with('f') {
+                        self.emit_float_cmp(cond_str, a, b)
+                    } else {
+                        self.emit_int_cmp(cond_str, ty_str.starts_with('i'), a, b)
+                    }
                 }
                 "i64" | "u64" => {
                     let read = |s: &mut Self, op: &Operand| if ty_str == "i64" { s.read_op_i64(op) } else { s.read_op_u64(op) };
@@ -2276,12 +1766,7 @@ impl<'a> LoweringCtx<'a> {
                     let b = read(self, &v.src[1]);
                     self.emit_int_cmp(cond_str, ty_str == "i64", a, b)
                 }
-                _ => {
-                    return Err(SpirvError::UnsupportedOpcode {
-                        offset: inst.offset,
-                        opcode: name.to_string(),
-                    });
-                }
+                _ => return Err(unsupported(inst, name)),
             }
         };
 
@@ -2308,14 +1793,11 @@ impl<'a> LoweringCtx<'a> {
             } else {
                 self.ballot_lane_bool(pred, true)
             };
-            self.write_sgpr(126, lo);
-            if self.wave64 {
-                self.write_sgpr(127, hi);
-            }
-            if let Some(Operand::Scalar { code, .. }) = v.dst
-                && code != 126
-                && code != NULL
-            {
+            let copy = match v.dst {
+                Some(Operand::Scalar { code, .. }) if code != 126 && code != NULL => Some(code),
+                _ => None,
+            };
+            for code in std::iter::once(126).chain(copy) {
                 self.write_sgpr(code, lo);
                 if self.wave64 {
                     self.write_sgpr(code.saturating_add(1), hi);
@@ -2328,7 +1810,6 @@ impl<'a> LoweringCtx<'a> {
             };
             self.write_lane_mask(dst_code, pred, is_scalar_uniform);
         }
-        let _ = (bool_ty, u32_ty);
         Ok(())
     }
 
@@ -2346,6 +1827,26 @@ impl<'a> LoweringCtx<'a> {
         self.b.func_call(f32_ty, f, &[x])
     }
 
+    fn begin_helper(
+        &mut self,
+        name: &'static str,
+        ret: u32,
+        params: &[u32],
+    ) -> (HelperFn, Vec<u32>) {
+        let cache = std::mem::take(&mut self.cache);
+        let (state, p) = self.b.begin_helper_function(name, ret, params, FUNC_CONTROL_NONE);
+        (HelperFn { name, state, cache }, p)
+    }
+
+    fn end_helper(&mut self, helper: HelperFn, result: u32) -> u32 {
+        self.b.ret_val(result);
+        let f = self.b.end_helper_function(helper.state);
+        self.b.name(f, &helper.name.replace(' ', "_"));
+        self.invalidate_cache();
+        self.cache = helper.cache;
+        f
+    }
+
     /// The module's one function for [`Self::wide_log2`] of the flushed bits `x`, using pure
     /// 32-bit float double-single arithmetic (relies on single-rounded `GLSL.std.450 Fma` and f32
     /// RNE; zero `u64` / `f64` ops): within `<= 1 ULP` of `log2_in_f64` over all 2^31 positive
@@ -2356,8 +1857,7 @@ impl<'a> LoweringCtx<'a> {
             return f;
         }
         let (u32_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool());
-        let saved_cache = std::mem::take(&mut self.cache);
-        let (state, p) = self.b.begin_helper_function("log2", f32_ty, &[u32_ty], FUNC_CONTROL_NONE);
+        let (helper, p) = self.begin_helper("log2", f32_ty, &[u32_ty]);
         let x = p[0];
         let [low, one_exponent, shift, bias, root, half, one, zero] =
             [0x007f_ffff, 0x3f80_0000, 23, 127, 0x3fb5_04f3, 0x0080_0000, 1, 0]
@@ -2456,11 +1956,7 @@ impl<'a> LoweringCtx<'a> {
         let kept = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[nan, plus_inf]);
         let r = self.b.select(u32_ty, kept, x, r);
         let result = self.b.bitcast(f32_ty, r);
-        self.b.ret_val(result);
-        let f = self.b.end_helper_function(state);
-        self.b.name(f, "log2");
-        self.invalidate_cache();
-        self.cache = saved_cache;
+        let f = self.end_helper(helper, result);
         self.log2_fn = Some(f);
         f
     }
@@ -2510,16 +2006,11 @@ impl<'a> LoweringCtx<'a> {
             "gt" => self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[a, b]),
             "lg" => self.b.emit_res(OP_F_ORD_NOT_EQUAL, bool_ty, &[a, b]),
             "ge" => self.b.emit_res(OP_F_ORD_GREATER_THAN_EQUAL, bool_ty, &[a, b]),
-            "o" => {
+            "o" | "u" => {
                 let na = self.b.emit_res(OP_IS_NAN, bool_ty, &[a]);
                 let nb = self.b.emit_res(OP_IS_NAN, bool_ty, &[b]);
                 let any_nan = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[na, nb]);
-                self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[any_nan])
-            }
-            "u" => {
-                let na = self.b.emit_res(OP_IS_NAN, bool_ty, &[a]);
-                let nb = self.b.emit_res(OP_IS_NAN, bool_ty, &[b]);
-                self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[na, nb])
+                if cond == "o" { self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[any_nan]) } else { any_nan }
             }
             "nge" => self.b.emit_res(OP_F_UNORD_LESS_THAN, bool_ty, &[a, b]),
             "nlg" => self.b.emit_res(OP_F_UNORD_EQUAL, bool_ty, &[a, b]),
@@ -2536,19 +2027,9 @@ impl<'a> LoweringCtx<'a> {
     fn emit_int_cmp(&mut self, cond: &str, signed: bool, a: u32, b: u32) -> u32 {
         crate::dependencies::record(3);
         let bool_ty = self.b.ty_bool();
-        match (cond, signed) {
-            ("f", _) => self.b.const_bool(false),
+        match (cond, int_compare(cond, signed)) {
             ("t" | "tru", _) => self.b.const_bool(true),
-            ("eq", _) => self.b.emit_res(OP_I_EQUAL, bool_ty, &[a, b]),
-            ("ne" | "lg", _) => self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[a, b]),
-            ("lt", true) => self.b.emit_res(OP_S_LESS_THAN, bool_ty, &[a, b]),
-            ("lt", false) => self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[a, b]),
-            ("le", true) => self.b.emit_res(OP_S_LESS_THAN_EQUAL, bool_ty, &[a, b]),
-            ("le", false) => self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[a, b]),
-            ("gt", true) => self.b.emit_res(OP_S_GREATER_THAN, bool_ty, &[a, b]),
-            ("gt", false) => self.b.emit_res(OP_U_GREATER_THAN, bool_ty, &[a, b]),
-            ("ge", true) => self.b.emit_res(OP_S_GREATER_THAN_EQUAL, bool_ty, &[a, b]),
-            ("ge", false) => self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[a, b]),
+            (_, Some(op)) => self.b.emit_res(op, bool_ty, &[a, b]),
             _ => self.b.const_bool(false),
         }
     }
@@ -2658,7 +2139,10 @@ impl<'a> LoweringCtx<'a> {
         (half(v.opsel), half(v.opsel_hi))
     }
 
-    fn read_vop3p_pair_f16(&mut self, v: &Valu, idx: usize) -> (u32, u32) {
+    fn read_vop3p_pair(&mut self, v: &Valu, idx: usize, kind: Num) -> (u32, u32) {
+        if kind != Num::F16 {
+            return self.read_vop3p_pair_u16(v, idx, false);
+        }
         let f16_ty = self.b.ty_f16();
         let (a_u, b_u) = self.read_vop3p_pair_u16(v, idx, true);
         let mut a = self.b.bitcast(f16_ty, a_u);
@@ -2682,129 +2166,50 @@ impl<'a> LoweringCtx<'a> {
         let f16_ty = self.b.ty_f16();
         let u16_ty = self.b.ty_u16();
         let u32_ty = self.b.ty_u32();
-        let natural;
-        let v = if inst.encoding == Encoding::Vop3p {
-            v
-        } else {
-            natural = Valu {
-                opsel: 0,
-                opsel_hi: 0b111,
-                ..v.clone()
-            };
-            &natural
-        };
+        let natural = vop3p_operands(inst, v);
+        let v = &*natural;
+        let kind = Num::of(name);
 
         let (lo_u16, hi_u16) = match name {
-            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" => {
-                let (a0, a1) = self.read_vop3p_pair_f16(v, 0);
-                let (b0, b1) = self.read_vop3p_pair_f16(v, 1);
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_add_u16"
+            | "v_pk_add_i16" | "v_pk_sub_u16" | "v_pk_sub_i16" | "v_pk_mul_lo_u16" | "v_pk_min_i16"
+            | "v_pk_min_u16" | "v_pk_max_i16" | "v_pk_max_u16" | "v_pk_lshlrev_b16"
+            | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16" => {
+                let (a0, a1) = self.read_vop3p_pair(v, 0, kind);
+                let (b0, b1) = self.read_vop3p_pair(v, 1, kind);
                 let mut eval = |x: u32, y: u32| -> u32 {
-                    let mut r = match name {
-                        "v_pk_add_f16" => self.half_of_two(OP_F_ADD, x, y),
-                        "v_pk_mul_f16" => self.half_of_two(OP_F_MUL, x, y),
-                        "v_pk_min_f16" => self.b.glsl(f16_ty, GLSL_N_MIN, &[x, y]),
-                        _ => self.b.glsl(f16_ty, GLSL_N_MAX, &[x, y]),
+                    let r = self.binary(name, kind, x, y);
+                    if kind == Num::F16 { self.clamped_half_bits(r, v.clamp) } else { r }
+                };
+                (eval(a0, b0), eval(a1, b1))
+            }
+            "v_pk_fma_f16" | "v_pk_fmac_f16" | "v_pk_mad_i16" | "v_pk_mad_u16" => {
+                let (a0, a1) = self.read_vop3p_pair(v, 0, kind);
+                let (b0, b1) = self.read_vop3p_pair(v, 1, kind);
+                let (c0, c1) = if name == "v_pk_fmac_f16" {
+                    let (c0_u, c1_u) = match v.dst {
+                        Some(op) => (self.read_op_u16(&op, false), self.read_op_u16(&op, true)),
+                        None => (self.b.const_u16(0), self.b.const_u16(0)),
                     };
-                    if v.clamp {
-                        let z = self.b.const_f16_bits(0x0000);
-                        let o = self.b.const_f16_bits(0x3C00);
-                        r = self.b.glsl(f16_ty, GLSL_N_CLAMP, &[r, z, o]);
-                    }
-                    self.b.bitcast(u16_ty, r)
+                    (self.b.bitcast(f16_ty, c0_u), self.b.bitcast(f16_ty, c1_u))
+                } else {
+                    self.read_vop3p_pair(v, 2, kind)
                 };
-                (eval(a0, b0), eval(a1, b1))
-            }
-            "v_pk_fma_f16" => {
-                let (a0, a1) = self.read_vop3p_pair_f16(v, 0);
-                let (b0, b1) = self.read_vop3p_pair_f16(v, 1);
-                let (c0, c1) = self.read_vop3p_pair_f16(v, 2);
                 let mut eval = |x: u32, y: u32, z: u32| -> u32 {
-                    let mut r = self.half_fma(x, y, z);
-                    if v.clamp {
-                        let lo = self.b.const_f16_bits(0x0000);
-                        let hi = self.b.const_f16_bits(0x3C00);
-                        r = self.b.glsl(f16_ty, GLSL_N_CLAMP, &[r, lo, hi]);
+                    if kind == Num::F16 {
+                        let r = self.half_fma(x, y, z);
+                        return self.clamped_half_bits(r, v.clamp);
                     }
-                    self.b.bitcast(u16_ty, r)
+                    let p = self.b.emit_res(OP_I_MUL, u16_ty, &[x, y]);
+                    self.b.emit_res(OP_I_ADD, u16_ty, &[p, z])
                 };
                 (eval(a0, b0, c0), eval(a1, b1, c1))
             }
-            "v_pk_fmac_f16" => {
-                let (a0, a1) = self.read_vop3p_pair_f16(v, 0);
-                let (b0, b1) = self.read_vop3p_pair_f16(v, 1);
-                let (c0_u, c1_u) = match v.dst {
-                    Some(op) => (self.read_op_u16(&op, false), self.read_op_u16(&op, true)),
-                    None => (self.b.const_u16(0), self.b.const_u16(0)),
-                };
-                let c0 = self.b.bitcast(f16_ty, c0_u);
-                let c1 = self.b.bitcast(f16_ty, c1_u);
-                let mut eval = |x: u32, y: u32, z: u32| -> u32 {
-                    let mut r = self.half_fma(x, y, z);
-                    if v.clamp {
-                        let lo = self.b.const_f16_bits(0x0000);
-                        let hi = self.b.const_f16_bits(0x3C00);
-                        r = self.b.glsl(f16_ty, GLSL_N_CLAMP, &[r, lo, hi]);
-                    }
-                    self.b.bitcast(u16_ty, r)
-                };
-                (eval(a0, b0, c0), eval(a1, b1, c1))
-            }
-            "v_pk_add_u16" | "v_pk_add_i16" | "v_pk_sub_u16" | "v_pk_sub_i16"
-            | "v_pk_mul_lo_u16" | "v_pk_min_i16" | "v_pk_min_u16" | "v_pk_max_i16"
-            | "v_pk_max_u16" | "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16" => {
-                let (a0, a1) = self.read_vop3p_pair_u16(v, 0, false);
-                let (b0, b1) = self.read_vop3p_pair_u16(v, 1, false);
-                let mut eval = |x: u32, y: u32| -> u32 {
-                    match name {
-                        "v_pk_add_u16" | "v_pk_add_i16" => self.b.emit_res(OP_I_ADD, u16_ty, &[x, y]),
-                        "v_pk_sub_u16" | "v_pk_sub_i16" => self.b.emit_res(OP_I_SUB, u16_ty, &[x, y]),
-                        "v_pk_mul_lo_u16" => self.b.emit_res(OP_I_MUL, u16_ty, &[x, y]),
-                        "v_pk_min_i16" => self.b.glsl(u16_ty, GLSL_S_MIN, &[x, y]),
-                        "v_pk_min_u16" => self.b.glsl(u16_ty, GLSL_U_MIN, &[x, y]),
-                        "v_pk_max_i16" => self.b.glsl(u16_ty, GLSL_S_MAX, &[x, y]),
-                        "v_pk_max_u16" => self.b.glsl(u16_ty, GLSL_U_MAX, &[x, y]),
-                        "v_pk_lshlrev_b16" => {
-                            let m15 = self.b.const_u16(15);
-                            let sh = self.b.emit_res(OP_BITWISE_AND, u16_ty, &[x, m15]);
-                            self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u16_ty, &[y, sh])
-                        }
-                        "v_pk_lshrrev_b16" => {
-                            let m15 = self.b.const_u16(15);
-                            let sh = self.b.emit_res(OP_BITWISE_AND, u16_ty, &[x, m15]);
-                            self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u16_ty, &[y, sh])
-                        }
-                        _ => {
-                            let m15 = self.b.const_u16(15);
-                            let sh = self.b.emit_res(OP_BITWISE_AND, u16_ty, &[x, m15]);
-                            self.b.emit_res(OP_SHIFT_RIGHT_ARITHMETIC, u16_ty, &[y, sh])
-                        }
-                    }
-                };
-                (eval(a0, b0), eval(a1, b1))
-            }
-            "v_pk_mad_i16" | "v_pk_mad_u16" => {
-                let (a0, a1) = self.read_vop3p_pair_u16(v, 0, false);
-                let (b0, b1) = self.read_vop3p_pair_u16(v, 1, false);
-                let (c0, c1) = self.read_vop3p_pair_u16(v, 2, false);
-                let p0 = self.b.emit_res(OP_I_MUL, u16_ty, &[a0, b0]);
-                let r0 = self.b.emit_res(OP_I_ADD, u16_ty, &[p0, c0]);
-                let p1 = self.b.emit_res(OP_I_MUL, u16_ty, &[a1, b1]);
-                let r1 = self.b.emit_res(OP_I_ADD, u16_ty, &[p1, c1]);
-                (r0, r1)
-            }
-            _ => {
-                return Err(SpirvError::UnsupportedOpcode {
-                    offset: inst.offset,
-                    opcode: name.to_string(),
-                });
-            }
+            _ => return Err(unsupported(inst, name)),
         };
 
-        let lo32 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[lo_u16]);
-        let hi0 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[hi_u16]);
-        let c16 = self.b.const_u32(16);
-        let hi32 = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[hi0, c16]);
-        let packed = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo32, hi32]);
+        let [lo32, hi32] = [lo_u16, hi_u16].map(|h| self.b.emit_res(OP_U_CONVERT, u32_ty, &[h]));
+        let packed = self.pack_halves(lo32, hi32);
         if let Some(Operand::Vector { reg, .. }) = v.dst {
             self.write_vgpr(reg, packed);
         }
@@ -2878,9 +2283,7 @@ impl<'a> LoweringCtx<'a> {
                     if self.flush_f32 && (v.opsel_hi & 7) == 7 {
                         // All three inputs are f16 (multiples of 2^-24), so exact `a * b + c` is
                         // a multiple of 2^-48 and can never fall in `(0, 2^-126)`.
-                        let u = self.b.bitcast(u32_ty, r);
-                        let scope = self.flush_scope(self.b.current_label());
-                        self.flushed_f32.insert((scope, u), u);
+                        let u = self.proven_flushed_bits(r);
                         self.write_f32_bits(v, r, Some(u));
                     } else {
                         self.write_fused_f32(v, ops, r);
@@ -2891,17 +2294,7 @@ impl<'a> LoweringCtx<'a> {
                     let hu = self.b.bitcast(u16_ty, h);
                     let h32 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[hu]);
                     let old = self.read_vgpr(reg);
-                    let packed = if name == "v_fma_mixhi_f16" {
-                        let mask = self.b.const_u32(0x0000_FFFF);
-                        let old_lo = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, mask]);
-                        let c16 = self.b.const_u32(16);
-                        let hi = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[h32, c16]);
-                        self.b.emit_res(OP_BITWISE_OR, u32_ty, &[old_lo, hi])
-                    } else {
-                        let mask = self.b.const_u32(0xFFFF_0000);
-                        let old_hi = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, mask]);
-                        self.b.emit_res(OP_BITWISE_OR, u32_ty, &[old_hi, h32])
-                    };
+                    let packed = self.pack_half_into(old, h32, name == "v_fma_mixhi_f16");
                     self.write_vgpr(reg, packed);
                 }
                 _ => {}
@@ -2915,12 +2308,7 @@ impl<'a> LoweringCtx<'a> {
             self.mixed_fma_f16(ops, clamp)
         } else {
             let odd = self.fma_to_odd_f32(ops);
-            let odd = if clamp {
-                let (f32_ty, zero, one) = (self.b.ty_f32(), self.b.const_f32(0.0), self.b.const_f32(1.0));
-                self.b.glsl(f32_ty, GLSL_N_CLAMP, &[odd, zero, one])
-            } else {
-                odd
-            };
+            let odd = if clamp { self.unit_clamp(32, odd) } else { odd };
             self.half_of_f32(odd)
         }
     }
@@ -2953,8 +2341,7 @@ impl<'a> LoweringCtx<'a> {
             return f;
         }
         let (u32_ty, u64_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_u64(), self.b.ty_f32(), self.b.ty_bool());
-        let saved_cache = std::mem::take(&mut self.cache);
-        let (state, p) = self.b.begin_helper_function("fma odd", f32_ty, &[f32_ty, f32_ty, f32_ty], FUNC_CONTROL_NONE);
+        let (helper, p) = self.begin_helper("fma odd", f32_ty, &[f32_ty, f32_ty, f32_ty]);
         let [ua, ub, uc] = [p[0], p[1], p[2]].map(|x| self.b.bitcast(u32_ty, x));
         let k = |l: &mut Self, v: u32| l.b.const_u32(v);
         let k64 = |l: &mut Self, v: u64| l.b.const_u64(v);
@@ -3132,11 +2519,7 @@ impl<'a> LoweringCtx<'a> {
         let any = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[any, top_c]);
         let bits = self.b.select(u32_ty, any, special, finite_bits);
         let result = self.b.bitcast(f32_ty, bits);
-        self.b.ret_val(result);
-        let f = self.b.end_helper_function(state);
-        self.b.name(f, "fma_odd");
-        self.invalidate_cache();
-        self.cache = saved_cache;
+        let f = self.end_helper(helper, result);
         self.fma_odd_fn = Some(f);
         f
     }
@@ -3151,16 +2534,7 @@ impl<'a> LoweringCtx<'a> {
         }
         let r = match self.b.const_u32_val(u) {
             Some(k) => self.b.const_u32(if k & 0x7F80_0000 == 0 { 0 } else { k }),
-            None => {
-                let _tally = super::op_tally::helper_unless_named("result flush");
-                let u32_ty = self.b.ty_u32();
-                let bool_ty = self.b.ty_bool();
-                let exponent = self.b.const_u32(0x7F80_0000);
-                let zero = self.b.const_u32(0);
-                let bits = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, exponent]);
-                let small = self.b.emit_res(OP_I_EQUAL, bool_ty, &[bits, zero]);
-                self.b.select(u32_ty, small, zero, u)
-            }
+            None => self.emit_f32_flush(u, false),
         };
         // Only cache the output id as flushed (do not alias `u` since `-0.0` was canonicalized to `+0.0`).
         self.flushed_f32.insert((block, r), r);
@@ -3170,7 +2544,7 @@ impl<'a> LoweringCtx<'a> {
     /// An f32 denormal flushed to a zero of its sign in integer operations: a float identity is the driver's to fold.
     pub(super) fn flush_f32_bits(&mut self, u: u32) -> u32 {
         if !self.flush_f32_inputs {
-            return self.emit_f32_flush(u);
+            return self.emit_f32_flush(u, true);
         }
         let block = self.flush_scope(self.b.current_label());
         if let Some(&r) = self.flushed_f32.get(&(block, u)) {
@@ -3178,7 +2552,7 @@ impl<'a> LoweringCtx<'a> {
         }
         let r = match self.b.const_u32_val(u) {
             Some(k) => self.b.const_u32(if k & 0x7F80_0000 == 0 { k & 0x8000_0000 } else { k }),
-            None => self.emit_f32_flush(u),
+            None => self.emit_f32_flush(u, true),
         };
         self.flushed_f32.insert((block, u), r);
         self.flushed_f32.insert((block, r), r);
@@ -3189,17 +2563,20 @@ impl<'a> LoweringCtx<'a> {
         self.flush_alias.get(&label).copied().unwrap_or(label)
     }
 
-    fn emit_f32_flush(&mut self, u: u32) -> u32 {
+    fn emit_f32_flush(&mut self, u: u32, keep_sign: bool) -> u32 {
         let _tally = super::op_tally::helper_unless_named("result flush");
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let exponent = self.b.const_u32(0x7F80_0000);
-        let sign = self.b.const_u32(0x8000_0000);
+        let sign = keep_sign.then(|| self.b.const_u32(0x8000_0000));
         let zero = self.b.const_u32(0);
         let bits = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, exponent]);
         let small = self.b.emit_res(OP_I_EQUAL, bool_ty, &[bits, zero]);
-        let signed_zero = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, sign]);
-        self.b.select(u32_ty, small, signed_zero, u)
+        let flushed = match sign {
+            Some(sign) => self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, sign]),
+            None => zero,
+        };
+        self.b.select(u32_ty, small, flushed, u)
     }
 
     pub(super) fn flush_f32_input(&mut self, u: u32) -> u32 {
@@ -3211,6 +2588,10 @@ impl<'a> LoweringCtx<'a> {
     fn proven_flushed_bits(&mut self, f: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
         let u = self.b.bitcast(u32_ty, f);
+        self.mark_flushed(u)
+    }
+
+    fn mark_flushed(&mut self, u: u32) -> u32 {
         let scope = self.flush_scope(self.b.current_label());
         self.flushed_f32.insert((scope, u), u);
         u
@@ -3244,8 +2625,8 @@ impl<'a> LoweringCtx<'a> {
         self.b.glsl(ty, GLSL_N_MIN, &[pair, ac])
     }
 
-    fn write_sum_f32(&mut self, v: &Valu, [a, b]: [u32; 2], r: u32) {
-        if self.flush_f32 && (self.keeps_sums_normal(a) || self.keeps_sums_normal(b)) {
+    fn write_sum_f32(&mut self, v: &Valu, addends: &[u32], r: u32) {
+        if self.flush_f32 && addends.iter().any(|&x| self.keeps_sums_normal(x)) {
             let bits = self.proven_flushed_bits(r);
             self.write_f32_bits(v, r, Some(bits));
         } else {
@@ -3290,9 +2671,7 @@ impl<'a> LoweringCtx<'a> {
                 }
                 None => u,
             };
-            let scope = self.flush_scope(self.b.current_label());
-            self.flushed_f32.insert((scope, settled), settled);
-            return settled;
+            return self.mark_flushed(settled);
         }
         let _tally = super::op_tally::helper("settle");
         // The magnitudes by their bits: `FAbs` of a NaN is the host's.
@@ -3316,9 +2695,7 @@ impl<'a> LoweringCtx<'a> {
         let finite = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[top, exponent]);
         let tiny = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[finite, negative]);
         let settled = self.zero_where(tiny, u);
-        let scope = self.flush_scope(self.b.current_label());
-        self.flushed_f32.insert((scope, settled), settled);
-        settled
+        self.mark_flushed(settled)
     }
 
     fn flush_f32_host_bits(x: f32) -> u32 {
@@ -3330,39 +2707,20 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
-    /// Constant-fold finite `f32` binary ops with FTZ under partial hardware FTZ so the host
+    /// Constant-fold finite `f32` ops with FTZ under partial hardware FTZ so the host
     /// driver's own constant folder cannot materialize a subnormal literal from constant inputs.
-    fn fold_const_f32_bin(&mut self, a: u32, b: u32, op: impl FnOnce(f32, f32) -> f32) -> Option<u32> {
+    fn fold_const_f32<const N: usize>(&mut self, ops: [u32; N], op: impl FnOnce([f32; N]) -> f32) -> Option<u32> {
         if self.flush_f32 || !self.flush_f32_inputs {
             return None;
         }
-        let ka = f32::from_bits(Self::flush_f32_host_bits(f32::from_bits(self.b.const_f32_val(a)?)));
-        let kb = f32::from_bits(Self::flush_f32_host_bits(f32::from_bits(self.b.const_f32_val(b)?)));
-        if !ka.is_finite() || !kb.is_finite() {
+        let mut ks = [0.0; N];
+        for (k, x) in ks.iter_mut().zip(ops) {
+            *k = f32::from_bits(Self::flush_f32_host_bits(f32::from_bits(self.b.const_f32_val(x)?)));
+        }
+        if !ks.iter().all(|k| k.is_finite()) {
             return None;
         }
-        let res = op(ka, kb);
-        if !res.is_finite() {
-            return None;
-        }
-        Some(self.b.const_f32_bits(Self::flush_f32_host_bits(res)))
-    }
-
-    fn fold_const_f32_ter(
-        &mut self,
-        [a, b, c]: [u32; 3],
-        op: impl FnOnce(f32, f32, f32) -> f32,
-    ) -> Option<u32> {
-        if self.flush_f32 || !self.flush_f32_inputs {
-            return None;
-        }
-        let ka = f32::from_bits(Self::flush_f32_host_bits(f32::from_bits(self.b.const_f32_val(a)?)));
-        let kb = f32::from_bits(Self::flush_f32_host_bits(f32::from_bits(self.b.const_f32_val(b)?)));
-        let kc = f32::from_bits(Self::flush_f32_host_bits(f32::from_bits(self.b.const_f32_val(c)?)));
-        if !ka.is_finite() || !kb.is_finite() || !kc.is_finite() {
-            return None;
-        }
-        let res = op(ka, kb, kc);
+        let res = op(ks);
         if !res.is_finite() {
             return None;
         }
@@ -3371,7 +2729,7 @@ impl<'a> LoweringCtx<'a> {
 
     fn emit_fma_f32(&mut self, ops: [u32; 3], legacy: bool) -> u32 {
         crate::dependencies::record(6);
-        if let Some(folded) = self.fold_const_f32_ter(ops, |x, y, z| {
+        if let Some(folded) = self.fold_const_f32(ops, |[x, y, z]| {
             if legacy && (x == 0.0 || y == 0.0) {
                 crate::gfx10::exec::num::flushed(0.0 + z)
             } else {
@@ -3392,7 +2750,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn write_mad_f32(&mut self, v: &Valu, [a, b, c]: [u32; 3]) {
-        if let Some(r) = self.fold_const_f32_ter([a, b, c], |x, y, z| {
+        if let Some(r) = self.fold_const_f32([a, b, c], |[x, y, z]| {
             let prod = crate::gfx10::exec::num::settled(x * y, f64::from(x) * f64::from(y));
             crate::gfx10::exec::num::flushed(prod + z)
         }) {
@@ -3404,12 +2762,7 @@ impl<'a> LoweringCtx<'a> {
         let prod = self.settle_product(a, b, prod);
         let r = self.b.emit_res(OP_F_ADD, f32_ty, &[prod, c]);
         // the settled product is a float like any other, so the sum's bound holds
-        if self.flush_f32 && self.keeps_sums_normal(c) {
-            let bits = self.proven_flushed_bits(r);
-            self.write_f32_bits(v, r, Some(bits));
-        } else {
-            self.write_valu_dst_f32_flushed(v, r);
-        }
+        self.write_sum_f32(v, &[c], r);
     }
 
     /// The destination register of a fused write that can wait for its group's one decision: a
@@ -3463,19 +2816,27 @@ impl<'a> LoweringCtx<'a> {
             return;
         };
         let _tally = super::op_tally::structure(super::op_tally::OUTSIDE, "fused group");
+        let members: Vec<_> = group.iter().map(|p| (p.abc, p.u, Some(p.at_min))).collect();
+        let settled = self.settle_where(any, &members);
+        for (p, v) in group.iter().zip(settled) {
+            // The site wrote every lane: so does its settled value, whatever exec is by now.
+            self.write_vgpr_raw(p.reg, v);
+        }
+    }
+
+    fn settle_where(&mut self, cond: u32, members: &[([u32; 3], u32, Option<u32>)]) -> Vec<u32> {
         let u32_ty = self.b.ty_u32();
         let f = self.fused_tiny_fn();
         let before = self.b.current_label();
         let (exact, done) = (self.b.alloc_id(), self.b.alloc_id());
         self.b.selection_merge(done);
-        self.b.branch_cond(any, exact, done);
+        self.b.branch_cond(cond, exact, done);
         self.b.label(exact);
-        let settled: Vec<u32> = group
+        let settled: Vec<u32> = members
             .iter()
-            .map(|p| {
-                let [a, b, c] = p.abc;
-                let s = self.b.func_call(u32_ty, f, &[a, b, c, p.u]);
-                self.b.select(u32_ty, p.at_min, s, p.u)
+            .map(|&([a, b, c], u, at_min)| {
+                let s = self.b.func_call(u32_ty, f, &[a, b, c, u]);
+                at_min.map_or(s, |at_min| self.b.select(u32_ty, at_min, s, u))
             })
             .collect();
         self.b.branch(done);
@@ -3484,16 +2845,15 @@ impl<'a> LoweringCtx<'a> {
         self.flush_alias.insert(done, scope);
         // Every phi comes before the first write: a write is an `OpStore` where registers are stored at
         // once, and a phi may not follow one.
-        let phis: Vec<u32> = group
+        members
             .iter()
             .zip(settled)
-            .map(|(p, s)| self.b.phi(u32_ty, &[(p.u, before), (s, exact)]))
-            .collect();
-        for (p, v) in group.iter().zip(phis) {
-            self.flushed_f32.insert((scope, v), v);
-            // The site wrote every lane: so does its settled value, whatever exec is by now.
-            self.write_vgpr_raw(p.reg, v);
-        }
+            .map(|(&(_, u, _), s)| {
+                let v = self.b.phi(u32_ty, &[(u, before), (s, exact)]);
+                self.flushed_f32.insert((scope, v), v);
+                v
+            })
+            .collect()
     }
 
     /// True when `±FLT_MIN` settlement may be skipped at `self.at`. `omod = 3` (halving)
@@ -3546,27 +2906,12 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn settle_fused(&mut self, ops: [u32; 3], r: u32, omod: u8) -> u32 {
-        let [a, b, c] = ops;
-        let u32_ty = self.b.ty_u32();
         let (u, at_min) = self.fused_unsettled(ops, r, omod);
         let Some(at_min) = at_min else {
             return u;
         };
         let _tally = super::op_tally::helper("settle");
-        let f = self.fused_tiny_fn();
-        let before = self.b.current_label();
-        let (exact, done) = (self.b.alloc_id(), self.b.alloc_id());
-        self.b.selection_merge(done);
-        self.b.branch_cond(at_min, exact, done);
-        self.b.label(exact);
-        let s = self.b.func_call(u32_ty, f, &[a, b, c, u]);
-        self.b.branch(done);
-        self.b.label(done);
-        let settled = self.b.phi(u32_ty, &[(u, before), (s, exact)]);
-        let scope = self.flush_scope(before);
-        self.flush_alias.insert(done, scope);
-        self.flushed_f32.insert((scope, settled), settled);
-        settled
+        self.settle_where(at_min, &[(ops, u, None)])[0]
     }
 
     /// Callers use the result only when the flushed fused sum `u` is ±FLT_MIN.
@@ -3585,13 +2930,8 @@ impl<'a> LoweringCtx<'a> {
             self.b.ty_f32(),
             self.b.ty_bool(),
         );
-        let saved_cache = std::mem::take(&mut self.cache);
-        let (state, p) = self.b.begin_helper_function(
-            "fused_tiny",
-            u32_ty,
-            &[f32_ty, f32_ty, f32_ty, u32_ty],
-            FUNC_CONTROL_NONE,
-        );
+        let (helper, p) =
+            self.begin_helper("fused_tiny", u32_ty, &[f32_ty, f32_ty, f32_ty, u32_ty]);
         let u = p[3];
         let sign_mask = self.b.const_u32(0x8000_0000);
         let flt_min = self.b.const_u32(0x0080_0000);
@@ -3641,11 +2981,7 @@ impl<'a> LoweringCtx<'a> {
         let c_false = self.b.const_bool(false);
         let tiny = self.b.select(bool_ty, ok, neg, c_false);
         let settled = self.b.select(u32_ty, tiny, usign, u);
-        self.b.ret_val(settled);
-        let f = self.b.end_helper_function(state);
-        self.b.name(f, "fused_tiny");
-        self.invalidate_cache();
-        self.cache = saved_cache;
+        let f = self.end_helper(helper, settled);
         self.fused_tiny_fn = Some(f);
         f
     }
@@ -3659,13 +2995,8 @@ impl<'a> LoweringCtx<'a> {
             self.b.ty_f32(),
             self.b.ty_bool(),
         );
-        let saved_cache = std::mem::take(&mut self.cache);
-        let (state, p) = self.b.begin_helper_function(
-            "fused_tiny",
-            u32_ty,
-            &[f32_ty, f32_ty, f32_ty, u32_ty],
-            FUNC_CONTROL_NONE,
-        );
+        let (helper, p) =
+            self.begin_helper("fused_tiny", u32_ty, &[f32_ty, f32_ty, f32_ty, u32_ty]);
         let [a, b, c] = [p[0], p[1], p[2]].map(|x| self.b.bitcast(u32_ty, x));
         let u = p[3];
         let [c23, c255, mantissa, hidden, one, zero] =
@@ -3734,11 +3065,7 @@ impl<'a> LoweringCtx<'a> {
         let tiny = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[tie_tiny, off_tie]);
         let tiny = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[tiny, fractional]);
         let settled = self.zero_where(tiny, u);
-        self.b.ret_val(settled);
-        let f = self.b.end_helper_function(state);
-        self.b.name(f, "fused_tiny");
-        self.invalidate_cache();
-        self.cache = saved_cache;
+        let f = self.end_helper(helper, settled);
         self.fused_tiny_fn = Some(f);
         f
     }
@@ -3801,15 +3128,18 @@ impl<'a> LoweringCtx<'a> {
             Rounds::ByVariable => {
                 let near = self.b.ext_inst(f16_ty, ext, op, &ops);
                 let rtz = self.b.ext_inst(f16_ty, ext, op + 1, &ops);
-                let var = self.round_half_var();
-                let u32_ty = self.b.ty_u32();
-                let mode = self.b.load(u32_ty, var);
-                let three = self.b.const_u32(3);
-                let bool_ty = self.b.ty_bool();
-                let zero = self.b.emit_res(OP_I_EQUAL, bool_ty, &[mode, three]);
-                self.b.select(f16_ty, zero, rtz, near)
+                self.by_rounding_mode(near, rtz)
             }
         }
+    }
+
+    fn by_rounding_mode(&mut self, near: u32, toward_zero: u32) -> u32 {
+        let (u32_ty, f16_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f16(), self.b.ty_bool());
+        let var = self.round_half_var();
+        let mode = self.b.load(u32_ty, var);
+        let three = self.b.const_u32(3);
+        let zero = self.b.emit_res(OP_I_EQUAL, bool_ty, &[mode, three]);
+        self.b.select(f16_ty, zero, toward_zero, near)
     }
 
     fn lower_vdot(&mut self, inst: &Instruction, name: &str, v: &Valu) -> Result<(), SpirvError> {
@@ -3876,24 +3206,10 @@ impl<'a> LoweringCtx<'a> {
                 }
             }
             ("v_dot2_f32_f16" | "v_dot2c_f32_f16", _) => {
-                let natural;
-                let v = if inst.encoding == Encoding::Vop3p {
-                    v
-                } else {
-                    natural = Valu { opsel: 0, opsel_hi: 0b111, ..v.clone() };
-                    &natural
-                };
+                let natural = vop3p_operands(inst, v);
+                let v = &*natural;
                 let sources = [self.read_vop3p_pair_u16(v, 0, true), self.read_vop3p_pair_u16(v, 1, true)];
-                let acc = if self.flush_f32_inputs
-                    && !self.fp_clean.src_is_clean(
-                        self.at as usize,
-                        if name == "v_dot2c_f32_f16" { 3 } else { 2 },
-                    )
-                {
-                    self.flush_f32_input(acc)
-                } else {
-                    acc
-                };
+                let acc = self.flush_source(if name == "v_dot2c_f32_f16" { 3 } else { 2 }, acc);
                 let mut sum = self.b.bitcast(f32_ty, acc);
                 if v.neg & 4 != 0 {
                     sum = self.b.emit_res(OP_F_NEGATE, f32_ty, &[sum]);
@@ -3912,19 +3228,12 @@ impl<'a> LoweringCtx<'a> {
                     sum = self.b.glsl(f32_ty, GLSL_FMA, &[factors[0], factors[1], sum]);
                 }
                 if v.clamp {
-                    let zero = self.b.const_f32(0.0);
-                    let one = self.b.const_f32(1.0);
-                    sum = self.b.glsl(f32_ty, GLSL_N_CLAMP, &[sum, zero, one]);
+                    sum = self.unit_clamp(32, sum);
                 }
                 let sum = self.b.bitcast(u32_ty, sum);
                 if self.flush_f32 { self.flush_f32_bits(sum) } else { sum }
             }
-            _ => {
-                return Err(SpirvError::UnsupportedOpcode {
-                    offset: inst.offset,
-                    opcode: name.to_string(),
-                });
-            }
+            _ => return Err(unsupported(inst, name)),
         };
 
         if let Some(Operand::Vector { reg, .. }) = v.dst {
@@ -4005,22 +3314,14 @@ impl<'a> LoweringCtx<'a> {
             [1, 0, 3, 2] => self.quad_op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, val, 0),
             [2, 3, 0, 1] => self.quad_op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, val, 1),
             [3, 2, 1, 0] => self.quad_op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, val, 2),
-            [0, 0, 2, 2] | [1, 1, 3, 3] => {
-                let swapped = self.quad_op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, val, 0);
-                let odd = lane_bit(self, 1);
+            [0, 0, 2, 2] | [1, 1, 3, 3] | [0, 1, 0, 1] | [2, 3, 2, 3] => {
+                let across = u32::from(sel[0] != sel[1]);
+                let swapped = self.quad_op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, val, across);
+                let upper = lane_bit(self, 1 << across);
                 if sel[0] == 0 {
-                    self.b.select(u32_ty, odd, swapped, val)
+                    self.b.select(u32_ty, upper, swapped, val)
                 } else {
-                    self.b.select(u32_ty, odd, val, swapped)
-                }
-            }
-            [0, 1, 0, 1] | [2, 3, 2, 3] => {
-                let swapped = self.quad_op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, val, 1);
-                let high = lane_bit(self, 2);
-                if sel[0] == 0 {
-                    self.b.select(u32_ty, high, swapped, val)
-                } else {
-                    self.b.select(u32_ty, high, val, swapped)
+                    self.b.select(u32_ty, upper, val, swapped)
                 }
             }
             _ => return None,
@@ -4115,7 +3416,7 @@ impl<'a> LoweringCtx<'a> {
         self.b.add_capability(CAP_GROUP_NON_UNIFORM);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
-        let value = self.dpp_permute(val, dpp);
+
         let (fi, bound_ctrl, row_mask, bank_mask, ctrl) = match dpp {
             Dpp::Row {
                 ctrl,
@@ -4125,6 +3426,23 @@ impl<'a> LoweringCtx<'a> {
                 fi,
             } => (fi, bound_ctrl, row_mask, bank_mask, Some(ctrl)),
             Dpp::Lanes { fi, .. } => (fi, true, 0xf, 0xf, None),
+        };
+        let (value, wave) = if let Some((step, wrap)) = dpp.wave_step() {
+            let lane = self.subgroup_local_id();
+            let delta = self.b.const_u32(step as u32);
+            let next = self.b.emit_res(OP_I_ADD, u32_ty, &[lane, delta]);
+            let last = self.b.const_u32(if self.wave64 { 63 } else { 31 });
+            let (value, source) = if self.w64.active() {
+                self.w64_shuffle(val, next)
+            } else {
+                let source = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[next, last]);
+                (self.safe_subgroup_shuffle(val, source), source)
+            };
+            let edge = if step > 0 { self.b.const_u32(0) } else { last };
+            let valid = (!wrap).then(|| self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[source, edge]));
+            (value, Some((source, valid)))
+        } else {
+            (self.dpp_permute(val, dpp), None)
         };
         let lane = self.subgroup_local_id();
         let c15 = self.b.const_u32(15);
@@ -4138,15 +3456,23 @@ impl<'a> LoweringCtx<'a> {
                 let n = self.b.const_u32(u32::from(c & 15));
                 Some(self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[in_row, n]))
             }
-            _ => None,
+            _ => wave.and_then(|(_, valid)| valid),
         };
-        if !fi && self.cfg.modifies_exec && !self.exec_all {
+        let source_on = if fi {
+            None
+        } else if let Some((source, _)) = wave {
+            self.exec_bit_of_lane(source, false)
+        } else if self.cfg.modifies_exec && !self.exec_all {
             let active = self.exec_active();
             let one = self.b.const_u32(1);
             let zero = self.b.const_u32(0);
             let bit = self.b.select(u32_ty, active, one, zero);
             let src_bit = self.dpp_permute(bit, dpp);
-            let src_active = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[src_bit, zero]);
+            Some(self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[src_bit, zero]))
+        } else {
+            None
+        };
+        if let Some(src_active) = source_on {
             valid = Some(match valid {
                 Some(v) => self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[v, src_active]),
                 None => src_active,
@@ -4203,54 +3529,31 @@ impl<'a> LoweringCtx<'a> {
         } else {
             OP_BITFIELD_U_EXTRACT
         };
-        let (off, width) = match sel {
-            0 => (0, 8),
-            1 => (8, 8),
-            2 => (16, 8),
-            3 => (24, 8),
-            4 => (0, 16),
-            5 => (16, 16),
-            _ => return val,
+        let Some((off, width)) = sdwa_field(sel) else {
+            return val;
         };
         let off_c = self.b.const_u32(off);
         let w_c = self.b.const_u32(width);
         self.b.emit_res(op, u32_ty, &[val, off_c, w_c])
     }
 
-    /// Converts `u32` `a` to `f32`; with `Target::split_utof` (NVIDIA 620.85.02) it splits into 16-bit halves (bit-exact, one rounding),
+    /// Converts `u32` `a` to `f32`, or `f64` when `wide`; with `Target::split_utof` (NVIDIA 620.85.02) it splits into 16-bit halves (bit-exact, one rounding),
     /// which keeps NVIDIA's compiler from folding an upstream `OpBitFieldSExtract(u32)` into a signed conversion.
-    fn cvt_u32_to_f32(&mut self, a: u32) -> u32 {
-        let f32_ty = self.b.ty_f32();
+    fn cvt_u32_to_float(&mut self, a: u32, wide: bool) -> u32 {
+        let ty = if wide { self.b.ty_f64() } else { self.b.ty_f32() };
         if !self.opts.target.split_utof {
-            return self.b.emit_res(OP_CONVERT_U_TO_F, f32_ty, &[a]);
+            return self.b.emit_res(OP_CONVERT_U_TO_F, ty, &[a]);
         }
         let u32_ty = self.b.ty_u32();
         let c16 = self.b.const_u32(16);
         let mask = self.b.const_u32(0xffff);
         let hi_u = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[a, c16]);
         let lo_u = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, mask]);
-        let hi_f = self.b.emit_res(OP_CONVERT_U_TO_F, f32_ty, &[hi_u]);
-        let lo_f = self.b.emit_res(OP_CONVERT_U_TO_F, f32_ty, &[lo_u]);
-        let scale = self.b.const_f32(65536.0);
-        let hi_scaled = self.b.emit_res(OP_F_MUL, f32_ty, &[hi_f, scale]);
-        self.b.emit_res(OP_F_ADD, f32_ty, &[hi_scaled, lo_f])
-    }
-
-    fn cvt_u32_to_f64(&mut self, a: u32) -> u32 {
-        let f64_ty = self.b.ty_f64();
-        if !self.opts.target.split_utof {
-            return self.b.emit_res(OP_CONVERT_U_TO_F, f64_ty, &[a]);
-        }
-        let u32_ty = self.b.ty_u32();
-        let c16 = self.b.const_u32(16);
-        let mask = self.b.const_u32(0xffff);
-        let hi_u = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[a, c16]);
-        let lo_u = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[a, mask]);
-        let hi_f = self.b.emit_res(OP_CONVERT_U_TO_F, f64_ty, &[hi_u]);
-        let lo_f = self.b.emit_res(OP_CONVERT_U_TO_F, f64_ty, &[lo_u]);
-        let scale = self.b.const_f64_bits(65536.0f64.to_bits());
-        let hi_scaled = self.b.emit_res(OP_F_MUL, f64_ty, &[hi_f, scale]);
-        self.b.emit_res(OP_F_ADD, f64_ty, &[hi_scaled, lo_f])
+        let hi_f = self.b.emit_res(OP_CONVERT_U_TO_F, ty, &[hi_u]);
+        let lo_f = self.b.emit_res(OP_CONVERT_U_TO_F, ty, &[lo_u]);
+        let scale = if wide { self.b.const_f64_bits(65536.0f64.to_bits()) } else { self.b.const_f32(65536.0) };
+        let hi_scaled = self.b.emit_res(OP_F_MUL, ty, &[hi_f, scale]);
+        self.b.emit_res(OP_F_ADD, ty, &[hi_scaled, lo_f])
     }
 
     pub(crate) fn read_valu_u32(&mut self, v: &Valu, idx: usize) -> u32 {
@@ -4267,27 +3570,45 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn read_valu_signed(&mut self, v: &Valu, idx: usize) -> u32 {
+        let val = self.read_valu_u32(v, idx);
+        self.with_abs_neg(v, idx, val, 0x8000_0000)
+    }
+
+    fn with_abs_neg(&mut self, v: &Valu, idx: usize, mut bits: u32, sign: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
-        let mut val = self.read_valu_u32(v, idx);
         if (v.abs >> idx) & 1 != 0 {
-            let rest = self.b.const_u32(0x7fff_ffff);
-            val = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[val, rest]);
+            let rest = self.b.const_u32(sign - 1);
+            bits = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, rest]);
         }
         if (v.neg >> idx) & 1 != 0 {
-            let sign = self.b.const_u32(0x8000_0000);
-            val = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[val, sign]);
+            let sign = self.b.const_u32(sign);
+            bits = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[bits, sign]);
         }
-        val
+        bits
+    }
+
+    fn float_abs_neg(&mut self, v: &Valu, idx: usize, ty: u32, mut f: u32) -> u32 {
+        if (v.abs >> idx) & 1 != 0 {
+            f = self.b.glsl(ty, GLSL_F_ABS, &[f]);
+        }
+        if (v.neg >> idx) & 1 != 0 {
+            f = self.b.emit_res(OP_F_NEGATE, ty, &[f]);
+        }
+        f
     }
 
     fn read_valu_f32(&mut self, v: &Valu, idx: usize) -> u32 {
         let u = self.read_valu_u32(v, idx);
-        let u = if self.flush_f32_inputs && !self.fp_clean.src_is_clean(self.at as usize, idx) {
+        let u = self.flush_source(idx, u);
+        self.f32_source(v, idx, u)
+    }
+
+    fn flush_source(&mut self, idx: usize, u: u32) -> u32 {
+        if self.flush_f32_inputs && !self.fp_clean.src_is_clean(self.at as usize, idx) {
             self.flush_f32_input(u)
         } else {
             u
-        };
-        self.f32_source(v, idx, u)
+        }
     }
 
     fn f32_source(&mut self, v: &Valu, idx: usize, u: u32) -> u32 {
@@ -4301,14 +3622,8 @@ impl<'a> LoweringCtx<'a> {
             return self.b.const_f32_bits(k);
         }
         let f32_ty = self.b.ty_f32();
-        let mut f = self.b.bitcast(f32_ty, u);
-        if (v.abs >> idx) & 1 != 0 {
-            f = self.b.glsl(f32_ty, GLSL_F_ABS, &[f]);
-        }
-        if (v.neg >> idx) & 1 != 0 {
-            f = self.b.emit_res(OP_F_NEGATE, f32_ty, &[f]);
-        }
-        f
+        let f = self.b.bitcast(f32_ty, u);
+        self.float_abs_neg(v, idx, f32_ty, f)
     }
 
     pub(super) fn read_valu_u16(&mut self, v: &Valu, idx: usize) -> u32 {
@@ -4344,14 +3659,8 @@ impl<'a> LoweringCtx<'a> {
     fn read_valu_f16(&mut self, v: &Valu, idx: usize) -> u32 {
         let f16_ty = self.b.ty_f16();
         let u = self.read_valu_u16(v, idx);
-        let mut f = self.b.bitcast(f16_ty, u);
-        if (v.abs >> idx) & 1 != 0 {
-            f = self.b.glsl(f16_ty, GLSL_F_ABS, &[f]);
-        }
-        if (v.neg >> idx) & 1 != 0 {
-            f = self.b.emit_res(OP_F_NEGATE, f16_ty, &[f]);
-        }
-        f
+        let f = self.b.bitcast(f16_ty, u);
+        self.float_abs_neg(v, idx, f16_ty, f)
     }
 
     fn div_fixup_f64(&mut self, v: &Valu) -> u32 {
@@ -4397,14 +3706,8 @@ impl<'a> LoweringCtx<'a> {
 
     fn read_valu_f64(&mut self, v: &Valu, idx: usize) -> u32 {
         let f64_ty = self.b.ty_f64();
-        let mut f = self.read_op_f64(&v.src[idx]);
-        if (v.abs >> idx) & 1 != 0 {
-            f = self.b.glsl(f64_ty, GLSL_F_ABS, &[f]);
-        }
-        if (v.neg >> idx) & 1 != 0 {
-            f = self.b.emit_res(OP_F_NEGATE, f64_ty, &[f]);
-        }
-        f
+        let f = self.read_op_f64(&v.src[idx]);
+        self.float_abs_neg(v, idx, f64_ty, f)
     }
 
     pub(crate) fn half_result(&mut self, host: impl FnOnce(&mut Self) -> u32, wide: impl FnOnce(&mut Self) -> (u32, Wide)) -> u32 {
@@ -4419,12 +3722,7 @@ impl<'a> LoweringCtx<'a> {
                 let near = host(self);
                 let (wide, kind) = wide(self);
                 let down = self.half_toward_zero(wide, kind);
-                let (u32_ty, f16_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f16(), self.b.ty_bool());
-                let var = self.round_half_var();
-                let mode = self.b.load(u32_ty, var);
-                let three = self.b.const_u32(3);
-                let zero = self.b.emit_res(OP_I_EQUAL, bool_ty, &[mode, three]);
-                self.b.select(f16_ty, zero, down, near)
+                self.by_rounding_mode(near, down)
             }
         }
     }
@@ -4499,45 +3797,32 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn half_toward_zero(&mut self, wide: u32, kind: Wide) -> u32 {
-        let (u32_ty, u16_ty, f16_ty) = (self.b.ty_u32(), self.b.ty_u16(), self.b.ty_f16());
-        let bits = if let Wide::Fused { product, addend } = kind {
+        let (u16_ty, f16_ty) = (self.b.ty_u16(), self.b.ty_f16());
+        let bits = if kind != Wide::F32 {
             let (f64_ty, bool_ty) = (self.b.ty_f64(), self.b.ty_bool());
             let near = self.b.emit_res(OP_F_CONVERT, f16_ty, &[wide]);
             let back = self.b.emit_res(OP_F_CONVERT, f64_ty, &[near]);
-            let rest = self.b.emit_res(OP_F_SUB, f64_ty, &[back, addend]);
-            let none = self.b.const_f64_bits(0);
-            let above = self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[back, none]);
-            let below = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[back, none]);
-            let short = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[product, rest]);
-            let long = self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[product, rest]);
-            let above = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[above, short]);
-            let below = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[below, long]);
-            let over = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[above, below]);
+            let over = if let Wide::Fused { product, addend } = kind {
+                let rest = self.b.emit_res(OP_F_SUB, f64_ty, &[back, addend]);
+                let none = self.b.const_f64_bits(0);
+                let above = self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[back, none]);
+                let below = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[back, none]);
+                let short = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[product, rest]);
+                let long = self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[product, rest]);
+                let above = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[above, short]);
+                let below = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[below, long]);
+                self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[above, below])
+            } else {
+                let got = self.b.glsl(f64_ty, GLSL_F_ABS, &[back]);
+                let from = self.b.glsl(f64_ty, GLSL_F_ABS, &[wide]);
+                self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[got, from])
+            };
             let (one, none) = (self.b.const_u16(1), self.b.const_u16(0));
             let less = self.b.select(u16_ty, over, one, none);
             let bits = self.b.bitcast(u16_ty, near);
             self.b.emit_res(OP_I_SUB, u16_ty, &[bits, less])
-        } else if kind == Wide::F64 {
-            let (f64_ty, bool_ty) = (self.b.ty_f64(), self.b.ty_bool());
-            let near = self.b.emit_res(OP_F_CONVERT, f16_ty, &[wide]);
-            let back = self.b.emit_res(OP_F_CONVERT, f64_ty, &[near]);
-            let got = self.b.glsl(f64_ty, GLSL_F_ABS, &[back]);
-            let from = self.b.glsl(f64_ty, GLSL_F_ABS, &[wide]);
-            let over = self.b.emit_res(OP_F_ORD_GREATER_THAN, bool_ty, &[got, from]);
-            let (one, none) = (self.b.const_u16(1), self.b.const_u16(0));
-            let less = self.b.select(u16_ty, over, one, none);
-            let bits = self.b.bitcast(u16_ty, near);
-            self.b.emit_res(OP_I_SUB, u16_ty, &[bits, less])
-        } else if self.opts.target.pack_half_not_rtz {
-            let u32_ty = self.b.ty_u32();
-            let bits = self.b.bitcast(u32_ty, wide);
-            let down = self.bits_toward_zero(bits);
-            self.b.emit_res(OP_U_CONVERT, u16_ty, &[down])
         } else {
-            let vec2_ty = self.b.ty_vec2_f32();
-            let none = self.b.const_f32(0.0);
-            let pair = self.b.composite_construct(vec2_ty, &[wide, none]);
-            let down = self.b.glsl(u32_ty, GLSL_PACK_HALF_2X16, &[pair]);
+            let down = self.half_bits_toward_zero(wide);
             self.b.emit_res(OP_U_CONVERT, u16_ty, &[down])
         };
         self.b.bitcast(f16_ty, bits)
@@ -4637,15 +3922,8 @@ impl<'a> LoweringCtx<'a> {
     fn f32_keeping_half_nan(&mut self, v: &Valu, f: u32) -> u32 {
         let (u32_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool());
         let half = self.read_valu_u16(v, 0);
-        let mut bits = self.b.emit_res(OP_U_CONVERT, u32_ty, &[half]);
-        if (v.abs & 1) != 0 {
-            let rest = self.b.const_u32(0x7fff);
-            bits = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, rest]);
-        }
-        if (v.neg & 1) != 0 {
-            let sign = self.b.const_u32(0x8000);
-            bits = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[bits, sign]);
-        }
+        let bits = self.b.emit_res(OP_U_CONVERT, u32_ty, &[half]);
+        let bits = self.with_abs_neg(v, 0, bits, 0x8000);
         let rest = self.b.const_u32(0x7fff);
         let magnitude = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, rest]);
         let infinity = self.b.const_u32(0x7c00);
@@ -4684,15 +3962,7 @@ impl<'a> LoweringCtx<'a> {
             && sdwa.dst_sel != 6
         {
             let u32_ty = self.b.ty_u32();
-            let (off, width) = match sdwa.dst_sel {
-                0 => (0, 8),
-                1 => (8, 8),
-                2 => (16, 8),
-                3 => (24, 8),
-                4 => (0, 16),
-                5 => (16, 16),
-                _ => (0, 32),
-            };
+            let (off, width) = sdwa_field(sdwa.dst_sel).unwrap_or((0, 32));
             let base = match sdwa.dst_unused {
                 2 => self.read_vgpr(reg),
                 1 => {
@@ -4740,11 +4010,7 @@ impl<'a> LoweringCtx<'a> {
         let f32_ty = self.b.ty_f32();
         let u32_ty = self.b.ty_u32();
         if v.omod != 0 {
-            let factor = match v.omod {
-                1 => self.b.const_f32(2.0),
-                2 => self.b.const_f32(4.0),
-                _ => self.b.const_f32(0.5),
-            };
+            let factor = self.omod_factor(32, v.omod);
             let no_zero_sign = self.fp_clean.dst_no_zero_sign(self.at as usize);
             if !self.flush_f32_inputs
                 && !self.flush_f32
@@ -4757,10 +4023,7 @@ impl<'a> LoweringCtx<'a> {
                 f = self.b.emit_res(OP_F_MUL, f32_ty, &[f, factor]);
             } else {
                 let bool_ty = self.b.ty_bool();
-                let u = match bits {
-                    Some(u) => u,
-                    None => self.b.bitcast(u32_ty, f),
-                };
+                let u = bits.unwrap_or_else(|| self.b.bitcast(u32_ty, f));
                 // Whatever the instruction, a denormal flushes before omod scales it.
                 let u = self.flush_f32_input(u);
                 let u = if no_zero_sign {
@@ -4796,23 +4059,15 @@ impl<'a> LoweringCtx<'a> {
             }
         }
         if v.clamp && self.flush_f32_inputs && !self.fp_clean.dst_no_zero_sign(self.at as usize) {
-            let u = match bits {
-                Some(u) => u,
-                None => self.b.bitcast(u32_ty, f),
-            };
+            let u = bits.unwrap_or_else(|| self.b.bitcast(u32_ty, f));
             bits = Some(self.clamp_flushed_f32(u));
         } else if v.clamp {
             if let Some(u) = bits.take() {
                 f = self.b.bitcast(f32_ty, u);
             }
-            let z = self.b.const_f32(0.0);
-            let o = self.b.const_f32(1.0);
-            f = self.b.glsl(f32_ty, GLSL_N_CLAMP, &[f, z, o]);
+            f = self.unit_clamp(32, f);
         }
-        let u = match bits {
-            Some(u) => u,
-            None => self.b.bitcast(u32_ty, f),
-        };
+        let u = bits.unwrap_or_else(|| self.b.bitcast(u32_ty, f));
         self.write_valu_dst_u32(v, u);
     }
 
@@ -4827,10 +4082,58 @@ impl<'a> LoweringCtx<'a> {
         let is_neg_zero = self.b.emit_res(OP_I_EQUAL, bool_ty, &[u, neg_zero]);
         let u = self.b.select(u32_ty, is_neg_zero, zero, u);
         let f = self.b.bitcast(f32_ty, u);
-        let z = self.b.const_f32(0.0);
-        let o = self.b.const_f32(1.0);
-        let f = self.b.glsl(f32_ty, GLSL_N_CLAMP, &[f, z, o]);
+        let f = self.unit_clamp(32, f);
         self.b.bitcast(u32_ty, f)
+    }
+
+    fn unit_clamp(&mut self, width: u32, x: u32) -> u32 {
+        let ty = self.b.ty_float(width);
+        let zero = self.float_const(width, 0.0);
+        let one = self.float_const(width, 1.0);
+        self.b.glsl(ty, GLSL_N_CLAMP, &[x, zero, one])
+    }
+
+    fn float_const(&mut self, width: u32, x: f64) -> u32 {
+        match width {
+            16 => self.b.const_f16_bits(half_bits(x)),
+            64 => self.b.const_f64_bits(x.to_bits()),
+            _ => self.b.const_f32(x as f32),
+        }
+    }
+
+    fn omod_factor(&mut self, width: u32, omod: u8) -> u32 {
+        let factor = match omod {
+            1 => 2.0,
+            2 => 4.0,
+            _ => 0.5,
+        };
+        self.float_const(width, factor)
+    }
+
+    fn clamped_half_bits(&mut self, h: u32, clamp: bool) -> u32 {
+        let h = if clamp { self.unit_clamp(16, h) } else { h };
+        let u16_ty = self.b.ty_u16();
+        self.b.bitcast(u16_ty, h)
+    }
+
+    fn pack_halves(&mut self, low: u32, high: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let c16 = self.b.const_u32(16);
+        let high = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[high, c16]);
+        self.b.emit_res(OP_BITWISE_OR, u32_ty, &[low, high])
+    }
+
+    fn pack_half_into(&mut self, old: u32, half: u32, high: bool) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        if high {
+            let mask = self.b.const_u32(0x0000_FFFF);
+            let old_lo = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, mask]);
+            self.pack_halves(old_lo, half)
+        } else {
+            let mask = self.b.const_u32(0xFFFF_0000);
+            let old_hi = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, mask]);
+            self.b.emit_res(OP_BITWISE_OR, u32_ty, &[old_hi, half])
+        }
     }
 
     fn write_valu_dst_u16(&mut self, v: &Valu, val_u16: u32) {
@@ -4839,44 +4142,21 @@ impl<'a> LoweringCtx<'a> {
         };
         let u32_ty = self.b.ty_u32();
         let v32 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[val_u16]);
-        if let Some(sdwa) = v.sdwa {
-            self.write_valu_dst_u32(v, v32);
-            let _ = sdwa;
-            return;
+        if v.sdwa.is_some() {
+            return self.write_valu_dst_u32(v, v32);
         }
         let dst_hi = (v.opsel >> 3) & 1 != 0;
         let old = self.read_vgpr(reg);
-        let packed = if dst_hi {
-            let mask = self.b.const_u32(0x0000_FFFF);
-            let old_lo = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, mask]);
-            let c16 = self.b.const_u32(16);
-            let hi = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[v32, c16]);
-            self.b.emit_res(OP_BITWISE_OR, u32_ty, &[old_lo, hi])
-        } else {
-            let mask = self.b.const_u32(0xFFFF_0000);
-            let old_hi = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[old, mask]);
-            self.b.emit_res(OP_BITWISE_OR, u32_ty, &[old_hi, v32])
-        };
+        let packed = self.pack_half_into(old, v32, dst_hi);
         self.write_vgpr(reg, packed);
     }
 
     fn write_valu_dst_f16(&mut self, v: &Valu, mut f: u32) {
-        let f16_ty = self.b.ty_f16();
-        let u16_ty = self.b.ty_u16();
         if v.omod != 0 && self.opts.float_mode & 0xC0 != 0xC0 {
-            let factor = match v.omod {
-                1 => self.b.const_f16_bits(0x4000),
-                2 => self.b.const_f16_bits(0x4400),
-                _ => self.b.const_f16_bits(0x3800),
-            };
+            let factor = self.omod_factor(16, v.omod);
             f = self.half_of_two(OP_F_MUL, f, factor);
         }
-        if v.clamp {
-            let z = self.b.const_f16_bits(0x0000);
-            let o = self.b.const_f16_bits(0x3C00);
-            f = self.b.glsl(f16_ty, GLSL_N_CLAMP, &[f, z, o]);
-        }
-        let u = self.b.bitcast(u16_ty, f);
+        let u = self.clamped_half_bits(f, v.clamp);
         self.write_valu_dst_u16(v, u);
     }
 
@@ -4893,20 +4173,92 @@ impl<'a> LoweringCtx<'a> {
         let f64_ty = self.b.ty_f64();
         let u64_ty = self.b.ty_u64();
         if v.omod != 0 {
-            let factor = match v.omod {
-                1 => self.b.const_f64_bits(2.0_f64.to_bits()),
-                2 => self.b.const_f64_bits(4.0_f64.to_bits()),
-                _ => self.b.const_f64_bits(0.5_f64.to_bits()),
-            };
+            let factor = self.omod_factor(64, v.omod);
             f = self.b.emit_res(OP_F_MUL, f64_ty, &[f, factor]);
         }
         if v.clamp {
-            let z = self.b.const_f64_bits(0.0_f64.to_bits());
-            let o = self.b.const_f64_bits(1.0_f64.to_bits());
-            f = self.b.glsl(f64_ty, GLSL_N_CLAMP, &[f, z, o]);
+            f = self.unit_clamp(64, f);
         }
         let u = self.b.bitcast(u64_ty, f);
         self.write_valu_dst_u64(v, u);
+    }
+}
+
+pub(super) fn unsupported(inst: &Instruction, name: &str) -> SpirvError {
+    SpirvError::UnsupportedOpcode {
+        offset: inst.offset,
+        opcode: name.to_string(),
+    }
+}
+
+pub(super) fn shift_op(name: &str) -> u32 {
+    if name.contains("lshl") {
+        OP_SHIFT_LEFT_LOGICAL
+    } else if name.contains("lshr") {
+        OP_SHIFT_RIGHT_LOGICAL
+    } else {
+        OP_SHIFT_RIGHT_ARITHMETIC
+    }
+}
+
+pub(super) fn int_compare(cond: &str, signed: bool) -> Option<u32> {
+    Some(match (cond, signed) {
+        ("eq", _) => OP_I_EQUAL,
+        ("ne" | "lg", _) => OP_I_NOT_EQUAL,
+        ("lt", true) => OP_S_LESS_THAN,
+        ("lt", false) => OP_U_LESS_THAN,
+        ("le", true) => OP_S_LESS_THAN_EQUAL,
+        ("le", false) => OP_U_LESS_THAN_EQUAL,
+        ("gt", true) => OP_S_GREATER_THAN,
+        ("gt", false) => OP_U_GREATER_THAN,
+        ("ge", true) => OP_S_GREATER_THAN_EQUAL,
+        ("ge", false) => OP_U_GREATER_THAN_EQUAL,
+        _ => return None,
+    })
+}
+
+fn unary_glsl(name: &str) -> u32 {
+    match name.split('_').nth(1) {
+        Some("rsq") => GLSL_INVERSE_SQRT,
+        Some("sqrt") => GLSL_SQRT,
+        Some("log") => GLSL_LOG2,
+        Some("exp") => GLSL_EXP2,
+        Some("floor") => GLSL_FLOOR,
+        Some("ceil") => GLSL_CEIL,
+        Some("trunc") => GLSL_TRUNC,
+        Some("rndne") => GLSL_ROUND_EVEN,
+        _ => GLSL_FRACT,
+    }
+}
+
+fn extremes(name: &str) -> [u32; 2] {
+    match name.rsplit('_').next() {
+        Some("f16" | "f32" | "f64") => [GLSL_N_MIN, GLSL_N_MAX],
+        Some(ty) if ty.starts_with('i') => [GLSL_S_MIN, GLSL_S_MAX],
+        _ => [GLSL_U_MIN, GLSL_U_MAX],
+    }
+}
+
+fn half_bits(x: f64) -> u16 {
+    let bits = (x as f32).to_bits();
+    let exponent = (bits >> 23 & 0xff).saturating_sub(112);
+    (bits >> 16 & 0x8000 | exponent << 10 | bits >> 13 & 0x3ff) as u16
+}
+
+fn vop3p_operands<'v>(inst: &Instruction, v: &'v Valu) -> std::borrow::Cow<'v, Valu> {
+    if inst.encoding == Encoding::Vop3p {
+        std::borrow::Cow::Borrowed(v)
+    } else {
+        std::borrow::Cow::Owned(Valu { opsel: 0, opsel_hi: 0b111, ..v.clone() })
+    }
+}
+
+fn sdwa_field(sel: u8) -> Option<(u32, u32)> {
+    match sel {
+        0..=3 => Some((8 * u32::from(sel), 8)),
+        4 => Some((0, 16)),
+        5 => Some((16, 16)),
+        _ => None,
     }
 }
 

@@ -1,15 +1,13 @@
 use std::collections::HashMap;
 
-use crate::harness::asm::{Arg, Mods, assemble};
+use crate::gfx10::exec::{EXEC, Program};
+use crate::harness::asm::Arg;
 
-use super::super::{ShaderOptions, ShaderStage, Target, Wave64, translate_gfx10_to_spirv};
-use super::{S_ENDPGM, simt, words_to_bytes};
+use super::super::{ShaderOptions, Target, Wave64, translate_gfx10_to_spirv};
+use super::{S_ENDPGM, Words, asm, console, s_mov, simt, store_by_lane, v_mov, words_to_bytes};
 
 const OUT: u64 = 0x2000_0000;
 
-fn a(name: &str, dst: Option<Arg>, src: &[Arg]) -> Vec<u32> {
-    assemble(name, dst, src, Mods::default()).unwrap()
-}
 
 const FOLD: u64 = OUT + 0x400;
 
@@ -43,22 +41,19 @@ fn butterfly(op: Op, value: &[Vec<u32>], before_saveexec: &[Vec<u32>], store_fol
     let dpp = |ctrl: u32| [(op.vop2() << 25) | (10 << 17) | (10 << 9) | 0xFA, 0xFF00_0000 | (1 << 18) | (ctrl << 8) | 10];
     let mut words: Vec<u32> = value.concat();
     words.extend(before_saveexec.concat());
-    words.extend(a("s_or_saveexec_b64", Some(Arg::S(16)), &[Arg::Code(193)]));
-    words.extend(a("v_cndmask_b32", Some(Arg::V(10)), &[Arg::Code(128), Arg::V(1), Arg::S(16)]));
+    words.extend(asm("s_or_saveexec_b64", Some(Arg::S(16)), &[Arg::Code(193)]));
+    words.extend(asm("v_cndmask_b32", Some(Arg::V(10)), &[Arg::Code(128), Arg::V(1), Arg::S(16)]));
     for ctrl in [0xB1, 0x4E, 0x141, 0x140] {
         words.extend(dpp(ctrl));
     }
     words.extend([0xD778_0000 | 11, (0x80 << 18) | (0x80 << 9) | (256 + 10)]);
-    words.extend(a(op.name(), Some(Arg::V(10)), &[Arg::V(11), Arg::V(10)]));
-    words.extend(a("v_readlane_b32", Some(Arg::S(9)), &[Arg::V(10), Arg::Code(128)]));
-    words.extend(a(op.name(), Some(Arg::V(10)), &[Arg::S(9), Arg::V(10)]));
-    words.extend(a("s_mov_b64", Some(Arg::S(126)), &[Arg::S(16)]));
-    words.extend(a("v_readlane_b32", Some(Arg::S(9)), &[Arg::V(10), Arg::Code(128 + 63)]));
-    words.extend(a("v_mov_b32", Some(Arg::V(2)), &[Arg::S(9)]));
-    words.extend(a("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]));
-    words.extend(a("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]));
-    words.extend(a("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]));
-    words.extend([0xDC70_8000, 0x007D_0000 | (2 << 8) | 4]);
+    words.extend(asm(op.name(), Some(Arg::V(10)), &[Arg::V(11), Arg::V(10)]));
+    words.extend(asm("v_readlane_b32", Some(Arg::S(9)), &[Arg::V(10), Arg::Code(128)]));
+    words.extend(asm(op.name(), Some(Arg::V(10)), &[Arg::S(9), Arg::V(10)]));
+    words.extend(asm("s_mov_b64", Some(Arg::S(126)), &[Arg::S(16)]));
+    words.extend(asm("v_readlane_b32", Some(Arg::S(9)), &[Arg::V(10), Arg::Code(128 + 63)]));
+    words.extend(asm("v_mov_b32", Some(Arg::V(2)), &[Arg::S(9)]));
+    words.extend(store_by_lane(4, 2, OUT));
     if store_fold {
         words.extend([0xDC70_8000 | (FOLD - OUT) as u32, 0x007D_0000 | (10 << 8) | 4]);
     }
@@ -71,23 +66,11 @@ fn on_the_console(code: &[u8], exec: u64, v0: impl Fn(usize) -> u32) -> Vec<u32>
 }
 
 fn console_wave(code: &[u8], exec: u64, v0: impl Fn(usize) -> u32) -> (Vec<u32>, Vec<u32>) {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
-    struct Sink;
-    impl Host for Sink {
-        fn read(&mut self, _: u64, out: &mut [u8]) -> bool {
-            out.fill(0);
-            true
-        }
-    }
-    let program = Program::new(code, true).unwrap();
-    let mut start = Wave::new(0);
-    start.s[usize::from(EXEC)] = exec as u32;
-    start.s[usize::from(EXEC) + 1] = (exec >> 32) as u32;
-    start.v[0] = std::array::from_fn(v0);
-    let mut host = Sink;
-    let mut machine = Machine::new(&program, start, &mut host);
-    machine.run().unwrap();
-    (machine.wave.v[2].to_vec(), machine.wave.v[10].to_vec())
+    let end = console(&Program::new(code, true).unwrap(), &mut Words(&[]), |w| {
+        (w.s[usize::from(EXEC)], w.s[usize::from(EXEC) + 1]) = (exec as u32, (exec >> 32) as u32);
+        w.v[0] = std::array::from_fn(v0);
+    });
+    (end.v[2].to_vec(), end.v[10].to_vec())
 }
 
 fn on_paired_subgroups(code: &[u8], threads: u32) -> Vec<u32> {
@@ -102,8 +85,6 @@ fn paired_stores(code: &[u8], at: u64) -> Vec<Option<u32>> {
 
 fn paired_memory(code: &[u8], threads: u32) -> HashMap<u64, u32> {
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
         vgprs: 16,
         user_sgpr_count: 4,
         workgroup_size: [threads, 1, 1],
@@ -124,8 +105,8 @@ fn stored(values: &[u32], exec: u64) -> Vec<Option<u32>> {
 #[test]
 fn paired_w64_or_butterfly_reads_the_whole_waves_or_in_both_halves() {
     let code = or_butterfly(&[
-        a("v_lshrrev_b32", Some(Arg::V(1)), &[Arg::Code(133), Arg::V(0)]),
-        a("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Code(129), Arg::V(1)]),
+        asm("v_lshrrev_b32", Some(Arg::V(1)), &[Arg::Code(133), Arg::V(0)]),
+        asm("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Code(129), Arg::V(1)]),
     ]);
     assert_eq!(on_the_console(&code, u64::MAX, |lane| lane as u32), vec![3; 64], "the console's code");
     assert_eq!(on_paired_subgroups(&code, 64), vec![3; 64], "our SPIR-V on two 32-lane subgroups");
@@ -134,8 +115,8 @@ fn paired_w64_or_butterfly_reads_the_whole_waves_or_in_both_halves() {
 #[test]
 fn paired_w64_or_butterfly_in_a_96_thread_group_leaves_out_the_missing_half() {
     let code = or_butterfly(&[
-        a("v_lshrrev_b32", Some(Arg::V(1)), &[Arg::Code(133), Arg::V(0)]),
-        a("v_lshlrev_b32", Some(Arg::V(1)), &[Arg::V(1), Arg::Code(129)]),
+        asm("v_lshrrev_b32", Some(Arg::V(1)), &[Arg::Code(133), Arg::V(0)]),
+        asm("v_lshlrev_b32", Some(Arg::V(1)), &[Arg::V(1), Arg::Code(129)]),
     ]);
     let mut console = on_the_console(&code, u64::MAX, |lane| lane as u32);
     let second = on_the_console(&code, u64::from(u32::MAX), |lane| if lane < 32 { 64 + lane as u32 } else { 0xDEAD_BEEF });
@@ -148,8 +129,8 @@ fn paired_w64_or_butterfly_in_a_96_thread_group_leaves_out_the_missing_half() {
 #[test]
 fn nvidia_w64_add_butterfly_keeps_each_halfs_fold_and_reads_the_whole_waves_sum() {
     let value = [
-        a("v_lshrrev_b32", Some(Arg::V(1)), &[Arg::Code(133), Arg::V(0)]),
-        a("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Code(129), Arg::V(1)]),
+        asm("v_lshrrev_b32", Some(Arg::V(1)), &[Arg::Code(133), Arg::V(0)]),
+        asm("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Code(129), Arg::V(1)]),
     ];
     let code = butterfly(Op::Add, &value, &[], true);
     let (sum, fold) = console_wave(&code, u64::MAX, |lane| lane as u32);
@@ -164,9 +145,9 @@ fn nvidia_w64_add_butterfly_keeps_each_halfs_fold_and_reads_the_whole_waves_sum(
 fn paired_w64_masked_min_reads_the_high_halfs_min_then_the_whole_waves() {
     let live: u64 = 0x0000_FFFF_FFFF_0000;
     let mut words = [
-        a("s_mov_b32", Some(Arg::S(64)), &[Arg::Lit(live as u32)]),
-        a("s_mov_b32", Some(Arg::S(65)), &[Arg::Lit((live >> 32) as u32)]),
-        a("v_sub_nc_u32", Some(Arg::V(1)), &[Arg::Lit(100), Arg::V(0)]),
+        s_mov(64, live as u32),
+        s_mov(65, (live >> 32) as u32),
+        asm("v_sub_nc_u32", Some(Arg::V(1)), &[Arg::Lit(100), Arg::V(0)]),
     ]
     .concat();
     words.extend([
@@ -185,11 +166,11 @@ fn paired_w64_masked_min_reads_the_high_halfs_min_then_the_whole_waves() {
     ]);
     words.extend(
         [
-            a("v_mov_b32", Some(Arg::V(2)), &[Arg::S(77)]),
-            a("v_mov_b32", Some(Arg::V(10)), &[Arg::S(12)]),
-            a("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]),
-            a("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]),
-            a("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]),
+            asm("v_mov_b32", Some(Arg::V(2)), &[Arg::S(77)]),
+            asm("v_mov_b32", Some(Arg::V(10)), &[Arg::S(12)]),
+            asm("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]),
+            asm("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]),
+            v_mov(5, (OUT >> 32) as u32),
         ]
         .concat(),
     );
@@ -207,13 +188,13 @@ fn paired_w64_masked_min_reads_the_high_halfs_min_then_the_whole_waves() {
 #[test]
 fn nvidia_w64_add_butterfly_counts_only_the_lanes_on_before_the_saveexec() {
     let value = [
-        a("v_lshrrev_b32", Some(Arg::V(1)), &[Arg::Code(133), Arg::V(0)]),
-        a("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Code(129), Arg::V(1)]),
+        asm("v_lshrrev_b32", Some(Arg::V(1)), &[Arg::Code(133), Arg::V(0)]),
+        asm("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Code(129), Arg::V(1)]),
     ];
     let exec: u64 = 0x0000_FFFF_FFFF_0000;
     let partial = [
-        a("s_mov_b32", Some(Arg::S(126)), &[Arg::Lit(exec as u32)]),
-        a("s_mov_b32", Some(Arg::S(127)), &[Arg::Lit((exec >> 32) as u32)]),
+        s_mov(126, exec as u32),
+        s_mov(127, (exec >> 32) as u32),
     ];
     let code = butterfly(Op::Add, &value, &partial, true);
     let (sum, fold) = console_wave(&code, u64::MAX, |lane| lane as u32);

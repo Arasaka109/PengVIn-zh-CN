@@ -187,7 +187,7 @@ impl Spec {
     /// Whether the mods folder `mods` has it switched on, whether or not it is there.
     pub fn switched_on(&self, mods: &Path) -> bool {
         match self.form {
-            Form::Package { .. } => pengvin_loader::mods::switched_on(mods, self.id),
+            Form::Package { .. } => pengvin_runtime::mods::switched_on(mods, self.id),
             Form::Kerosene => crate::install::kerosene::switched_on(mods),
         }
     }
@@ -276,8 +276,12 @@ pub struct Source {
     store: Option<PathBuf>,
 }
 
+pub(crate) fn installed_root(dir: &Path) -> PathBuf {
+    let root = dir.join("source");
+    if root.exists() { root } else { paths::data_home().join("build") }
+}
+
 impl Source {
-    /// The installer's: the checkout it built `pengvin` from (`<data home>/build`), with its target folder.
     pub fn installer(root: PathBuf) -> Self {
         Self {
             root,
@@ -285,6 +289,13 @@ impl Source {
             profile: "release".to_owned(),
             store: Some(paths::data_home().join("mod-builds")),
         }
+    }
+
+    pub fn verified(root: PathBuf) -> Result<Self> {
+        let head = git(&root, &["rev-parse", "HEAD"])
+            .map_err(|_| anyhow::anyhow!("PengVIn's source checkout is missing. Update PengVIn, then try again."))?;
+        ensure!(head.trim() == crate::revision::COMMIT, "PengVIn's source checkout holds another build. Update PengVIn, then try again.");
+        Ok(Self::installer(root))
     }
 
     /// The source this program's mods can be built from: the installer's checkout, while this
@@ -296,14 +307,7 @@ impl Source {
             .context("this program's own file")?;
         let dir = exe.parent().context("this program's folder")?;
         if fs::canonicalize(crate::install::versions()).is_ok_and(|versions| Some(versions.as_path()) == dir.parent()) {
-            let root = paths::data_home().join("build");
-            let head = git(&root, &["rev-parse", "HEAD"])
-                .map_err(|_| anyhow::anyhow!("PengVIn's source checkout is missing. Update PengVIn, then try again."))?;
-            ensure!(
-                head.trim() == crate::revision::COMMIT,
-                "PengVIn's source checkout holds another build. Update PengVIn, then try again."
-            );
-            return Ok(Self::installer(root));
+            return Self::verified(installed_root(dir));
         }
         if let Some(target) = dir.parent()
             && let Some(root) = target.parent()
@@ -702,7 +706,7 @@ fn cpu(cpuinfo: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pengvin_loader::mods::save_enabled_override;
+    use pengvin_runtime::mods::save_enabled_override;
 
     const SPOTIFY: &str = "spotify-radio";
 
@@ -836,7 +840,7 @@ mod tests {
         assert!(!checkout.mods.join("villain-wear").exists(), "built from other source");
         assert!(!spec("villain-wear").unwrap().present(&checkout.mods), "so the Mods page offers a new build");
         assert_eq!(read(&checkout.mods.join(".pengvin/data/villain-wear/looks.txt")).as_deref(), Some("mine\n"));
-        assert!(!pengvin_loader::mods::switched_on(&checkout.mods, "villain-wear"));
+        assert!(!pengvin_runtime::mods::switched_on(&checkout.mods, "villain-wear"));
         assert!(checkout.kept("villain-wear").is_empty(), "{:?}", checkout.kept("villain-wear"));
     }
 
@@ -939,7 +943,7 @@ mod tests {
         assert_eq!(radio.listed(), "spotify-radio/spotify-radio.so");
         assert!(radio.switched_on(&checkout.other));
         assert!(!radio.present(&checkout.mods), "a fresh disabled folder still offers the mod");
-        assert!(pengvin_loader::mods::discover_packages(&checkout.other).all.iter().any(|m| m.id == SPOTIFY && m.enabled && m.library.is_some()));
+        assert!(pengvin_runtime::mods::discover_packages(&checkout.other).all.iter().any(|m| m.id == SPOTIFY && m.enabled && m.library.is_some()));
 
         // Upgrade our earlier generated package in another folder, retaining its disabled choice.
         let old_package = checkout.mods.join(SPOTIFY);
@@ -1133,13 +1137,13 @@ mod tests {
         assert_eq!(after.1, before.1, "another mod's folder");
 
         write(&checkout.source.root.join("crates/pengvin-mod/src/lib.rs"), "api\n");
-        write(&checkout.source.root.join("crates/pengvin-vk/src/hud/font.bin"), "font\n");
+        write(&checkout.source.root.join("crates/pengvin-canvas/src/font.bin"), "font\n");
         checkout.commit();
         let api = keys();
         assert_ne!(api.0, after.0, "the mod API");
         assert_ne!(api.1, after.1, "the mod API");
 
-        write(&checkout.source.root.join("crates/pengvin-vk/src/hud/font.bin"), "another font\n");
+        write(&checkout.source.root.join("crates/pengvin-canvas/src/font.bin"), "another font\n");
         checkout.commit();
         assert_eq!(keys(), api, "PengVIn's own code");
     }

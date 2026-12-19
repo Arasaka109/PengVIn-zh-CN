@@ -1,10 +1,12 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::LazyLock;
 use pengvin_probe::Mutex;
+
+use crate::fs::read_lossy;
 
 const AVRT_PRIORITY_CRITICAL: i32 = 2;
 const AVRT_PRIORITY_HIGH: i32 = 1;
@@ -64,43 +66,18 @@ fn register_task(name: &str, task_index: *mut u32) -> *mut c_void {
     id as *mut c_void
 }
 
-/// # Safety
-///
-/// `task_name` is null or a NUL-terminated UTF-16 string; `task_index` is null or valid to read and
-/// write.
 pub unsafe extern "win64" fn AvSetMmThreadCharacteristicsW(
     task_name: *const u16,
     task_index: *mut u32,
 ) -> *mut c_void {
-    let name = if task_name.is_null() {
-        String::new()
-    } else {
-        // SAFETY: NUL-terminated UTF-16 string from the title.
-        unsafe {
-            let len = (0..).take_while(|&i| *task_name.add(i) != 0).count();
-            String::from_utf16_lossy(std::slice::from_raw_parts(task_name, len))
-        }
-    };
-    register_task(&name, task_index)
+    register_task(&unsafe { read_lossy(task_name) }.unwrap_or_default(), task_index)
 }
 
-/// # Safety
-///
-/// `task_name` is null or a NUL-terminated string; `task_index` is null or valid to read and
-/// write.
 pub unsafe extern "win64" fn AvSetMmThreadCharacteristicsA(
     task_name: *const u8,
     task_index: *mut u32,
 ) -> *mut c_void {
-    let name = if task_name.is_null() {
-        String::new()
-    } else {
-        // SAFETY: NUL-terminated C string from the title.
-        unsafe { CStr::from_ptr(task_name.cast()) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    register_task(&name, task_index)
+    register_task(&unsafe { read_lossy(task_name) }.unwrap_or_default(), task_index)
 }
 
 pub extern "win64" fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32 {
@@ -146,12 +123,8 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
     if !dll.eq_ignore_ascii_case("avrt.dll") {
         return None;
     }
-    let addr = match name {
-        "AvSetMmThreadCharacteristicsW" => AvSetMmThreadCharacteristicsW as *const () as usize,
-        "AvSetMmThreadCharacteristicsA" => AvSetMmThreadCharacteristicsA as *const () as usize,
-        "AvRevertMmThreadCharacteristics" => AvRevertMmThreadCharacteristics as *const () as usize,
-        "AvSetMmThreadPriority" => AvSetMmThreadPriority as *const () as usize,
-        _ => return None,
-    };
-    Some(addr)
+    resolve_exports! { name;
+        AvSetMmThreadCharacteristicsW, AvSetMmThreadCharacteristicsA,
+        AvRevertMmThreadCharacteristics, AvSetMmThreadPriority,
+    }
 }

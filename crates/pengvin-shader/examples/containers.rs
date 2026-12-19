@@ -1,12 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use pengvin_shader::gfx10;
+use pengvin_shader::harness::corpus::u32_at;
 use pengvin_shader::native;
 use pengvin_shader::{Container, FourCC};
-
-fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(

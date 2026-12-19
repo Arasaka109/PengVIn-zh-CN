@@ -12,7 +12,7 @@
 //! The colours are kept per character model in [`EYE_FILE`] beside the DLL (`eye <model key hex> rrggbb`; the old
 //! `eye lucia|jason rrggbb` lines still read). Off only with `texture_override = off`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::target_logic::{JASON_MODEL, LUCIA_MODEL};
 
@@ -143,7 +143,8 @@ pub fn menu_tick() {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     static LAST_AT: Mutex<Option<Instant>> = Mutex::new(None);
-    let model = crate::preview_copy::TARGET_MODEL.load(Acquire);
+    let preview = crate::target::status();
+    let model = preview.model;
     let global = SCOPE_GLOBAL.load(Relaxed);
     let character = match (model, lead_of(model)) {
         (0, _) => None,
@@ -180,9 +181,9 @@ pub fn menu_tick() {
     }
     // If `EYE_ON` was turned on before `COPY_PED` finished spawning, re-bump once the copy exists so
     // `1_3:4821` streams onto the copy immediately on first menu open.
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = preview.copy;
     if !global && copy != 0 && crate::add_items::EYE_ON.load(Relaxed) && EYE_BUMPED_FOR_COPY.swap(copy, Relaxed) != copy {
-        crate::probe_logic::bump_takeover_pick();
+        crate::fitting::refresh();
     }
     let shown = ey::shown(&g);
     let hovering = g.hover.is_some();
@@ -203,7 +204,7 @@ pub fn menu_tick() {
     apply(model, shown);
     // Guarantee `1_3:4821` is equipped on `COPY_PED` on first hover even if `EYE_ON` was already true from a saved colour.
     if !global && hovering && copy != 0 && EYE_HOVER_BUMPED_COPY.swap(copy, Relaxed) != copy {
-        crate::probe_logic::bump_takeover_pick();
+        crate::fitting::refresh();
     }
 }
 
@@ -331,9 +332,9 @@ fn apply(model: u64, rgb: Option<[u8; 3]>) -> bool {
     let changed = gpu.tex_set_player_eye(rgb);
     let want_on = gpu.tex_enabled() && rgb.is_some();
     if crate::add_items::EYE_ON.swap(want_on, Relaxed) != want_on {
-        let copy = crate::preview_copy::COPY_PED.load(Acquire);
+        let copy = crate::target::status().copy;
         EYE_BUMPED_FOR_COPY.store(if want_on { copy } else { 0 }, Relaxed);
-        crate::probe_logic::bump_takeover_pick();
+        crate::fitting::refresh();
     }
     changed
 }

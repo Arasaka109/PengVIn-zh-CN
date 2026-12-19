@@ -15,7 +15,8 @@
 //! (`the_title_write_sites_are_no_branch_target_in_the_retail_executable` decodes every
 //! `E8`/`E9`/`0F 8x`/`EB`/`7x`/`E0-E3` of the executable sections at every byte offset).
 
-use super::{CallSite, Check, Checks};
+use super::{Entries, checks, rel32};
+use super::{CallSite, Check};
 
 /// `CVehicleGlassComponent`'s vertex buffer wrapper (`CVehicleGlassVertexBuffer*`), read by
 /// `CVehicleGlassComponent_Draw` at 0x140ef5f67.
@@ -291,8 +292,7 @@ impl WriteSite {
     pub fn tail_callee(&self, site_at: usize) -> usize {
         let d = self.displaced();
         assert_eq!(d[d.len() - 5], 0xE9, "a tail call's jmp rel32 last");
-        let rel = i32::from_le_bytes(d[d.len() - 4..].try_into().unwrap());
-        (site_at + self.len).wrapping_add_signed(rel as isize)
+        rel32(site_at + self.len, d, d.len() - 4)
     }
 }
 
@@ -359,21 +359,16 @@ impl TitleWrites {
     }
 }
 
-impl Checks for TitleWrites {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        for (name, site) in self.sites() {
-            out.push(Check {
-                group,
-                entry: name.into(),
-                rva: site.rva,
-                expect: site.code,
-            });
-        }
-        for (i, call) in self.bink_plane_unmaps.iter().enumerate() {
-            call.push(group, &format!("bink_plane_unmaps[{i}]"), out);
-        }
+impl Entries for WriteSite {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
+        (self.rva, self.code).entries(group, name, out);
     }
 }
+
+checks! { TitleWrites {
+    explicit_writeback, entity_transform, entity_z, entity_distance, glass_initial, glass_rebuild,
+    glass_tracked, cpu_unmap, decode_multi, decode_single, bink_plane_unmaps,
+} }
 
 #[cfg(test)]
 mod tests {

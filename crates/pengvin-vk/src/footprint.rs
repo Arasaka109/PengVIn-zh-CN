@@ -28,6 +28,7 @@ pub enum Site {
     Buffer,
     DescriptorHeap,
     ComposeGrid,
+    FrameGeneration,
     Capture,
     Anchor,
 }
@@ -311,6 +312,7 @@ pub(crate) fn tell(when: &str, heap_used: Option<u64>) {
         buffers_mb = site(Site::Buffer),
         descriptor_heaps_mb = site(Site::DescriptorHeap),
         compose_grid_mb = site(Site::ComposeGrid),
+        frame_images_mb = site(Site::FrameGeneration),
         capture_mb = site(Site::Capture),
         radv_anchor_mb = site(Site::Anchor),
         untagged_mb = site(Site::Untagged),

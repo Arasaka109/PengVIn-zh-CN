@@ -11,12 +11,8 @@ pub struct ShaderObjectCache {
     pub listed: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Segment {
-    Warmup,
-    Measured,
-    Cooldown,
-}
+pub use crate::measurement::benchmark::Segment;
+use crate::measurement::{PresentTiming, PresentWork};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentBoundary {
@@ -69,9 +65,26 @@ pub struct Present {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameInterval {
+    pub segment: Segment,
     pub present_id: u64,
     pub at_ns: u64,
     pub frame_ns: u64,
+}
+
+impl FrameInterval {
+    pub fn sample(self, timing: PresentTiming, work: Option<PresentWork>) -> FrameSample {
+        FrameSample {
+            at_ns: self.at_ns,
+            frame_ns: self.frame_ns,
+            sim_to_present_ns: timing.sim_to_present_ns,
+            cpu_busy_ns: timing.cpu_busy_ns,
+            gpu_busy_ns: timing.gpu_busy_ns,
+            segment: self.segment,
+            compiles: work.map(|work| work.urgent_compiles),
+            links: work.map(|work| work.urgent_links),
+            hold_ns: work.map(|work| work.hold_ns),
+        }
+    }
 }
 
 /// Both accepted presents must be inside the window, with adjacent IDs and increasing timestamps.
@@ -87,6 +100,7 @@ pub fn frame_intervals<T>(
             || {
                 (
                     FrameInterval {
+                        segment: window.segment,
                         present_id: present.id,
                         at_ns: present.at_ns,
                         frame_ns: present.at_ns - last.at_ns,

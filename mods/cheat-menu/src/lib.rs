@@ -16,7 +16,7 @@ mod runtime;
 mod state;
 mod teleport;
 mod theme;
-mod vehicles;
+use pengvin_mod::vehicles;
 mod wallet;
 mod weather;
 

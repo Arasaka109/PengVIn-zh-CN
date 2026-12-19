@@ -7,7 +7,8 @@ mod table;
 
 pub use table::{TOWARD_ZERO, table_cases};
 
-use super::asm::{Arg, END, Mods, assemble};
+use super::NoMemory;
+use super::asm::{self, Arg, END, Mods, assemble};
 use crate::gfx10::exec::{
     APPROX, EXEC, FLOAT_MODE, Host, M0, Machine, NAN, OPAQUE, Program, VCC, Wave,
 };
@@ -119,16 +120,9 @@ impl Case {
         if self.wave64 { 64 } else { 32 }
     }
 
-    fn code(&self) -> Vec<u8> {
-        self.words
-            .iter()
-            .chain([&END])
-            .flat_map(|w| w.to_le_bytes())
-            .collect()
-    }
-
     pub fn program(&self) -> Result<Program, String> {
-        let program = Program::new(&self.code(), self.wave64)
+        let code = asm::program(std::slice::from_ref(&self.words));
+        let program = Program::new(&code, self.wave64)
             .map_err(|e| e.to_string())?
             .starting(self.mode);
         if program.insts.len() != 2 || program.insts[0].words.as_slice() != self.words {
@@ -329,13 +323,10 @@ fn hash(text: &str) -> u64 {
 }
 
 pub fn canonical(inst: &Instruction, wave64: bool) -> Result<Vec<u32>, &'static str> {
-    let code: Vec<u8> = inst
-        .words
-        .iter()
-        .chain([&END])
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let program = Program::new(&code, wave64).ok().ok_or("does not decode alone")?;
+    let mut w = inst.words.to_vec();
+    let program = Program::new(&asm::program(std::slice::from_ref(&w)), wave64)
+        .ok()
+        .ok_or("does not decode alone")?;
     let fields = &program.fields[0];
     let (s, v) = program.used();
     let mut blocks: Vec<u8> = s.iter().filter(|&&c| c < 106).map(|&c| c / 2).collect();
@@ -367,7 +358,6 @@ pub fn canonical(inst: &Instruction, wave64: bool) -> Result<Vec<u32>, &'static 
     };
     let name = inst.name().unwrap_or("");
     let literal = literal_for(name, hash(&shape(inst, fields)));
-    let mut w = inst.words.to_vec();
     match (inst.encoding, fields) {
         (Encoding::Sop2, _) => {
             w[0] = field(field(field(w[0], 0, 8, &smap), 8, 8, &smap), 16, 7, &smap);
@@ -455,12 +445,9 @@ pub fn canonical(inst: &Instruction, wave64: bool) -> Result<Vec<u32>, &'static 
         }
         _ => return Err("not an ALU encoding"),
     }
-    let code: Vec<u8> = w
-        .iter()
-        .chain([&END])
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let again = Program::new(&code, wave64).ok().ok_or("the re-encoding does not decode")?;
+    let again = Program::new(&asm::program(std::slice::from_ref(&w)), wave64)
+        .ok()
+        .ok_or("the re-encoding does not decode")?;
     if again.insts.len() != 2
         || again.insts[0].words.as_slice() != w
         || shape(&again.insts[0], &again.fields[0]) != shape(inst, fields)
@@ -566,6 +553,23 @@ pub fn cases_from(
     (cases, skipped)
 }
 
+fn built(name: &str, dst: Option<Arg>, src: &[Arg], mods: Mods, note: &str) -> Case {
+    let words = assemble(name, dst, src, mods)
+        .unwrap_or_else(|| panic!("{name} {mods:?} does not assemble"));
+    let mut case = Case {
+        form: String::new(),
+        wave64: true,
+        mode: FLOAT_MODE,
+        words,
+        note: note.into(),
+    };
+    let program = case
+        .program()
+        .unwrap_or_else(|e| panic!("{name} {mods:?} does not decode: {e}"));
+    case.form = form(&program.insts[0], &program.fields[0]);
+    case
+}
+
 fn omod_f16() -> Vec<Case> {
     let mut out = Vec::new();
     for (name, sources) in [("v_mul_f16", 2u8), ("v_add_f16", 2), ("v_fma_f16", 3)] {
@@ -575,20 +579,8 @@ fn omod_f16() -> Vec<Case> {
                 omod,
                 ..Mods::default()
             };
-            let words = assemble(name, Some(Arg::V(3)), &src, mods)
-                .unwrap_or_else(|| panic!("{name} with omod does not assemble"));
-            let mut case = Case {
-                form: String::new(),
-                wave64: true,
-                mode: FLOAT_MODE,
-                words,
-                note: "f16 omod, which the title never encodes, on -0 results".into(),
-            };
-            let program = case
-                .program()
-                .unwrap_or_else(|e| panic!("{name} with omod does not decode: {e}"));
-            case.form = form(&program.insts[0], &program.fields[0]);
-            out.push(case);
+            let note = "f16 omod, which the title never encodes, on -0 results";
+            out.push(built(name, Some(Arg::V(3)), &src, mods, note));
         }
     }
     out
@@ -628,7 +620,7 @@ fn open_questions() -> Vec<Case> {
             "an f16 inline constant's high half picked through op_sel",
         )
     };
-    let built = [
+    let cases = [
         (
             "v_fract_f16",
             Some(Arg::V(3)),
@@ -658,24 +650,9 @@ fn open_questions() -> Vec<Case> {
             "a negative integer inline constant's high half picked through op_sel",
         ),
     ];
-    built
+    cases
         .into_iter()
-        .map(|(name, dst, src, mods, note)| {
-            let words = assemble(name, dst, &src, mods)
-                .unwrap_or_else(|| panic!("{name} does not assemble"));
-            let mut case = Case {
-                form: String::new(),
-                wave64: true,
-                mode: FLOAT_MODE,
-                words,
-                note: note.into(),
-            };
-            let program = case
-                .program()
-                .unwrap_or_else(|e| panic!("{name} does not decode: {e}"));
-            case.form = form(&program.insts[0], &program.fields[0]);
-            case
-        })
+        .map(|(name, dst, src, mods, note)| built(name, dst, &src, mods, note))
         .collect()
 }
 
@@ -1222,17 +1199,13 @@ pub fn input(case: &Case, layout: &Layout, group: usize) -> Result<Vec<u8>, Stri
     Ok(b)
 }
 
-struct NoMemory;
-
-impl Host for NoMemory {
-    fn read(&mut self, _addr: u64, _out: &mut [u8]) -> bool {
-        false
-    }
-
-    fn writable(&mut self, _addr: u64, _len: usize) -> bool {
-        false
-    }
-}
+const REGISTERS: [(usize, u8); 5] = [
+    (SLOT_VCC, VCC),
+    (SLOT_VCC + 1, VCC + 1),
+    (SLOT_M0, M0),
+    (SLOT_EXEC, EXEC),
+    (SLOT_EXEC + 1, EXEC + 1),
+];
 
 pub struct Reference {
     pub out: Vec<u8>,
@@ -1243,11 +1216,9 @@ pub struct Reference {
 pub fn reference(case: &Case, layout: &Layout, input: &[u8]) -> Result<Reference, String> {
     let program = case.program()?;
     let mut wave = Wave::new(0);
-    wave.s[usize::from(VCC)] = get(input, SLOT_VCC * 4);
-    wave.s[usize::from(VCC) + 1] = get(input, (SLOT_VCC + 1) * 4);
-    wave.s[usize::from(M0)] = get(input, SLOT_M0 * 4);
-    wave.s[usize::from(EXEC)] = get(input, SLOT_EXEC * 4);
-    wave.s[usize::from(EXEC) + 1] = get(input, (SLOT_EXEC + 1) * 4);
+    for (slot, code) in REGISTERS {
+        wave.s[usize::from(code)] = get(input, slot * 4);
+    }
     wave.scc = get(input, SLOT_SCC * 4) != 0;
     for (k, &c) in layout.sgprs.iter().enumerate() {
         wave.s[usize::from(c)] = get(input, (SPECIAL + k) * 4);
@@ -1267,13 +1238,7 @@ pub fn reference(case: &Case, layout: &Layout, input: &[u8]) -> Result<Reference
         put(&mut out, at, v);
         taint[at / 4] = t;
     };
-    for (slot, code) in [
-        (SLOT_VCC, VCC),
-        (SLOT_VCC + 1, VCC + 1),
-        (SLOT_M0, M0),
-        (SLOT_EXEC, EXEC),
-        (SLOT_EXEC + 1, EXEC + 1),
-    ] {
+    for (slot, code) in REGISTERS {
         set(
             slot * 4,
             wave.s[usize::from(code)],
@@ -1571,6 +1536,21 @@ pub struct Finding {
     pub lane: Option<usize>,
 }
 
+impl Finding {
+    pub fn describe(&self, record: &Record) -> String {
+        let lane = self.lane.map(|l| format!(" lane {l}")).unwrap_or_default();
+        format!(
+            "{} group {}{lane}: card {:08x}, ours {:08x}; {}; inputs {}",
+            self.what,
+            self.group,
+            self.card,
+            self.ours,
+            record.case.label(),
+            inputs_at(record, self.group, self.lane)
+        )
+    }
+}
+
 fn nan32(v: u32) -> bool {
     v & 0x7F80_0000 == 0x7F80_0000 && v & 0x007F_FFFF != 0
 }
@@ -1595,21 +1575,12 @@ pub struct Judged {
 }
 
 pub fn judge(record: &Record) -> Result<Judged, String> {
-    judge_by(record, |_, input| {
-        reference(&record.case, &record.layout, input)
-    })
-}
-
-fn judge_by(
-    record: &Record,
-    mut run: impl FnMut(usize, &[u8]) -> Result<Reference, String>,
-) -> Result<Judged, String> {
     let (case, layout) = (&record.case, &record.layout);
     let mut compared = 0;
     let mut findings = Vec::new();
     let mut refused: Option<(usize, String)> = None;
     for (g, (input, card)) in record.groups.iter().enumerate() {
-        let r = run(g, input)?;
+        let r = reference(case, layout, input)?;
         if let Some(why) = r.refused {
             refused.get_or_insert((0, why)).0 += 1;
             continue;
@@ -1706,19 +1677,7 @@ impl Form {
         if let Some(f) = judged.findings.iter().max_by_key(|f| f.verdict)
             && self.worst.as_ref().is_none_or(|(v, _)| f.verdict > *v)
         {
-            let lane = f.lane.map(|l| format!(" lane {l}")).unwrap_or_default();
-            self.worst = Some((
-                f.verdict,
-                format!(
-                    "{} group {}{lane}: card {:08x}, ours {:08x}; {}; inputs {}",
-                    f.what,
-                    f.group,
-                    f.card,
-                    f.ours,
-                    record.case.label(),
-                    inputs_at(record, f.group, f.lane)
-                ),
-            ));
+            self.worst = Some((f.verdict, f.describe(record)));
         }
     }
 

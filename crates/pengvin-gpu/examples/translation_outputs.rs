@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::time::Duration;
 
+#[path = "support/cli.rs"]
+mod cli;
+
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
     game: OsString,
@@ -21,7 +24,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, ()> {
             }
             let named = args
                 .next()
-                .and_then(|n| n.to_str().and_then(pengvin_gpu::d3d12x::precompile::named_target))
+                .and_then(|n| cli::named_target(&n))
                 .ok_or(())?;
             target = Some(named);
         } else if arg == "--by-stage" {
@@ -73,14 +76,7 @@ fn main() {
             }
         },
     );
-    let jobs = match jobs {
-        Ok(jobs) => jobs,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
-    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let jobs = cli::or_exit(jobs, 1);
     let mut refused = 0usize;
     let mut distinct_outputs: HashSet<blake3::Hash> = HashSet::new();
     for spirv in outputs.values() {
@@ -94,15 +90,15 @@ fn main() {
     if parsed.by_stage {
         for (stage_id, (key, spirv)) in &per_stage {
             match spirv {
-                Some(h) => println!("{stage_id}\t{}\t{}", hex(key), h.to_hex()),
-                None => println!("{stage_id}\t{}\t-", hex(key)),
+                Some(h) => println!("{stage_id}\t{}\t{}", cli::hex(key), h.to_hex()),
+                None => println!("{stage_id}\t{}\t-", cli::hex(key)),
             }
         }
     } else {
         for (key, spirv) in &outputs {
             match spirv {
-                Some(h) => println!("{} {}", hex(key), h.to_hex()),
-                None => println!("{} -", hex(key)),
+                Some(h) => println!("{} {}", cli::hex(key), h.to_hex()),
+                None => println!("{} -", cli::hex(key)),
             }
         }
     }

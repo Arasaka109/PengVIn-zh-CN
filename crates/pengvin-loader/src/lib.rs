@@ -2,84 +2,29 @@ pub mod after;
 mod console_insn;
 mod console_insn_decode;
 pub mod counter_polls;
-pub mod fence_polls;
 pub mod detour;
-pub mod first_person;
 pub mod replace;
-pub mod frame_rate;
-pub mod haptics;
-pub mod hdr_calibration;
-mod near;
+pub mod near;
 mod title_tls;
 pub mod title_read;
-pub use rico::keyboard_events;
-pub use rico::turn;
-pub use rico::enabled as rico_enabled;
-
-pub fn rico_image(base: usize, info: &pengvin_pe::ImageInfo) -> rico::image::Image {
-    const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-    let sections = info
-        .sections
-        .iter()
-        .map(|s| rico::image::Section {
-            rva: s.rva..s.rva.saturating_add(s.virtual_size),
-            code: s.characteristics & SCN_MEM_EXECUTE != 0,
-        })
-        .collect();
-    rico::image::Image::new(base, info.size_of_image, sections)
-}
-pub mod model_lists;
-pub mod pad_effects;
-pub mod phone_exposure;
-mod pad_speaker;
-mod sony_pad;
-mod vehicle_notch;
 pub mod prepare;
-pub mod recording_threads;
-pub mod render_phases;
-pub mod resolution;
-pub mod ultrawide;
 pub mod resolve;
-pub mod script_heap;
-pub mod route;
-mod native_catalog;
-pub mod mods;
-pub mod screens;
-pub mod script_hook;
-pub mod settings;
-pub mod gate_store;
+#[cfg(test)]
+mod host_thread;
 pub mod crash;
-pub mod flight_check;
-mod geometry_probe;
-pub mod presence;
-mod vehicle_seat;
-pub use route::tour::{TourPad, tour_pad, tour_stick};
-pub mod pool_sizes;
-pub mod transient_pages;
-pub mod table_copies;
-pub mod title_frees;
-pub mod at_pool;
-pub mod vehicle_pool;
-pub mod watchdog;
-pub mod console_preset;
-pub mod constant_heap;
-pub mod graphics_settings;
-pub mod rt_local_shadows;
-pub mod weather;
-pub mod cull_area;
-mod x86_decode;
+pub mod prologue;
 
 mod native_loader;
 pub mod teb_peb;
 mod seh;
-pub use seh::dispatch::title_callers;
+pub use seh::dispatch::{caller, title_callers};
 mod iat_resolver;
 
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use native_loader::{
     LateDll, MappedDlls, NativeLoadedImage, NativeTitle, NativeTitleDlls, image_range, load_late,
-    load_late_as, map_native_title, module_at, proc_address, system_module, system_module_name,
+    load_late_as, map_native_title, module_at, module_version, proc_address, system_module, system_module_name,
 };
 pub use teb_peb::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, TebPeb, forget_image,
@@ -99,3 +44,22 @@ pub use iat_resolver::{NativeBindReport, resolve_imports, slice_export};
 pub use title_tls::remember as remember_title_tls;
 pub use title_tls::index as title_tls_index;
 pub use title_tls::title_block as title_tls_block;
+
+pub mod registers {
+    pub use crate::seh::{R8, R9, RAX, RCX, RDX, RSP};
+}
+
+pub struct ImageServices {
+    pub register_tls: bool,
+    pub thread_attached: fn(usize),
+    pub thread_detached: fn(usize),
+    pub access_fault: fn(usize, usize, &[u64; 16]) -> Vec<String>,
+    pub watchdog: fn(&str, usize, &[u8], u64, u64) -> Option<(pengvin_linux::crash::external::Watchdog, String)>,
+    pub script_state: fn() -> Option<String>,
+}
+
+static SERVICES: std::sync::OnceLock<ImageServices> = std::sync::OnceLock::new();
+
+pub fn install(services: ImageServices) {
+    assert!(SERVICES.set(services).is_ok());
+}

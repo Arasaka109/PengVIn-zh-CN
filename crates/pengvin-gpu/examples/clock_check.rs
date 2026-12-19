@@ -2,16 +2,6 @@ use std::time::Instant;
 use pengvin_gpu::vk::VkContext;
 use pengvin_gpu::vk::ffi::*;
 
-#[repr(C)]
-struct VkBufferCopy {
-    src_offset: u64,
-    dst_offset: u64,
-    size: u64,
-}
-
-type PfnCmdCopyBuffer =
-    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy);
-
 const USAGE: &str = "clock_check [MIB] [--queue=graphics|compute|transfer]
   Tests the RADV timestamp tag on the selected queue (default graphics).
   Set radv_enable_transfer_queue=true to expose a dedicated SDMA queue where supported.
@@ -74,14 +64,7 @@ fn main() {
     if !supported {
         return;
     }
-    let copy: PfnCmdCopyBuffer = unsafe {
-        load_device_fn(
-            ctx.inst.get_device_proc_addr,
-            ctx.device,
-            c"vkCmdCopyBuffer",
-        )
-    }
-    .expect("no vkCmdCopyBuffer");
+    let copy = ctx.dev.cmd_copy_buffer;
     let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
         | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
         | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -101,14 +84,14 @@ fn main() {
         .expect("clock slots");
     unsafe { std::ptr::write_bytes(slots.mapped, 0xab, 32) };
     let region = VkBufferCopy {
-        src_offset: 0,
-        dst_offset: 0,
+        srcOffset: 0,
+        dstOffset: 0,
         size: bytes,
     };
     let started = Instant::now();
     let marker = VkBufferCopy {
-        src_offset: 0,
-        dst_offset: 32,
+        srcOffset: 0,
+        dstOffset: 32,
         size: 8,
     };
     let recorded = ctx.submit_one_shot(selected, |cmd| {
@@ -140,7 +123,4 @@ fn main() {
         c.wrapping_sub(b) as i64,
         wall.as_secs_f64() * 1e3
     );
-    for buffer in [src, dst, slots] {
-        ctx.destroy_buffer_alloc(buffer);
-    }
 }

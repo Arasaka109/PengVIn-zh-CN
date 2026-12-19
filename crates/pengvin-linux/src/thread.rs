@@ -85,10 +85,6 @@ impl Info {
     pub fn name(&self) -> &str {
         std::str::from_utf8(&self.name[..usize::from(self.name_len)]).unwrap_or("?")
     }
-
-    pub fn has_stack(&self) -> bool {
-        self.stack_low != 0 && self.stack_high > self.stack_low
-    }
 }
 
 const SLOTS: usize = 16_384;

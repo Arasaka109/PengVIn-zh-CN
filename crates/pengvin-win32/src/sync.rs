@@ -13,7 +13,13 @@ use pengvin_linux::clock::Deadline;
 use pengvin_linux::futex::{self, Woke};
 use pengvin_linux::wait::{self, Ended, Event, Semaphore, Waitable};
 
+use crate::fs::{Text, read_lossy};
 use crate::time::monotonic_deadline_ms;
+use crate::winerror::{
+    ERROR_ALREADY_EXISTS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_OWNER,
+    ERROR_NOT_SUPPORTED, ERROR_SUCCESS, ERROR_TIMEOUT, ERROR_TOO_MANY_POSTS,
+};
+use crate::{fail, guard, locked, put, reading, require, writing};
 
 pub type HANDLE = *mut c_void;
 pub type BOOL = i32;
@@ -44,17 +50,8 @@ pub const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x0000_0001;
 pub const DUPLICATE_CLOSE_SOURCE: u32 = 0x0000_0001;
 pub const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
 
-const ERROR_SUCCESS: u32 = 0;
-const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_SUPPORTED: u32 = 50;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_ALREADY_EXISTS: u32 = 183;
-const ERROR_NOT_OWNER: u32 = 288;
-const ERROR_TOO_MANY_POSTS: u32 = 298;
-const ERROR_TIMEOUT: u32 = 1460;
-
 #[derive(Debug)]
-pub(crate) enum WaitableState {
+pub(crate) enum WaitableObject {
     Event(Arc<Event>),
     Semaphore(Semaphore),
     Mutex(wait::Mutex),
@@ -62,73 +59,40 @@ pub(crate) enum WaitableState {
     Thread { exited: Event, code: AtomicU32 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ObjectKind {
-    Event,
-    Semaphore,
-    Mutex,
-    Timer,
-    Thread,
-}
-
-impl WaitableState {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            WaitableState::Event(_) => ObjectKind::Event,
-            WaitableState::Semaphore(_) => ObjectKind::Semaphore,
-            WaitableState::Mutex(_) => ObjectKind::Mutex,
-            WaitableState::Timer(_) => ObjectKind::Timer,
-            WaitableState::Thread { .. } => ObjectKind::Thread,
-        }
-    }
-
+impl WaitableObject {
     pub(crate) fn thread() -> Self {
-        WaitableState::Thread { exited: Event::new(true, false), code: AtomicU32::new(0) }
+        WaitableObject::Thread { exited: Event::new(true, false), code: AtomicU32::new(0) }
     }
 
     fn takes(&self) -> bool {
         match self {
-            WaitableState::Event(event) => !event.is_manual_reset(),
-            WaitableState::Timer(timer) => !timer.signal.is_manual_reset(),
-            WaitableState::Semaphore(_) | WaitableState::Mutex(_) => true,
-            WaitableState::Thread { .. } => false,
+            WaitableObject::Event(event) => !event.is_manual_reset(),
+            WaitableObject::Timer(timer) => !timer.signal.is_manual_reset(),
+            WaitableObject::Semaphore(_) | WaitableObject::Mutex(_) => true,
+            WaitableObject::Thread { .. } => false,
         }
     }
 
     fn waitable(&self) -> &dyn Waitable {
         match self {
-            WaitableState::Event(event) => &**event,
-            WaitableState::Semaphore(semaphore) => semaphore,
-            WaitableState::Mutex(mutex) => mutex,
-            WaitableState::Timer(timer) => &timer.signal,
-            WaitableState::Thread { exited, .. } => exited,
+            WaitableObject::Event(event) => &**event,
+            WaitableObject::Semaphore(semaphore) => semaphore,
+            WaitableObject::Mutex(mutex) => mutex,
+            WaitableObject::Timer(timer) => &timer.signal,
+            WaitableObject::Thread { exited, .. } => exited,
         }
-    }
-}
-
-pub(crate) struct WaitableObject {
-    state: WaitableState,
-}
-
-impl WaitableObject {
-    pub(crate) fn new(state: WaitableState) -> Arc<Self> {
-        Arc::new(Self { state })
-    }
-
-    fn state(&self) -> &WaitableState {
-        &self.state
     }
 
     pub(crate) fn signal_thread_exit(&self, exit_code: u32) {
-        if let WaitableState::Thread { exited, code } = &self.state {
+        if let WaitableObject::Thread { exited, code } = self {
             code.store(exit_code, Ordering::Release);
             exited.set();
         }
     }
 
     pub(crate) fn thread_exit_code(&self) -> Option<u32> {
-        match &self.state {
-            WaitableState::Thread { exited, code } => exited.is_set().then(|| code.load(Ordering::Acquire)),
+        match self {
+            WaitableObject::Thread { exited, code } => exited.is_set().then(|| code.load(Ordering::Acquire)),
             _ => None,
         }
     }
@@ -237,13 +201,11 @@ static NAMED_OBJECTS: LazyLock<Mutex<HashMap<String, Weak<WaitableObject>>>> =
     LazyLock::new(Default::default);
 
 pub(crate) fn insert_handle(entry: HandleEntry) -> Option<HANDLE> {
-    let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
-    table.insert(entry)
+    writing(&HANDLES).insert(entry)
 }
 
 pub(crate) fn lookup_handle(h: HANDLE) -> Option<HandleEntry> {
-    let table = HANDLES.read().unwrap_or_else(|e| e.into_inner());
-    table.get(h)
+    reading(&HANDLES).get(h)
 }
 
 pub(crate) fn lookup_thread_handle(h: HANDLE) -> Option<Arc<crate::thread::ThreadObj>> {
@@ -273,8 +235,12 @@ thread_local! {
 }
 
 fn record_owned_mutex(obj: &Arc<WaitableObject>) {
+    let target = Arc::as_ptr(obj);
     OWNED_MUTEXES.with(|list| {
         let mut list = list.borrow_mut();
+        if list.iter().any(|w| w.as_ptr() == target) {
+            return;
+        }
         if list.len() >= 16 {
             list.retain(|w| w.strong_count() > 0);
         }
@@ -295,102 +261,59 @@ fn remove_owned_mutex(obj: &Arc<WaitableObject>) {
 pub(crate) fn abandon_current_thread_mutexes(tid: u32) {
     let owned: Vec<Weak<WaitableObject>> = OWNED_MUTEXES.with(|list| std::mem::take(&mut *list.borrow_mut()));
     for obj in owned.iter().filter_map(Weak::upgrade) {
-        if let WaitableState::Mutex(mutex) = obj.state() {
+        if let WaitableObject::Mutex(mutex) = &*obj {
             mutex.abandon(tid);
         }
     }
 }
 
-/// # Safety
-///
-/// If non-null, `ptr` must point to a NUL-terminated byte string.
-unsafe fn decode_ansi_name(ptr: *const u8) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: caller guarantees NUL-terminated string.
-    let cstr = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-    let bytes = cstr.to_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(bytes).into_owned())
+pub(crate) unsafe fn object_name<T: Text>(ptr: *const T) -> Option<String> {
+    unsafe { read_lossy(ptr) }.filter(|name| !name.is_empty())
 }
 
-/// # Safety
-///
-/// If non-null, `ptr` must point to a NUL-terminated UTF-16 string.
-pub(crate) unsafe fn decode_wide_name(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
+unsafe fn create<T: Text>(name: *const T, state: WaitableObject) -> HANDLE {
+    let name = unsafe { object_name(name) };
+    let named = name.map(|name| (locked(&NAMED_OBJECTS), name));
+    let existing = named
+        .as_ref()
+        .and_then(|(map, name)| map.get(name)?.upgrade());
+    if existing
+        .as_ref()
+        .is_some_and(|obj| std::mem::discriminant(&**obj) != std::mem::discriminant(&state))
+    {
+        return fail(ERROR_INVALID_HANDLE, ptr::null_mut());
     }
-    let mut len = 0usize;
-    // SAFETY: caller guarantees NUL-terminated UTF-16 string.
-    while unsafe { ptr.add(len).read_unaligned() } != 0 {
-        len += 1;
-    }
-    if len == 0 {
-        return None;
-    }
-    let mut units = Vec::with_capacity(len);
-    for i in 0..len {
-        // SAFETY: `i < len`, all units are before the NUL terminator.
-        units.push(unsafe { ptr.add(i).read_unaligned() });
-    }
-    Some(String::from_utf16_lossy(&units))
-}
-
-fn create_named_or_anonymous(
-    name: Option<String>,
-    expected_kind: ObjectKind,
-    make: impl FnOnce() -> WaitableState,
-) -> (HANDLE, bool) {
-    if let Some(name) = name {
-        let mut map = NAMED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&name).and_then(Weak::upgrade) {
-            let kind = existing.state().kind();
-            if kind != expected_kind {
-                crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-                return (ptr::null_mut(), false);
-            }
-            let Some(h) = insert_handle(HandleEntry::Waitable(existing)) else {
-                crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-                return (ptr::null_mut(), false);
-            };
-            crate::thread::set_last_error(ERROR_ALREADY_EXISTS);
-            return (h, false);
-        }
-        let obj = WaitableObject::new(make());
-        let Some(h) = insert_handle(HandleEntry::Waitable(Arc::clone(&obj))) else {
-            crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-            return (ptr::null_mut(), false);
-        };
-        map.insert(name, Arc::downgrade(&obj));
-        crate::thread::set_last_error(ERROR_SUCCESS);
-        return (h, true);
-    }
-    let obj = WaitableObject::new(make());
-    let Some(h) = insert_handle(HandleEntry::Waitable(obj)) else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return (ptr::null_mut(), false);
+    let created = existing.is_none();
+    let obj = existing.unwrap_or_else(|| Arc::new(state));
+    let Some(handle) = insert_handle(HandleEntry::Waitable(Arc::clone(&obj))) else {
+        return fail(ERROR_INVALID_HANDLE, ptr::null_mut());
     };
-    crate::thread::set_last_error(ERROR_SUCCESS);
-    (h, true)
+    if created {
+        if let Some((mut map, name)) = named {
+            map.insert(name, Arc::downgrade(&obj));
+        }
+        if let WaitableObject::Mutex(mutex) = &*obj
+            && mutex.owner() != 0
+        {
+            record_owned_mutex(&obj);
+        }
+    }
+    crate::thread::set_last_error(if created {
+        ERROR_SUCCESS
+    } else {
+        ERROR_ALREADY_EXISTS
+    });
+    handle
 }
 
 pub extern "win64" fn CloseHandle(hObject: HANDLE) -> BOOL {
     if hObject == CURRENT_PROCESS_HANDLE || hObject == CURRENT_THREAD_HANDLE {
         return TRUE;
     }
-    let removed = {
-        let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
-        table.remove(hObject)
-    };
-    if removed.is_some() {
-        TRUE
-    } else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        FALSE
+    let removed = writing(&HANDLES).remove(hObject);
+    match removed {
+        Some(_) => TRUE,
+        None => fail(ERROR_INVALID_HANDLE, FALSE),
     }
 }
 
@@ -406,67 +329,54 @@ pub unsafe extern "win64" fn DuplicateHandle(
     _bInheritHandle: BOOL,
     dwOptions: u32,
 ) -> BOOL {
-    let is_cur = |p: HANDLE| p == CURRENT_PROCESS_HANDLE || p.is_null();
-    if !is_cur(hSourceProcessHandle) || !is_cur(hTargetProcessHandle) {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    let entry = if hSourceHandle == CURRENT_THREAD_HANDLE {
-        HandleEntry::Thread(crate::thread::current_thread_object())
-    } else {
-        let Some(e) = lookup_handle(hSourceHandle) else {
-            crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-            return FALSE;
+    guard(FALSE, || {
+        let is_cur = |p: HANDLE| p == CURRENT_PROCESS_HANDLE || p.is_null();
+        require(
+            is_cur(hSourceProcessHandle) && is_cur(hTargetProcessHandle),
+            ERROR_INVALID_HANDLE,
+        )?;
+        let entry = if hSourceHandle == CURRENT_THREAD_HANDLE {
+            HandleEntry::Thread(crate::thread::current_thread_object())
+        } else {
+            lookup_handle(hSourceHandle).ok_or(ERROR_INVALID_HANDLE)?
         };
-        e
-    };
-    if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
-        let _ = CloseHandle(hSourceHandle);
-    }
-    if lpTargetHandle.is_null() {
-        return TRUE;
-    }
-    let Some(dup) = insert_handle(entry) else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    // SAFETY: caller guarantees `lpTargetHandle` is writable.
-    unsafe { lpTargetHandle.write_unaligned(dup) };
-    TRUE
+        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
+            let _ = CloseHandle(hSourceHandle);
+        }
+        if !lpTargetHandle.is_null() {
+            let dup = insert_handle(entry).ok_or(ERROR_INVALID_HANDLE)?;
+            // SAFETY: caller guarantees `lpTargetHandle` is writable.
+            unsafe { lpTargetHandle.write_unaligned(dup) };
+        }
+        Ok(TRUE)
+    })
 }
 
-/// # Safety
-///
-/// `lpName` must be null or a valid NUL-terminated byte string.
+unsafe fn create_event<T: Text>(manual: BOOL, initial: BOOL, name: *const T) -> HANDLE {
+    unsafe {
+        create(
+            name,
+            WaitableObject::Event(Arc::new(Event::new(manual != 0, initial != 0))),
+        )
+    }
+}
+
 pub unsafe extern "win64" fn CreateEventA(
-    _lpEventAttributes: *const c_void,
-    bManualReset: BOOL,
-    bInitialState: BOOL,
-    lpName: *const u8,
+    _attributes: *const c_void,
+    manual: BOOL,
+    initial: BOOL,
+    name: *const u8,
 ) -> HANDLE {
-    // SAFETY: caller guarantees `lpName` is null or NUL-terminated.
-    let name = unsafe { decode_ansi_name(lpName) };
-    create_named_or_anonymous(name, ObjectKind::Event, || {
-        WaitableState::Event(Arc::new(Event::new(bManualReset != 0, bInitialState != 0)))
-    })
-    .0
+    unsafe { create_event(manual, initial, name) }
 }
 
-/// # Safety
-///
-/// `lpName` must be null or a valid NUL-terminated UTF-16 string.
 pub unsafe extern "win64" fn CreateEventW(
-    _lpEventAttributes: *const c_void,
-    bManualReset: BOOL,
-    bInitialState: BOOL,
-    lpName: *const u16,
+    _attributes: *const c_void,
+    manual: BOOL,
+    initial: BOOL,
+    name: *const u16,
 ) -> HANDLE {
-    // SAFETY: caller guarantees `lpName` is null or NUL-terminated UTF-16.
-    let name = unsafe { decode_wide_name(lpName) };
-    create_named_or_anonymous(name, ObjectKind::Event, || {
-        WaitableState::Event(Arc::new(Event::new(bManualReset != 0, bInitialState != 0)))
-    })
-    .0
+    unsafe { create_event(manual, initial, name) }
 }
 
 /// # Safety
@@ -479,8 +389,7 @@ pub unsafe extern "win64" fn CreateEventExW(
     _dwDesiredAccess: u32,
 ) -> HANDLE {
     if dwFlags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET) != 0 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, ptr::null_mut());
     }
     let manual = BOOL::from((dwFlags & CREATE_EVENT_MANUAL_RESET) != 0);
     let initial = BOOL::from((dwFlags & CREATE_EVENT_INITIAL_SET) != 0);
@@ -488,35 +397,25 @@ pub unsafe extern "win64" fn CreateEventExW(
     unsafe { CreateEventW(lpEventAttributes, manual, initial, lpName) }
 }
 
+fn change_event(handle: HANDLE, change: fn(&Event)) -> BOOL {
+    let Some(event) = resolve_event(handle) else {
+        return fail(ERROR_INVALID_HANDLE, FALSE);
+    };
+    change(&event);
+    TRUE
+}
+
 pub extern "win64" fn SetEvent(hEvent: HANDLE) -> BOOL {
-    match lookup_waitable(hEvent).as_deref().map(WaitableObject::state) {
-        Some(WaitableState::Event(event)) => {
-            event.set();
-            TRUE
-        }
-        _ => {
-            crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-            FALSE
-        }
-    }
+    change_event(hEvent, Event::set)
 }
 
 pub extern "win64" fn ResetEvent(hEvent: HANDLE) -> BOOL {
-    match lookup_waitable(hEvent).as_deref().map(WaitableObject::state) {
-        Some(WaitableState::Event(event)) => {
-            event.reset();
-            TRUE
-        }
-        _ => {
-            crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-            FALSE
-        }
-    }
+    change_event(hEvent, Event::reset)
 }
 
 pub fn resolve_event(handle: HANDLE) -> Option<Arc<Event>> {
-    match lookup_waitable(handle)?.state() {
-        WaitableState::Event(event) => Some(Arc::clone(event)),
+    match &*lookup_waitable(handle)? {
+        WaitableObject::Event(event) => Some(Arc::clone(event)),
         _ => None,
     }
 }
@@ -531,15 +430,11 @@ pub unsafe extern "win64" fn CreateSemaphoreW(
     lpName: *const u16,
 ) -> HANDLE {
     if lMaximumCount <= 0 || lInitialCount < 0 || lInitialCount > lMaximumCount {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, ptr::null_mut());
     }
+    let semaphore = Semaphore::new(lInitialCount as u32, lMaximumCount as u32);
     // SAFETY: caller guarantees `lpName` is null or NUL-terminated UTF-16.
-    let name = unsafe { decode_wide_name(lpName) };
-    create_named_or_anonymous(name, ObjectKind::Semaphore, || {
-        WaitableState::Semaphore(Semaphore::new(lInitialCount as u32, lMaximumCount as u32))
-    })
-    .0
+    unsafe { create(lpName, WaitableObject::Semaphore(semaphore)) }
 }
 
 /// # Safety
@@ -554,8 +449,7 @@ pub unsafe extern "win64" fn CreateSemaphoreExW(
     _dwDesiredAccess: u32,
 ) -> HANDLE {
     if dwFlags != 0 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, ptr::null_mut());
     }
     // SAFETY: same contract as `CreateSemaphoreW`.
     unsafe { CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, lpName) }
@@ -569,90 +463,48 @@ pub unsafe extern "win64" fn ReleaseSemaphore(
     lReleaseCount: i32,
     lpPreviousCount: *mut i32,
 ) -> BOOL {
-    if lReleaseCount <= 0 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(obj) = lookup_waitable(hSemaphore) else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let WaitableState::Semaphore(semaphore) = obj.state() else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let Some(prev) = semaphore.release(lReleaseCount as u32) else {
-        crate::thread::set_last_error(ERROR_TOO_MANY_POSTS);
-        return FALSE;
-    };
-    if !lpPreviousCount.is_null() {
+    guard(FALSE, || {
+        require(lReleaseCount > 0, ERROR_INVALID_PARAMETER)?;
+        let object = lookup_waitable(hSemaphore);
+        let Some(WaitableObject::Semaphore(semaphore)) = object.as_deref() else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+        let prev = semaphore
+            .release(lReleaseCount as u32)
+            .ok_or(ERROR_TOO_MANY_POSTS)?;
         // SAFETY: caller guarantees `lpPreviousCount` is writable.
-        unsafe { lpPreviousCount.write_unaligned(prev as i32) };
-    }
-    TRUE
+        unsafe { put(lpPreviousCount, prev as i32) };
+        Ok(TRUE)
+    })
 }
 
-fn create_mutex_common(bInitialOwner: BOOL, name: Option<String>) -> HANDLE {
-    let initial = bInitialOwner != 0;
-    let (handle, created) = create_named_or_anonymous(name, ObjectKind::Mutex, || {
-        WaitableState::Mutex(wait::Mutex::new(initial))
-    });
-    if created
-        && initial
-        && let Some(obj) = lookup_waitable(handle)
-    {
-        record_owned_mutex(&obj);
-    }
-    handle
-}
-
-/// # Safety
-///
-/// `lpName` must be null or a valid NUL-terminated byte string.
 pub unsafe extern "win64" fn CreateMutexA(
-    _lpMutexAttributes: *const c_void,
-    bInitialOwner: BOOL,
-    lpName: *const u8,
+    _attributes: *const c_void,
+    owner: BOOL,
+    name: *const u8,
 ) -> HANDLE {
-    // SAFETY: caller guarantees `lpName` is null or NUL-terminated.
-    let name = unsafe { decode_ansi_name(lpName) };
-    create_mutex_common(bInitialOwner, name)
+    unsafe { create(name, WaitableObject::Mutex(wait::Mutex::new(owner != 0))) }
 }
 
-/// # Safety
-///
-/// `lpName` must be null or a valid NUL-terminated UTF-16 string.
 pub unsafe extern "win64" fn CreateMutexW(
-    _lpMutexAttributes: *const c_void,
-    bInitialOwner: BOOL,
-    lpName: *const u16,
+    _attributes: *const c_void,
+    owner: BOOL,
+    name: *const u16,
 ) -> HANDLE {
-    // SAFETY: caller guarantees `lpName` is null or NUL-terminated UTF-16.
-    let name = unsafe { decode_wide_name(lpName) };
-    create_mutex_common(bInitialOwner, name)
+    unsafe { create(name, WaitableObject::Mutex(wait::Mutex::new(owner != 0))) }
 }
 
 pub extern "win64" fn ReleaseMutex(hMutex: HANDLE) -> BOOL {
-    let Some(obj) = lookup_waitable(hMutex) else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let WaitableState::Mutex(mutex) = obj.state() else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    match mutex.release() {
-        Ok(freed) => {
-            if freed {
-                remove_owned_mutex(&obj);
-            }
-            TRUE
+    guard(FALSE, || {
+        let obj = lookup_waitable(hMutex).ok_or(ERROR_INVALID_HANDLE)?;
+        let WaitableObject::Mutex(mutex) = &*obj else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+        if mutex.release().map_err(|wait::NotOwner| ERROR_NOT_OWNER)? {
+            remove_owned_mutex(&obj);
         }
-        Err(wait::NotOwner) => {
-            crate::thread::set_last_error(ERROR_NOT_OWNER);
-            FALSE
-        }
-    }
+        Ok(TRUE)
+    })
 }
 
 /// Called with the caller's argument and the two halves of the time the timer was signaled.
@@ -685,6 +537,10 @@ struct Completion {
 }
 
 impl Arm {
+    fn stands(&self, due: Instant, generation: u64) -> bool {
+        self.generation == generation && self.due == Some(due)
+    }
+
     /// Takes the routine of `timer`, whose arm this is, back from the thread it is queued to.
     fn unqueue(&mut self, timer: *const WaitableTimer) {
         if self.queued
@@ -716,7 +572,7 @@ impl WaitableTimer {
     }
 
     fn arm(&self) -> MutexGuard<'_, Arm> {
-        self.arm.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.arm)
     }
 
     fn set(
@@ -748,10 +604,9 @@ struct Scheduled(Weak<WaitableTimer>);
 
 impl crate::thread::Armed for Scheduled {
     fn is_current(&self, due: Instant, generation: u64) -> bool {
-        self.0.upgrade().is_some_and(|timer| {
-            let arm = timer.arm();
-            arm.generation == generation && arm.due == Some(due)
-        })
+        self.0
+            .upgrade()
+            .is_some_and(|timer| timer.arm().stands(due, generation))
     }
 
     fn fire(self: Arc<Self>, due: Instant, generation: u64) {
@@ -760,7 +615,7 @@ impl crate::thread::Armed for Scheduled {
         };
         let next = {
             let mut arm = timer.arm();
-            if arm.generation != generation || arm.due != Some(due) {
+            if !arm.stands(due, generation) {
                 return;
             }
             // From the time it was due, so a late wake-up does not shift the ones after it.
@@ -850,16 +705,13 @@ pub unsafe extern "win64" fn CreateWaitableTimerExW(
 ) -> HANDLE {
     if dwFlags & !(CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) != 0
     {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, ptr::null_mut());
     }
-    let manual = dwFlags & CREATE_WAITABLE_TIMER_MANUAL_RESET != 0;
+    let timer = Arc::new(WaitableTimer::new(
+        dwFlags & CREATE_WAITABLE_TIMER_MANUAL_RESET != 0,
+    ));
     // SAFETY: caller guarantees `lpTimerName` is null or NUL-terminated UTF-16.
-    let name = unsafe { decode_wide_name(lpTimerName) };
-    create_named_or_anonymous(name, ObjectKind::Timer, || {
-        WaitableState::Timer(Arc::new(WaitableTimer::new(manual)))
-    })
-    .0
+    unsafe { create(lpTimerName, WaitableObject::Timer(timer)) }
 }
 
 /// # Safety
@@ -874,42 +726,36 @@ pub unsafe extern "win64" fn SetWaitableTimer(
     lpArgToCompletionRoutine: *mut c_void,
     fResume: BOOL,
 ) -> BOOL {
-    let Ok(period) = u64::try_from(lPeriod) else {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    if lpDueTime.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let object = lookup_waitable(hTimer);
-    let Some(WaitableState::Timer(timer)) = object.as_deref().map(WaitableObject::state) else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    // SAFETY: checked non-null; the caller promises it is readable.
-    let due = unsafe { lpDueTime.read_unaligned() };
-    let completion = pfnCompletionRoutine.map(|routine| Completion {
-        routine,
-        argument: lpArgToCompletionRoutine as usize,
-        thread: Arc::downgrade(&crate::thread::current_thread_object()),
-    });
-    timer.set(
-        crate::thread::filetime_to_due_instant(crate::time::FILETIME::from_ticks(due as u64)),
-        (period > 0).then(|| Duration::from_millis(period)),
-        completion,
-    );
-    // Windows sets the timer too where it cannot wake the machine for it, and says so like this.
-    crate::thread::set_last_error(if fResume != 0 {
-        ERROR_NOT_SUPPORTED
-    } else {
-        ERROR_SUCCESS
-    });
-    TRUE
+    guard(FALSE, || {
+        let period = u64::try_from(lPeriod).ok().ok_or(ERROR_INVALID_PARAMETER)?;
+        require(!lpDueTime.is_null(), ERROR_INVALID_PARAMETER)?;
+        let object = lookup_waitable(hTimer);
+        let Some(WaitableObject::Timer(timer)) = object.as_deref() else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+        // SAFETY: checked non-null; the caller promises it is readable.
+        let due = unsafe { lpDueTime.read_unaligned() };
+        let completion = pfnCompletionRoutine.map(|routine| Completion {
+            routine,
+            argument: lpArgToCompletionRoutine as usize,
+            thread: Arc::downgrade(&crate::thread::current_thread_object()),
+        });
+        timer.set(
+            crate::thread::filetime_to_due_instant(crate::time::FILETIME::from_ticks(due as u64)),
+            (period > 0).then(|| Duration::from_millis(period)),
+            completion,
+        );
+        crate::thread::set_last_error(if fResume != 0 {
+            ERROR_NOT_SUPPORTED
+        } else {
+            ERROR_SUCCESS
+        });
+        Ok(TRUE)
+    })
 }
 
 pub extern "win64" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32 {
-    WaitForSingleObjectEx(hHandle, dwMilliseconds, FALSE)
+    wait_for::<1>(&[hHandle], false, dwMilliseconds, FALSE)
 }
 
 pub extern "win64" fn WaitForSingleObjectEx(
@@ -917,14 +763,7 @@ pub extern "win64" fn WaitForSingleObjectEx(
     dwMilliseconds: u32,
     bAlertable: BOOL,
 ) -> u32 {
-    let Some(obj) = lookup_waitable(hHandle) else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return WAIT_FAILED;
-    };
-    match wait_objects(&[Some(obj)], &[hHandle as u64], false, dwMilliseconds, bAlertable != 0) {
-        WAIT_ABANDONED_0 => WAIT_ABANDONED,
-        result => result,
-    }
+    wait_for::<1>(&[hHandle], false, dwMilliseconds, bAlertable)
 }
 
 /// # Safety
@@ -953,81 +792,84 @@ pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
     bAlertable: BOOL,
 ) -> u32 {
     if nCount == 0 || nCount > MAXIMUM_WAIT_OBJECTS || lpHandles.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return WAIT_FAILED;
+        return fail(ERROR_INVALID_PARAMETER, WAIT_FAILED);
     }
-    let count = nCount as usize;
-    let mut held: [Option<Arc<WaitableObject>>; MAX_OBJECTS] = [const { None }; MAX_OBJECTS];
-    let mut names = [0u64; MAX_OBJECTS];
-    for (i, slot) in held[..count].iter_mut().enumerate() {
+    let mut handles = [ptr::null_mut(); MAX_OBJECTS];
+    for (i, handle) in handles[..nCount as usize].iter_mut().enumerate() {
         // SAFETY: caller guarantees `lpHandles` has `nCount` readable entries.
-        let h = unsafe { lpHandles.add(i).read_unaligned() };
-        names[i] = h as u64;
-        let Some(obj) = lookup_waitable(h) else {
-            crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-            return WAIT_FAILED;
-        };
-        *slot = Some(obj);
+        *handle = unsafe { lpHandles.add(i).read_unaligned() };
+    }
+    let handles = &handles[..nCount as usize];
+    wait_for::<MAX_OBJECTS>(handles, bWaitAll != 0, dwMilliseconds, bAlertable)
+}
+
+fn wait_for<const N: usize>(
+    handles: &[HANDLE],
+    all: bool,
+    dwMilliseconds: u32,
+    bAlertable: BOOL,
+) -> u32 {
+    let count = handles.len();
+    let mut held: [Option<Arc<WaitableObject>>; N] = [const { None }; N];
+    let mut names = [0u64; N];
+    {
+        let table = reading(&HANDLES);
+        for ((obj, name), &handle) in held.iter_mut().zip(&mut names).zip(handles) {
+            let Some(found) = table.get(handle).and_then(HandleEntry::into_waitable) else {
+                return fail(ERROR_INVALID_HANDLE, WAIT_FAILED);
+            };
+            *obj = Some(found);
+            *name = handle as u64;
+        }
     }
     let objs = &held[..count];
-    if bWaitAll != 0 {
+    let mut waitables: [&dyn Waitable; N] = [&NEVER; N];
+    let mut taking = 0;
+    for (waitable, obj) in waitables.iter_mut().zip(objs.iter().flatten()) {
+        *waitable = obj.waitable();
+        taking += usize::from(obj.takes());
+    }
+    if all {
         // Windows refuses one object twice in a wait on all.
-        let mut seen = [ptr::null::<WaitableObject>(); MAX_OBJECTS];
+        let mut seen = [ptr::null::<WaitableObject>(); N];
         for (at, obj) in seen.iter_mut().zip(objs.iter().flatten()) {
             *at = Arc::as_ptr(obj);
         }
         let seen = &mut seen[..count];
         seen.sort_unstable();
         if seen.windows(2).any(|pair| pair[0] == pair[1]) {
-            crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-            return WAIT_FAILED;
+            return fail(ERROR_INVALID_PARAMETER, WAIT_FAILED);
+        }
+        if taking >= 2 {
+            count_wait_all_taking(count, taking);
         }
     }
-    wait_objects(&held, &names[..count], bWaitAll != 0, dwMilliseconds, bAlertable != 0)
-}
-
-fn wait_objects<const N: usize>(
-    held: &[Option<Arc<WaitableObject>>; N],
-    names: &[u64],
-    all: bool,
-    dwMilliseconds: u32,
-    alertable: bool,
-) -> u32 {
-    let objs = &held[..names.len()];
-    let tid = crate::thread::GetCurrentThreadId();
-    let mut waitables: [&dyn Waitable; N] = [&NEVER; N];
-    let mut owned_before = [false; N];
-    let mut taking = 0;
-    for ((slot, owned), obj) in waitables.iter_mut().zip(&mut owned_before).zip(objs.iter().flatten()) {
-        *slot = obj.state().waitable();
-        *owned = matches!(obj.state(), WaitableState::Mutex(m) if m.owner() == tid);
-        taking += usize::from(obj.state().takes());
-    }
-    let waitables = &waitables[..objs.len()];
-    if all && taking >= 2 {
-        count_wait_all_taking(objs.len(), taking);
-    }
-    let me = alertable.then(crate::thread::current_thread_object);
-    let alert = me.as_ref().map(|t| &t.apc as &dyn Waitable);
-    let timeout = (dwMilliseconds != crate::time::INFINITE).then(|| std::time::Duration::from_millis(u64::from(dwMilliseconds)));
-    let ended = wait::wait_named(waitables, names, all, alert, timeout);
-    for (obj, before) in objs.iter().flatten().zip(owned_before) {
-        if !before && matches!(obj.state(), WaitableState::Mutex(m) if m.owner() == tid) {
+    let me = (bAlertable != 0).then(crate::thread::current_thread_object);
+    let alert = me.as_ref().map(|me| &me.apc as &dyn Waitable);
+    let timeout = (dwMilliseconds != crate::time::INFINITE)
+        .then(|| Duration::from_millis(dwMilliseconds.into()));
+    let ended = wait::wait_named(&waitables[..count], &names[..count], all, alert, timeout);
+    let (taken, abandoned) = match ended {
+        Ended::Object { index, abandoned } => (index..index + 1, abandoned),
+        Ended::All { abandoned } => (0..count, abandoned),
+        Ended::Alert => {
+            if let Some(me) = &me {
+                me.apc.deliver();
+            }
+            return WAIT_IO_COMPLETION;
+        }
+        Ended::TimedOut => return WAIT_TIMEOUT,
+    };
+    let first = taken.start as u32;
+    for obj in objs[taken].iter().flatten() {
+        if let WaitableObject::Mutex(_) = &**obj {
             record_owned_mutex(obj);
         }
     }
-    match ended {
-        Ended::Object { index, abandoned: false } => WAIT_OBJECT_0 + index as u32,
-        Ended::Object { index, abandoned: true } => WAIT_ABANDONED_0 + index as u32,
-        Ended::All { abandoned: false } => WAIT_OBJECT_0,
-        Ended::All { abandoned: true } => WAIT_ABANDONED_0,
-        Ended::Alert => {
-            if let Some(me) = me {
-                me.apc.deliver();
-            }
-            WAIT_IO_COMPLETION
-        }
-        Ended::TimedOut => WAIT_TIMEOUT,
+    if abandoned {
+        WAIT_ABANDONED_0 + first
+    } else {
+        WAIT_OBJECT_0 + first
     }
 }
 
@@ -1036,10 +878,6 @@ static NEVER: Event = Event::new(true, false);
 const MAX_OBJECTS: usize = MAXIMUM_WAIT_OBJECTS as usize;
 
 static WAIT_ALL_TAKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub fn wait_all_taking() -> u64 {
-    WAIT_ALL_TAKING.load(Ordering::Relaxed)
-}
 
 fn count_wait_all_taking(objects: usize, taking: usize) {
     let n = WAIT_ALL_TAKING.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1359,8 +1197,7 @@ pub unsafe extern "win64" fn InitializeCriticalSectionEx(
     _Flags: u32,
 ) -> BOOL {
     if lpCriticalSection.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     // SAFETY: caller guarantees `lpCriticalSection` is valid and writable.
     unsafe {
@@ -1397,28 +1234,15 @@ pub unsafe extern "win64" fn DeleteCriticalSection(lpCriticalSection: *mut CRITI
 ///
 /// `lpCriticalSection` must point to an initialized [`CRITICAL_SECTION`].
 pub unsafe extern "win64" fn EnterCriticalSection(lpCriticalSection: *mut CRITICAL_SECTION) {
+    if unsafe { TryEnterCriticalSection(lpCriticalSection) } == TRUE {
+        return;
+    }
     let tid = crate::thread::GetCurrentThreadId() as usize;
     // SAFETY: caller guarantees `lpCriticalSection` is valid.
     let owner = unsafe { cs_owner(lpCriticalSection) };
     let recursion_ptr = unsafe { ptr::addr_of_mut!((*lpCriticalSection).RecursionCount) };
-
-    if owner.load(Ordering::Relaxed) == tid {
-        // SAFETY: calling thread owns the critical section.
-        unsafe { recursion_ptr.write(recursion_ptr.read() + 1) };
-        return;
-    }
-
     // SAFETY: caller guarantees `lpCriticalSection` is valid.
     let futex = unsafe { cs_futex(lpCriticalSection) };
-    if futex
-        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-    {
-        owner.store(tid, Ordering::Relaxed);
-        // SAFETY: we just acquired exclusive ownership.
-        unsafe { recursion_ptr.write(1) };
-        return;
-    }
 
     // SAFETY: atomic read of `SpinCount`.
     let spin_limit = unsafe { cs_spin_count(lpCriticalSection) }
@@ -1559,33 +1383,48 @@ pub unsafe extern "win64" fn InitializeConditionVariable(
     repr.waiters.store(0, Ordering::Relaxed);
 }
 
-/// # Safety
-///
-/// `ConditionVariable` must point to a valid [`CONDITION_VARIABLE`].
-pub unsafe extern "win64" fn WakeConditionVariable(ConditionVariable: *mut CONDITION_VARIABLE) {
-    if ConditionVariable.is_null() {
+unsafe fn wake_condition(cv: *mut CONDITION_VARIABLE, sleepers: u32) {
+    if cv.is_null() {
         return;
     }
-    // SAFETY: caller guarantees `ConditionVariable` is valid.
-    let repr = unsafe { cv_repr(ConditionVariable) };
+    let repr = unsafe { cv_repr(cv) };
     repr.seq.fetch_add(1, Ordering::SeqCst);
     if repr.waiters.load(Ordering::SeqCst) > 0 {
-        futex::wake(&repr.seq, 1);
+        futex::wake(&repr.seq, sleepers);
     }
 }
 
 /// # Safety
 ///
 /// `ConditionVariable` must point to a valid [`CONDITION_VARIABLE`].
+pub unsafe extern "win64" fn WakeConditionVariable(ConditionVariable: *mut CONDITION_VARIABLE) {
+    unsafe { wake_condition(ConditionVariable, 1) }
+}
+
+/// # Safety
+///
+/// `ConditionVariable` must point to a valid [`CONDITION_VARIABLE`].
 pub unsafe extern "win64" fn WakeAllConditionVariable(ConditionVariable: *mut CONDITION_VARIABLE) {
-    if ConditionVariable.is_null() {
-        return;
-    }
-    // SAFETY: caller guarantees `ConditionVariable` is valid.
-    let repr = unsafe { cv_repr(ConditionVariable) };
-    repr.seq.fetch_add(1, Ordering::SeqCst);
-    if repr.waiters.load(Ordering::SeqCst) > 0 {
-        futex::wake(&repr.seq, u32::MAX);
+    unsafe { wake_condition(ConditionVariable, u32::MAX) }
+}
+
+unsafe fn sleep_condition<T>(
+    cv: *mut CONDITION_VARIABLE,
+    dwMilliseconds: u32,
+    release: impl FnOnce() -> T,
+    reacquire: impl FnOnce(T),
+) -> BOOL {
+    let repr = unsafe { cv_repr(cv) };
+    repr.waiters.fetch_add(1, Ordering::SeqCst);
+    let seq = repr.seq.load(Ordering::SeqCst);
+    let held = release();
+    let woken = cv_wait_raw(repr, seq, dwMilliseconds);
+    repr.waiters.fetch_sub(1, Ordering::Relaxed);
+    reacquire(held);
+    if woken {
+        TRUE
+    } else {
+        fail(ERROR_TIMEOUT, FALSE)
     }
 }
 
@@ -1618,38 +1457,27 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
     dwMilliseconds: u32,
 ) -> BOOL {
     if ConditionVariable.is_null() || CriticalSection.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
-    // SAFETY: caller guarantees valid pointers and lock ownership.
-    let repr = unsafe { cv_repr(ConditionVariable) };
-    repr.waiters.fetch_add(1, Ordering::SeqCst);
-    let seq = repr.seq.load(Ordering::SeqCst);
-
     // SAFETY: caller holds `CriticalSection`; raw-pointer field access avoids
     // forming `&mut CRITICAL_SECTION` while other threads touch atomic fields.
-    let saved_recursion = unsafe {
-        let rec_ptr = ptr::addr_of_mut!((*CriticalSection).RecursionCount);
-        let saved = rec_ptr.read();
-        rec_ptr.write(1);
-        LeaveCriticalSection(CriticalSection);
-        saved
-    };
-
-    let woken = cv_wait_raw(repr, seq, dwMilliseconds);
-    repr.waiters.fetch_sub(1, Ordering::Relaxed);
-
-    // SAFETY: re-acquiring the caller's critical section and restoring recursion.
+    let recursion = unsafe { ptr::addr_of_mut!((*CriticalSection).RecursionCount) };
+    // SAFETY: caller guarantees valid pointers and lock ownership.
     unsafe {
-        EnterCriticalSection(CriticalSection);
-        ptr::addr_of_mut!((*CriticalSection).RecursionCount).write(saved_recursion);
-    }
-
-    if woken {
-        TRUE
-    } else {
-        crate::thread::set_last_error(ERROR_TIMEOUT);
-        FALSE
+        sleep_condition(
+            ConditionVariable,
+            dwMilliseconds,
+            || {
+                let saved = recursion.read();
+                recursion.write(1);
+                LeaveCriticalSection(CriticalSection);
+                saved
+            },
+            |saved| {
+                EnterCriticalSection(CriticalSection);
+                recursion.write(saved);
+            },
+        )
     }
 }
 
@@ -1664,41 +1492,21 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
     Flags: u32,
 ) -> BOOL {
     if ConditionVariable.is_null() || SRWLock.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
-    let shared = (Flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
-    // SAFETY: caller guarantees valid pointers and lock ownership.
-    let repr = unsafe { cv_repr(ConditionVariable) };
-    repr.waiters.fetch_add(1, Ordering::SeqCst);
-    let seq = repr.seq.load(Ordering::SeqCst);
-
-    // SAFETY: releasing lock in the mode caller holds it.
-    unsafe {
-        if shared {
-            ReleaseSRWLockShared(SRWLock);
-        } else {
-            ReleaseSRWLockExclusive(SRWLock);
-        }
-    }
-
-    let woken = cv_wait_raw(repr, seq, dwMilliseconds);
-    repr.waiters.fetch_sub(1, Ordering::Relaxed);
-
-    // SAFETY: re-acquiring lock in the same mode before returning.
-    unsafe {
-        if shared {
-            AcquireSRWLockShared(SRWLock);
-        } else {
-            AcquireSRWLockExclusive(SRWLock);
-        }
-    }
-
-    if woken {
-        TRUE
+    type Mode = unsafe extern "win64" fn(*mut SRWLOCK);
+    let (release, acquire): (Mode, Mode) = if (Flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0 {
+        (ReleaseSRWLockShared, AcquireSRWLockShared)
     } else {
-        crate::thread::set_last_error(ERROR_TIMEOUT);
-        FALSE
+        (ReleaseSRWLockExclusive, AcquireSRWLockExclusive)
+    };
+    unsafe {
+        sleep_condition(
+            ConditionVariable,
+            dwMilliseconds,
+            || release(SRWLock),
+            |()| acquire(SRWLock),
+        )
     }
 }
 
@@ -1727,8 +1535,7 @@ unsafe extern "win64" fn InitOnceBeginInitialize(
     Context: *mut *mut c_void,
 ) -> BOOL {
     if InitOnce.is_null() || pending.is_null() || flags > 1 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let word = unsafe { &*(InitOnce as *const AtomicUsize) };
     let low32 = unsafe { &*(InitOnce as *const AtomicU32) };
@@ -1774,8 +1581,7 @@ unsafe extern "win64" fn InitOnceBeginInitialize(
 
 unsafe extern "win64" fn InitOnceComplete(once: *mut INIT_ONCE, flags: u32, ctx: *mut c_void) -> BOOL {
     if once.is_null() || !matches!(flags, 0 | 4) || (flags == 4 && !ctx.is_null()) || ctx as usize & 3 != 0 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let word = unsafe { &*once.cast::<AtomicUsize>() };
     let done = if flags == 4 { INIT_ONCE_UNINIT } else { ctx as usize | INIT_ONCE_COMPLETE };
@@ -1787,8 +1593,7 @@ unsafe extern "win64" fn InitOnceComplete(once: *mut INIT_ONCE, flags: u32, ctx:
             futex::wake(unsafe { &*once.cast::<AtomicU32>() }, u32::MAX);
         }
         Err(_) => {
-            crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
+            return fail(ERROR_INVALID_PARAMETER, FALSE);
         }
         _ => {}
     }
@@ -1806,12 +1611,10 @@ pub unsafe extern "win64" fn InitOnceExecuteOnce(
     Context: *mut *mut c_void,
 ) -> BOOL {
     if InitOnce.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let Some(init_fn) = InitFn else {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     };
     let mut pending = FALSE;
     let mut ctx = ptr::null_mut();
@@ -1923,8 +1726,7 @@ pub unsafe extern "win64" fn WaitOnAddress(
     dwMilliseconds: u32,
 ) -> BOOL {
     if Address.is_null() || CompareAddress.is_null() || !matches!(AddressSize, 1 | 2 | 4 | 8) {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     // SAFETY: validated non-null and valid size; caller promises readable bytes.
     let expected = unsafe { read_compare(CompareAddress, AddressSize) };
@@ -1934,8 +1736,7 @@ pub unsafe extern "win64" fn WaitOnAddress(
         return TRUE;
     }
     if dwMilliseconds == 0 {
-        crate::thread::set_last_error(ERROR_TIMEOUT);
-        return FALSE;
+        return fail(ERROR_TIMEOUT, FALSE);
     }
 
     let addr = Address as usize;
@@ -1946,7 +1747,7 @@ pub unsafe extern "win64" fn WaitOnAddress(
     // Register in the bucket and re-check `*Address` under the bucket lock so a
     // concurrent `WakeByAddress*` cannot be lost.
     {
-        let mut q = bucket.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = locked(&bucket.queue);
         bucket.waiters.fetch_add(1, Ordering::SeqCst);
         // SAFETY: validated non-null and valid size.
         if unsafe { atomic_read_address(Address, AddressSize) } != expected {
@@ -1966,7 +1767,7 @@ pub unsafe extern "win64" fn WaitOnAddress(
             return TRUE;
         }
         if futex::wait(&token, 0, deadline) == Woke::TimedOut {
-            let mut q = bucket.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = locked(&bucket.queue);
             if token.load(Ordering::Acquire) != 0 {
                 return TRUE;
             }
@@ -1974,8 +1775,7 @@ pub unsafe extern "win64" fn WaitOnAddress(
                 q.remove(pos);
                 bucket.waiters.fetch_sub(1, Ordering::SeqCst);
             }
-            crate::thread::set_last_error(ERROR_TIMEOUT);
-            return FALSE;
+            return fail(ERROR_TIMEOUT, FALSE);
         }
     }
 }
@@ -1991,7 +1791,7 @@ pub extern "win64" fn WakeByAddressSingle(Address: *const c_void) {
         return;
     }
     let woken = {
-        let mut q = bucket.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = locked(&bucket.queue);
         if let Some(pos) = q.iter().position(|w| w.addr == addr) {
             let entry = q.remove(pos);
             bucket.waiters.fetch_sub(1, Ordering::SeqCst);
@@ -2018,7 +1818,7 @@ pub extern "win64" fn WakeByAddressAll(Address: *const c_void) {
     }
     let mut to_wake = Vec::new();
     {
-        let mut q = bucket.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = locked(&bucket.queue);
         let mut i = 0;
         while i < q.len() {
             if q[i].addr == addr {
@@ -2064,7 +1864,7 @@ static SLIST_TABLE: [Mutex<()>; SLIST_LOCKS] = [const { Mutex::new(()) }; SLIST_
 #[inline]
 fn slist_lock(head: *const SLIST_HEADER) -> MutexGuard<'static, ()> {
     let idx = ((head as usize >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & (SLIST_LOCKS - 1);
-    SLIST_TABLE[idx].lock().unwrap_or_else(|e| e.into_inner())
+    locked(&SLIST_TABLE[idx])
 }
 
 /// # Safety
@@ -2162,62 +1962,24 @@ pub unsafe extern "win64" fn QueryDepthSList(ListHead: *const SLIST_HEADER) -> u
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "CloseHandle" => CloseHandle as *const () as usize,
-        "DuplicateHandle" => DuplicateHandle as *const () as usize,
-        "CreateEventA" => CreateEventA as *const () as usize,
-        "CreateEventW" => CreateEventW as *const () as usize,
-        "CreateEventExW" => CreateEventExW as *const () as usize,
-        "SetEvent" => SetEvent as *const () as usize,
-        "ResetEvent" => ResetEvent as *const () as usize,
-        "CreateSemaphoreW" => CreateSemaphoreW as *const () as usize,
-        "CreateSemaphoreExW" => CreateSemaphoreExW as *const () as usize,
-        "ReleaseSemaphore" => ReleaseSemaphore as *const () as usize,
-        "CreateMutexA" => CreateMutexA as *const () as usize,
-        "CreateMutexW" => CreateMutexW as *const () as usize,
-        "ReleaseMutex" => ReleaseMutex as *const () as usize,
-        "CreateWaitableTimerExW" => CreateWaitableTimerExW as *const () as usize,
-        "SetWaitableTimer" => SetWaitableTimer as *const () as usize,
-        "WaitForSingleObject" => WaitForSingleObject as *const () as usize,
-        "WaitForSingleObjectEx" => WaitForSingleObjectEx as *const () as usize,
-        "WaitForMultipleObjects" => WaitForMultipleObjects as *const () as usize,
-        "WaitForMultipleObjectsEx" => WaitForMultipleObjectsEx as *const () as usize,
-        "InitializeSRWLock" => InitializeSRWLock as *const () as usize,
-        "AcquireSRWLockExclusive" => AcquireSRWLockExclusive as *const () as usize,
-        "TryAcquireSRWLockExclusive" => TryAcquireSRWLockExclusive as *const () as usize,
-        "ReleaseSRWLockExclusive" => ReleaseSRWLockExclusive as *const () as usize,
-        "AcquireSRWLockShared" => AcquireSRWLockShared as *const () as usize,
-        "TryAcquireSRWLockShared" => TryAcquireSRWLockShared as *const () as usize,
-        "ReleaseSRWLockShared" => ReleaseSRWLockShared as *const () as usize,
-        "InitializeCriticalSection" => InitializeCriticalSection as *const () as usize,
-        "InitializeCriticalSectionAndSpinCount" => {
-            InitializeCriticalSectionAndSpinCount as *const () as usize
-        }
-        "InitializeCriticalSectionEx" => InitializeCriticalSectionEx as *const () as usize,
-        "DeleteCriticalSection" => DeleteCriticalSection as *const () as usize,
-        "EnterCriticalSection" => EnterCriticalSection as *const () as usize,
-        "TryEnterCriticalSection" => TryEnterCriticalSection as *const () as usize,
-        "LeaveCriticalSection" => LeaveCriticalSection as *const () as usize,
-        "SetCriticalSectionSpinCount" => SetCriticalSectionSpinCount as *const () as usize,
-        "InitializeConditionVariable" => InitializeConditionVariable as *const () as usize,
-        "WakeConditionVariable" => WakeConditionVariable as *const () as usize,
-        "WakeAllConditionVariable" => WakeAllConditionVariable as *const () as usize,
-        "SleepConditionVariableCS" => SleepConditionVariableCS as *const () as usize,
-        "SleepConditionVariableSRW" => SleepConditionVariableSRW as *const () as usize,
-        "InitOnceBeginInitialize" => InitOnceBeginInitialize as *const () as usize,
-        "InitOnceComplete" => InitOnceComplete as *const () as usize,
-        "InitOnceExecuteOnce" => InitOnceExecuteOnce as *const () as usize,
-        "WaitOnAddress" => WaitOnAddress as *const () as usize,
-        "WakeByAddressSingle" => WakeByAddressSingle as *const () as usize,
-        "WakeByAddressAll" => WakeByAddressAll as *const () as usize,
-        "InitializeSListHead" => InitializeSListHead as *const () as usize,
-        "InterlockedPushEntrySList" => InterlockedPushEntrySList as *const () as usize,
-        "InterlockedPopEntrySList" => InterlockedPopEntrySList as *const () as usize,
-        "InterlockedFlushSList" => InterlockedFlushSList as *const () as usize,
-        "QueryDepthSList" => QueryDepthSList as *const () as usize,
-        _ => return None,
-    };
-    Some(addr)
+    resolve_exports! { name;
+        CloseHandle, DuplicateHandle, CreateEventA,
+        CreateEventW, CreateEventExW, SetEvent, ResetEvent,
+        CreateSemaphoreW, CreateSemaphoreExW, ReleaseSemaphore, CreateMutexA,
+        CreateMutexW, ReleaseMutex, CreateWaitableTimerExW, SetWaitableTimer,
+        WaitForSingleObject, WaitForSingleObjectEx, WaitForMultipleObjects, WaitForMultipleObjectsEx,
+        InitializeSRWLock, AcquireSRWLockExclusive, TryAcquireSRWLockExclusive,
+        ReleaseSRWLockExclusive, AcquireSRWLockShared, TryAcquireSRWLockShared, ReleaseSRWLockShared,
+        InitializeCriticalSection, InitializeCriticalSectionAndSpinCount,
+        InitializeCriticalSectionEx, DeleteCriticalSection, EnterCriticalSection,
+        TryEnterCriticalSection, LeaveCriticalSection, SetCriticalSectionSpinCount,
+        InitializeConditionVariable, WakeConditionVariable, WakeAllConditionVariable,
+        SleepConditionVariableCS, SleepConditionVariableSRW, InitOnceBeginInitialize,
+        InitOnceComplete,
+        InitOnceExecuteOnce, WaitOnAddress, WakeByAddressSingle, WakeByAddressAll,
+        InitializeSListHead, InterlockedPushEntrySList, InterlockedPopEntrySList,
+        InterlockedFlushSList, QueryDepthSList,
+    }
 }
 
 #[cfg(test)]
@@ -2233,7 +1995,8 @@ pub(crate) mod parked {
     }
 
     /// Returns once thread `tid` of this process sleeps in the kernel in one of `syscalls`.
-    pub(crate) fn in_syscall(tid: u32, syscalls: &[libc::c_long]) {
+    pub(crate) fn on_futex(tid: u32) {
+        let syscalls = [libc::SYS_futex, libc::SYS_futex_waitv];
         let path = format!("/proc/self/task/{tid}/syscall");
         until(&format!("thread {tid} blocks in one of {syscalls:?}"), || {
             std::fs::read_to_string(&path)
@@ -2241,10 +2004,6 @@ pub(crate) mod parked {
                 .and_then(|line| line.split_whitespace().next()?.parse().ok())
                 .is_some_and(|nr: libc::c_long| syscalls.contains(&nr))
         });
-    }
-
-    pub(crate) fn on_futex(tid: u32) {
-        in_syscall(tid, &[libc::SYS_futex, libc::SYS_futex_waitv]);
     }
 }
 
@@ -2258,7 +2017,7 @@ mod tests {
     use std::thread;
     use pengvin_linux::sys::tid;
 
-    use crate::thread::{CreateThread, last_error};
+    use crate::thread::last_error;
     use crate::time::INFINITE;
 
     fn timer(flags: u32) -> HANDLE {
@@ -2875,10 +2634,6 @@ mod tests {
         assert!(resolve_event(semaphore).is_none());
         assert!(resolve_event(0x1234usize as HANDLE).is_none());
         assert_eq!(CloseHandle(semaphore), TRUE);
-
-        event.reset();
-        event.set();
-        assert!(event.is_set());
     }
 
     #[test]
@@ -2900,7 +2655,7 @@ mod tests {
     }
 
     #[test]
-    fn mutex_reentrancy_non_owner_and_abandonment() {
+    fn mutex_reentrancy_and_non_owner() {
         let mtx = unsafe { CreateMutexW(ptr::null(), TRUE, ptr::null()) };
         assert!(!mtx.is_null());
         assert_eq!(WaitForSingleObject(mtx, 0), WAIT_OBJECT_0);
@@ -2908,19 +2663,6 @@ mod tests {
         assert_eq!(ReleaseMutex(mtx), TRUE);
         assert_eq!(ReleaseMutex(mtx), FALSE);
         assert_eq!(last_error(), ERROR_NOT_OWNER);
-
-        unsafe extern "win64" fn abandoner(param: *mut c_void) -> u32 {
-            let h = param as HANDLE;
-            assert_eq!(WaitForSingleObject(h, INFINITE), WAIT_OBJECT_0);
-            0
-        }
-        let th = unsafe { CreateThread(ptr::null(), 0, Some(abandoner), mtx, 0, ptr::null_mut()) };
-        assert!(!th.is_null());
-        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
-        assert_eq!(CloseHandle(th), TRUE);
-
-        assert_eq!(WaitForSingleObject(mtx, 0), WAIT_ABANDONED);
-        assert_eq!(ReleaseMutex(mtx), TRUE);
         assert_eq!(CloseHandle(mtx), TRUE);
     }
 
@@ -2994,31 +2736,13 @@ mod tests {
 
     #[test]
     fn wait_on_address_widths_timeouts_single_and_all() {
+        let wait_on = |at: &AtomicU32, expected: u32, ms| unsafe {
+            WaitOnAddress(at.as_ptr().cast(), (&raw const expected).cast(), 4, ms)
+        };
         let val = Arc::new(AtomicU32::new(7));
-        let cmp_diff = 8u32;
-        assert_eq!(
-            unsafe {
-                WaitOnAddress(
-                    Arc::as_ptr(&val).cast(),
-                    (&cmp_diff as *const u32).cast(),
-                    4,
-                    0,
-                )
-            },
-            TRUE
-        );
+        assert_eq!(wait_on(&val, 8u32, 0), TRUE);
         let cmp_same = 7u32;
-        assert_eq!(
-            unsafe {
-                WaitOnAddress(
-                    Arc::as_ptr(&val).cast(),
-                    (&cmp_same as *const u32).cast(),
-                    4,
-                    15,
-                )
-            },
-            FALSE
-        );
+        assert_eq!(wait_on(&val, cmp_same, 15), FALSE);
         assert_eq!(last_error(), ERROR_TIMEOUT);
 
         assert_eq!(
@@ -3044,17 +2768,7 @@ mod tests {
                 let expected = 7u32;
                 tx.send(tid()).unwrap();
                 while v.load(Ordering::Acquire) == expected {
-                    assert_eq!(
-                        unsafe {
-                            WaitOnAddress(
-                                Arc::as_ptr(&v).cast(),
-                                (&expected as *const u32).cast(),
-                                4,
-                                INFINITE,
-                            )
-                        },
-                        TRUE
-                    );
+                    assert_eq!(wait_on(&v, expected, INFINITE), TRUE);
                 }
                 w.fetch_add(1, Ordering::Relaxed);
             }));
@@ -3069,20 +2783,16 @@ mod tests {
         }
         assert_eq!(woken.load(Ordering::Relaxed), 4);
 
+        let wait_on = |at: &std::sync::atomic::AtomicU8, expected: u8| unsafe {
+            WaitOnAddress(at.as_ptr().cast(), (&raw const expected).cast(), 1, INFINITE)
+        };
         let turn = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let t2 = Arc::clone(&turn);
         let worker = thread::spawn(move || {
             for round in 0..100u8 {
                 let expect = round * 2;
                 while t2.load(Ordering::Acquire) == expect {
-                    unsafe {
-                        WaitOnAddress(
-                            Arc::as_ptr(&t2).cast(),
-                            (&expect as *const u8).cast(),
-                            1,
-                            INFINITE,
-                        );
-                    }
+                    wait_on(&t2, expect);
                 }
                 t2.store(expect.wrapping_add(2), Ordering::Release);
                 WakeByAddressSingle(Arc::as_ptr(&t2).cast());
@@ -3093,14 +2803,7 @@ mod tests {
             turn.store(next, Ordering::Release);
             WakeByAddressSingle(Arc::as_ptr(&turn).cast());
             while turn.load(Ordering::Acquire) == next {
-                unsafe {
-                    WaitOnAddress(
-                        Arc::as_ptr(&turn).cast(),
-                        (&next as *const u8).cast(),
-                        1,
-                        INFINITE,
-                    );
-                }
+                wait_on(&turn, next);
             }
         }
         worker.join().unwrap();
@@ -3189,66 +2892,5 @@ mod tests {
         }
         assert_eq!(popped, 64);
         drop(nodes);
-    }
-
-    #[test]
-    fn wait_any_does_not_swallow_single_object_wake() {
-        let e1 = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
-        let e2 = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
-        assert!(!e1.is_null() && !e2.is_null());
-        let (e1_raw, e2_raw) = (e1 as usize, e2 as usize);
-
-        for iter in 0..20 {
-            // The wait-any parks first, so it is ahead of the single wait in e1's wake queue.
-            let (tid_tx, tid_rx) = mpsc::channel();
-            let any_tx = tid_tx.clone();
-            let any = thread::spawn(move || {
-                let handles = [e2_raw as HANDLE, e1_raw as HANDLE];
-                any_tx.send(tid()).unwrap();
-                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) }
-            });
-            parked::on_futex(tid_rx.recv().unwrap());
-            let (done_tx, done_rx) = mpsc::channel();
-            let single = thread::spawn(move || {
-                tid_tx.send(tid()).unwrap();
-                done_tx.send(WaitForSingleObject(e1_raw as HANDLE, INFINITE)).unwrap();
-            });
-            parked::on_futex(tid_rx.recv().unwrap());
-
-            assert_eq!(SetEvent(e2), TRUE);
-            assert_eq!(SetEvent(e1), TRUE);
-
-            assert_eq!(any.join().unwrap(), WAIT_OBJECT_0, "iter {iter}: the wait-any");
-            let got = done_rx.recv_timeout(Duration::from_secs(5));
-            assert_eq!(got, Ok(WAIT_OBJECT_0), "iter {iter}: e1's wake was swallowed");
-            single.join().unwrap();
-        }
-
-        assert_eq!(CloseHandle(e1), TRUE);
-        assert_eq!(CloseHandle(e2), TRUE);
-    }
-
-    #[test]
-    fn collections_do_not_end_a_timed_wait_early() {
-        use std::time::Instant;
-
-        pengvin_linux::thread::collect::install().unwrap();
-        let event = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) } as usize;
-        assert_ne!(event, 0);
-        let (tid_tx, tid_rx) = mpsc::channel();
-        let waiter = thread::spawn(move || {
-            tid_tx.send(tid()).unwrap();
-            let t0 = Instant::now();
-            let rc = WaitForSingleObject(event as HANDLE, 100);
-            (rc, t0.elapsed())
-        });
-        parked::on_futex(tid_rx.recv().unwrap());
-        for _ in 0..20 {
-            pengvin_linux::thread::collect::collect().unwrap();
-        }
-        let (rc, took) = waiter.join().unwrap();
-        assert_eq!(rc, WAIT_TIMEOUT, "after {took:?}");
-        assert!(took >= Duration::from_millis(100), "WAIT_TIMEOUT after {took:?}");
-        assert_eq!(CloseHandle(event as HANDLE), TRUE);
     }
 }

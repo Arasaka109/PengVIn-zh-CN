@@ -27,25 +27,8 @@ use std::sync::Mutex;
 use cac_core::anims::{self, AnimHost, Clip, Host, Machine, Unfreeze};
 
 use crate::preview_copy::{ent_bool, H};
-use crate::vise_link::invoke;
 
-mod nat {
-    pub const REQUEST_ANIM_DICT: u64 = 0xCDE06B4B579D5D52;
-    pub const HAS_ANIM_DICT_LOADED: u64 = 0xFF64BF35D8009017;
-    pub const REMOVE_ANIM_DICT: u64 = 0xAC5CC2B9B89CEBAF;
-    pub const PLAY_ENTITY_SCRIPTED_ANIM: u64 = 0xB818030E885E113A;
-    pub const PLAY_FACIAL_ANIM: u64 = 0x5363FF121E19A357;
-    pub const STOP_ENTITY_ANIM: u64 = 0x79216EA6879A6E26;
-    pub const IS_ENTITY_PLAYING_ANIM: u64 = 0x593B6EB7211B62A3;
-    /// (Ent 16B, u32 dict, u32 clip) -> f32 (VISE re-deep s5.1).
-    pub const GET_ENTITY_ANIM_CURRENT_TIME: u64 = 0x61D7758C9D8ADFC7;
-    pub const FREEZE_ENTITY_POSITION: u64 = 0x294E68AB82610485;
-    pub const SET_ENTITY_HAS_GRAVITY: u64 = 0x5EF7C058F31248D7;
-    pub const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9;
-    pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E25C7ADC65CCAE;
-    pub const GET_ENTITY_HEADING: u64 = 0x91D0AAF83DCF226A;
-    pub const SET_ENTITY_HEADING: u64 = 0xBA3B9AE430D463F9;
-}
+use crate::nat;
 
 const LIST_FILE: &str = "villain-wear-anims.tsv";
 const FAV_FILE: &str = "villain-wear-anims.txt";
@@ -69,10 +52,6 @@ static PARAMS: Mutex<Params> = Mutex::new(Params([0; anims::PARAMS_LEN]));
 
 fn note(what: &str, detail: String) {
     crate::probe_live::emit_ext(what, &[("detail", detail)]);
-}
-
-fn call(hash: u64, args: &[u64]) -> Option<[u64; crate::vise_link::MAX_RETURNS]> {
-    crate::guard::guarded(|| invoke(hash, args)).ok().flatten()
 }
 
 /// Reads the list and favourites (worker thread, once, from probe_live::configure).
@@ -113,13 +92,13 @@ pub(crate) struct Game {
 
 impl AnimHost for Game {
     fn request_dict(&mut self, dict: u32) -> bool {
-        call(nat::REQUEST_ANIM_DICT, &[u64::from(dict)]).is_some()
+        nat::call(nat::REQUEST_ANIM_DICT, &[u64::from(dict)]).is_some()
     }
     fn dict_loaded(&mut self, dict: u32) -> Option<bool> {
-        call(nat::HAS_ANIM_DICT_LOADED, &[u64::from(dict)]).map(|r| r[0] & 1 == 1)
+        nat::call(nat::HAS_ANIM_DICT_LOADED, &[u64::from(dict)]).map(|r| r[0] & 1 == 1)
     }
     fn remove_dict(&mut self, dict: u32) {
-        let _ = call(nat::REMOVE_ANIM_DICT, &[u64::from(dict)]);
+        let _ = nat::call(nat::REMOVE_ANIM_DICT, &[u64::from(dict)]);
     }
     fn play(&mut self, c: &Clip) -> bool {
         let Ok(mut p) = PARAMS.lock() else { return false };
@@ -131,17 +110,17 @@ impl AnimHost for Game {
             p.0[0x10..0x14].copy_from_slice(&POSE_START.to_le_bytes());
         }
         let ptr = p.0.as_ptr() as u64;
-        call(nat::PLAY_ENTITY_SCRIPTED_ANIM, &[self.h.0, self.h.1, ptr]).is_some()
+        nat::call(nat::PLAY_ENTITY_SCRIPTED_ANIM, &[self.h.0, self.h.1, ptr]).is_some()
     }
     fn stop(&mut self, c: &Clip) {
-        let _ = call(nat::STOP_ENTITY_ANIM, &[self.h.0, self.h.1, u64::from(c.dict), u64::from(c.clip), u64::from(STOP_BLEND.to_bits())]);
+        let _ = nat::call(nat::STOP_ENTITY_ANIM, &[self.h.0, self.h.1, u64::from(c.dict), u64::from(c.clip), u64::from(STOP_BLEND.to_bits())]);
     }
     fn is_playing(&mut self, c: &Clip) -> Option<bool> {
         // taskFlag bit 0 must be set (VISE s5.1)
-        call(nat::IS_ENTITY_PLAYING_ANIM, &[self.h.0, self.h.1, u64::from(c.dict), u64::from(c.clip), 1]).map(|r| r[0] & 1 == 1)
+        nat::call(nat::IS_ENTITY_PLAYING_ANIM, &[self.h.0, self.h.1, u64::from(c.dict), u64::from(c.clip), 1]).map(|r| r[0] & 1 == 1)
     }
     fn phase(&mut self, c: &Clip) -> Option<f32> {
-        call(nat::GET_ENTITY_ANIM_CURRENT_TIME, &[self.h.0, self.h.1, u64::from(c.dict), u64::from(c.clip)]).map(|r| f32::from_bits(r[0] as u32))
+        nat::call(nat::GET_ENTITY_ANIM_CURRENT_TIME, &[self.h.0, self.h.1, u64::from(c.dict), u64::from(c.clip)]).map(|r| f32::from_bits(r[0] as u32))
     }
     fn set_frozen(&mut self, frozen: bool) -> bool {
         if self.wheel {
@@ -150,19 +129,19 @@ impl AnimHost for Game {
         let h = self.h;
         let Ok(mut at) = HELD_AT.lock() else { return false };
         if !frozen {
-            let Some(pos) = call(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]) else { return false };
-            let hdg = call(nat::GET_ENTITY_HEADING, &[h.0, h.1]).map_or(0, |r| r[0] as u32);
+            let Some(pos) = nat::call(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]) else { return false };
+            let hdg = nat::call(nat::GET_ENTITY_HEADING, &[h.0, h.1]).map_or(0, |r| r[0] as u32);
             *at = Some(([pos[0], pos[1]], hdg));
-            let _ = call(nat::SET_ENTITY_HAS_GRAVITY, &[h.0, h.1, 0]);
+            let _ = nat::call(nat::SET_ENTITY_HAS_GRAVITY, &[h.0, h.1, 0]);
             ent_bool(nat::FREEZE_ENTITY_POSITION, h, false);
             return true;
         }
         if let Some((p, hdg)) = at.take() {
-            let _ = call(nat::SET_ENTITY_COORDS_NO_OFFSET, &[h.0, h.1, p[0], p[1], 1, 1, 0, MINUS_ONE]);
-            let _ = call(nat::SET_ENTITY_HEADING, &[h.0, h.1, u64::from(hdg)]);
+            let _ = nat::call(nat::SET_ENTITY_COORDS_NO_OFFSET, &[h.0, h.1, p[0], p[1], 1, 1, 0, MINUS_ONE]);
+            let _ = nat::call(nat::SET_ENTITY_HEADING, &[h.0, h.1, u64::from(hdg)]);
         }
         ent_bool(nat::FREEZE_ENTITY_POSITION, h, true);
-        let _ = call(nat::SET_ENTITY_HAS_GRAVITY, &[h.0, h.1, 1]);
+        let _ = nat::call(nat::SET_ENTITY_HAS_GRAVITY, &[h.0, h.1, 1]);
         true
     }
     fn hold_place(&mut self) {
@@ -172,16 +151,16 @@ impl AnimHost for Game {
         let h = self.h;
         let Ok(at) = HELD_AT.lock() else { return };
         let Some((p, hdg)) = *at else { return };
-        let Some(now) = call(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]) else { return };
+        let Some(now) = nat::call(nat::GET_ENTITY_COORDS, &[h.0, h.1, 1]) else { return };
         let f = |c: u64, hi: bool| f32::from_bits(if hi { (c >> 32) as u32 } else { c as u32 });
         let d = [f(now[0], false) - f(p[0], false), f(now[0], true) - f(p[0], true), f(now[1], false) - f(p[1], false)];
         if d.iter().map(|x| x * x).sum::<f32>() > DRIFT_M * DRIFT_M {
-            let _ = call(nat::SET_ENTITY_COORDS_NO_OFFSET, &[h.0, h.1, p[0], p[1], 1, 1, 0, MINUS_ONE]);
+            let _ = nat::call(nat::SET_ENTITY_COORDS_NO_OFFSET, &[h.0, h.1, p[0], p[1], 1, 1, 0, MINUS_ONE]);
         }
-        if let Some(cur_h) = call(nat::GET_ENTITY_HEADING, &[h.0, h.1]).map(|r| f32::from_bits(r[0] as u32)) {
+        if let Some(cur_h) = nat::call(nat::GET_ENTITY_HEADING, &[h.0, h.1]).map(|r| f32::from_bits(r[0] as u32)) {
             let want_h = f32::from_bits(hdg);
             if (cur_h - want_h).abs() > 0.5 {
-                let _ = call(nat::SET_ENTITY_HEADING, &[h.0, h.1, u64::from(hdg)]);
+                let _ = nat::call(nat::SET_ENTITY_HEADING, &[h.0, h.1, u64::from(hdg)]);
             }
         }
     }
@@ -279,7 +258,7 @@ static GRILLZ_MOUTH: Mutex<GrillzMouthState> = Mutex::new(GrillzMouthState {
 });
 
 fn play_facial(h: H, clip: u32, dict: u32) {
-    let _ = call(nat::PLAY_FACIAL_ANIM, &[h.0, h.1, clip as u64, dict as u64]);
+    let _ = nat::call(nat::PLAY_FACIAL_ANIM, &[h.0, h.1, clip as u64, dict as u64]);
 }
 
 fn grillz_mouth_tick(h: H, now: u64) {
@@ -306,9 +285,9 @@ fn grillz_mouth_tick(h: H, now: u64) {
     } else {
         (0x5AAF_78B4u32, 0xC133_C6BCu32, 0x7431_C6D6u32, 0x5E11_65D5u32)
     };
-    let loaded = call(nat::HAS_ANIM_DICT_LOADED, &[dict as u64]).is_some_and(|r| r[0] != 0);
+    let loaded = nat::call(nat::HAS_ANIM_DICT_LOADED, &[dict as u64]).is_some_and(|r| r[0] != 0);
     if !loaded {
-        let _ = call(nat::REQUEST_ANIM_DICT, &[dict as u64]);
+        let _ = nat::call(nat::REQUEST_ANIM_DICT, &[dict as u64]);
         return;
     }
     if !st.open || st.ped != Some(h) || st.dict != dict {
@@ -320,7 +299,7 @@ fn grillz_mouth_tick(h: H, now: u64) {
         return;
     }
     let playing = |clip: u32| {
-        call(nat::IS_ENTITY_PLAYING_ANIM, &[h.0, h.1, dict as u64, clip as u64, 3]).is_some_and(|r| r[0] != 0)
+        nat::call(nat::IS_ENTITY_PLAYING_ANIM, &[h.0, h.1, dict as u64, clip as u64, 3]).is_some_and(|r| r[0] != 0)
     };
     if !playing(intro) && !playing(loop_clip) {
         play_facial(h, loop_clip, dict);

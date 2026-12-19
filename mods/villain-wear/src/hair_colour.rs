@@ -1070,8 +1070,9 @@ pub fn tick() {
             }
         }
     }
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
-    let parlor = crate::preview_copy::PARLOR_PED.load(Acquire);
+    let preview = crate::target::status();
+    let copy = preview.copy;
+    let parlor = preview.parlor;
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
     if player != st.last_player || copy != st.last_copy {
         st.last_player = player;

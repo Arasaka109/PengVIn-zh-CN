@@ -240,6 +240,8 @@ pub struct Table {
     holds: Vec<Range<usize>>,
     reservations: BTreeMap<usize, Held>,
     runs: BTreeMap<usize, Run>,
+    // Store changes have their own boundaries: adjacent mappings can merge into one run.
+    store_changes: BTreeMap<usize, u64>,
     stores: Vec<Option<stores::Stored>>,
     pins: Vec<pins::Hold>,
     next_hold: u64,
@@ -371,6 +373,7 @@ impl Table {
             holds: Vec::new(),
             reservations: BTreeMap::new(),
             runs: BTreeMap::new(),
+            store_changes: BTreeMap::new(),
             stores: Vec::new(),
             pins: Vec::new(),
             next_hold: 0,
@@ -522,6 +525,8 @@ impl Table {
                 }
             }
         };
+        // reserved rows have no store writes to drain until `record` bumps the generation on map.
+        self.store_changes.insert(base, Self::store_generation());
         self.reservations.insert(
             base,
             Held {
@@ -560,6 +565,7 @@ impl Table {
 
     fn forget(&mut self, base: usize, end: usize) {
         bits::gone(base..end);
+        self.store_changes.extract_if(base..end, |_, _| true).for_each(drop);
         let held = self.reservations.remove(&base);
         if held.is_some_and(|held| held.watch.is_some()) {
             dirty::released();
@@ -613,6 +619,7 @@ impl Table {
         for at in [range.start, range.end] {
             if at > base && at < held.end {
                 self.cut(at);
+                self.cut_store_change(at);
                 let end = self
                     .reservations
                     .range(..at)
@@ -1169,4 +1176,4 @@ pub fn holds() -> Vec<Range<usize>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -1,16 +1,25 @@
+macro_rules! builtin {
+    ($name:literal) => {
+        $crate::vk::shader_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".raw.spv")))
+    };
+}
 
 pub mod anti_lag;
 pub mod arena;
+mod commands;
+pub(crate) use commands::Timestamps;
+pub use commands::{Submission, SubmitBatch, Submitted};
 pub mod compose;
+pub mod compute;
 pub mod context;
 pub mod descriptors;
 pub mod dlssg;
-pub mod directory;
 pub mod feed;
 pub mod ffi;
 pub mod frame_pacer;
 pub mod framegen;
 pub(crate) mod ftz_probe;
+mod graphics;
 pub mod harness;
 pub mod hdr_surface;
 pub mod hdr_settings;
@@ -39,6 +48,12 @@ mod native_mix_tests;
 mod tests;
 
 use std::fmt;
+
+pub fn shader_words(bytes: &[u8]) -> Vec<u32> {
+    let (words, tail) = bytes.as_chunks::<4>();
+    assert!(tail.is_empty());
+    words.iter().copied().map(u32::from_le_bytes).collect()
+}
 
 pub use context::{VkBufferAlloc, VkContext, VkExtensions, VkQueueHandle};
 pub use descriptors::{DescriptorExtractor, SamplerDesc};
@@ -88,6 +103,34 @@ pub enum VkError {
 }
 
 impl VkError {
+    pub(super) fn enumerate<T: Default>(
+        op: &'static str,
+        mut read: impl FnMut(&mut u32, *mut T) -> VkResult,
+    ) -> Result<Vec<T>, Self> {
+        let mut items = Vec::new();
+        for _ in 0..8 {
+            let mut count = 0;
+            Self::check(op, read(&mut count, std::ptr::null_mut()))?;
+            items.resize_with(count as usize, T::default);
+            if count == 0 {
+                return Ok(items);
+            }
+            let status = read(&mut count, items.as_mut_ptr());
+            if status != ffi::VK_INCOMPLETE {
+                Self::check(op, status)?;
+                items.truncate(count as usize);
+                return Ok(items);
+            }
+        }
+        Err(Self::Vulkan(op, ffi::VK_INCOMPLETE))
+    }
+
+    pub(crate) fn output<T: Default>(op: &'static str, call: impl FnOnce(&mut T) -> VkResult) -> Result<T, Self> {
+        let mut value = T::default();
+        Self::check(op, call(&mut value))?;
+        Ok(value)
+    }
+
     #[inline]
     pub fn check(op: &'static str, result: VkResult) -> Result<(), Self> {
         if result == ffi::VK_SUCCESS {
@@ -128,18 +171,6 @@ impl VkContext {
         layout: ffi::VkImageLayout,
     ) -> [u32; 8] {
         self.descriptors().storage_image_tsharp(view, layout)
-    }
-
-    #[inline]
-    pub fn texel_buffer_tsharp(
-        &self,
-        va: u64,
-        size: u64,
-        format: ffi::VkFormat,
-        is_storage: bool,
-    ) -> [u32; 8] {
-        self.descriptors()
-            .texel_buffer_tsharp(va, size, format, is_storage)
     }
 
     #[inline]

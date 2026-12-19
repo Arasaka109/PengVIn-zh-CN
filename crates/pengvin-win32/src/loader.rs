@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, OnceLock};
+use crate::fail;
+use crate::winerror::{ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND};
+
 
 pub type BOOL = i32;
 pub type HMODULE = *mut c_void;
@@ -11,9 +14,6 @@ pub type HMODULE = *mut c_void;
 pub const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
 pub const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
 pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
-
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_MOD_NOT_FOUND: u32 = 126;
 
 /// One mapped PE image, as module enumeration reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,9 +123,9 @@ fn module_file(name: &str) -> String {
 ///
 /// `lpModuleName` must be null, an address (with `FROM_ADDRESS`), or a
 /// NUL-terminated UTF-16 string; `phModule` null or writable.
-pub unsafe fn module_handle_ex(
+pub(crate) unsafe fn module_handle_ex<T: crate::fs::Text>(
     dwFlags: u32,
-    lpModuleName: *const u16,
+    lpModuleName: *const T,
     phModule: *mut HMODULE,
     modules: Option<&dyn Modules>,
 ) -> BOOL {
@@ -134,14 +134,12 @@ pub unsafe fn module_handle_ex(
         | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
     const BOTH: u32 = GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     if phModule.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     if dwFlags & !KNOWN != 0 || dwFlags & BOTH == BOTH {
         // SAFETY: the caller's promise.
         unsafe { phModule.write(std::ptr::null_mut()) };
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let found = modules.and_then(|modules| {
         if lpModuleName.is_null() {
@@ -150,15 +148,14 @@ pub unsafe fn module_handle_ex(
             modules.at(lpModuleName as usize)
         } else {
             // SAFETY: the caller's promise.
-            let name = unsafe { crate::fs::wide_to_string(lpModuleName) }?;
+            let name = unsafe { crate::fs::read_text(lpModuleName) }?;
             modules.named(&module_file(&name))
         }
     });
     // SAFETY: the caller's promise.
     unsafe { phModule.write(found.unwrap_or(0) as HMODULE) };
     if found.is_none() {
-        crate::thread::set_last_error(ERROR_MOD_NOT_FOUND);
-        return 0;
+        return fail(ERROR_MOD_NOT_FOUND, 0);
     }
     1
 }
@@ -175,24 +172,12 @@ pub unsafe extern "win64" fn GetModuleHandleExW(
     unsafe { module_handle_ex(dwFlags, lpModuleName, phModule, MODULES.get().copied()) }
 }
 
-/// # Safety
-///
-/// As [`GetModuleHandleExW`], with a NUL-terminated narrow name.
 pub unsafe extern "win64" fn GetModuleHandleExA(
     dwFlags: u32,
     lpModuleName: *const c_char,
     phModule: *mut HMODULE,
 ) -> BOOL {
-    // With this flag the name is an address, which a conversion would read as text.
-    if dwFlags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 || lpModuleName.is_null() {
-        // SAFETY: the caller's promise.
-        return unsafe { GetModuleHandleExW(dwFlags, lpModuleName.cast(), phModule) };
-    }
-    // SAFETY: the caller's promise; null is handled above.
-    let name = unsafe { crate::fs::narrow_to_string(lpModuleName) }.unwrap_or_default();
-    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    // SAFETY: `wide` is NUL-terminated and outlives the call; the rest is the caller's promise.
-    unsafe { GetModuleHandleExW(dwFlags, wide.as_ptr(), phModule) }
+    unsafe { module_handle_ex(dwFlags, lpModuleName, phModule, MODULES.get().copied()) }
 }
 
 pub extern "win64" fn WerRegisterFile(
@@ -219,14 +204,10 @@ pub unsafe extern "win64" fn FreeLibraryAndExitThread(
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "FreeLibraryAndExitThread" => FreeLibraryAndExitThread as *const () as usize,
-        "GetModuleHandleExW" => GetModuleHandleExW as *const () as usize,
-        "GetModuleHandleExA" => GetModuleHandleExA as *const () as usize,
+    resolve_exports! { name;
+        FreeLibraryAndExitThread, GetModuleHandleExW, GetModuleHandleExA, WerRegisterFile,
+        RtlDllShutdownInProgress;
         "RtlNtStatusToDosError" => crate::nt::RtlNtStatusToDosError as *const () as usize,
-        "WerRegisterFile" => WerRegisterFile as *const () as usize,
-        "RtlDllShutdownInProgress" => RtlDllShutdownInProgress as *const () as usize,
         _ => return None,
-    };
-    Some(addr)
+    }
 }

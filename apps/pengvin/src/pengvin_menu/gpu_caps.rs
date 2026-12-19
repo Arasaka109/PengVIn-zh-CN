@@ -1,43 +1,19 @@
-#![allow(unsafe_code, non_snake_case)]
-
-use super::sys;
-use std::path::{Path, PathBuf};
+use pengvin_hle::modules::fidelityfx;
+use pengvin_gpu::external::dlss::Active;
 use std::sync::OnceLock;
 
+use pengvin_game::resolution::Upscaler;
 use pengvin_gpu::vk::host::{Card, Dp4a, MenuFacts};
 pub use pengvin_gpu::vk::host::Rdna;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum UpscalerBackend {
-    Native = 0,
-    Dlss = 1,
-    Fsr3 = 2,
-    Fsr4 = 3,
-    XeSS = 4,
-    BuiltIn = 6,
+pub fn upscaler(row: i32) -> Upscaler {
+    Upscaler::ALL.get(row as usize).copied().unwrap_or(Upscaler::Off)
 }
 
-impl UpscalerBackend {
-    pub fn from_i32(v: i32) -> Self {
-        match v {
-            1 => Self::Dlss,
-            2 => Self::Fsr3,
-            3 => Self::Fsr4,
-            4 => Self::XeSS,
-            6 => Self::BuiltIn,
-            _ => Self::Native,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Native => "Off (Native)",
-            Self::Dlss => "NVIDIA DLSS",
-            Self::Fsr3 => "AMD FSR 3.1",
-            Self::Fsr4 => "AMD FSR 4",
-            Self::XeSS => "Intel XeSS",
-            Self::BuiltIn => "Built-in TAAU",
-        }
+pub fn name(upscaler: Upscaler) -> &'static str {
+    match upscaler {
+        Upscaler::Dlss => "NVIDIA DLSS",
+        other => other.label(),
     }
 }
 
@@ -58,27 +34,16 @@ pub struct GpuCaps {
     pub card: Card,
     pub tensor_cores: bool,
     pub amd_rdna: Rdna,
-    pub dlss_dll: Option<(PathBuf, Vec<u32>)>,
     pub dlss_verdict: Verdict,
     dlssg: bool,
     pub fsr3_verdict: Verdict,
     pub fsr4_verdict: Verdict,
     pub xess_verdict: Verdict,
     pub native_verdict: Verdict,
-    pub fsr3_fg_verdict: Verdict,
+    amd_frames: bool,
 }
 
 static CAPS: OnceLock<GpuCaps> = OnceLock::new();
-
-fn at_least(v: &[u32], min: &[u32]) -> bool {
-    for (i, &m) in min.iter().enumerate() {
-        let x = v.get(i).copied().unwrap_or(0);
-        if x != m {
-            return x > m;
-        }
-    }
-    true
-}
 
 fn query_primary_gpu() -> (String, MenuFacts, Card) {
     match pengvin_gpu::vk::VkContext::global() {
@@ -94,71 +59,22 @@ fn query_primary_gpu() -> (String, MenuFacts, Card) {
     }
 }
 
-fn read_file_version(path: &Path) -> Vec<u32> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let Some(ver) = pengvin_win32::version::file_version(&bytes) else {
-        return Vec::new();
-    };
-    ver.split('.')
-        .filter_map(|p| p.trim().parse::<u32>().ok())
-        .collect()
-}
-
-fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let exe_d = sys::exe_dir();
-    let data_d = super::data_dir();
-    for d in [
-        exe_d.clone(),
-        exe_d.join("upscalers"),
-        data_d.clone(),
-        data_d.join("upscalers"),
-    ] {
-        if d.is_dir() && !dirs.contains(&d) {
-            dirs.push(d);
-        }
-    }
-    let settings = crate::settings::get();
-    for d in settings.game.iter().map(|game| game.to_path_buf()).chain([settings.paths.fsr4()]) {
-        if d.is_dir() && !dirs.contains(&d) {
-            dirs.push(d);
-        }
-    }
-    dirs
-}
-
-fn find_dll(dirs: &[PathBuf], names: &[&str]) -> Option<(PathBuf, Vec<u32>)> {
-    for d in dirs {
-        for &n in names {
-            let p = d.join(n);
-            if p.is_file() {
-                let ver = read_file_version(&p);
-                return Some((p, ver));
-            }
-        }
-    }
-    None
+pub fn models() -> &'static [Active] {
+    static INSTALLED: OnceLock<Vec<Active>> = OnceLock::new();
+    INSTALLED.get_or_init(|| crate::setup::dlss_models(crate::settings::get()))
 }
 
 fn probe() -> GpuCaps {
     let (adapter_name, menu, card) = query_primary_gpu();
     let rdna = menu.rdna;
 
-    let dirs = search_dirs();
-    let dlss_dll = find_dll(&dirs, &["nvngx_dlss.dll"]);
-    let fsr4_dll = find_dll(
-        &dirs,
-        &[
-            "amd_fidelityfx_upscaler_vk.dll",
-            "amd_fidelityfx_upscaler_dx12.dll",
-            "amd_fidelityfx_loader_dx12.dll",
-        ],
-    )
-    .filter(|(_, ver)| at_least(ver, &[4]));
-
-    let dlss_verdict = if crate::setup::Step::Dlss.installed(crate::settings::get()) {
+    let settings = crate::settings::get();
+    let models = models();
+    let fsr_version = fidelityfx::upscaler_version().and_then(|v| {
+        let mut parts = v.split('.').map(str::parse::<u32>);
+        Some([parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?])
+    });
+    let dlss_verdict = if settings.dlss_files().requested().all(|p| models.contains(&p)) {
         Verdict::ok()
     } else {
         Verdict::no("Install the selected DLSS models in the DLL Manager.")
@@ -170,10 +86,10 @@ fn probe() -> GpuCaps {
         Verdict::no("AMD FSR 4 (ML) requires an AMD Radeon RDNA 2+ GPU (unsupported on NVIDIA/Intel).")
     } else if rdna == Rdna::None {
         Verdict::no("AMD FSR 4 (ML) requires AMD RDNA 2 or newer.")
-    } else if let Some((_, ref ver)) = fsr4_dll {
-        if rdna == Rdna::Rdna3 && !at_least(ver, &[4, 1, 1]) {
+    } else if let Some(ver) = fsr_version.filter(|v| v[0] >= 4) {
+        if rdna == Rdna::Rdna3 && ver < [4, 1, 1] {
             Verdict::no("FSR 4 on RDNA 3 requires FSR 4.1.1 or newer.")
-        } else if rdna == Rdna::Rdna2 && !at_least(ver, &[4, 1, 2]) {
+        } else if rdna == Rdna::Rdna2 && ver < [4, 1, 2] {
             Verdict::no("FSR 4 on RDNA 2 requires FSR 4.1.2 or newer.")
         } else {
             Verdict::ok()
@@ -183,8 +99,9 @@ fn probe() -> GpuCaps {
         Verdict::ok()
     };
 
+    let xess = if fidelityfx::switching() { fidelityfx::xess::available() } else { settings.verified_xess() };
     let xess_verdict = match menu.dp4a {
-        _ if !crate::settings::get().verified_xess() => Verdict::no("Install Intel XeSS in the DLL Manager."),
+        _ if !xess => Verdict::no("Install Intel XeSS in the DLL Manager."),
         Dp4a::RadeonBeforeRdna2 => Verdict::no("Intel XeSS requires DP4a (AMD RDNA 2 or newer)."),
         Dp4a::GeforceBeforeGtx10 => Verdict::no("Intel XeSS requires DP4a (NVIDIA GTX 10-series or newer)."),
         // Intel XeSS works across AMD RDNA2+, NVIDIA GTX 10+/RTX, and Intel Arc (XMX / DP4a)
@@ -193,21 +110,18 @@ fn probe() -> GpuCaps {
 
     let native_verdict = Verdict::ok();
 
-    let fsr3_fg_verdict = Verdict::ok();
-
     let caps = GpuCaps {
         adapter_name,
         card,
         tensor_cores: menu.tensor_cores,
         amd_rdna: rdna,
-        dlss_dll,
         dlss_verdict,
-        dlssg: crate::settings::get().prepare_dlssg(),
+        dlssg: pengvin_gpu::settings::settings().dlssg.is_some(),
         fsr3_verdict,
         fsr4_verdict,
         xess_verdict,
         native_verdict,
-        fsr3_fg_verdict,
+        amd_frames: settings.paths.fsr4().join(fidelityfx::FRAMEGEN_DLL).is_file(),
     };
 
     super::log(&format!(
@@ -230,26 +144,19 @@ pub fn get() -> &'static GpuCaps {
     CAPS.get_or_init(probe)
 }
 
-pub fn backend_verdict(b: UpscalerBackend) -> &'static Verdict {
+pub fn backend_verdict(b: Upscaler) -> &'static Verdict {
     let c = get();
     match b {
-        UpscalerBackend::Native | UpscalerBackend::BuiltIn => &c.native_verdict,
-        UpscalerBackend::Dlss => &c.dlss_verdict,
-        UpscalerBackend::Fsr3 => &c.fsr3_verdict,
-        UpscalerBackend::Fsr4 => &c.fsr4_verdict,
-        UpscalerBackend::XeSS => &c.xess_verdict,
+        Upscaler::Off | Upscaler::Title => &c.native_verdict,
+        Upscaler::Dlss => &c.dlss_verdict,
+        Upscaler::Fsr3 => &c.fsr3_verdict,
+        Upscaler::Fsr4 => &c.fsr4_verdict,
+        Upscaler::Xess => &c.xess_verdict,
     }
 }
 
-pub fn supported_upscalers() -> Vec<UpscalerBackend> {
-    let all = [
-        UpscalerBackend::Native,
-        UpscalerBackend::Fsr4,
-        UpscalerBackend::Fsr3,
-        UpscalerBackend::Dlss,
-        UpscalerBackend::XeSS,
-        UpscalerBackend::BuiltIn,
-    ];
+pub fn supported_upscalers() -> Vec<Upscaler> {
+    let all = [Upscaler::Off, Upscaler::Fsr4, Upscaler::Fsr3, Upscaler::Dlss, Upscaler::Xess, Upscaler::Title];
     all.into_iter()
         .filter(|&b| backend_verdict(b).supported)
         .collect()
@@ -257,8 +164,7 @@ pub fn supported_upscalers() -> Vec<UpscalerBackend> {
 
 pub fn supported_fg_backends() -> Vec<i32> {
     let mut out = vec![0];
-    let settings = crate::settings::get();
-    if get().fsr3_fg_verdict.supported && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file() {
+    if get().amd_frames {
         out.push(1);
     }
     if get().dlssg {
@@ -271,11 +177,4 @@ pub fn supported_fg_backends() -> Vec<i32> {
         out.push(5);
     }
     out
-}
-
-pub fn dlss_version_str() -> String {
-    match &get().dlss_dll {
-        Some((_, v)) if !v.is_empty() => v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("."),
-        _ => String::from("runtime"),
-    }
 }

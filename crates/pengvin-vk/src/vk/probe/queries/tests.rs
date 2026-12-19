@@ -402,11 +402,7 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
     }
     .expect("vkResetQueryPool");
 
-    let mut count = 0u32;
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, std::ptr::null_mut()) };
-    let mut families = vec![VkQueueFamilyProperties::default(); count as usize];
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, families.as_mut_ptr()) };
-    queries_supported(ctx.host_query_reset, ctx.timestamp_period_ns, &ctx.stamp_families, &families)
+    queries_supported(ctx.host_query_reset, ctx.properties.limits.timestamp_period, &ctx.stamp_families(), &ctx.queue_families)
         .expect("driver supports host query reset and 64-bit timestamps on stamped families");
 
     let pool_info = VkQueryPoolCreateInfo {
@@ -499,40 +495,15 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
     assert_eq!(free_count(&queries), 8, "reusable cmd must consume zero query chunks");
 
     let gate = make_timeline();
-    let cmd_submit = |cmd: VkCommandBuffer| ffi::VkCommandBufferSubmitInfo {
-        sType: ffi::VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        pNext: std::ptr::null(),
-        commandBuffer: cmd,
-        deviceMask: 0,
-    };
-    let sem_submit = |value: u64| ffi::VkSemaphoreSubmitInfo {
-        sType: ffi::VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        pNext: std::ptr::null(),
-        semaphore: gate,
-        value,
-        stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        deviceIndex: 0,
-    };
-    let submit_info = |waits: &[ffi::VkSemaphoreSubmitInfo],
-                       cmds: &[ffi::VkCommandBufferSubmitInfo],
-                       signals: &[ffi::VkSemaphoreSubmitInfo]| ffi::VkSubmitInfo2 {
-        sType: ffi::VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        pNext: std::ptr::null(),
-        flags: 0,
-        waitSemaphoreInfoCount: waits.len() as u32,
-        pWaitSemaphoreInfos: if waits.is_empty() { std::ptr::null() } else { waits.as_ptr() },
-        commandBufferInfoCount: cmds.len() as u32,
-        pCommandBufferInfos: cmds.as_ptr(),
-        signalSemaphoreInfoCount: signals.len() as u32,
-        pSignalSemaphoreInfos: signals.as_ptr(),
-    };
+    let cmd_submit = ffi::VkCommandBufferSubmitInfo::command;
+    let sem_submit = |value| ffi::VkSemaphoreSubmitInfo::point(gate, value);
     let reusable_info = [cmd_submit(reusable_cmd)];
     let wait1 = [sem_submit(1)];
     let sig2 = [sem_submit(2)];
     let sig3 = [sem_submit(3)];
-    gfx.submit2(ctx, &[submit_info(&wait1, &reusable_info, &sig2)], 0).expect("timeline-gated submit 1");
+    gfx.submit2(ctx, crate::vk::Submission { waits: &wait1, cmds: &reusable_info, signals: &sig2 }, 0).expect("timeline-gated submit 1");
     assert_eq!(queries.submitted(reusable_cmd, 100), None);
-    gfx.submit2(ctx, &[submit_info(&sig2, &reusable_info, &sig3)], 0).expect("timeline-gated submit 2");
+    gfx.submit2(ctx, crate::vk::Submission { waits: &sig2, cmds: &reusable_info, signals: &sig3 }, 0).expect("timeline-gated submit 2");
     assert_eq!(queries.submitted(reusable_cmd, 100), None);
     let host_sig = ffi::VkSemaphoreSignalInfo {
         sType: ffi::VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
@@ -567,7 +538,7 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
     }, cmd_submit);
     assert!(measured);
     let sig4 = [sem_submit(4)];
-    gfx.submit2(ctx, &[submit_info(&[], &dup_cmds, &sig4)], 0).expect("duplicate-in-one-submit");
+    gfx.submit2(ctx, crate::vk::Submission { waits: &[], cmds: &dup_cmds, signals: &sig4 }, 0).expect("duplicate-in-one-submit");
     wait_timeline(gate, 4);
     let ticks = unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<u64>(), 4) };
     assert!(ticks[0] != 0 && ticks.is_sorted(), "{ticks:?}");
@@ -578,12 +549,12 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
     let (unmeasured, measured) = copies.commands(&original, |_| only_one_tail.take(), cmd_submit);
     assert!(!measured);
     assert_eq!(unmeasured.iter().filter(|info| info.commandBuffer == reusable_cmd).count(), original.len());
-    gfx.submit2(ctx, &[submit_info(&[], &unmeasured, &[sem_submit(5)])], 0).expect("reset-only replay");
+    gfx.submit2(ctx, crate::vk::Submission { waits: &[], cmds: &unmeasured, signals: &[sem_submit(5)] }, 0).expect("reset-only replay");
     wait_timeline(gate, 5);
     assert!(!queries.read(first, count, &mut pairs), "unmeasured replays must also reset their slots");
     queries.retire(reusable_cmd);
     drop(copies);
-    ctx.destroy_buffer_alloc(buffer);
+    drop(buffer);
 
     // 2. Serial reuse after completion on a ONE_TIME_SUBMIT_BIT command buffer
     let begin_single = ffi::VkCommandBufferBeginInfo {
@@ -602,7 +573,7 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
         assert_eq!(unsafe { (ctx.dev.end_command_buffer)(single_cmd) }, ffi::VK_SUCCESS);
         let target_val = 6 + generation;
         let sig = [sem_submit(target_val)];
-        gfx.submit2(ctx, &[submit_info(&[], &single_info, &sig)], 0).expect("single-use submit");
+        gfx.submit2(ctx, crate::vk::Submission { waits: &[], cmds: &single_info, signals: &sig }, 0).expect("single-use submit");
         assert_eq!(queries.submitted(single_cmd, list_id), Some(Read::Host));
         wait_timeline(gate, target_val);
         let ticks = {
@@ -639,8 +610,8 @@ fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
         let fam_info = [cmd_submit(fam_cmd)];
         let sig_a = [sem_submit(10)];
         let sig_b = [sem_submit(11)];
-        q0.submit2(ctx, &[submit_info(&[], &fam_info, &sig_a)], 0).expect("same-family queue 0 submit");
-        q1.submit2(ctx, &[submit_info(&sig_a, &fam_info, &sig_b)], 0).expect("same-family queue 1 submit");
+        q0.submit2(ctx, crate::vk::Submission { waits: &[], cmds: &fam_info, signals: &sig_a }, 0).expect("same-family queue 0 submit");
+        q1.submit2(ctx, crate::vk::Submission { waits: &sig_a, cmds: &fam_info, signals: &sig_b }, 0).expect("same-family queue 1 submit");
         wait_timeline(gate, 11);
         queries.retire(fam_cmd);
         unsafe { (ctx.dev.destroy_command_pool)(ctx.device, fam_pool, std::ptr::null()) };

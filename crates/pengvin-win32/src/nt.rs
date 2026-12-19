@@ -6,6 +6,8 @@
 
 use std::ffi::c_void;
 
+use crate::fail;
+use crate::winerror::ERROR_MR_MID_NOT_FOUND;
 use crate::apc::IoApcRoutine;
 use crate::fs::{self, HANDLE, OVERLAPPED};
 
@@ -24,9 +26,6 @@ pub const STATUS_END_OF_FILE: NTSTATUS = status(0xC000_0011);
 pub const STATUS_ACCESS_DENIED: NTSTATUS = status(0xC000_0022);
 pub const STATUS_DISK_FULL: NTSTATUS = status(0xC000_007F);
 pub const STATUS_IO_DEVICE_ERROR: NTSTATUS = status(0xC000_0185);
-
-/// `ERROR_MR_MID_NOT_FOUND`: what Windows answers for a status it has no Win32 error for.
-const ERROR_MR_MID_NOT_FOUND: u32 = 317;
 
 /// (status, Win32 error), sorted by status.
 const DOS_ERRORS: &[(u32, u32)] = &[
@@ -233,8 +232,7 @@ pub unsafe extern "win64" fn NtReadFile(
         // `ReadFile` at the file's own position calls the end a read of nothing.
         // SAFETY: as above.
         if ok != 0 && length > 0 && unsafe { *count } == 0 {
-            fs::set_last_error(fs::ERROR_HANDLE_EOF);
-            return 0;
+            return fail(fs::ERROR_HANDLE_EOF, 0);
         }
         ok
     };

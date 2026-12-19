@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::d3d12x::sync;
 use crate::host_rt::gone::Holds;
 use crate::host_rt::kernels::{REMAP_ROW_LEFT, REMAP_ROW_RAM, REMAP_ROW_REACH_SHIFT, RemapStats};
-use crate::host_rt::pool::{OwnedAs, RemapTableBuf, RowUpdates, hash_remap_rows, remap_row};
+use crate::host_rt::pool::{OwnedAs, RemapTableBuf, RowUpdates, hash_remap_rows, probes, remap_row};
 use crate::host_rt::{range_contains, take_range};
 use crate::vk::ffi::VkCommandBuffer;
 
@@ -152,8 +152,7 @@ fn update_row(
         return true;
     }
     let mask = slots.len() - 1;
-    let start = crate::host_rt::types::hash_u64(va) as usize;
-    let Some(at) = (0..128).map(|i| (start + i) & mask).find(|&i| {
+    let Some(at) = probes(va, slots.len()).find(|&i| {
         let key = slots[i][0];
         key == 0 || key >= va
     }) else {
@@ -263,6 +262,17 @@ impl<S: Structure> FillCache<S> {
         self.visible
             .get(&va)
             .is_some_and(|r| r.structure.same_as(s))
+    }
+
+    fn built(&mut self, va: u64, s: &S, left: &mut BTreeMap<u64, S>, dead: &mut Vec<S>) {
+        if !self.has(va, s) {
+            self.install(va, s.clone(), left, dead);
+        }
+    }
+
+    fn unbuilt(&mut self, va: u64, left: &mut BTreeMap<u64, S>, dead: &mut Vec<S>) {
+        self.remove(&va);
+        dead.extend(left.remove(&va));
     }
 
     fn install(&mut self, va: u64, s: S, left: &mut BTreeMap<u64, S>, dead: &mut Vec<S>) {
@@ -421,10 +431,8 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         let recorded = self.tick();
         if turn != 0 {
             self.note(cmd, turn, Step::Built(va, s));
-            return recorded;
-        }
-        if !self.cache.has(va, &s) {
-            self.cache.install(va, s, &mut self.left, &mut self.dead);
+        } else {
+            self.cache.built(va, &s, &mut self.left, &mut self.dead);
         }
         recorded
     }
@@ -433,8 +441,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         if turn != 0 {
             return self.note(cmd, turn, Step::Unbuilt(va));
         }
-        self.cache.remove(&va);
-        self.dead.extend(self.left.remove(&va));
+        self.cache.unbuilt(va, &mut self.left, &mut self.dead);
     }
 
     pub(crate) fn freed(&mut self, start: u64, len: u64) -> u64 {
@@ -559,15 +566,8 @@ impl<S: Structure, T: Table> Ledger<S, T> {
             let mut running = None;
             for step in &r.steps {
                 match step {
-                    Step::Built(va, s) => {
-                        if !cache.has(*va, s) {
-                            cache.install(*va, s.clone(), left, dead);
-                        }
-                    }
-                    Step::Unbuilt(va) => {
-                        cache.remove(va);
-                        dead.extend(left.remove(va));
-                    }
+                    Step::Built(va, s) => cache.built(*va, s, left, dead),
+                    Step::Unbuilt(va) => cache.unbuilt(*va, left, dead),
                     Step::Tlas(tlas_va, table, at_recording) => {
                         match pending.iter_mut().find(|e| e.recorded == *at_recording) {
                             // Sent again while the card may still read the table: it stays as

@@ -247,6 +247,7 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
             tfe,
             lwe,
             cache,
+            ..
         } => {
             let addr = match addr.as_slice() {
                 [one] => one.to_string(),
@@ -448,7 +449,7 @@ pub(crate) fn buffer_format_is_unorm(format: u8) -> bool {
     BUFFER_FORMATS.get(usize::from(format)).is_some_and(|n| n.ends_with("_UNORM"))
 }
 
-const BUFFER_FORMATS: [&str; 78] = [
+pub(super) const BUFFER_FORMATS: [&str; 78] = [
     "INVALID",
     "8_UNORM",
     "8_SNORM",

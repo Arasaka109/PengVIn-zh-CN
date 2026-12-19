@@ -9,11 +9,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::vk::context::VkContext;
+use crate::vk::context::{VkBufferAlloc, VkContext};
 use crate::vk::ffi::*;
 
-use super::capture::{CapturedFrame, FileHeader};
-use super::{COLOUR, Generation, Generator, IDENTITY_CAMERA, Inputs, Mode, OwnImage, Shown, apply_switch, barrier, camera_matrices, image_barrier, switch};
+use super::capture::{CapturedFrame, FileHeader, readback_buffer};
+use super::{
+    COLOUR, Generation, Generator, IDENTITY_CAMERA, Inputs, Mode, OwnImage, Shown, apply_switch, barrier, buffer_region, camera_matrices,
+    image_barrier, switch,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackendSpec {
@@ -38,28 +41,23 @@ impl BackendSpec {
         Ok(Self { mode, multiplier })
     }
 
+    fn names(&self) -> (&'static str, &'static str) {
+        match self.mode {
+            Mode::Xefg => ("xefg", "XeFG"),
+            Mode::Full => ("dlssg", "DLSS-G Full"),
+            Mode::Lite => ("dlssg-lite", "DLSS-G Lite"),
+            Mode::Apex => ("apex-nr", "Apex NR"),
+            Mode::Fsr => ("fsr-mfg", "FSR MFG"),
+            Mode::Off => ("off", "Off"),
+        }
+    }
+
     pub fn label(&self) -> String {
-        let name = match self.mode {
-            Mode::Xefg => "xefg",
-            Mode::Full => "dlssg",
-            Mode::Lite => "dlssg-lite",
-            Mode::Apex => "apex-nr",
-            Mode::Fsr => "fsr-mfg",
-            Mode::Off => "off",
-        };
-        format!("{name}_{}x", self.multiplier)
+        format!("{}_{}x", self.names().0, self.multiplier)
     }
 
     pub fn display_name(&self) -> String {
-        let name = match self.mode {
-            Mode::Xefg => "XeFG",
-            Mode::Full => "DLSS-G Full",
-            Mode::Lite => "DLSS-G Lite",
-            Mode::Apex => "Apex NR",
-            Mode::Fsr => "FSR MFG",
-            Mode::Off => "Off",
-        };
-        format!("{name} {}x", self.multiplier)
+        format!("{} {}x", self.names().1, self.multiplier)
     }
 }
 
@@ -97,12 +95,26 @@ pub struct ReplayStep<'a> {
     pub gpu_ms: f64,
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
+#[derive(Default)]
+pub struct Quality {
+    count: usize,
+    psnr: f64,
+    ssim: f64,
+    mae: f64,
+}
+
+impl Quality {
+    pub fn compare(&mut self, a: &[u8], b: &[u8], [width, height]: [u32; 2]) {
+        let (psnr, mae) = image_metrics_rgba(a, b);
+        self.psnr += psnr;
+        self.ssim += image_ssim_rgba(a, b, width, height);
+        self.mae += mae;
+        self.count += 1;
     }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+
+    pub fn means(&self) -> [Option<f64>; 3] {
+        [self.psnr, self.ssim, self.mae].map(|sum| (self.count > 0).then(|| sum / self.count as f64))
+    }
 }
 
 /// Computes `(PSNR in dB, MAE in [0..255])` on RGB channels of two RGBA8 images.
@@ -228,290 +240,293 @@ pub fn run_backend(
     switch(spec.mode, shown, false);
     apply_switch();
     let mut g = Generator::new(ctx, 1).ok_or_else(|| format!("{} failed to initialize (check deps/setup)", spec.display_name()))?;
-    let n = spec.multiplier - 1;
-    if g.frames() < n {
-        let supported = g.frames() + 1;
-        g.destroy();
-        return Err(format!("{} requested, but this backend supports up to {supported}x in this build", spec.display_name()));
-    }
-    let w = header.width;
-    let h = header.height;
-    let rw = header.depth_size[0];
-    let rh = header.depth_size[1];
-    let mw = header.motion_size[0];
-    let mh = header.motion_size[1];
-    let transfer = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    let colour = VK_IMAGE_ASPECT_COLOR_BIT;
-
-    // Create dedicated replay images and staging/readback buffers.
-    let inputs = Arc::new(Inputs {
-        depth: OwnImage::new(ctx, [rw, rh], header.depth_format, transfer, header.depth_aspect, "replay depth")?,
-        motion: OwnImage::new(ctx, [mw, mh], header.motion_format, transfer, colour, "replay motion")?,
-        descriptions: [[0; 8]; 2],
-    });
-    let real = OwnImage::new(ctx, [w, h], header.color_format, transfer, colour, "replay real")?;
-    let generated_imgs: Vec<OwnImage> = (0..n)
-        .map(|_| OwnImage::new(ctx, [w, h], header.color_format, transfer, colour, "replay generated"))
-        .collect::<Result<_, _>>()?;
-    let targets: Vec<VkImage> = generated_imgs.iter().map(|i| i.image).collect();
-
-    let cb = header.color_bytes();
-    let db = header.depth_bytes();
-    let mb = header.motion_bytes();
-    let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    let host_cached = host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    let staging = ctx.create_buffer((cb + db + mb) as u64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, false).map_err(|e| e.to_string())?;
-    let readback = ctx
-        .create_buffer((n * cb) as u64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached, false)
-        .or_else(|_| ctx.create_buffer((n * cb) as u64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false))
-        .map_err(|e| e.to_string())?;
-
-    // Timestamp query pool for exact GPU timing of `Generator::record`.
-    let qp_info = VkQueryPoolCreateInfo {
-        sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        queryType: VK_QUERY_TYPE_TIMESTAMP,
-        queryCount: 2,
-        pipelineStatistics: 0,
-    };
-    let mut query_pool: VkQueryPool = VK_NULL_HANDLE;
-    // SAFETY: valid device and query pool create info.
-    let r = unsafe { (ctx.dev.create_query_pool)(ctx.device, &qp_info, std::ptr::null(), &mut query_pool) };
-    if r != VK_SUCCESS {
-        ctx.destroy_buffer_alloc(staging);
-        ctx.destroy_buffer_alloc(readback);
-        g.destroy();
-        return Err(format!("vkCreateQueryPool failed: {r}"));
-    }
-
-    let first_flags = frames.first().map_or(0, |f| f.meta.values.upscaler_flags);
-    let ready_res = g.ready([w, h], header.color_format, [rw, rh], first_flags, false);
-    let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
-    if let Err(why) = ready_res {
-        unsafe { (ctx.dev.destroy_query_pool)(ctx.device, query_pool, std::ptr::null()) };
-        ctx.destroy_buffer_alloc(staging);
-        ctx.destroy_buffer_alloc(readback);
-        g.destroy();
-        return Err(format!("{} feature creation failed: {why}", spec.display_name()));
-    }
-
-    let region = |offset: usize, aspect: VkFlags, size: [u32; 2]| VkBufferImageCopy2 {
-        sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-        pNext: std::ptr::null(),
-        bufferOffset: offset as u64,
-        bufferRowLength: 0,
-        bufferImageHeight: 0,
-        imageSubresource: VkImageSubresourceLayers { aspectMask: aspect, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 },
-        imageOffset: VkOffset3D::default(),
-        imageExtent: VkExtent3D { width: size[0], height: size[1], depth: 1 },
-    };
-
-    let mut gpu_ms_samples = Vec::new();
-    let mut gt_psnr_sum = 0.0;
-    let mut gt_ssim_sum = 0.0;
-    let mut gt_mae_sum = 0.0;
-    let mut gt_samples = 0usize;
-    let mut generated_total = 0usize;
-    let mut first_record = true;
-    let mut prev_prepare = None;
-    let aspect_ratio = w as f32 / h.max(1) as f32;
-
-    let indices: Vec<usize> = (0..frames.len()).step_by(stride).collect();
-    let mut step_err: Option<String> = None;
-
-    for (step, &cap_idx) in indices.iter().enumerate() {
-        let frame = &frames[cap_idx];
-        // SAFETY: staging buffer is host-visible and idle between submissions.
-        let dst = unsafe { std::slice::from_raw_parts_mut(staging.mapped, cb + db + mb) };
-        dst[..cb].copy_from_slice(&frame.color);
-        dst[cb..cb + db].copy_from_slice(&frame.depth);
-        dst[cb + db..cb + db + mb].copy_from_slice(&frame.motion);
-
-        let mut values = frame.meta.values;
-        if stride > 1 {
-            // Captured motion vectors span 1 title frame; when skipping `stride` frames between inputs
-            // (e.g. `stride == 2` for ground-truth 2x evaluation), scale motion to match the wider step.
-            values.motion_scale[0] *= stride as f32;
-            values.motion_scale[1] *= stride as f32;
+    let report = (|| -> Result<BackendReport, String> {
+        let n = spec.multiplier - 1;
+        if g.frames() < n {
+            return Err(format!("{} requested, but this backend supports up to {}x in this build", spec.display_name(), g.frames() + 1));
         }
-        let reset = step == 0;
-        let camera = if spec.mode == Mode::Xefg {
-            IDENTITY_CAMERA
-        } else {
-            camera_matrices(&values, prev_prepare.as_ref(), aspect_ratio)
-        };
-        prev_prepare = Some(values);
+        let [w, h] = [header.width, header.height];
+        let [rw, rh] = header.depth_size;
+        let [mw, mh] = header.motion_size;
+        let transfer = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        let colour = VK_IMAGE_ASPECT_COLOR_BIT;
 
-        let generation = Generation {
-            ready: (0, 0),
-            title_frame: frame.meta.title_frame,
-            inputs: Arc::clone(&inputs),
-            values,
-            camera,
-            reset,
-        };
-        let real_from = if first_record { VK_IMAGE_LAYOUT_UNDEFINED } else { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR };
-        first_record = false;
+        // Create dedicated replay images and staging/readback buffers.
+        let inputs = Arc::new(Inputs {
+            depth: OwnImage::new(ctx, [rw, rh], header.depth_format, transfer, header.depth_aspect, "replay depth")?,
+            motion: OwnImage::new(ctx, [mw, mh], header.motion_format, transfer, colour, "replay motion")?,
+            descriptions: [[0; 8]; 2],
+        });
+        let real = OwnImage::new(ctx, [w, h], header.color_format, transfer, colour, "replay real")?;
+        let generated_imgs: Vec<OwnImage> = (0..n)
+            .map(|_| OwnImage::new(ctx, [w, h], header.color_format, transfer, colour, "replay generated"))
+            .collect::<Result<_, _>>()?;
+        let targets: Vec<VkImage> = generated_imgs.iter().map(|i| i.image).collect();
 
-        let mut made = 0usize;
-        let submit = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-            let mut layouts: Vec<_> = [inputs.depth.to_general(), inputs.motion.to_general()].into_iter().flatten().collect();
-            layouts.push(image_barrier(real.image, COLOUR, real_from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
-            barrier(ctx, cmd, &layouts);
-            for (image, layout, r) in [
-                (real.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region(0, colour, [w, h])),
-                (inputs.depth.image, VK_IMAGE_LAYOUT_GENERAL, region(cb, header.depth_aspect, [rw, rh])),
-                (inputs.motion.image, VK_IMAGE_LAYOUT_GENERAL, region(cb + db, colour, [mw, mh])),
-            ] {
-                let info = VkCopyBufferToImageInfo2 {
-                    sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-                    pNext: std::ptr::null(),
-                    srcBuffer: staging.buffer,
-                    dstImage: image,
-                    dstImageLayout: layout,
-                    regionCount: 1,
-                    pRegions: &r,
-                };
-                // SAFETY: recording command buffer; staging and images are live.
-                unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &info) };
+        let (cb, db, mb) = (header.color_bytes(), header.depth_bytes(), header.motion_bytes());
+        let mut replay = Replay::new(
+            [(&real, cb), (&inputs.depth, db), (&inputs.motion, mb)],
+            Destination::Generated(&generated_imgs),
+            cb,
+        )?;
+
+        let first_flags = frames.first().map_or(0, |f| f.meta.values.upscaler_flags);
+        let ready_res = g.ready([w, h], header.color_format, [rw, rh], first_flags, false);
+        let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
+        ready_res.map_err(|why| format!("{} feature creation failed: {why}", spec.display_name()))?;
+
+        let mut quality = Quality::default();
+        let mut generated_total = 0usize;
+        let mut prev_prepare = None;
+        let aspect_ratio = w as f32 / h.max(1) as f32;
+
+        for (step, cap_idx) in (0..frames.len()).step_by(stride).enumerate() {
+            let frame = &frames[cap_idx];
+            let mut values = frame.meta.values;
+            if stride > 1 {
+                // Captured motion vectors span 1 title frame; when skipping `stride` frames between inputs
+                // (e.g. `stride == 2` for ground-truth 2x evaluation), scale motion to match the wider step.
+                values.motion_scale[0] *= stride as f32;
+                values.motion_scale[1] *= stride as f32;
             }
-            barrier(
-                ctx,
-                cmd,
-                &[
-                    image_barrier(real.image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-                    image_barrier(inputs.depth.image, inputs.depth.range(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
-                    image_barrier(inputs.motion.image, inputs.motion.range(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
-                ],
-            );
+            let reset = step == 0;
+            let camera = if spec.mode == Mode::Xefg {
+                IDENTITY_CAMERA
+            } else {
+                camera_matrices(&values, prev_prepare.as_ref(), aspect_ratio)
+            };
+            prev_prepare = Some(values);
 
-            // Timestamp bracket strictly around `g.record(...)`.
+            let generation = Generation {
+                ready: (0, 0),
+                title_frame: frame.meta.title_frame,
+                inputs: Arc::clone(&inputs),
+                values,
+                camera,
+                reset,
+            };
+            let planes = [frame.color.as_slice(), &frame.depth, &frame.motion];
+            let (all, gpu_ms) = replay.submit(step, planes, |cmd| {
+                let record_targets = if g.warming_up(&generation) { &[][..] } else { &targets };
+                g.record(cmd, 0, generation, real.image, record_targets, None)
+            })
+            .map_err(|why| format!("{} step {step} submission failed: {why}", spec.display_name()))?;
+            let gen_slices: Vec<_> = all.chunks_exact(cb).collect();
+            generated_total += gen_slices.len();
+
+            // Ground-truth comparison when `stride == spec.multiplier`:
+            // Feeding frames `0, S, 2S, ...` means step `s >= 1` interpolates between `S*(s-1)` and `S*s`,
+            // whose real ground-truth intermediates are captured frames `cap_idx - stride + 1 + k`.
+            let mut gt_slices = Vec::new();
+            if stride == spec.multiplier && step != 0 {
+                let between = &frames[cap_idx - stride + 1..cap_idx];
+                for (image, gt) in gen_slices.iter().zip(between) {
+                    quality.compare(image, &gt.color, [w, h]);
+                    gt_slices.push(gt.color.as_slice());
+                }
+            }
+
+            on_step(ReplayStep {
+                step,
+                capture_index: cap_idx,
+                real_rgba: &frame.color,
+                generated_rgba: &gen_slices,
+                ground_truth_rgba: &gt_slices,
+                gpu_ms,
+            })?;
+        }
+
+        let [gpu_ms_mean, gpu_ms_p50, gpu_ms_p95, gpu_ms_p99] = replay.times();
+        let [gt_psnr_db, gt_ssim, gt_mae] = quality.means();
+        Ok(BackendReport {
+            spec,
+            init_ms,
+            frames_evaluated: frames.len().div_ceil(stride),
+            generated_frames: generated_total,
+            gpu_ms_samples: std::mem::take(&mut replay.samples),
+            gpu_ms_mean,
+            gpu_ms_p50,
+            gpu_ms_p95,
+            gpu_ms_p99,
+            gt_psnr_db,
+            gt_ssim,
+            gt_mae,
+            gt_samples: quality.count,
+        })
+    })();
+    g.destroy();
+    report
+}
+
+#[derive(Clone, Copy)]
+pub enum Destination<'a> {
+    Upscaled(&'a OwnImage),
+    Generated(&'a [OwnImage]),
+}
+
+impl<'a> Destination<'a> {
+    fn images(self) -> &'a [OwnImage] {
+        match self {
+            Self::Upscaled(image) => std::slice::from_ref(image),
+            Self::Generated(images) => images,
+        }
+    }
+}
+
+pub struct Replay<'a> {
+    ctx: &'static VkContext,
+    input: [(&'a OwnImage, usize); 3],
+    destination: Destination<'a>,
+    output_bytes: usize,
+    samples: Vec<f64>,
+    upload: VkBufferAlloc,
+    readback: VkBufferAlloc,
+    pool: crate::vk::Timestamps,
+}
+
+impl<'a> Replay<'a> {
+    pub fn new(
+        input: [(&'a OwnImage, usize); 3],
+        destination: Destination<'a>,
+        output_bytes: usize,
+    ) -> Result<Self, String> {
+        let ctx = input[0].0.ctx;
+        for (image, bytes) in input.into_iter().chain(destination.images().iter().map(|i| (i, output_bytes))) {
+            let [w, h] = image.size;
+            let pixel = match (image.aspect, image.format) {
+                (VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R16G16B16A16_SFLOAT) => 8,
+                (VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_B8G8R8A8_UNORM
+                    | VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_B8G8R8A8_SRGB | VK_FORMAT_A2R10G10B10_UNORM_PACK32
+                    | VK_FORMAT_A2B10G10R10_UNORM_PACK32 | VK_FORMAT_B10G11R11_UFLOAT_PACK32
+                    | VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 | VK_FORMAT_R16G16_SFLOAT | VK_FORMAT_R32_SFLOAT) => 4,
+                (VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_D32_SFLOAT | VK_FORMAT_D32_SFLOAT_S8_UINT) => 4,
+                _ => return Err(format!("unsupported replay format {}", image.format)),
+            };
+            if !matches!(w, 1..=16384) || !matches!(h, 1..=16384) || bytes != w as usize * h as usize * pixel {
+                return Err("capture size does not match image format".into());
+            }
+        }
+        let bytes: usize = input.iter().map(|(_, len)| len).sum();
+        let output = output_bytes * destination.images().len();
+        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        Ok(Self {
+            ctx, input, destination, output_bytes,
+            samples: Vec::new(),
+            upload: ctx.create_buffer(bytes as u64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, false).map_err(|e| e.to_string())?,
+            readback: readback_buffer(ctx, output as u64).map_err(|e| e.to_string())?,
+            pool: crate::vk::Timestamps::new(ctx, 2).map_err(|e| e.to_string())?,
+        })
+    }
+
+    fn upload(&self, cmd: VkCommandBuffer, first: bool) {
+        let ctx = self.ctx;
+        let [(color, _), (depth, _), (motion, _)] = self.input;
+        let general = VK_IMAGE_LAYOUT_GENERAL;
+        let mut layouts: Vec<_> = [depth.to_general(), motion.to_general()].into_iter().flatten().collect();
+        let (copy, ready) = match self.destination {
+            Destination::Upscaled(output) => {
+                layouts.extend(color.to_general());
+                layouts.extend(output.to_general());
+                (general, general)
+            }
+            Destination::Generated(_) => {
+                let from = if first { VK_IMAGE_LAYOUT_UNDEFINED } else { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR };
+                layouts.push(image_barrier(color.image, COLOUR, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+                (VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+            }
+        };
+        if !layouts.is_empty() {
+            barrier(ctx, cmd, &layouts);
+        }
+        let mut offset = 0;
+        layouts.clear();
+        for ((image, bytes), (from, to)) in self.input.into_iter().zip([(copy, ready), (general, general), (general, general)]) {
+            let region = buffer_region(offset, image.aspect, image.size);
+            unsafe { ctx.buffer_to_image(cmd, self.upload.buffer, (image.image, from), &[region]) };
+            layouts.push(image_barrier(image.image, image.range(), from, to));
+            offset += bytes;
+        }
+        if let Destination::Upscaled(output) = self.destination {
+            layouts.push(image_barrier(output.image, output.range(), general, general));
+        }
+        barrier(ctx, cmd, &layouts);
+    }
+
+    fn download(&self, cmd: VkCommandBuffer, made: usize) {
+        let (from, to) = match self.destination {
+            Destination::Upscaled(_) => (VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
+            Destination::Generated(_) => (VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+        };
+        for (index, image) in self.destination.images()[..made].iter().enumerate() {
+            barrier(self.ctx, cmd, &[image_barrier(image.image, image.range(), from, to)]);
+            let region = buffer_region(index * self.output_bytes, image.aspect, image.size);
+            unsafe { self.ctx.image_to_buffer(cmd, (image.image, to), self.readback.buffer, &[region]) };
+        }
+        if matches!(self.destination, Destination::Generated(_)) {
+            barrier(self.ctx, cmd, &[]);
+        }
+    }
+
+    pub fn submit(
+        &mut self,
+        step: usize,
+        planes: [&[u8]; 3],
+        record: impl FnOnce(VkCommandBuffer) -> usize,
+    ) -> Result<(&[u8], f64), crate::vk::VkError> {
+        let ctx = self.ctx;
+        let query_pool = self.pool.raw;
+        let (staging, readback) = (&self.upload, &self.readback);
+        // SAFETY: staging buffer is host-visible and idle between submissions.
+        let dst = unsafe { std::slice::from_raw_parts_mut(staging.mapped, staging.size as usize) };
+        let mut offset = 0;
+        for ((_, bytes), source) in self.input.into_iter().zip(planes) {
+            if source.len() != bytes {
+                return Err(crate::vk::VkError::InvalidArgument("wrong replay plane size".into()));
+            }
+            dst[offset..offset + bytes].copy_from_slice(source);
+            offset += bytes;
+        }
+        let mut made = 0;
+        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            self.upload(cmd, step == 0);
             unsafe {
                 (ctx.dev.cmd_reset_query_pool)(cmd, query_pool, 0, 2);
                 (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, query_pool, 0);
             }
-            let record_targets = if g.warming_up(&generation) { &[][..] } else { &targets[..n] };
-            made = g.record(cmd, 0, generation, real.image, record_targets, None);
+            made = record(cmd);
             unsafe {
                 (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, query_pool, 1);
             }
-
-            for (k, &image) in targets[..made].iter().enumerate() {
-                barrier(ctx, cmd, &[image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)]);
-                let r = region(k * cb, colour, [w, h]);
-                let info = VkCopyImageToBufferInfo2 {
-                    sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                    pNext: std::ptr::null(),
-                    srcImage: image,
-                    srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    dstBuffer: readback.buffer,
-                    regionCount: 1,
-                    pRegions: &r,
-                };
-                unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &info) };
-            }
-            barrier(ctx, cmd, &[]);
+            self.download(cmd, made);
             Ok(())
-        });
-        if let Err(why) = submit {
-            step_err = Some(format!("{} step {step} submission failed: {why}", spec.display_name()));
-            break;
-        }
-
+        })?;
         let mut ts = [0u64; 2];
-        let qres = unsafe {
-            (ctx.dev.get_query_pool_results)(
-                ctx.device,
-                query_pool,
-                0,
-                2,
-                size_of::<[u64; 2]>(),
-                ts.as_mut_ptr().cast(),
-                size_of::<u64>() as u64,
-                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
-            )
-        };
+        let qres = self.pool.read(0, &mut ts, VK_QUERY_RESULT_WAIT_BIT);
         let gpu_ms = if qres == VK_SUCCESS && ts[1] >= ts[0] {
-            (ts[1] - ts[0]) as f64 * f64::from(ctx.timestamp_period_ns) / 1_000_000.0
+            (ts[1] - ts[0]) as f64 * f64::from(ctx.properties.limits.timestamp_period) / 1_000_000.0
         } else {
             0.0
         };
-        // Skip first 2 warmup/reset frames from steady-state GPU timing stats.
-        if step >= 2 && made > 0 {
-            gpu_ms_samples.push(gpu_ms);
-        }
-        generated_total += made;
-
         // SAFETY: submission finished; readback holds `made` RGBA8 frames.
-        let all = unsafe { std::slice::from_raw_parts(readback.mapped, n * cb) };
-        let gen_slices: Vec<&[u8]> = (0..made).map(|k| &all[k * cb..(k + 1) * cb]).collect();
-
-        // Ground-truth comparison when `stride == spec.multiplier`:
-        // Feeding frames `0, S, 2S, ...` means step `s >= 1` interpolates between `S*(s-1)` and `S*s`,
-        // whose real ground-truth intermediates are captured frames `cap_idx - stride + 1 + k`.
-        let mut gt_slices: Vec<&[u8]> = Vec::new();
-        if stride == spec.multiplier && step >= 1 && cap_idx >= stride {
-            for (k, gen_img) in gen_slices.iter().enumerate() {
-                let gt_idx = cap_idx - stride + 1 + k;
-                if let Some(gt_frame) = frames.get(gt_idx) {
-                    let (psnr, mae) = image_metrics_rgba(gen_img, &gt_frame.color);
-                    let ssim = image_ssim_rgba(gen_img, &gt_frame.color, w, h);
-                    gt_psnr_sum += psnr;
-                    gt_ssim_sum += ssim;
-                    gt_mae_sum += mae;
-                    gt_samples += 1;
-                    gt_slices.push(gt_frame.color.as_slice());
-                }
-            }
+        let all = unsafe { std::slice::from_raw_parts(readback.mapped, made * self.output_bytes) };
+        if step >= 2 && made > 0 {
+            self.samples.push(gpu_ms);
         }
-
-        if let Err(why) = on_step(ReplayStep {
-            step,
-            capture_index: cap_idx,
-            real_rgba: &frame.color,
-            generated_rgba: &gen_slices,
-            ground_truth_rgba: &gt_slices,
-            gpu_ms,
-        }) {
-            step_err = Some(why);
-            break;
-        }
+        Ok((all, gpu_ms))
     }
 
-    unsafe { (ctx.dev.destroy_query_pool)(ctx.device, query_pool, std::ptr::null()) };
-    ctx.destroy_buffer_alloc(staging);
-    ctx.destroy_buffer_alloc(readback);
-    g.destroy();
-
-    if let Some(why) = step_err {
-        return Err(why);
+    pub fn times(&self) -> [f64; 4] {
+        if self.samples.is_empty() {
+            return [0.0; 4];
+        }
+        let mean = self.samples.iter().sum::<f64>() / self.samples.len() as f64;
+        let mut sorted = self.samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        let percentile = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
+        [mean, percentile(0.50), percentile(0.95), percentile(0.99)]
     }
-
-    let mut sorted = gpu_ms_samples.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let mean = if gpu_ms_samples.is_empty() {
-        0.0
-    } else {
-        gpu_ms_samples.iter().sum::<f64>() / gpu_ms_samples.len() as f64
-    };
-
-    Ok(BackendReport {
-        spec,
-        init_ms,
-        frames_evaluated: indices.len(),
-        generated_frames: generated_total,
-        gpu_ms_samples,
-        gpu_ms_mean: mean,
-        gpu_ms_p50: percentile(&sorted, 0.50),
-        gpu_ms_p95: percentile(&sorted, 0.95),
-        gpu_ms_p99: percentile(&sorted, 0.99),
-        gt_psnr_db: (gt_samples > 0).then(|| gt_psnr_sum / gt_samples as f64),
-        gt_ssim: (gt_samples > 0).then(|| gt_ssim_sum / gt_samples as f64),
-        gt_mae: (gt_samples > 0).then(|| gt_mae_sum / gt_samples as f64),
-        gt_samples,
-    })
 }
+
 
 #[cfg(test)]
 mod tests {

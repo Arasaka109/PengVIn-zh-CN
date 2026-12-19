@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use pengvin_probe::Mutex;
 
 use crate::host_rt::types::{hash_u64, remap_table_cap_for};
-use crate::host_rt::kernels::{REMAP_ROW_LEFT, REMAP_STATS_WORDS, RemapStats};
+use crate::host_rt::kernels::{REMAP_PROBES, REMAP_ROW_LEFT, REMAP_STATS_WORDS, RemapStats};
 use crate::vk::context::{VkBufferAlloc, VkContext};
 use crate::vk::ffi::*;
 
@@ -27,56 +27,27 @@ pub const QUERY_SLAB_CAP: u32 = 256;
 const QUERY_RING_MAX_IDLE: usize = 2;
 
 #[track_caller]
-fn create_device_or_sysmem_buffer(
+fn on_card_or_system(
     ctx: &'static VkContext,
+    on_card: Result<VkBufferAlloc, crate::vk::VkError>,
     size: u64,
     usage: VkFlags,
     label: &str,
-) -> Result<VkBufferAlloc, String> {
-    match ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
-        Ok(buf) => Ok(buf),
-        Err(dev_err) => {
-            tracing::warn!(
-                label,
-                size,
-                err = %dev_err,
-                "host_rt: device-local allocation failed; falling back to system memory"
-            );
-            ctx.create_buffer(size, usage, 0, true)
-                .map_err(|sys_err| format!("{label} ({size}B): dev={dev_err}, sys={sys_err}"))
-        }
-    }
+) -> Result<(VkBufferAlloc, bool), String> {
+    let dev_err = match on_card {
+        Ok(buf) => return Ok((buf, true)),
+        Err(dev_err) => dev_err,
+    };
+    tracing::warn!(
+        label,
+        size,
+        err = %dev_err,
+        "host_rt: device-local allocation failed; falling back to system memory"
+    );
+    ctx.create_buffer(size, usage, 0, true)
+        .map(|buf| (buf, false))
+        .map_err(|sys_err| format!("{label} ({size}B): dev={dev_err}, sys={sys_err}"))
 }
-
-pub struct OwnedBuf {
-    ctx: &'static VkContext,
-    pub alloc: VkBufferAlloc,
-}
-
-impl OwnedBuf {
-    pub fn new(ctx: &'static VkContext, alloc: VkBufferAlloc) -> Self {
-        Self { ctx, alloc }
-    }
-}
-
-impl Drop for OwnedBuf {
-    fn drop(&mut self) {
-        let alloc = VkBufferAlloc {
-            buffer: std::mem::replace(&mut self.alloc.buffer, VK_NULL_HANDLE),
-            memory: std::mem::replace(&mut self.alloc.memory, VK_NULL_HANDLE),
-            size: self.alloc.size,
-            device_address: self.alloc.device_address,
-            mapped: std::mem::replace(&mut self.alloc.mapped, std::ptr::null_mut()),
-        };
-        if alloc.buffer != VK_NULL_HANDLE || alloc.memory != VK_NULL_HANDLE {
-            self.ctx.destroy_buffer_alloc(alloc);
-        }
-    }
-}
-
-// SAFETY: Managed explicitly with Vulkan command-buffer lifetime pinning.
-unsafe impl Send for OwnedBuf {}
-unsafe impl Sync for OwnedBuf {}
 
 struct AsSlab {
     id: u64,
@@ -91,7 +62,7 @@ struct AsSlabPoolInner {
     ram: bool,
     next_id: u64,
     slabs: Vec<AsSlab>,
-    large: VecDeque<(Instant, OwnedBuf)>,
+    large: VecDeque<(Instant, VkBufferAlloc)>,
     total_slab_bytes: u64,
 }
 
@@ -110,7 +81,7 @@ enum AsBacking {
     Dedicated {
         ram: bool,
         pool: Arc<Mutex<AsSlabPoolInner>>,
-        buf: Option<OwnedBuf>,
+        buf: Option<VkBufferAlloc>,
     },
 }
 
@@ -126,7 +97,7 @@ impl AsBacking {
         match self {
             Self::InPlace | Self::Block { .. } => (VK_NULL_HANDLE, 0),
             Self::Slab { buffer, offset, .. } => (*buffer, *offset),
-            Self::Dedicated { buf, .. } => (buf.as_ref().unwrap().alloc.buffer, 0),
+            Self::Dedicated { buf, .. } => (buf.as_ref().unwrap().buffer, 0),
         }
     }
 }
@@ -151,16 +122,16 @@ impl Drop for AsBacking {
                 let Some(buf) = buf.take() else {
                     return;
                 };
-                if buf.alloc.size > AS_SPARE_BYTES {
+                if buf.size > AS_SPARE_BYTES {
                     return;
                 }
                 let mut inner = pool.lock().unwrap_or_else(|e| e.into_inner());
                 inner.large.push_back((Instant::now(), buf));
-                let mut total = inner.large.iter().map(|(_, b)| b.alloc.size).sum::<u64>();
+                let mut total = inner.large.iter().map(|(_, b)| b.size).sum::<u64>();
                 let mut gone = Vec::new();
                 while total > AS_SPARE_BYTES {
                     let (_, old) = inner.large.pop_front().unwrap();
-                    total -= old.alloc.size;
+                    total -= old.size;
                     gone.push(old);
                 }
                 drop(inner);
@@ -175,7 +146,8 @@ impl AsSlabPoolInner {
     fn create(ctx: &'static VkContext, ram: bool, size: u64, label: &str) -> Result<VkBufferAlloc, String> {
         let usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
         if !ram {
-            return create_device_or_sysmem_buffer(ctx, size, usage, label);
+            let on_card = ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+            return on_card_or_system(ctx, on_card, size, usage, label).map(|(buf, _)| buf);
         }
         ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true)
             .map_err(|e| format!("{label} in RAM ({size}B): {e}"))
@@ -190,8 +162,8 @@ impl AsSlabPoolInner {
                 .large
                 .iter()
                 .enumerate()
-                .filter(|(_, (_, b))| b.alloc.size >= alloc_size)
-                .min_by_key(|(_, (_, b))| b.alloc.size)
+                .filter(|(_, (_, b))| b.size >= alloc_size)
+                .min_by_key(|(_, (_, b))| b.size)
                 .map(|(i, _)| i);
             let spare = best.and_then(|i| inner.large.remove(i));
             drop(inner);
@@ -206,7 +178,7 @@ impl AsSlabPoolInner {
                         "ray tracing: large structure bytes allocated",
                         alloc_size
                     );
-                    OwnedBuf::new(ctx, made)
+                    made
                 }
             };
             return Ok(AsBacking::Dedicated {
@@ -280,7 +252,7 @@ impl AsSlabPoolInner {
         })
     }
 
-    fn free_slice(&mut self, slab_id: u64, offset: u64, size: u64) -> Option<OwnedBuf> {
+    fn free_slice(&mut self, slab_id: u64, offset: u64, size: u64) -> Option<VkBufferAlloc> {
         let si = self.slabs.iter().position(|s| s.id == slab_id)?;
         let slab = &mut self.slabs[si];
         slab.used_bytes = slab.used_bytes.saturating_sub(size);
@@ -312,21 +284,10 @@ impl AsSlabPoolInner {
             if empty_count > 1 {
                 let dead = self.slabs.swap_remove(si);
                 self.total_slab_bytes = self.total_slab_bytes.saturating_sub(dead.buf.size);
-                return Some(OwnedBuf::new(self.ctx, dead.buf));
+                return Some(dead.buf);
             }
         }
         None
-    }
-}
-
-impl Drop for AsSlabPoolInner {
-    fn drop(&mut self) {
-        for slab in self.slabs.drain(..) {
-            if slab.buf.buffer != VK_NULL_HANDLE {
-                self.ctx.destroy_buffer_alloc(slab.buf);
-            }
-        }
-        self.total_slab_bytes = 0;
     }
 }
 
@@ -428,7 +389,7 @@ pub fn create_as_in_place(
     as_type: u32,
     size: u64,
 ) -> Result<OwnedAs, String> {
-    create_as_on(ctx, buffer, offset, as_type, size, AsBacking::InPlace)
+    create_as_on(ctx, as_type, size, |_| Ok((buffer, offset, AsBacking::InPlace)))
 }
 
 pub(crate) fn create_as_in_block(
@@ -438,58 +399,7 @@ pub(crate) fn create_as_in_block(
     as_type: u32,
     size: u64,
 ) -> Result<OwnedAs, String> {
-    create_as_on(ctx, block.buffer, offset, as_type, size, AsBacking::Block { _held: Arc::clone(block) })
-}
-
-fn create_as_on(
-    ctx: &'static VkContext,
-    buffer: VkBuffer,
-    offset: u64,
-    as_type: u32,
-    size: u64,
-    backing: AsBacking,
-) -> Result<OwnedAs, String> {
-    let create_as = ctx
-        .dev
-        .create_acceleration_structure_khr
-        .ok_or("missing vkCreateAccelerationStructureKHR")?;
-    let get_addr = ctx
-        .dev
-        .get_acceleration_structure_device_address_khr
-        .ok_or("missing vkGetAccelerationStructureDeviceAddressKHR")?;
-
-    let alloc_size = size.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
-    let info = VkAccelerationStructureCreateInfoKHR {
-        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-        pNext: std::ptr::null(),
-        createFlags: 0,
-        buffer,
-        offset,
-        size: alloc_size,
-        r#type: as_type,
-        deviceAddress: 0,
-    };
-    let mut handle = VK_NULL_HANDLE;
-    let res = unsafe { create_as(ctx.device, &info, std::ptr::null(), &mut handle) };
-    if res != VK_SUCCESS || handle == VK_NULL_HANDLE {
-        return Err(format!("vkCreateAccelerationStructureKHR(in-place) failed ({res})"));
-    }
-    let addr_info = VkAccelerationStructureDeviceAddressInfoKHR {
-        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-        pNext: std::ptr::null(),
-        accelerationStructure: handle,
-    };
-    let bda = unsafe { get_addr(ctx.device, &addr_info) };
-    Ok(OwnedAs {
-        layout: super::UpdateLayout::Fixed,
-        ctx,
-        handle,
-        bda,
-        size: alloc_size,
-        _backing: backing,
-        reach: std::sync::atomic::AtomicU8::new(0),
-        _hud_usage: None,
-    })
+    create_as_on(ctx, as_type, size, |_| Ok((block.buffer, offset, AsBacking::Block { _held: Arc::clone(block) })))
 }
 
 pub fn create_as_in_pool(
@@ -498,6 +408,19 @@ pub fn create_as_in_pool(
     as_type: u32,
     size: u64,
 ) -> Result<OwnedAs, String> {
+    create_as_on(ctx, as_type, size, |alloc_size| {
+        let backing = AsSlabPoolInner::alloc_slice(&pool.0, alloc_size)?;
+        let (buffer, offset) = backing.buffer_and_offset();
+        Ok((buffer, offset, backing))
+    })
+}
+
+fn create_as_on(
+    ctx: &'static VkContext,
+    as_type: u32,
+    size: u64,
+    place: impl FnOnce(u64) -> Result<(VkBuffer, u64, AsBacking), String>,
+) -> Result<OwnedAs, String> {
     let create_as = ctx
         .dev
         .create_acceleration_structure_khr
@@ -508,9 +431,8 @@ pub fn create_as_in_pool(
         .ok_or("missing vkGetAccelerationStructureDeviceAddressKHR")?;
 
     let alloc_size = size.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
-    let backing = AsSlabPoolInner::alloc_slice(&pool.0, alloc_size)?;
-    let on_card = backing.in_ram() != Some(true);
-    let (buffer, offset) = backing.buffer_and_offset();
+    let (buffer, offset, backing) = place(alloc_size)?;
+    let pooled = backing.in_ram();
     let info = VkAccelerationStructureCreateInfoKHR {
         sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
         pNext: std::ptr::null(),
@@ -524,7 +446,8 @@ pub fn create_as_in_pool(
     let mut handle = VK_NULL_HANDLE;
     let res = unsafe { create_as(ctx.device, &info, std::ptr::null(), &mut handle) };
     if res != VK_SUCCESS || handle == VK_NULL_HANDLE {
-        return Err(format!("vkCreateAccelerationStructureKHR failed ({res})"));
+        let at = if pooled.is_none() { "(in-place)" } else { "" };
+        return Err(format!("vkCreateAccelerationStructureKHR{at} failed ({res})"));
     }
     let addr_info = VkAccelerationStructureDeviceAddressInfoKHR {
         sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
@@ -540,12 +463,12 @@ pub fn create_as_in_pool(
         size: alloc_size,
         _backing: backing,
         reach: std::sync::atomic::AtomicU8::new(0),
-        _hud_usage: on_card.then(|| crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
+        _hud_usage: (pooled == Some(false)).then(|| crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
     })
 }
 
 struct Chunk {
-    buf: Arc<OwnedBuf>,
+    buf: Arc<VkBufferAlloc>,
     reusable: bool,
     since: Instant,
 }
@@ -556,7 +479,7 @@ impl Chunk {
     }
 
     fn bytes(&self) -> u64 {
-        self.buf.alloc.size
+        self.buf.size
     }
 }
 
@@ -612,18 +535,16 @@ impl DeviceRing {
 
     pub(super) fn alloc_pinned(&mut self, bytes: u64, pinned: &mut PinnedResources) -> Result<u64, String> {
         let (va, buf) = self.reserve(bytes, 16)?;
-        if pinned.buffers.last().is_none_or(|last| !Arc::ptr_eq(last, buf)) {
-            pinned.buffers.push(Arc::clone(buf));
-        }
+        pinned.push_buf(Arc::clone(buf));
         Ok(va)
     }
 
-    pub fn alloc(&mut self, bytes: u64, align: u64) -> Result<(u64, Arc<OwnedBuf>), String> {
+    pub fn alloc(&mut self, bytes: u64, align: u64) -> Result<(u64, Arc<VkBufferAlloc>), String> {
         let (va, buf) = self.reserve(bytes, align)?;
         Ok((va, Arc::clone(buf)))
     }
 
-    fn reserve(&mut self, bytes: u64, align: u64) -> Result<(u64, &Arc<OwnedBuf>), String> {
+    fn reserve(&mut self, bytes: u64, align: u64) -> Result<(u64, &Arc<VkBufferAlloc>), String> {
         let align = align.max(16);
         let bytes = bytes.max(16);
         let aligned = self.offset.next_multiple_of(align);
@@ -635,7 +556,7 @@ impl DeviceRing {
         };
         self.offset = offset + bytes;
         let buf = &self.current.as_ref().unwrap().buf;
-        Ok((buf.alloc.device_address + offset, buf))
+        Ok((buf.device_address + offset, buf))
     }
 
     fn grow(&mut self, bytes: u64) -> Result<(), String> {
@@ -656,7 +577,7 @@ impl DeviceRing {
     }
 
     pub(super) fn buffers(&self) -> impl Iterator<Item = (&'static str, &VkBufferAlloc)> {
-        self.current.iter().chain(&self.spares).map(|chunk| (self.label, &chunk.buf.alloc))
+        self.current.iter().chain(&self.spares).map(|chunk| (self.label, chunk.buf.as_ref()))
     }
 
     pub fn stats(&self) -> RingStats {
@@ -690,7 +611,7 @@ impl DeviceRing {
             }
             now.duration_since(chunk.since) >= keep
         }).map(|chunk| chunk.buf));
-        self.gave_back(gone.iter().map(|b| b.alloc.size).sum(), gone.len());
+        self.gave_back(gone.iter().map(|b| b.size).sum(), gone.len());
         if !gone.is_empty() {
             crate::d3d12x::sync::retire_submitted(gone);
         }
@@ -761,47 +682,33 @@ impl DeviceRing {
             made => made,
         };
         let (alloc, reusable) = match made {
-            Ok(alloc) => (alloc, true),
             Err(err) if self.upload => return Err(format!("{} ({need}B): {err}", self.label)),
-            Err(dev_err) => {
-                tracing::warn!(
-                    label = self.label,
-                    size = need,
-                    err = %dev_err,
-                    "host_rt: device-local allocation failed; falling back to system memory"
-                );
-                let alloc = self
-                    .ctx
-                    .create_buffer(need, self.usage, 0, true)
-                    .map_err(|sys_err| format!("{} ({need}B): dev={dev_err}, sys={sys_err}", self.label))?;
-                self.stats.off_card += 1;
-                (alloc, false)
-            }
+            made => on_card_or_system(self.ctx, made, need, self.usage, self.label)?,
         };
+        self.stats.off_card += u64::from(!reusable);
         self.stats.made += 1;
         self.stats.bytes += alloc.size;
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.stats.bytes);
-        Ok(Chunk { buf: Arc::new(OwnedBuf::new(self.ctx, alloc)), reusable, since: Instant::now() })
+        Ok(Chunk { buf: Arc::new(alloc), reusable, since: Instant::now() })
     }
 }
 
 #[derive(Clone)]
 pub struct CompactedSizeSlot {
-    pub buf: Arc<OwnedBuf>,
+    pub buf: Arc<VkBufferAlloc>,
     pub offset: u64,
 }
 
 impl CompactedSizeSlot {
     /// Reads the GPU-written 64-bit compacted size from coherent host memory (0 if not ready).
     pub fn read_size(&self) -> u64 {
-        if self.buf.alloc.mapped.is_null() || self.offset + 8 > self.buf.alloc.size {
+        if self.buf.mapped.is_null() || self.offset + 8 > self.buf.size {
             return 0;
         }
         unsafe {
             std::ptr::read_volatile(
                 self.buf
-                    .alloc
-                    .mapped
+                .mapped
                     .add(self.offset as usize)
                     .cast::<u64>(),
             )
@@ -810,18 +717,18 @@ impl CompactedSizeSlot {
 
     pub fn read_bytes<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
         let start = self.offset + at;
-        if self.buf.alloc.mapped.is_null() || start + N as u64 > self.buf.alloc.size {
+        if self.buf.mapped.is_null() || start + N as u64 > self.buf.size {
             return None;
         }
         let mut out = [0u8; N];
-        unsafe { std::ptr::copy_nonoverlapping(self.buf.alloc.mapped.add(start as usize), out.as_mut_ptr(), N) };
+        unsafe { std::ptr::copy_nonoverlapping(self.buf.mapped.add(start as usize), out.as_mut_ptr(), N) };
         Some(out)
     }
 }
 
 pub struct CompactedSizeRing {
     ctx: &'static VkContext,
-    current: Option<Arc<OwnedBuf>>,
+    current: Option<Arc<VkBufferAlloc>>,
     offset: u64,
 }
 
@@ -834,25 +741,20 @@ impl CompactedSizeRing {
         }
     }
 
-    pub fn alloc(&mut self) -> Result<(CompactedSizeSlot, Option<Arc<OwnedBuf>>), String> {
-        let (buf, offset, retired) = self.alloc_batch(1)?;
-        Ok((CompactedSizeSlot { buf, offset }, retired))
-    }
-
     pub fn alloc_batch(
         &mut self,
         count: usize,
-    ) -> Result<(Arc<OwnedBuf>, u64, Option<Arc<OwnedBuf>>), String> {
+    ) -> Result<(Arc<VkBufferAlloc>, u64, Option<Arc<VkBufferAlloc>>), String> {
         let bytes = (count as u64)
             .checked_mul(8)
             .filter(|&b| b > 0)
             .ok_or_else(|| format!("invalid compacted-size batch count {count}"))?;
         let aligned = self.offset.next_multiple_of(8);
         if let Some(cur) = &self.current
-            && aligned.saturating_add(bytes) <= cur.alloc.size
+            && aligned.saturating_add(bytes) <= cur.size
         {
             unsafe {
-                std::ptr::write_bytes(cur.alloc.mapped.add(aligned as usize), 0, bytes as usize);
+                std::ptr::write_bytes(cur.mapped.add(aligned as usize), 0, bytes as usize);
             }
             self.offset = aligned + bytes;
             return Ok((Arc::clone(cur), aligned, None));
@@ -871,7 +773,7 @@ impl CompactedSizeRing {
             )
             .map_err(|e| format!("host_rt compacted-size ring: {e}"))?;
         unsafe { std::ptr::write_bytes(alloc.mapped, 0, alloc.size as usize) };
-        let next = Arc::new(OwnedBuf::new(self.ctx, alloc));
+        let next = Arc::new(alloc);
         let retired = self.current.replace(Arc::clone(&next));
         self.offset = bytes;
         Ok((next, 0, retired))
@@ -950,7 +852,7 @@ impl RowUpdates {
 #[derive(Clone)]
 pub struct RemapTableBuf {
     uploaded: Arc<Mutex<UploadedRows>>,
-    pub buf: Arc<OwnedBuf>,
+    pub buf: Arc<VkBufferAlloc>,
     pub cap: u32,
     pub stats_offset: u64,
 }
@@ -970,7 +872,7 @@ impl RemapTableBuf {
             .map_err(|e| format!("host_rt BLAS address table ({total_bytes}B): {e}"))?;
         unsafe { std::ptr::write_bytes(alloc.mapped, 0, total_bytes as usize) };
         Ok(Self {
-            buf: Arc::new(OwnedBuf::new(ctx, alloc)),
+            buf: Arc::new(alloc),
             cap,
             stats_offset: table_bytes,
             uploaded: Default::default(),
@@ -993,7 +895,7 @@ impl RemapTableBuf {
 
     /// Streams a pre-hashed table into the mapped buffer and zeroes the stats tail; never reads the mapped (WC) memory.
     pub(super) fn write_hashed(&self, slots: &[[u64; 2]], updates: &RowUpdates) {
-        let mapped = self.buf.alloc.mapped;
+        let mapped = self.buf.mapped;
         if mapped.is_null() {
             return;
         }
@@ -1018,23 +920,22 @@ impl RemapTableBuf {
     }
 
     pub fn table_va(&self) -> u64 {
-        self.buf.alloc.device_address
+        self.buf.device_address
     }
 
     pub fn stats_va(&self) -> u64 {
-        self.buf.alloc.device_address + self.stats_offset
+        self.buf.device_address + self.stats_offset
     }
 
     /// The stats tail as the card left it; meaningful only once every command buffer that ran the instance pass over it has finished.
     pub fn read_stats(&self) -> RemapStats {
-        if self.buf.alloc.mapped.is_null() {
+        if self.buf.mapped.is_null() {
             return RemapStats::default();
         }
         let mut words = [0u32; REMAP_STATS_WORDS];
         unsafe {
             let ptr = self
                 .buf
-                .alloc
                 .mapped
                 .add(self.stats_offset as usize)
                 .cast::<u32>();
@@ -1046,18 +947,21 @@ impl RemapTableBuf {
     }
 }
 
+pub(crate) fn probes(va: u64, slots: usize) -> impl Iterator<Item = usize> {
+    debug_assert!(slots.is_power_of_two());
+    let mask = (slots as u32).wrapping_sub(1);
+    let base = hash_u64(va);
+    (0..REMAP_PROBES).map(move |step| (base.wrapping_add(step) & mask) as usize)
+}
+
 pub fn hash_remap_rows(slots: &mut [[u64; 2]], rows: impl Iterator<Item = (u64, u64)>) -> usize {
-    debug_assert!(slots.len().is_power_of_two());
-    let mask = (slots.len() as u32) - 1;
     let mut unplaced = 0;
     for (console_va, bda) in rows {
         if console_va == 0 {
             continue;
         }
         debug_assert_eq!(bda & REMAP_ROW_LEFT, 0, "a structure address {bda:#x} that is not 256-byte aligned");
-        let base = hash_u64(console_va);
-        let placed = (0..128u32).any(|step| {
-            let slot = (base.wrapping_add(step) & mask) as usize;
+        let placed = probes(console_va, slots.len()).any(|slot| {
             let free = slots[slot][0] == 0 || slots[slot][0] == console_va;
             if free {
                 slots[slot] = [console_va, bda];
@@ -1070,10 +974,10 @@ pub fn hash_remap_rows(slots: &mut [[u64; 2]], rows: impl Iterator<Item = (u64, 
 }
 
 pub fn remap_row(slots: &[[u64; 2]], console_va: u64) -> Option<usize> {
-    let mask = (slots.len() as u32).checked_sub(1)?;
-    let base = hash_u64(console_va);
-    (0..128u32)
-        .map(|step| (base.wrapping_add(step) & mask) as usize)
+    if slots.is_empty() {
+        return None;
+    }
+    probes(console_va, slots.len())
         .take_while(|&slot| slots[slot][0] != 0)
         .find(|&slot| slots[slot][0] == console_va)
 }
@@ -1257,7 +1161,7 @@ pub struct Tlas {
 #[derive(Default)]
 pub struct PinnedResources {
     pub accel_structs: Vec<Arc<OwnedAs>>,
-    pub buffers: Vec<Arc<OwnedBuf>>,
+    pub buffers: Vec<Arc<VkBufferAlloc>>,
     pub query_slabs: Vec<Arc<QuerySlab>>,
 }
 
@@ -1266,7 +1170,7 @@ impl PinnedResources {
         self.accel_structs.push(obj);
     }
 
-    pub fn push_buf(&mut self, buf: Arc<OwnedBuf>) {
+    pub fn push_buf(&mut self, buf: Arc<VkBufferAlloc>) {
         if self.buffers.last().is_none_or(|last| !Arc::ptr_eq(last, &buf)) {
             self.buffers.push(buf);
         }
@@ -1289,32 +1193,18 @@ impl PinnedResources {
 
 #[derive(Default)]
 pub struct Retirement {
-    retired_bufs: VecDeque<(u64, Arc<OwnedBuf>)>,
-    retired_blocks: VecDeque<(u64, Arc<crate::host_rt::blocks::BlockBuf>)>,
+    retired: VecDeque<(u64, Arc<dyn std::any::Any + Send + Sync>)>,
 }
 
 impl Retirement {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn retire_buf(&mut self, sub: u64, buf: Arc<OwnedBuf>) {
-        self.retired_bufs.push_back((sub, buf));
-    }
-
-    /// A block the title gave back: command lists in flight may still name its buffer.
-    pub(crate) fn retire_block(&mut self, sub: u64, block: Arc<crate::host_rt::blocks::BlockBuf>) {
-        self.retired_blocks.push_back((sub, block));
+    pub(crate) fn retire(&mut self, sub: u64, held: Arc<dyn std::any::Any + Send + Sync>) {
+        self.retired.push_back((sub, held));
     }
 
     pub fn gc(&mut self, sub: u64) {
-        fn done<T>(queue: &mut VecDeque<(u64, T)>, sub: u64) {
-            while queue.front().is_some_and(|(s, _)| sub.saturating_sub(*s) >= RETIRE_LAG_SUBS) {
-                queue.pop_front();
-            }
+        while self.retired.front().is_some_and(|(s, _)| sub.saturating_sub(*s) >= RETIRE_LAG_SUBS) {
+            self.retired.pop_front();
         }
-        done(&mut self.retired_blocks, sub);
-        done(&mut self.retired_bufs, sub);
     }
 }
 

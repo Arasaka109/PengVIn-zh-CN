@@ -67,35 +67,12 @@ impl Input {
                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
             );
-            let region = VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: null(),
-                bufferOffset: 0,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers {
-                    aspectMask: aspect,
-                    mipLevel: mip,
-                    baseArrayLayer: 0,
-                    layerCount: 1,
-                },
-                imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                imageExtent: VkExtent3D {
-                    width,
-                    height,
-                    depth: 1,
-                },
-            };
-            let copy = VkCopyBufferToImageInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-                pNext: null(),
-                srcBuffer: buf.buffer,
-                dstImage: image.image,
-                dstImageLayout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                regionCount: 1,
-                pRegions: &region,
-            };
-            unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &copy) };
+            let region = VkBufferImageCopy2::packed(
+                0,
+                VkImageSubresourceLayers::single(aspect, mip, 0),
+                [width, height, 1],
+            );
+            unsafe { ctx.buffer_to_image(cmd, buf.buffer, (image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), &[region]) };
             cmd_transition_image(
                 ctx,
                 cmd,
@@ -111,7 +88,6 @@ impl Input {
             Ok(())
         })
         .unwrap();
-        ctx.destroy_buffer_alloc(buf);
         // Depth and stencil use different aspects of D32S8. Keep the
         // integer green swizzle for both stencil and R8_UINT mask.
         let view = if green || ds || mip > 0 {
@@ -160,13 +136,15 @@ impl Input {
         };
         Self { ctx, image, view }
     }
-    pub fn descriptor(&self) -> [u32; 8] {
-        let v = if self.view != VK_NULL_HANDLE {
+    pub fn view(&self) -> VkImageView {
+        if self.view != VK_NULL_HANDLE {
             self.view
         } else {
             self.image.default_view
-        };
-        let host = self.ctx.sampled_image_tsharp(v, VK_IMAGE_LAYOUT_GENERAL);
+        }
+    }
+    pub fn descriptor(&self) -> [u32; 8] {
+        let host = self.ctx.sampled_image_tsharp(self.view(), VK_IMAGE_LAYOUT_GENERAL);
         let m = self.image.desc.mip_levels - 1;
         if self.ctx.host().shader_target().unwrap().gfx == pengvin_shader::HostGfx::Gfx12 {
             assert_eq!(host[1] >> 25 & 31, m);
@@ -248,7 +226,21 @@ const WRITES: [(u32, u32); 11] = [
     (0x320, 42),
     (0x340, 57),
 ];
-pub fn inputs(r: &Runner, c: Case, d: &mut [u32], mip: u32) -> Vec<Input> {
+pub trait Bind {
+    fn read(&mut self, input: &Input, dxgi: u32) -> [u32; 8];
+    fn written(&mut self, ctx: &'static VkContext, image: &NativeImage, dxgi: u32) -> [u32; 8];
+}
+#[derive(Clone)]
+pub struct Host;
+impl Bind for Host {
+    fn read(&mut self, input: &Input, _: u32) -> [u32; 8] {
+        input.descriptor()
+    }
+    fn written(&mut self, ctx: &'static VkContext, image: &NativeImage, _: u32) -> [u32; 8] {
+        ctx.storage_image_tsharp(image.default_view, VK_IMAGE_LAYOUT_GENERAL)
+    }
+}
+pub fn inputs(r: &Runner, c: Case, d: &mut [u32], mip: u32, bind: &mut impl Bind) -> Vec<Input> {
     let ctx = r.context();
     let mut images = vec![];
     for (off, fmt) in READS {
@@ -256,7 +248,7 @@ pub fn inputs(r: &Runner, c: Case, d: &mut [u32], mip: u32) -> Vec<Input> {
         let pixels = c.data(off, fmt);
         let image = Input::new(ctx, fmt, w, h, &pixels, matches!(off, 0x740 | 0x100), mip);
         let base = if off >= 0x700 { SCENE } else { PASS };
-        let desc = image.descriptor();
+        let desc = bind.read(&image, fmt);
         let loc = (base + off as usize) / 4;
         d[loc..loc + 8].copy_from_slice(&desc);
         images.push(image);
@@ -269,7 +261,7 @@ pub struct Out {
     pub bytes: usize,
     pub fill: u8,
 }
-pub fn outputs(r: &Runner, c: Case, d: &mut [u32], guard: bool) -> Vec<Out> {
+pub fn outputs(r: &Runner, c: Case, d: &mut [u32], guard: bool, bind: &mut impl Bind) -> Vec<Out> {
     let ctx = r.context();
     let mut images = vec![];
     for (off, mut fmt) in WRITES {
@@ -307,8 +299,7 @@ pub fn outputs(r: &Runner, c: Case, d: &mut [u32], guard: bool) -> Vec<Out> {
         let img = r
             .written(desc, &vec![fill; ww as usize * hh as usize * bytes])
             .unwrap();
-        let host = ctx.storage_image_tsharp(img.default_view, VK_IMAGE_LAYOUT_GENERAL);
-        let desc = host;
+        let desc = bind.written(ctx, &img, fmt);
         d[loc..][..8].copy_from_slice(&desc);
         images.push(Out {
             img,

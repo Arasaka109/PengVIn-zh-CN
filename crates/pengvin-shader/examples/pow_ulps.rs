@@ -1,4 +1,5 @@
-use pengvin_shader::gfx10::exec::{APPROX, EXEC, Host, Machine, OPAQUE, Program, Wave};
+use pengvin_shader::gfx10::exec::{APPROX, EXEC, Machine, OPAQUE, Program, Wave};
+use pengvin_shader::harness::NoMemory;
 use pengvin_shader::harness::asm::{Arg, Mods, assemble, program};
 
 const USAGE: &str = "pow_ulps [RANGE] [FLOAT_MODE]: how far the interpreter's pow(abs(a), b) moves when its
@@ -31,14 +32,6 @@ fn reals(count: usize) -> Vec<u32> {
         .collect()
 }
 
-struct Nothing;
-
-impl Host for Nothing {
-    fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-        false
-    }
-}
-
 fn run(code: &[u8], mode: u8, inputs: &[(u8, [u32; 64])], out: u8) -> ([u32; 64], [u8; 64]) {
     let program = Program::new(code, true).expect("the sequence decodes").starting(mode);
     let mut wave = Wave::new(0);
@@ -47,7 +40,7 @@ fn run(code: &[u8], mode: u8, inputs: &[(u8, [u32; 64])], out: u8) -> ([u32; 64]
     for &(reg, lanes) in inputs {
         wave.v[usize::from(reg)] = lanes;
     }
-    let mut host = Nothing;
+    let mut host = NoMemory;
     let mut machine = Machine::new(&program, wave, &mut host);
     machine.run().expect("the sequence runs");
     (machine.wave.v[usize::from(out)], machine.wave.vt[usize::from(out)])

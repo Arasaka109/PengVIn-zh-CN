@@ -23,10 +23,6 @@ pub fn set_target(on: bool) {
     crate::section_cam::GAME_CAMERA.store(on, Relaxed);
 }
 
-pub fn target_on() -> bool {
-    TARGET.load(Relaxed)
-}
-
 /// The salon nail camera is on now (read by the capture driver's gate).
 pub fn camera_on() -> bool {
     CAM.load(Relaxed)
@@ -107,11 +103,7 @@ impl PlayerSide {
         }
         let out = self.dress.step(now, crate::player_wear::busy(), self.worn.as_deref(), &is_nail);
         if let Some(look) = out.request {
-            let vars = crate::player_wear::published_vars();
-            // the same hand-over as a saved look worn on the player (saved_looks::dispatch_look)
-            crate::probe_logic::push_apply_look(look.clone(), vars.clone());
-            crate::player_wear::publish_base_and_vars(&look, &vars);
-            crate::player_wear::request();
+            crate::player_wear::apply_card(look);
         }
         (out.view, out.failed)
     }

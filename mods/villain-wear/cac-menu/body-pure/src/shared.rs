@@ -4,7 +4,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use crate::{set_position, set_size, Kind, Overrides};
+use crate::{set_position, set_size, Overrides};
 
 pub struct Shared {
     /// The feature is on (config) and every game Site matched. False: the UI keeps its locked rows.
@@ -54,10 +54,6 @@ pub fn available() -> bool {
     s.enabled && s.ready
 }
 
-pub fn base_value(s: &Shared, id: u32) -> f32 {
-    s.base.iter().find(|(i, _)| *i == id).map_or(0.0, |(_, v)| *v)
-}
-
 /// UI: moves slider `idx` of `crate::SLIDERS` to `pos` (delta from the character's own value).
 pub fn ui_set_slider(idx: usize, pos: f32) -> bool {
     let Some(sl) = crate::SLIDERS.get(idx) else { return false };
@@ -100,11 +96,4 @@ pub fn ui_reset_all() {
     g.ov = Overrides::new();
     g.moved.extend(ids);
     g.rev += 1;
-}
-
-/// A slider's position and range for drawing: `(pos, lo, hi)`.
-pub fn slider_view(s: &Shared, kind: Kind) -> (f32, f32, f32) {
-    let b = |id: u32| base_value(s, id);
-    let (lo, hi) = crate::range(kind, &b);
-    (crate::position(kind, &b, &s.ov), lo, hi)
 }

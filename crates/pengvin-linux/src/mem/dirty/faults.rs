@@ -174,11 +174,6 @@ pub(super) fn activate_every() {
     ACTIVITY.0.fetch_or(EVERY, Ordering::SeqCst);
 }
 
-#[cfg(test)]
-pub(super) fn every_activated() -> bool {
-    ACTIVITY.0.load(Ordering::SeqCst) & EVERY != 0
-}
-
 static UNPROTECTED: AtomicU64 = AtomicU64::new(0);
 
 static UNPROTECTED_ERRNO: AtomicI32 = AtomicI32::new(0);
@@ -256,15 +251,6 @@ pub(super) fn any_marked(at: usize, end: usize) -> bool {
         page = (page / GROUP + 1) * GROUP;
     }
     false
-}
-
-#[cfg(test)]
-static TAKEN: AtomicU64 = AtomicU64::new(0);
-
-/// Faults the router took for this watch since the process began.
-#[cfg(test)]
-pub(super) fn taken() -> u64 {
-    TAKEN.load(Ordering::Relaxed)
 }
 
 const RETRY_NANOS: u64 = 100_000_000;
@@ -933,8 +919,6 @@ unsafe fn on_fault(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
             recorded: monotonic_nanos(),
         }));
     }
-    #[cfg(test)]
-    TAKEN.fetch_add(1, Ordering::Relaxed);
     if !given {
         let line =
             b"mem::dirty: write access could not be given back to a watched page; default action\n";

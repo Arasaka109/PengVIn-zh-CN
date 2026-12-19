@@ -2,18 +2,17 @@
 //! picker open/close, swatch selection across zones, wheel snap to nearest palette row, reset,
 //! per-lead isolation, NPC refusal notice, and keyboard/pad navigation.
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
 use cac_core::colourway::{Colourway, Lead};
 use cac_core::fur_palette::{oklab_dist2, PaletteTable, DECK_DEDUP_DELTA};
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input, Key, Tab};
+use cac_ui::app::{Hit, App, Input, Key, Tab};
 use cac_ui::canvas::{Canvas, Rect};
 use cac_ui::fur_colour_panel::{Focus, NPC_NOTICE};
 use cac_ui::gfx;
-use cac_ui::mock::MockBackend;
 use cac_ui::spectrum_wheel::SwatchDeck;
-use cac_ui::text::Text;
 
 const APEX_BODY: u32 = 0x6df7_e091;
 const APEX_TAIL: u32 = 0x918a_3c27;
@@ -36,12 +35,6 @@ ped_tint_garment_clean\t2451ecaf\t21\td66013\t553c3c\te2bdbd\tcopper\tOrange\t\n
 ped_tint_hair\t1e64f584\t08\t4b3222\t20140d\t7c5842\tbrown\tBrown\t\n\
 ped_tint_hair\t1e64f584\t10\tdc3a3a\t5a1010\te86a6a\tred\tRed\t\n";
 
-fn frames(app: &mut App, cv: &mut Canvas, n: usize) {
-    for _ in 0..n {
-        app.frame(&Input { dt_ms: 16, ..Input::default() }, cv);
-    }
-}
-
 fn click_at(app: &mut App, cv: &mut Canvas, pos: (f32, f32)) {
     app.frame(&Input { mouse: Some(pos), dt_ms: 16, ..Input::default() }, cv);
     app.frame(&Input { mouse: Some(pos), mouse_down: true, click: true, dt_ms: 16, ..Input::default() }, cv);
@@ -57,12 +50,8 @@ fn click_rect(app: &mut App, cv: &mut Canvas, r: cac_ui::canvas::Rect) {
     click_design(app, cv, r.x + r.w / 2.0, r.y + r.h / 2.0);
 }
 
-fn setup(lead: Option<Lead>) -> Option<(App, Canvas)> {
-    let tx = Text::load_system().ok()?;
-    let c = Catalog::from_tsv(CATALOG).unwrap();
-    let mut backend = MockBackend::new(Arc::new(c), &[], Gender::Male);
-    backend.game_mut().slow = false;
-    let mut app = App::new(Box::new(backend), tx, Gender::Male);
+fn setup(lead: Option<Lead>) -> (App, Canvas) {
+    let mut app = start_app(Catalog::from_tsv(CATALOG).unwrap(), &[], Gender::Male);
     let mut cv = Canvas::new(1920, 1080);
     app.set_fur(vec![APEX_BODY, APEX_TAIL, BAKED_HEAD]);
     let (table, bad) = PaletteTable::parse(PALETTE);
@@ -71,13 +60,13 @@ fn setup(lead: Option<Lead>) -> Option<(App, Canvas)> {
     app.set_colourway_lead(lead);
     frames(&mut app, &mut cv, 3);
     // Switch to Fur tab
-    let tab_pos = app.tab_pos(Tab::Fur);
+    let tab_pos = app.pos(Hit::Tab(Tab::Fur)).unwrap();
     click_at(&mut app, &mut cv, tab_pos);
     frames(&mut app, &mut cv, 3);
     assert_eq!(app.tab, Tab::Fur);
     app.choose_all_chip();
     frames(&mut app, &mut cv, 3);
-    Some((app, cv))
+    (app, cv)
 }
 
 fn apex_card_idx(app: &App) -> usize {
@@ -88,11 +77,11 @@ fn apex_card_idx(app: &App) -> usize {
 
 #[test]
 fn fur_picker_open_swatch_select_and_reset_per_lead() {
-    let Some((mut app, mut cv)) = setup(Some(Lead::Jason)) else { return };
+    let (mut app, mut cv) = setup(Some(Lead::Jason));
     let idx = apex_card_idx(&app);
 
     // Click "Zones" button on Apex Body card
-    let zones_btn = app.card_zones_pos(idx).expect("Zones button laid out on Fur card");
+    let zones_btn = app.pos(Hit::CardZones(idx)).expect("Zones button laid out on Fur card");
     click_at(&mut app, &mut cv, zones_btn);
     frames(&mut app, &mut cv, 2);
     assert!(app.fur_colour_shown());
@@ -154,7 +143,7 @@ fn fur_picker_open_swatch_select_and_reset_per_lead() {
 
 #[test]
 fn fur_picker_wheel_snaps_to_nearest_palette_row() {
-    let Some((mut app, mut cv)) = setup(Some(Lead::Jason)) else { return };
+    let (mut app, mut cv) = setup(Some(Lead::Jason));
     let idx = apex_card_idx(&app);
     assert!(app.open_fur_colour_picker(idx));
     frames(&mut app, &mut cv, 2);
@@ -179,48 +168,8 @@ fn fur_picker_wheel_snaps_to_nearest_palette_row() {
 }
 
 #[test]
-fn fur_picker_npc_target_shows_refusal_note_and_makes_no_change() {
-    let Some((mut app, mut cv)) = setup(None) else { return };
-    let idx = apex_card_idx(&app);
-
-    // Picker still opens on an NPC target so the user sees the lead-only warning
-    let zones_btn = app.card_zones_pos(idx).expect("Zones button visible even on NPC");
-    click_at(&mut app, &mut cv, zones_btn);
-    assert!(app.fur_colour_shown());
-
-    // Verify rendered text includes the exact NPC refusal notice
-    gfx::trace_text(true);
-    frames(&mut app, &mut cv, 1);
-    let draws = gfx::take_text_trace();
-    gfx::trace_text(false);
-    assert!(
-        draws.iter().any(|d| d.text == NPC_NOTICE),
-        "expected NPC refusal notice {NPC_NOTICE:?} in drawn text, got {:?}",
-        draws.iter().map(|d| d.text.as_str()).collect::<Vec<_>>()
-    );
-
-    // Clicking a swatch, wheel, or Reset must refuse and leave colourways clean
-    let view = app.geo().grid;
-    let orange_rect = {
-        let groups = app.fur_palettes().deck();
-        app.fur_colour_panel().swatch_rect(view, &groups, VIBRANT_PAL, 0x39).expect("orange swatch rect")
-    };
-    click_rect(&mut app, &mut cv, orange_rect);
-    assert!(app.take_colourways().is_none(), "NPC swatch click must not dirty colourways");
-    assert!(app.note_text().is_some_and(|n| n.contains("Jason or Lucia")));
-
-    let (rx, ry) = app.fur_colour_panel().wheel_ring_pos(view, 24.0);
-    click_design(&mut app, &mut cv, rx, ry);
-    assert!(app.take_colourways().is_none(), "NPC wheel click must not dirty colourways");
-
-    let reset_r = app.fur_colour_panel().reset_rect(view);
-    click_rect(&mut app, &mut cv, reset_r);
-    assert!(app.take_colourways().is_none(), "NPC reset click must not dirty colourways");
-}
-
-#[test]
 fn fur_picker_keyboard_and_pad_navigation() {
-    let Some((mut app, mut cv)) = setup(Some(Lead::Jason)) else { return };
+    let (mut app, mut cv) = setup(Some(Lead::Jason));
     let idx = apex_card_idx(&app);
     // Navigate to the focused card in Grid and open picker via VarNext ('.' on keyboard)
     for _ in 0..idx {
@@ -258,7 +207,7 @@ fn fur_picker_keyboard_and_pad_navigation() {
 /// parent's palette only).
 #[test]
 fn fur_picker_deck_is_one_rainbow_deck_and_snaps_foreign_rows() {
-    let Some((mut app, mut cv)) = setup(Some(Lead::Jason)) else { return };
+    let (mut app, mut cv) = setup(Some(Lead::Jason));
     let idx = apex_card_idx(&app);
     assert!(app.open_fur_colour_picker(idx));
     frames(&mut app, &mut cv, 2);
@@ -286,14 +235,14 @@ fn fur_picker_deck_is_one_rainbow_deck_and_snaps_foreign_rows() {
 /// (0xf253ef95, the Cat mask, is a per-part RGB mask item since `mat_override::editable`: it has the pill by that route.)
 #[test]
 fn baked_fur_item_has_no_zones_pill() {
-    let Some((mut app, _cv)) = setup(Some(Lead::Jason)) else { return };
+    let (mut app, _cv) = setup(Some(Lead::Jason));
     let idx = (0..app.result_count())
         .find(|&i| app.card_items(i).is_some_and(|items| items.contains(&BAKED_HEAD)))
         .expect("baked head card on Fur tab");
-    assert!(app.card_zones_pos(idx).is_none(), "no Zones pill on a baked item");
+    assert!(app.pos(Hit::CardZones(idx)).is_none(), "no Zones pill on a baked item");
     assert!(!app.open_fur_colour_picker(idx));
     assert!(app.zone_picker(BAKED_HEAD).is_none());
-    assert!(app.card_zones_pos(apex_card_idx(&app)).is_some());
+    assert!(app.pos(Hit::CardZones(apex_card_idx(&app))).is_some());
 }
 
 /// Regression: deduped palette rows (dropped by `DECK_DEDUP_DELTA`) must still resolve to their kept deck swatch
@@ -317,10 +266,8 @@ fn every_palette_row_resolves_to_a_kept_deck_swatch() {
     assert_eq!((p_orange, r_orange), (VIBRANT_PAL, 0x39));
     assert_eq!(deck.entry_at(area, &groups, i_orange).map(|s| (s.palette, s.row)), Some((VIBRANT_PAL, 0x39)));
 
-    // Full real palette file when present: every row across every palette resolves to a valid kept deck swatch.
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../villain-wear-fur-palette.tsv");
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    let (real, bad) = PaletteTable::parse(&text);
+    // The shipped palette file: every row across every palette resolves to a valid kept deck swatch.
+    let (real, bad) = PaletteTable::parse(include_str!("../../../data/villain-wear-fur-palette.tsv"));
     assert!(bad.is_empty(), "{bad:?}");
     let real_groups = real.deck();
     let mut total_rows = 0usize;
@@ -350,20 +297,56 @@ fn every_palette_row_resolves_to_a_kept_deck_swatch() {
     assert!(deduped_rows > 0, "expected deduped rows to be exercised");
 }
 
+#[test]
+fn fur_picker_npc_target_shows_refusal_note_and_makes_no_change() {
+    let (mut app, mut cv) = setup(None);
+    let idx = apex_card_idx(&app);
+
+    // Picker still opens on an NPC target so the user sees the lead-only warning
+    let zones_btn = app.pos(Hit::CardZones(idx)).expect("Zones button visible even on NPC");
+    click_at(&mut app, &mut cv, zones_btn);
+    assert!(app.fur_colour_shown());
+
+    // Verify rendered text includes the exact NPC refusal notice
+    gfx::trace_text(true);
+    frames(&mut app, &mut cv, 1);
+    let draws = gfx::take_text_trace();
+    gfx::trace_text(false);
+    assert!(
+        draws.iter().any(|d| d.text == NPC_NOTICE),
+        "expected NPC refusal notice {NPC_NOTICE:?} in drawn text, got {:?}",
+        draws.iter().map(|d| d.text.as_str()).collect::<Vec<_>>()
+    );
+
+    // Clicking a swatch, wheel, or Reset must refuse and leave colourways clean
+    let view = app.geo().grid;
+    let orange_rect = {
+        let groups = app.fur_palettes().deck();
+        app.fur_colour_panel().swatch_rect(view, &groups, VIBRANT_PAL, 0x39).expect("orange swatch rect")
+    };
+    click_rect(&mut app, &mut cv, orange_rect);
+    assert!(app.take_colourways().is_none(), "NPC swatch click must not dirty colourways");
+    assert!(app.note_text().is_some_and(|n| n.contains("Jason or Lucia")));
+
+    let (rx, ry) = app.fur_colour_panel().wheel_ring_pos(view, 24.0);
+    click_design(&mut app, &mut cv, rx, ry);
+    assert!(app.take_colourways().is_none(), "NPC wheel click must not dirty colourways");
+
+    let reset_r = app.fur_colour_panel().reset_rect(view);
+    click_rect(&mut app, &mut cv, reset_r);
+    assert!(app.take_colourways().is_none(), "NPC reset click must not dirty colourways");
+}
+
 /// Regression: opening the Fur picker on an item whose zone uses a deduped palette row still shows the swatch's
 /// real label/info card and enters the swatch grid focused on the canonical kept deck swatch.
 #[test]
 fn fur_picker_highlights_and_focuses_kept_swatch_for_deduped_row() {
-    let Ok(tx) = Text::load_system() else { return };
     const CLEAN_ITEM: u32 = 0x55aa_1234;
     let cat = format!("{CATALOG}55aa1234\tU\tAnimal Suits\tClean Suit\n");
     let pal = format!("{PALETTE}ped_tint_garment_clean\t2451ecaf\t21\td66013\t553c3c\te2bdbd\tcopper\tOrange\t55aa1234\n@zones\t55aa1234\t21\t20\t21\n");
     // Put CLEAN_ITEM on CLEAN_PAL row 0x21 (deduped against VIBRANT_PAL 0x39).
     let pal_dedup = pal.replacen("ped_tint_garment_clean\t2451ecaf\t21\td66013\t553c3c\te2bdbd\tcopper\tOrange\t\n", "", 1);
-    let c = Catalog::from_tsv(&cat).unwrap();
-    let mut backend = MockBackend::new(Arc::new(c), &[], Gender::Male);
-    backend.game_mut().slow = false;
-    let mut app = App::new(Box::new(backend), tx, Gender::Male);
+    let mut app = start_app(Catalog::from_tsv(&cat).unwrap(), &[], Gender::Male);
     let mut cv = Canvas::new(1920, 1080);
     app.set_fur(vec![APEX_BODY, CLEAN_ITEM]);
     let (table, bad) = PaletteTable::parse(&pal_dedup);
@@ -371,7 +354,7 @@ fn fur_picker_highlights_and_focuses_kept_swatch_for_deduped_row() {
     app.set_fur_palettes(table);
     app.set_colourway_lead(Some(Lead::Jason));
     frames(&mut app, &mut cv, 3);
-    let tab_pos = app.tab_pos(Tab::Fur);
+    let tab_pos = app.pos(Hit::Tab(Tab::Fur)).unwrap();
     click_at(&mut app, &mut cv, tab_pos);
     frames(&mut app, &mut cv, 3);
     app.choose_all_chip();

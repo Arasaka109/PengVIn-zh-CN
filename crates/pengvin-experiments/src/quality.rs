@@ -1,10 +1,17 @@
 use crate::{
     evidence::{End, Trace},
-    model::{Collector, Config, Execution, Experiment, Scenario, Settings, VERIFIED},
+    model::{Collector, Config, Execution, Experiment, Outcome, Scenario, Settings, VERIFIED},
     study::{Phase, Precompile},
 };
-use pengvin_core::measurement::view::{Scene, distance};
+use pengvin_core::measurement::{
+    Route,
+    view::{Scene, distance},
+};
 use std::collections::BTreeMap;
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.iter().zip(b).map(|(u, v)| u * v).sum()
+}
 
 fn same_value(want: &str, actual: &str) -> bool {
     want == actual
@@ -64,17 +71,16 @@ fn technology(name: &str, actual: &str) -> bool {
 
 impl Trace {
     fn camera_issue(&self, s: &Settings, reference: &Trace) -> Option<String> {
-        let kind = match s.scenario {
-            Scenario::Visual => Scene::Capture,
-            Scenario::Tour => Scene::Visit,
-            Scenario::Spin | Scenario::Stability => Scene::Spin,
-            Scenario::Aiming => Scene::Aim,
-            Scenario::Downtown | Scenario::ShaderReplay => Scene::Downtown,
-            Scenario::Streaming => Scene::Flight,
-            Scenario::RushHour => Scene::RushHour,
-            _ => return None,
+        let kind = match s.scenario.route()? {
+            Route::Visual => Scene::Capture,
+            Route::Tour => Scene::Visit,
+            Route::Spin | Route::Stability => Scene::Spin,
+            Route::Aim => Scene::Aim,
+            Route::Downtown => Scene::Downtown,
+            Route::Flight => Scene::Flight,
+            Route::RushHour => Scene::RushHour,
         };
-        let Some((start, end)) = self.start_us.zip(self.end_us).filter(|(a, b)| b > a) else {
+        let Some((start, end)) = self.measured().filter(|(a, b)| b > a) else {
             return Some("The route has no measured segment".into());
         };
         if self.views.is_empty()
@@ -121,16 +127,10 @@ impl Trace {
             }
             for (second, (view, other)) in self.views.iter().zip(&reference.views).enumerate() {
                 let expected = start.saturating_add(second as u64 * 1_000_000);
-                let dot: f32 = view
-                    .forward
-                    .iter()
-                    .zip(other.forward)
-                    .map(|(a, b)| a * b)
-                    .sum();
                 if view.at_us.abs_diff(expected) > 500_000
                     || distance(view.player, other.player) > 8.
                     || distance(view.camera, other.camera) > 10.
-                    || dot < 35f32.to_radians().cos()
+                    || dot(view.forward, other.forward) < 35f32.to_radians().cos()
                     || view
                         .target
                         .zip(other.target)
@@ -206,7 +206,6 @@ impl Execution {
         if let Some(([w, h], [a, b])) = self.pass_mismatch(exp, pass) {
             return Some(format!("Requested {w}x{h} but recorded {a}x{b}"));
         }
-        let per = 1 + usize::from(s.collect.contains(&Collector::Allocations));
         let first = self.traces.first()?;
         let base = &self.measurements[0];
         let reference = exp.config(base.variant);
@@ -224,7 +223,7 @@ impl Execution {
         {
             return Some("The device, driver or route changed between passes".into());
         }
-        for t in self.traces.iter().skip(pass * per).take(per) {
+        for t in self.pass_traces(s, pass) {
             if t.end == End::IncompleteEvidence && t.route_completed {
                 return Some(self.failure_message().unwrap_or("The route finished with incomplete data").into());
             }
@@ -252,7 +251,7 @@ impl Execution {
             }
             if s.native() {
                 if t.markers_us.first().copied() != t.start_us
-                    || t.start_us.zip(t.end_us).is_none_or(|(a, b)| b <= a)
+                    || t.measured().is_none_or(|(a, b)| b <= a)
                 {
                     return Some("The measured route is missing its start or end".into());
                 }
@@ -269,8 +268,8 @@ impl Execution {
                     }
                 }
                 if !t.diagnostic
-                    && let Some((index, draw)) = s.names(Phase::Run).enumerate().find(|(_, m)| m.name == "gpu.draw_ms")
-                    && draw.reduce_rows(&t.readings, index, t.start_us.zip(t.end_us)).is_none_or(|ms| ms <= 0.)
+                    && let Some((index, draw)) = s.draw_metric()
+                    && draw.value(&t.readings, index, t.measured()).is_none_or(|ms| ms <= 0.)
                 {
                     let path = match config.parameters.get("pixel.native") {
                         Some(1) => "native ",
@@ -325,6 +324,10 @@ impl Execution {
         None
     }
 
+    pub fn quality_issue(&self, exp: &Experiment) -> Option<String> {
+        (self.outcome == Outcome::Completed).then(|| self.issue(exp)).flatten()
+    }
+
     pub fn issue(&self, exp: &Experiment) -> Option<String> {
         if self.preparations.iter().any(|p| p.failed > 0 || !p.ready) {
             return Some("Shader preparation was incomplete".into());
@@ -352,8 +355,7 @@ impl Execution {
                         {
                             continue;
                         }
-                        let dot: f32 = a.forward.iter().zip(b.forward).map(|(u, v)| u * v).sum();
-                        if dot < 0. {
+                        if dot(a.forward, b.forward) < 0. {
                             return Some(format!(
                                 "Camera directions differed by more than 90° at point {} in passes {} and {}",
                                 point + 1, prior + 1, index + 1

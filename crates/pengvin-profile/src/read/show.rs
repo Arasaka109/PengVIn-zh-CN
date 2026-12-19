@@ -48,7 +48,9 @@ pub fn find(dir: &Path, run: Option<&str>) -> Result<PathBuf, String> {
 pub(crate) struct Times {
     pub count: usize,
     pub mean: u64,
+    pub p10: u64,
     pub p50: u64,
+    pub p90: u64,
     pub p95: u64,
     pub p99: u64,
     pub max: u64,
@@ -65,7 +67,9 @@ pub(crate) fn times(recording: &Recording, from: u64, to: u64) -> Times {
     Times {
         count: took.len(),
         mean: took.iter().sum::<u64>().checked_div(took.len() as u64).unwrap_or(0),
+        p10: percentile(&took, 10),
         p50,
+        p90: percentile(&took, 90),
         p95: percentile(&took, 95),
         p99: percentile(&took, 99),
         max: took.last().copied().unwrap_or(0),
@@ -207,6 +211,21 @@ fn on_cpu(recording: &Recording, from: u64, to: u64) -> BTreeMap<u32, u64> {
     out
 }
 
+pub(crate) fn by_pool<'a>(threads: impl Iterator<Item = (&'a str, u64)>) -> Vec<(&'a str, (usize, u64))> {
+    let mut pools: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for (pool, cpu) in threads {
+        let into = pools.entry(pool).or_default();
+        *into = (into.0 + 1, into.1 + cpu);
+    }
+    let mut pools: Vec<(&str, (usize, u64))> = pools.into_iter().collect();
+    pools.sort_by_key(|&(pool, (_, cpu))| (std::cmp::Reverse(cpu), pool));
+    pools
+}
+
+pub(crate) fn pool_name(pool: &str, count: usize) -> String {
+    if count > 1 { format!("{pool} ×{count}") } else { pool.to_owned() }
+}
+
 fn system(recording: &Recording, from: u64, to: u64) -> Vec<String> {
     let all = recording.system();
     let seen: Vec<(&str, &str, Vec<u64>)> = all
@@ -264,16 +283,9 @@ fn steady_card(recording: &Recording, inside: &[super::FrameTime]) -> (u64, Opti
 }
 
 fn route(recording: &Recording, from: u64, to: u64) -> Vec<Leg> {
-    let mut stops: Vec<(u64, u64, String)> = super::diff::segments(recording).into_values().map(|(place, began, ended)| (began, ended, place)).collect();
-    stops.sort();
-    let (Some(first), Some(last)) = (stops.first().map(|stop| stop.0), stops.last().map(|stop| stop.1)) else {
-        return Vec::new();
-    };
-    stops.insert(0, (0, first, "before the route".to_owned()));
-    stops.push((last, u64::MAX, "after the route".to_owned()));
-    stops
+    super::stretch::stops(recording)
         .into_iter()
-        .filter_map(|(began, ended, place)| {
+        .filter_map(|(began, ended, place, ..)| {
             let (began, ended) = (began.max(from), ended.min(to));
             let inside = recording.frames_in(began, ended);
             let (first, last) = (inside.first()?, inside.last()?);
@@ -308,13 +320,8 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
     }
     let mut modules: Vec<(String, u64, Vec<(u32, u64)>)> = by_module.into_iter().map(|(module, samples)| (module.to_owned(), samples, Vec::new())).collect();
     modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut pools: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
-    for (stream, cpu) in on_cpu(recording, from, to) {
-        let pool = pools.entry(recording.pool(stream)).or_default();
-        *pool = (pool.0 + 1, pool.1 + cpu);
-    }
-    let mut pools: Vec<(&str, (usize, u64))> = pools.into_iter().filter(|&(_, (_, cpu))| cpu > 0).collect();
-    pools.sort_by_key(|&(pool, (_, cpu))| (std::cmp::Reverse(cpu), pool));
+    let mut pools = by_pool(on_cpu(recording, from, to).into_iter().map(|(stream, cpu)| (recording.pool(stream), cpu)));
+    pools.retain(|&(_, (_, cpu))| cpu > 0);
     let on: u64 = pools.iter().map(|&(_, (_, cpu))| cpu).sum();
     let events = recording.fact("events");
     let probes = events as f64 * recording.fact("span_ticks") as f64 / recording.ticks_per_ns() / 2.0;
@@ -436,7 +443,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
     if on > 0 {
         let names: Vec<String> = pools
             .iter()
-            .map(|&(pool, (count, cpu))| format!("{pool}{} {}", if count > 1 { format!(" ×{count}") } else { String::new() }, length(cpu)))
+            .map(|&(pool, (count, cpu))| format!("{} {}", pool_name(pool, count), length(cpu)))
             .collect();
         let _ = writeln!(out, "threads  {} on cpu: {}", length(on), joined(&names, 6));
     }

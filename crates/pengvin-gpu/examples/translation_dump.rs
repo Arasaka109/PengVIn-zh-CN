@@ -3,31 +3,25 @@ use std::time::Duration;
 
 use pengvin_gpu::d3d12x::precompile::{self, Named};
 
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "support/spirv.rs"]
+mod spv;
+
 /// The stage by the execution model of the module's entry point: a graphics pipeline holds several.
 fn stage_of(words: &[u32]) -> &'static str {
-    let mut at = 5;
-    while at < words.len() {
-        let (op, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);
-        if len == 0 {
-            break;
-        }
-        if op == 15 {
-            // OpEntryPoint
-            return match words.get(at + 1) {
-                Some(0) => "vertex",
-                Some(1) => "tessellation control",
-                Some(2) => "tessellation evaluation",
-                Some(3) => "geometry",
-                Some(4) => "fragment",
-                Some(5) => "compute",
-                Some(5267 | 5364) => "task",
-                Some(5268 | 5365) => "mesh",
-                _ => "other stage",
-            };
-        }
-        at += len;
+    match spv::entry_model(words) {
+        None => "no entry point",
+        Some(0) => "vertex",
+        Some(1) => "tessellation control",
+        Some(2) => "tessellation evaluation",
+        Some(3) => "geometry",
+        Some(4) => "fragment",
+        Some(5) => "compute",
+        Some(5267 | 5364) => "task",
+        Some(5268 | 5365) => "mesh",
+        _ => "other stage",
     }
-    "no entry point"
 }
 
 fn main() {
@@ -56,23 +50,16 @@ fn main() {
                 named = true;
                 target = pengvin_gpu::d3d12x::precompile::named_target(&value);
             }
-            Some("--words") => {
-                for n in value.split(',') {
-                    let Ok(n) = n.trim().parse::<usize>() else { usage() };
-                    wanted.insert(n);
+            Some(list @ ("--words" | "--compute" | "--graphics")) => {
+                let Some(values) = value.split(',').map(|n| n.trim().parse::<usize>().ok()).collect::<Option<Vec<_>>>() else {
+                    usage()
+                };
+                match list {
+                    "--words" => &mut wanted,
+                    "--compute" => &mut compute,
+                    _ => &mut graphics,
                 }
-            }
-            Some("--compute") => {
-                for k in value.split(',') {
-                    let Ok(k) = k.trim().parse::<usize>() else { usage() };
-                    compute.insert(k);
-                }
-            }
-            Some("--graphics") => {
-                for k in value.split(',') {
-                    let Ok(k) = k.trim().parse::<usize>() else { usage() };
-                    graphics.insert(k);
-                }
+                .extend(values);
             }
             Some("--tally") => {
                 if !pengvin_shader::spirv::op_tally::counts() {
@@ -130,21 +117,14 @@ fn main() {
         let graphics_index = what.strip_prefix("graphics pipeline ").and_then(|rest| rest.strip_suffix(" of shaders.rpf")).and_then(|k| k.parse::<usize>().ok());
         if sizes {
             let shape = pengvin_shader::spirv_shape(&words);
-            let key: String = key[..4].iter().map(|b| format!("{b:02x}")).collect();
+            let key = cli::hex(&key[..4]);
             let mut counts = std::collections::BTreeMap::<u32, usize>::new();
-            let mut at = 5;
-            while at < words.len() {
-                let (op, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);
-                if len == 0 {
-                    break;
-                }
+            for (op, _) in spv::instructions(&words) {
                 *counts.entry(op).or_default() += 1;
-                at += len;
             }
             let opcodes: Vec<String> = counts.iter().map(|(op, n)| format!("{op}:{n}")).collect();
             let native = named.native.map_or("-".to_string(), |(bytes, wave64, hash)| {
-                let hash: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
-                format!("{bytes}:{}:{hash}", if wave64 { 64 } else { 32 })
+                format!("{bytes}:{}:{}", if wave64 { 64 } else { 32 }, cli::hex(&hash[..4]))
             });
             println!(
                 "{} {} {} {} {key} {} {native} {what}",
@@ -169,10 +149,9 @@ fn main() {
         }
         let name = match index {
             Some(k) => format!("compute-{k}-{}.spv", words.len()),
-            None => format!("{}-{}.spv", key[..4].iter().map(|b| format!("{b:02x}")).collect::<String>(), words.len()),
+            None => format!("{}-{}.spv", cli::hex(&key[..4]), words.len()),
         };
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        match std::fs::write(out.join(&name), bytes) {
+        match std::fs::write(out.join(&name), spv::bytes(&words)) {
             Ok(()) => {
                 if let (Some(by_blocks), Some(counted)) = (tally, &counted) {
                     println!("# {what}, {}, {} words in the module", stage_of(&words), words.len());
@@ -203,13 +182,7 @@ fn main() {
         precompile::translation_requests_named(game.as_ref(), false, |_, named, key, translate| stage(named, key, translate))
             .map(|jobs| (Some(jobs), Vec::new()))
     };
-    let (jobs, unprepared) = match walked {
-        Ok(walked) => walked,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
-    };
+    let (jobs, unprepared) = cli::or_exit(walked, 2);
     for (what, why) in unprepared {
         eprintln!("{what}: not translated: {why}");
         failed.insert(what);

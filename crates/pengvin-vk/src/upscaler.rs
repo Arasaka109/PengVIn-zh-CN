@@ -83,7 +83,6 @@ pub fn scene_stamp() -> String {
 }
 
 
-use pengvin_loader::resolution::Fsr4Preset;
 
 /// What an upscaler context was made on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,13 +95,7 @@ pub(crate) struct Runs {
 
 static RUNS: Mutex<Option<Runs>> = Mutex::new(None);
 
-/// An upscaler context was made on AMD's DLL: `provider` is its version ("4.1.2"), `model` the network it runs
-/// ("fp8", "int8", "int8_rdna2", "lite", "none").
-pub fn created(provider: &str, model: &str) -> Provider {
-    fsr(provider, model, Fsr4Preset::asked())
-}
-
-pub fn fsr(provider: &str, model: &str, preset: Option<Fsr4Preset>) -> Provider {
+pub fn fsr(provider: &str, model: &str, preset: Option<&str>) -> Provider {
     let runs = describe(provider, model, preset);
     *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
     match provider.split('.').next() {
@@ -112,7 +105,7 @@ pub fn fsr(provider: &str, model: &str, preset: Option<Fsr4Preset>) -> Provider 
     }
 }
 
-pub fn xess(version: &str, quality: Fsr4Preset) {
+pub fn xess(version: &str, quality: &str) {
     let mut runs = describe("", "none", Some(quality));
     runs.name = format!("XeSS {version}");
     *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
@@ -212,21 +205,13 @@ fn describe_frame_generation(provider: &str) -> Runs {
     Runs { name: format!("FSR {version}"), note: note.to_owned() }
 }
 
-fn describe(provider: &str, model: &str, preset: Option<Fsr4Preset>) -> Runs {
+fn describe(provider: &str, model: &str, preset: Option<&str>) -> Runs {
     let provider = provider.split_whitespace().next().unwrap_or_default();
     let name = if provider.is_empty() {
         "FSR".to_owned()
     } else {
         format!("FSR {provider}")
     };
-    let preset = preset.map(|preset| match preset {
-        Fsr4Preset::NativeAA => "Native AA",
-        Fsr4Preset::UltraQuality => "Ultra Quality",
-        Fsr4Preset::Quality => "Quality",
-        Fsr4Preset::Balanced => "Balanced",
-        Fsr4Preset::Performance => "Performance",
-        Fsr4Preset::UltraPerformance => "Ultra Perf.",
-    });
     let model = match model {
         "fp8" => Some("FP8"),
         "int8" => Some("INT8"),
@@ -249,7 +234,7 @@ mod tests {
 
     #[test]
     fn the_upscaler_is_named_from_its_creation_until_the_last_context_goes() {
-        created("4.1.2", "fp8");
+        fsr("4.1.2", "fp8", None);
         assert_eq!(runs().map(|runs| runs.name), Some("FSR 4.1.2".to_owned()));
         destroyed();
         assert_eq!(runs(), None);
@@ -276,26 +261,26 @@ mod tests {
             (
                 "4.1.2",
                 "fp8",
-                Some(Fsr4Preset::Quality),
+                Some("Quality"),
                 "FSR 4.1.2",
                 "Quality \u{b7} FP8",
             ),
             (
                 "4.1.1 int8",
                 "int8",
-                Some(Fsr4Preset::UltraPerformance),
+                Some("Ultra Perf."),
                 "FSR 4.1.1",
                 "Ultra Perf. \u{b7} INT8",
             ),
             (
                 "3.1.4",
                 "none",
-                Some(Fsr4Preset::NativeAA),
+                Some("Native AA"),
                 "FSR 3.1.4",
                 "Native AA",
             ),
             ("", "fp8", None, "FSR", "FP8"),
-            ("4.1.2", "int8_rdna2", Some(Fsr4Preset::Quality), "FSR 4.1.2", "Quality \u{b7} INT8 RDNA 2"),
+            ("4.1.2", "int8_rdna2", Some("Quality"), "FSR 4.1.2", "Quality \u{b7} INT8 RDNA 2"),
             ("4.1.2", "lite", None, "FSR 4.1.2", "Lite"),
         ];
         for (provider, model, preset, name, note) in cases {

@@ -1,5 +1,5 @@
 use super::num::{self, f16_to_f32, f32_to_f16, f64_to_f16};
-use super::{APPROX, EXEC, InterpKind, M0, Machine, NAN, OPAQUE, Trap, VCC, Val, plain};
+use super::{APPROX, EXEC, InterpKind, M0, Machine, NAN, OPAQUE, Trap, VCC, Val, into_half, plain};
 use crate::gfx10::{Dpp, Instruction, Operand, Sdwa, Valu};
 use std::cmp::Ordering::{Equal, Greater, Less};
 
@@ -10,13 +10,15 @@ enum Ty {
     F16,
 }
 
-fn src_ty(name: &str, idx: usize) -> Ty {
-    let last = name.rsplit('_').next().unwrap_or("");
-    let ty = match last {
-        "f32" => Ty::F32,
-        "f16" => Ty::F16,
+fn token_ty(token: Option<&str>) -> Ty {
+    match token {
+        Some("f32") => Ty::F32,
+        Some("f16") => Ty::F16,
         _ => Ty::Bits,
-    };
+    }
+}
+
+fn src_ty(name: &str, idx: usize) -> Ty {
     match name {
         "v_ldexp_f32" | "v_cmp_class_f32" | "v_cmpx_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f16" | "v_ldexp_f16"
             if idx == 1 =>
@@ -24,27 +26,19 @@ fn src_ty(name: &str, idx: usize) -> Ty {
             Ty::Bits
         }
         "v_cvt_pk_u8_f32" if idx > 0 => Ty::Bits,
-        _ => ty,
+        _ => token_ty(name.rsplit('_').next()),
     }
 }
 
 fn dst_ty(name: &str) -> Ty {
     let mut parts = name.split('_');
     if parts.nth(1) == Some("cvt") {
-        return match parts.next() {
-            Some("f32") => Ty::F32,
-            Some("f16") => Ty::F16,
-            _ => Ty::Bits,
-        };
+        return token_ty(parts.next());
     }
     if name.contains("_cmp") || name == "v_pack_b32_f16" {
         return Ty::Bits;
     }
-    match name.rsplit('_').next() {
-        Some("f32") => Ty::F32,
-        Some("f16") => Ty::F16,
-        _ => Ty::Bits,
-    }
+    token_ty(name.rsplit('_').next())
 }
 
 /// Whether a VALU result is 16 bits, which leaves the other half of its register as it was
@@ -99,7 +93,7 @@ fn place(old: u32, r: u32, sel: u8, unused: u8) -> u32 {
     }
 }
 
-fn cmp_i<T: PartialOrd>(op: &str, a: T, b: T) -> Option<bool> {
+pub(super) fn cmp_i<T: PartialOrd>(op: &str, a: T, b: T) -> Option<bool> {
     Some(match op {
         "f" => false,
         "lt" => a < b,
@@ -352,47 +346,35 @@ fn iop(name: &str, a: u32, b: u32, c: u32) -> Option<u32> {
 }
 
 impl Machine<'_> {
-    fn vconst(&self, c: u8, ty: Ty) -> Val {
-        let half = |f: f32| u64::from(f32_to_f16(f, false));
-        let v = match (c, ty) {
-            (240..=248, Ty::F16) => match c {
-                240 => half(0.5),
-                241 => half(-0.5),
-                242 => half(1.0),
-                243 => half(-1.0),
-                244 => half(2.0),
-                245 => half(-2.0),
-                246 => half(4.0),
-                247 => half(-4.0),
-                _ => 0x3118,
-            },
-            _ => return self.scalar(&Operand::Const(c)),
-        };
-        Val { v, t: 0, o: 0 }
-    }
-
     fn vread(&self, op: &Operand, lane: usize, ty: Ty) -> Val {
         match *op {
-            Operand::Vector { reg, .. } => {
-                let r = usize::from(reg);
-                Val { v: u64::from(self.wave.v[r][lane]), t: self.wave.vt[r][lane], o: self.wave.vo[r][lane] }
-            }
-            Operand::Const(c) => self.vconst(c, ty),
+            Operand::Vector { reg, .. } => self.vgpr(reg, lane),
+            Operand::Const(c @ 240..=248) if ty == Ty::F16 => Val { v: crate::gfx10::fields::inline(c, 16).unwrap_or(0), t: 0, o: 0 },
             _ => self.scalar(op),
         }
     }
 
     fn vread64(&self, op: &Operand, lane: usize, signed: bool) -> Val {
         match *op {
-            Operand::Vector { reg, dwords } => {
-                let lo = self.vread(op, lane, Ty::Bits);
-                if dwords < 2 {
-                    return lo;
-                }
-                let hi = self.vread(&Operand::Vector { reg: reg.wrapping_add(1), dwords: 1 }, lane, Ty::Bits);
-                Val { v: lo.v | hi.v << 32, t: lo.t | hi.t, o: 0 }
-            }
+            Operand::Vector { reg, dwords } => self.vgprs(reg, lane, dwords >= 2),
             _ => self.scalar64(op, signed),
+        }
+    }
+
+    fn vdst(&self, inst: &Instruction, name: &str, v: &Valu) -> Result<u8, Trap> {
+        v.dst.and_then(Operand::vgpr).map_or_else(|| self.unsupported(inst, name), Ok)
+    }
+
+    fn commit(&mut self, d: u8, out: Vec<Option<Val>>, sdwa: Option<Sdwa>) {
+        for (lane, val) in out.into_iter().enumerate() {
+            match (val, sdwa) {
+                (None, _) => {}
+                (Some(val), Some(s)) => {
+                    let old = self.wave.v[usize::from(d)][lane];
+                    self.set_v(d, lane, place(old, val.v as u32, s.dst_sel, s.dst_unused), val.t, 0);
+                }
+                (Some(val), None) => self.set_v(d, lane, val.v as u32, val.t, val.o),
+            }
         }
     }
 
@@ -429,11 +411,10 @@ impl Machine<'_> {
         } else {
             None
         };
-        let exec = self.exec();
         let vcc = self.mask(VCC);
         let mut scale_mask = 0;
         let mut scale_t = self.exec_t();
-        for lane in (0..self.lanes()).filter(|l| exec >> l & 1 == 1) {
+        for lane in self.active() {
             let (bits, t) = match name {
                 "v_rcp_f64" => {
                     let (a, at) = self.read_f64(v, 0, lane);
@@ -507,29 +488,12 @@ impl Machine<'_> {
                 }
                 _ => return self.unsupported(inst, name),
             };
-            self.set_v(reg, lane, bits as u32, t, 0);
-            if dwords == 2 {
-                self.set_v(reg.wrapping_add(1), lane, (bits >> 32) as u32, t, 0);
-            }
+            self.set_v64(reg, lane, bits, t, dwords == 2);
         }
         if let Some(dst) = scale_dst {
             self.set_mask(dst, scale_mask, scale_t);
         }
         Ok(())
-    }
-
-    pub(crate) fn set_v(&mut self, reg: u8, lane: usize, v: u32, t: u8, o: u64) {
-        let r = usize::from(reg);
-        let t = t | self.exec_t();
-        let shared = self.program.shared_vgpr(reg);
-        for lane in [lane, lane ^ 32]
-            .into_iter()
-            .take(if shared { 2 } else { 1 })
-        {
-            self.wave.v[r][lane] = v;
-            self.wave.vt[r][lane] = t;
-            self.wave.vo[r][lane] = o;
-        }
     }
 
     fn dpp_source(&self, dpp: Dpp, lane: usize) -> Option<Option<usize>> {
@@ -650,15 +614,8 @@ impl Machine<'_> {
                 let x = self.scalar(&v.src[0]);
                 let sel = self.scalar(&v.src[1]);
                 let lane = sel.v as usize & (lanes - 1);
-                if let Some(Operand::Vector { reg, .. }) = v.dst {
-                    let r = usize::from(reg);
-                    // A shared VGPR is one 32-lane register: the lane's twin in the other half reads it too.
-                    let shared = self.program.shared_vgpr(reg);
-                    for lane in [lane, lane ^ 32].into_iter().take(if shared { 2 } else { 1 }) {
-                        self.wave.v[r][lane] = x.v as u32;
-                        self.wave.vt[r][lane] = x.t | plain(sel.t) | self.wave.ctl;
-                        self.wave.vo[r][lane] = x.o;
-                    }
+                if let Some(reg) = v.dst.and_then(Operand::vgpr) {
+                    self.write_v(reg, lane, x.v as u32, x.t | plain(sel.t) | self.wave.ctl, x.o);
                 }
                 return Ok(());
             }
@@ -686,7 +643,7 @@ impl Machine<'_> {
                     (u64::from(dst) + offset.v, src)
                 };
                 if dst < limit {
-                    for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+                    for lane in self.active() {
                         let x = self.vread(&src, lane, Ty::Bits);
                         self.set_v(dst as u8, lane, x.v as u32, x.t | plain(offset.t), x.o);
                     }
@@ -695,9 +652,8 @@ impl Machine<'_> {
             }
             "v_swap_b32" => {
                 if let (Some(Operand::Vector { reg: a, .. }), Operand::Vector { reg: b, .. }) = (v.dst, v.src[0]) {
-                    for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
-                        let x = self.vread(&Operand::Vector { reg: a, dwords: 1 }, lane, Ty::Bits);
-                        let y = self.vread(&Operand::Vector { reg: b, dwords: 1 }, lane, Ty::Bits);
+                    for lane in self.active() {
+                        let (x, y) = (self.vgpr(a, lane), self.vgpr(b, lane));
                         self.set_v(a, lane, y.v as u32, y.t, y.o);
                         self.set_v(b, lane, x.v as u32, x.t, x.o);
                     }
@@ -706,9 +662,7 @@ impl Machine<'_> {
             }
             "v_permlane16_b32" | "v_permlanex16_b32" => {
                 let cross = name == "v_permlanex16_b32";
-                let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-                    return self.unsupported(inst, name);
-                };
+                let d = self.vdst(inst, name, v)?;
                 let lo = self.scalar(&v.src[1]);
                 let hi = self.scalar(&v.src[2]);
                 let table = lo.v & 0xFFFF_FFFF | hi.v << 32;
@@ -720,30 +674,27 @@ impl Machine<'_> {
                     let pick = (table >> (4 * (lane & 15)) & 15) as usize;
                     let row = if cross { (lane & !15) ^ 16 } else { lane & !15 };
                     let j = row | pick;
-                    let old = self.vread(&Operand::Vector { reg: d, dwords: 1 }, lane, Ty::Bits);
                     let live = j < lanes && (fi || exec >> j & 1 == 1);
-                    if exec >> lane & 1 == 1 {
+                    let active = exec >> lane & 1 == 1;
+                    if active {
                         self.fx.cross_lane.0 += 1;
                         self.fx.cross_lane.1 += u64::from(!live);
                     }
-                    out.push(if live {
+                    let x = if live {
                         self.vread(&v.src[0], j, Ty::Bits)
                     } else if zero {
                         Val::default()
                     } else {
-                        old
-                    });
+                        self.vgpr(d, lane)
+                    };
+                    out.push(active.then_some(Val { t: x.t | st, ..x }));
                 }
-                for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
-                    self.set_v(d, lane, out[lane].v as u32, out[lane].t | st, out[lane].o);
-                }
+                self.commit(d, out, None);
                 return Ok(());
             }
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
-                let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-                    return self.unsupported(inst, name);
-                };
-                for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+                let d = self.vdst(inst, name, v)?;
+                for lane in self.active() {
                     let a = self.vread(&v.src[0], lane, Ty::Bits);
                     let b = self.vread(&v.src[1], lane, Ty::Bits);
                     let below = if name == "v_mbcnt_lo_u32_b32" {
@@ -759,46 +710,25 @@ impl Machine<'_> {
                 return Ok(());
             }
             "v_cndmask_b32" => {
-                let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-                    return self.unsupported(inst, name);
-                };
+                let d = self.vdst(inst, name, v)?;
                 let mask = match v.src.get(2) {
                     Some(Operand::Scalar { code, .. }) => self.mask(*code),
                     Some(op) => self.scalar64(op, false),
                     None => self.mask(VCC),
                 };
-                let mut out = Vec::with_capacity(lanes);
-                for lane in 0..lanes {
-                    if exec >> lane & 1 == 0 {
-                        out.push(None);
+                let mut out = vec![None; lanes];
+                for lane in self.active() {
+                    let (Some(a), Some(b)) = (self.prepared(name, v, 0, lane, false), self.prepared(name, v, 1, lane, false)) else {
                         continue;
-                    }
-                    let a = self.prepared(name, v, 0, lane, false);
-                    let b = self.prepared(name, v, 1, lane, false);
-                    out.push(match (a, b) {
-                        (Some(a), Some(b)) => {
-                            let pick = if mask.v >> lane & 1 == 1 { b } else { a };
-                            Some(Val { v: pick.v, t: pick.t | plain(mask.t), o: pick.o })
-                        }
-                        _ => None,
-                    });
+                    };
+                    let pick = if mask.v >> lane & 1 == 1 { b } else { a };
+                    out[lane] = Some(Val { t: pick.t | plain(mask.t), ..pick });
                 }
-                for (lane, val) in out.into_iter().enumerate() {
-                    if let Some(val) = val {
-                        let old = self.wave.v[usize::from(d)][lane];
-                        let r = match v.sdwa {
-                            Some(s) => place(old, val.v as u32, s.dst_sel, s.dst_unused),
-                            None => val.v as u32,
-                        };
-                        self.set_v(d, lane, r, val.t, if v.sdwa.is_some() { 0 } else { val.o });
-                    }
-                }
+                self.commit(d, out, v.sdwa);
                 return Ok(());
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
-                let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-                    return self.unsupported(inst, name);
-                };
+                let d = self.vdst(inst, name, v)?;
                 let is_add = name.starts_with("v_add");
                 let carry_in = name.contains("_ci_");
                 let cin = if carry_in {
@@ -815,12 +745,8 @@ impl Machine<'_> {
                 };
                 let mut carries = 0u64;
                 let mut ct = et | plain(cin.t);
-                let mut out = Vec::with_capacity(lanes);
-                for lane in 0..lanes {
-                    if exec >> lane & 1 == 0 {
-                        out.push(None);
-                        continue;
-                    }
+                let mut out = vec![None; lanes];
+                for lane in self.active() {
                     let a = self.vread(&v.src[0], lane, Ty::Bits);
                     let b = self.vread(&v.src[1], lane, Ty::Bits);
                     let c = cin.v >> lane & 1;
@@ -839,27 +765,15 @@ impl Machine<'_> {
                     let saturated = v.clamp && carry;
                     let r = if saturated { if is_add { u32::MAX } else { 0 } } else { r };
                     let o = if !saturated && is_add && (a.o == 0) != (b.o == 0) { a.o | b.o } else { 0 };
-                    out.push(Some((r, t, o)));
+                    out[lane] = Some(Val { v: u64::from(r), t, o });
                 }
-                for (lane, val) in out.into_iter().enumerate() {
-                    if let Some((r, t, o)) = val {
-                        match v.sdwa {
-                            Some(s) => {
-                                let old = self.wave.v[usize::from(d)][lane];
-                                self.set_v(d, lane, place(old, r, s.dst_sel, s.dst_unused), t, 0);
-                            }
-                            None => self.set_v(d, lane, r, t, o),
-                        }
-                    }
-                }
+                self.commit(d, out, v.sdwa);
                 self.set_mask(cout, carries, ct);
                 return Ok(());
             }
             "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
-                let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-                    return self.unsupported(inst, name);
-                };
-                for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+                let d = self.vdst(inst, name, v)?;
+                for lane in self.active() {
                     let n = self.vread(&v.src[0], lane, Ty::Bits);
                     let x = self.vread64(&v.src[1], lane, name == "v_ashrrev_i64");
                     let sh = n.v as u32 & 63;
@@ -868,9 +782,7 @@ impl Machine<'_> {
                         "v_lshrrev_b64" => x.v >> sh,
                         _ => ((x.v as i64) >> sh) as u64,
                     };
-                    let t = plain(n.t | x.t);
-                    self.set_v(d, lane, r as u32, t, 0);
-                    self.set_v(d.wrapping_add(1), lane, (r >> 32) as u32, t, 0);
+                    self.set_v64(d, lane, r, plain(n.t | x.t), true);
                 }
                 return Ok(());
             }
@@ -878,14 +790,7 @@ impl Machine<'_> {
                 let (Some(Operand::Vector { reg: d, .. }), Operand::Attr { index, chan, high }) = (v.dst, v.src[0]) else {
                     return self.unsupported(inst, name);
                 };
-                let coord = match v.src.get(1) {
-                    Some(Operand::Vector { reg, .. }) => Some(*reg),
-                    _ => None,
-                };
-                let acc = match v.src.get(2) {
-                    Some(Operand::Vector { reg, .. }) => Some(*reg),
-                    _ => None,
-                };
+                let [coord, acc] = [1, 2].map(|i| v.src.get(i).and_then(|o| o.vgpr()));
                 let kind = if name == "v_interp_p2_f16" { InterpKind::P2 } else { InterpKind::P1 };
                 if kind == InterpKind::P2 && !matches!(self.wave.round16(), 0 | 3) {
                     return self.unsupported(inst, "a half precision rounding mode other than nearest or zero");
@@ -909,9 +814,7 @@ impl Machine<'_> {
             return self.integer_dot(inst, name, v);
         }
 
-        let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-            return self.unsupported(inst, name);
-        };
+        let d = self.vdst(inst, name, v)?;
         let dty = dst_ty(name);
         let narrow = narrow(name);
         let mixed = mixed16(name);
@@ -928,12 +831,8 @@ impl Machine<'_> {
             .and_then(|n| n.strip_suffix("_f32").or_else(|| n.strip_suffix("_f16")))
             .unwrap_or("");
         let round16 = self.wave.round16();
-        let mut out: Vec<Option<(u32, u8, u64)>> = Vec::with_capacity(lanes);
-        for lane in 0..lanes {
-            if exec >> lane & 1 == 0 {
-                out.push(None);
-                continue;
-            }
+        let mut out = vec![None; lanes];
+        for lane in self.active() {
             let mut src = [Val::default(); 3];
             let mut live = true;
             for (i, slot) in src.iter_mut().enumerate().take(v.src.len().min(3)) {
@@ -943,10 +842,9 @@ impl Machine<'_> {
                 }
             }
             if !live {
-                out.push(None);
                 continue;
             }
-            let old = self.vread(&Operand::Vector { reg: d, dwords: 1 }, lane, Ty::Bits);
+            let old = self.vgpr(d, lane);
             if accumulates {
                 let acc = match dty {
                     Ty::F16 if dst_hi => old.v >> 16 & 0xFFFF,
@@ -1155,27 +1053,17 @@ impl Machine<'_> {
                 None if partial => {
                     t |= plain(old.t);
                     o = 0;
-                    if dst_hi {
-                        oldv & 0xFFFF | r << 16
-                    } else {
-                        oldv & 0xFFFF_0000 | r & 0xFFFF
-                    }
+                    into_half(oldv, r, dst_hi)
                 }
                 None => r,
             };
-            out.push(Some((value, t, o)));
+            out[lane] = Some(Val { v: u64::from(value), t, o });
         }
-        for (lane, val) in out.into_iter().enumerate() {
-            if let Some((r, t, o)) = val {
-                self.set_v(d, lane, r, t, o);
-            }
-        }
+        self.commit(d, out, None);
         Ok(())
     }
 
     fn compare(&mut self, inst: &Instruction, name: &str, v: &Valu) -> Result<(), Trap> {
-        let lanes = self.lanes();
-        let exec = self.exec();
         let cmpx = name.starts_with("v_cmpx_");
         let body = name.strip_prefix(if cmpx { "v_cmpx_" } else { "v_cmp_" }).unwrap_or("");
         let Some((op, ty)) = body.rsplit_once('_') else {
@@ -1185,7 +1073,7 @@ impl Machine<'_> {
         let half = ty.ends_with("16");
         let mut mask = 0u64;
         let mut t = self.exec_t();
-        for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+        for lane in self.active() {
             let wide = ty.ends_with("64");
             let hit = if ty == "f64" && op != "class" {
                 let (a, at) = self.read_f64(v, 0, lane);
@@ -1242,16 +1130,12 @@ impl Machine<'_> {
     }
 
     fn fma_mix(&mut self, inst: &Instruction, name: &str, v: &Valu) -> Result<(), Trap> {
-        let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-            return self.unsupported(inst, name);
-        };
-        let lanes = self.lanes();
-        let exec = self.exec();
+        let d = self.vdst(inst, name, v)?;
         let round16 = self.wave.round16();
         if !matches!(round16, 0 | 3) {
             return self.unsupported(inst, "a half precision rounding mode other than nearest or zero");
         }
-        for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+        for lane in self.active() {
             let mut f = [0f64; 3];
             let mut t = 0u8;
             for (i, slot) in f.iter_mut().enumerate() {
@@ -1275,7 +1159,7 @@ impl Machine<'_> {
                 }
                 *slot = x;
             }
-            let old = self.vread(&Operand::Vector { reg: d, dwords: 1 }, lane, Ty::Bits);
+            let old = self.vgpr(d, lane);
             let (r, t) = match name {
                 "v_fma_mix_f32" => {
                     let mut x = num::settled((f[0] as f32).mul_add(f[1] as f32, f[2] as f32), f[0].mul_add(f[1], f[2]));
@@ -1293,7 +1177,7 @@ impl Machine<'_> {
                     let h = u32::from(f64_to_f16(x, round16 == 3));
                     let t = t | plain(old.t) | if num::nan16(h as u16) { OPAQUE } else { 0 };
                     let oldv = old.v as u32;
-                    if name == "v_fma_mixhi_f16" { (oldv & 0xFFFF | h << 16, t) } else { (oldv & 0xFFFF_0000 | h, t) }
+                    (into_half(oldv, h, name == "v_fma_mixhi_f16"), t)
                 }
             };
             self.set_v(d, lane, r, t, 0);
@@ -1311,9 +1195,7 @@ impl Machine<'_> {
             // 2x16 and 8x4 have no card case yet, and two 16-bit products can overflow 32 bits.
             _ => return self.unsupported(inst, name),
         };
-        let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-            return self.unsupported(inst, name);
-        };
+        let d = self.vdst(inst, name, v)?;
         if v.sdwa.is_some() {
             return self.unsupported(inst, "an integer dot with SDWA");
         }
@@ -1324,8 +1206,7 @@ impl Machine<'_> {
             return self.unsupported(inst, "an integer dot with a float inline constant");
         }
         let accumulates = name.starts_with("v_dot4c");
-        let exec = self.exec();
-        'lane: for lane in (0..self.lanes()).filter(|l| exec >> l & 1 == 1) {
+        'lane: for lane in self.active() {
             let mut src = [Val::default(); 3];
             for (i, slot) in src.iter_mut().enumerate().take(if accumulates { 2 } else { 3 }) {
                 match self.prepared(name, v, i, lane, false) {
@@ -1335,7 +1216,7 @@ impl Machine<'_> {
                 }
             }
             if accumulates {
-                src[2] = self.vread(&Operand::Vector { reg: d, dwords: 1 }, lane, Ty::Bits);
+                src[2] = self.vgpr(d, lane);
             }
             let (a, b, c) = (src[0].v as u32, src[1].v as u32, src[2].v as u32);
             let byte = |x: u32, i: u32| {
@@ -1354,11 +1235,7 @@ impl Machine<'_> {
     }
 
     fn packed(&mut self, inst: &Instruction, name: &str, v: &Valu) -> Result<(), Trap> {
-        let Some(Operand::Vector { reg: d, .. }) = v.dst else {
-            return self.unsupported(inst, name);
-        };
-        let lanes = self.lanes();
-        let exec = self.exec();
+        let d = self.vdst(inst, name, v)?;
         let round16 = self.wave.round16();
         let Some(op) = name.strip_prefix("v_pk_") else {
             return self.unsupported(inst, name);
@@ -1368,11 +1245,11 @@ impl Machine<'_> {
         if float && !matches!(round16, 0 | 3) {
             return self.unsupported(inst, "a half precision rounding mode other than nearest or zero");
         }
-        for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+        for lane in self.active() {
             let mut raw = [0u32; 3];
             let mut t = 0u8;
             if op == "fmac_f16" {
-                let old = self.vread(&Operand::Vector { reg: d, dwords: 1 }, lane, Ty::Bits);
+                let old = self.vgpr(d, lane);
                 raw[2] = old.v as u32;
                 t |= plain(old.t);
             }

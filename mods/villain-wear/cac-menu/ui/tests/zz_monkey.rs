@@ -1,13 +1,14 @@
 //! Player-style fuzzing: random clicks, drags, wheel, keys, pad and typing over the whole canvas on the mock game.
 //! Fails on any panic and on broken invariants.
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
+use std::sync::Arc;
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input, Key};
+use cac_ui::app::{Input, Key};
 use cac_ui::canvas::Canvas;
 use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
 
 const KEYS: [Key; 22] = [
     Key::Up, Key::Down, Key::Left, Key::Right, Key::Accept, Key::Back, Key::Search, Key::TabNext, Key::TabPrev,
@@ -50,12 +51,11 @@ fn synthetic_catalog() -> String {
 }
 
 fn run(seed: u64, frames: u32, w: u32, h: u32) -> Result<(), String> {
-    let tx = Text::embedded().map_err(|e| format!("embedded font failed: {e:?}"))?;
     let catalog = Arc::new(Catalog::from_tsv(&synthetic_catalog()).map_err(|e| format!("{e:?}"))?);
     let start: Vec<u32> = catalog.iter_ids().take(4).collect();
     let mut backend = MockBackend::new(catalog, &start, Gender::Female);
-    backend.game_mut().slow = seed % 2 == 0;
-    let mut app = App::new(Box::new(backend), tx, Gender::Female);
+    backend.slow = seed % 2 == 0;
+    let mut app = start_app_with(backend, Gender::Female);
     let mut cv = Canvas::new(w, h);
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut mouse: Option<(f32, f32)> = Some((w as f32 / 2.0, h as f32 / 2.0));
@@ -79,7 +79,7 @@ fn run(seed: u64, frames: u32, w: u32, h: u32) -> Result<(), String> {
             15 => i.compare_held = true,
             16 => held = !held,
             17 => i.middle_click = true,
-            18 => i.cam_stick = (r.f() * 2.0 - 1.0, r.f() * 2.0 - 1.0),
+            18 => i.middle_down = held,
             _ => {}
         }
         i.mouse_down = held;

@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use pengvin_core::achievements::{
+use pengvin_win32::achievements::{
     AchievementDef, DEFAULT_TITLE_ID, icons_dir, catalog_path, detect_title_id, save_catalog_to,
 };
 use serde_json::Value;
@@ -515,29 +515,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_api_key_before_network() {
+    fn a_blank_or_header_breaking_api_key_is_refused_before_the_network() {
         let dir = tempfile::tempdir().unwrap();
-        let err = fetch_and_populate_to(
-            None,
-            "   ",
-            &dir.path().join("catalog.json"),
-            &dir.path().join("icons"),
-        )
-        .unwrap_err();
-        assert!(err.contains("API key"));
-    }
-
-    #[test]
-    fn rejects_control_chars_in_api_key_before_network() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = fetch_and_populate_to(
-            None,
-            "abc123\r\nEvil: header",
-            &dir.path().join("catalog.json"),
-            &dir.path().join("icons"),
-        )
-        .unwrap_err();
-        assert!(err.contains("control characters"));
+        for (key, why) in [(" ", "API key"), ("abc123\r\nEvil: header", "control characters")] {
+            let err = fetch_and_populate_to(None, key, &dir.path().join("catalog.json"), &dir.path().join("icons")).unwrap_err();
+            assert!(err.contains(why), "{key:?}: {err}");
+        }
     }
 
     #[test]

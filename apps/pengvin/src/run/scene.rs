@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use pengvin_hle::settings::KeyScript;
-use pengvin_loader::route::{Route, Scenes, Text};
+use pengvin_runtime::route::{Route, Scenes, Text};
 use serde::{Deserialize, Serialize};
 
 use super::bench::{ENTER_AT_THE_MENU, Verdict};
@@ -26,7 +26,7 @@ pub fn parse(text: &str) -> Result<Text<Scenes>, String> {
         }
         built_in => built_in,
     };
-    pengvin_loader::route::scene::validate(&scene)?;
+    pengvin_runtime::route::scene::validate(&scene)?;
     Ok(scene)
 }
 

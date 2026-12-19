@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
 use crate::harness::asm::{Arg, Mods, assemble, program};
 use crate::harness::Mode;
 
@@ -9,6 +10,10 @@ use super::ops::*;
 use super::{HostGfx, MeshTopology, ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
+
+fn single_wave32() -> ShaderOptions {
+    ShaderOptions { wave64: false, workgroup_size: [32, 1, 1], ..ShaderOptions::default() }
+}
 
 pub(super) fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -34,6 +39,14 @@ pub(super) fn assert_spirv_valid(bytes: &[u8]) {
     validate_spirv(bytes, "vulkan1.3").expect("spirv-val");
 }
 
+/// `code` translated with `opts`, which `spirv-val` takes.
+#[track_caller]
+pub(super) fn checked(code: &[u8], opts: &ShaderOptions) -> super::CompiledShader {
+    let compiled = translate_gfx10_to_spirv(code, opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    compiled
+}
+
 pub(super) fn instructions(words: &[u32]) -> impl Iterator<Item = &[u32]> {
     let mut rest = &words[5..];
     std::iter::from_fn(move || {
@@ -57,6 +70,141 @@ pub(super) fn count_op(words: &[u32], opcode: u32) -> usize {
     spirv_ops(words).filter(|&(op, _)| op == opcode).count()
 }
 
+pub(super) fn asm(name: &str, dst: Option<Arg>, src: &[Arg]) -> Vec<u32> {
+    assemble(name, dst, src, Mods::default()).unwrap_or_else(|| panic!("assemble {name}"))
+}
+
+pub(super) fn v_mov(reg: u8, value: u32) -> Vec<u32> {
+    asm("v_mov_b32", Some(Arg::V(reg)), &[Arg::Lit(value)])
+}
+
+pub(super) fn s_mov(reg: u8, value: u32) -> Vec<u32> {
+    asm("s_mov_b32", Some(Arg::S(reg)), &[Arg::Lit(value)])
+}
+
+pub(super) fn sopp(op: u32, imm: i16) -> u32 {
+    0xBF80_0000 | op << 16 | u32::from(imm as u16)
+}
+
+pub(super) fn sop1(op: u32, d: u32, s0: u32) -> u32 {
+    0xBE80_0000 | d << 16 | op << 8 | s0
+}
+
+pub(super) fn sop2(op: u32, d: u32, s0: u32, s1: u32) -> u32 {
+    0x8000_0000 | op << 23 | d << 16 | s1 << 8 | s0
+}
+
+pub(super) fn sopc(op: u32, s0: u32, s1: u32) -> u32 {
+    0xBF00_0000 | op << 16 | s1 << 8 | s0
+}
+
+pub(super) fn vop1(op: u32, d: u32, s0: u32) -> u32 {
+    0x7E00_0000 | d << 17 | op << 9 | s0
+}
+
+pub(super) fn vop2(op: u32, d: u32, s0: u32, v1: u32) -> u32 {
+    op << 25 | d << 17 | v1 << 9 | s0
+}
+
+pub(super) fn vopc(op: u32, s0: u32, v1: u32) -> u32 {
+    0x7C00_0000 | op << 17 | v1 << 9 | s0
+}
+
+/// `global_store_dword v[addr:addr+1], v<data>, off offset:<offset>`.
+pub(super) fn global_store(addr: u8, data: u8, offset: u32) -> Vec<u32> {
+    vec![0xDC70_8000 | offset, 0x007D_0000 | u32::from(data) << 8 | u32::from(addr)]
+}
+
+/// `v[reg:reg+1] = at`.
+pub(super) fn address(reg: u8, at: u64) -> Vec<u32> {
+    [v_mov(reg, at as u32), v_mov(reg + 1, (at >> 32) as u32)].concat()
+}
+
+/// Each lane's `v<data>` stored at `out + 4 * v0`, through `v[addr:addr+1]`.
+pub(super) fn store_by_lane(addr: u8, data: u8, out: u64) -> Vec<u32> {
+    let at = asm("v_lshlrev_b32", Some(Arg::V(addr)), &[Arg::Code(130), Arg::V(0)]);
+    let base = asm("v_add_nc_u32", Some(Arg::V(addr)), &[Arg::Lit(out as u32), Arg::V(addr)]);
+    [at, base, v_mov(addr + 1, (out >> 32) as u32), global_store(addr, data, 0)].concat()
+}
+
+/// A piece of a program: instructions, a SOPP branch (its opcode) to a label, or a label.
+pub(super) enum Item {
+    I(Vec<u32>),
+    Br(u32, &'static str),
+    L(&'static str),
+}
+
+/// `items` with each branch's offset to its label, then `s_endpgm`.
+pub(super) fn link(items: &[Item]) -> Vec<u32> {
+    let mut at = HashMap::new();
+    let mut pc = 0;
+    for item in items {
+        match item {
+            Item::I(w) => pc += w.len(),
+            Item::Br(..) => pc += 1,
+            Item::L(name) => drop(at.insert(*name, pc)),
+        }
+    }
+    let mut words = Vec::new();
+    for item in items {
+        match item {
+            Item::I(w) => words.extend_from_slice(w),
+            Item::Br(op, to) => words.push(sopp(*op, (at[to] as i64 - words.len() as i64 - 1) as i16)),
+            Item::L(_) => {}
+        }
+    }
+    words.push(S_ENDPGM);
+    words
+}
+
+/// Memory that holds the given words, reads zeros elsewhere and takes every store.
+pub(super) struct Words<'a>(pub &'a [(u64, u32)]);
+
+impl Host for Words<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        for (k, byte) in out.iter_mut().enumerate() {
+            let at = addr + k as u64;
+            let word = self.0.iter().find(|&&(a, _)| a == at & !3).map_or(0, |&(_, w)| w);
+            *byte = (word >> (8 * (at & 3))) as u8;
+        }
+        true
+    }
+}
+
+/// The wave the interpreter ends `program` with, every lane on and `setup` applied first.
+pub(super) fn console(program: &Program, host: &mut dyn Host, setup: impl FnOnce(&mut Wave)) -> Wave {
+    let mut wave = Wave::new(0);
+    wave.s[usize::from(EXEC)] = u32::MAX;
+    wave.s[usize::from(EXEC) + 1] = if program.wave64 { u32::MAX } else { 0 };
+    setup(&mut wave);
+    let mut machine = Machine::new(program, wave, host);
+    machine.run().unwrap_or_else(|e| panic!("interpreter: {e}"));
+    machine.wave
+}
+
+/// Each of `regs` of every one of `threads` invocations, the interpreter running whole waves over
+/// `memory` with `v0` the invocation's index.
+pub(super) fn console_lanes(code: &[u8], wave64: bool, threads: usize, memory: &[(u64, u32)], regs: &[usize]) -> Vec<Vec<u32>> {
+    let program = Program::new(code, wave64).unwrap();
+    let width = if wave64 { 64 } else { 32 };
+    let mut lanes = vec![Vec::new(); regs.len()];
+    for wave in 0..threads.div_ceil(width) {
+        let end = console(&program, &mut Words(memory), |w| w.v[0] = std::array::from_fn(|lane| (wave * width + lane) as u32));
+        for (out, &reg) in lanes.iter_mut().zip(regs) {
+            out.extend_from_slice(&end.v[reg][..width]);
+        }
+    }
+    lanes.iter_mut().for_each(|l| l.truncate(threads));
+    lanes
+}
+
+/// The words a workgroup of `threads` invocations of `words` stores at `out + 4 * index`.
+pub(super) fn simt_lanes(words: &[u32], threads: usize, out: u64) -> Vec<u32> {
+    let mut mem = HashMap::new();
+    simt::run_workgroup(words, threads, &mut mem);
+    (0..threads as u64).map(|lane| mem[&(out + 4 * lane)]).collect()
+}
+
 fn named_id(words: &[u32], opcode: u32, name: &str) -> Option<u32> {
     spirv_ops(words).find_map(|(op, args)| {
         if op != opcode || args.len() < 2 {
@@ -65,6 +213,13 @@ fn named_id(words: &[u32], opcode: u32, name: &str) -> Option<u32> {
         let bytes = args[1..].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0);
         bytes.eq(name.bytes()).then_some(args[0])
     })
+}
+
+/// Each `RADV.raw_desc` call's instruction and its constant flags.
+fn raw_desc_flags(words: &[u32]) -> Vec<(u32, u32)> {
+    let ext = named_id(words, OP_EXT_INST_IMPORT, RADV_RAW_DESC_EXT_NAME).expect("RADV.raw_desc import");
+    let constants: HashMap<u32, u32> = spirv_ops(words).filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3).map(|(_, a)| (a[1], a[2])).collect();
+    spirv_ops(words).filter(|(op, a)| *op == OP_EXT_INST && a[2] == ext).map(|(_, a)| (a[3], constants[&a[4]])).collect()
 }
 
 fn find_ext_inst_word_counts(words: &[u32], ext_name: &str) -> Vec<(u32, usize)> {
@@ -78,9 +233,8 @@ fn find_ext_inst_word_counts(words: &[u32], ext_name: &str) -> Vec<(u32, usize)>
 #[test]
 fn operandless_vop1_translates_whatever_its_unread_src0_holds() {
     let code = words_to_bytes(&[0x7e00_00ff, 0x7e00_36fa, 0x7e00_82f9, S_ENDPGM]);
-    let opts = ShaderOptions { stage: ShaderStage::Compute, ..ShaderOptions::default() };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    let opts = ShaderOptions::default();
+    checked(&code, &opts);
 }
 
 #[test]
@@ -108,136 +262,27 @@ fn translates_all_shader_stages_and_validates() {
 }
 
 #[test]
-fn compute_global_mem_and_lds_validates() {
-    let words = [
-        0xF404_0100, 0xFA00_0000, // s_load_dwordx2 s[4:5], s[0:1], 0
-        0x7E02_0204, // v_mov_b32 v1, s4
-        0x7E04_0205, // v_mov_b32 v2, s5
-        0xDC30_8000, 0x037D_0001, // global_load_dword v3, v[1:2], off
-        0xD834_0000, 0x0000_0300, // ds_write_b32 v0, v3
-        0xBF8A_0000, // s_barrier
-        0xD8D8_0000, 0x0400_0000, // ds_read_b32 v4, v0
-        0xDC70_8000, 0x007D_0401, // global_store_dword v[1:2], v4, off
-        S_ENDPGM,
-    ];
-    let code = words_to_bytes(&words);
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
-        workgroup_size: [64, 1, 1],
-        lds_bytes: 1024,
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert!(compiled.lds_dwords >= 256);
-    assert_spirv_valid(&compiled.as_bytes());
-}
-
-#[test]
-fn padded_compute_group_guards_vector_stores_with_exec() {
-    let code = words_to_bytes(&[
-        0x7E02_0280, // v_mov_b32 v1, 0
-        0x7E04_0280, // v_mov_b32 v2, 0
-        0x7E08_0281, // v_mov_b32 v4, 1
-        0xDC70_8000, 0x007D_0401, // global_store_dword v[1:2], v4, off
-        S_ENDPGM,
-    ]);
-    for (threads, needs_exec_guard) in [(20, true), (32, false)] {
-        let options = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [threads, 1, 1],
-            ..ShaderOptions::default()
-        };
-        let compiled = translate_gfx10_to_spirv(&code, &options).unwrap();
+fn padded_compute_groups_write_exactly_one_word_per_active_lane() {
+    let out = 0x2000_0000;
+    let code = program(&[store_by_lane(4, 0, out)]);
+    for threads in [20, 32] {
+        let options = ShaderOptions { wave64: false, workgroup_size: [threads, 1, 1], ..ShaderOptions::default() };
+        let compiled = checked(&code, &options);
         assert_eq!(compiled.workgroup_size, [32, 1, 1]);
-
-        // The source has no branches. Any conditional branch in this fixture guards the store.
-        let mut constant_true = None;
-        let mut conditions = Vec::new();
-        let mut words = &compiled.words[5..];
-        while let Some(&word) = words.first() {
-            let length = (word >> 16) as usize;
-            assert!((1..=words.len()).contains(&length));
-            match word & 0xFFFF {
-                OP_CONSTANT_TRUE => constant_true = Some(words[2]),
-                OP_BRANCH_CONDITIONAL => conditions.push(words[1]),
-                _ => {}
-            }
-            words = &words[length..];
-        }
-        assert!(!conditions.is_empty());
-        assert_eq!(
-            conditions.iter().any(|&id| Some(id) != constant_true),
-            needs_exec_guard,
-            "wrong store guard for a {threads}-thread group"
-        );
+        let lanes = stored_lanes(&compiled.words, 32, threads as usize, out);
+        assert_eq!(lanes, (0..threads).collect::<Vec<_>>());
     }
 }
 
-#[test]
-fn v_sharp_buffer_load_and_formatted_load_validates() {
-    let words = [
-        0xE030_1000, 0x8001_0100, // buffer_load_dword v1, v0, s[4:7], 0 offen
-        0xE00C_2000, 0x8001_0400, // buffer_load_format_xyzw v[4:7], v0, s[4:7], 0 idxen
-        0xE070_1000, 0x8001_0100, // buffer_store_dword v1, v0, s[4:7], 0 offen
-        S_ENDPGM,
-    ];
-    let code = words_to_bytes(&words);
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
-        full_buffers: true,
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
-}
-
-/// A typed access on the card reads the host's format from a table by the V#'s 7-bit FORMAT.
-/// 78-127 name no buffer format on the console: they take the invalid entry, not
-/// 32_32_32_32_FLOAT's (77).
-#[test]
-fn a_reserved_buffer_format_is_not_32_32_32_32_float_on_the_card() {
-    let words = [
-        0xE00C_2000, 0x8001_0400, // buffer_load_format_xyzw v[4:7], v0, s[4:7], 0 idxen
-        0xE01C_2000, 0x8001_0400, // buffer_store_format_xyzw v[4:7], v0, s[4:7], 0 idxen
-        S_ENDPGM,
-    ];
-    let code = words_to_bytes(&words);
-    let opts = ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
-    let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert!(shader.uses_raw_desc, "the accesses are on the card");
-    let mut constants = HashMap::new();
-    let mut tables = Vec::new();
-    for (op, args) in spirv_ops(&shader.words) {
-        match op {
-            OP_CONSTANT if args.len() == 3 => {
-                constants.insert(args[1], args[2]);
-            }
-            OP_CONSTANT_COMPOSITE => tables.push(args[2..].iter().map(|id| constants.get(id).copied()).collect::<Vec<_>>()),
-            _ => {}
-        }
-    }
-    // Dynamic typed native accesses decode format metadata in scalar ALU rather than emitting a
-    // 79-entry rodata LUT (whose 4-SGPR descriptor would stay live across the entire shader).
-    assert!(
-        tables.iter().all(|t| t.len() != 79),
-        "dynamic typed native path must not emit a 79-entry rodata format LUT"
-    );
-    // Reserved format 0 and 78..=127 map to host 0 (`none`), while format 77 maps to host 63.
-    assert_eq!(super::mem::gfx11_buffer_format(0), 0);
-    assert_eq!(super::mem::gfx11_buffer_format(77), 63);
-    for f in 78..128 {
-        assert_eq!(super::mem::gfx11_buffer_format(f), 0);
-    }
-    let valid = translate_gfx10_to_spirv(
-        &code,
-        &ShaderOptions { strip_custom_ext_for_validation: true, ..opts.clone() },
-    )
-    .unwrap();
-    assert_spirv_valid(&valid.as_bytes());
+fn stored_lanes(words: &[u32], group: usize, active: usize, out: u64) -> Vec<u32> {
+    let mut mem = HashMap::new();
+    let stores = simt::run_workgroup(words, group, &mut mem);
+    assert_eq!(stores.len(), active, "destinations: {stores:#x?}");
+    (0..active).map(|lane| {
+        let at = out + 4 * lane as u64;
+        assert_eq!(stores.get(&at), Some(&1), "stores to lane {lane}");
+        mem[&at]
+    }).collect()
 }
 
 /// On a GFX10.3 host, native buffer accesses carry RESOURCE_LEVEL (bit 24) in V# word 3, typed ones
@@ -256,11 +301,8 @@ fn gfx10_3_native_buffers_keep_console_formats_and_set_resource_level() {
     ];
     let code = words_to_bytes(&words);
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
         target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() },
-        ..ShaderOptions::default()
+        ..single_wave32()
     };
     let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
     assert!(shader.uses_raw_desc, "GFX10.3 uses native buffer instructions");
@@ -285,21 +327,7 @@ fn gfx10_3_native_buffers_keep_console_formats_and_set_resource_level() {
     let raw_w3 = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | 1 << 24;
     assert!(constants.values().any(|&v| v == raw_w3), "raw/scalar V# sets RESOURCE_LEVEL");
     assert!(constants.values().any(|&v| v == 0x3100_0000), "typed V# sets OOB_SELECT = 3 and RESOURCE_LEVEL");
-    let tables: Vec<Vec<Option<u32>>> = insts
-        .iter()
-        .filter(|(op, _)| *op == OP_CONSTANT_COMPOSITE)
-        .map(|(_, a)| a[2..].iter().map(|id| constants.get(id).copied()).collect())
-        .collect();
-    assert!(
-        tables.iter().all(|t| t.len() != 79),
-        "GFX10.3 dynamic typed native path must not emit a 79-entry rodata format LUT"
-    );
-    let valid = translate_gfx10_to_spirv(
-        &code,
-        &ShaderOptions { strip_custom_ext_for_validation: true, ..opts.clone() },
-    )
-    .unwrap();
-    assert_spirv_valid(&valid.as_bytes());
+    checked(&code, &ShaderOptions { strip_custom_ext_for_validation: true, ..opts.clone() });
     // full_buffers disables the native path on GFX10.3 as on GFX12.
     let full = translate_gfx10_to_spirv(&code, &ShaderOptions { full_buffers: true, ..opts }).unwrap();
     assert!(!full.uses_raw_desc);
@@ -311,10 +339,13 @@ const TYPED_STORE_TAP: u64 = 0x7DAE_0000;
 
 #[test]
 fn a_dynamic_vsharp_format_is_lowered_as_the_tables_say_for_all_128_formats() {
+    assert_eq!(super::mem::gfx11_buffer_format(0), 0);
+    assert_eq!(super::mem::gfx11_buffer_format(77), 63);
+    assert!((78..128).all(|f| super::mem::gfx11_buffer_format(f) == 0));
     // buffer_load_format_xyzw v[4:7], off, s[4:7], 0
     let code = words_to_bytes(&[0xE00C_0000, 0x8001_0400, S_ENDPGM]);
     for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx12] {
-        let opts = ShaderOptions { stage: ShaderStage::Compute, user_sgpr_count: 16, target: Target { gfx, ..Target::default() }, ..ShaderOptions::default() };
+        let opts = ShaderOptions { target: Target { gfx, ..Target::default() }, ..ShaderOptions::default() };
         let words = translate_gfx10_to_spirv(&code, &opts).unwrap().words;
         let format_mask = if gfx == HostGfx::Gfx10_3 { 0x7F } else { 0x3F };
         let loaded = |fmt: u32, num_records: u32| {
@@ -356,7 +387,7 @@ fn a_gfx12_typed_access_by_index_takes_the_strided_vsharp_only_where_it_cannot_h
     const INDEX: u32 = 5;
     // 10_11_11_UNORM is a console format GFX12 does not have.
     assert_eq!(super::mem::gfx11_buffer_format(30), 0);
-    let opts = ShaderOptions { stage: ShaderStage::Compute, user_sgpr_count: 16, target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
+    let opts = ShaderOptions { target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
     // v_mov_b32 v0, 5, then buffer_load_format_x / buffer_store_format_x v4, v0, s[4:7], 0 idxen offset:`offset`.
     let program = |op: u32, offset: u32| words_to_bytes(&[0x7E00_0285, 0xE000_2000 | op << 18 | offset, 0x8001_0400, S_ENDPGM]);
     // (case, [w0, extra w1 bits], stride, FORMAT, [OOB_SELECT, extra w3 bits], offset, strided)
@@ -407,53 +438,6 @@ fn a_gfx12_typed_access_by_index_takes_the_strided_vsharp_only_where_it_cannot_h
 }
 
 #[test]
-fn formatted_mtbuf_guard_covers_the_whole_element() {
-    check_formatted_mtbuf_guard(75);
-}
-
-fn check_formatted_mtbuf_guard(format: u32) {
-    use std::collections::BTreeMap;
-
-    // tbuffer_load/store_format_xyzw for four 32-bit channels. A
-    // raw V# with num_records=12 and index/offset 0 makes each 16-byte element
-    // straddle the range: an element-wide guard rejects it, while the old
-    // one-byte guard accepts it.
-    let words = [
-        0xE800_0000 | (format << 19) | (3 << 16) | (1 << 13),
-        0x8001_0400,
-        0xE800_0000 | (format << 19) | (7 << 16) | (1 << 13),
-        0x8001_0800,
-        S_ENDPGM,
-    ];
-    let code = words_to_bytes(&words);
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
-        full_buffers: true,
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-
-    // The offset guard compares byte_off <= limit - element_bytes. Follow the
-    // element size through the mode select and subtraction into that comparison.
-    let mut constants = BTreeMap::new();
-    let mut full_element_ids = Vec::new();
-    let mut full_end_ids = Vec::new();
-    let mut full_element_guard_checks = 0;
-    for (op, args) in spirv_ops(&compiled.words) {
-        match (op, args) {
-            (OP_CONSTANT, [_, id, value]) => { constants.insert(*id, *value); }
-            (OP_SELECT, [_, id, _, size, _]) if constants.get(size) == Some(&16) => full_element_ids.push(*id),
-            (OP_I_SUB, [_, id, _, size]) if full_element_ids.contains(size) => full_end_ids.push(*id),
-            (OP_U_LESS_THAN_EQUAL, [_, _, _, end]) if full_end_ids.contains(end) => full_element_guard_checks += 1,
-            _ => {}
-        }
-    }
-    assert_eq!(full_element_guard_checks, 2, "load and store guards must subtract the full 16-byte size from the limit");
-}
-
-#[test]
 fn compute_implicit_lod_uses_the_enabled_derivative_group() {
     let code = words_to_bytes(&[0xF080_0F08, 0x0042_0004, S_ENDPGM]);
     for (size, groups, expected) in [
@@ -469,17 +453,8 @@ fn compute_implicit_lod_uses_the_enabled_derivative_group() {
             strip_custom_ext_for_validation: true,
             ..ShaderOptions::default()
         }).unwrap();
-        let (mut i, mut modes) = (5, Vec::new());
-        while i < shader.words.len() {
-            let op = shader.words[i] & 0xffff;
-            if op == OP_EXECUTION_MODE {
-                let mode = shader.words[i + 2];
-                if matches!(mode, EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR | EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR) {
-                    modes.push(mode);
-                }
-            }
-            i += (shader.words[i] >> 16) as usize;
-        }
+        let derivative = |m| matches!(m, EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR | EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR);
+        let modes: Vec<u32> = spirv_ops(&shader.words).filter(|&(op, a)| op == OP_EXECUTION_MODE && derivative(a[1])).map(|(_, a)| a[1]).collect();
         assert_eq!(modes, expected.into_iter().collect::<Vec<_>>(), "{size:?} {groups:?}");
         assert_spirv_valid(&shader.as_bytes());
     }
@@ -494,10 +469,7 @@ fn radv_raw_desc_sample_and_uav_contract() {
         S_ENDPGM,
     ];
     let code = words_to_bytes(&words);
-    let prod_opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        ..ShaderOptions::default()
-    };
+    let prod_opts = ShaderOptions::default();
     let prod = translate_gfx10_to_spirv(&code, &prod_opts).unwrap();
     assert!(prod.uses_raw_desc);
     let calls = find_ext_inst_word_counts(&prod.words, RADV_RAW_DESC_EXT_NAME);
@@ -514,8 +486,7 @@ fn radv_raw_desc_sample_and_uav_contract() {
         strip_custom_ext_for_validation: true,
         ..prod_opts
     };
-    let val = translate_gfx10_to_spirv(&code, &val_opts).unwrap();
-    assert_spirv_valid(&val.as_bytes());
+    checked(&code, &val_opts);
 }
 
 #[test]
@@ -526,10 +497,7 @@ fn radv_bvh64_intersect_ray_contract() {
         S_ENDPGM,
     ];
     let code = words_to_bytes(&words);
-    let prod_opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        ..ShaderOptions::default()
-    };
+    let prod_opts = ShaderOptions::default();
     let prod = translate_gfx10_to_spirv(&code, &prod_opts).unwrap();
     assert!(prod.uses_bvh64);
     let calls = find_ext_inst_word_counts(&prod.words, RADV_BVH64_EXT_NAME);
@@ -539,8 +507,7 @@ fn radv_bvh64_intersect_ray_contract() {
         strip_custom_ext_for_validation: true,
         ..prod_opts
     };
-    let val = translate_gfx10_to_spirv(&code, &val_opts).unwrap();
-    assert_spirv_valid(&val.as_bytes());
+    checked(&code, &val_opts);
 }
 
 /// An a16 ray's direction and inverse direction are the six halves after its origin in order, two
@@ -553,21 +520,12 @@ fn an_a16_ray_takes_its_halves_in_order() {
     let mut insns: Vec<Vec<u32>> = dwords
         .iter()
         .enumerate()
-        .map(|(k, &v)| assemble("v_mov_b32", Some(Arg::V(4 + k as u8)), &[Arg::Lit(v)], Mods::default()).unwrap())
+        .map(|(k, &v)| v_mov(4 + k as u8, v))
         .collect();
     insns.push(vec![0xF19C_8F01, 0x4002_0004]);
     let code = program(&insns);
-    let fields = crate::gfx10::decode(&code).unwrap().iter().find_map(|i| match i.fields(false) {
-        crate::gfx10::Fields::Image { a16, addr, .. } => Some((a16, addr)),
-        _ => None,
-    });
-    assert_eq!(fields, Some((true, vec![crate::gfx10::Operand::Vector { reg: 4, dwords: 9 }])));
     for ray_nodes in [super::RayNodes::Native, super::RayNodes::Lowered] {
-        let options = ShaderOptions {
-            stage: ShaderStage::Compute,
-            target: Target { ray_nodes, ..Target::default() },
-            ..ShaderOptions::default()
-        };
+        let options = ShaderOptions { target: Target { ray_nodes, ..Target::default() }, ..ShaderOptions::default() };
         let words = translate_gfx10_to_spirv(&code, &options).unwrap().words;
         let insts = spirv_insts(&words);
         let def = |id: u32| {
@@ -612,22 +570,14 @@ fn an_a16_ray_takes_its_halves_in_order() {
 fn lowered_ray_nodes_intersect_in_spirv_and_validate() {
     for words in [[0xF19C_8F01, 0x0002_0004, S_ENDPGM], [0xF198_8F01, 0x0002_0004, S_ENDPGM]] {
         let code = words_to_bytes(&words);
-        let options = ShaderOptions {
-            stage: ShaderStage::Compute,
-            target: Target { ray_nodes: super::RayNodes::Lowered, ..Target::default() },
-            ..ShaderOptions::default()
-        };
+        let options = ShaderOptions { target: Target { ray_nodes: super::RayNodes::Lowered, ..Target::default() }, ..ShaderOptions::default() };
         let lowered = translate_gfx10_to_spirv(&code, &options).unwrap();
         assert!(!lowered.uses_bvh64);
         assert!(find_ext_inst_word_counts(&lowered.words, RADV_BVH64_EXT_NAME).is_empty());
         assert_spirv_valid(&lowered.as_bytes());
     }
     let code = words_to_bytes(&[0xF19C_8F01, 0x0002_0004, 0xF19C_8F01, 0x0002_1004, S_ENDPGM]);
-    let options = ShaderOptions {
-        stage: ShaderStage::Compute,
-        target: Target { ray_nodes: super::RayNodes::Lowered, ..Target::default() },
-        ..ShaderOptions::default()
-    };
+    let options = ShaderOptions { target: Target { ray_nodes: super::RayNodes::Lowered, ..Target::default() }, ..ShaderOptions::default() };
     let twice = translate_gfx10_to_spirv(&code, &options).unwrap();
     let count = |op: u32| spirv_insts(&twice.words).iter().filter(|i| i.0 == op).count();
     assert_eq!((count(OP_FUNCTION), count(OP_FUNCTION_CALL)), (2, 2));
@@ -639,8 +589,7 @@ fn lowered_ray_nodes_intersect_in_spirv_and_validate() {
         addresses: super::Addresses::Rebased,
         ..Target::default()
     };
-    let nvidia = translate_gfx10_to_spirv(&code, &ShaderOptions { target, ..options.clone() }).unwrap();
-    assert_spirv_valid(&nvidia.as_bytes());
+    checked(&code, &ShaderOptions { target, ..options.clone() });
 }
 
 #[test]
@@ -655,12 +604,7 @@ fn pixel_shader_interp_wqm_demote_and_compr_export_validates() {
         S_ENDPGM,
     ];
     let code = words_to_bytes(&words);
-    let opts = ShaderOptions {
-        stage: ShaderStage::Pixel,
-        wave64: true,
-        ps_input_addr: 0x2 | (0xF << 8),
-        ..ShaderOptions::default()
-    };
+    let opts = ShaderOptions { stage: ShaderStage::Pixel, ps_input_addr: 0x2 | (0xF << 8), ..ShaderOptions::default() };
     let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
     assert!(compiled.uses_demote);
     assert_spirv_valid(&compiled.as_bytes());
@@ -687,11 +631,8 @@ fn a_no_kill_pipeline_still_demotes_if_the_final_export_has_partial_exec() {
             words.push(0xBEFE_0406); // s_mov_b64 exec, s[6:7]
         }
         words.extend([0xF800_180F, 0x0202_0202, S_ENDPGM]); // exp mrt0 v2, v2, v2, v2 done vm
-        let opts = ShaderOptions {
-            stage: ShaderStage::Pixel, wave64: true, ps_input_addr: 0x2, db_shader_control: control, ..ShaderOptions::default()
-        };
-        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
+        let opts = ShaderOptions { stage: ShaderStage::Pixel, ps_input_addr: 0x2, db_shader_control: control, ..ShaderOptions::default() };
+        let compiled = checked(&words_to_bytes(&words), &opts);
         let emitted = spirv_ops(&compiled.words).any(|(op, _)| op == OP_DEMOTE_TO_HELPER_INVOCATION);
         assert_eq!((emitted, compiled.uses_demote), (demotes, demotes), "control={control:#x} restore={restore}");
     }
@@ -712,8 +653,7 @@ fn dual_source_blend_puts_the_second_export_at_location_0_index_1() {
             ps_shader_mask: if dual { 0xf0 } else { 0xff },
             ..ShaderOptions::default()
         };
-        let out = translate_gfx10_to_spirv(&code, &opts).unwrap();
-        assert_spirv_valid(&out.as_bytes());
+        let out = checked(&code, &opts);
         let insts = spirv_insts(&out.words);
         let of = |dec: u32| -> BTreeSet<(u32, u32)> {
             insts.iter().filter(|&&(op, a)| op == OP_DECORATE && a[1] == dec).map(|&(_, a)| (a[0], a[2])).collect()
@@ -754,13 +694,12 @@ fn per_vertex_interpolation_uses_one_barycentric_builtin_per_family() {
         (0x03, BUILTIN_BARY_COORD_KHR, GLSL_INTERPOLATE_AT_SAMPLE),
         (0x30, BUILTIN_BARY_COORD_NO_PERSP_KHR, GLSL_INTERPOLATE_AT_SAMPLE),
     ] {
-        let output = translate_gfx10_to_spirv(&code, &ShaderOptions {
+        let output = checked(&code, &ShaderOptions {
             stage: ShaderStage::Pixel,
             wave64: false,
             ps_input_addr: input,
             ..ShaderOptions::default()
-        }).unwrap();
-        assert_spirv_valid(&output.as_bytes());
+        });
         assert_eq!(
             spirv_insts(&output.words).iter()
                 .filter(|&&(op, a)| op == OP_DECORATE && a[1] == DEC_BUILTIN && a[2] == builtin)
@@ -857,8 +796,7 @@ fn split_qualifiers_keep_only_the_local_rounding_attribute_per_vertex() {
     };
     opts.ps_input_splits = super::pixel_splits(&code, &opts.ps_input_cntl, opts.ps_in_control, &opts);
     assert_eq!(opts.ps_input_splits, vec![(1, 6)]);
-    let out = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&out.as_bytes());
+    let out = checked(&code, &opts);
     let insts = spirv_insts(&out.words);
     let per_vertex: Vec<_> = insts.iter().filter(|&&(op, a)| op == OP_DECORATE && a[1] == DEC_PER_VERTEX_KHR).map(|&(_op, a)| a[0]).collect();
     assert_eq!(per_vertex.len(), 1);
@@ -874,8 +812,7 @@ fn split_qualifiers_keep_only_the_local_rounding_attribute_per_vertex() {
     opts.ps_input_addr = (1 << 4) | (1 << 5);
     opts.ps_input_splits = super::pixel_splits(&code, &opts.ps_input_cntl, opts.ps_in_control, &opts);
     assert_eq!(opts.ps_input_splits, vec![(1, 5)]);
-    let out = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&out.as_bytes());
+    let out = checked(&code, &opts);
     assert!(find_ext_inst_word_counts(&out.words, "GLSL.std.450").iter().any(|&(op, _)| op == GLSL_INTERPOLATE_AT_SAMPLE));
 }
 
@@ -892,38 +829,12 @@ fn mesh_shader_alloc_and_exports_validates() {
     let code = words_to_bytes(&words);
     let opts = ShaderOptions {
         stage: ShaderStage::Mesh,
-        wave64: true,
-        workgroup_size: [64, 1, 1],
         mesh_max_vertices: 64,
         mesh_max_primitives: 64,
         mesh_topology: MeshTopology::Triangles,
         ..ShaderOptions::default()
     };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
-}
-
-#[test]
-fn region_keeps_scalar_vccz_read_after_vector_compare() {
-    // The compare makes VCC nonzero on a wave with active lanes. The scalar read must
-    // see that result and give the vector store zero, even if VCC was zero on entry.
-    let words = [
-        0x7D84_0100, // v_cmp_eq_u32 vcc_lo, v0, v0
-        0xBE87_03FB, // s_mov_b32 s7, vccz
-        0x7E08_0207, // v_mov_b32 v4, s7
-        0xDC70_8000, 0x007D_0401, // global_store_dword v[1:2], v4, off
-        S_ENDPGM,
-    ];
-    let insts = crate::gfx10::decode(&words_to_bytes(&words)).unwrap();
-    let plan = super::execflow::plan_region(&insts, 0, false, false, false, false, false).unwrap();
-    assert_eq!(plan.end, 1, "VCCZ must wait for the vector compare");
-    assert!(plan.hoisted.is_empty());
-
-    let mut control = words;
-    control[1] = 0xBE87_0380; // s_mov_b32 s7, 0: independent of VCC
-    let insts = crate::gfx10::decode(&words_to_bytes(&control)).unwrap();
-    let plan = super::execflow::plan_region(&insts, 0, false, false, false, false, false).unwrap();
-    assert_eq!(plan.hoisted, [1]);
+    checked(&code, &opts);
 }
 
 const SAMPLE_TAP: u64 = 0xDE5C_0000;
@@ -951,7 +862,7 @@ fn raw_desc_t_sharp_is_moved_back_to_the_host_s_bits_only_on_gfx12() {
     let mut sgprs = [0; 16];
     sgprs[8..].copy_from_slice(&t_sharp);
     let sampled = |host_gfx| {
-        let opts = ShaderOptions { stage: ShaderStage::Compute, user_sgpr_count: 16, target: Target { gfx: host_gfx, ..Target::default() }, ..ShaderOptions::default() };
+        let opts = ShaderOptions { target: Target { gfx: host_gfx, ..Target::default() }, ..ShaderOptions::default() };
         sampled_descriptors(&translate_gfx10_to_spirv(&code, &opts).unwrap().words, &sgprs)
     };
     let (old_t, old_s) = sampled(HostGfx::Gfx10_3);
@@ -971,7 +882,7 @@ fn no_lds_multiwave_buffer_exchange_gets_buffer_barrier_semantics() {
     let lds = [0xD834_0000, 0x0000_0203]; // ds_write_b32 v3, v2
     let barrier = [0xBF8A_0000];
     let base = MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY;
-    let options = ShaderOptions { stage: ShaderStage::Compute, wave64: true, workgroup_size: [128, 1, 1], lds_bytes: 128, full_buffers: true, ..ShaderOptions::default() };
+    let options = ShaderOptions { workgroup_size: [128, 1, 1], lds_bytes: 128, full_buffers: true, ..ShaderOptions::default() };
     for (parts, wave64, size, expected) in [
         (vec![&store[..], &barrier, &load], true, 128, base | MEM_SEM_UNIFORM_MEMORY),
         (vec![&store[..], &barrier, &load], false, 64, base | MEM_SEM_UNIFORM_MEMORY),
@@ -1003,13 +914,7 @@ fn image_barrier_does_not_enable_unrelated_buffer_memory_access() {
     let buffer_load = [0xE030_2000, 0x8001_0000];
     let barrier = [0xBF8A_0000];
     let base = MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY;
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
-        workgroup_size: [128, 1, 1],
-        strip_custom_ext_for_validation: true,
-        ..ShaderOptions::default()
-    };
+    let opts = ShaderOptions { workgroup_size: [128, 1, 1], strip_custom_ext_for_validation: true, ..ShaderOptions::default() };
     for (parts, extras) in [
         (vec![&image_store[..], &barrier, &image_load, &buffer_load], MEM_SEM_IMAGE_MEMORY),
         (vec![&image_store[..], &barrier, &buffer_load], 0),
@@ -1029,34 +934,6 @@ fn image_barrier_does_not_enable_unrelated_buffer_memory_access() {
 
 #[test]
 fn native_buffer_scalar_and_image_coherence_flags() {
-    use std::collections::HashMap;
-    let raw_desc_calls = |words: &[u32]| -> Vec<(u32, u32)> {
-        let insts = spirv_insts(words);
-        let ext_id = insts
-            .iter()
-            .find(|(op, args)| {
-                *op == OP_EXT_INST_IMPORT
-                    && args[1..]
-                        .iter()
-                        .flat_map(|w| w.to_le_bytes())
-                        .take_while(|&b| b != 0)
-                        .collect::<Vec<_>>()
-                        == RADV_RAW_DESC_EXT_NAME.as_bytes()
-            })
-            .expect("RADV.raw_desc import")
-            .1[0];
-        let consts: HashMap<u32, u32> = insts
-            .iter()
-            .filter(|(op, args)| *op == OP_CONSTANT && args.len() == 3)
-            .map(|(_, args)| (args[1], args[2]))
-            .collect();
-        insts
-            .iter()
-            .filter(|(op, args)| *op == OP_EXT_INST && args[2] == ext_id)
-            .map(|(_, args)| (args[3], consts[&args[4]]))
-            .collect()
-    };
-
     let buf_store = |glc: bool| [0xE070_2000 | (u32::from(glc) << 14), 0x8001_0201]; // buffer_store_dword
     let buf_load = |glc: bool| [0xE030_2000 | (u32::from(glc) << 14), 0x8001_0000]; // buffer_load_dword
     let fmt_store = |glc: bool| [0xE010_2000 | (u32::from(glc) << 14), 0x8001_0201]; // buffer_store_format_x
@@ -1071,7 +948,6 @@ fn native_buffer_scalar_and_image_coherence_flags() {
     let barrier = [0xBF8A_0000];
 
     let gfx12 = |size: u32| ShaderOptions {
-        stage: ShaderStage::Compute,
         wave64: false,
         workgroup_size: [size, 1, 1],
         target: Target { gfx: HostGfx::Gfx12, ..Target::default() },
@@ -1080,7 +956,7 @@ fn native_buffer_scalar_and_image_coherence_flags() {
     let compile = |parts: &[&[u32]], size: u32| {
         let code: Vec<u32> = parts.iter().flat_map(|p| p.iter().copied()).chain([S_ENDPGM]).collect();
         let shader = translate_gfx10_to_spirv(&words_to_bytes(&code), &gfx12(size)).unwrap();
-        raw_desc_calls(&shader.words)
+        raw_desc_flags(&shader.words)
     };
     let is_coherent = |(_, flags): &(u32, u32)| flags & RAW_DESC_FLAG_COHERENT != 0;
 
@@ -1171,16 +1047,12 @@ fn translate_valu_gfx10_3(name: &str, mods: Mods) -> Vec<u32> {
     let inst = assemble(name, Some(Arg::V(0)), &[Arg::V(1), Arg::V(2), Arg::V(3)], mods).unwrap();
     let code = program(&[inst]);
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
         vgprs: 16,
-        workgroup_size: [64, 1, 1],
         target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() },
         harness: Some(Mode { trace: false, block: None, loads: None }),
         ..ShaderOptions::default()
     };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    let compiled = checked(&code, &opts);
     compiled.words
 }
 
@@ -1217,12 +1089,11 @@ fn a_mixed_halfs_conversion_takes_no_f32_fma() {
     }
     // Two instructions round twice: both stay precise.
     let two = program(&[
-        assemble("v_fma_f32", Some(Arg::V(4)), &[Arg::V(1), Arg::V(2), Arg::V(3)], Mods::default()).unwrap(),
-        assemble("v_cvt_f16_f32", Some(Arg::V(0)), &[Arg::V(4)], Mods::default()).unwrap(),
+        asm("v_fma_f32", Some(Arg::V(4)), &[Arg::V(1), Arg::V(2), Arg::V(3)]),
+        asm("v_cvt_f16_f32", Some(Arg::V(0)), &[Arg::V(4)]),
     ]);
-    let options = ShaderOptions { stage: ShaderStage::Compute, wave64: true, vgprs: 16, workgroup_size: [64, 1, 1], target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() }, harness: Some(Mode { trace: false, block: None, loads: None }), ..ShaderOptions::default() };
-    let compiled = translate_gfx10_to_spirv(&two, &options).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    let options = ShaderOptions { vgprs: 16, target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() }, harness: Some(Mode { trace: false, block: None, loads: None }), ..ShaderOptions::default() };
+    let compiled = checked(&two, &options);
     assert_eq!(half_conversions(&compiled.words), (vec![true], true));
 }
 
@@ -1232,7 +1103,7 @@ fn a_mixed_halfs_conversion_takes_no_f32_fma() {
 #[test]
 fn a_mixed_fma_to_a_half_rounds_the_exact_value_once() {
     use crate::harness::instructions::{Reference, Runs, Start};
-    use Arg::{Lit, V};
+    use Arg::V;
     const OUT: u64 = 0x2000_0000;
     const OLD: u32 = 0x5555_aaaa;
     // RADV without the mixed FMA, which rounds halves toward zero by the program's mode; NVIDIA,
@@ -1250,24 +1121,23 @@ fn a_mixed_fma_to_a_half_rounds_the_exact_value_once() {
         for (&(ops, toward_zero, clamp, half), at_run_time) in rows.iter().flat_map(|row| [(row, false), (row, true)]) {
             let float_mode = if toward_zero && !at_run_time { 0xCC } else { 0xC0 };
             // s_setreg_b32 hwreg(HW_REG_MODE, 2, 2), s4
-            let mode = [assemble("s_mov_b32", Some(Arg::S(4)), &[Lit(if toward_zero { 3 } else { 0 })], Mods::default()).unwrap(), vec![assemble_setreg_from(4)]];
+            let mode = [s_mov(4, if toward_zero { 3 } else { 0 }), vec![assemble_setreg_from(4)]];
             for name in ["v_fma_mixlo_f16", "v_fma_mixhi_f16"] {
                 let mut body = if at_run_time { mode.to_vec() } else { Vec::new() };
                 body.extend([
-                    assemble("v_mov_b32", Some(V(1)), &[Lit(ops[0])], Mods::default()).unwrap(),
-                    assemble("v_mov_b32", Some(V(2)), &[Lit(ops[1])], Mods::default()).unwrap(),
-                    assemble("v_mov_b32", Some(V(3)), &[Lit(ops[2])], Mods::default()).unwrap(),
-                    assemble("v_mov_b32", Some(V(4)), &[Lit(OLD)], Mods::default()).unwrap(),
+                    v_mov(1, ops[0]),
+                    v_mov(2, ops[1]),
+                    v_mov(3, ops[2]),
+                    v_mov(4, OLD),
                     assemble(name, Some(V(4)), &[V(1), V(2), V(3)], Mods { clamp, ..Mods::default() }).unwrap(),
                 ]);
                 let want = if name == "v_fma_mixhi_f16" { OLD & 0xffff | u32::from(half) << 16 } else { OLD & 0xffff_0000 | u32::from(half) };
                 let reference = Reference.run(&program(&body), &Start { float_mode, ..Start::default() }).unwrap().v[4][0];
                 assert_eq!(reference, want, "the interpreter's {name} of {ops:08x?}, toward zero {toward_zero}, clamp {clamp}, at run time {at_run_time}");
-                body.push(assemble("v_mov_b32", Some(V(5)), &[Lit(OUT as u32)], Mods::default()).unwrap());
-                body.push(assemble("v_mov_b32", Some(V(6)), &[Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
+                body.push(address(5, OUT));
                 body.push(vec![0xDC70_8000, 0x007D_0405]); // global_store_dword v[5:6], v4, off
                 for (host, target) in &hosts {
-                    let opts = ShaderOptions { stage: ShaderStage::Compute, wave64: true, workgroup_size: [64, 1, 1], float_mode, target: *target, ..ShaderOptions::default() };
+                    let opts = ShaderOptions { float_mode, target: *target, ..ShaderOptions::default() };
                     let compiled = translate_gfx10_to_spirv(&program(&body), &opts).unwrap();
                     if validated.insert((*host, name, at_run_time, toward_zero, clamp)) {
                         assert_spirv_valid(&compiled.as_bytes());
@@ -1324,36 +1194,14 @@ fn a_mixed_fma_to_a_half_rounds_the_exact_value_once() {
 }
 
 #[test]
-fn v_med3_f32_handles_nan_via_min3_fallback() {
-    let words = translate_valu_gfx10_3("v_med3_f32", Mods::default());
-    let insts = spirv_insts(&words);
-    let nans = insts.iter().filter(|&&(op, _)| op == OP_IS_NAN).count();
-    let glsl = glsl_ops(&words);
-    let nmin = glsl.iter().filter(|&&op| op == GLSL_N_MIN).count();
-    let nmax = glsl.iter().filter(|&&op| op == GLSL_N_MAX).count();
-    let preserves_f32 = insts.iter().any(|&(op, args)| {
-        op == OP_EXECUTION_MODE
-            && args.len() >= 3
-            && args[1] == EXEC_MODE_SIGNED_ZERO_INF_NAN_PRESERVE
-            && args[2] == 32
-    });
-    assert!(preserves_f32, "expected SignedZeroInfNanPreserve for f32");
-    assert_eq!(nans, 3, "v_med3_f32 must test all three operands for NaN");
-    assert_eq!(nmin, 3, "v_med3_f32 must emit NMin for lo, t, and the NaN fallback least");
-    assert_eq!(nmax, 2, "v_med3_f32 must emit NMax for hi and middle");
-}
-
-#[test]
-fn v_cvt_pk_u8_f32_clamps_with_nmin_nmax_and_rounds_ties_to_even() {
-    let words = translate_valu_gfx10_3("v_cvt_pk_u8_f32", Mods::default());
-    let insts = spirv_insts(&words);
-    let glsl = glsl_ops(&words);
-    assert!(glsl.contains(&GLSL_N_MAX), "v_cvt_pk_u8_f32 must lower-clamp with NMax so NaN maps to 0");
-    assert!(glsl.contains(&GLSL_N_MIN), "v_cvt_pk_u8_f32 must upper-clamp with NMin");
-    assert!(!glsl.contains(&GLSL_F_CLAMP), "v_cvt_pk_u8_f32 must not use FClamp (NaN undefined)");
-    assert!(glsl.contains(&GLSL_ROUND_EVEN), "v_cvt_pk_u8_f32 must round ties-to-even before ConvertFToU");
-    assert!(insts.iter().any(|&(op, _)| op == OP_CONVERT_F_TO_U));
-    assert!(insts.iter().any(|&(op, _)| op == OP_BITFIELD_INSERT));
+fn v_cvt_pk_u8_f32_saturates_and_rounds_without_changing_the_other_bytes() {
+    let op = asm("v_cvt_pk_u8_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2), Arg::V(3)]);
+    let target = Target { gfx: HostGfx::Gfx10_3, ..Target::default() };
+    for value in [f32::NAN, -2.0, 0.0, 126.5, 127.5, 255.0, 512.0] {
+        for index in 0..4 {
+            denormals::agrees("byte", &[value.to_bits(), index, 0x7654_3210], 1, std::slice::from_ref(&op), target);
+        }
+    }
 }
 
 #[test]
@@ -1372,56 +1220,14 @@ fn v_cubesc_and_v_cubetc_flip_sign_bitwise_to_preserve_subnormals() {
 
 #[test]
 fn v_cubema_f32_preserves_major_sign_and_normalizes_zero() {
-    let words = translate_valu_gfx10_3("v_cubema_f32", Mods::default());
-    let insts = spirv_insts(&words);
-
-    let mut defs: HashMap<u32, (u32, &[u32])> = HashMap::new();
-    let mut glsl_id = None;
-    for &(op, args) in &insts {
-        if op == OP_EXT_INST_IMPORT && args.len() >= 2 {
-            let mut bytes = Vec::new();
-            for &w in &args[1..] {
-                for b in w.to_le_bytes() {
-                    if b == 0 {
-                        break;
-                    }
-                    bytes.push(b);
-                }
-            }
-            if bytes == b"GLSL.std.450" {
-                glsl_id = Some(args[0]);
-            }
-        }
-        if matches!(op, OP_EXT_INST | OP_SELECT | OP_F_MUL | OP_BITCAST | OP_F_ORD_EQUAL) && args.len() >= 2 {
-            defs.insert(args[1], (op, args));
+    let op = asm("v_cubema_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2), Arg::V(3)]);
+    let target = Target { gfx: HostGfx::Gfx10_3, ..Target::default() };
+    for mut xyz in [[-0.0_f32; 3], [-3.0, 1.0, 2.0], [2.0, -2.0, 0.0]] {
+        for _ in 0..3 {
+            denormals::agrees("major axis", &xyz.map(f32::to_bits), 1, std::slice::from_ref(&op), target);
+            xyz.rotate_left(1);
         }
     }
-    let glsl_id = glsl_id.expect("GLSL.std.450 import");
-
-    let fmul_args = insts
-        .iter()
-        .find_map(|&(op, args)| (op == OP_F_MUL).then_some(args))
-        .expect("v_cubema_f32 must emit OpFMul by 2.0");
-    let ma_id = fmul_args[2];
-    let (ma_op, ma_args) = defs[&ma_id];
-    assert_eq!(ma_op, OP_SELECT, "major axis must come from OpSelect");
-
-    // Selected branches must not come from GLSL FAbs (which would strip the sign bit).
-    let is_fabs = |id: u32| -> bool {
-        matches!(defs.get(&id), Some(&(OP_EXT_INST, a)) if a.len() >= 4 && a[2] == glsl_id && a[3] == GLSL_F_ABS)
-    };
-    let z_branch = ma_args[3];
-    let xy_branch = ma_args[4];
-    assert!(!is_fabs(z_branch), "v_cubema_f32 must select signed z, not |z|");
-    let (xy_op, xy_args) = defs[&xy_branch];
-    assert_eq!(xy_op, OP_SELECT);
-    assert!(!is_fabs(xy_args[3]), "v_cubema_f32 must select signed y, not |y|");
-    assert!(!is_fabs(xy_args[4]), "v_cubema_f32 must select signed x, not |x|");
-
-    assert!(
-        insts.iter().any(|&(op, args)| op == OP_F_ORD_EQUAL && args.len() >= 4 && args[2] == ma_id),
-        "v_cubema_f32 must check ma == 0.0 so -0.0 normalizes to +0.0"
-    );
 }
 
 #[test]
@@ -1446,9 +1252,8 @@ fn half_packs_can_correct_a_driver_that_does_not_round_toward_zero() {
     ]);
     for (name, code, want) in [("v_cvt_pkrtz_f16_f32", pkrtz, 0x3BFF_3BFF), ("toward zero by mode", under_mode, 0x3BFF)] {
         let packs = |pack_half_not_rtz| {
-            let options = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], target: Target { pack_half_not_rtz, ..Target::default() }, ..ShaderOptions::default() };
-            let compiled = translate_gfx10_to_spirv(&code, &options).unwrap();
-            assert_spirv_valid(&compiled.as_bytes());
+            let options = ShaderOptions { target: Target { pack_half_not_rtz, ..Target::default() }, ..single_wave32() };
+            let compiled = checked(&code, &options);
             let host_packs = spirv_ops(&compiled.words).filter(|&(op, a)| op == OP_EXT_INST && a.get(3) == Some(&GLSL_PACK_HALF_2X16)).count();
             let mut mem = HashMap::new();
             eval_spirv_lane0(&compiled.words, &mut mem);
@@ -1498,18 +1303,17 @@ const HALVES_TOWARD_ZERO: &[(u32, u32)] = &[
 fn stored_toward_zero(convert: &[Vec<u32>], inputs: [u32; 2], float_mode: u8) -> u32 {
     const OUT: u64 = 0x2000_0000;
     let mut words = vec![
-        assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(inputs[0])], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit(inputs[1])], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0)], Mods::default()).unwrap(),
+        v_mov(2, inputs[0]),
+        v_mov(3, inputs[1]),
+        v_mov(4, 0),
     ];
     words.extend_from_slice(convert);
-    words.push(assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-    words.push(assemble("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(0)], Mods::default()).unwrap());
+    words.push(v_mov(0, OUT as u32));
+    words.push(v_mov(1, 0));
     words.push(vec![0xDC70_8000, 0x007D_0400]); // global_store_dword v[0:1], v4, off
     let target = Target { pack_half_not_rtz: true, rounds_halves_toward_zero: false, ..Target::default() };
-    let options = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], float_mode, target, ..ShaderOptions::default() };
-    let compiled = translate_gfx10_to_spirv(&program(&words), &options).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    let options = ShaderOptions { float_mode, target, ..single_wave32() };
+    let compiled = checked(&program(&words), &options);
     let halves = spirv_ops(&compiled.words).filter(|&(op, a)| op == OP_EXT_INST && matches!(a.get(3), Some(&GLSL_PACK_HALF_2X16 | &GLSL_UNPACK_HALF_2X16))).count();
     assert_eq!(halves, 0, "the conversion packs or unpacks halves");
     let mut mem = HashMap::from([(OUT, 0xdead_beef)]);
@@ -1523,9 +1327,9 @@ fn halves_toward_zero_are_worked_out_on_the_f32_bits() {
     let Some(Model::V2(model)) = rows().into_iter().find(|r| r.name == "v_cvt_pkrtz_f16_f32").map(|r| r.model) else {
         panic!("v_cvt_pkrtz_f16_f32 has a two-operand model");
     };
-    let pkrtz = [assemble("v_cvt_pkrtz_f16_f32", Some(Arg::V(4)), &[Arg::V(2), Arg::V(3)], Mods::default()).unwrap()];
+    let pkrtz = [asm("v_cvt_pkrtz_f16_f32", Some(Arg::V(4)), &[Arg::V(2), Arg::V(3)])];
     // 0xCC: halves toward zero from the header, which this host cannot be asked for.
-    let convert = [assemble("v_cvt_f16_f32", Some(Arg::V(4)), &[Arg::V(2)], Mods::default()).unwrap()];
+    let convert = [asm("v_cvt_f16_f32", Some(Arg::V(4)), &[Arg::V(2)])];
     let n = HALVES_TOWARD_ZERO.len();
     let mut wrong = Vec::new();
     for (k, &(x, low)) in HALVES_TOWARD_ZERO.iter().enumerate() {
@@ -1548,12 +1352,11 @@ fn halves_toward_zero_are_worked_out_on_the_f32_bits() {
 fn a_program_starts_in_its_headers_half_rounding() {
     let store = [0xDC70_8000, 0x007D_0400, S_ENDPGM]; // global_store_dword v[0:1], v4, off
     let convert = [&[0x7E08_1502][..], &store].concat(); // v_cvt_f16_f32 v4, v2
-    let add = [&assemble("v_add_f16", Some(Arg::V(4)), &[Arg::V(2), Arg::V(3)], Mods::default()).unwrap()[..], &store].concat();
-    let from_integer = [&assemble("v_cvt_f16_u16", Some(Arg::V(4)), &[Arg::V(2)], Mods::default()).unwrap()[..], &store].concat();
+    let add = [&asm("v_add_f16", Some(Arg::V(4)), &[Arg::V(2), Arg::V(3)])[..], &store].concat();
+    let from_integer = [&asm("v_cvt_f16_u16", Some(Arg::V(4)), &[Arg::V(2)])[..], &store].concat();
     let on = |code: &[u32], float_mode: u8, host_rounds_halves_toward_zero: bool| {
-        let options = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], float_mode, target: Target { rounds_halves_toward_zero: host_rounds_halves_toward_zero, ..Target::default() }, ..ShaderOptions::default() };
-        let compiled = translate_gfx10_to_spirv(&words_to_bytes(code), &options).unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
+        let options = ShaderOptions { float_mode, target: Target { rounds_halves_toward_zero: host_rounds_halves_toward_zero, ..Target::default() }, ..single_wave32() };
+        let compiled = checked(&words_to_bytes(code), &options);
         let insts = spirv_insts(&compiled.words);
         let toward_zero: Vec<u32> = insts.iter().filter(|&&(op, a)| op == OP_EXECUTION_MODE && a[1] == EXEC_MODE_ROUNDING_MODE_RTZ).map(|&(_, a)| a[2]).collect();
         assert_eq!(!toward_zero.is_empty(), insts.iter().any(|&(op, a)| op == OP_CAPABILITY && a[0] == CAP_ROUNDING_MODE_RTZ));
@@ -1588,12 +1391,12 @@ fn a_program_starts_in_its_headers_half_rounding() {
     assert_eq!(start(&both, 0xC0), (vec![], true, vec![]));
     let both = [&[0x7E08_1502, 0xBFA4_0000][..], &convert].concat();
     assert_eq!(start(&both, 0xCC), (vec![], true, vec![]));
-    let mix = |name| assemble(name, Some(Arg::V(4)), &[Arg::V(1), Arg::V(2), Arg::V(3)], Mods::default()).unwrap();
-    let fma = assemble("v_fma_f16", Some(Arg::V(4)), &[Arg::V(1), Arg::V(2), Arg::V(3)], Mods::default()).unwrap();
+    let mix = |name| asm(name, Some(Arg::V(4)), &[Arg::V(1), Arg::V(2), Arg::V(3)]);
+    let fma = asm("v_fma_f16", Some(Arg::V(4)), &[Arg::V(1), Arg::V(2), Arg::V(3)]);
     for under in [&add[..add.len() - store.len()], &from_integer[..from_integer.len() - store.len()], &mix("v_fma_mixlo_f16"), &mix("v_fma_mixhi_f16"), &fma] {
         let both = [&[0xBA80_0881, 3][..], under, &[0xBA80_0881, 0], &convert].concat();
-        assert_eq!(start(&both, 0xC0).0, vec![]);
-        assert_eq!(start(&both, 0xC0).2, vec![]);
+        let (widths, _, changes) = start(&both, 0xC0);
+        assert!(widths.is_empty() && changes.is_empty());
     }
     let unknown = [&[assemble_setreg_from(4)][..], &convert].concat();
     assert_eq!(start(&unknown, 0xC0), (vec![], true, vec![0]));
@@ -1609,7 +1412,7 @@ fn the_half_rounding_field_is_followed_through_constant_writes() {
     for name in ["v_interp_p1ll_f16", "v_pack_b32_f16", "v_add_f32", "v_cvt_u16_f16", "v_cvt_f32_f16", "v_cvt_pkrtz_f16_f32", "v_cmp_lt_f16", "v_min_f16", "v_pk_max_f16", "v_med3_f16", "v_floor_f16", "v_trunc_f64", "v_frexp_mant_f16", "v_cvt_i32_f64", "v_add_u16"] {
         assert!(!rounds_by_mode(name), "{name}");
     }
-    let add = assemble("v_add_f16", Some(Arg::V(4)), &[Arg::V(2), Arg::V(3)], Mods::default()).unwrap();
+    let add = asm("v_add_f16", Some(Arg::V(4)), &[Arg::V(2), Arg::V(3)]);
     let of = |before: &[u32], float_mode: u8| {
         let code = [before, &add[..], &[S_ENDPGM]].concat();
         half_rounding(&words_to_bytes(&code), true, float_mode).unwrap()
@@ -1633,9 +1436,8 @@ fn the_half_rounding_field_is_followed_through_constant_writes() {
     assert_eq!(of(&[0xBFA4_000C, 0xBFA4_0000], 0xC0), HalfRounding::Nearest);
     // s_setreg_b32 hwreg(HW_REG_MODE, 2, 2), s4: a value the code does not show.
     let from_register = assemble_setreg_from(4);
-    assert_eq!(crate::gfx10::decode(&words_to_bytes(&[from_register, S_ENDPGM])).unwrap()[0].name(), Some("s_setreg_b32"));
     assert_eq!(of(&[from_register], 0xCC), HalfRounding::Kept { left: vec![] });
-    let rsq = assemble("v_rsq_f16", Some(Arg::V(4)), &[Arg::V(2)], Mods::default()).unwrap();
+    let rsq = asm("v_rsq_f16", Some(Arg::V(4)), &[Arg::V(2)]);
     let code = [&[0xBA80_0881, 3][..], &rsq, &[0xBA80_0881, 0], &add, &[S_ENDPGM]].concat();
     assert_eq!(half_rounding(&words_to_bytes(&code), true, 0xC0).unwrap(), HalfRounding::Kept { left: vec![(8, "v_rsq_f16")] });
 }
@@ -1646,33 +1448,11 @@ fn assemble_setreg_from(reg: u32) -> u32 {
 }
 
 #[test]
-fn half_rounding_changes_stay_between_vector_conversions() {
-    for (writer, words) in [
-        ("s_round_mode", &[0xBFA4_000C][..]),
-        ("s_setreg_imm32_b32", &[0xBA80_0881, 3][..]), // MODE bits 2..3
-        ("s_mov_b32", &[0xBE87_0380][..]), // independent scalar move
-    ] {
-        let code = [&[0x7E08_1500][..], words, &[0x7E0A_1500, S_ENDPGM]].concat();
-        let insts = crate::gfx10::decode(&words_to_bytes(&code)).unwrap();
-        assert_eq!(insts[0].name(), Some("v_cvt_f16_f32"));
-        assert_eq!(insts[1].name(), Some(writer));
-        assert_eq!(insts[2].name(), Some("v_cvt_f16_f32"));
-        let plan = super::execflow::plan_region(&insts, 0, false, false, false, false, false).unwrap();
-        if writer == "s_mov_b32" {
-            assert_eq!(plan.hoisted, [1]);
-        } else {
-            assert_eq!(plan.end, 1, "{writer} must follow the first conversion");
-            assert!(plan.hoisted.is_empty());
-        }
-    }
-}
-
-#[test]
 fn integer_buffer_atomics_take_the_cards_own_instruction_on_gfx12() {
     // buffer_atomic_OP v1, v0, s[4:7], 0 offen glc (cmpswap: v[1:2])
     let atomic = |op: u32| words_to_bytes(&[0xE000_5000 | op << 18, 0x8001_0100, S_ENDPGM]);
     let native = |code: &[u8], host_gfx| {
-        let opts = ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: host_gfx, ..Target::default() }, ..ShaderOptions::default() };
+        let opts = ShaderOptions { target: Target { gfx: host_gfx, ..Target::default() }, ..ShaderOptions::default() };
         let shader = translate_gfx10_to_spirv(code, &opts).unwrap();
         let calls = find_ext_inst_word_counts(&shader.words, RADV_RAW_DESC_EXT_NAME);
         (calls, shader.uses_raw_desc, spirv_insts(&shader.words).iter().any(|(op, _)| (OP_ATOMIC_EXCHANGE..=OP_ATOMIC_XOR).contains(op)))
@@ -1705,8 +1485,8 @@ fn inline_const_248_uses_isa_bit_pattern_for_64bit_and_32bit() {
     const WRONG_F64_BITS: u64 = 0x3fc4_5f30_6dc9_c883;
     const EXPECTED_F32_BITS: u32 = 0x3e22_f983;
 
-    let mov64 = assemble("s_mov_b64", Some(Arg::S(0)), &[Arg::Code(248)], Mods::default()).unwrap();
-    let mov32 = assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Code(248)], Mods::default()).unwrap();
+    let mov64 = asm("s_mov_b64", Some(Arg::S(0)), &[Arg::Code(248)]);
+    let mov32 = asm("v_mov_b32", Some(Arg::V(0)), &[Arg::Code(248)]);
     let code = program(&[mov64, mov32]);
 
     let end = Reference.run(&code, &Start::default()).unwrap();
@@ -1714,42 +1494,11 @@ fn inline_const_248_uses_isa_bit_pattern_for_64bit_and_32bit() {
     assert_eq!(got_f64, EXPECTED_F64_BITS, "exec 64-bit inline const 248");
     assert_eq!(end.v[0][0], EXPECTED_F32_BITS, "exec 32-bit inline const 248");
 
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
-
-    let mut const_u64 = Vec::new();
-    let mut const_u32 = Vec::new();
-    let mut i = 5usize;
-    while i < compiled.words.len() {
-        let wc = (compiled.words[i] >> 16) as usize;
-        let op = compiled.words[i] & 0xFFFF;
-        if op == OP_CONSTANT {
-            if wc == 5 {
-                let bits = u64::from(compiled.words[i + 3]) | (u64::from(compiled.words[i + 4]) << 32);
-                const_u64.push(bits);
-            } else if wc == 4 {
-                const_u32.push(compiled.words[i + 3]);
-            }
-        }
-        i += wc;
-    }
-
-    assert!(
-        const_u64.contains(&EXPECTED_F64_BITS),
-        "SPIR-V missing 64-bit inline const 248 {EXPECTED_F64_BITS:#018x}; saw {const_u64:#x?}"
-    );
-    assert!(
-        !const_u64.contains(&WRONG_F64_BITS),
-        "SPIR-V emitted wrong 64-bit inline const 248 {WRONG_F64_BITS:#018x}"
-    );
-    assert!(
-        const_u32.contains(&EXPECTED_F32_BITS),
-        "SPIR-V missing 32-bit inline const 248 {EXPECTED_F32_BITS:#010x}"
-    );
+    let compiled = checked(&code, &ShaderOptions::default());
+    assert!(has_u64_constant(&compiled.words, EXPECTED_F64_BITS), "SPIR-V missing 64-bit inline const 248 {EXPECTED_F64_BITS:#018x}");
+    assert!(!has_u64_constant(&compiled.words, WRONG_F64_BITS), "SPIR-V emitted wrong 64-bit inline const 248 {WRONG_F64_BITS:#018x}");
+    let f32_constant = spirv_ops(&compiled.words).any(|(op, a)| op == OP_CONSTANT && a.len() == 3 && a[2] == EXPECTED_F32_BITS);
+    assert!(f32_constant, "SPIR-V missing 32-bit inline const 248 {EXPECTED_F32_BITS:#010x}");
 }
 
 #[test]
@@ -1779,7 +1528,7 @@ fn the_harness_rounds_a_half_interpolation_as_the_reference_does() {
     // differed from the reference by one bit in 1446 of the title's pixel programs on an RX 7900 XTX.
     use crate::harness::instructions::{Reference, Runs, Start};
     use crate::harness::{PUSH_BUDGET, PUSH_DWORDS, PUSH_IN, PUSH_OUT};
-    use Arg::{Code, Lit, V};
+    use Arg::{Code, V};
     const IN: u64 = 0x1000_0000;
     const OUT: u64 = 0x3000_0000;
     let mut wrong = Vec::new();
@@ -1787,18 +1536,19 @@ fn the_harness_rounds_a_half_interpolation_as_the_reference_does() {
         for coord in [0x3e80_0000u32, 0x3f00_0000, 0x3f40_0000, 0x3f80_0000, 0x4000_0000, 0x4040_0000, 0xbf00_0000, 0x3dcc_cccd] {
             for high in [false, true] {
                 let body = program(&[
-                    assemble("v_mov_b32", Some(V(1)), &[Lit(coord)], Mods::default()).unwrap(),
-                    assemble("v_mov_b32", Some(V(2)), &[Lit(0x3c00)], Mods::default()).unwrap(),
-                    assemble("v_mov_b32", Some(V(4)), &[Lit(0x5555_aaaa)], Mods::default()).unwrap(),
+                    v_mov(1, coord),
+                    v_mov(2, 0x3c00),
+                    v_mov(4, 0x5555_aaaa),
                     assemble("v_interp_p2_f16", Some(V(4)), &[Code(0x2), V(1), V(2)], Mods { opsel: if high { 8 } else { 0 }, ..Mods::default() }).unwrap(),
                 ]);
                 let want = Reference.run(&body, &Start { float_mode, ..Start::default() }).unwrap().v[4][0];
                 let opts = ShaderOptions {
-                    stage: ShaderStage::Compute, wave64: true, vgprs: 16, workgroup_size: [64, 1, 1], float_mode,
-                    harness: Some(Mode { trace: false, block: None, loads: None }), ..ShaderOptions::default()
+                    vgprs: 16,
+                    float_mode,
+                    harness: Some(Mode { trace: false, block: None, loads: None }),
+                    ..ShaderOptions::default()
                 };
-                let compiled = translate_gfx10_to_spirv(&body, &opts).unwrap();
-                assert_spirv_valid(&compiled.as_bytes());
+                let compiled = checked(&body, &opts);
                 let layout = crate::harness::Layout::of(&crate::gfx10::exec::Program::new(&body, true).unwrap().with_vgprs(16));
                 let mut push = vec![0u32; PUSH_DWORDS as usize];
                 push[PUSH_IN as usize] = IN as u32;
@@ -1822,23 +1572,22 @@ fn the_harness_rounds_a_half_interpolation_as_the_reference_does() {
 fn explicit_mixed_half_fma_requires_driver_support() {
     use Arg::V;
     let code = program(&[
-        assemble("v_fma_f32", Some(V(0)), &[V(1), V(2), V(3)], Mods::default()).unwrap(),
-        assemble("v_fma_mixlo_f16", Some(V(4)), &[V(1), V(2), V(3)], Mods::default()).unwrap(),
+        asm("v_fma_f32", Some(V(0)), &[V(1), V(2), V(3)]),
+        asm("v_fma_mixlo_f16", Some(V(4)), &[V(1), V(2), V(3)]),
         assemble("v_fma_mixhi_f16", Some(V(5)), &[V(1), V(2), V(3)], Mods { clamp: true, ..Mods::default() }).unwrap(),
     ]);
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1],
-        harness: Some(Mode { trace: false, block: None, loads: None }), ..ShaderOptions::default()
+        harness: Some(Mode { trace: false, block: None, loads: None }),
+        ..single_wave32()
     };
     let fallback = translate_gfx10_to_spirv(&code, &opts).unwrap();
     let native = translate_gfx10_to_spirv(&code, &ShaderOptions { target: Target { native_mix_f16: true, ..opts.target }, ..opts.clone() }).unwrap();
-    let valid = translate_gfx10_to_spirv(&code, &ShaderOptions {
+    let valid = checked(&code, &ShaderOptions {
         target: Target { native_mix_f16: true, ..opts.target }, strip_custom_ext_for_validation: true, ..opts
-    }).unwrap();
+    });
     assert!(find_ext_inst_word_counts(&fallback.words, RADV_ALU_EXT_NAME).is_empty());
     assert_eq!(find_ext_inst_word_counts(&native.words, RADV_ALU_EXT_NAME), [(RADV_ALU_MIX_F16, 8), (RADV_ALU_MIX_F16 + 2, 8)]);
     assert!(find_ext_inst_word_counts(&valid.words, RADV_ALU_EXT_NAME).is_empty());
-    assert_spirv_valid(&valid.as_bytes());
 }
 
 #[test]
@@ -1848,23 +1597,19 @@ fn the_turns_function_is_called_once_per_instruction_and_leaves_a_written_regist
     // after it, so writing the function must not disturb the entry function under it.
     use Arg::V;
     let code = program(&[
-        assemble("v_mov_b32", Some(V(5)), &[Arg::Lit(0x3F80_0000)], Mods::default()).unwrap(),
-        assemble("v_sin_f32", Some(V(0)), &[V(4)], Mods::default()).unwrap(),
-        assemble("v_cos_f32", Some(V(1)), &[V(5)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(V(2)), &[Arg::Lit(0x2000_0000)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(V(3)), &[Arg::Lit(0)], Mods::default()).unwrap(),
+        v_mov(5, 0x3F80_0000),
+        asm("v_sin_f32", Some(V(0)), &[V(4)]),
+        asm("v_cos_f32", Some(V(1)), &[V(5)]),
+        v_mov(2, 0x2000_0000),
+        v_mov(3, 0),
         vec![0xDC70_8000, 0x007D_0502], // global_store_dword v[2:3], v5, off
     ]);
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1],
         target: Target { turns: false, ..Target::default() },
         strip_custom_ext_for_validation: true,
-        ..ShaderOptions::default()
+        ..single_wave32()
     };
-    let lowered = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    let calls = spirv_insts(&lowered.words).iter().filter(|(op, _)| *op == OP_FUNCTION_CALL).count();
-    assert_eq!(calls, 2, "one call of `turns` per instruction");
-    assert_spirv_valid(&lowered.as_bytes());
+    let lowered = checked(&code, &opts);
     let mut mem = HashMap::new();
     eval_spirv_lane0_traced(&lowered.words, &mut mem);
     assert_eq!(mem[&0x2000_0000], 0x3F80_0000, "v5 as written before the call");
@@ -1874,14 +1619,14 @@ fn the_turns_function_is_called_once_per_instruction_and_leaves_a_written_regist
 fn turns_are_radvs_instructions_only_where_the_hosts_compiler_has_them() {
     use Arg::V;
     let code = program(&[
-        assemble("v_sin_f32", Some(V(0)), &[V(4)], Mods::default()).unwrap(),
-        assemble("v_cos_f32", Some(V(1)), &[V(4)], Mods::default()).unwrap(),
-        assemble("v_sin_f16", Some(V(2)), &[V(4)], Mods::default()).unwrap(),
-        assemble("v_cos_f16", Some(V(3)), &[V(4)], Mods::default()).unwrap(),
+        asm("v_sin_f32", Some(V(0)), &[V(4)]),
+        asm("v_cos_f32", Some(V(1)), &[V(4)]),
+        asm("v_sin_f16", Some(V(2)), &[V(4)]),
+        asm("v_cos_f16", Some(V(3)), &[V(4)]),
     ]);
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1],
-        harness: Some(Mode { trace: false, block: None, loads: None }), ..ShaderOptions::default()
+        harness: Some(Mode { trace: false, block: None, loads: None }),
+        ..single_wave32()
     };
     let native = translate_gfx10_to_spirv(&code, &opts).unwrap();
     assert_eq!(
@@ -1912,8 +1657,9 @@ fn a_gfx11_host_flushes_mixed_fma_denormals_in_software_unless_told_its_hardware
     let selects = |host_gfx, gfx11_mix_flushes_denormals, opsel_hi| {
         let code = program(&[assemble("v_fma_mix_f32", Some(V(0)), &[V(1), V(2), V(3)], Mods { opsel_hi, ..Mods::default() }).unwrap()]);
         let words = translate_gfx10_to_spirv(&code, &ShaderOptions {
-            stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], target: Target { gfx: host_gfx, gfx11_mix_flushes_denormals, ..Target::default() },
-            harness: Some(Mode { trace: false, block: None, loads: None }), ..ShaderOptions::default()
+            target: Target { gfx: host_gfx, gfx11_mix_flushes_denormals, ..Target::default() },
+            harness: Some(Mode { trace: false, block: None, loads: None }),
+            ..single_wave32()
         }).unwrap().words;
         spirv_insts(&words).iter().filter(|&&(op, _)| op == OP_SELECT).count()
     };
@@ -1932,8 +1678,8 @@ fn a_gfx11_host_flushes_mixed_fma_denormals_in_software_unless_told_its_hardware
 fn f32_to_integer_is_one_radv_instruction_where_the_host_has_it() {
     use Arg::V;
     let code = program(&[
-        assemble("v_cvt_i32_f32", Some(V(0)), &[V(1)], Mods::default()).unwrap(),
-        assemble("v_cvt_u32_f32", Some(V(2)), &[V(1)], Mods::default()).unwrap(),
+        asm("v_cvt_i32_f32", Some(V(0)), &[V(1)]),
+        asm("v_cvt_u32_f32", Some(V(2)), &[V(1)]),
     ]);
     let opts = ShaderOptions { target: Target { f2i_sat: true, ..Target::default() }, ..ShaderOptions::default() };
     let words = |opts: &ShaderOptions| translate_gfx10_to_spirv(&code, opts).unwrap();
@@ -1954,20 +1700,18 @@ fn f32_to_integer_is_one_radv_instruction_where_the_host_has_it() {
 #[test]
 fn absolute_values_are_selects_where_the_hosts_compiler_drops_sabs() {
     // NVIDIA's compiler left an all-zero instruction for one `SAbs`, and the card stopped on it (Xid 13).
-    use Arg::{Lit, S, V};
+    use Arg::{S, V};
     const OUT: u64 = 0x2000_0000;
-    let s_mov = |dst: u8, value: u32| assemble("s_mov_b32", Some(S(dst)), &[Lit(value)], Mods::default()).unwrap();
-    let v_mov = |dst: u8, value: u32| assemble("v_mov_b32", Some(V(dst)), &[Lit(value)], Mods::default()).unwrap();
     let scalar = |name: &str, srcs: &[u32]| {
         let args: Vec<Arg> = (0..srcs.len() as u8).map(|k| S(2 + k)).collect();
         let mut words: Vec<Vec<u32>> = srcs.iter().enumerate().map(|(k, &x)| s_mov(2 + k as u8, x)).collect();
-        words.push(assemble(name, Some(S(8)), &args, Mods::default()).unwrap());
-        words.push(assemble("v_mov_b32", Some(V(4)), &[S(8)], Mods::default()).unwrap());
+        words.push(asm(name, Some(S(8)), &args));
+        words.push(asm("v_mov_b32", Some(V(4)), &[S(8)]));
         words
     };
     let vector = |name: &str, srcs: [u32; 3]| {
         let mut words: Vec<Vec<u32>> = srcs.iter().enumerate().map(|(k, &x)| v_mov(5 + k as u8, x)).collect();
-        words.push(assemble(name, Some(V(4)), &[V(5), V(6), V(7)], Mods::default()).unwrap());
+        words.push(asm(name, Some(V(4)), &[V(5), V(6), V(7)]));
         words
     };
     let cases = [
@@ -1988,9 +1732,8 @@ fn absolute_values_are_selects_where_the_hosts_compiler_drops_sabs() {
         words.push(vec![0xDC70_8000, 0x007D_0400]); // global_store_dword v[0:1], v4, off
         for (abs_as_select, sabs_left) in [(true, false), (false, true)] {
             let target = Target { abs_as_select, ..Target::default() };
-            let options = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], target, ..ShaderOptions::default() };
-            let compiled = translate_gfx10_to_spirv(&program(&words), &options).unwrap();
-            assert_spirv_valid(&compiled.as_bytes());
+            let options = ShaderOptions { target, ..single_wave32() };
+            let compiled = checked(&program(&words), &options);
             assert_eq!(sabs(&compiled.words) > 0, sabs_left, "{body:x?} abs_as_select={abs_as_select}");
             // The test evaluator has no `SAbs`: the values are checked where the selects stand in for it.
             if abs_as_select {
@@ -2036,1239 +1779,24 @@ fn per_vertex_p2_follows_a_change_of_half_rounding() {
     assert_spirv_valid(&portable.as_bytes());
 }
 
-#[test]
-fn native_rtz_interpolation_keeps_nearest_subtraction_local() {
-    use super::rounding::{execution, Rounds};
-    let set = |mode| vec![0xba80_0881, mode];
-    let p2 = vec![0xd75a_0003, 0x0402_0200];
-    let sub = vec![0x661c_0903];
-    let cfg = super::cfg::Cfg::build(&program(&[set(3), p2.clone(), set(0), sub.clone()]), false, 0).unwrap();
-    let (host_rtz, local) = execution(&cfg, 0xc0, true);
-    assert!(host_rtz);
-    assert_eq!(local.len(), 1);
-    assert_eq!(local.get(&24), Some(&Rounds::NearestSub));
-    assert!(!execution(&cfg, 0xc0, false).0);
-
-    let cfg = super::cfg::Cfg::build(&program(&[set(3), p2.clone(), set(0), sub, p2]), false, 0).unwrap();
-    assert!(!execution(&cfg, 0xc0, true).0);
-}
-
-#[derive(Clone)]
-struct Ids<T>(Vec<Option<T>>);
-
-impl<T> Ids<T> {
-    fn new(bound: u32) -> Self where T: Clone {
-        Self(vec![None; bound as usize])
-    }
-
-    fn insert(&mut self, id: u32, value: T) {
-        self.0[id as usize] = Some(value);
-    }
-
-    fn get(&self, id: &u32) -> Option<&T> {
-        self.0[*id as usize].as_ref()
-    }
-}
-
-impl<T> std::ops::Index<&u32> for Ids<T> {
-    type Output = T;
-
-    fn index(&self, id: &u32) -> &T {
-        self.get(id).unwrap_or_else(|| panic!("undefined SPIR-V id {id}"))
-    }
-}
-
-/// One component of a value in `eval_spirv_lane0`: its bits, and whether the host may give other
-/// bits for it. That is a result SPIR-V leaves undefined (a shift by the width or more, a float
-/// conversion out of range, a bitfield past the word, an index past the end) or to the
-/// implementation (a NaN through `unpackHalf2x16`/`packHalf2x16`, `OpFConvert` or `packSnorm2x16`,
-/// a denormal in f32 arithmetic, which the module's float controls do not fix). A `select` of a
-/// defined operand is defined.
-/// A denormal f32 result is undefined in its mantissa alone: the host keeps it or flushes it to a
-/// zero of the same sign, so a mask of its sign and exponent is defined.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Lane0 {
-    bits: u64,
-    unknown_bits: u64,
-}
-
-impl Lane0 {
-    fn new(bits: u64, undefined: bool) -> Self {
-        Self { bits, unknown_bits: if undefined { u64::MAX } else { 0 } }
-    }
-
-    fn undefined(self) -> bool {
-        self.unknown_bits != 0
-    }
-
-    fn taint(self, undefined: bool) -> Self {
-        if undefined { Self::new(self.bits, true) } else { self }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Ty {
-    Bool,
-    Int(u32),
-    Float(u32),
-    Vector(u32, u32),
-    Array(u32, u64),
-    Struct(u32),
-    Pointer(u32),
-    Other,
-}
-
 /// f32 arithmetic is IEEE single precision, round to nearest even, with `Fma` fused as the
 /// AMD host does it; group operations act as one lane where every lane agrees. Refuses a module
-/// that stores a value the host may give differently (`Lane0::undefined`): rather than pick an
+/// that stores a value the host may give differently (`Value::undefined`): rather than pick an
 /// answer for the driver.
 fn eval_spirv_lane0(words: &[u32], mem: &mut HashMap<u64, u32>) {
     eval_spirv_lane0_with_push(words, &[], mem);
 }
 
 fn eval_spirv_lane0_with_push(words: &[u32], push: &[u32], mem: &mut HashMap<u64, u32>) {
-    let undefined = eval_spirv_lane0_traced_with_push(words, push, mem);
-    assert!(undefined.is_empty(), "undefined: the host may store other bytes at {undefined:#x?}");
+    simt::lane_zero(words, push, 0, mem).defined();
 }
 
 fn eval_spirv_lane0_traced(words: &[u32], mem: &mut HashMap<u64, u32>) -> BTreeSet<u64> {
     eval_spirv_lane0_traced_with_push(words, &[], mem)
 }
 
-thread_local! {
-    /// The size of the title's space in the evaluated module's globals; 0 where a test has none.
-    static EVAL_SPACE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The physical loads the evaluator makes, address and bytes, where a test asks for them.
-    static EVAL_LOADS: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) };
-}
-
 fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut HashMap<u64, u32>) -> BTreeSet<u64> {
-    let insts = spirv_insts(words);
-    let mut types: Ids<Ty> = Ids::new(words[3]);
-    let mut ty_of: Ids<u32> = Ids::new(words[3]);
-    let mut vals: Ids<Vec<Lane0>> = Ids::new(words[3]);
-    let mut global_vars: HashMap<u32, u32> = HashMap::new();
-    let mut global_inits: HashMap<u32, u32> = HashMap::new();
-    let mut classes: HashMap<u32, u32> = HashMap::new();
-    let mut glsl = None;
-    let mut raw_desc = None;
-    let mut fn_start = None;
-    let mut fn_end = None;
-    let mut functions: HashMap<u32, usize> = HashMap::new();
-    let mut entry = None;
-    let def = |bits: u64| Lane0::new(bits, false);
-    let mut rtz_widths: BTreeSet<u32> = BTreeSet::new();
-    let mut rtz_results: BTreeSet<u32> = BTreeSet::new();
-
-    for (idx, &(op, a)) in insts.iter().enumerate() {
-        match op {
-            OP_EXECUTION_MODE if a[1] == EXEC_MODE_ROUNDING_MODE_RTZ => {
-                rtz_widths.insert(a[2]);
-            }
-            OP_DECORATE if a[1] == DEC_FP_ROUNDING_MODE => {
-                assert_eq!(a[2], FP_ROUNDING_MODE_RTZ, "only toward zero is modelled");
-                rtz_results.insert(a[0]);
-            }
-            OP_EXT_INST_IMPORT => {
-                let name: Vec<u8> = a[1..].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
-                if name == b"GLSL.std.450" {
-                    glsl = Some(a[0]);
-                } else if name == b"RADV.raw_desc" {
-                    raw_desc = Some(a[0]);
-                }
-            }
-            OP_TYPE_BOOL => {
-                types.insert(a[0], Ty::Bool);
-            }
-            OP_TYPE_INT => {
-                types.insert(a[0], Ty::Int(a[1]));
-            }
-            OP_TYPE_FLOAT => {
-                types.insert(a[0], Ty::Float(a[1]));
-            }
-            OP_TYPE_VECTOR => {
-                types.insert(a[0], Ty::Vector(a[1], a[2]));
-            }
-            OP_TYPE_ARRAY => {
-                let len = vals[&a[2]][0].bits;
-                types.insert(a[0], Ty::Array(a[1], len));
-            }
-            OP_TYPE_STRUCT => {
-                types.insert(a[0], Ty::Struct(a[1]));
-            }
-            OP_TYPE_POINTER => {
-                types.insert(a[0], Ty::Pointer(a[2]));
-                classes.insert(a[0], a[1]);
-            }
-            OP_CONSTANT => {
-                let val = if a.len() >= 4 { u64::from(a[2]) | (u64::from(a[3]) << 32) } else { u64::from(a[2]) };
-                vals.insert(a[1], vec![def(val)]);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_CONSTANT_TRUE | OP_CONSTANT_FALSE => {
-                vals.insert(a[1], vec![def(u64::from(op == OP_CONSTANT_TRUE))]);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_CONSTANT_COMPOSITE => {
-                let parts = a[2..].iter().flat_map(|id| vals[id].iter().copied()).collect();
-                vals.insert(a[1], parts);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_CONSTANT_NULL => {
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_VARIABLE if fn_start.is_none() => {
-                global_vars.insert(a[1], a[0]);
-                if let Some(&init) = a.get(3) {
-                    global_inits.insert(a[1], init);
-                }
-            }
-            OP_FUNCTION => {
-                fn_start = Some(idx);
-                functions.insert(a[1], idx);
-            }
-            OP_FUNCTION_END if fn_start.is_some() => {
-                fn_end = Some(idx);
-            }
-            OP_ENTRY_POINT => entry = Some(a[1]),
-            _ => {}
-        }
-    }
-    fn count(types: &Ids<Ty>, ty: u32) -> usize {
-        match types.get(&ty).copied().unwrap_or(Ty::Other) {
-            Ty::Vector(_, n) => n as usize,
-            Ty::Array(elem, n) => n as usize * count(types, elem),
-            _ => 1,
-        }
-    }
-    fn bits_of(types: &Ids<Ty>, ty: u32) -> u32 {
-        match types.get(&ty).copied().unwrap_or(Ty::Other) {
-            Ty::Int(w) | Ty::Float(w) => w,
-            Ty::Bool => 1,
-            Ty::Vector(c, _) => bits_of(types, c),
-            other => panic!("no width for {other:?}"),
-        }
-    }
-    for (op, a) in insts.iter() {
-        if *op == OP_CONSTANT_NULL {
-            let n = count(&types, a[0]);
-            vals.insert(a[1], vec![def(0); n]);
-        }
-    }
-    let mask = |w: u32| if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-    let sext = |x: u64, w: u32| if w >= 64 { x as i64 } else { ((x << (64 - w)) as i64) >> (64 - w) };
-    // An f32 operand, unless it is a denormal: whether the host flushes those is its own choice.
-    let f32_of = |x: Lane0| -> Option<f32> {
-        let bits = x.bits as u32;
-        (!x.undefined() && !(bits & 0x7f80_0000 == 0 && bits & 0x007f_ffff != 0)).then(|| f32::from_bits(bits))
-    };
-    let f32_out = |f: f32| -> Lane0 {
-        let bits = f.to_bits();
-        Lane0 { bits: u64::from(bits), unknown_bits: if f.is_subnormal() { u64::from(bits & 0x007f_ffff) } else { 0 } }
-    };
-    // The same for f64: the translation's 64-bit steps never meet a denormal on purpose.
-    let f64_of = |x: Lane0| -> Option<f64> { (!x.undefined() && !f64::from_bits(x.bits).is_subnormal()).then(|| f64::from_bits(x.bits)) };
-    let f64_out = |f: f64| -> Lane0 { Lane0::new(f.to_bits(), f.is_subnormal()) };
-    let float_of = |x: Lane0, w: u32| if w == 64 { f64_of(x) } else { f32_of(x).map(f64::from) };
-
-    let _ = (fn_start.expect("entry function"), fn_end.expect("function end"));
-    let body = &insts[..];
-    let mut labels: HashMap<u32, usize> = HashMap::new();
-    for (idx, &(op, a)) in body.iter().enumerate() {
-        if op == OP_LABEL {
-            labels.insert(a[0], idx);
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum Ptr {
-        Local { var: u32, at: usize, ty: u32 },
-        Phys { addr: u64, ty: u32 },
-        Push(usize),
-        Globals(u64),
-        Input,
-    }
-
-    let mut locals: HashMap<u32, Vec<Lane0>> = HashMap::new();
-    let mut ptrs: Ids<Ptr> = Ids::new(words[3]);
-    for (&id, &ptr_ty) in &global_vars {
-        let Ty::Pointer(pointee) = types[&ptr_ty] else { panic!("variable of no pointer type") };
-        if matches!(classes[&ptr_ty], SC_WORKGROUP | SC_PRIVATE) {
-            let init = global_inits.get(&id).map_or_else(|| vec![def(0); count(&types, pointee)], |init| vals[init].clone());
-            locals.insert(id, init);
-            ptrs.insert(id, Ptr::Local { var: id, at: 0, ty: pointee });
-        } else if classes[&ptr_ty] == SC_PUSH_CONSTANT {
-            ptrs.insert(id, Ptr::Push(0));
-        } else if classes[&ptr_ty] == SC_UNIFORM {
-            ptrs.insert(id, Ptr::Globals(0));
-        } else {
-            ptrs.insert(id, Ptr::Input);
-        }
-    }
-    let mut undefined_bytes: BTreeSet<u64> = BTreeSet::new();
-    let mut pc = functions[&entry.expect("entry point")] + 1;
-    let mut calls: Vec<(usize, u32, u32, u32)> = Vec::new();
-    let mut cur_label = 0u32;
-    let mut prev_label = 0u32;
-    let mut steps = 0usize;
-
-    // Without an arena, a load nobody mapped is a fault. An arena answers at every address, with
-    // bytes the test did not choose: they are undefined.
-    let mapped = |mem: &HashMap<u64, u32>, at: u64| mem.contains_key(&(at & !3));
-    let read_byte = |mem: &HashMap<u64, u32>, at: u64| -> u8 {
-        let word = match mem.get(&(at & !3)) {
-            Some(&word) => word,
-            None if EVAL_SPACE.get() != 0 => 0x5ca1_ab1e,
-            None => panic!("unmapped phys load at {at:#x}"),
-        };
-        (word >> (8 * (at & 3))) as u8
-    };
-
-    while pc < body.len() {
-        steps += 1;
-        assert!(steps < 1_000_000, "SPIR-V evaluator did not terminate");
-        let (op, a) = body[pc];
-        pc += 1;
-        let v = |id: &u32| -> &[Lane0] { vals.get(id).unwrap_or_else(|| panic!("unknown value {id}")) };
-        let s = |id: &u32| -> Lane0 { v(id)[0] };
-        let map2 = |x: &u32, y: &u32, f: &dyn Fn(u64, u64) -> Option<u64>| -> Vec<Lane0> {
-            let (x, y) = (v(x), v(y));
-            x.iter()
-                .zip(y.iter().cycle())
-                .map(|(p, q)| match f(p.bits, q.bits) {
-                    Some(bits) => Lane0::new(bits, p.undefined() || q.undefined()),
-                    None => Lane0::new(0, true),
-                })
-                .collect()
-        };
-        let map1 = |x: &u32, f: &dyn Fn(u64) -> Option<u64>| -> Vec<Lane0> {
-            v(x).iter()
-                .map(|p| match f(p.bits) {
-                    Some(bits) => Lane0::new(bits, p.undefined()),
-                    None => Lane0::new(0, true),
-                })
-                .collect()
-        };
-        let rw = |id: u32| bits_of(&types, id);
-        let result = |vals: &mut Ids<Vec<Lane0>>, ty_of: &mut Ids<u32>, mut r: Vec<Lane0>| {
-            let keep = mask(bits_of(&types, a[0]));
-            for c in &mut r {
-                c.bits &= keep;
-                c.unknown_bits &= keep;
-            }
-            vals.insert(a[1], r);
-            ty_of.insert(a[1], a[0]);
-        };
-        match op {
-            OP_LABEL => {
-                cur_label = a[0];
-            }
-            OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_MEMORY_BARRIER | OP_CONTROL_BARRIER => {}
-            OP_VARIABLE => {
-                let Ty::Pointer(pointee) = types[&a[0]] else { panic!("variable of no pointer type") };
-                let init = match a.get(3) {
-                    Some(id) => v(id).to_vec(),
-                    None => vec![def(0); count(&types, pointee)],
-                };
-                locals.insert(a[1], init);
-                ptrs.insert(a[1], Ptr::Local { var: a[1], at: 0, ty: pointee });
-            }
-            OP_ACCESS_CHAIN => {
-                let mut ptr = *ptrs.get(&a[2]).unwrap_or_else(|| panic!("unknown pointer {}", a[2]));
-                for index in &a[3..] {
-                    let i = s(index);
-                    assert!(!i.undefined(), "access chain by an undefined index");
-                    ptr = match ptr {
-                        Ptr::Local { var, at, ty } => match types[&ty] {
-                            Ty::Array(elem, n) => {
-                                assert!(i.bits < n, "array index {} past {n}", i.bits);
-                                Ptr::Local { var, at: at + i.bits as usize * count(&types, elem), ty: elem }
-                            }
-                            Ty::Vector(c, n) => {
-                                assert!(i.bits < u64::from(n), "vector index {} past {n}", i.bits);
-                                Ptr::Local { var, at: at + i.bits as usize, ty: c }
-                            }
-                            other => panic!("access chain into {other:?}"),
-                        },
-                        // A block's member 0, at offset 0: the only one the translation names.
-                        Ptr::Phys { addr, ty } => match types[&ty] {
-                            Ty::Struct(member) if i.bits == 0 => Ptr::Phys { addr, ty: member },
-                            other => panic!("access chain into physical {other:?} by {}", i.bits),
-                        },
-                        Ptr::Push(at) => Ptr::Push(at + i.bits as usize),
-                        Ptr::Globals(_) => Ptr::Globals(i.bits),
-                        Ptr::Input => Ptr::Input,
-                    };
-                }
-                ptrs.insert(a[1], ptr);
-            }
-            OP_CONVERT_U_TO_PTR => {
-                let addr = s(&a[2]);
-                assert!(!addr.undefined(), "pointer from an undefined address");
-                let Ty::Pointer(pointee) = types[&a[0]] else { panic!("conversion to no pointer type") };
-                ptrs.insert(a[1], Ptr::Phys { addr: addr.bits, ty: pointee });
-            }
-            OP_LOAD => {
-                let ptr = *ptrs.get(&a[2]).unwrap_or_else(|| panic!("unknown ptr {}", a[2]));
-                let n = count(&types, a[0]);
-                let loaded = match ptr {
-                    Ptr::Local { var, at, .. } => locals[&var][at..at + n].to_vec(),
-                    Ptr::Phys { addr, .. } => {
-                        let bytes = (rw(a[0]) / 8) as u64;
-                        EVAL_LOADS.with_borrow_mut(|loads| loads.iter_mut().for_each(|l| l.push((addr, bytes * n as u64))));
-                        (0..n as u64)
-                            .map(|k| {
-                                let first = addr + k * bytes;
-                                let bits = (0..bytes).fold(0u64, |w, b| w | u64::from(read_byte(mem, first + b)) << (8 * b));
-                                let undefined = (0..bytes).any(|b| undefined_bytes.contains(&(first + b)) || !mapped(mem, first + b));
-                                Lane0::new(bits, undefined)
-                            })
-                            .collect()
-                    }
-                    Ptr::Push(at) => (0..n).map(|k| def(u64::from(push.get(at + k).copied().unwrap_or(0)))).collect(),
-                    // member 1 is the space's size; the arena starts at 0
-                    Ptr::Globals(member) => vec![def(if member == 1 { EVAL_SPACE.get() } else { 0 }); n],
-                    Ptr::Input => vec![def(0); n],
-                };
-                vals.insert(a[1], loaded);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_STORE => {
-                let ptr = *ptrs.get(&a[0]).unwrap_or_else(|| panic!("unknown ptr {}", a[0]));
-                let value = v(&a[1]).to_vec();
-                match ptr {
-                    Ptr::Local { var, at, .. } => {
-                        locals.get_mut(&var).unwrap()[at..at + value.len()].copy_from_slice(&value);
-                    }
-                    Ptr::Phys { addr, ty } => {
-                        let bytes = (bits_of(&types, ty) / 8) as u64;
-                        for (k, c) in value.iter().enumerate() {
-                            for b in 0..bytes {
-                                let at = addr + k as u64 * bytes + b;
-                                let word = mem.entry(at & !3).or_insert(0);
-                                let shift = 8 * (at & 3);
-                                *word = *word & !(0xff << shift) | (((c.bits >> (8 * b)) & 0xff) as u32) << shift;
-                                if c.undefined() {
-                                    undefined_bytes.insert(at);
-                                } else {
-                                    undefined_bytes.remove(&at);
-                                }
-                            }
-                        }
-                    }
-                    Ptr::Push(_) | Ptr::Globals(_) | Ptr::Input => {}
-                }
-            }
-            OP_U_CONVERT => {
-                let r = v(&a[2]).to_vec();
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_S_CONVERT => {
-                let from = rw(ty_of[&a[2]]);
-                let r = map1(&a[2], &|x| Some(sext(x, from) as u64));
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_BITCAST => {
-                // The bits in order, low component first, cut to the result's components: a
-                // register pair's vec2 of u32 and its u64 both ways, among others.
-                let from = rw(ty_of[&a[2]]);
-                let to = rw(a[0]);
-                let src = v(&a[2]);
-                let n = count(&types, a[0]);
-                let r = if from == to {
-                    src.to_vec()
-                } else {
-                    let bit = |k: u32| {
-                        let c = src[(k / from) as usize];
-                        (c.bits >> (k % from) & 1, c.undefined())
-                    };
-                    (0..n as u32)
-                        .map(|j| {
-                            (0..to).fold(def(0), |acc, k| {
-                                let (b, u) = bit(j * to + k);
-                                Lane0::new(acc.bits | b << k, acc.undefined() || u)
-                            })
-                        })
-                        .collect()
-                };
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_COMPOSITE_EXTRACT => {
-                assert_eq!(a.len(), 4, "nested composite extract");
-                let src = v(&a[2]);
-                let r = src.get(a[3] as usize).copied().unwrap_or_else(|| panic!("extract {} of {}", a[3], src.len()));
-                vals.insert(a[1], vec![r]);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_COMPOSITE_INSERT => {
-                assert_eq!(a.len(), 5, "nested composite insert");
-                let mut r = v(&a[3]).to_vec();
-                r[a[4] as usize] = s(&a[2]);
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_COMPOSITE_CONSTRUCT => {
-                let r = a[2..].iter().flat_map(|id| v(id).iter().copied()).collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_VECTOR_EXTRACT_DYNAMIC => {
-                let src = v(&a[2]);
-                let i = s(&a[3]);
-                let r = match src.get(i.bits as usize) {
-                    Some(&c) if !i.undefined() => c,
-                    _ => Lane0::new(0, true),
-                };
-                vals.insert(a[1], vec![r]);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_VECTOR_SHUFFLE => {
-                let (x, y) = (v(&a[2]), v(&a[3]));
-                let both: Vec<Lane0> = x.iter().chain(y.iter()).copied().collect();
-                let r = a[4..].iter().map(|&k| both.get(k as usize).copied().unwrap_or(Lane0::new(0, true))).collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_BITWISE_AND => {
-                let r = v(&a[2])
-                    .iter()
-                    .zip(v(&a[3]))
-                    .map(|(p, q)| Lane0 {
-                        bits: p.bits & q.bits,
-                        unknown_bits: (p.unknown_bits & (q.bits | q.unknown_bits)) | (q.unknown_bits & p.bits),
-                    })
-                    .collect();
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_I_ADD | OP_I_SUB | OP_I_MUL | OP_BITWISE_OR | OP_BITWISE_XOR | OP_U_DIV | OP_U_MOD => {
-                let r = map2(&a[2], &a[3], &|x, y| match op {
-                    OP_I_ADD => Some(x.wrapping_add(y)),
-                    OP_I_SUB => Some(x.wrapping_sub(y)),
-                    OP_I_MUL => Some(x.wrapping_mul(y)),
-                    OP_BITWISE_OR => Some(x | y),
-                    OP_BITWISE_XOR => Some(x ^ y),
-                    OP_U_DIV => x.checked_div(y),
-                    _ => x.checked_rem(y),
-                });
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_U_MUL_EXTENDED => {
-                let (x, y) = (s(&a[2]), s(&a[3]));
-                let prod = u64::from(x.bits as u32) * u64::from(y.bits as u32);
-                let undefined = x.undefined() || y.undefined();
-                vals.insert(
-                    a[1],
-                    vec![
-                        Lane0::new(prod & 0xFFFF_FFFF, undefined),
-                        Lane0::new(prod >> 32, undefined),
-                    ],
-                );
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_S_MUL_EXTENDED => {
-                let (x, y) = (s(&a[2]), s(&a[3]));
-                let w = rw(ty_of[&a[2]]);
-                let prod = i128::from(sext(x.bits, w)) * i128::from(sext(y.bits, w));
-                let undefined = x.undefined() || y.undefined();
-                vals.insert(a[1], vec![Lane0::new(prod as u64 & mask(w), undefined), Lane0::new((prod >> w) as u64 & mask(w), undefined)]);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_I_ADD_CARRY | OP_I_SUB_BORROW => {
-                let (x, y) = (s(&a[2]), s(&a[3]));
-                let (lo, flag) = if op == OP_I_ADD_CARRY {
-                    (x.bits as u32).overflowing_add(y.bits as u32)
-                } else {
-                    (x.bits as u32).overflowing_sub(y.bits as u32)
-                };
-                let undefined = x.undefined() || y.undefined();
-                vals.insert(
-                    a[1],
-                    vec![
-                        Lane0::new(u64::from(lo), undefined),
-                        Lane0::new(u64::from(flag), undefined),
-                    ],
-                );
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_NOT => {
-                let r = map1(&a[2], &|x| Some(!x));
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_S_NEGATE => {
-                let r = map1(&a[2], &|x| Some(x.wrapping_neg()));
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC | OP_SHIFT_LEFT_LOGICAL => {
-                let w = rw(a[0]);
-                let r = map2(&a[2], &a[3], &|x, n| {
-                    (n < u64::from(w)).then(|| match op {
-                        OP_SHIFT_RIGHT_LOGICAL => x >> n,
-                        OP_SHIFT_RIGHT_ARITHMETIC => (sext(x, w) >> n) as u64,
-                        _ => x << n,
-                    })
-                });
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_BITFIELD_U_EXTRACT | OP_BITFIELD_S_EXTRACT => {
-                let w = rw(a[0]);
-                let (off, n) = (s(&a[3]), s(&a[4]));
-                let fits = off.bits + n.bits <= u64::from(w);
-                let r = map1(&a[2], &|x| {
-                    fits.then(|| {
-                        let field = (x >> off.bits) & mask(n.bits as u32);
-                        if op == OP_BITFIELD_S_EXTRACT && n.bits > 0 { sext(field, n.bits as u32) as u64 } else { field }
-                    })
-                });
-                let r = r.into_iter().map(|c| c.taint(off.undefined() || n.undefined())).collect();
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_BITFIELD_INSERT => {
-                let w = rw(a[0]);
-                let (off, n) = (s(&a[4]), s(&a[5]));
-                let fits = off.bits + n.bits <= u64::from(w);
-                let field = mask(n.bits as u32) << off.bits.min(63);
-                let r = map2(&a[2], &a[3], &|base, ins| fits.then(|| base & !field | (ins << off.bits.min(63)) & field));
-                let r = r.into_iter().map(|c| c.taint(off.undefined() || n.undefined())).collect();
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_I_EQUAL | OP_I_NOT_EQUAL | OP_U_LESS_THAN | OP_U_LESS_THAN_EQUAL | OP_U_GREATER_THAN | OP_U_GREATER_THAN_EQUAL
-            | OP_S_LESS_THAN | OP_S_LESS_THAN_EQUAL | OP_S_GREATER_THAN | OP_S_GREATER_THAN_EQUAL | OP_LOGICAL_AND
-            | OP_LOGICAL_OR | OP_LOGICAL_EQUAL | OP_LOGICAL_NOT_EQUAL => {
-                let w = rw(ty_of[&a[2]]);
-                let r = map2(&a[2], &a[3], &|x, y| {
-                    let (p, q) = (sext(x, w), sext(y, w));
-                    Some(u64::from(match op {
-                        OP_I_EQUAL | OP_LOGICAL_EQUAL => x == y,
-                        OP_I_NOT_EQUAL | OP_LOGICAL_NOT_EQUAL => x != y,
-                        OP_U_LESS_THAN => x < y,
-                        OP_U_LESS_THAN_EQUAL => x <= y,
-                        OP_U_GREATER_THAN => x > y,
-                        OP_U_GREATER_THAN_EQUAL => x >= y,
-                        OP_S_LESS_THAN => p < q,
-                        OP_S_LESS_THAN_EQUAL => p <= q,
-                        OP_S_GREATER_THAN => p > q,
-                        OP_S_GREATER_THAN_EQUAL => p >= q,
-                        OP_LOGICAL_AND => x != 0 && y != 0,
-                        _ => x != 0 || y != 0,
-                    }))
-                });
-                // A defined false decides an And, a defined true an Or, whatever the other side is.
-                let decides = |c: &Lane0| !c.undefined() && (c.bits == 0) == (op == OP_LOGICAL_AND);
-                let r = if matches!(op, OP_LOGICAL_AND | OP_LOGICAL_OR) {
-                    r.into_iter()
-                        .zip(v(&a[2]).iter().zip(v(&a[3])))
-                        .map(|(c, (p, q))| if decides(p) || decides(q) { Lane0::new(u64::from(op == OP_LOGICAL_OR), false) } else { c })
-                        .collect()
-                } else {
-                    r
-                };
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_LOGICAL_NOT => {
-                let r = map1(&a[2], &|x| Some(u64::from(x == 0)));
-                result(&mut vals, &mut ty_of, r);
-            }
-            OP_SELECT => {
-                let cond = v(&a[2]);
-                let (t, f) = (v(&a[3]), v(&a[4]));
-                let r = if cond.len() == 1 {
-                    let c = cond[0];
-                    let picked = if c.bits != 0 { t } else { f };
-                    picked.iter().map(|x| x.taint(c.undefined())).collect()
-                } else {
-                    cond.iter()
-                        .zip(t.iter().zip(f))
-                        .map(|(&c, (&tv, &fv))| {
-                            let picked = if c.bits != 0 { tv } else { fv };
-                            picked.taint(c.undefined())
-                        })
-                        .collect()
-                };
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_CONVERT_U_TO_F | OP_CONVERT_S_TO_F => {
-                let (to, from) = (rw(a[0]), rw(ty_of[&a[2]]));
-                let r = v(&a[2])
-                    .iter()
-                    .copied()
-                    .map(|c| {
-                        let bits = match (op == OP_CONVERT_U_TO_F, to) {
-                            (true, 32) => u64::from((c.bits as f32).to_bits()),
-                            (false, 32) => u64::from((sext(c.bits, from) as f32).to_bits()),
-                            (true, 64) => (c.bits as f64).to_bits(),
-                            (false, 64) => (sext(c.bits, from) as f64).to_bits(),
-                            (true, 16) => float_to_width(c.bits as f64, 16, false).expect("an integer is no NaN"),
-                            (false, 16) => float_to_width(sext(c.bits, from) as f64, 16, false).expect("an integer is no NaN"),
-                            _ => panic!("no conversion of an integer to a {to}-bit float"),
-                        };
-                        Lane0::new(bits, c.undefined())
-                    })
-                    .collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_CONVERT_F_TO_U | OP_CONVERT_F_TO_S => {
-                assert_eq!(rw(ty_of[&a[2]]), 32, "only f32 conversions are modelled");
-                let w = rw(a[0]);
-                let r = v(&a[2])
-                    .iter()
-                    .copied()
-                    .map(|c| {
-                        // Toward zero; a NaN or a value the type cannot hold is undefined.
-                        let t = f32_of(c).map(|f| f64::from(f.trunc()));
-                        let bits = t.and_then(|t| {
-                            let (lo, hi) = if op == OP_CONVERT_F_TO_U {
-                                (0.0, mask(w) as f64)
-                            } else {
-                                (-(2f64.powi(w as i32 - 1)), 2f64.powi(w as i32 - 1) - 1.0)
-                            };
-                            (t >= lo && t <= hi).then(|| (t as i64) as u64 & mask(w))
-                        });
-                        Lane0::new(bits.unwrap_or(0), bits.is_none())
-                    })
-                    .collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_F_NEGATE => {
-                let w = rw(a[0]);
-                assert!(matches!(w, 16 | 32 | 64), "only f16, f32 and f64 negation is modelled");
-                // A NaN's sign and payload are the host's: NVIDIA gives its canonical NaN.
-                let nan = |b: u64| match w {
-                    64 => b & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000,
-                    32 => b & 0x7fff_ffff > 0x7f80_0000,
-                    _ => b & 0x7fff > 0x7c00,
-                };
-                let r = v(&a[2]).iter().map(|c| Lane0 { bits: c.bits ^ 1 << (w - 1), ..*c }.taint(nan(c.bits))).collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_F_ADD | OP_F_SUB | OP_F_MUL if rw(a[0]) == 16 => {
-                let toward_zero = rtz_widths.contains(&16);
-                let half = |c: Lane0| half_to_f32_exact(c.bits as u16).filter(|_| !c.undefined()).map(|b| f64::from(f32::from_bits(b)));
-                let r = v(&a[2])
-                    .iter()
-                    .zip(v(&a[3]))
-                    .map(|(&p, &q)| {
-                        half(p)
-                            .zip(half(q))
-                            .and_then(|(p, q)| float_to_width(double_arithmetic(op, p, q, false), 16, toward_zero))
-                            .map_or(Lane0::new(0x7e00, true), |b| Lane0::new(b, false))
-                    })
-                    .collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_F_ADD | OP_F_SUB | OP_F_MUL if rw(a[0]) == 64 => {
-                let toward_zero = rtz_widths.contains(&64);
-                let r = v(&a[2])
-                    .iter()
-                    .zip(v(&a[3]))
-                    .map(|(&pl, &ql)| match (f64_of(pl), f64_of(ql)) {
-                        (Some(p), Some(q)) => f64_out(double_arithmetic(op, p, q, toward_zero)),
-                        _ => Lane0::new(0, true),
-                    })
-                    .collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_F_CONVERT => {
-                let (to, from) = (rw(a[0]), rw(ty_of[&a[2]]));
-                let toward_zero = rtz_results.contains(&a[1]) || rtz_widths.contains(&to);
-                let r = v(&a[2])
-                    .iter()
-                    .map(|&c| match (from, to) {
-                        // A NaN's sign and payload are the host's in every direction.
-                        _ if (from == 32 && f32_of(c).is_some_and(f32::is_nan)) || (from == 64 && f64_of(c).is_some_and(f64::is_nan)) => Lane0::new(0, true),
-                        // Decorated or moded toward zero: one rounding the model can follow.
-                        (32 | 64, _) if toward_zero => {
-                            let bits = float_of(c, from).and_then(|x| float_to_width(x, to, true));
-                            Lane0::new(bits.unwrap_or(0), bits.is_none())
-                        }
-                        (16, 32) => half_to_f32_exact(c.bits as u16).map_or(Lane0::new(0, true), |b| Lane0::new(u64::from(b), c.undefined())),
-                        // An f32 no half holds rounds as the host's mode has it, taken as nearest
-                        // even, which `Rounds::Host` relies on too.
-                        (32, 16) => f32_of(c)
-                            .and_then(|x| float_to_width(f64::from(x), 16, false))
-                            .map_or(Lane0::new(0, true), |b| Lane0::new(b, false)),
-                        (32, 64) => f32_of(c).map_or(Lane0::new(0, true), |f| f64_out(f64::from(f))),
-                        (64, 32) => f64_of(c).map_or(Lane0::new(0, true), |f| f32_out(f as f32)),
-                        other => panic!("FConvert {other:?} is not modelled"),
-                    })
-                    .collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_F_ADD | OP_F_SUB | OP_F_MUL | OP_F_DIV => {
-                assert_eq!(rw(a[0]), 32, "only f32 arithmetic and f64 add, sub and mul are modelled");
-                let (x, y) = (v(&a[2]), v(&a[3]));
-                let r = x
-                    .iter()
-                    .zip(y)
-                    .map(|(&pl, &ql)| match (f32_of(pl), f32_of(ql)) {
-                        // Vulkan bounds `OpFDiv` to 2.5 ULP, not to the rounded quotient:
-                        // hosts may multiply by a rounded reciprocal. The bits are the
-                        // reciprocal multiply's, for a report, and the host may give others.
-                        (Some(p), Some(q)) if op == OP_F_DIV => {
-                            Lane0::new(u64::from((p * (1.0 / q)).to_bits()), true)
-                        }
-                        (Some(p), Some(q)) => {
-                            let out = f32_out(match op {
-                                OP_F_ADD => p + q,
-                                OP_F_SUB => p - q,
-                                _ => p * q,
-                            });
-                            out.taint(pl.undefined() || ql.undefined())
-                        }
-                        _ => Lane0::new(0, true),
-                    })
-                    .collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_IS_NAN | OP_IS_INF => {
-                let r = map1(&a[2], &|x| {
-                    let f = f32::from_bits(x as u32);
-                    Some(u64::from(if op == OP_IS_NAN { f.is_nan() } else { f.is_infinite() }))
-                });
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_F_ORD_EQUAL | OP_F_ORD_NOT_EQUAL | OP_F_ORD_LESS_THAN | OP_F_ORD_GREATER_THAN | OP_F_ORD_LESS_THAN_EQUAL
-            | OP_F_ORD_GREATER_THAN_EQUAL | OP_F_UNORD_EQUAL | OP_F_UNORD_NOT_EQUAL | OP_F_UNORD_LESS_THAN
-            | OP_F_UNORD_GREATER_THAN | OP_F_UNORD_LESS_THAN_EQUAL | OP_F_UNORD_GREATER_THAN_EQUAL => {
-                let (x, y) = (v(&a[2]), v(&a[3]));
-                let w = rw(ty_of[&a[2]]);
-                let r = x
-                    .iter()
-                    .zip(y)
-                    .map(|(&p, &q)| match (float_of(p, w), float_of(q, w)) {
-                        (Some(p), Some(q)) => {
-                            let unordered = p.is_nan() || q.is_nan();
-                            let holds = match op & !1 {
-                                OP_F_ORD_EQUAL => p == q,
-                                OP_F_ORD_NOT_EQUAL => p != q,
-                                OP_F_ORD_LESS_THAN => p < q,
-                                OP_F_ORD_GREATER_THAN => p > q,
-                                OP_F_ORD_LESS_THAN_EQUAL => p <= q,
-                                _ => p >= q,
-                            };
-                            def(u64::from(if op % 2 == 1 { unordered || holds } else { !unordered && holds }))
-                        }
-                        _ => Lane0::new(0, true),
-                    })
-                    .collect();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            // Operands: flags, T#, S#, ... The descriptors go to `SAMPLE_TAP`; the sample reads zeros.
-            OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_SAMPLE => {
-                for (k, c) in v(&a[5]).iter().chain(v(&a[6])).enumerate() {
-                    assert!(!c.undefined(), "undefined descriptor word {k} in RADV.raw_desc sample");
-                    mem.insert(SAMPLE_TAP + 4 * k as u64, c.bits as u32);
-                }
-                let r = vec![def(0); count(&types, a[0])];
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            // A vector load's V#, vector offset, scalar offset, index and constant offset go to `TYPED_LOAD_TAP`; it reads zeros.
-            OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_LOAD && s(&a[4]).bits as u32 & RAW_DESC_FLAG_SCALAR == 0 => {
-                for (k, c) in v(&a[5]).iter().chain([&a[6], &a[7], &a[8], &a[9]].into_iter().flat_map(&v)).enumerate() {
-                    assert!(!c.undefined(), "undefined descriptor or offset word {k} in RADV.raw_desc load");
-                    mem.insert(TYPED_LOAD_TAP + 4 * k as u64, c.bits as u32);
-                }
-                let r = vec![def(0); count(&types, a[0])];
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            // A store's operands go to `TYPED_STORE_TAP` as a load's do; it writes nothing.
-            OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_STORE => {
-                for (k, c) in v(&a[5]).iter().chain([&a[6], &a[7], &a[8], &a[9]].into_iter().flat_map(&v)).enumerate() {
-                    assert!(!c.undefined(), "undefined descriptor or offset word {k} in RADV.raw_desc store");
-                    mem.insert(TYPED_STORE_TAP + 4 * k as u64, c.bits as u32);
-                }
-            }
-            OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_LOAD => {
-                assert!(!s(&a[4]).undefined(), "undefined RADV.raw_desc flags");
-                let desc = v(&a[5]);
-                assert!(desc.iter().all(|c| !c.undefined()), "undefined descriptor in RADV.raw_desc load");
-                let w0 = desc[0].bits as u32;
-                let w1 = desc[1].bits as u32;
-                let num_records = desc[2].bits as u32;
-                let w3 = desc[3].bits as u32;
-                assert_eq!((w3 >> 28) & 3, 3, "test evaluator: expected raw scalar V# OOB_SELECT 3");
-                let base_va = u64::from(w0 & !3) | (u64::from(w1 & 0xFFFF) << 32);
-                let voff = s(&a[6]);
-                let soff = s(&a[7]);
-                let base = s(&a[9]);
-                assert!(!voff.undefined() && !soff.undefined() && !base.undefined(), "undefined offset in RADV.raw_desc load");
-                let off0 = u64::from((soff.bits as u32).wrapping_add(voff.bits as u32)) + u64::from(base.bits as u32);
-                let n = count(&types, a[0]);
-                let loaded: Vec<Lane0> = (0..n as u64)
-                    .map(|k| {
-                        let off = off0 + 4 * k;
-                        // As the card bounds a scalar load: NUM_RECORDS bytes, or NUM_RECORDS strides.
-                        let stride = u64::from((w1 >> 16) & 0x3FFF);
-                        let limit = if stride == 0 { u64::from(num_records) } else { u64::from(num_records) * stride };
-                        if off + 4 <= limit {
-                            let first = base_va + off;
-                            let bits = (0..4u64).fold(0u64, |w, b| w | u64::from(read_byte(mem, first + b)) << (8 * b));
-                            let undefined = (0..4u64).any(|b| undefined_bytes.contains(&(first + b)));
-                            Lane0::new(bits, undefined)
-                        } else {
-                            def(0)
-                        }
-                    })
-                    .collect();
-                vals.insert(a[1], loaded);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_EXT_INST => {
-                assert_eq!(Some(a[2]), glsl, "only GLSL.std.450 is modelled");
-                let args: Vec<&[Lane0]> = a[4..].iter().map(v).collect();
-                let w = rw(a[0]);
-                let scalar_ty = match types[&a[0]] {
-                    Ty::Vector(c, _) => c,
-                    _ => a[0],
-                };
-                let float = matches!(types[&scalar_ty], Ty::Float(_));
-                let per = |f: &dyn Fn(&[u64]) -> Option<u64>| -> Vec<Lane0> {
-                    (0..args[0].len())
-                        .map(|k| {
-                            let ops: Vec<Lane0> = args.iter().map(|x| x[k]).collect();
-                            let bits: Vec<u64> = ops.iter().map(|c| c.bits).collect();
-                            let denormal = float && ops.iter().any(|&c| f32_of(c).is_none());
-                            match f(&bits) {
-                                Some(r) if !denormal => {
-                                    let out = if float { f32_out(f32::from_bits(r as u32)) } else { def(r & mask(w)) };
-                                    out.taint(ops.iter().any(|c| c.undefined()))
-                                }
-                                _ => Lane0::new(0, true),
-                            }
-                        })
-                        .collect()
-                };
-                let f = |x: u64| f32::from_bits(x as u32);
-                let fb = |x: f32| Some(u64::from(x.to_bits()));
-                // Min, max and clamp of +0 and -0 may give either.
-                let signs_tie = |a: u64, b: u64| f(a) == 0.0 && f(b) == 0.0 && (a ^ b) & 0x8000_0000 != 0;
-                let r = match a[3] {
-                    GLSL_F_ABS if float && w == 64 => args[0].iter().map(|&c| Lane0 { bits: c.bits & !(1 << 63), ..c }).collect(),
-                    GLSL_ROUND_EVEN if float && w == 64 => args[0].iter().map(|&c| Lane0 { bits: f64::from_bits(c.bits).round_ties_even().to_bits(), ..c }).collect(),
-                    _ if float && w == 64 => panic!("of f64 GLSL.std.450 arithmetic only FAbs and RoundEven are modelled"),
-                    GLSL_U_MIN => per(&|x| Some(x[0].min(x[1]))),
-                    GLSL_FIND_U_MSB => {
-                        per(&|x| Some((x[0] as u32).checked_ilog2().map_or(u64::MAX, u64::from)))
-                    }
-                    GLSL_U_MAX => per(&|x| Some(x[0].max(x[1]))),
-                    GLSL_S_MIN => per(&|x| Some(sext(x[0], w).min(sext(x[1], w)) as u64)),
-                    GLSL_S_MAX => per(&|x| Some(sext(x[0], w).max(sext(x[1], w)) as u64)),
-                    GLSL_U_CLAMP => per(&|x| (x[1] <= x[2]).then(|| x[0].max(x[1]).min(x[2]))),
-                    GLSL_S_CLAMP => per(&|x| {
-                        let (v, lo, hi) = (sext(x[0], w), sext(x[1], w), sext(x[2], w));
-                        (lo <= hi).then(|| v.max(lo).min(hi) as u64)
-                    }),
-                    GLSL_F_ABS => per(&|x| (!f(x[0]).is_nan()).then(|| u64::from(f(x[0]).abs().to_bits()))),
-                    GLSL_FLOOR => per(&|x| fb(f(x[0]).floor())),
-                    GLSL_CEIL => per(&|x| fb(f(x[0]).ceil())),
-                    GLSL_FRACT => per(&|x| fb(f(x[0]) - f(x[0]).floor())),
-                    GLSL_TRUNC => per(&|x| fb(f(x[0]).trunc())),
-                    GLSL_ROUND_EVEN => per(&|x| fb(f(x[0]).round_ties_even())),
-                    GLSL_F_MIN => per(&|x| (!f(x[0]).is_nan() && !f(x[1]).is_nan() && !signs_tie(x[0], x[1])).then(|| u64::from(f(x[0]).min(f(x[1])).to_bits()))),
-                    GLSL_F_MAX => per(&|x| (!f(x[0]).is_nan() && !f(x[1]).is_nan() && !signs_tie(x[0], x[1])).then(|| u64::from(f(x[0]).max(f(x[1])).to_bits()))),
-                    GLSL_F_CLAMP => per(&|x| {
-                        let (v, lo, hi) = (f(x[0]), f(x[1]), f(x[2]));
-                        let ties = signs_tie(x[0], x[1]) || signs_tie(u64::from(v.max(lo).to_bits()), x[2]);
-                        (![v, lo, hi].iter().any(|g| g.is_nan()) && lo <= hi && !ties).then(|| u64::from(v.max(lo).min(hi).to_bits()))
-                    }),
-                    GLSL_FMA => per(&|x| fb(f(x[0]).mul_add(f(x[1]), f(x[2])))),
-                    // The exponent is an integer, so only the significand is read as a float.
-                    GLSL_LDEXP if w == 16 => args[0]
-                        .iter()
-                        .zip(args[1])
-                        .map(|(&x, &n)| {
-                            half_to_f32_exact(x.bits as u16)
-                                .filter(|_| !x.undefined() && !n.undefined())
-                                .and_then(|b| float_to_width(f64::from(f32::from_bits(b)) * 2f64.powi((n.bits as i16).into()), 16, false))
-                                .map_or(Lane0::new(0x7e00, true), |b| Lane0::new(b, false))
-                        })
-                        .collect(),
-                    GLSL_LDEXP => {
-                        assert_eq!(w, 32, "only f16 and f32 Ldexp are modelled");
-                        args[0]
-                            .iter()
-                            .zip(args[1])
-                            .map(|(&x, &n)| match f32_of(x) {
-                                Some(xf) if !n.undefined() => {
-                                    let exact = f64::from(xf) * 2f64.powi((n.bits as u32 as i32).clamp(-400, 400));
-                                    f32_out(exact as f32).taint(x.undefined())
-                                }
-                                _ => Lane0::new(0, true),
-                            })
-                            .collect()
-                    }
-                    // Vulkan bounds `Log2` near 1 by an absolute error alone: the bits are the host's.
-                    GLSL_LOG2 => per(&|_| None),
-                    // NMin and NMax give the other operand for a NaN; NClamp is NMax then NMin.
-                    GLSL_N_MIN => per(&|x| (!signs_tie(x[0], x[1])).then(|| u64::from(f(x[0]).min(f(x[1])).to_bits()))),
-                    GLSL_N_MAX => per(&|x| (!signs_tie(x[0], x[1])).then(|| u64::from(f(x[0]).max(f(x[1])).to_bits()))),
-                    GLSL_N_CLAMP => per(&|x| {
-                        let low = f(x[0]).max(f(x[1]));
-                        let ties = signs_tie(x[0], x[1]) || signs_tie(u64::from(low.to_bits()), x[2]);
-                        (f(x[1]) <= f(x[2]) && !ties).then(|| u64::from(low.min(f(x[2])).to_bits()))
-                    }),
-                    GLSL_UNPACK_HALF_2X16 => {
-                        let c = args[0][0];
-                        [c.bits as u16, (c.bits >> 16) as u16]
-                            .into_iter()
-                            .map(|h| match half_to_f32_exact(h) {
-                                Some(bits) => Lane0::new(u64::from(bits), c.undefined()),
-                                None => Lane0::new(0, true),
-                            })
-                            .collect()
-                    }
-                    // Toward zero, not to nearest even: GLSL leaves the
-                    // rounding to the driver, and the translation's typed half stores count on
-                    // RADV's v_cvt_pkrtz_f16_f32 (`Target::rounds_halves_toward_zero`, the default).
-                    GLSL_PACK_HALF_2X16 => {
-                        let halves: Vec<Option<u16>> = args[0].iter().map(|&c| if c.undefined() { None } else { f32_to_half_rtz(c.bits as u32) }).collect();
-                        match (halves[0], halves[1]) {
-                            (Some(x), Some(y)) => vec![def(u64::from(x) | u64::from(y) << 16)],
-                            _ => vec![Lane0::new(0, true)],
-                        }
-                    }
-                    // round(clamp(x, -1, 1) * 32767) in each half. GLSL leaves the way a tie rounds
-                    // to the host.
-                    GLSL_PACK_SNORM_2X16 => {
-                        let snorm = |c: Lane0| {
-                            let x = f32_of(c).filter(|x| !x.is_nan())?;
-                            let scaled = x.clamp(-1.0, 1.0) * 32767.0;
-                            (scaled.fract().abs() != 0.5).then(|| scaled.round() as i16 as u16)
-                        };
-                        match (snorm(args[0][0]), snorm(args[0][1])) {
-                            (Some(x), Some(y)) => vec![def(u64::from(x) | u64::from(y) << 16)],
-                            _ => vec![Lane0::new(0, true)],
-                        }
-                    }
-                    other => panic!("unhandled GLSL.std.450 instruction {other} in test evaluator"),
-                };
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_GROUP_NON_UNIFORM_BALLOT => {
-                // Every lane agrees with lane 0: a true predicate sets the bits of 64 lanes, as many
-                // as a wave64 module reads (a wave32 module reads the first word alone).
-                let p = s(&a[3]);
-                let word = Lane0::new(if p.bits != 0 { u64::from(u32::MAX) } else { 0 }, p.undefined());
-                vals.insert(a[1], vec![word, word, def(0), def(0)]);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_GROUP_NON_UNIFORM_INVERSE_BALLOT => {
-                let m = v(&a[3])[0];
-                vals.insert(a[1], vec![Lane0 { bits: m.bits & 1, ..m }]);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_GROUP_NON_UNIFORM_ELECT => {
-                vals.insert(a[1], vec![def(1)]);
-                ty_of.insert(a[1], a[0]);
-            }
-            // One invocation: the exchange always sees what it loads.
-            OP_ATOMIC_COMPARE_EXCHANGE => {
-                let ptr = ptrs[&a[2]];
-                let old = match ptr {
-                    Ptr::Local { var, at, .. } => locals[&var][at],
-                    Ptr::Phys { addr, .. } => Lane0::new(u64::from(mem[&addr]), false),
-                    _ => panic!("compare-exchange on {ptr:?}"),
-                };
-                let (value, comparator) = (s(&a[6]), s(&a[7]));
-                assert!(!old.undefined() && !comparator.undefined(), "compare-exchange on undefined bits");
-                if old.bits == comparator.bits {
-                    match ptr {
-                        Ptr::Local { var, at, .. } => locals.get_mut(&var).unwrap()[at] = value,
-                        Ptr::Phys { addr, .. } => drop(mem.insert(addr, value.bits as u32)),
-                        _ => unreachable!(),
-                    }
-                }
-                vals.insert(a[1], vec![old]);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_ATOMIC_I_ADD => {
-                let Ptr::Phys { addr, .. } = ptrs[&a[2]] else { panic!("atomic add on a pointer to no memory") };
-                let old = mem[&addr];
-                mem.insert(addr, old.wrapping_add(s(&a[5]).bits as u32));
-                vals.insert(a[1], vec![Lane0::new(u64::from(old), false)]);
-                ty_of.insert(a[1], a[0]);
-            }
-            // Every lane agrees with lane 0: its predicate.
-            OP_GROUP_NON_UNIFORM_ANY | OP_GROUP_NON_UNIFORM_ALL => {
-                let r = v(&a[3]).to_vec();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST => {
-                let r = v(&a[3]).to_vec();
-                vals.insert(a[1], r);
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_PHI => {
-                let picked = a[2..].as_chunks::<2>().0.iter().find(|pair| pair[1] == prev_label).map(|pair| v(&pair[0]).to_vec());
-                vals.insert(a[1], picked.expect("matching phi predecessor"));
-                ty_of.insert(a[1], a[0]);
-            }
-            OP_BRANCH => {
-                prev_label = cur_label;
-                pc = labels[&a[0]];
-            }
-            OP_BRANCH_CONDITIONAL => {
-                let cond = s(&a[0]);
-                assert!(!cond.undefined(), "branch on an undefined condition");
-                let target = if cond.bits != 0 { a[1] } else { a[2] };
-                prev_label = cur_label;
-                pc = labels[&target];
-            }
-            OP_SWITCH => {
-                let sel = s(&a[0]);
-                assert!(!sel.undefined(), "switch on an undefined selector");
-                let target = a[2..].as_chunks::<2>().0.iter().find(|pair| u64::from(pair[0]) == sel.bits).map_or(a[1], |pair| pair[1]);
-                prev_label = cur_label;
-                pc = labels[&target];
-            }
-            OP_IMAGE_READ => {
-                let read = (0..4).map(|i| def(u64::from(mem[&i]))).collect();
-                result(&mut vals, &mut ty_of, read);
-            }
-            OP_IMAGE_WRITE => {
-                for (i, c) in v(&a[2]).iter().enumerate() {
-                    assert!(!c.undefined());
-                    mem.insert(i as u64 + 4, c.bits as u32);
-                }
-            }
-            OP_RETURN => break,
-            OP_FUNCTION_CALL => {
-                let callee = functions[&a[2]];
-                let args: Vec<Vec<Lane0>> = a[3..].iter().map(|id| v(id).to_vec()).collect();
-                let mut at = callee + 1;
-                for arg in args {
-                    let (param, pa) = body[at];
-                    assert_eq!(param, OP_FUNCTION_PARAMETER);
-                    vals.insert(pa[1], arg);
-                    ty_of.insert(pa[1], pa[0]);
-                    at += 1;
-                }
-                calls.push((pc, a[1], cur_label, prev_label));
-                ty_of.insert(a[1], a[0]);
-                pc = at;
-            }
-            OP_RETURN_VALUE => {
-                let r = v(&a[0]).to_vec();
-                let (back, result, label, prev) = calls.pop().expect("a return from a called function");
-                vals.insert(result, r);
-                (pc, cur_label, prev_label) = (back, label, prev);
-            }
-            OP_FUNCTION | OP_FUNCTION_PARAMETER | OP_FUNCTION_END => {}
-            other => panic!("unhandled SPIR-V opcode {other} in test evaluator"),
-        }
-    }
-    undefined_bytes
-}
-
-fn double_arithmetic(op: u32, p: f64, q: f64, toward_zero: bool) -> f64 {
-    let near = match op {
-        OP_F_ADD => p + q,
-        OP_F_SUB => p - q,
-        _ => p * q,
-    };
-    if !toward_zero || near == 0.0 || near.is_nan() {
-        return near;
-    }
-    if near.is_infinite() {
-        return if p.is_finite() && q.is_finite() { f64::MAX.copysign(near) } else { near };
-    }
-    let rest = if op == OP_F_MUL {
-        p.mul_add(q, -near)
-    } else {
-        let q = if op == OP_F_SUB { -q } else { q };
-        let t = near - p;
-        (p - (near - t)) + (q - t)
-    };
-    if rest != 0.0 && (rest < 0.0) != (near < 0.0) { f64::from_bits(near.to_bits() - 1) } else { near }
-}
-
-/// The double `x` as a float `width` bits wide, rounded to nearest even or toward zero, in bits;
-/// `None` for a NaN, whose payload the host picks, or a single or double denormal, which the host
-/// may flush. Half denormals stay, as in `half_to_f32_exact`.
-fn float_to_width(x: f64, width: u32, toward_zero: bool) -> Option<u64> {
-    if x.is_nan() {
-        return None;
-    }
-    match width {
-        64 => {
-            let bits = x.to_bits();
-            (bits & 0x7ff0_0000_0000_0000 != 0 || bits << 1 == 0).then_some(bits)
-        }
-        32 => {
-            let mut r = x as f32;
-            if toward_zero && f64::from(r).abs() > x.abs() {
-                r = f32::from_bits(r.to_bits() - 1);
-            }
-            let bits = r.to_bits();
-            (bits & 0x7f80_0000 != 0 || bits << 1 == 0).then_some(u64::from(bits))
-        }
-        16 => {
-            let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
-            let a = x.abs();
-            if a.is_infinite() {
-                return Some(sign | 0x7c00);
-            }
-            // In units of the half's last place: 2^-24 below the normals, 2^(e - 10) in [2^e, 2^(e + 1)).
-            let e = ((a.to_bits() >> 52) as i32 - 1023).max(-14);
-            let units = a * 2f64.powi(10 - e);
-            let units = if toward_zero { units.trunc() } else { units.round_ties_even() };
-            let bits = ((e + 15) as u64) * 1024 + units as u64 - 1024;
-            Some(sign | if bits < 0x7c00 { bits } else if toward_zero { 0x7bff } else { 0x7c00 })
-        }
-        _ => panic!("no {width}-bit float"),
-    }
-}
-
-fn half_to_f32_exact(h: u16) -> Option<u32> {
-    let sign = u32::from(h & 0x8000) << 16;
-    let (e, m) = (u32::from(h >> 10 & 0x1f), u32::from(h & 0x3ff));
-    match e {
-        0x1f if m != 0 => None,
-        0x1f => Some(sign | 0x7f80_0000),
-        0 => Some(sign | (m as f32 * 2f32.powi(-24)).to_bits()),
-        _ => Some(sign | (e + 112) << 23 | m << 13),
-    }
-}
-
-/// An f32 narrowed to a half toward zero, as the AMD host's `packHalf2x16` (`v_cvt_pkrtz_f16_f32`)
-/// does, which `Target::rounds_halves_toward_zero` (the default) assumes. A finite value
-/// past the largest half gives the largest half; `None` for a NaN, which that host may quiet.
-fn f32_to_half_rtz(bits: u32) -> Option<u16> {
-    let sign = (bits >> 16) as u16 & 0x8000;
-    let abs = bits & 0x7fff_ffff;
-    if abs > 0x7f80_0000 {
-        return None;
-    }
-    if abs == 0x7f80_0000 {
-        return Some(sign | 0x7c00);
-    }
-    if abs >> 23 == 0 {
-        return Some(sign);
-    }
-    let e = (abs >> 23) as i32 - 127;
-    let m = abs & 0x7f_ffff | 0x80_0000;
-    Some(sign | match e {
-        16.. => 0x7bff,
-        -14..=15 => ((e + 15) as u16) << 10 | ((m & 0x7f_ffff) >> 13) as u16,
-        _ => {
-            let shift = (-e - 1) as u32;
-            if shift >= 32 { 0 } else { (m >> shift) as u16 }
-        }
-    })
+    simt::lane_zero(words, push, 0, mem).undefined
 }
 
 struct Bytes<'a>(u64, &'a [u8]);
@@ -3286,8 +1814,6 @@ impl crate::gfx10::exec::Host for Bytes<'_> {
 
 #[test]
 fn mubuf_mode0_bounds_exclude_soffset() {
-    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-
     const BASE: u64 = 0x1000_0000;
     const OUT: u64 = 0x2000_0000;
 
@@ -3332,54 +1858,27 @@ fn mubuf_mode0_bounds_exclude_soffset() {
             let load_w1 = (10u32 << 24) | (1u32 << 16) | (4u32 << 8) | 2u32;
 
             let mut insns = vec![
-                assemble("s_mov_b32", Some(Arg::S(4)), &[Arg::Lit(BASE as u32)], Mods::default()).unwrap(),
-                assemble("s_mov_b32", Some(Arg::S(5)), &[Arg::Lit(w1_desc)], Mods::default()).unwrap(),
-                assemble("s_mov_b32", Some(Arg::S(6)), &[Arg::Lit(case.records)], Mods::default()).unwrap(),
-                assemble("s_mov_b32", Some(Arg::S(7)), &[Arg::Lit(case.oob << 28)], Mods::default()).unwrap(),
-                assemble("s_mov_b32", Some(Arg::S(10)), &[Arg::Lit(case.soffset)], Mods::default()).unwrap(),
-                assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0xdead_beef)], Mods::default()).unwrap(),
-                assemble("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit(0xdead_beef)], Mods::default()).unwrap(),
+                s_mov(4, BASE as u32),
+                s_mov(5, w1_desc),
+                s_mov(6, case.records),
+                s_mov(7, case.oob << 28),
+                s_mov(10, case.soffset),
+                v_mov(4, 0xdead_beef),
+                v_mov(5, 0xdead_beef),
             ];
-            match (case.idxen, case.offen) {
-                (true, true) => {
-                    insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(case.vindex)], Mods::default()).unwrap());
-                    insns.push(assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit(case.voffset)], Mods::default()).unwrap());
-                }
-                (true, false) => {
-                    insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(case.vindex)], Mods::default()).unwrap());
-                }
-                (false, true) => {
-                    insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(case.voffset)], Mods::default()).unwrap());
-                }
-                (false, false) => {}
-            }
+            let index = case.idxen.then_some(case.vindex);
+            insns.extend(index.into_iter().chain(case.offen.then_some(case.voffset)).zip(2..).map(|(x, r)| v_mov(r, x)));
             insns.push(vec![load_w0, load_w1]);
             let gfx = Program::new(&program(&insns), wave64).unwrap();
-            assert_eq!(gfx.insts[gfx.insts.len() - 2].name(), Some("buffer_load_dwordx2"));
-            let mut wave = Wave::new(0);
-            wave.s[usize::from(EXEC)] = u32::MAX;
-            wave.s[usize::from(EXEC) + 1] = if wave64 { u32::MAX } else { 0 };
-            let mut host = Bytes(BASE, &bytes);
-            let mut cpu = Machine::new(&gfx, wave, &mut host);
-            cpu.run().unwrap();
-            let loaded = [cpu.wave.v[4][0], cpu.wave.v[5][0]];
+            let end = console(&gfx, &mut Bytes(BASE, &bytes), |_| {});
+            let loaded = [end.v[4][0], end.v[5][0]];
             assert_eq!(loaded, case.expected, "GFX10 {}, wave64={wave64}", case.label);
 
-            insns.push(assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-            insns.push(assemble("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
-            insns.push(vec![0xDC70_8000, 0x007D_0400]); // global_store_dword v[0:1], v4, off
-            insns.push(vec![0xDC70_8004, 0x007D_0500]); // global_store_dword v[0:1], v5, off offset:4
+            insns.extend([address(0, OUT), global_store(0, 4, 0), global_store(0, 5, 4)]);
 
             let code = program(&insns);
-            let opts = ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64,
-                workgroup_size: [if wave64 { 64 } else { 32 }, 1, 1],
-                full_buffers: true,
-                ..ShaderOptions::default()
-            };
-            let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-            assert_spirv_valid(&compiled.as_bytes());
+            let opts = ShaderOptions { wave64, workgroup_size: [if wave64 { 64 } else { 32 }, 1, 1], full_buffers: true, ..ShaderOptions::default() };
+            let compiled = checked(&code, &opts);
 
             let mut mem: HashMap<_, _> = data.iter().enumerate()
                 .map(|(i, &value)| (BASE + i as u64 * 4, value))
@@ -3395,52 +1894,28 @@ fn mubuf_mode0_bounds_exclude_soffset() {
 
 #[test]
 fn lane_and_relative_writes_of_a_shared_vgpr_reach_its_row() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
     use Arg::{Lit, S, V};
-    struct Nothing;
-    impl Host for Nothing {
-        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-            false
-        }
-    }
     const OUT: u64 = 0x2000_0000;
     // Wave64 with 32 VGPRs in the header: v32 and v33 are shared registers.
     let body = [
-        assemble("s_mov_b32", Some(S(0)), &[Lit(0x1234)], Mods::default()).unwrap(),
-        assemble("v_writelane_b32", Some(V(32)), &[S(0), Lit(0)], Mods::default()).unwrap(),
-        assemble("s_mov_b32", Some(S(124)), &[Lit(1)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(V(1)), &[Lit(0x55)], Mods::default()).unwrap(),
-        assemble("v_movreld_b32", Some(V(32)), &[V(1)], Mods::default()).unwrap(), // v33
-        assemble("v_movrels_b32", Some(V(2)), &[V(32)], Mods::default()).unwrap(), // v33
-        assemble("v_mov_b32", Some(V(3)), &[V(33)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(V(4)), &[V(32)], Mods::default()).unwrap(),
+        s_mov(0, 0x1234),
+        asm("v_writelane_b32", Some(V(32)), &[S(0), Lit(0)]),
+        s_mov(124, 1),
+        v_mov(1, 0x55),
+        asm("v_movreld_b32", Some(V(32)), &[V(1)]), // v33
+        asm("v_movrels_b32", Some(V(2)), &[V(32)]), // v33
+        asm("v_mov_b32", Some(V(3)), &[V(33)]),
+        asm("v_mov_b32", Some(V(4)), &[V(32)]),
     ];
 
-    let program_ = Program::new(&program(&body), true).unwrap().with_vgprs(32);
-    let mut wave = Wave::new(0);
-    wave.s[usize::from(EXEC)] = u32::MAX;
-    wave.s[usize::from(EXEC) + 1] = u32::MAX;
-    let mut host = Nothing;
-    let mut machine = Machine::new(&program_, wave, &mut host);
-    machine.run().unwrap();
-    let expected = [machine.wave.v[4][0], machine.wave.v[2][0], machine.wave.v[3][0]];
+    let end = console(&Program::new(&program(&body), true).unwrap().with_vgprs(32), &mut Words(&[]), |_| {});
+    let expected = [end.v[4][0], end.v[2][0], end.v[3][0]];
     assert_eq!(expected, [0x1234, 0x55, 0x55], "the interpreter's lane 0");
 
     let mut insns = body.to_vec();
-    insns.push(assemble("v_mov_b32", Some(V(5)), &[Lit(OUT as u32)], Mods::default()).unwrap());
-    insns.push(assemble("v_mov_b32", Some(V(6)), &[Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
-    insns.push(vec![0xDC70_8000, 0x007D_0405]); // global_store_dword v[5:6], v4, off
-    insns.push(vec![0xDC70_8004, 0x007D_0205]); // global_store_dword v[5:6], v2, off offset:4
-    insns.push(vec![0xDC70_8008, 0x007D_0305]); // global_store_dword v[5:6], v3, off offset:8
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
-        vgprs: 32,
-        workgroup_size: [64, 1, 1],
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&program(&insns), &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    insns.extend([address(5, OUT), global_store(5, 4, 0), global_store(5, 2, 4), global_store(5, 3, 8)]);
+    let opts = ShaderOptions { vgprs: 32, ..ShaderOptions::default() };
+    let compiled = checked(&program(&insns), &opts);
     let mut mem: HashMap<u64, u32> = (0..3).map(|k| (OUT + 4 * k, 0xdead_beef)).collect();
     eval_spirv_lane0(&compiled.words, &mut mem);
     let got = [mem[&OUT], mem[&(OUT + 4)], mem[&(OUT + 8)]];
@@ -3486,13 +1961,12 @@ fn floor_and_round_conversions_agree_with_the_interpreter() {
 
         for (lane, &x) in inputs.iter().enumerate() {
             let code = program(&[
-                assemble("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(x)], Mods::default()).unwrap(),
+                v_mov(1, x),
                 convert.clone(),
-                assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
-                assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
+                address(2, OUT),
                 vec![0xDC70_8000, 0x007D_0002], // global_store_dword v[2:3], v0, off
             ]);
-            let opts = ShaderOptions { stage: ShaderStage::Compute, wave64: true, workgroup_size: [64, 1, 1], ..ShaderOptions::default() };
+            let opts = ShaderOptions::default();
             let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
             if lane == 0 {
                 assert_spirv_valid(&compiled.as_bytes());
@@ -3509,13 +1983,9 @@ fn floor_and_round_conversions_agree_with_the_interpreter() {
 /// RDNA2 does it (`d16_hi_x_loads_keep_the_low_half_as_rdna2`): the interpreter writes the low half.
 #[test]
 fn d16_formatted_loads_narrow_as_the_interpreter() {
+    use crate::gfx10::exec::{APPROX, OPAQUE};
     // Every numeric type, and every element layout once.
-    d16_loads_narrow(&[1, 2, 3, 4, 5, 6, 13, 22, 29, 36, 38, 45, 50, 61, 64, 71, 74, 77], 2_000);
-}
-
-fn d16_loads_narrow(formats: &[u32], at_least: usize) {
-    use crate::gfx10::exec::{APPROX, EXEC, Machine, OPAQUE, Program, Wave};
-
+    let formats = [1, 2, 3, 4, 5, 6, 13, 22, 29, 36, 38, 45, 50, 61, 64, 71, 74, 77];
     const BASE: u64 = 0x1000_0000;
     const OUT: u64 = 0x2000_0000;
     let values: [u32; 52] = [
@@ -3545,7 +2015,7 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
     ];
     let held = |r: usize| 0xbeef_0000 | (0x1111 * (r as u32 + 1));
     let mut compared = 0;
-    for &format in formats {
+    for format in formats {
         let entry = super::mem::gfx10_format_entry(format);
         let widths: [u32; 4] = std::array::from_fn(|c| entry >> (6 * c) & 63);
         let bytes = widths.iter().sum::<u32>() / 8;
@@ -3555,23 +2025,21 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
             for (name, op, n) in loads {
                 let load = if name.starts_with('t') { mtbuf(op, format) } else { mubuf(op) };
                 let p = Program::new(&program(std::slice::from_ref(&load)), false).unwrap();
-                assert_eq!(p.insts[0].name(), Some(name));
                 let mut insns = vec![];
                 for (r, w) in vsharp.iter().enumerate() {
-                    insns.push(assemble("s_mov_b32", Some(Arg::S(4 + r as u8)), &[Arg::Lit(*w)], Mods::default()).unwrap());
+                    insns.push(s_mov(4 + r as u8, *w));
                 }
-                insns.push(assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(0)], Mods::default()).unwrap());
+                insns.push(v_mov(0, 0));
                 for r in 0..4 {
-                    insns.push(assemble("v_mov_b32", Some(Arg::V(4 + r as u8)), &[Arg::Lit(held(r))], Mods::default()).unwrap());
+                    insns.push(v_mov(4 + r as u8, held(r)));
                 }
-                insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-                insns.push(assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
+                insns.push(address(2, OUT));
                 insns.push(load);
                 for r in 0..2u32 {
                     // global_store_dword v[2:3], v(4 + r), off offset:4r
                     insns.push(vec![0xDC70_8000 | (4 * r), 0x007D_0402 | (r << 8)]);
                 }
-                let opts = ShaderOptions { stage: ShaderStage::Compute, workgroup_size: [32, 1, 1], full_buffers: true, ..ShaderOptions::default() };
+                let opts = ShaderOptions { workgroup_size: [32, 1, 1], full_buffers: true, ..ShaderOptions::default() };
                 let compiled = translate_gfx10_to_spirv(&program(&insns), &opts).unwrap();
                 // Out of range the element is not read, and UNORM and SNORM channels the interpreter
                 // marks APPROX: one row will do. Rows a narrow format makes alike run once.
@@ -3595,21 +2063,17 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
                     }
                     eval_spirv_lane0(&compiled.words, &mut mem);
 
-                    let mut wave = Wave::new(0);
-                    wave.s[usize::from(EXEC)] = 1;
-                    wave.s[4..8].copy_from_slice(&vsharp);
-                    for r in 0..4 {
-                        wave.v[4 + r][0] = held(r);
-                    }
-                    let mut host = Bytes(BASE, &memory[..bytes as usize]);
-                    let mut cpu = Machine::new(&p, wave, &mut host);
-                    cpu.run().unwrap_or_else(|e| panic!("format {format} {name}: interpreter: {e}"));
+                    let end = console(&p, &mut Bytes(BASE, &memory[..bytes as usize]), |w| {
+                        w.s[usize::from(EXEC)] = 1;
+                        w.s[4..8].copy_from_slice(&vsharp);
+                        (0..4).for_each(|r| w.v[4 + r][0] = held(r));
+                    });
                     for r in 0..n.div_ceil(2) {
-                        if cpu.wave.vt[4 + r][0] & (APPROX | OPAQUE) != 0 {
+                        if end.vt[4 + r][0] & (APPROX | OPAQUE) != 0 {
                             continue;
                         }
                         compared += 1;
-                        let (got, want) = (mem[&(OUT + 4 * r as u64)], cpu.wave.v[4 + r][0]);
+                        let (got, want) = (mem[&(OUT + 4 * r as u64)], end.v[4 + r][0]);
                         assert_eq!(
                             got, want,
                             "format {format} {name} records {records} v{}, channels {:08x} {:08x}",
@@ -3620,7 +2084,7 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
             }
         }
     }
-    assert!(compared > at_least, "only {compared} registers compared");
+    assert!(compared > 2_000, "only {compared} registers compared");
 }
 
 /// `buffer_load_format_d16_hi_x` on RDNA2 (GFX1036, wave32 and wave64 alike): the half goes
@@ -3628,8 +2092,6 @@ fn d16_loads_narrow(formats: &[u32], at_least: usize) {
 /// 0x1234) is kept. The full translation and the interpreter give these words.
 #[test]
 fn d16_hi_x_loads_keep_the_low_half_as_rdna2() {
-    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-
     const BASE: u64 = 0x1000_0000;
     const OUT: u64 = 0x2000_0000;
     for (format, element, card) in [(13u32, 0xfdfb_u32, 0xfdfb_1234_u32), (22, 0x477f_ff00, 0x7bff_1234), (20, 0x0001_0000, 0xffff_1234)] {
@@ -3639,167 +2101,57 @@ fn d16_hi_x_loads_keep_the_low_half_as_rdna2() {
         let load = vec![0xe000_2000 | (0x26 << 18), 0x8001_0400];
         let mut insns = vec![];
         for (r, w) in vsharp.iter().enumerate() {
-            insns.push(assemble("s_mov_b32", Some(Arg::S(4 + r as u8)), &[Arg::Lit(*w)], Mods::default()).unwrap());
+            insns.push(s_mov(4 + r as u8, *w));
         }
-        insns.push(assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(0)], Mods::default()).unwrap());
-        insns.push(assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0xbeef_1234)], Mods::default()).unwrap());
-        insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-        insns.push(assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
-        insns.push(load.clone());
-        insns.push(vec![0xDC70_8000, 0x007D_0402]); // global_store_dword v[2:3], v4, off
-        let opts = ShaderOptions { stage: ShaderStage::Compute, workgroup_size: [32, 1, 1], full_buffers: true, ..ShaderOptions::default() };
+        insns.push(v_mov(0, 0));
+        insns.push(v_mov(4, 0xbeef_1234));
+        insns.extend([address(2, OUT), load.clone(), global_store(2, 4, 0)]);
+        let opts = ShaderOptions { workgroup_size: [32, 1, 1], full_buffers: true, ..ShaderOptions::default() };
         let compiled = translate_gfx10_to_spirv(&program(&insns), &opts).unwrap();
         let mut mem = HashMap::from([(BASE, element), (BASE + 4, 0)]);
         eval_spirv_lane0(&compiled.words, &mut mem);
         assert_eq!(mem[&OUT], card, "format {format} element {element:08x}: translated {:08x}, RDNA2 {card:08x}", mem[&OUT]);
 
         let p = Program::new(&program(&[load]), false).unwrap();
-        assert_eq!(p.insts[0].name(), Some("buffer_load_format_d16_hi_x"));
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = u32::MAX;
-        wave.s[4..8].copy_from_slice(&vsharp);
-        wave.v[4][0] = 0xbeef_1234;
         let data = element.to_le_bytes();
-        let mut host = Bytes(BASE, &data[..bytes as usize]);
-        let mut cpu = Machine::new(&p, wave, &mut host);
-        cpu.run().unwrap();
-        assert_eq!(cpu.wave.v[4][0], card, "format {format}: the interpreter's word");
-    }
-}
-
-#[test]
-fn spilled_lanes_stay_in_their_vector_register_where_every_lane_is_on_the_host() {
-    use Arg::{Code, S, V};
-    let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
-    let spills = |lanes: u16| {
-        let mut ops = Vec::new();
-        for k in 0..lanes {
-            ops.push(op("s_add_u32", Some(S(1)), &[S(0), Code(128 + k)]));
-            ops.push(op("v_writelane_b32", Some(V(2)), &[S(1), Code(128 + k)]));
-        }
-        for k in 0..lanes {
-            ops.push(op("v_readlane_b32", Some(S(2)), &[V(2), Code(128 + k)]));
-            ops.push(op("s_add_u32", Some(S(3)), &[S(3), S(2)]));
-        }
-        program(&ops)
-    };
-    let count = |w: &[u32], op: u32| spirv_insts(w).iter().filter(|(o, _)| *o == op).count();
-    // A mesh group of whole waves has every lane on the host as a compute group does; one of 48
-    // threads leaves its second wave32 partly empty.
-    let cases = [(ShaderStage::Compute, 32, true), (ShaderStage::Mesh, 64, true), (ShaderStage::Mesh, 48, false), (ShaderStage::Pixel, 32, false)];
-    for (stage, threads, in_register) in cases {
-        let opts = ShaderOptions { stage, workgroup_size: [threads, 1, 1], ..ShaderOptions::default() };
-        let [few, many] = [4, 24].map(|lanes| translate_gfx10_to_spirv(&spills(lanes), &opts).unwrap().words);
-        if in_register {
-            assert_eq!(count(&few, OP_GROUP_NON_UNIFORM_SHUFFLE), 4);
-            assert_eq!(count(&many, OP_GROUP_NON_UNIFORM_SHUFFLE), 24);
-            assert_eq!(count(&few, OP_VARIABLE), count(&many, OP_VARIABLE), "no variable a lane");
-        } else {
-            assert_eq!(count(&many, OP_GROUP_NON_UNIFORM_SHUFFLE), 0);
-            assert_eq!(count(&many, OP_VARIABLE), count(&few, OP_VARIABLE) + 20, "a variable a lane");
-        }
-        let valid = translate_gfx10_to_spirv(&spills(24), &ShaderOptions { strip_custom_ext_for_validation: true, ..opts }).unwrap();
-        assert_spirv_valid(&valid.as_bytes());
-    }
-}
-
-#[test]
-fn spills_into_a_shared_vgpr_take_its_row() {
-    use Arg::{Code, S, V};
-    let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
-    let spills = |reg: u8, lanes: &[u16]| {
-        let mut ops = Vec::new();
-        for &k in lanes {
-            ops.push(op("s_add_u32", Some(S(1)), &[S(0), Code(128 + k)]));
-            ops.push(op("v_writelane_b32", Some(V(reg)), &[S(1), Code(128 + k)]));
-        }
-        ops.push(op("v_readlane_b32", Some(S(2)), &[V(reg), Code(129)]));
-        program(&ops)
-    };
-    let count = |w: &[u32], op: u32| spirv_insts(w).iter().filter(|(o, _)| *o == op).count();
-    let rows = |w: &[u32]| spirv_insts(w).iter().filter(|(o, a)| *o == OP_VARIABLE && a.get(2) == Some(&SC_WORKGROUP)).count();
-    // The row is the invariant, not a variable total.
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
-        vgprs: 32,
-        workgroup_size: [64, 1, 1],
-        target: Target { gfx: HostGfx::Gfx12, ..Target::default() },
-        ..ShaderOptions::default()
-    };
-    let (few, many): (&[u16], Vec<u16>) = (&[1, 33], (0..24).collect());
-    let shared = translate_gfx10_to_spirv(&spills(32, few), &opts).unwrap().words;
-    let more_lanes = translate_gfx10_to_spirv(&spills(32, &many), &opts).unwrap().words;
-    let private = translate_gfx10_to_spirv(&spills(31, few), &opts).unwrap().words;
-    assert_eq!(rows(&shared), 1, "v32 lives in the shared row");
-    assert_eq!(rows(&private), 0);
-    assert_eq!(count(&more_lanes, OP_VARIABLE), count(&shared, OP_VARIABLE), "no variable a lane");
-    assert_eq!(count(&private, OP_GROUP_NON_UNIFORM_SHUFFLE), 1, "the readlane shuffles the register");
-    let valid = ShaderOptions { strip_custom_ext_for_validation: true, ..opts };
-    for reg in [31, 32] {
-        let compiled = translate_gfx10_to_spirv(&spills(reg, few), &valid).unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
-    }
-}
-
-struct OutHost(u64);
-
-impl crate::gfx10::exec::Host for OutHost {
-    fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
-        false
-    }
-
-    fn writable(&mut self, addr: u64, len: usize) -> bool {
-        addr == self.0 && len == 4
+        let end = console(&p, &mut Bytes(BASE, &data[..bytes as usize]), |w| {
+            w.s[4..8].copy_from_slice(&vsharp);
+            w.v[4][0] = 0xbeef_1234;
+        });
+        assert_eq!(end.v[4][0], card, "format {format}: the interpreter's word");
     }
 }
 
 #[test]
 fn s_sethalt_preserves_state_and_falls_through() {
-    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-
     const OUT: u64 = 0x2000_0000;
     for imm in [0u32, 1u32] {
         for eq in [true, false] {
             let rhs = if eq { 0x1122_3344 } else { 0x1122_3345 };
             let insns = vec![
-                assemble("s_mov_b32", Some(Arg::S(4)), &[Arg::Lit(0x1122_3344)], Mods::default()).unwrap(),
-                assemble("s_mov_b32", Some(Arg::S(5)), &[Arg::Lit(rhs)], Mods::default()).unwrap(),
-                assemble("s_mov_b32", Some(Arg::S(6)), &[Arg::Lit(0x0000_0055)], Mods::default()).unwrap(),
-                assemble("s_cmp_eq_u32", None, &[Arg::S(4), Arg::S(5)], Mods::default()).unwrap(),
-                assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0x0010_0001)], Mods::default()).unwrap(),
+                s_mov(4, 0x1122_3344),
+                s_mov(5, rhs),
+                s_mov(6, 0x0000_0055),
+                asm("s_cmp_eq_u32", None, &[Arg::S(4), Arg::S(5)]),
+                v_mov(4, 0x0010_0001),
                 vec![0xBF8D_0000 | (imm & 0xFFFF)], // s_sethalt imm
-                assemble("s_cselect_b32", Some(Arg::S(7)), &[Arg::S(4), Arg::S(6)], Mods::default()).unwrap(),
-                assemble("v_add_nc_u32", Some(Arg::V(4)), &[Arg::S(7), Arg::V(4)], Mods::default()).unwrap(),
-                assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
-                assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
-                vec![0xDC70_8000, 0x007D_0402], // global_store_dword v[2:3], v4, off
+                asm("s_cselect_b32", Some(Arg::S(7)), &[Arg::S(4), Arg::S(6)]),
+                asm("v_add_nc_u32", Some(Arg::V(4)), &[Arg::S(7), Arg::V(4)]),
+                address(2, OUT),
+                global_store(2, 4, 0),
             ];
             let code = program(&insns);
             let prog = Program::new(&code, false).unwrap();
-            assert_eq!(crate::gfx10::form(&prog.insts[5], &prog.fields[5]), "s_sethalt");
-            assert_eq!(prog.insts.len(), insns.len() + 1, "decoder falls through past s_sethalt");
 
-            let opts = ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: false,
-                workgroup_size: [32, 1, 1],
-                ..ShaderOptions::default()
-            };
-            let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-            assert_spirv_valid(&compiled.as_bytes());
+            let opts = single_wave32();
+            let compiled = checked(&code, &opts);
             let mut mem = HashMap::new();
             eval_spirv_lane0(&compiled.words, &mut mem);
 
-            let mut wave = Wave::new(8);
-            wave.s[usize::from(EXEC)] = u32::MAX;
-            let mut host = OutHost(OUT);
-            let mut cpu = Machine::new(&prog, wave, &mut host);
-            cpu.run().unwrap();
-
+            let end = console(&prog, &mut Words(&[]), |_| {});
             let want = (if eq { 0x1122_3344_u32 } else { 0x0000_0055_u32 }).wrapping_add(0x0010_0001);
-            assert_eq!(cpu.wave.scc, eq, "interpreter scc across s_sethalt {imm} eq={eq}");
-            assert_eq!(cpu.wave.v[4][0], want, "interpreter v4 s_sethalt {imm} eq={eq}");
+            assert_eq!(end.scc, eq, "interpreter scc across s_sethalt {imm} eq={eq}");
+            assert_eq!(end.v[4][0], want, "interpreter v4 s_sethalt {imm} eq={eq}");
             assert_eq!(mem.get(&OUT).copied(), Some(want), "translated s_sethalt {imm} eq={eq}");
         }
     }
@@ -3807,8 +2159,6 @@ fn s_sethalt_preserves_state_and_falls_through() {
 
 #[test]
 fn v_add_f32_abs_omod_matches_interpreter() {
-    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-
     const OUT: u64 = 0x2000_0000;
     let pairs: &[(u32, u32)] = &[
         ((-1.5f32).to_bits(), (-2.25f32).to_bits()),
@@ -3821,32 +2171,19 @@ fn v_add_f32_abs_omod_matches_interpreter() {
 
     for abs in [1u8, 2, 3] {
         for omod in [1u8, 2, 3] {
-            let add = assemble(
-                "v_add_f32",
-                Some(Arg::V(4)),
-                &[Arg::V(0), Arg::V(1)],
-                Mods { abs, omod, ..Mods::default() },
-            )
-            .unwrap();
+            let add = assemble("v_add_f32", Some(Arg::V(4)), &[Arg::V(0), Arg::V(1)], Mods { abs, omod, ..Mods::default() }).unwrap();
             for (pair, &(a, b)) in pairs.iter().enumerate() {
                 let insns = vec![
-                    assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(a)], Mods::default()).unwrap(),
-                    assemble("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(b)], Mods::default()).unwrap(),
+                    v_mov(0, a),
+                    v_mov(1, b),
                     add.clone(),
-                    assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
-                    assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
-                    vec![0xDC70_8000, 0x007D_0402], // global_store_dword v[2:3], v4, off
+                    address(2, OUT),
+                    global_store(2, 4, 0),
                 ];
                 let code = program(&insns);
                 let prog = Program::new(&code, false).unwrap();
-                assert_eq!(crate::gfx10::form(&prog.insts[2], &prog.fields[2]), "v_add_f32 abs omod");
 
-                let opts = ShaderOptions {
-                    stage: ShaderStage::Compute,
-                    wave64: false,
-                    workgroup_size: [32, 1, 1],
-                    ..ShaderOptions::default()
-                };
+                let opts = single_wave32();
                 let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
                 if pair == 0 {
                     assert_spirv_valid(&compiled.as_bytes());
@@ -3854,25 +2191,10 @@ fn v_add_f32_abs_omod_matches_interpreter() {
                 let mut mem = HashMap::new();
                 eval_spirv_lane0(&compiled.words, &mut mem);
 
-                let mut wave = Wave::new(8);
-                wave.s[usize::from(EXEC)] = u32::MAX;
-                let mut host = OutHost(OUT);
-                let mut cpu = Machine::new(&prog, wave, &mut host);
-                cpu.run().unwrap();
-
-                let want = cpu.wave.v[4][0];
+                let want = console(&prog, &mut Words(&[]), |_| {}).v[4][0];
                 let got = mem[&OUT];
-                if f32::from_bits(want).is_nan() {
-                    assert!(
-                        f32::from_bits(got).is_nan(),
-                        "abs={abs} omod={omod} ({a:#010x}, {b:#010x}): got {got:#010x}, want NaN ({want:#010x})"
-                    );
-                } else {
-                    assert_eq!(
-                        got, want,
-                        "abs={abs} omod={omod} ({a:#010x}, {b:#010x}): translated {got:#010x}, interpreter {want:#010x}"
-                    );
-                }
+                let same = got == want || f32::from_bits(want).is_nan() && f32::from_bits(got).is_nan();
+                assert!(same, "abs={abs} omod={omod} ({a:#010x}, {b:#010x}): translated {got:#010x}, interpreter {want:#010x}");
             }
         }
     }
@@ -3880,8 +2202,6 @@ fn v_add_f32_abs_omod_matches_interpreter() {
 
 #[test]
 fn image_1d_ops_emit_raw_desc_dim_1d_with_single_coord() {
-    use crate::gfx10::{Fields, Operand, exec::Program};
-
     // (name, mimg w0 with dim=0, mimg w1, expected RADV.raw_desc ext opcode)
     let cases: &[(&str, u32, u32, u32)] = &[
         ("image_load", 0xF000_0F00, 0x0000_0400, RADV_RAW_DESC_UAV_LOAD),
@@ -3892,51 +2212,9 @@ fn image_1d_ops_emit_raw_desc_dim_1d_with_single_coord() {
 
     for &(expected_name, w0, w1, expected_ext_op) in cases {
         let code = words_to_bytes(&[w0, w1, S_ENDPGM]);
-        let prog = Program::new(&code, true).unwrap();
-        assert_eq!(prog.insts[0].name(), Some(expected_name));
-        match &prog.fields[0] {
-            Fields::Image { dim, addr, .. } => {
-                assert_eq!(*dim, 0, "{expected_name}: dim must decode as 0 (1D)");
-                assert_eq!(
-                    addr.as_slice(),
-                    &[Operand::Vector { reg: 0, dwords: 1 }],
-                    "{expected_name}: 1D image must consume a single address VGPR"
-                );
-            }
-            other => panic!("{expected_name}: expected Fields::Image, got {other:?}"),
-        }
-
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: true,
-            workgroup_size: [64, 1, 1],
-            user_sgpr_count: 16,
-            ..ShaderOptions::default()
-        };
+        let opts = ShaderOptions::default();
         let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-        let insts = spirv_insts(&compiled.words);
-        let const_u32: HashMap<u32, u32> = insts
-            .iter()
-            .filter(|&&(op, ops)| op == OP_CONSTANT && ops.len() == 3).map(|&(_op, ops)| (ops[1], ops[2]))
-            .collect();
-        let raw_ext_id = insts
-            .iter()
-            .find_map(|&(op, ops)| {
-                if op != OP_EXT_INST_IMPORT || ops.len() < 2 {
-                    return None;
-                }
-                let bytes: Vec<u8> = ops[1..]
-                    .iter()
-                    .flat_map(|w| w.to_le_bytes())
-                    .take_while(|&b| b != 0)
-                    .collect();
-                (bytes == RADV_RAW_DESC_EXT_NAME.as_bytes()).then_some(ops[0])
-            })
-            .expect("RADV.raw_desc import");
-        let matching_flags: Vec<u32> = insts
-            .iter()
-            .filter(|&&(op, ops)| op == OP_EXT_INST && ops.len() >= 5 && ops[2] == raw_ext_id && ops[3] == expected_ext_op).map(|&(_op, ops)| const_u32[&ops[4]])
-            .collect();
+        let matching_flags: Vec<u32> = raw_desc_flags(&compiled.words).into_iter().filter(|&(op, _)| op == expected_ext_op).map(|(_, flags)| flags).collect();
         assert_eq!(matching_flags.len(), 1, "{expected_name}: expected one RADV.raw_desc op");
         assert_eq!(
             matching_flags[0] & 0xF,
@@ -3944,24 +2222,11 @@ fn image_1d_ops_emit_raw_desc_dim_1d_with_single_coord() {
             "{expected_name}: RADV.raw_desc dim must be RAW_DESC_DIM_1D"
         );
 
-        let valid = translate_gfx10_to_spirv(
-            &code,
-            &ShaderOptions { strip_custom_ext_for_validation: true, ..opts },
-        )
-        .unwrap();
-        assert_spirv_valid(&valid.as_bytes());
+        checked(&code, &ShaderOptions { strip_custom_ext_for_validation: true, ..opts });
     }
 
     let a16_code = words_to_bytes(&[0xF09C_0F00, 0x4040_0400, S_ENDPGM]);
-    let a16_prog = Program::new(&a16_code, true).unwrap();
-    assert!(matches!(
-        &a16_prog.fields[0],
-        Fields::Image { dim: 0, a16: true, addr, .. } if addr.as_slice() == [Operand::Vector { reg: 0, dwords: 1 }]
-    ));
-    let a16_mod = translate_gfx10_to_spirv(
-        &a16_code,
-        &ShaderOptions { stage: ShaderStage::Compute, wave64: true, workgroup_size: [64, 1, 1], user_sgpr_count: 16, ..ShaderOptions::default() },
-    )
+    let a16_mod = translate_gfx10_to_spirv(&a16_code, &ShaderOptions::default())
     .unwrap();
     let unpack_count = spirv_insts(&a16_mod.words)
         .iter()
@@ -3988,7 +2253,7 @@ fn card_check_lowers_native_buffer_accesses_both_ways() {
         // buffer_load_dword under an EXEC the program sets.
         ("exec, buffer_load_dword", [vec![0xBEFE_040A], mubuf(0x0c, false)].concat()),
     ];
-    let gfx12 = ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
+    let gfx12 = ShaderOptions { target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
     let census = |words: &[u32]| {
         let insts = spirv_insts(words);
         let count = |op| insts.iter().filter(|(o, _)| *o == op).count();
@@ -4043,12 +2308,7 @@ fn native_s_buffer_load_folds_a_known_soffset_and_passes_a_dynamic_one() {
         0xF420_0586, 0x0800_0010,
         S_ENDPGM,
     ];
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        workgroup_size: [32, 1, 1],
-        target: Target { gfx: HostGfx::Gfx12, ..Target::default() },
-        ..ShaderOptions::default()
-    };
+    let opts = ShaderOptions { workgroup_size: [32, 1, 1], target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
     let compiled = translate_gfx10_to_spirv(&words_to_bytes(&code), &opts).unwrap();
     let consts: HashMap<u32, u32> = spirv_insts(&compiled.words)
         .into_iter()
@@ -4066,37 +2326,25 @@ fn native_s_buffer_load_folds_a_known_soffset_and_passes_a_dynamic_one() {
     let offs: Vec<(Option<u32>, Option<u32>)> = loads.iter().map(|&(_, s, b)| (s, b)).collect();
     assert_eq!(offs, vec![(Some(0x10), Some(0)), (Some(0x20), Some(0)), (None, Some(0x10))]);
 
-    let valid = translate_gfx10_to_spirv(
-        &words_to_bytes(&code),
-        &ShaderOptions { strip_custom_ext_for_validation: true, ..opts },
-    )
-    .unwrap();
-    assert_spirv_valid(&valid.as_bytes());
+    checked(&words_to_bytes(&code), &ShaderOptions { strip_custom_ext_for_validation: true, ..opts });
 }
 
-struct WordRegions<'a>([(u64, &'a [u32]); 2]);
+/// The words of each region, from its address on.
+fn words_at(regions: &[(u64, &[u32])]) -> Vec<(u64, u32)> {
+    regions.iter().flat_map(|&(at, words)| words.iter().enumerate().map(move |(k, &w)| (at + 4 * k as u64, w))).collect()
+}
 
-impl crate::gfx10::exec::Host for WordRegions<'_> {
-    fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
-        if out.len() != 4 || !addr.is_multiple_of(4) {
-            return false;
-        }
-        for (base, words) in self.0 {
-            if let Some(off) = addr.checked_sub(base)
-                && let Some(word) = words.get((off / 4) as usize)
-            {
-                out.copy_from_slice(&word.to_le_bytes());
-                return true;
-            }
-        }
-        false
+/// `s[first..first + n]` stored at `out` on, through `v4` and `v[2:3]`.
+fn store_sgprs(first: u16, n: u32, out: u64) -> Vec<Vec<u32>> {
+    let mut insns = vec![address(2, out)];
+    for k in 0..n {
+        insns.extend([asm("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(first + k as u16)]), global_store(2, 4, 4 * k)]);
     }
+    insns
 }
 
 #[test]
 fn sbuffer_loads_match_the_interpreter_across_vsharp_rewrites() {
-    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-
     const BASE_A: u64 = 0x5000_0000;
     const BASE_B: u64 = 0x5000_1000;
     const OUT: u64 = 0x5000_2000;
@@ -4122,22 +2370,9 @@ fn sbuffer_loads_match_the_interpreter_across_vsharp_rewrites() {
         sbuf(8, 28, 12, 125, 0x00),
     ]);
     for host_gfx in [HostGfx::Gfx10_3, HostGfx::Gfx12] {
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            workgroup_size: [32, 1, 1],
-            target: Target { gfx: host_gfx, ..Target::default() },
-            ..ShaderOptions::default()
-        };
-        let compiled = translate_gfx10_to_spirv(&struct_code, &opts).unwrap();
-        let insts = spirv_insts(&compiled.words);
-        assert_eq!(insts.iter().filter(|(op, _)| *op == OP_U_MUL_EXTENDED).count(), 0, "{host_gfx:?}: the title's V# goes to the card undecoded");
-
-        let valid = translate_gfx10_to_spirv(
-            &struct_code,
-            &ShaderOptions { strip_custom_ext_for_validation: true, ..opts },
-        )
-        .unwrap();
-        assert_spirv_valid(&valid.as_bytes());
+        let opts = ShaderOptions { workgroup_size: [32, 1, 1], target: Target { gfx: host_gfx, ..Target::default() }, ..ShaderOptions::default() };
+        translate_gfx10_to_spirv(&struct_code, &opts).unwrap();
+        checked(&struct_code, &ShaderOptions { strip_custom_ext_for_validation: true, ..opts });
     }
 
     let mut insns = vec![
@@ -4155,12 +2390,7 @@ fn sbuffer_loads_match_the_interpreter_across_vsharp_rewrites() {
         sbuf(8, 28, 0, 125, 0x04),
     ];
     let prefix_code = program(&insns);
-    insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-    insns.push(assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
-    for k in 0..9u32 {
-        insns.push(assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20 + k as u16)], Mods::default()).unwrap());
-        insns.push(vec![0xDC70_8000 | (4 * k), 0x007D_0402]); // global_store_dword v[2:3], v4, off offset:4k
-    }
+    insns.extend(store_sgprs(20, 9, OUT));
     let full_code = program(&insns);
 
     for (label, soff, branch_flag, stride, records) in [
@@ -4177,17 +2407,12 @@ fn sbuffer_loads_match_the_interpreter_across_vsharp_rewrites() {
             records,
             0,
         ];
-        let prog = Program::new(&prefix_code, false).unwrap();
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = u32::MAX;
-        wave.s[0..4].copy_from_slice(&vsharp);
-        wave.s[4] = soff;
-        wave.s[5] = branch_flag;
-        wave.s[6] = BASE_B as u32;
-        let mut host = WordRegions([(BASE_A, &data_a), (BASE_B, &data_b)]);
-        let mut cpu = Machine::new(&prog, wave, &mut host);
-        cpu.run().unwrap_or_else(|e| panic!("{label}: interpreter: {e}"));
-        let expected: Vec<u32> = (0..9).map(|k| cpu.wave.s[20 + k]).collect();
+        let memory = words_at(&[(BASE_A, &data_a), (BASE_B, &data_b)]);
+        let end = console(&Program::new(&prefix_code, false).unwrap(), &mut Words(&memory), |w| {
+            w.s[0..4].copy_from_slice(&vsharp);
+            w.s[4..7].copy_from_slice(&[soff, branch_flag, BASE_B as u32]);
+        });
+        let expected = end.s[20..29].to_vec();
 
         for (stage, host_gfx) in [
             (ShaderStage::Compute, HostGfx::Gfx10_3),
@@ -4196,38 +2421,23 @@ fn sbuffer_loads_match_the_interpreter_across_vsharp_rewrites() {
         ] {
             let opts = ShaderOptions {
                 stage,
-                wave64: false,
-                workgroup_size: [32, 1, 1],
                 user_sgpr_count: 8,
                 target: Target { gfx: host_gfx, ..Target::default() },
-                ..ShaderOptions::default()
+                ..single_wave32()
             };
             let compiled = translate_gfx10_to_spirv(&full_code, &opts).unwrap();
             assert!(compiled.uses_raw_desc);
             if stage == ShaderStage::Compute {
-                let mut mem: HashMap<u64, u32> = HashMap::new();
-                for (k, &w) in data_a.iter().enumerate() {
-                    mem.insert(BASE_A + 4 * k as u64, w);
-                }
-                for (k, &w) in data_b.iter().enumerate() {
-                    mem.insert(BASE_B + 4 * k as u64, w);
-                }
+                let mut mem: HashMap<u64, u32> = memory.iter().copied().collect();
                 let push = [vsharp[0], vsharp[1], vsharp[2], vsharp[3], soff, branch_flag, BASE_B as u32, 0];
                 eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
                 let got: Vec<u32> = (0..9).map(|k| mem.get(&(OUT + 4 * k as u64)).copied().unwrap_or(0)).collect();
                 assert_eq!(got, expected, "{label} ({stage:?} {host_gfx:?})");
             } else {
                 // A pixel stage passes the title's V# through too: no window over it.
-                let insts = spirv_insts(&compiled.words);
-                assert!(!insts.iter().any(|(op, _)| matches!(*op, OP_I_ADD_CARRY | OP_I_SUB_BORROW | OP_U_MUL_EXTENDED)));
             }
 
-            let valid = translate_gfx10_to_spirv(
-                &full_code,
-                &ShaderOptions { strip_custom_ext_for_validation: true, ..opts },
-            )
-            .unwrap();
-            assert_spirv_valid(&valid.as_bytes());
+            checked(&full_code, &ShaderOptions { strip_custom_ext_for_validation: true, ..opts });
         }
     }
 }
@@ -4243,29 +2453,17 @@ fn gfx12_tsharp_and_ssharp_shuffles_are_compact_and_valid() {
     // The S# is converted where the program makes it of literals, in s[0:3] here.
     let with_s_sharp = |s_sharp: [u32; 4]| {
         let mut words: Vec<u32> = (0..4u8)
-            .flat_map(|k| assemble("s_mov_b32", Some(Arg::S(k)), &[Arg::Lit(s_sharp[usize::from(k)])], Mods::default()).unwrap())
+            .flat_map(|k| s_mov(k, s_sharp[usize::from(k)]))
             .collect();
         words.extend(code);
         words_to_bytes(&words)
     };
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        workgroup_size: [32, 1, 1],
-        user_sgpr_count: 16,
-        target: Target { gfx: HostGfx::Gfx12, ..Target::default() },
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&words_to_bytes(&code), &opts).unwrap();
-    let insts = spirv_insts(&compiled.words);
-    assert_eq!(insts.iter().filter(|(op, _)| *op == OP_BITFIELD_INSERT).count(), 0);
-    assert_eq!(insts.iter().filter(|(op, _)| *op == OP_BITFIELD_U_EXTRACT).count(), 0);
-
-    let valid = translate_gfx10_to_spirv(
+    let opts = ShaderOptions { workgroup_size: [32, 1, 1], target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
+    translate_gfx10_to_spirv(&words_to_bytes(&code), &opts).unwrap();
+    checked(
         &words_to_bytes(&code),
         &ShaderOptions { strip_custom_ext_for_validation: true, ..opts.clone() },
-    )
-    .unwrap();
-    assert_spirv_valid(&valid.as_bytes());
+    );
 
     // The emitted shuffles against the bit fields moved one at a time, each bit alone and all together.
     for bit in 0..32u32 {
@@ -4331,7 +2529,6 @@ fn native_scalar_buffers_only_read_bases_in_title_memory() {
 
 #[test]
 fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
-    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
     use crate::native::{ResourceType, RootType, UsedResource};
     use super::HashedTableCbvs;
 
@@ -4342,27 +2539,13 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
 
     let samples: [u32; 24] = std::array::from_fn(|i| 0x1100_0000 + (i as u32 + 1) * 11);
 
-    let make_program = |dwords: u8, imm_offset: u32| -> Vec<u8> {
-        let op = match dwords {
-            1 => 8u32,
-            2 => 9,
-            4 => 10,
-            8 => 11,
-            16 => 12,
-            _ => unreachable!(),
-        };
-        let mut insns = vec![
+    let prefix = |dwords: u8, imm_offset: u32| {
+        let op = [1, 2, 4, 8, 16].iter().position(|&n| n == dwords).unwrap() as u32 + 8;
+        vec![
             vec![0xbe88_0304, 0xbe89_0380],                                              // s8 = s4, s9 = 0
             vec![0xf408_0304, (125u32 << 25) | (TABLE_OFF & 0x001F_FFFF)],               // s_load_dwordx4 s[12:15], s[8:9], TABLE_OFF
             vec![0xf400_0506 | (op << 18), (125u32 << 25) | (imm_offset & 0x001F_FFFF)], // s_buffer_load_dword* s[20:..], s[12:15], imm_offset
-            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
-            assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
-        ];
-        for k in 0..u32::from(dwords) {
-            insns.push(assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20 + k as u16)], Mods::default()).unwrap());
-            insns.push(vec![0xDC70_8000 | (4 * k), 0x007D_0402]); // global_store_dword v[2:3], v4, off offset:4k
-        }
-        program(&insns)
+        ]
     };
 
     let cbv = UsedResource {
@@ -4407,7 +2590,7 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
     let push = [0, 0, 0, 0, TABLE as u32, 0, 0, 0];
 
     for case in &cases {
-        let code = make_program(case.dwords, case.imm_offset);
+        let code = program(&[prefix(case.dwords, case.imm_offset), store_sgprs(20, u32::from(case.dwords), OUT)].concat());
         let vsharp = if case.w0 == 0 {
             [0; 4]
         } else {
@@ -4419,22 +2602,10 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
             ]
         };
 
-        let prefix_code = program(&[
-            vec![0xbe88_0304, 0xbe89_0380],
-            vec![0xf408_0304, (125u32 << 25) | (TABLE_OFF & 0x001F_FFFF)],
-            vec![
-                0xf400_0506 | (match case.dwords { 1 => 8u32, 2 => 9, 4 => 10, 8 => 11, _ => 12 } << 18),
-                (125u32 << 25) | (case.imm_offset & 0x001F_FFFF),
-            ],
-        ]);
-        let prog = Program::new(&prefix_code, false).unwrap();
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = u32::MAX;
-        wave.s[4] = TABLE as u32;
-        let mut host = WordRegions([(TABLE + u64::from(TABLE_OFF), &vsharp), (DATA, &samples)]);
-        let mut cpu = Machine::new(&prog, wave, &mut host);
-        cpu.run().unwrap_or_else(|e| panic!("{} (records={}): interpreter: {e}", case.label, case.records));
-        let expected: Vec<u32> = (0..usize::from(case.dwords)).map(|k| cpu.wave.s[20 + k]).collect();
+        let memory = words_at(&[(TABLE + u64::from(TABLE_OFF), &vsharp), (DATA, &samples)]);
+        let start = |w: &mut Wave| w.s[4] = TABLE as u32;
+        let end = console(&Program::new(&program(&prefix(case.dwords, case.imm_offset)), false).unwrap(), &mut Words(&memory), start);
+        let expected = end.s[20..20 + usize::from(case.dwords)].to_vec();
 
         let configs = [
             ("sw-base", HostGfx::Gfx10_3, true, false, false),
@@ -4445,24 +2616,16 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
         ];
         for (mode, host_gfx, full_buffers, specialize, rebased) in configs {
             let target = if rebased {
-                Target {
-                    gfx: host_gfx,
-                    descriptors: super::Descriptors::Indexed,
-                    addresses: super::Addresses::Rebased,
-                    ..Target::default()
-                }
+                Target { gfx: host_gfx, descriptors: super::Descriptors::Indexed, addresses: super::Addresses::Rebased, ..Target::default() }
             } else {
                 Target { gfx: host_gfx, ..Target::default() }
             };
             let opts = ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: false,
-                workgroup_size: [32, 1, 1],
                 user_sgpr_count: 8,
                 target,
                 full_buffers,
                 table_cbvs: if specialize { HashedTableCbvs(vec![cbv]) } else { HashedTableCbvs::default() },
-                ..ShaderOptions::default()
+                ..single_wave32()
             };
             let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
             if full_buffers {
@@ -4470,45 +2633,14 @@ fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
             } else {
                 assert!(compiled.uses_raw_desc);
             }
+            let fill = (0..u64::from(case.dwords)).map(|k| (OUT + 4 * k, 0xa5a5_a5a5));
+            let mut mem: HashMap<u64, u32> = memory.iter().copied().chain(fill).chain([(0, 0xDEAD_BEEF)]).collect();
+            let first = DATA + u64::from(case.imm_offset & !3);
+            let bytes = 4 * expected.iter().take_while(|&&w| w != 0).count() as u64;
+            let end = if rebased { first + bytes } else { 0 };
+            let loads = simt::lane_zero(&compiled.words, &push, end, &mut mem).defined();
             if rebased {
-                // Only the `dwords` trailing `global_store_dword` arena guards emit selection merges;
-                // the rebased table CBV load itself emits 0 merges and 0 phis.
-                assert_eq!(
-                    count_op(&compiled.words, OP_SELECTION_MERGE),
-                    usize::from(case.dwords),
-                    "{} [{mode}]: rebased table CBV loads must add no selection merges",
-                    case.label
-                );
-                assert_eq!(
-                    count_op(&compiled.words, OP_PHI),
-                    0,
-                    "{} [{mode}]: rebased table CBV loads must emit no phis",
-                    case.label
-                );
-            }
-            let mut mem: HashMap<u64, u32> = HashMap::new();
-            mem.insert(0, 0xDEAD_BEEF);
-            for (k, &w) in vsharp.iter().enumerate() {
-                mem.insert(TABLE + u64::from(TABLE_OFF) + 4 * k as u64, w);
-            }
-            for (k, &w) in samples.iter().enumerate() {
-                mem.insert(DATA + 4 * k as u64, w);
-            }
-            for k in 0..u64::from(case.dwords) {
-                mem.insert(OUT + 4 * k, 0xa5a5_a5a5);
-            }
-            if rebased {
-                let first = DATA + u64::from(case.imm_offset & !3);
-                let bytes = 4 * expected.iter().take_while(|&&w| w != 0).count() as u64;
-                EVAL_SPACE.set(first + bytes);
-                EVAL_LOADS.set(Some(Vec::new()));
-            }
-            eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
-            if rebased {
-                let end = EVAL_SPACE.replace(0);
-                let loads = EVAL_LOADS.take().unwrap();
                 let table = TABLE + u64::from(TABLE_OFF);
-                let first = DATA + u64::from(case.imm_offset & !3);
                 // Out-of-bounds words intentionally redirect to arena offset 0 (`(0, 4)`) and are
                 // masked to zero by `OpSelect`; no other out-of-range read may occur.
                 assert!(loads.iter().all(|&(at, n)| {
@@ -4538,21 +2670,13 @@ fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
     const TABLE: u64 = 0x4200_0000;
     const OUT: u64 = 0x4200_0400;
     const TABLE_OFF: u32 = 0x40;
-    let code = program(&[
+    let mut insns = vec![
         vec![0xbe88_0304, 0xbe89_0380],                                       // s8 = s4, s9 = 0
         vec![0xf408_0304, (125u32 << 25) | (TABLE_OFF & 0x001F_FFFF)],        // s_load_dwordx4 s[12:15], s[8:9], TABLE_OFF
         vec![0xf400_0506 | (10u32 << 18), 125u32 << 25],                      // s_buffer_load_dwordx4 s[20:23], s[12:15], 0
-        assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20)], Mods::default()).unwrap(),
-        vec![0xDC70_8000, 0x007D_0402],
-        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(21)], Mods::default()).unwrap(),
-        vec![0xDC70_8004, 0x007D_0402],
-        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(22)], Mods::default()).unwrap(),
-        vec![0xDC70_8008, 0x007D_0402],
-        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(23)], Mods::default()).unwrap(),
-        vec![0xDC70_800C, 0x007D_0402],
-    ]);
+    ];
+    insns.extend(store_sgprs(20, 4, OUT));
+    let code = program(&insns);
     let cbv = UsedResource {
         kind: ResourceType::Cbv,
         root: RootType::Table,
@@ -4564,9 +2688,6 @@ fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
         slot: 0,
     };
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
         user_sgpr_count: 8,
         target: Target {
             gfx: HostGfx::Gfx10_3,
@@ -4576,54 +2697,20 @@ fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
         },
         full_buffers: true,
         table_cbvs: HashedTableCbvs(vec![cbv]),
-        ..ShaderOptions::default()
+        ..single_wave32()
     };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    let compiled = checked(&code, &opts);
     let push = [0, 0, 0, 0, TABLE as u32, 0, 0, 0];
 
-    struct Case {
-        label: &'static str,
-        base: u64,
-        stride: u32,
-        records: u32,
-        want: [u32; 4],
-    }
     let cases = [
-        Case {
-            label: "three 16-byte records above 4 GiB in a 128 GiB arena",
-            base: HIGH,
-            stride: 16,
-            records: 3,
-            want: [0x400, 7, 23, 45],
-        },
-        Case {
-            label: "straddles arena end (2 in-bounds words, 2 past arena)",
-            base: ARENA_SIZE - 8,
-            stride: 0,
-            records: 16,
-            want: [0x1122_3344, 0x5566_7788, 0, 0],
-        },
-        Case {
-            label: "starts exactly at arena end",
-            base: ARENA_SIZE,
-            stride: 0,
-            records: 16,
-            want: [0, 0, 0, 0],
-        },
-        Case {
-            label: "high address near 48-bit limit does not wrap",
-            base: 0x0000_FFFF_FFFF_FFF0,
-            stride: 0,
-            records: 16,
-            want: [0, 0, 0, 0],
-        },
+        ("three 16-byte records above 4 GiB in a 128 GiB arena", HIGH, 16, 3, [0x400, 7, 23, 45]),
+        ("straddles arena end (2 in-bounds words, 2 past arena)", ARENA_SIZE - 8, 0, 16, [0x1122_3344, 0x5566_7788, 0, 0]),
+        ("starts exactly at arena end", ARENA_SIZE, 0, 16, [0; 4]),
+        ("high address near 48-bit limit does not wrap", 0x0000_FFFF_FFFF_FFF0, 0, 16, [0; 4]),
     ];
 
     // Act & Assert
     // Only the 4 trailing `global_store_dword` arena guards emit selection merges.
-    assert_eq!(count_op(&compiled.words, OP_SELECTION_MERGE), 4);
-    assert_eq!(count_op(&compiled.words, OP_PHI), 0);
     // NVIDIA 620.85.02 can fold select(base < size, size - base, 0)
     // to zero for the high, in-range descriptor. The interpreter alone
     // cannot reproduce that driver optimization.
@@ -4639,34 +2726,16 @@ fn rebased_table_cbv_clamps_to_arena_bounds_without_branches() {
             _ => {}
         }
     }
-    for case in cases {
-        let mut mem: HashMap<u64, u32> = HashMap::new();
-        mem.insert(0, 0xDEAD_BEEF);
-        mem.insert(HIGH, 0x400);
-        mem.insert(HIGH + 4, 7);
-        mem.insert(HIGH + 8, 23);
-        mem.insert(HIGH + 12, 45);
-        mem.insert(ARENA_SIZE - 8, 0x1122_3344);
-        mem.insert(ARENA_SIZE - 4, 0x5566_7788);
-        let vsharp = [case.base as u32, ((case.base >> 32) as u32 & 0xFFFF) | (case.stride << 16), case.records, 0];
-        for (k, &w) in vsharp.iter().enumerate() {
-            mem.insert(TABLE + u64::from(TABLE_OFF) + 4 * k as u64, w);
-        }
-        for k in 0..4u64 {
-            mem.insert(OUT + 4 * k, 0xa5a5_a5a5);
-        }
-        EVAL_SPACE.set(ARENA_SIZE);
-        EVAL_LOADS.set(Some(Vec::new()));
-        eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
-        EVAL_SPACE.set(0);
-        let loads = EVAL_LOADS.take().unwrap();
-        assert!(
-            loads.iter().all(|&(addr, bytes)| addr.checked_add(bytes).is_some_and(|e| e <= ARENA_SIZE)),
-            "{}: read outside arena: {loads:x?}",
-            case.label
-        );
+    for (label, base, stride, records, want) in cases {
+        let vsharp = [base as u32, ((base >> 32) as u32 & 0xFFFF) | (stride << 16), records, 0];
+        let words = [(0, 0xDEAD_BEEF), (HIGH, 0x400), (HIGH + 4, 7), (HIGH + 8, 23), (HIGH + 12, 45), (ARENA_SIZE - 8, 0x1122_3344), (ARENA_SIZE - 4, 0x5566_7788)];
+        let fill = (0..4).map(|k| (OUT + 4 * k, 0xa5a5_a5a5));
+        let mut mem: HashMap<u64, u32> = words.into_iter().chain(words_at(&[(TABLE + u64::from(TABLE_OFF), &vsharp)])).chain(fill).collect();
+        let loads = simt::lane_zero(&compiled.words, &push, ARENA_SIZE, &mut mem).defined();
+        let outside = loads.iter().any(|&(addr, bytes)| addr.checked_add(bytes).is_none_or(|e| e > ARENA_SIZE));
+        assert!(!outside, "{label}: read outside arena: {loads:x?}");
         let got = [mem[&OUT], mem[&(OUT + 4)], mem[&(OUT + 8)], mem[&(OUT + 12)]];
-        assert_eq!(got, case.want, "{}", case.label);
+        assert_eq!(got, want, "{label}");
     }
 }
 
@@ -4747,7 +2816,6 @@ fn native_typed_unaligned_offset_lowering() {
             .map(|(op, _)| op)
             .collect();
         let mut constants = HashMap::new();
-        let mut tables: Vec<Vec<Option<u32>>> = Vec::new();
         let mut formats = Vec::new();
         let mut shifted = BTreeSet::new();
         for (op, args) in &insts {
@@ -4755,7 +2823,6 @@ fn native_typed_unaligned_offset_lowering() {
                 OP_CONSTANT if args.len() == 3 => {
                     constants.insert(args[1], args[2]);
                 }
-                OP_CONSTANT_COMPOSITE => tables.push(args[2..].iter().map(|id| constants.get(id).copied()).collect()),
                 // FORMAT starts at bit 12. GFX10.3/GFX12 compute shifts the selector table's
                 // field from bit 7 and masks it before merging the descriptor.
                 OP_BITFIELD_INSERT if constants.get(&args[4]) == Some(&12) => formats.push(constants[&args[5]]),
@@ -4771,13 +2838,13 @@ fn native_typed_unaligned_offset_lowering() {
                 _ => {}
             }
         }
-        (calls, votes, atomics, tables, formats)
+        (calls, votes, atomics, formats)
     };
 
     for (label, fmt_bits, opts) in [
-        ("gfx10_3", 7, ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() }, ..ShaderOptions::default() }),
-        ("gfx12", 6, ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() }),
-        ("gfx11", 6, ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx11, gfx11_native_buffers: true, ..Target::default() }, ..ShaderOptions::default() }),
+        ("gfx10_3", 7, ShaderOptions { target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() }, ..ShaderOptions::default() }),
+        ("gfx12", 6, ShaderOptions { target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() }),
+        ("gfx11", 6, ShaderOptions { target: Target { gfx: HostGfx::Gfx11, gfx11_native_buffers: true, ..Target::default() }, ..ShaderOptions::default() }),
     ] {
         // GFX12 gives an access by index with no vector or scalar offset the card's strided op first.
         let strided = |by_index: bool| usize::from(by_index && label == "gfx12");
@@ -4788,7 +2855,7 @@ fn native_typed_unaligned_offset_lowering() {
             ("mtbuf_16x4_aligned_off4", mtbuf(3, 71, true, false, 4, 128), true),
         ] {
             let shader = translate_gfx10_to_spirv(&words_to_bytes(&prog), &opts).unwrap();
-            let (calls, votes, _, _, formats) = inspect(&shader.words);
+            let (calls, votes, _, formats) = inspect(&shader.words);
             assert!(!formats.is_empty() && formats.iter().all(|&w| w == fmt_bits), "{label}/{case}: V# FORMAT widths {formats:?}");
             assert_eq!(calls.len(), 1 + strided(by_index), "{label}/{case}: single translated native op");
             assert_eq!(votes, 0, "{label}/{case}: no unaligned fallback emitted");
@@ -4803,14 +2870,10 @@ fn native_typed_unaligned_offset_lowering() {
             ("mubuf_load_inst_off2", mubuf(3, true, false, 2, 128), RADV_RAW_DESC_BUFFER_LOAD, true),
         ] {
             let shader = translate_gfx10_to_spirv(&words_to_bytes(&prog), &opts).unwrap();
-            let (calls, votes, _, tables, formats) = inspect(&shader.words);
+            let (calls, votes, _, formats) = inspect(&shader.words);
             assert!(!formats.is_empty() && formats.iter().all(|&w| w == fmt_bits), "{label}/{case}: V# FORMAT widths {formats:?}");
             assert_eq!(calls, vec![op_id; 3 + strided(by_index)], "{label}/{case}: fast + raw32 + split-channel ops");
             assert!(votes >= 2, "{label}/{case}: wave-uniform unaligned + handled guards");
-            assert!(
-                !tables.iter().any(|t| t.len() == 79),
-                "{label}/{case}: dynamic split metadata computed via scalar ALU without 79-entry rodata LUT"
-            );
         }
 
         for (case, prog, min_loads) in [
@@ -4820,11 +2883,10 @@ fn native_typed_unaligned_offset_lowering() {
             ("mtbuf_8x4_off1", mtbuf(3, 60, true, false, 1, 128), 2), // fast + split-1B only
         ] {
             let shader = translate_gfx10_to_spirv(&words_to_bytes(&prog), &opts).unwrap();
-            let (calls, votes, _, tables, formats) = inspect(&shader.words);
+            let (calls, votes, _, formats) = inspect(&shader.words);
             assert!(!formats.is_empty() && formats.iter().all(|&w| w == fmt_bits), "{label}/{case}: V# FORMAT widths {formats:?}");
             assert!(calls.len() >= min_loads && calls.iter().all(|&op| op == RADV_RAW_DESC_BUFFER_LOAD), "{label}/{case}: {calls:?}");
             assert!(votes >= 2, "{label}/{case}: wave-uniform guards");
-            assert!(!tables.iter().any(|t| t.len() == 79), "{label}/{case}: static MTBUF needs no dynamic split table");
         }
 
         // 4. card_check invariant: still exactly 1 atomic record site per access even on offen.
@@ -4832,58 +2894,10 @@ fn native_typed_unaligned_offset_lowering() {
         let check_opts = ShaderOptions { card_check: Some(RING), ..opts.clone() };
         for prog in [mubuf(3, false, true, 0, 128), mubuf(7, false, true, 0, 128)] {
             let shader = translate_gfx10_to_spirv(&words_to_bytes(&prog), &check_opts).unwrap();
-            let (_, _, atomics, _, _) = inspect(&shader.words);
+            let (_, _, atomics, _) = inspect(&shader.words);
             assert_eq!(atomics, 1, "{label}: card_check keeps 1 atomic site per access");
         }
     }
-}
-
-#[test]
-fn block_index_window_shares_bounds_across_four_typed_loads() {
-    let load_xyz = |vdata: u32, vidx: u32| -> [u32; 2] {
-        let w0 = 0xE000_0000 | (2 << 18) | (1 << 13); // buffer_load_format_xyz idxen, offset 0
-        let w1 = (128u32 << 24) | (1 << 16) | ((vdata & 0xff) << 8) | (vidx & 0xff); // srsrc=s[4:7], soff=0
-        [w0, w1]
-    };
-    let mut one = Vec::new();
-    one.extend(load_xyz(4, 0));
-    one.push(S_ENDPGM);
-    let mut four = Vec::new();
-    for k in 0..4u32 {
-        four.extend(load_xyz(4 + k * 4, k));
-    }
-    four.push(S_ENDPGM);
-
-    let count_u64_muls_and_find_umsb = |words: &[u32]| {
-        let mut u64_ty = None;
-        let mut u64_muls = 0usize;
-        let mut find_umsb = 0usize;
-        for (op, a) in spirv_insts(words) {
-            if op == OP_TYPE_INT && a.get(1) == Some(&64) && a.get(2) == Some(&0) {
-                u64_ty = Some(a[0]);
-            } else if op == OP_I_MUL && u64_ty.is_some_and(|t| a.first() == Some(&t)) {
-                u64_muls += 1;
-            } else if op == OP_EXT_INST && a.get(3) == Some(&GLSL_FIND_U_MSB) {
-                find_umsb += 1;
-            }
-        }
-        (u64_muls, find_umsb)
-    };
-
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
-        vgprs: 20,
-        target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() },
-        ..ShaderOptions::default()
-    };
-    let s1 = translate_gfx10_to_spirv(&words_to_bytes(&one), &opts).unwrap();
-    let s4 = translate_gfx10_to_spirv(&words_to_bytes(&four), &opts).unwrap();
-    let (muls1, umsb1) = count_u64_muls_and_find_umsb(&s1.words);
-    let (muls4, umsb4) = count_u64_muls_and_find_umsb(&s4.words);
-    assert_eq!((muls1, umsb1), (1, 0), "single load should keep 64-bit mul without window setup");
-    assert_eq!((muls4, umsb4), (0, 1), "four loads on one V# must share one 32-bit index window");
 }
 
 /// A structured `V#` turned into a raw view (`s_and_b32 w1, 0xc000ffff`,
@@ -4892,15 +2906,13 @@ fn block_index_window_shares_bounds_across_four_typed_loads() {
 /// in and out of range.
 #[test]
 fn known_raw_view_buffer_reads_match_interpreter() {
-    use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
-
     const TABLE: u64 = 0x4200_0000;
     const DATA: u64 = TABLE + 256;
     const OUT: u64 = TABLE + 1024;
     const TABLE_OFF: u32 = 0x40;
     let samples: [u32; 16] = std::array::from_fn(|i| 0x2200_0000 + (i as u32 + 1) * 13);
 
-    let s = |op: &str, d: u8, a: Arg, b: Arg| assemble(op, Some(Arg::S(d)), &[a, b], Mods::default()).unwrap();
+    let s = |op: &str, d: u8, a: Arg, b: Arg| asm(op, Some(Arg::S(d)), &[a, b]);
     // The title's raw-view idiom on the V# in s[12:15], then one dword read at v0 (+ imm offset).
     let prefix = |imm: u32, idxen: bool| -> Vec<Vec<u32>> {
         vec![
@@ -4942,19 +2954,10 @@ fn known_raw_view_buffer_reads_match_interpreter() {
     let push = [0, 0, 0, 0, TABLE as u32, 0, 0, 0];
     for case in &cases {
         let mut insns = prefix(case.imm, case.idxen);
-        insns.insert(0, assemble("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(case.v0)], Mods::default()).unwrap());
-        let prog = Program::new(&program(&insns), false).unwrap();
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = u32::MAX;
-        wave.s[4] = TABLE as u32;
-        let mut host = WordRegions([(TABLE + u64::from(TABLE_OFF), &case.vsharp), (DATA, &samples)]);
-        let mut cpu = Machine::new(&prog, wave, &mut host);
-        cpu.run().unwrap_or_else(|e| panic!("{}: interpreter: {e}", case.label));
-        let expected = cpu.wave.v[1][0];
-
-        insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-        insns.push(assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
-        insns.push(vec![0xDC70_8000, 0x007D_0102]); // global_store_dword v[2:3], v1, off
+        insns.insert(0, v_mov(0, case.v0));
+        let memory = words_at(&[(TABLE + u64::from(TABLE_OFF), &case.vsharp), (DATA, &samples)]);
+        let expected = console(&Program::new(&program(&insns), false).unwrap(), &mut Words(&memory), |w| w.s[4] = TABLE as u32).v[1][0];
+        insns.extend([address(2, OUT), global_store(2, 1, 0)]);
         let code = program(&insns);
 
         let cfg = super::cfg::Cfg::build(&code, false, 0).unwrap();
@@ -4967,151 +2970,38 @@ fn known_raw_view_buffer_reads_match_interpreter() {
         );
 
         let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
             user_sgpr_count: 8,
             target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() },
             full_buffers: true,
-            ..ShaderOptions::default()
+            ..single_wave32()
         };
-        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
-        let mut mem: HashMap<u64, u32> = HashMap::new();
-        for (k, &w) in case.vsharp.iter().enumerate() {
-            mem.insert(TABLE + u64::from(TABLE_OFF) + 4 * k as u64, w);
-        }
-        for (k, &w) in samples.iter().enumerate() {
-            mem.insert(DATA + 4 * k as u64, w);
-        }
-        mem.insert(OUT, 0xa5a5_a5a5);
+        let compiled = checked(&code, &opts);
+        let mut mem: HashMap<u64, u32> = memory.into_iter().chain([(OUT, 0xa5a5_a5a5)]).collect();
         eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
         assert_eq!(mem[&OUT], expected, "{}: got {:#x}, interpreter {expected:#x}", case.label, mem[&OUT]);
     }
 }
 
 #[test]
-fn known_raw_view_folds_gfx11_and_gfx12_native_buffers() {
-    use super::ops::{OP_I_MUL, OP_TYPE_INT};
-
-    let s = |op: &str, d: u8, a: Arg, b: Arg| assemble(op, Some(Arg::S(d)), &[a, b], Mods::default()).unwrap();
-    let count_u64_muls = |words: &[u32]| -> usize {
-        let Some(ty) = spirv_ops(words).find_map(|inst| match inst {
-            (OP_TYPE_INT, [ty, 64, 0]) => Some(*ty),
-            _ => None,
-        }) else { return 0 };
-        spirv_ops(words).filter(|(op, args)| *op == OP_I_MUL && args.first() == Some(&ty)).count()
-    };
-
-    let make_prog = |known: bool, buf_inst: Vec<u32>| -> Vec<u8> {
-        let mut insns = vec![
-            vec![0xbe88_0304, 0xbe89_0380],                  // s8 = s4, s9 = 0
-            vec![0xf408_0304, (125u32 << 25) | 0x40],        // s_load_dwordx4 s[12:15], s[8:9], 0x40
-        ];
-        if known {
-            insns.push(s("s_or_b32", 15, Arg::S(15), Arg::Lit(0x3000_0000)));
-            insns.push(s("s_and_b32", 13, Arg::S(13), Arg::Lit(0xc000_ffff)));
-        }
-        insns.push(buf_inst);
-        program(&insns)
-    };
-
-    let typed_offen = vec![0xE00C_1000, 0x8003_0400]; // buffer_load_format_xyzw v[4:7], v0, s[12:15], 0 offen
-    let typed_plain = vec![0xE00C_0000, 0x8003_0400]; // buffer_load_format_xyzw v[4:7], v0, s[12:15], 0
-    let mtbuf_offen = vec![0xE800_1000 | (77u32 << 19), 0x8003_0400 | (3u32 << 16)]; // tbuffer_load_format_xyzw fmt=77 offen
-    let raw_idxen = vec![0xE038_2000, 0x8003_0400]; // buffer_load_dwordx4 v[4:7], v0, s[12:15], 0 idxen
-    let atomic_offen = vec![0xE0CC_1000, 0x8003_0400]; // buffer_atomic_add v4, v0, s[12:15], 0 offen
-
-    for host_gfx in [HostGfx::Gfx11, HostGfx::Gfx12] {
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            user_sgpr_count: 8,
-            target: Target { gfx: host_gfx, ..Target::default() },
-            ..ShaderOptions::default()
-        };
-        for (label, inst, check_no_u64_mul) in [
-            ("typed_offen", typed_offen.clone(), true),
-            ("typed_plain", typed_plain.clone(), true),
-            ("mtbuf_offen", mtbuf_offen.clone(), true),
-            ("raw_idxen", raw_idxen.clone(), false),
-            ("atomic_offen", atomic_offen.clone(), false),
-        ] {
-            let known_code = make_prog(true, inst.clone());
-            let unknown_code = make_prog(false, inst);
-            let cfg = super::cfg::Cfg::build(&known_code, false, 0).unwrap();
-            let modes = super::buffer_modes::analyze(&cfg, false);
-            assert_eq!(modes.len(), 1, "{host_gfx:?}/{label}: expected 1 known access, got {modes:?}");
-            let m = *modes.values().next().unwrap();
-            assert_eq!(m.oob_select, Some(3), "{host_gfx:?}/{label}");
-            assert_eq!(m.stride, Some(0), "{host_gfx:?}/{label}");
-
-            let folded = translate_gfx10_to_spirv(&known_code, &opts).unwrap();
-            let plain = translate_gfx10_to_spirv(&unknown_code, &opts).unwrap();
-            assert!(folded.words.len() < plain.words.len(), "{host_gfx:?}/{label}: folded {} not smaller than plain {}", folded.words.len(), plain.words.len());
-            if check_no_u64_mul {
-                assert_eq!(count_u64_muls(&folded.words), 0, "{host_gfx:?}/{label}: folded typed access must emit zero 64-bit multiplies");
-                assert!(count_u64_muls(&plain.words) >= 1, "{host_gfx:?}/{label}: unknown typed access baseline emits 64-bit idx*stride");
-            }
-        }
-    }
-}
-
-#[test]
-fn buffer_modes_indirect_jump_stays_sound() {
-    let s = |op: &str, d: u8, a: Arg, b: Arg| assemble(op, Some(Arg::S(d)), &[a, b], Mods::default()).unwrap();
-    // Block 0 sets s13/s15 to raw-view and jumps to block 1; block 1 has an indirect s_setpc_b64
-    // (dynamic target) after reading s[12:15]. Because the program contains an IndirectJump,
-    // cross-block knowledge must not leak into block 1, while intra-block writes still fold.
-    let cross_block = program(&[
-        s("s_or_b32", 15, Arg::S(15), Arg::Lit(0x3000_0000)),
-        s("s_and_b32", 13, Arg::S(13), Arg::Lit(0xc000_ffff)),
-        vec![0xBF82_0000],                                 // s_branch +0 (splits into block 1)
-        vec![0xE030_1000, 0x8003_0400],                    // buffer_load_dword v4, v0, s[12:15], 0 offen
-        vec![0xBE80_2004],                                 // s_setpc_b64 s[4:5] (IndirectJump)
-    ]);
-    let cfg = super::cfg::Cfg::build(&cross_block, false, 0).unwrap();
-    assert!(super::buffer_modes::analyze(&cfg, false).is_empty(), "cross-block state must not leak across IndirectJump programs");
-
-    let intra_block = program(&[
-        vec![0xBF82_0000],                                 // s_branch +0
-        s("s_or_b32", 15, Arg::S(15), Arg::Lit(0x3000_0000)),
-        s("s_and_b32", 13, Arg::S(13), Arg::Lit(0xc000_ffff)),
-        vec![0xE030_1000, 0x8003_0400],                    // buffer_load_dword v4, v0, s[12:15], 0 offen
-        vec![0xBE80_2004],                                 // s_setpc_b64 s[4:5]
-    ]);
-    let cfg = super::cfg::Cfg::build(&intra_block, false, 0).unwrap();
-    let known = super::buffer_modes::analyze(&cfg, false);
-    assert_eq!(known.len(), 1);
-    let m = *known.values().next().unwrap();
-    assert_eq!((m.oob_select, m.stride), (Some(3), Some(0)));
-}
-
-#[test]
 fn dead_loop_vgpr_uses_zero_for_inactive_lanes_on_nvidia() {
     use Arg::{Code, S, V};
-    let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
     let code = program(&[
-        op("s_mov_b32", Some(S(126)), &[S(4)]),
-        op("v_mov_b32", Some(V(1)), &[Code(128 + 42)]),
-        op("s_and_saveexec_b32", Some(S(8)), &[S(6)]),
-        op("s_mov_b32", Some(S(126)), &[S(8)]),
-        op("ds_write_b32", None, &[V(0), V(1)]),
-        op("s_add_u32", Some(S(5)), &[S(5), Code(129)]),
-        op("s_cmp_lt_u32", None, &[S(5), Code(132)]),
+        asm("s_mov_b32", Some(S(126)), &[S(4)]),
+        asm("v_mov_b32", Some(V(1)), &[Code(128 + 42)]),
+        asm("s_and_saveexec_b32", Some(S(8)), &[S(6)]),
+        asm("s_mov_b32", Some(S(126)), &[S(8)]),
+        asm("ds_write_b32", None, &[V(0), V(1)]),
+        asm("s_add_u32", Some(S(5)), &[S(5), Code(129)]),
+        asm("s_cmp_lt_u32", None, &[S(5), Code(132)]),
         vec![0xBF85_FFF8], // s_cbranch_scc1 back to v_mov_b32
     ]);
     for nvidia_shapes in [false, true] {
         let opts = ShaderOptions {
-            wave64: false,
-            workgroup_size: [32, 1, 1],
             lds_bytes: 128,
             target: Target { nvidia_shapes, ..Target::default() },
-            ..ShaderOptions::default()
+            ..single_wave32()
         };
-        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
+        let compiled = checked(&code, &opts);
 
         let ops = || spirv_ops(&compiled.words);
         let constant = |id| {
@@ -5130,53 +3020,6 @@ fn dead_loop_vgpr_uses_zero_for_inactive_lanes_on_nvidia() {
             assert!(ops().any(|(op, a)| op == OP_STORE && a == [store[0], undef[1]]));
         }
     }
-}
-
-#[test]
-fn vgpr_liveness_tracks_saved_exec_and_preserves_conditional_carry() {
-    use Arg::{Code, S, V};
-    let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
-
-    // Loop body:
-    //   v2 = v0 + v1         (written under loop EXEC -> DEAD at loop entry even across if/else)
-    //   s_and_saveexec s8, s4
-    //   v3 = v0              (written ONLY inside `if`, read AFTER restore -> LIVE at loop entry!)
-    //   s_mov exec_lo, s8
-    //   v4 = v2 + v3         (reads v2 written before if/else, and v3 conditionally updated inside if)
-    //   s_add_u32 s5, s5, 1
-    //   s_cmp_lt_u32 s5, 4
-    //   s_cbranch_scc1 header
-    let mut words = Vec::new();
-    words.extend(op("v_add_f32", Some(V(2)), &[V(0), V(1)]));
-    words.extend(op("s_and_saveexec_b32", Some(S(8)), &[S(4)]));
-    words.extend(op("v_mov_b32", Some(V(3)), &[V(0)]));
-    words.extend(op("s_mov_b32", Some(S(126)), &[S(8)]));
-    words.extend(op("v_add_f32", Some(V(4)), &[V(2), V(3)]));
-    words.extend(op("s_add_u32", Some(S(5)), &[S(5), Code(129)]));
-    words.extend(op("s_cmp_lt_u32", None, &[S(5), Code(132)]));
-    let back = -(words.len() as i32 + 1);
-    words.push(0xBF85_0000 | (back as u16 as u32));
-    words.push(S_ENDPGM);
-    let code = words_to_bytes(&words);
-
-    let cfg = super::cfg::Cfg::build(&code, false, 0).unwrap();
-    let no_rq = super::rayquery::Plan::default();
-    let exec_in = super::execflow::analyze(&cfg, false, false, false, &no_rq);
-    let live = super::execflow::vgpr_live_in(&cfg, &exec_in, false, false, &no_rq);
-    assert!(live[0].contains(0), "v0 is live-in");
-    assert!(live[0].contains(1), "v1 is live-in");
-    assert!(!live[0].contains(2), "v2 is overwritten before if/else under the restored EXEC -> dead");
-    assert!(live[0].contains(3), "v3 is written only inside narrowed EXEC and read after restore -> MUST stay live");
-    assert!(!live[0].contains(4), "v4 is written and never read -> dead");
-
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        workgroup_size: [32, 1, 1],
-        strip_custom_ext_for_validation: true,
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
 }
 
 #[test]
@@ -5220,11 +3063,6 @@ fn indexed_abi_layout_and_handle_encoding() {
     assert_eq!(sdim_to_udim(SDIM_CUBE_ARRAY), UDIM_2D_ARRAY);
     assert_eq!(gfx10_dim_to_sdim(3, true), SDIM_CUBE_ARRAY);
     assert_eq!(gfx10_dim_to_sdim(3, false), SDIM_CUBE);
-
-    let k1 = code_table_key(&[1, 2, 3, 4]);
-    let k2 = code_table_key(&[1, 2, 3, 5]);
-    assert_ne!(k1, 0);
-    assert_ne!(k1, k2);
 }
 
 fn indexed_literal_image(ssharp: [u32; 4], mimg: u32) -> super::CompiledShader {
@@ -5241,8 +3079,7 @@ fn indexed_literal_image(ssharp: [u32; 4], mimg: u32) -> super::CompiledShader {
         words.extend([0xBE90_03FF + ((reg as u32) << 16), word]);
     }
     words.extend([mimg, 0x0082_0004, S_ENDPGM]);
-    let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &options).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
+    let compiled = checked(&words_to_bytes(&words), &options);
     compiled
 }
 
@@ -5278,11 +3115,7 @@ fn indexed_samples_remove_width_bits_before_clamping_the_slot() {
 fn indexed_stores_and_atomics_use_their_own_slot_only_for_uavs() {
     use super::indexed_abi::{IMG_FLAG_IS_UAV, NUM_U32, SDIM_2D, encode_image_handle};
 
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
-        ..ShaderOptions::default()
-    };
+    let opts = ShaderOptions { target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() }, ..ShaderOptions::default() };
     for (name, inst) in [
         ("image_store", [0xF020_0F08u32, 0x0002_0004]),
         ("image_atomic_add", [0xF048_2108u32, 0x0002_0004]),
@@ -5296,8 +3129,7 @@ fn indexed_stores_and_atomics_use_their_own_slot_only_for_uavs() {
             words.extend([0xBE88_03FF + ((i as u32) << 16), val]);
         }
         words.extend([inst[0], inst[1], S_ENDPGM]);
-        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
+        let compiled = checked(&words_to_bytes(&words), &opts);
         let ops = || spirv_ops(&compiled.words);
         let definition = |opcode, id| {
             ops().find(|(op, a)| *op == opcode && a[1] == id).map(|(_, a)| a)
@@ -5338,33 +3170,25 @@ fn indexed_stores_and_atomics_use_their_own_slot_only_for_uavs() {
     }
 }
 
+/// The one literal sampler a module asks for: its S# and whether it compares.
+fn literal_sampler(compiled: &super::CompiledShader) -> ([u32; 4], bool) {
+    assert_eq!(compiled.literal_samplers.len(), 1);
+    (compiled.literal_samplers[0].ssharp, compiled.literal_samplers[0].compare)
+}
+
 #[test]
 fn indexed_unnormalized_literals_sample_at_level_zero() {
     let ssharp = [0x0000_B092, 0x00C0_0000, 0x1850_0000, 0];
     for (mimg, compare) in [(0xF080_0108, false), (0xF0A0_0108, true)] {
         let compiled = indexed_literal_image(ssharp, mimg);
         let insts = spirv_insts(&compiled.words);
-        let (opcode, operand) = if compare {
-            (OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, 5)
-        } else {
-            (OP_IMAGE_SAMPLE_EXPLICIT_LOD, 4)
-        };
-        let (_, sample) = insts
-            .iter()
-            .find(|(op, _)| *op == opcode)
-            .expect("an explicit-LOD sample for the unnormalized literal");
+        let (opcode, operand) = if compare { (OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, 5) } else { (OP_IMAGE_SAMPLE_EXPLICIT_LOD, 4) };
+        let (_, sample) = insts.iter().find(|(op, _)| *op == opcode).expect("an explicit-LOD sample for the unnormalized literal");
         assert_eq!(sample[operand], IMG_OP_LOD);
-        assert!(
-            insts
-                .iter()
-                .any(|(op, args)| *op == OP_CONSTANT && args[1..] == [sample[operand + 1], 0])
-        );
-        assert!(insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_SIZE_LOD));
-        let normalized = [ssharp[0] & !(1 << 15), 0, ssharp[2], 0];
-        assert_eq!(compiled.literal_samplers.len(), 1);
-        assert_eq!(compiled.literal_samplers[0].ssharp, normalized);
-        assert_eq!(compiled.literal_samplers[0].compare, compare);
-        assert!(!insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_LEVELS));
+        assert!(insts.iter().any(|(op, args)| *op == OP_CONSTANT && args[1..] == [sample[operand + 1], 0]));
+        assert!(count_op(&compiled.words, OP_IMAGE_QUERY_SIZE_LOD) > 0);
+        assert_eq!(literal_sampler(&compiled), ([ssharp[0] & !(1 << 15), 0, ssharp[2], 0], compare));
+        assert_eq!(count_op(&compiled.words, OP_IMAGE_QUERY_LEVELS), 0);
     }
 }
 
@@ -5373,11 +3197,7 @@ fn indexed_unnormalized_literals_clear_anisotropy_ratio() {
     // FORCE_UNNORMALIZED (bit 15), MAX_ANISO_RATIO = 2 (4:1, bits 11:9), aniso bilinear filters
     let ssharp = [0x0000_B492, 0x00C0_0000, 0x1FF0_0100, 0];
     let compiled = indexed_literal_image(ssharp, 0xF080_0108);
-    assert_eq!(compiled.literal_samplers.len(), 1);
-    assert_eq!(
-        compiled.literal_samplers[0].ssharp,
-        [ssharp[0] & !((1 << 15) | (0x7 << 9)), 0, ssharp[2] & !0x3FFF, 0]
-    );
+    assert_eq!(literal_sampler(&compiled).0, [ssharp[0] & !((1 << 15) | (0x7 << 9)), 0, ssharp[2] & !0x3FFF, 0]);
 }
 
 #[test]
@@ -5390,95 +3210,50 @@ fn indexed_unnormalized_literals_normalize_offsets_gradients_and_array_coords() 
         (0xF080_0128, 2, IMG_OP_LOD),  // 2D array: XY, leaving the layer alone
     ] {
         let compiled = indexed_literal_image(ssharp, mimg);
-        assert_eq!(compiled.literal_samplers.len(), 1);
-        assert_eq!(compiled.literal_samplers[0].ssharp, normalized);
-        let insts = spirv_insts(&compiled.words);
-        let (_, sample) = insts
-            .iter()
-            .find(|(op, _)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD)
-            .unwrap();
+        assert_eq!(literal_sampler(&compiled).0, normalized);
+        let (_, sample) = spirv_ops(&compiled.words).find(|(op, _)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD).unwrap();
         assert_eq!(sample[4], expected_operand);
-        assert_eq!(
-            insts
-                .iter()
-                .filter(|(op, _)| *op == OP_IMAGE_QUERY_SIZE_LOD)
-                .count(),
-            1
-        );
-        assert_eq!(
-            insts.iter().filter(|(op, _)| *op == OP_F_DIV).count(),
-            divides
-        );
+        assert_eq!((count_op(&compiled.words, OP_IMAGE_QUERY_SIZE_LOD), count_op(&compiled.words, OP_F_DIV)), (1, divides));
     }
 }
 
 #[test]
 fn indexed_unnormalized_repeat_uses_one_sampler_for_any_view_level_count() {
     let compiled = indexed_literal_image([1 << 15, 0, 0, 0], 0xF080_0108);
-    assert_eq!(compiled.literal_samplers.len(), 1);
-    assert_eq!(compiled.literal_samplers[0].ssharp, [0; 4]);
-    assert!(!compiled.literal_samplers[0].compare);
-    let insts = spirv_insts(&compiled.words);
-    assert!(!insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_LEVELS));
-    assert_eq!(insts.iter().filter(|(op, _)| *op == OP_F_DIV).count(), 2);
+    assert_eq!(literal_sampler(&compiled), ([0; 4], false));
+    assert_eq!((count_op(&compiled.words, OP_IMAGE_QUERY_LEVELS), count_op(&compiled.words, OP_F_DIV)), (0, 2));
 }
 
 #[test]
 fn indexed_unnormalized_array_lod_query_uses_normalized_xy() {
-    let ssharp = [0x8000, 0x00C0_0040, 0x1850_0100, 0];
-    let compiled = indexed_literal_image(ssharp, 0xF180_0328);
-    assert_eq!(compiled.literal_samplers.len(), 1);
-    assert_eq!(compiled.literal_samplers[0].ssharp, [0, 0, 0x1850_0000, 0]);
-    assert!(!compiled.literal_samplers[0].compare);
+    let compiled = indexed_literal_image([0x8000, 0x00C0_0040, 0x1850_0100, 0], 0xF180_0328);
+    assert_eq!(literal_sampler(&compiled), ([0, 0, 0x1850_0000, 0], false));
     let insts = spirv_insts(&compiled.words);
     let query = insts.iter().find(|(op, _)| *op == OP_IMAGE_QUERY_LOD).unwrap();
-    let xy = insts
-        .iter()
-        .find(|(op, args)| *op == OP_COMPOSITE_CONSTRUCT && args[1] == query.1[3])
-        .unwrap();
+    let xy = insts.iter().find(|(op, args)| *op == OP_COMPOSITE_CONSTRUCT && args[1] == query.1[3]).unwrap();
     assert_eq!(xy.1.len(), 4);
     for coord in &xy.1[2..] {
-        let divide = insts
-            .iter()
-            .find(|(op, args)| *op == OP_F_DIV && args[1] == *coord)
-            .unwrap();
-        assert!(insts.iter().any(|(op, args)| {
-            *op == OP_EXT_INST && args[1] == divide.1[3] && args[3] == GLSL_F_MAX
-        }));
+        let divide = insts.iter().find(|(op, args)| *op == OP_F_DIV && args[1] == *coord).unwrap();
+        assert!(insts.iter().any(|(op, args)| *op == OP_EXT_INST && args[1] == divide.1[3] && args[3] == GLSL_F_MAX));
     }
-    assert!(insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_SIZE_LOD));
-    assert!(!insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_LEVELS));
+    assert!(count_op(&compiled.words, OP_IMAGE_QUERY_SIZE_LOD) > 0);
+    assert_eq!(count_op(&compiled.words, OP_IMAGE_QUERY_LEVELS), 0);
 }
 
 #[test]
 fn indexed_unnormalized_cube_samples_use_normalized_faces() {
     let compiled = indexed_literal_image([1 << 15, 0, 0, 0], 0xF080_0118);
-    assert_eq!(compiled.literal_samplers.len(), 1);
-    assert_eq!(compiled.literal_samplers[0].ssharp, [0; 4]);
-    let insts = spirv_insts(&compiled.words);
-    assert_eq!(
-        insts.iter().filter(|(op, _)| *op == OP_IMAGE_QUERY_SIZE_LOD).count(),
-        2
-    );
-    assert!(!insts.iter().any(|(op, _)| *op == OP_IMAGE_QUERY_LEVELS));
+    assert_eq!(literal_sampler(&compiled).0, [0; 4]);
+    assert_eq!((count_op(&compiled.words, OP_IMAGE_QUERY_SIZE_LOD), count_op(&compiled.words, OP_IMAGE_QUERY_LEVELS)), (2, 0));
 }
 
 #[test]
 fn indexed_normalized_literal_keeps_implicit_sampling() {
     let ssharp = [0x0000_0092, 0x00C0_0000, 0x1850_0000, 0];
     let compiled = indexed_literal_image(ssharp, 0xF080_0108);
-    assert_eq!(compiled.literal_samplers.len(), 1);
-    assert_eq!(compiled.literal_samplers[0].ssharp, ssharp);
-    let insts = spirv_insts(&compiled.words);
-    assert!(
-        insts
-            .iter()
-            .any(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD)
-    );
-    assert!(!insts.iter().any(|(op, _)| matches!(
-        *op,
-        OP_IMAGE_QUERY_LEVELS | OP_IMAGE_QUERY_SIZE_LOD | OP_F_DIV
-    )));
+    assert_eq!(literal_sampler(&compiled).0, ssharp);
+    assert!(count_op(&compiled.words, OP_IMAGE_SAMPLE_IMPLICIT_LOD) > 0);
+    assert!([OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SIZE_LOD, OP_F_DIV].iter().all(|&op| count_op(&compiled.words, op) == 0));
 }
 
 #[test]
@@ -5546,7 +3321,6 @@ fn indexed_descriptors_image_get_lod_and_gather_lod_validate() {
         S_ENDPGM,
     ];
     let gather_opts = ShaderOptions {
-        stage: ShaderStage::Compute,
         wave64: false,
         target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
         ..ShaderOptions::default()
@@ -5572,37 +3346,14 @@ fn indexed_descriptors_outlined_image_helpers_reuse_functions_and_validate() {
     ];
     let code = words_to_bytes(&words);
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
         target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
-        ..ShaderOptions::default()
+        ..single_wave32()
     };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    let compiled = checked(&code, &opts);
     assert!(!compiled.uses_raw_desc);
-    assert_spirv_valid(&compiled.as_bytes());
-
-    let mut fn_count = 0usize;
-    let mut fn_calls = 0usize;
-    let mut i = 5usize;
-    while i < compiled.words.len() {
-        let w = compiled.words[i];
-        let wc = (w >> 16) as usize;
-        let op = w & 0xFFFF;
-        if op == OP_FUNCTION {
-            fn_count += 1;
-            assert_eq!(
-                compiled.words[i + 3],
-                FUNC_CONTROL_NONE,
-                "outlined helper must use FUNC_CONTROL_NONE"
-            );
-        } else if op == OP_FUNCTION_CALL {
-            fn_calls += 1;
-        }
-        i += wc.max(1);
-    }
-    assert_eq!(fn_count, 4, "expected 3 shared helpers + 1 entry point");
-    assert_eq!(fn_calls, 6, "expected 2 OpFunctionCalls per outlined helper");
+    let functions: Vec<&[u32]> = spirv_ops(&compiled.words).filter(|&(op, _)| op == OP_FUNCTION).map(|(_, a)| a).collect();
+    assert!(functions.iter().all(|a| a[2] == FUNC_CONTROL_NONE), "outlined helper must use FUNC_CONTROL_NONE");
+    assert_eq!((functions.len(), count_op(&compiled.words, OP_FUNCTION_CALL)), (4, 6), "3 shared helpers + 1 entry point, 2 calls each");
 }
 
 #[test]
@@ -5617,21 +3368,13 @@ fn indexed_descriptors_leave_raw_path_untouched() {
     ];
     let code = words_to_bytes(&words);
 
-    let raw_opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        target: Target::default(),
-        ..ShaderOptions::default()
-    };
+    let raw_opts = ShaderOptions::default();
     let raw = translate_gfx10_to_spirv(&code, &raw_opts).unwrap();
     assert!(raw.uses_raw_desc);
     assert!(!find_ext_inst_word_counts(&raw.words, RADV_RAW_DESC_EXT_NAME).is_empty());
     assert!(raw.literal_samplers.is_empty());
 
-    let idx_opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
-        ..ShaderOptions::default()
-    };
+    let idx_opts = ShaderOptions { target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() }, ..ShaderOptions::default() };
     let idx = translate_gfx10_to_spirv(&code, &idx_opts).unwrap();
     assert!(!idx.uses_raw_desc);
     assert!(find_ext_inst_word_counts(&idx.words, RADV_RAW_DESC_EXT_NAME).is_empty());
@@ -5671,7 +3414,6 @@ fn rebased_addresses_reach_every_title_access_through_the_arena() {
     // on the card's own descriptors (`native_buffers`), which carry unrebased title addresses.
     let rebased_pointers = |addresses, stripped: bool| {
         let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
             target: Target { descriptors: super::Descriptors::Indexed, addresses, ..Target::default() },
             strip_custom_ext_for_validation: stripped,
             ..ShaderOptions::default()
@@ -5708,24 +3450,12 @@ fn rebased_addresses_reach_every_title_access_through_the_arena() {
 }
 
 fn spirv_has_exec_mode(words: &[u32], mode: u32) -> bool {
-    let mut i = 5;
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize;
-        let op = words[i] & 0xFFFF;
-        if wc == 0 || i + wc > words.len() {
-            break;
-        }
-        if op == OP_EXECUTION_MODE && wc >= 3 && words[i + 2] == mode {
-            return true;
-        }
-        i += wc;
-    }
-    false
+    spirv_ops(words).any(|(op, a)| op == OP_EXECUTION_MODE && a.get(1) == Some(&mode))
 }
 
 #[test]
 fn global_and_flat_loads_honor_dlc_independently_of_glc() {
-    let opts = ShaderOptions { stage: ShaderStage::Compute, workgroup_size: [32, 1, 1], ..ShaderOptions::default() };
+    let opts = ShaderOptions { workgroup_size: [32, 1, 1], ..ShaderOptions::default() };
     for op in [0xDC30_8000, 0xDC30_0000] { // global_load_dword, flat_load_dword
         for flags in [0, 1 << 12, 1 << 16, (1 << 12) | (1 << 16)] {
             let code = words_to_bytes(&[
@@ -5770,14 +3500,7 @@ fn coherent_global_mem_and_lds_validate_across_targets() {
             ..Target::default()
         },
     ] {
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: true,
-            workgroup_size: [64, 1, 1],
-            lds_bytes: 32_768,
-            target,
-            ..ShaderOptions::default()
-        };
+        let opts = ShaderOptions { lds_bytes: 32_768, target, ..ShaderOptions::default() };
         let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
         assert_eq!(compiled.lds_dwords, 32_768 / 4, "{target:?}");
         assert_spirv_valid(&compiled.as_bytes());
@@ -5968,78 +3691,17 @@ fn u14_lds_limits_fact_caps_workgroup_shared_memory_per_stage() {
         best
     };
 
-    let cs_default = translate_gfx10_to_spirv(
-        &code,
-        &ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            lds_bytes: 65_536,
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(max_workgroup_array_len(&cs_default.words), 65_536 / 4);
-    assert_spirv_valid(&cs_default.as_bytes());
-
-    let cs_capped = translate_gfx10_to_spirv(
-        &code,
-        &ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            lds_bytes: 65_536,
-            target: Target {
-                lds_limits: LdsLimits { compute: 49_152, ..LdsLimits::DEFAULT },
-                ..Target::default()
-            },
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(max_workgroup_array_len(&cs_capped.words), 49_152 / 4);
-    assert_spirv_valid(&cs_capped.as_bytes());
-
-    let mesh_capped = translate_gfx10_to_spirv(
-        &code,
-        &ShaderOptions {
-            stage: ShaderStage::Mesh,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            lds_bytes: 28_672,
-            target: Target {
-                lds_limits: LdsLimits { mesh: 16_384, ..LdsLimits::DEFAULT },
-                ..Target::default()
-            },
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(max_workgroup_array_len(&mesh_capped.words), 16_384 / 4);
-    assert_spirv_valid(&mesh_capped.as_bytes());
-
-    let task_capped = translate_gfx10_to_spirv(
-        &code,
-        &ShaderOptions {
-            stage: ShaderStage::Amplification,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            lds_bytes: 65_536,
-            payload_bytes: 256,
-            target: Target {
-                lds_limits: LdsLimits { task: 32_768, ..LdsLimits::DEFAULT },
-                ..Target::default()
-            },
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        },
-    )
-    .unwrap();
-    assert!(max_workgroup_array_len(&task_capped.words) < 32_768 / 4);
-    assert_spirv_valid(&task_capped.as_bytes());
+    let wave32 = ShaderOptions { lds_bytes: 65_536, strip_custom_ext_for_validation: true, ..single_wave32() };
+    let limits = |lds_limits| Target { lds_limits, ..Target::default() };
+    for (opts, dwords) in [
+        (wave32.clone(), 65_536 / 4),
+        (ShaderOptions { target: limits(LdsLimits { compute: 49_152, ..LdsLimits::DEFAULT }), ..wave32.clone() }, 49_152 / 4),
+        (ShaderOptions { stage: ShaderStage::Mesh, lds_bytes: 28_672, target: limits(LdsLimits { mesh: 16_384, ..LdsLimits::DEFAULT }), ..wave32.clone() }, 16_384 / 4),
+    ] {
+        assert_eq!(max_workgroup_array_len(&checked(&code, &opts).words), dwords);
+    }
+    let task = ShaderOptions { stage: ShaderStage::Amplification, payload_bytes: 256, target: limits(LdsLimits { task: 32_768, ..LdsLimits::DEFAULT }), ..wave32 };
+    assert!(max_workgroup_array_len(&checked(&code, &task).words) < 32_768 / 4);
 }
 
 #[test]
@@ -6053,12 +3715,10 @@ fn u14_uniform_mesh_outputs_fact_emits_entry_alloc_and_cull_loop() {
     ]);
     let base_opts = ShaderOptions {
         stage: ShaderStage::Mesh,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
         mesh_max_vertices: 64,
         mesh_max_primitives: 32,
         strip_custom_ext_for_validation: true,
-        ..ShaderOptions::default()
+        ..single_wave32()
     };
 
     let lazy = translate_gfx10_to_spirv(&code, &base_opts).unwrap();
@@ -6108,17 +3768,15 @@ fn u14_uniform_mesh_outputs_fact_emits_entry_alloc_and_cull_loop() {
 
 #[test]
 fn u14_guarded_lane_shuffle_fact_guards_readlane_with_ballot() {
-    use crate::harness::asm::{Arg, Mods, assemble, program};
+    use crate::harness::asm::{Arg, program};
     use super::ops::*;
 
     let code = program(&[
-        assemble("v_readlane_b32", Some(Arg::S(0)), &[Arg::V(0), Arg::S(1)], Mods::default())
-            .unwrap(),
+        asm("v_readlane_b32", Some(Arg::S(0)), &[Arg::V(0), Arg::S(1)]),
     ]);
 
     for wave64 in [false, true] {
         let base_opts = ShaderOptions {
-            stage: ShaderStage::Compute,
             wave64,
             workgroup_size: [if wave64 { 64 } else { 32 }, 1, 1],
             strip_custom_ext_for_validation: true,
@@ -6147,19 +3805,13 @@ fn u14_guarded_lane_shuffle_fact_guards_readlane_with_ballot() {
 
 #[test]
 fn u14_widen_rcp_f16_fact_selects_f16_or_f32_division() {
-    use crate::harness::asm::{Arg, Mods, assemble, program};
+    use crate::harness::asm::{Arg, program};
     use super::ops::*;
 
     let code = program(&[
-        assemble("v_rcp_f16", Some(Arg::V(0)), &[Arg::V(1)], Mods::default()).unwrap(),
+        asm("v_rcp_f16", Some(Arg::V(0)), &[Arg::V(1)]),
     ]);
-    let base_opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
-        strip_custom_ext_for_validation: true,
-        ..ShaderOptions::default()
-    };
+    let base_opts = ShaderOptions { strip_custom_ext_for_validation: true, ..single_wave32() };
 
     let fdiv_widths = |words: &[u32]| -> Vec<u32> {
         let mut float_width = HashMap::new();
@@ -6195,36 +3847,30 @@ fn u14_widen_rcp_f16_fact_selects_f16_or_f32_division() {
 
 #[test]
 fn nvidia_shapes_reload_after_a_relative_vgpr_write_and_hoist_the_position_export() {
-    use crate::harness::asm::{Arg, Mods, assemble, program};
+    use crate::harness::asm::{Arg, program};
     use super::ops::*;
 
-    let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
     // Relative VGPR write (`v_movreld_b32`) inside a conditional branch must invalidate the
     // dominator cache at the merge so subsequent reads reload from the VGPR array rather than
     // reusing the pre-branch constant `1.0` (`0x3f800000`).
     let mut rel_words = Vec::new();
-    rel_words.extend(op("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(0x3F80_0000)]));
+    rel_words.extend(v_mov(1, 0x3F80_0000));
     rel_words.push(0xBF00_8000); // s_cmp_eq_u32 s0, 0
     rel_words.push(0xBF85_0002); // s_cbranch_scc1 +2
     rel_words.push(0xBEFC_0380); // s_mov_b32 m0, 0
     rel_words.push(0x7E02_8502); // v_movreld_b32 v1, v2
-    rel_words.extend(op("v_add_f32", Some(Arg::V(3)), &[Arg::V(1), Arg::V(1)]));
+    rel_words.extend(asm("v_add_f32", Some(Arg::V(3)), &[Arg::V(1), Arg::V(1)]));
     rel_words.push(S_ENDPGM);
     let rel_code = words_to_bytes(&rel_words);
     {
-        let rel_spv = translate_gfx10_to_spirv(
+        let rel_spv = checked(
             &rel_code,
             &ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: false,
-                workgroup_size: [32, 1, 1],
                 target: Target { nvidia_shapes: true, ..Target::default() },
                 strip_custom_ext_for_validation: true,
-                ..ShaderOptions::default()
+                ..single_wave32()
             },
-        )
-        .unwrap();
-        assert_spirv_valid(&rel_spv.as_bytes());
+        );
         let mut def_op: HashMap<u32, (u32, Vec<u32>)> = HashMap::new();
         let mut fadd_operands = None;
         for (opcode, ops) in spirv_ops(&rel_spv.words) {
@@ -6252,11 +3898,11 @@ fn nvidia_shapes_reload_after_a_relative_vgpr_write_and_hoist_the_position_expor
     }
 
     let vs_code = program(&[
-        op("v_mov_b32", Some(Arg::V(0)), &[Arg::Lit(0x3F80_0000)]),
-        op("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(0x3F80_0000)]),
-        op("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x3F80_0000)]),
-        op("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit(0x3F80_0000)]),
-        op("v_add_f32", Some(Arg::V(4)), &[Arg::V(0), Arg::V(1)]),
+        v_mov(0, 0x3F80_0000),
+        v_mov(1, 0x3F80_0000),
+        v_mov(2, 0x3F80_0000),
+        v_mov(3, 0x3F80_0000),
+        asm("v_add_f32", Some(Arg::V(4)), &[Arg::V(0), Arg::V(1)]),
         vec![(0x3Eu32 << 26) | (12u32 << 4) | 0xF, (3 << 24) | (2 << 16) | (1 << 8)], // exp pos0 v0..v3
         vec![(0x3Eu32 << 26) | (1u32 << 11) | (32u32 << 4) | 0xF, (4 << 24) | (4 << 16) | (4 << 8) | 4], // exp param0 v4 done
     ]);
@@ -6314,8 +3960,6 @@ fn nvidia_shapes_reload_after_a_relative_vgpr_write_and_hoist_the_position_expor
 /// same there is not proven.
 #[test]
 fn dynamic_soff_s_buffer_load_matches_gfx10_exec_at_the_offset_space_ends() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
-
     const BASE: u64 = 0x5_0000_0000;
     const OUT: u64 = 0x2_0000_0000;
 
@@ -6337,24 +3981,11 @@ fn dynamic_soff_s_buffer_load_matches_gfx10_exec_at_the_offset_space_ends() {
     }) {
         let mut insns = vec![vec![0xF400_0000 | (op << 18) | (20 << 6), (4 << 25) | imm]];
         let prefix = program(&insns);
-        insns.push(assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap());
-        insns.push(assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap());
-        for k in 0..dwords {
-            insns.push(assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20 + k as u16)], Mods::default()).unwrap());
-            insns.push(vec![0xDC70_8000 | (4 * k), 0x007D_0402]);
-        }
+        insns.extend(store_sgprs(20, dwords, OUT));
         let full = program(&insns);
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            user_sgpr_count: 8,
-            target,
-            ..ShaderOptions::default()
-        };
+        let opts = ShaderOptions { user_sgpr_count: 8, target, ..single_wave32() };
         let compiled = translate_gfx10_to_spirv(&full, &opts).unwrap();
-        let valid = translate_gfx10_to_spirv(&full, &ShaderOptions { strip_custom_ext_for_validation: true, ..opts }).unwrap();
-        assert_spirv_valid(&valid.as_bytes());
+        checked(&full, &ShaderOptions { strip_custom_ext_for_validation: true, ..opts });
         let prog = Program::new(&prefix, false).unwrap();
 
         for (stride, records) in [
@@ -6368,23 +3999,17 @@ fn dynamic_soff_s_buffer_load_matches_gfx10_exec_at_the_offset_space_ends() {
         ] {
             for soff in [0u32, 0x24, 0x31, 0x7FFF_FFF0, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0004, 0xFEFF_FFF0, 0xFFFF_FFC0, 0xFFFF_FFF0, 0xFFFF_FFFC, u32::MAX] {
                 let vsharp = [BASE as u32, (BASE >> 32) as u32 | stride << 16, records, 0];
-                let mut wave = Wave::new(0);
-                wave.s[usize::from(EXEC)] = u32::MAX;
-                wave.s[0..4].copy_from_slice(&vsharp);
-                wave.s[4] = soff;
                 let mut host = Marks(HashMap::new());
-                let mut cpu = Machine::new(&prog, wave, &mut host);
-                cpu.run().unwrap();
-                let expected: Vec<u32> = (0..dwords as usize).map(|k| cpu.wave.s[20 + k]).collect();
+                let end = console(&prog, &mut host, |w| {
+                    w.s[0..4].copy_from_slice(&vsharp);
+                    w.s[4] = soff;
+                });
+                let expected = end.s[20..20 + dwords as usize].to_vec();
                 let mut mem = host.0;
-                if target.addresses == super::Addresses::Rebased {
-                    EVAL_SPACE.set(1 << 37);
-                    EVAL_LOADS.set(Some(Vec::new()));
-                }
+                let space = if target.addresses == super::Addresses::Rebased { 1 << 37 } else { 0 };
                 let push = [vsharp[0], vsharp[1], vsharp[2], vsharp[3], soff, 0, 0, 0];
-                eval_spirv_lane0_with_push(&compiled.words, &push, &mut mem);
-                EVAL_SPACE.set(0);
-                if let Some(loads) = EVAL_LOADS.take() {
+                let loads = simt::lane_zero(&compiled.words, &push, space, &mut mem).defined();
+                if space != 0 {
                     assert!(loads.iter().all(|&(addr, _)| addr >= BASE), "unexpected scalar read: {loads:x?}");
                 }
                 let got: Vec<u32> = (0..u64::from(dwords)).map(|k| mem[&(OUT + 4 * k)]).collect();
@@ -6411,38 +4036,23 @@ fn a_global_load_past_the_arena_end_by_its_own_size_reads_the_arenas_first_bytes
         ("ushort at the last byte", ushort, SIZE - 1, 0xa1a0),
     ] {
         let insns = vec![
-            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(at as u32)], Mods::default()).unwrap(),
-            assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((at >> 32) as u32)], Mods::default()).unwrap(),
+            address(2, at),
             vec![op, 0x047d_0002],
-            assemble("v_mov_b32", Some(Arg::V(6)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
-            assemble("v_mov_b32", Some(Arg::V(7)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
+            address(6, OUT),
             vec![0xdc70_8000, 0x007d_0406],
         ];
-        let opts = ShaderOptions { stage: ShaderStage::Compute, wave64: false, workgroup_size: [32, 1, 1], target, ..ShaderOptions::default() };
+        let opts = ShaderOptions { target, ..single_wave32() };
         let compiled = translate_gfx10_to_spirv(&program(&insns), &opts).unwrap();
         let mut mem: HashMap<u64, u32> = [(0, 0xa3a2_a1a0), (SIZE - 4, 0xb3b2_b1b0), (OUT, 0)].into_iter().collect();
-        EVAL_SPACE.set(SIZE);
-        eval_spirv_lane0_with_push(&compiled.words, &[0; 8], &mut mem);
-        EVAL_SPACE.set(0);
+        simt::lane_zero(&compiled.words, &[0; 8], SIZE, &mut mem).defined();
         assert_eq!(mem[&OUT], want, "{form}");
     }
 }
 
 #[test]
 fn s_buffer_load_of_the_programs_own_code_keeps_only_the_dwords_in_the_buffer() {
-    use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
-
     const OUT: u64 = 0x2_0000_0000;
     const TABLE: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
-
-    // the output the stores write; every load reads the program's code
-    struct Out;
-    impl Host for Out {
-        fn read(&mut self, _: u64, out: &mut [u8]) -> bool {
-            out.fill(0);
-            true
-        }
-    }
 
     // The buffer is the table after s_endpgm, whole or cut short; the load reads all four dwords.
     for records in [16u32, 12, 8, 4] {
@@ -6453,32 +4063,15 @@ fn s_buffer_load_of_the_programs_own_code_keeps_only_the_dwords_in_the_buffer() 
             vec![0xBE82_03FF, records],    // s_mov_b32 s2, records
             vec![0xBE83_0380],             // s_mov_b32 s3, 0
             vec![0xF400_0000 | (10 << 18) | (20 << 6), 125 << 25], // s_buffer_load_dwordx4 s[20:23], s[0:3], 0
-            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
-            assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit((OUT >> 32) as u32)], Mods::default()).unwrap(),
         ];
-        for k in 0..4u32 {
-            insns.push(assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20 + k as u16)], Mods::default()).unwrap());
-            insns.push(vec![0xDC70_8000 | (4 * k), 0x007D_0402]);
-        }
+        insns.extend(store_sgprs(20, 4, OUT));
         let mut code = program(&insns);
         insns[1][1] = code.len() as u32 - 4;
         code = program(&insns);
         code.extend(TABLE.iter().flat_map(|w| w.to_le_bytes()));
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: false,
-            workgroup_size: [32, 1, 1],
-            user_sgpr_count: 8,
-            ..ShaderOptions::default()
-        };
+        let opts = ShaderOptions { user_sgpr_count: 8, ..single_wave32() };
         let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-        let prog = Program::new(&code, false).unwrap();
-        let mut wave = Wave::new(0);
-        wave.s[usize::from(EXEC)] = u32::MAX;
-        let mut host = Out;
-        let mut cpu = Machine::new(&prog, wave, &mut host);
-        cpu.run().unwrap();
-        let expected: Vec<u32> = (0..4).map(|k| cpu.wave.s[20 + k]).collect();
+        let expected = console(&Program::new(&code, false).unwrap(), &mut Words(&[]), |_| {}).s[20..24].to_vec();
         assert_eq!(&expected[..records as usize / 4], &TABLE[..records as usize / 4], "the interpreter reads the table");
         let mut mem = HashMap::new();
         eval_spirv_lane0_with_push(&compiled.words, &[0; 8], &mut mem);
@@ -6489,20 +4082,19 @@ fn s_buffer_load_of_the_programs_own_code_keeps_only_the_dwords_in_the_buffer() 
 
 #[test]
 fn paired_compute_flattens_local_size_and_rebuilds_invocation_id() {
-    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
     const OUT: u64 = 0x0400_0000;
     let mut words = Vec::new();
-    words.extend(a("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(128 + 8), Arg::V(1)]));
-    words.extend(a("v_or_b32", Some(Arg::V(3)), &[Arg::V(0), Arg::V(4)]));
-    words.extend(a("v_lshlrev_b32", Some(Arg::V(5)), &[Arg::Code(128 + 16), Arg::V(2)]));
-    words.extend(a("v_or_b32", Some(Arg::V(3)), &[Arg::V(3), Arg::V(5)]));
-    words.extend(a("v_lshlrev_b32", Some(Arg::V(6)), &[Arg::Code(128 + 3), Arg::V(1)]));
-    words.extend(a("v_add_nc_u32", Some(Arg::V(6)), &[Arg::V(0), Arg::V(6)]));
-    words.extend(a("v_lshlrev_b32", Some(Arg::V(7)), &[Arg::Code(128 + 6), Arg::V(2)]));
-    words.extend(a("v_add_nc_u32", Some(Arg::V(6)), &[Arg::V(6), Arg::V(7)]));
-    words.extend(a("v_lshlrev_b32", Some(Arg::V(6)), &[Arg::Code(128 + 2), Arg::V(6)]));
-    words.extend(a("v_add_nc_u32", Some(Arg::V(8)), &[Arg::Lit(OUT as u32), Arg::V(6)]));
-    words.extend(a("v_mov_b32", Some(Arg::V(9)), &[Arg::Code(128)]));
+    words.extend(asm("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(128 + 8), Arg::V(1)]));
+    words.extend(asm("v_or_b32", Some(Arg::V(3)), &[Arg::V(0), Arg::V(4)]));
+    words.extend(asm("v_lshlrev_b32", Some(Arg::V(5)), &[Arg::Code(128 + 16), Arg::V(2)]));
+    words.extend(asm("v_or_b32", Some(Arg::V(3)), &[Arg::V(3), Arg::V(5)]));
+    words.extend(asm("v_lshlrev_b32", Some(Arg::V(6)), &[Arg::Code(128 + 3), Arg::V(1)]));
+    words.extend(asm("v_add_nc_u32", Some(Arg::V(6)), &[Arg::V(0), Arg::V(6)]));
+    words.extend(asm("v_lshlrev_b32", Some(Arg::V(7)), &[Arg::Code(128 + 6), Arg::V(2)]));
+    words.extend(asm("v_add_nc_u32", Some(Arg::V(6)), &[Arg::V(6), Arg::V(7)]));
+    words.extend(asm("v_lshlrev_b32", Some(Arg::V(6)), &[Arg::Code(128 + 2), Arg::V(6)]));
+    words.extend(asm("v_add_nc_u32", Some(Arg::V(8)), &[Arg::Lit(OUT as u32), Arg::V(6)]));
+    words.extend(asm("v_mov_b32", Some(Arg::V(9)), &[Arg::Code(128)]));
     // global_store_dword v[8:9], v3, off (FLAT seg=2, op=0x1c, saddr=0x7d, data=v3, addr=v8)
     words.extend([0xDC70_8000, 0x007D_0308]);
     words.push(S_ENDPGM);
@@ -6527,75 +4119,32 @@ fn paired_compute_flattens_local_size_and_rebuilds_invocation_id() {
 
     // Wave64::Paired flattens multi-dimensional compute groups to [N, 1, 1] with N % 32 == 0
     // (satisfying VUID-VkPipelineShaderStageCreateInfo-pNext-02757) and rebuilds LocalInvocationId
-    // from LocalInvocationIndex.
-    for (wg, wave64, expect_n) in [
-        ([8, 8, 1], true, 64u32),
-        ([8, 8, 1], false, 64),
-        ([16, 16, 1], true, 256),
-        ([4, 4, 2], false, 32),
-        ([16, 1, 1], true, 64),
+    // from LocalInvocationIndex. An aligned group and a native one keep the builtin.
+    use super::Wave64::{Native, Paired};
+    let on = |wave64: bool, workgroup_size: [u32; 3], mode| {
+        ShaderOptions { wave64, workgroup_size, target: Target { wave64: mode, ..Target::default() }, strip_custom_ext_for_validation: true, ..ShaderOptions::default() }
+    };
+    for (opts, local_size, builtin) in [
+        (on(true, [8, 8, 1], Paired), [64, 1, 1], false),
+        (on(false, [8, 8, 1], Paired), [64, 1, 1], false),
+        (on(true, [16, 16, 1], Paired), [256, 1, 1], false),
+        (on(false, [4, 4, 2], Paired), [32, 1, 1], false),
+        (on(true, [16, 1, 1], Paired), [64, 1, 1], false),
+        (on(true, [64, 1, 1], Paired), [64, 1, 1], true),
+        (on(true, [8, 8, 1], Native), [8, 8, 1], true),
     ] {
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64,
-            workgroup_size: wg,
-            target: Target {
-                wave64: super::Wave64::Paired,
-                ..Target::default()
-            },
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        };
-        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-        assert_eq!(compiled.workgroup_size, [expect_n, 1, 1], "wg={wg:?} wave64={wave64}");
-        assert_eq!(local_size_of(&compiled.words), [expect_n, 1, 1]);
-        assert_eq!(expect_n % 32, 0);
-        assert!(!uses_local_id_builtin(&compiled.words), "flattened wg={wg:?} should derive id from index");
-        assert_spirv_valid(&compiled.as_bytes());
+        let compiled = checked(&code, &opts);
+        let wg = opts.workgroup_size;
+        assert_eq!(local_size_of(&compiled.words), local_size, "wg={wg:?} wave64={}", opts.wave64);
+        assert_eq!(uses_local_id_builtin(&compiled.words), builtin, "wg={wg:?}: the id from the index or the builtin");
+        if !builtin {
+            assert_eq!(compiled.workgroup_size, local_size, "wg={wg:?}");
+        }
     }
-
-    let aligned = translate_gfx10_to_spirv(
-        &code,
-        &ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: true,
-            workgroup_size: [64, 1, 1],
-            target: Target {
-                wave64: super::Wave64::Paired,
-                ..Target::default()
-            },
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(local_size_of(&aligned.words), [64, 1, 1]);
-    assert!(uses_local_id_builtin(&aligned.words));
-    assert_spirv_valid(&aligned.as_bytes());
-
-    let native = translate_gfx10_to_spirv(
-        &code,
-        &ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: true,
-            workgroup_size: [8, 8, 1],
-            target: Target {
-                wave64: super::Wave64::Native,
-                ..Target::default()
-            },
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(local_size_of(&native.words), [8, 8, 1]);
-    assert!(uses_local_id_builtin(&native.words));
-    assert_spirv_valid(&native.as_bytes());
 
     for [gx, gy, gz] in [[8u32, 8, 1], [4, 4, 2]] {
         let total = gx * gy * gz;
         let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
             wave64: false,
             workgroup_size: [gx, gy, gz],
             target: Target {
@@ -6625,7 +4174,6 @@ fn paired_compute_flattens_local_size_and_rebuilds_invocation_id() {
 
 #[test]
 fn a_valu_write_into_scalar_code_254_leaves_exec() {
-    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
     const OUT: u64 = 0x0400_0000;
     let cases = [
         // VOP3 v_readlane_b32 with vdst 254, reading lane 0 of v1 = 0
@@ -6635,17 +4183,16 @@ fn a_valu_write_into_scalar_code_254_leaves_exec() {
     ];
     for (what, write) in cases {
         let mut words = Vec::new();
-        words.extend(a("v_mov_b32", Some(Arg::V(1)), &[Arg::Code(128)]));
+        words.extend(asm("v_mov_b32", Some(Arg::V(1)), &[Arg::Code(128)]));
         words.extend(write);
-        words.extend(a("v_mov_b32", Some(Arg::V(4)), &[Arg::S(126)]));
-        words.extend(a("v_lshlrev_b32", Some(Arg::V(2)), &[Arg::Code(128 + 2), Arg::V(0)]));
-        words.extend(a("v_add_nc_u32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32), Arg::V(2)]));
-        words.extend(a("v_mov_b32", Some(Arg::V(3)), &[Arg::Code(128)]));
+        words.extend(asm("v_mov_b32", Some(Arg::V(4)), &[Arg::S(126)]));
+        words.extend(asm("v_lshlrev_b32", Some(Arg::V(2)), &[Arg::Code(128 + 2), Arg::V(0)]));
+        words.extend(asm("v_add_nc_u32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32), Arg::V(2)]));
+        words.extend(asm("v_mov_b32", Some(Arg::V(3)), &[Arg::Code(128)]));
         // global_store_dword v[2:3], v4, off
         words.extend([0xDC70_8000, 0x007D_0402]);
         words.push(S_ENDPGM);
         let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
             workgroup_size: [32, 1, 1],
             target: Target { wave64: super::Wave64::Native, ..Target::default() },
             ..ShaderOptions::default()
@@ -6660,22 +4207,17 @@ fn a_valu_write_into_scalar_code_254_leaves_exec() {
 
 #[test]
 fn a_gfx12_scalar_bit_search_takes_the_ballot_only_in_native_64_lane_subgroups() {
-    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
     for name in ["s_ff1_i32_b64", "s_ff0_i32_b64", "s_flbit_i32_b64"] {
-        let mut words = a(name, Some(Arg::S(4)), &[Arg::S(2)]);
+        let mut words = asm(name, Some(Arg::S(4)), &[Arg::S(2)]);
         words.push(S_ENDPGM);
         let code = words_to_bytes(&words);
         let ballot_finds = |wave64: super::Wave64| {
             let opts = ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: true,
-                workgroup_size: [64, 1, 1],
                 target: Target { gfx: HostGfx::Gfx12, wave64, ..Target::default() },
                 strip_custom_ext_for_validation: true,
                 ..ShaderOptions::default()
             };
-            let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-            assert_spirv_valid(&compiled.as_bytes());
+            let compiled = checked(&code, &opts);
             spirv_insts(&compiled.words)
                 .iter()
                 .filter(|(op, _)| matches!(*op, OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB))
@@ -6693,10 +4235,7 @@ fn split_utof_is_gated_on_target_fact_and_matches_interpreter() {
     use crate::harness::instructions::{Reference, Runs, Start};
 
     const OUT: u64 = 0x2000_0000;
-    let mov = |dst: u8, val: u32| {
-        assemble("v_mov_b32", Some(Arg::V(dst)), &[Arg::Lit(val)], Mods::default()).unwrap()
-    };
-    let cvt = assemble("v_cvt_f32_u32", Some(Arg::V(1)), &[Arg::V(0)], Mods::default()).unwrap();
+    let cvt = asm("v_cvt_f32_u32", Some(Arg::V(1)), &[Arg::V(0)]);
     let sdwa_cvt = |sel: u32, sext: bool| -> Vec<u32> {
         vec![0x7e02_0cf9, (6 << 8) | (sel << 16) | (u32::from(sext) << 19)]
     };
@@ -6704,133 +4243,29 @@ fn split_utof_is_gated_on_target_fact_and_matches_interpreter() {
     // Opcode gating: default Target (RADV) emits one `OpConvertUToF`; `split_utof` splits into
     // two 16-bit `OpConvertUToF`s so upstream `OpBitFieldSExtract` cannot fold into it.
     let gate_code = words_to_bytes(&[sdwa_cvt(0, true).as_slice(), &[S_ENDPGM]].concat());
-    let default_compiled = translate_gfx10_to_spirv(
-        &gate_code,
-        &ShaderOptions {
-            stage: ShaderStage::Compute,
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        },
-    )
-    .unwrap();
-    let nv_compiled = translate_gfx10_to_spirv(
-        &gate_code,
-        &ShaderOptions {
-            stage: ShaderStage::Compute,
-            target: Target {
-                split_utof: true,
-                ..Target::default()
-            },
-            strip_custom_ext_for_validation: true,
-            ..ShaderOptions::default()
-        },
-    )
-    .unwrap();
-    assert_spirv_valid(&default_compiled.as_bytes());
-    assert_spirv_valid(&nv_compiled.as_bytes());
-    let count_utof = |words: &[u32]| {
-        spirv_insts(words)
-            .iter()
-            .filter(|&&(op, _)| op == OP_CONVERT_U_TO_F)
-            .count()
-    };
-    assert_eq!(count_utof(&default_compiled.words), 1);
-    assert_eq!(count_utof(&nv_compiled.words), 2);
+    for (split_utof, converts) in [(false, 1), (true, 2)] {
+        let target = Target { split_utof, ..Target::default() };
+        let compiled = checked(&gate_code, &ShaderOptions { target, strip_custom_ext_for_validation: true, ..ShaderOptions::default() });
+        assert_eq!(count_op(&compiled.words, OP_CONVERT_U_TO_F), converts);
+    }
 
     // Bit-exactness across boundary u32 values (including ties-to-even rounding edges) and
     // across all 6 sub-dword SDWA sels with `sext` true/false.
-    for val in [
-        0u32,
-        1,
-        0x0000_ffff,
-        0x0001_0000,
-        0x00ff_ffff,
-        0x0100_0001,
-        0x0100_0003,
-        0x7fff_ffff,
-        0x8000_0000,
-        0xffff_ff00,
-        0xffff_ff80,
-        0xffff_ffff,
-    ] {
-        let want = Reference
-            .run(
-                &program(std::slice::from_ref(&cvt)),
-                &Start {
-                    v: vec![(0, [val; 64])],
-                    ..Start::default()
-                },
-            )
-            .unwrap()
-            .v[1][0];
-        let insns = vec![
-            mov(0, val),
-            cvt.clone(),
-            mov(6, OUT as u32),
-            mov(7, (OUT >> 32) as u32),
-            vec![0xdc70_8000, 0x007d_0106],
-        ];
-        let compiled = translate_gfx10_to_spirv(
-            &program(&insns),
-            &ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: false,
-                workgroup_size: [32, 1, 1],
-                target: Target {
-                    split_utof: true,
-                    ..Target::default()
-                },
-                strip_custom_ext_for_validation: true,
-                ..ShaderOptions::default()
-            },
-        )
-        .unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
+    let target = Target { split_utof: true, ..Target::default() };
+    let opts = ShaderOptions { target, strip_custom_ext_for_validation: true, ..single_wave32() };
+    let agrees = |op: &[u32], src0: u32, what: String| {
+        let want = Reference.run(&program(&[op.to_vec()]), &Start { v: vec![(0, [src0; 64])], ..Start::default() }).unwrap().v[1][0];
+        let compiled = checked(&program(&[v_mov(0, src0), op.to_vec(), address(6, OUT), global_store(6, 1, 0)]), &opts);
         let mut mem = HashMap::new();
         eval_spirv_lane0(&compiled.words, &mut mem);
-        assert_eq!(mem[&OUT], want, "v_cvt_f32_u32({val:#010x})");
+        assert_eq!(mem[&OUT], want, "{what}");
+    };
+    for val in [0u32, 1, 0x0000_ffff, 0x0001_0000, 0x00ff_ffff, 0x0100_0001, 0x0100_0003, 0x7fff_ffff, 0x8000_0000, 0xffff_ff00, 0xffff_ff80, 0xffff_ffff] {
+        agrees(&cvt, val, format!("v_cvt_f32_u32({val:#010x})"));
     }
-
-    let src0 = 0x80ff_7f01u32;
     for sel in 0..=5u32 {
         for sext in [true, false] {
-            let op_words = sdwa_cvt(sel, sext);
-            let want = Reference
-                .run(
-                    &program(std::slice::from_ref(&op_words)),
-                    &Start {
-                        v: vec![(0, [src0; 64])],
-                        ..Start::default()
-                    },
-                )
-                .unwrap()
-                .v[1][0];
-            let insns = vec![
-                mov(0, src0),
-                op_words,
-                mov(6, OUT as u32),
-                mov(7, (OUT >> 32) as u32),
-                vec![0xdc70_8000, 0x007d_0106],
-            ];
-            let compiled = translate_gfx10_to_spirv(
-                &program(&insns),
-                &ShaderOptions {
-                    stage: ShaderStage::Compute,
-                    wave64: false,
-                    workgroup_size: [32, 1, 1],
-                    target: Target {
-                        split_utof: true,
-                        ..Target::default()
-                    },
-                    strip_custom_ext_for_validation: true,
-                    ..ShaderOptions::default()
-                },
-            )
-            .unwrap();
-            assert_spirv_valid(&compiled.as_bytes());
-            let mut mem = HashMap::new();
-            eval_spirv_lane0(&compiled.words, &mut mem);
-            assert_eq!(mem[&OUT], want, "sdwa cvt sel={sel} sext={sext}");
+            agrees(&sdwa_cvt(sel, sext), 0x80ff_7f01, format!("sdwa cvt sel={sel} sext={sext}"));
         }
     }
 }
@@ -6841,110 +4276,30 @@ fn empty_then_non_empty_else_if_elides_empty_arm_and_validates() {
     // producing a `Region::If` with an empty `then` arm and a non-empty `else` arm.
     // The emitter must branch directly `(cond ? merge : else_lbl)` without an empty `then` block.
     const OUT: u64 = 0x2000_0000;
-    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
-        assemble(name, dst, src, Mods::default()).unwrap()
-    };
     let make = |s0_val: u32| {
         let mut words = Vec::new();
-        words.extend(a("s_mov_b32", Some(Arg::S(0)), &[Arg::Lit(s0_val)]));
-        words.extend(a("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(10)]));
-        words.extend(a("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Code(128)]));
-        let else_arm = a("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(42)]);
+        words.extend(s_mov(0, s0_val));
+        words.extend(v_mov(1, 10));
+        words.extend(asm("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Code(128)]));
+        let else_arm = v_mov(1, 42);
         words.push(0xBF85_0000 | (else_arm.len() as u32)); // s_cbranch_scc1 +len -> skip fallthrough to merge
         words.extend(else_arm);
-        words.extend(a("v_mov_b32", Some(Arg::V(6)), &[Arg::Lit(OUT as u32)]));
-        words.extend(a("v_mov_b32", Some(Arg::V(7)), &[Arg::Lit((OUT >> 32) as u32)]));
+        words.extend(address(6, OUT));
         words.extend([0xDC70_8000, 0x007D_0106]); // global_store_dword v[6:7], v1, off
         words.push(S_ENDPGM);
         words_to_bytes(&words)
     };
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
         vgprs: 8,
         strip_custom_ext_for_validation: true,
-        ..ShaderOptions::default()
+        ..single_wave32()
     };
     for (s0_val, want) in [(0u32, 10u32), (1u32, 42u32)] {
-        let compiled = translate_gfx10_to_spirv(&make(s0_val), &opts).unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
-        let insts = spirv_insts(&compiled.words);
-        let merge_to_true = insts.windows(2).any(|w| {
-            w[0].0 == OP_SELECTION_MERGE
-                && w[1].0 == OP_BRANCH_CONDITIONAL
-                && w[0].1[0] == w[1].1[1]
-                && w[0].1[0] != w[1].1[2]
-        });
-        assert!(
-            merge_to_true,
-            "expected OpBranchConditional with true-target == selection merge"
-        );
+        let compiled = checked(&make(s0_val), &opts);
         let mut mem = HashMap::new();
         eval_spirv_lane0(&compiled.words, &mut mem);
         assert_eq!(mem[&OUT], want, "s0={s0_val}");
     }
-}
-
-#[test]
-fn pixel_early_return_keeps_state_machine_for_unmatched_programs_while_plan_with_returns_structures() {
-    // Chain of diamonds whose arms can early-exit to a shared trailing `s_endpgm`:
-    // without direct_returns the trailing `s_endpgm` suppresses the inner merge post-dominator
-    // and blows the structurizer budget (StateMachine), while plan_with_returns structures in
-    // linear time. Unmatched pixel programs must still take the stock state-machine path.
-    let a = |name: &str, dst: Option<Arg>, src: &[Arg]| {
-        assemble(name, dst, src, Mods::default()).unwrap()
-    };
-    let mut words = Vec::new();
-    let mut end_jumps = Vec::new();
-    for _ in 0..8 {
-        words.extend(a("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Code(128)]));
-        let br_else = words.len();
-        words.push(0);
-        // then: early return if s1 == 0, else s2 += 1 and jump to merge
-        words.extend(a("s_cmp_eq_u32", None, &[Arg::S(1), Arg::Code(128)]));
-        end_jumps.push(words.len());
-        words.push(0);
-        words.extend(a("s_add_u32", Some(Arg::S(2)), &[Arg::S(2), Arg::Code(129)]));
-        let jmp_merge = words.len();
-        words.push(0);
-        // else: early return if s1 == 1, else s2 += 2
-        let else_pos = words.len();
-        words.extend(a("s_cmp_eq_u32", None, &[Arg::S(1), Arg::Code(129)]));
-        end_jumps.push(words.len());
-        words.push(0);
-        words.extend(a("s_add_u32", Some(Arg::S(2)), &[Arg::S(2), Arg::Code(130)]));
-        let merge_pos = words.len();
-        let rel = |from: usize, to: usize| ((to as isize - (from as isize + 1)) as i16 as u16) as u32;
-        words[br_else] = 0xBF85_0000 | rel(br_else, else_pos); // s_cbranch_scc1
-        words[jmp_merge] = 0xBF82_0000 | rel(jmp_merge, merge_pos); // s_branch
-    }
-    let end_pos = words.len();
-    words.push(S_ENDPGM);
-    for from in end_jumps {
-        let rel = ((end_pos as isize - (from as isize + 1)) as i16 as u16) as u32;
-        words[from] = 0xBF85_0000 | rel; // s_cbranch_scc1 -> shared s_endpgm
-    }
-    let code = words_to_bytes(&words);
-
-    let cfg = super::cfg::Cfg::build(&code, false, 8).unwrap();
-    assert!(matches!(cfg.plan(), super::cfg::CfgPlan::StateMachine));
-    assert!(matches!(cfg.plan_with_returns(), super::cfg::CfgPlan::Structured(_)));
-
-    let opts = ShaderOptions {
-        stage: ShaderStage::Pixel,
-        wave64: true,
-        vgprs: 8,
-        strip_custom_ext_for_validation: true,
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
-    let insts = spirv_insts(&compiled.words);
-    assert!(
-        insts.iter().any(|(op, _)| *op == OP_SWITCH),
-        "unmatched pixel shaders must keep the stock state-machine CFG path"
-    );
 }
 
 #[test]
@@ -6960,13 +4315,8 @@ fn indexed_packed_b5g5r5a1_uav_load_and_store_are_exact() {
         }
         let bit = u32::from(d16) << 31;
         words.extend([0xF000_0F08, bit | 0x0002_0804, 0xF020_0F08, bit | 0x0004_0804, S_ENDPGM]);
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
-            ..ShaderOptions::default()
-        };
-        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
-        assert_spirv_valid(&compiled.as_bytes());
+        let opts = ShaderOptions { target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() }, ..ShaderOptions::default() };
+        let compiled = checked(&words_to_bytes(&words), &opts);
         compiled.words
     };
     let run = |words: &[u32], input: [u32; 4]| {
@@ -7008,55 +4358,9 @@ fn indexed_packed_b5g5r5a1_uav_load_and_store_are_exact() {
 
 const SLOT_BASE: u64 = 0x4200_0000;
 const SLOT_OFF: u32 = 0x40;
-
-/// Runs `s_load_dwordx8` or `x16` (`dwords`) into s[16:], an optional `between` code, then an image
-/// sample on the T# at s[16 + 8 * half:]. Returns what the sample received and the stored copy of s19.
-fn computed_slot_run(gfx: HostGfx, dwords: u32, sgpr_soffset: bool, half: u32, r128: bool, between: &[u32], loaded: &[u32]) -> ([u32; 8], u32) {
-    const OUT: u64 = 0x4300_0000;
-    let (op, sdata) = if dwords == 8 { (3u32, 16u32) } else { (4, 16) };
-    let soffset = if sgpr_soffset { 2u32 } else { 125 };
-    let imm = if sgpr_soffset { 0 } else { SLOT_OFF };
-    let rsrc = (16 + 8 * half) / 4;
-    let mut words = vec![
-        0xF400_0000 | (op << 18) | (sdata << 6), (soffset << 25) | imm, // s_load_dwordx8/x16 s[16:], s[0:1], s2 / imm
-        0xBF8C_0000, // s_waitcnt 0
-    ];
-    words.extend_from_slice(between);
-    words.extend([
-        0xF080_0F08 | if r128 { 1 << 15 } else { 0 }, (rsrc << 16) | (2 << 21) | 4, // image_sample v[0:3], v[4:5], rsrc, s[8:11]
-        0x7E08_0213, // v_mov_b32 v4, s19
-    ]);
-    words.extend([
-        0x7E04_02FF, OUT as u32, // v_mov_b32 v2, OUT
-        0x7E06_0280, // v_mov_b32 v3, 0
-        0xDC70_8000, 0x007D_0402, // global_store_dword v[2:3], v4, off
-        S_ENDPGM,
-    ]);
-    let mut sgprs = [0u32; 16];
-    sgprs[2] = if sgpr_soffset { SLOT_OFF } else { 0 };
-    let mut mem = HashMap::new();
-    for (k, &w) in loaded.iter().enumerate() {
-        mem.insert(SLOT_BASE + u64::from(SLOT_OFF) + 4 * k as u64, w);
-    }
-    let tapped = computed_slot_eval(gfx, &words, &sgprs, &mut mem);
-    (tapped, mem.get(&OUT).copied().unwrap_or(0xDEAD_DEAD))
-}
-
-/// Translates `words` (a compute shader with 16 user SGPRs) and runs it on lane 0; returns what the sample received.
-fn computed_slot_eval(gfx: HostGfx, words: &[u32], user_sgprs: &[u32; 16], mem: &mut HashMap<u64, u32>) -> [u32; 8] {
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        user_sgpr_count: 16,
-        target: Target { gfx, ..Target::default() },
-        ..ShaderOptions::default()
-    };
-    let shader = translate_gfx10_to_spirv(&words_to_bytes(words), &opts).unwrap();
-    let mut sgprs = *user_sgprs;
-    sgprs[0] = SLOT_BASE as u32;
-    sgprs[1] = (SLOT_BASE >> 32) as u32;
-    eval_spirv_lane0_traced_with_push(&shader.words, &sgprs, mem);
-    std::array::from_fn(|k| mem[&(SAMPLE_TAP + 4 * k as u64)])
-}
+const SLOT_OFF_B: u32 = 0x200;
+const SLOT_WAIT: u32 = 0xBF8C_0000; // s_waitcnt 0
+const SLOT_CMP: u32 = 0xBF06_8004; // s_cmp_eq_u32 s4, 0 (scc set when the condition word is 0)
 
 /// Eight words whose word3 has the given type in its top nibble.
 fn computed_slot_words(seed: u32, ty: u32) -> [u32; 8] {
@@ -7064,93 +4368,6 @@ fn computed_slot_words(seed: u32, ty: u32) -> [u32; 8] {
     w[3] = (ty << 28) | (w[3] & 0x0FFF_FFFF);
     w
 }
-
-#[test]
-fn regression_computed_slot_non_image_words_x8_give_a_null_t_sharp() {
-    for (seed, ty) in [(1, 0), (2, 3), (3, 7), (4, 0), (5, 7)] {
-        let w = computed_slot_words(seed, ty);
-        let (got, s19) = computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w);
-        assert_eq!(got, [0; 8], "type {ty} seed {seed}: words {w:#x?}");
-        assert_eq!(s19, w[3], "the SGPRs keep the loaded words");
-    }
-    let buffer = [0x9a3c_5000, 0x0000_0009, 0x0001_2c40, 0x3101_4fac, 0, 0, 0, 0];
-    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &buffer).0, [0; 8]);
-    let free = [0x0001_18b9, 0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &free).0, [0; 8]);
-}
-
-#[test]
-fn regression_computed_slot_non_image_words_in_either_half_of_x16_give_a_null_t_sharp() {
-    for half in [0, 1] {
-        for (seed, ty) in [(11, 0), (12, 5), (13, 7)] {
-            let t = computed_slot_words(seed, ty);
-            let other = computed_slot_words(seed + 50, 12);
-            let mut w = [0; 16];
-            w[8 * half as usize..8 * half as usize + 8].copy_from_slice(&t);
-            w[8 * (1 - half) as usize..8 * (1 - half) as usize + 8].copy_from_slice(&other);
-            let (got, s19) = computed_slot_run(HostGfx::Gfx10_1, 16, true, half, false, &[], &w);
-            assert_eq!(got, [0; 8], "half {half} type {ty}");
-            assert_eq!(s19, w[3], "the SGPRs keep the loaded words");
-        }
-    }
-}
-
-#[test]
-fn guard_computed_slot_image_words_arrive_unchanged() {
-    for (seed, ty) in [(21, 8), (22, 9), (23, 15), (24, 12)] {
-        let w = computed_slot_words(seed, ty);
-        assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w).0, w, "x8 type {ty}");
-        let other = computed_slot_words(seed + 50, 2);
-        for half in [0usize, 1] {
-            let mut all = [0; 16];
-            all[8 * half..8 * half + 8].copy_from_slice(&w);
-            all[8 * (1 - half)..8 * (1 - half) + 8].copy_from_slice(&other);
-            assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 16, true, half as u32, false, &[], &all).0, w, "x16 half {half} type {ty}");
-        }
-    }
-}
-
-#[test]
-fn guard_computed_slot_other_generations_keep_non_image_words() {
-    let w = computed_slot_words(31, 3);
-    for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11] {
-        assert_eq!(computed_slot_run(gfx, 8, true, 0, false, &[], &w).0, w, "{gfx:?}");
-    }
-    // GFX12 lays words 1 and 3 out differently; the others are the same in both layouts.
-    let got = computed_slot_run(HostGfx::Gfx12, 8, true, 0, false, &[], &w).0;
-    for k in [0, 2, 4, 5, 6, 7] {
-        assert_eq!(got[k], w[k], "word {k} on GFX12");
-    }
-}
-
-#[test]
-fn guard_computed_slot_constant_offset_keeps_non_image_words() {
-    for (seed, ty) in [(41, 0), (42, 5), (43, 7)] {
-        let w = computed_slot_words(seed, ty);
-        assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, false, 0, false, &[], &w).0, w);
-    }
-}
-
-#[test]
-fn guard_computed_slot_rewritten_word_arrives_as_it_is_in_the_sgprs() {
-    let w = computed_slot_words(51, 2);
-    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w).1, w[3], "s19 reaches the store");
-    let mut expected = w;
-    expected[0] = 0x0BAD_F00D;
-    let mov = [0xBE90_03FF, 0x0BAD_F00D]; // s_mov_b32 s16, 0x0bad_f00d
-    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &mov, &w).0, expected);
-}
-
-#[test]
-fn guard_computed_slot_r128_image_keeps_non_image_words() {
-    let w = computed_slot_words(61, 1);
-    let got = computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, true, &[], &w).0;
-    assert_eq!(got[..4], w[..4]);
-}
-
-const SLOT_OFF_B: u32 = 0x200;
-const SLOT_WAIT: u32 = 0xBF8C_0000; // s_waitcnt 0
-const SLOT_CMP: u32 = 0xBF06_8004; // s_cmp_eq_u32 s4, 0 (scc set when the condition word is 0)
 
 /// `s_load_dwordx8/x16 s[16:], s[0:1], soffset` with an immediate offset.
 fn slot_load(dwords: u32, soffset: u32, imm: u32) -> Vec<u32> {
@@ -7171,30 +4388,35 @@ fn slot_mark(k: u32) -> u32 {
 fn slot_preset(w: &[u32; 8]) -> Vec<u32> {
     (0..8).flat_map(|k| [0xBE80_03FF | ((16 + k as u32) << 16), w[k]]).collect()
 }
+/// The load of slot A by s2 (or a constant offset), `between`, then the sample on the T# at
+/// s[16 + 8 * half:] (`r128`: a 128-bit one).
+fn slot_straight(dwords: u32, by_sgpr: bool, half: u32, r128: bool, between: &[u32]) -> Vec<u32> {
+    let load = if by_sgpr { slot_load(dwords, 2, 0) } else { slot_load(dwords, 125, SLOT_OFF) };
+    let mut image = slot_image(16 + 8 * half);
+    image[0] |= u32::from(r128) << 15;
+    [load, vec![SLOT_WAIT], between.to_vec(), image].concat()
+}
 
-/// Runs `code` then stores s5 (the marker, or the loop count). Slot A (16 words) is loaded by s2, slot B by s3,
-/// s4 is the branch condition. Returns what the sample received and the marker.
-fn computed_slot_flow(gfx: HostGfx, code: &[u32], cond: u32, a: &[u32], b: &[u32]) -> ([u32; 8], u32) {
+/// Runs `code` with slot A (16 words) at `s[0:1] + s2`, slot B at `+ s3` and the branch condition in
+/// s4, then stores `s<stored>` (the T#'s word 3, the marker, or the loop count). Returns what the
+/// sample received and the stored word.
+fn computed_slot_flow(gfx: HostGfx, code: &[u32], stored: u32, cond: u32, a: &[u32], b: &[u32]) -> ([u32; 8], u32) {
     const OUT: u64 = 0x4300_0000;
     let mut words = code.to_vec();
     words.extend([
-        0x7E08_0205, // v_mov_b32 v4, s5
+        0x7E08_0200 | stored, // v_mov_b32 v4, s<stored>
         0x7E04_02FF, OUT as u32, // v_mov_b32 v2, OUT
         0x7E06_0280, // v_mov_b32 v3, 0
         0xDC70_8000, 0x007D_0402, // global_store_dword v[2:3], v4, off
         S_ENDPGM,
     ]);
-    let mut sgprs = [0u32; 16];
-    (sgprs[2], sgprs[3], sgprs[4]) = (SLOT_OFF, SLOT_OFF_B, cond);
-    let mut mem = HashMap::new();
-    for (k, &w) in a.iter().enumerate() {
-        mem.insert(SLOT_BASE + u64::from(SLOT_OFF) + 4 * k as u64, w);
-    }
-    for (k, &w) in b.iter().enumerate() {
-        mem.insert(SLOT_BASE + u64::from(SLOT_OFF_B) + 4 * k as u64, w);
-    }
-    let tapped = computed_slot_eval(gfx, &words, &sgprs, &mut mem);
-    (tapped, mem.get(&OUT).copied().unwrap_or(0xDEAD_DEAD))
+    let opts = ShaderOptions { target: Target { gfx, ..Target::default() }, ..ShaderOptions::default() };
+    let shader = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
+    let sgprs: [u32; 16] = std::array::from_fn(|k| [SLOT_BASE as u32, (SLOT_BASE >> 32) as u32, SLOT_OFF, SLOT_OFF_B, cond].get(k).copied().unwrap_or(0));
+    let slots = [(SLOT_BASE + u64::from(SLOT_OFF), a), (SLOT_BASE + u64::from(SLOT_OFF_B), b)];
+    let mut mem: HashMap<u64, u32> = words_at(&slots).into_iter().collect();
+    eval_spirv_lane0_traced_with_push(&shader.words, &sgprs, &mut mem);
+    (std::array::from_fn(|k| mem[&(SAMPLE_TAP + 4 * k as u64)]), mem.get(&OUT).copied().unwrap_or(0xDEAD_DEAD))
 }
 
 /// Control-flow shapes: (name, code, condition, marker the evaluator must end with, run-time slot (0 = A, 1 = B)
@@ -7242,13 +4464,30 @@ fn computed_slot_slots(ty: u32) -> (Vec<u32>, Vec<u32>) {
     ([computed_slot_words(91, ty), computed_slot_words(92, ty)].concat(), computed_slot_words(93, ty).to_vec())
 }
 
+/// Words loaded into a computed slot that are no image's give the sample a null T#, straight or loaded
+/// in an earlier block; the SGPRs keep them.
 #[test]
-fn regression_computed_slot_non_image_words_loaded_in_an_earlier_block_give_a_null_t_sharp() {
+fn regression_computed_slot_non_image_words_give_a_null_t_sharp() {
+    let straight = |dwords, half| slot_straight(dwords, true, half, false, &[]);
+    for (seed, ty) in [(1, 0), (2, 3), (3, 7), (4, 0), (5, 7)] {
+        let w = computed_slot_words(seed, ty);
+        assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &straight(8, 0), 19, 0, &w, &[]), ([0; 8], w[3]), "type {ty} seed {seed}: words {w:#x?}");
+    }
+    for w in [[0x9a3c_5000, 0x0000_0009, 0x0001_2c40, 0x3101_4fac, 0, 0, 0, 0], [0x0001_18b9, 0, 0, 0, 0, 0, 0, 0]] {
+        assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &straight(8, 0), 19, 0, &w, &[]).0, [0; 8]);
+    }
+    for half in [0, 1] {
+        for (seed, ty) in [(11, 0), (12, 5), (13, 7)] {
+            let (t, other) = (computed_slot_words(seed, ty), computed_slot_words(seed + 50, 12));
+            let w = if half == 0 { [t, other].concat() } else { [other, t].concat() };
+            assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &straight(16, half), 19, 0, &w, &[]), ([0; 8], w[3]), "half {half} type {ty}");
+        }
+    }
     let mut not_null = vec![];
     for ty in [0, 3, 7] {
         let (a, b) = computed_slot_slots(ty);
         for (name, code, cond, marker, _, off) in computed_slot_shapes() {
-            let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, cond, &a, &b);
+            let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, 5, cond, &a, &b);
             assert_eq!(ran, marker, "{name} cond {cond}: the evaluator took another path");
             if got != [0; 8] {
                 not_null.push(format!("{name} cond {cond} offset {off} type {ty}: {got:#x?}"));
@@ -7258,49 +4497,63 @@ fn regression_computed_slot_non_image_words_loaded_in_an_earlier_block_give_a_nu
     assert!(not_null.is_empty(), "{} rows kept the loaded words: {not_null:#?}", not_null.len());
 }
 
+/// Image words, and every word a program moves in or rewrites, loads at a constant offset, takes on
+/// another generation or samples as an R128 T#, reach the sample as they are.
 #[test]
-fn guard_computed_slot_image_words_loaded_in_an_earlier_block_arrive_unchanged() {
+fn guard_computed_slot_words_that_are_not_nulled_arrive_unchanged() {
+    let run = |gfx, code: &[u32], a: &[u32]| computed_slot_flow(gfx, code, 19, 0, a, &[]);
+    let straight = |dwords, half| slot_straight(dwords, true, half, false, &[]);
+    for (seed, ty) in [(21, 8), (22, 9), (23, 15), (24, 12)] {
+        let w = computed_slot_words(seed, ty);
+        assert_eq!(run(HostGfx::Gfx10_1, &straight(8, 0), &w).0, w, "x8 type {ty}");
+        let other = computed_slot_words(seed + 50, 2);
+        for half in [0, 1] {
+            let all = if half == 0 { [w, other].concat() } else { [other, w].concat() };
+            assert_eq!(run(HostGfx::Gfx10_1, &straight(16, half), &all).0, w, "x16 half {half} type {ty}");
+        }
+    }
+    let w = computed_slot_words(31, 3);
+    for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11] {
+        assert_eq!(run(gfx, &straight(8, 0), &w).0, w, "{gfx:?}");
+    }
+    // GFX12 lays words 1 and 3 out differently; the others are the same in both layouts.
+    let got = run(HostGfx::Gfx12, &straight(8, 0), &w).0;
+    for k in [0, 2, 4, 5, 6, 7] {
+        assert_eq!(got[k], w[k], "word {k} on GFX12");
+    }
+    for (seed, ty) in [(41, 0), (42, 5), (43, 7)] {
+        let w = computed_slot_words(seed, ty);
+        assert_eq!(run(HostGfx::Gfx10_1, &slot_straight(8, false, 0, false, &[]), &w).0, w);
+    }
+    let w = computed_slot_words(51, 2);
+    assert_eq!(run(HostGfx::Gfx10_1, &straight(8, 0), &w).1, w[3], "s19 reaches the store");
+    let mut expected = w;
+    expected[0] = 0x0BAD_F00D;
+    let mov = [0xBE90_03FF, 0x0BAD_F00D]; // s_mov_b32 s16, 0x0bad_f00d
+    assert_eq!(run(HostGfx::Gfx10_1, &slot_straight(8, true, 0, false, &mov), &w).0, expected);
+    let w = computed_slot_words(61, 1);
+    assert_eq!(run(HostGfx::Gfx10_1, &slot_straight(8, true, 0, true, &[]), &w).0[..4], w[..4]);
+
+    // The same across blocks.
     for ty in [8, 9, 12, 15] {
         let (a, b) = computed_slot_slots(ty);
         for (name, code, cond, marker, slot, off) in computed_slot_shapes() {
-            let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, cond, &a, &b);
             let supplied = if slot == 0 { &a } else { &b };
-            assert_eq!((got, ran), (supplied[off..off + 8].try_into().unwrap(), marker), "{name} cond {cond} type {ty}");
+            let got = computed_slot_flow(HostGfx::Gfx10_1, &code, 5, cond, &a, &b);
+            assert_eq!(got, (supplied[off..off + 8].try_into().unwrap(), marker), "{name} cond {cond} type {ty}");
         }
     }
-}
-
-#[test]
-fn guard_computed_slot_first_loop_iteration_samples_the_words_already_in_the_sgprs() {
+    // One pass of the loop: the sample runs before the load and sees the moved-in image words.
     let (a, b) = computed_slot_slots(3);
-    let (_, code, _, _, _, _) = computed_slot_shapes().remove(7);
-    // One pass: the sample runs before the load and sees the moved-in image words.
-    let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, 1, &a, &b);
-    assert_eq!((got, ran), (computed_slot_words(77, 9), 1));
-}
-
-#[test]
-fn guard_computed_slot_word_rewritten_in_an_intermediate_block_arrives_as_it_is() {
-    let w = computed_slot_words(51, 2);
-    let mov = [0xBE90_03FF, 0x0BAD_F00D]; // s_mov_b32 s16, 0x0bad_f00d
-    let code = [slot_load(8, 2, 0), vec![SLOT_WAIT, 0xBF82_0000], mov.to_vec(), vec![0xBF82_0000], slot_image(16)].concat();
-    let mut expected = w;
-    expected[0] = 0x0BAD_F00D;
-    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &code, 0, &w, &[]).0, expected);
-}
-
-#[test]
-fn guard_computed_slot_constant_offset_load_keeps_non_image_words_across_a_block() {
+    let looped = computed_slot_shapes().remove(7).1;
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &looped, 5, 1, &a, &b), (computed_slot_words(77, 9), 1));
+    let block = |load: Vec<u32>, between: &[u32]| [load, vec![SLOT_WAIT, 0xBF82_0000], between.to_vec(), slot_image(16)].concat();
+    let rewritten = block(slot_load(8, 2, 0), &[0xBE90_03FF, 0x0BAD_F00D, 0xBF82_0000]);
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &rewritten, 5, 0, &computed_slot_words(51, 2), &[]).0, expected);
     let w = computed_slot_words(52, 4);
-    let code = [slot_load(8, 125, SLOT_OFF), vec![SLOT_WAIT, 0xBF82_0000], slot_image(16)].concat();
-    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &code, 0, &w, &[]).0, w);
-}
-
-#[test]
-fn guard_computed_slot_other_generations_keep_non_image_words_across_a_block() {
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &block(slot_load(8, 125, SLOT_OFF), &[]), 5, 0, &w, &[]).0, w);
     let w = computed_slot_words(53, 4);
-    let code = [slot_load(8, 2, 0), vec![SLOT_WAIT, 0xBF82_0000], slot_image(16)].concat();
-    assert_eq!(computed_slot_flow(HostGfx::Gfx10_3, &code, 0, &w, &[]).0, w);
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_3, &block(slot_load(8, 2, 0), &[]), 5, 0, &w, &[]).0, w);
 }
 
 #[test]

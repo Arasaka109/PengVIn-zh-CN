@@ -118,6 +118,12 @@ pub fn stick_hue((x, y): (f32, f32)) -> Option<f32> {
     ((x * x + y * y).sqrt() >= STICK_HUE_TILT).then(|| x.atan2(y).to_degrees().rem_euclid(360.0))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelPart {
+    Ring,
+    Square,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct WheelGeo {
     pub cx: f32,
@@ -139,6 +145,16 @@ impl WheelGeo {
         ring_hue(self, px, py, slack)
     }
 
+    pub fn part_at(&self, px: f32, py: f32, slack: f32) -> Option<WheelPart> {
+        if self.ring_hue(px, py, slack).is_some() {
+            Some(WheelPart::Ring)
+        } else if self.square.contains(px, py) {
+            Some(WheelPart::Square)
+        } else {
+            None
+        }
+    }
+
     pub fn square_sv(&self, px: f32, py: f32) -> (f32, f32) {
         square_sv(self.square, px, py)
     }
@@ -152,6 +168,38 @@ impl WheelGeo {
     pub fn square_pos(&self, s: f32, v: f32) -> (f32, f32) {
         (self.square.x + s.clamp(0.0, 1.0) * self.square.w, self.square.y + (1.0 - v.clamp(0.0, 1.0)) * self.square.h)
     }
+}
+
+pub struct GridSpec {
+    pub split: f32,
+    pub lw: (f32, f32),
+    pub r: (f32, f32),
+    pub gap: f32,
+    pub chip: (f32, f32),
+    pub head: f32,
+}
+
+pub struct PresetGrid {
+    pub wheel: WheelGeo,
+    pub x: f32,
+    pub w: f32,
+    pub top: f32,
+    pub swatches: Vec<Rect>,
+}
+
+pub fn preset_grid(x: f32, w: f32, top_y: f32, n: usize, s: &GridSpec) -> PresetGrid {
+    let (wheel, gx, gw, gy) = if w >= s.split {
+        let lw = (w * s.lw.0).clamp(180.0, s.lw.1);
+        let r = (lw * 0.5 - 6.0).clamp(s.r.0, s.r.1);
+        (WheelGeo::new(x + lw * 0.5, top_y + r + 4.0, r, 20.0), x + lw + 18.0, (w - lw - 18.0).max(180.0), top_y)
+    } else {
+        let r = ((w * 0.42).min(96.0)).max(68.0);
+        (WheelGeo::new(x + w * 0.5, top_y + r + 2.0, r, 20.0), x, w, top_y + r * 2.0 + 16.0)
+    };
+    let top = gy + s.head;
+    let chip_w = ((gw - s.gap * 4.0) / 5.0).max(s.chip.1);
+    let swatches = (0..n).map(|i| Rect::new(gx + (i % 5) as f32 * (chip_w + s.gap), top + (i / 5) as f32 * (s.chip.0 + s.gap), chip_w, s.chip.0)).collect();
+    PresetGrid { wheel, x: gx, w: gw, top, swatches }
 }
 
 /// Hue in degrees [0, 360) if `(px, py)` lies on the hue ring (with `slack`), else None.
@@ -339,22 +387,25 @@ pub fn draw_readout(
     let hex = format!("{}   {} {} {}", rgb_to_hex(rgb), rgb[0], rgb[1], rgb[2]);
     g.text_in(&hex, geo.hex_rect, T_CAPTION - 1.0, Weight::Semibold, if live { IVORY } else { MIST_DIM }, Align::Left);
     g.text_in(desc, geo.desc_rect, T_CAPTION - 2.0, Weight::Regular, MIST_DIM, Align::Left);
-    g.text_in("Recent", geo.recents_label, T_CAPTION - 3.0, Weight::Regular, MIST_DIM, Align::Left);
+    let empty = Rect::new(geo.recents_label.right() + 4.0, geo.recents_label.y, (area.right() - geo.recents_label.right() - 12.0).max(40.0), geo.recents_label.h);
+    draw_recents(g, geo.recents_label, empty, &geo.recent_dots, recents, hover_recent, live);
+}
+
+pub fn draw_recents(g: &mut Gfx, label: Rect, empty: Rect, dots: &[Rect], recents: &Recents, hover: Option<usize>, live: bool) {
+    let dim = |c: Color| if live { c } else { c.faded(0.38) };
+    g.text_in("Recent", label, T_CAPTION - 3.0, Weight::Regular, MIST_DIM, Align::Left);
     if recents.items().is_empty() {
-        let empty_r = Rect::new(geo.recents_label.right() + 4.0, geo.recents_label.y, (area.right() - geo.recents_label.right() - 12.0).max(40.0), geo.recents_label.h);
-        g.text_in("none yet", empty_r, T_CAPTION - 3.0, Weight::Regular, MIST_DIM.faded(0.7), Align::Left);
-    } else {
-        for (i, r) in geo.recent_dots.iter().enumerate() {
-            let c = recents.items()[i];
-            let cx = r.x + r.w / 2.0;
-            let cy = r.y + r.h / 2.0;
-            let rad = r.w / 2.0;
-            g.circle(cx, cy, rad, dim(rgb_color(c)));
-            if hover_recent == Some(i) {
-                g.ring(cx, cy, rad + 1.5, 2.0, CHAMPAGNE_HI);
-            } else {
-                g.ring(cx, cy, rad, 1.0, Color::rgba(0xFFFFFF, 65));
-            }
+        g.text_in("none yet", empty, T_CAPTION - 3.0, Weight::Regular, MIST_DIM.faded(0.7), Align::Left);
+        return;
+    }
+    for (i, r) in dots.iter().enumerate() {
+        let c = recents.items()[i];
+        let (cx, cy, rad) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0);
+        g.circle(cx, cy, rad, dim(rgb_color(c)));
+        if hover == Some(i) {
+            g.ring(cx, cy, rad + 1.5, 2.0, CHAMPAGNE_HI);
+        } else {
+            g.ring(cx, cy, rad, 1.0, Color::rgba(0xFFFFFF, 65));
         }
     }
 }
@@ -544,25 +595,10 @@ impl SwatchDeck {
             Key::Left => Some(cur_idx.saturating_sub(1)),
             Key::Right => Some((cur_idx + 1).min(n - 1)),
             Key::Up | Key::Down => {
-                let cur = &dl.entries[cur_idx];
-                let sign = if dir == Key::Up { -1.0 } else { 1.0 };
-                let target_y = dl
-                    .entries
-                    .iter()
-                    .map(|e| e.rect.y)
-                    .filter(|&y| (y - cur.rect.y) * sign > 1.0)
-                    .min_by(|a, b| ((a - cur.rect.y) * sign).total_cmp(&((b - cur.rect.y) * sign)));
-                if let Some(ty) = target_y {
-                    let cx = cur.rect.x + cur.rect.w / 2.0;
-                    dl.entries
-                        .iter()
-                        .filter(|e| (e.rect.y - ty).abs() < 1.0)
-                        .min_by(|a, b| (a.rect.x + a.rect.w / 2.0 - cx).abs().total_cmp(&(b.rect.x + b.rect.w / 2.0 - cx).abs()))
-                        .map(|e| e.index)
-                } else if dir == Key::Up {
-                    return None;
-                } else {
-                    Some(cur_idx)
+                let cells = crate::nav::Spots(dl.entries.iter().map(|e| (e.index, e.rect)).collect());
+                match cells.row(dl.entries[cur_idx].index, dir == Key::Down) {
+                    None if dir == Key::Up => return None,
+                    found => Some(found.unwrap_or(cur_idx)),
                 }
             }
             _ => Some(cur_idx),
@@ -760,6 +796,10 @@ ped_tint_hair\t1e64f584\t20\t1a1a1a\t0d0d0d\t353535\tblack\tBlack\t\n";
 
     #[test]
     fn hsv_rgb_hex_and_recents() {
+        for h in (0..360).step_by(15) {
+            let rgb = hsv_to_rgb(h as f32, 0.8, 0.45);
+            assert!(rgb.iter().copied().max().unwrap() >= 114, "{h}: {rgb:?}");
+        }
         assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
         assert_eq!(hsv_to_rgb(120.0, 1.0, 1.0), [0, 255, 0]);
         assert_eq!(hsv_to_rgb(240.0, 1.0, 1.0), [0, 0, 255]);
@@ -785,17 +825,15 @@ ped_tint_hair\t1e64f584\t20\t1a1a1a\t0d0d0d\t353535\tblack\tBlack\t\n";
     #[test]
     fn wheel_geo_and_swatch_deck_filter() {
         let w = WheelGeo::new(200.0, 200.0, 100.0, 22.0);
-        let (x0, y0) = w.ring_pos(0.0);
-        let h0 = w.ring_hue(x0, y0, 0.0).unwrap();
+        let h0 = w.ring_hue(200.0, 105.0, 0.0).unwrap();
         assert!(h0.abs() < 1.0 || (h0 - 360.0).abs() < 1.0);
-        let (x90, y90) = w.ring_pos(90.0);
-        assert!((w.ring_hue(x90, y90, 0.0).unwrap() - 90.0).abs() < 1.0);
+        assert!((w.ring_hue(295.0, 200.0, 0.0).unwrap() - 90.0).abs() < 1.0);
+        assert!((w.ring_hue(200.0, 295.0, 0.0).unwrap() - 180.0).abs() < 1.0);
         assert!(w.ring_hue(w.cx, w.cy, 0.0).is_none());
-        let (sx, sy) = w.square_pos(0.0, 1.0);
-        let (s1, v1) = w.square_sv(sx, sy);
+        assert!(w.ring_hue(w.square.x, w.square.y, 0.0).is_none());
+        let (s1, v1) = w.square_sv(w.square.x, w.square.y);
         assert!(s1.abs() < 1e-4 && (v1 - 1.0).abs() < 1e-4, "{s1} {v1}");
-        let (sx2, sy2) = w.square_pos(1.0, 0.0);
-        let (s2, v2) = w.square_sv(sx2, sy2);
+        let (s2, v2) = w.square_sv(w.square.right(), w.square.bottom());
         assert!((s2 - 1.0).abs() < 1e-4 && v2.abs() < 1e-4, "{s2} {v2}");
 
         let (table, bad) = PaletteTable::parse(SAMPLE_PAL);

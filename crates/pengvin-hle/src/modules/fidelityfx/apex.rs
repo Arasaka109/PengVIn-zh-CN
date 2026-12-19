@@ -28,7 +28,7 @@ pub fn attach(dir: &Path) -> Result<(), String> {
         ));
     }
     crate::runtime::set_image_path(base, &dir.join(apex::DLL));
-    unsafe { apex::install(base) }
+    unsafe { apex::install(|name| pengvin_loader::proc_address(base, name, &|_, _| None)) }
 }
 
 struct Compat(crate::HleResolver);

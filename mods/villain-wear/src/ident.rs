@@ -5,10 +5,6 @@
 //! every address a hook will touch (identifies the MAPPED image, not a copy of the file in memory, and shows that
 //! the runtime has finished setting the code up). Both must hold; neither alone is enough.
 
-pub const GAME_MACHINE: u16 = 0x8664;
-pub const GAME_TIMESTAMP: u32 = 0x6AF7_83D4;
-pub const GAME_SIZE_OF_IMAGE: u32 = 0x0B06_D000;
-
 /// The frame body's first bytes: `sub rsp, 0x28` (Villain Wear's frame hook is the call at `FRAME_SITE` inside it).
 pub const FRAME_BODY: usize = 0x00b0_bed0;
 pub const FRAME_BODY_PROLOGUE: [u8; 4] = [0x48, 0x83, 0xEC, 0x28];
@@ -56,20 +52,6 @@ pub const SIGNATURES: [Signature; 5] = [
 /// put its own thunk there (Menyoo), which each installer handles itself.
 pub const CALL_SITES: [(&str, usize, Group); 2] = [("frame hook site", FRAME_SITE, Group::Frame), ("repeat filter site", WRAPPER_DRESS_SITE, Group::Look)];
 
-/// Whether the first bytes of an image are the title's PE header.
-pub fn header_matches(h: &[u8]) -> bool {
-    if h.len() < 0x40 || &h[..2] != b"MZ" {
-        return false;
-    }
-    let pe = u32::from_le_bytes([h[0x3c], h[0x3d], h[0x3e], h[0x3f]]) as usize;
-    if pe.checked_add(24 + 60).is_none_or(|end| end > h.len()) || &h[pe..pe + 4] != b"PE\0\0" {
-        return false;
-    }
-    let u16_at = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]);
-    let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
-    u16_at(pe + 4) == GAME_MACHINE && u32_at(pe + 8) == GAME_TIMESTAMP && u32_at(pe + 24 + 56) == GAME_SIZE_OF_IMAGE
-}
-
 /// Checks every signature and call site of `group` (None: all) through `read(rva, buffer) -> readable`. `Err` names
 /// the first one that does not match or cannot be read.
 pub fn verify_group(group: Option<Group>, read: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Result<(), String> {
@@ -93,11 +75,6 @@ pub fn verify_group(group: Option<Group>, read: &mut dyn FnMut(usize, &mut [u8])
         }
     }
     Ok(())
-}
-
-/// Everything (both groups): what an installer of look hooks requires.
-pub fn verify_code(read: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Result<(), String> {
-    verify_group(None, read)
 }
 
 /// What identifies the mapped image for the rest of the DLL (observe, runtime, overlay): the frame body and its call

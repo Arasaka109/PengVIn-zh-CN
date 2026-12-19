@@ -156,30 +156,6 @@ pub fn hook_entry(
     Ok(Patch { at: entry, expected: found, new, what })
 }
 
-/// Mid-function hook: aligns `rsp` to 16 bytes for the Win64 `before` call and restores it afterwards.
-pub fn hook_mid(
-    place: usize,
-    bytes: &[u8],
-    before: Before,
-    what: &'static str,
-) -> Result<Patch, String> {
-    if bytes.len() < 5 {
-        return Err(format!("{what}: bytes < 5 bytes"));
-    }
-    let mut found = vec![0u8; bytes.len()];
-    if !crate::mem::bytes(place, &mut found) {
-        return Err(format!("{what}: unreadable at {place:#x}"));
-    }
-    if found != bytes {
-        return Err(format!("{what}: bytes at {place:#x} differ"));
-    }
-    let code = alloc_sealed(place, &thunk(before as usize, bytes, place + bytes.len(), false, true))?;
-    let mut new = vec![0xE9];
-    new.extend(rel32(place + 5, code)?);
-    new.resize(bytes.len(), 0x90);
-    Ok(Patch { at: place, expected: found, new, what })
-}
-
 pub fn after_stub(_page: usize, after: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     let mut head = Vec::with_capacity(128);
     head.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
@@ -404,14 +380,6 @@ pub fn write_live(patches: &[Patch]) -> Result<WriteOk, WriteFail> {
         }
     }
     Ok(WriteOk::Wrote { suspended: 0 })
-}
-
-pub fn recover_stuck() -> usize {
-    0
-}
-
-pub fn stuck_count() -> usize {
-    0
 }
 
 #[cfg(test)]

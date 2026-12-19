@@ -6,13 +6,14 @@
 use std::ffi::{c_char, c_void};
 use std::io::Read;
 
+use crate::fail;
+use crate::winerror::{
+    ERROR_BAD_EXE_FORMAT, ERROR_INVALID_PARAMETER, ERROR_RESOURCE_TYPE_NOT_FOUND,
+};
 use crate::thread::set_last_error;
 
 const RT_VERSION: u32 = 16;
 const VS_VERSION_INFO: u32 = 1;
-const ERROR_BAD_EXE_FORMAT: u32 = 193;
-const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
-const ERROR_INVALID_PARAMETER: u32 = 87;
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
@@ -142,22 +143,19 @@ pub unsafe extern "win64" fn GetFileVersionInfoSizeA(file: *const c_char, handle
 /// As [`GetFileVersionInfoSizeA`]; `data` holds `len` bytes.
 pub unsafe extern "win64" fn GetFileVersionInfoA(file: *const c_char, _handle: u32, len: u32, data: *mut c_void) -> i32 {
     if data.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // SAFETY: the caller's contract.
     let bytes = match unsafe { read(file) } {
         Ok(bytes) => bytes,
         Err(code) => {
-            set_last_error(code);
-            return 0;
+            return fail(code, 0);
         }
     };
     let block = match resource(&bytes) {
         Ok(block) => block,
         Err(code) => {
-            set_last_error(code);
-            return 0;
+            return fail(code, 0);
         }
     };
     let len = len as usize;

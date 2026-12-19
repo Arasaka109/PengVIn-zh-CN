@@ -212,11 +212,6 @@ impl StyleTable {
         self.styles.is_empty() && self.hat_hair.is_empty()
     }
 
-    /// Items with the hat variant.
-    pub fn hat_hair_count(&self) -> usize {
-        self.hat_hair.len()
-    }
-
     /// Data rows read (comments and blank lines not counted).
     pub fn rows(&self) -> usize {
         self.rows
@@ -442,7 +437,6 @@ a238d55d\t612d31ea\t\tscextrahiddenpoly_fr1_001_regular_ws00_full\t6\n";
         assert!(t.styles(0xa238_d55d).is_empty(), "the hidden hair variant is never offered");
         assert!(t.has_hat_hair(0xa238_d55d));
         assert!(!t.has_hat_hair(0x4b47_0893));
-        assert_eq!(t.hat_hair_count(), 1);
     }
 
     #[test]
@@ -513,23 +507,6 @@ a238d55d\t612d31ea\t\tscextrahiddenpoly_fr1_001_regular_ws00_full\t6\n";
         assert_eq!(hat_hair(&[5, 2], &mut |i| cat(i), &has), (false, vec![2]), "a mask is not listed as hiding the hair");
         assert_eq!(hat_hair(&[2, 3], &mut |i| cat(i), &has), (false, vec![2]));
         assert_eq!(hat_hair(&[], &mut |i| cat(i), &has), (false, vec![]));
-    }
-
-    /// The research table, when present beside the crate (findings/CS-styles/item-variants.tsv): it parses, and the
-    /// owner's examples come out labelled.
-    #[test]
-    fn the_research_table_parses_when_present() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../findings/CS-styles/item-variants.tsv");
-        let Ok(text) = std::fs::read_to_string(p) else { return };
-        let t = StyleTable::from_tsv(&text).unwrap();
-        assert!(t.len() > 3000, "{} items with styles", t.len());
-        assert!(t.hat_hair_count() > 500);
-        assert_eq!(t.styles(0x4b47_0893).len(), 4);
-        assert!(t.styles(0xa4d4_c2d6).iter().any(|s| s.label == "Open, hood up"));
-        // novelty shoes: no default element (DO-fur-on-lucia.md)
-        assert_eq!(t.no_default_var(0x7c92_e429), Some(0x1e2f_0834));
-        assert_eq!(t.no_default_var(0x37d1_4207), Some(0x1e2f_0834));
-        assert_eq!(t.no_default_var(0x4b47_0893), None);
     }
 
     #[test]

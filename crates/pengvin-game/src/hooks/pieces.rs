@@ -1,4 +1,5 @@
-use super::{Check, Checks, Function};
+use super::Function;
+use super::checks;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Pieces {
@@ -51,30 +52,9 @@ pub struct PiecesGlobals {
     pub vertex_vtable: usize,
 }
 
-impl Checks for Pieces {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        let Self {
-            create,
-            lock,
-            graphics_root_view,
-            compute_root_view,
-            bvh_geometry,
-            uav_alias,
-            calls: _,
-            globals: _,
-            graphics_address_at: _,
-            graphics_size_at: _,
-            graphics_dirty_at: _,
-            graphics_page_at: _,
-            compute_address_at: _,
-            compute_size_at: _,
-            compute_dirty_at: _,
-        } = self;
-        create.push(group, "create", out);
-        lock.push(group, "lock", out);
-        graphics_root_view.push(group, "graphics_root_view", out);
-        compute_root_view.push(group, "compute_root_view", out);
-        bvh_geometry.push(group, "bvh_geometry", out);
-        uav_alias.push(group, "uav_alias", out);
-    }
-}
+checks! { Pieces {
+    create, lock, graphics_root_view, compute_root_view, bvh_geometry, uav_alias,
+} ignoring {
+    calls, globals, graphics_address_at, graphics_size_at, graphics_dirty_at, graphics_page_at,
+    compute_address_at, compute_size_at, compute_dirty_at,
+} }

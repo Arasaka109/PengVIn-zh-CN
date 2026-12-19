@@ -27,7 +27,7 @@ pub use render_phases::*;
 pub use slot2::*;
 pub use title_writes::*;
 
-use table::HOOKS;
+pub(crate) use table::HOOKS;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Function {
@@ -45,6 +45,7 @@ pub struct Shadows {
     pub levels: CallSite,
     pub depth: CallSite,
     pub restriction: CallSite,
+    pub restriction_writer: (usize, &'static [u8]),
     pub fit: CallSite,
     pub publish: CallSite,
 }
@@ -67,6 +68,8 @@ pub struct TreeLod {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
+    pub label: &'static str,
+    pub key_prompts: crate::prompts::HookOffsets,
     pub blake3: &'static str,
     pub pieces: Option<Pieces>,
     pub streamed: Option<StreamedChunks>,
@@ -104,16 +107,69 @@ pub trait Checks {
     fn checks(&self, group: &'static str, out: &mut Vec<Check>);
 }
 
-impl Function {
-    pub(crate) fn push(&self, group: &'static str, entry: &str, out: &mut Vec<Check>) {
+#[derive(Debug, Clone, Copy)]
+pub struct CallSite {
+    pub rva: usize,
+    pub bytes: &'static [u8; 5],
+}
+
+impl CallSite {
+    pub fn target(&self) -> usize {
+        rel32(self.rva + self.bytes.len(), self.bytes, 1)
+    }
+}
+
+fn rel32(next: usize, code: &[u8], at: usize) -> usize {
+    let displacement = i32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+    next.wrapping_add_signed(displacement as isize)
+}
+
+trait Entries {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>);
+}
+
+impl Entries for (usize, &'static [u8]) {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
         out.push(Check {
             group,
-            entry: entry.to_owned(),
-            rva: self.rva,
-            expect: self.entry,
+            entry: name.to_owned(),
+            rva: self.0,
+            expect: self.1,
         });
     }
 }
+
+impl Entries for Function {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
+        (self.rva, self.entry).entries(group, name, out);
+    }
+}
+
+impl Entries for CallSite {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
+        (self.rva, self.bytes as &[u8]).entries(group, name, out);
+    }
+}
+
+impl<T: Entries, const N: usize> Entries for [T; N] {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
+        for (i, entry) in self.iter().enumerate() {
+            entry.entries(group, &format!("{name}[{i}]"), out);
+        }
+    }
+}
+
+macro_rules! checks {
+    ($group:ident { $($checked:ident),+ $(,)? } $(ignoring { $($ignored:ident),+ $(,)? })?) => {
+        impl $crate::hooks::Checks for $group {
+            fn checks(&self, group: &'static str, out: &mut Vec<$crate::hooks::Check>) {
+                let Self { $($checked,)+ $($($ignored: _,)+)? } = self;
+                $($crate::hooks::Entries::entries($checked, group, stringify!($checked), out);)+
+            }
+        }
+    };
+}
+use checks;
 
 pub trait Image {
     fn bytes_at(&self, rva: usize, len: usize) -> Option<&[u8]>;
@@ -217,96 +273,48 @@ impl fmt::Display for HookError {
 
 impl std::error::Error for HookError {}
 
+checks! { TreeLod {
+    refresh, instance, model, batches, mesh, fade, coverage, bounds, classify, approach, activation, selection,
+} }
+
+impl Checks for Shadows {
+    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
+        for (i, site) in self.sizing.iter().enumerate() {
+            site.entries(group, &format!("sizing_{i}"), out);
+        }
+        self.levels.entries(group, "levels", out);
+        self.depth.entries(group, "depth", out);
+        self.restriction.entries(group, "restriction", out);
+        self.restriction_writer.entries(group, "restriction_writer", out);
+        self.fit.entries(group, "fit", out);
+        self.publish.entries(group, "publish", out);
+    }
+}
+
 impl Hooks {
     pub fn checks(&self) -> Vec<Check> {
         let mut out = Vec::new();
-        if let Some(g) = &self.pieces {
-            g.checks("pieces", &mut out);
+        macro_rules! groups {
+            ($($name:ident),+) => {$(
+                if let Some(g) = &self.$name {
+                    g.checks(stringify!($name), &mut out);
+                }
+            )+};
         }
-        if let Some(g) = &self.streamed {
-            g.checks("streamed", &mut out);
-        }
-        if let Some(g) = &self.stream_pager {
-            g.checks("stream_pager", &mut out);
-        }
-        if let Some(g) = &self.mips {
-            g.checks("mips", &mut out);
-        }
-        if let Some(g) = &self.gate_store {
-            g.checks("gate_store", &mut out);
-        }
-        if let Some(g) = &self.bvh {
-            g.checks("bvh", &mut out);
-        }
-        if let Some(g) = &self.vignette {
-            g.checks("vignette", &mut out);
-        }
-        if let Some(g) = &self.index_lookup {
-            g.push("index_lookup", "find", &mut out);
-        }
-        if let Some(g) = &self.sphere_select {
-            g.push("sphere_select", "select", &mut out);
-        }
-        if let Some(g) = &self.recycle_buckets {
-            g.push("recycle_buckets", "clear", &mut out);
-        }
-        if let Some(g) = &self.release_dependencies {
-            g.push("release_dependencies", "release", &mut out);
-        }
-        if let Some(g) = &self.frame_heartbeat {
-            g.push("watchdog", "frame_heartbeat", &mut out);
-        }
-        if let Some(g) = &self.heat_haze {
-            g.push("heat_haze", "active", &mut out);
-        }
-        if let Some(g) = &self.shadows {
-            for (i, site) in g.sizing.iter().enumerate() {
-                site.push("shadows", &format!("sizing_{i}"), &mut out);
+        groups!(pieces, streamed, stream_pager, mips, gate_store, bvh, vignette);
+        for (group, entry, site) in [
+            ("index_lookup", "find", self.index_lookup),
+            ("sphere_select", "select", self.sphere_select),
+            ("recycle_buckets", "clear", self.recycle_buckets),
+            ("release_dependencies", "release", self.release_dependencies),
+            ("watchdog", "frame_heartbeat", self.frame_heartbeat),
+            ("heat_haze", "active", self.heat_haze),
+        ] {
+            if let Some(site) = site {
+                site.entries(group, entry, &mut out);
             }
-            g.levels.push("shadows", "levels", &mut out);
-            g.depth.push("shadows", "depth", &mut out);
-            g.restriction.push("shadows", "restriction", &mut out);
-            out.push(Check {
-                group: "shadows",
-                entry: "restriction_writer".to_owned(),
-                rva: 0x98_06FD,
-                expect: &[0x0F, 0x9C, 0x05, 0x20, 0xD8, 0xB5, 0x07],
-            });
-            g.fit.push("shadows", "fit", &mut out);
-            g.publish.push("shadows", "publish", &mut out);
         }
-        if let Some(g) = &self.tree_lod {
-            g.refresh.push("tree_lod", "refresh", &mut out);
-            g.instance.push("tree_lod", "instance", &mut out);
-            g.model.push("tree_lod", "model", &mut out);
-            g.batches.push("tree_lod", "batches", &mut out);
-            g.mesh.push("tree_lod", "mesh", &mut out);
-            g.fade.push("tree_lod", "fade", &mut out);
-            g.coverage.push("tree_lod", "coverage", &mut out);
-            g.bounds.push("tree_lod", "bounds", &mut out);
-            g.classify.push("tree_lod", "classify", &mut out);
-            g.approach.push("tree_lod", "approach", &mut out);
-            g.activation.push("tree_lod", "activation", &mut out);
-            g.selection.push("tree_lod", "selection", &mut out);
-        }
-        if let Some(g) = &self.depth_of_field {
-            g.checks("depth_of_field", &mut out);
-        }
-        if let Some(g) = &self.glass_scene {
-            g.checks("glass_scene", &mut out);
-        }
-        if let Some(g) = &self.slot2 {
-            g.checks("slot2", &mut out);
-        }
-        if let Some(g) = &self.place_count {
-            g.checks("place_count", &mut out);
-        }
-        if let Some(g) = &self.title_writes {
-            g.checks("title_writes", &mut out);
-        }
-        if let Some(g) = &self.frame_trace {
-            g.checks("frame_trace", &mut out);
-        }
+        groups!(shadows, tree_lod, depth_of_field, glass_scene, slot2, place_count, title_writes, frame_trace);
         out
     }
 
@@ -344,17 +352,36 @@ fn verify_checks(checks: Vec<Check>, image: &dyn Image) -> Result<(), HookError>
     }
 }
 
-/// The table of the build with this BLAKE3 hash (hex), unchecked. [`for_build`]
-/// is the way to get hooks to place; this is for the tests.
-fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
-    HOOKS
-        .iter()
-        .find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+#[derive(Debug, Clone, Copy)]
+pub struct SupportedBuild(&'static Hooks);
+
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedHooks(&'static Hooks);
+
+impl VerifiedHooks {
+    pub fn get(self) -> &'static Hooks {
+        self.0
+    }
+}
+
+impl SupportedBuild {
+    pub fn label(self) -> &'static str {
+        self.0.label
+    }
+
+    pub fn verify(self, image: &dyn Image) -> Result<VerifiedHooks, HookError> {
+        self.0.verify(image)?;
+        Ok(VerifiedHooks(self.0))
+    }
+}
+
+pub fn identify(blake3_hex: &str) -> Option<SupportedBuild> {
+    HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex)).map(SupportedBuild)
 }
 
 pub fn names(blake3_hex: &str) -> Vec<(u32, String)> {
-    hooks(blake3_hex)
-        .map(Hooks::checks)
+    identify(blake3_hex)
+        .map(|build| build.0.checks())
         .unwrap_or_default()
         .into_iter()
         .filter_map(|check| Some((u32::try_from(check.rva).ok()?, format!("{}.{}", check.group, check.entry))))
@@ -362,9 +389,8 @@ pub fn names(blake3_hex: &str) -> Vec<(u32, String)> {
 }
 
 pub fn for_build(blake3_hex: &str, image: &dyn Image) -> Result<&'static Hooks, HookError> {
-    let hooks = hooks(blake3_hex).ok_or_else(|| HookError::UnknownBuild {
-        blake3: blake3_hex.to_owned(),
-    })?;
-    hooks.verify(image)?;
-    Ok(hooks)
+    identify(blake3_hex)
+        .ok_or_else(|| HookError::UnknownBuild { blake3: blake3_hex.to_owned() })?
+        .verify(image)
+        .map(VerifiedHooks::get)
 }

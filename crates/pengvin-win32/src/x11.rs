@@ -3,10 +3,20 @@
 //! its own special queue, never through [`Display::wait_event`] (other
 //! drivers not checked).
 
-use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use pengvin_probe::Mutex;
+use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use pengvin_probe::Mutex;
+use x11_dl::{xlib, xlib_xcb};
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        Event as XcbEvent, randr, screensaver,
+        xproto::{self as x, AtomEnum, ConnectionExt, EventMask, PropMode},
+    },
+    wrapper::ConnectionExt as _,
+    xcb_ffi::{XCBConnection, load_libxcb},
+};
 
 /// Whether `keymap()` may serve the 8 ms cache. Off by default (every
 /// call round-trips, the historical behaviour for the title's own
@@ -21,229 +31,6 @@ pub fn set_keymap_cache_enabled(enabled: bool) {
 fn keymap_cache_enabled() -> bool {
     KEYMAP_CACHE_ENABLED.load(Ordering::Relaxed)
 }
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Cookie {
-    sequence: u32,
-}
-
-#[repr(C)]
-struct Screen {
-    root: u32,
-    default_colormap: u32,
-    white_pixel: u32,
-    black_pixel: u32,
-    current_input_masks: u32,
-    width_in_pixels: u16,
-    height_in_pixels: u16,
-    width_in_millimeters: u16,
-    height_in_millimeters: u16,
-    min_installed_maps: u16,
-    max_installed_maps: u16,
-    root_visual: u32,
-    backing_stores: u8,
-    save_unders: u8,
-    root_depth: u8,
-    allowed_depths_len: u8,
-}
-
-#[repr(C)]
-struct ScreenIterator {
-    data: *const Screen,
-    rem: c_int,
-    index: c_int,
-}
-
-#[repr(C)]
-struct InternAtomReply {
-    response_type: u8,
-    pad0: u8,
-    sequence: u16,
-    length: u32,
-    atom: u32,
-}
-
-#[repr(C)]
-struct QueryKeymapReply {
-    response_type: u8,
-    pad0: u8,
-    sequence: u16,
-    length: u32,
-    keys: [u8; 32],
-}
-
-#[repr(C)]
-struct QueryPointerReply {
-    response_type: u8,
-    same_screen: u8,
-    sequence: u16,
-    length: u32,
-    root: u32,
-    child: u32,
-    root_x: i16,
-    root_y: i16,
-    win_x: i16,
-    win_y: i16,
-    mask: u16,
-    pad0: [u8; 2],
-}
-
-#[repr(C)]
-struct GetInputFocusReply {
-    response_type: u8,
-    revert_to: u8,
-    sequence: u16,
-    length: u32,
-    focus: u32,
-}
-
-#[repr(C)]
-struct QueryTreeReply {
-    response_type: u8,
-    pad0: u8,
-    sequence: u16,
-    length: u32,
-    root: u32,
-    parent: u32,
-    children_len: u16,
-    pad1: [u8; 14],
-}
-
-#[repr(C)]
-struct GetWindowAttributesReply {
-    response_type: u8,
-    backing_store: u8,
-    sequence: u16,
-    length: u32,
-    visual: u32,
-    class: u16,
-    bit_gravity: u8,
-    win_gravity: u8,
-    backing_planes: u32,
-    backing_pixel: u32,
-    save_under: u8,
-    map_is_installed: u8,
-    map_state: u8,
-    override_redirect: u8,
-    colormap: u32,
-    all_event_masks: u32,
-    your_event_mask: u32,
-    do_not_propagate_mask: u16,
-    pad0: [u8; 2],
-}
-
-#[repr(C)]
-struct GetGeometryReply {
-    response_type: u8,
-    depth: u8,
-    sequence: u16,
-    length: u32,
-    root: u32,
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
-    border_width: u16,
-    pad0: [u8; 2],
-}
-
-#[repr(C)]
-struct TranslateCoordinatesReply {
-    response_type: u8,
-    same_screen: u8,
-    sequence: u16,
-    length: u32,
-    child: u32,
-    dst_x: i16,
-    dst_y: i16,
-}
-
-#[repr(C)]
-struct QueryExtensionReply {
-    response_type: u8,
-    pad0: u8,
-    sequence: u16,
-    length: u32,
-    present: u8,
-    major_opcode: u8,
-    first_event: u8,
-    first_error: u8,
-}
-
-#[repr(C)]
-struct RandrQueryVersionReply {
-    response_type: u8,
-    pad0: u8,
-    sequence: u16,
-    length: u32,
-    major_version: u32,
-    minor_version: u32,
-}
-
-#[repr(C)]
-struct Rectangle {
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
-}
-
-/// `xcb_generic_event_t`, `xcb_generic_error_t` and every event are 32 bytes.
-type RawEvent = [u8; 32];
-
-#[repr(C)]
-struct ClientMessage {
-    response_type: u8,
-    format: u8,
-    sequence: u16,
-    window: u32,
-    kind: u32,
-    data32: [u32; 5],
-}
-
-const KEY_PRESS: u8 = 2;
-const KEY_RELEASE: u8 = 3;
-const BUTTON_PRESS: u8 = 4;
-const BUTTON_RELEASE: u8 = 5;
-const FOCUS_IN: u8 = 9;
-const FOCUS_OUT: u8 = 10;
-const CLIENT_MESSAGE: u8 = 33;
-/// `NotifyPointer`: the pointer, not the keyboard, entered or left, and the
-/// keyboard focus did not move.
-const NOTIFY_POINTER: u8 = 5;
-
-const KEY_PRESS_MASK: u32 = 1 << 0;
-const KEY_RELEASE_MASK: u32 = 1 << 1;
-const BUTTON_PRESS_MASK: u32 = 1 << 2;
-const BUTTON_RELEASE_MASK: u32 = 1 << 3;
-const SUBSTRUCTURE_NOTIFY_MASK: u32 = 1 << 19;
-const SUBSTRUCTURE_REDIRECT_MASK: u32 = 1 << 20;
-const FOCUS_CHANGE_MASK: u32 = 1 << 21;
-
-const CW_BACK_PIXEL: u32 = 1 << 1;
-const CW_OVERRIDE_REDIRECT: u32 = 1 << 9;
-const CW_EVENT_MASK: u32 = 1 << 11;
-const CW_CURSOR: u32 = 1 << 14;
-const GC_FOREGROUND: u32 = 1 << 2;
-pub(crate) const MOD1_MASK: u16 = 1 << 3;
-pub(crate) const KEYCODE_RETURN: u8 = 36;
-const BUTTON_1: u16 = 1 << 8;
-const BUTTON_2: u16 = 1 << 9;
-const BUTTON_3: u16 = 1 << 10;
-const WINDOW_CLASS_INPUT_OUTPUT: u16 = 1;
-const WINDOW_CLASS_INPUT_ONLY: u16 = 2;
-/// `PointerRoot` as a focus window: the keyboard follows the pointer.
-const POINTER_ROOT: u32 = 1;
-const REVERT_TO_POINTER_ROOT: u8 = 1;
-const PROP_MODE_REPLACE: u8 = 0;
-
-const ATOM_ATOM: u32 = 4;
-const ATOM_CARDINAL: u32 = 6;
-const ATOM_STRING: u32 = 31;
-const ATOM_WM_NAME: u32 = 39;
-const ATOM_WM_NORMAL_HINTS: u32 = 40;
-const ATOM_WM_SIZE_HINTS: u32 = 41;
 
 fn normal_hints_at(x: i32, y: i32, width: u16, height: u16) -> [u32; 18] {
     let mut hints = [0u32; 18];
@@ -265,47 +52,12 @@ fn choose_monitor<'a>(
         .or_else(|| {
             let (px, py) = pointer?;
             let (px, py) = (i32::from(px), i32::from(py));
-            monitors.iter().find(|(m, _)| {
-                px >= m.x
-                    && px < m.x + m.width
-                    && py >= m.y
-                    && py < m.y + m.height
-            })
+            monitors
+                .iter()
+                .find(|(m, _)| px >= m.x && px < m.x + m.width && py >= m.y && py < m.y + m.height)
         })
         .or_else(|| monitors.iter().find(|(m, _)| m.primary))
         .or(monitors.first())
-}
-
-fn fullscreen_monitors_message(kind: u32, window: u32, index: u32) -> ClientMessage {
-    ClientMessage {
-        response_type: CLIENT_MESSAGE,
-        format: 32,
-        sequence: 0,
-        window,
-        kind,
-        data32: [index, index, index, index, 1],
-    }
-}
-
-/// The atoms of a `GetProperty` reply of format 32: 32 bytes, the item count at 16, then the
-/// items.
-fn atoms_in(reply: &[u8]) -> Vec<u32> {
-    let Some(items) = reply
-        .get(16..20)
-        .map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
-    else {
-        return Vec::new();
-    };
-    if reply.get(1) != Some(&32) {
-        return Vec::new();
-    }
-    reply
-        .get(32..)
-        .unwrap_or_default()
-        .as_chunks::<4>().0.iter()
-        .take(items as usize)
-        .map(|b| u32::from_ne_bytes(*b))
-        .collect()
 }
 
 fn place_on(monitor: &Monitor, width: u16, height: u16) -> (i16, i16) {
@@ -315,240 +67,29 @@ fn place_on(monitor: &Monitor, width: u16, height: u16) -> (i16, i16) {
         centre(monitor.y, monitor.height, height) as i16,
     )
 }
-const ATOM_WM_CLASS: u32 = 67;
 
-struct Xcb {
-    connect: unsafe extern "C" fn(*const c_char, *mut c_int) -> *mut c_void,
-    connection_has_error: unsafe extern "C" fn(*mut c_void) -> c_int,
-    get_setup: unsafe extern "C" fn(*mut c_void) -> *const c_void,
-    setup_roots_iterator: unsafe extern "C" fn(*const c_void) -> ScreenIterator,
-    screen_next: unsafe extern "C" fn(*mut ScreenIterator),
-    generate_id: unsafe extern "C" fn(*mut c_void) -> u32,
-    create_window_checked: unsafe extern "C" fn(
-        *mut c_void,
-        u8,
-        u32,
-        u32,
-        i16,
-        i16,
-        u16,
-        u16,
-        u16,
-        u16,
-        u32,
-        u32,
-        *const c_void,
-    ) -> Cookie,
-    map_window: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    change_property:
-        unsafe extern "C" fn(*mut c_void, u8, u32, u32, u32, u8, u32, *const c_void) -> Cookie,
-    intern_atom: unsafe extern "C" fn(*mut c_void, u8, u16, *const c_char) -> Cookie,
-    intern_atom_reply:
-        unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut InternAtomReply,
-    request_check: unsafe extern "C" fn(*mut c_void, Cookie) -> *mut RawEvent,
-    send_event: unsafe extern "C" fn(*mut c_void, u8, u32, u32, *const c_char) -> Cookie,
-    flush: unsafe extern "C" fn(*mut c_void) -> c_int,
-    disconnect: unsafe extern "C" fn(*mut c_void),
-    wait_for_event: unsafe extern "C" fn(*mut c_void) -> *mut RawEvent,
-    query_keymap: unsafe extern "C" fn(*mut c_void) -> Cookie,
-    query_keymap_reply:
-        unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut QueryKeymapReply,
-    query_pointer: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    query_pointer_reply:
-        unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut QueryPointerReply,
-    get_input_focus: unsafe extern "C" fn(*mut c_void) -> Cookie,
-    get_input_focus_reply:
-        unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut GetInputFocusReply,
-    set_input_focus_checked: unsafe extern "C" fn(*mut c_void, u8, u32, u32) -> Cookie,
-    query_tree: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    query_tree_reply:
-        unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut QueryTreeReply,
-    get_window_attributes: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    get_window_attributes_reply: unsafe extern "C" fn(
-        *mut c_void,
-        Cookie,
-        *mut *mut RawEvent,
-    ) -> *mut GetWindowAttributesReply,
-    get_geometry: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    get_geometry_reply:
-        unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut GetGeometryReply,
-    translate_coordinates: unsafe extern "C" fn(*mut c_void, u32, u32, i16, i16) -> Cookie,
-    translate_coordinates_reply: unsafe extern "C" fn(
-        *mut c_void,
-        Cookie,
-        *mut *mut RawEvent,
-    ) -> *mut TranslateCoordinatesReply,
-    get_property: unsafe extern "C" fn(*mut c_void, u8, u32, u32, u32, u32, u32) -> Cookie,
-    get_property_reply: RawReply,
-    get_extension_data: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const QueryExtensionReply,
-    get_atom_name: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    get_atom_name_reply: RawReply,
-    warp_pointer:
-        unsafe extern "C" fn(*mut c_void, u32, u32, i16, i16, u16, u16, i16, i16) -> Cookie,
-    change_window_attributes: unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void) -> Cookie,
-    create_pixmap: unsafe extern "C" fn(*mut c_void, u8, u32, u32, u16, u16) -> Cookie,
-    free_pixmap: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    create_gc: unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const c_void) -> Cookie,
-    poly_fill_rectangle:
-        unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const Rectangle) -> Cookie,
-    free_gc: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    destroy_window: unsafe extern "C" fn(*mut c_void, u32) -> Cookie,
-    create_cursor: unsafe extern "C" fn(
-        *mut c_void,
-        u32,
-        u32,
-        u32,
-        u16,
-        u16,
-        u16,
-        u16,
-        u16,
-        u16,
-        u16,
-        u16,
-    ) -> Cookie,
+struct XlibDisplay {
+    api: &'static xlib::Xlib,
+    display: *mut xlib::Display,
 }
 
-/// A reply whose length is in it: 32 bytes and `length` words more.
-type RawReply = unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut u8;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct XAnyEvent {
-    kind: c_int,
-    serial: c_ulong,
-    send_event: c_int,
-    display: *mut c_void,
-    window: c_ulong,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct XInputEvent {
-    any: XAnyEvent,
-    root: c_ulong,
-    subwindow: c_ulong,
-    time: c_ulong,
-    x: c_int,
-    y: c_int,
-    x_root: c_int,
-    y_root: c_int,
-    state: c_uint,
-    code: c_uint,
-    same_screen: c_int,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct XFocusChangeEvent {
-    any: XAnyEvent,
-    mode: c_int,
-    detail: c_int,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct XClientMessageEvent {
-    any: XAnyEvent,
-    message_type: c_ulong,
-    format: c_int,
-    data: [c_long; 5],
-}
-
-#[repr(C)]
-union XEvent {
-    any: XAnyEvent,
-    input: XInputEvent,
-    focus: XFocusChangeEvent,
-    client: XClientMessageEvent,
-    pad: [c_long; 24],
-}
-
-#[repr(C)]
-struct XErrorEvent {
-    kind: c_int,
-    display: *mut c_void,
-    resourceid: c_ulong,
-    serial: c_ulong,
-    error_code: u8,
-    request_code: u8,
-    minor_code: u8,
-}
-
-const _: () = assert!(
-    size_of::<XEvent>() == 192
-        && std::mem::offset_of!(XInputEvent, time) == 56
-        && std::mem::offset_of!(XInputEvent, state) == 80
-        && std::mem::offset_of!(XInputEvent, code) == 84
-        && std::mem::offset_of!(XFocusChangeEvent, detail) == 44
-        && std::mem::offset_of!(XClientMessageEvent, data) == 56
-        && std::mem::offset_of!(XErrorEvent, error_code) == 32
-);
-
-type ErrorHandler = unsafe extern "C" fn(*mut c_void, *const XErrorEvent) -> c_int;
-type IoErrorHandler = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-struct Xlib {
-    init_threads: unsafe extern "C" fn() -> c_int,
-    open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-    close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
-    default_screen: unsafe extern "C" fn(*mut c_void) -> c_int,
-    next_event: unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int,
-    set_error_handler: unsafe extern "C" fn(Option<ErrorHandler>) -> Option<ErrorHandler>,
-    set_io_error_handler: unsafe extern "C" fn(Option<IoErrorHandler>) -> Option<IoErrorHandler>,
-    xcb_connection: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-}
-
-fn xlib() -> Option<&'static Xlib> {
-    static XLIB: OnceLock<Option<Xlib>> = OnceLock::new();
-    XLIB.get_or_init(|| {
-        load_xlib()
-            .inspect_err(|error| {
-                tracing::info!(%error, "X11 events read through libxcb: the Steam overlay will not see the keyboard")
-            })
-            .ok()
-    })
-    .as_ref()
-}
-
-fn load_xlib() -> Result<Xlib, String> {
-    let open = |name: &CStr| {
-        let lib = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if lib.is_null() {
-            Err(format!("{} not found", name.to_string_lossy()))
-        } else {
-            Ok(lib)
+impl Drop for XlibDisplay {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.XCloseDisplay)(self.display);
         }
-    };
-    let x11 = open(c"libX11.so.6")?;
-    let x11_xcb = open(c"libX11-xcb.so.1")?;
-    let sym = |lib: *mut c_void, name: &CStr| {
-        let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
-        if p.is_null() {
-            Err(format!("no {}", name.to_string_lossy()))
-        } else {
-            Ok(p)
-        }
-    };
-    unsafe fn function<F>(p: *mut c_void) -> F {
-        assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
-        unsafe { std::mem::transmute_copy(&p) }
-    }
-    unsafe {
-        Ok(Xlib {
-            init_threads: function(sym(x11, c"XInitThreads")?),
-            open_display: function(sym(x11, c"XOpenDisplay")?),
-            close_display: function(sym(x11, c"XCloseDisplay")?),
-            default_screen: function(sym(x11, c"XDefaultScreen")?),
-            next_event: function(sym(x11, c"XNextEvent")?),
-            set_error_handler: function(sym(x11, c"XSetErrorHandler")?),
-            set_io_error_handler: function(sym(x11, c"XSetIOErrorHandler")?),
-            xcb_connection: function(sym(x11_xcb, c"XGetXCBConnection")?),
-        })
     }
 }
 
-unsafe extern "C" fn refused(_: *mut c_void, error: *const XErrorEvent) -> c_int {
+fn libraries() -> Option<&'static (xlib::Xlib, xlib_xcb::Xlib_xcb)> {
+    static LIBS: OnceLock<Option<(xlib::Xlib, xlib_xcb::Xlib_xcb)>> = OnceLock::new();
+    LIBS.get_or_init(|| {
+        xlib::Xlib::open().and_then(|api| Ok((api,xlib_xcb::Xlib_xcb::open()?)))
+            .inspect_err(|error| tracing::info!(%error, "X11 events read through libxcb: the Steam overlay will not see the keyboard")).ok()
+    }).as_ref()
+}
+
+unsafe extern "C" fn refused(_: *mut xlib::Display, error: *mut xlib::XErrorEvent) -> c_int {
     let error = unsafe { &*error };
     tracing::warn!(
         code = error.error_code,
@@ -559,52 +100,11 @@ unsafe extern "C" fn refused(_: *mut c_void, error: *const XErrorEvent) -> c_int
     0
 }
 
-unsafe extern "C" fn lost(_: *mut c_void) -> c_int {
+unsafe extern "C" fn lost(_: *mut xlib::Display) -> c_int {
     crate::psm::end_title("lost the X connection");
     loop {
         std::thread::park();
     }
-}
-
-struct Randr {
-    id: *mut c_void,
-    query_version: unsafe extern "C" fn(*mut c_void, u32, u32) -> Cookie,
-    query_version_reply:
-        unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut RandrQueryVersionReply,
-    get_monitors: unsafe extern "C" fn(*mut c_void, u32, u8) -> Cookie,
-    get_monitors_reply: RawReply,
-}
-
-// SAFETY: `id` is libxcb-randr's static extension record, which libxcb locks itself.
-unsafe impl Send for Randr {}
-// SAFETY: as above.
-unsafe impl Sync for Randr {}
-
-fn randr() -> Option<&'static Randr> {
-    static RANDR: OnceLock<Option<Randr>> = OnceLock::new();
-    RANDR
-        .get_or_init(|| {
-            // SAFETY: loading a system library by soname; it stays loaded.
-            let lib = unsafe { libc::dlopen(c"libxcb-randr.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            // SAFETY: `lib` is a live handle; the names are NUL-terminated.
-            let sym = |name: &CStr| (!lib.is_null()).then(|| unsafe { libc::dlsym(lib, name.as_ptr()) }).filter(|p| !p.is_null());
-            unsafe fn function<F>(p: *mut c_void) -> F {
-                assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
-                // SAFETY: the caller's contract: `p` is a function of type `F`.
-                unsafe { std::mem::transmute_copy(&p) }
-            }
-            // SAFETY: each symbol is libxcb-randr's of that name, with the signature from randr.h.
-            unsafe {
-                Some(Randr {
-                    id: sym(c"xcb_randr_id")?,
-                    query_version: function(sym(c"xcb_randr_query_version")?),
-                    query_version_reply: function(sym(c"xcb_randr_query_version_reply")?),
-                    get_monitors: function(sym(c"xcb_randr_get_monitors")?),
-                    get_monitors_reply: function(sym(c"xcb_randr_get_monitors_reply")?),
-                })
-            }
-        })
-        .as_ref()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,209 +117,41 @@ pub struct Monitor {
     pub height: i32,
 }
 
-/// The monitors of an `xcb_randr_get_monitors_reply_t`: 32 bytes, then each monitor's 24 and
-/// its outputs' 4 each.
-fn monitors_in(reply: &[u8]) -> Vec<Monitor> {
-    let word = |at: usize| reply.get(at..at + 4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
-    let half = |at: usize| reply.get(at..at + 2).map(|b| u16::from_ne_bytes(b.try_into().unwrap()));
-    let count = word(12).unwrap_or(0);
-    let mut at = 32;
-    let mut monitors = Vec::new();
-    for _ in 0..count {
-        let (Some(name), Some(outputs), Some(x), Some(y), Some(w), Some(h)) =
-            (word(at), half(at + 6), half(at + 8), half(at + 10), half(at + 12), half(at + 14))
-        else {
-            break;
-        };
-        monitors.push(Monitor {
-            name,
-            primary: reply[at + 4] != 0,
-            x: i32::from(x as i16),
-            y: i32::from(y as i16),
-            width: i32::from(w),
-            height: i32::from(h),
-        });
-        at += 24 + 4 * usize::from(outputs);
-    }
-    monitors
-}
-
 struct Screensaver {
-    display: *mut c_void,
-    suspend: unsafe extern "C" fn(*mut c_void, c_int),
-    flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    connection: XCBConnection,
     held: bool,
 }
 
-// SAFETY: `display` is a second X connection used only while `SCREENSAVER`'s
-// mutex is held, never a window's, and `suspend` is code.
-unsafe impl Send for Screensaver {}
-
-fn screensaver() -> Option<&'static Mutex<Screensaver>> {
-    static SCREENSAVER: OnceLock<Option<Mutex<Screensaver>>> = OnceLock::new();
-    SCREENSAVER
-        .get_or_init(|| {
-            // SAFETY: loading system libraries by soname; they stay loaded.
-            let xss = unsafe {
-                libc::dlopen(
-                    c"libXss.so.1".as_ptr(),
-                    libc::RTLD_NOW | libc::RTLD_LOCAL,
-                )
-            };
-            let xlib = unsafe {
-                libc::dlopen(
-                    c"libX11.so.6".as_ptr(),
-                    libc::RTLD_NOW | libc::RTLD_LOCAL,
-                )
-            };
-            if xss.is_null() || xlib.is_null() {
-                tracing::debug!("no libXss.so.1 or libX11.so.6: the screensaver is not inhibited");
-                return None;
-            }
-            // SAFETY: `lib` is a live handle and `name` is NUL-terminated.
-            let sym = |lib: *mut c_void, name: &CStr| {
-                let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
-                (!p.is_null()).then_some(p)
-            };
-            unsafe fn function<F>(p: *mut c_void) -> F {
-                assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
-                // SAFETY: the caller's contract: `p` is a function of type `F`.
-                unsafe { std::mem::transmute_copy(&p) }
-            }
-            // SAFETY: each symbol is that library's function of that name, with
-            // the signature from Xlib.h and scrnsaver.h.
-            unsafe {
-                let open: unsafe extern "C" fn(*const c_char) -> *mut c_void =
-                    function(sym(xlib, c"XOpenDisplay")?);
-                let display = open(std::ptr::null());
-                if display.is_null() {
-                    tracing::debug!("X11: no display to inhibit the screensaver on");
-                    return None;
-                }
-                // The request is void and the server answers nothing: the
-                // extension has to be there, and the request flushed by hand,
-                // or a suspend would sit in Xlib's buffer and never be sent.
-                let query_extension: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int =
-                    function(sym(xss, c"XScreenSaverQueryExtension")?);
-                let (mut event_base, mut error_base) = (0, 0);
-                if query_extension(display, &mut event_base, &mut error_base) == 0 {
-                    tracing::info!(
-                        "this X server has no MIT-SCREEN-SAVER extension: the screensaver is not inhibited"
-                    );
-                    return None;
-                }
-                let suspend: unsafe extern "C" fn(*mut c_void, c_int) =
-                    function(sym(xss, c"XScreenSaverSuspend")?);
-                let flush: unsafe extern "C" fn(*mut c_void) -> c_int =
-                    function(sym(xlib, c"XFlush")?);
-                Some(Mutex::new(Screensaver {
-                    display,
-                    suspend,
-                    flush,
-                    held: false,
-                }))
-            }
-        })
-        .as_ref()
-}
-
 pub(crate) fn keep_display_on(on: bool) {
-    let Some(screensaver) = screensaver() else {
-        return;
-    };
-    let mut screensaver = screensaver.lock().unwrap_or_else(|e| e.into_inner());
-    if screensaver.held == on {
-        return;
-    }
-    // SAFETY: `display` is the Xlib connection this helper opened, `suspend`
-    // and `flush` come from the libraries that own it, and the extension was
-    // found on it when the helper was made.
-    unsafe {
-        (screensaver.suspend)(screensaver.display, i32::from(on));
-        (screensaver.flush)(screensaver.display);
-    }
-    screensaver.held = on;
-    tracing::info!(on, "display stays on: the X11 screensaver inhibit is set");
-}
-
-fn xcb() -> Result<&'static Xcb, String> {
-    static XCB: OnceLock<Result<Xcb, String>> = OnceLock::new();
-    XCB.get_or_init(load).as_ref().map_err(Clone::clone)
-}
-
-const NOT_FOUND: &str = "libxcb.so.1 not found";
-
-fn load() -> Result<Xcb, String> {
-    // SAFETY: loading a system library by soname; it stays loaded for the
-    // life of the process.
-    let lib = unsafe { libc::dlopen(c"libxcb.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if lib.is_null() {
-        return Err(NOT_FOUND.into());
-    }
-    let sym = |name: &CStr| {
-        // SAFETY: `lib` is a live handle; `name` is NUL-terminated.
-        let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
-        if p.is_null() {
-            Err(format!("libxcb.so.1 has no {}", name.to_string_lossy()))
-        } else {
-            Ok(p)
+    static INHIBITOR: OnceLock<Option<Mutex<Screensaver>>> = OnceLock::new();
+    let Some(state) = INHIBITOR.get_or_init(|| {
+        load_libxcb().ok()?;
+        let (connection, _) = XCBConnection::connect(None).ok()?;
+        let version = screensaver::query_version(&connection, 1, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        if (version.server_major_version, version.server_minor_version) < (1, 1) {
+            return None;
         }
+        Some(Mutex::new(Screensaver {
+            connection,
+            held: false,
+        }))
+    }) else {
+        return;
     };
-    unsafe fn function<F>(p: *mut c_void) -> F {
-        assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
-        // SAFETY: the caller's contract: `p` is a function of type `F`.
-        unsafe { std::mem::transmute_copy(&p) }
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.held == on {
+        return;
     }
-    // SAFETY: each symbol is libxcb's function of that name, with the
-    // signature from xcb.h / xproto.h.
-    unsafe {
-        Ok(Xcb {
-            connect: function(sym(c"xcb_connect")?),
-            connection_has_error: function(sym(c"xcb_connection_has_error")?),
-            get_setup: function(sym(c"xcb_get_setup")?),
-            setup_roots_iterator: function(sym(c"xcb_setup_roots_iterator")?),
-            screen_next: function(sym(c"xcb_screen_next")?),
-            generate_id: function(sym(c"xcb_generate_id")?),
-            create_window_checked: function(sym(c"xcb_create_window_checked")?),
-            map_window: function(sym(c"xcb_map_window")?),
-            change_property: function(sym(c"xcb_change_property")?),
-            intern_atom: function(sym(c"xcb_intern_atom")?),
-            intern_atom_reply: function(sym(c"xcb_intern_atom_reply")?),
-            request_check: function(sym(c"xcb_request_check")?),
-            send_event: function(sym(c"xcb_send_event")?),
-            flush: function(sym(c"xcb_flush")?),
-            disconnect: function(sym(c"xcb_disconnect")?),
-            wait_for_event: function(sym(c"xcb_wait_for_event")?),
-            query_keymap: function(sym(c"xcb_query_keymap")?),
-            query_keymap_reply: function(sym(c"xcb_query_keymap_reply")?),
-            query_pointer: function(sym(c"xcb_query_pointer")?),
-            query_pointer_reply: function(sym(c"xcb_query_pointer_reply")?),
-            get_input_focus: function(sym(c"xcb_get_input_focus")?),
-            get_input_focus_reply: function(sym(c"xcb_get_input_focus_reply")?),
-            set_input_focus_checked: function(sym(c"xcb_set_input_focus_checked")?),
-            query_tree: function(sym(c"xcb_query_tree")?),
-            query_tree_reply: function(sym(c"xcb_query_tree_reply")?),
-            get_window_attributes: function(sym(c"xcb_get_window_attributes")?),
-            get_window_attributes_reply: function(sym(c"xcb_get_window_attributes_reply")?),
-            get_geometry: function(sym(c"xcb_get_geometry")?),
-            get_geometry_reply: function(sym(c"xcb_get_geometry_reply")?),
-            translate_coordinates: function(sym(c"xcb_translate_coordinates")?),
-            translate_coordinates_reply: function(sym(c"xcb_translate_coordinates_reply")?),
-            get_property: function(sym(c"xcb_get_property")?),
-            get_property_reply: function(sym(c"xcb_get_property_reply")?),
-            get_extension_data: function(sym(c"xcb_get_extension_data")?),
-            get_atom_name: function(sym(c"xcb_get_atom_name")?),
-            get_atom_name_reply: function(sym(c"xcb_get_atom_name_reply")?),
-            warp_pointer: function(sym(c"xcb_warp_pointer")?),
-            change_window_attributes: function(sym(c"xcb_change_window_attributes")?),
-            create_pixmap: function(sym(c"xcb_create_pixmap")?),
-            free_pixmap: function(sym(c"xcb_free_pixmap")?),
-            create_gc: function(sym(c"xcb_create_gc")?),
-            poly_fill_rectangle: function(sym(c"xcb_poly_fill_rectangle")?),
-            free_gc: function(sym(c"xcb_free_gc")?),
-            destroy_window: function(sym(c"xcb_destroy_window")?),
-            create_cursor: function(sym(c"xcb_create_cursor")?),
-        })
+    let connection = &state.connection;
+    if screensaver::suspend(connection, u32::from(on)).is_ok_and(|cookie| cookie.check().is_ok()) {
+        state.held = on;
+        tracing::info!(
+            on,
+            "display stays on: the X11 screensaver inhibitor changed"
+        );
     }
 }
 
@@ -842,8 +174,14 @@ pub enum Event {
         button: u8,
         pressed: bool,
     },
-    Focus { window: u32, focused: bool },
-    Error { code: u8, sequence: u16 },
+    Focus {
+        window: u32,
+        focused: bool,
+    },
+    Error {
+        code: u8,
+        sequence: u16,
+    },
     Other(u8),
 }
 
@@ -859,30 +197,29 @@ pub struct Pointer {
     pub same_screen: bool,
 }
 
-struct Atoms {
-    wm_protocols: u32,
-    wm_delete_window: u32,
-    net_wm_name: u32,
-    net_wm_pid: u32,
-    net_wm_icon: u32,
-    net_wm_state: u32,
-    net_wm_state_fullscreen: u32,
-    utf8_string: u32,
-    net_workarea: u32,
-    net_current_desktop: u32,
-    net_supported: u32,
-    net_wm_fullscreen_monitors: u32,
-}
+pub(crate) const MOD1_MASK: u16 = 1 << 3;
+pub(crate) const KEYCODE_RETURN: u8 = 36;
+
+x11rb::atom_manager! { Atoms: AtomCookies {
+    wm_protocols: b"WM_PROTOCOLS".as_slice(),
+    wm_delete_window: b"WM_DELETE_WINDOW".as_slice(),
+    net_wm_name: b"_NET_WM_NAME".as_slice(),
+    net_wm_pid: b"_NET_WM_PID".as_slice(),
+    net_wm_icon: b"_NET_WM_ICON".as_slice(),
+    net_wm_state: b"_NET_WM_STATE".as_slice(),
+    net_wm_state_fullscreen: b"_NET_WM_STATE_FULLSCREEN".as_slice(),
+    utf8_string: b"UTF8_STRING".as_slice(),
+    net_workarea: b"_NET_WORKAREA".as_slice(),
+    net_current_desktop: b"_NET_CURRENT_DESKTOP".as_slice(),
+    net_supported: b"_NET_SUPPORTED".as_slice(),
+    net_wm_fullscreen_monitors: b"_NET_WM_FULLSCREEN_MONITORS".as_slice(),
+}}
 
 pub struct Display {
-    xcb: &'static Xcb,
-    connection: *mut c_void,
-    xlib: Option<(&'static Xlib, *mut c_void)>,
+    xcb: XCBConnection,
+    xlib: Option<XlibDisplay>,
     root: u32,
-    root_visual: u32,
-    black_pixel: u32,
-    width: u16,
-    height: u16,
+    screen: usize,
     atoms: Atoms,
     target: Option<(Monitor, u32)>,
     fullscreen_window: std::sync::atomic::AtomicU32,
@@ -896,133 +233,64 @@ unsafe impl Send for Display {}
 // SAFETY: as above.
 unsafe impl Sync for Display {}
 
-impl Drop for Display {
-    fn drop(&mut self) {
-        // SAFETY: the connection this display owns, used by nothing once it is dropped.
-        match self.xlib {
-            Some((xlib, display)) => unsafe {
-                (xlib.close_display)(display);
-            },
-            None => unsafe { (self.xcb.disconnect)(self.connection) },
-        }
-    }
+fn disconnected() -> String {
+    format!(
+        "cannot connect to the X server ({:?})",
+        std::env::var_os("DISPLAY")
+    )
 }
 
 impl Display {
     pub fn open() -> Result<Self, String> {
-        let mut display = match xlib() {
-            Some(xlib) => Self::through_xlib(xlib)?,
+        let mut display = match libraries() {
+            Some((api, bridge)) => unsafe {
+                load_libxcb().map_err(|e| e.to_string())?;
+                (api.XInitThreads)();
+                (api.XSetErrorHandler)(Some(refused));
+                (api.XSetIOErrorHandler)(Some(lost));
+                let display = (api.XOpenDisplay)(std::ptr::null());
+                if display.is_null() {
+                    return Err(disconnected());
+                }
+                let owner = XlibDisplay { api, display };
+                let connection = (bridge.XGetXCBConnection)(display);
+                if connection.is_null() {
+                    return Err(disconnected());
+                }
+                let xcb = XCBConnection::from_raw_xcb_connection(connection, false)
+                    .map_err(|_| disconnected())?;
+                let mut opened = Self::on(xcb, (api.XDefaultScreen)(display) as usize)?;
+                opened.xlib = Some(owner);
+                opened
+            },
             None => Self::connect()?,
         };
         display.target = display.choose_target();
         Ok(display)
     }
 
-    fn through_xlib(xlib: &'static Xlib) -> Result<Self, String> {
-        let xcb = xcb()?;
-        unsafe {
-            (xlib.init_threads)();
-            (xlib.set_error_handler)(Some(refused));
-            (xlib.set_io_error_handler)(Some(lost));
-            let display = (xlib.open_display)(std::ptr::null());
-            if display.is_null() {
-                return Err(format!(
-                    "cannot connect to the X server ({:?})",
-                    std::env::var_os("DISPLAY")
-                ));
-            }
-            let connection = (xlib.xcb_connection)(display);
-            match Self::on(xcb, connection, (xlib.default_screen)(display)) {
-                Ok(mut opened) => {
-                    opened.xlib = Some((xlib, display));
-                    Ok(opened)
-                }
-                Err(error) => {
-                    (xlib.close_display)(display);
-                    Err(error)
-                }
-            }
-        }
-    }
-
-    /// A connection that places no windows, so it neither picks nor logs a fullscreen monitor.
     pub fn connect() -> Result<Self, String> {
-        let xcb = xcb()?;
-        let mut screen_number = 0;
-        // SAFETY: a null name means `$DISPLAY`.
-        let connection = unsafe { (xcb.connect)(std::ptr::null(), &mut screen_number) };
-        let opened = Self::on(xcb, connection, screen_number);
-        if opened.is_err() {
-            // SAFETY: frees the connection, failed or not, as xcb.h asks.
-            unsafe { (xcb.disconnect)(connection) };
-        }
-        opened
+        load_libxcb().map_err(|e| e.to_string())?;
+        let (xcb, screen) = XCBConnection::connect(None).map_err(|_| disconnected())?;
+        Self::on(xcb, screen)
     }
 
-    fn on(
-        xcb: &'static Xcb,
-        connection: *mut c_void,
-        screen_number: c_int,
-    ) -> Result<Self, String> {
-        // SAFETY: `xcb_connect` never returns null; an error is reported here.
-        if unsafe { (xcb.connection_has_error)(connection) } != 0 {
-            return Err(format!(
-                "cannot connect to the X server ({:?})",
-                std::env::var_os("DISPLAY")
-            ));
-        }
-        // SAFETY: a live connection's setup and its screen list, walked
-        // while `rem` says a screen is left.
-        let screen = unsafe {
-            let mut it = (xcb.setup_roots_iterator)((xcb.get_setup)(connection));
-            for _ in 0..screen_number {
-                if it.rem <= 0 {
-                    break;
-                }
-                (xcb.screen_next)(&mut it);
-            }
-            if it.rem <= 0 || it.data.is_null() {
-                return Err(format!("the X server has no screen {screen_number}"));
-            }
-            &*it.data
-        };
-        let intern = |name: &str| -> Result<u32, String> {
-            // SAFETY: a live connection; the reply is malloc'd and freed here.
-            unsafe {
-                let cookie =
-                    (xcb.intern_atom)(connection, 0, name.len() as u16, name.as_ptr().cast());
-                let reply = (xcb.intern_atom_reply)(connection, cookie, std::ptr::null_mut());
-                if reply.is_null() {
-                    return Err(format!("the X server refused the atom {name}"));
-                }
-                let atom = (*reply).atom;
-                libc::free(reply.cast());
-                Ok(atom)
-            }
-        };
-        let atoms = Atoms {
-            wm_protocols: intern("WM_PROTOCOLS")?,
-            wm_delete_window: intern("WM_DELETE_WINDOW")?,
-            net_wm_name: intern("_NET_WM_NAME")?,
-            net_wm_pid: intern("_NET_WM_PID")?,
-            net_wm_icon: intern("_NET_WM_ICON")?,
-            net_wm_state: intern("_NET_WM_STATE")?,
-            net_wm_state_fullscreen: intern("_NET_WM_STATE_FULLSCREEN")?,
-            utf8_string: intern("UTF8_STRING")?,
-            net_workarea: intern("_NET_WORKAREA")?,
-            net_current_desktop: intern("_NET_CURRENT_DESKTOP")?,
-            net_supported: intern("_NET_SUPPORTED")?,
-            net_wm_fullscreen_monitors: intern("_NET_WM_FULLSCREEN_MONITORS")?,
-        };
+    fn on(xcb: XCBConnection, screen: usize) -> Result<Self, String> {
+        let root = xcb
+            .setup()
+            .roots
+            .get(screen)
+            .ok_or_else(|| format!("the X server has no screen {screen}"))?
+            .root;
+        let atoms = Atoms::new(&xcb)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             xcb,
-            connection,
             xlib: None,
-            root: screen.root,
-            root_visual: screen.root_visual,
-            black_pixel: screen.black_pixel,
-            width: screen.width_in_pixels,
-            height: screen.height_in_pixels,
+            root,
+            screen,
             atoms,
             target: None,
             fullscreen_window: std::sync::atomic::AtomicU32::new(0),
@@ -1058,12 +326,11 @@ impl Display {
             .collect::<Vec<_>>()
             .join(", ");
         let pointer = if wanted.is_none() {
-            // SAFETY: `self.connection` and `self.root` are live X11 handles.
-            unsafe {
-                let cookie = (self.xcb.query_pointer)(self.connection, self.root);
-                self.reply(cookie, self.xcb.query_pointer_reply)
-            }
-            .map(|r| (r.root_x, r.root_y))
+            self.xcb
+                .query_pointer(self.root)
+                .ok()
+                .and_then(|r| r.reply().ok())
+                .map(|r| (r.root_x, r.root_y))
         } else {
             None
         };
@@ -1094,25 +361,31 @@ impl Display {
     }
 
     fn wm_supports(&self, atom: u32) -> bool {
-        // SAFETY: a request on a live connection, and its own reply.
-        let reply = unsafe {
-            let cookie = (self.xcb.get_property)(
-                self.connection,
-                0,
+        self.xcb
+            .get_property(
+                false,
                 self.root,
                 self.atoms.net_supported,
-                ATOM_ATOM,
+                AtomEnum::ATOM,
                 0,
                 4096,
-            );
-            self.raw_reply(cookie, self.xcb.get_property_reply)
-        };
-        reply.is_some_and(|r| atoms_in(&r).contains(&atom))
+            )
+            .ok()
+            .and_then(|r| r.reply().ok())
+            .is_some_and(|r| r.value32().is_some_and(|mut it| it.any(|v| v == atom)))
     }
 
-    /// (`_NET_WM_FULLSCREEN_MONITORS`), where it says it supports that. The index is RandR's:
-    /// Xorg's Xinerama, whose indices the request takes, answers from the same monitor list in
-    /// the same order.
+    fn wm_request(&self, window: u32, kind: u32, data: [u32; 5]) {
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let _ = self.xcb.send_event(
+            false,
+            self.root,
+            mask,
+            x::ClientMessageEvent::new(32, window, kind, data),
+        );
+        let _ = self.xcb.flush();
+    }
+
     fn fullscreen_on_target(&self, window: u32) {
         let Some((_, index)) = self.target else {
             return;
@@ -1125,19 +398,7 @@ impl Display {
             );
             return;
         }
-        let event = fullscreen_monitors_message(kind, window, index);
-        // SAFETY: a 32-byte ClientMessage to the root window with SubstructureRedirect |
-        // SubstructureNotify, as EWMH asks.
-        unsafe {
-            (self.xcb.send_event)(
-                self.connection,
-                0,
-                self.root,
-                SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
-                (&raw const event).cast(),
-            );
-            (self.xcb.flush)(self.connection);
-        }
+        self.wm_request(window, kind, [index, index, index, index, 1]);
         tracing::info!(
             index,
             "native X11 window: full screen kept on the target monitor"
@@ -1145,65 +406,79 @@ impl Display {
     }
 
     fn atom_name(&self, atom: u32) -> Option<String> {
-        // SAFETY: a request on a live connection and its own reply: 32 bytes with the name's
-        // length at 8, then the name.
-        let reply = unsafe {
-            let cookie = (self.xcb.get_atom_name)(self.connection, atom);
-            self.raw_reply(cookie, self.xcb.get_atom_name_reply)?
-        };
-        let len = usize::from(u16::from_ne_bytes(reply.get(8..10)?.try_into().ok()?));
-        Some(String::from_utf8_lossy(reply.get(32..32 + len)?).into_owned())
+        let name = self.xcb.get_atom_name(atom).ok()?.reply().ok()?.name;
+        Some(String::from_utf8_lossy(&name).into_owned())
     }
 
     pub fn connection(&self) -> *mut c_void {
-        self.connection
+        self.xcb.get_raw_xcb_connection()
+    }
+
+    fn screen(&self) -> &x::Screen {
+        &self.xcb.setup().roots[self.screen]
     }
 
     pub fn screen_size(&self) -> (u16, u16) {
-        self.target.map_or((self.width, self.height), |(m, _)| {
-            (
-                m.width.clamp(1, i32::from(u16::MAX)) as u16,
-                m.height.clamp(1, i32::from(u16::MAX)) as u16,
-            )
-        })
+        let s = self.screen();
+        self.target
+            .map_or((s.width_in_pixels, s.height_in_pixels), |(m, _)| {
+                (
+                    m.width.clamp(1, u16::MAX.into()) as u16,
+                    m.height.clamp(1, u16::MAX.into()) as u16,
+                )
+            })
     }
 
-    /// A window never mapped, for `f` to ask a Vulkan surface of it what it offers; gone once `f` returns.
-    pub fn with_bare_window<R>(&self, f: impl FnOnce(u32) -> R) -> Result<R, String> {
-        let xcb = self.xcb;
-        let c = self.connection;
-        // SAFETY: requests on a live connection; no value list is read with a mask of 0.
-        let window = unsafe {
-            let window = (xcb.generate_id)(c);
-            let cookie = (xcb.create_window_checked)(
-                c,
-                0,
-                window,
-                self.root,
-                0,
-                0,
-                1,
-                1,
-                0,
-                WINDOW_CLASS_INPUT_OUTPUT,
-                self.root_visual,
-                0,
-                std::ptr::null(),
-            );
-            let error = (xcb.request_check)(c, cookie);
-            if !error.is_null() {
-                let code = (*error)[1];
-                libc::free(error.cast());
-                return Err(format!("the X server refused the probe window (error {code})"));
-            }
-            window
+    fn window(
+        &self,
+        position: (i16, i16),
+        size: (u16, u16),
+        class: x::WindowClass,
+        props: &x::CreateWindowAux,
+    ) -> Result<u32, String> {
+        let id = self.xcb.generate_id().map_err(|e| e.to_string())?;
+        let visual = if class == x::WindowClass::INPUT_ONLY {
+            0
+        } else {
+            self.screen().root_visual
         };
-        let result = f(window);
-        // SAFETY: `window` was made above and nothing else holds it once `f` has returned.
-        unsafe {
-            (xcb.destroy_window)(c, window);
-            (xcb.flush)(c);
-        }
+        self.xcb
+            .create_window(
+                0, id, self.root, position.0, position.1, size.0, size.1, 0, class, visual, props,
+            )
+            .map_err(|e| e.to_string())?
+            .check()
+            .map_err(|e| format!("the X server refused the window ({e})"))?;
+        Ok(id)
+    }
+
+    fn identify(&self, id: u32) {
+        let _ = self.xcb.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"pengvin-title\0pengvin-title\0",
+        );
+        let _ = self.xcb.change_property32(
+            PropMode::REPLACE,
+            id,
+            self.atoms.net_wm_pid,
+            AtomEnum::CARDINAL,
+            &[std::process::id()],
+        );
+    }
+
+    pub fn with_bare_window<R>(&self, f: impl FnOnce(u32) -> R) -> Result<R, String> {
+        let id = self.window(
+            (0, 0),
+            (1, 1),
+            x::WindowClass::INPUT_OUTPUT,
+            &x::CreateWindowAux::new(),
+        )?;
+        let result = f(id);
+        let _ = self.xcb.destroy_window(id);
+        let _ = self.xcb.flush();
         Ok(result)
     }
 
@@ -1214,300 +489,187 @@ impl Display {
         name: &str,
         fullscreen: bool,
     ) -> Result<u32, String> {
-        let xcb = self.xcb;
-        let c = self.connection;
-        // SAFETY: requests on a live connection; every pointer outlives its call.
-        unsafe {
-            let window = (xcb.generate_id)(c);
-            let values = [
-                self.black_pixel,
-                KEY_PRESS_MASK
-                    | KEY_RELEASE_MASK
-                    | BUTTON_PRESS_MASK
-                    | BUTTON_RELEASE_MASK
-                    | FOCUS_CHANGE_MASK,
-            ];
-            let (x, y) = match &self.target {
-                Some((monitor, _)) => place_on(monitor, width, height),
-                None => (
-                    (self.width.saturating_sub(width) / 2) as i16,
-                    (self.height.saturating_sub(height) / 2) as i16,
-                ),
-            };
-            let cookie = (xcb.create_window_checked)(
-                c,
-                0,
-                window,
-                self.root,
-                x,
-                y,
-                width,
-                height,
-                0,
-                WINDOW_CLASS_INPUT_OUTPUT,
-                self.root_visual,
-                CW_BACK_PIXEL | CW_EVENT_MASK,
-                values.as_ptr().cast(),
+        let screen = self.screen();
+        let (x, y) = match &self.target {
+            Some((m, _)) => place_on(m, width, height),
+            None => (
+                (screen.width_in_pixels.saturating_sub(width) / 2) as i16,
+                (screen.height_in_pixels.saturating_sub(height) / 2) as i16,
+            ),
+        };
+        let events = EventMask::KEY_PRESS
+            | EventMask::KEY_RELEASE
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::FOCUS_CHANGE;
+        let attrs = x::CreateWindowAux::new()
+            .background_pixel(screen.black_pixel)
+            .event_mask(events);
+        let id = self.window(
+            (x, y),
+            (width, height),
+            x::WindowClass::INPUT_OUTPUT,
+            &attrs,
+        )?;
+        let c = &self.xcb;
+        let a = &self.atoms;
+        let _ = c.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            name.as_bytes(),
+        );
+        let _ = c.change_property8(
+            PropMode::REPLACE,
+            id,
+            a.net_wm_name,
+            a.utf8_string,
+            name.as_bytes(),
+        );
+        self.identify(id);
+        let icon = crate::window::icon_cardinals();
+        if !icon.is_empty() {
+            let _ = c.change_property32(
+                PropMode::REPLACE,
+                id,
+                a.net_wm_icon,
+                AtomEnum::CARDINAL,
+                &icon,
             );
-            let error = (xcb.request_check)(c, cookie);
-            if !error.is_null() {
-                let code = (*error)[1];
-                libc::free(error.cast());
-                return Err(format!("the X server refused the window (error {code})"));
-            }
-            let property =
-                |property: u32, kind: u32, format: u8, len: usize, data: *const c_void| {
-                    (xcb.change_property)(
-                        c,
-                        PROP_MODE_REPLACE,
-                        window,
-                        property,
-                        kind,
-                        format,
-                        len as u32,
-                        data,
-                    );
-                };
-            property(
-                ATOM_WM_NAME,
-                ATOM_STRING,
-                8,
-                name.len(),
-                name.as_ptr().cast(),
-            );
-            property(
-                self.atoms.net_wm_name,
-                self.atoms.utf8_string,
-                8,
-                name.len(),
-                name.as_ptr().cast(),
-            );
-            let class = b"pengvin-title\0pengvin-title\0";
-            property(
-                ATOM_WM_CLASS,
-                ATOM_STRING,
-                8,
-                class.len(),
-                class.as_ptr().cast(),
-            );
-            let pid = std::process::id();
-            property(
-                self.atoms.net_wm_pid,
-                ATOM_CARDINAL,
-                32,
-                1,
-                (&raw const pid).cast(),
-            );
-            let icon = crate::window::icon_cardinals();
-            if !icon.is_empty() {
-                property(
-                    self.atoms.net_wm_icon,
-                    ATOM_CARDINAL,
-                    32,
-                    icon.len(),
-                    icon.as_ptr().cast(),
-                );
-            }
-            let protocols = [self.atoms.wm_delete_window];
-            property(
-                self.atoms.wm_protocols,
-                ATOM_ATOM,
-                32,
-                1,
-                protocols.as_ptr().cast(),
-            );
-            if fullscreen && self.target.is_some() {
-                let size_hints = normal_hints_at(i32::from(x), i32::from(y), width, height);
-                property(
-                    ATOM_WM_NORMAL_HINTS,
-                    ATOM_WM_SIZE_HINTS,
-                    32,
-                    size_hints.len(),
-                    size_hints.as_ptr().cast(),
-                );
-            }
-            if fullscreen {
-                self.fullscreen_window
-                    .store(window, std::sync::atomic::Ordering::Relaxed);
-                let state = [self.atoms.net_wm_state_fullscreen];
-                property(
-                    self.atoms.net_wm_state,
-                    ATOM_ATOM,
-                    32,
-                    1,
-                    state.as_ptr().cast(),
-                );
-            }
-            (xcb.flush)(c);
-            Ok(window)
         }
+        let _ = c.change_property32(
+            PropMode::REPLACE,
+            id,
+            a.wm_protocols,
+            AtomEnum::ATOM,
+            &[a.wm_delete_window],
+        );
+        if fullscreen {
+            if self.target.is_some() {
+                let hints = normal_hints_at(x.into(), y.into(), width, height);
+                let _ = c.change_property32(
+                    PropMode::REPLACE,
+                    id,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+            }
+            self.fullscreen_window.store(id, Ordering::Relaxed);
+            let _ = c.change_property32(
+                PropMode::REPLACE,
+                id,
+                a.net_wm_state,
+                AtomEnum::ATOM,
+                &[a.net_wm_state_fullscreen],
+            );
+        }
+        c.flush().map_err(|e| e.to_string())?;
+        Ok(id)
     }
 
     pub fn map(&self, window: u32) {
-        // SAFETY: a request on a live connection.
-        unsafe {
-            (self.xcb.map_window)(self.connection, window);
-            (self.xcb.flush)(self.connection);
-        }
-        let full_screen = self
-            .fullscreen_window
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if window != 0 && window == full_screen {
+        let _ = self.xcb.map_window(window);
+        let _ = self.xcb.flush();
+        if window != 0 && window == self.fullscreen_window.load(Ordering::Relaxed) {
             self.fullscreen_on_target(window);
         }
     }
 
     pub fn request_close(&self, window: u32) {
-        let event = ClientMessage {
-            response_type: CLIENT_MESSAGE,
-            format: 32,
-            sequence: 0,
+        let event = x::ClientMessageEvent::new(
+            32,
             window,
-            kind: self.atoms.wm_protocols,
-            data32: [self.atoms.wm_delete_window, 0, 0, 0, 0],
-        };
-        // SAFETY: a 32-byte event; an empty mask sends it to the window's creator (us).
-        unsafe {
-            (self.xcb.send_event)(self.connection, 0, window, 0, (&raw const event).cast());
-            (self.xcb.flush)(self.connection);
-        }
+            self.atoms.wm_protocols,
+            [self.atoms.wm_delete_window, 0, 0, 0, 0],
+        );
+        let _ = self
+            .xcb
+            .send_event(false, window, EventMask::NO_EVENT, event);
+        let _ = self.xcb.flush();
     }
 
     pub fn set_fullscreen(&self, window: u32, fullscreen: bool) {
-        const NET_WM_STATE_REMOVE: u32 = 0;
-        const NET_WM_STATE_ADD: u32 = 1;
-        self.send_fullscreen_state(window, if fullscreen { NET_WM_STATE_ADD } else { NET_WM_STATE_REMOVE });
-    }
-
-    fn send_fullscreen_state(&self, window: u32, action: u32) {
-        let event = ClientMessage {
-            response_type: CLIENT_MESSAGE,
-            format: 32,
-            sequence: 0,
+        self.wm_request(
             window,
-            kind: self.atoms.net_wm_state,
-            data32: [
-                action,
+            self.atoms.net_wm_state,
+            [
+                u32::from(fullscreen),
                 self.atoms.net_wm_state_fullscreen,
                 0,
                 1,
                 0,
             ],
-        };
-        // SAFETY: a 32-byte ClientMessage to the root window with SubstructureRedirect | SubstructureNotify.
-        unsafe {
-            (self.xcb.send_event)(
-                self.connection,
-                0,
-                self.root,
-                SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
-                (&raw const event).cast(),
-            );
-            (self.xcb.flush)(self.connection);
-        }
-    }
-
-    /// A request's reply, malloc'd by libxcb, copied out and freed; `None`
-    /// when the server sent an error instead (freed too) or the connection is lost.
-    /// # Safety
-    /// `reply` is the `xcb_*_reply` of `cookie`'s request and returns a `T`.
-    unsafe fn reply<T>(
-        &self,
-        cookie: Cookie,
-        reply: unsafe extern "C" fn(*mut c_void, Cookie, *mut *mut RawEvent) -> *mut T,
-    ) -> Option<T> {
-        let mut error = std::ptr::null_mut();
-        // SAFETY: the caller's contract; both pointers are malloc'd or null.
-        unsafe {
-            let r = reply(self.connection, cookie, &mut error);
-            if !error.is_null() {
-                libc::free(error.cast());
-            }
-            if r.is_null() {
-                return None;
-            }
-            let value = std::ptr::read(r);
-            libc::free(r.cast());
-            Some(value)
-        }
-    }
-
-    /// # Safety
-    /// `cookie` is a request `reply` answers, on this connection.
-    unsafe fn raw_reply(&self, cookie: Cookie, reply: RawReply) -> Option<Vec<u8>> {
-        let mut error = std::ptr::null_mut();
-        // SAFETY: the caller's contract; both pointers are malloc'd or null, and a reply is 32
-        // bytes and `length` words more.
-        unsafe {
-            let r = reply(self.connection, cookie, &mut error);
-            libc::free(error.cast());
-            if r.is_null() {
-                return None;
-            }
-            let length = r.add(4).cast::<u32>().read_unaligned() as usize;
-            let bytes = std::slice::from_raw_parts(r, 32 + 4 * length).to_vec();
-            libc::free(r.cast());
-            Some(bytes)
-        }
+        );
     }
 
     pub fn size(&self, window: u32) -> Option<(u16, u16)> {
-        // SAFETY: a request on a live connection, and its own reply.
-        unsafe {
-            let cookie = (self.xcb.get_geometry)(self.connection, window);
-            self.reply(cookie, self.xcb.get_geometry_reply).map(|g| (g.width, g.height))
-        }
+        let g = self.xcb.get_geometry(window).ok()?.reply().ok()?;
+        Some((g.width, g.height))
     }
 
     pub fn to_root(&self, window: u32, x: i16, y: i16) -> Option<(i32, i32)> {
-        // SAFETY: a request on a live connection, and its own reply.
-        unsafe {
-            let cookie = (self.xcb.translate_coordinates)(self.connection, window, self.root, x, y);
-            self.reply(cookie, self.xcb.translate_coordinates_reply)
-                .filter(|r| r.same_screen != 0)
-                .map(|r| (i32::from(r.dst_x), i32::from(r.dst_y)))
-        }
+        let r = self
+            .xcb
+            .translate_coordinates(window, self.root, x, y)
+            .ok()?
+            .reply()
+            .ok()?;
+        r.same_screen.then(|| (r.dst_x.into(), r.dst_y.into()))
     }
 
     pub fn monitors(&self) -> Option<Vec<Monitor>> {
-        let randr = randr()?;
-        // SAFETY: requests on a live connection, and their own replies; the extension is asked
-        // for only once the server says it has it, as libxcb would close the connection.
-        unsafe {
-            let extension = (self.xcb.get_extension_data)(self.connection, randr.id);
-            if extension.is_null() || (*extension).present == 0 {
-                return None;
-            }
-            let cookie = (randr.query_version)(self.connection, 1, 5);
-            let version = self.reply(cookie, randr.query_version_reply)?;
-            if (version.major_version, version.minor_version) < (1, 5) {
-                return None;
-            }
-            let cookie = (randr.get_monitors)(self.connection, self.root, 1);
-            Some(monitors_in(&self.raw_reply(cookie, randr.get_monitors_reply)?))
+        let v = randr::query_version(&self.xcb, 1, 5).ok()?.reply().ok()?;
+        if (v.major_version, v.minor_version) < (1, 5) {
+            return None;
         }
+        let monitors = randr::get_monitors(&self.xcb, self.root, true)
+            .ok()?
+            .reply()
+            .ok()?
+            .monitors;
+        Some(
+            monitors
+                .into_iter()
+                .map(|m| Monitor {
+                    name: m.name,
+                    primary: m.primary,
+                    x: m.x.into(),
+                    y: m.y.into(),
+                    width: m.width.into(),
+                    height: m.height.into(),
+                })
+                .collect(),
+        )
     }
 
     pub fn work_area(&self) -> Option<[i32; 4]> {
-        let cardinals = |property: u32, offset: u32, words: u32| {
-            // SAFETY: a request on a live connection, and its own reply.
-            let reply = unsafe {
-                let cookie = (self.xcb.get_property)(self.connection, 0, self.root, property, ATOM_CARDINAL, offset, words);
-                self.raw_reply(cookie, self.xcb.get_property_reply)?
-            };
-            let items = u32::from_ne_bytes(reply.get(16..20)?.try_into().ok()?);
-            (reply[1] == 32 && items == words).then(|| {
-                reply[32..32 + 4 * words as usize].chunks(4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()) as i32).collect::<Vec<_>>()
-            })
+        let read = |atom: u32, offset: u32, len: u32| {
+            let reply = self
+                .xcb
+                .get_property(false, self.root, atom, AtomEnum::CARDINAL, offset, len)
+                .ok()?
+                .reply()
+                .ok()?;
+            (reply.value_len == len && reply.format == 32).then_some(reply)
         };
-        let desktop = cardinals(self.atoms.net_current_desktop, 0, 1)?[0] as u32;
-        cardinals(self.atoms.net_workarea, 4 * desktop, 4)?.try_into().ok()
+        let desktop = read(self.atoms.net_current_desktop, 0, 1)?
+            .value32()?
+            .next()?;
+        let result = read(self.atoms.net_workarea, desktop.checked_mul(4)?, 4)?;
+        let mut values = result.value32()?;
+        Some([
+            values.next()? as i32,
+            values.next()? as i32,
+            values.next()? as i32,
+            values.next()? as i32,
+        ])
     }
 
-    /// A physical gameplay key translated using the current server layout.
     pub fn key_character(&self, vk: u8) -> Option<u32> {
         // SAFETY: this display owns a live, thread-safe XCB connection.
-        unsafe { crate::keyboard_layout::x11_character(self.connection, vk) }
+        unsafe { crate::keyboard_layout::x11_character(self.connection(), vk) }
     }
 
     /// The keyboard: bit `k % 8` of byte `k / 8` is set while key code `k` is down
@@ -1538,30 +700,22 @@ impl Display {
         let cache_enabled = keymap_cache_enabled();
         if cache_enabled {
             let cache = self.keymap_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((keys, at)) = &*cache && at.elapsed() < TTL {
+            if let Some((keys, at)) = &*cache
+                && at.elapsed() < TTL
+            {
                 return Some(*keys);
             }
         }
-        // SAFETY: a request on a live connection, and its own reply.
-        let keys = unsafe {
-            let cookie = (self.xcb.query_keymap)(self.connection);
-            self.reply(cookie, self.xcb.query_keymap_reply)
-                .map(|r| r.keys)
-        };
-        if cache_enabled && let Some(keys) = keys {
+        let keys = self.xcb.query_keymap().ok()?.reply().ok()?.keys;
+        if cache_enabled {
             *self.keymap_cache.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((keys, std::time::Instant::now()));
         }
-        keys
+        Some(keys)
     }
 
     pub fn focus(&self) -> Option<u32> {
-        // SAFETY: a request on a live connection, and its own reply.
-        unsafe {
-            let cookie = (self.xcb.get_input_focus)(self.connection);
-            self.reply(cookie, self.xcb.get_input_focus_reply)
-                .map(|r| r.focus)
-        }
+        Some(self.xcb.get_input_focus().ok()?.reply().ok()?.focus)
     }
 
     /// An invisible window that only takes the X11 input focus: 1x1 off screen, input-only and
@@ -1569,94 +723,25 @@ impl Display {
     /// `WM_CLASS` and this process's `_NET_WM_PID`. Steam reads the game it routes Steam Input to
     /// from the focused X11 window's process; see [`crate::steam_focus`].
     pub fn create_focus_target(&self) -> Result<u32, String> {
-        let xcb = self.xcb;
-        let c = self.connection;
-        // SAFETY: requests on a live connection; every pointer outlives its call.
-        unsafe {
-            let window = (xcb.generate_id)(c);
-            let values = [1u32];
-            let cookie = (xcb.create_window_checked)(
-                c,
-                0,
-                window,
-                self.root,
-                -1,
-                -1,
-                1,
-                1,
-                0,
-                WINDOW_CLASS_INPUT_ONLY,
-                0,
-                CW_OVERRIDE_REDIRECT,
-                values.as_ptr().cast(),
-            );
-            let error = (xcb.request_check)(c, cookie);
-            if !error.is_null() {
-                let code = (*error)[1];
-                libc::free(error.cast());
-                return Err(format!("the X server refused the focus window (error {code})"));
-            }
-            if self.has_error() {
-                return Err("lost the X server".into());
-            }
-            let class = b"pengvin-title\0pengvin-title\0";
-            (xcb.change_property)(
-                c,
-                PROP_MODE_REPLACE,
-                window,
-                ATOM_WM_CLASS,
-                ATOM_STRING,
-                8,
-                class.len() as u32,
-                class.as_ptr().cast(),
-            );
-            let pid = std::process::id();
-            (xcb.change_property)(
-                c,
-                PROP_MODE_REPLACE,
-                window,
-                self.atoms.net_wm_pid,
-                ATOM_CARDINAL,
-                32,
-                1,
-                (&raw const pid).cast(),
-            );
-            (xcb.map_window)(c, window);
-            (xcb.flush)(c);
-            Ok(window)
-        }
+        let attrs = x::CreateWindowAux::new().override_redirect(1);
+        let window = self.window((-1, -1), (1, 1), x::WindowClass::INPUT_ONLY, &attrs)?;
+        self.identify(window);
+        self.map(window);
+        Ok(window)
     }
 
-    /// Gives `window` the X11 input focus; false when the server refused it (the window is
-    /// gone, or not viewable yet).
     pub fn set_focus(&self, window: u32) -> bool {
-        // SAFETY: a request on a live connection; its error, if any, is freed here.
-        unsafe {
-            // If the window goes away with the focus on it (the title ended), the window under
-            // the pointer gets it, as after `release_focus`.
-            let cookie = (self.xcb.set_input_focus_checked)(
-                self.connection,
-                REVERT_TO_POINTER_ROOT,
-                window,
-                0,
-            );
-            let error = (self.xcb.request_check)(self.connection, cookie);
-            // A lost connection answers no request and reports no error either.
-            let accepted = error.is_null() && !self.has_error();
-            libc::free(error.cast());
-            accepted
-        }
+        self.xcb
+            .set_input_focus(x::InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)
+            .is_ok_and(|c| c.check().is_ok())
     }
 
-    /// The connection is gone (the X server ended or broke it); every request now fails.
     pub fn has_error(&self) -> bool {
-        // SAFETY: a connection this display owns.
-        unsafe { (self.xcb.connection_has_error)(self.connection) != 0 }
+        self.xcb.has_error().is_some()
     }
 
-    /// Hands the X11 input focus back to whichever window the pointer is over.
     pub fn release_focus(&self) {
-        self.set_focus(POINTER_ROOT);
+        self.set_focus(x::InputFocus::POINTER_ROOT.into());
     }
 
     /// Whether `focus` is a window some X11 client shows, such as the Steam client, as opposed
@@ -1664,237 +749,188 @@ impl Display {
     /// while a Wayland window has the keyboard. A window that vanished counts as shown, so a
     /// race never takes the focus from a real one.
     pub fn focus_is_on_app(&self, focus: u32) -> bool {
-        if focus == 0 || focus == POINTER_ROOT || focus == self.root {
+        if focus == 0 || focus == u32::from(x::InputFocus::POINTER_ROOT) || focus == self.root {
             return false;
         }
         let mut top = focus;
         for _ in 0..64 {
-            // SAFETY: a request on a live connection, and its own reply.
-            let tree = unsafe {
-                let cookie = (self.xcb.query_tree)(self.connection, top);
-                self.reply(cookie, self.xcb.query_tree_reply)
+            let Some(tree) = self.xcb.query_tree(top).ok().and_then(|r| r.reply().ok()) else {
+                return true;
             };
-            let Some(tree) = tree else { return true };
             if tree.parent == self.root || tree.parent == 0 {
                 break;
             }
             top = tree.parent;
         }
-        // SAFETY: a request on a live connection, and its own reply.
-        let attributes = unsafe {
-            let cookie = (self.xcb.get_window_attributes)(self.connection, top);
-            self.reply(cookie, self.xcb.get_window_attributes_reply)
-        };
-        attributes.is_none_or(|a| a.override_redirect == 0)
+        self.xcb
+            .get_window_attributes(top)
+            .ok()
+            .and_then(|r| r.reply().ok())
+            .is_none_or(|a| !a.override_redirect)
     }
 
     pub fn pointer(&self, window: u32) -> Option<Pointer> {
-        // SAFETY: requests on a live connection, and their own replies.
-        unsafe {
-            let geometry = (self.xcb.get_geometry)(self.connection, window);
-            let pointer = (self.xcb.query_pointer)(self.connection, window);
-            let geometry = self.reply(geometry, self.xcb.get_geometry_reply);
-            let pointer = self.reply(pointer, self.xcb.query_pointer_reply);
-            let (geometry, pointer) = (geometry?, pointer?);
-            Some(Pointer {
-                x: i32::from(pointer.win_x),
-                y: i32::from(pointer.win_y),
-                width: i32::from(geometry.width),
-                height: i32::from(geometry.height),
-                buttons: [BUTTON_1, BUTTON_3, BUTTON_2].map(|b| pointer.mask & b != 0),
-                side: [false; 2],
-                same_screen: pointer.same_screen != 0,
-            })
-        }
+        let geometry = self.xcb.get_geometry(window).ok()?;
+        let pointer = self.xcb.query_pointer(window).ok()?;
+        let geometry = geometry.reply().ok()?;
+        let pointer = pointer.reply().ok()?;
+        use x::KeyButMask as Button;
+        Some(Pointer {
+            x: pointer.win_x.into(),
+            y: pointer.win_y.into(),
+            width: geometry.width.into(),
+            height: geometry.height.into(),
+            buttons: [Button::BUTTON1, Button::BUTTON3, Button::BUTTON2]
+                .map(|b| pointer.mask.contains(b)),
+            side: [false; 2],
+            same_screen: pointer.same_screen,
+        })
     }
 
     pub fn warp_pointer(&self, window: u32, x: i16, y: i16) {
-        // SAFETY: requests on a live connection.
-        unsafe {
-            (self.xcb.warp_pointer)(self.connection, 0, window, 0, 0, 0, 0, x, y);
-            (self.xcb.flush)(self.connection);
-        }
+        let _ = self.xcb.warp_pointer(x11rb::NONE, window, 0, 0, 0, 0, x, y);
+        let _ = self.xcb.flush();
     }
 
     pub fn hide_cursor(&self, window: u32, hidden: bool) {
-        let cursor = if hidden { self.blank_cursor() } else { 0 };
-        // SAFETY: requests on a live connection; `values` outlives the call.
-        unsafe {
-            let values = [cursor];
-            (self.xcb.change_window_attributes)(
-                self.connection,
-                window,
-                CW_CURSOR,
-                values.as_ptr().cast(),
-            );
-            (self.xcb.flush)(self.connection);
-        }
+        let cursor = if hidden {
+            self.blank_cursor().unwrap_or(0)
+        } else {
+            0
+        };
+        let _ = self
+            .xcb
+            .change_window_attributes(window, &x::ChangeWindowAttributesAux::new().cursor(cursor));
+        let _ = self.xcb.flush();
     }
 
-    fn blank_cursor(&self) -> u32 {
+    fn blank_cursor(&self) -> Option<u32> {
         let mut blank = self.blank.lock().unwrap_or_else(|e| e.into_inner());
-        if *blank != 0 {
-            return *blank;
-        }
-        let xcb = self.xcb;
-        let c = self.connection;
-        // SAFETY: requests on a live connection; every pointer outlives its call.
-        unsafe {
-            let pixmap = (xcb.generate_id)(c);
-            (xcb.create_pixmap)(c, 1, pixmap, self.root, 1, 1);
-            let gc = (xcb.generate_id)(c);
-            let zero = [0u32];
-            (xcb.create_gc)(c, gc, pixmap, GC_FOREGROUND, zero.as_ptr().cast());
-            let all = Rectangle {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            };
-            (xcb.poly_fill_rectangle)(c, pixmap, gc, 1, &all);
-            (xcb.free_gc)(c, gc);
-            let cursor = (xcb.generate_id)(c);
-            (xcb.create_cursor)(c, cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0);
-            (xcb.free_pixmap)(c, pixmap);
+        if *blank == 0 {
+            let c = &self.xcb;
+            let pixmap = c.generate_id().ok()?;
+            let gc = c.generate_id().ok()?;
+            let cursor = c.generate_id().ok()?;
+            c.create_pixmap(1, pixmap, self.root, 1, 1).ok()?;
+            c.create_gc(gc, pixmap, &x::CreateGCAux::new().foreground(0))
+                .ok()?;
+            c.poly_fill_rectangle(
+                pixmap,
+                gc,
+                &[x::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }],
+            )
+            .ok()?;
+            c.free_gc(gc).ok()?;
+            c.create_cursor(cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0)
+                .ok()?;
+            c.free_pixmap(pixmap).ok()?;
             *blank = cursor;
-            cursor
+        }
+        Some(*blank)
+    }
+
+    fn close_event(&self, window: u32, format: u8, kind: u32, first: u32) -> Event {
+        if format == 32 && kind == self.atoms.wm_protocols && first == self.atoms.wm_delete_window {
+            Event::Close(window)
+        } else {
+            Event::Other(x::CLIENT_MESSAGE_EVENT)
         }
     }
 
     pub fn wait_event(&self) -> Option<Event> {
-        if let Some((xlib, display)) = self.xlib {
-            let mut event = XEvent { pad: [0; 24] };
-            unsafe { (xlib.next_event)(display, &mut event) };
-            return Some(self.decode_xlib(&event));
-        }
-        // SAFETY: a live connection; the event is malloc'd and freed here.
-        unsafe {
-            let raw = (self.xcb.wait_for_event)(self.connection);
-            if raw.is_null() {
-                return None;
+        if let Some(owner) = &self.xlib {
+            let mut e = xlib::XEvent { pad: [0; 24] };
+            unsafe {
+                (owner.api.XNextEvent)(owner.display, &mut e);
             }
-            let event = self.decode(&*raw);
-            libc::free(raw.cast());
-            Some(event)
-        }
-    }
-
-    fn decode_xlib(&self, event: &XEvent) -> Event {
-        let any = unsafe { event.any };
-        let kind = u8::try_from(any.kind).unwrap_or(u8::MAX);
-        let window = any.window as u32;
-        match kind {
-            KEY_PRESS | KEY_RELEASE | BUTTON_PRESS | BUTTON_RELEASE => {
-                let input = unsafe { event.input };
+            let kind = e.get_type();
+            let window = unsafe { e.any.window as u32 };
+            return Some(unsafe {
                 match kind {
-                    KEY_PRESS => Event::KeyPress {
+                    xlib::KeyPress => Event::KeyPress {
                         window,
-                        keycode: input.code as u8,
-                        state: input.state as u16,
-                        time: input.time as u32,
+                        keycode: e.key.keycode as u8,
+                        state: e.key.state as u16,
+                        time: e.key.time as u32,
                     },
-                    KEY_RELEASE => Event::KeyRelease {
+                    xlib::KeyRelease => Event::KeyRelease {
                         window,
-                        keycode: input.code as u8,
-                        time: input.time as u32,
+                        keycode: e.key.keycode as u8,
+                        time: e.key.time as u32,
                     },
-                    _ => Event::Button {
+                    xlib::ButtonPress | xlib::ButtonRelease => Event::Button {
                         window,
-                        button: input.code as u8,
-                        pressed: kind == BUTTON_PRESS,
+                        button: e.button.button as u8,
+                        pressed: kind == xlib::ButtonPress,
                     },
+                    xlib::FocusIn | xlib::FocusOut
+                        if e.focus_change.detail != xlib::NotifyPointer =>
+                    {
+                        Event::Focus {
+                            window,
+                            focused: kind == xlib::FocusIn,
+                        }
+                    }
+                    xlib::ClientMessage => {
+                        let m = e.client_message;
+                        self.close_event(
+                            window,
+                            m.format as u8,
+                            m.message_type as u32,
+                            m.data.get_long(0) as u32,
+                        )
+                    }
+                    _ => Event::Other(kind.try_into().unwrap_or(u8::MAX)),
                 }
-            }
-            FOCUS_IN | FOCUS_OUT
-                if unsafe { event.focus }.detail != c_int::from(NOTIFY_POINTER) =>
+            });
+        }
+        let event = self.xcb.wait_for_event().ok()?;
+        let kind = event.response_type();
+        Some(match event {
+            XcbEvent::Error(e) => Event::Error {
+                code: e.error_code,
+                sequence: e.sequence,
+            },
+            XcbEvent::KeyPress(e) => Event::KeyPress {
+                window: e.event,
+                keycode: e.detail,
+                state: e.state.into(),
+                time: e.time,
+            },
+            XcbEvent::KeyRelease(e) => Event::KeyRelease {
+                window: e.event,
+                keycode: e.detail,
+                time: e.time,
+            },
+            XcbEvent::ButtonPress(e) | XcbEvent::ButtonRelease(e) => Event::Button {
+                window: e.event,
+                button: e.detail,
+                pressed: kind == x::BUTTON_PRESS_EVENT,
+            },
+            XcbEvent::FocusIn(e) | XcbEvent::FocusOut(e)
+                if e.detail != x::NotifyDetail::POINTER =>
             {
                 Event::Focus {
-                    window,
-                    focused: kind == FOCUS_IN,
+                    window: e.event,
+                    focused: kind == x::FOCUS_IN_EVENT,
                 }
             }
-            CLIENT_MESSAGE => {
-                let m = unsafe { event.client };
-                if m.format == 32
-                    && m.message_type as u32 == self.atoms.wm_protocols
-                    && m.data[0] as u32 == self.atoms.wm_delete_window
-                {
-                    Event::Close(window)
-                } else {
-                    Event::Other(kind)
-                }
+            XcbEvent::ClientMessage(e) => {
+                self.close_event(e.window, e.format, e.type_, e.data.as_data32()[0])
             }
             _ => Event::Other(kind),
-        }
-    }
-
-    fn decode(&self, raw: &RawEvent) -> Event {
-        let kind = raw[0] & 0x7f;
-        // Every event is 32 bytes; the offsets follow the xproto.h layouts.
-        match kind {
-            0 => Event::Error {
-                code: raw[1],
-                sequence: u16::from_ne_bytes([raw[2], raw[3]]),
-            },
-            KEY_PRESS => Event::KeyPress {
-                window: u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]),
-                keycode: raw[1],
-                state: u16::from_ne_bytes([raw[28], raw[29]]),
-                time: u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
-            },
-            KEY_RELEASE => Event::KeyRelease {
-                window: u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]),
-                keycode: raw[1],
-                time: u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
-            },
-            BUTTON_PRESS | BUTTON_RELEASE => Event::Button {
-                window: u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]),
-                button: raw[1],
-                pressed: kind == BUTTON_PRESS,
-            },
-            FOCUS_IN | FOCUS_OUT if raw[1] != NOTIFY_POINTER => Event::Focus {
-                window: u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
-                focused: kind == FOCUS_IN,
-            },
-            CLIENT_MESSAGE => {
-                // SAFETY: `raw` is 32 bytes; `ClientMessage` is `repr(C)` integer fields <= 32 bytes.
-                let m = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<ClientMessage>()) };
-                if m.format == 32
-                    && m.kind == self.atoms.wm_protocols
-                    && m.data32[0] == self.atoms.wm_delete_window
-                {
-                    Event::Close(m.window)
-                } else {
-                    Event::Other(kind)
-                }
-            }
-            _ => Event::Other(kind),
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn layouts_match_xproto() {
-        assert_eq!(size_of::<Screen>(), 40);
-        assert_eq!(size_of::<ClientMessage>(), 32);
-        assert_eq!(size_of::<InternAtomReply>(), 12);
-        assert_eq!(size_of::<ScreenIterator>(), 16);
-        assert_eq!(size_of::<QueryKeymapReply>(), 40);
-        assert_eq!(size_of::<QueryPointerReply>(), 28);
-        assert_eq!(size_of::<GetInputFocusReply>(), 12);
-        assert_eq!(size_of::<GetGeometryReply>(), 24);
-        assert_eq!(size_of::<QueryTreeReply>(), 32);
-        assert_eq!(size_of::<GetWindowAttributesReply>(), 44);
-        assert_eq!(std::mem::offset_of!(GetWindowAttributesReply, override_redirect), 27);
-        assert_eq!(size_of::<Rectangle>(), 8);
-        assert_eq!(size_of::<TranslateCoordinatesReply>(), 16);
-        assert_eq!(std::mem::offset_of!(QueryExtensionReply, present), 8);
-        assert_eq!(size_of::<RandrQueryVersionReply>(), 16);
-    }
 
     #[test]
     fn choose_monitor_prefers_wanted_then_pointer_then_primary() {
@@ -1923,5 +959,4 @@ mod tests {
         let picked = choose_monitor(&monitors, None, Some((200, 1200)));
         assert_eq!(picked.map(|(_, n)| n.as_str()), Some("DP-1"));
     }
-
 }

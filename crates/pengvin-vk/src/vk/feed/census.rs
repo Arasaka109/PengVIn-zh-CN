@@ -81,6 +81,12 @@ impl Census {
         counter.fetch_add(1, Relaxed);
     }
 
+    pub(super) fn unchanged(&self, page: u64) {
+        if pengvin_probe::ON {
+            Self::bump(&self.row(page).compared_unchanged);
+        }
+    }
+
     /// Takes new owner ranges (`fetch` reads the title's maps) when none were taken yet;
     /// `refresh` forces it.
     pub(super) fn owners(&mut self, refresh: bool, fetch: impl FnOnce() -> Owners) {

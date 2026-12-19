@@ -1,6 +1,6 @@
 use cac_ui::{canvas::*, gfx::*, text::*, theme::*};
 fn main() {
-    let mut tx = Text::load_system().unwrap();
+    let mut tx = Text::embedded().unwrap();
     let mut cv = Canvas::new(960, 540);
     cv.clear(GRAPHITE);
     let mut g = Gfx { cv: &mut cv, tx: &mut tx, s: 0.5 };

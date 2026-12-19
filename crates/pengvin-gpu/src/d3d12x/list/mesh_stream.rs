@@ -28,10 +28,7 @@ impl CommandList {
         let Some(set_topology) = vk.fns.cmd_set_primitive_topology else {
             return;
         };
-        let address = [
-            buffer.device_address as u32,
-            (buffer.device_address >> 32) as u32,
-        ];
+        let address = super::halves(buffer.device_address);
         let mut compute = [0; 64];
         self.graphics_words_into(&mut compute, pso);
         let mut raster = compute;
@@ -57,7 +54,7 @@ impl CommandList {
         // SAFETY: `zero` is four bytes of the list's upload memory.
         unsafe { (zero as *mut u32).write(0) };
         let zero = crate::um::to_gpu_va(zero);
-        compute[STREAM_BASE as usize..STREAM_BASE as usize + 2].copy_from_slice(&[zero as u32, (zero >> 32) as u32]);
+        compute[STREAM_BASE as usize..STREAM_BASE as usize + 2].copy_from_slice(&super::halves(zero));
         let capacity = (buffer.size / u64::from(layout.group_bytes()))
             .min(u64::from(kernels::MESH_GROUPS)) as u32;
         if capacity == 0 {
@@ -98,23 +95,9 @@ impl CommandList {
                 let n = capacity.min(groups - first);
                 let (dispatch, draw) = if let Some(at) = records {
                     let offset = u64::from(row * windows + window) * kernels::STREAM_RECORD;
-                    let range = VkStridedDeviceAddressRange {
-                        address: at + offset + 12,
-                        size: 16,
-                        stride: 16,
-                    };
-                    let count = VkDeviceAddressRange {
-                        address: 0,
-                        size: 4,
-                    };
                     (
                         DrawCall::DispatchIndirect { va: at + offset, stride: 12, count: 1 },
-                        DrawCall::Indirect {
-                            kind: indirect::ARG_DRAW,
-                            range,
-                            count,
-                            max: 1,
-                        },
+                        DrawCall::indirect(indirect::ARG_DRAW, at + offset + 12, 16, 1, 0),
                     )
                 } else {
                     (
@@ -173,7 +156,7 @@ impl CommandList {
         vk: &backend::VkBackend,
         pso: &pipeline::PipelineState,
         quad_mask: u64,
-        (topology, set_topology): (u32, backend::PfnCmdSetPrimitiveTopology),
+        (topology, set_topology): (u32, backend::SetValue),
         raster: &[u32; 64],
         draw: DrawCall,
     ) {

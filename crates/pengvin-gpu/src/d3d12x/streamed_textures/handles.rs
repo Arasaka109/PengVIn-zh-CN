@@ -3,16 +3,12 @@ use std::collections::VecDeque;
 
 use super::Premise;
 
-pub const HANDLE: u64 = 1 << 62;
+pub use pengvin_core::gpu::streamed::{HANDLE, is_handle};
 
 const INDEX_BITS: u32 = 24;
 const GENERATION_BITS: u32 = 16;
 pub const RECORD_BITS: u32 = INDEX_BITS + GENERATION_BITS;
 const RECORD_MASK: u64 = (1 << RECORD_BITS) - 1;
-
-pub const fn is_handle(value: u64) -> bool {
-    value & HANDLE != 0
-}
 
 pub const INDICES: usize = 1 << INDEX_BITS;
 
@@ -34,19 +30,6 @@ pub fn parts(value: u64) -> Option<(u32, u16)> {
         (value & ((1 << INDEX_BITS) - 1)) as u32,
         (value >> INDEX_BITS) as u16,
     ))
-}
-
-#[cfg(test)]
-pub fn to_record(value: u64) -> u64 {
-    match parts(value) {
-        Some(_) => value & RECORD_MASK,
-        None => value & ((1 << INDEX_BITS) - 1),
-    }
-}
-
-#[cfg(test)]
-pub fn from_record(bits: u64) -> u64 {
-    HANDLE | bits & RECORD_MASK
 }
 
 struct Slot<R> {
@@ -111,48 +94,32 @@ impl<R> Slots<R> {
         Ok(handle_of(self.base + local * self.stride, slot.generation))
     }
 
-    pub(super) fn get(&mut self, handle: u64) -> Result<&mut R, Premise> {
+    fn resolve(&self, handle: u64) -> Result<u32, Premise> {
         let (index, generation) = parts(handle).ok_or(Premise::Unknown)?;
         let local = self.local_index(index).ok_or(Premise::Unknown)?;
-        let slot = self.slots.get_mut(local as usize).ok_or(Premise::Unknown)?;
+        let slot = self.slots.get(local as usize).ok_or(Premise::Unknown)?;
         if generation == 0 {
             return Err(Premise::Unknown);
         }
         if slot.generation != generation {
             return Err(Premise::Stale);
         }
-        slot.record.as_mut().ok_or(Premise::Stale)
+        Ok(local)
+    }
+
+    pub(super) fn get(&mut self, handle: u64) -> Result<&mut R, Premise> {
+        let local = self.resolve(handle)?;
+        self.slots[local as usize].record.as_mut().ok_or(Premise::Stale)
     }
 
     pub(super) fn remove(&mut self, handle: u64) -> Option<R> {
-        self.get(handle).ok()?;
-        let (index, _) = parts(handle)?;
-        let local = self.local_index(index)?;
+        let local = self.resolve(handle).ok()?;
         let slot = &mut self.slots[local as usize];
-        let record = slot.record.take();
+        let record = slot.record.take()?;
         if let Some(next) = slot.generation.checked_add(1) {
             slot.generation = next;
             self.free.push_back(local);
         }
-        record
-    }
-
-    #[cfg(test)]
-    pub(super) fn index(&self, index: u32) -> Option<(u16, bool)> {
-        let local = self.local_index(index)?;
-        self.slots.get(local as usize).map(|s| {
-            (
-                s.generation,
-                s.record.is_none() && self.free.contains(&local),
-            )
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) fn records(&self) -> impl Iterator<Item = &R> {
-        self.slots.iter().filter_map(|s| s.record.as_ref())
+        Some(record)
     }
 }
-
-#[cfg(test)]
-const _: () = assert!(INDEX_BITS + GENERATION_BITS < 62);

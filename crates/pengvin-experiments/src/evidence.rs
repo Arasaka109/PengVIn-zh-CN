@@ -1,8 +1,8 @@
-use crate::model::{Collector, Effective, Scenario, Settings, hex};
+use crate::model::{Collector, DAY_US, Effective, Scenario, Settings, hex};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pengvin_core::measurement::benchmark::Segment;
-use pengvin_core::measurement::{Batch, Event, Readings, Stage};
+use pengvin_core::measurement::{Batch, Event, PresentOutcome, Readings, Stage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -168,6 +168,14 @@ impl Picture {
     }
 }
 
+pub fn side(pixels: &u32) -> bool {
+    (1..=16384).contains(pixels)
+}
+
+fn scene_image(encoded: &str) -> bool {
+    encoded.len() == 230400 && STANDARD.decode(encoded).is_ok_and(|b| b.len() == 172800)
+}
+
 impl crate::model::Execution {
     pub fn shares_images(&self) -> bool {
         self.traces
@@ -191,9 +199,7 @@ impl crate::model::Execution {
                 let path = dir.join(format!("{id}-pass{:02}-shot{:02}.png", pass + 1, i + 1));
                 let rgb = STANDARD.decode(encoded)?;
                 ensure!(
-                    (1..=16384).contains(&w)
-                        && (1..=16384).contains(&h)
-                        && 3 * w as usize * h as usize == rgb.len(),
+                    side(&w) && side(&h) && 3 * w as usize * h as usize == rgb.len(),
                     "invalid picture"
                 );
                 crate::storage::folder(dir)?;
@@ -213,15 +219,26 @@ impl crate::model::Execution {
 }
 
 pub const MAX_FRAMES: usize = 4_000_000;
-pub fn positions(n: usize, limit: usize, peak: usize) -> impl Iterator<Item = usize> {
-    let bucket = (peak * (limit - 1)).div_ceil(n - 1).clamp(1, limit - 2);
-    (0..limit).map(move |i| {
-        if i == bucket && peak > 0 && peak < n - 1 {
-            peak
-        } else {
-            i * (n - 1) / (limit - 1)
+const STALLS: usize = 5;
+pub fn frame_interval(ns: &u64) -> bool {
+    (1..=86_400_000_000_000).contains(ns)
+}
+pub fn positions(n: usize, limit: usize, keep: &[usize]) -> Vec<usize> {
+    let mut picked: Vec<usize> = (0..limit).map(|i| i * (n - 1) / (limit - 1)).collect();
+    for &index in keep {
+        let at = picked.partition_point(|&p| p < index);
+        if picked.get(at) == Some(&index) {
+            continue;
         }
-    })
+        if let Some(spare) = (at..limit - 1)
+            .chain((1..at).rev())
+            .find(|&i| !keep.contains(&picked[i]))
+        {
+            picked.remove(spare);
+            picked.insert(picked.partition_point(|&p| p < index), index);
+        }
+    }
+    picked
 }
 
 fn view_limit(settings: &Settings) -> usize {
@@ -235,28 +252,25 @@ impl Trace {
     pub fn compact(&mut self, limit: usize) {
         let n = self.frames_us.len().saturating_sub(1);
         if n > limit {
-            let peak = (0..n)
-                .max_by_key(|&i| self.frames_us[i + 1] - self.frames_us[i])
-                .unwrap();
-            self.sampled_us = positions(n, limit, peak)
+            let keep: Vec<_> = self.worst().map(|(_, frame, ..)| frame as usize - 1).collect();
+            self.sampled_us = positions(n, limit, &keep)
+                .into_iter()
                 .map(|i| [i as u64 + 1, self.frames_us[i], self.frames_us[i + 1]])
                 .collect();
             self.frames_us = Vec::new();
             self.omitted += (n - limit) as u64;
         }
     }
-    pub fn pictures_valid(&self, s: &Settings, passes: usize, completed: bool) -> bool {
+    pub fn pictures_valid(&self, s: &Settings, pixels: usize, completed: bool) -> bool {
         if self.diagnostic || s.shots.is_empty() {
             return self.pictures.is_empty();
         }
-        let mut remaining = pengvin_core::measurement::scene::PIXELS / passes.max(1);
+        let mut remaining = pixels;
         self.rgb_320x180.is_none()
             && self.pictures.len() <= s.shots.len()
             && (!completed || self.pictures.len() == s.shots.len())
             && self.pictures.iter().zip(&s.shots).all(|(picture, shot)| {
-                if picture.area != shot.region(picture.source)
-                    || !picture.source.iter().all(|v| (1..=16384).contains(v))
-                {
+                if picture.area != shot.region(picture.source) || !picture.source.iter().all(side) {
                     return false;
                 }
                 let count = picture.pixels();
@@ -271,12 +285,9 @@ impl Trace {
     }
     pub fn validate(&self, s: &Settings) -> bool {
         let has = |c| s.collect.contains(&c);
-        (self.rgb_320x180.as_ref().is_none_or(|v| {
-            has(Collector::Visual)
-                && v.len() == 230400
-                && STANDARD.decode(v).is_ok_and(|b| b.len() == 172800)
-        })) && ((self.allocations.is_empty() && self.owners.is_empty())
-            || (self.diagnostic && has(Collector::Allocations)))
+        (self.rgb_320x180.as_ref().is_none_or(|v| has(Collector::Visual) && scene_image(v)))
+            && ((self.allocations.is_empty() && self.owners.is_empty())
+                || (self.diagnostic && s.diagnostic()))
             && (self.sampled_us.is_empty() || self.frames_us.is_empty())
             && self
                 .sampled_us
@@ -299,9 +310,9 @@ impl Trace {
             && self.threads.iter().all(|(_, t)| t.len() <= 16)
             && self.visits.len() <= s.points.len()
             && self.visits.iter().enumerate().all(|(i, v)| {
-                v.start_us <= 86_400_000_000
+                v.start_us <= DAY_US
                     && v.end_us
-                        .is_none_or(|end| (v.start_us..=86_400_000_000).contains(&end))
+                        .is_none_or(|end| (v.start_us..=DAY_US).contains(&end))
                     && (i == 0
                         || self.visits[i - 1]
                             .end_us
@@ -315,10 +326,13 @@ impl Trace {
             && self
                 .views
                 .iter()
-                .all(|v| v.at_us <= 86_400_000_000 && v.valid())
+                .all(|v| v.at_us <= DAY_US && v.valid())
             && self.frames_us.windows(2).all(|w| w[0] < w[1])
             && self.output_changes.len() <= 128
             && self.observed.as_ref().is_none_or(|o| o.labels_ok())
+    }
+    pub fn measured(&self) -> Option<(u64, u64)> {
+        self.start_us.zip(self.end_us)
     }
     fn windows(&self) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
         self.frames_us
@@ -332,7 +346,7 @@ impl Trace {
         if self.selected.is_empty() {
             return None;
         }
-        let (start, end) = self.start_us.zip(self.end_us).filter(|(a, b)| b > a)?;
+        let (start, end) = self.measured().filter(|(a, b)| b > a)?;
         let mut bins = 0u32;
         for row in &self.dispatches {
             if (start..=end).contains(&row[1]) {
@@ -343,10 +357,7 @@ impl Trace {
         Some(bins.count_ones())
     }
 
-    pub fn stalls(&self, settings: &Settings) -> Vec<Value> {
-        let Some(start) = self.start_us else {
-            return Vec::new();
-        };
+    fn worst(&self) -> impl Iterator<Item = (u64, u64, u64, u64)> {
         let mut worst = std::collections::BinaryHeap::new();
         for (frame, from, to) in self.windows() {
             let duration = to.saturating_sub(from);
@@ -354,14 +365,22 @@ impl Trace {
                 continue;
             }
             worst.push(std::cmp::Reverse((duration, frame, from, to)));
-            if worst.len() > 5 {
+            if worst.len() > STALLS {
                 worst.pop();
             }
         }
         worst
             .into_sorted_vec()
             .into_iter()
-            .map(|std::cmp::Reverse((duration, frame, from, to))| {
+            .map(|std::cmp::Reverse(frame)| frame)
+    }
+
+    pub fn stalls(&self, settings: &Settings) -> Vec<Value> {
+        let Some(start) = self.start_us else {
+            return Vec::new();
+        };
+        self.worst()
+            .map(|(duration, frame, from, to)| {
                 let within = |t| from < t && t <= to;
                 let gpu = self
                     .gpu
@@ -563,7 +582,7 @@ impl<'a> Capture<'a> {
                 return;
             }
             if self.s.native() {
-                let Some(d) = interval.filter(|d| (1..=86400000000000).contains(d)) else {
+                let Some(d) = interval.filter(frame_interval) else {
                     self.data.omitted += 1;
                     return;
                 };
@@ -582,7 +601,7 @@ impl<'a> Capture<'a> {
         let batched = self.s.native() || self.data.diagnostic;
         self.frames_seen += match &event {
             Event::Samples { batch } if batched => batch.frames.len() as u64,
-            Event::Present { outcome, .. } if !batched && outcome == "accepted" => 1,
+            Event::Present { outcome, .. } if !batched && *outcome == PresentOutcome::Accepted => 1,
             _ => 0,
         };
         match event {
@@ -640,7 +659,7 @@ impl<'a> Capture<'a> {
                 timing: a,
             } if self.data.start_us.is_some() && self.data.end_us.is_none() => {
                 let t = at_ns / 1000;
-                let accepted = outcome == "accepted";
+                let accepted = outcome == PresentOutcome::Accepted;
                 if accepted {
                     self.data.accepted += 1;
                     self.frame(t, None)
@@ -720,9 +739,7 @@ impl<'a> Capture<'a> {
                 rgb_320x180: pixels,
             } if self.has(Collector::Visual) && self.s.shots.is_empty() => {
                 ensure!(
-                    self.data.rgb_320x180.is_none()
-                        && pixels.len() == 230400
-                        && STANDARD.decode(&pixels)?.len() == 172800,
+                    self.data.rgb_320x180.is_none() && scene_image(&pixels),
                     "invalid scene image"
                 );
                 self.data.rgb_320x180 = Some(pixels);

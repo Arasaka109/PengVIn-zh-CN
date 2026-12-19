@@ -1,11 +1,13 @@
-use super::{TitleBatch, VkBackend, VkCommandBuffer, VkCommandBufferSubmitInfo, VkSubmitInfo2};
-use crate::d3d12x::{list::stock, readback};
-use crate::vk::{VkBufferAlloc, ffi, probe};
+use super::{VkBackend, VkCommandBuffer, VkCommandBufferSubmitInfo};
+use crate::d3d12x::{buffer_pool::{Pool, Pooled, Usage}, list::stock};
+use crate::vk::{ffi, probe};
+
+static STAMPS: Pool = Pool::new(Usage::Readback);
 
 pub(super) struct Readback {
     family: u32,
     tails: Vec<VkCommandBuffer>,
-    staging: Option<VkBufferAlloc>,
+    staging: Option<Pooled>,
     runs: Vec<probe::QueryRun>,
     next: usize,
 }
@@ -24,15 +26,7 @@ impl Readback {
         let buffer = self.staging.as_ref()?.buffer;
         let cmd = stock::take(self.family)?;
         self.tails.push(cmd);
-        let begin = ffi::VkCommandBufferBeginInfo {
-            sType: ffi::VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            pNext: std::ptr::null(),
-            flags: ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            pInheritanceInfo: std::ptr::null(),
-        };
-        if unsafe { (vk.ctx.dev.begin_command_buffer)(cmd, &begin) } != ffi::VK_SUCCESS {
-            return None;
-        }
+        vk.ctx.begin_commands(cmd, ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT).ok()?;
         unsafe { group.record(vk.ctx, cmd, buffer) };
         (unsafe { (vk.ctx.dev.end_command_buffer)(cmd) } == ffi::VK_SUCCESS).then_some(cmd)
     }
@@ -46,49 +40,29 @@ impl Drop for Readback {
                 let ticks = unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<u64>().add(offset), count) };
                 pengvin_probe::emit!(Stamps { list, first: 0 }, ticks);
             }
-            readback::recycle_staging(buffer, super::initialized().map(|vk| vk.ctx));
         }
         stock::give(self.family, std::mem::take(&mut self.tails));
-    }
-}
-
-fn command(command_buffer: VkCommandBuffer) -> VkCommandBufferSubmitInfo {
-    VkCommandBufferSubmitInfo {
-        s_type: super::VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        p_next: std::ptr::null(),
-        command_buffer,
-        device_mask: 0,
     }
 }
 
 pub(super) fn prepare(
     vk: &VkBackend,
     lane: usize,
-    title: TitleBatch,
-    batches: &[VkSubmitInfo2],
+    cmds: &[VkCommandBufferSubmitInfo],
 ) -> Option<(Vec<VkCommandBufferSubmitInfo>, Readback)> {
-    let batch = &batches[title.index];
-    if batch.command_buffer_info_count == 0 {
-        return None;
-    }
-    let cmds = unsafe {
-        std::slice::from_raw_parts(batch.p_command_buffer_infos, batch.command_buffer_info_count as usize)
-    };
-    let copies = probe::query_copies(cmds.iter().map(|info| info.command_buffer))?;
+    let copies = probe::query_copies(cmds.iter().map(|info| info.commandBuffer))?;
     let mut pending = Readback {
         family: vk.lane_family(lane),
         tails: Vec::new(),
-        staging: readback::acquire_staging(vk.ctx, copies.count * 8),
+        staging: STAMPS.take(vk.ctx, copies.count * 8),
         runs: Vec::new(),
         next: 0,
     };
-    let (commands, measured) = copies.commands(cmds, |group| pending.tail(vk, group), command);
+    let (commands, measured) = copies.commands(cmds, |group| pending.tail(vk, group), VkCommandBufferSubmitInfo::command);
     pending.runs = copies.runs;
     if !measured {
         pengvin_probe::count!("card: timestamp readback unavailable", 1);
-        if let Some(buffer) = pending.staging.take() {
-            readback::recycle_staging(buffer, Some(vk.ctx));
-        }
+        pending.staging = None;
     }
     Some((commands, pending))
 }

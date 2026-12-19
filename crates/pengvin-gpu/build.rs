@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::process::Command;
+
+#[path = "../pengvin-shader/glsl.rs"]
+mod glsl;
+use glsl::compile;
 
 const UNDEF: u32 = 1;
 const EXT_INST_IMPORT: u32 = 11;
@@ -173,21 +176,6 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
     module.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
-fn compile(name: &str, source: &str, args: &[&str], defines: &[&str]) -> Vec<u8> {
-    let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let raw = dir.join(format!("{name}.raw.spv"));
-    let status = Command::new("glslangValidator")
-        .args(["-V", "--target-env", "vulkan1.3"])
-        .args(args)
-        .args(defines)
-        .args([source, "-o"])
-        .arg(&raw)
-        .status()
-        .expect("install glslangValidator (glslang-tools on Debian and Ubuntu, glslang on Arch and Fedora)");
-    assert!(status.success(), "could not compile {source} ({name})");
-    std::fs::read(raw).unwrap()
-}
-
 fn write(name: &str, bytes: &[u8], modes: &FloatModes, strip: bool) {
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(dir.join(format!("{name}.spv")), module(bytes, modes, strip)).unwrap();
@@ -210,20 +198,53 @@ macro_rules! build {
     }};
 }
 
+#[path = "../pengvin-shader/src/spirv/mesh_abi.rs"]
+mod mesh;
+
+macro_rules! programs {
+    ($vis:vis enum $kind:ident in $folder:literal;
+     $($(#[$doc:meta])* pub const $key:ident: $ty:ty = $value:expr;)*
+     => $($name:ident($source:literal, $label:literal $(, $flag:literal)*),)*) => {{
+        let constants = [$(format!("-D{}={}u", stringify!($key), $value)),*];
+        let args = ["--target-env", "spirv1.5"];
+        $(
+            let source = concat!("src/", $folder, "/", $source, ".comp");
+            println!("cargo:rerun-if-changed={source}");
+            let defines = [$(concat!("-D", $flag),)*];
+            let options: Vec<_> = constants.iter().map(String::as_str).chain(defines).collect();
+            compile(stringify!($name), source, &args, &options);
+        )*
+    }};
+}
+
+fn builtins() {
+    println!("cargo:rerun-if-changed=src/host_rt/prep.rs");
+    println!("cargo:rerun-if-changed=src/d3d12x/kernels/programs.rs");
+    println!("cargo:rerun-if-changed=src/d3d12x/records.glsl");
+    include!("src/host_rt/prep.rs");
+    include!("src/d3d12x/kernels/programs.rs");
+    let resolve = "src/rt_shadow_composite/resolve.comp";
+    compile("unpack", resolve, &[], &["-DPLAIN"]);
+    for (dir, name) in [
+        ("rt_shadow_composite", "resolve"),
+        ("rt_shadow_composite", "scan"),
+        ("external", "e5b9"),
+        ("d3d12x", "radiance"),
+        ("d3d12x", "screen_look"),
+    ] {
+        let source = format!("src/{dir}/{name}.comp");
+        println!("cargo:rerun-if-changed={source}");
+        compile(name, &source, &[], &[]);
+    }
+}
+
 macro_rules! shaders {
     ($($name:ident($source:literal, $args:expr) {
         stage: $stage:ident $(($lanes:ident, $math:ident))?, $($fields:tt)*
     })*) => {
         fn main() {
             println!("cargo:rerun-if-changed=build.rs");
-            println!("cargo:rerun-if-changed=src/external/e5b9.comp");
-            compile("e5b9", "src/external/e5b9.comp", &[], &[]);
-            println!("cargo:rerun-if-changed=src/d3d12x/radiance.comp");
-            compile("radiance", "src/d3d12x/radiance.comp", &[], &[]);
-            println!("cargo:rerun-if-changed=src/d3d12x/mesh_grid.comp");
-            compile("mesh_grid", "src/d3d12x/mesh_grid.comp", &[], &[]);
-            println!("cargo:rerun-if-changed=src/d3d12x/screen_look.comp");
-            compile("screen_look", "src/d3d12x/screen_look.comp", &[], &[]);
+            builtins();
             println!("cargo:rerun-if-changed=src/d3d12x/native/registry.rs");
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");

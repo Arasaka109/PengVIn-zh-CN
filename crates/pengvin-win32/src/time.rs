@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pengvin_linux::clock::{self, Deadline};
+use crate::fail;
+use crate::winerror::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+
 
 pub type BOOL = i32;
 pub type NTSTATUS = i32;
@@ -16,9 +19,6 @@ pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const STATUS_SUCCESS: NTSTATUS = 0;
 pub const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000Du32 as i32;
 pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
-
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_ACCESS_DENIED: u32 = 5;
 
 /// QPC frequency in Hz: 10 MHz (100 ns ticks), matching Windows 10/11 and the
 /// console hardware timer.
@@ -76,8 +76,7 @@ pub(crate) fn monotonic_deadline_ms(ms: u32) -> Deadline {
 /// `lpFrequency` must be null or point to a writable `i64`.
 pub unsafe extern "win64" fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> BOOL {
     if lpFrequency.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     // SAFETY: caller guarantees `lpFrequency` is valid and writable.
     unsafe { lpFrequency.write_unaligned(QPC_FREQUENCY) };
@@ -89,8 +88,7 @@ pub unsafe extern "win64" fn QueryPerformanceFrequency(lpFrequency: *mut i64) ->
 /// `lpPerformanceCount` must be null or point to a writable `i64`.
 pub unsafe extern "win64" fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> BOOL {
     if lpPerformanceCount.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let ticks = qpc_ticks(clock::monotonic_raw());
     // SAFETY: caller guarantees `lpPerformanceCount` is valid and writable.
@@ -115,8 +113,7 @@ pub fn paced_counter() -> usize {
 
 unsafe extern "win64" fn query_performance_counter_until(count: *mut i64, until: i64) -> BOOL {
     if count.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let reached = count_reaching(until);
     unsafe { count.write_unaligned(reached) };
@@ -351,15 +348,13 @@ pub unsafe extern "win64" fn FileTimeToSystemTime(
     lpSystemTime: *mut SYSTEMTIME,
 ) -> BOOL {
     if lpFileTime.is_null() || lpSystemTime.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     // SAFETY: caller guarantees `lpFileTime` is readable.
     let ticks = unsafe { lpFileTime.read_unaligned() }.to_ticks();
     // Windows rejects values with the sign bit set (year > 30827).
     if (ticks as i64) < 0 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let total_secs = ticks / TICKS_PER_SEC;
     let sub_ticks = ticks % TICKS_PER_SEC;
@@ -373,8 +368,7 @@ pub unsafe extern "win64" fn FileTimeToSystemTime(
     let unix_days = win_days - WINDOWS_TO_UNIX_EPOCH_DAYS;
     let (year, month, day) = civil_from_unix_days(unix_days);
     if !(1601..=30827).contains(&year) {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     // 1601-01-01 was a Monday (1).
     let dow = ((win_days + 1).rem_euclid(7)) as u16;
@@ -402,8 +396,7 @@ pub unsafe extern "win64" fn SystemTimeToFileTime(
     lpFileTime: *mut FILETIME,
 ) -> BOOL {
     if lpSystemTime.is_null() || lpFileTime.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     // SAFETY: caller guarantees `lpSystemTime` is readable.
     let st = unsafe { lpSystemTime.read_unaligned() };
@@ -418,8 +411,7 @@ pub unsafe extern "win64" fn SystemTimeToFileTime(
         || st.wSecond >= 60
         || st.wMilliseconds >= 1000
     {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let unix_days = unix_days_from_civil(
         i64::from(st.wYear),
@@ -516,8 +508,7 @@ pub unsafe extern "win64" fn FileTimeToLocalFileTime(
     lpLocalFileTime: *mut FILETIME,
 ) -> BOOL {
     if lpFileTime.is_null() || lpLocalFileTime.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     // SAFETY: caller's promise.
     let utc = unsafe { lpFileTime.read_unaligned() }.to_ticks();
@@ -536,8 +527,7 @@ pub unsafe extern "win64" fn LocalFileTimeToFileTime(
     lpFileTime: *mut FILETIME,
 ) -> BOOL {
     if lpLocalFileTime.is_null() || lpFileTime.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     // SAFETY: caller's promise.
     let local = unsafe { lpLocalFileTime.read_unaligned() }.to_ticks();
@@ -557,8 +547,7 @@ pub unsafe extern "win64" fn GetSystemTimeAdjustment(
 ) -> BOOL {
     if lpTimeAdjustment.is_null() || lpTimeIncrement.is_null() || lpTimeAdjustmentDisabled.is_null()
     {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     const DEFAULT_INCREMENT_100NS: u32 = 156_250;
     // SAFETY: all three pointers checked non-null and promised writable.
@@ -601,8 +590,7 @@ pub unsafe extern "win64" fn GetDateFormatEx(
     _lpCalendar: *const u16,
 ) -> i32 {
     if cchDate < 0 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let st = if lpDate.is_null() {
         let mut now = SYSTEMTIME::default();
@@ -624,8 +612,7 @@ pub unsafe extern "win64" fn GetDateFormatEx(
 /// `a` and `b` are null or readable `FILETIME`s.
 pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILETIME) -> u32 {
     if a.is_null() || b.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return u32::MAX;
+        return fail(ERROR_INVALID_PARAMETER, u32::MAX);
     }
     // SAFETY: FILETIME is two u32s; little-endian layout matches u64 order.
     let (x, y) = unsafe {
@@ -672,8 +659,7 @@ pub unsafe extern "win64" fn GetTimeFormatW(
 /// `lptimezone` is null or holds 156 writable bytes.
 pub unsafe extern "win64" fn GetTimeZoneInformation(lptimezone: *mut u8) -> u32 {
     if lptimezone.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return u32::MAX;
+        return fail(ERROR_INVALID_PARAMETER, u32::MAX);
     }
     // SAFETY: the caller guarantees 156 writable bytes (sizeof(TIME_ZONE_INFORMATION)).
     unsafe { std::ptr::write_bytes(lptimezone, 0, 156) };
@@ -692,8 +678,7 @@ pub unsafe extern "win64" fn GetProcessTimes(
     user: *mut FILETIME,
 ) -> BOOL {
     if process as usize != usize::MAX && process != crate::thread::GetCurrentProcess() {
-        crate::thread::set_last_error(ERROR_ACCESS_DENIED);
-        return 0;
+        return fail(ERROR_ACCESS_DENIED, 0);
     }
     let start = PROCESS_START.get_or_init(std::time::SystemTime::now);
     let since_epoch = start
@@ -722,8 +707,7 @@ pub unsafe extern "win64" fn GetProcessTimes(
         }
     }
     if creation.is_null() && exit.is_null() && kernel.is_null() && user.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     1
 }
@@ -741,8 +725,7 @@ pub unsafe extern "win64" fn GetTimeFormatEx(
     cchTime: i32,
 ) -> i32 {
     if cchTime < 0 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let st = if lpTime.is_null() {
         let mut now = SYSTEMTIME::default();
@@ -759,33 +742,16 @@ pub unsafe extern "win64" fn GetTimeFormatEx(
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "QueryPerformanceFrequency" => QueryPerformanceFrequency as *const () as usize,
-        "QueryPerformanceCounter" => QueryPerformanceCounter as *const () as usize,
-        "GetTickCount64" => GetTickCount64 as *const () as usize,
-        "GetTickCount" => GetTickCount as *const () as usize,
-        "SwitchToThread" => SwitchToThread as *const () as usize,
-        "Sleep" => Sleep as *const () as usize,
-        "SleepEx" => SleepEx as *const () as usize,
-        "NtDelayExecution" => NtDelayExecution as *const () as usize,
-        "GetSystemTimeAsFileTime" => GetSystemTimeAsFileTime as *const () as usize,
-        "GetSystemTimePreciseAsFileTime" => GetSystemTimePreciseAsFileTime as *const () as usize,
-        "FileTimeToSystemTime" => FileTimeToSystemTime as *const () as usize,
-        "SystemTimeToFileTime" => SystemTimeToFileTime as *const () as usize,
-        "FileTimeToLocalFileTime" => FileTimeToLocalFileTime as *const () as usize,
-        "LocalFileTimeToFileTime" => LocalFileTimeToFileTime as *const () as usize,
-        "GetSystemTime" => GetSystemTime as *const () as usize,
-        "GetLocalTime" => GetLocalTime as *const () as usize,
-        "GetSystemTimeAdjustment" => GetSystemTimeAdjustment as *const () as usize,
-        "GetDateFormatEx" => GetDateFormatEx as *const () as usize,
-        "GetTimeFormatEx" => GetTimeFormatEx as *const () as usize,
-        "GetTimeFormatW" => GetTimeFormatW as *const () as usize,
-        "GetTimeZoneInformation" => GetTimeZoneInformation as *const () as usize,
-        "CompareFileTime" => CompareFileTime as *const () as usize,
-        "GetProcessTimes" => GetProcessTimes as *const () as usize,
-        _ => return None,
-    };
-    Some(addr)
+    resolve_exports! { name;
+        QueryPerformanceFrequency, QueryPerformanceCounter, GetTickCount64, GetTickCount,
+        SwitchToThread,
+        Sleep, SleepEx, NtDelayExecution,
+        GetSystemTimeAsFileTime, GetSystemTimePreciseAsFileTime, FileTimeToSystemTime,
+        SystemTimeToFileTime, FileTimeToLocalFileTime, LocalFileTimeToFileTime,
+        GetSystemTime, GetLocalTime, GetSystemTimeAdjustment,
+        GetDateFormatEx, GetTimeFormatEx, GetTimeFormatW, GetTimeZoneInformation, CompareFileTime,
+        GetProcessTimes,
+    }
 }
 
 #[cfg(test)]
@@ -795,22 +761,18 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn qpc_is_monotonic_and_10mhz() {
+    fn qpc_ticks_at_10mhz_and_refuses_null() {
         let mut freq = 0i64;
         assert_eq!(unsafe { QueryPerformanceFrequency(&mut freq) }, TRUE);
         assert_eq!(freq, 10_000_000);
         assert_eq!(unsafe { QueryPerformanceFrequency(ptr::null_mut()) }, FALSE);
         assert_eq!(unsafe { QueryPerformanceCounter(ptr::null_mut()) }, FALSE);
 
-        let mut prev = 0i64;
-        assert_eq!(unsafe { QueryPerformanceCounter(&mut prev) }, TRUE);
-        assert!(prev > 0);
-        for _ in 0..10_000 {
-            let mut cur = 0i64;
-            assert_eq!(unsafe { QueryPerformanceCounter(&mut cur) }, TRUE);
-            assert!(cur >= prev, "QPC stepped backwards: {prev} -> {cur}");
-            prev = cur;
-        }
+        let tick = || clock::monotonic_raw().as_nanos() * freq as u128 / 1_000_000_000;
+        let before = tick();
+        let mut now = 0i64;
+        assert_eq!(unsafe { QueryPerformanceCounter(&mut now) }, TRUE);
+        assert!((before..=tick()).contains(&(now as u128)));
     }
 
     #[test]

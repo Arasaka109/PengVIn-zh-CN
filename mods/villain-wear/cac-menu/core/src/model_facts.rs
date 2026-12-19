@@ -91,27 +91,6 @@ impl ModelClass {
     }
 }
 
-/// The runtime-only facts and why a catalog cannot supply them (one row per `ModelFacts` field).
-pub const RUNTIME_ONLY: [(&str, &str); 6] = [
-    ("key_resolves", "needs a read of this build's live model map"),
-    ("meta_ped", "needs the live model record"),
-    ("look_data", "needs the live record and its look table"),
-    ("marker_matches", "needs the live record, compared to the playing character"),
-    ("filed_hash_matches", "needs the live record (+0x21C)"),
-    ("body_pieces_ok", "needs the live look to derive the shared body pieces"),
-];
-
-/// Measured facts from a (future, read-only) runtime run. Never produced by this module.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RuntimeFacts {
-    pub key_resolves: Option<bool>,
-    pub meta_ped: Option<bool>,
-    pub look_data: Option<bool>,
-    pub marker_matches: Option<bool>,
-    pub filed_hash_matches: Option<bool>,
-    pub body_pieces_ok: Option<bool>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DerivedFacts {
     pub key: u64,
@@ -194,36 +173,12 @@ impl DerivedFacts {
     pub fn verdict(&self, protagonist: Protagonist, mechanism: Mechanism) -> Verdict {
         verdict_for(self.key, protagonist, &self.facts, mechanism)
     }
-
-    /// One plain sentence about what is known, for a model that is not blocked or proven.
-    pub fn note(&self) -> &'static str {
-        if !self.in_catalog {
-            "Not in the local catalog: nothing is known about this key."
-        } else if self.facts.kind == Some(Kind::Vehicle) {
-            "Catalog says this is a vehicle."
-        } else {
-            "Only the catalog entry is known; nothing was read from the title."
-        }
-    }
-
-    /// The facts plus measured runtime facts. `kind` always stays the catalog's.
-    pub fn with_runtime(&self, r: RuntimeFacts) -> ModelFacts {
-        ModelFacts {
-            kind: self.facts.kind,
-            key_resolves: r.key_resolves,
-            meta_ped: r.meta_ped,
-            look_data: r.look_data,
-            marker_matches: r.marker_matches,
-            filed_hash_matches: r.filed_hash_matches,
-            body_pieces_ok: r.body_pieces_ok,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Level, VICKI_KEY};
+    use crate::models::VICKI_KEY;
 
     const SAMPLE: &str = "# c\n\
         0x63073d1ee4a0783a\tcs_vicki\tVicki\tped\tnpc\tkerosene,menyoo\n\
@@ -238,20 +193,6 @@ mod tests {
 
     fn cat() -> ModelCatalog {
         ModelCatalog::from_tsv(SAMPLE).unwrap()
-    }
-
-    #[test]
-    fn only_the_kind_is_established_and_runtime_facts_stay_none() {
-        let c = cat();
-        for m in c.iter() {
-            let d = derive(&c, m.key);
-            assert_eq!(d.facts.kind, Some(m.kind));
-            assert_eq!(d.kind.confidence, Confidence::CatalogStatic);
-            let f = d.facts;
-            assert!(f.key_resolves.is_none() && f.meta_ped.is_none() && f.look_data.is_none());
-            assert!(f.marker_matches.is_none() && f.filed_hash_matches.is_none() && f.body_pieces_ok.is_none());
-        }
-        assert_eq!(RUNTIME_ONLY.len(), 6);
     }
 
     #[test]
@@ -275,76 +216,5 @@ mod tests {
         let o = cls(0x45);
         assert!(o.name_conflict && o.class.value.is_none() && o.facts.kind == Some(Kind::Ped));
         assert!(!cls(0x43).name_conflict);
-    }
-
-    #[test]
-    fn a_missing_key_is_experimental_with_a_plain_reason() {
-        let c = cat();
-        let d = derive(&c, 0xdead_beef);
-        assert!(!d.in_catalog && d.facts == ModelFacts::default() && d.kind.value.is_none());
-        for p in [Protagonist::Lucia, Protagonist::Jason, Protagonist::Unknown] {
-            let v = d.verdict(p, Mechanism::AppearanceReplacement);
-            assert_eq!(v.level, Level::Experimental);
-            assert!(!v.reason.is_empty());
-            assert_eq!(d.verdict(p, Mechanism::EntitySwap).level, Level::Experimental);
-        }
-        assert!(d.note().contains("Not in the local catalog"));
-    }
-
-    #[test]
-    fn vehicles_and_animals_follow_the_existing_rules() {
-        let c = cat();
-        for p in [Protagonist::Lucia, Protagonist::Jason, Protagonist::Unknown] {
-            let v = derive(&c, 0x00408eadca42bef4);
-            assert_eq!(v.verdict(p, Mechanism::AppearanceReplacement).level, Level::Blocked);
-            assert_eq!(v.verdict(p, Mechanism::EntitySwap).level, Level::Blocked);
-            let a = derive(&c, 0x44);
-            assert_eq!(a.verdict(p, Mechanism::AppearanceReplacement).level, Level::Blocked);
-            assert_eq!(a.verdict(p, Mechanism::EntitySwap).level, Level::Experimental);
-        }
-    }
-
-    #[test]
-    fn works_only_for_the_proven_row_and_likely_is_unreachable_from_static_data() {
-        let c = cat();
-        let ps = [Protagonist::Lucia, Protagonist::Jason, Protagonist::Unknown];
-        for m in c.iter() {
-            for p in ps {
-                for mech in [Mechanism::AppearanceReplacement, Mechanism::EntitySwap] {
-                    let l = derive(&c, m.key).verdict(p, mech).level;
-                    let proven = m.key == VICKI_KEY && p == Protagonist::Lucia && mech == Mechanism::AppearanceReplacement;
-                    assert_eq!(l == Level::Works, proven);
-                    if mech == Mechanism::AppearanceReplacement {
-                        assert_ne!(l, Level::Likely, "unmeasured runtime facts never give Likely");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn measured_runtime_facts_are_the_only_way_to_likely() {
-        let c = cat();
-        let d = derive(&c, 0x43);
-        let r = RuntimeFacts {
-            key_resolves: Some(true),
-            meta_ped: Some(true),
-            look_data: Some(true),
-            marker_matches: Some(true),
-            filed_hash_matches: Some(true),
-            body_pieces_ok: Some(true),
-        };
-        let f = d.with_runtime(r);
-        assert_eq!(f.kind, Some(Kind::Ped));
-        assert_eq!(verdict_for(0x43, Protagonist::Lucia, &f, Mechanism::AppearanceReplacement).level, Level::Likely);
-        assert_eq!(verdict_for(0x43, Protagonist::Lucia, &f, Mechanism::EntitySwap).level, Level::Likely);
-    }
-
-    #[test]
-    fn deterministic() {
-        let c = cat();
-        for m in c.iter() {
-            assert_eq!(derive(&c, m.key), derive(&c, m.key));
-        }
     }
 }

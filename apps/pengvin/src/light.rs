@@ -35,7 +35,7 @@ pub fn install(history: bool) {
         })
     });
     match installed {
-        Ok(()) => pengvin_core::hud::on_capture(pengvin_gpu::light::toggle),
+        Ok(()) => pengvin_runtime::hud::on_capture(pengvin_gpu::light::toggle),
         Err(why) => tracing::warn!(%why, "performance capture unavailable"),
     }
 }

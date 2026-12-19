@@ -69,7 +69,7 @@ pub(super) fn exports(dir: &Path) -> Vec<Export> {
 
 /// The export file Export saves for `run_id`.
 pub(super) fn export_path(dir: &Path, run_id: &str) -> PathBuf {
-    dir.join(format!("{run_id}.json"))
+    dir.join(pengvin_core::measurement::benchmark::export_name(run_id))
 }
 
 /// The names the player gave runs, by run ID.

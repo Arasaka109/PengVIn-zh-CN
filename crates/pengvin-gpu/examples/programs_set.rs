@@ -1,17 +1,9 @@
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+#[path = "support/cli.rs"]
+mod cli;
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let Some(game) = args.next() else {
-        eprintln!("usage: programs_set GAME_DIR [JOURNAL_DIR...]");
-        std::process::exit(2);
-    };
-    let set = pengvin_gpu::d3d12x::precompile::program_set(game.as_ref()).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
+    let ([game], args) = cli::paths("programs_set GAME_DIR [JOURNAL_DIR...]");
+    let set = cli::or_exit(pengvin_gpu::d3d12x::precompile::program_set(game.as_ref()), 1);
     println!(
         "shaders.rpf: {} graphics, {} compute entries",
         set.graphics_entries, set.compute_entries
@@ -27,7 +19,7 @@ fn main() {
         "stage binaries {} in {} stage sets, code blobs {}",
         set.stage_binaries, set.stage_sets, set.code_blobs
     );
-    println!("hash {}", hex(&set.hash));
+    println!("hash {}", cli::hex(&set.hash));
     for (kind, k, why) in set.unreadable.iter().take(5) {
         println!("unreadable {kind} {k}: {why}");
     }

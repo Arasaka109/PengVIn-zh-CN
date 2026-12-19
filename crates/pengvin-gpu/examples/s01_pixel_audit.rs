@@ -1,7 +1,5 @@
 //! Export the current production S01 or S12 pair for a GFX11 pixel-only audit.
-#[allow(dead_code)]
-#[path = "../src/d3d12x/shipped.rs"]
-mod shipped;
+use pengvin_gpu::d3d12x::shipped;
 
 use pengvin_shader::native::{GraphicsPieces, primitive_stage};
 use sha2::{Digest, Sha256};

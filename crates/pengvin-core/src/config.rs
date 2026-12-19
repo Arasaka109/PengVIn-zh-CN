@@ -109,6 +109,39 @@ text!(String, Vec<String>, u32, u64, f32, f64, std::num::NonZeroU64);
 
 #[macro_export]
 macro_rules! choices {
+    (rows $ty:ident { $($value:path => $label:literal $(/ $short:literal)?),+ $(,)? }) => {
+        impl $ty {
+            pub const MENU: &'static [&'static [u8]] = &[$($crate::choices!(@menu $label $(/ $short)?)),+];
+            pub const ALL: [Self; Self::MENU.len()] = [$($value),+];
+
+            pub fn at(row: i32) -> Self {
+                Self::ALL[row.clamp(0, Self::ALL.len() as i32 - 1) as usize]
+            }
+
+            pub fn label(self) -> &'static str {
+                match self { $($value => $label),+ }
+            }
+        }
+
+        const _: () = {
+            let mut i = 0;
+            while i < $ty::ALL.len() {
+                assert!($ty::ALL[i] as usize == i);
+                i += 1;
+            }
+        };
+
+        impl $crate::config::Setting for $ty {
+            fn shape() -> $crate::config::Shape {
+                $crate::config::Shape::Choice {
+                    options: Self::ALL.iter().map(|v| $crate::config::Choice::new(v, v.label())).collect(),
+                    open: false,
+                }
+            }
+        }
+    };
+    (@menu $label:literal / $short:literal) => { concat!($short, "\0").as_bytes() };
+    (@menu $label:literal) => { concat!($label, "\0").as_bytes() };
     ($ty:ty { $($value:expr => $label:literal),+ $(,)? }) => {
         $crate::choices!(@ $ty, false, $($value => $label),+);
     };
@@ -159,6 +192,7 @@ pub fn title(name: &str) -> String {
 
 pub trait Section: Sized {
     type Layer: Default;
+    fn explicit(layer: &Self::Layer) -> usize;
     const GROUP: &'static str;
     const DIAGNOSTIC: bool;
 
@@ -305,6 +339,13 @@ macro_rules! section {
 
         impl $crate::config::Section for $name {
             type Layer = $layer;
+
+            fn explicit(layer: &Self::Layer) -> usize {
+                0 $(+ usize::from(layer.$field.is_some()))*
+                    $($(+ layer.$map.len())*)?
+                    $($(+ <$sty as $crate::config::Section>::explicit(&layer.$sub))*)?
+            }
+
             const GROUP: &'static str = $crate::section!(@group $name $(, $group)?);
             const DIAGNOSTIC: bool = $crate::section!(@audience $($audience)?);
 
@@ -449,6 +490,10 @@ macro_rules! bounded {
         $crate::text!($name);
     };
     (@shape $name:ident, $min:literal, $max:literal, $step:literal) => {
+        impl $name {
+            pub const STEPS: [f32; 3] = [$min, $max, $step];
+        }
+
         impl $crate::config::Setting for $name {
             fn shape() -> $crate::config::Shape {
                 $crate::config::Shape::Slider { min: $min, max: $max, step: $step }

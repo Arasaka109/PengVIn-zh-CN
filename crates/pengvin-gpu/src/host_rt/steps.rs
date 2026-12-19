@@ -1,4 +1,5 @@
-use super::types::{MESHLET_FLIP_WINDING_BIT, OwnedBuild, OwnedGeometry, ROCKSTAR_MESHLET_IFMT, ROCKSTAR_QUANT24_VFMT};
+use super::types::{OwnedBuild, OwnedGeometry, ROCKSTAR_MESHLET_IFMT, ROCKSTAR_QUANT24_VFMT, vk_index_type};
+use crate::vk::ffi::VK_INDEX_TYPE_UINT16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Placed {
@@ -48,7 +49,7 @@ pub(super) fn input_ranges(build: &OwnedBuild, mut each: impl FnMut(&'static str
                 ..
             } => {
                 if vertex_buffer != 0 && vertex_count != 0 {
-                    let stride = if index_format == ROCKSTAR_MESHLET_IFMT { vertex_stride & !MESHLET_FLIP_WINDING_BIT } else { vertex_stride };
+                    let (stride, _) = OwnedGeometry::effective_vertex_stride(index_format, vertex_stride);
                     let bytes = u64::from(vertex_count) * stride;
                     if vertex_format == ROCKSTAR_QUANT24_VFMT {
                         each("a BLAS build's vertices", vertex_buffer.saturating_sub(0x20), bytes + 0x20);
@@ -57,10 +58,12 @@ pub(super) fn input_ranges(build: &OwnedBuild, mut each: impl FnMut(&'static str
                     }
                 }
                 if index_buffer != 0 && index_count != 0 {
-                    let bytes = match index_format {
-                        ROCKSTAR_MESHLET_IFMT => 12,
-                        57 => u64::from(index_count) * 2,
-                        _ => u64::from(index_count) * 4,
+                    let bytes = if index_format == ROCKSTAR_MESHLET_IFMT {
+                        12
+                    } else if vk_index_type(index_format) == VK_INDEX_TYPE_UINT16 {
+                        u64::from(index_count) * 2
+                    } else {
+                        u64::from(index_count) * 4
                     };
                     each("a BLAS build's indices", index_buffer, bytes);
                 }

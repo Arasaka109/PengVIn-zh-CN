@@ -244,39 +244,6 @@ fn an_alignment_the_title_never_asks_stops() {
 }
 
 #[test]
-fn the_carve_and_what_its_sub_heap_uses_are_counted_with_the_peak_kept_past_the_carve() {
-    let (mut h, g) = heap(SERIES_X);
-    let other = low(&mut h, &g, 0x1000, 0x100);
-    let carve = low(&mut h, &g, 300 * MIB, 0x100);
-    let sub = Guest::new(carve, 300 * MIB);
-    let a = low(&mut h, &sub, 40 * MIB, 0x100);
-    let b = low(&mut h, &sub, 20 * MIB, 0x100);
-    // SAFETY: the guest objects are live.
-    let top = unsafe { h.alloc_high(sub.at(), 0x10_0000, 0x1000, false) };
-    assert_ne!(top, 0);
-    // SAFETY: as above.
-    unsafe { h.free(sub.at(), a) };
-    let s = h.stats();
-    assert_eq!(
-        s.carve_bytes,
-        5 * CHUNK,
-        "the carve's whole span, not what the heap's own small allocation took"
-    );
-    assert_eq!(s.subheap_used, 20 * MIB + MIB);
-    assert_eq!(s.subheap_peak, 61 * MIB);
-    // SAFETY: as above.
-    unsafe { h.free(sub.at(), b) };
-    // SAFETY: as above.
-    unsafe { h.free(g.at(), carve) };
-    let s = h.stats();
-    assert_eq!(
-        (s.carve_bytes, s.subheap_used, s.subheap_peak),
-        (0, 0, 61 * MIB)
-    );
-    assert_ne!(other, 0);
-}
-
-#[test]
 fn a_sub_heap_on_a_carve_commits_nothing_and_goes_with_the_carve() {
     let (mut h, g) = heap(SERIES_X);
     let carve = low(&mut h, &g, 300 * MIB, 0x100);

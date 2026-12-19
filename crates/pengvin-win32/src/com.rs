@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, RwLock};
 use pengvin_probe::Mutex;
 
@@ -33,8 +34,126 @@ pub const S_FALSE: HResult = 1;
 pub const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
 pub const E_NOTIMPL: HResult = 0x8000_4001_u32 as i32;
 pub const E_POINTER: HResult = 0x8000_4003_u32 as i32;
+pub const E_NOINTERFACE: HResult = 0x8000_4002_u32 as i32;
 pub const CLASS_E_NOAGGREGATION: HResult = 0x8004_0110_u32 as i32;
 pub const REGDB_E_CLASSNOTREG: HResult = 0x8004_0154_u32 as i32;
+
+pub const IID_IUNKNOWN: Guid = Guid::from_fields(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+
+pub(crate) type QueryFn<T> =
+    unsafe extern "win64" fn(*mut T, *const Guid, *mut *mut c_void) -> HResult;
+pub(crate) type AddRefFn<T> = unsafe extern "win64" fn(*mut T) -> u32;
+pub(crate) type ReleaseFn<T> = unsafe extern "win64" fn(*mut T) -> u32;
+
+pub(crate) trait Interface: Sized {
+    const IDS: &'static [Guid];
+    unsafe fn refs(this: *mut Self) -> *const AtomicU32;
+    unsafe fn release(this: *mut Self);
+}
+
+pub(crate) unsafe extern "win64" fn query<T: Interface>(
+    this: *mut T,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if out.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    if !T::IDS.contains(unsafe { &*riid }) {
+        unsafe { *out = std::ptr::null_mut() };
+        return E_NOINTERFACE;
+    }
+    unsafe {
+        com_addref(this);
+        *out = this.cast();
+    }
+    S_OK
+}
+
+pub(crate) unsafe extern "win64" fn com_addref<T: Interface>(this: *mut T) -> u32 {
+    unsafe { &*T::refs(this) }.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+pub(crate) unsafe extern "win64" fn com_release<T: Interface>(this: *mut T) -> u32 {
+    let count = unsafe { &*T::refs(this) }.fetch_sub(1, Ordering::AcqRel) - 1;
+    if count == 0 {
+        // SAFETY: `this` was allocated with `Box::into_raw` and refcount hit 0.
+        unsafe { drop(Box::from_raw(this)) };
+    }
+    count
+}
+
+#[repr(transparent)]
+pub(crate) struct Retained<T: Interface>(*mut T);
+
+impl<T: Interface> Retained<T> {
+    pub(crate) unsafe fn new(ptr: *mut T) -> Self {
+        unsafe { com_addref(ptr) };
+        Self(ptr)
+    }
+
+    pub(crate) fn share(&self) -> *mut c_void {
+        unsafe { com_addref(self.0) };
+        self.0.cast()
+    }
+}
+
+impl<T: Interface> Clone for Retained<T> {
+    fn clone(&self) -> Self {
+        unsafe { Self::new(self.0) }
+    }
+}
+
+impl<T: Interface> Drop for Retained<T> {
+    fn drop(&mut self) {
+        unsafe { T::release(self.0) };
+    }
+}
+
+macro_rules! interface {
+    ($object:ident: $vtbl:ident = $table:ident [$($id:ident),+] { $($slots:tt)* }) => {
+        $crate::com::interface! {
+            @table $object: $vtbl = $table [$($id),+] {
+                QueryInterface: $crate::com::QueryFn<$object> = $crate::com::query,
+                AddRef: $crate::com::AddRefFn<$object> = $crate::com::com_addref,
+                Release: $crate::com::ReleaseFn<$object> = $crate::com::com_release,
+            } { $($slots)* }
+        }
+    };
+    (@table $object:ident: $vtbl:ident = $table:ident [$($id:ident),+] $(via $base:ident)?
+        { $($prefix:ident: $kind:ty = $value:expr,)+ }
+        { $($slot:ident($($arg:ty),*) $(-> $ret:ty)? = $method:expr;)* }
+    ) => {
+        impl $crate::com::Interface for $object {
+            const IDS: &'static [$crate::com::Guid] = &[$($id,)+ $crate::com::IID_IUNKNOWN];
+
+            unsafe fn refs(this: *mut Self) -> *const std::sync::atomic::AtomicU32 {
+                unsafe { &raw const (*this).$($base.)?refs }
+            }
+
+            unsafe fn release(this: *mut Self) {
+                unsafe { ((*(*this).$($base.)?vtbl).Release)(this.cast()) };
+            }
+        }
+
+        #[repr(C)]
+        pub(crate) struct $vtbl {
+            $(pub $prefix: $kind,)+
+            $(pub $slot: unsafe extern "win64" fn(*mut $object $(, $arg)*) $(-> $ret)?,)*
+        }
+
+        static $table: $vtbl = $vtbl {
+            $($prefix: $value,)+
+            $($slot: $method,)*
+        };
+    };
+}
+
+pub(crate) use interface;
+
+pub(crate) unsafe extern "win64" fn stub_notimpl<T>(_this: *mut T) -> HResult {
+    E_NOTIMPL
+}
 
 pub type ComClassFactory =
     unsafe extern "win64" fn(rclsid: *const Guid, riid: *const Guid, ppv: *mut *mut c_void) -> HResult;

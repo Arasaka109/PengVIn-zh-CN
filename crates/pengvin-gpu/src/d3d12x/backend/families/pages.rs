@@ -19,17 +19,8 @@ pub(super) struct Pages {
 }
 
 struct Page {
-    ctx: &'static VkContext,
-    buffer: Option<VkBufferAlloc>,
+    buffer: VkBufferAlloc,
     used: u64,
-}
-
-impl Drop for Page {
-    fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take() {
-            self.ctx.destroy_buffer_alloc(buffer);
-        }
-    }
 }
 
 impl Pages {
@@ -50,7 +41,6 @@ impl Pages {
                 || !b.device_address.is_multiple_of(16)
                 || b.device_address.checked_add(size).is_none()
             {
-                ctx.destroy_buffer_alloc(b);
                 return None;
             }
             Some(b)
@@ -86,11 +76,7 @@ impl Pages {
             buffer
         };
         let index = self.pages.len();
-        self.pages.push(Page {
-            ctx,
-            buffer: Some(buffer),
-            used: 0,
-        });
+        self.pages.push(Page { buffer, used: 0 });
         tracing::debug!(
             local_bytes = self.local,
             host_bytes = self.host,
@@ -112,17 +98,13 @@ impl Pages {
         if count == 0 || !program.len().is_multiple_of(16) {
             return None;
         }
-        let space = self.pages.iter().position(|page| {
-            page.buffer
-                .as_ref()
-                .is_some_and(|b| b.size - page.used >= size)
-        });
+        let space = self.pages.iter().position(|page| page.buffer.size - page.used >= size);
         let index = match space {
             Some(index) => index,
             None => self.add(ctx, size)?,
         };
         let page = &mut self.pages[index];
-        let buffer = page.buffer.as_ref()?;
+        let buffer = &page.buffer;
         let address = buffer.device_address + page.used;
         let mut header = [0u8; 16];
         header[..4].copy_from_slice(&start.to_le_bytes());

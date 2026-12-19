@@ -644,7 +644,7 @@ pub fn tick() {
     }
     let now = crate::preview_copy::now_ms();
     let open = st.gate.update(crate::body_shape::blocked(base), now);
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = crate::target::status().copy;
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
     let target = match bp::target(copy, player) {
         Ok(t) => t,

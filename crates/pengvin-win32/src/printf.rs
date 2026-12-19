@@ -1,7 +1,11 @@
 
 #![allow(non_snake_case)]
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::borrow::Cow;
+use std::ffi::{CStr, c_int, c_void};
+
+use crate::crt::{invalid_parameter, refuse};
+use crate::fs::{Text, text_len};
 
 const LEGACY_NULL_TERMINATION: u64 = 1;
 const STANDARD_SNPRINTF: u64 = 2;
@@ -57,8 +61,7 @@ struct Spec {
     conversion: u32,
 }
 
-fn parse(format: &[impl Copy + Into<u32>], mut at: usize, args: &mut Args) -> Option<(Spec, usize)> {
-    let ch = |i: usize| format.get(i).copied().map(Into::into).unwrap_or(0);
+fn parse(ch: impl Fn(usize) -> u32, mut at: usize, args: &mut Args) -> Option<(Spec, usize)> {
     let mut flags = String::new();
     while let Some(f) = char::from_u32(ch(at)).filter(|c| "-+ #0".contains(*c)) {
         flags.push(f);
@@ -240,32 +243,29 @@ fn string_arg<T>(out: &mut Vec<T>, ptr: u64, chars: Chars, limit: Option<i64>, u
     }
 }
 
-fn render_wide(format: &[u32], args: Args, options: u64) -> Option<Vec<u16>> {
-    render_as(format, args, true, options, std::convert::identity)
-}
-
 fn render_as<T: Copy>(
-    format: &[impl Copy + Into<u32>],
+    format: &[impl Text],
     mut args: Args,
     wide: bool,
     options: u64,
     unit: impl Fn(u16) -> T,
 ) -> Option<Vec<T>> {
+    let ch = |i: usize| format.get(i).map_or(0, |c| u32::from(c.to_wide()));
     let mut out = Vec::with_capacity(format.len());
     let mut at = 0;
     while at < format.len() {
-        let c = format[at].into();
+        let c = ch(at);
         at += 1;
         if c != u32::from(b'%') {
             out.push(unit(c as u16));
             continue;
         }
-        if format.get(at).is_some_and(|&c| c.into() == u32::from(b'%')) {
+        if ch(at) == u32::from(b'%') {
             out.push(unit(u16::from(b'%')));
             at += 1;
             continue;
         }
-        let (spec, next) = parse(format, at, &mut args)?;
+        let (spec, next) = parse(&ch, at, &mut args)?;
         at = next;
         // In the wide functions with the legacy specifiers (the default), `%s`/`%c` are wide
         // and `%S`/`%C` narrow; in the narrow ones the other way round.
@@ -360,28 +360,24 @@ fn render_as<T: Copy>(
 
 /// # Safety
 /// `format` is NUL-terminated.
-unsafe fn narrow_units(format: *const c_char) -> Vec<u32> {
+unsafe fn format_units<T: Text>(format: *const T) -> Vec<u32> {
     // SAFETY: the caller's contract.
-    unsafe { CStr::from_ptr(format) }
-        .to_bytes()
-        .iter()
-        .map(|&b| u32::from(b))
+    (0..unsafe { text_len(format) })
+        .map(|i| u32::from(unsafe { format.add(i).read_unaligned() }.to_wide()))
         .collect()
 }
 
-/// # Safety
-/// `format` is NUL-terminated.
-unsafe fn wide_units(format: *const u16) -> Vec<u32> {
-    let mut out = Vec::new();
-    // SAFETY: the caller's contract.
-    unsafe {
-        let mut p = format;
-        while *p != 0 {
-            out.push(u32::from(*p));
-            p = p.add(1);
-        }
+unsafe fn units<'a, T: Text>(text: *const T) -> Cow<'a, [T]> {
+    let len = unsafe { text_len(text) };
+    if text.is_aligned() {
+        Cow::Borrowed(unsafe { std::slice::from_raw_parts(text, len) })
+    } else {
+        Cow::Owned(
+            (0..len)
+                .map(|i| unsafe { text.add(i).read_unaligned() })
+                .collect(),
+        )
     }
-    out
 }
 
 /// Narrow output of a narrow format: each unit is one byte. The "C" locale, the only one
@@ -393,9 +389,13 @@ fn narrow_byte(u: u16) -> u8 {
     u8::try_from(u).unwrap_or(b'?')
 }
 
-fn invalid_parameter() {
-    // SAFETY: the CRT's handler for an invalid parameter.
-    unsafe { crate::crt::_invalid_parameter_noinfo() };
+unsafe fn render<T: Text>(format: *const T, args: *const u64, options: u64) -> Option<Vec<T>> {
+    if format.is_null() {
+        return None;
+    }
+    let wide = size_of::<T>() == 2;
+    let unit = |u: u16| T::from_wide(if wide { u } else { u16::from(narrow_byte(u)) });
+    render_as(&unsafe { units(format) }, Args(args), wide, options, unit)
 }
 
 /// # Safety
@@ -445,247 +445,148 @@ unsafe fn store_s<T: Copy + Default>(text: &[T], buffer: *mut T, size: usize) ->
         }
         buffer.write(T::default());
     }
-    crate::crt::set_host_errno(libc::ERANGE);
-    invalid_parameter();
-    -1
-}
-
-pub(crate) unsafe extern "win64" fn __stdio_common_vsprintf(
-    options: u64,
-    buffer: *mut c_char,
-    count: usize,
-    format: *const c_char,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if format.is_null() {
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = format_narrow(unsafe { CStr::from_ptr(format) }.to_bytes(), args, options) else {
-        invalid_parameter();
-        return -1;
-    };
-    // SAFETY: the caller's buffer of `count` bytes.
-    unsafe { store(&text, buffer.cast::<u8>(), count, options) }
-}
-
-fn format_narrow(format: &[u8], args: *const u64, options: u64) -> Option<Vec<u8>> {
-    render_as(format, Args(args), false, options, narrow_byte)
+    refuse(libc::ERANGE, -1)
 }
 
 pub(crate) fn format_insert(format: &[u8], args: &[u64; 5]) -> Option<Vec<u8>> {
-    format_narrow(format, args.as_ptr(), 0)
+    render_as(format, Args(args.as_ptr()), false, 0, narrow_byte)
 }
 
 pub(crate) fn format_insert_wide(format: &[u8], args: &[u64; 5]) -> Option<Vec<u16>> {
     render_as(format, Args(args.as_ptr()), true, LEGACY_WIDE_SPECIFIERS, std::convert::identity)
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vsprintf_s(
-    options: u64,
-    buffer: *mut c_char,
-    size: usize,
-    format: *const c_char,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if format.is_null() {
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = format_narrow(unsafe { CStr::from_ptr(format) }.to_bytes(), args, options) else {
-        invalid_parameter();
-        return -1;
-    };
-    // SAFETY: the caller's buffer of `size` bytes.
-    unsafe { store_s(&text, buffer.cast::<u8>(), size) }
-}
-
-/// `_vsnprintf_s`: at most `count` bytes (`_TRUNCATE`: as many as fit), and a NUL, in a buffer
-/// of `size`. Cut short by `count` or `_TRUNCATE` it returns -1; when `count` does not fit the
-/// buffer and the text does not either, the buffer is emptied and the CRT refuses (`ERANGE`).
-pub(crate) unsafe extern "win64" fn __stdio_common_vsnprintf_s(
-    options: u64,
-    buffer: *mut c_char,
-    size: usize,
-    count: usize,
-    format: *const c_char,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if format.is_null() {
-        crate::crt::set_host_errno(libc::EINVAL);
-        invalid_parameter();
-        return -1;
-    }
-    // Nothing to write and nowhere to write it: the UCRT returns 0.
-    if count == 0 && buffer.is_null() && size == 0 {
-        return 0;
-    }
-    if buffer.is_null() || size == 0 {
-        crate::crt::set_host_errno(libc::EINVAL);
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = format_narrow(unsafe { CStr::from_ptr(format) }.to_bytes(), args, options) else {
-        crate::crt::set_host_errno(libc::EINVAL);
-        invalid_parameter();
-        return -1;
-    };
-    let n = text.len();
-    let room = if count == TRUNCATE { size - 1 } else { count.min(size - 1) };
-    if n > room && count != TRUNCATE && count >= size {
-        // SAFETY: `size` is at least 1.
-        unsafe { buffer.write(0) };
-        crate::crt::set_host_errno(libc::ERANGE);
-        invalid_parameter();
-        return -1;
-    }
-    let kept = n.min(room);
-    // SAFETY: `kept` + 1 bytes fit in `size`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(text.as_ptr(), buffer.cast::<u8>(), kept);
-        buffer.add(kept).write(0);
-    }
-    if n > room { -1 } else { n as c_int }
-}
-
-pub(crate) unsafe extern "win64" fn __stdio_common_vswprintf(
-    options: u64,
-    buffer: *mut u16,
-    count: usize,
-    format: *const u16,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if format.is_null() {
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = render_wide(&unsafe { wide_units(format) }, Args(args), options) else {
-        invalid_parameter();
-        return -1;
-    };
-    // SAFETY: the caller's buffer of `count` units.
-    unsafe { store(&text, buffer, count, options) }
-}
-
-pub(crate) unsafe extern "win64" fn __stdio_common_vswprintf_s(
-    options: u64,
-    buffer: *mut u16,
-    size: usize,
-    format: *const u16,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if format.is_null() {
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = render_wide(&unsafe { wide_units(format) }, Args(args), options) else {
-        invalid_parameter();
-        return -1;
-    };
-    // SAFETY: the caller's buffer of `size` units.
-    unsafe { store_s(&text, buffer, size) }
-}
-
-pub(crate) unsafe extern "win64" fn __stdio_common_vsnwprintf_s(
-    options: u64,
-    buffer: *mut u16,
-    size: usize,
-    count: usize,
-    format: *const u16,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if format.is_null() || buffer.is_null() || size == 0 {
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = render_wide(&unsafe { wide_units(format) }, Args(args), options) else {
-        invalid_parameter();
-        return -1;
-    };
-    let n = text.len();
-    let room = if count == TRUNCATE { size - 1 } else { count.min(size - 1) };
-    if n > room && count != TRUNCATE && count >= size {
-        // SAFETY: `size` is at least 1.
-        unsafe { buffer.write(0) };
-        crate::crt::set_host_errno(libc::ERANGE);
-        invalid_parameter();
-        return -1;
-    }
-    let kept = n.min(room);
-    // SAFETY: `kept` + 1 units fit in `size`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, kept);
-        buffer.add(kept).write(0);
-    }
-    if n > room { -1 } else { n as c_int }
-}
-
 unsafe extern "C" {
     fn fwrite(ptr: *const c_void, size: usize, n: usize, file: *mut c_void) -> usize;
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vfprintf(
-    options: u64,
-    file: *mut c_void,
-    format: *const c_char,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if file.is_null() || format.is_null() {
-        invalid_parameter();
-        return -1;
+text_pairs! {
+    fn __stdio_common_vsprintf, __stdio_common_vswprintf(
+        options: u64,
+        buffer: *mut T,
+        count: usize,
+        format: *const T,
+        _locale: *mut c_void,
+        args: *const u64,
+    ) -> c_int {
+        match unsafe { render(format, args, options) } {
+            Some(text) => unsafe { store(&text, buffer, count, options) },
+            None => refused(),
+        }
     }
-    // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = format_narrow(unsafe { CStr::from_ptr(format) }.to_bytes(), args, options) else {
-        invalid_parameter();
-        return -1;
-    };
-    // SAFETY: a stream `fopen` or `__acrt_iob_func` gave the title (glibc's).
-    if unsafe { fwrite(text.as_ptr().cast(), 1, text.len(), file) } != text.len() {
-        return -1;
+
+    fn __stdio_common_vsprintf_s, __stdio_common_vswprintf_s(
+        options: u64,
+        buffer: *mut T,
+        size: usize,
+        format: *const T,
+        _locale: *mut c_void,
+        args: *const u64,
+    ) -> c_int {
+        match unsafe { render(format, args, options) } {
+            Some(text) => unsafe { store_s(&text, buffer, size) },
+            None => refused(),
+        }
     }
-    text.len() as c_int
+
+    /// `_vsnprintf_s`: at most `count` bytes (`_TRUNCATE`: as many as fit), and a NUL, in a buffer
+    /// of `size`. Cut short by `count` or `_TRUNCATE` it returns -1; when `count` does not fit the
+    /// buffer and the text does not either, the buffer is emptied and the CRT refuses (`ERANGE`).
+    fn __stdio_common_vsnprintf_s, __stdio_common_vsnwprintf_s(
+        options: u64,
+        buffer: *mut T,
+        size: usize,
+        count: usize,
+        format: *const T,
+        _locale: *mut c_void,
+        args: *const u64,
+    ) -> c_int {
+        if format.is_null() {
+            return refuse(libc::EINVAL, -1);
+        }
+        // Nothing to write and nowhere to write it: the UCRT returns 0.
+        if count == 0 && buffer.is_null() && size == 0 {
+            return 0;
+        }
+        if buffer.is_null() || size == 0 {
+            return refuse(libc::EINVAL, -1);
+        }
+        let Some(text) = (unsafe { render(format, args, options) }) else {
+            return refuse(libc::EINVAL, -1);
+        };
+        let n = text.len();
+        let room = if count == TRUNCATE { size - 1 } else { count.min(size - 1) };
+        if n > room && count != TRUNCATE && count >= size {
+            // SAFETY: `size` is at least 1.
+            unsafe { buffer.write(T::default()) };
+            return refuse(libc::ERANGE, -1);
+        }
+        let kept = n.min(room);
+        // SAFETY: `kept` + 1 units fit in `size`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, kept);
+            buffer.add(kept).write(T::default());
+        }
+        if n > room { -1 } else { n as c_int }
+    }
+
+    fn __stdio_common_vfprintf, __stdio_common_vfwprintf(
+        options: u64,
+        file: *mut c_void,
+        format: *const T,
+        _locale: *mut c_void,
+        args: *const u64,
+    ) -> c_int {
+        if file.is_null() || format.is_null() {
+            return refused();
+        }
+        let wide = size_of::<T>() == 2;
+        let Some(bytes) = render_as(&unsafe { units(format) }, Args(args), wide, options, narrow_byte)
+        else {
+            return refused();
+        };
+        // SAFETY: a stream `fopen` or `__acrt_iob_func` gave the title (glibc's).
+        if unsafe { fwrite(bytes.as_ptr().cast(), 1, bytes.len(), file) } != bytes.len() {
+            return -1;
+        }
+        bytes.len() as c_int
+    }
+
+    fn __stdio_common_vsscanf, __stdio_common_vswscanf(
+        options: u64,
+        buffer: *const T,
+        count: usize,
+        format: *const T,
+        _locale: *mut c_void,
+        args: *const u64,
+    ) -> c_int {
+        if buffer.is_null() || format.is_null() {
+            return refused();
+        }
+        let wide = size_of::<T>() == 2;
+        // SAFETY: the caller's input, `count` units or NUL-terminated.
+        let source: Vec<u16> = (0..count)
+            .map(|i| unsafe { buffer.add(i).read_unaligned() }.to_wide())
+            .take_while(|&unit| unit != 0)
+            .collect();
+        let bytes: Vec<u8> = source
+            .iter()
+            .map(|&u| if u < 0x80 || !wide { u as u8 } else { 0x7f })
+            .collect();
+        // SAFETY: the caller's NUL-terminated format.
+        let format = unsafe { format_units(format) };
+        scan(&bytes, &source, &format, Args(args), wide, options)
+    }
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vfwprintf(
-    options: u64,
-    file: *mut c_void,
-    format: *const u16,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if file.is_null() || format.is_null() {
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's NUL-terminated format.
-    let Some(text) = render_wide(&unsafe { wide_units(format) }, Args(args), options) else {
-        invalid_parameter();
-        return -1;
-    };
-    let bytes: Vec<_> = text.iter().copied().map(narrow_byte).collect();
-    // SAFETY: as above.
-    if unsafe { fwrite(bytes.as_ptr().cast(), 1, bytes.len(), file) } != bytes.len() {
-        return -1;
-    }
-    text.len() as c_int
+fn refused() -> c_int {
+    invalid_parameter();
+    -1
 }
 
 fn scan(
     input: &[u8],
-    wide_source: Option<&[u16]>,
+    source: &[u16],
     format: &[u32],
     mut args: Args,
     wide: bool,
@@ -728,7 +629,8 @@ fn scan(
             f += 1;
         }
         let mut no_args = Args(std::ptr::null());
-        let Some((spec, next)) = parse(format, f, &mut no_args) else {
+        let Some((spec, next)) = parse(|i| format.get(i).copied().unwrap_or(0), f, &mut no_args)
+        else {
             return assigned;
         };
         f = next;
@@ -796,7 +698,7 @@ fn scan(
                     if n > room {
                         return assigned;
                     }
-                    copy_out(target, chars, &rest[..n], wide_source.map(|w| &w[at..at + n]), false);
+                    copy_out(target, chars, &rest[..n], &source[at..at + n], false);
                 }
                 n
             }
@@ -832,7 +734,7 @@ fn scan(
                     if n + 1 > room {
                         return assigned;
                     }
-                    copy_out(target, chars, &rest[..n], wide_source.map(|w| &w[at..at + n]), true);
+                    copy_out(target, chars, &rest[..n], &source[at..at + n], true);
                 }
                 n
             }
@@ -906,7 +808,7 @@ fn scan(
     assigned
 }
 
-fn copy_out(target: u64, chars: Chars, bytes: &[u8], wide_units: Option<&[u16]>, terminate: bool) {
+fn copy_out(target: u64, chars: Chars, bytes: &[u8], units: &[u16], terminate: bool) {
     // SAFETY: the caller's buffer, large enough by the title's contract (or its `_s` size).
     unsafe {
         match chars {
@@ -919,217 +821,30 @@ fn copy_out(target: u64, chars: Chars, bytes: &[u8], wide_units: Option<&[u16]>,
             }
             Chars::Wide => {
                 let p = target as *mut u16;
-                for (i, &b) in bytes.iter().enumerate() {
-                    p.add(i).write(wide_units.map_or(u16::from(b), |w| w[i]));
-                }
+                std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
                 if terminate {
-                    p.add(bytes.len()).write(0);
+                    p.add(units.len()).write(0);
                 }
             }
         }
     }
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vsscanf(
-    options: u64,
-    buffer: *const c_char,
-    count: usize,
-    format: *const c_char,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if buffer.is_null() || format.is_null() {
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's input, `count` bytes or NUL-terminated (`count` is `usize::MAX`).
-    let input = unsafe {
-        let all = CStr::from_ptr(buffer).to_bytes();
-        &all[..all.len().min(count)]
-    };
-    // SAFETY: the caller's NUL-terminated format.
-    let format = unsafe { narrow_units(format) };
-    scan(input, None, &format, Args(args), false, options)
+aligned_trampolines! {
+    pengvin_vsprintf_align => __stdio_common_vsprintf(2),
+    pengvin_vsprintf_s_align => __stdio_common_vsprintf_s(2),
+    pengvin_vsnprintf_s_align => __stdio_common_vsnprintf_s(3),
+    pengvin_vswprintf_align => __stdio_common_vswprintf(2),
+    pengvin_vswprintf_s_align => __stdio_common_vswprintf_s(2),
+    pengvin_vsnwprintf_s_align => __stdio_common_vsnwprintf_s(3),
+    pengvin_vfprintf_align => __stdio_common_vfprintf(1),
+    pengvin_vfwprintf_align => __stdio_common_vfwprintf(1),
+    pengvin_vsscanf_align => __stdio_common_vsscanf(2),
+    pengvin_vswscanf_align => __stdio_common_vswscanf(2),
 }
 
-pub(crate) unsafe extern "win64" fn __stdio_common_vswscanf(
-    options: u64,
-    buffer: *const u16,
-    count: usize,
-    format: *const u16,
-    _locale: *mut c_void,
-    args: *const u64,
-) -> c_int {
-    if buffer.is_null() || format.is_null() {
-        invalid_parameter();
-        return -1;
-    }
-    // SAFETY: the caller's input, `count` units or NUL-terminated.
-    let units: Vec<u16> = unsafe { wide_units(buffer) }
-        .into_iter()
-        .take(count)
-        .map(|u| u as u16)
-        .collect();
-    let bytes: Vec<u8> = units.iter().map(|&u| if u < 0x80 { u as u8 } else { 0x7f }).collect();
-    // SAFETY: the caller's NUL-terminated format.
-    let format = unsafe { wide_units(format) };
-    scan(&bytes, Some(&units), &format, Args(args), true, options)
-}
-
-// Aligning trampolines for the printf-family exports. Guest callers
-// reached through fiber switches have been observed entering these
-// exports with the stack off by 8 (rsp ≡ 0 at entry instead of the
-// ABI's 8); the Rust implementations' aligned SSE spills then fault
-// (#GP on vmovaps). Each trampoline snapshots the stack arguments
-// into registers, aligns rsp, rebuilds the argument slots in its
-// own frame (slots land only on its own dead copy slots, never on
-// the saved rbp or the return address), and calls the implementation
-// through a slot filled by `resolve`. Register arguments pass
-// through untouched; the third stack slot is copied unconditionally
-// (garbage-tolerant for the 5/6-argument exports).
-macro_rules! align_trampoline {
-    ($label:literal, $slot:literal) => {
-        std::arch::global_asm!(concat!(
-            ".text\n",
-            ".globl ", $label, "\n",
-            $label, ":\n",
-            "push rbp\n",
-            "mov rbp, rsp\n",
-            "mov r10, qword ptr [rbp + 0x30]\n",
-            "mov r11, qword ptr [rbp + 0x38]\n",
-            "mov rax, qword ptr [rbp + 0x40]\n",
-            "push rax\n",
-            "push r11\n",
-            "push r10\n",
-            "and rsp, -16\n",
-            "sub rsp, 0x20\n",
-            "mov qword ptr [rsp + 0x20], r10\n",
-            "mov qword ptr [rsp + 0x28], r11\n",
-            "mov qword ptr [rsp + 0x30], rax\n",
-            "mov rax, qword ptr [rip + ", $slot, "]\n",
-            "call rax\n",
-            "mov rsp, rbp\n",
-            "pop rbp\n",
-            "ret\n",
-        ));
-    };
-}
-
-std::arch::global_asm!(
-    ".data\n",
-    ".balign 8\n",
-    ".globl pengvin_vsprintf_impl_slot\npengvin_vsprintf_impl_slot: .quad 0\n",
-    ".globl pengvin_vsprintf_s_impl_slot\npengvin_vsprintf_s_impl_slot: .quad 0\n",
-    ".globl pengvin_vsnprintf_s_impl_slot\npengvin_vsnprintf_s_impl_slot: .quad 0\n",
-    ".globl pengvin_vswprintf_impl_slot\npengvin_vswprintf_impl_slot: .quad 0\n",
-    ".globl pengvin_vswprintf_s_impl_slot\npengvin_vswprintf_s_impl_slot: .quad 0\n",
-    ".globl pengvin_vsnwprintf_s_impl_slot\npengvin_vsnwprintf_s_impl_slot: .quad 0\n",
-    ".globl pengvin_vfprintf_impl_slot\npengvin_vfprintf_impl_slot: .quad 0\n",
-    ".globl pengvin_vfwprintf_impl_slot\npengvin_vfwprintf_impl_slot: .quad 0\n",
-    ".globl pengvin_vsscanf_impl_slot\npengvin_vsscanf_impl_slot: .quad 0\n",
-    ".globl pengvin_vswscanf_impl_slot\npengvin_vswscanf_impl_slot: .quad 0\n",
-);
-
-align_trampoline!("pengvin_vsprintf_align", "pengvin_vsprintf_impl_slot");
-align_trampoline!("pengvin_vsprintf_s_align", "pengvin_vsprintf_s_impl_slot");
-align_trampoline!("pengvin_vsnprintf_s_align", "pengvin_vsnprintf_s_impl_slot");
-align_trampoline!("pengvin_vswprintf_align", "pengvin_vswprintf_impl_slot");
-align_trampoline!("pengvin_vswprintf_s_align", "pengvin_vswprintf_s_impl_slot");
-align_trampoline!("pengvin_vsnwprintf_s_align", "pengvin_vsnwprintf_s_impl_slot");
-align_trampoline!("pengvin_vfprintf_align", "pengvin_vfprintf_impl_slot");
-align_trampoline!("pengvin_vfwprintf_align", "pengvin_vfwprintf_impl_slot");
-align_trampoline!("pengvin_vsscanf_align", "pengvin_vsscanf_impl_slot");
-align_trampoline!("pengvin_vswscanf_align", "pengvin_vswscanf_impl_slot");
-
-unsafe extern "C" {
-    fn pengvin_vsprintf_align();
-    fn pengvin_vsprintf_s_align();
-    fn pengvin_vsnprintf_s_align();
-    fn pengvin_vswprintf_align();
-    fn pengvin_vswprintf_s_align();
-    fn pengvin_vsnwprintf_s_align();
-    fn pengvin_vfprintf_align();
-    fn pengvin_vfwprintf_align();
-    fn pengvin_vsscanf_align();
-    fn pengvin_vswscanf_align();
-    static mut pengvin_vsprintf_impl_slot: usize;
-    static mut pengvin_vsprintf_s_impl_slot: usize;
-    static mut pengvin_vsnprintf_s_impl_slot: usize;
-    static mut pengvin_vswprintf_impl_slot: usize;
-    static mut pengvin_vswprintf_s_impl_slot: usize;
-    static mut pengvin_vsnwprintf_s_impl_slot: usize;
-    static mut pengvin_vfprintf_impl_slot: usize;
-    static mut pengvin_vfwprintf_impl_slot: usize;
-    static mut pengvin_vsscanf_impl_slot: usize;
-    static mut pengvin_vswscanf_impl_slot: usize;
-}
-
-/// Publish `imp` in the trampoline's slot and export the trampoline.
-fn aligned_export(slot: *mut usize, imp: usize, trampoline: usize) -> usize {
-    // SAFETY: the slot is this module's own .data quad, written before
-    // the trampoline address is handed to any guest binding.
-    unsafe { *slot = imp };
-    trampoline
-}
-
-pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    // SAFETY: slots and trampolines are defined above; each store
-    // publishes the matching Rust implementation before its trampoline
-    // address can reach a guest.
-    let addr = match name {
-        "__stdio_common_vsprintf" => aligned_export(
-            &raw mut pengvin_vsprintf_impl_slot,
-            __stdio_common_vsprintf as *const () as usize,
-            pengvin_vsprintf_align as *const () as usize,
-        ),
-        "__stdio_common_vsprintf_s" => aligned_export(
-            &raw mut pengvin_vsprintf_s_impl_slot,
-            __stdio_common_vsprintf_s as *const () as usize,
-            pengvin_vsprintf_s_align as *const () as usize,
-        ),
-        "__stdio_common_vsnprintf_s" => aligned_export(
-            &raw mut pengvin_vsnprintf_s_impl_slot,
-            __stdio_common_vsnprintf_s as *const () as usize,
-            pengvin_vsnprintf_s_align as *const () as usize,
-        ),
-        "__stdio_common_vswprintf" => aligned_export(
-            &raw mut pengvin_vswprintf_impl_slot,
-            __stdio_common_vswprintf as *const () as usize,
-            pengvin_vswprintf_align as *const () as usize,
-        ),
-        "__stdio_common_vswprintf_s" => aligned_export(
-            &raw mut pengvin_vswprintf_s_impl_slot,
-            __stdio_common_vswprintf_s as *const () as usize,
-            pengvin_vswprintf_s_align as *const () as usize,
-        ),
-        "__stdio_common_vsnwprintf_s" => aligned_export(
-            &raw mut pengvin_vsnwprintf_s_impl_slot,
-            __stdio_common_vsnwprintf_s as *const () as usize,
-            pengvin_vsnwprintf_s_align as *const () as usize,
-        ),
-        "__stdio_common_vfprintf" => aligned_export(
-            &raw mut pengvin_vfprintf_impl_slot,
-            __stdio_common_vfprintf as *const () as usize,
-            pengvin_vfprintf_align as *const () as usize,
-        ),
-        "__stdio_common_vfwprintf" => aligned_export(
-            &raw mut pengvin_vfwprintf_impl_slot,
-            __stdio_common_vfwprintf as *const () as usize,
-            pengvin_vfwprintf_align as *const () as usize,
-        ),
-        "__stdio_common_vsscanf" => aligned_export(
-            &raw mut pengvin_vsscanf_impl_slot,
-            __stdio_common_vsscanf as *const () as usize,
-            pengvin_vsscanf_align as *const () as usize,
-        ),
-        "__stdio_common_vswscanf" => aligned_export(
-            &raw mut pengvin_vswscanf_impl_slot,
-            __stdio_common_vswscanf as *const () as usize,
-            pengvin_vswscanf_align as *const () as usize,
-        ),
-        _ => return crate::stdio::resolve(_dll, name),
-    };
-    Some(addr)
+pub fn resolve(dll: &str, name: &str) -> Option<usize> {
+    aligned_export(name).or_else(|| crate::stdio::resolve(dll, name))
 }
 
 #[cfg(test)]

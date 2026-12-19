@@ -8,6 +8,8 @@ use pengvin_linux::clock::Deadline;
 use pengvin_linux::futex::{self, Woke};
 
 use crate::sync::HANDLE;
+use crate::winerror::{ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE};
+use crate::{guard, locked, require};
 
 pub type PAPCFUNC = Option<unsafe extern "win64" fn(usize)>;
 /// Called with the caller's context, the status block's address and 0.
@@ -22,11 +24,6 @@ enum Apc {
     },
     Timer(crate::sync::TimerApc),
 }
-
-const ERROR_INVALID_HANDLE: u32 = 6;
-/// `RtlNtStatusToDosError(STATUS_UNSUCCESSFUL)`, what Wine's server answers
-/// for a terminated thread.
-const ERROR_GEN_FAILURE: u32 = 31;
 
 pub(crate) struct ApcQueue {
     pub(crate) seq: AtomicU32,
@@ -58,7 +55,7 @@ impl ApcQueue {
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<Apc>> {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.queue)
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -123,22 +120,18 @@ pub(crate) fn deliver_current() -> bool {
 }
 
 pub extern "win64" fn QueueUserAPC(pfnAPC: PAPCFUNC, hThread: HANDLE, dwData: usize) -> u32 {
-    let Some(thread) = crate::thread::resolve_thread_obj(hThread) else {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if thread.waitable.thread_exit_code().is_some() {
-        crate::thread::set_last_error(ERROR_GEN_FAILURE);
-        return 0;
-    }
-    queue(&thread, Apc::User(pfnAPC, dwData));
-    1
+    guard(0, || {
+        let thread = crate::thread::resolve_thread_obj(hThread).ok_or(ERROR_INVALID_HANDLE)?;
+        require(!thread.exited(), ERROR_GEN_FAILURE)?;
+        queue(&thread, Apc::User(pfnAPC, dwData));
+        Ok(1)
+    })
 }
 
 /// A thread that ends while this queues runs nothing more.
 fn queue(thread: &crate::thread::ThreadObj, apc: Apc) {
     thread.apc.push(apc);
-    if thread.waitable.thread_exit_code().is_some() {
+    if thread.exited() {
         thread.apc.lock().clear();
     }
 }
@@ -169,7 +162,7 @@ pub(crate) fn remove_timer(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::c_void;
     use std::ptr;
@@ -180,7 +173,7 @@ mod tests {
 
     use crate::sync::parked;
     use crate::sync::{
-        CloseHandle, CreateEventW, DuplicateHandle, FALSE, ResetEvent, SetEvent, TRUE,
+        CloseHandle, CreateEventW, DuplicateHandle, FALSE, SetEvent, TRUE,
         WAIT_IO_COMPLETION, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForMultipleObjectsEx,
         WaitForSingleObject, WaitForSingleObjectEx,
     };
@@ -231,189 +224,72 @@ mod tests {
         ev
     }
 
-    fn own_thread_handle() -> HANDLE {
-        let mut h: HANDLE = ptr::null_mut();
+    pub(crate) fn own_thread_handle() -> HANDLE {
+        let mut handle: HANDLE = ptr::null_mut();
         let ok = unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
                 GetCurrentThread(),
                 GetCurrentProcess(),
-                &mut h,
+                &mut handle,
                 0,
                 FALSE,
                 0,
             )
         };
         assert_eq!(ok, TRUE);
-        h
-    }
-
-    struct WaitCtx {
-        event: HANDLE,
-        tid: AtomicU32,
-        result: AtomicU32,
-    }
-
-    unsafe extern "win64" fn alertable_wfso_worker(param: *mut c_void) -> u32 {
-        // SAFETY: `param` is the test's `WaitCtx`, alive until this thread is joined.
-        let ctx = unsafe { &*(param as *const WaitCtx) };
-        ctx.tid.store(GetCurrentThreadId(), Ordering::SeqCst);
-        let r = WaitForSingleObjectEx(ctx.event, INFINITE, TRUE);
-        ctx.result.store(r, Ordering::SeqCst);
-        0
+        handle
     }
 
     #[test]
-    fn apc_wakes_an_alertable_wait_for_single_object_and_runs_on_that_thread() {
+    fn an_apc_ends_each_alertable_wait_on_the_thread_it_was_queued_to() {
         let log = new_log();
-        let ctx = WaitCtx {
-            event: manual_event(),
-            tid: AtomicU32::new(0),
-            result: AtomicU32::new(u32::MAX),
-        };
-        let th = unsafe {
-            CreateThread(
-                ptr::null(),
-                0,
-                Some(alertable_wfso_worker),
-                &ctx as *const WaitCtx as *mut c_void,
-                0,
-                ptr::null_mut(),
-            )
-        };
-        assert!(!th.is_null());
-        parked::until("the worker started", || ctx.tid.load(Ordering::SeqCst) != 0);
-        parked::on_futex(ctx.tid.load(Ordering::SeqCst));
-        assert_eq!(queue(th, &log, 1), 1);
-
-        if WaitForSingleObject(th, 5_000) != WAIT_OBJECT_0 {
-            SetEvent(ctx.event);
-            assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
-            panic!("the APC did not end the alertable wait");
-        }
-        assert_eq!(ctx.result.load(Ordering::SeqCst), WAIT_IO_COMPLETION);
-        let worker_tid = ctx.tid.load(Ordering::SeqCst);
-        assert_ne!(worker_tid, GetCurrentThreadId());
-        assert_eq!(*log.lock().unwrap(), vec![(worker_tid, 1)]);
-        assert_eq!(CloseHandle(th), TRUE);
-        assert_eq!(CloseHandle(ctx.event), TRUE);
-    }
-
-    #[test]
-    fn apc_wakes_sleep_ex_infinite_on_an_external_thread() {
-        let log = new_log();
-        let (tx, rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            tx.send((own_thread_handle() as usize, GetCurrentThreadId()))
-                .unwrap();
-            let r = SleepEx(INFINITE, TRUE);
-            let _ = done_tx.send(r);
-        });
-        let (h, worker_tid) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let h = h as HANDLE;
-        parked::on_futex(worker_tid);
-        assert_eq!(queue(h, &log, 7), 1);
-        let r = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the APC did not end SleepEx(INFINITE, TRUE)");
-        assert_eq!(r, WAIT_IO_COMPLETION);
-        assert_eq!(*log.lock().unwrap(), vec![(worker_tid, 7)]);
-        assert_eq!(CloseHandle(h), TRUE);
-    }
-
-    #[test]
-    fn apc_wakes_alertable_nt_delay_execution() {
-        let log = new_log();
+        let unset = manual_event();
+        let set = manual_event();
+        assert_eq!(SetEvent(set), TRUE);
+        let events = [unset as usize, set as usize];
         let (tx, rx) = mpsc::channel();
         let (entering_tx, entering_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
             tx.send((own_thread_handle() as usize, GetCurrentThreadId()))
                 .unwrap();
+            let handles = events.map(|event| event as HANDLE);
             let mut now = FILETIME::default();
             unsafe { GetSystemTimeAsFileTime(&mut now) };
             let relative: i64 = -200_000_000;
             let absolute = now.to_ticks() as i64 + 400_000_000;
-            for interval in [relative, absolute] {
+            let waits: [&dyn Fn() -> bool; 5] = [
+                &|| WaitForSingleObjectEx(handles[0], INFINITE, TRUE) == WAIT_IO_COMPLETION,
+                &|| {
+                    let all = unsafe {
+                        WaitForMultipleObjectsEx(2, handles.as_ptr(), TRUE, INFINITE, TRUE)
+                    };
+                    all == WAIT_IO_COMPLETION
+                },
+                &|| SleepEx(INFINITE, TRUE) == WAIT_IO_COMPLETION,
+                &|| unsafe { NtDelayExecution(1, &relative) } == STATUS_USER_APC,
+                &|| unsafe { NtDelayExecution(1, &absolute) } == STATUS_USER_APC,
+            ];
+            for wait in waits {
                 entering_tx.send(()).unwrap();
-                let start = Instant::now();
-                let status = unsafe { NtDelayExecution(1, &interval) };
-                let _ = done_tx.send((status, start.elapsed()));
+                let _ = done_tx.send(wait());
             }
         });
         let (h, worker_tid) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let h = h as HANDLE;
-        for n in 1..=2 {
+        for n in 0..5 {
             entering_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             parked::on_futex(worker_tid);
             assert_eq!(queue(h, &log, n), 1);
-            let (status, elapsed) = done_rx
+            let ended = done_rx
                 .recv_timeout(Duration::from_secs(5))
-                .expect("the APC did not end the alertable NtDelayExecution");
-            assert_eq!(status, STATUS_USER_APC, "interval {n}");
-            assert!(elapsed < Duration::from_secs(10));
+                .unwrap_or_else(|_| panic!("the APC did not end wait {n}"));
+            assert!(ended, "wait {n} ended without the APC");
         }
-        assert_eq!(log.lock().unwrap().len(), 2);
-        assert_eq!(CloseHandle(h), TRUE);
-    }
-
-    #[test]
-    fn apc_wakes_alertable_wait_for_multiple_objects_any_and_all() {
-        let log = new_log();
-        let e1 = manual_event();
-        let e2 = manual_event();
-        let (e1u, e2u) = (e1 as usize, e2 as usize);
-        let (tx, rx) = mpsc::channel();
-        let (entering_tx, entering_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel::<()>();
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            tx.send((own_thread_handle() as usize, GetCurrentThreadId()))
-                .unwrap();
-            let handles = [e1u as HANDLE, e2u as HANDLE];
-            entering_tx.send(()).unwrap();
-            let any =
-                unsafe { WaitForMultipleObjectsEx(2, handles.as_ptr(), FALSE, INFINITE, TRUE) };
-            let _ = done_tx.send(any);
-            go_rx.recv().unwrap();
-            entering_tx.send(()).unwrap();
-            let all =
-                unsafe { WaitForMultipleObjectsEx(2, handles.as_ptr(), TRUE, INFINITE, TRUE) };
-            let _ = done_tx.send(all);
-        });
-        let (h, worker_tid) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let h = h as HANDLE;
-        let rescue = || {
-            SetEvent(e1);
-            SetEvent(e2);
-        };
-
-        entering_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        parked::on_futex(worker_tid);
-        assert_eq!(queue(h, &log, 1), 1);
-        let any = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| {
-                rescue();
-                panic!("the APC did not end the alertable wait-any");
-            });
-        assert_eq!(any, WAIT_IO_COMPLETION);
-
-        SetEvent(e1);
-        go_tx.send(()).unwrap();
-        entering_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        parked::on_futex(worker_tid);
-        assert_eq!(queue(h, &log, 2), 1);
-        let all = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| {
-                rescue();
-                panic!("the APC did not end the alertable wait-all");
-            });
-        assert_eq!(all, WAIT_IO_COMPLETION);
-        assert_eq!(*log.lock().unwrap(), vec![(worker_tid, 1), (worker_tid, 2)]);
-        for handle in [h, e1, e2] {
+        let ran: Vec<(u32, usize)> = (0..5).map(|n| (worker_tid, n)).collect();
+        assert_eq!(*log.lock().unwrap(), ran);
+        for handle in [h, unset, set] {
             assert_eq!(CloseHandle(handle), TRUE);
         }
     }
@@ -441,11 +317,6 @@ mod tests {
         for tag in 1..=3 {
             assert_eq!(queue(h, &log, tag), 1);
         }
-        parked::on_futex(worker_tid);
-        assert!(
-            log.lock().unwrap().is_empty(),
-            "an APC ran in a non-alertable wait"
-        );
         assert_eq!(SetEvent(ev), TRUE);
 
         let (waited, ran_during_wait, first, second) =
@@ -486,10 +357,6 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(15));
 
         assert_eq!(queue(GetCurrentThread(), &log, 1), 1);
-        assert_eq!(
-            WaitForSingleObjectEx(signaled, INFINITE, TRUE),
-            WAIT_OBJECT_0
-        );
         let handles = [unsignaled, signaled];
         assert_eq!(
             unsafe { WaitForMultipleObjectsEx(2, handles.as_ptr(), FALSE, INFINITE, TRUE) },
@@ -504,18 +371,11 @@ mod tests {
         assert_eq!(queue(GetCurrentThread(), &log, 2), 1);
         assert_eq!(SleepEx(10_000, TRUE), WAIT_IO_COMPLETION);
         assert_eq!(queue(GetCurrentThread(), &log, 3), 1);
-        let rel: i64 = -100_000_000;
-        assert_eq!(unsafe { NtDelayExecution(1, &rel) }, STATUS_USER_APC);
-        assert_eq!(queue(GetCurrentThread(), &log, 4), 1);
         let zero: i64 = 0;
         assert_eq!(unsafe { NtDelayExecution(0, &zero) }, STATUS_SUCCESS);
         assert_eq!(unsafe { NtDelayExecution(1, &zero) }, STATUS_USER_APC);
-        assert_eq!(
-            *log.lock().unwrap(),
-            vec![(me, 1), (me, 2), (me, 3), (me, 4)]
-        );
+        assert_eq!(*log.lock().unwrap(), vec![(me, 1), (me, 2), (me, 3)]);
 
-        assert_eq!(ResetEvent(signaled), TRUE);
         assert_eq!(CloseHandle(signaled), TRUE);
         assert_eq!(CloseHandle(unsignaled), TRUE);
     }

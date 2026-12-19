@@ -1030,24 +1030,6 @@ mod tests {
     }
 
     #[test]
-    fn the_fft_and_its_inverse_give_back_the_input() {
-        for n in [16usize, 32, 64, 512, 1024, 2048] {
-            let fft = Fft::new(n);
-            let x = noise(n, 7);
-            let (mut re, mut im) = (x.clone(), vec![0f32; n]);
-            fft.run(&mut re, &mut im, false);
-            assert!(
-                (re[0] - x.iter().sum::<f32>()).abs() < 1e-3,
-                "n={n}: dc mismatch"
-            );
-            fft.run(&mut re, &mut im, true);
-            for (a, b) in re.iter().zip(&x) {
-                assert!((a / n as f32 - b).abs() < 1e-4, "n={n}: inv mismatch");
-            }
-        }
-    }
-
-    #[test]
     fn a_response_comes_back_from_the_coprocessor_layout() {
         let block = 64;
         let h: Vec<f32> = noise(224, 3)

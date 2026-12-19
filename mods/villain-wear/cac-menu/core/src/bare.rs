@@ -50,11 +50,6 @@ pub fn shows_nudity(item: u32) -> bool {
     list().contains_key(&item)
 }
 
-/// How many pieces are listed.
-pub fn count() -> usize {
-    list().len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,11 +60,5 @@ mod tests {
         assert_eq!(b.get(&0x012d_e0b7), Some(&(true, true)));
         assert_eq!(b.get(&0x0a22_230c), Some(&(false, true)));
         assert_eq!(b.len(), 2);
-    }
-
-    #[test]
-    fn the_shipped_list_parses() {
-        let lines = TEXT.lines().filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty()).count();
-        assert!(count() <= lines);
     }
 }

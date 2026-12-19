@@ -42,6 +42,16 @@ fn read(path: PathBuf) -> Option<String> {
         .map(|text| text.trim().to_owned())
 }
 
+pub(crate) fn meminfo(field: &str) -> Option<u64> {
+    read("/proc/meminfo".into())?.lines().find_map(|line| {
+        line.strip_prefix(field)?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    })
+}
+
 fn nvidia_memory(bus: &str) -> u64 {
     std::process::Command::new("nvidia-smi")
         .args([
@@ -123,18 +133,7 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0)
     };
-    let ram = read("/proc/meminfo".into())
-        .and_then(|text| {
-            text.lines().find_map(|s| {
-                s.strip_prefix("MemTotal:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-        })
-        .unwrap_or(0)
-        * 1024;
+    let ram = meminfo("MemTotal:").unwrap_or(0) * 1024;
     let cpu = read("/proc/cpuinfo".into())
         .and_then(|text| {
             text.lines().find_map(|s| {
@@ -244,9 +243,7 @@ fn vulkan(vendor: u32, device: u32) -> VulkanInfo {
                         .and_then(|name| name.to_str().ok())
                         .map(str::trim)
                         .map(|s| s.split_once(" (RADV ").map_or(s, |(name, _)| name))
-                        .filter(|s| {
-                            !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control)
-                        })
+                        .filter(|s| !s.is_empty() && crate::model::printable(s, 160))
                         .map(str::to_owned);
                     let mut driver = ash::vk::PhysicalDeviceDriverProperties::default();
                     if props.api_version >= ash::vk::API_VERSION_1_2 {

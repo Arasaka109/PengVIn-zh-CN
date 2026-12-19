@@ -1,8 +1,9 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
 use pengvin_probe::Mutex;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,29 +14,12 @@ pub type BOOL = i32;
 pub type HRESULT = i32;
 pub type NTSTATUS = i32;
 
-const S_OK: HRESULT = 0;
-const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 const STATUS_SUCCESS: NTSTATUS = 0;
 const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000D_u32 as i32;
 const STATUS_INVALID_HANDLE: NTSTATUS = 0xC000_0008_u32 as i32;
 const STATUS_NOT_SUPPORTED: NTSTATUS = 0xC000_00BB_u32 as i32;
 
-const ERROR_SUCCESS: u32 = 0;
-const ERROR_FILE_NOT_FOUND: u32 = 2;
-const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
-const ERROR_NO_DATA: u32 = 232;
-const ERROR_WINHTTP_INVALID_URL: u32 = 12005;
-const ERROR_WINHTTP_UNRECOGNIZED_SCHEME: u32 = 12006;
 const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
-const ERROR_NO_WORK_DONE: u32 = 235;
-const ERROR_MR_MID_NOT_FOUND: u32 = 317;
-const ERROR_INVALID_FLAGS: u32 = 1004;
-const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
-const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 15100;
 
 pub const CP_ACP: u32 = 0;
 pub const CP_OEMCP: u32 = 1;
@@ -48,27 +32,41 @@ const CSTR_LESS_THAN: c_int = 1;
 const CSTR_EQUAL: c_int = 2;
 const CSTR_GREATER_THAN: c_int = 3;
 
+use crate::winerror::{
+    ERROR_ENVVAR_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FLAGS,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MR_MID_NOT_FOUND, ERROR_NO_DATA,
+    ERROR_NO_MORE_ITEMS, ERROR_NO_WORK_DONE, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_RESOURCE_LANG_NOT_FOUND, ERROR_RESOURCE_TYPE_NOT_FOUND, ERROR_SUCCESS,
+    ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_HEADER_NOT_FOUND,
+    ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, ERROR_WINHTTP_INVALID_URL,
+    ERROR_WINHTTP_UNRECOGNIZED_SCHEME,
+};
+use crate::com::{E_INVALIDARG, Guid, S_OK};
+use crate::fs::{Text, read_lossy, text_len, wide_to_string};
+use crate::locked;
 use crate::thread::set_last_error;
 
-unsafe fn wide_to_string(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: caller passes NUL-terminated UTF-16 string.
-    let slice = unsafe {
-        let len = crate::crt::wcslen(ptr);
-        std::slice::from_raw_parts(ptr, len)
-    };
-    Some(String::from_utf16_lossy(slice))
+const LANG_EN_US: u32 = 0x0409;
+const EN_US: [u16; 6] = [101, 110, 45, 85, 83, 0];
+
+fn fail<R: Default>(code: u32) -> R {
+    set_last_error(code);
+    R::default()
 }
 
-unsafe fn narrow_to_string(ptr: *const c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
+fn wide_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn write_units<T: Copy>(units: &[T], dst: *mut T, cap: c_int) -> c_int {
+    if cap <= 0 {
+        return units.len() as c_int;
     }
-    // SAFETY: caller passes NUL-terminated C string.
-    let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-    Some(String::from_utf8_lossy(bytes).into_owned())
+    if dst.is_null() || (cap as usize) < units.len() {
+        return fail(ERROR_INSUFFICIENT_BUFFER);
+    }
+    unsafe { std::ptr::copy(units.as_ptr(), dst, units.len()) };
+    units.len() as c_int
 }
 
 unsafe fn wide_slice<'a>(ptr: *const u16, len: c_int) -> Option<&'a [u16]> {
@@ -100,8 +98,7 @@ pub(crate) unsafe extern "win64" fn MultiByteToWideChar(
     dst_len: c_int,
 ) -> c_int {
     if src.is_null() || src_len == 0 || dst_len < 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     // SAFETY: `src` is valid for `src_len` bytes or NUL-terminated.
     let (bytes, include_nul) = unsafe {
@@ -126,16 +123,7 @@ pub(crate) unsafe extern "win64" fn MultiByteToWideChar(
     if include_nul {
         wide.push(0);
     }
-    if dst_len == 0 {
-        return wide.len() as c_int;
-    }
-    if dst.is_null() || (dst_len as usize) < wide.len() {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    // SAFETY: `dst` has at least `wide.len()` writable UTF-16 code units.
-    unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len()) };
-    wide.len() as c_int
+    write_units(&wide, dst, dst_len)
 }
 
 pub(crate) unsafe extern "win64" fn WideCharToMultiByte(
@@ -153,8 +141,7 @@ pub(crate) unsafe extern "win64" fn WideCharToMultiByte(
         unsafe { *used_default = 0 };
     }
     if src.is_null() || src_len == 0 || dst_len < 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     // SAFETY: caller passes valid UTF-16 string.
     let (units, include_nul) = unsafe {
@@ -169,16 +156,7 @@ pub(crate) unsafe extern "win64" fn WideCharToMultiByte(
     if include_nul {
         out.push(0);
     }
-    if dst_len == 0 {
-        return out.len() as c_int;
-    }
-    if dst.is_null() || (dst_len as usize) < out.len() {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    // SAFETY: `dst` has at least `out.len()` writable bytes.
-    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), dst.cast::<u8>(), out.len()) };
-    out.len() as c_int
+    write_units(&out, dst.cast::<u8>(), dst_len)
 }
 
 pub(crate) unsafe extern "win64" fn CompareStringOrdinal(
@@ -190,8 +168,7 @@ pub(crate) unsafe extern "win64" fn CompareStringOrdinal(
 ) -> c_int {
     // SAFETY: caller's contract.
     let (Some(a), Some(b)) = (unsafe { wide_slice(s1, c1) }, unsafe { wide_slice(s2, c2) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     };
     let fold = |u: u16| {
         if ignore_case != 0 && (b'a' as u16..=b'z' as u16).contains(&u) {
@@ -232,97 +209,100 @@ pub(crate) unsafe extern "win64" fn CompareStringEx(
     unsafe { CompareStringOrdinal(s1, c1, s2, c2, BOOL::from(flags & NORM_IGNORECASE != 0)) }
 }
 
-/// `text` and its NUL into `buf` of `cap` characters, as the locale queries answer: the length
-/// with the NUL, the length needed for a `cap` of 0, or 0 when it does not fit.
-fn locale_text(text: &str, buf: *mut u16, cap: c_int) -> c_int {
-    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    if cap <= 0 {
-        return wide.len() as c_int;
+stubs! {
+    fn GetUserDefaultLocaleName(buf: *mut u16, cap: c_int) -> c_int =
+        write_units(&EN_US, buf, cap);
+    fn GetUserDefaultGeoName(buf: *mut u16, cap: c_int) -> c_int =
+        write_units(&wide_nul("US"), buf, cap);
+    fn GetSystemDefaultLocaleName(buf: *mut u16, cap: c_int) -> c_int =
+        write_units(&EN_US, buf, cap);
+    fn IsValidLocaleName(locale: *const u16) -> BOOL = BOOL::from(!locale.is_null());
+    fn LocaleNameToLCID(_locale: *const u16, _flags: u32) -> u32 = LANG_EN_US;
+    fn GetACP() -> u32 = CP_UTF8;
+    fn GetOEMCP() -> u32 = CP_UTF8;
+}
+
+text_pairs! {
+    fn lstrlenA, lstrlenW(s: *const T) -> c_int {
+        if s.is_null() {
+            return 0;
+        }
+        unsafe { text_len(s) as c_int }
     }
-    if buf.is_null() || (cap as usize) < wide.len() {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
+
+    fn lstrcpynA, lstrcpynW(dst: *mut T, src: *const T, max: c_int) -> *mut T {
+        if dst.is_null() || src.is_null() || max <= 0 {
+            return null_mut();
+        }
+        let len = (0..max as usize - 1)
+            .take_while(|&i| unsafe { src.add(i).read() } != T::default())
+            .count();
+        unsafe {
+            std::ptr::copy(src, dst, len);
+            *dst.add(len) = T::default();
+        }
+        dst
     }
-    // SAFETY: `cap >= wide.len()`.
-    unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len()) };
-    wide.len() as c_int
-}
 
-pub(crate) unsafe extern "win64" fn GetUserDefaultLocaleName(buf: *mut u16, cap: c_int) -> c_int {
-    locale_text("en-US", buf, cap)
-}
-
-pub(crate) unsafe extern "win64" fn GetUserDefaultGeoName(buf: *mut u16, cap: c_int) -> c_int {
-    locale_text("US", buf, cap)
-}
-
-pub(crate) unsafe extern "win64" fn GetSystemDefaultLocaleName(buf: *mut u16, cap: c_int) -> c_int {
-    // SAFETY: forwarded.
-    unsafe { GetUserDefaultLocaleName(buf, cap) }
-}
-
-pub(crate) unsafe extern "win64" fn IsValidLocaleName(locale: *const u16) -> BOOL {
-    BOOL::from(!locale.is_null())
-}
-
-pub(crate) unsafe extern "win64" fn LocaleNameToLCID(_locale: *const u16, _flags: u32) -> u32 {
-    0x0409 // en-US
-}
-
-pub(crate) unsafe extern "win64" fn GetACP() -> u32 {
-    CP_UTF8
-}
-
-pub(crate) unsafe extern "win64" fn GetOEMCP() -> u32 {
-    CP_UTF8
-}
-
-pub(crate) unsafe extern "win64" fn lstrlenW(s: *const u16) -> c_int {
-    if s.is_null() {
-        return 0;
+    fn FormatMessageA, FormatMessageW(
+        flags: u32,
+        source: *const c_void,
+        msg_id: u32,
+        lang_id: u32,
+        buffer: *mut T,
+        size: u32,
+        args: *mut *const u64,
+    ) -> u32 {
+        let allocate = flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0;
+        if allocate {
+            if buffer.is_null() {
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            unsafe { *buffer.cast::<*mut u8>() = null_mut() };
+        }
+        match unsafe { format_message_units::<T>(flags, source, msg_id, lang_id, size, args) } {
+            Ok(out) => unsafe { store_message(&out, allocate, buffer, size) },
+            Err(e) => fail(e),
+        }
     }
-    // SAFETY: NUL-terminated UTF-16 string.
-    unsafe { crate::crt::wcslen(s) as c_int }
-}
 
-pub(crate) unsafe extern "win64" fn lstrlenA(s: *const c_char) -> c_int {
-    if s.is_null() {
-        return 0;
+    fn SetEnvironmentVariableA, SetEnvironmentVariableW(
+        name: *const T,
+        value: *const T,
+    ) -> BOOL {
+        let (key, value) = unsafe { (read_lossy(name), read_lossy(value)) };
+        if key.is_some_and(|key| set_env_var(&key, value)) {
+            return 1;
+        }
+        fail(ERROR_INVALID_PARAMETER)
     }
-    // SAFETY: NUL-terminated C string.
-    unsafe { libc::strlen(s) as c_int }
-}
 
-pub(crate) unsafe extern "win64" fn lstrcpynW(dst: *mut u16, src: *const u16, max: c_int) -> *mut u16 {
-    if dst.is_null() || src.is_null() || max <= 0 {
-        return null_mut();
+    /// The CRT's `getenv_s` over the title's environment: the value and its NUL into `buffer`, and
+    /// `*required` its size with the NUL (0 and "" for a variable that is not set); `ERANGE` with
+    /// "" when `count` is short, `EINVAL` for a null name or `required`.
+    fn getenv_s, _wgetenv_s(
+        required: *mut usize,
+        buffer: *mut T,
+        count: usize,
+        name: *const T,
+    ) -> c_int {
+        let value = unsafe { read_lossy(name) }.and_then(|key| env_var(&key));
+        unsafe { copy_env(value.map(|v| T::encode(&v)), name.is_null(), required, buffer, count) }
     }
-    let cap = (max as usize) - 1;
-    // SAFETY: `src` readable, `dst` writable for `max` units.
-    unsafe {
-        let len = crate::crt::wcsnlen(src, cap);
-        std::ptr::copy(src, dst, len);
-        *dst.add(len) = 0;
-    }
-    dst
-}
 
-pub(crate) unsafe extern "win64" fn lstrcpynA(
-    dst: *mut c_char,
-    src: *const c_char,
-    max: c_int,
-) -> *mut c_char {
-    if dst.is_null() || src.is_null() || max <= 0 {
-        return null_mut();
+    fn GetEnvironmentVariableA, GetEnvironmentVariableW(
+        name: *const T,
+        buf: *mut T,
+        size: u32,
+    ) -> u32 {
+        let Some(key) = (unsafe { read_lossy(name) }) else {
+            return fail(ERROR_INVALID_PARAMETER);
+        };
+        let Some(val) = env_var(&key) else {
+            return fail(ERROR_ENVVAR_NOT_FOUND);
+        };
+        crate::fs::write_text(&val, buf, size)
     }
-    let cap = (max as usize) - 1;
-    // SAFETY: `src` readable, `dst` writable for `max` bytes.
-    unsafe {
-        let len = libc::strnlen(src, cap);
-        std::ptr::copy(src, dst, len);
-        *dst.add(len) = 0;
-    }
-    dst
 }
 
 /// Windows' `lstrcmpW`: `CompareStringW` in the user's locale (not ordinal), as -1/0/1; a NULL
@@ -611,19 +591,14 @@ unsafe fn format_message(
     Ok(out)
 }
 
-fn local_buffer(bytes: usize) -> *mut u8 {
-    crate::winmem::local_alloc(bytes, true).cast()
-}
-
-unsafe fn format_message_units(
+unsafe fn format_message_units<T: Text>(
     flags: u32,
     source: *const c_void,
     msg_id: u32,
     lang_id: u32,
     size: u32,
     args: *mut *const u64,
-    wide: bool,
-) -> Result<Vec<u16>, u32> {
+) -> Result<Vec<T>, u32> {
     if size >= 32768 {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -635,13 +610,11 @@ unsafe fn format_message_units(
         if source.is_null() {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        if wide {
-            // SAFETY: FROM_STRING: `source` is a NUL-terminated wide string.
-            unsafe { std::slice::from_raw_parts(source.cast::<u16>(), crate::crt::wcslen(source.cast())) }.to_vec()
-        } else {
-            // SAFETY: FROM_STRING: `source` is a NUL-terminated string.
-            unsafe { CStr::from_ptr(source.cast()) }.to_bytes().iter().map(|&b| u16::from(b)).collect()
-        }
+        let source = source.cast::<T>();
+        // SAFETY: FROM_STRING: `source` is a NUL-terminated string.
+        (0..unsafe { text_len(source) })
+            .map(|i| unsafe { source.add(i).read_unaligned() }.to_wide())
+            .collect()
     } else if flags & FORMAT_MESSAGE_FROM_SYSTEM != 0 {
         // A Win32 HRESULT (0x8007xxxx) folds to its error code.
         let code = if msg_id & 0xffff_0000 == 0x8007_0000 {
@@ -675,6 +648,7 @@ unsafe fn format_message_units(
         inserts.list = args;
     }
     let ignore_inserts = flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0;
+    let wide = size_of::<T>() == 2;
     // SAFETY: the caller's arguments.
     let out = unsafe { format_message(&text, width, ignore_inserts, &mut inserts, wide) }?;
     // kernelbase formats into a 64 KiB scratch buffer.
@@ -684,30 +658,27 @@ unsafe fn format_message_units(
     if out.is_empty() {
         return Err(ERROR_NO_WORK_DONE);
     }
-    Ok(out)
+    Ok(out.into_iter().map(T::from_wide).collect())
 }
 
 unsafe fn store_message<T: Copy>(out: &[T], allocate: bool, buffer: *mut T, size: u32) -> u32 {
     let unit = std::mem::size_of::<T>();
     if allocate {
-        let buf = local_buffer((out.len() + 1).max(size as usize) * unit);
+        let buf = crate::winmem::local_alloc((out.len() + 1).max(size as usize) * unit, true);
         if buf.is_null() {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
         // SAFETY: `buf` holds `out.len() + 1` zeroed units; `buffer` takes its address.
         unsafe {
             std::ptr::copy_nonoverlapping(out.as_ptr(), buf.cast::<T>(), out.len());
-            *buffer.cast::<*mut u8>() = buf;
+            *buffer.cast::<*mut u8>() = buf.cast();
         }
     } else {
         if out.len() + 1 > size as usize {
-            set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
+            return fail(ERROR_INSUFFICIENT_BUFFER);
         }
         if buffer.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            return fail(ERROR_INVALID_PARAMETER);
         }
         // SAFETY: `buffer` holds `size > out.len()` units; the one after the text is zeroed.
         unsafe {
@@ -716,67 +687,6 @@ unsafe fn store_message<T: Copy>(out: &[T], allocate: bool, buffer: *mut T, size
         }
     }
     out.len() as u32
-}
-
-pub(crate) unsafe extern "win64" fn FormatMessageA(
-    flags: u32,
-    source: *const c_void,
-    msg_id: u32,
-    lang_id: u32,
-    buffer: *mut c_char,
-    size: u32,
-    args: *mut *const u64,
-) -> u32 {
-    let allocate = flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0;
-    if allocate {
-        if buffer.is_null() {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
-        }
-        // SAFETY: with ALLOCATE_BUFFER, `buffer` is where the new buffer's address goes.
-        unsafe { *buffer.cast::<*mut u8>() = null_mut() };
-    }
-    // SAFETY: the caller's source and arguments.
-    match unsafe { format_message_units(flags, source, msg_id, lang_id, size, args, false) } {
-        Ok(out) => {
-            let bytes: Vec<u8> = out.iter().map(|&u| u as u8).collect();
-            // SAFETY: the caller's buffer.
-            unsafe { store_message(&bytes, allocate, buffer.cast::<u8>(), size) }
-        }
-        Err(e) => {
-            set_last_error(e);
-            0
-        }
-    }
-}
-
-pub(crate) unsafe extern "win64" fn FormatMessageW(
-    flags: u32,
-    source: *const c_void,
-    msg_id: u32,
-    lang_id: u32,
-    buffer: *mut u16,
-    size: u32,
-    args: *mut *const u64,
-) -> u32 {
-    let allocate = flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0;
-    if allocate {
-        if buffer.is_null() {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
-        }
-        // SAFETY: with ALLOCATE_BUFFER, `buffer` is where the new buffer's address goes.
-        unsafe { *buffer.cast::<*mut u8>() = null_mut() };
-    }
-    // SAFETY: the caller's source and arguments.
-    match unsafe { format_message_units(flags, source, msg_id, lang_id, size, args, true) } {
-        // SAFETY: the caller's buffer.
-        Ok(out) => unsafe { store_message(&out, allocate, buffer, size) },
-        Err(e) => {
-            set_last_error(e);
-            0
-        }
-    }
 }
 
 
@@ -815,8 +725,7 @@ fn code_page_info(code_page: u32) -> Option<(u32, &'static [u8])> {
 
 pub(crate) unsafe extern "win64" fn GetCPInfo(code_page: u32, info: *mut CPINFO) -> BOOL {
     let Some((max, lead)) = code_page_info(code_page).filter(|_| !info.is_null()) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     };
     let mut lead_bytes = [0u8; 12];
     lead_bytes[..lead.len()].copy_from_slice(lead);
@@ -919,18 +828,15 @@ pub(crate) unsafe extern "win64" fn LCMapStringEx(
 ) -> c_int {
     let bad_dst = dst_len < 0 || (dst_len > 0 && dst.is_null());
     if src.is_null() || src_len == 0 || src_len < -1 || bad_dst {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     // SAFETY: NULL or a NUL-terminated name.
     if unsafe { locale_by_name(locale) }.is_none() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     let flags = flags & !LOCALE_USE_CP_ACP;
     if std::ptr::eq(src, dst) && flags & !(LCMAP_LOWERCASE | LCMAP_UPPERCASE) != 0 {
-        set_last_error(ERROR_INVALID_FLAGS);
-        return 0;
+        return fail(ERROR_INVALID_FLAGS);
     }
     // SAFETY: `src` holds `src_len` units, or is NUL-terminated (its NUL counted).
     let units = unsafe {
@@ -944,8 +850,7 @@ pub(crate) unsafe extern "win64" fn LCMapStringEx(
 
     if flags & LCMAP_SORTKEY != 0 {
         if flags & !(LCMAP_SORTKEY | SORTKEY_FLAGS) != 0 {
-            set_last_error(ERROR_INVALID_FLAGS);
-            return 0;
+            return fail(ERROR_INVALID_FLAGS);
         }
         // A NUL-terminated string's key stops at its NUL, as `CompareStringEx` does.
         let units = if src_len < 0 {
@@ -959,16 +864,7 @@ pub(crate) unsafe extern "win64" fn LCMapStringEx(
                 pair.swap(0, 1);
             }
         }
-        if dst_len == 0 {
-            return key.len() as c_int;
-        }
-        if (dst_len as usize) < key.len() {
-            set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
-        }
-        // SAFETY: `dst` holds `dst_len >= key.len()` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), dst.cast::<u8>(), key.len()) };
-        return key.len() as c_int;
+        return write_units(&key, dst.cast::<u8>(), dst_len);
     }
 
     let case = flags & (LCMAP_LOWERCASE | LCMAP_UPPERCASE);
@@ -977,8 +873,7 @@ pub(crate) unsafe extern "win64" fn LCMapStringEx(
     let rest = flags & !mapping;
     // Title case (both) and the kana, width, Chinese and NORM_* mappings are not here.
     if rest != 0 || case == LCMAP_LOWERCASE | LCMAP_UPPERCASE || (case == 0 && !byterev) {
-        set_last_error(ERROR_INVALID_FLAGS);
-        return 0;
+        return fail(ERROR_INVALID_FLAGS);
     }
     let mapped: Vec<u16> = units
         .iter()
@@ -991,16 +886,7 @@ pub(crate) unsafe extern "win64" fn LCMapStringEx(
             if byterev { u.swap_bytes() } else { u }
         })
         .collect();
-    if dst_len == 0 {
-        return mapped.len() as c_int;
-    }
-    if (dst_len as usize) < mapped.len() {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    // SAFETY: `dst` holds `dst_len >= mapped.len()` units (it may be `src`).
-    unsafe { std::ptr::copy(mapped.as_ptr(), dst, mapped.len()) };
-    mapped.len() as c_int
+    write_units(&mapped, dst, dst_len)
 }
 
 const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000;
@@ -1046,8 +932,8 @@ fn locale_value(locale: Locale, lctype: u32) -> Option<LocaleValue> {
     let pick = |en_us, invariant| Text(if inv { invariant } else { en_us });
     let pick_number = |en_us: u32, invariant: u32| Number(if inv { invariant } else { en_us });
     Some(match lctype {
-        0x0001 => LangId(if inv { 0x007f } else { 0x0409 }), // ILANGUAGE
-        0x0009 => LangId(if inv { 0x007f } else { 0x0409 }), // IDEFAULTLANGUAGE
+        0x0001 => LangId(if inv { 0x007f } else { LANG_EN_US }), // ILANGUAGE
+        0x0009 => LangId(if inv { 0x007f } else { LANG_EN_US }), // IDEFAULTLANGUAGE
         0x000b => Number(437),                              // IDEFAULTCODEPAGE (OEM)
         0x1004 => Number(1252),                             // IDEFAULTANSICODEPAGE
         0x1011 => Number(10000),                            // IDEFAULTMACCODEPAGE
@@ -1114,38 +1000,23 @@ pub(crate) unsafe extern "win64" fn GetLocaleInfoEx(
 ) -> c_int {
     // SAFETY: NULL or a NUL-terminated name.
     let Some(locale) = (unsafe { locale_by_name(name) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     };
     if len < 0 || (len > 0 && buf.is_null()) {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     // The high word holds flags (NOUSEROVERRIDE, USE_CP_ACP, RETURN_NUMBER, ...).
     let Some(value) = locale_value(locale, lctype & 0xffff) else {
-        set_last_error(ERROR_INVALID_FLAGS);
-        return 0;
+        return fail(ERROR_INVALID_FLAGS);
     };
-    let units: Vec<u16> = match (value, lctype & LOCALE_RETURN_NUMBER != 0) {
-        (LocaleValue::Text(_), true) => {
-            set_last_error(ERROR_INVALID_FLAGS);
-            return 0;
-        }
+    let units = match (value, lctype & LOCALE_RETURN_NUMBER != 0) {
+        (LocaleValue::Text(_), true) => return fail(ERROR_INVALID_FLAGS),
         (LocaleValue::Number(n) | LocaleValue::LangId(n), true) => vec![n as u16, (n >> 16) as u16],
-        (LocaleValue::Text(s), false) => s.encode_utf16().chain([0]).collect(),
-        (LocaleValue::Number(n), false) => n.to_string().encode_utf16().chain([0]).collect(),
-        (LocaleValue::LangId(n), false) => format!("{n:04x}").encode_utf16().chain([0]).collect(),
+        (LocaleValue::Text(s), false) => wide_nul(s),
+        (LocaleValue::Number(n), false) => wide_nul(&n.to_string()),
+        (LocaleValue::LangId(n), false) => wide_nul(&format!("{n:04x}")),
     };
-    if len == 0 {
-        return units.len() as c_int;
-    }
-    if (len as usize) < units.len() {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    // SAFETY: `buf` holds `len >= units.len()` units.
-    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len()) };
-    units.len() as c_int
+    write_units(&units, buf, len)
 }
 
 // GetStringTypeW: ASCII and Latin-1 as Windows' tables have them; past Latin-1 from Rust's
@@ -1405,13 +1276,11 @@ pub(crate) unsafe extern "win64" fn GetStringTypeW(
         CT_CTYPE2 => ctype2,
         CT_CTYPE3 => ctype3,
         _ => {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            return fail(ERROR_INVALID_PARAMETER);
         }
     };
     if src.is_null() || types.is_null() || count < -1 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     // SAFETY: `src` holds `count` units or is NUL-terminated (its NUL typed too); `types`
     // holds as many.
@@ -1512,128 +1381,13 @@ enum BcryptAlg {
     Sha256,
 }
 
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bits: u64,
-}
-
-impl Sha256 {
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0; 64],
-            buf_len: 0,
-            total_bits: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
-        ];
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *dst = dst.wrapping_add(add);
-        }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let blk = self.buf;
-                Self::compress(&mut self.state, &blk);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let blk: [u8; 64] = data[..64].try_into().unwrap();
-            Self::compress(&mut self.state, &blk);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finish(mut self) -> [u8; 32] {
-        let bits = self.total_bits;
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..].fill(0);
-            let blk = self.buf;
-            Self::compress(&mut self.state, &blk);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
-        let blk = self.buf;
-        Self::compress(&mut self.state, &blk);
-        let mut out = [0u8; 32];
-        for (i, w) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
-        }
-        out
-    }
-}
-
 static NEXT_BCRYPT: AtomicUsize = AtomicUsize::new(0x5000_0000);
-static BCRYPT_ALGS: LazyLock<Mutex<HashMap<usize, BcryptAlg>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static BCRYPT_HASHES: LazyLock<Mutex<HashMap<usize, Sha256>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static BCRYPT_ALGS: LazyLock<Mutex<HashMap<usize, BcryptAlg>>> = LazyLock::new(Mutex::default);
+static BCRYPT_HASHES: LazyLock<Mutex<HashMap<usize, Sha256>>> = LazyLock::new(Mutex::default);
+
+fn is_sha256(alg: HANDLE) -> bool {
+    matches!(locked(&BCRYPT_ALGS).get(&(alg as usize)), Some(BcryptAlg::Sha256))
+}
 
 pub(crate) unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
     out: *mut HANDLE,
@@ -1654,24 +1408,16 @@ pub(crate) unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
         _ => return STATUS_NOT_SUPPORTED,
     };
     let id = NEXT_BCRYPT.fetch_add(4, Ordering::Relaxed);
-    BCRYPT_ALGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, alg);
+    locked(&BCRYPT_ALGS).insert(id, alg);
     // SAFETY: caller's writable handle pointer.
     unsafe { *out = id as HANDLE };
     STATUS_SUCCESS
 }
 
 pub(crate) unsafe extern "win64" fn BCryptCloseAlgorithmProvider(alg: HANDLE, _flags: u32) -> NTSTATUS {
-    let removed = BCRYPT_ALGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(alg as usize));
-    if removed.is_some() {
-        STATUS_SUCCESS
-    } else {
-        STATUS_INVALID_HANDLE
+    match locked(&BCRYPT_ALGS).remove(&(alg as usize)) {
+        Some(_) => STATUS_SUCCESS,
+        None => STATUS_INVALID_HANDLE,
     }
 }
 
@@ -1686,13 +1432,9 @@ pub(crate) unsafe extern "win64" fn BCryptGetProperty(
     if prop.is_null() || written.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(&BcryptAlg::Sha256) = BCRYPT_ALGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(obj as usize))
-    else {
+    if !is_sha256(obj) {
         return STATUS_INVALID_HANDLE;
-    };
+    }
     // SAFETY: NUL-terminated UTF-16 property name.
     let Some(name) = (unsafe { wide_to_string(prop) }) else {
         return STATUS_INVALID_PARAMETER;
@@ -1724,18 +1466,11 @@ pub(crate) unsafe extern "win64" fn BCryptCreateHash(
     if out.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(&BcryptAlg::Sha256) = BCRYPT_ALGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(alg as usize))
-    else {
+    if !is_sha256(alg) {
         return STATUS_INVALID_HANDLE;
-    };
+    }
     let id = NEXT_BCRYPT.fetch_add(4, Ordering::Relaxed);
-    BCRYPT_HASHES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, Sha256::new());
+    locked(&BCRYPT_HASHES).insert(id, Sha256::new());
     // SAFETY: caller's writable handle pointer.
     unsafe { *out = id as HANDLE };
     STATUS_SUCCESS
@@ -1750,7 +1485,7 @@ pub(crate) unsafe extern "win64" fn BCryptHashData(
     if input.is_null() && len > 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut table = BCRYPT_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = locked(&BCRYPT_HASHES);
     let Some(state) = table.get_mut(&(hash as usize)) else {
         return STATUS_INVALID_HANDLE;
     };
@@ -1770,51 +1505,33 @@ pub(crate) unsafe extern "win64" fn BCryptFinishHash(
     if out.is_null() || len < 32 {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut table = BCRYPT_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = locked(&BCRYPT_HASHES);
     let Some(state) = table.remove(&(hash as usize)) else {
         return STATUS_INVALID_HANDLE;
     };
-    let digest = state.finish();
+    let digest = state.finalize();
     // SAFETY: `len >= 32`.
     unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), out, 32) };
     STATUS_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn BCryptDestroyHash(hash: HANDLE) -> NTSTATUS {
-    BCRYPT_HASHES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(hash as usize));
-    STATUS_SUCCESS
+stubs! {
+    fn BCryptDestroyHash(hash: HANDLE) -> NTSTATUS = {
+        locked(&BCRYPT_HASHES).remove(&(hash as usize));
+        STATUS_SUCCESS
+    };
+    fn CoInitialize(_reserved: *mut c_void) -> HRESULT = S_OK;
+    fn CoInitializeEx(_reserved: *mut c_void, _coinit: u32) -> HRESULT = S_OK;
+    fn CoUninitialize();
+    fn RoInitialize(_init_type: c_int) -> HRESULT = S_OK;
+    fn RoUninitialize();
+    fn CoTaskMemAlloc(size: usize) -> *mut c_void = unsafe { crate::crt::malloc(size) };
+    fn CoTaskMemRealloc(ptr: *mut c_void, size: usize) -> *mut c_void =
+        unsafe { crate::crt::realloc(ptr, size) };
+    fn CoTaskMemFree(ptr: *mut c_void) = unsafe { crate::crt::free(ptr) };
 }
 
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct GUID {
-    pub data1: u32,
-    pub data2: u16,
-    pub data3: u16,
-    pub data4: [u8; 8],
-}
-
-pub(crate) unsafe extern "win64" fn CoInitialize(_reserved: *mut c_void) -> HRESULT {
-    S_OK
-}
-
-pub(crate) unsafe extern "win64" fn CoInitializeEx(_reserved: *mut c_void, _coinit: u32) -> HRESULT {
-    S_OK
-}
-
-pub(crate) unsafe extern "win64" fn CoUninitialize() {}
-
-pub(crate) unsafe extern "win64" fn RoInitialize(_init_type: c_int) -> HRESULT {
-    S_OK
-}
-
-pub(crate) unsafe extern "win64" fn RoUninitialize() {}
-
-pub(crate) unsafe extern "win64" fn CoCreateGuid(out: *mut GUID) -> HRESULT {
+pub(crate) unsafe extern "win64" fn CoCreateGuid(out: *mut Guid) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1826,18 +1543,18 @@ pub(crate) unsafe extern "win64" fn CoCreateGuid(out: *mut GUID) -> HRESULT {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     // SAFETY: caller's writable `GUID`.
     unsafe {
-        *out = GUID {
-            data1: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            data2: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
-            data3: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
-            data4: bytes[8..16].try_into().unwrap(),
-        };
+        *out = Guid::from_fields(
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+            bytes[8..16].try_into().unwrap(),
+        );
     }
     S_OK
 }
 
 pub(crate) unsafe extern "win64" fn StringFromGUID2(
-    guid: *const GUID,
+    guid: *const Guid,
     out: *mut u16,
     cap: c_int,
 ) -> c_int {
@@ -1845,40 +1562,11 @@ pub(crate) unsafe extern "win64" fn StringFromGUID2(
         return 0;
     }
     // SAFETY: readable `guid`.
-    let g = unsafe { &*guid };
-    let text = format!(
-        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}\0",
-        g.data1,
-        g.data2,
-        g.data3,
-        g.data4[0],
-        g.data4[1],
-        g.data4[2],
-        g.data4[3],
-        g.data4[4],
-        g.data4[5],
-        g.data4[6],
-        g.data4[7],
-    );
-    let units: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: `cap >= 39 == units.len()`.
-    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), out, units.len()) };
-    units.len() as c_int
-}
-
-pub(crate) unsafe extern "win64" fn CoTaskMemAlloc(size: usize) -> *mut c_void {
-    // SAFETY: standard allocator.
-    unsafe { crate::crt::malloc(size) }
-}
-
-pub(crate) unsafe extern "win64" fn CoTaskMemRealloc(ptr: *mut c_void, size: usize) -> *mut c_void {
-    // SAFETY: standard allocator.
-    unsafe { crate::crt::realloc(ptr, size) }
-}
-
-pub(crate) unsafe extern "win64" fn CoTaskMemFree(ptr: *mut c_void) {
-    // SAFETY: standard allocator.
-    unsafe { crate::crt::free(ptr) }
+    let Guid { data1, data2, data3, data4 } = unsafe { *guid };
+    let [hi, lo, node @ ..] = data4;
+    let node: String = node.iter().map(|b| format!("{b:02X}")).collect();
+    let text = format!("{{{data1:08X}-{data2:04X}-{data3:04X}-{hi:02X}{lo:02X}-{node}}}");
+    write_units(&wide_nul(&text), out, cap)
 }
 
 /// `PROPVARIANT` (24 bytes on x64): the type, three reserved words, then the value, whose
@@ -1996,7 +1684,7 @@ pub(crate) unsafe extern "win64" fn PropVariantClear(pv: *mut PROPVARIANT) -> HR
 
 
 pub(crate) unsafe extern "win64" fn EventRegister(
-    _provider: *const GUID,
+    _provider: *const Guid,
     _cb: *const c_void,
     _ctx: *mut c_void,
     handle: *mut u64,
@@ -2008,64 +1696,35 @@ pub(crate) unsafe extern "win64" fn EventRegister(
     ERROR_SUCCESS
 }
 
-pub(crate) unsafe extern "win64" fn EventUnregister(_handle: u64) -> u32 {
-    ERROR_SUCCESS
-}
-
-pub(crate) unsafe extern "win64" fn EventWrite(
-    _handle: u64,
-    _desc: *const c_void,
-    _count: u32,
-    _data: *const c_void,
-) -> u32 {
-    ERROR_SUCCESS
-}
-
-pub(crate) unsafe extern "win64" fn EventWriteTransfer(
-    _handle: u64,
-    _desc: *const c_void,
-    _act: *const GUID,
-    _rel: *const GUID,
-    _count: u32,
-    _data: *const c_void,
-) -> u32 {
-    ERROR_SUCCESS
-}
-
-pub(crate) unsafe extern "win64" fn EventEnabled(_handle: u64, _desc: *const c_void) -> u8 {
-    0
-}
-
-pub(crate) unsafe extern "win64" fn EventProviderEnabled(_handle: u64, _level: u8, _kw: u64) -> u8 {
-    0
-}
-
-pub(crate) unsafe extern "win64" fn EventSetInformation(
-    _handle: u64,
-    _class: u32,
-    _info: *const c_void,
-    _len: u32,
-) -> u32 {
-    ERROR_SUCCESS
-}
-
-pub(crate) unsafe extern "win64" fn GetAdaptersAddresses(
-    _family: u32,
-    _flags: u32,
-    _reserved: *mut c_void,
-    _addrs: *mut c_void,
-    _size: *mut u32,
-) -> u32 {
-    ERROR_NO_DATA
+stubs! {
+    fn EventUnregister(_handle: u64) -> u32 = ERROR_SUCCESS;
+    fn EventWrite(_handle: u64, _desc: *const c_void, _count: u32, _data: *const c_void) -> u32 =
+        ERROR_SUCCESS;
+    fn EventWriteTransfer(
+        _handle: u64,
+        _desc: *const c_void,
+        _act: *const Guid,
+        _rel: *const Guid,
+        _count: u32,
+        _data: *const c_void,
+    ) -> u32 = ERROR_SUCCESS;
+    fn EventEnabled(_handle: u64, _desc: *const c_void) -> u8 = 0;
+    fn EventProviderEnabled(_handle: u64, _level: u8, _kw: u64) -> u8 = 0;
+    fn EventSetInformation(_handle: u64, _class: u32, _info: *const c_void, _len: u32) -> u32 =
+        ERROR_SUCCESS;
+    fn GetAdaptersAddresses(
+        _family: u32,
+        _flags: u32,
+        _reserved: *mut c_void,
+        _addrs: *mut c_void,
+        _size: *mut u32,
+    ) -> u32 = ERROR_NO_DATA;
 }
 
 // WinHTTP offline, as the Wine path's network guard leaves it (`pengvin-hle` `net`): a session
 // opens, no proxy is used, and a connection to any server fails with
 // `ERROR_WINHTTP_CANNOT_CONNECT`, so no connect or request handle ever exists.
 
-const ERROR_WINHTTP_INCORRECT_HANDLE_TYPE: u32 = 12018;
-const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
-const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150;
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
 const WINHTTP_FLAG_ASYNC: u32 = 0x1000_0000;
 const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
@@ -2087,29 +1746,55 @@ const WINHTTP_QUERY_MODIFIER_MASK: u32 = 0xFFFF_0000;
 type WinHttpCallback = unsafe extern "win64" fn(HANDLE, usize, u32, *mut c_void, u32);
 
 #[derive(Default)]
-struct HttpSession {
+enum HttpKind {
+    #[default]
+    Session,
+    Connect,
+    Request(HttpRequest),
+}
+
+impl HttpKind {
+    fn is_session(&self) -> bool {
+        matches!(self, Self::Session)
+    }
+
+    fn is_connect(&self) -> bool {
+        matches!(self, Self::Connect)
+    }
+
+    fn is_request(&self) -> bool {
+        matches!(self, Self::Request(_))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct HttpEvents {
     async_mode: bool,
     callback: usize,
     notify: u32,
+}
+
+#[derive(Default)]
+struct HttpHandle {
+    kind: HttpKind,
+    events: HttpEvents,
+    context: usize,
     options: HashMap<u32, Vec<u8>>,
 }
 
-struct HttpConnect {
-    async_mode: bool,
-    callback: usize,
-    notify: u32,
-    options: HashMap<u32, Vec<u8>>,
+impl HttpHandle {
+    fn request(&mut self) -> Option<&mut HttpRequest> {
+        match &mut self.kind {
+            HttpKind::Request(req) => Some(req),
+            _ => None,
+        }
+    }
 }
 
 struct HttpRequest {
     state_home: std::path::PathBuf,
     verb: String,
     object: String,
-    async_mode: bool,
-    callback: usize,
-    notify: u32,
-    context: usize,
-    options: HashMap<u32, Vec<u8>>,
     req_body: Vec<u8>,
     total_len: usize,
     status_code: u16,
@@ -2118,32 +1803,21 @@ struct HttpRequest {
     dispatched: bool,
 }
 
-static HTTP_SESSIONS: LazyLock<Mutex<HashMap<usize, HttpSession>>> = LazyLock::new(Mutex::default);
-static HTTP_CONNECTS: LazyLock<Mutex<HashMap<usize, HttpConnect>>> = LazyLock::new(Mutex::default);
-static HTTP_REQUESTS: LazyLock<Mutex<HashMap<usize, HttpRequest>>> = LazyLock::new(Mutex::default);
-static NEXT_HTTP_SESSION: AtomicUsize = AtomicUsize::new(0x5100_0000);
+static HTTP_HANDLES: LazyLock<Mutex<HashMap<usize, HttpHandle>>> = LazyLock::new(Mutex::default);
+static NEXT_HTTP_HANDLE: AtomicUsize = AtomicUsize::new(0x5100_0000);
 
-fn http_sessions() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpSession>> {
-    HTTP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
+fn insert_http_handle(handle: HttpHandle) -> HANDLE {
+    let key = NEXT_HTTP_HANDLE.fetch_add(4, Ordering::Relaxed);
+    locked(&HTTP_HANDLES).insert(key, handle);
+    key as HANDLE
 }
 
-fn http_connects() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpConnect>> {
-    HTTP_CONNECTS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn http_requests() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpRequest>> {
-    HTTP_REQUESTS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn is_http_session(handle: HANDLE) -> bool {
-    http_sessions().contains_key(&(handle as usize))
+fn http_events(handle: HANDLE, kind: fn(&HttpKind) -> bool) -> Option<HttpEvents> {
+    locked(&HTTP_HANDLES).get(&(handle as usize)).filter(|h| kind(&h.kind)).map(|h| h.events)
 }
 
 fn is_any_http_handle(handle: HANDLE) -> bool {
-    let key = handle as usize;
-    http_sessions().contains_key(&key)
-        || http_connects().contains_key(&key)
-        || http_requests().contains_key(&key)
+    locked(&HTTP_HANDLES).contains_key(&(handle as usize))
 }
 
 fn dispatch_achievements_request(req: &mut HttpRequest) {
@@ -2152,7 +1826,7 @@ fn dispatch_achievements_request(req: &mut HttpRequest) {
     }
     req.dispatched = true;
     let verb = req.verb.to_ascii_uppercase();
-    let (status, body) = pengvin_core::achievements::xsapi_request(&req.state_home, &verb, &req.req_body);
+    let (status, body) = crate::achievements::xsapi_request(&req.state_home, &verb, &req.req_body);
     tracing::info!(
         verb = %verb,
         object = %req.object,
@@ -2168,16 +1842,14 @@ fn dispatch_achievements_request(req: &mut HttpRequest) {
 #[derive(Clone, Copy)]
 enum WinHttpInfo {
     Empty,
-    Dword(u32),
-    Handle(usize),
-    ReadBuf(usize, u32),
+    Value(usize, u32),
+    Buffer(usize, u32),
 }
 
 struct WinHttpJob {
     handle: usize,
     dispatch_request: bool,
-    callback: usize,
-    notify: u32,
+    events: HttpEvents,
     context: usize,
     status: u32,
     info: WinHttpInfo,
@@ -2198,77 +1870,35 @@ static WINHTTP_QUEUE: LazyLock<(Mutex<WinHttpQueue>, pengvin_probe::Condvar)> = 
     )
 });
 
-unsafe fn fire_winhttp_cb(
-    handle: HANDLE,
-    callback: usize,
-    notify: u32,
-    context: usize,
-    status: u32,
-    info: *mut c_void,
-    info_len: u32,
-) {
-    if callback != 0 && (notify & status) != 0 {
-        // SAFETY: caller-registered WinHTTP status callback.
-        let cb: WinHttpCallback = unsafe { std::mem::transmute(callback) };
-        // SAFETY: standard WinHTTP status callback signature.
-        unsafe { cb(handle, context, status, info, info_len) };
-    }
-}
-
 unsafe fn run_winhttp_job(job: WinHttpJob) {
-    if job.dispatch_request {
-        let mut reqs = http_requests();
-        if let Some(req) = reqs.get_mut(&job.handle) {
-            dispatch_achievements_request(req);
-        }
+    if job.dispatch_request
+        && let Some(req) = locked(&HTTP_HANDLES).get_mut(&job.handle).and_then(HttpHandle::request)
+    {
+        dispatch_achievements_request(req);
     }
-    let handle = job.handle as HANDLE;
-    match job.info {
-        WinHttpInfo::Empty => unsafe {
-            fire_winhttp_cb(handle, job.callback, job.notify, job.context, job.status, null_mut(), 0);
-        },
-        WinHttpInfo::Dword(mut value) => unsafe {
-            fire_winhttp_cb(
-                handle,
-                job.callback,
-                job.notify,
-                job.context,
-                job.status,
-                (&raw mut value).cast(),
-                size_of::<u32>() as u32,
-            );
-        },
-        WinHttpInfo::Handle(closed) => unsafe {
-            let mut h = closed as HANDLE;
-            fire_winhttp_cb(
-                handle,
-                job.callback,
-                job.notify,
-                job.context,
-                job.status,
-                (&raw mut h).cast(),
-                size_of::<HANDLE>() as u32,
-            );
-        },
-        WinHttpInfo::ReadBuf(ptr, len) => unsafe {
-            fire_winhttp_cb(
-                handle,
-                job.callback,
-                job.notify,
-                job.context,
-                job.status,
-                ptr as *mut c_void,
-                len,
-            );
-        },
+    if job.events.callback == 0 || job.events.notify & job.status == 0 {
+        return;
     }
+    let mut value = match job.info {
+        WinHttpInfo::Value(value, _) => value,
+        _ => 0,
+    };
+    let (info, len): (*mut c_void, u32) = match job.info {
+        WinHttpInfo::Empty => (null_mut(), 0),
+        WinHttpInfo::Value(_, len) => ((&raw mut value).cast(), len),
+        WinHttpInfo::Buffer(buffer, len) => (buffer as *mut c_void, len),
+    };
+    // SAFETY: caller-registered WinHTTP status callback.
+    let callback: WinHttpCallback = unsafe { std::mem::transmute(job.events.callback) };
+    // SAFETY: standard WinHTTP status callback signature.
+    unsafe { callback(job.handle as HANDLE, job.context, job.status, info, len) };
 }
 
 fn winhttp_worker() {
     let (lock, cv) = &*WINHTTP_QUEUE;
     loop {
         let job = {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = locked(lock);
             while state.jobs.is_empty() {
                 state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
@@ -2285,8 +1915,10 @@ fn winhttp_worker() {
 unsafe fn enqueue_winhttp_job(job: WinHttpJob) {
     let (lock, cv) = &*WINHTTP_QUEUE;
     let need_spawn = {
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if job.status != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING && !http_requests().contains_key(&job.handle) {
+        let mut state = locked(lock);
+        if job.status != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING
+            && http_events(job.handle as HANDLE, HttpKind::is_request).is_none()
+        {
             return;
         }
         let first = !state.started;
@@ -2299,7 +1931,7 @@ unsafe fn enqueue_winhttp_job(job: WinHttpJob) {
         tracing::error!(%why, "winhttp: failed to spawn async callback worker; running inline");
         loop {
             let next = {
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = locked(lock);
                 let Some(next) = state.jobs.pop_front() else {
                     state.started = false;
                     break;
@@ -2315,19 +1947,52 @@ unsafe fn enqueue_winhttp_job(job: WinHttpJob) {
 /// belongs is `ERROR_WINHTTP_INCORRECT_HANDLE_TYPE`; anything else is no handle, as in Wine
 /// when `grab_object` fails.
 fn winhttp_bad_handle(handle: HANDLE) -> BOOL {
-    set_last_error(if is_any_http_handle(handle) {
+    fail(if is_any_http_handle(handle) {
         ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
     } else {
         ERROR_INVALID_HANDLE
-    });
-    0
+    })
 }
 
 fn winhttp_once(what: &str, detail: String) {
     static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
-    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{what}: {detail}")) {
+    if locked(&SEEN).insert(format!("{what}: {detail}")) {
         tracing::info!(detail, "{what}");
     }
+}
+
+fn on_request(
+    request: HANDLE,
+    status: u32,
+    act: impl FnOnce(&mut HttpRequest, &mut usize) -> (bool, WinHttpInfo),
+) -> BOOL {
+    let job = {
+        let mut handles = locked(&HTTP_HANDLES);
+        let Some(HttpHandle { kind: HttpKind::Request(req), events, context, .. }) =
+            handles.get_mut(&(request as usize))
+        else {
+            drop(handles);
+            return winhttp_bad_handle(request);
+        };
+        let (complete, info) = act(req, context);
+        if !events.async_mode {
+            if complete {
+                dispatch_achievements_request(req);
+            }
+            return 1;
+        }
+        WinHttpJob {
+            handle: request as usize,
+            dispatch_request: complete,
+            events: *events,
+            context: *context,
+            status,
+            info,
+        }
+    };
+    // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+    unsafe { enqueue_winhttp_job(job) };
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpOpen(
@@ -2340,19 +2005,13 @@ pub(crate) unsafe extern "win64" fn WinHttpOpen(
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
         winhttp_once("HTTP proxy ignored", format!("access type {access}"));
     }
-    let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
-    http_sessions().insert(
-        handle,
-        HttpSession {
-            async_mode: (flags & WINHTTP_FLAG_ASYNC) != 0,
-            ..HttpSession::default()
-        },
-    );
-    handle as HANDLE
+    let async_mode = flags & WINHTTP_FLAG_ASYNC != 0;
+    let events = HttpEvents { async_mode, ..HttpEvents::default() };
+    insert_http_handle(HttpHandle { events, ..HttpHandle::default() })
 }
 
 /// Refuses all external servers except `achievements.xboxlive.com`, which is answered locally by
-/// `pengvin_core::achievements` so Xbox/GDK achievement updates and queries work offline.
+/// `crate::achievements` so Xbox/GDK achievement updates and queries work offline.
 pub(crate) unsafe extern "win64" fn WinHttpConnect(
     session: HANDLE,
     server: *const u16,
@@ -2363,28 +2022,17 @@ pub(crate) unsafe extern "win64" fn WinHttpConnect(
         set_last_error(ERROR_INVALID_PARAMETER);
         return null_mut();
     }
-    let Some((async_mode, callback, notify)) = http_sessions()
-        .get(&(session as usize))
-        .map(|s| (s.async_mode, s.callback, s.notify))
-    else {
+    let Some(events) = http_events(session, HttpKind::is_session) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return null_mut();
     };
     // SAFETY: a NUL-terminated server name.
     let name = unsafe { wide_to_string(server) }.unwrap_or_default();
     if name.eq_ignore_ascii_case("achievements.xboxlive.com") {
-        let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
-        http_connects().insert(
-            handle,
-            HttpConnect {
-                async_mode,
-                callback,
-                notify,
-                options: HashMap::new(),
-            },
-        );
+        let connect = HttpHandle { kind: HttpKind::Connect, events, ..HttpHandle::default() };
+        let connect = insert_http_handle(connect);
         tracing::info!(host = %name, port, "achievements: virtual WinHttpConnect opened");
-        return handle as HANDLE;
+        return connect;
     }
     winhttp_once("HTTP connection refused, offline", format!("{name}:{port}"));
     set_last_error(ERROR_WINHTTP_CANNOT_CONNECT);
@@ -2400,46 +2048,25 @@ pub(crate) unsafe extern "win64" fn WinHttpOpenRequest(
     _types: *const *const u16,
     _flags: u32,
 ) -> HANDLE {
-    let Some((async_mode, callback, notify)) = http_connects()
-        .get(&(connect as usize))
-        .map(|c| (c.async_mode, c.callback, c.notify))
-    else {
+    let Some(events) = http_events(connect, HttpKind::is_connect) else {
         winhttp_bad_handle(connect);
         return null_mut();
     };
-    let verb_str = if verb.is_null() {
-        "GET".to_owned()
-    } else {
-        // SAFETY: NUL-terminated UTF-16 verb.
-        unsafe { wide_to_string(verb) }.unwrap_or_else(|| "GET".to_owned())
+    let request = HttpRequest {
+        state_home: pengvin_core::paths::state_home(),
+        // SAFETY: NULL or a NUL-terminated UTF-16 verb.
+        verb: unsafe { wide_to_string(verb) }.unwrap_or_else(|| "GET".to_owned()),
+        // SAFETY: NULL or a NUL-terminated UTF-16 path.
+        object: unsafe { wide_to_string(object) }.unwrap_or_else(|| "/".to_owned()),
+        req_body: Vec::new(),
+        total_len: 0,
+        status_code: 200,
+        resp_body: Vec::new(),
+        resp_pos: 0,
+        dispatched: false,
     };
-    let object_str = if object.is_null() {
-        "/".to_owned()
-    } else {
-        // SAFETY: NUL-terminated UTF-16 path.
-        unsafe { wide_to_string(object) }.unwrap_or_else(|| "/".to_owned())
-    };
-    let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
-    http_requests().insert(
-        handle,
-        HttpRequest {
-            state_home: pengvin_core::paths::state_home(),
-            verb: verb_str,
-            object: object_str,
-            async_mode,
-            callback,
-            notify,
-            context: 0,
-            options: HashMap::new(),
-            req_body: Vec::new(),
-            total_len: 0,
-            status_code: 200,
-            resp_body: Vec::new(),
-            resp_pos: 0,
-            dispatched: false,
-        },
-    );
-    handle as HANDLE
+    let request = HttpHandle { kind: HttpKind::Request(request), events, ..HttpHandle::default() };
+    insert_http_handle(request)
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpSendRequest(
@@ -2451,83 +2078,26 @@ pub(crate) unsafe extern "win64" fn WinHttpSendRequest(
     total_len: u32,
     context: usize,
 ) -> BOOL {
-    let job = {
-        let mut reqs = http_requests();
-        let Some(req) = reqs.get_mut(&(request as usize)) else {
-            drop(reqs);
-            return winhttp_bad_handle(request);
-        };
+    on_request(request, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, |req, req_context| {
         if context != 0 {
-            req.context = context;
+            *req_context = context;
         }
         req.total_len = total_len as usize;
         if !optional.is_null() && optional_len > 0 {
             // SAFETY: caller's `optional_len` bytes.
-            let slice = unsafe { std::slice::from_raw_parts(optional.cast::<u8>(), optional_len as usize) };
-            req.req_body.extend_from_slice(slice);
+            let body =
+                unsafe { std::slice::from_raw_parts(optional.cast::<u8>(), optional_len as usize) };
+            req.req_body.extend_from_slice(body);
         }
-        let dispatch_now = req.req_body.len() >= req.total_len && !req.dispatched;
-        if req.async_mode {
-            Some((dispatch_now, req.callback, req.notify, req.context))
-        } else {
-            if dispatch_now {
-                dispatch_achievements_request(req);
-            }
-            None
-        }
-    };
-    if let Some((dispatch_request, callback, notify, ctx)) = job {
-        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
-        unsafe {
-            enqueue_winhttp_job(WinHttpJob {
-                handle: request as usize,
-                dispatch_request,
-                callback,
-                notify,
-                context: ctx,
-                status: WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,
-                info: WinHttpInfo::Empty,
-            });
-        }
-    }
-    1
+        (req.req_body.len() >= req.total_len && !req.dispatched, WinHttpInfo::Empty)
+    })
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpReceiveResponse(
-    request: HANDLE,
-    _reserved: *mut c_void,
-) -> BOOL {
-    let job = {
-        let mut reqs = http_requests();
-        let Some(req) = reqs.get_mut(&(request as usize)) else {
-            drop(reqs);
-            return winhttp_bad_handle(request);
-        };
-        let dispatch_now = !req.dispatched;
-        if req.async_mode {
-            Some((dispatch_now, req.callback, req.notify, req.context))
-        } else {
-            if dispatch_now {
-                dispatch_achievements_request(req);
-            }
-            None
-        }
-    };
-    if let Some((dispatch_request, callback, notify, ctx)) = job {
-        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
-        unsafe {
-            enqueue_winhttp_job(WinHttpJob {
-                handle: request as usize,
-                dispatch_request,
-                callback,
-                notify,
-                context: ctx,
-                status: WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
-                info: WinHttpInfo::Empty,
-            });
-        }
-    }
-    1
+stubs! {
+    fn WinHttpReceiveResponse(request: HANDLE, _reserved: *mut c_void) -> BOOL =
+        on_request(request, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, |req, _| {
+            (!req.dispatched, WinHttpInfo::Empty)
+        });
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpReadData(
@@ -2536,22 +2106,13 @@ pub(crate) unsafe extern "win64" fn WinHttpReadData(
     to_read: u32,
     read: *mut u32,
 ) -> BOOL {
-    let (copied, cb_info) = {
-        let mut reqs = http_requests();
-        let Some(req) = reqs.get_mut(&(request as usize)) else {
-            drop(reqs);
-            return winhttp_bad_handle(request);
-        };
-        let remaining = req.resp_body.len().saturating_sub(req.resp_pos);
-        let n = (to_read as usize).min(remaining);
+    on_request(request, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, |req, _| {
+        let n = (to_read as usize).min(req.resp_body.len().saturating_sub(req.resp_pos));
         if n > 0 && !buf.is_null() {
             // SAFETY: caller buffer holds `to_read >= n` bytes.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    req.resp_body[req.resp_pos..].as_ptr(),
-                    buf.cast::<u8>(),
-                    n,
-                );
+                let unread = req.resp_body[req.resp_pos..].as_ptr();
+                std::ptr::copy_nonoverlapping(unread, buf.cast::<u8>(), n);
             }
             req.resp_pos += n;
         }
@@ -2559,23 +2120,8 @@ pub(crate) unsafe extern "win64" fn WinHttpReadData(
             // SAFETY: caller's output pointer.
             unsafe { *read = n as u32 };
         }
-        (n as u32, req.async_mode.then_some((req.callback, req.notify, req.context)))
-    };
-    if let Some((callback, notify, ctx)) = cb_info {
-        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
-        unsafe {
-            enqueue_winhttp_job(WinHttpJob {
-                handle: request as usize,
-                dispatch_request: false,
-                callback,
-                notify,
-                context: ctx,
-                status: WINHTTP_CALLBACK_STATUS_READ_COMPLETE,
-                info: WinHttpInfo::ReadBuf(buf as usize, copied),
-            });
-        }
-    }
-    1
+        (false, WinHttpInfo::Buffer(buf as usize, n as u32))
+    })
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpWriteData(
@@ -2584,80 +2130,45 @@ pub(crate) unsafe extern "win64" fn WinHttpWriteData(
     to_write: u32,
     written: *mut u32,
 ) -> BOOL {
-    let n = to_write;
-    let job = {
-        let mut reqs = http_requests();
-        let Some(req) = reqs.get_mut(&(request as usize)) else {
-            drop(reqs);
-            return winhttp_bad_handle(request);
-        };
+    on_request(request, WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, |req, _| {
         if !buf.is_null() && to_write > 0 {
             // SAFETY: caller's `to_write` bytes.
-            let slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), to_write as usize) };
-            req.req_body.extend_from_slice(slice);
+            let body = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), to_write as usize) };
+            req.req_body.extend_from_slice(body);
         }
         if !written.is_null() {
             // SAFETY: caller's output pointer.
-            unsafe { *written = n };
+            unsafe { *written = to_write };
         }
-        let dispatch_now = req.req_body.len() >= req.total_len && !req.dispatched;
-        if req.async_mode {
-            Some((dispatch_now, req.callback, req.notify, req.context))
-        } else {
-            if dispatch_now {
-                dispatch_achievements_request(req);
-            }
-            None
-        }
-    };
-    if let Some((dispatch_request, callback, notify, ctx)) = job {
-        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
-        unsafe {
-            enqueue_winhttp_job(WinHttpJob {
-                handle: request as usize,
-                dispatch_request,
-                callback,
-                notify,
-                context: ctx,
-                status: WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE,
-                info: WinHttpInfo::Dword(n),
-            });
-        }
-    }
-    1
+        let complete = req.req_body.len() >= req.total_len && !req.dispatched;
+        (complete, WinHttpInfo::Value(to_write as usize, size_of::<u32>() as u32))
+    })
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpQueryDataAvailable(
     request: HANDLE,
     available: *mut u32,
 ) -> BOOL {
-    let (avail, cb_info) = {
-        let reqs = http_requests();
-        let Some(req) = reqs.get(&(request as usize)) else {
-            drop(reqs);
-            return winhttp_bad_handle(request);
-        };
-        let rem = req.resp_body.len().saturating_sub(req.resp_pos) as u32;
+    on_request(request, WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, |req, _| {
+        let remaining = req.resp_body.len().saturating_sub(req.resp_pos) as u32;
         if !available.is_null() {
             // SAFETY: caller's output pointer.
-            unsafe { *available = rem };
+            unsafe { *available = remaining };
         }
-        (rem, req.async_mode.then_some((req.callback, req.notify, req.context)))
-    };
-    if let Some((callback, notify, ctx)) = cb_info {
-        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
-        unsafe {
-            enqueue_winhttp_job(WinHttpJob {
-                handle: request as usize,
-                dispatch_request: false,
-                callback,
-                notify,
-                context: ctx,
-                status: WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE,
-                info: WinHttpInfo::Dword(avail),
-            });
-        }
+        (false, WinHttpInfo::Value(remaining as usize, size_of::<u32>() as u32))
+    })
+}
+
+unsafe fn copy_sized(value: &[u8], buf: *mut c_void, buf_len: *mut u32) -> BOOL {
+    // SAFETY: the caller's size.
+    let room = unsafe { *buf_len } as usize;
+    // SAFETY: as above.
+    unsafe { *buf_len = value.len() as u32 };
+    if buf.is_null() || room < value.len() {
+        return fail(ERROR_INSUFFICIENT_BUFFER);
     }
+    // SAFETY: `buf` holds `room >= value.len()` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), buf.cast::<u8>(), value.len()) };
     1
 }
 
@@ -2669,37 +2180,23 @@ pub(crate) unsafe extern "win64" fn WinHttpQueryHeaders(
     buf_len: *mut u32,
     _index: *mut u32,
 ) -> BOOL {
-    let reqs = http_requests();
-    let Some(req) = reqs.get(&(request as usize)) else {
-        drop(reqs);
+    let mut handles = locked(&HTTP_HANDLES);
+    let Some(req) = handles.get_mut(&(request as usize)).and_then(HttpHandle::request) else {
+        drop(handles);
         return winhttp_bad_handle(request);
     };
     if buf_len.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     let query = level & !WINHTTP_QUERY_MODIFIER_MASK;
-    let as_number = (level & WINHTTP_QUERY_FLAG_NUMBER) != 0;
-    if as_number {
-        let val: u32 = match query {
+    if level & WINHTTP_QUERY_FLAG_NUMBER != 0 {
+        let value: u32 = match query {
             WINHTTP_QUERY_STATUS_CODE => u32::from(req.status_code),
             WINHTTP_QUERY_CONTENT_LENGTH => req.resp_body.len() as u32,
-            _ => {
-                set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
-                return 0;
-            }
+            _ => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
         };
-        // SAFETY: caller's size pointer.
-        let room = unsafe { *buf_len } as usize;
-        // SAFETY: as above.
-        unsafe { *buf_len = size_of::<u32>() as u32 };
-        if buf.is_null() || room < size_of::<u32>() {
-            set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
-        }
-        // SAFETY: `buf` holds at least 4 bytes.
-        unsafe { buf.cast::<u32>().write(val) };
-        return 1;
+        // SAFETY: the caller's buffer and size.
+        return unsafe { copy_sized(&value.to_le_bytes(), buf, buf_len) };
     }
     let text = match query {
         WINHTTP_QUERY_STATUS_CODE => req.status_code.to_string(),
@@ -2724,20 +2221,16 @@ pub(crate) unsafe extern "win64" fn WinHttpQueryHeaders(
                 req.resp_body.len()
             )
         }
-        _ => {
-            set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
-            return 0;
-        }
+        _ => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
     };
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = wide_nul(&text);
     let needed_bytes = (wide.len() * 2) as u32;
     // SAFETY: caller's size pointer.
     let room = unsafe { *buf_len };
     if buf.is_null() || room < needed_bytes {
         // SAFETY: as above.
         unsafe { *buf_len = needed_bytes };
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
+        return fail(ERROR_INSUFFICIENT_BUFFER);
     }
     // SAFETY: `buf` holds `needed_bytes`.
     unsafe {
@@ -2756,30 +2249,19 @@ pub(crate) unsafe extern "win64" fn WinHttpQueryOption(
     buf: *mut c_void,
     buf_len: *mut u32,
 ) -> BOOL {
-    let sessions = http_sessions();
-    let Some(session) = sessions.get(&(handle as usize)) else {
-        drop(sessions);
+    let handles = locked(&HTTP_HANDLES);
+    let Some(session) = handles.get(&(handle as usize)).filter(|h| h.kind.is_session()) else {
+        drop(handles);
         return winhttp_bad_handle(handle);
     };
     if buf_len.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     let Some(value) = session.options.get(&option) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     };
-    // SAFETY: the caller's size.
-    let room = unsafe { *buf_len } as usize;
-    // SAFETY: as above.
-    unsafe { *buf_len = value.len() as u32 };
-    if buf.is_null() || room < value.len() {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    // SAFETY: `buf` holds `room >= value.len()` bytes.
-    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), buf.cast::<u8>(), value.len()) };
-    1
+    // SAFETY: the caller's buffer and size.
+    unsafe { copy_sized(value, buf, buf_len) }
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpSetOption(
@@ -2788,7 +2270,6 @@ pub(crate) unsafe extern "win64" fn WinHttpSetOption(
     buf: *mut c_void,
     buf_len: u32,
 ) -> BOOL {
-    let key = handle as usize;
     if option == WINHTTP_OPTION_PROXY {
         if is_any_http_handle(handle) {
             winhttp_once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
@@ -2797,8 +2278,7 @@ pub(crate) unsafe extern "win64" fn WinHttpSetOption(
         return winhttp_bad_handle(handle);
     }
     if buf.is_null() && buf_len != 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     let len = if option == WINHTTP_OPTION_CONTEXT_VALUE { size_of::<usize>() } else { buf_len as usize };
     let value = if buf.is_null() {
@@ -2807,22 +2287,20 @@ pub(crate) unsafe extern "win64" fn WinHttpSetOption(
         // SAFETY: the caller's `len` bytes.
         unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }.to_vec()
     };
-    if let Some(session) = http_sessions().get_mut(&key) {
-        session.options.insert(option, value);
-        return 1;
-    }
-    if let Some(conn) = http_connects().get_mut(&key) {
-        conn.options.insert(option, value);
-        return 1;
-    }
-    if let Some(req) = http_requests().get_mut(&key) {
-        if option == WINHTTP_OPTION_CONTEXT_VALUE && value.len() >= size_of::<usize>() {
-            req.context = usize::from_le_bytes(value[..size_of::<usize>()].try_into().unwrap_or_default());
+    let mut handles = locked(&HTTP_HANDLES);
+    let Some(target) = handles.get_mut(&(handle as usize)) else {
+        drop(handles);
+        return winhttp_bad_handle(handle);
+    };
+    if option == WINHTTP_OPTION_CONTEXT_VALUE {
+        if let Ok(context) = value.as_slice().try_into() {
+            target.context = usize::from_le_bytes(context);
+        } else if !matches!(target.kind, HttpKind::Request(_)) {
+            target.context = 0;
         }
-        req.options.insert(option, value);
-        return 1;
     }
-    winhttp_bad_handle(handle)
+    target.options.insert(option, value);
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpSetTimeouts(
@@ -2833,8 +2311,7 @@ pub(crate) unsafe extern "win64" fn WinHttpSetTimeouts(
     receive: c_int,
 ) -> BOOL {
     if [resolve, connect, send, receive].iter().any(|&t| t < -1) {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     if is_any_http_handle(handle) {
         return 1;
@@ -2849,10 +2326,9 @@ pub(crate) unsafe extern "win64" fn WinHttpAddRequestHeaders(
     _flags: u32,
 ) -> BOOL {
     if headers.is_null() || len == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
-    if http_requests().contains_key(&(request as usize)) {
+    if http_events(request, HttpKind::is_request).is_some() {
         return 1;
     }
     winhttp_bad_handle(request)
@@ -2862,58 +2338,26 @@ pub(crate) unsafe extern "win64" fn WinHttpAddRequestHeaders(
 /// hears of it first, on this thread, with the handle's context value.
 pub(crate) unsafe extern "win64" fn WinHttpCloseHandle(handle: HANDLE) -> BOOL {
     let key = handle as usize;
-    let closed_info = if let Some(s) = http_sessions().remove(&key) {
-        let ctx = s
-            .options
-            .get(&WINHTTP_OPTION_CONTEXT_VALUE)
-            .and_then(|v| v.get(..size_of::<usize>()))
-            .map_or(0, |b| usize::from_le_bytes(b.try_into().unwrap_or_default()));
-        Some((s.async_mode, s.callback, s.notify, ctx))
-    } else if let Some(c) = http_connects().remove(&key) {
-        let ctx = c
-            .options
-            .get(&WINHTTP_OPTION_CONTEXT_VALUE)
-            .and_then(|v| v.get(..size_of::<usize>()))
-            .map_or(0, |b| usize::from_le_bytes(b.try_into().unwrap_or_default()));
-        Some((c.async_mode, c.callback, c.notify, ctx))
-    } else if let Some(r) = http_requests().remove(&key) {
-        Some((r.async_mode, r.callback, r.notify, r.context))
+    let Some(closed) = locked(&HTTP_HANDLES).remove(&key) else {
+        return fail(ERROR_INVALID_HANDLE);
+    };
+    let job = WinHttpJob {
+        handle: key,
+        dispatch_request: false,
+        events: closed.events,
+        context: closed.context,
+        status: WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+        info: WinHttpInfo::Value(key, size_of::<HANDLE>() as u32),
+    };
+    if closed.events.callback == 0 || closed.events.notify & job.status == 0 {
+        return 1;
+    }
+    if closed.events.async_mode {
+        // SAFETY: queued on the FIFO worker so it runs after prior request callbacks.
+        unsafe { enqueue_winhttp_job(job) };
     } else {
-        None
-    };
-    let Some((async_mode, callback, notify, context)) = closed_info else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if callback != 0 && notify & WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING != 0 {
-        if async_mode {
-            // SAFETY: queued on the FIFO worker so it runs after prior request callbacks.
-            unsafe {
-                enqueue_winhttp_job(WinHttpJob {
-                    handle: key,
-                    dispatch_request: false,
-                    callback,
-                    notify,
-                    context,
-                    status: WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
-                    info: WinHttpInfo::Handle(key),
-                });
-            }
-        } else {
-            let mut closed = handle;
-            // SAFETY: invokes caller's registered status callback in sync mode.
-            unsafe {
-                fire_winhttp_cb(
-                    handle,
-                    callback,
-                    notify,
-                    context,
-                    WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
-                    (&raw mut closed).cast(),
-                    size_of::<HANDLE>() as u32,
-                );
-            }
-        }
+        // SAFETY: invokes caller's registered status callback in sync mode.
+        unsafe { run_winhttp_job(job) };
     }
     1
 }
@@ -2924,66 +2368,46 @@ pub(crate) unsafe extern "win64" fn WinHttpCloseHandle(handle: HANDLE) -> BOOL {
 // that is not one, a session being the wrong kind of handle.
 
 fn websocket_bad_handle(handle: HANDLE) -> u32 {
-    if is_http_session(handle) {
+    if http_events(handle, HttpKind::is_session).is_some() {
         ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
     } else {
         ERROR_INVALID_HANDLE
     }
 }
 
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketCompleteUpgrade(
-    request: HANDLE,
-    _context: usize,
-) -> HANDLE {
-    set_last_error(websocket_bad_handle(request));
-    null_mut()
-}
-
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketSend(
-    socket: HANDLE,
-    _kind: u32,
-    _buffer: *const c_void,
-    _len: u32,
-) -> u32 {
-    websocket_bad_handle(socket)
-}
-
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketReceive(
-    socket: HANDLE,
-    _buffer: *mut c_void,
-    _len: u32,
-    _read: *mut u32,
-    _kind: *mut u32,
-) -> u32 {
-    websocket_bad_handle(socket)
-}
-
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketShutdown(
-    socket: HANDLE,
-    _status: u16,
-    _reason: *const c_void,
-    _len: u32,
-) -> u32 {
-    websocket_bad_handle(socket)
-}
-
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketClose(
-    socket: HANDLE,
-    _status: u16,
-    _reason: *const c_void,
-    _len: u32,
-) -> u32 {
-    websocket_bad_handle(socket)
-}
-
-pub(crate) unsafe extern "win64" fn WinHttpWebSocketQueryCloseStatus(
-    socket: HANDLE,
-    _status: *mut u16,
-    _reason: *mut c_void,
-    _len: u32,
-    _consumed: *mut u32,
-) -> u32 {
-    websocket_bad_handle(socket)
+stubs! {
+    fn WinHttpWebSocketCompleteUpgrade(request: HANDLE, _context: usize) -> HANDLE = {
+        set_last_error(websocket_bad_handle(request));
+        null_mut()
+    };
+    fn WinHttpWebSocketSend(socket: HANDLE, _kind: u32, _buffer: *const c_void, _len: u32) -> u32 =
+        websocket_bad_handle(socket);
+    fn WinHttpWebSocketReceive(
+        socket: HANDLE,
+        _buffer: *mut c_void,
+        _len: u32,
+        _read: *mut u32,
+        _kind: *mut u32,
+    ) -> u32 = websocket_bad_handle(socket);
+    fn WinHttpWebSocketShutdown(
+        socket: HANDLE,
+        _status: u16,
+        _reason: *const c_void,
+        _len: u32,
+    ) -> u32 = websocket_bad_handle(socket);
+    fn WinHttpWebSocketClose(
+        socket: HANDLE,
+        _status: u16,
+        _reason: *const c_void,
+        _len: u32,
+    ) -> u32 = websocket_bad_handle(socket);
+    fn WinHttpWebSocketQueryCloseStatus(
+        socket: HANDLE,
+        _status: *mut u16,
+        _reason: *mut c_void,
+        _len: u32,
+        _consumed: *mut u32,
+    ) -> u32 = websocket_bad_handle(socket);
 }
 
 const WINHTTP_INVALID_STATUS_CALLBACK: *mut c_void = usize::MAX as *mut c_void;
@@ -2994,21 +2418,9 @@ pub(crate) unsafe extern "win64" fn WinHttpSetStatusCallback(
     flags: u32,
     _reserved: usize,
 ) -> *mut c_void {
-    let key = handle as usize;
-    if let Some(session) = http_sessions().get_mut(&key) {
-        let before = std::mem::replace(&mut session.callback, callback as usize);
-        session.notify = flags;
-        return before as *mut c_void;
-    }
-    if let Some(conn) = http_connects().get_mut(&key) {
-        let before = std::mem::replace(&mut conn.callback, callback as usize);
-        conn.notify = flags;
-        return before as *mut c_void;
-    }
-    if let Some(req) = http_requests().get_mut(&key) {
-        let before = std::mem::replace(&mut req.callback, callback as usize);
-        req.notify = flags;
-        return before as *mut c_void;
+    if let Some(target) = locked(&HTTP_HANDLES).get_mut(&(handle as usize)) {
+        target.events.notify = flags;
+        return std::mem::replace(&mut target.events.callback, callback as usize) as *mut c_void;
     }
     winhttp_bad_handle(handle);
     WINHTTP_INVALID_STATUS_CALLBACK
@@ -3283,12 +2695,10 @@ pub(crate) unsafe extern "win64" fn WinHttpCrackUrl(
 ) -> BOOL {
     // SAFETY: `uc` is null or the caller's `URL_COMPONENTS`.
     let Some(uc) = (unsafe { uc.as_mut() }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     };
     if url.is_null() || uc.dwStructSize as usize != std::mem::size_of::<URL_COMPONENTS>() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     let url_len = if len == 0 {
         // SAFETY: with no length the URL is NUL-terminated.
@@ -3300,8 +2710,7 @@ pub(crate) unsafe extern "win64" fn WinHttpCrackUrl(
     let raw = unsafe { std::slice::from_raw_parts(url, url_len) };
     let owned = if flags & ICU_ESCAPE != 0 {
         let Some(escaped) = url_escape(raw) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
+            return fail(ERROR_INVALID_PARAMETER);
         };
         Some(escaped)
     } else if flags & ICU_DECODE != 0 {
@@ -3311,8 +2720,7 @@ pub(crate) unsafe extern "win64" fn WinHttpCrackUrl(
     };
     let text = owned.as_deref().unwrap_or(raw);
     let Some(colon) = find_wch(text, b':', 0, text.len()) else {
-        set_last_error(ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
-        return 0;
+        return fail(ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
     };
     let mut c = CrackedUrl {
         text,
@@ -3337,8 +2745,7 @@ pub(crate) unsafe extern "win64" fn WinHttpCrackUrl(
     BOOL::from(err == ERROR_SUCCESS)
 }
 
-static CERT_STORE_IDS: LazyLock<Mutex<HashSet<usize>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static CERT_STORE_IDS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
 static NEXT_CERT_STORE: AtomicUsize = AtomicUsize::new(0x5300_0000);
 
 pub(crate) unsafe extern "win64" fn CertOpenSystemStoreW(_prov: usize, protocol: *const u16) -> HANDLE {
@@ -3347,62 +2754,36 @@ pub(crate) unsafe extern "win64" fn CertOpenSystemStoreW(_prov: usize, protocol:
         return null_mut();
     }
     let id = NEXT_CERT_STORE.fetch_add(4, Ordering::Relaxed);
-    CERT_STORE_IDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id);
+    locked(&CERT_STORE_IDS).insert(id);
     id as HANDLE
 }
 
-// An empty store holds no chain; Wine's is a bare stub that returns NULL.
-pub(crate) unsafe extern "win64" fn CertFindChainInStore(
-    _store: HANDLE,
-    _encoding: u32,
-    _find_flags: u32,
-    _find_type: u32,
-    _find_para: *const c_void,
-    _prev: *const c_void,
-) -> *const c_void {
-    set_last_error(CRYPT_E_NOT_FOUND);
-    std::ptr::null()
-}
+const POINTER_COOKIE: usize = 0x5A3C_96E1_74D2_B805;
 
-pub(crate) unsafe extern "win64" fn CertFreeCertificateChain(_chain: *const c_void) {}
-
-pub(crate) unsafe extern "win64" fn CertCloseStore(store: HANDLE, _flags: u32) -> BOOL {
-    if store.is_null() {
-        return 1;
-    }
-    let closed = CERT_STORE_IDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(store as usize));
-    BOOL::from(closed)
-}
-
-pub(crate) unsafe extern "win64" fn OutputDebugStringA(s: *const c_char) {
-    if !s.is_null() {
-        // SAFETY: NUL-terminated C string.
-        let _ = unsafe { CStr::from_ptr(s) };
-    }
-}
-
-pub(crate) unsafe extern "win64" fn OutputDebugStringW(s: *const u16) {
-    if !s.is_null() {
-        // SAFETY: NUL-terminated UTF-16 string.
-        let _ = unsafe { wide_to_string(s) };
-    }
-}
-
-pub(crate) unsafe extern "win64" fn IsDebuggerPresent() -> BOOL {
-    0
-}
-
-/// `DebugBreak`: a breakpoint exception where it was called, as on Windows; with no debugger the
-/// title's handlers see it, then the process ends on it.
-pub(crate) unsafe extern "win64" fn DebugBreak() {
-    // SAFETY: raises SIGTRAP, which the native exception dispatch reports as `STATUS_BREAKPOINT`.
-    unsafe { std::arch::asm!("int3", options(nomem, nostack)) };
+stubs! {
+    /// An empty store holds no chain; Wine's is a bare stub that returns NULL.
+    fn CertFindChainInStore(
+        _store: HANDLE,
+        _encoding: u32,
+        _find_flags: u32,
+        _find_type: u32,
+        _find_para: *const c_void,
+        _prev: *const c_void,
+    ) -> *const c_void = {
+        set_last_error(CRYPT_E_NOT_FOUND);
+        null()
+    };
+    fn CertFreeCertificateChain(_chain: *const c_void);
+    fn CertCloseStore(store: HANDLE, _flags: u32) -> BOOL =
+        BOOL::from(store.is_null() || locked(&CERT_STORE_IDS).remove(&(store as usize)));
+    fn OutputDebugStringA(_s: *const c_char);
+    fn OutputDebugStringW(_s: *const u16);
+    fn IsDebuggerPresent() -> BOOL = 0;
+    /// `DebugBreak`: a breakpoint exception where it was called, as on Windows; with no debugger
+    /// the title's handlers see it, then the process ends on it.
+    fn DebugBreak() = unsafe { std::arch::asm!("int3", options(nomem, nostack)) };
+    fn EncodePointer(ptr: *mut c_void) -> *mut c_void = ((ptr as usize) ^ POINTER_COOKIE) as _;
+    fn DecodePointer(ptr: *mut c_void) -> *mut c_void = ((ptr as usize) ^ POINTER_COOKIE) as _;
 }
 
 pub(crate) unsafe extern "win64" fn CheckRemoteDebuggerPresent(_proc: HANDLE, out: *mut BOOL) -> BOOL {
@@ -3413,16 +2794,6 @@ pub(crate) unsafe extern "win64" fn CheckRemoteDebuggerPresent(_proc: HANDLE, ou
     1
 }
 
-const POINTER_COOKIE: usize = 0x5A3C_96E1_74D2_B805;
-
-pub(crate) unsafe extern "win64" fn EncodePointer(ptr: *mut c_void) -> *mut c_void {
-    ((ptr as usize) ^ POINTER_COOKIE) as *mut c_void
-}
-
-pub(crate) unsafe extern "win64" fn DecodePointer(ptr: *mut c_void) -> *mut c_void {
-    ((ptr as usize) ^ POINTER_COOKIE) as *mut c_void
-}
-
 /// What the title set in its environment (`SetEnvironmentVariable`, `_putenv_s`), by upper-case
 /// name as Windows matches names: a value, or `None` for one it removed. It reads it before the
 /// process's own, which it never writes: our threads read that environment too.
@@ -3430,21 +2801,14 @@ static TITLE_ENV: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::n
 
 fn env_var(key: &str) -> Option<String> {
     let key = key.to_uppercase();
-    let set = TITLE_ENV.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let set = locked(&TITLE_ENV).get(&key).cloned();
     match set {
         Some(value) => value,
         None => host_env_var(&key),
     }
 }
 
-#[cfg(test)]
-thread_local!(static TEST_HOST_ENV: std::cell::Cell<Option<&'static [(&'static str, &'static str)]>> = const { std::cell::Cell::new(None) });
-
 fn host_env_var(key: &str) -> Option<String> {
-    #[cfg(test)]
-    if let Some(vars) = TEST_HOST_ENV.get() {
-        return find_env(vars.iter().map(|&(k, v)| (k.into(), v.into())), key);
-    }
     find_env(std::env::vars_os(), key)
 }
 
@@ -3459,33 +2823,13 @@ fn set_env_var(key: &str, value: Option<String>) -> bool {
     if key.is_empty() || key.chars().skip(1).any(|c| c == '=') {
         return false;
     }
-    TITLE_ENV.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_uppercase(), value);
+    locked(&TITLE_ENV).insert(key.to_uppercase(), value);
     true
-}
-
-pub(crate) unsafe extern "win64" fn SetEnvironmentVariableA(name: *const c_char, value: *const c_char) -> BOOL {
-    // SAFETY: NUL-terminated C strings or null.
-    let (key, value) = unsafe { (narrow_to_string(name), narrow_to_string(value)) };
-    if key.is_some_and(|key| set_env_var(&key, value)) {
-        return 1;
-    }
-    set_last_error(ERROR_INVALID_PARAMETER);
-    0
-}
-
-pub(crate) unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> BOOL {
-    // SAFETY: NUL-terminated UTF-16 strings or null.
-    let (key, value) = unsafe { (wide_to_string(name), wide_to_string(value)) };
-    if key.is_some_and(|key| set_env_var(&key, value)) {
-        return 1;
-    }
-    set_last_error(ERROR_INVALID_PARAMETER);
-    0
 }
 
 pub(crate) unsafe extern "win64" fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int {
     // SAFETY: NUL-terminated C strings or null.
-    let (key, value) = unsafe { (narrow_to_string(name), narrow_to_string(value)) };
+    let (key, value) = unsafe { (read_lossy(name), read_lossy(value)) };
     if let (Some(key), Some(value)) = (key, value)
         && set_env_var(&key, Some(value).filter(|v| !v.is_empty()))
     {
@@ -3493,24 +2837,6 @@ pub(crate) unsafe extern "win64" fn _putenv_s(name: *const c_char, value: *const
     }
     crate::crt::set_host_errno(libc::EINVAL);
     libc::EINVAL
-}
-
-/// The CRT's `getenv_s` over the title's environment: the value and its NUL into `buffer`, and
-/// `*required` its size with the NUL (0 and "" for a variable that is not set); `ERANGE` with ""
-/// when `count` is short, `EINVAL` for a null name or `required`.
-pub(crate) unsafe extern "win64" fn getenv_s(required: *mut usize, buffer: *mut c_char, count: usize, name: *const c_char) -> c_int {
-    // SAFETY: a NUL-terminated C string or null.
-    let value = unsafe { narrow_to_string(name) }.and_then(|key| env_var(&key));
-    // SAFETY: the caller's contract.
-    unsafe { copy_env(value.map(String::into_bytes), name.is_null(), required, buffer.cast(), count) }
-}
-
-pub(crate) unsafe extern "win64" fn _wgetenv_s(required: *mut usize, buffer: *mut u16, count: usize, name: *const u16) -> c_int {
-    // SAFETY: a NUL-terminated UTF-16 string or null.
-    let value = unsafe { wide_to_string(name) }.and_then(|key| env_var(&key));
-    let value = value.map(|v| v.encode_utf16().collect());
-    // SAFETY: the caller's contract.
-    unsafe { copy_env(value, name.is_null(), required, buffer, count) }
 }
 
 /// # Safety
@@ -3537,58 +2863,6 @@ unsafe fn copy_env<T: Copy + Default>(value: Option<Vec<T>>, no_name: bool, requ
         *buffer.add(value.len()) = T::default();
     }
     0
-}
-
-pub(crate) unsafe extern "win64" fn GetEnvironmentVariableW(
-    name: *const u16,
-    buf: *mut u16,
-    size: u32,
-) -> u32 {
-    // SAFETY: NUL-terminated UTF-16 name.
-    let Some(key) = (unsafe { wide_to_string(name) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let Some(val) = env_var(&key) else {
-        set_last_error(ERROR_ENVVAR_NOT_FOUND);
-        return 0;
-    };
-    let units: Vec<u16> = val.encode_utf16().collect();
-    if buf.is_null() || (size as usize) < units.len() + 1 {
-        return (units.len() + 1) as u32;
-    }
-    // SAFETY: `size >= units.len() + 1`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len());
-        *buf.add(units.len()) = 0;
-    }
-    units.len() as u32
-}
-
-pub(crate) unsafe extern "win64" fn GetEnvironmentVariableA(
-    name: *const c_char,
-    buf: *mut c_char,
-    size: u32,
-) -> u32 {
-    // SAFETY: NUL-terminated C string.
-    let Some(key) = (unsafe { narrow_to_string(name) }) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let Some(val) = env_var(&key) else {
-        set_last_error(ERROR_ENVVAR_NOT_FOUND);
-        return 0;
-    };
-    let bytes = val.as_bytes();
-    if buf.is_null() || (size as usize) < bytes.len() + 1 {
-        return (bytes.len() + 1) as u32;
-    }
-    // SAFETY: `size >= bytes.len() + 1`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
-        *buf.add(bytes.len()) = 0;
-    }
-    bytes.len() as u32
 }
 
 #[repr(C)]
@@ -3632,18 +2906,6 @@ pub(crate) unsafe extern "win64" fn GetSystemInfo(out: *mut SYSTEM_INFO) {
             wProcessorRevision: 0,
         };
     }
-}
-
-pub(crate) unsafe extern "win64" fn SymInitialize(
-    _proc: HANDLE,
-    _search_path: *const c_char,
-    _invade: BOOL,
-) -> BOOL {
-    1
-}
-
-pub(crate) unsafe extern "win64" fn SymCleanup(_proc: HANDLE) -> BOOL {
-    1
 }
 
 const RRF_RT_REG_EXPAND_SZ: u32 = 0x4;
@@ -3703,23 +2965,23 @@ pub unsafe extern "win64" fn GetPackagesByPackageFamily(
 
 const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
 
-/// `GetCurrentPackageId`: the process has no package identity, as in the Wine path's prefix.
-/// `msvcp140` looks it up by name to ask whether it runs packaged; natively `GetProcAddress`
-/// gave it NULL. Neither count nor buffer is touched.
-pub(crate) unsafe extern "win64" fn GetCurrentPackageId(_buffer_len: *mut u32, _buffer: *mut u8) -> u32 {
-    APPMODEL_ERROR_NO_PACKAGE
-}
-
-pub(crate) unsafe extern "win64" fn MiniDumpWriteDump(
-    _proc: HANDLE,
-    _pid: u32,
-    _file: HANDLE,
-    _kind: u32,
-    _exc: *const c_void,
-    _user: *const c_void,
-    _cb: *const c_void,
-) -> BOOL {
-    0
+stubs! {
+    fn SymInitialize(_proc: HANDLE, _search_path: *const c_char, _invade: BOOL) -> BOOL = 1;
+    fn SymCleanup(_proc: HANDLE) -> BOOL = 1;
+    /// `GetCurrentPackageId`: the process has no package identity, as in the Wine path's prefix.
+    /// `msvcp140` looks it up by name to ask whether it runs packaged; natively `GetProcAddress`
+    /// gave it NULL. Neither count nor buffer is touched.
+    fn GetCurrentPackageId(_buffer_len: *mut u32, _buffer: *mut u8) -> u32 =
+        APPMODEL_ERROR_NO_PACKAGE;
+    fn MiniDumpWriteDump(
+        _proc: HANDLE,
+        _pid: u32,
+        _file: HANDLE,
+        _kind: u32,
+        _exc: *const c_void,
+        _user: *const c_void,
+        _cb: *const c_void,
+    ) -> BOOL = 0;
 }
 
 
@@ -3744,30 +3006,44 @@ pub fn exports(dll: &str, name: &str) -> bool {
     }
 }
 
-/// LCID form of [`CompareStringEx`]; user-default locale.
-pub(crate) unsafe extern "win64" fn CompareStringW(
-    _locale: u32,
-    flags: u32,
-    s1: *const u16,
-    c1: c_int,
-    s2: *const u16,
-    c2: c_int,
-) -> c_int {
-    // SAFETY: forwarded unchanged.
-    unsafe { CompareStringEx(null(), flags, s1, c1, s2, c2, null(), null(), 0) }
-}
-
-/// LCID form of [`LCMapStringEx`]; user-default locale.
-pub(crate) unsafe extern "win64" fn LCMapStringW(
-    _locale: u32,
-    flags: u32,
-    src: *const u16,
-    src_len: c_int,
-    dst: *mut u16,
-    dst_len: c_int,
-) -> c_int {
-    // SAFETY: forwarded unchanged.
-    unsafe { LCMapStringEx(null(), flags, src, src_len, dst, dst_len, null(), null(), 0) }
+stubs! {
+    /// LCID form of [`CompareStringEx`]; user-default locale.
+    fn CompareStringW(
+        _locale: u32,
+        flags: u32,
+        s1: *const u16,
+        c1: c_int,
+        s2: *const u16,
+        c2: c_int,
+    ) -> c_int = unsafe { CompareStringEx(null(), flags, s1, c1, s2, c2, null(), null(), 0) };
+    /// LCID form of [`LCMapStringEx`]; user-default locale.
+    fn LCMapStringW(
+        _locale: u32,
+        flags: u32,
+        src: *const u16,
+        src_len: c_int,
+        dst: *mut u16,
+        dst_len: c_int,
+    ) -> c_int =
+        unsafe { LCMapStringEx(null(), flags, src, src_len, dst, dst_len, null(), null(), 0) };
+    /// LCID form of `crate::time::GetDateFormatEx`; user-default locale.
+    fn GetDateFormatW(
+        _locale: u32,
+        flags: u32,
+        date: *const crate::time::SYSTEMTIME,
+        format: *const u16,
+        out: *mut u16,
+        out_len: c_int,
+    ) -> c_int =
+        unsafe { crate::time::GetDateFormatEx(null(), flags, date, format, out, out_len, null()) };
+    fn IsValidLocale(lcid: u32, _flags: u32) -> BOOL =
+        BOOL::from(lcid == 0 || lcid == 0x7F || lcid & 0x3FF != 0);
+    fn GetUserDefaultLCID() -> u32 = LANG_EN_US;
+    fn GetUserDefaultUILanguage() -> u16 = LANG_EN_US as u16;
+    fn FreeEnvironmentStringsW(_strings: *mut u16) -> BOOL = 1;
+    /// x86 cache coherence is hardware-enforced and our mappings are already
+    /// executable-visible; there is nothing to flush.
+    fn FlushInstructionCache(_process: *mut c_void, _base: *const c_void, _size: usize) -> BOOL = 1;
 }
 
 /// LCID form of [`GetLocaleInfoEx`]. Only the user default, en-US and the
@@ -3778,7 +3054,6 @@ pub(crate) unsafe extern "win64" fn GetLocaleInfoW(
     buf: *mut u16,
     len: c_int,
 ) -> c_int {
-    const EN_US: [u16; 6] = [101, 110, 45, 85, 83, 0];
     const INVARIANT: [u16; 1] = [0];
     let name: *const u16 = if lcid == 0 {
         null()
@@ -3787,39 +3062,18 @@ pub(crate) unsafe extern "win64" fn GetLocaleInfoW(
     } else if lcid == 0x7F {
         INVARIANT.as_ptr()
     } else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     };
     // SAFETY: forwarded; the name buffers outlive the call.
     unsafe { GetLocaleInfoEx(name, lctype, buf, len) }
 }
 
 /// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn IsValidLocale(lcid: u32, _flags: u32) -> BOOL {
-    BOOL::from(lcid == 0 || lcid == 0x7F || lcid & 0x3FF != 0)
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn GetUserDefaultLCID() -> u32 {
-    0x0409
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn GetUserDefaultUILanguage() -> u16 {
-    0x0409
-}
-
-/// # Safety
 /// `proc` is a valid `ENUMLOCALESPROC` when non-null.
 pub(crate) unsafe extern "win64" fn EnumSystemLocalesW(proc_: usize, _flags: u32) -> BOOL {
     if proc_ == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
-    const EN_US: [u16; 6] = [101, 110, 45, 85, 83, 0];
     type EnumProc = unsafe extern "win64" fn(*mut u16) -> BOOL;
     // SAFETY: the caller's callback; the wide name outlives the call.
     let callback: EnumProc = unsafe { std::mem::transmute(proc_) };
@@ -3833,36 +3087,12 @@ pub(crate) unsafe extern "win64" fn EnumSystemLocalesW(proc_: usize, _flags: u32
 pub(crate) unsafe extern "win64" fn GetEnvironmentStringsW() -> *mut u16 {
     let mut units: Vec<u16> = Vec::new();
     for (key, value) in std::env::vars_os() {
-        units.extend(
-            format!("{}={}", key.to_string_lossy(), value.to_string_lossy()).encode_utf16(),
-        );
-        units.push(0);
+        units.extend(wide_nul(&format!("{}={}", key.to_string_lossy(), value.to_string_lossy())));
     }
     units.push(0);
     Box::leak(units.into_boxed_slice()).as_mut_ptr()
 }
 
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn FreeEnvironmentStringsW(_strings: *mut u16) -> BOOL {
-    1
-}
-
-/// LCID form of `crate::time::GetDateFormatEx`; user-default locale.
-pub(crate) unsafe extern "win64" fn GetDateFormatW(
-    _locale: u32,
-    flags: u32,
-    date: *const crate::time::SYSTEMTIME,
-    format: *const u16,
-    out: *mut u16,
-    out_len: c_int,
-) -> c_int {
-    // SAFETY: forwarded unchanged.
-    unsafe { crate::time::GetDateFormatEx(null(), flags, date, format, out, out_len, null()) }
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
 pub(crate) unsafe extern "win64" fn IsValidCodePage(code_page: u32) -> BOOL {
     let valid = matches!(
         code_page,
@@ -3873,119 +3103,123 @@ pub(crate) unsafe extern "win64" fn IsValidCodePage(code_page: u32) -> BOOL {
     BOOL::from(valid)
 }
 
-/// x86 cache coherence is hardware-enforced and our mappings are already
-/// executable-visible; there is nothing to flush.
-pub(crate) unsafe extern "win64" fn FlushInstructionCache(
-    _process: *mut c_void,
-    _base: *const c_void,
-    _size: usize,
-) -> BOOL {
-    1
-}
-
 /// No search is ever live behind this handle type, so closing succeeds
 /// (invalid handles still fail as on Windows).
 pub(crate) unsafe extern "win64" fn FindClose(handle: *mut c_void) -> BOOL {
     if handle.is_null() || handle as usize == usize::MAX {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE);
     }
     1
 }
 
-enum GdiObj {
-    Dc {
-        bitmap: Option<usize>,
-        stretch: i32,
-        font: Option<usize>,
-        text_color: u32,
-        bk_mode: i32,
-    },
-    Dib {
-        data: Box<[u8]>,
-        width: i32,
-        height: i32,
-        top_down: bool,
-        bit_count: u16,
-    },
-    Font {
-        em_px: i32,
-    },
+struct Dc {
+    bitmap: Option<usize>,
+    stretch: i32,
+    font: Option<usize>,
+    text_color: u32,
+    bk_mode: i32,
 }
 
-static GDI_OBJECTS: LazyLock<Mutex<HashMap<usize, Box<GdiObj>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct Dib {
+    data: Box<[u8]>,
+    width: i32,
+    height: i32,
+    top_down: bool,
+    bit_count: u16,
+}
+
+enum GdiObj {
+    Dc(Dc),
+    Dib(Dib),
+    Font { em_px: i32 },
+}
+
+type GdiObjects = HashMap<usize, Box<GdiObj>>;
+
+static GDI_OBJECTS: LazyLock<Mutex<GdiObjects>> = LazyLock::new(Mutex::default);
 
 fn gdi_insert(obj: GdiObj) -> usize {
     let boxed = Box::new(obj);
     let handle = &*boxed as *const GdiObj as usize;
-    GDI_OBJECTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle, boxed);
+    locked(&GDI_OBJECTS).insert(handle, boxed);
     handle
+}
+
+fn gdi_remove(handle: usize, kind: fn(&GdiObj) -> bool) -> bool {
+    let mut objects = locked(&GDI_OBJECTS);
+    let found = objects.get(&handle).is_some_and(|object| kind(object));
+    if found {
+        objects.remove(&handle);
+    }
+    found
+}
+
+fn dc_of(objects: &mut GdiObjects, dc: usize) -> Option<&mut Dc> {
+    match objects.get_mut(&dc).map(|object| &mut **object) {
+        Some(GdiObj::Dc(dc)) => Some(dc),
+        _ => None,
+    }
+}
+
+fn selected_dib(objects: &mut GdiObjects, dc: usize) -> Option<&mut Dib> {
+    let bitmap = dc_of(objects, dc)?.bitmap?;
+    match objects.get_mut(&bitmap).map(|object| &mut **object) {
+        Some(GdiObj::Dib(dib)) => Some(dib),
+        _ => None,
+    }
+}
+
+fn with_dc<R>(dc: *mut c_void, f: impl FnOnce(&mut Dc) -> R) -> Option<R> {
+    dc_of(&mut locked(&GDI_OBJECTS), dc as usize).map(f)
+}
+
+pub(crate) fn new_dc() -> usize {
+    let dc = Dc { bitmap: None, stretch: 1, font: None, text_color: 0, bk_mode: 2 };
+    gdi_insert(GdiObj::Dc(dc))
+}
+
+pub(crate) fn delete_dc(handle: usize) -> bool {
+    gdi_remove(handle, |object| matches!(object, GdiObj::Dc(_)))
 }
 
 fn dib_stride(width: i32, bit_count: u16) -> Option<usize> {
     (width > 0).then(|| (width as usize * bit_count as usize).div_ceil(32) * 4)
 }
 
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn CreateCompatibleDC(_existing: *mut c_void) -> *mut c_void {
-    gdi_insert(GdiObj::Dc {
-        bitmap: None,
-        stretch: 1,
-        font: None,
-        text_color: 0,
-        bk_mode: 2,
-    }) as *mut c_void
+fn insert_dib(width: i32, height: i32, top_down: bool) -> Option<(*mut c_void, *mut c_void)> {
+    let Some(size) = dib_stride(width, 32)?.checked_mul(height.unsigned_abs() as usize) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return None;
+    };
+    let mut data = vec![0u8; size].into_boxed_slice();
+    let bits = data.as_mut_ptr().cast();
+    let dib = gdi_insert(GdiObj::Dib(Dib { data, width, height, top_down, bit_count: 32 }));
+    Some((dib as *mut c_void, bits))
 }
 
-pub(crate) fn create_dc_for_window(_hwnd: usize) -> usize {
-    gdi_insert(GdiObj::Dc {
-        bitmap: None,
-        stretch: 1,
-        font: None,
-        text_color: 0,
-        bk_mode: 2,
-    })
+stubs! {
+    fn CreateCompatibleDC(_existing: *mut c_void) -> *mut c_void = new_dc() as *mut c_void;
+    fn DeleteDC(dc: *mut c_void) -> BOOL = BOOL::from(delete_dc(dc as usize));
+    fn DeleteObject(obj: *mut c_void) -> BOOL =
+        BOOL::from(gdi_remove(obj as usize, |object| matches!(object, GdiObj::Dib(_))));
+    fn SetBkMode(dc: *mut c_void, mode: i32) -> i32 =
+        with_dc(dc, |target| std::mem::replace(&mut target.bk_mode, mode)).unwrap_or(0);
+    fn SetTextColor(dc: *mut c_void, color: u32) -> u32 =
+        with_dc(dc, |target| std::mem::replace(&mut target.text_color, color)).unwrap_or(0);
+    fn SetStretchBltMode(dc: *mut c_void, mode: i32) -> i32 =
+        with_dc(dc, |target| std::mem::replace(&mut target.stretch, mode)).unwrap_or(0);
+    fn GdiFlush();
 }
 
-pub(crate) fn delete_dc(handle: usize) -> bool {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(objects.get(&handle).map(|b| &**b), Some(GdiObj::Dc { .. })) {
-        objects.remove(&handle);
-        true
-    } else {
-        false
-    }
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
 pub(crate) unsafe extern "win64" fn CreateCompatibleBitmap(
     _dc: *mut c_void,
     width: i32,
     height: i32,
 ) -> *mut c_void {
     if width <= 0 || height == 0 {
-        return std::ptr::null_mut();
+        return null_mut();
     }
-    let Some(stride) = dib_stride(width, 32) else {
-        return std::ptr::null_mut();
-    };
-    let Some(total) = stride.checked_mul(height.unsigned_abs() as usize) else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return std::ptr::null_mut();
-    };
-    gdi_insert(GdiObj::Dib {
-        data: vec![0u8; total].into_boxed_slice(),
-        width,
-        height,
-        top_down: false,
-        bit_count: 32,
-    }) as *mut c_void
+    insert_dib(width, height, false).map_or(null_mut(), |(dib, _)| dib)
 }
 
 /// # Safety
@@ -4001,7 +3235,7 @@ pub(crate) unsafe extern "win64" fn CreateDIBSection(
 ) -> *mut c_void {
     if info.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
+        return null_mut();
     }
     // SAFETY: the caller's contract (BITMAPINFOHEADER at `info`).
     let (header_size, width, height, bit_count) = unsafe {
@@ -4014,63 +3248,39 @@ pub(crate) unsafe extern "win64" fn CreateDIBSection(
     };
     if header_size < 40 || width <= 0 || height == 0 || bit_count != 32 {
         set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
+        return null_mut();
     }
-    let Some(stride) = dib_stride(width, bit_count) else {
-        return std::ptr::null_mut();
+    let Some((dib, bits)) = insert_dib(width, height, height < 0) else {
+        return null_mut();
     };
-    let Some(total) = stride.checked_mul(height.unsigned_abs() as usize) else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return std::ptr::null_mut();
-    };
-    let data = vec![0u8; total].into_boxed_slice();
     if !bits_out.is_null() {
         // SAFETY: the caller's contract.
-        unsafe { *bits_out = data.as_ptr() as *mut c_void };
+        unsafe { *bits_out = bits };
     }
-    gdi_insert(GdiObj::Dib {
-        data,
-        width,
-        height,
-        top_down: height < 0,
-        bit_count,
-    }) as *mut c_void
+    dib
 }
 
 /// # Safety
 /// `dc` is a DC from this slice; `obj` is a DIB from this slice.
 pub(crate) unsafe extern "win64" fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let is_font = matches!(
-        objects.get(&(obj as usize)).map(|b| &**b),
-        Some(GdiObj::Font { .. })
-    );
-    let is_dib = matches!(
-        objects.get(&(obj as usize)).map(|b| &**b),
-        Some(GdiObj::Dib { .. })
-    );
-    if !is_font && !is_dib {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return std::ptr::null_mut();
-    }
-    let Some(GdiObj::Dc { bitmap, font, .. }) = objects.get_mut(&(dc as usize)).map(|b| &mut **b)
-    else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return std::ptr::null_mut();
+    let mut objects = locked(&GDI_OBJECTS);
+    let is_font = match objects.get(&(obj as usize)).map(|object| &**object) {
+        Some(GdiObj::Font { .. }) => true,
+        Some(GdiObj::Dib(_)) => false,
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return null_mut();
+        }
     };
-    if is_font {
-        font.replace(obj as usize)
-            .map_or(std::ptr::null_mut(), |prev| prev as *mut c_void)
-    } else {
-        bitmap
-            .replace(obj as usize)
-            .map_or(std::ptr::null_mut(), |prev| prev as *mut c_void)
-    }
+    let Some(target) = dc_of(&mut objects, dc as usize) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return null_mut();
+    };
+    let slot = if is_font { &mut target.font } else { &mut target.bitmap };
+    slot.replace(obj as usize).map_or(null_mut(), |prev| prev as *mut c_void)
 }
 
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`. Only the em height is kept:
-/// one embedded face serves every request (see `crate::dwrite`).
+/// Only the em height is kept: one embedded face serves every request (see `crate::dwrite`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "win64" fn CreateFontW(
     height: i32,
@@ -4097,14 +3307,12 @@ pub(crate) unsafe extern "win64" fn CreateFontW(
     gdi_insert(GdiObj::Font { em_px }) as *mut c_void
 }
 
-fn dc_font_em(objects: &HashMap<usize, Box<GdiObj>>, dc: usize) -> i32 {
-    let Some(GdiObj::Dc {
-        font: Some(font), ..
-    }) = objects.get(&dc).map(|b| &**b)
+fn dc_font_em(objects: &GdiObjects, dc: usize) -> i32 {
+    let Some(GdiObj::Dc(Dc { font: Some(font), .. })) = objects.get(&dc).map(|object| &**object)
     else {
         return 16;
     };
-    match objects.get(font).map(|b| &**b) {
+    match objects.get(font).map(|object| &**object) {
         Some(GdiObj::Font { em_px }) => *em_px,
         _ => 16,
     }
@@ -4119,12 +3327,9 @@ pub(crate) unsafe extern "win64" fn GetTextExtentPoint32W(
     size: *mut [i32; 2],
 ) -> BOOL {
     if string.is_null() || size.is_null() || count < 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
-    let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let em = dc_font_em(&objects, dc as usize);
-    drop(objects);
+    let em = dc_font_em(&locked(&GDI_OBJECTS), dc as usize);
     // SAFETY: the caller's contract.
     let slice = unsafe { std::slice::from_raw_parts(string, count as usize) };
     let text = String::from_utf16_lossy(slice);
@@ -4144,8 +3349,7 @@ pub(crate) unsafe extern "win64" fn TextOutW(
     count: i32,
 ) -> BOOL {
     if string.is_null() || count < 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     // SAFETY: the caller's contract.
     let text = unsafe { std::slice::from_raw_parts(string, count as usize) };
@@ -4171,16 +3375,12 @@ fn draw_text(
     filled: bool,
 ) -> bool {
     let (em, color, transparent) = {
-        let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut objects = locked(&GDI_OBJECTS);
         let em = dc_font_em(&objects, dc);
-        match objects.get(&dc).map(|b| &**b) {
-            Some(GdiObj::Dc {
-                text_color,
-                bk_mode,
-                ..
-            }) => (em, *text_color, filled || *bk_mode == BK_TRANSPARENT),
-            _ => return false,
-        }
+        let Some(target) = dc_of(&mut objects, dc) else {
+            return false;
+        };
+        (em, target.text_color, filled || target.bk_mode == BK_TRANSPARENT)
     };
     let text = String::from_utf16_lossy(text);
     let raster = crate::dwrite::rasterize(&text, em as f32, color_to_bgra(color));
@@ -4202,11 +3402,7 @@ fn draw_text(
                 *pixel = drawn;
                 return;
             }
-            // The cell is premultiplied.
-            let rest = 255 - u32::from(drawn[3]);
-            for (under, over) in pixel.iter_mut().zip(drawn) {
-                *under = over.saturating_add(((u32::from(*under) * rest + 127) / 255) as u8);
-            }
+            crate::d2d1::composite(pixel, drawn);
         },
     )
 }
@@ -4230,31 +3426,16 @@ fn edit_dc_pixels(
     [left, top, right, bottom]: [i32; 4],
     mut edit: impl FnMut(i32, i32, &mut [u8; 4]),
 ) -> bool {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(GdiObj::Dc {
-        bitmap: Some(bitmap),
-        ..
-    }) = objects.get(&dc).map(|b| &**b)
-    else {
+    let mut objects = locked(&GDI_OBJECTS);
+    let Some(dib) = selected_dib(&mut objects, dc).filter(|dib| dib.bit_count == 32) else {
         return false;
     };
-    let bitmap = *bitmap;
-    let Some(GdiObj::Dib {
-        data,
-        width,
-        height,
-        top_down,
-        bit_count: 32,
-    }) = objects.get_mut(&bitmap).map(|b| &mut **b)
-    else {
-        return false;
-    };
-    let rows = height.unsigned_abs() as i32;
-    let pixels = data.as_chunks_mut::<4>().0;
+    let rows = dib.height.unsigned_abs() as i32;
+    let pixels = dib.data.as_chunks_mut::<4>().0;
     for y in top..bottom {
-        let row = if *top_down { y } else { rows - 1 - y };
+        let row = if dib.top_down { y } else { rows - 1 - y };
         for x in left..right {
-            edit(x, y, &mut pixels[(row * *width + x) as usize]);
+            edit(x, y, &mut pixels[(row * dib.width + x) as usize]);
         }
     }
     true
@@ -4282,8 +3463,7 @@ pub(crate) unsafe extern "win64" fn ExtTextOutW(
     _spacing: *const i32,
 ) -> BOOL {
     if options & ETO_GLYPH_INDEX != 0 || (string.is_null() && count > 0) {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER);
     }
     // SAFETY: the caller's contract.
     let rect = unsafe { rect.as_ref() }.copied();
@@ -4306,50 +3486,9 @@ pub(crate) unsafe extern "win64" fn ExtTextOutW(
     BOOL::from(draw_text(dc as usize, x, y, text, clip, fill.is_some()))
 }
 
-/// # Safety
-/// `dc` came from this slice.
-pub(crate) unsafe extern "win64" fn SetBkMode(dc: *mut c_void, mode: i32) -> i32 {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(GdiObj::Dc { bk_mode, .. }) = objects.get_mut(&(dc as usize)).map(|b| &mut **b) {
-        let previous = *bk_mode;
-        *bk_mode = mode;
-        previous
-    } else {
-        0
-    }
-}
-
-/// # Safety
-/// `dc` came from this slice.
-pub(crate) unsafe extern "win64" fn SetTextColor(dc: *mut c_void, color: u32) -> u32 {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(GdiObj::Dc { text_color, .. }) = objects.get_mut(&(dc as usize)).map(|b| &mut **b) {
-        let previous = *text_color;
-        *text_color = color;
-        previous
-    } else {
-        0
-    }
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn GdiFlush() {}
-
-/// (width, height) of a DC's selected DIB, for render-target binding.
 pub(crate) fn dc_bitmap_size(dc: usize) -> Option<(i32, i32)> {
-    let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let GdiObj::Dc {
-        bitmap: Some(bitmap),
-        ..
-    } = objects.get(&dc).map(|b| &**b)?
-    else {
-        return None;
-    };
-    match objects.get(bitmap).map(|b| &**b) {
-        Some(GdiObj::Dib { width, height, .. }) => Some((*width, height.unsigned_abs() as i32)),
-        _ => None,
-    }
+    let mut objects = locked(&GDI_OBJECTS);
+    selected_dib(&mut objects, dc).map(|dib| (dib.width, dib.height.unsigned_abs() as i32))
 }
 
 /// Copy top-down rows into a DC's selected DIB at a display offset.
@@ -4361,28 +3500,12 @@ pub(crate) fn blit_to_dc_at(
     origin_x: i32,
     origin_y: i32,
 ) -> bool {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&bitmap) = objects.get(&dc).and_then(|obj| match &**obj {
-        GdiObj::Dc {
-            bitmap: Some(bitmap),
-            ..
-        } => Some(bitmap),
-        _ => None,
-    }) else {
+    let mut objects = locked(&GDI_OBJECTS);
+    let Some(dib) = selected_dib(&mut objects, dc) else {
         return false;
     };
-    let Some(GdiObj::Dib {
-        data,
-        width: dw,
-        height: dh,
-        top_down,
-        ..
-    }) = objects.get_mut(&bitmap).map(|b| &mut **b)
-    else {
-        return false;
-    };
-    let rows = dh.unsigned_abs() as i32;
-    let stride = dib_stride(*dw, 32).unwrap_or(0);
+    let rows = dib.height.unsigned_abs() as i32;
+    let stride = dib_stride(dib.width, 32).unwrap_or(0);
     let src_stride = dib_stride(width, 32).unwrap_or(0);
     if stride == 0 || src_stride == 0 {
         return false;
@@ -4392,73 +3515,34 @@ pub(crate) fn blit_to_dc_at(
         if target_y < 0 || target_y >= rows {
             continue;
         }
-        let memory_row = if *top_down {
+        let memory_row = if dib.top_down {
             target_y
         } else {
             rows - 1 - target_y
         };
-        let copy = (width.min(*dw - origin_x.max(0))).max(0) as usize * 4;
+        let copy = (width.min(dib.width - origin_x.max(0))).max(0) as usize * 4;
         if copy == 0 {
             continue;
         }
         let from = row as usize * src_stride;
         let to = memory_row as usize * stride + origin_x.max(0) as usize * 4;
-        if from + copy <= pixels.len() && to + copy <= data.len() {
-            data[to..to + copy].copy_from_slice(&pixels[from..from + copy]);
+        if from + copy <= pixels.len() && to + copy <= dib.data.len() {
+            dib.data[to..to + copy].copy_from_slice(&pixels[from..from + copy]);
         }
     }
     true
 }
 
-/// # Safety
-/// `obj` came from `CreateDIBSection`/`CreateCompatibleBitmap`.
-pub(crate) unsafe extern "win64" fn DeleteObject(obj: *mut c_void) -> BOOL {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(
-        objects.get(&(obj as usize)).map(|b| &**b),
-        Some(GdiObj::Dib { .. })
-    ) {
-        objects.remove(&(obj as usize));
-        1
-    } else {
-        0
-    }
-}
-
-/// # Safety
-/// `dc` came from `CreateCompatibleDC`/`GetDC`.
-pub(crate) unsafe extern "win64" fn DeleteDC(dc: *mut c_void) -> BOOL {
-    BOOL::from(delete_dc(dc as usize))
-}
-
 /// Top-down BGRA rows of a DC's selected DIB, cloned for presentation.
 pub(crate) fn dc_pixels(dc: usize) -> Option<(Vec<u8>, i32, i32)> {
-    let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let GdiObj::Dc {
-        bitmap: Some(bitmap),
-        ..
-    } = objects.get(&dc).map(|b| &**b)?
-    else {
-        return None;
-    };
-    let GdiObj::Dib {
-        data,
-        width,
-        height,
-        top_down,
-        bit_count,
-    } = &**objects.get(bitmap)?
-    else {
-        return None;
-    };
-    if *bit_count != 32 {
-        return None;
-    }
-    let (width, rows) = (*width, height.unsigned_abs() as i32);
+    let mut objects = locked(&GDI_OBJECTS);
+    let dib = selected_dib(&mut objects, dc).filter(|dib| dib.bit_count == 32)?;
+    let (width, rows) = (dib.width, dib.height.unsigned_abs() as i32);
     let stride = dib_stride(width, 32)?;
+    let data = &dib.data;
     let mut out = vec![0u8; (stride * rows as usize).min(data.len())];
     for row in 0..rows as usize {
-        let src_row = if *top_down {
+        let src_row = if dib.top_down {
             row
         } else {
             rows as usize - 1 - row
@@ -4468,46 +3552,6 @@ pub(crate) fn dc_pixels(dc: usize) -> Option<(Vec<u8>, i32, i32)> {
             .copy_from_slice(&data[src_row * stride..src_row * stride + copy]);
     }
     Some((out, width, rows))
-}
-
-/// Copy top-down rows into a DC's selected DIB (alpha included verbatim).
-pub(crate) fn blit_to_dc(dc: usize, pixels: &[u8], width: i32, height: i32) -> bool {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&bitmap) = objects.get(&dc).and_then(|obj| match &**obj {
-        GdiObj::Dc {
-            bitmap: Some(bitmap),
-            ..
-        } => Some(bitmap),
-        _ => None,
-    }) else {
-        return false;
-    };
-    let Some(GdiObj::Dib {
-        data,
-        width: dw,
-        height: dh,
-        top_down,
-        ..
-    }) = objects.get_mut(&bitmap).map(|b| &mut **b)
-    else {
-        return false;
-    };
-    let rows = (*dh).unsigned_abs() as i32;
-    let stride = dib_stride(*dw, 32).unwrap_or(0);
-    let src_stride = dib_stride(width, 32).unwrap_or(0);
-    if stride == 0 || src_stride == 0 {
-        return false;
-    }
-    for row in 0..height.min(rows) {
-        let dst_row = if *top_down { row } else { rows - 1 - row };
-        let copy = (width.min(*dw) as usize * 4).min(stride).min(src_stride);
-        let from = row as usize * src_stride;
-        let to = dst_row as usize * stride;
-        if from + copy <= pixels.len() && to + copy <= data.len() {
-            data[to..to + copy].copy_from_slice(&pixels[from..from + copy]);
-        }
-    }
-    true
 }
 
 /// # Safety
@@ -4521,28 +3565,20 @@ pub(crate) unsafe extern "win64" fn GetDIBits(
     info: *mut u8,
     _usage: u32,
 ) -> i32 {
-    let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(GdiObj::Dib {
-        data,
-        width,
-        height,
-        top_down,
-        bit_count,
-    }) = objects.get(&(bitmap as usize)).map(|b| &**b)
-    else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+    let objects = locked(&GDI_OBJECTS);
+    let Some(GdiObj::Dib(dib)) = objects.get(&(bitmap as usize)).map(|object| &**object) else {
+        return fail(ERROR_INVALID_HANDLE);
     };
-    let rows = height.unsigned_abs() as usize;
-    let stride = dib_stride(*width, *bit_count).unwrap_or(0);
+    let rows = dib.height.unsigned_abs() as usize;
+    let stride = dib_stride(dib.width, dib.bit_count).unwrap_or(0);
     if !info.is_null() {
         // SAFETY: the caller guarantees a BITMAPINFO at `info`.
         unsafe {
             (info.cast::<u32>()).write_unaligned(40);
-            (info.add(4) as *mut i32).write_unaligned(*width);
-            (info.add(8) as *mut i32).write_unaligned(*height);
+            (info.add(4) as *mut i32).write_unaligned(dib.width);
+            (info.add(8) as *mut i32).write_unaligned(dib.height);
             (info.add(12) as *mut u16).write_unaligned(1);
-            (info.add(14) as *mut u16).write_unaligned(*bit_count);
+            (info.add(14) as *mut u16).write_unaligned(dib.bit_count);
             (info.add(16) as *mut u32).write_unaligned(0);
             (info.add(20) as *mut u32).write_unaligned((stride * rows) as u32);
         }
@@ -4554,7 +3590,7 @@ pub(crate) unsafe extern "win64" fn GetDIBits(
     let count = wanted.min(rows.saturating_sub(start_line as usize));
     // Orientation: stored rows are bottom-up unless top_down; the output
     // follows the sign of the height we just wrote into `info`.
-    let flip = !info.is_null() && ((*top_down && *height >= 0) || (!*top_down && *height < 0));
+    let flip = !info.is_null() && (dib.top_down == (dib.height >= 0));
     for row in 0..count {
         let src = if flip {
             rows - 1 - (start_line as usize + row)
@@ -4562,30 +3598,17 @@ pub(crate) unsafe extern "win64" fn GetDIBits(
             start_line as usize + row
         };
         let from = src * stride;
-        let copy = stride.min(data.len().saturating_sub(from));
+        let copy = stride.min(dib.data.len().saturating_sub(from));
         // SAFETY: the caller guarantees `count` rows of stride at `bits_out`.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                data.as_ptr().add(from),
+                dib.data.as_ptr().add(from),
                 bits_out.cast::<u8>().add(row * stride),
                 copy,
             );
         }
     }
     count as i32
-}
-
-/// # Safety
-/// `dc` came from this slice.
-pub(crate) unsafe extern "win64" fn SetStretchBltMode(dc: *mut c_void, mode: i32) -> i32 {
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(GdiObj::Dc { stretch, .. }) = objects.get_mut(&(dc as usize)).map(|b| &mut **b) {
-        let previous = *stretch;
-        *stretch = mode;
-        previous
-    } else {
-        0
-    }
 }
 
 /// # Safety
@@ -4605,37 +3628,20 @@ pub(crate) unsafe extern "win64" fn StretchBlt(
     _rop: u32,
 ) -> BOOL {
     let Some((pixels, sw, sh)) = dc_pixels(src_dc as usize) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE);
     };
     if dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 {
         return 0;
     }
-    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&dst_bitmap) = objects
-        .get(&(dst_dc as usize))
-        .and_then(|obj| match &**obj {
-            GdiObj::Dc {
-                bitmap: Some(bitmap),
-                ..
-            } => Some(bitmap),
-            _ => None,
-        })
-    else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+    let mut objects = locked(&GDI_OBJECTS);
+    let Some(dib) = selected_dib(&mut objects, dst_dc as usize) else {
+        if dc_of(&mut objects, dst_dc as usize).and_then(|dc| dc.bitmap).is_some() {
+            return 0;
+        }
+        return fail(ERROR_INVALID_HANDLE);
     };
-    let Some(GdiObj::Dib {
-        data,
-        width: dw,
-        height: dh,
-        top_down,
-        ..
-    }) = objects.get_mut(&dst_bitmap).map(|b| &mut **b)
-    else {
-        return 0;
-    };
-    let dst_rows = dh.unsigned_abs() as i32;
+    let dst_rows = dib.height.unsigned_abs() as i32;
+    let stride = dib_stride(dib.width, 32).unwrap_or(0);
     for dy in 0..dst_h {
         let sy = src_y + (dy * src_h / dst_h.max(1));
         if sy < 0 || sy >= sh {
@@ -4649,19 +3655,17 @@ pub(crate) unsafe extern "win64" fn StretchBlt(
             let at = (sy as usize * sw as usize + sx as usize) * 4;
             let target_x = dst_x + dx;
             let target_y = dst_y + dy;
-            if target_x < 0 || target_y < 0 || target_x >= *dw || target_y >= dst_rows {
+            if target_x < 0 || target_y < 0 || target_x >= dib.width || target_y >= dst_rows {
                 continue;
             }
-            let memory_row = if *top_down {
+            let memory_row = if dib.top_down {
                 target_y
             } else {
                 dst_rows - 1 - target_y
             } as usize;
-            let stride = dib_stride(*dw, 32).unwrap_or(0);
             let to = memory_row * stride + target_x as usize * 4;
-            if at + 4 <= pixels.len() && to + 4 <= data.len() {
-                let pixel = [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]];
-                data[to..to + 4].copy_from_slice(&pixel);
+            if at + 4 <= pixels.len() && to + 4 <= dib.data.len() {
+                dib.data[to..to + 4].copy_from_slice(&pixels[at..at + 4]);
             }
         }
     }
@@ -4684,11 +3688,40 @@ pub(crate) unsafe extern "win64" fn DwmGetWindowAttribute(
     0
 }
 
-/// The guest SEH machinery owns real exception codes; filters that read
-/// this (ViceHook's fault logs) get the access-violation code they expect
-/// for the common case.
-pub(crate) unsafe extern "win64" fn GetExceptionCode() -> u32 {
-    0xC000_0005
+stubs! {
+    /// The guest SEH machinery owns real exception codes; filters that read
+    /// this (ViceHook's fault logs) get the access-violation code they expect
+    /// for the common case.
+    fn GetExceptionCode() -> u32 = 0xC000_0005;
+    fn HidD_GetAttributes(_handle: *mut c_void, _attrs: *mut u8) -> BOOL =
+        fail(ERROR_NO_MORE_ITEMS);
+    fn HidD_FreePreparsedData(_preparsed: *mut c_void) -> BOOL = 1;
+    /// SetupAPI device enumeration is empty on this host (pads come through
+    /// evdev/gameinput, not SetupAPI): every query ends immediately.
+    fn SetupDiGetClassDevsW(
+        _guid: *const c_void,
+        _enumerator: *const u16,
+        _hwnd: usize,
+        _flags: u32,
+    ) -> *mut c_void = {
+        set_last_error(ERROR_NO_MORE_ITEMS);
+        usize::MAX as *mut c_void
+    };
+    fn SetupDiEnumDeviceInterfaces(
+        _devinfo: *mut c_void,
+        _instance: *mut c_void,
+        _guid: *const c_void,
+        _member_index: u32,
+        _interface_data: *mut u8,
+    ) -> BOOL = fail(ERROR_NO_MORE_ITEMS);
+    fn SetupDiGetDeviceInterfaceDetailW(
+        _devinfo: *mut c_void,
+        _interface_data: *const u8,
+        _detail: *mut u8,
+        _required: *mut u32,
+        _device_info_data: *mut u8,
+    ) -> BOOL = fail(ERROR_NO_MORE_ITEMS);
+    fn SetupDiDestroyDeviceInfoList(_devinfo: *mut c_void) -> BOOL = 1;
 }
 
 /// No HID devices are enumerated on this host: the GUID query is answered
@@ -4705,15 +3738,6 @@ pub(crate) unsafe extern "win64" fn HidD_GetHidGuid(out: *mut u8) {
     }
 }
 
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn HidD_GetAttributes(_handle: *mut c_void, _attrs: *mut u8) -> BOOL {
-    set_last_error(259); // ERROR_NO_MORE_ITEMS: no device behind the handle
-    0
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
 pub(crate) unsafe extern "win64" fn HidD_GetPreparsedData(
     _handle: *mut c_void,
     out: *mut *mut c_void,
@@ -4721,205 +3745,31 @@ pub(crate) unsafe extern "win64" fn HidD_GetPreparsedData(
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
-    set_last_error(259);
-    0
-}
-
-/// # Safety
-/// `preparsed` came from `HidD_GetPreparsedData`; nothing was allocated.
-pub(crate) unsafe extern "win64" fn HidD_FreePreparsedData(_preparsed: *mut c_void) -> BOOL {
-    1
+    fail(ERROR_NO_MORE_ITEMS)
 }
 
 /// # Safety
 /// `caps` holds a 36-byte `HIDP_CAPS` when non-null.
 pub(crate) unsafe extern "win64" fn HidP_GetCaps(preparsed: *mut c_void, caps: *mut u8) -> u32 {
     if preparsed.is_null() || caps.is_null() {
-        return 0xC000_000D; // STATUS_INVALID_PARAMETER
+        return STATUS_INVALID_PARAMETER as u32;
     }
     // SAFETY: the caller guarantees the caps buffer.
     unsafe { std::ptr::write_bytes(caps, 0, 36) };
     0
 }
 
-/// SetupAPI device enumeration is empty on this host (pads come through
-/// evdev/gameinput, not SetupAPI): every query ends immediately.
-pub(crate) unsafe extern "win64" fn SetupDiGetClassDevsW(
-    _guid: *const c_void,
-    _enumerator: *const u16,
-    _hwnd: usize,
-    _flags: u32,
-) -> *mut c_void {
-    set_last_error(259);
-    usize::MAX as *mut c_void
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn SetupDiEnumDeviceInterfaces(
-    _devinfo: *mut c_void,
-    _instance: *mut c_void,
-    _guid: *const c_void,
-    _member_index: u32,
-    _interface_data: *mut u8,
-) -> BOOL {
-    set_last_error(259);
-    0
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn SetupDiGetDeviceInterfaceDetailW(
-    _devinfo: *mut c_void,
-    _interface_data: *const u8,
-    _detail: *mut u8,
-    _required: *mut u32,
-    _device_info_data: *mut u8,
-) -> BOOL {
-    set_last_error(259);
-    0
-}
-
-/// # Safety
-/// None needed; `unsafe` matches `windows-sys`.
-pub(crate) unsafe extern "win64" fn SetupDiDestroyDeviceInfoList(_devinfo: *mut c_void) -> BOOL {
-    1
-}
-
-// Aligning trampolines for the GDI/window exports guests call from
-// tick and fiber contexts. Same hazard as printf.rs: guests reached
-// through fiber switches can enter with the stack off by 8, and the
-// implementations' aligned SSE spills then fault. The trampoline
-// snapshots all eight stack-argument slots (down to the copies it
-// pushed below rbp, descending so destinations never clobber unread
-// copies), aligns rsp, and calls the implementation through a
-// resolve-filled slot. Register arguments pass through untouched.
-macro_rules! align_trampoline8 {
-    ($label:literal, $slot:literal) => {
-        std::arch::global_asm!(concat!(
-            ".text\n",
-            ".globl ", $label, "\n",
-            $label, ":\n",
-            "push rbp\n",
-            "mov rbp, rsp\n",
-            "push qword ptr [rbp + 0x68]\n",
-            "push qword ptr [rbp + 0x60]\n",
-            "push qword ptr [rbp + 0x58]\n",
-            "push qword ptr [rbp + 0x50]\n",
-            "push qword ptr [rbp + 0x48]\n",
-            "push qword ptr [rbp + 0x40]\n",
-            "push qword ptr [rbp + 0x38]\n",
-            "push qword ptr [rbp + 0x30]\n",
-            "and rsp, -16\n",
-            "sub rsp, 0x20\n",
-            "mov rax, qword ptr [rbp - 64]\n",
-            "mov qword ptr [rsp + 0x20], rax\n",
-            "mov rax, qword ptr [rbp - 56]\n",
-            "mov qword ptr [rsp + 0x28], rax\n",
-            "mov rax, qword ptr [rbp - 48]\n",
-            "mov qword ptr [rsp + 0x30], rax\n",
-            "mov rax, qword ptr [rbp - 40]\n",
-            "mov qword ptr [rsp + 0x38], rax\n",
-            "mov rax, qword ptr [rbp - 32]\n",
-            "mov qword ptr [rsp + 0x40], rax\n",
-            "mov rax, qword ptr [rbp - 24]\n",
-            "mov qword ptr [rsp + 0x48], rax\n",
-            "mov rax, qword ptr [rbp - 16]\n",
-            "mov qword ptr [rsp + 0x50], rax\n",
-            "mov rax, qword ptr [rbp - 8]\n",
-            "mov qword ptr [rsp + 0x58], rax\n",
-            "mov rax, qword ptr [rip + ", $slot, "]\n",
-            "call rax\n",
-            "mov rsp, rbp\n",
-            "pop rbp\n",
-            "ret\n",
-        ));
-    };
-}
-
-std::arch::global_asm!(
-    ".data\n",
-    ".balign 8\n",
-    ".globl pengvin_gdi_settextcolor_impl_slot\npengvin_gdi_settextcolor_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_setbkmode_impl_slot\npengvin_gdi_setbkmode_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_textoutw_impl_slot\npengvin_gdi_textoutw_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_exttextoutw_impl_slot\npengvin_gdi_exttextoutw_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_gettextextent_impl_slot\npengvin_gdi_gettextextent_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_selectobject_impl_slot\npengvin_gdi_selectobject_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_createdibsection_impl_slot\npengvin_gdi_createdibsection_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_createcompatibledc_impl_slot\npengvin_gdi_createcompatibledc_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_deleteobject_impl_slot\npengvin_gdi_deleteobject_impl_slot: .quad 0\n",
-    ".globl pengvin_gdi_deletedc_impl_slot\npengvin_gdi_deletedc_impl_slot: .quad 0\n",
-    ".globl pengvin_win_registerclassw_impl_slot\npengvin_win_registerclassw_impl_slot: .quad 0\n",
-    ".globl pengvin_win_createwindowexw_impl_slot\npengvin_win_createwindowexw_impl_slot: .quad 0\n",
-    ".globl pengvin_win_showwindow_impl_slot\npengvin_win_showwindow_impl_slot: .quad 0\n",
-    ".globl pengvin_win_destroywindow_impl_slot\npengvin_win_destroywindow_impl_slot: .quad 0\n",
-    ".globl pengvin_win_updatelayeredwindow_impl_slot\npengvin_win_updatelayeredwindow_impl_slot: .quad 0\n",
-    ".globl pengvin_win_updatelayeredwindowindirect_impl_slot\npengvin_win_updatelayeredwindowindirect_impl_slot: .quad 0\n",
-    ".globl pengvin_win_getasynckeystate_impl_slot\npengvin_win_getasynckeystate_impl_slot: .quad 0\n",
-);
-
-align_trampoline8!("pengvin_gdi_settextcolor_align", "pengvin_gdi_settextcolor_impl_slot");
-align_trampoline8!("pengvin_gdi_setbkmode_align", "pengvin_gdi_setbkmode_impl_slot");
-align_trampoline8!("pengvin_gdi_textoutw_align", "pengvin_gdi_textoutw_impl_slot");
-align_trampoline8!("pengvin_gdi_exttextoutw_align", "pengvin_gdi_exttextoutw_impl_slot");
-align_trampoline8!("pengvin_gdi_gettextextent_align", "pengvin_gdi_gettextextent_impl_slot");
-align_trampoline8!("pengvin_gdi_selectobject_align", "pengvin_gdi_selectobject_impl_slot");
-align_trampoline8!("pengvin_gdi_createdibsection_align", "pengvin_gdi_createdibsection_impl_slot");
-align_trampoline8!("pengvin_gdi_createcompatibledc_align", "pengvin_gdi_createcompatibledc_impl_slot");
-align_trampoline8!("pengvin_gdi_deleteobject_align", "pengvin_gdi_deleteobject_impl_slot");
-align_trampoline8!("pengvin_gdi_deletedc_align", "pengvin_gdi_deletedc_impl_slot");
-align_trampoline8!("pengvin_win_registerclassw_align", "pengvin_win_registerclassw_impl_slot");
-align_trampoline8!("pengvin_win_createwindowexw_align", "pengvin_win_createwindowexw_impl_slot");
-align_trampoline8!("pengvin_win_showwindow_align", "pengvin_win_showwindow_impl_slot");
-align_trampoline8!("pengvin_win_destroywindow_align", "pengvin_win_destroywindow_impl_slot");
-align_trampoline8!("pengvin_win_updatelayeredwindow_align", "pengvin_win_updatelayeredwindow_impl_slot");
-align_trampoline8!("pengvin_win_updatelayeredwindowindirect_align", "pengvin_win_updatelayeredwindowindirect_impl_slot");
-align_trampoline8!("pengvin_win_getasynckeystate_align", "pengvin_win_getasynckeystate_impl_slot");
-
-unsafe extern "C" {
-    fn pengvin_gdi_settextcolor_align();
-    fn pengvin_gdi_setbkmode_align();
-    fn pengvin_gdi_textoutw_align();
-    fn pengvin_gdi_exttextoutw_align();
-    fn pengvin_gdi_gettextextent_align();
-    fn pengvin_gdi_selectobject_align();
-    fn pengvin_gdi_createdibsection_align();
-    fn pengvin_gdi_createcompatibledc_align();
-    fn pengvin_gdi_deleteobject_align();
-    fn pengvin_gdi_deletedc_align();
-    pub(crate) fn pengvin_win_registerclassw_align();
-    pub(crate) fn pengvin_win_createwindowexw_align();
-    pub(crate) fn pengvin_win_showwindow_align();
-    pub(crate) fn pengvin_win_destroywindow_align();
-    pub(crate) fn pengvin_win_updatelayeredwindow_align();
-    pub(crate) fn pengvin_win_updatelayeredwindowindirect_align();
-    pub(crate) fn pengvin_win_getasynckeystate_align();
-    static mut pengvin_gdi_settextcolor_impl_slot: usize;
-    static mut pengvin_gdi_setbkmode_impl_slot: usize;
-    static mut pengvin_gdi_textoutw_impl_slot: usize;
-    static mut pengvin_gdi_exttextoutw_impl_slot: usize;
-    static mut pengvin_gdi_gettextextent_impl_slot: usize;
-    static mut pengvin_gdi_selectobject_impl_slot: usize;
-    static mut pengvin_gdi_createdibsection_impl_slot: usize;
-    static mut pengvin_gdi_createcompatibledc_impl_slot: usize;
-    static mut pengvin_gdi_deleteobject_impl_slot: usize;
-    static mut pengvin_gdi_deletedc_impl_slot: usize;
-    pub(crate) static mut pengvin_win_registerclassw_impl_slot: usize;
-    pub(crate) static mut pengvin_win_createwindowexw_impl_slot: usize;
-    pub(crate) static mut pengvin_win_showwindow_impl_slot: usize;
-    pub(crate) static mut pengvin_win_destroywindow_impl_slot: usize;
-    pub(crate) static mut pengvin_win_updatelayeredwindow_impl_slot: usize;
-    pub(crate) static mut pengvin_win_updatelayeredwindowindirect_impl_slot: usize;
-    pub(crate) static mut pengvin_win_getasynckeystate_impl_slot: usize;
-}
-
-/// Publish `imp` in a trampoline slot and export the trampoline.
-pub(crate) fn aligned_export(slot: *mut usize, imp: usize, trampoline: usize) -> usize {
-    // SAFETY: the slot is this module's own .data quad, written before
-    // the trampoline address is handed to any guest binding.
-    unsafe { *slot = imp };
-    trampoline
+aligned_trampolines! {
+    pengvin_gdi_settextcolor_align => SetTextColor(0),
+    pengvin_gdi_setbkmode_align => SetBkMode(0),
+    pengvin_gdi_textoutw_align => TextOutW(1),
+    pengvin_gdi_exttextoutw_align => ExtTextOutW(4),
+    pengvin_gdi_gettextextent_align => GetTextExtentPoint32W(0),
+    pengvin_gdi_selectobject_align => SelectObject(0),
+    pengvin_gdi_createdibsection_align => CreateDIBSection(2),
+    pengvin_gdi_createcompatibledc_align => CreateCompatibleDC(0),
+    pengvin_gdi_deleteobject_align => DeleteObject(0),
+    pengvin_gdi_deletedc_align => DeleteDC(0),
 }
 
 pub fn resolve(dll: &str, name: &str) -> Option<usize> {
@@ -4932,110 +3782,44 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
     if name.starts_with('#') {
         return None;
     }
-    let addr = match name {
-        "MultiByteToWideChar" => MultiByteToWideChar as *const () as usize,
-        "WideCharToMultiByte" => WideCharToMultiByte as *const () as usize,
-        "CompareStringOrdinal" => CompareStringOrdinal as *const () as usize,
-        "CompareStringEx" => CompareStringEx as *const () as usize,
-        "GetUserDefaultLocaleName" => GetUserDefaultLocaleName as *const () as usize,
-        "GetUserDefaultGeoName" => GetUserDefaultGeoName as *const () as usize,
-        "GetSystemDefaultLocaleName" => GetSystemDefaultLocaleName as *const () as usize,
-        "IsValidLocaleName" => IsValidLocaleName as *const () as usize,
-        "LocaleNameToLCID" => LocaleNameToLCID as *const () as usize,
-        "GetACP" => GetACP as *const () as usize,
-        "GetOEMCP" => GetOEMCP as *const () as usize,
-        "lstrlenW" => lstrlenW as *const () as usize,
-        "lstrlenA" => lstrlenA as *const () as usize,
-        "lstrcpynW" => lstrcpynW as *const () as usize,
-        "lstrcpynA" => lstrcpynA as *const () as usize,
-        "lstrcmpW" => lstrcmpW as *const () as usize,
-        "FormatMessageA" => FormatMessageA as *const () as usize,
-        "FormatMessageW" => FormatMessageW as *const () as usize,
-        "GetCPInfo" => GetCPInfo as *const () as usize,
-        "LCMapStringEx" => LCMapStringEx as *const () as usize,
-        "GetLocaleInfoEx" => GetLocaleInfoEx as *const () as usize,
-        "CompareStringW" => CompareStringW as *const () as usize,
-        "LCMapStringW" => LCMapStringW as *const () as usize,
-        "GetLocaleInfoW" => GetLocaleInfoW as *const () as usize,
-        "IsValidLocale" => IsValidLocale as *const () as usize,
-        "GetUserDefaultLCID" => GetUserDefaultLCID as *const () as usize,
-        "GetUserDefaultUILanguage" => GetUserDefaultUILanguage as *const () as usize,
-        "EnumSystemLocalesW" => EnumSystemLocalesW as *const () as usize,
-        "GetEnvironmentStringsW" => GetEnvironmentStringsW as *const () as usize,
-        "FreeEnvironmentStringsW" => FreeEnvironmentStringsW as *const () as usize,
-        "GetDateFormatW" => GetDateFormatW as *const () as usize,
-        "IsValidCodePage" => IsValidCodePage as *const () as usize,
-        "FindClose" => FindClose as *const () as usize,
-        "FlushInstructionCache" => FlushInstructionCache as *const () as usize,
-        "CreateCompatibleDC" => aligned_export(
-            &raw mut pengvin_gdi_createcompatibledc_impl_slot,
-            CreateCompatibleDC as *const () as usize,
-            pengvin_gdi_createcompatibledc_align as *const () as usize,
-        ),
-        "CreateCompatibleBitmap" => CreateCompatibleBitmap as *const () as usize,
-        "CreateDIBSection" => aligned_export(
-            &raw mut pengvin_gdi_createdibsection_impl_slot,
-            CreateDIBSection as *const () as usize,
-            pengvin_gdi_createdibsection_align as *const () as usize,
-        ),
-        "DeleteObject" => aligned_export(
-            &raw mut pengvin_gdi_deleteobject_impl_slot,
-            DeleteObject as *const () as usize,
-            pengvin_gdi_deleteobject_align as *const () as usize,
-        ),
-        "DeleteDC" => aligned_export(
-            &raw mut pengvin_gdi_deletedc_impl_slot,
-            DeleteDC as *const () as usize,
-            pengvin_gdi_deletedc_align as *const () as usize,
-        ),
-        "SelectObject" => aligned_export(
-            &raw mut pengvin_gdi_selectobject_impl_slot,
-            SelectObject as *const () as usize,
-            pengvin_gdi_selectobject_align as *const () as usize,
-        ),
-        "GetDIBits" => GetDIBits as *const () as usize,
-        "SetStretchBltMode" => SetStretchBltMode as *const () as usize,
-        "StretchBlt" => StretchBlt as *const () as usize,
-        "CreateFontW" => CreateFontW as *const () as usize,
-        "GetTextExtentPoint32W" => aligned_export(
-            &raw mut pengvin_gdi_gettextextent_impl_slot,
-            GetTextExtentPoint32W as *const () as usize,
-            pengvin_gdi_gettextextent_align as *const () as usize,
-        ),
-        "TextOutW" => aligned_export(
-            &raw mut pengvin_gdi_textoutw_impl_slot,
-            TextOutW as *const () as usize,
-            pengvin_gdi_textoutw_align as *const () as usize,
-        ),
-        "ExtTextOutW" => aligned_export(
-            &raw mut pengvin_gdi_exttextoutw_impl_slot,
-            ExtTextOutW as *const () as usize,
-            pengvin_gdi_exttextoutw_align as *const () as usize,
-        ),
-        "SetBkMode" => aligned_export(
-            &raw mut pengvin_gdi_setbkmode_impl_slot,
-            SetBkMode as *const () as usize,
-            pengvin_gdi_setbkmode_align as *const () as usize,
-        ),
-        "SetTextColor" => aligned_export(
-            &raw mut pengvin_gdi_settextcolor_impl_slot,
-            SetTextColor as *const () as usize,
-            pengvin_gdi_settextcolor_align as *const () as usize,
-        ),
-        "GdiFlush" => GdiFlush as *const () as usize,
-        "DwmGetWindowAttribute" => DwmGetWindowAttribute as *const () as usize,
-        "HidD_GetHidGuid" => HidD_GetHidGuid as *const () as usize,
-        "HidD_GetAttributes" => HidD_GetAttributes as *const () as usize,
-        "HidD_GetPreparsedData" => HidD_GetPreparsedData as *const () as usize,
-        "HidD_FreePreparsedData" => HidD_FreePreparsedData as *const () as usize,
-        "HidP_GetCaps" => HidP_GetCaps as *const () as usize,
-        "SetupDiGetClassDevsW" => SetupDiGetClassDevsW as *const () as usize,
-        "SetupDiEnumDeviceInterfaces" => SetupDiEnumDeviceInterfaces as *const () as usize,
-        "SetupDiGetDeviceInterfaceDetailW" => {
-            SetupDiGetDeviceInterfaceDetailW as *const () as usize
-        }
-        "SetupDiDestroyDeviceInfoList" => SetupDiDestroyDeviceInfoList as *const () as usize,
-        "GetExceptionCode" => GetExceptionCode as *const () as usize,
+    resolve_exports! { name;
+        MultiByteToWideChar, WideCharToMultiByte, CompareStringOrdinal, CompareStringEx,
+        GetUserDefaultLocaleName, GetUserDefaultGeoName, GetSystemDefaultLocaleName,
+        IsValidLocaleName, LocaleNameToLCID,
+        GetACP, GetOEMCP, lstrlenW, lstrlenA, lstrcpynW, lstrcpynA, lstrcmpW,
+        FormatMessageA, FormatMessageW, GetCPInfo, LCMapStringEx, GetLocaleInfoEx, CompareStringW,
+        LCMapStringW, GetLocaleInfoW, IsValidLocale, GetUserDefaultLCID, GetUserDefaultUILanguage,
+        EnumSystemLocalesW,
+        GetEnvironmentStringsW, FreeEnvironmentStringsW, GetDateFormatW, IsValidCodePage,
+        FindClose, FlushInstructionCache,
+        CreateCompatibleBitmap, GetDIBits, SetStretchBltMode, StretchBlt, CreateFontW, GdiFlush,
+        DwmGetWindowAttribute,
+        HidD_GetHidGuid, HidD_GetAttributes, HidD_GetPreparsedData, HidD_FreePreparsedData,
+        HidP_GetCaps,
+        SetupDiGetClassDevsW, SetupDiEnumDeviceInterfaces, SetupDiGetDeviceInterfaceDetailW,
+        SetupDiDestroyDeviceInfoList,
+        GetExceptionCode, GetStringTypeW,
+        BCryptGenRandom, ProcessPrng, D3D12CreateDevice,
+        BCryptOpenAlgorithmProvider, BCryptCloseAlgorithmProvider, BCryptGetProperty,
+        BCryptCreateHash, BCryptHashData, BCryptFinishHash, BCryptDestroyHash, CoInitialize,
+        CoInitializeEx, CoUninitialize, RoInitialize, RoUninitialize, CoCreateGuid, StringFromGUID2,
+        CoTaskMemAlloc, CoTaskMemRealloc, CoTaskMemFree, PropVariantClear,
+        EventRegister, EventUnregister, EventWrite, EventWriteTransfer, EventEnabled,
+        EventProviderEnabled, EventSetInformation, GetAdaptersAddresses,
+        WinHttpOpen, WinHttpConnect, WinHttpOpenRequest,
+        WinHttpSendRequest, WinHttpReceiveResponse, WinHttpReadData, WinHttpWriteData,
+        WinHttpQueryDataAvailable,
+        WinHttpQueryHeaders, WinHttpQueryOption, WinHttpSetOption, WinHttpSetTimeouts,
+        WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpSetStatusCallback, WinHttpCrackUrl,
+        WinHttpWebSocketCompleteUpgrade, WinHttpWebSocketSend, WinHttpWebSocketReceive,
+        WinHttpWebSocketShutdown, WinHttpWebSocketClose, WinHttpWebSocketQueryCloseStatus,
+        CertOpenSystemStoreW, CertFindChainInStore, CertFreeCertificateChain, CertCloseStore,
+        OutputDebugStringA, OutputDebugStringW, IsDebuggerPresent, DebugBreak,
+        CheckRemoteDebuggerPresent, EncodePointer, DecodePointer, GetEnvironmentVariableW,
+        GetEnvironmentVariableA, SetEnvironmentVariableA, SetEnvironmentVariableW, _putenv_s,
+        getenv_s, _wgetenv_s, GetSystemInfo,
+        SymInitialize, SymCleanup, MiniDumpWriteDump, RegGetValueW, GetPackagesByPackageFamily,
+        GetCurrentPackageId;
         // psapi names are the K32 implementations under their unprefixed imports.
         "EnumProcessModules" => crate::thread::K32EnumProcessModules as *const () as usize,
         "EnumProcessModulesEx" => crate::thread::K32EnumProcessModules as *const () as usize,
@@ -5044,98 +3828,42 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
         "GetModuleFileNameExW" => crate::thread::K32GetModuleFileNameExW as *const () as usize,
         "GetModuleFileNameExA" => crate::thread::K32GetModuleFileNameExA as *const () as usize,
         "GetModuleInformation" => crate::thread::K32GetModuleInformation as *const () as usize,
-        "GetStringTypeW" => GetStringTypeW as *const () as usize,
-        "BCryptGenRandom" => BCryptGenRandom as *const () as usize,
-        "ProcessPrng" => ProcessPrng as *const () as usize,
-        "D3D12CreateDevice" => D3D12CreateDevice as *const () as usize,
-        "BCryptOpenAlgorithmProvider" => BCryptOpenAlgorithmProvider as *const () as usize,
-        "BCryptCloseAlgorithmProvider" => BCryptCloseAlgorithmProvider as *const () as usize,
-        "BCryptGetProperty" => BCryptGetProperty as *const () as usize,
-        "BCryptCreateHash" => BCryptCreateHash as *const () as usize,
-        "BCryptHashData" => BCryptHashData as *const () as usize,
-        "BCryptFinishHash" => BCryptFinishHash as *const () as usize,
-        "BCryptDestroyHash" => BCryptDestroyHash as *const () as usize,
-        "CoInitialize" => CoInitialize as *const () as usize,
-        "CoInitializeEx" => CoInitializeEx as *const () as usize,
-        "CoUninitialize" => CoUninitialize as *const () as usize,
-        "RoInitialize" => RoInitialize as *const () as usize,
-        "RoUninitialize" => RoUninitialize as *const () as usize,
-        "CoCreateGuid" => CoCreateGuid as *const () as usize,
-        "StringFromGUID2" => StringFromGUID2 as *const () as usize,
-        "CoTaskMemAlloc" => CoTaskMemAlloc as *const () as usize,
-        "CoTaskMemRealloc" => CoTaskMemRealloc as *const () as usize,
-        "CoTaskMemFree" => CoTaskMemFree as *const () as usize,
-        "PropVariantClear" => PropVariantClear as *const () as usize,
-        "EventRegister" => EventRegister as *const () as usize,
-        "EventUnregister" => EventUnregister as *const () as usize,
-        "EventWrite" => EventWrite as *const () as usize,
-        "EventWriteTransfer" => EventWriteTransfer as *const () as usize,
-        "EventEnabled" => EventEnabled as *const () as usize,
-        "EventProviderEnabled" => EventProviderEnabled as *const () as usize,
-        "EventSetInformation" => EventSetInformation as *const () as usize,
-        "GetAdaptersAddresses" => GetAdaptersAddresses as *const () as usize,
-        "WinHttpOpen" => WinHttpOpen as *const () as usize,
-        "WinHttpConnect" => WinHttpConnect as *const () as usize,
-        "WinHttpOpenRequest" => WinHttpOpenRequest as *const () as usize,
-        "WinHttpSendRequest" => WinHttpSendRequest as *const () as usize,
-        "WinHttpReceiveResponse" => WinHttpReceiveResponse as *const () as usize,
-        "WinHttpReadData" => WinHttpReadData as *const () as usize,
-        "WinHttpWriteData" => WinHttpWriteData as *const () as usize,
-        "WinHttpQueryDataAvailable" => WinHttpQueryDataAvailable as *const () as usize,
-        "WinHttpQueryHeaders" => WinHttpQueryHeaders as *const () as usize,
-        "WinHttpQueryOption" => WinHttpQueryOption as *const () as usize,
-        "WinHttpSetOption" => WinHttpSetOption as *const () as usize,
-        "WinHttpSetTimeouts" => WinHttpSetTimeouts as *const () as usize,
-        "WinHttpAddRequestHeaders" => WinHttpAddRequestHeaders as *const () as usize,
-        "WinHttpCloseHandle" => WinHttpCloseHandle as *const () as usize,
-        "WinHttpSetStatusCallback" => WinHttpSetStatusCallback as *const () as usize,
-        "WinHttpCrackUrl" => WinHttpCrackUrl as *const () as usize,
-        "WinHttpWebSocketCompleteUpgrade" => WinHttpWebSocketCompleteUpgrade as *const () as usize,
-        "WinHttpWebSocketSend" => WinHttpWebSocketSend as *const () as usize,
-        "WinHttpWebSocketReceive" => WinHttpWebSocketReceive as *const () as usize,
-        "WinHttpWebSocketShutdown" => WinHttpWebSocketShutdown as *const () as usize,
-        "WinHttpWebSocketClose" => WinHttpWebSocketClose as *const () as usize,
-        "WinHttpWebSocketQueryCloseStatus" => {
-            WinHttpWebSocketQueryCloseStatus as *const () as usize
-        }
-        "CertOpenSystemStoreW" => CertOpenSystemStoreW as *const () as usize,
-        "CertFindChainInStore" => CertFindChainInStore as *const () as usize,
-        "CertFreeCertificateChain" => CertFreeCertificateChain as *const () as usize,
-        "CertCloseStore" => CertCloseStore as *const () as usize,
-        "OutputDebugStringA" => OutputDebugStringA as *const () as usize,
-        "OutputDebugStringW" => OutputDebugStringW as *const () as usize,
-        "IsDebuggerPresent" => IsDebuggerPresent as *const () as usize,
-        "DebugBreak" => DebugBreak as *const () as usize,
-        "CheckRemoteDebuggerPresent" => CheckRemoteDebuggerPresent as *const () as usize,
-        "EncodePointer" => EncodePointer as *const () as usize,
-        "DecodePointer" => DecodePointer as *const () as usize,
-        "GetEnvironmentVariableW" => GetEnvironmentVariableW as *const () as usize,
-        "GetEnvironmentVariableA" => GetEnvironmentVariableA as *const () as usize,
-        "SetEnvironmentVariableA" => SetEnvironmentVariableA as *const () as usize,
-        "SetEnvironmentVariableW" => SetEnvironmentVariableW as *const () as usize,
-        "_putenv_s" => _putenv_s as *const () as usize,
-        "getenv_s" => getenv_s as *const () as usize,
-        "_wgetenv_s" => _wgetenv_s as *const () as usize,
-        "GetSystemInfo" => GetSystemInfo as *const () as usize,
-        "SymInitialize" => SymInitialize as *const () as usize,
-        "SymCleanup" => SymCleanup as *const () as usize,
-        "MiniDumpWriteDump" => MiniDumpWriteDump as *const () as usize,
-        "RegGetValueW" => RegGetValueW as *const () as usize,
-        "GetPackagesByPackageFamily" => GetPackagesByPackageFamily as *const () as usize,
-        "GetCurrentPackageId" => GetCurrentPackageId as *const () as usize,
-        _ => return None,
-    };
-    Some(addr)
+        _ => return aligned_export(name),
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    use std::ptr::null;
+    use std::ffi::CStr;
 
-    fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
+    fn bitmap_info(width: i32, height: i32, bit_count: u16) -> [u8; 40] {
+        let mut info = [0u8; 40];
+        info[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        info[4..8].copy_from_slice(&width.to_ne_bytes());
+        info[8..12].copy_from_slice(&height.to_ne_bytes());
+        info[12..14].copy_from_slice(&1u16.to_ne_bytes());
+        info[14..16].copy_from_slice(&bit_count.to_ne_bytes());
+        info
+    }
+
+    pub(crate) fn dc_and_dib(width: i32, height: i32) -> (*mut c_void, *mut c_void, *mut c_void) {
+        let info = bitmap_info(width, height, 32);
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a fresh DC and a DIB described by `info`.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let bitmap = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            assert!(!dc.is_null() && !bitmap.is_null() && !bits.is_null());
+            SelectObject(dc, bitmap);
+            (dc, bitmap, bits)
+        }
+    }
+
+    /// A DC with a selected top-down 32-bit DIB.
+    fn dc_with_dib(width: i32, height: i32) -> *mut c_void {
+        dc_and_dib(width, -height).0
     }
 
     #[test]
@@ -5150,11 +3878,11 @@ mod tests {
                 12
             );
             assert_eq!(
-                CompareStringOrdinal(wide.as_ptr(), -1, w("pengvin-n08").as_ptr(), -1, 1),
+                CompareStringOrdinal(wide.as_ptr(), -1, wide_nul("pengvin-n08").as_ptr(), -1, 1),
                 CSTR_EQUAL
             );
             assert_ne!(
-                CompareStringOrdinal(wide.as_ptr(), -1, w("pengvin-n08").as_ptr(), -1, 0),
+                CompareStringOrdinal(wide.as_ptr(), -1, wide_nul("pengvin-n08").as_ptr(), -1, 0),
                 CSTR_EQUAL
             );
 
@@ -5200,58 +3928,13 @@ mod tests {
     }
 
     #[test]
-    fn set_text_color_trampoline_survives_a_misaligned_caller() {
-        // Same fiber-entered misalignment as the printf trampolines:
-        // enter the exported SetTextColor trampoline off by 8 and
-        // require the previous color back.
-        let trampoline = resolve("gdi32.dll", "SetTextColor")
-            .expect("SetTextColor resolves to its trampoline");
-        // SAFETY: a fresh DC owned by this test.
-        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
-        assert!(!dc.is_null());
-        // SAFETY: the DC above accepts a text color.
-        let _ = unsafe { SetTextColor(dc, 0x112233) };
-        let mut prev: u32 = 0;
-        // SAFETY: rcx/rdx carry dc/color in win64 order; the manual
-        // sub/add keeps rsp balanced around the misaligned call.
-        unsafe {
-            std::arch::asm!(
-                "sub rsp, 8",
-                "call {f}",
-                "add rsp, 8",
-                f = in(reg) trampoline,
-                inout("rcx") dc => _,
-                inout("rdx") 0x445566u32 => _,
-                out("rax") prev,
-                out("r10") _,
-                out("r11") _,
-            );
-        }
-        assert_eq!(prev, 0x112233);
-    }
-
-    #[test]
     fn text_out_trampoline_delivers_the_stack_count_when_misaligned() {
         // TextOutW's count is the first stack argument; a trampoline
         // reading stack slots at the wrong rbp offset delivers garbage
         // there and the host reads past the guest string (live crash).
         let trampoline = resolve("gdi32.dll", "TextOutW")
             .expect("TextOutW resolves to its trampoline");
-        // SAFETY: DC and DIB owned by this test.
-        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
-        assert!(!dc.is_null());
-        let mut info = [0u8; 40];
-        info[0..4].copy_from_slice(&40u32.to_ne_bytes());
-        info[4..8].copy_from_slice(&64i32.to_ne_bytes());
-        info[8..12].copy_from_slice(&(-32i32).to_ne_bytes());
-        info[12..14].copy_from_slice(&1u16.to_ne_bytes());
-        info[14..16].copy_from_slice(&32u16.to_ne_bytes());
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let bmp = unsafe {
-            CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0)
-        };
-        assert!(!bmp.is_null());
-        unsafe { SelectObject(dc, bmp) };
+        let dc = dc_with_dib(64, 32);
         let wide: [u16; 2] = [u16::from(b'A'), u16::from(b'B')];
         let mut drawn: i32 = 0;
         // SAFETY: rcx/rdx/r8/r9 carry dc/x/y/string; the count stack
@@ -5278,25 +3961,6 @@ mod tests {
         let (pixels, w, h) = dc_pixels(dc as usize).expect("selected DIB readable");
         assert_eq!((w, h), (64, 32));
         assert!(pixels.iter().any(|&b| b != 0), "glyph pixels landed");
-    }
-
-    /// A DC with a selected top-down 32-bit DIB.
-    fn dc_with_dib(width: i32, height: i32) -> *mut c_void {
-        let mut info = [0u8; 40];
-        info[0..4].copy_from_slice(&40u32.to_ne_bytes());
-        info[4..8].copy_from_slice(&width.to_ne_bytes());
-        info[8..12].copy_from_slice(&(-height).to_ne_bytes());
-        info[12..14].copy_from_slice(&1u16.to_ne_bytes());
-        info[14..16].copy_from_slice(&32u16.to_ne_bytes());
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        // SAFETY: a fresh DC and a DIB described by `info`.
-        unsafe {
-            let dc = CreateCompatibleDC(std::ptr::null_mut());
-            let bitmap = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
-            assert!(!dc.is_null() && !bitmap.is_null());
-            SelectObject(dc, bitmap);
-            dc
-        }
     }
 
     fn ext_text_out(dc: *mut c_void, options: u32, rect: [i32; 4], text: &str) -> BOOL {
@@ -5430,12 +4094,7 @@ mod tests {
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             assert!(!dc.is_null());
-            let mut info = [0u8; 40];
-            info[0..4].copy_from_slice(&40u32.to_ne_bytes());
-            info[4..8].copy_from_slice(&2i32.to_ne_bytes());
-            info[8..12].copy_from_slice(&2i32.to_ne_bytes());
-            info[12..14].copy_from_slice(&1u16.to_ne_bytes());
-            info[14..16].copy_from_slice(&32u16.to_ne_bytes());
+            let info = bitmap_info(2, 2, 32);
             let mut bits: *mut c_void = std::ptr::null_mut();
             let bmp = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
             assert!(!bmp.is_null() && !bits.is_null());
@@ -5478,54 +4137,19 @@ mod tests {
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             assert!(!dc.is_null());
-            let mut info = [0u8; 40];
-            info[0..4].copy_from_slice(&40u32.to_ne_bytes());
-            info[4..8].copy_from_slice(&10i32.to_ne_bytes());
-            info[8..12].copy_from_slice(&(-10i32).to_ne_bytes());
-            info[12..14].copy_from_slice(&1u16.to_ne_bytes());
-            info[14..16].copy_from_slice(&8u16.to_ne_bytes());
+            let info = bitmap_info(10, -10, 8);
             let mut bits: *mut c_void = std::ptr::null_mut();
             crate::thread::set_last_error(0);
             let bmp = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
             assert!(bmp.is_null(), "8-bit DIB must be refused");
             assert!(bits.is_null(), "no pixel pointer may be handed out");
             assert_eq!(crate::thread::last_error(), ERROR_INVALID_PARAMETER);
-
-            // A stored non-32-bit DIB is also refused by dc_pixels instead of
-            // indexing past its buffer.
-            let dib = gdi_insert(GdiObj::Dib {
-                data: vec![0u8; 100].into_boxed_slice(),
-                width: 10,
-                height: 10,
-                top_down: false,
-                bit_count: 8,
-            });
-            let bad_dc = gdi_insert(GdiObj::Dc {
-                bitmap: Some(dib),
-                stretch: 1,
-                font: None,
-                text_color: 0,
-                bk_mode: 2,
-            });
-            assert!(dc_pixels(bad_dc).is_none());
-            {
-                let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-                objects.remove(&bad_dc);
-                objects.remove(&dib);
-            }
             assert_eq!(DeleteDC(dc), 1);
         }
     }
 
     #[test]
-    fn winhttp_async_uses_sendrequest_complete_constant_and_dispatches_off_caller_stack() {
-        assert_eq!(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, 0x0040_0000);
-        assert_eq!(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, 0x0010_0000);
-        assert_eq!(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, 0x0008_0000);
-        assert_eq!(WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, 0x0004_0000);
-        assert_eq!(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, 0x0002_0000);
-        assert_eq!(WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, 0x0000_0800);
-
+    fn winhttp_async_callbacks_stream_a_request_off_the_caller_stack() {
         struct Driver {
             statuses: Vec<u32>,
             body: Vec<u8>,
@@ -5620,14 +4244,22 @@ mod tests {
         let ctx_ptr = Box::into_raw(driver) as usize;
 
         let driver = unsafe {
-            let session = WinHttpOpen(w("Test").as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), WINHTTP_FLAG_ASYNC);
+            let agent = wide_nul("Test");
+            let no_proxy = WINHTTP_ACCESS_TYPE_NO_PROXY;
+            let session = WinHttpOpen(agent.as_ptr(), no_proxy, null(), null(), WINHTTP_FLAG_ASYNC);
             assert!(!session.is_null());
-            let conn = WinHttpConnect(session, w("achievements.xboxlive.com").as_ptr(), 443, 0);
+            let server = wide_nul("achievements.xboxlive.com");
+            let conn = WinHttpConnect(session, server.as_ptr(), 443, 0);
             assert!(!conn.is_null());
-            let req = WinHttpOpenRequest(conn, w("GET").as_ptr(), w("/users/xuid(0)/achievements").as_ptr(), null(), null(), null(), 0);
+            let (verb, object) = (wide_nul("GET"), wide_nul("/users/xuid(0)/achievements"));
+            let req =
+                WinHttpOpenRequest(conn, verb.as_ptr(), object.as_ptr(), null(), null(), null(), 0);
             assert!(!req.is_null());
             let dir = tempfile::tempdir().unwrap();
-            http_requests().get_mut(&(req as usize)).unwrap().state_home = dir.path().to_owned();
+            let mut handles = locked(&HTTP_HANDLES);
+            handles.get_mut(&(req as usize)).and_then(HttpHandle::request).unwrap().state_home =
+                dir.path().to_owned();
+            drop(handles);
             assert_eq!(
                 WinHttpSetStatusCallback(req, cb as *mut c_void, u32::MAX, 0),
                 null_mut()

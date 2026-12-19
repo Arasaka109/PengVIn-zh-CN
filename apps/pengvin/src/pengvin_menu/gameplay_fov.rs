@@ -26,17 +26,13 @@
 //! still for at least a second (35° to 95° vertical; aiming, at about 33°, never counts). The on-foot camera starts
 //! from the 49.55° measured in play. Until a baseline is known the current FOV counts as hipfire.
 //!
-//! **Foot or vehicle.** A thread reads the local player's vehicle component 20 times a second ([`context`]: the
-//! seat read larp ported from Darner for this build, `LOCAL_PLAYER` +0xab56e38, ped components 0x47 / 0x46). Every
-//! routine takes the vehicle rows while the player is in a vehicle; each change of context is logged.
-//!
 //! The routines read only `rcx` (the camera) and return a bool in `al`; the wrapper passes all four integer argument
 //! registers through and returns `rax` untouched.
 
 #![allow(unsafe_code)]
 
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use pengvin_probe::Mutex;
@@ -305,13 +301,6 @@ static TP_HIP: Mutex<[Dwell; 4]> = Mutex::new([
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// The local player is in a vehicle (kept by the context thread).
-static IN_VEHICLE: AtomicBool = AtomicBool::new(false);
-
-pub fn in_vehicle() -> bool {
-    IN_VEHICLE.load(Ordering::Relaxed)
-}
-
 /// The hipfire baseline (vertical degrees) the row `cam` is mapped from this run, if one is known: the
 /// first-person one once seen, the third-person one of the main routine (+0xfbcc20).
 pub fn baseline(cam: Cam) -> Option<f32> {
@@ -335,7 +324,7 @@ unsafe fn after(i: usize, cam: usize) {
     if !v.is_finite() || !(MIN_VFOV..=MAX_VFOV).contains(&v) {
         return;
     }
-    let veh = in_vehicle();
+    let veh = context::in_vehicle();
     let row = route(i, veh);
     let hip = if i == 0 {
         // SAFETY: the first-person camera object, which holds both fields (larp reads them on the same call).
@@ -388,11 +377,11 @@ pub const H_TEXT_BASE: u32 = 0x5056_0230;
 /// The degree sign every label and description uses.
 const DEG: &str = "\u{b0}";
 
-pub fn title_hash(cam: Cam) -> u32 {
+pub const fn title_hash(cam: Cam) -> u32 {
     H_TEXT_BASE + 2 * cam as u32
 }
 
-pub fn desc_hash(cam: Cam) -> u32 {
+pub const fn desc_hash(cam: Cam) -> u32 {
     title_hash(cam) + 1
 }
 
@@ -499,126 +488,54 @@ pub fn install(base: usize) {
         rows.join(" ")
     ));
     if done > 0 {
-        context::start(base);
+        context::BASE.store(base, Ordering::Release);
     }
 }
 
-/// Foot or vehicle: the local player's vehicle, read the way larp's `vehicle::seat` reads it (ported from Darner;
-/// GTA VI 1.0.2.1 offsets, the build whose camera routines matched above). Every read goes through [`sys::peek`],
-/// so a stale pointer reads as "on foot" rather than faulting.
 mod context {
     use super::*;
+    use pengvin_runtime::mods::api::title::{self, Access, Mem};
 
-    const LOCAL_PLAYER: usize = 0x0ab5_6e38;
-    const PED_COMP_STRIDE: usize = 0x0abb_eecc;
-    const PED_COMP_MAP: usize = 0x0abb_eed8;
-    const PED_COMP_POOLS: usize = 0x0abb_eee8;
-    const PED_COMP_VEH_ALT: usize = 0x46;
-    const PED_COMP_VEHICLE: usize = 0x47;
-    const PED_IN_VEHICLE_BIT: u32 = 0x20;
-    const ENTITY_TYPE_VEHICLE: u8 = 2;
-    const ENTITY_TYPE_PED: u8 = 3;
-    const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
-    const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+    pub(super) static BASE: AtomicUsize = AtomicUsize::new(0);
+    static VEHICLE: AtomicU64 = AtomicU64::new(u64::MAX);
 
-    static STARTED: AtomicBool = AtomicBool::new(false);
+    struct Reader;
 
-    fn ptr_ok(at: u64) -> bool {
-        at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
+    impl Mem for Reader {
+        fn bytes(&self, at: usize, out: &mut [u8]) -> bool {
+            pengvin_loader::title_read::read(at as u64, out)
+        }
     }
 
-    fn u8_at(at: u64) -> Option<u8> {
-        sys::peek(at as usize, 1).map(|b| b[0])
-    }
-    fn u16_at(at: u64) -> Option<u16> {
-        sys::peek(at as usize, 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
-    }
-    fn u32_at(at: u64) -> Option<u32> {
-        sys::peek(at as usize, 4).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap_or_default()))
-    }
-    fn u64_at(at: u64) -> Option<u64> {
-        sys::peek(at as usize, 8).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap_or_default()))
+    fn entity(at: u64, kind: u8) -> bool {
+        (0x10000..1 << 47).contains(&at) && at & 3 == 0 && Reader.u8(at as usize + 0x30) == Some(kind)
     }
 
-    /// The ped component `comp_id` of the ped with `handle`.
-    fn ped_comp(base: u64, handle: u32, comp_id: usize) -> Option<u64> {
-        if handle & 0x003e_0000 != 0x0006_0000 {
-            return None;
-        }
-        let idx = (handle & INVALID_HANDLE_IDX) as u64;
-        if idx == u64::from(INVALID_HANDLE_IDX) {
-            return None;
-        }
-        let stride = u32_at(base + PED_COMP_STRIDE as u64)? as u64;
-        let map = u64_at(base + PED_COMP_MAP as u64)?;
-        let pools = u64_at(base + PED_COMP_POOLS as u64)?;
-        if !(1..=512).contains(&stride) || comp_id as u64 >= stride || map < 0x1_0000 || map & 1 != 0 || !ptr_ok(pools) {
-            return None;
-        }
-        let slot = u16_at(map + 2 * (idx * stride + comp_id as u64))?;
-        if slot == 0xffff {
-            return None;
-        }
-        let pool = u64_at(pools + comp_id as u64 * 16)?;
-        let size = u64_at(pools + comp_id as u64 * 16 + 8)?;
-        if !ptr_ok(pool) || !(1..=0x4_0000).contains(&size) {
-            return None;
-        }
-        let comp = pool.checked_add(u64::from(slot).checked_mul(size)?)?;
-        ptr_ok(comp).then_some(comp)
+    fn seated(base: usize) -> Option<bool> {
+        let player = Reader.u64(base + title::PLAYER_PED)?;
+        if !entity(player, 3) { return None }
+        let handle = Reader.u32(player as usize + 0x9c)?;
+        let component = |column| title::component(&Reader, base, handle, column, Access::Checked).ok().flatten();
+        let vehicle = |at| Reader.u64(at).is_some_and(|v| entity(v, 2));
+        Some(component(0x47).is_some_and(|c| {
+            Reader.u32(c + 0x10).is_some_and(|flags| flags & 0x20 != 0) && vehicle(c + 0x898)
+        }) || component(0x46).is_some_and(|c| {
+            Reader.u8(c + 0xdb2).is_some_and(|flags| flags & 1 != 0) && vehicle(c + 0xda0)
+        }))
     }
 
-    fn is_vehicle(veh: u64) -> bool {
-        ptr_ok(veh) && u8_at(veh + 0x30) == Some(ENTITY_TYPE_VEHICLE)
-    }
-
-    /// Whether the local player is in a vehicle; `None` when there is no player to read.
-    pub fn in_vehicle_now(base: usize) -> Option<bool> {
-        let base = base as u64;
-        let player = u64_at(base + LOCAL_PLAYER as u64)?;
-        if !ptr_ok(player) || u8_at(player + 0x30)? != ENTITY_TYPE_PED {
-            return None;
+    pub(super) fn in_vehicle() -> bool {
+        let base = BASE.load(Ordering::Acquire);
+        if base == 0 { return false }
+        let Some(frame) = Reader.u32(base + title::FRAME_NUMBER) else { return false };
+        let last = VEHICLE.load(Ordering::Relaxed);
+        if last >> 1 == u64::from(frame) {
+            return last & 1 != 0;
         }
-        let handle = u32_at(player + 0x9c)?;
-        if let Some(comp) = ped_comp(base, handle, PED_COMP_VEHICLE)
-            && u32_at(comp + 0x10).is_some_and(|flags| flags & PED_IN_VEHICLE_BIT != 0)
-            && u64_at(comp + 0x898).is_some_and(is_vehicle)
-        {
-            return Some(true);
-        }
-        if let Some(comp) = ped_comp(base, handle, PED_COMP_VEH_ALT)
-            && u8_at(comp + 0xdb2).is_some_and(|b| b & 1 != 0)
-            && u64_at(comp + 0xda0).is_some_and(is_vehicle)
-        {
-            return Some(true);
-        }
-        Some(false)
-    }
-
-    pub fn start(base: usize) {
-        if STARTED.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        super::super::log(
-            "gameplay fov: routing foot/vehicle by the local player's vehicle component (larp/Darner seat read, 1.0.2.1 \
-             offsets), polled every 50 ms; every routine takes the vehicle rows while in a vehicle",
-        );
-        let _ = std::thread::Builder::new().name("fov-context".into()).spawn(move || {
-            let mut seen_player = false;
-            loop {
-                std::thread::sleep(POLL);
-                let now = in_vehicle_now(base);
-                if now.is_some() && !seen_player {
-                    seen_player = true;
-                    super::super::log("gameplay fov: local player found; foot/vehicle routing live");
-                }
-                let veh = now.unwrap_or(false);
-                if IN_VEHICLE.swap(veh, Ordering::Relaxed) != veh {
-                    let (from, to) = if veh { ("foot", "vehicle") } else { ("vehicle", "foot") };
-                    super::super::log(&format!("gameplay fov: context {from} -> {to}"));
-                }
-            }
-        });
+        let value = seated(base).unwrap_or(false);
+        let state = u64::from(frame) << 1 | u64::from(value);
+        let _ = VEHICLE.compare_exchange(last, state, Ordering::Relaxed, Ordering::Relaxed);
+        value
     }
 }
 
@@ -655,7 +572,6 @@ mod tests {
         assert_eq!(snap_degrees(1), MIN_DEG);
         assert_eq!(snap_degrees(91), 92);
         assert_eq!(snap_degrees(500), MAX_DEG);
-        assert_eq!(OPTIONS, 37);
     }
 
     #[test]

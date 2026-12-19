@@ -2,10 +2,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::indexed_abi::*;
+use super::module::{ANYWHERE, IN_BLOCK, pure};
 use super::ops::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TypeKey {
+enum TypeKey {
     Void,
     Bool,
     Int(u32, bool),
@@ -55,8 +56,26 @@ enum ConstKey {
     Null(u32),
 }
 
+#[derive(Clone, Copy)]
+enum Invariant {
+    U32(u32),
+    I32(i32),
+    F32(u32),
+    Other,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Store {
+    end: u32,
+    #[cfg(feature = "op-tally")]
+    counted: u32,
+}
+
 #[derive(Default)]
 pub struct Body {
+    overwritten: Vec<Store>,
+    pending: Vec<Store>,
+    committed: u32,
     words: Vec<u32>,
     #[cfg(feature = "op-tally")]
     owners: Vec<super::op_tally::Key>,
@@ -66,16 +85,30 @@ impl Body {
     fn with_capacity(words: usize) -> Self {
         Self {
             words: Vec::with_capacity(words),
-            #[cfg(feature = "op-tally")]
-            owners: Vec::new(),
+            ..Self::default()
         }
     }
 
-    #[inline]
     fn extend_from(&mut self, other: &Self) {
-        self.words.extend_from_slice(&other.words);
+        let mut from = 0;
         #[cfg(feature = "op-tally")]
-        self.owners.extend_from_slice(&other.owners);
+        let mut key = 0;
+        let mut skipped = other.overwritten.clone();
+        skipped.sort_unstable_by_key(|store| store.end);
+        for store in skipped {
+            let end = store.end as usize;
+            self.words.extend_from_slice(&other.words[from..end - 3]);
+            from = end;
+            #[cfg(feature = "op-tally")]
+            if store.counted != 0 {
+                let end = store.counted as usize;
+                self.owners.extend_from_slice(&other.owners[key..end - 1]);
+                key = end;
+            }
+        }
+        self.words.extend_from_slice(&other.words[from..]);
+        #[cfg(feature = "op-tally")]
+        self.owners.extend_from_slice(&other.owners[key..]);
     }
 }
 
@@ -97,11 +130,11 @@ pub struct HelperFuncState {
 }
 
 pub struct SpirvBuilder {
+    pub(super) tracing_registers: bool,
     value_types: Vec<u32>,
     capabilities: BTreeSet<u32>,
     extensions: BTreeSet<String>,
     ext_imports: Vec<(u32, String)>,
-    ext_import_map: HashMap<String, u32>,
     exec_model: u32,
     entry_point_id: u32,
     entry_point_name: String,
@@ -112,9 +145,6 @@ pub struct SpirvBuilder {
     types_consts_globals: Body,
     types: HashMap<TypeKey, u32>,
     consts: HashMap<ConstKey, u32>,
-    const_u32_by_id: HashMap<u32, u32>,
-    const_i32_by_id: HashMap<u32, i32>,
-    const_f32_by_id: HashMap<u32, u32>,
     bitcast_src: HashMap<u32, (u32, u32)>,
     undefs: HashMap<u32, u32>,
     local_vars: Body,
@@ -123,7 +153,7 @@ pub struct SpirvBuilder {
     hoisting: bool,
     /// Ids whose value is the same everywhere in an invocation: constants, and the variables of
     /// storage classes the shader cannot write.
-    invariant: HashSet<u32>,
+    invariant: HashMap<u32, Invariant>,
     /// Instructions computed from invariant ids alone, emitted once in the current function's
     /// prelude: key (opcode, type, operands) to result.
     hoisted: HashMap<(u32, u32, Vec<u32>), u32>,
@@ -134,9 +164,7 @@ pub struct SpirvBuilder {
     body: Body,
     helper_funcs: Body,
     pub glsl_std450: u32,
-    radv_raw_desc: Option<u32>,
     vulkan_memory_model: bool,
-    radv_bvh64: Option<u32>,
     push_constants_var: Option<u32>,
     indexed_globals_var: Option<u32>,
     indexed_sampler_array: Option<u32>,
@@ -150,11 +178,11 @@ pub struct SpirvBuilder {
 impl SpirvBuilder {
     pub fn new(exec_model: u32, entry_point_name: &str) -> Self {
         let mut b = Self {
+            tracing_registers: false,
             value_types: vec![0],
             capabilities: BTreeSet::new(),
             extensions: BTreeSet::new(),
             ext_imports: Vec::new(),
-            ext_import_map: HashMap::new(),
             exec_model,
             entry_point_id: 0,
             entry_point_name: entry_point_name.to_string(),
@@ -165,15 +193,12 @@ impl SpirvBuilder {
             types_consts_globals: Body::default(),
             types: HashMap::new(),
             consts: HashMap::new(),
-            const_u32_by_id: HashMap::new(),
-            const_i32_by_id: HashMap::new(),
-            const_f32_by_id: HashMap::new(),
             bitcast_src: HashMap::new(),
             undefs: HashMap::new(),
             local_vars: Body::default(),
             prelude: Body::default(),
             hoisting: true,
-            invariant: HashSet::new(),
+            invariant: HashMap::new(),
             hoisted: HashMap::new(),
             hoisted_ids: HashSet::new(),
             in_block: HashMap::new(),
@@ -182,9 +207,7 @@ impl SpirvBuilder {
             preserve_loop_vars: false,
             cur_label: 0,
             glsl_std450: 0,
-            radv_raw_desc: None,
             vulkan_memory_model: false,
-            radv_bvh64: None,
             push_constants_var: None,
             indexed_globals_var: None,
             indexed_sampler_array: None,
@@ -229,31 +252,20 @@ impl SpirvBuilder {
     }
 
     pub fn import_ext(&mut self, name: &str) -> u32 {
-        if let Some(&id) = self.ext_import_map.get(name) {
-            return id;
+        if let Some((id, _)) = self.ext_imports.iter().find(|(_, imported)| imported == name) {
+            return *id;
         }
         let id = self.alloc_id();
-        self.ext_imports.push((id, name.to_string()));
-        self.ext_import_map.insert(name.to_string(), id);
+        self.ext_imports.push((id, name.to_owned()));
         id
     }
 
     pub fn radv_raw_desc_ext(&mut self) -> u32 {
-        if let Some(id) = self.radv_raw_desc {
-            return id;
-        }
-        let id = self.import_ext(RADV_RAW_DESC_EXT_NAME);
-        self.radv_raw_desc = Some(id);
-        id
+        self.import_ext(RADV_RAW_DESC_EXT_NAME)
     }
 
     pub fn radv_bvh64_ext(&mut self) -> u32 {
-        if let Some(id) = self.radv_bvh64 {
-            return id;
-        }
-        let id = self.import_ext(RADV_BVH64_EXT_NAME);
-        self.radv_bvh64 = Some(id);
-        id
+        self.import_ext(RADV_BVH64_EXT_NAME)
     }
 
     pub fn add_execution_mode(&mut self, mode: u32, operands: &[u32]) {
@@ -304,59 +316,67 @@ impl SpirvBuilder {
         emit_to(&mut self.debug_names, OP_NAME, &ops);
     }
 
-    pub fn ty_void(&mut self) -> u32 {
-        if let Some(&id) = self.types.get(&TypeKey::Void) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(&mut self.types_consts_globals, OP_TYPE_VOID, &[id]);
-        self.types.insert(TypeKey::Void, id);
-        id
-    }
-
-    pub fn ty_bool(&mut self) -> u32 {
-        if let Some(&id) = self.types.get(&TypeKey::Bool) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(&mut self.types_consts_globals, OP_TYPE_BOOL, &[id]);
-        self.types.insert(TypeKey::Bool, id);
-        id
-    }
-
-    pub fn ty_acceleration_structure(&mut self) -> u32 {
-        if let Some(&id) = self.types.get(&TypeKey::AccelerationStructure) {
-            return id;
-        }
-        self.add_capability(CAP_RAY_QUERY_KHR);
-        self.add_extension("SPV_KHR_ray_query");
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_ACCELERATION_STRUCTURE_KHR,
-            &[id],
-        );
-        self.types.insert(TypeKey::AccelerationStructure, id);
-        id
-    }
-
-    pub fn ty_accel_struct(&mut self) -> u32 {
-        self.ty_acceleration_structure()
-    }
-
-    pub fn ty_matrix(&mut self, col_ty: u32, col_count: u32) -> u32 {
-        let key = TypeKey::Matrix(col_ty, col_count);
+    fn declare(&mut self, key: TypeKey) -> u32 {
         if let Some(&id) = self.types.get(&key) {
             return id;
         }
+        use TypeKey::*;
+        match key {
+            Int(8, _) => self.add_capability(CAP_INT8),
+            Int(16, _) => self.add_capability(CAP_INT16),
+            Int(64, _) => self.add_capability(CAP_INT64),
+            Float(16) => self.add_capability(CAP_FLOAT16),
+            Float(64) => self.add_capability(CAP_FLOAT64),
+            RuntimeArray(_) => self.add_capability(CAP_RUNTIME_DESCRIPTOR_ARRAY),
+            AccelerationStructure => {
+                self.add_capability(CAP_RAY_QUERY_KHR);
+                self.add_extension("SPV_KHR_ray_query");
+            }
+            RayQuery => {
+                self.ty_acceleration_structure();
+            }
+            _ => {}
+        }
         let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_MATRIX,
-            &[id, col_ty, col_count],
-        );
+        let buf = &mut self.types_consts_globals;
+        match key {
+            Void => emit_to(buf, OP_TYPE_VOID, &[id]),
+            Bool => emit_to(buf, OP_TYPE_BOOL, &[id]),
+            Int(width, signed) => emit_to(buf, OP_TYPE_INT, &[id, width, u32::from(signed)]),
+            Float(width) => emit_to(buf, OP_TYPE_FLOAT, &[id, width]),
+            Matrix(ty, count) => emit_to(buf, OP_TYPE_MATRIX, &[id, ty, count]),
+            Vector(ty, count) => emit_to(buf, OP_TYPE_VECTOR, &[id, ty, count]),
+            Array(ty, len) => emit_to(buf, OP_TYPE_ARRAY, &[id, ty, len]),
+            RuntimeArray(ty) => emit_to(buf, OP_TYPE_RUNTIME_ARRAY, &[id, ty]),
+            Pointer(class, ty) => emit_to(buf, OP_TYPE_POINTER, &[id, class, ty]),
+            Struct(ref members, _) => emit_parts(buf, OP_TYPE_STRUCT, &[id], members),
+            Function(ret, ref params) => emit_parts(buf, OP_TYPE_FUNCTION, &[id, ret], params),
+            Image { sampled_ty, dim, depth, arrayed, ms, sampled, format } => {
+                emit_to(buf, OP_TYPE_IMAGE, &[id, sampled_ty, dim, depth, arrayed, ms, sampled, format]);
+            }
+            Sampler => emit_to(buf, OP_TYPE_SAMPLER, &[id]),
+            SampledImage(ty) => emit_to(buf, OP_TYPE_SAMPLED_IMAGE, &[id, ty]),
+            AccelerationStructure => emit_to(buf, OP_TYPE_ACCELERATION_STRUCTURE_KHR, &[id]),
+            RayQuery => emit_to(buf, OP_TYPE_RAY_QUERY_KHR, &[id]),
+        }
         self.types.insert(key, id);
         id
+    }
+
+    pub fn ty_void(&mut self) -> u32 {
+        self.declare(TypeKey::Void)
+    }
+
+    pub fn ty_bool(&mut self) -> u32 {
+        self.declare(TypeKey::Bool)
+    }
+
+    pub fn ty_acceleration_structure(&mut self) -> u32 {
+        self.declare(TypeKey::AccelerationStructure)
+    }
+
+    pub fn ty_matrix(&mut self, col_ty: u32, col_count: u32) -> u32 {
+        self.declare(TypeKey::Matrix(col_ty, col_count))
     }
 
     pub fn ty_mat4x3_f32(&mut self) -> u32 {
@@ -365,35 +385,11 @@ impl SpirvBuilder {
     }
 
     pub fn ty_ray_query(&mut self) -> u32 {
-        if let Some(&id) = self.types.get(&TypeKey::RayQuery) {
-            return id;
-        }
-        self.ty_acceleration_structure();
-        let id = self.alloc_id();
-        emit_to(&mut self.types_consts_globals, OP_TYPE_RAY_QUERY_KHR, &[id]);
-        self.types.insert(TypeKey::RayQuery, id);
-        id
+        self.declare(TypeKey::RayQuery)
     }
 
     pub fn ty_int(&mut self, width: u32, signed: bool) -> u32 {
-        match width {
-            8 => self.add_capability(CAP_INT8),
-            16 => self.add_capability(CAP_INT16),
-            64 => self.add_capability(CAP_INT64),
-            _ => {}
-        }
-        let key = TypeKey::Int(width, signed);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_INT,
-            &[id, width, u32::from(signed)],
-        );
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::Int(width, signed))
     }
 
     pub fn ty_u8(&mut self) -> u32 {
@@ -413,19 +409,7 @@ impl SpirvBuilder {
     }
 
     pub fn ty_float(&mut self, width: u32) -> u32 {
-        match width {
-            16 => self.add_capability(CAP_FLOAT16),
-            64 => self.add_capability(CAP_FLOAT64),
-            _ => {}
-        }
-        let key = TypeKey::Float(width);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(&mut self.types_consts_globals, OP_TYPE_FLOAT, &[id, width]);
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::Float(width))
     }
 
     pub fn ty_f16(&mut self) -> u32 {
@@ -439,18 +423,7 @@ impl SpirvBuilder {
     }
 
     pub fn ty_vec(&mut self, elem_ty: u32, count: u32) -> u32 {
-        let key = TypeKey::Vector(elem_ty, count);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_VECTOR,
-            &[id, elem_ty, count],
-        );
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::Vector(elem_ty, count))
     }
 
     pub fn ty_vec2_f32(&mut self) -> u32 {
@@ -488,62 +461,19 @@ impl SpirvBuilder {
 
     pub fn ty_array(&mut self, elem_ty: u32, len: u32) -> u32 {
         let len_c = self.const_u32(len);
-        let key = TypeKey::Array(elem_ty, len_c);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_ARRAY,
-            &[id, elem_ty, len_c],
-        );
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::Array(elem_ty, len_c))
     }
 
     pub fn ty_struct(&mut self, members: Vec<u32>, kind: StructKind) -> u32 {
-        let key = TypeKey::Struct(members.clone(), kind);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        let mut ops = Vec::with_capacity(1 + members.len());
-        ops.push(id);
-        ops.extend_from_slice(&members);
-        emit_to(&mut self.types_consts_globals, OP_TYPE_STRUCT, &ops);
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::Struct(members, kind))
     }
 
     pub fn ty_ptr(&mut self, storage_class: u32, pointee: u32) -> u32 {
-        let key = TypeKey::Pointer(storage_class, pointee);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, storage_class, pointee],
-        );
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::Pointer(storage_class, pointee))
     }
 
     pub fn ty_func(&mut self, ret: u32, params: Vec<u32>) -> u32 {
-        let key = TypeKey::Function(ret, params.clone());
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        let mut ops = Vec::with_capacity(2 + params.len());
-        ops.push(id);
-        ops.push(ret);
-        ops.extend_from_slice(&params);
-        emit_to(&mut self.types_consts_globals, OP_TYPE_FUNCTION, &ops);
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::Function(ret, params))
     }
 
     pub fn ty_phys_buf_block(&mut self, elem_ty: u32, tag: u32) -> u32 {
@@ -556,7 +486,7 @@ impl SpirvBuilder {
         if let Some(&id) = self.types.get(&key) {
             return id;
         }
-        let id = self.ty_struct(vec![elem_ty], StructKind::PhysBufBlock(tag));
+        let id = self.declare(key);
         self.decorate(id, DEC_BLOCK, &[]);
         self.member_decorate(id, 0, DEC_OFFSET, &[0]);
         if tag & READ_ONLY_BLOCK != 0 {
@@ -606,19 +536,7 @@ impl SpirvBuilder {
     }
 
     pub fn ty_runtime_array(&mut self, elem_ty: u32) -> u32 {
-        self.add_capability(CAP_RUNTIME_DESCRIPTOR_ARRAY);
-        let key = TypeKey::RuntimeArray(elem_ty);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_RUNTIME_ARRAY,
-            &[id, elem_ty],
-        );
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::RuntimeArray(elem_ty))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -652,51 +570,15 @@ impl SpirvBuilder {
         if ms != 0 && sampled == 2 {
             self.add_capability(CAP_STORAGE_IMAGE_MULTISAMPLE);
         }
-        let key = TypeKey::Image {
-            sampled_ty,
-            dim,
-            depth,
-            arrayed,
-            ms,
-            sampled,
-            format,
-        };
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_IMAGE,
-            &[id, sampled_ty, dim, depth, arrayed, ms, sampled, format],
-        );
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::Image { sampled_ty, dim, depth, arrayed, ms, sampled, format })
     }
 
     pub fn ty_sampler(&mut self) -> u32 {
-        if let Some(&id) = self.types.get(&TypeKey::Sampler) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(&mut self.types_consts_globals, OP_TYPE_SAMPLER, &[id]);
-        self.types.insert(TypeKey::Sampler, id);
-        id
+        self.declare(TypeKey::Sampler)
     }
 
     pub fn ty_sampled_image(&mut self, img_ty: u32) -> u32 {
-        let key = TypeKey::SampledImage(img_ty);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_SAMPLED_IMAGE,
-            &[id, img_ty],
-        );
-        self.types.insert(key, id);
-        id
+        self.declare(TypeKey::SampledImage(img_ty))
     }
 
     pub fn indexed_globals_var(&mut self) -> u32 {
@@ -819,61 +701,59 @@ impl SpirvBuilder {
         self.ty_vec(i, 3)
     }
 
-    pub fn const_bool(&mut self, v: bool) -> u32 {
-        let key = ConstKey::Bool(v);
+    fn constant(&mut self, key: ConstKey) -> u32 {
         if let Some(&id) = self.consts.get(&key) {
             return id;
         }
-        let ty = self.ty_bool();
-        let id = self.alloc_id();
-        let op = if v {
-            OP_CONSTANT_TRUE
-        } else {
-            OP_CONSTANT_FALSE
+        use ConstKey::*;
+        let ty = match key {
+            Bool(_) => self.ty_bool(),
+            U16(_) => self.ty_u16(),
+            U32(_) => self.ty_u32(),
+            I32(_) => self.ty_i32(),
+            U64(_) => self.ty_u64(),
+            F16(_) => self.ty_f16(),
+            F32(_) => self.ty_f32(),
+            F64(_) => self.ty_f64(),
+            Null(ty) => ty,
         };
-        emit_to(&mut self.types_consts_globals, op, &[ty, id]);
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
-    pub fn const_u16(&mut self, v: u16) -> u32 {
-        let key = ConstKey::U16(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
+        let value = match key {
+            U32(v) => Invariant::U32(v),
+            I32(v) => Invariant::I32(v),
+            F32(v) => Invariant::F32(v),
+            _ => Invariant::Other,
+        };
+        let id = match value {
+            Invariant::Other => self.alloc_id(),
+            _ => self.typed_id(ty),
+        };
+        let buf = &mut self.types_consts_globals;
+        match key {
+            Bool(true) => emit_to(buf, OP_CONSTANT_TRUE, &[ty, id]),
+            Bool(false) => emit_to(buf, OP_CONSTANT_FALSE, &[ty, id]),
+            U16(v) | F16(v) => emit_to(buf, OP_CONSTANT, &[ty, id, u32::from(v)]),
+            U32(v) | F32(v) => emit_to(buf, OP_CONSTANT, &[ty, id, v]),
+            I32(v) => emit_to(buf, OP_CONSTANT, &[ty, id, v as u32]),
+            U64(v) | F64(v) => emit_to(buf, OP_CONSTANT, &[ty, id, v as u32, (v >> 32) as u32]),
+            Null(_) => emit_to(buf, OP_CONSTANT_NULL, &[ty, id]),
         }
-        let ty = self.ty_u16();
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, u32::from(v)],
-        );
         self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
-    pub fn const_u32(&mut self, v: u32) -> u32 {
-        let key = ConstKey::U32(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_u32();
-        let id = self.typed_id(ty);
-        emit_to(&mut self.types_consts_globals, OP_CONSTANT, &[ty, id, v]);
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        self.const_u32_by_id.insert(id, v);
+        self.invariant.insert(id, value);
         id
     }
 
     pub fn const_u32_val(&self, id: u32) -> Option<u32> {
-        self.const_u32_by_id.get(&id).copied()
+        match *self.invariant.get(&id)? {
+            Invariant::U32(v) => Some(v),
+            _ => None,
+        }
     }
 
     pub fn const_f32_val(&self, id: u32) -> Option<u32> {
-        self.const_f32_by_id.get(&id).copied()
+        match *self.invariant.get(&id)? {
+            Invariant::F32(bits) => Some(bits),
+            _ => None,
+        }
     }
 
     pub fn spec_const_u32(&mut self, spec_id: u32, default_val: u32) -> u32 {
@@ -884,117 +764,56 @@ impl SpirvBuilder {
             OP_SPEC_CONSTANT,
             &[ty, id, default_val],
         );
-        self.invariant.insert(id);
+        self.invariant.insert(id, Invariant::Other);
         self.decorate(id, DEC_SPEC_ID, &[spec_id]);
         id
     }
 
     pub fn const_composite(&mut self, ty: u32, elems: &[u32]) -> u32 {
         let id = self.alloc_id();
-        let mut ops = vec![ty, id];
-        ops.extend_from_slice(elems);
-        emit_to(&mut self.types_consts_globals, OP_CONSTANT_COMPOSITE, &ops);
-        self.invariant.insert(id);
+        emit_result(&mut self.types_consts_globals, OP_CONSTANT_COMPOSITE, ty, id, elems);
+        self.invariant.insert(id, Invariant::Other);
         id
+    }
+
+    pub fn const_bool(&mut self, v: bool) -> u32 {
+        self.constant(ConstKey::Bool(v))
+    }
+
+    pub fn const_u16(&mut self, v: u16) -> u32 {
+        self.constant(ConstKey::U16(v))
+    }
+
+    pub fn const_u32(&mut self, v: u32) -> u32 {
+        self.constant(ConstKey::U32(v))
     }
 
     pub fn const_i32(&mut self, v: i32) -> u32 {
-        let key = ConstKey::I32(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_i32();
-        let id = self.typed_id(ty);
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, v as u32],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        self.const_i32_by_id.insert(id, v);
-        id
+        self.constant(ConstKey::I32(v))
     }
 
     pub fn const_u64(&mut self, v: u64) -> u32 {
-        let key = ConstKey::U64(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_u64();
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, v as u32, (v >> 32) as u32],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
+        self.constant(ConstKey::U64(v))
     }
 
-    pub fn const_f16_bits(&mut self, bits: u16) -> u32 {
-        let key = ConstKey::F16(bits);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_f16();
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, u32::from(bits)],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
+    pub fn const_f16_bits(&mut self, v: u16) -> u32 {
+        self.constant(ConstKey::F16(v))
+    }
+
+    pub fn const_f32_bits(&mut self, v: u32) -> u32 {
+        self.constant(ConstKey::F32(v))
+    }
+
+    pub fn const_f64_bits(&mut self, v: u64) -> u32 {
+        self.constant(ConstKey::F64(v))
+    }
+
+    pub fn const_null(&mut self, v: u32) -> u32 {
+        self.constant(ConstKey::Null(v))
     }
 
     pub fn const_f32(&mut self, v: f32) -> u32 {
         self.const_f32_bits(v.to_bits())
-    }
-
-    pub fn const_f32_bits(&mut self, bits: u32) -> u32 {
-        let key = ConstKey::F32(bits);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_f32();
-        let id = self.typed_id(ty);
-        emit_to(&mut self.types_consts_globals, OP_CONSTANT, &[ty, id, bits]);
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        self.const_f32_by_id.insert(id, bits);
-        id
-    }
-
-    pub fn const_f64_bits(&mut self, bits: u64) -> u32 {
-        let key = ConstKey::F64(bits);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_f64();
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, bits as u32, (bits >> 32) as u32],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
-    pub fn const_null(&mut self, ty: u32) -> u32 {
-        let key = ConstKey::Null(ty);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(&mut self.types_consts_globals, OP_CONSTANT_NULL, &[ty, id]);
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
     }
 
     pub fn undef(&mut self, ty: u32) -> u32 {
@@ -1016,7 +835,7 @@ impl SpirvBuilder {
         );
         // read-only for a whole invocation: the only `Uniform` variable is the globals block
         if matches!(storage_class, SC_INPUT | SC_UNIFORM | SC_PUSH_CONSTANT) {
-            self.invariant.insert(id);
+            self.invariant.insert(id, Invariant::Other);
         }
         id
     }
@@ -1100,6 +919,7 @@ impl SpirvBuilder {
 
     pub fn label(&mut self, label_id: u32) {
         self.in_block.clear();
+        self.body.committed = self.body.words.len() as u32;
         self.emit(OP_LABEL, &[label_id]);
         self.cur_label = label_id;
     }
@@ -1163,11 +983,46 @@ impl SpirvBuilder {
         let mut ops = Vec::with_capacity(1 + args.len());
         ops.push(fn_id);
         ops.extend_from_slice(args);
+        self.body.committed = self.body.words.len() as u32;
         self.emit_res(OP_FUNCTION_CALL, ret_ty, &ops)
     }
 
     pub fn unreachable(&mut self) {
         self.emit(OP_UNREACHABLE, &[]);
+    }
+
+    pub(super) fn result_var(&mut self, ty: u32, init: u32) -> u32 {
+        let var = self.local_var_init(ty, init);
+        self.assign(var, init);
+        var
+    }
+
+    pub(super) fn assign(&mut self, var: u32, value: u32) {
+        self.store(var, value);
+        if self.tracing_registers {
+            return;
+        }
+        let body = &mut self.body;
+        let id = var as usize;
+        if id >= body.pending.len() {
+            body.pending.resize(id + 1, Store::default());
+        }
+        let prior = body.pending[id];
+        if prior.end > body.committed {
+            body.overwritten.push(prior);
+        }
+        body.pending[id] = Store {
+            end: body.words.len() as u32,
+            #[cfg(feature = "op-tally")]
+            counted: body.owners.len() as u32,
+        };
+    }
+
+    pub(super) fn reload(&mut self, ty: u32, var: u32) -> u32 {
+        if let Some(prev) = self.body.pending.get_mut(var as usize) {
+            prev.end = 0;
+        }
+        self.load(ty, var)
     }
 
     pub fn load(&mut self, ty: u32, ptr: u32) -> u32 {
@@ -1292,12 +1147,11 @@ impl SpirvBuilder {
         {
             return source;
         }
-        let bits = self
-            .const_u32_by_id
-            .get(&val)
-            .copied()
-            .or_else(|| self.const_f32_by_id.get(&val).copied())
-            .or_else(|| self.const_i32_by_id.get(&val).map(|&v| v as u32));
+        let bits = match self.invariant.get(&val) {
+            Some(&(Invariant::U32(v) | Invariant::F32(v))) => Some(v),
+            Some(&Invariant::I32(v)) => Some(v as u32),
+            _ => None,
+        };
         if let Some(bits) = bits {
             if self.types.get(&TypeKey::Int(32, false)) == Some(&dst_ty) {
                 return self.const_u32(bits);
@@ -1348,7 +1202,7 @@ impl SpirvBuilder {
             OP_EXT_INST => &operands[2..],
             _ => operands,
         };
-        ids.iter().all(|id| self.invariant.contains(id) || self.hoisted_ids.contains(id))
+        ids.iter().all(|id| self.invariant.contains_key(id) || self.hoisted_ids.contains(id))
     }
 
     /// The instructions that may be computed once for several uses: integer, logical and copying
@@ -1360,15 +1214,7 @@ impl SpirvBuilder {
                 operands[0] == self.glsl_std450
                     && matches!(operands[1], GLSL_U_MIN | GLSL_S_MIN | GLSL_U_MAX | GLSL_S_MAX | GLSL_S_CLAMP)
             }
-            OP_ACCESS_CHAIN | OP_COMPOSITE_CONSTRUCT | OP_COMPOSITE_EXTRACT | OP_VECTOR_EXTRACT_DYNAMIC | OP_SELECT
-            | OP_BITCAST | OP_U_CONVERT | OP_S_CONVERT | OP_I_ADD | OP_I_SUB | OP_I_MUL | OP_S_NEGATE | OP_NOT
-            | OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC | OP_SHIFT_LEFT_LOGICAL | OP_BITWISE_OR
-            | OP_BITWISE_XOR | OP_BITWISE_AND | OP_BITFIELD_INSERT | OP_BITFIELD_S_EXTRACT
-            | OP_BITFIELD_U_EXTRACT | OP_BIT_COUNT | OP_I_EQUAL | OP_I_NOT_EQUAL | OP_U_GREATER_THAN
-            | OP_S_GREATER_THAN | OP_U_GREATER_THAN_EQUAL | OP_S_GREATER_THAN_EQUAL | OP_U_LESS_THAN
-            | OP_S_LESS_THAN | OP_U_LESS_THAN_EQUAL | OP_S_LESS_THAN_EQUAL | OP_LOGICAL_EQUAL
-            | OP_LOGICAL_NOT_EQUAL | OP_LOGICAL_OR | OP_LOGICAL_AND | OP_LOGICAL_NOT => true,
-            _ => false,
+            _ => pure(op) & ANYWHERE != 0,
         }
     }
 
@@ -1381,11 +1227,8 @@ impl SpirvBuilder {
     fn reusable_in_block(&self, op: u32, operands: &[u32]) -> bool {
         match op {
             OP_LOAD => false,
-            OP_F_ADD | OP_F_SUB | OP_F_MUL | OP_F_NEGATE | OP_F_CONVERT | OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F
-            | OP_IS_NAN | OP_IS_INF | OP_F_ORD_EQUAL | OP_F_UNORD_EQUAL | OP_F_ORD_NOT_EQUAL | OP_F_UNORD_NOT_EQUAL | OP_F_ORD_LESS_THAN | OP_F_UNORD_LESS_THAN
-            | OP_F_ORD_GREATER_THAN | OP_F_UNORD_GREATER_THAN | OP_F_ORD_LESS_THAN_EQUAL
-            | OP_F_UNORD_LESS_THAN_EQUAL | OP_F_ORD_GREATER_THAN_EQUAL | OP_F_UNORD_GREATER_THAN_EQUAL => true,
-            _ => self.pure_shape(op, operands),
+            OP_EXT_INST => self.pure_shape(op, operands),
+            _ => pure(op) & IN_BLOCK != 0,
         }
     }
 
@@ -1412,6 +1255,7 @@ impl SpirvBuilder {
 
     pub fn append_body(&mut self, body: &Body) {
         self.in_block.clear();
+        self.body.committed = self.body.words.len() as u32;
         self.body.extend_from(body);
     }
 
@@ -1599,7 +1443,6 @@ impl SpirvBuilder {
         let mut owners = (!out.owners.is_empty()).then_some(&mut out.owners);
         #[cfg(not(feature = "op-tally"))]
         let mut owners: Option<&mut Vec<super::op_tally::Key>> = None;
-        super::dead_stores::drop_overwritten_stores(&mut out.words, owners.as_deref_mut());
         super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
         if self.dominator_cse {
             super::mem2reg::promote_function_vars(
@@ -1626,21 +1469,22 @@ pub fn pack_op(opcode: u32, word_count: usize) -> u32 {
 
 #[inline]
 fn emit_result(buf: &mut Body, op: u32, ty: u32, id: u32, operands: &[u32]) {
-    #[cfg(feature = "op-tally")]
-    if let Some(key) = super::op_tally::current() {
-        buf.owners.push(key);
-    }
-    buf.words.extend_from_slice(&[pack_op(op, 3 + operands.len()), ty, id]);
-    buf.words.extend_from_slice(operands);
+    emit_parts(buf, op, &[ty, id], operands);
 }
 
 #[inline]
 fn emit_to(buf: &mut Body, opcode: u32, operands: &[u32]) {
+    emit_parts(buf, opcode, &[], operands);
+}
+
+#[inline]
+fn emit_parts(buf: &mut Body, op: u32, head: &[u32], operands: &[u32]) {
     #[cfg(feature = "op-tally")]
     if let Some(key) = super::op_tally::current() {
         buf.owners.push(key);
     }
-    buf.words.push(pack_op(opcode, 1 + operands.len()));
+    buf.words.push(pack_op(op, 1 + head.len() + operands.len()));
+    buf.words.extend_from_slice(head);
     buf.words.extend_from_slice(operands);
 }
 
@@ -1657,6 +1501,39 @@ pub fn encode_string(s: &str) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_read_through_an_access_chain_before_the_next_store_stays() {
+        let mut b = SpirvBuilder::new(EXEC_MODEL_VERTEX, "main");
+        let entry = b.alloc_id();
+        let elem = b.ty_u32();
+        let pair = b.ty_vec(elem, 2);
+        let ptr = b.ty_ptr(SC_FUNCTION, elem);
+        let out_ptr = b.ty_ptr(SC_OUTPUT, elem);
+        let out = b.global_var(out_ptr, SC_OUTPUT);
+        b.add_interface_var(out);
+        let var = b.local_var(pair);
+        let (zero, one) = (b.const_u32(0), b.const_u32(1));
+        let first = b.composite_construct(pair, &[one, zero]);
+        let second = b.composite_construct(pair, &[zero, one]);
+        b.store(var, first);
+        let chain = b.access_chain(ptr, var, &[zero]);
+        let read = b.load(elem, chain);
+        b.store(var, second);
+        b.store(out, read);
+        b.ret();
+        let words = b.finish(entry);
+        let mut stored = None;
+        let mut through_chain = None;
+        for (at, op, _) in super::super::module::instructions(&words) {
+            match op {
+                OP_STORE if words[at + 1] == var => stored = Some(words[at + 2]),
+                OP_LOAD if words[at + 3] == chain => through_chain = stored,
+                _ => {}
+            }
+        }
+        assert_eq!(through_chain, Some(first));
+    }
 
     /// A load is hoisted only from a variable no instruction, invocation or stage can write while
     /// the invocation runs. Of one the shader writes, the hoisted load would read the value from

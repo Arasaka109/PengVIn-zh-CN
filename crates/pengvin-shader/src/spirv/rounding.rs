@@ -16,7 +16,14 @@ pub fn rounds_by_mode(name: &str) -> bool {
         && !name.contains("pkrtz")
         && !name.starts_with("v_interp_p1")
         && name != "v_pack_b32_f16"
-        && !["_cmp", "_min", "_max", "_med3", "_floor", "_ceil", "_trunc", "_rndne", "_fract", "_frexp"].iter().any(|exact| name.contains(exact))
+        && !name.contains("_cmp")
+        && !exact(name, "_frexp")
+}
+
+fn exact(name: &str, frexp: &str) -> bool {
+    ["_min", "_max", "_med3", "_floor", "_ceil", "_trunc", "_rndne", "_fract", frexp]
+        .iter()
+        .any(|part| name.contains(part))
 }
 
 pub fn follows(name: &str) -> bool {
@@ -47,10 +54,9 @@ pub fn follows(name: &str) -> bool {
 }
 
 fn scaled(inst: &Instruction) -> bool {
-    let exact = |name: &str| {
-        matches!(name.rsplit('_').next(), Some("f16" | "f64")) && ["_min", "_max", "_med3", "_floor", "_ceil", "_trunc", "_rndne", "_fract", "_frexp_mant"].iter().any(|exact| name.contains(exact))
-    };
-    inst.name().is_some_and(exact) && matches!(inst.fields(false), Fields::Valu(v) if v.omod != 0)
+    inst.name().is_some_and(|name| {
+        matches!(name.rsplit('_').next(), Some("f16" | "f64")) && exact(name, "_frexp_mant")
+    }) && matches!(inst.fields(false), Fields::Valu(v) if v.omod != 0)
 }
 
 fn rounds(inst: &Instruction) -> Option<&'static str> {
@@ -93,41 +99,18 @@ fn step(inst: &Instruction, before: Option<u8>) -> Option<u8> {
 
 /// `None` where paths disagree, a write is not a constant, the block is reached by an unseen jump, or a call returns to it.
 pub(crate) fn before_each(cfg: &Cfg, float_mode: u8) -> Vec<Vec<Option<u8>>> {
-    let mut entry: Vec<Option<Option<u8>>> = vec![None; cfg.blocks.len()];
-    if !cfg.blocks.is_empty() {
-        entry[0] = Some(Some(float_mode >> 2 & 3));
-    }
-    let mut work: Vec<usize> = (0..cfg.blocks.len()).collect();
-    while let Some(b) = work.pop() {
-        let Some(mut state) = entry[b] else {
-            continue;
-        };
-        for inst in &cfg.blocks[b].insts {
-            state = step(inst, state);
-        }
-        let back = match cfg.blocks[b].term {
-            Terminator::Call { ret_block, .. } => Some(ret_block),
-            _ => None,
-        };
-        for next in cfg.successors(b) {
-            if next >= cfg.blocks.len() {
-                continue;
-            }
-            let state = if back == Some(next) { None } else { state };
-            let merged = match entry[next] {
-                None => state,
-                Some(old) if old == state => continue,
-                Some(_) => None,
-            };
-            if entry[next] != Some(merged) {
-                entry[next] = Some(merged);
-                work.push(next);
+    let inputs = cfg.propagate(Some(float_mode >> 2 & 3), |state, block| {
+        if matches!(block.term, Terminator::IndirectJump { .. }) {
+            *state = None;
+        } else {
+            for inst in &block.insts {
+                *state = step(inst, *state);
             }
         }
-    }
+    }, |old, next| old != next && old.take().is_some());
     cfg.blocks
         .iter()
-        .zip(entry)
+        .zip(inputs)
         .map(|(block, entry)| {
             let mut state = entry.unwrap_or(None);
             block
@@ -202,14 +185,15 @@ pub(crate) fn execution(
 ) -> (bool, std::collections::HashMap<usize, Rounds>) {
     // Clipping may introduce vertices: keep linked P2 on the host when all P2s are RTZ and only unscaled subtractions need nearest.
     let ops = each(cfg, float_mode);
+    let rtz_p2 = |name: &str, mode: Option<u8>| name == "v_interp_p2_f16" && mode == Some(3);
     let nearest_sub = |inst: &Instruction, name, mode| {
         matches!(name, "v_sub_f16" | "v_subrev_f16") && mode == Some(0)
             && matches!(inst.fields(false), Fields::Valu(v) if v.omod == 0)
     };
     if host_can_use_rtz
-        && ops.iter().any(|&(_, name, mode)| name == "v_interp_p2_f16" && mode == Some(3))
+        && ops.iter().any(|&(_, name, mode)| rtz_p2(name, mode))
         && ops.iter().any(|&(inst, name, mode)| nearest_sub(inst, name, mode))
-        && ops.iter().all(|&(inst, name, mode)| (name == "v_interp_p2_f16" && mode == Some(3)) || nearest_sub(inst, name, mode))
+        && ops.iter().all(|&(inst, name, mode)| rtz_p2(name, mode) || nearest_sub(inst, name, mode))
     {
         let local = ops.into_iter().filter(|&(_, _, mode)| mode == Some(0))
             .map(|(inst, _, _)| (inst.offset, Rounds::NearestSub)).collect();

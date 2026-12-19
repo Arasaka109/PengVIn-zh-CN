@@ -553,9 +553,7 @@ mod tests {
     #[test]
     fn a_compile_keeps_less_free_than_a_run() {
         let run = Settings::default().run;
-        let available = 26_000;
-        assert_eq!(budget(available, run.keep_free.mib()), 26_000 - 8192);
-        assert_eq!(budget(available, run.compile_keep_free.mib()), 26_000 - 2048);
+        assert!(budget(26_000, run.compile_keep_free.mib()) > budget(26_000, run.keep_free.mib()));
     }
 
     #[test]

@@ -5,7 +5,7 @@ mod rr;
 mod sdk;
 pub mod tool;
 
-use pengvin_loader::resolution::Upscaler;
+use pengvin_game::resolution::Upscaler;
 use sdk::Sdk;
 
 use std::path::{Path, PathBuf};

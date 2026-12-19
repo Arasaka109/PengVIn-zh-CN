@@ -4,18 +4,16 @@
 //! save, with and without typed item imagery (UI-SPEC 4 "Imagery").
 //! Embedded font: these never skip.
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
+use std::sync::Arc;
 use cac_core::{BaseTable, Catalog, Gender, Piece, TryOnStatus as S, VariantKind};
-use cac_ui::app::{App, Btn, Input, Key, Zone};
-use cac_ui::canvas::Canvas;
-use cac_ui::mock::MockBackend;
+use cac_ui::app::{Hit, Btn, Key};
 use cac_ui::models::{build, is_pattern_variation, swatch_of, variation_summary, Model, Pattern, Swatch};
-use cac_ui::text::Text;
 use cac_ui::thumbs::{encode, Atlas};
 
 const CATALOG: &str = include_str!("../../core/tests/fixtures/basemesh-catalog.tsv");
-const TABLE: &str = include_str!("../../core/tests/fixtures/basemesh.tsv");
 
 fn catalog(with_table: bool) -> Catalog {
     let mut c = Catalog::from_tsv(CATALOG).unwrap();
@@ -130,12 +128,6 @@ fn kind_from_the_table_overrides_the_label() {
 
 // ---- the app: selection, try-on and keep use the exact variation id
 
-struct Rig {
-    app: App,
-    cv: Canvas,
-    mouse: Option<(f32, f32)>,
-}
-
 impl Rig {
     /// The grouping fixture with the base table and, if `imagery`, a typed atlas: Leather Jacket Black (1) has a
     /// garment icon that Brown (2) shares (mesh base), Leopard Print (4) its own print, Cargo Gray Camo (0xc) a pattern.
@@ -152,55 +144,13 @@ impl Rig {
         r
     }
     fn new(with_table: bool) -> Rig {
-        let backend = {
-            let mut b = MockBackend::new(Arc::new(catalog(with_table)), &[], Gender::Female);
-            b.game_mut().slow = false;
-            b
-        };
-        let app = { let mut a = App::new(Box::new(backend), Text::embedded().expect("font"), Gender::Female); a.choose_all_chip(); a };
-        let mut r = Rig { app, cv: Canvas::new(1920, 1080), mouse: None };
+        let app = { let mut a = start_app(catalog(with_table), &[], Gender::Female); a.choose_all_chip(); a };
+        let mut r = Rig::on(app, 1920, 1080);
         r.idle(100);
         r
     }
-    fn frames(&mut self, ms: u32, f: impl Fn(&mut Input)) {
-        let mut left = ms;
-        while left > 0 {
-            let dt = left.min(16);
-            let mut i = Input { mouse: self.mouse, dt_ms: dt, ..Input::default() };
-            f(&mut i);
-            self.app.frame(&i, &mut self.cv);
-            left -= dt;
-        }
-    }
-    fn idle(&mut self, ms: u32) {
-        self.frames(ms, |_| {});
-    }
-    fn once(&mut self, f: impl Fn(&mut Input)) {
-        let mut i = Input { mouse: self.mouse, dt_ms: 16, ..Input::default() };
-        f(&mut i);
-        self.app.frame(&i, &mut self.cv);
-    }
-    fn key(&mut self, k: Key) {
-        self.once(move |i| {
-            i.pad = true;
-            i.keys.push(k);
-        });
-    }
-    fn type_search(&mut self, s: &str) {
-        self.once(|i| i.keys.push(Key::Search));
-        let s = s.to_string();
-        self.once(move |i| i.typed = s.clone());
-        self.once(|i| i.keys.push(Key::Accept));
-        self.idle(50);
-    }
-    fn status(&self) -> S {
-        self.app.status_view().status.clone()
-    }
     fn worn(&self) -> Vec<u32> {
         self.app.status_view().committed.outfit.pieces().iter().map(|p| p.item).collect()
-    }
-    fn card_holding(&self, item: u32) -> usize {
-        (0..self.app.result_count()).find(|&i| self.app.card_items(i).is_some_and(|v| v.contains(&item))).unwrap_or_else(|| panic!("no card for {item:x}"))
     }
 }
 
@@ -217,29 +167,29 @@ fn searching_a_variation_finds_its_card_and_preselects_it() {
         assert!(label.starts_with("Leopard Print"));
         // hovering the card tries exactly that variation on (anchor off-card first to clear hover_hold)
         r.mouse = Some(r.app.stage_point());
-        r.once(|_| {});
-        r.mouse = r.app.card_pos(0);
+        r.step(|_| {});
+        r.mouse = r.app.pos(Hit::Card(0));
         r.idle(700);
         assert_eq!(r.status(), S::Previewing(Piece::new(4)));
         // words may match different variations of one card: the jacket has a Brown and a Leopard Print variation
         // (review BC-7: "red blue" must find a card with a Red and a Blue variation)
         r.mouse = None;
-        r.once(|i| i.keys.push(Key::Search));
+        r.step(|i| i.keys.push(Key::Search));
         for _ in 0..7 {
-            r.once(|i| i.keys.push(Key::Backspace));
+            r.step(|i| i.keys.push(Key::Backspace));
         }
-        r.once(|i| i.typed = "brown leopard".into());
+        r.step(|i| i.typed = "brown leopard".into());
         r.idle(50);
         assert_eq!(r.app.result_count(), 1);
         // a word no variation, name or category holds still finds nothing
         for _ in 0..13 {
-            r.once(|i| i.keys.push(Key::Backspace));
+            r.step(|i| i.keys.push(Key::Backspace));
         }
-        r.once(|i| i.typed = "zebra leopard".into());
+        r.step(|i| i.typed = "zebra leopard".into());
         r.idle(50);
         assert_eq!(r.app.result_count(), 0);
         for _ in 0..13 {
-            r.once(|i| i.keys.push(Key::Backspace));
+            r.step(|i| i.keys.push(Key::Backspace));
         }
         r.idle(50);
         assert_eq!(r.app.result_count(), all);
@@ -266,13 +216,13 @@ fn hovering_and_clicking_a_card_chip_use_that_exact_id() {
         let mut r = Rig::imaged(imagery);
         let c = r.card_holding(1);
         let k = r.app.card_items(c).unwrap().iter().position(|&x| x == 3).unwrap();
-        let chip = r.app.card_chip_pos(c, k).expect("chip of item 3 laid out");
+        let chip = r.app.pos(Hit::CardChip(c, k)).expect("chip of item 3 laid out");
         r.mouse = Some(r.app.stage_point());
-        r.once(|_| {});
+        r.step(|_| {});
         r.mouse = Some(chip);
         r.idle(700);
         assert_eq!(r.status(), S::Previewing(Piece::new(3)), "the chip tries on its own item id");
-        r.once(|i| i.click = true);
+        r.step(|i| i.click = true);
         r.idle(800);
         assert!(r.worn().contains(&3), "kept: {:?}", r.worn());
         assert!(!r.worn().contains(&1) && !r.worn().contains(&2) && !r.worn().contains(&4));
@@ -292,7 +242,7 @@ fn keyboard_and_pad_choose_a_variation_in_the_strip_and_keep_it() {
         }
         assert_eq!(r.app.focus_index(), c);
         r.key(Key::Accept);
-        assert_eq!(r.app.zone_now(), Zone::Variants, "A on a card with variations opens its strip");
+        assert!(matches!(r.app.cursor(), Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones), "A on a card with variations opens its strip");
         assert!(r.app.geo_has_strip());
         // walk to item 3's variation (palette order, owner 12-10)
         let k = r.app.card_items(c).unwrap().iter().position(|&x| x == 3).unwrap();
@@ -303,7 +253,7 @@ fn keyboard_and_pad_choose_a_variation_in_the_strip_and_keep_it() {
         assert_eq!(r.status(), S::Previewing(Piece::new(3)), "the focused variation is tried on");
         r.key(Key::Accept);
         r.idle(800);
-        assert_eq!(r.app.zone_now(), Zone::Grid);
+        assert!(matches!(r.app.cursor(), Hit::Card(_)));
         assert!(r.worn().contains(&3), "{:?}", r.worn());
         // `.` and `,` step the variation of the focused card from the grid
         let items = r.app.card_items(c).unwrap();
@@ -313,12 +263,12 @@ fn keyboard_and_pad_choose_a_variation_in_the_strip_and_keep_it() {
         assert_eq!(r.status(), S::Previewing(Piece::new(next)));
         // owner 12-17: A on the card only opens the strip on the variation shown; a second A wears it
         r.key(Key::Accept);
-        assert_eq!(r.app.zone_now(), Zone::Variants);
+        assert!(matches!(r.app.cursor(), Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones));
         r.idle(800);
         assert!(r.worn().contains(&3) && !r.worn().contains(&next), "the first A wears nothing new: {:?}", r.worn());
         r.key(Key::Accept);
         r.idle(800);
-        assert_eq!(r.app.zone_now(), Zone::Grid);
+        assert!(matches!(r.app.cursor(), Hit::Card(_)));
         assert!(r.worn().contains(&next) && !r.worn().contains(&3), "{:?}", r.worn());
     }
 }
@@ -330,18 +280,18 @@ fn a_saved_look_holds_the_exact_variation_id() {
         let mut r = Rig::imaged(imagery);
         let c = r.card_holding(1);
         r.mouse = Some(r.app.stage_point());
-        r.once(|_| {});
-        r.mouse = r.app.card_chip_pos(c, 3);
+        r.step(|_| {});
+        r.mouse = r.app.pos(Hit::CardChip(c, 3));
         r.idle(700);
-        r.once(|i| i.click = true);
+        r.step(|i| i.click = true);
         r.idle(1500);
         assert!(r.worn().contains(&4));
-        r.mouse = r.app.btn_pos(Btn::Save);
+        r.mouse = r.app.pos(Hit::Btn(Btn::Save));
         r.idle(50);
-        r.once(|i| i.click = true);
+        r.step(|i| i.click = true);
         r.idle(50);
-        assert_eq!(r.app.saved.len(), 1, "saved");
-        let items: Vec<u32> = r.app.saved[0].1.outfit.pieces().iter().map(|p| p.item).collect();
+        assert_eq!(r.app.lead.saved.len(), 1, "saved");
+        let items: Vec<u32> = r.app.lead.saved[0].1.outfit.pieces().iter().map(|p| p.item).collect();
         assert!(items.contains(&4) && !items.iter().any(|i| [1, 2, 3].contains(i)), "{items:?}");
     }
 }
@@ -352,16 +302,11 @@ fn many_variations_page_in_the_strip_and_every_one_is_reachable_by_keys() {
     for i in 1..=40u32 {
         cat.push_str(&format!("{i:x}\tU\tShirts\tRainbow Tee\tColour {i}\n"));
     }
-    let backend = {
-        let mut b = MockBackend::new(Arc::new(Catalog::from_tsv(&cat).unwrap()), &[], Gender::Female);
-        b.game_mut().slow = false;
-        b
-    };
-    let app = { let mut a = App::new(Box::new(backend), Text::embedded().unwrap(), Gender::Female); a.choose_all_chip(); a };
-    let mut r = Rig { app, cv: Canvas::new(1280, 720), mouse: None };
+    let app = { let mut a = start_app(Catalog::from_tsv(&cat).unwrap(), &[], Gender::Female); a.choose_all_chip(); a };
+    let mut r = Rig::on(app, 1280, 720);
     r.idle(100);
     r.key(Key::Accept);
-    assert_eq!(r.app.zone_now(), Zone::Variants);
+    assert!(matches!(r.app.cursor(), Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones));
     for _ in 0..39 {
         r.key(Key::Right);
     }

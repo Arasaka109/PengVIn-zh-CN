@@ -135,8 +135,7 @@ struct Row {
 fn held(recording: &Recording, ask: &Mem<'_>, from: u64, to: u64) -> Result<String, String> {
     use pengvin_probe::facts::Owner;
     let rows = recording.table("held", from, to).filter(|rows| !rows.is_empty()).ok_or("no held bytes were recorded: a recording from before the held facts")?;
-    let def = recording.facts.get("held");
-    let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+    let get = |name: &str| recording.column("held", &rows, name);
     let (places, owners, bytes) = (get("place"), get("owner"), get("bytes"));
     let mut sums: HashMap<(u64, u64), u64> = HashMap::new();
     let mut samples: BTreeSet<u64> = BTreeSet::new();
@@ -189,8 +188,7 @@ fn held(recording: &Recording, ask: &Mem<'_>, from: u64, to: u64) -> Result<Stri
 
 pub(crate) fn lived(recording: &Recording, frame: u64) -> Option<[(Place, u64); 4]> {
     let rows = recording.table_unsorted("residency")?;
-    let def = recording.facts.get("residency")?;
-    let get = |name: &str| def.field(name).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+    let get = |name: &str| recording.column("residency", &rows, name);
     let (frames, places, bytes) = (get("frame"), get("place"), get("bytes"));
     let mut out = [(Place::Vram, 0), (Place::Gtt, 0), (Place::Ram, 0), (Place::Nowhere, 0)];
     for i in (0..rows.len()).filter(|&i| frames[i] == frame) {
@@ -210,8 +208,7 @@ fn residency(recording: &Recording, ask: &Mem<'_>) -> Result<String, String> {
             "the deep frames recorded no residency: a recording from before it".to_owned()
         }
     })?;
-    let def = recording.facts.get("residency");
-    let get = |name: &str| def.and_then(|def| def.field(name)).and_then(|at| rows.columns.get(at)).map_or(&[][..], Vec::as_slice);
+    let get = |name: &str| recording.column("residency", &rows, name);
     let (frames, places, bounds, bytes, ranges) = (get("frame"), get("place"), get("bound"), get("bytes"), get("ranges"));
     let (first, last) = ask.frames.unwrap_or((0, u64::MAX));
     let order = [Place::Vram, Place::Gtt, Place::Ram, Place::Nowhere];

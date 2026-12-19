@@ -18,9 +18,9 @@ static LIVE: Mutex<Option<HashMap<usize, Born>>> = Mutex::new(None);
 
 /// The first chunk's address names a live map: two live hand-outs never overlap.
 fn key(map: &[u8]) -> Option<usize> {
-    super::ledger::map_chunks(map)
-        .first()
-        .map(|&(at, _)| at)
+    super::map_chunks(map)?
+        .next()
+        .map(|(at, _)| at)
         .filter(|&at| at != 0)
 }
 
@@ -62,9 +62,10 @@ pub(super) fn freed(map: &[u8]) {
         );
         return;
     };
-    let bytes: usize = super::ledger::map_chunks(map)
-        .iter()
-        .map(|&(_, size)| size)
+    let bytes: usize = super::map_chunks(map)
+        .into_iter()
+        .flatten()
+        .map(|(_, size)| size as usize)
         .sum();
     let ms = born.at.elapsed().as_millis();
     match (born.in_ram, ms) {

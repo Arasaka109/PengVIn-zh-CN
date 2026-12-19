@@ -284,18 +284,30 @@ impl Table {
         offset: u64,
         len: usize,
     ) -> Result<Vec<Range<usize>>, Refused> {
-        let stored = self.stored(store)?;
-        let to = offset.checked_add(len as u64).ok_or(Refused::Asked)?;
-        let mut shown: Vec<Range<usize>> = stored
-            .views
-            .over(offset, to)
-            .map(|(o, a, l)| {
-                let (lo, hi) = (o.max(offset), (o + l as u64).min(to));
-                a + (lo - o) as usize..a + (hi - o) as usize
-            })
-            .collect();
+        let mut shown: Vec<_> = self.views(store, offset, len)?.collect();
         shown.sort_unstable_by_key(|range| range.start);
         Ok(shown)
+    }
+
+    fn views(&self, store: Store, offset: u64, len: usize) -> Result<impl Iterator<Item = Range<usize>> + '_, Refused> {
+        let stored = self.stored(store)?;
+        let to = offset.checked_add(len as u64).ok_or(Refused::Asked)?;
+        Ok(stored.views.over(offset, to).map(move |(o, a, l)| {
+            let (lo, hi) = (o.max(offset), (o + l as u64).min(to));
+            a + (lo - o) as usize..a + (hi - o) as usize
+        }))
+    }
+
+    pub fn aliases(&self, range: Range<usize>) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        for row in self.rows_over(range) {
+            if let Source::Store { store, offset } = row.source
+                && let Ok(views) = self.views(store, offset, row.range.len())
+            {
+                out.extend(views.filter(|v| !row.range.contains(&v.start)));
+            }
+        }
+        out
     }
 
     pub fn shown_bytes(&self, store: Store) -> Result<usize, Refused> {
@@ -340,11 +352,47 @@ impl Table {
         }
     }
 
+    fn store_change(&self, at: usize) -> u64 {
+        let (_, &generation) = self.store_changes.range(..=at).next_back().expect("inside a reservation");
+        generation
+    }
+
+    pub(super) fn cut_store_change(&mut self, at: usize) {
+        self.store_changes.insert(at, self.store_change(at));
+    }
+
+    /// The longest prefix either entirely newer than the snapshot or entirely unchanged.
+    pub(in crate::mem) fn store_span(
+        &self,
+        at: usize,
+        end: usize,
+        snapshot: Option<u64>,
+    ) -> (usize, bool) {
+        let Some(snapshot) = snapshot.filter(|&s| s != Self::store_generation()) else {
+            return (end, false);
+        };
+        let changed = self.store_change(at) > snapshot;
+        let stop = self
+            .store_changes
+            .range(at + 1..end)
+            .find(|&(_, &generation)| (generation > snapshot) != changed)
+            .map_or(end, |(&start, _)| start);
+        (stop, changed)
+    }
+
     fn record(&mut self, range: &std::ops::Range<usize>, run: Run) -> Result<(), Refused> {
+        let generation = Self::store_generation() + 1;
         for part in self.covering(range)? {
             let (start, end) = (range.start.max(part.start), range.end.min(part.end));
             let source = run.source.skip(start - range.start);
             self.set(start, end, Run { source, ..run }, &part);
+            if end < part.end {
+                self.cut_store_change(end);
+            }
+            self.store_changes
+                .extract_if(start + 1..end, |_, _| true)
+                .for_each(drop);
+            self.store_changes.insert(start, generation);
             if run.state == State::Committed
                 && let Some(watch) = self.watch_at(part.start)
             {
@@ -353,7 +401,7 @@ impl Table {
                 }
             }
         }
-        STORE_GENERATION.fetch_add(1, Ordering::Release);
+        STORE_GENERATION.store(generation, Ordering::Release);
         Ok(())
     }
 

@@ -210,7 +210,7 @@ unsafe extern "win64" fn heap(dev: Obj, desc: *const u32, _: usize, out: *mut Ob
         return FAIL;
     }
     let o = make(methods!(9: start, 10: start), dev);
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     let base = data.views.len();
     data.views.resize(base + n, 0);
     unsafe {
@@ -291,7 +291,7 @@ unsafe extern "win64" fn resource(
     if !matches!(d.dimension, 1 | 3) || d.width > u32::MAX as u64 || d.mips != 1 {
         return FAIL;
     }
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     let index = data.tensors.len();
     data.tensors.push(Tensor {
         size: [d.width as u32, d.height],
@@ -327,7 +327,7 @@ unsafe extern "win64" fn placeholder(dev: Obj, _: usize, _: usize, out: *mut Obj
     0
 }
 unsafe extern "win64" fn view(dev: Obj, res: Obj, _: *const u32, dest: usize) {
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     if let Some(slot) = data.views.get_mut(dest) {
         *slot = if res.is_null() {
             0
@@ -342,7 +342,7 @@ unsafe extern "win64" fn writable(o: Obj, res: Obj, _: Obj, d: *const u32, dest:
     unsafe { view(o, res, d, dest) }
 }
 unsafe extern "win64" fn uniform(dev: Obj, a: *const u64, dest: usize) {
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     let address = unsafe { *a };
     if address as u32 != 0 {
         data.failed = true;
@@ -355,7 +355,7 @@ unsafe extern "win64" fn uniform(dev: Obj, a: *const u64, dest: usize) {
     }
 }
 unsafe extern "win64" fn copy_views(dev: Obj, n: u32, d: usize, s: usize, _: u32) {
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     let n = n as usize;
     if d.max(s).saturating_add(n) <= data.views.len() {
         data.views.copy_within(s..s + n, d)
@@ -453,7 +453,7 @@ unsafe extern "win64" fn bind(o: Obj, p: Obj) {
 }
 unsafe extern "win64" fn dispatch(o: Obj, x: u32, y: u32, z: u32) {
     let o = unsafe { &*o };
-    let mut data = o.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(&o.data);
     let Some(kernel) = o.kernel.clone() else {
         data.failed = true;
         return;
@@ -489,7 +489,7 @@ unsafe extern "win64" fn clear(
     _: u32,
     _: usize,
 ) {
-    let mut data = unsafe { (*o).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*o).data });
     if unsafe { *v } != 0 {
         data.failed = true
     } else {
@@ -497,7 +497,7 @@ unsafe extern "win64" fn clear(
     }
 }
 unsafe extern "win64" fn buffer(o: Obj, dst: Obj, d: usize, src: Obj, s: usize, n: usize) {
-    let mut data = unsafe { (*o).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*o).data });
     let bytes = unsafe { &(*src).upload };
     if d != 0 || s.saturating_add(n) > bytes.len() {
         data.failed = true;
@@ -518,7 +518,7 @@ unsafe extern "win64" fn texture(
     s: *const Obj,
     _: usize,
 ) {
-    let mut data = unsafe { (*o).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*o).data });
     let Some(target) = data.tensors.get_mut(unsafe { (**d).index }) else {
         data.failed = true;
         return;
@@ -658,7 +658,7 @@ impl Model {
             null_mut(),
         );
         {
-            let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+            let mut data = lock(unsafe { &(*dev).data });
             data.views.push(0);
             data.tensors.resize_with(8, Tensor::default);
         }
@@ -759,7 +759,7 @@ impl Model {
         }
     }
     pub fn recycle(&mut self, mut ops: Vec<Op>) {
-        let mut data = unsafe { (*self.device).data.lock() }.unwrap_or_else(|e| e.into_inner());
+        let mut data = lock(unsafe { &(*self.device).data });
         data.recycled
             .extend(ops.drain(..).filter(|op| matches!(op, Op::Run(_))));
         data.ops = ops;
@@ -777,7 +777,7 @@ impl Model {
             reserved: [0; 7],
         };
         let code = unsafe { (self.execute)(self.handle, self.list, &args) };
-        let mut data = unsafe { (*self.device).data.lock() }.unwrap_or_else(|e| e.into_inner());
+        let mut data = lock(unsafe { &(*self.device).data });
         if code != 0 || data.failed || data.ops.is_empty() {
             return Err(format!("XeFG: invalid dispatch ({code})"));
         }

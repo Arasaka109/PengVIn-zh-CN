@@ -253,6 +253,7 @@ export global App {
     in-out property <string> message;
     // A change that replaces others waits under this question for Apply or Cancel.
     in property <string> confirm;
+    in property <string> confirm-action;
     callback accept-confirm();
     callback cancel-confirm();
     in property <[string]> groups;
@@ -4129,7 +4130,7 @@ export component AppWindow inherits Window {
             icon: "alert"; tone: Ink.accent; detail: App.confirm;
             HorizontalLayout {
                 alignment: end; spacing: Ink.space-2;
-                VerticalLayout { alignment: center; PrimaryButton { label: "Apply"; target-height: Ink.control-height; nudge: false; activate => { App.accept-confirm(); } } }
+                VerticalLayout { alignment: center; PrimaryButton { label: App.confirm-action; target-height: Ink.control-height; nudge: false; activate => { App.accept-confirm(); } } }
                 VerticalLayout { alignment: center; Action { label: "Cancel"; activate => { App.cancel-confirm(); } } }
             }
         }

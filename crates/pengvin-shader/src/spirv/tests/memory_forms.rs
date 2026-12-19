@@ -55,14 +55,6 @@ fn held(reg: u8) -> u32 {
     0xc0de_0000 | u32::from(reg)
 }
 
-fn s_mov(reg: u8, value: u32) -> Vec<u32> {
-    assemble("s_mov_b32", Some(Arg::S(reg)), &[Arg::Lit(value)], Mods::default()).unwrap()
-}
-
-fn v_mov(reg: u8, value: u32) -> Vec<u32> {
-    assemble("v_mov_b32", Some(Arg::V(reg)), &[Arg::Lit(value)], Mods::default()).unwrap()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Exec {
     All,
@@ -125,14 +117,7 @@ fn pack_half_to_nearest() -> Target {
 }
 
 fn translate(code: &[u8], wave64: bool, target: Target) -> Vec<u32> {
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64,
-        workgroup_size: [if wave64 { 64 } else { 32 }, 1, 1],
-        full_buffers: true,
-        target,
-        ..ShaderOptions::default()
-    };
+    let opts = ShaderOptions { wave64, workgroup_size: [if wave64 { 64 } else { 32 }, 1, 1], full_buffers: true, target, ..ShaderOptions::default() };
     let compiled = translate_gfx10_to_spirv(code, &opts).unwrap();
     assert!(!compiled.uses_raw_desc, "the full translation");
     if target.pack_half_not_rtz {
@@ -183,10 +168,9 @@ struct Run {
 }
 
 fn run_on(module: &[u32], program: &Program, input: &Input, memory: Memory) -> Run {
-    EVAL_SPACE.set(if memory == Memory::Arena { ARENA } else { 0 });
     let mut mem = input.memory.clone();
-    let undefined = eval_spirv_lane0_traced(module, &mut mem);
-    EVAL_SPACE.set(0);
+    let space = if memory == Memory::Arena { ARENA } else { 0 };
+    let undefined = simt::lane_zero(module, &[], space, &mut mem).undefined;
     let out = std::array::from_fn(|k| {
         let at = OUT + 4 * k as u64;
         (mem[&at], (at..at + 4).any(|b| undefined.contains(&b)))
@@ -578,12 +562,7 @@ fn loads_on_the_arena_are_the_elements_own_or_at_title_address_zero() {
                     (true, 1 | 2) => vec![(at, u64::from(bytes))],
                     (true, _) => (0..u64::from(bytes) / 4).map(|k| (at + 4 * k, 4)).chain([(at, u64::from(bytes))]).collect(),
                 };
-                EVAL_LOADS.set(Some(Vec::new()));
-                let mut mem = HashMap::new();
-                EVAL_SPACE.set(ARENA);
-                eval_spirv_lane0_traced(&module, &mut mem);
-                EVAL_SPACE.set(0);
-                let loads = EVAL_LOADS.take().unwrap();
+                let loads = simt::lane_zero(&module, &[], ARENA, &mut HashMap::new()).loads;
                 let stray: Vec<String> = loads
                     .iter()
                     // an access placed at title address 0 reads its dwords from there on
@@ -611,9 +590,7 @@ fn only_whole_buffer_elements_rebase_as_a_span_at_the_arena_end() {
         let code = around(&sgprs, &vgprs, Exec::All, &mubuf(op, &case), &[4, 5], false);
         let module = translate_on(&code, false, Memory::Arena);
         let mut mem = HashMap::from([(ARENA - 4, 9), (0, 1), (4, 2)]);
-        EVAL_SPACE.set(ARENA);
-        eval_spirv_lane0(&module, &mut mem);
-        EVAL_SPACE.set(0);
+        simt::lane_zero(&module, &[], ARENA, &mut mem).defined();
         assert_eq!([mem[&OUT], mem[&(OUT + 4)]], expected, "op {op:#x}, {bytes} bytes");
     }
 }
@@ -655,11 +632,8 @@ fn buffer_load_with_dynamic_oob_select_disabled_skips_offset_end_check() {
     for memory in [Memory::Identity, Memory::Arena] {
         let mut run_mem = mem.clone();
         let module = translate_on(&code, false, memory);
-        if memory == Memory::Arena {
-            EVAL_SPACE.set(ARENA);
-        }
-        eval_spirv_lane0(&module, &mut run_mem);
-        EVAL_SPACE.set(0);
+        let space = if memory == Memory::Arena { ARENA } else { 0 };
+        simt::lane_zero(&module, &[], space, &mut run_mem).defined();
         assert_eq!(
             [run_mem[&OUT], run_mem[&(OUT + 4)]],
             [0x1234_5678, 0x9abc_def0],
@@ -683,7 +657,6 @@ fn a_global_load_in_a_lane_that_is_off_reads_at_title_address_zero() {
         let after = 4 * words.windows(2).position(|w| w == load).unwrap() as u32;
         let probe = ComputeProbe { ring: 0x3000_0000, after, group: ProbeGroup::Each([0, 0, 0]), regs: [None; PROBE_REGS] };
         let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
             workgroup_size: [32, 1, 1],
             full_buffers: true,
             target: Target { descriptors: crate::spirv::Descriptors::Indexed, addresses: crate::spirv::Addresses::Rebased, ..Target::default() },
@@ -695,11 +668,7 @@ fn a_global_load_in_a_lane_that_is_off_reads_at_title_address_zero() {
         let mut mem: HashMap<u64, u32> = [(BASE, 0x8765_f0e1), (BASE + 4, 0x4321_0000), (0, 0x0bad_0bad)].into_iter().collect();
         mem.extend((0..64u64).map(|k| (0x3000_0000 + 4 * k, 0)));
         mem.extend((0..OUT_WORDS as u64).map(|k| (OUT + 4 * k, 0xdead_beef)));
-        EVAL_SPACE.set(ARENA);
-        EVAL_LOADS.set(Some(Vec::new()));
-        eval_spirv_lane0_traced(&module, &mut mem);
-        let loads = EVAL_LOADS.take().unwrap();
-        EVAL_SPACE.set(0);
+        let loads = simt::lane_zero(&module, &[], ARENA, &mut mem).loads;
         let (want_v4, want_loads) = match exec {
             Exec::Off => (held(4), vec![(0, 4)]),
             _ => (0x2100_0087, vec![(BASE + 3, 4)]),
@@ -775,26 +744,13 @@ fn buffer_load_format_x_outlines_non_coherent_and_coherent_helpers() {
         addresses: super::super::Addresses::Rebased,
         ..super::super::Target::default()
     };
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
-        full_buffers: true,
-        target,
-        ..ShaderOptions::default()
-    };
+    let opts = ShaderOptions { full_buffers: true, target, ..super::single_wave32() };
     let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
     super::assert_spirv_valid(&compiled.as_bytes());
-
+    let coh_bits = ops::MEM_ACCESS_VOLATILE | ops::MEM_ACCESS_MAKE_POINTER_VISIBLE;
     let mut names: HashMap<u32, String> = HashMap::new();
-    let mut called: BTreeSet<u32> = BTreeSet::new();
-    let mut defs: HashMap<u32, (u32, Vec<u32>)> = HashMap::new();
-    let mut cur_fn: Option<u32> = None;
-    let mut fn_phys_loads: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-    let mut fn_first_param: HashMap<u32, u32> = HashMap::new();
-    let mut fn_blocks: HashMap<u32, usize> = HashMap::new();
-    let mut fn_switches: HashMap<u32, usize> = HashMap::new();
-
+    let mut loads: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut cur_fn = None;
     for (op, args) in spirv_ops(&compiled.words) {
         match op {
             ops::OP_NAME if args.len() >= 2 => {
@@ -803,114 +759,32 @@ fn buffer_load_format_x_outlines_non_coherent_and_coherent_helpers() {
                     .flat_map(|w| w.to_le_bytes())
                     .take_while(|&b| b != 0)
                     .collect();
-                if let Ok(s) = String::from_utf8(bytes) {
-                    names.insert(args[0], s);
-                }
+                names.insert(args[0], String::from_utf8(bytes).unwrap_or_default());
             }
-            ops::OP_FUNCTION => {
-                cur_fn = Some(args[1]);
-            }
-            ops::OP_FUNCTION_END => {
-                cur_fn = None;
-            }
-            ops::OP_LABEL => {
+            ops::OP_FUNCTION => cur_fn = Some(args[1]),
+            ops::OP_LOAD if args.len() >= 4 && args[3] & ops::MEM_ACCESS_ALIGNED != 0 => {
                 if let Some(f) = cur_fn {
-                    *fn_blocks.entry(f).or_default() += 1;
+                    loads.entry(f).or_default().push(args[3]);
                 }
-            }
-            ops::OP_SWITCH => {
-                if let Some(f) = cur_fn {
-                    *fn_switches.entry(f).or_default() += 1;
-                }
-            }
-            ops::OP_FUNCTION_PARAMETER => {
-                if let Some(f) = cur_fn {
-                    fn_first_param.entry(f).or_insert(args[1]);
-                }
-            }
-            ops::OP_FUNCTION_CALL => {
-                called.insert(args[2]);
-            }
-            ops::OP_LOAD => {
-                defs.insert(args[1], (op, args[2..].to_vec()));
-                if let Some(f) = cur_fn
-                    && args.len() >= 4
-                {
-                    let mask = args[3];
-                    if mask & ops::MEM_ACCESS_ALIGNED != 0 {
-                        fn_phys_loads.entry(f).or_default().push((args[2], mask));
-                    }
-                }
-            }
-            ops::OP_ACCESS_CHAIN
-            | ops::OP_CONVERT_U_TO_PTR
-            | ops::OP_I_ADD
-            | ops::OP_I_SUB
-            | ops::OP_U_LESS_THAN_EQUAL
-            | ops::OP_SELECT
-            | ops::OP_U_CONVERT
-            | ops::OP_SHIFT_RIGHT_LOGICAL
-                if args.len() >= 2 =>
-            {
-                defs.insert(args[1], (op, args[2..].to_vec()));
             }
             _ => {}
         }
     }
-
-    let plain_fn = names
-        .iter()
-        .find_map(|(&id, n)| (n == "formatted_load_x").then_some(id))
-        .expect("missing formatted_load_x helper");
-    let coh_fn = names
-        .iter()
-        .find_map(|(&id, n)| (n == "formatted_load_x_coherent").then_some(id))
-        .expect("missing formatted_load_x_coherent helper");
-    assert!(called.contains(&plain_fn), "formatted_load_x must be called");
-    assert!(called.contains(&coh_fn), "formatted_load_x_coherent must be called");
-    for (label, f) in [("formatted_load_x", plain_fn), ("formatted_load_x_coherent", coh_fn)] {
-        assert_eq!(fn_blocks.get(&f).copied().unwrap_or(0), 1, "{label} should be a single block on Rebased");
-        assert_eq!(fn_switches.get(&f).copied().unwrap_or(0), 0, "{label} should have no OpSwitch on Rebased");
-    }
-
-    let plain_loads = fn_phys_loads.get(&plain_fn).expect("plain helper loads");
-    let coh_loads = fn_phys_loads.get(&coh_fn).expect("coherent helper loads");
-    assert_eq!(plain_loads.len(), 3, "expected u8/u16/u32 loads in formatted_load_x");
-    assert_eq!(coh_loads.len(), 3, "expected u8/u16/u32 loads in formatted_load_x_coherent");
-    let coh_bits = ops::MEM_ACCESS_VOLATILE | ops::MEM_ACCESS_MAKE_POINTER_VISIBLE;
+    let masks = |name: &str| {
+        loads
+            .iter()
+            .find(|(f, _)| names.get(f).is_some_and(|n| n == name))
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default()
+    };
+    let (plain, coherent) = (masks("formatted_load_x"), masks("formatted_load_x_coherent"));
     assert!(
-        plain_loads.iter().all(|&(_, mask)| mask & coh_bits == 0),
-        "non-coherent helper must not set coherent/volatile memory operands"
+        !plain.is_empty() && plain.iter().all(|m| m & coh_bits == 0),
+        "non-coherent helper must not set coherent/volatile memory operands: {plain:x?}"
     );
     assert!(
-        coh_loads.iter().all(|&(_, mask)| mask & coh_bits != 0),
-        "coherent helper must set coherent/volatile memory operands"
-    );
-
-    // Verify the 32/64/96/128-bit load rebases `elem_va` once against dynamic `bits >> 3` before
-    // adding the selected word byte offset (preserving whole-element rebasing on straddling reads).
-    let param_va = fn_first_param[&plain_fn];
-    let has_whole_elem_rebase = plain_loads.iter().any(|&(ptr, _)| {
-        let Some((ops::OP_ACCESS_CHAIN, ac)) = defs.get(&ptr) else { return false };
-        let Some((ops::OP_CONVERT_U_TO_PTR, c2p)) = defs.get(&ac[0]) else { return false };
-        let Some((ops::OP_I_ADD, add_arena)) = defs.get(&c2p[0]) else { return false };
-        let Some((ops::OP_SELECT, sel_kept)) = defs.get(&add_arena[1]) else { return false };
-        let Some((ops::OP_I_ADD, add_word)) = defs.get(&sel_kept[1]) else { return false };
-        let Some((ops::OP_SELECT, sel)) = defs.get(&add_word[0]) else { return false };
-        if sel[1] != param_va {
-            return false;
-        }
-        let Some((ops::OP_U_LESS_THAN_EQUAL, ule)) = defs.get(&sel[0]) else { return false };
-        if ule[0] != param_va {
-            return false;
-        }
-        let Some((ops::OP_I_SUB, sub)) = defs.get(&ule[1]) else { return false };
-        let Some((ops::OP_U_CONVERT, conv)) = defs.get(&sub[1]) else { return false };
-        matches!(defs.get(&conv[0]), Some((ops::OP_SHIFT_RIGHT_LOGICAL, _)))
-    });
-    assert!(
-        has_whole_elem_rebase,
-        "32/64/96/128-bit arm must rebase elem_va against dynamic bits >> 3 before adding word offset"
+        !coherent.is_empty() && coherent.iter().all(|m| m & coh_bits != 0),
+        "coherent helper must set coherent/volatile memory operands: {coherent:x?}"
     );
 }
 

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use pengvin_core::diagnostics::perf::{Clip, ClipPhase, Incident, IncidentKind, Phase};
 use pengvin_core::diagnostics::{Environment, TEXT_LIMIT, TeamReply};
-use pengvin_core::logging::{Level, Line};
+use crate::logging::{Level, Line};
 use pengvin_gui::slint::{self, ComponentHandle, SharedString};
 use pengvin_gui::{Cover, DataRow, LocalFile, Note, Offer, Page, ReportItem, Reports};
 

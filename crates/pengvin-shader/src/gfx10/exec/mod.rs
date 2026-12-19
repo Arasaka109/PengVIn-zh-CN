@@ -7,7 +7,7 @@ pub(crate) use valu::writes_half;
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::{Fields, Instruction, NULL, Operand, decode};
+use super::{Encoding, Fields, Flow, Instruction, NULL, Operand, decode, flow};
 use crate::ShaderError;
 
 pub const APPROX: u8 = 1;
@@ -15,9 +15,7 @@ pub const OPAQUE: u8 = 2;
 pub const NAN: u8 = 4;
 pub const PCREL: u8 = 8;
 
-pub const VCC: u8 = 106;
-pub const M0: u8 = 124;
-pub const EXEC: u8 = 126;
+pub use super::fields::{EXEC, M0, VCC};
 pub use crate::native::FLOAT_MODE;
 
 const ORIGIN_S: u64 = 1 << 62;
@@ -255,6 +253,12 @@ impl Wave {
         u64::from(self.s[usize::from(EXEC)])
             | if wave64 { u64::from(self.s[usize::from(EXEC) + 1]) << 32 } else { 0 }
     }
+
+    pub(crate) fn put_v(&mut self, reg: usize, lane: usize, v: u32, t: u8, o: u64) {
+        self.v[reg][lane] = v;
+        self.vt[reg][lane] = t;
+        self.vo[reg][lane] = o;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +398,36 @@ pub(crate) fn address(t: u8) -> u8 {
     plain(t) & !PCREL
 }
 
+pub(crate) fn into_half(old: u32, value: u32, high: bool) -> u32 {
+    if high { old & 0xFFFF | value << 16 } else { old & 0xFFFF_0000 | value & 0xFFFF }
+}
+
+pub(crate) fn regs(ops: &[Operand]) -> impl Iterator<Item = u8> {
+    ops.iter().flat_map(|op| {
+        let (reg, n) = match *op {
+            Operand::Vector { reg, dwords } => (reg, dwords),
+            _ => (0, 0),
+        };
+        (0..n).map(move |k| reg.wrapping_add(k))
+    })
+}
+
+fn logic(op: &str, p: u64, q: u64) -> Option<u64> {
+    Some(match op {
+        "and" => p & q,
+        "or" => p | q,
+        "xor" => p ^ q,
+        "andn2" => p & !q,
+        "orn2" => p | !q,
+        "nand" => !(p & q),
+        "nor" => !(p | q),
+        "xnor" => !(p ^ q),
+        "andn1" => !p & q,
+        "orn1" => !p | q,
+        _ => return None,
+    })
+}
+
 /// A loop's head, an instruction inside the loop's instructions `from..=to`. A wave that reaches
 /// it without having run an instruction outside those since it last did takes another turn;
 /// otherwise it enters the loop again.
@@ -424,10 +458,10 @@ impl Program {
             .insts
             .iter()
             .enumerate()
-            .filter(|(_, inst)| inst.name().is_some_and(|n| n == "s_branch" || n.starts_with("s_cbranch")))
             .filter_map(|(i, inst)| {
-                let imm = (inst.words[0] & 0xFFFF) as u16 as i16;
-                let target = (inst.offset as i64 + 4 + 4 * i64::from(imm)) as usize;
+                let (Encoding::Sopp, Ok(Flow::Jump(target) | Flow::Branch(target))) = (inst.encoding, flow(inst, inst.offset + 4, usize::MAX)) else {
+                    return None;
+                };
                 let t = self.index(target)?;
                 (t <= i).then_some((t, i))
             })
@@ -571,6 +605,48 @@ impl<'a> Machine<'a> {
         plain(self.wave.st[usize::from(EXEC)] | self.wave.st[usize::from(EXEC) + 1]) | self.wave.ctl
     }
 
+    pub(crate) fn active(&self) -> impl Iterator<Item = usize> + use<> {
+        let exec = self.exec();
+        (0..self.lanes()).filter(move |l| exec >> l & 1 == 1)
+    }
+
+    pub(crate) fn vgpr(&self, reg: u8, lane: usize) -> Val {
+        let r = usize::from(reg);
+        Val { v: u64::from(self.wave.v[r][lane]), t: self.wave.vt[r][lane], o: self.wave.vo[r][lane] }
+    }
+
+    pub(crate) fn vgprs(&self, reg: u8, lane: usize, wide: bool) -> Val {
+        let lo = self.vgpr(reg, lane);
+        if !wide {
+            return lo;
+        }
+        let hi = self.vgpr(reg.wrapping_add(1), lane);
+        Val { v: lo.v | hi.v << 32, t: lo.t | hi.t, o: 0 }
+    }
+
+    pub(crate) fn set_v(&mut self, reg: u8, lane: usize, v: u32, t: u8, o: u64) {
+        let t = t | self.exec_t();
+        self.write_v(reg, lane, v, t, o);
+    }
+
+    pub(crate) fn write_v(&mut self, reg: u8, lane: usize, v: u32, t: u8, o: u64) {
+        let shared = self.program.shared_vgpr(reg);
+        for lane in [lane, lane ^ 32].into_iter().take(1 + usize::from(shared)) {
+            self.wave.put_v(usize::from(reg), lane, v, t, o);
+        }
+    }
+
+    pub(crate) fn set_v64(&mut self, reg: u8, lane: usize, v: u64, t: u8, wide: bool) {
+        self.set_v(reg, lane, v as u32, t, 0);
+        if wide {
+            self.set_v(reg.wrapping_add(1), lane, (v >> 32) as u32, t, 0);
+        }
+    }
+
+    pub(crate) fn sgprs4(&self, code: u8) -> [Val; 4] {
+        std::array::from_fn(|k| self.get_s(code.saturating_add(k as u8)))
+    }
+
     pub(crate) fn unsupported<T>(&self, inst: &Instruction, what: &str) -> Result<T, Trap> {
         Err(Trap::Unsupported { offset: inst.offset, what: what.to_string() })
     }
@@ -597,53 +673,43 @@ impl<'a> Machine<'a> {
     }
 
     pub(crate) fn mask(&self, code: u8) -> Val {
-        let lo = self.get_s(code);
-        if self.program.wave64 {
-            let hi = self.get_s(code + 1);
-            Val { v: lo.v | hi.v << 32, t: lo.t | hi.t, o: 0 }
-        } else {
-            Val { o: 0, ..lo }
-        }
+        let dwords = 1 + u8::from(self.program.wave64);
+        Val { o: 0, ..self.scalar64(&Operand::Scalar { code, dwords }, false) }
     }
 
     pub(crate) fn set_mask(&mut self, code: u8, v: u64, t: u8) {
-        self.set_s(code, v as u32, t, 0);
-        if self.program.wave64 {
-            self.set_s(code.saturating_add(1), (v >> 32) as u32, t, 0);
+        self.set_wide(code, v, t, [0; 2], self.program.wave64);
+    }
+
+    fn set_wide(&mut self, code: u8, v: u64, t: u8, o: [u64; 2], wide: bool) {
+        self.set_s(code, v as u32, t, o[0]);
+        if wide {
+            self.set_s(code.saturating_add(1), (v >> 32) as u32, t, o[1]);
+        }
+    }
+
+    fn result(&mut self, code: u8, v: u64, t: u8, wide: bool, scc: bool) {
+        self.set_wide(code, v, t, [0; 2], wide);
+        if scc {
+            self.set_scc(v != 0, t);
         }
     }
 
     fn constant(&self, c: u8, wide: bool) -> Val {
-        let float = |f: f64| {
-            if wide { f.to_bits() } else { u64::from((f as f32).to_bits()) }
-        };
         let v = match c {
-            128..=192 => u64::from(c) - 128,
-            193..=208 => {
-                let n = 192 - i64::from(c);
-                if wide { n as u64 } else { u64::from(n as u32) }
-            }
-            240 => float(0.5),
-            241 => float(-0.5),
-            242 => float(1.0),
-            243 => float(-1.0),
-            244 => float(2.0),
-            245 => float(-2.0),
-            246 => float(4.0),
-            247 => float(-4.0),
-            248 => {
-                if wide {
-                    0x3fc4_5f30_6dc9_c882
-                } else {
-                    0x3E22_F983
-                }
-            }
             251 => return Val { v: u64::from(self.mask(VCC).v == 0), t: plain(self.mask(VCC).t), o: 0 },
             252 => return Val { v: u64::from(self.exec() == 0), t: self.exec_t(), o: 0 },
             253 => return Val { v: u64::from(self.wave.scc), t: self.wave.scc_t, o: 0 },
-            _ => 0,
+            _ => super::fields::inline(c, if wide { 64 } else { 32 }).unwrap_or(0),
         };
         Val { v, t: 0, o: 0 }
+    }
+
+    fn dword(&self, op: &Operand, k: u8, whole: Val, wide: bool) -> Val {
+        match *op {
+            Operand::Scalar { code, dwords } if !wide || dwords >= 2 => self.get_s(code.saturating_add(k)),
+            _ => Val { v: whole.v >> (32 * k) & 0xFFFF_FFFF, t: whole.t, o: 0 },
+        }
     }
 
     pub(crate) fn scalar(&self, op: &Operand) -> Val {
@@ -682,11 +748,6 @@ impl<'a> Machine<'a> {
     fn set_pc(&mut self, code: u8, pc: u64) {
         self.set_s(code, pc as u32, 0, 0);
         self.set_s(code.saturating_add(1), (pc >> 32) as u32, PCREL, 0);
-    }
-
-    fn set_s64(&mut self, code: u8, v: u64, t: u8) {
-        self.set_s(code, v as u32, t, 0);
-        self.set_s(code.saturating_add(1), (v >> 32) as u32, t, 0);
     }
 
     fn set_scc(&mut self, v: bool, t: u8) {
@@ -773,47 +834,18 @@ impl<'a> Machine<'a> {
             return self.unsupported(inst, "an unknown opcode");
         };
         match fields {
-            Fields::Sop { dst, src, imm } => self.sop(inst, name, *dst, src, *imm),
-            Fields::Sopp { imm } => self.sopp(inst, name, *imm),
-            Fields::Smem { data, base, offset, soffset, .. } => {
-                self.smem(inst, name, *data, *base, *offset, *soffset)?;
-                Ok(Next::Fall)
-            }
-            Fields::Valu(v) => {
-                self.valu(inst, name, v)?;
-                Ok(Next::Fall)
-            }
-            Fields::Vintrp { dst, src, attr } => {
-                self.vintrp(name, *dst, *src, *attr);
-                Ok(Next::Fall)
-            }
-            Fields::Ds { dst, addr, data, offset0, offset1, gds } => {
-                self.ds(inst, name, *dst, *addr, data, *offset0, *offset1, *gds)?;
-                Ok(Next::Fall)
-            }
-            Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, .. } => {
-                self.buffer(inst, name, *data, *addr, *rsrc, *soffset, *offset, *offen, *idxen, *format, *lds)?;
-                Ok(Next::Fall)
-            }
-            Fields::Image { data, addr, rsrc, sampler, dmask, a16, dim, d16, .. } => {
-                if name.contains("_bvh") && self.host.executes_images() {
-                    self.intersect(inst, name, *data, addr, *rsrc, *a16)?;
-                } else if self.host.holds_images() {
-                    self.texels(inst, name, *data, addr, *rsrc, *dmask, *dim, *a16, *d16)?;
-                } else {
-                    self.image(inst, name, *data, addr, *rsrc, *sampler, *dmask);
-                }
-                Ok(Next::Fall)
-            }
-            Fields::Flat { dst, addr, data, saddr, offset, lds, .. } => {
-                self.flat(inst, name, *dst, *addr, *data, *saddr, *offset, *lds)?;
-                Ok(Next::Fall)
-            }
-            Fields::Exp { target, src, compr, done, .. } => {
-                self.export(*target, src, *compr, *done);
-                Ok(Next::Fall)
-            }
+            Fields::Sop { dst, src, imm } => return self.sop(inst, name, *dst, src, *imm),
+            Fields::Sopp { imm } => return self.sopp(inst, name, *imm),
+            Fields::Valu(v) => self.valu(inst, name, v)?,
+            Fields::Vintrp { dst, src, attr } => self.vintrp(name, *dst, *src, *attr),
+            Fields::Exp { target, src, compr, done, .. } => self.export(*target, src, *compr, *done),
+            Fields::Smem { .. } => self.smem(inst, name, fields)?,
+            Fields::Ds { .. } => self.ds(inst, name, fields)?,
+            Fields::Buffer { .. } => self.buffer(inst, name, fields)?,
+            Fields::Image { .. } => self.image(inst, name, fields)?,
+            Fields::Flat { .. } => self.flat(inst, name, fields)?,
         }
+        Ok(Next::Fall)
     }
 
     fn sop(&mut self, inst: &Instruction, name: &str, dst: Option<Operand>, src: &[Operand], imm: Option<u16>) -> Result<Next, Trap> {
@@ -823,8 +855,6 @@ impl<'a> Machine<'a> {
         };
         let s0 = src.first().copied().unwrap_or(Operand::Const(128));
         let s1 = src.get(1).copied().unwrap_or(Operand::Const(128));
-        let wide = name.ends_with("64");
-        let signed = name.ends_with("i64");
         let a = self.scalar(&s0);
         let b = self.scalar(&s1);
         let t = plain(a.t | b.t);
@@ -835,13 +865,14 @@ impl<'a> Machine<'a> {
 
         if let Some(imm) = imm {
             let simm = i32::from(imm as i16) as u32;
-            let zimm = u32::from(imm);
-            let cur = self.get_s(match src.first() {
-                Some(Operand::Scalar { code, .. }) => *code,
-                _ => d,
-            });
-            let cv = cur.v as u32;
-            let ct = plain(cur.t);
+            if let Some((op, ty)) = name.strip_prefix("s_cmpk_").and_then(|n| n.rsplit_once('_')) {
+                let hit = if ty == "i32" { valu::cmp_i(op, x as i32, simm as i32) } else { valu::cmp_i(op, x, u32::from(imm)) };
+                let Some(hit) = hit else {
+                    return self.unsupported(inst, name);
+                };
+                self.set_scc(hit, t);
+                return Ok(Next::Fall);
+            }
             match name {
                 "s_movk_i32" => self.set_s(d, simm, 0, 0),
                 "s_cmovk_i32" => {
@@ -862,27 +893,14 @@ impl<'a> Machine<'a> {
                     let old = self.get_s(d);
                     self.set_s(d, (old.v as u32).wrapping_mul(simm), plain(old.t), 0);
                 }
-                "s_cmpk_eq_i32" => self.set_scc(cv == simm, ct),
-                "s_cmpk_lg_i32" => self.set_scc(cv != simm, ct),
-                "s_cmpk_gt_i32" => self.set_scc((cv as i32) > simm as i32, ct),
-                "s_cmpk_ge_i32" => self.set_scc((cv as i32) >= simm as i32, ct),
-                "s_cmpk_lt_i32" => self.set_scc((cv as i32) < simm as i32, ct),
-                "s_cmpk_le_i32" => self.set_scc((cv as i32) <= simm as i32, ct),
-                "s_cmpk_eq_u32" => self.set_scc(cv == zimm, ct),
-                "s_cmpk_lg_u32" => self.set_scc(cv != zimm, ct),
-                "s_cmpk_gt_u32" => self.set_scc(cv > zimm, ct),
-                "s_cmpk_ge_u32" => self.set_scc(cv >= zimm, ct),
-                "s_cmpk_lt_u32" => self.set_scc(cv < zimm, ct),
-                "s_cmpk_le_u32" => self.set_scc(cv <= zimm, ct),
                 "s_call_b64" => {
                     self.set_pc(d, pc);
                     return Ok(Next::Goto(pc.wrapping_add((4 * i64::from(imm as i16)) as u64)));
                 }
                 "s_setreg_imm32_b32" | "s_setreg_b32" => {
-                    let value = if name == "s_setreg_b32" { cv } else { inst.words.get(1).copied().unwrap_or(0) };
                     let (id, at, size) = (imm & 0x3F, u32::from(imm >> 6 & 0x1F), u32::from(imm >> 11) + 1);
                     if id == 1 {
-                        self.set_mode(inst, at, size, value)?;
+                        self.set_mode(inst, at, size, x)?;
                     }
                 }
                 "s_getreg_b32" => self.set_s(d, 0, OPAQUE, 0),
@@ -892,366 +910,150 @@ impl<'a> Machine<'a> {
             return Ok(Next::Fall);
         }
 
-        if wide || matches!(name, "s_bitreplicate_b64_b32" | "s_bcnt1_i32_b64" | "s_bcnt0_i32_b64" | "s_ff1_i32_b64" | "s_ff0_i32_b64" | "s_flbit_i32_b64" | "s_flbit_i32_i64" | "s_cmp_eq_u64" | "s_cmp_lg_u64") {
-            let a64 = self.scalar64(&s0, signed);
-            let b64 = self.scalar64(&s1, signed);
-            let t = plain(a64.t | b64.t);
-            let (x64, y64) = (a64.v, b64.v);
-            let exec = self.exec();
-            let exec_t = self.exec_t();
-            let logic = |op: &str, p: u64, q: u64| -> Option<u64> {
-                Some(match op {
-                    "and" => p & q,
-                    "or" => p | q,
-                    "xor" => p ^ q,
-                    "andn2" => p & !q,
-                    "orn2" => p | !q,
-                    "nand" => !(p & q),
-                    "nor" => !(p | q),
-                    "xnor" => !(p ^ q),
-                    "andn1" => !p & q,
-                    "orn1" => !p | q,
-                    _ => return None,
-                })
-            };
-            let op = name.strip_prefix("s_").unwrap_or(name);
-            if let Some(kind) = op.strip_suffix("_saveexec_b64") {
-                let Some(r) = logic(kind, x64, exec) else {
-                    return self.unsupported(inst, name);
-                };
-                self.set_s64(d, exec, exec_t);
-                self.set_mask(EXEC, r, t | exec_t);
-                self.set_scc(r != 0, t | exec_t);
-                return Ok(Next::Fall);
-            }
-            if let Some(kind) = op.strip_suffix("_wrexec_b64") {
-                let Some(r) = logic(kind, x64, exec) else {
-                    return self.unsupported(inst, name);
-                };
-                self.set_mask(EXEC, r, t | exec_t);
-                self.set_s64(d, r, t | exec_t);
-                self.set_scc(r != 0, t | exec_t);
-                return Ok(Next::Fall);
-            }
-            if let Some(kind) = op.strip_suffix("_b64")
-                && let Some(r) = logic(kind, x64, y64)
-            {
-                let halves = |m: &Self, o: &Operand| match *o {
-                    Operand::Scalar { code, dwords } if dwords >= 2 => [m.get_s(code).o, m.get_s(code.saturating_add(1)).o],
-                    _ => [0, 0],
-                };
-                let (p, q) = (halves(self, &s0), halves(self, &s1));
-                let keep = matches!(kind, "and" | "or" | "andn2");
-                let one = |a: u64, b: u64| if keep && (a == 0) != (b == 0) { a | b } else { 0 };
-                self.set_s(d, r as u32, t, one(p[0], q[0]));
-                self.set_s(d.saturating_add(1), (r >> 32) as u32, t, one(p[1], q[1]));
-                self.set_scc(r != 0, t);
-                return Ok(Next::Fall);
-            }
-            match name {
-                "s_mov_b64" => {
-                    // Both source words are read before either is written: an odd source pair
-                    // may overlap the destination.
-                    let lo = match s0 {
-                        Operand::Scalar { code, .. } => self.get_s(code).o,
-                        _ => 0,
-                    };
-                    let hi = match s0 {
-                        Operand::Scalar { code, dwords } if dwords >= 2 => self.get_s(code.saturating_add(1)),
-                        _ => Val { v: x64 >> 32, t: a64.t, o: 0 },
-                    };
-                    self.set_s(d, x64 as u32, a64.t, lo);
-                    self.set_s(d.saturating_add(1), hi.v as u32, hi.t, hi.o);
-                }
-                "s_cmov_b64" => {
-                    if scc {
-                        self.set_s64(d, x64, t | scc_t);
-                    }
-                }
-                "s_cselect_b64" => {
-                    let pick = if scc { s0 } else { s1 };
-                    let (lo, hi) = match pick {
-                        Operand::Scalar { code, dwords } if dwords >= 2 => (self.get_s(code), self.get_s(code.saturating_add(1))),
-                        _ => {
-                            let v = if scc { a64 } else { b64 };
-                            (Val { v: v.v & 0xFFFF_FFFF, t: v.t, o: 0 }, Val { v: v.v >> 32, t: v.t, o: 0 })
-                        }
-                    };
-                    self.set_s(d, lo.v as u32, lo.t | scc_t, lo.o);
-                    self.set_s(d.saturating_add(1), hi.v as u32, hi.t | scc_t, hi.o);
-                }
-                "s_not_b64" => {
-                    self.set_s64(d, !x64, t);
-                    self.set_scc(!x64 != 0, t);
-                }
-                "s_wqm_b64" => {
-                    let r = num::wqm(x64);
-                    self.set_s64(d, r, t);
-                    self.set_scc(r != 0, t);
-                }
-                "s_brev_b64" => self.set_s64(d, x64.reverse_bits(), t),
-                "s_bcnt1_i32_b64" => {
-                    let r = x64.count_ones();
-                    self.set_s(d, r, t, 0);
-                    self.set_scc(r != 0, t);
-                }
-                "s_bcnt0_i32_b64" => {
-                    let r = x64.count_zeros();
-                    self.set_s(d, r, t, 0);
-                    self.set_scc(r != 0, t);
-                }
-                "s_ff1_i32_b64" => self.set_s(d, if x64 == 0 { u32::MAX } else { x64.trailing_zeros() }, t, 0),
-                "s_ff0_i32_b64" => self.set_s(d, if x64 == u64::MAX { u32::MAX } else { x64.trailing_ones() }, t, 0),
-                "s_flbit_i32_b64" => self.set_s(d, if x64 == 0 { u32::MAX } else { x64.leading_zeros() }, t, 0),
-                "s_flbit_i32_i64" => {
-                    let n = if (x64 as i64) < 0 { x64.leading_ones() } else { x64.leading_zeros() };
-                    self.set_s(d, if n == 64 { u32::MAX } else { n }, t, 0);
-                }
-                "s_bitreplicate_b64_b32" => {
-                    let mut r = 0u64;
-                    for k in 0..32 {
-                        if x >> k & 1 == 1 {
-                            r |= 3 << (2 * k);
-                        }
-                    }
-                    self.set_s64(d, r, t);
-                }
-                "s_lshl_b64" => {
-                    let r = x64 << (y & 63);
-                    self.set_s64(d, r, t);
-                    self.set_scc(r != 0, t);
-                }
-                "s_lshr_b64" => {
-                    let r = x64 >> (y & 63);
-                    self.set_s64(d, r, t);
-                    self.set_scc(r != 0, t);
-                }
-                "s_ashr_i64" => {
-                    let r = ((x64 as i64) >> (y & 63)) as u64;
-                    self.set_s64(d, r, t);
-                    self.set_scc(r != 0, t);
-                }
-                "s_bfm_b64" => {
-                    let r = ((1u64 << (x & 63)) - 1) << (y & 63);
-                    self.set_s64(d, r, t);
-                }
-                "s_bfe_u64" | "s_bfe_i64" => {
-                    let (at, width) = (y & 63, y >> 16 & 0x7F);
-                    let mut r = x64 >> at;
-                    if width == 0 {
-                        r = 0;
-                    } else if width < 64 {
-                        r &= (1 << width) - 1;
-                        if name == "s_bfe_i64" {
-                            r = (((r << (64 - width)) as i64) >> (64 - width)) as u64;
-                        }
-                    }
-                    self.set_s64(d, r, t);
-                    self.set_scc(r != 0, t);
-                }
-                "s_bitset0_b64" => {
-                    let old = self.scalar64(&Operand::Scalar { code: d, dwords: 2 }, false);
-                    self.set_s64(d, old.v & !(1 << (x & 63)), plain(old.t) | t);
-                }
-                "s_bitset1_b64" => {
-                    let old = self.scalar64(&Operand::Scalar { code: d, dwords: 2 }, false);
-                    self.set_s64(d, old.v | 1 << (x & 63), plain(old.t) | t);
-                }
-                "s_bitcmp0_b64" => self.set_scc(x64 >> (y & 63) & 1 == 0, t),
-                "s_bitcmp1_b64" => self.set_scc(x64 >> (y & 63) & 1 == 1, t),
-                "s_cmp_eq_u64" => self.set_scc(x64 == y64, t),
-                "s_cmp_lg_u64" => self.set_scc(x64 != y64, t),
-                "s_getpc_b64" => self.set_pc(d, pc),
-                "s_setpc_b64" => return Ok(Next::Goto(x64)),
-                "s_swappc_b64" => {
-                    self.set_pc(d, pc);
-                    return Ok(Next::Goto(x64));
-                }
-                _ => return self.unsupported(inst, name),
-            }
-            return Ok(Next::Fall);
-        }
-
-        let exec = self.exec() as u32;
-        let exec_t = self.exec_t();
-        let logic = |op: &str, p: u32, q: u32| -> Option<u32> {
-            Some(match op {
-                "and" => p & q,
-                "or" => p | q,
-                "xor" => p ^ q,
-                "andn2" => p & !q,
-                "orn2" => p | !q,
-                "nand" => !(p & q),
-                "nor" => !(p | q),
-                "xnor" => !(p ^ q),
-                "andn1" => !p & q,
-                "orn1" => !p | q,
-                _ => return None,
-            })
+        let wide = name.ends_with("64") || name == "s_bitreplicate_b64_b32";
+        let bits: u32 = if wide { 64 } else { 32 };
+        let mask = u64::MAX >> (64 - bits);
+        let (a, b, t) = if wide {
+            let signed = name.ends_with("i64");
+            let (a, b) = (self.scalar64(&s0, signed), self.scalar64(&s1, signed));
+            (a, b, plain(a.t | b.t))
+        } else {
+            (a, b, t)
         };
-        let op = name.strip_prefix("s_").unwrap_or(name);
-        if let Some(kind) = op.strip_suffix("_saveexec_b32") {
-            let Some(r) = logic(kind, x, exec) else {
+        let (p, q) = (a.v, b.v);
+        let exec = self.exec() & mask;
+        let exec_t = self.exec_t();
+        let stem = name.strip_prefix("s_").and_then(|n| n.strip_suffix(if wide { "_b64" } else { "_b32" })).unwrap_or("");
+        let saves = stem.strip_suffix("_saveexec");
+        if let Some(kind) = saves.or_else(|| stem.strip_suffix("_wrexec")) {
+            let Some(r) = logic(kind, p, exec).map(|r| r & mask) else {
                 return self.unsupported(inst, name);
             };
-            self.set_s(d, exec, exec_t, 0);
-            self.set_s(EXEC, r, t | exec_t, 0);
-            self.set_scc(r != 0, t | exec_t);
+            let rt = t | exec_t;
+            if saves.is_some() {
+                self.set_wide(d, exec, exec_t, [0; 2], wide);
+            }
+            self.set_wide(EXEC, r, rt, [0; 2], wide);
+            if saves.is_none() {
+                self.set_wide(d, r, rt, [0; 2], wide);
+            }
+            self.set_scc(r != 0, rt);
             return Ok(Next::Fall);
         }
-        if let Some(kind) = op.strip_suffix("_wrexec_b32") {
-            let Some(r) = logic(kind, x, exec) else {
-                return self.unsupported(inst, name);
+        if let Some(r) = logic(stem, p, q).map(|r| r & mask) {
+            let keep = matches!(stem, "and" | "or" | "andn2");
+            let o = |k: u8| {
+                let (p, q) = (self.dword(&s0, k, a, wide).o, self.dword(&s1, k, b, wide).o);
+                if keep && (p == 0) != (q == 0) { p | q } else { 0 }
             };
-            self.set_s(EXEC, r, t | exec_t, 0);
-            self.set_s(d, r, t | exec_t, 0);
-            self.set_scc(r != 0, t | exec_t);
-            return Ok(Next::Fall);
-        }
-        if let Some(kind) = op.strip_suffix("_b32")
-            && let Some(r) = logic(kind, x, y)
-        {
-            let o = if matches!(kind, "and" | "or" | "andn2") && (a.o == 0) != (b.o == 0) { a.o | b.o } else { 0 };
-            self.set_s(d, r, t, o);
+            let origins = [o(0), o(1)];
+            self.set_wide(d, r, t, origins, wide);
             self.set_scc(r != 0, t);
             return Ok(Next::Fall);
         }
+        if let Some((op, ty)) = name.strip_prefix("s_cmp_").and_then(|n| n.rsplit_once('_')) {
+            let hit = match ty {
+                "i32" => valu::cmp_i(op, x as i32, y as i32),
+                "u32" => valu::cmp_i(op, x, y),
+                _ => valu::cmp_i(op, p, q),
+            };
+            let Some(hit) = hit else {
+                return self.unsupported(inst, name);
+            };
+            self.set_scc(hit, t);
+            return Ok(Next::Fall);
+        }
+
+        let at = y & (bits - 1);
+        let sext = |v: u64| if wide { v as i64 } else { i64::from(v as u32 as i32) };
         let one = |p: u64, q: u64| if (p == 0) != (q == 0) { p | q } else { 0 };
         match name {
-            "s_mov_b32" => self.set_s(d, x, a.t, a.o),
-            "s_cmov_b32" => {
-                if scc {
-                    self.set_s(d, x, a.t | scc_t, a.o);
+            "s_mov_b32" | "s_mov_b64" => {
+                // Both source words are read before either is written: an odd source pair
+                // may overlap the destination.
+                let (lo, hi) = (self.dword(&s0, 0, a, false), self.dword(&s0, 1, a, true));
+                self.set_s(d, p as u32, a.t, lo.o);
+                if wide {
+                    self.set_s(d.saturating_add(1), hi.v as u32, hi.t, hi.o);
                 }
             }
-            "s_cselect_b32" => {
-                let pick = if scc { a } else { b };
-                self.set_s(d, pick.v as u32, pick.t | scc_t, pick.o);
+            "s_cmov_b32" if scc => self.set_s(d, x, a.t | scc_t, a.o),
+            "s_cmov_b64" if scc => self.set_wide(d, p, t | scc_t, [0; 2], true),
+            "s_cmov_b32" | "s_cmov_b64" => {}
+            "s_cselect_b32" | "s_cselect_b64" => {
+                let (op, whole) = if scc { (s0, a) } else { (s1, b) };
+                let halves = [self.dword(&op, 0, whole, wide), self.dword(&op, 1, whole, wide)];
+                for (k, h) in halves.into_iter().take(1 + usize::from(wide)).enumerate() {
+                    self.set_s(d.saturating_add(k as u8), h.v as u32, h.t | scc_t, h.o);
+                }
             }
-            "s_not_b32" => {
-                self.set_s(d, !x, t, 0);
-                self.set_scc(!x != 0, t);
+            "s_not_b32" | "s_not_b64" => self.result(d, !p & mask, t, wide, true),
+            "s_wqm_b32" | "s_wqm_b64" => self.result(d, num::wqm(p), t, wide, true),
+            "s_brev_b32" | "s_brev_b64" => self.result(d, p.reverse_bits() >> (64 - bits), t, wide, false),
+            "s_bcnt1_i32_b32" | "s_bcnt1_i32_b64" => self.result(d, p.count_ones().into(), t, false, true),
+            "s_bcnt0_i32_b32" | "s_bcnt0_i32_b64" => self.result(d, (bits - p.count_ones()).into(), t, false, true),
+            "s_ff1_i32_b32" | "s_ff1_i32_b64" => self.set_s(d, if p == 0 { u32::MAX } else { p.trailing_zeros() }, t, 0),
+            "s_ff0_i32_b32" | "s_ff0_i32_b64" => self.set_s(d, if p == mask { u32::MAX } else { p.trailing_ones() }, t, 0),
+            "s_flbit_i32_b32" | "s_flbit_i32_b64" => self.set_s(d, if p == 0 { u32::MAX } else { p.leading_zeros() - (64 - bits) }, t, 0),
+            "s_flbit_i32" | "s_flbit_i32_i64" => {
+                let s = sext(p);
+                let n = (if s < 0 { s.leading_ones() } else { s.leading_zeros() }) - (64 - bits);
+                self.set_s(d, if n == bits { u32::MAX } else { n }, t, 0);
             }
-            "s_wqm_b32" => {
-                let r = num::wqm(u64::from(x)) as u32;
-                self.set_s(d, r, t, 0);
-                self.set_scc(r != 0, t);
-            }
-            "s_brev_b32" => self.set_s(d, x.reverse_bits(), t, 0),
-            "s_bcnt1_i32_b32" => {
-                self.set_s(d, x.count_ones(), t, 0);
-                self.set_scc(x != 0, t);
-            }
-            "s_bcnt0_i32_b32" => {
-                self.set_s(d, x.count_zeros(), t, 0);
-                self.set_scc(x != u32::MAX, t);
-            }
-            "s_ff1_i32_b32" => self.set_s(d, if x == 0 { u32::MAX } else { x.trailing_zeros() }, t, 0),
-            "s_ff0_i32_b32" => self.set_s(d, if x == u32::MAX { u32::MAX } else { x.trailing_ones() }, t, 0),
-            "s_flbit_i32_b32" => self.set_s(d, if x == 0 { u32::MAX } else { x.leading_zeros() }, t, 0),
-            "s_flbit_i32" => {
-                let n = if (x as i32) < 0 { x.leading_ones() } else { x.leading_zeros() };
-                self.set_s(d, if n == 32 { u32::MAX } else { n }, t, 0);
+            "s_bitreplicate_b64_b32" => {
+                let r = (0..32).filter(|&k| x >> k & 1 == 1).fold(0u64, |r, k| r | 3 << (2 * k));
+                self.result(d, r, t, true, false);
             }
             "s_sext_i32_i8" => self.set_s(d, x as i8 as i32 as u32, t, 0),
             "s_sext_i32_i16" => self.set_s(d, x as i16 as i32 as u32, t, 0),
-            "s_abs_i32" => {
-                let r = (x as i32).wrapping_abs() as u32;
-                self.set_s(d, r, t, 0);
-                self.set_scc(r != 0, t);
+            "s_abs_i32" => self.result(d, u64::from((x as i32).wrapping_abs() as u32), t, false, true),
+            "s_absdiff_i32" => self.result(d, u64::from((x as i32).wrapping_sub(y as i32).wrapping_abs() as u32), t, false, true),
+            "s_bitset0_b32" | "s_bitset0_b64" | "s_bitset1_b32" | "s_bitset1_b64" => {
+                let old = self.scalar64(&Operand::Scalar { code: d, dwords: 1 + u8::from(wide) }, false);
+                let bit = 1u64 << (x & (bits - 1));
+                let r = if name.starts_with("s_bitset0") { old.v & !bit } else { old.v | bit };
+                self.set_wide(d, r, plain(old.t) | t, [0; 2], wide);
             }
-            "s_bitset0_b32" => {
-                let old = self.get_s(d);
-                self.set_s(d, old.v as u32 & !(1 << (x & 31)), plain(old.t) | t, 0);
+            "s_add_u32" | "s_add_i32" | "s_addc_u32" | "s_sub_u32" | "s_sub_i32" | "s_subb_u32" => {
+                let add = name.starts_with("s_add");
+                let carry_in = matches!(name, "s_addc_u32" | "s_subb_u32");
+                let signed = name.ends_with("i32");
+                let (sx, sy) = if signed { (i64::from(x as i32), i64::from(y as i32)) } else { (i64::from(x), i64::from(y)) };
+                let c = i64::from(carry_in && scc);
+                let r = if add { sx + sy + c } else { sx - sy - c };
+                let rt = if carry_in { t | scc_t } else { t };
+                self.set_s(d, r as u32, rt, if add { one(a.o, b.o) } else { a.o });
+                self.set_scc(if signed { r != i64::from(r as i32) } else { r >> 32 != 0 }, rt);
             }
-            "s_bitset1_b32" => {
-                let old = self.get_s(d);
-                self.set_s(d, old.v as u32 | 1 << (x & 31), plain(old.t) | t, 0);
-            }
-            "s_add_u32" => {
-                let (r, c) = x.overflowing_add(y);
-                self.set_s(d, r, t, one(a.o, b.o));
-                self.set_scc(c, t);
-            }
-            "s_sub_u32" => {
-                let (r, c) = x.overflowing_sub(y);
-                self.set_s(d, r, t, a.o);
-                self.set_scc(c, t);
-            }
-            "s_add_i32" => {
-                let (r, o) = (x as i32).overflowing_add(y as i32);
-                self.set_s(d, r as u32, t, one(a.o, b.o));
-                self.set_scc(o, t);
-            }
-            "s_sub_i32" => {
-                let (r, o) = (x as i32).overflowing_sub(y as i32);
-                self.set_s(d, r as u32, t, a.o);
-                self.set_scc(o, t);
-            }
-            "s_addc_u32" => {
-                let r = u64::from(x) + u64::from(y) + u64::from(scc);
-                self.set_s(d, r as u32, t | scc_t, one(a.o, b.o));
-                self.set_scc(r >> 32 != 0, t | scc_t);
-            }
-            "s_subb_u32" => {
-                let r = i64::from(x) - i64::from(y) - i64::from(scc);
-                self.set_s(d, r as u32, t | scc_t, a.o);
-                self.set_scc(r < 0, t | scc_t);
-            }
-            "s_min_i32" => {
-                let m = (x as i32) < (y as i32);
+            "s_min_i32" | "s_min_u32" | "s_max_i32" | "s_max_u32" => {
+                let m = match name {
+                    "s_min_i32" => (x as i32) < (y as i32),
+                    "s_min_u32" => x < y,
+                    "s_max_i32" => (x as i32) > (y as i32),
+                    _ => x > y,
+                };
                 self.set_s(d, if m { x } else { y }, t, 0);
                 self.set_scc(m, t);
             }
-            "s_min_u32" => {
-                self.set_s(d, x.min(y), t, 0);
-                self.set_scc(x < y, t);
-            }
-            "s_max_i32" => {
-                let m = (x as i32) > (y as i32);
-                self.set_s(d, if m { x } else { y }, t, 0);
-                self.set_scc(m, t);
-            }
-            "s_max_u32" => {
-                self.set_s(d, x.max(y), t, 0);
-                self.set_scc(x > y, t);
-            }
-            "s_lshl_b32" => {
-                let r = x << (y & 31);
-                self.set_s(d, r, t, 0);
-                self.set_scc(r != 0, t);
-            }
-            "s_lshr_b32" => {
-                let r = x >> (y & 31);
-                self.set_s(d, r, t, 0);
-                self.set_scc(r != 0, t);
-            }
-            "s_ashr_i32" => {
-                let r = ((x as i32) >> (y & 31)) as u32;
-                self.set_s(d, r, t, 0);
-                self.set_scc(r != 0, t);
-            }
-            "s_bfm_b32" => self.set_s(d, ((1u32 << (x & 31)) - 1) << (y & 31), t, 0),
+            "s_lshl_b32" | "s_lshl_b64" => self.result(d, p << at & mask, t, wide, true),
+            "s_lshr_b32" | "s_lshr_b64" => self.result(d, p >> at, t, wide, true),
+            "s_ashr_i32" | "s_ashr_i64" => self.result(d, (sext(p) >> at) as u64 & mask, t, wide, true),
+            "s_bfm_b32" | "s_bfm_b64" => self.result(d, ((1u64 << (x & (bits - 1))) - 1) << at & mask, t, wide, false),
             "s_mul_i32" => self.set_s(d, x.wrapping_mul(y), t, 0),
             "s_mul_hi_u32" => self.set_s(d, ((u64::from(x) * u64::from(y)) >> 32) as u32, t, 0),
             "s_mul_hi_i32" => self.set_s(d, ((i64::from(x as i32) * i64::from(y as i32)) >> 32) as u32, t, 0),
-            "s_bfe_u32" | "s_bfe_i32" => {
-                let (at, width) = (y & 31, y >> 16 & 0x7F);
-                let mut r = if name == "s_bfe_i32" { ((x as i32) >> at) as u32 } else { x >> at };
+            "s_bfe_u32" | "s_bfe_i32" | "s_bfe_u64" | "s_bfe_i64" => {
+                let width = y >> 16 & 0x7F;
+                let mut r = if name == "s_bfe_i32" { (sext(p) >> at) as u64 & mask } else { p >> at };
                 if width == 0 {
                     r = 0;
-                } else if width < 32 {
+                } else if width < bits {
                     r &= (1 << width) - 1;
-                    if name == "s_bfe_i32" {
-                        r = (((r << (32 - width)) as i32) >> (32 - width)) as u32;
+                    if name.starts_with("s_bfe_i") {
+                        r = (((r << (64 - width)) as i64) >> (64 - width)) as u64 & mask;
                     }
                 }
-                self.set_s(d, r, t, if at == 0 { a.o } else { 0 });
-                self.set_scc(r != 0, t);
-            }
-            "s_absdiff_i32" => {
-                let r = (x as i32).wrapping_sub(y as i32).wrapping_abs() as u32;
-                self.set_s(d, r, t, 0);
+                self.set_wide(d, r, t, [if at == 0 && !wide { a.o } else { 0 }, 0], wide);
                 self.set_scc(r != 0, t);
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
@@ -1263,18 +1065,14 @@ impl<'a> Machine<'a> {
             "s_pack_ll_b32_b16" => self.set_s(d, x & 0xFFFF | y << 16, t, a.o),
             "s_pack_lh_b32_b16" => self.set_s(d, x & 0xFFFF | y & 0xFFFF_0000, t, 0),
             "s_pack_hh_b32_b16" => self.set_s(d, x >> 16 | y & 0xFFFF_0000, t, 0),
-            "s_cmp_eq_i32" | "s_cmp_eq_u32" => self.set_scc(x == y, t),
-            "s_cmp_lg_i32" | "s_cmp_lg_u32" => self.set_scc(x != y, t),
-            "s_cmp_gt_i32" => self.set_scc((x as i32) > (y as i32), t),
-            "s_cmp_ge_i32" => self.set_scc((x as i32) >= (y as i32), t),
-            "s_cmp_lt_i32" => self.set_scc((x as i32) < (y as i32), t),
-            "s_cmp_le_i32" => self.set_scc((x as i32) <= (y as i32), t),
-            "s_cmp_gt_u32" => self.set_scc(x > y, t),
-            "s_cmp_ge_u32" => self.set_scc(x >= y, t),
-            "s_cmp_lt_u32" => self.set_scc(x < y, t),
-            "s_cmp_le_u32" => self.set_scc(x <= y, t),
-            "s_bitcmp0_b32" => self.set_scc(x >> (y & 31) & 1 == 0, t),
-            "s_bitcmp1_b32" => self.set_scc(x >> (y & 31) & 1 == 1, t),
+            "s_bitcmp0_b32" | "s_bitcmp0_b64" => self.set_scc(p >> at & 1 == 0, t),
+            "s_bitcmp1_b32" | "s_bitcmp1_b64" => self.set_scc(p >> at & 1 == 1, t),
+            "s_getpc_b64" => self.set_pc(d, pc),
+            "s_setpc_b64" => return Ok(Next::Goto(p)),
+            "s_swappc_b64" => {
+                self.set_pc(d, pc);
+                return Ok(Next::Goto(p));
+            }
             _ => return self.unsupported(inst, name),
         }
         Ok(Next::Fall)
@@ -1344,57 +1142,43 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn smem(&mut self, inst: &Instruction, name: &str, data: Option<Operand>, base: Operand, offset: i32, soffset: Operand) -> Result<(), Trap> {
+    fn smem(&mut self, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), Trap> {
         if matches!(name, "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" | "s_atc_probe" | "s_atc_probe_buffer")
             || name.starts_with("s_dcache_discard")
         {
             return Ok(());
         }
-        let Some(Operand::Scalar { code: d, dwords }) = data else {
-            return self.unsupported(inst, name);
-        };
-        let Operand::Scalar { code: b, .. } = base else {
+        let &Fields::Smem { data: Some(Operand::Scalar { code: d, dwords }), base: Operand::Scalar { code: b, .. }, offset, soffset, .. } = fields else {
             return self.unsupported(inst, name);
         };
         let soff = self.scalar(&soffset);
-        let regs = [self.get_s(b), self.get_s(b + 1), self.get_s(b.saturating_add(2)), self.get_s(b.saturating_add(3))];
+        let regs = self.sgprs4(b);
         self.pc_address = regs[1].t & PCREL != 0;
-        if name.starts_with("s_buffer_load_") {
+        let (va, off, limit, origins, t) = if name.starts_with("s_buffer_load_") {
             let origins = [regs[0].o, regs[1].o, regs[2].o, regs[3].o, 0, soff.o];
             self.viewed(inst, 255, origins);
-            let t = address(regs[0].t | regs[1].t | regs[2].t | soff.t);
             let va = (regs[0].v | (regs[1].v & 0xFFFF) << 32) & !3;
             let off = u64::from(soff.v as u32 & !3) + u64::from(offset as u32 & !3);
             let stride = regs[1].v as u32 >> 16 & 0x3FFF;
-            let records = regs[2].v as u32;
-            let limit = if stride == 0 { u64::from(records) } else { u64::from(records) * u64::from(stride) };
-            for k in 0..dwords {
-                let o = off + 4 * u64::from(k);
-                let v = if o + 4 <= limit {
-                    let addr = va.wrapping_add(o);
-                    let mut v = self.load_u32(inst, addr, None, origins)?;
-                    v.t |= t;
-                    v
-                } else {
-                    Val { v: 0, t, o: 0 }
-                };
-                self.set_s(d + k, v.v as u32, v.t, v.o);
-            }
-            return Ok(());
-        }
-        if name.starts_with("s_load_") {
-            let origins = [regs[0].o, regs[1].o, soff.o, 0, 0, 0];
-            let t = address(regs[0].t | regs[1].t | soff.t);
+            let records = u64::from(regs[2].v as u32);
+            let limit = if stride == 0 { records } else { records * u64::from(stride) };
+            (va, off, Some(limit), origins, address(regs[0].t | regs[1].t | regs[2].t | soff.t))
+        } else if name.starts_with("s_load_") {
             let base = (regs[0].v | regs[1].v << 32) & !3;
             let va = base.wrapping_add(u64::from((soff.v as u32) & !3)).wrapping_add(i64::from(offset & !3) as u64);
-            for k in 0..dwords {
-                let mut v = self.load_u32(inst, va.wrapping_add(4 * u64::from(k)), None, origins)?;
-                v.t |= t;
-                self.set_s(d + k, v.v as u32, v.t, v.o);
-            }
-            return Ok(());
+            (va, 0, None, [regs[0].o, regs[1].o, soff.o, 0, 0, 0], address(regs[0].t | regs[1].t | soff.t))
+        } else {
+            return self.unsupported(inst, name);
+        };
+        for k in 0..dwords {
+            let o = off + 4 * u64::from(k);
+            let v = match limit {
+                Some(limit) if o + 4 > limit => Val::default(),
+                _ => self.load_u32(inst, va.wrapping_add(o), None, origins)?,
+            };
+            self.set_s(d + k, v.v as u32, v.t | t, v.o);
         }
-        self.unsupported(inst, name)
+        Ok(())
     }
 
     fn vintrp(&mut self, name: &str, dst: Operand, src: Operand, attr: Operand) {
@@ -1411,18 +1195,12 @@ impl<'a> Machine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn interp(&mut self, kind: InterpKind, d: u8, coord: Option<u8>, acc: Option<u8>, attr: u8, chan: u8, half: Option<bool>, high_dst: bool) {
-        let exec = self.exec();
         let et = self.exec_t();
-        for lane in 0..self.lanes() {
-            if exec >> lane & 1 == 0 {
-                continue;
-            }
-            let reg = |r: Option<u8>| match r {
-                Some(r) => (self.wave.v[usize::from(r)][lane], self.wave.vt[usize::from(r)][lane]),
-                None => (0, 0),
-            };
-            let (coord, ct) = reg(coord);
-            let (acc, at) = reg(acc);
+        for lane in self.active() {
+            let reg = |r: Option<u8>| r.map_or(Val::default(), |r| self.vgpr(r, lane));
+            let (coord, acc) = (reg(coord), reg(acc));
+            let (ct, at) = (coord.t, acc.t);
+            let (coord, acc) = (coord.v as u32, acc.v as u32);
             let q = Interp { kind, lane: lane as u8, attr, chan, half, coord, acc };
             let (value, t) = match self.host.interp(&q) {
                 Some(v) => (v, plain(ct | at) | APPROX),
@@ -1443,24 +1221,27 @@ impl<'a> Machine<'a> {
                     (num::unit(h), if ct | at != 0 { OPAQUE } else { 0 })
                 }
             };
-            let (old, ot) = (self.wave.v[usize::from(d)][lane], self.wave.vt[usize::from(d)][lane]);
+            let old = self.vgpr(d, lane);
             let (value, t) = match half {
                 Some(_) if kind == InterpKind::P2 => {
                     let h = u32::from(num::f32_to_f16(f32::from_bits(value), self.wave.round16() == 3));
-                    (if high_dst { old & 0xFFFF | h << 16 } else { old & 0xFFFF_0000 | h }, t | plain(ot))
+                    (into_half(old.v as u32, h, high_dst), t | plain(old.t))
                 }
                 _ => (value, t),
             };
-            self.wave.v[usize::from(d)][lane] = value;
-            self.wave.vt[usize::from(d)][lane] = t | et;
-            self.wave.vo[usize::from(d)][lane] = 0;
+            self.wave.put_v(usize::from(d), lane, value, t | et, 0);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn image(&mut self, inst: &Instruction, name: &str, data: Operand, addr: &[Operand], rsrc: Operand, sampler: Option<Operand>, _dmask: u8) {
-        let Operand::Vector { reg: d, dwords: n } = data else {
-            return;
+    fn image(&mut self, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), Trap> {
+        if name.contains("_bvh") && self.host.executes_images() {
+            return self.intersect(inst, name, fields);
+        }
+        if self.host.holds_images() {
+            return self.texels(inst, name, fields);
+        }
+        let &Fields::Image { data: Operand::Vector { reg: d, dwords: n }, ref addr, rsrc, sampler, cache, .. } = fields else {
+            return Ok(());
         };
         let mut seed = num::fold(0x51ED_270B, inst.offset as u32);
         let mut st = 0u8;
@@ -1478,52 +1259,39 @@ impl<'a> Machine<'a> {
         }
         let writes = name.starts_with("image_store");
         let atomic = name.starts_with("image_atomic");
-        let exec = self.exec();
         let et = self.exec_t();
-        let glc = inst.words[0] >> 13 & 1 == 1;
-        for lane in 0..self.lanes() {
-            if exec >> lane & 1 == 0 {
-                continue;
-            }
-            let mut h = seed;
-            let mut t = st;
-            for op in addr {
-                if let Operand::Vector { reg, dwords } = *op {
-                    for k in 0..dwords {
-                        let r = usize::from(reg) + usize::from(k);
-                        h = num::fold(h, self.wave.v[r & 255][lane]);
-                        t |= self.wave.vt[r & 255][lane];
-                    }
-                }
+        for lane in self.active() {
+            let (mut h, mut t) = (seed, st);
+            for r in regs(addr) {
+                let x = self.vgpr(r, lane);
+                h = num::fold(h, x.v as u32);
+                t |= x.t;
             }
             if writes || atomic {
-                let mut w = h;
-                let mut wt = t;
+                let (mut w, mut wt) = (h, t);
                 for k in 0..n {
-                    let r = (usize::from(d) + usize::from(k)) & 255;
-                    w = num::fold(w, self.wave.v[r][lane]);
-                    wt |= self.wave.vt[r][lane];
+                    let x = self.vgpr(d.wrapping_add(k), lane);
+                    w = num::fold(w, x.v as u32);
+                    wt |= x.t;
                 }
                 self.fx.side[lane] ^= num::mix(w);
                 self.fx.side_t[lane] |= if wt != 0 { OPAQUE } else { 0 } | et;
-                if writes || !glc {
+                if writes || !cache.glc {
                     continue;
                 }
             }
             let t = if t != 0 { OPAQUE } else { 0 } | et;
             for k in 0..n {
-                let r = (usize::from(d) + usize::from(k)) & 255;
-                self.wave.v[r][lane] = self.host.recorded(lane).unwrap_or_else(|| num::unit(h.wrapping_add(u32::from(k))));
-                self.wave.vt[r][lane] = t;
-                self.wave.vo[r][lane] = 0;
+                let v = self.host.recorded(lane).unwrap_or_else(|| num::unit(h.wrapping_add(u32::from(k))));
+                self.wave.put_v(usize::from(d.wrapping_add(k)), lane, v, t, 0);
             }
         }
+        Ok(())
     }
 
     fn export(&mut self, target: u8, src: &[Option<Operand>; 4], compr: bool, done: bool) {
-        let exec = self.exec();
         let et = self.exec_t();
-        let lanes = self.lanes();
+        let active = self.active();
         let enabled = src.iter().enumerate().fold(0u8, |m, (c, s)| m | u8::from(s.is_some()) << c);
         let slot = self.fx.exports.entry(target).or_insert_with(|| ExportSlot {
             values: [[0; 4]; 64],
@@ -1536,10 +1304,7 @@ impl<'a> Machine<'a> {
         slot.enabled = enabled;
         slot.compr = compr;
         slot.done |= done;
-        for lane in 0..lanes {
-            if exec >> lane & 1 == 0 {
-                continue;
-            }
+        for lane in active {
             slot.lanes |= 1 << lane;
             for (c, s) in src.iter().enumerate() {
                 let (v, t) = match s {

@@ -198,11 +198,4 @@ mod tests {
         let c = default(&[styled], &[p(0x103)], kind, "Hats & Caps");
         assert_eq!(c, Change { remove: vec![styled], add: vec![Piece { item: 0x103, pack: DEFAULT_PACK }] });
     }
-
-    #[test]
-    fn card_lines() {
-        assert_eq!(card_line(Card::None, "Hats & Caps", "Lucia", true), "All hats & caps off");
-        assert_eq!(card_line(Card::Default, "Hats & Caps", "Lucia", true), "Lucia's original");
-        assert_eq!(card_line(Card::Default, "Shoes", "Artim", false), "Artim's own");
-    }
 }

@@ -392,11 +392,12 @@ pub fn resets_skipped(amd: Option<pengvin_shader::HostGfx>) -> bool {
 
 /// What `fill` and `need` do with a discard of `image` (`Zero` under `each`), and the table's row for its class.
 pub fn act(image: &NativeImage, layout_after: u32, mode: DiscardZero) -> (Act, Option<(u32, bool)>) {
-    if !matches!(mode, DiscardZero::Fill | DiscardZero::Need) {
+    let policy = &crate::settings::settings().discard;
+    if mode == DiscardZero::Each || (mode == DiscardZero::Fill && !policy.tally && policy.poison == DiscardPoison::None) {
         return (Act::Zero, None);
     }
     let at = TITLE.resolved().get(&class_of(image, layout_after)).copied();
-    (decide(mode, at, &crate::settings::settings().discard.poison), at)
+    (decide(mode, at, &policy.poison), at)
 }
 
 pub fn tally_on() -> bool {

@@ -1,9 +1,16 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
+#[path = "rebased/arena.rs"]
+mod arena;
 #[path = "intersect/memory.rs"]
 mod memory;
 use memory::{Memory, Regions};
+#[path = "support/bvh.rs"]
+mod bvh;
+use bvh::{Boxes, MISS, RAY_IO, TITLE, box16, box32, code, triangles};
+#[path = "support/card.rs"]
+mod card;
 
 use pengvin_gpu::vk::ffi::*;
 use pengvin_gpu::vk::harness::{Held, Runner, Seen};
@@ -12,7 +19,7 @@ use pengvin_shader::gfx10::exec::Program;
 use pengvin_shader::harness::asm::{Arg, END, Mods, assemble};
 use pengvin_shader::harness::dispatch::{self, PAGE, Shadow};
 use pengvin_shader::native::ComputeIo;
-use pengvin_shader::{HostGfx, RayNodes, ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv};
+use pengvin_shader::{HostGfx, RayNodes, ShaderOptions, Target, translate_gfx10_to_spirv};
 
 const USAGE: &str = "intersect [--every] [--lowered] [GROUP...]
   intersect --host-rt [--rays N] [--iters N] [--warmup N] [--every] [--only-cpu]
@@ -42,10 +49,7 @@ const NODES: u64 = 0x10_0000_0000;
 const RAYS: u64 = 0x10_0100_0000;
 const OUT: u64 = 0x10_0200_0000;
 const BYTES: usize = 64 << 10;
-const TITLE: [u32; 4] = [0, 0x8000_0000, 0xffff_ffff, 0x8900_03ff];
-const MISS: u32 = u32::MAX;
 const STACK_IO: ComputeIo = ComputeIo { rsrc2: 12 << 1 | 8 << 15, threads: [64, 1, 1] };
-const RAY_IO: ComputeIo = ComputeIo { rsrc2: 12 << 1, threads: [64, 1, 1] };
 /// A slab's plane, an inverse direction and their product rounded toward zero, a step below the
 /// product rounded to nearest: with that as `tmax` the lowering hits only where the card's `Fma`
 /// is fused (`ray_nodes.rs`).
@@ -71,43 +75,6 @@ struct Ray {
     tmax: f32,
     origin: [f32; 3],
     dir: [f32; 3],
-}
-
-fn put(nodes: &mut [u8], at: usize, words: &[u32]) {
-    for (k, w) in words.iter().enumerate() {
-        nodes[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
-    }
-}
-
-fn half(x: f32) -> u16 {
-    pengvin_shader::gfx10::exec::num::f32_to_f16(x, false)
-}
-
-type Boxes = [(u32, [f32; 3], [f32; 3]); 4];
-
-fn box32(nodes: &mut [u8], at: usize, boxes: &Boxes) {
-    let mut words: Vec<u32> = boxes.iter().map(|b| b.0).collect();
-    for (_, low, high) in boxes {
-        words.extend(low.iter().chain(high).map(|x| x.to_bits()));
-    }
-    words.extend([0; 4]);
-    put(nodes, at, &words);
-}
-
-fn box16(nodes: &mut [u8], at: usize, boxes: &Boxes) {
-    put(nodes, at, &boxes.map(|b| b.0));
-    for (i, (_, low, high)) in boxes.iter().enumerate() {
-        for (c, x) in low.iter().chain(high).enumerate() {
-            let to = at + 16 + 12 * i + 2 * c;
-            nodes[to..to + 2].copy_from_slice(&half(*x).to_le_bytes());
-        }
-    }
-}
-
-fn triangles(nodes: &mut [u8], at: usize, corners: &[[f32; 3]; 5], id: u32) {
-    let mut words: Vec<u32> = corners.iter().flatten().map(|x| x.to_bits()).collect();
-    words.push(id);
-    put(nodes, at, &words);
 }
 
 fn scene() -> Vec<u8> {
@@ -269,14 +236,6 @@ fn groups() -> Vec<Group> {
     out
 }
 
-fn code(wide: bool) -> Vec<u8> {
-    let shift = |to: u8, by: u16| assemble("v_lshlrev_b32", Some(Arg::V(to)), &[Arg::Code(128 + by), Arg::V(0)], Mods::default()).expect("v_lshlrev_b32");
-    let load = |to: u32, offset: u32| vec![0xdc38_8000 | offset, to << 24 | 1];
-    let intersect = if wide { vec![0xf19c_8f01, 0x0002_0004] } else { vec![0xf198_8f01, 0x0002_0004] };
-    let store = vec![0xdc78_8000, 2 << 16 | 20];
-    [shift(1, 6), shift(20, 4), load(4, 0), load(8, 16), load(12, 32), intersect, store, vec![END]].iter().flatten().flat_map(|w| w.to_le_bytes()).collect()
-}
-
 fn record(group: &Group, ray: &Ray, nodes: u64) -> [u32; 16] {
     let inv = ray.dir.map(|x| 1.0 / x);
     let mut words = Vec::with_capacity(16);
@@ -302,12 +261,8 @@ fn ray_input(group: &Group, rays: &[Ray], nodes: u64, input: &mut [u32]) {
 
 fn io_push(regions: Regions) -> [u32; 64] {
     let mut push = [0u32; 64];
-    push[..4].copy_from_slice(&[
-        regions.rays as u32,
-        (regions.rays >> 32) as u32,
-        regions.out as u32,
-        (regions.out >> 32) as u32,
-    ]);
+    card::address(&mut push, 0, regions.rays);
+    card::address(&mut push, 2, regions.out);
     push
 }
 
@@ -356,17 +311,7 @@ fn stack() -> Vec<u8> {
 }
 
 fn shader_options(io: ComputeIo, target: Target) -> ShaderOptions {
-    ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: true,
-        vgprs: 32,
-        workgroup_size: io.threads,
-        lds_bytes: io.lds_bytes(),
-        user_sgpr_count: 12,
-        compute_rsrc2: io.rsrc2,
-        target,
-        ..ShaderOptions::default()
-    }
+    card::compute(io, true, 32, target)
 }
 
 fn stacked(runner: &Runner, target: Target, memory: &mut Memory) -> bool {
@@ -388,23 +333,34 @@ fn stacked(runner: &Runner, target: Target, memory: &mut Memory) -> bool {
         *word = if k % 5 == 0 { u32::MAX } else { rng.next() };
     }
     memory.output().fill(0x5a5a_5a5a);
-    let mut shadow = Shadow::new(|addr, out| memory.read(addr, out));
-    let ran = dispatch::Dispatch::new(&program, &io, &push).run([1, 1, 1], &mut shadow, 1 << 16);
-    if let Some(stuck) = &ran.stuck {
-        println!("stack: the interpreter stopped: {}", stuck.trap);
-        return false;
-    }
-    let written = shadow.written.get(&regions.out).expect("the interpreter stored its results");
-    let model: Vec<u32> = written.bytes[..64 * 32].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-    memory.dispatch(runner, pipeline, &push);
-    let output = memory.output();
+    let ran = both(runner, memory, &program, &io, pipeline, &push, 64 * 8);
     runner.destroy(pipeline);
+    let (model, output) = match ran {
+        Ok(ran) => ran,
+        Err(trap) => {
+            println!("stack: the interpreter stopped: {trap}");
+            return false;
+        }
+    };
     let wrong: Vec<usize> = (0..64 * 8).filter(|&k| model[k] != output[k]).collect();
     println!("stack (three pushes, exchanges with -1 and a value, one whose result takes the address register): 64 lanes, {} of 512 words the same", 512 - wrong.len());
     for &k in wrong.iter().take(6) {
         println!("  lane {} word {}: the model {:08x}, the card {:08x}", k / 8, k % 8, model[k], output[k]);
     }
     wrong.is_empty()
+}
+
+fn both(runner: &Runner, memory: &mut Memory, program: &Program, io: &ComputeIo, pipeline: VkPipeline, push: &[u32; 64], words: usize) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let out = memory.regions().out;
+    let mut shadow = Shadow::new(|addr, bytes| memory.read(addr, bytes));
+    let ran = dispatch::Dispatch::new(program, io, push).run([1, 1, 1], &mut shadow, 1 << 16);
+    if let Some(stuck) = &ran.stuck {
+        return Err(stuck.trap.to_string());
+    }
+    let written = shadow.written.get(&out).expect("the interpreter stored its results");
+    let model = written.bytes[..4 * words].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    memory.dispatch(runner, pipeline, push);
+    Ok((model, memory.output()[..words].to_vec()))
 }
 
 fn quotients(words: [u32; 4]) -> Option<[f32; 3]> {
@@ -423,12 +379,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--host-rt") {
-        host_rt_check::run(&args);
-        return ExitCode::SUCCESS;
+        return if host_rt_check::run(&args) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     if args.iter().any(|a| a == "--walk") {
-        let cfg = walk::parse_args(&args);
-        return if walk::run(&cfg) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if walk::run(&walk::parse_args(&args, false)) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     let every = args.iter().any(|a| a == "--every");
     let lowered = args.iter().any(|a| a == "--lowered");
@@ -487,17 +441,14 @@ fn main() -> ExitCode {
             let input = memory.input();
             ray_input(group, chunk, regions.nodes, input);
             memory.output()[..64 * 4].fill(0x5a5a_5a5a);
-            let mut shadow = Shadow::new(|addr, out| memory.read(addr, out));
-            let ran = dispatch::Dispatch::new(&program, &RAY_IO, &push).run([1, 1, 1], &mut shadow, 1 << 16);
-            if let Some(stuck) = &ran.stuck {
-                println!("{}: the interpreter stopped: {}", group.name, stuck.trap);
-                differ += 1;
-                break;
-            }
-            let written = shadow.written.get(&regions.out).expect("the interpreter stored its results");
-            let model: Vec<u32> = written.bytes[..PAGE.min(64 * 16)].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-            memory.dispatch(&runner, pipeline, &push);
-            let output = memory.output();
+            let (model, output) = match both(&runner, &mut memory, &program, &RAY_IO, pipeline, &push, PAGE.min(64 * 16) / 4) {
+                Ok(ran) => ran,
+                Err(trap) => {
+                    println!("{}: the interpreter stopped: {trap}", group.name);
+                    differ += 1;
+                    break;
+                }
+            };
             for (k, ray) in chunk.iter().enumerate() {
                 let ours: [u32; 4] = model[4 * k..4 * k + 4].try_into().unwrap();
                 let card: [u32; 4] = output[4 * k..4 * k + 4].try_into().unwrap();
@@ -546,6 +497,7 @@ fn main() -> ExitCode {
     if differ > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
+
 mod walk {
     use super::*;
 
@@ -575,18 +527,21 @@ mod walk {
         pub float_order: bool,
     }
 
-    pub fn parse_args(args: &[String]) -> Config {
-        let mut triangles = 1024usize;
-        let mut rays = 4096usize;
+    pub fn parse_args(args: &[String], host_rt: bool) -> Config {
+        let mut cfg = Config {
+            triangles: 1024,
+            rays: 4096,
+            diff_rays: 0,
+            iters: if host_rt { 10 } else { 20 },
+            warmup: if host_rt { 2 } else { 4 },
+            every: false,
+            only_cpu: false,
+            no_ray_query: false,
+            lowered: false,
+            loop_boxes: false,
+            float_order: false,
+        };
         let mut diff_rays: Option<usize> = None;
-        let mut iters = 20u32;
-        let mut warmup = 4u32;
-        let mut every = false;
-        let mut only_cpu = false;
-        let mut no_ray_query = false;
-        let mut lowered = false;
-        let mut loop_boxes = false;
-        let mut float_order = false;
         let mut i = 0;
         let take_usize = |args: &[String], i: &mut usize, flag: &str| -> usize {
             *i += 1;
@@ -595,20 +550,25 @@ mod walk {
                 std::process::exit(2);
             })
         };
+        let shared = ["--host-rt", "--every", "--only-cpu", "--rays", "--iters", "--warmup"];
         while i < args.len() {
             match args[i].as_str() {
-                "--walk" => {}
-                "--every" => every = true,
-                "--only-cpu" => only_cpu = true,
-                "--no-ray-query" => no_ray_query = true,
-                "--lowered" => lowered = true,
-                "--loop-boxes" => loop_boxes = true,
-                "--float-order" => float_order = true,
-                "--triangles" => triangles = take_usize(args, &mut i, "--triangles").max(1),
-                "--rays" => rays = take_usize(args, &mut i, "--rays").max(1),
+                other if host_rt && !shared.contains(&other) => {
+                    eprintln!("unknown option {other}\n{USAGE}");
+                    std::process::exit(2);
+                }
+                "--walk" | "--host-rt" => {}
+                "--every" => cfg.every = true,
+                "--only-cpu" => cfg.only_cpu = true,
+                "--no-ray-query" => cfg.no_ray_query = true,
+                "--lowered" => cfg.lowered = true,
+                "--loop-boxes" => cfg.loop_boxes = true,
+                "--float-order" => cfg.float_order = true,
+                "--triangles" => cfg.triangles = take_usize(args, &mut i, "--triangles").max(1),
+                "--rays" => cfg.rays = take_usize(args, &mut i, "--rays").max(1),
                 "--diff-rays" => diff_rays = Some(take_usize(args, &mut i, "--diff-rays").max(1)),
-                "--iters" => iters = take_usize(args, &mut i, "--iters").max(1) as u32,
-                "--warmup" => warmup = take_usize(args, &mut i, "--warmup") as u32,
+                "--iters" => cfg.iters = take_usize(args, &mut i, "--iters").max(1) as u32,
+                "--warmup" => cfg.warmup = take_usize(args, &mut i, "--warmup") as u32,
                 other => {
                     eprintln!("unknown option {other}\n{USAGE}");
                     std::process::exit(2);
@@ -616,8 +576,8 @@ mod walk {
             }
             i += 1;
         }
-        let diff_rays = diff_rays.unwrap_or_else(|| rays.min(4096)).min(rays);
-        Config { triangles, rays, diff_rays, iters, warmup, every, only_cpu, no_ray_query, lowered, loop_boxes, float_order }
+        cfg.diff_rays = diff_rays.unwrap_or_else(|| cfg.rays.min(4096)).min(cfg.rays);
+        cfg
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -693,23 +653,26 @@ mod walk {
         tris
     }
 
+    pub fn on_face(face: usize, u: f32, v: f32) -> [f32; 3] {
+        match face {
+            0 => [-9.0, u, v],
+            1 => [9.0, u, v],
+            2 => [u, -9.0, v],
+            3 => [u, 9.0, v],
+            4 => [u, v, -9.0],
+            _ => [u, v, 9.0],
+        }
+    }
+
     pub fn build_rays(count: usize) -> Vec<Ray> {
         let mut rng = Rng(0x9e37_79b9);
         let tmaxes = [100.0f32, 1000.0, 12.0, 6.5, 3.0, 50.0, 1000.0, 16.0];
         (0..count)
             .map(|k| {
                 let (origin, dir) = if k % 2 == 0 {
-                    let face = (k / 64) % 6;
                     let u = rng.within(-6.0, 6.0);
                     let v = rng.within(-6.0, 6.0);
-                    let origin = match face {
-                        0 => [-9.0, u, v],
-                        1 => [9.0, u, v],
-                        2 => [u, -9.0, v],
-                        3 => [u, 9.0, v],
-                        4 => [u, v, -9.0],
-                        _ => [u, v, 9.0],
-                    };
+                    let origin = on_face((k / 64) % 6, u, v);
                     let aim = [rng.within(-4.5, 4.5), rng.within(-4.5, 4.5), rng.within(-4.5, 4.5)];
                     let d = [aim[0] - origin[0], aim[1] - origin[1], aim[2] - origin[2]];
                     let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
@@ -847,15 +810,17 @@ mod walk {
 
     pub fn walk_push(bvh: &ConsoleBvh4, ray_count: u32) -> [u32; 64] {
         let mut push = [0u32; 64];
-        push[0] = WALK_RAYS as u32;
-        push[1] = (WALK_RAYS >> 32) as u32;
-        push[2] = WALK_OUT as u32;
-        push[3] = (WALK_OUT >> 32) as u32;
+        card::address(&mut push, 0, WALK_RAYS);
+        card::address(&mut push, 2, WALK_OUT);
         push[4] = bvh.root_ptr;
         push[5] = (WALK_NODES >> 35) as u32;
         push[6] = ray_count;
         push[8..12].copy_from_slice(&TITLE);
         push
+    }
+
+    fn groups(rays: usize) -> [u32; 3] {
+        [rays.div_ceil(64) as u32, 1, 1]
     }
 
     struct Asm {
@@ -1024,8 +989,8 @@ mod walk {
         a.finish()
     }
 
-    pub fn ray_query_spirv() -> Vec<u32> {
-        let mut w = vec![0x0723_0203, 0x0001_0500, 0, 84, 0];
+    pub fn ray_query_spirv(instanced: bool) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0500, 0, if instanced { 86 } else { 84 }, 0];
         let mut op = |code: u32, args: &[u32]| {
             w.push((((args.len() + 1) as u32) << 16) | code);
             w.extend_from_slice(args);
@@ -1162,6 +1127,10 @@ mod walk {
 
         op(248, &[68]); // %68 = hit block
         op(6023, &[4, 70, 42, 37]); // %70 = prim_id (u32)
+        if instanced {
+            op(6019, &[4, 81, 42, 37]); // %81 = instance custom index
+            op(128, &[4, 82, 81, 70]); // %82 = custom index + prim_id
+        }
         op(6018, &[6, 71, 42, 37]); // %71 = t (f32)
         op(124, &[4, 72, 71]); // %72 = t_bits
         op(6024, &[7, 73, 42, 37]); // %73 = bary (vec2)
@@ -1169,7 +1138,7 @@ mod walk {
         op(124, &[4, 75, 74]); // %75 = u_bits
         op(81, &[6, 76, 73, 1]); // %76 = bary.y
         op(124, &[4, 77, 76]); // %77 = v_bits
-        op(80, &[10, 78, 70, 72, 75, 77]); // %78 = hit uvec4
+        op(80, &[10, 78, if instanced { 82 } else { 70 }, 72, 75, 77]); // %78 = hit uvec4
         op(249, &[69]); // OpBranch %69
 
         op(248, &[69]); // %69 = merge
@@ -1181,51 +1150,9 @@ mod walk {
         w
     }
 
-    #[cfg(test)]
-    pub fn brute_force(tris: &[[[f32; 3]; 3]], ray: &Ray) -> [u32; 4] {
-        let mut best_prim = MISS;
-        let mut best_t = ray.tmax;
-        let mut best_u = 0.0f32;
-        let mut best_v = 0.0f32;
-        for (idx, &[v0, v1, v2]) in tris.iter().enumerate() {
-            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-            let p = [
-                ray.dir[1] * e2[2] - ray.dir[2] * e2[1],
-                ray.dir[2] * e2[0] - ray.dir[0] * e2[2],
-                ray.dir[0] * e2[1] - ray.dir[1] * e2[0],
-            ];
-            let det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
-            if det.abs() < 1e-12 {
-                continue;
-            }
-            let inv_det = 1.0 / det;
-            let s = [ray.origin[0] - v0[0], ray.origin[1] - v0[1], ray.origin[2] - v0[2]];
-            let u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * inv_det;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let q = [s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0]];
-            let v = (ray.dir[0] * q[0] + ray.dir[1] * q[1] + ray.dir[2] * q[2]) * inv_det;
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-            let t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv_det;
-            if t >= 0.0 && t < best_t {
-                best_prim = idx as u32;
-                best_t = t;
-                best_u = u;
-                best_v = v;
-            }
-        }
-        [best_prim, best_t.to_bits(), best_u.to_bits(), best_v.to_bits()]
-    }
-
-    pub fn run_interpreter(
-        program: &Program,
-        bvh: &ConsoleBvh4,
-        rays: &[Ray],
-    ) -> Result<(Vec<[u32; 4]>, f64), String> {
+    pub fn interpret(bvh: &ConsoleBvh4, rays: &[Ray], limit: u64) -> Result<(Vec<[u32; 4]>, f64), String> {
+        let code = walk_code();
+        let program = Program::new(&code, true).expect("walk program decodes");
         let round_page = |n: usize| (n.max(1) + PAGE - 1) & !(PAGE - 1);
         let mut nodes_bytes = bvh.bytes.clone();
         nodes_bytes.resize(round_page(nodes_bytes.len()), 0);
@@ -1234,7 +1161,6 @@ mod walk {
         ray_bytes.resize(round_page(ray_bytes.len()), 0);
         let out_bytes = round_page(rays.len() * 16);
         let push = walk_push(bvh, rays.len() as u32);
-        let groups = [rays.len().div_ceil(64) as u32, 1, 1];
 
         let started = Instant::now();
         let mut shadow = Shadow::new(|addr, dst: &mut [u8]| {
@@ -1253,7 +1179,7 @@ mod walk {
                 false
             }
         });
-        let ran = dispatch::Dispatch::new(program, &WALK_IO, &push).run(groups, &mut shadow, 1 << 20);
+        let ran = dispatch::Dispatch::new(&program, &WALK_IO, &push).run(groups(rays.len()), &mut shadow, limit);
         let elapsed_ns = started.elapsed().as_secs_f64() * 1e9;
         if let Some(stuck) = &ran.stuck {
             return Err(format!("interpreter trapped: {}", stuck.trap));
@@ -1275,7 +1201,54 @@ mod walk {
         Ok((results, elapsed_ns / rays.len() as f64))
     }
 
-    pub struct DiffSummary {
+    pub fn place(ctx: &'static VkContext, bvh: &ConsoleBvh4, words: &[u32]) -> Runner {
+        let round_page = |mut bytes: Vec<u8>, n: usize| {
+            bytes.resize((n.max(1) + 0xffff) & !0xffff, 0);
+            bytes
+        };
+        let rays: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let n = rays.len();
+        let runs = [
+            (WALK_NODES, round_page(bvh.bytes.clone(), bvh.bytes.len())),
+            (WALK_RAYS, round_page(rays, n)),
+            (WALK_OUT, round_page(Vec::new(), n / 4)),
+        ];
+        card::identity(ctx, &runs).expect(card::MAPPED)
+    }
+
+    pub fn on_card(runner: &Runner, options: &ShaderOptions, bvh: &ConsoleBvh4, rays: usize, warmup: u32, iters: u32) -> (Vec<[u32; 4]>, Vec<f64>) {
+        let compiled = translate_gfx10_to_spirv(&walk_code(), options).expect("walk program translates");
+        let pipeline = runner.pipeline(&compiled.words, true).expect("bvh64 walk pipeline");
+        let push = walk_push(bvh, rays as u32);
+        let out = unsafe { std::slice::from_raw_parts_mut(WALK_OUT as *mut u32, rays * 4) };
+        out.fill(0x5a5a_5a5a);
+        runner.dispatch_title(pipeline, &push, groups(rays)).expect("bvh64 walk dispatch");
+        let results = out.as_chunks::<4>().0.to_vec();
+        let times = runner.time_title(pipeline, &push, groups(rays), warmup, iters).expect("bvh64 walk timing");
+        runner.destroy(pipeline);
+        (results, times)
+    }
+
+    pub fn ray_query(runner: &Runner, tlas: VkAccelerationStructureKHR, words: &[u32], warmup: u32, iters: u32, instanced: bool) -> (Vec<[u32; 4]>, Vec<f64>) {
+        let rays = words.len() / 16;
+        let input = runner.buffer(rays * 64).expect("rq ray buffer");
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), input.mapped, rays * 64) };
+        let output = runner.buffer(rays * 16).expect("rq output buffer");
+        unsafe { std::ptr::write_bytes(output.mapped, 0x5a, rays * 16) };
+        let seen = [
+            Seen { binding: 0, held: Held::AccelerationStructure(tlas) },
+            Seen { binding: 1, held: Held::Storage(&input) },
+            Seen { binding: 2, held: Held::Storage(&output) },
+        ];
+        let pipeline = runner.native(&ray_query_spirv(instanced), 64, &seen).expect("ray_query pipeline");
+        runner.dispatch_native(&pipeline, &seen, groups(rays)).expect("ray_query dispatch");
+        let results = unsafe { std::slice::from_raw_parts(output.mapped.cast::<[u32; 4]>(), rays) }.to_vec();
+        let times = runner.time_native(&pipeline, &seen, groups(rays), warmup, iters).expect("ray_query timing");
+        runner.destroy_native(pipeline);
+        (results, times)
+    }
+
+    pub struct Diff {
         pub total: usize,
         pub hits_a: usize,
         pub hits_b: usize,
@@ -1286,19 +1259,12 @@ mod walk {
         pub exact_bits: usize,
         pub max_dt: f32,
         pub max_duv: f32,
-        pub examples: Vec<String>,
+        pub wrong: Vec<usize>,
     }
 
-    pub fn diff_results(
-        name_a: &str,
-        a: &[[u32; 4]],
-        name_b: &str,
-        b: &[[u32; 4]],
-        rays: &[Ray],
-        every: bool,
-    ) -> DiffSummary {
+    pub fn diff(a: &[[u32; 4]], b: &[[u32; 4]]) -> Diff {
         assert_eq!(a.len(), b.len());
-        let mut s = DiffSummary {
+        let mut s = Diff {
             total: a.len(),
             hits_a: 0,
             hits_b: 0,
@@ -1309,31 +1275,15 @@ mod walk {
             exact_bits: 0,
             max_dt: 0.0,
             max_duv: 0.0,
-            examples: Vec::new(),
+            wrong: Vec::new(),
         };
-        let fmt_hit = |w: [u32; 4]| -> String {
-            if w[0] == MISS {
-                format!("miss (tmax={:.4}, raw={w:08x?})", f32::from_bits(w[1]))
-            } else {
-                format!(
-                    "hit prim={} t={:.6} uv=({:.5}, {:.5}) raw={w:08x?}",
-                    w[0],
-                    f32::from_bits(w[1]),
-                    f32::from_bits(w[2]),
-                    f32::from_bits(w[3])
-                )
-            }
-        };
-        for k in 0..a.len() {
-            let (wa, wb) = (a[k], b[k]);
+        for (k, (&wa, &wb)) in a.iter().zip(b).enumerate() {
             let ha = wa[0] != MISS;
             let hb = wb[0] != MISS;
             s.hits_a += usize::from(ha);
             s.hits_b += usize::from(hb);
-            let verdict_same = ha == hb;
-            s.hit_miss_agree += usize::from(verdict_same);
-            let bits_same = wa == wb;
-            s.exact_bits += usize::from(bits_same);
+            s.hit_miss_agree += usize::from(ha == hb);
+            s.exact_bits += usize::from(wa == wb);
             let close = match (ha, hb) {
                 (false, false) => true,
                 (true, true) => {
@@ -1352,42 +1302,59 @@ mod walk {
                 _ => false,
             };
             s.close_agree += usize::from(close);
-            if every || (!close && s.examples.len() < 5) {
-                let r = &rays[k];
-                s.examples.push(format!(
-                    "  ray {k}: tmax={} origin={:?} dir={:?}\n    {name_a}: {}\n    {name_b}: {}",
-                    r.tmax,
-                    r.origin,
-                    r.dir,
-                    fmt_hit(wa),
-                    fmt_hit(wb),
-                ));
+            if !close {
+                s.wrong.push(k);
             }
         }
         s
     }
 
-    fn print_diff(label: &str, d: &DiffSummary) {
-        let miss_disagree = d.total - d.hit_miss_agree;
-        let close_disagree = d.total - d.close_agree;
+    pub fn print_diff(names: [&str; 2], a: &[[u32; 4]], b: &[[u32; 4]], rays: &[Ray], every: bool) -> bool {
+        let d = diff(a, b);
+        let [name_a, name_b] = names;
         println!(
-            "{label}: {}/{} hit/miss agree ({miss_disagree} differ; hits {} vs {}), {}/{} shared-hit prim agree, {}/{} close to 1e-4 ({close_disagree} differ, max |dt|={:.2e}, max |duv|={:.2e}), {}/{} exact bits",
+            "diff {name_a} vs {name_b}: {}/{} hit/miss agree ({} differ; hits {} vs {}), {}/{} shared-hit prim agree, {}/{} close to 1e-4 ({} differ, max |dt|={:.2e}, max |duv|={:.2e}), {}/{} exact bits",
             d.hit_miss_agree,
             d.total,
+            d.total - d.hit_miss_agree,
             d.hits_a,
             d.hits_b,
             d.prim_agree,
             d.shared_hits,
             d.close_agree,
             d.total,
+            d.total - d.close_agree,
             d.max_dt,
             d.max_duv,
             d.exact_bits,
             d.total,
         );
-        for line in &d.examples {
-            println!("{line}");
+        let fmt_hit = |w: [u32; 4]| -> String {
+            if w[0] == MISS {
+                format!("miss (tmax={:.4}, raw={w:08x?})", f32::from_bits(w[1]))
+            } else {
+                format!(
+                    "hit prim={} t={:.6} uv=({:.5}, {:.5}) raw={w:08x?}",
+                    w[0],
+                    f32::from_bits(w[1]),
+                    f32::from_bits(w[2]),
+                    f32::from_bits(w[3])
+                )
+            }
+        };
+        let shown: Vec<usize> = if every { (0..d.total).collect() } else { d.wrong.iter().copied().take(5).collect() };
+        for k in shown {
+            let r = &rays[k];
+            println!(
+                "  ray {k}: tmax={} origin={:?} dir={:?}\n    {name_a}: {}\n    {name_b}: {}",
+                r.tmax,
+                r.origin,
+                r.dir,
+                fmt_hit(a[k]),
+                fmt_hit(b[k]),
+            );
         }
+        d.close_agree == d.total
     }
 
     struct TimingStats {
@@ -1412,54 +1379,92 @@ mod walk {
         }
     }
 
+    use pengvin_gpu::host_rt::pool::{AsSlabPool, OwnedAs, create_as_in_pool};
+
     struct HostAccel {
-        blas: VkAccelerationStructureKHR,
-        blas_buf: VkBufferAlloc,
-        tlas: VkAccelerationStructureKHR,
-        tlas_buf: VkBufferAlloc,
-        vertex_buf: VkBufferAlloc,
-        instance_buf: VkBufferAlloc,
+        tlas: OwnedAs,
+        _blas: OwnedAs,
+    }
+
+    fn build_as(
+        ctx: &'static VkContext,
+        pool: &AsSlabPool,
+        kind: u32,
+        geometry: &VkAccelerationStructureGeometryKHR,
+        count: u32,
+    ) -> Result<OwnedAs, VkError> {
+        let missing = |name: &str| VkError::Unsupported(name.into());
+        let get_sizes = ctx
+            .dev
+            .get_acceleration_structure_build_sizes_khr
+            .ok_or_else(|| missing("vkGetAccelerationStructureBuildSizesKHR"))?;
+        let cmd_build = ctx.dev.cmd_build_acceleration_structures_khr.ok_or_else(|| missing("vkCmdBuildAccelerationStructuresKHR"))?;
+        let scratch_align = ctx.scratch_alignment;
+
+        let mut build = VkAccelerationStructureBuildGeometryInfoKHR {
+            sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+            pNext: std::ptr::null(),
+            r#type: kind,
+            flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+            mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            srcAccelerationStructure: VK_NULL_HANDLE,
+            dstAccelerationStructure: VK_NULL_HANDLE,
+            geometryCount: 1,
+            pGeometries: geometry,
+            ppGeometries: std::ptr::null(),
+            scratchData: VkDeviceOrHostAddressKHR { deviceAddress: 0 },
+        };
+        let mut sizes = VkAccelerationStructureBuildSizesInfoKHR {
+            sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+            pNext: std::ptr::null_mut(),
+            accelerationStructureSize: 0,
+            updateScratchSize: 0,
+            buildScratchSize: 0,
+        };
+        unsafe { get_sizes(ctx.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build, &count, &mut sizes) };
+        let accel = create_as_in_pool(ctx, pool, kind, sizes.accelerationStructureSize).map_err(VkError::Unsupported)?;
+        let scratch = ctx.create_buffer(
+            sizes.buildScratchSize.max(256) + scratch_align,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            true,
+        )?;
+        build.dstAccelerationStructure = accel.handle;
+        build.scratchData = VkDeviceOrHostAddressKHR {
+            deviceAddress: (scratch.device_address + scratch_align - 1) & !(scratch_align - 1),
+        };
+        let range = VkAccelerationStructureBuildRangeInfoKHR {
+            primitiveCount: count,
+            primitiveOffset: 0,
+            firstVertex: 0,
+            transformOffset: 0,
+        };
+        let range_ptr: *const VkAccelerationStructureBuildRangeInfoKHR = &range;
+        let barrier = VkMemoryBarrier2::between(
+            (VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR),
+            (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR),
+        );
+        ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
+            unsafe {
+                cmd_build(cmd, 1, &build, &range_ptr);
+                ctx.barriers(cmd, &[barrier], &[], &[]);
+            }
+            Ok(())
+        })?;
+        Ok(accel)
     }
 
     impl HostAccel {
-        fn build(ctx: &VkContext, tris: &[[[f32; 3]; 3]]) -> Result<Self, VkError> {
-            let create_as = ctx
-                .dev
-                .create_acceleration_structure_khr
-                .ok_or_else(|| VkError::Unsupported("vkCreateAccelerationStructureKHR".into()))?;
-            let get_sizes = ctx
-                .dev
-                .get_acceleration_structure_build_sizes_khr
-                .ok_or_else(|| VkError::Unsupported("vkGetAccelerationStructureBuildSizesKHR".into()))?;
-            let get_addr = ctx
-                .dev
-                .get_acceleration_structure_device_address_khr
-                .ok_or_else(|| VkError::Unsupported("vkGetAccelerationStructureDeviceAddressKHR".into()))?;
-            let cmd_build = ctx
-                .dev
-                .cmd_build_acceleration_structures_khr
-                .ok_or_else(|| VkError::Unsupported("vkCmdBuildAccelerationStructuresKHR".into()))?;
-
-            let scratch_align = u64::from(ctx.acceleration_structure_props.minAccelerationStructureScratchOffsetAlignment).max(256);
-            let align_up = |addr: u64, align: u64| (addr + align - 1) & !(align - 1);
-
-            let vertex_bytes = (tris.len() * 3 * 12) as u64;
+        fn build(ctx: &'static VkContext, tris: &[[[f32; 3]; 3]]) -> Result<Self, VkError> {
+            let pool = AsSlabPool::new(ctx);
+            let verts: Vec<f32> = tris.iter().flatten().flatten().copied().collect();
             let vertex_buf = ctx.create_buffer(
-                vertex_bytes.max(64),
+                (verts.len() as u64 * 4).max(64),
                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 true,
             )?;
-            let mut verts = Vec::with_capacity(tris.len() * 9);
-            for tri in tris {
-                for p in tri {
-                    verts.extend_from_slice(p);
-                }
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vertex_buf.mapped, vertex_bytes as usize);
-            }
-
+            unsafe { std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vertex_buf.mapped, verts.len() * 4) };
             let blas_geom = VkAccelerationStructureGeometryKHR {
                 sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
                 pNext: std::ptr::null(),
@@ -1479,91 +1484,7 @@ mod walk {
                 },
                 flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
             };
-            let mut blas_build = VkAccelerationStructureBuildGeometryInfoKHR {
-                sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-                pNext: std::ptr::null(),
-                r#type: VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-                flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-                mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-                srcAccelerationStructure: VK_NULL_HANDLE,
-                dstAccelerationStructure: VK_NULL_HANDLE,
-                geometryCount: 1,
-                pGeometries: &blas_geom,
-                ppGeometries: std::ptr::null(),
-                scratchData: VkDeviceOrHostAddressKHR { deviceAddress: 0 },
-            };
-            let prim_count = tris.len() as u32;
-            let mut blas_sizes = VkAccelerationStructureBuildSizesInfoKHR {
-                sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
-                pNext: std::ptr::null_mut(),
-                accelerationStructureSize: 0,
-                updateScratchSize: 0,
-                buildScratchSize: 0,
-            };
-            unsafe {
-                get_sizes(
-                    ctx.device,
-                    VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                    &blas_build,
-                    &prim_count,
-                    &mut blas_sizes,
-                );
-            }
-            let blas_buf = ctx.create_buffer(
-                blas_sizes.accelerationStructureSize.max(256),
-                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                true,
-            )?;
-            let blas_create = VkAccelerationStructureCreateInfoKHR {
-                sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-                pNext: std::ptr::null(),
-                createFlags: 0,
-                buffer: blas_buf.buffer,
-                offset: 0,
-                size: blas_sizes.accelerationStructureSize,
-                r#type: VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-                deviceAddress: 0,
-            };
-            let mut blas = VK_NULL_HANDLE;
-            VkError::check("vkCreateAccelerationStructureKHR(BLAS)", unsafe {
-                create_as(ctx.device, &blas_create, std::ptr::null(), &mut blas)
-            })?;
-            let blas_scratch = ctx.create_buffer(
-                blas_sizes.buildScratchSize.max(256) + scratch_align,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                true,
-            )?;
-            blas_build.dstAccelerationStructure = blas;
-            blas_build.scratchData = VkDeviceOrHostAddressKHR {
-                deviceAddress: align_up(blas_scratch.device_address, scratch_align),
-            };
-            let blas_range = VkAccelerationStructureBuildRangeInfoKHR {
-                primitiveCount: prim_count,
-                primitiveOffset: 0,
-                firstVertex: 0,
-                transformOffset: 0,
-            };
-            let blas_range_ptr: *const VkAccelerationStructureBuildRangeInfoKHR = &blas_range;
-            let blas_res = ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
-                unsafe { cmd_build(cmd, 1, &blas_build, &blas_range_ptr) };
-                Ok(())
-            });
-            ctx.destroy_buffer_alloc(blas_scratch);
-            blas_res?;
-
-            let blas_addr = unsafe {
-                get_addr(
-                    ctx.device,
-                    &VkAccelerationStructureDeviceAddressInfoKHR {
-                        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-                        pNext: std::ptr::null(),
-                        accelerationStructure: blas,
-                    },
-                )
-            };
-
+            let blas = build_as(ctx, &pool, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &blas_geom, tris.len() as u32)?;
             let instance_buf = ctx.create_buffer(
                 size_of::<VkAccelerationStructureInstanceKHR>() as u64,
                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
@@ -1576,11 +1497,9 @@ mod walk {
                 },
                 instanceCustomIndexAndMask: 0xFF << 24,
                 instanceShaderBindingTableRecordOffsetAndFlags: 0,
-                accelerationStructureReference: blas_addr,
+                accelerationStructureReference: blas.bda,
             };
-            unsafe {
-                std::ptr::write(instance_buf.mapped.cast::<VkAccelerationStructureInstanceKHR>(), inst);
-            }
+            unsafe { std::ptr::write(instance_buf.mapped.cast::<VkAccelerationStructureInstanceKHR>(), inst) };
             let tlas_geom = VkAccelerationStructureGeometryKHR {
                 sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
                 pNext: std::ptr::null(),
@@ -1595,116 +1514,8 @@ mod walk {
                 },
                 flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
             };
-            let mut tlas_build = VkAccelerationStructureBuildGeometryInfoKHR {
-                sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-                pNext: std::ptr::null(),
-                r#type: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-                flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-                mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-                srcAccelerationStructure: VK_NULL_HANDLE,
-                dstAccelerationStructure: VK_NULL_HANDLE,
-                geometryCount: 1,
-                pGeometries: &tlas_geom,
-                ppGeometries: std::ptr::null(),
-                scratchData: VkDeviceOrHostAddressKHR { deviceAddress: 0 },
-            };
-            let inst_count = 1u32;
-            let mut tlas_sizes = VkAccelerationStructureBuildSizesInfoKHR {
-                sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
-                pNext: std::ptr::null_mut(),
-                accelerationStructureSize: 0,
-                updateScratchSize: 0,
-                buildScratchSize: 0,
-            };
-            unsafe {
-                get_sizes(
-                    ctx.device,
-                    VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                    &tlas_build,
-                    &inst_count,
-                    &mut tlas_sizes,
-                );
-            }
-            let tlas_buf = ctx.create_buffer(
-                tlas_sizes.accelerationStructureSize.max(256),
-                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                true,
-            )?;
-            let tlas_create = VkAccelerationStructureCreateInfoKHR {
-                sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-                pNext: std::ptr::null(),
-                createFlags: 0,
-                buffer: tlas_buf.buffer,
-                offset: 0,
-                size: tlas_sizes.accelerationStructureSize,
-                r#type: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-                deviceAddress: 0,
-            };
-            let mut tlas = VK_NULL_HANDLE;
-            VkError::check("vkCreateAccelerationStructureKHR(TLAS)", unsafe {
-                create_as(ctx.device, &tlas_create, std::ptr::null(), &mut tlas)
-            })?;
-            let tlas_scratch = ctx.create_buffer(
-                tlas_sizes.buildScratchSize.max(256) + scratch_align,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                true,
-            )?;
-            tlas_build.dstAccelerationStructure = tlas;
-            tlas_build.scratchData = VkDeviceOrHostAddressKHR {
-                deviceAddress: align_up(tlas_scratch.device_address, scratch_align),
-            };
-            let tlas_range = VkAccelerationStructureBuildRangeInfoKHR {
-                primitiveCount: 1,
-                primitiveOffset: 0,
-                firstVertex: 0,
-                transformOffset: 0,
-            };
-            let tlas_range_ptr: *const VkAccelerationStructureBuildRangeInfoKHR = &tlas_range;
-            let barrier = VkMemoryBarrier2 {
-                sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                pNext: std::ptr::null(),
-                srcStageMask: VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                srcAccessMask: VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-                dstStageMask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                dstAccessMask: VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-            };
-            let dep = VkDependencyInfo {
-                sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                pNext: std::ptr::null(),
-                dependencyFlags: 0,
-                memoryBarrierCount: 1,
-                pMemoryBarriers: &barrier,
-                bufferMemoryBarrierCount: 0,
-                pBufferMemoryBarriers: std::ptr::null(),
-                imageMemoryBarrierCount: 0,
-                pImageMemoryBarriers: std::ptr::null(),
-            };
-            let tlas_res = ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
-                unsafe {
-                    cmd_build(cmd, 1, &tlas_build, &tlas_range_ptr);
-                    (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep);
-                }
-                Ok(())
-            });
-            ctx.destroy_buffer_alloc(tlas_scratch);
-            tlas_res?;
-
-            Ok(Self { blas, blas_buf, tlas, tlas_buf, vertex_buf, instance_buf })
-        }
-
-        fn destroy(self, ctx: &VkContext) {
-            if let Some(destroy_as) = ctx.dev.destroy_acceleration_structure_khr {
-                unsafe {
-                    destroy_as(ctx.device, self.tlas, std::ptr::null());
-                    destroy_as(ctx.device, self.blas, std::ptr::null());
-                }
-            }
-            ctx.destroy_buffer_alloc(self.tlas_buf);
-            ctx.destroy_buffer_alloc(self.blas_buf);
-            ctx.destroy_buffer_alloc(self.instance_buf);
-            ctx.destroy_buffer_alloc(self.vertex_buf);
+            let tlas = build_as(ctx, &pool, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &tlas_geom, 1)?;
+            Ok(Self { tlas, _blas: blas })
         }
     }
 
@@ -1712,8 +1523,6 @@ mod walk {
         let tris = build_triangles(cfg.triangles);
         let bvh = build_bvh4(&tris);
         let rays = build_rays(cfg.rays);
-        let code = walk_code();
-        let program = Program::new(&code, true).expect("walk program decodes");
         println!(
             "walk scene: {} triangles, {} BVH4 box32 nodes (depth {}, {} KiB), {} rays (interpreter diff over {} rays), {} timed iters (+{} warmup)",
             tris.len(),
@@ -1726,8 +1535,7 @@ mod walk {
             cfg.warmup,
         );
 
-        let (interp_out, interp_ns_per_ray) =
-            run_interpreter(&program, &bvh, &rays[..cfg.diff_rays]).expect("interpreter walk");
+        let (interp_out, interp_ns_per_ray) = interpret(&bvh, &rays[..cfg.diff_rays], 1 << 20).expect("interpreter walk");
         let interp_hits = interp_out.iter().filter(|w| w[0] != MISS).count();
         println!(
             "  (a) interpreter: {} rays, {} hits, {:.1} ns/ray (CPU wall)",
@@ -1735,94 +1543,39 @@ mod walk {
         );
 
         if cfg.only_cpu {
-            let options = ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: true,
-                vgprs: 32,
-                workgroup_size: WALK_IO.threads,
-                lds_bytes: WALK_IO.lds_bytes(),
-                user_sgpr_count: 14,
-                compute_rsrc2: WALK_IO.rsrc2,
-                target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() },
-                ..ShaderOptions::default()
-            };
-            let compiled = translate_gfx10_to_spirv(&code, &options).expect("walk program translates");
-            let rq_spv = ray_query_spirv();
+            let options = shader_options(WALK_IO, Target { gfx: HostGfx::Gfx10_3, ..Target::default() });
+            let compiled = translate_gfx10_to_spirv(&walk_code(), &options).expect("walk program translates");
             println!(
                 "offline check ok: bvh64 SPIR-V {} words, ray_query SPIR-V {} words (no Vulkan opened)",
                 compiled.words.len(),
-                rq_spv.len()
+                ray_query_spirv(false).len()
             );
             return true;
         }
 
         let ctx = VkContext::global().expect("Vulkan");
         let host = ctx.host().generation().unwrap_or(HostGfx::Gfx12);
-        let runner = Runner::new(ctx).expect("harness runner");
-        runner
-            .declare((4 << 20, 1 << 37))
-            .expect("the driver maps memory at chosen addresses (VK_DRIVER_FILES of the patched Mesa)");
-
-        let round_page = |n: usize| (n.max(1) + 0xffff) & !0xffff;
-        let mut nodes_mem = bvh.bytes.clone();
-        nodes_mem.resize(round_page(nodes_mem.len()), 0);
-        let packed_rays = pack_rays(&rays);
-        let mut rays_mem: Vec<u8> = packed_rays.iter().flat_map(|w| w.to_le_bytes()).collect();
-        rays_mem.resize(round_page(rays_mem.len()), 0);
-        let out_mem = vec![0u8; round_page(rays.len() * 16)];
-        runner
-            .place(&[(WALK_NODES, nodes_mem), (WALK_RAYS, rays_mem), (WALK_OUT, out_mem)])
-            .expect("place walk memory");
+        let words = pack_rays(&rays);
+        let runner = place(ctx, &bvh, &words);
         println!(
             "device: {} ({host:?}), timestamp_period={:.2} ns, VK_KHR_acceleration_structure={}, VK_KHR_ray_query={}",
-            ctx.device_name, ctx.timestamp_period_ns, ctx.extensions.acceleration_structure, ctx.extensions.ray_query
+            ctx.device_name, ctx.properties.limits.timestamp_period, ctx.extensions.acceleration_structure, ctx.extensions.ray_query
         );
 
-        let options = ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: true,
-            vgprs: 32,
-            workgroup_size: WALK_IO.threads,
-            lds_bytes: WALK_IO.lds_bytes(),
-            user_sgpr_count: 14,
-            compute_rsrc2: WALK_IO.rsrc2,
-            target: Target {
-                ray_nodes: if cfg.lowered { RayNodes::Lowered } else { RayNodes::Native },
-                rdna1_box_unroll: !cfg.loop_boxes,
-                rdna1_box_keys: !cfg.float_order,
-                rtz_f32: ctx.host().base_target().rtz_f32,
-                ..ctx.host().shader_facts.target(host)
-            },
-            ..ShaderOptions::default()
-        };
+        let options = shader_options(WALK_IO, Target {
+            ray_nodes: if cfg.lowered { RayNodes::Lowered } else { RayNodes::Native },
+            rdna1_box_unroll: !cfg.loop_boxes,
+            rdna1_box_keys: !cfg.float_order,
+            rtz_f32: ctx.host().base_target().rtz_f32,
+            ..ctx.host().shader_facts.target(host)
+        });
         if cfg.lowered && host == HostGfx::Gfx10_1 {
             println!("RDNA1: RTZ {}, unrolled {}, integer keys {}", options.target.rtz_f32,
                 options.target.rdna1_box_unroll, options.target.rdna1_box_keys);
         }
-        let compiled = translate_gfx10_to_spirv(&code, &options).expect("walk program translates");
-        let bvh_pipe = runner.pipeline(&compiled.words, true).expect("bvh64 walk pipeline");
-        let push = walk_push(&bvh, rays.len() as u32);
-        let groups = [rays.len().div_ceil(64) as u32, 1, 1];
-        let out_slice = unsafe { std::slice::from_raw_parts_mut(WALK_OUT as *mut u32, rays.len() * 4) };
-        out_slice.fill(0x5a5a_5a5a);
-        runner.dispatch_title(bvh_pipe, &push, groups).expect("bvh64 walk dispatch");
-        let bvh_out: Vec<[u32; 4]> = out_slice.as_chunks::<4>().0.to_vec();
-        let bvh_times = runner
-            .time_title(bvh_pipe, &push, groups, cfg.warmup, cfg.iters)
-            .expect("bvh64 walk timing");
+        let (bvh_out, bvh_times) = on_card(&runner, &options, &bvh, rays.len(), cfg.warmup, cfg.iters);
         let bvh_stats = summarize_timing(bvh_times, rays.len());
-        runner.destroy(bvh_pipe);
-
-        let diff_interp_bvh = diff_results(
-            "interpreter",
-            &interp_out,
-            "bvh64",
-            &bvh_out[..cfg.diff_rays],
-            &rays[..cfg.diff_rays],
-            cfg.every,
-        );
-        print_diff("diff interpreter vs bvh64", &diff_interp_bvh);
-        let ok = diff_interp_bvh.close_agree == diff_interp_bvh.total;
+        let ok = print_diff(["interpreter", "bvh64"], &interp_out, &bvh_out[..cfg.diff_rays], &rays, cfg.every);
 
         let mut rq_stats: Option<TimingStats> = None;
         let mut rq_hits: Option<usize> = None;
@@ -1835,50 +1588,12 @@ mod walk {
             );
         } else {
             let accel = HostAccel::build(ctx, &tris).expect("build host BLAS/TLAS");
-            let rq_rays_buf = runner.bound_buffer(rays.len() * 64).expect("rq ray buffer");
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    packed_rays.as_ptr().cast::<u8>(),
-                    rq_rays_buf.mapped,
-                    rays.len() * 64,
-                );
-            }
-            let rq_out_buf = runner.bound_buffer(rays.len() * 16).expect("rq output buffer");
-            unsafe { std::ptr::write_bytes(rq_out_buf.mapped, 0x5a, rays.len() * 16) };
-
-            let seen = [
-                Seen { binding: 0, held: Held::AccelerationStructure(accel.tlas) },
-                Seen { binding: 1, held: Held::Storage(&rq_rays_buf) },
-                Seen { binding: 2, held: Held::Storage(&rq_out_buf) },
-            ];
-            let rq_spv = ray_query_spirv();
-            let rq_pipe = runner.native(&rq_spv, 64, &seen).expect("ray_query pipeline");
-            runner.dispatch_native(&rq_pipe, &seen, groups).expect("ray_query dispatch");
-            let rq_raw = unsafe { std::slice::from_raw_parts(rq_out_buf.mapped.cast::<u32>(), rays.len() * 4) };
-            let rq_out: Vec<[u32; 4]> = rq_raw.as_chunks::<4>().0.to_vec();
+            let (rq_out, rq_times) = ray_query(&runner, accel.tlas.handle, &words, cfg.warmup, cfg.iters, false);
+            drop(accel);
             rq_hits = Some(rq_out.iter().filter(|w| w[0] != MISS).count());
-
-            let rq_times = runner
-                .time_native(&rq_pipe, &seen, groups, cfg.warmup, cfg.iters)
-                .expect("ray_query timing");
             rq_stats = Some(summarize_timing(rq_times, rays.len()));
-
-            runner.destroy_native(rq_pipe);
-            ctx.destroy_buffer_alloc(rq_out_buf);
-            ctx.destroy_buffer_alloc(rq_rays_buf);
-            accel.destroy(ctx);
-
-            let diff_interp_rq = diff_results(
-                "interpreter",
-                &interp_out,
-                "ray_query",
-                &rq_out[..cfg.diff_rays],
-                &rays[..cfg.diff_rays],
-                cfg.every,
-            );
-            print_diff("diff interpreter vs ray_query", &diff_interp_rq);
-            let diff_bvh_rq = diff_results("bvh64", &bvh_out, "ray_query", &rq_out, &rays, cfg.every);
-            print_diff("diff bvh64 vs ray_query", &diff_bvh_rq);
+            print_diff(["interpreter", "ray_query"], &interp_out, &rq_out[..cfg.diff_rays], &rays, cfg.every);
+            print_diff(["bvh64", "ray_query"], &bvh_out, &rq_out, &rays, cfg.every);
             // Report any hit/miss divergence loudly, but only fail exit status if interpreter vs bvh64 disagrees
             // (ray_query may have known f32 box/edge tie deltas on grazing rays, which are measured here).
         }
@@ -1924,132 +1639,32 @@ mod walk {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pengvin_shader::gfx10::exec::Trap;
-
-    fn validate_spirv(words: &[u32], label: &str) {
-        let mut child = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.3", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn spirv-val");
-        use std::io::Write;
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        child.stdin.take().unwrap().write_all(&bytes).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "spirv-val rejected {label}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn modelled(group: &Group, batch: &[Ray], regions: Regions) -> Vec<u8> {
-        let nodes = scene();
-        let program = Program::new(&code(group.wide), true).unwrap();
-        let mut input = [0; 64 * 16];
-        ray_input(group, batch, regions.nodes, &mut input);
-        let mut shadow = Shadow::new(|addr, out: &mut [u8]| {
-            if addr == regions.rays {
-                put(out, 0, &input);
-            } else if addr == regions.out {
-                out.fill(0);
-            } else if let Some(page) = addr
-                .checked_sub(regions.nodes)
-                .and_then(|offset| nodes.get(offset as usize..))
-                .and_then(|tail| tail.get(..out.len()))
-            {
-                out.copy_from_slice(page);
-            } else {
-                return false;
-            }
-            true
-        });
-        let push = ray_push(group, regions);
-        let ran = dispatch::Dispatch::new(&program, &RAY_IO, &push).run([1, 1, 1], &mut shadow, 1 << 16);
-        assert!(ran.stuck.is_none() && !ran.late, "{}: {ran:?}", group.name);
-        let page = shadow.written.remove(&regions.out).unwrap();
-        assert!((0..64 * 16).all(|at| page.has(at)));
-        page.bytes[..64 * 16].to_vec()
-    }
-
-}
-
 mod host_rt_check {
+    use super::walk::*;
     use super::*;
     use pengvin_gpu::host_rt::{
         D3D12_AS_TYPE_BOTTOM_LEVEL, D3D12_AS_TYPE_TOP_LEVEL, D3D12_BUILD_FLAG_PERFORM_UPDATE,
         D3D12_COPY_MODE_CLONE, D3D12_COPY_MODE_COMPACT, D3D12_POSTBUILD_COMPACTED_SIZE,
         HostRtEngine, MESHLET_FLIP_WINDING_BIT, OwnedBuild, OwnedGeometry, ROCKSTAR_MESHLET_IFMT,
-        ROCKSTAR_QUANT24_VFMT, XboxBuildInputs, kernels,
+        ROCKSTAR_QUANT24_VFMT, XboxBuildInputs,
     };
-    use pengvin_gpu::vk::harness::{Held, Seen};
-    use pengvin_gpu::vk::{VkBufferAlloc, VkError};
 
-    const WALK_NODES: u64 = 0x08_0000_0000;
-    const WALK_RAYS: u64 = 0x10_2000_0000;
-    const WALK_OUT: u64 = 0x10_3000_0000;
-    const WALK_IO: ComputeIo = ComputeIo { rsrc2: (14 << 1) | (1 << 7) | (32 << 15), threads: [64, 1, 1] };
-    const TRI_ID_UV: u32 = 1 | (2 << 2);
+    type Xfm = [[f32; 4]; 3];
+    type Grid = (Vec<[f32; 3]>, Vec<[u32; 3]>);
 
-    #[derive(Clone, Copy)]
-    struct Aabb {
-        min: [f32; 3],
-        max: [f32; 3],
-    }
+    const BLAS0_XFM: Xfm = [[0.8, -0.6, 0.0, 0.25], [0.6, 0.8, 0.0, -0.15], [0.0, 0.0, 1.0, 0.1]];
+    const BLAS1_XFM: Xfm = [[1.0, 0.0, 0.0, -0.3], [0.0, 0.7, -0.7, 0.2], [0.0, 0.7, 0.7, -0.1]];
+    const INSTANCES: [Xfm; 7] = [
+        [[1.0, 0.0, 0.0, -3.5], [0.0, 1.0, 0.0, -2.5], [0.0, 0.0, 1.0, 0.0]],
+        [[1.0, 0.0, 0.0, 3.2], [0.0, 1.0, 0.0, -2.2], [0.0, 0.0, 1.0, 0.5]],
+        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -2.5]],
+        [[1.0, 0.0, 0.0, -3.0], [0.0, 1.0, 0.0, 2.8], [0.0, 0.0, 1.0, 1.0]],
+        [[1.0, 0.0, 0.0, 3.0], [0.0, 1.0, 0.0, 2.6], [0.0, 0.0, 1.0, -1.0]],
+        [[0.0, -1.0, 0.0, 0.2], [1.0, 0.0, 0.0, 3.2], [0.0, 0.0, 1.0, 2.5]],
+        [[1.0, 0.0, 0.0, 0.0], [0.0, 0.8, -0.6, -3.0], [0.0, 0.6, 0.8, 2.2]],
+    ];
 
-    impl Aabb {
-        fn empty() -> Self {
-            Self { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] }
-        }
-
-        fn of_tri(tri: &[[f32; 3]; 3]) -> Self {
-            let mut b = Self::empty();
-            for p in tri {
-                for c in 0..3 {
-                    b.min[c] = b.min[c].min(p[c]);
-                    b.max[c] = b.max[c].max(p[c]);
-                }
-            }
-            b
-        }
-
-        fn union(self, other: Self) -> Self {
-            Self {
-                min: [
-                    self.min[0].min(other.min[0]),
-                    self.min[1].min(other.min[1]),
-                    self.min[2].min(other.min[2]),
-                ],
-                max: [
-                    self.max[0].max(other.max[0]),
-                    self.max[1].max(other.max[1]),
-                    self.max[2].max(other.max[2]),
-                ],
-            }
-        }
-
-        fn centroid(self) -> [f32; 3] {
-            [
-                0.5 * (self.min[0] + self.max[0]),
-                0.5 * (self.min[1] + self.max[1]),
-                0.5 * (self.min[2] + self.max[2]),
-            ]
-        }
-    }
-
-    pub struct ConsoleBvh4 {
-        pub bytes: Vec<u8>,
-        pub root_ptr: u32,
-        pub internal_nodes: usize,
-        pub max_depth: usize,
-    }
-
-    fn apply_xfm(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
+    fn apply_xfm(m: &Xfm, p: [f32; 3]) -> [f32; 3] {
         [
             m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
             m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
@@ -2057,7 +1672,7 @@ mod host_rt_check {
         ]
     }
 
-    fn make_grid_mesh(cols: usize, rows: usize, scale: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    fn make_grid_mesh(cols: usize, rows: usize, scale: f32) -> Grid {
         let mut verts = Vec::with_capacity((cols + 1) * (rows + 1));
         for r in 0..=rows {
             for c in 0..=cols {
@@ -2081,7 +1696,7 @@ mod host_rt_check {
         (verts, tris)
     }
 
-    fn encode_quant24(verts: &[[f32; 3]], swizzle: u32) -> ([u8; 32], Vec<u8>) {
+    fn encode_quant24(verts: &[[f32; 3]]) -> (Vec<u8>, Vec<[f32; 3]>) {
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
         for v in verts {
@@ -2090,39 +1705,22 @@ mod host_rt_check {
                 max[c] = max[c].max(v[c]);
             }
         }
-        let chan = |v: [f32; 3]| -> [f32; 3] {
-            match swizzle {
-                0 => [v[2], v[1], v[0]],
-                1 => [v[2], v[0], v[1]],
-                _ => v,
-            }
-        };
-        let b = chan(min);
-        let hi = chan(max);
-        let qmax = [16_777_215.0f32, 16_777_215.0, 65_535.0];
-        let s = [
-            ((hi[0] - b[0]).max(1e-6)) / qmax[0],
-            ((hi[1] - b[1]).max(1e-6)) / qmax[1],
-            ((hi[2] - b[2]).max(1e-6)) / qmax[2],
-        ];
-        let mut hdr = [0u8; 32];
-        for k in 0..3 {
-            hdr[k * 4..k * 4 + 4].copy_from_slice(&b[k].to_le_bytes());
-            hdr[16 + k * 4..16 + k * 4 + 4].copy_from_slice(&s[k].to_le_bytes());
+        let limit = [65_535.0, 16_777_215.0, 16_777_215.0];
+        let step: [f32; 3] = std::array::from_fn(|c| (max[c] - min[c]).max(1e-6) / limit[c]);
+        let mut bytes = Vec::with_capacity(32 + verts.len() * 8);
+        for field in [min, step] {
+            bytes.extend(field.into_iter().rev().flat_map(f32::to_le_bytes));
+            bytes.extend([0; 4]);
         }
-        hdr[12..16].copy_from_slice(&swizzle.to_le_bytes());
-        let mut data = Vec::with_capacity(verts.len() * 8);
-        for &v in verts {
-            let cv = chan(v);
-            let q0 = (((cv[0] - b[0]) / s[0]).round().clamp(0.0, qmax[0])) as u32;
-            let q1 = (((cv[1] - b[1]) / s[1]).round().clamp(0.0, qmax[1])) as u32;
-            let q2 = (((cv[2] - b[2]) / s[2]).round().clamp(0.0, qmax[2])) as u32;
-            let w0 = (q0 << 8) | (q1 & 0xFF);
-            let w1 = (q2 << 16) | ((q1 >> 8) & 0xFFFF);
-            data.extend_from_slice(&w0.to_le_bytes());
-            data.extend_from_slice(&w1.to_le_bytes());
+        let mut snapped = Vec::with_capacity(verts.len());
+        for v in verts {
+            let q: [u32; 3] = std::array::from_fn(|c| ((v[c] - min[c]) / step[c]).round().clamp(0.0, limit[c]) as u32);
+            snapped.push(std::array::from_fn(|c| q[c] as f32 * step[c] + min[c]));
+            let [x, y, z] = q;
+            bytes.extend_from_slice(&((z << 8) | (y & 0xff)).to_le_bytes());
+            bytes.extend_from_slice(&((x << 16) | (y >> 8)).to_le_bytes());
         }
-        (hdr, data)
+        (bytes, snapped)
     }
 
     fn encode_meshlet_ib(tris: &[[u32; 3]], vcount: usize) -> Vec<u8> {
@@ -2142,164 +1740,60 @@ mod host_rt_check {
         out
     }
 
-    pub struct HostRtScene {
-        pub blas0_verts: Vec<[f32; 3]>,
-        pub blas0_indices: Vec<u16>,
-        pub blas0_xfm: [[f32; 4]; 3],
-        pub blas1_verts: Vec<[f32; 3]>,
-        pub blas1_indices: Vec<u32>,
-        pub blas1_xfm: [[f32; 4]; 3],
-        pub blas2_q24_hdr: [u8; 32],
-        pub blas2_q24_data: Vec<u8>,
-        pub blas2_meshlet_ib: Vec<u8>,
-        pub blas2_vcount: u32,
-        pub blas2_tricount: u32,
-        pub blas3_initial_verts: Vec<[f32; 3]>,
-        pub blas3_updated_verts: Vec<[f32; 3]>,
-        pub blas3_indices: Vec<u16>,
-        pub blas4_verts: Vec<[f32; 3]>,
-        pub blas4_indices: Vec<u16>,
-        pub blas5_rehydrate_verts: Vec<[f32; 3]>,
-        pub blas5_rehydrate_indices: Vec<u16>,
-        pub instance_xfms: Vec<[[f32; 4]; 3]>,
-        pub instance_base_tris: Vec<u32>,
-        pub world_tris: Vec<[[f32; 3]; 3]>,
+    fn corners(verts: &[[f32; 3]], tris: &[[u32; 3]], f: impl Fn([f32; 3]) -> [f32; 3]) -> Vec<[[f32; 3]; 3]> {
+        tris.iter().map(|t| t.map(|i| f(verts[i as usize]))).collect()
     }
 
-    impl HostRtScene {
-        pub fn build() -> Self {
-            let (v0, t0) = make_grid_mesh(6, 6, 1.4);
-            let blas0_indices: Vec<u16> = t0.iter().flat_map(|t| t.map(|i| i as u16)).collect();
-            let blas0_xfm = [
-                [0.8, -0.6, 0.0, 0.25],
-                [0.6, 0.8, 0.0, -0.15],
-                [0.0, 0.0, 1.0, 0.1],
+    fn short(tris: &[[u32; 3]]) -> Vec<u16> {
+        tris.iter().flat_map(|t| t.map(|i| i as u16)).collect()
+    }
+
+    struct Scene {
+        grids: [Grid; 6],
+        moved: Vec<[f32; 3]>,
+        quant24: Vec<u8>,
+        meshlets: Vec<u8>,
+        bases: Vec<u32>,
+        world: Vec<[[f32; 3]; 3]>,
+    }
+
+    impl Scene {
+        fn build() -> Self {
+            let grids = [(6, 6, 1.4), (5, 5, 1.3), (6, 6, 1.5), (5, 5, 1.2), (6, 5, 1.2), (5, 5, 1.3)]
+                .map(|(cols, rows, scale)| make_grid_mesh(cols, rows, scale));
+            let moved: Vec<[f32; 3]> = grids[3].0.iter().map(|p| [p[0] * 1.15, p[1] + 0.35, p[2] - 0.2]).collect();
+            let (raw, tris) = &grids[2];
+            let (quant24, snapped) = encode_quant24(raw);
+            let meshlets = encode_meshlet_ib(tris, raw.len());
+            let flipped: Vec<_> = tris.iter().map(|&[a, b, c]| [c, b, a]).collect();
+            let local = [
+                corners(&grids[0].0, &grids[0].1, |p| apply_xfm(&BLAS0_XFM, p)),
+                corners(&grids[1].0, &grids[1].1, |p| apply_xfm(&BLAS1_XFM, p)),
+                corners(&snapped, &flipped, |p| p),
+                corners(&moved, &grids[3].1, |p| p),
+                corners(&grids[4].0, &grids[4].1, |p| p),
+                corners(&grids[4].0, &grids[4].1, |p| p),
+                corners(&grids[5].0, &grids[5].1, |p| p),
             ];
-
-            let (v1, t1) = make_grid_mesh(5, 5, 1.3);
-            let blas1_indices: Vec<u32> = t1.iter().flat_map(|t| *t).collect();
-            let blas1_xfm = [
-                [1.0, 0.0, 0.0, -0.3],
-                [0.0, 0.7, -0.7, 0.2],
-                [0.0, 0.7, 0.7, -0.1],
-            ];
-
-            let (v2_raw, t2) = make_grid_mesh(6, 6, 1.5);
-            let (blas2_q24_hdr, blas2_q24_data) = encode_quant24(&v2_raw, 0);
-            let blas2_decoded =
-                kernels::cpu_decode_quant24(&blas2_q24_hdr, &blas2_q24_data, v2_raw.len(), 8);
-            let blas2_meshlet_ib = encode_meshlet_ib(&t2, v2_raw.len());
-            let blas2_tris_flipped =
-                kernels::cpu_decode_meshlet_ib(&blas2_meshlet_ib, t2.len(), v2_raw.len() as u32, true);
-
-            let (v3_init, t3) = make_grid_mesh(5, 5, 1.2);
-            let v3_upd: Vec<[f32; 3]> =
-                v3_init.iter().map(|p| [p[0] * 1.15, p[1] + 0.35, p[2] - 0.2]).collect();
-            let blas3_indices: Vec<u16> = t3.iter().flat_map(|t| t.map(|i| i as u16)).collect();
-
-            let (v4, t4) = make_grid_mesh(6, 5, 1.2);
-            let blas4_indices: Vec<u16> = t4.iter().flat_map(|t| t.map(|i| i as u16)).collect();
-
-            let (v5, t5) = make_grid_mesh(5, 5, 1.3);
-            let blas5_indices: Vec<u16> = t5.iter().flat_map(|t| t.map(|i| i as u16)).collect();
-
-            let instance_xfms = vec![
-                [[1.0, 0.0, 0.0, -3.5], [0.0, 1.0, 0.0, -2.5], [0.0, 0.0, 1.0, 0.0]],
-                [[1.0, 0.0, 0.0, 3.2], [0.0, 1.0, 0.0, -2.2], [0.0, 0.0, 1.0, 0.5]],
-                [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -2.5]],
-                [[1.0, 0.0, 0.0, -3.0], [0.0, 1.0, 0.0, 2.8], [0.0, 0.0, 1.0, 1.0]],
-                [[1.0, 0.0, 0.0, 3.0], [0.0, 1.0, 0.0, 2.6], [0.0, 0.0, 1.0, -1.0]],
-                [[0.0, -1.0, 0.0, 0.2], [1.0, 0.0, 0.0, 3.2], [0.0, 0.0, 1.0, 2.5]],
-                [[1.0, 0.0, 0.0, 0.0], [0.0, 0.8, -0.6, -3.0], [0.0, 0.6, 0.8, 2.2]],
-            ];
-
-            let blas_local_tris: Vec<Vec<[[f32; 3]; 3]>> = vec![
-                t0.iter()
-                    .map(|&[a, b, c]| [
-                        apply_xfm(&blas0_xfm, v0[a as usize]),
-                        apply_xfm(&blas0_xfm, v0[b as usize]),
-                        apply_xfm(&blas0_xfm, v0[c as usize]),
-                    ])
-                    .collect(),
-                t1.iter()
-                    .map(|&[a, b, c]| [
-                        apply_xfm(&blas1_xfm, v1[a as usize]),
-                        apply_xfm(&blas1_xfm, v1[b as usize]),
-                        apply_xfm(&blas1_xfm, v1[c as usize]),
-                    ])
-                    .collect(),
-                blas2_tris_flipped
-                    .iter()
-                    .map(|&[a, b, c]| [
-                        blas2_decoded[a as usize],
-                        blas2_decoded[b as usize],
-                        blas2_decoded[c as usize],
-                    ])
-                    .collect(),
-                t3.iter().map(|&[a, b, c]| [v3_upd[a as usize], v3_upd[b as usize], v3_upd[c as usize]]).collect(),
-                t4.iter().map(|&[a, b, c]| [v4[a as usize], v4[b as usize], v4[c as usize]]).collect(),
-                t4.iter().map(|&[a, b, c]| [v4[a as usize], v4[b as usize], v4[c as usize]]).collect(),
-                t5.iter().map(|&[a, b, c]| [v5[a as usize], v5[b as usize], v5[c as usize]]).collect(),
-            ];
-
-            let mut world_tris = Vec::new();
-            let mut instance_base_tris = Vec::new();
-            for (inst_idx, local) in blas_local_tris.iter().enumerate() {
-                instance_base_tris.push(world_tris.len() as u32);
-                let xfm = &instance_xfms[inst_idx];
-                for tri in local {
-                    world_tris.push([
-                        apply_xfm(xfm, tri[0]),
-                        apply_xfm(xfm, tri[1]),
-                        apply_xfm(xfm, tri[2]),
-                    ]);
-                }
+            let (mut world, mut bases) = (Vec::new(), Vec::new());
+            for (tris, xfm) in local.iter().zip(&INSTANCES) {
+                bases.push(world.len() as u32);
+                world.extend(tris.iter().map(|t| t.map(|p| apply_xfm(xfm, p))));
             }
-
-            Self {
-                blas0_verts: v0,
-                blas0_indices,
-                blas0_xfm,
-                blas1_verts: v1,
-                blas1_indices,
-                blas1_xfm,
-                blas2_q24_hdr,
-                blas2_q24_data,
-                blas2_meshlet_ib,
-                blas2_vcount: v2_raw.len() as u32,
-                blas2_tricount: t2.len() as u32,
-                blas3_initial_verts: v3_init,
-                blas3_updated_verts: v3_upd,
-                blas3_indices,
-                blas4_verts: v4,
-                blas4_indices,
-                blas5_rehydrate_verts: v5,
-                blas5_rehydrate_indices: blas5_indices,
-                instance_xfms,
-                instance_base_tris,
-                world_tris,
-            }
+            Self { grids, moved, quant24, meshlets, bases, world }
         }
     }
 
-    pub fn build_rays(count: usize, instance_xfms: &[[[f32; 4]; 3]]) -> Vec<Ray> {
+    fn rays(count: usize) -> Vec<Ray> {
         let mut rng = Rng(0x9e37_79b9);
         let tmaxes = [100.0f32, 1000.0, 12.0, 6.5, 50.0, 1000.0, 16.0, 25.0];
         (0..count)
             .map(|k| {
-                let face = (k / 16) % 6;
                 let u = rng.within(-5.5, 5.5);
                 let v = rng.within(-5.5, 5.5);
-                let origin = match face {
-                    0 => [-9.0, u, v],
-                    1 => [9.0, u, v],
-                    2 => [u, -9.0, v],
-                    3 => [u, 9.0, v],
-                    4 => [u, v, -9.0],
-                    _ => [u, v, 9.0],
-                };
-                let aim = if k % 4 != 3 && !instance_xfms.is_empty() {
-                    let m = instance_xfms[k % instance_xfms.len()];
+                let origin = on_face((k / 16) % 6, u, v);
+                let aim = if k % 4 != 3 {
+                    let m = INSTANCES[k % INSTANCES.len()];
                     [
                         m[0][3] + rng.within(-0.85, 0.85),
                         m[1][3] + rng.within(-0.85, 0.85),
@@ -2315,576 +1809,7 @@ mod host_rt_check {
             .collect()
     }
 
-    pub fn build_bvh4(tris: &[[[f32; 3]; 3]]) -> ConsoleBvh4 {
-        let leaf_bytes = tris.len() * 64;
-        let boxes_base = (leaf_bytes + 127) & !127;
-        let mut bytes = vec![0u8; boxes_base];
-        let mut tri_aabbs = Vec::with_capacity(tris.len());
-        let mut tri_centroids = Vec::with_capacity(tris.len());
-        for (k, tri) in tris.iter().enumerate() {
-            let corners = [tri[0], tri[1], tri[2], [0.0; 3], [0.0; 3]];
-            triangles(&mut bytes, k * 64, &corners, TRI_ID_UV);
-            let aabb = Aabb::of_tri(tri);
-            tri_centroids.push(aabb.centroid());
-            tri_aabbs.push(aabb);
-        }
-
-        fn split_half<'a>(ids: &'a mut [u32], centroids: &[[f32; 3]]) -> (&'a mut [u32], &'a mut [u32]) {
-            let mut b = Aabb::empty();
-            for &id in ids.iter() {
-                let c = centroids[id as usize];
-                for a in 0..3 {
-                    b.min[a] = b.min[a].min(c[a]);
-                    b.max[a] = b.max[a].max(c[a]);
-                }
-            }
-            let ext = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
-            let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
-                0
-            } else if ext[1] >= ext[2] {
-                1
-            } else {
-                2
-            };
-            let mid = ids.len() / 2;
-            ids.select_nth_unstable_by(mid, |&x, &y| {
-                centroids[x as usize][axis].total_cmp(&centroids[y as usize][axis])
-            });
-            ids.split_at_mut(mid)
-        }
-
-        fn build_rec(
-            ids: &mut [u32],
-            tri_aabbs: &[Aabb],
-            tri_centroids: &[[f32; 3]],
-            bytes: &mut Vec<u8>,
-            depth: usize,
-            max_depth: &mut usize,
-            internal: &mut usize,
-        ) -> (u32, Aabb) {
-            *max_depth = (*max_depth).max(depth);
-            if ids.len() == 1 {
-                let id = ids[0];
-                return (id << 3, tri_aabbs[id as usize]);
-            }
-            let node_off = bytes.len();
-            bytes.resize(node_off + 128, 0);
-            *internal += 1;
-            let mut buckets: Vec<&mut [u32]> = Vec::with_capacity(4);
-            if ids.len() <= 4 {
-                let mut rest = ids;
-                while !rest.is_empty() {
-                    let (one, tail) = rest.split_at_mut(1);
-                    buckets.push(one);
-                    rest = tail;
-                }
-            } else {
-                let (left, right) = split_half(ids, tri_centroids);
-                if left.len() >= 2 {
-                    let (ll, lr) = split_half(left, tri_centroids);
-                    buckets.push(ll);
-                    buckets.push(lr);
-                } else {
-                    buckets.push(left);
-                }
-                if right.len() >= 2 {
-                    let (rl, rr) = split_half(right, tri_centroids);
-                    buckets.push(rl);
-                    buckets.push(rr);
-                } else {
-                    buckets.push(right);
-                }
-            }
-            let mut entries: Boxes = [(MISS, [f32::NAN; 3], [f32::NAN; 3]); 4];
-            let mut whole = Aabb::empty();
-            for (slot, bucket) in buckets.into_iter().enumerate() {
-                let (ptr, aabb) =
-                    build_rec(bucket, tri_aabbs, tri_centroids, bytes, depth + 1, max_depth, internal);
-                entries[slot] = (ptr, aabb.min, aabb.max);
-                whole = whole.union(aabb);
-            }
-            box32(bytes, node_off, &entries);
-            (((node_off >> 3) as u32) | 5, whole)
-        }
-
-        let mut ids: Vec<u32> = (0..tris.len() as u32).collect();
-        let (mut max_depth, mut internal_nodes) = (0, 0);
-        let (root_ptr, _) =
-            build_rec(&mut ids, &tri_aabbs, &tri_centroids, &mut bytes, 1, &mut max_depth, &mut internal_nodes);
-        ConsoleBvh4 { bytes, root_ptr, internal_nodes, max_depth }
-    }
-
-    pub fn pack_rays(rays: &[Ray]) -> Vec<u32> {
-        let mut out = vec![0u32; rays.len() * 16];
-        for (k, ray) in rays.iter().enumerate() {
-            let inv = ray.dir.map(|c| 1.0 / c);
-            let dst = &mut out[k * 16..k * 16 + 16];
-            dst[0] = ray.origin[0].to_bits();
-            dst[1] = ray.origin[1].to_bits();
-            dst[2] = ray.origin[2].to_bits();
-            dst[3] = ray.tmax.to_bits();
-            dst[4] = ray.dir[0].to_bits();
-            dst[5] = ray.dir[1].to_bits();
-            dst[6] = ray.dir[2].to_bits();
-            dst[8] = inv[0].to_bits();
-            dst[9] = inv[1].to_bits();
-            dst[10] = inv[2].to_bits();
-        }
-        out
-    }
-
-    pub fn walk_push(bvh: &ConsoleBvh4, ray_count: u32) -> [u32; 64] {
-        let mut push = [0u32; 64];
-        push[0] = WALK_RAYS as u32;
-        push[1] = (WALK_RAYS >> 32) as u32;
-        push[2] = WALK_OUT as u32;
-        push[3] = (WALK_OUT >> 32) as u32;
-        push[4] = bvh.root_ptr;
-        push[5] = (WALK_NODES >> 35) as u32;
-        push[6] = ray_count;
-        push[8..12].copy_from_slice(&TITLE);
-        push
-    }
-
-    pub fn walk_shader_options(target: Target) -> ShaderOptions {
-        ShaderOptions {
-            stage: ShaderStage::Compute,
-            wave64: true,
-            vgprs: 32,
-            workgroup_size: WALK_IO.threads,
-            lds_bytes: WALK_IO.lds_bytes(),
-            user_sgpr_count: WALK_IO.user_sgprs(),
-            compute_rsrc2: WALK_IO.rsrc2,
-            target,
-            ..ShaderOptions::default()
-        }
-    }
-
-    struct Asm {
-        words: Vec<u32>,
-        labels: Vec<Option<usize>>,
-        fixups: Vec<(usize, usize)>,
-    }
-
-    impl Asm {
-        fn new() -> Self {
-            Self { words: Vec::new(), labels: Vec::new(), fixups: Vec::new() }
-        }
-        fn label(&mut self) -> usize {
-            let id = self.labels.len();
-            self.labels.push(None);
-            id
-        }
-        fn bind(&mut self, label: usize) {
-            self.labels[label] = Some(self.words.len());
-        }
-        fn raw(&mut self, words: &[u32]) {
-            self.words.extend_from_slice(words);
-        }
-        fn op(&mut self, name: &str, dst: Option<Arg>, src: &[Arg]) {
-            let encoded = assemble(name, dst, src, Mods::default())
-                .unwrap_or_else(|| panic!("failed to assemble {name}"));
-            self.words.extend(encoded);
-        }
-        fn branch(&mut self, sopp_hi: u32, label: usize) {
-            let at = self.words.len();
-            self.words.push(sopp_hi);
-            self.fixups.push((at, label));
-        }
-        fn finish(mut self) -> Vec<u8> {
-            for (at, label) in self.fixups {
-                let target = self.labels[label].expect("unbound label");
-                let rel = (target as isize) - (at as isize + 1);
-                let imm = i16::try_from(rel).expect("branch offset fits") as u16;
-                self.words[at] |= u32::from(imm);
-            }
-            self.words.push(END);
-            self.words.into_iter().flat_map(u32::to_le_bytes).collect()
-        }
-    }
-
-    const S_BRANCH: u32 = 0xBF82_0000;
-    const S_CBRANCH_EXECZ: u32 = 0xBF88_0000;
-    const EXEC: u8 = 126;
-    const VCC: u8 = 106;
-
-    pub fn walk_code() -> Vec<u8> {
-        let mut a = Asm::new();
-        let l_exit = a.label();
-        let l_loop = a.label();
-        let l_done = a.label();
-        let l_not_box = a.label();
-        let l_skip3 = a.label();
-        let l_skip2 = a.label();
-        let l_skip1 = a.label();
-        let l_not_tri = a.label();
-        let l_skip_hit = a.label();
-        let l_no_pop = a.label();
-
-        a.op("v_lshlrev_b32", Some(Arg::V(25)), &[Arg::Code(128 + 2), Arg::V(0)]);
-        a.op("v_lshl_add_u32", Some(Arg::V(2)), &[Arg::S(14), Arg::Code(128 + 6), Arg::V(0)]);
-        a.op("v_cmp_lt_u32", None, &[Arg::V(2), Arg::S(6)]);
-        a.op("s_and_b64", Some(Arg::S(EXEC)), &[Arg::S(EXEC), Arg::S(VCC)]);
-        a.branch(S_CBRANCH_EXECZ, l_exit);
-        a.op("s_mov_b64", Some(Arg::S(16)), &[Arg::S(EXEC)]);
-
-        a.op("v_lshlrev_b32", Some(Arg::V(1)), &[Arg::Code(128 + 6), Arg::V(2)]);
-        a.raw(&[0xdc38_8000, (16 << 24) | 1]);
-        a.op("v_mov_b32", Some(Arg::V(7)), &[Arg::V(16)]);
-        a.op("v_mov_b32", Some(Arg::V(8)), &[Arg::V(17)]);
-        a.op("v_mov_b32", Some(Arg::V(9)), &[Arg::V(18)]);
-        a.op("v_mov_b32", Some(Arg::V(6)), &[Arg::V(19)]);
-        a.raw(&[0xdc38_8000 | 16, (10 << 24) | 1]);
-        a.raw(&[0xdc38_8000 | 32, (13 << 24) | 1]);
-
-        a.op("v_mov_b32", Some(Arg::V(26)), &[Arg::Lit(MISS)]);
-        a.op("v_mov_b32", Some(Arg::V(30)), &[Arg::Lit(256)]);
-        a.op("v_mov_b32", Some(Arg::V(31)), &[Arg::Code(128)]);
-        a.op("v_mov_b32", Some(Arg::V(20)), &[Arg::V(26)]);
-        a.op("v_mov_b32", Some(Arg::V(21)), &[Arg::V(6)]);
-        a.op("v_mov_b32", Some(Arg::V(22)), &[Arg::V(31)]);
-        a.op("v_mov_b32", Some(Arg::V(23)), &[Arg::V(31)]);
-
-        a.raw(&[0xd834_0000, (26 << 8) | 25]);
-        a.op("v_add_nc_u32", Some(Arg::V(24)), &[Arg::V(25), Arg::V(30)]);
-        a.op("v_mov_b32", Some(Arg::V(4)), &[Arg::S(4)]);
-        a.op("v_mov_b32", Some(Arg::V(5)), &[Arg::S(5)]);
-
-        a.bind(l_loop);
-        a.op("v_cmp_ne_u32", None, &[Arg::V(4), Arg::V(26)]);
-        a.op("s_and_b64", Some(Arg::S(EXEC)), &[Arg::S(EXEC), Arg::S(VCC)]);
-        a.branch(S_CBRANCH_EXECZ, l_done);
-
-        a.raw(&[0xf19c_8f01, (2 << 16) | (16 << 8) | 4]);
-        a.op("v_and_b32", Some(Arg::V(27)), &[Arg::Code(128 + 7), Arg::V(4)]);
-        a.op("v_cmp_eq_u32", Some(Arg::S(18)), &[Arg::Code(128 + 5), Arg::V(27)]);
-
-        a.op("s_and_saveexec_b64", Some(Arg::S(20)), &[Arg::S(18)]);
-        a.branch(S_CBRANCH_EXECZ, l_not_box);
-        for (child_reg, skip_lbl) in [(19u8, l_skip3), (18u8, l_skip2), (17u8, l_skip1)] {
-            a.op("v_cmp_ne_u32", None, &[Arg::V(child_reg), Arg::V(26)]);
-            a.op("s_and_saveexec_b64", Some(Arg::S(22)), &[Arg::S(VCC)]);
-            a.branch(S_CBRANCH_EXECZ, skip_lbl);
-            a.raw(&[0xd834_0000, (u32::from(child_reg) << 8) | 24]);
-            a.op("v_add_nc_u32", Some(Arg::V(24)), &[Arg::V(24), Arg::V(30)]);
-            a.bind(skip_lbl);
-            a.op("s_mov_b64", Some(Arg::S(EXEC)), &[Arg::S(22)]);
-        }
-        a.op("v_mov_b32", Some(Arg::V(4)), &[Arg::V(16)]);
-        a.bind(l_not_box);
-        a.op("s_mov_b64", Some(Arg::S(EXEC)), &[Arg::S(20)]);
-
-        a.op("s_andn2_b64", Some(Arg::S(EXEC)), &[Arg::S(20), Arg::S(18)]);
-        a.branch(S_CBRANCH_EXECZ, l_not_tri);
-        a.op("v_rcp_f32", Some(Arg::V(28)), &[Arg::V(17)]);
-        a.op("v_mul_f32", Some(Arg::V(29)), &[Arg::V(16), Arg::V(28)]);
-        a.op("v_cmp_ge_f32", Some(Arg::S(22)), &[Arg::V(29), Arg::V(31)]);
-        a.op("v_cmp_lt_f32", None, &[Arg::V(29), Arg::V(6)]);
-        a.op("s_and_b64", Some(Arg::S(VCC)), &[Arg::S(VCC), Arg::S(22)]);
-        a.op("s_and_saveexec_b64", Some(Arg::S(22)), &[Arg::S(VCC)]);
-        a.branch(S_CBRANCH_EXECZ, l_skip_hit);
-        a.op("v_mov_b32", Some(Arg::V(6)), &[Arg::V(29)]);
-        a.op("v_lshrrev_b32", Some(Arg::V(20)), &[Arg::Code(128 + 3), Arg::V(4)]);
-        a.op("v_mov_b32", Some(Arg::V(21)), &[Arg::V(29)]);
-        a.op("v_mul_f32", Some(Arg::V(22)), &[Arg::V(18), Arg::V(28)]);
-        a.op("v_mul_f32", Some(Arg::V(23)), &[Arg::V(19), Arg::V(28)]);
-        a.bind(l_skip_hit);
-        a.op("s_mov_b64", Some(Arg::S(EXEC)), &[Arg::S(22)]);
-        a.op("v_mov_b32", Some(Arg::V(4)), &[Arg::V(26)]);
-        a.bind(l_not_tri);
-        a.op("s_mov_b64", Some(Arg::S(EXEC)), &[Arg::S(20)]);
-
-        a.op("v_cmp_eq_u32", None, &[Arg::V(4), Arg::V(26)]);
-        a.op("s_and_saveexec_b64", Some(Arg::S(20)), &[Arg::S(VCC)]);
-        a.branch(S_CBRANCH_EXECZ, l_no_pop);
-        a.op("v_sub_nc_u32", Some(Arg::V(24)), &[Arg::V(24), Arg::V(30)]);
-        a.raw(&[0xd8d8_0000, (4 << 24) | 24]);
-        a.bind(l_no_pop);
-        a.op("s_mov_b64", Some(Arg::S(EXEC)), &[Arg::S(20)]);
-
-        a.branch(S_BRANCH, l_loop);
-        a.bind(l_done);
-        a.op("s_mov_b64", Some(Arg::S(EXEC)), &[Arg::S(16)]);
-        a.op("v_lshlrev_b32", Some(Arg::V(1)), &[Arg::Code(128 + 4), Arg::V(2)]);
-        a.raw(&[0xdc78_8000, (2 << 16) | (20 << 8) | 1]);
-        a.bind(l_exit);
-        a.finish()
-    }
-
-    pub fn ray_query_spirv() -> Vec<u32> {
-        let mut w = vec![0x0723_0203, 0x0001_0500, 0, 86, 0];
-        let mut op = |code: u32, args: &[u32]| {
-            w.push((((args.len() + 1) as u32) << 16) | code);
-            w.extend_from_slice(args);
-        };
-        let str_words = |s: &str| -> Vec<u32> {
-            let mut b = s.as_bytes().to_vec();
-            b.push(0);
-            while !b.len().is_multiple_of(4) {
-                b.push(0);
-            }
-            b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
-        };
-
-        op(17, &[1]);
-        op(17, &[4472]);
-        op(10, &str_words("SPV_KHR_ray_query"));
-        op(14, &[0, 1]);
-
-        let mut ep = vec![5, 40];
-        ep.extend(str_words("main"));
-        ep.extend([13, 25, 21, 29]);
-        op(15, &ep);
-        op(16, &[40, 17, 64, 1, 1]);
-
-        op(71, &[13, 11, 28]);
-        op(72, &[17, 0, 35, 0]);
-        op(72, &[17, 1, 35, 16]);
-        op(72, &[17, 2, 35, 32]);
-        op(72, &[17, 3, 35, 48]);
-        op(71, &[18, 6, 64]);
-        op(71, &[19, 2]);
-        op(72, &[19, 0, 35, 0]);
-        op(72, &[19, 0, 24]);
-        op(71, &[21, 24]);
-        op(71, &[21, 34, 0]);
-        op(71, &[21, 33, 1]);
-        op(71, &[25, 34, 0]);
-        op(71, &[25, 33, 0]);
-        op(71, &[26, 6, 16]);
-        op(71, &[27, 2]);
-        op(72, &[27, 0, 35, 0]);
-        op(72, &[27, 0, 25]);
-        op(71, &[29, 25]);
-        op(71, &[29, 34, 0]);
-        op(71, &[29, 33, 2]);
-
-        op(19, &[1]);
-        op(33, &[2, 1]);
-        op(20, &[3]);
-        op(21, &[4, 32, 0]);
-        op(21, &[5, 32, 1]);
-        op(22, &[6, 32]);
-        op(23, &[7, 6, 2]);
-        op(23, &[8, 6, 3]);
-        op(23, &[9, 4, 3]);
-        op(23, &[10, 4, 4]);
-
-        op(32, &[11, 1, 9]);
-        op(32, &[12, 1, 4]);
-        op(59, &[11, 13, 1]);
-
-        op(30, &[17, 10, 10, 10, 10]);
-        op(29, &[18, 17]);
-        op(30, &[19, 18]);
-        op(32, &[20, 12, 19]);
-        op(59, &[20, 21, 12]);
-        op(32, &[22, 12, 10]);
-
-        op(5341, &[23]);
-        op(32, &[24, 0, 23]);
-        op(59, &[24, 25, 0]);
-
-        op(29, &[26, 10]);
-        op(30, &[27, 26]);
-        op(32, &[28, 12, 27]);
-        op(59, &[28, 29, 12]);
-
-        op(4472, &[30]);
-        op(32, &[31, 7, 30]);
-
-        op(43, &[4, 32, 0]);
-        op(43, &[4, 33, 1]);
-        op(43, &[4, 34, 0xFF]);
-        op(43, &[4, 35, MISS]);
-        op(43, &[5, 36, 0]);
-        op(43, &[5, 37, 1]);
-        op(43, &[6, 38, 0]);
-
-        op(54, &[1, 40, 0, 2]);
-        op(248, &[41]);
-        op(59, &[31, 42, 7]);
-
-        op(65, &[12, 43, 13, 32]);
-        op(61, &[4, 44, 43]);
-        op(68, &[4, 45, 21, 0]);
-        op(174, &[3, 46, 44, 45]);
-        op(247, &[48, 0]);
-        op(250, &[46, 47, 48]);
-        op(248, &[47]);
-        op(253, &[]);
-
-        op(248, &[48]);
-        op(65, &[22, 49, 21, 36, 44, 36]);
-        op(61, &[10, 50, 49]);
-        op(65, &[22, 51, 21, 36, 44, 37]);
-        op(61, &[10, 52, 51]);
-
-        op(79, &[9, 53, 50, 50, 0, 1, 2]);
-        op(124, &[8, 54, 53]);
-        op(81, &[4, 55, 50, 3]);
-        op(124, &[6, 56, 55]);
-        op(79, &[9, 57, 52, 52, 0, 1, 2]);
-        op(124, &[8, 58, 57]);
-
-        op(61, &[23, 59, 25]);
-        op(4473, &[42, 59, 33, 34, 54, 38, 58, 56]);
-        op(249, &[60]);
-
-        op(248, &[60]);
-        op(246, &[63, 62, 0]);
-        op(249, &[61]);
-        op(248, &[61]);
-        op(4477, &[3, 64, 42]);
-        op(250, &[64, 62, 63]);
-        op(248, &[62]);
-        op(249, &[60]);
-
-        op(248, &[63]);
-        op(80, &[10, 65, 35, 55, 32, 32]);
-        op(4479, &[4, 66, 42, 37]);
-        op(170, &[3, 67, 66, 33]);
-        op(247, &[69, 0]);
-        op(250, &[67, 68, 69]);
-
-        op(248, &[68]);
-        op(6023, &[4, 70, 42, 37]);
-        op(6019, &[4, 81, 42, 37]);
-        op(128, &[4, 82, 81, 70]);
-        op(6018, &[6, 71, 42, 37]);
-        op(124, &[4, 72, 71]);
-        op(6024, &[7, 73, 42, 37]);
-        op(81, &[6, 74, 73, 0]);
-        op(124, &[4, 75, 74]);
-        op(81, &[6, 76, 73, 1]);
-        op(124, &[4, 77, 76]);
-        op(80, &[10, 78, 82, 72, 75, 77]);
-        op(249, &[69]);
-
-        op(248, &[69]);
-        op(245, &[10, 79, 65, 63, 78, 68]);
-        op(65, &[22, 80, 29, 36, 44]);
-        op(62, &[80, 79]);
-        op(253, &[]);
-        op(56, &[]);
-        w
-    }
-
-    pub fn run_interpreter_walk(bvh: &ConsoleBvh4, rays: &[Ray]) -> Vec<[u32; 4]> {
-        let code = walk_code();
-        let program = Program::new(&code, true).expect("walk_code decodes");
-        let ray_bytes: Vec<u8> = pack_rays(rays).into_iter().flat_map(u32::to_le_bytes).collect();
-        let out_bytes_len = rays.len() * 16;
-        let nodes_end = WALK_NODES + bvh.bytes.len() as u64;
-        let rays_end = WALK_RAYS + ray_bytes.len() as u64;
-        let out_end = WALK_OUT + out_bytes_len as u64;
-
-        let mut shadow = Shadow::new(|addr, out: &mut [u8]| {
-            if addr >= WALK_NODES && addr < nodes_end {
-                let off = (addr - WALK_NODES) as usize;
-                let n = out.len().min(bvh.bytes.len() - off);
-                out[..n].copy_from_slice(&bvh.bytes[off..off + n]);
-                out[n..].fill(0);
-                true
-            } else if addr >= WALK_RAYS && addr < rays_end {
-                let off = (addr - WALK_RAYS) as usize;
-                let n = out.len().min(ray_bytes.len() - off);
-                out[..n].copy_from_slice(&ray_bytes[off..off + n]);
-                out[n..].fill(0);
-                true
-            } else if addr >= WALK_OUT && addr < out_end {
-                out.fill(0);
-                true
-            } else {
-                false
-            }
-        });
-
-        let groups = [rays.len().div_ceil(64) as u32, 1, 1];
-        let push = walk_push(bvh, rays.len() as u32);
-        let ran = dispatch::Dispatch::new(&program, &WALK_IO, &push).run(groups, &mut shadow, 1 << 24);
-        assert!(ran.stuck.is_none() && !ran.late, "interpreter walk failed: {ran:?}");
-
-        let mut out = vec![[0u32; 4]; rays.len()];
-        for (idx, dst) in out.iter_mut().enumerate() {
-            let base = WALK_OUT + (idx as u64) * 16;
-            let page = base & !(PAGE as u64 - 1);
-            let off = (base - page) as usize;
-            let w = shadow.written.get(&page).expect("missing written output page");
-            for c in 0..4 {
-                dst[c] = u32::from_le_bytes(w.bytes[off + 4 * c..off + 4 * c + 4].try_into().unwrap());
-            }
-        }
-        out
-    }
-
-    #[cfg(test)]
-    pub fn brute_force(tris: &[[[f32; 3]; 3]], ray: &Ray) -> [u32; 4] {
-        let mut best_prim = MISS;
-        let mut best_t = ray.tmax;
-        let mut best_u = 0.0f32;
-        let mut best_v = 0.0f32;
-        for (idx, &[v0, v1, v2]) in tris.iter().enumerate() {
-            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-            let p = [
-                ray.dir[1] * e2[2] - ray.dir[2] * e2[1],
-                ray.dir[2] * e2[0] - ray.dir[0] * e2[2],
-                ray.dir[0] * e2[1] - ray.dir[1] * e2[0],
-            ];
-            let det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
-            if det.abs() < 1e-12 {
-                continue;
-            }
-            let inv_det = 1.0 / det;
-            let s = [ray.origin[0] - v0[0], ray.origin[1] - v0[1], ray.origin[2] - v0[2]];
-            let u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * inv_det;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let q = [
-                s[1] * e1[2] - s[2] * e1[1],
-                s[2] * e1[0] - s[0] * e1[2],
-                s[0] * e1[1] - s[1] * e1[0],
-            ];
-            let v = (ray.dir[0] * q[0] + ray.dir[1] * q[1] + ray.dir[2] * q[2]) * inv_det;
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-            let t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv_det;
-            if t >= 0.0 && t < best_t {
-                best_prim = idx as u32;
-                best_t = t;
-                best_u = u;
-                best_v = v;
-            }
-        }
-        [best_prim, best_t.to_bits(), best_u.to_bits(), best_v.to_bits()]
-    }
-
-    #[cfg(test)]
-    pub fn validate_spirv(label: &str, words: &[u32]) {
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let mut child = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.3"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn spirv-val");
-        {
-            use std::io::Write as _;
-            child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
-        }
-        let out = child.wait_with_output().expect("wait spirv-val");
-        assert!(
-            out.status.success(),
-            "{label} failed spirv-val:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn upload(ctx: &VkContext, bytes: &[u8]) -> Result<VkBufferAlloc, VkError> {
+    fn upload(ctx: &'static VkContext, bytes: &[u8]) -> Result<VkBufferAlloc, VkError> {
         let alloc = ctx.create_buffer(
             (bytes.len() as u64).max(64),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
@@ -2900,99 +1825,34 @@ mod host_rt_check {
         unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
     }
 
-    fn compare_results(label: &str, a: &[[u32; 4]], b: &[[u32; 4]], every: bool) -> bool {
-        let (mut verdict_ok, mut prim_ok, mut close_ok, mut exact_ok, mut hits) = (0, 0, 0, 0, 0);
-        let (mut max_dt, mut max_duv) = (0.0f32, 0.0f32);
-        let mut diffs = Vec::new();
-        for (i, (&ra, &rb)) in a.iter().zip(b).enumerate() {
-            let hit_a = ra[0] != MISS;
-            let hit_b = rb[0] != MISS;
-            if hit_a {
-                hits += 1;
-            }
-            let same_verdict = hit_a == hit_b;
-            let same_prim = same_verdict && (!hit_a || ra[0] == rb[0]);
-            let close = if !same_prim {
-                false
-            } else if !hit_a {
-                true
-            } else {
-                let ta = f32::from_bits(ra[1]);
-                let tb = f32::from_bits(rb[1]);
-                let ua = f32::from_bits(ra[2]);
-                let ub = f32::from_bits(rb[2]);
-                let va = f32::from_bits(ra[3]);
-                let vb = f32::from_bits(rb[3]);
-                max_dt = max_dt.max((ta - tb).abs());
-                max_duv = max_duv.max((ua - ub).abs()).max((va - vb).abs());
-                near(ta, tb) && near(ua, ub) && near(va, vb)
-            };
-            verdict_ok += usize::from(same_verdict);
-            prim_ok += usize::from(same_prim);
-            close_ok += usize::from(close);
-            exact_ok += usize::from(ra == rb);
-            if !close && (every || diffs.len() < 8) {
-                diffs.push(format!("  ray {i}: left={ra:08x?} right={rb:08x?}"));
-            }
-        }
-        println!(
-            "{label}: {verdict_ok}/{total} hit/miss ({hits} hits), {prim_ok}/{total} prim, {close_ok}/{total} within 1e-4 (max |dt|={max_dt:.2e}, max |duv|={max_duv:.2e}), {exact_ok}/{total} exact bits",
-            total = a.len()
-        );
-        for d in diffs {
-            println!("{d}");
-        }
-        close_ok == a.len()
-    }
+    const VA_B0: u64 = 0x1_0000_0000;
+    const VA_B1: u64 = 0x1_0001_0000;
+    const VA_B2: u64 = 0x1_0002_0000;
+    const VA_B3: u64 = 0x1_0003_0000;
+    const VA_B4_SRC: u64 = 0x1_0004_0000;
+    const VA_B4_COMPACT: u64 = 0x1_0005_0000;
+    const VA_B4_CLONE: u64 = 0x1_0006_0000;
+    const VA_B5_REHYDRATE: u64 = 0x1_0007_0000;
+    const VA_TLAS: u64 = 0x1_0010_0000;
 
-    pub fn run(args: &[String]) {
-        let mut ray_count = 4096usize;
-        let mut iters = 10u32;
-        let mut warmup = 2u32;
-        let mut every = false;
-        let mut only_cpu = false;
-        let mut i = 0;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--host-rt" => {}
-                "--every" => every = true,
-                "--only-cpu" => only_cpu = true,
-                "--rays" if i + 1 < args.len() => {
-                    i += 1;
-                    ray_count = args[i].parse().expect("valid --rays");
-                }
-                "--iters" if i + 1 < args.len() => {
-                    i += 1;
-                    iters = args[i].parse().expect("valid --iters");
-                }
-                "--warmup" if i + 1 < args.len() => {
-                    i += 1;
-                    warmup = args[i].parse().expect("valid --warmup");
-                }
-                other => {
-                    eprintln!("unknown --host-rt arg: {other}\n{USAGE}");
-                    std::process::exit(2);
-                }
-            }
-            i += 1;
-        }
-
-        let scene = HostRtScene::build();
-        let bvh = build_bvh4(&scene.world_tris);
-        let rays = build_rays(ray_count, &scene.instance_xfms);
+    pub fn run(args: &[String]) -> bool {
+        let cfg = parse_args(args, true);
+        let scene = Scene::build();
+        let bvh = build_bvh4(&scene.world);
+        let rays = rays(cfg.rays);
         println!(
             "host-rt scene: {} world triangles across 7 instances, {} console box32 nodes (depth {}), {} rays",
-            scene.world_tris.len(),
+            scene.world.len(),
             bvh.internal_nodes,
             bvh.max_depth,
             rays.len()
         );
 
-        let interp_out = run_interpreter_walk(&bvh, &rays);
-        if only_cpu {
+        let (interp_out, _) = interpret(&bvh, &rays, 1 << 24).expect("interpreter walk");
+        if cfg.only_cpu {
             let hits = interp_out.iter().filter(|r| r[0] != MISS).count();
             println!("interpreter: {hits}/{} hits", rays.len());
-            return;
+            return true;
         }
 
         let ctx = VkContext::global().expect("Vulkan");
@@ -3001,222 +1861,80 @@ mod host_rt_check {
             "GPU lacks VK_KHR_acceleration_structure / VK_KHR_ray_query"
         );
         let host = ctx.host().generation().unwrap_or(HostGfx::Gfx12);
-        let runner = Runner::new(ctx).expect("harness runner");
-        runner.declare((4 << 20, 1 << 37)).expect("identity space");
-
-        let align_page = |n: usize| (n.max(PAGE) + PAGE - 1) & !(PAGE - 1);
-        let mut nodes_mem = vec![0u8; align_page(bvh.bytes.len())];
-        nodes_mem[..bvh.bytes.len()].copy_from_slice(&bvh.bytes);
-        let ray_words = pack_rays(&rays);
-        let mut rays_mem = vec![0u8; align_page(ray_words.len() * 4)];
-        for (k, w) in ray_words.iter().enumerate() {
-            rays_mem[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        let out_mem = vec![0u8; align_page(rays.len() * 16)];
-        runner
-            .place(&[(WALK_NODES, nodes_mem), (WALK_RAYS, rays_mem), (WALK_OUT, out_mem)])
-            .expect("place walk memory");
-
-        let walk_bytes = walk_code();
-        let compiled =
-            translate_gfx10_to_spirv(&walk_bytes, &walk_shader_options(ctx.host().shader_facts.target(host))).expect("walk_code translates");
-        let walk_pipe = runner.pipeline(&compiled.words, true).expect("walk pipeline");
-        let push = walk_push(&bvh, rays.len() as u32);
-        let groups = [rays.len().div_ceil(64) as u32, 1, 1];
-        runner.dispatch_title(walk_pipe, &push, groups).expect("bvh64 walk dispatch");
-        let bvh64_out: Vec<[u32; 4]> = unsafe {
-            std::slice::from_raw_parts(WALK_OUT as *const [u32; 4], rays.len()).to_vec()
-        };
-        let bvh64_ns = runner.time_title(walk_pipe, &push, groups, warmup, iters).expect("time bvh64");
-        runner.destroy(walk_pipe);
+        let words = pack_rays(&rays);
+        let runner = place(ctx, &bvh, &words);
+        let options = shader_options(WALK_IO, ctx.host().shader_facts.target(host));
+        let (bvh64_out, bvh64_ns) = on_card(&runner, &options, &bvh, rays.len(), cfg.warmup, cfg.iters);
 
         let mut engine = HostRtEngine::new(ctx).expect("HostRtEngine");
         let mut bufs: Vec<VkBufferAlloc> = Vec::new();
-
-        let b0_vb = upload(ctx, to_bytes(&scene.blas0_verts)).unwrap();
-        let b0_ib = upload(ctx, to_bytes(&scene.blas0_indices)).unwrap();
-        let b0_xfm = upload(ctx, to_bytes(&scene.blas0_xfm)).unwrap();
-
-        let b1_vb = upload(ctx, to_bytes(&scene.blas1_verts)).unwrap();
-        let b1_ib = upload(ctx, to_bytes(&scene.blas1_indices)).unwrap();
-        let mut b1_xfm_padded = vec![0u8; 4 + 48];
-        b1_xfm_padded[4..52].copy_from_slice(to_bytes(&scene.blas1_xfm));
-        let b1_xfm = upload(ctx, &b1_xfm_padded).unwrap();
-
-        let mut b2_q24_all = Vec::with_capacity(32 + scene.blas2_q24_data.len());
-        b2_q24_all.extend_from_slice(&scene.blas2_q24_hdr);
-        b2_q24_all.extend_from_slice(&scene.blas2_q24_data);
-        let b2_vb = upload(ctx, &b2_q24_all).unwrap();
-        let b2_ib = upload(ctx, &scene.blas2_meshlet_ib).unwrap();
-
-        let b3_vb_init = upload(ctx, to_bytes(&scene.blas3_initial_verts)).unwrap();
-        let b3_vb_upd = upload(ctx, to_bytes(&scene.blas3_updated_verts)).unwrap();
-        let b3_ib = upload(ctx, to_bytes(&scene.blas3_indices)).unwrap();
-
-        let b4_vb = upload(ctx, to_bytes(&scene.blas4_verts)).unwrap();
-        let b4_ib = upload(ctx, to_bytes(&scene.blas4_indices)).unwrap();
-
-        let b5_vb = upload(ctx, to_bytes(&scene.blas5_rehydrate_verts)).unwrap();
-        let b5_ib = upload(ctx, to_bytes(&scene.blas5_rehydrate_indices)).unwrap();
-
-        const VA_B0: u64 = 0x1_0000_0000;
-        const VA_B1: u64 = 0x1_0001_0000;
-        const VA_B2: u64 = 0x1_0002_0000;
-        const VA_B3: u64 = 0x1_0003_0000;
-        const VA_B4_SRC: u64 = 0x1_0004_0000;
-        const VA_B4_COMPACT: u64 = 0x1_0005_0000;
-        const VA_B4_CLONE: u64 = 0x1_0006_0000;
-        const VA_B5_REHYDRATE: u64 = 0x1_0007_0000;
-        const VA_TLAS: u64 = 0x1_0010_0000;
-
-        let b0_geom = OwnedGeometry::Triangles {
-            flags: 1,
-            transform3x4: b0_xfm.device_address,
-            index_format: 57,
-            vertex_format: 6,
-            index_count: scene.blas0_indices.len() as u32,
-            vertex_count: scene.blas0_verts.len() as u32,
-            index_buffer: b0_ib.device_address,
-            vertex_buffer: b0_vb.device_address,
-            vertex_stride: 12,
+        let mut up = |bytes: &[u8]| {
+            let alloc = upload(ctx, bytes).unwrap();
+            let at = alloc.device_address;
+            bufs.push(alloc);
+            at
         };
+        let [g0, g1, g2, g3, g4, g5] = &scene.grids;
+        let mut padded = vec![0u8; 4];
+        padded.extend_from_slice(to_bytes(&BLAS1_XFM));
+        let (b0_vb, b0_ib, b0_xfm) = (up(to_bytes(&g0.0)), up(to_bytes(&short(&g0.1))), up(to_bytes(&BLAS0_XFM)));
+        let (b1_vb, b1_ib, b1_xfm) = (up(to_bytes(&g1.0)), up(to_bytes(&g1.1)), up(&padded));
+        let (b2_vb, b2_ib) = (up(&scene.quant24), up(&scene.meshlets));
+        let (b3_vb_init, b3_vb_upd, b3_ib) = (up(to_bytes(&g3.0)), up(to_bytes(&scene.moved)), up(to_bytes(&short(&g3.1))));
+        let (b4_vb, b4_ib) = (up(to_bytes(&g4.0)), up(to_bytes(&short(&g4.1))));
+        let (b5_vb, b5_ib) = (up(to_bytes(&g5.0)), up(to_bytes(&short(&g5.1))));
+
+        let geometry = |transform3x4: u64, index_format: u32, vertex_format: u32, grid: &Grid, index_buffer: u64, vertex_buffer: u64, vertex_stride: u64| {
+            OwnedGeometry::Triangles {
+                flags: 1,
+                transform3x4,
+                index_format,
+                vertex_format,
+                index_count: grid.1.len() as u32 * 3,
+                vertex_count: grid.0.len() as u32,
+                index_buffer,
+                vertex_buffer,
+                vertex_stride,
+            }
+        };
+        let r16 = |grid: &Grid, ib: u64, vb: u64| geometry(0, 57, 6, grid, ib, vb, 12);
+        let build = |dest_va: u64, source_va: u64, flags: u32, geometries: Vec<OwnedGeometry>| OwnedBuild {
+            dest_va,
+            source_va,
+            scratch_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries,
+            postbuild: Vec::new(),
+        };
+
+        let b0_geom = geometry(b0_xfm, 57, 6, g0, b0_ib, b0_vb, 12);
         let prebuild_blas = engine
             .prebuild_info(
-                &XboxBuildInputs {
-                    kind: D3D12_AS_TYPE_BOTTOM_LEVEL,
-                    flags: 4,
-                    num_descs: 1,
-                    descs_layout: 0,
-                    descs: 0,
-                },
+                &XboxBuildInputs { kind: D3D12_AS_TYPE_BOTTOM_LEVEL, flags: 4, num_descs: 1, descs_layout: 0, descs: 0 },
                 std::slice::from_ref(&b0_geom),
             )
             .expect("prebuild_info BLAS");
         assert!(prebuild_blas.result_data_max_size >= 256);
 
         let batch1 = vec![
-            OwnedBuild {
-                dest_va: VA_B0,
-                source_va: 0,
-                scratch_va: 0,
-                is_tlas: false,
-                is_rehydrate: false,
-                flags: 4,
-                num_descs: 1,
-                instance_descs_va: 0,
-                geometries: vec![b0_geom],
-                postbuild: Vec::new(),
-            },
-            OwnedBuild {
-                dest_va: VA_B1,
-                source_va: 0,
-                scratch_va: 0,
-                is_tlas: false,
-                is_rehydrate: false,
-                flags: 4,
-                num_descs: 1,
-                instance_descs_va: 0,
-                geometries: vec![OwnedGeometry::Triangles {
-                    flags: 1,
-                    transform3x4: b1_xfm.device_address + 4,
-                    index_format: 42,
-                    vertex_format: 6,
-                    index_count: scene.blas1_indices.len() as u32,
-                    vertex_count: scene.blas1_verts.len() as u32,
-                    index_buffer: b1_ib.device_address,
-                    vertex_buffer: b1_vb.device_address,
-                    vertex_stride: 12,
-                }],
-                postbuild: Vec::new(),
-            },
-            OwnedBuild {
-                dest_va: VA_B2,
-                source_va: 0,
-                scratch_va: 0,
-                is_tlas: false,
-                is_rehydrate: false,
-                flags: 4,
-                num_descs: 1,
-                instance_descs_va: 0,
-                geometries: vec![OwnedGeometry::Triangles {
-                    flags: 1,
-                    transform3x4: 0,
-                    index_format: ROCKSTAR_MESHLET_IFMT,
-                    vertex_format: ROCKSTAR_QUANT24_VFMT,
-                    index_count: scene.blas2_tricount * 3,
-                    vertex_count: scene.blas2_vcount,
-                    index_buffer: b2_ib.device_address,
-                    vertex_buffer: b2_vb.device_address + 32,
-                    vertex_stride: 8 | MESHLET_FLIP_WINDING_BIT,
-                }],
-                postbuild: Vec::new(),
-            },
-            OwnedBuild {
-                dest_va: VA_B3,
-                source_va: 0,
-                scratch_va: 0,
-                is_tlas: false,
-                is_rehydrate: false,
-                flags: 1 | 4,
-                num_descs: 1,
-                instance_descs_va: 0,
-                geometries: vec![OwnedGeometry::Triangles {
-                    flags: 1,
-                    transform3x4: 0,
-                    index_format: 57,
-                    vertex_format: 6,
-                    index_count: scene.blas3_indices.len() as u32,
-                    vertex_count: scene.blas3_initial_verts.len() as u32,
-                    index_buffer: b3_ib.device_address,
-                    vertex_buffer: b3_vb_init.device_address,
-                    vertex_stride: 12,
-                }],
-                postbuild: Vec::new(),
-            },
-            OwnedBuild {
-                dest_va: VA_B4_SRC,
-                source_va: 0,
-                scratch_va: 0,
-                is_tlas: false,
-                is_rehydrate: false,
-                flags: 2 | 4,
-                num_descs: 1,
-                instance_descs_va: 0,
-                geometries: vec![OwnedGeometry::Triangles {
-                    flags: 1,
-                    transform3x4: 0,
-                    index_format: 57,
-                    vertex_format: 6,
-                    index_count: scene.blas4_indices.len() as u32,
-                    vertex_count: scene.blas4_verts.len() as u32,
-                    index_buffer: b4_ib.device_address,
-                    vertex_buffer: b4_vb.device_address,
-                    vertex_stride: 12,
-                }],
-                postbuild: vec![(0, D3D12_POSTBUILD_COMPACTED_SIZE)],
-            },
-            OwnedBuild {
-                dest_va: VA_B5_REHYDRATE,
-                source_va: 0,
-                scratch_va: 0,
-                is_tlas: false,
-                is_rehydrate: true,
-                flags: 4,
-                num_descs: 1,
-                instance_descs_va: 0,
-                geometries: vec![OwnedGeometry::Triangles {
-                    flags: 1,
-                    transform3x4: 0,
-                    index_format: 57,
-                    vertex_format: 6,
-                    index_count: scene.blas5_rehydrate_indices.len() as u32,
-                    vertex_count: scene.blas5_rehydrate_verts.len() as u32,
-                    index_buffer: b5_ib.device_address,
-                    vertex_buffer: b5_vb.device_address,
-                    vertex_stride: 12,
-                }],
-                postbuild: Vec::new(),
-            },
+            build(VA_B0, 0, 4, vec![b0_geom]),
+            build(VA_B1, 0, 4, vec![geometry(b1_xfm + 4, 42, 6, g1, b1_ib, b1_vb, 12)]),
+            build(VA_B2, 0, 4, vec![geometry(
+                0,
+                ROCKSTAR_MESHLET_IFMT,
+                ROCKSTAR_QUANT24_VFMT,
+                g2,
+                b2_ib,
+                b2_vb + 32,
+                8 | MESHLET_FLIP_WINDING_BIT,
+            )]),
+            build(VA_B3, 0, 1 | 4, vec![r16(g3, b3_ib, b3_vb_init)]),
+            OwnedBuild { postbuild: vec![(0, D3D12_POSTBUILD_COMPACTED_SIZE)], ..build(VA_B4_SRC, 0, 2 | 4, vec![r16(g4, b4_ib, b4_vb)]) },
+            OwnedBuild { is_rehydrate: true, ..build(VA_B5_REHYDRATE, 0, 4, vec![r16(g5, b5_ib, b5_vb)]) },
         ];
 
         let mut held1 = None;
@@ -3228,53 +1946,25 @@ mod host_rt_check {
         .expect("HostRtEngine batch 1");
         drop(held1);
 
-        let update_b3 = OwnedBuild {
-            dest_va: VA_B3,
-            source_va: VA_B3,
-            scratch_va: 0,
-            is_tlas: false,
-            is_rehydrate: false,
-            flags: 1 | 4 | D3D12_BUILD_FLAG_PERFORM_UPDATE,
-            num_descs: 1,
-            instance_descs_va: 0,
-            geometries: vec![OwnedGeometry::Triangles {
-                flags: 1,
-                transform3x4: 0,
-                index_format: 57,
-                vertex_format: 6,
-                index_count: scene.blas3_indices.len() as u32,
-                vertex_count: scene.blas3_updated_verts.len() as u32,
-                index_buffer: b3_ib.device_address,
-                vertex_buffer: b3_vb_upd.device_address,
-                vertex_stride: 12,
-            }],
-            postbuild: Vec::new(),
-        };
-
-        let inst_console_vas =
-            [VA_B0, VA_B1, VA_B2, VA_B3, VA_B4_COMPACT, VA_B4_CLONE, VA_B5_REHYDRATE];
-        let mut instances: Vec<VkAccelerationStructureInstanceKHR> =
-            Vec::with_capacity(inst_console_vas.len());
-        for (idx, &console_va) in inst_console_vas.iter().enumerate() {
-            instances.push(VkAccelerationStructureInstanceKHR {
-                transform: VkTransformMatrixKHR { matrix: scene.instance_xfms[idx] },
-                instanceCustomIndexAndMask: (scene.instance_base_tris[idx] & 0x00FF_FFFF) | (0xFF << 24),
-                instanceShaderBindingTableRecordOffsetAndFlags: 0,
-                accelerationStructureReference: console_va,
-            });
-        }
-        let inst_buf = upload(ctx, to_bytes(&instances)).unwrap();
+        let update_b3 = build(VA_B3, VA_B3, 1 | 4 | D3D12_BUILD_FLAG_PERFORM_UPDATE, vec![r16(g3, b3_ib, b3_vb_upd)]);
+        let instances: Vec<VkAccelerationStructureInstanceKHR> =
+            [VA_B0, VA_B1, VA_B2, VA_B3, VA_B4_COMPACT, VA_B4_CLONE, VA_B5_REHYDRATE]
+                .into_iter()
+                .zip(INSTANCES)
+                .zip(&scene.bases)
+                .map(|((console_va, matrix), &base)| VkAccelerationStructureInstanceKHR {
+                    transform: VkTransformMatrixKHR { matrix },
+                    instanceCustomIndexAndMask: (base & 0x00FF_FFFF) | (0xFF << 24),
+                    instanceShaderBindingTableRecordOffsetAndFlags: 0,
+                    accelerationStructureReference: console_va,
+                })
+                .collect();
+        let inst_buf = up(to_bytes(&instances));
         let tlas_build = OwnedBuild {
-            dest_va: VA_TLAS,
-            source_va: 0,
-            scratch_va: 0,
             is_tlas: true,
-            is_rehydrate: false,
-            flags: 4,
             num_descs: instances.len() as u32,
-            instance_descs_va: inst_buf.device_address,
-            geometries: Vec::new(),
-            postbuild: Vec::new(),
+            instance_descs_va: inst_buf,
+            ..build(VA_TLAS, 0, 4, Vec::new())
         };
         let _ = engine
             .prebuild_info(
@@ -3283,7 +1973,7 @@ mod host_rt_check {
                     flags: 4,
                     num_descs: instances.len() as u32,
                     descs_layout: 0,
-                    descs: inst_buf.device_address,
+                    descs: inst_buf,
                 },
                 &[],
             )
@@ -3309,20 +1999,7 @@ mod host_rt_check {
         drop(held2);
 
         let tlas = engine.lookup_tlas(VA_TLAS).expect("host TLAS registered");
-        let rq_rays = upload(ctx, to_bytes(&ray_words)).unwrap();
-        let rq_out_buf = runner.buffer(rays.len() * 16).unwrap();
-        let seen = [
-            Seen { binding: 0, held: Held::AccelerationStructure(tlas.handle) },
-            Seen { binding: 1, held: Held::Storage(&rq_rays) },
-            Seen { binding: 2, held: Held::Storage(&rq_out_buf) },
-        ];
-        let rq_pipe = runner.native(&ray_query_spirv(), 64, &seen).expect("ray_query pipeline");
-        runner.dispatch_native(&rq_pipe, &seen, groups).expect("ray_query dispatch");
-        let rq_out: Vec<[u32; 4]> = unsafe {
-            std::slice::from_raw_parts(rq_out_buf.mapped.cast::<[u32; 4]>(), rays.len()).to_vec()
-        };
-        let rq_ns = runner.time_native(&rq_pipe, &seen, groups, warmup, iters).expect("time ray_query");
-        runner.destroy_native(rq_pipe);
+        let (rq_out, rq_ns) = ray_query(&runner, tlas.handle, &words, cfg.warmup, cfg.iters, true);
 
         let stats = engine.stats();
         println!(
@@ -3354,9 +2031,9 @@ mod host_rt_check {
             stats.live_as_bytes
         );
 
-        let ok1 = compare_results("interpreter vs bvh64", &interp_out, &bvh64_out, every);
-        let ok2 = compare_results("interpreter vs host_rt", &interp_out, &rq_out, every);
-        let ok3 = compare_results("bvh64 vs host_rt", &bvh64_out, &rq_out, every);
+        let ok1 = print_diff(["interpreter", "bvh64"], &interp_out, &bvh64_out, &rays, cfg.every);
+        let ok2 = print_diff(["interpreter", "host_rt"], &interp_out, &rq_out, &rays, cfg.every);
+        let ok3 = print_diff(["bvh64", "host_rt"], &bvh64_out, &rq_out, &rays, cfg.every);
         let median = |mut v: Vec<f64>| {
             v.sort_by(f64::total_cmp);
             v.get(v.len() / 2).copied().unwrap_or(0.0)
@@ -3364,22 +2041,14 @@ mod host_rt_check {
         let bvh_med = median(bvh64_ns);
         let rq_med = median(rq_ns);
         println!(
-            "timing (median over {iters} iters): bvh64={:.3} ms ({:.2} ns/ray), host_rt={:.3} ms ({:.2} ns/ray)",
+            "timing (median over {} iters): bvh64={:.3} ms ({:.2} ns/ray), host_rt={:.3} ms ({:.2} ns/ray)",
+            cfg.iters,
             bvh_med / 1e6,
             bvh_med / rays.len() as f64,
             rq_med / 1e6,
             rq_med / rays.len() as f64
         );
 
-        bufs.extend([
-            b0_vb, b0_ib, b0_xfm, b1_vb, b1_ib, b1_xfm, b2_vb, b2_ib, b3_vb_init, b3_vb_upd,
-            b3_ib, b4_vb, b4_ib, b5_vb, b5_ib, inst_buf, rq_rays, rq_out_buf,
-        ]);
-        for b in bufs {
-            ctx.destroy_buffer_alloc(b);
-        }
-        if !(ok1 && ok2 && ok3 && stats.failures == 0) {
-            std::process::exit(1);
-        }
+        ok1 && ok2 && ok3 && stats.failures == 0
     }
 }

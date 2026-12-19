@@ -16,6 +16,7 @@ use cac_core::anims::{self, Entry, FavKey, Host, Status};
 use crate::app::Key;
 use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
+use crate::page::{Env, Panel, Pointer};
 use crate::text::Weight;
 use crate::theme::*;
 
@@ -73,11 +74,6 @@ pub fn apply(a: Act) {
             anims::ui_toggle_favourite(i);
         }
     }
-}
-
-/// Something plays (or loads) on the copy: B stops it first.
-pub fn playing() -> bool {
-    anims::lock().want.is_some()
 }
 
 impl AnimsPanel {
@@ -158,15 +154,6 @@ impl AnimsPanel {
         (true, act)
     }
 
-    pub fn key(&mut self, view: Rect, k: Key) -> bool {
-        let s = Snap::now();
-        let (used, act) = self.key_on(&s, view, k);
-        if let Some(a) = act {
-            apply(a);
-        }
-        used
-    }
-
     fn scroll_to_focus(&mut self, view: Rect, n: usize) {
         let r = self.row_rect(view, self.focus);
         let top = Self::list_top(view);
@@ -213,15 +200,6 @@ impl AnimsPanel {
         (true, None)
     }
 
-    pub fn update(&mut self, view: Rect, mouse: Option<(f32, f32)>, click: bool, wheel: f32) -> bool {
-        let s = Snap::now();
-        let (used, act) = self.pointer_on(&s, view, mouse, click, wheel);
-        if let Some(a) = act {
-            apply(a);
-        }
-        used
-    }
-
     fn status_line(s: &Snap) -> (String, Color) {
         if s.entries.is_empty() {
             return (if s.note.is_empty() { "No animation list loaded.".into() } else { s.note.clone() }, WARNING);
@@ -241,8 +219,7 @@ impl AnimsPanel {
         }
     }
 
-    /// `pad`: the pad / keyboard is the active device, so the focus ring shows.
-    pub fn draw(&self, g: &mut Gfx, view: Rect, pad: bool) {
+    fn paint(&self, g: &mut Gfx, view: Rect, pad: bool) {
         let s = Snap::now();
         let cats = s.categories();
         let cat = self.cat_name(&s);
@@ -293,16 +270,41 @@ impl AnimsPanel {
         }
         g.unclip();
         g.unclip();
-        // scroll indicator
-        let vis = view.bottom() - top;
-        let total = Self::content_h(rows.len());
-        if total > vis + 0.5 {
-            let track = Rect::new(view.right() - 12.0, top + 8.0, 4.0, vis - 16.0);
-            g.rrect(track, 2.0, STEEL.faded(0.5));
-            let th = (vis / total * track.h).max(36.0);
-            let ty = track.y + (self.scroll / (total - vis)).clamp(0.0, 1.0) * (track.h - th);
-            g.rrect(Rect::new(track.x, ty, 4.0, th), 2.0, MIST_DIM);
+        crate::sliders::scrollbar(g, view.right(), top, view.bottom() - top, Self::content_h(rows.len()), self.scroll);
+    }
+}
+
+impl Panel for AnimsPanel {
+    fn header(&self) -> (&'static str, &'static str) {
+        ("Animations", "Plays on the preview character")
+    }
+
+    fn takes(&self, k: Key) -> bool {
+        matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Redo | Key::Undo | Key::Back | Key::CatPrev | Key::CatNext)
+    }
+
+    fn marks_pad(&self, k: Key) -> bool {
+        k != Key::Back
+    }
+
+    fn key(&mut self, view: Rect, _env: &Env, k: Key) -> bool {
+        let (used, act) = self.key_on(&Snap::now(), view, k);
+        if let Some(a) = act {
+            apply(a);
         }
+        used
+    }
+
+    fn pointer(&mut self, view: Rect, _env: &Env, p: Pointer) -> (bool, bool) {
+        let (used, act) = self.pointer_on(&Snap::now(), view, p.mouse, p.click, p.wheel);
+        if let Some(a) = act {
+            apply(a);
+        }
+        (used, true)
+    }
+
+    fn draw(&self, g: &mut Gfx, view: Rect, _env: &Env, pad: bool) {
+        self.paint(g, view, pad);
     }
 }
 

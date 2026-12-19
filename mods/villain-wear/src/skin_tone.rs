@@ -143,10 +143,6 @@ fn put32(at: usize, v: u32) {
     put(at, &v.to_le_bytes());
 }
 
-fn putf(at: usize, v: f32) {
-    put(at, &v.to_le_bytes());
-}
-
 fn put64(at: usize, v: u64) {
     put(at, &v.to_le_bytes());
 }
@@ -760,7 +756,7 @@ pub fn tick() {
         st.model = 0;
     }
     // the character in the menu (the preview copy), else the played one
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = crate::target::status().copy;
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
     let target = if copy != 0 && copy != player { copy } else { player };
     let Some(model) = (target != 0).then(|| model_of(target)).flatten() else {

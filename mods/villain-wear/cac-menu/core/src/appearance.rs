@@ -3,7 +3,6 @@
 //! tone) are pieces of the outfit. Face sliders and any further parameter find their place here
 //! once their title routines are proven; until then nothing is stored for them.
 
-use crate::catalog::{Catalog, Gender};
 use crate::outfit::Outfit;
 
 /// Most body sliders one look may hold.
@@ -38,15 +37,6 @@ pub struct Appearance {
     pub outfit: Outfit,
 }
 
-/// A reason a stored look may not apply cleanly.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Issue {
-    /// Piece not in the catalog (may still be valid: the catalog is not the limit of the title).
-    UnknownItem(u32),
-    /// Piece made for the other body.
-    WrongGender(u32),
-}
-
 impl Appearance {
     pub fn new() -> Appearance {
         Appearance::default()
@@ -76,13 +66,6 @@ impl Appearance {
         true
     }
 
-    /// Back to the model's default for this slider.
-    pub fn clear_slider(&mut self, id: u32) -> bool {
-        let before = self.sliders.len();
-        self.sliders.retain(|(i, _)| *i != id);
-        self.sliders.len() != before
-    }
-
     /// Sets the height; false for a value that is not a finite positive number.
     pub fn set_height(&mut self, cm: f32) -> bool {
         if !(cm.is_finite() && cm > 0.0) {
@@ -100,48 +83,12 @@ impl Appearance {
         self.body_size = Some(size);
         true
     }
-
-    /// This look without the catalogued pieces made for the other body (uncatalogued pieces stay). A host calls
-    /// it for the committed look after the body changed, so that verifying the character can ever succeed.
-    pub fn wearable(&self, catalog: &Catalog, body: Gender) -> Appearance {
-        let mut out = self.clone();
-        out.outfit = Outfit::from_pieces(self.outfit.pieces().iter().copied().filter(|p| catalog.get(p.item).is_none_or(|i| i.gender.fits(body))));
-        out
-    }
-
-    /// Pieces that may not fit `body`. Pieces of an unknown item are reported but not dropped.
-    pub fn check(&self, catalog: &Catalog, body: Gender) -> Vec<Issue> {
-        let mut out = Vec::new();
-        for p in self.outfit.pieces() {
-            match catalog.get(p.item) {
-                None => out.push(Issue::UnknownItem(p.item)),
-                Some(i) if !i.gender.fits(body) => out.push(Issue::WrongGender(p.item)),
-                Some(_) => {}
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::outfit::Piece;
 
-    #[test]
-    fn sliders_set_replace_clear_and_reject_non_finite() {
-        let mut a = Appearance::new();
-        assert!(a.set_slider(7, 0.5));
-        assert!(a.set_slider(9, -1.0));
-        assert!(a.set_slider(7, 0.75));
-        assert_eq!(a.sliders(), &[(7, 0.75), (9, -1.0)]);
-        assert!(!a.set_slider(7, f32::NAN));
-        assert!(!a.set_slider(7, f32::INFINITY));
-        assert_eq!(a.slider(7), Some(0.75));
-        assert!(a.clear_slider(7));
-        assert!(!a.clear_slider(7));
-        assert_eq!(a.slider(7), None);
-    }
 
     #[test]
     fn height_must_be_positive_and_finite() {
@@ -152,14 +99,5 @@ mod tests {
         assert_eq!(a.height_cm, None);
         assert!(a.set_height(171.5));
         assert_eq!(a.height_cm, Some(171.5));
-    }
-
-    #[test]
-    fn check_reports_unknown_and_wrong_gender_pieces() {
-        let c = Catalog::from_tsv("1\tF\tx\ta\n2\tM\tx\tb\n3\tU\tx\tc\n").unwrap();
-        let mut a = Appearance::new();
-        a.outfit = Outfit::from_pieces([1, 2, 3, 0x99].map(Piece::new));
-        assert_eq!(a.check(&c, Gender::Female), vec![Issue::WrongGender(2), Issue::UnknownItem(0x99)]);
-        assert_eq!(a.check(&c, Gender::Male), vec![Issue::WrongGender(1), Issue::UnknownItem(0x99)]);
     }
 }

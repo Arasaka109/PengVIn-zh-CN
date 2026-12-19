@@ -101,15 +101,6 @@ fn catalog_files_never_panic_and_parsed_items_are_findable() {
 }
 
 #[test]
-fn legacy_outfit_files_never_panic() {
-    let mut rng = Lcg(3);
-    let seed = "; saved\n9d40f390 44e21c90\nc84d8134 44e21c90\n";
-    for _ in 0..30_000 {
-        let _ = Outfit::from_legacy(&mutate(seed, &mut rng));
-    }
-}
-
-#[test]
 fn raw_noise_never_panics() {
     let mut rng = Lcg(4);
     for _ in 0..20_000 {
@@ -117,6 +108,5 @@ fn raw_noise_never_panics() {
         let text: String = (0..n).map(|_| char::from_u32(rng.below(0x800) as u32).unwrap_or('x')).collect();
         let _ = SlotBook::parse(&text);
         let _ = Catalog::from_tsv(&text);
-        let _ = Outfit::from_legacy(&text);
     }
 }

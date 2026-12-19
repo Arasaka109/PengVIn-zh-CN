@@ -8,6 +8,8 @@
 //! * `restore_scale`: the time scale to put back.
 //! * `joaat`: the timecycle variable names' hash (VISE `vise.joaat`, case-insensitive Jenkins one-at-a-time).
 
+use crate::furry_aggro_logic::{config_pairs, on_off};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Off,
@@ -34,15 +36,7 @@ impl Default for Config {
 }
 
 fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut out = None;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once('=') else { continue };
-        if k.trim().eq_ignore_ascii_case(key) {
-            out = Some(v.trim());
-        }
-    }
-    out
+    config_pairs(text).filter(|(k, _)| k == key).last().map(|(_, v)| v)
 }
 
 impl Config {
@@ -55,7 +49,7 @@ impl Config {
                 "off" => c.mode = Mode::Off,
                 "capture" => c.mode = Mode::Capture,
                 "menu" => c.mode = Mode::Menu,
-                _ => w.push(format!("world_freeze = {v:?}: off, capture or menu; menu used")),
+                _ => w.push(format!("world_freeze = {v:?}: off, capture or menu; off used")),
             }
         }
         if let Some(v) = value(text, "world_freeze_time_scale") {
@@ -69,11 +63,7 @@ impl Config {
             }
         }
         if let Some(v) = value(text, "hold_exposure") {
-            match v.to_ascii_lowercase().as_str() {
-                "on" => c.hold_exposure = true,
-                "off" => {}
-                _ => w.push(format!("hold_exposure = {v:?}: on or off; off used")),
-            }
+            on_off("hold_exposure", v, &mut c.hold_exposure, &mut w);
         }
         (c, w)
     }

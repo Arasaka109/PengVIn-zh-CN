@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use super::cause::Owner;
 use super::holds::{self, Holds};
 use super::stretch::{self, Kind, Stretch};
-use super::text::{joined, ms, percent, percentile};
+use super::show::times;
+use super::text::{joined, ms, percent};
 use super::whose::Code;
 use super::{FrameTime, Recording, cardview, context, entries, locks, memory};
 
@@ -49,26 +50,6 @@ pub fn frames_of(recording: &Recording, frames: Option<(u64, u64)>, at: Option<&
     }
 }
 
-struct Spread {
-    count: usize,
-    mean: u64,
-    low: u64,
-    mid: u64,
-    high: u64,
-}
-
-fn spread(took: impl Iterator<Item = u64>) -> Spread {
-    let mut took: Vec<u64> = took.collect();
-    took.sort_unstable();
-    Spread {
-        count: took.len(),
-        mean: took.iter().sum::<u64>().checked_div(took.len() as u64).unwrap_or(0),
-        low: percentile(&took, 10),
-        mid: percentile(&took, 50),
-        high: percentile(&took, 90),
-    }
-}
-
 fn stage_name(what: &str) -> &str {
     what.split(':').next().unwrap_or(what).trim_start_matches("the title's ")
 }
@@ -86,6 +67,16 @@ fn busies(held: &Holds) -> Vec<Busy> {
     out
 }
 
+fn heads<'a>(out: &mut String, names: impl Iterator<Item = &'a str>) {
+    for name in names {
+        let _ = write!(out, " {:>10}", name.split(' ').next_back().unwrap_or(name));
+    }
+}
+
+fn busy_ms(busy: &[(String, u64)]) -> serde_json::Map<String, Value> {
+    busy.iter().map(|(name, busy)| (name.clone(), json!(*busy as f64 / 1e6))).collect()
+}
+
 fn mean_over(busy: &Busy, inside: &[FrameTime], keep: impl Fn(&FrameTime) -> bool) -> Option<u64> {
     let picked: Vec<u64> = inside.iter().zip(&busy.by_frame).filter(|(frame, _)| keep(frame)).map(|(_, &busy)| busy).collect();
     (!picked.is_empty()).then(|| picked.iter().sum::<u64>() / picked.len() as u64)
@@ -96,19 +87,17 @@ fn stretches_text(recording: &Recording, held: &Holds, out: &mut String) -> Vec<
     let stages = busies(held);
     let mut rows = Vec::new();
     let _ = write!(out, "  {:>12} {:>6} {:>7} {:>13}", "frames", "count", "mean ms", "p10 to p90");
-    for stage in &stages {
-        let _ = write!(out, " {:>10}", stage.name.split(' ').next_back().unwrap_or(&stage.name));
-    }
+    heads(out, stages.iter().map(|stage| stage.name.as_str()));
     let _ = writeln!(out, "  held by · where");
     for stretch in &all {
-        let times = spread(recording.frames_in(stretch.from, stretch.to).iter().filter(|frame| recording.steady_stamps(frame.frame).is_some()).map(|frame| frame.took));
+        let times = times(recording, stretch.from, stretch.to);
         let _ = write!(
             out,
             "  {:>12} {:>6} {:>7} {:>13}",
             format!("{}..{}", stretch.first, stretch.last),
             times.count,
             ms(times.mean),
-            format!("{} to {}", ms(times.low), ms(times.high))
+            format!("{} to {}", ms(times.p10), ms(times.p90))
         );
         let within = |frame: &FrameTime| frame.frame >= stretch.first && frame.frame <= stretch.last;
         let means: Vec<(String, Option<u64>)> = stages.iter().map(|stage| (stage.name.clone(), mean_over(stage, &held.inside, within))).collect();
@@ -124,10 +113,10 @@ fn stretches_text(recording: &Recording, held: &Holds, out: &mut String) -> Vec<
             "last": stretch.last,
             "frames": times.count,
             "mean_ms": times.mean as f64 / 1e6,
-            "p10_ms": times.low as f64 / 1e6,
-            "p50_ms": times.mid as f64 / 1e6,
-            "p90_ms": times.high as f64 / 1e6,
-            "busy_ms": means.iter().filter_map(|(name, mean)| mean.map(|mean| (name.clone(), json!(mean as f64 / 1e6)))).collect::<serde_json::Map<String, Value>>(),
+            "p10_ms": times.p10 as f64 / 1e6,
+            "p50_ms": times.p50 as f64 / 1e6,
+            "p90_ms": times.p90 as f64 / 1e6,
+            "busy_ms": busy_ms(&known),
             "held_by": holders(&known),
         }));
     }
@@ -193,9 +182,7 @@ fn cost_text(recording: &Recording, held: &Holds, out: &mut String) -> Value {
         (Some(stamped), Some(bare)) => {
             let _ = writeln!(out, "alternating windows with and without card stamps; scene changes can affect the difference");
             let _ = write!(out, "  {:>16} {:>7} {:>8}", "", "frames", "frame ms");
-            for (name, _) in &stamped.busy {
-                let _ = write!(out, " {:>10}", name.split(' ').next_back().unwrap_or(name));
-            }
+            heads(out, stamped.busy.iter().map(|(name, _)| name.as_str()));
             let _ = writeln!(out, "  held by");
             for (label, side) in [("with stamps", stamped), ("without", bare)] {
                 let _ = write!(out, "  {:>16} {:>7} {:>8}", label, side.frames, ms(side.frame));
@@ -218,7 +205,7 @@ fn cost_text(recording: &Recording, held: &Holds, out: &mut String) -> Value {
                 unsure.map_or_else(|| "too few windows to estimate spread".to_owned(), |ns| format!("give or take {} ms", ms(ns as u64))),
                 if same { "the frame is held by the same stage with and without them" } else { "the busiest stage differs between windows" }
             );
-            let each = |side: &Side| json!({"frames": side.frames, "frame_ms": side.frame as f64 / 1e6, "busy_ms": side.busy.iter().map(|(name, busy)| (name.clone(), json!(*busy as f64 / 1e6))).collect::<serde_json::Map<String, Value>>(), "held_by": holders(&side.busy)});
+            let each = |side: &Side| json!({"frames": side.frames, "frame_ms": side.frame as f64 / 1e6, "busy_ms": busy_ms(&side.busy), "held_by": holders(&side.busy)});
             value["stamps"] = json!({"with": each(stamped), "without": each(bare), "add_ms": adds as f64 / 1e6, "give_or_take_ms": unsure.map(|ns| ns / 1e6), "same_holder": same});
         }
         _ if !recording.gpu_stamps => {
@@ -367,13 +354,19 @@ fn fixes_text(held: &Holds, card: &cardview::View, touched: &memory::View, limit
     json!({"frame_ms": per(held.length) as f64 / 1e6, "stages": value, "stage_targets":targets})
 }
 
-pub fn picture(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
+fn selected<'r>(recording: &'r Recording, ask: &Ask<'_>) -> Result<(Stretch, &'r [FrameTime], (u64, u64)), String> {
     let stretch = chosen(recording, ask.frames, ask.at)?;
     let inside = recording.frames_in(stretch.from, stretch.to);
     let (Some(first), Some(last)) = (inside.first(), inside.last()) else {
         return Err("no frame here".to_owned());
     };
-    let roles = holds::roles(recording, first.frame, last.frame);
+    let frames = (first.frame, last.frame);
+    Ok((stretch, inside, frames))
+}
+
+pub fn picture(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
+    let (stretch, inside, (first, last)) = selected(recording, ask)?;
+    let roles = holds::roles(recording, first, last);
     let (held, card, called, locked, touched) = std::thread::scope(|scope| {
         let held = scope.spawn(|| holds::over(recording, inside));
         let card = scope.spawn(|| cardview::view(recording, stretch.from, stretch.to, stretch.first, stretch.last));
@@ -431,12 +424,8 @@ pub enum Part {
 }
 
 pub fn part(recording: &Recording, which: Part, ask: &Ask<'_>) -> Result<String, String> {
-    let stretch = chosen(recording, ask.frames, ask.at)?;
-    let inside = recording.frames_in(stretch.from, stretch.to);
-    let (Some(first), Some(last)) = (inside.first(), inside.last()) else {
-        return Err("no frame here".to_owned());
-    };
-    let roles = || holds::roles(recording, first.frame, last.frame);
+    let (stretch, inside, (first, last)) = selected(recording, ask)?;
+    let roles = || holds::roles(recording, first, last);
     let head = format!("{} · frames {}..{}\n", stretch.name, stretch.first, stretch.last);
     let (text, value) = match which {
         Part::Card => {

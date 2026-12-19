@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::accounts::BudgetSample;
-use crate::um::PagerHeap;
+use crate::um::{GTT_BIND_FLOOR, PagerHeap, PagerRequest};
 
 /// A block of the pager's backing, moved whole.
 pub const BLOCK: usize = 2 << 20;
@@ -43,11 +43,8 @@ pub const BLOCK: usize = 2 << 20;
 pub const SLAB: usize = 64 << 20;
 const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
 const GROWTH: u64 = SLAB as u64;
-const GTT_BIND_FLOOR: u64 = 512 << 20;
 const REUSE_HEADROOM: u64 = 1 << 30;
 const REUSE_LIMIT: u64 = 2 << 30;
-/// Minimum evicted VRAM before `Pressure::Drain` evicts slabs (matches `slot_map`'s threshold).
-const EVICTED_DRAIN: u64 = SLAB as u64;
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
@@ -146,24 +143,22 @@ impl Budget {
         let gtt_tight = sample.gtt_deficit() != 0;
         let gtt_free = sample.gtt_total.saturating_sub(sample.gtt_used);
         let mut placement_room = 0;
-        let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.evicted_vram >= EVICTED_DRAIN), |heap| {
-            let free = if sample.vram_total == 0 {
-                heap.free
-            } else {
-                heap.free.min(sample.vram_total.saturating_sub(sample.vram_used))
-            };
+        let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.displaced() != 0), |card| {
+            let heap = card.budget;
+            let free = sample.card_free(heap.free);
             let room = free.saturating_sub(heap.reserve);
             let floor = heap.headroom + GROWTH;
             self.above_floor = free >= floor;
-            if self.above_floor && sample.evicted_vram == 0 {
-                placement_room = if restorable > room { free.saturating_sub(heap.restore_reserve) } else { room };
+            if self.above_floor && pager_card {
+                let request = if restorable > room { PagerRequest::Restore } else { PagerRequest::Bind };
+                placement_room = card.room(sample, request);
             }
             let urgent = free < floor
                 && (free < heap.headroom || !recently_above || sample.evicted_vram != 0 || gtt_tight);
             // Evicted bytes can stay charged long after a slab is freed. Leave room to page
             // them back in, then stay Tight. Chasing the growth reserve evicts live chunks
             // that cannot move back to the card until the title releases them.
-            let evicting = sample.evicted_vram >= EVICTED_DRAIN
+            let evicting = sample.displaced() != 0
                 && free < heap.reserve
                 && free.saturating_sub(sample.evicted_vram) < floor;
             (if free < floor { 0 } else { room }, urgent, evicting)
@@ -180,8 +175,7 @@ impl Budget {
         }
         let room = if sample.evicted_vram == 0 { room } else { 0 };
         let preallocate = self.preallocation.limit(now, if gtt_tight { 0 } else { room });
-        let can_bind = pager_card && (!gtt_tight || gtt_free >= GTT_BIND_FLOOR);
-        let place = self.placement.limit(now, if can_bind { placement_room } else { 0 });
+        let place = self.placement.limit(now, placement_room);
         let place = place.min(room.max(restorable));
         self.pressure = if urgent || evicting {
             Pressure::Drain
@@ -714,8 +708,8 @@ fn store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
 }
 
 /// Makes a slab: card memory with a CPU mapping and a copy buffer over it.
-fn make_slab(bytes: usize, restoring: bool) -> Option<Slab> {
-    let (memory, cpu) = crate::um::pager_memory(bytes, restoring)?;
+fn make_slab(bytes: usize, request: PagerRequest) -> Option<Slab> {
+    let (memory, cpu) = crate::um::pager_memory(bytes, request)?;
     let blocks = (bytes / BLOCK) as u32;
     match crate::um::keep_cpu_buffer(memory, bytes as u64, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
         Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false, stuck: false }),
@@ -743,7 +737,7 @@ pub enum Bind {
 
 pub fn refresh_budget(pager_card: bool) -> Pressure {
     let issued = store(|s| s.issued);
-    let sample = crate::d3d12x::slot_map::refresh_budget();
+    let sample = crate::d3d12x::accounts::refresh_budget();
     let heap = crate::um::pager_heap();
     store(|s| {
         use pengvin_core::diagnostics::perf::shared::Gauge;
@@ -780,26 +774,30 @@ pub fn can_pregrow() -> bool {
 fn grant() -> Result<Grant, Bind> {
     enum Source {
         Free(Grant),
-        Grow(usize, bool),
+        Grow(usize, PagerRequest),
         Budget,
     }
     let source = store(|s| {
         if let Some(g) = s.take(s.budget.pressure) {
             Source::Free(g)
         } else if let Some(bytes) = s.reserve_slab() {
-            let restoring = s.budget.pressure == Pressure::OnDemand && s.allocating <= s.restorable();
-            Source::Grow(bytes, restoring)
+            let request = if s.budget.pressure == Pressure::OnDemand && s.allocating <= s.restorable() {
+                PagerRequest::Restore
+            } else {
+                PagerRequest::Bind
+            };
+            Source::Grow(bytes, request)
         } else {
             s.counts.budget_skips += 1;
             Source::Budget
         }
     });
-    let (bytes, restoring) = match source {
+    let (bytes, request) = match source {
         Source::Free(g) => return Ok(g),
-        Source::Grow(bytes, restoring) => (bytes, restoring),
+        Source::Grow(bytes, request) => (bytes, request),
         Source::Budget => return Err(Bind::Budget),
     };
-    let slab = make_slab(bytes, restoring);
+    let slab = make_slab(bytes, request);
     store(|s| {
         if !s.finish_slab(bytes, slab) {
             return Err(Bind::NoMemory);
@@ -848,7 +846,7 @@ pub fn keep_free(blocks: usize) -> u64 {
         if s.free.len() >= blocks { return None; }
         s.reserve_slab()
     }) {
-        let slab = make_slab(bytes, false);
+        let slab = make_slab(bytes, PagerRequest::Prefetch);
         if !store(|s| s.finish_slab(bytes, slab)) {
             break;
         }
@@ -955,7 +953,7 @@ pub fn unbind(b: usize) -> Unbound {
         return Unbound::NotBound;
     };
     if restored {
-        crate::d3d12x::sync::retire_after_active_submits(Retired(g, upto));
+        crate::d3d12x::sync::retire_submitted(Retired(g, upto));
         Unbound::Restored
     } else {
         tracing::error!(
@@ -1105,7 +1103,7 @@ pub fn uploads_done_through(upto: u64) -> bool {
 /// Keeps `thing` until the submissions active now have finished, then drops it (on whichever
 /// thread retires them: its drop must be quick).
 pub fn after_active_submits<T: Send + 'static>(thing: T) {
-    crate::d3d12x::sync::retire_after_active_submits(thing);
+    crate::d3d12x::sync::retire_submitted(thing);
 }
 
 pub fn counts() -> Counts {
@@ -1242,10 +1240,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
                 false,
             ) {
                 Ok(b) if !b.mapped.is_null() => Some(b),
-                made => {
-                    if let Ok(b) = made {
-                        vk.ctx.destroy_buffer_alloc(b);
-                    }
+                _ => {
                     store(|s| {
                         s.requeue(id, writes);
                         STAGED.store(!s.pending.is_empty(), Ordering::Release);
@@ -1277,7 +1272,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         {
             // SAFETY: every buffer lives past the prologue (slabs and identity buffers for the
             // process, the staging buffer in the upload), and every region lies in each.
-            unsafe { (vk.fns.cmd_copy_buffer)(cmd, src_buf, dst_buf, regs.len() as u32, regs.as_ptr()) };
+            unsafe { (vk.ctx.dev.cmd_copy_buffer)(cmd, src_buf, dst_buf, regs.len() as u32, regs.as_ptr()) };
             regs.clear();
         }
     };
@@ -1308,7 +1303,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
                     flush_copies(&mut cur_pair, &mut regions);
                     cur_pair = Some((src_buf, dst_buf));
                 }
-                regions.push(crate::d3d12x::backend::VkBufferCopy { src_offset, dst_offset: to, size: len });
+                regions.push(crate::d3d12x::backend::VkBufferCopy { srcOffset: src_offset, dstOffset: to, size: len });
             }
         }
     }
@@ -1683,11 +1678,9 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let now = Instant::now();
         let heap = |free_mib: u64| Some(PagerHeap {
+            capacity: 16 << 30,
             rdna: crate::vk::host::Rdna::Rdna2,
-            free: free_mib * MIB,
-            restore_reserve: 2048 * MIB,
-            reserve: 2048 * MIB,
-            headroom: 512 * MIB,
+            budget: pengvin_vk::residency::HeapBudget::new(16 << 30, free_mib * MIB, 0, 512 * MIB),
         });
         let sample = |evicted_mib: u64| BudgetSample {
             vram_used: 0,

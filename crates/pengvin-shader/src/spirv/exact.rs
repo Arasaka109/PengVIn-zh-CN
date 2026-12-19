@@ -1,4 +1,6 @@
-use super::cfg::{Cfg, Region, Terminator, collect_liveness_rw, inst_writes_scc};
+use crate::spirv::cfg::Cond;
+use super::cfg::{Cfg, Region, Terminator};
+use crate::gfx10::effects::{self, Sgprs};
 use super::lower::inst_writes_any_vgpr;
 use super::task::ExportGuard;
 use super::{MeshTopology, ShaderOptions};
@@ -69,7 +71,7 @@ fn side<'a>(
     let [
         Region::If {
             header,
-            cond_op: "s_cbranch_execz",
+            cond_op: Cond::Op("s_cbranch_execz"),
             then_body,
             else_body: Some(body),
         },
@@ -121,7 +123,7 @@ struct Exchange {
 fn exchange(cfg: &Cfg, part: &Region, mask: Operand, v: Operand, p: Operand) -> Option<Exchange> {
     let Region::If {
         header,
-        cond_op: "s_cbranch_scc0",
+        cond_op: Cond::Op("s_cbranch_scc0"),
         then_body,
         else_body: Some(sender),
     } = part
@@ -247,7 +249,49 @@ fn first_lane(entry: &[Instruction]) -> Option<(Operand, u8)> {
     (it.next().is_none() && (mask == ONE || reg >= 10)).then_some((mask, reg))
 }
 
-fn writes(i: &Instruction, name: &str, fields: &Fields, mask: Operand) -> Option<[bool; 128]> {
+fn straight(name: &str, fields: &Fields) -> bool {
+    match fields {
+        Fields::Sop { .. } | Fields::Valu(_) => true,
+        Fields::Sopp { .. } => matches!(name, "s_waitcnt" | "s_clause" | "s_nop"),
+        Fields::Smem { cache, .. } | Fields::Buffer { cache, .. } | Fields::Image { cache, .. } => {
+            *cache == Default::default() && (name.contains("_load") || name == "image_sample_lz")
+        }
+        _ => false,
+    }
+}
+
+fn scalar_copy(name: &str, fields: &Fields) -> Option<(std::ops::Range<usize>, usize)> {
+    let width = match name {
+        "s_mov_b32" => 1,
+        "s_mov_b64" => 2,
+        _ => return None,
+    };
+    let Fields::Sop { dst: Some(d), src, .. } = fields else {
+        return None;
+    };
+    let &[s] = src.as_slice() else {
+        return None;
+    };
+    let (from, to) = (scalar(s, width)?, scalar(*d, width)?);
+    Some((from..from + usize::from(width), to))
+}
+
+fn forget_disagreeing<T: Copy + PartialEq>(known: &mut [T], other: &[T], unknown: T) {
+    for (a, &b) in known.iter_mut().zip(other) {
+        if *a != b {
+            *a = unknown;
+        }
+    }
+}
+
+fn forget_written<T: Copy>(slots: &mut [T], written: Sgprs, unknown: T) {
+    for r in written.regs() {
+        let Some(slot) = slots.get_mut(r) else { break };
+        *slot = unknown;
+    }
+}
+
+fn writes(i: &Instruction, name: &str, fields: &Fields, mask: Operand) -> Option<Sgprs> {
     let dst = match fields {
         Fields::Valu(v) => v.dst,
         Fields::Smem { data, .. } => *data,
@@ -271,9 +315,8 @@ fn writes(i: &Instruction, name: &str, fields: &Fields, mask: Operand) -> Option
     {
         return None;
     }
-    let mut w = [false; 128];
-    collect_liveness_rw(i, fields, name, true, &mut [false; 128], &mut w);
-    (mask == ONE || !w[8] && !w[9]).then_some(w)
+    let w = effects::sgprs(fields, name, true).write;
+    (mask == ONE || !w.touches(8, 2)).then_some(w)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,11 +384,7 @@ impl Proof {
         if self.phase != other.phase {
             return None;
         }
-        for (a, b) in self.sg.iter_mut().zip(other.sg) {
-            if *a != b {
-                *a = Fact::Unknown;
-            }
-        }
+        forget_disagreeing(&mut self.sg, &other.sg, Fact::Unknown);
         for (a, b) in self.lane_zero.iter_mut().zip(other.lane_zero) {
             *a &= b;
         }
@@ -397,7 +436,7 @@ impl Proof {
             ) => Same,
             _ => return None,
         };
-        if inst_writes_scc(name) {
+        if effects::writes_scc(name) {
             self.clear_scc =
                 matches!((name, src), ("s_cmp_eq_i32", &[x, ZERO]) if get(x) == OneTo128);
             self.same_scc = !matches!(fact, Wave | WaveBase);
@@ -412,25 +451,12 @@ impl Proof {
         use Phase::*;
         let name = i.name()?;
         let fields = i.fields(true);
-        if matches!(name, "s_mov_b32" | "s_mov_b64")
-            && let Fields::Sop {
-                dst: Some(d), src, ..
-            } = &fields
-            && let &[s] = src.as_slice()
-        {
-            let width = if name == "s_mov_b64" { 2 } else { 1 };
-            if let (Some(d), Some(s)) = (scalar(*d, width), scalar(s, width)) {
-                self.sg.copy_within(s..s + usize::from(width), d);
-                return Some(());
-            }
+        if let Some((from, to)) = scalar_copy(name, &fields) {
+            self.sg.copy_within(from, to);
+            return Some(());
         }
         if self.phase == Frozen {
-            let w = writes(i, name, &fields, mask)?;
-            for (slot, kill) in self.sg.iter_mut().zip(w) {
-                if kill {
-                    *slot = Fact::Unknown;
-                }
-            }
+            forget_written(&mut self.sg, writes(i, name, &fields, mask)?, Fact::Unknown);
             return Some(());
         }
         let full = matches!(self.phase, Full | Low | Indexed);
@@ -554,7 +580,7 @@ fn prove_exchange(
         match block.term {
             Terminator::Jump(_) => (),
             Terminator::Branch {
-                cond_op: "s_cbranch_scc0" | "s_cbranch_scc1",
+                cond_op: Cond::Op("s_cbranch_scc0" | "s_cbranch_scc1"),
                 ..
             } if state.same_scc => (),
             Terminator::Branch { .. } if state.phase == Phase::Frozen => (),
@@ -667,10 +693,10 @@ fn shared_counts(
         }
         for i in &block.insts {
             let w = writes(i, i.name()?, &i.fields(true), mask)?;
-            if w[3] {
+            if w.has(3) {
                 return None;
             }
-            if w[wave] {
+            if w.has(wave) {
                 if defined || id != start
                     || result(i, "s_bfe_u32", &[sg(3), Operand::Literal(0x40018)])? != transfer.wave
                 {
@@ -757,28 +783,54 @@ struct TransformId {
     shift: usize,
 }
 
+const STRIDE_MASKS: [Operand; 3] =
+    [Operand::Literal(0xcfffffff), Operand::Literal(0x30000000), Operand::Literal(0xc000ffff)];
+
+fn dword_load(i: &Instruction) -> Option<[Operand; 3]> {
+    match i.fields(true) {
+        Fields::Buffer {
+            data: Some(data),
+            addr,
+            rsrc,
+            soffset: ZERO,
+            offset: 0,
+            offen: true,
+            idxen: false,
+            format: None,
+            lds: false,
+            tfe: false,
+            cache,
+        } if cache == Default::default() && i.name() == Some("buffer_load_dword") => {
+            Some([data, addr, rsrc])
+        }
+        _ => None,
+    }
+}
+
+fn strided(
+    descriptor: usize,
+    [extract, clamp, scale, mask, mode, clear]: [&Instruction; 6],
+    masks: [Operand; 3],
+) -> Option<Operand> {
+    let [w1, w2, w3] = [1, 2, 3].map(|n| sg((descriptor + n) as u8));
+    let stride = result(extract, "s_bfe_u32", &[w1, Operand::Literal(0xe0010)])?;
+    let inside = scalar(stride, 1).is_none_or(|n| (descriptor..descriptor + 4).contains(&n));
+    (!inside
+        && !masks.contains(&stride)
+        && result(clamp, "s_max_u32", &[stride, ONE])? == stride
+        && result(scale, "s_mul_i32", &[w2, stride])? == w2
+        && result(mask, "s_and_b32", &[w3, masks[0]])? == w3
+        && result(mode, "s_or_b32", &[w3, masks[1]])? == w3
+        && result(clear, "s_and_b32", &[w1, masks[2]])? == w1)
+        .then_some(stride)
+}
+
 fn transform_id(group: &[Instruction]) -> Option<TransformId> {
-    use Operand::Literal;
     let [before @ .., extract, clamp, mask, scale, mode, clear, load] = group else {
         return None;
     };
-    let Fields::Buffer {
-        data: Some(dst),
-        addr,
-        rsrc,
-        soffset: ZERO,
-        offset: 0,
-        offen: true,
-        idxen: false,
-        format: None,
-        lds: false,
-        tfe: false,
-        cache,
-    } = load.fields(true)
-    else {
-        return None;
-    };
-    if cache != Default::default() || dst != addr || load.name()? != "buffer_load_dword" {
+    let [dst, addr, rsrc] = dword_load(load)?;
+    if dst != addr {
         return None;
     }
     let before = match before {
@@ -793,41 +845,26 @@ fn transform_id(group: &[Instruction]) -> Option<TransformId> {
         return None;
     }
     let descriptor = scalar(rsrc, 4)?;
-    let [w1, w2, w3] = [1, 2, 3].map(|n| sg((descriptor + n) as u8));
-    let stride = result(extract, "s_bfe_u32", &[w1, Literal(0xe0010)])?;
-    let overlaps = |op| scalar(op, 1).is_none_or(|n| (descriptor..descriptor + 4).contains(&n));
-    if overlaps(stride)
-        || result(clamp, "s_max_u32", &[stride, ONE])? != stride
-        || result(scale, "s_mul_i32", &[w2, stride])? != w2
-    {
-        return None;
-    }
-    let mut masks = [Literal(0xcfffffff), Literal(0x30000000), Literal(0xc000ffff)];
-    let mut desc_prefix = prefix;
-    if let [earlier @ .., lo, hi, top] = prefix
-        && lo.name()? == "s_brev_b32"
-    {
-        masks = [
-            result(lo, "s_brev_b32", &[Operand::Const(205)])?,
-            result(hi, "s_brev_b32", &[Operand::Const(140)])?,
-            result(top, "s_mov_b32", &[masks[2]])?,
-        ];
-        for (i, &op) in masks.iter().enumerate() {
-            if overlaps(op) || op == stride || masks[..i].contains(&op) {
+    let (masks, desc_prefix) = match prefix {
+        [earlier @ .., lo, hi, top] if lo.name()? == "s_brev_b32" => {
+            let masks = [
+                result(lo, "s_brev_b32", &[Operand::Const(205)])?,
+                result(hi, "s_brev_b32", &[Operand::Const(140)])?,
+                result(top, "s_mov_b32", &[STRIDE_MASKS[2]])?,
+            ];
+            let inside =
+                |op| scalar(op, 1).is_none_or(|n| (descriptor..descriptor + 4).contains(&n));
+            if (0..3).any(|i| inside(masks[i]) || masks[..i].contains(&masks[i])) {
                 return None;
             }
+            (masks, earlier)
         }
-        desc_prefix = earlier;
-    }
-    if result(mask, "s_and_b32", &[w3, masks[0]])? != w3
-        || result(mode, "s_or_b32", &[w3, masks[1]])? != w3
-        || result(clear, "s_and_b32", &[w1, masks[2]])? != w1
-    {
-        return None;
-    }
+        _ => (STRIDE_MASKS, prefix),
+    };
+    strided(descriptor, [extract, clamp, scale, mask, mode, clear], masks)?;
     for i in desc_prefix.iter().rev() {
         let fields = i.fields(true);
-        if !writes(i, i.name()?, &fields, ONE)?[descriptor..descriptor + 4].contains(&true) {
+        if !writes(i, i.name()?, &fields, ONE)?.touches(descriptor, 4) {
             continue;
         }
         let Fields::Smem {
@@ -872,7 +909,7 @@ impl super::lower::LoweringCtx<'_> {
     pub(super) fn index_plan(&self, start: usize) -> Option<IndexPlan> {
         let cfg = self.cfg;
         let Terminator::Branch {
-            cond_op: "s_cbranch_execz",
+            cond_op: Cond::Op("s_cbranch_execz"),
             taken: end,
             not_taken,
             ..
@@ -899,7 +936,7 @@ impl super::lower::LoweringCtx<'_> {
         let mut plan = IndexPlan::default();
         let mut furthest = start;
         let mut prefix: Vec<&Instruction> = Vec::new();
-        let mut changed = [false; 128];
+        let mut changed = Sgprs::NONE;
         let plain = |site| self.plain_scalar_load(site) && !self.tsharps.loads.contains_key(&site);
         'blocks: for id in start..end {
             let Some(mut state) = masks[id].take() else { break };
@@ -907,16 +944,8 @@ impl super::lower::LoweringCtx<'_> {
             for (pos, i) in block.insts.iter().enumerate() {
                 let name = i.name()?;
                 let fields = i.fields(true);
-                match &fields {
-                    Fields::Sop { .. } | Fields::Valu(_) => (),
-                    Fields::Sopp { .. } if matches!(name, "s_waitcnt" | "s_clause" | "s_nop") => (),
-                    Fields::Smem { cache, .. } | Fields::Buffer { cache, .. } | Fields::Image { cache, .. }
-                        if *cache == Default::default()
-                            && (name.contains("_load") || name == "image_sample_lz") =>
-                    {
-                        ()
-                    }
-                    _ => break 'blocks,
+                if !straight(name, &fields) {
+                    break 'blocks;
                 }
                 let Some(w) = writes(i, name, &fields, ONE) else {
                     break 'blocks;
@@ -934,7 +963,7 @@ impl super::lower::LoweringCtx<'_> {
                         } = fields
                         && soffset == sg(crate::gfx10::NULL)
                         && let Some(r) = scalar(base, 4)
-                        && !changed[r..r + 4].contains(&true)
+                        && !changed.touches(r, 4)
                         && block.insts[pos + 1..]
                             .iter()
                             .take(8)
@@ -952,7 +981,7 @@ impl super::lower::LoweringCtx<'_> {
                         let r = usize::from(t.table);
                         let mut index = [false; 256];
                         index[usize::from(t.index)] = true;
-                        if !changed[r..r + 2].contains(&true)
+                        if !changed.touches(r, 2)
                             && prefix
                                 .iter()
                                 .filter(|j| j.offset != t.shift)
@@ -965,9 +994,7 @@ impl super::lower::LoweringCtx<'_> {
                         break 'blocks;
                     }
                 }
-                for (seen, wrote) in changed.iter_mut().zip(w) {
-                    *seen |= wrote;
-                }
+                changed = changed.or(w);
                 state.step(i, true, false);
                 prefix.push(i);
             }
@@ -1055,36 +1082,14 @@ fn survives_vertices(cfg: &Cfg, start: usize, end: usize, inputs: [u8; 7]) -> Op
         for i in &cfg.blocks[id].insts {
             let name = i.name()?;
             let fields = i.fields(true);
-            match &fields {
-                Fields::Sop { .. } | Fields::Valu(_) => (),
-                Fields::Sopp { .. } if matches!(name, "s_waitcnt" | "s_clause" | "s_nop") => (),
-                Fields::Smem { cache, .. }
-                | Fields::Buffer { cache, .. }
-                | Fields::Image { cache, .. }
-                    if *cache == Default::default()
-                        && (name.contains("_load") || name == "image_sample_lz") => {}
-                _ => return None,
-            }
-            if inst_writes_any_vgpr(i, true, &lane) {
+            if !straight(name, &fields) || inst_writes_any_vgpr(i, true, &lane) {
                 return None;
             }
-            if let Fields::Sop {
-                dst: Some(d), src, ..
-            } = &fields
-                && matches!(name, "s_mov_b32" | "s_mov_b64")
-                && let &[s] = src.as_slice()
-            {
-                let n = if name == "s_mov_b32" { 1 } else { 2 };
-                if let (Some(from), Some(to)) = (scalar(s, n), scalar(*d, n)) {
-                    state.copy_within(from..from + usize::from(n), to);
-                    continue;
-                }
+            if let Some((from, to)) = scalar_copy(name, &fields) {
+                state.copy_within(from, to);
+                continue;
             }
-            for (origin, written) in state.iter_mut().zip(writes(i, name, &fields, ONE)?) {
-                if written {
-                    *origin = u8::MAX;
-                }
-            }
+            forget_written(&mut state, writes(i, name, &fields, ONE)?, u8::MAX);
         }
         if !matches!(
             cfg.blocks[id].term,
@@ -1097,11 +1102,7 @@ fn survives_vertices(cfg: &Cfg, start: usize, end: usize, inputs: [u8; 7]) -> Op
                 return None;
             }
             if let Some(merged) = &mut incoming[next] {
-                for (a, b) in merged.iter_mut().zip(state) {
-                    if *a != b {
-                        *a = u8::MAX;
-                    }
-                }
+                forget_disagreeing(merged, &state, u8::MAX);
             } else {
                 incoming[next] = Some(state);
             }
@@ -1116,7 +1117,6 @@ fn survives_vertices(cfg: &Cfg, start: usize, end: usize, inputs: [u8; 7]) -> Op
 
 impl super::lower::LoweringCtx<'_> {
     pub(super) fn triangle_load(&self, rest: &[Region]) -> Option<TriangleLoad> {
-        use Operand::Literal;
         if !self.opts.compact_buffer_ops()
             || !self.native_buffers()
             || self.opts.card_check.is_some()
@@ -1135,13 +1135,13 @@ impl super::lower::LoweringCtx<'_> {
             ..,
             Region::If {
                 header,
-                cond_op: "s_cbranch_execz",
+                cond_op: Cond::Op("s_cbranch_execz"),
                 then_body: skipped,
                 ..
             },
             Region::If {
                 header: gate,
-                cond_op: "s_cbranch_execz",
+                cond_op: Cond::Op("s_cbranch_execz"),
                 then_body: empty,
                 else_body: Some(body),
             },
@@ -1175,30 +1175,13 @@ impl super::lower::LoweringCtx<'_> {
         else {
             return None;
         };
-        let Fields::Buffer {
-            data: Some(Operand::Vector { dwords: 1, .. }),
-            addr,
-            rsrc,
-            soffset: ZERO,
-            offset: 0,
-            offen: true,
-            idxen: false,
-            format: None,
-            lds: false,
-            tfe: false,
-            cache,
-        } = load.fields(true)
-        else {
+        let [Operand::Vector { dwords: 1, .. }, addr, rsrc] = dword_load(load)? else {
             return None;
         };
-        if load.name()? != "buffer_load_dword"
-            || cache != Default::default()
-            || !self.plain_scalar_load(load.offset)
-        {
+        if !self.plain_scalar_load(load.offset) {
             return None;
         }
         let descriptor = scalar(rsrc, 4)? as u8;
-        let [w1, w2, w3] = [1, 2, 3].map(|n| sg(descriptor + n));
         let early = p.name()? == "v_add_nc_u32";
         let (add, extract, clamp, mask) = if early { (p, q, r, s) } else { (s, p, q, r) };
         let Fields::Valu(a) = shift.fields(true) else {
@@ -1209,17 +1192,14 @@ impl super::lower::LoweringCtx<'_> {
         };
         let first = *a.src.first()?;
         let base = *b.src.first()?;
-        let temp = result(extract, "s_bfe_u32", &[w1, Literal(0xe0010)])?;
-        let tmp = scalar(temp, 1)? as u8;
-        if (descriptor..descriptor + 4).contains(&tmp)
-            || (!early && (base == temp || base == w3))
+        let temp = strided(
+            usize::from(descriptor),
+            [extract, clamp, scale, mask, mode, clear],
+            STRIDE_MASKS,
+        )?;
+        if (!early && (base == temp || base == sg(descriptor + 3)))
             || vector(shift, "v_add_lshl_u32", &[first, LANE, Operand::Const(130)])? != addr
             || vector(add, "v_add_nc_u32", &[base, addr])? != addr
-            || result(clamp, "s_max_u32", &[temp, ONE])? != temp
-            || result(mask, "s_and_b32", &[w3, Literal(0xcfffffff)])? != w3
-            || result(scale, "s_mul_i32", &[w2, temp])? != w2
-            || result(mode, "s_or_b32", &[w3, Literal(0x30000000)])? != w3
-            || result(clear, "s_and_b32", &[w1, Literal(0xc000ffff)])? != w1
         {
             return None;
         }
@@ -1326,8 +1306,7 @@ impl HeaderState {
         for i in body {
             let name = i.name()?;
             let fields = i.fields(true);
-            let mut written = [false; 128];
-            super::cfg::collect_sgpr_rw(&fields, name, &mut [false; 128], &mut written);
+            let written = effects::operands(&fields, name).write;
             let mut value = None;
             match fields {
                 Fields::Sop {
@@ -1412,15 +1391,11 @@ impl HeaderState {
             }
             if let Some((origin, start, ..)) = descriptor
                 && origin != i.offset
-                && written[start..start + 4].contains(&true)
+                && written.touches(start, 4)
             {
                 return None;
             }
-            for (v, kill) in self.0.iter_mut().zip(written) {
-                if kill {
-                    *v = None;
-                }
-            }
+            forget_written(&mut self.0, written, None);
             if let Some((reg, input)) = value {
                 self.0[reg] = input;
             }
@@ -1472,15 +1447,10 @@ impl super::lower::LoweringCtx<'_> {
             return None;
         }
         let [
-            Region::If {
-                header,
-                cond_op: "s_cbranch_scc0",
-                then_body,
-                else_body: Some(other),
-            },
+            arms,
             Region::If {
                 header: join,
-                cond_op: "s_cbranch_execz",
+                cond_op: Cond::Op("s_cbranch_execz"),
                 ..
             },
             ..,
@@ -1488,35 +1458,31 @@ impl super::lower::LoweringCtx<'_> {
         else {
             return None;
         };
-        let (Region::Block(mapped), Region::Block(direct)) = (&**then_body, &**other) else {
+        let (header, "s_cbranch_scc0", [mapped, direct]) = two_arms(arms)? else {
             return None;
         };
         let blocks = &self.cfg.blocks;
         let Terminator::Branch {
             taken, not_taken, ..
-        } = blocks[*header].term
+        } = blocks[header].term
         else {
             return None;
         };
-        if (taken, not_taken) != (*mapped, *direct)
-            || !matches!(blocks[*direct].term, Terminator::Jump(to) if to == *join)
-            || !matches!(blocks[*mapped].term, Terminator::Jump(to) if to == *join)
+        if (taken, not_taken) != (mapped, direct)
+            || !matches!(blocks[direct].term, Terminator::Jump(to) if to == *join)
+            || !matches!(blocks[mapped].term, Terminator::Jump(to) if to == *join)
         {
             return None;
         }
         let block = |id: usize| &blocks[id].insts;
         let mut state = HeaderState(std::array::from_fn(|k| Some(sg(k as u8))));
-        let _ = state.walk(block(*header), 0)?;
+        let _ = state.walk(block(header), 0)?;
         let mut prefix = state;
-        let first = prefix.walk(block(*direct), 1)??;
+        let first = prefix.walk(block(direct), 1)??;
         let mut alternate = state;
-        let _ = state.walk(block(*direct), 0)?;
-        let _ = alternate.walk(block(*mapped), 0)?;
-        for (v, other) in state.0.iter_mut().zip(alternate.0) {
-            if *v != other {
-                *v = None;
-            }
-        }
+        let _ = state.walk(block(direct), 0)?;
+        let _ = alternate.walk(block(mapped), 0)?;
+        forget_disagreeing(&mut state.0, &alternate.0, None);
         let both = state.walk(block(*join), 2)??;
         if (first.base, first.offset) != (both.base, both.offset) {
             return None;
@@ -1549,22 +1515,13 @@ fn load_arm(r: &Region) -> Option<(Option<[usize; 3]>, usize)> {
     match r {
         Region::Block(id) => Some((None, *id)),
         Region::Seq(items) => {
-            let [
-                Region::If {
-                    header,
-                    cond_op: "s_cbranch_scc0",
-                    then_body,
-                    else_body: Some(other),
-                },
-                Region::Block(tail),
-            ] = items.as_slice()
-            else {
+            let [arms, Region::Block(tail)] = items.as_slice() else {
                 return None;
             };
-            let (Region::Block(t), Region::Block(f)) = (&**then_body, &**other) else {
+            let (header, "s_cbranch_scc0", [t, f]) = two_arms(arms)? else {
                 return None;
             };
-            Some((Some([*header, *t, *f]), *tail))
+            Some((Some([header, t, f]), *tail))
         }
         _ => None,
     }
@@ -1720,7 +1677,7 @@ impl super::lower::LoweringCtx<'_> {
 fn two_arms(r: &Region) -> Option<(usize, &'static str, [usize; 2])> {
     let Region::If {
         header,
-        cond_op,
+        cond_op: Cond::Op(cond_op),
         then_body,
         else_body: Some(other),
     } = r
@@ -1760,16 +1717,16 @@ fn same_zero(body: &[Instruction]) -> Option<()> {
         ) {
             return None;
         }
-        if writes[126] || writes[127] {
+        if writes.touches(126, 2) {
             return None;
         }
-        if writes[106] || writes[107] {
+        if writes.touches(106, 2) {
             return (masked
                 && name.starts_with("v_cmp_")
                 && matches!(fields, Fields::Valu(v) if v.dst==Some(VCC)))
             .then_some(());
         }
-        if !masked && inst_writes_scc(name) {
+        if !masked && effects::writes_scc(name) {
             scalar(result(i, "s_and_b64", &[VCC, EXEC])?, 2)?;
             masked = true;
         }
@@ -1784,7 +1741,7 @@ impl super::lower::LoweringCtx<'_> {
             let name = i.name()?;
             let fields = i.fields(true);
             let written = writes(i, name, &fields, ONE)?;
-            if written[126] || written[127] {
+            if written.touches(126, 2) {
                 return None;
             }
             match &fields {
@@ -1817,13 +1774,13 @@ impl super::lower::LoweringCtx<'_> {
                 _ => return None,
             }
             if let Some(d) = saved {
-                if written[scalar(d, 1)?] {
+                if written.has(scalar(d, 1)?) {
                     return None;
                 }
             } else if let Some(d) = result(i, "s_mov_b32", &[Operand::Const(253)]) {
                 scalar(d, 1)?;
                 saved = Some(d);
-            } else if inst_writes_scc(name) {
+            } else if effects::writes_scc(name) {
                 return None;
             }
         }
@@ -1886,7 +1843,7 @@ impl super::lower::LoweringCtx<'_> {
                 len,
                 Region::If {
                     header: h,
-                    cond_op: op,
+                    cond_op: Cond::Op(op),
                     then_body: Box::new(Region::Seq(yes)),
                     else_body: Some(Box::new(Region::Seq(no))),
                 },

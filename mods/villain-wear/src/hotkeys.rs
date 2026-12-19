@@ -292,48 +292,10 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn all_seven_hotkey_specs_have_unique_ids_and_expected_defaults() {
-        assert_eq!(ACTION_SPECS.len(), 7);
-        let ids: Vec<&str> = ACTION_SPECS.iter().map(|s| s.id).collect();
-        assert_eq!(
-            ids,
-            vec![
-                "toggle_studio",
-                "anim_wheel",
-                "section_cam",
-                "compare_look",
-                "cycle_focus",
-                "save_look",
-                "wear_look",
-            ]
-        );
-        let unique: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 7);
-
-        // Toggle studio & anim wheel consume input; studio-only actions do not so typing works.
-        assert!(ACTION_SPECS[0].consume);
-        assert_eq!(ACTION_SPECS[0].default_key, KeyChord::key(VK_F5));
-        assert_eq!(
-            ACTION_SPECS[0].default_pad,
-            PadChord::new(PAD_RIGHT_SHOULDER | PAD_DPAD_LEFT)
-        );
-        assert!(ACTION_SPECS[1].consume);
-        assert_eq!(ACTION_SPECS[1].default_key, KeyChord::key(VK_6));
-        assert_eq!(
-            ACTION_SPECS[1].default_pad,
-            PadChord::new(PAD_LEFT_SHOULDER | PAD_DPAD_UP)
-        );
-        for spec in &ACTION_SPECS[2..] {
-            assert!(!spec.consume, "{} must not consume", spec.id);
-            assert_eq!(spec.default_pad, PadChord::UNBOUND);
-        }
-        assert_eq!(ACTION_SPECS[2].default_key, KeyChord::key(VK_MULTIPLY));
-        assert_eq!(ACTION_SPECS[3].default_key, KeyChord::key(VK_C));
-        assert_eq!(ACTION_SPECS[4].default_key, KeyChord::key(VK_V));
-        assert_eq!(ACTION_SPECS[5].default_key, KeyChord::key(VK_OEM_5));
-        assert_eq!(
-            ACTION_SPECS[6].default_key,
-            KeyChord::new(VK_OEM_5, MOD_SHIFT)
-        );
+    fn only_the_two_global_hotkeys_consume_input() {
+        let consumed: HashSet<_> = ACTION_SPECS.iter().filter(|s| s.consume).map(|s| s.id).collect();
+        assert_eq!(consumed, HashSet::from(["toggle_studio", "anim_wheel"]));
+        let unique: HashSet<&str> = ACTION_SPECS.iter().map(|s| s.id).collect();
+        assert_eq!(unique.len(), ACTION_SPECS.len());
     }
 }

@@ -9,6 +9,9 @@ use pengvin_gpu::vk::harness::Runner;
 use pengvin_shader::harness::silicon::program::Whole;
 use pengvin_shader::{HostGfx, Target, translate_gfx10_to_spirv};
 
+#[path = "support/spirv.rs"]
+mod spv;
+
 const SPACE: (u64, u64) = (4 << 20, 1 << 37);
 
 fn fail(code: i32, text: &str) -> ! {
@@ -64,18 +67,8 @@ fn device_render_node(ctx: &VkContext) -> Option<(i64, i64)> {
 fn radv_mode(words: &[u32]) -> &'static str {
     const OP_VARIABLE: u32 = 59;
     const WORKGROUP: u32 = 4;
-    let mut at = 5;
-    while at < words.len() {
-        let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
-        if count == 0 {
-            break;
-        }
-        if op == OP_VARIABLE && words.get(at + 3) == Some(&WORKGROUP) {
-            return "cu";
-        }
-        at += count;
-    }
-    "wgp"
+    let workgroup = spv::instructions(words).any(|(op, inst)| op == OP_VARIABLE && inst.get(3) == Some(&WORKGROUP));
+    if workgroup { "cu" } else { "wgp" }
 }
 
 fn load(w: &Whole) {

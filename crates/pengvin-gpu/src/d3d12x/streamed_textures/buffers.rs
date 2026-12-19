@@ -9,7 +9,7 @@ use pengvin_probe::Mutex;
 use super::{Premise, Premises, locked};
 
 pub(super) struct Memory {
-    at: *mut u8,
+    pub(super) at: *mut u8,
     len: usize,
     cap: usize,
     shelf: Weak<Shelf>,
@@ -24,23 +24,6 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    pub(super) fn taken(len: usize, shelf: Weak<Shelf>) -> Arc<Memory> {
-        let at = super::spare::take(len);
-        let cap = super::spare::capacity(len);
-        if let Some(shelf) = shelf.upgrade() {
-            shelf.read_bytes.fetch_add(len as u64, Relaxed);
-        }
-        Arc::new(Memory { at, len, cap, shelf })
-    }
-
-    pub(super) fn at(&self) -> *mut u8 {
-        self.at
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-
     /// # Safety
     /// No request writes them: `self` is out of its `Arc`, so no [`Hold`]
     /// names it. Requests have written every byte: the memory is not zeroed
@@ -230,16 +213,37 @@ impl BufferShard {
     }
 }
 
-pub(super) enum Lookup {
-    Buffer(Hold),
-    Title,
-    Refused { freed: bool, landed: bool },
+pub(super) enum Refusal {
+    Released,
+    Complete,
+    Outside,
 }
 
 #[derive(Default)]
 pub(super) struct Buffers {
-    pub(super) open: BTreeMap<usize, Buffer>,
-    pub(super) draining: BTreeMap<usize, Buffer>,
+    at: BTreeMap<usize, Buffer>,
+}
+
+struct Buffer {
+    handle: u64,
+    change: Option<u64>,
+    offset: u64,
+    memory: Arc<Memory>,
+    retired: bool,
+    landed: BTreeMap<usize, usize>,
+    failure: Option<Failure>,
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Read,
+    Cancelled,
+}
+
+impl Buffer {
+    fn complete(&self) -> bool {
+        self.landed.len() == 1 && self.landed.first_key_value() == Some((&0, &self.memory.len))
+    }
 }
 
 pub(super) struct Whole {
@@ -247,81 +251,34 @@ pub(super) struct Whole {
     pub(super) change: Option<u64>,
     pub(super) offset: u64,
     pub(super) memory: Memory,
-    pub(super) failed: bool,
-    pub(super) unrun: bool,
+    failure: Option<Failure>,
+}
+
+impl Whole {
+    pub(super) fn failed(&self) -> bool {
+        self.failure.is_some()
+    }
 }
 
 impl Buffers {
-    pub(super) fn get_mut(&mut self, start: usize) -> Option<(&mut Buffer, bool)> {
-        match self.open.get_mut(&start) {
-            Some(b) => Some((b, false)),
-            None => self.draining.get_mut(&start).map(|b| (b, true)),
-        }
-    }
-
-    pub(super) fn ended(&mut self, start: usize) -> (Option<Whole>, usize) {
-        let mut waits = 0;
-        if self
-            .open
-            .get(&start)
-            .is_some_and(|b| b.covered >= b.memory.len())
-            && let Some(b) = self.open.remove(&start)
-        {
-            waits = Arc::strong_count(&b.memory) - 1;
-            self.draining.insert(start, b);
-        }
-        let Some(b) = self.draining.remove(&start) else {
+    fn ended(&mut self, start: usize, was_complete: bool) -> (Option<Whole>, usize) {
+        let Some(b) = self.at.get(&start).filter(|b| b.complete()) else {
             return (None, 0);
         };
-        match Arc::try_unwrap(b.memory) {
-            Ok(memory) => (
-                Some(Whole {
-                    handle: b.handle,
-                    change: b.change,
-                    offset: b.offset,
-                    memory,
-                    failed: b.failed,
-                    unrun: b.unrun,
-                }),
-                0,
-            ),
-            Err(memory) => {
-                self.draining.insert(start, Buffer { memory, ..b });
-                (None, waits)
-            }
+        let waits = Arc::strong_count(&b.memory) - 1;
+        if waits != 0 {
+            return (None, if was_complete { 0 } else { waits });
         }
+        let b = self.at.remove(&start).unwrap();
+        let memory = Arc::into_inner(b.memory).expect("last request ended under shard lock");
+        (Some(Whole { handle: b.handle, change: b.change, offset: b.offset, memory, failure: b.failure }), 0)
     }
 
     fn span(&self) -> (usize, usize) {
-        let mut min = usize::MAX;
-        let mut max = 0usize;
-        for (&a, b) in self.open.iter().chain(self.draining.iter()) {
-            min = min.min(a);
-            max = max.max(a.saturating_add(b.memory.len()));
-        }
-        (min, max)
+        let Some((&min, _)) = self.at.first_key_value() else { return (usize::MAX, 0) };
+        let (&last, b) = self.at.last_key_value().unwrap();
+        (min, last + b.memory.len)
     }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.open.is_empty() && self.draining.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(super) fn values(&self) -> impl Iterator<Item = &Buffer> {
-        self.open.values().chain(self.draining.values())
-    }
-}
-
-pub(super) struct Buffer {
-    pub(super) handle: u64,
-    pub(super) change: Option<u64>,
-    pub(super) offset: u64,
-    pub(super) memory: Arc<Memory>,
-    pub(super) landed: BTreeMap<usize, usize>,
-    pub(super) covered: usize,
-    pub(super) failed: bool,
-    pub(super) unrun: bool,
 }
 
 pub(super) struct Shelf {
@@ -330,7 +287,7 @@ pub(super) struct Shelf {
     max_end: AtomicUsize,
     pub(super) buffered: AtomicU64,
     unrun: AtomicBool,
-    unrun_list: Mutex<Vec<(u64, u64)>>,
+    unrun_list: Mutex<Vec<(u64, u64, usize)>>,
     pub(super) premises: Premises,
     graves: Mutex<Graves>,
     pub(super) graves_len: AtomicU64,
@@ -361,19 +318,36 @@ impl Shelf {
         }
     }
 
-    pub(super) fn insert(&self, start: usize, buffer: Buffer) {
-        let end = start.saturating_add(buffer.memory.len());
+    pub(super) fn read(
+        self: &Arc<Self>,
+        handle: u64,
+        change: Option<u64>,
+        offset: u64,
+        len: usize,
+    ) -> *mut u8 {
+        let at = super::spare::take(len);
+        self.read_bytes.fetch_add(len as u64, Relaxed);
+        let memory = Arc::new(Memory {
+            at,
+            len,
+            cap: super::spare::capacity(len),
+            shelf: Arc::downgrade(self),
+        });
+        let buffer = Buffer { handle, change, offset, memory, retired: false, landed: BTreeMap::new(), failure: None };
+        let start = at as usize;
+        let end = start + len;
         self.min_addr.fetch_min(start, Release);
         self.max_end.fetch_max(end, Release);
         let shard = &self.shards[buffer_shard_of(start)];
         {
             let mut buffers = locked(&shard.buffers);
-            buffers.open.insert(start, buffer);
+            buffers.at.insert(start, buffer);
             shard.min_addr.fetch_min(start, Release);
             shard.max_end.fetch_max(end, Release);
             shard.count.fetch_add(1, Release);
         }
         self.buffered.fetch_add(1, Release);
+        at
     }
 
     fn outside_span(&self, at: usize, len: usize) -> bool {
@@ -385,103 +359,47 @@ impl Shelf {
         )
     }
 
-    fn probe_shard(
-        self: &Arc<Self>,
-        buffers: &Buffers,
-        at: usize,
-        len: usize,
-        end: usize,
-    ) -> Option<Lookup> {
-        // A buffer whose every byte has landed and that waits for a
-        // request still holding it is named by no new request.
-        let draining = !buffers.draining.is_empty()
-            && buffers
-                .draining
-                .range(..end)
-                .next_back()
-                .is_some_and(|(&a, b)| a + b.memory.len() > at);
-        if draining {
-            return Some(Lookup::Refused {
-                freed: false,
-                landed: true,
-            });
+    pub(super) fn lookup(self: &Arc<Self>, at: usize, len: usize) -> Result<Destination, Refusal> {
+        if self.outside_span(at, len) {
+            return Ok(Destination::Title);
         }
-        let open = &buffers.open;
-        if open.is_empty() {
-            return None;
-        }
-        let before = open
-            .range(..=at)
-            .next_back()
-            .filter(|&(&a, b)| a + b.memory.len() > at);
-        let after = open.range(at..end).next().filter(|&(&a, _)| a > at);
-        match (before, after) {
-            (Some((&a, b)), None) if end <= a + b.memory.len() => Some(Lookup::Buffer(Hold {
+        let end = at.saturating_add(len.max(1));
+        let primary = buffer_shard_of(at);
+        for i in std::iter::once(primary).chain((0..BUFFER_SHARDS).filter(|&s| s != primary)) {
+            let shard = &self.shards[i];
+            if shard.outside_span(at, len) {
+                continue;
+            }
+            let buffers = locked(&shard.buffers);
+            let Some((&start, b)) = buffers.at.range(..end).next_back() else { continue };
+            let limit = start + b.memory.len;
+            if limit <= at {
+                continue;
+            }
+            if b.retired {
+                return Err(Refusal::Released);
+            }
+            if b.complete() {
+                return Err(Refusal::Complete);
+            }
+            if at < start || end > limit {
+                return Err(Refusal::Outside);
+            }
+            return Ok(Destination::Buffer(Hold {
                 shelf: self.clone(),
                 memory: Some(b.memory.clone()),
-                from: at - a,
+                from: at - start,
                 len,
-            })),
-            (None, None) => None,
-            _ => Some(Lookup::Refused {
-                freed: false,
-                landed: false,
-            }),
+            }));
         }
-    }
-
-    pub(super) fn lookup(self: &Arc<Self>, at: usize, len: usize) -> Lookup {
-        if self.outside_span(at, len) {
-            return Lookup::Title;
-        }
-        let end = at.saturating_add(len);
-        let primary = buffer_shard_of(at);
-        if !self.shards[primary].outside_span(at, len) {
-            let buffers = locked(&self.shards[primary].buffers);
-            if let Some(hit) = self.probe_shard(&buffers, at, len, end) {
-                return hit;
-            }
-        }
-        if self.buffered.load(Acquire) > 0 {
-            for (s, shard) in self.shards.iter().enumerate() {
-                if s == primary || shard.outside_span(at, len) {
-                    continue;
-                }
-                let buffers = locked(&shard.buffers);
-                if let Some(hit) = self.probe_shard(&buffers, at, len, end) {
-                    return hit;
-                }
-            }
-        }
-        match self.past(at, end.max(at.saturating_add(1))) {
-            Past::Grave => Lookup::Refused {
-                freed: true,
-                landed: false,
-            },
+        match self.past(at, end) {
+            Past::Grave => Err(Refusal::Released),
             Past::Gone => {
                 self.past_graves.fetch_add(1, Relaxed);
-                Lookup::Title
+                Ok(Destination::Title)
             }
-            Past::No => Lookup::Title,
+            Past::No => Ok(Destination::Title),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.shards.iter().all(|s| locked(&s.buffers).is_empty())
-    }
-
-    #[cfg(test)]
-    pub(super) fn buffers_of_handle(&self, handle: u64) -> usize {
-        self.shards
-            .iter()
-            .map(|s| {
-                locked(&s.buffers)
-                    .values()
-                    .filter(|b| b.handle == handle)
-                    .count()
-            })
-            .sum()
     }
 
     #[cfg(test)]
@@ -508,10 +426,34 @@ impl Shelf {
         }
     }
 
-    fn mourn(&self, start: usize, len: usize) {
+    pub(super) fn retire(&self, handle: u64, change: u64, start: usize) {
+        let shard = &self.shards[buffer_shard_of(start)];
+        let mut buffers = locked(&shard.buffers);
+        let Some(b) = buffers.at.get_mut(&start) else { return };
+        if b.handle != handle || b.change != Some(change) {
+            return;
+        }
+        b.retired = true;
+        self.abandoned(shard, &mut buffers, start);
+    }
+
+    fn abandoned(&self, shard: &BufferShard, buffers: &mut Buffers, start: usize) {
+        let b = &buffers.at[&start];
+        if b.retired && Arc::strong_count(&b.memory) == 1 {
+            let b = buffers.at.remove(&start).unwrap();
+            self.closed(shard, buffers, start, b.memory.len);
+        }
+    }
+
+    fn closed(&self, shard: &BufferShard, buffers: &Buffers, start: usize, len: usize) {
+        let (min, max) = buffers.span();
         let mut graves = locked(&self.graves);
         graves.at.insert(start, Grave { len, raw: None });
         self.graves_len.store(graves.at.len() as u64, Release);
+        shard.min_addr.store(min, Release);
+        shard.max_end.store(max, Release);
+        shard.count.fetch_sub(1, Release);
+        self.buffered.fetch_sub(1, Release);
     }
 
     fn bury(&self, raw: Raw) {
@@ -554,36 +496,31 @@ impl Shelf {
         len: usize,
         ok: Option<bool>,
     ) -> Option<Whole> {
-        let start = memory.at() as usize;
+        let start = memory.at as usize;
         let shard = &self.shards[buffer_shard_of(start)];
         let (whole, handle, size, past, twice, waits) = {
             let mut buffers = locked(&shard.buffers);
-            let Some((b, draining)) = buffers.get_mut(start) else {
-                drop(buffers);
-                drop(memory);
-                self.premises.count(Premise::Outside, || {
-                    format!("a request of {len:#x} bytes at {from:#x} ended in no buffer of ours")
-                });
-                return None;
-            };
-            let (size, handle) = (b.memory.len(), b.handle);
+            let b = buffers.at.get_mut(&start)?;
+            let (size, handle) = (b.memory.len, b.handle);
             let past = from + len > size;
+            let was_complete = b.complete();
             let mut twice = false;
             if !past && len > 0 {
-                let (added, again) = cover(&mut b.landed, from, from + len);
-                b.covered += added;
-                b.failed |= ok != Some(true);
-                b.unrun |= ok.is_none();
-                twice = again && !draining && ok.is_some();
+                if !was_complete {
+                    twice = cover(&mut b.landed, from, from + len) && ok.is_some();
+                }
+                match ok {
+                    None => b.failure = Some(Failure::Cancelled),
+                    Some(false) if b.failure.is_none() => b.failure = Some(Failure::Read),
+                    _ => {}
+                }
             }
             drop(memory);
-            let (whole, waits) = buffers.ended(start);
+            let (whole, waits) = buffers.ended(start, was_complete);
             if whole.is_some() {
-                self.mourn(start, size);
-                let (min, max) = buffers.span();
-                shard.min_addr.store(min, Release);
-                shard.max_end.store(max, Release);
-                shard.count.fetch_sub(1, Release);
+                self.closed(shard, &buffers, start, size);
+            } else {
+                self.abandoned(shard, &mut buffers, start);
             }
             (whole, handle, size, past, twice, waits)
         };
@@ -613,20 +550,19 @@ impl Shelf {
             });
         }
         let whole = whole?;
-        self.buffered.fetch_sub(1, Release);
-        match (whole.failed, whole.unrun) {
-            (true, true) => self.premises.count(Premise::Unlanded, || {
+        match whole.failure {
+            Some(Failure::Cancelled) => self.premises.count(Premise::Unlanded, || {
                 format!(
                     "a request into handle {handle:#x}'s buffer was dropped unrun: its levels \
                      are not uploaded"
                 )
             }),
-            (true, false) => self.premises.count(Premise::Unlanded, || {
+            Some(Failure::Read) => self.premises.count(Premise::Unlanded, || {
                 format!(
                     "a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"
                 )
             }),
-            (false, _) => {}
+            None => {}
         }
         Some(whole)
     }
@@ -637,14 +573,18 @@ impl Shelf {
         };
         if let Some(change) = whole.change {
             let mut unrun = locked(&self.unrun_list);
-            unrun.push((whole.handle, change));
+            unrun.push((whole.handle, change, whole.memory.at as usize));
             self.unrun.store(true, Release);
         }
         drop(whole);
     }
 
-    pub(super) fn take_unrun(&self) -> Vec<(u64, u64)> {
-        if !self.unrun.load(Acquire) {
+    pub(super) fn has_unrun(&self) -> bool {
+        self.unrun.load(Acquire)
+    }
+
+    pub(super) fn take_unrun(&self) -> Vec<(u64, u64, usize)> {
+        if !self.has_unrun() {
             return Vec::new();
         }
         let mut unrun = locked(&self.unrun_list);
@@ -653,21 +593,14 @@ impl Shelf {
     }
 }
 
-pub(super) fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> = landed
-        .range(..=to)
-        .rev()
-        .take_while(|&(_, &end)| end >= from)
-        .map(|(&s, &e)| (s, e))
-        .collect();
-    let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in joined {
+fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> bool {
+    let (mut start, mut end, mut twice) = (from, to, false);
+    while let Some((&s, &e)) = landed.range(..=to).next_back().filter(|&(_, &e)| e >= from) {
         landed.remove(&s);
         twice |= s < to && e > from;
-        before += e - s;
         start = start.min(s);
         end = end.max(e);
     }
     landed.insert(start, end);
-    (end - start - before, twice)
+    twice
 }

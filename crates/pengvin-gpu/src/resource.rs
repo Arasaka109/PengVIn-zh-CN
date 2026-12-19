@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 use pengvin_formats::texture;
 
+use crate::d3d12x::textures::{self, TextureId};
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
@@ -103,6 +104,12 @@ pub(crate) struct AllocationInfo {
 const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
+
+#[cfg(test)]
+pub(crate) fn texture_words(dimension: u32, format: u32, (w, h): (u32, u32), pieces: u16, levels: u16) -> [u32; 14] {
+    let layers = u32::from(pieces) | (u32::from(levels) << 16);
+    [dimension, 0, 0x1_0000, 0, w, 0, h, layers, format, 1, 0, 0, 0, 0]
+}
 
 const BUFFER: u32 = 1;
 pub(crate) const TEXTURE_2D: u32 = 3;
@@ -769,6 +776,7 @@ struct Resource {
     backing: Backing,
     clear: Option<[u32; 5]>,
     residency: u64,
+    texture: Option<TextureId>,
     _hud_usage: Option<crate::d3d12x::usage::Charge>,
 }
 
@@ -802,7 +810,9 @@ impl Drop for Resource {
             };
             crate::host_rt::buffer_destroyed(va, self.desc.width, held);
         }
-        crate::d3d12x::textures::destroyed(va, &self.desc);
+        if let Some(texture) = self.texture {
+            textures::destroyed(texture);
+        }
     }
 }
 
@@ -812,6 +822,7 @@ fn resource<'a>(this: This) -> &'a Resource {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Made {
+    pub(crate) texture: Option<TextureId>,
     pub(crate) address: u64,
     pub(crate) desc: ResourceDesc,
 }
@@ -824,6 +835,7 @@ pub(crate) fn made(this: This) -> Option<Made> {
     }
     let r = resource(this);
     Some(Made {
+        texture: r.texture,
         address: r.data() as u64,
         desc: r.desc,
     })
@@ -848,6 +860,7 @@ fn hand_out_resource(
         backing,
         clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
         residency: 0,
+        texture: None,
         _hud_usage: None,
     });
     let acceleration = state & ACCELERATION_STRUCTURE_STATE != 0 || desc.flags & ACCELERATION_STRUCTURE_FLAG != 0;
@@ -861,7 +874,7 @@ fn hand_out_resource(
     resource._hud_usage = info.map(|info| {
         crate::d3d12x::usage::Charge::resource(desc.dimension, desc.flags, acceleration, info.size)
     });
-    crate::d3d12x::textures::created_with_size(
+    resource.texture = textures::created_with_size(
         resource.data() as u64,
         &resource.desc,
         info.map(|f| f.size),
@@ -1141,9 +1154,9 @@ extern "win64" fn unmap(this: This, sub: u32, written: *const [usize; 2]) {
     }
     if r.desc.dimension == BUFFER {
         let [begin, end] = range.unwrap_or([0, r.desc.width as usize]);
-        crate::d3d12x::textures::rewritten(at + begin as u64, (end - begin) as u64);
-    } else {
-        crate::d3d12x::textures::subresource_written(at, &r.desc, sub);
+        textures::rewritten(at + begin as u64, (end - begin) as u64);
+    } else if let Some(texture) = r.texture {
+        textures::subresource_written(texture, sub);
     }
 }
 extern "win64" fn resource_desc(this: This, out: *mut ResourceDesc) {

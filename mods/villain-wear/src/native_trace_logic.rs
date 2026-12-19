@@ -1,7 +1,6 @@
 //! Pure logic of the native call tracer (native_trace.rs, findings/DH-native-trace.md): config, the native table and
 //! the set to hook, the handler checks (prologue decode, embedded-hash stub), argument / return formatting, the
-//! per-native dedupe and rate limit, and the replay helper (recorded lines back to anim / camera values). No Windows
-//! calls: host-tested in dll/probe-pure.
+//! per-native dedupe and rate limit. No Windows calls: host-tested in dll/probe-pure.
 //!
 //! Sources (read, not guessed): handler RVAs and hashes from VISE 0.4.0 `profiles/natives.1.0.2.1.json` (MIT,
 //! github.com/letilav0/VISE); the handler shape (`cmp dword [rcx+10h], 0; js` to a block holding the hash as a
@@ -600,86 +599,6 @@ impl Gate {
     }
 }
 
-// ------------------------------------------------------------------ replay helper (not wired)
-
-/// A value recovered from `ev=native_trace` lines, ready for our own code. NOT WIRED: findings/DH-native-trace.md s5
-/// says where each would go (anim_play's TSV list, section_cam's framing).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Recorded {
-    /// PLAY_ENTITY_SCRIPTED_ANIM params: one row of the animations TSV (`villain-wear-anims.tsv`).
-    Anim { dict: u32, clip: u32, flags: u64, pos: [f32; 3], rot: [f32; 3] },
-    /// REQUEST_ANIM_DICT: a dictionary the shop loads.
-    Dict(u32),
-    /// SET_CAM_COORD / SET_CAM_ROT / SET_CAM_FOV / CREATE_CAMERA_WITH_PARAMS / SET_CAM_PARAMS: a script camera value.
-    Cam { cam: i32, pos: Option<[f32; 3]>, rot: Option<[f32; 3]>, fov: Option<f32> },
-    /// ENTITY setters: where and how the shop stands the ped.
-    Place { pos: Option<[f32; 3]>, heading: Option<f32> },
-    /// _LOAD_CAMERA_DATA_DICT / _SET_TIMECYCLE_MODIFIER_BY_HASH / CREATE_ANIM_SCENE: an asset hash.
-    Asset { what: &'static str, hash: u32 },
-}
-
-fn kv<'a>(kvs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    kvs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
-}
-
-fn parse_v3(s: &str, sep: char) -> Option<[f32; 3]> {
-    let s = s.strip_prefix('(')?.strip_suffix(')')?;
-    let v: Vec<f32> = s.split(sep).map(|x| x.parse::<f32>().ok()).collect::<Option<_>>()?;
-    (v.len() == 3).then(|| [v[0], v[1], v[2]])
-}
-
-fn parse_u32(s: &str) -> Option<u32> {
-    u32::from_str_radix(s.strip_prefix("0x")?, 16).ok()
-}
-
-/// One parsed `ev=native_trace` line (as `probe_logic::parse_line` gives it) into a [`Recorded`], when the native is
-/// one the replay knows.
-pub fn replay_of(kvs: &[(String, String)]) -> Option<Recorded> {
-    if kv(kvs, "ev")? != "native_trace" {
-        return None;
-    }
-    let n = kv(kvs, "n")?;
-    let a: Vec<&str> = kv(kvs, "a").unwrap_or("-").split(';').collect();
-    let num = |i: usize| a.get(i).and_then(|s| s.parse::<f32>().ok());
-    let v3 = |i: usize| a.get(i).and_then(|s| parse_v3(s, ','));
-    let cam = || a.first().and_then(|s| s.parse::<i32>().ok());
-    match n {
-        "PLAY_ENTITY_SCRIPTED_ANIM" => {
-            let p = kv(kvs, "anim")?;
-            let field = |name: &str| p.split(',').find_map(|f| f.strip_prefix(name).and_then(|r| r.strip_prefix(':')));
-            Some(Recorded::Anim {
-                dict: parse_u32(field("dict")?)?,
-                clip: parse_u32(field("clip")?)?,
-                flags: u64::from_str_radix(field("flags")?.strip_prefix("0x")?, 16).ok()?,
-                pos: parse_v3(field("pos")?, '/')?,
-                rot: parse_v3(field("rot")?, '/')?,
-            })
-        }
-        "REQUEST_ANIM_DICT" => Some(Recorded::Dict(parse_u32(a.first()?)?)),
-        "SET_CAM_COORD" => Some(Recorded::Cam { cam: cam()?, pos: Some(v3(1)?), rot: None, fov: None }),
-        "SET_CAM_ROT" => Some(Recorded::Cam { cam: cam()?, pos: None, rot: Some(v3(1)?), fov: None }),
-        "SET_CAM_FOV" => Some(Recorded::Cam { cam: cam()?, pos: None, rot: None, fov: Some(num(1)?) }),
-        "SET_CAM_PARAMS" => Some(Recorded::Cam { cam: cam()?, pos: Some(v3(1)?), rot: Some(v3(2)?), fov: Some(num(3)?) }),
-        "CREATE_CAMERA_WITH_PARAMS" => {
-            let r = kv(kvs, "r").and_then(|s| s.parse::<i32>().ok())?;
-            Some(Recorded::Cam { cam: r, pos: Some(v3(1)?), rot: Some(v3(2)?), fov: Some(num(3)?) })
-        }
-        "SET_ENTITY_HEADING" => Some(Recorded::Place { pos: None, heading: Some(num(1)?) }),
-        "SET_ENTITY_COORDS" | "SET_ENTITY_COORDS_NO_OFFSET" => Some(Recorded::Place { pos: Some(v3(1)?), heading: None }),
-        "_SET_ENTITY_COORDS_AND_HEADING" => Some(Recorded::Place { pos: Some(v3(1)?), heading: Some(num(2)?) }),
-        "_LOAD_CAMERA_DATA_DICT" => Some(Recorded::Asset { what: "camera_dict", hash: parse_u32(a.first()?)? }),
-        "_SET_TIMECYCLE_MODIFIER_BY_HASH" => Some(Recorded::Asset { what: "timecycle", hash: parse_u32(a.first()?)? }),
-        "CREATE_ANIM_SCENE" => Some(Recorded::Asset { what: "anim_scene", hash: parse_u32(a.first()?)? }),
-        _ => None,
-    }
-}
-
-/// A recorded animation as one row of the animations TSV (category, name, dict_hash, clip_hash, looped, upper_body,
-/// group; cac_core::anims::parse_tsv). Looped = eAnimFlags bit 0 (anims::FLAG_LOOP).
-pub fn tsv_row(category: &str, name: &str, dict: u32, clip: u32, flags: u64) -> String {
-    format!("{category}\t{name}\t0x{dict:08x}\t0x{clip:08x}\t{}\t0\t", if flags & 1 != 0 { 1 } else { 0 })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,34 +814,5 @@ mod tests {
         assert_eq!(g.check(b, 1000, 3), Verdict::Emit { rep: 1, dropped: 1 }, "new second");
         // a clock that went back opens a new window instead of blocking
         assert_eq!(g.check(a, 10, 3), Verdict::Emit { rep: 0, dropped: 0 });
-    }
-
-    fn kvs(line: &str) -> Vec<(String, String)> {
-        line.split(' ').filter_map(|t| t.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
-    }
-
-    #[test]
-    fn replay_from_lines() {
-        let s = fmt_anim_params(&anim_bytes()).unwrap();
-        let line = format!("ev=native_trace n=PLAY_ENTITY_SCRIPTED_ANIM tid=5 argc=3 a=h:0x1:0x2;p:0x1234 anim={s} caller=0x1");
-        assert_eq!(
-            replay_of(&kvs(&line)),
-            Some(Recorded::Anim { dict: 0x1122_3344, clip: 0x5566_7788, flags: 1, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5] })
-        );
-        assert_eq!(replay_of(&kvs("ev=native_trace n=REQUEST_ANIM_DICT a=0x6e60c14f")), Some(Recorded::Dict(0x6e60c14f)));
-        assert_eq!(
-            replay_of(&kvs("ev=native_trace n=SET_CAM_COORD a=3;(1,2.5,-4);0")),
-            Some(Recorded::Cam { cam: 3, pos: Some([1.0, 2.5, -4.0]), rot: None, fov: None })
-        );
-        assert_eq!(replay_of(&kvs("ev=native_trace n=SET_CAM_FOV a=3;35")), Some(Recorded::Cam { cam: 3, pos: None, rot: None, fov: Some(35.0) }));
-        assert_eq!(
-            replay_of(&kvs("ev=native_trace n=CREATE_CAMERA_WITH_PARAMS a=0x0a0b0c0d;(1,2,3);(0,0,3.1416);40;1;2 r=12")),
-            Some(Recorded::Cam { cam: 12, pos: Some([1.0, 2.0, 3.0]), rot: Some([0.0, 0.0, 3.1416]), fov: Some(40.0) })
-        );
-        assert_eq!(replay_of(&kvs("ev=native_trace n=SET_ENTITY_HEADING a=h:0x1:0x2;180")), Some(Recorded::Place { pos: None, heading: Some(180.0) }));
-        assert_eq!(replay_of(&kvs("ev=native_trace n=_LOAD_CAMERA_DATA_DICT a=0x389bc6be")), Some(Recorded::Asset { what: "camera_dict", hash: 0x389bc6be }));
-        assert_eq!(replay_of(&kvs("ev=shop_cam n=SET_CAM_FOV a=3;35")), None);
-        assert_eq!(replay_of(&kvs("ev=native_trace n=SET_CAM_FOV a=?")), None);
-        assert_eq!(tsv_row("Shops", "nail salon idle", 0x1122_3344, 0x5566_7788, 1), "Shops\tnail salon idle\t0x11223344\t0x55667788\t1\t0\t");
     }
 }

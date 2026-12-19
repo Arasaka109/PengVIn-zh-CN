@@ -200,12 +200,7 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
         1,
         124,
         VkComponentMapping::default(),
-        VkImageSubresourceRange {
-            aspect_mask: 2,
-            level_count: 1,
-            layer_count: 1,
-            ..Default::default()
-        },
+        VkImageSubresourceRange::whole(2, 1, 1),
         0x24,
         0.,
         false,
@@ -214,12 +209,7 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
         vk.destroy_image_view(view);
         return None;
     };
-    sync::init_image(sync::ImageInit {
-        image: keep.clone(),
-        aspect: 2,
-        mips: 1,
-        layers: 1,
-    });
+    sync::init_image(keep.clone());
     tracing::info!(
         parent,
         sidecar = image.image,

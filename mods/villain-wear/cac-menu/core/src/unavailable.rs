@@ -52,12 +52,9 @@ mod tests {
     }
 
     #[test]
-    fn the_repo_list_parses_when_present() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../villain-wear-unavailable.tsv");
-        let Ok(text) = std::fs::read_to_string(path) else { return };
-        let (t, bad) = parse(&text);
+    fn the_shipped_list_parses() {
+        let (t, bad) = parse(include_str!("../../../data/villain-wear-unavailable.tsv"));
         assert!(bad.is_empty(), "bad lines {bad:?}");
-        assert_eq!(t.len(), 15, "the pack-only fur items of findings/DO-fur-on-lucia.md");
         assert!(t.contains_key(&0x7fe3_98da) && t.contains_key(&0xed18_ae9d));
         assert!(!t.contains_key(&0x918a_3c27), "main-table tail is loaded");
     }

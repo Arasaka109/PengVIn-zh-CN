@@ -1,3 +1,6 @@
+#[path = "support/spirv.rs"]
+mod spv;
+
 const OP_FUNCTION: u32 = 54;
 const OP_FUNCTION_CALL: u32 = 57;
 const OP_U_MUL_EXTENDED: u32 = 151;
@@ -26,9 +29,9 @@ fn main() {
             };
             let words = &module.words;
             let (mut functions, mut calls) = (Vec::<(u32, usize)>::new(), 0);
-            for (op, at) in instructions(words) {
+            for (op, inst) in spv::instructions(words) {
                 match op {
-                    OP_FUNCTION => functions.push((words[at + 2], 0)),
+                    OP_FUNCTION => functions.push((inst[2], 0)),
                     OP_FUNCTION_CALL => calls += 1,
                     OP_U_MUL_EXTENDED => functions.last_mut().expect("in a function").1 += 1,
                     _ => {}
@@ -83,9 +86,9 @@ fn sites(target: &pengvin_shader::Target) {
         let module = pengvin_shader::translate_gfx10_to_spirv(&program(&insns), &opts).unwrap();
         let words = &module.words;
         let mut functions: Vec<(u32, usize)> = Vec::new();
-        for (op, at) in instructions(words) {
+        for (op, inst) in spv::instructions(words) {
             if op == OP_FUNCTION {
-                functions.push((words[at + 2], 0));
+                functions.push((inst[2], 0));
             }
             if let Some(f) = functions.last_mut() {
                 f.1 += 1;
@@ -97,20 +100,9 @@ fn sites(target: &pengvin_shader::Target) {
             per_function(&functions)
         );
         if let Some(path) = std::env::var_os("SETTLE_DUMP") {
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            std::fs::write(format!("{}.{name}.spv", path.to_string_lossy()), bytes).unwrap();
+            std::fs::write(format!("{}.{name}.spv", path.to_string_lossy()), spv::bytes(words)).unwrap();
         }
     }
-}
-
-fn instructions(words: &[u32]) -> impl Iterator<Item = (u32, usize)> + '_ {
-    let mut at = 5;
-    std::iter::from_fn(move || {
-        let first = *words.get(at)?;
-        let here = at;
-        at += ((first >> 16) as usize).max(1);
-        Some((first & 0xffff, here))
-    })
 }
 
 fn per_function(functions: &[(u32, usize)]) -> String {

@@ -302,7 +302,7 @@ pub fn tick() {
 
     let vals = fp::lock().values;
     let target_ped = if menu_open {
-        crate::preview_copy::COPY_PED.load(std::sync::atomic::Ordering::Acquire)
+        crate::target::status().copy
     } else {
         mem::u64(base + RVA_PLAYER_PED).unwrap_or(0) as usize
     };

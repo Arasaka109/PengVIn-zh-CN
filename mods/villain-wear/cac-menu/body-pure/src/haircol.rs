@@ -132,20 +132,26 @@ pub fn words(h: i32, s: i32, v: i32) -> String {
 /// `haircol <t> <on> <h> <s> <v> <tip> <th> <ts> <tv> <streak> [<lo> <loh> <los> <lov> <hl> <hlh> <hls> <hlv>]`
 pub fn to_lines(spec: &Spec) -> String {
     let mut out = String::new();
-    for (t, c) in spec.iter().enumerate() {
-        if *c != HairCol::default() {
-            if c.lo || c.hl {
-                out.push_str(&format!(
-                    "haircol {t} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
-                    c.on as i32, c.h, c.s, c.v, c.tip as i32, c.th, c.ts, c.tv, c.streak,
-                    c.lo as i32, c.loh, c.los, c.lov, c.hl as i32, c.hlh, c.hls, c.hlv
-                ));
-            } else {
-                out.push_str(&format!("haircol {t} {} {} {} {} {} {} {} {} {}\n", c.on as i32, c.h, c.s, c.v, c.tip as i32, c.th, c.ts, c.tv, c.streak));
-            }
-        }
+    for line in payloads(spec) {
+        out.push_str("haircol ");
+        out.push_str(&line);
+        out.push('\n');
     }
     out
+}
+
+pub fn payloads(spec: &Spec) -> impl Iterator<Item = String> + '_ {
+    spec.iter().enumerate().filter_map(|(t, c)| {
+        if *c == HairCol::default() {
+            return None;
+        }
+        let mut line = format!("{t} {} {} {} {} {} {} {} {} {}", c.on as i32, c.h, c.s, c.v, c.tip as i32, c.th, c.ts, c.tv, c.streak);
+        if c.lo || c.hl {
+            use std::fmt::Write;
+            let _ = write!(line, " {} {} {} {} {} {} {} {}", c.lo as i32, c.loh, c.los, c.lov, c.hl as i32, c.hlh, c.hls, c.hlv);
+        }
+        Some(line)
+    })
 }
 
 /// Reads one `haircol` line into `spec`. None: not a haircol line; Some(false): ours but unreadable.
@@ -406,11 +412,7 @@ pub fn lock() -> std::sync::MutexGuard<'static, HairShared> {
 impl HairShared {
     /// What the panel shows for the edited lead: the trial, else the kept look.
     pub fn shown(&self) -> Option<Spec> {
-        let l = self.edit_lead?;
-        Some(match self.trial {
-            Some((tl, s)) if tl == l => s,
-            _ => self.leads[l].kept,
-        })
+        Some(self.wanted(true, self.edit_lead?))
     }
 
     /// The trial differs from the kept look (the panel's Keep button is live).

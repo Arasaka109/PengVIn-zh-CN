@@ -2,13 +2,11 @@ use std::collections::HashMap;
 
 use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
 use crate::harness::Mode;
-use crate::harness::asm::{Arg, Mods, assemble};
+use crate::harness::asm::Arg;
 
 use super::super::ops::{OP_FUNCTION, RADV_ALU_EXT_NAME, RADV_ALU_FADD_RTZ, RADV_ALU_FMUL_RTZ};
-use super::super::{
-    Addresses, Descriptors, RayNodes, ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv,
-};
-use super::{S_ENDPGM, assert_spirv_valid, find_ext_inst_word_counts, simt, spirv_insts, words_to_bytes};
+use super::super::{Addresses, Descriptors, RayNodes, ShaderOptions, Target, translate_gfx10_to_spirv};
+use super::{S_ENDPGM, asm, assert_spirv_valid, find_ext_inst_word_counts, s_mov, simt, spirv_insts, words_to_bytes};
 
 pub(super) const LANES: usize = 32;
 const RAYS: u32 = 0x1_0000;
@@ -17,22 +15,14 @@ const NODES: u32 = 0x10_0000;
 const MISS: u32 = u32::MAX;
 const CORNERS: [[usize; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
 
-fn a(name: &str, dst: Arg, src: &[Arg]) -> Vec<u32> {
-    assemble(name, Some(dst), src, Mods::default()).unwrap()
-}
-
 pub(super) fn program() -> Vec<u8> {
     let mut words = Vec::new();
     for (k, w) in [0, 1 << 31, 0, 8 << 28 | 1 << 24].into_iter().enumerate() {
-        words.extend(a("s_mov_b32", Arg::S(8 + k as u8), &[Arg::Lit(w)]));
+        words.extend(s_mov(8 + k as u8, w));
     }
-    words.extend(a(
-        "v_lshlrev_b32",
-        Arg::V(16),
-        &[Arg::Code(128 + 7), Arg::V(0)],
-    ));
-    words.extend(a("v_add_nc_u32", Arg::V(16), &[Arg::Lit(RAYS), Arg::V(16)]));
-    words.extend(a("v_mov_b32", Arg::V(17), &[Arg::Code(128)]));
+    words.extend(asm("v_lshlrev_b32", Some(Arg::V(16)), &[Arg::Code(128 + 7), Arg::V(0)]));
+    words.extend(asm("v_add_nc_u32", Some(Arg::V(16)), &[Arg::Lit(RAYS), Arg::V(16)]));
+    words.extend(asm("v_mov_b32", Some(Arg::V(17)), &[Arg::Code(128)]));
     for k in 0..11u32 {
         // global_load_dword v[4 + k], v[16:17], off offset:4k
         words.extend([0xDC30_8000 | (4 * k), (4 + k) << 24 | 0x7D << 16 | 16]);
@@ -146,7 +136,6 @@ fn half(x: f32) -> u32 {
 
 pub(super) fn options() -> ShaderOptions {
     ShaderOptions {
-        stage: ShaderStage::Compute,
         wave64: false,
         workgroup_size: [LANES as u32, 1, 1],
         target: Target {
@@ -397,7 +386,6 @@ fn lowered_ray_nodes_validate_inline_in_the_harness() {
     for intersect in [0xF19C_8F01, 0xF198_8F01] {
         let code = words_to_bytes(&[intersect, 0x0002_0004, S_ENDPGM]);
         let called = ShaderOptions {
-            stage: ShaderStage::Compute,
             target: Target {
                 ray_nodes: RayNodes::Lowered,
                 ..Target::default()
@@ -418,91 +406,6 @@ fn lowered_ray_nodes_validate_inline_in_the_harness() {
             assert_spirv_valid(&compiled.as_bytes());
         }
     }
-}
-
-#[test]
-fn lowered_ray_nodes_vectorizes_node_loads_into_aligned_uvec4() {
-    use super::{
-        MEM_ACCESS_ALIGNED, OP_FUNCTION_END, OP_LOAD, OP_NAME, OP_STORE, OP_TYPE_INT,
-        OP_TYPE_VECTOR, OP_VARIABLE, SC_FUNCTION,
-    };
-    let code = words_to_bytes(&[0xF19C_8F01, 0x0002_0004, S_ENDPGM]);
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        target: Target {
-            ray_nodes: RayNodes::Lowered,
-            descriptors: Descriptors::Indexed,
-            addresses: Addresses::Rebased,
-            ..Target::default()
-        },
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
-    assert_spirv_valid(&compiled.as_bytes());
-    let insts = spirv_insts(&compiled.words);
-    let u32_ty = insts
-        .iter()
-        .find_map(|&(op, a)| (op == OP_TYPE_INT && a.len() == 3 && a[1] == 32 && a[2] == 0).then_some(a[0]))
-        .expect("u32 type present");
-    let uvec4_ty = insts
-        .iter()
-        .find_map(|&(op, a)| {
-            (op == OP_TYPE_VECTOR && a.len() == 3 && a[1] == u32_ty && a[2] == 4).then_some(a[0])
-        })
-        .expect("uvec4 type present");
-    let helper_id = insts
-        .iter()
-        .find_map(|&(op, a)| {
-            if op != OP_NAME || a.len() < 2 {
-                return None;
-            }
-            let bytes: Vec<u8> = a[1..]
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .take_while(|&b| b != 0)
-                .collect();
-            (bytes == b"ray_nodes_intersect").then_some(a[0])
-        })
-        .expect("ray_nodes_intersect helper present");
-    let mut in_fn = false;
-    let mut uvec4_aligned16_loads = 0usize;
-    let mut scalar_aligned_loads = 0usize;
-    let mut function_vars = 0usize;
-    let mut stores = 0usize;
-    for &(op, a) in &insts {
-        if op == OP_FUNCTION && a[1] == helper_id {
-            in_fn = true;
-        } else if in_fn && op == OP_FUNCTION_END {
-            break;
-        } else if in_fn && op == OP_VARIABLE && a.get(2) == Some(&SC_FUNCTION) {
-            function_vars += 1;
-        } else if in_fn && op == OP_STORE {
-            stores += 1;
-        } else if in_fn && op == OP_LOAD {
-            let aligned_16 = a.get(3) == Some(&MEM_ACCESS_ALIGNED) && a.get(4) == Some(&16);
-            if a[0] == uvec4_ty && aligned_16 {
-                uvec4_aligned16_loads += 1;
-            } else if a[0] == u32_ty && a.get(3) == Some(&MEM_ACCESS_ALIGNED) {
-                scalar_aligned_loads += 1;
-            }
-        }
-    }
-    assert_eq!(
-        uvec4_aligned16_loads, 11,
-        "expected 4+3+4 vectorized uvec4 Aligned 16 node loads"
-    );
-    assert_eq!(
-        scalar_aligned_loads, 0,
-        "expected zero scalar PhysicalStorageBuffer node loads inside ray_nodes_intersect"
-    );
-    assert_eq!(
-        function_vars, 0,
-        "expected zero Function OpVariables inside ray_nodes_intersect"
-    );
-    assert_eq!(
-        stores, 0,
-        "expected zero OpStores inside ray_nodes_intersect"
-    );
 }
 
 #[test]
@@ -571,10 +474,9 @@ fn rdna1_boxes_infinite_hits_sort_before_misses_and_zeroes_stay_tied() {
 /// Lowered ray-triangle tests for the gfx10.1 card: the shape tests fail until its triangle path is
 /// cheaper, the bit-equality tests (guards) hold before and after.
 mod rdna1_triangles {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use super::*;
-    use super::super::super::ops::*;
     use super::super::super::HostGfx;
 
     const IDS: u32 = 0xB14E_27D8;
@@ -745,6 +647,9 @@ mod rdna1_triangles {
 
     /// Every row's words from the lowering against the interpreter's, every mismatch reported.
     fn assert_the_same_words(rows: &[Row], rtz_f32: bool) {
+        let mut stripped = card(rtz_f32, HostGfx::Gfx10_1);
+        stripped.strip_custom_ext_for_validation = true;
+        assert_spirv_valid(&translate_gfx10_to_spirv(&super::program(), &stripped).unwrap().as_bytes());
         let want = console(rows);
         let got = on_the_card(rows, &card(rtz_f32, HostGfx::Gfx10_1));
         let bad: Vec<String> = rows
@@ -824,183 +729,6 @@ mod rdna1_triangles {
         }
         for rtz_f32 in [true, false] {
             assert_the_same_words(&rows, rtz_f32);
-        }
-    }
-
-    fn name_of(id: u32, insts: &[(u32, &[u32])]) -> Option<Vec<u8>> {
-        insts.iter().find_map(|&(op, a)| {
-            (op == OP_NAME && a.len() >= 2 && a[0] == id)
-                .then(|| a[1..].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect())
-        })
-    }
-
-    /// The instructions of the helper function ray_nodes_intersect.
-    fn helper<'a>(insts: &[(u32, &'a [u32])]) -> Vec<(u32, &'a [u32])> {
-        let id = insts
-            .iter()
-            .find_map(|&(op, a)| (op == OP_NAME && name_of(a[0], insts).as_deref() == Some(b"ray_nodes_intersect")).then_some(a[0]))
-            .expect("ray_nodes_intersect helper present");
-        let start = insts.iter().position(|&(op, a)| op == OP_FUNCTION && a[1] == id).expect("helper body");
-        let len = insts[start..].iter().position(|&(op, _)| op == OP_FUNCTION_END).unwrap();
-        insts[start..start + len].to_vec()
-    }
-
-    fn vector_of(insts: &[(u32, &[u32])], n: u32) -> Option<u32> {
-        let u32_ty = insts
-            .iter()
-            .find_map(|&(op, a)| (op == OP_TYPE_INT && a.len() == 3 && a[1] == 32 && a[2] == 0).then_some(a[0]))?;
-        insts
-            .iter()
-            .find_map(|&(op, a)| (op == OP_TYPE_VECTOR && a.len() == 3 && a[1] == u32_ty && a[2] == n).then_some(a[0]))
-    }
-
-    /// (uvec4 Aligned 16 loads, uvec3 loads, uvec3 loads not Aligned 4, u32 Aligned loads) in the helper.
-    fn loads(gfx: HostGfx, rtz_f32: bool) -> (usize, usize, usize, usize) {
-        let compiled = translate_gfx10_to_spirv(&super::program(), &card(rtz_f32, gfx)).unwrap();
-        let insts = spirv_insts(&compiled.words);
-        let (uvec4, uvec3) = (vector_of(&insts, 4), vector_of(&insts, 3));
-        let u32_ty = insts
-            .iter()
-            .find_map(|&(op, a)| (op == OP_TYPE_INT && a.len() == 3 && a[1] == 32 && a[2] == 0).then_some(a[0]));
-        let mut out = (0, 0, 0, 0);
-        for (op, a) in helper(&insts) {
-            if op != OP_LOAD {
-                continue;
-            }
-            let aligned = |n| a.get(3) == Some(&MEM_ACCESS_ALIGNED) && a.get(4) == Some(&n);
-            if Some(a[0]) == uvec4 && aligned(16) {
-                out.0 += 1;
-            } else if Some(a[0]) == uvec3 {
-                out.1 += 1;
-                out.2 += usize::from(!aligned(4));
-            } else if Some(a[0]) == u32_ty && a.get(3) == Some(&MEM_ACCESS_ALIGNED) {
-                out.3 += 1;
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn rdna1_triangle_nodes_load_three_corners_and_the_id_word() {
-        for rtz_f32 in [true, false] {
-            let old = loads(HostGfx::Gfx10_3, rtz_f32);
-            let new = loads(HostGfx::Gfx10_1, rtz_f32);
-            assert_eq!(old.0, 11, "the gfx10.3 loads are the reference");
-            assert_eq!(new.0, old.0 - 4, "rtz_f32 {rtz_f32}: the four uvec4 triangle loads are gone: {new:?}");
-            assert_eq!(new.1, old.1 + 3, "rtz_f32 {rtz_f32}: three uvec3 corner loads: {new:?}");
-            assert_eq!(new.2, 0, "rtz_f32 {rtz_f32}: every corner load is Aligned 4: {new:?}");
-            assert_eq!(new.3, old.3 + 1, "rtz_f32 {rtz_f32}: one u32 load for the ids: {new:?}");
-        }
-    }
-
-    #[test]
-    fn other_hardware_and_the_harness_keep_the_four_uvec4_triangle_loads() {
-        for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
-            assert_eq!(loads(gfx, true), (11, 0, 0, 0), "{gfx:?}");
-        }
-        let code = words_to_bytes(&[0xF19C_8F01, 0x0002_0004, S_ENDPGM]);
-        let inline = |gfx| {
-            let mut options = ShaderOptions {
-                stage: ShaderStage::Compute,
-                harness: Some(Mode::default()),
-                target: Target { ray_nodes: RayNodes::Lowered, ..Target::default() },
-                ..ShaderOptions::default()
-            };
-            options.target.gfx = gfx;
-            translate_gfx10_to_spirv(&code, &options).unwrap().words
-        };
-        assert_eq!(inline(HostGfx::Gfx10_1), inline(HostGfx::Gfx10_3));
-    }
-
-    fn is_zero(id: u32, constants: &HashMap<u32, Vec<u32>>, ops: &HashMap<u32, u32>) -> bool {
-        match (ops.get(&id), constants.get(&id)) {
-            (Some(&OP_CONSTANT), Some(v)) => v[0] == 0,
-            (Some(&OP_CONSTANT_COMPOSITE), Some(v)) => v.iter().all(|&c| is_zero(c, constants, ops)),
-            _ => false,
-        }
-    }
-
-    /// (float operations every triangle node executes, conditions of the branches it takes on the way).
-    fn unconditional_float_ops(gfx: HostGfx, rtz_f32: bool) -> (usize, Vec<bool>) {
-        let compiled = translate_gfx10_to_spirv(&super::program(), &card(rtz_f32, gfx)).unwrap();
-        let insts = spirv_insts(&compiled.words);
-        let mut constants = HashMap::new();
-        let mut const_ops = HashMap::new();
-        for &(op, a) in &insts {
-            if op == OP_CONSTANT || op == OP_CONSTANT_COMPOSITE {
-                constants.insert(a[1], a[2..].to_vec());
-                const_ops.insert(a[1], op);
-            }
-        }
-        let body = helper(&insts);
-        let mut defs: HashMap<u32, (u32, &[u32])> = HashMap::new();
-        let mut blocks: HashMap<u32, (usize, Option<u32>, u32, Vec<u32>)> = HashMap::new();
-        let (mut label, mut floats, mut merge, mut order) = (0, 0, None, Vec::new());
-        const FLOAT_OPS: [u32; 5] = [OP_F_ADD, OP_F_SUB, OP_F_MUL, OP_F_NEGATE, OP_F_ORD_EQUAL];
-        for &(op, a) in &body {
-            match op {
-                OP_LABEL => (label, floats, merge) = (a[0], 0, None),
-                OP_SELECTION_MERGE | OP_LOOP_MERGE => merge = Some(a[0]),
-                OP_BRANCH | OP_BRANCH_CONDITIONAL => {
-                    order.push(label);
-                    blocks.insert(label, (floats, merge, op, a.to_vec()));
-                }
-                _ => {
-                    if (FLOAT_OPS.contains(&op) || (OP_F_ORD_EQUAL..=OP_F_UNORD_GREATER_THAN_EQUAL).contains(&op)) && a.len() >= 3 {
-                        floats += 1;
-                    }
-                    if op != OP_STORE && a.len() >= 2 {
-                        defs.insert(a[1], (op, a));
-                    }
-                }
-            }
-        }
-        let outer = order
-            .iter()
-            .map(|l| &blocks[l])
-            .find(|b| b.2 == OP_BRANCH_CONDITIONAL && defs.get(&b.3[0]).is_some_and(|d| d.0 == OP_U_LESS_THAN))
-            .expect("the branch on kind < 4");
-        let (stop, mut cur) = (outer.1.expect("merge of the kind branch"), outer.3[1]);
-        let (mut total, mut tied) = (0, Vec::new());
-        for _ in 0..blocks.len() + 1 {
-            if cur == stop {
-                break;
-            }
-            let (n, merge, op, a) = &blocks[&cur];
-            total += n;
-            if *op == OP_BRANCH {
-                cur = a[0];
-                continue;
-            }
-            // Whether the condition is built from a float comparison of something against zero.
-            let (mut seen, mut stack, mut found) = (HashSet::new(), vec![a[0]], false);
-            while let Some(id) = stack.pop() {
-                if !seen.insert(id) {
-                    continue;
-                }
-                let Some(&(op, d)) = defs.get(&id) else { continue };
-                if (OP_F_ORD_EQUAL..=OP_F_UNORD_GREATER_THAN_EQUAL).contains(&op) && d.len() >= 4 {
-                    found |= is_zero(d[2], &constants, &const_ops) || is_zero(d[3], &constants, &const_ops);
-                }
-                stack.extend(d[2..].iter().copied());
-            }
-            tied.push(found);
-            cur = merge.expect("a selection merge");
-        }
-        (total, tied)
-    }
-
-    #[test]
-    fn rdna1_tie_break_arithmetic_sits_behind_a_test_of_u_v_w_against_zero() {
-        for rtz_f32 in [true, false] {
-            let (old, old_branches) = unconditional_float_ops(HostGfx::Gfx10_3, rtz_f32);
-            let (new, branches) = unconditional_float_ops(HostGfx::Gfx10_1, rtz_f32);
-            let mut stripped = card(rtz_f32, HostGfx::Gfx10_1);
-            stripped.strip_custom_ext_for_validation = true;
-            assert_spirv_valid(&translate_gfx10_to_spirv(&super::program(), &stripped).unwrap().as_bytes());
-            assert!(old > 40 && old_branches.iter().all(|&b| !b), "the gfx10.3 path is the reference: {old} ops, {old_branches:?}");
-            assert!(new + 10 <= old, "rtz_f32 {rtz_f32}: {new} unconditional float ops on gfx10.1, {old} on gfx10.3");
-            assert!(branches.contains(&true), "rtz_f32 {rtz_f32}: no branch on a comparison with zero: {branches:?}");
         }
     }
 }

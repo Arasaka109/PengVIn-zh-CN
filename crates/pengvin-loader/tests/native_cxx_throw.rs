@@ -118,7 +118,9 @@ fn a_throw_from_the_titles_runtime_is_caught_by_its_catch() {
     let dir = pengvin_core::paths::configured("game").expect("game in config.toml: the title's folder");
     let wanted = |dll: &str| dll.to_ascii_lowercase().starts_with("vcruntime140");
     // SAFETY: nothing else is mapped in this test process.
-    let title = unsafe { map_native_title(&dir.join("msvcp140.dll"), &wanted) }.unwrap();
+    let exe = dir.join("msvcp140.dll");
+    let bytes = std::fs::read(&exe).unwrap();
+    let title = unsafe { map_native_title(&exe, &bytes, &wanted) }.unwrap();
     let names: Vec<&str> = title.dlls.iter().map(|d| d.name.as_str()).collect();
     assert!(names.iter().any(|n| n.eq_ignore_ascii_case("vcruntime140.dll")), "{names:?}");
     for (name, bound) in title.bind(&NativeTitleDlls { inner: &Nothing, dlls: &title.dlls }).unwrap() {

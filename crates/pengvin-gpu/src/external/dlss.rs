@@ -266,16 +266,13 @@ fn select_network(fp8: bool, dot2: bool, forced: Option<&str>) -> Result<Network
 }
 
 fn check_device(ctx: &crate::vk::VkContext) -> Result<Network, String> {
-    let props = &ctx.subgroup_size_props;
     let needs = [
         (
-            props.requiredSubgroupSizeStages & crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT != 0
-                && props.minSubgroupSize <= 32
-                && props.maxSubgroupSize >= 32,
+            ctx.subgroups.supports(crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT, 32),
             "32-lane compute subgroups",
         ),
-        (ctx.subgroup_size_control, "subgroupSizeControl"),
-        (ctx.compute_full_subgroups, "computeFullSubgroups"),
+        (ctx.subgroups.control, "subgroupSizeControl"),
+        (ctx.subgroups.full, "computeFullSubgroups"),
         (ctx.vulkan_memory_model, "vulkanMemoryModel"),
     ];
     let missing: Vec<_> = needs
@@ -643,7 +640,7 @@ fn image(
         image: i.image,
         view: 0,
         format: vk as i32,
-        layout: VK_IMAGE_LAYOUT_GENERAL,
+        layout: VK_IMAGE_LAYOUT_GENERAL as i32,
         aspect: if depth {
             VK_IMAGE_ASPECT_DEPTH_BIT
         } else {

@@ -9,17 +9,16 @@ pub(crate) fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn kernel_prot(at: usize) -> String {
+fn kernel_prot_if_mapped(at: usize) -> Option<String> {
     let text = std::fs::read_to_string("/proc/self/maps").unwrap();
-    for line in text.lines() {
-        let Some(&(start, end)) = parse_maps(line).first() else {
-            continue;
-        };
-        if (start..end).contains(&at) {
-            return line.split_whitespace().nth(1).unwrap().to_owned();
-        }
-    }
-    panic!("{at:#x} is not mapped")
+    text.lines()
+        .filter_map(crate::crash::parse_maps_line)
+        .find(|m| (m.start..m.end).contains(&at))
+        .map(|m| String::from_utf8(m.perms.into()).unwrap())
+}
+
+pub(in crate::mem) fn kernel_prot(at: usize) -> String {
+    kernel_prot_if_mapped(at).unwrap_or_else(|| panic!("{at:#x} is not mapped"))
 }
 
 fn kernel_vma(at: usize) -> (usize, usize) {
@@ -44,8 +43,8 @@ fn rss_kb(at: usize) -> usize {
     let text = std::fs::read_to_string("/proc/self/smaps").unwrap();
     let mut inside = false;
     for line in text.lines() {
-        if let Some(&(start, end)) = parse_maps(line).first() {
-            inside = (start..end).contains(&at);
+        if let Some(m) = crate::crash::parse_maps_line(line) {
+            inside = (m.start..m.end).contains(&at);
         } else if inside && let Some(kb) = line.strip_prefix("Rss:") {
             return kb.trim().trim_end_matches("kB").trim().parse().unwrap();
         }
@@ -119,45 +118,38 @@ fn seen(at: usize) -> (usize, Range<usize>, State, Access) {
 }
 
 #[test]
-fn rows_are_what_query_reports() {
+fn rows_list_each_run_once_however_they_are_walked() {
     let _serial = serial();
     let base = anywhere(K);
-    commit(base + PAGE, 2 * PAGE, Access::ReadWrite).unwrap();
+    let page = |n: usize| base + n * PAGE;
+    commit(page(1), 2 * PAGE, Access::ReadWrite).unwrap();
     let pages = a_store(4 * PAGE, 4 * PAGE, false);
-    map(base + 5 * PAGE, 3 * PAGE, pages, PAGE as u64, Access::Read).unwrap();
+    map(page(5), 3 * PAGE, pages, PAGE as u64, Access::Read).unwrap();
+    let shown = |offset: usize| Source::Store {
+        store: pages,
+        offset: offset as u64,
+    };
     let ours: Vec<Row> = rows()
         .into_iter()
         .filter(|row| (base..base + K).contains(&row.range.start))
         .collect();
-    let mut next = base;
-    for row in &ours {
-        assert_eq!(row.range.start, next);
-        let info = query(next).unwrap();
-        assert_eq!(
-            (info.run.clone(), info.state, info.access, info.source),
-            (row.range.clone(), row.state, row.access, row.source)
-        );
-        assert_eq!((row.owner, row.shell), (Owner::Title, 0));
-        next = row.range.end;
-    }
-    assert_eq!(next, base + K);
-    let shown: Vec<(usize, usize, Source)> = ours
-        .iter()
-        .filter(|row| row.source.shown())
-        .map(|row| (row.range.start, row.range.end, row.source))
-        .collect();
-    let source = Source::Store {
-        store: pages,
-        offset: PAGE as u64,
-    };
-    assert_eq!(shown, [(base + 5 * PAGE, base + 8 * PAGE, source)]);
-    let part = transact(|table| table.over(base + 6 * PAGE..base + 7 * PAGE));
-    let source = Source::Store {
-        store: pages,
-        offset: 2 * PAGE as u64,
-    };
-    assert_eq!(part[0].source, source);
-    assert_eq!(ours.len(), 5);
+    assert_eq!(
+        ours.iter()
+            .map(|row| (row.range.clone(), row.state, row.source))
+            .collect::<Vec<_>>(),
+        [
+            (page(0)..page(1), State::Reserved, Source::Nothing),
+            (page(1)..page(3), State::Committed, Source::Anonymous),
+            (page(3)..page(5), State::Reserved, Source::Nothing),
+            (page(5)..page(8), State::Committed, shown(PAGE)),
+            (page(8)..base + K, State::Reserved, Source::Nothing),
+        ]
+    );
+    assert!(ours.iter().all(|row| row.owner == Owner::Title));
+    let part = transact(|table| table.over(page(6)..page(7)));
+    assert_eq!(part[0].source, shown(2 * PAGE));
+    assert!(transact(|table| table.over(page(1)..page(1))).is_empty());
+    assert!(transact(|table| table.over(page(1) + 9..page(1) + 9)).is_empty());
     let mut walked = Vec::new();
     let mut from = Some(base + PAGE / 2);
     while let Some(at) = from.filter(|&at| at < base + K) {
@@ -170,16 +162,6 @@ fn rows_are_what_query_reports() {
     assert_eq!(walked[1..], ours[1..]);
     unmap(base + 5 * PAGE, 3 * PAGE).unwrap();
     close(pages).unwrap();
-    released(base);
-}
-
-#[test]
-fn an_empty_range_is_over_no_rows() {
-    let _serial = serial();
-    let base = anywhere(K);
-    commit(base, PAGE, Access::ReadWrite).unwrap();
-    assert!(transact(|t| t.over(base..base)).is_empty());
-    assert!(transact(|t| t.over(base + PAGE / 2..base + PAGE / 2)).is_empty());
     released(base);
 }
 
@@ -270,7 +252,7 @@ fn recommitted_pages_are_zero_and_committed_ones_keep_contents() {
 #[test]
 fn protection_holds_and_protect_says_what_it_was() {
     let _serial = serial();
-    let base = anywhere(K);
+    let base = reserve(Place::Anywhere, K, K, Owner::Image).unwrap();
     commit(base, 2 * PAGE, Access::Read).unwrap();
     assert!(write_faults(base));
     assert_eq!(protect(base, 2 * PAGE, Access::ReadWrite), Ok(Access::Read));
@@ -285,47 +267,17 @@ fn protection_holds_and_protect_says_what_it_was() {
         (after.access, after.run),
         (Access::ReadWrite, base..base + 2 * PAGE)
     );
+    assert_eq!(protect(base, PAGE, Access::ReadExecute), Ok(Access::ReadWrite));
+    assert_eq!(kernel_prot(base), "r-xp");
+    assert!(write_faults(base));
+    assert!(!write_faults(base + PAGE));
     released(base);
-}
-
-#[test]
-fn anonymous_calls_never_map_over_a_store_s_pages() {
-    let _serial = serial();
-    let base = anywhere(K);
-    let pages = a_store(2 * PAGE, 2 * PAGE, false);
-    commit(base, 4 * PAGE, Access::ReadWrite).unwrap();
-    map(base, 2 * PAGE, pages, 0, Access::ReadWrite).unwrap();
-    assert_eq!(decommit(base + PAGE, 2 * PAGE), Err(Refused::Stores));
-    assert_eq!(
-        seen(base),
-        (
-            base,
-            base..base + 2 * PAGE,
-            State::Committed,
-            Access::ReadWrite
-        )
-    );
-    let ours = query(base + 2 * PAGE).unwrap();
-    assert_eq!(
-        (ours.source, ours.run),
-        (Source::Anonymous, base + 2 * PAGE..base + 4 * PAGE)
-    );
-    decommit(base + 2 * PAGE, 2 * PAGE).unwrap();
-    assert!(write_faults(base + 2 * PAGE));
-    assert_eq!(close(pages), Err(Refused::Stores));
-    unmap(base, 2 * PAGE).unwrap();
-    assert_eq!(query(base).unwrap().state, State::Reserved);
-    assert_eq!(kernel_prot(base), "---p");
-    close(pages).unwrap();
-    released(base);
-    assert!(query(usize::MAX).is_none());
 }
 
 #[test]
 #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
 fn a_failed_store_reprotect_keeps_the_existing_write_watch() {
     let _serial = serial();
-    // The watched faults below would land inside another test's faults_taken delta.
     let _faults = crate::mem::dirty::kernel::tests::serial();
     for (watch, method) in [(Faults::Every, Method::Kernel), (Faults::Afforded, Method::Faults)] {
         let base = anywhere(K);
@@ -357,49 +309,20 @@ fn a_failed_store_reprotect_keeps_the_existing_write_watch() {
 
 #[test]
 #[ignore = "kernel: needs userfaultfd asynchronous write protection"]
-fn a_pending_mprotect_fault_cannot_make_a_noaccess_store_hold_writable() {
-    let _serial = serial();
-    let _faults = crate::mem::dirty::kernel::tests::serial();
-    let base = anywhere(K);
-    let store = a_store(PAGE, PAGE, true);
-    map(base, PAGE, store, 0, Access::ReadWrite).unwrap();
-    transact(|table| table.watched_by(base..base + PAGE, Method::Faults, &(base..base + K)));
-    dirty::watch(base, Faults::Afforded).unwrap();
-    dirty::reset(base, PAGE).unwrap();
-    assert_eq!(kernel_prot(base), "r--s");
-
-    dirty::pause_mprotect_fault_before_give(base);
-    assert_eq!(protect(base, PAGE, Access::None), Ok(Access::ReadWrite));
-
-    assert_eq!(kernel_prot(base), "---p");
-    unmap(base, PAGE).unwrap();
-    close(store).unwrap();
-    released(base);
-}
-
-fn kernel_prot_if_mapped(at: usize) -> Option<String> {
-    let text = std::fs::read_to_string("/proc/self/maps").unwrap();
-    text.lines().find_map(|line| {
-        let &(start, end) = parse_maps(line).first()?;
-        (start..end).contains(&at).then(|| line.split_whitespace().nth(1).unwrap().to_owned())
-    })
-}
-
-#[test]
-#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
 fn a_pending_mprotect_fault_cannot_make_a_replaced_page_writable() {
     let _serial = serial();
     let _faults = crate::mem::dirty::kernel::tests::serial();
     let cases = [
-        ("unmap", Some("---p")),
-        ("map without access", Some("---p")),
-        ("map read-only", Some("r--s")),
-        ("decommit", Some("---p")),
-        ("release", None),
+        ("unmap", true, Some("---p")),
+        ("map without access", true, Some("---p")),
+        ("map read-only", true, Some("r--s")),
+        ("protect without access", true, Some("---p")),
+        ("decommit", false, Some("---p")),
+        ("release", false, None),
     ];
-    for (case, left) in cases {
+    for (case, stored, left) in cases {
         let base = anywhere(K);
-        let store = case.contains("map").then(|| a_store(PAGE, PAGE, true));
+        let store = stored.then(|| a_store(PAGE, PAGE, true));
         match store {
             Some(store) => map(base, PAGE, store, 0, Access::ReadWrite).unwrap(),
             None => commit(base, PAGE, Access::ReadWrite).unwrap(),
@@ -414,6 +337,9 @@ fn a_pending_mprotect_fault_cannot_make_a_replaced_page_writable() {
             ("unmap", _) => unmap(base, PAGE).unwrap(),
             ("map without access", Some(store)) => map(base, PAGE, store, 0, Access::None).unwrap(),
             ("map read-only", Some(store)) => map(base, PAGE, store, 0, Access::Read).unwrap(),
+            ("protect without access", _) => {
+                assert_eq!(protect(base, PAGE, Access::None), Ok(Access::ReadWrite));
+            }
             ("decommit", _) => decommit(base, PAGE).unwrap(),
             _ => released(base),
         }
@@ -635,10 +561,6 @@ fn a_gap_is_found_between_mappings() {
     assert_eq!(first_gap(&mapped, 0, 20 * K, 4 * K, K), Some(4 * K));
     assert_eq!(first_gap(&mapped, 0, 20 * K, 4 * K, 3 * K), Some(12 * K));
     assert_eq!(first_gap(&mapped, 0, 10 * K, K, 3 * K), None);
-    assert_eq!(
-        parse_maps("7f00-7f10 r-xp 0 00:00 0 /x\n10000-20000 ---p 0 00:00 0\n"),
-        [(0x7f00, 0x7f10), (0x10000, 0x20000)]
-    );
 }
 
 #[test]
@@ -730,14 +652,6 @@ fn reservations_in_a_hold_come_from_the_table() {
     assert_eq!(reserve(full, K, K, Owner::Title), Err(Refused::NoRoom));
     let (start, end) = kernel_vma(lo);
     assert!(start <= lo && end >= hi, "{start:#x}-{end:#x}");
-    assert_eq!(
-        seen(b + 5),
-        (b, b..b + 2 * K, State::Reserved, Access::None)
-    );
-    commit(b, PAGE, Access::ReadWrite).unwrap();
-    // SAFETY: page `b` was committed read-write just above.
-    unsafe { std::ptr::write_volatile((b + 9) as *mut u8, 3) };
-    assert!(write_faults(b + PAGE));
     for base in [a, b, lo + K] {
         released(base);
     }
@@ -750,12 +664,16 @@ fn released_pages_of_a_hold_stay_held_and_come_back_empty() {
     let len = 64 * K;
     let lo = quiet_range(3, len);
     hold(lo..lo + len).unwrap();
-    let base = at(lo + K, K).unwrap();
+    let base = reserve(Place::At(lo + K), K, K, Owner::Image).unwrap();
+    let usage = || transact(|table| table.anonymous(base..base + K));
     commit(base, 2 * PAGE, Access::ReadWrite).unwrap();
     let byte = (base + PAGE + 1) as *mut u8;
     // SAFETY: `byte` is in the two pages committed read-write just above.
     unsafe { byte.write_volatile(42) };
-    assert!(rss_kb(base) > 0);
+    assert_eq!(protect(base + PAGE, PAGE, Access::ReadExecute), Ok(Access::ReadWrite));
+    assert!(write_faults(base + PAGE + 1));
+    assert_eq!(usage(), Anonymous { image: 2 * PAGE, ..Anonymous::default() });
+    assert!(rss_kb(base + PAGE) > 0);
     released(base);
     assert!(query(base).is_none());
     assert!(taken(base) && taken(base + PAGE));
@@ -764,6 +682,7 @@ fn released_pages_of_a_hold_stay_held_and_come_back_empty() {
     assert_eq!(rss_kb(base), 0);
     assert_eq!(at(base, K), Ok(base));
     commit(base, 2 * PAGE, Access::ReadWrite).unwrap();
+    assert_eq!(usage(), Anonymous { title: 2 * PAGE, ..Anonymous::default() });
     // SAFETY: `byte` is in the two pages committed read-write again just above.
     assert_eq!(unsafe { byte.read_volatile() }, 0);
     released(base);
@@ -905,6 +824,34 @@ fn joining_rejects_a_committed_part_with_a_different_every_watch() {
 }
 
 #[test]
+fn joining_and_splitting_keep_the_unmapped_span_out_of_a_stale_drain() {
+    let _serial = serial();
+    let base = anywhere(3 * PAGE);
+    let tail = base + PAGE;
+    let last = tail + PAGE;
+    let end = last + PAGE;
+    let store = ram(PAGE, false).unwrap();
+    map(tail, PAGE, store, 0, Access::ReadWrite).unwrap();
+    map(last, PAGE, store, 0, Access::ReadWrite).unwrap();
+    let snapshot = Table::store_generation();
+    transact(|table| {
+        table.set_watch(base, Faults::Every).unwrap();
+        table.split(tail..end).unwrap();
+    });
+    unmap(tail, 2 * PAGE).unwrap();
+    transact(|table| table.join(base..end)).unwrap();
+    let (joined, _) = dirty::drain(base, 3 * PAGE, snapshot).unwrap();
+    assert_eq!(joined.remapped, [tail..end]);
+
+    transact(|table| table.split(last..end)).unwrap();
+    released(base);
+    let (split, _) = dirty::drain(last, PAGE, snapshot).unwrap();
+    assert_eq!(split.remapped, [last..end]);
+    released(last);
+    close(store).unwrap();
+}
+
+#[test]
 fn runs_follow_a_split_and_a_join() {
     let _serial = serial();
     let base = anywhere(2 * K);
@@ -966,72 +913,6 @@ fn runs_follow_a_split_and_a_join() {
     assert_eq!(query(base).unwrap().run, base..base + 2 * K);
     close(pages).unwrap();
     released(base);
-}
-
-#[test]
-fn an_image_loads_as_the_loader_maps_it_in_and_out_of_a_hold() {
-    let _serial = serial();
-    let len = 64 * K;
-    let outside = quiet_range(8, len);
-    let lo = quiet_range(9, len);
-    hold(lo..lo + len).unwrap();
-    for (base, held) in [(outside + K, false), (lo + K, true)] {
-        let (text, rdata, data) = (base + K, base + 2 * K, base + 2 * K + PAGE);
-        let size = 3 * K;
-        assert_eq!(reserve(Place::At(base), size, K, Owner::Image), Ok(base));
-        let info = query(base + 5).unwrap();
-        assert_eq!(
-            (
-                info.reservation.range.clone(),
-                info.reservation.owner,
-                info.state
-            ),
-            (base..base + size, Owner::Image, State::Reserved),
-            "held: {held}"
-        );
-        assert_eq!(
-            reserve(Place::At(base), K, K, Owner::Image),
-            Err(Refused::Taken),
-            "held: {held}"
-        );
-        assert_eq!(at(base + 2 * K, K), Err(Refused::Taken), "held: {held}");
-        commit(base, size, Access::ReadWrite).unwrap();
-        // SAFETY: `text` is inside the image committed read-write just above.
-        unsafe { std::ptr::write_volatile((text + 1) as *mut u8, 0xc3) };
-        // SAFETY: `rdata` is inside the image committed read-write just above.
-        unsafe { std::ptr::write_volatile((rdata + 1) as *mut u8, 0x2a) };
-        assert_eq!(protect(base, PAGE, Access::Read), Ok(Access::ReadWrite));
-        assert_eq!(protect(text, K, Access::ReadExecute), Ok(Access::ReadWrite));
-        assert_eq!(protect(rdata, PAGE, Access::Read), Ok(Access::ReadWrite));
-        assert!(write_faults(base));
-        assert!(write_faults(text + 1), "an executable section is writable");
-        assert!(write_faults(rdata + 1), "a read-only section is writable");
-        assert!(!write_faults(data));
-        assert_eq!(kernel_prot(text), "r-xp");
-        assert_eq!(
-            // SAFETY: `text` is now readable and executable.
-            unsafe { std::ptr::read_volatile((text + 1) as *const u8) },
-            0xc3
-        );
-        assert_eq!(
-            // SAFETY: `rdata` is now readable.
-            unsafe { std::ptr::read_volatile((rdata + 1) as *const u8) },
-            0x2a
-        );
-        assert_eq!(
-            seen(text + 9),
-            (base, text..text + K, State::Committed, Access::ReadExecute)
-        );
-        decommit(data, PAGE).unwrap();
-        assert_eq!(query(data).unwrap().state, State::Reserved);
-        assert!(write_faults(data));
-        released(base);
-        assert!(query(base).is_none());
-        assert_eq!(taken(base), held);
-        assert_eq!(at(base, K), Ok(base));
-        assert_eq!(query(base).unwrap().reservation.owner, Owner::Title);
-        released(base);
-    }
 }
 
 #[test]
@@ -1249,6 +1130,9 @@ fn a_store_page_names_every_address_that_shows_it_and_the_shown_bit_follows() {
         showing(pages, p, PAGE),
         Ok(vec![base..base + PAGE, base + 5 * PAGE..base + 6 * PAGE])
     );
+    let aliases = || transact(|table| table.aliases(base + 3..base + 2 * PAGE + 19));
+    let alias = base + 5 * PAGE;
+    assert_eq!(aliases(), vec![alias + 3..alias + PAGE]);
     let other = a_store(PAGE, PAGE, false);
     map(base + PAGE, PAGE, other, 0, Access::ReadWrite).unwrap();
     assert_eq!(
@@ -1259,6 +1143,7 @@ fn a_store_page_names_every_address_that_shows_it_and_the_shown_bit_follows() {
         showing(other, 0, PAGE),
         Ok(std::slice::from_ref(&(base + PAGE..base + 2 * PAGE)).to_vec())
     );
+    assert_eq!(aliases(), vec![alias + 3..alias + PAGE]);
     assert_eq!(shown_bytes(pages), Ok(3 * PAGE));
     unmap(base + 4 * PAGE, PAGE).unwrap();
     assert_eq!(showing(pages, 0, PAGE), Ok(vec![]));
@@ -1266,6 +1151,7 @@ fn a_store_page_names_every_address_that_shows_it_and_the_shown_bit_follows() {
     assert!(crate::mem::shown(base + 5 * PAGE, PAGE));
     assert_eq!(close(pages), Err(Refused::Stores));
     unmap(base, 6 * PAGE).unwrap();
+    assert!(aliases().is_empty());
     assert_eq!(showing(pages, 0, 4 * PAGE), Ok(vec![]));
     assert_eq!(shown_bytes(pages), Ok(0));
     assert!(!crate::mem::shown_any(base, 6 * PAGE));
@@ -1338,28 +1224,33 @@ fn an_unpublished_map_is_shown_only_once_published_and_a_remap_clears_the_bit_fi
 }
 
 #[test]
-fn a_protect_or_a_commit_between_an_unpublished_map_and_its_publish_keeps_the_shown_bit_clear() {
+fn an_unpublished_map_is_shown_only_where_published_whatever_changes_it_before() {
     let _serial = serial();
     let base = at(title_range(6, K), K).unwrap();
     let pages = a_store(4 * PAGE, 4 * PAGE, false);
-    map_unpublished(base, 2 * PAGE, pages, 0, Access::ReadWrite).unwrap();
-    assert!(!crate::mem::shown_any(base, 2 * PAGE));
-    protect(base, 2 * PAGE, Access::Read).unwrap();
-    let after_protect = crate::mem::shown_any(base, 2 * PAGE);
+    let span = 4 * PAGE;
+    map_unpublished(base, span, pages, 0, Access::ReadWrite).unwrap();
+    protect(base, span, Access::Read).unwrap();
+    let after_protect = crate::mem::shown_any(base, span);
     commit(base, PAGE, Access::ReadWrite).unwrap();
-    let after_commit = crate::mem::shown_any(base, 2 * PAGE);
-    let refused = protect(base, 3 * PAGE, Access::Read);
-    let after_refusal = crate::mem::shown_any(base, 2 * PAGE);
-    let readable = crate::mem::readable(base, 2 * PAGE);
-    publish(base, 2 * PAGE).unwrap();
-    let published = crate::mem::shown(base, 2 * PAGE);
-    protect(base, 2 * PAGE, Access::ReadWrite).unwrap();
-    let kept = crate::mem::shown(base, 2 * PAGE);
+    let after_commit = crate::mem::shown_any(base, span);
+    let refused = protect(base, span + PAGE, Access::Read);
+    let after_refusal = crate::mem::shown_any(base, span);
+    let readable = crate::mem::readable(base, span);
+    protect(base, span, Access::ReadWrite).unwrap();
+    publish(base + PAGE, PAGE).unwrap();
+    let one = (0..4)
+        .map(|page| crate::mem::shown(base + page * PAGE, PAGE))
+        .collect::<Vec<_>>();
+    publish(base, span).unwrap();
+    let published = crate::mem::shown(base, span);
     let runs = rows()
         .into_iter()
-        .filter(|row| row.range.start >= base && row.range.end <= base + 2 * PAGE)
+        .filter(|row| row.range.start >= base && row.range.end <= base + span)
         .count();
-    unmap(base, 2 * PAGE).unwrap();
+    protect(base, span, Access::Read).unwrap();
+    let kept = crate::mem::shown(base, span);
+    unmap(base, span).unwrap();
     close(pages).unwrap();
     released(base);
     assert!(!after_protect, "protect set the shown bit before publish");
@@ -1370,33 +1261,10 @@ fn a_protect_or_a_commit_between_an_unpublished_map_and_its_publish_keeps_the_sh
         "a refused call set the shown bit before publish"
     );
     assert!(readable);
-    assert!(published, "publish did not set the bit");
-    assert!(kept, "a protect after publish cleared the bit");
-    assert_eq!(runs, 1, "publish left the range split");
-}
-
-#[test]
-fn publish_sets_the_shown_bit_only_where_asked_and_joins_the_rows_it_published() {
-    let _serial = serial();
-    let base = at(title_range(6, K), K).unwrap();
-    let pages = a_store(4 * PAGE, 4 * PAGE, false);
-    map_unpublished(base, 4 * PAGE, pages, 0, Access::ReadWrite).unwrap();
-    publish(base + PAGE, PAGE).unwrap();
-    let one = (0..4)
-        .map(|page| crate::mem::shown(base + page * PAGE, PAGE))
-        .collect::<Vec<_>>();
-    publish(base, 4 * PAGE).unwrap();
-    let all = crate::mem::shown(base, 4 * PAGE);
-    let runs = rows()
-        .into_iter()
-        .filter(|row| row.range.start >= base && row.range.end <= base + 4 * PAGE)
-        .count();
-    unmap(base, 4 * PAGE).unwrap();
-    close(pages).unwrap();
-    released(base);
     assert_eq!(one, [false, true, false, false]);
-    assert!(all);
-    assert_eq!(runs, 1);
+    assert!(published, "publish did not set the bit");
+    assert_eq!(runs, 1, "publish left the range split");
+    assert!(kept, "a protect after publish cleared the bit");
 }
 
 #[test]

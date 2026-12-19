@@ -2,54 +2,28 @@
 //!
 //! __GL_SHADER_DISK_CACHE=0 cargo run -p pengvin-gpu --example measure_object -- compute-42-12345.spv
 
-use std::io::Write;
-use std::process::{Command, Stdio};
-
 use pengvin_core::paths::Place;
 use pengvin_gpu::settings::{self, Settings};
+
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "support/spirv.rs"]
+mod spv;
 
 fn read_compute() -> Result<Vec<u32>, String> {
     let mut args = std::env::args_os().skip(1);
     let (Some(path), None) = (args.next(), args.next()) else {
         return Err("usage: measure_object COMPUTE.spv".into());
     };
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
-    if !bytes.len().is_multiple_of(4) || !bytes.starts_with(&0x0723_0203u32.to_le_bytes()) {
-        return Err(format!("{path:?}: expected little-endian SPIR-V words"));
+    let words = spv::read(&path)?;
+    spv::validate(&spv::bytes(&words)).map_err(|e| format!("{path:?}: SPIR-V validation failed: {e}"))?;
+    // OpEntryPoint GLCompute %id "main"
+    let main = spv::instructions(&words)
+        .any(|(op, inst)| op == 15 && matches!(inst, [_, 5, _, name, 0, ..] if name.to_le_bytes() == *b"main"));
+    if !main {
+        return Err(format!("{path:?}: expected a compute entry point named main"));
     }
-    let mut validator = Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3", "-"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spirv-val: {e}"))?;
-    let written = validator.stdin.take().unwrap().write_all(&bytes);
-    if !validator.wait().map_err(|e| e.to_string())?.success() {
-        return Err(format!("{path:?}: SPIR-V validation failed"));
-    }
-    written.map_err(|e| e.to_string())?;
-
-    let words: Vec<_> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes)
-        .collect();
-    let mut instructions = &words[5..];
-    while let Some(&op) = instructions.first() {
-        // spirv-val already checked every instruction's word count is non-zero.
-        let (instruction, rest) = instructions.split_at((op >> 16) as usize);
-        // OpEntryPoint GLCompute %id "main"
-        if op & 0xffff == 15
-            && matches!(instruction, [_, 5, _, name, 0, ..] if name.to_le_bytes() == *b"main")
-        {
-            return Ok(words);
-        }
-        instructions = rest;
-    }
-    Err(format!(
-        "{path:?}: expected a compute entry point named main"
-    ))
+    Ok(words)
 }
 
 fn run() -> Result<(), String> {
@@ -64,8 +38,5 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("{e}");
-        std::process::exit(1);
-    }
+    cli::or_exit(run(), 1);
 }

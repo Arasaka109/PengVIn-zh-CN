@@ -3,18 +3,13 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use pengvin_loader::mods::{discover_packages, has_legacy_enabled_entries, migrate_legacy_state};
+use pengvin_runtime::mods::{discover_packages, migrate_legacy_state};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 
-/// The mods folder `title.mods` names, while a mod in it would load. `None` turns every mod off.
-pub fn loaded_root(mods: Option<&Path>) -> Option<&Path> {
-    mods.filter(|root| !discover_packages(root).load_order.is_empty())
-}
-
 /// Returns whether any mod is enabled and ready to load from `mods`.
 pub fn has_enabled_mods(mods: Option<&Path>) -> bool {
-    loaded_root(mods).is_some()
+    mods.is_some_and(|root| !discover_packages(root).load_order.is_empty())
 }
 
 const MAX_MIGRATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -85,21 +80,13 @@ fn seed_state(
     prefs: &crate::settings::LegacyModPrefs,
 ) {
     // 2. Seed `.pengvin/state.toml` once if upgrading from main.
-    if mods_root.join(".pengvin/state.toml").symlink_metadata().is_ok() {
-        return;
-    }
-    let has_legacy_mods = mods_root.is_dir() && has_legacy_enabled_entries(mods_root);
-    let has_legacy_prefs = prefs.has_any();
-    if !has_legacy_mods && !has_legacy_prefs && !has_legacy_saves {
-        return;
-    }
-
     let vw_on = match prefs.villain_wear {
         Some(explicit) => explicit,
         None => has_legacy_saves || (game_configured && prefs.config_found),
     };
     let cm_on = prefs.cheat_menu.unwrap_or(false);
-    if let Err(why) = migrate_legacy_state(mods_root, &[("villain-wear", vw_on), ("cheat-menu", cm_on)]) {
+    let seed = [("villain-wear", vw_on), ("cheat-menu", cm_on)];
+    if let Err(why) = migrate_legacy_state(mods_root, &seed, prefs.has_any() || has_legacy_saves) {
         tracing::warn!(root = %mods_root.display(), %why, "mods: failed migrating legacy state.toml");
     }
 }

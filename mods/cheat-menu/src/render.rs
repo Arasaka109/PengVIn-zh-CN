@@ -1519,139 +1519,36 @@ mod tests {
 
     #[test]
     fn overlay_renderer_skips_when_closed_and_caches_canvas_until_state_or_size_changes() {
-        use pengvin_mod::overlay::{MeshVertex, Overlay, Utf8};
-
-        #[derive(Default)]
-        struct Spy {
-            next_id: u32,
-            creates: u32,
-            updates: u32,
-            draws: u32,
-            destroys: u32,
-        }
-
-        unsafe extern "C" fn noop_shape(
-            _: usize, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
-        ) {}
-        unsafe extern "C" fn noop_outline(
-            _: usize, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
-        ) {}
-        unsafe extern "C" fn noop_text(
-            _: usize, _: f32, _: f32, _: Utf8, _: f32, _: f32, _: f32, _: f32, _: f32, _: i32,
-        ) {}
-        unsafe extern "C" fn noop_measure(_: usize, _: Utf8, _: f32, _: *mut f32, _: *mut f32) {}
-        unsafe extern "C" fn noop_img(
-            _: usize, _: Utf8, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
-        ) -> i32 {
-            0
-        }
-        unsafe extern "C" fn noop_clip(_: usize, _: f32, _: f32, _: f32, _: f32) {}
-        unsafe extern "C" fn noop_pop(_: usize) {}
-        unsafe extern "C" fn noop_rel(_: usize, _: Utf8) -> i32 { 0 }
-        unsafe extern "C" fn noop_load(
-            _: usize, _: u64, _: *const u8, _: usize, _: *mut u32, _: *mut u32,
-        ) -> i32 {
-            0
-        }
-        unsafe extern "C" fn noop_draw_mem(
-            _: usize, _: u64, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: i32,
-        ) -> i32 {
-            0
-        }
-        unsafe extern "C" fn noop_rel_mem(_: usize, _: u64) -> i32 { 0 }
-        unsafe extern "C" fn noop_upd_rect(
-            _: usize, _: u32, _: u32, _: u32, _: u32, _: u32, _: *const u8, _: usize, _: u32,
-        ) -> i32 {
-            0
-        }
-        unsafe extern "C" fn noop_circle(
-            _: usize, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
-        ) {}
-        unsafe extern "C" fn noop_tri(
-            _: usize, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32,
-        ) {}
-        unsafe extern "C" fn noop_grad(_: usize, _: f32, _: f32, _: f32, _: f32, _: *const [f32; 4]) {}
-        unsafe extern "C" fn noop_mesh(
-            _: usize, _: u32, _: *const MeshVertex, _: usize, _: *const u32, _: usize,
-        ) {}
-
-        unsafe extern "C" fn spy_create(ctx: usize, _w: u32, _h: u32) -> u32 {
-            let s = unsafe { &mut *(ctx as *mut Spy) };
-            s.creates += 1;
-            s.next_id += 1;
-            s.next_id
-        }
-        unsafe extern "C" fn spy_update(
-            ctx: usize, _id: u32, _rgba: *const u8, _len: usize, _stride: u32,
-        ) -> i32 {
-            let s = unsafe { &mut *(ctx as *mut Spy) };
-            s.updates += 1;
-            1
-        }
-        unsafe extern "C" fn spy_draw(
-            ctx: usize, _id: u32, _x: f32, _y: f32, _w: f32, _h: f32, _r: f32, _g: f32, _b: f32, _a: f32,
-        ) -> i32 {
-            let s = unsafe { &mut *(ctx as *mut Spy) };
-            s.draws += 1;
-            1
-        }
-        unsafe extern "C" fn spy_destroy(ctx: usize, _id: u32) {
-            let s = unsafe { &mut *(ctx as *mut Spy) };
-            s.destroys += 1;
-        }
-
-        let make_overlay = |spy: &mut Spy, width: f32, height: f32| Overlay {
-            size: size_of::<Overlay>() as u32,
-            ctx: std::ptr::from_mut(spy) as usize,
-            width,
-            height,
-            rect: noop_shape,
-            outline: noop_outline,
-            line: noop_shape,
-            text: noop_text,
-            measure: noop_measure,
-            image: noop_img,
-            push_clip: noop_clip,
-            pop_clip: noop_pop,
-            canvas_create: spy_create,
-            canvas_update: spy_update,
-            canvas_draw: spy_draw,
-            canvas_destroy: spy_destroy,
-            image_add: noop_img,
-            image_release: noop_rel,
-            image_load_memory: noop_load,
-            image_draw_memory: noop_draw_mem,
-            image_release_memory: noop_rel_mem,
-            canvas_update_rect: noop_upd_rect,
-            canvas_draw_add: spy_draw,
-            circle: noop_circle,
-            triangle: noop_tri,
-            rect_gradient: noop_grad,
-            draw_mesh: noop_mesh,
-        };
-
-        let mut spy = Spy::default();
+        let mut canvas = pengvin_canvas::ModCanvas::default();
         let mut renderer = OverlayRenderer::default();
-        let ov_1080 = make_overlay(&mut spy, 1920.0, 1080.0);
-
-        // Closed menu draws and uploads nothing.
-        renderer.draw(&ov_1080, None);
-        assert_eq!((spy.creates, spy.updates, spy.draws, spy.destroys), (0, 0, 0, 0));
-
-        // First open creates + updates + draws; identical second frame only draws.
-        let s1 = sample_shown(false, false, "");
-        renderer.draw(&ov_1080, Some(s1.clone()));
-        renderer.draw(&ov_1080, Some(s1));
-        assert_eq!((spy.creates, spy.updates, spy.draws, spy.destroys), (1, 1, 2, 0));
-
-        // State change with same card dimensions updates in place without recreating canvas.
-        let s2 = sample_shown(false, true, "");
-        renderer.draw(&ov_1080, Some(s2.clone()));
-        assert_eq!((spy.creates, spy.updates, spy.draws, spy.destroys), (1, 2, 3, 0));
-
-        // Resolution change recreates canvas and destroys previous one.
-        let ov_1440 = make_overlay(&mut spy, 2560.0, 1440.0);
-        renderer.draw(&ov_1440, Some(s2));
-        assert_eq!((spy.creates, spy.updates, spy.draws, spy.destroys), (2, 3, 4, 1));
+        let hd = (1920, 1080);
+        assert!(canvas.render(hd, |o| renderer.draw(o, None)).is_none());
+        let disabled = sample_shown(false, false, "");
+        let first = canvas
+            .render(hd, |o| renderer.draw(o, Some(disabled.clone())))
+            .unwrap();
+        let id = renderer.cached.as_ref().unwrap().canvas_id;
+        let mark = [240, 0, 200, 255];
+        let repeated = canvas
+            .render(hd, |o| {
+                assert!(o.canvas_update_rect(id, 0, 0, 1, 1, &mark, 4));
+                renderer.draw(o, Some(disabled));
+            })
+            .unwrap();
+        assert_eq!(repeated.pixels[0], mark);
+        assert!(repeated.pixels[1..] == first.pixels[1..]);
+        let enabled = sample_shown(false, true, "");
+        let changed = canvas
+            .render(hd, |o| renderer.draw(o, Some(enabled.clone())))
+            .unwrap();
+        assert_eq!(changed.pixels[0][3], 0);
+        assert!(changed.pixels != first.pixels);
+        let larger = canvas
+            .render((2560, 1440), |o| {
+                renderer.draw(o, Some(enabled));
+                assert!(!o.canvas_update_rect(id, 0, 0, 1, 1, &mark, 4));
+            })
+            .unwrap();
+        assert!(larger.size.0 > first.size.0 && larger.size.1 > first.size.1);
     }
 }

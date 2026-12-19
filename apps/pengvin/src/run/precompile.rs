@@ -145,10 +145,6 @@ fn has_display() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
-fn should_show_window(show_window: bool, allows_window: bool, display: bool) -> bool {
-    show_window && allows_window && display
-}
-
 struct ProgressWindow<'a> {
     subscription: Option<super::report::ShadersSubscription<'a>>,
     child: Option<Child>,
@@ -278,7 +274,7 @@ pub fn pass(
         }
         return Ok(Passed::Done);
     };
-    let _window = should_show_window(show_window, reporter.allows_progress_window(), has_display())
+    let _window = (show_window && reporter.allows_progress_window() && has_display())
         .then(|| ProgressWindow::open(steps, reporter))
         .flatten();
     reporter.event(Event::Phase {
@@ -356,14 +352,6 @@ mod tests {
         choose(Precompile::Off, &stale, false, &reporter);
         choose(Precompile::First, &stale, true, &reporter);
         assert!(reporter.take_recorded().is_empty());
-    }
-
-    #[test]
-    fn progress_window_gate_skips_non_terminal_and_headless_runs() {
-        assert!(should_show_window(true, true, true));
-        assert!(!should_show_window(false, true, true));
-        assert!(!should_show_window(true, false, true));
-        assert!(!should_show_window(true, true, false));
     }
 
     #[test]

@@ -1,5 +1,6 @@
+use crate::spirv::cfg::Cond;
 use super::{
-    Cfg, Fields, Instruction, NULL, Operand, State, Terminator, Val, collect_sgpr_rw, constant,
+    Cfg, Fields, Instruction, NULL, Operand, State, Terminator, Val, effects, Sgprs, constant,
     scalar,
 };
 
@@ -108,7 +109,7 @@ fn table_load(insts: &[Instruction], counter: u8) -> Option<(u8, u8, usize)> {
 
 fn guarded_limit(cfg: &Cfg, guard: usize, init: usize, end: u8) -> Option<u32> {
     let Terminator::Branch {
-        cond_op: "s_cbranch_scc1",
+        cond_op: Cond::Op("s_cbranch_scc1"),
         taken,
         not_taken,
     } = cfg.blocks[guard].term
@@ -152,7 +153,7 @@ fn every_path_preserves(
     body: usize,
     latch: usize,
     wave64: bool,
-    allows: impl Fn(usize, &Instruction, &[bool; 128]) -> bool,
+    allows: impl Fn(usize, &Instruction, Sgprs) -> bool,
 ) -> bool {
     let mut pending = vec![latch];
     let mut seen = vec![false; cfg.blocks.len()];
@@ -177,9 +178,7 @@ fn every_path_preserves(
             {
                 return false;
             }
-            let mut writes = [false; 128];
-            collect_sgpr_rw(&i.fields(wave64), name, &mut [false; 128], &mut writes);
-            if !allows(b, i, &writes) {
+            if !allows(b, i, effects::operands(&i.fields(wave64), name).write) {
                 return false;
             }
         }
@@ -239,7 +238,7 @@ pub(super) fn prove(
     }
     let intact = every_path_preserves(cfg, preds, body, latch, wave64, |b, i, writes| {
         protected.iter().all(|&r| {
-            !writes[usize::from(r)]
+            !writes.has(usize::from(r))
                 || r == counter && i.offset == bump.offset
                 || r == loaded && b == body && i.offset <= load
         })

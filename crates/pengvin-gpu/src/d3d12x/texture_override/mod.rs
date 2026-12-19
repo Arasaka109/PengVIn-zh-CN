@@ -64,14 +64,19 @@ pub fn enabled() -> bool {
 /// The colours wanted per mask name, each with the generation it was set at.
 #[derive(Default)]
 pub struct Wanted {
+    custom: HashMap<u64, Vec<CustomBc7Entry>>,
     by_name: HashMap<u64, (Colours, u64)>,
     generation: u64,
 }
 
 impl Wanted {
+    fn custom(&self, name: u64) -> Option<&CustomBc7Entry> {
+        self.custom.get(&name)?.iter().rev().find(|e| e.patch.active())
+    }
+
     /// Sets a mask's colours; gives whether they changed. All `None` clears them.
     pub fn set(&mut self, name_hash: u64, colours: Colours) -> bool {
-        if target_of_name(name_hash).is_none() && custom_bc7_of(name_hash).is_none() {
+        if target_of_name(name_hash).is_none() && self.custom(name_hash).is_none() {
             return false;
         }
         let before = self.by_name.get(&name_hash).map_or(Colours::default(), |w| w.0);
@@ -84,8 +89,8 @@ impl Wanted {
     }
 
     /// Increments the custom patch generation for a registered custom BC7 texture.
-    pub fn bump_custom(&mut self, name_hash: u64) -> bool {
-        if custom_bc7_of(name_hash).is_none() {
+    fn bump_custom(&mut self, owner: &Callbacks, name_hash: u64) -> bool {
+        if !self.custom(name_hash).is_some_and(|e| e.patch.belongs_to(owner)) {
             return false;
         }
         let mut cur = self.by_name.get(&name_hash).map_or(Colours::default(), |w| w.0);
@@ -110,14 +115,6 @@ pub fn wanted_of(name_hash: u64) -> (Colours, u64) {
     lock(wanted()).get(name_hash)
 }
 
-/// Sets the colours of a mask by its texture name hash: zone colours Main, Accent, Trim and the
-/// eye colour (`None` keeps the paint). Gives false for a name not in [`MASKS`], with the switch
-/// off, or when nothing changed. A change re-stages the mask's shown textures off the frame
-/// thread.
-pub fn set_mask_colours(name_hash: u64, zones: [Option<[u8; 3]>; 3], eye: Option<[u8; 3]>) -> bool {
-    set_mask_colours_styled(name_hash, zones, eye, EyeStyle::Default)
-}
-
 /// Sets zone colours, eye colour, and optional eye-style stamp (`Star` / `Heart` / `Round`) for a mask.
 pub fn set_mask_colours_styled(
     name_hash: u64,
@@ -133,16 +130,6 @@ pub fn set_mask_colours_styled(
         wake();
     }
     changed
-}
-
-/// [`set_mask_colours`] by the mask's item id.
-pub fn set_item_colours(item: u32, zones: [Option<[u8; 3]>; 3], eye: Option<[u8; 3]>) -> bool {
-    mask_of_item(item).is_some_and(|m| set_mask_colours(m.name_hash, zones, eye))
-}
-
-/// Puts a mask's paint back.
-pub fn clear_mask_colours(name_hash: u64) -> bool {
-    set_mask_colours(name_hash, [None; 3], None)
 }
 
 /// A lead whose own eyes take a colour.
@@ -245,39 +232,53 @@ pub fn private_eye_texture() -> u64 {
     EYES[2].name_hash
 }
 
-/// Callback invoked on the decoded RGBA8 band `[v_min, v_max]` of a runtime-registered custom BC7 texture.
-pub type CustomBc7PatchFn = extern "C" fn(
-    rgba: *mut u8,
-    w: usize,
-    h: usize,
-    y0: usize,
-    uv_w: usize,
-    uv_h: usize,
-    name_hash: u64,
-    user_data: usize,
-);
+use pengvin_core::callback::{Callback, Callbacks};
+use pengvin_mod::gpu::CustomBc7PatchFn;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CustomBc7Entry {
-    mask: &'static Mask,
     v_min: f32,
     v_max: f32,
-    patch: CustomBc7PatchFn,
-    user_data: usize,
-}
-
-fn custom_bc7_table() -> &'static Mutex<HashMap<u64, CustomBc7Entry>> {
-    static TABLE: OnceLock<Mutex<HashMap<u64, CustomBc7Entry>>> = OnceLock::new();
-    TABLE.get_or_init(Mutex::default)
+    patch: Callback<CustomBc7PatchFn>,
 }
 
 fn custom_bc7_of(name_hash: u64) -> Option<CustomBc7Entry> {
-    lock(custom_bc7_table()).get(&name_hash).copied()
+    lock(wanted()).custom(name_hash).cloned()
 }
 
-/// Returns the static [`Mask`] descriptor for a registered custom BC7 texture, if any.
-pub fn custom_bc7_mask(name_hash: u64) -> Option<&'static Mask> {
-    custom_bc7_of(name_hash).map(|e| e.mask)
+fn custom_bc7_mask(name_hash: u64) -> Option<Mask> {
+    custom_bc7_of(name_hash)?;
+    Some(Mask {
+        item: 0,
+        name_hash,
+        label: "custom BC7",
+        kind: Kind::CustomBc7,
+        dxgi: 99,
+        zones: recolour::Zones::None,
+        eye: None,
+        default_stamp: None,
+    })
+}
+
+pub fn release_custom_bc7(owner: &Callbacks, published: bool) {
+    let mut w = lock(wanted());
+    let Wanted { custom, generation, by_name } = &mut *w;
+    let before = *generation;
+    custom.retain(|name, entries| {
+        let visible = entries.iter().rev().find(|e| e.patch.active() || e.patch.belongs_to(owner));
+        let changed = published && visible.is_some_and(|e| e.patch.belongs_to(owner));
+        entries.retain(|e| !e.patch.belongs_to(owner));
+        if changed && let Some((colours, version)) = by_name.get_mut(name) {
+            *generation += 1;
+            *version = *generation;
+            colours.custom_gen = if entries.iter().any(|e| e.patch.active()) { *generation } else { 0 };
+        }
+        !entries.is_empty()
+    });
+    if w.generation != before {
+        drop(w);
+        wake();
+    }
 }
 
 /// Registers (or updates) a custom BC7 texture patch callback for `name_hash`, decoding only the vertical
@@ -286,39 +287,26 @@ pub fn register_custom_bc7(
     name_hash: u64,
     v_min: f32,
     v_max: f32,
-    patch: CustomBc7PatchFn,
-    user_data: usize,
+    patch: Callback<CustomBc7PatchFn>,
 ) {
+    if !v_min.is_finite() || !v_max.is_finite() {
+        return;
+    }
     let v_min = v_min.clamp(0.0, 1.0);
     let v_max = v_max.clamp(v_min, 1.0);
-    let mut table = lock(custom_bc7_table());
-    if let Some(entry) = table.get_mut(&name_hash) {
-        entry.v_min = v_min;
-        entry.v_max = v_max;
-        entry.patch = patch;
-        entry.user_data = user_data;
-    } else {
-        let mask: &'static Mask = Box::leak(Box::new(Mask {
-            item: 0,
-            name_hash,
-            label: "custom BC7",
-            kind: Kind::CustomBc7,
-            dxgi: 99,
-            zones: recolour::Zones::None,
-            eye: None,
-            default_stamp: None,
-        }));
-        table.insert(name_hash, CustomBc7Entry { mask, v_min, v_max, patch, user_data });
-    }
+    let mut w = lock(wanted());
+    let entries = w.custom.entry(name_hash).or_default();
+    entries.retain(|e| !e.patch.same_owner(&patch));
+    entries.push(CustomBc7Entry { v_min, v_max, patch });
 }
 
 /// Increments the wanted generation for a registered custom BC7 texture and wakes the worker to restage it.
 /// Returns `false` when overrides are disabled or `name_hash` is not registered.
-pub fn bump_custom_bc7(name_hash: u64) -> bool {
+pub fn bump_custom_bc7(owner: &Callbacks, name_hash: u64) -> bool {
     if !enabled() {
         return false;
     }
-    let changed = lock(wanted()).bump_custom(name_hash);
+    let changed = lock(wanted()).bump_custom(owner, name_hash);
     if changed {
         wake();
     }
@@ -402,7 +390,7 @@ pub struct Counts {
 
 /// One tracked handle: its mask, its layout, its mip shift, and its bytes as the title gave them.
 pub struct Tracked {
-    pub mask: &'static Mask,
+    pub mask: Mask,
     pub layout: Arc<Layout>,
     pub shift: u32,
     original: Vec<u8>,
@@ -574,16 +562,12 @@ pub fn recolour_blocks(
         let band = &mut blocks[from * row_bytes..to * row_bytes];
         let Some(before) = bc7::decode(band, bw, rows) else { return 0 };
         let mut after = before.clone();
-        (entry.patch)(
-            after.as_mut_ptr() as *mut u8,
-            bw * 4,
-            rows * 4,
-            from * 4,
-            uv_w,
-            uv_h,
-            mask.name_hash,
-            entry.user_data,
-        );
+        if !entry.patch.dispatch(|patch, user| unsafe {
+            patch(after.as_mut_ptr().cast(), bw * 4, rows * 4, from * 4, uv_w, uv_h, mask.name_hash, user);
+            true
+        }) {
+            return 0;
+        }
         return bc7::encode_changed(&before, &after, bw, rows, band, threads.clamp(1, 8)).unwrap_or(0);
     }
     let band_at = |part: &mut [u8], by0: usize| -> usize {
@@ -717,6 +701,7 @@ impl Tracker {
         dxgi: u32,
     ) -> Result<(), Refusal> {
         let mask = target_of_name(name_hash)
+            .copied()
             .or_else(|| custom_bc7_mask(name_hash))
             .ok_or(Refusal::NotAMask)?;
         let refused = |why: Refusal| {
@@ -731,7 +716,7 @@ impl Tracker {
             }
             why
         };
-        accepts(mask, layout, shift, dxgi).map_err(refused)?;
+        accepts(&mask, layout, shift, dxgi).map_err(refused)?;
         let mut handles = lock(&self.handles);
         if handles.len() >= MAX_TRACKED {
             return Err(refused(Refusal::Full));
@@ -807,7 +792,7 @@ impl Tracker {
             return None;
         }
         let mut out = t.original.clone();
-        match recolour_tiled(t.mask, &colours, &t.layout, &t.original, &mut out, local_levels, threads()) {
+        match recolour_tiled(&t.mask, &colours, &t.layout, &t.original, &mut out, local_levels, threads()) {
             // A change of fewer levels keeps the rest from the texture shown: the worker
             // re-stages when that texture's colours are older.
             Ok(written) => {
@@ -859,7 +844,7 @@ impl Tracker {
         let (colours, generation) = (self.wanted)(mask.name_hash);
         let mut bytes = source.clone();
         let levels = local_first..layout.desc.mips;
-        match recolour_tiled(mask, &colours, &layout, &source, &mut bytes, levels, threads()) {
+        match recolour_tiled(&mask, &colours, &layout, &source, &mut bytes, levels, threads()) {
             Ok(written) => {
                 if mask.kind == Kind::FurMask {
                     tracing::info!(
@@ -934,17 +919,18 @@ mod custom_bc7_and_capacity_tests {
         let prev = enabled();
         set_enabled(true);
 
+        let owner = Arc::new(Callbacks::default());
         assert!(!tracks_name(TEST_HASH));
-        assert!(!bump_custom_bc7(TEST_HASH));
+        assert!(!bump_custom_bc7(&owner, TEST_HASH));
 
-        register_custom_bc7(TEST_HASH, 0.25, 0.50, tint_band_red, 220);
+        register_custom_bc7(TEST_HASH, 0.25, 0.50, owner.bind(tint_band_red as CustomBc7PatchFn, 220));
         assert!(tracks_name(TEST_HASH));
 
         let g0 = wanted_of(TEST_HASH).1;
-        assert!(bump_custom_bc7(TEST_HASH));
+        assert!(bump_custom_bc7(&owner, TEST_HASH));
         let (c1, g1) = wanted_of(TEST_HASH);
         assert!(g1 > g0 && c1.custom_gen > 0);
-        assert!(bump_custom_bc7(TEST_HASH));
+        assert!(bump_custom_bc7(&owner, TEST_HASH));
         let (c2, g2) = wanted_of(TEST_HASH);
         assert!(g2 > g1 && c2.custom_gen > c1.custom_gen);
 
@@ -955,7 +941,7 @@ mod custom_bc7_and_capacity_tests {
         let (bw, bh) = (8usize, 8usize);
         let green = bc7::encode_block(&[[20, 180, 40, 255]; 16]);
         let mut blocks: Vec<u8> = green.iter().copied().cycle().take(bw * bh * bc7::BLOCK).collect();
-        let written = recolour_blocks(mask, &c2, &mut blocks, bw, bh, 32, 32, 1);
+        let written = recolour_blocks(&mask, &c2, &mut blocks, bw, bh, 32, 32, 1);
         assert!(written > 0);
 
         let decoded = bc7::decode(&blocks, bw, bh).expect("decoded blocks");
@@ -975,7 +961,7 @@ mod custom_bc7_and_capacity_tests {
     #[test]
     fn tracker_accepts_up_to_128_handles_before_refusal_full() {
         const CAP_HASH: u64 = 0xfeed_cafe_0000_0128;
-        register_custom_bc7(CAP_HASH, 0.0, 1.0, tint_band_red, 0);
+        register_custom_bc7(CAP_HASH, 0.0, 1.0, (tint_band_red as CustomBc7PatchFn, 0).into());
         let t = Tracker::with_wanted(|_| (Colours::default(), 0));
         let desc = Desc {
             dimension: Dimension::Tex2d,

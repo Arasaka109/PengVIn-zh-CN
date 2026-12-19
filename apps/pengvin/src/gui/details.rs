@@ -98,12 +98,7 @@ struct Frame {
 fn measured(evidence: &Value) -> Option<(u64, u64, Vec<Frame>)> {
     let events = evidence["events"].as_array()?;
     let boundaries = events.iter().filter_map(|event| {
-        let segment = match event["segment"].as_str()? {
-            "warmup" => Segment::Warmup,
-            "measured" => Segment::Measured,
-            "cooldown" => Segment::Cooldown,
-            _ => return None,
-        };
+        let segment = <Segment as serde::Deserialize>::deserialize(&event["segment"]).ok()?;
         let started = match event["event"].as_str()? {
             "segment_started" => true,
             "segment_ended" => false,

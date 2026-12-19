@@ -14,8 +14,6 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{Spirv, op, spv};
-
 /// Rec. 709 luminance weights.
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 /// Stops a channel moves per unit of `temperature` (red, green, blue).
@@ -196,110 +194,9 @@ impl Grade {
         a / (a + b)
     }
 
-    /// The constants the shader's steps use, declared before the shader's function.
-    pub(super) fn declare(&self, s: &mut Spirv, glsl: u32, float: u32, vec3: u32) -> Declared {
-        let vector = |s: &mut Spirv, v: [f32; 3]| {
-            let parts = v.map(|x| s.float(float, x));
-            s.val(op::CONSTANT_COMPOSITE, vec3, &parts)
-        };
-        let luma = vector(s, LUMA);
-        let gains = vector(s, self.gains);
-        let one3 = vector(s, [1.0; 3]);
-        let zero3 = vector(s, [0.0; 3]);
-        let contrast = vector(s, [self.contrast; 3]);
-        Declared {
-            glsl,
-            float,
-            vec3,
-            luma,
-            gains,
-            one3,
-            zero3,
-            contrast,
-            f0: s.float(float, 0.0),
-            f1: s.float(float, 1.0),
-            fade_gamma: s.float(float, FADE_GAMMA),
-            fade_from: s.float(float, FADE_FROM),
-            per_fade: s.float(float, 1.0 / FADE_OVER),
-            highlights: s.float(float, self.highlights),
-            tiny: s.float(float, TINY),
-            saturation: s.float(float, self.saturation),
-            vibrance: s.float(float, self.vibrance),
-        }
-    }
-}
-
-/// [`Grade`]'s constants in a shader.
-pub(super) struct Declared {
-    glsl: u32,
-    float: u32,
-    vec3: u32,
-    luma: u32,
-    gains: u32,
-    one3: u32,
-    zero3: u32,
-    contrast: u32,
-    f0: u32,
-    f1: u32,
-    fade_gamma: u32,
-    fade_from: u32,
-    per_fade: u32,
-    highlights: u32,
-    tiny: u32,
-    saturation: u32,
-    vibrance: u32,
-}
-
-impl Declared {
-    fn ext(&self, s: &mut Spirv, ty: u32, inst: u32, args: &[u32]) -> u32 {
-        let mut operands = vec![self.glsl, inst];
-        operands.extend_from_slice(args);
-        s.val(op::EXT_INST, ty, &operands)
-    }
-
-    /// White balance, saturation and vibrance of a linear-light colour; the result is within 0 to 1.
-    pub(super) fn linear(&self, s: &mut Spirv, c: u32) -> u32 {
-        let (float, vec3) = (self.float, self.vec3);
-        let luma = s.val(op::DOT, float, &[c, self.luma]);
-        let luma = self.ext(s, float, spv::FMAX, &[luma, self.f0]);
-        let e = self.ext(s, float, spv::POW, &[luma, self.fade_gamma]);
-        let above = s.val(op::F_SUB, float, &[e, self.fade_from]);
-        let scaled = s.val(op::F_MUL, float, &[above, self.per_fade]);
-        let fade = self.ext(s, float, spv::FCLAMP, &[scaled, self.f0, self.f1]);
-        let spared = s.val(op::F_MUL, float, &[self.highlights, fade]);
-        let kept = s.val(op::F_SUB, float, &[self.f1, spared]);
-        let kept3 = s.val(op::COMPOSITE_CONSTRUCT, vec3, &[kept, kept, kept]);
-        let gains = self.ext(s, vec3, spv::FMIX, &[self.one3, self.gains, kept3]);
-        let c = s.val(op::F_MUL, vec3, &[c, gains]);
-        let luma = s.val(op::DOT, float, &[c, self.luma]);
-        let [r, g, b] = [0, 1, 2].map(|k| s.val(op::COMPOSITE_EXTRACT, float, &[c, k]));
-        let rg = self.ext(s, float, spv::FMAX, &[r, g]);
-        let max = self.ext(s, float, spv::FMAX, &[rg, b]);
-        let rg = self.ext(s, float, spv::FMIN, &[r, g]);
-        let min = self.ext(s, float, spv::FMIN, &[rg, b]);
-        let spread = s.val(op::F_SUB, float, &[max, min]);
-        let safe = self.ext(s, float, spv::FMAX, &[max, self.tiny]);
-        let saturated = s.val(op::F_DIV, float, &[spread, safe]);
-        let muted = s.val(op::F_SUB, float, &[self.f1, saturated]);
-        let lift = s.val(op::F_MUL, float, &[self.vibrance, muted]);
-        let lift = s.val(op::F_ADD, float, &[self.f1, lift]);
-        let factor = s.val(op::F_MUL, float, &[self.saturation, lift]);
-        let grey = s.val(op::COMPOSITE_CONSTRUCT, vec3, &[luma, luma, luma]);
-        let chroma = s.val(op::F_SUB, vec3, &[c, grey]);
-        let chroma = s.val(op::VECTOR_TIMES_SCALAR, vec3, &[chroma, factor]);
-        let c = s.val(op::F_ADD, vec3, &[grey, chroma]);
-        self.ext(s, vec3, spv::FCLAMP, &[c, self.zero3, self.one3])
-    }
-
-    /// The contrast curve on an sRGB-encoded colour.
-    pub(super) fn encoded(&self, s: &mut Spirv, e: u32) -> u32 {
-        let vec3 = self.vec3;
-        let e = self.ext(s, vec3, spv::FCLAMP, &[e, self.zero3, self.one3]);
-        let a = self.ext(s, vec3, spv::POW, &[e, self.contrast]);
-        let rest = s.val(op::F_SUB, vec3, &[self.one3, e]);
-        let b = self.ext(s, vec3, spv::POW, &[rest, self.contrast]);
-        let sum = s.val(op::F_ADD, vec3, &[a, b]);
-        s.val(op::F_DIV, vec3, &[a, sum])
+    pub(super) fn constants(self) -> [u32; 7] {
+        let [r, g, b] = self.gains;
+        [r, g, b, self.highlights, self.saturation, self.vibrance, self.contrast].map(f32::to_bits)
     }
 }
 

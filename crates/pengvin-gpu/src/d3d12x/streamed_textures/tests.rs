@@ -1,9 +1,7 @@
-use super::buffers::cover;
 use super::handles::{handle_of, parts};
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{LazyLock, mpsc};
-use pengvin_probe::Condvar;
 use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,18 +29,6 @@ fn range(kind: Kind, first: u32, size: u64, n: u64) -> Range {
 
 fn count(m: &Model, kind: Premise) -> u64 {
     m.premises()[kind as usize]
-}
-
-fn open(m: &Model, handle: u64) -> Option<(u32, usize)> {
-    let mut h = locked(m.handles.shard(handle));
-    h.slots
-        .get(handle)
-        .ok()
-        .map(|r| (r.changes.iter().map(|c| c.open).sum(), r.changes.len()))
-}
-
-fn buffers_of(m: &Model, handle: u64) -> usize {
-    m.shelf.buffers_of_handle(handle)
 }
 
 fn write(into: &Destination) {
@@ -78,32 +64,12 @@ fn names(ops: &[Op<Tex, u64>]) -> Vec<String> {
 }
 
 #[test]
-fn a_handle_has_its_shape_and_its_record_bits_name_it() {
-    let h = handle_of(5, 7);
-    assert!(handles::is_handle(h));
+fn a_console_handle_only_accepts_the_tag_index_and_generation() {
+    let h = 0x4000_0000_0700_0005;
+    assert_eq!(handle_of(5, 7), h);
     assert_eq!(parts(h), Some((5, 7)));
-    assert_eq!(handles::from_record(handles::to_record(h)), h);
-    assert!(handles::to_record(h) < 1 << handles::RECORD_BITS);
-    let odd = h | 1 << 50;
-    assert_eq!(parts(odd), None);
-    assert_eq!(
-        parts(handles::from_record(handles::to_record(odd))),
-        Some((5, 0))
-    );
+    assert_eq!(parts(h | 1 << 50), None);
     assert_eq!(parts(0x1234), None);
-}
-
-#[test]
-fn landed_pieces_join_and_bytes_brought_twice_count_once() {
-    let mut landed = BTreeMap::new();
-    assert_eq!(cover(&mut landed, 10, 20), (10, false));
-    assert_eq!(cover(&mut landed, 30, 40), (10, false));
-    assert_eq!(cover(&mut landed, 20, 30), (10, false));
-    assert_eq!(landed.into_iter().collect::<Vec<_>>(), [(10, 40)]);
-    let mut landed = BTreeMap::new();
-    cover(&mut landed, 0, 16);
-    assert_eq!(cover(&mut landed, 8, 24), (8, true));
-    assert_eq!(cover(&mut landed, 0, 24), (0, true));
 }
 
 #[test]
@@ -111,7 +77,7 @@ fn a_released_handle_is_stale_and_its_index_moves_to_a_new_generation() {
     let m = Model::default();
     let h = m.hand_out(&range(Kind::Whole, 0, 4096, 1), None);
     m.issued(h);
-    assert_eq!(open(&m, h), Some((0, 0)));
+    assert!(!m.reads_pending(h));
     m.release(h);
     assert!(!m.reads_pending(h));
     m.release(h);
@@ -121,10 +87,6 @@ fn a_released_handle_is_stale_and_its_index_moves_to_a_new_generation() {
         "every use after the release is stale"
     );
     let (index, generation) = parts(h).expect("a handle's shape");
-    assert_eq!(
-        locked(m.handles.shard(h)).slots.index(index),
-        Some((generation.wrapping_add(1).max(1), true))
-    );
     assert!(
         !m.reads_pending(HANDLE | u64::from(index)),
         "generation 0 names no record"
@@ -175,7 +137,7 @@ fn a_read_completes_its_change_when_its_bytes_land() {
     let h = m.hand_out(&range(Kind::Whole, 0, 3 << 12, 2), tex(1));
     let at = m.read_into(h, 0, 3 << 12) as usize;
     m.issued(h);
-    assert_eq!(open(&m, h), Some((1, 1)));
+    assert!(m.reads_pending(h));
     let pieces: Vec<Destination> = (0..3)
         .map(|i| m.destination(at + (i << 12), 1 << 12))
         .collect();
@@ -187,11 +149,6 @@ fn a_read_completes_its_change_when_its_bytes_land() {
     }
     land(&m, pieces.next().expect("the third piece"), true);
     assert!(!m.reads_pending(h));
-    assert_eq!(
-        open(&m, h),
-        Some((0, 0)),
-        "issued, landed and detiled: complete"
-    );
     assert_eq!(m.buffered(), 0);
     assert_eq!(names(&m.take()), ["U1:1", "S1@0"]);
     assert_eq!(m.shown(h), Some((0, Arc::new(Tex(1)))));
@@ -232,13 +189,12 @@ fn a_buffer_of_a_released_handle_is_dropped_when_its_bytes_land() {
         1,
         "released with a read still to land"
     );
-    assert_eq!(buffers_of(&m, h), 1, "kept until its bytes land");
+    assert_eq!(m.read_bytes(), 8192);
     write(&d);
     assert!(
         m.landed(d, true).is_none(),
         "nothing to detile for a released handle"
     );
-    assert_eq!(buffers_of(&m, h), 0);
     assert_eq!(m.buffered(), 0);
     assert!(m.take().is_empty());
 }
@@ -269,7 +225,7 @@ fn a_request_past_a_buffer_is_refused_and_title_memory_is_the_titles() {
     ));
     land(&m, m.destination(at, 4096), true);
     m.issued(h);
-    assert_eq!(open(&m, h), Some((0, 0)));
+    assert!(!m.reads_pending(h));
     assert_eq!(m.shown(h), None, "a change with no texture shows nothing");
     m.release(h);
 }
@@ -361,15 +317,19 @@ fn bytes_brought_twice_count_once_and_a_buffer_completes_only_when_covered() {
     let m = Model::default();
     let h = m.hand_out(&range(Kind::Whole, 0, 4096, 5), tex(1));
     let at = m.read_into(h, 0, 4096) as usize;
+    m.issued(h);
     land(&m, m.destination(at, 2048), true);
-    land(&m, m.destination(at, 2048), true);
+    land(&m, m.destination(at + 1024, 2048), true);
     assert_eq!(count(&m, Premise::Outside), 1);
     assert_eq!(
         m.buffered(),
         1,
-        "4096 bytes said, 2048 covered: not complete"
+        "4096 bytes said, 3072 covered: not complete"
     );
-    land(&m, m.destination(at + 2048, 2048), true);
+    land(&m, m.destination(at + 3584, 512), true);
+    assert!(m.take().is_empty());
+    land(&m, m.destination(at + 3072, 512), true);
+    assert_eq!(names(&m.take()), ["U1:1", "S1@0"]);
     assert_eq!(m.buffered(), 0);
 }
 
@@ -403,41 +363,41 @@ fn a_buffer_whose_last_byte_lands_while_a_request_still_writes_it_waits_for_that
     assert!(l.bytes().iter().all(|&b| b == 0x5A));
     m.detiled(l, (0..4).map(|level| (level, 0)), Some(1));
     assert_eq!(m.buffered(), 0);
-    assert_eq!(open(&m, h), Some((0, 0)));
+    assert!(!m.reads_pending(h));
     assert_eq!(names(&m.take()), ["U1:1", "S1@0"]);
 }
 
 #[test]
 fn a_request_dropped_unrun_fails_its_bytes_and_the_change_goes_on() {
     let m = Model::default();
-    let h = m.hand_out(&range(Kind::Whole, 0, 4096, 19), tex(1));
-    let at = m.read_into(h, 0, 4096) as usize;
-    m.issued(h);
+    let issue = |n: u64, name: u64| {
+        let h = m.hand_out(&range(Kind::Whole, 0, 4096, n), tex(name));
+        let at = m.read_into(h, 0, 4096) as usize;
+        m.issued(h);
+        (h, at)
+    };
+    let (h, at) = issue(19, 1);
     let (ran, unrun) = (m.destination(at, 2048), m.destination(at + 2048, 2048));
     land(&m, ran, true);
     drop(unrun);
     assert_eq!(m.buffered(), 0, "the buffer ended, failed");
-    assert_eq!(buffers_of(&m, h), 0);
-    assert!(!m.reads_pending(h), "the change went on without it");
-    assert_eq!(open(&m, h), Some((0, 0)));
+    assert!(m.queued(), "a cancelled read must not wait for another handle lookup");
+    assert_eq!(names(&m.take()), ["S1@0"]);
+    assert!(!m.reads_pending(h));
     assert_eq!(count(&m, Premise::Unlanded), 1);
     assert_eq!(count(&m, Premise::Place), 1, "its levels in no read");
-    assert_eq!(names(&m.take()), ["S1@0"]);
-    let h = m.hand_out(&range(Kind::Whole, 0, 4096, 20), tex(2));
-    let at = m.read_into(h, 0, 4096) as usize;
-    m.issued(h);
+    assert!(!m.queued());
+    let (h, at) = issue(20, 2);
     let (unrun, last) = (m.destination(at, 2048), m.destination(at + 2048, 2048));
     drop(unrun);
     assert_eq!(m.buffered(), 1, "a byte still to land");
     write(&last);
     assert!(m.landed(last, true).is_none(), "failed: nothing to detile");
     assert_eq!(m.buffered(), 0);
-    assert_eq!(open(&m, h), Some((0, 0)));
+    assert!(!m.reads_pending(h));
     assert_eq!(count(&m, Premise::Unlanded), 2);
     assert_eq!(names(&m.take()), ["S2@0"]);
-    let h = m.hand_out(&range(Kind::Whole, 0, 4096, 21), tex(3));
-    let at = m.read_into(h, 0, 4096) as usize;
-    m.issued(h);
+    let (h, at) = issue(21, 3);
     let unrun = m.destination(at, 2048);
     land(&m, m.destination(at, 4096), true);
     assert_eq!(m.buffered(), 1, "it waits for the request still holding it");
@@ -458,10 +418,10 @@ fn changes_complete_in_the_order_opened_and_keep_their_levels_by_a_card_copy() {
     let grown = m.read_into(h, 0, 0x4000) as usize;
     m.issued(h);
     land(&m, m.destination(grown, 0x4000), true);
-    assert_eq!(open(&m, h), Some((1, 2)));
+    assert!(m.reads_pending(h));
     assert_eq!(m.shown(h), None);
     land(&m, m.destination(first, 0x1000), true);
-    assert_eq!(open(&m, h), Some((0, 0)));
+    assert!(!m.reads_pending(h));
     assert_eq!(
         names(&m.take()),
         ["U2:2", "U1:1", "S1@2", "C1>2[(2, 0), (3, 0)]", "S2@1"]
@@ -481,10 +441,7 @@ fn changes_complete_in_the_order_opened_and_keep_their_levels_by_a_card_copy() {
 fn ops_given_back_go_ahead_of_those_queued_since_in_their_order() {
     let m = Model::default();
     assert!(!m.queued());
-    let h = m.hand_out(&range(Kind::InPlace, 2, 1 << 16, 6), tex(1));
-    let first = m.read_into(h, 0x4000, 0x1000) as usize;
-    m.issued(h);
-    land(&m, m.destination(first, 0x1000), true);
+    let h = shown_from_level_2(&m, 6);
     assert!(m.queued());
     let taken = m.take();
     assert!(!m.queued());
@@ -498,11 +455,16 @@ fn ops_given_back_go_ahead_of_those_queued_since_in_their_order() {
     assert!(!m.queued());
 }
 
-fn after_a_change_with_no_texture(m: &Model, n: u64, between: u32) -> u64 {
+fn shown_from_level_2(m: &Model, n: u64) -> u64 {
     let h = m.hand_out(&range(Kind::InPlace, 2, 1 << 16, n), tex(1));
     let at = m.read_into(h, 0x4000, 0x1000) as usize;
     m.issued(h);
     land(m, m.destination(at, 0x1000), true);
+    h
+}
+
+fn after_a_change_with_no_texture(m: &Model, n: u64, between: u32) -> u64 {
+    let h = shown_from_level_2(m, n);
     assert_eq!(names(&m.take()), ["U1:1", "S1@2"]);
     m.set_levels(h, between, None);
     let at = m.read_into(h, 0, 0x4000) as usize;
@@ -538,25 +500,11 @@ fn after_a_change_with_no_texture_only_the_levels_shown_are_copied() {
 fn reads_and_issues_go_to_the_oldest_change_not_issued() {
     let m = Model::default();
     let h = m.hand_out(&range(Kind::InPlace, 2, 1 << 16, 15), tex(1));
-    let changes = |m: &Model| {
-        let mut handles = locked(m.handles.shard(h));
-        let r = handles.slots.get(h).expect("its record");
-        r.changes
-            .iter()
-            .map(|c| (c.issued, c.open))
-            .collect::<Vec<_>>()
-    };
     m.set_levels(h, 1, tex(2));
     let first = m.read_into(h, 0x4000, 0x1000) as usize;
     m.issued(h);
-    assert_eq!(
-        changes(&m),
-        [(true, 1), (false, 0)],
-        "the hand-out's change read and issued first"
-    );
     let grown = m.read_into(h, 0, 0x4000) as usize;
     m.issued(h);
-    assert_eq!(changes(&m), [(true, 1), (true, 1)]);
     land(&m, m.destination(grown, 0x4000), true);
     land(&m, m.destination(first, 0x1000), true);
     assert_eq!(
@@ -569,10 +517,7 @@ fn reads_and_issues_go_to_the_oldest_change_not_issued() {
 #[test]
 fn a_change_whose_buffer_was_not_staged_is_never_shown_and_the_handle_keeps_its_texture() {
     let m = Model::default();
-    let h = m.hand_out(&range(Kind::InPlace, 2, 1 << 16, 6), tex(1));
-    let first = m.read_into(h, 0x4000, 0x1000) as usize;
-    m.issued(h);
-    land(&m, m.destination(first, 0x1000), true);
+    let h = shown_from_level_2(&m, 6);
     assert_eq!(names(&m.take()), ["U1:1", "S1@2"]);
     m.set_levels(h, 0, tex(2));
     let a = m.read_into(h, 0, 0x2000) as usize;
@@ -583,7 +528,7 @@ fn a_change_whose_buffer_was_not_staged_is_never_shown_and_the_handle_keeps_its_
     write(&into);
     let landed = m.landed(into, true).expect("its bytes landed");
     m.unstaged(landed);
-    assert_eq!(open(&m, h), Some((0, 0)), "the change is over");
+    assert!(!m.reads_pending(h));
     assert_eq!(names(&m.take()), ["U2:2"]);
     assert_eq!(m.shown(h), Some((2, Arc::new(Tex(1)))));
     m.set_levels(h, 3, tex(3));
@@ -640,7 +585,11 @@ fn a_whole_handles_level_set_never_changes() {
         1,
         "levels set on a whole handle"
     );
-    assert_eq!(open(&m, h), Some((0, 1)), "the hand-out's change alone");
+    let at = m.read_into(h, 0, 4096) as usize;
+    land(&m, m.destination(at, 4096), true);
+    m.issued(h);
+    assert_eq!(names(&m.take()), ["U1:1", "S1@0"]);
+    assert!(!m.queued());
 }
 
 type Probed = Streamed<Probe, Upload>;
@@ -653,7 +602,7 @@ static TEXTURES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static UPLOADS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 fn dropped(m: &Probed, counts: &[AtomicU64; 2]) {
-    let held = m.handles.any_locked() || m.kept.try_lock().is_err();
+    let held = m.handles.any_locked() || m.kept.get().is_some_and(|store| store.try_lock().is_err());
     counts[usize::from(held)].fetch_add(1, SeqCst);
 }
 
@@ -736,35 +685,52 @@ fn a_request_lands_while_the_handles_lock_is_held() {
     let m = Arc::new(Model::default());
     let h = m.hand_out(&range(Kind::Whole, 0, 8192, 5), None);
     let at = m.read_into(h, 0, 8192) as usize;
-    let (held_tx, held_rx) = mpsc::channel();
-    let (go_tx, go_rx) = mpsc::channel::<()>();
-    let holder = {
-        let m = m.clone();
-        std::thread::spawn(move || {
+    let into_buffer = while_held(
+        &m,
+        Duration::from_secs(10),
+        move |m, park| {
             let _h = locked(m.handles.shard(h));
-            held_tx.send(()).expect("the test waits");
-            let _ = go_rx.recv_timeout(Duration::from_secs(30));
-        })
-    };
-    held_rx.recv().expect("the holder has the lock");
-    let into_buffer = {
-        let m = m.clone();
-        within(Duration::from_secs(10), move || {
+            park();
+        },
+        move |m| {
             let d = m.destination(at, 4096);
             let into_buffer = matches!(d, Destination::Buffer(_));
             write(&d);
             assert!(m.landed(d, true).is_none());
             into_buffer
-        })
-    };
-    go_tx.send(()).expect("the holder waits");
-    holder.join().expect("the holder let go");
+        },
+    );
     assert!(into_buffer);
-    assert_eq!(open(&m, h), Some((1, 1)), "half its bytes landed");
+    assert!(m.reads_pending(h));
     land(&m, m.destination(at + 4096, 4096), true);
     m.issued(h);
-    assert_eq!(open(&m, h), Some((0, 0)));
+    assert!(!m.reads_pending(h));
     m.release(h);
+}
+
+fn while_held<R: Send + 'static>(
+    m: &Arc<Model>,
+    limit: Duration,
+    hold: impl FnOnce(&Model, &dyn Fn()) + Send + 'static,
+    run: impl FnOnce(Arc<Model>) -> R + Send + 'static,
+) -> R {
+    let (held_tx, held_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let holder = {
+        let m = m.clone();
+        std::thread::spawn(move || {
+            hold(&m, &|| {
+                held_tx.send(()).expect("the test waits");
+                let _ = go_rx.recv_timeout(Duration::from_secs(30));
+            })
+        })
+    };
+    held_rx.recv().expect("the holder has the lock");
+    let m = m.clone();
+    let got = within(limit, move || run(m));
+    go_tx.send(()).expect("the holder waits");
+    holder.join().expect("the holder let go");
+    got
 }
 
 fn next(rng: &mut u64) -> u64 {
@@ -774,205 +740,79 @@ fn next(rng: &mut u64) -> u64 {
     *rng
 }
 
-enum Job {
-    Read(Destination),
-    Stop,
-}
-
-#[derive(Default)]
-struct Queue {
-    jobs: Mutex<VecDeque<Job>>,
-    ready: Condvar,
-    landed: Mutex<u64>,
-    progress: Condvar,
-}
-
-impl Queue {
-    fn push(&self, job: Job) {
-        locked(&self.jobs).push_back(job);
-        self.ready.notify_one();
-    }
-
-    fn landed(&self) -> u64 {
-        *locked(&self.landed)
-    }
-
-    fn wait_past(&self, seen: u64) {
-        let mut landed = locked(&self.landed);
-        while *landed == seen {
-            landed = self
-                .progress
-                .wait(landed)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-fn worker(m: &Model, q: &Queue) {
-    loop {
-        let job = {
-            let mut jobs = locked(&q.jobs);
-            loop {
-                if let Some(job) = jobs.pop_front() {
-                    break job;
-                }
-                jobs = q.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Job::Read(into) = job else { break };
-        land(m, into, true);
-        *locked(&q.landed) += 1;
-        q.progress.notify_all();
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Load {
-    textures: u64,
-    sizes: (u64, u64),
-    chunk: u64,
-    window: usize,
-}
-
-fn read(m: &Model, q: &Queue, handle: u64, lens: &[u64], chunk: u64) -> u64 {
-    let (mut offset, mut requests) = (0, 0);
-    for &len in lens {
-        let at = m.read_into(handle, offset, len) as usize;
-        for from in (0..len).step_by(chunk as usize) {
-            let n = chunk.min(len - from);
-            q.push(Job::Read(m.destination(at + from as usize, n as usize)));
-            requests += 1;
-        }
-        offset += len;
-    }
-    requests
-}
-
-fn retire(m: &Model, q: &Queue, window: &mut VecDeque<u64>, keep: usize) {
-    while window.len() > keep {
-        let handle = window[0];
-        let seen = q.landed();
-        if m.reads_pending(handle) {
-            q.wait_past(seen);
-            continue;
-        }
-        assert_eq!(
-            open(m, handle),
-            Some((0, 0)),
-            "handle {handle:#x}: complete once its reads landed"
-        );
-        assert_eq!(
-            buffers_of(m, handle),
-            0,
-            "handle {handle:#x}: no buffer left"
-        );
-        m.release(handle);
-        window.pop_front();
-    }
-}
-
-fn stream(m: &Model, q: &Queue, load: &Load, newest: &AtomicU64) -> (Vec<u64>, u64) {
-    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-    let (mut window, mut handles, mut requests) = (VecDeque::new(), Vec::new(), 0);
-    for n in 0..load.textures {
-        let mut size = || load.sizes.0 + next(&mut rng) % (load.sizes.1 - load.sizes.0 + 1);
-        let lens: Vec<u64> = (0..1 + n % 3).map(|_| size()).collect();
-        let grown = size();
-        let in_place = n % 3 == 1;
-        let total: u64 = lens.iter().sum::<u64>() + grown;
-        let (kind, first) = if in_place {
-            (Kind::InPlace, 2)
-        } else {
-            (Kind::Whole, 0)
-        };
-        let handle = m.hand_out(&range(kind, first, total, n), tex(2 * n));
-        requests += read(m, q, handle, &lens, load.chunk);
-        m.issued(handle);
-        if in_place {
-            m.set_levels(handle, 1, tex(2 * n + 1));
-            requests += read(m, q, handle, &[grown], load.chunk);
-            m.issued(handle);
-        }
-        newest.store(handle, Relaxed);
-        window.push_back(handle);
-        handles.push(handle);
-        retire(m, q, &mut window, load.window);
-    }
-    retire(m, q, &mut window, 0);
-    (handles, requests)
-}
-
 #[test]
 fn eight_storage_workers_land_every_read_and_leave_consistent_state() {
-    let load = Load {
-        textures: 96,
-        sizes: (1, 24 << 10),
-        chunk: 4 << 10,
-        window: 16,
-    };
-    let (m, handles, requests) = within(Duration::from_secs(120), move || {
-        let (m, q) = (Model::default(), Queue::default());
-        let (stop, newest) = (AtomicBool::new(false), AtomicU64::new(0));
-        let (handles, requests) = std::thread::scope(|s| {
-            for _ in 0..8 {
-                s.spawn(|| worker(&m, &q));
-            }
-            for _ in 0..2 {
-                s.spawn(|| {
-                    while !stop.load(Relaxed) {
-                        let handle = newest.load(Relaxed);
-                        if handle != 0 {
-                            let _ = m.shown(handle);
-                        }
-                        std::hint::spin_loop();
+    within(Duration::from_secs(30), || {
+        let m = Model::default();
+        let (done, finished) = mpsc::channel::<()>();
+        let mut expected = Vec::new();
+        std::thread::scope(|scope| {
+            let workers: [_; 8] = std::array::from_fn(|_| {
+                let (tx, rx) = mpsc::sync_channel(8);
+                let (m, done) = (&m, done.clone());
+                scope.spawn(move || {
+                    for dst in rx {
+                        land(m, dst, true);
+                        done.send(()).unwrap();
                     }
                 });
+                tx
+            });
+            drop(done);
+            for batch in 0..6 {
+                let mut handles = Vec::new();
+                let mut outstanding = 0;
+                for n in batch * 16..(batch + 1) * 16 {
+                    let grow = n % 3 == 1;
+                    let (kind, first) = if grow { (Kind::InPlace, 2) } else { (Kind::Whole, 0) };
+                    let h = m.hand_out(&range(kind, first, 65536, n), tex(2 * n));
+                    for pass in 0..=u64::from(grow) {
+                        let name = 2 * n + pass;
+                        if pass != 0 {
+                            m.set_levels(h, 1, tex(name));
+                        }
+                        let at = m.read_into(h, 32768 * pass, 32768) as usize;
+                        for (i, worker) in workers.iter().enumerate() {
+                            worker.send(m.destination(at + 4096 * i, 4096)).unwrap();
+                            outstanding += 1;
+                        }
+                        m.issued(h);
+                        expected.push((h, first - pass as u32, name));
+                    }
+                    handles.push((h, if grow { (1, 2 * n + 1) } else { (0, 2 * n) }));
+                }
+                for _ in 0..outstanding {
+                    finished.recv().unwrap();
+                }
+                for (h, (first, name)) in handles {
+                    assert!(!m.reads_pending(h));
+                    assert_eq!(m.shown(h), Some((first, tex(name).unwrap())));
+                    m.release(h).unwrap();
+                }
             }
-            let done = stream(&m, &q, &load, &newest);
-            stop.store(true, SeqCst);
-            for _ in 0..8 {
-                q.push(Job::Stop);
-            }
-            done
         });
-        (m, handles, requests)
+        let mut shows = Vec::new();
+        let mut uploaded = BTreeSet::new();
+        for op in m.take() {
+            match op {
+                Op::Upload { into, upload } => {
+                    assert_eq!(into.0, upload);
+                    assert!(uploaded.insert(upload));
+                }
+                Op::Shows { handle, first, texture } => {
+                    assert!(uploaded.remove(&texture.0));
+                    shows.push((handle, first, texture.0));
+                }
+                Op::Copy { from, into, .. } => assert_eq!(into.0, from.0 + 1),
+            }
+        }
+        shows.sort_by_key(|e| e.0);
+        expected.sort_by_key(|e| e.0);
+        assert_eq!(shows, expected);
+        assert!(uploaded.is_empty());
+        assert_eq!(m.read_bytes(), 0);
+        assert_eq!(m.premises(), [0; 7]);
     });
-    assert_eq!(handles.len(), 96);
-    assert!(requests >= 96);
-    for kind in Premise::ALL.into_iter().filter(|&k| k != Premise::Stale) {
-        assert_eq!(count(&m, kind), 0, "premise {}", kind.name());
-    }
-    assert_eq!(
-        m.buffered(),
-        0,
-        "every buffer registered was landed and dropped"
-    );
-    assert!(m.shelf.is_empty());
-    assert_eq!(
-        m.handles.record_count(),
-        0,
-        "every handle released"
-    );
-    let shows = m
-        .take()
-        .iter()
-        .filter(|op| matches!(op, Op::Shows { .. }))
-        .count();
-    assert_eq!(
-        shows,
-        96 + 32,
-        "one exchange per change: 96 hand-outs, 32 growths"
-    );
-    for &handle in &handles {
-        let mut h = locked(m.handles.shard(handle));
-        let (index, generation) = parts(handle).expect("a handle's shape");
-        let (next, free) = h.slots.index(index).expect("an index handed out");
-        assert!(
-            free && next != generation,
-            "handle {handle:#x}: its index moved on at its release"
-        );
-        assert_eq!(h.slots.get(handle).err(), Some(Premise::Stale));
-    }
 }
 
 fn own_reads(m: &Model, thread: u64, textures: u64) -> (Vec<u64>, u64) {
@@ -1030,11 +870,6 @@ fn own_reads(m: &Model, thread: u64, textures: u64) -> (Vec<u64>, u64) {
                 m.issued(handle);
             }
             assert!(!m.reads_pending(handle));
-            assert_eq!(
-                open(m, handle),
-                Some((0, 0)),
-                "handle {handle:#x}: complete once issued and landed"
-            );
             let (first, texture) = m.shown(handle).expect("a texture shown");
             assert_eq!(
                 (first, texture.0 & 1),
@@ -1084,17 +919,15 @@ fn eight_threads_register_land_and_complete_their_own_reads() {
         0,
         "every buffer registered was landed and dropped"
     );
-    assert!(m.shelf.is_empty());
-    let mut unique = handles.clone();
-    unique.sort_unstable();
-    unique.dedup();
+    assert_eq!(m.read_bytes(), 0);
+    let unique: BTreeSet<_> = handles.iter().collect();
     assert_eq!(
         unique.len(),
         handles.len(),
         "an index comes back at a new generation: no value twice"
     );
     assert!(
-        handles.iter().all(|&h| open(&m, h).is_none()),
+        m.unshown(&handles).iter().all(|s| matches!(s, Unshown::Dead)),
         "every handle released"
     );
 }
@@ -1120,14 +953,19 @@ fn read_whole(m: &Model, handle: u64, size: u64) {
     land(m, m.destination(at, size as usize), true);
 }
 
+fn read_named(m: &Model, r: &Range, texture: Option<Arc<Tex>>) -> u64 {
+    let h = m.hand_out(r, texture);
+    m.named(h, CONTENT);
+    read_whole(m, h, r.size);
+    h
+}
+
 #[test]
 fn off_by_default_a_texture_let_go_goes_and_nothing_is_found() {
     let m = Model::default();
     assert!(m.kept_stats().is_none());
     let t = tex(1).unwrap();
-    let h = m.hand_out(&range(Kind::Whole, 1, 4096, 1), Some(t.clone()));
-    m.named(h, CONTENT);
-    read_whole(&m, h, 4096);
+    let h = read_named(&m, &range(Kind::Whole, 1, 4096, 1), Some(t.clone()));
     m.take();
     m.release(h);
     assert_eq!(Arc::strong_count(&t), 1, "ours only: let go");
@@ -1148,9 +986,7 @@ fn a_released_whole_texture_is_kept_and_a_handle_of_its_content_shows_it_with_no
         m.hand_out_kept(&r, CONTENT).is_none(),
         "not in the store yet"
     );
-    let h = m.hand_out(&r, Some(t.clone()));
-    m.named(h, CONTENT);
-    read_whole(&m, h, 4096);
+    let h = read_named(&m, &r, Some(t.clone()));
     assert_eq!(names(&m.take()), ["U3:3", "S3@1"]);
     m.release(h);
     let s = m.kept_stats().unwrap();
@@ -1183,10 +1019,7 @@ fn a_released_whole_texture_is_kept_and_a_handle_of_its_content_shows_it_with_no
 #[test]
 fn an_in_place_handle_that_drops_and_grows_again_gets_its_old_texture_back_with_no_copy() {
     let m = kept_model(512);
-    let r = range(Kind::InPlace, 2, 1 << 16, 1);
-    let h = m.hand_out(&r, tex(2));
-    m.named(h, CONTENT);
-    read_whole(&m, h, 1 << 16);
+    let h = read_named(&m, &range(Kind::InPlace, 2, 1 << 16, 1), tex(2));
     m.take();
     m.set_levels(h, 1, tex(1));
     read_whole(&m, h, 1 << 16);
@@ -1214,19 +1047,12 @@ fn a_texture_missing_pieces_never_enters_and_a_handle_released_before_its_found_
     let r = range(Kind::Whole, 1, 4096, 1);
     let h = m.hand_out(&r, tex(4));
     m.named(h, CONTENT);
-    let at = m.read_into(h, 0, 4096) as usize;
-    m.issued(h);
-    let d = m.destination(at, 4096);
-    write(&d);
-    let l = m.landed(d, true).unwrap();
-    m.detiled(l, [(1, 0), (2, 0)], Some(4));
+    read_part(&m, h, 4096, &[(1, 0), (2, 0)], 4);
     assert_eq!(count(&m, Premise::Place), 1);
     m.release(h);
     assert_eq!(m.kept_stats().unwrap().entered, 0, "not whole: not named");
 
-    let h = m.hand_out(&r, tex(5));
-    m.named(h, CONTENT);
-    read_whole(&m, h, 4096);
+    let h = read_named(&m, &r, tex(5));
     m.release(h);
     let h2 = m.hand_out_kept(&r, CONTENT).unwrap();
     assert_eq!(m.kept_stats().unwrap().kept, 0);
@@ -1276,9 +1102,7 @@ fn a_level_change_cannot_be_kept_with_a_partial_source_or_a_missing_new_level() 
 fn two_handles_of_one_content_share_its_texture_and_the_ceiling_lets_the_oldest_go() {
     let m = kept_model(8);
     let r = range(Kind::Whole, 0, 4096, 1);
-    let a = m.hand_out(&r, tex(4));
-    m.named(a, CONTENT);
-    read_whole(&m, a, 4096);
+    let a = read_named(&m, &r, tex(4));
     let b = m.hand_out_kept(&r, CONTENT).expect("shown by a");
     m.issued(b);
     assert_eq!(m.kept_stats().unwrap().from_shown, 1);
@@ -1312,20 +1136,14 @@ fn holding_one_handle_shard_does_not_block_another_shard() {
         handle_shard_of(b),
         "consecutive hand-outs land on distinct handle shards"
     );
-    let (held_tx, held_rx) = mpsc::channel();
-    let (go_tx, go_rx) = mpsc::channel::<()>();
-    let holder = {
-        let m = m.clone();
-        std::thread::spawn(move || {
+    while_held(
+        &m,
+        Duration::from_secs(5),
+        move |m, park| {
             let _g = locked(m.handles.shard(a));
-            held_tx.send(()).expect("the test waits");
-            let _ = go_rx.recv_timeout(Duration::from_secs(30));
-        })
-    };
-    held_rx.recv().expect("holder acquired shard a");
-    {
-        let m = m.clone();
-        within(Duration::from_secs(5), move || {
+            park();
+        },
+        move |m| {
             let at = m.read_into(b, 0, 4096) as usize;
             m.issued(b);
             assert!(m.reads_pending(b));
@@ -1333,13 +1151,10 @@ fn holding_one_handle_shard_does_not_block_another_shard() {
             assert!(!m.reads_pending(b));
             assert_eq!(m.shown(b), Some((0, Arc::new(Tex(2)))));
             m.release(b);
-        });
-    }
-    go_tx.send(()).expect("holder waits");
-    holder.join().expect("holder released");
+        },
+    );
     m.release(a);
-    assert!(m.shelf.is_empty());
-    assert_eq!(m.handles.record_count(), 0);
+    assert_eq!(m.read_bytes(), 0);
 }
 
 #[test]
@@ -1360,37 +1175,28 @@ fn holding_one_buffer_shard_does_not_block_another_shard_or_title_destination() 
     for p in extras {
         land(&m, m.destination(p, 4096), true);
     }
-    let (held_tx, held_rx) = mpsc::channel();
-    let (go_tx, go_rx) = mpsc::channel::<()>();
-    let holder = {
-        let m = m.clone();
-        std::thread::spawn(move || {
+    while_held(
+        &m,
+        Duration::from_secs(5),
+        move |m, park| {
             let _g = locked(m.shelf.shard(a));
-            held_tx.send(()).expect("the test waits");
-            let _ = go_rx.recv_timeout(Duration::from_secs(30));
-        })
-    };
-    held_rx.recv().expect("holder acquired buffer shard a");
-    {
-        let m = m.clone();
-        within(Duration::from_secs(5), move || {
+            park();
+        },
+        move |m| {
             // An address outside the shelf's span never touches any buffer shard.
             assert!(matches!(m.destination(0x1000, 4096), Destination::Title));
             // Exact-start lookup and completion on another buffer shard proceed unblocked.
             let d = m.destination(b, 4096);
             assert!(matches!(d, Destination::Buffer(_)));
             land(&m, d, true);
-        });
-    }
-    go_tx.send(()).expect("holder waits");
-    holder.join().expect("holder released");
+        },
+    );
     m.issued(h1);
     m.issued(h2);
     land(&m, m.destination(a, 4096), true);
     m.release(h1);
     m.release(h2);
-    assert!(m.shelf.is_empty());
-    assert_eq!(m.handles.record_count(), 0);
+    assert_eq!(m.read_bytes(), 0);
 }
 
 #[test]
@@ -1398,9 +1204,7 @@ fn kept_entry_is_published_only_after_its_copy_and_show_ops_are_queued() {
     let m = Arc::new(kept_model(512));
     let t1 = tex(1).unwrap();
     let t2 = tex(2).unwrap();
-    let a = m.hand_out(&range(Kind::InPlace, 3, 4096, 1), Some(t1.clone()));
-    m.named(a, CONTENT);
-    read_whole(&m, a, 4096);
+    let a = read_named(&m, &range(Kind::InPlace, 3, 4096, 1), Some(t1.clone()));
     m.take();
 
     // Grow handle A from level 3 to level 2: completing queues Copy(t1->t2) + Shows(A, t2)
@@ -1412,7 +1216,7 @@ fn kept_entry_is_published_only_after_its_copy_and_show_ops_are_queued() {
 
     // Hold `kept` while A completes: Copy + Shows must reach `ops` before `complete` blocks
     // waiting to enter t2 into `kept`, so no concurrent `hand_out_kept` can observe t2 first.
-    let kept_guard = locked(&m.kept);
+    let kept_guard = locked(m.kept.get().unwrap());
     let completer = {
         let m = m.clone();
         std::thread::spawn(move || m.issued(a))
@@ -1443,8 +1247,7 @@ fn kept_entry_is_published_only_after_its_copy_and_show_ops_are_queued() {
 
     m.release(a);
     m.release(b);
-    assert!(m.shelf.is_empty());
-    assert_eq!(m.handles.record_count(), 0);
+    assert_eq!(m.read_bytes(), 0);
 }
 
 #[test]
@@ -1477,32 +1280,21 @@ fn title_destination_inside_global_span_skips_buffer_shards_whose_span_excludes_
     }
     // `probe` is a live heap allocation strictly inside `[lo+4096, hi)`: inside the shelf's
     // global span, not a buffer or grave, and outside both `lo`'s and `hi`'s per-shard spans.
-    let (held_tx, held_rx) = mpsc::channel();
-    let (go_tx, go_rx) = mpsc::channel::<()>();
-    let holder = {
-        let m = m.clone();
-        std::thread::spawn(move || {
+    while_held(
+        &m,
+        Duration::from_secs(5),
+        move |m, park| {
             let _g = locked(m.shelf.shard(lo));
-            held_tx.send(()).expect("the test waits");
-            let _ = go_rx.recv_timeout(Duration::from_secs(30));
-        })
-    };
-    held_rx.recv().expect("holder acquired shard lo");
-    {
-        let m = m.clone();
-        within(Duration::from_secs(5), move || {
-            assert!(matches!(m.destination(probe, 64), Destination::Title));
-        });
-    }
-    go_tx.send(()).expect("holder waits");
-    holder.join().expect("holder released");
+            park();
+        },
+        move |m| assert!(matches!(m.destination(probe, 64), Destination::Title)),
+    );
     drop(dummies);
     m.issued(h1);
     land(&m, m.destination(lo, 4096), true);
     land(&m, m.destination(hi, 4096), true);
     m.release(h1);
-    assert!(m.shelf.is_empty());
-    assert_eq!(m.handles.record_count(), 0);
+    assert_eq!(m.read_bytes(), 0);
 }
 
 #[test]

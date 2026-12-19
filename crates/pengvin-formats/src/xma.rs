@@ -375,22 +375,9 @@ fn log2(v: usize) -> u32 {
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
     let m = n / 2;
-    let built;
-    let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
-        Some(r) if r.pre_re.len() == m => r,
-        _ => {
-            built = Rotations::new(n);
-            &built
-        }
-    };
-    let mut stack = [0f64; FRAME_SAMPLES];
-    let mut heap = Vec::new();
-    let (re, im) = if m <= stack.len() / 2 {
-        stack.split_at_mut(m)
-    } else {
-        heap.resize(2 * m, 0f64);
-        heap.split_at_mut(m)
-    };
+    let rotations = &rotations()[log2(n) as usize - 7];
+    let mut buffer = [0f64; FRAME_SAMPLES];
+    let (re, im) = buffer.split_at_mut(m);
     let im = &mut im[..m];
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.
@@ -534,13 +521,7 @@ fn butterfly_block(
 
 fn rotations() -> &'static [Rotations; 3] {
     static ROTATIONS: OnceLock<[Rotations; 3]> = OnceLock::new();
-    ROTATIONS.get_or_init(|| {
-        [
-            Rotations::new(128),
-            Rotations::new(256),
-            Rotations::new(512),
-        ]
-    })
+    ROTATIONS.get_or_init(|| [128, 256, 512].map(Rotations::new))
 }
 
 fn sine_window(n: usize) -> Vec<f32> {
@@ -1257,7 +1238,7 @@ fn quantizer(exp: i32) -> f32 {
 
 fn windows() -> &'static [Vec<f32>; 3] {
     static WINDOWS: OnceLock<[Vec<f32>; 3]> = OnceLock::new();
-    WINDOWS.get_or_init(|| [sine_window(128), sine_window(256), sine_window(512)])
+    WINDOWS.get_or_init(|| [128, 256, 512].map(sine_window))
 }
 
 /// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds

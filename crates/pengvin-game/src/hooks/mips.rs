@@ -1,4 +1,4 @@
-use super::{Check, Checks, Function};
+use super::{CallSite, Check, Entries, Function, checks};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Mips {
@@ -38,29 +38,6 @@ pub struct Mips {
     pub globals: MipsGlobals,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct CallSite {
-    pub rva: usize,
-    pub bytes: &'static [u8; 5],
-}
-
-impl CallSite {
-    pub fn target(&self) -> usize {
-        let displacement =
-            i32::from_le_bytes([self.bytes[1], self.bytes[2], self.bytes[3], self.bytes[4]]);
-        (self.rva + self.bytes.len()).wrapping_add_signed(displacement as isize)
-    }
-
-    pub(crate) fn push(&self, group: &'static str, entry: &str, out: &mut Vec<Check>) {
-        out.push(Check {
-            group,
-            entry: entry.to_owned(),
-            rva: self.rva,
-            expect: self.bytes,
-        });
-    }
-}
-
 /// A CPU sampler view's fill: the function, the view it fills (by offset in
 /// the image: +8 the texels' address, +16 width | height << 32, +24 the
 /// layout object), where it finds its texture, and which entry of
@@ -71,6 +48,18 @@ pub struct ViewFill {
     pub view: usize,
     pub texture: ViewTexture,
     pub layout: ViewLayout,
+}
+
+impl Entries for ViewFill {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
+        let Self {
+            function,
+            view: _,
+            texture: _,
+            layout: _,
+        } = self;
+        function.entries(group, name, out);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,59 +204,8 @@ pub struct MipsGlobals {
     pub request_rows: usize,
 }
 
-impl Checks for Mips {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        let Self {
-            residency_update,
-            release_levels,
-            release_ready,
-            drop_ready,
-            swap_in,
-            slot_free_memory,
-            gpu_address,
-            write_view,
-            rewrite_view,
-            readback_once,
-            init_loaded,
-            release,
-            fills,
-            bc_level0,
-            wind_levels,
-            rows_from_memory,
-            top_detail,
-            mip_ready,
-            ramp_address,
-            ramp_layout,
-            calls: _,
-            globals: _,
-        } = self;
-        residency_update.push(group, "residency_update", out);
-        release_levels.push(group, "release_levels", out);
-        release_ready.push(group, "release_ready", out);
-        drop_ready.push(group, "drop_ready", out);
-        swap_in.push(group, "swap_in", out);
-        slot_free_memory.push(group, "slot_free_memory", out);
-        gpu_address.push(group, "gpu_address", out);
-        write_view.push(group, "write_view", out);
-        rewrite_view.push(group, "rewrite_view", out);
-        readback_once.push(group, "readback_once", out);
-        init_loaded.push(group, "init_loaded", out);
-        release.push(group, "release", out);
-        for (i, f) in fills.iter().enumerate() {
-            let ViewFill {
-                function,
-                view: _,
-                texture: _,
-                layout: _,
-            } = f;
-            function.push(group, &format!("fills[{i}]"), out);
-        }
-        bc_level0.push(group, "bc_level0", out);
-        wind_levels.push(group, "wind_levels", out);
-        rows_from_memory.push(group, "rows_from_memory", out);
-        top_detail.push(group, "top_detail", out);
-        mip_ready.push(group, "mip_ready", out);
-        ramp_address.push(group, "ramp_address", out);
-        ramp_layout.push(group, "ramp_layout", out);
-    }
-}
+checks! { Mips {
+    residency_update, release_levels, release_ready, drop_ready, swap_in, slot_free_memory,
+    gpu_address, write_view, rewrite_view, readback_once, init_loaded, release, fills, bc_level0,
+    wind_levels, rows_from_memory, top_detail, mip_ready, ramp_address, ramp_layout,
+} ignoring { calls, globals } }

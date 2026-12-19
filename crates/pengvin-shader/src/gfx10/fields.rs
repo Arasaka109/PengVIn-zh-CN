@@ -30,8 +30,38 @@ pub enum Operand {
 }
 
 pub const NULL: u8 = 125;
-const VCC: u8 = 106;
-const EXEC: u8 = 126;
+pub const VCC: u8 = 106;
+pub const M0: u8 = 124;
+pub const EXEC: u8 = 126;
+
+impl Operand {
+    pub(crate) fn vgpr(self) -> Option<u8> {
+        match self {
+            Operand::Vector { reg, .. } => Some(reg),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn inline(code: u8, bits: u32) -> Option<u64> {
+    const FLOATS: [f64; 8] = [0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0];
+    const HALVES: [u64; 9] =
+        [0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118];
+    let n = || match code {
+        128..=192 => i64::from(code) - 128,
+        _ => 192 - i64::from(code),
+    };
+    Some(match (code, bits) {
+        (128..=208, 64) => n() as u64,
+        (128..=208, _) => u64::from(n() as u32),
+        (240..=248, 16) => HALVES[usize::from(code - 240)],
+        (248, 64) => 0x3fc4_5f30_6dc9_c882,
+        (248, _) => 0x3E22_F983,
+        (240..=247, 64) => FLOATS[usize::from(code - 240)].to_bits(),
+        (240..=247, _) => u64::from((FLOATS[usize::from(code - 240)] as f32).to_bits()),
+        _ => return None,
+    })
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cache {
@@ -90,6 +120,7 @@ pub enum Fields {
         cache: Cache,
     },
     Image {
+        op: ImageOp,
         data: Operand,
         addr: Vec<Operand>,
         rsrc: Operand,
@@ -172,7 +203,37 @@ pub enum Dpp {
     Lanes { sel: u32, fi: bool },
 }
 
+impl Dpp {
+    fn row(ext: u32) -> Self {
+        Self::Row {
+            ctrl: (ext >> 8 & 0x1FF) as u16,
+            row_mask: (ext >> 28) as u8,
+            bank_mask: (ext >> 24 & 0xF) as u8,
+            bound_ctrl: ext >> 19 & 1 == 1,
+            fi: ext >> 18 & 1 == 1,
+        }
+    }
+
+    pub(crate) fn wave_step(self) -> Option<(i32, bool)> {
+        let Self::Row { ctrl, .. } = self else { return None };
+        match ctrl {
+            0x130 => Some((1, false)),
+            0x134 => Some((1, true)),
+            0x138 => Some((-1, false)),
+            0x13C => Some((-1, true)),
+            _ => None,
+        }
+    }
+}
+
 impl Instruction {
+    pub(crate) fn shifts_wave(&self) -> bool {
+        matches!(self.encoding, Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc)
+            && self.words.get(1).is_some_and(|&ext| {
+                self.words[0] & 0x1ff == 0xfa && Dpp::row(ext).wave_step().is_some()
+            })
+    }
+
     pub fn may_write_scalar(&self) -> bool {
         let name = self.name().unwrap_or("");
         match self.encoding {
@@ -360,7 +421,8 @@ impl Instruction {
                     bit(w1, 31),
                 );
                 let (r128, tfe, lwe) = (bit(w0, 15), bit(w0, 16), bit(w0, 17));
-                let mut data = if name.starts_with("image_gather4") {
+                let op = ImageOp::decode(name);
+                let mut data = if op.gather() {
                     4
                 } else {
                     dmask.count_ones().max(1) as u8
@@ -368,7 +430,7 @@ impl Instruction {
                 if d16 {
                     data = data.div_ceil(2);
                 }
-                let count = image_addr_dwords(name, dim, a16);
+                let count = op.address_words(dim, a16);
                 let addr = if w0 >> 1 & 3 == 0 {
                     vec![vector(w1 & 0xFF, count)]
                 } else {
@@ -381,14 +443,12 @@ impl Instruction {
                         })
                         .collect()
                 };
-                let sampled = ["image_sample", "image_gather4", "image_get_lod"]
-                    .iter()
-                    .any(|p| name.starts_with(p));
                 Fields::Image {
+                    op,
                     data: vector(w1 >> 8 & 0xFF, data + u8::from(tfe || lwe)),
                     addr,
                     rsrc: scalar(((w1 >> 16 & 0x1F) << 2) as u8, if r128 { 4 } else { 8 }),
-                    sampler: sampled.then(|| scalar(((w1 >> 21 & 0x1F) << 2) as u8, 4)),
+                    sampler: op.sampled().then(|| scalar(((w1 >> 21 & 0x1F) << 2) as u8, 4)),
                     dmask,
                     dim,
                     unorm: bit(w0, 12),
@@ -505,13 +565,7 @@ impl Instruction {
                         src0 = 256 + (ext & 0xFF);
                         v.neg = (ext >> 20 & 1 | ext >> 21 & 2) as u8;
                         v.abs = (ext >> 21 & 1 | ext >> 22 & 2) as u8;
-                        v.dpp = Some(Dpp::Row {
-                            ctrl: (ext >> 8 & 0x1FF) as u16,
-                            row_mask: (ext >> 28) as u8,
-                            bank_mask: (ext >> 24 & 0xF) as u8,
-                            bound_ctrl: ext >> 19 & 1 == 1,
-                            fi: ext >> 18 & 1 == 1,
-                        });
+                        v.dpp = Some(Dpp::row(ext));
                     }
                     0xE9 | 0xEA => {
                         v.dpp = Some(Dpp::Lanes {
@@ -764,8 +818,7 @@ fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
     }
 }
 
-
-fn data_dwords(name: &str) -> u8 {
+pub(super) fn data_dwords(name: &str) -> u8 {
     let mut n: u8 = 1;
     for token in name.split('_') {
         n = match token {
@@ -794,52 +847,108 @@ fn data_dwords(name: &str) -> u8 {
 /// `dir.c | inv.c << 16` per component is GFX11's NSA form, not this one.
 pub(crate) const BVH_A16_HALVES: [(usize, u32); 6] = [(0, 0), (0, 16), (1, 0), (1, 16), (2, 0), (2, 16)];
 
-fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
-    // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
-    // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
-    const DIMS: [(u8, u8); 8] = [
-        (1, 1),
-        (2, 2),
-        (3, 3),
-        (3, 2),
-        (2, 1),
-        (3, 2),
-        (3, 2),
-        (4, 2),
-    ];
-    let (coords, grads) = DIMS[usize::from(dim & 7)];
-    match name {
-        "image_bvh_intersect_ray" => return if a16 { 8 } else { 11 },
-        "image_bvh64_intersect_ray" => return if a16 { 9 } else { 12 },
-        "image_get_resinfo" => return 1,
-        _ => {}
-    }
-    let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
-    // `_g16`: the derivatives are 16-bit, two to a dword per direction, the coordinates still 32-bit.
-    let mut g16 = a16;
-    if let Some(rest) = name
-        .strip_prefix("image_sample")
-        .or_else(|| name.strip_prefix("image_gather4"))
-    {
-        for token in rest.split('_') {
-            match token {
-                "o" | "b" | "c" => whole += 1,
-                "d" | "cd" => derivs = grads,
-                "l" | "cl" => packed += 1,
-                "g16" => g16 = true,
-                _ => {}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lod {
+    #[default]
+    Implicit,
+    Bias,
+    Gradients,
+    Level,
+    Zero,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub gather: bool,
+    pub shadow: bool,
+    pub offset: bool,
+    pub clamp: bool,
+    pub g16: bool,
+    pub lod: Lod,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageOp {
+    Sample(Filter),
+    QueryLod,
+    Size,
+    Load { mip: bool },
+    Store { mip: bool },
+    Atomic,
+    Ray { wide: bool },
+    Other,
+}
+
+pub(crate) fn image_dimensions(dim: u8) -> (usize, usize) {
+    [(1, 1), (2, 2), (3, 3), (3, 2), (2, 1), (3, 2), (3, 2), (4, 2)][usize::from(dim & 7)]
+}
+
+impl ImageOp {
+    pub(crate) fn decode(name: &str) -> Self {
+        match name {
+            "image_get_lod" => Self::QueryLod,
+            "image_get_resinfo" => Self::Size,
+            "image_bvh_intersect_ray" => Self::Ray { wide: false },
+            "image_bvh64_intersect_ray" => Self::Ray { wide: true },
+            _ if name.starts_with("image_load") => Self::Load { mip: name.contains("_mip") },
+            _ if name.starts_with("image_store") => Self::Store { mip: name.contains("_mip") },
+            _ if name.starts_with("image_atomic_") => Self::Atomic,
+            _ => {
+                let mut tokens = name.split('_');
+                let (Some("image"), Some(kind @ ("sample" | "gather4"))) = (tokens.next(), tokens.next()) else {
+                    return Self::Other;
+                };
+                let mut f = Filter { gather: kind == "gather4", ..Filter::default() };
+                for token in tokens {
+                    match token {
+                        "o" => f.offset = true,
+                        "c" => f.shadow = true,
+                        "cl" => f.clamp = true,
+                        "g16" => f.g16 = true,
+                        "d" | "cd" => f.lod = Lod::Gradients,
+                        "l" => f.lod = Lod::Level,
+                        "lz" => f.lod = Lod::Zero,
+                        "b" => f.lod = Lod::Bias,
+                        _ => return Self::Other,
+                    }
+                }
+                Self::Sample(f)
             }
         }
-    } else if name.contains("_mip") {
-        packed += 1;
     }
-    let derivs = if g16 { 2 * derivs.div_ceil(2) } else { 2 * derivs };
-    whole + derivs + if a16 { packed.div_ceil(2) } else { packed }
+
+    pub(crate) fn sampled(self) -> bool {
+        matches!(self, Self::QueryLod | Self::Sample(_))
+    }
+
+    pub(crate) fn gather(self) -> bool {
+        matches!(self, Self::Sample(Filter { gather: true, .. }))
+    }
+
+    pub(crate) fn implicit_lod(self) -> bool {
+        matches!(self, Self::QueryLod | Self::Sample(Filter { lod: Lod::Implicit | Lod::Bias, .. }))
+    }
+
+    fn address_words(self, dim: u8, a16: bool) -> u8 {
+        let (coords, grads) = image_dimensions(dim);
+        let words = |n: usize, halves| (if halves { n.div_ceil(2) } else { n }) as u8;
+        match self {
+            Self::Ray { wide } => (if a16 { 8 } else { 11 }) + u8::from(wide),
+            Self::Size => 1,
+            Self::Sample(f) => {
+                let extra = u8::from(f.offset) + u8::from(f.shadow) + u8::from(f.lod == Lod::Bias);
+                let derivs = if f.lod == Lod::Gradients { 2 * words(grads, a16 || f.g16) } else { 0 };
+                extra + derivs + words(coords + usize::from(f.clamp || f.lod == Lod::Level), a16)
+            }
+            Self::Load { mip } | Self::Store { mip } => words(coords + usize::from(mip), a16),
+            _ => words(coords, a16),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::image_addr_dwords;
+    use super::ImageOp;
 
     #[test]
     fn g16_samples_pack_their_derivatives_two_to_a_dword_and_keep_whole_coordinates() {
@@ -855,7 +964,7 @@ mod tests {
             ("image_sample_l", 1, false, 3),
         ];
         for (name, dim, a16, want) in cases {
-            assert_eq!(image_addr_dwords(name, dim, a16), want, "{name} dim {dim} a16 {a16}");
+            assert_eq!(ImageOp::decode(name).address_words(dim, a16), want, "{name} dim {dim} a16 {a16}");
         }
     }
 }

@@ -1,6 +1,5 @@
 use super::*;
 use crate::root_signature::{ParsedParam, parse_dxbc_rts0};
-use sha2::{Digest, Sha256};
 
 pub const ARCHIVE: &str = "xefg-vulkan.bin";
 pub const ARCHIVE_SHA: &str = "daee2cdffd826c2d6158c2104a49228e8e28d246cc1e9c0d7c5c06827da21963";
@@ -27,11 +26,11 @@ pub(super) fn library() -> Option<&'static Library> {
 }
 
 pub fn verify_dll(image: &[u8]) -> bool {
-    format!("{:x}", Sha256::digest(image)) == DLL_SHA
+    sha256(image) == DLL_SHA
 }
 
 pub fn extract(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    if format!("{:x}", Sha256::digest(bytes)) != PACKAGE_SHA {
+    if sha256(bytes) != PACKAGE_SHA {
         return Err("XeFG: unsupported shader package".into());
     }
     const TABLE: usize = 0x54da90;
@@ -58,7 +57,7 @@ pub fn extract(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// # Safety
 /// `base` is the mapped base of the XeFG library the archive was made for, and stays mapped for the rest of the process.
 pub unsafe fn install(base: usize, mut bytes: &[u8]) -> Result<(), String> {
-    if format!("{:x}", Sha256::digest(bytes)) != ARCHIVE_SHA || base == 0 {
+    if sha256(bytes) != ARCHIVE_SHA || base == 0 {
         return Err("XeFG: unsupported Vulkan program archive".into());
     }
     let mut programs = BTreeMap::new();
@@ -115,7 +114,7 @@ impl Kernel {
     pub fn new(blob: &[u8]) -> Option<Self> {
         let program = library()?
             .programs
-            .get(&format!("{:x}", Sha256::digest(blob)))?;
+            .get(&sha256(blob))?;
         let signature = parse_dxbc_rts0(blob)?;
         let mut arrays = std::collections::BTreeSet::new();
         let mut bindings = BTreeMap::new();

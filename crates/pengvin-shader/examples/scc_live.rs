@@ -124,12 +124,7 @@ fn main() {
         || (1..=4).map(|n| format!("s_lshl{n}_add_u32")).collect(),
         |list| list.split(',').map(str::to_owned).collect(),
     );
-    let mut psos: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    psos.sort();
+    let psos = corpus::psos(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let (mut stages, mut failed, mut with_use, mut uses, mut dead) = (0, 0, 0, 0, 0);
     let mut programs = std::collections::BTreeSet::new();
     let mut by_stage: BTreeMap<String, usize> = BTreeMap::new();

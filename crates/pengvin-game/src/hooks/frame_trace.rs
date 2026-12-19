@@ -1,4 +1,5 @@
-use super::{Check, Checks, Function};
+use super::Function;
+use super::checks;
 
 #[derive(Debug, Clone, Copy)]
 pub struct FrameTrace {
@@ -8,9 +9,4 @@ pub struct FrameTrace {
     pub mark: Function,
 }
 
-impl Checks for FrameTrace {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        let Self { mark } = self;
-        mark.push(group, "mark", out);
-    }
-}
+checks! { FrameTrace { mark } }

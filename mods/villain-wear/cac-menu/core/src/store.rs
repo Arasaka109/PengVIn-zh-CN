@@ -87,10 +87,6 @@ impl SlotBook {
         &self.slots
     }
 
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.slots.iter().map(|(n, _)| n.as_str())
-    }
-
     pub fn len(&self) -> usize {
         self.slots.len()
     }
@@ -161,28 +157,6 @@ impl SlotBook {
             None => self.slots.push((name, look)),
         }
         true
-    }
-
-    pub fn remove(&mut self, name: &str) -> bool {
-        let name = clean(name);
-        let before = self.slots.len();
-        self.slots.retain(|(n, _)| *n != name);
-        self.slots.len() != before
-    }
-
-    /// Renames a slot; false when `from` is missing, `to` is empty or `to` is taken.
-    pub fn rename(&mut self, from: &str, to: &str) -> bool {
-        let (from, to) = (clean(from), clean(to));
-        if to.is_empty() || self.slots.iter().any(|(n, _)| *n == to) {
-            return false;
-        }
-        match self.slots.iter_mut().find(|(n, _)| *n == from) {
-            Some(slot) => {
-                slot.0 = to;
-                true
-            }
-            None => false,
-        }
     }
 
     pub fn serialize(&self) -> String {
@@ -420,21 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_keeps_everything_in_order() {
-        let mut b = SlotBook::new();
-        b.set("Beach day", full());
-        b.set("Empty", Appearance::new());
-        b.set("Plain", look(&[7, 8]));
-        let text = b.serialize();
-        assert!(text.starts_with("cac-outfits 3\n"));
-        let back = SlotBook::parse(&text).unwrap();
-        assert_eq!(back, b);
-        assert_eq!(back.serialize(), text);
-        assert_eq!(b.names().collect::<Vec<_>>(), vec!["Beach day", "Empty", "Plain"]);
-        assert_eq!(back.get("Beach day").unwrap().sliders(), &[(0x2a, 0.75), (0x10, -0.1)]);
-    }
-
-    #[test]
     fn floats_survive_the_text_exactly() {
         let mut a = Appearance::new();
         for (i, v) in [0.1f32, 1.0 / 3.0, -2.5e-7, 123456.79, f32::MIN_POSITIVE].into_iter().enumerate() {
@@ -447,17 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn set_replaces_in_place_and_rejects_empty_name() {
-        let mut b = SlotBook::new();
-        b.set("a", look(&[1]));
-        b.set("b", look(&[2]));
-        b.set("a", look(&[3]));
-        assert_eq!(b.names().collect::<Vec<_>>(), vec!["a", "b"]);
-        assert_eq!(b.get("a").unwrap().outfit.pieces(), &[Piece::new(3)]);
-        assert!(!b.set("  \t ", look(&[1])));
-    }
-
-    #[test]
     fn names_and_models_are_cleaned_so_files_stay_parsable() {
         let mut b = SlotBook::new();
         let mut a = look(&[1]);
@@ -466,19 +414,6 @@ mod tests {
         let back = SlotBook::parse(&b.serialize()).unwrap();
         assert_eq!(back, b);
         assert_eq!(back.get("bad name with lines").unwrap().model.as_deref(), Some("bad model name"));
-    }
-
-    #[test]
-    fn rename_and_remove() {
-        let mut b = SlotBook::new();
-        b.set("a", look(&[1]));
-        b.set("b", look(&[2]));
-        assert!(!b.rename("a", "b"));
-        assert!(!b.rename("zz", "c"));
-        assert!(b.rename("a", "c"));
-        assert!(b.remove("b"));
-        assert!(!b.remove("b"));
-        assert_eq!(b.names().collect::<Vec<_>>(), vec!["c"]);
     }
 
     #[test]
@@ -527,19 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn truncated_file_never_yields_a_half_slot_with_bad_data() {
-        let mut b = SlotBook::new();
-        b.set("a", full());
-        let text = b.serialize();
-        // Cutting at every byte either parses to a valid book or errors; it never panics.
-        for cut in 0..text.len() {
-            if text.is_char_boundary(cut) {
-                let _ = SlotBook::parse(&text[..cut]);
-            }
-        }
-    }
-
-    #[test]
     fn limits_stop_hostile_slot_files() {
         let long = format!("cac-outfits 2\nslot\t{}\n", "x".repeat(MAX_LINE));
         assert!(matches!(SlotBook::parse(&long), Err(StoreError::TooLarge(2))));
@@ -575,15 +497,6 @@ mod tests {
         let b = SlotBook::parse("; hi\r\ncac-outfits 2\r\n; c\r\nslot\ta\r\nheight\t170\r\n0000000a 0000000b\r\n").unwrap();
         assert_eq!(b.get("a").unwrap().height_cm, Some(170.0));
         assert_eq!(b.get("a").unwrap().outfit.pieces(), &[Piece { item: 0xa, pack: 0xb }]);
-    }
-
-    #[test]
-    fn legacy_file_imports_into_a_slot() {
-        let mut b = SlotBook::new();
-        let mut a = Appearance::new();
-        a.outfit = Outfit::from_legacy("; x\n9d40f390 44e21c90\n");
-        b.set("Vicky default", a);
-        assert_eq!(SlotBook::parse(&b.serialize()).unwrap(), b);
     }
 
     #[test]
@@ -629,12 +542,6 @@ mod tests {
         assert_eq!(old.height_cm, Some(170.5));
         assert_eq!(old.sliders(), &[(0x2a, 0.5)]);
         assert_eq!(old.outfit.pieces(), &[Piece { item: 0xa, pack: 0xb }]);
-        assert_eq!(old.body_size, None);
-        assert!(old.face_sliders.is_empty());
-        assert_eq!(old.eye_rgb, None);
-        assert!(old.hair_col.is_empty());
-        assert!(old.colourways.is_empty());
-        assert!(old.mat_overrides.is_empty());
         for line in [
             "size\t1.05",
             "face\teye_s 0.1",

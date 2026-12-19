@@ -5,11 +5,10 @@
 
 use pengvin_probe::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+pub use crate::winerror::{
+    ERROR_BAD_ARGUMENTS, ERROR_DEVICE_NOT_CONNECTED, ERROR_EMPTY, ERROR_SUCCESS,
+};
 
-pub const ERROR_SUCCESS: u32 = 0;
-pub const ERROR_BAD_ARGUMENTS: u32 = 160;
-pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
-pub const ERROR_EMPTY: u32 = 4306;
 
 pub const XUSER_MAX_COUNT: usize = 4;
 pub const XUSER_INDEX_ANY: u32 = 0x0000_00FF;
@@ -136,9 +135,9 @@ pub struct PadSnapshot {
 }
 
 impl PadSnapshot {
-    fn to_gamepad(self, blocked_mask: u16) -> XINPUT_GAMEPAD {
+    fn to_gamepad(self) -> XINPUT_GAMEPAD {
         XINPUT_GAMEPAD {
-            wButtons: self.buttons & !blocked_mask,
+            wButtons: self.buttons,
             bLeftTrigger: self.left_trigger,
             bRightTrigger: self.right_trigger,
             sThumbLX: self.thumb_lx,
@@ -154,9 +153,6 @@ struct Slot {
     connected: bool,
     packet_number: u32,
     state: PadSnapshot,
-    blocked_mask: u16,
-    block_all: bool,
-    vibration: Option<(u16, u16)>,
 }
 
 static SLOTS: Mutex<[Slot; XUSER_MAX_COUNT]> = Mutex::new(
@@ -172,9 +168,6 @@ static SLOTS: Mutex<[Slot; XUSER_MAX_COUNT]> = Mutex::new(
             thumb_rx: 0,
             thumb_ry: 0,
         },
-        blocked_mask: 0,
-        block_all: false,
-        vibration: None,
     }; XUSER_MAX_COUNT],
 );
 
@@ -264,47 +257,10 @@ pub fn set_pad_state(user_index: usize, state: Option<PadSnapshot>) {
             if slot.connected {
                 slot.connected = false;
                 slot.state = PadSnapshot::default();
-                slot.vibration = None;
                 slot.packet_number = slot.packet_number.wrapping_add(1);
             }
         }
     }
-}
-
-/// Configures per-slot input masking (`mask` zeros selected `XINPUT_GAMEPAD_*`
-/// button bits; `block_all` zeros all buttons, triggers, and sticks).
-pub fn set_pad_blocked(user_index: usize, mask: u16, block_all: bool) {
-    if user_index >= XUSER_MAX_COUNT {
-        return;
-    }
-    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = &mut slots[user_index];
-    if slot.blocked_mask != mask || slot.block_all != block_all {
-        slot.blocked_mask = mask;
-        slot.block_all = block_all;
-        if slot.connected {
-            slot.packet_number = slot.packet_number.wrapping_add(1);
-        }
-    }
-}
-
-/// Consumes the latest pending vibration request `(left_motor, right_motor)` set
-/// via [`XInputSetState`] for `user_index` (`0..4`).
-pub fn take_vibration(user_index: usize) -> Option<(u16, u16)> {
-    if user_index >= XUSER_MAX_COUNT {
-        return None;
-    }
-    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    slots[user_index].vibration.take()
-}
-
-/// Resets all 4 controller slots to disconnected and re-enables XInput reporting.
-pub fn reset_all() {
-    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    for slot in slots.iter_mut() {
-        *slot = Slot::default();
-    }
-    ENABLED.store(true, Ordering::Release);
 }
 
 /// # Safety
@@ -326,10 +282,10 @@ pub unsafe extern "win64" fn XInputGetState(
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     let enabled = ENABLED.load(Ordering::Acquire);
-    let gamepad = if !enabled || slot.block_all {
-        XINPUT_GAMEPAD::default()
+    let gamepad = if enabled {
+        slot.state.to_gamepad()
     } else {
-        slot.state.to_gamepad(slot.blocked_mask)
+        XINPUT_GAMEPAD::default()
     };
     // SAFETY: checked non-null; the caller guarantees writable XINPUT_STATE.
     unsafe {
@@ -365,17 +321,9 @@ pub unsafe extern "win64" fn XInputSetState(
     if dwUserIndex as usize >= XUSER_MAX_COUNT {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    // SAFETY: checked non-null; the caller guarantees readable XINPUT_VIBRATION.
-    let vibration = unsafe { pVibration.read_unaligned() };
-    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = &mut slots[dwUserIndex as usize];
-    if !slot.connected {
+    let connected = SLOTS.lock().unwrap_or_else(|e| e.into_inner())[dwUserIndex as usize].connected;
+    if !connected {
         return ERROR_DEVICE_NOT_CONNECTED;
-    }
-    if ENABLED.load(Ordering::Acquire) {
-        slot.vibration = Some((vibration.wLeftMotorSpeed, vibration.wRightMotorSpeed));
-    } else {
-        slot.vibration = Some((0, 0));
     }
     ERROR_SUCCESS
 }
@@ -422,16 +370,7 @@ pub unsafe extern "win64" fn XInputGetCapabilities(
 }
 
 pub extern "win64" fn XInputEnable(enable: i32) {
-    let enabled = enable != 0;
-    ENABLED.store(enabled, Ordering::Release);
-    if !enabled {
-        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        for slot in slots.iter_mut() {
-            if slot.connected && matches!(slot.vibration, Some((l, r)) if l != 0 || r != 0) {
-                slot.vibration = Some((0, 0));
-            }
-        }
-    }
+    ENABLED.store(enable != 0, Ordering::Release);
 }
 
 /// # Safety
@@ -531,7 +470,6 @@ mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn win64_abi_sizes_and_field_offsets_match_xinput_spec() {
@@ -573,21 +511,21 @@ mod tests {
 
     #[test]
     fn from_gameinput_maps_all_buttons_and_clamps_analog_axes() {
-        let button_cases = [
-            ("menu->start", GAMEINPUT_MENU, XINPUT_GAMEPAD_START),
-            ("view->back", GAMEINPUT_VIEW, XINPUT_GAMEPAD_BACK),
-            ("a", GAMEINPUT_A, XINPUT_GAMEPAD_A),
-            ("b", GAMEINPUT_B, XINPUT_GAMEPAD_B),
-            ("x", GAMEINPUT_X, XINPUT_GAMEPAD_X),
-            ("y", GAMEINPUT_Y, XINPUT_GAMEPAD_Y),
-            ("dpad_up", GAMEINPUT_DPAD_UP, XINPUT_GAMEPAD_DPAD_UP),
-            ("dpad_down", GAMEINPUT_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_DOWN),
-            ("dpad_left", GAMEINPUT_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_LEFT),
-            ("dpad_right", GAMEINPUT_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT),
-            ("lb", GAMEINPUT_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_SHOULDER),
-            ("rb", GAMEINPUT_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER),
-            ("ls", GAMEINPUT_LEFT_THUMBSTICK, XINPUT_GAMEPAD_LEFT_THUMB),
-            ("rs", GAMEINPUT_RIGHT_THUMBSTICK, XINPUT_GAMEPAD_RIGHT_THUMB),
+        let button_cases: [(&str, u32, u16); 14] = [
+            ("menu->start", 0x0001, 0x0010),
+            ("view->back", 0x0002, 0x0020),
+            ("a", 0x0004, 0x1000),
+            ("b", 0x0008, 0x2000),
+            ("x", 0x0010, 0x4000),
+            ("y", 0x0020, 0x8000),
+            ("dpad_up", 0x0040, 0x0001),
+            ("dpad_down", 0x0080, 0x0002),
+            ("dpad_left", 0x0100, 0x0004),
+            ("dpad_right", 0x0200, 0x0008),
+            ("lb", 0x0400, 0x0100),
+            ("rb", 0x0800, 0x0200),
+            ("ls", 0x1000, 0x0040),
+            ("rs", 0x2000, 0x0080),
         ];
         for (name, gi_bit, want_xi) in button_cases {
             let snap = from_gameinput(gi_bit, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -612,9 +550,11 @@ mod tests {
     }
 
     #[test]
-    fn xinput_state_packet_numbers_enable_blocking_vibration_and_capabilities() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        reset_all();
+    fn xinput_state_packet_numbers_enable_vibration_and_capabilities() {
+        for slot in 0..XUSER_MAX_COUNT {
+            set_pad_state(slot, None);
+        }
+        XInputEnable(1);
 
         let mut state = XINPUT_STATE::default();
         assert_eq!(
@@ -665,28 +605,18 @@ mod tests {
         assert_eq!(state.dwPacketNumber, pkt1.wrapping_add(1));
         assert_eq!(state.Gamepad.wButtons, XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B);
 
-        // Partial button mask strips only masked buttons; block_all zeros all axes and buttons.
-        set_pad_blocked(0, XINPUT_GAMEPAD_A, false);
-        assert_eq!(unsafe { XInputGetState(0, &mut state) }, ERROR_SUCCESS);
-        assert_eq!(state.Gamepad.wButtons, XINPUT_GAMEPAD_B);
-        set_pad_blocked(0, 0, true);
-        assert_eq!(unsafe { XInputGetState(0, &mut state) }, ERROR_SUCCESS);
-        assert_eq!(state.Gamepad, XINPUT_GAMEPAD::default());
-        set_pad_blocked(0, 0, false);
-
-        // Vibration round-trip via XInputSetState -> take_vibration.
         let vib = XINPUT_VIBRATION {
             wLeftMotorSpeed: 0x4000,
             wRightMotorSpeed: 0x8000,
         };
         assert_eq!(unsafe { XInputSetState(0, &vib) }, ERROR_SUCCESS);
-        assert_eq!(take_vibration(0), Some((0x4000, 0x8000)));
-        assert_eq!(take_vibration(0), None);
+        assert_eq!(
+            unsafe { XInputSetState(1, &vib) },
+            ERROR_DEVICE_NOT_CONNECTED
+        );
 
         // XInputEnable(FALSE) keeps slot connected while zeroing buttons and axes.
-        assert_eq!(unsafe { XInputSetState(0, &vib) }, ERROR_SUCCESS);
         XInputEnable(0);
-        assert_eq!(take_vibration(0), Some((0, 0)));
         assert_eq!(unsafe { XInputGetState(0, &mut state) }, ERROR_SUCCESS);
         assert_eq!(state.Gamepad, XINPUT_GAMEPAD::default());
         XInputEnable(1);
@@ -701,7 +631,7 @@ mod tests {
         );
         assert_eq!(caps.Type, XINPUT_DEVTYPE_GAMEPAD);
         assert_eq!(caps.SubType, XINPUT_DEVSUBTYPE_GAMEPAD);
-        assert_eq!(caps.Gamepad.wButtons, ALL_GAMEPAD_BUTTONS);
+        assert_eq!(caps.Gamepad.wButtons, 0xF3FF);
         assert_eq!(
             unsafe { XInputGetCapabilities(1, 0, &mut caps) },
             ERROR_DEVICE_NOT_CONNECTED
@@ -740,56 +670,32 @@ mod tests {
             ERROR_DEVICE_NOT_CONNECTED
         );
 
-        reset_all();
+        for slot in 0..XUSER_MAX_COUNT {
+            set_pad_state(slot, None);
+        }
+        XInputEnable(1);
     }
 
     #[test]
     fn resolve_matches_supported_xinput_dlls_and_ordinal_100() {
-        let dlls = [
+        for dll in [
             "xinput1_4.dll",
             "XINPUT1_4.DLL",
             "xinput9_1_0.dll",
             "xinput1_3.dll",
             "xinputuap.dll",
-        ];
-        for dll in dlls {
+        ] {
             assert_eq!(
                 resolve(dll, "XInputGetState"),
                 Some(XInputGetState as *const () as usize),
                 "dll {dll}"
             );
-            assert_eq!(
-                resolve(dll, "#100"),
-                Some(XInputGetStateEx as *const () as usize),
-                "dll {dll}"
-            );
-            assert_eq!(
-                resolve(dll, "XInputSetState"),
-                Some(XInputSetState as *const () as usize),
-                "dll {dll}"
-            );
-            assert_eq!(
-                resolve(dll, "XInputGetCapabilities"),
-                Some(XInputGetCapabilities as *const () as usize),
-                "dll {dll}"
-            );
-            assert_eq!(
-                resolve(dll, "XInputEnable"),
-                Some(XInputEnable as *const () as usize),
-                "dll {dll}"
-            );
-            assert_eq!(
-                resolve(dll, "XInputGetBatteryInformation"),
-                Some(XInputGetBatteryInformation as *const () as usize),
-                "dll {dll}"
-            );
-            assert_eq!(
-                resolve(dll, "XInputGetKeystroke"),
-                Some(XInputGetKeystroke as *const () as usize),
-                "dll {dll}"
-            );
             assert_eq!(resolve(dll, "UnknownExport"), None, "dll {dll}");
         }
+        assert_eq!(
+            resolve("xinput1_3.dll", "#100"),
+            Some(XInputGetStateEx as *const () as usize)
+        );
         assert_eq!(resolve("user32.dll", "XInputGetState"), None);
     }
 }

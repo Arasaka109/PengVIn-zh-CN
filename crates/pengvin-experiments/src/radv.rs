@@ -1,6 +1,10 @@
-use crate::{compiler, executor::regular, model, sandbox, storage};
+use crate::{
+    compiler,
+    executor::{elf_digest, regular},
+    model, sandbox, storage,
+};
 use anyhow::{Result, ensure};
-use pengvin_core::radv::{COMMIT, OPTIONS};
+use pengvin_core::radv::{COMMIT, options};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -14,7 +18,7 @@ use tokio::{process::Command, sync::watch};
 const BINARY_LIMIT: u64 = 128 << 20;
 
 pub fn recipe() -> String {
-    model::digest(format!("radv-1 {COMMIT} {}", OPTIONS.join(" ")).as_bytes())
+    model::digest(format!("radv-1 {COMMIT} {}", options()).as_bytes())
 }
 
 pub fn available(profile: &sandbox::Profile) -> bool {
@@ -48,8 +52,14 @@ impl Plan {
     pub fn key(&self, variant: usize) -> String {
         model::digest(format!("{}:{}", self.recipe, self.patches[variant]).as_bytes())
     }
+    fn current(&self) -> bool {
+        self.upstream == COMMIT && self.recipe == recipe()
+    }
+    pub fn supported(&self, profile: &sandbox::Profile) -> bool {
+        self.current() && available(profile)
+    }
     pub fn cached(&self, variant: usize) -> Option<Artifact> {
-        if self.recipe != recipe() || self.upstream != COMMIT {
+        if !self.current() {
             return None;
         }
         let folder = cache().join(self.key(variant));
@@ -68,10 +78,7 @@ impl Plan {
         tree: &Path,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<Artifact> {
-        ensure!(
-            self.recipe == recipe() && self.upstream == COMMIT && available(profile),
-            "this RADV toolchain is unavailable"
-        );
+        ensure!(self.supported(profile), "this RADV toolchain is unavailable");
         let patch = tree.join("patches/mesa.patch");
         let mut data = Vec::new();
         regular(&patch, model::EXPANDED_LIMIT as u64)?.read_to_end(&mut data)?;
@@ -83,6 +90,8 @@ impl Plan {
         let folder = cache();
         storage::folder(&folder)?;
         let draft = tempfile::tempdir_in(&folder)?;
+        let patch = draft.path().join("mesa.patch");
+        fs::write(&patch, data)?;
         let archive = draft.path().join("mesa.tar");
         let mut archive_cmd = Command::new("git");
         archive_cmd
@@ -157,16 +166,7 @@ pub fn prune(active: &Plan) {
 }
 
 fn checksum(path: &Path) -> Result<String> {
-    let mut file = regular(path, BINARY_LIMIT)?;
-    let mut header = [0; 4];
-    file.read_exact(&mut header)?;
-    ensure!(&header == b"\x7fELF", "invalid RADV library");
-    Ok(blake3::Hasher::new()
-        .update(&header)
-        .update_reader(file)?
-        .finalize()
-        .to_hex()
-        .to_string())
+    elf_digest(path, BINARY_LIMIT, "invalid RADV library")
 }
 
 pub struct Artifact {

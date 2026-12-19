@@ -27,7 +27,7 @@ impl Stretch {
     }
 }
 
-pub fn stretches(recording: &Recording) -> Vec<Stretch> {
+pub(crate) fn stops(recording: &Recording) -> Vec<(u64, u64, String, String, Kind)> {
     let mut stops: Vec<(u64, u64, String, String, Kind)> = super::diff::segments(recording)
         .into_iter()
         .map(|((_, step), (name, began, ended))| {
@@ -39,13 +39,17 @@ pub fn stretches(recording: &Recording) -> Vec<Stretch> {
         })
         .collect();
     stops.sort();
-    let whole = |name: &str, kind: Kind| (0, u64::MAX, name.to_owned(), String::new(), kind);
-    match (stops.first().map(|stop| stop.0), stops.last().map(|stop| stop.1)) {
-        (Some(first), Some(last)) => {
-            stops.insert(0, (0, first, "before the route".to_owned(), String::new(), Kind::Before));
-            stops.push((last, u64::MAX, "after the route".to_owned(), String::new(), Kind::After));
-        }
-        _ => stops.push(whole("the whole run", Kind::Whole)),
+    if let (Some(first), Some(last)) = (stops.first().map(|stop| stop.0), stops.last().map(|stop| stop.1)) {
+        stops.insert(0, (0, first, "before the route".to_owned(), String::new(), Kind::Before));
+        stops.push((last, u64::MAX, "after the route".to_owned(), String::new(), Kind::After));
+    }
+    stops
+}
+
+pub fn stretches(recording: &Recording) -> Vec<Stretch> {
+    let mut stops = stops(recording);
+    if stops.is_empty() {
+        stops.push((0, u64::MAX, "the whole run".to_owned(), String::new(), Kind::Whole));
     }
     stops
         .into_iter()

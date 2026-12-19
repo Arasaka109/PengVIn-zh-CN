@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use pengvin_core::radv::{COMMIT, OPTIONS, TAG};
+use pengvin_core::radv::{COMMIT, TAG, meson as build_options, options};
 use serde::{Deserialize, Serialize};
 
 use super::tool::{self, Need, module, tool};
@@ -64,10 +64,6 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
 
 fn pin() -> String {
     format!("{COMMIT} {}", tool::sha256(PATCH))
-}
-
-fn options() -> String {
-    OPTIONS.join(" ")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -416,7 +412,7 @@ impl Mesa {
             reporter.note("mesa: configuring");
             meson.arg("setup").arg(&self.build).arg(&self.source).arg("--prefix").arg(&self.install);
         }
-        meson.args(OPTIONS).arg(format!("-Dradv-build-id={id}"));
+        meson.args(build_options(&id));
         tool::logged(meson, log, "mesa", reporter).map_err(failed)?;
         reporter.note(&format!("mesa: building, log in {}", self.log.display()));
         let mut install = self.module(MESON);

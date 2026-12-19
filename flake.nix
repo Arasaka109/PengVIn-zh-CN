@@ -86,6 +86,7 @@
         gnumake
         gnutar
         ninja
+        patch
         pkg-config
         python3
         systemd

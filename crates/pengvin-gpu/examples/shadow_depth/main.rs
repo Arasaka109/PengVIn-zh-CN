@@ -4,21 +4,18 @@ use pengvin_shader::{
     native::{GraphicsPieces, PrimitiveStage, primitive_stage},
     spirv::{self, MESH_ROW_COUNT, MESH_ROW_PREFIX, MESH_ROW_WORDS, MeshTopology, mesh_row},
 };
-use sha2::{Digest, Sha256};
 use std::{env, error::Error, fs, path::Path};
 
+#[path = "../rebased/arena.rs"]
+mod arena;
 mod gpu;
 mod scene;
-#[allow(dead_code)]
-#[path = "../../src/d3d12x/shipped.rs"]
-mod shipped;
+use pengvin_gpu::d3d12x::shipped;
+#[path = "../support/spirv.rs"]
+mod spv;
 mod workloads;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-fn hash(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -129,7 +126,7 @@ fn translate(p: &PrimitiveStage, target: Target, rows: bool) -> Result<Option<Ve
         compiled.words.len(),
         compiled.lds_dwords,
         compiled.uses_raw_desc,
-        hash(&compiled.as_bytes())
+        spv::sha256(&compiled.as_bytes())
     );
     Ok(Some(compiled.words))
 }
@@ -144,7 +141,7 @@ fn candidate(name: &str) -> Result<Vec<u32>> {
     println!(
         "candidate {name} words={} sha256={}",
         words.len(),
-        hash(&bytes)
+        spv::sha256(&bytes)
     );
     Ok(words)
 }
@@ -203,10 +200,10 @@ fn main() -> Result<()> {
     let split = (scene::NO_POINTS * workloads::STRIDE as usize).min(data.len());
     println!(
         "{stage} synthetic base={base:#x} bytes={split} sha256={}",
-        hash(&data[..split])
+        spv::sha256(&data[..split])
     );
     if split < data.len() {
-        println!("{stage} no-points sha256={}", hash(&data[split..]));
+        println!("{stage} no-points sha256={}", spv::sha256(&data[split..]));
     }
     let direct = translate(&p, target, false)?.ok_or("no direct reference")?;
     let translator = (direct, translate(&p, target, true)?);

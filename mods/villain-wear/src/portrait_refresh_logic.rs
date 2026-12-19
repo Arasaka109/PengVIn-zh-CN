@@ -21,15 +21,7 @@ pub const PORTRAIT_PRESET: u32 = 0xE5D3_FEB6;
 pub const CONFIG_KEY: &str = "portrait_refresh";
 
 pub fn parse_config(cfg_text: &str) -> (bool, Option<String>) {
-    let mut found: Option<String> = None;
-    for raw in cfg_text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once('=') else { continue };
-        if k.trim().eq_ignore_ascii_case(CONFIG_KEY) {
-            found = Some(v.trim().to_ascii_lowercase());
-        }
-    }
-    match found.as_deref() {
+    match crate::probe_logic::config_value(cfg_text, CONFIG_KEY).map(str::to_ascii_lowercase).as_deref() {
         None | Some("") | Some("on") | Some("true") | Some("1") => (true, None),
         Some("off") | Some("false") | Some("0") => (false, None),
         Some(other) => (true, Some(format!("{CONFIG_KEY} = {other}: not on|off; on"))),
@@ -123,12 +115,6 @@ impl PortraitMachine {
         self.watch = [Watched::default(); 2];
         self.pending = Pending::default();
         self.since_check_ms = 0;
-    }
-
-    pub fn force_redraw(&mut self, slot: usize) {
-        if slot < 2 {
-            self.watch[slot].drawn = 0;
-        }
     }
 
     /// Advances timers. Returns `PollReady` when a preset request is in flight, or `None` when not due to sample yet.

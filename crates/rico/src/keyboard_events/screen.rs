@@ -1,18 +1,9 @@
-//! Which screen the player is on, from the title's own state in one look per poll: every active
-//! action, the labels of the title's active prompts ([`typing::read_labels`]) and its table
-//! of the prompts on screen ([`screen_prompts`]). The screens are rows of [`RULES`]: the first row
-//! whose conditions all hold names the screen.
-//!
-//! Step 1 of #2675: this only logs. [`Watch::poll`] runs in the menu watch next to the rules that
-//! drive input now and logs each change of screen with what was seen, and each time its screen and
-//! theirs ([`Legacy`]) disagree. Nothing reads [`Screen`] yet.
-
 use super::{
-    ACTION_ARRAY, ACTION_COUNT, CELLPHONE_ZOOM, HOTWIRE_ACTION, MAP_ACCEPT_ACTION, MAP_MOVE_ACTION,
-    MENU_ACTIONS, MOVE_LR, MOVE_UD, PLAY_ACTION, RADIAL_SLOT_NEXT, RADIAL_SLOT_PREV,
-    SCRIPT_TRIGGERS, SELECT_NEXT_WHEEL, VEH_ACCEL_ACTION, WEAPON_WHEEL_TAB, action_active, joaat,
-    read, read32, screen_prompts, source_actions, typing,
+    ActionTable, CELLPHONE_ZOOM, HOTWIRE_ACTION, MAP_ACCEPT_ACTION, MAP_MOVE_ACTION, MENU_ACTIONS,
+    MOVE_LR, MOVE_UD, PLAY_ACTION, VEH_ACCEL_ACTION, action_active, active_actions, joaat, read32,
+    screen_prompts,
 };
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The pad sources whose active actions are logged, by group: the right stick (X, Y), the left
 /// stick (X, Y), the triggers (left, right).
@@ -25,13 +16,8 @@ const SOURCE_GROUPS: [(&str, [u32; 2]); 3] = [
 const LOOK: [u32; 2] = [joaat("INPUT_LOOK_LR"), joaat("INPUT_LOOK_UD")];
 
 /// The ids of the active actions on `codes`, sorted.
-fn source_active(base: usize, codes: [u32; 2]) -> Vec<u32> {
-    let mut ids: Vec<u32> = codes
-        .into_iter()
-        .flat_map(|code| source_actions(base, code))
-        .filter(|&(_, action)| action_active(action))
-        .map(|(id, _)| id)
-        .collect();
+pub(super) fn source_active(codes: [u32; 2]) -> Vec<u32> {
+    let mut ids: Vec<u32> = codes.into_iter().flat_map(active_actions).collect();
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -47,9 +33,9 @@ fn preview_sticks(left: &[u32], right: &[u32]) -> bool {
             .iter().all(|id| right.contains(id))
 }
 
-pub(super) fn shop_preview(base: usize) -> bool {
-    let right = source_active(base, [0x3012, 0x3013]);
-    right.len() == 4 && preview_sticks(&source_active(base, [0x3010, 0x3011]), &right)
+pub(super) fn shop_preview() -> bool {
+    let right = source_active([0x3012, 0x3013]);
+    right.len() == 4 && preview_sticks(&source_active([0x3010, 0x3011]), &right)
 }
 
 /// The rule on trial (#2675): the mouse drives the right stick when the camera's look is off it
@@ -58,250 +44,93 @@ fn mouse_on_right_stick(active: &[u32]) -> bool {
     !active.iter().any(|id| LOOK.contains(id)) && !active.is_empty()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Screen {
-    /// None of the rows: no play, no menu (a cutscene, a load, a screen no row names yet).
-    Unknown,
-    OnFoot,
-    Vehicle,
-    /// The pause menu, wAInk, a shop: the menus' navigation on and play off.
-    Menu,
-    Map,
-    /// Photo mode: a menu whose camera moves on the left stick.
-    PhotoMode,
-    /// The weapon, item, emote or radio wheel.
-    Wheel,
-    Phone,
-    Hotwire,
-    /// A screen that reads the right stick's angle (a lockpick). Named only by the rules that
-    /// drive input now (picture 26): no row has its labels yet.
-    Rotate,
-    /// A gym screen (the leg press and its like).
-    Gym,
+static CAPTURE: AtomicU32 = AtomicU32::new(0);
+
+macro_rules! capture_flags {
+    ($($field:ident: $bit:literal),+) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Capture { $(pub $field: bool),+ }
+
+        impl Capture {
+            fn bits(self) -> u32 { 0 $(| (u32::from(self.$field) << $bit))+ }
+            fn read(word: u32) -> Self { Self { $($field: word & (1 << $bit) != 0),+ } }
+        }
+    };
 }
 
-/// One condition of a row of [`RULES`].
-enum Cond {
-    /// The action is active.
-    On(u32),
-    /// The action is not active.
-    Off(u32),
-    /// One of the actions is active.
-    Any(&'static [u32]),
-    /// All the actions are active.
-    All(&'static [u32]),
-    /// One of the active prompts has one of these main labels.
-    Label(&'static [u32]),
+capture_flags!(menu: 0, map: 1, free_move: 2, wheel: 3, tabs: 4, phone: 5, hotwire: 6,
+    rotate: 7, gym: 8, vehicle: 9, walking: 10, cue: 11, valid: 12, preview: 13, lure: 14);
+
+pub fn capture() -> Capture {
+    Capture::read(CAPTURE.load(Ordering::Acquire))
 }
 
-const WHEEL_ACTIONS: [u32; 4] = [
-    RADIAL_SLOT_NEXT,
-    RADIAL_SLOT_PREV,
-    SELECT_NEXT_WHEEL,
-    WEAPON_WHEEL_TAB,
-];
-const MAP_ACTIONS: [u32; 2] = [MAP_MOVE_ACTION, MAP_ACCEPT_ACTION];
-const FREE_MOVE_ACTIONS: [u32; 2] = [MOVE_LR, MOVE_UD];
-/// The gym screens' trigger prompt: "Pull", then "Return" while the rep counts (run
-/// 20261214-041542). Their "Get Up" is left out: it is not only the gym's.
-const GYM_LABELS: [u32; 2] = [0x9d78_f1a8, 0x8b54_8ac6];
+pub(super) fn set_wheel(wheel: bool) {
+    let _ = CAPTURE.try_update(Ordering::Release, Ordering::Relaxed, |word| {
+        Some(
+            Capture {
+                wheel,
+                tabs: false,
+                ..Capture::read(word)
+            }
+            .bits(),
+        )
+    });
+}
 
-/// The screens, first match wins. A wheel before the menus: its slot actions are on only while
-/// one is up, and the menu rule alone would take it whenever play goes off under it.
-const RULES: &[(Screen, &[Cond])] = &[
-    (Screen::Wheel, &[Cond::Any(&WHEEL_ACTIONS)]),
-    (
-        Screen::PhotoMode,
-        &[
-            Cond::Off(PLAY_ACTION),
-            Cond::Any(&MENU_ACTIONS),
-            Cond::Any(&FREE_MOVE_ACTIONS),
-        ],
-    ),
-    (
-        Screen::Map,
-        &[
-            Cond::Off(PLAY_ACTION),
-            Cond::Any(&MENU_ACTIONS),
-            Cond::Any(&MAP_ACTIONS),
-        ],
-    ),
-    (
-        Screen::Menu,
-        &[Cond::Off(PLAY_ACTION), Cond::Any(&MENU_ACTIONS)],
-    ),
-    (Screen::Phone, &[Cond::On(CELLPHONE_ZOOM)]),
-    (Screen::Hotwire, &[Cond::On(HOTWIRE_ACTION)]),
-    (Screen::Gym, &[Cond::Label(&GYM_LABELS)]),
-    (
-        Screen::Gym,
-        &[Cond::Off(PLAY_ACTION), Cond::All(&SCRIPT_TRIGGERS)],
-    ),
-    (Screen::Vehicle, &[Cond::On(VEH_ACCEL_ACTION)]),
-    (Screen::OnFoot, &[Cond::On(PLAY_ACTION)]),
-];
+impl Capture {
+    pub(super) fn publish(self, prior: Self) -> bool {
+        CAPTURE
+            .compare_exchange(
+                prior.bits(),
+                self.bits(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
 
-/// What the title shows in one look.
+    pub fn minigame(self) -> bool {
+        self.hotwire || self.rotate
+    }
+    pub(super) fn scripted(self) -> bool {
+        self.valid && !self.menu && !self.wheel && !self.vehicle && !self.walking
+    }
+
+    pub(super) fn resolve(mut self, on: impl Fn(u32) -> bool, held: bool, radial: bool) -> Self {
+        self.walking = on(PLAY_ACTION);
+        self.menu = !held && !self.walking && MENU_ACTIONS.into_iter().any(&on);
+        self.wheel = held || (!self.menu && radial);
+        self.free_move = self.menu && (on(MOVE_LR) || on(MOVE_UD));
+        self.map = self.menu && !self.free_move && (on(MAP_MOVE_ACTION) || on(MAP_ACCEPT_ACTION));
+        self.vehicle = !self.menu && on(VEH_ACCEL_ACTION);
+        self.hotwire = !self.menu && on(HOTWIRE_ACTION);
+        self.phone = on(CELLPHONE_ZOOM);
+        self.rotate &= !self.menu && !self.wheel;
+        self.gym &= !self.menu && !self.wheel && !self.walking;
+        self.valid = true;
+        self
+    }
+
+    pub(super) fn for_key(self, base: usize) -> Self {
+        let table = ActionTable::read(base);
+        if table.find(PLAY_ACTION) == 0 {
+            return self;
+        }
+        self.resolve(|id| action_active(table.find(id)), self.wheel, false)
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Snapshot {
-    /// The ids of the active actions, sorted.
-    active: Vec<u32>,
-    /// The main labels of the active prompts, in their order; `None` when they cannot be read.
-    labels: Option<Vec<u32>>,
-    /// The prompts on screen as the title's table has them: (the number shown, the action,
-    /// usable); `None` when the table does not read as one.
-    prompts: Option<Vec<(u32, u32, bool)>>,
-}
-
-impl Snapshot {
-    fn read(base: usize) -> Self {
-        let count = (read32(base + ACTION_COUNT) as usize).min(0x4000);
-        let array = read(base + ACTION_ARRAY);
-        let mut active: Vec<u32> = if array == 0 {
-            Vec::new()
-        } else {
-            (0..count)
-                .map(|i| array + i * 0x160)
-                .filter(|&a| read32(a + 0x158) & 2 != 0)
-                .map(|a| read32(a + 0x128))
-                .collect()
-        };
-        active.sort_unstable();
-        active.dedup();
-        Self {
-            active,
-            labels: typing::read_labels(base),
-            prompts: screen_prompts(),
-        }
-    }
-
-    fn on(&self, id: u32) -> bool {
-        self.active.binary_search(&id).is_ok()
-    }
-
-    fn holds(&self, cond: &Cond) -> bool {
-        match *cond {
-            Cond::On(id) => self.on(id),
-            Cond::Off(id) => !self.on(id),
-            Cond::Any(ids) => ids.iter().any(|&id| self.on(id)),
-            Cond::All(ids) => ids.iter().all(|&id| self.on(id)),
-            Cond::Label(hashes) => self
-                .labels
-                .as_ref()
-                .is_some_and(|l| l.iter().any(|h| hashes.contains(h))),
-        }
-    }
-}
-
-fn classify(seen: &Snapshot) -> Screen {
-    RULES
-        .iter()
-        .find(|(_, conds)| conds.iter().all(|c| seen.holds(c)))
-        .map_or(Screen::Unknown, |&(screen, _)| screen)
-}
-
-/// Polls a new screen must be seen in a row before it is taken (the menu watch polls every
-/// 16-50 ms): actions come on a frame or two apart as a screen opens.
-const SETTLE_POLLS: u8 = 2;
-
-/// The screen taken, and the one seen lately that differs from it.
-#[derive(Clone, Copy, Debug)]
-struct Settled {
-    shown: Screen,
-    next: Screen,
-    polls: u8,
-}
-
-impl Settled {
-    const fn new() -> Self {
-        Self {
-            shown: Screen::Unknown,
-            next: Screen::Unknown,
-            polls: 0,
-        }
-    }
-
-    /// One poll that saw `seen`. Whether the screen taken changed.
-    fn step(&mut self, seen: Screen) -> bool {
-        if seen == self.shown {
-            self.polls = 0;
-            return false;
-        }
-        if seen == self.next {
-            self.polls = self.polls.saturating_add(1);
-        } else {
-            (self.next, self.polls) = (seen, 1);
-        }
-        if self.polls < SETTLE_POLLS {
-            return false;
-        }
-        (self.shown, self.polls) = (seen, 0);
-        true
-    }
-}
-
-/// What the rules that drive input now decided in the same poll ([`super::watch_menus`]).
-#[allow(clippy::struct_excessive_bools)]
-pub(super) struct Legacy {
-    pub(super) menu: bool,
-    pub(super) map: bool,
-    pub(super) free_move: bool,
-    pub(super) wheel: bool,
-    pub(super) phone: bool,
-    pub(super) hotwire: bool,
-    pub(super) rotate: bool,
-    pub(super) gym: bool,
-    pub(super) vehicle: bool,
-    pub(super) walking: bool,
-}
-
-impl Legacy {
-    fn screen(&self) -> Screen {
-        match self {
-            Self {
-                menu: true,
-                free_move: true,
-                ..
-            } => Screen::PhotoMode,
-            Self {
-                menu: true,
-                map: true,
-                ..
-            } => Screen::Map,
-            Self { menu: true, .. } => Screen::Menu,
-            Self { wheel: true, .. } => Screen::Wheel,
-            Self { phone: true, .. } => Screen::Phone,
-            Self { hotwire: true, .. } => Screen::Hotwire,
-            Self { rotate: true, .. } => Screen::Rotate,
-            Self { gym: true, .. } => Screen::Gym,
-            Self { vehicle: true, .. } => Screen::Vehicle,
-            Self { walking: true, .. } => Screen::OnFoot,
-            _ => Screen::Unknown,
-        }
-    }
-}
-
-/// Lines a run logs for disagreements, at most.
-const DISAGREE_LINES: u32 = 400;
-/// Actions listed per line as come on or gone off, at most.
-const ACTIONS_LISTED: usize = 32;
-
-/// The menu watch's screen detector, kept between its polls.
 pub(super) struct Watch {
-    settled: Settled,
-    /// The active actions when the screen taken last changed.
-    active_then: Vec<u32>,
-    /// The labels at the last poll (listen only).
-    labels_then: Option<Vec<u32>>,
-    /// Polls in a row the two screens have differed, and the pair.
-    apart: (u32, Screen, Screen),
-    lines: u32,
-    /// Each of [`SOURCE_GROUPS`]' active actions at the last poll.
+    route: Capture,
+    active: Vec<u32>,
+    labels: Option<Vec<u32>>,
     sources: [Vec<u32>; SOURCE_GROUPS.len()],
     source_lines: u32,
 }
 
-/// Lines a run logs for changes of a source's active actions, at most.
+const ACTIONS_LISTED: usize = 32;
 const SOURCE_LINES: u32 = 5000;
 
 fn hex(ids: &[u32]) -> String {
@@ -339,24 +168,36 @@ fn prompts_text(prompts: Option<&Vec<(u32, u32, bool)>>) -> String {
 }
 
 impl Watch {
-    pub(super) const fn new() -> Self {
-        Self {
-            settled: Settled::new(),
-            active_then: Vec::new(),
-            labels_then: None,
-            apart: (0, Screen::Unknown, Screen::Unknown),
-            lines: 0,
-            sources: [const { Vec::new() }; SOURCE_GROUPS.len()],
-            source_lines: 0,
+    pub(super) fn poll(
+        &mut self,
+        table: ActionTable,
+        route: Capture,
+        labels: Option<Vec<u32>>,
+        right: Vec<u32>,
+    ) {
+        if self.route != route || self.labels != labels {
+            let mut active = table
+                .objects()
+                .filter(|&a| action_active(a))
+                .map(|a| read32(a + 0x128))
+                .collect::<Vec<_>>();
+            active.sort_unstable();
+            active.dedup();
+            tracing::info!(
+                target: "keyboard_events::screen", ?route,
+                labels = labels.as_deref().map_or_else(|| "unread".into(), hex),
+                prompts = prompts_text(screen_prompts().as_ref()),
+                on = hex(&missing(&active, &self.active)),
+                off = hex(&missing(&self.active, &active)),
+                "screen changed"
+            );
+            self.route = route;
+            self.active = active;
+            self.labels = labels;
         }
-    }
-
-    /// Logs each change of a source group's active actions, with the right stick's verdict under
-    /// the rule on trial ([`mouse_on_right_stick`]) beside the screen and the rules that drive input
-    /// now: a record of what the title reads on each stick, checked against the run afterwards.
-    fn sources(&mut self, base: usize, legacy: &Legacy) {
+        let mut right = Some(right);
         for (i, &(group, codes)) in SOURCE_GROUPS.iter().enumerate() {
-            let active = source_active(base, codes);
+            let active = right.take().unwrap_or_else(|| source_active(codes));
             if active == self.sources[i] {
                 continue;
             }
@@ -370,144 +211,35 @@ impl Watch {
                     active = hex(&active),
                     look = active.iter().any(|id| LOOK.contains(id)),
                     mouse_on_right_stick = mouse_on_right_stick(right),
-                    screen = ?self.settled.shown,
-                    legacy = ?legacy.screen(),
-                    legacy_rotate = legacy.rotate,
+                    ?route,
                     "screen: a source's active actions changed"
                 );
             }
             self.sources[i] = active;
         }
     }
-
-    pub(super) fn poll(&mut self, base: usize, legacy: &Legacy) {
-        let seen = Snapshot::read(base);
-        let labels = seen.labels.as_deref().map_or_else(|| "unread".into(), hex);
-        if self.settled.step(classify(&seen)) {
-            tracing::info!(
-                target: "keyboard_events::screen",
-                screen = ?self.settled.shown,
-                legacy = ?legacy.screen(),
-                labels,
-                prompts = prompts_text(seen.prompts.as_ref()),
-                on = hex(&missing(&seen.active, &self.active_then)),
-                off = hex(&missing(&self.active_then, &seen.active)),
-                "screen changed"
-            );
-            self.active_then.clone_from(&seen.active);
-        }
-        if seen.labels != self.labels_then {
-            tracing::info!(target: "keyboard_events::screen", labels, prompts = prompts_text(seen.prompts.as_ref()), "screen: the prompts' labels changed");
-            self.labels_then.clone_from(&seen.labels);
-        }
-        self.compare(legacy.screen(), &seen, &labels);
-        self.sources(base, legacy);
-    }
-
-    /// Logs a disagreement once it has held [`SETTLE_POLLS`] polls, with the actions that came on
-    /// or went off since the screen was taken (a screen with no labelled prompt, as the slim jim's,
-    /// is named by those), and its end with how long.
-    fn compare(&mut self, legacy: Screen, seen: &Snapshot, labels: &str) {
-        let ours = self.settled.shown;
-        let (polls, was_ours, was_legacy) = self.apart;
-        if ours == legacy {
-            if polls >= u32::from(SETTLE_POLLS) && self.lines < DISAGREE_LINES {
-                self.lines += 1;
-                tracing::info!(target: "keyboard_events::screen", screen = ?ours, ours = ?was_ours, legacy = ?was_legacy, polls, "screen: agree again");
-            }
-            self.apart = (0, ours, legacy);
-            return;
-        }
-        let polls = if (was_ours, was_legacy) == (ours, legacy) {
-            polls + 1
-        } else {
-            1
-        };
-        self.apart = (polls, ours, legacy);
-        if polls == u32::from(SETTLE_POLLS) && self.lines < DISAGREE_LINES {
-            self.lines += 1;
-            tracing::info!(
-                target: "keyboard_events::screen",
-                ours = ?ours,
-                legacy = ?legacy,
-                labels,
-                prompts = prompts_text(seen.prompts.as_ref()),
-                on = hex(&missing(&seen.active, &self.active_then)),
-                off = hex(&missing(&self.active_then, &seen.active)),
-                "screen: disagree with the input rules"
-            );
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::RADIAL_SLOT_NEXT;
     use super::*;
 
-    fn snapshot(active: &[u32], labels: &[u32]) -> Snapshot {
-        let mut active = active.to_vec();
-        active.sort_unstable();
-        Snapshot {
-            active,
-            labels: Some(labels.to_vec()),
-            prompts: None,
-        }
-    }
-
     #[test]
-    fn each_screen_is_named_by_its_first_matching_row() {
+    fn navigation_routes_keys_to_the_active_surface() {
         let nav = MENU_ACTIONS[0];
-        let cases: [(&str, &[u32], &[u32], Screen); 12] = [
-            ("nothing on", &[], &[], Screen::Unknown),
-            ("walking", &[PLAY_ACTION], &[], Screen::OnFoot),
-            (
-                "driving",
-                &[PLAY_ACTION, VEH_ACCEL_ACTION],
-                &[],
-                Screen::Vehicle,
-            ),
-            ("pause menu", &[nav], &[], Screen::Menu),
-            (
-                "menu nav with play still on is no menu",
-                &[PLAY_ACTION, nav],
-                &[],
-                Screen::OnFoot,
-            ),
-            ("map", &[nav, MAP_MOVE_ACTION], &[], Screen::Map),
-            ("photo mode", &[nav, MOVE_LR], &[], Screen::PhotoMode),
-            (
-                "wheel over a menu's navigation",
-                &[nav, RADIAL_SLOT_NEXT],
-                &[],
-                Screen::Wheel,
-            ),
-            (
-                "phone while walking",
-                &[PLAY_ACTION, CELLPHONE_ZOOM],
-                &[],
-                Screen::Phone,
-            ),
-            (
-                "hotwire in a vehicle",
-                &[VEH_ACCEL_ACTION, HOTWIRE_ACTION],
-                &[],
-                Screen::Hotwire,
-            ),
-            (
-                "gym by its label with walking on",
-                &[PLAY_ACTION],
-                &[0x1234, GYM_LABELS[1]],
-                Screen::Gym,
-            ),
-            (
-                "gym by both script triggers",
-                &SCRIPT_TRIGGERS,
-                &[],
-                Screen::Gym,
-            ),
+        let cases: &[(&[u32], bool, [bool; 4])] = &[
+            (&[], false, [false; 4]),
+            (&[PLAY_ACTION, nav], false, [false; 4]),
+            (&[nav], false, [true, false, false, false]),
+            (&[nav, MAP_MOVE_ACTION], false, [true, true, false, false]),
+            (&[nav, MOVE_LR], false, [true, false, true, false]),
+            (&[nav, RADIAL_SLOT_NEXT], true, [false, false, false, true]),
         ];
-        for (what, active, labels, want) in cases {
-            assert_eq!(classify(&snapshot(active, labels)), want, "{what}");
+        for &(active, held, want) in cases {
+            let on = |id| active.contains(&id);
+            let c = Capture::default().resolve(on, held, on(RADIAL_SLOT_NEXT));
+            assert_eq!([c.menu, c.map, c.free_move, c.wheel], want, "{active:?}");
         }
     }
 
@@ -539,34 +271,5 @@ mod tests {
         for (what, active, want) in cases {
             assert_eq!(mouse_on_right_stick(active), want, "{what}");
         }
-    }
-
-    #[test]
-    fn unread_labels_name_no_gym() {
-        let seen = Snapshot {
-            active: vec![PLAY_ACTION],
-            labels: None,
-            prompts: None,
-        };
-        assert_eq!(classify(&seen), Screen::OnFoot);
-    }
-
-    #[test]
-    fn a_screen_is_taken_only_after_it_is_seen_in_settle_polls_in_a_row() {
-        let mut s = Settled::new();
-        assert!(!s.step(Screen::Menu), "one poll is a blip");
-        assert!(
-            !s.step(Screen::OnFoot),
-            "another screen starts the count again"
-        );
-        assert!(s.step(Screen::OnFoot), "seen twice in a row");
-        assert_eq!(s.shown, Screen::OnFoot);
-        assert!(!s.step(Screen::Menu));
-        assert!(!s.step(Screen::OnFoot), "back to the screen taken");
-        assert!(
-            !s.step(Screen::Menu),
-            "the count began again after the screen taken came back"
-        );
-        assert!(s.step(Screen::Menu));
     }
 }

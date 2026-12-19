@@ -27,8 +27,6 @@ fn mesh() -> (Vec<u8>, ShaderOptions) {
             ..Target::default()
         },
         stage: ShaderStage::Mesh,
-        wave64: true,
-        workgroup_size: [64, 1, 1],
         mesh_max_vertices: 64,
         mesh_max_primitives: 64,
         ngg_es_verts: 64,

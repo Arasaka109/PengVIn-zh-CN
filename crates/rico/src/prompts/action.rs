@@ -99,11 +99,9 @@ fn log_cap_changed(cap: u32, was: u32, was_action: usize, id: u32, action: usize
 }
 
 /// The action of the last prompt made with key cap `cap`, if its object still has that id.
-pub(crate) fn cap_action(cap: u32) -> Option<usize> {
-    let caps = CAP_ACTIONS.lock().unwrap_or_else(|p| p.into_inner());
-    let &(_, id, action) = caps.iter().find(|c| c.0 == cap)?;
-    // SAFETY: an action of the title's array (its objects live for the session), read only.
-    (action != 0 && unsafe { std::ptr::read_volatile((action + 0x128) as *const u32) } == id).then_some(action)
+pub(crate) fn cap_action(cap: u32) -> Option<(u32, Option<u32>)> {
+    let (_, id, object) = CAP_ACTIONS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|c| c.0 == cap).copied()?;
+    crate::keyboard_events::current_action(id, object).then(|| (id, crate::keyboard_events::first_pad_source(object)))
 }
 
 /// Each distinct (source asked, action) once: what the icon function's asks were for.
@@ -160,9 +158,5 @@ pub(crate) fn source_action(code: u32, a: u8, b: u8) -> Option<u32> {
     let (code, a, b) = pictured(code, a, b);
     let kept = SOURCE_ACTIONS.lock().unwrap_or_else(|p| p.into_inner());
     let &(_, _, _, id, action) = kept.iter().find(|k| (k.0, k.1, k.2) == (code, a, b))?;
-    // SAFETY: an action of the title's array, read only.
-    (action != 0
-        && unsafe { std::ptr::read_volatile((action + 0x128) as *const u32) } == id
-        && crate::keyboard_events::action_active(action))
-    .then_some(id)
+    (crate::keyboard_events::current_action(id, action) && crate::keyboard_events::action_active(action)).then_some(id)
 }

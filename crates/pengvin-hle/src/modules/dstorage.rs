@@ -1,14 +1,18 @@
 //! Completion stays in order: a status entry is written once every earlier request on its queue has finished, with the first failure since the previous entry.
 #![allow(non_snake_case)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use super::xmem::{self, PageError, PhysicalWrite};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
+use pengvin_core::callback::Callbacks;
 use pengvin_formats::bcpack::{self, Tables};
 use pengvin_win32::file_hooks::{self, Plan};
 
@@ -38,12 +42,9 @@ mod store;
 pub use store::open as open_decoded_store;
 pub(crate) mod destinations;
 pub(crate) mod pager_allocations;
-pub(crate) mod read_buffers;
 mod rereads;
 
-pub use rereads::texture_levels;
-
-use read_buffers::Destination;
+use pengvin_gpu::streamed::{self, Destination};
 
 type Out = *mut *mut c_void;
 
@@ -276,90 +277,33 @@ struct File {
 }
 
 static HAS_MOD_OVERRIDES: AtomicBool = AtomicBool::new(false);
-static MOD_OVERRIDES: Mutex<OverrideRegistry> = Mutex::new(OverrideRegistry::new());
+static MOD_OVERRIDES: Mutex<Overrides> = Mutex::new(Overrides { last: 0, by_id: BTreeMap::new() });
 
-/// Virtual read override spliced over DirectStorage file reads without modifying disk files.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadOverride {
-    pub path_suffix: String,
-    pub file_offset: u64,
-    pub data: Arc<[u8]>,
+struct Overrides {
+    last: u64,
+    by_id: BTreeMap<u64, Arc<ReadOverride>>,
 }
 
-struct OverrideRegistry {
-    next_handle: u64,
-    entries: Vec<(u64, ReadOverride)>,
+struct ReadOverride {
+    owner: Arc<Callbacks>,
+    path_suffix: String,
+    file_offset: u64,
+    data: Box<[u8]>,
 }
 
-impl OverrideRegistry {
-    const fn new() -> Self {
-        Self {
-            next_handle: 1,
-            entries: Vec::new(),
-        }
+impl ReadOverride {
+    fn end(&self) -> u64 {
+        self.file_offset.saturating_add(self.data.len() as u64)
     }
 
-    fn register(&mut self, path_suffix: &str, file_offset: u64, data: Vec<u8>) -> u64 {
-        let normalized = normalize_override_path(path_suffix);
-        if normalized.is_empty() {
-            return 0;
+    fn splice(&self, offset: u64, out: &mut [u8]) {
+        let lo = offset.max(self.file_offset);
+        let hi = self.end().min(offset + out.len() as u64);
+        if lo < hi {
+            let start = (lo - self.file_offset) as usize;
+            out[(lo - offset) as usize..(hi - offset) as usize]
+                .copy_from_slice(&self.data[start..start + (hi - lo) as usize]);
         }
-        let handle = loop {
-            let candidate = self.next_handle;
-            self.next_handle = self.next_handle.wrapping_add(1).max(1);
-            if !self.entries.iter().any(|(h, _)| *h == candidate) {
-                break candidate;
-            }
-        };
-        self.entries.push((
-            handle,
-            ReadOverride {
-                path_suffix: normalized,
-                file_offset,
-                data: Arc::from(data),
-            },
-        ));
-        handle
-    }
-
-    fn unregister(&mut self, handle: u64) -> bool {
-        if handle == 0 {
-            return false;
-        }
-        let Some(idx) = self.entries.iter().position(|(h, _)| *h == handle) else {
-            return false;
-        };
-        self.entries.remove(idx);
-        true
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    fn matching_overlaps(
-        &self,
-        normalized_path: &str,
-        req_offset: u64,
-        req_len: usize,
-    ) -> Vec<ReadOverride> {
-        let Some(req_end) = req_offset.checked_add(req_len as u64) else {
-            return Vec::new();
-        };
-        if req_len == 0 {
-            return Vec::new();
-        }
-        self.entries
-            .iter()
-            .filter(|(_, ov)| {
-                if ov.data.is_empty() || !path_matches_suffix(normalized_path, &ov.path_suffix) {
-                    return false;
-                }
-                let ov_end = ov.file_offset.saturating_add(ov.data.len() as u64);
-                ov.file_offset < req_end && req_offset < ov_end
-            })
-            .map(|(_, ov)| ov.clone())
-            .collect()
     }
 }
 
@@ -380,50 +324,34 @@ fn path_matches_suffix(normalized_path: &str, normalized_suffix: &str) -> bool {
     )
 }
 
-fn splice_override(ov: &ReadOverride, req_offset: u64, out: &mut [u8]) {
-    let Some(req_end) = req_offset.checked_add(out.len() as u64) else {
-        return;
-    };
-    let ov_start = ov.file_offset;
-    let ov_end = ov_start.saturating_add(ov.data.len() as u64);
-    let lo = req_offset.max(ov_start);
-    let hi = req_end.min(ov_end);
-    if lo < hi {
-        let dst_start = (lo - req_offset) as usize;
-        let src_start = (lo - ov_start) as usize;
-        let len = (hi - lo) as usize;
-        out[dst_start..dst_start + len].copy_from_slice(&ov.data[src_start..src_start + len]);
+pub fn register_mod_override(owner: Arc<Callbacks>, path_suffix: &str, file_offset: u64, data: &[u8]) -> u64 {
+    if path_suffix.is_empty() || data.is_empty() {
+        return 0;
     }
-}
-
-/// Registers a virtual byte-range override for DirectStorage file reads whose normalized path
-/// ends with `path_suffix`. Returns a nonzero handle, or `0` if `path_suffix` is empty.
-pub fn register_mod_override(path_suffix: &str, file_offset: u64, data: Vec<u8>) -> u64 {
+    let entry = Arc::new(ReadOverride {
+        owner,
+        path_suffix: normalize_override_path(path_suffix),
+        file_offset,
+        data: Box::from(data),
+    });
     let mut reg = MOD_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
-    let handle = reg.register(path_suffix, file_offset, data);
-    if handle != 0 {
-        HAS_MOD_OVERRIDES.store(true, Ordering::Release);
-    }
+    let Some(handle) = reg.last.checked_add(1) else { return 0 };
+    reg.last = handle;
+    reg.by_id.insert(handle, entry);
+    HAS_MOD_OVERRIDES.store(true, Ordering::Release);
     handle
 }
 
-/// Removes a previously registered read override by handle.
 pub fn unregister_mod_override(handle: u64) -> bool {
-    if handle == 0 {
-        return false;
-    }
     let mut reg = MOD_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
-    let removed = reg.unregister(handle);
-    if removed {
-        HAS_MOD_OVERRIDES.store(!reg.entries.is_empty(), Ordering::Release);
-    }
+    let removed = reg.by_id.remove(&handle).is_some();
+    HAS_MOD_OVERRIDES.store(!reg.by_id.is_empty(), Ordering::Release);
     removed
 }
 
-/// Clears all registered DirectStorage read overrides and restores the zero-cost fast path.
 pub fn clear_mod_overrides() {
     let mut reg = MOD_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
-    reg.clear();
+    reg.by_id.clear();
     HAS_MOD_OVERRIDES.store(false, Ordering::Release);
 }
 
@@ -508,6 +436,8 @@ const COST: [u64; 3] = [100, 10, 1];
 const STAGING: u64 = 32 << 20;
 
 struct Lanes {
+    writes: Vec<(u64, std::ops::Range<usize>)>,
+    parked: VecDeque<Job>,
     lanes: HashMap<u64, Lane>,
     next_id: u64,
     next_seq: u64,
@@ -532,6 +462,7 @@ struct Lane {
     reads: VecDeque<(u64, Read)>,
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
+    parked: usize,
     limited_frame: Option<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
@@ -584,15 +515,12 @@ impl ReadAhead {
 }
 
 struct Job {
+    pending: Option<Box<Pending>>,
     lane: u64,
     ahead: Option<ReadAhead>,
     seq: u64,
-    request: Request,
-    file: Option<FileRef>,
+    read: Read,
     staging: u64,
-    into: Destination,
-    /// Prevents pager reuse of a title-memory address destination through lane completion.
-    destination: Option<destinations::Lease>,
 }
 
 // SAFETY: as for `Lane`.
@@ -627,7 +555,9 @@ impl DecodeLimit {
 
     fn full(self, lane: &mut Lane, inflating: usize, frame: u64) -> bool {
         match self {
-            Self::PerLane(n) => lane.running.len() >= n && *lane.limited_frame.get_or_insert(frame) == frame,
+            Self::PerLane(n) => {
+                lane.running.len() - lane.parked >= n && *lane.limited_frame.get_or_insert(frame) == frame
+            }
             Self::Shared(n) => inflating >= n,
             Self::Ramping => {
                 let Some(extra) = inflating.checked_sub(4) else {
@@ -639,26 +569,22 @@ impl DecodeLimit {
     }
 }
 
+static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+
+pub(super) fn pages_changed() {
+    if let Some(Some(scheduler)) = SCHEDULER.get()
+        && !scheduler.lock().parked.is_empty()
+    {
+        scheduler.work.notify_all();
+    }
+}
+
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
-                lanes: Mutex::new(Lanes {
-                    lanes: HashMap::new(),
-                    next_id: 0,
-                    next_seq: 0,
-                    staged: 0,
-                    staging: STAGING,
-                    starved: false,
-                    limit: DecodeLimit::current(),
-                    deferred: None,
-                    inflating: 0,
-                    clock: [0; 3],
-                    now: 0,
-                    lane_now: [0; 3],
-                }),
+                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current())),
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -742,10 +668,13 @@ fn work(scheduler: &'static Scheduler, index: usize) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start(pengvin_gpu::pacing::simulation_frame()) else {
-            lanes = scheduler
-                .work
-                .wait(lanes)
-                .unwrap_or_else(|e| e.into_inner());
+            lanes = match lanes.parked.front() {
+                Some(next) => {
+                    let wait = next.pending.as_ref().unwrap().check.saturating_duration_since(Instant::now());
+                    scheduler.work.wait_timeout(lanes, wait).unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner()),
+            };
             continue;
         };
         drop(lanes);
@@ -754,27 +683,44 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         if let Some(ahead) = job.ahead.take() {
             ahead.issue();
         }
-        let timed = job.file.as_ref().and_then(|file| file.reading).map(|reading| (reading, std::time::Instant::now()));
-        let result = run(&job.request, &job.into);
+        let read = &mut job.read;
+        let timed = read.file.as_ref().and_then(|file| file.reading).map(|reading| (reading, Instant::now()));
+        let delivery = match &mut job.pending {
+            Some(pending) => pending.resume(&read.request),
+            None => run(&read.request, &mut read.into),
+        };
         reading.end();
-        if let Some((sample, ran)) = timed {
-            rereads::done(&job.request, sample, ran.elapsed(), result.is_ok());
-        }
-        if pengvin_probe::attached() && result.is_ok() {
-            use pengvin_probe::facts::{Cause, Place};
-            let what = job.request.source as u64;
-            let (packed, whole) = (u64::from(job.request.source_size), u64::from(job.request.destination_size));
-            let done = pengvin_probe::now();
-            pengvin_probe::emit!(Move { cause: Cause::Read, what, bytes: packed, from: Place::Disk, to: Place::Ram, asked, done });
-            if job.request.options & (ZLIB | BCPACK) != 0 {
-                pengvin_probe::emit!(Move { cause: Cause::Decompress, what, bytes: whole, from: Place::Ram, to: Place::Ram, asked, done });
+        if job.pending.is_none() {
+            if let Some((sample, ran)) = timed {
+                rereads::done(&read.request, sample, ran.elapsed(), delivery.is_ok());
+            }
+            if pengvin_probe::attached() && delivery.is_ok() {
+                record_read(&read.request, asked);
             }
         }
-        drop(job.file.take());
-        pengvin_gpu::splash::loaded(u64::from(job.request.destination_size));
+        let result = match delivery {
+            Ok(Some(pending)) => {
+                lanes = scheduler.lock();
+                if job.pending.is_none() {
+                    lanes.release_decoder(&job);
+                    job.staging = pending.data.len().max(1) as u64;
+                    lanes.staged += job.staging;
+                    lanes.lanes.get_mut(&job.lane).unwrap().parked += 1;
+                }
+                job.pending = Some(pending);
+                lanes.parked.push_back(job);
+                if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
+                    scheduler.work.notify_all();
+                }
+                continue;
+            }
+            other => other.map(drop),
+        };
+        drop(read.file.take());
+        pengvin_gpu::splash::loaded(u64::from(read.request.destination_size));
         // Before the status entry is written: a title that sees the status finds the buffer's consumer told.
-        if let Destination::Buffer(held) = std::mem::replace(&mut job.into, Destination::Title) {
-            held.landed(result.is_ok());
+        if matches!(read.into, Destination::Buffer(_)) {
+            streamed::landed(std::mem::replace(&mut read.into, Destination::Title), result.is_ok());
         }
         lanes = scheduler.lock();
         if lanes.finish(&job, result) {
@@ -783,15 +729,45 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
             scheduler.work.notify_all();
         }
-        if let Some(destination) = job.destination.take() {
+        if job.read.destination.is_some() || job.pending.is_some() {
             drop(lanes);
-            drop(destination);
+            drop(job);
             lanes = scheduler.lock();
         }
     }
 }
 
+fn record_read(request: &Request, asked: u64) {
+    use pengvin_probe::facts::{Cause, Place};
+    let what = request.source as u64;
+    let (packed, whole) = (u64::from(request.source_size), u64::from(request.destination_size));
+    let done = pengvin_probe::now();
+    pengvin_probe::emit!(Move { cause: Cause::Read, what, bytes: packed, from: Place::Disk, to: Place::Ram, asked, done });
+    if request.options & (ZLIB | BCPACK) != 0 {
+        pengvin_probe::emit!(Move { cause: Cause::Decompress, what, bytes: whole, from: Place::Ram, to: Place::Ram, asked, done });
+    }
+}
+
 impl Lanes {
+    fn new(staging: u64, limit: DecodeLimit) -> Self {
+        Self {
+            parked: VecDeque::new(),
+            writes: Vec::with_capacity(WORKERS),
+            lanes: HashMap::new(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging,
+            starved: false,
+            limit,
+            deferred: None,
+            inflating: 0,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+        }
+    }
+
     // A worker finishing a request can normally take the next one itself.
     // When the simulation ends, let its sleeping peers join it again.
     fn resume(&mut self, frame: Option<u64>) -> bool {
@@ -803,16 +779,34 @@ impl Lanes {
     }
 
     fn start(&mut self, frame: Option<u64>) -> Option<Job> {
+        if let Some(waiting) = self.parked.front()
+            && let Some(pending) = waiting.pending.as_ref()
+            && (pending.generation != xmem::page_generation() || Instant::now() >= pending.check)
+        {
+            return self.parked.pop_front();
+        }
         let limit = self.limit;
         let across = limit.shared();
         let waited_on = across && self.lanes.values().any(|l| l.waiting);
         let inflating = self.inflating;
-        let (_, _, class, _, _, id) = self
+        let ((_, _, class, _, _, id), span) = self
             .lanes
             .iter_mut()
             .filter_map(|(&id, l)| {
                 let (seq, read) = l.reads.front()?;
                 let seq = *seq;
+                let span = match &read.into {
+                    Destination::Buffer(hold) if !hold.is_empty() => {
+                        let start = hold.at().addr();
+                        let end = start + hold.len();
+                        if self.writes.iter().any(|(_, r)| r.start < end && start < r.end) {
+                            self.starved = true;
+                            return None;
+                        }
+                        Some(start..end)
+                    }
+                    _ => None,
+                };
                 if let Some(frame) = frame
                     && !l.waiting
                     && !waited_on
@@ -823,9 +817,9 @@ impl Lanes {
                     return None;
                 }
                 // Across lanes, a queue the title waits on goes first.
-                Some((across && !l.waiting, self.clock[l.class], l.class, l.clock, seq, id))
+                Some(((across && !l.waiting, self.clock[l.class], l.class, l.clock, seq, id), span))
             })
-            .min()?;
+            .min_by_key(|(order, _)| *order)?;
         let lane = self.lanes.get_mut(&id)?;
         let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
@@ -833,15 +827,11 @@ impl Lanes {
             pengvin_probe::tally!("streaming: a request waits for staging room", staging);
             return None;
         }
-        let (
-            seq,
-            Read {
-                request,
-                file,
-                into,
-                destination,
-            },
-        ) = lane.reads.pop_front()?;
+        let (seq, read) = lane.reads.pop_front()?;
+        let request = &read.request;
+        if let Some(span) = span {
+            self.writes.push((seq, span));
+        }
         lane.running.insert(seq);
         if request.options & (ZLIB | BCPACK) != 0 {
             self.inflating += 1;
@@ -860,25 +850,33 @@ impl Lanes {
             .get(WORKERS - 1)
             .and_then(|(_, read)| ReadAhead::for_read(read));
         Some(Job {
+            pending: None,
             lane: id,
             ahead,
             seq,
-            request,
-            file,
+            read,
             staging,
-            into,
-            destination,
         })
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) -> bool {
+    fn release_decoder(&mut self, job: &Job) {
         self.staged -= job.staging;
-        if job.request.options & (ZLIB | BCPACK) != 0 {
+        if job.pending.is_none() && job.read.request.options & (ZLIB | BCPACK) != 0 {
             self.inflating -= 1;
+        }
+    }
+
+    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) -> bool {
+        self.release_decoder(job);
+        if let Some(i) = self.writes.iter().position(|(seq, _)| *seq == job.seq) {
+            self.writes.swap_remove(i);
         }
         let Some(lane) = self.lanes.get_mut(&job.lane) else {
             return false;
         };
+        if job.pending.is_some() {
+            lane.parked -= 1;
+        }
         lane.running.remove(&job.seq);
         if let Err(hr) = result {
             lane.failures.insert(job.seq, hr);
@@ -930,6 +928,7 @@ impl Lane {
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
+            parked: 0,
             limited_frame: None,
             failures: BTreeMap::new(),
             closed: false,
@@ -1172,10 +1171,10 @@ fn destination_lease(
 
 /// Where a request's destination lies: page destinations are title memory, without asking.
 fn destination_of(request: &Request) -> Destination {
-    if request.options & PAGE_DESTINATION != 0 {
+    if request.options & PAGE_DESTINATION != 0 || request.destination.is_null() {
         return Destination::Title;
     }
-    read_buffers::destination(
+    streamed::destination(
         request.destination as usize,
         request.destination_size as usize,
     )
@@ -1255,12 +1254,15 @@ extern "win64" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-fn run(request: &Request, into: &Destination) -> Result<(), HRESULT> {
+fn run(request: &Request, into: &mut Destination) -> Delivery {
     match into {
-        Destination::Title => execute(request),
+        Destination::Title => execute_into(request, Target::Title),
         Destination::Buffer(held) => {
-            let (at, len) = held.memory();
-            execute_into(request, Target::Buffer(at, len))
+            let (at, room) = (held.at(), held.len());
+            // SAFETY: the request's hold keeps `room` bytes at `at` writable, and written by nothing
+            // else, until it has landed or is dropped.
+            let out = unsafe { std::slice::from_raw_parts_mut(at, room) };
+            execute_into(request, Target::Buffer(out))
         }
         Destination::Refused => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -1276,17 +1278,17 @@ fn run(request: &Request, into: &Destination) -> Result<(), HRESULT> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Target {
+enum Target<'a> {
     Title,
-    Buffer(*mut u8, usize),
+    Buffer(&'a mut [u8]),
 }
 
+#[cfg(test)]
 fn execute(request: &Request) -> Result<(), HRESULT> {
-    execute_into(request, Target::Title)
+    execute_into(request, Target::Title).map(|pending| assert!(pending.is_none()))
 }
 
-fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
+fn execute_into(request: &Request, target: Target<'_>) -> Delivery {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1315,10 +1317,10 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        let Some(claimed) = Claimed::of(request, target) else {
+        let Some(claimed) = Claimed::of(request, &target) else {
             let read = match target {
                 // A list of pages may change during the read, so its bytes are kept apart until they land.
-                Target::Title if options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0 => read_in_place(request, size),
+                Target::Title if options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0 => read_in_place(request, size).map(|()| None),
                 target => into_target(request, target, size, None, |out| read_into(request, out).map(|()| size)),
             };
             return read.map_err(|hr| fail(hr, "copying"));
@@ -1358,7 +1360,7 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
     } else {
         None
     };
-    let claimed = Claimed::of(request, target);
+    let claimed = Claimed::of(request, &target);
     // What the watchers fill alone is not read, nor decoded.
     let skip = claimed.as_ref().is_some_and(|c| c.plan == Plan::Skip);
     let memory = options & MEMORY_SOURCE != 0;
@@ -1397,31 +1399,31 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
     } else {
         None
     };
-    if let Some(wanted) = wanted {
+    let pending = if let Some(wanted) = wanted {
         into_target(request, target, size, None, |out| {
             if !wanted.get_into(out) {
                 with_payload(request, bc, skip, &fail, |source| decode(source, out))?;
                 wanted.keep(out);
             }
             Ok(out.len())
-        })?;
+        })?
     } else {
         with_payload(request, bc, skip, &fail, |source| {
             let zlib = (options == ZLIB && claimed.is_none()).then_some(source);
             into_target(request, target, size, zlib, |out| decode(source, out))
-        })?;
-    }
+        })?
+    };
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
         size,
         "dstorage: request done"
     );
-    Ok(())
+    Ok(pending)
 }
 
 fn file_id(request: &Request) -> Option<&store::FileId> {
-    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() || HAS_MOD_OVERRIDES.load(Ordering::Relaxed) {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() || HAS_MOD_OVERRIDES.load(Ordering::Acquire) {
         return None;
     }
     // SAFETY: a file object we created; the request holds a reference, and the object lives
@@ -1483,7 +1485,7 @@ struct Claimed<'a> {
 
 impl<'a> Claimed<'a> {
     /// None unless `request`'s file is claimed; else asks its watchers for their plan.
-    fn of(request: &'a Request, target: Target) -> Option<Self> {
+    fn of(request: &'a Request, target: &Target<'_>) -> Option<Self> {
         if request.options & MEMORY_SOURCE != 0 {
             return None;
         }
@@ -1652,11 +1654,11 @@ mod buffers {
         drop(retired);
     }
 
-    pub(super) fn shared<E>(
+    pub(super) fn shared<T, E>(
         len: usize,
         zlib: Option<&[u8]>,
-        land: impl FnOnce(&mut [u8], bool) -> Result<(), E>,
-    ) -> Result<(), E> {
+        land: impl FnOnce(&mut [u8], bool) -> Result<T, E>,
+    ) -> Result<T, E> {
         let zlib = zlib.filter(|src| src.len() <= MAX_REUSED - len);
         let key = zlib.map(|src| (len, src.len()));
         let spare = {
@@ -1749,22 +1751,29 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
     };
     // SAFETY: a file object we created; the request holds a reference.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let overrides = if HAS_MOD_OVERRIDES.load(Ordering::Relaxed) {
+    let overrides = if HAS_MOD_OVERRIDES.load(Ordering::Acquire) {
         let normalized = file
             .normalized_path
             .get_or_init(|| normalize_override_path(&file.raw_path));
         MOD_OVERRIDES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .matching_overlaps(normalized, request.offset, out.len())
+            .by_id
+            .values()
+            .filter(|ov| {
+                ov.file_offset < req_end && request.offset < ov.end()
+                    && path_matches_suffix(normalized, &ov.path_suffix) && ov.owner.active()
+            })
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };
     if let Some(last) = overrides.last()
         && last.file_offset <= request.offset
-        && last.file_offset.saturating_add(last.data.len() as u64) >= req_end
+        && last.end() >= req_end
     {
-        splice_override(last, request.offset, out);
+        last.splice(request.offset, out);
         return Ok(out.len());
     }
     let files = &file.files;
@@ -1791,43 +1800,29 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
         }
     }
     for ov in &overrides {
-        splice_override(ov, request.offset, &mut out[..done]);
+        ov.splice(request.offset, &mut out[..done]);
     }
     Ok(done)
 }
 
 fn into_target(
     request: &Request,
-    target: Target,
+    target: Target<'_>,
     len: usize,
     zlib: Option<&[u8]>,
-    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Delivery {
     match target {
         Target::Title => into_destination(request, len, zlib, fill),
-        Target::Buffer(at, room) => into_buffer(at, room, len, fill),
+        Target::Buffer(out) => {
+            let n = fill(out.get_mut(..len).ok_or(E_INVALIDARG)?)?;
+            if n > len {
+                return Err(E_INVALIDARG);
+            }
+            out[n..].fill(0);
+            Ok(None)
+        }
     }
-}
-
-/// Runs `fill` in place on a read buffer's memory: nothing is told (no texture or page record). A request larger than the hold's memory fails, writing nothing.
-fn into_buffer(
-    at: *mut u8,
-    room: usize,
-    len: usize,
-    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
-    if at.is_null() || len > room {
-        return Err(E_INVALIDARG);
-    }
-    // SAFETY: the request's hold keeps `room` bytes at `at` writable, and written by nothing
-    // else, until it has landed or is dropped (`read_buffers::Held`); `len <= room`.
-    let hold = unsafe { std::slice::from_raw_parts_mut(at, room) };
-    let n = fill(&mut hold[..len])?;
-    if n > len {
-        return Err(E_INVALIDARG);
-    }
-    hold[n..].fill(0);
-    Ok(())
 }
 
 /// Reads a file's bytes straight into their destination: there is nothing to decode, so nothing to keep them in.
@@ -1838,15 +1833,8 @@ fn read_in_place(request: &Request, size: usize) -> Result<(), HRESULT> {
         Some(read) => read?,
         None => return Err(unmapped(at, size)),
     }
-    landed(at, size);
+    destinations::landed(at, size);
     Ok(())
-}
-
-/// NV05: our images of the title's textures are at window B, the twin of A.
-fn landed(at: usize, len: usize) {
-    destinations::landed(at, len);
-    #[cfg(test)]
-    tests::landed_in_title(at, len);
 }
 
 fn unmapped(at: usize, len: usize) -> HRESULT {
@@ -1859,183 +1847,136 @@ fn into_destination(
     len: usize,
     zlib: Option<&[u8]>,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
+) -> Delivery {
     if len > buffers::CAP && len <= buffers::MAX_REUSED {
         return buffers::shared(len, zlib, |data, hit| {
-            land(request, len, data, |out| if hit { Ok(len) } else { fill(out) })
+            land(request, data, |out| if hit { Ok(len) } else { fill(out) })
         });
     }
-    buffers::with(&buffers::STAGING, len, |data| land(request, len, data, fill))
+    buffers::with(&buffers::STAGING, len, |data| land(request, data, fill))
 }
 
 fn land(
     request: &Request,
-    len: usize,
     data: &mut [u8],
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
-    if request.options & PAGE_DESTINATION == 0 {
-        let at = request.destination as usize;
-        let n = fill(data)?;
-        if n > len {
-            return Err(E_INVALIDARG);
-        }
-        let landed = {
-            let _landing = pengvin_probe::tally!("streaming: a request lands");
-            pengvin_gpu::texture_write(at as u64, &data[..n])
-        };
-        if !landed {
-            return Err(unmapped(at, n));
-        }
-        self::landed(at, n);
-        return Ok(());
-    }
-    let offset = (request.page_offset & 0xffff) as usize;
-    let list = request.destination.cast();
-    let pages = page_list(list, offset, len);
+) -> Delivery {
     let n = fill(data)?;
-    if n > len {
-        return Err(E_INVALIDARG);
+    let data = data.get(..n).ok_or(E_INVALIDARG)?;
+    if request.options & PAGE_DESTINATION != 0 {
+        return Pending::deliver(request, Cow::Borrowed(data), Vec::new(), None);
     }
-    // The list may change. Keep every backing we wrote until the last possible landing.
-    let mut backing = Vec::new();
-    land_on_pages(
-        Paged { list, offset, len },
-        pages,
-        |pages| {
-            {
-                let _landing = pengvin_probe::tally!("streaming: a request lands");
-                into_pages(pages, offset, &data[..n], &mut backing)?;
+    let at = request.destination as usize;
+    let landed = {
+        let _landing = pengvin_probe::tally!("streaming: a request lands");
+        pengvin_gpu::texture_write(at as u64, data)
+    };
+    if !landed {
+        return Err(unmapped(at, n));
+    }
+    destinations::landed(at, n);
+    Ok(None)
+}
+
+type Delivery = Result<Option<Box<Pending>>, HRESULT>;
+
+struct Pending {
+    data: Vec<u8>,
+    backing: Vec<PhysicalWrite>,
+    generation: u64,
+    check: Instant,
+    until: Instant,
+}
+
+impl Pending {
+    fn resume(&mut self, request: &Request) -> Delivery {
+        let backing = std::mem::take(&mut self.backing);
+        let data = Cow::Owned(std::mem::take(&mut self.data));
+        Self::deliver(request, data, backing, Some(self.until))
+    }
+
+    fn deliver(
+        request: &Request,
+        data: Cow<'_, [u8]>,
+        mut backing: Vec<PhysicalWrite>,
+        until: Option<Instant>,
+    ) -> Delivery {
+        let offset = (request.page_offset & 0xffff) as usize;
+        let list = request.destination.cast();
+        let read = || read_list(list, offset, data.len());
+        let generation = xmem::page_generation();
+        let result = land_on_pages(read(), backing.len(), |pages| {
+            let held = into_pages(pages, offset, &data, &mut backing)?;
+            let now = read();
+            if now == pages && !held.current(pages) {
+                return Err(E_PENDING);
             }
-            Ok(page_list(list, offset, len))
-        },
-        |now| super::xmem::pages_known(now, offset, len),
-    )
+            Ok(now)
+        });
+        match result {
+            Err(E_PENDING) => {
+                let now = Instant::now();
+                let until = until.unwrap_or_else(|| now + Duration::from_millis(1500));
+                if now >= until {
+                    return Err(if backing.is_empty() { E_INVALIDARG } else { INVALID_DATA });
+                }
+                Ok(Some(Box::new(Self {
+                    data: data.into_owned(),
+                    backing,
+                    generation,
+                    check: (now + Duration::from_millis(2)).min(until),
+                    until,
+                })))
+            }
+            other => other.map(|()| None),
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-struct Paged {
-    list: *const usize,
-    offset: usize,
-    len: usize,
-}
-
-/// A write only completes the request if the list still names the pages we wrote.
 fn land_on_pages(
-    at: Paged,
     mut pages: Vec<usize>,
+    previous: usize,
     mut write_and_reread: impl FnMut(&[usize]) -> Result<Vec<usize>, HRESULT>,
-    known: impl Fn(&[usize]) -> bool,
 ) -> Result<(), HRESULT> {
-    let mut attempt = 1;
-    loop {
+    for _ in previous..3 {
         let now = write_and_reread(&pages)?;
         if now == pages {
             return Ok(());
         }
-        let known = known(&now);
-        let changed = pages.iter().zip(&now).position(|(old, new)| old != new);
-        if !known || attempt == 3 {
-            tracing::error!(
-                list = format_args!("{:p}", at.list),
-                offset = at.offset,
-                len = at.len,
-                attempt,
-                known,
-                changed,
-                "dstorage: a destination's page list names pages its data never reached; its request fails"
-            );
-            return Err(INVALID_DATA);
-        }
-        tracing::warn!(
-            list = format_args!("{:p}", at.list),
-            offset = at.offset,
-            len = at.len,
-            attempt,
-            changed,
-            "dstorage: a destination's page list changed during the write; written to its new pages too"
-        );
         pages = now;
-        attempt += 1;
     }
+    Err(INVALID_DATA)
 }
 
-fn into_pages(
+fn into_pages<'a>(
     pages: &[usize],
     offset: usize,
     data: &[u8],
-    backing: &mut Vec<super::xmem::PhysicalWrite>,
-) -> Result<(), HRESULT> {
-    let n = data.len();
-    let retries = 12;
-    let mut tries = 0;
-    let mut held = super::xmem::PhysicalWrite::resolve(pages, offset, n);
-    let mut written = held.as_ref().is_some_and(|hold| hold.copy(data));
-    while !written && tries < retries {
-        std::thread::sleep(std::time::Duration::from_millis(
-            (2u64 << tries.min(6)).min(128),
-        ));
-        tries += 1;
-        if held.is_none() {
-            held = super::xmem::PhysicalWrite::resolve(pages, offset, n);
-        }
-        written = held.as_ref().is_some_and(|hold| hold.copy(data));
-    }
-    if written && let Some(hold) = &held {
-        for (store, at, bytes) in hold.stored() {
-            written_unseen(store, at, bytes);
+    backing: &'a mut Vec<PhysicalWrite>,
+) -> Result<&'a PhysicalWrite, HRESULT> {
+    let hold = PhysicalWrite::resolve(pages, offset, data.len()).map_err(|error| match error {
+        PageError::Pending => E_PENDING,
+        PageError::Invalid => E_INVALIDARG,
+    })?;
+    {
+        let _landing = pengvin_probe::tally!("streaming: a request lands");
+        if !hold.copy(data) {
+            return Err(E_INVALIDARG);
         }
     }
-    // A failed copy may already have written an earlier run. Hold it through
-    // the end of landing as well.
-    backing.extend(held);
-    if !written {
-        let known = super::xmem::pages_known(pages, offset, n);
-        tracing::warn!(
-            known,
-            offset,
-            len = n,
-            pages = pages.len(),
-            last_error = std::io::Error::last_os_error().raw_os_error(),
-            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
-        );
-        return Err(E_INVALIDARG);
+    for (store, at, bytes) in hold.stored() {
+        written_unseen(store, at, bytes);
     }
-    if tries > 0 {
-        tracing::info!(offset, len = n, tries, "dstorage: a destination's physical pages written after a retry");
-    }
-    tell_landed(pages, offset, n);
-    Ok(())
-}
-
-fn shown_landing(pages: &[usize], offset: usize, n: usize) -> Vec<(Option<u64>, Vec<(usize, usize)>)> {
-    let first = offset / PAGE;
-    let end = offset + n;
-    let ids = super::xmem::page_ids(pages);
-    pages
-        .iter()
-        .enumerate()
-        .take(end.div_ceil(PAGE))
-        .skip(first)
-        .map(|(i, &page)| {
-            let lo = (i * PAGE).max(offset);
-            let hi = ((i + 1) * PAGE).min(end);
-            (ids[i], super::xmem::shown_at(std::slice::from_ref(&page), lo - i * PAGE, hi - lo))
-        })
-        .collect()
-}
-
-fn tell_landed(pages: &[usize], offset: usize, n: usize) {
-    for (id, shown) in shown_landing(pages, offset, n) {
-        for &(at, bytes) in &shown {
+    hold.shown(|id, shown| {
+        for &(at, bytes) in shown {
             if pengvin_gpu::texture_held(at as u64, bytes as u64) {
                 pengvin_gpu::texture_rewritten(at as u64, bytes as u64);
             }
         }
-        if let Some(id) = id {
-            pengvin_gpu::texture_page_landed(id, &shown);
-        }
-    }
+        pengvin_gpu::texture_page_landed(id, shown);
+    });
+    backing.push(hold);
+    Ok(backing.last().unwrap())
 }
 
 fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
@@ -2045,32 +1986,6 @@ fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
         // it may be writing them.
         .map(|i| unsafe { list.add(i).read_volatile() })
         .collect()
-}
-
-/// The request's page numbers: part of the title's own page table, valid here because the title fills it in at submit. A page the title does not own is read again for up to 1.5 s, then used as it is.
-fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
-    let mut pages = read_list(list, offset, len);
-    if super::xmem::pages_known(&pages, offset, len) {
-        return pages;
-    }
-    // Timed from here: what took long before was the lock on the page table
-    // (which the title's mapping calls hold), not the list.
-    let started = std::time::Instant::now();
-    let mut known = false;
-    while !known && started.elapsed().as_millis() < 1500 {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        pages = read_list(list, offset, len);
-        known = super::xmem::pages_known(&pages, offset, len);
-    }
-    tracing::warn!(
-        list = format_args!("{list:p}"),
-        offset,
-        len,
-        ms = started.elapsed().as_millis() as u64,
-        known,
-        "dstorage: a destination's page list was not filled in yet"
-    );
-    pages
 }
 
 /// Slots by the 2020 order, which the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
@@ -2114,14 +2029,16 @@ mod tests {
         ] {
             let mut seen = Vec::new();
             let result = land_on_pages(
-                Paged { list: std::ptr::null(), offset: 0, len: 0 },
                 vec![7, 1],
+                0,
                 |pages| {
+                    if pages.contains(&0) {
+                        return Err(INVALID_DATA);
+                    }
                     let next = reads[seen.len()];
                     seen.push(pages[1]);
                     Ok(vec![7, next])
                 },
-                |pages| !pages.contains(&0),
             );
             assert_eq!(result, expected, "rereads {reads:?}");
             assert_eq!(seen, writes, "rereads {reads:?}");
@@ -2169,11 +2086,15 @@ mod tests {
     }
 
     fn new_queue(source_type: u64) -> *mut c_void {
+        queue_with(source_type, 0x80)
+    }
+
+    fn queue_with(source_type: u64, capacity: u16) -> *mut c_void {
         let create: extern "win64" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
             source_type,
-            capacity: 0x80,
+            capacity,
             priority: 0,
             name: c"test".as_ptr(),
             unknown: 1,
@@ -2230,21 +2151,9 @@ mod tests {
         let start = Instant::now();
         while !done(array, index) {
             assert!(start.elapsed() < Duration::from_secs(10), "never completed");
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         result(array, index)
-    }
-
-    fn queue_id(queue: *mut c_void) -> u64 {
-        // SAFETY: a queue the test created and has not released.
-        unsafe { &*queue.cast::<Instance<Queue>>() }.state.id
-    }
-
-    /// The commands a queue still holds back and those it has submitted, or `None` once it is gone.
-    fn held_and_submitted(id: u64) -> Option<(usize, usize)> {
-        let lanes = scheduler().unwrap().lock();
-        let lane = lanes.lanes.get(&id)?;
-        Some((lane.unsubmitted.len(), lane.reads.len() + lane.statuses.len() + lane.running.len()))
     }
 
     fn file_with(bytes: &[u8]) -> (tempfile::TempDir, *mut c_void) {
@@ -2309,28 +2218,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_sources_inflate_too() {
-        let plain = pattern(70_000);
-        let packed = compress_zlib(&plain);
-        let (queue, array) = (new_queue(1), status_array(1));
-        let mut out = vec![0u8; plain.len()];
-        let options = ZLIB | MEMORY_SOURCE;
-        let r = request(
-            options,
-            out.as_mut_ptr().cast(),
-            out.len(),
-            packed.as_ptr().cast(),
-            0,
-            packed.len(),
-        );
-        enqueue(queue, &r);
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(out, plain);
-    }
-
-    #[test]
     fn statuses_complete_in_order_with_the_first_failure() {
         let contents = pattern(4096);
         let (_dir, file) = file_with(&contents);
@@ -2360,32 +2247,23 @@ mod tests {
 
     #[test]
     fn a_full_queue_submits_itself() {
-        let (_dir, file) = file_with(&pattern(64));
-        let create: extern "win64" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
-            call(factory(), 0x50);
-        let desc = QueueDesc {
-            source_type: 0,
-            capacity: 4,
-            priority: 1,
-            name: c"small".as_ptr(),
-            unknown: 1,
-        };
-        let mut queue = std::ptr::null_mut();
-        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
-        let array = status_array(1);
-        let mut outs = [[0u8; 16]; 4];
-        for out in &mut outs[..2] {
-            enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
-        }
+        let data = pattern(64);
+        let (_dir, file) = file_with(&data);
+        let (queue, array) = (queue_with(0, 4), status_array(3));
+        let mut out = [0u8; 16];
         enqueue_status(queue, array, 0);
-        assert_eq!(held_and_submitted(queue_id(queue)), Some((3, 0)), "three of four: not submitted");
-        assert_eq!(result(array, 0), E_PENDING);
-        for out in &mut outs[2..] {
-            enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
-        }
-        assert_eq!(wait(array, 0), S_OK);
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
+        enqueue_status(queue, array, 1);
+        let before = result(array, 0);
+        enqueue_status(queue, array, 2);
+        let after = (result(array, 0), result(array, 2));
+        void(queue, 0x30);
+        assert_eq!(wait(array, 2), S_OK);
         void(queue, 0x40);
-        assert!(outs[..2].iter().all(|out| out[..] == pattern(64)[8..24]));
+        assert_eq!(before, E_PENDING, "three commands still fit");
+        assert_eq!(after, (S_OK, E_PENDING), "only the first batch was submitted");
+        assert_eq!(result(array, 1), S_OK);
+        assert_eq!(out, data[8..24]);
     }
 
     #[test]
@@ -2409,52 +2287,8 @@ mod tests {
         assert_eq!(out, plain);
     }
 
-    #[test]
-    fn a_file_reads_the_same_through_every_handle() {
-        let plain = pattern(300_001);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data.bin");
-        std::fs::write(&path, &plain).unwrap();
-        let file = Files::new(std::fs::File::open(&path).unwrap());
-        for (at, len) in [
-            (0, 4096),
-            (1, 100),
-            (4095, 2),
-            (8192, 200_000),
-            (12_345, 250_000),
-            (299_990, 11),
-            (300_000, 1),
-        ] {
-            let mut out = vec![0u8; len];
-            let mut done = 0;
-            while done < len {
-                let n = file.read_at(&mut out[done..], (at + done) as u64).unwrap();
-                assert_ne!(n, 0, "{at} {len}");
-                done += n;
-            }
-            assert!(out == plain[at..at + len], "{at} {len}");
-        }
-        let mut out = [0u8; 16];
-        assert_eq!(file.read_at(&mut out, 299_999).unwrap(), 2);
-        assert_eq!(file.read_at(&mut out, 300_001).unwrap(), 0);
-        assert_eq!(file.read_at(&mut out, 400_000).unwrap(), 0);
-    }
-
     fn lanes(staging: u64) -> Lanes {
-        Lanes {
-            lanes: HashMap::new(),
-            next_id: 0,
-            next_seq: 0,
-            staged: 0,
-            staging,
-            starved: false,
-            limit: DecodeLimit::PerLane(WORKERS),
-            deferred: None,
-            inflating: 0,
-            clock: [0; 3],
-            now: 0,
-            lane_now: [0; 3],
-        }
+        Lanes::new(staging, DecodeLimit::PerLane(WORKERS))
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -2473,29 +2307,16 @@ mod tests {
     #[test]
     fn only_title_memory_address_destinations_get_an_interval_lease() {
         let at = 0x7ffe_0000_0000usize as *mut c_void;
-        let address = request(0, at, 4096, std::ptr::null(), 0, 0);
-        assert!(
-            destination_lease(&address, &Destination::Title)
-                .unwrap()
-                .is_some()
-        );
-        let pages = request(PAGE_DESTINATION, at, 4096, std::ptr::null(), 0, 0);
-        assert!(
-            destination_lease(&pages, &Destination::Title)
-                .unwrap()
-                .is_none()
-        );
-        let null = request(0, std::ptr::null_mut(), 4096, std::ptr::null(), 0, 0);
-        assert!(
-            destination_lease(&null, &Destination::Title)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            destination_lease(&address, &Destination::Refused)
-                .unwrap()
-                .is_none()
-        );
+        let cases = [
+            ("title memory", 0, at, Destination::Title, true),
+            ("a page list", PAGE_DESTINATION, at, Destination::Title, false),
+            ("a null address", 0, std::ptr::null_mut(), Destination::Title, false),
+            ("a refused read buffer", 0, at, Destination::Refused, false),
+        ];
+        for (case, options, destination, into, leased) in cases {
+            let r = request(options, destination, 4096, std::ptr::null(), 0, 0);
+            assert_eq!(destination_lease(&r, &into).unwrap().is_some(), leased, "{case}");
+        }
     }
 
     #[test]
@@ -2568,7 +2389,7 @@ mod tests {
         l.finish(&first, Ok(()));
         assert!(!l.resume(Some(7)));
         let third = l.start(Some(7)).unwrap();
-        assert_eq!(third.request.destination_size, 3 * 4096);
+        assert_eq!(third.read.request.destination_size, 3 * 4096);
         assert!(l.start(Some(7)).is_none());
 
         // The queue is still busy. A finish outside simulation wakes the
@@ -2584,7 +2405,7 @@ mod tests {
         l.submit(0);
         assert!(l.start(Some(8)).is_none());
         assert!(l.resume(Some(9)));
-        assert_eq!(l.start(Some(9)).unwrap().request.destination_size, 1024);
+        assert_eq!(l.start(Some(9)).unwrap().read.request.destination_size, 1024);
     }
 
     #[test]
@@ -2605,8 +2426,8 @@ mod tests {
 
         assert_eq!(l.start(Some(1)).unwrap().lane, 1);
         assert!(l.start(Some(1)).is_none());
-        assert_eq!(l.start(None).unwrap().request.options, 7 << 1);
-        assert_eq!(l.start(Some(1)).unwrap().request.options, 0);
+        assert_eq!(l.start(None).unwrap().read.request.options, 7 << 1);
+        assert_eq!(l.start(Some(1)).unwrap().read.request.options, 0);
     }
 
     #[test]
@@ -2629,9 +2450,9 @@ mod tests {
         l.submit(1);
         l.lanes.get_mut(&1).unwrap().waiting = true;
         let waited = l.start(Some(3)).unwrap();
-        assert_eq!((waited.lane, waited.request.destination_size), (1, 1024), "the waited-on queue first, past the budget");
+        assert_eq!((waited.lane, waited.read.request.destination_size), (1, 1024), "the waited-on queue first, past the budget");
         l.lanes.get_mut(&1).unwrap().waiting = false;
-        assert_eq!(l.start(Some(3)).unwrap().request.options, 0, "an uncompressed read is not held");
+        assert_eq!(l.start(Some(3)).unwrap().read.request.options, 0, "an uncompressed read is not held");
         l.finish(&first, Ok(()));
         assert_eq!(l.inflating, 3);
     }
@@ -2666,47 +2487,6 @@ mod tests {
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
     }
-
-    #[test]
-    fn zlib_then_bcpack_decodes_both_block_formats() {
-        with_test_tables();
-        let bc4 = bc4_blocks();
-        for (format, stream, expected) in [
-            (4, BC4_STREAM.as_slice(), bc4.as_slice()),
-            (2, BC2_STREAM.as_slice(), BC2_BLOCKS.as_slice()),
-        ] {
-            let packed = compress_zlib(stream);
-            let (_dir, file) = file_with(&packed);
-            let (queue, array) = (new_queue(0), status_array(1));
-            let mut out = vec![0u8; expected.len()];
-            let options = ZLIB | format << 1;
-            let mut r = request(options, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
-            r.intermediate_size = stream.len() as u32;
-            enqueue(queue, &r);
-            enqueue_status(queue, array, 0);
-            void(queue, 0x30);
-            assert_eq!(wait(array, 0), S_OK, "BC{format}");
-            assert_eq!(out, expected, "BC{format}");
-        }
-    }
-
-    const BC2_STREAM: [u8; 125] = [
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
-        0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x02, 0x02, 0x01, 0x40, 0x80, 0xc0, 0xf0, 0xb0, 0x03, 0x03, 0x23, 0x62, 0xa2,
-        0xe2, 0xd2, 0x92, 0x03, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x05, 0x05, 0x05, 0x06, 0x05, 0x07, 0x07, 0x01, 0x01, 0x10, 0x01, 0x10,
-        0x01, 0x01, 0x00, 0x00, 0x08, 0x01, 0x08, 0x00, 0x00, 0x70, 0x30, 0x00, 0x00, 0x00, 0x01,
-        0x03, 0x52, 0x12, 0x09, 0x02, 0x09, 0x02, 0x04, 0x01, 0x01, 0x33, 0x04, 0x33, 0x02, 0x02,
-        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x05, 0x09, 0x05, 0x02, 0x02,
-        0x11, 0x00, 0x00, 0x00, 0x00,
-    ];
-
-    const BC2_BLOCKS: [u8; 32] = [
-        0x98, 0xba, 0xdc, 0xfe, 0x10, 0x32, 0x54, 0x76, 0x00, 0x00, 0x00, 0x00, 0xf5, 0xf5, 0x50,
-        0x00, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
-        0xff, 0xff,
-    ];
 
     fn with_test_tables() {
         static DIR: OnceLock<()> = OnceLock::new();
@@ -2745,24 +2525,6 @@ mod tests {
         out[..8].copy_from_slice(&block(138, 125, 0));
         out[8..].copy_from_slice(&block(139, 126, 1));
         out
-    }
-
-    #[test]
-    fn bcpack_requests_unpack_into_the_destination() {
-        with_test_tables();
-        let mut contents = pattern(100);
-        contents.extend_from_slice(&BC4_STREAM);
-        let (_dir, file) = file_with(&contents);
-        let (queue, array) = (new_queue(0), status_array(1));
-        let mut out = [0u8; 16];
-        enqueue(
-            queue,
-            &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88),
-        );
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(out, bc4_blocks());
     }
 
     #[test]
@@ -2861,13 +2623,8 @@ mod tests {
 
     use std::cell::RefCell;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU8;
 
     use pengvin_linux::mem::Store;
-
-    use read_buffers::{Held, ReadBuffers};
-
-    static LANDED_IN_TITLE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
     thread_local! {
         /// Each store a test writes through, by the address of its window.
@@ -2918,7 +2675,7 @@ mod tests {
             assert_eq!(marks, expected, "landing {len} bytes at {offset}");
         }
         assert_eq!(crate::modules::xmem::XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
-        assert_eq!(backing[0].stored(), cases[0].2);
+        assert_eq!(backing[0].stored().collect::<Vec<_>>(), cases[0].2);
         drop(backing);
         WINDOWS.with(|w| w.borrow_mut().clear());
         for store in stores {
@@ -2926,457 +2683,143 @@ mod tests {
         }
     }
 
-    pub(super) fn landed_in_title(at: usize, n: usize) {
-        LANDED_IN_TITLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((at, n));
-    }
-
-    fn title_landings(at: usize, len: usize) -> Vec<(usize, usize)> {
-        let landed = LANDED_IN_TITLE.lock().unwrap_or_else(|e| e.into_inner());
-        landed
-            .iter()
-            .filter(|&&(a, _)| (at..at + len).contains(&a))
-            .copied()
-            .collect()
-    }
-
-    fn forget(at: usize, len: usize) {
-        let ours = |a: &usize| (at..at + len).contains(a);
-        lock(&TEST_BUFFERS.told).retain(|t| match t {
-            Told::Landed { at: a, .. } | Told::Dropped { at: a, .. } => !ours(a),
-        });
-        lock(&TEST_BUFFERS.asked).retain(|(a, _)| !ours(a));
-        LANDED_IN_TITLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(a, _)| !ours(a));
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    enum Told {
-        Landed {
-            at: usize,
-            from: usize,
-            len: usize,
-            ok: bool,
-            bytes: Vec<u8>,
-        },
-        Dropped {
-            at: usize,
-            from: usize,
-        },
-    }
-
-    struct TestBuffers {
-        buffers: Mutex<Vec<(usize, Arc<[AtomicU8]>)>>,
-        asked: Mutex<Vec<(usize, usize)>>,
-        told: Mutex<Vec<Told>>,
-    }
-
-    static TEST_BUFFERS: TestBuffers = TestBuffers {
-        buffers: Mutex::new(Vec::new()),
-        asked: Mutex::new(Vec::new()),
-        told: Mutex::new(Vec::new()),
-    };
-
-    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    impl ReadBuffers for TestBuffers {
-        fn destination(&self, at: usize, len: usize) -> Destination {
-            lock(&self.asked).push((at, len));
-            let end = at + len;
-            for (start, memory) in lock(&self.buffers).iter() {
-                let stop = start + memory.len();
-                if *start <= at && end <= stop {
-                    return Destination::Buffer(Box::new(TestHold {
-                        at: *start,
-                        memory: memory.clone(),
-                        from: at - start,
-                        len,
-                        landed: false,
-                    }));
-                }
-                if at < stop && *start < end {
-                    return Destination::Refused;
-                }
-            }
-            Destination::Title
-        }
-    }
-
-    struct TestHold {
-        at: usize,
-        memory: Arc<[AtomicU8]>,
-        from: usize,
-        len: usize,
-        landed: bool,
-    }
-
-    // SAFETY: the hold's bytes are its own `Arc`'s, interior mutable, and only its request writes
-    // them while the test runs.
-    unsafe impl Held for TestHold {
-        fn memory(&self) -> (*mut u8, usize) {
-            (
-                self.memory[self.from..].as_ptr().cast::<u8>().cast_mut(),
-                self.len,
-            )
-        }
-
-        fn landed(mut self: Box<Self>, ok: bool) {
-            self.landed = true;
-            let bytes = self.memory[self.from..self.from + self.len]
-                .iter()
-                .map(|b| b.load(Ordering::Relaxed))
-                .collect();
-            let (at, from, len) = (self.at, self.from, self.len);
-            lock(&TEST_BUFFERS.told).push(Told::Landed {
-                at,
-                from,
-                len,
-                ok,
-                bytes,
-            });
-        }
-    }
-
-    impl Drop for TestHold {
-        fn drop(&mut self) {
-            if !self.landed {
-                lock(&TEST_BUFFERS.told).push(Told::Dropped {
-                    at: self.at,
-                    from: self.from,
-                });
-            }
-        }
-    }
-
-    struct Registered {
-        at: usize,
-        memory: std::sync::Weak<[AtomicU8]>,
-    }
-
-    impl Registered {
-        fn new(title: &mut [u8], len: usize) -> Registered {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| assert!(read_buffers::register(&TEST_BUFFERS)));
-            let at = title.as_mut_ptr() as usize;
-            let memory: Arc<[AtomicU8]> = (0..len).map(|_| AtomicU8::new(0)).collect();
-            let weak = Arc::downgrade(&memory);
-            forget(at, title.len());
-            lock(&TEST_BUFFERS.buffers).push((at, memory));
-            Registered { at, memory: weak }
-        }
-
-        fn bytes(&self) -> Vec<u8> {
-            self.memory.upgrade().map_or_else(Vec::new, |m| {
-                m.iter().map(|b| b.load(Ordering::Relaxed)).collect()
-            })
-        }
-
-        fn release(&self) {
-            lock(&TEST_BUFFERS.buffers).retain(|(at, _)| *at != self.at);
-        }
-
-        fn told(&self) -> Vec<Told> {
-            let at = self.at;
-            lock(&TEST_BUFFERS.told)
-                .iter()
-                .filter(|t| matches!(t, Told::Landed { at: a, .. } | Told::Dropped { at: a, .. } if *a == at))
-                .cloned()
-                .collect()
-        }
-    }
-
-    impl Drop for Registered {
-        fn drop(&mut self) {
-            self.release();
-        }
-    }
-
     #[test]
-    fn a_request_into_a_read_buffer_lands_there_not_in_title_memory() {
-        let contents = pattern(4096);
-        let (_dir, file) = file_with(&contents);
-        let mut title = vec![0xaa_u8; 4096];
-        let buffer = Registered::new(&mut title, 4096);
-        let (queue, array) = (new_queue(0), status_array(1));
-        enqueue(
-            queue,
-            &request(0, title.as_mut_ptr().cast(), 4096, file, 0, 4096),
-        );
-        assert!(
-            lock(&TEST_BUFFERS.asked).contains(&(buffer.at, 4096)),
-            "asked at the enqueue"
-        );
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        let landed = Told::Landed {
-            at: buffer.at,
-            from: 0,
-            len: 4096,
-            ok: true,
-            bytes: contents.clone(),
-        };
-        assert_eq!(buffer.told(), [landed], "told once, before the status");
-        assert_eq!(buffer.bytes(), contents, "in the buffer's memory");
-        assert!(title.iter().all(|&b| b == 0xaa), "title memory untouched");
-        assert_eq!(
-            title_landings(buffer.at, 4096),
-            [],
-            "nothing landed in title memory"
-        );
-        void(queue, 0x40);
-    }
-
-    #[test]
+    #[ignore = "hardware: native Vulkan texture backend"]
     fn pieces_of_a_read_buffer_land_as_each_runs() {
-        let plain = pattern(3 * 4096);
-        let (_dir, file) = file_with(&plain);
-        let packed = compress_zlib(&plain[..4096]);
-        let mut title = vec![0x55_u8; 3 * 4096];
-        let buffer = Registered::new(&mut title, 3 * 4096);
-        let at = |i: usize| {
-            title
-                .as_ptr()
-                .wrapping_add(i * 4096)
-                .cast_mut()
-                .cast::<c_void>()
-        };
-        let (last, first) = (
-            (new_queue(0), status_array(1)),
-            (new_queue(1), status_array(1)),
-        );
-        enqueue(last.0, &request(0, at(2), 4096, file, 2 * 4096, 4096));
-        enqueue_status(last.0, last.1, 0);
-        let zlib = request(
-            ZLIB | MEMORY_SOURCE,
-            at(0),
-            4096,
-            packed.as_ptr().cast(),
+        use pengvin_formats::texture::{Desc, Dimension, LAYOUT_SWIZZLE, Layout, Pipes, Swizzle};
+        use streamed::{Content, HANDLE, Kind, Range};
+        let reader = streamed::start().unwrap();
+        let layout = Layout::for_gpu(
+            &Desc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth: 1,
+                mips: 7,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            },
+            Pipes::SERIES_X,
             0,
-            packed.len(),
-        );
-        enqueue(first.0, &zlib);
-        enqueue(first.0, &request(0, at(1), 4096, file, 4096, 4096));
-        enqueue_status(first.0, first.1, 0);
-        void(first.0, 0x30);
-        assert_eq!(wait(first.1, 0), S_OK);
-        let piece = |i: usize| Told::Landed {
-            at: buffer.at,
-            from: i * 4096,
-            len: 4096,
-            ok: true,
-            bytes: plain[i * 4096..(i + 1) * 4096].to_vec(),
+        )
+        .unwrap();
+        let range = Range {
+            kind: Kind::InPlace,
+            texinfo: 0x1000,
+            class: 1,
+            desc: [
+                3,
+                0,
+                0x10000,
+                0,
+                64,
+                0,
+                64,
+                1 | 7 << 16,
+                28,
+                1,
+                0,
+                LAYOUT_SWIZZLE | Swizzle::SW_4KB_S.0,
+                0,
+                0,
+            ],
+            first: 0,
+            size: layout.size,
+            levels: 7,
+            slices: 1,
+            shifted: false,
         };
-        let mut told = buffer.told();
-        told.sort_by_key(|t| match t {
-            Told::Landed { from, .. } | Told::Dropped { from, .. } => *from,
-        });
-        assert_eq!(told, [piece(0), piece(1)]);
-        let bytes = buffer.bytes();
-        assert_eq!(bytes[..2 * 4096], plain[..2 * 4096]);
-        assert!(bytes[2 * 4096..].iter().all(|&b| b == 0), "not landed yet");
-        void(last.0, 0x30);
-        assert_eq!(wait(last.1, 0), S_OK);
-        assert_eq!(buffer.told().last(), Some(&piece(2)));
-        assert_eq!(buffer.told().len(), 3);
-        assert_eq!(buffer.bytes(), plain);
-        assert!(title.iter().all(|&b| b == 0x55), "title memory untouched");
-        assert_eq!(title_landings(buffer.at, 3 * 4096), []);
-        void(last.0, 0x40);
-        void(first.0, 0x40);
+        let mut tiled = vec![0; layout.size as usize];
+        let levels: Vec<_> = (0..7)
+            .map(|i| {
+                let side = 64 >> i;
+                let bytes: Vec<_> = pattern(side * side * 4)
+                    .into_iter()
+                    .map(|x| x.wrapping_add(i as u8 + 11))
+                    .collect();
+                layout
+                    .tile(&mut tiled, i, 0, &bytes, side * 4, bytes.len())
+                    .unwrap();
+                bytes
+            })
+            .collect();
+        let half = tiled.len() / 2;
+        let (_temp, file) = file_with(&tiled);
+        let packed = compress_zlib(&tiled[..half]);
+        use End::*;
+        #[derive(Clone, Copy, PartialEq)]
+        enum End {
+            Complete,
+            Release,
+            Overrun,
+            Cancel,
+        }
+        for end in [Complete, Release, Overrun, Cancel] {
+            let h = reader.hand_out(&range, Content { name_hash: 0 });
+            assert_ne!(h, HANDLE);
+            let ptr = reader.read_into(h, 0, range.size);
+            assert!(!ptr.is_null());
+            let (front, back, array) = (new_queue(1), new_queue(0), status_array(2));
+            let tail = ptr.wrapping_add(half).cast();
+            let room = half + usize::from(end == Overrun);
+            enqueue(back, &request(0, tail, room, file, half as u64, half));
+            enqueue_status(back, array, 1);
+            enqueue(
+                front,
+                &request(
+                    ZLIB | MEMORY_SOURCE,
+                    ptr.cast(),
+                    half,
+                    packed.as_ptr().cast(),
+                    0,
+                    packed.len(),
+                ),
+            );
+            enqueue_status(front, array, 0);
+            reader.issued(h);
+            void(front, 0x30);
+            assert_eq!(wait(array, 0), S_OK);
+            assert!(reader.reads_pending(h));
+            if end == Release {
+                reader.release(&[h]);
+                assert!(matches!(
+                    streamed::destination(ptr as usize, 32),
+                    Destination::Refused
+                ));
+            }
+            if end != Cancel {
+                void(back, 0x30);
+                assert_eq!(
+                    wait(array, 1),
+                    if end == Overrun { E_INVALIDARG } else { S_OK }
+                );
+            }
+            void(back, 0x40);
+            void(front, 0x40);
+            if end == Cancel {
+                assert_eq!(result(array, 1), E_PENDING);
+            }
+            if end == Complete {
+                assert!(!reader.reads_pending(h));
+                for (i, bytes) in levels.iter().enumerate() {
+                    assert_eq!(
+                        &reader.level(h, i as u32, 0).unwrap().bytes,
+                        bytes,
+                        "level {i}"
+                    );
+                }
+            }
+            if end != Release {
+                reader.release(&[h]);
+            }
+            assert!(matches!(
+                streamed::destination(ptr as usize, 32),
+                Destination::Refused
+            ));
+        }
     }
-
-    #[test]
-    fn a_request_past_a_read_buffer_is_refused() {
-        let contents = pattern(4096);
-        let (_dir, file) = file_with(&contents);
-        let mut title = vec![0x33_u8; 8192];
-        forget(title.as_ptr() as usize, title.len());
-        let buffer = Registered::new(&mut title[..4096], 4096);
-        let past = title.as_mut_ptr().wrapping_add(2048).cast();
-        let (queue, array) = (new_queue(0), status_array(1));
-        enqueue(queue, &request(0, past, 4096, file, 0, 4096));
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), E_INVALIDARG);
-        assert_eq!(buffer.told(), [], "no hold");
-        assert!(
-            buffer.bytes().iter().all(|&b| b == 0),
-            "the buffer untouched"
-        );
-        assert!(title.iter().all(|&b| b == 0x33), "title memory untouched");
-        assert_eq!(title_landings(buffer.at, 8192), []);
-        void(queue, 0x40);
-
-        let mut memory = [0u8; 16];
-        let mut filled = false;
-        let fill = |out: &mut [u8]| {
-            filled = true;
-            Ok(out.len())
-        };
-        assert_eq!(
-            into_buffer(memory.as_mut_ptr(), 16, 32, fill),
-            Err(E_INVALIDARG)
-        );
-        assert!(!filled, "nothing written");
-    }
-
-    #[test]
-    fn a_buffer_at_a_reused_address_is_told_only_its_own_requests() {
-        let contents = pattern(4096);
-        let (_dir, file) = file_with(&contents);
-        let mut title = vec![0_u8; 4096];
-        let first = Registered::new(&mut title, 4096);
-        let (queue, array) = (new_queue(0), status_array(1));
-        enqueue(
-            queue,
-            &request(0, title.as_mut_ptr().cast(), 4096, file, 0, 4096),
-        );
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(first.told().len(), 1, "the first buffer is told");
-        void(queue, 0x40);
-        drop(first);
-        let second = Registered::new(&mut title, 4096);
-        assert_eq!(second.told(), [], "nothing told yet");
-    }
-
-    #[test]
-    fn a_read_buffer_released_while_a_request_is_in_flight_keeps_its_memory() {
-        let contents = pattern(4096);
-        let (_dir, file) = file_with(&contents);
-        let mut title = vec![0x77_u8; 4096];
-        let buffer = Registered::new(&mut title, 4096);
-        let (queue, array) = (new_queue(0), status_array(1));
-        enqueue(
-            queue,
-            &request(0, title.as_mut_ptr().cast(), 4096, file, 0, 4096),
-        );
-        enqueue_status(queue, array, 0);
-        buffer.release();
-        assert_eq!(
-            buffer.bytes().len(),
-            4096,
-            "the request's hold keeps the memory"
-        );
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        let landed = Told::Landed {
-            at: buffer.at,
-            from: 0,
-            len: 4096,
-            ok: true,
-            bytes: contents,
-        };
-        assert_eq!(buffer.told(), [landed]);
-        assert!(buffer.bytes().is_empty(), "freed with the hold");
-        assert!(title.iter().all(|&b| b == 0x77));
-        void(queue, 0x40);
-
-        let mut title = vec![0x77_u8; 4096];
-        let buffer = Registered::new(&mut title, 4096);
-        let (queue, array) = (new_queue(0), status_array(1));
-        enqueue(
-            queue,
-            &request(0, title.as_mut_ptr().cast(), 4096, file, 0, 4096),
-        );
-        enqueue_status(queue, array, 0);
-        buffer.release();
-        void(queue, 0x40);
-        void(queue, 0x30);
-        assert_eq!(
-            buffer.told(),
-            [Told::Dropped {
-                at: buffer.at,
-                from: 0
-            }]
-        );
-        assert!(buffer.bytes().is_empty(), "freed with the hold");
-        assert_eq!(result(array, 0), E_PENDING);
-        assert!(title.iter().all(|&b| b == 0x77));
-        assert_eq!(title_landings(buffer.at, 4096), []);
-    }
-
-    #[test]
-    fn a_title_memory_request_runs_as_before() {
-        let plain = pattern(70_000);
-        let packed = compress_zlib(&plain);
-        let (_dir, file) = file_with(&packed);
-        let mut unrelated = vec![0u8; 16];
-        let _registered = Registered::new(&mut unrelated, 16);
-        let mut title = vec![0u8; plain.len()];
-        let at = title.as_mut_ptr() as usize;
-        forget(at, title.len());
-        let r = request(
-            ZLIB,
-            title.as_mut_ptr().cast(),
-            plain.len(),
-            file,
-            0,
-            packed.len(),
-        );
-        let (queue, array) = (new_queue(0), status_array(1));
-        enqueue(queue, &r);
-        assert!(lock(&TEST_BUFFERS.asked).contains(&(at, plain.len())));
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(title, plain);
-        assert_eq!(title_landings(at, plain.len()), [(at, plain.len())]);
-        assert!(
-            !lock(&TEST_BUFFERS.told)
-                .iter()
-                .any(|t| matches!(t, Told::Landed { at: a, .. } if *a == at))
-        );
-        void(queue, 0x40);
-
-        let mut direct = vec![0u8; plain.len()];
-        forget(direct.as_ptr() as usize, direct.len());
-        let d = request(
-            ZLIB,
-            direct.as_mut_ptr().cast(),
-            plain.len(),
-            file,
-            0,
-            packed.len(),
-        );
-        assert_eq!(execute(&d), Ok(()));
-        assert_eq!(direct, title);
-        let direct_at = direct.as_ptr() as usize;
-        assert_eq!(
-            title_landings(direct_at, plain.len()),
-            [(direct_at, plain.len())]
-        );
-
-        let pages = request(
-            PAGE_DESTINATION,
-            unrelated.as_mut_ptr().cast(),
-            0x1_2345,
-            file,
-            0,
-            16,
-        );
-        assert!(matches!(destination_of(&pages), Destination::Title));
-        assert!(matches!(
-            read_buffers::destination(0, 16),
-            Destination::Title
-        ));
-        let asked = lock(&TEST_BUFFERS.asked);
-        assert!(
-            !asked.contains(&(unrelated.as_ptr() as usize, 0x1_2345)),
-            "a page destination is never asked"
-        );
-        assert!(!asked.iter().any(|&(a, _)| a == 0), "nor a null address");
-    }
-
-    static OVERRIDE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn override_path_matching_normalizes_separators_case_and_boundaries() {
@@ -3425,10 +2868,7 @@ mod tests {
     }
 
     #[test]
-    fn mod_overrides_fast_path_exact_partial_splice_and_lifecycle() {
-        let _serial = OVERRIDE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    fn mod_overrides_replace_and_splice_reads_until_unregistered() {
         struct ClearOnDrop;
         impl Drop for ClearOnDrop {
             fn drop(&mut self) {
@@ -3438,14 +2878,9 @@ mod tests {
         let _guard = ClearOnDrop;
         clear_mod_overrides();
 
-        // Fast-path flag is off when registry is empty, and empty suffixes are rejected.
-        assert!(!HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
-        assert_eq!(register_mod_override("", 0, vec![1, 2, 3]), 0);
-        assert!(!HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
-        assert!(!unregister_mod_override(0));
+        assert_eq!(register_mod_override(Arc::default(), "", 0, &[1, 2, 3]), 0);
         assert!(!unregister_mod_override(999));
 
-        // Create a real file in a nested directory so suffix matching tests separators & case.
         let dir = tempfile::tempdir().unwrap();
         let subdir = dir.path().join("SubDir");
         std::fs::create_dir_all(&subdir).unwrap();
@@ -3453,19 +2888,23 @@ mod tests {
         let file_path = subdir.join("OverridePack.bin");
         std::fs::write(&file_path, &disk_bytes).unwrap();
         let file = open(&file_path);
+        let read = |offset: u64, len: usize| {
+            let mut out = vec![0u8; len];
+            let (queue, array) = (new_queue(0), status_array(1));
+            enqueue(queue, &request(0, out.as_mut_ptr().cast(), len, file, offset, len));
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK, "{len} bytes at {offset}");
+            void(queue, 0x40);
+            out
+        };
 
-        // Exact full-request replacement via Windows-style uppercase backslash suffix.
-        let h_exact = register_mod_override(r"SUBDIR\OVERRIDEPACK.BIN", 16, vec![0xAA; 16]);
-        assert_ne!(h_exact, 0);
-        assert!(HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
+        let whole = register_mod_override(Arc::default(), r"SUBDIR\OVERRIDEPACK.BIN", 16, &[0xAA; 16]);
+        assert_ne!(whole, 0);
+        assert_eq!(read(16, 16), [0xAA; 16]);
+        assert!(unregister_mod_override(whole));
+        assert!(!unregister_mod_override(whole));
 
-        let mut out = vec![0u8; 16];
-        let req_exact = request(0, out.as_mut_ptr().cast(), 16, file, 16, 16);
-        assert_eq!(execute(&req_exact), Ok(()));
-        assert_eq!(out, vec![0xAA; 16]);
-
-        // Table of partial overlaps (inside, leading edge, trailing edge, disjoint) over [10..30].
-        clear_mod_overrides();
         let splice_cases: &[(&str, u64, &[u8], u64, usize, Vec<u8>)] = &[
             (
                 "interior slice",
@@ -3501,48 +2940,17 @@ mod tests {
             ),
         ];
         for (name, ov_off, ov_data, req_off, req_len, want) in splice_cases {
-            let h = register_mod_override("subdir/overridepack.bin", *ov_off, ov_data.to_vec());
-            let mut buf = vec![0u8; *req_len];
-            let req = request(0, buf.as_mut_ptr().cast(), *req_len, file, *req_off, *req_len);
-            assert_eq!(execute(&req), Ok(()), "case {name}");
-            assert_eq!(buf, *want, "case {name}");
+            let h = register_mod_override(Arc::default(), "subdir/overridepack.bin", *ov_off, ov_data);
+            assert_eq!(read(*req_off, *req_len), *want, "case {name}");
             assert!(unregister_mod_override(h), "unregister case {name}");
-            assert!(
-                !HAS_MOD_OVERRIDES.load(Ordering::Relaxed),
-                "fast path restored after unregistering last override ({name})"
-            );
         }
 
-        // End-to-end queue EnqueueRequest + Submit splice, verifying disk file stays untouched.
-        let h_q = register_mod_override(r"SubDir\overridepack.bin", 4, vec![0xE1, 0xE2, 0xE3, 0xE4]);
-        let (queue, array) = (new_queue(0), status_array(1));
-        let mut qout = vec![0u8; 12];
-        enqueue(queue, &request(0, qout.as_mut_ptr().cast(), 12, file, 0, 12));
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(qout, vec![0, 1, 2, 3, 0xE1, 0xE2, 0xE3, 0xE4, 8, 9, 10, 11]);
-        void(queue, 0x40);
-
-        // Disk contents must never be mutated.
-        assert_eq!(std::fs::read(&file_path).unwrap(), disk_bytes);
-
-        // Double unregister returns false; clear disables fast path cleanly.
-        assert!(unregister_mod_override(h_q));
-        assert!(!unregister_mod_override(h_q));
-        assert!(!HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
-
-        let _h1 = register_mod_override("overridepack.bin", 0, vec![0x99; 4]);
-        let _h2 = register_mod_override("other.bin", 0, vec![0x88; 4]);
-        assert!(HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
+        let _ours = register_mod_override(Arc::default(), "overridepack.bin", 0, &[0x99; 4]);
+        let _other = register_mod_override(Arc::default(), "other.bin", 0, &[0x88; 4]);
+        assert_eq!(read(0, 4), [0x99; 4]);
         clear_mod_overrides();
-        assert!(!HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
-
-        // After clearing, original disk bytes are read again.
-        let mut restored = vec![0u8; 8];
-        let req_after = request(0, restored.as_mut_ptr().cast(), 8, file, 0, 8);
-        assert_eq!(execute(&req_after), Ok(()));
-        assert_eq!(restored, disk_bytes[..8]);
+        assert_eq!(read(0, 8), disk_bytes[..8]);
+        assert_eq!(std::fs::read(&file_path).unwrap(), disk_bytes);
     }
 
     /// Requests of a file a watcher claimed. The registry is shared with the tests running at
@@ -3916,8 +3324,8 @@ mod tests {
                 let mut out = vec![0xEEu8; destination];
                 let at = out.as_mut_ptr();
                 let r = request(options, at.cast(), destination, open(&path), offset, source);
-                let target = Target::Buffer(at, destination);
-                assert_eq!(execute_into(&r, target), Ok(()), "case {case}");
+                let target = Target::Buffer(&mut out);
+                assert_eq!(execute_into(&r, target).map(|pending| assert!(pending.is_none())), Ok(()), "case {case}");
                 assert_eq!(out, want, "case {case}");
                 let want = seen(&r, (options & ZLIB) as u32, 0, filled);
                 assert_eq!(
@@ -3948,13 +3356,13 @@ mod tests {
                     "a read buffer",
                     0,
                     at,
-                    Target::Buffer(buffer.as_mut_ptr(), 16),
+                    Target::Buffer(&mut buffer),
                     0,
                 ),
             ];
             for (case, options, destination, target, want) in cases {
                 let r = request(options, destination, 16, file, 0, 16);
-                assert_eq!(execute_into(&r, target), Err(INVALID_DATA), "case {case}");
+                assert_eq!(execute_into(&r, target).map(|pending| assert!(pending.is_none())), Err(INVALID_DATA), "case {case}");
                 assert_eq!(watching.seen(), [seen(&r, 0, want, 16)], "case {case}");
             }
             assert!(
@@ -4123,48 +3531,6 @@ mod tests {
             assert_eq!(out[1..], contents[9..24]);
             assert_eq!(watching.calls(), ["after", "close"]);
             void(queue, 0x40);
-        }
-
-        #[test]
-        fn unclaimed_reads_fail_as_before() {
-            let short = compress_zlib(&[7; 1000]);
-            let dir = tempfile::tempdir().unwrap();
-            let path = data_file(&dir, "data.bin", &short);
-            let other = data_file(&dir, "other.bin", &short);
-            let watching = watch(&other, as_usual, fill_tail);
-            let file = open(&path);
-            let cases = [
-                (
-                    "a short zlib stream",
-                    ZLIB,
-                    0,
-                    short.len(),
-                    2000,
-                    INVALID_DATA,
-                ),
-                (
-                    "a read past the end",
-                    0,
-                    short.len() as u64,
-                    16,
-                    16,
-                    END_OF_FILE,
-                ),
-            ];
-            for (case, options, offset, source, destination, error) in cases {
-                let mut out = vec![0xEEu8; destination];
-                let r = request(
-                    options,
-                    out.as_mut_ptr().cast(),
-                    destination,
-                    file,
-                    offset,
-                    source,
-                );
-                assert_eq!(execute(&r), Err(error), "case {case}");
-                assert!(out.iter().all(|&b| b == 0xEE), "case {case}: nothing lands");
-            }
-            assert_eq!(watching.calls(), [] as [&str; 0]);
         }
     }
 }

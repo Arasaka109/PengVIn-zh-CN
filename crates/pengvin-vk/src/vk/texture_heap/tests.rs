@@ -1,6 +1,15 @@
 use std::collections::BTreeMap;
 
-use super::{BLOCK, HeapImage, Stats, TextureHeap};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use super::ranges::{Class, Fit, Key, Place, Ranges};
+use super::{
+    BLOCK, HeapImage, KEYS, Mutex, State, Stats, TextureHeap, bind_into, give_back_into,
+    spill_target, trim_spilled_into,
+};
+use crate::vk::VkError;
 use crate::vk::context::{VkBufferAlloc, VkContext};
 use crate::vk::ffi::*;
 use crate::vk::retile::cmd_transition_image;
@@ -12,6 +21,9 @@ const FORMATS: [(VkFormat, u64, &str); 3] = [
 ];
 
 const MIB: u64 = 1 << 20;
+
+const CARD: u32 = 0;
+const SPILL: u32 = 1;
 
 struct Rng(u64);
 
@@ -81,12 +93,6 @@ impl Texture {
     fn bytes(&self) -> u64 {
         (0..self.mips).map(|l| self.level_bytes(l)).sum()
     }
-}
-
-fn properties(ctx: &VkContext) -> VkPhysicalDeviceProperties {
-    let mut p: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-    unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut p) };
-    p
 }
 
 fn check_binds(ctx: &VkContext, images: &[(Texture, HeapImage)]) {
@@ -163,7 +169,7 @@ fn pattern(len: u64, seed: u64) -> Vec<u8> {
     out
 }
 
-fn host_buffer(ctx: &VkContext, size: u64, usage: VkFlags) -> VkBufferAlloc {
+fn host_buffer(ctx: &'static VkContext, size: u64, usage: VkFlags) -> VkBufferAlloc {
     let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     ctx.create_buffer(size.max(16), usage, host, false)
         .expect("host buffer")
@@ -174,25 +180,11 @@ fn regions(texture: &Texture, base: u64) -> Vec<VkBufferImageCopy2> {
     (0..texture.mips)
         .map(|level| {
             let (width, height) = texture.extent(level);
-            let region = VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                bufferOffset: at,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers {
-                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mipLevel: level,
-                    baseArrayLayer: 0,
-                    layerCount: 1,
-                },
-                imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                imageExtent: VkExtent3D {
-                    width,
-                    height,
-                    depth: 1,
-                },
-            };
+            let region = VkBufferImageCopy2::packed(
+                at,
+                VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, level, 0),
+                [width, height, 1],
+            );
             at += texture.level_bytes(level);
             region
         })
@@ -228,16 +220,7 @@ fn write_and_read_back(ctx: &'static VkContext, images: &[&(Texture, HeapImage)]
                 VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
             );
-            let copy = VkCopyBufferToImageInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-                pNext: std::ptr::null(),
-                srcBuffer: staging.buffer,
-                dstImage: *image,
-                dstImageLayout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                regionCount: regions.len() as u32,
-                pRegions: regions.as_ptr(),
-            };
-            unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &copy) };
+            unsafe { ctx.buffer_to_image(cmd, staging.buffer, (*image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), &regions) };
         }
         for (image, regions) in &copies {
             cmd_transition_image(
@@ -252,37 +235,13 @@ fn write_and_read_back(ctx: &'static VkContext, images: &[&(Texture, HeapImage)]
                 VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_READ_BIT,
             );
-            let copy = VkCopyImageToBufferInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                pNext: std::ptr::null(),
-                srcImage: *image,
-                srcImageLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dstBuffer: readback.buffer,
-                regionCount: regions.len() as u32,
-                pRegions: regions.as_ptr(),
-            };
-            unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
+            unsafe { ctx.image_to_buffer(cmd, (*image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), readback.buffer, &regions) };
         }
-        let to_host = VkMemoryBarrier2 {
-            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            pNext: std::ptr::null(),
-            srcStageMask: VK_PIPELINE_STAGE_2_COPY_BIT,
-            srcAccessMask: VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            dstStageMask: VK_PIPELINE_STAGE_2_HOST_BIT,
-            dstAccessMask: VK_ACCESS_2_HOST_READ_BIT,
-        };
-        let dep = VkDependencyInfo {
-            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            pNext: std::ptr::null(),
-            dependencyFlags: 0,
-            memoryBarrierCount: 1,
-            pMemoryBarriers: &to_host,
-            bufferMemoryBarrierCount: 0,
-            pBufferMemoryBarriers: std::ptr::null(),
-            imageMemoryBarrierCount: 0,
-            pImageMemoryBarriers: std::ptr::null(),
-        };
-        unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
+        let to_host = VkMemoryBarrier2::between(
+            (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+            (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT),
+        );
+        unsafe { ctx.barriers(cmd, &[to_host], &[], &[]) };
         Ok(())
     })
     .expect("upload and read back");
@@ -297,50 +256,88 @@ fn write_and_read_back(ctx: &'static VkContext, images: &[&(Texture, HeapImage)]
         );
         at += len;
     }
-    ctx.destroy_buffer_alloc(readback);
-    ctx.destroy_buffer_alloc(staging);
 }
 
-fn line(what: &str, s: &Stats, images: u64) {
-    eprintln!(
-        "texture heap {what}: images={images} blocks={} (small {}) block_mib={} used_mib={:.1} largest_free_mib={:.1} own={} own_mib={:.1}",
-        s.blocks,
-        s.small_blocks,
-        s.block_bytes / MIB,
-        s.used_bytes as f64 / MIB as f64,
-        s.largest_free as f64 / MIB as f64,
-        s.own,
-        s.own_bytes as f64 / MIB as f64,
-    );
+struct Bench {
+    state: Mutex<State>,
+    expansion: [Mutex<()>; KEYS],
+    next: Cell<u64>,
+    allocs: RefCell<Vec<(u64, u32)>>,
+    freed: RefCell<Vec<VkDeviceMemory>>,
 }
 
-fn usage(ctx: &VkContext, memory_type: u32) -> Option<u64> {
-    let heap = ctx.memory_properties.memoryTypes[memory_type as usize].heapIndex;
-    ctx.heap_budget(heap).map(|(_, used)| used)
-}
+impl Bench {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                ranges: Ranges::new(BLOCK),
+                slots: Vec::new(),
+                spilled_own_logged: 0,
+            }),
+            expansion: [const { Mutex::new(()) }; KEYS],
+            next: Cell::new(100),
+            allocs: RefCell::default(),
+            freed: RefCell::default(),
+        }
+    }
 
-fn usage_all(ctx: &VkContext) -> Option<u64> {
-    let heaps = (ctx.memory_properties.memoryHeapCount as usize).min(16);
-    (0..heaps as u32)
-        .filter_map(|heap| ctx.heap_budget(heap))
-        .map(|(_, used)| used)
-        .reduce(|a, b| a + b)
+    fn allocate(&self, size: u64, memory_type: u32) -> Result<VkDeviceMemory, VkError> {
+        self.allocs.borrow_mut().push((size, memory_type));
+        let memory = self.next.get();
+        self.next.set(memory + 1);
+        Ok(memory)
+    }
+
+    fn bind_with(
+        &self,
+        size: u64,
+        fits_card: bool,
+        allocate: impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
+        bound: VkResult,
+    ) -> Result<HeapImage, VkError> {
+        let req = VkMemoryRequirements {
+            size,
+            alignment: 4096,
+            memoryTypeBits: !0,
+        };
+        bind_into(
+            &self.state,
+            &self.expansion,
+            1,
+            req,
+            CARD,
+            Some(SPILL),
+            |_| fits_card,
+            allocate,
+            |_, _, _| bound,
+            |m| self.freed.borrow_mut().push(m),
+        )
+    }
+
+    fn bind(&self, size: u64, fits_card: bool) -> HeapImage {
+        self.bind_with(
+            size,
+            fits_card,
+            |size, memory_type, _| self.allocate(size, memory_type),
+            VK_SUCCESS,
+        )
+        .expect("bind")
+    }
+
+    fn give_back(&self, image: &HeapImage) {
+        give_back_into(&self.state, image, |m| self.freed.borrow_mut().push(m));
+    }
+
+    fn stats(&self) -> Stats {
+        self.state.lock().unwrap().ranges.stats()
+    }
 }
 
 #[test]
 fn streamed_textures_are_bound_into_blocks_that_stay() {
     let ctx = VkContext::global().expect("VkContext::global");
-    let p = properties(ctx);
-    let granularity = p.limitsAndSparse[48 / 8];
-    let allocation_limit = (p.limitsAndSparse[32 / 8] >> 32) as u32;
-    eprintln!(
-        "texture heap: adapter {} bufferImageGranularity={granularity:#x} maxMemoryAllocationCount={allocation_limit}",
-        ctx.device_name
-    );
-
     let heap = TextureHeap::new(ctx);
     let calls = heap.driver_calls();
-    let start = usage_all(ctx);
     let mut rng = Rng(0x7e47_4ea9);
     let small = Texture {
         format: 0,
@@ -367,7 +364,6 @@ fn streamed_textures_are_bound_into_blocks_that_stay() {
         .map(|t| (*t, heap.create(&t.info()).expect("create")))
         .collect();
     let made = heap.stats();
-    line("made", &made, heap.images());
     assert_eq!(
         (calls.allocated(), calls.freed()),
         (
@@ -380,31 +376,6 @@ fn streamed_textures_are_bound_into_blocks_that_stay() {
         made.spilled_blocks
     );
     check_binds(ctx, &images);
-    let moved = match (start, usage_all(ctx)) {
-        (Some(start), Some(now)) => Some(now.saturating_sub(start) / MIB),
-        _ => None,
-    };
-    eprintln!(
-        "texture heap: the card's memory in use moved {moved:?} MiB for {} MiB of blocks and {} MiB of its own",
-        made.block_bytes / MIB,
-        made.own_bytes / MIB
-    );
-    let mut alignments: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut types: BTreeMap<u32, usize> = BTreeMap::new();
-    for (_, image) in &images {
-        *alignments.entry(image.requirements.alignment).or_default() += 1;
-        *types.entry(image.memory_type).or_default() += 1;
-    }
-    let by_format: Vec<usize> = (0..3)
-        .map(|f| images.iter().filter(|(t, _)| t.format == f).count())
-        .collect();
-    let small = images
-        .iter()
-        .filter(|(_, i)| i.requirements.size <= super::ranges::SMALL_MOST);
-    eprintln!(
-        "texture heap: alignments {alignments:?}; memory types {types:?}; BC1/BC3/BC7 {by_format:?}; small {}",
-        small.count()
-    );
     assert_eq!(heap.images(), images.len() as u64);
     let blocks = made.blocks + made.spilled_blocks;
     let used = |s: &Stats| s.used_bytes + s.spilled_used_bytes;
@@ -440,10 +411,6 @@ fn streamed_textures_are_bound_into_blocks_that_stay() {
         .iter()
         .find(|(_, i)| i.requirements.size <= super::ranges::SMALL_MOST)
         .expect("a small texture");
-    eprintln!(
-        "texture heap: written and read back: {:?} at {:#x}, its neighbour {:?} at {:#x}, small {:?} at {:#x}",
-        pair[0].0, pair[0].1.offset, pair[1].0, pair[1].1.offset, small.0, small.1.offset
-    );
     if made.spilled_blocks == 0 && made.blocks > 1 {
         assert!(made.small_blocks >= 1 && made.blocks > made.small_blocks);
     }
@@ -464,7 +431,6 @@ fn streamed_textures_are_bound_into_blocks_that_stay() {
     }
     kept.extend(taken.into_iter().flatten());
     let half = heap.stats();
-    line("half freed", &half, heap.images());
     assert_eq!((layout(&half), own(&half)), (layout(&made), 0));
     assert!(used(&half) < used(&made));
     assert_eq!(
@@ -479,7 +445,6 @@ fn streamed_textures_are_bound_into_blocks_that_stay() {
         .map(|t| (*t, heap.create(&t.info()).expect("create again")))
         .collect();
     let remade = heap.stats();
-    line("made again", &remade, heap.images());
     assert_eq!(
         layout(&remade),
         layout(&made),
@@ -494,14 +459,11 @@ fn streamed_textures_are_bound_into_blocks_that_stay() {
     kept.append(&mut again);
     check_binds(ctx, &kept);
 
-    let memory_type = kept[0].1.memory_type;
-    let before = usage(ctx, memory_type);
     let (allocated, freed) = (calls.allocated(), calls.freed());
     for (_, image) in kept {
         heap.destroy(image);
     }
     let empty = heap.stats();
-    line("all destroyed", &empty, heap.images());
     assert_eq!(heap.images(), 0);
     assert_eq!(layout(&empty), layout(&made));
     assert_eq!((used(&empty), own(&empty)), (0, 0));
@@ -513,20 +475,11 @@ fn streamed_textures_are_bound_into_blocks_that_stay() {
         (allocated, freed + 1),
         "the driver's allocations and frees with every image destroyed"
     );
-    let emptied = usage(ctx, memory_type);
     drop(heap);
-    let dropped = usage(ctx, memory_type);
     assert_eq!(
         (calls.allocated(), calls.freed()),
         (allocated, freed + 1 + blocks),
         "the driver's allocations and frees with the heap dropped"
-    );
-    let mib = |u: Option<u64>| u.map(|u| u / MIB);
-    eprintln!(
-        "texture heap: card memory in use (MiB, logged only) with every image: {:?}, all destroyed: {:?}, heap dropped: {:?}",
-        mib(before),
-        mib(emptied),
-        mib(dropped)
     );
 }
 
@@ -546,7 +499,7 @@ fn the_heaps_lock_is_not_held_while_the_driver_allocates() {
         height: 8192,
         mips: 14,
     };
-    let allocations = std::cell::Cell::new(0);
+    let allocations = Cell::new(0);
     let allocate = |size, memory_type, op| {
         assert!(
             heap.state.try_lock().is_ok(),
@@ -570,11 +523,8 @@ fn the_heaps_lock_is_not_held_while_the_driver_allocates() {
 
 #[test]
 fn spill_target_decides_when_to_spill_without_touching_budget_for_placed() {
-    use super::ranges::{Class, Fit, Key, Place};
-    use super::spill_target;
-
     let key = Key {
-        memory_type: 0,
+        memory_type: CARD,
         class: Class::Large,
     };
     let placed = Fit::Placed(Place {
@@ -583,7 +533,7 @@ fn spill_target_decides_when_to_spill_without_touching_budget_for_placed() {
         size: 4096,
     });
     assert_eq!(
-        spill_target(0, placed, 4096, Some(1), |_| panic!(
+        spill_target(CARD, placed, 4096, Some(SPILL), |_| panic!(
             "placed must not query budget"
         )),
         None
@@ -595,7 +545,7 @@ fn spill_target_decides_when_to_spill_without_touching_budget_for_placed() {
             Fit::NewBlock(key),
             4096,
             true,
-            Some(1),
+            Some(SPILL),
             None,
             Some(BLOCK),
         ),
@@ -604,8 +554,8 @@ fn spill_target_decides_when_to_spill_without_touching_budget_for_placed() {
             Fit::NewBlock(key),
             4096,
             false,
-            Some(1),
-            Some(1),
+            Some(SPILL),
+            Some(SPILL),
             Some(BLOCK),
         ),
         (
@@ -622,32 +572,32 @@ fn spill_target_decides_when_to_spill_without_touching_budget_for_placed() {
             Fit::NewBlock(key),
             4096,
             false,
-            Some(0),
+            Some(CARD),
             None,
             None,
         ),
         (
             "own_fits",
             Fit::Own,
-            80 << 20,
+            80 * MIB,
             true,
-            Some(1),
+            Some(SPILL),
             None,
-            Some(80 << 20),
+            Some(80 * MIB),
         ),
         (
             "own_spills",
             Fit::Own,
-            80 << 20,
+            80 * MIB,
             false,
-            Some(1),
-            Some(1),
-            Some(80 << 20),
+            Some(SPILL),
+            Some(SPILL),
+            Some(80 * MIB),
         ),
     ];
     for (name, fit, size, fits, spill, want, want_need) in cases {
         let mut asked = None;
-        let got = spill_target(0, fit, size, spill, |need| {
+        let got = spill_target(CARD, fit, size, spill, |need| {
             asked = Some(need);
             fits
         });
@@ -658,357 +608,125 @@ fn spill_target_decides_when_to_spill_without_touching_budget_for_placed() {
 
 #[test]
 fn bind_into_spills_blocks_and_own_allocations_and_gives_them_back() {
-    use std::cell::Cell;
-
-    use super::ranges::Ranges;
-    use super::{KEYS, Mutex, State, bind_into, give_back_into};
-
-    let state = Mutex::new(State {
-        ranges: Ranges::new(BLOCK),
-        slots: Vec::new(),
-        spilled_own_logged: 0,
-    });
-    let expansion = [const { Mutex::new(()) }; KEYS];
-    let next_mem = Cell::new(100u64);
-    let allocs = std::cell::RefCell::new(Vec::<(u64, u32)>::new());
-    let freed = std::cell::RefCell::new(Vec::<VkDeviceMemory>::new());
-    let allocate = |size: u64, memory_type: u32, _: &'static str| {
-        allocs.borrow_mut().push((size, memory_type));
-        let h = next_mem.get();
-        next_mem.set(h + 1);
-        Ok(h as VkDeviceMemory)
-    };
-    let req = |size: u64| VkMemoryRequirements {
-        size,
-        alignment: 4096,
-        memoryTypeBits: !0,
-    };
-
-    // Card full: first 4 MiB image spills a new block on memory_type 1.
-    let a = bind_into(
-        &state,
-        &expansion,
-        1 as VkImage,
-        req(4 * MIB),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |m| freed.borrow_mut().push(m),
-    )
-    .expect("spilled block image a");
-    assert!(a.spilled);
-    assert_eq!(a.memory_type, 1);
-    assert!(!a.own_memory());
-
-    // Second 4 MiB image when card is still full reuses the existing spilled block (no new alloc).
-    let b = bind_into(
-        &state,
-        &expansion,
-        2 as VkImage,
-        req(4 * MIB),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |m| freed.borrow_mut().push(m),
-    )
-    .expect("spilled block image b");
-    assert!(b.spilled);
-    assert_eq!(b.memory_type, 1);
+    let bench = Bench::new();
+    let a = bench.bind(4 * MIB, false);
+    let b = bench.bind(4 * MIB, false);
     assert_eq!(b.memory, a.memory);
-    assert_eq!(allocs.borrow().as_slice(), &[(BLOCK, 1)]);
+    assert_eq!(*bench.allocs.borrow(), [(BLOCK, SPILL)]);
+    let big = bench.bind(80 * MIB, false);
+    for image in [&a, &b, &big] {
+        assert_eq!((image.spilled, image.memory_type), (true, SPILL));
+    }
+    assert!(!a.own_memory() && big.own_memory());
 
-    // Oversized image (> BLOCK) spills an own allocation and frees it on give_back.
-    let big = bind_into(
-        &state,
-        &expansion,
-        3 as VkImage,
-        req(80 * MIB),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |m| freed.borrow_mut().push(m),
-    )
-    .expect("spilled own image");
-    assert!(big.spilled);
-    assert!(big.own_memory());
-    assert_eq!(big.memory_type, 1);
-
-    let s = state.lock().unwrap().ranges.stats();
+    let s = bench.stats();
     assert_eq!((s.blocks, s.used_bytes, s.own_bytes), (0, 0, 0));
     assert_eq!(
         (s.spilled_blocks, s.spilled_used_bytes, s.spilled_own_bytes),
         (1, 8 * MIB, 80 * MIB)
     );
 
-    give_back_into(&state, &a, |m| freed.borrow_mut().push(m));
-    give_back_into(&state, &b, |m| freed.borrow_mut().push(m));
-    give_back_into(&state, &big, |m| freed.borrow_mut().push(m));
-    let s = state.lock().unwrap().ranges.stats();
+    for image in [&a, &b, &big] {
+        bench.give_back(image);
+    }
+    let s = bench.stats();
     assert_eq!(
         (s.spilled_blocks, s.spilled_used_bytes, s.spilled_own_bytes),
         (1, 0, 0)
     );
-    assert_eq!(freed.borrow().as_slice(), &[big.memory]);
+    assert_eq!(*bench.freed.borrow(), [big.memory]);
 }
 
 #[test]
 fn bind_into_retries_alternate_memory_type_when_chosen_allocation_fails() {
-    use std::cell::Cell;
-
-    use super::ranges::Ranges;
-    use super::{KEYS, Mutex, State, bind_into};
-
-    let req = VkMemoryRequirements {
-        size: 4 * MIB,
-        alignment: 4096,
-        memoryTypeBits: !0,
-    };
-
-    // Spill chosen (budget full), host-RAM alloc fails -> retries card and succeeds.
-    let state = Mutex::new(State {
-        ranges: Ranges::new(BLOCK),
-        slots: Vec::new(),
-        spilled_own_logged: 0,
-    });
-    let expansion = [const { Mutex::new(()) }; KEYS];
-    let attempts = std::cell::RefCell::new(Vec::<u32>::new());
-    let img = bind_into(
-        &state,
-        &expansion,
-        1 as VkImage,
-        req,
-        0,
-        Some(1),
-        |_| false,
-        |_, mt, _| {
-            attempts.borrow_mut().push(mt);
-            if mt == 1 {
-                Err(crate::vk::VkError::Vulkan(
-                    "host",
-                    VK_ERROR_OUT_OF_HOST_MEMORY,
-                ))
-            } else {
-                Ok(200 as VkDeviceMemory)
-            }
-        },
-        |_, _, _| VK_SUCCESS,
-        |_| {},
-    )
-    .expect("fallback to card");
-    assert_eq!(attempts.borrow().as_slice(), &[1, 0]);
-    assert!(!img.spilled);
-    assert_eq!(img.memory_type, 0);
-    assert_eq!(state.lock().unwrap().ranges.stats().blocks, 1);
-
-    // Card chosen (budget fits), card alloc fails -> retries spill and succeeds.
-    let state2 = Mutex::new(State {
-        ranges: Ranges::new(BLOCK),
-        slots: Vec::new(),
-        spilled_own_logged: 0,
-    });
-    let expansion2 = [const { Mutex::new(()) }; KEYS];
-    let attempts2 = std::cell::RefCell::new(Vec::<u32>::new());
-    let next = Cell::new(300u64);
-    let img2 = bind_into(
-        &state2,
-        &expansion2,
-        2 as VkImage,
-        req,
-        0,
-        Some(1),
-        |_| true,
-        |_, mt, _| {
-            attempts2.borrow_mut().push(mt);
-            if mt == 0 {
-                Err(crate::vk::VkError::Vulkan(
-                    "card",
-                    VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                ))
-            } else {
-                let h = next.get();
-                next.set(h + 1);
-                Ok(h as VkDeviceMemory)
-            }
-        },
-        |_, _, _| VK_SUCCESS,
-        |_| {},
-    )
-    .expect("fallback to spill");
-    assert_eq!(attempts2.borrow().as_slice(), &[0, 1]);
-    assert!(img2.spilled);
-    assert_eq!(img2.memory_type, 1);
-    assert_eq!(state2.lock().unwrap().ranges.stats().spilled_blocks, 1);
+    for (fits_card, refused, error, other) in [
+        (false, SPILL, VK_ERROR_OUT_OF_HOST_MEMORY, CARD),
+        (true, CARD, VK_ERROR_OUT_OF_DEVICE_MEMORY, SPILL),
+    ] {
+        let bench = Bench::new();
+        let attempts = RefCell::new(Vec::new());
+        let image = bench
+            .bind_with(
+                4 * MIB,
+                fits_card,
+                |size, memory_type, _| {
+                    attempts.borrow_mut().push(memory_type);
+                    if memory_type == refused {
+                        Err(VkError::Vulkan("refused", error))
+                    } else {
+                        bench.allocate(size, memory_type)
+                    }
+                },
+                VK_SUCCESS,
+            )
+            .expect("the other memory type");
+        assert_eq!(*attempts.borrow(), [refused, other]);
+        assert_eq!((image.spilled, image.memory_type), (other == SPILL, other));
+        let s = bench.stats();
+        let blocks = if other == SPILL {
+            s.spilled_blocks
+        } else {
+            s.blocks
+        };
+        assert_eq!(blocks, 1);
+    }
 }
 
 #[test]
 fn bind_into_rolls_back_pooled_and_dedicated_spills_on_bind_memory_failure() {
-    use std::cell::Cell;
-
-    use super::ranges::Ranges;
-    use super::{KEYS, Mutex, State, bind_into};
-
-    let state = Mutex::new(State {
-        ranges: Ranges::new(BLOCK),
-        slots: Vec::new(),
-        spilled_own_logged: 0,
-    });
-    let expansion = [const { Mutex::new(()) }; KEYS];
-    let next_mem = Cell::new(400u64);
-    let freed = std::cell::RefCell::new(Vec::<VkDeviceMemory>::new());
-    let allocate = |_size: u64, _mt: u32, _: &'static str| {
-        let h = next_mem.get();
-        next_mem.set(h + 1);
-        Ok(h as VkDeviceMemory)
-    };
-    let req = |size: u64| VkMemoryRequirements {
-        size,
-        alignment: 4096,
-        memoryTypeBits: !0,
+    let bench = Bench::new();
+    let refused = |size| {
+        bench.bind_with(
+            size,
+            false,
+            |size, memory_type, _| bench.allocate(size, memory_type),
+            VK_ERROR_OUT_OF_HOST_MEMORY,
+        )
     };
 
-    // Pooled spill whose bind fails: range is returned, block stays reusable, live image count stays 0.
-    let err = bind_into(
-        &state,
-        &expansion,
-        10 as VkImage,
-        req(4 * MIB),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_ERROR_OUT_OF_HOST_MEMORY,
-        |m| freed.borrow_mut().push(m),
+    assert!(refused(4 * MIB).is_err());
+    let s = bench.stats();
+    assert_eq!(
+        (s.spilled_blocks, s.spilled_used_bytes, s.spilled_own),
+        (1, 0, 0)
     );
-    assert!(err.is_err());
-    {
-        let guard = state.lock().unwrap();
-        let s = guard.ranges.stats();
-        assert_eq!(
-            (s.spilled_blocks, s.spilled_used_bytes, s.spilled_own),
-            (1, 0, 0)
-        );
-    }
     assert!(
-        freed.borrow().is_empty(),
+        bench.freed.borrow().is_empty(),
         "pooled spill block is kept for reuse"
     );
 
-    // Dedicated spill (> BLOCK) whose bind fails: allocation is freed and stats roll back to 0.
-    let err_own = bind_into(
-        &state,
-        &expansion,
-        11 as VkImage,
-        req(80 * MIB),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_ERROR_OUT_OF_HOST_MEMORY,
-        |m| freed.borrow_mut().push(m),
-    );
-    assert!(err_own.is_err());
-    {
-        let guard = state.lock().unwrap();
-        let s = guard.ranges.stats();
-        assert_eq!((s.spilled_own, s.spilled_own_bytes), (0, 0));
-    }
+    assert!(refused(80 * MIB).is_err());
+    let s = bench.stats();
+    assert_eq!((s.spilled_own, s.spilled_own_bytes), (0, 0));
     assert_eq!(
-        freed.borrow().as_slice(),
-        &[401 as VkDeviceMemory],
+        *bench.freed.borrow(),
+        [bench.next.get() - 1],
         "dedicated spill memory must be freed when bind_memory fails"
     );
 }
 
 #[test]
 fn trim_spilled_reclaims_empty_spilled_blocks_without_touching_card_or_live_blocks() {
-    use std::cell::Cell;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    let bench = Bench::new();
+    let card = bench.bind(BLOCK, true);
+    let emptied = bench.bind(BLOCK, false);
+    let live = bench.bind(64 << 10, false);
+    assert!(!card.spilled && emptied.spilled && live.spilled);
+    bench.give_back(&card);
+    bench.give_back(&emptied);
 
-    use super::ranges::{Class, Key, Ranges};
-    use super::{KEYS, Mutex, State, bind_into, give_back_into, trim_spilled_into};
-
-    let state = Mutex::new(State {
-        ranges: Ranges::new(BLOCK),
-        slots: Vec::new(),
-        spilled_own_logged: 0,
-    });
-    let expansion = [const { Mutex::new(()) }; KEYS];
-    let next_mem = Cell::new(500u64);
-    let allocate = |_size: u64, _mt: u32, _: &'static str| {
-        let h = next_mem.get();
-        next_mem.set(h + 1);
-        Ok(h as VkDeviceMemory)
-    };
-    let req = |size: u64| VkMemoryRequirements {
-        size,
-        alignment: 4096,
-        memoryTypeBits: !0,
-    };
-
-    // 1 full card block (BLOCK so no card gap remains),
-    // 1 empty spilled Large block, and 1 live spilled Small block.
-    let card_img = bind_into(
-        &state,
-        &expansion,
-        1 as VkImage,
-        req(BLOCK),
-        0,
-        Some(1),
-        |_| true,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |_| {},
-    )
-    .unwrap();
-    let spill_empty_img = bind_into(
-        &state,
-        &expansion,
-        2 as VkImage,
-        req(BLOCK),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |_| {},
-    )
-    .unwrap();
-    let spill_live_img = bind_into(
-        &state,
-        &expansion,
-        3 as VkImage,
-        req(64 << 10),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |_| {},
-    )
-    .unwrap();
-    assert!(!card_img.spilled && spill_empty_img.spilled && spill_live_img.spilled);
-
-    give_back_into(&state, &card_img, |_| {});
-    give_back_into(&state, &spill_empty_img, |_| {});
-
+    let state = &bench.state;
     let count = AtomicU64::new(0);
     state.lock().unwrap().update_spill_count(&count);
     let mut freed = Vec::new();
-    trim_spilled_into(&state, &count, Duration::ZERO, |m| freed.push(m));
+    trim_spilled_into(state, &count, Duration::ZERO, |m| freed.push(m));
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(
         freed,
-        [spill_empty_img.memory],
+        [emptied.memory],
         "keep the empty card block and live spill"
     );
-    let s = state.lock().unwrap().ranges.stats();
+    let s = bench.stats();
     assert_eq!(
         (
             s.blocks,
@@ -1021,16 +739,16 @@ fn trim_spilled_reclaims_empty_spilled_blocks_without_touching_card_or_live_bloc
         (1, BLOCK, 0, 1, 0, BLOCK)
     );
 
-    give_back_into(&state, &spill_live_img, |_| {});
-    let new_memory = next_mem.get() as VkDeviceMemory;
-    trim_spilled_into(&state, &count, Duration::ZERO, |m| {
+    bench.give_back(&live);
+    let new_memory = bench.next.get();
+    trim_spilled_into(state, &count, Duration::ZERO, |m| {
         freed.push(m);
         let mut heap = state
             .try_lock()
             .expect("the driver runs outside the heap lock");
         heap.add_block(
             Key {
-                memory_type: 1,
+                memory_type: SPILL,
                 class: Class::Small,
             },
             new_memory,
@@ -1038,15 +756,15 @@ fn trim_spilled_reclaims_empty_spilled_blocks_without_touching_card_or_live_bloc
         );
         heap.update_spill_count(&count);
     });
-    assert_eq!(freed, [spill_empty_img.memory, spill_live_img.memory]);
-    trim_spilled_into(&state, &count, Duration::ZERO, |m| freed.push(m));
+    assert_eq!(freed, [emptied.memory, live.memory]);
+    trim_spilled_into(state, &count, Duration::ZERO, |m| freed.push(m));
     assert_eq!(
         freed.last(),
         Some(&new_memory),
         "a concurrent spill must remain reclaimable"
     );
     assert_eq!(count.load(Ordering::Relaxed), 0);
-    let s = state.lock().unwrap().ranges.stats();
+    let s = bench.stats();
     assert_eq!(
         (
             s.blocks,
@@ -1061,78 +779,32 @@ fn trim_spilled_reclaims_empty_spilled_blocks_without_touching_card_or_live_bloc
 
 #[test]
 fn bind_packs_existing_card_block_of_other_class_before_spilling() {
-    use std::cell::Cell;
-
-    use super::ranges::Ranges;
-    use super::{KEYS, Mutex, State, bind_into};
-
-    // Arrange: one card Large block with a 4 MiB free tail, and card budget full (`fits_card = false`).
-    let state = Mutex::new(State {
-        ranges: Ranges::new(BLOCK),
-        slots: Vec::new(),
-        spilled_own_logged: 0,
-    });
-    let expansion = [const { Mutex::new(()) }; KEYS];
-    let allocs = Cell::new(0u64);
-    let allocate = |_size: u64, _mt: u32, _: &'static str| {
-        let n = allocs.get() + 1;
-        allocs.set(n);
-        Ok((600 + n) as VkDeviceMemory)
-    };
-    let req = |size: u64| VkMemoryRequirements {
-        size,
-        alignment: 4096,
-        memoryTypeBits: !0,
-    };
-    let large = bind_into(
-        &state,
-        &expansion,
-        1 as VkImage,
-        req(BLOCK - 4 * MIB),
-        0,
-        Some(1),
-        |_| true,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |_| {},
-    )
-    .unwrap();
-
-    // Act: ask for a 64 KiB Small texture while card budget refuses a new block, then a BLOCK-sized
-    // Large texture that cannot fit in the 4 MiB gap.
-    let small = bind_into(
-        &state,
-        &expansion,
-        2 as VkImage,
-        req(64 << 10),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |_| {},
-    )
-    .unwrap();
-    let spilled = bind_into(
-        &state,
-        &expansion,
-        3 as VkImage,
-        req(BLOCK),
-        0,
-        Some(1),
-        |_| false,
-        allocate,
-        |_, _, _| VK_SUCCESS,
-        |_| {},
-    )
-    .unwrap();
-
-    // Assert: the 64 KiB texture reused the existing card block instead of spilling; only the
-    // BLOCK-sized texture allocated a host spill block.
-    assert!(!small.spilled, "small texture must pack into existing card block gap before spilling");
+    let bench = Bench::new();
+    let large = bench.bind(BLOCK - 4 * MIB, true);
+    let small = bench.bind(64 << 10, false);
+    let spilled = bench.bind(BLOCK, false);
+    assert!(
+        !small.spilled,
+        "small texture must pack into existing card block gap before spilling"
+    );
     assert_eq!(small.memory, large.memory);
-    assert!(spilled.spilled, "texture larger than remaining card gaps must spill");
-    assert_eq!(allocs.get(), 2, "one card block plus one spilled block");
-    let s = state.lock().unwrap().ranges.stats();
-    assert_eq!((s.blocks, s.spilled_blocks, s.empty_bytes, s.spilled_empty_bytes), (1, 1, 0, 0));
+    assert!(
+        spilled.spilled,
+        "texture larger than remaining card gaps must spill"
+    );
+    assert_eq!(
+        bench.allocs.borrow().len(),
+        2,
+        "one card block plus one spilled block"
+    );
+    let s = bench.stats();
+    assert_eq!(
+        (
+            s.blocks,
+            s.spilled_blocks,
+            s.empty_bytes,
+            s.spilled_empty_bytes
+        ),
+        (1, 1, 0, 0)
+    );
 }

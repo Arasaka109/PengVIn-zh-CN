@@ -1,6 +1,6 @@
 pub const TAG: &str = "mesa-26.3.1";
 pub const COMMIT: &str = "fec8830e9c94b1d67f3d8469467d5529fb2978cd";
-pub const OPTIONS: [&str; 20] = [
+const OPTIONS: [&str; 20] = [
     "--buildtype",
     "release",
     "-Dc_args=-march=native",
@@ -22,3 +22,11 @@ pub const OPTIONS: [&str; 20] = [
     "-Dallow-fallback-for=libdrm",
     "-Dlibdrm:default_library=static",
 ];
+
+pub fn options() -> String {
+    OPTIONS.join(" ")
+}
+
+pub fn meson(build_id: &str) -> impl Iterator<Item = String> {
+    OPTIONS.into_iter().map(str::to_owned).chain([format!("-Dradv-build-id={build_id}")])
+}

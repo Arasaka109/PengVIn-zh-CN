@@ -3,52 +3,32 @@
 
 use super::{BIG, Counters, Host, Kind, PAGE, Pager, SLOT, round64k, slots_for};
 
-/// A resource map's chunks as the hand-out sees them: the sizes of the virtual chunks (the
-/// CPU's) and of the physical ones (the GPU's), in the map's order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MapShape {
-    pub virtuals: Vec<u64>,
-    pub physicals: Vec<u64>,
+#[derive(Clone, Copy, Debug)]
+pub struct Chunk {
+    pub size: u64,
+    pub physical: Option<Kind>,
 }
 
-/// A resource map's chunks as the release sees them: `(address, size)` of each, virtual
-/// ones then physical ones, and the map's page count (`kept`, 0 for none).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FreedMap {
-    pub virtuals: Vec<(usize, u64)>,
-    pub physicals: Vec<(usize, u64)>,
-    pub kept: u16,
+impl Chunk {
+    pub fn new(size: u64, physical: Option<Kind>) -> Self {
+        Self { size, physical }
+    }
+
+    pub fn kind(self) -> Kind {
+        self.physical.unwrap_or(Kind::Cpu)
+    }
 }
 
 impl<H: Host> Pager<H> {
     /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of the map gets
     /// its memory, or none does. The addresses, in the map's order (virtual chunks then
     /// physical ones), or `None` if the map is refused. The caller holds the title's lock.
-    pub fn alloc_map(&mut self, t: &mut impl Counters, shape: &MapShape) -> Option<Vec<usize>> {
-        self.alloc_map_as(t, shape, Kind::Gpu)
-    }
-
-    /// [`Self::alloc_map`] with the physical chunks handed out as `physical` (a range of the GPU
-    /// sub-allocator: [`Pager::range_kind`]).
-    pub fn alloc_map_as(
-        &mut self,
-        t: &mut impl Counters,
-        shape: &MapShape,
-        physical: Kind,
-    ) -> Option<Vec<usize>> {
-        let kind_of = |gpu: bool| if gpu { physical } else { Kind::Cpu };
-        let virtuals = shape.virtuals.len();
-        let sizes: Vec<u64> = shape
-            .virtuals
-            .iter()
-            .chain(&shape.physicals)
-            .copied()
-            .collect();
+    pub fn alloc_map(&mut self, t: &mut impl Counters, chunks: &[Chunk]) -> Option<Vec<usize>> {
         // The title's estimate before any hand-out: blocks by their 64 KiB, the slots of
         // the small chunks (4 KiB each, summed in 32 bits) by the 64 KiB pages they would
         // fill together.
         let (mut slots, mut blocks) = (0u32, 0u64);
-        for &s in &sizes {
+        for &Chunk { size: s, .. } in chunks {
             if s.wrapping_add(4095) < 0x10000 {
                 slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
             } else {
@@ -61,29 +41,29 @@ impl<H: Host> Pager<H> {
             self.refuse_budget(total);
             return None;
         }
-        let mut at = Vec::with_capacity(sizes.len());
-        for (i, &s) in sizes.iter().enumerate() {
-            let gpu = i >= virtuals;
+        let mut at = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let s = chunk.size;
             let got = if s < BIG {
-                self.slots(t, slots_for(s), kind_of(gpu))
+                self.slots(t, slots_for(s), chunk.kind())
             } else {
-                self.block(round64k(s), kind_of(gpu))
+                self.block(round64k(s), chunk.kind())
             };
             let Some(got) = got else { break };
             at.push(got);
         }
-        if at.len() < sizes.len() {
+        if at.len() < chunks.len() {
             // What was handed out goes back, the last first; the title's count keeps only
             // what its small pages did.
             for i in (0..at.len()).rev() {
-                let s = sizes[i];
+                let s = chunks[i].size;
                 if s < BIG {
                     self.unslot(t, at[i], slots_for(s), "a refused map's hand-out back");
                 } else {
                     let _ = self.unblock(
                         at[i],
                         round64k(s),
-                        kind_of(i >= virtuals),
+                        chunks[i].kind(),
                         "a refused map's hand-out back",
                     );
                 }
@@ -91,8 +71,9 @@ impl<H: Host> Pager<H> {
             self.tally.refused_maps += 1;
             return None;
         }
-        for (i, &s) in sizes.iter().enumerate() {
-            let kind = kind_of(i >= virtuals);
+        for chunk in chunks {
+            let s = chunk.size;
+            let kind = chunk.kind();
             if s >= BIG {
                 t.set_used(t.used().wrapping_add(round64k(s)));
                 match kind {
@@ -112,62 +93,33 @@ impl<H: Host> Pager<H> {
         Some(at)
     }
 
-    /// In place of `xmem_pager_free_resource_map(cmds, map)`: the map's chunks go back, but
-    /// with a page count (`kept`) the last virtual chunk keeps its first `kept` slots (as a
-    /// small page), and the title's loop then walks one chunk fewer from the first. The
-    /// caller holds the title's lock.
-    pub fn free_map(&mut self, t: &mut impl Counters, map: &FreedMap) {
-        self.free_map_as(t, map, Kind::Gpu);
-    }
-
-    /// [`Self::free_map`] for physical chunks handed out as `physical`.
-    pub fn free_map_as(&mut self, t: &mut impl Counters, map: &FreedMap, physical: Kind) {
-        let mut virtuals: &[(usize, u64)] = &map.virtuals;
-        if map.kept != 0 {
-            if let Some((&(at, size), rest)) = virtuals.split_last() {
-                self.trim(t, at, size, map.kept);
-                virtuals = rest;
-            } else {
-                self.breach(format_args!(
-                    "a map with a page count and no virtual chunk; the count is not read"
-                ));
-            }
-            if !map.physicals.is_empty() {
-                self.breach(format_args!(
-                    "a map with a page count and {} physical chunks: the title's release walks its chunks from the \
-                     first to one before the last, as here",
-                    map.physicals.len()
-                ));
-            }
+    pub fn free_chunk(&mut self, t: &mut impl Counters, at: usize, chunk: Chunk, kept: u16) {
+        let size = chunk.size;
+        if kept != 0 {
+            return self.trim(t, at, size, kept);
         }
-        let chunks = virtuals
-            .iter()
-            .map(|&c| (false, c))
-            .chain(map.physicals.iter().map(|&c| (true, c)));
-        for (gpu, (at, size)) in chunks {
-            let kind = if gpu { physical } else { Kind::Cpu };
-            if size < BIG {
-                self.unslot(t, at, slots_for(size), "a map's small chunk");
-                match kind {
-                    Kind::Cpu => self.tally.freed_slots_cpu += 1,
-                    Kind::Gpu => self.tally.freed_slots_gpu += 1,
-                    Kind::Range => self.tally.freed_slots_range += 1,
-                }
-                continue;
-            }
-            let bytes = round64k(size);
-            if self.unblock(at, bytes, kind, "a map's chunk").is_none() {
-                continue;
-            }
-            t.set_used(t.used().wrapping_sub(bytes));
+        let kind = chunk.kind();
+        if size < BIG {
+            self.unslot(t, at, slots_for(size), "a map's small chunk");
             match kind {
-                Kind::Cpu => self.tally.freed_cpu += 1,
-                Kind::Gpu => self.tally.freed_gpu += 1,
-                Kind::Range => self.tally.freed_range += 1,
+                Kind::Cpu => self.tally.freed_slots_cpu += 1,
+                Kind::Gpu => self.tally.freed_slots_gpu += 1,
+                Kind::Range => self.tally.freed_slots_range += 1,
             }
-            if gpu {
-                self.host.unmapped(at, bytes as usize);
-            }
+            return;
+        }
+        let bytes = round64k(size);
+        if self.unblock(at, bytes, kind, "a map's chunk").is_none() {
+            return;
+        }
+        t.set_used(t.used().wrapping_sub(bytes));
+        match kind {
+            Kind::Cpu => self.tally.freed_cpu += 1,
+            Kind::Gpu => self.tally.freed_gpu += 1,
+            Kind::Range => self.tally.freed_range += 1,
+        }
+        if chunk.physical.is_some() {
+            self.host.unmapped(at, bytes as usize);
         }
     }
 

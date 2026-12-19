@@ -1,6 +1,6 @@
 use super::num::f16_to_f32;
 use super::{APPROX, Machine, OPAQUE, Trap, address, plain};
-use crate::gfx10::{BVH_A16_HALVES, Instruction, Operand};
+use crate::gfx10::{BVH_A16_HALVES, Fields, Instruction, Operand};
 
 const MISS: u32 = u32::MAX;
 const BOX16: u64 = 4;
@@ -139,11 +139,11 @@ fn a16_direction(words: &[u32]) -> [[f32; 3]; 2] {
 }
 
 impl Machine<'_> {
-    pub(crate) fn intersect(&mut self, inst: &Instruction, name: &str, data: Operand, addr: &[Operand], rsrc: Operand, a16: bool) -> Result<(), Trap> {
-        let (Operand::Vector { reg: d, .. }, Operand::Scalar { code: rsrc, .. }) = (data, rsrc) else {
+    pub(crate) fn intersect(&mut self, inst: &Instruction, name: &str, fields: &Fields) -> Result<(), Trap> {
+        let &Fields::Image { data: Operand::Vector { reg: d, .. }, ref addr, rsrc: Operand::Scalar { code: rsrc, .. }, a16, .. } = fields else {
             return self.unsupported(inst, name);
         };
-        let desc = [self.get_s(rsrc), self.get_s(rsrc + 1), self.get_s(rsrc.saturating_add(2)), self.get_s(rsrc.saturating_add(3))];
+        let desc = self.sgprs4(rsrc);
         let w = desc.map(|x| x.v as u32);
         let (sorted, grow, order, leaves_first) = (w[1] >> 31 == 1, w[1] >> 23 & 0xFF, w[1] >> 21 & 3, w[1] >> 20 & 1 == 1);
         if w[3] >> 28 != 8 {
@@ -160,26 +160,19 @@ impl Machine<'_> {
         let dt = address(desc[0].t | desc[1].t | desc[2].t | desc[3].t);
         self.pc_address = desc[1].t & super::PCREL != 0;
         let origins = [desc[0].o, desc[1].o, desc[2].o, desc[3].o, 0, 0];
-        let regs: Vec<u8> = addr
-            .iter()
-            .flat_map(|op| match *op {
-                Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg.wrapping_add(k)).collect::<Vec<u8>>(),
-                _ => Vec::new(),
-            })
-            .collect();
+        let regs: Vec<u8> = super::regs(addr).collect();
         let wide_pointer = name == "image_bvh64_intersect_ray";
         let expected = usize::from(wide_pointer) + if a16 { 8 } else { 11 };
         if regs.len() != expected {
             return self.unsupported(inst, "a ray intersection with another count of operands");
         }
-        let lanes = self.lanes();
-        let exec = self.exec();
-        for lane in (0..lanes).filter(|l| exec >> l & 1 == 1) {
+        for lane in self.active() {
             let mut t = dt;
             let mut words = [0u32; 12];
             for (slot, &reg) in words.iter_mut().zip(&regs) {
-                *slot = self.wave.v[usize::from(reg)][lane];
-                t |= plain(self.wave.vt[usize::from(reg)][lane]);
+                let x = self.vgpr(reg, lane);
+                *slot = x.v as u32;
+                t |= plain(x.t);
             }
             let (pointer, rest) = if wide_pointer { (u64::from(words[0]) | u64::from(words[1]) << 32, &words[2..]) } else { (u64::from(words[0]), &words[1..]) };
             let f = |k: usize| f32::from_bits(rest[k]);

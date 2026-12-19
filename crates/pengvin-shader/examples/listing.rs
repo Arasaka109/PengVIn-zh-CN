@@ -13,7 +13,7 @@ fn main() {
     }
 }
 
-fn run(args: &[&str], out: impl Write) -> Result<(), String> {
+fn run(args: &[&str], mut out: impl Write) -> Result<(), String> {
     if args.is_empty() || args.len() > 4 {
         return Err("usage: listing PSO_DIR [STAGE] [OFFSET_HEX] [RADIUS]".into());
     }
@@ -21,17 +21,13 @@ fn run(args: &[&str], out: impl Write) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a PSO directory", dir.display()));
     }
-    list(corpus::stages(dir), &args[1..], out)
-}
-
-fn list(stages: Vec<corpus::Stage>, args: &[&str], mut out: impl Write) -> Result<(), String> {
-    let label = args.first().copied();
-    let at = args.get(1).map(|&s| {
+    let label = args.get(1).copied();
+    let at = args.get(2).map(|&s| {
         let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
         usize::from_str_radix(digits, 16).map_err(|e| format!("invalid hex offset {s:?}: {e}"))
     }).transpose()?;
-    let radius = args.get(2).map(|&s| s.parse::<usize>().map_err(|e| format!("invalid radius {s:?}: {e}"))).transpose()?.unwrap_or(30);
-    let mut stages = stages.into_iter().filter(|stage| label.is_none_or(|label| label == stage.label)).peekable();
+    let radius = args.get(3).map(|&s| s.parse::<usize>().map_err(|e| format!("invalid radius {s:?}: {e}"))).transpose()?.unwrap_or(30);
+    let mut stages = corpus::stages(dir).into_iter().filter(|stage| label.is_none_or(|label| label == stage.label)).peekable();
     if stages.peek().is_none() {
         return Err(label.map_or_else(|| "no stages in the PSO directory".into(), |label| format!("stage {label:?} is absent from the PSO")));
     }
@@ -52,18 +48,4 @@ fn list(stages: Vec<corpus::Stage>, args: &[&str], mut out: impl Write) -> Resul
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stage() -> Vec<corpus::Stage> {
-        vec![corpus::Stage {
-            pso: "218_test".into(),
-            label: "cs",
-            code: 0xbf81_0000u32.to_le_bytes().to_vec(),
-            options: Default::default(),
-        }]
-    }
 }

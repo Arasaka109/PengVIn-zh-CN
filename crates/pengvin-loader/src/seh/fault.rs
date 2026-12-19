@@ -253,8 +253,9 @@ pub(crate) unsafe extern "C" fn dispatch_fault(fault: *mut Fault) -> ! {
     // SAFETY: the caller's contract.
     let fault = unsafe { &mut *fault };
     if fault.fail_fast {
+        let reason = report::watchdog_reason(&fault.record, &fault.context);
         // SAFETY: the fault's own record and context.
-        eprint!("{}", unsafe { report::describe("fail fast", &fault.record, &fault.context) });
+        eprint!("{}", unsafe { report::describe("fail fast", &fault.record, &fault.context, reason.as_ref().map(|r| r.1.as_str())) });
         report::abort("the title failed fast (int 29h)")
     }
     let state = (!fault.state.is_null()).then_some((fault.state, fault.xsave));

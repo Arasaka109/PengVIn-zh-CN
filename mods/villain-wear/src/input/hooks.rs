@@ -171,10 +171,6 @@ pub fn on_close() {
     }
 }
 
-pub fn guard_window(_hwnd: usize) -> Option<String> {
-    None
-}
-
 pub(crate) fn gameinput_to_xinput(b: u32) -> u16 {
     let mut x = 0u16;
     if b & PAD_MENU != 0 { x |= 0x0010; } // Menu -> Start
@@ -343,10 +339,6 @@ pub fn install(focus: &'static Focus, sink: &'static InputSink) -> Result<String
     let binding = crate::hotkeys::format_toggle_studio_binding()
         .unwrap_or_else(|| "F5 / RB+DPadLeft".to_owned());
     Ok(format!("pengvin ABI v1.1 input bridge installed ({binding})"))
-}
-
-pub fn rechain() -> Vec<String> {
-    Vec::new()
 }
 
 pub fn stats_line() -> String {

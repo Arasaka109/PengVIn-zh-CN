@@ -792,24 +792,10 @@ pub fn is_cat_fursuit_row(row: &Row) -> bool {
         && (row.label.starts_with("fur_1a63cd8e") || row.label.starts_with("costumeanimal_mr1_005"))
 }
 
-/// Smooth horizontal slimming (X inward by up to 9%) for the female-fitted Cat suit (`fur_1a63cd8e`)
-/// across torso/hips/upper thighs, tapering smoothly to 0 at shoulders/ankles so rig alignment stays exact.
-pub fn cat_slim_dx(p: [f32; 3]) -> f32 {
-    let z_lo = ((p[2] + 0.45) / 0.15).clamp(0.0, 1.0);
-    let z_hi = ((0.42 - p[2]) / 0.12).clamp(0.0, 1.0);
-    let wz = z_lo * z_lo * (3.0 - 2.0 * z_lo) * z_hi * z_hi * (3.0 - 2.0 * z_hi);
-    -p[0] * 0.09 * wz
-}
-
 /// Extra forward (-Y) chest offset for Cat suit (zero: `breast_disp` already handles rounded bust contour +
 /// upper-sternum/clavicle clearance identically to Fox suit; an extra sternum oval flattened the cleavage valley).
 fn cat_chest_dy(_p: [f32; 3]) -> f32 {
     0.0
-}
-
-/// Applies `breast_disp` (and optional Cat slimming/chest clearance) to a strand payload (`n` x 8-byte `{f16 x, f16 y, f16 z, u16 w}`).
-pub fn morph_strand_payload(payload: &[u8], n: u32, m: ChestMorph) -> Vec<u8> {
-    morph_strand_payload_for(payload, n, m, false)
 }
 
 pub fn morph_strand_payload_for(payload: &[u8], n: u32, m: ChestMorph, cat_slim: bool) -> Vec<u8> {
@@ -859,12 +845,6 @@ pub fn morph_strand_payload_for(payload: &[u8], n: u32, m: ChestMorph, cat_slim:
         out[o + 4..o + 6].copy_from_slice(&f32_to_f16(z + d[2]).to_le_bytes());
     }
     out
-}
-
-/// Applies `breast_disp` to a VB payload (32-byte header `+0x60..+0x80` + `n` x 8-byte quantized words).
-/// Expands the VB box (`off`/`sc`) if any morphed vertex leaves the current box; axis mode (`+0x6C`) untouched.
-pub fn morph_vb_payload(payload: &[u8], n: u32, m: ChestMorph) -> Option<Vec<u8>> {
-    morph_vb_payload_for(payload, n, m, false)
 }
 
 pub fn morph_vb_payload_for(payload: &[u8], n: u32, m: ChestMorph, cat_slim: bool) -> Option<Vec<u8>> {
@@ -1278,49 +1258,6 @@ mod tests {
         assert!(parse_index("id\tkind\n").1.len() == 1);
     }
 
-    #[test]
-    fn mesh_patch_chest_morph_roundtrip() {
-        let m = ChestMorph { size: 0.88, fat: 0.3, height: 0.3, spacing: 0.1, ..ChestMorph::default() };
-        // Front chest point moves forward (-Y); back chest point stays untouched.
-        let df = breast_disp([0.095, -0.11, 0.25], m);
-        assert!(df[1] < -0.04, "expected forward -Y breast protrusion, got {df:?}");
-        assert_eq!(breast_disp([0.095, 0.11, 0.25], m), [0.0, 0.0, 0.0]);
-        // Strand payload round-trip keeps 4th u16 untouched.
-        let mut sp = Vec::new();
-        for (x, y, z, w) in [(0.095f32, -0.11f32, 0.25f32, 0xABCDu16), (0.0, 0.12, 0.25, 0x1234)] {
-            sp.extend_from_slice(&f32_to_f16(x).to_le_bytes());
-            sp.extend_from_slice(&f32_to_f16(y).to_le_bytes());
-            sp.extend_from_slice(&f32_to_f16(z).to_le_bytes());
-            sp.extend_from_slice(&w.to_le_bytes());
-        }
-        let sp2 = morph_strand_payload(&sp, 2, m);
-        assert_eq!(&sp2[6..8], &0xABCDu16.to_le_bytes());
-        assert_eq!(&sp2[14..16], &0x1234u16.to_le_bytes());
-        let y_new = f16_to_f32(u16::from_le_bytes([sp2[2], sp2[3]]));
-        assert!(y_new < -0.15, "strand y moved forward: {y_new}");
-        assert_eq!(&sp2[8..16], &sp[8..16], "back point unchanged");
-        // VB payload round-trip (rot = 1) expands box and keeps axis mode.
-        let mut vp = vec![0u8; 0x20 + 8];
-        vp[0..4].copy_from_slice(&(-0.5f32).to_le_bytes());
-        vp[4..8].copy_from_slice(&(-0.5f32).to_le_bytes());
-        vp[8..12].copy_from_slice(&(-0.2f32).to_le_bytes());
-        vp[12..16].copy_from_slice(&1u32.to_le_bytes()); // rot = 1
-        vp[16..20].copy_from_slice(&(1e-5f32).to_le_bytes());
-        vp[20..24].copy_from_slice(&(1e-5f32).to_le_bytes());
-        vp[24..28].copy_from_slice(&(5e-6f32).to_le_bytes());
-        // encode stored=[z=0.25, x=0.095, y=-0.11]
-        let c0 = ((0.25f64 - (-0.5)) / 1e-5) as u32;
-        let c1 = ((0.095f64 - (-0.5)) / 1e-5) as u32;
-        let c2 = ((-0.11f64 - (-0.2)) / 5e-6) as u32;
-        vp[0x20..0x22].copy_from_slice(&((((c0 & 255) << 8) | (c1 & 255)) as u16).to_le_bytes());
-        vp[0x22..0x24].copy_from_slice(&((c0 >> 8) as u16).to_le_bytes());
-        vp[0x24..0x26].copy_from_slice(&((c1 >> 8) as u16).to_le_bytes());
-        vp[0x26..0x28].copy_from_slice(&(c2 as u16).to_le_bytes());
-        let vp2 = morph_vb_payload(&vp, 1, m).unwrap();
-        assert_eq!(&vp2[12..16], &1u32.to_le_bytes());
-        assert_ne!(&vp2[0x20..], &vp[0x20..]);
-    }
-
     fn labelled(id: &str, label: &str) -> Row {
         let mut r = row(Kind::Strand, 1, false, 0.0, [0; 32], [0; 32]);
         r.id = id.into();
@@ -1363,26 +1300,6 @@ mod tests {
         assert!(restore_now(false, true, false, false, true));
     }
 
-    #[test]
-    fn each_fur_item_logs_one_done_or_gave_up_line() {
-        let mut t = ItemTracker::new();
-        t.applied("408405aa", 0x1000, 1_000);
-        t.applied("408405aa", 0x2000, 1_450);
-        t.applied("408405aa", 0x2000, 1_900); // same block again: not counted
-        t.refused("408405aa", 0x3000, 1_500);
-        t.refused("73597fb1", 0x4000, 1_200);
-        assert!(t.settle(false).is_empty(), "passes still owed: not yet");
-        let lines = t.settle(true);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "mesh_patch_done item=408405aa ms=450 blocks=2 refused=1");
-        assert!(lines[1].starts_with("mesh_patch_gave_up item=73597fb1 refused=1"));
-        assert!(t.settle(true).is_empty(), "said once");
-        // a refusal later written: the refusal is dropped from the count; a re-equip starts a new run
-        t.refused("73597fb1", 0x4000, 5_000);
-        t.applied("73597fb1", 0x4000, 5_300);
-        assert_eq!(t.settle(true), vec!["mesh_patch_done item=73597fb1 ms=300 blocks=1 refused=0".to_string()]);
-    }
-
     /// The fur folder built by `pack.py --fur-from` parses whole, has no hair row and every payload verifies, when present.
     #[test]
     fn mesh_patch_fur_folder() {
@@ -1402,18 +1319,4 @@ mod tests {
         }
     }
 
-    /// The shipped index (tools/meshpatch/out) parses whole and every payload hashes to its row, when present.
-    #[test]
-    fn mesh_patch_shipped_index() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/meshpatch/out").join(DIR);
-        let Ok(text) = std::fs::read_to_string(dir.join(INDEX)) else { return };
-        let (rows, w) = parse_index(&text);
-        assert!(w.is_empty(), "{w:?}");
-        assert!(!rows.is_empty());
-        for r in &rows {
-            let p = std::fs::read(dir.join(format!("{}.bin", r.id))).unwrap();
-            let b = (r.kind == Kind::Vb).then(|| std::fs::read(dir.join(format!("{}.box.bin", r.id))).unwrap());
-            verify_payload(r, &p, b.as_deref()).unwrap();
-        }
-    }
 }

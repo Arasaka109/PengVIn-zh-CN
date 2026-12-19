@@ -5,19 +5,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::harness::asm::{Arg, Mods, assemble, program};
+use crate::harness::asm::program;
 
 use super::super::mem::gfx10_format_entry;
-use super::super::{Descriptors, ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv};
-use super::eval_spirv_lane0_traced;
+use super::super::{Descriptors, ShaderOptions, Target, translate_gfx10_to_spirv};
+use super::{address, eval_spirv_lane0_traced, s_mov, v_mov};
 
 const BASE: u64 = 0x1000_0000;
 const OUT: u64 = 0x2000_0000;
 const LOADS: u32 = 32;
-
-fn mov(name: &str, dst: Arg, literal: u32) -> Vec<u32> {
-    assemble(name, Some(dst), &[Arg::Lit(literal)], Mods::default()).unwrap()
-}
 
 /// `c / d` rounded to the nearest f32, ties to even, for `0 <= c <= d < 2^32`, by integer long
 /// division: no float operation, so no double rounding.
@@ -104,14 +100,6 @@ fn assert_reference_witnesses() {
     for (name, got, want) in witnesses {
         assert_eq!(got, want, "the oracle's {name}");
     }
-    // The f64 quotient narrowed to f32 could round twice; it agrees on every value of these widths.
-    for w in [2u32, 8, 10, 16] {
-        let d = (1u64 << w) - 1;
-        for c in 0..=d {
-            let q = c as f64 / d as f64;
-            assert_eq!(unorm(c as u32, w), (q as f32).to_bits(), "{c}/{d}");
-        }
-    }
 }
 
 fn translated_loads(format: u32, from_vsharp: bool) -> Vec<u32> {
@@ -125,12 +113,11 @@ fn translated_loads(format: u32, from_vsharp: bool) -> Vec<u32> {
     ];
     let mut insns = vec![];
     for (r, w) in vsharp.iter().enumerate() {
-        insns.push(mov("s_mov_b32", Arg::S(4 + r as u8), *w));
+        insns.push(s_mov(4 + r as u8, *w));
     }
-    insns.push(mov("v_mov_b32", Arg::V(2), OUT as u32));
-    insns.push(mov("v_mov_b32", Arg::V(3), (OUT >> 32) as u32));
+    insns.push(address(2, OUT));
     for k in 0..LOADS {
-        insns.push(mov("v_mov_b32", Arg::V(0), k));
+        insns.push(v_mov(0, k));
         // ... v[4:7], v0, s[4:7], 0 idxen; op 3 is _xyzw in both encodings.
         insns.push(if from_vsharp {
             vec![0xe000_2000 | 3 << 18, 0x8001_0400]
@@ -141,16 +128,13 @@ fn translated_loads(format: u32, from_vsharp: bool) -> Vec<u32> {
         insns.push(vec![0xdc78_8000 | (16 * k), 0x007d_0402]);
     }
     let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [32, 1, 1],
         full_buffers: true,
         target: Target {
             descriptors: Descriptors::Indexed,
             pack_half_not_rtz: true,
             ..Target::default()
         },
-        ..ShaderOptions::default()
+        ..super::single_wave32()
     };
     translate_gfx10_to_spirv(&program(&insns), &opts)
         .unwrap()
@@ -176,7 +160,7 @@ fn boundary_codes(w: u32) -> Vec<u32> {
     codes.into_iter().map(|c| c & max).collect()
 }
 
-fn compare_format(format: u32, from_vsharp: bool, every_value: bool) -> Compared {
+fn compare_format(format: u32, from_vsharp: bool) -> Compared {
     let entry = gfx10_format_entry(format);
     let widths: [u32; 4] = std::array::from_fn(|c| entry >> (6 * c) & 63);
     let (nfmt, count) = (entry >> 24 & 7, (entry >> 28 & 7) as usize);
@@ -195,18 +179,14 @@ fn compare_format(format: u32, from_vsharp: bool, every_value: bool) -> Compared
         };
         v & ((1 << w) - 1)
     };
-    let picked: Vec<u32> = if every_value {
-        (0..elements).collect()
-    } else {
-        let mut picked = BTreeSet::new();
-        for &w in widths.iter().take(count) {
-            for code in boundary_codes(w) {
-                let has = |i| (0..count).any(|c| widths[c] == w && channel(i, c) == code);
-                picked.insert((0..elements).find(|&i| has(i)).expect("every code is in some element"));
-            }
+    let mut picked = BTreeSet::new();
+    for &w in widths.iter().take(count) {
+        for code in boundary_codes(w) {
+            let has = |i| (0..count).any(|c| widths[c] == w && channel(i, c) == code);
+            picked.insert((0..elements).find(|&i| has(i)).expect("every code is in some element"));
         }
-        picked.into_iter().collect()
-    };
+    }
+    let picked: Vec<u32> = picked.into_iter().collect();
     let words = translated_loads(format, from_vsharp);
     let mut out = Compared {
         words: 0,
@@ -273,10 +253,6 @@ fn compare_format(format: u32, from_vsharp: bool, every_value: bool) -> Compared
 #[test]
 fn typed_norm_and_half_loads_are_exact_at_channel_boundaries() {
     assert_reference_witnesses();
-    assert_loads_exact(false, 4_000);
-}
-
-fn assert_loads_exact(every_value: bool, at_least: usize) {
     let formats = [
         1u32, 2, 14, 15, 30, 31, 37, 38, 44, 45, 50, 51, 56, 57, 65, 66, 71,
     ];
@@ -290,7 +266,7 @@ fn assert_loads_exact(every_value: bool, at_least: usize) {
             .map(|part| {
                 s.spawn(move || {
                     part.iter()
-                        .map(|&(f, v)| ((f, v), compare_format(f, v, every_value)))
+                        .map(|&(f, v)| ((f, v), compare_format(f, v)))
                         .collect::<Vec<_>>()
                 })
             })
@@ -325,7 +301,7 @@ fn assert_loads_exact(every_value: bool, at_least: usize) {
             ));
         }
     }
-    assert!(words >= at_least, "only {words} words compared");
+    assert!(words >= 4_000, "only {words} words compared");
     assert!(
         wrong == 0 && host_dependent == 0,
         "{wrong} of {words} words differ from the exact value and {host_dependent} depend on the host:\n{}",

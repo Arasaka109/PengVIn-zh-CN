@@ -121,6 +121,7 @@ pub struct HeapImage {
     place: Option<Place>,
 }
 
+#[cfg(test)]
 impl HeapImage {
     pub fn own_memory(&self) -> bool {
         self.place.is_none()
@@ -161,10 +162,7 @@ impl TextureHeap {
         {
             return sample.available.is_none_or(|avail| need <= avail);
         }
-        let available = self.ctx.heap_budget(heap).map(|(budget, usage)| {
-            let slack = self.ctx.heap_headroom(heap);
-            budget.saturating_sub(usage.saturating_add(slack))
-        });
+        let available = self.ctx.residency(heap).map(|r| r.available());
         *cache = Some(BudgetSample {
             heap,
             at: Instant::now(),

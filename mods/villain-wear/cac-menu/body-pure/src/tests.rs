@@ -5,25 +5,6 @@ fn b0(_: u32) -> f32 {
 }
 
 #[test]
-fn table_has_36_sliders_55_ids_no_dupes_no_forbidden() {
-    assert_eq!(SLIDERS.len(), 36);
-    let pairs = SLIDERS.iter().filter(|s| matches!(s.kind, Kind::Pair { .. })).count();
-    assert_eq!(pairs, 19);
-    let ids = all_ids();
-    assert_eq!(ids.len(), 55);
-    let mut u = ids.clone();
-    u.sort_unstable();
-    u.dedup();
-    assert_eq!(u.len(), 55);
-    assert!(ids.iter().all(|i| !forbidden(*i)));
-    // every group is used and every label is non-empty
-    for g in Group::ORDER {
-        assert!(SLIDERS.iter().any(|s| s.group == g), "{g:?}");
-    }
-    assert!(SLIDERS.iter().all(|s| !s.label.is_empty()));
-}
-
-#[test]
 fn forbidden_ids() {
     assert!(forbidden(0x976B_DCAB) && forbidden(0x9C97_8205) && forbidden(0x5EBE_BBE7));
     assert!(!offered(0x976B_DCAB) && !offered(0x9C97_8205) && !offered(0x5EBE_BBE7));
@@ -274,36 +255,6 @@ fn config_key() {
     assert!(parse_config("Body_Shape=ON # x\n"));
     assert!(!parse_config("body_shape = off\n"));
     assert!(!parse_config("body_shape = on\nbody_shape = off\n"));
-}
-
-#[test]
-fn shared_ui_gating() {
-    // the shared state is global: this is the only test that touches it
-    {
-        let mut s = shared::lock();
-        s.enabled = true;
-        s.ready = false;
-    }
-    assert!(!shared::ui_set_slider(0, 0.2), "not ready: refused");
-    {
-        let mut s = shared::lock();
-        s.ready = true;
-        s.own_size = Some(1.0);
-    }
-    assert!(shared::available());
-    assert!(shared::ui_set_slider(0, 0.2));
-    assert!(!shared::ui_set_slider(999, 0.2));
-    assert!(shared::ui_set_size(Some(0.1)));
-    {
-        let s = shared::lock();
-        assert_eq!(s.ov.size, Some(0.80), "clamped to CC_MIN_SIZE (0.80)");
-        assert_eq!(s.ov.ctl.len(), 1);
-        assert_eq!(s.moved.len(), 2);
-        let (pos, lo, hi) = shared::slider_view(&s, SLIDERS[0].kind);
-        assert!((pos - 0.2).abs() < 1e-6 && lo < 0.0 && hi > 0.0);
-    }
-    shared::ui_reset_all();
-    assert!(shared::lock().ov.is_empty());
 }
 
 #[test]

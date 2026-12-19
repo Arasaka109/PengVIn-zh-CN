@@ -1,7 +1,8 @@
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::spirv::cfg::Cond;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::gfx10::{Fields, Instruction, NULL, Operand};
+use crate::gfx10::{Fields, NULL, Operand};
 
 use super::super::cfg::{Cfg, Terminator};
 
@@ -13,6 +14,12 @@ pub(super) enum Reg {
     S(u8),
     V(u8),
     Scc,
+}
+
+impl Reg {
+    pub fn is_exec(self) -> bool {
+        matches!(self, Self::S(c) if c == EXEC || c == EXEC + 1)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,6 +37,10 @@ pub(super) struct SsaInst {
     pub writes: Vec<(Reg, Value)>,
 }
 
+fn value_of(pairs: &[(Reg, Value)], reg: Reg) -> Option<Value> {
+    pairs.iter().find_map(|&(r, v)| (r == reg).then_some(v))
+}
+
 impl SsaInst {
     #[inline]
     pub fn name(&self) -> &'static str {
@@ -37,21 +48,55 @@ impl SsaInst {
     }
 
     pub fn read(&self, reg: Reg) -> Option<Value> {
-        self.reads
-            .iter()
-            .find_map(|&(r, v)| (r == reg).then_some(v))
+        value_of(&self.reads, reg)
     }
 
     pub fn old_dst(&self, reg: Reg) -> Option<Value> {
-        self.old_dsts
-            .iter()
-            .find_map(|&(r, v)| (r == reg).then_some(v))
+        value_of(&self.old_dsts, reg)
     }
 
     pub fn write(&self, reg: Reg) -> Option<Value> {
-        self.writes
-            .iter()
-            .find_map(|&(r, v)| (r == reg).then_some(v))
+        value_of(&self.writes, reg)
+    }
+
+    pub fn restores_exec(&self) -> bool {
+        matches!(self.name, "s_mov_b32" | "s_mov_b64")
+            && self.writes.iter().any(|&(r, _)| r == Reg::S(EXEC))
+    }
+
+    pub fn restores_only_exec(&self) -> bool {
+        matches!(self.name, "s_mov_b32" | "s_mov_b64")
+            && self.writes.iter().all(|&(r, _)| r.is_exec())
+    }
+
+    pub fn srcs(&self) -> &[Operand] {
+        match &self.fields {
+            Fields::Valu(v) => v.src.as_slice(),
+            Fields::Sop { src, .. } => src.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn copied_words(&self) -> Option<Vec<(Value, Option<Value>)>> {
+        let Fields::Valu(val) = &self.fields else {
+            return None;
+        };
+        if self.name != "v_lshrrev_b64" || val.src.len() < 2 || const_u32(&val.src[0]) != Some(0) {
+            return None;
+        }
+        let (base, dwords, scalar) = match val.src[1] {
+            Operand::Vector { reg, dwords } => (reg, dwords, false),
+            Operand::Scalar { code, dwords } => (code, dwords, true),
+            _ => (0, 0, false),
+        };
+        let words = self.writes.iter().enumerate().map(|(word, &(_, w))| {
+            let source = (word < usize::from(dwords)).then(|| {
+                let r = (usize::from(base) + word) as u8;
+                if scalar { Reg::S(r) } else { Reg::V(r) }
+            });
+            (w, source.and_then(|r| self.read(r)))
+        });
+        Some(words.collect())
     }
 }
 
@@ -119,6 +164,30 @@ pub(super) fn read_op(inst: &SsaInst, op: &Operand) -> Option<Value> {
     read_op_word(inst, op, 0)
 }
 
+pub(super) fn other_than<'a>(inst: &SsaInst, srcs: &'a [Operand], v: Value) -> Option<&'a Operand> {
+    match srcs {
+        [a, b, ..] if read_op(inst, a) == Some(v) => Some(b),
+        [a, b, ..] if read_op(inst, b) == Some(v) => Some(a),
+        _ => None,
+    }
+}
+
+pub(super) fn beside(srcs: &[Operand], k: u32) -> Option<&Operand> {
+    match srcs {
+        [a, b, ..] if const_u32(a) == Some(k) => Some(b),
+        [a, b, ..] if const_u32(b) == Some(k) => Some(a),
+        _ => None,
+    }
+}
+
+pub(super) fn mov_source(inst: &SsaInst) -> Option<Value> {
+    match (inst.name(), &inst.fields) {
+        ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => read_op(inst, &val.src[0]),
+        ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => read_op(inst, &src[0]),
+        _ => None,
+    }
+}
+
 pub(super) fn primary_write(inst: &SsaInst) -> Option<Value> {
     match &inst.fields {
         Fields::Valu(v) => match v.dst {
@@ -146,60 +215,75 @@ pub(super) fn primary_write(inst: &SsaInst) -> Option<Value> {
     }
 }
 
-fn inst_rw(inst: &Instruction, fields: &Fields, name: &str, wave64: bool) -> (Vec<Reg>, Vec<Reg>) {
+const READ_MODIFY_WRITE: &[&str] = &[
+    "atomic", "wrxchg", "inc_rtn", "dec_rtn", "movrel", "swaprel",
+];
+const SCALAR_DST_READERS: &[&str] = &["s_cmovk_", "s_addk_", "s_mulk_"];
+const SCC_READERS: &[&str] = &["s_cselect_", "s_cmovk_", "s_addc_", "s_subb_"];
+const SCC_WRITERS: &[&str] = &[
+    "s_cmp_",
+    "s_bitcmp",
+    "s_and_",
+    "s_or_",
+    "s_xor_",
+    "s_andn2_",
+    "s_orn2_",
+    "s_nand_",
+    "s_nor_",
+    "s_xnor_",
+    "s_not_",
+    "s_add_",
+    "s_sub_",
+    "s_addc_",
+    "s_subb_",
+    "s_lshl_",
+    "s_lshr_",
+    "s_ashr_",
+    "s_bfe_",
+    "s_min_",
+    "s_max_",
+    "s_abs_",
+    "s_wqm_",
+    "s_quadmask_",
+    "s_bcnt",
+];
+
+fn starts_with_any(name: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| name.starts_with(p))
+}
+
+fn inst_rw(fields: &Fields, name: &str, wave64: bool) -> (Vec<Reg>, Vec<Reg>) {
     let mut reads = Vec::new();
     let mut writes = Vec::new();
+    let push = |dst: &mut Vec<Reg>, r: Reg| {
+        if !dst.contains(&r) {
+            dst.push(r);
+        }
+    };
+    let push_pair = |dst: &mut Vec<Reg>, code: u8| {
+        push(dst, Reg::S(code));
+        if wave64 {
+            push(dst, Reg::S(code + 1));
+        }
+    };
     let push_op = |dst: &mut Vec<Reg>, op: &Operand| match *op {
         Operand::Scalar { code, dwords } if code != NULL => {
             for k in 0..dwords {
                 let c = code.saturating_add(k);
                 if c < 128 && (wave64 || (c != EXEC + 1 && c != VCC + 1)) {
-                    let r = Reg::S(c);
-                    if !dst.contains(&r) {
-                        dst.push(r);
-                    }
+                    push(dst, Reg::S(c));
                 }
             }
         }
         Operand::Vector { reg, dwords } => {
             for k in 0..dwords {
-                let r = Reg::V(reg.saturating_add(k));
-                if !dst.contains(&r) {
-                    dst.push(r);
-                }
+                push(dst, Reg::V(reg.saturating_add(k)));
             }
         }
-        Operand::Const(251) => {
-            if !dst.contains(&Reg::S(VCC)) {
-                dst.push(Reg::S(VCC));
-            }
-            if wave64 && !dst.contains(&Reg::S(VCC + 1)) {
-                dst.push(Reg::S(VCC + 1));
-            }
-        }
-        Operand::Const(252) => {
-            if !dst.contains(&Reg::S(EXEC)) {
-                dst.push(Reg::S(EXEC));
-            }
-            if wave64 && !dst.contains(&Reg::S(EXEC + 1)) {
-                dst.push(Reg::S(EXEC + 1));
-            }
-        }
-        Operand::Const(253) if !dst.contains(&Reg::Scc) => dst.push(Reg::Scc),
+        Operand::Const(251) => push_pair(dst, VCC),
+        Operand::Const(252) => push_pair(dst, EXEC),
+        Operand::Const(253) => push(dst, Reg::Scc),
         _ => {}
-    };
-    let push_exec = |dst: &mut Vec<Reg>| {
-        if !dst.contains(&Reg::S(EXEC)) {
-            dst.push(Reg::S(EXEC));
-        }
-        if wave64 && !dst.contains(&Reg::S(EXEC + 1)) {
-            dst.push(Reg::S(EXEC + 1));
-        }
-    };
-    let push_scc = |dst: &mut Vec<Reg>| {
-        if !dst.contains(&Reg::Scc) {
-            dst.push(Reg::Scc);
-        }
     };
 
     let rmw = matches!(
@@ -210,12 +294,7 @@ fn inst_rw(inst: &Instruction, fields: &Fields, name: &str, wave64: bool) -> (Ve
             | "v_dot2c_f32_f16"
             | "v_dot4c_i32_i8"
             | "v_writelane_b32"
-    ) || name.contains("atomic")
-        || name.contains("wrxchg")
-        || name.contains("inc_rtn")
-        || name.contains("dec_rtn")
-        || name.contains("movrel")
-        || name.contains("swaprel");
+    ) || READ_MODIFY_WRITE.iter().any(|part| name.contains(part));
 
     match fields {
         Fields::Valu(v) => {
@@ -232,8 +311,8 @@ fn inst_rw(inst: &Instruction, fields: &Fields, name: &str, wave64: bool) -> (Ve
                 push_op(&mut writes, c);
             }
             if name.starts_with("v_cmpx_") {
-                push_exec(&mut reads);
-                push_exec(&mut writes);
+                push_pair(&mut reads, EXEC);
+                push_pair(&mut writes, EXEC);
             }
         }
         Fields::Sop { dst, src, .. } => {
@@ -241,56 +320,28 @@ fn inst_rw(inst: &Instruction, fields: &Fields, name: &str, wave64: bool) -> (Ve
                 push_op(&mut reads, s);
             }
             if let Some(d) = dst {
-                if name.starts_with("s_cmovk_") || name.starts_with("s_addk_") || name.starts_with("s_mulk_") {
+                if starts_with_any(name, SCALAR_DST_READERS) {
                     push_op(&mut reads, d);
                 }
                 push_op(&mut writes, d);
             }
             if name.contains("saveexec") || name.contains("wrexec") {
-                push_exec(&mut reads);
-                push_exec(&mut writes);
-                push_scc(&mut writes);
+                push_pair(&mut reads, EXEC);
+                push_pair(&mut writes, EXEC);
+                push(&mut writes, Reg::Scc);
             }
-            if name.starts_with("s_cselect_")
-                || name.starts_with("s_cmovk_")
-                || name.starts_with("s_addc_")
-                || name.starts_with("s_subb_")
-            {
-                push_scc(&mut reads);
+            if starts_with_any(name, SCC_READERS) {
+                push(&mut reads, Reg::Scc);
             }
-            if name.starts_with("s_cmp_")
-                || name.starts_with("s_bitcmp")
-                || name.starts_with("s_and_")
-                || name.starts_with("s_or_")
-                || name.starts_with("s_xor_")
-                || name.starts_with("s_andn2_")
-                || name.starts_with("s_orn2_")
-                || name.starts_with("s_nand_")
-                || name.starts_with("s_nor_")
-                || name.starts_with("s_xnor_")
-                || name.starts_with("s_not_")
-                || name.starts_with("s_add_")
-                || name.starts_with("s_sub_")
-                || name.starts_with("s_addc_")
-                || name.starts_with("s_subb_")
-                || name.starts_with("s_lshl_")
-                || name.starts_with("s_lshr_")
-                || name.starts_with("s_ashr_")
-                || name.starts_with("s_bfe_")
-                || name.starts_with("s_min_")
-                || name.starts_with("s_max_")
-                || name.starts_with("s_abs_")
-                || name.starts_with("s_wqm_")
-                || name.starts_with("s_quadmask_")
-                || name.starts_with("s_bcnt")
-            {
-                push_scc(&mut writes);
+            if starts_with_any(name, SCC_WRITERS) {
+                push(&mut writes, Reg::Scc);
             }
         }
         Fields::Smem {
             data,
             base,
             soffset,
+            cache,
             ..
         } => {
             push_op(&mut reads, base);
@@ -298,7 +349,7 @@ fn inst_rw(inst: &Instruction, fields: &Fields, name: &str, wave64: bool) -> (Ve
             if let Some(d) = data {
                 if name.contains("store") || name.contains("atomic") {
                     push_op(&mut reads, d);
-                    if name.contains("atomic") && matches!(fields, Fields::Smem { cache, .. } if cache.glc) {
+                    if name.contains("atomic") && cache.glc {
                         push_op(&mut writes, d);
                     }
                 } else {
@@ -400,18 +451,14 @@ fn inst_rw(inst: &Instruction, fields: &Fields, name: &str, wave64: bool) -> (Ve
         }
         Fields::Sopp { .. } => {
             if matches!(name, "s_cbranch_scc0" | "s_cbranch_scc1") {
-                push_scc(&mut reads);
+                push(&mut reads, Reg::Scc);
             } else if matches!(name, "s_cbranch_vccz" | "s_cbranch_vccnz") {
-                reads.push(Reg::S(VCC));
-                if wave64 {
-                    reads.push(Reg::S(VCC + 1));
-                }
+                push_pair(&mut reads, VCC);
             } else if matches!(name, "s_cbranch_execz" | "s_cbranch_execnz") {
-                push_exec(&mut reads);
+                push_pair(&mut reads, EXEC);
             }
         }
     }
-    let _ = inst;
     (reads, writes)
 }
 
@@ -551,7 +598,7 @@ impl SsaProg {
             for inst in &cfg.blocks[b].insts {
                 let name = inst.name().unwrap_or("");
                 let fields = inst.fields(wave64);
-                let (reads, writes) = inst_rw(inst, &fields, name, wave64);
+                let (reads, writes) = inst_rw(&fields, name, wave64);
                 for &r in &reads {
                     all_regs.insert(r);
                 }
@@ -758,6 +805,53 @@ impl SsaProg {
         &self.blocks[site.0].insts[site.1]
     }
 
+    pub fn const_operand(&self, inst: &SsaInst, op: &Operand) -> Option<u32> {
+        const_u32(op).or_else(|| read_op(inst, op).and_then(|x| self.const_val(x)))
+    }
+
+    pub fn defined_in(&self, v: Value, blocks: &HashSet<usize>) -> bool {
+        self.def_block.get(&v).is_some_and(|b| blocks.contains(b))
+    }
+
+    pub fn sorted_regs<'v>(&self, vals: impl IntoIterator<Item = &'v Value>) -> Vec<Reg> {
+        vals.into_iter()
+            .map(|&v| self.val_reg(v))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn forward_closure(
+        &self,
+        seeds: impl IntoIterator<Item = Value>,
+        copy: impl Fn(Site, Value) -> Option<Value>,
+        through_phi: impl Fn(usize) -> bool,
+    ) -> HashSet<Value> {
+        let mut set = HashSet::new();
+        let mut work = Vec::new();
+        for v in seeds {
+            if set.insert(v) {
+                work.push(v);
+            }
+        }
+        while let Some(v) = work.pop() {
+            for &u in self.inst_uses.get(&v).into_iter().flatten() {
+                if let Some(w) = copy(u, v)
+                    && set.insert(w)
+                {
+                    work.push(w);
+                }
+            }
+            for &(pb, pi) in self.phi_uses.get(&v).into_iter().flatten() {
+                let pv = self.blocks[pb].phis[pi].value;
+                if through_phi(pb) && set.insert(pv) {
+                    work.push(pv);
+                }
+            }
+        }
+        set
+    }
+
     pub fn natural_loop(&self, h: usize) -> Option<HashSet<usize>> {
         let mut back_edges = Vec::new();
         for &pred in &self.blocks[h].preds {
@@ -818,31 +912,11 @@ impl SsaProg {
                 break;
             };
             let inst = self.inst(site);
-            let next = match (inst.name(), &inst.fields) {
-                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
-                    read_op(inst, &val.src[0])
-                }
-                ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
-                    read_op(inst, &src[0])
-                }
-                ("v_lshrrev_b64", Fields::Valu(val))
-                    if val.src.len() >= 2 && const_u32(&val.src[0]) == Some(0) =>
-                {
-                    inst.writes
-                        .iter()
-                        .position(|&(_, wv)| wv == v)
-                        .and_then(|dword| match &val.src[1] {
-                            Operand::Vector { reg, dwords } if dword < *dwords as usize => {
-                                inst.read(Reg::V((*reg as usize + dword) as u8))
-                            }
-                            Operand::Scalar { code, dwords } if dword < *dwords as usize => {
-                                inst.read(Reg::S((*code as usize + dword) as u8))
-                            }
-                            _ => None,
-                        })
-                }
-                _ => None,
-            };
+            let next = mov_source(inst).or_else(|| {
+                inst.copied_words()
+                    .and_then(|words| words.into_iter().find(|&(w, _)| w == v))
+                    .and_then(|(_, source)| source)
+            });
             match next {
                 Some(n) if n != v => v = n,
                 _ => break,
@@ -900,26 +974,18 @@ impl SsaProg {
                 continue;
             }
             let inst = self.inst(site);
-            match (inst.name(), &inst.fields) {
-                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
-                    if let Some(a) = read_op(inst, &val.src[0]) {
-                        work.push(a);
-                    }
+            if let Some(a) = mov_source(inst) {
+                work.push(a);
+            } else if inst.name() == "v_cndmask_b32"
+                && let Fields::Valu(val) = &inst.fields
+                && val.src.len() >= 2
+            {
+                if let Some(b) = read_op(inst, &val.src[1]) {
+                    work.push(b);
                 }
-                ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
-                    if let Some(a) = read_op(inst, &src[0]) {
-                        work.push(a);
-                    }
+                if let Some(a) = read_op(inst, &val.src[0]) {
+                    work.push(a);
                 }
-                ("v_cndmask_b32", Fields::Valu(val)) if val.src.len() >= 2 => {
-                    if let Some(b) = read_op(inst, &val.src[1]) {
-                        work.push(b);
-                    }
-                    if let Some(a) = read_op(inst, &val.src[0]) {
-                        work.push(a);
-                    }
-                }
-                _ => {}
             }
         }
         None
@@ -976,13 +1042,18 @@ impl Bool {
 
 pub(super) type Meets = HashMap<Vec<(Bool, bool)>, bool>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Join {
+    And,
+    Or,
+}
+
 #[derive(Default)]
 pub(super) struct Bdd {
     nodes: Vec<(Atom, Bool, Bool)>,
     unique: HashMap<(Atom, Bool, Bool), Bool>,
     not_cache: HashMap<Bool, Bool>,
-    and_cache: HashMap<(Bool, Bool), Bool>,
-    or_cache: HashMap<(Bool, Bool), Bool>,
+    joins: HashMap<(Join, Bool, Bool), Bool>,
 }
 
 impl Bdd {
@@ -1030,82 +1101,57 @@ impl Bdd {
     }
 
     pub fn and(&mut self, x: Bool, y: Bool) -> Bool {
-        if x == Bool::FALSE || y == Bool::FALSE {
-            return Bool::FALSE;
-        }
-        if x == Bool::TRUE {
-            return y;
-        }
-        if y == Bool::TRUE || x == y {
-            return x;
-        }
-        let key = if x < y { (x, y) } else { (y, x) };
-        if let Some(&r) = self.and_cache.get(&key) {
-            return r;
-        }
-        if self.nodes.len() > 262_144 {
-            return x;
-        }
-        let (ax, lox, hix) = self.nodes[(x.0 - 2) as usize];
-        let (ay, loy, hiy) = self.nodes[(y.0 - 2) as usize];
-        let r = match ax.cmp(&ay) {
-            std::cmp::Ordering::Equal => {
-                let lo = self.and(lox, loy);
-                let hi = self.and(hix, hiy);
-                self.mk(ax, lo, hi)
-            }
-            std::cmp::Ordering::Less => {
-                let lo = self.and(lox, y);
-                let hi = self.and(hix, y);
-                self.mk(ax, lo, hi)
-            }
-            std::cmp::Ordering::Greater => {
-                let lo = self.and(x, loy);
-                let hi = self.and(x, hiy);
-                self.mk(ay, lo, hi)
-            }
-        };
-        self.and_cache.insert(key, r);
-        r
+        self.join(Join::And, x, y)
     }
 
     pub fn or(&mut self, x: Bool, y: Bool) -> Bool {
-        if x == Bool::TRUE || y == Bool::TRUE {
-            return Bool::TRUE;
+        self.join(Join::Or, x, y)
+    }
+
+    fn join(&mut self, op: Join, x: Bool, y: Bool) -> Bool {
+        let (absorbing, identity) = match op {
+            Join::And => (Bool::FALSE, Bool::TRUE),
+            Join::Or => (Bool::TRUE, Bool::FALSE),
+        };
+        if x == absorbing || y == absorbing {
+            return absorbing;
         }
-        if x == Bool::FALSE {
+        if x == identity {
             return y;
         }
-        if y == Bool::FALSE || x == y {
+        if y == identity || x == y {
             return x;
         }
-        let key = if x < y { (x, y) } else { (y, x) };
-        if let Some(&r) = self.or_cache.get(&key) {
+        let key = if x < y { (op, x, y) } else { (op, y, x) };
+        if let Some(&r) = self.joins.get(&key) {
             return r;
         }
         if self.nodes.len() > 262_144 {
-            return Bool::TRUE;
+            return match op {
+                Join::And => x,
+                Join::Or => Bool::TRUE,
+            };
         }
         let (ax, lox, hix) = self.nodes[(x.0 - 2) as usize];
         let (ay, loy, hiy) = self.nodes[(y.0 - 2) as usize];
         let r = match ax.cmp(&ay) {
             std::cmp::Ordering::Equal => {
-                let lo = self.or(lox, loy);
-                let hi = self.or(hix, hiy);
+                let lo = self.join(op, lox, loy);
+                let hi = self.join(op, hix, hiy);
                 self.mk(ax, lo, hi)
             }
             std::cmp::Ordering::Less => {
-                let lo = self.or(lox, y);
-                let hi = self.or(hix, y);
+                let lo = self.join(op, lox, y);
+                let hi = self.join(op, hix, y);
                 self.mk(ax, lo, hi)
             }
             std::cmp::Ordering::Greater => {
-                let lo = self.or(x, loy);
-                let hi = self.or(x, hiy);
+                let lo = self.join(op, x, loy);
+                let hi = self.join(op, x, hiy);
                 self.mk(ay, lo, hi)
             }
         };
-        self.or_cache.insert(key, r);
+        self.joins.insert(key, r);
         r
     }
 
@@ -1223,6 +1269,51 @@ impl Bdd {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaskOp {
+    And,
+    Or,
+    Xor,
+    Andn2,
+    Orn2,
+}
+
+impl MaskOp {
+    fn binary(base: &str) -> Option<Self> {
+        match base {
+            "s_and" => Some(Self::And),
+            "s_or" => Some(Self::Or),
+            "s_xor" => Some(Self::Xor),
+            "s_andn2" => Some(Self::Andn2),
+            "s_orn2" => Some(Self::Orn2),
+            _ => None,
+        }
+    }
+
+    fn saveexec(base: &str) -> Option<Self> {
+        match base {
+            "s_and_saveexec" => Some(Self::And),
+            "s_or_saveexec" => Some(Self::Or),
+            "s_xor_saveexec" => Some(Self::Xor),
+            "s_andn2_saveexec" => Some(Self::Andn2),
+            _ => None,
+        }
+    }
+
+    fn apply(self, bdd: &mut Bdd, a: Bool, b: Bool) -> Bool {
+        match self {
+            Self::And => bdd.and(a, b),
+            Self::Or => bdd.or(a, b),
+            Self::Xor => bdd.xor(a, b),
+            Self::Andn2 => bdd.andn2(a, b),
+            Self::Orn2 => {
+                let nb = bdd.not(b);
+                bdd.or(a, nb)
+            }
+        }
+    }
+}
+
 pub(super) struct ExecInfo {
     pub bdd: Bdd,
     pub reach: Vec<Bool>,
@@ -1286,14 +1377,14 @@ impl ExecInfo {
             matches!(
                 ir.blocks[p].term,
                 Terminator::Branch {
-                    cond_op: "s_cbranch_execz",
+                    cond_op: Cond::Op("s_cbranch_execz"),
                     taken,
                     not_taken,
                 } if taken == b && not_taken != b
             ) || matches!(
                 ir.blocks[p].term,
                 Terminator::Branch {
-                    cond_op: "s_cbranch_execnz",
+                    cond_op: Cond::Op("s_cbranch_execnz"),
                     taken,
                     not_taken,
                 } if not_taken == b && taken != b
@@ -1307,9 +1398,9 @@ impl ExecInfo {
                 Bool::TRUE
             } else {
                 let mut exec_phi_b = None;
+                let is_loop_hdr = blk.preds.iter().any(|&p| ir.rpo[p] >= ir.rpo[b]);
                 for phi in &blk.phis {
                     if phi.reg == Reg::S(EXEC) {
-                        let is_loop_hdr = blk.preds.iter().any(|&p| ir.rpo[p] >= ir.rpo[b]);
                         if is_loop_hdr {
                             let a = bdd.atom(Atom::Phi(phi.value));
                             masks.insert(phi.value, a);
@@ -1347,7 +1438,6 @@ impl ExecInfo {
                             exec_phi_b = Some(joined);
                         }
                     } else if matches!(phi.reg, Reg::S(c) if c != EXEC + 1) {
-                        let is_loop_hdr = blk.preds.iter().any(|&p| ir.rpo[p] >= ir.rpo[b]);
                         let any_mask = phi.args.iter().any(|a| masks.contains_key(a));
                         if any_mask {
                             if is_loop_hdr {
@@ -1390,7 +1480,6 @@ impl ExecInfo {
                 })
             };
             reach[b] = cur_exec;
-            let _ = &mut cur_exec;
 
             for (ii, inst) in blk.insts.iter().enumerate() {
                 if cur_exec != Bool::TRUE {
@@ -1420,184 +1509,70 @@ impl ExecInfo {
                 } = &inst.fields
                 {
                     let dst = *dst;
-                    let base = name.strip_suffix(suffix);
-                    match base {
-                        Some("s_mov") if src.len() == 1 => {
-                            if let Some(m) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]) {
-                                let is_exec = dst == EXEC;
-                                let src_is_mask = match src[0] {
-                                    Operand::Scalar { code, .. } => {
-                                        code == EXEC
-                                            || inst
-                                                .read(Reg::S(code))
-                                                .is_some_and(|v| masks.contains_key(&v))
-                                    }
-                                    _ => false,
-                                };
-                                if is_exec || src_is_mask {
-                                    if is_exec {
-                                        cur_exec = m;
-                                    }
-                                    record_mask_write(&mut masks, &mut highs, inst, dst, m);
-                                }
+                    let base = name.strip_suffix(suffix).unwrap_or("");
+                    let is_mask = dst == EXEC
+                        || src.iter().any(|o| {
+                            matches!(o, Operand::Scalar { code, .. }
+                                if *code == EXEC || inst.read(Reg::S(*code)).is_some_and(|v| masks.contains_key(&v)))
+                        });
+                    if base == "s_mov" && src.len() == 1 {
+                        if let Some(m) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0])
+                            && is_mask
+                        {
+                            if dst == EXEC {
+                                cur_exec = m;
                             }
+                            record_mask_write(&mut masks, &mut highs, inst, dst, m);
                         }
-                        Some("s_and") if src.len() >= 2 => {
-                            let is_mask = dst == EXEC
-                                || src.iter().any(|o| {
-                                    matches!(o, Operand::Scalar { code, .. }
-                                        if *code == EXEC || inst.read(Reg::S(*code)).is_some_and(|v| masks.contains_key(&v)))
-                                });
-                            if is_mask
-                                && let (Some(a), Some(b_m)) = (
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]),
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[1]),
-                                )
-                            {
-                                let m = bdd.and(a, b_m);
-                                if dst == EXEC {
-                                    cur_exec = m;
-                                }
-                                record_mask_write(&mut masks, &mut highs, inst, dst, m);
+                    } else if let Some(op) = MaskOp::binary(base)
+                        && src.len() >= 2
+                    {
+                        if is_mask
+                            && let (Some(a), Some(b_m)) = (
+                                lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]),
+                                lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[1]),
+                            )
+                        {
+                            let m = op.apply(&mut bdd, a, b_m);
+                            if dst == EXEC {
+                                cur_exec = m;
                             }
+                            record_mask_write(&mut masks, &mut highs, inst, dst, m);
                         }
-                        Some("s_or") if src.len() >= 2 => {
-                            let is_mask = dst == EXEC
-                                || src.iter().any(|o| {
-                                    matches!(o, Operand::Scalar { code, .. }
-                                        if *code == EXEC || inst.read(Reg::S(*code)).is_some_and(|v| masks.contains_key(&v)))
-                                });
-                            if is_mask
-                                && let (Some(a), Some(b_m)) = (
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]),
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[1]),
-                                )
-                            {
-                                let m = bdd.or(a, b_m);
-                                if dst == EXEC {
-                                    cur_exec = m;
-                                }
-                                record_mask_write(&mut masks, &mut highs, inst, dst, m);
+                    } else if base == "s_not" && src.len() == 1 {
+                        if is_mask
+                            && let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0])
+                        {
+                            let m = bdd.not(a);
+                            if dst == EXEC {
+                                cur_exec = m;
                             }
+                            record_mask_write(&mut masks, &mut highs, inst, dst, m);
                         }
-                        Some("s_xor") if src.len() >= 2 => {
-                            let is_mask = dst == EXEC
-                                || src.iter().any(|o| {
-                                    matches!(o, Operand::Scalar { code, .. }
-                                        if *code == EXEC || inst.read(Reg::S(*code)).is_some_and(|v| masks.contains_key(&v)))
-                                });
-                            if is_mask
-                                && let (Some(a), Some(b_m)) = (
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]),
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[1]),
-                                )
-                            {
-                                let m = bdd.xor(a, b_m);
-                                if dst == EXEC {
-                                    cur_exec = m;
-                                }
-                                record_mask_write(&mut masks, &mut highs, inst, dst, m);
-                            }
+                    } else if let Some(op) = MaskOp::saveexec(base)
+                        && src.len() == 1
+                    {
+                        let old = cur_exec;
+                        record_mask_write(&mut masks, &mut highs, inst, dst, old);
+                        if let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]) {
+                            cur_exec = match op {
+                                MaskOp::Andn2 => op.apply(&mut bdd, a, old),
+                                _ => op.apply(&mut bdd, old, a),
+                            };
                         }
-                        Some("s_andn2") if src.len() >= 2 => {
-                            let is_mask = dst == EXEC
-                                || src.iter().any(|o| {
-                                    matches!(o, Operand::Scalar { code, .. }
-                                        if *code == EXEC || inst.read(Reg::S(*code)).is_some_and(|v| masks.contains_key(&v)))
-                                });
-                            if is_mask
-                                && let (Some(a), Some(b_m)) = (
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]),
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[1]),
-                                )
-                            {
-                                let m = bdd.andn2(a, b_m);
-                                if dst == EXEC {
-                                    cur_exec = m;
-                                }
-                                record_mask_write(&mut masks, &mut highs, inst, dst, m);
-                            }
+                        record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
+                    } else if base == "s_andn2_wrexec" && src.len() == 1 {
+                        let old = cur_exec;
+                        if let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]) {
+                            cur_exec = bdd.andn2(a, old);
+                            record_mask_write(&mut masks, &mut highs, inst, dst, cur_exec);
                         }
-                        Some("s_orn2") if src.len() >= 2 => {
-                            let is_mask = dst == EXEC
-                                || src.iter().any(|o| {
-                                    matches!(o, Operand::Scalar { code, .. }
-                                        if *code == EXEC || inst.read(Reg::S(*code)).is_some_and(|v| masks.contains_key(&v)))
-                                });
-                            if is_mask
-                                && let (Some(a), Some(b_m)) = (
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]),
-                                    lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[1]),
-                                )
-                            {
-                                let nb = bdd.not(b_m);
-                                let m = bdd.or(a, nb);
-                                if dst == EXEC {
-                                    cur_exec = m;
-                                }
-                                record_mask_write(&mut masks, &mut highs, inst, dst, m);
-                            }
-                        }
-                        Some("s_not") if src.len() == 1 => {
-                            let is_mask = dst == EXEC
-                                || matches!(src[0], Operand::Scalar { code, .. }
-                                    if code == EXEC || inst.read(Reg::S(code)).is_some_and(|v| masks.contains_key(&v)));
-                            if is_mask
-                                && let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0])
-                            {
-                                let m = bdd.not(a);
-                                if dst == EXEC {
-                                    cur_exec = m;
-                                }
-                                record_mask_write(&mut masks, &mut highs, inst, dst, m);
-                            }
-                        }
-                        Some("s_and_saveexec") if src.len() == 1 => {
-                            let old = cur_exec;
-                            record_mask_write(&mut masks, &mut highs, inst, dst, old);
-                            if let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]) {
-                                cur_exec = bdd.and(old, a);
-                            }
-                            record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
-                        }
-                        Some("s_or_saveexec") if src.len() == 1 => {
-                            let old = cur_exec;
-                            record_mask_write(&mut masks, &mut highs, inst, dst, old);
-                            if let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]) {
-                                cur_exec = bdd.or(old, a);
-                            }
-                            record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
-                        }
-                        Some("s_andn2_saveexec") if src.len() == 1 => {
-                            let old = cur_exec;
-                            record_mask_write(&mut masks, &mut highs, inst, dst, old);
-                            if let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]) {
-                                cur_exec = bdd.andn2(a, old);
-                            }
-                            record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
-                        }
-                        Some("s_andn2_wrexec") if src.len() == 1 => {
-                            let old = cur_exec;
-                            if let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]) {
-                                cur_exec = bdd.andn2(a, old);
-                                record_mask_write(&mut masks, &mut highs, inst, dst, cur_exec);
-                            }
-                            record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
-                        }
-                        Some("s_xor_saveexec") if src.len() == 1 => {
-                            let old = cur_exec;
-                            record_mask_write(&mut masks, &mut highs, inst, dst, old);
-                            if let Some(a) = lookup_mask(&mut bdd, &masks, cur_exec, inst, &src[0]) {
-                                cur_exec = bdd.xor(old, a);
-                            }
-                            record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
-                        }
-                        _ => {
-                            if dst == EXEC && let Some(ev) = inst.write(Reg::S(EXEC)) {
-                                cur_exec = bdd.atom(Atom::Opaque(ev));
-                                record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
-                            }
-                        }
+                        record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
+                    } else if dst == EXEC
+                        && let Some(ev) = inst.write(Reg::S(EXEC))
+                    {
+                        cur_exec = bdd.atom(Atom::Opaque(ev));
+                        record_mask_write(&mut masks, &mut highs, inst, EXEC, cur_exec);
                     }
                 }
             }

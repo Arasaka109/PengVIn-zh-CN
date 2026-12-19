@@ -2,6 +2,7 @@ mod host;
 mod fly;
 pub use pengvin_gpu::frames_begun;
 
+pub mod exit_sign;
 pub mod modules;
 mod registry;
 pub mod runtime;

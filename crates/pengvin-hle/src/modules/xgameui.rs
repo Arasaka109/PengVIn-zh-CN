@@ -114,7 +114,6 @@ fn limit(typed: &str, max: u32) -> String {
     typed.chars().take(max as usize).collect()
 }
 
-#[cfg(not(test))]
 fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String> {
     let asked = crate::settings::TextEntry {
         heading: title.to_owned(),
@@ -123,11 +122,6 @@ fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String
         max,
     };
     (crate::settings::settings().text_entry)(&asked)
-}
-
-#[cfg(test)]
-fn ask(title: &str, _: &str, default: &str, _: u32) -> Option<String> {
-    title.starts_with("Type").then(|| format!("{default}typed"))
 }
 
 static SHOW_ACHIEVEMENTS: u8 = 0;

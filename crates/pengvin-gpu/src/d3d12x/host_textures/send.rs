@@ -14,10 +14,7 @@ use crate::d3d12x::slot_map::FastHasher;
 use crate::d3d12x::streamed_textures::{CopyRange, Op};
 use crate::vk::ffi::*;
 use crate::vk::image::NativeImage;
-use crate::vk::retile::{
-    GpuRetiler, MultiBatch, cmd_image_barriers, cmd_transition_image, image_transition,
-    writes_directly,
-};
+use crate::vk::retile::{GpuRetiler, cmd_image_barriers, image_transition};
 
 pub trait ShowSeam {
     fn shows(
@@ -357,7 +354,7 @@ impl HostTextures {
                         }
                     }
                 }
-                Step::Barrier => memory_barrier(self, cmd),
+                Step::Barrier => self.ctx.memory_barrier(cmd),
                 Step::Copy(i) => {
                     if let Op::Copy { from, into, range } = &ops[i] {
                         let whole =
@@ -433,46 +430,28 @@ impl HostTextures {
             tally.add(NOT_RECORDED, 1);
             return false;
         };
-        let direct = writes_directly(image);
-        let mut batched =
-            direct && image.desc.image_type == VK_IMAGE_TYPE_2D && image.desc.array_layers <= 1;
-        let mut flips = None;
+        let mut target = retiler.upload(cmd, upload.image_at, image, &upload.layout, last_pipeline);
+        let mut batched = true;
         let mut whole = true;
         let mut at = 0;
         while at < upload.runs.len() {
             if batched && at + 1 < upload.runs.len() {
-                let batch = MultiBatch::gather(
-                    &upload.layout,
-                    upload.runs[at..].iter().map(|run| {
-                        let mip = run.level.checked_sub(upload.shift)?;
-                        let dst = run.level.checked_sub(into.first())?;
-                        (run.slice == 0 && run.count == 1).then_some((mip, dst))
-                    }),
-                );
-                let levels = batch.levels();
-                if levels.len() >= 2 {
-                    let done = retiler.record_retile_multi_2d(
-                        cmd,
-                        upload.image_at,
-                        image,
-                        levels,
-                        &upload.layout,
-                        &mut flips,
-                        last_pipeline,
-                    );
-                    match done {
+                let mut batch = target.batch(upload.runs[at..].iter().map(|run| {
+                    let mip = run.level.checked_sub(upload.shift)?;
+                    let dst = run.level.checked_sub(into.first())?;
+                    (run.slice == 0 && run.count == 1).then_some((mip, dst))
+                }));
+                let len = batch.levels().len();
+                if len >= 2 {
+                    match batch.record() {
                         Ok(()) => {
-                            tally.add(RETILES, levels.len() as u64);
-                            at += levels.len();
+                            tally.add(RETILES, len as u64);
+                            at += len;
                             continue;
                         }
                         Err(why) => {
                             batched = false;
-                            tracing::debug!(
-                                %why,
-                                ?levels,
-                                "streamed textures: retiles recorded one by one, not batched"
-                            );
+                            tracing::debug!(%why, levels = ?batch.levels(), "streamed textures: retiles recorded one by one, not batched");
                         }
                     }
                 }
@@ -487,53 +466,7 @@ impl HostTextures {
                 whole = false;
                 continue;
             };
-            let done = if direct {
-                retiler.record_retile_layout(
-                    cmd,
-                    upload.image_at,
-                    image,
-                    dst,
-                    run.slice,
-                    mip,
-                    run.slice,
-                    run.count,
-                    &upload.layout,
-                    &mut flips,
-                    last_pipeline,
-                )
-            } else {
-                let ctx = self.ctx;
-                retiler.record_staged_retile_layout(
-                    cmd,
-                    upload.image_at,
-                    image,
-                    dst,
-                    run.slice,
-                    mip,
-                    run.slice,
-                    run.count,
-                    &upload.layout,
-                    &mut flips,
-                    last_pipeline,
-                    &mut |staging| {
-                        cmd_transition_image(
-                            ctx,
-                            cmd,
-                            staging.image,
-                            VK_IMAGE_ASPECT_COLOR_BIT,
-                            VK_IMAGE_LAYOUT_UNDEFINED,
-                            VK_IMAGE_LAYOUT_GENERAL,
-                            VK_PIPELINE_STAGE_2_NONE,
-                            VK_ACCESS_2_NONE,
-                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                        );
-                        images.push(staging);
-                    },
-                    &mut || memory_barrier(self, cmd),
-                )
-            };
-            match done {
+            match target.level(mip, dst, run.slice, run.count, images) {
                 Ok(()) => tally.add(RETILES, 1),
                 Err(why) => {
                     tally.add(NOT_RECORDED, 1);
@@ -583,63 +516,17 @@ impl HostTextures {
                 baseArrayLayer: 0,
                 layerCount: if three_d { 1 } else { range.slices },
             };
-            regions.push(VkImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                srcSubresource: layers(src_level),
-                srcOffset: VkOffset3D::default(),
-                dstSubresource: layers(dst_level),
-                dstOffset: VkOffset3D::default(),
-                extent: VkExtent3D {
-                    width,
-                    height,
-                    depth,
-                },
-            });
+            regions.push(VkImageCopy2::whole(layers(src_level), layers(dst_level), [width, height, depth]));
         }
         if regions.is_empty() {
             return whole;
         }
-        let info = VkCopyImageInfo2 {
-            sType: VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
-            pNext: std::ptr::null(),
-            srcImage: src.image,
-            srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-            dstImage: dst.image,
-            dstImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-            regionCount: regions.len() as u32,
-            pRegions: regions.as_ptr(),
-        };
         // SAFETY: both images live (the ops hold them) and in the general layout.
-        unsafe { (self.ctx.dev.cmd_copy_image2)(cmd, &info) };
+        unsafe { self.ctx.copy_image(cmd, (src.image, VK_IMAGE_LAYOUT_GENERAL), (dst.image, VK_IMAGE_LAYOUT_GENERAL), &regions) };
         tally.add(COPIES, 1);
         tally.add(REGIONS, regions.len() as u64);
         whole
     }
-}
-
-fn memory_barrier(owner: &HostTextures, cmd: VkCommandBuffer) {
-    let barrier = VkMemoryBarrier2 {
-        sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        pNext: std::ptr::null(),
-        srcStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
-        dstStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        dstAccessMask: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-    };
-    let dep = VkDependencyInfo {
-        sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        pNext: std::ptr::null(),
-        dependencyFlags: 0,
-        memoryBarrierCount: 1,
-        pMemoryBarriers: &barrier,
-        bufferMemoryBarrierCount: 0,
-        pBufferMemoryBarriers: std::ptr::null(),
-        imageMemoryBarrierCount: 0,
-        pImageMemoryBarriers: std::ptr::null(),
-    };
-    // SAFETY: a barrier with no resource in it.
-    unsafe { (owner.ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
 }
 
 #[cfg(test)]

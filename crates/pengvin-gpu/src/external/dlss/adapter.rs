@@ -78,22 +78,16 @@ impl Slot {
     pub fn new(files: &Files, active: Active, flags: u32) -> Result<Self, String> {
         let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
         let ext = &ctx.extensions;
-        if ctx.subgroup_size_props.requiredSubgroupSizeStages
-            & crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT
-            == 0
-            || !ext.dlss_basic
-            || !ctx.vulkan_memory_model
-            || !ctx.subgroup_size_control
-            || !ctx.compute_full_subgroups
-            || ctx.subgroup_size_props.minSubgroupSize > 32
-            || ctx.subgroup_size_props.maxSubgroupSize < 32
+        let compute = crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT;
+        if !ext.dlss_basic || !ctx.vulkan_memory_model || !ctx.subgroups.full
+            || ctx.subgroups.required(compute, 32).is_none()
         {
             return Err("DLSS needs 16-bit storage and 32-lane compute subgroups".into());
         }
         if flags & FFX_JITTERED_MOTION != 0 && !active.pwin() {
             return Err("model needs unjittered motion".into());
         }
-        let wave64 = ctx.subgroup_size_props.maxSubgroupSize >= 64;
+        let wave64 = ctx.subgroups.required(compute, 64).is_some();
         if active.ray()
             && (flags & FFX_HDR == 0 || !ext.dlss_matrix || !wave64 || !ext.push_descriptor)
         {

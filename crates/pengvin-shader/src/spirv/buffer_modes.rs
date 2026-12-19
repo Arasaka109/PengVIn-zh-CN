@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
+use crate::gfx10::effects;
 use crate::gfx10::{Fields, Instruction, Operand};
 
-use super::cfg::{Cfg, Terminator, collect_sgpr_rw};
-use super::execflow::VgprSet;
+use super::cfg::{Cfg, Terminator};
+use crate::gfx10::effects::Vgprs;
 use super::lower::inline_const;
 
 const SGPRS: usize = 106;
@@ -69,16 +70,16 @@ fn read(st: &State, op: &Operand) -> Bits {
     }
 }
 
-fn step(st: &mut State, inst: &Instruction, wave64: bool, offsets: Option<&mut VgprSet>) {
+fn step(st: &mut State, inst: &Instruction, wave64: bool, offsets: Option<&mut Vgprs>) {
     let Some(name) = inst.name() else {
         if let Some(set) = offsets {
-            *set = VgprSet::default();
+            *set = Vgprs::default();
         }
         return;
     };
     if name.starts_with("s_movreld_") {
         if let Some(set) = offsets {
-            *set = VgprSet::default();
+            *set = Vgprs::default();
         }
         st.fill(Bits::UNKNOWN);
         return;
@@ -156,17 +157,16 @@ fn step(st: &mut State, inst: &Instruction, wave64: bool, offsets: Option<&mut V
         }
         _ => None,
     };
-    let (mut r, mut w) = ([false; 128], [false; 128]);
-    collect_sgpr_rw(&fields, name, &mut r, &mut w);
+    let written = effects::sgprs(&fields, name, wave64).write;
     if let Some(set) = offsets {
-        if w[126] || w[127] || name.starts_with("v_cmpx_") || name.contains("saveexec") || name.contains("wrexec") {
-            *set = VgprSet::default();
+        if effects::exec(inst, &fields, name, wave64).write {
+            *set = Vgprs::default();
         } else {
             update_offsets(set, st, name, &fields);
         }
     }
-    for (reg, written) in w.iter().enumerate().take(SGPRS) {
-        if *written {
+    for reg in 0..SGPRS {
+        if written.has(reg) {
             st[reg] = Bits::UNKNOWN;
         }
     }
@@ -179,14 +179,14 @@ fn step(st: &mut State, inst: &Instruction, wave64: bool, offsets: Option<&mut V
     }
 }
 
-fn update_offsets(set: &mut VgprSet, st: &State, name: &str, fields: &Fields) {
+fn update_offsets(set: &mut Vgprs, st: &State, name: &str, fields: &Fields) {
     let dst = match fields {
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => return,
         Fields::Valu(v) if !name.starts_with("v_movrel") && !name.starts_with("v_swap")
             && !matches!(v.carry, Some(Operand::Vector { .. })) => v.dst,
         Fields::Buffer { data, .. } => *data,
         _ => {
-            *set = VgprSet::default();
+            *set = Vgprs::default();
             return;
         }
     };
@@ -243,48 +243,13 @@ fn analyze_buffers(cfg: &Cfg, wave64: bool, mesh: bool) -> HashMap<usize, KnownM
         return out;
     }
     let has_indirect = cfg.blocks.iter().any(|b| matches!(b.term, Terminator::IndirectJump { .. }));
-    let mut ins: Vec<Option<State>> = if has_indirect {
-        vec![Some([Bits::UNKNOWN; SGPRS]); n]
+    let unknown = [Bits::UNKNOWN; SGPRS];
+    let ins = if has_indirect {
+        vec![Some(unknown); n]
     } else {
-        let mut ins = vec![None; n];
-        ins[0] = Some([Bits::UNKNOWN; SGPRS]);
-        let mut work = vec![0usize];
-        while let Some(b) = work.pop() {
-            let Some(mut st) = ins[b] else {
-                continue;
-            };
-            for inst in &cfg.blocks[b].insts {
-                step(&mut st, inst, wave64, None);
-            }
-            if matches!(cfg.blocks[b].term, Terminator::Call { .. } | Terminator::IndirectJump { .. }) {
-                st = [Bits::UNKNOWN; SGPRS];
-            }
-            for succ in cfg.successors(b) {
-                let changed = match &mut ins[succ] {
-                    Some(cur) => {
-                        let mut ch = false;
-                        for (a, &x) in cur.iter_mut().zip(&st) {
-                            let m = a.meet(x);
-                            if m != *a {
-                                *a = m;
-                                ch = true;
-                            }
-                        }
-                        ch
-                    }
-                    slot @ None => {
-                        *slot = Some(st);
-                        true
-                    }
-                };
-                if changed {
-                    work.push(succ);
-                }
-            }
-        }
-        ins
+        cfg.scalar_inputs(unknown, Bits::UNKNOWN, |st, inst| step(st, inst, wave64, None), Bits::meet)
     };
-    let mut incoming: Vec<Option<VgprSet>> = vec![None; if mesh { n } else { 0 }];
+    let mut incoming: Vec<Option<Vgprs>> = vec![None; if mesh { n } else { 0 }];
     for (b, blk) in cfg.blocks.iter().enumerate() {
         let Some(mut st) = ins[b] else {
             continue;
@@ -318,11 +283,10 @@ fn analyze_buffers(cfg: &Cfg, wave64: bool, mesh: bool) -> HashMap<usize, KnownM
         if let Some(set) = offsets {
             for succ in cfg.successors(b) {
                 let next = &mut incoming[succ];
-                *next = Some(if next.is_some() { VgprSet::default() } else { set });
+                *next = Some(if next.is_some() { Vgprs::default() } else { set });
             }
         }
     }
-    let _ = &mut ins;
     out
 }
 

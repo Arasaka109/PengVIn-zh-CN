@@ -67,44 +67,11 @@ pub unsafe fn GetCurrentProcess() -> *mut c_void {
 }
 
 pub fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
-    use std::sync::OnceLock;
-    use pengvin_probe::Mutex;
-    if addr < 0x10000 || n == 0 {
+    if n == 0 || addr < 0x10000 || addr.checked_add(n)? > 1 << 47 {
         return None;
     }
-    // A self-pipe (`write` + `read`), not `process_vm_readv`: that returns `EFAULT` on `VM_PFNMAP` (`um-layer`) title heap pages,
-    // whereas `copy_from_user` reads every readable VMA and returns `EFAULT` on unmapped pages.
-    static PIPE: OnceLock<Mutex<(i32, i32)>> = OnceLock::new();
-    let mu = PIPE.get_or_init(|| {
-        let mut fds = [-1i32; 2];
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-        if rc == 0 {
-            Mutex::new((fds[0], fds[1]))
-        } else {
-            Mutex::new((-1, -1))
-        }
-    });
-    let Ok(guard) = mu.lock() else { return None };
-    let (rd, wr) = *guard;
-    if rd < 0 || wr < 0 {
-        return None;
-    }
-    let mut out = vec![0u8; n];
-    let mut off = 0usize;
-    while off < n {
-        let chunk = (n - off).min(4096);
-        let written = unsafe { libc::write(wr, (addr + off) as *const c_void, chunk) };
-        if written <= 0 {
-            return None;
-        }
-        let w = written as usize;
-        let got = unsafe { libc::read(rd, out[off..off + w].as_mut_ptr() as *mut c_void, w) };
-        if got as usize != w {
-            return None;
-        }
-        off += w;
-    }
-    Some(out)
+    let mut bytes = vec![0; n];
+    pengvin_loader::title_read::read(addr as u64, &mut bytes).then_some(bytes)
 }
 
 pub fn exe_dir() -> PathBuf {

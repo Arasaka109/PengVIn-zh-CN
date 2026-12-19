@@ -210,7 +210,8 @@ fn queries_supported(
     Ok(())
 }
 
-pub(super) fn start(ctx: &VkContext, families: &[VkQueueFamilyProperties]) -> Option<Queries> {
+pub(super) fn start(ctx: &VkContext) -> Option<Queries> {
+    let families = &ctx.queue_families;
     let (Some(destroy_pool), Some(create), Some(reset), Some(write), Some(results)) = (
         found::<PFN_vkDestroyQueryPool>(ctx.device, c"vkDestroyQueryPool"),
         found::<PFN_vkCreateQueryPool>(ctx.device, c"vkCreateQueryPool"),
@@ -221,7 +222,7 @@ pub(super) fn start(ctx: &VkContext, families: &[VkQueueFamilyProperties]) -> Op
         tracing::warn!("profiling: this driver has neither PengVIn's stamps nor timestamp queries, so what the card ran is not recorded");
         return None;
     };
-    if let Err(why) = queries_supported(ctx.host_query_reset, ctx.timestamp_period_ns, &ctx.stamp_families, families) {
+    if let Err(why) = queries_supported(ctx.host_query_reset, ctx.properties.limits.timestamp_period, &ctx.stamp_families(), families) {
         tracing::warn!("{why}");
         return None;
     }

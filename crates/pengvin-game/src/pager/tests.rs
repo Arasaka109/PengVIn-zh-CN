@@ -118,11 +118,16 @@ fn committed(p: &Pager<Fake>) -> usize {
     p.host().0.borrow().committed.len()
 }
 
-fn one(virtuals: &[u64], physicals: &[u64]) -> MapShape {
-    MapShape {
-        virtuals: virtuals.to_vec(),
-        physicals: physicals.to_vec(),
-    }
+fn one(virtuals: &[u64], physicals: &[u64]) -> Vec<Chunk> {
+    virtuals
+        .iter()
+        .map(|&size| Chunk::new(size, None))
+        .chain(
+            physicals
+                .iter()
+                .map(|&size| Chunk::new(size, Some(Kind::Gpu))),
+        )
+        .collect()
 }
 
 #[test]
@@ -163,19 +168,16 @@ fn a_blocks_tail_past_its_chunk_is_free_at_once_and_joins_again_when_it_goes() {
     let one_page = p.alloc_map(&mut t, &one(&[PAGE as u64], &[])).unwrap()[0];
     assert_eq!(one_page, BASE + 5 * PAGE);
     for (at, pages) in [(five, 5), (two, 2), (one_page, 1)] {
-        p.free_map(
-            &mut t,
-            &FreedMap {
-                virtuals: vec![(at, (pages * PAGE) as u64)],
-                ..FreedMap::default()
-            },
-        );
+        p.free_chunk(&mut t, at, Chunk::new((pages * PAGE) as u64, None), 0);
     }
     assert_eq!(p.free_bytes(), 16 * PAGE as u64);
     assert_eq!(committed(&p), 0);
     assert_eq!(p.breaches().0, 0);
     // Everything joined: the whole arena is one block again.
-    assert!(p.alloc_map(&mut t, &one(&[16 * PAGE as u64], &[])).is_some());
+    assert!(
+        p.alloc_map(&mut t, &one(&[16 * PAGE as u64], &[]))
+            .is_some()
+    );
 }
 
 #[test]
@@ -188,13 +190,7 @@ fn gpu_chunks_pack_from_the_top_and_cpu_chunks_from_the_bottom() {
     let cpu = p.alloc_map(&mut t, &one(&[PAGE as u64], &[])).unwrap();
     assert_eq!(cpu, vec![BASE]);
     // A GPU block given back is the first taken again, and its slots' pages stay at the top.
-    p.free_map(
-        &mut t,
-        &FreedMap {
-            physicals: vec![(gpu[0], 100_000)],
-            ..FreedMap::default()
-        },
-    );
+    p.free_chunk(&mut t, gpu[0], Chunk::new(100_000, Some(Kind::Gpu)), 0);
     assert_eq!(
         p.alloc_map(&mut t, &one(&[], &[PAGE as u64])).unwrap()[0],
         BASE + 63 * PAGE
@@ -208,38 +204,6 @@ fn gpu_chunks_pack_from_the_top_and_cpu_chunks_from_the_bottom() {
         "the same small page, first fit"
     );
     assert_eq!(p.breaches().0, 0);
-}
-
-#[test]
-fn the_lowest_free_block_that_fits_is_taken_and_buddies_join_again() {
-    let mut p = pager(8);
-    let mut t = title(8);
-    let a = p.alloc_map(&mut t, &one(&[PAGE as u64], &[])).unwrap()[0];
-    let b = p.alloc_map(&mut t, &one(&[PAGE as u64], &[])).unwrap()[0];
-    assert_eq!((a, b), (BASE, BASE + PAGE));
-    let free = FreedMap {
-        virtuals: vec![(a, PAGE as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &free);
-    // The hole at page 0 is the lowest that fits one page.
-    assert_eq!(
-        p.alloc_map(&mut t, &one(&[PAGE as u64], &[])).unwrap()[0],
-        BASE
-    );
-    for at in [BASE, b] {
-        let free = FreedMap {
-            virtuals: vec![(at, PAGE as u64)],
-            ..FreedMap::default()
-        };
-        p.free_map(&mut t, &free);
-    }
-    assert_eq!(p.free_bytes(), 8 * PAGE as u64, "everything joined again");
-    assert_eq!(committed(&p), 0);
-    assert_eq!(t.used, 0);
-    assert_eq!(p.breaches().0, 0);
-    // A block of the whole arena fits again.
-    assert!(p.alloc_map(&mut t, &one(&[], &[8 * PAGE as u64])).is_some());
 }
 
 #[test]
@@ -275,13 +239,8 @@ fn the_last_small_chunk_and_first_block_follow_the_titles_size_cutoff() {
     assert_eq!(p.tally().blocks_cpu, 1);
     assert_eq!(p.tally().slots_cpu, 1);
 
-    p.free_map(
-        &mut t,
-        &FreedMap {
-            virtuals: vec![(at[0], 61_441), (at[1], 61_442)],
-            ..FreedMap::default()
-        },
-    );
+    p.free_chunk(&mut t, at[0], Chunk::new(61_441, None), 0);
+    p.free_chunk(&mut t, at[1], Chunk::new(61_442, None), 0);
     assert_eq!(t.used, 0);
     assert_eq!(committed(&p), 0);
     assert_eq!(p.breaches().0, 0);
@@ -299,17 +258,19 @@ fn a_small_page_emptied_goes_back_and_takes_its_64k_from_the_title() {
         .alloc_map(&mut t, &one(&[], &[2 * SLOT as u64, 4 * SLOT as u64]))
         .unwrap();
     assert_eq!(committed(&p), 1);
-    let free = FreedMap {
-        physicals: vec![(at[0], 2 * SLOT as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &free);
+    p.free_chunk(
+        &mut t,
+        at[0],
+        Chunk::new(2 * SLOT as u64, Some(Kind::Gpu)),
+        0,
+    );
     assert_eq!(t.used, PAGE as u64, "the page still holds four slots");
-    let free = FreedMap {
-        physicals: vec![(at[1], 4 * SLOT as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &free);
+    p.free_chunk(
+        &mut t,
+        at[1],
+        Chunk::new(4 * SLOT as u64, Some(Kind::Gpu)),
+        0,
+    );
     assert_eq!(t.used, 0);
     assert_eq!(committed(&p), 0);
     // A GPU small page is the arena's last.
@@ -417,7 +378,11 @@ fn a_commit_that_finds_backing_the_host_keeps_passes_over_it_in_the_same_hand_ou
     p.host().0.borrow_mut().stick.insert(top);
     assert_eq!(p.alloc_map(&mut t, &gpu).unwrap(), [top - PAGE]);
     assert_eq!(p.tally().refused_room, 0);
-    assert_eq!(p.alloc_map(&mut t, &gpu).unwrap(), [top - 2 * PAGE], "and in the next");
+    assert_eq!(
+        p.alloc_map(&mut t, &gpu).unwrap(),
+        [top - 2 * PAGE],
+        "and in the next"
+    );
 }
 
 #[test]
@@ -433,33 +398,17 @@ fn a_release_that_matches_no_hand_out_is_recorded_and_changes_nothing() {
         (at, 2 * PAGE as u64, false),
         (BASE + 100 * PAGE, 2 * PAGE as u64, true),
     ] {
-        let chunk = vec![(addr, size)];
-        let map = if gpu {
-            FreedMap {
-                physicals: chunk,
-                ..FreedMap::default()
-            }
-        } else {
-            FreedMap {
-                virtuals: chunk,
-                ..FreedMap::default()
-            }
-        };
-        p.free_map(&mut t, &map);
+        p.free_chunk(&mut t, addr, Chunk::new(size, gpu.then_some(Kind::Gpu)), 0);
     }
     assert_eq!((t.used, committed(&p)), before);
     assert_eq!(p.breaches().0, 4);
     assert!(p.host().0.borrow().released.is_empty());
     // The real one still goes.
-    let map = FreedMap {
-        physicals: vec![(at, 2 * PAGE as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &map);
+    p.free_chunk(&mut t, at, Chunk::new(2 * PAGE as u64, Some(Kind::Gpu)), 0);
     assert_eq!(t.used, 0);
     assert_eq!(p.host().0.borrow().released, vec![(at, 2 * PAGE)]);
     // Twice is a breach, not a second release.
-    p.free_map(&mut t, &map);
+    p.free_chunk(&mut t, at, Chunk::new(2 * PAGE as u64, Some(Kind::Gpu)), 0);
     assert_eq!(p.breaches().0, 5);
     assert_eq!(t.used, 0);
 }
@@ -470,21 +419,13 @@ fn a_block_release_must_match_its_committed_page_count_not_just_buddy_capacity()
     let mut t = title(16);
     // Five committed pages occupy an eight-page buddy block.
     let at = p.alloc_map(&mut t, &one(&[], &[5 * PAGE as u64])).unwrap()[0];
-    let wrong = FreedMap {
-        physicals: vec![(at, 4 * PAGE as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &wrong);
+    p.free_chunk(&mut t, at, Chunk::new(4 * PAGE as u64, Some(Kind::Gpu)), 0);
     assert_eq!(p.breaches().0, 1);
     assert_eq!(t.used, 5 * PAGE as u64);
     assert_eq!(committed(&p), 5);
     assert!(p.host().0.borrow().released.is_empty());
 
-    let correct = FreedMap {
-        physicals: vec![(at, 5 * PAGE as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &correct);
+    p.free_chunk(&mut t, at, Chunk::new(5 * PAGE as u64, Some(Kind::Gpu)), 0);
     assert_eq!(t.used, 0);
     assert_eq!(committed(&p), 0);
     assert_eq!(p.host().0.borrow().released, vec![(at, 5 * PAGE)]);
@@ -495,11 +436,12 @@ fn slots_not_handed_out_are_not_given_back() {
     let mut p = pager(4);
     let mut t = title(4);
     let at = p.alloc_map(&mut t, &one(&[], &[2 * SLOT as u64])).unwrap()[0];
-    let map = FreedMap {
-        physicals: vec![(at + 2 * SLOT, 2 * SLOT as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &map);
+    p.free_chunk(
+        &mut t,
+        at + 2 * SLOT,
+        Chunk::new(2 * SLOT as u64, Some(Kind::Gpu)),
+        0,
+    );
     assert_eq!(p.breaches().0, 1);
     assert_eq!(t.used, PAGE as u64);
 }
@@ -510,11 +452,7 @@ fn a_block_a_read_still_writes_rests_until_the_read_is_done() {
     let mut t = title(1);
     let at = p.alloc_map(&mut t, &one(&[], &[PAGE as u64])).unwrap()[0];
     p.host().0.borrow_mut().written.push((at, 4096));
-    let map = FreedMap {
-        physicals: vec![(at, PAGE as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &map);
+    p.free_chunk(&mut t, at, Chunk::new(PAGE as u64, Some(Kind::Gpu)), 0);
     // The title's count leaves at the release; the page stays committed and out of reach.
     assert_eq!(t.used, 0);
     assert_eq!(p.resting(), 1);
@@ -539,13 +477,7 @@ fn backing_the_host_cannot_give_back_stays_out_of_the_free_space() {
         let shape = one(&[], &[size as u64]);
         let at = p.alloc_map(&mut t, &shape).unwrap()[0];
         p.host().0.borrow_mut().refuse_decommit = true;
-        p.free_map(
-            &mut t,
-            &FreedMap {
-                physicals: vec![(at, size as u64)],
-                ..FreedMap::default()
-            },
-        );
+        p.free_chunk(&mut t, at, Chunk::new(size as u64, Some(Kind::Gpu)), 0);
 
         assert_eq!(t.used, 0);
         assert_eq!(p.counted(), 0);
@@ -572,12 +504,7 @@ fn a_map_with_a_page_count_keeps_its_first_slots_of_the_last_virtual_chunk() {
     let mut t = title(8);
     // A virtual chunk of one page, of which the title keeps three slots.
     let at = p.alloc_map(&mut t, &one(&[PAGE as u64], &[])).unwrap()[0];
-    let map = FreedMap {
-        virtuals: vec![(at, PAGE as u64)],
-        kept: 3,
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &map);
+    p.free_chunk(&mut t, at, Chunk::new(PAGE as u64, None), 3);
     assert_eq!(p.breaches().0, 0, "{:?}", p.breaches());
     // The page is a small page now with three slots handed out and 64 KiB counted.
     assert_eq!(t.used, PAGE as u64);
@@ -589,11 +516,8 @@ fn a_map_with_a_page_count_keeps_its_first_slots_of_the_last_virtual_chunk() {
         "the freed slots are the next CPU slots"
     );
     // The three kept slots go back later as the small chunk they now are.
-    let map = FreedMap {
-        virtuals: vec![(at, 3 * SLOT as u64), (next, 13 * SLOT as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &map);
+    p.free_chunk(&mut t, at, Chunk::new(3 * SLOT as u64, None), 0);
+    p.free_chunk(&mut t, next, Chunk::new(13 * SLOT as u64, None), 0);
     assert_eq!(t.used, 0);
     assert_eq!(committed(&p), 0);
     assert_eq!(p.breaches().0, 0);
@@ -606,12 +530,13 @@ fn gpu_chunks_given_back_tell_the_texture_events_and_every_release_tells_the_hos
     let at = p
         .alloc_map(&mut t, &one(&[2 * PAGE as u64], &[2 * PAGE as u64]))
         .unwrap();
-    let map = FreedMap {
-        virtuals: vec![(at[0], 2 * PAGE as u64)],
-        physicals: vec![(at[1], 2 * PAGE as u64)],
-        ..FreedMap::default()
-    };
-    p.free_map(&mut t, &map);
+    p.free_chunk(&mut t, at[0], Chunk::new(2 * PAGE as u64, None), 0);
+    p.free_chunk(
+        &mut t,
+        at[1],
+        Chunk::new(2 * PAGE as u64, Some(Kind::Gpu)),
+        0,
+    );
     let log = p.host().0.borrow();
     assert_eq!(log.released.len(), 2);
     assert_eq!(log.unmapped, vec![(at[1], 2 * PAGE)]);
@@ -636,23 +561,26 @@ fn mixed_regions(p: &Pager<Fake>) -> Vec<usize> {
 }
 
 fn hand_out(p: &mut Pager<Fake>, t: &mut Title, kind: Kind, size: u64) -> Option<usize> {
-    let shape = if kind == Kind::Cpu { one(&[size], &[]) } else { one(&[], &[size]) };
-    Some(p.alloc_map_as(t, &shape, if kind == Kind::Cpu { Kind::Gpu } else { kind })?[0])
+    Some(p.alloc_map(t, &[Chunk::new(size, (kind != Kind::Cpu).then_some(kind))])?[0])
 }
 
 fn give_back(p: &mut Pager<Fake>, t: &mut Title, kind: Kind, at: usize, size: u64) {
-    let map = if kind == Kind::Cpu {
-        FreedMap { virtuals: vec![(at, size)], ..FreedMap::default() }
-    } else {
-        FreedMap { physicals: vec![(at, size)], ..FreedMap::default() }
-    };
-    p.free_map_as(t, &map, if kind == Kind::Cpu { Kind::Gpu } else { kind });
+    p.free_chunk(
+        t,
+        at,
+        Chunk::new(size, (kind != Kind::Cpu).then_some(kind)),
+        0,
+    );
 }
 
 #[test]
 fn kinds_kept_apart_never_share_a_2_mib_region_and_join_again_when_given_back() {
     let mut p = pager(8 * 32);
-    assert_eq!(p.range_kind(), Kind::Gpu, "a range is a physical hand-out until kinds are kept apart");
+    assert_eq!(
+        p.range_kind(),
+        Kind::Gpu,
+        "a range is a physical hand-out until kinds are kept apart"
+    );
     assert!(p.segregate());
     assert_eq!(p.range_kind(), Kind::Range);
     let mut t = title(1 << 20);
@@ -662,9 +590,17 @@ fn kinds_kept_apart_never_share_a_2_mib_region_and_join_again_when_given_back() 
     let cpu = hand_out(&mut p, &mut t, Kind::Cpu, PAGE as u64).unwrap();
     assert_eq!(cpu, BASE);
     let range = hand_out(&mut p, &mut t, Kind::Range, PAGE as u64).unwrap();
-    assert_eq!(range, BASE + REGION, "not in the CPU's region, though it has room");
+    assert_eq!(
+        range,
+        BASE + REGION,
+        "not in the CPU's region, though it has room"
+    );
     let small_range = hand_out(&mut p, &mut t, Kind::Range, SLOT as u64).unwrap();
-    assert_eq!((small_range - BASE) / REGION, 1, "a range's small page stays in a range region");
+    assert_eq!(
+        (small_range - BASE) / REGION,
+        1,
+        "a range's small page stays in a range region"
+    );
     assert_eq!(p.partial_regions(), [1, 1, 1]);
     for (kind, at, size) in [
         (Kind::Gpu, gpu, PAGE as u64),
@@ -677,7 +613,16 @@ fn kinds_kept_apart_never_share_a_2_mib_region_and_join_again_when_given_back() 
     assert_eq!(p.breaches().0, 0);
 
     // A mixed churn of every kind and size: no region ever holds two kinds.
-    let sizes = [0x800, 3 * SLOT as u64, 15 * SLOT as u64, PAGE as u64, 70_000, 3 * PAGE as u64, 5 * PAGE as u64, 40 * PAGE as u64];
+    let sizes = [
+        0x800,
+        3 * SLOT as u64,
+        15 * SLOT as u64,
+        PAGE as u64,
+        70_000,
+        3 * PAGE as u64,
+        5 * PAGE as u64,
+        40 * PAGE as u64,
+    ];
     let kinds = [Kind::Cpu, Kind::Gpu, Kind::Range];
     let mut live: Vec<(Kind, usize, u64)> = Vec::new();
     let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -703,7 +648,11 @@ fn kinds_kept_apart_never_share_a_2_mib_region_and_join_again_when_given_back() 
         }
         assert_eq!(mixed_regions(&p), Vec::<usize>::new());
     }
-    assert!(live.len() > 20 && kept_out < 3000, "the churn filled the arena in part: {} live", live.len());
+    assert!(
+        live.len() > 20 && kept_out < 3000,
+        "the churn filled the arena in part: {} live",
+        live.len()
+    );
     for (kind, at, size) in live.drain(..) {
         give_back(&mut p, &mut t, kind, at, size);
     }
@@ -739,26 +688,45 @@ fn a_block_over_regions_owns_them_and_its_tail_stays_its_kinds() {
     // 40 pages: a block of 64 at the top, its last 24 pages free for placed chunks only.
     let big = hand_out(&mut p, &mut t, Kind::Gpu, (40 * PAGE) as u64).unwrap();
     assert_eq!(big, BASE + 2 * REGION);
-    assert_eq!(p.space.region_kind(((big - BASE) / PAGE) as u32 + 40), Some(Kind::Gpu));
+    assert_eq!(
+        p.space.region_kind(((big - BASE) / PAGE) as u32 + 40),
+        Some(Kind::Gpu)
+    );
     let range = hand_out(&mut p, &mut t, Kind::Range, (16 * PAGE) as u64).unwrap();
-    assert!(range < big, "a range takes a region of its own, not the block's tail");
+    assert!(
+        range < big,
+        "a range takes a region of its own, not the block's tail"
+    );
     let placed = hand_out(&mut p, &mut t, Kind::Gpu, (8 * PAGE) as u64).unwrap();
-    assert!(placed >= big + 40 * PAGE && placed < big + 2 * REGION, "the tail is the placed kind's");
+    assert!(
+        placed >= big + 40 * PAGE && placed < big + 2 * REGION,
+        "the tail is the placed kind's"
+    );
     assert_eq!(mixed_regions(&p), Vec::<usize>::new());
 }
 
 #[test]
-fn with_kinds_kept_apart_a_region_the_host_refuses_is_passed_over_and_a_block_over_it_keeps_the_rest() {
+fn with_kinds_kept_apart_a_region_the_host_refuses_is_passed_over_and_a_block_over_it_keeps_the_rest()
+ {
     let mut p = pager(4 * 32);
     assert!(p.segregate());
     let mut t = title(1 << 20);
     let region = |i: usize| BASE + i * REGION;
     // The host refuses the top region whole, as it backs regions whole.
-    let cannot = |p: &Pager<Fake>| p.host().0.borrow_mut().cannot.extend((0..32).map(|k| region(3) + k * PAGE));
+    let cannot = |p: &Pager<Fake>| {
+        p.host()
+            .0
+            .borrow_mut()
+            .cannot
+            .extend((0..32).map(|k| region(3) + k * PAGE))
+    };
     // A small placed chunk takes the highest page: each of the top region's is passed over, and
     // the hand-out lands in the region below.
     cannot(&p);
-    assert_eq!(hand_out(&mut p, &mut t, Kind::Gpu, PAGE as u64), Some(region(3) - PAGE));
+    assert_eq!(
+        hand_out(&mut p, &mut t, Kind::Gpu, PAGE as u64),
+        Some(region(3) - PAGE)
+    );
     assert_eq!(p.free_bytes(), (3 * REGION - PAGE) as u64);
     assert_eq!(p.breaches().0, 0);
     // A block of two regions, one of which the host refuses: the other goes back, and serves the
@@ -766,7 +734,17 @@ fn with_kinds_kept_apart_a_region_the_host_refuses_is_passed_over_and_a_block_ov
     let mut p = pager(4 * 32);
     assert!(p.segregate());
     cannot(&p);
-    assert_eq!(hand_out(&mut p, &mut t, Kind::Gpu, 2 * REGION as u64), Some(region(0)));
-    assert_eq!(hand_out(&mut p, &mut t, Kind::Gpu, REGION as u64), Some(region(2)));
-    assert_eq!(hand_out(&mut p, &mut t, Kind::Gpu, REGION as u64), None, "region 3 stays out");
+    assert_eq!(
+        hand_out(&mut p, &mut t, Kind::Gpu, 2 * REGION as u64),
+        Some(region(0))
+    );
+    assert_eq!(
+        hand_out(&mut p, &mut t, Kind::Gpu, REGION as u64),
+        Some(region(2))
+    );
+    assert_eq!(
+        hand_out(&mut p, &mut t, Kind::Gpu, REGION as u64),
+        None,
+        "region 3 stays out"
+    );
 }

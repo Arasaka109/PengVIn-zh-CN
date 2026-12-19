@@ -1,64 +1,17 @@
 //! Discriminating descriptor inputs, compared against the production translator.
-use super::{BASE, check_writes, fixtures, images};
-use fixtures::{Case, EXPOSURE, PASS, SCENE};
+use super::replay::{Snapshot, changed, light, run, same};
+use super::{fixtures, images};
+use fixtures::{Case, EXPOSURE, SCENE};
 use pengvin_gpu::vk::{ffi::VkPipeline, harness::Runner};
 
-type Snapshot = Vec<(u32, Vec<u8>)>;
-
-fn run(r: &Runner, pipe: VkPipeline, c: Case, words: &mut [u32]) -> Snapshot {
-    let outputs = images::outputs(r, c, words, true);
-    let mut push = [0; 64];
-    push[4] = BASE as u32 + SCENE as u32;
-    push[5] = BASE as u32 + PASS as u32;
-    assert!(std::mem::size_of_val(words) <= 65536);
-    // SAFETY: the runner owns this idle mapped allocation; dispatch/readback synchronize.
-    unsafe {
-        std::ptr::copy_nonoverlapping(words.as_ptr(), BASE as *mut u32, words.len());
-    }
-    r.dispatch_title(pipe, &push, [c.w.div_ceil(8) + 1, c.h.div_ceil(4) + 1, 1])
-        .unwrap();
-    let after = unsafe { std::slice::from_raw_parts(BASE as *const u32, words.len()) };
-    assert_eq!(
-        after, words,
-        "probe changed a descriptor or constant buffer"
-    );
-    outputs
-        .iter()
-        .map(|out| {
-            let bytes = r.read_image(&out.img).unwrap();
-            check_writes(c, out, &bytes, false);
-            (out.off, bytes)
-        })
-        .collect()
-}
-
 fn parity(r: &Runner, pipes: [VkPipeline; 2], c: Case, words: &mut [u32], label: &str) -> Snapshot {
-    let stock = run(r, pipes[0], c, words);
-    let candidate = run(r, pipes[1], c, words);
-    for ((off, a), (other_off, b)) in stock.iter().zip(&candidate) {
-        assert_eq!(off, other_off);
-        assert_eq!(a.len(), b.len());
-        if let Some(i) = a.iter().zip(b).position(|(a, b)| a != b) {
-            panic!(
-                "{label}: output {off:x} byte {i}: stock {}, candidate {}",
-                a[i], b[i]
-            );
-        }
-    }
-    println!("PASS {label}: all outputs and guards match");
+    let groups = [c.w.div_ceil(8) + 1, c.h.div_ceil(4) + 1, 1];
+    let [stock, candidate] = pipes.map(|pipe| {
+        let out = images::outputs(r, c, words, true, &mut images::Host);
+        run(r, pipe, c, words, &images::Host, &out, groups)
+    });
+    same(label, &stock, &candidate);
     stock
-}
-
-fn light(s: &Snapshot) -> &[u8] {
-    &s.iter().find(|(off, _)| *off == 0x2c0).unwrap().1
-}
-
-fn changed(a: &Snapshot, b: &Snapshot) -> usize {
-    light(a)
-        .chunks_exact(4)
-        .zip(light(b).chunks_exact(4))
-        .filter(|(a, b)| a != b)
-        .count()
 }
 
 pub fn descriptors(r: &Runner, pipes: [VkPipeline; 2]) {
@@ -66,7 +19,7 @@ pub fn descriptors(r: &Runner, pipes: [VkPipeline; 2]) {
     c.name = "sampler-probe";
     let mut d = c.words();
     fixtures::unit_exposure(&mut d);
-    let _inputs = images::inputs(r, c, &mut d, 0);
+    let _inputs = images::inputs(r, c, &mut d, 0, &mut images::Host);
     let mut snapshots = Vec::new();
     // A 2x2 RG16F motion texture sampled over 8x4 output pixels exposes
     // point/linear mistakes hidden by sampling only at matching texel centers.
@@ -83,7 +36,7 @@ pub fn descriptors(r: &Runner, pipes: [VkPipeline; 2]) {
     let c = fixtures::mip_witness();
     let mut d = c.words();
     fixtures::unit_exposure(&mut d);
-    let _inputs = images::inputs(r, c, &mut d, 0);
+    let _inputs = images::inputs(r, c, &mut d, 0, &mut images::Host);
     let baseline = parity(r, pipes, c, &mut d, "constant baseline");
     d[EXPOSURE / 4] = 2.0f32.to_bits();
     let scaled = parity(r, pipes, c, &mut d, "constant scale");
@@ -100,7 +53,7 @@ pub fn descriptors(r: &Runner, pipes: [VkPipeline; 2]) {
     let original: [u32; 4] = d[descriptor..][..4].try_into().unwrap();
     let relocated = 0x9000;
     d[relocated / 4..][..2].copy_from_slice(&[1.0f32.to_bits(); 2]);
-    d[descriptor] = BASE as u32 + relocated as u32;
+    d[descriptor] = super::BASE as u32 + relocated as u32;
     assert_eq!(
         baseline,
         parity(r, pipes, c, &mut d, "constant relocated address")

@@ -215,14 +215,10 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
-/// Metadata alone does not show a blob held without sharing on Windows; the open is the check, and the test seam fails it as a sharing denial would.
+/// Metadata alone does not show a blob held without sharing on Windows; the open is the check.
 fn blob_readable(path: &Path) -> std::io::Result<bool> {
     if !std::fs::metadata(path)?.is_file() {
         return Ok(false);
-    }
-    #[cfg(test)]
-    if tests::OPEN_FAILS.with(std::cell::Cell::get) {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     std::fs::File::open(path)?;
     Ok(true)
@@ -566,7 +562,7 @@ impl Update {
             return io_error(&self.dir, &e);
         }
         if story_save(&self.name) {
-            pengvin_loader::mods::emit_host_event("pengvin:story_save_committed", b"");
+            pengvin_runtime::mods::emit_host_event("pengvin:story_save_committed", b"");
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
@@ -604,7 +600,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
     let names = names.unwrap_or_else(|| version.blobs.clone());
     if story_save(&c.name) && names.iter().any(|name| name == "Save Game Data") {
         tracing::info!(slot = %c.name, "game save: reading story data");
-        pengvin_loader::script_hook::story_save_loaded();
+        pengvin_runtime::script_hook::story_save_loaded();
     }
     names
         .into_iter()
@@ -997,7 +993,7 @@ extern "win64" fn submit_async(_: This, update: *const Update, block: *mut Async
     let Some(update) = get(update).cloned() else {
         return xasync::finished(block, identity, E_INVALIDARG);
     };
-    if story_save(&update.name) && pengvin_loader::script_hook::story_saves_held() {
+    if story_save(&update.name) && pengvin_runtime::script_hook::story_saves_held() {
         tracing::info!(
             container = %update.name,
             "game save: a story save made before the benchmark put the player back is not written"
@@ -1090,7 +1086,6 @@ mod tests {
     thread_local! {
         pub(super) static LINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static LINKS_FAILED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        pub(super) static OPEN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn child_arg(marker: &str) -> Option<String> {
@@ -1638,44 +1633,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_check_of_a_newer_version_removes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        let slot = container_dir(root, "Slot");
-        let v2 = slot.join("v2");
-        std::fs::create_dir(&v2).unwrap();
-        std::fs::write(v2.join(MANIFEST), manifest("Slot", "two", &["a", "b"])).unwrap();
-        std::fs::write(v2.join("0"), b"new a").unwrap();
-        std::fs::copy(slot.join("v1/1"), v2.join("1")).unwrap();
-        let c = Provider { root: root.into() }.container("Slot");
-        OPEN_FAILS.with(|f| f.set(true));
-        let listed = containers(root);
-        let read_failed = read(&c, None).err();
-        let update_failed = update(root, "three", &[("a", Some("newer a"))]);
-        OPEN_FAILS.with(|f| f.set(false));
-        assert!(
-            listed.is_empty(),
-            "a failed check still listed the container"
-        );
-        assert_eq!(read_failed, Some(NO_ACCESS));
-        assert_ne!(update_failed, S_OK);
-        assert!(slot.join("v1").is_dir(), "v1 was removed");
-        assert!(slot.join("v2").is_dir(), "v2 was removed");
-        assert!(!slot.join("v3").exists(), "an update was committed");
-        assert_eq!(
-            state(root),
-            Some((
-                "two".into(),
-                vec![("a".into(), "new a".into()), ("b".into(), "old b".into())]
-            ))
-        );
-    }
-
-    #[test]
     fn all_versions_incomplete_are_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1807,8 +1764,11 @@ mod tests {
         let listed = containers(root);
         let c = Provider { root: root.into() }.container("Slot");
         let read_failed = read(&c, None).err();
+        let update_failed = update(root, "three", &[("a", Some("newer a"))]);
         assert!(slot.join("v1").is_dir(), "v1 was removed while v2 was held");
         set_mode(&slot.join("v2/1"), 0o644);
+        assert_ne!(update_failed, S_OK);
+        assert!(!slot.join("v3").exists(), "an update was committed");
         assert!(listed.is_empty(), "a held blob still listed the container");
         assert_eq!(read_failed, Some(NO_ACCESS));
         assert_eq!(

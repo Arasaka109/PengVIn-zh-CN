@@ -202,11 +202,11 @@ fn commit_view_descriptor(handle: u64, address: u64, prepared: PreparedView) -> 
 
 fn publish_image(
     handle: u64,
-    address: u64,
-    res: &ResourceDesc,
+    resource: &resource::Made,
     view: Option<&[u32; 10]>,
     uav: bool,
 ) -> [u32; 8] {
+    let (address, res) = (resource.address, &resource.desc);
     let Some(key) = build_image_view_key(res, view, uav) else {
         return slot::publish_null_slot(handle);
     };
@@ -214,7 +214,7 @@ fn publish_image(
         if let Some(vk) = backend::get()
             && let Some(words) = vk.descriptors.zero_image_slot(res, key)
         {
-            return slot::publish_zero_image_slot(handle, words);
+            return slot::publish_untracked(handle, words.slot);
         }
         return slot::publish_null_slot(handle);
     }
@@ -226,50 +226,18 @@ fn publish_image(
             && !uav
             && super::bindless_split::contains(handle)
             && super::sync::has_urgent_lane();
-        let got = if want_urgent {
-            textures::with_view_urgent(address, res, key, |native, image_view, vk_format, urgent| {
-                (
-                    prepare_view_descriptor(
-                        vk, key, vk_format, samples, uav, native, image_view, None,
-                    ),
-                    urgent,
-                )
-            })
-        } else if let Some(atomic_key) = atomic_key
-            && atomic_key != key
-        {
-            textures::with_view_and_alias(
-                address,
-                res,
-                key,
-                atomic_key,
-                |native, image_view, vk_format, atomic_view| {
-                    (
-                        prepare_view_descriptor(
-                            vk, key, vk_format, samples, uav, native, image_view, atomic_view,
-                        ),
-                        None,
-                    )
-                },
-            )
-        } else {
-            textures::with_view(address, res, key, |native, image_view, vk_format| {
-                let atomic_view = atomic_key.map(|_| image_view);
-                (
-                    prepare_view_descriptor(
-                        vk, key, vk_format, samples, uav, native, image_view, atomic_view,
-                    ),
-                    None,
-                )
-            })
-        };
+        let alias = atomic_key.filter(|&alias| alias != key);
+        let got = textures::with_view(resource, key, alias, want_urgent, |native, image_view, vk_format, alias_view| {
+            let atomic_view = if atomic_key == Some(key) { Some(image_view) } else { alias_view };
+            prepare_view_descriptor(vk, key, vk_format, samples, uav, native, image_view, atomic_view)
+        });
         if let Some((prepared, urgent)) = got {
-            if let Some((init, job)) = urgent {
+            if let Some(job) = urgent {
                 if let Some(ref p) = prepared {
                     textures::prepare_retile_job(&job);
-                    super::sync::enqueue_urgent(init, job, Some((handle, p.words.slot)));
+                    super::sync::enqueue_urgent(job, (handle, p.words.slot));
                 } else {
-                    textures::give_back_urgent((init, job));
+                    textures::give_back_urgent(job);
                 }
             }
             if let Some(prepared) = prepared {
@@ -292,18 +260,16 @@ fn publish_image(
         return slot::publish_null_slot(handle);
     }
     let _ = textures::ensure_registered(
-        address,
-        res,
+        resource,
         textures::Claim { call: "a view made with no card", mip: key.first_read() },
     );
     let words = descriptors::encode_offline_image_tsharp(address, res, key);
-    slot::publish_offline_image_slot(handle, words)
+    slot::publish_untracked(handle, words)
 }
 
 fn write_resource_view(
     handle: u64,
-    address: u64,
-    res: &ResourceDesc,
+    resource: &resource::Made,
     view: Option<&[u32; 10]>,
     uav: bool,
 ) {
@@ -311,7 +277,7 @@ fn write_resource_view(
         slot::publish_buffer_slot(handle, Some(&info));
         return;
     }
-    if res.dimension == BUFFER {
+    if resource.desc.dimension == BUFFER {
         let info = view.map(|v| {
             let (f, count, stride, mapping) = if uav {
                 (2, 4, 5, DEFAULT_MAPPING)
@@ -320,19 +286,13 @@ fn write_resource_view(
             };
             let first = u64::from(v[f]) | u64::from(v[f + 1]) << 32;
             descriptors::encode_buffer_view(
-                address, v[0], first, v[count], v[stride], v[8], mapping, uav,
+                resource.address, v[0], first, v[count], v[stride], v[8], mapping, uav,
             )
         });
         slot::publish_buffer_slot(handle, info.as_ref());
         return;
     }
-    let words = publish_image(handle, address, res, view, uav);
-    if uav
-        && super::readback::has_targets()
-        && let Some(img) = super::readback::image_at_va(address)
-    {
-        super::readback::register_uav_descriptor(words, img);
-    }
+    publish_image(handle, resource, view, uav);
 }
 
 fn parse_d3d12_sampler(w: &[u32; 13]) -> SamplerDesc {
@@ -517,7 +477,7 @@ pub(crate) fn resolve_rtv_dsv(
         min_lod: 0,
         plane_slice: 0,
     };
-    let resolved = textures::ensure_view(made.address, &d, key);
+    let resolved = textures::ensure_view(&made, key);
     let packed4 = match resolved {
         Some((native, _, _)) if !depth && dxgi_fmt == textures::PACKED4_DXGI => {
             textures::packed4_target(made.address, native.image, key)
@@ -555,7 +515,7 @@ fn write_rtv_dsv(tag: u32, r: This, desc: *const [u32; 6], handle: u64) {
     unsafe { (handle as *mut RtvDsvRecord).write_unaligned(rec) };
     if let Some(made) = resource::made(r) {
         let call = if tag == DSV_TAG { "a depth target view" } else { "a render target view" };
-        let _ = textures::ensure_registered(made.address, &made.desc, textures::Claim { call, mip: rec.mip() });
+        let _ = textures::ensure_registered(&made, textures::Claim { call, mip: rec.mip() });
     }
 }
 
@@ -587,13 +547,7 @@ pub(crate) extern "win64" fn create_srv(
         slot::publish_null_slot(handle);
         return;
     };
-    write_resource_view(
-        handle,
-        resource.address,
-        &resource.desc,
-        view.as_ref(),
-        false,
-    );
+    write_resource_view(handle, &resource, view.as_ref(), false);
 }
 
 pub(crate) extern "win64" fn create_uav(
@@ -607,13 +561,7 @@ pub(crate) extern "win64" fn create_uav(
         slot::publish_null_slot(handle);
         return;
     };
-    write_resource_view(
-        handle,
-        resource.address,
-        &resource.desc,
-        read_words(desc).as_ref(),
-        true,
-    );
+    write_resource_view(handle, &resource, read_words(desc).as_ref(), true);
 }
 
 pub(super) fn placed_parts(r: &[u32; 14], d: &[u32; 16]) -> (u64, ResourceDesc, [u32; 10]) {
@@ -683,7 +631,8 @@ fn write_placed_view(
     };
     match placed(&resource, &desc, uav) {
         Placed::Address(va, res, view) => {
-            write_resource_view(at, va, &res, Some(&view), uav);
+            let placed = resource::Made { address: va, desc: res, texture: None };
+            write_resource_view(at, &placed, Some(&view), uav);
         }
         Placed::Handle(view) => {
             let words = backend::get().and_then(|_| streamed::publish_view(&view, at));

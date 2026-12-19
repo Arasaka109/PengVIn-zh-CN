@@ -23,7 +23,7 @@ use crate::vk::image::{NativeImage, NativeImageDesc, dxgi_format_info};
 use crate::vk::retile::{writes_directly, writes_staged};
 use crate::vk::texture_heap::{HeapImage, TextureHeap};
 
-pub type Model = Streamed<HostTexture, Staged>;
+pub type Model = Streamed<HostTexture, Staged, Option<Box<super::streamed::Shaped>>>;
 pub type HostOp = Op<HostTexture, Staged>;
 
 pub struct HostTextures {

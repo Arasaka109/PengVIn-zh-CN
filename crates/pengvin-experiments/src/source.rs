@@ -53,6 +53,14 @@ fn output(cmd: &mut Command) -> Result<Vec<u8>> {
 fn text(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(output(cmd)?)?.trim().to_owned())
 }
+fn diff(repo: &Path) -> Command {
+    let mut cmd = git(repo);
+    cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-renames"]);
+    cmd
+}
+fn entries(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    list.split(|b| *b == 0).filter(|s| !s.is_empty())
+}
 
 pub fn checkout() -> PathBuf {
     let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -336,23 +344,11 @@ impl<'a> Composer<'a> {
 
     pub fn changed(&self, from: &str, to: &str) -> Result<Vec<String>> {
         let paths = output(
-            git(self.scratch.path())
-                .args([
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    from,
-                    to,
-                    "--",
-                ])
+            diff(self.scratch.path())
+                .args(["--name-only", "-z", from, to, "--"])
                 .args(INPUTS),
         )?;
-        Ok(paths
-            .split(|b| *b == 0)
-            .filter(|s| !s.is_empty())
+        Ok(entries(&paths)
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect())
     }
@@ -364,25 +360,19 @@ impl<'a> Composer<'a> {
     pub fn prepare(&self, rev: &str, bases: &[Base], folder: &Path) -> Result<Snapshot> {
         storage::folder(folder)?;
         let repo = self.scratch.path();
-        let entries = output(git(repo).args(["ls-tree", "-rz", rev, "--"]).args(INPUTS))?;
+        let tree = output(git(repo).args(["ls-tree", "-rz", rev, "--"]).args(INPUTS))?;
         ensure!(
-            !entries.is_empty()
-                && entries
-                    .split(|b| *b == 0)
-                    .filter(|entry| !entry.is_empty())
+            !tree.is_empty()
+                && entries(&tree)
                     .all(|entry| entry.starts_with(b"100644 ") || entry.starts_with(b"100755 ")),
             "source contains links or submodules"
         );
-        let content = model::digest(&entries)[..40].to_owned();
+        let content = model::digest(&tree)[..40].to_owned();
         let mut deltas = Vec::new();
         for base in bases {
             let patch = output(
-                git(repo)
+                diff(repo)
                     .args([
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--no-renames",
                         "--binary",
                         "--full-index",
                         "--no-color",
@@ -421,10 +411,7 @@ impl<'a> Composer<'a> {
 
 pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8]) -> Result<()> {
     ensure!(
-        base.id == delta.base
-            && packed.len() == delta.bytes
-            && packed.len() <= model::DELTA_LIMIT
-            && model::digest(packed) == delta.payload,
+        base.id == delta.base && packed.len() <= model::DELTA_LIMIT && delta.matches(packed),
         "source delta did not match the offer"
     );
     fs::write(
@@ -436,9 +423,7 @@ pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8]) -> Result<
             .args(["ls-tree", "--name-only", "-z", &base.id, "--"])
             .args(INPUTS),
     )?;
-    let paths = paths
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
+    let paths = entries(&paths)
         .map(std::str::from_utf8)
         .collect::<std::result::Result<Vec<_>, _>>()?;
     ensure!(!paths.is_empty(), "missing base source");
@@ -455,10 +440,7 @@ pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8]) -> Result<
 }
 
 pub fn preview(delta: &Delta, bytes: &[u8]) -> Result<String> {
-    ensure!(
-        bytes.len() == delta.bytes && model::digest(bytes) == delta.payload,
-        "source delta did not match the offer"
-    );
+    ensure!(delta.matches(bytes), "source delta did not match the offer");
     let patch = zstd::bulk::decompress(bytes, model::EXPANDED_LIMIT)?;
     Ok(String::from_utf8_lossy(&patch).into_owned())
 }

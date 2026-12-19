@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConsoleOnly {
     /// `clwb m8`: write a cache line back – nothing to do, the PC's memory is coherent
@@ -350,10 +349,19 @@ impl MissingFeatures {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StaticSite {
-    Nop { offset: usize, len: usize },
-    Replace3 { offset: usize, bytes: [u8; 3] },
+    Nop {
+        offset: usize,
+        len: usize,
+    },
+    Replace3 {
+        offset: usize,
+        bytes: [u8; 3],
+    },
     /// Replace the 12-byte `clzero; add rax, 0x40; cmp rax, reg; jb -12` loop at `offset`.
-    ClzeroLoop1 { offset: usize, cmp: [u8; 3] },
+    ClzeroLoop1 {
+        offset: usize,
+        cmp: [u8; 3],
+    },
     /// Replace the 15-byte `mov rax, a; add a, 0x40; clzero; cmp a, b; jb -15` loop at `offset`.
     ClzeroLoop2 {
         offset: usize,
@@ -362,277 +370,42 @@ pub(crate) enum StaticSite {
     },
 }
 
-pub(crate) fn x86_64_insn_len(code: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    let (mut p66, mut p67, mut rep, mut rex) = (false, false, 0u8, 0u8);
-    while let Some(&b) = code.get(i) {
-        match b {
-            0x66 => {
-                p66 = true;
-                rex = 0;
-                i += 1;
-            }
-            0x67 => {
-                p67 = true;
-                rex = 0;
-                i += 1;
-            }
-            0xF2 | 0xF3 => {
-                rep = b;
-                rex = 0;
-                i += 1;
-            }
-            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0xF0 => {
-                rex = 0;
-                i += 1;
-            }
-            0x40..=0x4F => {
-                rex = b;
-                i += 1;
-            }
-            _ => break,
-        }
-        if i >= 15 {
-            return None;
-        }
-    }
-    let rex_w = rex & 8 != 0;
-    let immz = || if p66 && !rex_w { 2usize } else { 4usize };
-    let op = *code.get(i)?;
-    let len = match op {
-        0xC5 if rex == 0 && !p66 && rep == 0 => {
-            let vop = *code.get(i + 2)?;
-            if vop == 0x77 {
-                i + 3 // vzeroupper / vzeroall
-            } else {
-                let m = modrm_len(code.get(i + 3..)?)?;
-                let imm = usize::from(matches!(
-                    vop,
-                    0x70..=0x73 | 0xC2 | 0xC4..=0xC6
-                ));
-                i + 3 + m + imm
-            }
-        }
-        0xC4 if rex == 0 && !p66 && rep == 0 => {
-            let b1 = *code.get(i + 1)?;
-            let map = b1 & 0x1F;
-            let vop = *code.get(i + 3)?;
-            match map {
-                1 => {
-                    if vop == 0x77 {
-                        i + 4
-                    } else {
-                        let m = modrm_len(code.get(i + 4..)?)?;
-                        let imm = usize::from(matches!(
-                            vop,
-                            0x70..=0x73 | 0xC2 | 0xC4..=0xC6
-                        ));
-                        i + 4 + m + imm
-                    }
-                }
-                2 => i + 4 + modrm_len(code.get(i + 4..)?)?,
-                3 => i + 4 + modrm_len(code.get(i + 4..)?)? + 1,
-                _ => return None,
-            }
-        }
-        0x0F => {
-            let op2 = *code.get(i + 1)?;
-            match op2 {
-                0x38 => {
-                    let _op3 = *code.get(i + 2)?;
-                    i + 3 + modrm_len(code.get(i + 3..)?)?
-                }
-                0x3A => {
-                    let _op3 = *code.get(i + 2)?;
-                    i + 3 + modrm_len(code.get(i + 3..)?)? + 1
-                }
-                0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0B | 0x30..=0x35 | 0x37 | 0x77
-                | 0xA0..=0xA2 | 0xA8..=0xAA | 0xC8..=0xCF => i + 2,
-                0x80..=0x8F if !p66 => i + 6,
-                0x70..=0x73 | 0xA4 | 0xAC | 0xBA | 0xC2 | 0xC4..=0xC6 => {
-                    i + 2 + modrm_len(code.get(i + 2..)?)? + 1
-                }
-                // SSE4a immediate forms (66/F2 0F 78 /r ib ib) vs VMREAD (0F 78 /r)
-                0x78 => {
-                    let m = modrm_len(code.get(i + 2..)?)?;
-                    let imm = if rep == 0xF2 || (rep == 0 && p66) {
-                        2
-                    } else {
-                        0
-                    };
-                    i + 2 + m + imm
-                }
-                0x00..=0x03
-                | 0x0D
-                | 0x10..=0x1F
-                | 0x20..=0x23
-                | 0x28..=0x2F
-                | 0x40..=0x4F
-                | 0x50..=0x6F
-                | 0x74..=0x76
-                | 0x79
-                | 0x7C..=0x7F
-                | 0x90..=0x9F
-                | 0xA3
-                | 0xA5
-                | 0xAB
-                | 0xAD..=0xAF
-                | 0xB0..=0xB9
-                | 0xBB..=0xBF
-                | 0xC0..=0xC1
-                | 0xC3
-                | 0xC7
-                | 0xD0..=0xFE => i + 2 + modrm_len(code.get(i + 2..)?)?,
-                _ => return None,
-            }
-        }
-        0x00..=0x03
-        | 0x08..=0x0B
-        | 0x10..=0x13
-        | 0x18..=0x1B
-        | 0x20..=0x23
-        | 0x28..=0x2B
-        | 0x30..=0x33
-        | 0x38..=0x3B
-        | 0x63
-        | 0x84..=0x8E
-        | 0xD0..=0xD3
-        | 0xD8..=0xDF
-        | 0xFE
-        | 0xFF => i + 1 + modrm_len(code.get(i + 1..)?)?,
-        // POP r/m (0x8F /0 only; non-zero reg is XOP/invalid on Zen 2)
-        0x8F => {
-            let modrm = *code.get(i + 1)?;
-            if (modrm >> 3) & 7 != 0 {
-                return None;
-            }
-            i + 1 + modrm_len(code.get(i + 1..)?)?
-        }
-        0x6B | 0x80 | 0x83 | 0xC0 | 0xC1 | 0xC6 => i + 1 + modrm_len(code.get(i + 1..)?)? + 1,
-        0x69 | 0x81 | 0xC7 => i + 1 + modrm_len(code.get(i + 1..)?)? + immz(),
-        // Group 3 (F6/F7): /0 and /1 (TEST) take an immediate; /2..7 do not
-        0xF6 => {
-            let modrm = *code.get(i + 1)?;
-            let imm = usize::from((modrm >> 3) & 7 <= 1);
-            i + 1 + modrm_len(code.get(i + 1..)?)? + imm
-        }
-        0xF7 => {
-            let modrm = *code.get(i + 1)?;
-            let imm = if (modrm >> 3) & 7 <= 1 { immz() } else { 0 };
-            i + 1 + modrm_len(code.get(i + 1..)?)? + imm
-        }
-        0x50..=0x5F
-        | 0x6C..=0x6F
-        | 0x90..=0x99
-        | 0x9B..=0x9F
-        | 0xA4..=0xA7
-        | 0xAA..=0xAF
-        | 0xC3
-        | 0xC9
-        | 0xCB
-        | 0xCC
-        | 0xCF
-        | 0xD7
-        | 0xEC..=0xEF
-        | 0xF1
-        | 0xF4
-        | 0xF5
-        | 0xF8..=0xFD => i + 1,
-        0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C | 0x6A | 0x70..=0x7F | 0xA8
-        | 0xB0..=0xB7 | 0xCD | 0xE0..=0xE7 | 0xEB => i + 2,
-        0xC2 | 0xCA => i + 3,
-        0xC8 => i + 4,
-        0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D | 0x68 | 0xA9 => i + 1 + immz(),
-        0xA0..=0xA3 => i + 1 + if p67 { 4 } else { 8 },
-        0xB8..=0xBF => {
-            i + 1 + if rex_w {
-                8
-            } else if p66 {
-                2
-            } else {
-                4
-            }
-        }
-        0xE8 | 0xE9 if !p66 => i + 5,
-        _ => return None,
-    };
-    (len <= 15 && len <= code.len()).then_some(len)
-}
-
-/// If the instruction at `insn` is a direct relative branch (`jmp`/`jcc`/`loop*`),
-/// returns its target offset relative to the start of the function containing `offset`.
-fn relative_branch_target(insn: &[u8], offset: usize, func_len: usize) -> Option<usize> {
-    let mut i = 0;
-    while let Some(&b) = insn.get(i) {
-        if matches!(
-            b,
-            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3
-                | 0x40..=0x4F
-        ) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let rel: i64 = match *insn.get(i)? {
-        0x70..=0x7F | 0xE0..=0xE3 | 0xEB => i64::from(*insn.get(i + 1)? as i8),
-        0xE9 => i64::from(i32::from_le_bytes(insn.get(i + 1..i + 5)?.try_into().ok()?)),
-        0x0F if matches!(insn.get(i + 1), Some(0x80..=0x8F)) => {
-            i64::from(i32::from_le_bytes(insn.get(i + 2..i + 6)?.try_into().ok()?))
-        }
-        _ => return None,
-    };
-    let next = (offset + insn.len()) as i64;
-    let target = next.checked_add(rel)?;
-    (target >= 0 && (target as usize) < func_len).then_some(target as usize)
-}
-
-///
 /// Conservative: if any byte in the function fails x86-64 length decoding (e.g. inline
 /// data or an unsupported encoding), returns an empty list rather than risking a false
 /// positive inside an immediate or displacement. Multi-instruction `clzero` loops are
 /// only emitted if no branch within the function targets their interior.
 pub(crate) fn scan_function(code: &[u8], missing: MissingFeatures) -> Vec<StaticSite> {
-    if !missing.any() || code.is_empty() {
+    use iced_x86::{Decoder, DecoderOptions, OpKind};
+
+    if !missing.any()
+        || !memchr::memchr_iter(0x0f, code).any(|p| matches!(code.get(p + 1), Some(0x01 | 0xae)))
+    {
         return Vec::new();
     }
-    let mut insns: Vec<(usize, usize)> = Vec::new();
-    let mut targets: Vec<usize> = Vec::new();
-    let mut off = 0usize;
-    while off < code.len() {
-        let Some(len) = x86_64_insn_len(&code[off..]) else {
-            return Vec::new();
-        };
-        if let Some(target) = relative_branch_target(&code[off..off + len], off, code.len()) {
-            targets.push(target);
-        }
-        insns.push((off, len));
-        off += len;
-    }
-    targets.sort_unstable();
-    targets.dedup();
-    let has_interior_target = |start: usize, end: usize| {
-        let idx = targets.partition_point(|&t| t <= start);
-        targets.get(idx).is_some_and(|&t| t < end)
-    };
-
     let mut sites = Vec::new();
-    let mut skip_until = 0usize;
-    for &(off, _len) in &insns {
-        if off < skip_until {
+    let mut targets = Vec::new();
+    for insn in Decoder::new(64, code, DecoderOptions::NONE) {
+        if insn.is_invalid() {
+            return Vec::new();
+        }
+        if matches!(
+            insn.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        ) && insn.near_branch_target() < code.len() as u64
+        {
+            targets.push(insn.near_branch_target() as usize);
+        }
+        let off = insn.ip() as usize;
+        if sites.last().is_some_and(|site| off < site_end(site)) {
             continue;
         }
         let tail = &code[off..];
-        if missing.clzero
-            && decode_clzero_loop2(tail).is_some()
-            && !has_interior_target(off, off + 15)
-        {
+        if missing.clzero && decode_clzero_loop2(tail).is_some() {
             sites.push(StaticSite::ClzeroLoop2 {
                 offset: off,
                 mov_add: tail[0..7].try_into().unwrap(),
                 cmp: tail[10..13].try_into().unwrap(),
             });
-            skip_until = off + 15;
             continue;
         }
         let Some((what, len)) = decode(tail) else {
@@ -660,18 +433,24 @@ pub(crate) fn scan_function(code: &[u8], missing: MissingFeatures) -> Vec<Static
                     bytes: [0xf3, 0x90, 0x90],
                 });
             }
-            ConsoleOnly::ClzeroLoop { .. }
-                if missing.clzero && len == 12 && !has_interior_target(off, off + 12) =>
-            {
+            ConsoleOnly::ClzeroLoop { .. } if missing.clzero && len == 12 => {
                 sites.push(StaticSite::ClzeroLoop1 {
                     offset: off,
                     cmp: [tail[7], tail[8], tail[9]],
                 });
-                skip_until = off + 12;
             }
             _ => {}
         }
     }
+    sites.retain(|site| {
+        let start = match *site {
+            StaticSite::ClzeroLoop1 { offset, .. } | StaticSite::ClzeroLoop2 { offset, .. } => {
+                offset
+            }
+            _ => return true,
+        };
+        !targets.iter().any(|&t| start < t && t < site_end(site))
+    });
     sites
 }
 
@@ -689,10 +468,7 @@ pub(crate) fn scan_leaf_clzero_loops(code: &[u8]) -> Vec<StaticSite> {
     let mut i = 0usize;
     while i + 3 <= code.len() {
         if code[i] == 0x0f && code[i + 1] == 0x01 && code[i + 2] == 0xfc {
-            if i >= 7
-                && i + 8 <= code.len()
-                && decode_clzero_loop2(&code[i - 7..i + 8]).is_some()
-            {
+            if i >= 7 && i + 8 <= code.len() && decode_clzero_loop2(&code[i - 7..i + 8]).is_some() {
                 let start = i - 7;
                 if sites.last().is_none_or(|s| site_end(s) <= start) {
                     sites.push(StaticSite::ClzeroLoop2 {
@@ -1047,30 +823,5 @@ mod tests {
         assert!(scan_function(&bad, all).is_empty());
         bad[3] = 0x90;
         assert_eq!(scan_function(&bad, all).len(), 1);
-    }
-
-    #[test]
-    fn x86_64_length_decoder_handles_vex_and_common_encodings() {
-        assert_eq!(x86_64_insn_len(&[0xc5, 0xf8, 0x77]), Some(3));
-        assert_eq!(x86_64_insn_len(&[0xc5, 0xf4, 0x58, 0xc2]), Some(4));
-        assert_eq!(
-            x86_64_insn_len(&[0xc4, 0xe2, 0x75, 0xa8, 0x40, 0x20]),
-            Some(6)
-        );
-        assert_eq!(
-            x86_64_insn_len(&[0xc4, 0xe3, 0x75, 0x0f, 0xc2, 0x04]),
-            Some(6)
-        );
-        assert_eq!(
-            x86_64_insn_len(&[0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8]),
-            Some(10)
-        );
-        assert_eq!(x86_64_insn_len(&[0x48, 0xf7, 0x00, 1, 2, 3, 4]), Some(7));
-        assert_eq!(x86_64_insn_len(&[0x48, 0xf7, 0x18]), Some(3));
-        assert_eq!(
-            x86_64_insn_len(&[0x66, 0x0f, 0x78, 0xc0, 0x08, 0x14]),
-            Some(6)
-        );
-        assert_eq!(x86_64_insn_len(&[0xf2, 0x0f, 0x79, 0xc1]), Some(4));
     }
 }

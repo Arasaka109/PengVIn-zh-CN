@@ -20,56 +20,18 @@ const QUICK_SLOT_NAME: &str = "Saved outfit";
 const MAX_SLOTS_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Cached piece counts for the quick-outfit card (0 = Lucia, 1 = Jason), avoiding per-frame disk I/O in `DllControls::read`.
-static QUICK_LOADED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-static QUICK_COUNT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
-
-/// Mirror of the live colourway and material override books so headless callers (`controls.rs`) can capture/restore them.
-static LIVE_COLOURWAYS: OnceLock<Mutex<ColourwayBook>> = OnceLock::new();
-static LIVE_MAT_OVERRIDES: OnceLock<Mutex<MatOverrideBook>> = OnceLock::new();
+static QUICK_COUNT: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
 static FUR_PALETTES: OnceLock<PaletteTable> = OnceLock::new();
-/// Pending UI refresh after a headless `apply_live_extras_headless` (e.g. `Put on now` in `controls.rs`).
-static UI_REFRESH_BOOKS: OnceLock<Mutex<Option<(ColourwayBook, MatOverrideBook)>>> = OnceLock::new();
-
-fn live_cw() -> &'static Mutex<ColourwayBook> {
-    LIVE_COLOURWAYS.get_or_init(|| Mutex::new(ColourwayBook::new()))
-}
-
-fn live_mat() -> &'static Mutex<MatOverrideBook> {
-    LIVE_MAT_OVERRIDES.get_or_init(|| Mutex::new(MatOverrideBook::default()))
-}
-
-fn ui_refresh() -> &'static Mutex<Option<(ColourwayBook, MatOverrideBook)>> {
-    UI_REFRESH_BOOKS.get_or_init(|| Mutex::new(None))
-}
+static UI_REFRESH_BOOKS: AtomicBool = AtomicBool::new(false);
 
 pub fn set_fur_palettes(palettes: PaletteTable) {
     let _ = FUR_PALETTES.set(palettes);
 }
 
-pub fn set_live_books(cw: ColourwayBook, mat: MatOverrideBook) {
-    *live_cw().lock().unwrap_or_else(|e| e.into_inner()) = cw;
-    *live_mat().lock().unwrap_or_else(|e| e.into_inner()) = mat;
-}
-
-pub fn set_live_colourways(cw: &ColourwayBook) {
-    *live_cw().lock().unwrap_or_else(|e| e.into_inner()) = cw.clone();
-}
-
-pub fn set_live_mat_overrides(mat: &MatOverrideBook) {
-    *live_mat().lock().unwrap_or_else(|e| e.into_inner()) = mat.clone();
-}
-
-pub fn current_colourways() -> ColourwayBook {
-    live_cw().lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-pub fn current_mat_overrides() -> MatOverrideBook {
-    live_mat().lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// Drained by `overlay.rs` so `App` reflects colourway/mat changes made via `controls::put_on_now`.
 pub fn take_ui_books() -> Option<(ColourwayBook, MatOverrideBook)> {
-    ui_refresh().try_lock().ok()?.take()
+    UI_REFRESH_BOOKS.swap(false, std::sync::atomic::Ordering::Acquire).then(|| {
+        (crate::add_items::current_colourways(), crate::mat_override::current_book())
+    })
 }
 
 /// Syncs Wolf mask (`5e569f2f`) zone 0 colourway RGB into `mat_override` for strand dyeing.
@@ -321,23 +283,23 @@ pub fn save_lead(lead: Gender, looks: &[(String, Appearance)]) {
 
 /// Piece count of `lead`'s quick-outfit slot (cached atomically after first disk check).
 pub fn quick_outfit_count(lead: Gender) -> usize {
-    let idx = lead_index(lead);
-    if !QUICK_LOADED[idx].load(Relaxed) {
-        let count = load_quick_outfit(lead).map_or(0, |a| a.outfit.len());
-        QUICK_COUNT[idx].store(count, Relaxed);
-        QUICK_LOADED[idx].store(true, Relaxed);
-        return count;
+    let slot = &QUICK_COUNT[lead_index(lead)];
+    let cached = slot.load(Relaxed);
+    if cached != usize::MAX {
+        return cached;
     }
-    QUICK_COUNT[idx].load(Relaxed)
+    let count = load_quick_outfit(lead).map_or(0, |a| a.outfit.len());
+    match slot.compare_exchange(usize::MAX, count, Relaxed, Relaxed) {
+        Ok(_) => count,
+        Err(updated) => updated,
+    }
 }
 
 /// Saves `look` into `lead`'s quick-outfit file (`villain-wear-saved-outfit-{lucia,jason}.txt`).
 pub fn save_quick_outfit(lead: Gender, look: &Appearance) -> Result<usize, String> {
     let dir = data_dir().ok_or_else(|| "data directory not initialized".to_string())?;
     let count = save_quick_in(&dir, lead, look)?;
-    let idx = lead_index(lead);
-    QUICK_COUNT[idx].store(count, Relaxed);
-    QUICK_LOADED[idx].store(true, Relaxed);
+    QUICK_COUNT[lead_index(lead)].store(count, Relaxed);
     Ok(count)
 }
 
@@ -352,9 +314,7 @@ pub fn clear_quick_outfit(lead: Gender) {
     if let Some(dir) = data_dir() {
         clear_quick_in(&dir, lead);
     }
-    let idx = lead_index(lead);
-    QUICK_COUNT[idx].store(0, Relaxed);
-    QUICK_LOADED[idx].store(true, Relaxed);
+    QUICK_COUNT[lead_index(lead)].store(0, Relaxed);
 }
 
 /// Splits an `Appearance`'s outfit pieces into `(items, vars)` while stripping mock `BASE_PIECES`, zeros, and model anatomy pieces.
@@ -383,65 +343,20 @@ pub fn split_look_pieces(look: &Appearance) -> (Vec<u32>, Vec<(u32, u32)>) {
 }
 
 /// Captures a complete live `Appearance` from `pieces` plus all live sliders, eyes, hair colour, colourways and mat overrides.
-/// Mirrors `cac_ui::app::App::capture_live_appearance` so both paths record identical fields.
 pub fn capture_live_appearance(
     lead: Gender,
     pieces: &[Piece],
     colourways: &ColourwayBook,
     mat_overrides: &MatOverrideBook,
 ) -> Appearance {
-    let mut look = Appearance::new();
-    look.outfit = Outfit::from_pieces(
-        pieces
-            .iter()
-            .copied()
-            .filter(|p| !crate::probe_logic::is_model_anatomy_piece(p.item)),
-    );
-    {
-        let b = cac_body_pure::shared::lock();
-        if b.enabled {
-            if let Some(sz) = b.ov.size {
-                look.set_body_size(sz);
-            }
-            for &(id, val) in &b.ov.ctl {
-                look.set_slider(id, val);
-            }
-        }
-    }
-    {
-        let f = cac_body_pure::face::lock();
-        if f.enabled {
-            for (i, ctl) in cac_body_pure::face::FACE_CTLS.iter().enumerate() {
-                let v = f.values.0[i];
-                if v != 0.0 && v.is_finite() {
-                    look.face_sliders.push((ctl.key.to_string(), v));
-                }
-            }
-        }
-    }
-    {
-        let e = cac_body_pure::eyes::lock();
-        if e.enabled {
-            look.eye_rgb = e.rgb;
-        }
-    }
-    {
-        let hc = cac_body_pure::haircol::lock();
-        if hc.enabled {
-            let idx = haircol_lead_index(lead);
-            let spec = hc.shown().filter(|_| hc.edit_lead == Some(idx)).unwrap_or(hc.leads[idx].kept);
-            for line in cac_body_pure::haircol::to_lines(&spec).lines() {
-                if let Some(rest) = line.strip_prefix("haircol ") {
-                    look.hair_col.push(rest.to_string());
-                }
-            }
-        }
-    }
-    if let Some(cw_lead) = CwLead::of_body(lead) {
-        look.colourways = colourways.of_lead(cw_lead);
-    }
-    look.mat_overrides = mat_overrides.entries().collect();
-    look
+    let idx = haircol_lead_index(lead);
+    cac_ui::backend::capture_appearance(
+        pieces.iter().copied().filter(|p| !crate::probe_logic::is_model_anatomy_piece(p.item)),
+        |hc| Some(hc.shown().filter(|_| hc.edit_lead == Some(idx)).unwrap_or(hc.leads[idx].kept)),
+        CwLead::of_body(lead),
+        colourways,
+        mat_overrides,
+    )
 }
 
 fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut cac_ui::app::App>) -> bool {
@@ -539,7 +454,7 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
     }
 
     // 5. Colourways -> app + add_items + wolf fur sync
-    let mut cw_book = current_colourways();
+    let mut cw_book = crate::add_items::current_colourways();
     let mut cw_changed = false;
     if let Some(cw_lead) = CwLead::of_body(lead) {
         let existing_items: Vec<u32> = cw_book.of_lead(cw_lead).into_iter().map(|(i, _)| i).collect();
@@ -552,13 +467,12 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
             cw_changed |= cw_book.set(cw_lead, item, Some(cw));
         }
         if cw_changed {
-            set_live_colourways(&cw_book);
             let palettes = app.as_deref().map(|a| a.fur_palettes());
             sync_wolf_fur(&cw_book, Some(cw_lead), palettes);
             crate::add_items::save_colourways(&cw_book);
             crate::add_items::set_colourways(cw_book.clone());
             if let Some(a) = app.as_deref_mut() {
-                a.set_colourways(cw_book.clone());
+                a.set_colourways(cw_book);
             }
             needs_bump = true;
         }
@@ -569,17 +483,17 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
     for &(item, part, rgb) in &look.mat_overrides {
         mat_book.set(item, part, Some(rgb));
     }
-    let mat_changed = mat_book != current_mat_overrides();
+    let mat_changed = mat_book != crate::mat_override::current_book();
     if mat_changed {
         crate::mat_override::commit(&mat_book);
         if let Some(a) = app.as_deref_mut() {
-            a.set_mat_overrides(mat_book.clone());
+            a.set_mat_overrides(mat_book);
         }
         needs_bump = true;
     }
 
     if app.is_none() && (cw_changed || mat_changed) {
-        *ui_refresh().lock().unwrap_or_else(|e| e.into_inner()) = Some((cw_book, mat_book));
+        UI_REFRESH_BOOKS.store(true, std::sync::atomic::Ordering::Release);
     }
 
     needs_bump
@@ -599,18 +513,18 @@ pub fn apply_live_extras_headless(lead: Gender, look: &Appearance) -> bool {
 /// A saved/startup look waiting for `pack_hold` to finish streaming its NPC pack pieces
 /// (e.g. pants from another character's pack) before applying to the ped.
 struct PendingLook {
+    owner: crate::player_wear::Target,
     lead: Gender,
     look: Option<Appearance>,
     items: Vec<u32>,
     vars: Vec<(u32, u32)>,
-    wear_on_player: bool,
     why: &'static str,
     since_ms: u64,
     /// Bump the takeover pick after the look is pushed (the menu's extras changed the preview copy).
     bump: bool,
 }
 
-static PENDING_APPLY: OnceLock<Mutex<Option<PendingLook>>> = OnceLock::new();
+static PENDING_APPLY: Mutex<Option<PendingLook>> = Mutex::new(None);
 static STARTUP_DONE: [std::sync::atomic::AtomicBool; 2] = [
     std::sync::atomic::AtomicBool::new(false),
     std::sync::atomic::AtomicBool::new(false),
@@ -628,76 +542,46 @@ fn now_ms() -> u64 {
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-fn pending_slot() -> &'static Mutex<Option<PendingLook>> {
-    PENDING_APPLY.get_or_init(|| Mutex::new(None))
-}
-
-fn lead_idx(g: Gender) -> usize {
-    match g {
-        Gender::Male => 1,
-        Gender::Female | Gender::Any => 0,
+impl PendingLook {
+    fn dispatch(self, now: u64) {
+        if self.owner != crate::player_wear::target() {
+            return;
+        }
+        let bump = self.look.as_ref().map_or(self.bump, |look| apply_live_extras_headless(self.lead, look));
+        let count = self.items.len();
+        if self.look.is_some() {
+            self.owner.apply(self.items, self.vars, true);
+        } else {
+            crate::fitting::ask_in(self.owner.session, crate::fitting::Op::ApplyLook(self.items, self.vars));
+        }
+        if bump {
+            crate::fitting::ask_in(self.owner.session, crate::fitting::Op::Refresh);
+        }
+        crate::log(&format!("saved_looks: applied {} ({count} pieces, waited {} ms for packs)", self.why, now.saturating_sub(self.since_ms)));
     }
-}
-
-fn dispatch_look(
-    lead: Gender,
-    look: Option<&Appearance>,
-    items: Vec<u32>,
-    vars: Vec<(u32, u32)>,
-    wear_on_player: bool,
-    why: &str,
-    waited_ms: u64,
-    bump: bool,
-) {
-    let mut needs_bump = bump;
-    if let Some(a) = look {
-        needs_bump = apply_live_extras_headless(lead, a);
-    }
-    let count = items.len();
-    crate::probe_logic::push_apply_look(items.clone(), vars.clone());
-    if needs_bump {
-        crate::probe_logic::bump_takeover_pick();
-    }
-    if wear_on_player {
-        crate::player_wear::publish_base_and_vars(&items, &vars);
-        crate::player_wear::request_whole();
-    }
-    crate::log(&format!(
-        "saved_looks: applied {why} ({count} pieces, waited {waited_ms} ms for packs)"
-    ));
 }
 
 /// Queues a saved or startup look to apply as soon as `pack_hold` finishes streaming any NPC pack
 /// pieces it references (or immediately if all packs are already loaded; capped at 3.5 s).
 pub fn queue_apply_when_ready(
+    owner: crate::player_wear::Target,
     lead: Gender,
     look: Option<Appearance>,
     items: Vec<u32>,
     vars: Vec<(u32, u32)>,
-    wear_on_player: bool,
     why: &'static str,
     bump: bool,
 ) {
-    crate::pack_hold::note_look(items.iter().copied());
-    if items.is_empty() || !crate::pack_hold::any_loading(&items) {
-        // a newer look wins: an older one still waiting for its packs must not land on top of it later
-        if let Ok(mut g) = pending_slot().lock() {
-            *g = None;
-        }
-        dispatch_look(lead, look.as_ref(), items, vars, wear_on_player, why, 0, bump);
-        return;
-    }
-    if let Ok(mut g) = pending_slot().lock() {
-        *g = Some(PendingLook {
-            lead,
-            look,
-            items,
-            vars,
-            wear_on_player,
-            why,
-            since_ms: now_ms(),
-            bump,
-        });
+    let now = now_ms();
+    let job = PendingLook { owner, lead, look, items, vars, why, since_ms: now, bump };
+    crate::pack_hold::note_look(job.items.iter().copied());
+    let mut slot = PENDING_APPLY.lock().unwrap_or_else(|e| e.into_inner());
+    if !job.items.is_empty() && crate::pack_hold::any_loading(&job.items) {
+        *slot = Some(job);
+    } else {
+        *slot = None;
+        drop(slot);
+        job.dispatch(now);
     }
 }
 
@@ -708,7 +592,7 @@ pub fn on_save_load() {
         STARTUP_DONE[i].store(false, Relaxed);
         STARTUP_SEEN_MS[i].store(0, Relaxed);
     }
-    if let Ok(mut g) = pending_slot().lock() {
+    if let Ok(mut g) = PENDING_APPLY.lock() {
         *g = None;
     }
 }
@@ -721,20 +605,11 @@ pub fn tick() {
 
     // 1. Flush any look waiting for NPC packs to stream in.
     let ready = {
-        let Ok(mut g) = pending_slot().lock() else { return };
-        if let Some(p) = g.as_ref() {
-            if !crate::pack_hold::any_loading(&p.items) || now.saturating_sub(p.since_ms) >= PACK_WAIT_MAX_MS {
-                g.take()
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        let Ok(mut g) = PENDING_APPLY.lock() else { return };
+        g.take_if(|p| !crate::pack_hold::any_loading(&p.items) || now.saturating_sub(p.since_ms) >= PACK_WAIT_MAX_MS)
     };
     if let Some(p) = ready {
-        let waited = now.saturating_sub(p.since_ms);
-        dispatch_look(p.lead, p.look.as_ref(), p.items, p.vars, p.wear_on_player, p.why, waited, p.bump);
+        p.dispatch(now);
     }
 
     // 2. Auto-apply "Set startup" quick outfit once per session per lead.
@@ -742,7 +617,7 @@ pub fn tick() {
         return;
     }
     let Some(lead) = crate::add_items::player_body() else { return };
-    let idx = lead_idx(lead);
+    let idx = lead_index(lead);
     if STARTUP_DONE[idx].load(Relaxed) {
         return;
     }
@@ -755,12 +630,13 @@ pub fn tick() {
         return;
     }
     STARTUP_DONE[idx].store(true, Relaxed);
+    let owner = crate::player_wear::target();
     let Some(look) = load_quick_outfit(lead) else { return };
     let (items, vars) = split_look_pieces(&look);
     if items.is_empty() {
         return;
     }
-    queue_apply_when_ready(lead, Some(look), items, vars, true, "startup_quick_outfit", false);
+    queue_apply_when_ready(owner, lead, Some(look), items, vars, "startup_quick_outfit", false);
 }
 
 #[cfg(test)]

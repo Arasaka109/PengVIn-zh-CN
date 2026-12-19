@@ -9,22 +9,17 @@ use anyhow::{Context, Result, bail, ensure};
 use pengvin_gui::StylePack;
 
 /// Its package's id, and the name of its folder in a mods folder.
-const ID: &str = "villain-wear";
+pub(super) const ID: &str = "villain-wear";
 
 /// Whether the row `row` is Villain Wear's package: a library in its folder.
 pub(super) fn package(row: &str) -> bool {
     Path::new(row).parent() == Some(Path::new(ID))
 }
 
-/// Villain Wear's README and its pictures, for its package's row or the row offering to build it.
-pub(super) fn readme(row: &str) -> Option<(&'static str, &'static [(&'static str, &'static [u8])])> {
-    (package(row) || super::offer::find(row).is_some_and(|spec| spec.id == ID)).then_some((README, PICTURES))
-}
-
 const PREVIEW: &[u8] = include_bytes!("villain-wear-preview.jpg");
-const PICTURES: &[(&str, &[u8])] = &[("villain-wear-preview.jpg", PREVIEW)];
+pub(super) const PICTURES: &[(&str, &[u8])] = &[("villain-wear-preview.jpg", PREVIEW)];
 
-const README: &str = "\
+pub(super) const README: &str = "\
 ### Studio
 Press **F5**, or hold **RB** and press **D-pad Left**. Pressing Left first keeps the radio controls active.
 
@@ -95,37 +90,44 @@ pub(super) fn download_and_install(dest: &Path) -> Result<()> {
     let staging =
         tempfile::tempdir_in(dest).with_context(|| format!("staging in {}", dest.display()))?;
     let archive = staging.path().join("villain-wear-assets.tar.gz");
-    let out = Command::new("curl")
-        .args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "300",
-            "--max-filesize",
-            "268435456",
-            "-o",
-        ])
-        .arg(&archive)
-        .arg(ARCHIVE_URL)
-        .output()
-        .context("running curl to download villain-wear-assets")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr.trim();
-        if msg.is_empty() {
-            bail!("curl exited with {}", out.status);
-        }
-        bail!("download failed: {msg}");
-    }
+    run(
+        Command::new("curl")
+            .args([
+                "-q",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "300",
+                "--max-filesize",
+                "268435456",
+                "-o",
+            ])
+            .arg(&archive)
+            .arg(ARCHIVE_URL),
+        "download",
+    )?;
     ensure!(
         crate::setup::tool::sha256_of(&archive)? == ARCHIVE_SHA256,
         "The downloaded asset pack did not match this release."
     );
     install_from_archive(&archive, dest)
+}
+
+fn run(command: &mut Command, doing: &str) -> Result<()> {
+    let tool = command.get_program().to_string_lossy().into_owned();
+    let out = command.output().with_context(|| format!("running {tool} to {doing} villain-wear-assets"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let msg = stderr.trim();
+    if msg.is_empty() {
+        bail!("{tool} exited with {}", out.status);
+    }
+    bail!("{doing} failed: {msg}");
 }
 
 pub(super) fn install_from_archive(archive: &Path, dest: &Path) -> Result<()> {
@@ -135,32 +137,19 @@ pub(super) fn install_from_archive(archive: &Path, dest: &Path) -> Result<()> {
     let extracted = work.path().join("extracted");
     fs::create_dir(&extracted).context("create extraction dir")?;
 
-    let out = Command::new("tar")
-        .args(["-xzf"])
-        .arg(archive)
-        .args([
-            "--strip-components=1",
-            "--no-same-owner",
-            "--no-same-permissions",
-            "-C",
-        ])
-        .arg(&extracted)
-        .output()
-        .context("running tar to extract villain-wear-assets")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr.trim();
-        if msg.is_empty() {
-            bail!("tar exited with {}", out.status);
-        }
-        bail!("extract failed: {msg}");
-    }
+    run(
+        Command::new("tar")
+            .args(["-xzf"])
+            .arg(archive)
+            .args(["--strip-components=1", "--no-same-owner", "--no-same-permissions", "-C"])
+            .arg(&extracted),
+        "extract",
+    )?;
 
     let new_meshpatch = extracted.join(MESHPATCH_DIR);
     let new_index = new_meshpatch.join(MESHPATCH_INDEX);
     let new_styles = extracted.join(STYLES_FILE);
-    let new_cards = extracted.join(CARDS_DIR);
-    let has_new_cards = new_cards.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let has_new_cards = extracted.join(CARDS_DIR).symlink_metadata().is_ok_and(|m| m.is_dir());
     ensure!(
         new_meshpatch.symlink_metadata().is_ok_and(|m| m.is_dir()),
         "archive is missing {MESHPATCH_DIR}/"
@@ -178,81 +167,22 @@ pub(super) fn install_from_archive(archive: &Path, dest: &Path) -> Result<()> {
     folder
         .try_lock()
         .context("Another asset update is in progress.")?;
-    let target_meshpatch = dest.join(MESHPATCH_DIR);
-    let target_styles = dest.join(STYLES_FILE);
-    let target_cards = dest.join(CARDS_DIR);
-    let backup = work.path().join("old-meshpatch");
-    let backup_styles = work.path().join("old-styles.tsv");
-    let backup_cards = work.path().join("old-cards");
-    let had_old = target_meshpatch.try_exists()?;
-    if had_old {
-        ensure!(
-            target_meshpatch.symlink_metadata()?.is_dir(),
-            "Expected a folder at {}",
-            target_meshpatch.display()
-        );
+    let parts = [(MESHPATCH_DIR, true, "old-meshpatch"), (STYLES_FILE, false, "old-styles.tsv"), (CARDS_DIR, true, "old-cards")];
+    let mut backups = Vec::new();
+    let mut moves = Vec::new();
+    for (name, dir, old) in parts.into_iter().filter(|&(name, ..)| name != CARDS_DIR || has_new_cards) {
+        let target = dest.join(name);
+        if target.try_exists()? {
+            ensure!(!dir || target.symlink_metadata()?.is_dir(), "Expected a folder at {}", target.display());
+            backups.push((target.clone(), work.path().join(old)));
+        }
+        moves.push((extracted.join(name), target));
     }
-    let had_old_styles = target_styles.try_exists()?;
-    let had_old_cards = has_new_cards && target_cards.try_exists()?;
-    if had_old_cards {
-        ensure!(
-            target_cards.symlink_metadata()?.is_dir(),
-            "Expected a folder at {}",
-            target_cards.display()
-        );
-    }
-
-    let mut backed_mesh = false;
-    let mut backed_styles = false;
-    let mut backed_cards = false;
-    let mut moved_mesh = false;
-    let mut moved_styles = false;
-    let mut moved_cards = false;
-    let install = (|| -> std::io::Result<()> {
-        if had_old {
-            fs::rename(&target_meshpatch, &backup)?;
-            backed_mesh = true;
-        }
-        if had_old_styles {
-            fs::rename(&target_styles, &backup_styles)?;
-            backed_styles = true;
-        }
-        if had_old_cards {
-            fs::rename(&target_cards, &backup_cards)?;
-            backed_cards = true;
-        }
-        fs::rename(&new_meshpatch, &target_meshpatch)?;
-        moved_mesh = true;
-        fs::rename(&new_styles, &target_styles)?;
-        moved_styles = true;
-        if has_new_cards {
-            fs::rename(&new_cards, &target_cards)?;
-            moved_cards = true;
-        }
-        Ok(())
-    })();
+    let renames: Vec<_> = backups.into_iter().chain(moves).collect();
+    let mut done = 0;
+    let install = renames.iter().try_for_each(|(from, to)| fs::rename(from, to).map(|()| done += 1));
     if let Err(why) = install {
-        let rollback = (|| -> std::io::Result<()> {
-            if moved_cards {
-                fs::rename(&target_cards, &new_cards)?;
-            }
-            if moved_styles {
-                fs::rename(&target_styles, &new_styles)?;
-            }
-            if moved_mesh {
-                fs::rename(&target_meshpatch, &new_meshpatch)?;
-            }
-            if backed_cards {
-                fs::rename(&backup_cards, &target_cards)?;
-            }
-            if backed_styles {
-                fs::rename(&backup_styles, &target_styles)?;
-            }
-            if backed_mesh {
-                fs::rename(&backup, &target_meshpatch)?;
-            }
-            Ok(())
-        })();
+        let rollback = renames[..done].iter().rev().try_for_each(|(from, to)| fs::rename(to, from));
         if let Err(error) = rollback {
             let saved = work.keep();
             bail!(

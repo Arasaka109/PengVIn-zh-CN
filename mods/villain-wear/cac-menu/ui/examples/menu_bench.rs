@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cac_core::{BaseTable, Catalog, Gender};
-use cac_ui::app::{App, Input, Key};
+use cac_ui::app::{Hit, App, Input, Key};
 use cac_ui::canvas::Canvas;
 use cac_ui::mock::MockBackend;
 use cac_ui::text::Text;
@@ -110,7 +110,7 @@ fn main() {
     cat.merge(Catalog::from_tsv(&rd("catalog-menyoo.tsv")).unwrap());
     cat.set_bases(BaseTable::from_tsv(&rd("catalog-basemesh.tsv")).unwrap());
     let cat = Arc::new(cat);
-    let tx = Text::load_system().expect("system fonts");
+    let tx = Text::embedded().expect("fonts");
     // `--sites` samples the operations after warm-up, `--init-sites` the start-up
     SITES_ON.store(std::env::args().any(|a| a == "--init-sites") as usize, Relaxed);
     let base_live = LIVE.load(Relaxed);
@@ -119,7 +119,7 @@ fn main() {
     PEAK.store(LIVE.load(Relaxed), Relaxed);
     let t = Instant::now();
     let mut backend = MockBackend::new(cat.clone(), &[], Gender::Female);
-    backend.game_mut().slow = false;
+    backend.slow = false;
     let mut app = App::new(Box::new(backend), tx, Gender::Female);
     let init = t.elapsed().as_secs_f64() * 1000.0;
     let (c1, b1) = snap();
@@ -148,7 +148,7 @@ fn main() {
     // idle frame: nothing changes
     measure("idle_frame", 200, || frame(&mut app, &mut cv, None, |_| {}));
     // hover moving over a card each frame
-    let p = app.card_pos(0).unwrap_or((400.0, 300.0));
+    let p = app.pos(Hit::Card(0)).unwrap_or((400.0, 300.0));
     let mut k = 0.0f32;
     measure("hover_move_frame", 200, || {
         k = (k + 3.0) % 40.0;
@@ -182,7 +182,7 @@ fn main() {
         println!("frames_hash\t{:016x}", FRAME_HASH.load(Relaxed));
     }
     // select (hover try-on, then click) on the first card
-    let p = app.card_pos(0);
+    let p = app.pos(Hit::Card(0));
     measure("card_hover_select", 20, || {
         frame(&mut app, &mut cv, p, |_| {});
         frame(&mut app, &mut cv, p, |i| i.click = true);

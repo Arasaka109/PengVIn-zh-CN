@@ -27,12 +27,22 @@ impl Image for Synthetic {
 }
 
 fn retail() -> &'static Hooks {
-    hooks(crate::RETAIL_BLAKE3).expect("a table for the retail build")
+    identify(crate::RETAIL_BLAKE3).expect("a table for the retail build").0
+}
+
+fn refusal(hooks: &Hooks, rva: usize) -> Mismatch {
+    let mut image = Synthetic::of(hooks);
+    image.0[rva] ^= 1;
+    let HookError::Mismatch(mut all) = hooks.verify(&image).unwrap_err() else {
+        panic!("a mismatch")
+    };
+    assert_eq!(all.len(), 1);
+    all.remove(0)
 }
 
 #[test]
 fn the_table_is_for_the_retail_build_only() {
-    assert!(hooks(&crate::RETAIL_BLAKE3.to_uppercase()).is_some());
+    assert!(identify(&crate::RETAIL_BLAKE3.to_uppercase()).is_some());
     let image = Synthetic::of(retail());
     let other = "0".repeat(64);
     assert_eq!(
@@ -44,20 +54,11 @@ fn the_table_is_for_the_retail_build_only() {
 
 #[test]
 fn one_wrong_byte_refuses_and_names_the_entry() {
-    let hooks = retail();
-    let mut image = Synthetic::of(hooks);
-    let broken = hooks.stream_pager.unwrap().alloc_map;
-    image.0[broken.rva + 2] ^= 0xFF;
-    let HookError::Mismatch(all) = hooks.verify(&image).unwrap_err() else {
-        panic!("a mismatch")
-    };
-    assert_eq!(all.len(), 1);
-    assert_eq!(
-        (all[0].group, all[0].entry.as_str(), all[0].rva),
-        ("stream_pager", "alloc_map", broken.rva)
-    );
-    assert_eq!(all[0].expected, broken.entry);
-    assert!(all[0].to_string().starts_with("stream_pager.alloc_map at "));
+    let broken = retail().stream_pager.unwrap().alloc_map;
+    let m = refusal(retail(), broken.rva + 2);
+    assert_eq!((m.group, m.entry.as_str(), m.rva), ("stream_pager", "alloc_map", broken.rva));
+    assert_eq!(m.expected, broken.entry);
+    assert!(m.to_string().starts_with("stream_pager.alloc_map at "));
 }
 
 #[test]
@@ -72,70 +73,40 @@ fn bytes_the_image_does_not_have_are_a_mismatch() {
 }
 
 #[test]
-#[ignore = "reads the configured retail executable"]
-fn shadows_match_the_configured_retail_image() {
-    let game = pengvin_core::paths::configured("game").expect("game in config.toml");
-    let data = std::fs::read(game.join("game_scarlett_master.exe")).expect("the executable");
-    let image = FileImage::parse(&data).expect("a PE32+ image");
-    let hooks = for_build(&blake3::hash(&data).to_hex(), &image).unwrap();
-    let shadows = hooks.shadows.unwrap();
-    assert!(shadows.sizing.iter().all(|site| site.target() == 0x1CE_8BB0));
-    assert_eq!(shadows.levels.target(), 0x328_F680);
-    assert_eq!(shadows.depth.target(), 0x98_0150);
-    assert_eq!(shadows.restriction.target(), 0x4E6_BF20);
-    assert_eq!(shadows.fit.target(), 0x98_05C0);
-    assert_eq!(shadows.publish.target(), 0x53D_0280);
-
-}
-
-#[test]
 fn shadows_verify_calls_before_installation() {
     let hooks = retail();
     let sites = hooks.shadows.unwrap();
-    for (name, site) in [
-        ("fit", sites.fit), ("publish", sites.publish), ("depth", sites.depth),
-        ("restriction", sites.restriction), ("levels", sites.levels),
-        ("sizing_0", sites.sizing[0]), ("sizing_1", sites.sizing[1]),
-        ("sizing_2", sites.sizing[2]), ("sizing_3", sites.sizing[3]),
+    for (name, site, target) in [
+        ("fit", sites.fit, 0x98_05C0),
+        ("publish", sites.publish, 0x53D_0280),
+        ("depth", sites.depth, 0x98_0150),
+        ("restriction", sites.restriction, 0x4E6_BF20),
+        ("levels", sites.levels, 0x328_F680),
+        ("sizing_0", sites.sizing[0], 0x1CE_8BB0),
+        ("sizing_1", sites.sizing[1], 0x1CE_8BB0),
+        ("sizing_2", sites.sizing[2], 0x1CE_8BB0),
+        ("sizing_3", sites.sizing[3], 0x1CE_8BB0),
     ] {
-        let mut image = Synthetic::of(hooks);
-        image.0[site.rva + 2] ^= 1;
-        let HookError::Mismatch(all) = hooks.verify(&image).unwrap_err() else {
-            panic!("a mismatch")
-        };
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].group, "shadows");
-        assert_eq!(all[0].entry, name);
+        assert_eq!(site.target(), target, "{name}");
+        let m = refusal(hooks, site.rva + 2);
+        assert_eq!((m.group, m.entry.as_str()), ("shadows", name));
     }
 }
 
 #[test]
 #[ignore = "reads the configured retail executable"]
-fn tree_lod_matches_the_configured_retail_image() {
+fn the_configured_retail_image_passes_every_check_and_holds_the_drawable_vtable() {
     let game = pengvin_core::paths::configured("game").expect("game in config.toml");
     let data = std::fs::read(game.join("game_scarlett_master.exe")).expect("the executable");
     let image = FileImage::parse(&data).expect("a PE32+ image");
     let hooks = for_build(&blake3::hash(&data).to_hex(), &image).unwrap();
-    let sites = hooks.tree_lod.unwrap();
-    assert_eq!(sites.classify.target(), 0x23D_8990);
-    assert_eq!(sites.approach.target(), 0x109_9DD0);
-    assert_eq!(sites.activation.target(), 0x4F2_EA90);
-    assert_eq!(sites.model.rva, 0x68_DA29);
-    assert_eq!(sites.batches.rva, 0x556_436D);
-    assert_eq!(sites.model.target(), 0x4E6_7170);
-    assert_eq!(sites.refresh.target(), sites.model.target());
-    assert_eq!(sites.instance.target(), 0x507_0530);
-    assert_eq!(sites.batches.target(), 0x4E6_7250);
-    assert_eq!(sites.mesh.target(), 0x4E6_56E0);
-    assert_eq!(sites.fade.target(), sites.mesh.target());
-    assert_eq!(sites.coverage.target(), 0x517_3F60);
-    assert_eq!(sites.selection.target(), 0x6_DFE0);
+    let mesh = hooks.tree_lod.unwrap().mesh.target();
     // The drawable guard in tree_lod.rs must identify the class whose
     // mesh and fade methods call the two verified scale sites.
     for (slot, method) in [
         (0x60, 0x4EC_70C0),
         (0x178, 0x4E6_5350),
-        (0x180, sites.mesh.target()),
+        (0x180, mesh),
         (0x188, 0x557_9CE0),
     ] {
         let bytes = image.bytes_at(0x646_D6D0 + slot, 8).unwrap();
@@ -160,33 +131,18 @@ fn tree_lod_checks_each_transition_call() {
         ("coverage", sites.coverage, 0x517_3F60),
         ("selection", sites.selection, 0x6_DFE0),
     ] {
-        assert_eq!(site.target(), target);
-        let mut image = Synthetic::of(hooks);
-        image.0[site.rva + 1] ^= 1;
-        let HookError::Mismatch(all) = hooks.verify(&image).unwrap_err() else {
-            panic!("a mismatch")
-        };
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].group, "tree_lod");
-        assert_eq!(all[0].entry, name);
+        assert_eq!(site.target(), target, "{name}");
+        let m = refusal(hooks, site.rva + 1);
+        assert_eq!((m.group, m.entry.as_str()), ("tree_lod", name));
     }
 }
 
 #[test]
 fn a_call_site_that_differs_is_named() {
-    let hooks = retail();
-    let mut image = Synthetic::of(hooks);
-    let site = hooks.mips.unwrap().ramp_layout;
-    image.0[site.rva + 4] ^= 0x01;
-    let HookError::Mismatch(all) = hooks.verify(&image).unwrap_err() else {
-        panic!("a mismatch")
-    };
-    assert_eq!(all.len(), 1);
-    assert_eq!(
-        (all[0].group, all[0].entry.as_str(), all[0].rva),
-        ("mips", "ramp_layout", site.rva)
-    );
-    assert_eq!(all[0].expected, site.bytes);
+    let site = retail().mips.unwrap().ramp_layout;
+    let m = refusal(retail(), site.rva + 4);
+    assert_eq!((m.group, m.entry.as_str(), m.rva), ("mips", "ramp_layout", site.rva));
+    assert_eq!(m.expected, site.bytes);
 }
 
 #[test]
@@ -200,10 +156,7 @@ fn the_slot2_vtable_names_the_functions_replaced_and_its_calls_reach_theirs() {
     assert_eq!(s.heap_call.target(), 0x5F3_FCC0, "XMemVirtualAlloc's import jump");
     assert_eq!(s.pipeline_cache_call.target(), 0x221_AD20, "grcGpuHeap_AllocPool2");
     // The lock every replaced function takes, through its RIP-relative lea.
-    let lock = |f: Function, at: usize| {
-        let d = i32::from_le_bytes(f.entry[at..at + 4].try_into().unwrap());
-        (f.rva + at + 4).wrapping_add_signed(d as isize)
-    };
+    let lock = |f: Function, at: usize| rel32(f.rva + at + 4, f.entry, at);
     assert_eq!(lock(s.alloc_low, 12), 0x71B_FA88);
     assert_eq!(lock(s.alloc_high, 12), 0x71B_FA88);
     assert_eq!(lock(s.largest_free, 9), 0x71B_FA88);
@@ -254,25 +207,23 @@ fn every_place_caller_calls_the_place_function_and_returns_where_the_other_table
     assert_eq!(&e.code[4..7], [0x48, 0x8D, 0x0D], "lea rcx, [rip + disp]");
     assert_eq!(e.store(), 0x764_A920, "the store");
     // The record lookup the branch calls next.
-    let disp = i32::from_le_bytes(e.code[12..16].try_into().unwrap());
-    assert_eq!((e.branch + 16).wrapping_add_signed(disp as isize), 0xF8_3CD0);
+    assert_eq!(rel32(e.branch + 16, e.code, 12), 0xF8_3CD0);
     // The streaming allocator: its first call is the slab test, made with the map; the sweep's
     // call reaches the allocator; each of its two loops allocates a chunk through the one-chunk
     // helper, and its slab call is the one NV05 replaces, right between the two checked parts.
-    let rel32 = |from: usize, code: &[u8], at: usize| {
+    let called = |from: usize, code: &[u8], at: usize| {
         assert_eq!(code[at], 0xE8, "a call at {:#x}", from + at);
-        let disp = i32::from_le_bytes(code[at + 1..at + 5].try_into().unwrap());
-        (from + at + 5).wrapping_add_signed(disp as isize)
+        rel32(from + at + 5, code, at + 1)
     };
     assert_eq!((e.allocating_call().rva, e.allocating_call().target()), (0x501_420B, 0xF_7BD0));
     assert_eq!(&e.allocator_head[0x25..0x2B], [0x48, 0x89, 0xF1, 0x4C, 0x89, 0xC3], "mov rcx, rsi; mov rbx, r8");
-    assert_eq!(rel32(e.request_call, e.request_call_code, 0x2A), e.allocator);
+    assert_eq!(called(e.request_call, e.request_call_code, 0x2A), e.allocator);
     assert_eq!(&e.request_call_code[0x22..0x27], [0x49, 0x8D, 0x54, 0x24, 0x08], "lea rdx, [r12 + 8]");
-    assert_eq!(rel32(e.allocator, e.allocator_head, 0x6D), e.chunk_alloc);
-    assert_eq!(rel32(e.allocator_tail_rva(), e.allocator_tail, 0x24), e.chunk_alloc);
+    assert_eq!(called(e.allocator, e.allocator_head, 0x6D), e.chunk_alloc);
+    assert_eq!(called(e.allocator_tail_rva(), e.allocator_tail, 0x24), e.chunk_alloc);
     assert_eq!(e.allocator + e.allocator_head.len(), s.allocate_tiny.rva);
     assert_eq!(e.allocator_tail_rva(), s.allocate_tiny.rva + 5);
-    assert_eq!(rel32(e.chunk_alloc, e.chunk_alloc_code, 0x26), 0x501_4370, "the budgeted map allocation");
+    assert_eq!(called(e.chunk_alloc, e.chunk_alloc_code, 0x26), 0x501_4370, "the budgeted map allocation");
     // The texture dictionary store: the initializer installs the vtable whose place slot holds
     // fwTxdStore_PlaceResource, the function of the texture dictionary's host_only place call.
     let t = p.txd_store;
@@ -305,13 +256,11 @@ fn the_pager_groups_overlap_no_other_check() {
 
 /// The target of the relative branch whose displacement ends `code[..end]`, `width` bytes wide.
 fn branch(site: &WriteSite, end: usize, width: usize) -> usize {
-    let field = &site.code[end - width..end];
-    let d = match width {
-        1 => field[0] as i8 as isize,
-        4 => i32::from_le_bytes(field.try_into().unwrap()) as isize,
+    match width {
+        1 => (site.rva + end).wrapping_add_signed(site.code[end - 1] as i8 as isize),
+        4 => rel32(site.rva + end, site.code, end - 4),
         _ => unreachable!(),
-    };
-    (site.rva + end).wrapping_add_signed(d)
+    }
 }
 
 #[test]

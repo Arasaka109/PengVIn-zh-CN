@@ -310,6 +310,10 @@ pub fn eye_wants_pending() -> bool {
     EYE_ON.load(Relaxed) && EYE_WANTS.try_lock().map_or(true, |w| !w.is_empty())
 }
 
+pub fn current_colourways() -> cac_core::colourway::ColourwayBook {
+    CW_BOOK.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
 /// From the host when the Fur tab's colourway book changes (both leads; the dress paths pick the lead by body).
 pub fn set_colourways(book: cac_core::colourway::ColourwayBook) {
     if let Ok(mut g) = CW_BOOK.lock() {
@@ -440,7 +444,7 @@ pub fn tick() {
     let f = al::Facts {
         loaded: crate::probe_logic::PLAYER_BODY.load(Relaxed) != 0,
         menu_open: crate::preview_copy::WANT.load(Relaxed),
-        swap_busy: crate::model_swap::BUSY.load(Relaxed),
+        swap_busy: crate::model_swap::busy(),
         done: DONE.load(Relaxed),
         faulted: FAULTED.load(Relaxed),
         eye_active,
@@ -599,7 +603,7 @@ fn skin_tick(base: usize) {
                 "add_items_skin_added",
                 &[("base", hex32(want.base)), ("var", hex32(want.var)), ("id", hex32(id)), ("colour", hex64(want.colour)), ("drawable", hex64(drawable))],
             );
-            crate::probe_logic::bump_takeover_pick();
+            crate::fitting::refresh();
         }
         Out::Refused(why) => refuse(Some(id), &why),
         Out::Fault => {}
@@ -675,7 +679,7 @@ fn eye_tick(base: usize) {
                 crate::pswap::wears::clear_eye_look_misses();
             }
             ev("add_items_eye_added", &[("parent", hex32(parent)), ("id", hex32(id)), ("drawable", hex64(drawable)), ("body", code.to_string())]);
-            crate::probe_logic::bump_takeover_pick();
+            crate::fitting::refresh();
         }
         Out::Refused(why) => refuse(Some(id), &why),
         Out::Fault => {}
@@ -726,7 +730,7 @@ fn colourway_tick(base: usize) {
         }
     }
     if added_any {
-        crate::probe_logic::bump_takeover_pick();
+        crate::fitting::refresh();
     }
 }
 
@@ -833,19 +837,6 @@ fn add_colourway(base: usize, c: &Calls, parent: u32, cw: cac_core::colourway::C
     }
     ev("add_items_colourway_added", &[("parent", hex32(parent)), ("id", hex32(id)), ("colourway", cw.decoded())]);
     Out::Done(done)
-}
-
-/// DllMain DETACH (loader lock: no logging, no locks): an element twin is detached (count 0, element leaked) so the
-/// game never meets a var the next DLL does not know about. A failure is a failed write, never a fault.
-pub fn unload() {
-    let at = DETACH_REC.swap(0, AcqRel);
-    if at == 0 {
-        return;
-    }
-    if mem::u64(at + 0x10) == Some(DETACH_PTR.load(Acquire)) && mem::u32(at + 0xc) == Some(1) {
-        let zero = 0u32.to_le_bytes();
-        let _ = crate::mem::write_bytes(at + 0xc, &zero);
-    }
 }
 
 /// One record through the memory replica of the title's lookup: its address, bytes and elements (bounded).

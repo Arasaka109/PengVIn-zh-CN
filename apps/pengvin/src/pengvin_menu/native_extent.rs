@@ -1,33 +1,13 @@
 //! The discard table's sizes under `display.upscaler = "off"`, where no upscaling tells them.
-use pengvin_loader::resolution::Upscaler;
-use std::sync::OnceLock;
-
-/// The output the boot patches wrote into the title; unset when they wrote none.
-static APPLIED_OUTPUT: OnceLock<(u32, u32)> = OnceLock::new();
-
-pub fn output_applied(output: Option<(u32, u32)>) {
-    if let Some(output) = output {
-        let _ = APPLIED_OUTPUT.set(output);
-    }
-}
+use pengvin_game::resolution::Upscaler;
 
 /// The extent to publish as render and output size ([0, 0]: unknown); None when the answer is not about the scene.
-fn extent(upscaler: Upscaler, applied: Option<(u32, u32)>, output: (u32, u32), render: (u32, u32)) -> Option<[u32; 2]> {
+pub(super) fn extent(upscaler: Upscaler, applied: Option<(u32, u32)>, output: (u32, u32), render: (u32, u32)) -> Option<[u32; 2]> {
     if upscaler != Upscaler::Off || applied != Some(output) {
         return None;
     }
     let usable = |side: u32| side != 0 && side.is_multiple_of(2) && u16::try_from(side).is_ok();
     Some(if render == output && usable(output.0) && usable(output.1) { [output.0, output.1] } else { [0, 0] })
-}
-
-/// One answer of the title's size query; other outputs (its 3840x2160 UI) leave the table as it is.
-pub(super) fn render_size_answered(upscaler: Upscaler, output: (u32, u32), render: (u32, u32)) {
-    let Some(boot) = APPLIED_OUTPUT.get() else { return };
-    let live = super::config::live_output();
-    let applied = Some(if live == (0, 0) { *boot } else { live });
-    if let Some(side) = extent(upscaler, applied, output, render) {
-        pengvin_gpu::d3d12x::discard_zero::upscaling(side, side);
-    }
 }
 
 #[cfg(test)]

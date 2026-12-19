@@ -3,8 +3,9 @@
 //! "Apply experimental model". Pure layout and drawing over plain data; it holds no state of its own and never
 //! calls anything: `App` owns the choice and queues the host-facing `BrowserAction::Apply` only on the second button.
 
-use crate::canvas::Rect;
+use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
+use crate::nav::Spots;
 use crate::text::Weight;
 use crate::theme::*;
 
@@ -29,11 +30,8 @@ pub struct ConfirmLayout {
 }
 
 impl ConfirmLayout {
-    pub fn rect_of(&self, b: ConfirmButton) -> Rect {
-        match b {
-            ConfirmButton::Keep => self.keep,
-            ConfirmButton::Apply => self.apply,
-        }
+    pub fn spots(&self) -> Spots<ConfirmButton> {
+        Spots(vec![(ConfirmButton::Keep, self.keep), (ConfirmButton::Apply, self.apply)])
     }
 }
 
@@ -58,35 +56,24 @@ pub fn layout(area: Rect) -> ConfirmLayout {
     ConfirmLayout { card, title, body, keep, apply }
 }
 
-/// Which button is under the point, if any.
-pub fn hit(l: &ConfirmLayout, x: f32, y: f32) -> Option<ConfirmButton> {
-    if l.keep.contains(x, y) {
-        Some(ConfirmButton::Keep)
-    } else if l.apply.contains(x, y) {
-        Some(ConfirmButton::Apply)
-    } else {
-        None
-    }
-}
-
 /// The body text: the model, core's own one-sentence reason, and what keeping means.
 pub fn body_text(name: &str, reason: &str) -> String {
     format!("{name}: {reason} It is Experimental: it may not work in the title. Keep your current model unless you want to try it.")
 }
 
-pub fn draw(g: &mut Gfx, l: &ConfirmLayout, body: &str, focus: ConfirmButton, hover: Option<(f32, f32)>) {
+pub type Button<'a> = (&'a str, Color, Color, Color);
+
+pub fn model_buttons() -> [Button<'static>; 2] {
+    [(KEEP_LABEL, CHAMPAGNE, CHAMPAGNE_HI, GRAPHITE), (APPLY_LABEL, DANGER.faded(0.8), DANGER, IVORY)]
+}
+
+pub fn draw(g: &mut Gfx, l: &ConfirmLayout, (title, body): (&str, &str), edge: Color, lines: usize, buttons: [Button; 2], focus: ConfirmButton, hover: Option<ConfirmButton>) {
     g.rrect(l.card, RADIUS, GRAPHITE);
-    g.stroke(l.card, RADIUS, 2.0, WARNING);
-    g.text_in(TITLE, l.title, T_SECTION, Weight::Semibold, IVORY, Align::Left);
-    g.paragraph(body, l.body, T_BODY, Weight::Regular, MIST, 5);
-    for (b, label) in [(ConfirmButton::Keep, KEEP_LABEL), (ConfirmButton::Apply, APPLY_LABEL)] {
-        let r = l.rect_of(b);
-        let hov = hover.is_some_and(|(x, y)| r.contains(x, y));
-        let (fill, fg) = match b {
-            ConfirmButton::Keep => (if hov { CHAMPAGNE_HI } else { CHAMPAGNE }, GRAPHITE),
-            ConfirmButton::Apply => (if hov { DANGER } else { DANGER.faded(0.8) }, IVORY),
-        };
-        g.rrect(r, RADIUS, fill);
+    g.stroke(l.card, RADIUS, 2.0, edge);
+    g.text_in(title, l.title, T_SECTION, Weight::Semibold, IVORY, Align::Left);
+    g.paragraph(body, l.body, T_BODY, Weight::Regular, MIST, lines);
+    for ((b, r), (label, fill, fill_hov, fg)) in l.spots().0.into_iter().zip(buttons) {
+        g.rrect(r, RADIUS, if hover == Some(b) { fill_hov } else { fill });
         if focus == b {
             g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, IVORY);
         }

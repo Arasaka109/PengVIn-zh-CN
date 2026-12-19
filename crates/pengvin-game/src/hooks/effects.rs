@@ -1,3 +1,4 @@
+use super::{Entries, checks};
 use super::{CallSite, Check, Checks};
 
 #[derive(Debug, Clone, Copy)]
@@ -10,11 +11,9 @@ pub struct Vignette {
     pub requested: [usize; 2],
 }
 
-impl Checks for Vignette {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        self.build_call.push(group, "build_call", out);
-    }
-}
+checks! { Vignette { build_call } ignoring {
+    values, intensity, gradient_colours, gradient_factors, requested,
+} }
 
 #[derive(Debug, Clone, Copy)]
 pub struct DepthOfField {
@@ -24,12 +23,7 @@ pub struct DepthOfField {
 
 impl Checks for DepthOfField {
     fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        out.push(Check {
-            group,
-            entry: "mode_store".to_owned(),
-            rva: self.mode_store,
-            expect: self.mode_store_code,
-        });
+        (self.mode_store, self.mode_store_code as &[u8]).entries(group, "mode_store", out);
     }
 }
 
@@ -44,11 +38,6 @@ pub struct GlassScene {
 
 impl Checks for GlassScene {
     fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        out.push(Check {
-            group,
-            entry: "default_test".to_owned(),
-            rva: self.default_test,
-            expect: self.default_test_code,
-        });
+        (self.default_test, self.default_test_code as &[u8]).entries(group, "default_test", out);
     }
 }

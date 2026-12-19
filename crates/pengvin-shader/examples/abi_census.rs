@@ -1,22 +1,8 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use pengvin_shader::gfx10::{self, Fields, Operand};
+use pengvin_shader::harness::corpus::{piece, u32_at};
 use pengvin_shader::native::{self, GraphicsPieces, RootType};
-
-fn piece(dir: &Path, word: usize) -> Option<Vec<u8>> {
-    let prefix = format!("w{word}_");
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
-        let name = e.file_name().into_string().ok()?;
-        name.starts_with(&prefix)
-            .then(|| std::fs::read(e.path()).ok())
-            .flatten()
-    })
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
-}
 
 fn sequential(rts0: &[u8], first: u32) -> Option<Vec<(u32, u32, u32)>> {
     let count = u32_at(rts0, 4)? as usize;
@@ -47,10 +33,9 @@ fn smem_from_s0(code: &[u8], wave64: bool) -> Vec<i32> {
         return offs;
     };
     for i in &insts {
-        if let Fields::Smem { base: Operand::Scalar { code: 0, .. }, offset, soffset, .. } = i.fields(wave64)
-            && (matches!(soffset, Operand::Scalar { code: 125, .. } | Operand::Const(128)) || true) {
-                offs.push(offset);
-            }
+        if let Fields::Smem { base: Operand::Scalar { code: 0, .. }, offset, .. } = i.fields(wave64) {
+            offs.push(offset);
+        }
     }
     offs
 }

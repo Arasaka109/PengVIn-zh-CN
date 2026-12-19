@@ -603,11 +603,12 @@ pub fn tick() {
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     ensure_loaded(&mut st);
 
-    let copy_ped = crate::preview_copy::COPY_PED.load(Acquire);
+    let preview = crate::target::status();
+    let copy_ped = preview.copy;
     let menu_open = crate::preview_copy::WANT.load(Relaxed);
 
     if menu_open && copy_ped != 0 {
-        let model = crate::preview_copy::TARGET_MODEL.load(Acquire);
+        let model = preview.model;
         let need_scan = st.last_copy_ped != copy_ped
             || st.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(350));
         if need_scan {

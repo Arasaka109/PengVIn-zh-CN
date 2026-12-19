@@ -2,22 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::path::Path;
 
 use pengvin_shader::gfx10::{self, Fields, Operand};
+use pengvin_shader::harness::corpus::{piece, psos, trim_code};
 
 /// (label, code word, metadata word) of each stage in a 0x1c8 description.
 const STAGES: [(&str, usize, usize); 3] = [("ps", 5, 7), ("vs", 9, 11), ("prim", 13, 15)];
-
-fn piece(dir: &Path, word: usize) -> Option<Vec<u8>> {
-    let prefix = format!("w{word}_");
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
-        let name = e.file_name().into_string().ok()?;
-        name.starts_with(&prefix)
-            .then(|| std::fs::read(e.path()).ok())
-            .flatten()
-    })
-}
 
 #[derive(Default)]
 struct Program {
@@ -246,12 +236,7 @@ fn main() {
         eprintln!("usage: p4_1c8_census DUMP_DIR OUT.tsv");
         std::process::exit(2);
     };
-    let mut dirs: Vec<_> = std::fs::read_dir(dump)
-        .expect("the dump folder")
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    dirs.sort();
+    let dirs = psos(dump).expect("the dump folder");
     let mut programs: HashMap<(usize, u64, usize), Program> = HashMap::new();
     let mut uses: HashMap<(usize, u64, usize), u64> = HashMap::new();
     let (mut descriptions, mut shapes) = (0u64, BTreeMap::<String, u64>::new());
@@ -268,21 +253,15 @@ fn main() {
             };
             shape += label;
             shape.push(' ');
-            // The program's length is the code dwords at +0x08 of its stage metadata; the code
-            // piece may be longer (the dump saves up to 0x100 bytes past it).
-            let len = piece(d, meta_word)
-                .filter(|m| m.len() >= 12)
-                .map(|m| u32::from_le_bytes(m[8..12].try_into().unwrap()) as usize * 4)
-                .filter(|&l| l != 0 && l <= code.len())
-                .unwrap_or(code.len());
-            let code = &code[..len];
+            let code = trim_code(code, &piece(d, meta_word).unwrap_or_default());
+            let len = code.len();
             let mut h = std::collections::hash_map::DefaultHasher::new();
             code.hash(&mut h);
             let key = (s, h.finish(), len);
             *uses.entry(key).or_default() += 1;
             programs.entry(key).or_insert_with(|| {
                 let mut b =
-                    std::panic::catch_unwind(|| analyse(code)).unwrap_or_else(|_| Program {
+                    std::panic::catch_unwind(|| analyse(&code)).unwrap_or_else(|_| Program {
                         error: Some("a panic in the decoder".into()),
                         bytes: len,
                         ..Default::default()

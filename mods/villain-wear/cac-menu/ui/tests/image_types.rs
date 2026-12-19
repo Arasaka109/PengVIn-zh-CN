@@ -4,32 +4,23 @@
 //! variation's own colour or label chip; imagery never changes which exact item id is hovered, tried, kept or saved.
 //! Pixel tests on synthetic atlases (pure colours) and on the baked synthetic fixture. Embedded font: these never skip.
 
+mod common;
+use common::*;
+
 use std::path::Path;
 use std::sync::Arc;
-
 use cac_core::{BaseTable, Catalog, Gender};
-use cac_ui::app::{card_plate, App, Input, CARD_MEDALLION_R, CARD_PLATE_H, THUMB_D};
-use cac_ui::canvas::{Canvas, Rect};
-use cac_ui::draw::PRINT_BADGE_R;
-use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
+use cac_ui::app::{Hit, CARD_MEDALLION_R};
 use cac_ui::thumbs::{encode, Atlas, ImageKind};
 
 // the base-grouping fixture: Leather Jacket + Biker Jacket share the mesh base jacket_leather (one card: 1 Black,
 // 2 Brown, 3 Black Leather, 4 Leopard Print); Logo Tee 5 White, 7 Navy (name group); Cargo Pants 0xb Olive,
 // 0xc Gray Camo (a `name` row: a name-only group); Slacks 0xd (no imagery at all)
 const CATALOG: &str = include_str!("../../core/tests/fixtures/basemesh-catalog.tsv");
-const TABLE: &str = include_str!("../../core/tests/fixtures/basemesh.tsv");
 
 const MAGENTA: [u8; 4] = [255, 0, 255, 255]; // garment icon
-const CYAN: [u8; 4] = [0, 255, 255, 255]; // print panel
 const GREEN: [u8; 4] = [0, 255, 0, 255]; // pattern swatch
-const YELLOW: [u8; 4] = [255, 255, 0, 255]; // print chip
 const BLUE: [u8; 4] = [0, 0, 255, 255]; // another pattern swatch
-
-fn cell(px: u32, rgba: [u8; 4]) -> Vec<u8> {
-    rgba.iter().copied().cycle().take((px * px * 4) as usize).collect()
-}
 
 /// Card cells: 0 magenta (garment icon), 1 cyan (print panel). Swatch cells: 0 green, 1 yellow, 2 blue.
 fn atlas(index: &str) -> Atlas {
@@ -51,72 +42,22 @@ const RULES: &str = "\
 0000000c\t0\t0\t-\tgarment-icon\tpattern-texture\tsrc\tsha\t0000000b
 ";
 
-struct Rig {
-    app: App,
-    cv: Canvas,
-    mouse: Option<(f32, f32)>,
-}
-
 impl Rig {
     fn new(thumbs: Option<Atlas>) -> Rig {
         let mut c = Catalog::from_tsv(CATALOG).unwrap();
         c.set_bases(BaseTable::from_tsv(TABLE).unwrap());
-        let backend = {
-            let mut b = MockBackend::new(Arc::new(c), &[], Gender::Female);
-            b.game_mut().slow = false;
-            b
-        };
-        let mut app = App::new(Box::new(backend), Text::embedded().expect("font"), Gender::Female);
+        let mut app = start_app(c, &[], Gender::Female);
         app.choose_all_chip(); // tabs open on their first chip; this test browses All
         app.set_thumbs(thumbs.map(Arc::new));
-        let mut r = Rig { app, cv: Canvas::new(1920, 1080), mouse: None };
+        let mut r = Rig::on(app, 1920, 1080);
         r.idle(100);
         r
     }
-    fn idle(&mut self, ms: u32) {
-        let mut left = ms;
-        while left > 0 {
-            let dt = left.min(16);
-            self.app.frame(&Input { mouse: self.mouse, dt_ms: dt, ..Input::default() }, &mut self.cv);
-            left -= dt;
-        }
-    }
-    fn card_holding(&self, item: u32) -> usize {
-        (0..self.app.result_count()).find(|&i| self.app.card_items(i).is_some_and(|v| v.contains(&item))).unwrap_or_else(|| panic!("no card for {item:x}"))
-    }
-    /// The variation index of `item` on its card.
-    fn var(&self, item: u32) -> (usize, usize) {
-        let c = self.card_holding(item);
-        (c, self.app.card_items(c).unwrap().iter().position(|&i| i == item).unwrap())
-    }
-    /// Hovers `item`'s chip so the card's plate shows that variation (hovering a chip changes the plate).
     /// Clicks a rail tab (caps live under Headwear since 2026-12-10).
     fn tab(&mut self, t: cac_ui::app::Tab) {
-        self.mouse = Some(self.app.tab_pos(t));
-        self.app.frame(&Input { mouse: self.mouse, click: true, dt_ms: 16, ..Input::default() }, &mut self.cv);
+        self.mouse = Some(self.app.pos(Hit::Tab(t)).unwrap());
+        self.click();
         self.idle(100);
-    }
-    fn show(&mut self, item: u32) -> usize {
-        let (c, v) = self.var(item);
-        self.mouse = Some(self.app.card_chip_pos(c, v).unwrap_or_else(|| panic!("chip of {item:x} laid out")));
-        self.idle(40);
-        c
-    }
-    fn px(&self, x: f32, y: f32) -> [u8; 4] {
-        let i = ((y as u32 * self.cv.w + x as u32) * 4) as usize;
-        [self.cv.px[i], self.cv.px[i + 1], self.cv.px[i + 2], self.cv.px[i + 3]]
-    }
-    /// The plate in canvas pixels.
-    fn plate(&self, card: usize) -> Rect {
-        let pic = self.app.card_picture_rect(card).unwrap();
-        let k = pic.h / THUMB_D;
-        let cr = self.app.card_rect(card).unwrap();
-        let inset = card_plate(Rect::new(0.0, 0.0, 100.0, 100.0)).x * k;
-        let cy = pic.y + pic.h / 2.0;
-        Rect::new(cr.x + inset, cy - CARD_PLATE_H * k / 2.0, cr.w - 2.0 * inset, CARD_PLATE_H * k)
-    }
-    fn scale(&self, card: usize) -> f32 {
-        self.app.card_picture_rect(card).unwrap().h / THUMB_D
     }
     /// The middle of the picture square (a garment icon fills it; a medallion's glyph sits there).
     fn picture_centre(&self, card: usize) -> [u8; 4] {
@@ -133,15 +74,9 @@ impl Rig {
         let p = self.plate(card);
         self.px(p.x + 0.08 * p.w, p.y + 0.3 * p.h)
     }
-    /// The centre of the print panel's badge.
-    fn badge(&self, card: usize) -> [u8; 4] {
-        let p = self.plate(card);
-        let k = self.scale(card);
-        self.px(p.x + p.w - (PRINT_BADGE_R + 10.0) * k, p.y + p.h - (PRINT_BADGE_R + 10.0) * k)
-    }
     fn chip(&self, item: u32) -> [u8; 4] {
         let (c, v) = self.var(item);
-        let (x, y) = self.app.card_chip_pos(c, v).unwrap();
+        let (x, y) = self.app.pos(Hit::CardChip(c, v)).unwrap();
         self.px(x, y)
     }
 }
@@ -149,10 +84,6 @@ impl Rig {
 /// Cyan under the panel's dark gradient (any brightness): no red, green and blue high and equal.
 fn cyanish(c: [u8; 4]) -> bool {
     c[0] < 30 && c[1] > 150 && (c[1] as i32 - c[2] as i32).abs() < 8
-}
-
-fn rgb(c: [u8; 4]) -> [u8; 3] {
-    [c[0], c[1], c[2]]
 }
 
 fn near(a: [u8; 4], b: [u8; 4], tol: i32) -> bool {
@@ -317,16 +248,11 @@ fn fixture_rig() -> Rig {
     table.push_str("00001046\tn1234abcd\tname\t\n00001047\tn1234abcd\tname\t\n");
     let mut c = Catalog::from_tsv(&tsv).unwrap();
     c.set_bases(BaseTable::from_tsv(&table).unwrap());
-    let backend = {
-        let mut b = MockBackend::new(Arc::new(c), &[], Gender::Female);
-        b.game_mut().slow = false;
-        b
-    };
     let atlas = Atlas::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/thumbs")).expect("fixture");
-    let mut app = App::new(Box::new(backend), Text::embedded().expect("font"), Gender::Female);
+    let mut app = start_app(c, &[], Gender::Female);
     app.choose_all_chip(); // tabs open on their first chip; this test browses All
     app.set_thumbs(Some(Arc::new(atlas)));
-    let mut r = Rig { app, cv: Canvas::new(2560, 1440), mouse: None };
+    let mut r = Rig::on(app, 2560, 1440);
     r.idle(100);
     r
 }
@@ -361,7 +287,7 @@ fn the_baked_fixture_follows_the_rules() {
     let mut checked = 0;
     for item in [0x1001u32, 0x1004, 0x1007] {
         let (card, v) = r.var(item);
-        if r.app.card_chip_pos(card, v).is_none() {
+        if r.app.pos(Hit::CardChip(card, v)).is_none() {
             continue; // behind the "+N" pill
         }
         checked += 1;

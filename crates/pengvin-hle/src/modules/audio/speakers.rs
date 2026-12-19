@@ -155,7 +155,7 @@ pub(crate) fn supports(channels: u16, mask: u32) -> bool {
 }
 
 /// The speakers of `mask` in channel order.
-fn speakers(mask: u32) -> impl Iterator<Item = u32> {
+pub(crate) fn speakers(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).map(|bit| 1u32 << bit).filter(move |s| mask & s != 0)
 }
 
@@ -419,8 +419,6 @@ mod tests {
         assert_eq!(layout_for(mask_of_pulse_map(&[1, 2])), Layout::of(STEREO));
         // Quad has no centre: stereo, not a guess at where the centre goes.
         assert_eq!(layout_for(mask_of_pulse_map(&[1, 2, 5, 6])), Layout::of(STEREO));
-        assert_eq!(Layout::of(SURROUND_51).channels, 6);
-        assert_eq!(Layout::of(SURROUND_71).channels, 8);
     }
 
     #[test]

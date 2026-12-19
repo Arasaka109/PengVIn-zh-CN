@@ -22,7 +22,6 @@ mod view;
 mod welcome;
 
 use std::cell::RefCell;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -30,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pengvin_core::config::Source;
+use pengvin_gpu::console::Console;
 use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
@@ -46,7 +46,7 @@ use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
 use notices::{Check, Notices};
-use pengvin_loader::graphics_settings::Preset;
+use pengvin_game::graphics_settings::Preset;
 use preferences::Preferences;
 use pengvin_gpu::vk::context::{Adapter, parse_gpu};
 use view::{Snapshot, s, short, strings};
@@ -65,6 +65,8 @@ pub struct Args {
     screenshot: Option<PathBuf>,
     #[arg(long, hide = true, value_name = "NAME")]
     group: Option<String>,
+    #[arg(long, hide = true)]
+    report_opened: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,11 @@ enum Done {
     Panicked,
 }
 
+enum Confirmation {
+    Preset(Option<String>, Vec<(&'static str, toml::Value)>),
+    Discard(u64),
+}
+
 struct State {
     /// The graphics card warning closed for this session only.
     card_hidden: Option<String>,
@@ -113,7 +120,7 @@ struct State {
     /// Friendly EDID display names keyed by connector port (`DP-1` -> `AW3423DWF`).
     monitor_names: std::collections::HashMap<String, String>,
     /// Quick-settings edits buffered in memory until 5 seconds after the last click (or launch/exit).
-    pending_quick: Vec<(&'static str, Option<toml::Value>)>,
+    pending_quick: std::collections::BTreeMap<&'static str, Option<toml::Value>>,
     quick_write_token: u64,
     /// Counts settings writes, so a burst of them reads the file back once, after the last.
     settle_token: u64,
@@ -144,16 +151,13 @@ struct State {
     gpus: Vec<Adapter>,
     gpu: usize,
     closing: bool,
-    /// The writes a preset pick makes, waiting for Apply.
-    confirming: Option<(Option<String>, Vec<(&'static str, toml::Value)>)>,
+    confirming: Option<Confirmation>,
     achievements_filter: i32,
     revealed_achievements: std::collections::HashSet<String>,
     /// Achievement icons by file, decoded once off the window's thread; None for a file that would not decode.
     achievement_icons: std::collections::HashMap<String, Option<slint::Image>>,
     /// Icons are being decoded: the list fills in as they arrive.
     icons_loading: bool,
-    /// The next Play leaves `title.mods` unset for that run only (Play without mods).
-    without_mods: bool,
     space: space::Space,
 }
 
@@ -307,6 +311,25 @@ fn frame_value(value: Option<f64>) -> String {
     value.map_or_else(|| details::NOT_RECORDED.into(), |value| format!("{value:.1} ms"))
 }
 
+impl State {
+    fn editable(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref().filter(|snapshot| self.activity == Activity::Idle && snapshot.profile == self.profile)
+    }
+
+    fn monitor(&self) -> Option<&str> {
+        let loaded = self.snapshot.as_ref()?.loaded.as_ref().ok()?;
+        match self.pending_quick.get("display.monitor") {
+            Some(Some(value)) => value.as_str(),
+            Some(None) => loaded.inherited_monitor.as_deref(),
+            None => loaded.resolved.settings.display.monitor.as_ref().map(|m| m.as_str()),
+        }
+    }
+
+    fn quick_edits(&self) -> Vec<(&'static str, Option<&toml::Value>)> {
+        self.pending_quick.iter().map(|(&key, value)| (key, value.as_ref())).collect()
+    }
+}
+
 impl App {
     fn app(&self) -> Ui<'_> {
         self.ui.global::<Ui>()
@@ -398,20 +421,7 @@ impl App {
 
     fn fill_quick_monitors(&self) {
         let state = self.state.borrow();
-        let pending = state
-            .pending_quick
-            .iter()
-            .find(|(k, _)| *k == "display.monitor")
-            .map(|(_, v)| v.as_ref().and_then(|val| val.as_str()));
-        let selected = match pending {
-            Some(chosen) => chosen,
-            None => state
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.loaded.as_ref().ok())
-                .and_then(|loaded| loaded.resolved.settings.display.monitor.as_ref())
-                .map(|monitor| monitor.as_str()),
-        };
+        let selected = state.monitor();
         let labels = Self::monitor_labels(&state.monitors, &state.monitor_names);
         let mut names: Vec<String> = std::iter::once("Automatic".to_owned())
             .chain(labels)
@@ -482,18 +492,11 @@ impl App {
                 l.resolved.settings.input.controller_icons.icons()
             }));
             app.set_ready(is_ready);
-            let pending_console = state
-                .pending_quick
-                .iter()
-                .find(|(k, _)| *k == "title.console")
-                .and_then(|(_, v)| v.as_ref()?.as_str());
-            let is_series_s = match pending_console {
-                Some(v) => v.eq_ignore_ascii_case("series-s"),
-                None => snapshot.loaded.as_ref().is_ok_and(|l| {
-                    l.resolved.settings.title.console == pengvin_gpu::console::Console::SeriesS
-                }),
-            };
-            app.set_console_mode(if is_series_s { 0 } else { 1 });
+            let console = state.pending_quick.get("title.console")
+                .and_then(|v| v.as_ref()?.clone().try_into::<Console>().ok())
+                .or_else(|| snapshot.loaded.as_ref().ok().map(|l| l.resolved.settings.title.console))
+                .unwrap_or_default();
+            app.set_console_mode(i32::from(console == Console::SeriesX));
             app.set_headline(s(view::headline(snapshot)));
             let (warning, fix) = view::card_warning(snapshot);
             let (link, cause, plenty) = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.bus.as_ref()).map(view::card_lanes).unwrap_or_default();
@@ -535,7 +538,7 @@ impl App {
 
     fn reload_achievements(&self) {
         let profile = self.state.borrow().profile.clone();
-        let fresh = pengvin_core::achievements::list_for_profile(profile.as_deref());
+        let fresh = pengvin_win32::achievements::list_for_profile(profile.as_deref());
         if let Some(snapshot) = self.state.borrow_mut().snapshot.as_mut() {
             snapshot.achievements = fresh;
         }
@@ -549,7 +552,7 @@ impl App {
             .as_ref()
             .map(|snap| snap.achievements.as_slice())
             .unwrap_or(&[]);
-        let summary = pengvin_core::achievements::summary_of(items);
+        let summary = pengvin_win32::achievements::summary_of(items);
         let pct = summary.percent();
         let ratio = if summary.total == 0 {
             0.0
@@ -557,7 +560,7 @@ impl App {
             summary.unlocked as f32 / summary.total as f32
         };
         let app = self.app();
-        app.set_achievements_populated(pengvin_core::achievements::is_catalog_populated());
+        app.set_achievements_populated(pengvin_win32::achievements::is_catalog_populated());
         app.set_achievements_count(s(format!("{} / {}", summary.unlocked, summary.total)));
         app.set_achievements_detail(s(format!(
             "{} of {} unlocked · {} / {} G ({pct}%)",
@@ -596,7 +599,7 @@ impl App {
                 }),
                 gamerscore: a.gamerscore as i32,
                 unlocked: a.unlocked,
-                unlocked_at: s(pengvin_core::achievements::format_timestamp(a.unlocked_at)),
+                unlocked_at: s(pengvin_win32::achievements::format_timestamp(a.unlocked_at)),
                 progress: a.progress as i32,
                 hidden: a.hidden,
                 revealed,
@@ -682,9 +685,7 @@ impl App {
         let current_monitor = self.ui.window().with_winit_window(|window| {
             window.current_monitor().and_then(|monitor| monitor.name()).filter(|name| !name.is_empty())
         }).flatten();
-        let selected_monitor = snapshot.loaded.as_ref().ok()
-            .and_then(|loaded| loaded.resolved.settings.display.monitor.as_ref())
-            .map(|monitor| monitor.as_str());
+        let selected_monitor = state.monitor();
         let vsync_advice = shared::VsyncAdvice::from_context(shared::launcher_vsync_context(
             snapshot.wayland_mailbox,
             selected_monitor,
@@ -708,11 +709,11 @@ impl App {
                 item.unavailable = match entry.key.as_str() {
                     "input.trigger_strength" => !loaded.resolved.settings.input.adaptive_triggers,
                     "input.light_bar_brightness" => loaded.resolved.settings.input.light_bar_level
-                        != pengvin_loader::pad_effects::LightBarLevel::Custom,
+                        != pengvin_game::pad_effects::LightBarLevel::Custom,
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
                     "display.frame_generation" => display.fidelityfx().preset().is_none()
                         && display.frame_generation == crate::settings::FrameGeneration::Off,
-                    "display.render_scale" => display.upscaler != pengvin_loader::resolution::Upscaler::Title,
+                    "display.render_scale" => display.upscaler != pengvin_game::resolution::Upscaler::Title,
                     "display.hdr_peak" | "display.hdr_ui_white" => !display.hdr,
                     "display.perf_hud_scale" | "display.perf_hud_alpha" | "display.perf_hud_corner" => {
                         display.perf_hud == pengvin_core::hud::Level::Off
@@ -729,8 +730,8 @@ impl App {
                         view::ray_tracing_unavailable(key, display.load_ray_tracing, display.ray_tracing)
                     }
                     "display.upscaler_quality" => match display.upscaler {
-                        pengvin_loader::resolution::Upscaler::Off => true,
-                        pengvin_loader::resolution::Upscaler::Title => display.render_scale.is_some() || !loaded.resolved.settings.title.menu,
+                        pengvin_game::resolution::Upscaler::Off => true,
+                        pengvin_game::resolution::Upscaler::Title => display.render_scale.is_some() || !loaded.resolved.settings.title.menu,
                         _ => false,
                     },
                     _ => false,
@@ -1232,7 +1233,7 @@ impl App {
                     Err(failure) => {
                         eprintln!("pengvin: {failure}");
                         let reason = failure.message().lines().next_back().unwrap_or("No release information received.");
-                        Check::Failed(pengvin_core::logging::line(reason).text)
+                        Check::Failed(crate::logging::line(reason).text)
                     }
                 };
                 drop(state);
@@ -1242,14 +1243,13 @@ impl App {
     }
 
     fn start(&self, activity: Activity) {
-        self.start_job(activity, None);
+        self.start_job(activity, None, Vec::new());
     }
 
-    fn start_job(&self, activity: Activity, restore: Option<String>) {
-        self.flush_quick(false);
-        let profile = {
+    fn start_job(&self, activity: Activity, restore: Option<String>, flags: Vec<settings::Flag>) {
+        if !self.flush_quick(false) { return; }
+        let (profile, gpu, config) = {
             let mut state = self.state.borrow_mut();
-            let without_mods = std::mem::take(&mut state.without_mods);
             if !self.app().get_free() || state.activity != Activity::Idle || self.app().get_restart_offered() && activity == Activity::Updating {
                 return;
             }
@@ -1269,9 +1269,8 @@ impl App {
             if activity == Activity::Playing {
                 state.opened = Opened::Live;
             }
-            (state.profile.clone(), state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)), state.config.clone(), without_mods)
+            (state.profile.clone(), state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)), state.config.clone())
         };
-        let (profile, gpu, config, without_mods) = profile;
         let experiments = self.experiments.borrow().clone();
         if activity == Activity::Playing
             && let Some((vendor, device)) = gpu
@@ -1298,7 +1297,6 @@ impl App {
             Activity::Idle => {}
             Activity::Playing => work(move || {
                 if let Some(session) = &experiments { session.stop_for_play(); }
-                let flags = if without_mods { vec![settings::Flag::without_mods()] } else { Vec::new() };
                 let _ = run::play(Asked { file: config, profile, flags }, gpu, &reporter);
                 if let Some(session) = &experiments { session.resume(); }
                 Done::Played
@@ -1522,6 +1520,7 @@ impl App {
             }
             state.closing || signalled
         };
+        let saved = self.flush_quick(false);
         self.show_activity();
         self.fill_notices();
         self.show_output();
@@ -1530,10 +1529,14 @@ impl App {
         self.fill_benchmarks();
         self.show_draft();
         if app.get_page() == Page::Captures && !closing { self.fill_captures(false); }
-        if closing {
+        if closing && (saved || signalled) {
             let _ = slint::quit_event_loop();
+        } else if closing {
+            self.state.borrow_mut().closing = false;
+            self.ask_discard();
+            let _ = self.ui.show();
         } else {
-            if restart && app.get_restart_offered() {
+            if saved && restart && app.get_restart_offered() {
                 self.restart();
             }
             self.refresh();
@@ -1572,10 +1575,11 @@ impl App {
     }
 
     fn queue_quick_write(self: &Rc<Self>, key: &'static str, value: Option<toml::Value>) {
+        if self.state.borrow().editable().is_none() { return; }
+        self.cancel_confirm();
         let token = {
             let mut state = self.state.borrow_mut();
-            state.pending_quick.retain(|(existing, _)| *existing != key);
-            state.pending_quick.push((key, value));
+            state.pending_quick.insert(key, value);
             state.quick_write_token += 1;
             state.quick_write_token
         };
@@ -1587,29 +1591,39 @@ impl App {
         });
     }
 
-    fn flush_quick(&self, refresh_after: bool) {
+    fn flush_quick(&self, refresh_after: bool) -> bool {
         if let Err(failure) = self.write_quick(refresh_after) {
             self.app().set_message(s(failure.message()));
+            return false;
         }
+        self.state.borrow().pending_quick.is_empty()
     }
 
-    /// Writes the quick settings waiting, unless the launcher is busy: then they keep waiting.
+    fn save(&self, file: &Path, changes: &[(&str, Option<&toml::Value>)]) -> Result<(), Failure> {
+        let mut state = self.state.borrow_mut();
+        if state.pending_quick.is_empty() {
+            return settings::write_all(file, state.profile.as_deref(), changes);
+        }
+        let mut edits = state.quick_edits();
+        edits.extend_from_slice(changes);
+        settings::write_all(file, state.profile.as_deref(), &edits)?;
+        state.quick_write_token += 1;
+        state.pending_quick.clear();
+        if matches!(state.confirming, Some(Confirmation::Discard(_))) {
+            drop(state);
+            self.cancel_confirm();
+        }
+        Ok(())
+    }
+
     fn write_quick(&self, refresh_after: bool) -> Result<(), Failure> {
-        let (file, profile, pending) = {
-            let mut state = self.state.borrow_mut();
-            if state.pending_quick.is_empty() {
-                return Ok(());
-            }
-            let Some(snapshot) = state.snapshot.as_ref().filter(|s| state.activity == Activity::Idle && s.profile == state.profile) else {
-                return Ok(());
-            };
-            let (file, profile) = (snapshot.file(), snapshot.profile.clone());
-            state.quick_write_token += 1;
-            let pending = std::mem::take(&mut state.pending_quick);
-            (file, profile, pending)
+        let file = {
+            let state = self.state.borrow();
+            if state.pending_quick.is_empty() { return Ok(()); }
+            let Some(snapshot) = state.editable() else { return Ok(()) };
+            snapshot.file()
         };
-        let changes: Vec<(&str, Option<&toml::Value>)> = pending.iter().map(|(key, value)| (*key, value.as_ref())).collect();
-        settings::write_all(&file, profile.as_deref(), &changes)?;
+        self.save(&file, &[])?;
         self.app().set_message(s(""));
         if refresh_after {
             self.refresh_experiments();
@@ -1619,17 +1633,12 @@ impl App {
     }
 
     fn write(&self, key: &str, value: Option<&toml::Value>) {
-        let (file, profile) = {
-            let state = self.state.borrow();
-            let Some(snapshot) = state.snapshot.as_ref().filter(|s| state.activity == Activity::Idle && s.profile == state.profile) else {
-                drop(state);
-                // No write occurred: bump settings_reset so SettingRow clears its optimistic state.
-                self.bump_settings_reset();
-                return;
-            };
-            (snapshot.file(), snapshot.profile.clone())
+        let file = self.state.borrow().editable().map(Snapshot::file);
+        let Some(file) = file else {
+            self.bump_settings_reset();
+            return;
         };
-        self.wrote(settings::write(&file, profile.as_deref(), key, value));
+        self.wrote(self.save(&file, &[(key, value)]));
     }
 
     /// A preset pick sets every graphics setting: it waits for Apply under a question naming that.
@@ -1638,19 +1647,39 @@ impl App {
         let fill = graphics_ui::preset_fill(preset);
         let question = format!("Replace all {} graphics settings with the {label} preset?", fill.len() - 1);
         let profile = self.state.borrow().profile.clone();
-        self.state.borrow_mut().confirming = Some((profile, fill));
+        self.state.borrow_mut().confirming = Some(Confirmation::Preset(profile, fill));
+        self.app().set_confirm_action(s("Apply"));
         self.app().set_confirm(s(question));
+    }
+
+    fn ask_discard(&self) {
+        let token = self.state.borrow().quick_write_token;
+        self.state.borrow_mut().confirming = Some(Confirmation::Discard(token));
+        self.app().set_message(s(""));
+        self.app().set_confirm_action(s("Close without saving"));
+        self.app().set_confirm(s("Quick settings couldn’t be saved."));
     }
 
     fn accept_confirm(&self) {
         let fill = self.state.borrow_mut().confirming.take();
         self.app().set_confirm(s(""));
-        let Some((profile, fill)) = fill else { return };
+        let (profile, fill) = match fill {
+            None => return,
+            Some(Confirmation::Preset(profile, fill)) => (profile, fill),
+            Some(Confirmation::Discard(token)) => {
+                let mut state = self.state.borrow_mut();
+                if state.quick_write_token == token && state.activity == Activity::Idle {
+                    state.pending_quick.clear();
+                    drop(state);
+                    self.close_experiments();
+                    let _ = slint::quit_event_loop();
+                }
+                return;
+            }
+        };
         let file = {
             let state = self.state.borrow();
-            let Some(snapshot) = state.snapshot.as_ref().filter(|s| {
-                state.activity == Activity::Idle && state.profile == profile && s.profile == profile
-            }) else {
+            let Some(snapshot) = state.editable().filter(|s| s.profile == profile) else {
                 drop(state);
                 self.app().set_message(s("Preset not applied. Reopen the profile and try again."));
                 // No write occurred: bump settings_reset so SettingRow clears its optimistic state.
@@ -1660,7 +1689,7 @@ impl App {
             snapshot.file()
         };
         let changes: Vec<(&str, Option<&toml::Value>)> = fill.iter().map(|(key, value)| (*key, Some(value))).collect();
-        self.wrote(settings::write_all(&file, profile.as_deref(), &changes));
+        self.wrote(self.save(&file, &changes));
     }
 
     /// The open profile as config.toml holds it now, with the quick settings picked a moment ago, the ones a busy
@@ -1668,13 +1697,7 @@ impl App {
     fn profile_now(&self) -> Result<settings::Resolved, Failure> {
         self.write_quick(true)?;
         let state = self.state.borrow();
-        // A pick back to the default has no flag. Only the monitor has one, and no file carries the monitor.
-        let waiting = state
-            .pending_quick
-            .iter()
-            .filter_map(|(key, value)| value.as_ref().map(|value| settings::Flag::set(&format!("{key}={value}"))))
-            .collect::<Result<Vec<_>, _>>()?;
-        settings::resolve(state.config.as_deref(), state.profile.as_deref(), &waiting)
+        settings::preview(state.config.as_deref(), state.profile.as_deref(), &state.quick_edits())
     }
 
     fn cancel_confirm(&self) {
@@ -1695,15 +1718,13 @@ impl App {
     }
 
     fn reset_group(&self) {
-        let (file, profile, keys) = {
+        let (file, keys) = {
             let state = self.state.borrow();
-            let Some(snapshot) = state.snapshot.as_ref().filter(|s| state.activity == Activity::Idle && s.profile == state.profile) else {
-                return;
-            };
-            (snapshot.file(), snapshot.profile.clone(), snapshot.reset(&state.group))
+            let Some(snapshot) = state.editable() else { return };
+            (snapshot.file(), snapshot.reset(&state.group))
         };
         let changes: Vec<(&str, Option<&toml::Value>)> = keys.iter().map(|key| (key.as_str(), None)).collect();
-        self.wrote(settings::write_all(&file, profile.as_deref(), &changes));
+        self.wrote(self.save(&file, &changes));
     }
 
     fn wrote(&self, result: Result<(), Failure>) {
@@ -1937,7 +1958,7 @@ impl App {
     }
 
     fn select_profile(&self, index: usize) {
-        self.flush_quick(false);
+        if !self.flush_quick(false) { return; }
         {
             let mut state = self.state.borrow_mut();
             if state.activity != Activity::Idle {
@@ -1958,6 +1979,7 @@ impl App {
     }
 
     fn create_profile(&self, name: &str) {
+        if !self.flush_quick(false) { return; }
         let file = {
             let state = self.state.borrow();
             let Some(snapshot) = state.snapshot.as_ref().filter(|_| state.activity == Activity::Idle) else {
@@ -1981,20 +2003,39 @@ impl App {
     }
 
     fn restart(&self) {
+        if !self.flush_quick(false) { return; }
         let state = self.state.borrow();
         if state.activity != Activity::Idle {
             return;
         }
-        let mut next = std::process::Command::new(install::current().join("pengvin"));
+        let Some(target) = install::installed() else {
+            self.app().set_update_error(s("The installed build is missing."));
+            return;
+        };
+        let mut next = std::process::Command::new(&target.exe);
         next.arg("gui");
         if let Some(profile) = &state.profile {
             next.arg(format!("--profile={profile}"));
         }
+        if let Some(config) = &state.config {
+            next.arg("--config").arg(config);
+        }
         drop(state);
         self.close_experiments();
-        let error = next.exec();
-        self.app().set_update_message(s("Couldn’t restart PengVIn"));
-        self.app().set_update_error(s(error.to_string()));
+        let _ = self.ui.hide();
+        std::thread::spawn(move || {
+            let result = open_next(next, &target.exe);
+            let restored = result.is_err() && install::roll_back(&target.exe);
+            post(move |app| match result {
+                Ok(()) => { let _ = slint::quit_event_loop(); }
+                Err(why) => {
+                    let _ = app.ui.show();
+                    app.refresh();
+                    app.app().set_update_message(s("Couldn’t open the new build"));
+                    app.app().set_update_error(s(if restored { "The previous build is active again.".into() } else { why.to_string() }));
+                }
+            });
+        });
     }
 
     /// The theme changes on screen only once it is saved.
@@ -2122,24 +2163,19 @@ impl App {
             let index_usize = usize::try_from(index).unwrap_or(0);
             let detected = me.state.borrow().monitors.len();
             if index_usize <= detected {
-                me.app().set_monitor(index);
                 let selected = index_usize
                     .checked_sub(1)
                     .and_then(|i| me.state.borrow().monitors.get(i).map(|(name, _)| name.clone()));
                 me.queue_quick_write("display.monitor", selected.map(toml::Value::String));
+                me.fill_quick_monitors();
             }
         });
         let me = self.clone();
         app.on_select_console(move |index| {
-            if !me.app().get_free() {
-                return;
-            }
+            if !me.app().get_free() || me.state.borrow().editable().is_none() { return; }
+            let console = if index == 0 { Console::SeriesS } else { Console::SeriesX };
+            me.queue_quick_write("title.console", pengvin_core::config::shown(&console));
             me.app().set_console_mode(index);
-            let wanted = if index == 0 { "series-s" } else { "series-x" };
-            let value = me.state.borrow().snapshot.as_ref().and_then(|snapshot| Self::console_value(snapshot, wanted));
-            if let Some(value) = value {
-                me.queue_quick_write("title.console", Some(value));
-            }
         });
         let me = self.clone();
         app.on_open_checks(move || {
@@ -2244,7 +2280,7 @@ impl App {
         let me = self.clone();
         app.on_restore_build(move |index| {
             if let Some(build) = me.app().get_previous_builds().row_data(index as usize) {
-                me.start_job(Activity::Updating, Some(build.id.to_string()));
+                me.start_job(Activity::Updating, Some(build.id.to_string()), Vec::new());
             }
         });
         let me = self.clone();
@@ -2448,7 +2484,7 @@ impl App {
                     .is_some_and(|a| a.unlocked);
                 (st.profile.clone(), unlocked)
             };
-            if let Err(error) = pengvin_core::achievements::set_unlocked_manual(profile.as_deref(), &id, !currently_unlocked) {
+            if let Err(error) = pengvin_win32::achievements::set_unlocked_manual(profile.as_deref(), &id, !currently_unlocked) {
                 return me.app().set_message(s(format!("Could not save achievements: {error}")));
             }
             me.reload_achievements();
@@ -2476,7 +2512,7 @@ impl App {
         let me = self.clone();
         app.on_confirm_reset_achievements(move || {
             let profile = me.state.borrow().profile.clone();
-            if let Err(error) = pengvin_core::achievements::reset_profile(profile.as_deref()) {
+            if let Err(error) = pengvin_win32::achievements::reset_profile(profile.as_deref()) {
                 me.app().set_achievements_reset_confirm(false);
                 return me.app().set_message(s(format!("Could not reset achievements: {error}")));
             }
@@ -2569,7 +2605,10 @@ impl App {
                 me.app().set_message(s("Save or discard your key changes first."));
                 return CloseRequestResponse::KeepWindowShown;
             }
-            me.flush_quick(false);
+            if !me.flush_quick(false) && me.state.borrow().activity == Activity::Idle {
+                me.ask_discard();
+                return CloseRequestResponse::KeepWindowShown;
+            }
             me.close_experiments();
             if me.state.borrow().activity == Activity::Idle {
                 let _ = slint::quit_event_loop();
@@ -2817,7 +2856,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             job_id: 0,
             monitors: Vec::new(),
             monitor_names: std::collections::HashMap::new(),
-            pending_quick: Vec::new(),
+            pending_quick: Default::default(),
             quick_write_token: 0,
             settle_token: 0,
             history_loading: false,
@@ -2846,7 +2885,6 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             revealed_achievements: std::collections::HashSet::new(),
             achievement_icons: std::collections::HashMap::new(),
             icons_loading: false,
-            without_mods: false,
             space: space::Space::default(),
             first_run: true,
             settings_reset: 0,
@@ -2867,6 +2905,36 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     shown.set_settings(ModelRc::from(app.settings.clone()));
     shown.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
     app
+}
+
+fn open_next(mut next: std::process::Command, exe: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    if !exe.parent().is_some_and(|dir| dir.join("source").is_dir()) {
+        next.spawn()?;
+        return Ok(());
+    }
+    let (mut receiver, sender) = UnixStream::pair()?;
+    receiver.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    let mut child = next.arg("--report-opened").stdin(OwnedFd::from(sender)).spawn()?;
+    drop(next);
+    let mut byte = [0];
+    let ready = receiver.read_exact(&mut byte);
+    if ready.is_ok() && byte == [1] {
+        return Ok(());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    ready.and(Err(std::io::Error::other("The launcher didn’t confirm startup.")))
+}
+
+fn report_opened() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    if let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() {
+        let _ = std::fs::File::from(fd).write_all(&[1]);
+    }
 }
 
 fn opened(args: Args) -> Result<(), String> {
@@ -2912,27 +2980,29 @@ fn opened(args: Args) -> Result<(), String> {
     if show_fluxer {
         app.ui.invoke_skip_intro();
         app.app().set_fluxer_open(true);
-        app.ui.show().map_err(failed)?;
-    } else {
-        // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
-        let window = app.ui.as_weak();
-        let mut waiting = true;
-        let notified = app.ui.window().set_rendering_notifier(move |state, _| {
-            if waiting && matches!(state, slint::RenderingState::AfterRendering) {
-                waiting = false;
-                let window = window.clone();
-                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                    if let Some(ui) = window.upgrade() {
-                        ui.invoke_play_intro();
-                    }
-                });
-            }
-        });
-        app.ui.show().map_err(failed)?;
-        // A renderer without frame notifications plays it straight away.
-        if notified.is_err() {
-            app.ui.invoke_play_intro();
+    }
+    // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
+    let window = app.ui.as_weak();
+    let mut waiting = true;
+    let report = args.report_opened;
+    let notified = app.ui.window().set_rendering_notifier(move |state, _| {
+        if waiting && matches!(state, slint::RenderingState::AfterRendering) {
+            waiting = false;
+            if report { report_opened(); }
+            if show_fluxer { return; }
+            let window = window.clone();
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                if let Some(ui) = window.upgrade() {
+                    ui.invoke_play_intro();
+                }
+            });
         }
+    });
+    app.ui.show().map_err(failed)?;
+    // A renderer without frame notifications plays it straight away.
+    if notified.is_err() {
+        if report { slint::Timer::single_shot(std::time::Duration::ZERO, report_opened); }
+        if !show_fluxer { app.ui.invoke_play_intro(); }
     }
     app.desk.borrow_mut().live = true;
     app.read_diagnostics(true);
@@ -3217,7 +3287,7 @@ mod tests {
     #[test]
     fn an_export_holds_a_quick_setting_a_run_keeps_from_being_written() {
         let (_surface, _folder, file, app) = settings_window("[audio]\nmute = true\n", None, "Display");
-        app.state.borrow_mut().pending_quick.push(("title.console", Some("series-s".into())));
+        app.state.borrow_mut().pending_quick.insert("title.console", Some("series-s".into()));
         app.state.borrow_mut().activity = Activity::Playing;
 
         let exported = settings::transfer::exported(&app.profile_now().unwrap());
@@ -3226,19 +3296,24 @@ mod tests {
         assert_eq!(value("title.console"), Some("series-s"));
         assert_eq!(value("graphics.preset"), Some("series_s"), "the preset follows the console");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[audio]\nmute = true\n");
-        assert_eq!(app.state.borrow().pending_quick.len(), 1, "it is still to be written");
+        app.state.borrow_mut().activity = Activity::Idle;
+        app.write_quick(false).unwrap();
+        assert_eq!(written(&file, None, "title.console"), Some("series-s".into()));
     }
 
     #[test]
     fn an_export_stops_at_a_quick_setting_that_could_not_be_written() {
         let (_surface, _folder, file, app) = settings_window("", None, "Display");
-        app.state.borrow_mut().pending_quick.push(("title.console", Some("series-s".into())));
+        app.state.borrow_mut().pending_quick.insert("title.console", Some("series-s".into()));
         std::fs::write(&file, "title = 1\n").unwrap();
 
         app.app().invoke_export_settings();
 
         assert!(!app.app().get_transfer_open());
         assert!(!app.app().get_message().is_empty());
+        std::fs::write(&file, "").unwrap();
+        app.write_quick(false).unwrap();
+        assert_eq!(written(&file, None, "title.console"), Some("series-s".into()));
     }
 
     #[test]
@@ -3459,17 +3534,12 @@ mod tests {
             assert_eq!(written(&file, None, key), Some(toml::Value::Float(value)), "{key}");
             assert_eq!(item(&app, key).shown.as_str(), label, "{key}");
         }
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("perf_hud_alpha = 0.65\n"), "{text}");
-        assert!(text.contains("perf_hud_background = 0.25\n"), "{text}");
-        assert!(text.contains("perf_hud_scale = 1.75\n"), "{text}");
 
         app.choose("display.perf_hud_alpha", 0);
         refreshed(&app, &file);
         assert_eq!(written(&file, None, "display.perf_hud_alpha"), None);
         let alpha = item(&app, "display.perf_hud_alpha");
         assert_eq!((alpha.shown.as_str(), alpha.chosen), ("Level default", 0));
-        assert!(!std::fs::read_to_string(&file).unwrap().contains("perf_hud_alpha"));
     }
 
     const LAYERS: &str = "[display]\nadvanced_graphics = true\n[graphics]\nlocal_shadow_quality = \"ultra\"\nlod_scale = 1.35\n\

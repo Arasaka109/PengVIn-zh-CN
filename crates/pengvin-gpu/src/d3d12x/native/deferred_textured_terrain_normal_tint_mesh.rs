@@ -87,24 +87,6 @@ mod tests {
     }
 
     #[test]
-    fn validation_module_is_valid_spirv_without_radv_extensions() {
-        let shader = super::super::SHADERS
-            .iter()
-            .find(|s| s.name == "deferred_textured_terrain_normal_tint_mesh")
-            .expect("deferred_textured_terrain_normal_tint_mesh registered in native::SHADERS");
-        assert_eq!(shader.variants.len(), 1);
-        for v in shader.variants {
-            assert_eq!(v.validation.len() % 4, 0, "not 4-byte aligned");
-            let magic = u32::from_le_bytes(v.validation[0..4].try_into().unwrap());
-            assert_eq!(magic, 0x0723_0203, "bad SPIR-V magic");
-            assert!(
-                !v.validation.windows(5).any(|w| w == b"RADV."),
-                "contains RADV extension"
-            );
-        }
-    }
-
-    #[test]
     fn rejects_mismatched_mesh_abi_pixel_reads_table_cbvs_and_target_flags() {
         let opts = gfx103_ms_opts();
         assert!(supported(&opts));

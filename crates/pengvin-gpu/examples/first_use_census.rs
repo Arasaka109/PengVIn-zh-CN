@@ -1,16 +1,9 @@
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let (Some(game), Some(journal)) = (args.next(), args.next()) else {
-        eprintln!("usage: first_use_census GAME_DIR JOURNAL_DIR");
-        std::process::exit(2);
-    };
-    let c = match pengvin_gpu::d3d12x::precompile::first_use_census(game.as_ref(), journal.as_ref()) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
+    let ([game, journal], _) = cli::paths("first_use_census GAME_DIR JOURNAL_DIR");
+    let c = cli::or_exit(pengvin_gpu::d3d12x::precompile::first_use_census(game.as_ref(), journal.as_ref()), 1);
     let row = |name: &str, v: [usize; 3]| println!("{name}: graphics {}, compute {}, counted {}", v[0], v[1], v[2]);
     println!("shaders.rpf: {} graphics, {} compute entries", c.graphics_entries, c.compute_entries);
     row("uses", c.uses);

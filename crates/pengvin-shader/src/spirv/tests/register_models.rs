@@ -7,34 +7,23 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::harness::asm::{Arg, Mods, assemble};
+use crate::harness::asm::Arg;
 
 use super::super::{
     Descriptors, DenormIndependence, HostGfx, ShaderOptions, ShaderStage, Target, Wave64,
     translate_gfx10_to_spirv,
 };
-use super::{S_ENDPGM, assert_spirv_valid, ray_nodes, simt, wave64, words_to_bytes};
+use super::{S_ENDPGM, asm, assert_spirv_valid, ray_nodes, simt, v_mov, wave64, words_to_bytes};
 
 const OUT: u64 = 0x2000_0000;
 
-fn a(name: &str, dst: Option<Arg>, src: &[Arg]) -> Vec<u32> {
-    assemble(name, dst, src, Mods::default()).unwrap_or_else(|| panic!("assemble {name}"))
-}
 
 /// `body`, then each of `shown` stored a lane at `OUT + 0x100 * index`.
 fn storing(body: &[Vec<u32>], shown: &[u8]) -> Vec<u8> {
     let mut words = body.concat();
-    words.extend(a(
-        "v_lshlrev_b32",
-        Some(Arg::V(20)),
-        &[Arg::Code(130), Arg::V(0)],
-    ));
-    words.extend(a(
-        "v_add_nc_u32",
-        Some(Arg::V(20)),
-        &[Arg::Lit(OUT as u32), Arg::V(20)],
-    ));
-    words.extend(a("v_mov_b32", Some(Arg::V(21)), &[Arg::Code(128)]));
+    words.extend(asm("v_lshlrev_b32", Some(Arg::V(20)), &[Arg::Code(130), Arg::V(0)]));
+    words.extend(asm("v_add_nc_u32", Some(Arg::V(20)), &[Arg::Lit(OUT as u32), Arg::V(20)]));
+    words.extend(asm("v_mov_b32", Some(Arg::V(21)), &[Arg::Code(128)]));
     for (k, &reg) in shown.iter().enumerate() {
         // global_store_dword v[20:21], v<reg>, off offset:0x100 * k
         words.extend([
@@ -48,7 +37,6 @@ fn storing(body: &[Vec<u32>], shown: &[u8]) -> Vec<u8> {
 
 fn compute(paired: bool) -> ShaderOptions {
     ShaderOptions {
-        stage: ShaderStage::Compute,
         wave64: paired,
         workgroup_size: [if paired { 64 } else { 32 }, 1, 1],
         target: Target {
@@ -95,27 +83,27 @@ fn case(what: &str, paired: bool, code: Vec<u8>, opts: ShaderOptions) -> Case {
 fn exec_loop(paired: bool) -> Case {
     let (save, restore) = if paired {
         (
-            a("s_mov_b64", Some(Arg::S(12)), &[Arg::S(126)]),
-            a("s_mov_b64", Some(Arg::S(126)), &[Arg::S(12)]),
+            asm("s_mov_b64", Some(Arg::S(12)), &[Arg::S(126)]),
+            asm("s_mov_b64", Some(Arg::S(126)), &[Arg::S(12)]),
         )
     } else {
         (
-            a("s_mov_b32", Some(Arg::S(12)), &[Arg::S(126)]),
-            a("s_mov_b32", Some(Arg::S(126)), &[Arg::S(12)]),
+            asm("s_mov_b32", Some(Arg::S(12)), &[Arg::S(126)]),
+            asm("s_mov_b32", Some(Arg::S(126)), &[Arg::S(12)]),
         )
     };
     let code = storing(
         &[
-            a("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(128)]),
-            a("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(128)]),
+            asm("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(128)]),
+            asm("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(128)]),
             save,
             // loop: v4 += lane; s10 += 1; EXEC &= s10 < lane
-            a("v_add_nc_u32", Some(Arg::V(4)), &[Arg::V(4), Arg::V(0)]),
-            a("s_add_u32", Some(Arg::S(10)), &[Arg::S(10), Arg::Code(129)]),
-            a("v_cmpx_lt_u32", None, &[Arg::S(10), Arg::V(0)]),
+            asm("v_add_nc_u32", Some(Arg::V(4)), &[Arg::V(4), Arg::V(0)]),
+            asm("s_add_u32", Some(Arg::S(10)), &[Arg::S(10), Arg::Code(129)]),
+            asm("v_cmpx_lt_u32", None, &[Arg::S(10), Arg::V(0)]),
             vec![0xBF89_0000 | u32::from(-4i16 as u16)], // s_cbranch_execnz loop
             restore,
-            a("v_mov_b32", Some(Arg::V(5)), &[Arg::S(10)]),
+            asm("v_mov_b32", Some(Arg::V(5)), &[Arg::S(10)]),
         ],
         &[4, 5],
     );
@@ -132,14 +120,10 @@ fn swappc(paired: bool) -> Case {
     let swappc_s4 = 0xBE80_0000u32 | (4 << 16) | (0x21 << 8) | 4;
     let code = storing(
         &[
-            a(
-                "v_add_nc_u32",
-                Some(Arg::V(4)),
-                &[Arg::Code(128 + 7), Arg::V(0)],
-            ),
-            a("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(128 + 5)]),
+            asm("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Code(128 + 7), Arg::V(0)]),
+            asm("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(128 + 5)]),
             vec![swappc_s4],
-            a("v_add_nc_u32", Some(Arg::V(5)), &[Arg::S(10), Arg::V(4)]),
+            asm("v_add_nc_u32", Some(Arg::V(5)), &[Arg::S(10), Arg::V(4)]),
         ],
         &[4, 5],
     );
@@ -169,28 +153,12 @@ fn ray_node_call() -> Case {
 fn spilled_row() -> Case {
     let code = storing(
         &[
-            a("s_add_u32", Some(Arg::S(1)), &[Arg::S(0), Arg::Code(129)]),
-            a(
-                "v_writelane_b32",
-                Some(Arg::V(32)),
-                &[Arg::S(1), Arg::Code(129)],
-            ),
-            a(
-                "s_add_u32",
-                Some(Arg::S(1)),
-                &[Arg::S(0), Arg::Code(128 + 33)],
-            ),
-            a(
-                "v_writelane_b32",
-                Some(Arg::V(32)),
-                &[Arg::S(1), Arg::Code(128 + 33)],
-            ),
-            a(
-                "v_readlane_b32",
-                Some(Arg::S(2)),
-                &[Arg::V(32), Arg::Code(129)],
-            ),
-            a("v_mov_b32", Some(Arg::V(4)), &[Arg::S(2)]),
+            asm("s_add_u32", Some(Arg::S(1)), &[Arg::S(0), Arg::Code(129)]),
+            asm("v_writelane_b32", Some(Arg::V(32)), &[Arg::S(1), Arg::Code(129)]),
+            asm("s_add_u32", Some(Arg::S(1)), &[Arg::S(0), Arg::Code(128 + 33)]),
+            asm("v_writelane_b32", Some(Arg::V(32)), &[Arg::S(1), Arg::Code(128 + 33)]),
+            asm("v_readlane_b32", Some(Arg::S(2)), &[Arg::V(32), Arg::Code(129)]),
+            asm("v_mov_b32", Some(Arg::V(4)), &[Arg::S(2)]),
         ],
         &[4],
     );
@@ -208,15 +176,11 @@ fn spilled_row() -> Case {
 
 /// An indexed image helper keeps a pending write across its outlined call and a branch.
 fn indexed_image_helper() -> Case {
-    let mut words = a("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(129)]);
+    let mut words = asm("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(129)]);
     words.extend([0xF000_0F08, 0x0002_0804]); // image_load
-    words.extend(a("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Code(128)]));
+    words.extend(asm("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Code(128)]));
     words.push(0xBF85_0001); // s_cbranch_scc1 +1
-    words.extend(a(
-        "s_add_u32",
-        Some(Arg::S(11)),
-        &[Arg::S(10), Arg::Code(129)],
-    ));
+    words.extend(asm("s_add_u32", Some(Arg::S(11)), &[Arg::S(10), Arg::Code(129)]));
     words.push(S_ENDPGM);
     let mut opts = compute(false);
     opts.target.descriptors = Descriptors::Indexed;
@@ -236,31 +200,31 @@ fn indexed_image_helper() -> Case {
 fn masked_diamond(paired: bool) -> Case {
     let (save, restore) = if paired {
         (
-            a("s_and_saveexec_b64", Some(Arg::S(12)), &[Arg::S(106)]),
-            a("s_or_b64", Some(Arg::S(126)), &[Arg::S(126), Arg::S(12)]),
+            asm("s_and_saveexec_b64", Some(Arg::S(12)), &[Arg::S(106)]),
+            asm("s_or_b64", Some(Arg::S(126)), &[Arg::S(126), Arg::S(12)]),
         )
     } else {
         (
-            a("s_and_saveexec_b32", Some(Arg::S(12)), &[Arg::S(106)]),
-            a("s_or_b32", Some(Arg::S(126)), &[Arg::S(126), Arg::S(12)]),
+            asm("s_and_saveexec_b32", Some(Arg::S(12)), &[Arg::S(106)]),
+            asm("s_or_b32", Some(Arg::S(126)), &[Arg::S(126), Arg::S(12)]),
         )
     };
     let arm = [
-        a("v_add_nc_u32", Some(Arg::V(4)), &[Arg::V(0), Arg::V(4)]),
-        a("s_add_u32", Some(Arg::S(10)), &[Arg::S(10), Arg::Code(128 + 3)]),
+        asm("v_add_nc_u32", Some(Arg::V(4)), &[Arg::V(0), Arg::V(4)]),
+        asm("s_add_u32", Some(Arg::S(10)), &[Arg::S(10), Arg::Code(128 + 3)]),
     ]
     .concat();
     let skip = 0xBF88_0000 | arm.len() as u32; // s_cbranch_execz over the arm
     let code = storing(
         &[
-            a("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(128 + 7)]),
-            a("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(128 + 5)]),
-            a("v_cmp_gt_u32", None, &[Arg::Code(128 + 16), Arg::V(0)]),
+            asm("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(128 + 7)]),
+            asm("s_mov_b32", Some(Arg::S(10)), &[Arg::Code(128 + 5)]),
+            asm("v_cmp_gt_u32", None, &[Arg::Code(128 + 16), Arg::V(0)]),
             save,
             vec![skip],
             arm,
             restore,
-            a("v_mov_b32", Some(Arg::V(5)), &[Arg::S(10)]),
+            asm("v_mov_b32", Some(Arg::V(5)), &[Arg::S(10)]),
         ],
         &[4, 5],
     );
@@ -277,16 +241,12 @@ fn masked_diamond(paired: bool) -> Case {
 /// flush f32 denormals itself. Each sum is just below FLT_MIN, so the decision is taken.
 fn fused_group(results: u8, paired: bool) -> Case {
     let mut body = vec![
-        a("v_mov_b32", Some(Arg::V(1)), &[Arg::Lit(0x0080_0000)]),
-        a("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x3f7f_ffff)]),
-        a("v_mov_b32", Some(Arg::V(3)), &[Arg::Code(128)]),
+        v_mov(1, 0x0080_0000),
+        v_mov(2, 0x3f7f_ffff),
+        asm("v_mov_b32", Some(Arg::V(3)), &[Arg::Code(128)]),
     ];
     for k in 0..results {
-        body.push(a(
-            "v_fma_f32",
-            Some(Arg::V(4 + k)),
-            &[Arg::V(2), Arg::V(1), Arg::V(3)],
-        ));
+        body.push(asm("v_fma_f32", Some(Arg::V(4 + k)), &[Arg::V(2), Arg::V(1), Arg::V(3)]));
     }
     let shown: Vec<u8> = (4..4 + results).collect();
     let mut opts = compute(paired);
@@ -327,7 +287,6 @@ fn cases() -> Vec<Case> {
     for nested in [false, true] {
         let opts = ShaderOptions {
             stage: ShaderStage::Mesh,
-            wave64: true,
             vgprs: 16,
             user_sgpr_count: 2,
             workgroup_size: [128, 1, 1],

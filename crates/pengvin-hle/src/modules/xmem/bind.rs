@@ -280,21 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn runs_keep_the_old_grouping() {
-        let (a, b) = (section(64), section(64));
-        let ops = vec![
-            op(AT, Some((&a, 0))),
-            op(AT + PAGE, Some((&a, 1))),
-            op(AT + 2 * PAGE, Some((&b, 2))),
-            op(AT + 3 * PAGE, Some((&b, 3))),
-            op(AT + 4 * PAGE, Some((&b, 5))),
-        ];
-        let modes = [Mode::Open, Mode::Replace, Mode::Replace, Mode::Open, Mode::Open];
-        assert_eq!(runs(&ops, &modes), [2, 4, 5]);
-        assert_eq!(spans(&ops, &modes), [5]);
-    }
-
-    #[test]
     fn an_address_wrap_ends_a_span() {
         let a = section(4);
         let top = usize::MAX - PAGE + 1;

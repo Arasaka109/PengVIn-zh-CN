@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Access;
-use super::table::{PAGE, State, transact};
+use super::table::{PAGE, State, Table, transact};
 
 mod faults;
 pub(crate) mod kernel;
@@ -76,6 +76,40 @@ pub struct Written {
     pub pages: Vec<usize>,
     pub stopped: usize,
     pub blind: usize,
+    /// Ranges skipped by a drain because they changed since the CPU view was read.
+    pub remapped: Vec<Range<usize>>,
+}
+
+impl Written {
+    fn list_every(
+        &mut self,
+        table: &Table,
+        range: Range<usize>,
+        reset: bool,
+        max: usize,
+        snapshot: Option<u64>,
+    ) {
+        'rows: for row in table.rows_over(range.clone()) {
+            let mut from = row.range.start;
+            while from < row.range.end {
+                if self.pages.len() >= max {
+                    break 'rows;
+                }
+                let (stop, remapped) = table.store_span(from, row.range.end, snapshot);
+                if remapped {
+                    self.remapped.push(from..stop);
+                } else if row.state == State::Committed {
+                    faults::listed(from, stop, reset, true, max, &mut self.pages, &mut self.blind);
+                }
+                from = stop;
+            }
+        }
+        self.stopped = if self.pages.len() >= max {
+            self.pages.last().map_or(range.start, |&last| last + PAGE)
+        } else {
+            range.end
+        };
+    }
 }
 
 pub fn watch(base: usize, faults: Faults) -> Result<(), Refusal> {
@@ -182,16 +216,15 @@ fn pages(at: usize, len: usize) -> Result<Range<usize>, Refusal> {
 
 #[derive(Debug)]
 pub enum DrainItem {
-    Ok { pages: Vec<usize>, every: bool },
+    Ok(Written),
     Fallback,
 }
 
-/// Drains multiple `(at, end)` page ranges in a single `mem::table` transaction when every
-/// reservation covering a range is accepted and uses `Faults::Every`. Ranges not covered by
-/// accepted `Faults::Every` reservations return [`DrainItem::Fallback`] so the caller can fall
-/// back to [`written`].
+/// Drains `(at, end, store_generation)` requests in one table transaction. Each range
+/// must contain only accepted `Faults::Every` reservations. Report remapped spans without
+/// resetting them. Retry [`DrainItem::Fallback`] requests with [`drain`].
 pub fn drain_many(
-    requests: &[(usize, usize)],
+    requests: &[(usize, usize, u64)],
     accept: impl Fn(usize, u64) -> bool,
 ) -> Vec<DrainItem> {
     if requests.is_empty() {
@@ -199,14 +232,12 @@ pub fn drain_many(
     }
     transact(|table| {
         let mut out = Vec::with_capacity(requests.len());
-        let mut blind = 0usize;
-        for &(at, end) in requests {
+        for &(at, end, stores) in requests {
             if end <= at || !at.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) {
                 out.push(DrainItem::Fallback);
                 continue;
             }
-            // Pass 1 (read-only): verify every reservation covering `[at, end)` is accepted and
-            // uses `Faults::Every` before resetting any dirty bits.
+            // Validate the entire request before any reset so a retry sees all its writes.
             let mut valid = true;
             let mut cur = at;
             while cur < end {
@@ -224,43 +255,24 @@ pub fn drain_many(
                 out.push(DrainItem::Fallback);
                 continue;
             }
-            // Pass 2: drain all committed `Faults::Every` rows in `[at, end)`.
-            let mut pages = Vec::new();
-            let mut cur = at;
-            while cur < end {
-                let (held, _, _) = table
-                    .watched_with_shell(cur)
-                    .expect("verified in pass 1");
-                let stop = held.end.min(end);
-                for row in table.rows_over(cur..stop) {
-                    if row.state == State::Committed {
-                        faults::listed(
-                            row.range.start,
-                            row.range.end,
-                            true,
-                            true,
-                            usize::MAX,
-                            &mut pages,
-                            &mut blind,
-                        );
-                    }
-                }
-                cur = stop;
-            }
-            out.push(DrainItem::Ok { pages, every: true });
+            let mut found = Written::default();
+            found.list_every(table, at..end, true, usize::MAX, Some(stores));
+            out.push(DrainItem::Ok(found));
         }
         out
     })
 }
 
 pub fn written(at: usize, len: usize, reset: bool, max: usize) -> Result<Written, Refusal> {
-    collect(at, len, reset, max, false, false).map(|(found, _)| found)
+    collect(at, len, reset, max, None, false).map(|(found, _)| found)
 }
 
 /// Drain written pages and report whether lock-free dirty marks cover the watch.
-pub fn drain(at: usize, len: usize) -> Result<(Written, bool), Refusal> {
+/// Pass the store generation sampled before walking the CPU views. A newer mapping
+/// keeps its writes for the next walk.
+pub fn drain(at: usize, len: usize, stores: u64) -> Result<(Written, bool), Refusal> {
     let fast_drain = kernel::fast_drain_supported();
-    collect(at, len, true, usize::MAX, true, fast_drain)
+    collect(at, len, true, usize::MAX, Some(stores), fast_drain)
 }
 
 fn collect(
@@ -268,7 +280,7 @@ fn collect(
     len: usize,
     reset: bool,
     max: usize,
-    drain: bool,
+    drain: Option<u64>,
     fast_drain: bool,
 ) -> Result<(Written, bool), Refusal> {
     let range = pages(at, len)?;
@@ -277,31 +289,14 @@ fn collect(
         ..Written::default()
     };
     let fast = transact(|table| {
-        let Some((held, faults)) = table.watched(range.start) else {
-            return Err(Refusal::NotWatched);
-        };
+        let (held, faults) = table.watched(range.start).ok_or(Refusal::NotWatched)?;
         if range.end > held.end {
             return Err(Refusal::NotWatched);
         }
         if faults != Faults::Every {
             return Ok(Some((held, faults)));
         }
-        let mut from = range.start;
-        for row in table.rows_over(range.start..range.end) {
-            if found.pages.len() >= max {
-                break;
-            }
-            if row.state == State::Committed {
-                let (pages, blind) = (&mut found.pages, &mut found.blind);
-                faults::listed(row.range.start, row.range.end, reset, true, max, pages, blind);
-            }
-            from = row.range.end;
-        }
-        found.stopped = if found.pages.len() >= max {
-            found.pages.last().map_or(from, |&last| last + PAGE)
-        } else {
-            range.end
-        };
+        found.list_every(table, range.clone(), reset, max, drain);
         Ok(None)
     })?;
     let Some((held, faults)) = fast else {
@@ -310,7 +305,7 @@ fn collect(
     let mut from = range.start;
     while from < range.end && found.pages.len() < max {
         from = transact(|table| {
-            if (drain || faults == Faults::Every)
+            if (drain.is_some() || faults == Faults::Every)
                 && table.watched(from) != Some((held.clone(), faults))
             {
                 return Err(Refusal::NotWatched);
@@ -318,7 +313,11 @@ fn collect(
             let Some(row) = table.rows_over(from..range.end).next() else {
                 return Ok(range.end);
             };
-            let stop = row.range.end;
+            let (stop, remapped) = table.store_span(from, row.range.end, drain);
+            if remapped {
+                found.remapped.push(from..stop);
+                return Ok(stop);
+            }
             match (row.state, row.method) {
                 (State::Reserved, _) => Ok(stop),
                 (State::Committed, Method::Faults) if faults == Faults::NotAfforded => {
@@ -343,7 +342,7 @@ fn collect(
                     Ok(stop)
                 }
                 (State::Committed, Method::Kernel) => {
-                    let fast = drain && faults == Faults::Afforded && fast_drain;
+                    let fast = drain.is_some() && faults == Faults::Afforded && fast_drain;
                     if fast {
                         let before = found.pages.len();
                         if let Ok(end) = kernel::drain(from, stop, &mut found.pages) {
@@ -447,12 +446,6 @@ pub fn watches() -> u64 {
 
 pub(super) fn released() {
     WATCHES.fetch_add(1, Ordering::AcqRel);
-}
-
-/// Faults the router took for the watch since the process began.
-#[cfg(test)]
-pub fn faults_taken() -> u64 {
-    faults::taken()
 }
 
 pub fn reset(at: usize, len: usize) -> Result<(), Refusal> {

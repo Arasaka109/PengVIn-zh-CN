@@ -109,7 +109,7 @@ pub enum Event<B = Box<Batch>> {
     Present {
         at_ns: u64,
         present_id: u64,
-        outcome: String,
+        outcome: PresentOutcome,
         work: Option<PresentWork>,
         timing: PresentTiming,
     },
@@ -267,6 +267,14 @@ pub struct Gpu {
     pub stage: Stage,
     pub duration_us: u32,
     pub queue_delay_us: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentOutcome {
+    Accepted,
+    Rejected,
+    NoSurface,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

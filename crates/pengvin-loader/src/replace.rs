@@ -124,6 +124,26 @@ struct Write<'a> {
     relay: Option<usize>,
 }
 
+pub unsafe fn patch_group<'a>(
+    name: &str,
+    changes: impl IntoIterator<Item = (usize, &'a [u8])>,
+) -> Result<(), ReplaceError> {
+    let mut placed = PLACED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut writes = Vec::<Write>::new();
+    for (at, bytes) in changes {
+        let len = bytes.len();
+        let end = at.checked_add(len).ok_or_else(|| ReplaceError::PastTheEnd { name: name.to_owned(), at, len })?;
+        if let Some((_, other)) = placed.iter().find(|(r, _)| r.start < end && at < r.end) {
+            return Err(ReplaceError::Overlap { name: name.to_owned(), at, other: other.clone() });
+        }
+        let old = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        if old != bytes {
+            writes.push(Write { name, at, old: old.to_vec(), new: bytes.to_vec(), relay: None });
+        }
+    }
+    write_all(&writes, &mut Image).map_err(|failed| failure(&writes, failed, &mut placed))
+}
+
 type Planned<'a> = (&'a str, usize, &'a [u8], usize, u8);
 
 /// # Safety

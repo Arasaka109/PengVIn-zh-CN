@@ -18,6 +18,11 @@ use pengvin_shader::native::ComputeIo;
 use pengvin_shader::native::{StageIo, header, primitive_header};
 use pengvin_shader::{Container, FourCC, HostGfx, HwStage, ShaderOptions, ShaderStage, Target, native_programs, translate_gfx10_to_spirv};
 
+#[path = "support/card.rs"]
+mod card;
+#[path = "support/spirv.rs"]
+mod spv;
+
 const USAGE: &str = "console DIR [NAME...]
   each cooked test under DIR, run twice on this card over the same memory: the
   console compiler's code through our translation, and the PC compiler's SPIR-V of the same
@@ -127,7 +132,7 @@ fn writable(runner: &Runner, register: usize) -> Result<Writable, String> {
     let texels = texels(16 + register as u32, (WRITTEN_SIDE.0 * WRITTEN_SIDE.1) as usize * bytes, false);
     let made = |side: &str| runner.written(desc, &texels).map_err(|e| format!("the image at u{register} for {side}: {e}"));
     let (ours, theirs) = (made("our translation")?, made("the PC compiler's shader")?);
-    let range = VkImageSubresourceRange { aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 1 };
+    let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
     let view = theirs
         .create_custom_view(VK_IMAGE_VIEW_TYPE_2D, format, VkComponentMapping::default(), range)
         .map_err(|e| format!("the PC compiler's view of u{register}: {e}"))?;
@@ -143,6 +148,23 @@ impl Writable {
             unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
         }
         drop((self.ours, self.theirs));
+    }
+}
+
+fn shown() -> usize {
+    std::env::var("CONSOLE_LINES").ok().and_then(|n| n.parse().ok()).unwrap_or(8)
+}
+
+fn keep(file: &str, bytes: &[u8]) {
+    if let Ok(to) = std::env::var("CONSOLE_SPIRV") {
+        let _ = std::fs::write(Path::new(&to).join(file), bytes);
+    }
+}
+
+fn restore(start: &[Vec<u8>], buffers: &[VkBufferAlloc]) {
+    for (k, bytes) in start.iter().enumerate() {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (BASE + k as u64 * SPAN) as *mut u8, BYTES) };
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffers[k].mapped, BYTES) };
     }
 }
 
@@ -269,7 +291,7 @@ impl Scene {
             (NativeImageDesc::tex2d(40, 32, 32, 1), depths(6, 32 * 32)),
         ];
         let textures: Vec<NativeImage> = made.into_iter().map(|(desc, bytes)| runner.texture(desc, &bytes).expect("a texture")).collect();
-        let cube = VkImageSubresourceRange { aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, baseMipLevel: 0, levelCount: 5, baseArrayLayer: 0, layerCount: 6 };
+        let cube = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 5, 6);
         let views = textures
             .iter()
             .map(|t| match t.desc.is_cube {
@@ -389,15 +411,6 @@ fn link_vertex_fetch(code: &mut Vec<u8>, fetch: &[u8]) -> Result<(), String> {
     code[call.offset..after].copy_from_slice(&direct.to_le_bytes());
     code.extend_from_slice(fetch);
     Ok(())
-}
-
-#[cfg(test)]
-mod vertex_fetch_tests {
-    use super::link_vertex_fetch;
-
-    fn code(words: &[u32]) -> Vec<u8> {
-        words.iter().flat_map(|w| w.to_le_bytes()).collect()
-    }
 }
 
 fn serialized(dir: &Path, host: HostGfx, recipe: &Recipe) -> Result<Vec<(u32, Vec<u8>, ShaderOptions)>, String> {
@@ -601,8 +614,7 @@ impl Draws<'_> {
             }
         }
         if spills {
-            user[0] = SPILL as u32;
-            user[1] = (SPILL >> 32) as u32;
+            card::address(&mut user, 0, SPILL);
         }
         let mut push = [0u32; 64];
         push[..32].copy_from_slice(&user);
@@ -619,15 +631,13 @@ impl Draws<'_> {
                 std::ptr::copy_nonoverlapping(table.as_ptr(), base, VERTEX_SLOTS);
                 std::ptr::copy_nonoverlapping(sizes.as_ptr(), base.add(VERTEX_SLOTS).cast::<u32>(), VERTEX_SLOTS);
             }
-            push[0] = VERTEX_TABLE as u32;
-            push[1] = (VERTEX_TABLE >> 32) as u32;
+            card::address(&mut push, 0, VERTEX_TABLE);
             push[2] = 0;
         }
         if recipe.stages.iter().any(|s| s == "as") {
             let lead = SPILL - 4 * AMPLIFICATION_LEAD;
             let at = pengvin_shader::spirv::AMPLIFICATION_TABLE as usize;
-            push[at] = lead as u32;
-            push[at + 1] = (lead >> 32) as u32;
+            card::address(&mut push, at, lead);
         }
         if recipe.quad_hidden != 0 {
             push[pengvin_shader::spirv::QUAD_HIDDEN as usize] = recipe.quad_hidden;
@@ -663,10 +673,7 @@ impl Draws<'_> {
                 self.runner.context().host().shader_facts.apply(&mut options.target);
                 options.target.native_mix_f16 = self.runner.context().host().native_mix_f16;
                 let compiled = translate_gfx10_to_spirv(&code, &options).map_err(|e| format!("our translation refused stage {stage:#x}: {e}"))?;
-                if let Ok(to) = std::env::var("CONSOLE_SPIRV") {
-                    let bytes: Vec<u8> = compiled.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    let _ = std::fs::write(Path::new(&to).join(format!("{name}.{stage:x}.spv")), bytes);
-                }
+                keep(&format!("{name}.{stage:x}.spv"), &spv::bytes(&compiled.words));
                 Ok((stage, options.wave64, compiled.words))
             })
             .collect::<Result<_, String>>()?;
@@ -710,14 +717,12 @@ impl Draws<'_> {
             Ok(both) => both,
             Err(why) => return (false, format!("NOT RUN: {why}")),
         };
-        if let Ok(to) = std::env::var("CONSOLE_SPIRV") {
-            for (side, targets) in [("ours", &ours), ("pc", &theirs)] {
-                for (k, bytes) in targets.iter().enumerate() {
-                    let _ = std::fs::write(Path::new(&to).join(format!("{name}.{side}.{k}.bin")), bytes);
-                }
+        for (side, targets) in [("ours", &ours), ("pc", &theirs)] {
+            for (k, bytes) in targets.iter().enumerate() {
+                keep(&format!("{name}.{side}.{k}.bin"), bytes);
             }
         }
-        let limit = std::env::var("CONSOLE_LINES").ok().and_then(|n| n.parse().ok()).unwrap_or(8);
+        let limit = shown();
         let mut lines = Vec::new();
         let (mut count, mut drawn, mut texels) = (0usize, 0usize, 0usize);
         let mut apart = Some(0u32);
@@ -792,14 +797,9 @@ impl Draws<'_> {
 fn interpreted(code: &[u8], options: &ShaderOptions, push: &[u32; 64]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
     let program = Program::new(code, options.wave64).map(|p| p.starting(options.float_mode).with_vgprs(options.vgprs)).map_err(|e| e.to_string())?;
     let io = ComputeIo { rsrc2: options.compute_rsrc2, threads: options.workgroup_size };
-    let mut shadow = Shadow::new(|addr: u64, out: &mut [u8]| {
-        let inside = (0..SLOTS.len() as u64).any(|k| addr >= BASE + k * SPAN && addr + out.len() as u64 <= BASE + k * SPAN + BYTES as u64)
-            || (addr >= TABLES && addr + out.len() as u64 <= TABLES + 8 * TABLE_BYTES as u64);
-        if inside {
-            unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
-        }
-        inside
-    });
+    let mut regions: Vec<(u64, u64)> = (0..SLOTS.len() as u64).map(|k| (BASE + k * SPAN, BYTES as u64)).collect();
+    regions.push((TABLES, 8 * TABLE_BYTES as u64));
+    let mut shadow = Shadow::new(card::mapped(&regions));
     let ran = dispatch::Dispatch::new(&program, &io, push).run(GROUPS, &mut shadow, 1 << 22);
     if let Some(stuck) = ran.stuck {
         return Err(format!("group {:?} wave {}: {}", stuck.group, stuck.wave, stuck.trap));
@@ -871,12 +871,10 @@ fn main() {
 
     let ctx = VkContext::global().expect("Vulkan");
     let host = ctx.host().generation().unwrap_or(HostGfx::Gfx12);
-    let runner = Runner::new(ctx).expect("harness runner");
-    runner.declare((4 << 20, 1 << 37)).expect("the driver maps memory at chosen addresses (VK_DRIVER_FILES of the patched Mesa)");
     let start: Vec<Vec<u8>> = (0..SLOTS.len()).map(fill).collect();
     let mut runs: Vec<(u64, Vec<u8>)> = start.iter().enumerate().map(|(k, bytes)| (BASE + k as u64 * SPAN, bytes.clone())).collect();
     runs.push((TABLES, vec![0; 9 * TABLE_BYTES]));
-    runner.place(&runs).expect("the buffers at their addresses");
+    let runner = card::identity(ctx, &runs).expect(card::MAPPED);
     let buffers: Vec<VkBufferAlloc> = (0..SLOTS.len()).map(|_| runner.bound_buffer(BYTES).expect("a buffer")).collect();
 
     let scene = dirs.iter().any(|d| d.join("draw.txt").exists()).then(|| Scene::new(ctx, &runner));
@@ -897,10 +895,7 @@ fn main() {
     for dir in &dirs {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         if let Some(scene) = scene.as_ref().filter(|_| dir.join("draw.txt").exists()) {
-            for (k, bytes) in start.iter().enumerate() {
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (BASE + k as u64 * SPAN) as *mut u8, BYTES) };
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffers[k].mapped, BYTES) };
-            }
+            restore(&start, &buffers);
             let (passed, verdict) = Draws { runner: &runner, host, scene, buffers: &buffers }.check(dir, &name);
             println!("{name}: {verdict}");
             match (passed, verdict.starts_with("NOT RUN")) {
@@ -923,16 +918,11 @@ fn main() {
         let lanes = if options.wave64 { 64 } else { 32 };
         let threads = options.workgroup_size.iter().product::<u32>();
 
-        for (k, bytes) in start.iter().enumerate() {
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (BASE + k as u64 * SPAN) as *mut u8, BYTES) };
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffers[k].mapped, BYTES) };
-        }
+        restore(&start, &buffers);
         let mut push = [0u32; 64];
         for (slot, at) in layout(dir) {
             if slot < SLOTS.len() && at + 1 < 32 {
-                let va = BASE + slot as u64 * SPAN;
-                push[at] = va as u32;
-                push[at + 1] = (va >> 32) as u32;
+                card::address(&mut push, at, BASE + slot as u64 * SPAN);
             }
         }
         let mut images = Vec::new();
@@ -1035,12 +1025,7 @@ fn main() {
         let reference = interpreted(&stage.code, &options, &push);
         let ours = translate_gfx10_to_spirv(&stage.code, &options)
             .map_err(|e| format!("our translation refused it: {e}"))
-            .inspect(|compiled| {
-                if let Ok(to) = std::env::var("CONSOLE_SPIRV") {
-                    let bytes: Vec<u8> = compiled.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    let _ = std::fs::write(Path::new(&to).join(format!("{name}.spv")), bytes);
-                }
-            })
+            .inspect(|compiled| keep(&format!("{name}.spv"), &spv::bytes(&compiled.words)))
             .and_then(|compiled| runner.pipeline(&compiled.words, options.wave64).map_err(|e| format!("our translation did not build: {e}")))
             .and_then(|pipeline| {
                 let ran = runner.dispatch_title(pipeline, &push, GROUPS).map_err(|e| format!("our translation did not run: {e}"));
@@ -1098,7 +1083,7 @@ fn main() {
                     continue;
                 }
                 count += 1;
-                if lines.len() < std::env::var("CONSOLE_LINES").ok().and_then(|n| n.parse().ok()).unwrap_or(8) {
+                if lines.len() < shown() {
                     lines.push(format!("  u{} word {i} (thread {}): ours {a:08x}, the PC compiler's {b:08x}", binding - 32, i as u32 % (threads * GROUPS.iter().product::<u32>()).max(1)));
                 }
             }
@@ -1125,7 +1110,7 @@ fn main() {
                     continue;
                 }
                 count += 1;
-                if lines.len() < std::env::var("CONSOLE_LINES").ok().and_then(|n| n.parse().ok()).unwrap_or(8) {
+                if lines.len() < shown() {
                     lines.push(format!("  u{register} image word {i}: ours {a:08x}, the PC compiler's {b:08x}"));
                 }
             }
@@ -1167,7 +1152,7 @@ fn main() {
                             ModelWord::Different => {}
                         }
                         count += 1;
-                        if lines.len() < std::env::var("CONSOLE_LINES").ok().and_then(|n| n.parse().ok()).unwrap_or(8) {
+                        if lines.len() < shown() {
                             lines.push(format!("  u{} word {i}: the interpreter {a:08x}, our translation on the card {b:08x}", binding - 32));
                         }
                     }

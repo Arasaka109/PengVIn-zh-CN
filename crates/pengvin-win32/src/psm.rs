@@ -5,6 +5,7 @@ use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use crate::winerror::ERROR_INVALID_PARAMETER;
 
 pub type Routine = unsafe extern "win64" fn(flag: u8, context: *mut c_void);
 
@@ -45,8 +46,6 @@ impl Drop for ExitDeferral {
         }
     }
 }
-
-const ERROR_INVALID_PARAMETER: u32 = 87;
 
 fn register(
     mut list: MutexGuard<'static, Vec<Registration>>,
@@ -382,50 +381,23 @@ fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) 
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "RegisterAppStateChangeNotification" => {
-            RegisterAppStateChangeNotification as *const () as usize
-        }
-        "UnregisterAppStateChangeNotification" => {
-            UnregisterAppStateChangeNotification as *const () as usize
-        }
-        "RegisterAppConstrainedChangeNotification" => {
-            RegisterAppConstrainedChangeNotification as *const () as usize
-        }
-        "UnregisterAppConstrainedChangeNotification" => {
-            UnregisterAppConstrainedChangeNotification as *const () as usize
-        }
-        _ => return None,
-    };
-    Some(addr)
+    resolve_exports! { name;
+        RegisterAppStateChangeNotification, UnregisterAppStateChangeNotification,
+        RegisterAppConstrainedChangeNotification, UnregisterAppConstrainedChangeNotification,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TempDir(std::path::PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fs::tests::TempDir;
 
     #[test]
     fn a_second_instance_on_one_data_folder_is_refused_until_the_first_is_gone() {
         // A child forked while the lock is held holds it on after `drop(first)`.
         let _alone = crate::forks::alone();
         let dir = TempDir::new("psm-lock");
-        let path = dir.0.join("instance.lock");
+        let path = dir.path().join("instance.lock");
         let first = lock_instance(&path).unwrap();
         let refused = lock_instance(&path).unwrap_err();
         assert!(matches!(&refused, Refused::Held(held) if *held == path), "{refused:?}");
@@ -439,8 +411,8 @@ mod tests {
         let _alone = crate::forks::alone();
         use std::os::fd::{AsRawFd, IntoRawFd};
         let dir = TempDir::new("psm-adopt");
-        let path = dir.0.join("instance.lock");
-        let other = dir.0.join("other.lock");
+        let path = dir.path().join("instance.lock");
+        let other = dir.path().join("other.lock");
         std::fs::write(&other, b"").unwrap();
         let held = lock_instance(&path).unwrap().into_raw_fd();
         assert!(adopt_instance_lock(held, &other).is_none(), "another file");

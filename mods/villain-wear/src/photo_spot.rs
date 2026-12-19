@@ -25,40 +25,13 @@
 //! VISE; the player's own value is put back unchanged either way).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use crate::photo_spot_logic as l;
 use crate::preview_copy::{handle_args, now_ms, player, H};
 use crate::vise_link::invoke;
 
-mod nat {
-    pub const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
-    pub const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
-    pub const SET_ENTITY_COORDS: u64 = 0xF9F5_FD94_F97B_C258;
-    pub const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
-    pub const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
-    pub const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
-    pub const REQUEST_COLLISION_AT_COORD: u64 = 0x9D5F_CC36_F5C8_DF0E;
-    pub const HAS_COLLISION_LOADED_AROUND_ENTITY: u64 = 0xAD46_30A3_414E_9FF6;
-    pub const GET_GROUND_Z_AND_NORMAL: u64 = 0x9CE6_1954_D5D6_3565;
-    pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
-    pub const IS_PED_ON_FOOT: u64 = 0x4C80_A64D_FE01_1982;
-    pub const GET_PLAYER_WANTED_LEVEL: u64 = 0xF674_0262_543A_CD06;
-    pub const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
-    pub const IS_SCREEN_FADED_OUT: u64 = 0x20D0_07B8_0AB8_D37F;
-    pub const IS_PLAYER_SWITCH_IN_PROGRESS: u64 = 0xAD68_86E2_12DF_34E0;
-    pub const GET_PLAYER_INDEX: u64 = 0x26A8_372B_B81C_7A4F;
-    pub const IS_PLAYER_CONTROL_ON: u64 = 0xBF30_72E0_CFFA_E89E;
-    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
-    pub const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
-    pub const IS_PED_FALLING: u64 = 0x0E3B_205C_046D_5EFD;
-    pub const IS_ENTITY_IN_AIR: u64 = 0xB68D_FF49_7791_C813;
-    pub const IS_ENTITY_IN_WATER: u64 = 0x53BB_98DC_221A_3EDA;
-    pub const GET_CURR_WEATHER_STATE: u64 = 0xCBD0_EB0D_F539_864D;
-    pub const SET_CURR_WEATHER_STATE: u64 = 0x5E21_92A2_05C1_C357;
-    pub const INITIATE_SCREEN_FADE_OUT: u64 = 0xF9D8_9F59_6FC8_A650;
-    pub const REVOKE_SCREEN_FADE_OUT: u64 = 0x4CEE_DCC2_4AA1_0604;
-}
+use crate::nat;
 
 /// `card_capture_session = on`.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -67,7 +40,6 @@ static WANT: AtomicBool = AtomicBool::new(false);
 static WANT_AT: AtomicU64 = AtomicU64::new(0);
 /// The UI's word is this old at most (the menu closed, the UI loop stopped: not wanted).
 const WANT_FRESH_MS: u64 = 500;
-static OWNER: AtomicBool = AtomicBool::new(false);
 /// The player and the copy stand at the spot, the world is held: the capture may run.
 static READY: AtomicBool = AtomicBool::new(false);
 static SET_REQ: AtomicBool = AtomicBool::new(false);
@@ -75,7 +47,6 @@ static SET_REQ: AtomicBool = AtomicBool::new(false);
 static MOVE_SEQ: AtomicU32 = AtomicU32::new(0);
 static NOTES: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 static SESSION: Mutex<Option<St>> = Mutex::new(None);
-static CFG_SPOT: OnceLock<l::Spot> = OnceLock::new();
 const FADE_ID_NAME: &str = "villain_wear_photo_session";
 
 struct St {
@@ -124,19 +95,12 @@ pub fn take_notes() -> Vec<(String, bool)> {
     NOTES.lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default()
 }
 
-/// Config `card_capture_ignore_input = on`: ignore owner menu input so unattended capture sessions don't abort (M03).
-static IGNORE_INPUT: AtomicBool = AtomicBool::new(false);
-
 /// Main thread at load (lib.rs, after `world_freeze::configure`).
 pub fn configure(cfg_text: &str) {
-    let ignore_in = crate::probe_logic::config_value(cfg_text, "card_capture_ignore_input")
-        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true"));
-    IGNORE_INPUT.store(ignore_in, Release);
     let (cfg, warnings) = l::Config::parse(cfg_text);
     for w in warnings {
         crate::log(&format!("photo_spot: {w}"));
     }
-    let _ = CFG_SPOT.set(cfg.spot);
     let file = match crate::read_beside(l::FILE, 4096) {
         None => None,
         Some(Err(e)) => {
@@ -176,15 +140,11 @@ pub fn hold() -> Option<&'static str> {
 }
 
 /// UI thread (card_capture::ui_tick, after the driver's step): whether the capture wants the session now (it waits
-/// for it or captures in it) and whether the owner touched the menu this tick.
-pub fn ui_side(want: bool, owner_input: bool) {
-    if !ON.load(Relaxed) {
-        return;
-    }
-    WANT.store(want, Relaxed);
-    WANT_AT.store(now_ms(), Relaxed);
-    if owner_input && !IGNORE_INPUT.load(Relaxed) {
-        OWNER.store(true, Relaxed);
+/// for it or captures in it).
+pub fn ui_side(want: bool) {
+    if ON.load(Relaxed) {
+        WANT.store(want, Relaxed);
+        WANT_AT.store(now_ms(), Relaxed);
     }
 }
 
@@ -242,7 +202,7 @@ fn checks(me: H) -> l::Checks {
         falling: b("IS_PED_FALLING", nat::IS_PED_FALLING, &h),
         in_air: b("IS_ENTITY_IN_AIR", nat::IS_ENTITY_IN_AIR, &h),
         in_water: b("IS_ENTITY_IN_WATER", nat::IS_ENTITY_IN_WATER, &h),
-        model_busy: crate::model_swap::BUSY.load(Relaxed),
+        model_busy: crate::model_swap::busy(),
     }
 }
 
@@ -330,24 +290,24 @@ fn save_file(f: l::SpotFile, ev: &'static str) {
     });
 }
 
-/// Runs a batch of actions; the first fault turns the session back (or, on the way back already, stops it).
 fn run(st: &mut St, me: H, now: u64, acts: Vec<l::Act>) {
-    for a in acts {
-        if let Err(f) = act(st, me, &a) {
-            return on_fault(st, me, now, format!("{}: {}", f.0, f.1));
+    let mut batch = acts.iter();
+    while let Some(a) = batch.next() {
+        if let Err(f) = act(st, me, a) {
+            let pending = if st.s.away() { &[][..] } else { batch.as_slice() };
+            return on_fault(st, me, now, f, pending);
         }
     }
 }
 
-/// A native faulted (an action or a read): the session turns back (on the way back already: it stops there).
-fn on_fault(st: &mut St, me: H, now: u64, what: String) {
-    let more = if st.s.disabled { st.s.abandon(now) } else { st.s.fault(now, &what) };
+fn on_fault(st: &mut St, me: H, now: u64, f: Fault, pending: &[l::Act]) {
+    let more = st.s.fault(now, &format!("{}: {}", f.0, f.1));
     READY.store(false, Release);
     crate::world_freeze::SESSION.store(false, Relaxed);
     crate::noon::SESSION.store(false, Relaxed);
     // the way back, best effort: each step on its own
-    for m in more {
-        if let Err(f) = act(st, me, &m) {
+    for m in pending.iter().chain(&more) {
+        if let Err(f) = act(st, me, m) {
             log("photo_session_fault", format!("{}: {} (on the way back)", f.0, f.1));
         }
     }
@@ -391,8 +351,7 @@ pub fn tick() {
         return;
     }
     let want = WANT.load(Relaxed) && now.saturating_sub(WANT_AT.load(Relaxed)) <= WANT_FRESH_MS;
-    let owner_input = OWNER.swap(false, Relaxed);
-    let mut i = l::In { now, want, owner_input, ..l::In::default() };
+    let mut i = l::In { now, want, ..l::In::default() };
     if st.s.needs_start(now, want) {
         i.start = Some(match l::refusal(&checks(me)) {
             Some(why) => Err(why),
@@ -400,10 +359,10 @@ pub fn tick() {
         });
     }
     if st.s.active() {
-        if let Some((x, y)) = st.s.probe_xy().filter(|_| st.s.wants_probe()) {
+        if let Some((x, y)) = st.s.probe_xy() {
             match ground_z(x, y) {
                 Ok(z) => i.probe = z,
-                Err(f) => return on_fault(st, me, now, format!("{}: {}", f.0, f.1)),
+                Err(f) => return on_fault(st, me, now, f, &[]),
             }
         }
         i.loaded = read_bool("HAS_COLLISION_LOADED_AROUND_ENTITY", nat::HAS_COLLISION_LOADED_AROUND_ENTITY, &handle_args(me)).unwrap_or(false);

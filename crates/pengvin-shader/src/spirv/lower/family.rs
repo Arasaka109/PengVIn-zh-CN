@@ -142,7 +142,7 @@ impl<'a> LoweringCtx<'a> {
             self.rq_cur_block = Some(block.id);
             if trace.mesh.is_some() && self.w64.plan.needs_lds_sync {
                 (self.w64_lds_written, self.w64_lds_read) =
-                    *self.w64_lds_in.get(block.id).ok_or_else(incompatible)?;
+                    *self.w64.lds_in.get(block.id).ok_or_else(incompatible)?;
             }
             self.b.boundary();
             for inst in &block.insts {
@@ -199,7 +199,7 @@ impl<'a> LoweringCtx<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let cond = self.eval_branch_cond(cond_op);
+                    let cond = self.eval_branch_cond(&cond_op);
                     let left = self.b.const_u32(taken as u32);
                     let right = self.b.const_u32(not_taken as u32);
                     (self.b.select(ty, cond, left, right), taken, not_taken)

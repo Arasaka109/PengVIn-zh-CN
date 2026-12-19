@@ -1,14 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use pengvin_shader::harness::corpus::stages;
+use pengvin_shader::harness::corpus::{psos, stages};
 use pengvin_shader::spirv::buffer_modes_census;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dump = args.iter().find(|a| !a.starts_with("--")).map_or_else(|| PathBuf::from("local/pso-dump"), PathBuf::from);
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&dump).expect("dump").flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
+    let dirs = psos(&dump).expect("dump");
     // stage -> (programs, accesses, OOB_SELECT known, stride known, both, raw view, programs with a raw view)
     let mut modes: BTreeMap<&'static str, [usize; 7]> = BTreeMap::new();
     for dir in &dirs {

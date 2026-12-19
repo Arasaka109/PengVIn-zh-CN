@@ -1,9 +1,8 @@
 use std::sync::OnceLock;
 
-use pengvin_core::diagnostics::gpu::{Budget, CardMemory, Execution, Operation, Owner, Title, mib};
+use pengvin_core::diagnostics::gpu::{Budget, CardMemory, Execution, Operation, Title, mib};
 
 use super::accounts::{self, BudgetSample};
-use crate::vk::directory::SlabTag;
 
 static ON_DEVICE_FAULT: OnceLock<fn(&Title)> = OnceLock::new();
 
@@ -70,20 +69,4 @@ pub(super) fn execution() -> Execution {
     };
     super::sync::progress(&mut execution);
     execution
-}
-
-pub(super) fn slab(tag: SlabTag) -> Owner {
-    match tag {
-        SlabTag::Directory => Owner::DirectorySlab,
-        SlabTag::PageMap => Owner::PageMapSlab,
-        SlabTag::PrivateWords => Owner::PrivateWordsSlab,
-    }
-}
-
-pub(super) fn block(tag: SlabTag) -> Owner {
-    match tag {
-        SlabTag::Directory => Owner::DirectoryBlock,
-        SlabTag::PageMap => Owner::PageMapBlock,
-        SlabTag::PrivateWords => Owner::PrivateWordsBlock,
-    }
 }

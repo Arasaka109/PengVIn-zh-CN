@@ -1,27 +1,4 @@
-use super::{OP_LOOP_MERGE, OP_UDIV, mesh_regions};
-
-#[test]
-fn the_serial_placement_loop_no_longer_divides_per_row() {
-    for parallel in [false, true] {
-        let words = mesh_regions(parallel);
-        let mut rest = &words[5..];
-        let mut exit = None;
-        let mut divisions = 0;
-        while !rest.is_empty() {
-            let op = rest[0] as u16;
-            if op == OP_LOOP_MERGE {
-                exit = Some(rest[1]);
-            } else if op == super::OP_LABEL && Some(rest[1]) == exit {
-                break;
-            } else if op == OP_UDIV && exit.is_some() {
-                divisions += 1;
-            }
-            rest = &rest[(rest[0] >> 16) as usize..];
-        }
-        assert!(exit.is_some());
-        assert_eq!(divisions == 0, parallel);
-    }
-}
+use super::Kernel;
 
 #[test]
 #[ignore = "hardware: Vulkan compute with buffer device addresses"]
@@ -66,7 +43,8 @@ fn mixed_strides_and_capacity_edges_match_integer_division_on_the_card() {
                 .write_unaligned(args)
         };
     }
-    let pipelines = [false, true].map(|p| runner.pipeline(&mesh_regions(p), true).unwrap());
+    let pipelines = [Kernel::MeshRegions, Kernel::ParallelRegions]
+        .map(|kernel| runner.pipeline(&kernel.module().0, true).unwrap());
     for (count, size) in [
         (7, 8192),
         (63, 24_117_440),

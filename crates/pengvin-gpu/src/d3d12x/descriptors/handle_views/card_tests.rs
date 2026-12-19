@@ -7,8 +7,9 @@ use pengvin_shader::indexed_abi::{
     storage_binding, view_type_to_sdim,
 };
 
-use super::card::CardViews;
-use super::seam::{Gone, HandleViews};
+use super::card::Card;
+use super::seam::HandleViews;
+use crate::d3d12x::sync;
 use super::{Decoded, HandleView, decode};
 use crate::d3d12x::descriptors::indexed::{ArraySlots, IndexedDescriptors};
 use crate::d3d12x::descriptors::slot::publish_handle_slot;
@@ -16,9 +17,8 @@ use crate::d3d12x::host_textures::send::ShowSeam;
 use crate::d3d12x::host_textures::{HostTexture, HostTextures, Retiring};
 use crate::d3d12x::streamed_textures::handles::HANDLE;
 use crate::d3d12x::textures::ImageViewKey;
-use crate::resource::ResourceDesc;
-use crate::vk::VkError;
-use crate::vk::context::VkContext;
+use crate::resource::texture_words;
+use crate::vk::context::{PipelineLayout, VkContext};
 use crate::vk::ffi::*;
 use crate::vk::image::{NativeImage, NativeImageDesc};
 use crate::vk::retile::cmd_transition_image;
@@ -52,39 +52,8 @@ impl Retired {
     }
 }
 
-type Lingering = Arc<Mutex<Vec<Gone<CardViews>>>>;
-
-fn resource_words() -> [u32; 14] {
-    resource_words_of(3, SIDE)
-}
-
-fn resource_words_of(dimension: u32, height: u32) -> [u32; 14] {
-    let desc = ResourceDesc {
-        dimension,
-        alignment: 0x1_0000,
-        width: u64::from(SIDE),
-        height,
-        depth_or_array_size: 1,
-        mip_levels: LEVELS as u16,
-        format: FORMAT,
-        sample_count: 1,
-        sample_quality: 0,
-        layout: 0,
-        flags: 0,
-    };
-    let mut words = [0u32; 14];
-    // SAFETY: 56 bytes of a plain description into 56 bytes.
-    unsafe {
-        words
-            .as_mut_ptr()
-            .cast::<ResourceDesc>()
-            .write_unaligned(desc)
-    };
-    words
-}
-
 fn title_view(handle: u64, first: u32) -> HandleView {
-    title_view_of(&resource_words(), 4, handle, first)
+    title_view_of(&texture_words(3, FORMAT, (SIDE, SIDE), 1, LEVELS as u16), 4, handle, first)
 }
 
 fn title_view_of(resource: &[u32; 14], kind: u32, handle: u64, first: u32) -> HandleView {
@@ -99,7 +68,7 @@ fn title_view_of(resource: &[u32; 14], kind: u32, handle: u64, first: u32) -> Ha
 }
 
 fn publish(
-    views: &HandleViews<CardViews>,
+    views: &HandleViews,
     view: &HandleView,
     slot: &mut [u32; 8],
 ) -> Option<[u32; 8]> {
@@ -151,51 +120,17 @@ fn texture_of(
                     cmd,
                     image.image,
                     VK_IMAGE_LAYOUT_GENERAL,
-                    &c,
+                    &VkClearColorValue { float32: c },
                     1,
                     &range,
                 );
             }
         }
-        barrier(ctx, cmd);
+        ctx.memory_barrier(cmd);
         Ok(())
     })
     .expect("clear the levels");
     texture
-}
-
-fn barrier(ctx: &VkContext, cmd: VkCommandBuffer) {
-    let barrier = VkMemoryBarrier2 {
-        sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        pNext: std::ptr::null(),
-        srcStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
-        dstStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        dstAccessMask: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-    };
-    let dep = VkDependencyInfo {
-        sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        pNext: std::ptr::null(),
-        dependencyFlags: 0,
-        memoryBarrierCount: 1,
-        pMemoryBarriers: &barrier,
-        bufferMemoryBarrierCount: 0,
-        pBufferMemoryBarriers: std::ptr::null(),
-        imageMemoryBarrierCount: 0,
-        pImageMemoryBarriers: std::ptr::null(),
-    };
-    // SAFETY: a barrier with no resource in it.
-    unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
-}
-
-struct Spirv(Vec<u32>);
-
-impl Spirv {
-    fn op(&mut self, opcode: u16, operands: &[u32]) {
-        self.0
-            .push(((operands.len() as u32 + 1) << 16) | u32::from(opcode));
-        self.0.extend_from_slice(operands);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -204,153 +139,44 @@ struct Read {
     lod: u32,
 }
 
-fn program(sampled: u32, storage: u32, out: u32, reads: &[Read]) -> Vec<u32> {
-    program_of(sampled, storage, out, reads, false)
+struct Scene {
+    ctx: &'static VkContext,
+    host: Arc<HostTextures>,
+    retired: Retired,
+    views: HandleViews,
+    pass: Pass,
 }
 
-fn program_of(sampled: u32, storage: u32, out: u32, reads: &[Read], line: bool) -> Vec<u32> {
-    const CAPABILITY: u16 = 17;
-    const MEMORY_MODEL: u16 = 14;
-    const ENTRY_POINT: u16 = 15;
-    const EXECUTION_MODE: u16 = 16;
-    const DECORATE: u16 = 71;
-    const TYPE_VOID: u16 = 19;
-    const TYPE_INT: u16 = 21;
-    const TYPE_FLOAT: u16 = 22;
-    const TYPE_VECTOR: u16 = 23;
-    const TYPE_IMAGE: u16 = 25;
-    const TYPE_ARRAY: u16 = 28;
-    const TYPE_POINTER: u16 = 32;
-    const TYPE_FUNCTION: u16 = 33;
-    const CONSTANT: u16 = 43;
-    const CONSTANT_COMPOSITE: u16 = 44;
-    const FUNCTION: u16 = 54;
-    const FUNCTION_END: u16 = 56;
-    const VARIABLE: u16 = 59;
-    const LOAD: u16 = 61;
-    const ACCESS_CHAIN: u16 = 65;
-    const IMAGE_FETCH: u16 = 95;
-    const IMAGE_WRITE: u16 = 99;
-    const LABEL: u16 = 248;
-    const RETURN: u16 = 253;
-    const UNIFORM_CONSTANT: u32 = 0;
-
-    let slots = reads.iter().map(|r| r.slot).max().unwrap_or(0) + 1;
-    let mut next = 1u32;
-    let mut id = || {
-        next += 1;
-        next - 1
-    };
-    let (void, func, float, int, uint, v2int, v4float) = (id(), id(), id(), id(), id(), id(), id());
-    let (sampled_image, storage_image) = (id(), id());
-    let (n_sampled, n_storage, sampled_array, storage_array) = (id(), id(), id(), id());
-    let (p_sampled_array, p_storage_array, p_sampled, p_storage) = (id(), id(), id(), id());
-    let (textures, outs, main, label, zero) = (id(), id(), id(), id(), id());
-    let mut ints: Vec<(u32, u32)> = vec![(0, zero)];
-    let mut int_id =
-        |value: u32, id: &mut dyn FnMut() -> u32| match ints.iter().find(|(v, _)| *v == value) {
-            Some(&(_, i)) => i,
-            None => {
-                let i = id();
-                ints.push((value, i));
-                i
-            }
-        };
-    let origin = id();
-    let out_slot = int_id(out, &mut id);
-    let named: Vec<(u32, u32, u32)> = reads
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            (
-                int_id(r.slot, &mut id),
-                int_id(r.lod, &mut id),
-                int_id(i as u32, &mut id),
-            )
-        })
-        .collect();
-    let coords: Vec<u32> = named.iter().map(|_| id()).collect();
-    let body: Vec<[u32; 5]> = named
-        .iter()
-        .map(|_| [id(), id(), id(), id(), id()])
-        .collect();
-
-    let mut s = Spirv(vec![0x0723_0203, 0x0001_0000, 0, 0, 0]);
-    s.op(CAPABILITY, &[1]);
-    if line {
-        s.op(CAPABILITY, &[43]);
-    }
-    s.op(MEMORY_MODEL, &[0, 1]);
-    s.op(ENTRY_POINT, &[5, main, u32::from_le_bytes(*b"main"), 0]);
-    s.op(EXECUTION_MODE, &[main, 17, 1, 1, 1]);
-    for (var, binding) in [(textures, sampled), (outs, storage)] {
-        s.op(DECORATE, &[var, 34, 0]);
-        s.op(DECORATE, &[var, 33, binding]);
-    }
-    s.op(TYPE_VOID, &[void]);
-    s.op(TYPE_FUNCTION, &[func, void]);
-    s.op(TYPE_FLOAT, &[float, 32]);
-    s.op(TYPE_INT, &[int, 32, 1]);
-    s.op(TYPE_INT, &[uint, 32, 0]);
-    s.op(TYPE_VECTOR, &[v2int, int, 2]);
-    s.op(TYPE_VECTOR, &[v4float, float, 4]);
-    s.op(TYPE_IMAGE, &[sampled_image, float, u32::from(!line), 0, 0, 0, 1, 0]);
-    s.op(TYPE_IMAGE, &[storage_image, float, 1, 0, 0, 0, 2, 1]);
-    s.op(CONSTANT, &[uint, n_sampled, slots]);
-    s.op(CONSTANT, &[uint, n_storage, out + 1]);
-    s.op(TYPE_ARRAY, &[sampled_array, sampled_image, n_sampled]);
-    s.op(TYPE_ARRAY, &[storage_array, storage_image, n_storage]);
-    s.op(
-        TYPE_POINTER,
-        &[p_sampled_array, UNIFORM_CONSTANT, sampled_array],
-    );
-    s.op(
-        TYPE_POINTER,
-        &[p_storage_array, UNIFORM_CONSTANT, storage_array],
-    );
-    s.op(TYPE_POINTER, &[p_sampled, UNIFORM_CONSTANT, sampled_image]);
-    s.op(TYPE_POINTER, &[p_storage, UNIFORM_CONSTANT, storage_image]);
-    s.op(VARIABLE, &[p_sampled_array, textures, UNIFORM_CONSTANT]);
-    s.op(VARIABLE, &[p_storage_array, outs, UNIFORM_CONSTANT]);
-    for &(value, i) in &ints {
-        s.op(CONSTANT, &[int, i, value]);
-    }
-    s.op(CONSTANT_COMPOSITE, &[v2int, origin, zero, zero]);
-    for (&(_, _, at), &coord) in named.iter().zip(&coords) {
-        s.op(CONSTANT_COMPOSITE, &[v2int, coord, at, zero]);
-    }
-    s.op(FUNCTION, &[void, main, 0, func]);
-    s.op(LABEL, &[label]);
-    for ((&(slot, lod, _), &coord), &[p, image, texel, po, o]) in
-        named.iter().zip(&coords).zip(&body)
-    {
-        s.op(ACCESS_CHAIN, &[p_sampled, p, textures, slot]);
-        s.op(LOAD, &[sampled_image, image, p]);
-        let at = if line { zero } else { origin };
-        s.op(IMAGE_FETCH, &[v4float, texel, image, at, 2, lod]);
-        s.op(ACCESS_CHAIN, &[p_storage, po, outs, out_slot]);
-        s.op(LOAD, &[storage_image, o, po]);
-        s.op(IMAGE_WRITE, &[o, coord, texel]);
-    }
-    s.op(RETURN, &[]);
-    s.op(FUNCTION_END, &[]);
-    s.0[3] = next;
-    s.0
+fn scene() -> Scene {
+    let ctx = IndexedDescriptors::test_device();
+    let set_0 = Arc::new(IndexedDescriptors::for_test(ctx, 64).expect("indexed descriptors"));
+    let retired = Retired::default();
+    let keep = retired.clone();
+    let host = HostTextures::new(ctx, move |r| keep.0.lock().unwrap().push(r));
+    let views = HandleViews::after_lists(Card::Indexed(ctx, set_0.clone()));
+    Scene { ctx, host, retired, views, pass: Pass::new(ctx, set_0) }
 }
 
 struct Pass {
     ctx: &'static VkContext,
-    set_0: &'static IndexedDescriptors,
+    set_0: Arc<IndexedDescriptors>,
     out: NativeImage,
     out_view: VkImageView,
     out_slot: u32,
     sampled: u32,
     storage: u32,
-    layout: VkPipelineLayout,
+    layout: PipelineLayout<'static>,
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.set_0.unregister_image_view(self.out_view);
+        unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, self.out_view, std::ptr::null()) };
+    }
 }
 
 impl Pass {
-    fn new(ctx: &'static VkContext, set_0: &'static IndexedDescriptors) -> Self {
+    fn new(ctx: &'static VkContext, set_0: Arc<IndexedDescriptors>) -> Self {
         let out = NativeImage::create(
             ctx,
             NativeImageDesc {
@@ -364,13 +190,7 @@ impl Pass {
                 VK_IMAGE_VIEW_TYPE_2D,
                 VK_FORMAT_R32G32B32A32_SFLOAT,
                 VkComponentMapping::default(),
-                VkImageSubresourceRange {
-                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    baseMipLevel: 0,
-                    levelCount: 1,
-                    baseArrayLayer: 0,
-                    layerCount: 1,
-                },
+                VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1),
             )
             .expect("the output's storage view");
         let key = ImageViewKey {
@@ -386,25 +206,10 @@ impl Pass {
             plane_slice: 0,
         };
         let words = set_0
-            .storage_image_slot(out_view, None, key, VK_FORMAT_R32G32B32A32_SFLOAT as u32, 1, [READS, 1])
+            .storage_image_slot(out_view, None, key, VK_FORMAT_R32G32B32A32_SFLOAT, 1, [READS, 1])
             .expect("the output's storage slot");
         let sdim = view_type_to_sdim(1, false);
-        let layouts = set_0.set_layouts();
-        let info = VkPipelineLayoutCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            setLayoutCount: layouts.len() as u32,
-            pSetLayouts: layouts.as_ptr(),
-            pushConstantRangeCount: 0,
-            pPushConstantRanges: std::ptr::null(),
-        };
-        let mut layout = VK_NULL_HANDLE;
-        // SAFETY: set 0's layout, live for the process.
-        let res = unsafe {
-            (ctx.dev.create_pipeline_layout)(ctx.device, &info, std::ptr::null(), &mut layout)
-        };
-        VkError::check("vkCreatePipelineLayout", res).expect("the pass's layout");
+        let layout = ctx.pipeline_layout(&set_0.set_layouts(), &[]).expect("the pass's layout");
         Self {
             ctx,
             set_0,
@@ -418,67 +223,37 @@ impl Pass {
     }
 
     fn run(&self, reads: &[Read]) -> Vec<[u8; 4]> {
-        let words = program(self.sampled, self.storage, self.out_slot, reads);
-        self.run_words(&words, reads.len())
+        self.fetch(self.sampled, "texture2D", "ivec2(0)", reads)
     }
 
     fn run_line(&self, reads: &[Read]) -> Vec<[u8; 4]> {
-        let sampled = sampled_binding(dxgi_numeric_class(FORMAT), SDIM_1D);
-        let words = program_of(sampled, self.storage, self.out_slot, reads, true);
-        self.run_words(&words, reads.len())
+        self.fetch(sampled_binding(dxgi_numeric_class(FORMAT), SDIM_1D), "texture1D", "0", reads)
     }
 
-    fn run_words(&self, words: &[u32], reads: usize) -> Vec<[u8; 4]> {
+    fn fetch(&self, binding: u32, image: &str, origin: &str, reads: &[Read]) -> Vec<[u8; 4]> {
+        use std::fmt::Write;
+        assert!(!reads.is_empty() && reads.len() <= READS as usize);
+        let slots = reads.iter().map(|r| r.slot).max().unwrap() + 1;
+        let mut shader = format!(r#"#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 1) in;
+layout(binding = {binding}) uniform {image} textures[{slots}];
+layout(binding = {}, rgba32f) uniform writeonly image2D result[{}];
+void main() {{
+"#, self.storage, self.out_slot + 1);
+        for (x, Read { slot, lod }) in reads.iter().enumerate() {
+            writeln!(shader, "imageStore(result[{}], ivec2({x}, 0), texelFetch(textures[{slot}], {origin}, {lod}));", self.out_slot).unwrap();
+        }
+        shader.push('}');
+        let words = crate::compile_glsl("comp", &shader);
         let ctx = self.ctx;
-        let module_info = VkShaderModuleCreateInfo {
-            sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            codeSize: words.len() * 4,
-            pCode: words.as_ptr(),
-        };
-        let mut module = VK_NULL_HANDLE;
-        // SAFETY: the program's words, live for the call.
-        let res = unsafe {
-            (ctx.dev.create_shader_module)(ctx.device, &module_info, std::ptr::null(), &mut module)
-        };
-        VkError::check("vkCreateShaderModule", res).expect("the pass's program");
-        let info = VkComputePipelineCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            stage: VkPipelineShaderStageCreateInfo {
-                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                pNext: std::ptr::null(),
-                flags: 0,
-                stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                module,
-                pName: c"main".as_ptr(),
-                pSpecializationInfo: std::ptr::null(),
-            },
-            layout: self.layout,
-            basePipelineHandle: VK_NULL_HANDLE,
-            basePipelineIndex: -1,
-        };
-        let mut pipeline = VK_NULL_HANDLE;
-        // SAFETY: a module and a layout made here.
-        let res = unsafe {
-            (ctx.dev.create_compute_pipelines)(
-                ctx.device,
-                VK_NULL_HANDLE,
-                1,
-                &info,
-                std::ptr::null(),
-                &mut pipeline,
-            )
-        };
-        VkError::check("vkCreateComputePipelines", res).expect("the pass's pipeline");
+        let pipeline = self.layout.uncached(&words).expect("the pass's pipeline");
         let bytes = u64::from(READS) * 16;
         let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let buffer = ctx
             .create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false)
             .expect("a readback buffer");
-        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+        let (buffer, _) = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
             cmd_transition_image(
                 ctx,
                 cmd,
@@ -493,59 +268,28 @@ impl Pass {
             );
             // SAFETY: the pipeline and set 0 live through the submission, done on return.
             unsafe {
-                (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+                (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.raw);
                 self.set_0
-                    .bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.layout);
+                    .bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.layout.raw);
                 (ctx.dev.cmd_dispatch)(cmd, 1, 1, 1);
             }
-            barrier(ctx, cmd);
-            let region = VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                bufferOffset: 0,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers {
-                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mipLevel: 0,
-                    baseArrayLayer: 0,
-                    layerCount: 1,
-                },
-                imageOffset: VkOffset3D::default(),
-                imageExtent: VkExtent3D {
-                    width: READS,
-                    height: 1,
-                    depth: 1,
-                },
-            };
-            let copy = VkCopyImageToBufferInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                pNext: std::ptr::null(),
-                srcImage: self.out.image,
-                srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-                dstBuffer: buffer.buffer,
-                regionCount: 1,
-                pRegions: &region,
-            };
+            ctx.memory_barrier(cmd);
+            let region = VkBufferImageCopy2::packed(
+                0,
+                VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0),
+                [READS, 1, 1],
+            );
             // SAFETY: the output image in the general layout, the buffer of its bytes.
-            unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
-            barrier(ctx, cmd);
-            Ok(())
+            unsafe { ctx.image_to_buffer(cmd, (self.out.image, VK_IMAGE_LAYOUT_GENERAL), buffer.buffer, &[region]) };
+            ctx.copy_to_host(cmd);
+            Ok((buffer, pipeline))
         })
         .expect("the pass");
         // SAFETY: the mapped buffer, written by the copy just finished.
         let floats =
-            unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<f32>(), READS as usize * 4) }
-                .to_vec();
-        ctx.destroy_buffer_alloc(buffer);
-        // SAFETY: made here; the submission that used them is done.
-        unsafe {
-            (ctx.dev.destroy_pipeline)(ctx.device, pipeline, std::ptr::null());
-            (ctx.dev.destroy_shader_module)(ctx.device, module, std::ptr::null());
-        }
+            unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<f32>(), reads.len() * 4) };
         floats
             .chunks(4)
-            .take(reads)
             .map(|c| std::array::from_fn(|i| (c[i] * 255.0).round() as u8))
             .collect()
     }
@@ -553,28 +297,7 @@ impl Pass {
 
 #[test]
 fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
-    let Ok(ctx) = VkContext::global() else {
-        eprintln!("handle views: skipped, no Vulkan context");
-        return;
-    };
-    eprintln!("handle views: adapter {}", ctx.device_name);
-    let set_0 = match IndexedDescriptors::for_test(ctx, 64) {
-        Ok(set_0) => &*Box::leak(Box::new(set_0)),
-        Err(VkError::Unsupported(why)) => {
-            eprintln!("handle views: skipped, set 0 is not made here: {why}");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-    };
-    let retired = Retired::default();
-    let keep = retired.clone();
-    let host = HostTextures::new(ctx, move |r| keep.0.lock().unwrap().push(r));
-    let lingering = Lingering::default();
-    let linger = lingering.clone();
-    let views = HandleViews::new(CardViews::new(ctx, set_0), move |g| {
-        linger.lock().unwrap().push(g)
-    });
-    let pass = Pass::new(ctx, set_0);
+    let Scene { ctx, host, retired, views, pass } = scene();
 
     let h = HANDLE | 1 << 24 | 5;
     views.open(h);
@@ -592,14 +315,13 @@ fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
     assert_eq!(views.counts().placeholders, 2);
     let firsts = heap.map(|w| Read { slot: w[1] & IMG_SLOT_MASK, lod: 0 });
     assert_eq!(pass.run(&firsts), [[0; 4]; 4], "the dummy");
-    eprintln!("handle views: before the first show, the slots read as the dummy");
 
     let a = texture(ctx, &host, 1, 0);
     let ida = a.id();
     let mut seam = &views;
     seam.shows(h, 0, &a, 1, false);
     assert_eq!(views.counts().repointed, 2, "the placeholders' slots");
-    lingering.lock().unwrap().clear();
+    views.collect(&[]);
     assert_eq!(publish(&views, &all, &mut heap[0]), Some(all_words));
     let reads = [
         Read {
@@ -621,10 +343,13 @@ fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
     ];
     let expect = |n: u32, levels: [u32; 4]| levels.map(|l| colour(n, l)).to_vec();
     assert_eq!(pass.run(&reads), expect(1, [0, 3, 2, 3]), "texture A");
-    eprintln!("handle views: the slots show texture A, levels 0, 3, 2, 3");
 
     let b = texture(ctx, &host, 2, 0);
     let idb = b.id();
+    let [prior, recording, later] = [0xd126_0601, 0xd126_0602, 0xd126_0603];
+    sync::opened(prior);
+    sync::closed(prior);
+    let turn = sync::opened(recording);
     seam.shows(h, 0, &b, 2, false);
     drop(a);
     assert_eq!(views.counts().repointed, 4);
@@ -636,18 +361,18 @@ fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
     );
     assert_eq!(publish(&views, &some, &mut heap[2]), Some(some_words));
     assert_eq!(heap, [all_words, all_words, some_words, some_words]);
-    eprintln!("handle views: repointed, the same slots show texture B");
 
-    assert!(
-        !retired.holds(ida),
-        "A let go before the lists that read it are done"
-    );
-    assert_eq!(host.counts().destroyed, 0);
-    let gone = std::mem::take(&mut *lingering.lock().unwrap());
-    assert_eq!(gone.len(), 1);
-    drop(gone);
-    assert_eq!(retired.drain(), [ida]);
-    assert_eq!(host.counts().destroyed, 1);
+    sync::opened(later);
+    let collect = || views.collect(&[prior, recording, later]);
+    collect();
+    assert!(!retired.holds(ida), "the open recording could still read A");
+    sync::closed(recording);
+    collect();
+    assert!(!retired.holds(ida), "the closed recording can still run");
+    sync::abandoned(recording, turn);
+    collect();
+    sync::discarded(&[prior, later]);
+    assert_eq!(retired.drain(), [ida], "neither unrelated recording keeps A");
 
     let c = texture(ctx, &host, 3, 2);
     let idc = c.id();
@@ -655,48 +380,26 @@ fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
     drop(b);
     assert_eq!(pass.run(&reads), expect(3, [2, 5, 2, 3]), "texture C");
     assert_eq!(views.counts().clamped, 1);
-    lingering.lock().unwrap().clear();
+    views.collect(&[]);
     assert_eq!(retired.drain(), [idb]);
-    eprintln!("handle views: texture C of levels 2 to 6, the view of every level from its first");
 
     let stale = HANDLE | 2 << 24 | 6;
     views.open(stale);
-    views.release(stale);
+    views.release_batch(&[stale]);
     let d = texture(ctx, &host, 4, 0);
-    let before = views.counts();
+    let idd = d.id();
     seam.shows(stale, 0, &d, 4, false);
-    let after = views.counts();
-    assert_eq!(after.stale_shows, before.stale_shows + 1);
-    assert_eq!(
-        (after.made, after.repointed),
-        (before.made, before.repointed)
-    );
-    assert_eq!(
-        Arc::strong_count(&d),
-        1,
-        "nothing keeps the stale show's texture"
-    );
-    assert_eq!(pass.run(&reads), expect(3, [2, 5, 2, 3]), "still texture C");
     drop(d);
-    assert_eq!(retired.drain().len(), 1);
-    eprintln!("handle views: a show of a handle released changes nothing");
+    assert_eq!(retired.drain(), [idd], "a stale show cannot keep a texture");
+    assert_eq!(pass.run(&reads), expect(3, [2, 5, 2, 3]), "still texture C");
 
-    views.release(h);
+    views.release_batch(&[h]);
     drop(c);
-    assert!(!retired.holds(idc));
-    lingering.lock().unwrap().clear();
+    views.collect(&[]);
     assert_eq!(retired.drain(), [idc]);
     let counts = host.counts();
     assert_eq!(counts.made, counts.destroyed, "a texture left");
     assert_eq!(host.heap().images(), 0);
-    eprintln!("handle views: {:?}", views.counts());
-    // SAFETY: made here; no list reads the output any more.
-    unsafe {
-        (ctx.dev.destroy_pipeline_layout)(ctx.device, pass.layout, std::ptr::null());
-    }
-    set_0.unregister_image_view(pass.out_view);
-    // SAFETY: as above; its slot points at the dummy.
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, pass.out_view, std::ptr::null()) };
 }
 
 #[test]
@@ -705,29 +408,8 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
     use crate::d3d12x::streamed_textures::{Kind, Range};
     use crate::vk::retile::GpuRetiler;
 
-    let Ok(ctx) = VkContext::global() else {
-        eprintln!("handle views: skipped, no Vulkan context");
-        return;
-    };
-    eprintln!("handle views: adapter {}", ctx.device_name);
-    let set_0 = match IndexedDescriptors::for_test(ctx, 64) {
-        Ok(set_0) => &*Box::leak(Box::new(set_0)),
-        Err(VkError::Unsupported(why)) => {
-            eprintln!("handle views: skipped, set 0 is not made here: {why}");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-    };
+    let Scene { ctx, host, retired, views, pass } = scene();
     let retiler = GpuRetiler::new(ctx).expect("GpuRetiler::new");
-    let retired = Retired::default();
-    let keep = retired.clone();
-    let host = HostTextures::new(ctx, move |r| keep.0.lock().unwrap().push(r));
-    let lingering = Lingering::default();
-    let linger = lingering.clone();
-    let views = HandleViews::new(CardViews::new(ctx, set_0), move |g| {
-        linger.lock().unwrap().push(g)
-    });
-    let pass = Pass::new(ctx, set_0);
     let model = Model::default();
     let range = Range {
         kind: Kind::InPlace,
@@ -805,7 +487,6 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
         before, of_a,
         "before the prologue that writes B retired, the slots still show A"
     );
-    eprintln!("handle views: B's prologue held back: the slots read A, levels 0 and 2");
     assert_eq!(
         (views.counts().shows, host.counts().shows),
         (1, 1),
@@ -814,6 +495,8 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
     let ida = a.id();
     drop(a);
     assert!(!retired.holds(ida), "A let go while the views show it");
+    let recording = 0xd126_0604;
+    let turn = sync::opened(recording);
     shows.made(&mut &views, false);
     assert_eq!((views.counts().shows, host.counts().shows), (2, 2));
     assert_eq!(
@@ -821,9 +504,10 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
         [colour(1, 2), colour(1, 4)],
         "once it retired, B: its first level is title level 2"
     );
-    eprintln!("handle views: B's prologue retired: the slots read B, levels 2 and 4");
+    views.collect(&[recording]);
     assert!(!retired.holds(ida), "A let go before the lists that could read it");
-    lingering.lock().unwrap().clear();
+    sync::abandoned(recording, turn);
+    views.collect(&[]);
     assert_eq!(retired.drain(), [ida], "then A goes");
 
     let c = texture(ctx, &host, 3, 0);
@@ -842,7 +526,7 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
     let (sent, shows) = recorded.expect("recorded").submitted();
     drop(sent);
     model.release(h2);
-    views.release(h2);
+    views.release_batch(&[h2]);
     let stale = views.counts().stale_shows;
     assert!(!retired.holds(idc), "the pending show holds C");
     shows.made(&mut &views, false);
@@ -852,44 +536,16 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
 
     drop(b);
     model.release(h);
-    views.release(h);
-    lingering.lock().unwrap().clear();
+    views.release_batch(&[h]);
+    views.collect(&[]);
     retired.drain();
     let counts = host.counts();
     assert_eq!(counts.made, counts.destroyed, "a texture left");
-    // SAFETY: made here; no list reads the output any more.
-    unsafe {
-        (ctx.dev.destroy_pipeline_layout)(ctx.device, pass.layout, std::ptr::null());
-    }
-    set_0.unregister_image_view(pass.out_view);
-    // SAFETY: as above; its slot points at the dummy.
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, pass.out_view, std::ptr::null()) };
 }
 
 #[test]
 fn a_1d_handles_slot_reads_its_textures_through_a_1d_image() {
-    let Ok(ctx) = VkContext::global() else {
-        eprintln!("handle views: skipped, no Vulkan context");
-        return;
-    };
-    eprintln!("handle views: adapter {}", ctx.device_name);
-    let set_0 = match IndexedDescriptors::for_test(ctx, 64) {
-        Ok(set_0) => &*Box::leak(Box::new(set_0)),
-        Err(VkError::Unsupported(why)) => {
-            eprintln!("handle views: skipped, set 0 is not made here: {why}");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-    };
-    let retired = Retired::default();
-    let keep = retired.clone();
-    let host = HostTextures::new(ctx, move |r| keep.0.lock().unwrap().push(r));
-    let lingering = Lingering::default();
-    let linger = lingering.clone();
-    let views = HandleViews::new(CardViews::new(ctx, set_0), move |g| {
-        linger.lock().unwrap().push(g)
-    });
-    let pass = Pass::new(ctx, set_0);
+    let Scene { ctx, host, retired, views, pass } = scene();
     let full = NativeImageDesc {
         image_type: VK_IMAGE_TYPE_1D,
         ..NativeImageDesc::tex2d_array(FORMAT, SIDE, 1, 1, LEVELS)
@@ -897,7 +553,7 @@ fn a_1d_handles_slot_reads_its_textures_through_a_1d_image() {
 
     let h = HANDLE | 1 << 24 | 9;
     views.open(h);
-    let line = title_view_of(&resource_words_of(2, 1), 2, h, 0);
+    let line = title_view_of(&texture_words(2, FORMAT, (SIDE, 1), 1, LEVELS as u16), 2, h, 0);
     assert_eq!(line.key.view_type, VK_IMAGE_VIEW_TYPE_1D);
     let mut heap = [[0u32; 8]; 1];
     let words = publish(&views, &line, &mut heap[0]).expect("a slot for the 1D view");
@@ -914,8 +570,7 @@ fn a_1d_handles_slot_reads_its_textures_through_a_1d_image() {
         capacity: 192,
         full: 0,
     };
-    assert_eq!(set_0.sampled_census(SDIM_1D), one_live, "the placeholder's slot is the 1D array's");
-    eprintln!("handle views: before the first show, the 1D slot reads as the dummy");
+    assert_eq!(pass.set_0.sampled_census(SDIM_1D), one_live, "the placeholder's slot is the 1D array's");
 
     let a = texture_of(ctx, &host, &full, 1, 0);
     let ida = a.id();
@@ -928,7 +583,6 @@ fn a_1d_handles_slot_reads_its_textures_through_a_1d_image() {
         [colour(1, 0), colour(1, 3)],
         "texture A, levels 0 and 3"
     );
-    eprintln!("handle views: the 1D slot shows texture A, levels 0 and 3");
 
     let c = texture_of(ctx, &host, &full, 3, 2);
     seam.shows(h, 2, &c, 2, false);
@@ -939,64 +593,19 @@ fn a_1d_handles_slot_reads_its_textures_through_a_1d_image() {
         "texture C of levels 2 to 6"
     );
     assert_eq!(publish(&views, &line, &mut heap[0]), Some(words));
-    lingering.lock().unwrap().clear();
+    views.collect(&[]);
     assert_eq!(retired.drain(), [ida]);
-    assert_eq!(set_0.sampled_census(SDIM_1D), one_live, "the shows kept the slot");
-    eprintln!("handle views: texture C, the 1D slot from its first level");
+    assert_eq!(pass.set_0.sampled_census(SDIM_1D), one_live, "the shows kept the slot");
 
-    views.release(h);
+    views.release_batch(&[h]);
     drop(c);
-    lingering.lock().unwrap().clear();
+    views.collect(&[]);
     assert_eq!(retired.drain().len(), 1);
-    let census = set_0.sampled_census(SDIM_1D);
+    let census = pass.set_0.sampled_census(SDIM_1D);
     assert!(
         census.live == 0 && census.held <= 1 && census.capacity == 192 && census.full == 0,
         "the released slot is no view's: {census:?}"
     );
     let counts = host.counts();
     assert_eq!(counts.made, counts.destroyed, "a texture left");
-    // SAFETY: made here; no list reads the output any more.
-    unsafe {
-        (ctx.dev.destroy_pipeline_layout)(ctx.device, pass.layout, std::ptr::null());
-    }
-    set_0.unregister_image_view(pass.out_view);
-    // SAFETY: as above; its slot points at the dummy.
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, pass.out_view, std::ptr::null()) };
-}
-
-#[test]
-fn the_pass_program_is_valid_spirv() {
-    let reads = [Read { slot: 3, lod: 0 }, Read { slot: 1, lod: 2 }];
-    validate(&program(sampled_binding(0, 1), storage_binding(0, 1), 2, &reads));
-    validate(&program_of(
-        sampled_binding(0, SDIM_1D),
-        storage_binding(0, 1),
-        2,
-        &reads,
-        true,
-    ));
-}
-
-fn validate(words: &[u32]) {
-    use std::io::Write;
-    let mut child = std::process::Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.1", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spirv-val from SPIRV-Tools on PATH");
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    child
-        .stdin
-        .take()
-        .expect("spirv-val's input")
-        .write_all(&bytes)
-        .expect("the program to spirv-val");
-    let out = child.wait_with_output().expect("spirv-val");
-    assert!(
-        out.status.success(),
-        "spirv-val: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 }

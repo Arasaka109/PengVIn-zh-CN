@@ -1,4 +1,5 @@
-use super::{CallSite, Check, Checks, Function};
+use super::{Entries, checks};
+use super::{CallSite, Check, Function};
 
 /// The title's pool-2 GPU heap (`mem_pool2_allocator` `0x1471c2808`, and the ray-tracing
 /// sub-heap `gfx_pool2_subheap` `0x148420808`, both of vtable `0x1461883a0`), for
@@ -29,32 +30,14 @@ pub struct Words {
     pub slots: [(usize, &'static [u8; 8]); 5],
 }
 
-impl Checks for Slot2 {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        let Self {
-            alloc_low,
-            free,
-            get_size,
-            largest_free,
-            alloc_high,
-            vtable,
-            heap_call,
-            pipeline_cache_call,
-        } = self;
-        alloc_low.push(group, "alloc_low", out);
-        free.push(group, "free", out);
-        get_size.push(group, "get_size", out);
-        largest_free.push(group, "largest_free", out);
-        alloc_high.push(group, "alloc_high", out);
-        for (slot, bytes) in vtable.slots {
-            out.push(Check {
-                group,
-                entry: format!("vtable[{slot}]"),
-                rva: vtable.rva + 8 * slot,
-                expect: bytes,
-            });
+impl Entries for Words {
+    fn entries(&self, group: &'static str, name: &str, out: &mut Vec<Check>) {
+        for (slot, bytes) in self.slots {
+            (self.rva + 8 * slot, bytes as &[u8]).entries(group, &format!("{name}[{slot}]"), out);
         }
-        heap_call.push(group, "heap_call", out);
-        pipeline_cache_call.push(group, "pipeline_cache_call", out);
     }
 }
+
+checks! { Slot2 {
+    alloc_low, free, get_size, largest_free, alloc_high, vtable, heap_call, pipeline_cache_call,
+} }

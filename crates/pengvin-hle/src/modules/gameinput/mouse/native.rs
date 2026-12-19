@@ -54,8 +54,8 @@ fn buttons(pointer: &Pointer) -> u8 {
 
 fn layout_keys(state: &mut Capture, keyboard_mouse: bool) {
     let mut down = window::keys_down();
-    if pengvin_loader::mods::is_active() {
-        down.retain(|&vk| !pengvin_loader::mods::captures(vk));
+    if pengvin_runtime::mods::is_active() {
+        down.retain(|&vk| !pengvin_runtime::mods::captures(vk));
     }
     let now = KEYS
         .iter()
@@ -167,7 +167,7 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         return None;
     }
     let wheel = window::take_wheel();
-    let mod_cursor = pengvin_loader::mods::is_active() && pengvin_loader::mods::cursor_visible();
+    let mod_cursor = pengvin_runtime::mods::is_active() && pengvin_runtime::mods::cursor_visible();
     let settings = crate::settings::settings();
     if !allow_look(state, settings.keyboard_mouse || settings.mouse_capture, mod_cursor) {
         return None;
@@ -178,8 +178,8 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         release(state, "focus lost");
         return None;
     };
-    if pengvin_loader::mods::is_active() {
-        pengvin_loader::mods::set_pointer_abs(
+    if pengvin_runtime::mods::is_active() {
+        pengvin_runtime::mods::set_pointer_abs(
             pointer.x as f32,
             pointer.y as f32,
             pointer.width as f32,
@@ -215,11 +215,11 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         wheel_arrow(state, &pointer, now);
     }
     let (dx, dy) = motion(state, &pointer);
-    let suppressed = !settings.keyboard_mouse || pengvin_loader::mods::mouse_suppressed();
-    let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Relaxed)
-        && pengvin_loader::keyboard_events::IN_MENU.load(Relaxed)
-        && !pengvin_loader::keyboard_events::IN_MAP.load(Relaxed)
-        && !in_wheel() && !state.wheel_free && !suppressed && !super::menu_mouse_step();
+    let suppressed = !settings.keyboard_mouse
+        || (pengvin_runtime::mods::is_active() && pengvin_runtime::mods::mouse_suppressed());
+    let route = rico::keyboard_events::capture();
+    let preview = route.preview && route.menu && !route.map && !route.wheel
+        && !state.wheel_free && !suppressed && !super::menu_mouse_step();
     if preview != state.motion.preview.is_some() {
         state.motion = Motion { preview: preview.then(super::Preview::default), ..Motion::default() };
     }
@@ -230,7 +230,7 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         if !suppressed {
             let (dx, dy) = (dx as f32, dy as f32);
             state.motion.add(if preview { 0.0 } else { dx }, dy, now, true);
-            if in_wheel() && pengvin_loader::rico_enabled() {
+            if route.wheel && rico::enabled() {
                 let (_, half_w, half_h) = wheel_units(pointer.width as f32, pointer.height as f32);
                 let per = 1.0 / WHEEL_COUNTS_PER_HEIGHT;
                 state.wheel_ptr = (
@@ -260,7 +260,7 @@ fn wheel_hint_ready(first: &mut Option<Instant>, now: Instant, confirmed: bool) 
 
 fn wheel_arrow(state: &mut Capture, pointer: &Pointer, now: Instant) {
     // Not over the radio menu: the mouse picks nothing there.
-    let on = in_wheel() && pengvin_loader::rico_enabled() && !pengvin_loader::keyboard_events::radio_wheel_open();
+    let on = in_wheel() && rico::enabled() && !rico::keyboard_events::radio_wheel_open();
     if !on {
         if state.wheel_hint.take().is_some() || state.wheel_free {
             if state.wheel_free {
@@ -282,7 +282,7 @@ fn wheel_arrow(state: &mut Capture, pointer: &Pointer, now: Instant) {
         if !window::set_cursor_position_hint(hint.0, hint.1) {
             return;
         }
-        let confirmed = pengvin_loader::keyboard_events::wheel_cursor_ready();
+        let confirmed = rico::keyboard_events::wheel_cursor_ready();
         if wheel_hint_ready(&mut state.wheel_hint, now, confirmed)
             && window::set_pointer_confined(true)
         {
@@ -313,10 +313,10 @@ pub(in crate::modules::gameinput) fn read(keys: &[KeyState]) -> PadState {
     let Some(held) = held else {
         return pc_keyboard(keys, driving);
     };
-    if pengvin_loader::mods::is_active() {
+    if pengvin_runtime::mods::is_active() {
         let raw = std::mem::take(&mut state.raw_delta);
         let wheel = std::mem::take(&mut state.wheel);
-        if pengvin_loader::mods::mouse(held, raw, wheel) || pengvin_loader::mods::mouse_suppressed() {
+        if pengvin_runtime::mods::mouse(held, raw, wheel) || pengvin_runtime::mods::mouse_suppressed() {
             return pc_keyboard(keys, driving);
         }
     }
@@ -353,7 +353,7 @@ pub(in crate::modules::gameinput) fn sample_for_frame(base: PadState) -> PadStat
         return base;
     }
     if !crate::settings::settings().keyboard_mouse
-        || (pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed())
+        || (pengvin_runtime::mods::is_active() && pengvin_runtime::mods::mouse_suppressed())
     {
         return base;
     }
@@ -363,7 +363,7 @@ pub(in crate::modules::gameinput) fn sample_for_frame(base: PadState) -> PadStat
 pub(in crate::modules::gameinput) fn wheel_pointer_stick(entering: bool) -> (f32, f32) {
     let mut state = lock(&CAPTURE);
     if entering {
-        state.wheel_ptr = pengvin_loader::keyboard_events::wheel_start_slot()
+        state.wheel_ptr = rico::keyboard_events::wheel_start_slot()
             .and_then(|k| super::WHEEL_SLOTS.get(k))
             .map(|(x, y)| (x + super::WHEEL_MIDDLE.0, y + super::WHEEL_MIDDLE.1))
             .unwrap_or_default();

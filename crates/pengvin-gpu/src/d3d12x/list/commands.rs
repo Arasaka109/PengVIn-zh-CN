@@ -2,12 +2,12 @@ use super::deferred::{self, DrawCall};
 use super::{AllocatorPool, CommandList, allocator, list};
 use crate::d3d12x::backend::{
     self, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-    VK_SHADER_STAGE_ALL, VkCommandBuffer, VkDeviceAddressRange, VkQueryPool,
+    VkCommandBuffer, VkDeviceAddressRange, VkQueryPool,
     VkStridedDeviceAddressRange,
 };
 use crate::d3d12x::barriers;
 use crate::d3d12x::kernels::{self, Kernel};
-use crate::d3d12x::marks::{self, InternalSite};
+use crate::d3d12x::marks::InternalSite;
 use crate::object::This;
 use crate::um::to_gpu_va;
 use crate::vk::ffi::VkUmWaitTagRADV;
@@ -119,21 +119,15 @@ impl Streams {
     }
 
     fn place(&self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
-        let table = to_gpu_va(self.table);
-        let push = [table as u32, (table >> 32) as u32, self.rows, self.size];
-        if bind_kernel(cmd, Kernel::MeshRegions, bytes_of(&push)) {
-            let mark = marks::begin_internal(cmd, InternalSite::BatchRecords);
-            unsafe { (vk.fns.cmd_dispatch)(cmd, 1, 1, 1) };
-            marks::end(cmd, mark);
-        }
+        let [low, high] = super::halves(to_gpu_va(self.table));
+        let push = [low, high, self.rows, self.size];
+        run_kernel(vk, cmd, Kernel::MeshRegions, bytes_of(&push), InternalSite::BatchRecords, 1);
     }
 
     /// Runs every draw's mesh program, each into its own part of the stream, so nothing orders one after another.
     fn run(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
         vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
-        let push = |first: u32, words: &[u32]| unsafe {
-            (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 4 * first, 4 * words.len() as u32, words.as_ptr().cast());
-        };
+        let push = |first: u32, words: &[u32]| super::push_words(vk, cmd, 4 * first, words);
         self.encode(
             vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
             to_gpu_va,
@@ -174,8 +168,7 @@ impl Streams {
             }
             for row in draw.rows.clone() {
                 let va = self.records + kernels::STREAM_RECORD * u64::from(row);
-                let base = to_gpu_va(va + kernels::STREAM_RECORD - 4);
-                let pair = [base as u32, (base >> 32) as u32];
+                let pair = super::halves(to_gpu_va(va + kernels::STREAM_RECORD - 4));
                 if compact {
                     // Keep the last dispatched address, including carries into its high word.
                     draw.words[STREAM_BASE as usize..][..2].copy_from_slice(&pair);
@@ -392,25 +385,37 @@ impl super::CommandAllocator {
     }
 }
 
-fn bind_kernel(cmd: VkCommandBuffer, kernel: Kernel, args: &[u8]) -> bool {
-    let Some(vk) = backend::get() else {
-        return false;
-    };
+fn bind_kernel(vk: &backend::VkBackend, cmd: VkCommandBuffer, kernel: Kernel, args: &[u8]) -> bool {
     let Some(bound) = kernels::bound(kernel) else {
         return false;
     };
     bound.bind(vk, cmd);
-    unsafe {
-        (vk.fns.cmd_push_constants)(
-            cmd,
-            vk.pipeline_layout,
-            VK_SHADER_STAGE_ALL,
-            0,
-            args.len() as u32,
-            args.as_ptr().cast(),
-        );
-    }
+    super::push_words(vk, cmd, 0, args);
     true
+}
+
+fn run_kernel(vk: &backend::VkBackend, cmd: VkCommandBuffer, kernel: Kernel, args: &[u8], site: InternalSite, groups: u32) -> bool {
+    if !bind_kernel(vk, cmd, kernel, args) {
+        return false;
+    }
+    super::marked(cmd, site, || unsafe { (vk.ctx.dev.cmd_dispatch)(cmd, groups, 1, 1) });
+    true
+}
+
+fn begin_vk_query(cmd: VkCommandBuffer, (pool, index): Slot, flags: u32) -> bool {
+    let Some(vk) = backend::get() else {
+        return false;
+    };
+    unsafe { (vk.fns.cmd_begin_query)(cmd, pool, index, flags) };
+    true
+}
+
+fn end_vk_query(cmd: VkCommandBuffer, open: Option<Slot>) {
+    if let Some((pool, index)) = open
+        && let Some(vk) = backend::get()
+    {
+        unsafe { (vk.fns.cmd_end_query)(cmd, pool, index) };
+    }
 }
 
 pub(super) fn begin_predicate(cmd: VkCommandBuffer, at: u64) -> bool {
@@ -422,10 +427,10 @@ pub(super) fn begin_predicate(cmd: VkCommandBuffer, at: u64) -> bool {
     };
     crate::um::reach("a predicate", at, 4);
     let info = backend::VkConditionalRenderingBeginInfo2 {
-        s_type: backend::VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_2_EXT,
-        p_next: std::ptr::null(),
+        sType: backend::VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_2_EXT,
+        pNext: std::ptr::null(),
         range: VkDeviceAddressRange { address: to_gpu_va(at), size: 4 },
-        address_flags: backend::TITLE_ADDRESS,
+        addressFlags: backend::TITLE_ADDRESS,
         flags: 0,
     };
     unsafe { begin(cmd, &info) };
@@ -443,10 +448,7 @@ pub(super) fn sync_packed4(
     let Some(vk) = backend::get() else {
         return false;
     };
-    let (width, height) = (
-        (image.width >> att.mip).max(1),
-        (image.height >> att.mip).max(1),
-    );
+    let backend::VkExtent3D { width, height, .. } = super::mip_extent(&image, att.mip);
     let layers = att.layer_count.max(1);
     let texels = u64::from(width) * u64::from(height) * u64::from(layers);
     if texels.next_multiple_of(2) * 4 > p.packed_at {
@@ -456,23 +458,8 @@ pub(super) fn sync_packed4(
         return false;
     }
     let pairs = texels.div_ceil(2) as u32;
-    let region = |buffer_offset: u64| backend::VkBufferImageCopy {
-        buffer_offset,
-        buffer_row_length: 0,
-        buffer_image_height: 0,
-        image_subresource: backend::VkImageSubresourceLayers {
-            aspect_mask: backend::VK_IMAGE_ASPECT_COLOR_BIT,
-            mip_level: att.mip,
-            base_array_layer: att.first_layer,
-            layer_count: layers,
-        },
-        image_offset: backend::VkOffset3D { x: 0, y: 0, z: 0 },
-        image_extent: backend::VkExtent3D {
-            width,
-            height,
-            depth: 1,
-        },
-    };
+    let level = att.level(backend::VK_IMAGE_ASPECT_COLOR_BIT);
+    let region = |at| backend::VkBufferImageCopy2::packed(at, level, [width, height, 1]);
     let (from, to, read_at, write_at, kernel) = if to_proxy {
         (image.image, p.proxy.image, p.packed_at, 0, Kernel::Unpack4)
     } else {
@@ -485,20 +472,16 @@ pub(super) fn sync_packed4(
         pairs,
         pad: 0,
     };
-    if !bind_kernel(cmd, kernel, bytes_of(&args)) {
+    if !bind_kernel(vk, cmd, kernel, bytes_of(&args)) {
         return false;
     }
     let general = backend::VK_IMAGE_LAYOUT_GENERAL;
     crate::d3d12x::sync::memory_barrier(cmd);
-    let read = region(read_at);
-    unsafe { (vk.fns.cmd_copy_image_to_buffer)(cmd, from, general, p.scratch, 1, &read) };
+    unsafe { vk.ctx.image_to_buffer(cmd, (from, general), p.scratch, &[region(read_at)]) };
     crate::d3d12x::sync::memory_barrier(cmd);
-    let mark = marks::begin_internal(cmd, InternalSite::SyncPacked4);
-    unsafe { (vk.fns.cmd_dispatch)(cmd, pairs.div_ceil(64), 1, 1) };
-    marks::end(cmd, mark);
+    super::marked(cmd, InternalSite::SyncPacked4, || unsafe { (vk.ctx.dev.cmd_dispatch)(cmd, pairs.div_ceil(64), 1, 1) });
     crate::d3d12x::sync::memory_barrier(cmd);
-    let write = region(write_at);
-    unsafe { (vk.fns.cmd_copy_buffer_to_image)(cmd, p.scratch, to, general, 1, &write) };
+    unsafe { vk.ctx.buffer_to_image(cmd, p.scratch, (to, general), &[region(write_at)]) };
     crate::d3d12x::sync::memory_barrier(cmd);
     true
 }
@@ -523,11 +506,9 @@ impl CommandList {
         let Some((slot, flags)) = self.reserve_occlusion() else {
             return;
         };
-        let Some(vk) = backend::get() else {
-            return;
-        };
-        unsafe { (vk.fns.cmd_begin_query)(self.cmd, slot.0, slot.1, flags) };
-        self.queries.occlusion_open = Some(slot);
+        if begin_vk_query(self.cmd, slot, flags) {
+            self.queries.occlusion_open = Some(slot);
+        }
     }
 
     pub(super) fn reserve_occlusion(&mut self) -> Option<(Slot, u32)> {
@@ -554,11 +535,7 @@ impl CommandList {
     }
 
     fn close_occlusion(&mut self) {
-        if let Some((pool, index)) = self.queries.occlusion_open.take()
-            && let Some(vk) = backend::get()
-        {
-            unsafe { (vk.fns.cmd_end_query)(self.cmd, pool, index) };
-        }
+        end_vk_query(self.cmd, self.queries.occlusion_open.take());
     }
 
     fn open_statistics(&mut self) {
@@ -568,19 +545,13 @@ impl CommandList {
         let Some(slot) = self.reserve_statistics() else {
             return;
         };
-        let Some(vk) = backend::get() else {
-            return;
-        };
-        unsafe { (vk.fns.cmd_begin_query)(self.cmd, slot.0, slot.1, 0) };
-        self.queries.statistics_open = Some(slot);
+        if begin_vk_query(self.cmd, slot, 0) {
+            self.queries.statistics_open = Some(slot);
+        }
     }
 
     fn close_statistics(&mut self) {
-        if let Some((pool, index)) = self.queries.statistics_open.take()
-            && let Some(vk) = backend::get()
-        {
-            unsafe { (vk.fns.cmd_end_query)(self.cmd, pool, index) };
-        }
+        end_vk_query(self.cmd, self.queries.statistics_open.take());
     }
 
     fn open_predicate(&mut self) {
@@ -646,7 +617,7 @@ impl CommandList {
             let out = self.alloc_list_upload(super::Writer::Gpu, 12 * pengvin_shader::spirv::MATERIAL_DRAW_COUNT as usize, 16);
             return (out != 0).then_some(MeshGrid { first, pairs: 0, out });
         }
-        kernels::mesh_grids(false, false)?;
+        kernels::bound(Kernel::MeshGrid)?;
         let pairs = self.alloc_list_upload(super::Writer::Cpu, 16 * pengvin_shader::spirv::MESH_ROW_COUNT as usize, 16);
         if pairs == 0 {
             return None;
@@ -693,7 +664,7 @@ impl CommandList {
         batch.records.drain(grid.first + 1..end);
         batch.grids = true;
         let ends = to_gpu_va(grid.out + 16);
-        (grid.out, Some([ends as u32, (ends >> 32) as u32]))
+        (grid.out, Some(super::halves(ends)))
     }
 
     pub(super) fn counting_statistics(&self) -> bool {
@@ -893,11 +864,8 @@ impl CommandList {
             entries: entries.len() as u32,
             pad: 0,
         };
-        if bind_kernel(self.cmd, Kernel::GatherQueries, bytes_of(&args)) {
-            let mark = marks::begin_internal(self.cmd, InternalSite::GatherQueries);
-            unsafe { (vk.fns.cmd_dispatch)(self.cmd, (entries.len() as u32).div_ceil(64), 1, 1) };
-            marks::end(self.cmd, mark);
-        }
+        let groups = (entries.len() as u32).div_ceil(64);
+        run_kernel(vk, self.cmd, Kernel::GatherQueries, bytes_of(&args), InternalSite::GatherQueries, groups);
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -927,7 +895,7 @@ impl CommandList {
             warn_once!("ResolveQueryData of a query type without a counter (timestamps) copies zeros");
         }
         self.gather_queries();
-        self.copy_into(dst, src, stride * u64::from(n));
+        self.copy_memory(dst, src, stride * u64::from(n));
         if self.cmd != 0 {
             self.readback.value_written(dst, stride * u64::from(n));
         }
@@ -964,12 +932,9 @@ impl CommandList {
             render_if_zero: u32::from(op != 0),
             pad: 0,
         };
-        if !bind_kernel(self.cmd, Kernel::Predicate, bytes_of(&args)) {
+        if !run_kernel(vk, self.cmd, Kernel::Predicate, bytes_of(&args), InternalSite::Predicate, 1) {
             return;
         }
-        let mark = marks::begin_internal(self.cmd, InternalSite::Predicate);
-        unsafe { (vk.fns.cmd_dispatch)(self.cmd, 1, 1, 1) };
-        marks::end(self.cmd, mark);
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1071,7 +1036,7 @@ impl CommandList {
         } else {
             barriers::before_records(cmd, &mut batch.dirty);
         }
-        for run in batch.records.chunk_by(|a, b| a.kernel as usize == b.kernel as usize) {
+        for run in batch.records.chunk_by(|a, b| a.kernel == b.kernel) {
             let grids = batch.grids && matches!(run[0].kernel, Kernel::MeshRecords);
             if !self.run_tabled(cmd, vk, run, grids) {
                 run_each(cmd, vk, run, grids);
@@ -1110,19 +1075,14 @@ impl CommandList {
         let parallel = if grids && compact && vk.host_gfx == pengvin_shader::HostGfx::Gfx10_3
             && run.iter().any(|r| r.mesh_args().grid_rows != 0)
         {
-            kernels::parallel_mesh_grids(vk)
+            kernels::bound(Kernel::ParallelGrids)
         } else {
             None
         };
         let packed = parallel.is_some() || run.len() > 1 && compact;
         let bound = parallel.or_else(|| {
-            if grids {
-                kernels::mesh_grids(true, packed)
-            } else if packed {
-                kernels::packed_records(first.kernel)
-            } else {
-                kernels::bound_tabled(first.kernel)
-            }
+            let kernel = if grids { Kernel::MeshGrid } else { first.kernel };
+            kernels::bound(kernel.tabled(packed)?)
         });
         let Some(kernel) = bound else {
             return false;
@@ -1147,13 +1107,10 @@ impl CommandList {
             } else {
                 (max.div_ceil(64), n, 0)
             };
-            let push = [at as u32, (at >> 32) as u32, n, shift];
-            unsafe {
-                (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 0, if packed { 16 } else { 8 }, push.as_ptr().cast());
-            }
-            let mark = marks::begin_internal(cmd, InternalSite::TabledRecords);
-            unsafe { (vk.fns.cmd_dispatch)(cmd, x, y, 1) };
-            marks::end(cmd, mark);
+            let [low, high] = super::halves(at);
+            let push = [low, high, n, shift];
+            super::push_words(vk, cmd, 0, &push[..if packed { 4 } else { 2 }]);
+            super::marked(cmd, InternalSite::TabledRecords, || unsafe { (vk.ctx.dev.cmd_dispatch)(cmd, x, y, 1) });
         }
         true
     }
@@ -1166,12 +1123,9 @@ impl CommandList {
         self.pause_rendering();
         self.quiesce();
         barriers::before_records(self.cmd, &mut self.dirty_stages);
-        if !bind_kernel(self.cmd, kernel, args) {
+        if !run_kernel(vk, self.cmd, kernel, args, InternalSite::RecordsHere, max.div_ceil(64)) {
             return false;
         }
-        let mark = marks::begin_internal(self.cmd, InternalSite::RecordsHere);
-        unsafe { (vk.fns.cmd_dispatch)(self.cmd, max.div_ceil(64), 1, 1) };
-        marks::end(self.cmd, mark);
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1183,46 +1137,38 @@ impl CommandList {
         true
     }
 
-    pub(super) fn dispatch_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, kind: Records) -> Option<u64> {
+    fn record_rows<A>(
+        &mut self,
+        (kernel, kind): (Kernel, Records),
+        (bytes, align): (usize, usize),
+        max: u32,
+        args: impl FnOnce(u64, u64) -> A,
+    ) -> Option<u64> {
         let stats = stats_block(kind);
-        let out = self.alloc_list_upload(super::Writer::Gpu, 12 * max as usize, 16);
+        let out = self.alloc_list_upload(super::Writer::Gpu, bytes, align);
         if out == 0 || stats == 0 {
             return None;
         }
-        let args = kernels::RecordArgs { source: to_gpu_va(va), destination: to_gpu_va(out), count: to_gpu_va(count_va), stats: to_gpu_va(stats), stride, max, words: 3, pad: 0 };
-        self.run_records(Kernel::DispatchRecords, bytes_of(&args), max)
-            .then_some(out)
+        let args = args(to_gpu_va(out), to_gpu_va(stats));
+        self.run_records(kernel, bytes_of(&args), max).then_some(out)
+    }
+
+    pub(super) fn dispatch_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, kind: Records) -> Option<u64> {
+        let args = record_args(va, count_va, stride, max, 3);
+        self.record_rows((Kernel::DispatchRecords, kind), (12 * max as usize, 16), max, args)
     }
 
     pub(super) fn draw_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, words: u32) -> Option<u64> {
-        let stats = stats_block(if words == 4 { Records::Draw } else { Records::Indexed });
-        let out = self.alloc_list_upload(super::Writer::Gpu, kernels::DRAW_RECORD as usize * max as usize, 16);
-        if out == 0 || stats == 0 {
-            return None;
-        }
-        let args = kernels::RecordArgs { source: to_gpu_va(va), destination: to_gpu_va(out), count: to_gpu_va(count_va), stats: to_gpu_va(stats), stride, max, words, pad: 0 };
-        self.run_records(Kernel::DrawRecords, bytes_of(&args), max)
-            .then_some(out)
+        let kind = if words == 4 { Records::Draw } else { Records::Indexed };
+        let bytes = kernels::DRAW_RECORD as usize * max as usize;
+        self.record_rows((Kernel::DrawRecords, kind), (bytes, 16), max, record_args(va, count_va, stride, max, words))
     }
 
     pub(super) fn stream_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, capacity: u32, vertices: u32) -> Option<u64> {
-        let stats = stats_block(Records::Mesh);
         let records = max.checked_mul(kernels::MESH_GROUPS.div_ceil(capacity))?;
-        let out = self.gpu_output(records as usize * kernels::STREAM_RECORD as usize);
-        if out == 0 || stats == 0 {
-            return None;
-        }
-        let args = kernels::RecordArgs {
-            source: to_gpu_va(va),
-            destination: to_gpu_va(out),
-            count: to_gpu_va(count_va),
-            stats: to_gpu_va(stats),
-            stride,
-            max,
-            words: capacity | (vertices << 16),
-            pad: 0,
-        };
-        self.run_records(Kernel::MeshStreams, bytes_of(&args), max).then_some(out)
+        let bytes = records as usize * kernels::STREAM_RECORD as usize;
+        let args = record_args(va, count_va, stride, max, capacity | (vertices << 16));
+        self.record_rows((Kernel::MeshStreams, Records::Mesh), (bytes, 256), max, args)
     }
 
     /// Adds a mesh draw to the batch, its program run ahead of the pass with the batch's other work: where its draw
@@ -1307,23 +1253,29 @@ impl CommandList {
     }
 
     pub(super) fn mesh_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64) -> Option<u64> {
-        let stats = stats_block(Records::Mesh);
-        let out = self.alloc_list_upload(super::Writer::Gpu, 12 * max as usize, 16);
-        if out == 0 || stats == 0 {
-            return None;
-        }
-        let args = kernels::MeshArgs {
+        self.record_rows((Kernel::MeshRecords, Records::Mesh), (12 * max as usize, 16), max, |destination, stats| kernels::MeshArgs {
             source: to_gpu_va(va),
-            destination: to_gpu_va(out),
+            destination,
             count: to_gpu_va(count_va),
-            stats: to_gpu_va(stats),
+            stats,
             stride,
             max,
             most: kernels::MESH_GROUPS,
             grid_rows: 0,
-        };
-        self.run_records(Kernel::MeshRecords, bytes_of(&args), max)
-            .then_some(out)
+        })
+    }
+}
+
+fn record_args(va: u64, count_va: u64, stride: u32, max: u32, words: u32) -> impl FnOnce(u64, u64) -> kernels::RecordArgs {
+    move |destination, stats| kernels::RecordArgs {
+        source: to_gpu_va(va),
+        destination,
+        count: to_gpu_va(count_va),
+        stats,
+        stride,
+        max,
+        words,
+        pad: 0,
     }
 }
 
@@ -1475,18 +1427,14 @@ const fn can_wait_memory_on_card(provider: crate::vk::host::ProviderFacts, wide:
 }
 
 fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], grids: bool) {
-    let bound = if grids { kernels::mesh_grids(false, false) } else { run.first().and_then(|r| kernels::bound(r.kernel)) };
+    let bound = if grids { kernels::bound(Kernel::MeshGrid) } else { run.first().and_then(|r| kernels::bound(r.kernel)) };
     let Some(kernel) = bound else {
         return;
     };
     kernel.bind(vk, cmd);
     for r in run {
-        unsafe {
-            (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 0, kernels::RECORD_ROW as u32, r.args.as_ptr().cast());
-        }
-        let mark = marks::begin_internal(cmd, InternalSite::BatchRecords);
-        unsafe { (vk.fns.cmd_dispatch)(cmd, r.max.div_ceil(64), 1, 1) };
-        marks::end(cmd, mark);
+        super::push_words(vk, cmd, 0, &r.args);
+        super::marked(cmd, InternalSite::BatchRecords, || unsafe { (vk.ctx.dev.cmd_dispatch)(cmd, r.max.div_ceil(64), 1, 1) });
     }
 }
 
@@ -1644,8 +1592,11 @@ unsafe fn record_clock_query(
 ) {
     // SAFETY: caller guarantees `cmd` is recording outside a render pass and `(pool, slot)` is owned by `cmd`.
     unsafe { (vk.ctx.dev.cmd_reset_query_pool)(cmd, pool, slot, 1) };
-    let wrote = vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, slot);
-    debug_assert!(wrote, "supports_clock_query verified vkCmdWriteTimestamp2");
+    vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, slot);
+    copy_clocks(vk, cmd, &[PendingClock { pool, slot, address }], address_flags);
+}
+
+fn copy_clocks(vk: &backend::VkBackend, cmd: VkCommandBuffer, pending: &[PendingClock], address_flags: u32) {
     barriers::emit(
         cmd,
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -1653,22 +1604,32 @@ unsafe fn record_clock_query(
         backend::VK_PIPELINE_STAGE_2_COPY_BIT,
         backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
     );
-    let range = VkStridedDeviceAddressRange {
-        address,
-        size: 8,
-        stride: 8,
-    };
-    // SAFETY: caller guarantees `address` is 8-byte aligned and valid for an 8-byte transfer write.
-    unsafe {
-        (vk.fns.cmd_copy_query_results)(
-            cmd,
-            pool,
-            slot,
-            1,
-            &range,
-            address_flags,
-            backend::VK_QUERY_RESULT_64_BIT | backend::VK_QUERY_RESULT_WAIT_BIT,
-        );
+    for (idx, entry) in pending.iter().enumerate() {
+        if pending[..idx].iter().any(|prev| prev.address == entry.address) {
+            barriers::emit(
+                cmd,
+                backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            );
+        }
+        let range = VkStridedDeviceAddressRange {
+            address: entry.address,
+            size: 8,
+            stride: 8,
+        };
+        unsafe {
+            (vk.fns.cmd_copy_query_results)(
+                cmd,
+                entry.pool,
+                entry.slot,
+                1,
+                &range,
+                address_flags,
+                backend::VK_QUERY_RESULT_64_BIT | backend::VK_QUERY_RESULT_WAIT_BIT,
+            );
+        }
     }
     barriers::emit(
         cmd,
@@ -1697,48 +1658,7 @@ unsafe fn flush_clock_queries(
     if pending.is_empty() {
         return;
     }
-    barriers::emit(
-        cmd,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-        backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-        backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-    );
-    for (idx, entry) in pending.iter().enumerate() {
-        if pending[..idx].iter().any(|prev| prev.address == entry.address) {
-            barriers::emit(
-                cmd,
-                backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-                backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-                backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            );
-        }
-        let range = VkStridedDeviceAddressRange {
-            address: entry.address,
-            size: 8,
-            stride: 8,
-        };
-        // SAFETY: caller guarantees `entry.address` is 8-byte aligned and valid for an 8-byte transfer write.
-        unsafe {
-            (vk.fns.cmd_copy_query_results)(
-                cmd,
-                entry.pool,
-                entry.slot,
-                1,
-                &range,
-                address_flags,
-                backend::VK_QUERY_RESULT_64_BIT | backend::VK_QUERY_RESULT_WAIT_BIT,
-            );
-        }
-    }
-    barriers::emit(
-        cmd,
-        backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-        backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-    );
+    copy_clocks(vk, cmd, pending, address_flags);
     for (pool, first, count) in coalesce_query_resets(pending) {
         // SAFETY: `cmd` is outside a render pass; `vkCmdResetQueryPool` establishes an implicit
         // execution dependency after the preceding copies and before any replay's timestamp writes.
@@ -1806,7 +1726,7 @@ impl CommandList {
             let address = to_gpu_va(dst);
             match allocator(self.allocator).and_then(|a| a.family()) {
                 Some(family) => (
-                    vk.supports_clock_query(family) && crate::d3d12x::sync::clocks_available(),
+                    vk.supports_clock_query(family),
                     address,
                     false,
                 ),
@@ -1822,13 +1742,12 @@ impl CommandList {
                     // Record the timestamp inside the active dynamic render pass without splitting
                     // it. `acquire_clock_pool` host-resets every pool before first execution, and
                     // `close_pass` copies the result out and resets the slot on the GPU timeline.
-                    let wrote = vk.write_timestamp(
+                    vk.write_timestamp(
                         self.cmd,
                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                         pool,
                         slot,
                     );
-                    debug_assert!(wrote, "supports_clock_query verified vkCmdWriteTimestamp2");
                     self.queries.pending_clocks.push(PendingClock {
                         pool,
                         slot,
@@ -1962,7 +1881,6 @@ mod clock_query_tests {
     #[test]
     #[ignore = "hardware: Vulkan GPU with VK_KHR_device_address_commands and timestamps"]
     fn clock_query_writes_64bit_timestamps_matching_query_pool_results() {
-        use crate::vk::context::VkBufferAlloc;
         use crate::vk::ffi::{
             VK_ACCESS_2_HOST_READ_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -1973,14 +1891,6 @@ mod clock_query_tests {
         impl Drop for PoolGuard {
             fn drop(&mut self) {
                 self.0.destroy_query_pool(self.1);
-            }
-        }
-        struct BufGuard(&'static backend::VkBackend, Option<VkBufferAlloc>);
-        impl Drop for BufGuard {
-            fn drop(&mut self) {
-                if let Some(buf) = self.1.take() {
-                    self.0.ctx.destroy_buffer_alloc(buf);
-                }
             }
         }
 
@@ -1996,20 +1906,12 @@ mod clock_query_tests {
                 .expect("timestamp query pool"),
         );
         let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let slots = BufGuard(
-            vk,
-            Some(
-                vk.ctx
-                    .create_buffer(
-                        32,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        host,
-                        true,
-                    )
-                    .expect("slots buffer"),
-            ),
-        );
-        let slots_buf = slots.1.as_ref().unwrap();
+        let slots_buf = vk.ctx.create_buffer(
+            32,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            host,
+            true,
+        ).expect("slots buffer");
 
         const SENTINEL: u64 = 0xabab_abab_abab_abab;
         // SAFETY: `slots_buf` is 32 bytes of host-visible coherent memory.
@@ -2050,7 +1952,6 @@ mod clock_query_tests {
     #[test]
     #[ignore = "hardware: Vulkan GPU with VK_KHR_device_address_commands and timestamps"]
     fn in_pass_clock_query_writes_timestamps_and_replays_without_splitting_pass() {
-        use crate::vk::context::VkBufferAlloc;
         use crate::vk::ffi::{
             VK_ACCESS_2_HOST_READ_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
@@ -2058,25 +1959,16 @@ mod clock_query_tests {
             VK_NULL_HANDLE, VK_PIPELINE_STAGE_2_HOST_BIT,
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
             VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            VK_STRUCTURE_TYPE_SUBMIT_INFO_2, VK_SUCCESS, VK_TRUE, VkCommandBufferAllocateInfo,
-            VkCommandBufferBeginInfo, VkCommandBufferSubmitInfo, VkCommandPool,
-            VkCommandPoolCreateInfo, VkFence, VkFenceCreateInfo, VkSubmitInfo2,
+            VK_SUCCESS, VK_TRUE, VkCommandBufferAllocateInfo,
+            VkCommandBufferBeginInfo, VkCommandPool,
+            VkCommandPoolCreateInfo, VkFence, VkFenceCreateInfo,
         };
 
         struct PoolGuard(&'static backend::VkBackend, VkQueryPool);
         impl Drop for PoolGuard {
             fn drop(&mut self) {
                 self.0.destroy_query_pool(self.1);
-            }
-        }
-        struct BufGuard(&'static backend::VkBackend, Option<VkBufferAlloc>);
-        impl Drop for BufGuard {
-            fn drop(&mut self) {
-                if let Some(buf) = self.1.take() {
-                    self.0.ctx.destroy_buffer_alloc(buf);
-                }
             }
         }
         struct CmdPoolGuard(&'static backend::VkBackend, VkCommandPool);
@@ -2110,46 +2002,38 @@ mod clock_query_tests {
 
         let vk = backend::get().expect("VkBackend");
         assert!(vk.supports_clock_query(vk.graphics_family));
-        let begin_fn = vk.fns.cmd_begin_rendering.expect("vkCmdBeginRendering");
-        let end_fn = vk.fns.cmd_end_rendering.expect("vkCmdEndRendering");
+        let begin_fn = vk.ctx.dev.cmd_begin_rendering;
+        let end_fn = vk.ctx.dev.cmd_end_rendering;
         let pool = PoolGuard(
             vk,
             vk.create_query_pool(backend::VK_QUERY_TYPE_TIMESTAMP, 2, 0)
                 .expect("timestamp query pool"),
         );
         let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let slots = BufGuard(
-            vk,
-            Some(
-                vk.ctx
-                    .create_buffer(
-                        32,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        host,
-                        true,
-                    )
-                    .expect("slots buffer"),
-            ),
-        );
-        let slots_buf = slots.1.as_ref().unwrap();
+        let slots_buf = vk.ctx.create_buffer(
+            32,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            host,
+            true,
+        ).expect("slots buffer");
         let pending = [
             PendingClock { pool: pool.1, slot: 0, address: slots_buf.device_address + 8 },
             PendingClock { pool: pool.1, slot: 1, address: slots_buf.device_address + 16 },
         ];
         let rendering = backend::VkRenderingInfo {
-            s_type: backend::VK_STRUCTURE_TYPE_RENDERING_INFO,
-            p_next: std::ptr::null(),
+            sType: backend::VK_STRUCTURE_TYPE_RENDERING_INFO,
+            pNext: std::ptr::null(),
             flags: 0,
-            render_area: backend::VkRect2D {
+            renderArea: backend::VkRect2D {
                 offset: backend::VkOffset2D { x: 0, y: 0 },
                 extent: backend::VkExtent2D { width: 1, height: 1 },
             },
-            layer_count: 1,
-            view_mask: 0,
-            color_attachment_count: 0,
-            p_color_attachments: std::ptr::null(),
-            p_depth_attachment: std::ptr::null(),
-            p_stencil_attachment: std::ptr::null(),
+            layerCount: 1,
+            viewMask: 0,
+            colorAttachmentCount: 0,
+            pColorAttachments: std::ptr::null(),
+            pDepthAttachment: std::ptr::null(),
+            pStencilAttachment: std::ptr::null(),
         };
 
         let queue = vk.ctx.graphics_queue();
@@ -2200,8 +2084,8 @@ mod clock_query_tests {
         // and is GPU-reset by `flush_clock_queries` at the end of each execution for replay.
         unsafe {
             begin_fn(cmd, &rendering);
-            assert!(vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.1, 0));
-            assert!(vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.1, 1));
+            vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.1, 0);
+            vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.1, 1);
             end_fn(cmd);
             flush_clock_queries(vk, cmd, &pending, backend::TITLE_ADDRESS);
         }
@@ -2233,24 +2117,7 @@ mod clock_query_tests {
         );
         let fence = FenceGuard(vk, raw_fence);
 
-        let cmd_submit = VkCommandBufferSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            pNext: std::ptr::null(),
-            commandBuffer: cmd,
-            deviceMask: 0,
-        };
-        let submit = VkSubmitInfo2 {
-            sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            pNext: std::ptr::null(),
-            flags: 0,
-            waitSemaphoreInfoCount: 0,
-            pWaitSemaphoreInfos: std::ptr::null(),
-            commandBufferInfoCount: 1,
-            pCommandBufferInfos: &cmd_submit,
-            signalSemaphoreInfoCount: 0,
-            pSignalSemaphoreInfos: std::ptr::null(),
-        };
-
+        let submit = crate::vk::SubmitBatch::new(&[cmd], &[], &[], &[]);
         const SENTINEL: u64 = 0xabab_abab_abab_abab;
         let submit_once = || -> [u64; 4] {
             // SAFETY: `slots_buf` is 32 bytes of host-visible coherent memory; previous execution
@@ -2261,7 +2128,7 @@ mod clock_query_tests {
                 VK_SUCCESS
             );
             queue
-                .submit2(vk.ctx, std::slice::from_ref(&submit), fence.1)
+                .submit2(vk.ctx, submit.view(), fence.1)
                 .expect("in-pass timestamp query submission");
             assert_eq!(
                 unsafe {

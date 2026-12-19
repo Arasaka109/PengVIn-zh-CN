@@ -1,6 +1,6 @@
 use toml::Value;
 
-use pengvin_loader::resolution::Fsr4Preset;
+use pengvin_game::resolution::Fsr4Preset;
 
 pub(crate) struct Retired {
     pub key: &'static str,
@@ -198,7 +198,7 @@ fn shared_distance(
     value: &Value,
     seen: &Seen<'_>,
     key: &'static str,
-    preset: fn(&pengvin_loader::graphics_settings::Graphics) -> Option<f32>,
+    preset: fn(&pengvin_game::graphics_settings::Graphics) -> Option<f32>,
 ) -> Option<Vec<Assign>> {
     let share = match value.as_str()? {
         "full" => return Some(Vec::new()),
@@ -214,8 +214,8 @@ fn shared_distance(
 }
 
 /// Every graphics value the preset the part reads gives.
-fn preset_values(seen: &Seen<'_>) -> pengvin_loader::graphics_settings::Graphics {
-    use pengvin_loader::graphics_settings::{Graphics, Preset};
+fn preset_values(seen: &Seen<'_>) -> pengvin_game::graphics_settings::Graphics {
+    use pengvin_game::graphics_settings::{Graphics, Preset};
     let either = |key: &str| seen.get(key).or_else(|| seen.above(key));
     let series_s = either("title.console").is_some_and(|console| console.as_str() == Some("series-s"));
     let preset = either("graphics.preset").and_then(|value| value.try_into::<Preset>().ok());

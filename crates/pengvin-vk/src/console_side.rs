@@ -54,7 +54,6 @@ pub trait ConsoleSide {
     fn turn(&self, cmd: VkCommandBuffer) -> u64;
     fn now(&self) -> u64;
     fn hold(&self, cmd: VkCommandBuffer, thing: Box<dyn Send>);
-    fn retire_submitted(&self, thing: Box<dyn Send>);
     fn retire_since(&self, thing: Box<dyn Send>, born: u64);
     fn quiet(&self, timeout: Duration) -> bool;
     fn shift(&self, force: bool, place: &mut dyn FnMut() -> bool, timeout: Duration) -> Shift;
@@ -132,10 +131,6 @@ pub(crate) fn now() -> u64 {
 
 pub(crate) fn hold<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
     pengvin_console_side().hold(cmd, Box::new(thing));
-}
-
-pub(crate) fn retire_submitted<T: Send + 'static>(thing: T) {
-    pengvin_console_side().retire_submitted(Box::new(thing));
 }
 
 pub(crate) fn retire_since<T: Send + 'static>(thing: T, born: u64) {
@@ -259,8 +254,6 @@ mod no_console {
         }
 
         fn hold(&self, _: VkCommandBuffer, _: Box<dyn Send>) {}
-
-        fn retire_submitted(&self, _: Box<dyn Send>) {}
 
         fn retire_since(&self, _: Box<dyn Send>, _: u64) {}
 

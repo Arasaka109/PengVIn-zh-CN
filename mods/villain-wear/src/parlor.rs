@@ -141,7 +141,8 @@ fn name_of(item: u32) -> (String, String) {
 
 /// The edited copy is Lucia (the played lead or the other lead) and stands.
 pub fn lucia_target() -> bool {
-    crate::preview_copy::TARGET_MODEL.load(Acquire) == crate::target_logic::LUCIA_MODEL && crate::preview_copy::COPY_PED.load(Acquire) != 0
+    let preview = crate::target::status();
+    preview.model == crate::target_logic::LUCIA_MODEL && preview.copy != 0
 }
 
 /// The parlor copy is given up for this session; tattoos go on the clean Lucia copy and the report says why.
@@ -179,7 +180,7 @@ pub fn wants_looks() -> bool {
     MANDY.load(Relaxed)
         && !FAILED.load(Relaxed)
         && lucia_target()
-        && crate::preview_copy::PARLOR_PED.load(Acquire) != 0
+        && crate::target::status().parlor != 0
         && with(|s| s.looks.is_none() && s.look_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))).unwrap_or(false)
 }
 
@@ -238,7 +239,7 @@ pub fn frame(base: usize, parlor_ped: usize, lucia_mtype: Option<u8>, t: &mut Ta
         if !ready {
             t.set_parlor(None);
         }
-        let pick = prl::unpack_pick(prl::TAKEOVER_PICK.load(Relaxed)).map(|(_, i)| i);
+        let pick = crate::fitting::picked();
         let c = pl::Choose {
             mandy,
             lucia_target: lucia_target(),

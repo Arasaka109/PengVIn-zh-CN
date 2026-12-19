@@ -84,14 +84,6 @@ unsafe extern "C" fn provide_frame_ffi(
     .unwrap_or(false)
 }
 
-pub fn set_mode(mode: Mode) {
-    if let Ok(mut g) = STATE.lock() {
-        if let Some(st) = g.as_mut() {
-            st.mode = mode;
-        }
-    }
-}
-
 pub fn install(mode: Mode, reader: Reader) -> Result<InstallReport, String> {
     let host = crate::host().ok_or_else(|| "host unavailable for external overlay".to_owned())?;
     if let Ok(mut g) = STATE.lock() {

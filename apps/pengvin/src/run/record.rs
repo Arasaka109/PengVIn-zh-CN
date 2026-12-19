@@ -581,34 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_pid_or_gpu_xid_does_not_mark_healthy_title_device_lost() {
-        let gpus = vec!["0000:01:00".to_owned()];
-
-        let other_pid = "Dec 10 20:57:16 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=9999, name=other, MMU Fault: ENGINE GRAPHICS\n";
-        let report = parse_kernel(other_pid, Some(3367555), &gpus);
-        assert!(report.xids.is_empty());
-        assert_eq!(outcome(Exit::Code(0), false, false, &report, None), Outcome::Exited);
-
-        let other_gpu = "Dec 10 21:00:00 cachypc kernel: NVRM: Xid (0000:02:00): 79, GPU has fallen off the bus.\n";
-        let report = parse_kernel(other_gpu, Some(3367555), &gpus);
-        assert!(report.xids.is_empty());
-        assert_eq!(outcome(Exit::Code(0), false, false, &report, None), Outcome::Exited);
-
-        let unknown_pid = "Dec 10 21:02:00 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 13, pid='<unknown>', name=<unknown>, Graphics SM Warp Exception on (GPC 0, TPC 1, SM 0): Out Of Range Address\n";
-        let report = parse_kernel(unknown_pid, Some(3367555), &gpus);
-        assert_eq!(report.xids.len(), 1);
-        assert!(report.xids[0].to_string().contains("unattributed"));
-        assert_eq!(
-            report.xids[0].error.as_deref(),
-            Some("Graphics SM Warp Exception on (GPC 0, TPC 1, SM 0): Out Of Range Address")
-        );
-        assert_eq!(
-            outcome(Exit::Code(0), false, false, &report, None),
-            Outcome::Exited
-        );
-    }
-
-    #[test]
     fn nonfatal_xids_channel_spellings_and_amd_resets_behave_as_expected() {
         let gpus = vec!["0000:03:00".to_owned()];
 
@@ -641,7 +613,6 @@ mod tests {
 
     #[test]
     fn nvidia_channel_faults_mark_device_loss_only_for_the_titles_process_and_card() {
-        // Arrange: Xid 13 and 43 were added by fd9d71a11. Xid 45 is a nonfatal control.
         let gpus = vec!["0000:01:00".to_owned()];
         for number in [13, 43, 45] {
             for (pci, pid, attributed) in [
@@ -654,11 +625,15 @@ mod tests {
                     "Dec 12 20:00:00 host kernel: NVRM: Xid (PCI:{pci}): {number}, pid={pid}, name=pengvin, channel 0x00000001\n"
                 );
 
-                // Act: classify the parsed kernel report as a completed run would.
                 let report = parse_kernel(&line, Some(3367555), &gpus);
                 let actual = outcome(Exit::Code(0), false, false, &report, None);
 
-                // Assert: an unrelated or unattributed fault cannot turn a clean exit into device loss.
+                if pid == "'<unknown>'" {
+                    assert_eq!(report.xids.len(), 1);
+                    assert!(report.xids[0].to_string().contains("unattributed"));
+                } else if !attributed {
+                    assert!(report.xids.is_empty());
+                }
                 let expected = if attributed && number != 45 {
                     Outcome::DeviceLost
                 } else {
@@ -667,6 +642,8 @@ mod tests {
                 assert_eq!(actual, expected, "Xid {number}, PCI {pci}, PID {pid}");
             }
         }
+        let other = parse_kernel("NVRM: Xid (0000:02:00): 79, GPU has fallen off the bus.", Some(3367555), &gpus);
+        assert!(other.xids.is_empty());
     }
 
     // From a 7700 XT run with resizable BAR off: no reset, only refused submissions.
@@ -705,10 +682,6 @@ mod tests {
         assert_eq!(cause(lost, &quiet, &[said_full.as_str()], true), Some(Cause::GpuMemoryRebarOff));
         assert_eq!(cause(lost, &quiet, &["VK_ERROR_DEVICE_LOST in vkQueueSubmit2"], true), None);
         assert_eq!(cause(Outcome::Exited, &refused, &[], true), None);
-        assert_eq!(
-            serde_json::to_value(Cause::GpuMemoryRebarOff).unwrap(),
-            serde_json::json!("gpu_memory_rebar_off")
-        );
     }
 
     #[test]

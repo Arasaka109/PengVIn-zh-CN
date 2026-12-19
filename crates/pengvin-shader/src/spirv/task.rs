@@ -1,3 +1,4 @@
+use crate::spirv::cfg::Cond;
 use std::collections::HashMap;
 
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
@@ -513,7 +514,7 @@ fn zero_addr(inst: &Instruction) -> Option<Operand> {
 fn group_broadcast<'a>(cfg: &'a Cfg, item: &Region) -> Option<&'a [Instruction]> {
     let Region::If {
         header: 0,
-        cond_op: "s_cbranch_scc1",
+        cond_op: Cond::Op("s_cbranch_scc1"),
         then_body,
         else_body: Some(other),
     } = item
@@ -726,7 +727,7 @@ fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]
     let guard = |item: &Region, prim: bool| {
         let Region::If {
             header,
-            cond_op: "s_cbranch_execz",
+            cond_op: Cond::Op("s_cbranch_execz"),
             then_body,
             else_body: Some(body),
         } = item

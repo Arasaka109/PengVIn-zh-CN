@@ -4,13 +4,14 @@
 //! every rail tab, top-bar button, chip, toggle and visible card stays inside its column without overlapping another,
 //! captions stay readable, and extra width goes to the stage (the rail and panel keep their design widths).
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
+use std::sync::Arc;
 use cac_core::{Catalog, Gender};
 use cac_ui::app::{App, Input};
 use cac_ui::canvas::{Canvas, Rect};
 use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
 use cac_ui::theme;
 
 const SIZES: [(u32, u32); 9] = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440), (2560, 1080), (1024, 768), (1280, 1024), (1080, 1920)];
@@ -28,8 +29,7 @@ fn catalog() -> Arc<Catalog> {
 }
 
 fn app_at(w: u32, h: u32) -> (App, Canvas) {
-    let backend = MockBackend::new(catalog(), &[], Gender::Female);
-    let mut app = App::new(Box::new(backend), Text::embedded().expect("font"), Gender::Female);
+    let mut app = start_app_with(MockBackend::new(catalog(), &[], Gender::Female), Gender::Female);
     app.ui_scale_auto = true;
     let mut cv = Canvas::new(w, h);
     for _ in 0..6 {
@@ -167,4 +167,3 @@ fn the_section_camera_puts_the_character_in_the_middle_of_the_stage() {
     assert_eq!(theme::stage_side(0.5, 16.0 / 9.0, 32.0), 0.0, "a centred stage needs no shift");
     assert!(theme::stage_side(0.4, 16.0 / 9.0, 32.0) > 0.0, "a stage left of the middle shifts the camera right");
 }
-

@@ -72,7 +72,6 @@ pub const D3D12_COPY_MODE_CLONE: u32 = 0;
 pub const D3D12_COPY_MODE_COMPACT: u32 = 1;
 
 pub const D3D12_POSTBUILD_COMPACTED_SIZE: u32 = 0;
-pub const D3D12_POSTBUILD_TOOLS_VISUALIZATION: u32 = 1;
 pub const D3D12_POSTBUILD_SERIALIZATION: u32 = 2;
 pub const D3D12_POSTBUILD_CURRENT_SIZE: u32 = 3;
 
@@ -164,6 +163,33 @@ pub struct OwnedBuild {
     pub postbuild: Vec<(u64, u32)>,
 }
 
+impl OwnedBuild {
+    pub fn wants_update(&self) -> bool {
+        self.flags & D3D12_BUILD_FLAG_PERFORM_UPDATE != 0
+    }
+
+    pub fn source_key(&self) -> u64 {
+        if self.source_va != 0 { self.source_va } else { self.dest_va }
+    }
+
+    fn from_desc(desc: &XboxBuildDesc, is_rehydrate: bool, postbuild: impl FnOnce() -> Vec<(u64, u32)>) -> Self {
+        let is_tlas = desc.inputs.kind == D3D12_AS_TYPE_TOP_LEVEL;
+        let geometries = if is_tlas { Vec::new() } else { read_geometries(&desc.inputs) };
+        Self {
+            dest_va: desc.dest_va,
+            source_va: desc.source_va,
+            scratch_va: desc.scratch_va,
+            is_tlas,
+            is_rehydrate,
+            flags: desc.inputs.flags,
+            num_descs: desc.inputs.num_descs,
+            instance_descs_va: if is_tlas { desc.inputs.descs } else { 0 },
+            geometries,
+            postbuild: postbuild(),
+        }
+    }
+}
+
 /// True when `[at, at + len)` may touch card-mapped title pages or overflows; `um::SPACE` also covers stacks and heaps.
 fn touches_title_pages(at: u64, len: u64) -> bool {
     if at.checked_add(len).is_none() {
@@ -197,6 +223,12 @@ fn safe_read_bytes(at: u64, out: &mut [u8]) -> bool {
     }
 }
 
+fn read_pod<T: Copy>(at: u64, out: &mut [T]) -> bool {
+    let len = std::mem::size_of_val(out);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), len) };
+    safe_read_bytes(at, bytes)
+}
+
 fn end_of_run(at: u64) -> ! {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -211,14 +243,8 @@ fn end_of_run(at: u64) -> ! {
 }
 
 pub fn read_inputs(ptr: *const XboxBuildInputs) -> Option<XboxBuildInputs> {
-    if ptr.is_null() {
-        return None;
-    }
     let mut inp = XboxBuildInputs::default();
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut((&raw mut inp).cast::<u8>(), size_of::<XboxBuildInputs>())
-    };
-    safe_read_bytes(ptr as u64, bytes).then_some(inp)
+    (!ptr.is_null() && read_pod(ptr as u64, std::slice::from_mut(&mut inp))).then_some(inp)
 }
 
 pub fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
@@ -232,33 +258,11 @@ pub fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
     let count = inputs.num_descs as usize;
     let mut raw = vec![XboxGeometryDesc::default(); count];
     let ok = match inputs.descs_layout {
-        D3D12_ELEMENTS_LAYOUT_ARRAY => {
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(
-                    raw.as_mut_ptr().cast::<u8>(),
-                    count * size_of::<XboxGeometryDesc>(),
-                )
-            };
-            safe_read_bytes(inputs.descs, bytes)
-        }
+        D3D12_ELEMENTS_LAYOUT_ARRAY => read_pod(inputs.descs, &mut raw),
         D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS => {
             let mut ptrs = vec![0u64; count];
-            let ptr_bytes = unsafe {
-                std::slice::from_raw_parts_mut(ptrs.as_mut_ptr().cast::<u8>(), count * 8)
-            };
-            if !safe_read_bytes(inputs.descs, ptr_bytes) {
-                false
-            } else {
-                ptrs.iter().zip(raw.iter_mut()).all(|(&p, dst)| {
-                    let dst_bytes = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (dst as *mut XboxGeometryDesc).cast::<u8>(),
-                            size_of::<XboxGeometryDesc>(),
-                        )
-                    };
-                    safe_read_bytes(p, dst_bytes)
-                })
-            }
+            read_pod(inputs.descs, &mut ptrs)
+                && ptrs.iter().zip(raw.iter_mut()).all(|(&p, dst)| read_pod(p, std::slice::from_mut(dst)))
         }
         _ => false,
     };
@@ -272,15 +276,8 @@ pub fn read_postbuild(count: u32, ptr: *const XboxPostbuildDesc) -> Vec<(u64, u3
     if count == 0 || ptr.is_null() || count > MAX_POSTBUILD_DESCS {
         return Vec::new();
     }
-    let n = count as usize;
-    let mut raw = vec![XboxPostbuildDesc::default(); n];
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            raw.as_mut_ptr().cast::<u8>(),
-            n * size_of::<XboxPostbuildDesc>(),
-        )
-    };
-    if !safe_read_bytes(ptr as u64, bytes) {
+    let mut raw = vec![XboxPostbuildDesc::default(); count as usize];
+    if !read_pod(ptr as u64, &mut raw) {
         return Vec::new();
     }
     raw.into_iter()
@@ -294,41 +291,14 @@ pub fn read_build_desc(
     postbuild_ptr: *const XboxPostbuildDesc,
     is_rehydrate: bool,
 ) -> Option<OwnedBuild> {
-    if desc_ptr.is_null() {
-        return None;
-    }
     let mut desc = XboxBuildDesc::default();
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut((&raw mut desc).cast::<u8>(), size_of::<XboxBuildDesc>())
-    };
-    if !safe_read_bytes(desc_ptr as u64, bytes) {
+    if desc_ptr.is_null() || !read_pod(desc_ptr as u64, std::slice::from_mut(&mut desc)) {
         return None;
     }
-    let is_tlas = desc.inputs.kind == D3D12_AS_TYPE_TOP_LEVEL;
-    let geometries = if is_tlas {
-        Vec::new()
-    } else {
-        read_geometries(&desc.inputs)
-    };
-    let postbuild = read_postbuild(num_postbuild, postbuild_ptr);
-    Some(OwnedBuild {
-        dest_va: desc.dest_va,
-        source_va: desc.source_va,
-        scratch_va: desc.scratch_va,
-        is_tlas,
-        is_rehydrate,
-        flags: desc.inputs.flags,
-        num_descs: desc.inputs.num_descs,
-        instance_descs_va: if is_tlas { desc.inputs.descs } else { 0 },
-        geometries,
-        postbuild,
-    })
+    Some(OwnedBuild::from_desc(&desc, is_rehydrate, || read_postbuild(num_postbuild, postbuild_ptr)))
 }
 
 pub fn read_batched_desc2(ptr: *const XboxBatchedBuildDesc2) -> Option<OwnedBuild> {
-    if ptr.is_null() {
-        return None;
-    }
     let mut raw = XboxBatchedBuildDesc2 {
         desc: XboxBuildDesc::default(),
         num_postbuild_info_descs: 0,
@@ -336,34 +306,12 @@ pub fn read_batched_desc2(ptr: *const XboxBatchedBuildDesc2) -> Option<OwnedBuil
         postbuild_info_descs: std::ptr::null(),
         stream_desc: [0; 2],
     };
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            (&raw mut raw).cast::<u8>(),
-            size_of::<XboxBatchedBuildDesc2>(),
-        )
-    };
-    if !safe_read_bytes(ptr as u64, bytes) {
+    if ptr.is_null() || !read_pod(ptr as u64, std::slice::from_mut(&mut raw)) {
         return None;
     }
-    let is_tlas = raw.desc.inputs.kind == D3D12_AS_TYPE_TOP_LEVEL;
-    let geometries = if is_tlas {
-        Vec::new()
-    } else {
-        read_geometries(&raw.desc.inputs)
-    };
-    let postbuild = read_postbuild(raw.num_postbuild_info_descs, raw.postbuild_info_descs);
-    Some(OwnedBuild {
-        dest_va: raw.desc.dest_va,
-        source_va: raw.desc.source_va,
-        scratch_va: raw.desc.scratch_va,
-        is_tlas,
-        is_rehydrate: false,
-        flags: raw.desc.inputs.flags,
-        num_descs: raw.desc.inputs.num_descs,
-        instance_descs_va: if is_tlas { raw.desc.inputs.descs } else { 0 },
-        geometries,
-        postbuild,
-    })
+    Some(OwnedBuild::from_desc(&raw.desc, false, || {
+        read_postbuild(raw.num_postbuild_info_descs, raw.postbuild_info_descs)
+    }))
 }
 
 /// Masks `& 0x1F` so PERFORM_UPDATE never leaks into the Vulkan motion bit; compaction is set identically at prebuild and build.
@@ -448,6 +396,111 @@ pub fn triangle_primitive_count(index_format: u32, index_count: u32, vertex_coun
         index_count / 3
     } else {
         vertex_count / 3
+    }
+}
+
+fn geometry(kind: u32, geometry: VkAccelerationStructureGeometryDataKHR, flags: VkFlags) -> VkAccelerationStructureGeometryKHR {
+    VkAccelerationStructureGeometryKHR {
+        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+        pNext: std::ptr::null(),
+        geometryType: kind,
+        geometry,
+        flags,
+    }
+}
+
+pub(crate) fn triangles_data(
+    format: VkFormat,
+    vertices: u64,
+    stride: u64,
+    max_vertex: u32,
+    index_type: u32,
+    indices: u64,
+    transform: u64,
+) -> VkAccelerationStructureGeometryTrianglesDataKHR {
+    VkAccelerationStructureGeometryTrianglesDataKHR {
+        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+        pNext: std::ptr::null(),
+        vertexFormat: format,
+        vertexData: VkDeviceOrHostAddressConstKHR { deviceAddress: vertices },
+        vertexStride: stride,
+        maxVertex: max_vertex,
+        indexType: index_type,
+        indexData: VkDeviceOrHostAddressConstKHR { deviceAddress: indices },
+        transformData: VkDeviceOrHostAddressConstKHR { deviceAddress: transform },
+    }
+}
+
+pub(crate) fn triangles(flags: u32, data: VkAccelerationStructureGeometryTrianglesDataKHR) -> VkAccelerationStructureGeometryKHR {
+    geometry(VK_GEOMETRY_TYPE_TRIANGLES_KHR, VkAccelerationStructureGeometryDataKHR { triangles: data }, vk_geometry_flags(flags))
+}
+
+pub(crate) fn aabbs(flags: u32, data: u64, stride: u64) -> VkAccelerationStructureGeometryKHR {
+    let aabbs = VkAccelerationStructureGeometryAabbsDataKHR {
+        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+        pNext: std::ptr::null(),
+        data: VkDeviceOrHostAddressConstKHR { deviceAddress: data },
+        stride: stride.max(24),
+    };
+    geometry(VK_GEOMETRY_TYPE_AABBS_KHR, VkAccelerationStructureGeometryDataKHR { aabbs }, vk_geometry_flags(flags))
+}
+
+pub(crate) fn instances(data: u64) -> VkAccelerationStructureGeometryKHR {
+    let instances = VkAccelerationStructureGeometryInstancesDataKHR {
+        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+        pNext: std::ptr::null(),
+        arrayOfPointers: VK_FALSE,
+        data: VkDeviceOrHostAddressConstKHR { deviceAddress: data },
+    };
+    geometry(VK_GEOMETRY_TYPE_INSTANCES_KHR, VkAccelerationStructureGeometryDataKHR { instances }, 0)
+}
+
+pub(crate) fn build_info(
+    kind: u32,
+    flags: VkFlags,
+    update: bool,
+    source: VkAccelerationStructureKHR,
+    geometries: &[VkAccelerationStructureGeometryKHR],
+) -> VkAccelerationStructureBuildGeometryInfoKHR {
+    VkAccelerationStructureBuildGeometryInfoKHR {
+        sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        pNext: std::ptr::null(),
+        r#type: kind,
+        flags,
+        mode: if update {
+            VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+        } else {
+            VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+        },
+        srcAccelerationStructure: source,
+        dstAccelerationStructure: VK_NULL_HANDLE,
+        geometryCount: geometries.len() as u32,
+        pGeometries: geometries.as_ptr(),
+        ppGeometries: std::ptr::null(),
+        scratchData: VkDeviceOrHostAddressKHR { deviceAddress: 0 },
+    }
+}
+
+pub(crate) fn build_range(primitives: u32) -> VkAccelerationStructureBuildRangeInfoKHR {
+    VkAccelerationStructureBuildRangeInfoKHR {
+        primitiveCount: primitives,
+        primitiveOffset: 0,
+        firstVertex: 0,
+        transformOffset: 0,
+    }
+}
+
+pub(crate) fn copy_info(
+    src: VkAccelerationStructureKHR,
+    dst: VkAccelerationStructureKHR,
+    mode: u32,
+) -> VkCopyAccelerationStructureInfoKHR {
+    VkCopyAccelerationStructureInfoKHR {
+        sType: VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+        pNext: std::ptr::null(),
+        src,
+        dst,
+        mode,
     }
 }
 

@@ -40,20 +40,8 @@ impl Default for Config {
     }
 }
 
-fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut out = None;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once('=') else { continue };
-        if k.trim().eq_ignore_ascii_case(key) {
-            out = Some(v.trim());
-        }
-    }
-    out
-}
-
 fn flag(text: &str, key: &str, default: bool, w: &mut Vec<String>) -> bool {
-    match value(text, key).map(|v| v.to_ascii_lowercase()) {
+    match crate::probe_logic::config_value(text, key).map(|v| v.to_ascii_lowercase()) {
         None => default,
         Some(v) if v == "on" => true,
         Some(v) if v == "off" => false,
@@ -521,11 +509,6 @@ mod tests {
         let quiet = Config { calls: true, notices: false, diag: true };
         assert!(!d.tick(quiet, true, h(Some(true)), 0).contains(&Act::HudOff));
         assert!(!d.tick(quiet, false, h(Some(true)), 300).contains(&Act::HudOn));
-    }
-
-    #[test]
-    fn diag_line_names_every_value_and_marks_unread() {
-        assert_eq!(diag_line(&[("state", Some("-1".into())), ("conv_ongoing", None)]), "state=-1 conv_ongoing=?");
     }
 
     #[test]

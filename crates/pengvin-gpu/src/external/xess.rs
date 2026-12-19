@@ -28,16 +28,15 @@ impl View {
         Ok(Self {
             view: img.default_view,
             image: img.image,
-            range: VkImageSubresourceRange {
-                aspectMask: if img.depth_view.is_some() {
+            range: VkImageSubresourceRange::whole(
+                if img.depth_view.is_some() {
                     VK_IMAGE_ASPECT_DEPTH_BIT
                 } else {
                     VK_IMAGE_ASPECT_COLOR_BIT
                 },
-                levelCount: 1,
-                layerCount: 1,
-                ..Default::default()
-            },
+                1,
+                1,
+            ),
             format: img.format_info.vk_format,
             width: d.width,
             height: d.height,
@@ -54,31 +53,17 @@ fn transition(
 ) {
     let barriers = inputs.map(|input| {
         let mut range = input.range;
-        if input.format == VK_D32_SFLOAT_S8_UINT as i32 {
+        if input.format == VK_D32_SFLOAT_S8_UINT {
             range.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
         }
-        VkImageMemoryBarrier2 {
-            sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            pNext: std::ptr::null(),
-            srcStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            srcAccessMask: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-            dstStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            dstAccessMask: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-            oldLayout: from,
-            newLayout: to,
-            srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-            dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-            image: input.image,
-            subresourceRange: range,
-        }
+        VkImageMemoryBarrier2::transition(
+            input.image,
+            range,
+            (from, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT),
+            (to, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT),
+        )
     });
-    let dep = VkDependencyInfo {
-        sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        imageMemoryBarrierCount: barriers.len() as u32,
-        pImageMemoryBarriers: barriers.as_ptr(),
-        ..unsafe { std::mem::zeroed() }
-    };
-    unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
+    unsafe { ctx.barriers(cmd, &[], &[], &barriers) };
 }
 
 pub fn record(
@@ -88,13 +73,9 @@ pub fn record(
     prepare: impl FnOnce(VkCommandBuffer, &Image, &Image),
 ) -> Result<(), String> {
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
-    let get = |resource| {
-        let (addr, desc, _) = texture(resource)?;
-        textures::lookup_kept(addr, &desc).ok_or_else(|| String::from("XeSS: image is gone"))
-    };
-    let (c, color) = get(color)?;
-    let (m, motion) = get(motion)?;
-    let (z, depth) = get(depth)?;
+    let (_, c, color) = texture(color)?;
+    let (_, m, motion) = texture(motion)?;
+    let (_, z, depth) = texture(depth)?;
     if c.format != VK_R16G16B16A16_SFLOAT
         || m.format != VK_R16G16_SFLOAT
         || !matches!(
@@ -112,10 +93,7 @@ pub fn record(
         View::of(&motion, VK_IMAGE_USAGE_SAMPLED_BIT)?,
         View::of(&depth, VK_IMAGE_USAGE_SAMPLED_BIT)?,
     ];
-    let (address, desc, dest) = texture(output)?;
-    let destination = textures::lookup_native(address, &desc)
-        .filter(|img| img.image == dest.image)
-        .ok_or("XeSS: output is gone")?;
+    let (address, dest, destination) = texture(output)?;
     let out = if dest.format == VK_R16G16B16A16_SFLOAT {
         destination.clone()
     } else {

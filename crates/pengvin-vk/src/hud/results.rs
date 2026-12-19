@@ -1,13 +1,10 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use pengvin_core::bench_stats::{
     FrameSample, Hitch, Segment, SegmentStats, SegmentWindow, Summary, segment_stats,
 };
-use pengvin_loader::script_hook::BenchmarkOrigin;
-pub use pengvin_loader::script_hook::BenchmarkResultsAction as ResultsAction;
+use pengvin_core::measurement::benchmark::BenchmarkOrigin;
+pub use pengvin_core::measurement::benchmark::{BenchmarkResultsAction as ResultsAction, ResultsExport};
 
 use super::font::{Font, atlas_for_rows};
 use super::paint::{Align, Canvas, Colour};
@@ -15,64 +12,11 @@ use super::theme::{
     ACCENT, DISABLED, LINE, MUTED, ON_ACCENT, PAGE, RAISED, TEXT, WARN, WELL,
 };
 
-fn results_actions(origin: BenchmarkOrigin) -> &'static [ResultsAction] {
-    const ACTIONS: [ResultsAction; 3] = [
-        ResultsAction::BackToGame,
-        ResultsAction::RunAgain,
-        ResultsAction::ExitTitle,
-    ];
-    if origin.allows_exit() {
-        &ACTIONS
-    } else {
-        &ACTIONS[..2]
-    }
-}
-
 fn action_label(action: ResultsAction) -> &'static str {
     match action {
         ResultsAction::BackToGame => "Back to game",
         ResultsAction::RunAgain => "Run again",
         ResultsAction::ExitTitle => "Exit title",
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultsExportState {
-    Saving,
-    Saved,
-    Failed,
-    Unconfirmed,
-}
-
-#[derive(Debug)]
-pub struct ResultsExport {
-    pub state: ResultsExportState,
-    pub path: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResultsHandle(u64);
-
-#[derive(PartialEq, Eq)]
-pub(crate) struct ExportStatus {
-    state: ResultsExportState,
-    file_name: Option<String>,
-}
-
-fn export_file_name(path: &Path) -> Option<String> {
-    let path = path.to_str()?;
-    let (_, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
-    (!matches!(name, "" | "." | "..")).then(|| name.to_owned())
-}
-
-impl From<ResultsExport> for ExportStatus {
-    fn from(export: ResultsExport) -> Self {
-        Self {
-            state: export.state,
-            file_name: (export.state == ResultsExportState::Saved)
-                .then(|| export.path.as_deref().and_then(export_file_name))
-                .flatten(),
-        }
     }
 }
 
@@ -97,6 +41,7 @@ pub struct ResultsSettings {
 /// Frozen report data with sanitized session and run metadata.
 #[derive(Debug)]
 pub struct Results {
+    pub run_id: String,
     pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
     pub origin: BenchmarkOrigin,
     pub samples: Vec<FrameSample>,
@@ -106,17 +51,20 @@ pub struct Results {
     pub system: SystemInfo,
     pub settings: ResultsSettings,
     pub timestamp: Option<String>,
-    pub file_name: Option<String>,
 }
 
-pub(crate) struct Report {
-    pub(super) data: Results,
+pub struct Report {
+    pub data: Results,
     measured: Option<SegmentStats>,
     detail: Option<Detail>,
 }
 
 impl Report {
-    pub(super) fn new(data: Results) -> Self {
+    pub fn summary(&self) -> Option<&Summary> {
+        Some(&self.measured.as_ref()?.summary)
+    }
+
+    pub fn new(data: Results) -> Self {
         let measured = segment_stats(&data.samples, Segment::Measured);
         let detail = measured
             .as_ref()
@@ -280,104 +228,6 @@ fn segment_fps(samples: &[FrameSample], segment: Segment) -> Option<f64> {
     (count > 0).then(|| count as f64 * 1e9 / total as f64)
 }
 
-struct Shown {
-    handle: ResultsHandle,
-    report: Arc<Report>,
-    export: Arc<ExportStatus>,
-    focus: usize,
-    on_action: fn(ResultsAction),
-}
-
-impl Shown {
-    fn input(&mut self, key: u8) -> Option<ResultsAction> {
-        let actions = results_actions(self.report.data.origin);
-        let count = actions.len();
-        match key {
-            0x25 | 0x26 => self.focus = (self.focus + count - 1) % count,
-            0x27 | 0x28 => self.focus = (self.focus + 1) % count,
-            0x0d => return Some(actions[self.focus]),
-            0x08 => return Some(ResultsAction::BackToGame),
-            _ => {}
-        }
-        None
-    }
-}
-
-static VISIBLE: AtomicBool = AtomicBool::new(false);
-static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
-
-static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
-
-pub fn show_benchmark_results(results: Results, on_action: fn(ResultsAction)) -> ResultsHandle {
-    let report = Arc::new(Report::new(results));
-    let export = Arc::new(initial_export(&report.data));
-    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let handle = ResultsHandle(NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
-    *shown = Some(Shown {
-        handle,
-        report,
-        export,
-        focus: 0,
-        on_action,
-    });
-    VISIBLE.store(true, Ordering::Release);
-    handle
-}
-
-fn initial_export(results: &Results) -> ExportStatus {
-    let state = if results.file_name.is_some() {
-        ResultsExportState::Saved
-    } else {
-        ResultsExportState::Saving
-    };
-    ResultsExport {
-        state,
-        path: results.file_name.as_ref().map(PathBuf::from),
-    }
-    .into()
-}
-
-pub fn update_benchmark_results_export(handle: ResultsHandle, export: ResultsExport) -> bool {
-    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(shown) = shown.as_mut().filter(|shown| shown.handle == handle) else {
-        return false;
-    };
-    let export = ExportStatus::from(export);
-    if *shown.export != export {
-        shown.export = Arc::new(export);
-    }
-    true
-}
-
-pub fn benchmark_results_visible() -> bool {
-    VISIBLE.load(Ordering::Acquire)
-}
-
-/// Consumes a key-down edge from the title menu. The screen closes before the action runs.
-pub fn results_input(key: u8) -> Option<ResultsAction> {
-    let (action, callback) = {
-        let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-        let action = shown.as_mut()?.input(key)?;
-        VISIBLE.store(false, Ordering::Release);
-        (action, shown.take()?.on_action)
-    };
-    callback(action);
-    Some(action)
-}
-
-pub(super) fn snapshot() -> Option<(Arc<Report>, Arc<ExportStatus>, usize)> {
-    if !benchmark_results_visible() {
-        return None;
-    }
-    let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let shown = shown.as_ref()?;
-    Some((
-        Arc::clone(&shown.report),
-        Arc::clone(&shown.export),
-        shown.focus,
-    ))
-}
-
 pub(super) fn curtain(output: (u32, u32)) -> Canvas {
     let (width, height) = (output.0 as usize, output.1 as usize);
     let mut canvas = Canvas::new(width, height, PAGE, atlas_for_rows(output.1));
@@ -393,7 +243,7 @@ pub(super) fn curtain(output: (u32, u32)) -> Canvas {
 
 pub(super) fn paint(
     report: &Report,
-    export: &ExportStatus,
+    export: &ResultsExport,
     focus: usize,
     output: (u32, u32),
 ) -> Canvas {
@@ -415,15 +265,11 @@ pub(super) fn paint(
         "Benchmark results"
     };
     let title_width = c.heading(left, px(48), title, TEXT, Align::Left);
-    let status = match export.state {
-        ResultsExportState::Saving => "Saving...",
-        ResultsExportState::Saved => "Saved",
-        ResultsExportState::Failed => "Save failed",
-        ResultsExportState::Unconfirmed => "Save not confirmed",
-    };
-    let status = match &export.file_name {
-        Some(file) => format!("{status}   {file}"),
-        None => status.into(),
+    let status = match export {
+        ResultsExport::Saving => "Saving...".to_owned(),
+        ResultsExport::Saved => format!("Saved   {}", pengvin_core::measurement::benchmark::export_name(&data.run_id)),
+        ResultsExport::Failed => "Save failed".to_owned(),
+        ResultsExport::Unconfirmed => "Save not confirmed".to_owned(),
     };
     let status_width = right - left - title_width - px(32);
     if let Some(timestamp) = &data.timestamp {
@@ -761,7 +607,7 @@ pub(super) fn paint(
     }
 
     c.rect(left, footer, right - left, 1, LINE);
-    for (index, &action) in results_actions(data.origin).iter().enumerate() {
+    for (index, &action) in data.origin.actions().iter().enumerate() {
         let x = left + index as i32 * px(136);
         let (surface, ink) = if index == focus {
             (ACCENT, ON_ACCENT)
@@ -1464,7 +1310,6 @@ fn run_time_s(windows: &[SegmentWindow]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hud::BenchmarkLayer;
     use crate::hud::paint::png;
     use pengvin_core::bench_stats::summarize_intervals;
     use std::path::PathBuf;
@@ -1586,21 +1431,12 @@ mod tests {
                 shader_object_cache: None,
             },
             timestamp: Some("2026-12-10 18:24 UTC".into()),
-            file_name: Some("/synthetic/benchmarks/benchmark-synthetic-001.json".into()),
+            run_id: "benchmark-synthetic-001".into(),
         }
     }
 
     #[test]
-    fn curtain_takes_precedence_and_fills_the_output() {
-        let report = Arc::new(Report::new(fixture()));
-        let export = Arc::new(initial_export(&report.data));
-        let pending = || Some((Arc::clone(&report), Arc::clone(&export), 0));
-        let curtain = BenchmarkLayer::choose(true, pending);
-        let empty = BenchmarkLayer::choose(false, || None);
-        let results = BenchmarkLayer::choose(false, pending);
-        assert!(matches!(curtain, BenchmarkLayer::Curtain));
-        assert!(matches!(empty, BenchmarkLayer::None));
-        assert!(matches!(results, BenchmarkLayer::Results(..)));
+    fn curtain_fills_the_output() {
         let image = super::curtain((400, 200));
         assert_eq!((image.width, image.height), (400, 200));
         assert_eq!(image.pixels[0], [PAGE.0, PAGE.1, PAGE.2]);
@@ -1608,72 +1444,6 @@ mod tests {
             image.pixels.iter().any(|pixel| pixel[0] > 160),
             "the curtain includes a legible label"
         );
-    }
-
-    #[test]
-    fn results_navigation_confirms_the_visible_actions_for_each_origin() {
-        use BenchmarkOrigin::{CommandLine, InGame, Landing};
-        use ResultsAction::{BackToGame, ExitTitle, RunAgain};
-
-        let standard = &[BackToGame, RunAgain, ExitTitle][..];
-        let landing = &[BackToGame, RunAgain][..];
-        for (origin, expected) in [
-            (CommandLine, standard),
-            (InGame, standard),
-            (Landing, landing),
-        ] {
-            let mut data = fixture();
-            data.origin = origin;
-            let mut shown = Shown {
-                handle: ResultsHandle(0),
-                export: Arc::new(initial_export(&data)),
-                report: Arc::new(Report::new(data)),
-                focus: 0,
-                on_action: |_| {},
-            };
-            assert_eq!(results_actions(origin), expected);
-            for (forward, backward) in [(0x27, 0x25), (0x28, 0x26)] {
-                for &action in expected {
-                    assert_eq!(shown.input(0x0d), Some(action), "{origin:?}");
-                    assert_eq!(shown.input(0x08), Some(BackToGame), "{origin:?}");
-                    assert_eq!(shown.input(forward), None);
-                }
-                assert_eq!(shown.input(0x0d), Some(BackToGame));
-                for &action in expected.iter().rev() {
-                    assert_eq!(shown.input(backward), None);
-                    assert_eq!(shown.input(0x0d), Some(action), "{origin:?}");
-                }
-            }
-            for key in
-                (0..=u8::MAX).filter(|key| ![0x0d, 0x08, 0x25, 0x26, 0x27, 0x28].contains(key))
-            {
-                assert_eq!(shown.input(key), None, "{origin:?} key={key}");
-            }
-        }
-    }
-
-    #[test]
-    fn export_update_preserves_focus_and_ignores_a_closed_or_replaced_report() {
-        let handle = show_benchmark_results(fixture(), |_| {});
-        results_input(0x27);
-        let (report, _, _) = snapshot().unwrap();
-        let export = || ResultsExport {
-            state: ResultsExportState::Saved,
-            path: Some("/synthetic/home/PengVIn/benchmarks/synthetic.json".into()),
-        };
-
-        assert!(update_benchmark_results_export(handle, export()));
-        let (updated, status, focus) = snapshot().unwrap();
-        assert!(Arc::ptr_eq(&report, &updated));
-        assert_eq!(focus, 1);
-        assert_eq!(status.state, ResultsExportState::Saved);
-        assert_eq!(status.file_name.as_deref(), Some("synthetic.json"));
-
-        assert_eq!(results_input(0x08), Some(ResultsAction::BackToGame));
-        assert!(!update_benchmark_results_export(handle, export()));
-        show_benchmark_results(fixture(), |_| {});
-        assert!(!update_benchmark_results_export(handle, export()));
-        results_input(0x08);
     }
 
     #[test]
@@ -1808,17 +1578,13 @@ mod tests {
         let pending = |origin| {
             let mut data = fixture();
             data.origin = origin;
-            data.file_name = None;
             Report::new(data)
         };
         let landing = pending(BenchmarkOrigin::Landing);
         let pending = pending(BenchmarkOrigin::InGame);
-        let failed = ExportStatus::from(ResultsExport {
-            state: ResultsExportState::Failed,
-            path: None,
-        });
-        let saved = initial_export(&report.data);
-        let saving = initial_export(&pending.data);
+        let failed = ResultsExport::Failed;
+        let saved = ResultsExport::Saved;
+        let saving = ResultsExport::Saving;
         let goldens =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/benchmark-results");
         let regenerate = std::env::var_os("BENCHMARK_RESULTS_PICTURES").map(PathBuf::from);

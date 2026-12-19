@@ -18,15 +18,15 @@ pub(crate) enum Why {
     List(Site),
 }
 
-const WHYS: [Why; 8] = [
-    Why::QueuePoint,
-    Why::Other,
-    Why::List(Site::Map),
-    Why::List(Site::Unmap),
-    Why::List(Site::ImageShow),
-    Why::List(Site::ImageHide),
-    Why::List(Site::KeepCpu),
-    Why::List(Site::Capture),
+const WHYS: [(Why, &str); 8] = [
+    (Why::QueuePoint, "queue_point"),
+    (Why::Other, "other"),
+    (Why::List(Site::Map), "list_map"),
+    (Why::List(Site::Unmap), "list_unmap"),
+    (Why::List(Site::ImageShow), "list_image_show"),
+    (Why::List(Site::ImageHide), "list_image_hide"),
+    (Why::List(Site::KeepCpu), "list_keep_cpu"),
+    (Why::List(Site::Capture), "list_capture"),
 ];
 
 impl Why {
@@ -35,19 +35,6 @@ impl Why {
             Why::QueuePoint => 0,
             Why::Other => 1,
             Why::List(site) => 2 + site as usize,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Why::QueuePoint => "queue_point",
-            Why::Other => "other",
-            Why::List(Site::Map) => "list_map",
-            Why::List(Site::Unmap) => "list_unmap",
-            Why::List(Site::ImageShow) => "list_image_show",
-            Why::List(Site::ImageHide) => "list_image_hide",
-            Why::List(Site::KeepCpu) => "list_keep_cpu",
-            Why::List(Site::Capture) => "list_capture",
         }
     }
 }
@@ -121,14 +108,13 @@ impl Tally {
 fn line(counts: &Counts, frames: u64, window_ms: u64) -> String {
     let mut out = format!("frames={frames} window_ms={window_ms}");
     for (t, who) in WHO.into_iter().enumerate() {
-        for why in WHYS {
+        for (why, name) in WHYS {
             let [calls, entries, ns] = counts[why.index()][t];
             if calls == 0 {
                 continue;
             }
-            let why = why.name();
             out.push_str(&format!(
-                " {who}_{why}_calls={calls} {who}_{why}_entries={entries} {who}_{why}_ms={:.1}",
+                " {who}_{name}_calls={calls} {who}_{name}_entries={entries} {who}_{name}_ms={:.1}",
                 ns as f64 / 1e6
             ));
         }

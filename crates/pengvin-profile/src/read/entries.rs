@@ -18,6 +18,13 @@ pub struct Entry {
     pub on: Vec<(Role, u64, u64)>,
 }
 
+impl Entry {
+    fn by_time(&self, other: &Self) -> std::cmp::Ordering {
+        (other.took, other.calls).cmp(&(self.took, self.calls))
+            .then_with(|| (&self.name, &self.on, &self.code).cmp(&(&other.name, &other.on, &other.code)))
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     pub frames: u64,
@@ -150,7 +157,7 @@ pub fn view(recording: &Recording, inside: &[FrameTime], roles: &[Role]) -> View
                 entry
             })
             .collect();
-        out.sort_by(|a, b| b.took.cmp(&a.took).then_with(|| b.calls.cmp(&a.calls)).then_with(|| a.name.cmp(&b.name)));
+        out.sort_unstable_by(Entry::by_time);
         out
     };
     let mut out = View { frames: inside.len() as u64, exact, ..View::default() };
@@ -198,7 +205,7 @@ fn stubs(entries: Vec<Entry>, totals: &[(String, f64)], frames: u64) -> Vec<Entr
         entry.on.sort_by_key(|&(role, took, count)| (std::cmp::Reverse(took.max(count)), role));
         out.push(entry);
     }
-    out.sort_by(|a, b| b.took.cmp(&a.took).then_with(|| b.calls.cmp(&a.calls)).then_with(|| a.name.cmp(&b.name)));
+    out.sort_unstable_by(Entry::by_time);
     out
 }
 

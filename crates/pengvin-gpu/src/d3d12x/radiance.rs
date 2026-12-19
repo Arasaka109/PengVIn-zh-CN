@@ -106,13 +106,7 @@ impl Params {
 fn shader(vk: &VkBackend) -> Option<VkShaderEXT> {
     static SHADER: OnceLock<Option<VkShaderEXT>> = OnceLock::new();
     *SHADER.get_or_init(|| {
-        let words: Vec<_> = CODE
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect();
+        let words = crate::shader_words(CODE);
         let stage = VK_SHADER_STAGE_COMPUTE_BIT;
         let group = vk.shader_object_subgroups(stage, false);
         match vk.create_shader_object(&ShaderObjectDesc {
@@ -132,26 +126,11 @@ fn shader(vk: &VkBackend) -> Option<VkShaderEXT> {
 }
 
 fn barrier(vk: &VkBackend, cmd: VkCommandBuffer) {
-    let mem = VkMemoryBarrier2 {
-        s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        p_next: std::ptr::null(),
-        src_stage_mask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        src_access_mask: VK_ACCESS_2_SHADER_WRITE_BIT,
-        dst_stage_mask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        dst_access_mask: VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-    };
-    let dep = VkDependencyInfo {
-        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        p_next: std::ptr::null(),
-        dependency_flags: 0,
-        memory_barrier_count: 1,
-        p_memory_barriers: &mem,
-        buffer_memory_barrier_count: 0,
-        p_buffer_memory_barriers: std::ptr::null(),
-        image_memory_barrier_count: 0,
-        p_image_memory_barriers: std::ptr::null(),
-    };
-    unsafe { (vk.fns.cmd_pipeline_barrier2)(cmd, &dep) };
+    let mem = VkMemoryBarrier2::between(
+        (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT),
+        (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT),
+    );
+    unsafe { vk.ctx.barriers(cmd, &[mem], &[], &[]) };
 }
 
 pub(super) fn record(
@@ -176,7 +155,7 @@ pub(super) fn record(
     barrier(vk, cmd);
     vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
     unsafe {
-        (vk.fns.cmd_push_constants)(
+        (vk.ctx.dev.cmd_push_constants)(
             cmd,
             vk.pipeline_layout,
             VK_SHADER_STAGE_ALL,
@@ -184,7 +163,7 @@ pub(super) fn record(
             size_of::<Params>() as u32,
             std::ptr::from_ref(&params).cast(),
         );
-        (vk.fns.cmd_dispatch)(cmd, count, 1, 1);
+        (vk.ctx.dev.cmd_dispatch)(cmd, count, 1, 1);
     }
     barrier(vk, cmd);
     static FIRST: std::sync::Once = std::sync::Once::new();

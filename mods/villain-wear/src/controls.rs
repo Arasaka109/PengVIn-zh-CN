@@ -93,12 +93,11 @@ impl ControlsApi for DllControls {
             if same {
                 crate::pswap::wears::redress(s.lead);
             }
-            crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+            crate::fitting::rebase();
             return false;
         }
         if let Some(id) = look_id(idx).filter(|id| crate::outfits_logic::has_ready_outfit(*id)) {
-            crate::probe_logic::set_takeover_pick(id);
-            crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Keep(id));
+            crate::fitting::ask(crate::fitting::Op::Keep { item: id, style: 0, combine: false });
             return true;
         }
         false
@@ -111,13 +110,17 @@ impl ControlsApi for DllControls {
     }
 
     fn save_outfit(&mut self) -> Result<usize, String> {
-        let Some(pieces) = crate::player_wear::published_pairs().filter(|p| !p.is_empty()) else {
+        let owner = crate::player_wear::target();
+        let Some(pieces) = crate::player_wear::published_pairs(owner.session).filter(|p| !p.is_empty()) else {
             return Err("character look is not ready yet".into());
         };
         let lead = active_lead_gender();
-        let cw = crate::saved_looks::current_colourways();
-        let mat = crate::saved_looks::current_mat_overrides();
+        let cw = crate::add_items::current_colourways();
+        let mat = crate::mat_override::current_book();
         let look = crate::saved_looks::capture_live_appearance(lead, &pieces, &cw, &mat);
+        if owner != crate::player_wear::target() {
+            return Err("character look is not ready yet".into());
+        }
         crate::saved_looks::save_quick_outfit(lead, &look)
     }
 
@@ -126,6 +129,7 @@ impl ControlsApi for DllControls {
     }
 
     fn put_on_now(&mut self) -> Result<(), String> {
+        let owner = crate::player_wear::target();
         let lead = active_lead_gender();
         let Some(look) = crate::saved_looks::load_quick_outfit(lead) else {
             return Err("no outfit is saved yet".into());
@@ -134,7 +138,7 @@ impl ControlsApi for DllControls {
         if items.is_empty() {
             return Err("saved outfit has no pieces".into());
         }
-        crate::saved_looks::queue_apply_when_ready(lead, Some(look), items, vars, true, "put_on_now", false);
+        crate::saved_looks::queue_apply_when_ready(owner, lead, Some(look), items, vars, "put_on_now", false);
         Ok(())
     }
 }

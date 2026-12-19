@@ -1,7 +1,7 @@
 //! Screens (mod ABI v1.4), the GPU side: when the title stops drawing a picture a mod watches, the
 //! list it was drawn in copies the regions due a read into host memory, then lays the mods'
 //! paints over the picture: a plain one is copied, one that blends or has a condition goes
-//! through `screen_look`. `pengvin_loader::screens` keeps the watchers; the list decides when.
+//! through `screen_look`. `crate::screens` keeps the watchers; the list decides when.
 //!
 //! A paint's pixels and a read's are kept in [`HostMemory`], which the mods write and read where
 //! the card does. The first list that lays a paint copies it onto the card and lays it from there,
@@ -13,7 +13,7 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pengvin_loader::screens::{Memory, Paint, Rect, Work};
+use crate::screens::{Memory, Paint, Rect, Work};
 
 use crate::d3d12x::backend::{
     self, VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -21,67 +21,17 @@ use crate::d3d12x::backend::{
     VK_ACCESS_2_TRANSFER_READ_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
-    VK_STRUCTURE_TYPE_DEPENDENCY_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, VkBackend, VkBuffer,
-    VkBufferCopy, VkBufferImageCopy, VkCommandBuffer, VkDependencyInfo, VkExtent3D, VkImage,
-    VkImageSubresourceLayers, VkMemoryBarrier2, VkOffset3D,
+    VkBuffer,
+    VkBufferCopy, VkBufferImageCopy2, VkCommandBuffer, VkImage,
+    VkImageSubresourceLayers, VkOffset3D,
 };
 use crate::d3d12x::screen_look::{self, Look};
 use crate::vk::ffi::{
-    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-    VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+    VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_HOST_READ_BIT,
+    VK_PIPELINE_STAGE_2_HOST_BIT,
 };
-use crate::vk::{VkBufferAlloc, VkContext};
-
-const VK_PIPELINE_STAGE_2_HOST_BIT: u64 = 0x0000_4000;
-const VK_ACCESS_2_HOST_READ_BIT: u64 = 0x0000_2000;
-
-/// The device the screens' work is recorded for, and the calls it records: the backend's in the
-/// title, and a plain context's in tests, where the backend cannot start.
-pub(super) struct Gpu {
-    pub ctx: &'static VkContext,
-    pub fns: Fns,
-}
-
-/// The commands [`record`] records.
-pub(super) struct Fns {
-    cmd_pipeline_barrier2: unsafe extern "system" fn(VkCommandBuffer, *const VkDependencyInfo),
-    cmd_copy_buffer:
-        unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy),
-    cmd_fill_buffer: unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64, u64, u32),
-    cmd_copy_buffer_to_image: unsafe extern "system" fn(
-        VkCommandBuffer,
-        VkBuffer,
-        VkImage,
-        u32,
-        u32,
-        *const VkBufferImageCopy,
-    ),
-    cmd_copy_image_to_buffer: unsafe extern "system" fn(
-        VkCommandBuffer,
-        VkImage,
-        u32,
-        VkBuffer,
-        u32,
-        *const VkBufferImageCopy,
-    ),
-}
-
-impl Gpu {
-    pub(super) fn of(vk: &VkBackend) -> Gpu {
-        Gpu {
-            ctx: vk.ctx,
-            fns: Fns {
-                cmd_pipeline_barrier2: vk.fns.cmd_pipeline_barrier2,
-                cmd_copy_buffer: vk.fns.cmd_copy_buffer,
-                cmd_fill_buffer: vk.fns.cmd_fill_buffer,
-                cmd_copy_buffer_to_image: vk.fns.cmd_copy_buffer_to_image,
-                cmd_copy_image_to_buffer: vk.fns.cmd_copy_image_to_buffer,
-            },
-        }
-    }
-}
+use crate::vk::VkContext;
+use super::buffer_pool::{Pool, Pooled, Usage};
 
 /// The picture the title finished drawing: its image and the subresource drawn.
 #[derive(Clone, Copy)]
@@ -91,86 +41,17 @@ pub(super) struct Screen {
     pub layer: u32,
 }
 
-/// Buffers whose lists have run, kept for the next one of the same size: a video paints a new
-/// picture many times a second and reads come every few frames, and a fresh allocation for each
-/// would stall. At most [`Pool::KEPT`] buffers and [`Pool::BYTES`] are kept; the oldest go first.
-struct Pool {
-    spare: Mutex<Vec<VkBufferAlloc>>,
-    /// Host memory, which the CPU reads and writes, or memory on the card.
-    host: bool,
-}
-
-/// Every buffer can be copied to and from and read by `screen_look`, so any spare of a pool fits.
-const USAGE: u32 = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-    | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-    | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-
-static HOST: Pool = Pool::new(true);
-static CARD: Pool = Pool::new(false);
-
-impl Pool {
-    const KEPT: usize = 16;
-    const BYTES: u64 = 64 << 20;
-
-    const fn new(host: bool) -> Pool {
-        Pool {
-            spare: Mutex::new(Vec::new()),
-            host,
-        }
-    }
-
-    fn spare(&self) -> std::sync::MutexGuard<'_, Vec<VkBufferAlloc>> {
-        self.spare.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// A buffer of `bytes`: a spare, or a new one. Host memory is mapped.
-    fn take(&self, vk: &Gpu, bytes: u64) -> Option<VkBufferAlloc> {
-        {
-            let mut spare = self.spare();
-            if let Some(i) = spare.iter().position(|b| b.size == bytes) {
-                return Some(spare.swap_remove(i));
-            }
-        }
-        let made = if self.host {
-            let coherent =
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            let cached = coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-            vk.ctx
-                .create_buffer(bytes, USAGE, cached, false)
-                .or_else(|_| vk.ctx.create_buffer(bytes, USAGE, coherent, false))
-        } else {
-            vk.ctx
-                .create_buffer(bytes, USAGE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false)
-        };
-        let buffer = made.ok()?;
-        if self.host && buffer.mapped.is_null() {
-            vk.ctx.destroy_buffer_alloc(buffer);
-            return None;
-        }
-        Some(buffer)
-    }
-
-    /// A buffer no list uses any more: kept while there is room, freed otherwise.
-    fn give(&self, buffer: VkBufferAlloc) {
-        let Ok(ctx) = VkContext::global() else {
-            return;
-        };
-        let mut spare = self.spare();
-        spare.push(buffer);
-        while spare.len() > Self::KEPT || spare.iter().map(|b| b.size).sum::<u64>() > Self::BYTES {
-            ctx.destroy_buffer_alloc(spare.remove(0));
-        }
-    }
-}
+static HOST: Pool = Pool::new(Usage::Paint);
+static CARD: Pool = Pool::new(Usage::Scratch);
 
 /// A buffer of the host pool, its first `len` bytes the pixels.
 struct HostMemory {
-    buffer: VkBufferAlloc,
+    buffer: Pooled,
     len: usize,
 }
 
 impl HostMemory {
-    fn new(vk: &Gpu, len: usize, room: usize) -> Option<HostMemory> {
+    fn new(vk: &'static VkContext, len: usize, room: usize) -> Option<HostMemory> {
         let buffer = HOST.take(vk, room as u64)?;
         Some(HostMemory { buffer, len })
     }
@@ -189,35 +70,9 @@ impl Memory for HostMemory {
     }
 }
 
-impl Drop for HostMemory {
-    fn drop(&mut self) {
-        HOST.give(std::mem::replace(&mut self.buffer, empty()));
-    }
-}
-
-/// A buffer of the card's pool, for work that stays on the card.
-struct CardMemory(VkBufferAlloc);
-
-impl Drop for CardMemory {
-    fn drop(&mut self) {
-        CARD.give(std::mem::replace(&mut self.0, empty()));
-    }
-}
-
-fn empty() -> VkBufferAlloc {
-    VkBufferAlloc {
-        buffer: 0,
-        memory: 0,
-        size: 0,
-        device_address: 0,
-        mapped: std::ptr::null_mut(),
-    }
-}
-
 /// Memory for a mod's pixels the card copies from directly, once the card is up.
 pub(crate) fn memory(bytes: usize) -> Option<Box<dyn Memory>> {
-    let vk = Gpu::of(backend::initialized()?);
-    Some(Box::new(HostMemory::new(&vk, bytes, bytes)?))
+    Some(Box::new(HostMemory::new(backend::initialized()?.ctx, bytes, bytes)?))
 }
 
 /// A paint's pixels and points in host memory, and a copy of them on the card, made by the first
@@ -226,7 +81,7 @@ pub(crate) fn memory(bytes: usize) -> Option<Box<dyn Memory>> {
 /// again.
 struct OnCard {
     host: HostMemory,
-    card: CardMemory,
+    card: Pooled,
     /// The word the copying list writes 1 into once its copy is done, 0 until then.
     done: HostMemory,
     /// True while a list that copies the paint onto the card is held.
@@ -241,18 +96,18 @@ impl OnCard {
 
     /// Records the copy onto the card into `cmd`; `done` is filled once [`record`] has put the
     /// copies before it.
-    fn copy(&self, vk: &Gpu, cmd: VkCommandBuffer, done: &mut Vec<VkBuffer>) -> Copying {
+    fn copy(&self, vk: &'static VkContext, cmd: VkCommandBuffer, done: &mut Vec<VkBuffer>) -> Copying {
         // SAFETY: mapped for its 4 bytes; no list writes it, as none is copying.
         unsafe { self.done.buffer.mapped.cast::<u32>().write_volatile(0) };
         self.copying.store(true, Ordering::Release);
         let whole = VkBufferCopy {
-            src_offset: 0,
-            dst_offset: 0,
+            srcOffset: 0,
+            dstOffset: 0,
             size: self.host.len as u64,
         };
         // SAFETY: both buffers hold `len` bytes and stay alive while the list holds the paint.
         unsafe {
-            (vk.fns.cmd_copy_buffer)(cmd, self.host.buffer.buffer, self.card.0.buffer, 1, &whole)
+            (vk.dev.cmd_copy_buffer)(cmd, self.host.buffer.buffer, self.card.buffer, 1, &whole)
         };
         done.push(self.done.buffer.buffer);
         Copying(Arc::clone(&self.copying))
@@ -297,7 +152,7 @@ impl Memory for Moving {
 /// copies before any paint is laid. A paint made before the card was up is in ordinary memory, and
 /// moves into host memory first.
 fn paint_buffer(
-    vk: &Gpu,
+    vk: &'static VkContext,
     cmd: VkCommandBuffer,
     paint: &Arc<Paint>,
     done: &mut Vec<VkBuffer>,
@@ -306,14 +161,14 @@ fn paint_buffer(
     let mut memory = paint.memory();
     if let Some(on_card) = (&**memory as &dyn Any).downcast_ref::<OnCard>() {
         if on_card.done() {
-            return Some(on_card.card.0.buffer);
+            return Some(on_card.card.buffer);
         }
         if on_card.copying.load(Ordering::Acquire) {
             return Some(on_card.host.buffer.buffer);
         }
         hold(Box::new(on_card.copy(vk, cmd, done)));
         hold(Box::new(Arc::clone(paint)));
-        return Some(on_card.card.0.buffer);
+        return Some(on_card.card.buffer);
     }
     let host = if (&**memory as &dyn Any).is::<HostMemory>() {
         let moving: Box<dyn Memory> = Box::new(Moving);
@@ -326,7 +181,7 @@ fn paint_buffer(
         host
     };
     let len = host.len as u64;
-    let card = CARD.take(vk, len).map(CardMemory);
+    let card = CARD.take(vk, len);
     let word = HostMemory::new(vk, 4, 4);
     let (Some(card), Some(word)) = (card, word) else {
         // No room on the card now: laid from host memory, and tried again next time.
@@ -342,7 +197,7 @@ fn paint_buffer(
     };
     hold(Box::new(on_card.copy(vk, cmd, done)));
     hold(Box::new(Arc::clone(paint)));
-    let buffer = on_card.card.0.buffer;
+    let buffer = on_card.card.buffer;
     *memory = Box::new(on_card);
     Some(buffer)
 }
@@ -371,36 +226,12 @@ impl Drop for ReadBack {
                 .read_unaligned()
         };
         if done == 1 {
-            pengvin_loader::screens::deliver(self.watcher, self.screen, Box::new(memory));
+            crate::screens::deliver(self.watcher, self.screen, Box::new(memory));
         } else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::info!("screens: a read was dropped: its list never ran"));
         }
     }
-}
-
-fn barrier(vk: &Gpu, cmd: VkCommandBuffer, src: (u64, u64), dst: (u64, u64)) {
-    let mem = VkMemoryBarrier2 {
-        s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        p_next: std::ptr::null(),
-        src_stage_mask: src.0,
-        src_access_mask: src.1,
-        dst_stage_mask: dst.0,
-        dst_access_mask: dst.1,
-    };
-    let dep = VkDependencyInfo {
-        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        p_next: std::ptr::null(),
-        dependency_flags: 0,
-        memory_barrier_count: 1,
-        p_memory_barriers: &mem,
-        buffer_memory_barrier_count: 0,
-        p_buffer_memory_barriers: std::ptr::null(),
-        image_memory_barrier_count: 0,
-        p_image_memory_barriers: std::ptr::null(),
-    };
-    // SAFETY: `cmd` is recording outside a render pass; the structs live for the call.
-    unsafe { (vk.fns.cmd_pipeline_barrier2)(cmd, &dep) };
 }
 
 const COPY_READ: (u64, u64) = (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -417,63 +248,38 @@ const COPY_ANY: (u64, u64) = (
     VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
 );
 
-fn region(screen: Screen, rect: Rect, buffer_offset: u64) -> VkBufferImageCopy {
-    VkBufferImageCopy {
-        buffer_offset,
-        buffer_row_length: 0,
-        buffer_image_height: 0,
-        image_subresource: VkImageSubresourceLayers {
-            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-            mip_level: screen.mip,
-            base_array_layer: screen.layer,
-            layer_count: 1,
-        },
-        image_offset: VkOffset3D {
-            x: rect.x as i32,
-            y: rect.y as i32,
-            z: 0,
-        },
-        image_extent: VkExtent3D {
-            width: rect.width,
-            height: rect.height,
-            depth: 1,
-        },
+fn region(screen: Screen, rect: Rect, buffer_offset: u64) -> VkBufferImageCopy2 {
+    let layers = VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, screen.mip, screen.layer);
+    VkBufferImageCopy2 {
+        imageOffset: VkOffset3D { x: rect.x as i32, y: rect.y as i32, z: 0 },
+        ..VkBufferImageCopy2::packed(buffer_offset, layers, [rect.width, rect.height, 1])
     }
 }
 
 fn copy_out(
-    vk: &Gpu,
+    vk: &'static VkContext,
     cmd: VkCommandBuffer,
     screen: Screen,
     to: VkBuffer,
-    regions: &[VkBufferImageCopy],
+    regions: &[VkBufferImageCopy2],
 ) {
     if regions.is_empty() {
         return;
     }
     // SAFETY: the image is alive in GENERAL with `TRANSFER_SRC`; `to` holds every region.
-    unsafe {
-        (vk.fns.cmd_copy_image_to_buffer)(
-            cmd,
-            screen.image,
-            VK_IMAGE_LAYOUT_GENERAL,
-            to,
-            regions.len() as u32,
-            regions.as_ptr(),
-        );
-    }
+    unsafe { vk.image_to_buffer(cmd, (screen.image, VK_IMAGE_LAYOUT_GENERAL), to, regions) };
 }
 
 /// Card memory for `paint`'s pass, holding the screen's pixel at each of its points as the title
 /// drew them, before any paint: the region under the paint goes before them once it is laid.
 fn look_at_points(
-    vk: &Gpu,
+    vk: &'static VkContext,
     cmd: VkCommandBuffer,
     screen: Screen,
     paint: &Paint,
-) -> Option<CardMemory> {
+) -> Option<Pooled> {
     let bytes = paint.rect.bytes();
-    let work = CardMemory(CARD.take(vk, Paint::bytes(paint.rect, paint.style.when.len()) as u64)?);
+    let work = CARD.take(vk, Paint::bytes(paint.rect, paint.style.when.len()) as u64)?;
     let at = |x, y| Rect {
         x,
         y,
@@ -487,7 +293,7 @@ fn look_at_points(
         .enumerate()
         .map(|(k, point)| region(screen, at(point.x, point.y), (bytes + k * 4) as u64))
         .collect();
-    copy_out(vk, cmd, screen, work.0.buffer, &copies);
+    copy_out(vk, cmd, screen, work.buffer, &copies);
     Some(work)
 }
 
@@ -495,7 +301,7 @@ fn look_at_points(
 /// paint there on the card; the caller copies the region back to the screen. False if the pass
 /// could not be made, and the paint is skipped this time.
 fn look(
-    vk: &Gpu,
+    vk: &'static VkContext,
     cmd: VkCommandBuffer,
     screen: Screen,
     paint: &Paint,
@@ -507,7 +313,7 @@ fn look(
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
     );
-    barrier(vk, cmd, COPY_WRITE, shader);
+    unsafe { vk.order(cmd, COPY_WRITE, shader) }
     let pass = Look {
         pixels: (paint.rect.bytes() / 4) as u32,
         points: paint.style.when.len() as u32,
@@ -525,7 +331,7 @@ fn look(
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
     );
-    barrier(vk, cmd, written, COPY_READ);
+    unsafe { vk.order(cmd, written, COPY_READ) }
     true
 }
 
@@ -576,7 +382,7 @@ fn note_finish(screen_id: u64) {
 /// in `VK_IMAGE_LAYOUT_GENERAL`. `hold` keeps a thing until the list has run. Whether it bound a
 /// compute pipeline, which the list must then bind again for the title's own work.
 pub(super) fn record(
-    vk: &Gpu,
+    vk: &'static VkContext,
     cmd: VkCommandBuffer,
     screen: Screen,
     screen_id: u64,
@@ -598,7 +404,7 @@ pub(super) fn record(
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         VK_ACCESS_2_MEMORY_WRITE_BIT,
     );
-    barrier(vk, cmd, all_writes, COPY_ANY);
+    unsafe { vk.order(cmd, all_writes, COPY_ANY) }
 
     // Reads: every region is copied, then the word after each says it was.
     let reads: Vec<ReadBack> = work
@@ -631,27 +437,28 @@ pub(super) fn record(
         })
         .collect();
     if !reads.is_empty() {
-        barrier(vk, cmd, COPY_WRITE, FILL);
+        unsafe { vk.order(cmd, COPY_WRITE, FILL) }
         for read in reads {
             if let Some(memory) = &read.memory {
                 // SAFETY: the word after the pixels is in the buffer and 4-byte aligned.
                 unsafe {
-                    (vk.fns.cmd_fill_buffer)(cmd, memory.buffer.buffer, memory.len as u64, 4, 1)
+                    (vk.dev.cmd_fill_buffer)(cmd, memory.buffer.buffer, memory.len as u64, 4, 1)
                 };
             }
             hold(Box::new(read));
         }
         let host_read = (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-        barrier(
-            vk,
-            cmd,
-            (COPY_WRITE.0 | FILL.0, COPY_WRITE.1),
-            (host_read.0 | COPY_ANY.0, host_read.1 | COPY_ANY.1),
-        );
+        unsafe {
+            vk.order(
+                cmd,
+                (COPY_WRITE.0 | FILL.0, COPY_WRITE.1),
+                (host_read.0 | COPY_ANY.0, host_read.1 | COPY_ANY.1),
+            )
+        }
     }
 
     // Every paint's points are looked at in the title's picture before any paint covers them.
-    let mut points: Vec<Option<CardMemory>> = work
+    let mut points: Vec<Option<Pooled>> = work
         .paints
         .iter()
         .map(|paint| {
@@ -663,7 +470,7 @@ pub(super) fn record(
         })
         .collect();
     if points.iter().any(Option::is_some) {
-        barrier(vk, cmd, COPY_WRITE, COPY_ANY);
+        unsafe { vk.order(cmd, COPY_WRITE, COPY_ANY) }
     }
     // Every paint's buffer, and the copies onto the card of those laid for the first time: each
     // says it is done once its copy is.
@@ -679,13 +486,13 @@ pub(super) fn record(
             FILL.0 | COPY_READ.0 | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             FILL.1 | COPY_READ.1 | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         );
-        barrier(vk, cmd, COPY_WRITE, laid);
+        unsafe { vk.order(cmd, COPY_WRITE, laid) }
         for word in done {
             // SAFETY: a 4-byte buffer the list holds.
-            unsafe { (vk.fns.cmd_fill_buffer)(cmd, word, 0, 4, 1) };
+            unsafe { (vk.dev.cmd_fill_buffer)(cmd, word, 0, 4, 1) };
         }
         let host_read = (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-        barrier(vk, cmd, FILL, host_read);
+        unsafe { vk.order(cmd, FILL, host_read) }
     }
     let mut computed = false;
     let last = work.paints.len().saturating_sub(1);
@@ -708,7 +515,7 @@ pub(super) fn record(
             let Some(points) = points else {
                 continue;
             };
-            let work = points.0.buffer;
+            let work = points.buffer;
             hold(Box::new(points));
             computed = true;
             if !look(vk, cmd, screen, paint, pixels, work) {
@@ -720,29 +527,21 @@ pub(super) fn record(
         };
         let copy = region(screen, paint.rect, 0);
         // SAFETY: the image is alive in GENERAL with `TRANSFER_DST`; `source` holds the region.
-        unsafe {
-            (vk.fns.cmd_copy_buffer_to_image)(
-                cmd,
-                source,
-                screen.image,
-                VK_IMAGE_LAYOUT_GENERAL,
-                1,
-                &copy,
-            );
-        }
+        unsafe { vk.buffer_to_image(cmd, source, (screen.image, VK_IMAGE_LAYOUT_GENERAL), &[copy]) };
         hold(Box::new(Arc::clone(paint)));
         // Paints overlap in their order, and the next may read what this one wrote.
         if i < last {
-            barrier(vk, cmd, COPY_WRITE, COPY_ANY);
+            unsafe { vk.order(cmd, COPY_WRITE, COPY_ANY) }
         }
     }
     let everything = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    barrier(
-        vk,
-        cmd,
-        COPY_WRITE,
-        (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, everything),
-    );
+    unsafe {
+        vk.order(
+            cmd,
+            COPY_WRITE,
+            (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, everything),
+        )
+    }
     computed
 }
 
@@ -750,9 +549,9 @@ pub(super) fn record(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use pengvin_loader::screens::{Paint, Point, Rect, Style, Work, write_points};
+    use crate::screens::{Paint, Point, Rect, Style, Work, write_points};
 
-    use super::{Gpu, OnCard, Screen, record};
+    use super::{OnCard, Screen, record};
     use crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT;
     use crate::vk::harness::Runner;
     use crate::vk::{NativeImageDesc, VkContext, VkError};
@@ -762,33 +561,8 @@ mod tests {
     const WIDTH: u32 = 4;
     const HEIGHT: u32 = 2;
 
-    impl Gpu {
-        /// A plain context's commands, where the backend cannot start.
-        fn load(ctx: &'static VkContext) -> Gpu {
-            fn get<T: Copy>(ctx: &VkContext, name: &std::ffi::CStr) -> T {
-                // SAFETY: a live device and a command it has; `T` is that command's type.
-                let f = unsafe { (ctx.inst.get_device_proc_addr)(ctx.device, name.as_ptr()) };
-                let f = f.unwrap_or_else(|| panic!("{name:?}"));
-                assert_eq!(size_of::<T>(), size_of_val(&f));
-                // SAFETY: as above.
-                unsafe { std::mem::transmute_copy(&f) }
-            }
-            Gpu {
-                ctx,
-                fns: super::Fns {
-                    cmd_pipeline_barrier2: get(ctx, c"vkCmdPipelineBarrier2"),
-                    cmd_copy_buffer: get(ctx, c"vkCmdCopyBuffer"),
-                    cmd_fill_buffer: get(ctx, c"vkCmdFillBuffer"),
-                    cmd_copy_buffer_to_image: get(ctx, c"vkCmdCopyBufferToImage"),
-                    cmd_copy_image_to_buffer: get(ctx, c"vkCmdCopyImageToBuffer"),
-                },
-            }
-        }
-    }
-
     struct Card {
         runner: Runner,
-        gpu: Gpu,
     }
 
     impl Card {
@@ -796,7 +570,6 @@ mod tests {
             let ctx = VkContext::global().expect("VkContext::global");
             Card {
                 runner: Runner::new(ctx).expect("a runner"),
-                gpu: Gpu::load(ctx),
             }
         }
 
@@ -817,9 +590,9 @@ mod tests {
                 paints: paints.to_vec(),
             };
             let mut held = Vec::new();
-            let ctx = self.gpu.ctx;
+            let ctx = self.runner.context();
             let ran = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-                record(&self.gpu, cmd, screen, 1, &work, |thing| held.push(thing));
+                record(ctx, cmd, screen, 1, &work, |thing| held.push(thing));
                 if run {
                     Ok(())
                 } else {
@@ -836,13 +609,13 @@ mod tests {
         fn from_card(&self, paint: &Arc<Paint>) -> (bool, Vec<Box<dyn Send>>) {
             let mut held = Vec::new();
             let mut on_card = false;
-            let ctx = self.gpu.ctx;
-            let _never_run = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            let ctx = self.runner.context();
+            let _never_run = ctx.submit_one_shot::<()>(ctx.graphics_queue(), |cmd| {
                 let mut hold = |thing| held.push(thing);
-                let laid = super::paint_buffer(&self.gpu, cmd, paint, &mut Vec::new(), &mut hold);
+                let laid = super::paint_buffer(ctx, cmd, paint, &mut Vec::new(), &mut hold);
                 let memory = paint.memory();
                 let card = (&**memory as &dyn std::any::Any).downcast_ref::<OnCard>();
-                on_card = laid.is_some() && laid == card.map(|c| c.card.0.buffer);
+                on_card = laid.is_some() && laid == card.map(|c| c.card.buffer);
                 Err(VkError::InvalidArgument("not run".into()))
             });
             (on_card, held)
@@ -856,7 +629,7 @@ mod tests {
         when: &[Point],
         needed: u32,
     ) -> Arc<Paint> {
-        let mut memory = pengvin_loader::screens::memory(Paint::bytes(rect, when.len()));
+        let mut memory = crate::screens::memory(Paint::bytes(rect, when.len()));
         let bytes = memory.bytes_mut();
         let (colours, after) = bytes.split_at_mut(rect.bytes());
         colours.copy_from_slice(pixels.as_flattened());

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::compose::{Composer, Over, PerfHud};
 use super::context::VkContext;
 use super::ffi::*;
@@ -480,20 +480,6 @@ struct Functions {
     present_count: *const c_void,
 }
 
-static REPLACED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-
-unsafe extern "system" fn get_images(device: VkDevice, swapchain: VkSwapchainKHR, count: *mut u32, images: *mut VkImage) -> VkResult {
-    // SAFETY: stored from the DLL's functions before PengVIn calls this (`Swapchain::make`).
-    let f = unsafe { std::mem::transmute::<usize, GetImagesFn>(REPLACED[0].load(Ordering::Acquire)) };
-    unsafe { f(device, swapchain, count, images) }
-}
-
-unsafe extern "system" fn acquire(device: VkDevice, swapchain: VkSwapchainKHR, timeout: u64, sem: VkSemaphore, fence: VkFence, index: *mut u32) -> VkResult {
-    // SAFETY: as in `get_images`.
-    let f = unsafe { std::mem::transmute::<usize, AcquireFn>(REPLACED[1].load(Ordering::Acquire)) };
-    unsafe { f(device, swapchain, timeout, sem, fence, index) }
-}
-
 fn count_shown() {
     if !pengvin_probe::ON {
         return;
@@ -521,13 +507,6 @@ fn count_shown() {
         "frame generation: frames shown"
     );
     *window = Some((now, title, shown));
-}
-
-unsafe extern "system" fn present(queue: VkQueue, info: *const VkPresentInfoKHR) -> VkResult {
-    count_shown();
-    // SAFETY: as in `get_images`.
-    let f = unsafe { std::mem::transmute::<usize, PresentFn>(REPLACED[2].load(Ordering::Acquire)) };
-    unsafe { f(queue, info) }
 }
 
 fn dll_get_device_proc_addr(ctx: &VkContext) -> usize {
@@ -580,7 +559,7 @@ fn layout_of(state: u32) -> VkImageLayout {
 
 /// What one present draws over each frame AMD shows for it.
 pub(crate) struct Shown<'a> {
-    pub composer: Option<&'a Composer>,
+    pub composer: &'a Composer,
     pub over: Option<Over<'a>>,
     /// The mod overlay and performance HUD panels, copied over last in order.
     pub hud: crate::hud::HeldPanels,
@@ -628,13 +607,7 @@ fn output_view(ctx: &VkContext, image: VkImage, format: VkFormat) -> Option<VkIm
         viewType: VK_IMAGE_VIEW_TYPE_2D,
         format,
         components: VkComponentMapping::default(),
-        subresourceRange: VkImageSubresourceRange {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel: 0,
-            levelCount: 1,
-            baseArrayLayer: 0,
-            layerCount: 1,
-        },
+        subresourceRange: VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1),
     };
     let mut view = VK_NULL_HANDLE;
     // SAFETY: a view of an image AMD's swapchain holds until it is made again or destroyed, which drop `VIEWS`.
@@ -679,7 +652,7 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
         SHOWN_ELSEWHERE.store(true, Ordering::Relaxed);
         once!(warn, "frame generation: AMD showed a frame outside PengVIn's present; from the next present the planes over the scene go back into the image it generates from");
     }
-    let over = shown.and_then(|s| Some((s.composer?, s.over.as_ref()?)));
+    let over = shown.and_then(|s| s.over.as_ref().map(|over| (s.composer, over)));
     let view = over.and_then(|(composer, _)| output_view(ctx, image, composer.format()));
     match (over, view) {
         (Some((composer, over)), Some(view)) => {
@@ -710,13 +683,8 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
 /// AMD's swapchain composes on the game queue, inside `vkQueuePresentKHR` on the caller's thread, when its present
 /// queue cannot both draw and compute (`FrameInterpolationSwapChainVK`'s choice of composition mode).
 fn composes_on_game_queue(ctx: &VkContext, family: u32) -> bool {
-    let mut count = 0u32;
-    // SAFETY: a count query, then the properties into room for that count.
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, null_mut()) };
-    let mut families = vec![VkQueueFamilyProperties::default(); count as usize];
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, families.as_mut_ptr()) };
     let both = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-    families.get(family as usize).is_some_and(|f| f.queueFlags & both != both)
+    ctx.queue_families.get(family as usize).is_some_and(|f| f.queueFlags & both != both)
 }
 
 fn queue_submit(ctx: &VkContext) -> Option<unsafe extern "system" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult> {
@@ -762,7 +730,7 @@ fn submit_locked(
     let q = queue.lock();
     if super::anti_lag::pacer_active() && ctx.is_graphics_queue(queue.family(), queue.index()) {
         return unsafe {
-            super::frame_pacer::submit1(ctx, *q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
+            super::frame_pacer::submit1(ctx, &q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
         };
     }
     // SAFETY: the swapchain's submits, on a queue held.
@@ -1121,9 +1089,6 @@ impl Swapchain {
         tracing::info!(screen = ?screen, present_family = present.family(), present_queue = present.index(),
             acquire_family = acquire.family(), acquire_queue = acquire.index(), shows_over,
             "frame generation: AMD's swapchain stands for PengVIn's; with shows_over, the planes over the title's scene are drawn on each frame it shows, after generation");
-        for (slot, f) in REPLACED.iter().zip([f.get_images.map(|f| f as usize), f.acquire.map(|f| f as usize), f.present.map(|f| f as usize)]) {
-            slot.store(f.unwrap_or(0), Ordering::Release);
-        }
         Ok(Self {
             context,
             functions: f,
@@ -1134,16 +1099,17 @@ impl Swapchain {
         })
     }
 
-    pub(crate) fn get_images(&self) -> PFN_vkGetSwapchainImagesKHR {
-        get_images
+    pub(crate) unsafe fn images(&self, device: VkDevice, handle: VkSwapchainKHR, count: &mut u32, out: *mut VkImage) -> VkResult {
+        unsafe { (self.functions.get_images.unwrap())(device, handle, count, out) }
     }
 
-    pub(crate) fn acquire(&self) -> PFN_vkAcquireNextImageKHR {
-        acquire
+    pub(crate) unsafe fn acquire(&self, device: VkDevice, handle: VkSwapchainKHR, ready: VkSemaphore, index: &mut u32) -> VkResult {
+        unsafe { (self.functions.acquire.unwrap())(device, handle, u64::MAX, ready, VK_NULL_HANDLE, index) }
     }
 
-    pub(crate) fn present(&self) -> PFN_vkQueuePresentKHR {
-        present
+    pub(crate) unsafe fn present(&self, queue: VkQueue, info: &VkPresentInfoKHR) -> VkResult {
+        count_shown();
+        unsafe { (self.functions.present.unwrap())(queue, info) }
     }
 
     /// AMD calls `show_frame` for each frame it shows, inside its present: the title's planes over the scene can be
@@ -1155,6 +1121,12 @@ impl Swapchain {
 
     pub(crate) fn extent(&self) -> VkExtent2D {
         self.extent
+    }
+
+    pub(crate) fn drain(&self) {
+        if let Some(fns) = FNS.get() {
+            wait_for_presents(fns, self.context);
+        }
     }
 
     pub(crate) fn recreate(&mut self, ctx: &VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR, pace: bool) -> VkResult {

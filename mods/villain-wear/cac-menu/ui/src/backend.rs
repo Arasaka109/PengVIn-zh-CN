@@ -1,7 +1,3 @@
-//! What the interface needs from the layer below it. The prototype implements it with a studio over a mock
-//! game; the DLL implements it with the runtime (inbox in, snapshot out). The interface never sees the title,
-//! queues, streaming or item ids' meaning: only these calls.
-//!
 //! The three appearances are kept apart here, too: `committed` (what the player accepted), `shown`
 //! (what the character is asked to show: the preview, if any) and `actual` (the title's worn list as last read).
 
@@ -18,6 +14,56 @@ pub struct View {
     /// What the title reports worn. Not the same as `committed`: it differs while a preview or a repair is under way.
     pub actual: Vec<Piece>,
     pub safe_to_save: bool,
+}
+
+pub fn capture_appearance(
+    pieces: impl IntoIterator<Item = Piece>,
+    hair: impl FnOnce(&cac_body_pure::haircol::HairShared) -> Option<cac_body_pure::haircol::Spec>,
+    lead: Option<cac_core::colourway::Lead>,
+    colourways: &cac_core::colourway::ColourwayBook,
+    materials: &cac_core::mat_override::MatOverrideBook,
+) -> Appearance {
+    let mut look = Appearance::new();
+    look.outfit = cac_core::Outfit::from_pieces(pieces);
+    {
+        let body = cac_body_pure::shared::lock();
+        if body.enabled {
+            if let Some(size) = body.ov.size {
+                look.set_body_size(size);
+            }
+            for &(id, value) in &body.ov.ctl {
+                look.set_slider(id, value);
+            }
+        }
+    }
+    {
+        let face = cac_body_pure::face::lock();
+        if face.enabled {
+            for (ctl, &value) in cac_body_pure::face::FACE_CTLS.iter().zip(&face.values.0) {
+                if value.is_finite() && value != 0.0 {
+                    look.face_sliders.push((ctl.key.to_string(), value));
+                }
+            }
+        }
+    }
+    {
+        let eyes = cac_body_pure::eyes::lock();
+        if eyes.enabled {
+            look.eye_rgb = eyes.rgb;
+        }
+    }
+    let spec = {
+        let shared = cac_body_pure::haircol::lock();
+        if shared.enabled { hair(&shared) } else { None }
+    };
+    if let Some(spec) = spec {
+        look.hair_col = cac_body_pure::haircol::payloads(&spec).collect();
+    }
+    if let Some(lead) = lead {
+        look.colourways = colourways.of_lead(lead);
+    }
+    look.mat_overrides = materials.entries().collect();
+    look
 }
 
 pub trait Backend {

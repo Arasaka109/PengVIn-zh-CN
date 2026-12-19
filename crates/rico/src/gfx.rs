@@ -381,7 +381,17 @@ pub fn with_icons(
     add: &[NewIcon],
     frames: u16,
 ) -> Option<Vec<u8>> {
-    let movie = Movie::parse(bytes)?;
+    draw_icons(&Movie::parse(bytes)?, shapes, replace, add, frames)
+}
+
+pub(crate) fn draw_icons(
+    movie: &Movie<'_>,
+    shapes: &[ShapeBody],
+    replace: &HashMap<u16, Vec<u16>>,
+    add: &[NewIcon],
+    frames: u16,
+) -> Option<Vec<u8>> {
+    let bytes = movie.bytes;
     let taken = movie.character_ids();
     if shapes
         .iter()

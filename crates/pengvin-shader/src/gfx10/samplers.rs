@@ -3,7 +3,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::exec::Program;
-use super::{Fields, Flow, Instruction, NULL, Operand, control};
+use super::effects::{self, Vgprs};
+use super::{Fields, Instruction, NULL, Operand, blocks};
 
 /// The sampler fields that decide how a point sampler rounds its coordinates, from a GFX10 S#.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -74,7 +75,7 @@ impl fmt::Display for Why {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Op {
+pub(crate) enum Op {
     Add,
     Carry,
     AddC,
@@ -130,7 +131,7 @@ enum Op {
 }
 
 impl Op {
-    fn apply(self, v: &[u32]) -> u32 {
+    pub(crate) fn apply(self, v: &[u32]) -> u32 {
         let a = v[0];
         let b = v.get(1).copied().unwrap_or(0);
         let c = v.get(2).copied().unwrap_or(0);
@@ -536,22 +537,10 @@ impl State {
             Operand::Scalar { code: NULL, .. } => Value::constant(0),
             Operand::Scalar { code, .. } => self.s.get(usize::from(code)).cloned().unwrap_or(Value::unknown(Cause::NotFollowed("register"))),
             Operand::Literal(v) => Value::constant(v),
-            Operand::Const(c) => match c {
-                128..=192 => Value::constant(u32::from(c - 128)),
-                193..=208 => Value::constant(0u32.wrapping_sub(u32::from(c - 192))),
-                240..=248 => Value::constant(match c {
-                    240 => 0.5f32,
-                    241 => -0.5,
-                    242 => 1.0,
-                    243 => -1.0,
-                    244 => 2.0,
-                    245 => -2.0,
-                    246 => 4.0,
-                    247 => -4.0,
-                    _ => return Value::constant(0x3E22_F983),
-                }.to_bits()),
-                253 => self.scc.clone(),
-                _ => Value::unknown(Cause::NotFollowed("special source")),
+            Operand::Const(253) => self.scc.clone(),
+            Operand::Const(c) => match super::fields::inline(c, 32) {
+                Some(v) => Value::constant(v as u32),
+                None => Value::unknown(Cause::NotFollowed("special source")),
             },
             _ => Value::unknown(Cause::Vector),
         }
@@ -564,16 +553,15 @@ impl State {
             Operand::Scalar { code: NULL, .. } => (Value::constant(0), Value::constant(0)),
             Operand::Scalar { code, .. } => (self.get(op), self.get(&Operand::Scalar { code: code.saturating_add(1), dwords: 1 })),
             Operand::Literal(v) => (Value::constant(v), Value::constant(0)),
-            Operand::Const(c @ 128..=208) => {
-                let lo = self.get(op);
-                let hi = Value::constant(if c > 192 { u32::MAX } else { 0 });
-                (lo, hi)
+            Operand::Const(c @ (128..=208 | 240..=248)) => {
+                let v = super::inline(c, 64).unwrap();
+                (Value::constant(v as u32), Value::constant((v >> 32) as u32))
             }
             _ => (Value::unknown(Cause::NotFollowed("64-bit special source")), Value::unknown(Cause::NotFollowed("64-bit special source"))),
         }
     }
 
-    fn step(&mut self, inst_idx: usize, inst: &Instruction, fields: &Fields, lane_map: &LaneMap) {
+    fn step(&mut self, inst_idx: usize, inst: &Instruction, fields: &Fields, lane_map: &LaneMap, wave64: bool) {
         let name = inst.name().unwrap_or("");
         let mut set: Vec<(u8, Value)> = Vec::new();
         let mut scc: Option<Value> = None;
@@ -633,20 +621,16 @@ impl State {
             _ => {}
         }
         if !lane_map.by_vgpr.is_empty() && name != "v_writelane_b32" {
-            // These write a VGPR picked by M0, so any tracked lane may change.
-            if matches!(name, "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32") {
+            let written = effects::vgprs(fields, name).write;
+            if written == Vgprs::ALL {
                 for (slot, v) in self.lanes.iter_mut().enumerate() {
                     *v = Value::unknown_at(Cause::Vector, Site::Inst(inst_idx, 129 + slot as u16));
                 }
             } else {
-                for op in written_vgprs(name, fields) {
-                    if let Operand::Vector { reg, dwords } = *op {
-                        for r in reg..reg.saturating_add(dwords) {
-                            if let Some(slots) = lane_map.by_vgpr.get(&r) {
-                                for &slot in slots {
-                                    self.lanes[slot] = Value::unknown_at(Cause::Vector, Site::Inst(inst_idx, 129 + slot as u16));
-                                }
-                            }
+                for r in written.regs() {
+                    if let Some(slots) = lane_map.by_vgpr.get(&r) {
+                        for &slot in slots {
+                            self.lanes[slot] = Value::unknown_at(Cause::Vector, Site::Inst(inst_idx, 129 + slot as u16));
                         }
                     }
                 }
@@ -654,16 +638,13 @@ impl State {
         }
         let why = match fields {
             Fields::Valu(_) | Fields::Vintrp { .. } => Cause::Vector,
-            _ if name == "s_getpc_b64" => Cause::ProgramCounter,
+            _ if matches!(name, "s_getpc_b64" | "s_call_b64") => Cause::ProgramCounter,
             _ => Cause::NotFollowed(name),
         };
-        for op in written(fields) {
-            if let Operand::Scalar { code, dwords } = *op {
-                for r in code..code.saturating_add(dwords) {
-                    if let Some(v) = self.s.get_mut(usize::from(r)) {
-                        *v = Value::unknown_at(why, Site::Inst(inst_idx, u16::from(r)));
-                    }
-                }
+        let written = effects::sgprs(fields, name, wave64).write;
+        for (r, v) in self.s.iter_mut().enumerate() {
+            if written.has(r) {
+                *v = Value::unknown_at(why, Site::Inst(inst_idx, r as u16));
             }
         }
         for (r, v) in set {
@@ -833,30 +814,6 @@ impl State {
     }
 }
 
-fn written(fields: &Fields) -> Vec<&Operand> {
-    match fields {
-        Fields::Sop { dst, .. } => dst.iter().collect(),
-        Fields::Smem { data, .. } => data.iter().collect(),
-        Fields::Valu(v) => v.dst.iter().chain(v.carry.iter()).collect(),
-        Fields::Flat { dst, .. } => dst.iter().collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn written_vgprs<'a>(name: &str, fields: &'a Fields) -> Vec<&'a Operand> {
-    match fields {
-        // `v_swap_b32` writes its source as well as its destination.
-        Fields::Valu(v) if name == "v_swap_b32" => v.dst.iter().chain(v.src.first()).collect(),
-        Fields::Valu(v) => v.dst.iter().collect(),
-        Fields::Vintrp { dst, .. } => vec![dst],
-        Fields::Ds { dst, .. } => dst.iter().collect(),
-        Fields::Flat { dst, .. } => dst.iter().collect(),
-        Fields::Buffer { data, .. } if !name.contains("store") => data.iter().collect(),
-        Fields::Image { data, .. } if !name.contains("store") => vec![data],
-        _ => Vec::new(),
-    }
-}
-
 fn join(block: usize, into: &mut State, from: &State) -> bool {
     let mut changed = false;
     for (slot, (a, b)) in into
@@ -878,45 +835,6 @@ fn join(block: usize, into: &mut State, from: &State) -> bool {
     changed
 }
 
-fn blocks(program: &Program) -> Vec<(std::ops::Range<usize>, Vec<usize>)> {
-    let insts = &program.insts;
-    let len = program.code.len();
-    let before = |at: usize| insts.iter().take_while(|i| i.offset < at).last();
-    let flows: Vec<Flow> = insts.iter().map(|i| control(i, len, before).unwrap_or(Flow::Stop)).collect();
-    let mut leader = vec![false; insts.len() + 1];
-    leader[0] = true;
-    for (k, flow) in flows.iter().enumerate() {
-        match *flow {
-            Flow::Next => continue,
-            Flow::Jump(t) | Flow::Branch(t) => {
-                if let Some(i) = program.index(t) {
-                    leader[i] = true;
-                }
-            }
-            Flow::Stop => {}
-        }
-        leader[k + 1] = true;
-    }
-    let starts: Vec<usize> = (0..insts.len()).filter(|&k| leader[k]).collect();
-    let block_of: HashMap<usize, usize> = starts.iter().enumerate().map(|(b, &k)| (k, b)).collect();
-    starts
-        .iter()
-        .enumerate()
-        .map(|(b, &first)| {
-            let end = starts.get(b + 1).copied().unwrap_or(insts.len());
-            let target = |t: usize| program.index(t).and_then(|i| block_of.get(&i).copied());
-            let next = (end < insts.len()).then_some(b + 1);
-            let after = match flows[end - 1] {
-                Flow::Next => next.into_iter().collect(),
-                Flow::Jump(t) => target(t).into_iter().collect(),
-                Flow::Branch(t) => target(t).into_iter().chain(next).collect(),
-                Flow::Stop => Vec::new(),
-            };
-            (first..end, after)
-        })
-        .collect()
-}
-
 pub fn sampler_uses(program: &Program) -> Vec<SamplerUse> {
     let mut uses = Vec::new();
     walk(program, |inst, fields, state| {
@@ -933,64 +851,38 @@ pub fn sampler_uses(program: &Program) -> Vec<SamplerUse> {
     uses
 }
 
-pub fn scalars_before(program: &Program, wanted: &[(usize, u8)]) -> Vec<Value> {
-    let mut out = vec![Value::unknown(Cause::Unreached); wanted.len()];
-    walk(program, |inst, _, state| {
-        for (k, &(at, sgpr)) in wanted.iter().enumerate() {
-            if at == inst.offset {
-                out[k] = match state {
-                    Err(why) => Value::unknown(why),
-                    Ok(s) => s.get(&Operand::Scalar { code: sgpr, dwords: 1 }),
-                };
-            }
-        }
-    });
-    out
-}
-
 fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&State, Cause>)) {
-    let blocks = blocks(program);
+    let Ok(blocks) = blocks::split(&program.insts, program.code.len(), program.wave64) else {
+        for (inst, fields) in program.insts.iter().zip(&program.fields) {
+            visit(inst, fields, Err(Cause::Unsettled));
+        }
+        return;
+    };
+    let returns = blocks::Terminator::returns(blocks.iter().map(|block| &block.term));
     let lane_map = LaneMap::of(program);
     let start = State {
         s: (0..128).map(|r| Value::start(r as u8)).collect(),
         scc: Value::unknown_at(Cause::NotFollowed("SCC at the start"), Site::StartScc),
         lanes: (0..lane_map.len()).map(|i| Value::unknown_at(Cause::Vector, Site::StartLane(i))).collect(),
     };
-    let mut ins: Vec<Option<State>> = vec![None; blocks.len()];
+    let mut flow = blocks::Forward::new(blocks.len(), start, join);
     let mut settled = true;
-    if !blocks.is_empty() {
-        ins[0] = Some(start);
-        let mut work = vec![0usize];
-        let mut steps = 0usize;
-        let step_limit = (130 + lane_map.len()) * blocks.len() + 64;
-        while let Some(b) = work.pop() {
-            steps += 1;
-            // Each slot of a block only ever falls to "two paths" once.
-            if steps > step_limit {
-                settled = false;
-                break;
-            }
-            let Some(mut state) = ins[b].clone() else { continue };
-            for k in blocks[b].0.clone() {
-                state.step(k, &program.insts[k], &program.fields[k], &lane_map);
-            }
-            for &next in &blocks[b].1 {
-                let changed = match &mut ins[next] {
-                    slot @ None => {
-                        *slot = Some(state.clone());
-                        true
-                    }
-                    Some(old) => join(next, old, &state),
-                };
-                if changed && !work.contains(&next) {
-                    work.push(next);
-                }
-            }
+    let mut remaining = (130 + lane_map.len()) * blocks.len() + 64;
+    while let Some((b, mut state)) = flow.next() {
+        if remaining == 0 {
+            settled = false;
+            break;
+        }
+        remaining -= 1;
+        for k in blocks[b].range.clone() {
+            state.step(k, &program.insts[k], &program.fields[k], &lane_map, program.wave64);
+        }
+        for next in blocks[b].term.outgoing(&returns) {
+            flow.send(next, &state);
         }
     }
-    for (b, (range, _)) in blocks.iter().enumerate() {
-        let mut state = ins[b].clone();
-        for k in range.clone() {
+    for (block, mut state) in blocks.iter().zip(flow.inputs) {
+        for k in block.range.clone() {
             let (inst, fields) = (&program.insts[k], &program.fields[k]);
             let here = match &state {
                 None => Err(Cause::Unreached),
@@ -999,7 +891,7 @@ fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&
             };
             visit(inst, fields, here);
             if let Some(s) = &mut state {
-                s.step(k, inst, fields, &lane_map);
+                s.step(k, inst, fields, &lane_map, program.wave64);
             }
         }
     }

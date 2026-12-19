@@ -1,4 +1,5 @@
-use super::{Check, Checks, Function};
+use super::Function;
+use super::checks;
 
 #[derive(Debug, Clone, Copy)]
 pub struct GateStore {
@@ -26,15 +27,4 @@ pub struct GateStore {
     pub counter: usize,
 }
 
-impl Checks for GateStore {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        let Self {
-            store,
-            init,
-            pointer: _,
-            counter: _,
-        } = self;
-        store.push(group, "store", out);
-        init.push(group, "init", out);
-    }
-}
+checks! { GateStore { store, init } ignoring { pointer, counter } }

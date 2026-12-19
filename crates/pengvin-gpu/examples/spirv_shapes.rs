@@ -3,20 +3,13 @@ use std::time::Duration;
 
 use pengvin_shader::SpirvShape;
 
+#[path = "support/cli.rs"]
+mod cli;
+
 fn main() {
-    let usage = || -> ! {
-        eprintln!("usage: spirv_shapes GAME_DIR [--target native|nvidia]");
-        std::process::exit(2);
-    };
-    let mut args = std::env::args_os().skip(1);
-    let Some(game) = args.next() else { usage() };
-    match (args.next(), args.next(), args.next()) {
-        (None, None, None) => {}
-        (Some(flag), Some(name), None) if flag == "--target" => {
-            let Some(named) = name.to_str().and_then(pengvin_gpu::d3d12x::precompile::named_target) else { usage() };
-            pengvin_gpu::d3d12x::precompile::translate_for(named);
-        }
-        _ => usage(),
+    let (game, named) = cli::corpus("spirv_shapes GAME_DIR [--target native|nvidia]");
+    if let Some(named) = named {
+        pengvin_gpu::d3d12x::precompile::translate_for(named);
     }
     let mut seen = HashSet::new();
     let mut stages: Vec<([u8; 32], Duration, SpirvShape)> = Vec::new();
@@ -30,13 +23,7 @@ fn main() {
             }
         },
     );
-    let jobs = match jobs {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
+    let jobs = cli::or_exit(jobs, 1);
     stages.sort_by(|a, b| b.2.words.cmp(&a.2.words).then_with(|| a.0.cmp(&b.0)));
     println!(
         "key\tms\twords\tblocks\tphis\tdead_phis\tselects\tredundant_selects\tunreachable\tdroppable"
@@ -57,7 +44,7 @@ fn main() {
         took += *ms;
         println!(
             "{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            cli::hex(key),
             ms.as_secs_f64() * 1000.0,
             s.words,
             s.blocks,

@@ -1,14 +1,9 @@
-
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use crate::gfx10::exec::{Count, EXEC, Host, Machine, Origin, Program, Trap, Wave};
+use crate::gfx10::exec::{EXEC, Host, Machine, Origin, Program, Trap, Wave};
 use crate::native::ComputeIo;
 
 pub const PAGE: usize = 4096;
-
-pub const CPU_GROUPS: &str = "groups the loop guard cut, run on the CPU from memory as it was before the card: ";
-pub const HEADS: &str = "heads of the loops the guard cut: ";
 
 pub fn wave(io: &ComputeIo, wave64: bool, push: &[u32; 64], group: [u32; 3], wave: u32) -> Option<Wave> {
     let lanes: u32 = if wave64 { 64 } else { 32 };
@@ -193,78 +188,38 @@ impl<'a> Dispatch<'a> {
         shadow: &mut Shadow<M>,
         steps: u64,
     ) -> Ran {
-        self.run_until(groups, shadow, steps, None)
-    }
-
-    pub fn run_until<M: FnMut(u64, &mut [u8]) -> bool>(
-        self,
-        groups: [u32; 3],
-        shadow: &mut Shadow<M>,
-        steps: u64,
-        until: Option<std::time::Instant>,
-    ) -> Ran {
-        self.run_window_until(groups, 0, shadow, steps, until)
-    }
-
-    pub fn run_window_until<M: FnMut(u64, &mut [u8]) -> bool>(
-        self,
-        groups: [u32; 3],
-        first: u32,
-        shadow: &mut Shadow<M>,
-        steps: u64,
-        until: Option<std::time::Instant>,
-    ) -> Ran {
-        let window = (0..groups[2]).flat_map(|z| {
-            (0..groups[1]).flat_map(move |y| (first..groups[0]).map(move |x| [x, y, z]))
-        });
-        self.run_these(window, shadow, steps, until)
-    }
-
-    pub fn run_groups<M: FnMut(u64, &mut [u8]) -> bool>(
-        self,
-        chosen: &[[u32; 3]],
-        shadow: &mut Shadow<M>,
-        steps: u64,
-    ) -> Ran {
-        self.run_these(chosen.iter().copied(), shadow, steps, None)
-    }
-
-    pub fn run_group<M: FnMut(u64, &mut [u8]) -> bool>(
-        self,
-        group: [u32; 3],
-        shadow: &mut Shadow<M>,
-        steps: u64,
-        heads: &[usize],
-    ) -> Group {
-        let mut out = Group { steps: 0, stuck: None, turns: vec![0; heads.len()], entries: vec![0; heads.len()] };
-        let mut counted: Vec<Vec<Count>> = Vec::new();
-        let ended = self.one_group(group, 0, shadow, steps, heads, &mut out.steps, &mut counted);
-        for wave in counted {
-            for ((most, entries), n) in out.turns.iter_mut().zip(out.entries.iter_mut()).zip(wave) {
-                *most = (*most).max(n.most);
-                *entries = (*entries).max(n.entries);
+        let per_group = waves_of(self.io, self.program.wave64);
+        let mut ran = Ran::default();
+        let mut first = 0u32;
+        for z in 0..groups[2] {
+            for y in 0..groups[1] {
+                for x in 0..groups[0] {
+                    let group = [x, y, z];
+                    match self.one_group(group, first, shadow, steps, &mut ran.steps) {
+                        Ok(ended) => ran.waves += ended,
+                        Err((wave, trap)) => {
+                            ran.stuck = Some(Stuck { group, wave, trap });
+                            return ran;
+                        }
+                    }
+                    first += per_group;
+                }
             }
         }
-        out.stuck = ended.err();
-        out
+        ran
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn one_group<M: FnMut(u64, &mut [u8]) -> bool>(
         self,
         group: [u32; 3],
         first: u32,
         shadow: &mut Shadow<M>,
         steps: u64,
-        heads: &[usize],
         taken: &mut u64,
-        counted: &mut Vec<Vec<Count>>,
     ) -> Result<u32, (u32, Trap)> {
         let Dispatch { program, io, push } = self;
         let per_group = waves_of(io, program.wave64);
         let mut live: Vec<(u32, Wave, usize)> = (0..per_group).filter_map(|k| Some((k, wave(io, program.wave64, push, group, k)?, 0))).collect();
-        counted.clear();
-        counted.resize(per_group as usize, heads.iter().map(|&h| Count::new(h, program.loop_span(h))).collect());
         let shared = live.len() > 1;
         let mut lds = Wave::new(io.lds_bytes() as usize);
         let mut ended = 0;
@@ -279,11 +234,9 @@ impl<'a> Dispatch<'a> {
                 let mut machine = Machine::new(program, w, shadow);
                 machine.code_base = super::CODE;
                 machine.limit = steps;
-                machine.counts = std::mem::take(&mut counted[k as usize]);
                 let outcome = machine.run_from(from, shared);
                 *taken += machine.fx.steps;
-                let Machine { wave: mut w, fx, counts, .. } = machine;
-                counted[k as usize] = counts;
+                let Machine { wave: mut w, fx, .. } = machine;
                 shadow.absorb(fx.writes, first + k);
                 if shared {
                     std::mem::swap(&mut w.lds, &mut lds.lds);
@@ -300,72 +253,4 @@ impl<'a> Dispatch<'a> {
         }
         Ok(ended)
     }
-
-    fn run_these<M: FnMut(u64, &mut [u8]) -> bool>(
-        self,
-        groups: impl Iterator<Item = [u32; 3]>,
-        shadow: &mut Shadow<M>,
-        steps: u64,
-        until: Option<std::time::Instant>,
-    ) -> Ran {
-        let Dispatch { program, io, .. } = self;
-        let per_group = waves_of(io, program.wave64);
-        let mut ran = Ran::default();
-        let mut ordinal = 0u32;
-        let mut counted = Vec::new();
-        for group in groups {
-            if until.is_some_and(|until| std::time::Instant::now() >= until) {
-                ran.late = true;
-                return ran;
-            }
-            let first = ordinal;
-            ordinal += per_group;
-            match self.one_group(group, first, shadow, steps, &[], &mut ran.steps, &mut counted) {
-                Ok(ended) => ran.waves += ended,
-                Err((wave, trap)) => {
-                    ran.stuck = Some(Stuck { group, wave, trap });
-                    return ran;
-                }
-            }
-        }
-        ran
-    }
-}
-
-pub struct Group {
-    pub steps: u64,
-    pub stuck: Option<(u32, Trap)>,
-    pub turns: Vec<u64>,
-    pub entries: Vec<u64>,
-}
-
-pub enum Outcome {
-    Ended,
-    Limit(usize),
-    Stuck(String),
-}
-
-pub struct GroupRun {
-    pub outcome: Outcome,
-    pub steps: u64,
-    pub turns: Vec<u64>,
-    pub entries: Vec<u64>,
-    pub pages: Vec<u64>,
-    pub wrote: Vec<u64>,
-}
-
-pub struct Wrote {
-    pub set: Box<[u64; PAGE / 64]>,
-    pub groups: u32,
-}
-
-pub type Pages = HashMap<u64, Option<Arc<[u8; PAGE]>>>;
-
-pub struct All {
-    pub groups: HashMap<[u32; 3], GroupRun>,
-    pub pages: Pages,
-    pub wrote: HashMap<u64, Wrote>,
-    pub workers: usize,
-    pub late: bool,
-    pub full: bool,
 }

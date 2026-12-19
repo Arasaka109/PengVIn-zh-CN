@@ -17,15 +17,6 @@ pub const TWINS: [(u32, u32); 5] = [
     (0x696f_8cd4, 0xad37_e894), // costumeanimal 000 onesie, material 228ee579 (INFERRED: tints 06 06 06 vs 00 00 00)
 ];
 
-/// Female-rig fur pieces with no male twin (costumeanimal_fr1_000 plain onesie).
-pub const FEMALE_ONLY: [u32; 1] = [0xc620_dae0];
-
-/// A fur piece made for the male rig only (no female-rig version in the title data, DC-furry-items.md): it is put on a
-/// female body anyway, where the fur remesh fits it.
-pub fn male_rig_only(item: u32) -> bool {
-    !FEMALE_ONLY.contains(&item) && !TWINS.iter().any(|&(_, f)| f == item) && twin(item).is_none()
-}
-
 /// The other rig's piece of the same design.
 pub fn twin(item: u32) -> Option<u32> {
     TWINS.iter().find_map(|&(m, f)| if m == item { Some(f) } else if f == item { Some(m) } else { None })
@@ -99,14 +90,6 @@ mod tests {
         let all: Vec<u32> = TWINS.iter().flat_map(|t| [t.0, t.1]).collect();
         let set: std::collections::HashSet<u32> = all.iter().copied().collect();
         assert_eq!(set.len(), all.len());
-    }
-
-    #[test]
-    fn male_only_marks() {
-        assert!(male_rig_only(0xf253_ef95), "cat head: no fr1 twin");
-        assert!(!male_rig_only(0x54a6_0902), "has a female twin");
-        assert!(!male_rig_only(0x4b7b_1777), "is the female piece");
-        assert!(!male_rig_only(0xc620_dae0));
     }
 
     #[test]

@@ -352,7 +352,7 @@ impl Inputs {
         let right = [view[0], view[4], view[8]];
         let up = [view[1], view[5], view[9]];
         let forward = [-view[2], -view[6], -view[10]];
-        let position = pengvin_loader::script_hook::camera()?[0];
+        let position = crate::frame::camera()?;
         if !position.iter().chain(view.iter()).all(|v| v.is_finite()) {
             return None;
         }
@@ -453,12 +453,12 @@ impl Effect {
         let part = self.part;
         let ctx = backend::get().ok_or("Vulkan device unavailable")?.ctx;
         let e = &ctx.extensions;
-        if ctx.vendor_id != 0x1002
+        if ctx.properties.vendor_id != 0x1002
             || !e.fp8_cooperative_matrix
             || !e.dlss_matrix
             || !e.push_descriptor
             || !e.compute_derivative_groups[0]
-            || !ctx.subgroup_size_control
+            || !ctx.subgroups.control
         {
             return Err("Requires RDNA 4 with FP8 cooperative matrices, linear derivatives, subgroup size control and push descriptors".into());
         }
@@ -490,7 +490,7 @@ impl Effect {
                 handle,
                 destroy: bridge.destroy,
                 lighting: (part == Part::Lighting).then(|| {
-                    views.map(|view| ctx.sampled_image_tsharp(view, VK_IMAGE_LAYOUT_GENERAL as i32))
+                    views.map(|view| ctx.sampled_image_tsharp(view, VK_IMAGE_LAYOUT_GENERAL))
                 }),
                 size,
             }));

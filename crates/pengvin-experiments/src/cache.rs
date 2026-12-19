@@ -28,6 +28,10 @@ fn sets() -> impl Iterator<Item = PathBuf> {
         })
 }
 
+fn directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
 fn bytes(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let mut pending = vec![path.to_path_buf()];
@@ -90,7 +94,7 @@ pub fn driver_bytes(path: &Path) -> Option<u64> {
         "PengVIn/mesa",
     ] {
         let dir = path.join(name);
-        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        if directory(&dir) {
             size = Some(size.unwrap_or(0u64).saturating_add(bytes(&dir)));
         }
     }
@@ -122,7 +126,7 @@ fn evict() {
 fn stamps(source: &Path) -> Vec<(&'static str, [u8; 33])> {
     use std::io::Read;
     let dir = source.join("shader-objects");
-    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if !directory(&dir) {
         return Vec::new();
     }
     ["first-uses.stamp", "precompile-complete.stamp"]
@@ -156,7 +160,7 @@ fn import(
     let mut remaining = 500_000usize;
     while let Some(relative) = pending.pop() {
         let dir = source.join(&relative);
-        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        if !directory(&dir) {
             complete = false;
             continue;
         }
@@ -466,10 +470,10 @@ impl Locality {
         nvidia: bool,
         completed: usize,
     ) -> Estimate {
-        use crate::model::{Collector, Policy};
+        use crate::model::Policy;
         let study = &offer.experiment.settings;
         let plan = &offer.experiment.plan;
-        let remaining = &plan.sequence()[completed..];
+        let remaining = &plan.order[completed..];
         let snapshots = plan.builds();
         let variants = remaining.iter().copied().collect::<HashSet<_>>();
         let builds = variants
@@ -529,7 +533,7 @@ impl Locality {
                 }
                 Scenario::Compilation => preparations,
                 _ => {
-                    let diagnostic = study.collect.contains(&Collector::Allocations);
+                    let diagnostic = study.diagnostic();
                     preparations
                         + remaining
                             .iter()

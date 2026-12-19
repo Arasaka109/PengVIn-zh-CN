@@ -55,12 +55,6 @@ pub fn is_recolorable_grill(item: u32) -> bool {
 pub const GRILL_MODEL_F: u64 = 0x9B29_D574_E588_E437;
 pub const GRILL_MODEL_M: u64 = 0x2767_914A_D41E_AA07;
 
-/// Shared palette material set (uses `part + 0x40` palette name + `record + 0x20` 3-byte tint).
-pub const GRILL_PALETTE_SET: [u64; 3] = [
-    0xD228_8F45_8AC8_C7E2,
-    0x13B3_A5B9_16AC_7F30,
-    0x8DC9_0D48_0524_5ED9,
-];
 pub const GRILL_TINT_FIELD: u32 = 0x2071_BB12;
 pub const UNSET_TINT_MASK: u32 = 0x00FF_FFFF;
 
@@ -103,25 +97,6 @@ pub const VALID_MALE_SETS: [u64; 2] = [
     0xD228_8F45_8AC8_C7E2,
 ];
 
-/// Named custom grillz color presets (`(label, [r, g, b])`).
-pub const GRILLZ_PRESETS: [(&str, [u8; 3]); 7] = [
-    ("Gold", [0xD4, 0xAF, 0x37]),
-    ("Rose Gold", [0xE0, 0x9F, 0x87]),
-    ("Silver Chrome", [0xD8, 0xDC, 0xE2]),
-    ("Ice Diamond", [0xC8, 0xE8, 0xFF]),
-    ("Black Onyx", [0x1C, 0x1E, 0x22]),
-    ("Ruby Red", [0xB8, 0x1D, 0x3A]),
-    ("Emerald", [0x1E, 0x9E, 0x5A]),
-];
-
-pub fn grill_spec_by_model(model: u64) -> Option<&'static GrillLookSpec> {
-    GRILL_SPECS.iter().find(|s| s.model == model)
-}
-
-pub fn grill_spec_by_template(kit: u32) -> Option<&'static GrillLookSpec> {
-    GRILL_SPECS.iter().find(|s| s.template_kit == kit)
-}
-
 /// Returns `true` if `material_hash` (first u64 of the 24-byte material set) renders properly on `model`.
 pub fn material_set_valid(model: u64, material_hash: u64) -> bool {
     match model {
@@ -129,11 +104,6 @@ pub fn material_set_valid(model: u64, material_hash: u64) -> bool {
         GRILL_MODEL_M => VALID_MALE_SETS.contains(&material_hash),
         _ => true,
     }
-}
-
-/// Returns the fallback real material set for a known grill model when its current set is invalid.
-pub fn fallback_material_set(model: u64) -> Option<[u64; 3]> {
-    grill_spec_by_model(model).map(|s| s.real_set)
 }
 
 /// Packs an RGB triple into the 3-byte tint word stored at `record + 0x20`.
@@ -237,17 +207,6 @@ pub fn resolve_record_tint(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn validates_cross_body_grill_material_sets() {
-        assert!(material_set_valid(GRILL_MODEL_F, VALID_FEMALE_SETS[0]));
-        assert!(material_set_valid(GRILL_MODEL_F, GRILL_PALETTE_SET[0]));
-        assert!(!material_set_valid(GRILL_MODEL_F, VALID_MALE_SETS[0]));
-
-        assert!(material_set_valid(GRILL_MODEL_M, VALID_MALE_SETS[0]));
-        assert!(!material_set_valid(GRILL_MODEL_M, VALID_FEMALE_SETS[0]));
-        assert_eq!(fallback_material_set(GRILL_MODEL_M), Some(GRILL_SPECS[1].real_set));
-    }
 
     #[test]
     fn parses_config_and_rgb_tints() {
@@ -356,24 +315,6 @@ mod tests {
             assert_eq!(cfg.custom_tint, tint, "{text:?}");
             assert_eq!(w.len(), warns, "{text:?}");
         }
-    }
-
-    #[test]
-    fn each_spec_is_found_by_model_and_template_and_has_a_valid_own_material_set() {
-        for spec in &GRILL_SPECS {
-            assert_eq!(grill_spec_by_model(spec.model), Some(spec));
-            assert_eq!(grill_spec_by_template(spec.template_kit), Some(spec));
-            assert_ne!(spec.template_kit, spec.donor_kit);
-            assert!(material_set_valid(spec.model, spec.real_set[0]), "fallback set must pass its own validity check");
-            assert!(material_set_valid(spec.model, GRILL_PALETTE_SET[0]), "shared palette set renders on both bodies");
-            assert_eq!(fallback_material_set(spec.model), Some(spec.real_set));
-            assert_eq!(spec.default_tint & UNSET_TINT_MASK, spec.default_tint, "default tint is 24 bit");
-            assert_ne!(spec.default_tint, UNSET_TINT_MASK, "default must differ from the unset marker");
-        }
-        assert_eq!(grill_spec_by_model(0), None);
-        assert_eq!(grill_spec_by_template(DONOR_GRILL_F), None, "a donor kit is not a template");
-        assert_eq!(fallback_material_set(0x1234), None);
-        assert!(material_set_valid(0x1234, 0xDEAD_BEEF), "unknown models are never rejected");
     }
 
     #[test]

@@ -1,9 +1,9 @@
 use pengvin_hle::modules::audio::{sink, speakers};
-use pengvin_loader::keyboard_events::controls;
+use rico::keyboard_events::controls;
 use serde::Serialize;
 
 use super::Mark;
-use crate::pengvin_menu::{self, config, gpu_caps::UpscalerBackend};
+use crate::pengvin_menu::{self, config, gpu_caps};
 
 #[derive(Serialize)]
 pub(super) struct Moment<'a> {
@@ -102,7 +102,7 @@ pub(super) fn read<'a>(mark: &'a Mark, mods: &[Mod]) -> Moment<'a> {
 }
 
 pub(super) fn mods() -> Vec<Mod> {
-    pengvin_loader::mods::loaded_mods()
+    pengvin_runtime::mods::loaded_mods()
         .into_iter()
         .map(|loaded| Mod {
             id: loaded.id,
@@ -116,7 +116,7 @@ fn graphics() -> Option<Graphics> {
     let boot = pengvin_menu::boot_state()?;
     Some(Graphics {
         output: [boot.rx, boot.ry],
-        upscaler: UpscalerBackend::from_i32(boot.upscaler).name(),
+        upscaler: gpu_caps::name(gpu_caps::upscaler(boot.upscaler)),
         quality: config::upscaler_quality_name(config::upscaler_quality()),
         frame_generation: config::frame_generation(),
         settings: config::summary(),

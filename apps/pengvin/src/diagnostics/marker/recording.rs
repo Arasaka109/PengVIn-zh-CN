@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use pengvin_core::diagnostics::Category;
-use pengvin_loader::keyboard_events::controls;
+use rico::keyboard_events::controls;
 use serde::Serialize;
 
 use super::Installed;

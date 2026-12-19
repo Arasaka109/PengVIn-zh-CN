@@ -1,3 +1,4 @@
+use crate::vk::Submission;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -23,7 +24,7 @@ thread_local! {
     static NAMED: Cell<Kind> = const { Cell::new(Kind::Other) };
 }
 
-pub(crate) fn on() -> bool {
+fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics") && *ON.get_or_init(|| std::env::var("RADV_UM_STATS").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
@@ -42,30 +43,18 @@ impl Drop for Named {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Batch {
-    pub(crate) cmds: u32,
-    pub(crate) waits: u32,
-    pub(crate) signals: u32,
-}
-
-/// RADV splits a submission past 192 command buffers.
-pub(crate) fn predicted_cs(batches: &[Batch]) -> u32 {
-    let mut cs = 0;
-    let mut group: Option<Batch> = None;
-    for &b in batches {
-        group = Some(match group {
-            Some(g) if g.signals > 0 && (b.cmds > 0 || b.waits > 0) => {
-                cs += u32::from(g.cmds > 0);
-                b
-            }
-            Some(g) => Batch { cmds: g.cmds + b.cmds, waits: g.waits + b.waits, signals: g.signals + b.signals },
-            None => b,
-        });
+pub(crate) fn predicted_cs(batches: &[Submission<'_>]) -> u32 {
+    let mut count = 0;
+    let mut pending = false;
+    for batch in batches {
+        pending |= !batch.cmds.is_empty();
+        if pending && !batch.signals.is_empty() {
+            count += 1;
+            pending = false;
+        }
     }
-    cs + group.map_or(0, |g| u32::from(g.cmds > 0))
+    count + u32::from(pending)
 }
-
 
 static COUNTS: [[AtomicU64; 4]; KINDS] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS];
 
@@ -89,7 +78,10 @@ fn step(last: u64, now: u8) -> (u64, bool, bool) {
     (u64::from(newer) << 8 | u64::from(now), after, between)
 }
 
-pub(crate) fn sent(lane: usize, batches: &[Batch], inline: bool) {
+pub(crate) fn sent(lane: usize, batches: &[Submission<'_>], inline: bool) {
+    if !on() {
+        return;
+    }
     let named = NAMED.with(Cell::get);
     let kind = if inline && named == Kind::Title { Kind::InlinePrologue } else { named };
     let cs = predicted_cs(batches);
@@ -99,7 +91,7 @@ pub(crate) fn sent(lane: usize, batches: &[Batch], inline: bool) {
     }
     let title = match kind {
         Kind::Signal => Some(SIGNAL),
-        Kind::Title | Kind::InlinePrologue if batches.iter().any(|b| b.cmds > 0) => Some(LIST),
+        Kind::Title | Kind::InlinePrologue if cs != 0 => Some(LIST),
         _ => None,
     };
     if let (Some(now), Some(last)) = (title, LAST.get(lane)) {

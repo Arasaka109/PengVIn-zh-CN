@@ -7,7 +7,7 @@
 //!
 //! On the title's script thread (VISE tick), every 500 ms: guards (VISE attached, no loading screen, no model change in
 //! flight), the player ped (a new handle = respawn: restore), paused while the menu is open or the player is dead, the
-//! REAL player's worn list against villain-wear-furry.tsv (furry_aggro::wearing_furry: the player's metaped, never the
+//! REAL player's worn list against villain-wear-furry.tsv (furry_aggro::in_fur: the player's metaped, never the
 //! preview copy or the parlor ped), then per nearby ped the facts of `Cand`, the machine's plan, and its acts.
 //!
 //! Every native call is inside `guard::guarded`. A fault, or VISE refusing a native this needs, turns the feature off
@@ -22,7 +22,6 @@
 //! UNVERIFIED in the title (nothing here has run): see findings/DL-fur-hostility.md section 3 (LOS BOOLs, _IS_PED_A_COP,
 //! IS_PED_ARMED flags, TURN_PED_TO_FACE_ENTITY cells, whether combat / flee / cower tasks on ambient peds hold, the star).
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering::*;
 use std::sync::{Mutex, OnceLock};
 
@@ -30,72 +29,18 @@ use cac_core::menu_settings as ms;
 
 use crate::fur_hostility_logic::{self as hl, Act, Cand, Pause, Reaction, Why};
 use crate::preview_copy::{base, H};
-use crate::vise_link::invoke;
 
-pub(crate) mod nat {
-    // Already used by furry_aggro.rs / target.rs / preview_copy.rs (same hashes):
-    pub const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
-    pub const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A_64F3_8E2B_40A7;
-    pub const GET_PED_NEARBY_PEDS: u64 = 0x8173_B594_DC07_0A03; // (Ped, Any* out, int ignoreType)
-    pub const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914; // (Entity) -> BOOL
-    pub const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E; // (Entity) -> BOOL
-    pub const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB; // (Ped) -> BOOL
-    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077; // (Entity) -> BOOL (never IS_PED_DEAD_OR_DYING: Kerosene)
-    pub const IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2; // (Ped) -> BOOL
-    pub const IS_PED_IN_COMBAT: u64 = 0x9959_D871_B7A6_0E03; // (Ped, Ped target) -> BOOL
-    pub const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C; // (Entity) -> model key
-    pub const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9; // (Entity, BOOL alive) -> Vector3 cells
-    pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED; // VISE law-peds-world 2.2: Ped(16B) + BOOL = 3 cells
-    // target.rs (Kerosene game.cpp npcRefused / storyPed):
-    pub const GET_SECONDARY_PLAYER_PED: u64 = 0xDA47_D31E_9BE2_9968; // VI_GET_SECONDARY_PLAYER_PED () -> Ped
-    pub const GET_PERSCHAR_INDEX_FROM_PED_INDEX: u64 = 0xC2AF_EF69_CD5E_1C47; // (Ped) -> perschar
-    pub const PERSCHAR_CHARACTER_HASH: u64 = 0xE14D_40F7_F7B2_B95D; // (perschar) -> Hash
-    pub const GET_ENTITY_POPULATION_TYPE: u64 = 0x4928_47A4_521D_779D; // (Entity) -> type; Kerosene game.cpp:395
-    // New here. Hash: VISE profiles/natives.1.0.2.1.json; layout: the VISE doc named.
-    /// h,h,b,b->b, docs/re-shards/sweep-ped-entity-player-1.0.2.1.md:1053 (corroborated); Kerosene natives.h:1056.
-    pub const HAS_ENTITY_CLEAR_LOS_TO_ENTITY: u64 = 0xD2DC_5E53_0320_0848;
-    /// h,b,b,b->b, docs/natives-verified-1.0.2.1.md:279; Kerosene engine_vicehook.cpp:157 passes FALSE x3.
-    pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
-    /// h,b->h, docs/natives-verified-1.0.2.1.md:217.
-    pub const GET_VEHICLE_PED_IS_IN: u64 = 0xE5D1_5782_9F6B_52FE;
-    /// h->b, docs/re-shards/sweep-veh-obj-systems-1.0.2.1.md:317 (corroborated).
-    pub const IS_VEHICLE_STOPPED: u64 = 0x8CEC_ADBE_873C_CEE5;
-    /// h,i32->b, docs/natives-verified-1.0.2.1.md:312. Flag meaning (GTA V: 1 melee, 2 explosive, 4 gun) UNVERIFIED.
-    pub const IS_PED_ARMED: u64 = 0xF5C1_568E_3496_F097;
-    /// h->b, docs/re-shards/sweep-ped-entity-player-1.0.2.1.md:701 (rage.tools exe-ghidra-consensus); meaning UNVERIFIED.
-    pub const IS_PED_A_COP: u64 = 0xCC53_2654_BF7A_E433;
-    /// h->u32, docs/re-shards/ped-camera-world-1.0.2.1.md:198 (corroborated); COP group: Kerosene POLICE.md (in the title).
-    pub const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9D26_A0FB_8242_2FB7;
-    /// h,h,u32,i32,i32,i32, docs/re-shards/ped-camera-world-1.0.2.1.md:264; Kerosene npc.cpp:200 (ped, me, 0, 0, 0, 0).
-    pub const TASK_COMBAT_PED: u64 = 0xF845_3B7B_0E99_1B7B;
-    /// h,h,i32,u64, docs/re-shards/sweep-misc-remaining-1.0.2.1.md:129; Kerosene npc.cpp:195 (ped, me, 0, 0).
-    pub const TASK_FLEE_PED: u64 = 0x9202_8316_02BA_E8A5;
-    /// h,i32,h,i32, docs/re-shards/ped-camera-world-1.0.2.1.md:265; Kerosene npc.cpp:219 (ped, 10000, me, 0).
-    pub const TASK_COWER: u64 = 0x716F_71EA_C14E_0161;
-    /// h,h,i32,_,f32,_ (cells +0x28 and +0x38 unread), docs/re-shards/sweep-misc-remaining-1.0.2.1.md:212/246.
-    pub const TASK_TURN_PED_TO_FACE_ENTITY: u64 = 0xEEAC_AC53_A52D_C2BF;
-    /// Ped(16B), i32 -> i32, docs/re-deep/law-peds-world-1.0.2.1.md 1.5 (verified); Kerosene player.cpp:74.
-    pub const GET_PLAYER_WANTED_LEVEL: u64 = 0xF674_0262_543A_CD06;
-    /// Ped(16B), i32 level, docs/re-deep/law-peds-world-1.0.2.1.md 1.5 (verified, immediate, raises the cap).
-    pub const SET_PLAYER_WANTED_LEVEL: u64 = 0x88C9_7E5E_37D8_2C5F;
-    /// UNVERIFIED (behind furry_hostility_unverified): h,h,b,b with +0x20 unread, sweep-ped-entity-player:106
-    /// ("rage.tools estimate low"). Used as the "insult" on top of the stare.
-    pub const REACT_TO_PED: u64 = 0xCB94_482D_D1E2_9278;
-}
+use crate::ambient::{self as nv, Log, R, call, maybe};
+
+use crate::nat;
 
 /// Kerosene research/bodyguards/POLICE.md: police models are created in the `COP` relationship group.
-/// Shared with vehicle_gate.rs (same hash and call shape, cited in `nat`).
-pub(crate) const PLAYER_PED_ID: u64 = nat::PLAYER_PED_ID;
-pub(crate) const IS_PED_IN_ANY_VEHICLE: u64 = nat::IS_PED_IN_ANY_VEHICLE;
-
 const COP_GROUP: u32 = 0xA49E_591C;
 /// IS_PED_ARMED flags: gun | explosive (GTA V meaning, UNVERIFIED here).
 const ARMED_FLAGS: u64 = 6;
 const STARE_MS: u64 = 6_000;
 const COWER_MS: u64 = 10_000;
 const LOG_PER_EVENT: u32 = 40;
-const MAX_ARRAY: u64 = 512;
-const MAX_EXAMINED: usize = 64;
 /// The settings file is written once the menu's value has been still this long.
 const SAVE_AFTER_MS: u64 = 700;
 
@@ -113,54 +58,9 @@ struct State {
     m: hl::Machine,
     next_scan: u64,
     last_me: Option<H>,
-    logged: HashMap<&'static str, u32>,
+    log: Log,
     cop_models: Vec<u64>,
     stopped: bool,
-}
-
-#[derive(Debug)]
-#[allow(dead_code)] // read through Debug in the fault line
-enum Bad {
-    Fault(&'static str, crate::guard::Fault),
-    Refused(&'static str),
-}
-
-type R<T> = Result<T, Bad>;
-
-fn call(name: &'static str, hash: u64, args: &[u64]) -> R<[u64; 4]> {
-    match crate::guard::guarded(|| invoke(hash, args)) {
-        Ok(Some(r)) => Ok(r),
-        Ok(None) => Err(Bad::Refused(name)),
-        Err(f) => Err(Bad::Fault(name, f)),
-    }
-}
-
-fn yes(name: &'static str, hash: u64, args: &[u64]) -> R<bool> {
-    call(name, hash, args).map(|r| r[0] as u32 != 0)
-}
-
-/// An optional fact: refused = None (not a fault); a hardware fault still is one.
-fn maybe(name: &'static str, hash: u64, args: &[u64]) -> R<Option<[u64; 4]>> {
-    match call(name, hash, args) {
-        Ok(r) => Ok(Some(r)),
-        Err(Bad::Refused(_)) => Ok(None),
-        Err(b) => Err(b),
-    }
-}
-
-fn log_ev(st: &mut State, ev: &'static str, detail: String) {
-    let n = st.logged.entry(ev).or_insert(0);
-    *n += 1;
-    if *n > LOG_PER_EVENT {
-        return;
-    }
-    let tail = if *n == LOG_PER_EVENT { " (last line of this event this session)" } else { "" };
-    crate::log(&format!("{ev}: {detail}{tail}"));
-    crate::probe_live::emit_ext(ev, &[("detail", detail)]);
-}
-
-fn hx(h: H) -> String {
-    format!("{:x}:{:x}", h.0, h.1)
 }
 
 /// Main thread at load: the config, and the Settings page's values (render config, then the settings file).
@@ -217,16 +117,16 @@ pub fn tick() {
     persist(now);
     let Some(base_cfg) = CFG.get() else { return };
     let Ok(mut slot) = STATE.try_lock() else { return };
-    let st = slot.get_or_insert_with(|| State { m: hl::Machine::new(now ^ (base() as u64).rotate_left(17)), next_scan: 0, last_me: None, logged: HashMap::new(), cop_models: Vec::new(), stopped: false });
+    let st = slot.get_or_insert_with(|| State { m: hl::Machine::new(now ^ (base() as u64).rotate_left(17)), next_scan: 0, last_me: None, log: Log::new(LOG_PER_EVENT), cop_models: Vec::new(), stopped: false });
     if st.m.disabled {
         return;
     }
-    if crate::gate_feed::SHUTDOWN.load(Relaxed) {
+    if crate::stopping() {
         if !st.stopped {
             st.stopped = true;
             let acts = st.m.clear_all(Why::Stopped);
             let _ = run(st, base_cfg, &acts, None);
-            log_ev(st, "furry_hostility_off", format!("why=dll_stopping restored={}", acts.len()));
+            st.log.detail("furry_hostility_off", format!("why=dll_stopping restored={}", acts.len()));
         }
         return;
     }
@@ -238,37 +138,33 @@ pub fn tick() {
     if let Err(b) = scan(st, &cfg, now) {
         let acts = st.m.fault();
         let _ = run(st, &cfg, &acts, None);
-        log_ev(st, "furry_hostility_fault", format!("{b:?}; feature off for this session, restored {} peds", acts.len()));
+        st.log.detail("furry_hostility_fault", format!("{b:?}; feature off for this session, restored {} peds", acts.len()));
     }
 }
 
 fn scan(st: &mut State, cfg: &hl::Config, now: u64) -> R<()> {
-    if base() == 0 || !crate::vise_link::attached() {
-        return Ok(());
-    }
-    if crate::model_swap::BUSY.load(Relaxed) || yes("GET_IS_LOADING_SCREEN_ACTIVE", nat::GET_IS_LOADING_SCREEN_ACTIVE, &[])? {
-        return Ok(()); // keep state, look again later
-    }
-    let r = call("PLAYER_PED_ID", nat::PLAYER_PED_ID, &[])?;
-    let me: H = (r[0], r[1]);
-    if (me.0 | me.1) == 0 {
-        return Ok(());
-    }
+    let Some(me) = nv::player()? else { return Ok(()) };
     let respawn = st.last_me.is_some_and(|l| l != me);
     st.last_me = Some(me);
     let pause = if crate::preview_copy::WANT.load(Relaxed) {
         Some(Pause::MenuOpen)
     } else if respawn {
         Some(Pause::Respawn)
-    } else if yes("IS_ENTITY_DEAD", nat::IS_ENTITY_DEAD, &[me.0, me.1])? {
+    } else if nv::dead(me)? {
         Some(Pause::PlayerDead)
     } else {
         None
     };
     // a player swapped into an animal: off (as furry_aggro)
-    let furry = yes("IS_PED_HUMAN", nat::IS_PED_HUMAN, &[me.0, me.1])? && crate::furry_aggro::wearing_furry();
+    let furry = crate::furry_aggro::in_fur(me)?.1;
     let active = furry && pause.is_none() && (cfg.npc_on() || cfg.police_on());
-    let cands = if active { nearby(st, cfg, me)? } else { Vec::new() };
+    let cands = if active {
+        // busy lock: no scan this tick rather than risk tasking the copy
+        let Some(cands) = nearby(st, cfg, me)? else { return Ok(()) };
+        cands
+    } else {
+        Vec::new()
+    };
     let wanted = if active && cfg.police_on() { maybe("GET_PLAYER_WANTED_LEVEL", nat::GET_PLAYER_WANTED_LEVEL, &[me.0, me.1])?.map(|r| r[0] as i32) } else { None };
     let acts = st.m.plan(cfg, &hl::Scan { now, furry, pause, wanted, cands: &cands });
     run(st, cfg, &acts, Some((me, &cands)))
@@ -278,11 +174,10 @@ fn scan(st: &mut State, cfg: &hl::Config, now: u64) -> R<()> {
 fn run(st: &mut State, cfg: &hl::Config, acts: &[Act], ctx: Option<(H, &[Cand])>) -> R<()> {
     for a in acts {
         match *a {
-            Act::State(on, why) => log_ev(st, if on { "furry_hostility_on" } else { "furry_hostility_off" }, format!("why={why}")),
+            Act::State(on, why) => st.log.detail(if on { "furry_hostility_on" } else { "furry_hostility_off" }, format!("why={why}")),
             Act::Clear(h, why) => {
-                let alive = yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[h.0, h.1]).unwrap_or(false) && !yes("IS_ENTITY_DEAD", nat::IS_ENTITY_DEAD, &[h.0, h.1]).unwrap_or(true);
-                let res = if alive { Some(call("CLEAR_PED_TASKS", nat::CLEAR_PED_TASKS, &[h.0, h.1, 0]).is_ok()) } else { None };
-                log_ev(st, "restore", format!("ped={} why={} cleared={}", hx(h), why.as_str(), match res { Some(true) => "yes", Some(false) => "failed", None => "gone_or_dead" }));
+                let res = nv::restore(h);
+                st.log.detail("restore", format!("ped={} why={} cleared={res}", nv::hx(h), why.as_str()));
             }
             Act::Task(h, reaction) => {
                 let Some((me, cands)) = ctx else { continue };
@@ -293,16 +188,16 @@ fn run(st: &mut State, cfg: &hl::Config, acts: &[Act], ctx: Option<(H, &[Cand])>
                     r if r.is_fight() => "npc_fight",
                     _ => "npc_react",
                 };
-                log_ev(st, ev, format!("ped={} kind={} dist_m={d:.1}", hx(h), reaction.as_str()));
+                st.log.detail(ev, format!("ped={} kind={} dist_m={d:.1}", nv::hx(h), reaction.as_str()));
             }
             Act::Spotted(h) => {
                 let d = ctx.and_then(|(_, c)| c.iter().find(|c| c.h == h)).map_or(-1.0, |c| c.dist_m);
-                log_ev(st, "cop_spotted", format!("ped={} dist_m={d:.1} star=yes", hx(h)));
+                st.log.detail("cop_spotted", format!("ped={} dist_m={d:.1} star=yes", nv::hx(h)));
             }
             Act::SetWanted(n) => {
                 let Some((me, _)) = ctx else { continue };
                 call("SET_PLAYER_WANTED_LEVEL", nat::SET_PLAYER_WANTED_LEVEL, &[me.0, me.1, n as u32 as u64])?;
-                log_ev(st, "wanted_set", format!("level={n} (was 0)"));
+                st.log.detail("wanted_set", format!("level={n} (was 0)"));
             }
         }
     }
@@ -312,7 +207,7 @@ fn run(st: &mut State, cfg: &hl::Config, acts: &[Act], ctx: Option<(H, &[Cand])>
 fn task(cfg: &hl::Config, h: H, me: H, r: Reaction) -> R<()> {
     match r {
         Reaction::Fight | Reaction::Armed | Reaction::Harass => {
-            call("TASK_COMBAT_PED", nat::TASK_COMBAT_PED, &[h.0, h.1, me.0, me.1, 0, 0, 0, 0])?;
+            nv::combat(h, me)?;
         }
         Reaction::Flee => {
             call("TASK_FLEE_PED", nat::TASK_FLEE_PED, &[h.0, h.1, me.0, me.1, 0, 0])?;
@@ -331,40 +226,17 @@ fn task(cfg: &hl::Config, h: H, me: H, r: Reaction) -> R<()> {
     Ok(())
 }
 
-fn coords(h: H) -> R<[f32; 3]> {
-    let r = call("GET_ENTITY_COORDS", nat::GET_ENTITY_COORDS, &[h.0, h.1, 0])?;
-    Ok(crate::furry_aggro_logic::coords_from_cells(r[0], r[1]))
-}
-
 /// The nearby peds as candidates: full facts for those within the larger radius + hysteresis; tracked ones farther
 /// get a bare entry (distance only) so the machine can clear them.
-fn nearby(st: &mut State, cfg: &hl::Config, me: H) -> R<Vec<Cand>> {
-    let pos = coords(me)?;
-    let mut buf = [0u64; 8];
-    call("GET_PED_NEARBY_PEDS", nat::GET_PED_NEARBY_PEDS, &[me.0, me.1, buf.as_mut_ptr() as u64, 0xFFFF_FFFF])?;
-    // SAFETY: our own buffer; the title wrote its first cell behind the compiler's back
-    let arr = unsafe { std::ptr::read_volatile(buf.as_ptr()) } as usize;
-    let count = if arr < 0x10000 { None } else { crate::mem::u64(arr + 0x10) };
-    let Some(count) = count.filter(|c| *c <= MAX_ARRAY) else {
-        log_ev(st, "furry_hostility_nearby_unreadable", format!("array=0x{arr:x}"));
-        return Ok(Vec::new());
-    };
+fn nearby(st: &mut State, cfg: &hl::Config, me: H) -> R<Option<Vec<Cand>>> {
+    let Some(ours) = crate::preview_copy::own_peds_checked() else { return Ok(None) };
     let far = cfg.npc_radius_m.max(cfg.police_radius_m) + hl::HYSTERESIS_M;
     let tracked = st.m.tasked();
-    // busy lock: no scan this tick rather than risk tasking the copy
-    let Some(ours) = crate::preview_copy::own_peds_checked() else { return Ok(Vec::new()) };
-    let partner = maybe("VI_GET_SECONDARY_PLAYER_PED", nat::GET_SECONDARY_PLAYER_PED, &[])?.map(|r| (r[0], r[1])).filter(|h| (h.0 | h.1) != 0);
+    let near = nv::nearby(me, &mut st.log, "furry_hostility_nearby_unreadable")?;
+    let partner = nv::partner()?;
     let mut out: Vec<Cand> = Vec::new();
-    for i in 0..(count as usize).min(MAX_EXAMINED) {
-        let (Some(a), Some(b)) = (crate::mem::u64(arr + 0x28 + i * 16), crate::mem::u64(arr + 0x30 + i * 16)) else { break };
-        let h: H = (a, b);
-        if (a | b) == 0 || h == me || out.iter().any(|c| c.h == h) {
-            continue;
-        }
-        if !yes("DOES_ENTITY_EXIST", nat::DOES_ENTITY_EXIST, &[a, b])? || !yes("IS_ENTITY_A_PED", nat::IS_ENTITY_A_PED, &[a, b])? {
-            continue;
-        }
-        let dist_m = hl_dist(pos, coords(h)?);
+    for (h, dist2) in near {
+        let dist_m = dist2.sqrt();
         let mut c = Cand::street(h, dist_m);
         if dist_m > far {
             if tracked.contains(&h) {
@@ -372,22 +244,21 @@ fn nearby(st: &mut State, cfg: &hl::Config, me: H) -> R<Vec<Cand>> {
             }
             continue;
         }
-        c.player_or_protagonist = Some(h) == partner || yes("IS_PED_A_PLAYER", nat::IS_PED_A_PLAYER, &[a, b])?;
+        c.player_or_protagonist = nv::player_or_protagonist(h, partner)?;
         c.ours = ours.contains(&h);
-        c.dead = yes("IS_ENTITY_DEAD", nat::IS_ENTITY_DEAD, &[a, b])?;
-        c.human = yes("IS_PED_HUMAN", nat::IS_PED_HUMAN, &[a, b])?;
+        c.dead = nv::dead(h)?;
+        c.human = nv::human(h)?;
         if c.player_or_protagonist || c.ours || c.dead || !c.human {
             out.push(c); // not eligible: the machine never tasks it (and clears it if it was ours)
             continue;
         }
-        let model = call("GET_ENTITY_MODEL", nat::GET_ENTITY_MODEL, &[a, b])?[0];
+        let model = nv::model(h)?;
         // owner rule: a known child signifier (cac_core::people child model list) is never touched
         c.child = cac_core::people::is_child_model(model);
-        let pop = call("GET_ENTITY_POPULATION_TYPE", nat::GET_ENTITY_POPULATION_TYPE, &[a, b])?[0] as u32;
-        c.street = (1..=5).contains(&pop);
-        c.story = story(h)?;
-        if yes("IS_PED_IN_ANY_VEHICLE", nat::IS_PED_IN_ANY_VEHICLE, &[a, b, 0, 0, 0])? {
-            let veh = maybe("GET_VEHICLE_PED_IS_IN", nat::GET_VEHICLE_PED_IS_IN, &[a, b, 0])?.map(|r| (r[0], r[1])).filter(|v| (v.0 | v.1) != 0);
+        c.street = nv::street(h)?;
+        c.story = nv::story(h)?;
+        if nv::in_any_vehicle(h)? {
+            let veh = maybe("GET_VEHICLE_PED_IS_IN", nat::GET_VEHICLE_PED_IS_USING, &[h.0, h.1, 0])?.map(|r| (r[0], r[1])).filter(|v| (v.0 | v.1) != 0);
             let stopped = match veh {
                 Some(v) => maybe("IS_VEHICLE_STOPPED", nat::IS_VEHICLE_STOPPED, &[v.0, v.1])?.is_some_and(|r| r[0] as u32 != 0),
                 None => false,
@@ -399,34 +270,19 @@ fn nearby(st: &mut State, cfg: &hl::Config, me: H) -> R<Vec<Cand>> {
             continue;
         }
         c.cop = cop(st, h, model)?;
-        c.armed = maybe("IS_PED_ARMED", nat::IS_PED_ARMED, &[a, b, ARMED_FLAGS])?.is_some_and(|r| r[0] as u32 != 0);
-        c.in_combat = yes("IS_PED_IN_COMBAT", nat::IS_PED_IN_COMBAT, &[a, b, me.0, me.1])?;
+        c.armed = maybe("IS_PED_ARMED", nat::IS_PED_ARMED, &[h.0, h.1, ARMED_FLAGS])?.is_some_and(|r| r[0] as u32 != 0);
+        c.in_combat = nv::fighting(h, me)?;
         let radius = if c.cop { cfg.police_radius_m } else { cfg.npc_radius_m };
-        c.los = dist_m <= radius && yes("HAS_ENTITY_CLEAR_LOS_TO_ENTITY", nat::HAS_ENTITY_CLEAR_LOS_TO_ENTITY, &[a, b, me.0, me.1, 0, 0])?;
+        c.los = dist_m <= radius && nv::clear_los(h, me)?;
         out.push(c);
     }
-    Ok(out)
-}
-
-fn hl_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
-    crate::furry_aggro_logic::dist2(a, b).sqrt()
+    Ok(Some(out))
 }
 
 /// fur_hostility's tasked peds right now (menu_calm leaves them alone); None when the state cannot be read this moment.
 pub(crate) fn tasked_peds() -> Option<Vec<H>> {
     let slot = STATE.try_lock().ok()?;
     Some(slot.as_ref().map(|st| st.m.tasked()).unwrap_or_default())
-}
-
-/// `story` for menu_calm: None on a fault (the caller then treats the ped as a story ped and leaves it alone).
-pub(crate) fn is_story_ped(h: H) -> Option<bool> {
-    story(h).ok()
-}
-
-/// A story character: perschar index with a character hash (target.rs char_of, Kerosene game.cpp npcRefused).
-fn story(h: H) -> R<bool> {
-    let Some(pc) = maybe("GET_PERSCHAR_INDEX_FROM_PED_INDEX", nat::GET_PERSCHAR_INDEX_FROM_PED_INDEX, &[h.0, h.1])?.filter(|r| (r[0] | r[1]) != 0) else { return Ok(false) };
-    Ok(maybe("VI_GET_PERSCHAR_CHARACTER_HASH", nat::PERSCHAR_CHARACTER_HASH, &[pc[0], pc[1]])?.is_some_and(|r| r[0] as u32 != 0))
 }
 
 /// Police: _IS_PED_A_COP (UNVERIFIED meaning) or the COP relationship group (Kerosene, seen in the title). One log line per
@@ -438,8 +294,7 @@ fn cop(st: &mut State, h: H, model: u64) -> R<bool> {
     if (is || native.is_none()) && !st.cop_models.contains(&model) && st.cop_models.len() < 64 {
         st.cop_models.push(model);
         let line = format!("model=0x{model:016x} is_ped_a_cop={} group={} cop={is}", native.map_or("unavailable".into(), |n| n.to_string()), group.map_or("unavailable".into(), |g| format!("{g:08x}")));
-        crate::log(&format!("furry_hostility_cop_model: {line}"));
-        crate::probe_live::emit_ext("furry_hostility_cop_model", &[("detail", line)]);
+        nv::emit("furry_hostility_cop_model", line);
     }
     Ok(is)
 }

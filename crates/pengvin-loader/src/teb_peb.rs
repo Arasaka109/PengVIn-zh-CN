@@ -99,14 +99,8 @@ fn tls_block(t: &TlsTemplate) -> Result<(*mut u8, usize)> {
 }
 
 fn map(len: usize, what: &str) -> Result<*mut u8> {
-    // Registered reservations (not bare mmaps) so VirtualQuery reports
-    // these committed: plugin readable() gates scan TLS blocks by
-    // address and reject MEM_FREE outright. Gated on title.mods: without
-    // an ASI root configured, title threads keep the historical bare
-    // mappings and the memory table sees nothing new.
     let len = len.max(1).next_multiple_of(pengvin_linux::mem::PAGE);
-    let asi_enabled = crate::settings::asi_enabled();
-    if asi_enabled {
+    if crate::SERVICES.get().is_some_and(|s| s.register_tls) {
         match pengvin_linux::mem::reserve(
             pengvin_linux::mem::Place::Anywhere,
             len,
@@ -432,7 +426,7 @@ fn set_last_error(code: u32) {
 
 /// This thread's stack, low end and high end, from its TEB, if it has one. No lock and no
 /// allocation, so a signal handler may ask.
-pub(crate) fn teb_stack() -> Option<(usize, usize)> {
+pub fn teb_stack() -> Option<(usize, usize)> {
     let teb = TEB.try_with(Cell::get).ok().filter(|&t| t != 0)?;
     // SAFETY: this thread's live TEB.
     let teb = unsafe { &*(teb as *const Teb) };
@@ -444,7 +438,7 @@ pub(crate) fn teb_stack() -> Option<(usize, usize)> {
 ///
 /// # Safety
 /// `[low, high)` must bound the stack active while the swapped TEB bounds remain published.
-pub(crate) unsafe fn swap_teb_stack(low: usize, high: usize) -> Option<(usize, usize)> {
+pub unsafe fn swap_teb_stack(low: usize, high: usize) -> Option<(usize, usize)> {
     let teb = TEB.try_with(Cell::get).ok().filter(|&t| t != 0)?;
     // SAFETY: this thread's live TEB, exclusively owned by this OS thread.
     let teb = unsafe { &mut *(teb as *mut Teb) };
@@ -553,7 +547,9 @@ impl TebPeb {
             anyhow::bail!("arch_prctl(ARCH_SET_GS) failed: {}", std::io::Error::last_os_error());
         }
         TEB.with(|t| t.set(teb_base as usize));
-        crate::table_copies::lane_taken(teb_base as usize);
+        if let Some(s) = crate::SERVICES.get() {
+            (s.thread_attached)(teb_base as usize);
+        }
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
             teb: teb_base as usize,
             tls_array: tls_array as usize,
@@ -579,7 +575,9 @@ impl TebPeb {
 impl Drop for TebPeb {
     fn drop(&mut self) {
         TEB.with(|t| t.set(0));
-        crate::table_copies::lane_given(self.teb_base as usize);
+        if let Some(s) = crate::SERVICES.get() {
+            (s.thread_detached)(self.teb_base as usize);
+        }
         let later = {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             let at = live.iter().position(|l| l.teb == self.teb_base as usize);
@@ -712,24 +710,9 @@ pub(crate) mod tests {
     fn info(entry_rva: u32, tls: Option<TlsInfo>) -> ImageInfo {
         ImageInfo {
             machine: 0x8664,
-            characteristics: 0,
-            timestamp: 0,
-            subsystem: 0,
-            dll_characteristics: 0,
-            image_base: 0,
-            size_of_image: 0,
             entry_rva,
-            stack_reserve: 0,
-            stack_commit: 0,
-            sections: Vec::new(),
-            imports: Vec::new(),
-            delay_imports: Vec::new(),
-            exports: Vec::new(),
             tls,
-            has_relocations: false,
-            has_exception_table: false,
-            has_load_config: false,
-            codeview: None,
+            ..Default::default()
         }
     }
 

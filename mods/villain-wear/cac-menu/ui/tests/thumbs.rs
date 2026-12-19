@@ -1,27 +1,20 @@
 //! Item imagery (UI-SPEC 4, "Imagery"): the atlas loader's bounds, lookups by exact item id, the browser's fallback to
 //! category glyphs and procedural chips, and `Canvas::blit`. Embedded font: these never skip.
 
+mod common;
+use common::*;
+
 use std::path::Path;
 use std::sync::Arc;
-
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input};
+use cac_ui::app::{Hit, App, Input};
 use cac_ui::canvas::{Canvas, Color, Rect};
 use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
-use cac_ui::thumbs::{encode, Atlas, AtlasError, ImageKind, Picture, Plate, MAX_CELLS};
-
-fn cell(px: u32, rgba: [u8; 4]) -> Vec<u8> {
-    rgba.iter().copied().cycle().take((px * px * 4) as usize).collect()
-}
+use cac_ui::thumbs::{encode, Atlas, ImageKind, Picture, Plate, MAX_CELLS};
 
 /// Two card cells (magenta, cyan) of 8 px and three swatch cells (green, blue, yellow) of 8 px.
 fn small() -> Vec<u8> {
     encode(8, &[cell(8, [255, 0, 255, 255]), cell(8, [0, 255, 255, 255])], 8, &[cell(8, [0, 255, 0, 255]), cell(8, [0, 0, 255, 255]), cell(8, [255, 255, 0, 255])])
-}
-
-fn e(line: usize, what: &'static str) -> AtlasError {
-    AtlasError { line, what }
 }
 
 // ---- loader bounds
@@ -312,8 +305,7 @@ fn rig(atlas: Option<Atlas>) -> (App, Canvas) {
     let tsv = "00001000\tU\tJackets & Coats\tBiker Jacket\tBlack\tkerosene\n00001001\tU\tJackets & Coats\tBiker Jacket\tRed\tkerosene\n\
                00001002\tU\tJackets & Coats\tField Jacket\tOlive\tkerosene\n00001003\tU\tJackets & Coats\tField Jacket\tNavy\tkerosene\n\
                00001004\tU\tJackets & Coats\tRain Jacket\tYellow\tkerosene\n";
-    let backend = MockBackend::new(Arc::new(Catalog::from_tsv(tsv).unwrap()), &[], Gender::Female);
-    let mut app = App::new(Box::new(backend), Text::embedded().expect("font"), Gender::Female);
+    let mut app = start_app_with(MockBackend::new(Arc::new(Catalog::from_tsv(tsv).unwrap()), &[], Gender::Female), Gender::Female);
     app.set_thumbs(atlas.map(Arc::new));
     let mut cv = Canvas::new(1920, 1080);
     for _ in 0..20 {
@@ -333,7 +325,7 @@ fn picture_px(app: &App, cv: &Canvas, card: usize) -> [u8; 4] {
 }
 
 fn chip_px(app: &App, cv: &Canvas, card: usize, v: usize) -> [u8; 4] {
-    let (x, y) = app.card_chip_pos(card, v).unwrap();
+    let (x, y) = app.pos(Hit::CardChip(card, v)).unwrap();
     at(cv, x as u32, y as u32)
 }
 

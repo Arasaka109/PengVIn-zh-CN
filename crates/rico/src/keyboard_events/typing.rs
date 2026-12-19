@@ -288,16 +288,7 @@ pub(super) fn last_level() -> f32 {
     LIVE.lock().unwrap_or_else(|p| p.into_inner()).level
 }
 
-/// What a panel on screen shows of the test: the word, how many of its letters are typed,
-/// whether typing it lowers the triggers, and whether no letter is taken yet (the hold at full,
-/// the rest: until the title's prompt changes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct View {
-    pub word: &'static str,
-    pub typed: usize,
-    pub lowering: bool,
-    pub waiting: bool,
-}
+pub use pengvin_core::hud::TypingView as View;
 
 /// The test as a panel shows it, while it is on.
 pub fn view() -> Option<View> {

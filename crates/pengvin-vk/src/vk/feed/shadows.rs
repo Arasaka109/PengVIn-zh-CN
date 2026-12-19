@@ -375,22 +375,22 @@ impl Shadows {
                 holders
             }
         };
-        let count = holders[k];
-        if count == 0 {
-            return false;
-        }
-        if count > 1 {
-            return true;
-        }
-        if let Some(slot) = slot_hint
-            && slot != ZERO
-        {
-            let held = self.slots[slot as usize];
-            if (held.pool, held.offset) == (pool, offset) {
-                return false;
+        self.held_elsewhere(page, (pool, offset), slot_hint, holders[k])
+    }
+
+    #[inline]
+    fn held_elsewhere(&self, page: u64, shows: (u64, u64), slot: Option<u32>, count: u32) -> bool {
+        match count {
+            0 => false,
+            1 => {
+                let held = slot
+                    .filter(|&slot| slot != ZERO)
+                    .map(|slot| self.slots[slot as usize]);
+                !held.is_some_and(|held| (held.pool, held.offset) == shows)
+                    && self.shows.get(&page) != Some(&shows)
             }
+            _ => true,
         }
-        self.shows.get(&page) != Some(&(pool, offset))
     }
 
     fn show(&mut self, page: u64, shows: (u64, u64)) {
@@ -555,20 +555,8 @@ impl Shadows {
                 meta
             }
         };
-        let has_alias = if !pool_aliased {
-            false
-        } else {
-            let count = meta.map_or(0, |m| m.holders[k]);
-            if count == 0 {
-                false
-            } else if count > 1 {
-                true
-            } else if slot != ZERO && (self.slots[slot as usize].pool, self.slots[slot as usize].offset) == shows {
-                false
-            } else {
-                self.shows.get(&page) != Some(&shows)
-            }
-        };
+        let has_alias = pool_aliased
+            && self.held_elsewhere(page, shows, Some(slot), meta.map_or(0, |m| m.holders[k]));
         let in_place = !has_alias && exclusive && meta.is_some_and(|m| m.made[k] == slot);
         (has_alias, in_place)
     }

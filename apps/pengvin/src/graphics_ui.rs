@@ -3,9 +3,8 @@
 use std::sync::OnceLock;
 
 use pengvin_core::config::{Entry, Origins, Section, Shape, Source};
-use pengvin_loader::graphics_settings::{Graphics, Preset};
+use pengvin_game::graphics_settings::{Graphics, Preset};
 
-use crate::run::failure::Failure;
 use crate::settings::{self, Resolved};
 
 pub const NEXT_LAUNCH: &str = "Applies on next launch.";
@@ -65,6 +64,9 @@ groups! {
 
 // The settings that declare no choices: the steps a list offers, around the console presets' values.
 const FLOAT_STEPS: &[(&str, &[f64])] = &[
+    ("display.hdr_peak", &[400.0, 600.0, 800.0, 1000.0, 1500.0, 2000.0, 4000.0, 10000.0]),
+    ("display.hdr_ui_white", &[100.0, 150.0, 203.0, 250.0, 300.0, 400.0]),
+    ("display.render_scale", &[0.5, 0.6, 0.67, 0.75, 0.8, 0.9, 1.0]),
     (
         "graphics.directional_screen_space_shadow_quality",
         &[0.0, 0.25, 0.5, 0.75, 1.0],
@@ -90,6 +92,7 @@ const FLOAT_STEPS: &[(&str, &[f64])] = &[
     ),
 ];
 const INT_STEPS: &[(&str, &[i64])] = &[
+    ("display.frame_latency", &[1, 2]),
     ("graphics.decoration_resolution_shift", &[0, 1, 2]),
     ("graphics.max_tex_upgrades_per_frame", &[1, 2, 4, 8, 16, 32]),
     ("graphics.ssro_sample_count", &[1, 2, 4, 8]),
@@ -123,24 +126,19 @@ pub struct Row {
 }
 
 /// The rows of `resolved`, one for each of [`KEYS`] and in that order.
-pub fn rows(resolved: &Resolved) -> Result<Vec<Row>, Failure> {
-    let base = match &resolved.profile {
-        Some(_) => settings::resolve(Some(&resolved.file), None, &[])?.entries(),
-        None => Vec::new(),
-    };
+pub fn rows(resolved: &Resolved, values: &settings::Values) -> Vec<Row> {
     let own = resolved
         .profile
         .clone()
         .map_or(Source::File, Source::Profile);
-    let entries = resolved.entries();
     let settings = &resolved.settings;
     let mut rows: Vec<Row> = KEYS
         .iter()
         .map(|key| {
-            let entry = find(&entries, key).clone();
+            let entry = find(&values.current, key).clone();
             Row {
                 here: entry.source == own,
-                base: base
+                base: values.inherited
                     .iter()
                     .find(|entry| entry.key == *key && entry.source == Source::File)
                     .and_then(|entry| entry.value.clone()),
@@ -152,7 +150,7 @@ pub fn rows(resolved: &Resolved) -> Result<Vec<Row>, Failure> {
         })
         .collect();
     mark_custom(&mut rows);
-    Ok(rows)
+    rows
 }
 
 /// Marks the preset's row custom when a setting's value differs from the one its preset gives.
@@ -252,40 +250,47 @@ impl Row {
     pub fn options(&self) -> (Vec<Pick>, usize) {
         let optional = self.optional();
         let current = self.entry.value.as_ref().filter(|_| self.here || !optional);
-        let mut values = offered(&self.entry);
-        // A number outside the steps is still listed: the inherited one to pick explicitly, the set one to keep.
-        for value in [Some(&self.inherited()), current].into_iter().flatten() {
-            if !values.iter().any(|listed| same(listed, value)) {
-                values.push(shortest(value));
-                values.sort_by(|a, b| number(a).total_cmp(&number(b)));
-            }
-        }
-        let mut picks: Vec<Pick> = optional
-            .then(|| Pick {
-                value: None,
-                label: self.unset_label(),
-            })
-            .into_iter()
-            .collect();
-        picks.extend(values.into_iter().map(|value| Pick {
-            label: label(&self.entry, &value),
-            value: Some(value),
-        }));
-        let chosen = current.map_or(0, |current| {
-            picks
-                .iter()
-                .position(|pick| {
-                    pick.value
-                        .as_ref()
-                        .is_some_and(|value| same(value, current))
-                })
-                .expect("the current value is listed")
-        });
+        let (mut picks, chosen) = choices(
+            &self.entry,
+            current,
+            Some(&self.inherited()),
+            optional.then(|| self.unset_label()),
+        );
         if self.custom {
             picks[chosen].label = format!("Custom {}", picks[chosen].label);
         }
         (picks, chosen)
     }
+}
+
+pub fn menu_options(entry: &Entry) -> (Vec<Pick>, usize) {
+    let auto = matches!(entry.key.as_str(), "display.hdr_peak" | "display.hdr_ui_white" | "display.render_scale");
+    choices(entry, entry.value.as_ref(), None, auto.then(|| "Auto".to_owned()))
+}
+
+fn choices(
+    entry: &Entry,
+    current: Option<&toml::Value>,
+    inherited: Option<&toml::Value>,
+    unset: Option<String>,
+) -> (Vec<Pick>, usize) {
+    let mut values = offered(entry);
+    for value in inherited.into_iter().chain(current) {
+        if !values.iter().any(|listed| same(listed, value)) {
+            values.push(shortest(value));
+            values.sort_by(|a, b| number(a).total_cmp(&number(b)));
+        }
+    }
+    let mut picks: Vec<_> = unset.into_iter().map(|label| Pick { value: None, label }).collect();
+    picks.extend(values.into_iter().map(|value| Pick {
+        label: label(entry, &value),
+        value: Some(value),
+    }));
+    let chosen = current.map_or(0, |value| {
+        picks.iter().position(|pick| pick.value.as_ref().is_some_and(|other| same(other, value)))
+            .expect("the current value is listed")
+    });
+    (picks, chosen)
 }
 
 fn find<'a>(entries: &'a [Entry], key: &str) -> &'a Entry {
@@ -326,7 +331,7 @@ pub fn next_launch(key: &str) -> bool {
 }
 
 pub fn label(entry: &Entry, value: &toml::Value) -> String {
-    if PERCENT.contains(&entry.key.as_str())
+    if (entry.key == "display.render_scale" || PERCENT.contains(&entry.key.as_str()))
         && let Some(number) = value.as_float().or_else(|| value.as_integer().map(|n| n as f64))
     {
         return format!("{}%", (number * 100.0).round());
@@ -415,7 +420,8 @@ mod tests {
     use super::*;
 
     fn open(file: &Path, profile: Option<&str>) -> Vec<Row> {
-        rows(&settings::resolve(Some(file), profile, &[]).expect("resolves")).expect("rows")
+        let resolved = settings::resolve(Some(file), profile, &[]).expect("resolves");
+        rows(&resolved, &resolved.values())
     }
 
     fn config(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {

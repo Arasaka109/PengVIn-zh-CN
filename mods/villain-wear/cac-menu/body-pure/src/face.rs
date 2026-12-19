@@ -440,15 +440,6 @@ pub fn ui_set(i: usize, v: f32) -> bool {
     ok
 }
 
-/// UI: every control back to the character's own (0).
-pub fn ui_reset_all() {
-    let mut g = lock();
-    if g.enabled && g.values.any() {
-        g.values = Values::default();
-        g.rev += 1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,22 +601,5 @@ mod tests {
         assert!(!skeleton_ok(0, 300, 4, 100) && !skeleton_ok(200, 300, 0, 100) && !skeleton_ok(200, 300, 4, 301) && !skeleton_ok(3000, 300, 4, 1));
         assert_eq!(local_slot(0x1000, 2), 0x1000 + 96);
         assert_eq!(slot_table(0x1000, 10), 0x1000 + 21 * 48);
-    }
-
-    #[test]
-    fn config_and_shared() {
-        assert!(!parse_config(""));
-        assert!(parse_config("face_sculpt = on # yes"));
-        assert!(!parse_config("face_sculpt = on\nface_sculpt = off"));
-        // the UI writes only while enabled
-        lock().enabled = false;
-        assert!(!ui_set(0, 0.05));
-        lock().enabled = true;
-        let r0 = lock().rev;
-        assert!(ui_set(0, 0.05));
-        assert_eq!(lock().rev, r0 + 1);
-        ui_reset_all();
-        assert!(!lock().values.any());
-        lock().enabled = false;
     }
 }

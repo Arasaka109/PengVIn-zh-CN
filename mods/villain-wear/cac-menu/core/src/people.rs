@@ -128,18 +128,6 @@ pub fn is_head_or_body(id: u32) -> bool {
     [&HEADS[..], &BODY_UPPER[..], &BODY_LOWER[..], &BODY_EXTRA[..], &BARE_LAYERS[..]].iter().any(|t| t.binary_search(&id).is_ok())
 }
 
-/// The gate on a person read in the title (Modmee src_adult, under the owner's 12-11 policy): refused only for a known
-/// child signifier (`child_signifier`) or an unknown model; no head list, no height (Modmee's stature floor is dropped).
-pub fn adult_by_look(model: u64, name: &str, worn: &[u32]) -> Result<(), &'static str> {
-    if model == 0 {
-        return Err("the person could not be identified");
-    }
-    match child_signifier(model, name, worn) {
-        Some(why) => Err(why),
-        None => Ok(()),
-    }
-}
-
 /// Whose a person's piece is, and the variant the person wears it in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
@@ -173,16 +161,8 @@ pub struct PeoplePieces {
 }
 
 impl PeoplePieces {
-    pub fn owner(&self, id: u32) -> Option<Owner> {
-        self.owners.get(&id).copied()
-    }
-
     pub fn len(&self) -> usize {
         self.owners.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.owners.is_empty()
     }
 }
 
@@ -198,12 +178,6 @@ fn hex32(s: &str) -> Option<u32> {
 fn hex64(s: &str) -> Option<u64> {
     let s = s.trim();
     (s.len() <= 16).then(|| u64::from_str_radix(s, 16).ok()).flatten()
-}
-
-/// Reads `catalog-people.tsv` into `catalog` (source `people`). A malformed row refuses the whole file (nothing is
-/// added then); a row that fails the adults-only rule or is the catalog's own is left out and counted.
-pub fn load_pieces(text: &str, catalog: &mut Catalog) -> Result<PeoplePieces, ParseError> {
-    load_pieces_slotted(text, &HashMap::new(), catalog)
 }
 
 /// Reads `SLOTS_FILE` text: item (hex) TAB category. Bad lines, empty or add-on categories are left out; the last row of
@@ -365,10 +339,6 @@ impl PeopleList {
         self.people.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.people.is_empty()
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &Person> {
         self.people.iter()
     }
@@ -397,7 +367,7 @@ mod tests {
         assert_eq!(model_key("CS_Royce"), ADULT);
         assert_eq!(model_key("cs_artim"), ADULT2);
         // longer than one 16-byte block, and every tail length
-        let Ok(text) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog-models.tsv")) else { return };
+        let text = include_str!("../../../data/catalog-models.tsv");
         let mut n = 0;
         for l in text.lines().filter(|l| !l.starts_with('#')) {
             let f: Vec<&str> = l.split('\t').collect();
@@ -439,43 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn pieces_join_the_catalog_adults_only() {
-        let mut c = Catalog::from_tsv("0000000b\tU\tHats & Caps\tCap\n").unwrap();
-        let text = format!(
-            "# header\n\
-             ac0cf1b6\t{ADULT2:016x}\t44e21c90\tM\tHairstyles\tArtim's hair\tpage\n\
-             5a5dabec\t{ADULT2:016x}\tf9c6ddd4\tM\tNecklaces & Chains\tArtim's necklace\tplace\n\
-             00000001\t{:016x}\t44e21c90\tF\tHairstyles\tA child's hair\tpage\n\
-             00000002\t1111111111111111\t44e21c90\tF\tHairstyles\tNot listed\tpage\n\
-             {:08x}\t{ADULT:016x}\t44e21c90\tF\tShoes\tChild item\n\
-             {:08x}\t{ADULT:016x}\t44e21c90\tF\tShoes\tA head\n\
-             0000000b\t{ADULT:016x}\t44e21c90\tU\tHats & Caps\tShop cap\n\
-             00000003\t{ADULT:016x}\t44e21c90\tF\t\tempty\n",
-            CHILD_MODELS[0], CHILD_ITEMS[0], HEADS[0]
-        );
-        let p = load_pieces(&text, &mut c).unwrap();
-        assert_eq!(p.len(), 3, "an owner off the adult list with no child signifier is an adult (owner 12-11)");
-        assert_eq!(p.skipped, Skipped { not_adult: 1, body_or_child: 2, in_catalog: 1, bad_category: 1 });
-        let hair = c.get(0xac0cf1b6).unwrap();
-        assert_eq!((hair.name.as_str(), hair.category.as_str(), hair.gender), ("Artim's hair", "Hairstyles", Gender::Male));
-        assert!(hair.sources.has(Sources::PEOPLE));
-        assert_eq!(p.owner(0x5a5dabec), Some(Owner { model: ADULT2, pack: 0xf9c6ddd4 }));
-        assert_eq!(c.get(0xb).unwrap().name, "Cap", "the shops' name wins");
-        assert!(c.get(1).is_none() && c.get(2).is_some() && c.get(CHILD_ITEMS[0]).is_none() && c.get(HEADS[0]).is_none());
-    }
-
-    #[test]
-    fn a_broken_pieces_file_adds_nothing() {
-        let mut c = Catalog::new();
-        let text = format!("ac0cf1b6\t{ADULT2:016x}\t44e21c90\tM\tHairstyles\tok\nzz\t{ADULT2:016x}\t44e21c90\tM\tHairstyles\tbad\n");
-        assert_eq!(load_pieces(&text, &mut c).unwrap_err(), ParseError { line: 2, what: "bad item hash" });
-        assert!(c.is_empty());
-        assert_eq!(load_pieces("1\t2\t3\tQ\tc\tn\n", &mut c).unwrap_err().what, "bad gender");
-        assert_eq!(load_pieces(&"x".repeat(MAX_LINE + 1), &mut c).unwrap_err().what, "line too long");
-        assert_eq!(load_pieces("1\t2\n", &mut c).unwrap_err().what, "expected item, owner, pack, gender, category, name");
-    }
-
-    #[test]
     fn people_list_adults_only() {
         let text = format!(
             "# h\n\
@@ -497,81 +430,14 @@ mod tests {
     }
 
     #[test]
-    fn known_child_signifiers_refuse_everyone_else_is_an_adult() {
-        // the owner's list (12-11): each refused by key and by name
-        let kids: [(u64, &str); 7] = [
-            (0x0c35_475b_a077_197d, "cs_tomas_kid"),
-            (0x5640_fc52_5a6c_67c8, "cs_tomas_toddler"),
-            (0x6692_8033_7599_ef83, "cs_tomas_baby"),
-            (0xff2c_0baf_f73f_3582, "cs_kat_baby"),
-            (0x372f_027e_7377_1625, "cs_tomas_cousin_00"),
-            (0x4139_e30a_f994_94b2, "cs_tomas_cousin_01"),
-            (0xab96_ad1e_06cf_4c34, "cs_tomas_cousin_02"),
-        ];
-        for (k, n) in kids {
-            assert_eq!(model_key(n), k, "{n}");
-            assert!(is_child_model(k) && !is_adult_model(k), "{n} on the child list");
-            assert!(child_name(n), "{n} by name");
-            assert!(adult_by_look(k, n, &[5]).is_err());
-            assert!(adult_by_look(0x1234, n, &[5]).is_err(), "the name alone refuses {n}");
-        }
-        // adult roles whose names only look like it
-        for n in ["a_f_y_aa_sugarbaby_casual_mixed_mid_00", "m_mny_kidnp_f_01", "cs_nicole_kidnap2", "a_f_x_aa_promotergirl_swim_athletic_mid_00", "cs_hotel_playboy"] {
-            assert!(!child_name(n), "{n}");
-            assert_eq!(adult_by_look(model_key(n), n, &[5]), Ok(()), "{n}");
-        }
-        // an unknown adult passes, unmeasured and whatever its height (heights are never read here)
-        assert_eq!(adult_by_look(0x1234, "ie_abc_f_00", &[5]), Ok(()));
-        assert!(is_adult_model(0x1234));
-        // a child's piece refuses; an unknown model is refused (nothing can be checked)
-        assert!(adult_by_look(0x1234, "ie_abc_f_00", &[CHILD_ITEMS[0]]).is_err());
-        assert!(adult_by_look(0, "x", &[5]).is_err());
-        // the list: no child, the rest listed
-        let text = format!(
-            "1111111111111111\tie_a_f_00\tUnnamed a\tF\t0\t0\tcheck\tunnamed\t-\n\
-             {:016x}\tcs_tomas_kid\tTomas Kid\tM\t1\t1\tcheck\tnamed\t1.2\n\
-             2222222222222222\tcs_new_teen\tTeen\tF\t1\t1\tcheck\tnamed\t1.0\n\
-             3333333333333333\tie_short_m_00\tShort\tM\t0\t0\tcheck\tunnamed\t0.81\n",
-            CHILD_MODELS[0]
-        );
-        let l = PeopleList::from_tsv(&text).unwrap();
-        assert_eq!((l.len(), l.waiting, l.refused), (2, 0, 2), "a short body passes; the kid and the teen are refused");
-        assert!(l.get(0x3333_3333_3333_3333).is_some());
-        // pieces: any owner without a signifier
-        let mut c = Catalog::new();
-        assert_eq!(load_pieces("0000abcd\t1111111111111111\t44e21c90\tF\tHairstyles\tA's hair\n", &mut c).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn people_go_into_the_model_catalog() {
-        let mut m = ModelCatalog::from_tsv(&format!("0x{ADULT:016x}\tcs_royce\tRoyce\tped\tnpc\tkerosene\n")).unwrap();
-        let l = PeopleList::from_tsv(&format!("{ADULT:016x}\tcs_royce\tRoyce L\tM\t2\t1\tlisted\n{ADULT2:016x}\tcs_artim\tArtim\tM\t2\t1\tlisted\n")).unwrap();
-        assert_eq!(l.apply(&mut m), 1);
-        assert_eq!(m.get(ADULT).unwrap().category, ANY_PERSON);
-        assert_eq!(m.get(ADULT).unwrap().display, "Royce", "a catalog name is kept");
-        let a = m.get(ADULT2).unwrap();
-        assert_eq!((a.display.as_str(), a.model.as_str(), a.kind), ("Artim", "cs_artim", Kind::Ped));
-        assert!(m.categories().contains(&ANY_PERSON));
-    }
-
-    #[test]
     fn the_shipped_files_read_and_keep_to_adults() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-        if let Ok(text) = std::fs::read_to_string(format!("{dir}/{PIECES_FILE}")) {
-            let mut c = Catalog::new();
-            let p = load_pieces(&text, &mut c).unwrap();
-            assert!(p.len() > 250, "{}", p.len()); // People's Pieces left out (owner 12-12)
-            assert_eq!(p.skipped.not_adult + p.skipped.body_or_child, 0, "{:?}", p.skipped);
-            for id in c.iter_ids() {
-                let o = p.owner(id).unwrap();
-                assert!(is_adult_model(o.model) && !is_child_item(id) && !is_head_or_body(id));
-            }
-            assert!(c.search(None, None, "artim's hair").len() == 1);
-        }
-        if let Ok(text) = std::fs::read_to_string(format!("{dir}/{PEOPLE_FILE}")) {
-            let l = PeopleList::from_tsv(&text).unwrap();
-            assert_eq!((l.len(), l.waiting, l.refused), (717, 0, 0), "the people list holds no child signifier");
-            assert!(l.iter().all(|p| is_adult_model(p.key) && !child_name(&p.model)));
-        }
+        let mut c = Catalog::new();
+        let p = load_pieces_slotted(include_str!("../../../data/catalog-people.tsv"), &HashMap::new(), &mut c).unwrap();
+        assert!(p.len() > 250, "{}", p.len());
+        assert_eq!(p.skipped.not_adult + p.skipped.body_or_child, 0, "{:?}", p.skipped);
+        assert!(c.iter_ids().all(|id| !is_child_item(id) && !is_head_or_body(id)));
+        let l = PeopleList::from_tsv(include_str!("../../../data/catalog-people-models.tsv")).unwrap();
+        assert_eq!((l.waiting, l.refused), (0, 0), "the people list holds no child signifier");
+        assert!(l.iter().all(|p| is_adult_model(p.key) && !child_name(&p.model)));
     }
 }

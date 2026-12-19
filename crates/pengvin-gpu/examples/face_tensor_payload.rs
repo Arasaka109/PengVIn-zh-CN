@@ -2,7 +2,11 @@ use pengvin_gpu::{
     d3d12x::encode_typed_buffer_vsharp,
     vk::{VkContext, harness::Runner},
 };
-use pengvin_shader::{ShaderOptions, ShaderStage, translate_gfx10_to_spirv};
+use pengvin_shader::native::ComputeIo;
+use pengvin_shader::{HostGfx, translate_gfx10_to_spirv};
+
+#[path = "support/card.rs"]
+mod card;
 
 const INPUT: u64 = 0x10_0000_0000;
 const DEST: u64 = INPUT + 0x20_0000;
@@ -83,16 +87,10 @@ fn check(
             base, RECORDS, stride, dxgi, 0x1688,
         ));
     }
-    (push[12], push[13]) = (audit_base as u32, (audit_base >> 32) as u32);
-    let opts = ShaderOptions {
-        stage: ShaderStage::Compute,
-        wave64: false,
-        workgroup_size: [LANES, 1, 1],
-        user_sgpr_count: 16,
-        compute_rsrc2: (16 << 1) | (1 << 7),
-        target: runner.context().host().shader_facts.target(pengvin_shader::HostGfx::Gfx10_3),
-        ..ShaderOptions::default()
-    };
+    card::address(&mut push, 12, audit_base);
+    let io = ComputeIo { rsrc2: (16 << 1) | (1 << 7), threads: [LANES, 1, 1] };
+    let target = runner.context().host().shader_facts.target(HostGfx::Gfx10_3);
+    let opts = card::compute(io, false, 0, target);
     let code = fixture(components, typed32, wide_store);
     let compiled = translate_gfx10_to_spirv(&code, &opts).expect("D16 shader");
     let pipeline = runner
@@ -154,8 +152,7 @@ fn check(
 
 fn main() {
     let ctx = VkContext::global().expect("Vulkan graphics device");
-    let runner = Runner::new(ctx).unwrap();
-    runner.declare((4 << 20, 1 << 37)).unwrap();
+    let runner = card::identity(ctx, &[]).unwrap();
     for (scenario, dxgi, components, typed32, wide_store) in [
         (0, 57, 1, false, false),
         (1, 12, 4, false, true),

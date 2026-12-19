@@ -3,7 +3,7 @@ pub use crate::model::{FrameProgress, Mode, Pace, Progress, RouteProgress, Stage
 use crate::{
     Services,
     executor::{Checkpoint, Executor, Source, Work},
-    model::{Capabilities, Execution, Failure, Hardware, Lease, Offer, Outcome, Record, Stopped},
+    model::{Capabilities, Execution, Failure, Hardware, Lease, Offer, Outcome, Passes, Record, Stopped},
     sandbox, source, storage,
     wire::{Client, Request, Response},
 };
@@ -100,6 +100,22 @@ pub enum Event {
     Held,
     Paused,
 }
+impl Event {
+    fn progress(
+        id: i64,
+        experiment: &crate::model::Experiment,
+        progress: Progress,
+        tasks: Option<Tasks>,
+    ) -> Self {
+        Self::Progress {
+            id,
+            device: experiment.settings.scenario == crate::model::Scenario::Device,
+            title: experiment.title.clone(),
+            progress,
+            tasks,
+        }
+    }
+}
 type Emit = Arc<dyn Fn(Event) -> Result<()> + Send + Sync>;
 const REVIEW: &str = "review-screenshots-v1";
 const HELD: i64 = 4;
@@ -191,15 +207,7 @@ impl History {
             lease: lease.clone(),
             hardware: hardware.clone(),
             at: storage::now(),
-            execution: Execution {
-                outcome: Outcome::Failed,
-                failure: Some(Failure::Interrupted),
-                stopped: Some(stopped),
-                build_log: None,
-                preparations: Vec::new(),
-                traces: Vec::new(),
-                measurements: Vec::new(),
-            },
+            execution: Execution::failed(Failure::Interrupted, Some(stopped)),
         };
         self.db.execute(
             "INSERT OR REPLACE INTO running VALUES(?1,?2,?3,?4)",
@@ -236,6 +244,14 @@ impl History {
         )?;
         Ok(())
     }
+    fn summarize(&self, id: &str, record: &Record) -> Result<serde_json::Value> {
+        let view = record.view(Passes::Study);
+        self.db.execute(
+            "INSERT OR REPLACE INTO summaries VALUES(?1,?2)",
+            params![id, view.to_string()],
+        )?;
+        Ok(view)
+    }
     fn unavailable(&self, host: &str) -> Result<HashSet<(i64, String)>> {
         let mut q = self.db.prepare(
             "SELECT r.id,r.completed IS NOT NULL AND r.pending<>2,json_extract(s.view,'$.id'),
@@ -250,10 +266,7 @@ impl History {
                 (row.get(2)?, revision)
             } else {
                 let record = storage::record(row.get_ref(4)?.as_blob()?)?;
-                self.db.execute(
-                    "INSERT OR REPLACE INTO summaries VALUES(?1,?2)",
-                    params![row.get_ref(0)?.as_str()?, record.study_view().to_string()],
-                )?;
+                self.summarize(row.get_ref(0)?.as_str()?, &record)?;
                 (record.lease.offer.id, record.lease.offer.experiment.revision())
             };
             let count = attempts.entry(key).or_insert(0u32);
@@ -324,12 +337,8 @@ impl History {
             let mut item: serde_json::Value = if let Some(view) = row.get::<_, Option<String>>(2)? {
                 serde_json::from_str(&view)?
             } else {
-                let item = storage::record(&row.get::<_, Vec<u8>>(3)?)?.study_view();
-                self.db.execute(
-                    "INSERT OR REPLACE INTO summaries VALUES(?1,?2)",
-                    params![row.get::<_, String>(0)?, item.to_string()],
-                )?;
-                item
+                let record = storage::record(&row.get::<_, Vec<u8>>(3)?)?;
+                self.summarize(&row.get::<_, String>(0)?, &record)?
             };
             item["upload"] = row.get::<_, i64>(1)?.into();
             rows.push(item);
@@ -388,22 +397,16 @@ fn start(
         let lease = client.reserve(offer.id, caps, &mut rx).await?;
         if lease.offer.experiment.authorize(lease.offer.id).is_err()
             || lease.offer.id != offer.id
-            || serde_json::to_vec(&offer.experiment)?
-                != serde_json::to_vec(&lease.offer.experiment)?
+            || !same(&offer.experiment, &lease.offer.experiment)?
             || offer.deltas != lease.offer.deltas
         {
-            let _ = client.ask(Request::Release { lease: lease.id }).await;
+            let _ = client.release(lease.id).await;
             anyhow::bail!("experiment changed; review it again");
         }
         let initial = Progress {
-            mode,
-            stage: Stage::Downloading,
-            pass: 0,
             total: offer.deltas.len(),
             stage_started: Some(0),
-            shaders: None,
-            frames: None,
-            elapsed: 0,
+            ..Progress::at(mode, Stage::Downloading, 0)
         };
         let (state, mut latest) = watch::channel(initial.clone());
         let mut previous = initial;
@@ -550,6 +553,14 @@ fn start(
         cancel,
         task,
     }
+}
+fn same(a: &crate::model::Experiment, b: &crate::model::Experiment) -> Result<bool> {
+    Ok(serde_json::to_vec(a)? == serde_json::to_vec(b)?)
+}
+fn spawn_release(client: Client, lease: String) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = client.release(lease).await;
+    })
 }
 async fn uploads(pending: Vec<Record>, client: &Client) -> Vec<(String, i64)> {
     let mut completed = Vec::new();
@@ -780,12 +791,20 @@ impl Session {
         }
         Ok(self.participant.as_ref().unwrap().clone())
     }
+    fn browsing(&self) -> bool {
+        self.browser.is_some() || self.automatic.is_some()
+    }
+    fn offer(&self, id: i64) -> Option<&Offer> {
+        self.ready
+            .as_ref()
+            .and_then(|a| a.offers.iter().find(|o| o.id == id))
+    }
     fn invalidate(&mut self) {
         if let Some(task) = self.refreshing.take() {
             task.abort();
         }
         self.ready = None;
-        self.refresh = self.browser.is_some() || self.automatic.is_some();
+        self.refresh = self.browsing();
     }
     async fn refresh(&mut self) -> Result<()> {
         if !self.refresh
@@ -870,9 +889,7 @@ impl Session {
                 .offers
                 .iter()
                 .find(|o| {
-                    o.id == saved.id
-                        && serde_json::to_vec(&o.experiment).ok()
-                            == serde_json::to_vec(&saved.experiment).ok()
+                    o.id == saved.id && same(&o.experiment, &saved.experiment).unwrap_or(false)
                 })
                 .cloned();
             if let Some(offer) = resume.filter(|o| !available.blocked.contains_key(&o.id)) {
@@ -930,16 +947,7 @@ impl Session {
         let _ = self.reports.send(Report {
             id: offer.id,
             tasks: None,
-            progress: Progress {
-                mode: offer.experiment.settings.mode(),
-                stage: Stage::Reserving,
-                stage_started: None,
-                shaders: None,
-                frames: None,
-                pass: 0,
-                total: 0,
-                elapsed: 0,
-            },
+            progress: Progress::at(offer.experiment.settings.mode(), Stage::Reserving, 0),
         });
         self.active = Some(start(
             owner,
@@ -960,6 +968,14 @@ impl Session {
         } else {
             Event::Idle
         })
+    }
+    fn stop_automatic(&mut self, message: &str) -> Result<()> {
+        self.automatic = None;
+        (self.emit)(Event::Automatic(None))?;
+        (self.emit)(Event::Error {
+            message: message.into(),
+        })?;
+        self.idle()
     }
     async fn finish(
         &mut self,
@@ -993,10 +1009,7 @@ impl Session {
             self.history.clear(&self.host.to_string(), &lease.id)?;
         }
         if cancelled && let Some(client) = self.participant.clone() {
-            let id = lease.id.clone();
-            let release = tokio::spawn(async move {
-                let _ = client.ask(Request::Release { lease: id }).await;
-            });
+            let release = spawn_release(client, lease.id.clone());
             if !self.paused {
                 let _ = tokio::time::timeout(Duration::from_secs(2), release).await;
             }
@@ -1021,20 +1034,10 @@ impl Session {
             }
             self.history.emit(&self.emit)?;
             if self.automatic.is_some() && record.execution.gpu_failed() {
-                self.automatic = None;
-                (self.emit)(Event::Automatic(None))?;
-                (self.emit)(Event::Error {
-                    message: "Automatic runs stopped after a GPU failure.".into(),
-                })?;
-                return self.idle();
+                return self.stop_automatic("Automatic runs stopped after a GPU failure.");
             }
             if self.automatic.is_some() && self.consecutive_failures >= crate::model::SESSION_FAILURE_LIMIT {
-                self.automatic = None;
-                (self.emit)(Event::Automatic(None))?;
-                (self.emit)(Event::Error {
-                    message: "Automatic runs stopped after three consecutive failures.".into(),
-                })?;
-                return self.idle();
+                return self.stop_automatic("Automatic runs stopped after three consecutive failures.");
             }
             if !cancelled && !self.paused && !self.held {
                 if let Some(message) = record.execution.failure_message() {
@@ -1048,24 +1051,13 @@ impl Session {
                 if review {
                     return self.idle();
                 }
-                let progress = Progress {
-                    mode: record.lease.offer.experiment.settings.mode(),
-                    stage: Stage::Uploading,
-                    stage_started: None,
-                    shaders: None,
-                    frames: None,
-                    pass: 0,
-                    total: 0,
-                    elapsed: job.started.elapsed().as_secs(),
-                };
-                return (self.emit)(Event::Progress {
-                    id: job.id,
-                    device: record.lease.offer.experiment.settings.scenario
-                        == crate::model::Scenario::Device,
-                    tasks: None,
-                    title: record.lease.offer.experiment.title.clone(),
-                    progress,
-                });
+                let experiment = &record.lease.offer.experiment;
+                let progress = Progress::at(
+                    experiment.settings.mode(),
+                    Stage::Uploading,
+                    job.started.elapsed().as_secs(),
+                );
+                return (self.emit)(Event::progress(job.id, experiment, progress, None));
             }
         }
         self.idle()
@@ -1139,7 +1131,7 @@ impl Session {
             Command::Stop => self.interrupt(true, false)?,
             Command::Resume => {
                 self.paused = false;
-                self.refresh = self.browser.is_some() || self.automatic.is_some();
+                self.refresh = self.browsing();
                 self.idle()?;
             }
             Command::Refresh { profile } => {
@@ -1164,21 +1156,14 @@ impl Session {
                     if send {
                         self.refresh = true;
                     } else if let Ok(client) = self.participate().await {
-                        let lease = id.clone();
-                        tokio::spawn(async move {
-                            let _ = client.ask(Request::Release { lease }).await;
-                        });
+                        spawn_release(client, id.clone());
                     }
                 }
                 let row = self.history.detail(&id);
                 (self.emit)(Event::Detail { id, row })?;
             }
             Command::Preview { id } => {
-                let offer = self
-                    .ready
-                    .as_ref()
-                    .and_then(|a| a.offers.iter().find(|o| o.id == id));
-                let Some((offer, client)) = offer.cloned().zip(self.browser.clone()) else {
+                let Some((offer, client)) = self.offer(id).cloned().zip(self.browser.clone()) else {
                     return (self.emit)(Event::Preview {
                         id,
                         patches: Err(anyhow::anyhow!("Experiment no longer available.")),
@@ -1199,9 +1184,7 @@ impl Session {
                     anyhow::bail!("{reason}");
                 }
                 let offer = self
-                    .ready
-                    .as_ref()
-                    .and_then(|a| a.offers.iter().find(|o| o.id == id))
+                    .offer(id)
                     .context("Experiment no longer available.")?
                     .clone();
                 self.begin(offer).await?;
@@ -1354,8 +1337,7 @@ async fn run(
                 }
                 event = progress_events.recv() => {
                     if let Some(report) = event && let Some(active) = &session.active && report.id == active.id {
-                        let device = active.offer.experiment.settings.scenario == crate::model::Scenario::Device;
-                        emit(Event::Progress { id: active.id, device, title: active.offer.experiment.title.clone(), progress: report.progress, tasks: report.tasks })?;
+                        emit(Event::progress(active.id, &active.offer.experiment, report.progress, report.tasks))?;
                     }
                 },
                 result = async { (&mut session.active.as_mut().unwrap().task).await }, if session.active.is_some() => {

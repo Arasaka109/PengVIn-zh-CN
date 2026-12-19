@@ -121,20 +121,15 @@ impl TryFrom<String> for Card {
 pengvin_core::text!(Card);
 
 #[derive(Debug, Clone)]
-pub struct FgCapture {
+pub struct Capture {
     pub path: Place,
     pub frames: u32,
     pub skip: u32,
     pub on_measured: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct UpscalerCapture {
-    pub path: Place,
-    pub frames: u32,
-    pub skip: u32,
-    pub on_measured: bool,
-}
+pub type UpscalerCapture = Capture;
+pub type FgCapture = Capture;
 
 /// `display.frame_start`: what holds the beginning of the title's frames, at its pace wait, so that a frame begins as
 /// late as it can and still make its present ([`crate::pacing`]).
@@ -262,7 +257,7 @@ pengvin_core::choices!(CardDetail {
     CardDetail::Draws => "Draws",
 });
 
-pengvin_core::choices!(FrameStart {
+pengvin_core::choices!(rows FrameStart {
     FrameStart::Off => "Off",
     FrameStart::PresentTimed => "Present-Timed",
     FrameStart::GpuTimed => "GPU-Timed",

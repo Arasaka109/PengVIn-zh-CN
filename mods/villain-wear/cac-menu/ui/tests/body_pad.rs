@@ -1,26 +1,20 @@
 //! The Body sliders by pad / keyboard: Up / Down pick a row, Left / Right change it, A puts it back, Reset all is a
-//! row. One test (the shared body state is process-global). Skipped when the system fonts are missing.
+//! row. One test (the shared body state is process-global).
+
+mod common;
+use common::*;
 
 use std::sync::Arc;
-
 use cac_body_pure::shared;
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input, Key, Tab};
+use cac_ui::app::{Hit, Input, Key, Tab};
 use cac_ui::canvas::Canvas;
 use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
-
-fn step(app: &mut App, cv: &mut Canvas, keys: &[Key]) {
-    let i = Input { keys: keys.to_vec(), pad: true, dt_ms: 16, ..Input::default() };
-    app.frame(&i, cv);
-}
 
 #[test]
 fn pad_moves_body_sliders_and_reset_row_clears() {
-    let Ok(tx) = Text::load_system() else { return };
     let catalog = Arc::new(Catalog::from_tsv("1\tU\tHats & Caps\tAlpha Hat\n").unwrap());
-    let backend = MockBackend::new(catalog, &[], Gender::Female);
-    let mut app = App::new(Box::new(backend), tx, Gender::Female);
+    let mut app = start_app_with(MockBackend::new(catalog, &[], Gender::Female), Gender::Female);
     let mut cv = Canvas::new(1920, 1080);
     {
         let mut g = shared::lock();
@@ -32,7 +26,7 @@ fn pad_moves_body_sliders_and_reset_row_clears() {
     for _ in 0..4 {
         step(&mut app, &mut cv, &[]);
     }
-    let mouse = Some(app.tab_pos(Tab::Body));
+    let mouse = Some(app.pos(Hit::Tab(Tab::Body)).unwrap());
     let i = Input { mouse, click: true, dt_ms: 16, ..Input::default() };
     app.frame(&i, &mut cv);
     for _ in 0..4 {

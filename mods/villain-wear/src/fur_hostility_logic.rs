@@ -15,8 +15,7 @@
 //! a fault, or the DLL stops. Rolls stay recorded (decided once) until the handle has not been seen for `FORGET_MS`
 //! (a recycled handle then gets a new roll).
 
-/// Ped handle as VISE passes it (16 bytes, two cells).
-pub type H = (u64, u64);
+use crate::furry_aggro_logic::{config_pairs, on_off, H};
 
 pub const SCAN_MS: u64 = 500;
 /// A tasked ped is cleared only beyond its radius + this.
@@ -64,10 +63,7 @@ impl Config {
     pub fn parse(text: &str) -> (Config, Vec<String>) {
         let mut c = Config::default();
         let mut w = Vec::new();
-        for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+        for (k, v) in config_pairs(text) {
             let slot = match k.as_str() {
                 "furry_hostility" => &mut c.master,
                 "furry_hostility_armed" => &mut c.armed,
@@ -75,11 +71,7 @@ impl Config {
                 "furry_hostility_unverified" => &mut c.unverified,
                 _ => continue,
             };
-            match v.as_str() {
-                "on" => *slot = true,
-                "off" => *slot = false,
-                _ => w.push(format!("{k} = {v}: on or off; kept {}", if *slot { "on" } else { "off" })),
-            }
+            on_off(&k, v, slot, &mut w);
         }
         (c, w)
     }
@@ -339,12 +331,6 @@ impl Machine {
         self.recs.iter().filter(|r| r.tasked).map(|r| r.h).collect()
     }
 
-    /// The recorded reaction of a ped (decided once).
-    #[allow(dead_code)] // tests
-    pub fn decided(&self, h: H) -> Option<Reaction> {
-        self.recs.iter().find(|r| r.h == h).map(|r| r.reaction)
-    }
-
     fn clear_where(&mut self, why: Why, f: impl Fn(&Rec) -> bool) -> Vec<Act> {
         let mut acts = Vec::new();
         for r in self.recs.iter_mut().filter(|r| r.tasked && f(r)) {
@@ -522,8 +508,6 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert!(!c.npc_on() && !c.police_on(), "master off turns both off");
         let mut v = cac_core::menu_settings::Values::default();
-        let l0 = Config::default().with_live(&v);
-        assert!(!l0.npc_on() && !l0.police_on());
         v.set(cac_core::menu_settings::NPC, 1.0);
         v.set(cac_core::menu_settings::POLICE, 0.0);
         v.set(cac_core::menu_settings::NPC_RADIUS, 35.0);
@@ -589,7 +573,6 @@ mod tests {
         let mut m = Machine::new(9);
         let acts = m.plan(&cfg, &scan(0, &[Cand::street(A, 5.0)]));
         let Some(Act::Task(_, first)) = acts.iter().find(|a| matches!(a, Act::Task(..))).copied() else { panic!("{acts:?}") };
-        assert_eq!(m.decided(A), Some(first));
         // restore (item off), worn again: still in cooldown, no new task
         m.plan(&cfg, &Scan { furry: false, ..scan(1_000, &[Cand::street(A, 5.0)]) });
         assert!(m.tasked().is_empty());
@@ -703,9 +686,15 @@ mod tests {
         m.plan(&cfg, &scan(0, &[Cand::street(A, 5.0)]));
         assert!(m.plan(&cfg, &scan(500, &[])).contains(&Act::Clear(A, Why::Gone)));
         // forgotten after FORGET_MS unseen: a recycled handle is decided again
-        assert!(m.decided(A).is_some());
-        m.plan(&cfg, &scan(500 + FORGET_MS, &[]));
-        assert!(m.decided(A).is_none());
+        let h = (1..10_000u64).map(|i| (i, i * 7)).find(|h| (25..50).contains(&roll(*h, 1))).unwrap();
+        let armed = Cand { armed: true, ..Cand::street(h, 5.0) };
+        for (unseen, want) in [(FORGET_MS - 1, Reaction::Stare), (FORGET_MS, Reaction::Armed)] {
+            let mut m = Machine::new(1);
+            m.plan(&cfg, &scan(0, &[Cand::street(h, 5.0)]));
+            m.plan(&cfg, &scan(unseen, &[]));
+            let acts = m.plan(&cfg, &scan(FORGET_MS + 500, &[armed]));
+            assert!(acts.contains(&Act::Task(h, want)), "{unseen}: {acts:?}");
+        }
         // death and respawn restore like the menu
         let mut m = Machine::new(1);
         m.plan(&cfg, &scan(0, &[Cand::street(A, 5.0)]));

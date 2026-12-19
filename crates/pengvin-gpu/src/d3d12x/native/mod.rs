@@ -34,7 +34,6 @@ impl Architecture {
 struct Shader {
     architectures: &'static [Architecture],
     name: &'static str,
-    selector: &'static [u8],
     stage: ShaderStage,
     matches: fn(&[u8], &ShaderOptions) -> bool,
     lds_dwords: u32,
@@ -187,24 +186,45 @@ macro_rules! modules {
     };
 }
 
+mod animated_foliage;
+mod cascade;
+mod compute;
+mod deferred_textured_alpha_clip_mesh;
+mod deferred_textured_alpha_clip_pixel;
+mod deferred_textured_terrain_normal_tint_mesh;
+mod fluid_projection;
+mod foliage;
+mod lighting_outputs_no_half;
+mod prop_foliage_deferred_mesh_gfx103;
+mod radix_scatter;
+mod ray_bin_offsets;
+mod s13;
+mod temporal_resolve;
+mod terrain_material;
+mod vehicle;
+mod vehicle_nodeform_gfx103;
+mod vehicle_nodeform_pixel;
+mod vehicle_pixel;
+mod vehicle_skin4_gfx103;
+
 macro_rules! shaders {
+    (@check compute::$program:ident) => { |code, opts| compute::$program.matches(code, opts) };
+    (@check $module:ident::$check:ident) => { $module::$check };
     ($($name:ident($($build:tt)*) {
         stage: $stage:ident $(($lanes:ident, $math:ident))?,
         $(literal_samplers: [$($sampler:expr),* $(,)?],)?
-        matches: $selector:ident::$check:ident,
+        matches: $module:ident::$check:ident,
         architectures: $architectures:expr,
         lds_dwords: $lds_dwords:expr,
         uses_raw_desc: $uses_raw_desc:expr,
         $(uses_demote: $uses_demote:expr,)?
         $(explicit: $explicit:expr,)?
     })*) => {
-        $(mod $selector;)*
         static SHADERS: &[Shader] = &[
             $(Shader {
                 name: stringify!($name),
-                selector: include_bytes!(concat!(stringify!($selector), ".rs")),
                 stage: ShaderStage::$stage,
-                matches: $selector::$check,
+                matches: shaders!(@check $module::$check),
                 variants: variants!($stage $(($lanes, $math))?, modules, $name, [$($($sampler),*)?]),
                 architectures: $architectures,
                 lds_dwords: $lds_dwords,
@@ -218,7 +238,7 @@ macro_rules! shaders {
 
 include!("registry.rs");
 
-pub(super) use temporal_resolve::{fix_low_gi, needs_low_gi_fix};
+pub(super) use temporal_resolve::fix_low_gi;
 
 static PAIRS: &[Pair] = &[
     Pair {
@@ -299,23 +319,6 @@ pub(super) fn lighting_outputs(code: &[u8], opts: &ShaderOptions) -> Option<Modu
         .find_map(|shader| select_shader(shader, architecture, code, opts))
 }
 
-pub(super) fn could_match_pair(
-    target: &Target,
-    producer_stage: ShaderStage,
-    producer_len: usize,
-    pixel_len: usize,
-) -> bool {
-    let Some(architecture) = Architecture::of(target) else {
-        return false;
-    };
-    PAIRS.iter().any(|pair| {
-        pair.architectures.contains(&architecture)
-            && pair.producer_stage == producer_stage
-            && pair.producer_len == producer_len
-            && pair.pixel_len == pixel_len
-    })
-}
-
 fn select_pair_in(
     shaders: &'static [Shader],
     pairs: &[Pair],
@@ -366,12 +369,9 @@ pub(super) fn hash() -> Option<blake3::Hash> {
         return None;
     }
     let mut h = blake3::Hasher::new();
-    h.update(include_bytes!("mod.rs"));
-    h.update(include_bytes!("registry.rs"));
     for shader in SHADERS {
         h.update(shader.name.as_bytes());
         h.update(&[0]);
-        h.update(blake3::hash(shader.selector).as_bytes());
         for variant in shader.variants {
             h.update(variant.hash.as_bytes());
         }
@@ -420,6 +420,19 @@ mod tests {
     use pengvin_shader::spirv::{HashedPixelReads, MeshTopology};
 
     use super::*;
+
+    #[test]
+    fn validation_modules_are_valid_spirv_without_radv_extensions() {
+        assert!(hash().is_some());
+        for shader in SHADERS {
+            for v in shader.variants {
+                assert_eq!(v.validation.len() % 4, 0, "{}: not 4-byte aligned", shader.name);
+                let magic = u32::from_le_bytes(v.validation[0..4].try_into().unwrap());
+                assert_eq!(magic, 0x0723_0203, "{}: bad SPIR-V magic", shader.name);
+                assert!(!v.validation.windows(5).any(|w| w == b"RADV."), "{}: contains RADV extension", shader.name);
+            }
+        }
+    }
 
     fn rdna2_target() -> Target {
         Target {
@@ -479,37 +492,6 @@ mod tests {
             ps_output_kinds: [0; 8],
             ..ShaderOptions::default()
         }
-    }
-
-    #[test]
-    fn pair_prefilter_rejects_unrelated_lengths_stages_and_architectures() {
-        let rdna2 = rdna2_target();
-        assert!(could_match_pair(&rdna2, ShaderStage::Mesh, 4376, 4760));
-        // Opaque sibling 42dc (8b014792 + 7982bf49: 4376 B + 4376 B) ruled out before shader_options.
-        assert!(!could_match_pair(&rdna2, ShaderStage::Mesh, 4376, 4376));
-        assert!(!could_match_pair(&rdna2, ShaderStage::Vertex, 4376, 4760));
-        assert!(!could_match_pair(&rdna2, ShaderStage::Mesh, 4380, 4760));
-
-        let rdna3 = Target {
-            gfx: HostGfx::Gfx11,
-            ..rdna2
-        };
-        assert!(!could_match_pair(&rdna3, ShaderStage::Mesh, 4376, 4760));
-
-        let rdna4 = Target {
-            gfx: HostGfx::Gfx12,
-            ..rdna2
-        };
-        assert!(could_match_pair(&rdna4, ShaderStage::Mesh, 4376, 4760));
-        assert!(!could_match_pair(&rdna4, ShaderStage::Mesh, 4376, 4376));
-
-        let nvidia = Target {
-            nvidia_shapes: true,
-            addresses: Addresses::Rebased,
-            descriptors: Descriptors::Indexed,
-            ..rdna2
-        };
-        assert!(!could_match_pair(&nvidia, ShaderStage::Mesh, 4376, 4760));
     }
 
     #[test]

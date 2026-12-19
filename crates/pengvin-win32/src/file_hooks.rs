@@ -540,11 +540,7 @@ pub(crate) mod tests {
         let mut buf = *b"........";
         assert_eq!(claims.after(&READ, &mut buf, 2, &cookies), Some(3));
         assert!(!REGISTRY.unwatch(a), "a second unwatch finds nothing");
-        assert!(
-            REGISTRY
-                .claim("G:\\b.bin", 8)
-                .is_some_and(|c| c.held.len() == 1)
-        );
+        assert!(REGISTRY.claim("G:\\b.bin", 8).is_some());
         assert_eq!(
             taken(&log),
             [

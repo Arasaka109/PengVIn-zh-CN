@@ -1,17 +1,9 @@
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+#[path = "support/cli.rs"]
+mod cli;
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let Some(game) = args.next() else {
-        eprintln!("usage: stages_set GAME_DIR [JOURNAL_DIR...]");
-        std::process::exit(2);
-    };
-    let set = pengvin_gpu::d3d12x::precompile::stage_set(game.as_ref()).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
+    let ([game], args) = cli::paths("stages_set GAME_DIR [JOURNAL_DIR...]");
+    let set = cli::or_exit(pengvin_gpu::d3d12x::precompile::stage_set(game.as_ref()), 1);
     println!(
         "the stage set: {} stages = {} the entries name + {} archive containers no entry names + {} only in the binaries",
         set.stages.len(),
@@ -32,7 +24,7 @@ fn main() {
         set.broken_containers,
         set.unhashed_containers
     );
-    println!("hash {}", hex(&set.hash));
+    println!("hash {}", cli::hex(&set.hash));
     let mut proven = true;
     for dir in args {
         let o = pengvin_gpu::d3d12x::precompile::outside_stages(&set, dir.as_ref());
@@ -58,7 +50,7 @@ fn main() {
                 o.no_origin_uses,
                 o.unknown_origin_uses,
                 o.unknown_origins,
-                o.unknown_listed.iter().map(|h| format!(" {}", hex(h))).collect::<String>(),
+                o.unknown_listed.iter().map(|h| format!(" {}", cli::hex(h))).collect::<String>(),
                 o.unresolved_uses - o.no_origin_uses - o.unknown_origin_uses
             );
         }
@@ -68,9 +60,9 @@ fn main() {
             o.roots,
             o.roots_outside,
             o.roots_unrecorded,
-            o.roots_listed.iter().map(|h| format!(" {}", hex(h))).collect::<String>(),
+            o.roots_listed.iter().map(|h| format!(" {}", cli::hex(h))).collect::<String>(),
             o.root_stages_outside,
-            o.root_stages_listed.iter().map(|h| format!(" {}", hex(h))).collect::<String>()
+            o.root_stages_listed.iter().map(|h| format!(" {}", cli::hex(h))).collect::<String>()
         );
         println!(
             "{}: {} distinct stages ({} from archive programs, {} from title-code and native programs), {} outside the set ({} title-code, {} archive){}; archive stages in no container: {}",
@@ -81,7 +73,7 @@ fn main() {
             o.outside_stages,
             o.title_code_outside,
             o.archive_outside,
-            o.outside_listed.iter().map(|h| format!(" {}", hex(h))).collect::<String>(),
+            o.outside_listed.iter().map(|h| format!(" {}", cli::hex(h))).collect::<String>(),
             o.archive_stages_without_container
         );
     }

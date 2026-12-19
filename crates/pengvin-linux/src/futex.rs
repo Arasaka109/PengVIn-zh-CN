@@ -112,11 +112,14 @@ pub(crate) fn wait_any<'a>(
 
 /// Wakes at most `n` waiters on `word`; how many it woke.
 pub fn wake(word: &AtomicU32, n: u32) -> u32 {
-    // SAFETY: `word` is a live aligned u32.
+    wake_at(word.as_ptr(), n)
+}
+
+pub(crate) fn wake_at(at: *const u32, n: u32) -> u32 {
     let woke = unsafe {
         libc::syscall(
             libc::SYS_futex,
-            word.as_ptr(),
+            at,
             FUTEX_WAKE_PRIVATE,
             n.min(i32::MAX as u32) as i32,
             ptr::null::<libc::timespec>(),

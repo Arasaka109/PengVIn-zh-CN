@@ -253,37 +253,20 @@ impl Canvas {
     }
 
     pub fn fill_rrect(&mut self, r: Rect, rad: f32, c: Color) {
-        let (x0, y0, x1, y1) = self.bounds(&r, 1.0);
-        let rad = rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
-        for y in y0..y1 {
-            let fy = y as f32 + 0.5;
-            let straight = fy >= r.y + rad.max(1.0) && fy <= r.bottom() - rad.max(1.0);
-            let (ix0, ix1) = if straight { ((r.x + 1.0).ceil() as i32, (r.right() - 1.0).floor() as i32) } else { (x1, x1) };
-            let (ix0, ix1) = (ix0.clamp(x0, x1), ix1.clamp(x0, x1));
-            if ix1 <= ix0 {
-                self.corner_row(&r, rad, y, x0, x1, c);
-                continue;
-            }
-            for x in x0..ix0 {
-                let d = Self::sdf(&r, rad, x as f32 + 0.5, fy);
-                self.blend(x, y, c, 0.5 - d);
-            }
-            self.span(y, ix0, ix1, c);
-            for x in ix1.max(ix0)..x1 {
-                let d = Self::sdf(&r, rad, x as f32 + 0.5, fy);
-                self.blend(x, y, c, 0.5 - d);
-            }
-        }
+        self.fill_rrect_rows(r, rad, |_| c);
     }
 
     /// Vertical gradient inside a rounded rectangle, `top` at the top edge to `bottom` at the bottom edge.
     pub fn fill_rrect_gradient(&mut self, r: Rect, rad: f32, top: Color, bottom: Color) {
+        self.fill_rrect_rows(r, rad, |fy| top.mix(bottom, ((fy - r.y) / r.h.max(1.0)).clamp(0.0, 1.0)));
+    }
+
+    fn fill_rrect_rows(&mut self, r: Rect, rad: f32, colour: impl Fn(f32) -> Color) {
         let (x0, y0, x1, y1) = self.bounds(&r, 1.0);
         let rad = rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
         for y in y0..y1 {
             let fy = y as f32 + 0.5;
-            let t = ((fy - r.y) / r.h.max(1.0)).clamp(0.0, 1.0);
-            let c = top.mix(bottom, t);
+            let c = colour(fy);
             let straight = fy >= r.y + rad.max(1.0) && fy <= r.bottom() - rad.max(1.0);
             let (ix0, ix1) = if straight { ((r.x + 1.0).ceil() as i32, (r.right() - 1.0).floor() as i32) } else { (x1, x1) };
             let (ix0, ix1) = (ix0.clamp(x0, x1), ix1.clamp(x0, x1));

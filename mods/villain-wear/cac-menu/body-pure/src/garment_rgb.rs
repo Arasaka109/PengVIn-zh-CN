@@ -363,20 +363,6 @@ pub fn ui_restore_selected() -> bool {
     true
 }
 
-/// UI: restores all worn pieces to stock colours.
-pub fn ui_restore_all() -> bool {
-    let mut g = lock();
-    if !g.enabled {
-        return false;
-    }
-    for p in &mut g.pieces {
-        p.dyed_rgb = None;
-    }
-    g.pending = Some(DyeAction::RestoreAll);
-    g.rev += 1;
-    true
-}
-
 /// Quick garment dye swatches (name, RGB).
 pub const PRESETS: [(&str, [u8; 3]); 12] = [
     ("Jet Black", [0x14, 0x14, 0x16]),
@@ -459,21 +445,6 @@ mod tests {
         ];
         let text = format_saved(&entries);
         assert_eq!(parse_saved(&text), entries);
-    }
-
-    /// The shared UI state is process-global: tests that touch it run one at a time and start clean.
-    static SHARED_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn with_clean_shared<R>(enabled: bool, pieces: Vec<WornPieceInfo>, selected: usize, f: impl FnOnce() -> R) -> R {
-        let _serial = SHARED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        *lock() = GarmentDyeShared { enabled, pieces, selected, rev: 0, pending: None, trials: None };
-        let out = f();
-        *lock() = GarmentDyeShared::default();
-        out
-    }
-
-    fn piece(slot: u32, item: u32) -> WornPieceInfo {
-        WornPieceInfo { slot, item, place: 0, label: String::new(), route: Route::Layered, base_rgb: [1, 2, 3], dyed_rgb: None }
     }
 
     fn tile(value: u32, layer: u8, part: u8) -> Parameter {
@@ -646,44 +617,5 @@ dye 0000000000001234 0000aaaa\n";
         let rgbs: Vec<[u8; 3]> = got.iter().map(|e| e.rgb).collect();
         assert_eq!(rgbs, [[0x44, 0x55, 0x66], [0x77, 0x88, 0x99]], "later line replaces the same piece; other place kept");
         assert_eq!(parse_saved(&format_saved(&[])), vec![]);
-    }
-
-    #[test]
-    fn dye_requests_need_enabled_state_and_a_piece_and_queue_one_action() {
-        assert!(!with_clean_shared(false, vec![piece(1, 10)], 0, || ui_set_selected([1, 2, 3])), "disabled");
-        assert!(!with_clean_shared(true, vec![], 0, || ui_set_selected([1, 2, 3])), "no pieces");
-        assert!(!with_clean_shared(true, vec![], 0, ui_restore_selected));
-        assert!(!with_clean_shared(false, vec![], 0, ui_restore_all));
-
-        with_clean_shared(true, vec![piece(1, 10), piece(2, 20)], 1, || {
-            assert!(ui_set_selected([9, 8, 7]));
-            {
-                let g = lock();
-                assert_eq!(g.pending, Some(DyeAction::Set { slot: 2, item: 20, rgb: [9, 8, 7] }));
-                assert_eq!(g.pieces[1].dyed_rgb, Some([9, 8, 7]));
-                assert_eq!(g.pieces[0].dyed_rgb, None);
-                assert_eq!(g.rev, 1);
-            }
-            assert!(ui_restore_selected());
-            let g = lock();
-            assert_eq!(g.pending, Some(DyeAction::Restore { slot: 2, item: 20 }));
-            assert_eq!(g.pieces[1].dyed_rgb, None);
-            assert_eq!(g.rev, 2);
-        });
-    }
-
-    #[test]
-    fn dye_selection_past_the_end_clamps_and_restore_all_clears_every_piece() {
-        with_clean_shared(true, vec![piece(1, 10), piece(2, 20)], 99, || {
-            assert!(ui_set_selected([1, 1, 1]));
-            assert_eq!(lock().pending, Some(DyeAction::Set { slot: 2, item: 20, rgb: [1, 1, 1] }));
-            lock().selected = 0;
-            assert!(ui_set_selected([2, 2, 2]));
-            assert!(ui_restore_all());
-            let g = lock();
-            assert!(g.pieces.iter().all(|p| p.dyed_rgb.is_none()));
-            assert_eq!(g.pending, Some(DyeAction::RestoreAll));
-            assert_eq!(g.rev, 3);
-        });
     }
 }

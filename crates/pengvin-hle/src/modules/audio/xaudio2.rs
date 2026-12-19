@@ -1,26 +1,27 @@
 #![allow(non_snake_case)]
 
+use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Weak};
-use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use pengvin_win32::com::Guid;
+use pengvin_win32::com::{E_NOTIMPL, E_POINTER, Guid};
 
+use super::lock;
 use super::sink::{AudioSink, AudioSpec, SampleFormat, SinkBackend};
+use super::wasapi::{
+    E_INVALIDARG, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, Live,
+    WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM, query_interface,
+};
 
 mod matrix;
 use crate::modules::xgameruntime::{HRESULT, S_OK};
 
 pub const XAUDIO2_E_INVALID_CALL: HRESULT = 0x8896_0001_u32 as i32;
 pub const XAUDIO2_E_DEVICE_INVALIDATED: HRESULT = 0x8896_0004_u32 as i32;
-const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
-const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
-const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 
 use super::census::{REFUSED_EFFECTS, REFUSED_FORMAT, REFUSED_WMA};
 
@@ -78,29 +79,16 @@ fn invalid(why: std::fmt::Arguments) -> HRESULT {
     E_INVALIDARG
 }
 
-const IID_IUNKNOWN: Guid = Guid::from_fields(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+fn done(result: Result<(), HRESULT>) -> HRESULT {
+    result.err().unwrap_or(S_OK)
+}
+
 pub const IID_IXAUDIO2: Guid = Guid::from_fields(
     0x2B02_E3CF,
     0x2E0B,
     0x4EC3,
     [0xBE, 0x45, 0x1B, 0x2A, 0x3F, 0xE7, 0x21, 0x0D],
 );
-const SUBTYPE_PCM: Guid = Guid::from_fields(
-    0x0000_0001,
-    0x0000,
-    0x0010,
-    [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
-);
-const SUBTYPE_FLOAT: Guid = Guid::from_fields(
-    0x0000_0003,
-    0x0000,
-    0x0010,
-    [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
-);
-
-const WAVE_FORMAT_PCM: u16 = 1;
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 pub const VOICE_NOPITCH: u32 = 0x2;
 pub const VOICE_NOSRC: u32 = 0x4;
@@ -264,33 +252,26 @@ impl Format {
     fn read(format: *const WaveFormatEx) -> Result<Format, HRESULT> {
         let f = title_in(format).ok_or(E_POINTER)?;
         let (tag, bits) = (f.tag, f.bits);
-        let encoding = match tag {
-            WAVE_FORMAT_PCM if matches!(bits, 8 | 16 | 24 | 32) => Encoding::Int(bits),
-            WAVE_FORMAT_IEEE_FLOAT if bits == 32 => Encoding::Float,
-            WAVE_FORMAT_EXTENSIBLE if f.extra >= 22 => {
-                // `extra >= 22` says the title's format is a whole `WAVEFORMATEXTENSIBLE`.
-                let x = title_in(format.cast::<WaveFormatExtensible>()).ok_or(E_POINTER)?;
-                let (sub, valid) = (x.sub_format, x.valid_bits);
-                match sub {
-                    s if s == SUBTYPE_PCM && matches!(bits, 8 | 16 | 24 | 32) && valid <= bits => {
-                        Encoding::Int(bits)
-                    }
-                    s if s == SUBTYPE_FLOAT && bits == 32 => Encoding::Float,
-                    _ => {
-                        tracing::warn!(
-                            ?sub,
-                            bits,
-                            "XAudio2: a source format this engine does not decode"
-                        );
-                        refuse(REFUSED_FORMAT);
-                        return Err(E_INVALIDARG);
-                    }
-                }
+        let int = matches!(bits, 8 | 16 | 24 | 32);
+        // `extra >= 22` says the title's format is a whole `WAVEFORMATEXTENSIBLE`.
+        let sub = (tag == WAVE_FORMAT_EXTENSIBLE && f.extra >= 22)
+            .then(|| title_in(format.cast::<WaveFormatExtensible>()))
+            .flatten()
+            .map(|x| (x.sub_format, x.valid_bits));
+        let encoding = match (tag, sub) {
+            (WAVE_FORMAT_PCM, _) if int => Encoding::Int(bits),
+            (WAVE_FORMAT_IEEE_FLOAT, _) if bits == 32 => Encoding::Float,
+            (_, Some((s, valid))) if s == KSDATAFORMAT_SUBTYPE_PCM && int && valid <= bits => {
+                Encoding::Int(bits)
+            }
+            (_, Some((s, _))) if s == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 => {
+                Encoding::Float
             }
             _ => {
                 tracing::warn!(
                     tag = format_args!("{tag:#x}"),
                     bits,
+                    sub = ?sub.map(|(s, _)| s),
                     "XAudio2: a source format this engine does not decode"
                 );
                 refuse(REFUSED_FORMAT);
@@ -402,23 +383,20 @@ impl Queued {
         })
     }
 
+    fn stop(&self) -> u64 {
+        if self.loops > 0 {
+            self.loop_end
+        } else {
+            self.end
+        }
+    }
+
     fn frames_left(&self) -> u64 {
         if self.loops == LOOP_INFINITE {
             return u64::MAX / 4;
         }
         let looped = u64::from(self.loops) * (self.loop_end - self.loop_begin);
-        let stop = if self.loops > 0 {
-            self.loop_end
-        } else {
-            self.end
-        };
-        stop.saturating_sub(self.cursor)
-            + looped
-            + if self.loops > 0 {
-                self.end - self.loop_end
-            } else {
-                0
-            }
+        self.stop().saturating_sub(self.cursor) + looped + (self.end - self.stop())
     }
 }
 
@@ -520,9 +498,19 @@ enum Kind {
     Master { mask: u32 },
 }
 
+impl Kind {
+    fn vtable(&self) -> usize {
+        let table: &[*const ()] = match self {
+            Kind::Source(_) => &SOURCE_VTBL.0,
+            Kind::Submix { .. } => &SUBMIX_VTBL.0,
+            Kind::Master { .. } => &MASTER_VTBL.0,
+        };
+        table.as_ptr() as usize
+    }
+}
+
 #[derive(Debug)]
 struct Voice {
-    object: usize,
     kind: Kind,
     flags: u32,
     channels: u32,
@@ -531,6 +519,66 @@ struct Voice {
     channel_volumes: Vec<f32>,
     routes: Vec<Route>,
     filter: Option<Filter>,
+}
+
+impl Voice {
+    fn new(kind: Kind, flags: u32, channels: u32, rate: u32) -> Voice {
+        Voice {
+            kind,
+            flags,
+            channels,
+            rate,
+            volume: 1.0,
+            channel_volumes: vec![1.0; channels as usize],
+            routes: Vec::new(),
+            filter: (flags & VOICE_USEFILTER != 0).then(|| Filter::new(channels)),
+        }
+    }
+
+    fn new_source(format: Format, flags: u32, max_ratio: f32, callback: usize) -> Voice {
+        let silence = vec![0.0; format.channels as usize];
+        let source = Source {
+            format,
+            queue: VecDeque::new(),
+            running: false,
+            ratio: 1.0,
+            max_ratio: max_ratio.clamp(MIN_RATIO, MAX_RATIO),
+            played: 0,
+            a: silence.clone(),
+            b: silence,
+            t: 0.0,
+            primed: false,
+            callback,
+        };
+        Voice::new(
+            Kind::Source(Box::new(source)),
+            flags,
+            format.channels,
+            format.rate,
+        )
+    }
+
+    fn as_source(&mut self) -> Option<&mut Source> {
+        match &mut self.kind {
+            Kind::Source(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn filter(&mut self, route: Option<usize>) -> Option<&mut Filter> {
+        match route {
+            Some(r) => self.routes.get_mut(r)?.filter.as_mut(),
+            None => self.filter.as_mut(),
+        }
+    }
+
+    fn gain(&self, signal: &mut [f32]) {
+        for frame in signal.chunks_exact_mut(self.channels as usize) {
+            for (x, gain) in frame.iter_mut().zip(&self.channel_volumes) {
+                *x *= self.volume * gain;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -543,7 +591,7 @@ pub enum Event {
     LoopEnd(usize, usize),
 }
 
-type Op = Box<dyn FnOnce(&mut Graph) + Send>;
+type Op = Box<dyn FnOnce(&mut Voice) + Send>;
 
 #[derive(Default)]
 pub struct Graph {
@@ -556,13 +604,13 @@ pub struct Graph {
     quit: bool,
     stopped: bool,
     engine_callbacks: Vec<usize>,
-    pending: Vec<(u32, Op)>,
+    pending: Vec<(u32, u64, Op)>,
     flushed: Vec<(u64, Event)>,
 }
 
 pub fn default_matrix(src: u32, dst: u32) -> Vec<f32> {
     let (s, d) = (src as usize, dst as usize);
-    if (1..=8).contains(&s) && (1..=8).contains(&d) {
+    if (1..=8).contains(&s) && (1..=8).contains(&d) && !matrix::DEFAULTS[s - 1][d - 1].is_empty() {
         return matrix::DEFAULTS[s - 1][d - 1].to_vec();
     }
     let mut m = vec![0.0; s * d];
@@ -579,15 +627,19 @@ pub fn default_matrix(src: u32, dst: u32) -> Vec<f32> {
 }
 
 impl Source {
-    fn pull(&mut self, callback: usize, events: &mut Vec<Event>) -> Option<Vec<f32>> {
+    fn step(&self, out_rate: u32) -> f64 {
+        f64::from(self.format.rate) * f64::from(self.ratio) / f64::from(out_rate)
+    }
+
+    fn pull(&mut self, events: &mut Vec<Event>) -> Option<Vec<f32>> {
+        let callback = self.callback;
         loop {
             let q = self.queue.front_mut()?;
             if !q.started {
                 q.started = true;
                 events.push(Event::BufferStart(callback, q.context));
             }
-            let stop = if q.loops > 0 { q.loop_end } else { q.end };
-            if q.cursor >= stop {
+            if q.cursor >= q.stop() {
                 if q.loops > 0 {
                     q.cursor = q.loop_begin;
                     if q.loops != LOOP_INFINITE {
@@ -613,27 +665,19 @@ impl Source {
         }
     }
 
-    fn render(
-        &mut self,
-        frames: usize,
-        out_rate: u32,
-        callback: usize,
-        events: &mut Vec<Event>,
-    ) -> Vec<f32> {
+    fn render(&mut self, frames: usize, out_rate: u32, events: &mut Vec<Event>) -> Vec<f32> {
         let channels = self.format.channels as usize;
         let mut out = vec![0.0; frames * channels];
         if !self.running {
             return out;
         }
-        let step = f64::from(self.format.rate) * f64::from(self.ratio) / f64::from(out_rate);
+        let step = self.step(out_rate);
         if !self.primed {
-            let Some(first) = self.pull(callback, events) else {
+            let Some(first) = self.pull(events) else {
                 return out;
             };
             self.a = first;
-            self.b = self
-                .pull(callback, events)
-                .unwrap_or_else(|| vec![0.0; channels]);
+            self.b = self.pull(events).unwrap_or_else(|| vec![0.0; channels]);
             self.t = 0.0;
             self.primed = true;
         }
@@ -646,7 +690,7 @@ impl Source {
             while self.t >= 1.0 {
                 self.t -= 1.0;
                 std::mem::swap(&mut self.a, &mut self.b);
-                match self.pull(callback, events) {
+                match self.pull(events) {
                     Some(next) => self.b = next,
                     None => {
                         self.b.iter_mut().for_each(|v| *v = 0.0);
@@ -660,188 +704,127 @@ impl Source {
         out
     }
 
-    fn frames_wanted(&self, frames: usize, out_rate: u32) -> u64 {
-        let step = f64::from(self.format.rate) * f64::from(self.ratio) / f64::from(out_rate);
-        let wanted = (frames as f64 * step).ceil() as u64 + 1;
+    fn bytes_wanted(&self, frames: usize, out_rate: u32) -> u32 {
+        let wanted = (frames as f64 * self.step(out_rate)).ceil() as u64 + 1;
         let queued: u64 = self
             .queue
             .iter()
             .map(Queued::frames_left)
             .fold(0, u64::saturating_add);
-        wanted.saturating_sub(queued)
+        let bytes = wanted.saturating_sub(queued) * u64::from(self.format.block);
+        bytes.min(u64::from(u32::MAX)) as u32
     }
 }
 
 impl Graph {
     fn add(&mut self, voice: Voice) -> u64 {
         self.next += 1;
-        let id = self.next;
-        self.objects.insert(voice.object, id);
-        self.voices.insert(id, voice);
-        id
+        if matches!(voice.kind, Kind::Master { .. }) {
+            self.master = Some(self.next);
+        }
+        self.voices.insert(self.next, voice);
+        self.next
+    }
+
+    fn remove(&mut self, id: u64) {
+        if self.voices.remove(&id).is_none() {
+            return;
+        }
+        self.objects.retain(|_, voice| *voice != id);
+        self.flushed.retain(|&(voice, _)| voice != id);
+        if self.master == Some(id) {
+            self.master = None;
+            self.sink = None;
+        }
     }
 
     fn id_of(&self, object: *mut VoiceObject) -> Option<u64> {
         self.objects.get(&(object as usize)).copied()
     }
 
-    fn defer(&mut self, set: u32, op: Op) {
-        if set == 0 {
-            op(self);
-        } else {
-            self.pending.push((set, op));
+    fn master_rate(&self) -> Option<u32> {
+        Some(self.voices.get(&self.master?)?.rate)
+    }
+
+    fn change(
+        &mut self,
+        set: u32,
+        id: u64,
+        op: impl FnOnce(&mut Voice) + Send + 'static,
+    ) -> Result<(), HRESULT> {
+        if set != 0 {
+            self.pending.push((set, id, Box::new(op)));
+        } else if let Some(voice) = self.voices.get_mut(&id) {
+            op(voice);
         }
+        Ok(())
     }
 
     fn commit(&mut self, set: u32) {
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|(s, _)| set == 0 || *s == set);
+            .partition(|(s, ..)| set == 0 || *s == set);
         self.pending = later;
-        for (_, op) in now {
-            op(self);
+        for (_, id, op) in now {
+            if let Some(voice) = self.voices.get_mut(&id) {
+                op(voice);
+            }
         }
     }
 
-    pub fn add_master(&mut self, object: usize, channels: u32, rate: u32) -> u64 {
-        let id = self.add(Voice {
-            object,
-            kind: Kind::Master {
-                mask: super::speakers::mask_for(channels as u16),
-            },
-            flags: 0,
-            channels,
-            rate,
-            volume: 1.0,
-            channel_volumes: vec![1.0; channels as usize],
-            routes: Vec::new(),
-            filter: None,
+    fn set_outputs(&mut self, id: u64, sends: Option<Vec<(u64, bool)>>) -> Result<(), HRESULT> {
+        let sends = match sends {
+            Some(sends) => sends,
+            None => vec![(self.master.ok_or(XAUDIO2_E_INVALID_CALL)?, false)],
+        };
+        let from = &self.voices[&id];
+        let stage = match from.kind {
+            Kind::Submix { stage } => Some(stage),
+            _ => None,
+        };
+        let reachable = sends.iter().all(|(to, _)| {
+            *to != id
+                && match self.voices.get(to).map(|v| &v.kind) {
+                    Some(Kind::Master { .. }) => true,
+                    Some(Kind::Submix { stage: next }) => stage.is_none_or(|own| *next > own),
+                    _ => false,
+                }
         });
-        self.master = Some(id);
-        id
-    }
-
-    fn routes_to(&self, from_channels: u32, sends: &[(u64, bool)]) -> Vec<Route> {
-        sends
+        if !reachable {
+            return Err(invalid(format_args!(
+                "a send to itself, a cycle or a stage not after its own"
+            )));
+        }
+        let channels = from.channels;
+        let routes: Vec<Route> = sends
             .iter()
             .map(|&(to, filtered)| Route {
                 to,
-                matrix: default_matrix(from_channels, self.voices[&to].channels),
-                filter: filtered.then(|| Filter::new(from_channels)),
+                matrix: default_matrix(channels, self.voices[&to].channels),
+                filter: filtered.then(|| Filter::new(channels)),
             })
-            .collect()
-    }
-
-    fn default_sends(&self) -> Result<Vec<(u64, bool)>, HRESULT> {
-        Ok(vec![(self.master.ok_or(XAUDIO2_E_INVALID_CALL)?, false)])
-    }
-
-    pub fn add_source(
-        &mut self,
-        object: usize,
-        format: Format,
-        flags: u32,
-        max_ratio: f32,
-        callback: usize,
-        sends: Option<Vec<(u64, bool)>>,
-    ) -> Result<u64, HRESULT> {
-        let sends = match sends {
-            Some(s) => s,
-            None => self.default_sends()?,
-        };
-        let routes = self.routes_to(format.channels, &sends);
-        let source = Source {
-            format,
-            queue: VecDeque::new(),
-            running: false,
-            ratio: 1.0,
-            max_ratio: max_ratio.clamp(MIN_RATIO, MAX_RATIO),
-            played: 0,
-            a: vec![0.0; format.channels as usize],
-            b: vec![0.0; format.channels as usize],
-            t: 0.0,
-            primed: false,
-            callback,
-        };
-        Ok(self.add(Voice {
-            object,
-            kind: Kind::Source(Box::new(source)),
-            flags,
-            channels: format.channels,
-            rate: format.rate,
-            volume: 1.0,
-            channel_volumes: vec![1.0; format.channels as usize],
-            routes,
-            filter: (flags & VOICE_USEFILTER != 0).then(|| Filter::new(format.channels)),
-        }))
-    }
-
-    pub fn add_submix(
-        &mut self,
-        object: usize,
-        channels: u32,
-        rate: u32,
-        flags: u32,
-        stage: u32,
-        sends: Option<Vec<(u64, bool)>>,
-    ) -> Result<u64, HRESULT> {
-        let sends = match sends {
-            Some(s) => s,
-            None => self.default_sends()?,
-        };
-        let routes = self.routes_to(channels, &sends);
-        Ok(self.add(Voice {
-            object,
-            kind: Kind::Submix { stage },
-            flags,
-            channels,
-            rate,
-            volume: 1.0,
-            channel_volumes: vec![1.0; channels as usize],
-            routes,
-            filter: (flags & VOICE_USEFILTER != 0).then(|| Filter::new(channels)),
-        }))
-    }
-
-    fn check_sends(&self, from: u64, sends: &[(u64, bool)]) -> bool {
-        let from_stage = match self.voices.get(&from).map(|v| &v.kind) {
-            Some(Kind::Submix { stage }) => Some(*stage),
-            _ => None,
-        };
-        sends.iter().all(|(to, _)| {
-            *to != from
-                && match self.voices.get(to).map(|v| &v.kind) {
-                    Some(Kind::Master { .. }) => true,
-                    Some(Kind::Submix { stage }) => from_stage.is_none_or(|s| *stage > s),
-                    _ => false,
-                }
-        })
-    }
-
-    pub fn submit(&mut self, id: u64, buffer: &Buffer) -> HRESULT {
-        let Some(Kind::Source(source)) = self.voices.get_mut(&id).map(|v| &mut v.kind) else {
-            return XAUDIO2_E_INVALID_CALL;
-        };
-        if source.queue.len() >= MAX_QUEUED_BUFFERS {
-            return XAUDIO2_E_INVALID_CALL;
+            .collect();
+        if let Some(v) = self.voices.get_mut(&id) {
+            v.routes = routes;
         }
-        match Queued::from(buffer, &source.format) {
-            Ok(q) => {
-                source.queue.push_back(q);
-                S_OK
-            }
-            Err(hr) => hr,
-        }
+        Ok(())
+    }
+
+    fn submit(&mut self, id: u64, buffer: &Buffer) -> Result<(), HRESULT> {
+        let source = self
+            .source(id)
+            .filter(|s| s.queue.len() < MAX_QUEUED_BUFFERS)
+            .ok_or(XAUDIO2_E_INVALID_CALL)?;
+        let queued = Queued::from(buffer, &source.format)?;
+        source.queue.push_back(queued);
+        Ok(())
     }
 
     fn source(&mut self, id: u64) -> Option<&mut Source> {
-        match &mut self.voices.get_mut(&id)?.kind {
-            Kind::Source(s) => Some(s),
-            _ => None,
-        }
+        self.voices.get_mut(&id)?.as_source()
     }
 
-    pub fn state(&self, id: u64) -> VoiceState {
+    fn state(&self, id: u64) -> VoiceState {
         match self.voices.get(&id).map(|v| &v.kind) {
             Some(Kind::Source(s)) => VoiceState {
                 context: s.queue.front().map_or(0, |q| q.context),
@@ -852,10 +835,8 @@ impl Graph {
         }
     }
 
-    fn flush(&mut self, id: u64) -> HRESULT {
-        let Some(s) = self.source(id) else {
-            return XAUDIO2_E_INVALID_CALL;
-        };
+    fn flush(&mut self, id: u64) -> Result<(), HRESULT> {
+        let s = self.source(id).ok_or(XAUDIO2_E_INVALID_CALL)?;
         let keep = usize::from(s.running && s.queue.front().is_some_and(|q| q.started));
         if keep == 0 {
             s.primed = false;
@@ -869,7 +850,7 @@ impl Graph {
         if callback != 0 {
             self.flushed.extend(ends);
         }
-        S_OK
+        Ok(())
     }
 
     fn buffer_starts(&mut self) -> Vec<Event> {
@@ -889,49 +870,33 @@ impl Graph {
             .collect()
     }
 
-    fn pass_starts(&self, frames: usize) -> Vec<(usize, u32)> {
-        let Some(rate) = self
-            .master
-            .and_then(|m| self.voices.get(&m))
-            .map(|m| m.rate)
-        else {
+    fn calling_back(&self) -> impl Iterator<Item = &Source> {
+        self.voices.values().filter_map(|v| match &v.kind {
+            Kind::Source(s) if s.running && s.callback != 0 => Some(&**s),
+            _ => None,
+        })
+    }
+
+    fn pass_starts(&self, frames: usize) -> Vec<Event> {
+        let Some(rate) = self.master_rate() else {
             return Vec::new();
         };
-        self.voices
-            .values()
-            .filter_map(|v| match &v.kind {
-                Kind::Source(s) if s.running && s.callback != 0 => {
-                    let wanted = s.frames_wanted(frames, rate) * u64::from(s.format.block);
-                    Some((s.callback, wanted.min(u64::from(u32::MAX)) as u32))
-                }
-                _ => None,
-            })
+        self.calling_back()
+            .map(|s| Event::PassStart(s.callback, s.bytes_wanted(frames, rate)))
             .collect()
     }
 
-    fn running_callbacks(&self) -> Vec<usize> {
-        self.voices
-            .values()
-            .filter_map(|v| match &v.kind {
-                Kind::Source(s) if s.running && s.callback != 0 => Some(s.callback),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn render(&mut self, frames: usize, events: &mut Vec<Event>) -> Option<Vec<f32>> {
+    fn render(&mut self, frames: usize, events: &mut Vec<Event>) -> Option<Vec<f32>> {
         let master = self.master?;
-        let rate = self.voices.get(&master)?.rate;
-        let channels: HashMap<u64, u32> = self
-            .voices
-            .iter()
-            .map(|(id, v)| (*id, v.channels))
-            .collect();
-        let mut inputs: HashMap<u64, Vec<f32>> = self
+        let rate = self.master_rate()?;
+        let mut inputs: HashMap<u64, (usize, Vec<f32>)> = self
             .voices
             .iter()
             .filter(|(_, v)| !matches!(v.kind, Kind::Source(_)))
-            .map(|(id, v)| (*id, vec![0.0; frames * v.channels as usize]))
+            .map(|(id, v)| {
+                let n = v.channels as usize;
+                (*id, (n, vec![0.0; frames * n]))
+            })
             .collect();
         let mut order: Vec<(u32, u64)> = self
             .voices
@@ -947,25 +912,19 @@ impl Graph {
             let voice = self.voices.get_mut(&id)?;
             let n = voice.channels as usize;
             let mut signal = match &mut voice.kind {
-                Kind::Source(s) => {
-                    let callback = s.callback;
-                    s.render(frames, rate, callback, events)
-                }
-                _ => inputs.remove(&id).unwrap_or_else(|| vec![0.0; frames * n]),
+                Kind::Source(s) => s.render(frames, rate, events),
+                _ => inputs
+                    .remove(&id)
+                    .map_or_else(|| vec![0.0; frames * n], |(_, signal)| signal),
             };
             if let Some(filter) = &mut voice.filter {
                 filter.run(&mut signal, n);
             }
-            for frame in signal.chunks_exact_mut(n) {
-                for (x, gain) in frame.iter_mut().zip(&voice.channel_volumes) {
-                    *x *= voice.volume * gain;
-                }
-            }
+            voice.gain(&mut signal);
             for route in &mut voice.routes {
-                let Some(dst) = inputs.get_mut(&route.to) else {
+                let Some((d, dst)) = inputs.get_mut(&route.to) else {
                     continue;
                 };
-                let d = channels[&route.to] as usize;
                 let mut routed;
                 let from = match &mut route.filter {
                     Some(filter) => {
@@ -975,7 +934,7 @@ impl Graph {
                     }
                     None => &signal,
                 };
-                for (src, out) in from.chunks_exact(n).zip(dst.chunks_exact_mut(d)) {
+                for (src, out) in from.chunks_exact(n).zip(dst.chunks_exact_mut(*d)) {
                     for (o, y) in out.iter_mut().enumerate() {
                         *y += route.matrix[o * n..(o + 1) * n]
                             .iter()
@@ -986,33 +945,22 @@ impl Graph {
                 }
             }
         }
-        let voice = self.voices.get(&master)?;
-        let mut out = inputs.remove(&master)?;
-        for frame in out.chunks_exact_mut(voice.channels as usize) {
-            for (x, gain) in frame.iter_mut().zip(&voice.channel_volumes) {
-                *x *= voice.volume * gain;
-            }
-        }
+        let (_, mut out) = inputs.remove(&master)?;
+        self.voices.get(&master)?.gain(&mut out);
         Some(out)
     }
 }
 
-/// What the title's voice pointer points at: the address of the voice's vtable.
+/// What the title's voice pointer points at: the address of the voice's vtable, then its engine
+/// and its id in the graph.
 #[repr(C)]
 pub struct VoiceObject {
     vtable: usize,
-}
-
-/// A voice handed to the title: the object at its address, its engine and its id in the graph.
-#[derive(Clone)]
-struct Live {
-    /// Held so the address stays this voice's while a call holds the `Live`.
-    _object: Arc<VoiceObject>,
     engine: Arc<Engine>,
     id: u64,
 }
 
-impl Live {
+impl VoiceObject {
     /// `f` on the graph and this voice's id, under the graph lock; `missing` once the voice has
     /// been destroyed.
     fn with<T>(&self, missing: T, f: impl FnOnce(&mut Graph, u64) -> T) -> T {
@@ -1025,29 +973,7 @@ impl Live {
     }
 }
 
-/// Every voice handed to the title and not yet destroyed, by its address.
-///
-/// A call on one of our objects is answered from a table, never by reading the title's pointer.
-/// Begins: when the object is published to the title. During a call: the call holds the object
-/// (`Arc`) from its one lookup to its return, so a concurrent destroy or release cannot free it
-/// or let another object take its address mid-call. Ends: when the object is destroyed or its
-/// last reference released; from then until the allocator reuses the address, the pointer is
-/// refused (`E_POINTER`, `XAUDIO2_E_INVALID_CALL`, a count of 0).
-///
-/// Not covered: COM objects the title calls through must have their address as handle; once a
-/// later object of the same kind is allocated there, a stale pointer is that object's pointer
-/// and is answered as it, as on the console; we never read freed memory but cannot tell the two
-/// apart. Same for a voice passed as an argument and for task-queue port handles. APU
-/// connections and task-queue handles are opaque, so they are generated numbers never reused: a
-/// disconnected or closed handle is refused for the rest of the process. A task-queue handle
-/// also resolves, borrowed, while the runtime itself still owns the queue (pending delayed
-/// callback, in-flight XAsync work, process queue): usable and duplicable, closing it does
-/// nothing.
-static LIVE: Mutex<BTreeMap<usize, Live>> = Mutex::new(BTreeMap::new());
-
-fn live() -> MutexGuard<'static, BTreeMap<usize, Live>> {
-    LIVE.lock().unwrap_or_else(|e| e.into_inner())
-}
+static VOICES: Live<VoiceObject> = Live::new();
 
 /// What the title's engine pointer points at: the address of the engine's vtable.
 #[repr(C)]
@@ -1056,14 +982,7 @@ pub struct XAudio2 {
     engine: Arc<Engine>,
 }
 
-/// Every engine handed to the title and not yet released, by its address, with its reference
-/// count. A call on an engine is answered from here, so a released engine's pointer is refused,
-/// not read.
-static ENGINES: Mutex<BTreeMap<usize, (Arc<XAudio2>, u32)>> = Mutex::new(BTreeMap::new());
-
-fn engines() -> MutexGuard<'static, BTreeMap<usize, (Arc<XAudio2>, u32)>> {
-    ENGINES.lock().unwrap_or_else(|e| e.into_inner())
-}
+static ENGINES: Live<XAudio2> = Live::new();
 
 pub struct Engine {
     graph: Mutex<Graph>,
@@ -1078,14 +997,14 @@ thread_local! {
 
 impl Engine {
     fn lock(&self) -> MutexGuard<'_, Graph> {
-        self.graph.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.graph)
     }
 
     fn quiet<T>(&self, f: impl FnOnce() -> T) -> T {
         if ON_MIXER.with(Cell::get) {
             return f();
         }
-        let _held = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = lock(&self.dispatch);
         f()
     }
 
@@ -1097,9 +1016,8 @@ impl Engine {
                 break;
             }
             let frames = g
-                .master
-                .and_then(|m| g.voices.get(&m))
-                .map_or(0, |m| (m.rate * QUANTUM_MS / 1000) as usize);
+                .master_rate()
+                .map_or(0, |rate| (rate * QUANTUM_MS / 1000) as usize);
             let ready = g.running
                 && frames > 0
                 && g.sink
@@ -1115,7 +1033,7 @@ impl Engine {
                 continue;
             }
             drop(g);
-            let _held = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+            let _held = lock(&self.dispatch);
             self.pass(frames);
         }
         self.lock().stopped = true;
@@ -1133,38 +1051,28 @@ impl Engine {
             // OnProcessingPassStart.
             unsafe { call0(cb, 0) };
         }
-        for (cb, bytes) in starts {
-            // SAFETY: a live voice's callback (`DestroyVoice` waits for `dispatch` too); slot 0 is
-            // OnVoiceProcessingPassStart(bytes).
-            unsafe { call_u32(cb, 0, bytes) };
-        }
+        let fire = |events: Vec<Event>| {
+            for event in events {
+                // SAFETY: callbacks of live voices, which cannot be destroyed while this pass holds
+                // `dispatch` (`DestroyVoice` waits for it too).
+                unsafe { dispatch(event) };
+            }
+        };
+        fire(starts);
         let buffer_starts = self.lock().buffer_starts();
-        for event in buffer_starts {
-            // SAFETY: as above, callbacks of voices that cannot be destroyed while this pass holds
-            // `dispatch`.
-            unsafe { dispatch(event) };
-        }
-        let mut events = Vec::new();
-        let ends = {
+        fire(buffer_starts);
+        let events = {
             let mut g = self.lock();
-            events.extend(g.flushed.drain(..).map(|(_, e)| e));
-            let ends = g.running_callbacks();
+            let mut events: Vec<Event> = g.flushed.drain(..).map(|(_, e)| e).collect();
             if let Some(out) = g.render(frames, &mut events)
                 && let Some(sink) = &g.sink
             {
                 sink.write_f32(&out);
             }
-            ends
+            events.extend(g.calling_back().map(|s| Event::PassEnd(s.callback)));
+            events
         };
-        for event in events {
-            // SAFETY: as above, callbacks of voices that cannot be destroyed while this pass holds
-            // `dispatch`.
-            unsafe { dispatch(event) };
-        }
-        for cb in ends {
-            // SAFETY: as above, a live voice's callback; slot 1 is OnVoiceProcessingPassEnd.
-            unsafe { call0(cb, 1) };
-        }
+        fire(events);
         for &cb in &engine_callbacks {
             // SAFETY: as above, a registered engine callback; slot 1 is OnProcessingPassEnd.
             unsafe { call0(cb, 1) };
@@ -1184,11 +1092,7 @@ impl Engine {
             // title write leaves the device short.
             reserve_frames: 0,
         };
-        let sink = match self.backend {
-            Some(kind) => AudioSink::open_with_backend_for(spec, kind, "xaudio2"),
-            None => AudioSink::open_for(spec, "xaudio2"),
-        }
-        .map_err(|e| {
+        let sink = AudioSink::open_with(spec, self.backend, "xaudio2").map_err(|e| {
             tracing::error!(
                 source = "xaudio2",
                 callers = %super::sink::sink_callers(),
@@ -1227,21 +1131,10 @@ unsafe fn call0(object: usize, index: usize) {
 
 /// # Safety
 ///
-/// As [`slot`], and slot `index` is an `extern "win64" fn(this, u32)`.
-unsafe fn call_u32(object: usize, index: usize, value: u32) {
-    // SAFETY: per this fn's contract, slot `index` of `object` is an `extern "win64" fn(this,
-    // u32)`.
-    let f: extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(slot(object, index)) };
-    f(object, value);
-}
-
-/// # Safety
-///
-/// As [`slot`], and slot `index` is an `extern "win64" fn(this, ptr)`.
-unsafe fn call_ptr(object: usize, index: usize, value: usize) {
-    // SAFETY: per this fn's contract, slot `index` of `object` is an `extern "win64" fn(this,
-    // ptr)`.
-    let f: extern "win64" fn(usize, usize) = unsafe { std::mem::transmute(slot(object, index)) };
+/// As [`slot`], and slot `index` is an `extern "win64" fn(this, A)`.
+unsafe fn call1<A>(object: usize, index: usize, value: A) {
+    // SAFETY: per this fn's contract, slot `index` of `object` is an `extern "win64" fn(this, A)`.
+    let f: extern "win64" fn(usize, A) = unsafe { std::mem::transmute(slot(object, index)) };
     f(object, value);
 }
 
@@ -1250,18 +1143,19 @@ unsafe fn call_ptr(object: usize, index: usize, value: usize) {
 /// # Safety
 ///
 /// The event's callback is a live IXAudio2VoiceCallback, or zero in an event whose arm
-/// below skips zero (all but `PassStart`/`PassEnd`, which `pass` never dispatches).
+/// below skips zero (all but `PassStart`/`PassEnd`, which `Graph` makes for nonzero callbacks
+/// only).
 unsafe fn dispatch(event: Event) {
     // SAFETY: each arm calls the IXAudio2VoiceCallback slot of that event (0..=5) on a callback
     // this fn's contract says is live, skipping zero where the contract allows it.
     unsafe {
         match event {
-            Event::PassStart(cb, bytes) => call_u32(cb, 0, bytes),
+            Event::PassStart(cb, bytes) => call1(cb, 0, bytes),
             Event::PassEnd(cb) => call0(cb, 1),
             Event::StreamEnd(cb) if cb != 0 => call0(cb, 2),
-            Event::BufferStart(cb, ctx) if cb != 0 => call_ptr(cb, 3, ctx),
-            Event::BufferEnd(cb, ctx) if cb != 0 => call_ptr(cb, 4, ctx),
-            Event::LoopEnd(cb, ctx) if cb != 0 => call_ptr(cb, 5, ctx),
+            Event::BufferStart(cb, ctx) if cb != 0 => call1(cb, 3, ctx),
+            Event::BufferEnd(cb, ctx) if cb != 0 => call1(cb, 4, ctx),
+            Event::LoopEnd(cb, ctx) if cb != 0 => call1(cb, 5, ctx),
             _ => {}
         }
     }
@@ -1274,17 +1168,18 @@ struct Table<const N: usize>([*const (); N]);
 // shared references to it may cross threads.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
-/// The voice at `this`, held for the call; the table's lock is let go before the graph's is
-/// taken.
-fn pinned(this: *mut VoiceObject) -> Option<Live> {
-    live().get(&(this as usize)).cloned()
-}
-
 fn with_voice<T>(this: *mut VoiceObject, missing: T, f: impl FnOnce(&mut Graph, u64) -> T) -> T {
-    match pinned(this) {
+    match VOICES.get(this) {
         Some(voice) => voice.with(missing, f),
         None => missing,
     }
+}
+
+fn on_voice(
+    this: *mut VoiceObject,
+    f: impl FnOnce(&mut Graph, u64) -> Result<(), HRESULT>,
+) -> HRESULT {
+    done(with_voice(this, Err(XAUDIO2_E_INVALID_CALL), f))
 }
 
 fn read_sends(g: &Graph, sends: *const VoiceSends) -> Result<Option<Vec<(u64, bool)>>, HRESULT> {
@@ -1309,19 +1204,40 @@ fn read_sends(g: &Graph, sends: *const VoiceSends) -> Result<Option<Vec<(u64, bo
         .map(Some)
 }
 
-fn no_effects(chain: *const EffectChain) -> HRESULT {
+fn route_index(g: &Graph, id: u64, dest: *mut VoiceObject) -> Option<usize> {
+    let routes = &g.voices[&id].routes;
+    if dest.is_null() {
+        return (routes.len() == 1).then_some(0);
+    }
+    let to = g.id_of(dest)?;
+    routes.iter().position(|r| r.to == to)
+}
+
+fn not_a_send() -> HRESULT {
+    invalid(format_args!("a voice that is not one of its sends"))
+}
+
+fn read_levels(at: *const f32, n: usize, what: &str) -> Result<Vec<f32>, HRESULT> {
+    let levels = title_array(at, n).ok_or(E_POINTER)?;
+    if levels
+        .iter()
+        .any(|v| !(-MAX_VOLUME..=MAX_VOLUME).contains(v))
+    {
+        return Err(invalid(format_args!("{what} out of range")));
+    }
+    Ok(levels)
+}
+
+fn no_effects(chain: *const EffectChain) -> Result<(), HRESULT> {
     if title_in(chain).is_none_or(|chain| chain.count == 0) {
-        return S_OK;
+        return Ok(());
     }
     tracing::warn!("XAudio2: an effect chain (XAPO); effects are not run by this engine");
     refuse(REFUSED_EFFECTS);
-    E_NOTIMPL
+    Err(E_NOTIMPL)
 }
 
 extern "win64" fn GetVoiceDetails(this: *mut VoiceObject, out: *mut VoiceDetails) {
-    if out.is_null() {
-        return;
-    }
     let details = with_voice(this, VoiceDetails::default(), |g, id| {
         let v = &g.voices[&id];
         VoiceDetails {
@@ -1335,33 +1251,17 @@ extern "win64" fn GetVoiceDetails(this: *mut VoiceObject, out: *mut VoiceDetails
 }
 
 extern "win64" fn SetOutputVoices(this: *mut VoiceObject, sends: *const VoiceSends) -> HRESULT {
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
+    on_voice(this, |g, id| {
         if matches!(g.voices[&id].kind, Kind::Master { .. }) {
-            return XAUDIO2_E_INVALID_CALL;
+            return Err(XAUDIO2_E_INVALID_CALL);
         }
-        let list = match read_sends(g, sends) {
-            Ok(Some(list)) => list,
-            Ok(None) => match g.default_sends() {
-                Ok(list) => list,
-                Err(hr) => return hr,
-            },
-            Err(hr) => return hr,
-        };
-        if !g.check_sends(id, &list) {
-            return invalid(format_args!(
-                "SetOutputVoices: a send to itself, a cycle or a stage not after its own"
-            ));
-        }
-        let routes = g.routes_to(g.voices[&id].channels, &list);
-        if let Some(v) = g.voices.get_mut(&id) {
-            v.routes = routes;
-        }
-        S_OK
+        let sends = read_sends(g, sends)?;
+        g.set_outputs(id, sends)
     })
 }
 
 extern "win64" fn SetEffectChain(_: *mut VoiceObject, chain: *const EffectChain) -> HRESULT {
-    no_effects(chain)
+    done(no_effects(chain))
 }
 
 extern "win64" fn EnableEffect(_: *mut VoiceObject, _: u32, _: u32) -> HRESULT {
@@ -1401,8 +1301,9 @@ extern "win64" fn GetEffectParameters(
     ))
 }
 
-extern "win64" fn SetFilterParameters(
+fn set_filter(
     this: *mut VoiceObject,
+    dest: Option<*mut VoiceObject>,
     params: *const FilterParameters,
     set: u32,
 ) -> HRESULT {
@@ -1415,40 +1316,49 @@ extern "win64" fn SetFilterParameters(
             "filter type {kind}, frequency {frequency}, 1/Q {one_over_q} out of range"
         ));
     }
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        if g.voices[&id].filter.is_none() {
-            return XAUDIO2_E_INVALID_CALL;
+    on_voice(this, |g, id| {
+        let route = match dest {
+            Some(dest) => Some(route_index(g, id, dest).ok_or_else(not_a_send)?),
+            None => None,
+        };
+        if g.voices
+            .get_mut(&id)
+            .and_then(|v| v.filter(route))
+            .is_none()
+        {
+            return Err(XAUDIO2_E_INVALID_CALL);
         }
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(f) = g.voices.get_mut(&id).and_then(|v| v.filter.as_mut()) {
-                    f.params = p;
-                }
-            }),
-        );
-        S_OK
+        g.change(set, id, move |v| {
+            if let Some(f) = v.filter(route) {
+                f.params = p;
+            }
+        })
     })
 }
 
-extern "win64" fn GetFilterParameters(this: *mut VoiceObject, out: *mut FilterParameters) {
-    if out.is_null() {
-        return;
-    }
-    if let Some(p) = with_voice(this, None, |g, id| {
-        g.voices[&id].filter.as_ref().map(|f| f.params)
-    }) {
+fn get_filter(this: *mut VoiceObject, dest: Option<*mut VoiceObject>, out: *mut FilterParameters) {
+    let found = with_voice(this, None, |g, id| {
+        let route = match dest {
+            Some(dest) => Some(route_index(g, id, dest)?),
+            None => None,
+        };
+        g.voices.get_mut(&id)?.filter(route).map(|f| f.params)
+    });
+    if let Some(p) = found {
         title_out(out, p);
     }
 }
 
-fn route_index(g: &Graph, id: u64, dest: *mut VoiceObject) -> Option<usize> {
-    let routes = &g.voices[&id].routes;
-    if dest.is_null() {
-        return (routes.len() == 1).then_some(0);
-    }
-    let to = g.id_of(dest)?;
-    routes.iter().position(|r| r.to == to)
+extern "win64" fn SetFilterParameters(
+    this: *mut VoiceObject,
+    params: *const FilterParameters,
+    set: u32,
+) -> HRESULT {
+    set_filter(this, None, params, set)
+}
+
+extern "win64" fn GetFilterParameters(this: *mut VoiceObject, out: *mut FilterParameters) {
+    get_filter(this, None, out);
 }
 
 extern "win64" fn SetOutputFilterParameters(
@@ -1457,36 +1367,7 @@ extern "win64" fn SetOutputFilterParameters(
     params: *const FilterParameters,
     set: u32,
 ) -> HRESULT {
-    let Some(p) = title_in(params) else {
-        return E_POINTER;
-    };
-    if !Filter::valid(&p) {
-        let (kind, frequency, one_over_q) = (p.kind, p.frequency, p.one_over_q);
-        return invalid(format_args!(
-            "filter type {kind}, frequency {frequency}, 1/Q {one_over_q} out of range"
-        ));
-    }
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        let Some(r) = route_index(g, id, dest) else {
-            return invalid(format_args!("a voice that is not one of its sends"));
-        };
-        if g.voices[&id].routes[r].filter.is_none() {
-            return XAUDIO2_E_INVALID_CALL;
-        }
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(f) = g
-                    .voices
-                    .get_mut(&id)
-                    .and_then(|v| v.routes.get_mut(r)?.filter.as_mut())
-                {
-                    f.params = p;
-                }
-            }),
-        );
-        S_OK
-    })
+    set_filter(this, Some(dest), params, set)
 }
 
 extern "win64" fn GetOutputFilterParameters(
@@ -1494,40 +1375,18 @@ extern "win64" fn GetOutputFilterParameters(
     dest: *mut VoiceObject,
     out: *mut FilterParameters,
 ) {
-    if out.is_null() {
-        return;
-    }
-    let found = with_voice(this, None, |g, id| {
-        let r = route_index(g, id, dest)?;
-        g.voices[&id].routes[r].filter.as_ref().map(|f| f.params)
-    });
-    if let Some(p) = found {
-        title_out(out, p);
-    }
+    get_filter(this, Some(dest), out);
 }
 
 extern "win64" fn SetVolume(this: *mut VoiceObject, volume: f32, set: u32) -> HRESULT {
     if !(-MAX_VOLUME..=MAX_VOLUME).contains(&volume) {
         return invalid(format_args!("SetVolume: {volume} out of range"));
     }
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(v) = g.voices.get_mut(&id) {
-                    v.volume = volume;
-                }
-            }),
-        );
-        S_OK
-    })
+    on_voice(this, |g, id| g.change(set, id, move |v| v.volume = volume))
 }
 
 extern "win64" fn GetVolume(this: *mut VoiceObject, out: *mut f32) {
-    if !out.is_null() {
-        let volume = with_voice(this, 0.0, |g, id| g.voices[&id].volume);
-        title_out(out, volume);
-    }
+    title_out(out, with_voice(this, 0.0, |g, id| g.voices[&id].volume));
 }
 
 extern "win64" fn SetChannelVolumes(
@@ -1539,35 +1398,19 @@ extern "win64" fn SetChannelVolumes(
     if volumes.is_null() {
         return E_POINTER;
     }
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        if g.voices[&id].channels != channels {
-            return invalid(format_args!(
-                "SetChannelVolumes: {channels} channels for a voice of {}",
-                g.voices[&id].channels
-            ));
+    on_voice(this, |g, id| {
+        let own = g.voices[&id].channels;
+        if own != channels {
+            return Err(invalid(format_args!(
+                "SetChannelVolumes: {channels} channels for a voice of {own}"
+            )));
         }
-        let Some(list) = title_array(volumes, channels as usize) else {
-            return E_POINTER;
-        };
-        if list.iter().any(|v| !(-MAX_VOLUME..=MAX_VOLUME).contains(v)) {
-            return invalid(format_args!("SetChannelVolumes: a volume out of range"));
-        }
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(v) = g.voices.get_mut(&id) {
-                    v.channel_volumes = list;
-                }
-            }),
-        );
-        S_OK
+        let list = read_levels(volumes, channels as usize, "SetChannelVolumes: a volume")?;
+        g.change(set, id, move |v| v.channel_volumes = list)
     })
 }
 
 extern "win64" fn GetChannelVolumes(this: *mut VoiceObject, channels: u32, out: *mut f32) {
-    if out.is_null() {
-        return;
-    }
     with_voice(this, (), |g, id| {
         let v = &g.voices[&id];
         if v.channels == channels {
@@ -1587,40 +1430,22 @@ extern "win64" fn SetOutputMatrix(
     if levels.is_null() {
         return E_POINTER;
     }
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        let Some(r) = route_index(g, id, dest) else {
-            return invalid(format_args!("a voice that is not one of its sends"));
-        };
+    on_voice(this, |g, id| {
+        let r = route_index(g, id, dest).ok_or_else(not_a_send)?;
         let to = g.voices[&id].routes[r].to;
-        if g.voices[&id].channels != src_channels || g.voices[&to].channels != dst_channels {
-            return invalid(format_args!(
-                "SetOutputMatrix: {src_channels}x{dst_channels} for voices of {} and {} channels",
-                g.voices[&id].channels, g.voices[&to].channels
-            ));
+        let (from, into) = (g.voices[&id].channels, g.voices[&to].channels);
+        if from != src_channels || into != dst_channels {
+            return Err(invalid(format_args!(
+                "SetOutputMatrix: {src_channels}x{dst_channels} for voices of {from} and {into} channels"
+            )));
         }
         let n = (src_channels * dst_channels) as usize;
-        let Some(matrix) = title_array(levels, n) else {
-            return E_POINTER;
-        };
-        if matrix
-            .iter()
-            .any(|v| !(-MAX_VOLUME..=MAX_VOLUME).contains(v))
-        {
-            return invalid(format_args!("SetOutputMatrix: a level out of range"));
-        }
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(route) = g
-                    .voices
-                    .get_mut(&id)
-                    .and_then(|v| v.routes.iter_mut().find(|r| r.to == to))
-                {
-                    route.matrix = matrix;
-                }
-            }),
-        );
-        S_OK
+        let matrix = read_levels(levels, n, "SetOutputMatrix: a level")?;
+        g.change(set, id, move |v| {
+            if let Some(route) = v.routes.iter_mut().find(|r| r.to == to) {
+                route.matrix = matrix;
+            }
+        })
     })
 }
 
@@ -1631,9 +1456,6 @@ extern "win64" fn GetOutputMatrix(
     dst_channels: u32,
     out: *mut f32,
 ) {
-    if out.is_null() {
-        return;
-    }
     with_voice(this, (), |g, id| {
         let Some(r) = route_index(g, id, dest) else {
             return;
@@ -1646,16 +1468,13 @@ extern "win64" fn GetOutputMatrix(
 }
 
 extern "win64" fn DestroyVoice(this: *mut VoiceObject) {
-    // `_object` keeps the address this voice's until the destroy returns.
-    let Some(Live { _object, engine, id }) = pinned(this) else {
+    // `voice` keeps the address this voice's until the destroy returns.
+    let Some(voice) = VOICES.get(this) else {
         return;
     };
+    let (engine, id) = (&voice.engine, voice.id);
     engine.quiet(|| {
         let mut g = engine.lock();
-        // Destroyed by another call since it was looked up.
-        if !g.voices.contains_key(&id) {
-            return;
-        }
         if g.voices
             .values()
             .any(|v| v.routes.iter().any(|r| r.to == id))
@@ -1663,43 +1482,27 @@ extern "win64" fn DestroyVoice(this: *mut VoiceObject) {
             tracing::warn!("XAudio2: DestroyVoice on a voice others still send to; kept");
             return;
         }
-        g.flushed.retain(|&(voice, _)| voice != id);
-        g.voices.remove(&id);
-        g.objects.remove(&(this as usize));
-        if g.master == Some(id) {
-            g.master = None;
-            g.sink = None;
-        }
-        live().remove(&(this as usize));
+        g.remove(id);
+        VOICES.release(this);
     });
 }
 
-extern "win64" fn Start(this: *mut VoiceObject, _flags: u32, set: u32) -> HRESULT {
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(s) = g.source(id) {
-                    s.running = true;
-                }
-            }),
-        );
-        S_OK
+fn set_running(this: *mut VoiceObject, set: u32, running: bool) -> HRESULT {
+    on_voice(this, |g, id| {
+        g.change(set, id, move |v| {
+            if let Some(s) = v.as_source() {
+                s.running = running;
+            }
+        })
     })
 }
 
+extern "win64" fn Start(this: *mut VoiceObject, _flags: u32, set: u32) -> HRESULT {
+    set_running(this, set, true)
+}
+
 extern "win64" fn Stop(this: *mut VoiceObject, _flags: u32, set: u32) -> HRESULT {
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(s) = g.source(id) {
-                    s.running = false;
-                }
-            }),
-        );
-        S_OK
-    })
+    set_running(this, set, false)
 }
 
 extern "win64" fn SubmitSourceBuffer(
@@ -1707,51 +1510,41 @@ extern "win64" fn SubmitSourceBuffer(
     buffer: *const Buffer,
     wma: *const c_void,
 ) -> HRESULT {
-    if buffer.is_null() {
+    let Some(buffer) = title_in(buffer) else {
         return XAUDIO2_E_INVALID_CALL;
-    }
+    };
     if !wma.is_null() {
         tracing::warn!("XAudio2: a WMA buffer; this engine decodes PCM and float only");
         refuse(REFUSED_WMA);
         return E_INVALIDARG;
     }
-    let Some(buffer) = title_in(buffer) else {
-        return XAUDIO2_E_INVALID_CALL;
-    };
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| g.submit(id, &buffer))
+    on_voice(this, |g, id| g.submit(id, &buffer))
 }
 
 extern "win64" fn FlushSourceBuffers(this: *mut VoiceObject) -> HRESULT {
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| g.flush(id))
+    on_voice(this, |g, id| g.flush(id))
 }
 
 extern "win64" fn Discontinuity(this: *mut VoiceObject) -> HRESULT {
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
+    on_voice(this, |g, id| {
         if let Some(last) = g.source(id).and_then(|s| s.queue.back_mut()) {
             last.flags |= END_OF_STREAM;
         }
-        S_OK
+        Ok(())
     })
 }
 
 extern "win64" fn ExitLoop(this: *mut VoiceObject, set: u32) -> HRESULT {
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(q) = g.source(id).and_then(|s| s.queue.front_mut()) {
-                    q.loops = 0;
-                }
-            }),
-        );
-        S_OK
+    on_voice(this, |g, id| {
+        g.change(set, id, |v| {
+            if let Some(q) = v.as_source().and_then(|s| s.queue.front_mut()) {
+                q.loops = 0;
+            }
+        })
     })
 }
 
 extern "win64" fn GetState(this: *mut VoiceObject, out: *mut VoiceState, flags: u32) {
-    if out.is_null() {
-        return;
-    }
     let mut state = with_voice(this, VoiceState::default(), |g, id| g.state(id));
     if flags & VOICE_NOSAMPLESPLAYED != 0 {
         state.samples_played = 0;
@@ -1760,50 +1553,37 @@ extern "win64" fn GetState(this: *mut VoiceObject, out: *mut VoiceState, flags: 
 }
 
 extern "win64" fn SetFrequencyRatio(this: *mut VoiceObject, ratio: f32, set: u32) -> HRESULT {
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        let flags = g.voices[&id].flags;
-        let Some(s) = g.source(id) else {
-            return XAUDIO2_E_INVALID_CALL;
+    on_voice(this, |g, id| {
+        let pitched = g.voices[&id].flags & VOICE_NOPITCH == 0;
+        let Some(s) = g.source(id).filter(|_| pitched) else {
+            return Err(XAUDIO2_E_INVALID_CALL);
         };
-        if flags & VOICE_NOPITCH != 0 {
-            return XAUDIO2_E_INVALID_CALL;
-        }
         let ratio = ratio.clamp(MIN_RATIO, s.max_ratio);
-        g.defer(
-            set,
-            Box::new(move |g| {
-                if let Some(s) = g.source(id) {
-                    s.ratio = ratio;
-                }
-            }),
-        );
-        S_OK
+        g.change(set, id, move |v| {
+            if let Some(s) = v.as_source() {
+                s.ratio = ratio;
+            }
+        })
     })
 }
 
 extern "win64" fn GetFrequencyRatio(this: *mut VoiceObject, out: *mut f32) {
-    if !out.is_null() {
-        let ratio = with_voice(this, 1.0, |g, id| g.source(id).map_or(1.0, |s| s.ratio));
-        title_out(out, ratio);
-    }
+    let ratio = with_voice(this, 1.0, |g, id| g.source(id).map_or(1.0, |s| s.ratio));
+    title_out(out, ratio);
 }
 
 extern "win64" fn SetSourceSampleRate(this: *mut VoiceObject, rate: u32) -> HRESULT {
     if !(MIN_RATE..=MAX_RATE).contains(&rate) {
         return invalid(format_args!("SetSourceSampleRate: {rate} Hz out of range"));
     }
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        let Some(s) = g.source(id) else {
-            return XAUDIO2_E_INVALID_CALL;
-        };
-        if !s.queue.is_empty() {
-            return XAUDIO2_E_INVALID_CALL;
+    on_voice(this, |g, id| {
+        let v = g.voices.get_mut(&id).ok_or(XAUDIO2_E_INVALID_CALL)?;
+        match v.as_source() {
+            Some(s) if s.queue.is_empty() => s.format.rate = rate,
+            _ => return Err(XAUDIO2_E_INVALID_CALL),
         }
-        s.format.rate = rate;
-        if let Some(v) = g.voices.get_mut(&id) {
-            v.rate = rate;
-        }
-        S_OK
+        v.rate = rate;
+        Ok(())
     })
 }
 
@@ -1811,14 +1591,12 @@ extern "win64" fn GetChannelMask(this: *mut VoiceObject, out: *mut u32) -> HRESU
     if out.is_null() {
         return E_POINTER;
     }
-    with_voice(this, XAUDIO2_E_INVALID_CALL, |g, id| {
-        match g.voices[&id].kind {
-            Kind::Master { mask } => {
-                title_out(out, mask);
-                S_OK
-            }
-            _ => XAUDIO2_E_INVALID_CALL,
+    on_voice(this, |g, id| match g.voices[&id].kind {
+        Kind::Master { mask } => {
+            title_out(out, mask);
+            Ok(())
         }
+        _ => Err(XAUDIO2_E_INVALID_CALL),
     })
 }
 
@@ -1874,25 +1652,8 @@ static SOURCE_VTBL: Table<29> = Table(extend(&[
 static SUBMIX_VTBL: Table<19> = Table(extend(&[]));
 static MASTER_VTBL: Table<20> = Table(extend(&[GetChannelMask as *const ()]));
 
-fn new_voice(vtable: &'static [*const ()]) -> Arc<VoiceObject> {
-    Arc::new(VoiceObject {
-        vtable: vtable.as_ptr() as usize,
-    })
-}
-
-/// Hands `voice`, already in the graph as `id`, to the title: from now on calls on it are
-/// answered.
-fn publish(engine: &Arc<Engine>, voice: Arc<VoiceObject>, id: u64) -> *mut VoiceObject {
-    let at = Arc::as_ptr(&voice).cast_mut();
-    let engine = Arc::clone(engine);
-    live().insert(at as usize, Live { _object: voice, engine, id });
-    at
-}
-
 fn engine(this: *mut XAudio2) -> Option<Arc<Engine>> {
-    engines()
-        .get(&(this as usize))
-        .map(|(xaudio2, _)| Arc::clone(&xaudio2.engine))
+    ENGINES.get(this).map(|xaudio2| Arc::clone(&xaudio2.engine))
 }
 
 extern "win64" fn QueryInterface(
@@ -1900,46 +1661,26 @@ extern "win64" fn QueryInterface(
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let Some(iid) = title_in(riid) else {
-        return E_POINTER;
-    };
-    if iid != IID_IUNKNOWN && iid != IID_IXAUDIO2 {
-        super::wasapi::refused("IXAudio2::QueryInterface", &iid);
-        title_out(out, ptr::null_mut());
-        return E_NOINTERFACE;
-    }
-    if AddRef(this) == 0 {
-        title_out(out, ptr::null_mut());
-        return E_POINTER;
-    }
-    title_out(out, this.cast())
+    query_interface(
+        this.cast(),
+        riid,
+        out,
+        &[IID_IXAUDIO2],
+        "IXAudio2::QueryInterface",
+        || AddRef(this),
+    )
 }
 
 extern "win64" fn AddRef(this: *mut XAudio2) -> u32 {
-    engines().get_mut(&(this as usize)).map_or(0, |(_, refs)| {
-        *refs += 1;
-        *refs
-    })
+    ENGINES.add_ref(this)
 }
 
 extern "win64" fn Release(this: *mut XAudio2) -> u32 {
-    let engine = {
-        let mut engines = engines();
-        let Some((_, refs)) = engines.get_mut(&(this as usize)) else {
-            return 0;
-        };
-        *refs -= 1;
-        if *refs > 0 {
-            return *refs;
-        }
-        let Some((xaudio2, _)) = engines.remove(&(this as usize)) else {
-            return 0;
-        };
-        Arc::clone(&xaudio2.engine)
+    let (refs, last) = ENGINES.release(this);
+    let Some(xaudio2) = last else {
+        return refs;
     };
+    let engine = &xaudio2.engine;
     let mut g = engine.lock();
     g.quit = true;
     engine.wake.notify_all();
@@ -1978,6 +1719,69 @@ extern "win64" fn UnregisterForCallbacks(this: *mut XAudio2, callback: *mut c_vo
     });
 }
 
+fn create_voice(
+    this: *mut XAudio2,
+    out: *mut *mut VoiceObject,
+    effects: *const EffectChain,
+    sends: *const VoiceSends,
+    voice: impl FnOnce() -> Result<Voice, HRESULT>,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    title_out(out, ptr::null_mut());
+    match add_voice(this, effects, sends, voice) {
+        Ok(at) => title_out(out, at),
+        Err(hr) => hr,
+    }
+}
+
+fn add_voice(
+    this: *mut XAudio2,
+    effects: *const EffectChain,
+    sends: *const VoiceSends,
+    voice: impl FnOnce() -> Result<Voice, HRESULT>,
+) -> Result<*mut VoiceObject, HRESULT> {
+    let voice = voice()?;
+    no_effects(effects)?;
+    let engine = engine(this).ok_or(XAUDIO2_E_INVALID_CALL)?;
+    let master = matches!(voice.kind, Kind::Master { .. });
+    if master && engine.lock().master.is_some() {
+        return Err(XAUDIO2_E_INVALID_CALL);
+    }
+    let sink = master
+        .then(|| engine.open_sink(voice.channels, voice.rate))
+        .transpose()?;
+    let mut g = engine.lock();
+    let sends = read_sends(&g, sends)?;
+    if g.master.is_none() && matches!(voice.kind, Kind::Submix { .. }) {
+        return Err(XAUDIO2_E_INVALID_CALL);
+    }
+    if let Some(sink) = sink {
+        if g.master.is_some() {
+            return Err(XAUDIO2_E_INVALID_CALL);
+        }
+        if g.running {
+            sink.start();
+        }
+        g.sink = Some(sink);
+        engine.wake.notify_all();
+    }
+    let vtable = voice.kind.vtable();
+    let id = g.add(voice);
+    if !master && let Err(hr) = g.set_outputs(id, sends) {
+        g.remove(id);
+        return Err(hr);
+    }
+    let at = VOICES.add(VoiceObject {
+        vtable,
+        engine: Arc::clone(&engine),
+        id,
+    });
+    g.objects.insert(at as usize, id);
+    Ok(at)
+}
+
 extern "win64" fn CreateSourceVoice(
     this: *mut XAudio2,
     out: *mut *mut VoiceObject,
@@ -1988,51 +1792,20 @@ extern "win64" fn CreateSourceVoice(
     sends: *const VoiceSends,
     effects: *const EffectChain,
 ) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    title_out(out, ptr::null_mut());
-    let format = match Format::read(format) {
-        Ok(f) => f,
-        Err(hr) => return hr,
-    };
-    let hr = no_effects(effects);
-    if hr != S_OK {
-        return hr;
-    }
-    let Some(engine) = engine(this) else {
-        return XAUDIO2_E_INVALID_CALL;
-    };
-    let mut g = engine.lock();
-    let list = match read_sends(&g, sends) {
-        Ok(list) => list,
-        Err(hr) => return hr,
-    };
-    if list.as_ref().is_some_and(|l| !g.check_sends(0, l)) {
-        return invalid(format_args!(
-            "CreateSourceVoice: a send to a stage it cannot reach"
-        ));
-    }
-    let max_ratio = if flags & (VOICE_NOPITCH | VOICE_NOSRC) != 0 {
-        1.0
-    } else {
-        max_ratio
-    };
-    let voice = new_voice(&SOURCE_VTBL.0);
-    match g.add_source(
-        Arc::as_ptr(&voice) as usize,
-        format,
-        flags,
-        max_ratio,
-        callback as usize,
-        list,
-    ) {
-        Ok(id) => {
-            title_out(out, publish(&engine, voice, id));
-            S_OK
-        }
-        Err(hr) => hr,
-    }
+    create_voice(this, out, effects, sends, || {
+        let format = Format::read(format)?;
+        let max_ratio = if flags & (VOICE_NOPITCH | VOICE_NOSRC) != 0 {
+            1.0
+        } else {
+            max_ratio
+        };
+        Ok(Voice::new_source(
+            format,
+            flags,
+            max_ratio,
+            callback as usize,
+        ))
+    })
 }
 
 extern "win64" fn CreateSubmixVoice(
@@ -2045,48 +1818,14 @@ extern "win64" fn CreateSubmixVoice(
     sends: *const VoiceSends,
     effects: *const EffectChain,
 ) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    title_out(out, ptr::null_mut());
-    if !(1..=MAX_CHANNELS).contains(&channels) || !(MIN_RATE..=MAX_RATE).contains(&rate) {
-        return invalid(format_args!(
-            "CreateSubmixVoice: {channels} channels at {rate} Hz out of range"
-        ));
-    }
-    let hr = no_effects(effects);
-    if hr != S_OK {
-        return hr;
-    }
-    let Some(engine) = engine(this) else {
-        return XAUDIO2_E_INVALID_CALL;
-    };
-    let mut g = engine.lock();
-    let list = match read_sends(&g, sends) {
-        Ok(list) => list,
-        Err(hr) => return hr,
-    };
-    let voice = new_voice(&SUBMIX_VTBL.0);
-    match g.add_submix(Arc::as_ptr(&voice) as usize, channels, rate, flags, stage, None) {
-        Ok(id) => {
-            if let Some(list) = list {
-                if !g.check_sends(id, &list) {
-                    g.voices.remove(&id);
-                    g.objects.remove(&(Arc::as_ptr(&voice) as usize));
-                    return invalid(format_args!(
-                        "CreateSubmixVoice: a send to itself, a cycle or a stage not after its own"
-                    ));
-                }
-                let routes = g.routes_to(channels, &list);
-                if let Some(v) = g.voices.get_mut(&id) {
-                    v.routes = routes;
-                }
-            }
-            title_out(out, publish(&engine, voice, id));
-            S_OK
+    create_voice(this, out, effects, sends, || {
+        if !(1..=MAX_CHANNELS).contains(&channels) || !(MIN_RATE..=MAX_RATE).contains(&rate) {
+            return Err(invalid(format_args!(
+                "CreateSubmixVoice: {channels} channels at {rate} Hz out of range"
+            )));
         }
-        Err(hr) => hr,
-    }
+        Ok(Voice::new(Kind::Submix { stage }, flags, channels, rate))
+    })
 }
 
 extern "win64" fn CreateMasteringVoice(
@@ -2099,50 +1838,23 @@ extern "win64" fn CreateMasteringVoice(
     effects: *const EffectChain,
     _category: u32,
 ) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    title_out(out, ptr::null_mut());
-    // XAUDIO2_DEFAULT_CHANNELS: the device's own, the layout WASAPI's mix format reports, so both sinks share one
-    // native stream.
-    let channels = if channels == 0 {
-        u32::from(super::speakers::layout().channels)
-    } else {
-        channels
-    };
-    let rate = if rate == 0 { DEFAULT_RATE } else { rate };
-    if channels > MAX_MASTER_CHANNELS || !(MIN_RATE..=MAX_RATE).contains(&rate) {
-        return invalid(format_args!(
-            "CreateMasteringVoice: {channels} channels at {rate} Hz, the most is {MAX_MASTER_CHANNELS}"
-        ));
-    }
-    let hr = no_effects(effects);
-    if hr != S_OK {
-        return hr;
-    }
-    let Some(engine) = engine(this) else {
-        return XAUDIO2_E_INVALID_CALL;
-    };
-    if engine.lock().master.is_some() {
-        return XAUDIO2_E_INVALID_CALL;
-    }
-    let sink = match engine.open_sink(channels, rate) {
-        Ok(sink) => sink,
-        Err(hr) => return hr,
-    };
-    let mut g = engine.lock();
-    if g.master.is_some() {
-        return XAUDIO2_E_INVALID_CALL;
-    }
-    if g.running {
-        sink.start();
-    }
-    g.sink = Some(sink);
-    let voice = new_voice(&MASTER_VTBL.0);
-    let id = g.add_master(Arc::as_ptr(&voice) as usize, channels, rate);
-    engine.wake.notify_all();
-    title_out(out, publish(&engine, voice, id));
-    S_OK
+    create_voice(this, out, effects, ptr::null(), || {
+        // XAUDIO2_DEFAULT_CHANNELS: the device's own, the layout WASAPI's mix format reports, so both sinks share one
+        // native stream.
+        let channels = if channels == 0 {
+            u32::from(super::speakers::layout().channels)
+        } else {
+            channels
+        };
+        let rate = if rate == 0 { DEFAULT_RATE } else { rate };
+        if channels > MAX_MASTER_CHANNELS || !(MIN_RATE..=MAX_RATE).contains(&rate) {
+            return Err(invalid(format_args!(
+                "CreateMasteringVoice: {channels} channels at {rate} Hz, the most is {MAX_MASTER_CHANNELS}"
+            )));
+        }
+        let mask = super::speakers::mask_for(channels as u16);
+        Ok(Voice::new(Kind::Master { mask }, 0, channels, rate))
+    })
 }
 
 extern "win64" fn StartEngine(this: *mut XAudio2) -> HRESULT {
@@ -2180,9 +1892,6 @@ extern "win64" fn CommitChanges(this: *mut XAudio2, set: u32) -> HRESULT {
 }
 
 extern "win64" fn GetPerformanceData(this: *mut XAudio2, out: *mut PerformanceData) {
-    if out.is_null() {
-        return;
-    }
     let Some(engine) = engine(this) else {
         return;
     };
@@ -2268,16 +1977,18 @@ unsafe fn create(backend: Option<SinkBackend>, out: *mut *mut c_void) -> HRESULT
         return XAUDIO2_E_DEVICE_INVALIDATED;
     }
     pengvin_win32::sync::CloseHandle(thread);
-    let xaudio2 = Arc::new(XAudio2 {
+    let at = ENGINES.add(XAudio2 {
         vtable: ENGINE_VTBL.0.as_ptr() as usize,
         engine,
     });
-    let at = Arc::as_ptr(&xaudio2).cast_mut();
-    engines().insert(at as usize, (xaudio2, 1));
     title_out(out, at.cast())
 }
 
-unsafe extern "win64" fn xaudio2_create(out: *mut *mut c_void, flags: u32, processor: u32) -> HRESULT {
+unsafe extern "win64" fn xaudio2_create(
+    out: *mut *mut c_void,
+    flags: u32,
+    processor: u32,
+) -> HRESULT {
     tracing::info!(
         flags = format_args!("{flags:#x}"),
         processor,
@@ -2309,10 +2020,11 @@ mod tests {
         }
     }
 
-    fn graph(source: Format) -> (Graph, u64) {
+    fn graph(master: u32, source: Format) -> (Graph, u64) {
         let mut g = Graph::default();
-        g.add_master(1, 2, 48_000);
-        let id = g.add_source(2, source, 0, 2.0, 0, None).unwrap();
+        g.add(Voice::new(Kind::Master { mask: 0 }, 0, master, 48_000));
+        let id = g.add(Voice::new_source(source, 0, 2.0, 0));
+        assert_eq!(g.set_outputs(id, None), Ok(()));
         g.source(id).unwrap().running = true;
         (g, id)
     }
@@ -2324,18 +2036,18 @@ mod tests {
     #[test]
     fn a_flush_after_stop_drops_the_buffer_that_started_and_ends_every_one_next_pass() {
         static SAMPLES: [i16; 960] = [256; 960];
-        let (mut g, id) = graph(Format::pcm16(2, 48_000));
+        let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
         g.source(id).unwrap().callback = 0x40;
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
         let mut events = Vec::new();
         g.render(16, &mut events);
-        assert!(g.source(id).unwrap().queue[0].started);
 
         g.source(id).unwrap().running = false;
-        assert_eq!(g.flush(id), S_OK);
-        assert!(
-            g.source(id).unwrap().queue.is_empty(),
+        assert_eq!(g.flush(id), Ok(()));
+        assert_eq!(
+            { g.state(id).buffers_queued },
+            0,
             "BuffersQueued 0 after Stop and Flush"
         );
         let ends: Vec<Event> = g.flushed.drain(..).map(|(_, e)| e).collect();
@@ -2344,14 +2056,14 @@ mod tests {
             [Event::BufferEnd(0x40, 0x77), Event::BufferEnd(0x40, 0x77)]
         );
 
-        let (mut g, id) = graph(Format::pcm16(2, 48_000));
+        let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
         g.source(id).unwrap().callback = 0x40;
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
         g.render(16, &mut Vec::new());
-        assert_eq!(g.flush(id), S_OK);
+        assert_eq!(g.flush(id), Ok(()));
         assert_eq!(
-            g.source(id).unwrap().queue.len(),
+            { g.state(id).buffers_queued },
             1,
             "a running voice keeps the buffer it plays"
         );
@@ -2361,8 +2073,8 @@ mod tests {
     #[test]
     fn a_stereo_buffer_at_the_master_rate_comes_out_as_it_went_in() {
         static SAMPLES: [i16; 8] = [100, -100, 200, -200, 300, -300, 400, -400];
-        let (mut g, id) = graph(Format::pcm16(2, 48_000));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
+        let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
         let mut events = Vec::new();
         let out = g.render(6, &mut events).unwrap();
         let expected: Vec<f32> = SAMPLES.iter().map(|&v| q(v)).chain([0.0; 4]).collect();
@@ -2378,17 +2090,12 @@ mod tests {
     #[test]
     fn a_looped_buffer_plays_its_loop_count_more_times_then_ends_once() {
         static SAMPLES: [i16; 2] = [1000, 2000];
-        let mut g = Graph::default();
-        g.add_master(1, 1, 48_000);
-        let id = g
-            .add_source(2, Format::pcm16(1, 48_000), 0, 2.0, 0, None)
-            .unwrap();
-        g.source(id).unwrap().running = true;
+        let (mut g, id) = graph(1, Format::pcm16(1, 48_000));
         let buffer = Buffer {
             loop_count: 2,
             ..pcm16(&SAMPLES)
         };
-        assert_eq!(g.submit(id, &buffer), S_OK);
+        assert_eq!(g.submit(id, &buffer), Ok(()));
         let mut events = Vec::new();
         let out = g.render(7, &mut events).unwrap();
         let (a, b) = (q(1000), q(2000));
@@ -2407,8 +2114,8 @@ mod tests {
     #[test]
     fn a_half_rate_mono_source_is_interpolated_and_reaches_both_master_channels() {
         static SAMPLES: [i16; 3] = [0, 16_384, 0];
-        let (mut g, id) = graph(Format::pcm16(1, 24_000));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
+        let (mut g, id) = graph(2, Format::pcm16(1, 24_000));
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
         let out = g.render(4, &mut Vec::new()).unwrap();
         let left: Vec<f32> = out.chunks(2).map(|f| f[0]).collect();
         let right: Vec<f32> = out.chunks(2).map(|f| f[1]).collect();
@@ -2419,8 +2126,8 @@ mod tests {
     #[test]
     fn a_five_one_source_on_a_stereo_master_keeps_its_centre_at_windows_levels() {
         static SAMPLES: [i16; 6] = [0, 0, 16_384, 0, 0, 0];
-        let (mut g, id) = graph(Format::pcm16(6, 48_000));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
+        let (mut g, id) = graph(2, Format::pcm16(6, 48_000));
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
         let out = g.render(1, &mut Vec::new()).unwrap();
         assert!((out[0] - 0.5 * 0.208_181_81).abs() < 1e-6, "{out:?}");
         assert_eq!(out[0], out[1]);
@@ -2438,9 +2145,9 @@ mod tests {
     #[test]
     fn a_buffer_is_told_started_before_the_pass_reads_it() {
         static SAMPLES: [i16; 4] = [256; 4];
-        let (mut g, id) = graph(Format::pcm16(2, 48_000));
+        let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
         g.source(id).unwrap().callback = 0x40;
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
         assert_eq!(g.buffer_starts(), [Event::BufferStart(0x40, 0x77)]);
         assert_eq!(g.buffer_starts(), []);
         let mut events = Vec::new();
@@ -2454,23 +2161,15 @@ mod tests {
 
     #[test]
     fn a_change_in_an_operation_set_waits_for_its_commit() {
-        static SAMPLES: [i16; 2] = [16_384, 16_384];
-        let mut g = Graph::default();
-        g.add_master(1, 1, 48_000);
-        let id = g
-            .add_source(2, Format::pcm16(1, 48_000), 0, 2.0, 0, None)
-            .unwrap();
-        g.source(id).unwrap().running = true;
-        g.defer(
-            5,
-            Box::new(move |g| g.voices.get_mut(&id).unwrap().volume = 0.5),
-        );
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), S_OK);
+        static SAMPLES: [i16; 3] = [16_384; 3];
+        let (mut g, id) = graph(1, Format::pcm16(1, 48_000));
+        assert_eq!(g.change(5, id, |v| v.volume = 0.5), Ok(()));
+        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
         assert_eq!(g.render(1, &mut Vec::new()).unwrap(), vec![0.5]);
         g.commit(7);
         assert_eq!(g.render(1, &mut Vec::new()).unwrap(), vec![0.5]);
         g.commit(5);
-        assert_eq!(g.voices[&id].volume, 0.5);
+        assert_eq!(g.render(1, &mut Vec::new()).unwrap(), vec![0.25]);
     }
 
     /// A callback count the test thread can wait on.
@@ -2492,15 +2191,27 @@ mod tests {
 
         fn wait_for(&self, n: usize) -> usize {
             let count = self.0.lock().unwrap();
-            *self.1.wait_timeout_while(count, Duration::from_secs(5), |c| *c < n).unwrap().0
+            *self
+                .1
+                .wait_timeout_while(count, Duration::from_secs(5), |c| *c < n)
+                .unwrap()
+                .0
         }
     }
 
     static BUFFER_ENDS: Count = Count::new();
     static PASS_STARTS: Count = Count::new();
+    static DESTROYED_PASSES: Count = Count::new();
+    static WITNESS_PASSES: Count = Count::new();
 
     extern "win64" fn on_pass_start(_: usize, _: u32) {
         PASS_STARTS.add();
+    }
+    extern "win64" fn on_destroyed_pass(_: usize, _: u32) {
+        DESTROYED_PASSES.add();
+    }
+    extern "win64" fn on_witness_pass(_: usize, _: u32) {
+        WITNESS_PASSES.add();
     }
     extern "win64" fn ignore(_: usize) {}
     extern "win64" fn ignore_context(_: usize, _: usize) {}
@@ -2510,31 +2221,42 @@ mod tests {
     }
     extern "win64" fn on_error(_: usize, _: usize, _: HRESULT) {}
 
-    static CALLBACK_VTBL: Table<7> = Table([
-        on_pass_start as *const (),
-        ignore as *const (),
-        ignore as *const (),
-        ignore_context as *const (),
-        on_buffer_end as *const (),
-        ignore_context as *const (),
-        on_error as *const (),
-    ]);
+    const fn callbacks(pass_start: *const (), buffer_end: *const ()) -> Table<7> {
+        Table([
+            pass_start,
+            ignore as *const (),
+            ignore as *const (),
+            ignore_context as *const (),
+            buffer_end,
+            ignore_context as *const (),
+            on_error as *const (),
+        ])
+    }
 
     /// A callback object: its first word is the address of its vtable (`Table` is transparent).
     struct Callback {
         _vtable: &'static Table<7>,
     }
     static CALLBACK: Callback = Callback {
-        _vtable: &CALLBACK_VTBL,
+        _vtable: &callbacks(on_pass_start as *const (), on_buffer_end as *const ()),
+    };
+    static WITNESS: Callback = Callback {
+        _vtable: &callbacks(on_witness_pass as *const (), ignore_context as *const ()),
+    };
+    static DESTROYED: Callback = Callback {
+        _vtable: &callbacks(on_destroyed_pass as *const (), ignore_context as *const ()),
     };
 
     /// The vtable the title finds at `object`, as the registries record it.
     fn vtable(object: *mut c_void) -> usize {
-        let at = object as usize;
-        engines()
-            .get(&at)
-            .map(|(xaudio2, _)| xaudio2.vtable)
-            .or_else(|| live().get(&at).map(|voice| voice._object.vtable))
+        ENGINES
+            .get(object.cast::<XAudio2>())
+            .map(|xaudio2| xaudio2.vtable)
+            .or_else(|| {
+                VOICES
+                    .get(object.cast::<VoiceObject>())
+                    .map(|voice| voice.vtable)
+            })
             .expect("a live engine or voice")
     }
 
@@ -2544,59 +2266,21 @@ mod tests {
         assert_eq!(table[index], f, "slot {index}");
     }
 
-    static DESTROYED_PASSES: Count = Count::new();
-    static WITNESS_PASSES: Count = Count::new();
-
-    extern "win64" fn on_destroyed_pass(_: usize, _: u32) {
-        DESTROYED_PASSES.add();
+    fn create_master(xa: *mut c_void, out: &mut *mut VoiceObject) -> HRESULT {
+        CreateMasteringVoice(xa.cast(), out, 0, 0, 0, ptr::null(), ptr::null(), 6)
     }
 
-    extern "win64" fn on_witness_pass(_: usize, _: u32) {
-        WITNESS_PASSES.add();
-    }
-
-    static WITNESS_VTBL: Table<7> = Table([
-        on_witness_pass as *const (),
-        ignore as *const (),
-        ignore as *const (),
-        ignore_context as *const (),
-        ignore_context as *const (),
-        ignore_context as *const (),
-        on_error as *const (),
-    ]);
-
-    static WITNESS: Callback = Callback {
-        _vtable: &WITNESS_VTBL,
-    };
-
-    static DESTROYED_VTBL: Table<7> = Table([
-        on_destroyed_pass as *const (),
-        ignore as *const (),
-        ignore as *const (),
-        ignore_context as *const (),
-        ignore_context as *const (),
-        ignore_context as *const (),
-        on_error as *const (),
-    ]);
-
-    static DESTROYED: Callback = Callback {
-        _vtable: &DESTROYED_VTBL,
-    };
-
-    #[test]
-    fn a_voice_destroyed_while_the_mixer_runs_gets_no_callback_after() {
-        static SAMPLES: [i16; 96_000] = [256; 96_000];
+    /// An engine on the null sink with its mastering voice.
+    fn engine_with_master() -> (*mut c_void, *mut VoiceObject) {
         let mut xa: *mut c_void = ptr::null_mut();
         assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
         let mut master = ptr::null_mut();
         assert_slot(xa, &ENGINE_VTBL.0, 7, CreateMasteringVoice as *const ());
-        let create_master = |out: &mut *mut VoiceObject| {
-            CreateMasteringVoice(xa.cast(), out, 0, 0, 0, ptr::null(), ptr::null(), 6)
-        };
-        assert_eq!(
-            create_master(&mut master),
-            S_OK
-        );
+        assert_eq!(create_master(xa, &mut master), S_OK);
+        (xa, master)
+    }
+
+    fn source_voice(xa: *mut c_void, flags: u32, callback: Option<&Callback>) -> *mut VoiceObject {
         let format = WaveFormatEx {
             tag: WAVE_FORMAT_PCM,
             channels: 2,
@@ -2606,47 +2290,57 @@ mod tests {
             bits: 16,
             extra: 0,
         };
+        let callback: *mut c_void =
+            callback.map_or(ptr::null_mut(), |c| ptr::from_ref(c).cast_mut().cast());
         let mut voice = ptr::null_mut();
         assert_slot(xa, &ENGINE_VTBL.0, 5, CreateSourceVoice as *const ());
-        let callback = &DESTROYED as *const Callback as *const c_void;
         assert_eq!(
             CreateSourceVoice(
                 xa.cast(),
                 &mut voice,
                 &format,
-                0,
+                flags,
                 2.0,
-                callback.cast_mut(),
+                callback,
                 ptr::null(),
                 ptr::null()
             ),
             S_OK
         );
-        assert_slot(voice.cast(), &SOURCE_VTBL.0, 21, SubmitSourceBuffer as *const ());
-        assert_eq!(SubmitSourceBuffer(voice, &pcm16(&SAMPLES), ptr::null()), S_OK);
+        voice
+    }
+
+    #[test]
+    fn a_voice_destroyed_while_the_mixer_runs_gets_no_callback_after() {
+        static SAMPLES: [i16; 96_000] = [256; 96_000];
+        let (xa, master) = engine_with_master();
+        let voice = source_voice(xa, 0, Some(&DESTROYED));
+        assert_slot(
+            voice.cast(),
+            &SOURCE_VTBL.0,
+            21,
+            SubmitSourceBuffer as *const (),
+        );
+        assert_eq!(
+            SubmitSourceBuffer(voice, &pcm16(&SAMPLES), ptr::null()),
+            S_OK
+        );
         assert_slot(voice.cast(), &SOURCE_VTBL.0, 19, Start as *const ());
         assert_eq!(Start(voice, 0, 0), S_OK);
         assert!(DESTROYED_PASSES.wait_for(3) >= 3, "passes ran");
         assert_slot(voice.cast(), &SOURCE_VTBL.0, 18, DestroyVoice as *const ());
         DestroyVoice(voice);
         let at_destroy = DESTROYED_PASSES.get();
-        assert_eq!(Start(voice, 0, 0), XAUDIO2_E_INVALID_CALL, "a destroyed voice is refused");
-        let mut witness = ptr::null_mut();
-        let callback = &WITNESS as *const Callback as *const c_void;
         assert_eq!(
-            CreateSourceVoice(
-                xa.cast(),
-                &mut witness,
-                &format,
-                0,
-                2.0,
-                callback.cast_mut(),
-                ptr::null(),
-                ptr::null()
-            ),
+            Start(voice, 0, 0),
+            XAUDIO2_E_INVALID_CALL,
+            "a destroyed voice is refused"
+        );
+        let witness = source_voice(xa, 0, Some(&WITNESS));
+        assert_eq!(
+            SubmitSourceBuffer(witness, &pcm16(&SAMPLES), ptr::null()),
             S_OK
         );
-        assert_eq!(SubmitSourceBuffer(witness, &pcm16(&SAMPLES), ptr::null()), S_OK);
         assert_eq!(Start(witness, 0, 0), S_OK);
         assert!(WITNESS_PASSES.wait_for(3) >= 3, "the mixer ran on");
         assert_eq!(
@@ -2661,48 +2355,20 @@ mod tests {
         assert_eq!(Release(xa.cast()), 0);
     }
 
-    /// An engine on the null sink with its mastering voice.
-    fn engine_with_master() -> (*mut c_void, *mut VoiceObject) {
-        let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
-        let mut master = ptr::null_mut();
-        assert_eq!(
-            CreateMasteringVoice(xa.cast(), &mut master, 0, 0, 0, ptr::null(), ptr::null(), 6),
-            S_OK
-        );
-        (xa, master)
-    }
-
-    fn source_voice(xa: *mut c_void) -> *mut VoiceObject {
-        let format = WaveFormatEx {
-            tag: WAVE_FORMAT_PCM,
-            channels: 2,
-            rate: 48_000,
-            bytes_per_second: 192_000,
-            block_align: 4,
-            bits: 16,
-            extra: 0,
-        };
-        let mut voice = ptr::null_mut();
-        let none = ptr::null_mut();
-        assert_eq!(
-            CreateSourceVoice(xa.cast(), &mut voice, &format, 0, 2.0, none, ptr::null(), ptr::null()),
-            S_OK
-        );
-        voice
-    }
-
     #[test]
     fn a_call_in_flight_on_a_destroyed_voice_never_reaches_a_voice_at_its_address() {
         let (xa, master) = engine_with_master();
-        let v = source_voice(xa);
+        let v = source_voice(xa, 0, None);
         // A call on `v` that has looked it up and not yet taken the graph lock.
-        let pin = pinned(v).expect("a live voice");
+        let pin = VOICES.get(v).expect("a live voice");
         DestroyVoice(v);
-        let more: Vec<_> = (0..8).map(|_| source_voice(xa)).collect();
-        assert!(more.iter().all(|&o| o != v), "a pinned voice's address is not reused");
+        let more: Vec<_> = (0..8).map(|_| source_voice(xa, 0, None)).collect();
+        assert!(
+            more.iter().all(|&o| o != v),
+            "a pinned voice's address is not reused"
+        );
         // Even were another voice at its address, the call would not reach it.
-        let other = pinned(more[0]).expect("a live voice").id;
+        let other = VOICES.get(more[0]).expect("a live voice").id;
         pin.engine.lock().objects.insert(v as usize, other);
         assert!(!pin.with(false, |_, _| true));
         assert_eq!(Start(v, 0, 0), XAUDIO2_E_INVALID_CALL);
@@ -2718,10 +2384,10 @@ mod tests {
     #[test]
     fn a_second_destroy_of_a_voice_does_nothing() {
         let (xa, master) = engine_with_master();
-        let v = source_voice(xa);
-        let pin = pinned(v).expect("a live voice");
+        let v = source_voice(xa, 0, None);
+        let pin = VOICES.get(v).expect("a live voice");
         DestroyVoice(v);
-        let w = source_voice(xa);
+        let w = source_voice(xa, 0, None);
         DestroyVoice(v);
         assert_eq!(Start(w, 0, 0), S_OK, "the voice made after is untouched");
         drop(pin);
@@ -2736,15 +2402,15 @@ mod tests {
         assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
         assert_eq!(Release(xa.cast()), 0);
         let mut out = ptr::without_provenance_mut::<c_void>(1);
-        assert_eq!(QueryInterface(xa.cast(), &IID_IXAUDIO2, &mut out), E_POINTER);
+        assert_eq!(
+            QueryInterface(xa.cast(), &IID_IXAUDIO2, &mut out),
+            E_POINTER
+        );
         assert!(out.is_null());
         assert_eq!(AddRef(xa.cast()), 0);
         assert_eq!(Release(xa.cast()), 0);
         let mut master = ptr::null_mut();
-        assert_eq!(
-            CreateMasteringVoice(xa.cast(), &mut master, 0, 0, 0, ptr::null(), ptr::null(), 6),
-            XAUDIO2_E_INVALID_CALL
-        );
+        assert_eq!(create_master(xa, &mut master), XAUDIO2_E_INVALID_CALL);
         assert!(master.is_null());
         assert_eq!(StartEngine(xa.cast()), XAUDIO2_E_INVALID_CALL);
     }
@@ -2752,45 +2418,24 @@ mod tests {
     #[test]
     fn bink_s_calls_play_a_buffer_through_the_null_sink_and_call_back() {
         static SAMPLES: [i16; 960] = [256; 960];
-        let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
-        let mut master = ptr::null_mut();
-        assert_slot(xa, &ENGINE_VTBL.0, 7, CreateMasteringVoice as *const ());
-        let create_master = |out: &mut *mut VoiceObject| {
-            CreateMasteringVoice(xa.cast(), out, 0, 0, 0, ptr::null(), ptr::null(), 6)
-        };
+        let (xa, master) = engine_with_master();
+        let voice = source_voice(xa, VOICE_NOPITCH, Some(&CALLBACK));
+        assert_slot(
+            voice.cast(),
+            &SOURCE_VTBL.0,
+            21,
+            SubmitSourceBuffer as *const (),
+        );
         assert_eq!(
-            create_master(&mut master),
+            SubmitSourceBuffer(voice, &pcm16(&SAMPLES), ptr::null()),
             S_OK
         );
-        let format = WaveFormatEx {
-            tag: WAVE_FORMAT_PCM,
-            channels: 2,
-            rate: 48_000,
-            bytes_per_second: 192_000,
-            block_align: 4,
-            bits: 16,
-            extra: 0,
-        };
-        let mut voice = ptr::null_mut();
-        assert_slot(xa, &ENGINE_VTBL.0, 5, CreateSourceVoice as *const ());
-        let callback = &CALLBACK as *const Callback as *const c_void;
-        assert_eq!(
-            CreateSourceVoice(
-                xa.cast(),
-                &mut voice,
-                &format,
-                VOICE_NOPITCH,
-                1.0,
-                callback.cast_mut(),
-                ptr::null(),
-                ptr::null()
-            ),
-            S_OK
+        assert_slot(
+            voice.cast(),
+            &SOURCE_VTBL.0,
+            26,
+            SetFrequencyRatio as *const (),
         );
-        assert_slot(voice.cast(), &SOURCE_VTBL.0, 21, SubmitSourceBuffer as *const ());
-        assert_eq!(SubmitSourceBuffer(voice, &pcm16(&SAMPLES), ptr::null()), S_OK);
-        assert_slot(voice.cast(), &SOURCE_VTBL.0, 26, SetFrequencyRatio as *const ());
         assert_eq!(SetFrequencyRatio(voice, 2.0, 0), XAUDIO2_E_INVALID_CALL);
         assert_slot(voice.cast(), &SOURCE_VTBL.0, 19, Start as *const ());
         assert_eq!(Start(voice, 0, 0), S_OK);
@@ -2802,14 +2447,19 @@ mod tests {
         GetState(voice, &mut state, 0);
         assert_eq!((state.buffers_queued, { state.samples_played }), (0, 480));
         let mut mask = 0;
-        assert_slot(master.cast(), &MASTER_VTBL.0, 19, GetChannelMask as *const ());
+        assert_slot(
+            master.cast(),
+            &MASTER_VTBL.0,
+            19,
+            GetChannelMask as *const (),
+        );
         assert_eq!(GetChannelMask(master, &mut mask), S_OK);
         assert_eq!(mask, 0x3);
         assert_slot(master.cast(), &MASTER_VTBL.0, 18, DestroyVoice as *const ());
         DestroyVoice(master);
         let mut again = ptr::null_mut();
         assert_eq!(
-            create_master(&mut again),
+            create_master(xa, &mut again),
             XAUDIO2_E_INVALID_CALL,
             "the master stays while a source sends to it"
         );

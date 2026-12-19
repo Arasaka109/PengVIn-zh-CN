@@ -25,16 +25,6 @@ pub(crate) struct HandleView {
     pub desc: ResourceDesc,
 }
 
-impl HandleView {
-    #[cfg(test)]
-    pub(crate) fn shows(&self) -> (u32, u32) {
-        (
-            self.key.base_mip,
-            self.key.base_mip.saturating_add(self.key.mip_count),
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
     Shape,
@@ -49,11 +39,6 @@ pub(crate) enum Decoded {
     Address,
     Handle(HandleView),
     Refused(Refused),
-}
-
-#[cfg(test)]
-pub(crate) fn names_handle(view: &[u32; 16]) -> bool {
-    is_handle(u64::from(view[10]) | u64::from(view[11]) << 32)
 }
 
 pub(crate) fn decode(resource: &[u32; 14], view: &[u32; 16], uav: bool) -> Decoded {
@@ -158,10 +143,7 @@ mod tests {
                 decode(&tex, &view_2d(0, u32::MAX, 0.0, address), false),
                 Decoded::Address
             ));
-            assert!(!names_handle(&view_2d(0, u32::MAX, 0.0, address)));
         }
-        assert!(TITLE_SPACE.leading_zeros() > HANDLE.leading_zeros());
-        assert!(names_handle(&view_2d(0, 0, 0.0, HANDLE)));
     }
 
     #[test]
@@ -175,7 +157,6 @@ mod tests {
             (71, 1, 0)
         );
         assert_eq!((v.key.base_layer, v.key.layer_count), (0, 1));
-        assert!(names_handle(&view_2d(4, u32::MAX, 0.0, h)));
         let v = handle_view(decode(&tex, &view_2d(11, u32::MAX, 0.0, h), false));
         assert_eq!(v.shows(), (11, 12));
     }
@@ -298,6 +279,15 @@ mod tests {
                 Some(Refused::Samples),
                 "{samples} samples"
             );
+        }
+    }
+
+    impl HandleView {
+        fn shows(&self) -> (u32, u32) {
+            (
+                self.key.base_mip,
+                self.key.base_mip.saturating_add(self.key.mip_count),
+            )
         }
     }
 

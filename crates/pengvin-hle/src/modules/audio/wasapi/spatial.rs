@@ -1,12 +1,15 @@
-use std::collections::BTreeMap;
 use std::mem::offset_of;
 
 use pengvin_win32::sync::{
     CURRENT_PROCESS_HANDLE, CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle,
 };
 
+use super::super::speakers::{
+    SPEAKER_BACK_CENTER, SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT, SPEAKER_FRONT_CENTER,
+    SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, SPEAKER_LOW_FREQUENCY, SPEAKER_SIDE_LEFT,
+    SPEAKER_SIDE_RIGHT, speakers,
+};
 use super::*;
-use crate::modules::audio::xaudio2::{title_in, title_out};
 
 pub const IID_ISPATIAL_AUDIO_CLIENT: Guid = Guid::from_fields(
     0xBBF8_E066,
@@ -80,15 +83,6 @@ pub const AUDIO_OBJECT_TYPE_BOTTOM_BACK_LEFT: u32 = 0x8000;
 pub const AUDIO_OBJECT_TYPE_BOTTOM_BACK_RIGHT: u32 = 0x1_0000;
 pub const AUDIO_OBJECT_TYPE_BACK_CENTER: u32 = 0x2_0000;
 
-const SPEAKER_FRONT_LEFT: u32 = 0x1;
-const SPEAKER_FRONT_RIGHT: u32 = 0x2;
-const SPEAKER_FRONT_CENTER: u32 = 0x4;
-const SPEAKER_LOW_FREQUENCY: u32 = 0x8;
-const SPEAKER_BACK_LEFT: u32 = 0x10;
-const SPEAKER_BACK_RIGHT: u32 = 0x20;
-const SPEAKER_BACK_CENTER: u32 = 0x100;
-const SPEAKER_SIDE_LEFT: u32 = 0x200;
-const SPEAKER_SIDE_RIGHT: u32 = 0x400;
 const SPEAKER_TOP_FRONT_LEFT: u32 = 0x1000;
 const SPEAKER_TOP_FRONT_RIGHT: u32 = 0x4000;
 const SPEAKER_TOP_BACK_LEFT: u32 = 0x8000;
@@ -221,11 +215,7 @@ fn static_object(kind: u32) -> Option<&'static Static> {
 }
 
 fn layout_of(channels: u16, mask: u32) -> Vec<u32> {
-    let mut layout: Vec<u32> = (0..32)
-        .map(|bit| 1u32 << bit)
-        .filter(|speaker| mask & speaker != 0)
-        .take(usize::from(channels))
-        .collect();
+    let mut layout: Vec<u32> = speakers(mask).take(usize::from(channels)).collect();
     layout.resize(usize::from(channels), 0);
     layout
 }
@@ -317,102 +307,69 @@ fn period_frames(sample_rate: u32) -> u32 {
     hns_to_frames(DEFAULT_DEVICE_PERIOD_HNS, sample_rate)
 }
 
-fn lock<T>(m: &Mutex<T>) -> pengvin_probe::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The COM objects of one kind the title holds, by address, each with its reference count.
-///
-/// A call on one of our objects is answered from a table, never by reading the title's pointer.
-/// Begins: when the object is published to the title. During a call: the call holds the object
-/// (`Arc`) from its one lookup to its return, so a concurrent destroy or release cannot free it
-/// or let another object take its address mid-call. Ends: when the object is destroyed or its
-/// last reference released; from then until the allocator reuses the address, the pointer is
-/// refused (`E_POINTER`, `XAUDIO2_E_INVALID_CALL`, a count of 0).
-///
-/// Not covered: COM objects the title calls through must have their address as handle; once a
-/// later object of the same kind is allocated there, a stale pointer is that object's pointer
-/// and is answered as it, as on the console; we never read freed memory but cannot tell the two
-/// apart. Same for a voice passed as an argument and for task-queue port handles. APU
-/// connections and task-queue handles are opaque, so they are generated numbers never reused: a
-/// disconnected or closed handle is refused for the rest of the process. A task-queue handle
-/// also resolves, borrowed, while the runtime itself still owns the queue (pending delayed
-/// callback, in-flight XAsync work, process queue): usable and duplicable, closing it does
-/// nothing.
-struct Live<T>(Mutex<BTreeMap<usize, (Arc<T>, u32)>>);
-
-impl<T> Live<T> {
-    const fn new() -> Self {
-        Live(Mutex::new(BTreeMap::new()))
-    }
-
-    /// Hands `object` out with one reference; the title calls through the address returned.
-    fn add(&self, object: T) -> *mut T {
-        let object = Arc::new(object);
-        let at = Arc::as_ptr(&object).cast_mut();
-        lock(&self.0).insert(at as usize, (object, 1));
-        at
-    }
-
-    fn get(&self, this: *const T) -> Option<Arc<T>> {
-        lock(&self.0)
-            .get(&(this as usize))
-            .map(|(object, _)| Arc::clone(object))
-    }
-
-    /// The count after one more reference; 0 for an object that is not live.
-    fn add_ref(&self, this: *const T) -> u32 {
-        lock(&self.0)
-            .get_mut(&(this as usize))
-            .map_or(0, |(_, refs)| {
-                *refs += 1;
-                *refs
-            })
-    }
-
-    /// The count after one reference fewer, with the object once none is left: it is dropped,
-    /// with its [`Drop`], when the caller lets go of it, outside this lock.
-    fn release(&self, this: *const T) -> (u32, Option<Arc<T>>) {
-        let mut live = lock(&self.0);
-        let Some((_, refs)) = live.get_mut(&(this as usize)) else {
-            return (0, None);
-        };
-        *refs -= 1;
-        if *refs > 0 {
-            return (*refs, None);
-        }
-        (0, live.remove(&(this as usize)).map(|(object, _)| object))
-    }
-}
-
 static CLIENTS: Live<SpatialAudioClient> = Live::new();
 static STREAMS: Live<RenderStream> = Live::new();
 static OBJECTS: Live<SpatialAudioObject> = Live::new();
 
-/// `QueryInterface` of one of this file's objects: `this`, with a reference taken by `add_ref`,
-/// when the IID is one of `iids`; `E_POINTER` when `add_ref` takes none (0: `this` is not live).
-fn query_interface(
-    this: *mut c_void,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-    iids: &[Guid],
-    at: &'static str,
-    add_ref: impl FnOnce() -> u32,
-) -> HRESULT {
-    if title_out(ppv, ptr::null_mut()) != S_OK {
-        return E_POINTER;
+trait Tracked: Sized + 'static {
+    const QUERY: &'static str;
+    const IDS: &'static [Guid];
+    fn live() -> &'static Live<Self>;
+
+    extern "win64" fn query_interface(
+        this: *mut Self,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        query_interface(this.cast(), riid, ppv, Self::IDS, Self::QUERY, || {
+            Self::add_ref(this)
+        })
     }
-    let Some(iid) = title_in(riid) else {
-        return E_POINTER;
-    };
-    if !iids.contains(&iid) {
-        refused(at, &iid);
-        return E_NOINTERFACE;
+
+    extern "win64" fn add_ref(this: *mut Self) -> u32 {
+        Self::live().add_ref(this)
     }
-    if add_ref() == 0 {
-        return E_POINTER;
+
+    extern "win64" fn release(this: *mut Self) -> u32 {
+        Self::live().release(this).0
     }
-    title_out(ppv, this)
+}
+
+impl Tracked for SpatialAudioClient {
+    const QUERY: &'static str = "ISpatialAudioClient::QueryInterface";
+    const IDS: &'static [Guid] = &[
+        IID_ISPATIAL_AUDIO_CLIENT,
+        IID_ISPATIAL_AUDIO_CLIENT2,
+    ];
+    fn live() -> &'static Live<Self> {
+        &CLIENTS
+    }
+}
+
+pub(super) fn supports_client(iid: Guid) -> bool {
+    SpatialAudioClient::IDS.contains(&iid)
+}
+
+impl Tracked for RenderStream {
+    const QUERY: &'static str = "ISpatialAudioObjectRenderStream::QueryInterface";
+    const IDS: &'static [Guid] = &[
+        IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM_BASE,
+        IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM,
+    ];
+    fn live() -> &'static Live<Self> {
+        &STREAMS
+    }
+}
+
+impl Tracked for SpatialAudioObject {
+    const QUERY: &'static str = "ISpatialAudioObject::QueryInterface";
+    const IDS: &'static [Guid] = &[
+        IID_ISPATIAL_AUDIO_OBJECT_BASE,
+        IID_ISPATIAL_AUDIO_OBJECT,
+    ];
+    fn live() -> &'static Live<Self> {
+        &OBJECTS
+    }
 }
 
 #[repr(C)]
@@ -443,49 +400,32 @@ fn activation_params(blob: *const PropVariant) -> Option<ActivationParams> {
     }
 }
 
-#[repr(C)]
-pub struct SpatialAudioClientVtbl {
-    pub QueryInterface:
-        extern "win64" fn(*mut SpatialAudioClient, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut SpatialAudioClient) -> u32,
-    pub Release: extern "win64" fn(*mut SpatialAudioClient) -> u32,
-    pub GetStaticObjectPosition:
-        extern "win64" fn(*mut SpatialAudioClient, u32, *mut f32, *mut f32, *mut f32) -> HRESULT,
-    pub GetNativeStaticObjectTypeMask:
-        extern "win64" fn(*mut SpatialAudioClient, *mut u32) -> HRESULT,
-    pub GetMaxDynamicObjectCount: extern "win64" fn(*mut SpatialAudioClient, *mut u32) -> HRESULT,
-    pub GetSupportedAudioObjectFormatEnumerator:
-        extern "win64" fn(*mut SpatialAudioClient, *mut *mut FormatEnumerator) -> HRESULT,
-    pub GetMaxFrameCount:
-        extern "win64" fn(*mut SpatialAudioClient, *const WaveFormatEx, *mut u32) -> HRESULT,
-    pub IsAudioObjectFormatSupported:
-        extern "win64" fn(*mut SpatialAudioClient, *const WaveFormatEx) -> HRESULT,
-    pub IsSpatialAudioStreamAvailable:
-        extern "win64" fn(*mut SpatialAudioClient, *const Guid, *const PropVariant) -> HRESULT,
-    pub ActivateSpatialAudioStream: extern "win64" fn(
-        *mut SpatialAudioClient,
-        *const PropVariant,
-        *const Guid,
-        *mut *mut c_void,
-    ) -> HRESULT,
-    pub IsOffloadCapable: extern "win64" fn(*mut SpatialAudioClient, u32, *mut i32) -> HRESULT,
-    pub GetMaxFrameCountForCategory: extern "win64" fn(
-        *mut SpatialAudioClient,
-        u32,
-        i32,
-        *const WaveFormatEx,
-        *mut u32,
-    ) -> HRESULT,
+interface! {
+    SpatialAudioClient: SpatialAudioClientVtbl = CLIENT_VTBL {
+        GetStaticObjectPosition(u32, *mut f32, *mut f32, *mut f32) -> HRESULT
+            = client_get_static_object_position;
+        GetNativeStaticObjectTypeMask(*mut u32) -> HRESULT = client_get_native_static_object_type_mask;
+        GetMaxDynamicObjectCount(*mut u32) -> HRESULT = client_get_max_dynamic_object_count;
+        GetSupportedAudioObjectFormatEnumerator(*mut *mut FormatEnumerator) -> HRESULT
+            = client_get_supported_audio_object_format_enumerator;
+        GetMaxFrameCount(*const WaveFormatEx, *mut u32) -> HRESULT = client_get_max_frame_count;
+        IsAudioObjectFormatSupported(*const WaveFormatEx) -> HRESULT
+            = client_is_audio_object_format_supported;
+        IsSpatialAudioStreamAvailable(*const Guid, *const PropVariant) -> HRESULT
+            = client_is_spatial_audio_stream_available;
+        ActivateSpatialAudioStream(*const PropVariant, *const Guid, *mut *mut c_void) -> HRESULT
+            = client_activate_spatial_audio_stream;
+        IsOffloadCapable(u32, *mut i32) -> HRESULT = client_is_offload_capable;
+        GetMaxFrameCountForCategory(u32, i32, *const WaveFormatEx, *mut u32) -> HRESULT
+            = client_get_max_frame_count_for_category;
+    }
 }
 
-#[repr(C)]
-pub struct FormatEnumeratorVtbl {
-    pub QueryInterface:
-        extern "win64" fn(*mut FormatEnumerator, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut FormatEnumerator) -> u32,
-    pub Release: extern "win64" fn(*mut FormatEnumerator) -> u32,
-    pub GetCount: extern "win64" fn(*mut FormatEnumerator, *mut u32) -> HRESULT,
-    pub GetFormat: extern "win64" fn(*mut FormatEnumerator, u32, *mut *mut WaveFormatEx) -> HRESULT,
+interface! {
+    FormatEnumerator: FormatEnumeratorVtbl = FORMATS_VTBL {
+        GetCount(*mut u32) -> HRESULT = formats_get_count;
+        GetFormat(u32, *mut *mut WaveFormatEx) -> HRESULT = formats_get_format;
+    }
 }
 
 #[repr(C)]
@@ -502,30 +442,6 @@ pub struct SpatialAudioClient {
     format: WaveFormatEx,
     forced_backend: Option<SinkBackend>,
 }
-
-static CLIENT_VTBL: SpatialAudioClientVtbl = SpatialAudioClientVtbl {
-    QueryInterface: client_query_interface,
-    AddRef: client_add_ref,
-    Release: client_release,
-    GetStaticObjectPosition: client_get_static_object_position,
-    GetNativeStaticObjectTypeMask: client_get_native_static_object_type_mask,
-    GetMaxDynamicObjectCount: client_get_max_dynamic_object_count,
-    GetSupportedAudioObjectFormatEnumerator: client_get_supported_audio_object_format_enumerator,
-    GetMaxFrameCount: client_get_max_frame_count,
-    IsAudioObjectFormatSupported: client_is_audio_object_format_supported,
-    IsSpatialAudioStreamAvailable: client_is_spatial_audio_stream_available,
-    ActivateSpatialAudioStream: client_activate_spatial_audio_stream,
-    IsOffloadCapable: client_is_offload_capable,
-    GetMaxFrameCountForCategory: client_get_max_frame_count_for_category,
-};
-
-static FORMATS_VTBL: FormatEnumeratorVtbl = FormatEnumeratorVtbl {
-    QueryInterface: formats_query_interface,
-    AddRef: formats_add_ref,
-    Release: formats_release,
-    GetCount: formats_get_count,
-    GetFormat: formats_get_format,
-};
 
 pub fn new_client(forced_backend: Option<SinkBackend>) -> *mut c_void {
     CLIENTS
@@ -544,25 +460,6 @@ fn client_of(formats: *mut FormatEnumerator) -> *mut SpatialAudioClient {
     formats
         .wrapping_byte_sub(offset_of!(SpatialAudioClient, formats))
         .cast()
-}
-
-extern "win64" fn client_query_interface(
-    this: *mut SpatialAudioClient,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    let iids = [IID_IUNKNOWN, IID_ISPATIAL_AUDIO_CLIENT, IID_ISPATIAL_AUDIO_CLIENT2];
-    query_interface(this.cast(), riid, ppv, &iids, "ISpatialAudioClient::QueryInterface", || {
-        client_add_ref(this)
-    })
-}
-
-extern "win64" fn client_add_ref(this: *mut SpatialAudioClient) -> u32 {
-    CLIENTS.add_ref(this)
-}
-
-extern "win64" fn client_release(this: *mut SpatialAudioClient) -> u32 {
-    CLIENTS.release(this).0
 }
 
 extern "win64" fn client_get_static_object_position(
@@ -613,7 +510,7 @@ extern "win64" fn client_get_supported_audio_object_format_enumerator(
     if enumerator.is_null() {
         return E_POINTER;
     }
-    if client_add_ref(this) == 0 {
+    if SpatialAudioClient::add_ref(this) == 0 {
         title_out(enumerator, ptr::null_mut());
         return E_POINTER;
     }
@@ -698,13 +595,13 @@ extern "win64" fn client_activate_spatial_audio_stream(
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
     // The stream's reference on its client, taken before the stream is published.
-    if client_add_ref(this) == 0 {
+    if SpatialAudioClient::add_ref(this) == 0 {
         return E_POINTER;
     }
     match open_stream(this, &client, &params) {
         Ok(opened) => title_out(stream, opened.cast()),
         Err(hr) => {
-            client_release(this);
+            SpatialAudioClient::release(this);
             hr
         }
     }
@@ -728,32 +625,28 @@ extern "win64" fn client_get_max_frame_count_for_category(
     client_get_max_frame_count(this, format, count)
 }
 
-extern "win64" fn formats_query_interface(
-    this: *mut FormatEnumerator,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if title_out(ppv, ptr::null_mut()) != S_OK {
-        return E_POINTER;
-    }
-    let Some(iid) = title_in(riid) else {
-        return E_POINTER;
-    };
-    if iid == IID_IAUDIO_FORMAT_ENUMERATOR {
-        if formats_add_ref(this) == 0 {
-            return E_POINTER;
+impl FormatEnumerator {
+    extern "win64" fn query_interface(
+        this: *mut FormatEnumerator,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        match title_in(riid) {
+            Some(iid) if iid == IID_IAUDIO_FORMAT_ENUMERATOR => {
+                let at = "IAudioFormatEnumerator::QueryInterface";
+                query_interface(this.cast(), riid, ppv, &[iid], at, || Self::add_ref(this))
+            }
+            _ => SpatialAudioClient::query_interface(client_of(this), riid, ppv),
         }
-        return title_out(ppv, this.cast());
     }
-    client_query_interface(client_of(this), riid, ppv)
-}
 
-extern "win64" fn formats_add_ref(this: *mut FormatEnumerator) -> u32 {
-    client_add_ref(client_of(this))
-}
+    extern "win64" fn add_ref(this: *mut FormatEnumerator) -> u32 {
+        SpatialAudioClient::add_ref(client_of(this))
+    }
 
-extern "win64" fn formats_release(this: *mut FormatEnumerator) -> u32 {
-    client_release(client_of(this))
+    extern "win64" fn release(this: *mut FormatEnumerator) -> u32 {
+        SpatialAudioClient::release(client_of(this))
+    }
 }
 
 extern "win64" fn formats_get_count(_this: *mut FormatEnumerator, count: *mut u32) -> HRESULT {
@@ -779,22 +672,18 @@ extern "win64" fn formats_get_format(
     title_out(format, ptr::from_ref(&client.format).cast_mut())
 }
 
-#[repr(C)]
-pub struct RenderStreamVtbl {
-    pub QueryInterface:
-        extern "win64" fn(*mut RenderStream, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut RenderStream) -> u32,
-    pub Release: extern "win64" fn(*mut RenderStream) -> u32,
-    pub GetAvailableDynamicObjectCount: extern "win64" fn(*mut RenderStream, *mut u32) -> HRESULT,
-    pub GetService: extern "win64" fn(*mut RenderStream, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub Start: extern "win64" fn(*mut RenderStream) -> HRESULT,
-    pub Stop: extern "win64" fn(*mut RenderStream) -> HRESULT,
-    pub Reset: extern "win64" fn(*mut RenderStream) -> HRESULT,
-    pub BeginUpdatingAudioObjects:
-        extern "win64" fn(*mut RenderStream, *mut u32, *mut u32) -> HRESULT,
-    pub EndUpdatingAudioObjects: extern "win64" fn(*mut RenderStream) -> HRESULT,
-    pub ActivateSpatialAudioObject:
-        extern "win64" fn(*mut RenderStream, u32, *mut *mut SpatialAudioObject) -> HRESULT,
+interface! {
+    RenderStream: RenderStreamVtbl = STREAM_VTBL {
+        GetAvailableDynamicObjectCount(*mut u32) -> HRESULT = stream_get_available_dynamic_object_count;
+        GetService(*const Guid, *mut *mut c_void) -> HRESULT = stream_get_service;
+        Start() -> HRESULT = stream_start;
+        Stop() -> HRESULT = stream_stop;
+        Reset() -> HRESULT = stream_reset;
+        BeginUpdatingAudioObjects(*mut u32, *mut u32) -> HRESULT = stream_begin_updating_audio_objects;
+        EndUpdatingAudioObjects() -> HRESULT = stream_end_updating_audio_objects;
+        ActivateSpatialAudioObject(u32, *mut *mut SpatialAudioObject) -> HRESULT
+            = stream_activate_spatial_audio_object;
+    }
 }
 
 struct Voice {
@@ -850,29 +739,15 @@ impl Drop for RenderStream {
         if let Some(update) = lock(&self.state).update.take() {
             render_release_buffer(self.render(), update.frames, AUDCLNT_BUFFERFLAGS_SILENT);
         }
-        render_release(self.render());
-        super::client_release(self.audio());
+        super::IAudioRenderClient::release(self.render());
+        super::IAudioClient::release(self.audio());
         if self.notify != 0 {
             com_release(self.notify as *mut c_void);
         }
         CloseHandle(self.event as *mut c_void);
-        client_release(self.client as *mut SpatialAudioClient);
+        SpatialAudioClient::release(self.client as *mut SpatialAudioClient);
     }
 }
-
-static STREAM_VTBL: RenderStreamVtbl = RenderStreamVtbl {
-    QueryInterface: stream_query_interface,
-    AddRef: stream_add_ref,
-    Release: stream_release,
-    GetAvailableDynamicObjectCount: stream_get_available_dynamic_object_count,
-    GetService: stream_get_service,
-    Start: stream_start,
-    Stop: stream_stop,
-    Reset: stream_reset,
-    BeginUpdatingAudioObjects: stream_begin_updating_audio_objects,
-    EndUpdatingAudioObjects: stream_end_updating_audio_objects,
-    ActivateSpatialAudioObject: stream_activate_spatial_audio_object,
-};
 
 /// A stream on `this`, with the reference on it the caller has taken for the stream.
 fn open_stream(
@@ -900,11 +775,10 @@ fn open_stream(
         DEFAULT_DEVICE_PERIOD_HNS * BUFFER_PERIODS,
         0,
         ptr::addr_of!(format).cast(),
-        ptr::null(),
         "spatial",
     );
     if hr < 0 {
-        super::client_release(audio);
+        super::IAudioClient::release(audio);
         return Err(hr);
     }
     let mut event = ptr::null_mut();
@@ -921,7 +795,7 @@ fn open_stream(
         )
     };
     if duplicated == 0 {
-        super::client_release(audio);
+        super::IAudioClient::release(audio);
         return Err(E_INVALIDARG);
     }
     let mut render = ptr::null_mut();
@@ -930,7 +804,7 @@ fn open_stream(
         hr = client_get_service(audio, &IID_IAUDIO_RENDER_CLIENT, &mut render);
     }
     if hr < 0 {
-        super::client_release(audio);
+        super::IAudioClient::release(audio);
         CloseHandle(event);
         return Err(hr);
     }
@@ -961,28 +835,6 @@ fn open_stream(
             mix: Vec::new(),
         }),
     }))
-}
-
-extern "win64" fn stream_query_interface(
-    this: *mut RenderStream,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    let iids = [
-        IID_IUNKNOWN,
-        IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM_BASE,
-        IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM,
-    ];
-    let at = "ISpatialAudioObjectRenderStream::QueryInterface";
-    query_interface(this.cast(), riid, ppv, &iids, at, || stream_add_ref(this))
-}
-
-extern "win64" fn stream_add_ref(this: *mut RenderStream) -> u32 {
-    STREAMS.add_ref(this)
-}
-
-extern "win64" fn stream_release(this: *mut RenderStream) -> u32 {
-    STREAMS.release(this).0
 }
 
 extern "win64" fn stream_get_available_dynamic_object_count(
@@ -1125,7 +977,7 @@ extern "win64" fn stream_activate_spatial_audio_object(
     kind: u32,
     object: *mut *mut SpatialAudioObject,
 ) -> HRESULT {
-    if title_out(object, ptr::null_mut()) != S_OK {
+    if !cleared(object) {
         return E_POINTER;
     }
     let Some(stream) = STREAMS.get(this) else {
@@ -1146,7 +998,7 @@ extern "win64" fn stream_activate_spatial_audio_object(
             return SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE;
         }
         // The object's reference on its stream, before anything is published.
-        if stream_add_ref(this) == 0 {
+        if RenderStream::add_ref(this) == 0 {
             return E_POINTER;
         }
         let voice = Arc::new(Mutex::new(Voice {
@@ -1168,18 +1020,15 @@ extern "win64" fn stream_activate_spatial_audio_object(
     title_out(object, made)
 }
 
-#[repr(C)]
-pub struct SpatialAudioObjectVtbl {
-    pub QueryInterface:
-        extern "win64" fn(*mut SpatialAudioObject, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut SpatialAudioObject) -> u32,
-    pub Release: extern "win64" fn(*mut SpatialAudioObject) -> u32,
-    pub GetBuffer: extern "win64" fn(*mut SpatialAudioObject, *mut *mut u8, *mut u32) -> HRESULT,
-    pub SetEndOfStream: extern "win64" fn(*mut SpatialAudioObject, u32) -> HRESULT,
-    pub IsActive: extern "win64" fn(*mut SpatialAudioObject, *mut i32) -> HRESULT,
-    pub GetAudioObjectType: extern "win64" fn(*mut SpatialAudioObject, *mut u32) -> HRESULT,
-    pub SetPosition: extern "win64" fn(*mut SpatialAudioObject, f32, f32, f32) -> HRESULT,
-    pub SetVolume: extern "win64" fn(*mut SpatialAudioObject, f32) -> HRESULT,
+interface! {
+    SpatialAudioObject: SpatialAudioObjectVtbl = OBJECT_VTBL {
+        GetBuffer(*mut *mut u8, *mut u32) -> HRESULT = object_get_buffer;
+        SetEndOfStream(u32) -> HRESULT = object_set_end_of_stream;
+        IsActive(*mut i32) -> HRESULT = object_is_active;
+        GetAudioObjectType(*mut u32) -> HRESULT = object_get_audio_object_type;
+        SetPosition(f32, f32, f32) -> HRESULT = object_set_position;
+        SetVolume(f32) -> HRESULT = object_set_volume;
+    }
 }
 
 /// What the title's object pointer points at. The object holds a reference on its stream.
@@ -1196,39 +1045,8 @@ impl Drop for SpatialAudioObject {
         lock(&self.stream.state)
             .voices
             .retain(|v| !Arc::ptr_eq(v, &self.voice));
-        stream_release(Arc::as_ptr(&self.stream).cast_mut());
+        RenderStream::release(Arc::as_ptr(&self.stream).cast_mut());
     }
-}
-
-static OBJECT_VTBL: SpatialAudioObjectVtbl = SpatialAudioObjectVtbl {
-    QueryInterface: object_query_interface,
-    AddRef: object_add_ref,
-    Release: object_release,
-    GetBuffer: object_get_buffer,
-    SetEndOfStream: object_set_end_of_stream,
-    IsActive: object_is_active,
-    GetAudioObjectType: object_get_audio_object_type,
-    SetPosition: object_set_position,
-    SetVolume: object_set_volume,
-};
-
-extern "win64" fn object_query_interface(
-    this: *mut SpatialAudioObject,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    let iids = [IID_IUNKNOWN, IID_ISPATIAL_AUDIO_OBJECT_BASE, IID_ISPATIAL_AUDIO_OBJECT];
-    query_interface(this.cast(), riid, ppv, &iids, "ISpatialAudioObject::QueryInterface", || {
-        object_add_ref(this)
-    })
-}
-
-extern "win64" fn object_add_ref(this: *mut SpatialAudioObject) -> u32 {
-    OBJECTS.add_ref(this)
-}
-
-extern "win64" fn object_release(this: *mut SpatialAudioObject) -> u32 {
-    OBJECTS.release(this).0
 }
 
 extern "win64" fn object_get_buffer(
@@ -1445,7 +1263,6 @@ mod tests {
             (calls.GetSupportedAudioObjectFormatEnumerator)(client, &mut formats),
             S_OK
         );
-        assert_eq!(client_of(formats), client);
         let fcalls = &FORMATS_VTBL;
         let mut count = 0;
         assert_eq!((fcalls.GetCount)(formats, &mut count), S_OK);
@@ -1585,7 +1402,7 @@ mod tests {
             let audio = STREAMS.get(stream).expect("a live stream").audio();
             // SAFETY: the live stream's `audio` is the `IAudioClient` `open_stream` made, which
             // the stream holds a reference on.
-            let core = unsafe { &(*audio).core };
+            let core = unsafe { &(*audio).inner };
             lock(&core.stream)
                 .as_ref()
                 .map(|s| s.sink.stats().frames_written)

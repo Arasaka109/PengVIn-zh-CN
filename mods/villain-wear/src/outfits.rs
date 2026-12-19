@@ -40,10 +40,7 @@ use crate::vise_link::invoke;
 /// Kill switch for the reader (default on; no config key reads it yet). A fault switches outfits off through `OFF`.
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
 
-mod nat {
-    pub const GET_PERSCHAR_OUTFIT: u64 = 0x8213_FCAC_2369_AA2B; // (Hash character) -> Hash outfit
-    pub const GET_HANDLE_OF_PERSCHAR_OUTFIT: u64 = 0x0E21_C276_1D0F_B0EB; // (Hash character, Hash outfit) -> collection
-}
+use crate::nat;
 
 /// Game routines (game_scarlett_master.exe 1.0.2.1), first 16 bytes checked before any call.
 const S_DEFAULT_LOOK: Site = Site { rva: 0x05B5_6080, bytes: [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0xc7, 0x41, 0x08, 0x00, 0x00] };
@@ -199,7 +196,7 @@ fn read_story(model: u64) -> Option<Entry> {
 /// The edited character's model key: the preview copy's target model (e.g. partner Jason), else the takeover's read of
 /// the player, else read here.
 fn edited_model() -> u64 {
-    let target = crate::preview_copy::TARGET_MODEL.load(Acquire);
+    let target = crate::target::status().model;
     if target != 0 {
         return target;
     }

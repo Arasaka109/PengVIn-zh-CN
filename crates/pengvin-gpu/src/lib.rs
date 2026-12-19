@@ -1,5 +1,69 @@
 #![recursion_limit = "256"]
 
+use pengvin_vk::vk::shader_words;
+
+macro_rules! programs {
+    ($vis:vis enum $kind:ident in $folder:literal;
+     $($(#[$doc:meta])* pub const $key:ident: $ty:ty = $value:expr;)*
+     => $($name:ident($source:literal, $label:literal $(, $flag:literal)*),)*) => {
+        $($(#[$doc])* $vis const $key: $ty = $value;)*
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis enum $kind { $($name,)* }
+
+        impl $kind {
+            const ALL: &'static [Self] = &[$(Self::$name,)*];
+
+            fn module(self) -> (Vec<u32>, &'static str) {
+                match self {
+                    $(Self::$name => {
+                        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($name), ".raw.spv"));
+                        (crate::shader_words(bytes), $label)
+                    },)*
+                }
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+fn compile_glsl(stage: &str, source: &str) -> Vec<u32> {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join(format!("shader.{stage}"));
+    let binary = dir.path().join("shader.spv");
+    std::fs::write(&input, source).unwrap();
+    let result = std::process::Command::new("glslangValidator")
+        .args(["-V", "--target-env", "vulkan1.3", "-o"])
+        .arg(&binary)
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    crate::vk::shader_words(&std::fs::read(binary).unwrap())
+}
+
+#[cfg(test)]
+fn validate_spirv(label: &str, words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut child = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn spirv-val");
+    {
+        use std::io::Write as _;
+        child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
+    }
+    let out = child.wait_with_output().expect("wait spirv-val");
+    assert!(
+        out.status.success(),
+        "{label} failed spirv-val:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 pub use pengvin_vk::console;
 pub(crate) use pengvin_vk::console_side;
 pub mod d3d12x;
@@ -12,11 +76,8 @@ pub mod host_rt;
 pub(crate) mod host_thread;
 pub use pengvin_vk::hud;
 pub use pengvin_vk::light;
-pub use pengvin_vk::mod_overlay;
-pub use pengvin_vk::mod_overlay::{
-    ExternalFrame, ExternalOverlayProvider, register_external_overlay_provider,
-    set_external_overlay_provider,
-};
+pub use pengvin_vk::layers;
+pub use pengvin_vk::layers::ExternalFrame;
 pub use pengvin_vk::object;
 pub use pengvin_vk::pacing;
 pub use pengvin_vk::topology;
@@ -24,9 +85,9 @@ pub use pengvin_vk::upscaler;
 pub use pengvin_vk::vk;
 pub mod replay;
 pub use d3d12x::textures::{
-    HeldState as TextureHeldState, held as texture_held, held_bytes as texture_held_bytes,
-    held_state as texture_held_state, in_sync as texture_in_sync,
-    landed_unchanged as texture_landed_unchanged, stamp as texture_stamp, page_landed as texture_page_landed,
+    held as texture_held, held_bytes as texture_held_bytes,
+    in_sync as texture_in_sync,
+    stamp as texture_stamp, page_landed as texture_page_landed,
     pages_mapped as texture_pages_mapped,
     pages_mapped_later as texture_pages_mapped_later, read as texture_read,
     fill as title_fill, rewritten as texture_rewritten, write as texture_write,
@@ -38,6 +99,7 @@ pub(crate) mod query;
 pub mod resource;
 pub mod rt_shadow_unpack;
 pub use pengvin_vk::settings;
+pub mod screens;
 mod shot;
 pub mod card_grab;
 pub mod splash;
@@ -133,12 +195,6 @@ pub fn start_marks() -> impl Drop {
 
 pub use d3d12x::accounts::{device_generation, device_pci_pdev, device_vendor_id};
 
-/// Memory for the pixels mods paint on screens, which the card copies from directly
-/// (`pengvin_loader::screens::set_memory`).
-pub fn screen_memory(bytes: usize) -> Option<Box<dyn pengvin_loader::screens::Memory>> {
-    d3d12x::screens::memory(bytes)
-}
-
 pub fn start_slot_map() {
     d3d12x::slot_map::start();
 }
@@ -168,12 +224,10 @@ pub fn table_copies_compact(
     copies: &[(u64, [u32; 8])],
     lost: u64,
     next: u64,
-    behind: bool,
-    prev_behind: bool,
     prev_epoch: u64,
     stragglers: &[u64],
 ) {
-    d3d12x::slot_map::table_copied_compact(copies, lost, next, behind, prev_behind, prev_epoch, stragglers);
+    d3d12x::slot_map::table_copied_compact(copies, lost, next, prev_epoch, stragglers);
 }
 
 pub fn frames_begun() -> u64 {
@@ -199,8 +253,4 @@ pub fn frame_generation_can_run() -> bool {
 /// Whether the card offers AMD Anti-Lag 2 (`VK_AMD_anti_lag`): it is enabled then, and the menu switches to it live.
 pub fn anti_lag_offered() -> bool {
     vk::anti_lag::offered()
-}
-
-pub fn title_read_guarded(at: u64, out: &mut [u8]) -> Option<bool> {
-    (!d3d12x::guarded()).then(|| d3d12x::crumbs::peek(at, out))
 }

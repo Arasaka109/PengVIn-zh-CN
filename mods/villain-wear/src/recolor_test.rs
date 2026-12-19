@@ -70,18 +70,6 @@ pub fn configure(base: usize, cfg_text: &str) {
     }
 }
 
-/// DllMain DETACH (loader lock: no logging, no locks). Puts the bytes back if our write is still there.
-pub fn unload() {
-    if !W_LIVE.swap(false, AcqRel) {
-        return;
-    }
-    let at = W_ADDR.load(Acquire);
-    if mem::u32(at) == Some(W_NEW.load(Acquire)) {
-        let orig = W_ORIG.load(Acquire).to_le_bytes();
-        let _ = mem::write_bytes(at, &orig);
-    }
-}
-
 struct Located {
     slot: usize,
     record: Option<usize>,
@@ -131,7 +119,7 @@ fn run(base: usize, cfg: RecolorConfig) {
 
 fn seen(ctx: &Ctx, start: Instant) -> Seen {
     let item = ctx.cfg.item;
-    let copy = crate::preview_copy::COPY_PED.load(Acquire);
+    let copy = crate::target::status().copy;
     let pr = read_player(&ProcMem, ctx.base);
     let player_wears = (pr.ped != 0)
         .then_some(())
@@ -159,7 +147,7 @@ fn seen(ctx: &Ctx, start: Instant) -> Seen {
         copy_wears,
         player_wears,
         dress,
-        unloading: crate::gate_feed::SHUTDOWN.load(Relaxed),
+        unloading: crate::stopping(),
     }
 }
 
@@ -202,7 +190,7 @@ fn scan(sig: &[u8; 16]) -> (Vec<usize>, u32, u64, u32, u64) {
         regions += 1;
         let mut pos = rbase;
         while pos + 16 <= next {
-            if crate::gate_feed::SHUTDOWN.load(Relaxed) || bytes >= MAX_SCAN_BYTES {
+            if crate::stopping() || bytes >= MAX_SCAN_BYTES {
                 break 'outer;
             }
             let len = CHUNK.min(next - pos);

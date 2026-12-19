@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use pengvin_game::hooks::Shadows;
 use pengvin_gpu::d3d12x::{self, SunMaps};
 use pengvin_loader::detour::{DetourError, call_site};
-use pengvin_loader::graphics_settings::{Field, Graphics, Quality, Value};
+use pengvin_game::graphics_settings::{Field, Graphics, Quality, Value};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Preset {

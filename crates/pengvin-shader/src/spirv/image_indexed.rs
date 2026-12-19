@@ -1,13 +1,14 @@
-use crate::gfx10::{Instruction, Operand};
+use crate::gfx10::{Filter, ImageOp, Instruction, Lod, Operand};
 
-use super::image::{AddrCursor, flatten_addr_vgprs, gfx10_dim_coord_grad_counts, image_atomic_op_kind};
+use super::image::{ImageDesc, Sample};
 use super::lower::LoweringCtx;
 use super::indexed_abi::*;
 use super::ops::*;
-use super::{ShaderStage, SpirvError};
+use super::ShaderStage;
 
 const B5G5R5A1_FIELDS: [(u32, u32); 4] = [(10, 5), (5, 5), (0, 5), (15, 1)];
 
+#[derive(Clone, Copy)]
 struct DecodedImgHandle {
     valid: u32,
     srv_slot: u32,
@@ -18,77 +19,43 @@ struct DecodedImgHandle {
     is_cube_array: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct IndexedImage {
+    handle: [u32; 2],
+    decoded: DecodedImgHandle,
+    non_uniform: bool,
+    sampler: u32,
+    sampler_non_uniform: bool,
+    sampler_lod: [u32; 2],
+    view_min_lod: Option<u32>,
+    texels: bool,
+    dim: u8,
+}
+
 impl<'a> LoweringCtx<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn lower_image_indexed(
+    pub(super) fn indexed_image_desc(
         &mut self,
         inst: &Instruction,
-        name: &str,
-        data: Operand,
-        addr: &[Operand],
+        op: ImageOp,
         rsrc: Operand,
         sampler: Option<Operand>,
-        dmask: u8,
         dim: u8,
-        r128: bool,
-        a16: bool,
         d16: bool,
-    ) -> Result<(), SpirvError> {
-        let u32_ty = self.b.ty_u32();
-        let i32_ty = self.b.ty_i32();
-        let f32_ty = self.b.ty_f32();
-        let bool_ty = self.b.ty_bool();
-        let uvec4_ty = self.b.ty_uvec4();
-        let vec4_ty = self.b.ty_vec4_f32();
+    ) -> ImageDesc {
         let zero_u = self.b.const_u32(0);
-        let zero_i = self.b.const_i32(0);
-        let zero_f = self.b.const_f32(0.0);
-
-        let Operand::Vector { reg: data_reg, .. } = data else {
-            return Ok(());
-        };
-
-        let addr_regs = flatten_addr_vgprs(addr);
-        let mut addr_words: Vec<u32> = Vec::with_capacity(addr_regs.len());
-        for &r in &addr_regs {
-            addr_words.push(self.read_vgpr(r));
-        }
-
-        let need_atomic = name.starts_with("image_atomic_");
-        let gather_lod = name.starts_with("image_gather4") && name.split('_').any(|t| t == "l");
+        let need_atomic = op == ImageOp::Atomic;
+        let gather_lod = matches!(op, ImageOp::Sample(Filter { gather: true, lod: Lod::Level, .. }));
         let t_count = if gather_lod { IMG_MIN_LOD_WORD + 1 } else { 2 };
-        let (t_words, rsrc_is_vgpr) = self.read_desc_words(&rsrc, t_count);
-        self.indexed_view_min_lod = t_words.get(IMG_MIN_LOD_WORD).copied();
+        let (t_words, rsrc_is_vgpr) = self.read_desc_words::<{ IMG_MIN_LOD_WORD + 1 }>(rsrc, t_count);
         let handle = [t_words[0], t_words[1]];
-        let is_cube = (dim & 7) == 3;
-        let is_ms = (dim & 7) == 6 || (dim & 7) == 7;
-        let is_sample_or_gather = name.starts_with("image_sample") || name.starts_with("image_gather4");
-        let is_gather_name = name.starts_with("image_gather4");
-        let tokens: Vec<_> = name
-            .strip_prefix("image_sample")
-            .or_else(|| name.strip_prefix("image_gather4"))
-            .map(|suffix| {
-                suffix
-                    .split('_')
-                    .filter(|token| !token.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let is_shadow_name = tokens.contains(&"c");
-        let has_offset = tokens.contains(&"o");
-        let has_grad = tokens.contains(&"d") || tokens.contains(&"cd");
-        let need_srv = !name.starts_with("image_store") && !need_atomic;
-        let is_outlined_op = name == "image_get_resinfo"
-            || name.starts_with("image_load")
-            || name.starts_with("image_store");
-        let need_num_class = (is_gather_name && !is_shadow_name)
-            || need_atomic
-            || (is_outlined_op && d16);
-        let need_cube_array = is_cube && (is_sample_or_gather || name == "image_get_lod");
+        let is_shadow = matches!(op, ImageOp::Sample(Filter { shadow: true, .. }));
+        let is_outlined_op = matches!(op, ImageOp::Size | ImageOp::Load { .. } | ImageOp::Store { .. });
+        let need_num_class = op.gather() && !is_shadow || need_atomic || is_outlined_op && d16;
+        let need_cube_array = dim == 3 && op.sampled();
         let img_h = if !is_outlined_op || d16 {
             self.decode_indexed_image_handle(
                 handle,
-                need_srv && !is_outlined_op,
+                !need_atomic && !is_outlined_op,
                 false,
                 need_atomic,
                 need_num_class,
@@ -107,11 +74,10 @@ impl<'a> LoweringCtx<'a> {
             }
         };
 
-        self.indexed_samp_lod = None;
-        let (samp_slot, samp_non_uniform, texels) =
-            if let Some(&lit_ssharp) = self.indexed_literal_sampler_map.get(&inst.offset) {
+        let (samp_slot, samp_non_uniform, texels, sampler_lod) =
+            if let Some(&super::execflow::Sampler::Fixed(lit_ssharp)) = self.literal_samplers.get(&inst.offset) {
                 let lod = sampler_lod_words_from_ssharp(lit_ssharp);
-                self.indexed_samp_lod = Some([self.b.const_u32(lod[0]), self.b.const_u32(lod[1])]);
+                let lod = lod.map(|word| self.b.const_u32(word));
                 let texels = lit_ssharp[0] & (1 << 15) != 0;
                 let mut ssharp = lit_ssharp;
                 if texels {
@@ -120,495 +86,213 @@ impl<'a> LoweringCtx<'a> {
                     ssharp[2] &= !0x000F_FFFF;
                 }
                 (
-                    self.intern_indexed_literal_sampler(ssharp, is_shadow_name),
+                    self.intern_indexed_literal_sampler(ssharp, is_shadow),
                     false,
                     texels,
+                    lod,
                 )
             } else if let Some(s_op) = sampler {
-                let (s_words, s_is_vgpr) = self.read_desc_words(&s_op, 4);
-                let s0 = s_words.first().copied().unwrap_or(zero_u);
-                let s1 = s_words.get(1).copied().unwrap_or(zero_u);
-                let s2 = s_words.get(2).copied().unwrap_or(zero_u);
-                let s3 = s_words.get(3).copied().unwrap_or(zero_u);
-                self.indexed_samp_lod = Some([s2, s3]);
-                (self.decode_indexed_sampler_handle(s0, s1), s_is_vgpr, false)
+                let ([s0, s1, s2, s3], s_is_vgpr) = self.read_desc_words(s_op, 4);
+                (self.decode_indexed_sampler_handle(s0, s1), s_is_vgpr, false, [s2, s3])
             } else {
-                (zero_u, false, false)
+                (zero_u, false, false, [zero_u; 2])
             };
 
-        let (coord_cnt, grad_cnt) = gfx10_dim_coord_grad_counts(dim);
-        let _ = r128;
+        ImageDesc::Indexed(IndexedImage {
+            handle,
+            decoded: img_h,
+            non_uniform: rsrc_is_vgpr,
+            sampler: samp_slot,
+            sampler_non_uniform: samp_non_uniform,
+            sampler_lod,
+            view_min_lod: gather_lod.then_some(t_words[IMG_MIN_LOD_WORD]),
+            texels,
+            dim,
+        })
+    }
 
-        if is_sample_or_gather {
-            let is_gather = is_gather_name;
-            let is_shadow = is_shadow_name;
-            let has_bias = tokens.contains(&"b");
-            let has_lod = tokens.contains(&"l");
-            let is_lz = tokens.contains(&"lz");
-            let has_clamp = tokens.contains(&"cl");
+    pub(super) fn indexed_sample(&mut self, bound: &IndexedImage, s: Sample) -> u32 {
+        let uvec4_ty = self.b.ty_uvec4();
+        let vec4_ty = self.b.ty_vec4_f32();
+        let zero_f = self.b.const_f32(0.0);
+        let texels = bound.texels;
+        let is_cube = (bound.dim & 7) == 3;
+        let sdim = match gfx10_dim_to_sdim(bound.dim, false) {
+            SDIM_2DMS => SDIM_2D,
+            SDIM_2DMS_ARRAY => SDIM_2D_ARRAY,
+            other => other,
+        };
 
-            let mut cursor = AddrCursor::new(&addr_words);
-            let offset_packed = if has_offset {
-                Some(cursor.next_u32(zero_u))
-            } else {
-                None
-            };
-            let bias_f = if has_bias {
-                let u = cursor.next_u32(zero_u);
-                self.b.bitcast(f32_ty, u)
-            } else {
-                zero_f
-            };
-            let dref_f = if is_shadow {
-                let u = cursor.next_u32(zero_u);
-                self.b.bitcast(f32_ty, u)
-            } else {
-                zero_f
-            };
-            let mut ddx_arr = [zero_f; 4];
-            let mut ddy_arr = [zero_f; 4];
-            if has_grad {
-                // `_g16` packs the derivatives as halves even without a16.
-                if a16 || tokens.contains(&"g16") {
-                    let gx = self.unpack_a16_floats(&mut cursor, grad_cnt);
-                    let gy = self.unpack_a16_floats(&mut cursor, grad_cnt);
-                    ddx_arr[..grad_cnt].copy_from_slice(&gx[..grad_cnt]);
-                    ddy_arr[..grad_cnt].copy_from_slice(&gy[..grad_cnt]);
-                } else {
-                    for d in &mut ddx_arr[..grad_cnt] {
-                        let u = cursor.next_u32(zero_u);
-                        *d = self.b.bitcast(f32_ty, u);
-                    }
-                    for d in &mut ddy_arr[..grad_cnt] {
-                        let u = cursor.next_u32(zero_u);
-                        *d = self.b.bitcast(f32_ty, u);
-                    }
-                }
-            }
-            let mut coord_arr = [zero_f; 4];
-            if a16 {
-                let cs = self.unpack_a16_floats(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&cs[..coord_cnt]);
-            } else {
-                for coord in &mut coord_arr[..coord_cnt] {
-                    let u = cursor.next_u32(zero_u);
-                    *coord = self.b.bitcast(f32_ty, u);
-                }
-            }
-            let lod_f = if has_lod {
-                if a16 {
-                    self.unpack_a16_floats(&mut cursor, 1)[0]
-                } else {
-                    let u = cursor.next_u32(zero_u);
-                    self.b.bitcast(f32_ty, u)
-                }
-            } else {
-                zero_f
-            };
-            let min_lod_f = if has_clamp {
-                if a16 {
-                    self.unpack_a16_floats(&mut cursor, 1)[0]
-                } else {
-                    let u = cursor.next_u32(zero_u);
-                    self.b.bitcast(f32_ty, u)
-                }
-            } else {
-                zero_f
-            };
-
-            let gather_comp: i32 = if is_gather {
-                if dmask & 1 != 0 {
-                    0
-                } else if dmask & 2 != 0 {
-                    1
-                } else if dmask & 4 != 0 {
-                    2
-                } else {
-                    3
-                }
-            } else {
-                0
-            };
-
-            let is_fragment = self.opts.stage == ShaderStage::Pixel;
-            let force_explicit_lz = !is_fragment && !is_gather && !has_grad && !has_lod && !is_lz;
-            let lod_f = if texels { zero_f } else { lod_f };
-            let has_bias = has_bias && is_fragment && !texels;
-            let has_explicit_lod = has_lod || is_lz || force_explicit_lz || texels;
-            let has_clamp = has_clamp && !texels;
-
-            let res_u4 = if !is_cube && (is_shadow || !is_gather) {
-                let sdim = match gfx10_dim_to_sdim(dim, false) {
-                    SDIM_2DMS => SDIM_2D,
-                    SDIM_2DMS_ARRAY => SDIM_2D_ARRAY,
-                    other => other,
-                };
-                self.indexed_emit_sample_typed_val(
-                    NUM_F32,
-                    sdim,
-                    img_h.srv_slot,
-                    samp_slot,
-                    rsrc_is_vgpr,
-                    samp_non_uniform,
-                    coord_arr,
-                    ddx_arr,
-                    ddy_arr,
-                    offset_packed,
-                    bias_f,
-                    dref_f,
-                    lod_f,
-                    min_lod_f,
-                    is_gather,
-                    gather_comp,
-                    is_shadow,
-                    has_bias,
-                    has_grad,
-                    has_explicit_lod,
-                    has_clamp,
-                    texels,
-                )
-            } else {
-                let zero_u4 = self.b.const_null(uvec4_ty);
-                let res_var = self.b.temp_var(uvec4_ty, zero_u4);
-                if is_cube {
-                    let (dir3, slice_f, grad3_opt) = if texels {
-                        ([coord_arr[0], coord_arr[1], coord_arr[2]], zero_f, None)
-                    } else {
-                        self.indexed_invert_cube_coords(
-                            coord_arr[0],
-                            coord_arr[1],
-                            coord_arr[2],
-                            has_grad
-                                .then_some(([ddx_arr[0], ddx_arr[1]], [ddy_arr[0], ddy_arr[1]])),
-                        )
-                    };
-                    let (ddx_cube, ddy_cube) = match grad3_opt {
-                        Some(([x0, x1, x2], [y0, y1, y2])) => {
-                            ([x0, x1, x2, zero_f], [y0, y1, y2, zero_f])
-                        }
-                        None if texels => (ddx_arr, ddy_arr),
-                        None => ([zero_f; 4], [zero_f; 4]),
-                    };
-                    let arr_lbl = self.b.alloc_id();
-                    let single_lbl = self.b.alloc_id();
-                    let merge_lbl = self.b.alloc_id();
-                    self.b.selection_merge(merge_lbl);
-                    self.b.branch_cond(img_h.is_cube_array, arr_lbl, single_lbl);
-
-                    self.b.label(arr_lbl);
-                    self.invalidate_cache();
-                    self.indexed_emit_sample_for_sdim(
-                        SDIM_CUBE_ARRAY,
-                        &img_h,
-                        samp_slot,
-                        rsrc_is_vgpr,
-                        samp_non_uniform,
-                        [dir3[0], dir3[1], dir3[2], slice_f],
-                        ddx_cube,
-                        ddy_cube,
-                        offset_packed,
-                        bias_f,
-                        dref_f,
-                        lod_f,
-                        min_lod_f,
-                        is_gather,
-                        gather_comp,
-                        is_shadow,
-                        has_bias,
-                        has_grad,
-                        has_explicit_lod,
-                        has_clamp,
-                        texels,
-                        res_var,
-                    );
-                    self.b.branch(merge_lbl);
-
-                    self.b.label(single_lbl);
-                    self.invalidate_cache();
-                    self.indexed_emit_sample_for_sdim(
-                        SDIM_CUBE,
-                        &img_h,
-                        samp_slot,
-                        rsrc_is_vgpr,
-                        samp_non_uniform,
-                        [dir3[0], dir3[1], dir3[2], zero_f],
-                        ddx_cube,
-                        ddy_cube,
-                        offset_packed,
-                        bias_f,
-                        dref_f,
-                        lod_f,
-                        min_lod_f,
-                        is_gather,
-                        gather_comp,
-                        is_shadow,
-                        has_bias,
-                        has_grad,
-                        has_explicit_lod,
-                        has_clamp,
-                        texels,
-                        res_var,
-                    );
-                    self.b.branch(merge_lbl);
-
-                    self.b.label(merge_lbl);
-                    self.invalidate_cache();
-                } else {
-                    let sdim = match gfx10_dim_to_sdim(dim, false) {
-                        SDIM_2DMS => SDIM_2D,
-                        SDIM_2DMS_ARRAY => SDIM_2D_ARRAY,
-                        other => other,
-                    };
-                    self.indexed_emit_sample_for_sdim(
-                        sdim,
-                        &img_h,
-                        samp_slot,
-                        rsrc_is_vgpr,
-                        samp_non_uniform,
-                        coord_arr,
-                        ddx_arr,
-                        ddy_arr,
-                        offset_packed,
-                        bias_f,
-                        dref_f,
-                        lod_f,
-                        min_lod_f,
-                        is_gather,
-                        gather_comp,
-                        is_shadow,
-                        has_bias,
-                        has_grad,
-                        has_explicit_lod,
-                        has_clamp,
-                        texels,
-                        res_var,
-                    );
-                }
-                self.b.load(uvec4_ty, res_var)
-            };
-            let res_f4 = self.b.bitcast(vec4_ty, res_u4);
-            self.write_image_result_vec4(data_reg, res_f4, dmask, d16, is_gather);
-        } else if name == "image_get_resinfo" {
-            self.b.add_capability(CAP_IMAGE_QUERY);
-            let raw_x = addr_words.first().copied().unwrap_or(zero_u);
-            let fn_id = self.get_or_emit_indexed_img_resinfo_fn(dim & 7, rsrc_is_vgpr);
-            let res_v4 = self.b.func_call(uvec4_ty, fn_id, &[handle[0], handle[1], raw_x]);
-            let mut reg_i = 0u8;
-            for c in 0..4u32 {
-                if (dmask >> c) & 1 != 0 {
-                    let u = self.b.composite_extract(u32_ty, res_v4, c);
-                    self.write_vgpr(data_reg.saturating_add(reg_i), u);
-                    reg_i += 1;
-                }
-            }
-        } else if name == "image_get_lod" {
-            let res_v4 = if self.opts.stage == ShaderStage::Pixel {
-                self.b.add_capability(CAP_IMAGE_QUERY);
-                let mut coord_arr = [zero_f; 4];
-                for (i, &w) in addr_words.iter().take(4).enumerate() {
-                    coord_arr[i] = self.b.bitcast(f32_ty, w);
-                }
-                let zero_v4 = self.b.const_null(vec4_ty);
-                let res_var = self.b.temp_var(vec4_ty, zero_v4);
-                if is_cube {
-                    if !texels {
-                        let (dir, _, _) = self.indexed_invert_cube_coords(
-                            coord_arr[0],
-                            coord_arr[1],
-                            coord_arr[2],
-                            None,
-                        );
-                        coord_arr = [dir[0], dir[1], dir[2], zero_f];
-                    }
-                    let ca_lbl = self.b.alloc_id();
-                    let cu_lbl = self.b.alloc_id();
-                    let cm_lbl = self.b.alloc_id();
-                    self.b.selection_merge(cm_lbl);
-                    self.b.branch_cond(img_h.is_cube_array, ca_lbl, cu_lbl);
-
-                    self.b.label(ca_lbl);
-                    self.invalidate_cache();
-                    self.indexed_emit_query_lod(
-                        SDIM_CUBE_ARRAY,
-                        &img_h,
-                        samp_slot,
-                        rsrc_is_vgpr,
-                        samp_non_uniform,
-                        coord_arr,
-                        texels,
-                        res_var,
-                    );
-                    self.b.branch(cm_lbl);
-
-                    self.b.label(cu_lbl);
-                    self.invalidate_cache();
-                    self.indexed_emit_query_lod(
-                        SDIM_CUBE,
-                        &img_h,
-                        samp_slot,
-                        rsrc_is_vgpr,
-                        samp_non_uniform,
-                        coord_arr,
-                        texels,
-                        res_var,
-                    );
-                    self.b.branch(cm_lbl);
-
-                    self.b.label(cm_lbl);
-                    self.invalidate_cache();
-                } else {
-                    let sdim = match gfx10_dim_to_sdim(dim, false) {
-                        SDIM_2DMS => SDIM_2D,
-                        SDIM_2DMS_ARRAY => SDIM_2D_ARRAY,
-                        other => other,
-                    };
-                    self.indexed_emit_query_lod(
-                        sdim,
-                        &img_h,
-                        samp_slot,
-                        rsrc_is_vgpr,
-                        samp_non_uniform,
-                        coord_arr,
-                        texels,
-                        res_var,
-                    );
-                }
-                self.b.load(vec4_ty, res_var)
-            } else {
-                self.b.const_null(vec4_ty)
-            };
-            self.write_image_result_vec4(data_reg, res_v4, dmask, d16, false);
-        } else if name.starts_with("image_load") {
-            let has_mip = name.contains("_mip");
-            let mut cursor = AddrCursor::new(&addr_words);
-            let mut coord_arr = [zero_i; 4];
-            if a16 {
-                let cs = self.unpack_a16_ints(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&cs[..coord_cnt]);
-            } else {
-                for coord in &mut coord_arr[..coord_cnt] {
-                    let u = cursor.next_u32(zero_u);
-                    *coord = self.b.bitcast(i32_ty, u);
-                }
-            }
-            let lod_or_sample = if has_mip {
-                if a16 {
-                    self.unpack_a16_ints(&mut cursor, 1)[0]
-                } else {
-                    let u = cursor.next_u32(zero_u);
-                    self.b.bitcast(i32_ty, u)
-                }
-            } else if is_ms {
-                coord_arr[coord_cnt.saturating_sub(1)]
-            } else {
-                zero_i
-            };
-
-            let ivec4_ty = self.b.ty_ivec4();
-            let coord4 = self.b.composite_construct(ivec4_ty, &coord_arr);
-            let fn_id = self.get_or_emit_indexed_img_load_fn(dim & 7, has_mip, is_ms, rsrc_is_vgpr);
-            let res_u4 = self
-                .b
-                .func_call(uvec4_ty, fn_id, &[handle[0], handle[1], coord4, lod_or_sample]);
-            let res_f4 = self.b.bitcast(vec4_ty, res_u4);
-            let d16_ints = d16.then(|| self.indexed_integer_class(img_h.num_class));
-            self.write_image_result_with_ints(data_reg, res_f4, dmask, d16, false, d16_ints);
-        } else if name.starts_with("image_store") {
-            let mut cursor = AddrCursor::new(&addr_words);
-            let mut coord_arr = [zero_i; 4];
-            if a16 {
-                let cs = self.unpack_a16_ints(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&cs[..coord_cnt]);
-            } else {
-                for coord in &mut coord_arr[..coord_cnt] {
-                    let u = cursor.next_u32(zero_u);
-                    *coord = self.b.bitcast(i32_ty, u);
-                }
-            }
-            let sample = if is_ms {
-                coord_arr[coord_cnt.saturating_sub(1)]
-            } else {
-                zero_i
-            };
-            let d16_ints = d16.then(|| self.indexed_integer_class(img_h.num_class));
-            let data_f4 = self.read_image_store_vec4_with_ints(data_reg, dmask, d16_ints);
-            let udim = gfx10_dim_to_udim(dim);
-            let active = self.exec_active();
-            let ivec4_ty = self.b.ty_ivec4();
-            let void_ty = self.b.ty_void();
-            let coord4 = self.b.composite_construct(ivec4_ty, &coord_arr);
-            let fn_id = self.get_or_emit_indexed_img_store_fn(udim, is_ms, rsrc_is_vgpr);
-            self.b
-                .func_call(void_ty, fn_id, &[active, handle[0], handle[1], coord4, sample, data_f4]);
-        } else if name.starts_with("image_atomic_") {
-            let mut cursor = AddrCursor::new(&addr_words);
-            let mut coord_arr = [zero_i; 4];
-            if a16 {
-                let cs = self.unpack_a16_ints(&mut cursor, coord_cnt);
-                coord_arr[..coord_cnt].copy_from_slice(&cs[..coord_cnt]);
-            } else {
-                for coord in &mut coord_arr[..coord_cnt] {
-                    let u = cursor.next_u32(zero_u);
-                    *coord = self.b.bitcast(i32_ty, u);
-                }
-            }
-            let sample = if is_ms {
-                self.b.bitcast(u32_ty, coord_arr[coord_cnt.saturating_sub(1)])
-            } else {
-                zero_u
-            };
-            let op_kind = image_atomic_op_kind(name).unwrap_or(RAW_DESC_ATOMIC_ADD);
-            let is_cmpswap = op_kind == RAW_DESC_ATOMIC_CMPSWAP;
-            let (data0, data1) = if is_cmpswap {
-                (
-                    self.read_vgpr(data_reg.saturating_add(1)),
-                    self.read_vgpr(data_reg),
-                )
-            } else {
-                (self.read_vgpr(data_reg), zero_u)
-            };
-            let udim = gfx10_dim_to_udim(dim);
-            let non_null = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[img_h.atomic_slot, zero_u]);
-            let res_var = self.b.temp_var(u32_ty, zero_u);
-
-            self.emit_guarded(|ctx| {
-                let do_lbl = ctx.b.alloc_id();
-                let done_lbl = ctx.b.alloc_id();
-                ctx.b.selection_merge(done_lbl);
-                ctx.b.branch_cond(non_null, do_lbl, done_lbl);
-
-                ctx.b.label(do_lbl);
-                ctx.invalidate_cache();
-                ctx.indexed_emit_uav_atomic(
-                    udim,
-                    &img_h,
-                    rsrc_is_vgpr,
-                    coord_arr,
-                    sample,
-                    op_kind,
-                    data0,
-                    data1,
-                    res_var,
-                );
-                ctx.b.branch(done_lbl);
-
-                ctx.b.label(done_lbl);
-                ctx.invalidate_cache();
-            });
-
-            let glc = (inst.words.first().copied().unwrap_or(0) >> 13) & 1 != 0;
-            if glc {
-                let r = self.b.load(u32_ty, res_var);
-                self.write_vgpr(data_reg, r);
-            }
+        let res_u4 = if !is_cube && (s.filter.shadow || !s.filter.gather) {
+            self.indexed_emit_sample_typed_val(NUM_F32, sdim, bound, &s)
         } else {
-            return Err(SpirvError::UnsupportedOpcode {
-                offset: inst.offset,
-                opcode: name.to_string(),
-            });
-        }
+            let zero_u4 = self.b.const_null(uvec4_ty);
+            let res_var = self.b.temp_var(uvec4_ty, zero_u4);
+            if is_cube {
+                let [x, y, z, _] = s.coords;
+                let (dir3, slice_f, grad3_opt) = if texels {
+                    ([x, y, z], zero_f, None)
+                } else {
+                    self.indexed_invert_cube_coords(x, y, z, (s.filter.lod == Lod::Gradients).then_some(([s.ddx[0], s.ddx[1]], [s.ddy[0], s.ddy[1]])))
+                };
+                let (ddx, ddy) = match grad3_opt {
+                    Some(([x0, x1, x2], [y0, y1, y2])) => {
+                        ([x0, x1, x2, zero_f], [y0, y1, y2, zero_f])
+                    }
+                    None if texels => (s.ddx, s.ddy),
+                    None => ([zero_f; 4], [zero_f; 4]),
+                };
+                let arr_lbl = self.b.alloc_id();
+                let single_lbl = self.b.alloc_id();
+                let merge_lbl = self.b.alloc_id();
+                self.b.selection_merge(merge_lbl);
+                self.b.branch_cond(bound.decoded.is_cube_array, arr_lbl, single_lbl);
 
-        Ok(())
+                self.b.label(arr_lbl);
+                self.invalidate_cache();
+                let at = Sample { coords: [dir3[0], dir3[1], dir3[2], slice_f], ddx, ddy, ..s };
+                self.indexed_emit_sample_for_sdim(SDIM_CUBE_ARRAY, bound, &at, res_var);
+                self.b.branch(merge_lbl);
+
+                self.b.label(single_lbl);
+                self.invalidate_cache();
+                let at = Sample { coords: [dir3[0], dir3[1], dir3[2], zero_f], ddx, ddy, ..s };
+                self.indexed_emit_sample_for_sdim(SDIM_CUBE, bound, &at, res_var);
+                self.b.branch(merge_lbl);
+
+                self.b.label(merge_lbl);
+                self.invalidate_cache();
+            } else {
+                self.indexed_emit_sample_for_sdim(sdim, bound, &s, res_var);
+            }
+            self.b.load(uvec4_ty, res_var)
+        };
+        self.b.bitcast(vec4_ty, res_u4)
+    }
+
+    pub(super) fn indexed_lod(&mut self, bound: &IndexedImage, mut coord_arr: [u32; 4]) -> u32 {
+        let vec4_ty = self.b.ty_vec4_f32();
+        if self.opts.stage != ShaderStage::Pixel {
+            return self.b.const_null(vec4_ty);
+        }
+        let zero_f = self.b.const_f32(0.0);
+        self.b.add_capability(CAP_IMAGE_QUERY);
+        let zero_v4 = self.b.const_null(vec4_ty);
+        let res_var = self.b.temp_var(vec4_ty, zero_v4);
+        if (bound.dim & 7) == 3 {
+            if !bound.texels {
+                let (dir, _, _) = self.indexed_invert_cube_coords(
+                    coord_arr[0],
+                    coord_arr[1],
+                    coord_arr[2],
+                    None,
+                );
+                coord_arr = [dir[0], dir[1], dir[2], zero_f];
+            }
+            let ca_lbl = self.b.alloc_id();
+            let cu_lbl = self.b.alloc_id();
+            let cm_lbl = self.b.alloc_id();
+            self.b.selection_merge(cm_lbl);
+            self.b.branch_cond(bound.decoded.is_cube_array, ca_lbl, cu_lbl);
+
+            self.b.label(ca_lbl);
+            self.invalidate_cache();
+            self.indexed_emit_query_lod(SDIM_CUBE_ARRAY, bound, coord_arr, res_var);
+            self.b.branch(cm_lbl);
+
+            self.b.label(cu_lbl);
+            self.invalidate_cache();
+            self.indexed_emit_query_lod(SDIM_CUBE, bound, coord_arr, res_var);
+            self.b.branch(cm_lbl);
+
+            self.b.label(cm_lbl);
+            self.invalidate_cache();
+        } else {
+            let sdim = match gfx10_dim_to_sdim(bound.dim, false) {
+                SDIM_2DMS => SDIM_2D,
+                SDIM_2DMS_ARRAY => SDIM_2D_ARRAY,
+                other => other,
+            };
+            self.indexed_emit_query_lod(sdim, bound, coord_arr, res_var);
+        }
+        self.b.load(vec4_ty, res_var)
+    }
+
+    pub(super) fn indexed_resinfo(&mut self, bound: &IndexedImage, addr_words: &[u32]) -> u32 {
+        self.b.add_capability(CAP_IMAGE_QUERY);
+        let uvec4_ty = self.b.ty_uvec4();
+        let zero_u = self.b.const_u32(0);
+        let raw_x = addr_words.first().copied().unwrap_or(zero_u);
+        let fn_id = self.get_or_emit_indexed_img_resinfo_fn(bound.dim & 7, bound.non_uniform);
+        self.b.func_call(uvec4_ty, fn_id, &[bound.handle[0], bound.handle[1], raw_x])
+    }
+
+    pub(super) fn indexed_load(&mut self, bound: &IndexedImage, has_mip: bool, coord_arr: [u32; 4], lod_or_sample: u32) -> u32 {
+        let uvec4_ty = self.b.ty_uvec4();
+        let vec4_ty = self.b.ty_vec4_f32();
+        let ivec4_ty = self.b.ty_ivec4();
+        let coord4 = self.b.composite_construct(ivec4_ty, &coord_arr);
+        let is_ms = matches!(bound.dim & 7, 6 | 7);
+        let fn_id = self.get_or_emit_indexed_img_load_fn(bound.dim & 7, has_mip, is_ms, bound.non_uniform);
+        let res_u4 = self
+            .b
+            .func_call(uvec4_ty, fn_id, &[bound.handle[0], bound.handle[1], coord4, lod_or_sample]);
+        self.b.bitcast(vec4_ty, res_u4)
+    }
+
+    pub(super) fn indexed_store(&mut self, bound: &IndexedImage, coord_arr: [u32; 4], sample: u32, data_f4: u32) {
+        let udim = gfx10_dim_to_udim(bound.dim);
+        let active = self.exec_active();
+        let ivec4_ty = self.b.ty_ivec4();
+        let void_ty = self.b.ty_void();
+        let coord4 = self.b.composite_construct(ivec4_ty, &coord_arr);
+        let is_ms = matches!(bound.dim & 7, 6 | 7);
+        let fn_id = self.get_or_emit_indexed_img_store_fn(udim, is_ms, bound.non_uniform);
+        self.b
+            .func_call(void_ty, fn_id, &[active, bound.handle[0], bound.handle[1], coord4, sample, data_f4]);
+    }
+
+    pub(super) fn indexed_atomic(
+        &mut self,
+        bound: &IndexedImage,
+        coord_arr: [u32; 4],
+        sample: u32,
+        op_kind: u32,
+        data0: u32,
+        data1: u32,
+    ) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let zero_u = self.b.const_u32(0);
+        let udim = gfx10_dim_to_udim(bound.dim);
+        let non_null = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bound.decoded.atomic_slot, zero_u]);
+        let res_var = self.b.temp_var(u32_ty, zero_u);
+
+        self.emit_guarded(|ctx| {
+            let do_lbl = ctx.b.alloc_id();
+            let done_lbl = ctx.b.alloc_id();
+            ctx.b.selection_merge(done_lbl);
+            ctx.b.branch_cond(non_null, do_lbl, done_lbl);
+
+            ctx.b.label(do_lbl);
+            ctx.invalidate_cache();
+            ctx.indexed_emit_uav_atomic(
+                udim,
+                &bound.decoded,
+                bound.non_uniform,
+                coord_arr,
+                sample,
+                op_kind,
+                data0,
+                data1,
+                res_var,
+            );
+            ctx.b.branch(done_lbl);
+
+            ctx.b.label(done_lbl);
+            ctx.invalidate_cache();
+        });
+        res_var
     }
 
     fn get_or_emit_indexed_img_resinfo_fn(&mut self, dim_kind: u8, non_uniform: bool) -> u32 {
@@ -888,14 +572,18 @@ impl<'a> LoweringCtx<'a> {
         fn_id
     }
 
-    fn indexed_integer_class(&mut self, class: u32) -> (u32, u32) {
-        let ty = self.b.ty_bool();
-        let unsigned = self.b.const_u32(NUM_U32);
-        let signed = self.b.const_u32(NUM_I32);
-        let is_uint = self.b.emit_res(OP_I_EQUAL, ty, &[class, unsigned]);
-        let is_sint = self.b.emit_res(OP_I_EQUAL, ty, &[class, signed]);
-        let is_int = self.b.emit_res(OP_LOGICAL_OR, ty, &[is_uint, is_sint]);
-        (is_int, is_sint)
+    pub(super) fn d16_integer_class(&mut self, desc: ImageDesc, d16: bool) -> Option<(u32, u32)> {
+        let ImageDesc::Indexed(bound) = desc else { return None };
+        d16.then(|| {
+            let class = bound.decoded.num_class;
+            let ty = self.b.ty_bool();
+            let unsigned = self.b.const_u32(NUM_U32);
+            let signed = self.b.const_u32(NUM_I32);
+            let is_uint = self.b.emit_res(OP_I_EQUAL, ty, &[class, unsigned]);
+            let is_sint = self.b.emit_res(OP_I_EQUAL, ty, &[class, signed]);
+            let is_int = self.b.emit_res(OP_LOGICAL_OR, ty, &[is_uint, is_sint]);
+            (is_int, is_sint)
+        })
     }
 
     fn decode_indexed_image_handle(
@@ -1195,58 +883,10 @@ impl<'a> LoweringCtx<'a> {
         ([dx, dy, dz], slice_f, grad3)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn indexed_emit_sample_for_sdim(
-        &mut self,
-        sdim: u32,
-        img_h: &DecodedImgHandle,
-        samp_slot: u32,
-        rsrc_non_uniform: bool,
-        samp_non_uniform: bool,
-        coord_arr: [u32; 4],
-        ddx_arr: [u32; 4],
-        ddy_arr: [u32; 4],
-        offset_packed: Option<u32>,
-        bias_f: u32,
-        dref_f: u32,
-        lod_f: u32,
-        min_lod_f: u32,
-        is_gather: bool,
-        gather_comp: i32,
-        is_shadow: bool,
-        has_bias: bool,
-        has_grad: bool,
-        has_explicit_lod: bool,
-        has_min_lod: bool,
-        texels: bool,
-        res_var: u32,
-    ) {
-        if is_shadow || !is_gather {
-            self.indexed_emit_sample_typed(
-                NUM_F32,
-                sdim,
-                img_h.srv_slot,
-                samp_slot,
-                rsrc_non_uniform,
-                samp_non_uniform,
-                coord_arr,
-                ddx_arr,
-                ddy_arr,
-                offset_packed,
-                bias_f,
-                dref_f,
-                lod_f,
-                min_lod_f,
-                is_gather,
-                gather_comp,
-                is_shadow,
-                has_bias,
-                has_grad,
-                has_explicit_lod,
-                has_min_lod,
-                texels,
-                res_var,
-            );
+    fn indexed_emit_sample_for_sdim(&mut self, sdim: u32, bound: &IndexedImage, s: &Sample, res_var: u32) {
+        if s.filter.shadow || !s.filter.gather {
+            let texel = self.indexed_emit_sample_typed_val(NUM_F32, sdim, bound, s);
+            self.b.store(res_var, texel);
             return;
         }
 
@@ -1256,7 +896,7 @@ impl<'a> LoweringCtx<'a> {
         let merge = self.b.alloc_id();
         self.b.selection_merge(merge);
         self.b.switch(
-            img_h.num_class,
+            bound.decoded.num_class,
             lbl_f32,
             &[(NUM_U32, lbl_u32), (NUM_I32, lbl_i32)],
         );
@@ -1268,31 +908,8 @@ impl<'a> LoweringCtx<'a> {
         ] {
             self.b.label(lbl);
             self.invalidate_cache();
-            self.indexed_emit_sample_typed(
-                nc,
-                sdim,
-                img_h.srv_slot,
-                samp_slot,
-                rsrc_non_uniform,
-                samp_non_uniform,
-                coord_arr,
-                ddx_arr,
-                ddy_arr,
-                offset_packed,
-                bias_f,
-                dref_f,
-                lod_f,
-                min_lod_f,
-                is_gather,
-                gather_comp,
-                false,
-                has_bias,
-                has_grad,
-                has_explicit_lod,
-                has_min_lod,
-                texels,
-                res_var,
-            );
+            let texel = self.indexed_emit_sample_typed_val(nc, sdim, bound, s);
+            self.b.store(res_var, texel);
             self.b.branch(merge);
         }
 
@@ -1300,93 +917,24 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn indexed_emit_sample_typed(
-        &mut self,
-        num_class: u32,
-        sdim: u32,
-        srv_slot: u32,
-        samp_slot: u32,
-        rsrc_non_uniform: bool,
-        samp_non_uniform: bool,
-        coord_arr: [u32; 4],
-        ddx_arr: [u32; 4],
-        ddy_arr: [u32; 4],
-        offset_packed: Option<u32>,
-        bias_f: u32,
-        dref_f: u32,
-        lod_f: u32,
-        min_lod_f: u32,
-        is_gather: bool,
-        gather_comp: i32,
-        is_shadow: bool,
-        has_bias: bool,
-        has_grad: bool,
-        has_explicit_lod: bool,
-        has_min_lod: bool,
-        texels: bool,
-        res_var: u32,
-    ) {
-        let raw_res_u4 = self.indexed_emit_sample_typed_val(
-            num_class,
-            sdim,
-            srv_slot,
-            samp_slot,
-            rsrc_non_uniform,
-            samp_non_uniform,
-            coord_arr,
-            ddx_arr,
-            ddy_arr,
-            offset_packed,
-            bias_f,
-            dref_f,
-            lod_f,
-            min_lod_f,
-            is_gather,
-            gather_comp,
-            is_shadow,
-            has_bias,
-            has_grad,
-            has_explicit_lod,
-            has_min_lod,
-            texels,
-        );
-        self.b.store(res_var, raw_res_u4);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn indexed_emit_sample_typed_val(
-        &mut self,
-        num_class: u32,
-        sdim: u32,
-        srv_slot: u32,
-        samp_slot: u32,
-        rsrc_non_uniform: bool,
-        samp_non_uniform: bool,
-        mut coord_arr: [u32; 4],
-        mut ddx_arr: [u32; 4],
-        mut ddy_arr: [u32; 4],
-        offset_packed: Option<u32>,
-        bias_f: u32,
-        dref_f: u32,
-        lod_f: u32,
-        min_lod_f: u32,
-        is_gather: bool,
-        gather_comp: i32,
-        is_shadow: bool,
-        has_bias: bool,
-        has_grad: bool,
-        has_explicit_lod: bool,
-        has_min_lod: bool,
-        texels: bool,
-    ) -> u32 {
+    fn indexed_emit_sample_typed_val(&mut self, num_class: u32, sdim: u32, bound: &IndexedImage, s: &Sample) -> u32 {
+        let Sample { coords: mut coord_arr, ddx: mut ddx_arr, ddy: mut ddy_arr, offset: offset_packed, .. } = *s;
+        let Sample { filter, dref: dref_f, min_lod: min_lod_f, .. } = *s;
+        let Filter { gather: is_gather, shadow: is_shadow, lod, .. } = filter;
+        let texels = bound.texels;
+        let is_fragment = self.opts.stage == ShaderStage::Pixel;
+        let has_grad = lod == Lod::Gradients;
+        let has_bias = lod == Lod::Bias && is_fragment && !texels;
+        let has_explicit_lod = matches!(lod, Lod::Level | Lod::Zero) || texels || !(is_fragment || is_gather || has_grad);
+        let has_min_lod = filter.clamp && !texels;
+        let lod_f = if lod == Lod::Level && !texels { s.lod } else { self.b.const_f32(0.0) };
         let f32_ty = self.b.ty_f32();
         let u32_ty = self.b.ty_u32();
         let i32_ty = self.b.ty_i32();
         let uvec4_ty = self.b.ty_uvec4();
         let vec4_ty = self.b.ty_vec4_f32();
         let (img, img_ty) =
-            self.indexed_load_sampled_image(num_class, sdim, srv_slot, rsrc_non_uniform);
+            self.indexed_load_sampled_image(num_class, sdim, bound.decoded.srv_slot, bound.non_uniform);
 
         let spatial = sdim_spatial_count(sdim);
         let coord_n = sdim_sample_coord_count(sdim);
@@ -1401,12 +949,12 @@ impl<'a> LoweringCtx<'a> {
                 offset_packed,
             )
         });
-        let samp = self.indexed_load_sampler(samp_slot, samp_non_uniform);
+        let samp = self.indexed_load_sampler(bound.sampler, bound.sampler_non_uniform);
         let si = self.indexed_make_sampled_image(
             img,
             img_ty,
             samp,
-            rsrc_non_uniform || samp_non_uniform,
+            bound.non_uniform || bound.sampler_non_uniform,
         );
 
         let mut const_off_id: Option<u32> = None;
@@ -1460,7 +1008,7 @@ impl<'a> LoweringCtx<'a> {
             && matches!(sdim, SDIM_2D | SDIM_2D_ARRAY)
             && lod_f != self.b.const_f32(0.0);
         if gather_lod {
-            self.indexed_gather_at_level(img, si, sdim, &coord_arr, lod_f, offset_packed, gather_comp, is_shadow, dref_f, ret_elem_ty)
+            self.indexed_gather_at_level(bound, img, si, sdim, &coord_arr, lod_f, offset_packed, s.component as i32, is_shadow, dref_f, ret_elem_ty)
         } else if is_gather {
             let mut op_mask = IMG_OP_NONE;
             let mut op_args: Vec<u32> = Vec::new();
@@ -1480,7 +1028,7 @@ impl<'a> LoweringCtx<'a> {
                 let r = self.b.emit_res(OP_IMAGE_DREF_GATHER, vec4_ty, &ops);
                 self.b.bitcast(uvec4_ty, r)
             } else {
-                let comp_i = self.b.const_i32(gather_comp);
+                let comp_i = self.b.const_i32(s.component as i32);
                 let mut ops = vec![si, coord_v, comp_i];
                 if op_mask != IMG_OP_NONE {
                     ops.push(op_mask);
@@ -1500,7 +1048,7 @@ impl<'a> LoweringCtx<'a> {
 
             if !explicit && has_bias {
                 op_mask |= IMG_OP_BIAS;
-                op_args.push(bias_f);
+                op_args.push(s.lod);
             }
             if explicit && !has_grad {
                 op_mask |= IMG_OP_LOD;
@@ -1727,29 +1275,18 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn indexed_emit_query_lod(
-        &mut self,
-        sdim: u32,
-        img_h: &DecodedImgHandle,
-        samp_slot: u32,
-        rsrc_non_uniform: bool,
-        samp_non_uniform: bool,
-        mut coord_arr: [u32; 4],
-        texels: bool,
-        res_var: u32,
-    ) {
+    fn indexed_emit_query_lod(&mut self, sdim: u32, bound: &IndexedImage, mut coord_arr: [u32; 4], res_var: u32) {
         let f32_ty = self.b.ty_f32();
         let vec2_ty = self.b.ty_vec2_f32();
         let vec4_ty = self.b.ty_vec4_f32();
         let z_f = self.b.const_f32(0.0);
-        let non_uniform = rsrc_non_uniform || samp_non_uniform;
+        let non_uniform = bound.non_uniform || bound.sampler_non_uniform;
 
-        let (img, img_ty) = self.indexed_load_sampled_image(NUM_F32, sdim, img_h.srv_slot, rsrc_non_uniform);
-        if texels {
+        let (img, img_ty) = self.indexed_load_sampled_image(NUM_F32, sdim, bound.decoded.srv_slot, bound.non_uniform);
+        if bound.texels {
             self.indexed_normalize_texels(img, sdim, &mut coord_arr, None, None);
         }
-        let samp = self.indexed_load_sampler(samp_slot, samp_non_uniform);
+        let samp = self.indexed_load_sampler(bound.sampler, bound.sampler_non_uniform);
         let si = self.indexed_make_sampled_image(img, img_ty, samp, non_uniform);
         let spatial = sdim_spatial_count(sdim);
         let coord_v = self.indexed_pack_fvec(&coord_arr[..spatial]);
@@ -2157,6 +1694,7 @@ impl<'a> LoweringCtx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn indexed_gather_at_level(
         &mut self,
+        bound: &IndexedImage,
         img: u32,
         si: u32,
         sdim: u32,
@@ -2177,8 +1715,7 @@ impl<'a> LoweringCtx<'a> {
         let f0 = self.b.const_f32(0.0);
         let u1 = self.b.const_u32(1);
 
-        let zero_words = self.b.const_u32(0);
-        let [w2, w3] = self.indexed_samp_lod.unwrap_or([zero_words; 2]);
+        let [w2, w3] = bound.sampler_lod;
         let c0 = self.b.const_u32(0);
         let c12 = self.b.const_u32(12);
         let c14 = self.b.const_u32(14);
@@ -2204,7 +1741,7 @@ impl<'a> LoweringCtx<'a> {
         let last_f = self.b.emit_res(OP_CONVERT_U_TO_F, f32_ty, &[last]);
         let lambda = self.b.emit_res(OP_F_ADD, f32_ty, &[lod_f, bias]);
         let lambda = self.b.glsl(f32_ty, GLSL_N_CLAMP, &[lambda, min_lod, max_lod]);
-        let lambda = match self.indexed_view_min_lod {
+        let lambda = match bound.view_min_lod {
             Some(w4) => {
                 let raw = self.b.emit_res(OP_BITFIELD_U_EXTRACT, u32_ty, &[w4, c0, c12]);
                 let f = self.b.emit_res(OP_CONVERT_U_TO_F, f32_ty, &[raw]);

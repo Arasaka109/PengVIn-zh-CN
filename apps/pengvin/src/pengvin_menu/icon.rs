@@ -1,6 +1,5 @@
 #![allow(unsafe_code, non_snake_case)]
 
-use super::config;
 use super::hook::{hook_vtable_slot, read32, read64};
 use super::icon_data::{OUTLINE_POLY, SOLID_POLY, STROKE_MITER_LIMIT, VIEWBOX_H, VIEWBOX_W};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -23,6 +22,7 @@ const FN_SHAPE_LINE_TO_RVA: usize = 0x0598eb0;
 const FN_SET_SHAPE_DATA_RVA: usize = 0x0598d50;
 
 const TWIPS_PER_PX: f32 = 20.0;
+const STROKE_WIDTH: f32 = 3.0;
 const STROKE_JOIN_MITER: u32 = 0x20;
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -96,19 +96,12 @@ unsafe fn build_pengvin_shape(base: usize, w_px: f32, h_px: f32, focused: bool) 
         std::ptr::write_volatile((shape + 0x48) as *mut usize, shape + 0x68);
     }
 
-    let size_mul = config::icon_size_scale(config::icon_size_preset());
-    let alpha = ((config::icon_opacity() * 255.0).round() as u32).clamp(0x20, 0xff);
-    let use_solid = focused || config::solid_unfocused_icon();
-    let argb = if focused {
-        alpha << 24
-    } else {
-        (alpha << 24) | config::icon_color_rgb(config::icon_color())
-    };
-    let stroke_w = config::icon_stroke_width();
+    let use_solid = focused;
+    let argb: u32 = if focused { 0xff00_0000 } else { 0xffff_ffff };
 
     let sx = w_px / VIEWBOX_W;
     let sy = h_px / VIEWBOX_H;
-    let scale = sx.min(sy) * size_mul;
+    let scale = sx.min(sy);
     let ox = (w_px - VIEWBOX_W * scale) * 0.5;
     let oy = (h_px - VIEWBOX_H * scale) * 0.5;
 
@@ -129,7 +122,7 @@ unsafe fn build_pengvin_shape(base: usize, w_px: f32, h_px: f32, focused: bool) 
         resize_stroke(shape + 0x30, shape + 0x30, 1);
         let stroke_data = read64(shape + 0x30).unwrap_or(0);
         if stroke_data != 0 {
-            let stroke_twips = (stroke_w * scale).max(1.0) * TWIPS_PER_PX;
+            let stroke_twips = (STROKE_WIDTH * scale).max(1.0) * TWIPS_PER_PX;
             unsafe {
                 std::ptr::write_volatile(stroke_data as *mut f32, stroke_twips);
                 std::ptr::write_volatile((stroke_data + 0x04) as *mut f32, 1.0_f32);

@@ -9,31 +9,13 @@
 use std::cell::Cell;
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr;
-use std::sync::OnceLock;
-
-use super::{
-    Display, WL_DISPLAY_GET_REGISTRY, WL_MARSHAL_FLAG_DESTROY, WL_REGISTRY_BIND, Wayland, WlArgument, WlInterface, WlMessage, WlProxy,
-    alloc_interface, leak_messages, leak_types,
+use wayland_protocols::wp::color_management::v1::client::{
+    wp_color_management_output_v1 as output, wp_color_manager_v1 as manager,
+    wp_image_description_info_v1 as info, wp_image_description_v1 as description,
 };
 
-const WP_COLOR_MANAGER_V1_DESTROY: u32 = 0;
-const WP_COLOR_MANAGER_V1_GET_OUTPUT: u32 = 1;
-const OUTPUT_DESTROY: u32 = 0;
-const OUTPUT_GET_IMAGE_DESCRIPTION: u32 = 1;
-const DESCRIPTION_DESTROY: u32 = 0;
-const DESCRIPTION_GET_INFORMATION: u32 = 1;
-
-const DESCRIPTION_FAILED: u32 = 0;
-const DESCRIPTION_READY: u32 = 1;
-const DESCRIPTION_READY2: u32 = 2;
-
-const INFO_DONE: u32 = 0;
-const INFO_ICC_FILE: u32 = 1;
-const INFO_TF_NAMED: u32 = 5;
-const INFO_LUMINANCES: u32 = 6;
-const INFO_TARGET_LUMINANCE: u32 = 8;
-const INFO_TARGET_MAX_CLL: u32 = 9;
-const INFO_TARGET_MAX_FALL: u32 = 10;
+use super::{Display, Wayland, WlArgument, WlMessage, WlProxy, interface};
+use wayland_client::protocol::{wl_display, wl_registry};
 
 /// Roundtrips allowed for each answer; a compositor answers in one.
 const ROUNDTRIPS: usize = 4;
@@ -55,120 +37,9 @@ pub struct Luminance {
     pub transfer: Option<u32>,
 }
 
-struct Interfaces {
-    manager: *const WlInterface,
-    output: *const WlInterface,
-    description: *const WlInterface,
-    info: *const WlInterface,
-}
-
-// SAFETY: built once and never written again; libwayland only reads them.
-unsafe impl Send for Interfaces {}
-// SAFETY: as above.
-unsafe impl Sync for Interfaces {}
-
-fn interfaces(wl: &Wayland) -> &'static Interfaces {
-    static INTERFACES: OnceLock<Interfaces> = OnceLock::new();
-    INTERFACES.get_or_init(|| build(wl.wl_surface_interface, wl.wl_output_interface))
-}
-
-fn build(wl_surface: *const WlInterface, wl_output: *const WlInterface) -> Interfaces {
-    let nulls = leak_types(vec![ptr::null(); 8]);
-    let msg = |name: &'static CStr, signature: &'static CStr, types| WlMessage {
-        name: name.as_ptr(),
-        signature: signature.as_ptr(),
-        types,
-    };
-    let manager = alloc_interface();
-    let output = alloc_interface();
-    let description = alloc_interface();
-    let info = alloc_interface();
-    // SAFETY: each pointer is uniquely owned here until published immutably in `Interfaces`. Messages are in the
-    // protocol's order (color-management-v1, version 1); a signature's leading digit is the version it came in.
-    unsafe {
-        *manager = WlInterface {
-            name: c"wp_color_manager_v1".as_ptr(),
-            version: 1,
-            method_count: 9,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"get_output", c"no", leak_types(vec![output.cast_const(), wl_output])),
-                msg(c"get_surface", c"no", leak_types(vec![ptr::null(), wl_surface])),
-                msg(c"get_surface_feedback", c"no", leak_types(vec![ptr::null(), wl_surface])),
-                msg(c"create_icc_creator", c"n", nulls),
-                msg(c"create_parametric_creator", c"n", nulls),
-                msg(c"create_windows_scrgb", c"n", nulls),
-                msg(c"get_image_description", c"2no", nulls),
-                msg(c"create_windows_bt2100", c"3n", nulls),
-            ]),
-            event_count: 5,
-            events: leak_messages(vec![
-                msg(c"supported_intent", c"u", nulls),
-                msg(c"supported_feature", c"u", nulls),
-                msg(c"supported_tf_named", c"u", nulls),
-                msg(c"supported_primaries_named", c"u", nulls),
-                msg(c"done", c"", nulls),
-            ]),
-        };
-        *output = WlInterface {
-            name: c"wp_color_management_output_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"get_image_description", c"n", leak_types(vec![description.cast_const()])),
-            ]),
-            event_count: 1,
-            events: leak_messages(vec![msg(c"image_description_changed", c"", nulls)]),
-        };
-        *description = WlInterface {
-            name: c"wp_image_description_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"get_information", c"n", leak_types(vec![info.cast_const()])),
-            ]),
-            event_count: 3,
-            events: leak_messages(vec![
-                msg(c"failed", c"us", nulls),
-                msg(c"ready", c"u", nulls),
-                msg(c"ready2", c"2uu", nulls),
-            ]),
-        };
-        *info = WlInterface {
-            name: c"wp_image_description_info_v1".as_ptr(),
-            version: 1,
-            method_count: 0,
-            methods: ptr::null(),
-            event_count: 11,
-            events: leak_messages(vec![
-                msg(c"done", c"", nulls),
-                msg(c"icc_file", c"hu", nulls),
-                msg(c"primaries", c"iiiiiiii", nulls),
-                msg(c"primaries_named", c"u", nulls),
-                msg(c"tf_power", c"u", nulls),
-                msg(c"tf_named", c"u", nulls),
-                msg(c"luminances", c"uuu", nulls),
-                msg(c"target_primaries", c"iiiiiiii", nulls),
-                msg(c"target_luminance", c"uu", nulls),
-                msg(c"target_max_cll", c"u", nulls),
-                msg(c"target_max_fall", c"u", nulls),
-            ]),
-        };
-    }
-    Interfaces {
-        manager: manager.cast_const(),
-        output: output.cast_const(),
-        description: description.cast_const(),
-        info: info.cast_const(),
-    }
-}
-
 /// What the dispatchers fill in: touched only by the asking thread, the one that dispatches the query's queue.
 struct Query {
     wl: &'static Wayland,
-    interfaces: &'static Interfaces,
     manager: Cell<*mut WlProxy>,
     /// Some(Ok) once the description is ready, Some(Err) once it failed.
     ready: Cell<Option<Result<(), u32>>>,
@@ -189,29 +60,21 @@ unsafe extern "C" fn dispatch_registry(
     args: *mut WlArgument,
 ) -> c_int {
     // wl_registry.global(name, interface, version); global_remove is 1.
-    if opcode != 0 {
+    if opcode != wl_registry::EVT_GLOBAL_OPCODE as u32 {
         return 0;
     }
     let q = unsafe { query(data) };
-    let (wl, interfaces) = (q.wl, q.interfaces);
+    let wl = q.wl;
     // SAFETY: libwayland passes `global`'s arguments as the protocol types them.
-    let (name, interface) = unsafe { ((*args).u, (*args.add(1)).s) };
-    if interface.is_null()
+    let (name, advertised) = unsafe { ((*args).u, (*args.add(1)).s) };
+    if advertised.is_null()
         || !q.manager.get().is_null()
-        || unsafe { CStr::from_ptr(interface) }.to_bytes() != b"wp_color_manager_v1"
+        || unsafe { CStr::from_ptr(advertised) }.to_bytes() != b"wp_color_manager_v1"
     {
         return 0;
     }
     // SAFETY: `registry` is the live query registry; the interface is `'static`.
-    let manager = unsafe {
-        let mut bind = [
-            WlArgument { u: name },
-            WlArgument { s: (*interfaces.manager).name },
-            WlArgument { u: 1 },
-            WlArgument { o: ptr::null_mut() },
-        ];
-        (wl.proxy_marshal_array_flags)(registry, WL_REGISTRY_BIND, interfaces.manager, 1, 0, bind.as_mut_ptr())
-    };
+    let manager = unsafe { wl.bind(registry, name, interface::<manager::WpColorManagerV1>(), 1) };
     q.manager.set(manager);
     0
 }
@@ -224,10 +87,10 @@ unsafe extern "C" fn dispatch_description(
     args: *mut WlArgument,
 ) -> c_int {
     let q = unsafe { query(data) };
-    match opcode {
+    match opcode as u16 {
         // SAFETY: `failed`'s first argument is its cause, a uint.
-        DESCRIPTION_FAILED => q.ready.set(Some(Err(unsafe { (*args).u }))),
-        DESCRIPTION_READY | DESCRIPTION_READY2 => q.ready.set(Some(Ok(()))),
+        description::EVT_FAILED_OPCODE => q.ready.set(Some(Err(unsafe { (*args).u }))),
+        description::EVT_READY_OPCODE | description::EVT_READY2_OPCODE => q.ready.set(Some(Ok(()))),
         _ => {}
     }
     0
@@ -246,24 +109,24 @@ unsafe extern "C" fn dispatch_info(
     let mut l = q.luminance.get();
     let nits = |v: u32| Some(v as f32);
     let known = |v: u32| (v > 0).then_some(v as f32);
-    match opcode {
-        INFO_DONE => q.done.set(true),
-        INFO_ICC_FILE => {
+    match opcode as u16 {
+        info::EVT_DONE_OPCODE => q.done.set(true),
+        info::EVT_ICC_FILE_OPCODE => {
             // SAFETY: the event hands the fd over; nothing here reads it.
             unsafe { libc::close((*args).h) };
         }
-        INFO_TF_NAMED => l.transfer = Some(arg(0)),
-        INFO_LUMINANCES => {
+        info::EVT_TF_NAMED_OPCODE => l.transfer = Some(arg(0)),
+        info::EVT_LUMINANCES_OPCODE => {
             l.min = Some(arg(0) as f32 / 10_000.0);
             l.max = nits(arg(1));
             l.reference = nits(arg(2));
         }
-        INFO_TARGET_LUMINANCE => {
+        info::EVT_TARGET_LUMINANCE_OPCODE => {
             l.target_min = Some(arg(0) as f32 / 10_000.0);
             l.target_max = nits(arg(1));
         }
-        INFO_TARGET_MAX_CLL => l.max_cll = known(arg(0)),
-        INFO_TARGET_MAX_FALL => l.max_fall = known(arg(0)),
+        info::EVT_TARGET_MAX_CLL_OPCODE => l.max_cll = known(arg(0)),
+        info::EVT_TARGET_MAX_FALL_OPCODE => l.max_fall = known(arg(0)),
         _ => {}
     }
     q.luminance.set(l);
@@ -283,16 +146,11 @@ struct Made<'a> {
 }
 
 impl Made<'_> {
-    /// Sends `proxy`'s destructor request, which frees it.
-    fn request(&self, proxy: *mut WlProxy, opcode: u32) {
-        if proxy.is_null() {
-            return;
-        }
-        let wl = self.display.wl;
-        // SAFETY: a live proxy this query made; the destructor request frees it.
+    fn request(&self, proxy: *mut WlProxy, opcode: u16) {
         unsafe {
-            let version = (wl.proxy_get_version)(proxy);
-            (wl.proxy_marshal_array_flags)(proxy, opcode, ptr::null(), version, WL_MARSHAL_FLAG_DESTROY, ptr::null_mut());
+            self.display
+                .inner
+                .destroy_proxy(proxy, Some((opcode.into(), 1)))
         }
     }
 
@@ -302,9 +160,10 @@ impl Made<'_> {
             // SAFETY: live and this query's own; `done` ended the info object on the compositor's side.
             unsafe { (self.display.wl.proxy_destroy)(self.info) };
         }
-        self.request(self.description, DESCRIPTION_DESTROY);
-        self.request(self.output, OUTPUT_DESTROY);
-        (self.info, self.description, self.output) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        self.request(self.description, description::REQ_DESTROY_OPCODE);
+        self.request(self.output, output::REQ_DESTROY_OPCODE);
+        (self.info, self.description, self.output) =
+            (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
     }
 }
 
@@ -312,7 +171,7 @@ impl Drop for Made<'_> {
     fn drop(&mut self) {
         let wl = self.display.wl;
         self.release_output();
-        self.request(self.manager, WP_COLOR_MANAGER_V1_DESTROY);
+        self.request(self.manager, manager::REQ_DESTROY_OPCODE);
         // SAFETY: each is live and this query's own.
         unsafe {
             if !self.registry.is_null() {
@@ -337,10 +196,8 @@ impl Display {
     /// be a guess.
     pub fn output_luminances(&self) -> Result<Vec<(Luminance, String)>, String> {
         let wl = self.wl;
-        let interfaces = interfaces(wl);
         let q = Query {
             wl,
-            interfaces,
             manager: Cell::new(ptr::null_mut()),
             ready: Cell::new(None),
             done: Cell::new(false),
@@ -369,14 +226,12 @@ impl Display {
                 return Err("wl_proxy_create_wrapper failed".into());
             }
             (wl.proxy_set_queue)(made.wrapper, queue);
-            let mut args = [WlArgument { o: ptr::null_mut() }];
-            made.registry = (wl.proxy_marshal_array_flags)(
+            let mut args = [WlArgument { o: ptr::null() }];
+            made.registry = wl.send(
                 made.wrapper,
-                WL_DISPLAY_GET_REGISTRY,
-                wl.wl_registry_interface,
-                (wl.proxy_get_version)(made.wrapper),
-                0,
-                args.as_mut_ptr(),
+                wl_display::REQ_GET_REGISTRY_OPCODE,
+                interface::<wl_registry::WlRegistry>(),
+                &mut args,
             );
             if made.registry.is_null() {
                 return Err("wl_display_get_registry failed".into());
@@ -391,9 +246,12 @@ impl Display {
             }
 
             let outputs: Vec<(usize, String)> = {
-                let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = self.inner.state();
                 let possible = state.possible_outputs(crate::settings::settings().fullscreen);
-                possible.into_iter().map(|id| (id, state.describe_output(id))).collect()
+                possible
+                    .into_iter()
+                    .map(|id| (id, state.describe_output(id)))
+                    .collect()
             };
             if outputs.is_empty() {
                 return Err("no wl_output".into());
@@ -407,33 +265,39 @@ impl Display {
                     // Held until the request is sent, so the wl_output cannot be released under it.
                     let p = self.inner.proxies.lock().unwrap_or_else(|e| e.into_inner());
                     // An output's id is its proxy's address (`dispatch_output`).
-                    let wl_output = p.outputs.iter().copied().find(|&o| o as usize == id).ok_or("the output is gone")?;
-                    let mut a = [WlArgument { o: ptr::null_mut() }, WlArgument { o: wl_output }];
-                    (wl.proxy_marshal_array_flags)(
+                    let wl_output = p
+                        .outputs
+                        .iter()
+                        .copied()
+                        .find(|&o| o as usize == id)
+                        .ok_or("the output is gone")?;
+                    let mut a = [WlArgument { o: ptr::null() }, WlArgument { o: wl_output }];
+                    wl.send(
                         made.manager,
-                        WP_COLOR_MANAGER_V1_GET_OUTPUT,
-                        interfaces.output,
-                        1,
-                        0,
-                        a.as_mut_ptr(),
+                        manager::REQ_GET_OUTPUT_OPCODE,
+                        interface::<output::WpColorManagementOutputV1>(),
+                        &mut a,
                     )
                 };
                 if made.output.is_null() {
                     return Err("get_output failed".into());
                 }
-                let mut a = [WlArgument { o: ptr::null_mut() }];
-                made.description = (wl.proxy_marshal_array_flags)(
+                let mut a = [WlArgument { o: ptr::null() }];
+                made.description = wl.send(
                     made.output,
-                    OUTPUT_GET_IMAGE_DESCRIPTION,
-                    interfaces.description,
-                    1,
-                    0,
-                    a.as_mut_ptr(),
+                    output::REQ_GET_IMAGE_DESCRIPTION_OPCODE,
+                    interface::<description::WpImageDescriptionV1>(),
+                    &mut a,
                 );
                 if made.description.is_null() {
                     return Err("get_image_description failed".into());
                 }
-                (wl.proxy_add_dispatcher)(made.description, dispatch_description, data, ptr::null_mut());
+                (wl.proxy_add_dispatcher)(
+                    made.description,
+                    dispatch_description,
+                    data,
+                    ptr::null_mut(),
+                );
                 for _ in 0..ROUNDTRIPS {
                     if q.ready.get().is_some() {
                         break;
@@ -444,18 +308,22 @@ impl Display {
                 }
                 match q.ready.get() {
                     Some(Ok(())) => {}
-                    Some(Err(cause)) => return Err(format!("the description of {named} failed (cause {cause})")),
-                    None => return Err(format!("the compositor never made the description of {named} ready")),
+                    Some(Err(cause)) => {
+                        return Err(format!("the description of {named} failed (cause {cause})"));
+                    }
+                    None => {
+                        return Err(format!(
+                            "the compositor never made the description of {named} ready"
+                        ));
+                    }
                 }
 
-                let mut a = [WlArgument { o: ptr::null_mut() }];
-                made.info = (wl.proxy_marshal_array_flags)(
+                let mut a = [WlArgument { o: ptr::null() }];
+                made.info = wl.send(
                     made.description,
-                    DESCRIPTION_GET_INFORMATION,
-                    interfaces.info,
-                    1,
-                    0,
-                    a.as_mut_ptr(),
+                    description::REQ_GET_INFORMATION_OPCODE,
+                    interface::<info::WpImageDescriptionInfoV1>(),
+                    &mut a,
                 );
                 if made.info.is_null() {
                     return Err("get_information failed".into());
@@ -470,7 +338,9 @@ impl Display {
                     }
                 }
                 if !q.done.get() {
-                    return Err(format!("the compositor never finished the description information of {named}"));
+                    return Err(format!(
+                        "the compositor never finished the description information of {named}"
+                    ));
                 }
                 described.push((q.luminance.get(), named));
                 made.release_output();
@@ -479,51 +349,5 @@ impl Display {
             described
         };
         Ok(described)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn names(messages: *const WlMessage, count: c_int) -> Vec<String> {
-        // SAFETY: the tables `build` leaked, `count` long.
-        unsafe { std::slice::from_raw_parts(messages, count as usize) }
-            .iter()
-            .map(|m| unsafe { CStr::from_ptr(m.name) }.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    /// Opcodes are positions: the ones this file sends and reads must sit where color-management-v1 puts them.
-    #[test]
-    fn opcodes_match_the_protocol() {
-        let i = build(ptr::null(), ptr::null());
-        // SAFETY: `build` filled each interface.
-        let (manager, output, description, info) = unsafe { (&*i.manager, &*i.output, &*i.description, &*i.info) };
-        let methods = names(manager.methods, manager.method_count);
-        assert_eq!(methods[WP_COLOR_MANAGER_V1_DESTROY as usize], "destroy");
-        assert_eq!(methods[WP_COLOR_MANAGER_V1_GET_OUTPUT as usize], "get_output");
-        let methods = names(output.methods, output.method_count);
-        assert_eq!(methods[OUTPUT_DESTROY as usize], "destroy");
-        assert_eq!(methods[OUTPUT_GET_IMAGE_DESCRIPTION as usize], "get_image_description");
-        let methods = names(description.methods, description.method_count);
-        assert_eq!(methods[DESCRIPTION_DESTROY as usize], "destroy");
-        assert_eq!(methods[DESCRIPTION_GET_INFORMATION as usize], "get_information");
-        let events = names(description.events, description.event_count);
-        assert_eq!(events[DESCRIPTION_FAILED as usize], "failed");
-        assert_eq!(events[DESCRIPTION_READY as usize], "ready");
-        assert_eq!(events[DESCRIPTION_READY2 as usize], "ready2");
-        let events = names(info.events, info.event_count);
-        for (opcode, name) in [
-            (INFO_DONE, "done"),
-            (INFO_ICC_FILE, "icc_file"),
-            (INFO_TF_NAMED, "tf_named"),
-            (INFO_LUMINANCES, "luminances"),
-            (INFO_TARGET_LUMINANCE, "target_luminance"),
-            (INFO_TARGET_MAX_CLL, "target_max_cll"),
-            (INFO_TARGET_MAX_FALL, "target_max_fall"),
-        ] {
-            assert_eq!(events[opcode as usize], name);
-        }
     }
 }

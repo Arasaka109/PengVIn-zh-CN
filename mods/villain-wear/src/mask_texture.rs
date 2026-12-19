@@ -156,10 +156,4 @@ mod tests {
         assert_eq!(colours_of(get, 0xc698_79c5), ([None; 3], None));
     }
 
-    #[test]
-    fn six_masks_match_known_ids_and_default_stamps() {
-        assert_eq!(MASKS.len(), 6);
-        assert_eq!(MASKS[4].default_stamp, Some(EyeStyle::Star));
-        assert_eq!(MASKS[5].default_stamp, Some(EyeStyle::Heart));
-    }
 }

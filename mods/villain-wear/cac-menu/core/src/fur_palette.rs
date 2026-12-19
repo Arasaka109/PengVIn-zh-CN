@@ -65,16 +65,6 @@ pub struct PaletteTable {
     zones: BTreeMap<u32, [u8; 3]>,
 }
 
-/// Picker title of a palette: `ped_tint_garment_vibrant` -> "Garment vibrant".
-pub fn palette_title(name: &str) -> String {
-    let rest = name.strip_prefix("ped_tint_").unwrap_or(name).replace('_', " ");
-    let mut c = rest.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().chain(c).collect(),
-        None => String::new(),
-    }
-}
-
 fn rgb(s: &str) -> Option<[u8; 3]> {
     if s.len() != 6 {
         return None;
@@ -355,17 +345,6 @@ impl PaletteTable {
             })
     }
 
-    /// Resolves `(palette, row)` to its canonical kept swatch in `self.deck()`.
-    pub fn deck_swatch_for(&self, palette: u32, row: u8) -> Option<&Swatch> {
-        let deck = self.deck();
-        self.deck_swatch_in(&deck, palette, row)
-    }
-
-    /// The palette an item's record uses, as far as the listed rows show; else the default palette.
-    pub fn palette_for_item(&self, item: u32) -> Option<&Palette> {
-        self.palette_owned_by_item(item).or_else(|| self.by_name(DEFAULT_PALETTE))
-    }
-
     /// The picker's organisation: the palette's rows grouped by colour family (`FAMILY_ORDER`, unknown families
     /// last), each group light to dark by OKLab lightness L with chroma and hue tiebreak so adjacent swatches
     /// blend cleanly like a paint deck. Row 0xff (`NOT_A_ROW`) and empty groups are left out.
@@ -412,11 +391,6 @@ impl PaletteTable {
     }
 }
 
-/// The value a Zone part stores for a palette row (`PartKind::Zone`: index in byte 0).
-pub fn zone_value(row: u8) -> [u8; 4] {
-    [row, 0, 0, 0xff]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,21 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn item_palette_and_snap() {
-        let (t, _) = PaletteTable::parse(TEXT);
-        assert_eq!(t.palette_for_item(0x6515cecd).unwrap().name, "ped_tint_generic_clean");
-        assert_eq!(t.palette_for_item(0x7fe398da).unwrap().name, "ped_tint_garment_vibrant");
-        assert_eq!(t.palette_for_item(0xdeadbeef).unwrap().name, DEFAULT_PALETTE, "no listed row: the default palette");
-        let p = t.by_hash(0x1a5e6fbf).unwrap();
-        assert_eq!(t.nearest(p, [250, 160, 160]).unwrap().row, 0x0a);
-        assert_eq!(t.nearest(p, [0, 0, 0]).unwrap().row, 0);
-        assert_eq!(t.resolve(0x1a5e6fbf, [250, 250, 250, 255], false), Some(Pick::Row { palette: 0x1a5e6fbf, row: 6, shown: [0xd7, 0xd7, 0xd7] }));
-        assert_eq!(t.resolve(0x1a5e6fbf, [1, 2, 3, 255], true), Some(Pick::Free([1, 2, 3, 255])));
-        assert_eq!(t.resolve(0x12345678, [1, 2, 3, 255], false), None);
-        assert_eq!(zone_value(0x39), [0x39, 0, 0, 0xff]);
-    }
-
-    #[test]
     fn family_order_natural_to_rainbow_hair_palette_and_strips_ff() {
         let sample = "\
 ped_tint_hair\t1e64f584\t00\tf9f9f9\t9fa0a0\tffffff\twhite\tWhite\t\n\
@@ -479,25 +438,6 @@ ped_tint_hair\t1e64f584\tff\t2b1d14\t100a06\t402e20\tbrown\tForbidden\t\n";
         assert_eq!(fams, ["black", "white", "brown", "red"]);
         // palette_owned_by_item returns None when item is not listed (baked items)
         assert!(t.palette_owned_by_item(0xf253ef95).is_none());
-    }
-
-    #[test]
-    fn deck_is_one_rainbow_section() {
-        let text = format!("{TEXT}\
-ped_tint_hair\t1e64f584\t00\tf9f9f9\t9fa0a0\tffffff\twhite\tWhite\t\n\
-ped_tint_hair\t1e64f584\t08\t4b3222\t20140d\t7c5842\tbrown\tBrown\t\n\
-ped_tint_hair\t1e64f584\t20\t202020\t101010\t404040\tblack\tBlack\t\n");
-        let (t, _) = PaletteTable::parse(&text);
-        let deck = t.deck();
-        // owner 12-12: no categories, one section
-        assert_eq!(deck.len(), 1);
-        assert_eq!(deck[0].0, DECK_LABEL);
-        let keys: Vec<_> = deck[0].1.iter().map(|s| deck_order(s.mid)).collect();
-        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "sorted by deck_order");
-        // greys (white first, black last among them) before any colour
-        let first_colour = keys.iter().position(|k| k.0 == 1).unwrap_or(keys.len());
-        assert!(keys[..first_colour].iter().all(|k| k.0 == 0) && keys[first_colour..].iter().all(|k| k.0 == 1));
-        assert_eq!(palette_title("ped_tint_garment_desaturated"), "Garment desaturated");
     }
 
     #[test]
@@ -523,13 +463,11 @@ ped_tint_hair\t1e64f584\t20\t202020\t101010\t404040\tblack\tBlack\t\n");
         assert_eq!(t.palettes().len(), 2, "@zones lines are not palettes");
     }
 
-    /// The menu file built from the owner's own data (local, absent on other machines): every offered palette has
-    /// 255 selectable rows (row 0xff stripped) and both the default garment palette and ped_tint_hair are there.
+    /// The shipped menu file: every offered palette has 255 selectable rows (row 0xff stripped) and both the default
+    /// garment palette and ped_tint_hair are there.
     #[test]
-    fn real_file_if_present() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../villain-wear-fur-palette.tsv");
-        let Ok(text) = std::fs::read_to_string(path) else { return };
-        let (t, bad) = PaletteTable::parse(&text);
+    fn the_shipped_file_parses() {
+        let (t, bad) = PaletteTable::parse(include_str!("../../../data/villain-wear-fur-palette.tsv"));
         assert!(bad.is_empty(), "{bad:?}");
         assert!(t.palettes().len() >= 6, "expected 5 garment/fur palettes + ped_tint_hair, got {}", t.palettes().len());
         assert!(t.palettes().iter().all(|p| p.rows.len() == 255 && !p.rows.iter().any(|r| r.row == NOT_A_ROW)));
@@ -570,12 +508,12 @@ ped_tint_hair\t1e64f584\t20\t202020\t101010\t404040\tblack\tBlack\t\n");
         let shown: Vec<(u32, u8)> = deck.iter().flat_map(|(_, v)| v.iter().map(|s| (s.palette, s.row))).collect();
         assert_eq!(shown, vec![(0x1a5e6fbf, 0), (0x0b0f5d5a, 1)], "near-same reds kept once, in the first palette");
         // deduped rows resolve canonically to the kept red swatch
-        let kept_clean = t.deck_swatch_for(0x0b0f5d5a, 0).expect("deduped clean red resolves");
+        let kept_clean = t.deck_swatch_in(&deck, 0x0b0f5d5a, 0).expect("deduped clean red resolves");
         assert_eq!((kept_clean.palette, kept_clean.row), (0x1a5e6fbf, 0));
-        let kept_hair = t.deck_swatch_for(0x1e64f584, 0).expect("deduped hair red resolves");
+        let kept_hair = t.deck_swatch_in(&deck, 0x1e64f584, 0).expect("deduped hair red resolves");
         assert_eq!((kept_hair.palette, kept_hair.row), (0x1a5e6fbf, 0));
-        let kept_blue = t.deck_swatch_for(0x0b0f5d5a, 1).expect("kept blue resolves to itself");
+        let kept_blue = t.deck_swatch_in(&deck, 0x0b0f5d5a, 1).expect("kept blue resolves to itself");
         assert_eq!((kept_blue.palette, kept_blue.row), (0x0b0f5d5a, 1));
-        assert!(t.deck_swatch_for(0x1a5e6fbf, NOT_A_ROW).is_none());
+        assert!(t.deck_swatch_in(&deck, 0x1a5e6fbf, NOT_A_ROW).is_none());
     }
 }

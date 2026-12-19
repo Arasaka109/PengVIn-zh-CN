@@ -20,10 +20,6 @@ pub struct BurstThrottle {
 }
 
 impl BurstThrottle {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Returns `true` and consumes 1 slot if another outfit request is allowed at `now_ms`.
     pub fn try_take(&mut self, now_ms: u64) -> bool {
         if self.window_start_ms == 0 || now_ms.saturating_sub(self.window_start_ms) >= WINDOW_MS {
@@ -35,14 +31,6 @@ impl BurstThrottle {
             true
         } else {
             false
-        }
-    }
-
-    pub fn remaining(&self, now_ms: u64) -> usize {
-        if self.window_start_ms == 0 || now_ms.saturating_sub(self.window_start_ms) >= WINDOW_MS {
-            MAX_BURST
-        } else {
-            MAX_BURST.saturating_sub(self.used_in_window)
         }
     }
 }
@@ -87,31 +75,11 @@ impl RegionCache {
         self.entries.push(r);
         Some(r)
     }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn burst_throttle_caps_to_three_per_250ms_window() {
-        let mut t = BurstThrottle::new();
-        assert_eq!(t.remaining(1000), 3);
-        assert!(t.try_take(1000));
-        assert!(t.try_take(1010));
-        assert!(t.try_take(1020));
-        assert!(!t.try_take(1030)); // 4th in same 250ms window blocked
-        assert_eq!(t.remaining(1200), 0);
-
-        // Next window (1250 ms) resets budget.
-        assert_eq!(t.remaining(1250), 3);
-        assert!(t.try_take(1250));
-        assert_eq!(t.remaining(1250), 2);
-    }
 
     #[test]
     fn prioritize_wants_puts_hover_first_and_dedups() {

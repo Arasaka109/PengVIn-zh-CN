@@ -5,51 +5,55 @@
 //! `keys_down`, `pointer`, `take_pointer_delta`, `client_size`) read local state
 //! without blocking on the compositor.
 
+use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use pengvin_probe::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use wayland_client::backend::protocol::{
+    wl_argument as WlArgument, wl_interface as WlInterface, wl_message as WlMessage,
+};
+use wayland_client::protocol::{
+    wl_compositor, wl_display, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_surface,
+};
+use wayland_protocols::wp::content_type::v1::client::{
+    wp_content_type_manager_v1, wp_content_type_v1,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::x11::Pointer;
 
 mod color;
 pub use color::Luminance;
 
-
 type WlDisplay = c_void;
 type WlEventQueue = c_void;
 type WlProxy = c_void;
 
-#[repr(C)]
-struct WlMessage {
-    name: *const c_char,
-    signature: *const c_char,
-    types: *const *const WlInterface,
-}
-
-#[repr(C)]
-struct WlInterface {
-    name: *const c_char,
-    version: c_int,
-    method_count: c_int,
-    methods: *const WlMessage,
-    event_count: c_int,
-    events: *const WlMessage,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-union WlArgument {
-    i: i32,
-    u: u32,
-    f: i32,
-    s: *const c_char,
-    o: *mut c_void,
-    n: u32,
-    h: i32,
+fn interface<P: wayland_client::Proxy>() -> &'static WlInterface {
+    P::interface().c_ptr.expect("Wayland C protocol descriptor")
 }
 
 type WlDispatcherFunc = unsafe extern "C" fn(
@@ -62,37 +66,6 @@ type WlDispatcherFunc = unsafe extern "C" fn(
 
 const WL_MARSHAL_FLAG_DESTROY: u32 = 1 << 0;
 
-const WL_DISPLAY_GET_REGISTRY: u32 = 1;
-const WL_REGISTRY_BIND: u32 = 0;
-const WL_COMPOSITOR_CREATE_SURFACE: u32 = 0;
-const WL_SURFACE_DESTROY: u32 = 0;
-const WL_SURFACE_COMMIT: u32 = 6;
-const WL_SEAT_GET_POINTER: u32 = 0;
-const WL_SEAT_GET_KEYBOARD: u32 = 1;
-const WL_SEAT_RELEASE: u32 = 3;
-const WL_KEYBOARD_RELEASE: u32 = 0;
-const WL_POINTER_SET_CURSOR: u32 = 0;
-const WL_POINTER_RELEASE: u32 = 1;
-const WL_OUTPUT_RELEASE: u32 = 0;
-
-const WL_SEAT_RELEASE_SINCE_VERSION: u32 = 5;
-const WL_KEYBOARD_RELEASE_SINCE_VERSION: u32 = 3;
-const WL_POINTER_RELEASE_SINCE_VERSION: u32 = 3;
-const WL_OUTPUT_RELEASE_SINCE_VERSION: u32 = 3;
-
-const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
-const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
-const WL_OUTPUT_MODE_CURRENT: u32 = 1;
-const WL_OUTPUT_NAME_SINCE_VERSION: u32 = 4;
-const WL_OUTPUT_GEOMETRY: u32 = 0;
-const WL_OUTPUT_MODE: u32 = 1;
-const WL_OUTPUT_SCALE: u32 = 3;
-const WL_OUTPUT_NAME: u32 = 4;
-const WL_SURFACE_ENTER: u32 = 0;
-const WL_SURFACE_LEAVE: u32 = 1;
-const WL_KEYBOARD_KEY_STATE_RELEASED: u32 = 0;
-const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
-
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
@@ -102,87 +75,7 @@ const BTN_FORWARD: u32 = 0x115;
 const BTN_BACK: u32 = 0x116;
 /// `wl_pointer.axis`'s vertical scroll, and how far one wheel notch scrolls where the compositor
 /// sends no `axis_discrete` (libinput's 15 degrees per notch).
-const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const SCROLL_PER_NOTCH: f64 = 15.0;
-
-const XDG_WM_BASE_DESTROY: u32 = 0;
-const XDG_WM_BASE_GET_XDG_SURFACE: u32 = 2;
-const XDG_WM_BASE_PONG: u32 = 3;
-const XDG_SURFACE_DESTROY: u32 = 0;
-const XDG_SURFACE_GET_TOPLEVEL: u32 = 1;
-const XDG_SURFACE_ACK_CONFIGURE: u32 = 4;
-const XDG_TOPLEVEL_DESTROY: u32 = 0;
-const XDG_TOPLEVEL_SET_TITLE: u32 = 2;
-const XDG_TOPLEVEL_SET_APP_ID: u32 = 3;
-const XDG_TOPLEVEL_SET_FULLSCREEN: u32 = 11;
-const XDG_TOPLEVEL_UNSET_FULLSCREEN: u32 = 12;
-
-const ZXDG_DECORATION_MANAGER_V1_DESTROY: u32 = 0;
-const ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION: u32 = 1;
-const ZXDG_TOPLEVEL_DECORATION_V1_DESTROY: u32 = 0;
-const ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE: u32 = 1;
-const ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE: u32 = 2;
-
-const ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY: u32 = 0;
-const ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER: u32 = 1;
-const ZWP_RELATIVE_POINTER_V1_DESTROY: u32 = 0;
-
-const ZWP_POINTER_CONSTRAINTS_V1_DESTROY: u32 = 0;
-const ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER: u32 = 1;
-const ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER: u32 = 2;
-const ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT: u32 = 2;
-const ZWP_LOCKED_POINTER_V1_DESTROY: u32 = 0;
-const ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT: u32 = 1;
-const ZWP_CONFINED_POINTER_V1_DESTROY: u32 = 0;
-
-const WP_CURSOR_SHAPE_MANAGER_V1_DESTROY: u32 = 0;
-const WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER: u32 = 1;
-const WP_CURSOR_SHAPE_DEVICE_V1_DESTROY: u32 = 0;
-const WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE: u32 = 1;
-const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT: u32 = 1;
-
-const WP_VIEWPORTER_DESTROY: u32 = 0;
-const WP_VIEWPORTER_GET_VIEWPORT: u32 = 1;
-const WP_VIEWPORT_DESTROY: u32 = 0;
-const WP_VIEWPORT_SET_DESTINATION: u32 = 2;
-
-const WP_FRACTIONAL_SCALE_MANAGER_V1_DESTROY: u32 = 0;
-const WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE: u32 = 1;
-const WP_FRACTIONAL_SCALE_V1_DESTROY: u32 = 0;
-const WP_FRACTIONAL_SCALE_V1_PREFERRED_SCALE: u32 = 0;
-
-const ZWP_IDLE_INHIBIT_MANAGER_V1_DESTROY: u32 = 0;
-const ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR: u32 = 1;
-const ZWP_IDLE_INHIBITOR_V1_DESTROY: u32 = 0;
-
-const WP_CONTENT_TYPE_MANAGER_V1_DESTROY: u32 = 0;
-const WP_CONTENT_TYPE_MANAGER_V1_GET_SURFACE_CONTENT_TYPE: u32 = 1;
-const WP_CONTENT_TYPE_V1_DESTROY: u32 = 0;
-const WP_CONTENT_TYPE_V1_SET_CONTENT_TYPE: u32 = 1;
-const WP_CONTENT_TYPE_V1_TYPE_GAME: u32 = 3;
-
-struct Protocols {
-    xdg_wm_base: *const WlInterface,
-    xdg_surface: *const WlInterface,
-    xdg_toplevel: *const WlInterface,
-    decoration_manager: *const WlInterface,
-    toplevel_decoration: *const WlInterface,
-    relative_pointer_manager: *const WlInterface,
-    relative_pointer: *const WlInterface,
-    pointer_constraints: *const WlInterface,
-    locked_pointer: *const WlInterface,
-    confined_pointer: *const WlInterface,
-    cursor_shape_manager: *const WlInterface,
-    cursor_shape_device: *const WlInterface,
-    idle_inhibit_manager: *const WlInterface,
-    idle_inhibitor: *const WlInterface,
-    viewporter: *const WlInterface,
-    viewport: *const WlInterface,
-    fractional_scale_manager: *const WlInterface,
-    fractional_scale: *const WlInterface,
-    content_type_manager: *const WlInterface,
-    content_type: *const WlInterface,
-}
 
 struct Wayland {
     display_connect: unsafe extern "C" fn(*const c_char) -> *mut WlDisplay,
@@ -214,15 +107,7 @@ struct Wayland {
         *mut WlArgument,
     ) -> *mut WlProxy,
 
-    wl_registry_interface: *const WlInterface,
-    wl_compositor_interface: *const WlInterface,
-    wl_surface_interface: *const WlInterface,
-    wl_seat_interface: *const WlInterface,
-    wl_keyboard_interface: *const WlInterface,
-    wl_pointer_interface: *const WlInterface,
     wl_output_interface: *const WlInterface,
-
-    protocols: Protocols,
 }
 
 // SAFETY: `Wayland` holds only immutable function pointers and `'static`
@@ -231,470 +116,59 @@ unsafe impl Send for Wayland {}
 // SAFETY: as above.
 unsafe impl Sync for Wayland {}
 
+impl Wayland {
+    unsafe fn bind(
+        &self,
+        registry: *mut WlProxy,
+        name: u32,
+        interface: *const WlInterface,
+        version: u32,
+    ) -> *mut WlProxy {
+        unsafe {
+            let mut args = [
+                WlArgument { u: name },
+                WlArgument {
+                    s: (*interface).name,
+                },
+                WlArgument { u: version },
+                WlArgument { o: ptr::null() },
+            ];
+            (self.proxy_marshal_array_flags)(
+                registry,
+                wl_registry::REQ_BIND_OPCODE.into(),
+                interface,
+                version,
+                0,
+                args.as_mut_ptr(),
+            )
+        }
+    }
+
+    unsafe fn send(
+        &self,
+        proxy: *mut WlProxy,
+        opcode: u16,
+        object: *const WlInterface,
+        args: &mut [WlArgument],
+    ) -> *mut WlProxy {
+        unsafe {
+            (self.proxy_marshal_array_flags)(
+                proxy,
+                opcode.into(),
+                object,
+                (self.proxy_get_version)(proxy),
+                0,
+                args.as_mut_ptr(),
+            )
+        }
+    }
+}
+
 const NOT_FOUND: &str = "libwayland-client.so.0 not found";
 
 fn wayland() -> Result<&'static Wayland, String> {
     static WL: OnceLock<Result<Wayland, String>> = OnceLock::new();
     WL.get_or_init(load).as_ref().map_err(Clone::clone)
-}
-
-fn leak_types(types: Vec<*const WlInterface>) -> *const *const WlInterface {
-    Box::leak(types.into_boxed_slice()).as_ptr()
-}
-
-fn leak_messages(msgs: Vec<WlMessage>) -> *const WlMessage {
-    Box::leak(msgs.into_boxed_slice()).as_ptr()
-}
-
-fn alloc_interface() -> *mut WlInterface {
-    Box::into_raw(Box::new(WlInterface {
-        name: ptr::null(),
-        version: 0,
-        method_count: 0,
-        methods: ptr::null(),
-        event_count: 0,
-        events: ptr::null(),
-    }))
-}
-
-fn build_protocols(
-    wl_surface: *const WlInterface,
-    wl_seat: *const WlInterface,
-    wl_pointer: *const WlInterface,
-    wl_output: *const WlInterface,
-    wl_region: *const WlInterface,
-) -> Protocols {
-    let nulls = leak_types(vec![ptr::null(); 8]);
-
-    let xdg_wm_base = alloc_interface();
-    let xdg_positioner = alloc_interface();
-    let xdg_surface = alloc_interface();
-    let xdg_toplevel = alloc_interface();
-    let xdg_popup = alloc_interface();
-    let decoration_manager = alloc_interface();
-    let toplevel_decoration = alloc_interface();
-    let relative_pointer_manager = alloc_interface();
-    let relative_pointer = alloc_interface();
-    let pointer_constraints = alloc_interface();
-    let locked_pointer = alloc_interface();
-    let confined_pointer = alloc_interface();
-    let cursor_shape_manager = alloc_interface();
-    let cursor_shape_device = alloc_interface();
-    let idle_inhibit_manager = alloc_interface();
-    let idle_inhibitor = alloc_interface();
-    let viewporter = alloc_interface();
-    let viewport = alloc_interface();
-    let fractional_scale_manager = alloc_interface();
-    let fractional_scale = alloc_interface();
-    let content_type_manager = alloc_interface();
-    let content_type = alloc_interface();
-
-    let msg = |name: &'static CStr, signature: &'static CStr, types: *const *const WlInterface| {
-        WlMessage {
-            name: name.as_ptr(),
-            signature: signature.as_ptr(),
-            types,
-        }
-    };
-
-    // SAFETY: each `alloc_interface()` pointer is uniquely owned here until
-    // published immutably in `Protocols`.
-    unsafe {
-        *xdg_positioner = WlInterface {
-            name: c"xdg_positioner".as_ptr(),
-            version: 1,
-            method_count: 7,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"set_size", c"ii", nulls),
-                msg(c"set_anchor_rect", c"iiii", nulls),
-                msg(c"set_anchor", c"u", nulls),
-                msg(c"set_gravity", c"u", nulls),
-                msg(c"set_constraint_adjustment", c"u", nulls),
-                msg(c"set_offset", c"ii", nulls),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-
-        *xdg_popup = WlInterface {
-            name: c"xdg_popup".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"grab", c"ou", leak_types(vec![wl_seat, ptr::null()])),
-            ]),
-            event_count: 2,
-            events: leak_messages(vec![
-                msg(c"configure", c"iiii", nulls),
-                msg(c"popup_done", c"", nulls),
-            ]),
-        };
-
-        *xdg_wm_base = WlInterface {
-            name: c"xdg_wm_base".as_ptr(),
-            version: 1,
-            method_count: 4,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"create_positioner",
-                    c"n",
-                    leak_types(vec![xdg_positioner.cast_const()]),
-                ),
-                msg(
-                    c"get_xdg_surface",
-                    c"no",
-                    leak_types(vec![xdg_surface.cast_const(), wl_surface]),
-                ),
-                msg(c"pong", c"u", nulls),
-            ]),
-            event_count: 1,
-            events: leak_messages(vec![msg(c"ping", c"u", nulls)]),
-        };
-
-        *xdg_surface = WlInterface {
-            name: c"xdg_surface".as_ptr(),
-            version: 1,
-            method_count: 5,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"get_toplevel",
-                    c"n",
-                    leak_types(vec![xdg_toplevel.cast_const()]),
-                ),
-                msg(
-                    c"get_popup",
-                    c"n?oo",
-                    leak_types(vec![
-                        xdg_popup.cast_const(),
-                        xdg_surface.cast_const(),
-                        xdg_positioner.cast_const(),
-                    ]),
-                ),
-                msg(c"set_window_geometry", c"iiii", nulls),
-                msg(c"ack_configure", c"u", nulls),
-            ]),
-            event_count: 1,
-            events: leak_messages(vec![msg(c"configure", c"u", nulls)]),
-        };
-
-        *xdg_toplevel = WlInterface {
-            name: c"xdg_toplevel".as_ptr(),
-            version: 1,
-            method_count: 14,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"set_parent",
-                    c"?o",
-                    leak_types(vec![xdg_toplevel.cast_const()]),
-                ),
-                msg(c"set_title", c"s", nulls),
-                msg(c"set_app_id", c"s", nulls),
-                msg(
-                    c"show_window_menu",
-                    c"ouii",
-                    leak_types(vec![wl_seat, ptr::null(), ptr::null(), ptr::null()]),
-                ),
-                msg(c"move", c"ou", leak_types(vec![wl_seat, ptr::null()])),
-                msg(
-                    c"resize",
-                    c"ouu",
-                    leak_types(vec![wl_seat, ptr::null(), ptr::null()]),
-                ),
-                msg(c"set_max_size", c"ii", nulls),
-                msg(c"set_min_size", c"ii", nulls),
-                msg(c"set_maximized", c"", nulls),
-                msg(c"unset_maximized", c"", nulls),
-                msg(c"set_fullscreen", c"?o", leak_types(vec![wl_output])),
-                msg(c"unset_fullscreen", c"", nulls),
-                msg(c"set_minimized", c"", nulls),
-            ]),
-            event_count: 2,
-            events: leak_messages(vec![
-                msg(c"configure", c"iia", nulls),
-                msg(c"close", c"", nulls),
-            ]),
-        };
-
-        *decoration_manager = WlInterface {
-            name: c"zxdg_decoration_manager_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"get_toplevel_decoration",
-                    c"no",
-                    leak_types(vec![
-                        toplevel_decoration.cast_const(),
-                        xdg_toplevel.cast_const(),
-                    ]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *toplevel_decoration = WlInterface {
-            name: c"zxdg_toplevel_decoration_v1".as_ptr(),
-            version: 1,
-            method_count: 3,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"set_mode", c"u", nulls),
-                msg(c"unset_mode", c"", nulls),
-            ]),
-            event_count: 1,
-            events: leak_messages(vec![msg(c"configure", c"u", nulls)]),
-        };
-
-        *relative_pointer_manager = WlInterface {
-            name: c"zwp_relative_pointer_manager_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"get_relative_pointer",
-                    c"no",
-                    leak_types(vec![relative_pointer.cast_const(), wl_pointer]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *relative_pointer = WlInterface {
-            name: c"zwp_relative_pointer_v1".as_ptr(),
-            version: 1,
-            method_count: 1,
-            methods: leak_messages(vec![msg(c"destroy", c"", nulls)]),
-            event_count: 1,
-            events: leak_messages(vec![msg(c"relative_motion", c"uuffff", nulls)]),
-        };
-
-        *confined_pointer = WlInterface {
-            name: c"zwp_confined_pointer_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"set_region", c"?o", leak_types(vec![wl_region])),
-            ]),
-            event_count: 2,
-            events: leak_messages(vec![
-                msg(c"confined", c"", nulls),
-                msg(c"unconfined", c"", nulls),
-            ]),
-        };
-        *pointer_constraints = WlInterface {
-            name: c"zwp_pointer_constraints_v1".as_ptr(),
-            version: 1,
-            method_count: 3,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"lock_pointer",
-                    c"noo?ou",
-                    leak_types(vec![
-                        locked_pointer.cast_const(),
-                        wl_surface,
-                        wl_pointer,
-                        wl_region,
-                        ptr::null(),
-                    ]),
-                ),
-                msg(
-                    c"confine_pointer",
-                    c"noo?ou",
-                    leak_types(vec![
-                        confined_pointer.cast_const(),
-                        wl_surface,
-                        wl_pointer,
-                        wl_region,
-                        ptr::null(),
-                    ]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *locked_pointer = WlInterface {
-            name: c"zwp_locked_pointer_v1".as_ptr(),
-            version: 1,
-            method_count: 3,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"set_cursor_position_hint", c"ff", nulls),
-                msg(c"set_region", c"?o", leak_types(vec![wl_region])),
-            ]),
-            event_count: 2,
-            events: leak_messages(vec![
-                msg(c"locked", c"", nulls),
-                msg(c"unlocked", c"", nulls),
-            ]),
-        };
-
-        *cursor_shape_manager = WlInterface {
-            name: c"wp_cursor_shape_manager_v1".as_ptr(),
-            version: 1,
-            method_count: 3,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"get_pointer",
-                    c"no",
-                    leak_types(vec![cursor_shape_device.cast_const(), wl_pointer]),
-                ),
-                msg(
-                    c"get_tablet_tool_v2",
-                    c"no",
-                    leak_types(vec![cursor_shape_device.cast_const(), ptr::null()]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *cursor_shape_device = WlInterface {
-            name: c"wp_cursor_shape_device_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"set_shape", c"uu", nulls),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-
-        *idle_inhibit_manager = WlInterface {
-            name: c"zwp_idle_inhibit_manager_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"create_inhibitor",
-                    c"no",
-                    leak_types(vec![idle_inhibitor.cast_const(), wl_surface]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *idle_inhibitor = WlInterface {
-            name: c"zwp_idle_inhibitor_v1".as_ptr(),
-            version: 1,
-            method_count: 1,
-            methods: leak_messages(vec![msg(c"destroy", c"", nulls)]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-
-        *viewporter = WlInterface {
-            name: c"wp_viewporter".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"get_viewport",
-                    c"no",
-                    leak_types(vec![viewport.cast_const(), wl_surface]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *viewport = WlInterface {
-            name: c"wp_viewport".as_ptr(),
-            version: 1,
-            method_count: 3,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"set_source", c"ffff", nulls),
-                msg(c"set_destination", c"ii", nulls),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-
-        *fractional_scale_manager = WlInterface {
-            name: c"wp_fractional_scale_manager_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"get_fractional_scale",
-                    c"no",
-                    leak_types(vec![fractional_scale.cast_const(), wl_surface]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *fractional_scale = WlInterface {
-            name: c"wp_fractional_scale_v1".as_ptr(),
-            version: 1,
-            method_count: 1,
-            methods: leak_messages(vec![msg(c"destroy", c"", nulls)]),
-            event_count: 1,
-            events: leak_messages(vec![msg(c"preferred_scale", c"u", nulls)]),
-        };
-
-        *content_type_manager = WlInterface {
-            name: c"wp_content_type_manager_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(
-                    c"get_surface_content_type",
-                    c"no",
-                    leak_types(vec![content_type.cast_const(), wl_surface]),
-                ),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-        *content_type = WlInterface {
-            name: c"wp_content_type_v1".as_ptr(),
-            version: 1,
-            method_count: 2,
-            methods: leak_messages(vec![
-                msg(c"destroy", c"", nulls),
-                msg(c"set_content_type", c"u", nulls),
-            ]),
-            event_count: 0,
-            events: ptr::null(),
-        };
-    }
-
-    Protocols {
-        xdg_wm_base: xdg_wm_base.cast_const(),
-        xdg_surface: xdg_surface.cast_const(),
-        xdg_toplevel: xdg_toplevel.cast_const(),
-        decoration_manager: decoration_manager.cast_const(),
-        toplevel_decoration: toplevel_decoration.cast_const(),
-        relative_pointer_manager: relative_pointer_manager.cast_const(),
-        relative_pointer: relative_pointer.cast_const(),
-        pointer_constraints: pointer_constraints.cast_const(),
-        locked_pointer: locked_pointer.cast_const(),
-        confined_pointer: confined_pointer.cast_const(),
-        cursor_shape_manager: cursor_shape_manager.cast_const(),
-        cursor_shape_device: cursor_shape_device.cast_const(),
-        idle_inhibit_manager: idle_inhibit_manager.cast_const(),
-        idle_inhibitor: idle_inhibitor.cast_const(),
-        viewporter: viewporter.cast_const(),
-        viewport: viewport.cast_const(),
-        fractional_scale_manager: fractional_scale_manager.cast_const(),
-        fractional_scale: fractional_scale.cast_const(),
-        content_type_manager: content_type_manager.cast_const(),
-        content_type: content_type.cast_const(),
-    }
 }
 
 fn load() -> Result<Wayland, String> {
@@ -727,22 +201,7 @@ fn load() -> Result<Wayland, String> {
         unsafe { std::mem::transmute_copy(&p) }
     }
 
-    let wl_registry_interface = sym(c"wl_registry_interface")?.cast::<WlInterface>();
-    let wl_compositor_interface = sym(c"wl_compositor_interface")?.cast::<WlInterface>();
-    let wl_surface_interface = sym(c"wl_surface_interface")?.cast::<WlInterface>();
-    let wl_seat_interface = sym(c"wl_seat_interface")?.cast::<WlInterface>();
-    let wl_keyboard_interface = sym(c"wl_keyboard_interface")?.cast::<WlInterface>();
-    let wl_pointer_interface = sym(c"wl_pointer_interface")?.cast::<WlInterface>();
     let wl_output_interface = sym(c"wl_output_interface")?.cast::<WlInterface>();
-    let wl_region_interface = sym(c"wl_region_interface")?.cast::<WlInterface>();
-
-    let protocols = build_protocols(
-        wl_surface_interface,
-        wl_seat_interface,
-        wl_pointer_interface,
-        wl_output_interface,
-        wl_region_interface,
-    );
 
     // SAFETY: each symbol is libwayland-client's function of that name,
     // verified against wayland-client-core.h.
@@ -767,14 +226,7 @@ fn load() -> Result<Wayland, String> {
             proxy_destroy: function(sym(c"wl_proxy_destroy")?),
             proxy_add_dispatcher: function(sym(c"wl_proxy_add_dispatcher")?),
             proxy_marshal_array_flags: function(sym(c"wl_proxy_marshal_array_flags")?),
-            wl_registry_interface,
-            wl_compositor_interface,
-            wl_surface_interface,
-            wl_seat_interface,
-            wl_keyboard_interface,
-            wl_pointer_interface,
             wl_output_interface,
-            protocols,
         })
     }
 }
@@ -965,7 +417,7 @@ impl WindowState {
     }
 
     fn on_output_mode(&mut self, id: usize, flags: u32, width: i32, height: i32) {
-        if flags & WL_OUTPUT_MODE_CURRENT == 0 || width <= 0 || height <= 0 {
+        if flags & wl_output::Mode::Current.bits() == 0 || width <= 0 || height <= 0 {
             return;
         }
         self.output_mut(id).mode = Some((width as u32, height as u32));
@@ -1004,7 +456,11 @@ impl WindowState {
     /// of them: the compositor places the window, and which output it takes is not known until the surface enters
     /// one.
     fn possible_outputs(&self, opens_fullscreen: bool) -> Vec<usize> {
-        match self.entered.or(self.named_output().filter(|_| opens_fullscreen).map(|o| o.id)) {
+        match self.entered.or(self
+            .named_output()
+            .filter(|_| opens_fullscreen)
+            .map(|o| o.id))
+        {
             Some(id) => vec![id],
             None => self.outputs.iter().map(|o| o.id).collect(),
         }
@@ -1066,13 +522,13 @@ impl WindowState {
     }
 
     fn screen_scale(&self) -> u32 {
-        self.screen_output()
-            .map_or(1, |o| o.scale.max(1) as u32)
+        self.screen_output().map_or(1, |o| o.scale.max(1) as u32)
     }
 
     fn windowed_scale(&self) -> u32 {
         if self.has_viewport && !self.fullscreen {
-            self.preferred_scale.unwrap_or_else(|| self.screen_scale() * 120)
+            self.preferred_scale
+                .unwrap_or_else(|| self.screen_scale() * 120)
         } else {
             120
         }
@@ -1132,11 +588,18 @@ impl WindowState {
             .map(|o| self.describe_output(o.id))
             .collect::<Vec<_>>()
             .join(", ");
-        let chosen = match (self.wanted_output.as_deref(), self.named_output(), self.screen_output()) {
+        let chosen = match (
+            self.wanted_output.as_deref(),
+            self.named_output(),
+            self.screen_output(),
+        ) {
             (Some(_), Some(o), _) => self.describe_output(o.id),
             (_, _, None) => "the compositor chooses (no outputs yet)".into(),
             (Some(wanted), None, Some(o)) => {
-                format!("{wanted} is not one of them: the first, {}", self.describe_output(o.id))
+                format!(
+                    "{wanted} is not one of them: the first, {}",
+                    self.describe_output(o.id)
+                )
             }
             (None, _, _) => "compositor chooses output (display.monitor not set)".into(),
         };
@@ -1196,7 +659,7 @@ impl WindowState {
     }
 
     fn on_keyboard_key(&mut self, evdev: u32, state: u32) {
-        if state == WL_KEYBOARD_KEY_STATE_RELEASED {
+        if state == wl_keyboard::KeyState::Released as u32 {
             self.keys_down.retain(|&k| k != evdev);
         } else if !self.keys_down.contains(&evdev) {
             self.keys_down.push(evdev);
@@ -1239,7 +702,7 @@ impl WindowState {
     }
 
     fn on_pointer_button(&mut self, button: u32, state: u32) {
-        let pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+        let pressed = state == wl_pointer::ButtonState::Pressed as u32;
         match button {
             BTN_LEFT => self.buttons[0] = pressed,
             BTN_RIGHT => self.buttons[1] = pressed,
@@ -1251,13 +714,13 @@ impl WindowState {
     }
 
     fn on_pointer_axis_discrete(&mut self, axis: u32, discrete: i32) {
-        if axis == WL_POINTER_AXIS_VERTICAL_SCROLL {
+        if axis == wl_pointer::Axis::VerticalScroll as u32 {
             self.frame_discrete = Some(self.frame_discrete.unwrap_or(0).saturating_add(discrete));
         }
     }
 
     fn on_pointer_axis(&mut self, axis: u32, value: i32, framed: bool) {
-        if axis == WL_POINTER_AXIS_VERTICAL_SCROLL {
+        if axis == wl_pointer::Axis::VerticalScroll as u32 {
             self.frame_distance += fixed_to_f64(value);
             // Pointers before version 5 have no frame event.
             if !framed {
@@ -1402,18 +865,29 @@ struct Inner {
     state: Mutex<WindowState>,
     configured_cv: Condvar,
     client_size_packed: AtomicU64,
-    pending_ops: Mutex<VecDeque<PendingOp>>,
-    event_loop_running: AtomicBool,
+    pending_ops: Mutex<Option<Vec<PendingOp>>>,
     wake_fd: c_int,
 }
 
 impl Inner {
+    fn state(&self) -> MutexGuard<'_, WindowState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn proxies(&self) -> MutexGuard<'_, Proxies> {
+        self.proxies.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Option<Vec<PendingOp>>> {
+        self.pending_ops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn pack_size(w: u32, h: u32) -> u64 {
         (u64::from(w) << 32) | u64::from(h)
     }
 
     fn fullscreen_output(&self) -> *mut WlProxy {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state();
         if state.wanted_output.is_none() {
             ptr::null_mut()
         } else {
@@ -1469,17 +943,14 @@ impl Inner {
         unsafe {
             if proxies.relative_pointer.is_null() && !proxies.relative_pointer_manager.is_null() {
                 let mut args = [
-                    WlArgument { o: ptr::null_mut() },
+                    WlArgument { o: ptr::null() },
                     WlArgument { o: proxies.pointer },
                 ];
-                let version = (self.wl.proxy_get_version)(proxies.relative_pointer_manager);
-                let rp = (self.wl.proxy_marshal_array_flags)(
+                let rp = self.wl.send(
                     proxies.relative_pointer_manager,
-                    ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER,
-                    self.wl.protocols.relative_pointer,
-                    version,
-                    0,
-                    args.as_mut_ptr(),
+                    zwp_relative_pointer_manager_v1::REQ_GET_RELATIVE_POINTER_OPCODE,
+                    interface::<zwp_relative_pointer_v1::ZwpRelativePointerV1>(),
+                    &mut args,
                 );
                 if !rp.is_null() {
                     (self.wl.proxy_add_dispatcher)(
@@ -1489,25 +960,19 @@ impl Inner {
                         self_ptr.cast_mut(),
                     );
                     proxies.relative_pointer = rp;
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .has_relative_pointer = true;
+                    self.state().has_relative_pointer = true;
                 }
             }
             if proxies.cursor_shape_device.is_null() && !proxies.cursor_shape_manager.is_null() {
                 let mut args = [
-                    WlArgument { o: ptr::null_mut() },
+                    WlArgument { o: ptr::null() },
                     WlArgument { o: proxies.pointer },
                 ];
-                let version = (self.wl.proxy_get_version)(proxies.cursor_shape_manager);
-                let dev = (self.wl.proxy_marshal_array_flags)(
+                let dev = self.wl.send(
                     proxies.cursor_shape_manager,
-                    WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER,
-                    self.wl.protocols.cursor_shape_device,
-                    version,
-                    0,
-                    args.as_mut_ptr(),
+                    wp_cursor_shape_manager_v1::REQ_GET_POINTER_OPCODE,
+                    interface::<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>(),
+                    &mut args,
                 );
                 if !dev.is_null() {
                     proxies.cursor_shape_device = dev;
@@ -1518,14 +983,14 @@ impl Inner {
 
     unsafe fn apply_cursor_visibility(&self, hidden: bool) {
         let (entered, serial) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state();
             (st.pointer_entered, st.pointer_enter_serial)
         };
         if !entered {
             return;
         }
         let (pointer, cursor_shape_device) = {
-            let p = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+            let p = self.proxies();
             (p.pointer, p.cursor_shape_device)
         };
         if pointer.is_null() {
@@ -1537,34 +1002,28 @@ impl Inner {
             if hidden {
                 let mut args = [
                     WlArgument { u: serial },
-                    WlArgument { o: ptr::null_mut() },
+                    WlArgument { o: ptr::null() },
                     WlArgument { i: 0 },
                     WlArgument { i: 0 },
                 ];
-                let version = (self.wl.proxy_get_version)(pointer);
-                (self.wl.proxy_marshal_array_flags)(
+                self.wl.send(
                     pointer,
-                    WL_POINTER_SET_CURSOR,
+                    wl_pointer::REQ_SET_CURSOR_OPCODE,
                     ptr::null(),
-                    version,
-                    0,
-                    args.as_mut_ptr(),
+                    &mut args,
                 );
             } else if !cursor_shape_device.is_null() {
                 let mut args = [
                     WlArgument { u: serial },
                     WlArgument {
-                        u: WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+                        u: wp_cursor_shape_device_v1::Shape::Default as u32,
                     },
                 ];
-                let version = (self.wl.proxy_get_version)(cursor_shape_device);
-                (self.wl.proxy_marshal_array_flags)(
+                self.wl.send(
                     cursor_shape_device,
-                    WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE,
+                    wp_cursor_shape_device_v1::REQ_SET_SHAPE_OPCODE,
                     ptr::null(),
-                    version,
-                    0,
-                    args.as_mut_ptr(),
+                    &mut args,
                 );
             }
         }
@@ -1574,21 +1033,18 @@ impl Inner {
     /// surface's next commit (the next present), so a release must come after one. Nothing
     /// without a lock.
     unsafe fn apply_cursor_hint(&self, x: i32, y: i32) {
-        let proxies = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+        let proxies = self.proxies();
         if proxies.locked_pointer.is_null() {
             return;
         }
         let mut args = [WlArgument { f: x }, WlArgument { f: y }];
         // SAFETY: the lock proxy is owned by this (the event) thread.
         unsafe {
-            let version = (self.wl.proxy_get_version)(proxies.locked_pointer);
-            (self.wl.proxy_marshal_array_flags)(
+            self.wl.send(
                 proxies.locked_pointer,
-                ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
+                zwp_locked_pointer_v1::REQ_SET_CURSOR_POSITION_HINT_OPCODE,
                 ptr::null(),
-                version,
-                0,
-                args.as_mut_ptr(),
+                &mut args,
             );
         }
     }
@@ -1599,11 +1055,14 @@ impl Inner {
         let self_ptr = ptr::from_ref(self).cast::<c_void>();
         // SAFETY: proxies are mutated only on the event thread.
         unsafe {
-            let mut proxies = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+            let mut proxies = self.proxies();
             if confined {
                 if !proxies.locked_pointer.is_null() {
                     let lp = std::mem::replace(&mut proxies.locked_pointer, ptr::null_mut());
-                    self.destroy_proxy(lp, Some((ZWP_LOCKED_POINTER_V1_DESTROY, 1)));
+                    self.destroy_proxy(
+                        lp,
+                        Some((zwp_locked_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
+                    );
                 }
                 if proxies.confined_pointer.is_null()
                     && !proxies.pointer_constraints.is_null()
@@ -1611,22 +1070,19 @@ impl Inner {
                     && !proxies.pointer.is_null()
                 {
                     let mut args = [
-                        WlArgument { o: ptr::null_mut() },
+                        WlArgument { o: ptr::null() },
                         WlArgument { o: proxies.surface },
                         WlArgument { o: proxies.pointer },
-                        WlArgument { o: ptr::null_mut() },
+                        WlArgument { o: ptr::null() },
                         WlArgument {
-                            u: ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT,
+                            u: zwp_pointer_constraints_v1::Lifetime::Persistent as u32,
                         },
                     ];
-                    let version = (self.wl.proxy_get_version)(proxies.pointer_constraints);
-                    let cp = (self.wl.proxy_marshal_array_flags)(
+                    let cp = self.wl.send(
                         proxies.pointer_constraints,
-                        ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER,
-                        self.wl.protocols.confined_pointer,
-                        version,
-                        0,
-                        args.as_mut_ptr(),
+                        zwp_pointer_constraints_v1::REQ_CONFINE_POINTER_OPCODE,
+                        interface::<zwp_confined_pointer_v1::ZwpConfinedPointerV1>(),
+                        &mut args,
                     );
                     if !cp.is_null() {
                         (self.wl.proxy_add_dispatcher)(
@@ -1642,7 +1098,10 @@ impl Inner {
                 self.apply_cursor_visibility(false);
             } else if !proxies.confined_pointer.is_null() {
                 let cp = std::mem::replace(&mut proxies.confined_pointer, ptr::null_mut());
-                self.destroy_proxy(cp, Some((ZWP_CONFINED_POINTER_V1_DESTROY, 1)));
+                self.destroy_proxy(
+                    cp,
+                    Some((zwp_confined_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
+                );
             }
         }
     }
@@ -1652,10 +1111,13 @@ impl Inner {
         let self_ptr = ptr::from_ref(self).cast::<c_void>();
         // SAFETY: proxies are mutated only on the event thread.
         unsafe {
-            let mut proxies = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+            let mut proxies = self.proxies();
             if locked && !proxies.confined_pointer.is_null() {
                 let cp = std::mem::replace(&mut proxies.confined_pointer, ptr::null_mut());
-                self.destroy_proxy(cp, Some((ZWP_CONFINED_POINTER_V1_DESTROY, 1)));
+                self.destroy_proxy(
+                    cp,
+                    Some((zwp_confined_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
+                );
             }
             if locked {
                 if proxies.locked_pointer.is_null()
@@ -1664,22 +1126,19 @@ impl Inner {
                     && !proxies.pointer.is_null()
                 {
                     let mut args = [
-                        WlArgument { o: ptr::null_mut() },
+                        WlArgument { o: ptr::null() },
                         WlArgument { o: proxies.surface },
                         WlArgument { o: proxies.pointer },
-                        WlArgument { o: ptr::null_mut() },
+                        WlArgument { o: ptr::null() },
                         WlArgument {
-                            u: ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT,
+                            u: zwp_pointer_constraints_v1::Lifetime::Persistent as u32,
                         },
                     ];
-                    let version = (self.wl.proxy_get_version)(proxies.pointer_constraints);
-                    let lp = (self.wl.proxy_marshal_array_flags)(
+                    let lp = self.wl.send(
                         proxies.pointer_constraints,
-                        ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
-                        self.wl.protocols.locked_pointer,
-                        version,
-                        0,
-                        args.as_mut_ptr(),
+                        zwp_pointer_constraints_v1::REQ_LOCK_POINTER_OPCODE,
+                        interface::<zwp_locked_pointer_v1::ZwpLockedPointerV1>(),
+                        &mut args,
                     );
                     if !lp.is_null() {
                         (self.wl.proxy_add_dispatcher)(
@@ -1693,7 +1152,10 @@ impl Inner {
                 }
             } else if !proxies.locked_pointer.is_null() {
                 let lp = std::mem::replace(&mut proxies.locked_pointer, ptr::null_mut());
-                self.destroy_proxy(lp, Some((ZWP_LOCKED_POINTER_V1_DESTROY, 1)));
+                self.destroy_proxy(
+                    lp,
+                    Some((zwp_locked_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
+                );
             }
             drop(proxies);
             self.apply_cursor_visibility(locked);
@@ -1703,27 +1165,23 @@ impl Inner {
     /// # Safety
     /// On the event thread (or the standalone map), with the viewport live.
     unsafe fn commit_configure(&self) {
-        let (w, h, destination) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let destination = {
+            let mut state = self.state();
             let (w, h) = state.on_surface_configure();
+            self.store_client_size(w, h);
             self.configured_cv.notify_all();
-            (w, h, state.take_destination_change())
+            state.take_destination_change()
         };
         if let Some(destination) = destination {
             // SAFETY: the caller's.
             unsafe { self.set_destination(destination) };
         }
-        self.store_client_size(w, h);
     }
 
     /// Sets the surface's `wp_viewport` destination, or unsets it (-1, -1): the compositor scales
     /// the client-size buffer to it from the next commit (the next present).
     unsafe fn set_destination(&self, destination: Option<(u32, u32)>) {
-        let viewport = self
-            .proxies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .viewport;
+        let viewport = self.proxies().viewport;
         if viewport.is_null() {
             return;
         }
@@ -1731,13 +1189,11 @@ impl Inner {
         // SAFETY: `viewport` is a live `wp_viewport`.
         unsafe {
             let mut args = [WlArgument { i: w }, WlArgument { i: h }];
-            (self.wl.proxy_marshal_array_flags)(
+            self.wl.send(
                 viewport,
-                WP_VIEWPORT_SET_DESTINATION,
+                wp_viewport::REQ_SET_DESTINATION_OPCODE,
                 ptr::null(),
-                (self.wl.proxy_get_version)(viewport),
-                0,
-                args.as_mut_ptr(),
+                &mut args,
             );
         }
         tracing::info!(
@@ -1747,50 +1203,46 @@ impl Inner {
     }
 
     unsafe fn apply_fullscreen(&self, fullscreen: bool) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).fullscreen = fullscreen;
-        let toplevel = self
-            .proxies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .xdg_toplevel;
+        self.state().fullscreen = fullscreen;
+        let toplevel = self.proxies().xdg_toplevel;
         if toplevel.is_null() {
             return;
         }
         // SAFETY: `toplevel` is a live `xdg_toplevel` on the event thread.
         unsafe {
-            let version = (self.wl.proxy_get_version)(toplevel);
             if fullscreen {
                 let mut args = [WlArgument {
                     o: self.fullscreen_output(),
                 }];
-                (self.wl.proxy_marshal_array_flags)(
+                self.wl.send(
                     toplevel,
-                    XDG_TOPLEVEL_SET_FULLSCREEN,
+                    xdg_toplevel::REQ_SET_FULLSCREEN_OPCODE,
                     ptr::null(),
-                    version,
-                    0,
-                    args.as_mut_ptr(),
+                    &mut args,
                 );
             } else {
-                (self.wl.proxy_marshal_array_flags)(
+                self.wl.send(
                     toplevel,
-                    XDG_TOPLEVEL_UNSET_FULLSCREEN,
+                    xdg_toplevel::REQ_UNSET_FULLSCREEN_OPCODE,
                     ptr::null(),
-                    version,
-                    0,
-                    ptr::null_mut(),
+                    &mut [],
                 );
             }
         }
     }
 
     unsafe fn apply_idle_inhibit(&self, active: bool) {
-        let mut proxies = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut proxies = self.proxies();
         if !active {
             let inhibitor = std::mem::replace(&mut proxies.idle_inhibitor, ptr::null_mut());
             if !inhibitor.is_null() {
                 // SAFETY: the inhibitor was created here and lives on this thread.
-                unsafe { self.destroy_proxy(inhibitor, Some((ZWP_IDLE_INHIBITOR_V1_DESTROY, 1))) };
+                unsafe {
+                    self.destroy_proxy(
+                        inhibitor,
+                        Some((zwp_idle_inhibitor_v1::REQ_DESTROY_OPCODE as u32, 1)),
+                    )
+                };
                 tracing::info!("display stays on: released (idle inhibitor destroyed)");
             }
             return;
@@ -1804,17 +1256,14 @@ impl Inner {
         // SAFETY: the manager and the title's surface are live proxies here.
         unsafe {
             let mut args = [
-                WlArgument { o: ptr::null_mut() },
+                WlArgument { o: ptr::null() },
                 WlArgument { o: proxies.surface },
             ];
-            let version = (self.wl.proxy_get_version)(proxies.idle_inhibit_manager);
-            let inhibitor = (self.wl.proxy_marshal_array_flags)(
+            let inhibitor = self.wl.send(
                 proxies.idle_inhibit_manager,
-                ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR,
-                self.wl.protocols.idle_inhibitor,
-                version,
-                0,
-                args.as_mut_ptr(),
+                zwp_idle_inhibit_manager_v1::REQ_CREATE_INHIBITOR_OPCODE,
+                interface::<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>(),
+                &mut args,
             );
             if !inhibitor.is_null() {
                 proxies.idle_inhibitor = inhibitor;
@@ -1824,72 +1273,31 @@ impl Inner {
     }
 
     unsafe fn commit_surface(&self) {
-        let surface = self
-            .proxies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .surface;
+        let surface = self.proxies().surface;
         if surface.is_null() {
             return;
         }
         // SAFETY: `surface` is a live `wl_surface`.
         unsafe {
-            let version = (self.wl.proxy_get_version)(surface);
-            (self.wl.proxy_marshal_array_flags)(
-                surface,
-                WL_SURFACE_COMMIT,
-                ptr::null(),
-                version,
-                0,
-                ptr::null_mut(),
-            );
+            self.wl
+                .send(surface, wl_surface::REQ_COMMIT_OPCODE, ptr::null(), &mut []);
         }
     }
 
-    fn process_pending_ops(&self) {
-        let ops: Vec<PendingOp> = self
-            .pending_ops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        for op in ops {
+    fn apply(&self, op: PendingOp) {
+        unsafe {
             match op {
-                PendingOp::Map => {
-                    // SAFETY: runs on the event thread owning the proxies.
-                    unsafe { self.commit_surface() };
-                }
-                PendingOp::HideCursor(hidden) => {
-                    // SAFETY: runs on the event thread owning the proxies.
-                    unsafe { self.apply_cursor_visibility(hidden) };
-                }
-                PendingOp::SetPointerLocked(locked) => {
-                    // SAFETY: runs on the event thread owning the proxies.
-                    unsafe { self.apply_pointer_lock(locked) };
-                }
-                PendingOp::CursorHint(x, y) => {
-                    // SAFETY: runs on the event thread owning the proxies.
-                    unsafe { self.apply_cursor_hint(x, y) };
-                }
-                PendingOp::SetPointerConfined(confined) => {
-                    // SAFETY: runs on the event thread owning the proxies.
-                    unsafe { self.apply_pointer_confine(confined) };
-                }
-                PendingOp::SetFullscreen(fullscreen) => {
-                    // SAFETY: runs on the event thread owning the proxies.
-                    unsafe { self.apply_fullscreen(fullscreen) };
-                }
-                PendingOp::RequestClose => {
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .on_toplevel_close();
-                }
+                PendingOp::Map => self.commit_surface(),
+                PendingOp::HideCursor(hidden) => self.apply_cursor_visibility(hidden),
+                PendingOp::SetPointerLocked(locked) => self.apply_pointer_lock(locked),
+                PendingOp::CursorHint(x, y) => self.apply_cursor_hint(x, y),
+                PendingOp::SetPointerConfined(confined) => self.apply_pointer_confine(confined),
+                PendingOp::SetFullscreen(fullscreen) => self.apply_fullscreen(fullscreen),
+                PendingOp::RequestClose => self.state().on_toplevel_close(),
             }
         }
     }
 }
-
 
 unsafe fn inner_from_data<'a>(user_data: *const c_void) -> &'a Inner {
     // SAFETY: `dispatcher_data` is always `&Inner` pinned inside `Display`.
@@ -1903,7 +1311,7 @@ unsafe extern "C" fn dispatch_registry(
     _msg: *const WlMessage,
     args: *mut WlArgument,
 ) -> c_int {
-    if opcode != 0 {
+    if opcode != wl_registry::EVT_GLOBAL_OPCODE as u32 {
         return 0;
     }
     let inner = unsafe { inner_from_data(user_data) };
@@ -1914,36 +1322,16 @@ unsafe extern "C" fn dispatch_registry(
     let iface = unsafe { CStr::from_ptr(iface_ptr) }.to_bytes();
     let wl = inner.wl;
 
-    let bind = |interface: *const WlInterface, bind_version: u32| -> *mut WlProxy {
-        // SAFETY: `target` is the live `wl_registry`; `interface` is `'static`.
-        unsafe {
-            let mut bind_args = [
-                WlArgument { u: name },
-                WlArgument {
-                    s: (*interface).name,
-                },
-                WlArgument { u: bind_version },
-                WlArgument { o: ptr::null_mut() },
-            ];
-            (wl.proxy_marshal_array_flags)(
-                target,
-                WL_REGISTRY_BIND,
-                interface,
-                bind_version,
-                0,
-                bind_args.as_mut_ptr(),
-            )
-        }
-    };
-
-    let mut proxies = inner.proxies.lock().unwrap_or_else(|e| e.into_inner());
+    let bind = |interface, version| unsafe { wl.bind(target, name, interface, version) };
+    let mut proxies = inner.proxies();
     unsafe {
         match iface {
             b"wl_compositor" if proxies.compositor.is_null() => {
-                proxies.compositor = bind(wl.wl_compositor_interface, version.min(4));
+                proxies.compositor =
+                    bind(interface::<wl_compositor::WlCompositor>(), version.min(4));
             }
             b"xdg_wm_base" if proxies.xdg_wm_base.is_null() => {
-                let p = bind(wl.protocols.xdg_wm_base, version.min(1));
+                let p = bind(interface::<xdg_wm_base::XdgWmBase>(), version.min(1));
                 if !p.is_null() {
                     (wl.proxy_add_dispatcher)(
                         p,
@@ -1955,39 +1343,55 @@ unsafe extern "C" fn dispatch_registry(
                 }
             }
             b"zxdg_decoration_manager_v1" if proxies.decoration_manager.is_null() => {
-                proxies.decoration_manager = bind(wl.protocols.decoration_manager, version.min(1));
+                proxies.decoration_manager = bind(
+                    interface::<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>(),
+                    version.min(1),
+                );
             }
             b"zwp_relative_pointer_manager_v1" if proxies.relative_pointer_manager.is_null() => {
-                proxies.relative_pointer_manager =
-                    bind(wl.protocols.relative_pointer_manager, version.min(1));
+                proxies.relative_pointer_manager = bind(
+                    interface::<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>(),
+                    version.min(1),
+                );
                 inner.attach_pointer_extensions(&mut proxies);
             }
             b"zwp_pointer_constraints_v1" if proxies.pointer_constraints.is_null() => {
-                proxies.pointer_constraints =
-                    bind(wl.protocols.pointer_constraints, version.min(1));
+                proxies.pointer_constraints = bind(
+                    interface::<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>(),
+                    version.min(1),
+                );
             }
             b"wp_cursor_shape_manager_v1" if proxies.cursor_shape_manager.is_null() => {
-                proxies.cursor_shape_manager =
-                    bind(wl.protocols.cursor_shape_manager, version.min(1));
+                proxies.cursor_shape_manager = bind(
+                    interface::<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>(),
+                    version.min(1),
+                );
                 inner.attach_pointer_extensions(&mut proxies);
             }
             b"zwp_idle_inhibit_manager_v1" if proxies.idle_inhibit_manager.is_null() => {
-                proxies.idle_inhibit_manager =
-                    bind(wl.protocols.idle_inhibit_manager, version.min(1));
+                proxies.idle_inhibit_manager = bind(
+                    interface::<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1>(),
+                    version.min(1),
+                );
             }
             b"wp_viewporter" if proxies.viewporter.is_null() => {
-                proxies.viewporter = bind(wl.protocols.viewporter, version.min(1));
+                proxies.viewporter =
+                    bind(interface::<wp_viewporter::WpViewporter>(), version.min(1));
             }
             b"wp_fractional_scale_manager_v1" if proxies.fractional_scale_manager.is_null() => {
-                proxies.fractional_scale_manager =
-                    bind(wl.protocols.fractional_scale_manager, version.min(1));
+                proxies.fractional_scale_manager = bind(
+                    interface::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>(),
+                    version.min(1),
+                );
             }
             b"wp_content_type_manager_v1" if proxies.content_type_manager.is_null() => {
-                proxies.content_type_manager =
-                    bind(wl.protocols.content_type_manager, version.min(1));
+                proxies.content_type_manager = bind(
+                    interface::<wp_content_type_manager_v1::WpContentTypeManagerV1>(),
+                    version.min(1),
+                );
             }
             b"wl_seat" if proxies.seat.is_null() => {
-                let p = bind(wl.wl_seat_interface, version.min(5));
+                let p = bind(interface::<wl_seat::WlSeat>(), version.min(5));
                 if !p.is_null() {
                     (wl.proxy_add_dispatcher)(p, dispatch_seat, user_data, user_data.cast_mut());
                     proxies.seat = p;
@@ -1997,7 +1401,7 @@ unsafe extern "C" fn dispatch_registry(
                 let known = (*wl.wl_output_interface).version.max(1) as u32;
                 let p = bind(
                     wl.wl_output_interface,
-                    version.min(WL_OUTPUT_NAME_SINCE_VERSION).min(known),
+                    version.min(wl_output::EVT_NAME_SINCE).min(known),
                 );
                 if !p.is_null() {
                     (wl.proxy_add_dispatcher)(p, dispatch_output, user_data, user_data.cast_mut());
@@ -2019,16 +1423,16 @@ unsafe extern "C" fn dispatch_output(
 ) -> c_int {
     let inner = unsafe { inner_from_data(user_data) };
     let id = target as usize;
-    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = inner.state();
     // SAFETY: libwayland-client passes the event's arguments as the protocol types them.
     unsafe {
-        match opcode {
-            WL_OUTPUT_GEOMETRY => state.on_output_geometry(id, (*args.add(7)).i),
-            WL_OUTPUT_MODE => {
+        match opcode as u16 {
+            wl_output::EVT_GEOMETRY_OPCODE => state.on_output_geometry(id, (*args.add(7)).i),
+            wl_output::EVT_MODE_OPCODE => {
                 state.on_output_mode(id, (*args).u, (*args.add(1)).i, (*args.add(2)).i);
             }
-            WL_OUTPUT_SCALE => state.on_output_scale(id, (*args).i),
-            WL_OUTPUT_NAME if !(*args).s.is_null() => {
+            wl_output::EVT_SCALE_OPCODE => state.on_output_scale(id, (*args).i),
+            wl_output::EVT_NAME_OPCODE if !(*args).s.is_null() => {
                 let name = CStr::from_ptr((*args).s).to_string_lossy().into_owned();
                 state.on_output_name(id, name);
             }
@@ -2045,13 +1449,13 @@ unsafe extern "C" fn dispatch_fractional_scale(
     _msg: *const WlMessage,
     args: *mut WlArgument,
 ) -> c_int {
-    if opcode != WP_FRACTIONAL_SCALE_V1_PREFERRED_SCALE {
+    if opcode != wp_fractional_scale_v1::EVT_PREFERRED_SCALE_OPCODE as u32 {
         return 0;
     }
     let inner = unsafe { inner_from_data(user_data) };
     let scale = unsafe { (*args).u };
     let changed = {
-        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = inner.state();
         if state.preferred_scale == Some(scale) {
             return 0;
         }
@@ -2089,9 +1493,9 @@ unsafe extern "C" fn dispatch_surface(
         return 0;
     }
     let changed = {
-        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        match opcode {
-            WL_SURFACE_ENTER => state.on_surface_enter(output).then(|| {
+        let mut state = inner.state();
+        match opcode as u16 {
+            wl_surface::EVT_ENTER_OPCODE => state.on_surface_enter(output).then(|| {
                 let size = (state.client_width, state.client_height);
                 (
                     size,
@@ -2099,7 +1503,7 @@ unsafe extern "C" fn dispatch_surface(
                     state.describe_output(output),
                 )
             }),
-            WL_SURFACE_LEAVE => {
+            wl_surface::EVT_LEAVE_OPCODE => {
                 state.on_surface_leave(output);
                 None
             }
@@ -2128,7 +1532,7 @@ unsafe extern "C" fn dispatch_xdg_wm_base(
     _msg: *const WlMessage,
     args: *mut WlArgument,
 ) -> c_int {
-    if opcode != 0 {
+    if opcode != xdg_wm_base::EVT_PING_OPCODE as u32 {
         return 0;
     }
     let inner = unsafe { inner_from_data(user_data) };
@@ -2136,14 +1540,11 @@ unsafe extern "C" fn dispatch_xdg_wm_base(
     // SAFETY: respond immediately with `pong(serial)` on the live xdg_wm_base.
     unsafe {
         let mut pong_args = [WlArgument { u: serial }];
-        let version = (inner.wl.proxy_get_version)(target);
-        (inner.wl.proxy_marshal_array_flags)(
+        inner.wl.send(
             target,
-            XDG_WM_BASE_PONG,
+            xdg_wm_base::REQ_PONG_OPCODE,
             ptr::null(),
-            version,
-            0,
-            pong_args.as_mut_ptr(),
+            &mut pong_args,
         );
     }
     0
@@ -2156,7 +1557,7 @@ unsafe extern "C" fn dispatch_xdg_surface(
     _msg: *const WlMessage,
     args: *mut WlArgument,
 ) -> c_int {
-    if opcode != 0 {
+    if opcode != xdg_surface::EVT_CONFIGURE_OPCODE as u32 {
         return 0;
     }
     let inner = unsafe { inner_from_data(user_data) };
@@ -2164,14 +1565,11 @@ unsafe extern "C" fn dispatch_xdg_surface(
     // SAFETY: `target` is the live `xdg_surface`.
     unsafe {
         let mut ack_args = [WlArgument { u: serial }];
-        let version = (inner.wl.proxy_get_version)(target);
-        (inner.wl.proxy_marshal_array_flags)(
+        inner.wl.send(
             target,
-            XDG_SURFACE_ACK_CONFIGURE,
+            xdg_surface::REQ_ACK_CONFIGURE_OPCODE,
             ptr::null(),
-            version,
-            0,
-            ack_args.as_mut_ptr(),
+            &mut ack_args,
         );
     }
     // SAFETY: on the event thread (or the standalone map), the viewport live.
@@ -2187,21 +1585,13 @@ unsafe extern "C" fn dispatch_xdg_toplevel(
     args: *mut WlArgument,
 ) -> c_int {
     let inner = unsafe { inner_from_data(user_data) };
-    match opcode {
-        0 => {
+    match opcode as u16 {
+        xdg_toplevel::EVT_CONFIGURE_OPCODE => {
             let (w, h) = unsafe { ((*args).i, (*args.add(1)).i) };
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_toplevel_configure(w, h);
+            inner.state().on_toplevel_configure(w, h);
         }
-        1 => {
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_toplevel_close();
+        xdg_toplevel::EVT_CLOSE_OPCODE => {
+            inner.state().on_toplevel_close();
         }
         _ => {}
     }
@@ -2215,26 +1605,23 @@ unsafe extern "C" fn dispatch_seat(
     _msg: *const WlMessage,
     args: *mut WlArgument,
 ) -> c_int {
-    if opcode != 0 {
+    if opcode != wl_seat::EVT_CAPABILITIES_OPCODE as u32 {
         return 0;
     }
     let inner = unsafe { inner_from_data(user_data) };
     let caps = unsafe { (*args).u };
     let wl = inner.wl;
-    let mut proxies = inner.proxies.lock().unwrap_or_else(|e| e.into_inner());
+    let mut proxies = inner.proxies();
 
     unsafe {
-        let seat_version = (wl.proxy_get_version)(target);
-        if caps & WL_SEAT_CAPABILITY_KEYBOARD != 0 {
+        if caps & wl_seat::Capability::Keyboard.bits() != 0 {
             if proxies.keyboard.is_null() {
-                let mut a = [WlArgument { o: ptr::null_mut() }];
-                let kb = (wl.proxy_marshal_array_flags)(
+                let mut a = [WlArgument { o: ptr::null() }];
+                let kb = wl.send(
                     target,
-                    WL_SEAT_GET_KEYBOARD,
-                    wl.wl_keyboard_interface,
-                    seat_version,
-                    0,
-                    a.as_mut_ptr(),
+                    wl_seat::REQ_GET_KEYBOARD_OPCODE,
+                    interface::<wl_keyboard::WlKeyboard>(),
+                    &mut a,
                 );
                 if !kb.is_null() {
                     (wl.proxy_add_dispatcher)(
@@ -2250,25 +1637,22 @@ unsafe extern "C" fn dispatch_seat(
             let kb = std::mem::replace(&mut proxies.keyboard, ptr::null_mut());
             inner.destroy_proxy(
                 kb,
-                Some((WL_KEYBOARD_RELEASE, WL_KEYBOARD_RELEASE_SINCE_VERSION)),
+                Some((
+                    wl_keyboard::REQ_RELEASE_OPCODE as u32,
+                    wl_keyboard::REQ_RELEASE_SINCE,
+                )),
             );
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_keyboard_leave();
+            inner.state().on_keyboard_leave();
         }
 
-        if caps & WL_SEAT_CAPABILITY_POINTER != 0 {
+        if caps & wl_seat::Capability::Pointer.bits() != 0 {
             if proxies.pointer.is_null() {
-                let mut a = [WlArgument { o: ptr::null_mut() }];
-                let ptr_proxy = (wl.proxy_marshal_array_flags)(
+                let mut a = [WlArgument { o: ptr::null() }];
+                let ptr_proxy = wl.send(
                     target,
-                    WL_SEAT_GET_POINTER,
-                    wl.wl_pointer_interface,
-                    seat_version,
-                    0,
-                    a.as_mut_ptr(),
+                    wl_seat::REQ_GET_POINTER_OPCODE,
+                    interface::<wl_pointer::WlPointer>(),
+                    &mut a,
                 );
                 if !ptr_proxy.is_null() {
                     (wl.proxy_add_dispatcher)(
@@ -2283,19 +1667,34 @@ unsafe extern "C" fn dispatch_seat(
             }
         } else if !proxies.pointer.is_null() {
             let lp = std::mem::replace(&mut proxies.locked_pointer, ptr::null_mut());
-            inner.destroy_proxy(lp, Some((ZWP_LOCKED_POINTER_V1_DESTROY, 1)));
+            inner.destroy_proxy(
+                lp,
+                Some((zwp_locked_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
+            );
             let cp = std::mem::replace(&mut proxies.confined_pointer, ptr::null_mut());
-            inner.destroy_proxy(cp, Some((ZWP_CONFINED_POINTER_V1_DESTROY, 1)));
+            inner.destroy_proxy(
+                cp,
+                Some((zwp_confined_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
+            );
             let csd = std::mem::replace(&mut proxies.cursor_shape_device, ptr::null_mut());
-            inner.destroy_proxy(csd, Some((WP_CURSOR_SHAPE_DEVICE_V1_DESTROY, 1)));
+            inner.destroy_proxy(
+                csd,
+                Some((wp_cursor_shape_device_v1::REQ_DESTROY_OPCODE as u32, 1)),
+            );
             let rp = std::mem::replace(&mut proxies.relative_pointer, ptr::null_mut());
-            inner.destroy_proxy(rp, Some((ZWP_RELATIVE_POINTER_V1_DESTROY, 1)));
+            inner.destroy_proxy(
+                rp,
+                Some((zwp_relative_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
+            );
             let ptr_proxy = std::mem::replace(&mut proxies.pointer, ptr::null_mut());
             inner.destroy_proxy(
                 ptr_proxy,
-                Some((WL_POINTER_RELEASE, WL_POINTER_RELEASE_SINCE_VERSION)),
+                Some((
+                    wl_pointer::REQ_RELEASE_OPCODE as u32,
+                    wl_pointer::REQ_RELEASE_SINCE,
+                )),
             );
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state();
             st.has_relative_pointer = false;
             st.frame_distance = 0.0;
             st.frame_discrete = None;
@@ -2314,37 +1713,37 @@ unsafe extern "C" fn dispatch_keyboard(
     args: *mut WlArgument,
 ) -> c_int {
     let inner = unsafe { inner_from_data(user_data) };
-    match opcode {
+    match opcode as u16 {
         // keymap(format: u, fd: h, size: u). Keep physical gameplay keys,
         // and retain the compositor's layout separately for typing.
-        0 => {
+        wl_keyboard::EVT_KEYMAP_OPCODE => {
             use std::os::fd::FromRawFd;
             use std::os::unix::fs::FileExt;
             let format = unsafe { (*args).u };
             let fd = unsafe { (*args.add(1)).h };
             let size = unsafe { (*args.add(2)).u };
             let layout = (|| {
-                if fd < 0 { return None; }
+                if fd < 0 {
+                    return None;
+                }
                 // SAFETY: wl_keyboard transfers ownership of this descriptor.
                 let file = unsafe { std::fs::File::from_raw_fd(fd) };
-                if format != 1 || size == 0 || size > 16 * 1024 * 1024 { return None; }
+                if format != 1 || size == 0 || size > 16 * 1024 * 1024 {
+                    return None;
+                }
                 let mut bytes = vec![0; size as usize];
                 file.read_exact_at(&mut bytes, 0).ok()?;
                 let text = CStr::from_bytes_with_nul(&bytes).ok()?;
                 crate::keyboard_layout::Layout::from_keymap(text)
             })();
-            inner.state.lock().unwrap_or_else(|e| e.into_inner()).keyboard_layout = layout;
+            inner.state().keyboard_layout = layout;
         }
-        1 => {
+        wl_keyboard::EVT_ENTER_OPCODE => {
             let surface = unsafe { (*args.add(1)).o };
-            let our_surface = inner
-                .proxies
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .surface;
-            if surface == our_surface && !our_surface.is_null() {
+            let our_surface = inner.proxies().surface;
+            if surface == our_surface.cast_const() && !our_surface.is_null() {
                 let awake = {
-                    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = inner.state();
                     state.on_keyboard_enter();
                     state.display_awake()
                 };
@@ -2354,28 +1753,29 @@ unsafe extern "C" fn dispatch_keyboard(
                 }
             }
         }
-        2 => {
+        wl_keyboard::EVT_LEAVE_OPCODE => {
             let awake = {
-                let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = inner.state();
                 state.on_keyboard_leave();
                 state.display_awake()
             };
             // SAFETY: runs on the event thread owning the proxies.
             unsafe { inner.apply_idle_inhibit(awake) };
         }
-        3 => {
+        wl_keyboard::EVT_KEY_OPCODE => {
             let (key, state) = unsafe { ((*args.add(2)).u, (*args.add(3)).u) };
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_keyboard_key(key, state);
+            inner.state().on_keyboard_key(key, state);
         }
-        4 => {
-            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        wl_keyboard::EVT_MODIFIERS_OPCODE => {
+            let mut state = inner.state();
             if let Some(layout) = &mut state.keyboard_layout {
                 let (depressed, latched, locked, group) = unsafe {
-                    ((*args.add(1)).u, (*args.add(2)).u, (*args.add(3)).u, (*args.add(4)).u)
+                    (
+                        (*args.add(1)).u,
+                        (*args.add(2)).u,
+                        (*args.add(3)).u,
+                        (*args.add(4)).u,
+                    )
                 };
                 layout.modifiers(depressed, latched, locked, group);
             }
@@ -2393,8 +1793,8 @@ unsafe extern "C" fn dispatch_pointer(
     args: *mut WlArgument,
 ) -> c_int {
     let inner = unsafe { inner_from_data(user_data) };
-    match opcode {
-        0 => {
+    match opcode as u16 {
+        wl_pointer::EVT_ENTER_OPCODE => {
             let (serial, surface, sx, sy) = unsafe {
                 (
                     (*args).u,
@@ -2403,14 +1803,10 @@ unsafe extern "C" fn dispatch_pointer(
                     (*args.add(3)).f,
                 )
             };
-            let our_surface = inner
-                .proxies
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .surface;
-            if surface == our_surface && !our_surface.is_null() {
+            let our_surface = inner.proxies().surface;
+            if surface == our_surface.cast_const() && !our_surface.is_null() {
                 let hidden = {
-                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = inner.state();
                     st.on_pointer_enter(serial, sx, sy);
                     st.cursor_hidden
                 };
@@ -2419,53 +1815,29 @@ unsafe extern "C" fn dispatch_pointer(
                 }
             }
         }
-        1 => {
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_pointer_leave();
+        wl_pointer::EVT_LEAVE_OPCODE => {
+            inner.state().on_pointer_leave();
         }
-        2 => {
+        wl_pointer::EVT_MOTION_OPCODE => {
             let (sx, sy) = unsafe { ((*args.add(1)).f, (*args.add(2)).f) };
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_pointer_motion(sx, sy);
+            inner.state().on_pointer_motion(sx, sy);
         }
-        3 => {
+        wl_pointer::EVT_BUTTON_OPCODE => {
             let (button, state) = unsafe { ((*args.add(2)).u, (*args.add(3)).u) };
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_pointer_button(button, state);
+            inner.state().on_pointer_button(button, state);
         }
-        4 => {
+        wl_pointer::EVT_AXIS_OPCODE => {
             let (axis, value) = unsafe { ((*args.add(1)).u, (*args.add(2)).f) };
             // SAFETY: the dispatcher receives the live wl_pointer proxy.
             let framed = unsafe { (inner.wl.proxy_get_version)(target) } >= 5;
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_pointer_axis(axis, value, framed);
+            inner.state().on_pointer_axis(axis, value, framed);
         }
-        5 => {
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_pointer_frame();
+        wl_pointer::EVT_FRAME_OPCODE => {
+            inner.state().on_pointer_frame();
         }
-        8 => {
+        wl_pointer::EVT_AXIS_DISCRETE_OPCODE => {
             let (axis, discrete) = unsafe { ((*args).u, (*args.add(1)).i) };
-            inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_pointer_axis_discrete(axis, discrete);
+            inner.state().on_pointer_axis_discrete(axis, discrete);
         }
         _ => {}
     }
@@ -2479,16 +1851,12 @@ unsafe extern "C" fn dispatch_relative_pointer(
     _msg: *const WlMessage,
     args: *mut WlArgument,
 ) -> c_int {
-    if opcode != 0 {
+    if opcode != zwp_relative_pointer_v1::EVT_RELATIVE_MOTION_OPCODE as u32 {
         return 0;
     }
     let inner = unsafe { inner_from_data(user_data) };
     let (dx_unaccel, dy_unaccel) = unsafe { ((*args.add(4)).f, (*args.add(5)).f) };
-    inner
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .on_relative_motion(dx_unaccel, dy_unaccel);
+    inner.state().on_relative_motion(dx_unaccel, dy_unaccel);
     0
 }
 
@@ -2513,7 +1881,6 @@ unsafe extern "C" fn dispatch_locked_pointer(
     // automatically when focus returns.
     0
 }
-
 
 pub struct Display {
     wl: &'static Wayland,
@@ -2579,40 +1946,28 @@ impl Display {
                 state: Mutex::new(WindowState::new()),
                 configured_cv: Condvar::new(),
                 client_size_packed: AtomicU64::new(0),
-                pending_ops: Mutex::new(VecDeque::new()),
-                event_loop_running: AtomicBool::new(false),
+                pending_ops: Mutex::new(None),
                 wake_fd,
             }),
         };
 
-        d.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wanted_output = crate::window::fullscreen_output();
+        d.inner.state().wanted_output = crate::window::fullscreen_output();
         let inner_ptr = ptr::from_ref(&*d.inner).cast::<c_void>();
         // SAFETY: `display_wrapper` is live and attached to `queue`; `inner` is
         // heap-pinned and outlives all proxies (see `Drop`).
         unsafe {
-            let mut args = [WlArgument { o: ptr::null_mut() }];
-            let ver = (wl.proxy_get_version)(d.display_wrapper);
-            let registry = (wl.proxy_marshal_array_flags)(
+            let mut args = [WlArgument { o: ptr::null() }];
+            let registry = wl.send(
                 d.display_wrapper,
-                WL_DISPLAY_GET_REGISTRY,
-                wl.wl_registry_interface,
-                ver,
-                0,
-                args.as_mut_ptr(),
+                wl_display::REQ_GET_REGISTRY_OPCODE,
+                interface::<wl_registry::WlRegistry>(),
+                &mut args,
             );
             if registry.is_null() {
                 return Err("wl_display_get_registry failed".into());
             }
             (wl.proxy_add_dispatcher)(registry, dispatch_registry, inner_ptr, inner_ptr.cast_mut());
-            d.inner
-                .proxies
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .registry = registry;
+            d.inner.proxies().registry = registry;
 
             if (wl.display_roundtrip_queue)(d.display, d.queue) < 0 {
                 return Err("Wayland initial roundtrip failed".into());
@@ -2623,7 +1978,7 @@ impl Display {
         }
 
         let (has_compositor, has_xdg) = {
-            let p = d.inner.proxies.lock().unwrap_or_else(|e| e.into_inner());
+            let p = d.inner.proxies();
             (!p.compositor.is_null(), !p.xdg_wm_base.is_null())
         };
         if !has_compositor {
@@ -2633,7 +1988,7 @@ impl Display {
             return Err("Wayland compositor did not advertise xdg_wm_base".into());
         }
         {
-            let state = d.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = d.inner.state();
             let (outputs, fullscreen_on) = state.describe_outputs();
             if state.wanted_output.is_some() && state.named_output().is_none() {
                 tracing::warn!(outputs, fullscreen_on, "native Wayland outputs");
@@ -2650,11 +2005,7 @@ impl Display {
     }
 
     pub fn screen_size(&self) -> Option<(u16, u16)> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .screen_size()
+        self.inner.state().screen_size()
     }
 
     /// Runs `f` on a bare `wl_surface *` of this connection: no role, never committed, so the
@@ -2662,22 +2013,15 @@ impl Display {
     /// what any surface here would offer, before the title's window exists.
     pub fn with_bare_surface<R>(&self, f: impl FnOnce(*mut c_void) -> R) -> Result<R, String> {
         let wl = self.wl;
-        let compositor = self
-            .inner
-            .proxies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .compositor;
+        let compositor = self.inner.proxies().compositor;
         // SAFETY: `compositor` is verified non-null in `open()` and lives as long as `self`.
         let surface = unsafe {
-            let mut a = [WlArgument { o: ptr::null_mut() }];
-            (wl.proxy_marshal_array_flags)(
+            let mut a = [WlArgument { o: ptr::null() }];
+            wl.send(
                 compositor,
-                WL_COMPOSITOR_CREATE_SURFACE,
-                wl.wl_surface_interface,
-                (wl.proxy_get_version)(compositor),
-                0,
-                a.as_mut_ptr(),
+                wl_compositor::REQ_CREATE_SURFACE_OPCODE,
+                interface::<wl_surface::WlSurface>(),
+                &mut a,
             )
         };
         if surface.is_null() {
@@ -2687,7 +2031,7 @@ impl Display {
         // SAFETY: `surface` was made above and nothing else holds it once `f` has returned.
         unsafe {
             self.inner
-                .destroy_proxy(surface, Some((WL_SURFACE_DESTROY, 1)))
+                .destroy_proxy(surface, Some((wl_surface::REQ_DESTROY_OPCODE as u32, 1)))
         };
         Ok(result)
     }
@@ -2701,39 +2045,35 @@ impl Display {
     ) -> Result<*mut c_void, String> {
         let wl = self.wl;
         let inner_ptr = ptr::from_ref(&*self.inner).cast::<c_void>();
-        let mut proxies = self.inner.proxies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut proxies = self.inner.proxies();
         if !proxies.surface.is_null() {
             return Err("Wayland window already created".into());
         }
 
         // SAFETY: `compositor` and `xdg_wm_base` are verified non-null in `open()`.
         unsafe {
-            let mut a = [WlArgument { o: ptr::null_mut() }];
-            let surface = (wl.proxy_marshal_array_flags)(
+            let mut a = [WlArgument { o: ptr::null() }];
+            let surface = wl.send(
                 proxies.compositor,
-                WL_COMPOSITOR_CREATE_SURFACE,
-                wl.wl_surface_interface,
-                (wl.proxy_get_version)(proxies.compositor),
-                0,
-                a.as_mut_ptr(),
+                wl_compositor::REQ_CREATE_SURFACE_OPCODE,
+                interface::<wl_surface::WlSurface>(),
+                &mut a,
             );
             if surface.is_null() {
                 return Err("wl_compositor_create_surface failed".into());
             }
             (wl.proxy_add_dispatcher)(surface, dispatch_surface, inner_ptr, inner_ptr.cast_mut());
 
-            let mut xdg_args = [WlArgument { o: ptr::null_mut() }, WlArgument { o: surface }];
-            let xdg_surface = (wl.proxy_marshal_array_flags)(
+            let mut xdg_args = [WlArgument { o: ptr::null() }, WlArgument { o: surface }];
+            let xdg_surface = wl.send(
                 proxies.xdg_wm_base,
-                XDG_WM_BASE_GET_XDG_SURFACE,
-                wl.protocols.xdg_surface,
-                (wl.proxy_get_version)(proxies.xdg_wm_base),
-                0,
-                xdg_args.as_mut_ptr(),
+                xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE,
+                interface::<xdg_surface::XdgSurface>(),
+                &mut xdg_args,
             );
             if xdg_surface.is_null() {
                 self.inner
-                    .destroy_proxy(surface, Some((WL_SURFACE_DESTROY, 1)));
+                    .destroy_proxy(surface, Some((wl_surface::REQ_DESTROY_OPCODE as u32, 1)));
                 return Err("xdg_wm_base_get_xdg_surface failed".into());
             }
             (wl.proxy_add_dispatcher)(
@@ -2743,20 +2083,20 @@ impl Display {
                 inner_ptr.cast_mut(),
             );
 
-            let mut tl_args = [WlArgument { o: ptr::null_mut() }];
-            let xdg_toplevel = (wl.proxy_marshal_array_flags)(
+            let mut tl_args = [WlArgument { o: ptr::null() }];
+            let xdg_toplevel = wl.send(
                 xdg_surface,
-                XDG_SURFACE_GET_TOPLEVEL,
-                wl.protocols.xdg_toplevel,
-                (wl.proxy_get_version)(xdg_surface),
-                0,
-                tl_args.as_mut_ptr(),
+                xdg_surface::REQ_GET_TOPLEVEL_OPCODE,
+                interface::<xdg_toplevel::XdgToplevel>(),
+                &mut tl_args,
             );
             if xdg_toplevel.is_null() {
+                self.inner.destroy_proxy(
+                    xdg_surface,
+                    Some((xdg_surface::REQ_DESTROY_OPCODE as u32, 1)),
+                );
                 self.inner
-                    .destroy_proxy(xdg_surface, Some((XDG_SURFACE_DESTROY, 1)));
-                self.inner
-                    .destroy_proxy(surface, Some((WL_SURFACE_DESTROY, 1)));
+                    .destroy_proxy(surface, Some((wl_surface::REQ_DESTROY_OPCODE as u32, 1)));
                 return Err("xdg_surface_get_toplevel failed".into());
             }
             (wl.proxy_add_dispatcher)(
@@ -2766,79 +2106,66 @@ impl Display {
                 inner_ptr.cast_mut(),
             );
 
-            let tl_ver = (wl.proxy_get_version)(xdg_toplevel);
             let title = CString::new(name).unwrap_or_else(|_| c"PengVIn Title".to_owned());
             let mut title_args = [WlArgument { s: title.as_ptr() }];
-            (wl.proxy_marshal_array_flags)(
+            wl.send(
                 xdg_toplevel,
-                XDG_TOPLEVEL_SET_TITLE,
+                xdg_toplevel::REQ_SET_TITLE_OPCODE,
                 ptr::null(),
-                tl_ver,
-                0,
-                title_args.as_mut_ptr(),
+                &mut title_args,
             );
 
             let mut app_id_args = [WlArgument {
                 s: c"pengvin-title".as_ptr(),
             }];
-            (wl.proxy_marshal_array_flags)(
+            wl.send(
                 xdg_toplevel,
-                XDG_TOPLEVEL_SET_APP_ID,
+                xdg_toplevel::REQ_SET_APP_ID_OPCODE,
                 ptr::null(),
-                tl_ver,
-                0,
-                app_id_args.as_mut_ptr(),
+                &mut app_id_args,
             );
 
             if !proxies.decoration_manager.is_null() {
                 let mut dec_args = [
-                    WlArgument { o: ptr::null_mut() },
+                    WlArgument { o: ptr::null() },
                     WlArgument { o: xdg_toplevel },
                 ];
-                let dec = (wl.proxy_marshal_array_flags)(
+                let dec = wl.send(
                     proxies.decoration_manager,
-                    ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION,
-                    wl.protocols.toplevel_decoration,
-                    (wl.proxy_get_version)(proxies.decoration_manager),
-                    0,
-                    dec_args.as_mut_ptr(),
+                    zxdg_decoration_manager_v1::REQ_GET_TOPLEVEL_DECORATION_OPCODE,
+                    interface::<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>(),
+                    &mut dec_args,
                 );
                 if !dec.is_null() {
                     let mut mode_args = [WlArgument {
-                        u: ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE,
+                        u: zxdg_toplevel_decoration_v1::Mode::ServerSide as u32,
                     }];
-                    (wl.proxy_marshal_array_flags)(
+                    wl.send(
                         dec,
-                        ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE,
+                        zxdg_toplevel_decoration_v1::REQ_SET_MODE_OPCODE,
                         ptr::null(),
-                        (wl.proxy_get_version)(dec),
-                        0,
-                        mode_args.as_mut_ptr(),
+                        &mut mode_args,
                     );
                     proxies.decoration = dec;
                 }
             }
 
             if !proxies.viewporter.is_null() {
-                let mut vp_args = [WlArgument { o: ptr::null_mut() }, WlArgument { o: surface }];
-                proxies.viewport = (wl.proxy_marshal_array_flags)(
+                let mut vp_args = [WlArgument { o: ptr::null() }, WlArgument { o: surface }];
+                proxies.viewport = wl.send(
                     proxies.viewporter,
-                    WP_VIEWPORTER_GET_VIEWPORT,
-                    wl.protocols.viewport,
-                    (wl.proxy_get_version)(proxies.viewporter),
-                    0,
-                    vp_args.as_mut_ptr(),
+                    wp_viewporter::REQ_GET_VIEWPORT_OPCODE,
+                    interface::<wp_viewport::WpViewport>(),
+                    &mut vp_args,
                 );
             }
             if !proxies.viewport.is_null() && !proxies.fractional_scale_manager.is_null() {
-                let mut fs_args = [WlArgument { o: ptr::null_mut() }, WlArgument { o: surface }];
-                let p = (wl.proxy_marshal_array_flags)(
+                let mut fs_args = [WlArgument { o: ptr::null() }, WlArgument { o: surface }];
+                let p = wl.send(
                     proxies.fractional_scale_manager,
-                    WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE,
-                    wl.protocols.fractional_scale,
-                    (wl.proxy_get_version)(proxies.fractional_scale_manager),
-                    0,
-                    fs_args.as_mut_ptr(),
+                    wp_fractional_scale_manager_v1::REQ_GET_FRACTIONAL_SCALE_OPCODE,
+                    interface::<wp_fractional_scale_v1::WpFractionalScaleV1>(),
+                    &mut fs_args,
                 );
                 if !p.is_null() {
                     (wl.proxy_add_dispatcher)(
@@ -2852,26 +2179,22 @@ impl Display {
             }
 
             if !proxies.content_type_manager.is_null() {
-                let mut ct_args = [WlArgument { o: ptr::null_mut() }, WlArgument { o: surface }];
-                let ct = (wl.proxy_marshal_array_flags)(
+                let mut ct_args = [WlArgument { o: ptr::null() }, WlArgument { o: surface }];
+                let ct = wl.send(
                     proxies.content_type_manager,
-                    WP_CONTENT_TYPE_MANAGER_V1_GET_SURFACE_CONTENT_TYPE,
-                    wl.protocols.content_type,
-                    (wl.proxy_get_version)(proxies.content_type_manager),
-                    0,
-                    ct_args.as_mut_ptr(),
+                    wp_content_type_manager_v1::REQ_GET_SURFACE_CONTENT_TYPE_OPCODE,
+                    interface::<wp_content_type_v1::WpContentTypeV1>(),
+                    &mut ct_args,
                 );
                 if !ct.is_null() {
                     let mut type_args = [WlArgument {
-                        u: WP_CONTENT_TYPE_V1_TYPE_GAME,
+                        u: wp_content_type_v1::Type::Game as u32,
                     }];
-                    (wl.proxy_marshal_array_flags)(
+                    wl.send(
                         ct,
-                        WP_CONTENT_TYPE_V1_SET_CONTENT_TYPE,
+                        wp_content_type_v1::REQ_SET_CONTENT_TYPE_OPCODE,
                         ptr::null(),
-                        (wl.proxy_get_version)(ct),
-                        0,
-                        type_args.as_mut_ptr(),
+                        &mut type_args,
                     );
                     proxies.content_type = ct;
                     tracing::info!(
@@ -2884,13 +2207,11 @@ impl Display {
                 let mut fs_args = [WlArgument {
                     o: self.inner.fullscreen_output(),
                 }];
-                (wl.proxy_marshal_array_flags)(
+                wl.send(
                     xdg_toplevel,
-                    XDG_TOPLEVEL_SET_FULLSCREEN,
+                    xdg_toplevel::REQ_SET_FULLSCREEN_OPCODE,
                     ptr::null(),
-                    tl_ver,
-                    0,
-                    fs_args.as_mut_ptr(),
+                    &mut fs_args,
                 );
             }
 
@@ -2898,126 +2219,62 @@ impl Display {
             proxies.xdg_surface = xdg_surface;
             proxies.xdg_toplevel = xdg_toplevel;
             {
-                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.inner.state();
                 state.fullscreen = fullscreen;
                 state.has_viewport = !proxies.viewport.is_null();
                 if state.has_viewport {
                     state.fixed_output = crate::settings::settings().fixed_output;
                 }
                 state.set_initial_size(width, height);
-                self.inner.store_client_size(state.client_width, state.client_height);
+                self.inner
+                    .store_client_size(state.client_width, state.client_height);
             }
             (wl.display_flush)(self.display);
             Ok(surface)
         }
     }
 
-    pub fn map(&self) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        if self.inner.event_loop_running.load(Ordering::Acquire) {
-            self.inner
-                .pending_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(PendingOp::Map);
-            self.inner.wake();
-
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            while !state.configured {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let (s, wait) = self
-                    .inner
-                    .configured_cv
-                    .wait_timeout(state, rem)
-                    .unwrap_or_else(|e| e.into_inner());
-                state = s;
-                if wait.timed_out() {
-                    break;
-                }
+    fn submit(&self, op: PendingOp) {
+        let mut pending = self.inner.pending();
+        match op {
+            PendingOp::HideCursor(hidden) => self.inner.state().cursor_hidden = hidden,
+            PendingOp::SetPointerLocked(locked) => self.inner.state().set_pointer_locked(locked),
+            PendingOp::SetPointerConfined(true) => self.inner.state().set_pointer_locked(false),
+            _ => {}
+        }
+        if let Some(queue) = pending.as_mut() {
+            queue.push(op);
+            if queue.len() == 1 {
+                self.inner.wake();
             }
             return;
         }
-
-        unsafe {
-            self.inner.commit_surface();
-            (self.wl.display_flush)(self.display);
-        }
-        let wl_fd = unsafe { (self.wl.display_get_fd)(self.display) };
-        while !self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .configured
-        {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            unsafe {
-                while (self.wl.display_prepare_read_queue)(self.display, self.queue) != 0 {
-                    if (self.wl.display_dispatch_queue_pending)(self.display, self.queue) < 0 {
-                        return;
-                    }
-                    if self
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .configured
-                    {
-                        let _ = (self.wl.display_flush)(self.display);
-                        return;
-                    }
-                }
-                if (self.wl.display_flush)(self.display) < 0 {
-                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                    if err != libc::EAGAIN {
-                        (self.wl.display_cancel_read)(self.display);
-                        return;
-                    }
-                }
-                let mut pfd = libc::pollfd {
-                    fd: wl_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let timeout_ms = rem.as_millis().min(i32::MAX as u128) as c_int;
-                let rc = libc::poll(&raw mut pfd, 1, timeout_ms);
-                if rc > 0 && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                    if (self.wl.display_read_events)(self.display) < 0 {
-                        return;
-                    }
-                    if (self.wl.display_dispatch_queue_pending)(self.display, self.queue) < 0 {
-                        return;
-                    }
-                } else {
-                    (self.wl.display_cancel_read)(self.display);
-                    if rc == 0 {
-                        break;
-                    }
-                }
-            }
+        let map = matches!(op, PendingOp::Map);
+        self.inner.apply(op);
+        if map {
+            self.pump(Some(Instant::now() + Duration::from_secs(2)), || {
+                self.inner.state().configured.then_some(())
+            });
         }
         unsafe { (self.wl.display_flush)(self.display) };
     }
 
+    pub fn map(&self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        self.submit(PendingOp::Map);
+        let _ = self.inner.configured_cv.wait_timeout_while(
+            self.inner.state(),
+            deadline.saturating_duration_since(Instant::now()),
+            |s| !s.configured,
+        );
+    }
+
     pub fn request_close(&self) {
-        self.inner
-            .pending_ops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(PendingOp::RequestClose);
-        self.inner.wake();
+        self.submit(PendingOp::RequestClose);
     }
 
     pub fn size_line(&self) -> String {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .size_line()
+        self.inner.state().size_line()
     }
 
     pub fn client_size(&self) -> Option<(u32, u32)> {
@@ -3028,15 +2285,11 @@ impl Display {
     }
 
     pub fn focused(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keyboard_focus
+        self.inner.state().keyboard_focus
     }
 
     pub fn keys_down(&self) -> Vec<u8> {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.inner.state();
         if !state.keyboard_focus {
             return Vec::new();
         }
@@ -3044,12 +2297,15 @@ impl Display {
     }
 
     pub fn key_character(&self, vk: u8) -> Option<u32> {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.keyboard_layout.as_ref().map(|layout| layout.character(vk))
+        let state = self.inner.state();
+        state
+            .keyboard_layout
+            .as_ref()
+            .map(|layout| layout.character(vk))
     }
 
     pub fn key_down(&self, vk: u8) -> bool {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.inner.state();
         state.keyboard_focus
             && state
                 .keys_down
@@ -3058,131 +2314,43 @@ impl Display {
     }
 
     pub fn pointer(&self) -> Option<Pointer> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pointer_snapshot()
+        self.inner.state().pointer_snapshot()
     }
 
     pub fn take_wheel(&self) -> i32 {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_wheel()
+        self.inner.state().take_wheel()
     }
 
     pub fn hide_cursor(&self, hidden: bool) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cursor_hidden = hidden;
-        if self.inner.event_loop_running.load(Ordering::Acquire) {
-            self.inner
-                .pending_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(PendingOp::HideCursor(hidden));
-            self.inner.wake();
-        } else {
-            unsafe {
-                self.inner.apply_cursor_visibility(hidden);
-                (self.wl.display_flush)(self.display);
-            }
-        }
+        self.submit(PendingOp::HideCursor(hidden));
     }
 
-    /// `apply_cursor_hint`: it takes effect at the next present).
     pub fn set_cursor_position_hint(&self, x: f64, y: f64) {
-        let (x, y) = ((x * 256.0) as i32, (y * 256.0) as i32);
-        if self.inner.event_loop_running.load(Ordering::Acquire) {
-            self.inner
-                .pending_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(PendingOp::CursorHint(x, y));
-            self.inner.wake();
-        } else {
-            unsafe {
-                self.inner.apply_cursor_hint(x, y);
-                (self.wl.display_flush)(self.display);
-            }
-        }
+        self.submit(PendingOp::CursorHint(
+            (x * 256.0) as i32,
+            (y * 256.0) as i32,
+        ));
     }
 
     pub fn set_pointer_confined(&self, confined: bool) {
-        if confined {
-            self.inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_pointer_locked(false);
-        }
-        if self.inner.event_loop_running.load(Ordering::Acquire) {
-            self.inner
-                .pending_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(PendingOp::SetPointerConfined(confined));
-            self.inner.wake();
-        } else {
-            unsafe {
-                self.inner.apply_pointer_confine(confined);
-                (self.wl.display_flush)(self.display);
-            }
-        }
+        self.submit(PendingOp::SetPointerConfined(confined));
     }
 
     pub fn set_pointer_locked(&self, locked: bool) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_pointer_locked(locked);
-        if self.inner.event_loop_running.load(Ordering::Acquire) {
-            self.inner
-                .pending_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(PendingOp::SetPointerLocked(locked));
-            self.inner.wake();
-        } else {
-            unsafe {
-                self.inner.apply_pointer_lock(locked);
-                (self.wl.display_flush)(self.display);
-            }
-        }
+        self.submit(PendingOp::SetPointerLocked(locked));
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {
-        if self.inner.event_loop_running.load(Ordering::Acquire) {
-            self.inner
-                .pending_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(PendingOp::SetFullscreen(fullscreen));
-            self.inner.wake();
-        } else {
-            unsafe {
-                self.inner.apply_fullscreen(fullscreen);
-                (self.wl.display_flush)(self.display);
-            }
-        }
+        self.submit(PendingOp::SetFullscreen(fullscreen));
     }
 
     pub fn take_pointer_delta(&self) -> (i32, i32) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_pointer_delta()
+        self.inner.state().take_pointer_delta()
     }
 
     /// Adds motion Steam Input sent through XTest while the title has the pointer locked.
     pub(crate) fn inject_pointer_motion(&self, dx: f64, dy: f64) {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state();
         if state.keyboard_focus && state.pointer_locked {
             state.rel_dx += dx;
             state.rel_dy += dy;
@@ -3190,26 +2358,40 @@ impl Display {
     }
 
     pub fn wait_event(&self) -> Option<Event> {
-        self.inner.event_loop_running.store(true, Ordering::Release);
+        self.inner.pending().get_or_insert_with(Vec::new);
+        self.pump(None, || {
+            let ops = self
+                .inner
+                .pending()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            for op in ops {
+                self.inner.apply(op);
+            }
+            self.inner.state().events.pop_front()
+        })
+    }
+
+    fn pump<T>(
+        &self,
+        deadline: Option<Instant>,
+        mut ready: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
         let wl = self.wl;
         let wl_fd = unsafe { (wl.display_get_fd)(self.display) };
         let wake_fd = self.inner.wake_fd;
-
-        let pop = || {
-            self.inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .events
-                .pop_front()
-        };
-
         loop {
-            self.inner.process_pending_ops();
-            if let Some(ev) = pop() {
-                return Some(ev);
+            if let Some(value) = ready() {
+                return Some(value);
             }
-
+            let timeout = match deadline {
+                Some(end) => end
+                    .checked_duration_since(Instant::now())?
+                    .as_millis()
+                    .min(i32::MAX as u128) as c_int,
+                None => -1,
+            };
             // SAFETY: canonical libwayland-client thread-safe read sequence on
             // our private `wl_event_queue`. Every `prepare_read_queue == 0` is
             // paired with either `read_events` or `cancel_read`.
@@ -3217,16 +2399,12 @@ impl Display {
                 if (wl.display_get_error)(self.display) != 0 {
                     return None;
                 }
-                while (wl.display_prepare_read_queue)(self.display, self.queue) != 0 {
+                if (wl.display_prepare_read_queue)(self.display, self.queue) != 0 {
                     if (wl.display_dispatch_queue_pending)(self.display, self.queue) < 0 {
                         return None;
                     }
-                    self.inner.process_pending_ops();
-                    if let Some(ev) = pop() {
-                        return Some(ev);
-                    }
+                    continue;
                 }
-
                 let mut need_pollout = false;
                 if (wl.display_flush)(self.display) < 0 {
                     let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -3250,7 +2428,11 @@ impl Display {
                         revents: 0,
                     },
                 ];
-                let rc = libc::poll(fds.as_mut_ptr(), 2, -1);
+                let rc = libc::poll(fds.as_mut_ptr(), 2, timeout);
+                if rc == 0 {
+                    (wl.display_cancel_read)(self.display);
+                    return None;
+                }
                 if rc < 0 {
                     let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                     (wl.display_cancel_read)(self.display);
@@ -3272,9 +2454,6 @@ impl Display {
                     if (wl.display_dispatch_queue_pending)(self.display, self.queue) < 0 {
                         return None;
                     }
-                    if let Some(ev) = pop() {
-                        return Some(ev);
-                    }
                 } else {
                     (wl.display_cancel_read)(self.display);
                 }
@@ -3287,92 +2466,123 @@ impl Drop for Display {
     fn drop(&mut self) {
         // Destroy all proxies, wrapper, queue, and display BEFORE `self.inner`
         // drops so no dispatcher callback can fire after `Inner` is freed.
-        let mut p = self.inner.proxies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = self.inner.proxies();
         unsafe {
-            self.inner
-                .destroy_proxy(p.idle_inhibitor, Some((ZWP_IDLE_INHIBITOR_V1_DESTROY, 1)));
+            self.inner.destroy_proxy(
+                p.idle_inhibitor,
+                Some((zwp_idle_inhibitor_v1::REQ_DESTROY_OPCODE as u32, 1)),
+            );
             self.inner.destroy_proxy(
                 p.idle_inhibit_manager,
-                Some((ZWP_IDLE_INHIBIT_MANAGER_V1_DESTROY, 1)),
+                Some((zwp_idle_inhibit_manager_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
-            self.inner
-                .destroy_proxy(p.locked_pointer, Some((ZWP_LOCKED_POINTER_V1_DESTROY, 1)));
+            self.inner.destroy_proxy(
+                p.locked_pointer,
+                Some((zwp_locked_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
+            );
             self.inner.destroy_proxy(
                 p.confined_pointer,
-                Some((ZWP_CONFINED_POINTER_V1_DESTROY, 1)),
+                Some((zwp_confined_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner.destroy_proxy(
                 p.cursor_shape_device,
-                Some((WP_CURSOR_SHAPE_DEVICE_V1_DESTROY, 1)),
+                Some((wp_cursor_shape_device_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner.destroy_proxy(
                 p.relative_pointer,
-                Some((ZWP_RELATIVE_POINTER_V1_DESTROY, 1)),
+                Some((zwp_relative_pointer_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner.destroy_proxy(
                 p.keyboard,
-                Some((WL_KEYBOARD_RELEASE, WL_KEYBOARD_RELEASE_SINCE_VERSION)),
+                Some((
+                    wl_keyboard::REQ_RELEASE_OPCODE as u32,
+                    wl_keyboard::REQ_RELEASE_SINCE,
+                )),
             );
             self.inner.destroy_proxy(
                 p.pointer,
-                Some((WL_POINTER_RELEASE, WL_POINTER_RELEASE_SINCE_VERSION)),
+                Some((
+                    wl_pointer::REQ_RELEASE_OPCODE as u32,
+                    wl_pointer::REQ_RELEASE_SINCE,
+                )),
             );
             self.inner.destroy_proxy(
                 p.content_type,
-                Some((WP_CONTENT_TYPE_V1_DESTROY, 1)),
+                Some((wp_content_type_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner.destroy_proxy(
                 p.fractional_scale,
-                Some((WP_FRACTIONAL_SCALE_V1_DESTROY, 1)),
+                Some((wp_fractional_scale_v1::REQ_DESTROY_OPCODE as u32, 1)),
+            );
+            self.inner.destroy_proxy(
+                p.viewport,
+                Some((wp_viewport::REQ_DESTROY_OPCODE as u32, 1)),
+            );
+            self.inner.destroy_proxy(
+                p.decoration,
+                Some((zxdg_toplevel_decoration_v1::REQ_DESTROY_OPCODE as u32, 1)),
+            );
+            self.inner.destroy_proxy(
+                p.xdg_toplevel,
+                Some((xdg_toplevel::REQ_DESTROY_OPCODE as u32, 1)),
+            );
+            self.inner.destroy_proxy(
+                p.xdg_surface,
+                Some((xdg_surface::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner
-                .destroy_proxy(p.viewport, Some((WP_VIEWPORT_DESTROY, 1)));
-            self.inner
-                .destroy_proxy(p.decoration, Some((ZXDG_TOPLEVEL_DECORATION_V1_DESTROY, 1)));
-            self.inner
-                .destroy_proxy(p.xdg_toplevel, Some((XDG_TOPLEVEL_DESTROY, 1)));
-            self.inner
-                .destroy_proxy(p.xdg_surface, Some((XDG_SURFACE_DESTROY, 1)));
-            self.inner
-                .destroy_proxy(p.surface, Some((WL_SURFACE_DESTROY, 1)));
+                .destroy_proxy(p.surface, Some((wl_surface::REQ_DESTROY_OPCODE as u32, 1)));
             for out in p.outputs.drain(..) {
                 self.inner.destroy_proxy(
                     out,
-                    Some((WL_OUTPUT_RELEASE, WL_OUTPUT_RELEASE_SINCE_VERSION)),
+                    Some((
+                        wl_output::REQ_RELEASE_OPCODE as u32,
+                        wl_output::REQ_RELEASE_SINCE,
+                    )),
                 );
             }
             self.inner.destroy_proxy(
                 p.seat,
-                Some((WL_SEAT_RELEASE, WL_SEAT_RELEASE_SINCE_VERSION)),
+                Some((
+                    wl_seat::REQ_RELEASE_OPCODE as u32,
+                    wl_seat::REQ_RELEASE_SINCE,
+                )),
             );
-            self.inner
-                .destroy_proxy(p.viewporter, Some((WP_VIEWPORTER_DESTROY, 1)));
+            self.inner.destroy_proxy(
+                p.viewporter,
+                Some((wp_viewporter::REQ_DESTROY_OPCODE as u32, 1)),
+            );
             self.inner.destroy_proxy(
                 p.fractional_scale_manager,
-                Some((WP_FRACTIONAL_SCALE_MANAGER_V1_DESTROY, 1)),
+                Some((wp_fractional_scale_manager_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner.destroy_proxy(
                 p.content_type_manager,
-                Some((WP_CONTENT_TYPE_MANAGER_V1_DESTROY, 1)),
+                Some((wp_content_type_manager_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner.destroy_proxy(
                 p.cursor_shape_manager,
-                Some((WP_CURSOR_SHAPE_MANAGER_V1_DESTROY, 1)),
+                Some((wp_cursor_shape_manager_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner.destroy_proxy(
                 p.pointer_constraints,
-                Some((ZWP_POINTER_CONSTRAINTS_V1_DESTROY, 1)),
+                Some((zwp_pointer_constraints_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
             self.inner.destroy_proxy(
                 p.relative_pointer_manager,
-                Some((ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY, 1)),
+                Some((
+                    zwp_relative_pointer_manager_v1::REQ_DESTROY_OPCODE as u32,
+                    1,
+                )),
             );
             self.inner.destroy_proxy(
                 p.decoration_manager,
-                Some((ZXDG_DECORATION_MANAGER_V1_DESTROY, 1)),
+                Some((zxdg_decoration_manager_v1::REQ_DESTROY_OPCODE as u32, 1)),
             );
-            self.inner
-                .destroy_proxy(p.xdg_wm_base, Some((XDG_WM_BASE_DESTROY, 1)));
+            self.inner.destroy_proxy(
+                p.xdg_wm_base,
+                Some((xdg_wm_base::REQ_DESTROY_OPCODE as u32, 1)),
+            );
             self.inner.destroy_proxy(p.compositor, None);
             self.inner.destroy_proxy(p.registry, None);
             drop(p);
@@ -3435,11 +2645,46 @@ mod tests {
         const A: usize = 0x10;
         const B: usize = 0x20;
         let cases = [
-            ("the one the surface entered, not the named one", &[A, B][..], Some("B"), true, Some(A), &[A][..]),
-            ("the named one of a window that opens fullscreen", &[A, B], Some("B"), true, None, &[B]),
-            ("a windowed window goes where the compositor puts it", &[A, B], Some("B"), false, None, &[A, B]),
-            ("several outputs and none named", &[A, B], None, true, None, &[A, B]),
-            ("a name no output has", &[A, B], Some("C"), true, None, &[A, B]),
+            (
+                "the one the surface entered, not the named one",
+                &[A, B][..],
+                Some("B"),
+                true,
+                Some(A),
+                &[A][..],
+            ),
+            (
+                "the named one of a window that opens fullscreen",
+                &[A, B],
+                Some("B"),
+                true,
+                None,
+                &[B],
+            ),
+            (
+                "a windowed window goes where the compositor puts it",
+                &[A, B],
+                Some("B"),
+                false,
+                None,
+                &[A, B],
+            ),
+            (
+                "several outputs and none named",
+                &[A, B],
+                None,
+                true,
+                None,
+                &[A, B],
+            ),
+            (
+                "a name no output has",
+                &[A, B],
+                Some("C"),
+                true,
+                None,
+                &[A, B],
+            ),
             ("the only output", &[A], None, false, None, &[A]),
         ];
         for (name, outputs, wanted, opens_fullscreen, entered, want) in cases {
@@ -3451,149 +2696,42 @@ mod tests {
             if let Some(id) = entered {
                 state.on_surface_enter(id);
             }
-            assert_eq!(state.possible_outputs(opens_fullscreen), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn layouts_match_wayland_util() {
-        assert_eq!(size_of::<WlMessage>(), 24);
-        assert_eq!(size_of::<WlInterface>(), 40);
-        assert_eq!(size_of::<WlArgument>(), 8);
-    }
-
-    /// The idle-inhibit tables are `idle-inhibit-unstable-v1` as
-    /// `wayland-scanner` prints them: the manager's `create_inhibitor`
-    /// (opcode 1) takes the new inhibitor and the title's surface, the inhibitor only
-    /// destroys, and neither has events.
-    #[test]
-    fn idle_inhibit_tables_match_the_protocol() {
-        let surface = alloc_interface();
-        let protocols = build_protocols(
-            surface.cast_const(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-        );
-        // SAFETY: `build_protocols` hands back the tables it allocated, live
-        // for the process, and they reference the surface interface passed in.
-        unsafe {
-            let manager = &*protocols.idle_inhibit_manager;
             assert_eq!(
-                CStr::from_ptr(manager.name).to_bytes(),
-                b"zwp_idle_inhibit_manager_v1"
-            );
-            assert_eq!(
-                (manager.version, manager.method_count, manager.event_count),
-                (1, 2, 0)
-            );
-            let destroy = &*manager.methods;
-            assert_eq!(CStr::from_ptr(destroy.name).to_bytes(), b"destroy");
-            let create = &*manager.methods.add(1);
-            assert_eq!(CStr::from_ptr(create.name).to_bytes(), b"create_inhibitor");
-            assert_eq!(CStr::from_ptr(create.signature).to_bytes(), b"no");
-            let types = std::slice::from_raw_parts(create.types, 2);
-            assert_eq!((*types[0]).name, (*protocols.idle_inhibitor).name);
-            assert_eq!(types[1], surface.cast_const());
-
-            let inhibitor = &*protocols.idle_inhibitor;
-            assert_eq!(
-                CStr::from_ptr(inhibitor.name).to_bytes(),
-                b"zwp_idle_inhibitor_v1"
-            );
-            assert_eq!(
-                (
-                    inhibitor.version,
-                    inhibitor.method_count,
-                    inhibitor.event_count
-                ),
-                (1, 1, 0)
-            );
-            assert_eq!(
-                CStr::from_ptr((*inhibitor.methods).name).to_bytes(),
-                b"destroy"
+                state.possible_outputs(opens_fullscreen),
+                want,
+                "case {name}"
             );
         }
     }
 
     #[test]
     fn fullscreen_goes_to_the_output_the_screen_size_comes_from() {
-        let output = |id, name: &str, mode| Output { id, name: Some(name.into()), mode: Some(mode), transform: 0, scale: 1 };
+        let output = |id, name: &str, mode| Output {
+            id,
+            name: Some(name.into()),
+            mode: Some(mode),
+            transform: 0,
+            scale: 1,
+        };
         let mut state = WindowState::new();
-        state.outputs = vec![output(1, "DP-1", (3440, 1440)), output(2, "DP-2", (1920, 1080))];
+        state.outputs = vec![
+            output(1, "DP-1", (3440, 1440)),
+            output(2, "DP-2", (1920, 1080)),
+        ];
         let cases: [(&str, Option<&str>, usize, (u16, u16)); 3] = [
             ("display.monitor not set: the first", None, 1, (3440, 1440)),
             ("display.monitor names one", Some("DP-2"), 2, (1920, 1080)),
-            ("display.monitor names none of them: the first", Some("HDMI-1"), 1, (3440, 1440)),
+            (
+                "display.monitor names none of them: the first",
+                Some("HDMI-1"),
+                1,
+                (3440, 1440),
+            ),
         ];
         for (case, wanted, id, size) in cases {
             state.wanted_output = wanted.map(str::to_owned);
             assert_eq!(state.screen_output().map(|o| o.id), Some(id), "{case}");
             assert_eq!(state.screen_size(), Some(size), "{case}");
-        }
-    }
-
-    /// The content-type tables are `content-type-v1` as `wayland-scanner`
-    /// prints them: the manager's `get_surface_content_type` (opcode 1) takes
-    /// the new `wp_content_type_v1` and the title's surface, the content-type
-    /// proxy exposes `destroy` (0) and `set_content_type(u)` (1) with `game` = 3,
-    /// and neither has events.
-    #[test]
-    fn content_type_tables_match_the_protocol() {
-        let surface = alloc_interface();
-        let protocols = build_protocols(
-            surface.cast_const(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-        );
-        // SAFETY: `build_protocols` hands back the tables it allocated, live
-        // for the process, and they reference the surface interface passed in.
-        unsafe {
-            let manager = &*protocols.content_type_manager;
-            assert_eq!(
-                CStr::from_ptr(manager.name).to_bytes(),
-                b"wp_content_type_manager_v1"
-            );
-            assert_eq!(
-                (manager.version, manager.method_count, manager.event_count),
-                (1, 2, 0)
-            );
-            let destroy = &*manager.methods;
-            assert_eq!(CStr::from_ptr(destroy.name).to_bytes(), b"destroy");
-            assert_eq!(CStr::from_ptr(destroy.signature).to_bytes(), b"");
-            let get = &*manager.methods.add(1);
-            assert_eq!(
-                CStr::from_ptr(get.name).to_bytes(),
-                b"get_surface_content_type"
-            );
-            assert_eq!(CStr::from_ptr(get.signature).to_bytes(), b"no");
-            let types = std::slice::from_raw_parts(get.types, 2);
-            assert_eq!((*types[0]).name, (*protocols.content_type).name);
-            assert_eq!(types[1], surface.cast_const());
-
-            let content_type = &*protocols.content_type;
-            assert_eq!(
-                CStr::from_ptr(content_type.name).to_bytes(),
-                b"wp_content_type_v1"
-            );
-            assert_eq!(
-                (
-                    content_type.version,
-                    content_type.method_count,
-                    content_type.event_count
-                ),
-                (1, 2, 0)
-            );
-            let ct_destroy = &*content_type.methods;
-            assert_eq!(CStr::from_ptr(ct_destroy.name).to_bytes(), b"destroy");
-            assert_eq!(CStr::from_ptr(ct_destroy.signature).to_bytes(), b"");
-            let set = &*content_type.methods.add(1);
-            assert_eq!(CStr::from_ptr(set.name).to_bytes(), b"set_content_type");
-            assert_eq!(CStr::from_ptr(set.signature).to_bytes(), b"u");
-            assert_eq!(WP_CONTENT_TYPE_V1_TYPE_GAME, 3);
         }
     }
 }

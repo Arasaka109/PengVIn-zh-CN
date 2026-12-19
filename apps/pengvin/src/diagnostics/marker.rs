@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pengvin_core::diagnostics::{Category, perf};
 use pengvin_linux::thread::Class;
-use pengvin_loader::keyboard_events::controls;
-use pengvin_loader::route::scene::MARKS;
+use pengvin_runtime::route::scene::MARKS;
+use rico::keyboard_events::controls;
 use serde::{Deserialize, Serialize};
 
 const MOST_MARKS: u32 = 24;
@@ -109,12 +109,12 @@ pub fn install(setup: Setup) {
     };
     if INSTALLED.set(installed).is_ok() {
         MARKS.when(clear);
-        pengvin_core::hud::on_mark(hotkey);
+        pengvin_runtime::hud::on_mark(hotkey);
     }
 }
 
 pub fn key() -> Option<String> {
-    let key = pengvin_core::hud::mark_key();
+    let key = pengvin_runtime::hud::mark_key();
     key.bound().then(|| key.to_string())
 }
 
@@ -127,7 +127,7 @@ pub fn marked() -> bool {
 }
 
 pub fn recording() -> bool {
-    pengvin_loader::keyboard_events::controls::recording()
+    controls::recording()
 }
 
 pub fn attachment(mark: &str, extension: &str) -> String {
@@ -233,7 +233,7 @@ fn clear() -> bool {
 }
 
 fn notice(text: &str) {
-    pengvin_loader::mods::notice(text, NOTICE_MS);
+    pengvin_runtime::mods::notice(text, NOTICE_MS);
 }
 
 fn unix_ms() -> u64 {

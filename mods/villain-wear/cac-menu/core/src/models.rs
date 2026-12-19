@@ -44,16 +44,6 @@ impl Protagonist {
             Protagonist::Unknown => None,
         }
     }
-
-    /// Stable code for the restore record: the lead's key, 0 for `Unknown`.
-    pub fn code(self) -> u64 {
-        self.key().unwrap_or(0)
-    }
-
-    /// Inverse of `code`; any other value is `Unknown`.
-    pub fn from_code(code: u64) -> Protagonist {
-        if code == 0 { Protagonist::Unknown } else { Protagonist::from_model_key(code) }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,11 +63,6 @@ impl Kind {
             "vehicle" => Kind::Vehicle,
             _ => return None,
         })
-    }
-
-    /// Whether this kind could ever be a character the player is dressed as. Vehicles never are.
-    pub fn is_character(self) -> bool {
-        self != Kind::Vehicle
     }
 }
 
@@ -209,29 +194,6 @@ impl ModelCatalog {
         self.by_key.insert(key, self.models.len());
         self.models.push(Model { key, model: model.to_ascii_lowercase(), display: label.to_string(), kind, category: category.to_string(), sources: Sources::PEOPLE });
         true
-    }
-
-    /// Category names in first-seen order, each once, for the models that are characters.
-    pub fn categories(&self) -> Vec<&str> {
-        let mut seen = std::collections::HashSet::new();
-        self.models.iter().filter(|m| m.kind.is_character()).filter(|m| seen.insert(m.category.as_str())).map(|m| m.category.as_str()).collect()
-    }
-
-    /// Character models by category (None = all), kind (None = all), whether unnamed ones are listed, and a
-    /// case-insensitive query (every word must be in the shown name, model name or category).
-    pub fn search<'a>(&'a self, category: Option<&str>, kind: Option<Kind>, include_unnamed: bool, query: &str) -> Vec<&'a Model> {
-        let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
-        self.models
-            .iter()
-            .filter(|m| m.kind.is_character())
-            .filter(|m| category.is_none_or(|c| m.category == c))
-            .filter(|m| kind.is_none_or(|k| m.kind == k))
-            .filter(|m| include_unnamed || m.is_named())
-            .filter(|m| {
-                let hay = format!("{} {} {}", m.shown(), m.model, m.category).to_lowercase();
-                words.iter().all(|w| hay.contains(w.as_str()))
-            })
-            .collect()
     }
 }
 
@@ -400,33 +362,6 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_models_show_their_key_and_are_hidden_by_default() {
-        let c = ModelCatalog::from_tsv(SAMPLE).unwrap();
-        assert_eq!(c.get(0x42).unwrap().shown(), "Model 0x0000000000000042");
-        assert!(!c.get(0x42).unwrap().is_named());
-        assert_eq!(c.search(None, None, false, "").len(), 4, "vehicles never; the anonymous one only when asked");
-        assert_eq!(c.search(None, None, true, "").len(), 5);
-    }
-
-    #[test]
-    fn vehicles_are_never_character_models() {
-        let c = ModelCatalog::from_tsv(SAMPLE).unwrap();
-        assert!(c.search(None, None, true, "seacab").is_empty());
-        assert!(!c.categories().contains(&"vehicle"));
-        assert_eq!(c.categories(), vec!["npc", "player"]);
-    }
-
-    #[test]
-    fn search_filters_by_words_category_and_kind() {
-        let c = ModelCatalog::from_tsv(SAMPLE).unwrap();
-        assert_eq!(c.search(None, None, false, "vicki").len(), 1);
-        assert_eq!(c.search(None, None, false, "story000").len(), 2, "model names are searched too");
-        assert_eq!(c.search(Some("player"), None, false, "").len(), 2);
-        assert_eq!(c.search(None, Some(Kind::Player), false, "jason").len(), 1);
-        assert_eq!(c.search(None, Some(Kind::Animal), true, "").len(), 0);
-    }
-
-    #[test]
     fn malformed_input_is_an_error_with_a_line_number() {
         for (text, line) in [("zz\tm\td\tped\tnpc\n", 1), ("# c\n0x1\tm\td\tdog\tnpc\n", 2), ("0x1\tm\td\tped\n", 1), ("0x1\tm\td\tped\tnpc\tbogus\n", 1), ("0x1\ta\tb\tped\tnpc\n0x1\ta\tb\tped\tnpc\n", 2)] {
             let e = ModelCatalog::from_tsv(text).unwrap_err();
@@ -451,9 +386,6 @@ mod tests {
         assert_eq!(Protagonist::from_model_key(JASON_KEY), Protagonist::Jason);
         for k in [0, 1, VICKI_KEY, u64::MAX] {
             assert_eq!(Protagonist::from_model_key(k), Protagonist::Unknown);
-        }
-        for p in ALL_P {
-            assert_eq!(Protagonist::from_code(p.code()), p);
         }
     }
 
@@ -496,8 +428,6 @@ mod tests {
                 assert_ne!(verdict_for(k, p, &facts_ok(), A).level, Level::Works);
             }
         }
-        // the proven table is exactly one row
-        assert_eq!(PROVEN.len(), 1);
     }
 
     #[test]

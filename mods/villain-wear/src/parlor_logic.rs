@@ -38,20 +38,11 @@ pub enum ParlorModel {
 
 /// `parlor_model` from villain-wear-render.txt: (model, warning). The last line with the key wins; `#` starts a comment.
 pub fn parse_model(text: &str) -> (ParlorModel, Option<String>) {
-    let mut out = (ParlorModel::Mandy, None);
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once('=') else { continue };
-        if !k.trim().eq_ignore_ascii_case("parlor_model") {
-            continue;
-        }
-        out = match v.trim().to_ascii_lowercase().as_str() {
-            "mandy" => (ParlorModel::Mandy, None),
-            "lucia" => (ParlorModel::Lucia, None),
-            other => (ParlorModel::Mandy, Some(format!("parlor_model = {other:?}: mandy or lucia; mandy used"))),
-        };
+    match crate::probe_logic::config_value(text, "parlor_model").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("mandy") => (ParlorModel::Mandy, None),
+        Some("lucia") => (ParlorModel::Lucia, None),
+        Some(other) => (ParlorModel::Mandy, Some(format!("parlor_model = {other:?}: mandy or lucia; mandy used"))),
     }
-    out
 }
 
 /// The worn slots (item def +0x54) that hold a tattoo: Menyoo names.json `tattoos[].cat_hash` (140 places, joaat of the

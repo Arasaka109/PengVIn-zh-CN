@@ -12,8 +12,6 @@ use pengvin_mod::{Host, LogLevel};
 use crate::state::NoclipShared;
 
 const INTEGRATE: usize = 0x444_7040;
-const PLAYER_SLOT: usize = 0x74d_b168;
-const PLAYER_TYPE: usize = 0x62f_7170;
 const VELOCITY: usize = 0xd0;
 
 /// The entry bytes the detour replaces.
@@ -36,21 +34,18 @@ struct Settings {
     jump: f32,
 }
 
-fn word(mem: &Memory, at: usize) -> Option<usize> {
-    let mut bytes = [0; 8];
-    mem.read(at, &mut bytes)
-        .then(|| usize::from_le_bytes(bytes))
-}
-
 /// Selects the player whose movement is scaled, or none when `active` is false or both
 /// multipliers are 1.
 pub(crate) fn update(mem: Option<&Memory>, base: usize, active: bool, speed: f32, jump: f32) {
     let source = match mem {
         Some(mem) if active && base != 0 && (speed != 1.0 || jump != 1.0) => {
-            word(mem, base + PLAYER_SLOT)
-                .filter(|&ped| word(mem, ped) == Some(base + PLAYER_TYPE))
-                .and_then(|ped| word(mem, ped + 0x38))
-                .unwrap_or(0)
+            pengvin_mod::title::Scene {
+                base,
+                read: &|at, bytes| mem.read(at, bytes),
+                write: &|_, _| false,
+            }
+            .source()
+            .unwrap_or(0)
         }
         _ => 0,
     };
@@ -73,7 +68,7 @@ pub(crate) fn install(host: Host, noclip: Arc<NoclipShared>) {
     if base == 0
         || !matches(INTEGRATE, &ENTRY)
         || !matches(INTEGRATE + 0x9c, &OWNER_AND_VELOCITY)
-        || PLAYER_SLOT + 8 > size
+        || pengvin_mod::title::PLAYER_SLOT + 8 > size
     {
         host.log(
             LogLevel::Warn,

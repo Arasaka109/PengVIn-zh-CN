@@ -5,8 +5,8 @@ use pengvin_formats::texture::{Desc, Dimension, Layout, Pipes, Swizzle};
 
 use super::pieces::place;
 use super::readback::ReadError;
-use super::send::{Sent, ShowSeam};
-use super::{HostOp, HostTexture, HostTextures, Model, Retiring, Shown};
+use super::send::{Recorded, Sent, ShowSeam};
+use super::{HostOp, HostTexture, HostTextures, Model, Retiring, Shown, Staged};
 use crate::d3d12x::streamed_textures::{CopyRange, Destination, Kind, Op, Premise, Range};
 use crate::vk::context::VkContext;
 use crate::vk::ffi::*;
@@ -270,16 +270,6 @@ impl ShowSeam for Shows {
     }
 }
 
-struct Rig {
-    ctx: &'static VkContext,
-    retiler: GpuRetiler,
-    host: Arc<HostTextures>,
-    retired: Retired,
-    shows: Shows,
-    rng: Rng,
-    peak: (u64, u64),
-}
-
 fn names(ops: &[HostOp]) -> Vec<String> {
     ops.iter()
         .map(|op| match op {
@@ -290,6 +280,15 @@ fn names(ops: &[HostOp]) -> Vec<String> {
         .collect()
 }
 
+struct Rig {
+    ctx: &'static VkContext,
+    retiler: GpuRetiler,
+    host: Arc<HostTextures>,
+    retired: Retired,
+    shows: Shows,
+    rng: Rng,
+}
+
 impl Rig {
     fn new(seed: u64) -> Self {
         let ctx = VkContext::global().expect("VkContext::global");
@@ -297,7 +296,6 @@ impl Rig {
         let retired = Retired::default();
         let keep = retired.clone();
         let host = HostTextures::new(ctx, move |r| keep.0.lock().unwrap().push(r));
-        eprintln!("host textures: adapter {}", ctx.device_name);
         Self {
             ctx,
             retiler,
@@ -305,18 +303,34 @@ impl Rig {
             retired,
             shows: Shows::default(),
             rng: Rng(seed),
-            peak: (0, 0),
         }
     }
 
-    fn texture(&mut self, case: &Case, first: u32) -> Option<Arc<HostTexture>> {
-        let t = self
-            .host
+    fn texture(&self, case: &Case, first: u32) -> Arc<HostTexture> {
+        self.host
             .create(&case.full(), first)
-            .expect("a host texture");
-        let s = self.host.heap().stats();
-        self.peak = (self.peak.0.max(s.blocks), self.peak.1.max(s.used_bytes));
-        Some(t)
+            .expect("a host texture")
+    }
+
+    fn hand_out(&self, model: &Model, case: &Case, src: &Source, first: u32) -> (u64, u64) {
+        let texture = self.texture(case, first);
+        let id = texture.id();
+        let handle = model.hand_out(&case.range(&src.layout, first), Some(texture));
+        (handle, id)
+    }
+
+    fn set_levels(&self, model: &Model, case: &Case, handle: u64, first: u32) -> u64 {
+        let texture = self.texture(case, first);
+        let id = texture.id();
+        model.set_levels(handle, first, Some(texture));
+        id
+    }
+
+    fn stage_every(&self, case: &Case, src: &Source) -> Staged {
+        let every: Vec<(u32, u32)> = (0..case.levels()).map(|level| (level, 0)).collect();
+        self.host
+            .stage_bytes(&src.tiled, &src.layout, 0, &every)
+            .expect("staging memory")
     }
 
     fn read(&self, model: &Model, handle: u64, span: (u64, u64)) -> (usize, (u64, u64)) {
@@ -324,13 +338,13 @@ impl Rig {
         (at as usize, span)
     }
 
-    fn land(
+    fn land<'s>(
         &mut self,
         model: &Model,
-        src: &Source,
+        src: &'s Source,
         read: (usize, (u64, u64)),
         most: Option<usize>,
-    ) -> Vec<(usize, usize)> {
+    ) -> Vec<(Destination, &'s [u8])> {
         let (at, (start, end)) = read;
         let len = (end - start) as usize;
         let mut cuts: Vec<usize> = (0..6)
@@ -339,29 +353,22 @@ impl Rig {
         cuts.extend([0, len]);
         cuts.sort_unstable();
         cuts.dedup();
-        let mut pieces: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+        let mut pieces: Vec<_> = cuts.windows(2).map(|w| {
+            let (a, b) = (w[0], w[1]);
+            (model.destination(at + a, b - a), &src.tiled[start as usize + a..start as usize + b])
+        }).collect();
         self.rng.shuffle(&mut pieces);
         let rest = pieces.split_off(most.unwrap_or(pieces.len()).min(pieces.len()));
-        for (a, b) in pieces {
-            self.land_piece(model, src, at, start, (a, b));
+        for piece in pieces {
+            self.land_piece(model, src, piece);
         }
         rest
     }
 
-    fn land_piece(
-        &mut self,
-        model: &Model,
-        src: &Source,
-        at: usize,
-        start: u64,
-        piece: (usize, usize),
-    ) {
-        let (a, b) = piece;
-        let into = model.destination(at + a, b - a);
+    fn land_piece(&self, model: &Model, src: &Source, (into, from): (Destination, &[u8])) {
         let Destination::Buffer(hold) = &into else {
             panic!("a read's destination is its buffer");
         };
-        let from = &src.tiled[start as usize + a..start as usize + b];
         // SAFETY: the hold's bytes, which this request alone writes.
         unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), hold.at(), from.len()) };
         if let Some(landed) = model.landed(into, true) {
@@ -369,42 +376,47 @@ impl Rig {
         }
     }
 
-    fn send(&mut self, model: &Model) -> (Vec<String>, Sent) {
-        let ops = model.take();
-        let named = names(&ops);
+    fn fetch(&mut self, model: &Model, src: &Source, handle: u64, spans: Vec<(u64, u64)>) {
+        let reads: Vec<_> = spans
+            .into_iter()
+            .map(|s| self.read(model, handle, s))
+            .collect();
+        model.issued(handle);
+        for read in reads {
+            self.land(model, src, read, None);
+        }
+    }
+
+    fn record<'m>(&self, model: &'m Model, ops: Vec<HostOp>) -> Recorded<'m> {
         let mut recorded = None;
-        let (host, retiler) = (&self.host, &self.retiler);
         self.ctx
             .submit_one_shot(self.ctx.graphics_queue(), |cmd| {
-                recorded = Some(host.record(model, retiler, cmd, ops));
+                recorded = Some(self.host.record(model, &self.retiler, cmd, ops));
                 Ok(())
             })
             .expect("the ops' submission");
-        let (sent, shows) = recorded.expect("recorded").submitted();
+        recorded.expect("recorded")
+    }
+
+    fn submit(&mut self, model: &Model, ops: Vec<HostOp>) {
+        let (sent, shows) = self.record(model, ops).submitted();
         shows.made(&mut self.shows, false);
+        drop(sent);
+    }
+
+    fn send(&mut self, model: &Model) -> (Vec<String>, Sent) {
+        let (named, _, sent) = self.send_seeing_inits(model);
         (named, sent)
     }
 
     fn send_seeing_inits(&mut self, model: &Model) -> (Vec<String>, Vec<u64>, Sent) {
         let ops = model.take();
         let named = names(&ops);
-        let mut recorded = None;
-        let (host, retiler) = (&self.host, &self.retiler);
-        self.ctx
-            .submit_one_shot(self.ctx.graphics_queue(), |cmd| {
-                recorded = Some(host.record(model, retiler, cmd, ops));
-                Ok(())
-            })
-            .expect("the ops' submission");
-        let recorded = recorded.expect("recorded");
+        let recorded = self.record(model, ops);
         let inited = recorded.inited();
         let (sent, shows) = recorded.submitted();
         shows.made(&mut self.shows, false);
         (named, inited, sent)
-    }
-
-    fn read_back(&self, texture: &HostTexture) -> Vec<Vec<u8>> {
-        self.read_back_slice(texture, 0)
     }
 
     fn read_back_slice(&self, texture: &HostTexture, slice: u32) -> Vec<Vec<u8>> {
@@ -419,25 +431,11 @@ impl Rig {
             let (w, h, d) = image.mip_extent(level);
             let (ew, eh, _) = image.mip_element_extent(level);
             let len = u64::from(ew) * u64::from(eh) * element;
-            regions.push(VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                bufferOffset: at,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers {
-                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mipLevel: level,
-                    baseArrayLayer: slice,
-                    layerCount: 1,
-                },
-                imageOffset: VkOffset3D::default(),
-                imageExtent: VkExtent3D {
-                    width: w,
-                    height: h,
-                    depth: d,
-                },
-            });
+            regions.push(VkBufferImageCopy2::packed(
+                at,
+                VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, level, slice),
+                [w, h, d],
+            ));
             lens.push(len);
             at = (at + len).next_multiple_of(16);
         }
@@ -446,36 +444,12 @@ impl Rig {
             .create_buffer(at.max(16), VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false)
             .expect("a readback buffer");
         ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-            let copy = VkCopyImageToBufferInfo2 {
-                sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
-                pNext: std::ptr::null(),
-                srcImage: image.image,
-                srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-                dstBuffer: buffer.buffer,
-                regionCount: regions.len() as u32,
-                pRegions: regions.as_ptr(),
-            };
-            unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
-            let to_host = VkMemoryBarrier2 {
-                sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                pNext: std::ptr::null(),
-                srcStageMask: VK_PIPELINE_STAGE_2_COPY_BIT,
-                srcAccessMask: VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                dstStageMask: VK_PIPELINE_STAGE_2_HOST_BIT,
-                dstAccessMask: VK_ACCESS_2_HOST_READ_BIT,
-            };
-            let dep = VkDependencyInfo {
-                sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                pNext: std::ptr::null(),
-                dependencyFlags: 0,
-                memoryBarrierCount: 1,
-                pMemoryBarriers: &to_host,
-                bufferMemoryBarrierCount: 0,
-                pBufferMemoryBarriers: std::ptr::null(),
-                imageMemoryBarrierCount: 0,
-                pImageMemoryBarriers: std::ptr::null(),
-            };
-            unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
+            unsafe { ctx.image_to_buffer(cmd, (image.image, VK_IMAGE_LAYOUT_GENERAL), buffer.buffer, &regions) };
+            let to_host = VkMemoryBarrier2::between(
+                (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+                (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT),
+            );
+            unsafe { ctx.barriers(cmd, &[to_host], &[], &[]) };
             Ok(())
         })
         .expect("read back");
@@ -493,7 +467,6 @@ impl Rig {
                 .to_vec()
             })
             .collect();
-        ctx.destroy_buffer_alloc(buffer);
         out
     }
 
@@ -501,7 +474,7 @@ impl Rig {
         let (shown_first, texture) = model.shown(handle).expect("a texture shown");
         assert_eq!(shown_first, first, "{case:?}");
         assert_eq!(texture.first(), first);
-        let got = self.read_back(&texture);
+        let got = self.read_back_slice(&texture, 0);
         assert_eq!(got.len() as u32, case.levels() - first);
         for (i, level) in got.iter().enumerate() {
             let title = first as usize + i;
@@ -523,9 +496,7 @@ fn grow_and_drop(rig: &mut Rig, case: &Case) {
     let first = 4.min(n - 2);
     let images = rig.host.heap().images();
 
-    let t1 = rig.texture(case, first);
-    let id1 = t1.as_ref().unwrap().id();
-    let h = model.hand_out(&case.range(&src.layout, first), t1);
+    let (h, id1) = rig.hand_out(&model, case, &src, first);
     let read: Vec<_> = spans(&src.layout, first, n)
         .into_iter()
         .map(|s| rig.read(&model, h, s))
@@ -552,17 +523,9 @@ fn grow_and_drop(rig: &mut Rig, case: &Case) {
     drop(sent);
     rig.check_shown(&model, h, &src, case, first);
 
-    let t2 = rig.texture(case, 0);
-    let (id2, bytes1) = (t2.as_ref().unwrap().id(), model.shown(h).unwrap().1.bytes());
-    model.set_levels(h, 0, t2);
-    let read: Vec<_> = spans(&src.layout, 0, first)
-        .into_iter()
-        .map(|s| rig.read(&model, h, s))
-        .collect();
-    model.issued(h);
-    for read in read {
-        rig.land(&model, &src, read, None);
-    }
+    let bytes1 = model.shown(h).unwrap().1.bytes();
+    let id2 = rig.set_levels(&model, case, h, 0);
+    rig.fetch(&model, &src, h, spans(&src.layout, 0, first));
     let staged = rig.host.counts().staged;
     let (named, sent) = rig.send(&model);
     let tail = [format!("C{id1}>{id2}"), format!("S{id2}@0")];
@@ -593,9 +556,7 @@ fn grow_and_drop(rig: &mut Rig, case: &Case) {
     );
     rig.check_shown(&model, h, &src, case, 0);
 
-    let t3 = rig.texture(case, 3);
-    let id3 = t3.as_ref().unwrap().id();
-    model.set_levels(h, 3, t3);
+    let id3 = rig.set_levels(&model, case, h, 3);
     model.issued(h);
     let (named, sent) = rig.send(&model);
     assert_eq!(named, [format!("C{id2}>{id3}"), format!("S{id3}@3")]);
@@ -615,25 +576,14 @@ fn landing_out_of_order(rig: &mut Rig, case: &Case) {
     let src = source(case, &mut rig.rng);
     let n = case.levels();
 
-    let ta = rig.texture(case, 4);
-    let ida = ta.as_ref().unwrap().id();
-    let h = model.hand_out(&case.range(&src.layout, 4), ta);
+    let (h, ida) = rig.hand_out(&model, case, &src, 4);
     let a: Vec<_> = spans(&src.layout, 4, n)
         .into_iter()
         .map(|s| rig.read(&model, h, s))
         .collect();
     model.issued(h);
-    let tb = rig.texture(case, 2);
-    let idb = tb.as_ref().unwrap().id();
-    model.set_levels(h, 2, tb);
-    let b: Vec<_> = spans(&src.layout, 2, 4)
-        .into_iter()
-        .map(|s| rig.read(&model, h, s))
-        .collect();
-    model.issued(h);
-    for read in b {
-        rig.land(&model, &src, read, None);
-    }
+    let idb = rig.set_levels(&model, case, h, 2);
+    rig.fetch(&model, &src, h, spans(&src.layout, 2, 4));
     let (named, sent) = rig.send(&model);
     assert!(
         named.iter().all(|n| n == &format!("U{idb}")),
@@ -668,11 +618,8 @@ fn landing_out_of_order(rig: &mut Rig, case: &Case) {
     model.release(h);
     rig.retired.drain();
 
-    let t1 = rig.texture(case, 4);
-    let t2 = rig.texture(case, 4);
-    let (id1, id2) = (t1.as_ref().unwrap().id(), t2.as_ref().unwrap().id());
-    let h1 = model.hand_out(&case.range(&src.layout, 4), t1);
-    let h2 = model.hand_out(&case.range(&src.layout, 4), t2);
+    let (h1, id1) = rig.hand_out(&model, case, &src, 4);
+    let (h2, id2) = rig.hand_out(&model, case, &src, 4);
     let r1 = rig.read(&model, h1, (0, src.layout.bytes_from(4)));
     let r2 = rig.read(&model, h2, (0, src.layout.bytes_from(4)));
     model.issued(h1);
@@ -680,8 +627,7 @@ fn landing_out_of_order(rig: &mut Rig, case: &Case) {
     rig.land(&model, &src, r2, None);
     rig.land(&model, &src, r1, None);
     let shows = rig.shows.0.len();
-    let (named, sent) = rig.send(&model);
-    eprintln!("host textures: two handles opened 1 then 2, landing 2 then 1: queue {named:?}");
+    let (_, sent) = rig.send(&model);
     assert_eq!(rig.shows.0[shows..], [(h2, 4, id2), (h1, 4, id1)]);
     drop(sent);
     rig.check_shown(&model, h1, &src, case, 4);
@@ -696,9 +642,7 @@ fn released_in_flight(rig: &mut Rig, case: &Case) {
     let model = Model::default();
     let src = source(case, &mut rig.rng);
     let n = case.levels();
-    let t = rig.texture(case, 0);
-    let id = t.as_ref().unwrap().id();
-    let h = model.hand_out(&case.range(&src.layout, 0), t);
+    let (h, id) = rig.hand_out(&model, case, &src, 0);
     let reads: Vec<_> = spans(&src.layout, 0, n)
         .into_iter()
         .map(|s| rig.read(&model, h, s))
@@ -713,8 +657,9 @@ fn released_in_flight(rig: &mut Rig, case: &Case) {
         !rig.retired.holds(id),
         "the upload queued holds the texture"
     );
+    assert!(matches!(model.destination(reads[1].0, 1), Destination::Refused));
     for piece in rest {
-        rig.land_piece(&model, &src, reads[1].0, reads[1].1.0, piece);
+        rig.land_piece(&model, &src, piece);
     }
     assert_eq!(
         model.buffered(),
@@ -739,24 +684,7 @@ fn streamed_textures_are_uploaded_copied_and_shown_on_the_card() {
     let mut rig = Rig::new(0x4e56_3065);
     let small = (0..FORMATS.len()).flat_map(|format| [(format, 0), (format, 1)]);
     for (format, side) in small.chain([(BC7, 2)]) {
-        let case = Case::new(format, side);
-        let before = rig.host.counts();
-        grow_and_drop(&mut rig, &case);
-        let c = rig.host.counts();
-        eprintln!(
-            "host textures: {:>5} {:>4}x{:<4} {:>2} levels: uploads {} retiles {} copies {} \
-             regions {} shows {} staged {} B",
-            case.name,
-            case.side,
-            case.side,
-            case.levels(),
-            c.uploads - before.uploads,
-            c.retiles - before.retiles,
-            c.copies - before.copies,
-            c.regions - before.regions,
-            c.shows - before.shows,
-            c.staged_bytes - before.staged_bytes,
-        );
+        grow_and_drop(&mut rig, &Case::new(format, side));
     }
     landing_out_of_order(&mut rig, &Case::new(2, 1));
     landing_out_of_order(&mut rig, &Case::new(3, 2));
@@ -765,29 +693,6 @@ fn streamed_textures_are_uploaded_copied_and_shown_on_the_card() {
 
     let c = rig.host.counts();
     let s = rig.host.heap().stats();
-    let mib = |b: u64| b as f64 / f64::from(1 << 20);
-    eprintln!(
-        "host textures: | textures made | destroyed | uploads | retiles | copies | regions | shows | staged | staged MiB | not recorded | heap blocks (peak) | heap used MiB (peak) | heap images, used at the end |"
-    );
-    eprintln!(
-        "host textures: | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {} | {} ({}) | {:.2} ({:.2}) | {}, {} |",
-        c.made,
-        c.destroyed,
-        c.uploads,
-        c.retiles,
-        c.copies,
-        c.regions,
-        c.shows,
-        c.staged,
-        mib(c.staged_bytes),
-        c.not_recorded,
-        s.blocks,
-        rig.peak.0,
-        mib(s.used_bytes),
-        mib(rig.peak.1),
-        rig.host.heap().images(),
-        s.used_bytes,
-    );
     assert_eq!(c.not_recorded, 0);
     assert_eq!(
         (c.made, c.staged_live),
@@ -851,17 +756,8 @@ fn read_back_grow_and_drop(rig: &mut Rig, case: &Case) {
     let n = case.levels();
     let first = 4.min(n - 2);
 
-    let t1 = rig.texture(case, first);
-    let h = model.hand_out(&case.range(&src.layout, first), t1);
-    let reads: Vec<_> = reads_of(case, &src.layout, first, n)
-        .into_iter()
-        .map(|s| rig.read(&model, h, s))
-        .collect();
-    model.issued(h);
-    for read in reads {
-        rig.land(&model, &src, read, None);
-    }
-    let id1 = model.shown(h).expect("complete").1.id();
+    let (h, id1) = rig.hand_out(&model, case, &src, first);
+    rig.fetch(&model, &src, h, reads_of(case, &src.layout, first, n));
     assert!(matches!(
         rig.host.read_shown(&model, h, first, 0),
         Err(ReadError::Unsent { texture }) if texture == id1
@@ -869,16 +765,8 @@ fn read_back_grow_and_drop(rig: &mut Rig, case: &Case) {
     drop(rig.send(&model).1);
     read_every_level(rig, &model, h, &src, case, first);
 
-    let t2 = rig.texture(case, 0);
-    model.set_levels(h, 0, t2);
-    let reads: Vec<_> = reads_of(case, &src.layout, 0, first)
-        .into_iter()
-        .map(|s| rig.read(&model, h, s))
-        .collect();
-    model.issued(h);
-    for read in reads {
-        rig.land(&model, &src, read, None);
-    }
+    rig.set_levels(&model, case, h, 0);
+    rig.fetch(&model, &src, h, reads_of(case, &src.layout, 0, first));
     let (named, sent) = rig.send(&model);
     assert!(
         named.iter().any(|n| n.starts_with('C')),
@@ -887,8 +775,7 @@ fn read_back_grow_and_drop(rig: &mut Rig, case: &Case) {
     drop(sent);
     read_every_level(rig, &model, h, &src, case, 0);
 
-    let t3 = rig.texture(case, 3);
-    model.set_levels(h, 3, t3);
+    rig.set_levels(&model, case, h, 3);
     model.issued(h);
     let (named, sent) = rig.send(&model);
     assert_eq!(named.len(), 2, "{named:?}: a copy and a show");
@@ -915,16 +802,8 @@ fn read_back_after_record(rig: &mut Rig, case: &Case) {
     let src = source(case, &mut rig.rng);
     let n = case.levels();
     let upload = |rig: &mut Rig, model: &Model| {
-        let t = rig.texture(case, 0);
-        let h = model.hand_out(&case.range(&src.layout, 0), t);
-        let reads: Vec<_> = spans(&src.layout, 0, n)
-            .into_iter()
-            .map(|s| rig.read(model, h, s))
-            .collect();
-        model.issued(h);
-        for read in reads {
-            rig.land(model, &src, read, None);
-        }
+        let (h, _) = rig.hand_out(model, case, &src, 0);
+        rig.fetch(model, &src, h, spans(&src.layout, 0, n));
         h
     };
 
@@ -988,7 +867,7 @@ fn read_back_after_record(rig: &mut Rig, case: &Case) {
     let (host, retiler) = (&rig.host, &rig.retiler);
     let refused = std::thread::scope(|scope| {
         let mut reader = None;
-        let done = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+        let done = ctx.submit_one_shot::<()>(ctx.graphics_queue(), |cmd| {
             let recorded = host.record(&model, retiler, cmd, ops);
             let texture = &texture;
             reader = Some(scope.spawn(move || host.read_level(texture, 0, 0)));
@@ -1031,33 +910,17 @@ fn kept_levels_from_a_submitted_upload(rig: &mut Rig, case: &Case) {
     let n = case.levels();
     let first = 4.min(n - 2);
 
-    let a = rig.texture(case, first).expect("texture A");
+    let a = rig.texture(case, first);
     let ida = a.id();
     let h = model.hand_out(&case.range(&src.layout, first), Some(a.clone()));
-    let reads: Vec<_> = spans(&src.layout, first, n)
-        .into_iter()
-        .map(|s| rig.read(&model, h, s))
-        .collect();
-    model.issued(h);
-    for read in reads {
-        rig.land(&model, &src, read, None);
-    }
+    rig.fetch(&model, &src, h, spans(&src.layout, first, n));
     let (_, inited, sent) = rig.send_seeing_inits(&model);
     assert_eq!(inited, [ida], "the upload's recording gives A its layout");
     drop(sent);
     assert!(a.has_layout(), "A's layout forgotten once its submission was made");
 
-    let b = rig.texture(case, 0).expect("texture B");
-    let idb = b.id();
-    model.set_levels(h, 0, Some(b.clone()));
-    let reads: Vec<_> = spans(&src.layout, 0, first)
-        .into_iter()
-        .map(|s| rig.read(&model, h, s))
-        .collect();
-    model.issued(h);
-    for read in reads {
-        rig.land(&model, &src, read, None);
-    }
+    let idb = rig.set_levels(&model, case, h, 0);
+    rig.fetch(&model, &src, h, spans(&src.layout, 0, first));
     let (named, inited, sent) = rig.send_seeing_inits(&model);
     assert!(
         named.contains(&format!("C{ida}>{idb}")),
@@ -1069,7 +932,7 @@ fn kept_levels_from_a_submitted_upload(rig: &mut Rig, case: &Case) {
         "{named:?}: only B is given a layout; A, the copy's source, keeps its own"
     );
     drop(sent);
-    let got = rig.read_back(&a);
+    let got = rig.read_back_slice(&a, 0);
     for (i, level) in got.iter().enumerate() {
         let title = first + i as u32;
         assert!(
@@ -1081,11 +944,7 @@ fn kept_levels_from_a_submitted_upload(rig: &mut Rig, case: &Case) {
         );
     }
     rig.check_shown(&model, h, &src, case, 0);
-    eprintln!(
-        "host textures: {} {}x{}: A ({ida}) given its layout once, B ({idb}) once; both read back",
-        case.name, case.side, case.side
-    );
-    drop((a, b));
+    drop(a);
     model.release(h);
     rig.retired.drain();
 }
@@ -1116,11 +975,6 @@ fn streamed_textures_are_read_back_level_by_level_on_the_card() {
     read_back_after_record(&mut rig, &Case::new(2, 1));
     read_back_after_record(&mut rig, &Case::new(3, 0));
     let c = rig.host.counts();
-    eprintln!(
-        "host textures: read back {} levels, {} B, {} waited for their submission; uploads {} \
-         copies {} shows {}",
-        c.reads, c.read_bytes, c.read_waits, c.uploads, c.copies, c.shows
-    );
     assert_eq!(c.not_recorded, 0);
     assert_eq!(c.read_waits, 4, "each after-record case waits twice");
     assert_eq!(
@@ -1135,7 +989,7 @@ fn read_back_card_copied(rig: &mut Rig, case: &Case) {
     let model = Model::default();
     let src = source(case, &mut rig.rng);
     let n = case.levels();
-    let texture = rig.texture(case, 0).expect("a texture");
+    let texture = rig.texture(case, 0);
     let range = Range {
         kind: Kind::Loaded,
         ..case.range(&src.layout, 0)
@@ -1164,49 +1018,25 @@ fn read_back_card_copied(rig: &mut Rig, case: &Case) {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped.add(at), bytes.len())
             };
             let (w, h, d) = image.mip_extent(level);
-            regions.push(VkBufferImageCopy2 {
-                sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-                pNext: std::ptr::null(),
-                bufferOffset: at as u64,
-                bufferRowLength: 0,
-                bufferImageHeight: 0,
-                imageSubresource: VkImageSubresourceLayers {
-                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mipLevel: level,
-                    baseArrayLayer: slice,
-                    layerCount: 1,
-                },
-                imageOffset: VkOffset3D::default(),
-                imageExtent: VkExtent3D {
-                    width: w,
-                    height: h,
-                    depth: d,
-                },
-            });
+            regions.push(VkBufferImageCopy2::packed(
+                at as u64,
+                VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, level, slice),
+                [w, h, d],
+            ));
             at = (at + bytes.len()).next_multiple_of(16);
         }
     }
     let mut recorded = None;
     ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
         recorded = Some(host.record(&model, retiler, cmd, ops));
-        let info = VkCopyBufferToImageInfo2 {
-            sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-            pNext: std::ptr::null(),
-            srcBuffer: buffer.buffer,
-            dstImage: image.image,
-            dstImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-            regionCount: regions.len() as u32,
-            pRegions: regions.as_ptr(),
-        };
         // SAFETY: the texture and the buffer are live; the image is in the general layout.
-        unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &info) };
+        unsafe { ctx.buffer_to_image(cmd, buffer.buffer, (image.image, VK_IMAGE_LAYOUT_GENERAL), &regions) };
         Ok(())
     })
     .expect("the copies' submission");
     let (sent, shows) = recorded.expect("recorded").submitted();
     shows.made(&mut rig.shows, false);
     drop(sent);
-    ctx.destroy_buffer_alloc(buffer);
     let mut wrong = Vec::new();
     for level in 0..n {
         for slice in 0..case.slices {
@@ -1275,19 +1105,13 @@ fn array_grow_and_drop(rig: &mut Rig, case: &Case) -> Vec<(&'static str, Vec<(u3
     let whole = (0, src.layout.size);
     let mut wrong = Vec::new();
 
-    let t1 = rig.texture(case, first);
-    let h = model.hand_out(&case.range(&src.layout, first), t1);
-    let read = rig.read(&model, h, whole);
-    model.issued(h);
-    rig.land(&model, &src, read, None);
+    let (h, _) = rig.hand_out(&model, case, &src, first);
+    rig.fetch(&model, &src, h, vec![whole]);
     drop(rig.send(&model).1);
     wrong.push(("uploaded", wrong_pieces(rig, &model, h, &src, case, first)));
 
-    let t2 = rig.texture(case, 0);
-    model.set_levels(h, 0, t2);
-    let read = rig.read(&model, h, whole);
-    model.issued(h);
-    rig.land(&model, &src, read, None);
+    rig.set_levels(&model, case, h, 0);
+    rig.fetch(&model, &src, h, vec![whole]);
     let (named, sent) = rig.send(&model);
     assert!(
         named.iter().any(|n| n.starts_with('C')),
@@ -1296,8 +1120,7 @@ fn array_grow_and_drop(rig: &mut Rig, case: &Case) -> Vec<(&'static str, Vec<(u3
     drop(sent);
     wrong.push(("grown", wrong_pieces(rig, &model, h, &src, case, 0)));
 
-    let t3 = rig.texture(case, 3);
-    model.set_levels(h, 3, t3);
+    rig.set_levels(&model, case, h, 3);
     model.issued(h);
     let (named, sent) = rig.send(&model);
     assert_eq!(named.len(), 2, "{named:?}: a copy and a show");
@@ -1320,16 +1143,6 @@ fn streamed_texture_arrays_are_uploaded_level_by_level_and_slice_by_slice_on_the
             for case in [case.array(4), case.cube()] {
                 let kind = if case.cube { "cube" } else { "array" };
                 for (step, wrong) in array_grow_and_drop(&mut rig, &case) {
-                    eprintln!(
-                        "host textures: {:>5} {:>4}x{:<4} {kind:>5} x{} {step:>8}: {} of {} \
-                         (level, slice) read back other bytes {wrong:?}",
-                        case.name,
-                        case.side,
-                        case.side,
-                        case.slices,
-                        wrong.len(),
-                        case.levels() * case.slices,
-                    );
                     if !wrong.is_empty() {
                         failed.push(format!(
                             "{} {}x{} {kind} x{} {step}",
@@ -1359,9 +1172,7 @@ fn upload_whole(rig: &mut Rig, case: &Case) -> Result<Vec<(u32, u32)>, String> {
         .create(&case.full(), 0)
         .map_err(|why| format!("no texture: {why}"))?;
     let h = model.hand_out(&case.range(&src.layout, 0), Some(texture.clone()));
-    let read = rig.read(&model, h, (0, src.layout.size));
-    model.issued(h);
-    rig.land(&model, &src, read, None);
+    rig.fetch(&model, &src, h, vec![(0, src.layout.size)]);
     drop(rig.send(&model).1);
     let mut wrong = Vec::new();
     for level in 0..case.levels() {
@@ -1382,12 +1193,8 @@ fn upload_whole(rig: &mut Rig, case: &Case) -> Result<Vec<(u32, u32)>, String> {
 #[test]
 fn streamed_textures_with_no_direct_storage_view_are_uploaded_on_the_card() {
     let mut rig = Rig::new(0x4e56_3070);
-    let adapter = rig.ctx.device_name.clone();
     let mut staged: Vec<(u32, bool)> = Vec::new();
     for volume in [false, true] {
-        let kind = if volume { "volume" } else { "2D" };
-        let (mut direct, mut through, mut neither, mut refused) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut formats_seen = Vec::new();
         for dxgi in 0..=255 {
             let Some(info) = dxgi_format_info(dxgi) else {
@@ -1400,27 +1207,18 @@ fn streamed_textures_with_no_direct_storage_view_are_uploaded_on_the_card() {
                 ..case.full()
             };
             let made = rig.host.create(&full, 0);
-            match made.as_ref().map(|t| t.image()) {
-                Err(why) if why.to_string().contains("neither itself nor") => neither.push(dxgi),
-                Err(why) => refused.push(format!("{dxgi} ({why})")),
-                Ok(None) => refused.push(format!("{dxgi}")),
-                Ok(Some(image)) if writes_directly(image) => direct.push(dxgi),
-                Ok(_) if writes_staged(&info) => {
-                    through.push(dxgi);
-                    if !formats_seen.contains(&info.vk_format) {
-                        formats_seen.push(info.vk_format);
-                        staged.push((dxgi, volume));
-                    }
-                }
-                Ok(_) => neither.push(dxgi),
+            let Ok(Some(image)) = made.as_ref().map(|t| t.image()) else {
+                continue;
+            };
+            if !writes_directly(image)
+                && writes_staged(&info)
+                && !formats_seen.contains(&info.vk_format)
+            {
+                formats_seen.push(info.vk_format);
+                staged.push((dxgi, volume));
             }
         }
         rig.retired.drain();
-        eprintln!(
-            "host textures: adapter {adapter}: {kind}: no direct storage view: staged {through:?}, \
-             neither {neither:?}; refused by the card {refused:?}; direct {}",
-            direct.len()
-        );
     }
 
     let mut cases = Vec::new();
@@ -1441,31 +1239,12 @@ fn streamed_textures_with_no_direct_storage_view_are_uploaded_on_the_card() {
     }
     let mut failed = Vec::new();
     for case in &cases {
-        let kind = match (case.depth > 1, case.cube, case.slices) {
-            (true, ..) => "volume".to_owned(),
-            (_, true, _) => "cube".to_owned(),
-            (_, _, 1) => "single".to_owned(),
-            (_, _, n) => format!("array x{n}"),
+        let before = rig.host.counts().not_recorded;
+        let Ok(wrong) = upload_whole(&mut rig, case) else {
+            continue;
         };
-        let what = format!("{} {}x{} {kind}", case.name, case.side, case.side);
-        let before = rig.host.counts();
-        match upload_whole(&mut rig, case) {
-            Err(why) => eprintln!("host textures: adapter {adapter}: {what}: skipped, {why}"),
-            Ok(wrong) => {
-                let c = rig.host.counts();
-                eprintln!(
-                    "host textures: adapter {adapter}: {what}: {} of {} (level, slice) read back \
-                     other bytes or none {wrong:?}; retiles {} not recorded {} shows {}",
-                    wrong.len(),
-                    case.levels() * case.slices,
-                    c.retiles - before.retiles,
-                    c.not_recorded - before.not_recorded,
-                    c.shows - before.shows,
-                );
-                if !wrong.is_empty() || c.not_recorded != before.not_recorded {
-                    failed.push(what);
-                }
-            }
+        if !wrong.is_empty() || rig.host.counts().not_recorded != before {
+            failed.push(format!("{case:?}: {wrong:?}"));
         }
     }
     let c = rig.host.counts();
@@ -1479,39 +1258,24 @@ fn streamed_textures_with_no_direct_storage_view_are_uploaded_on_the_card() {
     assert_eq!(rig.host.heap().images(), 0);
 }
 
-#[test]
-fn a_texture_a_retile_was_left_out_of_is_not_shown() {
-    let mut rig = Rig::new(0x4e56_3071);
+fn smallest(seed: u64) -> (Rig, Case, Source, Model) {
+    let mut rig = Rig::new(seed);
     let case = Case::new(0, 0);
     let src = source(&case, &mut rig.rng);
-    let model = Model::default();
+    (rig, case, src, Model::default())
+}
+
+#[test]
+fn a_texture_a_retile_was_left_out_of_is_not_shown() {
+    let (mut rig, case, src, model) = smallest(0x4e56_3071);
     let n = case.levels();
-    let every: Vec<(u32, u32)> = (0..n).map(|level| (level, 0)).collect();
-    let staged = |rig: &Rig| {
-        rig.host
-            .stage_bytes(&src.tiled, &src.layout, 0, &every)
-            .expect("staging memory")
-    };
-    let send = |rig: &mut Rig, ops: Vec<HostOp>| {
-        let mut recorded = None;
-        let (host, retiler) = (&rig.host, &rig.retiler);
-        rig.ctx
-            .submit_one_shot(rig.ctx.graphics_queue(), |cmd| {
-                recorded = Some(host.record(&model, retiler, cmd, ops));
-                Ok(())
-            })
-            .expect("the ops' submission");
-        let (sent, shows) = recorded.expect("recorded").submitted();
-        shows.made(&mut rig.shows, false);
-        drop(sent);
-    };
     let before = rig.host.counts();
 
-    let a = rig.texture(&case, 2).expect("texture A");
+    let a = rig.texture(&case, 2);
     let ops = vec![
         Op::Upload {
             into: a.clone(),
-            upload: staged(&rig),
+            upload: rig.stage_every(&case, &src),
         },
         Op::Shows {
             handle: 1,
@@ -1519,7 +1283,7 @@ fn a_texture_a_retile_was_left_out_of_is_not_shown() {
             texture: a.clone(),
         },
     ];
-    send(&mut rig, ops);
+    rig.submit(&model, ops);
     let c = rig.host.counts();
     assert_eq!(c.not_recorded - before.not_recorded, 2, "levels 0 and 1");
     assert_eq!(c.unshown - before.unshown, 1);
@@ -1530,7 +1294,7 @@ fn a_texture_a_retile_was_left_out_of_is_not_shown() {
         Err(ReadError::Unsent { .. })
     ));
 
-    let b = rig.texture(&case, 3).expect("texture B");
+    let b = rig.texture(&case, 3);
     let ops = vec![
         Op::Copy {
             from: a.clone(),
@@ -1543,17 +1307,17 @@ fn a_texture_a_retile_was_left_out_of_is_not_shown() {
             texture: b.clone(),
         },
     ];
-    send(&mut rig, ops);
+    rig.submit(&model, ops);
     let c = rig.host.counts();
     assert_eq!(c.not_recorded - before.not_recorded, 2, "the copy is recorded");
     assert_eq!(c.unshown - before.unshown, 2);
     assert!(rig.shows.0.is_empty(), "{:?}: B shown", rig.shows.0);
 
-    let d = rig.texture(&case, 0).expect("texture D");
+    let d = rig.texture(&case, 0);
     let ops = vec![
         Op::Upload {
             into: d.clone(),
-            upload: staged(&rig),
+            upload: rig.stage_every(&case, &src),
         },
         Op::Shows {
             handle: 2,
@@ -1561,7 +1325,7 @@ fn a_texture_a_retile_was_left_out_of_is_not_shown() {
             texture: d.clone(),
         },
     ];
-    send(&mut rig, ops);
+    rig.submit(&model, ops);
     let c = rig.host.counts();
     assert_eq!(
         (
@@ -1575,13 +1339,6 @@ fn a_texture_a_retile_was_left_out_of_is_not_shown() {
         let got = rig.host.read_level(&d, level, 0).expect("D's level");
         assert!(got.bytes == src.plain(level, 0), "D's level {level}");
     }
-    eprintln!(
-        "host textures: adapter {}: left out {} retiles, {} shows not made; the texture written \
-         whole shown and read back",
-        rig.ctx.device_name,
-        c.not_recorded - before.not_recorded,
-        c.unshown - before.unshown
-    );
     drop((a, b, d));
     rig.retired.drain();
     assert_eq!(rig.host.heap().images(), 0);
@@ -1589,37 +1346,21 @@ fn a_texture_a_retile_was_left_out_of_is_not_shown() {
 
 #[test]
 fn a_show_recorded_while_a_left_out_upload_waits_to_be_said_submitted_is_left_out() {
-    let mut rig = Rig::new(0x4e56_3072);
-    let case = Case::new(0, 0);
-    let src = source(&case, &mut rig.rng);
-    let model = Model::default();
+    let (mut rig, case, src, model) = smallest(0x4e56_3072);
     let n = case.levels();
-    let every: Vec<(u32, u32)> = (0..n).map(|level| (level, 0)).collect();
-    let staged = |rig: &Rig| {
-        rig.host
-            .stage_bytes(&src.tiled, &src.layout, 0, &every)
-            .expect("staging memory")
-    };
     let before = rig.host.counts();
 
-    let a = rig.texture(&case, 2).expect("texture A");
-    let b = rig.texture(&case, 3).expect("texture B");
-    let first = {
-        let ops = vec![Op::Upload {
-            into: a.clone(),
-            upload: staged(&rig),
-        }];
-        let mut recorded = None;
-        let (host, retiler) = (&rig.host, &rig.retiler);
-        rig.ctx
-            .submit_one_shot(rig.ctx.graphics_queue(), |cmd| {
-                recorded = Some(host.record(&model, retiler, cmd, ops));
-                Ok(())
-            })
-            .expect("the first's submission");
-        recorded.expect("the first")
-    };
-    assert!(!a.unwritten(), "only a submitted recording says A unwritten");
+    let a = rig.texture(&case, 2);
+    let b = rig.texture(&case, 3);
+    let upload = vec![Op::Upload {
+        into: a.clone(),
+        upload: rig.stage_every(&case, &src),
+    }];
+    let first = rig.record(&model, upload);
+    assert!(
+        !a.unwritten(),
+        "only a submitted recording says A unwritten"
+    );
 
     let ops = vec![
         Op::Shows {
@@ -1638,15 +1379,7 @@ fn a_show_recorded_while_a_left_out_upload_waits_to_be_said_submitted_is_left_ou
             texture: b.clone(),
         },
     ];
-    let mut recorded = None;
-    let (host, retiler) = (&rig.host, &rig.retiler);
-    rig.ctx
-        .submit_one_shot(rig.ctx.graphics_queue(), |cmd| {
-            recorded = Some(host.record(&model, retiler, cmd, ops));
-            Ok(())
-        })
-        .expect("the second's submission");
-    let (sent, shows) = recorded.expect("the second").submitted();
+    let (sent, shows) = rig.record(&model, ops).submitted();
     assert_eq!((a.shown(), b.shown()), (Shown::No, Shown::No));
     shows.made(&mut rig.shows, false);
     drop(sent);
@@ -1675,40 +1408,23 @@ fn a_show_recorded_while_a_left_out_upload_waits_to_be_said_submitted_is_left_ou
 
 #[test]
 fn an_upload_left_out_of_a_recording_let_go_unsubmitted_does_not_keep_its_texture_unshown() {
-    let mut rig = Rig::new(0x4e56_3073);
-    let case = Case::new(0, 0);
-    let src = source(&case, &mut rig.rng);
-    let model = Model::default();
+    let (mut rig, case, src, model) = smallest(0x4e56_3073);
     let n = case.levels();
-    let every: Vec<(u32, u32)> = (0..n).map(|level| (level, 0)).collect();
-    let staged = |rig: &Rig, pieces: &[(u32, u32)]| {
-        rig.host
-            .stage_bytes(&src.tiled, &src.layout, 0, pieces)
-            .expect("staging memory")
-    };
-    let a = rig.texture(&case, 0).expect("texture A");
-    let short = rig.texture(&case, n - 1).expect("texture from the last level");
-    let ops = vec![Op::Copy {
+    let a = rig.texture(&case, 0);
+    let short = rig.texture(&case, n - 1);
+    let copy = vec![Op::Copy {
         from: short.clone(),
         into: a.clone(),
         range: CopyRange { levels: 0..n, slices: 1 },
     }];
-    let mut recorded = None;
-    let (host, retiler) = (&rig.host, &rig.retiler);
-    rig.ctx
-        .submit_one_shot(rig.ctx.graphics_queue(), |cmd| {
-            recorded = Some(host.record(&model, retiler, cmd, ops));
-            Ok(())
-        })
-        .expect("the recording's command buffer");
-    drop(recorded);
+    drop(rig.record(&model, copy));
     assert!(!a.unwritten());
     assert_eq!(names(&model.take()), [format!("C{}>{}", short.id(), a.id())]);
 
     let ops = vec![
         Op::Upload {
             into: a.clone(),
-            upload: staged(&rig, &every),
+            upload: rig.stage_every(&case, &src),
         },
         Op::Shows {
             handle: 1,
@@ -1717,17 +1433,7 @@ fn an_upload_left_out_of_a_recording_let_go_unsubmitted_does_not_keep_its_textur
         },
     ];
     let before = rig.host.counts();
-    let mut recorded = None;
-    let (host, retiler) = (&rig.host, &rig.retiler);
-    rig.ctx
-        .submit_one_shot(rig.ctx.graphics_queue(), |cmd| {
-            recorded = Some(host.record(&model, retiler, cmd, ops));
-            Ok(())
-        })
-        .expect("the second recording's submission");
-    let (sent, shows) = recorded.expect("recorded").submitted();
-    shows.made(&mut rig.shows, false);
-    drop(sent);
+    rig.submit(&model, ops);
     let c = rig.host.counts();
     assert_eq!(
         (

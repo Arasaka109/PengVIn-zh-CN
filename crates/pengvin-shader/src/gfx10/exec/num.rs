@@ -272,91 +272,25 @@ pub fn nan16(bits: u16) -> bool {
 }
 
 pub fn class32(bits: u32) -> u32 {
-    let neg = bits >> 31 == 1;
-    let e = bits >> 23 & 0xFF;
-    let m = bits & 0x007F_FFFF;
-    let bit = match (e, m) {
-        (0xFF, 0) => {
-            if neg {
-                2
-            } else {
-                9
-            }
-        }
-        (0xFF, _) => {
-            if m >> 22 == 1 {
-                1
-            } else {
-                0
-            }
-        }
-        (0, 0) => {
-            if neg {
-                5
-            } else {
-                6
-            }
-        }
-        (0, _) => {
-            if neg {
-                4
-            } else {
-                7
-            }
-        }
-        _ => {
-            if neg {
-                3
-            } else {
-                8
-            }
-        }
-    };
-    1 << bit
+    class(bits, 8, 23)
 }
 
 pub fn class16(bits: u16) -> u32 {
-    let neg = bits >> 15 == 1;
-    let e = bits >> 10 & 0x1F;
-    let m = bits & 0x3FF;
-    let bit = match (e, m) {
-        (0x1F, 0) => {
-            if neg {
-                2
-            } else {
-                9
-            }
-        }
-        (0x1F, _) => {
-            if m >> 9 == 1 {
-                1
-            } else {
-                0
-            }
-        }
-        (0, 0) => {
-            if neg {
-                5
-            } else {
-                6
-            }
-        }
-        (0, _) => {
-            if neg {
-                4
-            } else {
-                7
-            }
-        }
-        _ => {
-            if neg {
-                3
-            } else {
-                8
-            }
-        }
+    class(u32::from(bits), 5, 10)
+}
+
+fn class(bits: u32, exponent: u32, mantissa: u32) -> u32 {
+    let all = (1 << exponent) - 1;
+    let (e, m) = (bits >> mantissa & all, bits & ((1 << mantissa) - 1));
+    let rank = match (e, m) {
+        _ if e == all && m != 0 => return 1 << (m >> (mantissa - 1)),
+        _ if e == all => 3,
+        (0, 0) => 0,
+        (0, _) => 1,
+        _ => 2,
     };
-    1 << bit
+    let neg = bits >> (exponent + mantissa) & 1 == 1;
+    1 << if neg { 5 - rank } else { 6 + rank }
 }
 
 pub fn min32(a: f32, b: f32) -> f32 {
@@ -374,17 +308,7 @@ pub fn min32(a: f32, b: f32) -> f32 {
 }
 
 pub fn max32(a: f32, b: f32) -> f32 {
-    if a.is_nan() {
-        b
-    } else if b.is_nan() {
-        a
-    } else if a == 0.0 && b == 0.0 {
-        if a.is_sign_negative() { b } else { a }
-    } else if a > b {
-        a
-    } else {
-        b
-    }
+    -min32(-a, -b)
 }
 
 pub fn rndne32(x: f32) -> f32 {

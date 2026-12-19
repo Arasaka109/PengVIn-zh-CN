@@ -1,0 +1,46 @@
+#[path = "../pengvin-shader/glsl.rs"]
+mod glsl;
+
+macro_rules! retile {
+    ($($dim:ident => $image:ident),+; $($elem:ident => $bytes:literal),+) => {
+        fn retile() {
+            let source = "src/vk/retile.comp";
+            println!("cargo:rerun-if-changed={source}");
+            let dimensions = [$( (stringify!($dim), stringify!($image)), )+ ("MULTI", "uimage2D")];
+            for (dim, image) in dimensions {
+                for bytes in [$($bytes),+] {
+                    let defines = [
+                        &*format!("-D{dim}"),
+                        &*format!("-DIMAGE={image}"),
+                        &*format!("-DBYTES={bytes}"),
+                        &*format!("-DHALF_BITS={HALF_BITS}"),
+                        &*format!("-DMIPS={MULTI_MAX_MIPS}"),
+                    ];
+                    glsl::compile(&format!("{dim}_{bytes}"), source, &["--target-env", "spirv1.5"], &defines);
+                }
+            }
+        }
+    };
+}
+
+include!("src/vk/retile/variants.rs");
+
+fn main() {
+    retile();
+    println!("cargo:rerun-if-changed=src/vk/compose/pq.glsl");
+    let shader = |name: &str, source: &str, defines: &[&str]| {
+        let source = format!("src/vk/{source}");
+        println!("cargo:rerun-if-changed={source}");
+        glsl::compile(name, &source, &["--target-env", "spirv1.5", "-Os"], defines);
+    };
+    shader("flow", "dlssg/xefg/flow.comp", &[]);
+    shader("quad", "compose/quad.vert", &[]);
+    shader("cut_vertex", "compose/quad.vert", &["-DCUT"]);
+    shader("cut_pixel", "compose/pixel.frag", &["-DCUT"]);
+    shader("unchanged", "compose/pixel.frag", &[]);
+    shader("combine", "compose/pixel.frag", &["-DCOMBINE"]);
+    shader("combine_hdr", "compose/pixel.frag", &["-DCOMBINE", "-DHDR"]);
+    for taps in -1..=5 {
+        shader(&format!("plane{taps}"), "compose/plane.frag", &[&format!("-DTAPS={taps}")]);
+    }
+}

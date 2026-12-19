@@ -74,7 +74,7 @@ mod tests;
 
 use space::Space;
 
-pub use map::{FreedMap, MapShape};
+pub use map::Chunk;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;

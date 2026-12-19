@@ -634,10 +634,6 @@ name = "cac-core"
 version = "0.1.0"
 
 [[package]]
-name = "cac-dxgi-pure"
-version = "0.1.0"
-
-[[package]]
 name = "cac-font"
 version = "0.1.0"
 
@@ -774,6 +770,7 @@ dependencies = [
 name = "cheat-menu"
 version = "0.1.0"
 dependencies = [
+ "pengvin-canvas",
  "pengvin-mod",
  "tempfile",
 ]
@@ -3269,9 +3266,12 @@ name = "kerosene"
 version = "0.3.0"
 dependencies = [
  "cc",
+ "image",
  "object",
+ "pengvin-canvas",
  "pengvin-mod",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3536,6 +3536,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
+]
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -4605,8 +4615,10 @@ dependencies = [
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-profile",
+ "pengvin-runtime",
  "pengvin-shader",
  "pengvin-win32",
+ "proc-macro2",
  "pulldown-cmark",
  "rico",
  "rusqlite",
@@ -4616,13 +4628,25 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "syn 2.0.119",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "toml",
  "toml_edit",
  "tracing",
+ "tracing-subscriber",
  "walkdir",
  "zstd",
+]
+
+[[package]]
+name = "pengvin-canvas"
+version = "0.3.0"
+dependencies = [
+ "image",
+ "pengvin-mod",
+ "tempfile",
 ]
 
 [[package]]
@@ -4632,12 +4656,8 @@ dependencies = [
  "libc",
  "schemars",
  "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
  "toml",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -4680,9 +4700,20 @@ name = "pengvin-game"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "iced-x86",
+ "libc",
  "pengvin-core",
+ "pengvin-linux",
+ "pengvin-loader",
+ "pengvin-mod",
  "pengvin-pe",
+ "pengvin-probe",
+ "pengvin-win32",
  "rico",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -4690,14 +4721,16 @@ name = "pengvin-gpu"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "bytemuck",
  "iced-x86",
  "image",
  "libc",
  "libdeflater",
+ "md-5",
  "pengvin-core",
  "pengvin-formats",
  "pengvin-linux",
- "pengvin-loader",
+ "pengvin-mod",
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-shader",
@@ -4737,11 +4770,13 @@ dependencies = [
  "opus-pure",
  "pengvin-core",
  "pengvin-formats",
+ "pengvin-game",
  "pengvin-gpu",
  "pengvin-linux",
  "pengvin-loader",
  "pengvin-pe",
  "pengvin-probe",
+ "pengvin-runtime",
  "pengvin-win32",
  "rico",
  "serde",
@@ -4787,22 +4822,17 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "iced-x86",
  "libc",
- "libloading",
  "memchr",
  "object",
  "pengvin-core",
  "pengvin-linux",
- "pengvin-mod",
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-win32",
- "rico",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "toml",
  "tracing",
 ]
 
@@ -4856,14 +4886,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "pengvin-runtime"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "image",
+ "libc",
+ "libloading",
+ "memchr",
+ "pengvin-core",
+ "pengvin-game",
+ "pengvin-gpu",
+ "pengvin-linux",
+ "pengvin-loader",
+ "pengvin-mod",
+ "pengvin-pe",
+ "pengvin-probe",
+ "pengvin-win32",
+ "rico",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "pengvin-shader"
 version = "0.3.0"
 dependencies = [
+ "blake3",
+ "bumpalo",
  "pengvin-core",
  "proc-macro2",
  "sha2 0.10.9",
  "smallvec",
+ "syn 2.0.119",
  "thiserror 2.0.21",
+ "toml",
+ "walkdir",
  "zlib-rs",
 ]
 
@@ -4871,14 +4934,18 @@ dependencies = [
 name = "pengvin-vk"
 version = "0.3.0"
 dependencies = [
- "blake3",
+ "arc-swap",
+ "ash",
+ "bytemuck",
  "image",
  "libc",
  "libdeflater",
+ "once_cell",
+ "pengvin-canvas",
  "pengvin-core",
  "pengvin-formats",
  "pengvin-linux",
- "pengvin-loader",
+ "pengvin-mod",
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-shader",
@@ -4902,8 +4969,14 @@ dependencies = [
  "pengvin-linux",
  "pengvin-probe",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "x11-dl",
+ "x11rb",
 ]
 
 [[package]]
@@ -7224,6 +7297,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "villain-wear"
 version = "0.2.1"
 dependencies = [
+ "arc-swap",
  "cac-body-pure",
  "cac-core",
  "cac-input-pure",

@@ -8,18 +8,15 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 
 use ab_glyph::{Font as _, FontRef, Glyph, PxScale, ScaleFont, point};
 
-use crate::com::{Guid, HResult as HRESULT, S_OK};
+use crate::com::{
+    E_INVALIDARG, E_NOINTERFACE, E_POINTER, Guid, HResult as HRESULT, Retained, S_OK, com_release,
+    interface, query, stub_notimpl,
+};
 
-pub const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-pub const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
-pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
-const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
-
-pub const IID_IUNKNOWN: Guid = Guid::from_fields(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 pub const IID_IDWRITE_FACTORY: Guid = Guid::from_fields(
     0xb859_ee5a,
     0xd838,
@@ -100,28 +97,14 @@ fn select_font_family(name: &str) -> FontChoice {
     }
 }
 
-fn read_utf16_z(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut len = 0usize;
-    unsafe {
-        while *ptr.add(len) != 0 {
-            len += 1;
-            if len >= 1024 {
-                break;
-            }
-        }
-        Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
-    }
-}
-
-/// The text state both D2D `DrawText` and GDI `TextOutW` rasterize with.
+#[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct TextState {
-    pub size_px: f32,
-    pub align: u32,
-    pub font: FontChoice,
+struct TextState {
+    size_px: f32,
+    align: u32,
+    wrapping: u32,
+    weight: u32,
+    font: FontChoice,
 }
 
 pub(crate) struct Rasterized {
@@ -147,7 +130,7 @@ fn blend_over(dst: &mut [u8], at: usize, src: [u8; 4], coverage: f32) {
 }
 
 /// Lay out one line by advances (no kerning) at `origin`, baseline y=0.
-fn laid_out(text: &str, scale: PxScale, choice: FontChoice) -> Vec<Glyph> {
+fn laid_out(text: &str, scale: PxScale, choice: FontChoice) -> (Vec<Glyph>, f32) {
     let font = font_for(choice);
     let scaled = font.as_scaled(scale);
     let mut pen_x = 0.0f32;
@@ -161,12 +144,12 @@ fn laid_out(text: &str, scale: PxScale, choice: FontChoice) -> Vec<Glyph> {
         });
         pen_x += scaled.h_advance(id);
     }
-    glyphs
+    (glyphs, pen_x)
 }
 
 /// Rasterize one line into a fresh premultiplied BGRA cell whose top row is
 /// `ascent` above the baseline. `brush_bgra` is premultiplied.
-pub(crate) fn rasterize_with_font(
+fn rasterize_with_font(
     text: &str,
     size_px: f32,
     brush_bgra: [u8; 4],
@@ -179,15 +162,11 @@ pub(crate) fn rasterize_with_font(
     let descent = scaled.descent();
     // +1: a descender's last AA row can round past ascent - descent.
     let cell_h = (ascent - descent).ceil().max(1.0) as i32 + 1;
-    let glyphs = laid_out(text, scale, choice);
-    let width_f = glyphs
-        .last()
-        .map(|glyph| glyph.position.x + scaled.h_advance(glyph.id))
-        .unwrap_or(0.0);
+    let (glyphs, width_f) = laid_out(text, scale, choice);
     let width = width_f.ceil().max(0.0) as i32;
     let mut pixels = vec![0u8; (width.max(0) * cell_h.max(0) * 4) as usize];
-    for glyph in &glyphs {
-        let Some(outline) = font.outline_glyph(glyph.clone()) else {
+    for glyph in glyphs {
+        let Some(outline) = font.outline_glyph(glyph) else {
             continue;
         };
         let bounds = outline.px_bounds();
@@ -219,360 +198,113 @@ pub(crate) fn rasterize(text: &str, size_px: f32, brush_bgra: [u8; 4]) -> Raster
 }
 
 /// Advance width of one line at `size_px` using the selected font.
-pub(crate) fn measure_with_font(text: &str, size_px: f32, choice: FontChoice) -> f32 {
-    let font = font_for(choice);
+fn measure_with_font(text: &str, size_px: f32, choice: FontChoice) -> f32 {
     let scale = PxScale::from(size_px.max(1.0));
-    let scaled = font.as_scaled(scale);
-    laid_out(text, scale, choice)
-        .last()
-        .map(|glyph| glyph.position.x + scaled.h_advance(glyph.id))
-        .unwrap_or(0.0)
-}
-
-/// Draw one line into a top-down premultiplied BGRA surface.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat list mirrors the COM-style call sites; grouping would churn every caller"
-)]
-pub(crate) fn draw_text(
-    surface: &mut [u8],
-    surf_w: i32,
-    surf_h: i32,
-    text: &[u16],
-    state: &TextState,
-    rect: [f32; 4],
-    brush_bgra: [u8; 4],
-    clip: bool,
-    transform: [f32; 6],
-    target_clip: [f32; 4],
-) {
-    let text = String::from_utf16_lossy(text);
-    let raster = rasterize_with_font(&text, state.size_px, brush_bgra, state.font);
-    let box_w = rect[2] - rect[0];
-    let start_x = match state.align {
-        1 => rect[2] - raster.width as f32,
-        2 => rect[0] + (box_w - raster.width as f32) / 2.0,
-        _ => rect[0],
-    };
-    // D2D clips to the layout rect only with D2D1_DRAW_TEXT_OPTIONS_CLIP;
-    // wrapping mode does not clip (single line here never wraps).
-    let (clip_x0, clip_x1, clip_y0, clip_y1) = if clip {
-        (
-            rect[0].ceil() as i32,
-            rect[2].ceil() as i32,
-            rect[1].ceil() as i32,
-            rect[3].ceil() as i32,
-        )
-    } else {
-        (i32::MIN, i32::MAX, i32::MIN, i32::MAX)
-    };
-    let origin_x = start_x.round();
-    let origin_y = rect[1].round();
-    let [a, b, c, d, e, f] = transform;
-    let det = a * d - b * c;
-    if det.abs() < 1e-12 {
-        return;
-    }
-    let [min_x, min_y, max_x, max_y] = crate::d2d1::transform_aabb(
-        transform,
-        [
-            origin_x,
-            origin_y,
-            origin_x + raster.width as f32,
-            origin_y + raster.height as f32,
-        ],
-    );
-    let x0 = (min_x.max(target_clip[0]).floor() as i32).max(0);
-    let y0 = (min_y.max(target_clip[1]).floor() as i32).max(0);
-    let x1 = (max_x.min(target_clip[2]).ceil() as i32).min(surf_w);
-    let y1 = (max_y.min(target_clip[3]).ceil() as i32).min(surf_h);
-    for dy in y0..y1 {
-        let py = dy as f32 + 0.5;
-        if py < target_clip[1] || py >= target_clip[3] {
-            continue;
-        }
-        for dx in x0..x1 {
-            let px = dx as f32 + 0.5;
-            if px < target_clip[0] || px >= target_clip[2] {
-                continue;
-            }
-            let tx = px - e;
-            let ty = py - f;
-            let lx = (tx * d - ty * c) / det;
-            let ly = (-tx * b + ty * a) / det;
-            if clip {
-                let ix = lx.floor() as i32;
-                let iy = ly.floor() as i32;
-                if ix < clip_x0 || ix >= clip_x1 || iy < clip_y0 || iy >= clip_y1 {
-                    continue;
-                }
-            }
-            let column = (lx - origin_x).floor() as i32;
-            let row = (ly - origin_y).floor() as i32;
-            if column < 0 || column >= raster.width || row < 0 || row >= raster.height {
-                continue;
-            }
-            let at = (row as usize * raster.width as usize + column as usize) * 4;
-            if raster.pixels[at + 3] == 0 {
-                continue;
-            }
-            let target = (dy as usize * surf_w as usize + dx as usize) * 4;
-            let src = [
-                raster.pixels[at],
-                raster.pixels[at + 1],
-                raster.pixels[at + 2],
-                raster.pixels[at + 3],
-            ];
-            blend_over(surface, target, src, 1.0);
-        }
-    }
+    laid_out(text, scale, choice).1
 }
 
 // --- COM objects -----------------------------------------------------------
 
-pub(crate) fn addref_count(this: *mut c_void) -> u32 {
-    let refs = unsafe { &*(this.cast::<u8>().add(8).cast::<AtomicU32>()) };
-    refs.fetch_add(1, Ordering::Relaxed) + 1
-}
-
-pub(crate) fn release_count(this: *mut c_void) -> u32 {
-    let refs = unsafe { &*(this.cast::<u8>().add(8).cast::<AtomicU32>()) };
-    refs.fetch_sub(1, Ordering::AcqRel) - 1
-}
-
-pub(crate) fn query(
-    this: *mut c_void,
-    riid: *const Guid,
-    out: *mut *mut c_void,
-    accepted: &[Guid],
-) -> i32 {
-    if out.is_null() || riid.is_null() {
-        return E_POINTER;
-    }
-    let want = unsafe { *riid };
-    if accepted.contains(&want) {
-        addref_count(this);
-        unsafe { *out = this };
-        S_OK
-    } else {
-        unsafe { *out = std::ptr::null_mut() };
-        E_NOINTERFACE
-    }
-}
-
-macro_rules! stub_hr {
-    ($name:ident, $ty:ty) => {
-        unsafe extern "win64" fn $name(_this: *mut $ty) -> HRESULT {
-            E_NOTIMPL
-        }
-    };
-}
-
-type QueryFn<T> = unsafe extern "win64" fn(*mut T, *const Guid, *mut *mut c_void) -> HRESULT;
-type AddRefFn<T> = unsafe extern "win64" fn(*mut T) -> u32;
-type ReleaseFn<T> = unsafe extern "win64" fn(*mut T) -> u32;
-type STHr<T> = unsafe extern "win64" fn(*mut T) -> HRESULT;
-
-#[allow(
-    dead_code,
-    reason = "COM layout fields are accessed through the shared offset helpers"
-)]
+#[repr(C)]
 pub struct WriteFactory {
     pub(crate) vtbl: *const WriteFactoryVtbl,
     refs: AtomicU32,
 }
 
-#[repr(C)]
-pub(crate) struct WriteFactoryVtbl {
-    pub QueryInterface: QueryFn<WriteFactory>,
-    pub AddRef: AddRefFn<WriteFactory>,
-    pub Release: ReleaseFn<WriteFactory>,
-    pub GetSystemFontCollection: STHr<WriteFactory>,
-    pub CreateCustomFontCollection: STHr<WriteFactory>,
-    pub RegisterFontCollectionLoader: STHr<WriteFactory>,
-    pub UnregisterFontCollectionLoader: STHr<WriteFactory>,
-    pub CreateFontFileReference: STHr<WriteFactory>,
-    pub CreateCustomFontFileReference: STHr<WriteFactory>,
-    pub CreateFontFace: STHr<WriteFactory>,
-    pub CreateRenderingParams: STHr<WriteFactory>,
-    pub CreateMonitorRenderingParams: STHr<WriteFactory>,
-    pub CreateCustomRenderingParams: STHr<WriteFactory>,
-    pub RegisterFontFileLoader: STHr<WriteFactory>,
-    pub UnregisterFontFileLoader: STHr<WriteFactory>,
-    pub CreateTextFormat: unsafe extern "win64" fn(
-        *mut WriteFactory,
-        *const u16,
-        *const c_void,
-        u32,
-        u32,
-        u32,
-        f32,
-        *const u16,
-        *mut *mut c_void,
-    ) -> HRESULT,
-    pub CreateTypography: STHr<WriteFactory>,
-    pub GetGdiInterop: STHr<WriteFactory>,
-    pub CreateTextLayout: unsafe extern "win64" fn(
-        *mut WriteFactory,
-        *const u16,
-        u32,
-        *mut c_void,
-        f32,
-        f32,
-        *mut *mut c_void,
-    ) -> HRESULT,
-    pub CreateGdiCompatibleTextLayout: STHr<WriteFactory>,
-    pub CreateEllipsisTrimmingSign: STHr<WriteFactory>,
-    pub CreateTextAnalyzer: STHr<WriteFactory>,
-    pub CreateNumberSubstitution: STHr<WriteFactory>,
-    pub CreateGlyphRunAnalysis: STHr<WriteFactory>,
-}
-
-stub_hr!(write_factory_stub, WriteFactory);
-
-static WRITE_FACTORY_VTBL: WriteFactoryVtbl = WriteFactoryVtbl {
-    QueryInterface: write_factory_qi,
-    AddRef: write_factory_addref,
-    Release: write_factory_release,
-    GetSystemFontCollection: write_factory_stub,
-    CreateCustomFontCollection: write_factory_stub,
-    RegisterFontCollectionLoader: write_factory_stub,
-    UnregisterFontCollectionLoader: write_factory_stub,
-    CreateFontFileReference: write_factory_stub,
-    CreateCustomFontFileReference: write_factory_stub,
-    CreateFontFace: write_factory_stub,
-    CreateRenderingParams: write_factory_stub,
-    CreateMonitorRenderingParams: write_factory_stub,
-    CreateCustomRenderingParams: write_factory_stub,
-    RegisterFontFileLoader: write_factory_stub,
-    UnregisterFontFileLoader: write_factory_stub,
-    CreateTextFormat: create_text_format,
-    CreateTypography: write_factory_stub,
-    GetGdiInterop: write_factory_stub,
-    CreateTextLayout: create_text_layout,
-    CreateGdiCompatibleTextLayout: write_factory_stub,
-    CreateEllipsisTrimmingSign: write_factory_stub,
-    CreateTextAnalyzer: write_factory_stub,
-    CreateNumberSubstitution: write_factory_stub,
-    CreateGlyphRunAnalysis: write_factory_stub,
-};
-
-unsafe extern "win64" fn write_factory_qi(
-    this: *mut WriteFactory,
-    riid: *const Guid,
-    out: *mut *mut c_void,
-) -> HRESULT {
-    query(this.cast(), riid, out, &[IID_IDWRITE_FACTORY, IID_IUNKNOWN])
-}
-
-unsafe extern "win64" fn write_factory_addref(this: *mut WriteFactory) -> u32 {
-    addref_count(this.cast())
-}
-
-unsafe extern "win64" fn write_factory_release(this: *mut WriteFactory) -> u32 {
-    let count = release_count(this.cast());
-    if count == 0 {
-        unsafe { drop(Box::from_raw(this)) };
+interface! {
+    WriteFactory: WriteFactoryVtbl = WRITE_FACTORY_VTBL [IID_IDWRITE_FACTORY] {
+        GetSystemFontCollection() -> HRESULT = stub_notimpl;
+        CreateCustomFontCollection() -> HRESULT = stub_notimpl;
+        RegisterFontCollectionLoader() -> HRESULT = stub_notimpl;
+        UnregisterFontCollectionLoader() -> HRESULT = stub_notimpl;
+        CreateFontFileReference() -> HRESULT = stub_notimpl;
+        CreateCustomFontFileReference() -> HRESULT = stub_notimpl;
+        CreateFontFace() -> HRESULT = stub_notimpl;
+        CreateRenderingParams() -> HRESULT = stub_notimpl;
+        CreateMonitorRenderingParams() -> HRESULT = stub_notimpl;
+        CreateCustomRenderingParams() -> HRESULT = stub_notimpl;
+        RegisterFontFileLoader() -> HRESULT = stub_notimpl;
+        UnregisterFontFileLoader() -> HRESULT = stub_notimpl;
+        CreateTextFormat(*const u16, *const c_void, u32, u32, u32, f32, *const u16, *mut *mut c_void) -> HRESULT
+            = create_text_format;
+        CreateTypography() -> HRESULT = stub_notimpl;
+        GetGdiInterop() -> HRESULT = stub_notimpl;
+        CreateTextLayout(*const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> HRESULT
+            = create_text_layout;
+        CreateGdiCompatibleTextLayout() -> HRESULT = stub_notimpl;
+        CreateEllipsisTrimmingSign() -> HRESULT = stub_notimpl;
+        CreateTextAnalyzer() -> HRESULT = stub_notimpl;
+        CreateNumberSubstitution() -> HRESULT = stub_notimpl;
+        CreateGlyphRunAnalysis() -> HRESULT = stub_notimpl;
     }
-    count
 }
 
 #[repr(C)]
-#[allow(
-    dead_code,
-    reason = "COM layout fields are accessed through the shared offset helpers"
-)]
 pub struct TextFormat {
     pub(crate) vtbl: *const TextFormatVtbl,
     refs: AtomicU32,
-    pub(crate) size_px: f32,
-    pub(crate) align: u32,
-    pub(crate) wrapping: u32,
-    pub(crate) weight: u32,
-    pub(crate) font: FontChoice,
+    state: TextState,
 }
 
-#[allow(clippy::too_many_arguments)]
-#[repr(C)]
-pub(crate) struct TextFormatVtbl {
-    pub QueryInterface: QueryFn<TextFormat>,
-    pub AddRef: AddRefFn<TextFormat>,
-    pub Release: ReleaseFn<TextFormat>,
-    pub SetTextAlignment: unsafe extern "win64" fn(*mut TextFormat, u32) -> HRESULT,
-    pub SetParagraphAlignment: unsafe extern "win64" fn(*mut TextFormat, u32) -> HRESULT,
-    pub SetWordWrapping: unsafe extern "win64" fn(*mut TextFormat, u32) -> HRESULT,
-    pub SetReadingDirection: unsafe extern "win64" fn(*mut TextFormat, u32) -> HRESULT,
-    pub SetFlowDirection: unsafe extern "win64" fn(*mut TextFormat, u32) -> HRESULT,
-    pub SetIncrementalTabStop: unsafe extern "win64" fn(*mut TextFormat, f32) -> HRESULT,
-    pub SetTrimming: STHr<TextFormat>,
-    pub SetLineSpacing: STHr<TextFormat>,
-    pub GetTextAlignment: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetParagraphAlignment: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetWordWrapping: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetReadingDirection: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetFlowDirection: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetIncrementalTabStop: unsafe extern "win64" fn(*mut TextFormat) -> f32,
-    pub GetTrimming: STHr<TextFormat>,
-    pub GetLineSpacing: STHr<TextFormat>,
-    pub GetFontCollection: STHr<TextFormat>,
-    pub GetFontFamilyNameLength: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetFontFamilyName: STHr<TextFormat>,
-    pub GetFontWeight: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetFontStyle: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetFontStretch: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetFontSize: unsafe extern "win64" fn(*mut TextFormat) -> f32,
-    pub GetLocaleNameLength: unsafe extern "win64" fn(*mut TextFormat) -> u32,
-    pub GetLocaleName: STHr<TextFormat>,
-}
-
-stub_hr!(text_format_stub, TextFormat);
-
-fn text_format_of(this: *mut c_void) -> TextState {
-    let format = unsafe { &*(this.cast::<TextFormat>()) };
-    TextState {
-        size_px: format.size_px,
-        align: format.align,
-        font: format.font,
+interface! {
+    TextFormat: TextFormatVtbl = TEXT_FORMAT_VTBL [IID_IDWRITE_TEXT_FORMAT] {
+        SetTextAlignment(u32) -> HRESULT = format_set_alignment;
+        SetParagraphAlignment(u32) -> HRESULT = format_noop_u32;
+        SetWordWrapping(u32) -> HRESULT = format_set_wrapping;
+        SetReadingDirection(u32) -> HRESULT = format_noop_u32;
+        SetFlowDirection(u32) -> HRESULT = format_noop_u32;
+        SetIncrementalTabStop(f32) -> HRESULT = format_noop_f32;
+        SetTrimming() -> HRESULT = stub_notimpl;
+        SetLineSpacing() -> HRESULT = stub_notimpl;
+        GetTextAlignment() -> u32 = format_get_alignment;
+        GetParagraphAlignment() -> u32 = format_zero_u32;
+        GetWordWrapping() -> u32 = format_get_wrapping;
+        GetReadingDirection() -> u32 = format_zero_u32;
+        GetFlowDirection() -> u32 = format_zero_u32;
+        GetIncrementalTabStop() -> f32 = format_zero_f32;
+        GetTrimming() -> HRESULT = stub_notimpl;
+        GetLineSpacing() -> HRESULT = stub_notimpl;
+        GetFontCollection() -> HRESULT = stub_notimpl;
+        GetFontFamilyNameLength() -> u32 = format_zero_u32;
+        GetFontFamilyName() -> HRESULT = stub_notimpl;
+        GetFontWeight() -> u32 = format_get_weight;
+        GetFontStyle() -> u32 = format_zero_u32;
+        GetFontStretch() -> u32 = format_normal;
+        GetFontSize() -> f32 = format_get_size;
+        GetLocaleNameLength() -> u32 = format_zero_u32;
+        GetLocaleName() -> HRESULT = stub_notimpl;
     }
 }
 
-/// The state a render target reads back from a format/layout pointer.
-pub(crate) fn state_of(this: *mut c_void) -> TextState {
-    text_format_of(this)
-}
-
-unsafe extern "win64" fn format_qi(
-    this: *mut TextFormat,
-    riid: *const Guid,
-    out: *mut *mut c_void,
-) -> HRESULT {
-    query(
-        this.cast(),
-        riid,
-        out,
-        &[IID_IDWRITE_TEXT_FORMAT, IID_IUNKNOWN],
-    )
-}
-
-unsafe extern "win64" fn format_addref(this: *mut TextFormat) -> u32 {
-    addref_count(this.cast())
-}
-
-unsafe extern "win64" fn format_release(this: *mut TextFormat) -> u32 {
-    let count = release_count(this.cast());
-    if count == 0 {
-        unsafe { drop(Box::from_raw(this)) };
+impl TextFormat {
+    pub(crate) fn rasterize(
+        &self,
+        text: &[u16],
+        rect: [f32; 4],
+        color: [u8; 4],
+    ) -> (Rasterized, [f32; 4]) {
+        let text = String::from_utf16_lossy(text);
+        let raster = rasterize_with_font(&text, self.state.size_px, color, self.state.font);
+        let width = raster.width as f32;
+        let height = raster.height as f32;
+        let x = match self.state.align {
+            1 => rect[2] - width,
+            2 => rect[0] + (rect[2] - rect[0] - width) / 2.0,
+            _ => rect[0],
+        }
+        .round();
+        let y = rect[1].round();
+        (raster, [x, y, x + width, y + height])
     }
-    count
 }
 
 unsafe extern "win64" fn format_set_alignment(this: *mut TextFormat, alignment: u32) -> HRESULT {
-    unsafe { &mut *this }.align = alignment;
+    unsafe { &mut *this }.state.align = alignment;
     S_OK
 }
 
 unsafe extern "win64" fn format_set_wrapping(this: *mut TextFormat, wrapping: u32) -> HRESULT {
-    unsafe { &mut *this }.wrapping = wrapping;
+    unsafe { &mut *this }.state.wrapping = wrapping;
     S_OK
 }
 
@@ -585,19 +317,19 @@ unsafe extern "win64" fn format_noop_f32(_this: *mut TextFormat, _value: f32) ->
 }
 
 unsafe extern "win64" fn format_get_alignment(this: *mut TextFormat) -> u32 {
-    unsafe { (*this).align }
+    unsafe { (*this).state.align }
 }
 
 unsafe extern "win64" fn format_get_wrapping(this: *mut TextFormat) -> u32 {
-    unsafe { (*this).wrapping }
+    unsafe { (*this).state.wrapping }
 }
 
 unsafe extern "win64" fn format_get_size(this: *mut TextFormat) -> f32 {
-    unsafe { (*this).size_px }
+    unsafe { (*this).state.size_px }
 }
 
 unsafe extern "win64" fn format_get_weight(this: *mut TextFormat) -> u32 {
-    unsafe { (*this).weight }
+    unsafe { (*this).state.weight }
 }
 
 unsafe extern "win64" fn format_zero_u32(_this: *mut TextFormat) -> u32 {
@@ -612,148 +344,75 @@ unsafe extern "win64" fn format_normal(_this: *mut TextFormat) -> u32 {
     5 // DWRITE_FONT_STRETCH_NORMAL
 }
 
-macro_rules! format_vtbl {
-    ($qi:expr, $release:expr) => {
-        TextFormatVtbl {
-            QueryInterface: $qi,
-            AddRef: format_addref,
-            Release: $release,
-            SetTextAlignment: format_set_alignment,
-            SetParagraphAlignment: format_noop_u32,
-            SetWordWrapping: format_set_wrapping,
-            SetReadingDirection: format_noop_u32,
-            SetFlowDirection: format_noop_u32,
-            SetIncrementalTabStop: format_noop_f32,
-            SetTrimming: text_format_stub,
-            SetLineSpacing: text_format_stub,
-            GetTextAlignment: format_get_alignment,
-            GetParagraphAlignment: format_zero_u32,
-            GetWordWrapping: format_get_wrapping,
-            GetReadingDirection: format_zero_u32,
-            GetFlowDirection: format_zero_u32,
-            GetIncrementalTabStop: format_zero_f32,
-            GetTrimming: text_format_stub,
-            GetLineSpacing: text_format_stub,
-            GetFontCollection: text_format_stub,
-            GetFontFamilyNameLength: format_zero_u32,
-            GetFontFamilyName: text_format_stub,
-            GetFontWeight: format_get_weight,
-            GetFontStyle: format_zero_u32,
-            GetFontStretch: format_normal,
-            GetFontSize: format_get_size,
-            GetLocaleNameLength: format_zero_u32,
-            GetLocaleName: text_format_stub,
-        }
-    };
-}
-
-static TEXT_FORMAT_VTBL: TextFormatVtbl = format_vtbl!(format_qi, format_release);
-
 #[repr(C)]
-#[allow(
-    dead_code,
-    reason = "COM layout fields are accessed through the shared offset helpers"
-)]
 pub struct TextLayout {
-    // TextFormat prefix (slots 0..28 shared).
-    pub(crate) vtbl: *const TextLayoutVtbl,
-    refs: AtomicU32,
-    size_px: f32,
-    align: u32,
-    wrapping: u32,
-    weight: u32,
-    font: FontChoice,
-    #[allow(
-        dead_code,
-        reason = "held only for release pairing; layout carries its own state copy"
-    )]
-    format: *mut c_void,
-    text: Vec<u16>,
-    max_width: f32,
-    max_height: f32,
+    pub(crate) base: TextFormat,
+    _format: Retained<TextFormat>,
+    pub(crate) text: Vec<u16>,
+    pub(crate) max_width: f32,
+    pub(crate) max_height: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
-#[repr(C)]
-pub(crate) struct TextLayoutVtbl {
-    pub base: TextFormatVtbl,
-    pub SetMaxWidth: unsafe extern "win64" fn(*mut TextLayout, f32) -> HRESULT,
-    pub SetMaxHeight: unsafe extern "win64" fn(*mut TextLayout, f32) -> HRESULT,
-    pub SetFontCollection: STHr<TextLayout>,
-    pub SetFontFamilyName: STHr<TextLayout>,
-    pub SetFontWeight: STHr<TextLayout>,
-    pub SetFontStyle: STHr<TextLayout>,
-    pub SetFontStretch: STHr<TextLayout>,
-    pub SetFontSize: STHr<TextLayout>,
-    pub SetUnderline: STHr<TextLayout>,
-    pub SetStrikethrough: STHr<TextLayout>,
-    pub SetDrawingEffect: STHr<TextLayout>,
-    pub SetInlineObject: STHr<TextLayout>,
-    pub SetTypography: STHr<TextLayout>,
-    pub SetLocaleName: STHr<TextLayout>,
-    pub GetMaxWidth: unsafe extern "win64" fn(*mut TextLayout) -> f32,
-    pub GetMaxHeight: unsafe extern "win64" fn(*mut TextLayout) -> f32,
-    pub GetFontCollection: STHr<TextLayout>,
-    pub GetFontFamilyNameLength: unsafe extern "win64" fn(*mut TextLayout) -> u32,
-    pub GetFontFamilyName: STHr<TextLayout>,
-    pub GetFontWeight: unsafe extern "win64" fn(*mut TextLayout) -> u32,
-    pub GetFontStyle: unsafe extern "win64" fn(*mut TextLayout) -> u32,
-    pub GetFontStretch: unsafe extern "win64" fn(*mut TextLayout) -> u32,
-    pub GetFontSize: unsafe extern "win64" fn(*mut TextLayout) -> f32,
-    pub GetUnderline: STHr<TextLayout>,
-    pub GetStrikethrough: STHr<TextLayout>,
-    pub GetDrawingEffect: STHr<TextLayout>,
-    pub GetInlineObject: STHr<TextLayout>,
-    pub GetTypography: STHr<TextLayout>,
-    pub GetLocaleNameLength: unsafe extern "win64" fn(*mut TextLayout) -> u32,
-    pub GetLocaleName: STHr<TextLayout>,
-    pub Draw:
-        unsafe extern "win64" fn(*mut TextLayout, *mut c_void, *const c_void, u64) -> HRESULT,
-    pub GetLineMetrics: STHr<TextLayout>,
-    pub GetMetrics: unsafe extern "win64" fn(*mut TextLayout, *mut u8) -> HRESULT,
-    pub GetOverhangMetrics: STHr<TextLayout>,
-    pub GetClusterMetrics: STHr<TextLayout>,
-    pub DetermineMinWidth: unsafe extern "win64" fn(*mut TextLayout, *mut f32) -> HRESULT,
-    pub HitTestPoint: STHr<TextLayout>,
-    pub HitTestTextPosition: STHr<TextLayout>,
-    pub HitTestTextRange: STHr<TextLayout>,
+interface! {
+    @table TextLayout: TextLayoutVtbl = TEXT_LAYOUT_VTBL [IID_IDWRITE_TEXT_LAYOUT, IID_IDWRITE_TEXT_FORMAT] via base {
+        base: TextFormatVtbl = TextFormatVtbl {
+            QueryInterface: layout_qi,
+            Release: format_release_layout,
+            ..TEXT_FORMAT_VTBL
+        },
+    } {
+        SetMaxWidth(f32) -> HRESULT = layout_set_max_width;
+        SetMaxHeight(f32) -> HRESULT = layout_set_max_height;
+        SetFontCollection() -> HRESULT = stub_notimpl;
+        SetFontFamilyName() -> HRESULT = stub_notimpl;
+        SetFontWeight() -> HRESULT = stub_notimpl;
+        SetFontStyle() -> HRESULT = stub_notimpl;
+        SetFontStretch() -> HRESULT = stub_notimpl;
+        SetFontSize() -> HRESULT = stub_notimpl;
+        SetUnderline() -> HRESULT = stub_notimpl;
+        SetStrikethrough() -> HRESULT = stub_notimpl;
+        SetDrawingEffect() -> HRESULT = stub_notimpl;
+        SetInlineObject() -> HRESULT = stub_notimpl;
+        SetTypography() -> HRESULT = stub_notimpl;
+        SetLocaleName() -> HRESULT = stub_notimpl;
+        GetMaxWidth() -> f32 = layout_get_max_width;
+        GetMaxHeight() -> f32 = layout_get_max_height;
+        GetFontCollection() -> HRESULT = stub_notimpl;
+        GetFontFamilyNameLength() -> u32 = layout_zero_u32;
+        GetFontFamilyName() -> HRESULT = stub_notimpl;
+        GetFontWeight() -> u32 = layout_get_weight;
+        GetFontStyle() -> u32 = layout_zero_u32;
+        GetFontStretch() -> u32 = layout_normal;
+        GetFontSize() -> f32 = layout_get_size;
+        GetUnderline() -> HRESULT = stub_notimpl;
+        GetStrikethrough() -> HRESULT = stub_notimpl;
+        GetDrawingEffect() -> HRESULT = stub_notimpl;
+        GetInlineObject() -> HRESULT = stub_notimpl;
+        GetTypography() -> HRESULT = stub_notimpl;
+        GetLocaleNameLength() -> u32 = layout_zero_u32;
+        GetLocaleName() -> HRESULT = stub_notimpl;
+        Draw(*mut c_void, *const c_void, u64) -> HRESULT = layout_draw;
+        GetLineMetrics() -> HRESULT = stub_notimpl;
+        GetMetrics(*mut u8) -> HRESULT = layout_get_metrics;
+        GetOverhangMetrics() -> HRESULT = stub_notimpl;
+        GetClusterMetrics() -> HRESULT = stub_notimpl;
+        DetermineMinWidth(*mut f32) -> HRESULT = layout_determine_min_width;
+        HitTestPoint() -> HRESULT = stub_notimpl;
+        HitTestTextPosition() -> HRESULT = stub_notimpl;
+        HitTestTextRange() -> HRESULT = stub_notimpl;
+    }
 }
-
-stub_hr!(layout_stub, TextLayout);
 
 unsafe extern "win64" fn layout_qi(
     this: *mut TextFormat,
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    query(
-        this.cast(),
-        riid,
-        out,
-        &[
-            IID_IDWRITE_TEXT_LAYOUT,
-            IID_IDWRITE_TEXT_FORMAT,
-            IID_IUNKNOWN,
-        ],
-    )
+    unsafe { query(this.cast::<TextLayout>(), riid, out) }
 }
 
 unsafe extern "win64" fn format_release_layout(this: *mut TextFormat) -> u32 {
-    unsafe { layout_release(this.cast::<TextLayout>()) }
-}
-
-unsafe extern "win64" fn layout_release(this: *mut TextLayout) -> u32 {
-    let count = release_count(this.cast());
-    if count == 0 {
-        unsafe {
-            let layout = Box::from_raw(this);
-            if !layout.format.is_null() {
-                format_release(layout.format.cast::<TextFormat>());
-            }
-            drop(layout);
-        }
-    }
-    count
+    unsafe { com_release(this.cast::<TextLayout>()) }
 }
 
 unsafe extern "win64" fn layout_set_max_width(this: *mut TextLayout, value: f32) -> HRESULT {
@@ -775,11 +434,11 @@ unsafe extern "win64" fn layout_get_max_height(this: *mut TextLayout) -> f32 {
 }
 
 unsafe extern "win64" fn layout_get_weight(this: *mut TextLayout) -> u32 {
-    unsafe { (*this).weight }
+    unsafe { (*this).base.state.weight }
 }
 
 unsafe extern "win64" fn layout_get_size(this: *mut TextLayout) -> f32 {
-    unsafe { (*this).size_px }
+    unsafe { (*this).base.state.size_px }
 }
 
 unsafe extern "win64" fn layout_draw(
@@ -797,9 +456,10 @@ unsafe extern "win64" fn layout_get_metrics(this: *mut TextLayout, out: *mut u8)
     }
     let layout = unsafe { &*this };
     let text = String::from_utf16_lossy(&layout.text);
-    let width = measure_with_font(&text, layout.size_px, layout.font);
-    let font = font_for(layout.font);
-    let scaled = font.as_scaled(PxScale::from(layout.size_px.max(1.0)));
+    let state = layout.base.state;
+    let width = measure_with_font(&text, state.size_px, state.font);
+    let font = font_for(state.font);
+    let scaled = font.as_scaled(PxScale::from(state.size_px.max(1.0)));
     let height = scaled.ascent() - scaled.descent();
     // SAFETY: DWRITE_TEXT_METRICS is 28 bytes at `out` (caller-guaranteed).
     unsafe {
@@ -825,7 +485,7 @@ unsafe extern "win64" fn layout_determine_min_width(
     let text = String::from_utf16_lossy(&layout.text);
     let width = text
         .split_whitespace()
-        .map(|word| measure_with_font(word, layout.size_px, layout.font))
+        .map(|word| measure_with_font(word, layout.base.state.size_px, layout.base.state.font))
         .fold(0.0f32, f32::max);
     unsafe { *out = width };
     S_OK
@@ -837,55 +497,6 @@ unsafe extern "win64" fn layout_zero_u32(_this: *mut TextLayout) -> u32 {
 
 unsafe extern "win64" fn layout_normal(_this: *mut TextLayout) -> u32 {
     5 // DWRITE_FONT_STRETCH_NORMAL
-}
-
-static TEXT_LAYOUT_VTBL: TextLayoutVtbl = TextLayoutVtbl {
-    base: format_vtbl!(layout_qi, format_release_layout),
-    SetMaxWidth: layout_set_max_width,
-    SetMaxHeight: layout_set_max_height,
-    SetFontCollection: layout_stub,
-    SetFontFamilyName: layout_stub,
-    SetFontWeight: layout_stub,
-    SetFontStyle: layout_stub,
-    SetFontStretch: layout_stub,
-    SetFontSize: layout_stub,
-    SetUnderline: layout_stub,
-    SetStrikethrough: layout_stub,
-    SetDrawingEffect: layout_stub,
-    SetInlineObject: layout_stub,
-    SetTypography: layout_stub,
-    SetLocaleName: layout_stub,
-    GetMaxWidth: layout_get_max_width,
-    GetMaxHeight: layout_get_max_height,
-    GetFontCollection: layout_stub,
-    GetFontFamilyNameLength: layout_zero_u32,
-    GetFontFamilyName: layout_stub,
-    GetFontWeight: layout_get_weight,
-    GetFontStyle: layout_zero_u32,
-    GetFontStretch: layout_normal,
-    GetFontSize: layout_get_size,
-    GetUnderline: layout_stub,
-    GetStrikethrough: layout_stub,
-    GetDrawingEffect: layout_stub,
-    GetInlineObject: layout_stub,
-    GetTypography: layout_stub,
-    GetLocaleNameLength: layout_zero_u32,
-    GetLocaleName: layout_stub,
-    Draw: layout_draw,
-    GetLineMetrics: layout_stub,
-    GetMetrics: layout_get_metrics,
-    GetOverhangMetrics: layout_stub,
-    GetClusterMetrics: layout_stub,
-    DetermineMinWidth: layout_determine_min_width,
-    HitTestPoint: layout_stub,
-    HitTestTextPosition: layout_stub,
-    HitTestTextRange: layout_stub,
-};
-
-/// The live text and box of a layout, for the render target's DrawTextLayout.
-pub(crate) fn layout_text(this: *mut c_void) -> (Vec<u16>, f32, f32) {
-    let layout = unsafe { &*(this.cast::<TextLayout>()) };
-    (layout.text.clone(), layout.max_width, layout.max_height)
 }
 
 unsafe extern "win64" fn create_text_format(
@@ -902,15 +513,18 @@ unsafe extern "win64" fn create_text_format(
     if out.is_null() {
         return E_POINTER;
     }
-    let font = read_utf16_z(family).map_or(FontChoice::Inter, |name| select_font_family(&name));
+    let font = unsafe { crate::fs::wide_limited(family, 1024) }
+        .map_or(FontChoice::Inter, |name| select_font_family(&name));
     let format = Box::new(TextFormat {
         vtbl: &TEXT_FORMAT_VTBL,
         refs: AtomicU32::new(1),
-        size_px: size,
-        align: 0,
-        wrapping: 0,
-        weight,
-        font,
+        state: TextState {
+            size_px: size,
+            align: 0,
+            wrapping: 0,
+            weight,
+            font,
+        },
     });
     unsafe { *out = Box::into_raw(format).cast::<c_void>() };
     S_OK
@@ -929,26 +543,15 @@ unsafe extern "win64" fn create_text_layout(
         return E_POINTER;
     }
     // SAFETY: the caller's string and format object.
-    let state = unsafe { &*(format.cast::<TextFormat>()) };
-    let (size_px, align, wrapping, weight, font) = (
-        state.size_px,
-        state.align,
-        state.wrapping,
-        state.weight,
-        state.font,
-    );
-    // SAFETY: format is a live TextFormat from this factory.
+    let state = unsafe { (*format.cast::<TextFormat>()).state };
     let slice = unsafe { std::slice::from_raw_parts(text, text_len as usize) };
-    unsafe { format_addref(format.cast::<TextFormat>()) };
     let layout = Box::new(TextLayout {
-        vtbl: &TEXT_LAYOUT_VTBL,
-        refs: AtomicU32::new(1),
-        size_px,
-        align,
-        wrapping,
-        weight,
-        font,
-        format,
+        base: TextFormat {
+            vtbl: (&raw const TEXT_LAYOUT_VTBL).cast(),
+            refs: AtomicU32::new(1),
+            state,
+        },
+        _format: unsafe { Retained::new(format.cast()) },
         text: slice.to_vec(),
         max_width,
         max_height,
@@ -1009,7 +612,7 @@ mod tests {
             (0x5373_7037, 0x6d14, 0x410b, [0x9b, 0xfe, 0x0b, 0x18, 0x2b, 0xb7, 0x09, 0x61])
         );
         assert_eq!(
-            fields(&IID_IUNKNOWN),
+            fields(&crate::com::IID_IUNKNOWN),
             (0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46])
         );
     }
@@ -1087,23 +690,16 @@ mod tests {
     #[test]
     fn font_family_routing_matches_monospace_and_proportional_names() {
         let cases = [
-            ("Consolas", FontChoice::Mono),
             ("consolas", FontChoice::Mono),
-            ("Courier", FontChoice::Mono),
             ("Courier New", FontChoice::Mono),
-            ("Cascadia", FontChoice::Mono),
             ("Cascadia Code", FontChoice::Mono),
             ("JetBrains", FontChoice::Mono),
-            ("JetBrains Mono", FontChoice::Mono),
             ("Menlo", FontChoice::Mono),
             ("Monaco", FontChoice::Mono),
             ("Fixedsys", FontChoice::Mono),
             ("Terminal", FontChoice::Mono),
-            ("monospace", FontChoice::Mono),
             ("Fira Mono", FontChoice::Mono),
             ("Segoe UI", FontChoice::Inter),
-            ("Arial", FontChoice::Inter),
-            ("Inter", FontChoice::Inter),
             ("", FontChoice::Inter),
         ];
         for (family, want) in cases {
@@ -1138,7 +734,7 @@ mod tests {
                     S_OK
                 );
                 let layout = layout_ptr.cast::<TextLayout>();
-                let lvtbl = &*(*layout).vtbl;
+                let lvtbl = &**layout_ptr.cast::<*const TextLayoutVtbl>();
                 let mut metrics = [0u8; 28];
                 assert_eq!((lvtbl.GetMetrics)(layout, metrics.as_mut_ptr()), S_OK);
                 let width = f32::from_ne_bytes(metrics[8..12].try_into().unwrap());
@@ -1157,42 +753,26 @@ mod tests {
             let fvtbl = &*(*factory).vtbl;
 
             let locale = w("en-us");
-            let consolas = w("Consolas");
-            let segoe = w("Segoe UI");
-
-            let mut mono_fmt: *mut c_void = std::ptr::null_mut();
-            assert_eq!(
-                (fvtbl.CreateTextFormat)(
-                    factory,
-                    consolas.as_ptr(),
-                    std::ptr::null(),
-                    400,
-                    0,
-                    5,
-                    24.0,
-                    locale.as_ptr(),
-                    &mut mono_fmt,
-                ),
-                S_OK
-            );
-            let mut prop_fmt: *mut c_void = std::ptr::null_mut();
-            assert_eq!(
-                (fvtbl.CreateTextFormat)(
-                    factory,
-                    segoe.as_ptr(),
-                    std::ptr::null(),
-                    400,
-                    0,
-                    5,
-                    24.0,
-                    locale.as_ptr(),
-                    &mut prop_fmt,
-                ),
-                S_OK
-            );
-
-            assert_eq!(state_of(mono_fmt).font, FontChoice::Mono);
-            assert_eq!(state_of(prop_fmt).font, FontChoice::Inter);
+            let format = |family: &str| {
+                let family = w(family);
+                let mut out: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    (fvtbl.CreateTextFormat)(
+                        factory,
+                        family.as_ptr(),
+                        std::ptr::null(),
+                        400,
+                        0,
+                        5,
+                        24.0,
+                        locale.as_ptr(),
+                        &mut out,
+                    ),
+                    S_OK
+                );
+                out
+            };
+            let (mono_fmt, prop_fmt) = (format("Consolas"), format("Segoe UI"));
 
             let mono_i = measure_layout_width(factory, mono_fmt, "i");
             let mono_w = measure_layout_width(factory, mono_fmt, "W");

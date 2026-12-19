@@ -7,7 +7,7 @@ pub mod silicon;
 
 use std::collections::BTreeMap;
 
-use crate::gfx10::exec::{APPROX, EXEC, Effects, NAN, OPAQUE, PCREL, Program, Wave, num};
+use crate::gfx10::exec::{APPROX, EXEC, Effects, Host, NAN, OPAQUE, PCREL, Program, Wave, num};
 use crate::gfx10::{Fields, Operand};
 
 pub const CODE: u64 = 0xffff_0000_0000_0000;
@@ -39,6 +39,14 @@ pub struct Mode {
 }
 
 pub const LOADS_PER_LANE: u32 = 1024;
+
+pub struct NoMemory;
+
+impl Host for NoMemory {
+    fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+        false
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {

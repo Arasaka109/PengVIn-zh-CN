@@ -77,40 +77,33 @@ const DLLS: &[(&str, Slice)] = &[
 
 const MIXED: &[&str] = &["kernel32.dll", "kernelbase.dll", "ntdll.dll"];
 
+enum Provider {
+    Mixed,
+    Fixed(Slice),
+}
+
 pub fn owner(dll: &str, function: &str) -> Slice {
-    let dll = dll.to_ascii_lowercase();
-    if MIXED.contains(&dll.as_str()) {
-        return by_name(function);
+    match provider(dll) {
+        Some(Provider::Mixed) => by_name(function),
+        Some(Provider::Fixed(slice)) => slice,
+        None => Slice::N08,
     }
-    if let Some(&(_, slice)) = DLLS.iter().find(|(pattern, _)| matches(pattern, &dll)) {
-        return slice;
-    }
-    let family = dll
-        .strip_prefix("api-ms-win-")
-        .or_else(|| dll.strip_prefix("ext-ms-win-"));
-    if let Some(family) = family
-        && let Some(&(_, slice)) = FAMILIES.iter().find(|(name, _)| in_family(family, name))
-    {
-        return slice;
-    }
-    Slice::N08
 }
 
 pub fn claims(dll: &str) -> bool {
-    let dll = dll.to_ascii_lowercase();
-    MIXED.contains(&dll.as_str())
-        || DLLS.iter().any(|(pattern, _)| matches(pattern, &dll))
-        || dll
-            .strip_prefix("api-ms-win-")
-            .or_else(|| dll.strip_prefix("ext-ms-win-"))
-            .is_some_and(|family| FAMILIES.iter().any(|(name, _)| in_family(family, name)))
+    provider(dll).is_some()
 }
 
-fn matches(pattern: &str, dll: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => dll.starts_with(prefix),
-        None => dll == pattern,
+fn provider(dll: &str) -> Option<Provider> {
+    let dll = dll.to_ascii_lowercase();
+    if MIXED.contains(&dll.as_str()) {
+        return Some(Provider::Mixed);
     }
+    if let Some(&(_, slice)) = DLLS.iter().find(|(name, _)| *name == dll) {
+        return Some(Provider::Fixed(slice));
+    }
+    let family = dll.strip_prefix("api-ms-win-").or_else(|| dll.strip_prefix("ext-ms-win-"))?;
+    FAMILIES.iter().find(|(name, _)| in_family(family, name)).map(|&(_, slice)| Provider::Fixed(slice))
 }
 
 fn in_family(family: &str, name: &str) -> bool {

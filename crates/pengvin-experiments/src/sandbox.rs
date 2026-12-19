@@ -1,6 +1,6 @@
 use crate::{model::Config, storage};
 use anyhow::{Context, Result, ensure};
-use pengvin_core::measurement::{self, Route, Task};
+use pengvin_core::measurement::{self, Task};
 
 use crate::display::Display;
 use std::{
@@ -12,6 +12,15 @@ use std::{
 use tokio::process::Command;
 
 type InstallProfile = fn(&Path, &Path, Option<(&[u8], &[u8])>) -> std::io::Result<()>;
+
+const ENVIRONMENT: [&str; 6] = [
+    "--setenv",
+    "HOME",
+    "/home/experiment",
+    "--setenv",
+    "LANG",
+    "C.UTF-8",
+];
 
 #[derive(Clone)]
 pub struct Profile {
@@ -44,8 +53,8 @@ impl Profile {
         if !self.nvidia {
             self.radv_manifest(study.radv.is_some())?;
         }
-        for index in 0..experiment.plan.variants.len() {
-            let config = self.benchmark_config(experiment, &experiment.config(index))?;
+        for settings in experiment.configs() {
+            let config = self.benchmark_config(experiment, &settings)?;
             (self.check_graphics)(&config, &self.deps)?;
         }
         Ok(())
@@ -151,10 +160,6 @@ fn bwrap(mut cmd: Command) -> Command {
         "/nix/store",
         "/run/current-system",
         "/opt/cuda",
-    ] {
-        bind(&mut cmd, "--ro-bind-try", path, path);
-    }
-    for path in [
         "/etc/ld.so.cache",
         "/etc/alternatives",
         "/etc/vulkan",
@@ -208,13 +213,7 @@ fn nix_rust() -> Option<PathBuf> {
 
 fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<(Command, u64)> {
     let (mut cmd, limit) = limited(reserve, 0, false)?;
-    cmd.args([
-        "--setenv",
-        "HOME",
-        "/home/experiment",
-        "--setenv",
-        "LANG",
-        "C.UTF-8",
+    cmd.args(ENVIRONMENT).args([
         "--setenv",
         "CARGO_HOME",
         "/build/cargo",
@@ -386,7 +385,7 @@ pub fn radv(
     bind(&mut cmd, "--ro-bind", patch, "/mesa.patch");
     bind(&mut cmd, "--bind", root, "/work");
     let jobs = build_jobs(limit, 4);
-    cmd.args(["--setenv","HOME","/home/experiment","--setenv","LANG","C.UTF-8","--chdir","/work","--","sh","-ec",r#"
+    cmd.args(ENVIRONMENT).args(["--chdir","/work","--","sh","-ec",r#"
 export PATH="/venv/bin:$PATH"
 mkdir source
 cd source
@@ -397,7 +396,7 @@ shift
 /venv/bin/python -m mesonbuild.mesonmain setup /work/build /work/source --wrap-mode=nodownload --prefix=/deps/mesa-inst "$@"
 ninja -C /work/build -j "$jobs" src/amd/vulkan/libvulkan_radeon.so
 strip --strip-debug -o /work/libvulkan_radeon.so /work/build/src/amd/vulkan/libvulkan_radeon.so
-"#,"radv",&jobs]).args(pengvin_core::radv::OPTIONS).arg(format!("-Dradv-build-id={}",&key[..40])).stdout(Stdio::piped());
+"#,"radv",&jobs]).args(pengvin_core::radv::meson(&key[..40])).stdout(Stdio::piped());
     Ok(cmd)
 }
 
@@ -452,15 +451,7 @@ fn limited(reserve: u64, swap: u64, benchmark: bool) -> Result<(Command, u64)> {
             .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists()),
         "Experiments require a systemd user session."
     );
-    let available = fs::read_to_string("/proc/meminfo")?
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("MemAvailable:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
+    let available = crate::hardware::meminfo("MemAvailable:")
         .context("available memory unknown")?
         / 1024;
     let limit = available.saturating_sub(reserve);
@@ -492,13 +483,7 @@ fn sandbox_command(profile: &Profile, launch: bool) -> Result<Command> {
         (profile.compile_keep_free, 0)
     };
     let (mut cmd, _) = limited(reserve, swap, true)?;
-    cmd.args([
-        "--setenv",
-        "HOME",
-        "/home/experiment",
-        "--setenv",
-        "LANG",
-        "C.UTF-8",
+    cmd.args(ENVIRONMENT).args([
         "--setenv",
         "WAYLAND_DISPLAY",
         "wayland-0",
@@ -602,20 +587,8 @@ pub fn benchmark(
             match phase {
                 Phase::Verify(_) | Phase::Update(_) => Task::Prepare,
                 Phase::Native(_, scenario, diagnostics, gpu, shaders) => {
-                    use crate::model::Scenario::*;
-                    let route = match scenario {
-                        RushHour => Route::RushHour,
-                        Downtown | ShaderReplay => Route::Downtown,
-                        Stability => Route::Stability,
-                        Spin => Route::Spin,
-                        Aiming => Route::Aim,
-                        Streaming => Route::Flight,
-                        Visual => Route::Visual,
-                        Tour => Route::Tour,
-                        _ => anyhow::bail!("invalid gameplay route"),
-                    };
                     Task::Gameplay {
-                        route,
+                        route: scenario.route().context("invalid gameplay route")?,
                         diagnostics,
                         gpu,
                         shaders: shaders.to_vec(),

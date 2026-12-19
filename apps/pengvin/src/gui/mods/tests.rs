@@ -1,4 +1,4 @@
-use pengvin_loader::mods::LastLoad;
+use pengvin_runtime::mods::LastLoad;
 
 use super::library::{Entry, Metadata};
 use super::matches;
@@ -192,7 +192,7 @@ fn the_search_matches_title_byline_kind_and_file_in_lower_case() {
 fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_switched_like_any_package() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
-    use pengvin_loader::mods::{discover_packages, switched_on};
+    use pengvin_runtime::mods::{discover_packages, switched_on};
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
@@ -250,7 +250,7 @@ fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_s
 #[test]
 fn a_finished_build_is_switched_on_once_and_a_failed_one_says_why() {
     use super::super::{AppWindow, Preferences, assemble};
-    use pengvin_loader::mods::{discover_packages, save_enabled_override, switched_on};
+    use pengvin_runtime::mods::{discover_packages, save_enabled_override, switched_on};
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
@@ -355,7 +355,7 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
 fn the_page_counts_and_names_the_mods_in_the_folder_not_the_ones_it_would_build() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
-    use pengvin_loader::mods::save_enabled_override;
+    use pengvin_runtime::mods::save_enabled_override;
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
@@ -438,7 +438,7 @@ fn a_start_is_with_mods_only_when_it_loads_more_than_the_defaults() {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(plugin), library("Menu", "PengVIn")).unwrap();
         if enabled {
-            pengvin_loader::mods::save_enabled_override(&dir, "Menu", true).unwrap();
+            pengvin_runtime::mods::save_enabled_override(&dir, "Menu", true).unwrap();
         }
         dir
     };
@@ -448,9 +448,9 @@ fn a_start_is_with_mods_only_when_it_loads_more_than_the_defaults() {
         folder("package_on", "Menu.so.disabled", false),
     );
     package(&package_on, "cheat-menu", "Cheat Menu");
-    pengvin_loader::mods::save_enabled_override(&package_on, "cheat-menu", true).unwrap();
+    pengvin_runtime::mods::save_enabled_override(&package_on, "cheat-menu", true).unwrap();
     // Switched on in the folder, but not in it: nothing to load.
-    pengvin_loader::mods::save_enabled_override(&off, "villain-wear", true).unwrap();
+    pengvin_runtime::mods::save_enabled_override(&off, "villain-wear", true).unwrap();
     app.mods.borrow_mut().fallback = off.clone();
     let mods = |folder: &std::path::Path| format!("[title]\nmods = '{}'\n", folder.display());
     let cases = [
@@ -499,7 +499,7 @@ fn a_mod_is_switched_in_the_listed_folder_and_the_profile_stays_as_it_was() {
             std::fs::create_dir_all(folder).unwrap();
             std::fs::write(folder.join(plugin), library("Menu", "PengVIn")).unwrap();
             if pre_enabled {
-                pengvin_loader::mods::save_enabled_override(folder, "Menu", true).unwrap();
+                pengvin_runtime::mods::save_enabled_override(folder, "Menu", true).unwrap();
             }
         }
         std::fs::write(&file, config).unwrap();
@@ -761,8 +761,7 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     package(&root, "vise", "VISE");
     package(&root, "palmshift", "Palmshift");
     installed_from_browse(&root, "palmshift");
-    app.refresh_browser_statuses();
-    app.show_browser(Some("vise".into()));
+    app.rescan_browser(Some("vise".into()));
     assert_eq!(ui.get_browser_chosen().status, BrowserStatus::Installed);
     assert!(ui.get_browser_has_installed_dependents());
 
@@ -986,7 +985,7 @@ fn embedded_names_survive_package_fallbacks_but_explicit_names_take_precedence()
 fn spotify_uses_the_shared_offer_and_switches_the_selected_package_with_its_controls() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
-    use pengvin_loader::mods::switched_on;
+    use pengvin_runtime::mods::switched_on;
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join("config.toml");

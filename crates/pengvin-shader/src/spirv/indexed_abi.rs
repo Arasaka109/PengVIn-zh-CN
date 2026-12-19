@@ -106,11 +106,7 @@ pub const IMG_SLOT_MASK: u32 = (1 << 30) - 1;
 
 pub const SAMP_MAGIC: u32 = 0x4E53_5052;
 
-pub const CODE_TABLE_INLINE_DWORDS: usize = 256;
-
 pub const CODE_DIR_CAPACITY: u32 = 4096;
-
-pub const CODE_DIR_MAX_PROBES: u32 = 64;
 
 /// Single 16-byte entry in the BDA code-table directory pointed to by `RuntimeGlobals.code_dir_va`.
 /// `key == 0` marks an empty slot; non-zero `key` publishes `base_va` (written before `key` with Release).
@@ -119,54 +115,6 @@ pub const CODE_DIR_MAX_PROBES: u32 = 64;
 pub struct CodeDirEntry {
     pub key: u64,
     pub base_va: u64,
-}
-
-pub fn code_table_key(words: &[u32]) -> u64 {
-    #[inline]
-    fn sip_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
-        *v0 = v0.wrapping_add(*v1);
-        *v1 = v1.rotate_left(13) ^ *v0;
-        *v0 = v0.rotate_left(32);
-        *v2 = v2.wrapping_add(*v3);
-        *v3 = v3.rotate_left(16) ^ *v2;
-        *v0 = v0.wrapping_add(*v3);
-        *v3 = v3.rotate_left(21) ^ *v0;
-        *v2 = v2.wrapping_add(*v1);
-        *v1 = v1.rotate_left(17) ^ *v2;
-        *v2 = v2.rotate_left(32);
-    }
-    let k0: u64 = 0x4E56_4344_5442_4C31;
-    let k1: u64 = 0x5045_4E47_5649_4E31;
-    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
-    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
-    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
-    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
-
-    let absorb = |m: u64, v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64| {
-        *v3 ^= m;
-        sip_round(v0, v1, v2, v3);
-        sip_round(v0, v1, v2, v3);
-        *v0 ^= m;
-    };
-
-    absorb(words.len() as u64, &mut v0, &mut v1, &mut v2, &mut v3);
-    let (pairs, rest) = words.as_chunks::<2>();
-    for pair in pairs {
-        let m = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
-        absorb(m, &mut v0, &mut v1, &mut v2, &mut v3);
-    }
-    let mut last = ((words.len() as u64).wrapping_mul(4)) << 56;
-    if let Some(&w0) = rest.first() {
-        last |= u64::from(w0);
-    }
-    absorb(last, &mut v0, &mut v1, &mut v2, &mut v3);
-
-    v2 ^= 0xff;
-    for _ in 0..4 {
-        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-    }
-    let h = v0 ^ v1 ^ v2 ^ v3;
-    if h == 0 { 1 } else { h }
 }
 
 #[repr(C)]

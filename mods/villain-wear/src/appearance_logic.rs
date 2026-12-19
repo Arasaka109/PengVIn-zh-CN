@@ -256,11 +256,6 @@ pub fn is_face(cat: u32) -> bool {
     FACE_CATS.contains(&cat)
 }
 
-/// Hair strands and hair colour (person categories that stay the lead's own when they keep their clothes).
-pub fn is_hair_strand(cat: u32) -> bool {
-    matches!(cat, 0x38B8_4C7D | 0xCDEC_C238 | 0x3C31_D8BF | 0x83BC_550A) || HAIR_CATS.contains(&cat)
-}
-
 pub fn is_person(cat: u32) -> bool {
     PERSON_CATS.contains(&cat)
 }
@@ -272,16 +267,6 @@ pub fn is_skin_detail(cat: u32) -> bool {
 
 pub fn is_hair(cat: u32) -> bool {
     HAIR_CATS.contains(&cat)
-}
-
-/// The pieces of a worn list (item, category) that make the person who they are: body, head, skin; hair too unless
-/// `skip_hair` (the owner picked their own hairstyle). Sorted, no repeats.
-#[allow(dead_code)] // the live watcher compares the settled look list (`expect`); kept for the category test
-pub fn identity(worn: &[(u32, u32)], skip_hair: bool) -> Vec<u32> {
-    let mut v: Vec<u32> = worn.iter().filter(|(i, c)| *i != 0 && (is_person(*c) || (!skip_hair && is_hair(*c)))).map(|(i, _)| *i).collect();
-    v.sort_unstable();
-    v.dedup();
-    v
 }
 
 fn sorted(mut v: Vec<u32>) -> Vec<u32> {
@@ -776,25 +761,6 @@ mod tests {
         assert_eq!(c.get(Lead::Lucia).map(|s| s.look), Some(0), "no number: look 0");
         let (c, _) = parse_config("appearance = lucia:vicki#0\nappearance = lucia:off");
         assert!(!c.any(), "the last line wins");
-    }
-
-    #[test]
-    fn identity_and_learning() {
-        let head = 0x378A_D10C;
-        let tops = 0x3459_6CE1;
-        let hair = 0x864B_03AE;
-        let jacket = 0x1234_5678;
-        let worn = [(1, head), (2, tops), (3, hair), (4, jacket), (0, head)];
-        assert_eq!(identity(&worn, false), vec![1, 2, 3]);
-        assert_eq!(identity(&worn, true), vec![1, 2]);
-        // Lucia before: her head 10, her tops 11, her hair 12, a shared skin piece 2
-        let before = [10, 11, 12, 2];
-        let s1 = vec![(10, head), (11, tops), (12, hair), (2, tops)];
-        let s2 = vec![(1, head), (2, tops), (3, hair), (4, jacket)];
-        let l = learn(&before, &[s1, s2], false);
-        assert_eq!(l.expect, vec![1, 3], "the shared piece 2 does not count");
-        assert_eq!(l.brought, vec![1, 3, 4]);
-        assert_eq!(learn(&before, &[vec![(1, head), (3, hair)]], true).expect, vec![1]);
     }
 
     #[test]

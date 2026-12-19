@@ -6,7 +6,6 @@ pub use cfg::BarrierPaths;
 mod addresses;
 mod check;
 mod dead_code;
-mod dead_stores;
 mod exact;
 mod execflow;
 mod float_mode;
@@ -17,6 +16,7 @@ pub mod ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
 mod gvn;
 mod mem2reg;
+mod module;
 mod harness;
 mod image;
 mod image_indexed;
@@ -62,7 +62,6 @@ mod tests;
 pub mod tsharp;
 mod turns;
 mod valu;
-pub(crate) use turns::turns_fixed;
 pub(crate) mod wave64;
 mod wave_plan;
 
@@ -250,8 +249,8 @@ impl PixelOffsets {
 }
 
 pub const MESH_ROW_WORDS: std::ops::Range<usize> = 9..15;
-pub const MESH_ROW_COUNT: u32 = 7;
-pub const MESH_GROUPS: u32 = 65535;
+mod mesh_abi;
+pub use mesh_abi::{MESH_GROUPS, MESH_ROW_COUNT};
 pub const MATERIAL_DRAW_COUNT: u32 = 6;
 pub const MATERIAL_WORDS: std::ops::Range<usize> = 8..17;
 
@@ -429,6 +428,139 @@ impl std::hash::Hash for HashedTableCbvs {
         if !self.0.is_empty() {
             state.write(b"pengvin-table-cbv-v1");
             self.0.hash(state);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StageInputs {
+    pub wave64: bool,
+    pub vgprs: u16,
+    pub float_mode: u8,
+    pub user_sgprs: u8,
+    pub lds_bytes: u32,
+    pub threads: [u32; 3],
+    pub mesh_limits: [u32; 2],
+    pub compute_rsrc2: u32,
+    pub ps_input_addr: u32,
+    pub ps_in_control: u32,
+    pub ps_col_format: u32,
+    pub ps_shader_mask: u32,
+    pub ps_z_format: u32,
+    pub db_shader_control: u32,
+    pub vs_pos_format: u32,
+    pub vs_clip_cntl: u32,
+    pub user_sgpr_base: u8,
+    pub vertex_buffer_extents: bool,
+    pub ps_output_kinds: [u8; 8],
+    pub ngg_es_verts: u32,
+    pub payload_bytes: u32,
+    pub mesh_topology: MeshTopology,
+    pub mesh_statistics: bool,
+    pub mesh_rows: bool,
+    pub mesh_draws: bool,
+    pub ps_input_cntl: Vec<u32>,
+    pub ps_input_splits: Vec<(u8, u8)>,
+    pub vs_out_config: u32,
+    pub dispatch_threads: bool,
+    pub ps_per_sample: bool,
+    pub ps_dual_source: bool,
+    pub table_cbvs: Vec<crate::native::UsedResource>,
+    pub pixel_offsets: Option<PixelOffsets>,
+    pub mesh_offset: Option<MeshOffset>,
+}
+
+impl StageInputs {
+    pub fn for_pipeline<C>(program: &NativeProgram<C>) -> Self {
+        let mut input = Self {
+            user_sgprs: 30,
+            threads: [1; 3],
+            table_cbvs: table_cbv_resources(&program.used),
+            ..Self::default()
+        };
+        if let StageIo::Ms(mesh) = &program.io {
+            input.ngg_es_verts = mesh.threads;
+        }
+        input.read(program)
+    }
+
+    fn read<C>(mut self, program: &NativeProgram<C>) -> Self {
+        self.wave64 = program.wave64;
+        self.vgprs = program.vgprs;
+        self.float_mode = program.float_mode;
+        let compute = match &program.io {
+            StageIo::Cs(cs) => Some(cs),
+            StageIo::As(task) => {
+                self.payload_bytes = task.payload_bytes;
+                Some(&task.cs)
+            }
+            StageIo::Ps { input_addr, db_shader_control, per_sample, formats, .. } => {
+                self.ps_input_addr = *input_addr;
+                self.db_shader_control = *db_shader_control;
+                self.ps_per_sample = *per_sample;
+                if let Some(f) = formats {
+                    self.ps_col_format = f.col;
+                    self.ps_z_format = f.z;
+                }
+                None
+            }
+            StageIo::Ms(ms) => {
+                self.threads = [ms.threads, 1, 1];
+                self.lds_bytes = ms.lds_bytes;
+                self.mesh_limits = [ms.max_vertices, ms.max_primitives];
+                self.vs_clip_cntl = ms.clip_cntl;
+                None
+            }
+            StageIo::Vs { .. } | StageIo::None => None,
+        };
+        if let Some(cs) = compute {
+            self.threads = cs.threads;
+            self.lds_bytes = cs.lds_bytes();
+            self.user_sgprs = cs.user_sgprs();
+            self.compute_rsrc2 = cs.rsrc2;
+        }
+        self
+    }
+
+    pub fn into_options(self, stage: HwStage) -> ShaderOptions {
+        ShaderOptions {
+            stage: stage.into(),
+            wave64: self.wave64,
+            vgprs: self.vgprs,
+            float_mode: self.float_mode,
+            workgroup_size: self.threads.map(|n| n.max(1)),
+            lds_bytes: self.lds_bytes,
+            user_sgpr_count: self.user_sgprs.min(32),
+            compute_rsrc2: self.compute_rsrc2,
+            ps_input_addr: self.ps_input_addr,
+            ps_in_control: self.ps_in_control,
+            ps_col_format: self.ps_col_format,
+            ps_shader_mask: self.ps_shader_mask,
+            ps_z_format: self.ps_z_format,
+            db_shader_control: self.db_shader_control,
+            ps_per_sample: self.ps_per_sample,
+            ps_dual_source: self.ps_dual_source,
+            vs_clip_cntl: self.vs_clip_cntl,
+            vs_pos_format: self.vs_pos_format,
+            mesh_max_vertices: self.mesh_limits[0].clamp(1, 256),
+            mesh_max_primitives: self.mesh_limits[1].clamp(1, 256),
+            user_sgpr_base: u32::from(self.user_sgpr_base),
+            vertex_buffer_extents: HashedVertexExtents(self.vertex_buffer_extents),
+            ps_output_kinds: self.ps_output_kinds,
+            ngg_es_verts: self.ngg_es_verts,
+            payload_bytes: self.payload_bytes,
+            dispatch_threads: self.dispatch_threads,
+            ps_input_cntl: self.ps_input_cntl,
+            ps_input_splits: self.ps_input_splits,
+            vs_out_config: self.vs_out_config,
+            mesh_statistics: self.mesh_statistics,
+            mesh_rows: self.mesh_rows,
+            mesh_draws: self.mesh_draws,
+            mesh_topology: self.mesh_topology,
+            table_cbvs: self.table_cbvs.into(),
+            pixel_offsets: self.pixel_offsets,
+            mesh_offset: self.mesh_offset,
+            ..ShaderOptions::default()
         }
     }
 }
@@ -846,64 +978,18 @@ impl ShaderOptions {
     }
 
     pub fn from_native(prog: &NativeProgram) -> Self {
-        let mut opts = Self {
-            stage: ShaderStage::from(prog.stage),
-            wave64: prog.wave64,
-            vgprs: prog.vgprs,
-            float_mode: prog.float_mode,
-            ..Self::default()
-        };
-        match &prog.io {
-            StageIo::Cs(cs) => {
-                opts.workgroup_size = [
-                    cs.threads[0].max(1),
-                    cs.threads[1].max(1),
-                    cs.threads[2].max(1),
-                ];
-                opts.compute_rsrc2 = cs.rsrc2;
-                opts.lds_bytes = cs.lds_bytes();
-                opts.user_sgpr_count = cs.user_sgprs();
-            }
-            StageIo::Ps {
-                input_addr,
-                db_shader_control,
-                per_sample,
-                formats,
-                ..
-            } => {
-                opts.ps_input_addr = *input_addr;
-                opts.db_shader_control = *db_shader_control;
-                opts.ps_per_sample = *per_sample;
-                if let Some(f) = formats {
-                    opts.ps_col_format = f.col;
-                    opts.ps_z_format = f.z;
-                }
-            }
-            StageIo::Ms(ms) => {
-                opts.workgroup_size = [ms.threads.max(1), 1, 1];
-                opts.lds_bytes = ms.lds_bytes;
-                opts.mesh_max_vertices = ms.max_vertices.clamp(1, 256);
-                opts.mesh_max_primitives = ms.max_primitives.clamp(1, 256);
-                opts.mesh_topology = match ms.topology {
-                    1 => MeshTopology::Lines,
-                    _ => MeshTopology::Triangles,
-                };
-                opts.vs_clip_cntl = ms.clip_cntl;
-            }
-            StageIo::As(io) => {
-                opts.workgroup_size = [
-                    io.cs.threads[0].max(1),
-                    io.cs.threads[1].max(1),
-                    io.cs.threads[2].max(1),
-                ];
-                opts.compute_rsrc2 = io.cs.rsrc2;
-                opts.lds_bytes = io.cs.lds_bytes();
-                opts.user_sgpr_count = io.cs.user_sgprs();
-                opts.payload_bytes = io.payload_bytes;
-            }
-            StageIo::Vs { .. } | StageIo::None => {}
+        StageInputs {
+            user_sgprs: 16,
+            threads: [64, 1, 1],
+            mesh_limits: [256; 2],
+            mesh_topology: match &prog.io {
+                StageIo::Ms(ms) if ms.topology == 1 => MeshTopology::Lines,
+                _ => MeshTopology::Triangles,
+            },
+            ..StageInputs::default()
         }
-        opts
+        .read(prog)
+        .into_options(prog.stage)
     }
 }
 
@@ -1063,22 +1149,46 @@ pub fn translate_gfx10_to_spirv(
     translate(code, options, None)
 }
 
+pub struct Decoded {
+    code: Box<[u8]>,
+    wave64: bool,
+    vgprs: u16,
+    cfg: cfg::Cfg,
+}
+
+pub fn translate_variant(
+    code: &[u8],
+    options: &ShaderOptions,
+    previous: &mut Option<Box<Decoded>>,
+) -> Result<CompiledShader, SpirvError> {
+    emit(code, options, None, Some(previous))
+}
+
 fn translate(
     code: &[u8],
     options: &ShaderOptions,
     trace: Option<&mut family::Trace>,
 ) -> Result<CompiledShader, SpirvError> {
+    emit(code, options, trace, None)
+}
+
+fn emit(
+    code: &[u8],
+    options: &ShaderOptions,
+    trace: Option<&mut family::Trace>,
+    previous: Option<&mut Option<Box<Decoded>>>,
+) -> Result<CompiledShader, SpirvError> {
     if let Some(seam) = options.target.unported() {
         return Err(SpirvError::Lowering(format!("the target asks for {seam}, which is not ported yet")));
     }
     float_mode::refuse_start(code, options.float_mode)?;
-    let (cfg, rq_plan) = lifted(code, options)?;
+    let (cfg, rq_plan) = lift(code, options, previous)?;
     let plan = task::analyze(&cfg, code, options)?;
     // The group keeps `Paired`'s flat shape; the lowering is the one for a host's own waves.
     let flat = flat_local_size(options);
     let halves;
-    let wave_halves = !rq_plan.is_active() && wave_plan::halves_apart(&cfg, options);
-    let options = if wave_halves {
+    let wave = wave64::Wave64Vars::analyze(&cfg, options, &rq_plan);
+    let options = if wave.halves {
         halves = ShaderOptions {
             target: Target { wave64: Wave64::Native, ..options.target },
             ..options.clone()
@@ -1087,19 +1197,38 @@ fn translate(
     } else {
         options
     };
-    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave_halves, trace)
+    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave, trace)
 }
 
 fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::Plan), SpirvError> {
-    let mut cfg = cfg::Cfg::build(code, options.wave64, options.vgprs)?;
+    let (cfg, plan) = lift(code, options, None)?;
+    Ok((cfg.into_owned(), plan))
+}
+
+fn lift<'a>(
+    code: &[u8],
+    options: &ShaderOptions,
+    previous: Option<&'a mut Option<Box<Decoded>>>,
+) -> Result<(std::borrow::Cow<'a, cfg::Cfg>, rayquery::Plan), SpirvError> {
+    use std::borrow::Cow;
+    let (wave64, vgprs) = (options.wave64, options.vgprs);
+    let mut cfg = if let Some(slot) = previous.filter(|_| code.len() <= 256 << 10 && options.variants.is_none()) {
+        if !slot.as_ref().is_some_and(|d| d.wave64 == wave64 && d.vgprs == vgprs && &*d.code == code) {
+            let cfg = cfg::Cfg::build(code, wave64, vgprs)?;
+            *slot = Some(Box::new(Decoded { code: code.into(), wave64, vgprs, cfg }));
+        }
+        Cow::Borrowed(&slot.as_ref().unwrap().cfg)
+    } else {
+        Cow::Owned(cfg::Cfg::build(code, wave64, vgprs)?)
+    };
     if let Some(variants) = &options.variants {
         if options.wave64 || options.stage != ShaderStage::Compute {
             return Err(SpirvError::Lowering("merged programs are wave32 compute only".into()));
         }
         if options.target.nvidia_shapes {
-            cfg.guard_variants_structured(variants, options.harness.is_none())?;
+            cfg.to_mut().guard_variants_structured(variants, options.harness.is_none())?;
         } else {
-            cfg.guard_variants(variants)?;
+            cfg.to_mut().guard_variants(variants)?;
         }
     }
     float_mode::refuse(code, &cfg)?;
@@ -1113,10 +1242,10 @@ fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::P
         } else {
             std::collections::HashSet::new()
         };
-        cfg.split_paired_w64_blocks(&left_out);
+        cfg.to_mut().split_paired_w64_blocks(&left_out);
     }
-    if (options.dispatch_threads && options.stage == ShaderStage::Compute) || whole_waves(options).is_some() {
-        cfg.modifies_exec = true;
+    if !cfg.modifies_exec && ((options.dispatch_threads && options.stage == ShaderStage::Compute) || whole_waves(options).is_some()) {
+        cfg.to_mut().modifies_exec = true;
     }
     let rq_plan = if options.target.ray_nodes == RayNodes::Structures
         && options.stage == ShaderStage::Compute
@@ -1136,7 +1265,7 @@ fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::P
         }
         if rq.is_active() {
             rq.share_gather_stacks(&cfg, code, options);
-            rq.apply_to_cfg(&mut cfg, options.wave64);
+            rq.apply_to_cfg(cfg.to_mut(), options.wave64);
         }
         rq
     } else {
@@ -1206,7 +1335,7 @@ pub fn control_flow_shape(code: &[u8], wave64: bool) -> Result<ControlFlowShape,
         cfg::CfgPlan::Structured(_) => ("structured", 0),
         cfg::CfgPlan::StateMachine => (
             cfg.structure().err().unwrap_or("state_machine"),
-            cfg.plan_state_machine().entries.len(),
+            cfg.plan_state_machine().len(),
         ),
     };
     Ok(ControlFlowShape {

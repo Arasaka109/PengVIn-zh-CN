@@ -6,29 +6,24 @@ use cac_body_pure::addon_panel::{self as ap, PanelValues};
 use crate::app::Key;
 use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
-use crate::spectrum_wheel::{self as sw, WheelGeo};
+use crate::page::{Env, Page, Panel, Pointer};
+use crate::spectrum_wheel::{self as sw, GridSpec, WheelGeo, WheelPart};
 use crate::text::Weight;
 use crate::theme::*;
 
 const PAD: f32 = 16.0;
-const RING_W: f32 = 20.0;
 const MAX_SWATCHES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Drag {
-    Ring,
-    Square,
-    S0,
-    S1,
-    S2,
+    Wheel(WheelPart),
+    Slider(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     Preset(usize),
-    S0,
-    S1,
-    S2,
+    Slider(usize),
     Reset,
 }
 
@@ -61,50 +56,12 @@ fn lay(view: Rect, preset_count: usize) -> Lay {
     let x = view.x + PAD;
     let w = (view.w - 2.0 * PAD).max(260.0);
     let header = Rect::new(x, view.y + 8.0, w, 24.0);
-    let top_y = header.bottom() + 10.0;
-
-    let two_col = w >= 460.0;
-    let (wheel, right_x, right_w, swatches_y) = if two_col {
-        let lw = (w * 0.44).clamp(180.0, 240.0);
-        let r = (lw * 0.5 - 6.0).clamp(72.0, 114.0);
-        let wg = WheelGeo::new(x + lw * 0.5, top_y + r + 4.0, r, RING_W);
-        (wg, x + lw + 18.0, (w - lw - 18.0).max(180.0), top_y)
-    } else {
-        let r = ((w * 0.42).min(96.0)).max(68.0);
-        let wg = WheelGeo::new(x + w * 0.5, top_y + r + 2.0, r, RING_W);
-        (wg, x, w, top_y + r * 2.0 + 16.0)
-    };
-
-    let n = preset_count.min(MAX_SWATCHES);
-    let cols = 5usize;
-    let gap = 8.0;
-    let chip_w = ((right_w - gap * (cols as f32 - 1.0)) / cols as f32).max(28.0);
-    let chip_h = 30.0;
-    let mut swatch_rects = Vec::with_capacity(n);
-    for i in 0..n {
-        let c = i % cols;
-        let row = i / cols;
-        swatch_rects.push(Rect::new(
-            right_x + c as f32 * (chip_w + gap),
-            swatches_y + 20.0 + row as f32 * (chip_h + gap),
-            chip_w,
-            chip_h,
-        ));
-    }
-
-    let slider_top = swatch_rects
-        .last()
-        .map_or(swatches_y + 20.0, |r| r.bottom() + 20.0);
-    let slider_step = 48.0;
-    let sliders = [
-        Rect::new(right_x, slider_top, right_w, 22.0),
-        Rect::new(right_x, slider_top + slider_step, right_w, 22.0),
-        Rect::new(right_x, slider_top + slider_step * 2.0, right_w, 22.0),
-    ];
-
-    let reset_y = sliders[2].bottom() + 18.0;
-    let reset = Rect::new(right_x, reset_y, right_w.min(180.0), 34.0);
-    Lay { header, wheel, swatch_rects, sliders, reset }
+    let spec = GridSpec { split: 460.0, lw: (0.44, 240.0), r: (72.0, 114.0), gap: 8.0, chip: (30.0, 28.0), head: 20.0 };
+    let grid = sw::preset_grid(x, w, header.bottom() + 10.0, preset_count.min(MAX_SWATCHES), &spec);
+    let top = grid.swatches.last().map_or(grid.top, |r| r.bottom() + 20.0);
+    let sliders = [0.0, 1.0, 2.0].map(|k| Rect::new(grid.x, top + 48.0 * k, grid.w, 22.0));
+    let reset = Rect::new(grid.x, sliders[2].bottom() + 18.0, grid.w.min(180.0), 34.0);
+    Lay { header, wheel: grid.wheel, swatch_rects: grid.swatches, sliders, reset }
 }
 
 impl AddonPanel {
@@ -118,15 +75,6 @@ impl AddonPanel {
             hover_preset: None,
             hover_reset: false,
             focus: Focus::Preset(0),
-        }
-    }
-
-    pub fn clear_drag(&mut self) {
-        self.drag = None;
-        self.hover_preset = None;
-        self.hover_reset = false;
-        if let Some(prev) = self.last_idx {
-            ap::ui_hover(prev, None);
         }
     }
 
@@ -145,7 +93,7 @@ impl AddonPanel {
                 self.hue = h;
                 self.sat = s;
                 self.val = v;
-                self.focus = if st.spec.presets.is_empty() { Focus::S0 } else { Focus::Preset(0) };
+                self.focus = if st.spec.presets.is_empty() { Focus::Slider(0) } else { Focus::Preset(0) };
             }
         }
     }
@@ -161,6 +109,14 @@ impl AddonPanel {
         ap::lock().get(idx).map(|st| st.value.unwrap_or(st.spec.defaults))
     }
 
+    fn slider(cur: &mut PanelValues, k: usize) -> &mut u8 {
+        match k {
+            0 => &mut cur.s0,
+            1 => &mut cur.s1,
+            _ => &mut cur.s2,
+        }
+    }
+
     fn slider_val(r: Rect, mx: f32) -> u8 {
         if r.w <= 1.0 {
             return 50;
@@ -168,18 +124,15 @@ impl AddonPanel {
         (((mx - r.x) / r.w).clamp(0.0, 1.0) * 100.0).round() as u8
     }
 
-    pub fn update(&mut self, idx: usize, view: Rect, mouse: Option<(f32, f32)>, down: bool, click: bool) -> bool {
+    fn state(&mut self, idx: usize) -> Option<(bool, bool, PanelValues, Vec<(String, [u8; 3])>)> {
         self.ensure_panel(idx);
-        let (live_ok, gated, defaults, presets) = {
-            let g = ap::lock();
-            let Some(st) = g.get(idx) else { return false };
-            (
-                st.enabled && st.character.is_some(),
-                st.opt_in_gated && st.value.is_none(),
-                st.spec.defaults,
-                st.spec.presets.clone(),
-            )
-        };
+        let g = ap::lock();
+        let st = g.get(idx)?;
+        Some((st.enabled && st.character.is_some(), st.opt_in_gated && st.value.is_none(), st.spec.defaults, st.spec.presets.clone()))
+    }
+
+    fn on_pointer(&mut self, idx: usize, view: Rect, mouse: Option<(f32, f32)>, down: bool, click: bool) -> bool {
+        let Some((live_ok, gated, defaults, presets)) = self.state(idx) else { return false };
         let n_presets = presets.len().min(MAX_SWATCHES);
         let l = lay(view, n_presets);
         if !down {
@@ -212,79 +165,39 @@ impl AddonPanel {
         }
 
         if click && live_ok {
-            if let Some(h) = l.wheel.ring_hue(mx, my, 4.0) {
-                self.drag = Some(Drag::Ring);
-                self.hue = h;
+            if let Some(part) = l.wheel.part_at(mx, my, 4.0) {
+                self.drag = Some(Drag::Wheel(part));
+            } else if let Some(i) = l.swatch_rects.iter().position(|r| r.contains(mx, my)) {
                 if let Some(mut cur) = Self::current(idx) {
-                    cur.rgb = sw::hsv_to_rgb(self.hue, self.sat, self.val);
+                    cur.rgb = presets[i].1;
+                    self.sync_hsv(cur);
+                    self.focus = Focus::Preset(i);
                     ap::ui_set(idx, Some(cur));
                 }
                 return true;
-            }
-            if l.wheel.square.contains(mx, my) {
-                self.drag = Some(Drag::Square);
-                let (s, v) = l.wheel.square_sv(mx, my);
-                self.sat = s;
-                self.val = v;
-                if let Some(mut cur) = Self::current(idx) {
-                    cur.rgb = sw::hsv_to_rgb(self.hue, self.sat, self.val);
-                    ap::ui_set(idx, Some(cur));
-                }
-                return true;
-            }
-            for (i, &r) in l.swatch_rects.iter().enumerate() {
-                if r.contains(mx, my) {
-                    if let Some(mut cur) = Self::current(idx) {
-                        cur.rgb = presets[i].1;
-                        self.sync_hsv(cur);
-                        self.focus = Focus::Preset(i);
-                        ap::ui_set(idx, Some(cur));
-                    }
-                    return true;
-                }
-            }
-            for (si, (&r, d)) in l.sliders.iter().zip([Drag::S0, Drag::S1, Drag::S2]).enumerate() {
-                let hit = Rect::new(r.x, r.y - 6.0, r.w, r.h + 12.0);
-                if hit.contains(mx, my) {
-                    self.drag = Some(d);
-                    self.focus = [Focus::S0, Focus::S1, Focus::S2][si];
-                    let v = Self::slider_val(r, mx);
-                    if let Some(mut cur) = Self::current(idx) {
-                        match d {
-                            Drag::S0 => cur.s0 = v,
-                            Drag::S1 => cur.s1 = v,
-                            Drag::S2 => cur.s2 = v,
-                            _ => {}
-                        }
-                        ap::ui_set(idx, Some(cur));
-                    }
-                    return true;
-                }
-            }
-            if l.reset.contains(mx, my) {
+            } else if let Some(si) = l.sliders.iter().position(|r| Rect::new(r.x, r.y - 6.0, r.w, r.h + 12.0).contains(mx, my)) {
+                self.drag = Some(Drag::Slider(si));
+                self.focus = Focus::Slider(si);
+            } else if l.reset.contains(mx, my) {
                 self.focus = Focus::Reset;
                 ap::ui_set(idx, None);
                 return true;
             }
         }
 
-        if down && live_ok {
+        if (down || click) && live_ok {
             if let Some(d) = self.drag {
                 if let Some(mut cur) = Self::current(idx) {
                     match d {
-                        Drag::Ring => {
+                        Drag::Wheel(WheelPart::Ring) => {
                             self.hue = sw::hue_at(mx - l.wheel.cx, my - l.wheel.cy);
                             cur.rgb = sw::hsv_to_rgb(self.hue, self.sat, self.val);
                         }
-                        Drag::Square => {
-                            let (s, v) = l.wheel.square_sv(mx, my);
-                            self.sat = s;
-                            self.val = v;
+                        Drag::Wheel(WheelPart::Square) => {
+                            (self.sat, self.val) = l.wheel.square_sv(mx, my);
                             cur.rgb = sw::hsv_to_rgb(self.hue, self.sat, self.val);
                         }
-                        Drag::S0 => cur.s0 = Self::slider_val(l.sliders[0], mx),
-                        Drag::S1 => cur.s1 = Self::slider_val(l.sliders[1], mx),
-                        Drag::S2 => cur.s2 = Self::slider_val(l.sliders[2], mx),
+                        Drag::Slider(k) => *Self::slider(&mut cur, k) = Self::slider_val(l.sliders[k], mx),
                     }
                     ap::ui_set(idx, Some(cur));
                 }
@@ -307,18 +220,8 @@ impl AddonPanel {
         inside
     }
 
-    pub fn key(&mut self, idx: usize, k: Key) -> bool {
-        self.ensure_panel(idx);
-        let (live_ok, gated, defaults, presets) = {
-            let g = ap::lock();
-            let Some(st) = g.get(idx) else { return false };
-            (
-                st.enabled && st.character.is_some(),
-                st.opt_in_gated && st.value.is_none(),
-                st.spec.defaults,
-                st.spec.presets.clone(),
-            )
-        };
+    fn on_key(&mut self, idx: usize, k: Key) -> bool {
+        let Some((live_ok, gated, defaults, presets)) = self.state(idx) else { return false };
         if !live_ok {
             return false;
         }
@@ -339,60 +242,39 @@ impl AddonPanel {
                 self.focus = match self.focus {
                     Focus::Preset(i) if i >= 5 => Focus::Preset(i - 5),
                     Focus::Preset(_) => return false,
-                    Focus::S0 => {
+                    Focus::Slider(0) => {
                         if n_presets == 0 {
                             return false;
                         }
                         Focus::Preset(if n_presets > 5 { 5 } else { 0 })
                     }
-                    Focus::S1 => Focus::S0,
-                    Focus::S2 => Focus::S1,
-                    Focus::Reset => Focus::S2,
+                    Focus::Slider(k) => Focus::Slider(k - 1),
+                    Focus::Reset => Focus::Slider(2),
                 };
                 true
             }
             Key::Down => {
                 self.focus = match self.focus {
                     Focus::Preset(i) if i + 5 < n_presets => Focus::Preset(i + 5),
-                    Focus::Preset(_) => Focus::S0,
-                    Focus::S0 => Focus::S1,
-                    Focus::S1 => Focus::S2,
-                    Focus::S2 | Focus::Reset => Focus::Reset,
+                    Focus::Preset(_) => Focus::Slider(0),
+                    Focus::Slider(k) if k < 2 => Focus::Slider(k + 1),
+                    Focus::Slider(_) | Focus::Reset => Focus::Reset,
                 };
                 true
             }
-            Key::Left => match self.focus {
-                Focus::Preset(i) if i % 5 > 0 => {
+            Key::Left | Key::Right => match self.focus {
+                Focus::Preset(i) if k == Key::Left && i % 5 > 0 => {
                     self.focus = Focus::Preset(i - 1);
                     true
                 }
-                Focus::S0 | Focus::S1 | Focus::S2 => {
-                    if let Some(mut cur) = Self::current(idx) {
-                        match self.focus {
-                            Focus::S0 => cur.s0 = cur.s0.saturating_sub(5),
-                            Focus::S1 => cur.s1 = cur.s1.saturating_sub(5),
-                            Focus::S2 => cur.s2 = cur.s2.saturating_sub(5),
-                            _ => {}
-                        }
-                        ap::ui_set(idx, Some(cur));
-                    }
-                    true
-                }
-                _ => false,
-            },
-            Key::Right => match self.focus {
-                Focus::Preset(i) if i % 5 < 4 && i + 1 < n_presets => {
+                Focus::Preset(i) if k == Key::Right && i % 5 < 4 && i + 1 < n_presets => {
                     self.focus = Focus::Preset(i + 1);
                     true
                 }
-                Focus::S0 | Focus::S1 | Focus::S2 => {
+                Focus::Slider(si) => {
                     if let Some(mut cur) = Self::current(idx) {
-                        match self.focus {
-                            Focus::S0 => cur.s0 = (cur.s0 + 5).min(100),
-                            Focus::S1 => cur.s1 = (cur.s1 + 5).min(100),
-                            Focus::S2 => cur.s2 = (cur.s2 + 5).min(100),
-                            _ => {}
-                        }
+                        let v = Self::slider(&mut cur, si);
+                        *v = if k == Key::Left { v.saturating_sub(5) } else { (*v + 5).min(100) };
                         ap::ui_set(idx, Some(cur));
                     }
                     true
@@ -418,7 +300,7 @@ impl AddonPanel {
         }
     }
 
-    pub fn draw(&self, idx: usize, g: &mut Gfx, view: Rect, pad: bool) {
+    fn paint(&self, idx: usize, g: &mut Gfx, view: Rect, pad: bool) {
         let Some(shared) = ap::lock().get(idx).cloned() else {
             return;
         };
@@ -478,14 +360,9 @@ impl AddonPanel {
             }
         }
 
-        let specs: [(&str, u8, Focus); 3] = [
-            (&shared.spec.slider_labels[0], cur.s0, Focus::S0),
-            (&shared.spec.slider_labels[1], cur.s1, Focus::S1),
-            (&shared.spec.slider_labels[2], cur.s2, Focus::S2),
-        ];
-        for (si, (label, val, foc)) in specs.into_iter().enumerate() {
-            let r = l.sliders[si];
-            let focused = pad && self.focus == foc;
+        for (si, val) in [cur.s0, cur.s1, cur.s2].into_iter().enumerate() {
+            let (label, r) = (&shared.spec.slider_labels[si], l.sliders[si]);
+            let focused = pad && self.focus == Focus::Slider(si);
             g.text(label, r.x, r.y - 18.0, 12.0, Weight::Semibold, if focused { CHAMPAGNE } else { MIST_DIM });
             let pct = format!("{val}%");
             g.text_in(&pct, Rect::new(r.x, r.y - 20.0, r.w, 18.0), 12.0, Weight::Semibold, if live { IVORY } else { MIST_DIM }, Align::Right);
@@ -522,6 +399,38 @@ impl AddonPanel {
             if live && active.is_some() { IVORY } else { MIST_DIM },
             Align::Center,
         );
+    }
+}
+
+impl Panel for AddonPanel {
+    fn takes(&self, k: Key) -> bool {
+        matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset)
+    }
+
+    fn key(&mut self, _view: Rect, env: &Env, k: Key) -> bool {
+        let Page::Addon(idx) = env.page else { return false };
+        self.on_key(idx, k)
+    }
+
+    fn pointer(&mut self, view: Rect, env: &Env, p: Pointer) -> (bool, bool) {
+        let Page::Addon(idx) = env.page else { return (false, false) };
+        let used = self.on_pointer(idx, view, p.mouse, p.down, p.click);
+        (used, used)
+    }
+
+    fn draw(&self, g: &mut Gfx, view: Rect, env: &Env, pad: bool) {
+        if let Page::Addon(idx) = env.page {
+            self.paint(idx, g, view, pad);
+        }
+    }
+
+    fn leave(&mut self) {
+        self.drag = None;
+        self.hover_preset = None;
+        self.hover_reset = false;
+        if let Some(prev) = self.last_idx {
+            ap::ui_hover(prev, None);
+        }
     }
 }
 
@@ -562,13 +471,13 @@ mod tests {
             g[idx].hover = None;
         }
         let mut p = AddonPanel::new();
-        assert!(p.key(idx, Key::Accept));
+        assert!(p.on_key(idx, Key::Accept));
         assert_eq!(ap::lock()[idx].value.unwrap().rgb, [0xd0, 0x80, 0x80]);
-        assert!(p.key(idx, Key::Down)); // row 2 preset 5
-        assert!(p.key(idx, Key::Down)); // focus S0
-        assert!(p.key(idx, Key::Right));
+        assert!(p.on_key(idx, Key::Down)); // row 2 preset 5
+        assert!(p.on_key(idx, Key::Down)); // focus S0
+        assert!(p.on_key(idx, Key::Right));
         assert_eq!(ap::lock()[idx].value.unwrap().s0, 50);
-        assert!(p.key(idx, Key::Reset));
+        assert!(p.on_key(idx, Key::Reset));
         assert!(ap::lock()[idx].value.is_none());
     }
 }

@@ -4,40 +4,17 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
 
-use pengvin_shader::harness::corpus::stages;
+use pengvin_shader::harness::corpus::{psos, stages};
 use pengvin_shader::gfx10::decode;
 use pengvin_shader::spirv::{DenormIndependence, FloatModeRoute as Route, program_id, unsupported_float_mode};
 use pengvin_shader::spirv::op_tally::{self, Count};
 use pengvin_shader::{LdsLimits, ShaderOptions, translate_gfx10_to_spirv};
 
-static BY_OP: Mutex<BTreeMap<(String, &'static str, &'static str), (Count, Count)>> = Mutex::new(BTreeMap::new());
-
-struct Key {
-    digest: u64,
-    opts: ShaderOptions,
+fn digest(opts: &ShaderOptions) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    opts.hash(&mut h);
+    h.finish()
 }
-
-impl Key {
-    fn new(opts: ShaderOptions) -> Self {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        opts.hash(&mut h);
-        Self { digest: h.finish(), opts }
-    }
-}
-
-impl Hash for Key {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.digest.hash(state);
-    }
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest
-    }
-}
-
-impl Eq for Key {}
 
 enum Row {
     Counted(String),
@@ -109,13 +86,9 @@ fn main() -> io::Result<()> {
         eprintln!("--by-op needs the op-tally feature: cargo run --release -p pengvin-shader --features op-tally --example denormal_cost -- ...");
         std::process::exit(2);
     }
-    let mut dirs = std::fs::read_dir(&dump)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<io::Result<Vec<PathBuf>>>()?;
-    dirs.sort();
     let mut programs = HashMap::new();
     let mut empty = 0;
-    for dir in dirs.iter().filter(|p| p.is_dir()) {
+    for dir in &psos(&dump)? {
         let entries = stages(dir);
         empty += usize::from(entries.is_empty());
         for s in entries {
@@ -131,10 +104,10 @@ fn main() -> io::Result<()> {
             t.denorm_independence = DenormIndependence::All;
             t.keeps_nan_payloads = false;
             t.log2 = false;
-            let float_mode = opts.float_mode;
-            let (_, _, uses, _) = programs
-                .entry((s.code, Key::new(opts)))
-                .or_insert((s.pso, s.label, 0usize, float_mode));
+            let key = (s.code, digest(&opts));
+            let (_, _, uses, _, _) = programs
+                .entry(key)
+                .or_insert((s.pso, s.label, 0usize, opts.float_mode, opts));
             *uses += 1;
         }
     }
@@ -148,7 +121,7 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("no programs"));
     }
     let mut modes: BTreeMap<u8, usize> = BTreeMap::new();
-    for (_, (_, _, _, float_mode)) in &jobs {
+    for (_, (_, _, _, float_mode, _)) in &jobs {
         *modes.entry(*float_mode).or_default() += 1;
     }
     for (mode, n) in modes {
@@ -173,7 +146,7 @@ fn main() -> io::Result<()> {
     }
     let mut kept: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
     let mut undecodable = 0;
-    for ((code, _), (pso, stage, uses, float_mode)) in &jobs {
+    for ((code, _), (pso, stage, uses, float_mode, _)) in &jobs {
         let route = match unsupported_float_mode(&[], *float_mode)
             .map_or_else(|| decode(code).map(|insts| unsupported_float_mode(&insts, *float_mode)), |r| Ok(Some(r)))
         {
@@ -209,13 +182,15 @@ fn main() -> io::Result<()> {
     let chunk_size = jobs.len().div_ceil(threads);
     println!("program\tstage\tfirst_pso\tuses\tdeclared\tsoftware\tdelta");
     let (mut failed, mut refused) = (0, 0);
+    let counts = Mutex::new(BTreeMap::<_, (Count, Count)>::new());
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for chunk in jobs.chunks_mut(chunk_size) {
             let named = &named;
+            let counts = &counts;
             handles.push(scope.spawn(move || {
                 let mut rows = Vec::new();
-                for ((code, Key { opts, .. }), (pso, stage, uses, float_mode)) in chunk {
+                for ((code, _), (pso, stage, uses, float_mode, opts)) in chunk {
                     let id = program_id(code);
                     if decode(code).is_ok_and(|insts| unsupported_float_mode(&insts, *float_mode).is_some()) {
                         rows.push(Row::Refused);
@@ -230,15 +205,15 @@ fn main() -> io::Result<()> {
                     let after = count(code, opts);
                     let software = op_tally::take();
                     if before.is_ok() && after.is_ok() {
-                        let mut kept = BY_OP.lock().unwrap();
+                        let mut kept = counts.lock().unwrap();
                         let scopes = std::iter::once("all".to_string())
                             .chain(named.contains(&id).then(|| format!("{id:08x}")));
                         for scope in scopes {
                             for (key, n) in &declared {
-                                kept.entry((scope.clone(), key.0, key.1)).or_default().0 += *n;
+                                kept.entry((scope.clone(), key.0.clone(), key.1)).or_default().0 += *n;
                             }
                             for (key, n) in &software {
-                                kept.entry((scope.clone(), key.0, key.1)).or_default().1 += *n;
+                                kept.entry((scope.clone(), key.0.clone(), key.1)).or_default().1 += *n;
                             }
                         }
                     }
@@ -270,7 +245,7 @@ fn main() -> io::Result<()> {
         eprintln!("not compared, refused for their float mode: {refused} programs");
     }
     if let Some(path) = by_op {
-        let kept = BY_OP.lock().unwrap();
+        let kept = counts.lock().unwrap();
         let mut rows: Vec<_> = kept.iter().collect();
         if by_blocks {
             rows.sort_by_key(|((scope, ..), (_, software))| (scope, std::cmp::Reverse(software.blocks)));

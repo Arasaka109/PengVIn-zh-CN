@@ -5,196 +5,94 @@
 //! added to it as its own row, so the menu never shows a value the config does not hold. The frame rate is a slider
 //! in whole FPS, which keeps a config value off its steps until it is moved.
 
-use pengvin_core::hud::{Corner, Level};
-use pengvin_loader::frame_rate::Interval;
+use pengvin_game::frame_rate::Interval;
 use pengvin_gpu::settings::FrameStart;
-use pengvin_loader::resolution::{Fsr4Preset, Output, Upscaler, common_sizes};
+use pengvin_game::resolution::{Fsr4Preset, Output, Upscaler, common_sizes};
 
-use super::gpu_caps::UpscalerBackend;
-use crate::settings::FrameGeneration;
+macro_rules! keys {
+    ($($key:ident = $value:expr;)+) => {
+        $(pub const $key: &str = $value;)+
+    };
+}
 
-pub const ADAPTIVE_TRIGGERS: &str = "input.adaptive_triggers";
-pub const TRIGGER_STRENGTH: &str = "input.trigger_strength";
-pub const RUMBLE_STRENGTH: &str = "input.rumble_strength";
-pub const HAPTICS_STRENGTH: &str = "input.haptics_strength";
-pub const LIGHT_BAR_COLOR: &str = "input.light_bar_color";
-pub const LIGHT_BAR_LEVEL: &str = "input.light_bar_level";
-pub const LIGHT_BAR_BRIGHTNESS: &str = "input.light_bar_brightness";
-pub const CONTROLLER_SPEAKER: &str = "audio.controller_speaker";
-pub const FULLSCREEN: &str = "display.fullscreen";
-pub const OUTPUT: &str = "display.output";
-pub const FRAME_INTERVAL: &str = "display.frame_interval";
-pub const VSYNC: &str = "display.vsync";
-pub const UPSCALER: &str = "display.upscaler";
-pub const UPSCALER_QUALITY: &str = "display.upscaler_quality";
-pub const FRAME_GENERATION: &str = "display.frame_generation";
-pub const DLSS_PRESET: &str = "display.dlss_preset";
-pub const RECONSTRUCTION: &str = "display.ray_reconstruction";
-pub const MULTIPLIER: &str = "display.frame_generation_frames";
-pub const HDR: &str = "display.hdr";
-pub const TEXTURE_DETAIL: &str = "display.texture_detail";
-pub const FSR4_MODEL: &str = "display.fsr4_model";
-pub const FSR_SHARPNESS: &str = "display.fsr_sharpness";
-pub const RAY_TRACING: &str = "display.ray_tracing";
-/// The Custom ray tracing parts, in `host_rt::parts::Part::ALL`'s order.
+keys! {
+    FULLSCREEN = "display.fullscreen";
+    OUTPUT = "display.output";
+    PERF_HUD = "display.perf_hud";
+    PERF_HUD_CORNER = "display.perf_hud_corner";
+    PERF_HUD_SCALE = "display.perf_hud_scale";
+    PERF_HUD_ALPHA = "display.perf_hud_alpha";
+    PERF_HUD_BACKGROUND = "display.perf_hud_background";
+    FRAME_INTERVAL = "display.frame_interval";
+    VSYNC = "display.vsync";
+    UPSCALER = "display.upscaler";
+    UPSCALER_QUALITY = "display.upscaler_quality";
+    FSR4_MODEL = "display.fsr4_model";
+    FSR_SHARPNESS = "display.fsr_sharpness";
+    FRAME_GENERATION = crate::settings::FrameGeneration::KEY;
+    DLSS_PRESET = "display.dlss_preset";
+    RECONSTRUCTION = "display.ray_reconstruction";
+    MULTIPLIER = "display.frame_generation_frames";
+    HDR = "display.hdr";
+    ADAPTIVE_TRIGGERS = "input.adaptive_triggers";
+    TRIGGER_STRENGTH = "input.trigger_strength";
+    RUMBLE_STRENGTH = "input.rumble_strength";
+    HAPTICS_STRENGTH = "input.haptics_strength";
+    LIGHT_BAR_COLOR = "input.light_bar_color";
+    LIGHT_BAR_LEVEL = "input.light_bar_level";
+    LIGHT_BAR_BRIGHTNESS = "input.light_bar_brightness";
+    CONTROLLER_SPEAKER = "audio.controller_speaker";
+    FRAME_START = "display.frame_start";
+    VIGNETTE = "display.vignette";
+    COLOUR_FILTER = "display.colour_filter";
+    ADVANCED_GRAPHICS = "display.advanced_graphics";
+    DEPTH_OF_FIELD = "display.depth_of_field";
+    TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;
+    RAY_TRACING = crate::settings::RayTracing::KEY;
+    SMALL_OBJECTS = crate::settings::SmallObjects::KEY;
+    HEAT_HAZE = "display.heat_haze";
+    LOD_SCALE = "graphics.lod_scale";
+    GRASS_LOD = "graphics.grass_lod";
+    MOTION_BLUR = "graphics.motion_blur";
+    MOTION_BLUR_SCALE = "graphics.motion_blur_scale";
+    ASPECT_RATIO = crate::settings::AspectRatio::KEY;
+    GAMMA = "display.gamma";
+    ANTI_ALIASING = crate::settings::AntiAliasing::KEY;
+    HUD_SCALE = "display.hud_scale";
+    MINIMAP_ZOOM = "display.minimap_zoom";
+    MENU_VERBOSE = "dev.menu_verbose";
+    REFRESH_SLOTS = "display.refresh_slots";
+    TREE_LOD = "display.tree_lod_distance";
+    MOUSE_SENSITIVITY = "input.mouse_sensitivity";
+    AIM_SENSITIVITY = "input.mouse_aim_sensitivity";
+    FOV_THIRD_FOOT = "display.fov_third_person_foot";
+    FOV_THIRD_VEHICLE = "display.fov_third_person_vehicle";
+    FOV_FIRST_FOOT = "display.fov_first_person_foot";
+    FOV_FIRST_VEHICLE = "display.fov_first_person_vehicle";
+}
+
 pub const RAY_TRACED: [&str; 3] = ["display.ray_traced_reflections", "display.ray_traced_lighting", "display.ray_traced_shadows"];
-pub const SMALL_OBJECTS: &str = "display.small_objects";
-pub const LOD_SCALE: &str = "graphics.lod_scale";
-pub const GRASS_LOD: &str = "graphics.grass_lod";
-pub const MOTION_BLUR: &str = "graphics.motion_blur";
-pub const MOTION_BLUR_SCALE: &str = "graphics.motion_blur_scale";
-pub const ASPECT_RATIO: &str = "display.aspect_ratio";
-pub const GAMMA: &str = "display.gamma";
-pub const ANTI_ALIASING: &str = "display.anti_aliasing";
-pub const HUD_SCALE: &str = "display.hud_scale";
-pub const MINIMAP_ZOOM: &str = "display.minimap_zoom";
-pub const MENU_VERBOSE: &str = "dev.menu_verbose";
-/// The field of view rows' keys, in `gameplay_fov::Cam::ALL`'s order.
-pub const FOV: [&str; 4] = [
-    "display.fov_third_person_foot",
-    "display.fov_third_person_vehicle",
-    "display.fov_first_person_foot",
-    "display.fov_first_person_vehicle",
-];
-pub const FRAME_START: &str = "display.frame_start";
-pub const VIGNETTE: &str = "display.vignette";
-pub const ADVANCED_GRAPHICS: &str = "display.advanced_graphics";
-pub const DEPTH_OF_FIELD: &str = "display.depth_of_field";
-pub const HEAT_HAZE: &str = "display.heat_haze";
-pub const COLOUR_FILTER: &str = "display.colour_filter";
-pub const TREE_LOD: &str = "display.tree_lod_distance";
-pub const REFRESH_SLOTS: &str = "display.refresh_slots";
-pub const PERF_HUD: &str = "display.perf_hud";
-pub const PERF_HUD_CORNER: &str = "display.perf_hud_corner";
-pub const PERF_HUD_SCALE: &str = "display.perf_hud_scale";
-pub const PERF_HUD_ALPHA: &str = "display.perf_hud_alpha";
-pub const PERF_HUD_BACKGROUND: &str = "display.perf_hud_background";
-
-/// Every config key the menu writes.
-pub const KEYS: &[&str] = &[
-    FULLSCREEN,
-    OUTPUT,
-    PERF_HUD,
-    PERF_HUD_CORNER,
-    PERF_HUD_SCALE,
-    PERF_HUD_ALPHA,
-    PERF_HUD_BACKGROUND,
-    FRAME_INTERVAL,
-    VSYNC,
-    UPSCALER,
-    UPSCALER_QUALITY,
-    FSR4_MODEL,
-    FSR_SHARPNESS,
-    FRAME_GENERATION,
-    DLSS_PRESET,
-    RECONSTRUCTION,
-    MULTIPLIER,
-    HDR,
-    ADAPTIVE_TRIGGERS,
-    TRIGGER_STRENGTH,
-    RUMBLE_STRENGTH,
-    HAPTICS_STRENGTH,
-    LIGHT_BAR_COLOR,
-    LIGHT_BAR_LEVEL,
-    LIGHT_BAR_BRIGHTNESS,
-    CONTROLLER_SPEAKER,
-    FRAME_START,
-    VIGNETTE,
-    ADVANCED_GRAPHICS,
-    DEPTH_OF_FIELD,
-    TEXTURE_DETAIL,
-    RAY_TRACING,
-    RAY_TRACED[0],
-    RAY_TRACED[1],
-    RAY_TRACED[2],
-    SMALL_OBJECTS,
-    HEAT_HAZE,
-    COLOUR_FILTER,
-    LOD_SCALE,
-    GRASS_LOD,
-    MOTION_BLUR,
-    MOTION_BLUR_SCALE,
-    ASPECT_RATIO,
-    GAMMA,
-    ANTI_ALIASING,
-    HUD_SCALE,
-    MINIMAP_ZOOM,
-    MENU_VERBOSE,
-    FOV[0],
-    FOV[1],
-    FOV[2],
-    FOV[3],
-    REFRESH_SLOTS,
-    TREE_LOD,
-];
-
-/// The Performance Overlay row: one step a level, in F3's order.
-pub fn perf_hud_index(level: Level) -> i32 {
-    Level::ALL.iter().position(|&at| at == level).unwrap_or(0) as i32
-}
-
-pub fn perf_hud_of(index: i32) -> Level {
-    Level::ALL[usize::try_from(index).unwrap_or(0).min(Level::ALL.len() - 1)]
-}
-
-/// The Performance Overlay Corner row: top left, top right, bottom left, bottom right.
-pub fn perf_hud_corner_index(corner: Corner) -> i32 {
-    Corner::ALL.iter().position(|&at| at == corner).unwrap_or(0) as i32
-}
-
-pub fn perf_hud_corner_of(index: i32) -> Corner {
-    Corner::ALL[usize::try_from(index).unwrap_or(0).min(Corner::ALL.len() - 1)]
-}
-
-/// The menu's frame generation backend for `display.frame_generation`: the rows are in [`FrameGeneration::ALL`]'s order.
-pub fn fg_backend_of(frame_generation: FrameGeneration) -> i32 {
-    FrameGeneration::ALL.iter().position(|&at| at == frame_generation).unwrap_or(0) as i32
-}
-
-pub fn frame_generation_of(backend: i32) -> FrameGeneration {
-    FrameGeneration::ALL[usize::try_from(backend).unwrap_or(0).min(FrameGeneration::ALL.len() - 1)]
-}
+pub const FOV: [&str; 4] = [FOV_THIRD_FOOT, FOV_THIRD_VEHICLE, FOV_FIRST_FOOT, FOV_FIRST_VEHICLE];
 
 /// The menu's HDR rows: 0 Auto, 1 Off, 2 On.
-const HDR_OFF: i32 = 1;
-const HDR_ON: i32 = 2;
+pub const HDR_ROWS: [(Option<bool>, &[u8]); 3] = [(None, b"Auto\0"), (Some(false), b"Off\0"), (Some(true), b"On\0")];
 
 pub fn hdr_mode_of(hdr: bool) -> i32 {
-    if hdr { HDR_ON } else { HDR_OFF }
+    HDR_ROWS.iter().position(|row| row.0 == Some(hdr)).map_or(0, |at| at as i32)
 }
 
 /// `display.hdr` for an HDR row. Auto is None: the key is taken out, and the next launch gets the default.
 pub fn hdr_of(mode: i32) -> Option<bool> {
-    match mode {
-        HDR_ON => Some(true),
-        HDR_OFF => Some(false),
-        _ => None,
-    }
-}
-
-pub fn frame_start_index(start: FrameStart) -> i32 {
-    match start {
-        FrameStart::Off => 0,
-        FrameStart::PresentTimed => 1,
-        FrameStart::GpuTimed => 2,
-        FrameStart::GpuWait => 3,
-        FrameStart::AntiLag => 4,
-    }
+    usize::try_from(mode).ok().and_then(|at| HDR_ROWS.get(at)).and_then(|row| row.0)
 }
 
 pub fn frame_start_of(index: i32) -> FrameStart {
-    match index {
-        0 => FrameStart::Off,
-        2 => FrameStart::GpuTimed,
-        3 => FrameStart::GpuWait,
-        4 => FrameStart::AntiLag,
-        _ => FrameStart::PresentTimed,
-    }
+    FrameStart::ALL.get(index as usize).copied().unwrap_or_default()
 }
 
 /// The last Low Latency row: AMD Anti-Lag 2 only on a card that offers it.
 pub fn frame_start_last(anti_lag_offered: bool) -> i32 {
-    frame_start_index(if anti_lag_offered { FrameStart::AntiLag } else { FrameStart::GpuWait })
+    (if anti_lag_offered { FrameStart::AntiLag } else { FrameStart::GpuWait }) as i32
 }
 
 /// The size at `aspect` whose height is nearest `height`: a picked size kept across an aspect change.
@@ -409,30 +307,6 @@ pub fn title_rate(interval: Interval) -> Option<u32> {
     }
 }
 
-/// The menu's upscaler backend for the config's upscaler.
-pub fn backend_of(upscaler: Upscaler) -> UpscalerBackend {
-    match upscaler {
-        Upscaler::Dlss => UpscalerBackend::Dlss,
-        Upscaler::Xess => UpscalerBackend::XeSS,
-        Upscaler::Title => UpscalerBackend::BuiltIn,
-        Upscaler::Fsr4 => UpscalerBackend::Fsr4,
-        Upscaler::Fsr3 => UpscalerBackend::Fsr3,
-        Upscaler::Off => UpscalerBackend::Native,
-    }
-}
-
-/// The config's upscaler for a menu backend.
-pub fn upscaler_of(backend: UpscalerBackend) -> Upscaler {
-    match backend {
-        UpscalerBackend::BuiltIn => Upscaler::Title,
-        UpscalerBackend::Fsr4 => Upscaler::Fsr4,
-        UpscalerBackend::Fsr3 => Upscaler::Fsr3,
-        UpscalerBackend::Native => Upscaler::Off,
-        UpscalerBackend::Dlss => Upscaler::Dlss,
-        UpscalerBackend::XeSS => Upscaler::Xess,
-    }
-}
-
 pub fn quality_index(quality: Fsr4Preset) -> i32 {
     Fsr4Preset::ALL.iter().position(|&row| row == quality).map_or(2, |at| at as i32)
 }
@@ -545,7 +419,16 @@ pub fn from_old_ini(text: &str) -> Vec<(&'static str, toml::Value)> {
                 }
             }
             // Row 5 was SGSR 2, which never had a config value.
-            "upscaler_backend" => upscaler = number.filter(|row| *row != 5).map(|row| upscaler_of(UpscalerBackend::from_i32(row))),
+            "upscaler_backend" => {
+                upscaler = number.filter(|row| *row != 5).map(|row| match row {
+                    1 => Upscaler::Dlss,
+                    2 => Upscaler::Fsr3,
+                    3 => Upscaler::Fsr4,
+                    4 => Upscaler::Xess,
+                    6 => Upscaler::Title,
+                    _ => Upscaler::Off,
+                })
+            }
             "upscaler_quality" => quality = number.filter(|at| (0..6).contains(at)).map(quality_of),
             _ => {}
         }
@@ -858,56 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn every_config_upscaler_has_its_own_menu_backend() {
-        let cases = [
-            (Upscaler::Dlss, UpscalerBackend::Dlss),
-            (Upscaler::Xess, UpscalerBackend::XeSS),
-            (Upscaler::Title, UpscalerBackend::BuiltIn),
-            (Upscaler::Fsr4, UpscalerBackend::Fsr4),
-            (Upscaler::Fsr3, UpscalerBackend::Fsr3),
-            (Upscaler::Off, UpscalerBackend::Native),
-        ];
-        for (upscaler, backend) in cases {
-            assert_eq!(backend_of(upscaler), backend, "{upscaler:?}");
-            assert_eq!(upscaler_of(backend), upscaler, "{backend:?}");
-        }
-        assert!(from_old_ini("upscaler_backend = 5\n").is_empty(), "the old SGSR 2 row had no config value");
-    }
-
-    #[test]
-    fn frame_generation_hdr_rows_read_back_as_the_config_value() {
-        for generation in FrameGeneration::ALL {
-            assert_eq!(frame_generation_of(fg_backend_of(generation)), generation, "frame generation {generation:?}");
-        }
-        for on in [false, true] {
-            assert_eq!(hdr_of(hdr_mode_of(on)), Some(on), "hdr {on}");
-        }
-        assert_eq!(hdr_of(0), None, "Auto (row 0) takes the key out");
-    }
-
-    #[test]
-    fn the_performance_overlay_rows_step_through_every_level_and_corner_and_read_back_as_the_config_value() {
-        let levels: Vec<Level> = (0..Level::ALL.len() as i32).map(perf_hud_of).collect();
-        assert_eq!(levels, Level::ALL, "the level row steps in F3's order");
-        let corners: Vec<Corner> = (0..Corner::ALL.len() as i32).map(perf_hud_corner_of).collect();
-        assert_eq!(corners, Corner::ALL, "the corner row offers each corner once");
-        for level in Level::ALL {
-            assert_eq!(perf_hud_of(perf_hud_index(level)), level, "{level:?} reads back");
-        }
-        for corner in Corner::ALL {
-            assert_eq!(perf_hud_corner_of(perf_hud_corner_index(corner)), corner, "{corner:?} reads back");
-        }
-        let cases = [
-            ("below the first row", -1, Level::Off, Corner::TopLeft),
-            ("past the last row", 99, Level::Ultra, Corner::BottomRight),
-        ];
-        for (name, index, level, corner) in cases {
-            assert_eq!((perf_hud_of(index), perf_hud_corner_of(index)), (level, corner), "case {name}");
-        }
-    }
-
-    #[test]
-    fn the_low_latency_row_offers_anti_lag_2_only_on_a_card_that_has_it_and_reads_back_as_the_config_value() {
+    fn the_low_latency_row_offers_anti_lag_2_only_on_a_card_that_has_it() {
         // (case, the card offers Anti-Lag 2, the choices the row steps through)
         let cases = [
             ("a card with Anti-Lag 2", true, vec![FrameStart::Off, FrameStart::PresentTimed, FrameStart::GpuTimed, FrameStart::GpuWait, FrameStart::AntiLag]),
@@ -916,9 +750,6 @@ mod tests {
         for (name, offered, want) in cases {
             let rows: Vec<FrameStart> = (0..=frame_start_last(offered)).map(frame_start_of).collect();
             assert_eq!(rows, want, "case {name}");
-            for start in rows {
-                assert_eq!(frame_start_of(frame_start_index(start)), start, "case {name}: {start:?} reads back");
-            }
         }
     }
 
@@ -989,6 +820,7 @@ mod tests {
         let found = from_old_ini("upscaler_backend = 0\nupscaler_quality = 2\n");
         let keys: Vec<&str> = found.iter().map(|(key, _)| *key).collect();
         assert_eq!(keys, [UPSCALER], "off carries no quality, and keys the ini never saved stay unset");
+        assert!(from_old_ini("upscaler_backend = 5\n").is_empty(), "the old SGSR 2 row had no config value");
     }
 
     #[test]

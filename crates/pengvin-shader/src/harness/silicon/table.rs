@@ -198,12 +198,7 @@ fn modifiers(encoding: Encoding, op: u16, name: &'static str) -> Vec<Vec<u32>> {
 }
 
 fn decoded(words: &[u32]) -> Option<(Instruction, Fields)> {
-    let code: Vec<u8> = words
-        .iter()
-        .chain([&crate::harness::asm::END])
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let program = Program::new(&code, true).ok()?;
+    let program = Program::new(&crate::harness::asm::program(&[words.to_vec()]), true).ok()?;
     let [inst, end] = &program.insts[..] else {
         return None;
     };

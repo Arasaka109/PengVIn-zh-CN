@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input};
+use cac_ui::app::{Hit, App, Input};
 use cac_ui::canvas::Canvas;
 use cac_ui::mock::MockBackend;
 use cac_ui::text::Text;
@@ -13,7 +13,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = args.get(1).cloned().expect("out file");
     let (w, h): (u32, u32) = (args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1920), args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1080));
-    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
     let mut catalog = Catalog::new();
     for f in ["catalog-kerosene.tsv", "catalog-menyoo.tsv"] {
         catalog.merge(Catalog::from_tsv(&std::fs::read_to_string(format!("{base}/{f}")).unwrap()).unwrap());
@@ -21,13 +21,13 @@ fn main() {
     let catalog = Arc::new(catalog);
     let start: Vec<u32> = ["T-Shirts & Tops", "Pants", "Shoes"].iter().filter_map(|c| catalog.search(Some(c), Some(Gender::Female), "").first().map(|i| i.id)).collect();
     let backend = MockBackend::new(catalog, &start, Gender::Female);
-    let mut app = App::new(Box::new(backend), Text::load_system().unwrap(), Gender::Female);
+    let mut app = App::new(Box::new(backend), Text::embedded().unwrap(), Gender::Female);
     app.overlay = true;
     let mut cv = Canvas::new(w, h);
     let mut mouse = None;
     for step in 0..140 {
         if step == 6 {
-            mouse = app.card_pos(4);
+            mouse = app.pos(Hit::Card(4));
         }
         app.frame(&Input { mouse, dt_ms: 16, ..Input::default() }, &mut cv);
     }

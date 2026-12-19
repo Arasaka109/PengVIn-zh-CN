@@ -1,13 +1,12 @@
 //! Hover dwell (owner 12-13): a mouse hover previews a card only after resting on it for the dwell. The rest must be
 //! timed from when the pointer reached that card, not from an earlier pass over it.
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
 use cac_core::{Catalog, Gender, TryOnStatus as S};
-use cac_ui::app::{App, Input};
+use cac_ui::app::{Hit, App, Input};
 use cac_ui::canvas::Canvas;
-use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
 
 const CATALOG: &str = "00000001\tU\tHats & Caps\tCap\n00000002\tU\tHats & Caps\tBeanie\n00000003\tU\tHats & Caps\tFedora\n";
 const DWELL: u64 = 400;
@@ -27,15 +26,12 @@ fn on(app: &App, item: u32) -> bool {
 
 #[test]
 fn an_earlier_pass_over_a_card_does_not_count_as_its_rest() {
-    let c = Catalog::from_tsv(CATALOG).unwrap();
-    let mut b = MockBackend::new(Arc::new(c), &[], Gender::Female);
-    b.game_mut().slow = false;
-    let mut app = App::new(Box::new(b), Text::embedded().expect("font"), Gender::Female);
+    let mut app = start_app(Catalog::from_tsv(CATALOG).unwrap(), &[], Gender::Female);
     app.choose_all_chip();
     app.set_hover_dwell_ms(DWELL);
     let mut cv = Canvas::new(1920, 1080);
     idle(&mut app, &mut cv, None, 200);
-    let tab = app.tab_pos(cac_ui::app::Tab::Headwear);
+    let tab = app.pos(Hit::Tab(cac_ui::app::Tab::Headwear)).unwrap();
     idle(&mut app, &mut cv, Some(tab), 50);
     app.frame(&Input { mouse: Some(tab), dt_ms: 16, click: true, ..Input::default() }, &mut cv);
     idle(&mut app, &mut cv, None, 100);
@@ -43,7 +39,7 @@ fn an_earlier_pass_over_a_card_does_not_count_as_its_rest() {
     idle(&mut app, &mut cv, None, 100);
     let n = app.result_count();
     assert!(n >= 3, "three hats");
-    let pos: Vec<(f32, f32)> = (0..n).filter_map(|i| app.card_pos(i)).collect();
+    let pos: Vec<(f32, f32)> = (0..n).filter_map(|i| app.pos(Hit::Card(i))).collect();
     let (a, bpos) = (pos[0], pos[1]);
     let item_a = app.card_items(0).unwrap()[0];
     // move pointer from neutral area onto A so hover_hold releases on real motion

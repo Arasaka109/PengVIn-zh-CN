@@ -33,30 +33,7 @@ use crate::preview_copy::{exists, handle_args, H};
 pub use crate::target_logic::Kind;
 use crate::target_logic::{self as tl, Exclude, Partner, PartnerFacts, PedFacts};
 
-pub(crate) mod nat {
-    pub const GET_PARTNER_PED: u64 = 0xDA47_D31E_9BE2_9968; // VI_GET_SECONDARY_PLAYER_PED () -> Ped
-    pub const PERSCHAR_CHARACTER_HASH: u64 = 0xE14D_40F7_F7B2_B95D; // VI_GET_PERSCHAR_CHARACTER_HASH (perschar) -> Hash
-    pub const GET_PERSISTENT_CHARACTER: u64 = 0xCFF4_391A_EED2_20A9; // (Hash) -> perschar
-    pub const GET_PERSCHAR_PED_INDEX: u64 = 0x9351_E011_CE38_F58E; // (perschar) -> Ped
-    pub const GET_PERSCHAR_INDEX_FROM_PED_INDEX: u64 = 0xC2AF_EF69_CD5E_1C47; // (Ped) -> perschar
-    pub const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
-    pub const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
-    pub const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
-    pub const GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS: u64 = 0x4F1E_D7B7_E766_0CD7;
-    pub const GET_PED_NEARBY_PEDS: u64 = 0x8173_B594_DC07_0A03;
-    pub const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E;
-    pub const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
-    pub const IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2;
-    pub const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
-    pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
-    pub const GET_ENTITY_POPULATION_TYPE: u64 = 0x4928_47A4_521D_779D;
-    pub const IS_MODEL_A_PED: u64 = 0x292E_8225_3C0F_6216;
-    pub const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
-    pub const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
-    pub const SET_MODEL_AS_NO_LONGER_NEEDED: u64 = 0xD742_B065_B526_9106;
-    pub const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xF7D1_A791_23E6_3D77;
-    pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
-}
+use crate::nat;
 
 /// The target the menu asked for (UI thread writes, script thread reads; the script thread falls back to Me when it
 /// cannot take the target, and says why).
@@ -65,21 +42,30 @@ static KEEP: AtomicBool = AtomicBool::new(false);
 static PLAY: AtomicBool = AtomicBool::new(false);
 /// Lines for the menu's status (text, good).
 static NOTES: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
-static STATUS: Mutex<Status> = Mutex::new(Status::NONE);
+static STATUS: arc_swap::ArcSwapOption<Status> = arc_swap::ArcSwapOption::const_empty();
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Base {
+    #[default]
+    Player,
+    Partner(usize),
+    Stand,
+}
 /// The last partner resolve logged (target_partner lines are written once per change).
 static LAST_PARTNER: Mutex<String> = Mutex::new(String::new());
 
 /// What the menu shows about the target (script thread writes).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Status {
+    pub copy: usize,
+    pub parlor: usize,
+    pub model: u64,
+    pub base: Base,
+    pub parked: [usize; 2],
     /// The target being edited now (None: nothing stands yet).
     pub kind: Option<Kind>,
-    /// The lead being edited (Me / Partner): Some(true) Jason, Some(false) Lucia.
-    pub lead_male: Option<bool>,
     /// The played lead: Some(true) Jason, Some(false) Lucia, None: neither (an NPC is played) or not known.
     pub played_male: Option<bool>,
-    /// The person's model (Nearest / Create), 0 otherwise.
-    pub npc_model: u64,
     /// A person we created and the owner kept.
     pub kept: bool,
     /// An NPC is played (model_swap).
@@ -89,7 +75,17 @@ pub struct Status {
 }
 
 impl Status {
-    const NONE: Status = Status { kind: None, lead_male: None, played_male: None, npc_model: 0, kept: false, playing_other: false, busy: false };
+    pub fn key(self) -> u64 {
+        self.kind.map_or(0, |kind| tl::look_key(kind, self.model))
+    }
+
+    pub fn lead_male(self) -> Option<bool> {
+        self.kind.filter(|k| k.uses_copy()).and_then(|_| tl::male_of_model(self.model))
+    }
+
+    pub fn npc_model(self) -> u64 {
+        if self.kind.is_some_and(|k| k.is_npc()) { self.model } else { 0 }
+    }
 }
 
 pub(crate) fn emit(ev: &str, kv: &[(&str, String)]) {
@@ -102,11 +98,6 @@ pub(crate) fn tell(s: &str, good: bool) {
             n.push((s.to_string(), good));
         }
     }
-}
-
-/// One native through VISE, fault-guarded (as anim_play.rs). None: VISE absent, the call refused, or it faulted.
-pub(crate) fn call(hash: u64, args: &[u64]) -> Option<[u64; crate::vise_link::MAX_RETURNS]> {
-    crate::guard::guarded(|| crate::vise_link::invoke(hash, args)).ok().flatten()
 }
 
 fn yes(r: Option<[u64; crate::vise_link::MAX_RETURNS]>) -> Option<bool> {
@@ -153,7 +144,7 @@ pub fn take_notes() -> Vec<(String, bool)> {
 }
 
 pub fn status() -> Status {
-    STATUS.lock().map(|s| *s).unwrap_or(Status::NONE)
+    STATUS.load().as_deref().copied().unwrap_or_default()
 }
 
 /// The menu closed: the next opening starts on Me (people we made are gone or kept by then).
@@ -200,35 +191,37 @@ pub(crate) fn take_play() -> bool {
     PLAY.swap(false, AcqRel)
 }
 
-pub(crate) fn publish(s: Status) {
-    if let Ok(mut st) = STATUS.try_lock() {
-        *st = s;
-    }
+pub(crate) fn publish(update: impl Fn(&mut Status)) {
+    STATUS.rcu(|current| {
+        let mut next = current.as_deref().copied().unwrap_or_default();
+        update(&mut next);
+        if current.as_deref() == Some(&next) { current.clone() } else { Some(std::sync::Arc::new(next)) }
+    });
 }
 
 pub(crate) fn model_of(h: H) -> u64 {
-    call(nat::GET_ENTITY_MODEL, &handle_args(h)).map_or(0, |r| r[0])
+    nat::call(nat::GET_ENTITY_MODEL, &handle_args(h)).map_or(0, |r| r[0])
 }
 
 pub(crate) fn coords(h: H) -> Option<[u64; 2]> {
-    call(nat::GET_ENTITY_COORDS, &[h.0, h.1, 0]).map(|r| [r[0], r[1]])
+    nat::call(nat::GET_ENTITY_COORDS, &[h.0, h.1, 0]).map(|r| [r[0], r[1]])
 }
 
 /// A ped's story-character hash the way Kerosene reads it (game.cpp rememberOriginal / npcRefused, findings/CB 9): the
 /// perschar index of the ped, then that index's character hash. None: not a story character, or a native refused.
 fn char_of(h: H) -> Option<u32> {
-    let pc = call(nat::GET_PERSCHAR_INDEX_FROM_PED_INDEX, &handle_args(h)).filter(|r| (r[0] | r[1]) != 0)?;
-    call(nat::PERSCHAR_CHARACTER_HASH, &[pc[0], pc[1]]).map(|r| r[0] as u32).filter(|c| *c != 0)
+    let pc = nat::call(nat::GET_PERSCHAR_INDEX_FROM_PED_INDEX, &handle_args(h)).filter(|r| (r[0] | r[1]) != 0)?;
+    nat::call(nat::GET_PERSCHAR_INFO_HASH, &[pc[0], pc[1]]).map(|r| r[0] as u32).filter(|c| *c != 0)
 }
 
 /// The other lead's ped, checked (findings/CQ D8 step 0; never the played ped). Logged once per call.
 pub(crate) fn resolve_partner(me: H) -> Result<Partner, &'static str> {
-    let partner = call(nat::GET_PARTNER_PED, &[]).map(|r| (r[0], r[1])).filter(|h| (h.0 | h.1) != 0);
+    let partner = nat::call(nat::GET_PARTNER_PED, &[]).map(|r| (r[0], r[1])).filter(|h| (h.0 | h.1) != 0);
     let partner_exists = partner.is_some_and(exists);
     let partner_model = partner.filter(|_| partner_exists).map_or(0, model_of);
     let partner_char = partner.filter(|_| partner_exists).and_then(char_of);
     // the story character of that hash, by the title's own table: must be the same ped
-    let perschar_ped = partner_char.filter(|c| *c != 0).and_then(|c| call(nat::GET_PERSISTENT_CHARACTER, &[u64::from(c)])).filter(|r| (r[0] | r[1]) != 0).and_then(|pc| call(nat::GET_PERSCHAR_PED_INDEX, &[pc[0], pc[1]])).map(|r| (r[0], r[1]));
+    let perschar_ped = partner_char.filter(|c| *c != 0).and_then(|c| nat::call(nat::GET_PERSISTENT_CHARACTER, &[u64::from(c)])).filter(|r| (r[0] | r[1]) != 0).and_then(|pc| nat::call(nat::GET_PERSCHAR_PED_INDEX, &[pc[0], pc[1]])).map(|r| (r[0], r[1]));
     let f = PartnerFacts { player: me, player_model: model_of(me), player_char: char_of(me), partner, partner_exists, partner_model, partner_char, perschar_ped };
     let r = tl::check_partner(&f);
     let pos = partner.filter(|_| partner_exists).and_then(coords).map(tl::pos_of);
@@ -261,13 +254,13 @@ fn facts(h: H, at: [f32; 3], ours: &[H]) -> PedFacts {
     PedFacts {
         h,
         dist_m: pos.map_or(f32::INFINITY, |p| tl::dist(p, at)),
-        is_ped: yes(call(nat::IS_ENTITY_A_PED, &a)),
-        is_player: yes(call(nat::IS_PED_A_PLAYER, &a)),
-        human: yes(call(nat::IS_PED_HUMAN, &a)),
-        dead: yes(call(nat::IS_PED_DEAD_OR_DYING, &[h.0, h.1, 1])),
-        in_vehicle: yes(call(nat::IS_PED_IN_ANY_VEHICLE, &[h.0, h.1, 0, 0, 0])),
+        is_ped: yes(nat::call(nat::IS_ENTITY_A_PED, &a)),
+        is_player: yes(nat::call(nat::IS_PED_A_PLAYER, &a)),
+        human: yes(nat::call(nat::IS_PED_HUMAN, &a)),
+        dead: yes(nat::call(nat::IS_PED_DEAD_OR_DYING, &[h.0, h.1, 1])),
+        in_vehicle: yes(nat::call(nat::IS_PED_IN_ANY_VEHICLE, &[h.0, h.1, 0, 0, 0])),
         story,
-        pop: call(nat::GET_ENTITY_POPULATION_TYPE, &a).map(|r| r[0] as u32),
+        pop: nat::call(nat::GET_ENTITY_POPULATION_TYPE, &a).map(|r| r[0] as u32),
         ours: ours.contains(&h),
         model: model_of(h),
     }
@@ -279,7 +272,7 @@ fn nearby(me: H) -> Result<Vec<H>, &'static str> {
     #[repr(C, align(16))]
     struct Buf([u64; 8]);
     let mut b = Buf([0; 8]);
-    call(nat::GET_PED_NEARBY_PEDS, &[me.0, me.1, b.0.as_mut_ptr() as u64, u64::MAX >> 32]).ok_or("GET_PED_NEARBY_PEDS refused")?;
+    nat::call(nat::GET_PED_NEARBY_PEDS, &[me.0, me.1, b.0.as_mut_ptr() as u64, u64::MAX >> 32]).ok_or("GET_PED_NEARBY_PEDS refused")?;
     let arr = b.0[0] as usize;
     if arr < 0x10000 {
         return Err("the nearby list is empty or unreadable");
@@ -316,7 +309,7 @@ pub(crate) fn refuse_play(me: H, h: H, ex: &Exclude, ours: bool) -> Option<&'sta
     if !exists(h) {
         return Some("that person is gone");
     }
-    if yes(call(nat::IS_PED_IN_ANY_VEHICLE, &[me.0, me.1, 0, 0, 0])) != Some(false) {
+    if yes(nat::call(nat::IS_PED_IN_ANY_VEHICLE, &[me.0, me.1, 0, 0, 0])) != Some(false) {
         return Some("get out of the vehicle first");
     }
     let at = coords(me).map(tl::pos_of).unwrap_or([0.0; 3]);
@@ -329,9 +322,9 @@ pub(crate) fn refuse_play(me: H, h: H, ex: &Exclude, ours: bool) -> Option<&'sta
 /// player's own (GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS (0, 1, 0), Kerosene's way).
 pub(crate) fn spawn_spot(me: H) -> Option<([u64; 2], u32)> {
     let at = coords(me).map(tl::pos_of)?;
-    let ahead = call(nat::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS, &[me.0, me.1, tl::cells_of([0.0, 1.0, 0.0])[0], 0]).map(|r| tl::pos_of([r[0], r[1]]))?;
+    let ahead = nat::call(nat::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS, &[me.0, me.1, tl::cells_of([0.0, 1.0, 0.0])[0], 0]).map(|r| tl::pos_of([r[0], r[1]]))?;
     let fwd = tl::forward_from(at, ahead)?;
-    let heading = call(nat::GET_ENTITY_HEADING, &handle_args(me)).map(|r| f32::from_bits(r[0] as u32))?;
+    let heading = nat::call(nat::GET_ENTITY_HEADING, &handle_args(me)).map(|r| f32::from_bits(r[0] as u32))?;
     let spot = tl::spawn_spot(at, fwd, tl::SPAWN_AHEAD_M);
     Some((tl::cells_of(spot), tl::facing_back(heading).to_bits()))
 }

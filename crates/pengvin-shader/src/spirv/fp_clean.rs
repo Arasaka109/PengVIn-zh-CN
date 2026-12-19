@@ -1,133 +1,50 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 
-use crate::gfx10::{Encoding, Fields, Instruction, NULL, Operand, Valu};
+use crate::gfx10::{Fields, Instruction, NULL, Operand, Valu};
 
 use super::ShaderOptions;
-use super::cfg::{Cfg, Terminator, collect_sgpr_rw, mem_vgpr_span_conserv};
+use super::cfg::{Cfg, Terminator};
+use crate::gfx10::effects::{self, Sgprs, Vgprs};
 use super::execflow::{ALL as EXEC_ALL, ExecState};
 use super::lower::inline_const;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-struct VBits([u64; 4]);
-
-impl VBits {
-    const EMPTY: Self = Self([0; 4]);
-    const ALL: Self = Self([u64::MAX; 4]);
-
-    #[inline]
-    fn get(self, r: u8) -> bool {
-        let i = usize::from(r);
-        (self.0[i >> 6] >> (i & 63)) & 1 != 0
-    }
-
-    #[inline]
-    fn set(&mut self, r: u8) {
-        let i = usize::from(r);
-        self.0[i >> 6] |= 1u64 << (i & 63);
-    }
-
-    #[inline]
-    fn clear(&mut self, r: u8) {
-        let i = usize::from(r);
-        self.0[i >> 6] &= !(1u64 << (i & 63));
-    }
-
-    #[inline]
-    fn clear_range(&mut self, base: u8, count: usize) {
-        for k in 0..count {
-            let r = usize::from(base) + k;
-            if r < 256 {
-                self.clear(r as u8);
-            }
-        }
-    }
-
-    #[inline]
-    fn intersect_with(&mut self, other: Self) -> bool {
-        let mut changed = false;
-        for (a, b) in self.0.iter_mut().zip(other.0) {
-            let n = *a & b;
-            if n != *a {
-                *a = n;
-                changed = true;
-            }
-        }
-        changed
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-struct SBits([u64; 2]);
-
-impl SBits {
-    #[inline]
-    fn get(self, c: u8) -> bool {
-        let i = usize::from(c & 0x7f);
-        (self.0[i >> 6] >> (i & 63)) & 1 != 0
-    }
-
-    #[inline]
-    fn set(&mut self, c: u8) {
-        let i = usize::from(c & 0x7f);
-        self.0[i >> 6] |= 1u64 << (i & 63);
-    }
-
-    #[inline]
-    fn clear(&mut self, c: u8) {
-        let i = usize::from(c & 0x7f);
-        self.0[i >> 6] &= !(1u64 << (i & 63));
-    }
-
-    #[inline]
-    fn intersect_with(&mut self, other: Self) -> bool {
-        let mut changed = false;
-        for (a, b) in self.0.iter_mut().zip(other.0) {
-            let n = *a & b;
-            if n != *a {
-                *a = n;
-                changed = true;
-            }
-        }
-        changed
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct FwdState {
     /// Clean (not an f32 denormal) on ALL lanes (active and inactive).
-    all_v: VBits,
+    all_v: Vgprs,
     /// Clean (not an f32 denormal) on all currently-active lanes (`all_v ⊆ act_v`).
-    act_v: VBits,
+    act_v: Vgprs,
     /// Clean SGPRs.
-    s: SBits,
+    s: Sgprs,
 }
 
 impl FwdState {
     fn intersect_with(&mut self, other: Self) -> bool {
         let c1 = self.all_v.intersect_with(other.all_v);
         let c2 = self.act_v.intersect_with(other.act_v);
-        let c3 = self.s.intersect_with(other.s);
-        c1 || c2 || c3
+        let old = self.s;
+        self.s.0 &= other.s.0;
+        c1 || c2 || self.s != old
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct BwdState {
     /// All reachable uses are indifferent to replacing `±FLT_MIN` with `±0.0` (same sign).
-    no_flt_min: VBits,
+    no_flt_min: Vgprs,
     /// All reachable uses are indifferent to replacing `-0.0` with `+0.0`.
-    no_zero_sign: VBits,
+    no_zero_sign: Vgprs,
 }
 
 impl BwdState {
     const ALL: Self = Self {
-        no_flt_min: VBits::ALL,
-        no_zero_sign: VBits::ALL,
+        no_flt_min: Vgprs::ALL,
+        no_zero_sign: Vgprs::ALL,
     };
     const NONE: Self = Self {
-        no_flt_min: VBits::EMPTY,
-        no_zero_sign: VBits::EMPTY,
+        no_flt_min: Vgprs::NONE,
+        no_zero_sign: Vgprs::NONE,
     };
 
     fn intersect_with(&mut self, other: Self) -> bool {
@@ -222,9 +139,9 @@ fn const_operand_f32_bits(v: &Valu, idx: usize) -> Option<u32> {
 #[inline]
 fn is_op_clean(op: &Operand, state: &FwdState, wave64: bool) -> bool {
     match *op {
-        Operand::Vector { reg, .. } => state.act_v.get(reg),
+        Operand::Vector { reg, .. } => state.act_v.contains(reg),
         Operand::Scalar { code, .. } => {
-            code == NULL || (code == 127 && !wave64) || state.s.get(code)
+            code == NULL || (code == 127 && !wave64) || state.s.has(usize::from(code & 127))
         }
         Operand::Literal(x) => is_non_subnorm_f32_bits(x),
         Operand::Const(c) => c < 251 && inline_const(c).is_some_and(is_non_subnorm_f32_bits),
@@ -290,48 +207,6 @@ fn is_always_clean_f32_valu(name: &str) -> bool {
     )
 }
 
-fn is_exec_narrowing_only(name: &str, fields: &Fields) -> bool {
-    if name.starts_with("v_cmpx_") {
-        return true;
-    }
-    if matches!(
-        name,
-        "s_and_saveexec_b32"
-            | "s_and_saveexec_b64"
-            | "s_andn1_saveexec_b32"
-            | "s_andn1_saveexec_b64"
-    ) {
-        if let Fields::Sop {
-            dst: Some(Operand::Scalar { code, .. }),
-            ..
-        } = fields
-            && (*code == 126 || *code == 127)
-        {
-            return false;
-        }
-        return true;
-    }
-    if let Fields::Sop {
-        dst: Some(Operand::Scalar { code: 126, .. }),
-        src,
-        ..
-    } = fields
-    {
-        match name {
-            "s_and_b32" | "s_and_b64" => {
-                return src
-                    .iter()
-                    .any(|o| matches!(o, Operand::Scalar { code: 126, .. }));
-            }
-            "s_andn2_b32" | "s_andn2_b64" => {
-                return matches!(src.first(), Some(Operand::Scalar { code: 126, .. }));
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 fn step_fwd(
     state: &mut FwdState,
     inst: &Instruction,
@@ -354,22 +229,15 @@ fn step_fwd(
         if no_dpp
             && v.sdwa.is_none()
             && let Some(Operand::Vector { reg, .. }) = v.dst
-            && state.act_v.get(reg)
+            && state.act_v.contains(reg)
         {
             clean_src |= 1 << 3;
         }
     }
 
     // 2. SGPR + EXEC updates.
-    let mut s_read = [false; 128];
-    let mut s_write = [false; 128];
-    collect_sgpr_rw(fields, name, &mut s_read, &mut s_write);
-    let modifies_exec = s_write[126]
-        || (wave64 && s_write[127])
-        || name.starts_with("v_cmpx_")
-        || name.contains("saveexec")
-        || name.contains("wrexec");
-    if modifies_exec && !is_exec_narrowing_only(name, fields) {
+    let s_write = effects::sgprs(fields, name, wave64).write;
+    if effects::exec(inst, fields, name, wave64).unmasks() {
         // Inactive lanes may become active: only all-lane guarantees survive.
         state.act_v = state.all_v;
     }
@@ -385,7 +253,7 @@ fn step_fwd(
             let clean = match name {
                 "s_mov_b32" if !src.is_empty() => Some(is_op_clean(&src[0], state, wave64)),
                 "s_cmov_b32" if !src.is_empty() => {
-                    Some(state.s.get(*code) && is_op_clean(&src[0], state, wave64))
+                    Some(state.s.has(usize::from(*code & 127)) && is_op_clean(&src[0], state, wave64))
                 }
                 "s_cselect_b32" if src.len() >= 2 => {
                     Some(is_op_clean(&src[0], state, wave64) && is_op_clean(&src[1], state, wave64))
@@ -412,9 +280,9 @@ fn step_fwd(
             };
             if let Some(c) = clean {
                 if c {
-                    state.s.set(*code);
+                    state.s.0 |= 1u128 << (*code & 127);
                 } else {
-                    state.s.clear(*code);
+                    state.s.0 &= !(1u128 << (*code & 127));
                 }
                 handled_sgpr_dst = Some(*code);
             }
@@ -427,22 +295,22 @@ fn step_fwd(
                 // When EXEC == 0, `v_readfirstlane_b32` reads lane 0, so a vector source must be
                 // clean across all lanes (`all_v`), not merely active lanes (`act_v`).
                 let src_clean = match v.src[0] {
-                    Operand::Vector { reg, .. } => state.all_v.get(reg),
+                    Operand::Vector { reg, .. } => state.all_v.contains(reg),
                     ref op => is_op_clean(op, state, wave64),
                 };
                 if src_clean {
-                    state.s.set(code);
+                    state.s.0 |= 1u128 << (code & 127);
                 } else {
-                    state.s.clear(code);
+                    state.s.0 &= !(1u128 << (code & 127));
                 }
                 handled_sgpr_dst = Some(code);
             }
         }
         _ => {}
     }
-    for (c, &w) in s_write.iter().enumerate() {
-        if w && handled_sgpr_dst != Some(c as u8) {
-            state.s.clear(c as u8);
+    for c in 0..128 {
+        if s_write.has(c) && handled_sgpr_dst != Some(c as u8) {
+            state.s.0 &= !(1u128 << (c as u8 & 127));
         }
     }
 
@@ -451,8 +319,8 @@ fn step_fwd(
         || name.starts_with("v_swaprel")
         || name.starts_with("s_set_gpr_idx")
     {
-        state.all_v = VBits::EMPTY;
-        state.act_v = VBits::EMPTY;
+        state.all_v = Vgprs::NONE;
+        state.act_v = Vgprs::NONE;
         return clean_src;
     }
 
@@ -464,20 +332,20 @@ fn step_fwd(
                     Some(Operand::Vector { reg: s, .. }),
                 ) = (v.dst, v.src.first().copied())
                 {
-                    let ad = state.act_v.get(d);
-                    let as_ = state.act_v.get(s);
-                    let ld = state.all_v.get(d);
-                    let ls = state.all_v.get(s);
-                    if as_ { state.act_v.set(d); } else { state.act_v.clear(d); }
-                    if ad { state.act_v.set(s); } else { state.act_v.clear(s); }
+                    let ad = state.act_v.contains(d);
+                    let as_ = state.act_v.contains(s);
+                    let ld = state.all_v.contains(d);
+                    let ls = state.all_v.contains(s);
+                    if as_ { state.act_v.insert(d); } else { state.act_v.clear(d); }
+                    if ad { state.act_v.insert(s); } else { state.act_v.clear(s); }
                     if exec_all {
-                        if ls { state.all_v.set(d); } else { state.all_v.clear(d); }
-                        if ld { state.all_v.set(s); } else { state.all_v.clear(s); }
+                        if ls { state.all_v.insert(d); } else { state.all_v.clear(d); }
+                        if ld { state.all_v.insert(s); } else { state.all_v.clear(s); }
                     } else {
                         let both = ld && ls;
                         if both {
-                            state.all_v.set(d);
-                            state.all_v.set(s);
+                            state.all_v.insert(d);
+                            state.all_v.insert(s);
                         } else {
                             state.all_v.clear(d);
                             state.all_v.clear(s);
@@ -523,9 +391,9 @@ fn step_fwd(
                     false
                 };
                 if produces_clean {
-                    state.act_v.set(reg);
+                    state.act_v.insert(reg);
                     if exec_all {
-                        state.all_v.set(reg);
+                        state.all_v.insert(reg);
                     }
                 } else {
                     let n = usize::from(dwords.max(1));
@@ -534,44 +402,11 @@ fn step_fwd(
                 }
             }
         }
-        Fields::Vintrp { dst, .. } => {
-            if let Operand::Vector { reg, dwords } = *dst {
-                let n = usize::from(dwords.max(1));
-                state.act_v.clear_range(reg, n);
-                state.all_v.clear_range(reg, n);
-            }
-        }
-        Fields::Ds { dst: Some(Operand::Vector { reg, dwords }), .. } => {
-            let n = mem_vgpr_span_conserv(name, *dwords);
-            state.act_v.clear_range(*reg, n);
-            state.all_v.clear_range(*reg, n);
-        }
-        Fields::Buffer {
-            data: Some(Operand::Vector { reg, dwords }),
-            ..
-        } if !name.contains("_store_") => {
-            let n = mem_vgpr_span_conserv(name, *dwords);
-            state.act_v.clear_range(*reg, n);
-            state.all_v.clear_range(*reg, n);
-        }
-        Fields::Flat {
-            dst: Some(Operand::Vector { reg, dwords }),
-            ..
-        } => {
-            let n = mem_vgpr_span_conserv(name, *dwords);
-            state.act_v.clear_range(*reg, n);
-            state.all_v.clear_range(*reg, n);
-        }
-        Fields::Image {
-            data: Operand::Vector { reg, dwords },
-            ..
-        } if !name.starts_with("image_store") => {
-            let n = usize::from((*dwords).max(5));
-            state.act_v.clear_range(*reg, n);
-            state.all_v.clear_range(*reg, n);
-        }
         _ => {
-            let _ = inst;
+            for reg in effects::vgprs(fields, name).write.regs() {
+                state.act_v.clear(reg);
+                state.all_v.clear(reg);
+            }
         }
     }
 
@@ -616,7 +451,6 @@ fn is_finite_gt_flt_min_mag(bits: u32) -> bool {
 /// this instruction's destination VGPR, and updates `state` from post-inst to pre-inst.
 fn step_bwd(
     state: &mut BwdState,
-    inst: &Instruction,
     fields: &Fields,
     name: &str,
     exec_all: bool,
@@ -642,8 +476,8 @@ fn step_bwd(
                 && name != "v_swap_b32"
                 && name != "v_writelane_b32"
             {
-                dst_nfm = post.no_flt_min.get(reg);
-                dst_nzs = post.no_zero_sign.get(reg);
+                dst_nfm = post.no_flt_min.contains(reg);
+                dst_nzs = post.no_zero_sign.contains(reg);
             }
             if name == "v_swap_b32" {
                 if let (
@@ -651,13 +485,13 @@ fn step_bwd(
                     Some(Operand::Vector { reg: s, .. }),
                 ) = (v.dst, v.src.first().copied())
                 {
-                    let (nfm_d, nfm_s) = (post.no_flt_min.get(d), post.no_flt_min.get(s));
-                    let (nzs_d, nzs_s) = (post.no_zero_sign.get(d), post.no_zero_sign.get(s));
+                    let (nfm_d, nfm_s) = (post.no_flt_min.contains(d), post.no_flt_min.contains(s));
+                    let (nzs_d, nzs_s) = (post.no_zero_sign.contains(d), post.no_zero_sign.contains(s));
                     if exec_all {
-                        if nfm_s { state.no_flt_min.set(d); } else { state.no_flt_min.clear(d); }
-                        if nfm_d { state.no_flt_min.set(s); } else { state.no_flt_min.clear(s); }
-                        if nzs_s { state.no_zero_sign.set(d); } else { state.no_zero_sign.clear(d); }
-                        if nzs_d { state.no_zero_sign.set(s); } else { state.no_zero_sign.clear(s); }
+                        if nfm_s { state.no_flt_min.insert(d); } else { state.no_flt_min.clear(d); }
+                        if nfm_d { state.no_flt_min.insert(s); } else { state.no_flt_min.clear(s); }
+                        if nzs_s { state.no_zero_sign.insert(d); } else { state.no_zero_sign.clear(d); }
+                        if nzs_d { state.no_zero_sign.insert(s); } else { state.no_zero_sign.clear(s); }
                     } else {
                         if !(nfm_d && nfm_s) {
                             state.no_flt_min.clear(d);
@@ -702,8 +536,8 @@ fn step_bwd(
             {
                 for k in 0..dwords.max(1) {
                     if let Some(r) = reg.checked_add(k) {
-                        state.no_flt_min.set(r);
-                        state.no_zero_sign.set(r);
+                        state.no_flt_min.insert(r);
+                        state.no_zero_sign.insert(r);
                     }
                 }
             }
@@ -898,174 +732,17 @@ fn step_bwd(
                 }
             }
         }
-        Fields::Vintrp { dst, src, .. } => {
-            if exec_all && !name.contains("_p2_")
-                && let Operand::Vector { reg, dwords } = *dst
-            {
-                for k in 0..dwords.max(1) {
-                    if let Some(r) = reg.checked_add(k) {
-                        state.no_flt_min.set(r);
-                        state.no_zero_sign.set(r);
-                    }
-                }
+        _ => {
+            let (read, kill) = effects::vgprs(fields, name).live(exec_all);
+            for reg in kill.regs() {
+                state.no_flt_min.insert(reg);
+                state.no_zero_sign.insert(reg);
             }
-            if let Operand::Vector { reg, dwords } = *src {
-                state.no_flt_min.clear_range(reg, usize::from(dwords.max(1)));
-                state.no_zero_sign.clear_range(reg, usize::from(dwords.max(1)));
-            }
-            if name.contains("_p2_")
-                && let Operand::Vector { reg, dwords } = *dst
-            {
-                state.no_flt_min.clear_range(reg, usize::from(dwords.max(1)));
-                state.no_zero_sign.clear_range(reg, usize::from(dwords.max(1)));
+            for reg in read.regs() {
+                state.no_flt_min.clear(reg);
+                state.no_zero_sign.clear(reg);
             }
         }
-        Fields::Ds { dst, addr, data, .. } => {
-            if exec_all
-                && !name.contains("_d16")
-                && name.starts_with("ds_read")
-                && let Some(Operand::Vector { reg, dwords }) = dst
-            {
-                let span = mem_vgpr_span_conserv(name, *dwords);
-                for k in 0..span {
-                    if let Some(r) = reg.checked_add(k as u8) {
-                        state.no_flt_min.set(r);
-                        state.no_zero_sign.set(r);
-                    }
-                }
-            }
-            if let Some(Operand::Vector { reg, dwords }) = addr {
-                let n = usize::from((*dwords).max(1));
-                state.no_flt_min.clear_range(*reg, n);
-                state.no_zero_sign.clear_range(*reg, n);
-            }
-            let span = mem_vgpr_span_conserv(name, 1);
-            for op in data {
-                if let Operand::Vector { reg, dwords } = *op {
-                    let n = usize::from(dwords.max(1)).max(span);
-                    state.no_flt_min.clear_range(reg, n);
-                    state.no_zero_sign.clear_range(reg, n);
-                }
-            }
-            if (!exec_all || name.contains("_d16") || !name.starts_with("ds_read"))
-                && let Some(Operand::Vector { reg, dwords }) = dst
-            {
-                let n = mem_vgpr_span_conserv(name, *dwords);
-                state.no_flt_min.clear_range(*reg, n);
-                state.no_zero_sign.clear_range(*reg, n);
-            }
-        }
-        Fields::Buffer {
-            data,
-            addr,
-            idxen,
-            offen,
-            ..
-        } => {
-            if exec_all
-                && name.contains("_load_")
-                && !name.contains("_d16")
-                && !name.contains("_format_")
-                && let Some(Operand::Vector { reg, dwords }) = data
-            {
-                let span = mem_vgpr_span_conserv(name, *dwords);
-                for k in 0..span {
-                    if let Some(r) = reg.checked_add(k as u8) {
-                        state.no_flt_min.set(r);
-                        state.no_zero_sign.set(r);
-                    }
-                }
-            }
-            if (*idxen || *offen)
-                && let Operand::Vector { reg, dwords } = *addr
-            {
-                let n = usize::from(dwords.max(1)).max(1 + usize::from(*idxen && *offen));
-                state.no_flt_min.clear_range(reg, n);
-                state.no_zero_sign.clear_range(reg, n);
-            }
-            if let Some(Operand::Vector { reg, dwords }) = data {
-                let span = mem_vgpr_span_conserv(name, *dwords);
-                if name.contains("_store_")
-                    || name.contains("_atomic_")
-                    || name.contains("_d16")
-                    || name.contains("_format_")
-                    || !name.contains("_load_")
-                    || !exec_all
-                {
-                    state.no_flt_min.clear_range(*reg, span);
-                    state.no_zero_sign.clear_range(*reg, span);
-                }
-            }
-        }
-        Fields::Flat {
-            dst,
-            addr,
-            data,
-            saddr,
-            ..
-        } => {
-            let is_scratch = inst.encoding == Encoding::Scratch || name.starts_with("scratch_");
-            if exec_all
-                && name.contains("_load_")
-                && !name.contains("_d16")
-                && let Some(Operand::Vector { reg, dwords }) = dst
-            {
-                let span = mem_vgpr_span_conserv(name, *dwords);
-                for k in 0..span {
-                    if let Some(r) = reg.checked_add(k as u8) {
-                        state.no_flt_min.set(r);
-                        state.no_zero_sign.set(r);
-                    }
-                }
-            }
-            if let Some(Operand::Vector { reg, dwords }) = addr {
-                let addr_n = if is_scratch
-                    || matches!(saddr, Some(Operand::Scalar { code, .. }) if *code != NULL && *code != 127)
-                {
-                    1
-                } else {
-                    2
-                };
-                let n = usize::from((*dwords).max(1)).max(addr_n);
-                state.no_flt_min.clear_range(*reg, n);
-                state.no_zero_sign.clear_range(*reg, n);
-            }
-            if let Some(Operand::Vector { reg, dwords }) = data {
-                let span = mem_vgpr_span_conserv(name, *dwords);
-                state.no_flt_min.clear_range(*reg, span);
-                state.no_zero_sign.clear_range(*reg, span);
-            }
-            if (!exec_all || name.contains("_d16") || !name.contains("_load_"))
-                && let Some(Operand::Vector { reg, dwords }) = dst
-            {
-                let span = mem_vgpr_span_conserv(name, *dwords);
-                state.no_flt_min.clear_range(*reg, span);
-                state.no_zero_sign.clear_range(*reg, span);
-            }
-        }
-        Fields::Image { data, addr, .. } => {
-            for r in super::image::flatten_addr_vgprs(addr) {
-                state.no_flt_min.clear(r);
-                state.no_zero_sign.clear(r);
-            }
-            if let Operand::Vector { reg, dwords } = *data
-                && (name.starts_with("image_store") || name.starts_with("image_atomic"))
-            {
-                let n = usize::from(dwords.max(4));
-                state.no_flt_min.clear_range(reg, n);
-                state.no_zero_sign.clear_range(reg, n);
-            }
-        }
-        Fields::Exp { src, .. } => {
-            for op in src.iter().flatten() {
-                if let Operand::Vector { reg, dwords } = *op {
-                    let n = usize::from(dwords.max(1));
-                    state.no_flt_min.clear_range(reg, n);
-                    state.no_zero_sign.clear_range(reg, n);
-                }
-            }
-        }
-        Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => {}
     }
 
     (dst_nfm, dst_nzs)
@@ -1087,14 +764,9 @@ pub(crate) fn analyze(
     let pixel = opts.stage == super::ShaderStage::Pixel;
     let n = cfg.blocks.len();
 
-    let mut rq_reads: Vec<[bool; 256]> = Vec::new();
-    let rq_written: Vec<u8> = if rq.is_active() {
-        rq_reads.resize(n, [false; 256]);
-        for (b, reads) in rq_reads.iter_mut().enumerate() {
-            let mut s = [false; 128];
-            let mut scc = false;
-            rq.collect_block_reads(b, wave64, &mut s, reads, &mut scc);
-        }
+    let mut rq_reads = Vec::new();
+    let rq_written = if rq.is_active() {
+        rq_reads.extend((0..n).map(|b| rq.vector_inputs(b, wave64)));
         rq.written_vgprs(wave64)
     } else {
         Vec::new()
@@ -1102,8 +774,8 @@ pub(crate) fn analyze(
     let clear_rq_writes = |b: usize, st: &mut FwdState| {
         if rq.is_query_header(b) {
             if rq.has_any_callback() {
-                st.act_v = VBits::EMPTY;
-                st.all_v = VBits::EMPTY;
+                st.act_v = Vgprs::NONE;
+                st.all_v = Vgprs::NONE;
             } else {
                 for &r in &rq_written {
                     st.act_v.clear(r);
@@ -1111,7 +783,7 @@ pub(crate) fn analyze(
                 }
                 st.act_v = st.all_v;
             }
-            st.s = SBits::default();
+            st.s = Sgprs::default();
         }
     };
 
@@ -1276,11 +948,9 @@ pub(crate) fn analyze(
         }
         let clear_rq = |b: usize, st: &mut BwdState| {
             if let Some(reads) = rq_reads.get(b) {
-                for (r, &used) in reads.iter().enumerate() {
-                    if used {
-                        st.no_flt_min.clear(r as u8);
-                        st.no_zero_sign.clear(r as u8);
-                    }
+                for reg in reads.regs() {
+                    st.no_flt_min.clear(reg);
+                    st.no_zero_sign.clear(reg);
                 }
             }
         };
@@ -1291,7 +961,7 @@ pub(crate) fn analyze(
             for (i, inst) in cfg.blocks[b].insts.iter().enumerate().rev() {
                 if let Some(name) = inst.name() {
                     let fields = inst.fields(wave64);
-                    let _ = step_bwd(&mut st, inst, &fields, name, block_exec_all[b][i]);
+                    let _ = step_bwd(&mut st, &fields, name, block_exec_all[b][i]);
                 }
             }
             clear_rq(b, &mut st);
@@ -1337,7 +1007,7 @@ pub(crate) fn analyze(
             for (i, inst) in cfg.blocks[b].insts.iter().enumerate().rev() {
                 if let Some(name) = inst.name() {
                     let fields = inst.fields(wave64);
-                    let (nfm, nzs) = step_bwd(&mut st, inst, &fields, name, block_exec_all[b][i]);
+                    let (nfm, nzs) = step_bwd(&mut st, &fields, name, block_exec_all[b][i]);
                     if nfm || nzs {
                         let e = by_offset.entry(inst.offset).or_default();
                         e.dst_no_flt_min = nfm;

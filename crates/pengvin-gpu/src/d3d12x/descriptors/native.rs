@@ -1,3 +1,4 @@
+use super::handle_views::TITLE_SPACE;
 use super::{ImageSlotWords, to_vk_sampler_desc};
 use crate::d3d12x::backend::{
     self, NativeImageHandle, SamplerDesc, VK_IMAGE_LAYOUT_GENERAL,
@@ -10,7 +11,6 @@ use crate::vk::ffi::{VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE, VkDescriptorSet
 
 const RAW_BUFFER_FLAG: u32 = 1;
 const STRUCTURE_VIEW: u32 = 11;
-const SPACE_END: u64 = 1 << 37;
 
 const SSHARP_TRUNC_COORD: u32 = 1 << 27;
 const SSHARP_DISABLE_CUBE_WRAP: u32 = 1 << 28;
@@ -33,23 +33,19 @@ impl NativeDescriptors {
     }
 
     pub(crate) fn sampled_image_tsharp(&self, view: VkImageView) -> Option<[u32; 8]> {
-        if view == VK_NULL_HANDLE || !self.ctx.descriptors().is_supported() {
-            return None;
-        }
-        Some(
-            self.ctx
-                .sampled_image_tsharp(view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL as i32),
-        )
+        self.tsharp(view, false)
     }
 
-    pub(crate) fn storage_image_tsharp(&self, view: VkImageView) -> Option<[u32; 8]> {
+    fn tsharp(&self, view: VkImageView, storage: bool) -> Option<[u32; 8]> {
         if view == VK_NULL_HANDLE || !self.ctx.descriptors().is_supported() {
             return None;
         }
-        Some(
+        Some(if storage {
+            self.ctx.storage_image_tsharp(view, VK_IMAGE_LAYOUT_GENERAL)
+        } else {
             self.ctx
-                .storage_image_tsharp(view, VK_IMAGE_LAYOUT_GENERAL as i32),
-        )
+                .sampled_image_tsharp(view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        })
     }
 
     pub(crate) fn zero_image_slot(
@@ -79,7 +75,7 @@ impl NativeDescriptors {
         _vk_format: VkFormat,
         _samples: u32,
     ) -> Option<ImageSlotWords> {
-        self.storage_image_tsharp(view).map(|slot| ImageSlotWords { slot })
+        self.tsharp(view, true).map(|slot| ImageSlotWords { slot })
     }
 
     pub(crate) fn sampler_slot(
@@ -267,7 +263,7 @@ enum Reach {
 }
 
 fn reach(at: u64, len: u64, start: u64) -> Reach {
-    if at >= SPACE_END {
+    if at >= TITLE_SPACE {
         Reach::Above
     } else if at < start && len != 0 {
         Reach::Below
@@ -397,76 +393,6 @@ pub(crate) fn encode_offline_image_tsharp(
     ]
 }
 
-fn unsigned_fixed(v: f32, hi: f32) -> u32 {
-    ((v.clamp(0.0, hi) * 256.0) as u32) & 0xFFF
-}
-
-fn signed_fixed(v: f32, lo: f32, hi: f32) -> u32 {
-    ((v.clamp(lo, hi) * 256.0) as i32 as u32) & 0x3FFF
-}
-
-fn gfx10_addr_mode(m: u32) -> u32 {
-    match m {
-        2 => 1,
-        3 => 2,
-        4 => 6,
-        5 => 3,
-        _ => 0,
-    }
-}
-
-fn gfx10_border(color: [f32; 4]) -> u32 {
-    match color {
-        [0.0, 0.0, 0.0, 1.0] => 1,
-        [1.0, 1.0, 1.0, 1.0] => 2,
-        _ => 0,
-    }
-}
-
-pub(crate) fn encode_gfx10_ssharp(s: &SamplerDesc) -> [u32; 4] {
-    s.warn_custom_border();
-    let ratio = match s.anisotropy {
-        0 | 1 => 0,
-        2..=3 => 1,
-        4..=7 => 2,
-        8..=15 => 3,
-        _ => 4,
-    };
-    let ratio = if s.mag >= 2 || s.min >= 2 { ratio } else { 0 };
-    let compare = if s.compare == 0 {
-        0
-    } else {
-        (s.compare - 1) & 7
-    };
-    let perf_mip = s.perf_mip.unwrap_or(if ratio != 0 { ratio + 6 } else { 0 });
-    let bias_secondary = (s.bias_secondary.clamp(-2.0, 1.9375) * 16.0) as i32 as u32 & 0x3F;
-    [
-        gfx10_addr_mode(s.address[0])
-            | (gfx10_addr_mode(s.address[1]) << 3)
-            | (gfx10_addr_mode(s.address[2]) << 6)
-            | (ratio << 9)
-            | (compare << 12)
-            | (u32::from(s.unnormalized) << 15)
-            | ((ratio >> 1) << 16)
-            | (ratio << 21)
-            | (u32::from(s.truncate) << 27)
-            | (u32::from(!s.cube_wrap) << 28)
-            | ((s.mode & 3) << 29),
-        unsigned_fixed(s.min_lod, 15.0)
-            | (unsigned_fixed(s.max_lod, 15.0) << 12)
-            | ((perf_mip & 0xF) << 24)
-            | ((s.perf_z & 0xF) << 28),
-        signed_fixed(s.bias, -32.0, 31.0)
-            | (bias_secondary << 14)
-            | ((s.mag & 3) << 20)
-            | ((s.min & 3) << 22)
-            | ((s.z & 3) << 24)
-            | ((s.mip & 3) << 26)
-            | (u32::from(s.aniso_override) << 29),
-        gfx10_border(s.border) << 30,
-    ]
-}
-
 pub(crate) fn decode_vsharp_range(v: [u32; 4]) -> Option<(u64, u64, u32)> {
     let base = u64::from(v[0]) | (u64::from(v[1] & 0xffff) << 32);
     let stride = (v[1] >> 16) & 0x3fff;
@@ -509,8 +435,8 @@ mod tests {
         assert_eq!(reach(0, 1, START), Reach::Below);
         assert_eq!(reach(0, 0, START), Reach::Inside);
         assert_eq!(reach(START, 16, START), Reach::Inside);
-        assert_eq!(reach(SPACE_END - 1, 16, START), Reach::Inside);
-        assert_eq!(reach(SPACE_END, 0, START), Reach::Above);
+        assert_eq!(reach(TITLE_SPACE - 1, 16, START), Reach::Inside);
+        assert_eq!(reach(TITLE_SPACE, 0, START), Reach::Above);
     }
 
     #[test]

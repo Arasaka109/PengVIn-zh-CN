@@ -69,11 +69,6 @@ impl Kind {
             Kind::Stand(_) => "stand",
         }
     }
-    /// Same kind of target (a Create of another model is still a Create).
-    #[allow(dead_code)]
-    pub fn same_slot(self, o: Kind) -> bool {
-        std::mem::discriminant(&self) == std::mem::discriminant(&o)
-    }
 }
 
 /// The lead of a model key / character hash: Some(true) Jason, Some(false) Lucia, None neither.
@@ -83,11 +78,6 @@ pub fn male_of_model(model: u64) -> Option<bool> {
         LUCIA_MODEL => Some(false),
         _ => None,
     }
-}
-
-/// A model change is asked only while none is in flight (one load at a time, no queue).
-pub fn swap_ask_allowed(busy: bool) -> bool {
-    !busy
 }
 
 pub fn male_of_char(ch: u32) -> Option<bool> {
@@ -184,14 +174,6 @@ pub struct PedFacts {
     pub ours: bool,
     /// The ped's model key (0 = not read): a child model is never taken (owner 12-11).
     pub model: u64,
-}
-
-impl PedFacts {
-    /// A person who may be dressed (tests).
-    #[allow(dead_code)]
-    pub fn plain(h: H, dist_m: f32) -> PedFacts {
-        PedFacts { h, dist_m, is_ped: Some(true), is_player: Some(false), human: Some(true), dead: Some(false), in_vehicle: Some(false), story: false, pop: Some(4), ours: false, model: 0 }
-    }
 }
 
 /// Peds the menu must never take as a target.

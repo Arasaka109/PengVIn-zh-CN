@@ -261,17 +261,9 @@ impl MeshStream {
 
 /// Whether `inst` stores to or is atomic on a buffer, an image or plain memory; not scratch, LDS or GDS.
 fn writes_memory(inst: &gfx10::Instruction) -> bool {
+    use crate::gfx10::effects::{self, Spaces};
     let Some(name) = inst.name() else { return false };
-    let access = match inst.encoding {
-        Encoding::Mubuf => name.strip_prefix("buffer_"),
-        Encoding::Mtbuf => name.strip_prefix("tbuffer_"),
-        Encoding::Mimg => name.strip_prefix("image_"),
-        Encoding::Global => name.strip_prefix("global_"),
-        Encoding::Flat => name.strip_prefix("flat_"),
-        Encoding::Smem => name.strip_prefix("s_buffer_").or_else(|| name.strip_prefix("s_")),
-        _ => None,
-    };
-    access.is_some_and(|access| access.starts_with("store") || access.starts_with("atomic"))
+    effects::memory(inst, &inst.fields(false), name).write.has(Spaces::GLOBAL.or(Spaces::SCALAR))
 }
 
 /// The dispatch's first group in the stream, read from the word [`STREAM_BASE`] points at.

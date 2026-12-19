@@ -1,8 +1,10 @@
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use pengvin_probe::Mutex;
 
 use pengvin_linux::mem::dirty::{self, Faults, Refusal};
+use pengvin_linux::mem::Table;
 
 use super::{Watch, WatchRun, Written};
 
@@ -21,7 +23,8 @@ pub struct Dirty {
     async_write_back: bool,
     watched: BTreeSet<usize>,
     batch_indices: Vec<usize>,
-    batch_requests: Vec<(usize, usize)>,
+    batch_requests: Vec<(usize, usize, u64)>,
+    remapped_spans: usize,
     #[cfg(test)]
     skipped_clean_every: usize,
 }
@@ -34,6 +37,7 @@ impl Dirty {
             watched: BTreeSet::new(),
             batch_indices: Vec::new(),
             batch_requests: Vec::new(),
+            remapped_spans: 0,
             #[cfg(test)]
             skipped_clean_every: 0,
         }
@@ -43,6 +47,18 @@ impl Dirty {
         let mut watch = Self::new(Faults::Every);
         watch.async_write_back = async_write_back;
         watch
+    }
+
+    fn note_remapped(&mut self, spans: usize) {
+        if pengvin_probe::ON && spans != 0 {
+            let report = |total: usize| pengvin_probe::total!("feed: remapped spans", total);
+            // the profiler subtracts the first sample from the last.
+            if self.remapped_spans == 0 {
+                report(0);
+            }
+            self.remapped_spans += spans;
+            report(self.remapped_spans);
+        }
     }
 
     fn seen(&mut self, base: usize, title_watches: bool, watch: impl FnOnce() -> bool) -> Seen {
@@ -91,18 +107,37 @@ fn write_back_store(held: &pengvin_linux::mem::Reservation) -> bool {
             .is_some_and(|info| info.run == held.range && info.source.shown())
 }
 
+impl WatchRun {
+    fn listing(&self, pages: Vec<usize>, unwatched: Vec<Range<usize>>) -> Written {
+        let pages = pages.into_iter().map(|page| page as u64).collect();
+        if unwatched.is_empty() {
+            return Written::Pages(pages);
+        }
+        if unwatched.iter().map(Range::len).sum::<usize>() as u64 == self.end - self.at {
+            return Written::All;
+        }
+        let unwatched = unwatched
+            .into_iter()
+            .map(|r| r.start as u64..r.end as u64)
+            .collect();
+        Written::Partial { pages, unwatched }
+    }
+}
+
 impl Watch for Dirty {
     fn written(&mut self, run: &mut WatchRun) -> Written {
         let (mut from, end) = (run.at as usize, run.end as usize);
         let watches = dirty::watches();
         if run.listed == Some(watches)
             && !dirty::maybe_written(from, end - from)
+            && run.stores == Table::store_generation()
             && watches == dirty::watches()
         {
             return Written::Pages(Vec::new());
         }
         run.listed = None;
         let mut pages = Vec::new();
+        let mut unwatched = Vec::new();
         let mut all_every = true;
         while from < end {
             let (held, is_every) = if self.async_write_back {
@@ -114,7 +149,10 @@ impl Watch for Dirty {
                 (pengvin_linux::mem::reservation(from), false)
             };
             let Some(held) = held else {
-                return Written::All;
+                let stop = pengvin_linux::mem::next_reservation(from).unwrap_or(end).min(end);
+                unwatched.push(from..stop);
+                from = stop;
+                continue;
             };
             let (base, stop) = (held.range.start, held.range.end.min(end));
             let title = pengvin_win32::watch::title_watches_shell(held.shell);
@@ -136,10 +174,16 @@ impl Watch for Dirty {
                 }
             });
             if seen != Seen::Listed {
-                return Written::All;
+                unwatched.push(from..stop);
+                from = stop;
+                continue;
             }
             // In a mixed run maybe_written covers only Every reservations; Afforded pages are listed by the kernel.
-            if is_every && !dirty::maybe_written(from, stop - from) && watches == dirty::watches() {
+            if is_every
+                && !dirty::maybe_written(from, stop - from)
+                && run.stores == Table::store_generation()
+                && watches == dirty::watches()
+            {
                 #[cfg(test)]
                 {
                     self.skipped_clean_every += 1;
@@ -147,27 +191,29 @@ impl Watch for Dirty {
                 from = stop;
                 continue;
             }
-            match dirty::drain(from, stop - from) {
+            match dirty::drain(from, stop - from, run.stores) {
                 Ok((found, every)) => {
                     all_every &= every;
                     if found.blind != 0 {
                         pengvin_probe::total!("feed: pages reported blind", found.blind);
                     }
-                    pages.extend(found.pages.into_iter().map(|page| page as u64));
+                    self.note_remapped(found.remapped.len());
+                    pages.extend(found.pages);
+                    unwatched.extend(found.remapped);
                 }
                 Err(why) => {
                     if why == Refusal::NotWatched {
                         self.lost(base);
                     }
-                    return Written::All;
+                    unwatched.push(from..stop);
                 }
             }
             from = stop;
         }
-        if all_every && watches == dirty::watches() {
+        if all_every && unwatched.is_empty() && watches == dirty::watches() {
             run.listed = Some(watches);
         }
-        Written::Pages(pages)
+        run.listing(pages, unwatched)
     }
 
     fn written_batch(
@@ -182,13 +228,14 @@ impl Watch for Dirty {
             let (from, end) = (run.at as usize, run.end as usize);
             if run.listed == Some(watches)
                 && !dirty::maybe_written(from, end - from)
+                && run.stores == Table::store_generation()
                 && watches == dirty::watches()
             {
                 continue;
             }
             run.listed = None;
             self.batch_indices.push(idx);
-            self.batch_requests.push((from, end));
+            self.batch_requests.push((from, end, run.stores));
         }
         if self.batch_requests.is_empty() {
             return;
@@ -199,15 +246,14 @@ impl Watch for Dirty {
         let indices = std::mem::take(&mut self.batch_indices);
         for (&run_idx, item) in indices.iter().zip(drained) {
             match item {
-                dirty::DrainItem::Ok { pages, every } => {
-                    if every && watches == dirty::watches() {
-                        runs[run_idx].listed = Some(watches);
+                dirty::DrainItem::Ok(found) => {
+                    self.note_remapped(found.remapped.len());
+                    let run = &mut runs[run_idx];
+                    if found.remapped.is_empty() && watches == dirty::watches() {
+                        run.listed = Some(watches);
                     }
-                    if !pages.is_empty() {
-                        emit(
-                            run_idx,
-                            Written::Pages(pages.into_iter().map(|page| page as u64).collect()),
-                        );
+                    if !found.pages.is_empty() || !found.remapped.is_empty() {
+                        emit(run_idx, run.listing(found.pages, found.remapped));
                     }
                 }
                 dirty::DrainItem::Fallback => {
@@ -380,7 +426,14 @@ mod tests {
         assert!(run.listed.is_some());
 
         mem::release(second).unwrap();
-        assert_eq!(dirty.written(&mut run), Written::All);
+        write(at, &[5]);
+        assert_eq!(
+            dirty.written(&mut run),
+            Written::Partial {
+                pages: vec![at as u64],
+                unwatched: vec![second as u64..run.end],
+            }
+        );
         assert!(run.listed.is_none());
         mem::release(at).unwrap();
     }
@@ -397,7 +450,7 @@ mod tests {
         use pengvin_linux::mem::{self, Access, Owner, Place};
 
         let at = mem::reserve(Place::Anywhere, 2 * PAGE, 2 * PAGE, Owner::Title).unwrap();
-        let store = mem::ram(PAGE, false).unwrap();
+        let store = mem::ram(2 * PAGE, false).unwrap();
         let second = at + PAGE;
         mem::transact(|table| table.split(at..second)).unwrap();
         mem::map(at, PAGE, store, 0, Access::ReadWrite).unwrap();
@@ -419,8 +472,46 @@ mod tests {
         write(second, &[7]);
         assert_eq!(dirty.written(&mut run), Written::Pages(vec![second as u64]));
         assert_eq!(dirty.skipped_clean_every, 2 * usize::from(async_write_back));
+
+        let mut stale = WatchRun::new(at as u64, second as u64);
+        let mut unaffected = WatchRun::new(second as u64, run.end);
+        mem::map(at, PAGE, store, PAGE as u64, Access::ReadWrite).unwrap();
+        write(at, &[7]);
+        write(second, &[7]);
+        assert_eq!(dirty.written(&mut unaffected), Written::Pages(vec![second as u64]));
+
+        if async_write_back {
+            assert_eq!(dirty.written(&mut stale), Written::All);
+        } else {
+            let current = WatchRun::new(second as u64, run.end);
+            let mut listed = Vec::new();
+            dirty.written_batch(&mut [current, stale], &mut |i, pages| listed.push((i, pages)));
+            assert_eq!(listed, [(1, Written::All)]);
+        }
+        let mut fresh = WatchRun::new(at as u64, second as u64);
+        assert_eq!(
+            dirty.written(&mut fresh),
+            Written::Pages(vec![at as u64]),
+            "{store_mode:?}: the stale view cleared the replacement's write"
+        );
+
+        let mut both = WatchRun::new(run.at, run.end);
+        mem::map(second, PAGE, store, 0, Access::ReadWrite).unwrap();
+        write(at, &[5]);
+        write(second, &[5]);
+        let mut listed = Vec::new();
+        dirty.written_batch(std::slice::from_mut(&mut both), &mut |_, pages| listed.push(pages));
+        assert_eq!(
+            listed,
+            [Written::Partial {
+                pages: vec![at as u64],
+                unwatched: vec![second as u64..run.end],
+            }]
+        );
+        let mut fresh = WatchRun::new(run.at, run.end);
+        assert_eq!(dirty.written(&mut fresh), Written::Pages(vec![second as u64]));
         crate::um::forget_asked(at..second);
-        mem::unmap(at, PAGE).unwrap();
+        mem::unmap(at, 2 * PAGE).unwrap();
         mem::close(store).unwrap();
         mem::release(second).unwrap();
         mem::release(at).unwrap();
@@ -449,11 +540,26 @@ mod tests {
         assert_eq!(dirty.written(&mut tail), Written::Pages(Vec::new()));
         write(second, &[5]);
         assert_eq!(dirty.written(&mut tail), Written::Pages(vec![second as u64]));
+
+        mem::map(second, PAGE, store, 0, Access::ReadWrite).unwrap();
+        mem::transact(|table| table.join(at..second + PAGE)).unwrap();
+        write(second, &[5]);
+        assert_eq!(
+            dirty.written(&mut full),
+            Written::Partial {
+                pages: Vec::new(),
+                unwatched: vec![second as u64..full.end],
+            }
+        );
+        let mut fresh = WatchRun::new(full.at, full.end);
+        assert_eq!(
+            dirty.written(&mut fresh),
+            Written::Pages(vec![second as u64]),
+            "joining the tail lost its remap"
+        );
         crate::um::forget_asked(at..second + PAGE);
-        mem::unmap(at, PAGE).unwrap();
-        mem::unmap(second, PAGE).unwrap();
+        mem::unmap(at, 2 * PAGE).unwrap();
         mem::close(store).unwrap();
-        mem::release(second).unwrap();
         mem::release(at).unwrap();
 
         // Every parent split into a tail that now matches write_back_store.
@@ -579,7 +685,11 @@ mod tests {
         write(title, &[PAGE + 1]);
         let from = plain.min(title) as u64;
         let end = (plain.max(title) + BYTES) as u64;
-        assert_eq!(dirty.written(&mut WatchRun::new(from, end)), Written::All);
+        let Written::Partial { unwatched, .. } = dirty.written(&mut WatchRun::new(from, end)) else {
+            panic!("only the title's reservation and any gap should be unwatched");
+        };
+        assert!(unwatched.iter().any(|range| range.contains(&(title as u64))));
+        assert!(!unwatched.iter().any(|range| range.contains(&(plain as u64))));
         let found = dirty::written(title, BYTES, false, usize::MAX).unwrap();
         assert!(found.pages.contains(&(title + PAGE)));
         unsafe {

@@ -7,13 +7,11 @@ use std::collections::HashMap;
 
 use super::{ShaderOptions, SpirvError, cfg::Cfg};
 use crate::gfx10;
-use crate::merge::Merged;
 
 /// Per instruction offset, the facts that change what it does when lost.
 #[derive(Debug, PartialEq)]
 struct Facts {
-    sampler: Option<[u32; 4]>,
-    literal_sampler: bool,
+    sampler: Option<super::execflow::Sampler>,
     rounds: Option<super::rounding::Rounds>,
     buffer_modes: Option<super::buffer_modes::KnownModes>,
     table_cbv: (bool, bool),
@@ -22,8 +20,7 @@ struct Facts {
 struct Analysis {
     host_rtz: bool,
     quads: bool,
-    samplers: HashMap<usize, [u32; 4]>,
-    literal: std::collections::HashSet<usize>,
+    samplers: HashMap<usize, super::execflow::Sampler>,
     rounds: HashMap<usize, super::rounding::Rounds>,
     buffer_modes: HashMap<usize, super::buffer_modes::KnownModes>,
     table_cbv: super::table_cbv::TableCbvPlan,
@@ -35,8 +32,7 @@ impl Analysis {
         Self {
             host_rtz,
             quads: super::execflow::derives_from_quads(cfg),
-            samplers: super::execflow::eval_literal_samplers(cfg, opts.wave64),
-            literal: super::execflow::literal_samplers(cfg, opts.wave64),
+            samplers: super::execflow::samplers::<106>(cfg, opts.wave64),
             rounds,
             buffer_modes: super::buffer_modes::analyze(cfg, opts.wave64),
             table_cbv: super::table_cbv::analyze(cfg, opts, 0),
@@ -46,7 +42,6 @@ impl Analysis {
     fn at(&self, offset: usize) -> Facts {
         Facts {
             sampler: self.samplers.get(&offset).copied(),
-            literal_sampler: self.literal.contains(&offset),
             rounds: self.rounds.get(&offset).copied(),
             buffer_modes: self.buffer_modes.get(&offset).copied(),
             table_cbv: (self.table_cbv.desc_loads.contains_key(&offset), self.table_cbv.buffer_loads.contains_key(&offset)),
@@ -56,11 +51,11 @@ impl Analysis {
 
 /// Refuses `merged` unless each of `programs`, translated alone with `options`, has the same
 /// facts at each of its instructions as the merged program has there.
-pub fn keeps_facts(programs: &[&[u8]], merged: &Merged, options: &ShaderOptions) -> Result<(), SpirvError> {
+pub fn keeps_facts(programs: &[&[u8]], merged: &[u8], options: &ShaderOptions) -> Result<(), SpirvError> {
+    let variants = options.variants.as_ref().ok_or_else(|| SpirvError::Lowering("missing merged variants".into()))?;
     let alone = ShaderOptions { variants: None, ..options.clone() };
-    let with = ShaderOptions { variants: Some(merged.variants.clone()), ..options.clone() };
-    let whole = Analysis::of(&super::lifted(&merged.code, &with)?.0, &with);
-    let insts = gfx10::decode(&merged.code).map_err(|e| SpirvError::Lowering(format!("{e}")))?;
+    let whole = Analysis::of(&super::lifted(merged, options)?.0, options);
+    let insts = gfx10::decode(merged).map_err(|e| SpirvError::Lowering(format!("{e}")))?;
     for (v, code) in programs.iter().enumerate() {
         let own = Analysis::of(&super::lifted(code, &alone)?.0, &alone);
         if own.host_rtz != whole.host_rtz {
@@ -70,7 +65,7 @@ pub fn keeps_facts(programs: &[&[u8]], merged: &Merged, options: &ShaderOptions)
             return Err(SpirvError::Lowering(format!("merged, program {v} would take derivatives from quads differently")));
         }
         let list = gfx10::decode(code).map_err(|e| SpirvError::Lowering(format!("{e}")))?;
-        let mine = insts.iter().filter(|i| merged.variants.mask(i.offset).is_none_or(|m| m & 1 << v != 0));
+        let mine = insts.iter().filter(|i| variants.mask(i.offset).is_none_or(|m| m & 1 << v != 0));
         for (want, got) in list.iter().zip(mine) {
             let (a, b) = (own.at(want.offset), whole.at(got.offset));
             if a != b {
@@ -126,7 +121,8 @@ mod tests {
             let merged = merge(&[&a, &b]).unwrap();
 
             // Act
-            let got = keeps_facts(&[&a, &b], &merged, &compute());
+            let options = ShaderOptions { variants: Some(merged.variants), ..compute() };
+            let got = keeps_facts(&[&a, &b], &merged.code, &options);
 
             // Assert
             assert_eq!(got.is_ok(), kept, "{what}: {got:?}");

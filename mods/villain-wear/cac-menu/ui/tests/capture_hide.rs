@@ -2,23 +2,17 @@
 //! change of body decides the cards again without any other trigger (the cache arrives after the first build).
 //! Own process: the cache and the body are process globals.
 
-use std::sync::Arc;
+mod common;
+use common::*;
 
+use std::sync::Arc;
 use cac_core::{Catalog, Gender};
-use cac_ui::app::{App, Input, Tab};
+use cac_ui::app::{Hit, App, Input, Tab};
 use cac_ui::canvas::Canvas;
 use cac_ui::capture_cache::{install, set_body, CaptureCache, NewCapture, Qc, Store, CARD_H, CARD_W};
-use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
 
 const CATALOG: &str = "00000001\tU\tShirts\tCap\n00000002\tU\tShirts\tBeanie\n00000003\tU\tShirts\tFedora\n";
 const BODY: u64 = 0xfbf1_dae4_1545_b75d;
-
-fn frames(app: &mut App, cv: &mut Canvas, n: usize) {
-    for _ in 0..n {
-        app.frame(&Input { dt_ms: 16, ..Input::default() }, cv);
-    }
-}
 
 fn shown(app: &App) -> Vec<u32> {
     let mut v: Vec<u32> = (0..app.result_count()).filter_map(|i| app.card_items(i)).flat_map(|v| v.iter().copied()).filter(|&i| i < 16).collect();
@@ -36,13 +30,10 @@ fn the_no_capture_filter_follows_the_cache_and_the_body() {
     drop(st);
     let (cache, _) = CaptureCache::load_dir(&dir).unwrap();
 
-    let c = Catalog::from_tsv(CATALOG).unwrap();
-    let mut b = MockBackend::new(Arc::new(c), &[], Gender::Male);
-    b.game_mut().slow = false;
-    let mut app = App::new(Box::new(b), Text::embedded().expect("font"), Gender::Male);
+    let mut app = start_app(Catalog::from_tsv(CATALOG).unwrap(), &[], Gender::Male);
     let mut cv = Canvas::new(1920, 1080);
     frames(&mut app, &mut cv, 5);
-    let pos = app.tab_pos(Tab::Clothing);
+    let pos = app.pos(Hit::Tab(Tab::Clothing)).unwrap();
     app.frame(&Input { mouse: Some(pos), dt_ms: 16, ..Input::default() }, &mut cv);
     app.frame(&Input { mouse: Some(pos), dt_ms: 16, click: true, ..Input::default() }, &mut cv);
     frames(&mut app, &mut cv, 5);

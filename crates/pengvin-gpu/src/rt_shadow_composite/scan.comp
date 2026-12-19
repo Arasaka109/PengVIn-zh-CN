@@ -1,6 +1,5 @@
 #version 460
 // The RT local shadow composite, part 1 of 2 (port of rt_local_shadow_tile_scan.comp of Hufflez's Linux build).
-// Edit, then run tools/rt-shadow-shaders.sh; scan.spv is what the crate embeds.
 //
 // Per 8x8 tile: the primary tile map (BankedFormat2ATargets[idx], read only: next frame's history) against the
 // secondary (hair / non-BVH) tile map (DenoiseFormat2ATarget), which is overwritten with the composite that t231

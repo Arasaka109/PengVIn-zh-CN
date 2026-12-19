@@ -3,6 +3,7 @@ pub(crate) use pengvin_vk::d3d12x::usage;
 pub(crate) mod backend;
 pub(crate) mod barriers;
 pub(crate) mod bindless_split;
+mod buffer_pool;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
 mod fault;
@@ -47,7 +48,7 @@ pub(crate) mod pipeline;
 pub mod precompile;
 pub(crate) mod queue;
 pub(crate) mod sends;
-pub(crate) mod shipped;
+pub mod shipped;
 pub(crate) mod sync;
 pub(crate) mod textures;
 pub(crate) mod release_slots;
@@ -114,12 +115,9 @@ pub(crate) struct RootLayout {
     pub memory: bool,
 }
 
-fn rd_u32(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4)
-        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
-}
-
 pub(crate) fn root_layout(rts0: &[u8], compute: bool) -> Option<RootLayout> {
+    use crate::root_signature::{read_u32 as rd_u32, table_ranges, PARAM_32BIT_CONSTANTS, PARAM_DESCRIPTOR_TABLE, RANGE_UAV};
+
     let version = rd_u32(rts0, 0)?;
     let count = rd_u32(rts0, 4)? as usize;
     let table_at = rd_u32(rts0, 8)? as usize;
@@ -135,53 +133,39 @@ pub(crate) fn root_layout(rts0: &[u8], compute: bool) -> Option<RootLayout> {
     let mut spill = 0u32;
     let mut params = Vec::with_capacity(count.min(128));
     let mut uav_tables = Vec::new();
-    let range_stride = if version == 1 { 20usize } else { 24usize };
-    let range_off_field = if version == 1 { 16usize } else { 20usize };
     for i in 0..count.min(128) {
         let kind = rd_u32(rts0, table_at + 12 * i)?;
         let data = rd_u32(rts0, table_at + 12 * i + 8)? as usize;
         let dwords = match kind {
-            0 => {
-                if let (Some(range_count), Some(range_off)) =
-                    (rd_u32(rts0, data), rd_u32(rts0, data + 4))
-                {
-                    let mut running = 0u32;
-                    for j in 0..(range_count as usize).min(256) {
-                        let Some(at) = (range_off as usize).checked_add(range_stride * j) else {
-                            break;
+            PARAM_DESCRIPTOR_TABLE => {
+                if let Some(ranges) = table_ranges(rts0, data, version) {
+                    let mut running = 0;
+                    for r in ranges.take(256).map_while(|r| r) {
+                        let offset = match r.offset_in_descriptors_from_table_start {
+                            u32::MAX => running,
+                            n => n,
                         };
-                        let (Some(range_type), Some(num_desc), Some(off_raw)) = (
-                            rd_u32(rts0, at),
-                            rd_u32(rts0, at + 4),
-                            rd_u32(rts0, at + range_off_field),
-                        ) else {
-                            break;
-                        };
-                        let offset = if off_raw == u32::MAX { running } else { off_raw };
-                        if range_type == 1 && num_desc != 0 {
-                            uav_tables.push(UavTableRange {
-                                param: i,
-                                offset,
-                                count: num_desc,
-                            });
+                        let count = r.num_descriptors;
+                        if r.range_type == RANGE_UAV && count != 0 {
+                            uav_tables.push(UavTableRange { param: i, offset, count });
                         }
-                        if num_desc != u32::MAX {
-                            running = offset.saturating_add(num_desc);
+                        if count != u32::MAX {
+                            running = offset.saturating_add(count);
                         }
                     }
                 }
                 1
             }
-            1 => rd_u32(rts0, data + 8)?,
+            PARAM_32BIT_CONSTANTS => rd_u32(rts0, data + 8)?,
             _ => 2,
         };
-        let location = if user + dwords <= limit {
+        let location = if dwords <= limit - user {
             let loc = RootLocation::UserSgpr(user);
             user += dwords;
             loc
         } else {
             let loc = RootLocation::Spill(spill);
-            spill += dwords;
+            spill = spill.checked_add(dwords)?;
             loc
         };
         params.push(RootSlot {
@@ -366,8 +350,6 @@ fn report_diagnostics(
         let owners = textures::owners_of(at, len);
         let gone = crate::vk::image::let_go_over(at, len);
         let blocks = crate::vk::memory::whose(at, len);
-        let slabs = crate::vk::directory::slabs_over(at, len);
-        let dir_blocks = crate::vk::directory::blocks_over(at, len);
         let range = format!("{at:#x}..={:#x}", at + (len - 1));
         if owners.is_none() {
             found.unchecked(Owner::Texture);
@@ -414,67 +396,6 @@ fn report_diagnostics(
                     %range,
                     %what,
                     "device fault: a part of our heaps was not looked at"
-                ),
-            }
-        }
-        for slab in &slabs {
-            match slab {
-                crate::vk::directory::SlabMatch::Live(slab) => found.overlap(index, fault::slab(slab.tag), State::Live, None),
-                crate::vk::directory::SlabMatch::Freed(slab) => found.overlap(index, fault::slab(slab.tag), State::Freed, None),
-                crate::vk::directory::SlabMatch::Skipped => found.unchecked(Owner::DirectorySlab),
-            }
-            match slab {
-                crate::vk::directory::SlabMatch::Live(slab) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %slab,
-                    "device fault: a live directory slab overlaps the possible fault range now"
-                ),
-                crate::vk::directory::SlabMatch::Freed(slab) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %slab,
-                    "device fault: a directory slab freed recently overlapped the possible fault range"
-                ),
-                crate::vk::directory::SlabMatch::Skipped => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    "device fault: the directory slab tracker is held by another thread, not looked at"
-                ),
-            }
-        }
-        for block in &dir_blocks {
-            match block {
-                crate::vk::directory::BlockMatch::Live(block) => found.overlap(index, fault::block(block.tag), State::Live, None),
-                crate::vk::directory::BlockMatch::DroppedPendingRetire(block) => {
-                    found.overlap(index, fault::block(block.tag), State::PendingRetire, None)
-                }
-                crate::vk::directory::BlockMatch::Retired(block) => found.overlap(index, fault::block(block.tag), State::Retired, None),
-                crate::vk::directory::BlockMatch::Skipped => found.unchecked(Owner::DirectoryBlock),
-            }
-            match block {
-                crate::vk::directory::BlockMatch::Live(block) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %block,
-                    "device fault: a live directory block overlaps the possible fault range now"
-                ),
-                crate::vk::directory::BlockMatch::DroppedPendingRetire(block) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %block,
-                    "device fault: a dropped directory block awaiting GPU retire overlaps the possible fault range"
-                ),
-                crate::vk::directory::BlockMatch::Retired(block) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %block,
-                    "device fault: a retired directory block overlapped the possible fault range"
-                ),
-                crate::vk::directory::BlockMatch::Skipped => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    "device fault: the directory block tracker is held by another thread, not looked at"
                 ),
             }
         }

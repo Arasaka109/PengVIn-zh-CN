@@ -12,22 +12,19 @@ use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cac_core::camera::{CameraConventions, CameraInput, CameraKeys, ViewPreset};
 use cac_core::models::{Kind, Level, Mechanism, ModelCatalog, Protagonist as ModelProtagonist};
-use cac_core::presenter::{CharacterBounds, Protagonist, Readout, StagePresenter, StudioArea};
-use cac_core::world::CameraMode;
 use cac_core::{Appearance, Environment, Gender, Piece, TryOnInput, TryOnStatus};
 
 use crate::backend::{Backend, Controls, HookState, View, WardrobeMode};
-use crate::camera_ui::{self, CameraAction, CameraWidget};
-use crate::environment::EntryRefusal;
 use crate::model_confirm::{self, ConfirmButton};
 use crate::model_browser::{AppearanceStateView, BrowserAction, BrowserKey, BrowserLayout, ModelBrowser, ModelBrowserView, PendingOp, Target as BrowserTarget};
+use crate::nav::Spots;
 use crate::studio_panel::{PanelAction, PanelKey, PanelLayout, StudioPanel, Target};
 use crate::target_select::{self as ts, Choice, Confirm, TargetAsk, TargetView};
 use crate::world_status::WorldStatusView;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::gfx::Gfx;
+use crate::page::{Env, Page, Pages, Pointer};
 use crate::icons::Icon;
 use crate::models::{self, Area, Model};
 use crate::text::{Text, Weight};
@@ -114,36 +111,25 @@ pub enum PadButton {
 
 /// The printed name of a controller button for the pad in use.
 pub fn pad_label(style: PadStyle, b: PadButton) -> &'static str {
-    match (style, b) {
-        (PadStyle::Xbox, PadButton::A) => "A",
-        (PadStyle::Xbox, PadButton::B) => "B",
-        (PadStyle::Xbox, PadButton::X) => "X",
-        (PadStyle::Xbox, PadButton::Y) => "Y",
-        (PadStyle::Xbox, PadButton::Lb) => "LB",
-        (PadStyle::Xbox, PadButton::Rb) => "RB",
-        (PadStyle::Xbox, PadButton::Lt) => "LT",
-        (PadStyle::Xbox, PadButton::Rt) => "RT",
-        (PadStyle::Xbox, PadButton::View) => "View",
-        (PadStyle::Xbox, PadButton::Menu) => "Menu",
-        (PadStyle::PlayStation, PadButton::A) => "Cross",
-        (PadStyle::PlayStation, PadButton::B) => "Circle",
-        (PadStyle::PlayStation, PadButton::X) => "Square",
-        (PadStyle::PlayStation, PadButton::Y) => "Triangle",
-        (PadStyle::PlayStation, PadButton::Lb) => "L1",
-        (PadStyle::PlayStation, PadButton::Rb) => "R1",
-        (PadStyle::PlayStation, PadButton::Lt) => "L2",
-        (PadStyle::PlayStation, PadButton::Rt) => "R2",
-        (PadStyle::PlayStation, PadButton::View) => "Create",
-        (PadStyle::PlayStation, PadButton::Menu) => "Options",
-        (PadStyle::Xbox, PadButton::Ls) => "LS",
-        (PadStyle::Xbox, PadButton::Rs) => "RS",
-        (PadStyle::PlayStation, PadButton::Ls) => "L3",
-        (PadStyle::PlayStation, PadButton::Rs) => "R3",
-        (_, PadButton::Up) => "Up",
-        (_, PadButton::Down) => "Down",
-        (_, PadButton::Left) => "Left",
-        (_, PadButton::Right) => "Right",
-    }
+    let (xbox, playstation) = match b {
+        PadButton::A => ("A", "Cross"),
+        PadButton::B => ("B", "Circle"),
+        PadButton::X => ("X", "Square"),
+        PadButton::Y => ("Y", "Triangle"),
+        PadButton::Lb => ("LB", "L1"),
+        PadButton::Rb => ("RB", "R1"),
+        PadButton::Lt => ("LT", "L2"),
+        PadButton::Rt => ("RT", "R2"),
+        PadButton::View => ("View", "Create"),
+        PadButton::Menu => ("Menu", "Options"),
+        PadButton::Ls => ("LS", "L3"),
+        PadButton::Rs => ("RS", "R3"),
+        PadButton::Up => ("Up", "Up"),
+        PadButton::Down => ("Down", "Down"),
+        PadButton::Left => ("Left", "Left"),
+        PadButton::Right => ("Right", "Right"),
+    };
+    if style == PadStyle::Xbox { xbox } else { playstation }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,7 +178,6 @@ pub enum Key {
 pub enum FocusTarget {
     Browser,
     Panel,
-    Camera,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -217,14 +202,6 @@ pub struct Input {
     pub middle_down: bool,
     /// Middle click (edge): resets the camera when the pointer is over the stage.
     pub middle_click: bool,
-    /// Keyboard camera keys held this frame (the host maps its keys; the arrow keys stay navigation). They only
-    /// act while the camera widget has the keyboard / pad focus.
-    pub cam_keys: CameraKeys,
-    /// Right stick, -1..1 (x right, y up) and trigger zoom -1..1 (positive zooms in). The host applies the dead
-    /// zone (`cac_input_pure::shape`); the stick acts whenever the camera is live, the trigger zoom only while
-    /// the camera widget has the focus (the triggers also step categories in the browser).
-    pub cam_stick: (f32, f32),
-    pub cam_trigger: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,21 +232,6 @@ pub enum LookAct {
     Export,
     /// List the shared character files as look cards (the host reads them, `take_import` then `add_shared`).
     Import,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Zone {
-    Search,
-    Chips,
-    Toggles,
-    Wear,
-    Grid,
-    /// The variation strip of the focused card (keyboard and pad): Left / Right choose a variation (it is tried on),
-    /// Up / Down change row (Up from the first row returns to the grid), A keeps it, B returns to the grid.
-    Variants,
-    /// The top bar's Undo / Redo / Reset / Save look (keyboard and pad): `zone_idx` indexes `geo.btns` (Save first, the
-    /// rightmost); Left / Right move along the bar, Down goes to the search, A presses.
-    TopBar,
 }
 
 static VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -307,18 +269,17 @@ pub enum Ctl {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
-    Ctl(Ctl),
-    /// "+N more" / "Show less" under Wearing now.
-    WearMore,
-    Strip,
-    ClearSearch,
-    GarmentDyeBtn,
-    NewLook,
     None,
-    Tab(usize),
+    Tab(Tab),
+    Btn(Btn),
+    Search,
+    GarmentDyeBtn,
     Chip(usize),
     Toggle(usize),
-    Search,
+    Wear(Piece),
+    /// "+N more" / "Show less" under Wearing now.
+    WearMore,
+    ClearSearch,
     Card(usize),
     /// A variation chip on a card: (result index, variation index).
     CardChip(usize, usize),
@@ -329,19 +290,17 @@ pub enum Hit {
     Style(usize),
     /// The "Zones" colour picker button inside the open Variations/Styles strip (gamepad + mouse).
     StripZones,
-    /// The category row's scroll buttons: -1 back, +1 on.
-    ChipScroll(i8),
-    Wear(Piece),
-    Btn(Btn),
+    Strip,
+    Ctl(Ctl),
     Look(usize),
-    LookBtn(LookAct),
     Panel,
-    /// A camera widget button (only while the studio is active).
-    Cam(CameraAction),
+    Studio(Target),
     /// Anywhere inside the open studio panel: it wins over the camera widget, the stage drag and everything else.
     StudioPanel,
+    Browser(BrowserTarget),
     /// Anywhere inside the open model browser (it covers the same dock as the studio panel and wins over everything behind).
     ModelBrowser,
+    Confirm(ConfirmButton),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,10 +341,6 @@ pub struct Geo {
     pub swatches: Vec<(usize, Rect)>,
     pub looks: Vec<Rect>,
     pub look_btns: Vec<(LookAct, Rect)>,
-    pub chips_total_w: f32,
-    /// The category row's scroll buttons (owner 2026-12-10: always shown when the row is wider than the panel).
-    pub chip_prev: Option<Rect>,
-    pub chip_next: Option<Rect>,
     pub wear_more: Option<(usize, Rect)>,
     pub empty_btns: Vec<Rect>,
     /// The model the strip was laid out for (the strip may change model after layout, before drawing).
@@ -407,7 +362,7 @@ pub struct Geo {
     pub card_more: Vec<(usize, usize, Rect)>,
     /// Zone colourway picker buttons on visible Fur tab cards: (result index, button rect).
     pub card_zones: Vec<(usize, Rect)>,
-    pub ctl: Vec<(Ctl, Rect)>,
+    pub spots: Spots<Hit>,
 }
 
 pub struct App {
@@ -427,8 +382,6 @@ pub struct App {
     refused: std::collections::HashSet<u32>,
     pub(crate) in_look: bool,
     pub(crate) show_unnamed: bool,
-    /// The camera buttons under the character are drawn and hit (`CAMERA_WIDGET_SHOWN` by default: off).
-    pub camera_widget_shown: bool,
     host_worn: Option<HashSet<u32>>,
     /// Live worn `(item, pack)` pairs from the host (set via `set_host_worn_pairs`).
     host_pairs: Option<Vec<Piece>>,
@@ -455,8 +408,6 @@ pub struct App {
     random_dyes: (Vec<u32>, u64),
     /// The top bar button pressed last and when (`now`): drawn pressed in, then lit for a second (owner 12-17).
     pub(crate) btn_flash: Option<(Btn, u64)>,
-    /// Wear was used since the menu opened (Reset then also puts the player's starting outfit back).
-    pub wore_this_session: bool,
     /// Items the title dropped from every look they were tried in (host: `set_hidden_items`): their cards are hidden
     /// unless unnamed items are shown too (owner 12-10 run 11: "a lot of broken masks").
     hidden: std::collections::HashSet<u32>,
@@ -467,12 +418,12 @@ pub struct App {
     scroll_target: f32,
     /// The grid's scrollbar is being dragged: where in the thumb it was taken (canvas units from its top).
     sb_drag: Option<f32>,
-    pub(crate) chip_scroll: f32,
     /// The tab was just opened and has not been given its first chip yet (applied by `rebuild` once the chips exist).
     default_chip: bool,
     /// What the page screens last scrolled to follow: (focused control, selected look, tab).
-    page_follow: (Option<Ctl>, usize, Tab),
+    page_follow: (Hit, usize, Tab),
     pub(crate) focus: usize,
+    cursor: Hit,
     /// True once the user has moved pad focus in the current grid (prevents auto-previewing Card 0 on Wear open / tab switch).
     pad_grid_armed: bool,
     pub(crate) device: Device,
@@ -489,10 +440,6 @@ pub struct App {
     /// The wear style chosen per card (model index -> variant), for every variation that offers it
     /// (findings/CS-wear-styles.md). Cleared with the chosen variations.
     style_sel: HashMap<usize, u32>,
-    /// The pad's focus in the strip's Style row (a style index), None = on the variations.
-    pub(crate) style_focus: Option<usize>,
-    /// The pad's focus is on the strip's "Zones" button.
-    pub(crate) zones_focus: bool,
     /// Where the pointer was when the strip opened, closed or switched: until it moves, what lies under it is not tried
     /// on (the cards under a still pointer may have moved). Canvas pixels.
     hover_hold: Option<(f32, f32)>,
@@ -501,30 +448,10 @@ pub struct App {
     /// How far above its top the grid may rest (0 or less): a strip closing above a card at the top of the grid is
     /// absorbed here so the card stays put; the next wheel scroll or list change glides it back to 0.
     scroll_floor: f32,
-    /// The Body screen's sliders (`body_shape = on`; shown only while `body_panel::enabled()`).
-    pub(crate) body_sliders: crate::body_panel::BodyPanel,
-    /// The Skin tab's swatches and sliders (`skin_tone = on`; shown only while `body_panel::skin_enabled()`).
-    pub(crate) skin_sliders: crate::body_panel::BodyPanel,
+    pub(crate) pages: Pages,
     /// `capture_cache::state_key` the grid was last decided with (clothing without a capture is hidden).
     capture_seen: (usize, u64, u64),
-    /// The Face screen's sliders (`face_sculpt = on`; shown only while `face_panel::enabled()`).
-    pub(crate) face_sliders: crate::face_panel::FacePanel,
-    /// The Eyes screen: eye colour and the Eyes section's sliders.
-    pub(crate) eye_sliders: crate::face_panel::FacePanel,
-    /// The Hair tab's "Any colour" chip: colour wheel (`hair_colour = on`; findings/DY-hair-colour.md).
-    pub(crate) hair_colour: crate::hair_colour_panel::HairColourPanel,
-    pub(crate) garment_dye: crate::garment_dye_panel::GarmentDyePanel,
-    garment_dye_open: bool,
     last_clothing_item: Option<u32>,
-    pub(crate) grillz_color: crate::grillz_color_panel::GrillzColorPanel,
-    /// External add-on customizer panel (spectrum wheel + preset swatches + 3 sliders).
-    pub(crate) addon_panel: crate::addon_panel::AddonPanel,
-    /// The Fur tab's per-card zone colourway picker panel (findings/DX-colour-zones-live.md).
-    pub(crate) fur_colour: crate::fur_colour_panel::FurColourPanel,
-    /// The Animations screen (plays on the preview copy).
-    pub(crate) anims: crate::anims_panel::AnimsPanel,
-    /// The Settings tab (settings_panel).
-    pub(crate) settings: crate::settings_panel::SettingsPanel,
     /// The scroll the last drawn frame was laid out with (a glide moves `scroll` after layout, before the next input).
     scroll_drawn: f32,
     /// A card to keep where it is on screen across the next layout: (result index, its top before, design units).
@@ -553,8 +480,7 @@ pub struct App {
     cross_fit: HashSet<u32>,
     /// Wear was answered and nothing changed since: the top pill reads Worn.
     worn_mark: bool,
-    undo: Vec<Appearance>,
-    redo: Vec<Appearance>,
+    pub lead: LeadState,
     last_committed: Appearance,
     /// The committed look the result list was last built against: any change (a keep, take-off, undo, redo, reset,
     /// or the title's own) rebuilds the list (the "In this look" filter and the worn markers follow it).
@@ -563,13 +489,8 @@ pub struct App {
     /// changes, never over a choice made since.
     preselected_for: String,
     start: Appearance,
-    pub(crate) baseline: Option<Appearance>,
-    saved_host_baseline: Option<Vec<Piece>>,
-    pub saved: Vec<(String, Appearance)>,
     saved_dirty: Option<Gender>,
     applied_look: Option<Appearance>,
-    pub(crate) look_name: String,
-    pub(crate) look_sel: usize,
     pub(crate) note: Option<(String, Tone, u64)>,
     pub(crate) now: u64,
     anim: HashMap<u64, f32>,
@@ -581,15 +502,11 @@ pub struct App {
     last_page: Vec<Piece>,
     pub(crate) tooltip: Option<(String, f32, f32)>,
     peeking: bool,
-    pub(crate) zone: Zone,
-    pub(crate) zone_idx: usize,
-    reveal_chip: bool,
     pub(crate) confirm_delete: Option<usize>,
     pub ui_scale: f32,
     /// `ui_scale = auto` (the DLL's default): the scale follows the backbuffer (theme::auto_ui_scale), `ui_scale` unused.
     pub ui_scale_auto: bool,
     pub(crate) controls: Controls,
-    pub(crate) ctl_focus: Option<Ctl>,
     confirm_clear_until: u64,
     /// Drawing over the title: the centre stays transparent, no stand-in figure, and our own pointer is drawn.
     pub overlay: bool,
@@ -613,8 +530,6 @@ pub struct App {
     pack_failed: HashSet<u32>,
     /// The "Show unavailable" toggle (shown on a tab only while it holds such a card).
     pub(crate) show_unavailable: bool,
-    /// Recolourable parts per item (`set_item_parts`, the colour panel of the Fur tab).
-    item_parts: HashMap<u32, Vec<(String, [u8; 4])>>,
     /// The title's tint palettes for the Fur tab's zone colours (`set_fur_palettes`).
     fur_palettes: cac_core::fur_palette::PaletteTable,
     /// Per-lead zone colourways of Fur cards (findings/DX-colour-zones-live.md): the book, the lead the picker edits
@@ -638,25 +553,11 @@ pub struct App {
     worn_labels: std::collections::HashMap<u32, (String, String)>,
     pub(crate) mouse_px: Option<(f32, f32)>,
     // ---- camera (see the `impl App` block at the end of this file)
-    pub(crate) presenter: StagePresenter,
-    studio_active: bool,
-    /// The host's section camera is framing the preview (`set_section_cam`): the camera widget is live and drives it
-    /// (`take_section_cam_input`) in place of the presenter.
     section_cam: bool,
     /// Section camera input waiting for the host.
     section_out: SectionCamInput,
-    /// The view button last chosen for the section camera (lit in the widget); none after Reset or a new screen.
-    section_view: Option<ViewPreset>,
-    /// Milliseconds not yet consumed by a fixed camera step.
-    cam_acc: f32,
-    /// Drag and wheel deltas waiting for the next fixed step.
-    cam_pending: CameraInput,
-    /// A held zoom/orbit button and the time before which it stays held (so a click is a visible pulse).
-    cam_press: Option<(CameraAction, u64)>,
     drag_from: Option<(f32, f32)>,
     prev_down: bool,
-    /// (feet category, makeup category) the camera was last framed for.
-    cam_frame_key: (bool, bool),
     // ---- studio panel (see the studio panel block at the end of this file)
     panel: RefCell<StudioPanel>,
     panel_layout: RefCell<Option<PanelLayout>>,
@@ -666,24 +567,17 @@ pub struct App {
     panel_open: bool,
     focus_target: FocusTarget,
     panel_actions: Vec<PanelAction>,
-    reported_env: Environment,
-    camera_applied: bool,
-    cam_focus: Option<CameraAction>,
-    cam_key_hint: Option<String>,
+    studio_input: Option<cac_core::StudioSample>,
     // ---- model browser (see the model browser block at the end of this file)
     mbrowser: RefCell<ModelBrowser>,
     mb_layout: RefCell<Option<BrowserLayout>>,
     mb_open: bool,
     mb_actions: Vec<BrowserAction>,
-    mb_confirm: Option<ModelConfirm>,
-    /// The Wear confirm card, while shown: its focused button (`Apply` = Wear, `Keep` = Cancel).
-    pub(crate) wear_confirm: Option<ConfirmButton>,
+    prompts: Vec<(Prompt, ConfirmButton)>,
     /// The last Wear asked for had outfit changes (`unworn`) to put on.
     wear_outfit: bool,
     /// A confirmed Wear the host has not taken yet.
     wear_asked: bool,
-    /// The Wear card was opened by a close request (owner 12-12: ask Wear / Just exit on leaving with unworn changes).
-    wear_on_close: bool,
     /// The close request was answered: the host closes once it has taken any Wear ([`App::take_close`]).
     close_ready: bool,
     /// The look changed since the menu opened or since the last Wear (what a close asks about).
@@ -710,24 +604,31 @@ pub struct App {
     /// The choice last asked (lit in the selector until the host says otherwise).
     target_asked: Choice,
     target_asks: Vec<TargetAsk>,
-    /// The Create NPC / Play as NPC confirm card, while shown, with its focused button (`Apply` = yes).
-    target_confirm: Option<(Confirm, ConfirmButton)>,
     /// Each lead's own menu state (undo, redo, saved looks), kept while the other is edited.
-    lead_book: Vec<(Gender, LeadState)>,
+    lead_book: HashMap<Gender, LeadState>,
 }
 
 /// One lead's menu state while the other lead is edited (`App::set_edited_lead`).
 #[derive(Clone, Default)]
-struct LeadState {
-    undo: Vec<Appearance>,
-    redo: Vec<Appearance>,
+pub struct LeadState {
+    pub(crate) undo: Vec<Appearance>,
+    pub(crate) redo: Vec<Appearance>,
     committed: Option<Appearance>,
-    saved: Vec<(String, Appearance)>,
-    look_sel: usize,
-    look_name: String,
-    baseline: Option<Appearance>,
-    saved_host_baseline: Option<Vec<Piece>>,
-    wore_this_session: bool,
+    pub saved: Vec<(String, Appearance)>,
+    pub(crate) look_sel: usize,
+    pub(crate) look_name: String,
+    pub(crate) baseline: Option<Appearance>,
+    pub wore_this_session: bool,
+    host_baseline: Option<HashSet<Piece>>,
+}
+
+impl LeadState {
+    fn fit_looks(&mut self) {
+        self.look_sel = self.look_sel.min(self.saved.len().min(LOOKS_SHOWN).saturating_sub(1));
+        if self.look_name.trim().is_empty() || (self.baseline.is_none() && self.saved.iter().any(|(n, _)| *n == self.look_name)) {
+            self.look_name = next_look_name(&self.saved);
+        }
+    }
 }
 
 /// The card's plate: the garment's picture area across the top of the card (design units, inset `CARD_PLATE_INSET`).
@@ -830,17 +731,9 @@ fn style_pills(tx: &Text, labels: &[String], w: f32) -> (Vec<Rect>, f32) {
     (out, h)
 }
 
-/// The camera advances in steps of exactly this many milliseconds, whatever the frame rate.
-pub const CAM_STEP_MS: f32 = 16.0;
-/// The camera buttons under the character (owner 12-10, run 11: "camera controls seem to do nothing, just remove them
-/// from screen"): not drawn and not hit. Stick, triggers, drag on the stage and the wheel still move the camera.
-pub const CAMERA_WIDGET_SHOWN: bool = false; // the default of `App::camera_widget_shown` (tests turn it on)
-
 /// How far the pointer must move (canvas pixels) before what lies under it is tried on again after the grid moved
 /// under it (a strip opened, closed or switched, or the wheel scrolled).
 const HOVER_HOLD_PX: f32 = 4.0;
-const CAM_MAX_STEPS: u32 = 16;
-const CAM_PRESS_MIN_MS: u64 = 120;
 /// A mouse hover rests this long on a piece before its preview starts (owner 12-13).
 pub const HOVER_DWELL_MS: u64 = 300;
 
@@ -871,10 +764,6 @@ const ENTRY_MIN_W: f32 = 300.0;
 /// Rows on the locked Body and Face screens.
 pub(crate) const LOCKED_ROWS: usize = 8;
 
-pub fn sx(h: f32) -> f32 {
-    h / DESIGN_H
-}
-
 impl App {
     pub fn new(backend: Box<dyn Backend>, tx: Text, body: Gender) -> App {
         let view = backend.view();
@@ -884,6 +773,8 @@ impl App {
         let resets = models::reset_cards(&models, backend.catalog(), "Your character", false);
         models.extend(resets);
         let start = view.committed.clone();
+        let panel = StudioPanel::default();
+        let world = crate::studio_bridge::panel_status(None, panel.selected());
         App {
             backend,
             tx: Some(tx),
@@ -898,7 +789,6 @@ impl App {
             refused: std::collections::HashSet::new(),
             in_look: false,
             show_unnamed: false,
-            camera_widget_shown: CAMERA_WIDGET_SHOWN,
             host_worn: None,
             host_pairs: None,
             equipped_cache: RefCell::new(None),
@@ -911,7 +801,6 @@ impl App {
             model_revert: false,
             random_dyes: (Vec::new(), 0),
             btn_flash: None,
-            wore_this_session: false,
             hidden: std::collections::HashSet::new(),
             results: vec![],
             cats: vec![],
@@ -919,10 +808,10 @@ impl App {
             scroll: 0.0,
             scroll_target: 0.0,
             sb_drag: None,
-            chip_scroll: 0.0,
             default_chip: true,
-            page_follow: (None, 0, Tab::Character),
+            page_follow: (Hit::None, 0, Tab::Character),
             focus: 0,
+            cursor: Hit::Card(0),
             pad_grid_armed: false,
             device: Device::Mouse,
             wheel_cam: false,
@@ -934,25 +823,12 @@ impl App {
             variant_sel: HashMap::new(),
             pruned: HashMap::new(),
             style_sel: HashMap::new(),
-            style_focus: None,
-            zones_focus: false,
             hover_hold: Some((-1.0, -1.0)),
             last_pointer: None,
             scroll_floor: 0.0,
-            body_sliders: crate::body_panel::BodyPanel::new(),
-            skin_sliders: crate::body_panel::BodyPanel::skin(),
+            pages: Pages::new(),
             capture_seen: (0, 0, 0),
-            face_sliders: crate::face_panel::FacePanel::new(),
-            eye_sliders: crate::face_panel::FacePanel::eyes(),
-            hair_colour: crate::hair_colour_panel::HairColourPanel::new(),
-            garment_dye: crate::garment_dye_panel::GarmentDyePanel::new(),
-            garment_dye_open: false,
             last_clothing_item: None,
-            grillz_color: crate::grillz_color_panel::GrillzColorPanel::new(),
-            addon_panel: crate::addon_panel::AddonPanel::new(),
-            fur_colour: crate::fur_colour_panel::FurColourPanel::new(),
-            anims: crate::anims_panel::AnimsPanel::new(),
-            settings: crate::settings_panel::SettingsPanel::new(),
             scroll_drawn: 0.0,
             anchor: None,
             sent: None,
@@ -968,19 +844,13 @@ impl App {
             wear_all: false,
             cross_fit: HashSet::new(),
             worn_mark: false,
-            undo: vec![],
-            redo: vec![],
+            lead: LeadState { look_name: "Look 01".into(), ..LeadState::default() },
             last_committed: start.clone(),
             rebuilt_for: start.clone(),
             preselected_for: String::new(),
             start,
-            baseline: None,
-            saved_host_baseline: None,
-            saved: vec![],
             saved_dirty: None,
             applied_look: None,
-            look_name: "Look 01".into(),
-            look_sel: 0,
             note: None,
             now: 0,
             anim: HashMap::new(),
@@ -992,14 +862,10 @@ impl App {
             last_page: vec![],
             tooltip: None,
             peeking: false,
-            zone: Zone::Grid,
-            zone_idx: 0,
-            reveal_chip: false,
             confirm_delete: None,
             ui_scale: 1.0,
             ui_scale_auto: false,
             controls: backend_controls,
-            ctl_focus: None,
             confirm_clear_until: 0,
             overlay: false,
             system_cursor: false,
@@ -1012,7 +878,6 @@ impl App {
             pack_loading: HashSet::new(),
             pack_failed: HashSet::new(),
             show_unavailable: false,
-            item_parts: HashMap::new(),
             fur_palettes: Default::default(),
             colourways: Default::default(),
             colourway_lead: None,
@@ -1026,42 +891,25 @@ impl App {
             hover_dwell_ms: 0,
             worn_labels: std::collections::HashMap::new(),
             mouse_px: None,
-            presenter: {
-                let mut p = StagePresenter::new();
-                let who = if body == Gender::Female { Protagonist::Lucia } else { Protagonist::Jason };
-                p.set_character(who, who.key(), Some(Kind::Player));
-                p
-            },
-            studio_active: false,
             section_cam: false,
             section_out: SectionCamInput::default(),
-            section_view: None,
-            cam_acc: 0.0,
-            cam_pending: CameraInput::default(),
-            cam_press: None,
             drag_from: None,
             prev_down: false,
-            cam_frame_key: (false, false),
-            panel: RefCell::new(StudioPanel::new(None)),
+            panel: RefCell::new(panel),
             panel_layout: RefCell::new(None),
             base: RefCell::new(None),
-            world: WorldStatusView::closed(),
+            world,
             panel_open: false,
             focus_target: FocusTarget::Browser,
             panel_actions: vec![],
-            reported_env: StudioPanel::new(None).selected(),
-            camera_applied: false,
-            cam_focus: None,
-            cam_key_hint: None,
+            studio_input: None,
             mbrowser: RefCell::new(ModelBrowser::new(&ModelCatalog::new())),
             mb_layout: RefCell::new(None),
             mb_open: false,
             mb_actions: vec![],
-            mb_confirm: None,
-            wear_confirm: None,
+            prompts: Vec::new(),
             wear_outfit: false,
             wear_asked: false,
-            wear_on_close: false,
             close_ready: false,
             unworn: false,
             photo_spot_asked: false,
@@ -1078,8 +926,7 @@ impl App {
             target_view: TargetView::default(),
             target_asked: Choice::Me,
             target_asks: Vec::new(),
-            target_confirm: None,
-            lead_book: Vec::new(),
+            lead_book: HashMap::new(),
         }
     }
 
@@ -1127,28 +974,33 @@ impl App {
         }
     }
 
-    /// Canvas-pixel centre of a result card (for scripted drivers and tests).
-    pub fn card_pos(&self, idx: usize) -> Option<(f32, f32)> {
-        self.geo.cards.iter().find(|(i, _)| *i == idx).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
-    pub fn tab_pos(&self, t: Tab) -> (f32, f32) {
-        let i = TABS.iter().position(|x| x.0 == t).unwrap();
-        let r = self.geo.tabs[i];
+    fn px(&self, r: Rect) -> (f32, f32) {
         ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale)
     }
 
-    pub fn btn_pos(&self, b: Btn) -> Option<(f32, f32)> {
-        self.geo.btns.iter().find(|(x, _)| *x == b).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+    fn to_design(&self, p: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        p.map(|(x, y)| (x / self.scale, y / self.scale))
     }
 
-    pub fn chip_pos(&self, name: &str) -> Option<(f32, f32)> {
-        let i = if name == "All" { self.cats.len() } else { self.cats.iter().position(|c| c.0 == name)? };
-        self.geo.chips.iter().find(|(x, _)| *x == i).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+    pub fn pos(&self, h: Hit) -> Option<(f32, f32)> {
+        let rect = match h {
+            Hit::Browser(t) if self.mb_open && self.model_confirm_focus().is_none() => self.browser_spots().rect(t),
+            Hit::Studio(t) if self.panel_open => self.studio_spots().rect(t),
+            _ => self.geo.spots.rect(h),
+        };
+        rect.map(|r| self.px(r))
     }
 
-    pub fn swatch_pos(&self, v: usize) -> Option<(f32, f32)> {
-        self.geo.swatches.iter().find(|(x, _)| *x == v).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+    pub fn chip_named(&self, name: &str) -> Hit {
+        let i = if name == "All" { Some(self.cats.len()) } else { self.cats.iter().position(|c| c.0 == name) };
+        i.map_or(Hit::None, Hit::Chip)
+    }
+
+    pub fn cursor(&self) -> Hit {
+        match self.cursor {
+            Hit::Card(_) => Hit::Card(self.focus),
+            c => c,
+        }
     }
 
     /// The result index of the card whose variations are open.
@@ -1160,140 +1012,27 @@ impl App {
         self.geo.strip.is_some()
     }
 
-    pub fn toggle_pos(&self, i: usize) -> Option<(f32, f32)> {
-        self.geo.toggles.get(i).map(|r| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
-    pub fn wear_pos(&self, i: usize) -> Option<(f32, f32)> {
-        self.geo.wear.get(i).map(|(_, r)| ((r.right() - 24.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
     pub fn visible_card_count(&self) -> usize {
         self.geo.cards.len()
     }
 
-    /// Test hook: the Undo key as the interface would receive it.
-    pub fn undo_via_key_for_test(&mut self) {
-        self.do_undo();
-    }
-
-    pub fn look_btn_pos(&self, a: LookAct) -> Option<(f32, f32)> {
-        self.geo.look_btns.iter().find(|(x, _)| *x == a).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-    pub fn empty_btn_pos(&self) -> Option<(f32, f32)> {
-        self.geo.empty_btns.first().map(|r| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-    pub fn ctl_pos(&self, c: Ctl) -> Option<(f32, f32)> {
-        self.geo.ctl.iter().find(|(x, _)| *x == c).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-    pub fn ctl_focus_now(&self) -> Option<Ctl> {
-        self.ctl_focus
-    }
     /// Test hook: the layout last computed (design units).
     /// What the pointer is over now, and where (design units), for the host's click log (owner 12-10 run 12: mouse
     /// clicks on a chip and drags on the scrollbar did nothing in the title while the harness works).
     pub fn hit_debug(&self) -> String {
-        let m = self.mouse_px.map(|(x, y)| (x / self.scale, y / self.scale));
+        let m = self.to_design(self.mouse_px);
         format!("{:?} at {:?} scale {:.3} sb_drag {:?}", self.hit, m, self.scale, self.sb_drag)
     }
 
     pub fn geo(&self) -> &Geo {
         &self.geo
     }
-    /// Test hook: the scrolling viewport of the current screen (Character, Body, Face, Looks), if it scrolls.
-    pub fn page_view(&self) -> Option<Rect> {
-        matches!(self.tab, Tab::Character | Tab::Looks | Tab::Body | Tab::Skin | Tab::Face | Tab::Eyes).then(|| Self::page_view_of(self.geo.panel))
-    }
-    /// How far the current page screen is scrolled (design units).
-    pub fn page_scroll(&self) -> f32 {
-        self.scroll
-    }
     /// Test hook: the studio panel's layout as last drawn.
     pub fn studio_panel_layout(&self) -> Option<PanelLayout> {
         self.panel_layout.borrow().clone()
     }
-    /// Test hook: every labelled content block of the current screen, in the layout last computed.
-    pub fn page_rects(&self) -> Vec<(String, Rect)> {
-        let g = &self.geo;
-        let mut v: Vec<(String, Rect)> = Vec::new();
-        match self.tab {
-            Tab::Character => {
-                let l = self.char_layout(g.panel);
-                if let Some(b) = l.banner {
-                    v.push(("banner".into(), b));
-                }
-                v.push(("models".into(), l.models));
-                if let Some(s) = l.studio {
-                    v.push(("studio".into(), s));
-                }
-                v.push(("target_label".into(), Rect::new(g.panel.x + PAD, l.target_label - 4.0, g.panel.w - 2.0 * PAD, 28.0)));
-                for (i, r) in l.target.iter().enumerate() {
-                    v.push((format!("target{i}"), *r));
-                }
-                for (i, (a, r)) in ts::actions(self.target_asked, &self.target_view).iter().zip(l.target_actions.iter()).enumerate() {
-                    if a.is_some() {
-                        v.push((format!("target_action{i}"), *r));
-                    }
-                }
-                v.push(("target_note".into(), l.target_note));
-                v.push(("mod_row".into(), l.mod_row));
-                let iw = g.panel.w - 2.0 * PAD;
-                v.push(("look_label".into(), Rect::new(g.panel.x + PAD, l.look_label - 4.0, iw, 28.0)));
-                for (i, r) in l.looks.iter().enumerate() {
-                    v.push((format!("look{i}"), *r));
-                }
-                v.push(("ward_label".into(), Rect::new(g.panel.x + PAD, l.ward_label - 4.0, iw, 28.0)));
-                for (i, r) in l.ward.iter().enumerate() {
-                    v.push((format!("ward{i}"), *r));
-                }
-                v.push(("ward_desc".into(), l.ward_desc));
-                v.push(("commit".into(), l.commit));
-            }
-            Tab::Looks => {
-                let sp = self.page_panel();
-                let (card, b) = self.outfit_layout(sp);
-                // the saved-outfit card holds its own buttons: its text block and the buttons are the blocks
-                v.push(("outfit_text".into(), Rect::new(card.x, card.y, card.w, b[0].y - card.y - 4.0)));
-                for (n, r) in ["save", "put_on", "clear"].iter().zip(b.iter()) {
-                    v.push((n.to_string(), *r));
-                }
-                v.push(("saved_label".into(), Rect::new(sp.x + PAD, sp.y + 358.0, sp.w - 2.0 * PAD, 22.0)));
-                let (looks, btns, _) = self.looks_layout(sp);
-                for (i, r) in looks.iter().enumerate() {
-                    v.push((format!("saved{i}"), *r));
-                }
-                if self.saved.is_empty() {
-                    v.push(("empty_card".into(), Rect::new(sp.x + PAD, sp.y + 392.0, sp.w - 2.0 * PAD, 160.0)));
-                    v.push(("save_new".into(), btns[0]));
-                } else {
-                    for (n, r) in ["apply", "overwrite", "delete", "new"].iter().zip(btns.iter()) {
-                        v.push((n.to_string(), *r));
-                    }
-                }
-                v.push(("photo_spot".to_string(), btns[4]));
-            }
-            Tab::Face => {
-                v.push(("banner".into(), self.face_notice_rect(self.page_panel())));
-            }
-            Tab::Body => {
-                let (banner, rows, _) = self.locked_layout(self.page_panel());
-                v.push(("banner".into(), banner));
-                for (i, r) in rows.iter().enumerate() {
-                    v.push((format!("row{i}"), *r));
-                }
-            }
-            _ => {}
-        }
-        v
-    }
     pub fn controls_inside_panel(&self) -> bool {
-        self.geo.ctl.iter().all(|(_, r)| r.x >= self.geo.panel.x && r.right() <= self.geo.panel.right() && r.y >= self.geo.panel.y && r.bottom() <= self.geo.panel.bottom())
-    }
-    pub fn can_undo_now(&self) -> bool {
-        self.can_undo()
-    }
-    pub fn zone(&self) -> Zone {
-        self.zone
+        self.geo.spots.0.iter().filter(|(h, _)| matches!(h, Hit::Ctl(_))).all(|(_, r)| r.x >= self.geo.panel.x && r.right() <= self.geo.panel.right() && r.y >= self.geo.panel.y && r.bottom() <= self.geo.panel.bottom())
     }
     /// The tab highlighted on the rail and not opened yet.
     pub fn rail_pick(&self) -> Option<Tab> {
@@ -1318,8 +1057,6 @@ impl App {
     pub fn set_body(&mut self, body: Gender) {
         if self.body != body {
             self.body = body;
-            let who = if body == Gender::Female { Protagonist::Lucia } else { Protagonist::Jason };
-            self.presenter.set_character(who, who.key(), Some(Kind::Player));
             self.rebuild();
         }
     }
@@ -1328,7 +1065,7 @@ impl App {
         self.fits_body
     }
     pub fn look_selected(&self) -> usize {
-        self.look_sel
+        self.lead.look_sel
     }
     /// Swatches laid out in the open strip, and the strip's variations (all of them are laid out: it never pages).
     pub fn strip_counts(&self) -> (usize, usize) {
@@ -1365,11 +1102,7 @@ impl App {
         self.backend.send(TryOnInput::Interrupt(cac_core::Interrupt::MenuClosed));
         self.model_revert |= std::mem::take(&mut self.model_tried);
         self.unworn = false;
-        self.wear_on_close = false;
         self.close_ready = false;
-        if self.wear_confirm.is_some() {
-            self.wear_confirm = None;
-        }
         self.sent = None;
         self.pending_click = None;
         self.peeking = false;
@@ -1383,18 +1116,12 @@ impl App {
         }
         self.hit = Hit::None;
         self.mouse_px = None;
-        // a studio that closes does not come back with a half-answered model question
-        self.set_model_browser_open(false);
-        if self.target_confirm.take().is_some() {
+        if self.target_confirm_open().is_some() {
             self.note("Nothing created or switched: the menu closed.", Tone::Neutral);
         }
+        self.prompts.retain(|(p, _)| matches!(p, Prompt::Model(_)));
         self.target_asked = Choice::Me;
-        self.body_sliders.clear_drag();
-        self.face_sliders.clear_drag();
-        self.eye_sliders.release_preview();
-        self.hair_colour.clear_drag();
-        self.addon_panel.clear_drag();
-        self.fur_colour.close();
+        self.release_pages();
         cac_body_pure::haircol::ui_drop_trial();
         // the preview copy stops animating (the DLL also stops it when the copy goes)
         crate::anims_panel::apply(crate::anims_panel::Act::Stop);
@@ -1402,10 +1129,6 @@ impl App {
 
     pub fn status_view(&self) -> &View {
         &self.view
-    }
-
-    pub fn backend_mut(&mut self) -> &mut dyn Backend {
-        &mut *self.backend
     }
 
     // ---- model and piece helpers
@@ -1549,7 +1272,7 @@ impl App {
     pub fn look_chip(&self) -> (&'static str, Tone) {
         if self.worn_mark {
             ("Worn", Tone::Good)
-        } else if self.baseline.is_none() && !self.changed() {
+        } else if self.lead.baseline.is_none() && !self.changed() {
             ("Draft", Tone::Neutral)
         } else if self.changed() {
             ("Changed", Tone::Active)
@@ -1582,11 +1305,7 @@ impl App {
     /// General names for uncatalogued worn pieces (item, name, the catalog category of their slot), replacing the
     /// last set. Only these uncatalogued pieces get a chip.
     pub fn set_worn_labels(&mut self, labels: Vec<(u32, String, String)>) {
-        let map: HashMap<u32, (String, String)> = labels.into_iter().map(|(i, n, c)| (i, (n, c))).collect();
-        if self.worn_labels != map {
-            self.worn_labels = map;
-            self.dirty = true;
-        }
+        self.dirty |= set_if_changed(&mut self.worn_labels, labels.into_iter().map(|(i, n, c)| (i, (n, c))).collect());
     }
 
     /// A worn chip's name: the catalog's, the host's general one, or the item id.
@@ -1626,43 +1345,21 @@ impl App {
 
     /// Populates saved looks for `lead` (either the active lead or its stored `LeadState` slot) without marking dirty.
     pub fn set_saved_looks(&mut self, lead: Gender, looks: Vec<(String, Appearance)>) {
-        if lead == self.body {
-            self.saved = looks;
-            self.look_sel = self.look_sel.min(self.saved.len().min(LOOKS_SHOWN).saturating_sub(1));
+        let current = lead == self.body;
+        let st = if current { &mut self.lead } else { self.lead_book.entry(lead).or_default() };
+        st.saved = looks;
+        st.fit_looks();
+        if current {
             self.confirm_delete = None;
-            if self.look_name.trim().is_empty()
-                || (self.baseline.is_none() && self.saved.iter().any(|(n, _)| *n == self.look_name))
-            {
-                self.look_name = next_look_name(&self.saved);
-            }
             self.dirty = true;
-        } else {
-            let st = match self.lead_book.iter_mut().find(|(g, _)| *g == lead) {
-                Some((_, st)) => st,
-                None => {
-                    self.lead_book.push((lead, LeadState::default()));
-                    &mut self.lead_book.last_mut().unwrap().1
-                }
-            };
-            st.saved = looks;
-            st.look_sel = st.look_sel.min(st.saved.len().min(LOOKS_SHOWN).saturating_sub(1));
-            if st.look_name.trim().is_empty()
-                || (st.baseline.is_none() && st.saved.iter().any(|(n, _)| *n == st.look_name))
-            {
-                st.look_name = next_look_name(&st.saved);
-            }
         }
     }
 
     /// Returns the lead and full saved-looks list once after a save, delete or import so the host can persist it.
     pub fn take_saved_dirty(&mut self) -> Option<(Gender, Vec<(String, Appearance)>)> {
         let lead = self.saved_dirty.take()?;
-        let looks = if lead == self.body {
-            self.saved.clone()
-        } else {
-            self.lead_book.iter().find(|(g, _)| *g == lead).map(|(_, st)| st.saved.clone()).unwrap_or_default()
-        };
-        Some((lead, looks))
+        let st = if lead == self.body { Some(&self.lead) } else { self.lead_book.get(&lead) };
+        Some((lead, st.map_or_else(Vec::new, |st| st.saved.clone())))
     }
 
     /// Returns a saved look applied from the Looks tab once so the host can dress it on the preview character.
@@ -1672,15 +1369,12 @@ impl App {
 
     /// The played model is not a player rig: wardrobe cards are greyed with a note (`foreign_note`).
     pub fn set_foreign_model(&mut self, on: bool) {
-        if on != self.foreign_model {
-            self.foreign_model = on;
-            self.dirty = true;
-        }
+        self.dirty |= set_if_changed(&mut self.foreign_model, on);
     }
 
     /// A random hair colour on the copy (kept with Keep like any hair colour).
     fn random_hair_colour(&mut self) {
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let seed = time_seed();
         let rnd = |k: u64, n: u64| cac_core::wardrobe_reset::random_index(n as usize, seed ^ k).unwrap_or(0) as i32;
         // one of the title's hair colours (the hair panel's deck); a free colour only when the palette is not loaded
         let deck: Vec<[u8; 3]> = self.fur_palettes.hair_deck().into_iter().flat_map(|(_, v)| v).map(|s| s.mid).collect();
@@ -1704,12 +1398,11 @@ impl App {
                     && !self.random_outfit_tried.contains(&x.items[0])
             })
             .collect();
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        match cac_core::wardrobe_reset::random_index(pool.len(), seed).map(|i| pool[i]) {
+        match cac_core::wardrobe_reset::random_index(pool.len(), time_seed()).map(|i| pool[i]) {
             Some(m) => {
                 let p = self.piece_for(m, None);
                 self.random_outfit_tried.push(p.item);
-                self.request_commit(p, m);
+                self.request_commit(p, m, false);
             }
             None if self.random_outfit_tried.is_empty() => self.note("This character can't wear player clothing", Tone::Neutral),
             None => self.note("This character refused its outfits", Tone::Neutral),
@@ -1725,11 +1418,7 @@ impl App {
 
     /// The outfit cards (ids) whose look is the host's base now: they show as worn like item cards.
     pub fn set_host_outfits(&mut self, ids: Vec<u32>) {
-        let set: HashSet<u32> = ids.into_iter().collect();
-        if set != self.host_outfits {
-            self.host_outfits = set;
-            self.dirty = true;
-        }
+        self.dirty |= set_if_changed(&mut self.host_outfits, ids.into_iter().collect());
     }
 
     pub(crate) fn equipped_variant(&self, m: usize) -> Option<usize> {
@@ -1798,22 +1487,9 @@ impl App {
         })
     }
 
-    pub fn card_chip_pos(&self, idx: usize, v: usize) -> Option<(f32, f32)> {
-        self.geo.card_chips.iter().find(|(i, w, _)| *i == idx && *w == v).map(|(_, _, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
-    /// Canvas-pixel centre of the "Zones" button on result card `idx`, when laid out.
-    pub fn card_zones_pos(&self, idx: usize) -> Option<(f32, f32)> {
-        self.geo.card_zones.iter().find(|(i, _)| *i == idx).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
     /// Current canvas pixels per design unit (tests and scripted drivers).
     pub fn scale(&self) -> f32 {
         self.scale
-    }
-
-    pub fn zone_now(&self) -> Zone {
-        self.zone
     }
 
     pub fn search_focused(&self) -> bool {
@@ -1888,11 +1564,6 @@ impl App {
         Some((item, labels, self.current_style(m, item).unwrap_or(0)))
     }
 
-    /// Canvas-pixel centre of Style pill `k` in the open strip, when it is laid out.
-    pub fn style_pill_pos(&self, k: usize) -> Option<(f32, f32)> {
-        self.geo.styles.iter().find(|(i, _)| *i == k).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
     /// The piece of card `m`'s shown style-row item in style `k`.
     fn style_piece(&self, m: usize, k: usize) -> Option<Piece> {
         let item = self.style_row_item(m)?;
@@ -1907,7 +1578,7 @@ impl App {
         if let Some(v) = self.models[m].items.iter().position(|&i| i == p.item) {
             self.variant_sel.insert(m, v);
         }
-        self.request_commit_styled(p, m, true);
+        self.request_commit(p, m, true);
     }
 
     pub(crate) fn fits(&self, m: usize) -> bool {
@@ -1927,7 +1598,7 @@ impl App {
     /// The items the title refused for the loaded body (replaces the previous set; the grid rebuilds).
     pub fn set_refused(&mut self, items: impl IntoIterator<Item = u32>) {
         self.refused = items.into_iter().collect();
-        self.refresh();
+        self.dirty = true;
     }
 
     pub(crate) fn model_of_piece(&self, p: Piece) -> Option<usize> {
@@ -1989,9 +1660,12 @@ impl App {
         let set = self.equipped_items();
         // chips (owner 2026-12-10): counted on the tab as filtered (body, unnamed), before the look and search filters
         // so they hold still while typing; one with fewer than MIN_CHIP_CARDS cards is listed under "Other"
+        let listed = |i: usize, m: &models::Model| {
+            self.in_area(m, area) && !(self.fits_body && !self.fits(i)) && !(m.unnamed && !self.show_unnamed) && !self.is_hidden(m) && !self.unavailable_hidden(m)
+        };
         let mut chip_n: HashMap<String, usize> = HashMap::new();
         for (i, m) in self.models.iter().enumerate() {
-            if self.in_area(m, area) && !models::is_reset_card(m) && !(self.fits_body && !self.fits(i)) && !(m.unnamed && !self.show_unnamed) && !self.is_hidden(m) && !self.unavailable_hidden(m) {
+            if listed(i, m) && !models::is_reset_card(m) {
                 *chip_n.entry(models::area_chip(area, &m.category, &m.name)).or_default() += 1;
             }
         }
@@ -2003,7 +1677,7 @@ impl App {
         let mut per_cat: Vec<(usize, bool)> = Vec::new();
         let mut preselect: Vec<(usize, usize)> = Vec::new();
         for (i, m) in self.models.iter().enumerate() {
-            if !self.in_area(m, area) || (self.fits_body && !self.fits(i)) || (m.unnamed && !self.show_unnamed) || self.is_hidden(m) || self.unavailable_hidden(m) {
+            if !listed(i, m) {
                 continue;
             }
             // None / Default (Modmee ui2): the first two cards of their own chip, never under All, in a search or the look
@@ -2208,9 +1882,6 @@ impl App {
                 let pick = if area == Area::Hair { self.cats.iter().find(|c| c.0 == "Hairstyles") } else { None }.unwrap_or(&self.cats[0]);
                 self.category = Some(pick.0.clone());
                 self.focus = 0;
-                if self.cam_key() != self.cam_frame_key {
-                    self.frame_for_screen();
-                }
                 self.rebuild();
             }
         }
@@ -2218,36 +1889,19 @@ impl App {
 
     /// Fur items the title did not show on the edited body: their cards say so (never hidden).
     pub fn set_unshown_items(&mut self, items: Vec<u32>) {
-        let set: HashSet<u32> = items.into_iter().collect();
-        if set != self.unshown {
-            self.unshown = set;
-        }
+        self.unshown = items.into_iter().collect();
     }
 
     /// Items the title does not load by default (villain-wear-unavailable.tsv): hidden unless "Show unavailable" is on,
     /// never previewed (owner 12-11).
     pub fn set_unavailable(&mut self, items: impl IntoIterator<Item = u32>) {
-        let set: HashSet<u32> = items.into_iter().collect();
-        if set != self.unavailable {
-            self.unavailable = set;
-            self.refresh();
-        }
+        self.dirty |= set_if_changed(&mut self.unavailable, items.into_iter().collect());
     }
 
     /// Pack hold (findings/DW-pack-hold-build.md): items whose owner model's pack is loading (card reads "Loading...")
     /// and items whose owner pack was refused (card reads "Not loaded in this title").
     pub fn set_pack_state(&mut self, loading: impl IntoIterator<Item = u32>, failed: impl IntoIterator<Item = u32>) {
-        let (l, f): (HashSet<u32>, HashSet<u32>) = (loading.into_iter().collect(), failed.into_iter().collect());
-        if l != self.pack_loading || f != self.pack_failed {
-            self.pack_loading = l;
-            self.pack_failed = f;
-            self.refresh();
-        }
-    }
-
-    /// The item is one the title does not load (villain-wear-unavailable.tsv).
-    pub fn is_unavailable(&self, item: u32) -> bool {
-        self.unavailable.contains(&item)
+        self.dirty |= set_if_changed(&mut self.pack_loading, loading.into_iter().collect()) | set_if_changed(&mut self.pack_failed, failed.into_iter().collect());
     }
 
     /// Every variation of the card is unavailable.
@@ -2290,11 +1944,7 @@ impl App {
 
     /// The host's dropped items; cards whose every variation is dropped are hidden (shown with the unnamed toggle).
     pub fn set_hidden_items(&mut self, items: Vec<u32>) {
-        let set: std::collections::HashSet<u32> = items.into_iter().collect();
-        if set != self.hidden {
-            self.hidden = set;
-            self.refresh();
-        }
+        self.dirty |= set_if_changed(&mut self.hidden, items.into_iter().collect());
     }
 
     /// Variations the strip lays out, solids then patterns: a variation the title does not draw on this body, or
@@ -2323,23 +1973,14 @@ impl App {
         !self.hidden.is_empty() && m.items.iter().all(|x| self.hidden.contains(x))
     }
 
-    /// Host-driven changes (refused, hidden, unavailable, pack state, cross fit, fur): rebuild the grid where it stands.
-    /// The scroll and the open colour strip stay (a strip whose card left the results closes in `update`; the focus
-    /// is clamped by `rebuild`, the scroll after the layout).
-    fn refresh(&mut self) {
-        self.dirty = true;
-    }
-
     fn invalidate(&mut self) {
         self.dirty = true;
         self.scroll = 0.0;
         self.scroll_target = 0.0;
         self.scroll_floor = 0.0;
         self.strip_for = None;
-        self.zones_focus = false;
-        self.style_focus = None;
-        if self.zone == Zone::Variants {
-            self.zone = Zone::Grid;
+        if self.in_strip() {
+            self.cursor = Hit::Card(0);
         }
     }
 
@@ -2392,8 +2033,8 @@ impl App {
             }
         }
         // top bar buttons, right to left
-        let labels = [(Btn::Wear, "Wear"), (Btn::Save, "Save custom outfit"), (Btn::Reset, "Reset"), (Btn::Clean, "Clean"), (Btn::Redo, "Redo"), (Btn::Undo, "Undo"), (Btn::RandomCharacter, "Random character"), (Btn::RandomLook, "Random look")];
-        let mut widths: Vec<f32> = labels.iter().map(|(_, label)| tx.measure(label, Weight::Semibold, T_BODY) + 28.0 + 24.0 + 24.0).collect();
+        let btns = [Btn::Wear, Btn::Save, Btn::Reset, Btn::Clean, Btn::Redo, Btn::Undo, Btn::RandomCharacter, Btn::RandomLook];
+        let mut widths: Vec<f32> = btns.iter().map(|&b| tx.measure(Self::btn_label(b), Weight::Semibold, T_BODY) + 28.0 + 24.0 + 24.0).collect();
         // a narrow screen: the buttons that do not fit before the title block shrink to their icon, the random ones
         // first and Wear never (the tooltip names them)
         let avail = sw - PAD - RAIL_W;
@@ -2405,62 +2046,98 @@ impl App {
             widths[idx] = ICON_BTN_W;
         }
         let mut x = sx + sw - PAD;
-        for ((b, _), bw) in labels.iter().zip(widths) {
+        for (b, bw) in btns.into_iter().zip(widths) {
             x -= bw;
-            g.btns.push((*b, Rect::new(x, (TOP_BAR_H - 52.0) / 2.0, bw, 52.0)));
+            g.btns.push((b, Rect::new(x, (TOP_BAR_H - 52.0) / 2.0, bw, 52.0)));
             x -= 10.0;
         }
         if self.area().is_some() {
             self.geo_browser(tx, &mut g);
-            if self.reveal_chip {
-                self.reveal_chip = false;
-                let want = if self.zone == Zone::Chips { self.zone_idx } else { self.chip_index() };
-                if let Some((_, r)) = g.chips.iter().find(|(i, _)| *i == want).copied() {
-                    let (l, rr) = (g.chips_clip.x, g.chips_clip.right());
-                    let delta = if r.x < l { r.x - l - 8.0 } else if r.right() > rr { r.right() - rr + 8.0 } else { 0.0 };
-                    if delta != 0.0 {
-                        self.chip_scroll = (self.chip_scroll + delta).clamp(0.0, (g.chips_total_w - g.chips_clip.w).max(0.0));
-                        g = Geo { w, h, rail: g.rail, panel: g.panel, centre: g.centre, tabs: g.tabs, btns: g.btns, ..Geo::default() };
-                        self.geo_browser(tx, &mut g);
-                    }
-                }
-            }
-        } else if self.tab == Tab::Character {
+        } else {
             g.grid = Self::page_view_of(g.panel);
             g.content_h = self.page_content_h(g.panel);
+            self.geo_page(&mut g);
+        }
+        self.lay_spots(&mut g);
+        self.geo = g;
+    }
+
+    fn lay_spots(&self, g: &mut Geo) {
+        let page = std::mem::take(&mut g.spots);
+        let s = &mut g.spots;
+        let dock = Self::dock_of(g.centre, g.panel);
+        if self.prompt_covers_all() {
+            s.0.extend(Self::confirm_layout(g.w, g.h).spots().0.into_iter().map(|(b, r)| (Hit::Confirm(b), r)));
+            return;
+        }
+        if self.mb_open {
+            if self.model_confirm_focus().is_some() {
+                s.0.extend(model_confirm::layout(dock).spots().0.into_iter().map(|(b, r)| (Hit::Confirm(b), r)));
+            }
+            s.push(Hit::ModelBrowser, dock);
+        } else if self.panel_open {
+            s.push(Hit::StudioPanel, dock);
+        }
+        s.0.extend(g.btns.iter().rev().map(|&(b, r)| (Hit::Btn(b), r)));
+        s.0.extend(TABS.iter().zip(&g.tabs).map(|(t, &r)| (Hit::Tab(t.0), r)));
+        if self.area().is_some() {
+            let tall = |r: Rect| Rect::new(r.x, r.y - (56.0 - r.h).max(0.0) / 2.0, r.w, r.h.max(56.0));
+            if let Some(r) = g.garment_dye_btn {
+                s.push(Hit::GarmentDyeBtn, r);
+            }
+            s.push(Hit::Search, g.search);
+            let clip = tall(g.chips_clip);
+            s.0.extend(g.chips.iter().map(|&(i, r)| (Hit::Chip(i), Rect::new(r.x, r.y - 5.0, r.w, r.h + 10.0).intersect(&clip))));
+            s.0.extend(g.toggles.iter().enumerate().map(|(i, &r)| (Hit::Toggle(i), tall(r))));
+            s.0.extend(g.wear.iter().map(|&(p, r)| (Hit::Wear(p), r)));
+            if let Some((_, r)) = g.wear_more {
+                s.push(Hit::WearMore, r);
+            }
+            s.0.extend(g.empty_btns.iter().map(|&r| (Hit::ClearSearch, r)));
+            if self.page().is_some() {
+                s.push(Hit::Panel, g.grid);
+            } else {
+                s.0.extend(g.swatches.iter().map(|&(v, r)| (Hit::Swatch(v), r)));
+                s.0.extend(g.styles.iter().map(|&(k, r)| (Hit::Style(k), r)));
+                if let Some(r) = g.strip_zones {
+                    s.push(Hit::StripZones, r);
+                }
+                if let Some(r) = g.strip {
+                    s.push(Hit::Strip, r);
+                }
+                s.0.extend(g.card_zones.iter().map(|&(i, r)| (Hit::CardZones(i), r)));
+                s.0.extend(g.card_chips.iter().map(|&(i, v, r)| {
+                    let pad = (CARD_CHIP_STEP - r.w) / 2.0;
+                    (Hit::CardChip(i, v), Rect::new(r.x - pad, r.y - 8.0, r.w + 2.0 * pad, r.h + 16.0))
+                }));
+                s.0.extend(g.cards.iter().map(|&(i, r)| (Hit::Card(i), r)));
+            }
+        }
+        s.0.extend(page.0);
+        s.0.extend(g.looks.iter().enumerate().map(|(i, &r)| (Hit::Look(i), r)));
+        s.push(Hit::Panel, g.panel);
+    }
+
+    fn geo_page(&self, g: &mut Geo) {
+        if self.tab == Tab::Character {
             let l = self.char_layout(g.panel);
             // the target block sits right under Models: first in the list, so the first pad press lands under Models
             // and Up reaches it
-            for ((c, _), r) in ts::CHOICES.iter().zip(l.target.iter()) {
-                g.ctl.push((Ctl::Target(*c), *r));
-            }
-            for (a, r) in ts::actions(self.target_asked, &self.target_view).iter().zip(l.target_actions.iter()) {
-                if let Some(a) = a {
-                    g.ctl.push((Ctl::TargetAction(*a), *r));
-                }
-            }
-            g.ctl.push((Ctl::ModToggle, l.mod_row));
-            for (i, r) in l.looks.iter().enumerate() {
-                g.ctl.push((Ctl::LookPick(i), *r));
-            }
-            for (m, r) in [WardrobeMode::Off, WardrobeMode::Auto, WardrobeMode::On].into_iter().zip(l.ward.iter()) {
-                g.ctl.push((Ctl::Wardrobe(m), *r));
-            }
-            g.ctl.push((Ctl::Models, l.models));
-            if let Some(r) = l.studio {
-                g.ctl.push((Ctl::Studio, r));
-            }
+            let mut c: Vec<(Ctl, Rect)> = ts::CHOICES.iter().zip(l.target.iter()).map(|((c, _), r)| (Ctl::Target(*c), *r)).collect();
+            c.extend(ts::actions(self.target_asked, &self.target_view).iter().zip(l.target_actions.iter()).filter_map(|(a, r)| Some((Ctl::TargetAction((*a)?), *r))));
+            c.push((Ctl::ModToggle, l.mod_row));
+            c.extend(l.looks.iter().enumerate().map(|(i, r)| (Ctl::LookPick(i), *r)));
+            c.extend([WardrobeMode::Off, WardrobeMode::Auto, WardrobeMode::On].into_iter().zip(l.ward.iter()).map(|(m, r)| (Ctl::Wardrobe(m), *r)));
+            c.push((Ctl::Models, l.models));
+            c.extend(l.studio.map(|r| (Ctl::Studio, r)));
+            g.spots.0.extend(c.into_iter().map(|(c, r)| (Hit::Ctl(c), r)));
         } else if self.tab == Tab::Looks {
-            g.grid = Self::page_view_of(g.panel);
-            g.content_h = self.page_content_h(g.panel);
             let sp = self.page_panel();
             let (_, b) = self.outfit_layout(sp);
-            g.ctl.push((Ctl::SaveOutfit, b[0]));
-            g.ctl.push((Ctl::PutOn, b[1]));
-            g.ctl.push((Ctl::ClearOutfit, b[2]));
+            g.spots.0.extend([Ctl::SaveOutfit, Ctl::PutOn, Ctl::ClearOutfit].into_iter().zip(b).map(|(c, r)| (Hit::Ctl(c), r)));
             let (looks, btns, _) = self.looks_layout(sp);
             g.looks = looks;
-            if self.saved.is_empty() {
+            if self.lead.saved.is_empty() {
                 g.look_btns.push((LookAct::New, btns[0]));
             } else {
                 g.look_btns.push((LookAct::Apply, btns[0]));
@@ -2475,14 +2152,8 @@ impl App {
             let ex_w = ((iw - btns[4].w - 2.0 * gap) / 2.0).max(110.0);
             g.look_btns.push((LookAct::Export, Rect::new(btns[4].right() + gap, btns[4].y, ex_w, 56.0)));
             g.look_btns.push((LookAct::Import, Rect::new(btns[4].right() + gap + ex_w + gap, btns[4].y, ex_w, 56.0)));
-            for &(a, r) in &g.look_btns {
-                g.ctl.push((Ctl::LookBtn(a), r));
-            }
-        } else if self.tab == Tab::Body || self.tab == Tab::Skin || self.tab == Tab::Face || self.tab == Tab::Eyes || self.tab == Tab::Animations || self.tab == Tab::Settings {
-            g.grid = Self::page_view_of(g.panel);
-            g.content_h = self.page_content_h(g.panel);
+            g.spots.0.extend(g.look_btns.iter().map(|&(a, r)| (Hit::Ctl(Ctl::LookBtn(a)), r)));
         }
-        self.geo = g;
     }
 
     fn geo_browser(&self, tx: &Text, g: &mut Geo) {
@@ -2529,11 +2200,10 @@ impl App {
             i = j;
         }
         g.chips_clip = Rect::new(x0, y, iw, cy + CHIP_H - y);
-        g.chips_total_w = iw;
         y = cy + CHIP_H + 10.0;
         // toggles and count
         let mut tx0 = x0;
-        if Self::dye_tab(self.tab) && crate::garment_dye_panel::enabled() {
+        if Self::dye_tab(self.tab) && crate::tint_panel::dye_enabled() {
             let label = if self.garment_dye_shown() { "< Back" } else { "Garment Dye" };
             let bw = (tx.measure(label, Weight::Semibold, T_CAPTION + 2.0) + if self.garment_dye_shown() { 36.0 } else { 54.0 }).max(116.0);
             g.garment_dye_btn = Some(Rect::new(tx0, y, bw, 38.0));
@@ -2552,17 +2222,10 @@ impl App {
         let area = self.area().unwrap();
         // the edited character's own pieces: the host's record when it has one (owner 12-12: after Edit Jason the
         // chips still showed Lucia's Ribbon Tie Bikini Top, read from the menu's committed outfit)
-        let committed = self.view.committed.outfit.pieces();
-        let mut worn: Vec<Piece> = match &self.host_worn {
-            Some(h) => {
-                let mut v: Vec<Piece> = committed.iter().copied().filter(|p| h.contains(&p.item)).collect();
-                let mut extra: Vec<u32> = h.iter().copied().filter(|i| !committed.iter().any(|p| p.item == *i)).collect();
-                extra.sort_unstable();
-                v.extend(extra.into_iter().map(Piece::new));
-                v
-            }
-            None => committed.to_vec(),
-        };
+        let mut worn = self.worn_with_host();
+        if let Some(h) = &self.host_worn {
+            worn.retain(|p| h.contains(&p.item));
+        }
         // the edited character's pieces of this tab only (owner 12-12: tattoos showed on the Hair tab); fur on Fur
         // owner 12-13: every worn item is a removable chip; one no catalog lists (a story or Protagonist Swap look's
         // piece, read back from the host's copy) goes to Clothing under its id, never a head or body part (taking that
@@ -2694,7 +2357,7 @@ impl App {
                 }
             }
         }
-        if self.results.is_empty() && self.area().is_some() && !self.hair_colour_shown() && !self.garment_dye_shown() && !self.grillz_color_shown() && !self.fur_colour_shown() && self.addon_panel_shown().is_none() {
+        if self.results.is_empty() && self.area().is_some() && self.page().is_none() {
             let gy = g.grid.y + 150.0;
             g.empty_btns.push(Rect::new(x0 + iw / 2.0 - 170.0, gy, 340.0, 56.0));
         }
@@ -2873,11 +2536,11 @@ impl App {
     pub(crate) fn looks_layout(&self, sp: Rect) -> (Vec<Rect>, [Rect; 5], f32) {
         let x0 = sp.x + PAD;
         let iw = sp.w - 2.0 * PAD;
-        let n = self.saved.len().min(LOOKS_SHOWN);
+        let n = self.lead.saved.len().min(LOOKS_SHOWN);
         let looks: Vec<Rect> = (0..n).map(|i| Rect::new(x0, sp.y + 392.0 + i as f32 * 92.0, iw, 80.0)).collect();
         let gap = 10.0;
         let photo_w = (iw * 0.46).clamp(180.0, 300.0);
-        if self.saved.is_empty() {
+        if self.lead.saved.is_empty() {
             let new_y = sp.y + 392.0 + 160.0 + 16.0;
             let photo_y = new_y + 68.0;
             let new_r = Rect::new(x0, new_y, iw, 56.0);
@@ -2923,7 +2586,6 @@ impl App {
             // the Body sliders scroll inside their own widget
             Tab::Body if crate::body_panel::enabled() => 0.0,
             Tab::Body => self.locked_layout(self.page_panel()).2 + panel.y + PAD - top,
-            Tab::Skin | Tab::Face | Tab::Eyes => 0.0,
             _ => 0.0,
         }
     }
@@ -2941,136 +2603,29 @@ impl App {
     fn hit_test(&self, p: (f32, f32), scale: f32) -> Hit {
         let (x, y) = (p.0 / scale, p.1 / scale);
         let g = &self.geo;
-        // the open studio panel wins inside its rect
-        if self.panel_open && self.studio_panel_area().contains(x, y) {
-            return Hit::StudioPanel;
+        let seen = |h: Hit| match h {
+            Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones | Hit::Strip | Hit::CardZones(_) | Hit::CardChip(..) | Hit::Card(_) | Hit::Ctl(_) | Hit::Look(_) => g.grid.contains(x, y),
+            _ => true,
+        };
+        match g.spots.0.iter().find(|&&(h, r)| r.contains(x, y) && seen(h)).map_or(Hit::None, |s| s.0) {
+            Hit::ModelBrowser if self.model_confirm_focus().is_none() => self.browser_spots().at(x, y).map_or(Hit::ModelBrowser, Hit::Browser),
+            Hit::StudioPanel => self.studio_spots().at(x, y).map_or(Hit::StudioPanel, Hit::Studio),
+            h => h,
         }
-        // so does the open model browser (it uses the same dock; the two are never open together)
-        if self.mb_open && self.model_browser_area().contains(x, y) {
-            return Hit::ModelBrowser;
+    }
+
+    fn browser_spots(&self) -> Spots<BrowserTarget> {
+        let mut spots = self.mb_layout_now().spots(self.mbrowser.borrow().cursor());
+        spots.0.retain(|(t, _)| *t != BrowserTarget::Row);
+        spots
+    }
+
+    fn studio_spots(&self) -> Spots<Target> {
+        let dock = self.studio_panel_area();
+        match self.panel_layout.borrow().as_ref().filter(|l| l.area == dock) {
+            Some(l) => l.spots(),
+            None => self.panel.borrow().layout(None, &self.world, dock).spots(),
         }
-        for (b, r) in &g.btns {
-            if r.contains(x, y) {
-                return Hit::Btn(*b);
-            }
-        }
-        for (i, r) in g.tabs.iter().enumerate() {
-            if r.contains(x, y) {
-                return Hit::Tab(i);
-            }
-        }
-        // the camera widget is not drawn while the studio panel is open, so it is not hit either
-        if self.camera_widget_shown && self.cam_live() && !self.dock_open() {
-            if let Some(a) = camera_ui::layout(self.camera_area()).hit(&self.camera_widget(), x, y) {
-                return Hit::Cam(a);
-            }
-        }
-        if self.area().is_some() {
-            let tall = |r: &Rect| Rect::new(r.x, r.y - (56.0 - r.h).max(0.0) / 2.0, r.w, r.h.max(56.0));
-            if g.garment_dye_btn.is_some_and(|r| r.contains(x, y)) {
-                return Hit::GarmentDyeBtn;
-            }
-            if g.search.contains(x, y) {
-                return Hit::Search;
-            }
-            if g.chip_prev.is_some_and(|r| tall(&r).contains(x, y)) {
-                return Hit::ChipScroll(-1);
-            }
-            if g.chip_next.is_some_and(|r| tall(&r).contains(x, y)) {
-                return Hit::ChipScroll(1);
-            }
-            if tall(&g.chips_clip).contains(x, y) {
-                for (i, r) in &g.chips {
-                    if x >= r.x && x < r.right() && y >= r.y - 5.0 && y < r.bottom() + 5.0 {
-                        return Hit::Chip(*i);
-                    }
-                }
-            }
-            for (i, r) in g.toggles.iter().enumerate() {
-                if tall(r).contains(x, y) {
-                    return Hit::Toggle(i);
-                }
-            }
-            for (p, r) in &g.wear {
-                // owner 12-13: the whole chip: hovering it previews the look without the piece, a click takes it off
-                if r.contains(x, y) {
-                    return Hit::Wear(*p);
-                }
-            }
-            if g.wear_more.is_some_and(|(_, r)| r.contains(x, y)) {
-                return Hit::WearMore;
-            }
-            for r in &g.empty_btns {
-                if r.contains(x, y) {
-                    return Hit::ClearSearch;
-                }
-            }
-            if g.grid.contains(x, y) {
-                if self.fur_colour_shown() || self.hair_colour_shown() || self.garment_dye_shown() || self.grillz_color_shown() || self.addon_panel_shown().is_some() {
-                    return Hit::Panel;
-                }
-                // the strip lies in the grid (under its card's row), scrolled and clipped with it
-                for (v, r) in &g.swatches {
-                    if r.contains(x, y) {
-                        return Hit::Swatch(*v);
-                    }
-                }
-                for (k, r) in &g.styles {
-                    if r.contains(x, y) {
-                        return Hit::Style(*k);
-                    }
-                }
-                if g.strip_zones.is_some_and(|r| r.contains(x, y)) {
-                    return Hit::StripZones;
-                }
-                if g.strip.is_some_and(|r| r.contains(x, y)) {
-                    return Hit::Strip;
-                }
-                // the Fur tab's per-card "Zones" button wins over the card body
-                for (i, r) in &g.card_zones {
-                    if r.contains(x, y) {
-                        return Hit::CardZones(*i);
-                    }
-                }
-                // a chip's target is its whole pitch and a little taller than the chip
-                for (i, v, r) in &g.card_chips {
-                    let pad = (CARD_CHIP_STEP - r.w) / 2.0;
-                    if Rect::new(r.x - pad, r.y - 8.0, r.w + 2.0 * pad, r.h + 16.0).contains(x, y) {
-                        return Hit::CardChip(*i, *v);
-                    }
-                }
-                for (i, r) in &g.cards {
-                    if r.contains(x, y) {
-                        return Hit::Card(*i);
-                    }
-                }
-            }
-        } else if self.tab == Tab::Character || self.tab == Tab::Looks {
-            // only the part of a control inside the scrolling view can be hit
-            let seen = |r: &Rect| r.intersect(&g.grid).contains(x, y);
-            for (c, r) in &g.ctl {
-                if seen(r) {
-                    return Hit::Ctl(*c);
-                }
-            }
-            if self.tab == Tab::Character {
-                return if g.panel.contains(x, y) { Hit::Panel } else { Hit::None };
-            }
-            for (i, r) in g.looks.iter().enumerate() {
-                if seen(r) {
-                    return Hit::Look(i);
-                }
-            }
-            for (a, r) in &g.look_btns {
-                if seen(r) {
-                    return Hit::LookBtn(*a);
-                }
-            }
-        }
-        if g.panel.contains(x, y) {
-            return Hit::Panel;
-        }
-        Hit::None
     }
 
     // ---- frame
@@ -3117,10 +2672,8 @@ impl App {
         let ck = crate::capture_cache::state_key();
         if ck != self.capture_seen {
             self.capture_seen = ck;
-            self.refresh();
+            self.dirty = true;
         }
-        // the panel's own clock (the discard confirm's click guard); never wall time
-        self.panel.borrow_mut().advance(dt);
         self.backend.advance(dt);
         let prev_committed = self.view.committed.clone();
         self.view = self.backend.view();
@@ -3148,8 +2701,8 @@ impl App {
         }
         // undo bookkeeping: a committed look the interface did not set itself is a new undo step
         if self.view.committed != self.last_committed {
-            self.undo.push(std::mem::replace(&mut self.last_committed, self.view.committed.clone()));
-            self.redo.clear();
+            self.lead.undo.push(std::mem::replace(&mut self.last_committed, self.view.committed.clone()));
+            self.lead.redo.clear();
             self.dirty = true;
         }
         if self.view.committed != self.rebuilt_for {
@@ -3161,10 +2714,8 @@ impl App {
         if self.dirty {
             self.rebuild();
         }
-        let tx = self.tx.take().expect("text engine");
-        self.compute_geo(&tx, w, h);
+        self.relayout(w, h);
         self.clamp_scroll();
-        self.tx = Some(tx);
         self.mouse_px = input.mouse;
         // the hold ends with a real move (4 px), not a wobble, or when the pointer leaves
         if let Some(h) = self.hover_hold {
@@ -3176,12 +2727,7 @@ impl App {
                 self.hover_hold = None;
             }
         }
-        self.sync_selection();
-        self.hit = input.mouse.map(|p| self.hit_test(p, scale)).unwrap_or(Hit::None);
-        if self.wear_confirm.is_some() || self.target_confirm.is_some() {
-            // the confirm card covers everything: nothing behind it is hovered (no try-on starts under it)
-            self.hit = Hit::None;
-        }
+        self.hit = input.mouse.map_or(Hit::None, |p| self.hit_test(p, scale));
         let hovered = match self.hit {
             Hit::Wear(p) => Some(p.item),
             _ => None,
@@ -3190,57 +2736,63 @@ impl App {
             self.wear_hover = (hovered, true);
         }
         self.tooltip = None;
-        if let Hit::Ctl(Ctl::PutOn) = self.hit {
-            if self.controls.frame_work != crate::backend::FrameWork::On {
+        match self.hit {
+            Hit::Ctl(Ctl::PutOn) if self.controls.frame_work != crate::backend::FrameWork::On => {
                 self.tooltip = Some(("Needs the in-title thread test first".to_string(), (self.mouse_px.map_or(0.0, |p| p.0) / scale - 150.0).max(8.0), self.mouse_px.map_or(0.0, |p| p.1) / scale + 24.0));
             }
-        }
-        if let Hit::Tab(i) = self.hit {
             // the compact rail has no labels: name the tab beside it
-            if self.rail_compact() {
+            Hit::Tab(t) if self.rail_compact() => {
+                let i = TABS.iter().position(|x| x.0 == t).unwrap_or(0);
                 let r = self.geo.tabs[i];
                 self.tooltip = Some((Self::tab_label(TABS[i].0, TABS[i].1), r.right() + 12.0, r.y + (r.h - 36.0) / 2.0));
             }
+            Hit::Btn(b) => self.btn_tooltip(b),
+            _ => {}
         }
-        if let Hit::Btn(b) = self.hit {
-            let why = match b {
-                Btn::Undo if !self.can_undo() => Some("Nothing to undo"),
-                Btn::Redo if !self.can_redo() => Some("Nothing to redo"),
-                Btn::Reset if !self.can_reset() => Some("Nothing to reset"),
-                Btn::Save if !self.can_save() => Some(if self.host_worn.is_some() {
-                    "Nothing worn to save"
-                } else {
-                    match self.view.status {
-                        TryOnStatus::Faulted => "Saving is off after an error",
-                        TryOnStatus::Idle => "Checking your character against your look",
-                        _ => "Finish or revert the try-on first",
-                    }
-                }),
-                _ => None,
-            };
-            if let Some(r) = self.geo.btns.iter().find(|(x, _)| *x == b).map(|x| x.1) {
-                // an icon-only button on a narrow screen is named by its tooltip
-                let t = why.or((r.w <= ICON_BTN_W + 0.5).then(|| Self::btn_label(b)));
-                if let Some(t) = t {
-                    self.tooltip = Some((t.to_string(), (r.right() - 300.0).max(8.0), r.bottom() + 8.0));
-                }
-            }
-        }
-        self.handle_input(input, w, h);
+        self.handle_input(input);
         // layout may have changed (scroll, category): lay out again so what is drawn matches what was hit
         if self.dirty {
             self.rebuild();
         }
-        let tx = self.tx.take().expect("text engine");
-        self.compute_geo(&tx, w, h);
+        self.relayout(w, h);
         self.clamp_scroll();
-        self.apply_anchor(&tx, w, h);
+        self.apply_anchor(w, h);
         self.scroll_drawn = self.scroll;
-        self.tx = Some(tx);
         self.follow_page_focus();
         self.step_try_on();
         self.animate(dt);
-        self.camera_tick(input, dt, scale);
+        self.camera_tick(input, scale);
+    }
+
+    fn relayout(&mut self, w: f32, h: f32) {
+        let tx = self.tx.take().expect("text engine");
+        self.compute_geo(&tx, w, h);
+        self.tx = Some(tx);
+    }
+
+    fn btn_tooltip(&mut self, b: Btn) {
+        let why = match b {
+            Btn::Undo if !self.can_undo() => Some("Nothing to undo"),
+            Btn::Redo if !self.can_redo() => Some("Nothing to redo"),
+            Btn::Reset if !self.can_reset() => Some("Nothing to reset"),
+            Btn::Save if !self.can_save() => Some(if self.host_worn.is_some() {
+                "Nothing worn to save"
+            } else {
+                match self.view.status {
+                    TryOnStatus::Faulted => "Saving is off after an error",
+                    TryOnStatus::Idle => "Checking your character against your look",
+                    _ => "Finish or revert the try-on first",
+                }
+            }),
+            _ => None,
+        };
+        if let Some(r) = self.geo.btns.iter().find(|(x, _)| *x == b).map(|x| x.1) {
+            // an icon-only button on a narrow screen is named by its tooltip
+            let t = why.or((r.w <= ICON_BTN_W + 0.5).then(|| Self::btn_label(b)));
+            if let Some(t) = t {
+                self.tooltip = Some((t.to_string(), (r.right() - 300.0).max(8.0), r.bottom() + 8.0));
+            }
+        }
     }
 
     /// Keyboard / pad focus on a page screen (Character, Looks) scrolls the focused control, or the selected saved
@@ -3249,28 +2801,21 @@ impl App {
         if !matches!(self.tab, Tab::Character | Tab::Looks) {
             return;
         }
-        let key = (self.ctl_focus, self.look_sel, self.tab);
+        let key = (self.cursor, self.lead.look_sel, self.tab);
         if key == self.page_follow {
             return;
         }
         self.page_follow = key;
         let g = &self.geo;
-        let rect = match self.ctl_focus {
-            Some(c) => g.ctl.iter().find(|(x, _)| *x == c).map(|x| x.1),
-            None if self.tab == Tab::Looks => g.looks.get(self.look_sel).copied(),
-            None => None,
+        let rect = match self.cursor {
+            Hit::Ctl(_) | Hit::Look(_) => g.spots.rect(self.cursor),
+            _ if self.tab == Tab::Looks => g.looks.get(self.lead.look_sel).copied(),
+            _ => None,
         };
         let Some(r) = rect else { return };
         // the rect in content coordinates (the scroll it was laid out with removed)
         let top = r.y + self.scroll - g.grid.y;
-        let bottom = top + r.h;
-        let margin = 8.0;
-        if top - margin < self.scroll_target {
-            self.scroll_target = top - margin;
-        } else if bottom + margin > self.scroll_target + g.grid.h {
-            self.scroll_target = bottom + margin - g.grid.h;
-        }
-        self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll());
+        self.scroll_into_view(top - 8.0, top + r.h + 8.0, 0.0);
     }
 
     fn animate(&mut self, dt: u32) {
@@ -3279,20 +2824,16 @@ impl App {
             Hit::Card(i) | Hit::CardChip(i, _) | Hit::CardZones(i) => Some(i as u64),
             _ => None,
         };
-        let focused = (self.device == Device::Pad && self.area().is_some()).then_some(self.focus as u64);
+        let focused = self.cursor_card().filter(|_| self.device == Device::Pad && self.area().is_some()).map(|i| i as u64);
         let want = hovered.or(focused);
         if let Some(id) = want {
             self.anim.entry(id).or_insert(0.0);
         }
-        let keys: Vec<u64> = self.anim.keys().copied().collect();
-        for id in keys {
+        self.anim.retain(|&id, v| {
             let target = if Some(id) == want { 1.0 } else { 0.0 };
-            let v = self.anim.get_mut(&id).unwrap();
             *v += (target - *v) * k;
-            if target == 0.0 && *v < 0.01 {
-                self.anim.remove(&id);
-            }
-        }
+            !(target == 0.0 && *v < 0.01)
+        });
         // smooth scroll
         self.scroll += (self.scroll_target - self.scroll) * (1.0 - (-(dt as f32) / 70.0).exp());
         if (self.scroll - self.scroll_target).abs() < 0.3 {
@@ -3304,7 +2845,7 @@ impl App {
         self.anim.get(&(idx as u64)).copied().unwrap_or(0.0)
     }
 
-    /// A grid that shrank under a host-driven rebuild (see `refresh`) must not leave the scroll past its end.
+    /// A grid that shrank under a host-driven rebuild must not leave the scroll past its end.
     fn clamp_scroll(&mut self) {
         let max = self.max_scroll().max(self.scroll_floor);
         if self.scroll > max {
@@ -3325,30 +2866,34 @@ impl App {
             return;
         }
         let row = self.focus / g.cols;
-        let style_r = self.style_focus.and_then(|k| g.styles.iter().find(|(i, _)| *i == k)).map(|x| x.1);
-        let (top, bottom) = match (self.zone, style_r.or_else(|| g.swatches.iter().find(|(v, _)| *v == self.zone_idx).map(|x| x.1)).map(|r| ((), r))) {
+        let strip_r = if self.in_strip() { g.spots.rect(self.cursor) } else { None };
+        let (top, bottom) = match strip_r {
             // a focused swatch (or style) in the strip: its own rect, in content coordinates
-            (Zone::Variants, Some((_, r))) => {
+            Some(r) => {
                 let t = r.y + self.scroll - g.grid.y;
                 (t - 8.0, t + r.h + 8.0)
             }
-            _ => {
+            None => {
                 let t = row as f32 * (g.card_h + 16.0) + if g.strip_row.is_some_and(|s| row > s) { g.strip_extra } else { 0.0 };
                 (t, t + g.card_h)
             }
         };
+        self.scroll_into_view(top, bottom, self.scroll_floor);
+    }
+
+    fn scroll_into_view(&mut self, top: f32, bottom: f32, floor: f32) {
         if top < self.scroll_target {
             self.scroll_target = top;
-        } else if bottom > self.scroll_target + g.grid.h {
-            self.scroll_target = bottom - g.grid.h;
+        } else if bottom > self.scroll_target + self.geo.grid.h {
+            self.scroll_target = bottom - self.geo.grid.h;
         }
-        self.scroll_target = self.scroll_target.clamp(self.scroll_floor, self.max_scroll());
+        self.scroll_target = self.scroll_target.clamp(floor, self.max_scroll());
     }
 
     fn set_look(&mut self, look: Appearance, push_undo: bool) {
         if push_undo {
-            self.undo.push(self.view.committed.clone());
-            self.redo.clear();
+            self.lead.undo.push(self.view.committed.clone());
+            self.lead.redo.clear();
         }
         self.last_committed = look.clone();
         self.backend.set_committed(look);
@@ -3376,9 +2921,7 @@ impl App {
     /// `Hit`; returns `None` for every other control (tabs, buttons, sliders, colour wheels,
     /// scrollbars, stage, confirm dialogs, reset cards) so those respond immediately on press.
     pub fn combinable_hit_at(&self, pos: Option<(f32, f32)>) -> Option<Hit> {
-        if self.wear_confirm.is_some()
-            || self.target_confirm.is_some()
-            || self.mb_confirm.is_some()
+        if !self.prompts.is_empty()
             || self.panel_open
             || self.mb_open
             || self.scale <= 0.0
@@ -3413,38 +2956,53 @@ impl App {
         let before = self.kept.len();
         self.device = Device::Mouse;
         self.search_focus = false;
-        match hit {
-            Hit::Card(i) => {
-                if let Some(&m) = self.results.get(i) {
-                    self.focus = i;
-                    let v = self.variant_of(m);
-                    let p = self.piece_for(m, Some(v));
-                    self.request_commit(p, m);
-                }
-            }
-            Hit::Swatch(v) => {
-                if let Some(m) = self.strip_for {
-                    let p = self.piece_for(m, Some(v));
-                    self.variant_sel.insert(m, v);
-                    self.request_commit(p, m);
-                }
-            }
+        self.keep_hit(hit);
+        self.kept.len() > before
+    }
+
+    fn keep_card(&mut self, i: usize) {
+        if let Some(&m) = self.results.get(i) {
+            self.focus = i;
+            let p = self.piece_for(m, None);
+            self.request_commit(p, m, false);
+        }
+    }
+
+    fn keep_hit(&mut self, hit: Hit) {
+        let (m, v) = match hit {
+            Hit::Card(i) => return self.keep_card(i),
+            Hit::Swatch(v) => (self.strip_for, v),
             Hit::CardChip(i, v) => {
-                if let Some(&m) = self.results.get(i) {
+                let m = self.results.get(i).copied();
+                if m.is_some() {
                     self.focus = i;
-                    let p = self.piece_for(m, Some(v));
-                    self.variant_sel.insert(m, v);
-                    self.request_commit(p, m);
                 }
+                (m, v)
             }
             Hit::Style(k) => {
                 if let Some(m) = self.strip_for {
                     self.commit_style(m, k);
                 }
+                return;
             }
-            _ => {}
+            _ => return,
+        };
+        if let Some(m) = m {
+            let p = self.piece_for(m, Some(v));
+            self.variant_sel.insert(m, v);
+            self.request_commit(p, m, false);
         }
-        self.kept.len() > before
+    }
+
+    fn flip_toggle(&mut self, i: usize) {
+        let t = match i {
+            0 => &mut self.fits_body,
+            1 => &mut self.in_look,
+            3 => &mut self.show_unavailable,
+            _ => &mut self.show_unnamed,
+        };
+        *t = !*t;
+        self.invalidate();
     }
 
     /// None / Default changes since the last call, each (items off, (item, variant) on): one base change on the host's
@@ -3498,7 +3056,7 @@ impl App {
             .copied()
             .filter(|&m| models::chip_of(&self.models[m].category, &self.models[m].name) == chip && self.random_pick_ok(m, &worn_ids))
             .collect();
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let seed = time_seed();
         let Some(m) = cac_core::wardrobe_reset::random_index(pool.len(), seed).map(|i| pool[i]) else {
             self.note(&format!("{chip}: nothing else to pick from"), Tone::Neutral);
             return;
@@ -3508,7 +3066,7 @@ impl App {
         let remove: Vec<Piece> = self
             .worn_with_host()
             .into_iter()
-            .filter(|w| self.models.iter().find(|x| !models::is_reset_card(x) && x.items.contains(&w.item)).is_some_and(|x| models::chip_of(&x.category, &x.name) == chip))
+            .filter(|w| self.chip_of_item(w.item).is_some_and(|c| c == chip))
             .collect();
         let name = self.models[m].name.clone();
         self.random_wait = Some((p.item, self.now + RANDOM_WAIT_MS));
@@ -3535,7 +3093,7 @@ impl App {
         let pick = |k: u64, n: usize| cac_core::wardrobe_reset::random_index(n, seed.rotate_left(k as u32)).unwrap_or(0) as f32;
         // a hue at a readable strength and brightness: uniform RGB came out near black often (owner 12-16: random
         // looks with all-black garments)
-        let rgb = dye_hsv(pick(7, 360), 0.20 + pick(23, 61) / 100.0, 0.45 + pick(41, 51) / 100.0);
+        let rgb = crate::spectrum_wheel::hsv_to_rgb(pick(7, 360), 0.20 + pick(23, 61) / 100.0, 0.45 + pick(41, 51) / 100.0);
         let item = g.pieces[i].item;
         g.selected = i;
         g.pieces[i].dyed_rgb = Some(rgb);
@@ -3543,7 +3101,7 @@ impl App {
         g.rev += 1;
         drop(g);
         self.random_dyes.0.retain(|&x| x != item);
-        self.garment_dye.reset_sync();
+        self.pages.dye.reset_sync();
     }
 
     /// A None / Default / Random change: the look changes at once, the host's copy gets it as one change, one Undo step.
@@ -3567,6 +3125,14 @@ impl App {
             worn.extend(extra.into_iter().map(Piece::new));
         }
         worn
+    }
+
+    fn card_of_item(&self, item: u32) -> Option<&Model> {
+        self.models.iter().find(|x| !models::is_reset_card(x) && x.items.contains(&item))
+    }
+
+    fn chip_of_item(&self, item: u32) -> Option<String> {
+        self.card_of_item(item).map(|x| models::chip_of(&x.category, &x.name))
     }
 
     /// A random variation of card `m` the title draws on this body (the lead when the card shows none).
@@ -3625,7 +3191,7 @@ impl App {
             "Masks",
         ];
         let worn_ids = self.equipped_items();
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let seed = time_seed();
         let mut add = Vec::new();
         let mut picked: Vec<&str> = Vec::new();
         for (g, cats) in GROUPS.iter().enumerate() {
@@ -3646,7 +3212,7 @@ impl App {
         let remove: Vec<Piece> = self
             .worn_with_host()
             .into_iter()
-            .filter(|p| self.models.iter().find(|x| !models::is_reset_card(x) && x.items.contains(&p.item)).is_some_and(|x| replaced(&x.category)))
+            .filter(|p| self.card_of_item(p.item).is_some_and(|x| replaced(&x.category)))
             .collect();
         let dyed: Vec<u32> = add.iter().filter(|p| !self.models.iter().any(|x| x.items.contains(&p.item) && models::area_of(&x.category) == Area::Hair)).map(|p| p.item).collect();
         let change = Change { remove, add };
@@ -3667,8 +3233,7 @@ impl App {
             return;
         }
         self.random_queued = false;
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        let Some(apply) = self.mbrowser.borrow_mut().select_random(seed) else {
+        let Some(apply) = self.mbrowser.borrow_mut().select_random(time_seed()) else {
             self.note("No other character to pick", Tone::Neutral);
             return;
         };
@@ -3681,19 +3246,16 @@ impl App {
         use cac_core::wardrobe_reset::{self as wr, Card};
         let Some((_, card)) = wr::decode(self.models[m].items[0]) else { return };
         let chip = models::chip_of(&self.models[m].category, &self.models[m].name);
-        let kind_of = |item: u32| {
-            self.models.iter().find(|x| !models::is_reset_card(x) && x.items.contains(&item)).map(|x| models::chip_of(&x.category, &x.name))
-        };
         let worn = self.worn_with_host();
         let change = match card {
             Card::Random => {
                 self.random_card(&chip);
                 return;
             }
-            Card::None => wr::none(&worn, kind_of, &chip),
+            Card::None => wr::none(&worn, |i| self.chip_of_item(i), &chip),
             Card::Default => {
                 let source = self.default_outfit.clone().unwrap_or_else(|| self.start.outfit.pieces().to_vec());
-                wr::default(&worn, &source, kind_of, &chip)
+                wr::default(&worn, &source, |i| self.chip_of_item(i), &chip)
             }
         };
         if change.is_empty() {
@@ -3764,10 +3326,10 @@ impl App {
         let mut n = 0;
         for (name, look) in looks {
             let name = format!("Shared: {name}");
-            if self.saved.len() >= MAX_LOOKS_PER_LEAD || self.saved.iter().any(|(s, l)| *s == name || *l == look) {
+            if self.lead.saved.len() >= MAX_LOOKS_PER_LEAD || self.lead.saved.iter().any(|(s, l)| *s == name || *l == look) {
                 continue;
             }
-            self.saved.push((name, look));
+            self.lead.saved.push((name, look));
             n += 1;
         }
         if n > 0 {
@@ -3783,35 +3345,45 @@ impl App {
 
     /// The Wear confirm card is shown (the host takes the preview off the copy while it is, so the copy wears the base).
     pub fn wear_confirm_open(&self) -> bool {
-        self.wear_confirm.is_some()
+        self.wear_confirm_focus().is_some()
     }
 
     /// The confirm card's focused button while shown (`Apply` = Wear).
     pub fn wear_confirm_focus(&self) -> Option<ConfirmButton> {
-        self.wear_confirm
+        self.prompt_focus(|p| matches!(p, Prompt::Wear { .. }))
+    }
+
+    fn ask(&mut self, prompt: Prompt) {
+        let focus = if matches!(prompt, Prompt::Wear { .. }) { ConfirmButton::Apply } else { ConfirmButton::Keep };
+        let layer = prompt.layer();
+        let card = (prompt, focus);
+        match self.prompts.binary_search_by_key(&layer, |(p, _)| p.layer()) {
+            Ok(i) => self.prompts[i] = card,
+            Err(i) => self.prompts.insert(i, card),
+        }
+    }
+
+    fn prompt_focus(&self, which: fn(&Prompt) -> bool) -> Option<ConfirmButton> {
+        self.prompts.iter().find(|(p, _)| which(p)).map(|p| p.1)
+    }
+
+    fn prompt_covers_all(&self) -> bool {
+        matches!(self.prompts.last(), Some((Prompt::Wear { .. } | Prompt::Target(_), _)))
     }
 
     /// Where the Wear confirm card lies (the middle of the canvas).
     pub(crate) fn wear_confirm_layout(&self) -> model_confirm::ConfirmLayout {
-        let (w, h) = (self.geo.w.max(1.0), self.geo.h.max(1.0));
+        Self::confirm_layout(self.geo.w, self.geo.h)
+    }
+
+    fn confirm_layout(w: f32, h: f32) -> model_confirm::ConfirmLayout {
+        let (w, h) = (w.max(1.0), h.max(1.0));
         let cw = (w - 48.0).clamp(40.0, 668.0);
         model_confirm::layout(Rect::new((w - cw) / 2.0, h * 0.22, cw, (h * 0.5).clamp(88.0, 368.0)))
     }
 
-    /// Canvas-pixel centre of a Wear confirm button (for scripted drivers and tests).
-    pub fn wear_confirm_pos(&self, b: ConfirmButton) -> Option<(f32, f32)> {
-        self.wear_confirm?;
-        let r = self.wear_confirm_layout().rect_of(b);
-        Some(((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
-    /// The Hair tab's "Any colour" chip is selected: the colour wheel stands where the cards would.
-    pub(crate) fn hair_colour_shown(&self) -> bool {
-        self.tab == Tab::Hair && self.category.as_deref() == Some(crate::hair_colour_panel::CHIP)
-    }
-
     pub(crate) fn garment_dye_shown(&self) -> bool {
-        Self::dye_tab(self.tab) && self.garment_dye_open && crate::garment_dye_panel::enabled()
+        Self::dye_tab(self.tab) && self.pages.dye.is_open() && crate::tint_panel::dye_enabled()
     }
 
     /// Tabs whose cards can be dyed: clothing and headwear (owner 12-17).
@@ -3835,11 +3407,7 @@ impl App {
                 }
             }
         }
-        self.garment_dye.set_target(target);
-    }
-
-    pub(crate) fn grillz_color_shown(&self) -> bool {
-        self.tab == Tab::Accessories && self.grillz_color.is_open()
+        self.pages.dye.set_target(target);
     }
 
     pub fn addon_panel_shown(&self) -> Option<usize> {
@@ -3860,21 +3428,21 @@ impl App {
 
     /// True while the Fur tab's zone colourway picker panel is open over the card grid.
     pub fn fur_colour_shown(&self) -> bool {
-        self.tab == Tab::Fur && self.fur_colour.open_item().is_some()
+        self.tab == Tab::Fur && self.pages.fur.open_item().is_some()
     }
 
     /// The item id open in the Fur zone colourway picker, if any.
     pub fn fur_colour_open_item(&self) -> Option<u32> {
-        self.fur_colour_shown().then(|| self.fur_colour.open_item()).flatten()
+        self.fur_colour_shown().then(|| self.pages.fur.open_item()).flatten()
     }
 
     pub fn fur_colour_panel(&self) -> &crate::fur_colour_panel::FurColourPanel {
-        &self.fur_colour
+        &self.pages.fur
     }
 
     /// True when the full-suit colour picker is toggled into Mask-only mode (signals overlay to frame the Face camera).
     pub fn fur_colour_mask_only(&self) -> bool {
-        self.fur_colour_shown() && self.fur_colour.suit_mask_only()
+        self.fur_colour_shown() && self.pages.fur.suit_mask_only()
     }
 
     /// The Fur item id whose zone colourway picker can open for result card `idx`.
@@ -3889,7 +3457,7 @@ impl App {
         if self.tab == Tab::Accessories {
             const RECOLORABLE_GRILLZ: [u32; 4] = [0x3B36_7C8F, 0x9CB0_EAB2, 0x5E8B_3D38, 0x11E6_C54D];
             return (model.category == "Grills"
-                && crate::grillz_color_panel::enabled()
+                && crate::tint_panel::grillz_enabled()
                 && RECOLORABLE_GRILLZ.contains(&model.items[0]))
                 .then(|| model.items[0]);
         }
@@ -3916,10 +3484,8 @@ impl App {
         let Some(item) = self.card_zone_item(idx) else { return false };
         let m = self.results[idx];
         let name = self.models[m].name.clone();
-        let initial_rgb = build_fur_picker_view(&self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, item, false)
-            .and_then(|pv| pv.zones.first().map(|z| z.rgb))
-            .unwrap_or([214, 96, 19]);
-        self.fur_colour.open(m, item, name, initial_rgb);
+        let initial_rgb = self.picker_start_rgb(item, false);
+        self.pages.fur.open(m, item, name, initial_rgb);
         self.focus = idx;
         self.strip_for = None;
         self.search_focus = false;
@@ -3929,28 +3495,29 @@ impl App {
 
     /// Closes the Fur zone colourway picker, returning to the Fur card grid.
     pub fn close_fur_colour_picker(&mut self) {
-        if self.fur_colour.open_item().is_some() {
-            self.fur_colour.close();
+        if self.pages.fur.open_item().is_some() {
+            self.pages.fur.close();
             self.dirty = true;
         }
     }
 
-    pub(crate) fn fur_picker_view(&self, item: u32) -> Option<crate::fur_colour_panel::PickerView<'_>> {
-        build_fur_picker_view(&self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, item, self.fur_colour.suit_mask_only())
+    fn picker_start_rgb(&self, item: u32, mask_only: bool) -> [u8; 3] {
+        crate::fur_colour_panel::picker_view(&self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, item, mask_only)
+            .and_then(|pv| pv.zones.first().map(|z| z.rgb))
+            .unwrap_or([214, 96, 19])
     }
 
     fn apply_fur_colour_action(&mut self, act: crate::fur_colour_panel::Action) {
         use crate::fur_colour_panel::Action;
+        use cac_core::mat_override::{editable, preset_of};
+        let mask_only = self.pages.fur.suit_mask_only();
         match act {
             Action::None => {}
             Action::Close => self.close_fur_colour_picker(),
             Action::ToggleMaskOnly => {
                 if let Some(item) = self.fur_colour_open_item() {
-                    let next = !self.fur_colour.suit_mask_only();
-                    let rgb = build_fur_picker_view(&self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, item, next)
-                        .and_then(|pv| pv.zones.first().map(|z| z.rgb))
-                        .unwrap_or([214, 96, 19]);
-                    self.fur_colour.toggle_suit_mask_only(rgb);
+                    let rgb = self.picker_start_rgb(item, !mask_only);
+                    self.pages.fur.toggle_suit_mask_only(rgb);
                     self.dirty = true;
                 }
             }
@@ -3971,29 +3538,14 @@ impl App {
                 }
             }
             Action::PickRow { item, zone, palette, row } => {
-                if let Some(preset) = cac_core::mat_override::preset_of(item).filter(|_| self.fur_colour.suit_mask_only()) {
-                    self.pick_zone_swatch(preset.mask, zone, palette, row);
-                } else {
-                    self.pick_zone_swatch(item, zone, palette, row);
-                }
+                let target = preset_of(item).filter(|_| mask_only).map_or(item, |p| p.mask);
+                self.pick_zone_swatch(target, zone, palette, row);
             }
             Action::PickColour { item, zone, rgb } => {
-                if cac_core::mat_override::editable(item) {
-                    if self.mat_overrides.set(item, zone, Some(rgb)) {
-                        self.mat_overrides_dirty = true;
-                        self.note("Mask RGB updated (painted eyes kept intact)", Tone::Neutral);
-                    }
-                } else if let Some(preset) = cac_core::mat_override::preset_of(item) {
-                    if self.fur_colour.suit_mask_only() {
-                        if cac_core::mat_override::editable(preset.mask) {
-                            if self.mat_overrides.set(preset.mask, zone, Some(rgb)) {
-                                self.mat_overrides_dirty = true;
-                                self.note("Mask RGB updated (painted eyes kept intact)", Tone::Neutral);
-                            }
-                        } else {
-                            self.pick_zone_colour(preset.mask, zone, rgb);
-                        }
-                    } else if let Some(lead) = self.colourway_lead {
+                let preset = preset_of(item).filter(|_| !editable(item));
+                let target = preset.filter(|_| mask_only).map_or(item, |p| p.mask);
+                if let Some(preset) = preset.filter(|_| !mask_only) {
+                    if let Some(lead) = self.colourway_lead {
                         if cac_core::mat_override::apply_suit_zone_rgb(
                             &self.fur_palettes,
                             &mut self.colourways,
@@ -4010,54 +3562,49 @@ impl App {
                     } else {
                         self.no_colourway_lead();
                     }
+                } else if editable(target) {
+                    if self.mat_overrides.set(target, zone, Some(rgb)) {
+                        self.mat_overrides_dirty = true;
+                        self.note("Mask RGB updated (painted eyes kept intact)", Tone::Neutral);
+                    }
                 } else {
-                    self.pick_zone_colour(item, zone, rgb);
+                    self.pick_zone_colour(target, zone, rgb);
                 }
             }
             Action::Reset { item } => {
-                if cac_core::mat_override::editable(item) {
-                    if self.mat_overrides.clear_item(item) {
-                        self.mat_overrides_dirty = true;
-                        self.note("Mask RGB reset to default", Tone::Neutral);
-                    }
-                } else if let Some(preset) = cac_core::mat_override::preset_of(item) {
-                    if self.fur_colour.suit_mask_only() {
-                        if cac_core::mat_override::editable(preset.mask) {
-                            if self.mat_overrides.clear_item(preset.mask) {
-                                self.mat_overrides_dirty = true;
-                                self.note("Mask RGB reset to default", Tone::Neutral);
-                            }
-                        } else if self.clear_colourway(preset.mask) {
-                            self.note("Mask zone colours reset", Tone::Neutral);
+                let preset = preset_of(item).filter(|_| !editable(item));
+                let target = preset.filter(|_| mask_only).map_or(item, |p| p.mask);
+                if let Some(preset) = preset.filter(|_| !mask_only) {
+                    let mut changed = self.mat_overrides.clear_item(preset.mask);
+                    if let Some(lead) = self.colourway_lead {
+                        if self.colourways.set(lead, preset.mask, None) {
+                            self.colourways_dirty = true;
+                            changed = true;
                         }
-                    } else {
-                        let mut changed = self.mat_overrides.clear_item(preset.mask);
-                        if let Some(lead) = self.colourway_lead {
-                            if self.colourways.set(lead, preset.mask, None) {
+                        for &zi in preset.zone_items {
+                            // Cat preset gloves (d33c31b3) default to blue vanilla; restore tan + black pads/claws (matching Cat paws a839d1ac) on Reset.
+                            let def = (preset.id == cac_core::mat_override::PRESET_CAT && zi == 0xd33c_31b3)
+                                .then_some(cac_core::colourway::Colourway { palette: 0x1a5e_6fbf, rows: [0xe9, 0x00, 0x00] });
+                            if self.colourways.set(lead, zi, def) {
                                 self.colourways_dirty = true;
                                 changed = true;
                             }
-                            for &zi in preset.zone_items {
-                                // Cat preset gloves (d33c31b3) default to blue vanilla; restore tan + black pads/claws (matching Cat paws a839d1ac) on Reset.
-                                let def = (preset.id == cac_core::mat_override::PRESET_CAT && zi == 0xd33c_31b3)
-                                    .then_some(cac_core::colourway::Colourway { palette: 0x1a5e_6fbf, rows: [0xe9, 0x00, 0x00] });
-                                if self.colourways.set(lead, zi, def) {
-                                    self.colourways_dirty = true;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if changed {
-                            self.mat_overrides_dirty = true;
-                            self.note(&format!("{} reset to default", preset.name), Tone::Neutral);
                         }
                     }
-                } else if self.clear_colourway(item) {
-                    if let Some(lead) = self.colourway_lead {
-                        self.note(
-                            &format!("Zone colours reset for {}", if lead == cac_core::colourway::Lead::Jason { "Jason" } else { "Lucia" }),
-                            Tone::Neutral,
-                        );
+                    if changed {
+                        self.mat_overrides_dirty = true;
+                        self.note(&format!("{} reset to default", preset.name), Tone::Neutral);
+                    }
+                } else if editable(target) {
+                    if self.mat_overrides.clear_item(target) {
+                        self.mat_overrides_dirty = true;
+                        self.note("Mask RGB reset to default", Tone::Neutral);
+                    }
+                } else if self.clear_colourway(target) {
+                    if target != item {
+                        self.note("Mask zone colours reset", Tone::Neutral);
+                    } else if let Some(lead) = self.colourway_lead {
+                        self.note(&format!("Zone colours reset for {}", lead_name(lead)), Tone::Neutral);
                     }
                 }
             }
@@ -4065,18 +3612,14 @@ impl App {
     }
 
     /// Wear: asks first (the player's outfit changes). The card opens with Wear focused, so A wears and B cancels.
-    fn do_wear(&mut self) {
-        if self.wear_confirm.is_none() {
-            self.wear_confirm = Some(ConfirmButton::Apply);
+    fn do_wear(&mut self, closing: bool) {
+        if !self.wear_confirm_open() {
+            self.ask(Prompt::Wear { closing });
             self.search_focus = false;
         }
     }
 
     fn answer_wear(&mut self, b: ConfirmButton) {
-        self.wear_confirm = None;
-        if std::mem::take(&mut self.wear_on_close) {
-            self.close_ready = true; // Wear or Just exit: either way the menu closes after
-        }
         if b == ConfirmButton::Apply {
             self.model_tried = false;
             self.wear_asked = true;
@@ -4100,37 +3643,46 @@ impl App {
         }
     }
 
-    /// This frame's input while the Wear card is shown: only the card hears it (A / Enter answer the focused button,
-    /// B / Esc / right click cancel, arrows and LB / RB move the focus, a click on a button answers it).
-    fn handle_wear_confirm_input(&mut self, input: &Input) {
+    /// This frame's input while the Wear or the target card is shown: only the card hears it (A / Enter answer the
+    /// focused button, B / Esc / right click cancel, arrows and LB / RB move the focus, a click on a button answers it).
+    fn handle_card_input(&mut self, input: &Input) {
         for k in &input.keys {
-            let Some(f) = self.wear_confirm else { return };
+            let Some((_, f)) = self.prompts.last_mut() else { return };
             match k {
                 Key::Left | Key::Right | Key::Up | Key::Down | Key::TabNext | Key::TabPrev => {
+                    *f = flip(*f);
                     self.device = Device::Pad;
-                    self.wear_confirm = Some(if f == ConfirmButton::Apply { ConfirmButton::Keep } else { ConfirmButton::Apply });
                 }
-                Key::Accept => self.answer_wear(f),
-                Key::Back if self.wear_on_close => self.cancel_close(),
-                Key::Back => self.answer_wear(ConfirmButton::Keep),
+                Key::Accept => {
+                    let f = *f;
+                    return self.answer_card(Some(f));
+                }
+                Key::Back => return self.answer_card(None),
                 _ => {}
             }
         }
-        if self.wear_confirm.is_none() {
+        if self.prompts.is_empty() {
             return;
         }
         if input.right_click {
-            if self.wear_on_close {
-                self.cancel_close();
-            } else {
-                self.answer_wear(ConfirmButton::Keep);
-            }
-        } else if input.click {
-            if let Some((x, y)) = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale)) {
-                if let Some(b) = model_confirm::hit(&self.wear_confirm_layout(), x, y) {
-                    self.answer_wear(b);
+            self.answer_card(None);
+        } else if let (true, Hit::Confirm(b)) = (input.click, self.hit) {
+            self.answer_card(Some(b));
+        }
+    }
+
+    fn answer_card(&mut self, button: Option<ConfirmButton>) {
+        let answer = button.unwrap_or(ConfirmButton::Keep);
+        match self.prompts.pop() {
+            Some((Prompt::Wear { closing }, _)) => {
+                if closing && button.is_none() {
+                    return;
                 }
+                self.close_ready |= closing;
+                self.answer_wear(answer);
             }
+            Some((Prompt::Target(target), _)) => self.answer_target(target, answer),
+            _ => unreachable!(),
         }
     }
 
@@ -4138,21 +3690,20 @@ impl App {
     /// close form (Wear / Just exit) and returns false; the host then closes on [`App::take_close`]. A second press
     /// while that card is up closes without wearing.
     pub fn request_close(&mut self) -> bool {
-        if self.wear_on_close {
-            self.wear_on_close = false;
-            self.wear_confirm = None;
+        if self.wear_card_for_close() {
+            self.prompts.pop();
             return true;
         }
-        if self.mb_confirm.is_some() {
+        if self.model_confirm_focus().is_some() {
             return false;
         }
-        let unworn = self.unworn || body_face_unworn();
-        if !unworn || self.wear_confirm.is_some() {
-            return !unworn || self.wear_confirm.is_none();
+        if !self.unworn && !body_face_unworn() {
+            return true;
         }
-        self.wear_on_close = true;
-        self.wear_confirm = Some(ConfirmButton::Apply);
-        self.search_focus = false;
+        if self.wear_confirm_open() {
+            return false;
+        }
+        self.do_wear(true);
         self.dirty = true;
         false
     }
@@ -4179,109 +3730,40 @@ impl App {
 
     /// Whether the open Wear card is the one a close asked for (its buttons read Wear / Just exit).
     pub fn wear_card_for_close(&self) -> bool {
-        self.wear_on_close
+        matches!(self.prompts.last(), Some((Prompt::Wear { closing: true }, _)))
     }
 
-    fn cancel_close(&mut self) {
-        self.wear_on_close = false;
-        self.wear_confirm = None;
-    }
-
-    fn do_undo(&mut self) {
-        if let Some(prev) = self.undo.pop() {
-            self.look_actions.push(Btn::Undo);
-            self.wear_state_reset();
-            self.redo.push(self.view.committed.clone());
-            self.last_committed = prev.clone();
-            self.backend.set_committed(prev);
-            self.variant_sel.clear();
-            self.style_sel.clear();
-            self.dirty = true;
-            // the look changed under the pointer: whatever it rests on is tried on again (a click there keeps it)
-            self.sent = None;
-        } else {
-            self.note("Nothing to undo", Tone::Neutral);
-        }
-    }
-
-    fn do_redo(&mut self) {
-        if let Some(next) = self.redo.pop() {
-            self.look_actions.push(Btn::Redo);
-            self.wear_state_reset();
-            self.undo.push(self.view.committed.clone());
-            self.last_committed = next.clone();
-            self.backend.set_committed(next);
-            self.variant_sel.clear();
-            self.style_sel.clear();
-            self.dirty = true;
-            // the look changed under the pointer: whatever it rests on is tried on again (a click there keeps it)
-            self.sent = None;
-        } else {
-            self.note("Nothing to redo", Tone::Neutral);
-        }
+    fn history(&mut self, redo: bool) {
+        let Some(look) = (if redo { self.lead.redo.pop() } else { self.lead.undo.pop() }) else {
+            return self.note(if redo { "Nothing to redo" } else { "Nothing to undo" }, Tone::Neutral);
+        };
+        self.look_actions.push(if redo { Btn::Redo } else { Btn::Undo });
+        self.wear_state_reset();
+        let now = self.view.committed.clone();
+        if redo { self.lead.undo.push(now) } else { self.lead.redo.push(now) }
+        self.set_look(look, false);
     }
 
     fn capture_live_appearance(&self) -> Option<Appearance> {
-        let pairs = self.host_pairs.as_ref()?;
-        let mut look = Appearance::new();
-        look.outfit = cac_core::Outfit::from_pieces(pairs.iter().copied());
-        {
-            let b = cac_body_pure::shared::lock();
-            if b.enabled {
-                if let Some(sz) = b.ov.size {
-                    look.set_body_size(sz);
-                }
-                for &(id, val) in &b.ov.ctl {
-                    look.set_slider(id, val);
-                }
-            }
-        }
-        {
-            let f = cac_body_pure::face::lock();
-            if f.enabled {
-                for (i, ctl) in cac_body_pure::face::FACE_CTLS.iter().enumerate() {
-                    let v = f.values.0[i];
-                    if v != 0.0 && v.is_finite() {
-                        look.face_sliders.push((ctl.key.to_string(), v));
-                    }
-                }
-            }
-        }
-        {
-            let e = cac_body_pure::eyes::lock();
-            if e.enabled {
-                look.eye_rgb = e.rgb;
-            }
-        }
-        {
-            let hc = cac_body_pure::haircol::lock();
-            if hc.enabled {
-                if let Some(spec) = hc.shown() {
-                    for line in cac_body_pure::haircol::to_lines(&spec).lines() {
-                        if let Some(rest) = line.strip_prefix("haircol ") {
-                            look.hair_col.push(rest.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(lead) = self.colourway_lead.or_else(|| cac_core::colourway::Lead::of_body(self.body)) {
-            look.colourways = self.colourways.of_lead(lead);
-        }
-        look.mat_overrides = self.mat_overrides.entries().collect();
-        Some(look)
+        Some(crate::backend::capture_appearance(
+            self.host_pairs.as_deref()?.iter().copied(),
+            cac_body_pure::haircol::HairShared::shown,
+            self.colourway_lead.or_else(|| cac_core::colourway::Lead::of_body(self.body)),
+            &self.colourways,
+            &self.mat_overrides,
+        ))
     }
 
-    fn capture_save_target(&mut self) -> Option<(Appearance, bool)> {
+    fn capture_save_target(&mut self) -> Option<Appearance> {
         if let Some(look) = self.capture_live_appearance() {
             if look.outfit.is_empty() {
                 self.note("Nothing worn to save", Tone::Warn);
                 return None;
             }
-            return Some((look, true));
+            return Some(look);
         }
         match self.backend.try_save() {
-            Ok(look) => Some((look, false)),
+            Ok(look) => Some(look),
             Err(w) => {
                 let why = match w {
                     cac_core::SaveWait::NotReady => "Not yet: your character is being put back to your look",
@@ -4294,69 +3776,44 @@ impl App {
         }
     }
 
-    fn save_into_new_slot(&mut self, look: Appearance, hosted: bool, force_new: bool) {
+    fn save_into_new_slot(&mut self, look: Appearance, force_new: bool) {
         if !force_new {
-            if let Some(i) = self.saved.iter().position(|(n, l)| *n == self.look_name && *l == look) {
-                let name = self.saved[i].0.clone();
-                self.look_sel = i;
-                self.baseline = Some(look);
-                if hosted {
-                    self.saved_host_baseline = self.host_pairs.clone();
-                }
-                self.dirty = true;
+            if let Some(i) = self.lead.saved.iter().position(|(n, l)| *n == self.lead.look_name && *l == look) {
+                let name = self.lead.saved[i].0.clone();
+                self.lead.look_sel = i;
+                self.mark_saved(look);
                 self.note(&format!("Already saved as {name}"), Tone::Neutral);
                 return;
             }
         }
-        if self.saved.len() >= MAX_LOOKS_PER_LEAD {
+        if self.lead.saved.len() >= MAX_LOOKS_PER_LEAD {
             self.note(&format!("All {MAX_LOOKS_PER_LEAD} look slots are full — overwrite or delete one in Looks"), Tone::Warn);
             return;
         }
-        let name = if self.look_name.trim().is_empty() || self.saved.iter().any(|(n, _)| *n == self.look_name) {
-            next_look_name(&self.saved)
+        let name = if self.lead.look_name.trim().is_empty() || self.lead.saved.iter().any(|(n, _)| *n == self.lead.look_name) {
+            next_look_name(&self.lead.saved)
         } else {
-            self.look_name.clone()
+            self.lead.look_name.clone()
         };
-        self.saved.push((name.clone(), look.clone()));
-        self.look_name = name.clone();
-        self.look_sel = self.saved.len() - 1;
-        self.baseline = Some(look);
-        if hosted {
-            self.saved_host_baseline = self.host_pairs.clone();
-        }
+        self.lead.saved.push((name.clone(), look.clone()));
+        self.lead.look_name = name.clone();
+        self.lead.look_sel = self.lead.saved.len() - 1;
+        self.mark_saved(look);
         self.saved_dirty = Some(self.body);
+        self.note(&format!("Saved as {name} ({}/{MAX_LOOKS_PER_LEAD})", self.lead.saved.len()), Tone::Good);
+    }
+
+    fn mark_saved(&mut self, look: Appearance) {
+        if let Some(pairs) = &self.host_pairs {
+            self.lead.host_baseline = Some(pairs.iter().copied().collect());
+        }
+        self.lead.baseline = Some(look);
         self.dirty = true;
-        self.note(&format!("Saved as {name} ({}/{MAX_LOOKS_PER_LEAD})", self.saved.len()), Tone::Good);
     }
 
     fn do_save(&mut self) {
-        if let Some((look, hosted)) = self.capture_save_target() {
-            self.save_into_new_slot(look, hosted, false);
-        }
-    }
-
-    fn do_save_new(&mut self) {
-        if self.saved.len() >= MAX_LOOKS_PER_LEAD {
-            self.note(&format!("All {MAX_LOOKS_PER_LEAD} look slots are full — overwrite or delete one first"), Tone::Warn);
-            return;
-        }
-        if let Some((look, hosted)) = self.capture_save_target() {
-            self.save_into_new_slot(look, hosted, true);
-        }
-    }
-
-    fn do_overwrite_selected(&mut self) {
-        let Some((name, _)) = self.saved.get(self.look_sel).cloned() else { return };
-        if let Some((look, hosted)) = self.capture_save_target() {
-            self.saved[self.look_sel].1 = look.clone();
-            self.look_name = name.clone();
-            self.baseline = Some(look);
-            if hosted {
-                self.saved_host_baseline = self.host_pairs.clone();
-            }
-            self.saved_dirty = Some(self.body);
-            self.dirty = true;
-            self.note(&format!("Updated {name}"), Tone::Good);
+        if let Some(look) = self.capture_save_target() {
+            self.save_into_new_slot(look, false);
         }
     }
 
@@ -4372,11 +3829,6 @@ impl App {
             self.set_look(start, true);
         }
         self.note("Back to how you started", Tone::Neutral);
-    }
-
-    fn do_clean(&mut self) {
-        self.pending_clean = true;
-        self.note("Cleaned character", Tone::Good);
     }
 
     fn take_off(&mut self, p: Piece) {
@@ -4397,16 +3849,10 @@ impl App {
         self.set_look(look, true);
     }
 
-    fn handle_input(&mut self, input: &Input, w: f32, _h: f32) {
-        let _ = w;
-        // the Wear confirm card owns all input while shown (it is drawn over everything, the model browser too)
-        if self.wear_confirm.is_some() {
-            self.handle_wear_confirm_input(input);
-            return;
-        }
-        // the Create NPC / Play as NPC confirm card, the same way
-        if self.target_confirm.is_some() {
-            self.handle_target_confirm_input(input);
+    fn handle_input(&mut self, input: &Input) {
+        // the Wear and the Create NPC / Play as NPC confirm cards own all input while shown (drawn over everything)
+        if self.prompt_covers_all() {
+            self.handle_card_input(input);
             return;
         }
         // the open model browser owns the keys, text, wheel and pointer of this frame (the wardrobe behind it gets none)
@@ -4446,166 +3892,57 @@ impl App {
                 self.dirty = true;
                 continue;
             }
-            if let Some(t) = self.rail_pick {
-                match k {
-                    Key::Up | Key::Down => {
-                        self.rail_pick = Some(self.step_tab(t, if *k == Key::Down { 1 } else { -1 }));
-                        self.dirty = true;
-                        continue;
+            if let Some(t) = self.rail_pick.take() {
+                self.dirty = true;
+                if matches!(k, Key::Up | Key::Down | Key::Accept | Key::Back) {
+                    match k {
+                        Key::Accept => self.set_tab(t),
+                        Key::Back => {}
+                        _ => self.rail_pick = Some(self.step_tab(t, if *k == Key::Down { 1 } else { -1 })),
                     }
-                    Key::Accept => {
-                        self.rail_pick = None;
-                        self.set_tab(t);
-                        self.dirty = true;
-                        continue;
-                    }
-                    Key::Back => {
-                        self.rail_pick = None;
-                        self.dirty = true;
-                        continue;
-                    }
-                    _ => {
-                        self.rail_pick = None;
-                        self.dirty = true;
-                    }
+                    continue;
                 }
             }
             // Body sliders (pad / keyboard): the widget takes the direction keys and A on its screen
             // slider tabs (Body, Face, Eyes, Settings, Character): Up from the first row reaches the top bar (owner 12-16)
-            if self.area().is_none() && !self.panel_open && !self.search_focus {
-                if self.zone == Zone::TopBar && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Back) {
+            if self.area().is_none() {
+                if matches!(self.cursor, Hit::Btn(_)) && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Back) {
                     self.device = Device::Pad;
                     match k {
-                        Key::Left => self.zone_idx = (self.zone_idx + 1).min(self.geo.btns.len().saturating_sub(1)),
-                        Key::Right => self.zone_idx = self.zone_idx.saturating_sub(1),
-                        Key::Down | Key::Back => self.zone = Zone::Grid,
-                        Key::Accept => self.top_bar_press(),
-                        _ => {}
+                        Key::Accept => self.press(self.cursor, true),
+                        Key::Back => self.cursor = Hit::None,
+                        _ => self.nav(*k),
                     }
                     self.dirty = true;
                     continue;
                 }
                 let top = match self.tab {
-                    Tab::Body => self.body_sliders.at_top(),
-                    Tab::Skin => self.skin_sliders.at_top(),
-                    Tab::Face => self.face_sliders.at_top(),
-                    Tab::Eyes => self.eye_sliders.at_top(),
-                    Tab::Settings => self.settings.at_top(),
-                    // the Models / studio entries sit above the first control (the target block), so Up from that block reaches them first
-                    Tab::Character => self.ctl_focus.is_none_or(|c| matches!(c, Ctl::Models | Ctl::Studio)),
-                    _ => false,
+                    Tab::Character => matches!(self.cursor, Hit::None | Hit::Ctl(Ctl::Models | Ctl::Studio)),
+                    _ => self.tab_page().is_some_and(|p| self.pages.get(p).at_top()),
                 };
                 if *k == Key::Up && top {
                     self.device = Device::Pad;
-                    (self.zone, self.zone_idx) = (Zone::TopBar, 0);
+                    self.cursor = Hit::Btn(Btn::Wear);
                     self.dirty = true;
                     continue;
                 }
             }
-            if self.tab == Tab::Body && !self.panel_open && !self.search_focus && crate::body_panel::enabled() && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept) {
-                self.device = Device::Pad;
-                if self.body_sliders.key(self.geo.grid, *k) {
-                    self.dirty = true;
-                    continue;
-                }
-            }
-            if self.tab == Tab::Skin && !self.panel_open && !self.search_focus && crate::body_panel::skin_enabled() && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept) {
-                self.device = Device::Pad;
-                if self.skin_sliders.key(self.geo.grid, *k) {
-                    self.dirty = true;
-                    continue;
-                }
-            }
-            // Face sliders (pad / keyboard), as the Body sliders
-            if self.hair_colour_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::VarPrev | Key::VarNext) {
-                self.device = Device::Pad;
-                if self.hair_colour.key(*k) {
-                    self.dirty = true;
-                    continue;
-                }
-            }
-            if self.garment_dye_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::Back) {
-                self.device = Device::Pad;
-                if *k == Key::Back {
-                    self.garment_dye_open = false;
-                    self.dirty = true;
-                    continue;
-                }
-                if self.garment_dye.key(*k) {
-                    self.dirty = true;
-                    continue;
-                }
-            }
-            if self.grillz_color_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::Back) {
-                self.device = Device::Pad;
-                if self.grillz_color.key(*k) {
-                    self.dirty = true;
-                    continue;
-                }
-            }
-            if let Some(idx) = self.addon_panel_shown() {
-                if !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset) {
-                    self.device = Device::Pad;
-                    if self.addon_panel.key(idx, *k) {
-                        self.dirty = true;
-                        continue;
-                    }
-                }
-            }
-            // Fur zone colourway picker (pad / keyboard)
-            if let Some(item) = (!self.panel_open && !self.search_focus).then(|| self.fur_colour_open_item()).flatten() {
-                if matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Back | Key::Reset | Key::VarPrev | Key::VarNext | Key::CatPrev | Key::CatNext) {
-                    if !matches!(k, Key::Back) {
-                        self.device = Device::Pad;
-                    }
-                    let act = build_fur_picker_view(&self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, item, self.fur_colour.suit_mask_only())
-                        .and_then(|pv| self.fur_colour.key(self.geo.grid, &pv, *k));
-                    if let Some(act) = act {
-                        self.apply_fur_colour_action(act);
-                        self.dirty = true;
-                        continue;
-                    }
-                }
-            }
-            if self.tab == Tab::Face && !self.panel_open && !self.search_focus && crate::face_panel::enabled() && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept) {
-                self.device = Device::Pad;
-                if self.face_sliders.key(self.geo.grid, *k) {
-                    self.dirty = true;
-                    continue;
-                }
-            }
-            // Eyes: the colour works without the face sliders, so this tab takes the pad keys always
-            if self.tab == Tab::Eyes && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept) {
-                self.device = Device::Pad;
-                if self.eye_sliders.key(self.geo.grid, *k) {
-                    self.dirty = true;
-                    continue;
-                }
-            }
-            // Settings (pad / keyboard): Up / Down a row, Left / Right step, A flips a toggle
-            if self.tab == Tab::Settings && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept) {
-                self.device = Device::Pad;
-                if self.settings.key(self.geo.grid, *k) {
-                    self.dirty = true;
-                    continue;
-                }
-            }
-            // Animations (pad / keyboard): directions, A, Y favourite, X stop, B stops first while one plays
-            if self.tab == Tab::Animations && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Redo | Key::Undo | Key::Back | Key::CatPrev | Key::CatNext) {
-                if !matches!(k, Key::Back) {
+            if let Some(p) = self.page().filter(|p| !self.search_focus && self.pages.get(*p).takes(*k)) {
+                if self.pages.get(p).marks_pad(*k) {
                     self.device = Device::Pad;
                 }
-                if self.anims.key(self.geo.grid, *k) {
+                let view = self.geo.grid;
+                if self.with_page(p, |page, env| page.key(view, env, *k)) {
                     self.dirty = true;
                     continue;
                 }
             }
             match k {
                 Key::Search if self.area().is_some() => self.search_focus = true,
-                Key::Undo => self.do_undo(),
-                Key::Redo => self.do_redo(),
+                Key::Undo => self.history(false),
+                Key::Redo => self.history(true),
                 Key::Save => self.do_save(),
-                Key::Wear => self.do_wear(),
+                Key::Wear => self.do_wear(false),
                 Key::CatNext => self.step_category(1),
                 Key::CatPrev => self.step_category(-1),
                 Key::Back => self.back(),
@@ -4618,29 +3955,23 @@ impl App {
                 }
                 Key::Categories if self.area().is_some() => {
                     self.search_focus = false;
-                    if self.zone == Zone::Chips {
-                        self.zone = Zone::Grid;
-                    } else {
-                        self.zone = Zone::Chips;
-                        self.zone_idx = self.chip_index();
-                        self.reveal_chip_at(self.zone_idx);
-                    }
+                    self.cursor = if matches!(self.cursor, Hit::Chip(_)) { Hit::Card(0) } else { Hit::Chip(self.chip_index()) };
                 }
-                Key::Fits if self.area().is_some() => {
-                    self.fits_body = !self.fits_body;
-                    self.invalidate();
-                }
+                Key::Fits if self.area().is_some() => self.flip_toggle(0),
                 Key::Accept => {
                     if self.search_focus {
                         self.search_focus = false;
                     } else {
-                        self.accept_focus();
+                        let at = match self.cursor() {
+                            Hit::None if self.tab == Tab::Character => Hit::Ctl(Ctl::ModToggle),
+                            c => c,
+                        };
+                        self.press(at, true);
                     }
                 }
                 Key::Down if self.search_focus => {
                     self.search_focus = false;
-                    self.zone = Zone::Chips;
-                    self.zone_idx = self.chip_index();
+                    self.cursor = Hit::Chip(self.chip_index());
                 }
                 Key::Up | Key::Down | Key::Left | Key::Right if !self.search_focus => self.nav(*k),
                 Key::VarNext | Key::VarPrev => self.step_variant(if *k == Key::VarNext { 1 } else { -1 }),
@@ -4649,7 +3980,7 @@ impl App {
         }
         // compare
         let held = input.compare_held && !self.search_focus;
-        if held != self.compare_state() {
+        if held != self.peeking {
             self.backend.send(if held { TryOnInput::PeekDown } else { TryOnInput::PeekUp });
             self.peeking = held;
         }
@@ -4657,7 +3988,7 @@ impl App {
         if !input.mouse_down {
             self.sb_drag = None;
         }
-        if let (Some((_, py)), false) = (input.mouse.map(|(x, y)| (x / self.scale, y / self.scale)), self.panel_open) {
+        if let (Some((_, py)), false) = (self.to_design(input.mouse), self.panel_open) {
             let max = self.max_scroll();
             let g = &self.geo;
             let track = Rect::new(g.grid.right() + 6.0, g.grid.y, 12.0, g.grid.h);
@@ -4682,130 +4013,92 @@ impl App {
                 }
             }
         }
-        // Body sliders (body_shape = on): the widget takes the pointer on its screen, drag and wheel included
-        let mut body_used = false;
-        if self.tab == Tab::Body && !self.panel_open && crate::body_panel::enabled() {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.body_sliders.update(self.geo.grid, m, input.mouse_down, input.click, input.wheel);
-            self.dirty = true; // the DLL changes what the screen shows (own values, ready) between frames
-        }
-        if self.tab == Tab::Skin && !self.panel_open && crate::body_panel::skin_enabled() {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.skin_sliders.update(self.geo.grid, m, input.mouse_down, input.click, input.wheel);
-            self.dirty = true;
-        }
-        if self.hair_colour_shown() && !self.panel_open {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.hair_colour.update(self.geo.grid, &self.fur_palettes, m, input.mouse_down, input.click, input.wheel);
-        }
-        if self.garment_dye_shown() && !self.panel_open {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.garment_dye.update(self.geo.grid, m, input.mouse_down, input.click);
-            if body_used {
-                self.dirty = true;
-            }
-        }
-        if self.grillz_color_shown() && !self.panel_open {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.grillz_color.update(self.geo.grid, m, input.mouse_down, input.click);
-            if body_used {
-                self.dirty = true;
-            }
-        }
-        if let Some(idx) = self.addon_panel_shown() {
-            if !self.panel_open {
-                let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-                body_used = self.addon_panel.update(idx, self.geo.grid, m, input.mouse_down, input.click);
-                if body_used {
-                    self.dirty = true;
-                }
-            }
-        }
-        if let Some(item) = (!self.panel_open).then(|| self.fur_colour_open_item()).flatten() {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            if let Some((used, act)) = build_fur_picker_view(&self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, item, self.fur_colour.suit_mask_only())
-                .map(|pv| self.fur_colour.update(self.geo.grid, &pv, m, input.mouse_down, input.click, input.wheel))
-            {
-                body_used = used;
-                if act != crate::fur_colour_panel::Action::None {
-                    self.apply_fur_colour_action(act);
-                    self.dirty = true;
-                }
-            }
-        }
-        if self.tab == Tab::Face && !self.panel_open && crate::face_panel::enabled() {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.face_sliders.update(self.geo.grid, m, input.mouse_down, input.click, input.wheel);
-            self.dirty = true;
-        }
-        if self.tab == Tab::Eyes && !self.panel_open {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.eye_sliders.update(self.geo.grid, m, input.mouse_down, input.click, input.wheel);
-            self.dirty = true;
-        } else {
+        // a page widget takes the pointer on its screen, drag and wheel included
+        let page = self.page().filter(|_| !self.panel_open);
+        let (view, ptr) = (self.geo.grid, Pointer { mouse: self.to_design(input.mouse), down: input.mouse_down, click: input.click, wheel: input.wheel });
+        let (body_used, redraw) = page.map_or((false, false), |p| self.with_page(p, |page, env| page.pointer(view, env, ptr)));
+        self.dirty |= redraw;
+        if page != Some(Page::Eyes) {
             // off the Eyes page no swatch is hovered, and the pad's preview there is over
-            self.eye_sliders.release_preview();
-        }
-        if self.tab == Tab::Settings && !self.panel_open {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.settings.update(self.geo.grid, m, input.click, input.wheel);
-            self.dirty = true;
-        }
-        if self.tab == Tab::Animations && !self.panel_open {
-            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
-            body_used = self.anims.update(self.geo.grid, m, input.click, input.wheel);
-            self.dirty = true; // the DLL reports loading / playing between frames
+            self.pages.eyes.release_preview();
         }
         // wheel
+        let over_chips = matches!(self.hit, Hit::Chip(_)) || self.geo.chips_clip.contains(input.mouse.map_or(-1.0, |p| p.0 / self.scale), input.mouse.map_or(-1.0, |p| p.1 / self.scale));
         if body_used {
             // used by the Body sliders
-        } else if input.wheel != 0.0 && self.panel_open && matches!(self.hit, Hit::StudioPanel) {
+        } else if input.wheel != 0.0 && self.panel_open && matches!(self.hit, Hit::StudioPanel | Hit::Studio(_)) {
             self.panel.borrow_mut().scroll_by(input.wheel * 120.0);
-        } else if input.wheel != 0.0 && !self.panel_open && !self.over_live_stage(input.mouse) {
+        } else if input.wheel != 0.0 && !self.panel_open && !self.over_live_stage(input.mouse) && !over_chips {
             // (while the studio panel is open the wardrobe grid is hidden behind the dock and takes no wheel)
-            if matches!(self.hit, Hit::Chip(_)) || self.geo.chips_clip.contains(input.mouse.map_or(-1.0, |p| p.0 / self.scale), input.mouse.map_or(-1.0, |p| p.1 / self.scale)) {
-                let max = (self.geo.chips_total_w - self.geo.chips_clip.w).max(0.0);
-                self.chip_scroll = (self.chip_scroll + input.wheel * 120.0).clamp(0.0, max);
-            } else {
-                // the user scrolls: any slack above the top glides away
-                self.scroll_floor = 0.0;
-                self.scroll_target = (self.scroll_target + input.wheel * 120.0).clamp(0.0, self.max_scroll());
-                // cards slide under the still pointer: none of them is tried on until the pointer moves
-                if self.area().is_some() && self.hover_hold.is_none() {
-                    self.hold_hover();
-                }
+            // the user scrolls: any slack above the top glides away
+            self.scroll_floor = 0.0;
+            self.scroll_target = (self.scroll_target + input.wheel * 120.0).clamp(0.0, self.max_scroll());
+            // cards slide under the still pointer: none of them is tried on until the pointer moves
+            if self.area().is_some() && self.hover_hold.is_none() {
+                self.hold_hover();
             }
         }
         if input.right_click {
             if self.panel_open {
                 // the wardrobe behind the dock is hidden: a right click is the panel's Back, never `back()`, which
                 // would discard a try-on preview
-                self.panel_back();
+                self.set_focus_target(FocusTarget::Panel);
+                self.panel_key(PanelKey::Back);
             } else {
                 self.back();
             }
         }
         if input.click && !body_used {
-            if self.panel_open && matches!(self.hit, Hit::StudioPanel) {
-                self.search_focus = false;
-                self.panel_click(input.mouse);
-            } else {
-                if self.focus_target == FocusTarget::Panel {
-                    self.set_focus_target(FocusTarget::Browser);
-                }
-                self.click();
+            if !matches!(self.hit, Hit::StudioPanel | Hit::Studio(_)) && self.focus_target == FocusTarget::Panel {
+                self.set_focus_target(FocusTarget::Browser);
             }
+            self.press(self.hit, false);
         }
     }
 
-    fn compare_state(&self) -> bool {
-        self.peeking
+    pub(crate) fn page(&self) -> Option<Page> {
+        if let Some(p) = self.tab_page() {
+            return self.pages.get(p).live().then_some(p);
+        }
+        match self.tab {
+            Tab::Hair if self.category.as_deref() == Some(crate::hair_colour_panel::CHIP) => Some(Page::HairColour),
+            Tab::Accessories if self.pages.grillz.is_open() => Some(Page::Grillz),
+            _ if self.garment_dye_shown() => Some(Page::GarmentDye),
+            _ => self.addon_panel_shown().map(Page::Addon).or_else(|| self.fur_colour_open_item().map(Page::Fur)),
+        }
+    }
+
+    pub(crate) fn tab_page(&self) -> Option<Page> {
+        Some(match self.tab {
+            Tab::Body => Page::Body,
+            Tab::Skin => Page::Skin,
+            Tab::Face => Page::Face,
+            Tab::Eyes => Page::Eyes,
+            Tab::Settings => Page::Settings,
+            Tab::Animations => Page::Anims,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn page_env(&self, p: Page) -> Env<'_> {
+        Env::new(p, &self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, self.pages.fur.suit_mask_only())
+    }
+
+    fn with_page<R>(&mut self, p: Page, f: impl FnOnce(&mut dyn crate::page::Panel, &Env<'_>) -> R) -> R {
+        let r = {
+            let env = Env::new(p, &self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, self.pages.fur.suit_mask_only());
+            f(self.pages.get_mut(p), &env)
+        };
+        if let Some(a) = self.pages.fur.take_action() {
+            self.apply_fur_colour_action(a);
+        }
+        r
     }
 
     fn back(&mut self) {
         // B / Esc on the search box clears its text first (owner 2026-12-10: with no working Backspace a search
         // could not be undone from the pad), then leaves it
-        if (self.search_focus || (self.zone == Zone::Search && self.area().is_some())) && !self.search.is_empty() {
+        if (self.search_focus || (self.cursor == Hit::Search && self.area().is_some())) && !self.search.is_empty() {
             self.search.clear();
             self.invalidate();
             return;
@@ -4824,32 +4117,20 @@ impl App {
         // an open strip closes first (the trial stays: closing is not reverting)
         // owner 2026-12-10: B steps out one level at a time: the variation swatches, then up to the category bar
         // ("All", "Shirts" ...), then up to the top bar's Save look
-        if self.strip_for.is_some() && self.area().is_some() && matches!(self.zone, Zone::Grid | Zone::Variants) {
+        if self.strip_for.is_some() && self.area().is_some() && (self.in_strip() || matches!(self.cursor, Hit::Card(_))) {
             self.close_strip();
-            self.zone = Zone::Grid;
             return;
         }
-        if self.area().is_some() {
-            match self.zone {
-                Zone::Grid | Zone::Variants | Zone::Toggles | Zone::Wear | Zone::Search => {
-                    (self.zone, self.zone_idx) = (Zone::Chips, self.chip_index());
-                    self.reveal_chip_at(self.zone_idx);
-                    return;
-                }
-                Zone::Chips => {
-                    (self.zone, self.zone_idx) = (Zone::TopBar, 0);
-                    return;
-                }
-                Zone::TopBar => {}
-            }
+        if self.area().is_some() && !matches!(self.cursor, Hit::Btn(_)) {
+            self.cursor = if matches!(self.cursor, Hit::Chip(_)) { Hit::Btn(Btn::Wear) } else { Hit::Chip(self.chip_index()) };
+            return;
         }
-        if self.tab == Tab::Looks && self.ctl_focus.is_some() {
-            self.ctl_focus = None;
+        if self.tab == Tab::Looks && matches!(self.cursor, Hit::Ctl(_)) {
+            self.cursor = Hit::None;
             return;
         }
         if self.view.preview.is_some() || !matches!(self.view.status, TryOnStatus::Idle) {
             self.backend.send(TryOnInput::Discard);
-            self.pending_click = None;
         }
     }
 
@@ -4873,11 +4154,7 @@ impl App {
     /// The Fur tab's items (villain-wear-furry.tsv, sorted or not); empty = no Fur tab.
     /// Items wearable on both bodies through a live twin (`add_items`); the grid rebuilds when the set changes.
     pub fn set_cross_fit(&mut self, items: &[u32]) {
-        let set: HashSet<u32> = items.iter().copied().collect();
-        if set != self.cross_fit {
-            self.cross_fit = set;
-            self.refresh();
-        }
+        self.dirty |= set_if_changed(&mut self.cross_fit, items.iter().copied().collect());
     }
 
     pub fn set_fur(&mut self, items: Vec<u32>) {
@@ -4903,10 +4180,7 @@ impl App {
                 }
             }
         }
-        if set != self.fur {
-            self.fur = set;
-            self.refresh();
-        }
+        self.dirty |= set_if_changed(&mut self.fur, set);
     }
 
     /// The Fur tab's items.
@@ -4929,12 +4203,6 @@ impl App {
             let is_fur_preset = m.items.iter().any(|&i| cac_core::mat_override::preset_of(i).is_some());
             models::area_of(&m.category) == area && !is_fur_preset && (m.note.is_some() || models::is_outfit_category(&m.category) || !m.items.iter().any(|i| self.fur.contains(i)))
         }
-    }
-
-    /// Recolourable parts of a Fur item for the per-part colour panel (agent A's recolour engine fills them through
-    /// `set_item_parts`; an item with none shows no panel): (label, default RGBA) per part.
-    pub fn item_parts(&self, item: u32) -> &[(String, [u8; 4])] {
-        self.item_parts.get(&item).map_or(&[], |v| v.as_slice())
     }
 
     /// The title's tint palettes (villain-wear-fur-palette.tsv) for the zone colour picker: rows grouped by colour
@@ -4965,10 +4233,6 @@ impl App {
         }
     }
 
-    pub fn colourway_lead(&self) -> Option<cac_core::colourway::Lead> {
-        self.colourway_lead
-    }
-
     /// The zone picker of one Fur card: the colourway it starts from for the current lead and the swatch deck
     /// (`PaletteTable::deck`: garment palettes first, then `ped_tint_hair` by family). None for an item no palette
     /// lists or with no lead to colour.
@@ -4986,7 +4250,7 @@ impl App {
         if palette == start.palette {
             return self.pick_zone_row(item, zone, row);
         }
-        let Some(rgb) = self.fur_palettes.by_hash(palette).and_then(|p| p.rows.iter().find(|r| r.row == row)).map(|r| r.mid) else {
+        let Some(rgb) = self.fur_palettes.row(palette, row).map(|r| r.mid) else {
             return false;
         };
         self.pick_zone_colour(item, zone, rgb)
@@ -5024,7 +4288,7 @@ impl App {
         let changed = self.colourways.set(lead, item, Some(cw));
         if changed {
             self.colourways_dirty = true;
-            self.note(&format!("Zone colours set for {}", if lead == cac_core::colourway::Lead::Jason { "Jason" } else { "Lucia" }), Tone::Neutral);
+            self.note(&format!("Zone colours set for {}", lead_name(lead)), Tone::Neutral);
         }
         changed
     }
@@ -5076,24 +4340,13 @@ impl App {
             return Some([z0, z1, z2]);
         }
         let cw = self.colourway_of(item)?;
-        let pal = self.fur_palettes.by_hash(cw.palette);
-        let rgb = |z: usize| pal.and_then(|p| p.rows.iter().find(|r| r.row == cw.rows[z]).map(|s| s.mid)).unwrap_or([128, 128, 128]);
+        let rgb = |z: usize| self.fur_palettes.row(cw.palette, cw.rows[z]).map_or([128, 128, 128], |s| s.mid);
         Some([rgb(0), rgb(1), rgb(2)])
-    }
-
-    /// The host's (recolour engine's) parts of an item; an empty list removes them.
-    pub fn set_item_parts(&mut self, item: u32, parts: Vec<(String, [u8; 4])>) {
-        if parts.is_empty() {
-            self.item_parts.remove(&item);
-        } else {
-            self.item_parts.insert(item, parts);
-        }
     }
 
     /// Enables or disables the external add-on tab (default off: the tab never shows).
     pub fn set_addon(&mut self, on: bool) {
-        if self.addon_on != on {
-            self.addon_on = on;
+        if set_if_changed(&mut self.addon_on, on) {
             self.addon_changed();
         }
     }
@@ -5108,16 +4361,14 @@ impl App {
 
     /// The edited character's body for filtering add-on tab items; None = the edited lead's body.
     pub fn set_addon_body(&mut self, body: Option<Gender>) {
-        if self.addon_body != body {
-            self.addon_body = body;
+        if set_if_changed(&mut self.addon_body, body) {
             self.invalidate();
         }
     }
 
     /// The edited character's model key as the host read it (None = unknown: add-on tab stays hidden).
     pub fn set_addon_model(&mut self, model: Option<u64>) {
-        if self.addon_model != model {
-            self.addon_model = model;
+        if set_if_changed(&mut self.addon_model, model) {
             self.addon_changed();
         }
     }
@@ -5154,17 +4405,9 @@ impl App {
             if self.tab == Tab::Animations {
                 crate::anims_panel::apply(crate::anims_panel::Act::Stop); // leaving the tab stops the animation
             }
-            self.set_model_browser_open(false);
-            self.fur_colour.close();
-            self.garment_dye_open = false;
-            self.body_sliders.clear_drag();
-            self.skin_sliders.clear_drag();
-            self.face_sliders.clear_drag();
-            self.eye_sliders.release_preview();
-            self.hair_colour.clear_drag();
-            self.addon_panel.clear_drag();
+            self.release_pages();
+            self.pages.dye.set_open(false);
             self.pending_click = None;
-            self.ctl_focus = None;
             self.backend.send(TryOnInput::HoverEnd);
             self.sent = None;
             self.tab = t;
@@ -5172,18 +4415,18 @@ impl App {
             self.default_chip = true;
             self.search.clear();
             self.search_focus = false;
-            self.chip_scroll = 0.0;
             self.focus = 0;
             self.pad_grid_armed = false;
             self.hover_hold = self.mouse_px.or(Some((-1.0, -1.0)));
-            self.zone = Zone::Grid;
-            self.zone_idx = 0;
-            self.zones_focus = false;
-            self.style_focus = None;
+            self.cursor = if self.area().is_some() { Hit::Card(0) } else { Hit::None };
             self.wear_all = false;
             self.invalidate();
-            self.frame_for_screen();
         }
+    }
+
+    fn release_pages(&mut self) {
+        self.set_model_browser_open(false);
+        self.pages.leave();
     }
 
     fn step_category(&mut self, d: i32) {
@@ -5197,19 +4440,14 @@ impl App {
     }
 
     pub fn set_category(&mut self, c: Option<String>) {
-        self.reveal_chip = true;
         self.default_chip = false;
         if self.category != c {
-            self.fur_colour.close();
+            self.pages.fur.close();
             self.category = c;
             self.focus = 0;
             self.pad_grid_armed = false;
             self.hover_hold = self.mouse_px.or(Some((-1.0, -1.0)));
             self.invalidate();
-            // only a change of what the category shows (feet, makeup) reframes; other browsing leaves the camera alone
-            if self.cam_key() != self.cam_frame_key {
-                self.frame_for_screen();
-            }
         }
     }
 
@@ -5227,14 +4465,13 @@ impl App {
             Key::Down => (f + cols).min(n - 1),
             _ => f,
         };
-        self.device = Device::Pad;
         self.pad_grid_armed = true;
         self.scroll_to_focus();
     }
 
     fn step_variant(&mut self, d: i32) {
         // only on the card the focus shows: the grid or its strip (never a card hidden behind search, chips, filters)
-        if self.area().is_none() || self.search_focus || !matches!(self.zone, Zone::Grid | Zone::Variants) {
+        if self.area().is_none() || self.search_focus || self.cursor_card().is_none() {
             return;
         }
         let Some(&m) = self.results.get(self.focus) else { return };
@@ -5248,31 +4485,24 @@ impl App {
         let cur = self.variant_of(m) as i32;
         let v = (cur + d).rem_euclid(n) as usize;
         self.variant_sel.insert(m, v);
-        if self.zone == Zone::Variants {
-            self.zone_idx = v;
+        if matches!(self.cursor, Hit::Swatch(_)) {
+            self.cursor = Hit::Swatch(v);
         }
         if self.strip_for != Some(m) {
             // opening (or switching to) this card's strip: the same anchoring and pointer hold as a click
-            self.open_strip(self.focus, false);
+            self.open_strip(self.focus);
         }
     }
 
-    /// Opens the strip of result `i` under its row (closing it when it is already open, switching from another card's).
+    /// Opens the strip of result `i` under its row (switching from another card's).
     /// The card stays where it is on screen, and nothing under the still pointer is tried on until it moves.
-    fn open_strip(&mut self, i: usize, toggle: bool) {
+    fn open_strip(&mut self, i: usize) {
         let Some(&m) = self.results.get(i) else { return };
         if !self.opens_strip(m) {
             return;
         }
-        self.style_focus = None;
-        self.zones_focus = false;
-        // where the card was DRAWN when it was clicked (a glide may have moved the grid since that frame's layout)
-        let top = self.geo.cards.iter().find(|(x, _)| *x == i).map(|(_, r)| r.y + (self.scroll - self.scroll_drawn));
-        // a glide in progress stops: the clicked card stays where it was clicked
-        self.scroll_target = self.scroll;
-        self.strip_for = if toggle && self.strip_for == Some(m) { None } else { Some(m) };
-        self.focus = i;
-        self.anchor = top.map(|y| (i, y));
+        self.anchor_card(i);
+        self.strip_for = Some(m);
         self.hold_hover();
     }
 
@@ -5286,18 +4516,22 @@ impl App {
                 self.pad_grid_armed = true;
             }
             if let Some(i) = self.results.iter().position(|&x| x == m) {
-                let top = self.geo.cards.iter().find(|(x, _)| *x == i).map(|(_, r)| r.y + (self.scroll - self.scroll_drawn));
-                self.scroll_target = self.scroll;
-                self.anchor = top.map(|y| (i, y));
-                self.focus = i;
+                self.anchor_card(i);
             }
-            if self.zone == Zone::Variants {
-                self.zone = Zone::Grid;
+            if self.in_strip() {
+                self.cursor = Hit::Card(0);
             }
-            self.style_focus = None;
-            self.zones_focus = false;
             self.hold_hover();
         }
+    }
+
+    fn anchor_card(&mut self, i: usize) {
+        // where the card was DRAWN when it was clicked (a glide may have moved the grid since that frame's layout)
+        let top = self.geo.cards.iter().find(|(x, _)| *x == i).map(|(_, r)| r.y + (self.scroll - self.scroll_drawn));
+        // a glide in progress stops: the clicked card stays where it was clicked
+        self.scroll_target = self.scroll;
+        self.anchor = top.map(|y| (i, y));
+        self.focus = i;
     }
 
     fn hold_hover(&mut self) {
@@ -5308,7 +4542,7 @@ impl App {
 
     /// After a layout change asked for by `open_strip` / `close_strip`: put the anchored card back where it was, then
     /// bring the open strip into view without pushing its card off the top.
-    fn apply_anchor(&mut self, tx: &Text, w: f32, h: f32) {
+    fn apply_anchor(&mut self, w: f32, h: f32) {
         let Some((i, y0)) = self.anchor.take() else { return };
         if let Some(r) = self.geo.cards.iter().find(|(x, _)| *x == i).map(|x| x.1) {
             let d = r.y - y0;
@@ -5318,7 +4552,7 @@ impl App {
                 self.scroll_floor = self.scroll_floor.min(self.scroll + d).min(0.0);
                 self.scroll = (self.scroll + d).clamp(self.scroll_floor, max.max(self.scroll_floor));
                 self.scroll_target = (self.scroll_target + d).clamp(self.scroll_floor, max.max(self.scroll_floor));
-                self.compute_geo(tx, w, h);
+                self.relayout(w, h);
             }
         }
         if let (Some(s), Some(r)) = (self.geo.strip, self.geo.cards.iter().find(|(x, _)| *x == i).map(|x| x.1)) {
@@ -5331,112 +4565,143 @@ impl App {
         }
     }
 
-    /// Keyboard and pad inside the variation strip: left and right walk the variations, up and down move to the
-    /// nearest swatch of the row above or below; up from the top row returns to the card, down from the bottom row
-    /// goes on to the card under it.
-    fn nav_variants(&mut self, k: Key) {
-        let Some(&m) = self.results.get(self.focus) else {
-            self.zone = Zone::Grid;
-            return;
-        };
-        let n = self.models[m].items.len();
-        let i = self.zone_idx.min(n - 1);
-        // the Style row under the variations (findings/CS-wear-styles.md): left / right walk the styles (each tried on),
-        // up returns to the variations, down goes on to the card below
-        let styles = self.style_row_item(m).map_or(0, |it| self.styles_of(it).len());
-        let has_zones = self.geo.strip_zones.is_some();
-        if self.zones_focus {
-            match k {
-                Key::Up => {
-                    self.zones_focus = false;
-                    if styles > 0 {
-                        let item = self.style_row_item(m).unwrap_or(0);
-                        self.style_focus = Some(self.current_style(m, item).unwrap_or(0).min(styles - 1));
-                    } else if n <= 1 {
-                        self.zone = Zone::Grid;
-                    }
-                }
-                Key::Down => {
-                    self.zones_focus = false;
-                    self.zone = Zone::Grid;
-                    let below = self.focus + self.geo.cols.max(1);
-                    if below < self.results.len() {
-                        self.focus = below;
-                    }
-                }
-                _ => {}
+    pub(crate) fn in_strip(&self) -> bool {
+        matches!(self.cursor, Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones)
+    }
+
+    fn cursor_card(&self) -> Option<usize> {
+        match self.cursor {
+            Hit::Card(_) => Some(self.focus),
+            Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones => self.strip_card(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ring(&self, h: Hit) -> bool {
+        self.device == Device::Pad && self.cursor() == h
+    }
+
+    fn confirm_hover(&self) -> Option<ConfirmButton> {
+        match self.hit {
+            Hit::Confirm(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn line(h: Hit) -> u8 {
+        match h {
+            Hit::Btn(_) => 1,
+            Hit::Chip(_) => 2,
+            Hit::Toggle(_) | Hit::GarmentDyeBtn => 3,
+            Hit::Wear(_) | Hit::WearMore => 4,
+            Hit::Swatch(_) => 5,
+            Hit::Style(_) => 6,
+            Hit::Ctl(Ctl::SaveOutfit | Ctl::PutOn | Ctl::ClearOutfit) => 11,
+            Hit::Ctl(Ctl::LookBtn(_)) => 12,
+            _ => 0,
+        }
+    }
+
+    fn pad_spots(&self) -> Spots<Hit> {
+        self.geo.spots.only(|h| {
+            matches!(
+                h,
+                Hit::Btn(_) | Hit::Search | Hit::GarmentDyeBtn | Hit::Chip(_) | Hit::Toggle(_) | Hit::Wear(_) | Hit::WearMore | Hit::ClearSearch | Hit::Card(_) | Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones | Hit::Ctl(_) | Hit::Look(_)
+            )
+        })
+    }
+
+    fn enter(&self, h: Hit, from: Hit, k: Key) -> Hit {
+        let from_strip = matches!(from, Hit::Swatch(_) | Hit::Style(_) | Hit::StripZones);
+        match h {
+            Hit::Btn(_) if !matches!(from, Hit::Btn(_)) => Hit::Btn(Btn::Wear),
+            Hit::Chip(_) if !matches!(from, Hit::Chip(_)) => Hit::Chip(self.chip_index()),
+            Hit::Card(_) if from_strip && k == Key::Up => Hit::Card(self.strip_card().unwrap_or(self.focus)),
+            Hit::Card(_) if !from_strip => Hit::Card(self.focus),
+            Hit::Swatch(_) if !from_strip => self.strip_for.map(|m| Hit::Swatch(self.variant_of(m))).filter(|s| self.geo.spots.has(*s)).unwrap_or(h),
+            Hit::Style(_) if !matches!(from, Hit::Style(_)) => {
+                let k = self.strip_for.and_then(|m| Some(self.current_style(m, self.style_row_item(m)?).unwrap_or(0)));
+                k.map(Hit::Style).filter(|s| self.geo.spots.has(*s)).unwrap_or(h)
             }
+            _ => h,
+        }
+    }
+
+    fn move_to(&mut self, h: Hit) {
+        let walked = matches!(self.cursor, Hit::Swatch(_));
+        match h {
+            Hit::Card(i) => {
+                self.focus = i;
+                self.pad_grid_armed = true;
+            }
+            Hit::Swatch(v) => {
+                if let (Some(i), Some(m)) = (self.strip_card(), self.strip_for) {
+                    self.focus = i;
+                    if walked {
+                        self.variant_sel.insert(m, v);
+                    }
+                }
+            }
+            Hit::Style(_) | Hit::StripZones => {
+                if let Some(i) = self.strip_card() {
+                    self.focus = i;
+                }
+            }
+            Hit::Look(i) => {
+                self.lead.look_sel = i;
+                self.confirm_delete = None;
+            }
+            _ => {}
+        }
+        self.cursor = h;
+        if matches!(h, Hit::Card(_)) || self.in_strip() {
             self.scroll_to_focus();
+        }
+    }
+
+    /// Arrow keys and the D-pad: the nearest control in that direction on the screen, along a row of like controls
+    /// for Left / Right; cards step through the grid by its columns.
+    fn nav(&mut self, k: Key) {
+        self.device = Device::Pad;
+        let from = self.cursor();
+        if self.tab == Tab::Character && !matches!(from, Hit::Btn(_)) {
+            let controls = self.geo.spots.only(|h| matches!(h, Hit::Ctl(_)));
+            if let Some(next) = if controls.has(from) { controls.toward(from, k, false, 2.0) } else { controls.first() } {
+                self.move_to(next);
+            }
             return;
         }
-        if let Some(sk) = self.style_focus {
-            match k {
-                Key::Left => self.style_focus = Some(sk.saturating_sub(1)),
-                Key::Right => self.style_focus = Some((sk + 1).min(styles.saturating_sub(1))),
-                Key::Up => self.style_focus = None,
-                Key::Down if has_zones => {
-                    self.style_focus = None;
-                    self.zones_focus = true;
+        let spots = self.pad_spots();
+        if let Hit::Card(i) = from {
+            let cols = self.geo.cols.max(1);
+            let row = i / cols;
+            let strip = self.geo.strip_row.filter(|_| self.strip_card().is_some()).is_some_and(|sr| (k == Key::Down && row == sr) || (k == Key::Up && row == sr + 1));
+            if strip || (k == Key::Up && i < cols) {
+                if let Some(h) = spots.only(|h| h == from || !matches!(h, Hit::Card(_))).toward(from, k, false, 2.0) {
+                    self.move_to(self.enter(h, from, k));
                 }
-                Key::Down => {
-                    self.style_focus = None;
-                    self.zone = Zone::Grid;
-                    let below = self.focus + self.geo.cols.max(1);
-                    if below < self.results.len() {
-                        self.focus = below;
-                    }
-                }
-                _ => {}
+            } else {
+                self.move_focus(k);
             }
-            self.scroll_to_focus();
             return;
         }
+        if !spots.has(from) {
+            let start = if self.area().is_some() { Some(Hit::Card(self.focus)) } else { spots.only(|h| !matches!(h, Hit::Btn(_))).first() };
+            if let Some(h) = start {
+                self.move_to(h);
+            }
+            return;
+        }
+        let line = Self::line(from);
+        let row = spots.only(|h| line != 0 && Self::line(h) == line);
         let next = match k {
-            Key::Left => Some(i.saturating_sub(1)),
-            Key::Right => Some((i + 1).min(n - 1)),
-            Key::Up | Key::Down => {
-                let sw = &self.geo.swatches;
-                let Some(cur) = sw.iter().find(|(v, _)| *v == i).map(|x| x.1) else { return };
-                let (cx, cy) = (cur.x + cur.w / 2.0, cur.y + cur.h / 2.0);
-                let down = k == Key::Down;
-                // the nearest swatch on the next row in that direction
-                let row_y = sw.iter().map(|(_, r)| r.y + r.h / 2.0).filter(|&y| if down { y > cy + 1.0 } else { y < cy - 1.0 }).fold(None, |a: Option<f32>, y| Some(match a {
-                    None => y,
-                    Some(b) if down => b.min(y),
-                    Some(b) => b.max(y),
-                }));
-                row_y.and_then(|ry| sw.iter().filter(|(_, r)| (r.y + r.h / 2.0 - ry).abs() < 1.0).min_by(|a, b| (a.1.x + a.1.w / 2.0 - cx).abs().total_cmp(&(b.1.x + b.1.w / 2.0 - cx).abs())).map(|x| x.0))
-            }
-            _ => Some(i),
+            Key::Left | Key::Right if row.0.len() > 1 => row.step(from, if k == Key::Right { 1 } else { -1 }),
+            Key::Left | Key::Right => spots.toward(from, k, true, 2.0),
+            _ => row.row(from, k == Key::Down).or_else(|| spots.only(|h| h == from || line == 0 || Self::line(h) != line).toward(from, k, false, 2.0).map(|h| self.enter(h, from, k))),
         };
         match next {
-            Some(v) => {
-                self.zone_idx = v;
-                self.variant_sel.insert(m, v);
-                self.scroll_to_focus();
-            }
-            None if k == Key::Up => {
-                self.zone = Zone::Grid;
-                self.scroll_to_focus();
-            }
-            None if k == Key::Down && styles > 0 => {
-                // into the Style row, on the style worn or chosen now
-                let item = self.style_row_item(m).unwrap_or(0);
-                self.style_focus = Some(self.current_style(m, item).unwrap_or(0).min(styles - 1));
-                self.scroll_to_focus();
-            }
-            None if k == Key::Down && has_zones => {
-                self.zones_focus = true;
-                self.scroll_to_focus();
-            }
-            None if k == Key::Down => {
-                self.zone = Zone::Grid;
-                let below = self.focus + self.geo.cols.max(1);
-                if below < self.results.len() {
-                    self.focus = below;
-                }
-                self.scroll_to_focus();
-            }
+            Some(h) => self.move_to(h),
+            None if k == Key::Down && matches!(from, Hit::Btn(_)) && self.area().is_none() => self.cursor = Hit::None,
             None => {}
         }
     }
@@ -5445,283 +4710,27 @@ impl App {
         self.category.as_ref().and_then(|c| self.cats.iter().position(|x| &x.0 == c)).unwrap_or(self.cats.len())
     }
 
-    /// Arrow keys and the D-pad: between and inside the browser's zones (search, categories, filters,
-    /// worn pieces, grid), or down the saved looks.
-    fn nav(&mut self, k: Key) {
-        self.device = Device::Pad;
-        if self.area().is_none() {
-            match self.tab {
-                Tab::Character => {
-                    self.ctl_nav(k);
-                }
-                Tab::Looks => {
-                    let on_top = matches!(self.ctl_focus, Some(Ctl::SaveOutfit | Ctl::PutOn | Ctl::ClearOutfit));
-                    let on_bottom = matches!(self.ctl_focus, Some(Ctl::LookBtn(_)));
-                    let last_look = self.saved.len().min(LOOKS_SHOWN).saturating_sub(1);
-                    if on_top {
-                        if k == Key::Down {
-                            if !self.saved.is_empty() {
-                                self.ctl_focus = None;
-                                self.look_sel = 0;
-                            } else {
-                                self.ctl_focus = self.geo.look_btns.first().map(|(a, _)| Ctl::LookBtn(*a));
-                            }
-                        } else {
-                            let _ = self.ctl_nav(k);
-                        }
-                    } else if on_bottom {
-                        let on_first_btn_row = matches!(
-                            self.ctl_focus,
-                            Some(Ctl::LookBtn(LookAct::Apply | LookAct::Overwrite | LookAct::Delete | LookAct::New))
-                        );
-                        if k == Key::Up && on_first_btn_row {
-                            if !self.saved.is_empty() {
-                                self.ctl_focus = None;
-                                self.look_sel = last_look;
-                            } else {
-                                self.ctl_focus = Some(Ctl::SaveOutfit);
-                            }
-                        } else {
-                            let _ = self.ctl_nav(k);
-                        }
-                    } else if !self.saved.is_empty() {
-                        self.confirm_delete = None;
-                        match k {
-                            Key::Up if self.look_sel == 0 => self.ctl_focus = Some(Ctl::SaveOutfit),
-                            Key::Up => self.look_sel = self.look_sel.saturating_sub(1),
-                            Key::Down if self.look_sel >= last_look => {
-                                self.ctl_focus = self.geo.look_btns.first().map(|(a, _)| Ctl::LookBtn(*a));
-                            }
-                            Key::Down => self.look_sel = (self.look_sel + 1).min(last_look),
-                            _ => {}
-                        }
-                    } else if k == Key::Up {
-                        self.ctl_focus = Some(Ctl::SaveOutfit);
-                    } else if k == Key::Down {
-                        self.ctl_focus = self.geo.look_btns.first().map(|(a, _)| Ctl::LookBtn(*a));
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        let in_row = |me: &Self, n: usize| match k {
-            Key::Left => me.zone_idx.saturating_sub(1),
-            Key::Right => (me.zone_idx + 1).min(n.saturating_sub(1)),
-            _ => me.zone_idx,
-        };
-        match self.zone {
-            Zone::Variants => self.nav_variants(k),
-            Zone::Grid => {
-                let cols = self.geo.cols.max(1);
-                let open = self.strip_for.and_then(|m| self.results.iter().position(|&x| x == m));
-                let row = self.focus / cols;
-                if let (Some(o), Some(sr)) = (open, self.geo.strip_row) {
-                    // the open strip sits between its row and the next: down from its row, or up from the next, enters it
-                    let enter_from_above = k == Key::Down && row == sr;
-                    let enter_from_below = k == Key::Up && row == sr + 1;
-                    if enter_from_above || enter_from_below {
-                        let m = self.results[o];
-                        self.focus = o;
-                        self.zone = Zone::Variants;
-                        self.style_focus = None;
-                        self.zone_idx = if enter_from_below {
-                            self.geo.swatches.last().map_or(self.variant_of(m), |x| x.0)
-                        } else {
-                            self.variant_of(m)
-                        };
-                        // from below, the Style row is the strip's bottom row
-                        if enter_from_below && !self.geo.styles.is_empty() {
-                            let item = self.style_row_item(m).unwrap_or(0);
-                            self.style_focus = Some(self.current_style(m, item).unwrap_or(0).min(self.geo.styles.len() - 1));
-                        }
-                        self.scroll_to_focus();
-                        return;
-                    }
-                }
-                if k == Key::Up && self.focus < cols {
-                    self.zone = if self.geo.wear.is_empty() { Zone::Toggles } else { Zone::Wear };
-                    self.zone_idx = 0;
-                } else {
-                    self.move_focus(k);
-                }
-            }
-            Zone::Wear => match k {
-                Key::Up => (self.zone, self.zone_idx) = (Zone::Toggles, 0),
-                Key::Down => self.zone = Zone::Grid,
-                _ => self.zone_idx = in_row(self, self.geo.wear.len()),
-            },
-            Zone::Toggles => match k {
-                Key::Up => (self.zone, self.zone_idx) = (Zone::Chips, self.chip_index()),
-                Key::Down => (self.zone, self.zone_idx) = if self.geo.wear.is_empty() { (Zone::Grid, 0) } else { (Zone::Wear, 0) },
-                _ => self.zone_idx = in_row(self, self.geo.toggles.len().max(1)),
-            },
-            Zone::Chips => match k {
-                // the chips wrap onto rows: Up / Down go to the nearest chip on the row above / below, then leave
-                Key::Up | Key::Down => {
-                    let dir = if k == Key::Up { -1.0 } else { 1.0 };
-                    let cur = self.geo.chips.iter().find(|(i, _)| *i == self.zone_idx).map(|(_, r)| *r);
-                    let next = cur.and_then(|c| {
-                        let row_y = self.geo.chips.iter().map(|(_, r)| r.y).filter(|y| (y - c.y) * dir > 1.0).min_by(|a, b| ((a - c.y) * dir).total_cmp(&((b - c.y) * dir)))?;
-                        let cx = c.x + c.w / 2.0;
-                        self.geo.chips.iter().filter(|(_, r)| (r.y - row_y).abs() < 1.0).min_by(|a, b| (a.1.x + a.1.w / 2.0 - cx).abs().total_cmp(&(b.1.x + b.1.w / 2.0 - cx).abs())).map(|(i, _)| *i)
-                    });
-                    match next {
-                        Some(i) => self.zone_idx = i,
-                        None if k == Key::Up => self.zone = Zone::Search,
-                        None => (self.zone, self.zone_idx) = (Zone::Toggles, 0),
-                    }
-                }
-                _ => {
-                    self.zone_idx = in_row(self, self.cats.len() + 1);
-                    self.reveal_chip_at(self.zone_idx);
-                }
-            },
-            Zone::Search => match k {
-                Key::Down => (self.zone, self.zone_idx) = (Zone::Chips, self.chip_index()),
-                Key::Up => (self.zone, self.zone_idx) = (Zone::TopBar, 0),
-                _ => {}
-            },
-            Zone::TopBar => match k {
-                // `geo.btns` runs right to left
-                Key::Left => self.zone_idx = (self.zone_idx + 1).min(self.geo.btns.len().saturating_sub(1)),
-                Key::Right => self.zone_idx = self.zone_idx.saturating_sub(1),
-                Key::Down => self.zone = Zone::Search,
-                _ => {}
-            },
-        }
-    }
-
-    fn reveal_chip_at(&mut self, _i: usize) {
-        self.reveal_chip = true;
-    }
-
-    fn top_bar_press(&mut self) {
-        if let Some(b) = self.geo.btns.get(self.zone_idx).map(|b| b.0) {
-            self.press_btn(b);
-        }
-    }
-
     /// A top bar button pressed (click or pad): it flashes, then does its action.
     fn press_btn(&mut self, b: Btn) {
         self.btn_flash = Some((b, self.now));
         match b {
-            Btn::Undo => self.do_undo(),
-            Btn::Redo => self.do_redo(),
+            Btn::Undo => self.history(false),
+            Btn::Redo => self.history(true),
             Btn::Reset => self.do_reset(),
-            Btn::Clean => self.do_clean(),
+            Btn::Clean => {
+                self.pending_clean = true;
+                self.note("Cleaned character", Tone::Good);
+            }
             Btn::Save => self.do_save(),
-            Btn::Wear => self.do_wear(),
+            Btn::Wear => self.do_wear(false),
             Btn::RandomLook => self.random_look(),
             Btn::RandomCharacter => self.random_character(),
         }
     }
 
-    fn accept_focus(&mut self) {
-        if self.area().is_some() {
-            match self.zone {
-                Zone::Grid => {
-                    if let Some(&m) = self.results.get(self.focus) {
-                        if self.opens_strip(m) {
-                            // Open the variation / style strip without forcing wear of variation 0 so users can
-                            // inspect or Combine any pattern variation without wiping out what they're wearing.
-                            let v = self.variant_of(m);
-                            self.open_strip(self.focus, false);
-                            self.zone = Zone::Variants;
-                            self.style_focus = None;
-                            self.zones_focus = self.models[m].items.len() <= 1
-                                && self.style_row_item(m).map_or(0, |it| self.styles_of(it).len()) == 0
-                                && self.card_zone_item(self.focus).is_some();
-                            self.zone_idx = v;
-                        } else if self.card_zone_item(self.focus).is_some() && self.equipped_variant(m).is_some() {
-                            self.open_fur_colour_picker(self.focus);
-                        } else {
-                            let p = self.piece_for(m, None);
-                            self.request_commit(p, m);
-                        }
-                    }
-                }
-                Zone::Variants if self.zones_focus => {
-                    self.zones_focus = false;
-                    self.zone = Zone::Grid;
-                    self.open_fur_colour_picker(self.focus);
-                }
-                Zone::Variants if self.style_focus.is_some() => {
-                    if let Some(&m) = self.results.get(self.focus) {
-                        let k = self.style_focus.take().unwrap_or(0);
-                        self.zone = Zone::Grid;
-                        self.commit_style(m, k);
-                    }
-                }
-                Zone::Variants => {
-                    if let Some(&m) = self.results.get(self.focus) {
-                        let v = self.zone_idx.min(self.models[m].items.len() - 1);
-                        self.variant_sel.insert(m, v);
-                        // A on the variation already worn opens its colour zones: the pad's way to the card's Zones
-                        // button when the piece has several variations (owner 12-12: "Can't click zones with gamepad")
-                        if self.equipped_variant(m) == Some(v) && self.card_zone_item(self.focus).is_some() {
-                            self.zone = Zone::Grid;
-                            self.open_fur_colour_picker(self.focus);
-                            return;
-                        }
-                        let p = self.piece_for(m, Some(v));
-                        self.zone = Zone::Grid;
-                        self.request_commit(p, m);
-                    }
-                }
-                Zone::Search => self.search_focus = true,
-                Zone::TopBar => self.top_bar_press(),
-                Zone::Chips => {
-                    let i = self.zone_idx;
-                    self.set_category(self.cats.get(i).map(|c| c.0.clone()));
-                    // owner 12-10 (run 11): choosing a category goes straight to its first card, at the top
-                    self.zone = Zone::Grid;
-                    self.focus = 0;
-                    self.scroll_target = 0.0;
-                }
-                Zone::Toggles => match self.zone_idx {
-                    0 => {
-                        self.fits_body = !self.fits_body;
-                        self.invalidate();
-                    }
-                    1 => {
-                        self.in_look = !self.in_look;
-                        self.invalidate();
-                    }
-                    3 => {
-                        self.show_unavailable = !self.show_unavailable;
-                        self.invalidate();
-                    }
-                    _ => {
-                        self.show_unnamed = !self.show_unnamed;
-                        self.invalidate();
-                    }
-                },
-                Zone::Wear => {
-                    if let Some((p, _)) = self.geo.wear.get(self.zone_idx).copied() {
-                        self.take_off(p);
-                        self.zone_idx = self.zone_idx.saturating_sub(1);
-                    }
-                }
-            }
-        } else if self.tab == Tab::Character {
-            self.ctl_activate(self.ctl_focus.unwrap_or(Ctl::ModToggle));
-        } else if self.tab == Tab::Looks {
-            match self.ctl_focus {
-                Some(c) => self.ctl_activate(c),
-                None => self.look_action(LookAct::Apply),
-            }
-        }
-    }
-
-    /// A click or A on a piece: keep it. If it is not yet shown the commit waits for it (a short while).
-    fn request_commit(&mut self, p: Piece, m: usize) {
-        self.request_commit_styled(p, m, false)
-    }
-
-    /// As `request_commit`; `restyle`: a Style pill was chosen, so a piece already worn is kept in the new style
-    /// instead of taken off.
-    fn request_commit_styled(&mut self, p: Piece, m: usize, restyle: bool) {
+    /// A click or A on a piece: keep it. If it is not yet shown the commit waits for it (a short while). `restyle`: a
+    /// Style pill was chosen, so a piece already worn is kept in the new style instead of taken off.
+    fn request_commit(&mut self, p: Piece, m: usize, restyle: bool) {
         if cac_core::wardrobe_reset::is_card(p.item) {
             self.reset_card(m);
             return;
@@ -5838,240 +4847,186 @@ impl App {
         self.now < self.confirm_clear_until
     }
 
-    /// Moves the controller focus between the look controls by their places on the screen.
-    fn ctl_nav(&mut self, k: Key) -> bool {
-        if self.geo.ctl.is_empty() {
-            return false;
-        }
-        let cur = self.ctl_focus.unwrap_or(self.geo.ctl[0].0);
-        let Some(&(_, from)) = self.geo.ctl.iter().find(|(c, _)| *c == cur) else {
-            self.ctl_focus = Some(self.geo.ctl[0].0);
-            return true;
-        };
-        if self.ctl_focus.is_none() {
-            self.ctl_focus = Some(cur);
-            return true;
-        }
-        let (fx, fy) = (from.x + from.w / 2.0, from.y + from.h / 2.0);
-        let mut best: Option<(f32, Ctl)> = None;
-        for (c, r) in &self.geo.ctl {
-            if *c == cur {
-                continue;
-            }
-            let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            // across: how far apart the two are sideways (0 when they overlap, so a full-width row under a narrow
-            // button is straight below it), plus a tenth of the centre offset to break ties
-            let gap = |a0: f32, a1: f32, b0: f32, b1: f32| (b0 - a1).max(a0 - b1).max(0.0);
-            let side_x = gap(from.x, from.right(), r.x, r.right()) + (cx - fx).abs() * 0.1;
-            let side_y = gap(from.y, from.bottom(), r.y, r.bottom()) + (cy - fy).abs() * 0.1;
-            let (along, across) = match k {
-                Key::Left => (fx - cx, side_y),
-                Key::Right => (cx - fx, side_y),
-                Key::Up => (fy - cy, side_x),
-                Key::Down => (cy - fy, side_x),
-                _ => continue,
-            };
-            if along <= 4.0 {
-                continue;
-            }
-            let score = along + across * 2.0;
-            if best.is_none_or(|b| score < b.0) {
-                best = Some((score, *c));
-            }
-        }
-        if let Some((_, c)) = best {
-            self.ctl_focus = Some(c);
-            true
-        } else {
-            false
-        }
-    }
-
     fn look_action(&mut self, a: LookAct) {
-        if a == LookAct::PhotoSpot {
-            self.photo_spot_asked = true;
-            self.note("Saving this spot as the photo spot", Tone::Neutral);
-            return;
-        }
-        if a == LookAct::Export {
-            // the chosen saved look, else what is worn now
-            let pick = self.saved.get(self.look_sel).cloned().unwrap_or_else(|| {
-                let name = if self.look_name.trim().is_empty() { next_look_name(&self.saved) } else { self.look_name.clone() };
-                let look = self.capture_live_appearance().unwrap_or_else(|| self.view.committed.clone());
-                (name, look)
-            });
-            self.note(&format!("Exporting {}", pick.0), Tone::Neutral);
-            self.export_asked = Some(pick);
-            return;
-        }
-        if a == LookAct::Import {
-            self.import_asked = true;
-            self.note("Reading the shared characters", Tone::Neutral);
-            return;
-        }
-        if a == LookAct::New {
-            self.confirm_delete = None;
-            self.do_save_new();
-            return;
-        }
-        if a == LookAct::Overwrite {
-            self.confirm_delete = None;
-            self.do_overwrite_selected();
-            return;
-        }
-        let Some((name, look)) = self.saved.get(self.look_sel).cloned() else { return };
         match a {
+            LookAct::PhotoSpot => {
+                self.photo_spot_asked = true;
+                self.note("Saving this spot as the photo spot", Tone::Neutral);
+            }
+            LookAct::Export => {
+                // the chosen saved look, else what is worn now
+                let pick = self.lead.saved.get(self.lead.look_sel).cloned().unwrap_or_else(|| {
+                    let name = if self.lead.look_name.trim().is_empty() { next_look_name(&self.lead.saved) } else { self.lead.look_name.clone() };
+                    let look = self.capture_live_appearance().unwrap_or_else(|| self.view.committed.clone());
+                    (name, look)
+                });
+                self.note(&format!("Exporting {}", pick.0), Tone::Neutral);
+                self.export_asked = Some(pick);
+            }
+            LookAct::Import => {
+                self.import_asked = true;
+                self.note("Reading the shared characters", Tone::Neutral);
+            }
+            LookAct::New => {
+                self.confirm_delete = None;
+                if self.lead.saved.len() >= MAX_LOOKS_PER_LEAD {
+                    self.note(&format!("All {MAX_LOOKS_PER_LEAD} look slots are full — overwrite or delete one first"), Tone::Warn);
+                } else if let Some(look) = self.capture_save_target() {
+                    self.save_into_new_slot(look, true);
+                }
+            }
+            LookAct::Overwrite => {
+                self.confirm_delete = None;
+                let Some((name, _)) = self.lead.saved.get(self.lead.look_sel).cloned() else { return };
+                if let Some(look) = self.capture_save_target() {
+                    self.lead.saved[self.lead.look_sel].1 = look.clone();
+                    self.lead.look_name = name.clone();
+                    self.mark_saved(look);
+                    self.saved_dirty = Some(self.body);
+                    self.note(&format!("Updated {name}"), Tone::Good);
+                }
+            }
             LookAct::Apply => {
+                let Some((name, look)) = self.lead.saved.get(self.lead.look_sel).cloned() else { return };
                 self.set_look(look.clone(), true);
                 self.wear_state_reset();
                 self.unworn = true;
                 self.wearing = true;
                 self.worn_mark = false;
                 self.applied_look = Some(look.clone());
-                self.saved_host_baseline = Some(look.outfit.pieces().to_vec());
-                self.baseline = Some(look);
-                self.look_name = name;
-                self.dirty = true;
+                self.lead.host_baseline = Some(look.outfit.pieces().iter().copied().collect());
+                self.lead.baseline = Some(look);
+                self.lead.look_name = name;
                 self.note("Look applied", Tone::Good);
             }
             LookAct::Delete => {
-                if self.confirm_delete != Some(self.look_sel) {
-                    self.confirm_delete = Some(self.look_sel);
+                if self.lead.look_sel >= self.lead.saved.len() {
+                    return;
+                }
+                if self.confirm_delete != Some(self.lead.look_sel) {
+                    self.confirm_delete = Some(self.lead.look_sel);
                     self.note("Press Delete again to remove this look", Tone::Warn);
                 } else {
                     self.confirm_delete = None;
-                    let (gone, _) = self.saved.remove(self.look_sel);
-                    if gone == self.look_name {
+                    let (gone, _) = self.lead.saved.remove(self.lead.look_sel);
+                    if gone == self.lead.look_name {
                         // the worn look no longer has a saved copy: the "Saved" chip must not say it has
-                        self.baseline = None;
-                        self.saved_host_baseline = None;
+                        self.lead.baseline = None;
+                        self.lead.host_baseline = None;
                     }
-                    self.look_sel = self.look_sel.min(self.saved.len().saturating_sub(1));
+                    self.lead.look_sel = self.lead.look_sel.min(self.lead.saved.len().saturating_sub(1));
                     self.saved_dirty = Some(self.body);
                     self.dirty = true;
                     self.note("Look deleted", Tone::Neutral);
                 }
             }
-            LookAct::New | LookAct::Overwrite | LookAct::PhotoSpot | LookAct::Export | LookAct::Import => {}
         }
     }
 
-    fn click(&mut self) {
-        let hit = self.hit;
+    /// A click, or A on the control the pad is on.
+    fn press(&mut self, hit: Hit, pad: bool) {
         if hit != Hit::Search {
             self.search_focus = false;
         }
         match hit {
-            Hit::Tab(i) => self.set_tab(TABS[i].0),
-            Hit::Cam(a) => self.camera_action(a),
+            Hit::Tab(t) => self.set_tab(t),
             Hit::Btn(b) => self.press_btn(b),
             Hit::Search => self.search_focus = true,
-            Hit::ChipScroll(d) => {
-                let max = (self.geo.chips_total_w - self.geo.chips_clip.w).max(0.0);
-                self.chip_scroll = (self.chip_scroll + d as f32 * self.geo.chips_clip.w * 0.7).clamp(0.0, max);
-            }
-            Hit::Chip(i) if i >= self.cats.len() => {
-                self.zone = Zone::Grid;
-                self.set_category(None);
-                if self.garment_dye_open {
-                    self.select_garment_dye_for_context();
-                }
-            }
             Hit::Chip(i) => {
-                let c = self.cats.get(i).map(|c| c.0.clone());
-                self.set_category(c);
-                self.zone = Zone::Grid;
-                self.focus = 0;
-                self.scroll_target = 0.0;
-                if self.garment_dye_open {
+                self.set_category(self.cats.get(i).map(|c| c.0.clone()));
+                self.cursor = Hit::Card(0);
+                if pad || i < self.cats.len() {
+                    self.focus = 0;
+                    self.scroll_target = 0.0;
+                }
+                if self.pages.dye.is_open() {
                     self.select_garment_dye_for_context();
                 }
             }
-            Hit::Toggle(0) => {
-                self.fits_body = !self.fits_body;
-                self.invalidate();
+            Hit::Toggle(i) => self.flip_toggle(i),
+            Hit::Wear(p) => {
+                let worn = self.geo.spots.only(|h| matches!(h, Hit::Wear(_)));
+                let near = worn.step(hit, -1).filter(|h| *h != hit).or_else(|| worn.step(hit, 1).filter(|h| *h != hit));
+                self.take_off(p);
+                if pad {
+                    self.cursor = near.unwrap_or(hit);
+                }
             }
-            Hit::Toggle(1) => {
-                self.in_look = !self.in_look;
-                self.invalidate();
-            }
-            Hit::Toggle(3) => {
-                self.show_unavailable = !self.show_unavailable;
-                self.invalidate();
-            }
-            Hit::Toggle(_) => {
-                self.show_unnamed = !self.show_unnamed;
-                self.invalidate();
-            }
-            Hit::Wear(p) => self.take_off(p),
             Hit::WearMore => {
                 // only the chip rows change: the scroll and the open strip stay
                 self.wear_all = !self.wear_all;
             }
             Hit::Card(i) => {
-                if let Some(&m) = self.results.get(i) {
-                    if self.opens_strip(m) && self.strip_for != Some(m) {
-                        // First click on a card with variations (or wear styles) opens its strip without forcing
-                        // wear so users can pick or Combine any variation without replacing worn pieces.
-                        // A second click while the strip is already open wears the currently displayed variation.
-                        self.open_strip(i, false);
-                    } else {
-                        self.focus = i;
-                        let p = self.piece_for(m, None);
-                        self.request_commit(p, m);
-                    }
+                let Some(&m) = self.results.get(i) else { return };
+                if pad && self.opens_strip(m) {
+                    let v = self.variant_of(m);
+                    self.open_strip(i);
+                    let bare = self.models[m].items.len() <= 1 && self.style_row_item(m).map_or(0, |it| self.styles_of(it).len()) == 0;
+                    self.cursor = if bare && self.card_zone_item(i).is_some() { Hit::StripZones } else { Hit::Swatch(v) };
+                } else if pad && self.card_zone_item(i).is_some() && self.equipped_variant(m).is_some() {
+                    self.open_fur_colour_picker(i);
+                } else if !pad && self.opens_strip(m) && self.strip_for != Some(m) {
+                    // First click on a card with variations (or wear styles) opens its strip without forcing
+                    // wear so users can pick or Combine any variation without replacing worn pieces.
+                    // A second click while the strip is already open wears the currently displayed variation.
+                    self.open_strip(i);
+                } else {
+                    self.keep_card(i);
                 }
             }
-            Hit::Swatch(v) => {
-                if let Some(m) = self.strip_for {
-                    let p = self.piece_for(m, Some(v));
-                    self.variant_sel.insert(m, v);
-                    self.request_commit(p, m);
+            Hit::Swatch(v) if pad => {
+                let (Some(m), Some(i)) = (self.strip_for, self.strip_card()) else { return };
+                self.variant_sel.insert(m, v);
+                self.cursor = Hit::Card(0);
+                // A on the variation already worn opens its colour zones: the pad's way to the card's Zones
+                // button when the piece has several variations (owner 12-12: "Can't click zones with gamepad")
+                if self.equipped_variant(m) == Some(v) && self.card_zone_item(i).is_some() {
+                    self.open_fur_colour_picker(i);
+                } else {
+                    self.keep_hit(hit);
                 }
             }
-            Hit::CardChip(i, v) => {
-                if let Some(&m) = self.results.get(i) {
-                    self.focus = i;
-                    let p = self.piece_for(m, Some(v));
-                    self.variant_sel.insert(m, v);
-                    self.request_commit(p, m);
-                }
+            Hit::Style(_) if pad => {
+                self.cursor = Hit::Card(0);
+                self.keep_hit(hit);
             }
+            Hit::Swatch(_) | Hit::CardChip(..) | Hit::Style(_) => self.keep_hit(hit),
             Hit::CardZones(i) => {
                 if self.tab == Tab::Accessories {
                     if let Some(&m) = self.results.get(i) {
                         let p = self.piece_for(m, None);
                         if !self.equipped_items().contains(&p.item) {
-                            self.request_commit(p, m);
+                            self.request_commit(p, m, false);
                         }
                         let title = self.models[m].name.clone();
-                        self.grillz_color.open_for(m, &title);
+                        self.pages.grillz.open_for(m, &title);
                         self.dirty = true;
                     }
                 } else {
                     self.open_fur_colour_picker(i);
                 }
             }
-            Hit::Style(k) => {
-                if let Some(m) = self.strip_for {
-                    self.commit_style(m, k);
-                }
-            }
             Hit::StripZones => {
-                if let Some(idx) = self.strip_for.and_then(|m| self.results.iter().position(|&x| x == m)) {
+                if pad {
+                    self.cursor = Hit::Card(0);
+                }
+                if let Some(idx) = self.strip_card() {
                     self.open_fur_colour_picker(idx);
                 }
             }
             Hit::Look(i) => {
-                self.look_sel = i.min(self.saved.len().min(LOOKS_SHOWN).saturating_sub(1));
+                self.lead.look_sel = i.min(self.lead.saved.len().min(LOOKS_SHOWN).saturating_sub(1));
                 self.confirm_delete = None;
+                if pad {
+                    self.look_action(LookAct::Apply);
+                }
             }
-            Hit::LookBtn(a) => self.look_action(a),
             Hit::Ctl(c) => self.ctl_activate(c),
             Hit::GarmentDyeBtn => {
-                self.garment_dye_open = !self.garment_dye_open;
+                let open = !self.pages.dye.is_open();
+                self.pages.dye.set_open(open);
                 self.search_focus = false;
-                if self.garment_dye_open {
+                if open {
                     self.select_garment_dye_for_context();
                 }
                 self.dirty = true;
@@ -6086,17 +5041,26 @@ impl App {
                 self.show_unavailable = true;
                 self.invalidate();
             }
-            _ => {}
+            Hit::Studio(t) => {
+                self.set_focus_target(FocusTarget::Panel);
+                let a = self.panel.borrow_mut().press(&self.world, t);
+                self.after_panel(a);
+            }
+            Hit::StudioPanel => self.set_focus_target(FocusTarget::Panel),
+            Hit::Browser(t) => {
+                self.mbrowser.borrow_mut().press(t);
+                self.process_browser_actions();
+            }
+            Hit::Confirm(b) if self.prompt_covers_all() => self.answer_card(Some(b)),
+            Hit::Confirm(b) => self.answer_confirm(b),
+            Hit::None | Hit::Panel | Hit::Strip | Hit::ModelBrowser => {}
         }
     }
 
     /// The piece the pointer or focus is on, as the session should see it.
     fn target_piece(&self) -> Option<Piece> {
-        if self.fur_colour_shown() {
-            return self.fur_colour.open_model().and_then(|m| (m < self.models.len()).then(|| self.piece_for(m, None)));
-        }
-        if self.grillz_color_shown() {
-            return self.grillz_color.open_model().and_then(|m| (m < self.models.len()).then(|| self.piece_for(m, None)));
+        if let Some(m) = self.page().and_then(|p| self.pages.get(p).card()) {
+            return (m < self.models.len()).then(|| self.piece_for(m, None));
         }
         if self.device == Device::Mouse && self.hover_hold.is_some() {
             // the layout moved under a still pointer: keep the current trial until the pointer moves
@@ -6107,14 +5071,15 @@ impl App {
             (Device::Mouse, Hit::CardChip(i, v)) => self.results.get(i).map(|&m| self.piece_for(m, Some(v))),
             (Device::Mouse, Hit::Swatch(v)) => self.strip_for.map(|m| self.piece_for(m, Some(v))),
             (Device::Mouse, Hit::Style(k)) => self.strip_for.and_then(|m| self.style_piece(m, k)),
-            (Device::Pad, _) if self.area().is_some() && !self.search_focus && self.zone == Zone::Variants && self.style_focus.is_some() => {
-                self.results.get(self.focus).and_then(|&m| self.style_piece(m, self.style_focus.unwrap_or(0)))
-            }
-            (Device::Pad, _) if self.area().is_some() && !self.search_focus && self.zone == Zone::Variants => {
-                self.results.get(self.focus).map(|&m| self.piece_for(m, Some(self.zone_idx)))
-            }
-            (Device::Pad, _) if self.area().is_some() && !self.search_focus && self.zone == Zone::Grid && self.pad_grid_armed => {
-                self.results.get(self.focus).map(|&m| self.piece_for(m, None))
+            (Device::Pad, _) if self.area().is_some() && !self.search_focus => {
+                let m = *self.results.get(self.focus)?;
+                match self.cursor {
+                    Hit::Style(k) => self.style_piece(m, k),
+                    Hit::Swatch(v) => Some(self.piece_for(m, Some(v))),
+                    Hit::StripZones => Some(self.piece_for(m, Some(self.variant_of(m)))),
+                    Hit::Card(_) if self.pad_grid_armed => Some(self.piece_for(m, None)),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -6129,16 +5094,18 @@ impl App {
         // results
         if self.strip_for.is_some_and(|m| !self.opens_strip(m) || !self.results.contains(&m)) {
             self.strip_for = None;
-            if self.zone == Zone::Variants {
-                self.zone = Zone::Grid;
+            if self.in_strip() {
+                self.cursor = Hit::Card(0);
             }
         }
         // an item the title does not load is never previewed (villain-wear-unavailable.tsv): its card says why instead
-        let unloaded = self.target_piece().is_some_and(|p| self.unavailable.contains(&p.item));
-        let unwearable_note = self.target_piece().and_then(|p| self.model_of_piece(p)).filter(|&m| models::is_unwearable_card(&self.models[m])).and_then(|m| self.models[m].note.clone());
-        let target = self.target_piece().filter(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item) && !self.unavailable.contains(&p.item) && self.model_of_piece(*p).is_some_and(|m| !models::is_unwearable_card(&self.models[m]) && self.fits(m)));
+        let aimed = self.target_piece();
+        let unloaded = aimed.is_some_and(|p| self.unavailable.contains(&p.item));
+        let unwearable_note = aimed.and_then(|p| self.model_of_piece(p)).filter(|&m| models::is_unwearable_card(&self.models[m])).and_then(|m| self.models[m].note.clone());
+        let wearable = aimed.filter(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item));
+        let target = wearable.filter(|p| !self.unavailable.contains(&p.item) && self.model_of_piece(*p).is_some_and(|m| !models::is_unwearable_card(&self.models[m]) && self.fits(m)));
         let why = if let Some(n) = unwearable_note.as_deref() { n } else if unloaded { cac_core::unavailable::NOTE } else { "Not compatible with this body" };
-        if self.target_piece().is_some_and(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item)) && target.is_none() && self.note.as_ref().is_none_or(|n| n.0 != why) {
+        if wearable.is_some() && target.is_none() && self.note.as_ref().is_none_or(|n| n.0 != why) {
             self.note(why, Tone::Warn);
         }
         // owner 12-13: a mouse hover previews only after resting HOVER_DWELL_MS on the same piece (sweeping across
@@ -6165,7 +5132,7 @@ impl App {
                     // the wear style chosen for it goes first (the host hands it to the title with the pick)
                     let chosen = match self.hit {
                         Hit::Style(_) if self.device == Device::Mouse => Some(p.pack),
-                        _ if self.device == Device::Pad && self.zone == Zone::Variants && self.style_focus.is_some() => Some(p.pack),
+                        _ if self.device == Device::Pad && matches!(self.cursor, Hit::Style(_)) => Some(p.pack),
                         _ => self.chosen_style_of_item(p.item),
                     };
                     self.backend.style_hint(p.item, chosen);
@@ -6212,7 +5179,7 @@ impl App {
     }
 
     pub(crate) fn can_reset(&self) -> bool {
-        self.host_worn.is_some() || self.wore_this_session || self.changed()
+        self.host_worn.is_some() || self.lead.wore_this_session || self.changed()
     }
 
     pub(crate) fn is_current_look(&self, look: &Appearance) -> bool {
@@ -6222,156 +5189,45 @@ impl App {
             if live.is_empty() || live != saved {
                 return false;
             }
-            if let Some(base) = &self.baseline {
+            if let Some(base) = &self.lead.baseline {
                 return base == look && !self.changed();
             }
             return true;
         }
-        self.baseline.as_ref() == Some(look) && !self.changed()
+        self.lead.baseline.as_ref() == Some(look) && !self.changed()
     }
 
     pub(crate) fn changed(&self) -> bool {
         if let Some(pairs) = &self.host_pairs {
-            if let Some(base) = &self.saved_host_baseline {
-                let live: HashSet<Piece> = pairs.iter().copied().collect();
-                let saved: HashSet<Piece> = base.iter().copied().collect();
-                return live != saved;
+            if let Some(saved) = &self.lead.host_baseline {
+                return *saved != pairs.iter().copied().collect();
             }
-            return self.unworn || self.wore_this_session;
+            return self.unworn || self.lead.wore_this_session;
         }
         // the host's character (keeps on the preview copy, a Wear on the player) can differ from the start while the
         // interface's own look does not: Reset always works then (owner 12-10 run 12: "should always work")
-        if self.host_worn.is_some() || self.wore_this_session {
+        if self.host_worn.is_some() || self.lead.wore_this_session {
             return true;
         }
-        match &self.baseline {
+        match &self.lead.baseline {
             Some(b) => *b != self.view.committed,
             None => self.view.committed != self.start,
         }
     }
 
-    pub(crate) fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+    pub fn can_undo(&self) -> bool {
+        !self.lead.undo.is_empty()
     }
     pub(crate) fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.lead.redo.is_empty()
     }
 }
 
-// ---- camera and stage ----------------------------------------------------------------------------------------
-//
-// The camera widget and the `StagePresenter` (core) are wired here. The widget is live only while the host says
-// the studio is Active (`set_studio_active`); otherwise it stays locked with `camera_ui::LOCKED_REASON`, nothing
-// is clickable and the camera does not move. All camera time is fixed-step (`CAM_STEP_MS`), so the result does
-// not depend on the frame rate. Unproven conventions stay on the camera (`set_camera_conventions`).
 impl App {
-    /// The studio's state, from the host (the studio state machine). Camera controls are live only while true.
-    /// Turning it on frames the current screen once; turning it off drops any drag, held button and queued input.
-    pub fn set_studio_active(&mut self, on: bool) {
-        if on == self.studio_active {
-            return;
-        }
-        self.studio_active = on;
-        self.cam_acc = 0.0;
-        self.cam_pending = CameraInput::default();
-        self.cam_press = None;
-        self.drag_from = None;
-        // `prev_down` is deliberately kept (it tracks the button every frame, active or not): a button that is
-        // already held when the studio turns on did not press on the stage, so it never starts an orbit
-        if on {
-            self.frame_for_screen();
-        } else {
-            self.cam_focus = None;
-            if self.focus_target == FocusTarget::Camera {
-                self.focus_target = FocusTarget::Browser;
-            }
-        }
-    }
-
-    pub fn studio_active(&self) -> bool {
-        self.studio_active
-    }
-
-    /// Who is staged: the protagonist in their own model. Drops the old bounds and reframes.
-    pub fn set_protagonist(&mut self, who: Protagonist) {
-        self.set_character(who, who.key(), Some(Kind::Player));
-    }
-
-    /// An arbitrary model for the current protagonist (any key, any kind). Drops the old bounds and reframes.
-    pub fn set_model(&mut self, model_key: u64, kind: Option<Kind>) {
-        let who = self.presenter.readout().protagonist;
-        self.set_character(who, model_key, kind);
-    }
-
-    pub fn set_character(&mut self, who: Protagonist, model_key: u64, kind: Option<Kind>) {
-        self.set_read_protagonist(match who {
-            Protagonist::Lucia => ModelProtagonist::Lucia,
-            Protagonist::Jason => ModelProtagonist::Jason,
-        });
-        if self.presenter.set_character(who, model_key, kind) {
-            self.frame_for_screen();
-        }
-    }
-
-    /// The measured size of the shown model, from the host. Never assumed; `None` = unknown (default framing,
-    /// the readout says "framing estimated").
-    pub fn set_character_bounds(&mut self, bounds: Option<CharacterBounds>) {
-        self.presenter.set_bounds(bounds);
-    }
-
-    /// The camera's unproven conventions (heading, fov kind, drag/stick signs). Applied from the next step.
-    pub fn set_camera_conventions(&mut self, c: CameraConventions) {
-        self.presenter.camera_mut().conv = c;
-    }
-
-    /// Where the character stands (ped origin and RAW heading). False when the heading could not be decoded.
-    pub fn set_character_pose_raw(&mut self, origin: [f32; 3], raw_heading: f32) -> bool {
-        self.presenter.set_pose_raw(origin, raw_heading)
-    }
-
-    /// Off: a screen change no longer frames the camera (the player's view is left alone).
-    pub fn set_auto_frame(&mut self, on: bool) {
-        self.presenter.auto_frame = on;
-    }
-
-    /// What the camera is doing now (view, distance, angles, whether the size is known).
-    pub fn camera_readout(&self) -> Readout {
-        self.presenter.readout()
-    }
-
-    /// The camera to write to the title this tick (`Gameplay` while the studio is not active).
-    pub fn camera_mode(&self) -> CameraMode {
-        if self.studio_active {
-            self.presenter.camera().camera_mode()
-        } else {
-            CameraMode::Gameplay
-        }
-    }
-
-    pub fn stage(&self) -> &StagePresenter {
-        &self.presenter
-    }
-
-    pub fn camera_widget(&self) -> CameraWidget {
-        if self.studio_active {
-            CameraWidget::from_readout(&self.presenter.readout())
-        } else if self.section_cam {
-            CameraWidget { avail: camera_ui::CameraAvail::Ready, active: self.section_view, moving: false }
-        } else {
-            CameraWidget::locked(camera_ui::LOCKED_REASON)
-        }
-    }
-
     /// Where the camera widget sits (bottom of the centre, over the title's character).
     pub(crate) fn camera_area(&self) -> Rect {
         let c = self.geo.centre;
         Rect::new(c.x, c.bottom() - 220.0, c.w, 220.0)
-    }
-
-    /// Canvas-pixel centre of a camera button (for scripted drivers and tests).
-    pub fn camera_btn_pos(&self, a: CameraAction) -> Option<(f32, f32)> {
-        let l = camera_ui::layout(self.camera_area());
-        l.buttons.iter().find(|(b, _)| *b == a).map(|(_, r)| ((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
     }
 
     /// A point on the stage that is not a camera button (for scripted drivers and tests).
@@ -6384,7 +5240,10 @@ impl App {
     /// left two thirds of the centre stay clear, so the character (the title's own, in the overlay) and its middle
     /// column stay visible while the panel is open.
     pub fn studio_panel_area(&self) -> Rect {
-        let (c, p) = (self.geo.centre, self.geo.panel);
+        Self::dock_of(self.geo.centre, self.geo.panel)
+    }
+
+    fn dock_of(c: Rect, p: Rect) -> Rect {
         // no room left for a centre stage (portrait, or a window narrower than the rail plus the panel): the dock is
         // the panel alone, kept inside the window, so its width is never negative or beyond the screen
         if c.w <= 0.0 {
@@ -6403,15 +5262,16 @@ impl App {
         }
         let area = self.studio_panel_area();
         g.rrect(area, 0.0, GRAPHITE.with_alpha(246));
-        let hover = self.mouse_px.map(|(x, y)| (x / self.scale, y / self.scale));
-        let l = self.panel.borrow_mut().draw(g, &self.world, area, hover);
+        let hover = match self.hit {
+            Hit::Studio(t) => Some(t),
+            _ => None,
+        };
+        let l = self.panel.borrow_mut().draw(g, &self.world, area, hover, self.device == Device::Pad && self.focus_target == FocusTarget::Panel);
         *self.panel_layout.borrow_mut() = Some(l);
     }
 
-    /// The pointer is over the live stage: the centre, minus the dock while the studio panel is open (the left two thirds
-    /// of the centre stay usable for orbit and zoom). The model browser still covers the whole stage's input.
     fn over_live_stage(&self, mouse: Option<(f32, f32)>) -> bool {
-        self.cam_live()
+        self.section_cam
             && !self.mb_open
             && mouse.is_some_and(|(x, y)| {
                 let (x, y) = (x / self.scale, y / self.scale);
@@ -6419,143 +5279,45 @@ impl App {
             })
     }
 
-    /// (footwear category on Clothing, makeup category on Hair).
-    fn cam_key(&self) -> (bool, bool) {
-        let cat = self.category.as_deref();
-        (
-            self.tab == Tab::Clothing && matches!(cat, Some("Shoes" | "Socks"))
-                || self.tab == Tab::Makeup && cat == Some("Toenails"),
-            self.tab == Tab::Makeup && !matches!(cat, Some("Fingernails" | "Toenails" | "Nails")),
-        )
-    }
-
-    fn cam_area_of_tab(&self) -> StudioArea {
-        match self.tab {
-            Tab::Character => StudioArea::Character,
-            Tab::Body | Tab::Skin => StudioArea::Body,
-            Tab::Face | Tab::Eyes => StudioArea::Face,
-            Tab::Hair => StudioArea::Hair,
-            Tab::Makeup => StudioArea::Face,
-            Tab::Clothing => StudioArea::Clothing,
-            Tab::Headwear => StudioArea::Hair,
-            Tab::Accessories | Tab::Tattoos => StudioArea::Details,
-            Tab::Looks => StudioArea::Looks,
-            // the whole figure moves
-            Tab::Animations => StudioArea::Body,
-            Tab::Settings => StudioArea::Character,
-            Tab::Addon => StudioArea::Body,
-            Tab::Fur => StudioArea::Clothing,
-        }
-    }
-
-    /// Area-to-view policy, applied once per screen change: Hair upper body, Shoes/Socks feet, Face and Makeup
-    /// face close-up, otherwise full body. One request to the presenter, never a lock; `auto_frame` off skips it.
-    fn frame_for_screen(&mut self) {
-        let key = self.cam_key();
-        self.cam_frame_key = key;
-        if key.1 {
-            if self.presenter.auto_frame {
-                self.presenter.select_view(ViewPreset::FaceCloseUp);
-            }
-        } else {
-            self.presenter.area_changed(self.cam_area_of_tab(), key.0);
-        }
-    }
-
-    fn camera_action(&mut self, a: CameraAction) {
-        if !self.studio_active {
-            if self.section_cam {
-                self.section_action(a);
-            }
-            return;
-        }
-        match a {
-            CameraAction::View(v) => self.presenter.select_view(v),
-            CameraAction::Reset => self.presenter.reset(),
-            _ => self.cam_press = Some((a, self.now + CAM_PRESS_MIN_MS)),
-        }
-    }
-
-    /// Routes this frame's camera input and advances the camera in fixed steps. Does nothing while locked.
-    fn camera_tick(&mut self, input: &Input, dt: u32, scale: f32) {
-        if !self.studio_active && self.section_cam {
-            self.section_tick(input, dt, scale);
-            return;
-        }
-        if !self.studio_active {
-            self.cam_acc = 0.0;
-            self.cam_pending = CameraInput::default();
-            self.cam_press = None;
+    fn camera_tick(&mut self, input: &Input, scale: f32) {
+        if !self.section_cam {
             self.drag_from = None;
             self.prev_down = input.mouse_down;
             return;
         }
-        let c = self.geo.centre;
-        if c.w > 0.0 && c.h > 0.0 {
-            self.presenter.set_aspect(c.w / c.h);
-        }
         let over = self.over_live_stage(input.mouse);
-        // a drag ends when the model browser opens over it or the pointer becomes unavailable (the studio panel only
-        // blocks a drag that STARTS in its dock: `over` is false there)
-        if self.mb_open || input.mouse.is_none() {
-            self.drag_from = None;
+        if let Some((dx, dy)) = self.stage_drag(input, over) {
+            let s = scale.max(0.01);
+            self.section_out.dyaw -= dx / s * SECTION_DRAG;
+            self.section_out.dpitch += dy / s * SECTION_DRAG;
         }
-        // orbit by dragging on the stage (design units, so the feel does not depend on the resolution)
-        if input.mouse_down {
-            if let Some(p) = input.mouse {
-                match self.drag_from {
-                    Some(prev) => {
-                        self.cam_pending.drag_dx += (p.0 - prev.0) / scale;
-                        self.cam_pending.drag_dy += (p.1 - prev.1) / scale;
-                        self.drag_from = Some(p);
-                    }
-                    None if !self.prev_down && over && self.hit == Hit::None => self.drag_from = Some(p),
-                    None => {}
-                }
-            }
-        } else {
-            self.drag_from = None;
-        }
-        self.prev_down = input.mouse_down;
         if input.wheel != 0.0 && over {
-            self.cam_pending.wheel_notches -= input.wheel;
+            self.section_out.zoom *= (input.wheel * SECTION_WHEEL).exp();
         }
         if input.middle_click && over {
-            self.presenter.reset();
+            self.section_out = SectionCamInput { reset: true, ..SectionCamInput::default() };
         }
-        if let Some((_, until)) = self.cam_press {
-            if !input.mouse_down && self.now >= until {
-                self.cam_press = None;
+    }
+
+    fn stage_drag(&mut self, input: &Input, over: bool) -> Option<(f32, f32)> {
+        // a drag ends when the model browser opens over it or the pointer becomes unavailable (the studio panel only
+        // blocks a drag that STARTS in its dock: `over` is false there)
+        if self.mb_open || input.mouse.is_none() || !input.mouse_down {
+            self.drag_from = None;
+        }
+        let mut moved = None;
+        if let (true, Some(p)) = (input.mouse_down, input.mouse) {
+            match self.drag_from {
+                Some(prev) => {
+                    moved = Some((p.0 - prev.0, p.1 - prev.1));
+                    self.drag_from = Some(p);
+                }
+                None if !self.prev_down && over && self.hit == Hit::None => self.drag_from = Some(p),
+                None => {}
             }
         }
-        // keys: the host's camera keys (not while typing in the search box) plus a held widget button
-        let cam_focus = self.focus_target == FocusTarget::Camera && self.camera_focusable();
-        let mut keys = if self.search_focus || !cam_focus { CameraKeys::default() } else { input.cam_keys };
-        if let Some(h) = self.cam_press.and_then(|(a, _)| a.held()) {
-            keys.orbit_left |= h.orbit_left;
-            keys.orbit_right |= h.orbit_right;
-            keys.orbit_up |= h.orbit_up;
-            keys.orbit_down |= h.orbit_down;
-            keys.zoom_in |= h.zoom_in;
-            keys.zoom_out |= h.zoom_out;
-        }
-        let stick_ok = !self.search_focus && !self.mb_open;
-        let (sx, sy) = if stick_ok { input.cam_stick } else { (0.0, 0.0) };
-        let trig = if cam_focus && !self.search_focus { input.cam_trigger } else { 0.0 };
-        let stick = CameraInput { stick_x: sx, stick_y: sy, zoom_trigger: trig, ..CameraInput::default() };
-        self.cam_acc += dt as f32;
-        let mut n = 0;
-        while self.cam_acc >= CAM_STEP_MS && n < CAM_MAX_STEPS {
-            // deltas (drag, wheel) go in once, on the first step that can take them; rates go in every step
-            let base = CameraInput { drag_dx: self.cam_pending.drag_dx, drag_dy: self.cam_pending.drag_dy, wheel_notches: self.cam_pending.wheel_notches, ..stick };
-            self.cam_pending = CameraInput::default();
-            self.presenter.frame_keys(CAM_STEP_MS, &keys, &base);
-            self.cam_acc -= CAM_STEP_MS;
-            n += 1;
-        }
-        if n == CAM_MAX_STEPS {
-            self.cam_acc = 0.0;
-        }
+        self.prev_down = input.mouse_down;
+        moved
     }
 }
 
@@ -6567,17 +5329,13 @@ pub struct SectionCamInput {
     pub dpitch: f32,
     /// Distance factor (above 1 farther).
     pub zoom: f32,
-    /// An angle button: the turn to set, from the section's own framing (radians).
-    pub yaw_to: Option<f32>,
-    /// A framing button: the body part to frame in place of the section's own.
-    pub frame: Option<ViewPreset>,
     /// Reset: back to the section's own framing, no turn, no zoom.
     pub reset: bool,
 }
 
 impl Default for SectionCamInput {
     fn default() -> Self {
-        SectionCamInput { dyaw: 0.0, dpitch: 0.0, zoom: 1.0, yaw_to: None, frame: None, reset: false }
+        SectionCamInput { dyaw: 0.0, dpitch: 0.0, zoom: 1.0, reset: false }
     }
 }
 
@@ -6587,58 +5345,23 @@ impl SectionCamInput {
     }
 }
 
-/// Held orbit buttons and keys turn the section camera this fast (radians a second) and zoom it by this factor a second.
-const SECTION_YAW_RATE: f32 = 1.6;
-const SECTION_PITCH_RATE: f32 = 0.9;
-const SECTION_ZOOM_RATE: f32 = 1.2;
-/// A drag of one design pixel turns it this far (radians); a wheel notch zooms by this exponent.
 const SECTION_DRAG: f32 = 0.008;
 const SECTION_WHEEL: f32 = 0.12;
 
-/// The turn (radians, from the section's own framing, which faces the character) an angle button stands for;
-/// `None` for the framing buttons.
-pub fn section_angle(v: ViewPreset) -> Option<f32> {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    Some(match v {
-        ViewPreset::Front => 0.0,
-        ViewPreset::ThreeQuarter => 0.6,
-        ViewPreset::ThreeQuarterLeft => -0.6,
-        ViewPreset::SideLeft => FRAC_PI_2,
-        ViewPreset::SideRight => -FRAC_PI_2,
-        ViewPreset::Rear => PI,
-        ViewPreset::FullBody | ViewPreset::UpperBody | ViewPreset::FaceCloseUp | ViewPreset::FeetInspection => return None,
-    })
-}
-
-// ---- section camera ---------------------------------------------------------------------------------------------
-//
-// While the host's section camera frames the preview (`set_section_cam(true)`) and the studio is not Active, the
-// camera widget under the character is live and drives that camera: angle buttons turn it, framing buttons pick the
-// body part, held zoom/orbit buttons, keys, drag on the stage and the wheel move it, Reset and middle click go back
-// to the section's own framing. The host drains `take_section_cam_input` each tick. The stick and triggers go to the
-// section camera in the host, not here.
 impl App {
-    /// The host's section camera is framing the preview now (or not).
     /// The pad's selector is on a colour wheel (Hair "Any colour" or a fur zone's picker).
     pub fn wheel_selected(&self) -> bool {
         matches!(self.device, Device::Pad)
             && !self.panel_open
             && !self.search_focus
-            && self.wear_confirm.is_none()
-            && self.target_confirm.is_none()
+            && self.prompts.is_empty()
             && !self.mb_open
-            && ((self.hair_colour_shown() && self.hair_colour.wheel_focused())
-                || (self.fur_colour_open_item().is_some() && self.fur_colour.wheel_focused())
-                || (self.tab == Tab::Eyes && self.eye_sliders.wheel_focused()))
+            && self.page().is_some_and(|p| self.pages.get(p).wheel_focused())
     }
 
     /// The sticks drive the selected wheel (else the camera): R3 swaps (`toggle_wheel_cam`, owner 12-12).
     pub fn wheel_sticks_on(&self) -> bool {
         self.wheel_selected() && !self.wheel_cam
-    }
-
-    pub fn wheel_cam(&self) -> bool {
-        self.wheel_cam
     }
 
     pub fn toggle_wheel_cam(&mut self) {
@@ -6651,27 +5374,9 @@ impl App {
         if !self.wheel_sticks_on() {
             return false;
         }
-        if self.hair_colour_shown() {
-            let ch = self.hair_colour.stick(left, right, dt_s);
-            self.dirty |= ch;
-            return ch;
-        }
-        if self.tab == Tab::Eyes && self.eye_sliders.wheel_focused() {
-            let ch = self.eye_sliders.stick(left, right, dt_s);
-            self.dirty |= ch;
-            return ch;
-        }
-        let Some(item) = self.fur_colour_open_item() else { return false };
-        let act = build_fur_picker_view(&self.fur_palettes, &self.colourways, &self.mat_overrides, self.colourway_lead, item, self.fur_colour.suit_mask_only())
-            .and_then(|pv| self.fur_colour.stick(&pv, left, right, dt_s));
-        match act {
-            Some(act) => {
-                self.apply_fur_colour_action(act);
-                self.dirty = true;
-                true
-            }
-            None => false,
-        }
+        let changed = self.page().is_some_and(|p| self.with_page(p, |page, env| page.stick(env, left, right, dt_s)));
+        self.dirty |= changed;
+        changed
     }
 
     pub fn set_section_cam(&mut self, on: bool) {
@@ -6679,16 +5384,9 @@ impl App {
             return;
         }
         self.section_cam = on;
-        self.cam_press = None;
         self.drag_from = None;
         if !on {
             self.section_out = SectionCamInput::default();
-            if !self.studio_active {
-                self.cam_focus = None;
-                if self.focus_target == FocusTarget::Camera {
-                    self.focus_target = FocusTarget::Browser;
-                }
-            }
         }
     }
 
@@ -6696,86 +5394,9 @@ impl App {
         self.section_cam
     }
 
-    /// The camera widget is live: the studio is Active, or the section camera frames the preview.
-    pub(crate) fn cam_live(&self) -> bool {
-        self.studio_active || self.section_cam
-    }
-
     /// What the widget asked of the section camera since the last call (then nothing).
     pub fn take_section_cam_input(&mut self) -> SectionCamInput {
         std::mem::take(&mut self.section_out)
-    }
-
-    /// A new screen (tab or category): the section frames it its own way again, so no button stays lit.
-    pub fn section_screen_changed(&mut self) {
-        self.section_view = None;
-    }
-
-    fn section_action(&mut self, a: CameraAction) {
-        match a {
-            CameraAction::View(v) => {
-                match section_angle(v) {
-                    Some(yaw) => self.section_out.yaw_to = Some(yaw),
-                    None => self.section_out.frame = Some(v),
-                }
-                self.section_view = Some(v);
-            }
-            CameraAction::Reset => {
-                self.section_out = SectionCamInput { reset: true, ..SectionCamInput::default() };
-                self.section_view = None;
-            }
-            _ => self.cam_press = Some((a, self.now + CAM_PRESS_MIN_MS)),
-        }
-    }
-
-    fn section_tick(&mut self, input: &Input, dt: u32, scale: f32) {
-        let over = self.over_live_stage(input.mouse);
-        if self.mb_open || input.mouse.is_none() {
-            self.drag_from = None;
-        }
-        if input.mouse_down {
-            if let Some(p) = input.mouse {
-                match self.drag_from {
-                    Some(prev) => {
-                        let s = scale.max(0.01);
-                        self.section_out.dyaw -= (p.0 - prev.0) / s * SECTION_DRAG;
-                        self.section_out.dpitch += (p.1 - prev.1) / s * SECTION_DRAG;
-                        self.drag_from = Some(p);
-                    }
-                    None if !self.prev_down && over && self.hit == Hit::None => self.drag_from = Some(p),
-                    None => {}
-                }
-            }
-        } else {
-            self.drag_from = None;
-        }
-        self.prev_down = input.mouse_down;
-        if input.wheel != 0.0 && over {
-            self.section_out.zoom *= (input.wheel * SECTION_WHEEL).exp();
-        }
-        if input.middle_click && over {
-            self.section_action(CameraAction::Reset);
-        }
-        if let Some((_, until)) = self.cam_press {
-            if !input.mouse_down && self.now >= until {
-                self.cam_press = None;
-            }
-        }
-        let cam_focus = self.focus_target == FocusTarget::Camera && self.camera_focusable();
-        let mut keys = if self.search_focus || !cam_focus { CameraKeys::default() } else { input.cam_keys };
-        if let Some(h) = self.cam_press.and_then(|(a, _)| a.held()) {
-            keys.orbit_left |= h.orbit_left;
-            keys.orbit_right |= h.orbit_right;
-            keys.orbit_up |= h.orbit_up;
-            keys.orbit_down |= h.orbit_down;
-            keys.zoom_in |= h.zoom_in;
-            keys.zoom_out |= h.zoom_out;
-        }
-        let t = dt.min(100) as f32 / 1000.0;
-        let axis = |a: bool, b: bool| f32::from(u8::from(a)) - f32::from(u8::from(b));
-        self.section_out.dyaw += axis(keys.orbit_left, keys.orbit_right) * SECTION_YAW_RATE * t;
-        self.section_out.dpitch += axis(keys.orbit_up, keys.orbit_down) * SECTION_PITCH_RATE * t;
-        self.section_out.zoom *= (axis(keys.zoom_out, keys.zoom_in) * SECTION_ZOOM_RATE * t).exp();
     }
 }
 
@@ -6793,17 +5414,13 @@ impl App {
         if on {
             // the panel and the model browser share the dock: opening one closes the other (pure view state)
             self.set_model_browser_open(false);
-            self.fur_colour.close();
-        }
-        self.panel_open = on;
-        if on {
+            self.pages.fur.close();
             // typed text and `/` must not reach the hidden wardrobe search while the panel owns the keys
             self.search_focus = false;
         }
+        self.panel_open = on;
         *self.panel_layout.borrow_mut() = None;
         self.drag_from = None;
-        self.cam_pending = CameraInput::default();
-        self.cam_press = None;
         self.set_focus_target(if on { FocusTarget::Panel } else { FocusTarget::Browser });
     }
 
@@ -6811,31 +5428,17 @@ impl App {
         self.panel_open
     }
 
-    /// The world status the panel shows (phase, facets, notes, refusal, recovery, entry state, availability).
-    pub fn set_world_status(&mut self, v: WorldStatusView) {
-        self.world = v;
+    pub(crate) fn sync_studio(&mut self, sample: Option<&cac_core::StudioSample>) {
+        if self.studio_input.as_ref() != sample {
+            self.world = crate::studio_bridge::panel_status(sample, self.selected_environment());
+            self.studio_input = sample.cloned();
+        }
     }
 
     pub fn world_status(&self) -> &WorldStatusView {
         &self.world
     }
 
-    /// Shows the entry refusal banner (or clears it with `None`). The banner is also cleared when the selected
-    /// environment changes.
-    pub fn set_entry_refusal(&mut self, r: Option<EntryRefusal>) {
-        self.world.refusal = r;
-    }
-
-    /// The player's remembered choice, from the host. Not reported back as an action. False when it is locked.
-    pub fn set_selected_environment(&mut self, e: Environment) -> bool {
-        let ok = self.panel.borrow_mut().select(&self.world, e);
-        if ok {
-            self.reported_env = e;
-        }
-        ok
-    }
-
-    /// The environment chosen in the panel; it persists across redraws and phase changes.
     pub fn selected_environment(&self) -> Environment {
         self.panel.borrow().selected()
     }
@@ -6845,36 +5448,8 @@ impl App {
         std::mem::take(&mut self.panel_actions)
     }
 
-    /// Whether the host confirms the title applied the camera (read back). Default false: the readout says "requested".
-    pub fn set_camera_applied(&mut self, applied: bool) {
-        self.camera_applied = applied;
-    }
-
-    pub fn camera_applied(&self) -> bool {
-        self.camera_applied
-    }
-
-    /// The host's own orbit and zoom keys for the hint line (for example "A D W S orbit, Q E zoom"); `None` = unknown.
-    pub fn set_camera_key_hint(&mut self, keys: Option<String>) {
-        self.cam_key_hint = keys;
-    }
-
     pub fn focus_target(&self) -> FocusTarget {
         self.focus_target
-    }
-
-    /// The camera button that has the keyboard / pad focus, if the camera has it.
-    pub fn camera_focus(&self) -> Option<CameraAction> {
-        if self.focus_target == FocusTarget::Camera {
-            self.cam_focus
-        } else {
-            None
-        }
-    }
-
-    /// Where the wardrobe grid is scrolling to (design units), for tests and scripted drivers.
-    pub fn grid_scroll_target(&self) -> f32 {
-        self.scroll_target
     }
 
     /// How far the panel is scrolled (design units).
@@ -6887,96 +5462,27 @@ impl App {
         self.panel.borrow().focus()
     }
 
-    /// Canvas-pixel centre of a panel control, from the layout last drawn (for scripted drivers and tests).
-    pub fn panel_target_pos(&self, t: Target) -> Option<(f32, f32)> {
-        let l = self.panel_layout.borrow();
-        let r = l.as_ref()?.rect_of(t)?;
-        Some(((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
-    pub(crate) fn camera_hint_text(&self) -> String {
-        let h = if self.focus_target == FocusTarget::Camera {
-            camera_ui::HintFor::PadFocused
-        } else if self.device == Device::Pad {
-            camera_ui::HintFor::Pad
-        } else {
-            camera_ui::HintFor::Mouse
-        };
-        camera_ui::hint_for(h, self.cam_key_hint.as_deref())
-    }
-
     fn set_focus_target(&mut self, t: FocusTarget) {
         self.focus_target = t;
-        if t != FocusTarget::Panel {
-            self.panel.borrow_mut().focus_visible = false;
-        }
-        if t == FocusTarget::Camera && self.cam_focus.is_none() {
-            self.cam_focus = Some(CameraAction::View(self.presenter.readout().view.unwrap_or(ViewPreset::Front)));
-        }
     }
 
-    fn camera_focusable(&self) -> bool {
-        self.camera_widget_shown && self.cam_live() && !self.panel_open && self.camera_widget().is_ready()
-    }
-
-    /// Queues a panel action for the host and reports a selection the panel made on its own (a click, a key, or the
-    /// host's availability changing under it). Choosing another environment clears the refusal banner.
-    fn after_panel(&mut self, a: Option<PanelAction>) {
-        match a {
-            None | Some(PanelAction::SelectEnvironment(_)) => {}
-            Some(a) => {
-                if self.panel_actions.len() < 64 {
-                    self.panel_actions.push(a);
-                }
-            }
+    fn after_panel(&mut self, action: Option<PanelAction>) {
+        let Some(action) = action else { return };
+        if let PanelAction::SelectEnvironment(env) = action {
+            self.world = crate::studio_bridge::panel_status(self.studio_input.as_ref(), env);
         }
-        self.sync_selection();
-    }
-
-    fn sync_selection(&mut self) {
-        let sel = self.panel.borrow().selected();
-        if sel != self.reported_env {
-            self.reported_env = sel;
-            self.world.refusal = None;
-            if self.panel_actions.len() < 64 {
-                self.panel_actions.push(PanelAction::SelectEnvironment(sel));
-            }
+        if self.panel_actions.len() < 64 {
+            self.panel_actions.push(action);
         }
     }
 
-    fn panel_click(&mut self, mouse: Option<(f32, f32)>) {
-        let Some(p) = mouse else { return };
-        self.set_focus_target(FocusTarget::Panel);
-        let (x, y) = (p.0 / self.scale, p.1 / self.scale);
-        let area = self.studio_panel_area();
-        let l = match self.panel_layout.borrow().as_ref() {
-            Some(l) if l.area == area => l.clone(),
-            _ => self.panel.borrow().layout(None, &self.world, area),
-        };
-        let a = self.panel.borrow_mut().click(&self.world, &l, x, y);
-        self.after_panel(a);
-    }
-
-    /// One panel key. Back steps back inside the panel; with nowhere left to step it closes the panel, except while the
-    /// world needs a decision (recovery required or a failed restore): then the last step is a no-op with a visible hint.
     fn panel_key(&mut self, pk: PanelKey) {
         let at_top = pk == PanelKey::Back && self.panel.borrow().at_top();
-        let blocked = at_top && self.world.blocks_panel_close();
         let a = self.panel.borrow_mut().key(&self.world, pk);
         self.after_panel(a);
-        if blocked {
-            self.note(PANEL_CLOSE_BLOCKED, Tone::Warn);
-        } else if at_top {
+        if at_top {
             self.set_studio_panel_open(false);
         }
-    }
-
-    /// Back for the open panel (the Back key while it has focus, and a right click anywhere).
-    fn panel_back(&mut self) {
-        if self.focus_target != FocusTarget::Panel {
-            self.set_focus_target(FocusTarget::Panel);
-        }
-        self.panel_key(PanelKey::Back);
     }
 
     /// Keyboard / pad routing for the studio focus targets. True when the key was consumed.
@@ -6985,73 +5491,34 @@ impl App {
             return false;
         }
         if k == Key::StudioFocus {
-            // a CLOSED panel is part of the cycle while the world needs the player (recovery, failed restore, active,
-            // leaving): the focus key then reopens it, so a pad alone can always get back to Retry / Keep / Leave
-            let panel = self.panel_open || self.world.needs_attention();
-            let order = [(panel, FocusTarget::Panel), (self.camera_focusable(), FocusTarget::Camera), (true, FocusTarget::Browser)];
-            let avail: Vec<FocusTarget> = order.iter().filter(|(ok, _)| *ok).map(|(_, t)| *t).collect();
-            let i = avail.iter().position(|t| *t == self.focus_target).unwrap_or(avail.len() - 1);
-            let next = avail[(i + 1) % avail.len()];
-            if next == FocusTarget::Panel && !self.panel_open {
-                self.set_studio_panel_open(true);
-            } else {
-                self.set_focus_target(next);
+            let focus = if self.panel_open && self.focus_target != FocusTarget::Panel { FocusTarget::Panel } else { FocusTarget::Browser };
+            self.set_focus_target(focus);
+            return true;
+        }
+        if !self.panel_open {
+            return false;
+        }
+        if self.focus_target == FocusTarget::Browser {
+            // the panel is open but the focus was moved off it (a click on the rail or the top bar): the covered
+            // wardrobe still gets no key; Back only returns the focus to the panel, V cycles as usual
+            if k == Key::Back {
+                self.set_focus_target(FocusTarget::Panel);
             }
             return true;
         }
-        match self.focus_target {
-            FocusTarget::Panel if self.panel_open => {
-                let pk = match k {
-                    Key::Up => PanelKey::Up,
-                    Key::Down => PanelKey::Down,
-                    Key::Accept => PanelKey::Accept,
-                    // Back never falls through to the browser (it would discard a try-on preview): it steps back
-                    // inside the panel, and closes the panel once there is nowhere left to step back to.
-                    Key::Back => PanelKey::Back,
-                    // every other key is consumed: the wardrobe is hidden behind the dock and must not act (Save, Undo,
-                    // Redo, Reset, tabs, categories, variants, Fits, Left/Right ...)
-                    _ => return true,
-                };
-                self.panel_key(pk);
-                true
-            }
-            // the panel is open but the focus was moved off it (a click on the rail or the top bar): the covered
-            // wardrobe still gets no key; Back only returns the focus to the panel, V cycles as usual
-            FocusTarget::Browser if self.panel_open => {
-                if k == Key::Back {
-                    self.set_focus_target(FocusTarget::Panel);
-                }
-                true
-            }
-            FocusTarget::Camera if self.camera_focusable() => {
-                let cur = self.cam_focus.unwrap_or(CameraAction::View(ViewPreset::Front));
-                let l = camera_ui::layout(self.camera_area());
-                match k {
-                    Key::Left | Key::Right | Key::Up | Key::Down => {
-                        let (dx, dy) = match k {
-                            Key::Left => (-1, 0),
-                            Key::Right => (1, 0),
-                            Key::Up => (0, -1),
-                            _ => (0, 1),
-                        };
-                        self.cam_focus = l.step(cur, dx, dy).or(Some(cur));
-                    }
-                    Key::Accept => self.camera_action(cur),
-                    Key::Reset => self.camera_action(CameraAction::Reset),
-                    // the triggers zoom while the camera has the focus; they must not also step the category
-                    Key::CatPrev | Key::CatNext => {}
-                    Key::Back => self.set_focus_target(FocusTarget::Browser),
-                    _ => return false,
-                }
-                true
-            }
-            FocusTarget::Panel | FocusTarget::Camera => {
-                // the target went away (panel closed, studio off): fall back to the browser
-                self.focus_target = FocusTarget::Browser;
-                false
-            }
-            FocusTarget::Browser => false,
-        }
+        let pk = match k {
+            Key::Up => PanelKey::Up,
+            Key::Down => PanelKey::Down,
+            Key::Accept => PanelKey::Accept,
+            // Back never falls through to the browser (it would discard a try-on preview): it steps back
+            // inside the panel, and closes the panel once there is nowhere left to step back to.
+            Key::Back => PanelKey::Back,
+            // every other key is consumed: the wardrobe is hidden behind the dock and must not act (Save, Undo,
+            // Redo, Reset, tabs, categories, variants, Fits, Left/Right ...)
+            _ => return true,
+        };
+        self.panel_key(pk);
+        true
     }
 }
 
@@ -7076,20 +5543,28 @@ struct ModelConfirm {
     protagonist: ModelProtagonist,
     name: String,
     reason: String,
-    focus: ConfirmButton,
+}
+
+#[derive(Clone, Debug)]
+enum Prompt {
+    Wear { closing: bool },
+    Target(Confirm),
+    Model(ModelConfirm),
+}
+
+impl Prompt {
+    fn layer(&self) -> u8 {
+        match self {
+            Self::Model(_) => 0,
+            Self::Target(_) => 1,
+            Self::Wear { .. } => 2,
+        }
+    }
 }
 
 const MB_QUEUE_MAX: usize = 64;
 
-/// Shown when Back would close the studio panel while the world needs a decision (recovery or a failed restore).
-pub const PANEL_CLOSE_BLOCKED: &str = "Choose Retry or Keep the record";
-
 impl App {
-    /// The dock (right-hand panel plus the right third of the stage) is occupied by the studio panel or the model browser.
-    pub(crate) fn dock_open(&self) -> bool {
-        self.panel_open || self.mb_open
-    }
-
     /// Replaces the catalog the browser lists (Lucia and Jason are always present). Drops a pending confirm. Facts come
     /// from local static data only, so unmeasured models are Experimental or lower, never Works or Likely.
     /// Gives the clothing browser its item imagery (a card picture and a swatch per exact item id), or takes it away.
@@ -7110,7 +5585,7 @@ impl App {
         b.set_random_pool(self.random_pool.clone());
         *self.mbrowser.borrow_mut() = b;
         *self.mb_layout.borrow_mut() = None;
-        self.mb_confirm = None;
+        self.prompts.retain(|(p, _)| !matches!(p, Prompt::Model(_)));
     }
 
     /// Who is played, as the host READ it. `Unknown` is allowed and is never guessed from anything else; it makes every
@@ -7158,20 +5633,13 @@ impl App {
         if on == self.mb_open {
             return;
         }
+        self.mb_open = on;
         if on {
             self.set_studio_panel_open(false);
             self.search_focus = false;
             self.drag_from = None;
-            self.cam_pending = CameraInput::default();
-            self.cam_press = None;
-            if self.focus_target != FocusTarget::Browser {
-                self.set_focus_target(FocusTarget::Browser);
-            }
-            self.mbrowser.borrow_mut().focus_visible = false;
-            self.mb_open = true;
         } else {
-            self.mb_open = false;
-            self.mb_confirm = None;
+            self.prompts.retain(|(p, _)| !matches!(p, Prompt::Model(_)));
             *self.mb_layout.borrow_mut() = None;
         }
     }
@@ -7223,8 +5691,6 @@ impl App {
         std::mem::take(&mut self.mb_actions)
     }
 
-    /// The model the browser has selected and its catalogue kind (`None` kind = not classified), for
-    /// `set_character(who, key, kind)` once the host really shows that model. Selecting alone changes nothing.
     pub fn browser_selection(&self) -> Option<(u64, Option<Kind>)> {
         let b = self.mbrowser.borrow();
         let k = b.selected()?;
@@ -7238,29 +5704,7 @@ impl App {
 
     /// The confirm card's focused button, while it is shown.
     pub fn model_confirm_focus(&self) -> Option<ConfirmButton> {
-        self.mb_confirm.as_ref().map(|c| c.focus)
-    }
-
-    /// Canvas-pixel centre of a confirm button (for scripted drivers and tests).
-    pub fn model_confirm_pos(&self, b: ConfirmButton) -> Option<(f32, f32)> {
-        self.mb_confirm.as_ref()?;
-        let r = model_confirm::layout(self.model_browser_area()).rect_of(b);
-        Some(((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
-    /// Canvas-pixel centre of a browser control from the layout last drawn (for scripted drivers and tests).
-    pub fn model_browser_target_pos(&self, t: BrowserTarget) -> Option<(f32, f32)> {
-        let cur = self.mbrowser.borrow().cursor();
-        let l = self.mb_layout.borrow();
-        let r = l.as_ref()?.rect_of(t, cur)?;
-        Some(((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
-    }
-
-    /// Canvas-pixel centre of the list row at filtered index `i`, when it was laid out (visible rows only).
-    pub fn model_browser_row_pos(&self, i: usize) -> Option<(f32, f32)> {
-        let l = self.mb_layout.borrow();
-        let (_, r) = l.as_ref()?.rows.iter().find(|(x, _)| *x == i)?;
-        Some(((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+        self.prompt_focus(|p| matches!(p, Prompt::Model(_)))
     }
 
     /// The last drawn browser layout (visible rows and control rects), for containment checks.
@@ -7275,13 +5719,16 @@ impl App {
         }
         let area = self.model_browser_area();
         g.rrect(area, 0.0, GRAPHITE.with_alpha(246));
-        let hover = self.mouse_px.map(|(x, y)| (x / self.scale, y / self.scale));
-        let l = self.mbrowser.borrow_mut().draw(g, area, if self.mb_confirm.is_some() { None } else { hover });
+        let hover = match self.hit {
+            Hit::Browser(t) => Some(t),
+            _ => None,
+        };
+        let l = self.mbrowser.borrow_mut().draw(g, area, hover, self.device == Device::Pad);
         *self.mb_layout.borrow_mut() = Some(l);
-        if let Some(c) = &self.mb_confirm {
+        if let Some((Prompt::Model(c), focus)) = self.prompts.first() {
             g.rrect(area, 0.0, Color::rgba(0, 120));
-            let cl = model_confirm::layout(area);
-            model_confirm::draw(g, &cl, &model_confirm::body_text(&c.name, &c.reason), c.focus, hover);
+            let body = model_confirm::body_text(&c.name, &c.reason);
+            model_confirm::draw(g, &model_confirm::layout(area), (model_confirm::TITLE, &body), WARNING, 5, model_confirm::model_buttons(), *focus, self.confirm_hover());
         }
     }
 
@@ -7324,7 +5771,7 @@ impl App {
                         }
                     };
                     if v.level == Level::Experimental {
-                        self.mb_confirm = Some(ModelConfirm { key, mechanism, protagonist, name, reason: v.reason.to_string(), focus: ConfirmButton::Keep });
+                        self.ask(Prompt::Model(ModelConfirm { key, mechanism, protagonist, name, reason: v.reason.to_string() }));
                     } else {
                         self.mb_push(a);
                     }
@@ -7337,7 +5784,8 @@ impl App {
     /// The answer to the confirm card. `Apply` re-checks the gate first: if the verdict, the toggle or the protagonist
     /// changed meanwhile nothing is queued.
     fn answer_confirm(&mut self, b: ConfirmButton) {
-        let Some(c) = self.mb_confirm.take() else { return };
+        if !matches!(self.prompts.last(), Some((Prompt::Model(_), _))) { return; }
+        let Some((Prompt::Model(c), _)) = self.prompts.pop() else { unreachable!() };
         if b == ConfirmButton::Apply && self.mb_apply_allowed(c.key, c.mechanism, c.protagonist) {
             self.mb_push(BrowserAction::Apply { key: c.key, mechanism: c.mechanism, protagonist: c.protagonist });
         } else if b == ConfirmButton::Apply {
@@ -7347,13 +5795,11 @@ impl App {
 
     fn model_browser_key(&mut self, k: Key) {
         self.device = Device::Pad;
-        if let Some(c) = self.mb_confirm.as_mut() {
+        if let Some((Prompt::Model(_), f)) = self.prompts.last_mut() {
             match k {
-                Key::Left | Key::Right | Key::Up | Key::Down | Key::TabNext | Key::TabPrev => {
-                    c.focus = if c.focus == ConfirmButton::Keep { ConfirmButton::Apply } else { ConfirmButton::Keep };
-                }
+                Key::Left | Key::Right | Key::Up | Key::Down | Key::TabNext | Key::TabPrev => *f = flip(*f),
                 Key::Accept => {
-                    let f = c.focus;
+                    let f = *f;
                     self.answer_confirm(f);
                 }
                 // Back keeps the current model: it never applies and never reaches a try-on
@@ -7386,23 +5832,23 @@ impl App {
             Key::Redo => BrowserKey::Favourite,
             Key::StudioFocus | Key::Undo | Key::Save | Key::Wear | Key::Reset | Key::ClearKind | Key::Fits | Key::Categories | Key::VarNext | Key::VarPrev => return,
         };
-        if matches!(bk, BrowserKey::Up | BrowserKey::Down | BrowserKey::Left | BrowserKey::Right) {
-            let area = self.model_browser_area();
-            let cached = self.mb_layout.borrow().as_ref().filter(|l| l.area == area).cloned();
-            let l = cached.unwrap_or_else(|| self.mbrowser.borrow().layout(None, area));
-            self.mbrowser.borrow_mut().key_spatial(bk, &l);
-            return;
-        }
-        self.mbrowser.borrow_mut().key(bk);
+        let l = self.mb_layout_now();
+        self.mbrowser.borrow_mut().key_spatial(bk, &l);
+    }
+
+    fn mb_layout_now(&self) -> BrowserLayout {
+        let area = self.model_browser_area();
+        let cached = self.mb_layout.borrow().as_ref().filter(|l| l.area == area).cloned();
+        cached.unwrap_or_else(|| self.mbrowser.borrow().layout(None, area))
     }
 
     /// This frame's input while the model browser is open. The wardrobe behind it gets nothing.
     fn handle_model_browser_input(&mut self, input: &Input) {
         self.search_focus = false;
         let area = self.model_browser_area();
-        let p = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
+        let p = self.to_design(input.mouse);
         // typed text first, so a key pressed with it (V while typing) cannot be both a command and a letter
-        if self.mb_confirm.is_none() && !input.typed.is_empty() {
+        if self.model_confirm_focus().is_none() && !input.typed.is_empty() {
             self.mbrowser.borrow_mut().type_text(&input.typed);
         }
         for k in &input.keys {
@@ -7414,36 +5860,18 @@ impl App {
         if !self.mb_open {
             return;
         }
-        let over = p.is_some_and(|(x, y)| area.contains(x, y));
-        if input.wheel != 0.0 && over && self.mb_confirm.is_none() {
-            if let Some((x, y)) = p {
-                let cached = self.mb_layout.borrow().as_ref().filter(|l| l.area == area).cloned();
-                let l = cached.unwrap_or_else(|| self.mbrowser.borrow().layout(None, area));
-                self.mbrowser.borrow_mut().scroll_by(&l, x, y, input.wheel * 120.0);
-            }
+        let over = p.filter(|&(x, y)| area.contains(x, y));
+        if let Some((x, y)) = over.filter(|_| input.wheel != 0.0 && self.model_confirm_focus().is_none()) {
+            let l = self.mb_layout_now();
+            self.mbrowser.borrow_mut().scroll_by(&l, x, y, input.wheel * 120.0);
         }
         if input.right_click {
             // right click is Back; it never discards a try-on
             self.model_browser_key(Key::Back);
             self.process_browser_actions();
         }
-        if input.click && self.mb_open {
-            if let (Some((x, y)), true) = (p, over) {
-                if self.mb_confirm.is_some() {
-                    if let Some(b) = model_confirm::hit(&model_confirm::layout(area), x, y) {
-                        self.answer_confirm(b);
-                    }
-                } else {
-                    let cached = self.mb_layout.borrow().as_ref().filter(|l| l.area == area).cloned();
-                    let l = cached.unwrap_or_else(|| self.mbrowser.borrow().layout(None, area));
-                    self.mbrowser.borrow_mut().click(&l, x, y);
-                    self.process_browser_actions();
-                }
-            } else {
-                // a click outside the dock (rail, top bar, stage) goes on as it always did
-                self.mbrowser.borrow_mut().focus_visible = false;
-                self.click();
-            }
+        if input.click {
+            self.press(self.hit, false);
         }
     }
 }
@@ -7486,18 +5914,14 @@ impl App {
 
     /// The Create NPC / Play as NPC confirm card is shown (its focused button).
     pub fn target_confirm_focus(&self) -> Option<ConfirmButton> {
-        self.target_confirm.as_ref().map(|c| c.1)
+        self.prompt_focus(|p| matches!(p, Prompt::Target(_)))
     }
 
     pub fn target_confirm_open(&self) -> Option<&Confirm> {
-        self.target_confirm.as_ref().map(|c| &c.0)
-    }
-
-    /// Canvas-pixel centre of a confirm button (scripted drivers and tests).
-    pub fn target_confirm_pos(&self, b: ConfirmButton) -> Option<(f32, f32)> {
-        self.target_confirm.as_ref()?;
-        let r = self.wear_confirm_layout().rect_of(b);
-        Some(((r.x + r.w / 2.0) * self.scale, (r.y + r.h / 2.0) * self.scale))
+        self.prompts.iter().find_map(|(p, _)| match p {
+            Prompt::Target(c) => Some(c),
+            _ => None,
+        })
     }
 
     /// The display name of a model key from the model list (else its key).
@@ -7527,7 +5951,7 @@ impl App {
                 match pick {
                     Some((key, _)) => {
                         let name = self.model_name(key);
-                        self.target_confirm = Some((Confirm::Create { key, name }, ConfirmButton::Keep));
+                        self.ask(Prompt::Target(Confirm::Create { key, name }));
                         self.search_focus = false;
                     }
                     None => {
@@ -7559,7 +5983,7 @@ impl App {
                     return;
                 }
                 let name = self.npc_name();
-                self.target_confirm = Some((Confirm::PlayAs { name }, ConfirmButton::Keep));
+                self.ask(Prompt::Target(Confirm::PlayAs { name }));
                 self.search_focus = false;
             }
             ts::Action::PlayBack => {
@@ -7577,8 +6001,7 @@ impl App {
         }
     }
 
-    fn answer_target(&mut self, b: ConfirmButton) {
-        let Some((c, _)) = self.target_confirm.take() else { return };
+    fn answer_target(&mut self, c: Confirm, b: ConfirmButton) {
         if b == ConfirmButton::Apply {
             if let Confirm::Create { .. } = c {
                 self.target_asked = Choice::Create;
@@ -7590,36 +6013,6 @@ impl App {
         }
     }
 
-    /// This frame's input while the confirm card is shown: only the card hears it (as the Wear card).
-    fn handle_target_confirm_input(&mut self, input: &Input) {
-        for k in &input.keys {
-            let Some(f) = self.target_confirm.as_ref().map(|c| c.1) else { return };
-            match k {
-                Key::Left | Key::Right | Key::Up | Key::Down | Key::TabNext | Key::TabPrev => {
-                    self.device = Device::Pad;
-                    if let Some(c) = self.target_confirm.as_mut() {
-                        c.1 = if f == ConfirmButton::Apply { ConfirmButton::Keep } else { ConfirmButton::Apply };
-                    }
-                }
-                Key::Accept => self.answer_target(f),
-                Key::Back => self.answer_target(ConfirmButton::Keep),
-                _ => {}
-            }
-        }
-        if self.target_confirm.is_none() {
-            return;
-        }
-        if input.right_click {
-            self.answer_target(ConfirmButton::Keep);
-        } else if input.click {
-            if let Some((x, y)) = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale)) {
-                if let Some(b) = model_confirm::hit(&self.wear_confirm_layout(), x, y) {
-                    self.answer_target(b);
-                }
-            }
-        }
-    }
-
     /// The lead the menu edits (the host: the played lead when the menu opens, the other lead after the swap). Each
     /// lead keeps its own Undo / Redo, saved looks and look in this menu: switching stores one and brings the other
     /// back (owner 12-11: "edit both of them at once and save looks for each").
@@ -7627,34 +6020,15 @@ impl App {
         if lead == self.body {
             return;
         }
-        let old = self.body;
-        let st = LeadState {
-            undo: std::mem::take(&mut self.undo),
-            redo: std::mem::take(&mut self.redo),
-            committed: Some(self.view.committed.clone()),
-            saved: std::mem::take(&mut self.saved),
-            look_sel: self.look_sel,
-            look_name: std::mem::take(&mut self.look_name),
-            baseline: self.baseline.take(),
-            saved_host_baseline: self.saved_host_baseline.take(),
-            wore_this_session: self.wore_this_session,
-        };
-        match self.lead_book.iter_mut().find(|(g, _)| *g == old) {
-            Some(e) => e.1 = st,
-            None => self.lead_book.push((old, st)),
+        self.lead.committed = Some(self.view.committed.clone());
+        let incoming = self.lead_book.remove(&lead).unwrap_or_default();
+        self.lead_book.insert(self.body, std::mem::replace(&mut self.lead, incoming));
+        self.lead.look_sel = self.lead.look_sel.min(self.lead.saved.len().min(LOOKS_SHOWN).saturating_sub(1));
+        if self.lead.look_name.trim().is_empty() {
+            self.lead.look_name = next_look_name(&self.lead.saved);
         }
-        let back = self.lead_book.iter().position(|(g, _)| *g == lead).map(|i| self.lead_book.remove(i).1);
-        let st = back.unwrap_or_default();
-        self.undo = st.undo;
-        self.redo = st.redo;
-        self.saved = st.saved;
-        self.look_sel = st.look_sel.min(self.saved.len().min(LOOKS_SHOWN).saturating_sub(1));
-        self.look_name = if st.look_name.trim().is_empty() { next_look_name(&self.saved) } else { st.look_name };
-        self.baseline = st.baseline;
-        self.saved_host_baseline = st.saved_host_baseline;
-        self.wore_this_session = st.wore_this_session;
         self.confirm_delete = None;
-        if let Some(c) = st.committed {
+        if let Some(c) = self.lead.committed.take() {
             self.last_committed = c.clone();
             self.backend.set_committed(c);
         }
@@ -7663,139 +6037,6 @@ impl App {
         self.set_body(lead);
         self.dirty = true;
     }
-}
-
-fn build_fur_picker_view<'a>(
-    palettes: &'a cac_core::fur_palette::PaletteTable,
-    colourways: &cac_core::colourway::ColourwayBook,
-    mat_overrides: &cac_core::mat_override::MatOverrideBook,
-    lead: Option<cac_core::colourway::Lead>,
-    item: u32,
-    mask_only: bool,
-) -> Option<crate::fur_colour_panel::PickerView<'a>> {
-    use crate::fur_colour_panel::{PickerMode, PickerView, ZoneSlot, ZONE_LABELS};
-    let groups = palettes.deck();
-    if cac_core::mat_override::editable(item) {
-        let zones = cac_core::mat_override::edit_parts(item)
-            .map(|p| ZoneSlot {
-                id: p.part,
-                label: p.label,
-                rgb: mat_overrides.effective_rgb(item, p.part).unwrap_or(p.default_rgb),
-                row: None,
-            })
-            .collect();
-        return Some(PickerView {
-            lead,
-            mode: PickerMode::MatRgb,
-            suit_toggle: false,
-            eye_style: cac_core::mat_override::supports_eye_style(item).then(|| mat_overrides.eye_style(item)),
-            current: cac_core::colourway::Colourway { palette: 0, rows: [0; 3] },
-            has_custom: mat_overrides.has_any(item),
-            zones,
-            palettes,
-            groups,
-        });
-    }
-    if let Some(preset) = cac_core::mat_override::preset_of(item) {
-        let mask_can_edit = cac_core::mat_override::editable(preset.mask)
-            || palettes.palette_owned_by_item(preset.mask).is_some();
-        if mask_only && mask_can_edit {
-            if cac_core::mat_override::editable(preset.mask) {
-                let zones = cac_core::mat_override::edit_parts(preset.mask)
-                    .map(|p| ZoneSlot {
-                        id: p.part,
-                        label: p.label,
-                        rgb: mat_overrides.effective_rgb(preset.mask, p.part).unwrap_or(p.default_rgb),
-                        row: None,
-                    })
-                    .collect();
-                return Some(PickerView {
-                    lead,
-                    mode: PickerMode::MatRgb,
-                    suit_toggle: true,
-                    eye_style: cac_core::mat_override::supports_eye_style(preset.mask).then(|| mat_overrides.eye_style(preset.mask)),
-                    current: cac_core::colourway::Colourway { palette: 0, rows: [0; 3] },
-                    has_custom: mat_overrides.has_any(preset.mask),
-                    zones,
-                    palettes,
-                    groups,
-                });
-            }
-            if let Some(p) = palettes.palette_owned_by_item(preset.mask) {
-                let (current, has_custom) = if let Some(lead) = lead {
-                    let current = cac_core::colourway::start_for(palettes, colourways, lead, preset.mask)
-                        .unwrap_or(cac_core::colourway::Colourway { palette: p.hash, rows: [0; 3] });
-                    (current, colourways.get(lead, preset.mask).is_some())
-                } else {
-                    (cac_core::colourway::Colourway { palette: p.hash, rows: [0; 3] }, false)
-                };
-                let pal = palettes.by_hash(current.palette);
-                let zones = (0..3)
-                    .map(|z| {
-                        let row = current.rows[z];
-                        let rgb = pal.and_then(|pl| pl.rows.iter().find(|r| r.row == row).map(|s| s.mid)).unwrap_or([90, 90, 90]);
-                        ZoneSlot { id: z as u8, label: ZONE_LABELS[z], rgb, row: Some(row) }
-                    })
-                    .collect();
-                return Some(PickerView {
-                    lead,
-                    mode: PickerMode::PaletteZones,
-                    suit_toggle: true,
-                    eye_style: None,
-                    current,
-                    has_custom,
-                    zones,
-                    palettes,
-                    groups,
-                });
-            }
-        }
-        let body_zone_rgb = |z: usize, fallback: [u8; 3]| -> [u8; 3] {
-            let body = preset.zone_items.first().copied().unwrap_or(0);
-            let cw = lead.and_then(|l| cac_core::colourway::start_for(palettes, colourways, l, body));
-            cw.and_then(|c| palettes.by_hash(c.palette).and_then(|pl| pl.rows.iter().find(|r| r.row == c.rows[z]).map(|s| s.mid)))
-                .unwrap_or(fallback)
-        };
-        let z0 = preset.mask_z0_parts.first().and_then(|&p| mat_overrides.effective_rgb(preset.mask, p)).unwrap_or_else(|| body_zone_rgb(0, [188, 74, 0]));
-        let z1 = preset.mask_z1_parts.first().and_then(|&p| mat_overrides.effective_rgb(preset.mask, p)).unwrap_or_else(|| body_zone_rgb(1, [172, 168, 124]));
-        let z2 = preset.mask_z2_parts.first().and_then(|&p| mat_overrides.effective_rgb(preset.mask, p)).unwrap_or_else(|| body_zone_rgb(2, [34, 26, 21]));
-        let has_custom = mat_overrides.has_any(preset.mask)
-            || lead.is_some_and(|l| colourways.get(l, preset.mask).is_some() || preset.zone_items.iter().any(|&zi| colourways.get(l, zi).is_some()));
-        let zones = vec![
-            ZoneSlot { id: 0, label: "Main fur", rgb: z0, row: None },
-            ZoneSlot { id: 1, label: "Accent / Ears", rgb: z1, row: None },
-            ZoneSlot { id: 2, label: "Trim / Nose", rgb: z2, row: None },
-        ];
-        return Some(PickerView {
-            lead,
-            mode: PickerMode::SuitPreset,
-            suit_toggle: mask_can_edit,
-            eye_style: cac_core::mat_override::supports_eye_style(preset.mask).then(|| mat_overrides.eye_style(preset.mask)),
-            current: cac_core::colourway::Colourway { palette: 0x1a5e_6fbf, rows: [0; 3] },
-            has_custom,
-            zones,
-            palettes,
-            groups,
-        });
-    }
-    let p = palettes.palette_owned_by_item(item)?;
-    let (current, has_custom) = if let Some(lead) = lead {
-        let current = cac_core::colourway::start_for(palettes, colourways, lead, item)?;
-        (current, colourways.get(lead, item).is_some())
-    } else {
-        let current = cac_core::colourway::start_for(palettes, &cac_core::colourway::ColourwayBook::new(), cac_core::colourway::Lead::Jason, item)
-            .unwrap_or(cac_core::colourway::Colourway { palette: p.hash, rows: [0; 3] });
-        (current, false)
-    };
-    let pal = palettes.by_hash(current.palette);
-    let zones = (0..3)
-        .map(|z| {
-            let row = current.rows[z];
-            let rgb = pal.and_then(|pl| pl.rows.iter().find(|r| r.row == row).map(|s| s.mid)).unwrap_or([90, 90, 90]);
-            ZoneSlot { id: z as u8, label: ZONE_LABELS[z], rgb, row: Some(row) }
-        })
-        .collect();
-    Some(PickerView { lead, mode: PickerMode::PaletteZones, suit_toggle: false, eye_style: None, current, has_custom, zones, palettes, groups })
 }
 
 /// Body, face or bounce sliders moved since their last save (owner 12-12: body and face changes go on the character
@@ -7833,6 +6074,26 @@ pub(crate) fn is_body_part(item: u32) -> bool {
     cac_core::people::is_head_or_body(item) || cac_core::outfits::LUCIA_BODY.contains(&item)
 }
 
+fn set_if_changed<T: PartialEq>(slot: &mut T, v: T) -> bool {
+    let changed = *slot != v;
+    if changed {
+        *slot = v;
+    }
+    changed
+}
+
+pub(crate) fn lead_name(lead: cac_core::colourway::Lead) -> &'static str {
+    if lead == cac_core::colourway::Lead::Jason { "Jason" } else { "Lucia" }
+}
+
+fn time_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+}
+
+fn flip(b: ConfirmButton) -> ConfirmButton {
+    if b == ConfirmButton::Apply { ConfirmButton::Keep } else { ConfirmButton::Apply }
+}
+
 fn next_look_name(saved: &[(String, Appearance)]) -> String {
     (1..).map(|i| format!("Look {i:02}")).find(|n| !saved.iter().any(|(s, _)| s == n)).unwrap()
 }
@@ -7845,17 +6106,20 @@ pub fn exact_item_id(search: &str) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod auto_preview_tests {
+mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    use cac_core::Catalog;
+    use cac_core::colourway::{Colourway, ColourwayBook, Lead};
+    use cac_core::mat_override::MatOverrideBook;
+    use cac_core::{Catalog, Outfit};
 
-    struct SpyBackend {
+    struct TestBackend {
         inner: crate::mock::MockBackend,
         hovers: Arc<Mutex<Vec<Piece>>>,
+        force_unsafe: bool,
     }
 
-    impl Backend for SpyBackend {
+    impl Backend for TestBackend {
         fn catalog(&self) -> &Arc<Catalog> {
             self.inner.catalog()
         }
@@ -7869,13 +6133,21 @@ mod auto_preview_tests {
             self.inner.advance(dt_ms);
         }
         fn view(&self) -> View {
-            self.inner.view()
+            let mut v = self.inner.view();
+            if self.force_unsafe {
+                v.safe_to_save = false;
+            }
+            v
         }
         fn set_committed(&mut self, look: Appearance) {
             self.inner.set_committed(look);
         }
         fn try_save(&mut self) -> Result<Appearance, cac_core::SaveWait> {
-            self.inner.try_save()
+            if self.force_unsafe {
+                Err(cac_core::SaveWait::NotReady)
+            } else {
+                self.inner.try_save()
+            }
         }
         fn controls(&self) -> Controls {
             self.inner.controls()
@@ -7895,7 +6167,7 @@ mod auto_preview_tests {
 ";
         let cat = Arc::new(Catalog::from_tsv(tsv).expect("tsv"));
         let hovers = Arc::new(Mutex::new(Vec::new()));
-        let spy = SpyBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Female), hovers: hovers.clone() };
+        let spy = TestBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Female), hovers: hovers.clone(), force_unsafe: false };
         let mut app = App::new(Box::new(spy), Text::embedded().expect("font"), Gender::Female);
         let (w, h, scale) = (1920.0, 1080.0, 1.0);
 
@@ -7931,54 +6203,6 @@ mod auto_preview_tests {
         app.update(&Input { mouse: Some(c0), dt_ms: 200, ..Input::default() }, w, h, scale);
         assert!(hovers.lock().unwrap().is_empty(), "no hover after close and reopen");
     }
-}
-
-#[cfg(test)]
-mod saved_looks_tests {
-    use super::*;
-    use cac_core::colourway::{Colourway, ColourwayBook, Lead};
-    use cac_core::mat_override::MatOverrideBook;
-    use cac_core::{Catalog, Outfit};
-
-    struct UnsafeSaveBackend {
-        inner: crate::mock::MockBackend,
-        force_unsafe: bool,
-    }
-
-    impl Backend for UnsafeSaveBackend {
-        fn catalog(&self) -> &Arc<Catalog> {
-            self.inner.catalog()
-        }
-        fn send(&mut self, input: TryOnInput) {
-            self.inner.send(input);
-        }
-        fn advance(&mut self, dt_ms: u32) {
-            self.inner.advance(dt_ms);
-        }
-        fn view(&self) -> View {
-            let mut v = self.inner.view();
-            if self.force_unsafe {
-                v.safe_to_save = false;
-            }
-            v
-        }
-        fn set_committed(&mut self, look: Appearance) {
-            self.inner.set_committed(look);
-        }
-        fn try_save(&mut self) -> Result<Appearance, cac_core::SaveWait> {
-            if self.force_unsafe {
-                Err(cac_core::SaveWait::NotReady)
-            } else {
-                self.inner.try_save()
-            }
-        }
-        fn controls(&self) -> Controls {
-            self.inner.controls()
-        }
-        fn controls_mut(&mut self) -> &mut dyn crate::backend::ControlsApi {
-            self.inner.controls_mut()
-        }
-    }
 
     fn make_app(force_unsafe: bool) -> App {
         let tsv = "\
@@ -7987,7 +6211,7 @@ mod saved_looks_tests {
 22220001\tU\tHats\tCap\tRed\tkerosene
 ";
         let cat = Arc::new(Catalog::from_tsv(tsv).expect("tsv"));
-        let b = UnsafeSaveBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Female), force_unsafe };
+        let b = TestBackend { inner: crate::mock::MockBackend::new(cat, &[], Gender::Female), hovers: Arc::default(), force_unsafe };
         let mut app = App::new(Box::new(b), Text::embedded().expect("font"), Gender::Female);
         app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         app
@@ -8070,8 +6294,8 @@ mod saved_looks_tests {
             hc.trial = None;
         }
 
-        assert_eq!(app.saved.len(), 1);
-        let (name, saved_look) = &app.saved[0];
+        assert_eq!(app.lead.saved.len(), 1);
+        let (name, saved_look) = &app.lead.saved[0];
         assert_eq!(name, "Look 01");
         assert_eq!(saved_look.outfit.pieces(), pairs.as_slice());
         assert_eq!(saved_look.body_size, Some(1.06));
@@ -8089,7 +6313,7 @@ mod saved_looks_tests {
 
         // Changing worn pairs clears Current badge and flips chip to Changed.
         app.set_host_worn_pairs(Some(vec![Piece::new(0x1111_0002)]));
-        assert!(!app.is_current_look(&app.saved[0].1));
+        assert!(!app.is_current_look(&app.lead.saved[0].1));
         assert_eq!(app.look_chip().0, "Changed");
 
         let (lead, dirty_looks) = app.take_saved_dirty().expect("saved_dirty set on save");
@@ -8113,18 +6337,18 @@ mod saved_looks_tests {
 
         // Switch to Male (has Look 01 preloaded) -> look_name must be non-empty ("Look 02").
         app.set_edited_lead(Gender::Male);
-        assert_eq!(app.look_name, "Look 02");
-        assert_eq!(app.saved.len(), 1);
+        assert_eq!(app.lead.look_name, "Look 02");
+        assert_eq!(app.lead.saved.len(), 1);
 
         // Switch to a fresh lead with no saved looks -> look_name still non-empty ("Look 01").
         app.set_edited_lead(Gender::Any);
-        assert_eq!(app.look_name, "Look 01");
-        assert!(app.saved.is_empty());
+        assert_eq!(app.lead.look_name, "Look 01");
+        assert!(app.lead.saved.is_empty());
 
         // Switch back to Female -> preserves Female's look_name and saved list.
         app.set_edited_lead(Gender::Female);
-        assert!(!app.look_name.is_empty());
-        assert_eq!(app.saved.len(), 1);
+        assert!(!app.lead.look_name.is_empty());
+        assert_eq!(app.lead.saved.len(), 1);
     }
 
     #[test]
@@ -8138,7 +6362,7 @@ mod saved_looks_tests {
         app.set_tab(Tab::Looks);
         app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
 
-        let pos = app.look_btn_pos(LookAct::Apply).expect("Apply button laid out");
+        let pos = app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::Apply))).expect("Apply button laid out");
         app.update(&Input { mouse: Some(pos), dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         app.update(&Input { mouse: Some(pos), click: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
 
@@ -8147,9 +6371,8 @@ mod saved_looks_tests {
         assert!(app.unworn, "Apply marks unworn so close asks Wear / Just exit");
         assert!(app.wearing, "Apply sets wearing");
         assert!(!app.worn_mark);
-        assert_eq!(app.look_name, "Club");
-        assert_eq!(app.baseline, Some(a1.clone()));
-        assert_eq!(app.saved_host_baseline, Some(a1.outfit.pieces().to_vec()));
+        assert_eq!(app.lead.look_name, "Club");
+        assert_eq!(app.lead.baseline, Some(a1.clone()));
 
         // add_shared marks saved_dirty
         assert_eq!(app.add_shared(vec![("Beach".into(), a2)]), 1);
@@ -8157,7 +6380,7 @@ mod saved_looks_tests {
 
         // Delete twice marks saved_dirty
         app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
-        let del = app.look_btn_pos(LookAct::Delete).expect("Delete button laid out");
+        let del = app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::Delete))).expect("Delete button laid out");
         app.update(&Input { mouse: Some(del), dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         app.update(&Input { mouse: Some(del), click: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         assert!(app.take_saved_dirty().is_none(), "first Delete press only asks confirmation");
@@ -8173,13 +6396,13 @@ mod saved_looks_tests {
         app.set_tab(Tab::Looks);
         app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
 
-        assert!(app.look_btn_pos(LookAct::Apply).is_none(), "no ghost Apply hitbox when empty");
-        assert!(app.look_btn_pos(LookAct::Overwrite).is_none(), "no ghost Overwrite hitbox when empty");
-        assert!(app.look_btn_pos(LookAct::Delete).is_none(), "no ghost Delete hitbox when empty");
-        assert!(app.look_btn_pos(LookAct::New).is_some(), "Save new look button is shown when empty");
-        assert!(app.look_btn_pos(LookAct::PhotoSpot).is_some());
-        assert!(app.look_btn_pos(LookAct::Import).is_some());
-        let exp = app.look_btn_pos(LookAct::Export).expect("Export button laid out");
+        assert!(app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::Apply))).is_none(), "no ghost Apply hitbox when empty");
+        assert!(app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::Overwrite))).is_none(), "no ghost Overwrite hitbox when empty");
+        assert!(app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::Delete))).is_none(), "no ghost Delete hitbox when empty");
+        assert!(app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::New))).is_some(), "Save new look button is shown when empty");
+        assert!(app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::PhotoSpot))).is_some());
+        assert!(app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::Import))).is_some());
+        let exp = app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::Export))).expect("Export button laid out");
 
         app.update(&Input { mouse: Some(exp), dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         app.update(&Input { mouse: Some(exp), click: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
@@ -8195,20 +6418,20 @@ mod saved_looks_tests {
         a1.outfit = Outfit::from_pieces([Piece::new(0x1111_0001)]);
         // Simulate startup load of Look 01 for Lucia: next Save look must create Look 02, never clobber Look 01.
         app.set_saved_looks(Gender::Female, vec![("Look 01".into(), a1)]);
-        assert_eq!(app.look_name, "Look 02");
+        assert_eq!(app.lead.look_name, "Look 02");
 
         // Fill Lucia up to 16 distinct looks via Key::Save.
         for i in 2..=MAX_LOOKS_PER_LEAD {
             app.set_host_worn_pairs(Some(vec![Piece::new(0x1111_0000 + i as u32)]));
             app.update(&Input { keys: vec![Key::Save], dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         }
-        assert_eq!(app.saved.len(), MAX_LOOKS_PER_LEAD);
-        assert_eq!(app.saved.last().unwrap().0, "Look 16");
+        assert_eq!(app.lead.saved.len(), MAX_LOOKS_PER_LEAD);
+        assert_eq!(app.lead.saved.last().unwrap().0, "Look 16");
 
         // 17th look on Lucia is refused without clobbering.
         app.set_host_worn_pairs(Some(vec![Piece::new(0x1111_0099)]));
         app.update(&Input { keys: vec![Key::Save], dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
-        assert_eq!(app.saved.len(), MAX_LOOKS_PER_LEAD);
+        assert_eq!(app.lead.saved.len(), MAX_LOOKS_PER_LEAD);
 
         // Overwrite selected slot (Look 16) updates it in place (scroll to reach action bar below 16 looks).
         app.set_tab(Tab::Looks);
@@ -8221,28 +6444,28 @@ mod saved_looks_tests {
         for _ in 0..30 {
             app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         }
-        let ov = app.look_btn_pos(LookAct::Overwrite).expect("Overwrite button laid out");
+        let ov = app.pos(Hit::Ctl(Ctl::LookBtn(LookAct::Overwrite))).expect("Overwrite button laid out");
         app.update(&Input { mouse: Some(ov), dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         app.update(&Input { mouse: Some(ov), click: true, dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
-        assert_eq!(app.saved[15].1.outfit.pieces(), &[Piece::new(0x1111_0099)]);
+        assert_eq!(app.lead.saved[15].1.outfit.pieces(), &[Piece::new(0x1111_0099)]);
 
         // Switch to Jason: Jason starts at 0 and gets his own independent 16 slots.
         app.set_edited_lead(Gender::Male);
-        assert!(app.saved.is_empty());
+        assert!(app.lead.saved.is_empty());
         for i in 1..=MAX_LOOKS_PER_LEAD {
             app.set_host_worn_pairs(Some(vec![Piece::new(0x2222_0000 + i as u32)]));
             app.update(&Input { keys: vec![Key::Save], dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
         }
-        assert_eq!(app.saved.len(), MAX_LOOKS_PER_LEAD);
+        assert_eq!(app.lead.saved.len(), MAX_LOOKS_PER_LEAD);
         app.set_host_worn_pairs(Some(vec![Piece::new(0x2222_0099)]));
         app.update(&Input { keys: vec![Key::Save], dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
-        assert_eq!(app.saved.len(), MAX_LOOKS_PER_LEAD);
+        assert_eq!(app.lead.saved.len(), MAX_LOOKS_PER_LEAD);
 
         // Switch back to Lucia: all 16 Lucia looks intact.
         app.set_edited_lead(Gender::Female);
-        assert_eq!(app.saved.len(), MAX_LOOKS_PER_LEAD);
-        assert_eq!(app.saved[0].0, "Look 01");
-        assert_eq!(app.saved[15].1.outfit.pieces(), &[Piece::new(0x1111_0099)]);
+        assert_eq!(app.lead.saved.len(), MAX_LOOKS_PER_LEAD);
+        assert_eq!(app.lead.saved[0].0, "Look 01");
+        assert_eq!(app.lead.saved[15].1.outfit.pieces(), &[Piece::new(0x1111_0099)]);
     }
 
     #[test]
@@ -8308,37 +6531,8 @@ mod saved_looks_tests {
         assert!(kept[0].0 == 0x4444_0001 || kept[0].0 == 0x4444_0002);
 
         // While a confirm modal is open, combinable_hit_at returns None so modal buttons stay instant.
-        app.wear_confirm = Some(ConfirmButton::Apply);
+        app.do_wear(false);
         assert_eq!(app.combinable_hit_at(Some(card_pos)), None);
-    }
-}
-
-/// Hue (degrees), saturation and value (0..1) to 8-bit RGB, for random garment dyes.
-fn dye_hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let (r, g, b) = match (h / 60.0) as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let m = v - c;
-    [((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8]
-}
-
-#[cfg(test)]
-mod dye_hsv_tests {
-    #[test]
-    fn random_dyes_are_never_near_black() {
-        for h in (0..360).step_by(15) {
-            let rgb = super::dye_hsv(h as f32, 0.8, 0.45);
-            assert!(rgb.iter().copied().max().unwrap() >= 114, "{h}: {rgb:?}");
-        }
-        assert_eq!(super::dye_hsv(0.0, 1.0, 1.0), [255, 0, 0]);
-        assert_eq!(super::dye_hsv(120.0, 1.0, 1.0), [0, 255, 0]);
     }
 }
 

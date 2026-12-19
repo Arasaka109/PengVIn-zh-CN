@@ -10,15 +10,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
-use crate::com::{Guid, HResult as HRESULT, REGDB_E_CLASSNOTREG, S_OK};
-use crate::dwrite::{addref_count, query, release_count};
+use crate::com::{
+    AddRefFn, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Guid, HResult as HRESULT,
+    Interface, QueryFn, REGDB_E_CLASSNOTREG, ReleaseFn, S_FALSE, S_OK, interface, stub_notimpl,
+};
 
-const S_FALSE: HRESULT = 1;
-const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
-const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
-const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 const STG_E_INVALIDFUNCTION: HRESULT = 0x8003_0001_u32 as i32;
 const WINCODEC_ERR_WRONGSTATE: HRESULT = 0x8898_2F04_u32 as i32;
 const WINCODEC_ERR_PALETTEUNAVAILABLE: HRESULT = 0x8898_2F45_u32 as i32;
@@ -31,7 +28,6 @@ const WINCODEC_ERR_INSUFFICIENTBUFFER: HRESULT = 0x8898_2F8C_u32 as i32;
 const MAX_STREAM_BYTES: usize = 128 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 16_384;
 
-pub const IID_IUNKNOWN: Guid = Guid::from_fields(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 pub const CLSID_WIC_IMAGING_FACTORY: Guid =
     Guid::from_fields(0xcaca_f262, 0x9370, 0x4615, [0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a]);
 pub const CLSID_WIC_IMAGING_FACTORY2: Guid =
@@ -100,28 +96,6 @@ pub struct StatStg {
     pub clsid: Guid,
     pub grfStateBits: u32,
     pub reserved: u32,
-}
-
-type QueryFn<T> = unsafe extern "win64" fn(*mut T, *const Guid, *mut *mut c_void) -> HRESULT;
-type AddRefFn<T> = unsafe extern "win64" fn(*mut T) -> u32;
-type ReleaseFn<T> = unsafe extern "win64" fn(*mut T) -> u32;
-type StubHr<T> = unsafe extern "win64" fn(*mut T) -> HRESULT;
-
-unsafe extern "win64" fn com_addref<T>(this: *mut T) -> u32 {
-    addref_count(this.cast())
-}
-
-unsafe extern "win64" fn com_release<T>(this: *mut T) -> u32 {
-    let count = release_count(this.cast());
-    if count == 0 {
-        // SAFETY: `this` was allocated with `Box::into_raw` and refcount hit 0.
-        unsafe { drop(Box::from_raw(this)) };
-    }
-    count
-}
-
-unsafe extern "win64" fn stub_notimpl<T>(_this: *mut T) -> HRESULT {
-    E_NOTIMPL
 }
 
 unsafe extern "win64" fn stub_out_notimpl<T>(_this: *mut T, out: *mut *mut c_void) -> HRESULT {
@@ -292,19 +266,6 @@ unsafe fn copy_rect_pixels(
 }
 
 // --- File & image decoding helpers -----------------------------------------
-
-fn read_utf16_z(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut len = 0usize;
-    unsafe {
-        while len < 32_768 && *ptr.add(len) != 0 {
-            len += 1;
-        }
-        Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
-    }
-}
 
 fn read_host_or_win_file(path_str: &str) -> Result<Vec<u8>, HRESULT> {
     if let Ok(mut file) = crate::fs::open_std_file_read(path_str) {
@@ -481,7 +442,6 @@ pub unsafe fn read_source_pbgra(source: *mut c_void) -> Option<(u32, u32, Vec<u8
 // --- IWICStream ------------------------------------------------------------
 
 #[repr(C)]
-#[allow(dead_code, reason = "COM layout fields are accessed through shared offset helpers")]
 pub struct WicStream {
     pub(crate) vtbl: *const WicStreamVtbl,
     refs: AtomicU32,
@@ -490,52 +450,24 @@ pub struct WicStream {
     initialized: bool,
 }
 
-#[repr(C)]
-pub(crate) struct WicStreamVtbl {
-    pub QueryInterface: QueryFn<WicStream>,
-    pub AddRef: AddRefFn<WicStream>,
-    pub Release: ReleaseFn<WicStream>,
-    pub Read: unsafe extern "win64" fn(*mut WicStream, *mut c_void, u32, *mut u32) -> HRESULT,
-    pub Write: unsafe extern "win64" fn(*mut WicStream, *const c_void, u32, *mut u32) -> HRESULT,
-    pub Seek: unsafe extern "win64" fn(*mut WicStream, i64, u32, *mut u64) -> HRESULT,
-    pub SetSize: unsafe extern "win64" fn(*mut WicStream, u64) -> HRESULT,
-    pub CopyTo: unsafe extern "win64" fn(*mut WicStream, *mut c_void, u64, *mut u64, *mut u64) -> HRESULT,
-    pub Commit: unsafe extern "win64" fn(*mut WicStream, u32) -> HRESULT,
-    pub Revert: StubHr<WicStream>,
-    pub LockRegion: unsafe extern "win64" fn(*mut WicStream, u64, u64, u32) -> HRESULT,
-    pub UnlockRegion: unsafe extern "win64" fn(*mut WicStream, u64, u64, u32) -> HRESULT,
-    pub Stat: unsafe extern "win64" fn(*mut WicStream, *mut StatStg, u32) -> HRESULT,
-    pub Clone: unsafe extern "win64" fn(*mut WicStream, *mut *mut c_void) -> HRESULT,
-    pub InitializeFromIStream: unsafe extern "win64" fn(*mut WicStream, *mut c_void) -> HRESULT,
-    pub InitializeFromFilename: unsafe extern "win64" fn(*mut WicStream, *const u16, u32) -> HRESULT,
-    pub InitializeFromMemory: unsafe extern "win64" fn(*mut WicStream, *const u8, u32) -> HRESULT,
-    pub InitializeFromIStreamRegion:
-        unsafe extern "win64" fn(*mut WicStream, *mut c_void, u64, u64) -> HRESULT,
-}
-
-static WIC_STREAM_VTBL: WicStreamVtbl = WicStreamVtbl {
-    QueryInterface: stream_qi,
-    AddRef: com_addref,
-    Release: com_release,
-    Read: stream_read,
-    Write: stream_write,
-    Seek: stream_seek,
-    SetSize: stream_set_size,
-    CopyTo: stream_copy_to,
-    Commit: stream_commit,
-    Revert: stub_notimpl,
-    LockRegion: stream_lock,
-    UnlockRegion: stream_lock,
-    Stat: stream_stat,
-    Clone: stub_out_notimpl,
-    InitializeFromIStream: stream_init_from_istream,
-    InitializeFromFilename: stream_init_from_filename,
-    InitializeFromMemory: stream_init_from_memory,
-    InitializeFromIStreamRegion: stream_init_from_istream_region,
-};
-
-unsafe extern "win64" fn stream_qi(this: *mut WicStream, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query(this.cast(), riid, out, &[IID_IWIC_STREAM, IID_ISTREAM, IID_ISEQUENTIAL_STREAM, IID_IUNKNOWN])
+interface! {
+    WicStream: WicStreamVtbl = WIC_STREAM_VTBL [IID_IWIC_STREAM, IID_ISTREAM, IID_ISEQUENTIAL_STREAM] {
+        Read(*mut c_void, u32, *mut u32) -> HRESULT = stream_read;
+        Write(*const c_void, u32, *mut u32) -> HRESULT = stream_write;
+        Seek(i64, u32, *mut u64) -> HRESULT = stream_seek;
+        SetSize(u64) -> HRESULT = stream_set_size;
+        CopyTo(*mut c_void, u64, *mut u64, *mut u64) -> HRESULT = stream_copy_to;
+        Commit(u32) -> HRESULT = stream_commit;
+        Revert() -> HRESULT = stub_notimpl;
+        LockRegion(u64, u64, u32) -> HRESULT = stream_lock;
+        UnlockRegion(u64, u64, u32) -> HRESULT = stream_lock;
+        Stat(*mut StatStg, u32) -> HRESULT = stream_stat;
+        Clone(*mut *mut c_void) -> HRESULT = stub_out_notimpl;
+        InitializeFromIStream(*mut c_void) -> HRESULT = stream_init_from_istream;
+        InitializeFromFilename(*const u16, u32) -> HRESULT = stream_init_from_filename;
+        InitializeFromMemory(*const u8, u32) -> HRESULT = stream_init_from_memory;
+        InitializeFromIStreamRegion(*mut c_void, u64, u64) -> HRESULT = stream_init_from_istream_region;
+    }
 }
 
 unsafe extern "win64" fn stream_read(this: *mut WicStream, pv: *mut c_void, cb: u32, pcb_read: *mut u32) -> HRESULT {
@@ -594,52 +526,46 @@ unsafe extern "win64" fn stream_stat(this: *mut WicStream, pstatstg: *mut StatSt
     S_OK
 }
 
-fn stream_set_bytes(stream: &mut WicStream, bytes: Vec<u8>) -> HRESULT {
-    stream.data = bytes;
-    stream.pos = 0;
-    stream.initialized = true;
-    S_OK
+unsafe fn stream_init(
+    this: *mut WicStream,
+    bytes: impl FnOnce() -> Result<Vec<u8>, HRESULT>,
+) -> HRESULT {
+    let stream = unsafe { &mut *this };
+    if stream.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    match bytes() {
+        Ok(bytes) => {
+            stream.data = bytes;
+            stream.pos = 0;
+            stream.initialized = true;
+            S_OK
+        }
+        Err(hr) => hr,
+    }
 }
 
 unsafe extern "win64" fn stream_init_from_istream(this: *mut WicStream, p_istream: *mut c_void) -> HRESULT {
-    let stream = unsafe { &mut *this };
-    if stream.initialized {
-        return WINCODEC_ERR_WRONGSTATE;
-    }
-    match unsafe { read_all_from_istream(p_istream) } {
-        Ok(bytes) => stream_set_bytes(stream, bytes),
-        Err(hr) => hr,
-    }
+    unsafe { stream_init(this, || read_all_from_istream(p_istream)) }
 }
 
 unsafe extern "win64" fn stream_init_from_filename(this: *mut WicStream, filename: *const u16, _: u32) -> HRESULT {
-    let stream = unsafe { &mut *this };
-    if stream.initialized {
-        return WINCODEC_ERR_WRONGSTATE;
-    }
-    let Some(path) = read_utf16_z(filename) else {
-        return E_INVALIDARG;
-    };
-    match read_host_or_win_file(&path) {
-        Ok(bytes) => stream_set_bytes(stream, bytes),
-        Err(hr) => hr,
+    unsafe {
+        stream_init(this, || {
+            let path = crate::fs::wide_limited(filename, 32_768).ok_or(E_INVALIDARG)?;
+            read_host_or_win_file(&path)
+        })
     }
 }
 
 unsafe extern "win64" fn stream_init_from_memory(this: *mut WicStream, pb_buffer: *const u8, cb_buffer_size: u32) -> HRESULT {
-    let stream = unsafe { &mut *this };
-    if stream.initialized {
-        return WINCODEC_ERR_WRONGSTATE;
+    unsafe {
+        stream_init(this, || match cb_buffer_size {
+            0 => Ok(Vec::new()),
+            _ if pb_buffer.is_null() => Err(E_INVALIDARG),
+            len => Ok(std::slice::from_raw_parts(pb_buffer, len as usize).to_vec()),
+        })
     }
-    if pb_buffer.is_null() && cb_buffer_size > 0 {
-        return E_INVALIDARG;
-    }
-    let bytes = if cb_buffer_size == 0 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(pb_buffer, cb_buffer_size as usize) }.to_vec()
-    };
-    stream_set_bytes(stream, bytes)
 }
 
 unsafe extern "win64" fn stream_init_from_istream_region(
@@ -648,24 +574,19 @@ unsafe extern "win64" fn stream_init_from_istream_region(
     ul_offset: u64,
     ul_max_size: u64,
 ) -> HRESULT {
-    let stream = unsafe { &mut *this };
-    if stream.initialized {
-        return WINCODEC_ERR_WRONGSTATE;
-    }
-    match unsafe { read_all_from_istream(p_istream) } {
-        Ok(bytes) => {
+    unsafe {
+        stream_init(this, || {
+            let bytes = read_all_from_istream(p_istream)?;
             let start = (ul_offset as usize).min(bytes.len());
             let end = start.saturating_add(ul_max_size as usize).min(bytes.len());
-            stream_set_bytes(stream, bytes[start..end].to_vec())
-        }
-        Err(hr) => hr,
+            Ok(bytes[start..end].to_vec())
+        })
     }
 }
 
 // --- IWICBitmapFrameDecode -------------------------------------------------
 
 #[repr(C)]
-#[allow(dead_code, reason = "COM layout fields are accessed through shared offset helpers")]
 pub struct BitmapFrameDecode {
     pub(crate) vtbl: *const BitmapFrameDecodeVtbl,
     refs: AtomicU32,
@@ -674,37 +595,17 @@ pub struct BitmapFrameDecode {
     bgra: Arc<Vec<u8>>,
 }
 
-#[repr(C)]
-pub(crate) struct BitmapFrameDecodeVtbl {
-    pub QueryInterface: QueryFn<BitmapFrameDecode>,
-    pub AddRef: AddRefFn<BitmapFrameDecode>,
-    pub Release: ReleaseFn<BitmapFrameDecode>,
-    pub GetSize: unsafe extern "win64" fn(*mut BitmapFrameDecode, *mut u32, *mut u32) -> HRESULT,
-    pub GetPixelFormat: unsafe extern "win64" fn(*mut BitmapFrameDecode, *mut Guid) -> HRESULT,
-    pub GetResolution: unsafe extern "win64" fn(*mut BitmapFrameDecode, *mut f64, *mut f64) -> HRESULT,
-    pub CopyPalette: unsafe extern "win64" fn(*mut BitmapFrameDecode, *mut c_void) -> HRESULT,
-    pub CopyPixels: unsafe extern "win64" fn(*mut BitmapFrameDecode, *const WicRect, u32, u32, *mut u8) -> HRESULT,
-    pub GetMetadataQueryReader: unsafe extern "win64" fn(*mut BitmapFrameDecode, *mut *mut c_void) -> HRESULT,
-    pub GetColorContexts: unsafe extern "win64" fn(*mut BitmapFrameDecode, u32, *mut *mut c_void, *mut u32) -> HRESULT,
-    pub GetThumbnail: unsafe extern "win64" fn(*mut BitmapFrameDecode, *mut *mut c_void) -> HRESULT,
-}
-
-static FRAME_DECODE_VTBL: BitmapFrameDecodeVtbl = BitmapFrameDecodeVtbl {
-    QueryInterface: frame_qi,
-    AddRef: com_addref,
-    Release: com_release,
-    GetSize: frame_get_size,
-    GetPixelFormat: frame_get_pixel_format,
-    GetResolution: frame_get_resolution,
-    CopyPalette: stub_no_palette,
-    CopyPixels: frame_copy_pixels,
-    GetMetadataQueryReader: stub_out_notimpl,
-    GetColorContexts: stub_no_color_contexts,
-    GetThumbnail: stub_out_notimpl,
-};
-
-unsafe extern "win64" fn frame_qi(this: *mut BitmapFrameDecode, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query(this.cast(), riid, out, &[IID_IWIC_BITMAP_FRAME_DECODE, IID_IWIC_BITMAP_SOURCE, IID_IUNKNOWN])
+interface! {
+    BitmapFrameDecode: BitmapFrameDecodeVtbl = FRAME_DECODE_VTBL [IID_IWIC_BITMAP_FRAME_DECODE, IID_IWIC_BITMAP_SOURCE] {
+        GetSize(*mut u32, *mut u32) -> HRESULT = frame_get_size;
+        GetPixelFormat(*mut Guid) -> HRESULT = frame_get_pixel_format;
+        GetResolution(*mut f64, *mut f64) -> HRESULT = frame_get_resolution;
+        CopyPalette(*mut c_void) -> HRESULT = stub_no_palette;
+        CopyPixels(*const WicRect, u32, u32, *mut u8) -> HRESULT = frame_copy_pixels;
+        GetMetadataQueryReader(*mut *mut c_void) -> HRESULT = stub_out_notimpl;
+        GetColorContexts(u32, *mut *mut c_void, *mut u32) -> HRESULT = stub_no_color_contexts;
+        GetThumbnail(*mut *mut c_void) -> HRESULT = stub_out_notimpl;
+    }
 }
 
 unsafe extern "win64" fn frame_get_size(this: *mut BitmapFrameDecode, w: *mut u32, h: *mut u32) -> HRESULT {
@@ -746,7 +647,6 @@ unsafe extern "win64" fn frame_copy_pixels(
 // --- IWICBitmapDecoder -----------------------------------------------------
 
 #[repr(C)]
-#[allow(dead_code, reason = "COM layout fields are accessed through shared offset helpers")]
 pub struct BitmapDecoder {
     pub(crate) vtbl: *const BitmapDecoderVtbl,
     refs: AtomicU32,
@@ -756,43 +656,20 @@ pub struct BitmapDecoder {
     bgra: Arc<Vec<u8>>,
 }
 
-#[repr(C)]
-pub(crate) struct BitmapDecoderVtbl {
-    pub QueryInterface: QueryFn<BitmapDecoder>,
-    pub AddRef: AddRefFn<BitmapDecoder>,
-    pub Release: ReleaseFn<BitmapDecoder>,
-    pub QueryCapability: unsafe extern "win64" fn(*mut BitmapDecoder, *mut c_void, *mut u32) -> HRESULT,
-    pub Initialize: unsafe extern "win64" fn(*mut BitmapDecoder, *mut c_void, u32) -> HRESULT,
-    pub GetContainerFormat: unsafe extern "win64" fn(*mut BitmapDecoder, *mut Guid) -> HRESULT,
-    pub GetDecoderInfo: unsafe extern "win64" fn(*mut BitmapDecoder, *mut *mut c_void) -> HRESULT,
-    pub CopyPalette: unsafe extern "win64" fn(*mut BitmapDecoder, *mut c_void) -> HRESULT,
-    pub GetMetadataQueryReader: unsafe extern "win64" fn(*mut BitmapDecoder, *mut *mut c_void) -> HRESULT,
-    pub GetPreview: unsafe extern "win64" fn(*mut BitmapDecoder, *mut *mut c_void) -> HRESULT,
-    pub GetColorContexts: unsafe extern "win64" fn(*mut BitmapDecoder, u32, *mut *mut c_void, *mut u32) -> HRESULT,
-    pub GetThumbnail: unsafe extern "win64" fn(*mut BitmapDecoder, *mut *mut c_void) -> HRESULT,
-    pub GetFrameCount: unsafe extern "win64" fn(*mut BitmapDecoder, *mut u32) -> HRESULT,
-    pub GetFrame: unsafe extern "win64" fn(*mut BitmapDecoder, u32, *mut *mut c_void) -> HRESULT,
-}
-
-static DECODER_VTBL: BitmapDecoderVtbl = BitmapDecoderVtbl {
-    QueryInterface: decoder_qi,
-    AddRef: com_addref,
-    Release: com_release,
-    QueryCapability: decoder_query_capability,
-    Initialize: decoder_initialize,
-    GetContainerFormat: decoder_get_container_format,
-    GetDecoderInfo: stub_out_notimpl,
-    CopyPalette: stub_no_palette,
-    GetMetadataQueryReader: stub_out_notimpl,
-    GetPreview: stub_out_notimpl,
-    GetColorContexts: stub_no_color_contexts,
-    GetThumbnail: stub_out_notimpl,
-    GetFrameCount: decoder_get_frame_count,
-    GetFrame: decoder_get_frame,
-};
-
-unsafe extern "win64" fn decoder_qi(this: *mut BitmapDecoder, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query(this.cast(), riid, out, &[IID_IWIC_BITMAP_DECODER, IID_IUNKNOWN])
+interface! {
+    BitmapDecoder: BitmapDecoderVtbl = DECODER_VTBL [IID_IWIC_BITMAP_DECODER] {
+        QueryCapability(*mut c_void, *mut u32) -> HRESULT = decoder_query_capability;
+        Initialize(*mut c_void, u32) -> HRESULT = decoder_initialize;
+        GetContainerFormat(*mut Guid) -> HRESULT = decoder_get_container_format;
+        GetDecoderInfo(*mut *mut c_void) -> HRESULT = stub_out_notimpl;
+        CopyPalette(*mut c_void) -> HRESULT = stub_no_palette;
+        GetMetadataQueryReader(*mut *mut c_void) -> HRESULT = stub_out_notimpl;
+        GetPreview(*mut *mut c_void) -> HRESULT = stub_out_notimpl;
+        GetColorContexts(u32, *mut *mut c_void, *mut u32) -> HRESULT = stub_no_color_contexts;
+        GetThumbnail(*mut *mut c_void) -> HRESULT = stub_out_notimpl;
+        GetFrameCount(*mut u32) -> HRESULT = decoder_get_frame_count;
+        GetFrame(u32, *mut *mut c_void) -> HRESULT = decoder_get_frame;
+    }
 }
 
 unsafe extern "win64" fn decoder_query_capability(_: *mut BitmapDecoder, _: *mut c_void, cap: *mut u32) -> HRESULT {
@@ -846,33 +723,50 @@ unsafe extern "win64" fn decoder_get_frame(this: *mut BitmapDecoder, index: u32,
     if index != 0 || d.width == 0 || d.height == 0 {
         return WINCODEC_ERR_FRAMEMISSING;
     }
-    let frame = Box::new(BitmapFrameDecode {
+    let frame = BitmapFrameDecode {
         vtbl: &FRAME_DECODE_VTBL,
         refs: AtomicU32::new(1),
         width: d.width,
         height: d.height,
         bgra: Arc::clone(&d.bgra),
-    });
-    unsafe { *out = Box::into_raw(frame).cast::<c_void>() };
+    };
+    unsafe { hand_out(out, frame) }
+}
+
+unsafe fn hand_out<T>(out: *mut *mut c_void, object: T) -> HRESULT {
+    unsafe { *out = Box::into_raw(Box::new(object)).cast::<c_void>() };
     S_OK
 }
 
-fn box_decoder(decoded: DecodedImage) -> *mut c_void {
-    Box::into_raw(Box::new(BitmapDecoder {
-        vtbl: &DECODER_VTBL,
-        refs: AtomicU32::new(1),
-        container: decoded.container,
-        width: decoded.width,
-        height: decoded.height,
-        bgra: Arc::new(decoded.bgra),
-    }))
-    .cast::<c_void>()
+unsafe fn decoder_into(
+    out: *mut *mut c_void,
+    bytes: impl FnOnce() -> Result<Vec<u8>, HRESULT>,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = std::ptr::null_mut() };
+    match bytes().and_then(|bytes| decode_image_bytes(&bytes)) {
+        Ok(decoded) => unsafe {
+            hand_out(
+                out,
+                BitmapDecoder {
+                    vtbl: &DECODER_VTBL,
+                    refs: AtomicU32::new(1),
+                    container: decoded.container,
+                    width: decoded.width,
+                    height: decoded.height,
+                    bgra: Arc::new(decoded.bgra),
+                },
+            )
+        },
+        Err(hr) => hr,
+    }
 }
 
 // --- IWICFormatConverter ---------------------------------------------------
 
 #[repr(C)]
-#[allow(dead_code, reason = "COM layout fields are accessed through shared offset helpers")]
 pub struct FormatConverter {
     pub(crate) vtbl: *const FormatConverterVtbl,
     refs: AtomicU32,
@@ -885,35 +779,16 @@ pub struct FormatConverter {
     pixels: Vec<u8>,
 }
 
-#[repr(C)]
-pub(crate) struct FormatConverterVtbl {
-    pub QueryInterface: QueryFn<FormatConverter>,
-    pub AddRef: AddRefFn<FormatConverter>,
-    pub Release: ReleaseFn<FormatConverter>,
-    pub GetSize: unsafe extern "win64" fn(*mut FormatConverter, *mut u32, *mut u32) -> HRESULT,
-    pub GetPixelFormat: unsafe extern "win64" fn(*mut FormatConverter, *mut Guid) -> HRESULT,
-    pub GetResolution: unsafe extern "win64" fn(*mut FormatConverter, *mut f64, *mut f64) -> HRESULT,
-    pub CopyPalette: unsafe extern "win64" fn(*mut FormatConverter, *mut c_void) -> HRESULT,
-    pub CopyPixels: unsafe extern "win64" fn(*mut FormatConverter, *const WicRect, u32, u32, *mut u8) -> HRESULT,
-    pub Initialize: unsafe extern "win64" fn(*mut FormatConverter, *mut c_void, *const Guid, u32, *mut c_void, f64, u32) -> HRESULT,
-    pub CanConvert: unsafe extern "win64" fn(*mut FormatConverter, *const Guid, *const Guid, *mut i32) -> HRESULT,
-}
-
-static CONVERTER_VTBL: FormatConverterVtbl = FormatConverterVtbl {
-    QueryInterface: converter_qi,
-    AddRef: com_addref,
-    Release: com_release,
-    GetSize: converter_get_size,
-    GetPixelFormat: converter_get_pixel_format,
-    GetResolution: converter_get_resolution,
-    CopyPalette: stub_no_palette,
-    CopyPixels: converter_copy_pixels,
-    Initialize: converter_initialize,
-    CanConvert: converter_can_convert,
-};
-
-unsafe extern "win64" fn converter_qi(this: *mut FormatConverter, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query(this.cast(), riid, out, &[IID_IWIC_FORMAT_CONVERTER, IID_IWIC_BITMAP_SOURCE, IID_IUNKNOWN])
+interface! {
+    FormatConverter: FormatConverterVtbl = CONVERTER_VTBL [IID_IWIC_FORMAT_CONVERTER, IID_IWIC_BITMAP_SOURCE] {
+        GetSize(*mut u32, *mut u32) -> HRESULT = converter_get_size;
+        GetPixelFormat(*mut Guid) -> HRESULT = converter_get_pixel_format;
+        GetResolution(*mut f64, *mut f64) -> HRESULT = converter_get_resolution;
+        CopyPalette(*mut c_void) -> HRESULT = stub_no_palette;
+        CopyPixels(*const WicRect, u32, u32, *mut u8) -> HRESULT = converter_copy_pixels;
+        Initialize(*mut c_void, *const Guid, u32, *mut c_void, f64, u32) -> HRESULT = converter_initialize;
+        CanConvert(*const Guid, *const Guid, *mut i32) -> HRESULT = converter_can_convert;
+    }
 }
 
 unsafe extern "win64" fn converter_get_size(this: *mut FormatConverter, w: *mut u32, h: *mut u32) -> HRESULT {
@@ -1017,82 +892,42 @@ unsafe extern "win64" fn converter_can_convert(
 // --- IWICImagingFactory / IWICImagingFactory2 ------------------------------
 
 #[repr(C)]
-#[allow(dead_code, reason = "COM layout fields are accessed through shared offset helpers")]
 pub struct ImagingFactory {
     pub(crate) vtbl: *const ImagingFactoryVtbl,
     refs: AtomicU32,
 }
 
-#[repr(C)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) struct ImagingFactoryVtbl {
-    pub QueryInterface: QueryFn<ImagingFactory>,
-    pub AddRef: AddRefFn<ImagingFactory>,
-    pub Release: ReleaseFn<ImagingFactory>,
-    pub CreateDecoderFromFilename:
-        unsafe extern "win64" fn(*mut ImagingFactory, *const u16, *const Guid, u32, u32, *mut *mut c_void) -> HRESULT,
-    pub CreateDecoderFromStream:
-        unsafe extern "win64" fn(*mut ImagingFactory, *mut c_void, *const Guid, u32, *mut *mut c_void) -> HRESULT,
-    pub CreateDecoderFromFileHandle: StubHr<ImagingFactory>,
-    pub CreateComponentInfo: StubHr<ImagingFactory>,
-    pub CreateDecoder: StubHr<ImagingFactory>,
-    pub CreateEncoder: StubHr<ImagingFactory>,
-    pub CreatePalette: StubHr<ImagingFactory>,
-    pub CreateFormatConverter: unsafe extern "win64" fn(*mut ImagingFactory, *mut *mut c_void) -> HRESULT,
-    pub CreateBitmapScaler: StubHr<ImagingFactory>,
-    pub CreateBitmapClipper: StubHr<ImagingFactory>,
-    pub CreateBitmapFlipRotator: StubHr<ImagingFactory>,
-    pub CreateStream: unsafe extern "win64" fn(*mut ImagingFactory, *mut *mut c_void) -> HRESULT,
-    pub CreateColorContext: StubHr<ImagingFactory>,
-    pub CreateColorTransformer: StubHr<ImagingFactory>,
-    pub CreateBitmap: StubHr<ImagingFactory>,
-    pub CreateBitmapFromSource: StubHr<ImagingFactory>,
-    pub CreateBitmapFromSourceRect: StubHr<ImagingFactory>,
-    pub CreateBitmapFromMemory: StubHr<ImagingFactory>,
-    pub CreateBitmapFromHBITMAP: StubHr<ImagingFactory>,
-    pub CreateBitmapFromHICON: StubHr<ImagingFactory>,
-    pub CreateComponentEnumerator: StubHr<ImagingFactory>,
-    pub CreateFastMetadataEncoderFromDecoder: StubHr<ImagingFactory>,
-    pub CreateFastMetadataEncoderFromFrameDecode: StubHr<ImagingFactory>,
-    pub CreateQueryWriter: StubHr<ImagingFactory>,
-    pub CreateQueryWriterFromReader: StubHr<ImagingFactory>,
-    pub CreateImageEncoder: StubHr<ImagingFactory>,
-}
-
-static IMAGING_FACTORY_VTBL: ImagingFactoryVtbl = ImagingFactoryVtbl {
-    QueryInterface: factory_qi,
-    AddRef: com_addref,
-    Release: com_release,
-    CreateDecoderFromFilename: factory_create_decoder_from_filename,
-    CreateDecoderFromStream: factory_create_decoder_from_stream,
-    CreateDecoderFromFileHandle: stub_notimpl,
-    CreateComponentInfo: stub_notimpl,
-    CreateDecoder: stub_notimpl,
-    CreateEncoder: stub_notimpl,
-    CreatePalette: stub_notimpl,
-    CreateFormatConverter: factory_create_format_converter,
-    CreateBitmapScaler: stub_notimpl,
-    CreateBitmapClipper: stub_notimpl,
-    CreateBitmapFlipRotator: stub_notimpl,
-    CreateStream: factory_create_stream,
-    CreateColorContext: stub_notimpl,
-    CreateColorTransformer: stub_notimpl,
-    CreateBitmap: stub_notimpl,
-    CreateBitmapFromSource: stub_notimpl,
-    CreateBitmapFromSourceRect: stub_notimpl,
-    CreateBitmapFromMemory: stub_notimpl,
-    CreateBitmapFromHBITMAP: stub_notimpl,
-    CreateBitmapFromHICON: stub_notimpl,
-    CreateComponentEnumerator: stub_notimpl,
-    CreateFastMetadataEncoderFromDecoder: stub_notimpl,
-    CreateFastMetadataEncoderFromFrameDecode: stub_notimpl,
-    CreateQueryWriter: stub_notimpl,
-    CreateQueryWriterFromReader: stub_notimpl,
-    CreateImageEncoder: stub_notimpl,
-};
-
-unsafe extern "win64" fn factory_qi(this: *mut ImagingFactory, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query(this.cast(), riid, out, &[IID_IWIC_IMAGING_FACTORY, IID_IWIC_IMAGING_FACTORY2, IID_IUNKNOWN])
+interface! {
+    ImagingFactory: ImagingFactoryVtbl = IMAGING_FACTORY_VTBL [IID_IWIC_IMAGING_FACTORY, IID_IWIC_IMAGING_FACTORY2] {
+        CreateDecoderFromFilename(*const u16, *const Guid, u32, u32, *mut *mut c_void) -> HRESULT
+            = factory_create_decoder_from_filename;
+        CreateDecoderFromStream(*mut c_void, *const Guid, u32, *mut *mut c_void) -> HRESULT
+            = factory_create_decoder_from_stream;
+        CreateDecoderFromFileHandle() -> HRESULT = stub_notimpl;
+        CreateComponentInfo() -> HRESULT = stub_notimpl;
+        CreateDecoder() -> HRESULT = stub_notimpl;
+        CreateEncoder() -> HRESULT = stub_notimpl;
+        CreatePalette() -> HRESULT = stub_notimpl;
+        CreateFormatConverter(*mut *mut c_void) -> HRESULT = factory_create_format_converter;
+        CreateBitmapScaler() -> HRESULT = stub_notimpl;
+        CreateBitmapClipper() -> HRESULT = stub_notimpl;
+        CreateBitmapFlipRotator() -> HRESULT = stub_notimpl;
+        CreateStream(*mut *mut c_void) -> HRESULT = factory_create_stream;
+        CreateColorContext() -> HRESULT = stub_notimpl;
+        CreateColorTransformer() -> HRESULT = stub_notimpl;
+        CreateBitmap() -> HRESULT = stub_notimpl;
+        CreateBitmapFromSource() -> HRESULT = stub_notimpl;
+        CreateBitmapFromSourceRect() -> HRESULT = stub_notimpl;
+        CreateBitmapFromMemory() -> HRESULT = stub_notimpl;
+        CreateBitmapFromHBITMAP() -> HRESULT = stub_notimpl;
+        CreateBitmapFromHICON() -> HRESULT = stub_notimpl;
+        CreateComponentEnumerator() -> HRESULT = stub_notimpl;
+        CreateFastMetadataEncoderFromDecoder() -> HRESULT = stub_notimpl;
+        CreateFastMetadataEncoderFromFrameDecode() -> HRESULT = stub_notimpl;
+        CreateQueryWriter() -> HRESULT = stub_notimpl;
+        CreateQueryWriterFromReader() -> HRESULT = stub_notimpl;
+        CreateImageEncoder() -> HRESULT = stub_notimpl;
+    }
 }
 
 unsafe extern "win64" fn factory_create_decoder_from_filename(
@@ -1103,23 +938,11 @@ unsafe extern "win64" fn factory_create_decoder_from_filename(
     _: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *out = std::ptr::null_mut() };
-    let Some(path) = read_utf16_z(wz_filename) else {
-        return E_INVALIDARG;
-    };
-    let bytes = match read_host_or_win_file(&path) {
-        Ok(b) => b,
-        Err(hr) => return hr,
-    };
-    match decode_image_bytes(&bytes) {
-        Ok(decoded) => {
-            unsafe { *out = box_decoder(decoded) };
-            S_OK
-        }
-        Err(hr) => hr,
+    unsafe {
+        decoder_into(out, || {
+            let path = crate::fs::wide_limited(wz_filename, 32_768).ok_or(E_INVALIDARG)?;
+            read_host_or_win_file(&path)
+        })
     }
 }
 
@@ -1130,43 +953,28 @@ unsafe extern "win64" fn factory_create_decoder_from_stream(
     _: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *out = std::ptr::null_mut() };
-    let bytes = match unsafe { read_all_from_istream(p_istream) } {
-        Ok(b) => b,
-        Err(hr) => return hr,
-    };
-    match decode_image_bytes(&bytes) {
-        Ok(decoded) => {
-            unsafe { *out = box_decoder(decoded) };
-            S_OK
-        }
-        Err(hr) => hr,
-    }
+    unsafe { decoder_into(out, || read_all_from_istream(p_istream)) }
 }
 
 unsafe extern "win64" fn factory_create_stream(_: *mut ImagingFactory, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    let stream = Box::new(WicStream {
+    let stream = WicStream {
         vtbl: &WIC_STREAM_VTBL,
         refs: AtomicU32::new(1),
         data: Vec::new(),
         pos: 0,
         initialized: false,
-    });
-    unsafe { *out = Box::into_raw(stream).cast::<c_void>() };
-    S_OK
+    };
+    unsafe { hand_out(out, stream) }
 }
 
 unsafe extern "win64" fn factory_create_format_converter(_: *mut ImagingFactory, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    let converter = Box::new(FormatConverter {
+    let converter = FormatConverter {
         vtbl: &CONVERTER_VTBL,
         refs: AtomicU32::new(1),
         initialized: false,
@@ -1176,9 +984,8 @@ unsafe extern "win64" fn factory_create_format_converter(_: *mut ImagingFactory,
         dpi_y: 96.0,
         format: PixelFormat::Pbgra32,
         pixels: Vec::new(),
-    });
-    unsafe { *out = Box::into_raw(converter).cast::<c_void>() };
-    S_OK
+    };
+    unsafe { hand_out(out, converter) }
 }
 
 // --- Entry points ----------------------------------------------------------
@@ -1203,20 +1010,18 @@ pub unsafe fn create_factory_instance(
     if clsid_val != CLSID_WIC_IMAGING_FACTORY && clsid_val != CLSID_WIC_IMAGING_FACTORY2 {
         return REGDB_E_CLASSNOTREG;
     }
-    let iid_val = unsafe { *iid };
-    if iid_val != IID_IWIC_IMAGING_FACTORY && iid_val != IID_IWIC_IMAGING_FACTORY2 && iid_val != IID_IUNKNOWN {
+    if !ImagingFactory::IDS.contains(unsafe { &*iid }) {
         return E_NOINTERFACE;
     }
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
         tracing::info!("win32/wic: IWICImagingFactory instantiated");
     });
-    let factory = Box::new(ImagingFactory {
+    let factory = ImagingFactory {
         vtbl: &IMAGING_FACTORY_VTBL,
         refs: AtomicU32::new(1),
-    });
-    unsafe { *ppv = Box::into_raw(factory).cast::<c_void>() };
-    S_OK
+    };
+    unsafe { hand_out(ppv, factory) }
 }
 
 /// # Safety
@@ -1243,28 +1048,27 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
     use std::io::Cursor;
 
-    fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    pub(crate) fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
         let img = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, rgba.to_vec()).expect("valid rgba");
         let mut out = Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).expect("encode png");
         out.into_inner()
     }
 
-    #[test]
-    fn png_memory_stream_decode_and_pbgra_conversion_roundtrip() {
-        let png = encode_rgba_png(
-            2,
-            2,
-            &[
-                255, 0, 0, 255, 0, 200, 0, 128, // row 0
-                40, 80, 255, 64, 123, 45, 67, 0, // row 1
-            ],
-        );
+    pub(crate) struct Decoded {
+        pub(crate) factory: *mut ImagingFactory,
+        pub(crate) stream: *mut WicStream,
+        pub(crate) decoder: *mut BitmapDecoder,
+        pub(crate) frame: *mut c_void,
+        pub(crate) converter: *mut FormatConverter,
+    }
+
+    pub(crate) fn decoded(png: &[u8]) -> Decoded {
         unsafe {
             let mut factory_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!(
@@ -1292,19 +1096,46 @@ mod tests {
                 S_OK
             );
             let decoder = decoder_ptr.cast::<BitmapDecoder>();
-            let dvtbl = &*(*decoder).vtbl;
-            let mut frame_count = 0u32;
-            assert_eq!((dvtbl.GetFrameCount)(decoder, &mut frame_count), S_OK);
-            assert_eq!(frame_count, 1);
-
-            let mut frame_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!((dvtbl.GetFrame)(decoder, 0, &mut frame_ptr), S_OK);
-            assert_eq!((dvtbl.GetFrame)(decoder, 1, &mut std::ptr::null_mut()), WINCODEC_ERR_FRAMEMISSING);
+            let mut frame: *mut c_void = std::ptr::null_mut();
+            assert_eq!(((*(*decoder).vtbl).GetFrame)(decoder, 0, &mut frame), S_OK);
 
             let mut conv_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!((fvtbl.CreateFormatConverter)(factory, &mut conv_ptr), S_OK);
-            let conv = conv_ptr.cast::<FormatConverter>();
-            let cvtbl = &*(*conv).vtbl;
+            Decoded { factory, stream, decoder, frame, converter: conv_ptr.cast() }
+        }
+    }
+
+    impl Decoded {
+        pub(crate) fn release(self) {
+            unsafe {
+                assert_eq!(((*(*self.converter).vtbl).Release)(self.converter), 0);
+                let frame_vtbl = &*(*self.frame.cast::<BitmapFrameDecode>()).vtbl;
+                assert_eq!((frame_vtbl.Release)(self.frame.cast()), 0);
+                assert_eq!(((*(*self.decoder).vtbl).Release)(self.decoder), 0);
+                assert_eq!(((*(*self.stream).vtbl).Release)(self.stream), 0);
+                assert_eq!(((*(*self.factory).vtbl).Release)(self.factory), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn png_memory_stream_decode_and_pbgra_conversion_roundtrip() {
+        let png = encode_rgba_png(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 200, 0, 128, // row 0
+                40, 80, 255, 64, 123, 45, 67, 0, // row 1
+            ],
+        );
+        unsafe {
+            let wic = decoded(&png);
+            let (decoder, frame_ptr, conv) = (wic.decoder, wic.frame, wic.converter);
+            let (dvtbl, cvtbl) = (&*(*decoder).vtbl, &*(*conv).vtbl);
+            let mut frame_count = 0u32;
+            assert_eq!((dvtbl.GetFrameCount)(decoder, &mut frame_count), S_OK);
+            assert_eq!(frame_count, 1);
+            assert_eq!((dvtbl.GetFrame)(decoder, 1, &mut std::ptr::null_mut()), WINCODEC_ERR_FRAMEMISSING);
 
             let mut can = 0i32;
             assert_eq!(
@@ -1325,19 +1156,14 @@ mod tests {
             assert_eq!((cvtbl.CopyPixels)(conv, std::ptr::null(), 8, 16, out.as_mut_ptr()), S_OK);
             assert_eq!(out, [0, 0, 255, 255, 0, 100, 0, 128, 64, 20, 10, 64, 0, 0, 0, 0]);
             assert_eq!(read_source_pbgra(frame_ptr), Some((2, 2, out.to_vec())));
-            assert_eq!(read_source_pbgra(conv_ptr), Some((2, 2, out.to_vec())));
+            assert_eq!(read_source_pbgra(conv.cast()), Some((2, 2, out.to_vec())));
 
             let sub = WicRect { x: 1, y: 0, width: 1, height: 1 };
             let mut px = [0u8; 4];
             assert_eq!((cvtbl.CopyPixels)(conv, &sub, 4, 4, px.as_mut_ptr()), S_OK);
             assert_eq!(px, [0, 100, 0, 128]);
 
-            assert_eq!((cvtbl.Release)(conv), 0);
-            let frame_vtbl = &*(*frame_ptr.cast::<BitmapFrameDecode>()).vtbl;
-            assert_eq!((frame_vtbl.Release)(frame_ptr.cast()), 0);
-            assert_eq!((dvtbl.Release)(decoder), 0);
-            assert_eq!((svtbl.Release)(stream), 0);
-            assert_eq!((fvtbl.Release)(factory), 0);
+            wic.release();
         }
     }
 

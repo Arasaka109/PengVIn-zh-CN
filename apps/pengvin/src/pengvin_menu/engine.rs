@@ -3,8 +3,9 @@
 use super::config;
 use super::hook::hook_vtable_slot;
 use super::shared;
-use pengvin_loader::frame_rate::Interval;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use pengvin_game::frame_rate::Interval;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const VT_SETTINGS_MGR_RVA: usize = 0x6194cc0;
 const SLOT_NEEDS_UPDATE: usize = 4; // +0x20
@@ -35,18 +36,17 @@ const OFF_GI: usize = 0x4A8;
 
 static ORIG_NEEDS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicU32 = AtomicU32::new(0);
-static SEEN_BOOT_BLOCK: AtomicBool = AtomicBool::new(false);
-static BOOT_OUT_W: AtomicU32 = AtomicU32::new(0);
-static BOOT_OUT_H: AtomicU32 = AtomicU32::new(0);
-static BOOT_FRAME_RATE: AtomicU32 = AtomicU32::new(0);
-static BOOT_SYNC_INTERVAL: AtomicU32 = AtomicU32::new(1);
-/// The title's own small-object size at boot (f32 bits): the Small Objects row multiplies it.
-static BOOT_SMALL_OBJECTS: AtomicU32 = AtomicU32::new(0);
-/// The title's own gamma (0 to 30) and anti-aliasing (0 to 2) at boot: what a row config.toml leaves unset shows.
-static BOOT_GAMMA: AtomicU32 = AtomicU32::new(15);
-static BOOT_TAA: AtomicU32 = AtomicU32::new(2);
-/// The title's own `OFF_GI` at boot, which ray-traced lighting back on restores.
-static BOOT_GI: AtomicU32 = AtomicU32::new(0);
+static BOOT: OnceLock<BootBlock> = OnceLock::new();
+
+struct BootBlock {
+    output: (u32, u32),
+    fps: u32,
+    small_objects: f32,
+    gi: u32,
+    gamma: u32,
+    taa: u32,
+}
+
 /// The title's own `OFF_GI` where the launch wrote off over it at load (`launch_without_gi`); `u32::MAX` for none.
 static OWN_GI: AtomicU32 = AtomicU32::new(u32::MAX);
 /// An output size confirmed in the menu for the title to change to (`w << 32 | h`; 0 for none).
@@ -75,7 +75,7 @@ pub fn sync_gpu_pacing() {
 /// builds its render targets for it once. A change after boot makes it build them all again while the first set
 /// still holds its memory. `own` is the title's value, for ray-traced lighting back on to restore.
 pub fn launch_without_gi(own: u32) {
-    OWN_GI.store(own, Ordering::Relaxed);
+    OWN_GI.store(own, Ordering::Release);
 }
 
 pub fn mark_engine_dirty(fields: u32) {
@@ -91,57 +91,45 @@ pub fn request_output(w: u32, h: u32) {
 }
 
 pub fn boot_output_size() -> (u32, u32) {
-    (BOOT_OUT_W.load(Ordering::Relaxed), BOOT_OUT_H.load(Ordering::Relaxed))
+    BOOT.get().map_or((0, 0), |boot| boot.output)
 }
 
 pub fn boot_gamma() -> f32 {
-    BOOT_GAMMA.load(Ordering::Relaxed).min(30) as f32
+    BOOT.get().map_or(15, |boot| boot.gamma.min(30)) as f32
 }
 
 pub fn boot_taa() -> i32 {
-    BOOT_TAA.load(Ordering::Relaxed).min(2) as i32
+    BOOT.get().map_or(2, |boot| boot.taa.min(2)) as i32
 }
 
 unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
     if manager > 0x10000 {
-        if !SEEN_BOOT_BLOCK.swap(true, Ordering::AcqRel) {
-            unsafe {
-                let cur = (manager + OFF_CURRENT_BLOCK) as *const u8;
-                let bw = (cur.add(OFF_OUT_WIDTH) as *const u32).read_unaligned();
-                let bh = (cur.add(OFF_OUT_HEIGHT) as *const u32).read_unaligned();
-                let fps = (cur.add(OFF_FRAME_RATE) as *const u32).read_unaligned();
-                let sync = (cur.add(OFF_SYNC_INTERVAL) as *const u32).read_unaligned();
-                let taa = (cur.add(OFF_TAA) as *const u32).read_unaligned();
-                let gam = (cur.add(OFF_GAMMA) as *const u32).read_unaligned();
-                BOOT_OUT_W.store(bw, Ordering::Relaxed);
-                BOOT_OUT_H.store(bh, Ordering::Relaxed);
-                BOOT_FRAME_RATE.store(fps, Ordering::Relaxed);
-                BOOT_SYNC_INTERVAL.store(sync, Ordering::Relaxed);
-                BOOT_SMALL_OBJECTS.store((cur.add(OFF_SMALL_OBJECTS) as *const u32).read_unaligned(), Ordering::Relaxed);
-                let gi = (cur.add(OFF_GI) as *const u32).read_unaligned();
-                let own_gi = match OWN_GI.load(Ordering::Relaxed) {
-                    u32::MAX => gi,
-                    own => own,
-                };
-                BOOT_GI.store(own_gi, Ordering::Relaxed);
-                BOOT_GAMMA.store(gam, Ordering::Relaxed);
-                BOOT_TAA.store(taa, Ordering::Relaxed);
-                config::title_picture(gam, taa);
-                if config::title_taa_mode() != taa.min(2) as i32 {
-                    mark_engine_dirty(config::TAA);
-                }
-                if config::small_objects_scale() != 1.0 {
-                    mark_engine_dirty(config::SMALL_OBJECTS);
-                }
-                // Already off where the launch wrote it at load: nothing to change.
-                if config::title_gi_off() && gi != 0 {
-                    mark_engine_dirty(config::GI);
-                }
-                super::log(&format!(
-                    "engine: SettingsManager observed @{manager:#x} boot_res={bw}x{bh} fps={fps} sync={sync} taa={taa} gamma={gam}"
-                ));
+        let boot = BOOT.get_or_init(|| {
+            let cur = (manager + OFF_CURRENT_BLOCK) as *const u8;
+            let read = |at| unsafe { cur.add(at).cast::<u32>().read_unaligned() };
+            let (bw, bh) = (read(OFF_OUT_WIDTH), read(OFF_OUT_HEIGHT));
+            let (fps, sync) = (read(OFF_FRAME_RATE), read(OFF_SYNC_INTERVAL));
+            let (gamma, taa) = (read(OFF_GAMMA), read(OFF_TAA));
+            let gi = read(OFF_GI);
+            config::title_picture(gamma, taa);
+            if config::title_taa_mode() != taa.min(2) as i32 {
+                mark_engine_dirty(config::TAA);
             }
-        }
+            if config::small_objects_scale() != 1.0 {
+                mark_engine_dirty(config::SMALL_OBJECTS);
+            }
+            if config::title_gi_off() && gi != 0 {
+                mark_engine_dirty(config::GI);
+            }
+            super::log(&format!(
+                "engine: SettingsManager observed @{manager:#x} boot_res={bw}x{bh} fps={fps} sync={sync} taa={taa} gamma={gamma}"
+            ));
+            BootBlock {
+                output: (bw, bh), fps, gamma, taa,
+                small_objects: f32::from_bits(read(OFF_SMALL_OBJECTS)),
+                gi: match OWN_GI.load(Ordering::Acquire) { u32::MAX => gi, own => own },
+            }
+        });
 
         super::ultrawide::flush_upscaler();
 
@@ -150,14 +138,14 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
         if PENDING_APPLY.load(Ordering::Acquire) != 0 && !super::page::is_active() {
             // A block held for the renderer's listeners is busy too: its flag drops for a moment inside each update,
             // and a set then would put the current block over the held profile.
-            let busy = pengvin_loader::hdr_calibration::holding()
+            let busy = pengvin_game::hdr_calibration::holding()
                 || unsafe {
                     *((manager + OFF_PENDING_FLAG) as *const u8) != 0
                         || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
                 };
             if !busy {
                 let fields = PENDING_APPLY.swap(0, Ordering::AcqRel);
-                apply_block_now(manager, fields);
+                apply_block_now(manager, fields, boot);
             }
         }
     }
@@ -167,22 +155,15 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
     orig(manager)
 }
 
-fn apply_block_now(manager: usize, fields: u32) {
+fn apply_block_now(manager: usize, fields: u32, boot: &BootBlock) {
     let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
     let blk = copy.as_mut_ptr() as *mut u8;
     unsafe {
         std::ptr::copy_nonoverlapping((manager + OFF_CURRENT_BLOCK) as *const u8, blk, BLOCK_SIZE);
 
-        let has_boot = SEEN_BOOT_BLOCK.load(Ordering::Acquire);
-
         if config::picked_frame_rate() {
-            match shared::title_rate(config::frame_rate_interval()) {
-                Some(fps) => (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(fps),
-                None if has_boot => {
-                    (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(BOOT_FRAME_RATE.load(Ordering::Relaxed));
-                }
-                None => {}
-            }
+            let fps = shared::title_rate(config::frame_rate_interval()).unwrap_or(boot.fps);
+            (blk.add(OFF_FRAME_RATE) as *mut u32).write_unaligned(fps);
         }
 
         if config::picked_vsync() {
@@ -198,16 +179,13 @@ fn apply_block_now(manager: usize, fields: u32) {
             (blk.add(OFF_GRASS_LOD) as *mut f32).write_unaligned(config::grass_lod());
         }
 
-        if has_boot {
-            let own = f32::from_bits(BOOT_SMALL_OBJECTS.load(Ordering::Relaxed));
-            // A value the title never set stays as it is: 0 would leave nothing out.
-            if fields & config::SMALL_OBJECTS != 0 && own.is_finite() && own > 0.0 {
-                (blk.add(OFF_SMALL_OBJECTS) as *mut f32).write_unaligned(own * config::small_objects_scale());
-            }
-            if fields & config::GI != 0 {
-                let gi = if config::title_gi_off() { 0 } else { BOOT_GI.load(Ordering::Relaxed) };
-                (blk.add(OFF_GI) as *mut u32).write_unaligned(gi);
-            }
+        let own = boot.small_objects;
+        if fields & config::SMALL_OBJECTS != 0 && own.is_finite() && own > 0.0 {
+            (blk.add(OFF_SMALL_OBJECTS) as *mut f32).write_unaligned(own * config::small_objects_scale());
+        }
+        if fields & config::GI != 0 {
+            let gi = if config::title_gi_off() { 0 } else { boot.gi };
+            (blk.add(OFF_GI) as *mut u32).write_unaligned(gi);
         }
 
         let gamma = (config::gamma().round() as i32).clamp(0, 30) as u32;
@@ -229,7 +207,7 @@ fn apply_block_now(manager: usize, fields: u32) {
             (blk.add(OFF_MOTION_BLUR_SCALE) as *mut f32).write_unaligned(mb_scale);
         }
 
-        let ask = OUTPUT_ASK.swap(0, Ordering::AcqRel);
+        let ask = if fields & OUTPUT_FIELD != 0 { OUTPUT_ASK.swap(0, Ordering::AcqRel) } else { 0 };
         if ask != 0 {
             let (w, h) = ((ask >> 32) as u32, ask as u32);
             let was = ((blk.add(OFF_OUT_WIDTH) as *const u32).read_unaligned(), (blk.add(OFF_OUT_HEIGHT) as *const u32).read_unaligned());

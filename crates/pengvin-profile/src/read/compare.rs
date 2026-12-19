@@ -3,15 +3,10 @@ use std::fmt::Write;
 
 use serde_json::{Value, json};
 
+use super::show::{Times, times};
 use super::stretch::{self, Kind};
-use super::text::{ms, percentile};
+use super::text::ms;
 use super::{Recording, context};
-
-struct Cell {
-    frames: usize,
-    mean: u64,
-    mid: u64,
-}
 
 fn short(recording: &Recording) -> String {
     let run = recording.meta.get("run").cloned().unwrap_or_else(|| recording.path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default());
@@ -36,20 +31,19 @@ pub fn compare(recordings: &[Recording], as_json: bool) -> Result<String, String
     let differing = context::differing(&contexts);
     let names: Vec<String> = recordings.iter().map(short).collect();
     let mut order: Vec<(u8, String)> = Vec::new();
-    let mut cells: Vec<BTreeMap<(u8, String), Cell>> = Vec::new();
+    let mut cells: Vec<BTreeMap<(u8, String), Times>> = Vec::new();
     for recording in recordings {
         let mut by = BTreeMap::new();
         for found in stretch::stretches(recording) {
             let key = key(found.kind, &found.stop, &found.name);
-            let mut took: Vec<u64> = recording.frames_in(found.from, found.to).iter().filter(|frame| recording.steady_stamps(frame.frame).is_some()).map(|frame| frame.took).collect();
-            took.sort_unstable();
-            if took.is_empty() {
+            let cell = times(recording, found.from, found.to);
+            if cell.count == 0 {
                 continue;
             }
             if !order.contains(&key) {
                 order.push(key.clone());
             }
-            by.insert(key, Cell { frames: took.len(), mean: took.iter().sum::<u64>() / took.len() as u64, mid: percentile(&took, 50) });
+            by.insert(key, cell);
         }
         cells.push(by);
     }
@@ -84,9 +78,9 @@ pub fn compare(recordings: &[Recording], as_json: bool) -> Result<String, String
         for (at, by) in cells.iter().enumerate() {
             match by.get(key) {
                 Some(cell) => {
-                    let _ = write!(out, " {:>9}", ms(cell.mid));
-                    by_group.entry(same[at]).or_default().push(cell.mid);
-                    row.push(json!({"run": names[at], "frames": cell.frames, "mean_ms": cell.mean as f64 / 1e6, "median_ms": cell.mid as f64 / 1e6}));
+                    let _ = write!(out, " {:>9}", ms(cell.p50));
+                    by_group.entry(same[at]).or_default().push(cell.p50);
+                    row.push(json!({"run": names[at], "frames": cell.count, "mean_ms": cell.mean as f64 / 1e6, "median_ms": cell.p50 as f64 / 1e6}));
                 }
                 None => {
                     let _ = write!(out, " {:>9}", "");

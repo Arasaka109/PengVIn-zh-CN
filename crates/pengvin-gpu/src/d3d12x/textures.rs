@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use pengvin_probe::Mutex;
 
 use pengvin_formats::texture;
@@ -9,7 +10,7 @@ use crate::d3d12x::backend::{
     VkImageView,
 };
 use crate::d3d12x::sync;
-use crate::resource::{self, ResourceDesc};
+use crate::resource::{self, Made, ResourceDesc};
 use crate::vk::NativeImage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -131,49 +132,6 @@ fn refusal(held: &ResourceDesc, want: &ResourceDesc) -> Option<crate::vk::image:
     crate::vk::image::entry_alias_incompatibility(&held, &want)
 }
 
-#[derive(Clone)]
-struct Spans {
-    offset: u64,
-    slice_size: u64,
-    slices: u32,
-    mips: Vec<(u64, u64)>,
-}
-
-impl Spans {
-    fn of(layout: &texture::Texture) -> Option<Spans> {
-        let plane = layout.planes.first()?;
-        let l = &plane.layout;
-        let starts: Vec<u64> = l.mips.iter().map(|m| m.offset).collect();
-        let mips = starts
-            .iter()
-            .map(|&lo| {
-                let hi = starts.iter().copied().filter(|&o| o > lo).min().unwrap_or(l.slice_size);
-                (lo, hi.min(l.slice_size))
-            })
-            .collect();
-        Some(Spans {
-            offset: plane.offset,
-            slice_size: l.slice_size.max(1),
-            slices: l.slices.max(1),
-            mips,
-        })
-    }
-
-    fn subresource_span(&self, va: u64, three_d: bool, mip: u32, layer: u32) -> Option<(u64, u64)> {
-        let &(lo, hi) = self.mips.get(mip as usize)?;
-        let plane = va.saturating_add(self.offset);
-        let (at, len) = if three_d {
-            (plane, self.slice_size.saturating_mul(u64::from(self.slices)))
-        } else {
-            (
-                plane.saturating_add(u64::from(layer) * self.slice_size).saturating_add(lo),
-                hi.saturating_sub(lo),
-            )
-        };
-        Some((at, len.max(1)))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceReach {
     Whole,
@@ -207,23 +165,14 @@ fn classify_reach(shown: usize, total: usize) -> SourceReach {
 
 fn layout_mip_span(va: u64, three_d: bool, plane: &texture::Plane, mip: u32, layer: u32) -> Option<(u64, u64)> {
     let l = &plane.layout;
-    let m = l.mips.get(mip as usize)?;
-    let lo = m.offset;
-    let hi = l
-        .mips
-        .iter()
-        .map(|x| x.offset)
-        .filter(|&o| o > lo)
-        .min()
-        .unwrap_or(l.slice_size)
-        .min(l.slice_size);
+    let range = l.mip_range(mip)?;
     let base = va.saturating_add(plane.offset);
     let (at, len) = if three_d {
         (base, l.slice_size.saturating_mul(u64::from(l.slices.max(1))))
     } else {
         (
-            base.saturating_add(u64::from(layer) * l.slice_size.max(1)).saturating_add(lo),
-            hi.saturating_sub(lo),
+            base.saturating_add(u64::from(layer) * l.slice_size.max(1)).saturating_add(range.start),
+            range.end.saturating_sub(range.start),
         )
     };
     Some((at, len.max(1)))
@@ -341,6 +290,31 @@ fn linear_2d_keep(format: crate::vk::ffi::VkFormat, width: u64, height: u32, fla
     }
 }
 
+struct Level(AtomicU8);
+
+impl Level {
+    const MARKED: u8 = 1;
+    const DEFERRED: u8 = 2;
+    const OWED: u8 = 4;
+    const WHOLE: u8 = 8;
+    const PENDING: u8 = Self::MARKED | Self::DEFERRED | Self::OWED;
+
+    fn pending(&self) -> bool {
+        self.0.load(Relaxed) & Self::PENDING != 0
+    }
+
+    fn invalidate(&mut self) {
+        let state = self.0.get_mut();
+        *state = (*state & !Self::WHOLE) | Self::MARKED;
+    }
+}
+
+impl Shape {
+    fn layers(&self) -> u32 {
+        if self.dimension == 4 { 1 } else { u32::from(self.depth_or_array.max(1)) }
+    }
+}
+
 pub(crate) struct TrackedTexture {
     pub va: u64,
     pub size: u64,
@@ -348,7 +322,6 @@ pub(crate) struct TrackedTexture {
     shape: Shape,
     depth: bool,
     pub console_layout: Option<Arc<texture::Texture>>,
-    spans: Option<Spans>,
     pub native: Option<NativeImageHandle>,
     pub vk_image: Option<Arc<NativeImage>>,
     twin: Option<(NativeImageHandle, Arc<NativeImage>)>,
@@ -357,10 +330,7 @@ pub(crate) struct TrackedTexture {
     packed4: Option<Packed4>,
     views: HashMap<ImageViewKey, View>,
     unmade_aliases: HashSet<ImageViewKey>,
-    dirty: Vec<std::sync::atomic::AtomicU64>,
-    retiled_whole: Vec<u64>,
-    deferred: Vec<std::sync::atomic::AtomicU64>,
-    owed: Vec<std::sync::atomic::AtomicU64>,
+    levels: Box<[Level]>,
     defer_floor: std::sync::atomic::AtomicU32,
     direct: std::sync::atomic::AtomicBool,
     floor_wanted: std::sync::atomic::AtomicBool,
@@ -412,15 +382,14 @@ impl TrackedTexture {
     fn new(va: u64, desc: &ResourceDesc) -> TrackedTexture {
         let console_layout = resource::texture_layout(desc);
         let size = compute_size(desc, console_layout.as_deref());
-        let spans = console_layout.as_deref().and_then(Spans::of);
+        let shape = shape(desc);
         let mut t = TrackedTexture {
             va,
             size,
             desc: *desc,
-            shape: shape(desc),
+            shape,
             depth: wants_depth(desc),
             console_layout,
-            spans,
             native: None,
             vk_image: None,
             twin: None,
@@ -429,10 +398,9 @@ impl TrackedTexture {
             packed4: None,
             views: HashMap::new(),
             unmade_aliases: HashSet::new(),
-            dirty: Vec::new(),
-            retiled_whole: Vec::new(),
-            deferred: Vec::new(),
-            owed: Vec::new(),
+            levels: (0..shape.mips as usize * shape.layers() as usize)
+                .map(|_| Level(AtomicU8::new(Level::MARKED)))
+                .collect(),
             defer_floor: std::sync::atomic::AtomicU32::new(0),
             direct: std::sync::atomic::AtomicBool::new(false),
             floor_wanted: std::sync::atomic::AtomicBool::new(false),
@@ -471,10 +439,6 @@ impl TrackedTexture {
             touched_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
             bound_reason: "",
         };
-        t.dirty = (0..t.subresources().div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(!0)).collect();
-        t.retiled_whole = vec![0; t.dirty.len()];
-        t.deferred = (0..t.dirty.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
-        t.owed = (0..t.dirty.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
         t.reach = t.reach_from(0);
         t.named_from(0);
         t
@@ -548,32 +512,52 @@ impl TrackedTexture {
         self.touch_audit(frame);
         self.seq
             .store(liveness::next_seq(), std::sync::atomic::Ordering::SeqCst);
-        self.dormant
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let woke = self.wake();
         if self.covered.load(std::sync::atomic::Ordering::Relaxed) {
             liveness::renamed_after_cover(self);
             self.covered
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
-        if !self.evicted.load(std::sync::atomic::Ordering::Acquire) {
-            if self
-                .dormant_dirty
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-            {
-                push_dirty_one(id);
-            }
-            return false;
-        }
-        self.dormant_dirty
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
-        let back = self.evicted.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let back = self.evicted.load(std::sync::atomic::Ordering::Acquire)
+            && self.evicted.swap(false, std::sync::atomic::Ordering::AcqRel);
         if back {
             liveness::came_back(self, frame);
-            dirty.push(id);
-            DIRTY_ANY.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if (woke || back) && self.queue() {
+            extend_dirty([id]);
         }
         back
+    }
+
+    fn wake(&self) -> bool {
+        self.dormant
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.dormant_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && !self.evicted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn evict(&mut self, frame: u64, held: u64) {
+        self.invalidate_before(self.shape.mips);
+        self.evicted
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.mark_unsynced();
+        liveness::evicted(self, frame, false, held);
+    }
+
+    fn set_released(&mut self, id: u64, released: bool) -> bool {
+        if std::mem::replace(&mut self.released, released) == released {
+            return false;
+        }
+        self.set_returning(released);
+        spans::set(id, self.va, (!released).then_some(self.size));
+        let mut held = RELEASED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if released {
+            held.insert(id);
+        } else {
+            held.remove(&id);
+        }
+        true
     }
 
     fn mortal(&self) -> bool {
@@ -601,11 +585,7 @@ impl TrackedTexture {
     }
 
     fn layers(&self) -> u32 {
-        if self.desc.dimension == 4 { 1 } else { u32::from(self.desc.depth_or_array_size.max(1)) }
-    }
-
-    fn subresources(&self) -> usize {
-        self.shape.mips as usize * self.layers() as usize
+        self.shape.layers()
     }
 
     fn written_by_gpu(&self) -> bool {
@@ -638,7 +618,8 @@ impl TrackedTexture {
     }
 
     fn source_span(&self, mip: u32, layer: u32) -> Option<(u64, u64)> {
-        self.spans.as_ref()?.subresource_span(self.va, self.desc.dimension == 4, mip, layer)
+        let plane = self.console_layout.as_ref()?.planes.first()?;
+        layout_mip_span(self.va, self.desc.dimension == 4, plane, mip, layer)
     }
 
     fn source_shown(&self, mip: u32, layer: u32) -> bool {
@@ -648,114 +629,27 @@ impl TrackedTexture {
         crate::um::shown_page_counts(at as usize, len as usize).0 != 0
     }
 
-    fn subresource_bit(&self, mip: u32, layer: u32) -> usize {
+    fn index(&self, mip: u32, layer: u32) -> usize {
         mip as usize * self.layers() as usize + layer as usize
     }
 
-    fn is_retiled_whole(&self, mip: u32, layer: u32) -> bool {
-        let bit = self.subresource_bit(mip, layer);
-        self.retiled_whole.get(bit / 64).is_some_and(|w| w & (1 << (bit % 64)) != 0)
-    }
-
-    fn set_retiled_whole(&mut self, mip: u32, layer: u32, whole: bool) {
-        let bit = self.subresource_bit(mip, layer);
-        if let Some(w) = self.retiled_whole.get_mut(bit / 64) {
-            if whole {
-                *w |= 1 << (bit % 64);
-            } else {
-                *w &= !(1 << (bit % 64));
-            }
-        }
-    }
-
-    fn clear_retiled_whole_all(&mut self) {
-        self.retiled_whole.fill(0);
+    fn invalidate_before(&mut self, first: u32) {
+        let end = self.index(first.min(self.shape.mips), 0);
+        self.levels[..end].iter_mut().for_each(Level::invalidate);
     }
 
     fn resident(&self) -> u32 {
         (self.first..self.shape.mips).find(|&mip| self.source_shown(mip, 0)).unwrap_or(self.shape.mips)
     }
 
-    fn dirty_bit(&self, bit: usize) -> bool {
-        self.marked_bit(bit) || self.deferred_bit(bit) || self.owed_bit(bit)
-    }
-
-    fn marked_bit(&self, bit: usize) -> bool {
-        self.dirty
-            .get(bit / 64)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & (1 << (bit % 64)) != 0)
-    }
-
-    fn deferred_bit(&self, bit: usize) -> bool {
-        self.deferred
-            .get(bit / 64)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & (1 << (bit % 64)) != 0)
-    }
-
-    fn owed_bit(&self, bit: usize) -> bool {
-        self.owed
-            .get(bit / 64)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & (1 << (bit % 64)) != 0)
-    }
-
-    fn park_owed(&self, bit: usize) {
-        if !self.owed_bit(bit) {
-            retile_reach_stats::note_parked();
+    fn clear_pending(&self) {
+        for level in &self.levels {
+            level.0.fetch_and(Level::WHOLE, Relaxed);
         }
-        if let (Some(o), Some(w)) = (self.owed.get(bit / 64), self.dirty.get(bit / 64)) {
-            o.fetch_or(1 << (bit % 64), std::sync::atomic::Ordering::Relaxed);
-            w.fetch_and(!(1 << (bit % 64)), std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    fn clear_dirty_bit(&self, bit: usize) {
-        if self.owed_bit(bit) {
-            retile_reach_stats::note_parked_cleared();
-        }
-        for words in [&self.dirty, &self.deferred, &self.owed] {
-            if let Some(w) = words.get(bit / 64) {
-                w.fetch_and(!(1 << (bit % 64)), std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn defer_bit(&self, bit: usize) {
-        if let (Some(d), Some(w)) = (self.deferred.get(bit / 64), self.dirty.get(bit / 64)) {
-            d.fetch_or(1 << (bit % 64), std::sync::atomic::Ordering::Relaxed);
-            w.fetch_and(!(1 << (bit % 64)), std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    fn fill_dirty(&self, value: u64) {
-        for w in &self.dirty {
-            w.store(value, std::sync::atomic::Ordering::Relaxed);
-        }
-        if value == 0 {
-            for w in &self.deferred {
-                w.store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-            for w in &self.owed {
-                w.store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn any_dirty(&self) -> bool {
-        self.dirty_words().iter().any(|&w| w != 0)
-    }
-
-    fn dirty_words(&self) -> Vec<u64> {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.dirty
-            .iter()
-            .zip(&self.deferred)
-            .zip(&self.owed)
-            .map(|((w, d), o)| w.load(Relaxed) | d.load(Relaxed) | o.load(Relaxed))
-            .collect()
     }
 
     fn dirty_from(&self, first: u32) -> bool {
-        (first as usize * self.layers() as usize..self.subresources()).any(|bit| self.dirty_bit(bit))
+        self.levels.iter().skip(self.index(first, 0)).any(Level::pending)
     }
 
     fn first_taken(&self) -> u32 {
@@ -830,16 +724,30 @@ impl TrackedTexture {
             .is_ok()
     }
 
+    fn queue(&self) -> bool {
+        self.native.is_some() && self.from_memory() && self.try_queue()
+    }
+
+    fn retile_job(&mut self, id: u64, image: Arc<NativeImage>, layout: Arc<texture::Texture>) -> Option<RetileJob> {
+        let runs = self.take_dirty(id, image.paged());
+        if runs.is_empty() {
+            return None;
+        }
+        self.retiles += 1;
+        Some(RetileJob { id, va: self.va, desc: self.desc, image, layout, runs, gpu_write: None })
+    }
+
     fn mark(&self, mip: u32, layer: u32) {
-        let bit = mip as usize * self.layers() as usize + layer as usize;
-        if let Some(w) = self.dirty.get(bit / 64) {
-            w.fetch_or(1 << (bit % 64), std::sync::atomic::Ordering::Relaxed);
+        if let Some(level) = self.levels.get(self.index(mip, layer)) {
+            level.0.fetch_or(Level::MARKED, Relaxed);
         }
     }
 
     fn mark_bytes(&self, at: u64, len: u64) {
         let Some(hits) = self.byte_hits(at, len) else {
-            self.fill_dirty(!0);
+            for level in &self.levels {
+                level.0.fetch_or(Level::MARKED, Relaxed);
+            }
             return;
         };
         for (mip, layer) in hits {
@@ -848,27 +756,26 @@ impl TrackedTexture {
     }
 
     fn byte_hits(&self, at: u64, len: u64) -> Option<Vec<(u32, u32)>> {
-        let spans = self.spans.as_ref()?;
-        let from = at.saturating_sub(self.va).saturating_sub(spans.offset);
-        let to = at.saturating_add(len).saturating_sub(self.va).saturating_sub(spans.offset);
-        if to <= from {
-            return Some(Vec::new());
-        }
-        let three_d = self.desc.dimension == 4;
-        let layers = self.layers();
-        let mips = (self.shape.mips as usize).min(spans.mips.len());
-        let first = (from / spans.slice_size).min(u64::from(spans.slices));
-        let last = ((to - 1) / spans.slice_size).min(u64::from(spans.slices.saturating_sub(1)));
+        let plane = self.console_layout.as_ref()?.planes.first()?;
+        let layout = &plane.layout;
+        let base = self.va.saturating_add(plane.offset);
+        let from = at.saturating_sub(base);
+        let to = at.saturating_add(len).saturating_sub(base);
         let mut hits = Vec::new();
-        for s in first..=last {
-            let layer = if three_d { 0 } else { s as u32 };
-            if layer >= layers {
-                continue;
-            }
-            let base = s * spans.slice_size;
-            for (m, &(lo, hi)) in spans.mips[..mips].iter().enumerate() {
-                if base + lo < to && base + hi > from {
-                    hits.push((m as u32, layer));
+        if from < to {
+            let stride = layout.slice_size.max(1);
+            let last = ((to - 1) / stride).min(u64::from(layout.slices.saturating_sub(1)));
+            for slice in from / stride..=last {
+                let layer = if self.desc.dimension == 4 { 0 } else { slice as u32 };
+                if layer >= self.layers() {
+                    break;
+                }
+                let start = slice * stride;
+                for mip in 0..self.shape.mips {
+                    let Some(range) = layout.mip_range(mip) else { break };
+                    if start + range.start < to && start + range.end > from {
+                        hits.push((mip, layer));
+                    }
                 }
             }
         }
@@ -879,8 +786,7 @@ impl TrackedTexture {
         let layers = self.layers();
         for mip in self.first_taken()..self.shape.mips {
             for layer in 0..layers {
-                let bit = mip as usize * layers as usize + layer as usize;
-                if !self.dirty_bit(bit) {
+                if !self.levels[self.index(mip, layer)].pending() {
                     continue;
                 }
                 let reach = self.source_span(mip, layer).map_or(SourceReach::Whole, |(at, len)| source_reach(at, len));
@@ -930,68 +836,53 @@ impl TrackedTexture {
         let (mut below, mut why) = (0, defer_finer::NotDeferred::SlotNames);
         let kept = self.defer_floor.load(std::sync::atomic::Ordering::Acquire);
         let ask = (self.first.max(kept)..named.min(self.shape.mips))
-            .any(|mip| (0..layers).any(|layer| self.dirty_bit(self.subresource_bit(mip, layer))));
+            .any(|mip| (0..layers).any(|layer| self.levels[self.index(mip, layer)].pending()));
         if kept != 0 || ask {
             (below, why) = self.defer_verdict(named, ask, &mut floor);
         }
         let mut runs: Vec<(u32, u32, u32)> = Vec::new();
         for mip in self.first..self.shape.mips {
             for layer in 0..layers {
-                let bit = mip as usize * layers as usize + layer as usize;
-                let (marked, left) = (self.marked_bit(bit), self.deferred_bit(bit));
-                let owed = self.owed_bit(bit);
-                if !marked && !left && !owed {
+                let i = self.index(mip, layer);
+                let prior = *self.levels[i].0.get_mut();
+                if prior & Level::PENDING == 0 {
                     continue;
                 }
                 let span = self.source_span(mip, layer);
                 let len = span.map_or(0, |(_, len)| len);
+                let state = self.levels[i].0.get_mut();
                 if mip < below {
-                    if marked && span.is_none_or(|(at, len)| probe(at, len) != SourceReach::Unshown) {
-                        defer_finer::note_deferred(len);
-                    }
-                    if marked {
-                        self.defer_bit(bit);
+                    if prior & Level::MARKED != 0 {
+                        if span.is_none_or(|(at, len)| probe(at, len) != SourceReach::Unshown) {
+                            defer_finer::note_deferred(len);
+                        }
+                        *state = (prior & !Level::MARKED) | Level::DEFERRED;
                     }
                     continue;
                 }
-                let not_left = (mip < named && mip >= below).then_some(why);
-                let retiled = |not_left: Option<defer_finer::NotDeferred>| {
-                    if left {
-                        defer_finer::note_promoted(len);
-                    }
-                    if let Some(why) = not_left {
-                        defer_finer::note_not_deferred(why, len);
-                    }
-                };
                 let reach = span.map_or(SourceReach::Whole, |(at, len)| probe(at, len));
-                match reach {
-                    SourceReach::Unshown => {
-                        if left || owed {
-                            continue;
-                        }
-                        if self.is_retiled_whole(mip, layer) {
-                            self.clear_dirty_bit(bit);
+                if reach == SourceReach::Unshown {
+                    if prior & (Level::DEFERRED | Level::OWED) == 0 {
+                        if prior & Level::WHOLE != 0 {
+                            *state = Level::WHOLE;
                             retile_reach_stats::note_kept_whole_unshown();
-                            continue;
+                        } else if !paged {
+                            *state = Level::OWED;
+                            retile_reach_stats::note_parked();
                         }
-                        if paged {
-                            continue;
-                        }
-                        self.park_owed(bit);
-                        continue;
                     }
-                    SourceReach::Partial => {
-                        self.clear_dirty_bit(bit);
-                        self.set_retiled_whole(mip, layer, false);
-                        append_retile_run(&mut runs, mip, layer);
-                        retiled(not_left);
-                    }
-                    SourceReach::Whole => {
-                        self.clear_dirty_bit(bit);
-                        self.set_retiled_whole(mip, layer, true);
-                        append_retile_run(&mut runs, mip, layer);
-                        retiled(not_left);
-                    }
+                    continue;
+                }
+                *state = if reach == SourceReach::Whole { Level::WHOLE } else { 0 };
+                append_retile_run(&mut runs, mip, layer);
+                if prior & Level::OWED != 0 {
+                    retile_reach_stats::note_parked_cleared();
+                }
+                if prior & Level::DEFERRED != 0 {
+                    defer_finer::note_promoted(len);
+                }
+                if mip < named {
+                    defer_finer::note_not_deferred(why, len);
                 }
             }
         }
@@ -1025,7 +916,7 @@ impl TrackedTexture {
             return false;
         };
         hits.into_iter().all(|(mip, layer)| {
-            mip >= self.first && !self.dirty_bit(self.subresource_bit(mip, layer)) && self.is_retiled_whole(mip, layer)
+            mip >= self.first && self.levels[self.index(mip, layer)].0.load(Relaxed) == Level::WHOLE
         })
     }
 }
@@ -1082,26 +973,6 @@ impl GpuWriteGuard {
     }
 }
 
-pub(crate) struct RetileHold {
-    _images: Vec<Arc<NativeImage>>,
-    _gpu_write: Option<GpuWriteGuard>,
-    _sources: Vec<SourceCopy>,
-}
-
-/// A retile's source copied by the CPU into a buffer the card reads, held until the submission that reads it retires.
-struct SourceCopy {
-    ctx: &'static crate::vk::VkContext,
-    buffer: Option<crate::vk::VkBufferAlloc>,
-}
-
-impl Drop for SourceCopy {
-    fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take() {
-            self.ctx.destroy_buffer_alloc(buffer);
-        }
-    }
-}
-
 /// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), and committed title
 /// memory no store backs has no page on the card, yet the title makes textures in both (the phone's photos, the HUD's
 /// tint ramps): the CPU copies such a source into a buffer the card reads.
@@ -1110,7 +981,7 @@ fn source_from_cpu(
     src_va: u64,
     len: u64,
     what: &'static str,
-) -> Option<SourceCopy> {
+) -> Option<crate::vk::VkBufferAlloc> {
     use crate::vk::ffi::{
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
     };
@@ -1126,8 +997,6 @@ fn source_from_cpu(
             true,
         )
         .ok()?;
-    let copy = SourceCopy { ctx, buffer: Some(buffer) };
-    let buffer = copy.buffer.as_ref()?;
     if buffer.mapped.is_null() || buffer.device_address == 0 {
         return None;
     }
@@ -1148,20 +1017,16 @@ fn source_from_cpu(
             "a retile's source is in title memory the card does not read: retiled from a CPU copy"
         );
     }
-    Some(copy)
-}
-
-impl RetileHold {
-    pub(crate) fn is_empty(&self) -> bool {
-        self._images.is_empty() && self._gpu_write.is_none() && self._sources.is_empty()
-    }
+    Some(buffer)
 }
 
 #[derive(Clone)]
 pub(crate) struct RetileJob {
+    /// The tracked texture it converts: what it gives back goes to that one, whatever else is at its address by then.
+    id: u64,
     va: u64,
     desc: ResourceDesc,
-    image: Arc<NativeImage>,
+    pub(super) image: Arc<NativeImage>,
     layout: Arc<texture::Texture>,
     runs: Vec<(u32, u32, u32)>,
     gpu_write: Option<GpuWriteGuard>,
@@ -1475,13 +1340,7 @@ impl Store {
                 continue;
             }
             if let Some(ticket) = image.plan_release(level) {
-                for mip in 0..level {
-                    e.mark(mip, 0);
-                }
-                e.clear_retiled_whole_all();
-                e.evicted.store(true, Ordering::Release);
-                e.mark_unsynced();
-                liveness::evicted(e, frame, false, held);
+                e.evict(frame, held);
                 releases.push((
                     Release(ReleaseJob {
                         image,
@@ -1515,6 +1374,11 @@ impl Store {
         self.gone_dead.insert((e.va, e.shape), (frame, e.died_rel));
         self.retire_after(id, None, &|| why.into());
         bytes
+    }
+
+    fn retire_given_back(&mut self, id: u64, frame: u64) {
+        self.retire_dead(id, frame, "the title released the resource and its last slot went");
+        super::slot_map::res_pass(|r| r.retired_on_last_slot += 1);
     }
 
     fn note_unmapped(&mut self, ids: &[u64], now: std::time::Instant) {
@@ -1578,7 +1442,11 @@ impl Store {
                             == super::slot_map::Verdict::Go)
             });
             if still_unmapped {
-                self.retire(id, &|| "unmapped texture sweep".into());
+                if self.entries[&id].owners == 0 {
+                    self.retire(id, &|| "unmapped texture sweep".into());
+                } else {
+                    self.husk(id, now);
+                }
                 evicted += 1;
             }
         }
@@ -1641,7 +1509,7 @@ impl Store {
         }
         e.set_first(first);
         tracing::trace!(id, first, call = claim.call, mip = claim.mip, "texture claim widened");
-        e.vk_image.is_some() && e.from_memory() && e.reachable_dirty() && e.try_queue()
+        e.reachable_dirty() && e.queue()
     }
 
     fn bucket_insert(&mut self, id: u64, va: u64, size: u64) {
@@ -1735,15 +1603,7 @@ impl Store {
                 return 0;
             };
             let held = e.vk_image.as_ref().map_or(0, |i| i.held());
-            for mip in 0..e.shape.mips {
-                for layer in 0..e.layers() {
-                    e.mark(mip, layer);
-                }
-            }
-            e.clear_retiled_whole_all();
-            e.evicted.store(true, Ordering::Release);
-            e.mark_unsynced();
-            liveness::evicted(e, frame, false, held);
+            e.evict(frame, held);
             let was_husk = std::mem::replace(&mut e.husk, true);
             let pins = ResidencyPins(
                 std::mem::take(&mut e.residency),
@@ -1845,13 +1705,6 @@ static DIRTY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static DIRTY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UNMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static UNMAPPED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[inline]
-fn push_dirty_one(id: u64) {
-    let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
-    dirty.push(id);
-    DIRTY_ANY.store(true, std::sync::atomic::Ordering::Release);
-}
 
 #[inline]
 fn extend_dirty(ids: impl IntoIterator<Item = u64>) {
@@ -2040,17 +1893,7 @@ struct Packed4 {
     views: HashMap<ImageViewKey, View>,
     handle: NativeImageHandle,
     image: Arc<NativeImage>,
-    scratch: Packed4Scratch,
-}
-
-struct Packed4Scratch(Option<crate::vk::context::VkBufferAlloc>);
-
-impl Drop for Packed4Scratch {
-    fn drop(&mut self) {
-        if let (Some(alloc), Ok(ctx)) = (self.0.take(), crate::vk::VkContext::global()) {
-            ctx.destroy_buffer_alloc(alloc);
-        }
-    }
+    scratch: crate::vk::VkBufferAlloc,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2098,7 +1941,7 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
             && let Some(view) = p.views.get(&key)
         {
             let (packed_at, _) = packed4_layout(&entry.desc);
-            let alloc = p.scratch.0.as_ref()?;
+            let alloc = &p.scratch;
             return Some(Packed4Target {
                 proxy: p.handle,
                 view: view.0,
@@ -2144,8 +1987,7 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
                 return None;
             }
         };
-        let scratch = Packed4Scratch(Some(scratch));
-        let (handle, image, init) = allocate_native_image(&proxy_desc, None, false, false)?;
+        let (handle, image) = allocate_native_image(&proxy_desc, None, false, false)?;
         Some((
             Packed4 {
                 views: HashMap::new(),
@@ -2153,7 +1995,6 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
                 image,
                 scratch,
             },
-            init,
             bytes,
         ))
     } else {
@@ -2161,10 +2002,10 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
     };
     let mut store = write_store();
     let entry = find(&store).and_then(|id| store.entries.get_mut(&id))?;
-    if let Some((packed4, init, bytes)) = fresh
+    if let Some((packed4, bytes)) = fresh
         && entry.packed4.is_none()
     {
-        sync::init_image(init);
+        sync::init_image(packed4.image.clone());
         entry.packed4 = Some(packed4);
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let count = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -2194,7 +2035,7 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
         p.views.insert(key, View(view, format));
     }
     let view = p.views.get(&key)?;
-    let alloc = p.scratch.0.as_ref()?;
+    let alloc = &p.scratch;
     Some(Packed4Target {
         proxy: p.handle,
         view: view.0,
@@ -2251,21 +2092,15 @@ fn shadow_storage(desc: &ResourceDesc, siblings: &[ResourceDesc]) -> Option<Reso
 
 fn finish_native_image(
     desc: &ResourceDesc,
-    mut img: Arc<NativeImage>,
+    img: Arc<NativeImage>,
     twin: bool,
-) -> (NativeImageHandle, Arc<NativeImage>, sync::ImageInit) {
-    if twin && !img.is_shared_alias() {
-        match Arc::get_mut(&mut img) {
-            Some(image) => image.mark_twin(),
-            None => {
-                tracing::warn!("a twin image was shared before it could be marked; its memory is not in the twin total");
-                debug_assert!(false, "a twin image was shared before it could be marked");
-            }
-        }
+) -> (NativeImageHandle, Arc<NativeImage>) {
+    if twin {
+        img.mark_twin();
     }
     let handle = NativeImageHandle {
         image: img.image,
-        format: img.format_info.vk_format as u32,
+        format: img.format_info.vk_format,
         width: img.desc.width,
         height: img.desc.height,
         depth: img.desc.depth,
@@ -2274,13 +2109,7 @@ fn finish_native_image(
         samples: img.desc.samples,
         dimension: desc.dimension,
     };
-    let init = sync::ImageInit {
-        image: img.clone(),
-        aspect: img.format_info.aspect_mask(),
-        mips: handle.mip_levels,
-        layers: if desc.dimension == 4 { 1 } else { handle.array_layers },
-    };
-    (handle, img, init)
+    (handle, img)
 }
 
 fn allocate_native_image_with_reason(
@@ -2288,19 +2117,18 @@ fn allocate_native_image_with_reason(
     place: Option<(u64, u64)>,
     by_level: bool,
     twin: bool,
-) -> Option<(NativeImageHandle, Arc<NativeImage>, sync::ImageInit, &'static str)> {
+) -> Option<(NativeImageHandle, Arc<NativeImage>, &'static str)> {
     let vk = backend::get()?;
     let (img, reason) = vk.create_native_image_with_reason(desc, place, by_level)?;
-    let (handle, img, init) = finish_native_image(desc, img, twin);
-    Some((handle, img, init, reason))
+    let (handle, img) = finish_native_image(desc, img, twin);
+    Some((handle, img, reason))
 }
 
 fn consider_alias_candidate(
-    current: &mut Option<Arc<crate::vk::memory::Allocation>>,
-    candidate: Option<Arc<crate::vk::memory::Allocation>>,
+    current: &mut Option<crate::vk::memory::ImageMemory>,
+    candidate: Option<crate::vk::memory::ImageMemory>,
 ) {
     if let Some(alloc) = candidate
-        && alloc.is_aliasable()
         && current.as_ref().is_none_or(|cur| alloc.size > cur.size)
     {
         *current = Some(alloc);
@@ -2309,9 +2137,9 @@ fn consider_alias_candidate(
 
 fn allocate_native_image_aliased_from(
     desc: &ResourceDesc,
-    allocation: Arc<crate::vk::memory::Allocation>,
+    allocation: crate::vk::memory::ImageMemory,
     twin: bool,
-) -> Option<(NativeImageHandle, Arc<NativeImage>, sync::ImageInit)> {
+) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
     let vk = backend::get()?;
     let img = vk.create_native_image_aliased_from(desc, allocation)?;
     backend::note_target_place(desc, &img, "aliased");
@@ -2323,12 +2151,12 @@ fn allocate_native_image_aliased_min(
     place: Option<(u64, u64)>,
     sibling_descs: &[ResourceDesc],
     twin: bool,
-) -> Option<(NativeImageHandle, Arc<NativeImage>, sync::ImageInit, &'static str)> {
+) -> Option<(NativeImageHandle, Arc<NativeImage>, &'static str)> {
     let vk = backend::get()?;
     let (img, reason) = vk.create_native_image_aliased_min(desc, place, sibling_descs)?;
     backend::note_target_place(desc, &img, if reason == "bound" { reason } else { "aliased" });
-    let (handle, img, init) = finish_native_image(desc, img, twin);
-    Some((handle, img, init, reason))
+    let (handle, img) = finish_native_image(desc, img, twin);
+    Some((handle, img, reason))
 }
 
 fn allocate_native_image(
@@ -2336,14 +2164,17 @@ fn allocate_native_image(
     place: Option<(u64, u64)>,
     by_level: bool,
     twin: bool,
-) -> Option<(NativeImageHandle, Arc<NativeImage>, sync::ImageInit)> {
-    let (handle, img, init, _) = allocate_native_image_with_reason(desc, place, by_level, twin)?;
-    Some((handle, img, init))
+) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
+    let (handle, img, _) = allocate_native_image_with_reason(desc, place, by_level, twin)?;
+    Some((handle, img))
 }
 
-pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Option<u64>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextureId(std::num::NonZeroU64);
+
+pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Option<u64>) -> Option<TextureId> {
     if va == 0 || desc.dimension < 2 {
-        return;
+        return None;
     }
     let mut store = write_store();
     let (id, queue) = store.get_or_insert(va, desc, 0, Claim { call: "the creation of its resource", mip: 0 });
@@ -2358,13 +2189,7 @@ pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Op
             spans::set(id, va, Some(room));
             e.reach = e.reach.min(room);
         }
-        if std::mem::take(&mut e.released) {
-            e.set_returning(false);
-            spans::set(id, e.va, Some(e.size));
-            RELEASED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
+        if e.set_released(id, false) {
             crate::d3d12x::slot_map::res_note(|r| r.adopted += 1);
         }
         if e.native.is_none() && wants_depth(desc) && !e.depth {
@@ -2374,8 +2199,9 @@ pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Op
     }
     drop(store);
     if queue {
-        enqueue(id);
+        extend_dirty([id]);
     }
+    std::num::NonZeroU64::new(id).map(TextureId)
 }
 
 fn images_of(
@@ -2431,21 +2257,16 @@ fn claim_entry(e: &TrackedTexture, since: u64) -> super::slot_map::Verdict {
     )
 }
 
-pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
-    if va == 0 || desc.dimension < 2 {
-        return;
-    }
+pub(crate) fn destroyed(texture: TextureId) {
+    let id = texture.0.get();
     let mut store = write_store();
-    let Some(id) = store.find(va, desc) else {
-        return;
-    };
     let gone = store.entries.get_mut(&id).is_some_and(|e| {
         e.owners = e.owners.saturating_sub(1);
         e.owners == 0
     });
     if gone {
         let e = &store.entries[&id];
-        let seen = super::slot_map::sources_seen();
+        let seen = super::slot_map::rules();
         let held = seen
             && e.native.is_some()
             && claim_entry(e, e.seq.load(std::sync::atomic::Ordering::Relaxed))
@@ -2464,14 +2285,7 @@ pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
                     super::slot_map::res_pass(|r| r.released_unmapped_at_release += 1);
                 }
             }
-            let e = store.entries.get_mut(&id).unwrap();
-            e.released = true;
-            e.set_returning(true);
-            spans::set(id, e.va, None);
-            RELEASED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id);
+            store.entries.get_mut(&id).unwrap().set_released(id, true);
             super::slot_map::res_note(|r| r.released_kept += 1);
             return;
         }
@@ -2576,12 +2390,7 @@ fn retire_released(frame: u64) {
             };
             let seq = e.seq.load(std::sync::atomic::Ordering::Relaxed);
             if claim_entry(e, seq) == slot_map::Verdict::Go {
-                store.retire_dead(
-                    id,
-                    frame,
-                    "the title released the resource and its last descriptor is gone",
-                );
-                slot_map::res_pass(|r| r.retired_on_last_slot += 1);
+                store.retire_given_back(id, frame);
             }
         }
     }
@@ -2594,35 +2403,36 @@ fn title_mapped(e: &TrackedTexture) -> bool {
     crate::um::shown_page_counts(e.va as usize, e.live_reach().max(1) as usize).0 > 0
 }
 
-fn enqueue(id: u64) {
-    push_dirty_one(id);
+pub(crate) fn ensure_registered(resource: &Made, claim: Claim) -> Option<u64> {
+    ensure_reaching(resource, 0, claim, true)
 }
 
-pub(crate) fn ensure_registered(va: u64, desc: &ResourceDesc, claim: Claim) -> Option<NativeImageHandle> {
-    ensure_reaching(va, desc, 0, claim, true)
+pub(crate) fn acquire(resource: &Made, claim: Claim) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
+    kept(ensure_registered(resource, claim)?)
 }
 
-pub(crate) fn whole(va: u64, desc: &ResourceDesc) -> bool {
-    let (image, already) = {
+pub(crate) fn whole(resource: &Made) -> bool {
+    resource.texture.is_some_and(|key| whole_entry(key.0.get()))
+}
+
+fn whole_entry(id: u64) -> bool {
+    let (va, image, already) = {
         let store = read_store();
-        let Some(e) = store.find(va, desc).and_then(|id| store.entries.get(&id)) else {
-            return true;
-        };
+        let Some(e) = store.entries.get(&id) else { return false };
         match e.vk_image.as_ref().filter(|i| i.paged()) {
-            Some(image) => (image.clone(), e.whole),
+            Some(image) => (e.va, image.clone(), e.whole),
             None => return true,
         }
     };
     if !already {
         let mut store = write_store();
-        if let Some(e) = store
-            .find(va, desc)
-            .and_then(|id| store.entries.get_mut(&id))
-        {
-            e.whole = true;
+        let Some(e) = store.entries.get_mut(&id) else { return false };
+        if !e.vk_image.as_ref().is_some_and(|i| Arc::ptr_eq(i, &image)) {
+            return false;
         }
-        drop(store);
-        WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !std::mem::replace(&mut e.whole, true) {
+            WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     if image.reach(0) {
         return true;
@@ -2645,68 +2455,62 @@ pub(crate) fn made_whole() -> u64 {
     WHOLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn ensure_reaching(va: u64, desc: &ResourceDesc, first: u32, claim: Claim, direct: bool) -> Option<NativeImageHandle> {
-    ensure_reaching_urgent(va, desc, first, claim, false, direct).map(|(native, _)| native)
+fn ensure_reaching(resource: &Made, first: u32, claim: Claim, direct: bool) -> Option<u64> {
+    ensure_reaching_urgent(resource, first, claim, false, direct).map(|(id, _)| id)
 }
 
-pub(crate) type UrgentRetile = (sync::ImageInit, RetileJob);
-
 fn ensure_reaching_urgent(
-    va: u64,
-    desc: &ResourceDesc,
+    resource: &Made,
     first: u32,
     claim: Claim,
     want_urgent: bool,
     direct: bool,
-) -> Option<(NativeImageHandle, Option<UrgentRetile>)> {
+) -> Option<(u64, Option<RetileJob>)> {
+    let (va, desc) = (resource.address, &resource.desc);
+    let registered = resource.texture.map(|t| t.0.get());
     if va == 0 || desc.dimension < 2 {
         return None;
     }
     {
         let store = read_store();
-        if let Some(id) = store.find(va, desc)
+        if let Some(id) = registered.or_else(|| store.find(va, desc))
             && let Some(e) = store.entries.get(&id)
-            && let Some(native) = e.native
+            && e.native.is_some()
             && e.first <= first
         {
             e.named_from(first);
-            let wait = e.named_for_use(first, direct);
-            let queue = wait && e.try_queue();
+            let queue = e.named_for_use(first, direct) && promote(id, e);
             e.name(id);
             drop(store);
-            if wait {
-                promoted(id);
-            }
             if queue {
-                enqueue(id);
+                extend_dirty([id]);
             }
-            return Some((native, None));
+            return Some((id, None));
         }
     }
     let (id, image_desc, place, by_level, alias_primary, alias_twin, sib_descs, sib_twin_descs) = {
         let mut store = write_store();
-        let (id, queue) = store.get_or_insert(va, desc, first, claim);
+        let (id, queue) = match registered {
+            Some(id) => (id, store.widen(id, first, claim)),
+            None => store.get_or_insert(va, desc, first, claim),
+        };
         let e = store.entries.get(&id)?;
         e.named_from(first);
-        let wait = e.named_for_use(first, direct) && e.native.is_some();
-        if wait {
-            promoted(id);
-        }
-        let queue = (wait && e.try_queue()) || queue;
+        let queue = (e.named_for_use(first, direct) && promote(id, e)) || queue;
         e.name(id);
-        if let Some(native) = e.native {
+        if e.native.is_some() {
             drop(store);
             if queue {
-                enqueue(id);
+                extend_dirty([id]);
             }
-            return Some((native, None));
+            return Some((id, None));
         }
         let image_desc = e.desc;
         let place = e.place_target();
         let by_level = e.by_level();
         let is_owned_dsv = e.owners != 0 && (e.depth || e.desc.flags & 0x2 != 0);
-        let mut alias_primary: Option<Arc<crate::vk::memory::Allocation>> = None;
-        let mut alias_twin: Option<Arc<crate::vk::memory::Allocation>> = None;
+        let mut alias_primary = None;
+        let mut alias_twin = None;
         let mut sib_descs = Vec::new();
         let mut sib_twin_descs = Vec::new();
         if is_owned_dsv
@@ -2756,16 +2560,16 @@ fn ensure_reaching_urgent(
         (Some(depth), Some(twin), "bound")
     } else {
         let made_with_reason = if let Some(alloc) = alias_primary
-            && let Some((h, i, init)) = allocate_native_image_aliased_from(&image_desc, alloc, false)
+            && let Some((h, i)) = allocate_native_image_aliased_from(&image_desc, alloc, false)
         {
-            Some((h, i, init, "aliased_dsv"))
+            Some((h, i, "aliased_dsv"))
         } else if !sib_descs.is_empty() {
             allocate_native_image_aliased_min(&image_desc, place, &sib_descs, false)
         } else {
             allocate_native_image_with_reason(&image_desc, place, by_level, false)
         };
-        let bound_reason = made_with_reason.as_ref().map_or("", |(_, _, _, r)| *r);
-        let made = made_with_reason.map(|(h, i, init, _)| (h, i, init));
+        let bound_reason = made_with_reason.as_ref().map_or("", |(_, _, r)| *r);
+        let made = made_with_reason.map(|(h, i, _)| (h, i));
         let twin = made.as_ref().and_then(|_| twin_desc(&image_desc)).and_then(|d| {
             if let Some(alloc) = alias_twin
                 && let Some(aliased) = allocate_native_image_aliased_from(&d, alloc, true)
@@ -2773,7 +2577,7 @@ fn ensure_reaching_urgent(
                 return Some(aliased);
             }
             if !sib_twin_descs.is_empty() {
-                allocate_native_image_aliased_min(&d, None, &sib_twin_descs, true).map(|(h, i, init, _)| (h, i, init))
+                allocate_native_image_aliased_min(&d, None, &sib_twin_descs, true).map(|(h, i, _)| (h, i))
             } else {
                 allocate_native_image(&d, None, false, true)
             }
@@ -2783,31 +2587,12 @@ fn ensure_reaching_urgent(
     let stencil_twin =
         made.as_ref().and_then(|_| stencil_twin_desc(&image_desc)).and_then(|d| allocate_native_image(&d, None, false, true));
     let mut store = write_store();
-    if !store.entries.contains_key(&id) {
-        sync::retire_unrecorded((
-            made.map(|(h, i, _)| (h, i)),
-            twin.map(|(h, i, _)| (h, i)),
-            stencil_twin.map(|(h, i, _)| (h, i)),
-        ));
-        return None;
+    let placed = store.entries.get(&id).map(|e| e.native);
+    if !matches!(placed, Some(None)) {
+        sync::retire_since((made, twin, stencil_twin), sync::now());
+        return placed?.map(|_| (id, None));
     }
-    if let Some(native) = store.entries[&id].native {
-        sync::retire_unrecorded((
-            made.map(|(h, i, _)| (h, i)),
-            twin.map(|(h, i, _)| (h, i)),
-            stencil_twin.map(|(h, i, _)| (h, i)),
-        ));
-        return Some((native, None));
-    }
-    let (native, image, primary_init) = made?;
-    let (twin, twin_init) = match twin {
-        Some((h, i, init)) => (Some((h, i)), Some(init)),
-        None => (None, None),
-    };
-    let (stencil_twin, stencil_init) = match stencil_twin {
-        Some((h, i, init)) => (Some((h, i)), Some(init)),
-        None => (None, None),
-    };
+    let (native, image) = made?;
     if store.un_husk(id) {
         crate::d3d12x::slot_map::res_note(|r| r.husks_remade += 1);
     }
@@ -2838,31 +2623,22 @@ fn ensure_reaching_urgent(
             .filter_map(|i| i.address());
         e.pinned = mirrors.map(|(at, len)| crate::um::keep(at as usize, len as usize, crate::um::Keep::Card)).collect();
     }
-    if let Some(init) = twin_init {
-        sync::init_image(init);
+    for (_, twin) in e.twin.iter().chain(e.stencil_twin.iter()) {
+        sync::init_image(twin.clone());
     }
-    if let Some(init) = stencil_init {
-        sync::init_image(init);
+    let urgent = want_urgent.then(|| take_urgent(id, e)).flatten();
+    if urgent.is_none() {
+        sync::init_image(e.vk_image.as_ref().unwrap().clone());
     }
-    let urgent = if want_urgent {
-        take_urgent(id, e, || Some(primary_init))
-    } else {
-        sync::init_image(primary_init);
-        None
-    };
-    let queue = urgent.is_none() && e.from_memory() && e.reachable_dirty() && e.try_queue();
+    let queue = urgent.is_none() && e.reachable_dirty() && e.queue();
     drop(store);
     if queue {
-        enqueue(id);
+        extend_dirty([id]);
     }
-    Some((native, urgent))
+    Some((id, urgent))
 }
 
-fn take_urgent(
-    id: u64,
-    e: &mut TrackedTexture,
-    take_init: impl FnOnce() -> Option<sync::ImageInit>,
-) -> Option<UrgentRetile> {
+fn take_urgent(id: u64, e: &mut TrackedTexture) -> Option<RetileJob> {
     if notices_held_now()
         || !e.from_memory()
         || e.queued()
@@ -2872,26 +2648,11 @@ fn take_urgent(
         || e.dormant.load(std::sync::atomic::Ordering::Acquire)
         || !e.reachable_dirty()
     {
-        if let Some(init) = take_init() {
-            sync::init_image(init);
-        }
         return None;
     }
-    let (Some(image), Some(layout)) = (e.vk_image.clone(), e.console_layout.clone()) else {
-        if let Some(init) = take_init() {
-            sync::init_image(init);
-        }
-        return None;
-    };
-    let init = take_init()?;
-    let runs = e.take_dirty(id, image.paged());
-    if runs.is_empty() {
-        sync::init_image(init);
-        return None;
-    }
-    image.set_urgent_init_pending(true);
-    e.retiles += 1;
-    Some((init, RetileJob { va: e.va, desc: e.desc, image, layout, runs, gpu_write: None }))
+    let job = e.retile_job(id, e.vk_image.clone()?, e.console_layout.clone()?)?;
+    job.image.set_urgent_init_pending(true);
+    Some(job)
 }
 
 pub(crate) fn image_memory() -> Vec<(u64, u64)> {
@@ -2978,53 +2739,34 @@ pub(crate) fn unowned() -> Unowned {
 }
 
 pub(crate) fn ensure_view(
-    va: u64,
-    desc: &ResourceDesc,
+    resource: &Made,
     key: ImageViewKey,
 ) -> Option<(NativeImageHandle, VkImageView, VkFormat)> {
-    ensure_reaching(va, desc, key.first_read(), view_claim(key), true)?;
-    view_of(va, desc, key, None, |native, view, format, _| (native, view, format))
+    let id = ensure_reaching(resource, key.first_read(), view_claim(key), true)?;
+    view_of(id, &resource.desc, key, None, |native, view, format, _| (native, view, format))
 }
 
 pub(crate) fn with_view<R>(
-    va: u64,
-    desc: &ResourceDesc,
+    resource: &Made,
     key: ImageViewKey,
-    use_view: impl FnOnce(NativeImageHandle, VkImageView, VkFormat) -> R,
-) -> Option<R> {
-    ensure_reaching(va, desc, key.first_read(), view_claim(key), false)?;
-    view_of(va, desc, key, None, |native, view, format, _| use_view(native, view, format))
-}
-
-pub(crate) fn with_view_and_alias<R>(
-    va: u64,
-    desc: &ResourceDesc,
-    key: ImageViewKey,
-    alias: ImageViewKey,
+    alias: Option<ImageViewKey>,
+    want_urgent: bool,
     use_view: impl FnOnce(NativeImageHandle, VkImageView, VkFormat, Option<VkImageView>) -> R,
-) -> Option<R> {
-    ensure_reaching(va, desc, key.first_read(), view_claim(key), false)?;
-    view_of(va, desc, key, Some(alias), use_view)
-}
-
-pub(crate) fn with_view_urgent<R>(
-    va: u64,
-    desc: &ResourceDesc,
-    key: ImageViewKey,
-    use_view: impl FnOnce(NativeImageHandle, VkImageView, VkFormat, Option<UrgentRetile>) -> R,
-) -> Option<R> {
-    let (_, mut urgent) = ensure_reaching_urgent(va, desc, key.first_read(), view_claim(key), true, false)?;
-    let out = view_of(va, desc, key, None, |native, view, format, _| use_view(native, view, format, urgent.take()));
-    if let Some(urgent) = urgent {
-        give_back_urgent(urgent);
+) -> Option<(R, Option<RetileJob>)> {
+    let (id, urgent) = ensure_reaching_urgent(resource, key.first_read(), view_claim(key), want_urgent, false)?;
+    if let Some(value) = view_of(id, &resource.desc, key, alias, use_view) {
+        return Some((value, urgent));
     }
-    out
+    if let Some(job) = urgent {
+        give_back_urgent(job);
+    }
+    None
 }
 
-pub(crate) fn give_back_urgent((init, job): UrgentRetile) {
-    sync::init_image(init);
+pub(crate) fn give_back_urgent(job: RetileJob) {
+    sync::init_image(job.image.clone());
     job.image.set_urgent_init_pending(false);
-    requeue_runs(job.va, &job.image, &job.runs);
+    requeue_runs(&job, &job.runs);
 }
 
 fn view_claim(key: ImageViewKey) -> Claim {
@@ -3041,7 +2783,7 @@ fn view_claim(key: ImageViewKey) -> Claim {
 }
 
 fn view_of<R>(
-    va: u64,
+    id: u64,
     desc: &ResourceDesc,
     key: ImageViewKey,
     alias: Option<ImageViewKey>,
@@ -3049,7 +2791,7 @@ fn view_of<R>(
 ) -> Option<R> {
     {
         let store = read_store();
-        let entry = store.entries.get(&store.find(va, desc)?)?;
+        let entry = store.entries.get(&id)?;
         if key.usage & crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT != 0 {
             entry.storage_view_asked();
         }
@@ -3070,11 +2812,10 @@ fn view_of<R>(
             return Some(use_view(owner, view.0, view.1, alias_view));
         }
     }
-    if key.usage & crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT != 0 && !whole(va, desc) {
+    if key.usage & crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT != 0 && !whole_entry(id) {
         return None;
     }
     let mut store = write_store();
-    let id = store.find(va, desc)?;
     let entry = store.entries.get_mut(&id)?;
     let (native, image, attachment, stencil) = entry.view_owner(key)?;
     if !attachment && key.usage & crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT != 0 {
@@ -3279,11 +3020,11 @@ fn make_view(
         return None;
     }
     let range = VkImageSubresourceRange {
-        aspect_mask,
-        base_mip_level: base_mip,
-        level_count: key.mip_count.max(1).min(mips - base_mip),
-        base_array_layer: base_layer,
-        layer_count,
+        aspectMask: aspect_mask,
+        baseMipLevel: base_mip,
+        levelCount: key.mip_count.max(1).min(mips - base_mip),
+        baseArrayLayer: base_layer,
+        layerCount: layer_count,
     };
     let components: VkComponentMapping = backend::d3d12_swizzle_to_vk(view_mapping(&image.format_info, &key, attachment, stencil));
     let view =
@@ -3346,23 +3087,7 @@ fn make_zero(desc: &ResourceDesc, depth: bool) -> Option<Zero> {
         ..*desc
     };
     let (image, _) = backend::get()?.create_native_image(&tiny, None, false)?;
-    let native = NativeImageHandle {
-        image: image.image,
-        format: image.format_info.vk_format as u32,
-        width: image.desc.width,
-        height: image.desc.height,
-        depth: image.desc.depth,
-        mip_levels: image.desc.mip_levels,
-        array_layers: image.desc.array_layers,
-        samples: image.desc.samples,
-        dimension: tiny.dimension,
-    };
-    sync::init_image(sync::ImageInit {
-        image: image.clone(),
-        aspect: image.format_info.aspect_mask(),
-        mips: 1,
-        layers: if tiny.dimension == 4 { 1 } else { native.array_layers },
-    });
+    let (native, image) = finish_native_image(&tiny, image, false);
     sync::zero_image(image.clone());
     Some(Zero { native, image, views: HashMap::new() })
 }
@@ -3487,39 +3212,30 @@ pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u6
     Some((e.vk_image.clone()?, e.size))
 }
 
-pub(crate) fn lookup(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, ResourceDesc)> {
-    lookup_with_shadow(va, desc).map(|(image, desc, _)| (image, desc))
+pub(crate) fn lookup(resource: &Made) -> Option<(NativeImageHandle, ResourceDesc)> {
+    lookup_with_shadow_gen(resource).0.map(|(image, desc, _)| (image, desc))
 }
 
-pub(crate) fn lookup_with_shadow(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, ResourceDesc, bool)> {
-    lookup_with_shadow_gen(va, desc).0
-}
-
-pub(crate) fn lookup_with_shadow_gen(va: u64, desc: &ResourceDesc) -> (Option<(NativeImageHandle, ResourceDesc, bool)>, u64) {
+pub(crate) fn lookup_with_shadow_gen(resource: &Made) -> (Option<(NativeImageHandle, ResourceDesc, bool)>, u64) {
     let store = read_store();
-    let gen_now = STORE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let found = store
-        .find(va, desc)
-        .and_then(|id| store.entries.get(&id))
-        .and_then(|entry| {
-            entry.touch_audit(crate::frame::current());
-            Some((entry.native?, entry.desc, entry.shared_shadow))
-        });
-    (found, gen_now)
+    let generation = STORE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let found = resource.texture.and_then(|id| {
+        let entry = store.entries.get(&id.0.get())?;
+        entry.touch_audit(crate::frame::current());
+        Some((entry.native?, entry.desc, entry.shared_shadow))
+    });
+    (found, generation)
 }
 
-pub(crate) fn lookup_kept(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
+pub(crate) fn lookup_kept(resource: &Made) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
+    kept(resource.texture?.0.get())
+}
+
+fn kept(id: u64) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
     let store = read_store();
-    let entry = store.entries.get(&store.find(va, desc)?)?;
+    let entry = store.entries.get(&id)?;
     entry.touch_audit(crate::frame::current());
     Some((entry.native?, entry.vk_image.clone()?))
-}
-
-pub(crate) fn lookup_native(va: u64, desc: &ResourceDesc) -> Option<Arc<NativeImage>> {
-    let store = read_store();
-    let entry = store.entries.get(&store.find(va, desc)?)?;
-    entry.touch_audit(crate::frame::current());
-    entry.vk_image.clone()
 }
 
 pub(crate) fn clear_dirty(va: u64, image: VkImage) {
@@ -3535,7 +3251,7 @@ pub(crate) fn clear_dirty(va: u64, image: VkImage) {
         if let Some(e) = store.entries.get(id)
             && e.native.is_some_and(|n| n.image == image)
         {
-            e.fill_dirty(0);
+            e.clear_pending();
             e.mark_unsynced();
             e.touch_audit(frame);
         }
@@ -3625,7 +3341,7 @@ pub(crate) fn prepare_pending_unlocked() {
             let Some(image) = entry.vk_image.as_ref().filter(|i| !i.urgent_init_pending()) else {
                 continue;
             };
-            if entry.va != 0 && entry.size != 0 && entry.any_dirty() {
+            if entry.va != 0 && entry.size != 0 && entry.dirty_from(0) {
                 reveal_spans.push((entry.va, entry.size));
             }
             if image.paged()
@@ -3654,10 +3370,15 @@ fn slot_floor(image: Option<VkImage>, va: u64) -> Result<u32, defer_finer::NotDe
 static PROMOTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static PROMOTED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn promoted(id: u64) {
+fn promote(id: u64, e: &TrackedTexture) -> bool {
+    if e.native.is_none() || !e.from_memory() {
+        return false;
+    }
     let mut g = PROMOTED.lock().unwrap_or_else(|e| e.into_inner());
     g.push(id);
     PROMOTED_ANY.store(true, std::sync::atomic::Ordering::Release);
+    drop(g);
+    e.try_queue()
 }
 
 pub(crate) fn read_through_unmirrored_slot(va: u64) {
@@ -3670,11 +3391,9 @@ pub(crate) fn read_through_unmirrored_slot(va: u64) {
         for id in store.at.get(&va).into_iter().flatten() {
             if let Some(e) = store.entries.get(id)
                 && e.named_for_use(0, true)
+                && promote(*id, e)
             {
-                promoted(*id);
-                if e.native.is_some() && e.try_queue() {
-                    queued.push(*id);
-                }
+                queued.push(*id);
             }
         }
     }
@@ -3699,48 +3418,58 @@ pub(crate) fn take_promoted() -> Vec<RetileJob> {
     }
     ids.sort_unstable();
     ids.dedup();
+    take_jobs(retile_take::PROMOTED, ids).0
+}
+
+fn take_jobs(queue: usize, ids: Vec<u64>) -> (Vec<RetileJob>, Vec<u64>) {
+    use std::sync::atomic::Ordering;
+    let pending = queue == retile_take::PENDING;
     let mut jobs = Vec::new();
-    let mut store = write_store();
+    let mut urgent = Vec::new();
     let mut took = retile_take::Took::default();
     took.drew(ids.len());
+    let mut store = write_store();
     for id in ids {
         let Some(entry) = store.entries.get_mut(&id) else {
             took.add(retile_take::GONE);
             continue;
         };
-        if !entry.from_memory() {
-            took.add(retile_take::NOT_MEMORY);
-            continue;
-        }
-        if entry.evicted.load(Ordering::Relaxed) {
-            took.add(retile_take::EVICTED);
-            continue;
-        }
-        if entry.dormant.load(Ordering::Acquire) {
-            took.add(retile_take::DORMANT);
-            continue;
-        }
-        let (Some(image), Some(layout)) = (entry.vk_image.clone(), entry.console_layout.clone()) else {
-            took.add(retile_take::IMAGELESS);
-            continue;
-        };
-        if image.urgent_init_pending() {
+        if entry.vk_image.as_ref().is_some_and(|i| i.urgent_init_pending()) {
             took.add(retile_take::URGENT);
+            if pending {
+                urgent.push(id);
+            }
             continue;
         }
-        let runs = entry.take_dirty(id, image.paged());
-        if runs.is_empty() {
-            took.add(retile_take::NO_RUNS);
-        } else {
-            took.add(retile_take::JOB);
-            entry.retiles += 1;
-            jobs.push(RetileJob { va: entry.va, desc: entry.desc, image, layout, runs, gpu_write: None });
+        if pending {
+            entry.set_queued(false);
         }
+        let outcome = if !entry.from_memory() {
+            retile_take::NOT_MEMORY
+        } else if entry.evicted.load(Ordering::Relaxed) {
+            retile_take::EVICTED
+        } else if entry.dormant.load(Ordering::Acquire) {
+            if entry.reachable_dirty() {
+                entry.dormant_dirty.store(true, Ordering::Release);
+            }
+            retile_take::DORMANT
+        } else if let (Some(image), Some(layout)) = (entry.vk_image.clone(), entry.console_layout.clone()) {
+            match entry.retile_job(id, image, layout) {
+                Some(job) => {
+                    jobs.push(job);
+                    retile_take::JOB
+                }
+                None => retile_take::NO_RUNS,
+            }
+        } else {
+            retile_take::IMAGELESS
+        };
+        took.add(outcome);
     }
     drop(store);
-    took.tally(retile_take::PROMOTED);
+    took.tally(queue);
     sort_retile_jobs(&mut jobs);
-    jobs
+    (jobs, urgent)
 }
 
 static FLOOR_WANTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -3807,11 +3536,9 @@ fn promote_lowered() {
                 if let Some(e) = store.entries.get(id)
                     && e.native.is_some_and(|n| n.image == image)
                     && e.lower_defer(first)
+                    && promote(*id, e)
                 {
-                    promoted(*id);
-                    if e.try_queue() {
-                        queued.push(*id);
-                    }
+                    queued.push(*id);
                 }
             }
         }
@@ -3836,60 +3563,11 @@ pub(crate) fn take_pending() -> (Vec<RetileJob>, bool) {
     if ids.is_empty() {
         return (Vec::new(), false);
     }
-    let mut store = write_store();
-    let mut jobs = Vec::new();
-    let mut deferred_urgent = Vec::new();
-    let mut took = retile_take::Took::default();
-    took.drew(ids.len());
-    for id in ids {
-        let Some(entry) = store.entries.get_mut(&id) else {
-            took.add(retile_take::GONE);
-            continue;
-        };
-        if entry.vk_image.as_ref().is_some_and(|i| i.urgent_init_pending()) {
-            took.add(retile_take::URGENT);
-            entry.set_queued(true);
-            deferred_urgent.push(id);
-            continue;
-        }
-        entry.set_queued(false);
-        if !entry.from_memory() {
-            took.add(retile_take::NOT_MEMORY);
-            continue;
-        }
-        if entry.evicted.load(std::sync::atomic::Ordering::Relaxed) {
-            took.add(retile_take::EVICTED);
-            continue;
-        }
-        if entry.dormant.load(std::sync::atomic::Ordering::Acquire) {
-            took.add(retile_take::DORMANT);
-            if entry.reachable_dirty() {
-                entry
-                    .dormant_dirty
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            continue;
-        }
-        let (Some(image), Some(layout)) = (entry.vk_image.clone(), entry.console_layout.clone()) else {
-            took.add(retile_take::IMAGELESS);
-            continue;
-        };
-        let runs = entry.take_dirty(id, image.paged());
-        if runs.is_empty() {
-            took.add(retile_take::NO_RUNS);
-        } else {
-            took.add(retile_take::JOB);
-            entry.retiles += 1;
-            jobs.push(RetileJob { va: entry.va, desc: entry.desc, image, layout, runs, gpu_write: None });
-        }
-    }
-    drop(store);
-    took.tally(retile_take::PENDING);
+    let (jobs, deferred_urgent) = take_jobs(retile_take::PENDING, ids);
     let has_deferred_urgent = !deferred_urgent.is_empty();
     if has_deferred_urgent {
         extend_dirty(deferred_urgent);
     }
-    sort_retile_jobs(&mut jobs);
     (jobs, has_deferred_urgent)
 }
 
@@ -3903,6 +3581,7 @@ pub(crate) fn gpu_write_jobs(spans: impl IntoIterator<Item = (u64, u64)>) -> Vec
             let gpu_write = GpuWriteGuard::begin(entry);
             entry.mark_unsynced();
             let job = RetileJob {
+                id,
                 va: entry.va,
                 desc: entry.desc,
                 image,
@@ -3915,46 +3594,54 @@ pub(crate) fn gpu_write_jobs(spans: impl IntoIterator<Item = (u64, u64)>) -> Vec
         .collect()
 }
 
-pub(crate) struct RetileBatchHold {
+pub(crate) struct RetileHold {
     _images: Vec<Arc<NativeImage>>,
     _gpu_writes: Vec<GpuWriteGuard>,
-    _sources: Vec<SourceCopy>,
+    _sources: Vec<crate::vk::VkBufferAlloc>,
 }
 
-impl RetileBatchHold {
+impl RetileHold {
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self { _images: Vec::with_capacity(cap), _gpu_writes: Vec::new(), _sources: Vec::new() }
     }
+
+    pub(super) fn record(&mut self, cmd: VkCommandBuffer, jobs: Vec<RetileJob>) {
+        let Some(vk) = backend::get() else { return };
+        let retiler = match vk.ctx.retiler() {
+            Ok(retiler) => retiler,
+            Err(why) => {
+                for job in jobs {
+                    job.refused(&job.runs, &why);
+                }
+                return;
+            }
+        };
+        let mut last_pipeline = crate::vk::ffi::VK_NULL_HANDLE;
+        for job in jobs {
+            record_retile_job(vk.ctx, retiler, cmd, job, &mut last_pipeline, self);
+        }
+    }
 }
 
-pub(crate) fn record_retile(cmd: VkCommandBuffer, job: RetileJob) -> RetileHold {
-    let mut hold = RetileBatchHold::with_capacity(1);
-    let mut last_pipeline = crate::vk::ffi::VK_NULL_HANDLE;
-    record_retile_batched(cmd, job, &mut last_pipeline, &mut hold);
-    RetileHold { _images: hold._images, _gpu_write: hold._gpu_writes.pop(), _sources: hold._sources }
-}
-
-pub(crate) fn record_retile_batched(
-    cmd: VkCommandBuffer,
-    job: RetileJob,
-    last_pipeline: &mut crate::vk::ffi::VkPipeline,
-    hold: &mut RetileBatchHold,
-) {
-    record_retile_job(cmd, job, last_pipeline, hold);
+impl RetileJob {
+    fn refused(&self, runs: &[(u32, u32, u32)], why: &crate::vk::VkError) {
+        use crate::vk::ffi::{VK_ERROR_MEMORY_MAP_FAILED, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+        let retry = matches!(why, crate::vk::VkError::Vulkan(_, VK_ERROR_OUT_OF_HOST_MEMORY | VK_ERROR_OUT_OF_DEVICE_MEMORY | VK_ERROR_MEMORY_MAP_FAILED));
+        if retry {
+            requeue_runs(self, runs);
+        }
+        tracing::warn!(%why, va = format_args!("{:#x}", self.va), mip = runs[0].0, retry, "retile not recorded");
+    }
 }
 
 fn record_retile_job(
+    ctx: &'static crate::vk::VkContext,
+    retiler: &crate::vk::GpuRetiler,
     cmd: VkCommandBuffer,
     mut job: RetileJob,
     last_pipeline: &mut crate::vk::ffi::VkPipeline,
-    hold: &mut RetileBatchHold,
+    hold: &mut RetileHold,
 ) {
-    let Some(vk) = backend::get() else {
-        return;
-    };
-    let Some(retiler) = vk.retiler() else {
-        return;
-    };
     let Some(plane) = job.layout.planes.first() else {
         return;
     };
@@ -3974,11 +3661,11 @@ fn record_retile_job(
     };
     let mut copied = None;
     if let Some(what) = copy_source {
-        let Some(copy) = source_from_cpu(vk.ctx, src_va, source_len, what) else {
-            requeue_runs(job.va, &job.image, &job.runs);
+        let Some(copy) = source_from_cpu(ctx, src_va, source_len, what) else {
+            requeue_runs(&job, &job.runs);
             return;
         };
-        copied = copy.buffer.as_ref().map(|b| b.device_address);
+        copied = Some(copy.device_address);
         hold._sources.push(copy);
     } else if three_d {
         let total_checks = job.runs.len() as u64;
@@ -3997,20 +3684,6 @@ fn record_retile_job(
     } else {
         let l = &plane.layout;
         let slice_stride = l.slice_size.max(1);
-        let mut mip_spans = [(0u64, 1u64); 16];
-        let mip_n = l.mips.len().min(mip_spans.len());
-        for m_idx in 0..mip_n {
-            let lo = l.mips[m_idx].offset;
-            let hi = l
-                .mips
-                .iter()
-                .map(|x| x.offset)
-                .filter(|&o| o > lo)
-                .min()
-                .unwrap_or(l.slice_size)
-                .min(l.slice_size);
-            mip_spans[m_idx] = (lo, hi.saturating_sub(lo).max(1));
-        }
         let mut merged: Option<(u64, u64, u64)> = None;
         let flush = |span: (u64, u64, u64), unshown: &mut Option<(u64, u64)>| {
             let (at, end, count) = span;
@@ -4029,16 +3702,11 @@ fn record_retile_job(
             }
         };
         for &(mip, base_layer, count) in &job.runs {
-            let (lo, len) = if (mip as usize) < mip_n {
-                mip_spans[mip as usize]
-            } else if let Some((at, len)) = layout_mip_span(job.va, false, plane, mip, 0) {
-                (at.saturating_sub(src_va), len)
-            } else {
-                (0, source_len)
-            };
+            let range = l.mip_range(mip).unwrap_or(0..source_len);
+            let len = range.end.saturating_sub(range.start).max(1);
             for offset in 0..count {
                 let layer = base_layer + offset;
-                let at = src_va.saturating_add(u64::from(layer) * slice_stride).saturating_add(lo);
+                let at = src_va.saturating_add(u64::from(layer) * slice_stride).saturating_add(range.start);
                 let end = at.saturating_add(len);
                 match merged {
                     Some((m_at, m_end, m_cnt))
@@ -4081,15 +3749,15 @@ fn record_retile_job(
     if let Some((at, len)) = job.image.address() {
         crate::um::used("an image a retile or copy job writes", at, len);
     }
-    let direct = crate::vk::retile::writes_directly(&job.image);
     let card_src = copied.unwrap_or_else(|| crate::um::to_gpu_va(src_va));
-    let mut flips_va = None;
+    let mut upload = retiler.upload(cmd, card_src, &job.image, &plane.layout, last_pipeline);
     let min_mip = job.runs.iter().map(|r| r.0).min();
     let uncovered = min_mip.and_then(|m| job.image.reach_uncovering(m));
-    let all_reached = uncovered.is_some();
-    if let Some(levels) = uncovered
-        && levels.len() > 1
-    {
+    let Some(levels) = uncovered else {
+        retile_again(&job, &job.runs);
+        return;
+    };
+    if levels.len() > 1 {
         let mut unshown = 0;
         job.runs = with_uncovered_levels(&job.runs, levels, |mip| {
             let shown = layout_mip_span(job.va, false, plane, mip, 0)
@@ -4099,66 +3767,26 @@ fn record_retile_job(
         });
         retile_reach_stats::note_gap_unshown(unshown);
     }
-    let can_multi_2d = direct
-        && all_reached
-        && job.image.desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_2D
-        && job.image.desc.array_layers <= 1
-        && job.runs.len() >= 2;
-    let mut i = 0;
-    while i < job.runs.len() {
-        if can_multi_2d {
-            let batch = crate::vk::retile::MultiBatch::gather(
-                &plane.layout,
-                job.runs[i..]
-                    .iter()
-                    .map(|&(mip, layer, count)| (layer == 0 && count == 1).then_some((mip, mip))),
-            );
-            let levels = batch.levels();
-            if levels.len() >= 2 {
-                let done = retiler.record_retile_multi_2d(
-                    cmd,
-                    card_src,
-                    &job.image,
-                    levels,
-                    &plane.layout,
-                    &mut flips_va,
-                    last_pipeline,
-                );
-                if let Err(why) = done {
-                    tracing::warn!(%why, va = format_args!("{:#x}", job.va), ?levels, "multi retile not recorded");
+    let mut pending = job.runs.as_slice();
+    while let Some(&(mip, layer, count)) = pending.first() {
+        if pending.len() > 1 {
+            let mut batch = upload.batch(pending.iter().map(|&(m, l, n)| {
+                (l == 0 && n == 1).then_some((m, m))
+            }));
+            if batch.levels().len() >= 2 {
+                if let Err(why) = batch.record() {
+                    job.refused(pending, &why);
                     break;
                 }
-                i += levels.len();
+                pending = &pending[batch.levels().len()..];
                 continue;
             }
         }
-        let (mip, layer, count) = job.runs[i];
-        if !all_reached {
-            retile_again(&job, &job.runs[i..]);
+        if let Err(why) = upload.level(mip, mip, layer, count, &mut hold._images) {
+            job.refused(pending, &why);
             break;
         }
-        let done = if direct {
-            retiler.record_retile_layout(
-                cmd,
-                card_src,
-                &job.image,
-                mip,
-                layer,
-                mip,
-                layer,
-                count,
-                &plane.layout,
-                &mut flips_va,
-                last_pipeline,
-            )
-        } else {
-            record_staged_retile(cmd, retiler, card_src, &job.image, mip, layer, count, &plane.layout, &mut flips_va, last_pipeline, &mut hold._images)
-        };
-        if let Err(why) = done {
-            tracing::warn!(%why, va = format_args!("{:#x}", job.va), mip, "retile not recorded");
-            break;
-        }
-        i += 1;
+        pending = &pending[1..];
     }
     hold._images.push(job.image);
     if let Some(g) = job.gpu_write {
@@ -4177,75 +3805,25 @@ fn retile_again(job: &RetileJob, runs: &[(u32, u32, u32)]) {
             "retile not recorded: no memory for the level; it is asked for again at the next prologue"
         );
     }
-    requeue_runs(job.va, &job.image, runs);
+    requeue_runs(job, runs);
 }
 
-pub(crate) fn requeue_runs(va: u64, image: &Arc<NativeImage>, runs: &[(u32, u32, u32)]) {
+fn requeue_runs(job: &RetileJob, runs: &[(u32, u32, u32)]) {
+    let id = job.id;
     let queued = {
         let mut store = write_store();
-        let Some(id) = store.at.get(&va).and_then(|ids| {
-            ids.iter().copied().find(|id| {
-                store.entries.get(id).is_some_and(|e| e.vk_image.as_ref().is_some_and(|i| Arc::ptr_eq(i, image)))
-            })
-        }) else {
-            return;
-        };
-        let Some(e) = store.entries.get_mut(&id) else {
+        let Some(e) = store.entries.get_mut(&id).filter(|e| e.vk_image.as_ref().is_some_and(|i| Arc::ptr_eq(i, &job.image))) else {
             return;
         };
         for &(mip, layer, count) in runs {
-            for layer in layer..layer + count {
-                e.mark(mip, layer);
-                e.set_retiled_whole(mip, layer, false);
-            }
+            let start = e.index(mip, layer);
+            e.levels[start..start + count as usize].iter_mut().for_each(Level::invalidate);
         }
-        e.try_queue().then_some(id)
+        e.queue().then_some(id)
     };
     if let Some(id) = queued {
-        enqueue(id);
+        extend_dirty([id]);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_staged_retile(
-    cmd: VkCommandBuffer,
-    retiler: &crate::vk::GpuRetiler,
-    card_src: u64,
-    image: &Arc<NativeImage>,
-    mip: u32,
-    layer: u32,
-    count: u32,
-    layout: &pengvin_formats::texture::Layout,
-    flips_va: &mut Option<u64>,
-    last_pipeline: &mut crate::vk::ffi::VkPipeline,
-    used: &mut Vec<Arc<NativeImage>>,
-) -> Result<(), crate::vk::VkError> {
-    backend::get().ok_or_else(|| {
-        crate::vk::VkError::Unsupported(format!("no staging retile for DXGI format {}", image.desc.dxgi_format))
-    })?;
-    retiler.record_staged_retile_layout(
-        cmd,
-        card_src,
-        image,
-        mip,
-        layer,
-        mip,
-        layer,
-        count,
-        layout,
-        flips_va,
-        last_pipeline,
-        &mut |staging| {
-            let d = &staging.desc;
-            let layers = d.array_layers;
-            used.push(staging.clone());
-            sync::record_inits(
-                cmd,
-                &[sync::ImageInit { image: staging, aspect: backend::VK_IMAGE_ASPECT_COLOR_BIT, mips: 1, layers }],
-            );
-        },
-        &mut || sync::memory_barrier(cmd),
-    )
 }
 
 pub(crate) fn notify_mapped(at: u64, len: u64) -> [u64; 2] {
@@ -4273,10 +3851,7 @@ impl Store {
                 if e.from_memory() {
                     e.mark_bytes(at, len);
                     *marked += u64::from(e.vk_image.is_some());
-                    if e.vk_image.is_some()
-                        && !e.evicted.load(std::sync::atomic::Ordering::Relaxed)
-                        && e.try_queue()
-                    {
+                    if !e.evicted.load(std::sync::atomic::Ordering::Relaxed) && e.queue() {
                         queued.push(id);
                     }
                 }
@@ -4318,12 +3893,10 @@ fn notify_mapped_batch(spans: &[(u64, u64, u64)]) -> [u64; 2] {
     counts
 }
 
-pub(crate) fn subresource_written(va: u64, desc: &ResourceDesc, sub: u32) {
+pub(crate) fn subresource_written(texture: TextureId, sub: u32) {
+    let id = texture.0.get();
     let queued = {
         let mut store = write_store();
-        let Some(id) = store.find(va, desc) else {
-            return;
-        };
         let Some(e) = store.entries.get_mut(&id) else {
             return;
         };
@@ -4333,10 +3906,10 @@ pub(crate) fn subresource_written(va: u64, desc: &ResourceDesc, sub: u32) {
         }
         let mips = e.shape.mips.max(1);
         e.mark(sub % mips, (sub / mips) % e.layers());
-        (e.vk_image.is_some() && e.try_queue()).then_some(id)
+        e.queue().then_some(id)
     };
     if let Some(id) = queued {
-        enqueue(id);
+        extend_dirty([id]);
     }
 }
 
@@ -4465,7 +4038,7 @@ pub(crate) fn residency_census() {
                                     f,
                                     held,
                                     Arc::clone(img),
-                                    e.spans.clone(),
+                                    e.console_layout.clone(),
                                 ));
                             }
                         }
@@ -4473,14 +4046,15 @@ pub(crate) fn residency_census() {
                 }
             }
         }
-        for &(va, three_d, layers, mips, f, held, ref img, ref spans) in &finer_checks {
+        for &(va, three_d, layers, mips, f, held, ref img, ref layout) in &finer_checks {
             let limit = f.min(mips);
             let unmapped_level = (0..limit)
                 .find(|&m| {
                     (0..layers).any(|l| {
-                        spans
+                        layout
                             .as_ref()
-                            .and_then(|s| s.subresource_span(va, three_d, m, l))
+                            .and_then(|s| s.planes.first())
+                            .and_then(|p| layout_mip_span(va, three_d, p, m, l))
                             .is_none_or(|(at, len)| {
                                 crate::um::shown_page_counts(at as usize, len as usize).0 != 0
                             })
@@ -4601,31 +4175,28 @@ pub(crate) fn residency_census() {
     slot_map::res_pass(|r| r.full_ns_max = r.full_ns_max.max(started.elapsed().as_nanos() as u64));
 }
 
-pub(crate) fn residency_pass() {
+#[derive(Clone, Copy)]
+struct IdleImage {
+    since: std::time::Instant,
+    seq: u64,
+    image: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Residency {
+    pub(super) pools: pengvin_vk::residency::ImageBudget,
+    zero: HashMap<u64, IdleImage>,
+    refused: u64,
+}
+
+pub(super) fn residency_pass(p: &mut Residency) {
     use crate::d3d12x::slot_map;
-    let _passing = pengvin_probe::span!("textures: a residency pass");
     use std::sync::atomic::Ordering;
-    struct Pass {
-        last: Option<std::time::Instant>,
-        zero: HashMap<u64, (std::time::Instant, u64, u64, u64)>,
-    }
-    static PASS: Mutex<Option<Pass>> = Mutex::new(None);
+    let _passing = pengvin_probe::span!("textures: a residency pass");
     service_trims();
-    slot_map::refresh_budget();
+    let budget = super::accounts::budget_snapshot();
     compact_pages_pass();
-    let judged = residency_judged;
     let now = std::time::Instant::now();
-    let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
-    let p = pass.get_or_insert_with(|| Pass {
-        last: None,
-        zero: HashMap::new(),
-    });
-    if p.last
-        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(250))
-    {
-        return;
-    }
-    p.last = Some(now);
     let zeroed = slot_map::take_zeroed();
     {
         let store = read_store();
@@ -4635,31 +4206,32 @@ pub(crate) fn residency_pass() {
             };
             for &id in ids {
                 if let Some(e) = store.entries.get(&id)
-                    && let Some((i, ..)) = judged(e)
+                    && let Some((i, ..)) = residency_judged(e)
                     && i == image
                 {
-                    p.zero
-                        .entry(id)
-                        .or_insert((now, e.seq.load(Ordering::Relaxed), image, 0));
+                    p.zero.entry(id).or_insert_with(|| IdleImage {
+                        since: now, seq: e.seq.load(Ordering::Relaxed), image,
+                    });
                 }
             }
         }
     }
     const ZERO_CHECK_CHUNK: usize = 512;
     let ids: Vec<u64> = p.zero.keys().copied().collect();
+    let mut waiting = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(ZERO_CHECK_CHUNK) {
         let store = read_store();
         for &id in chunk {
             let Some(w) = p.zero.get_mut(&id) else {
                 continue;
             };
-            match store.entries.get(&id).and_then(|e| judged(e).map(|j| (e, j))) {
-                Some((e, (image, _, bytes))) if image == w.2 => {
+            match store.entries.get(&id).and_then(|e| residency_judged(e).map(|j| (e, j))) {
+                Some((e, (image, _, bytes))) if image == w.image => {
                     let seq = e.seq.load(Ordering::Relaxed);
-                    if seq != w.1 {
-                        *w = (now, seq, image, bytes);
+                    if seq != w.seq {
+                        *w = IdleImage { since: now, seq, image };
                     }
-                    w.3 = bytes;
+                    waiting.push((id, *w, bytes, e.released));
                 }
                 _ => {
                     p.zero.remove(&id);
@@ -4667,24 +4239,11 @@ pub(crate) fn residency_pass() {
             }
         }
     }
-    let mut waiting: Vec<(u64, (std::time::Instant, u64, u64, u64))> =
-        p.zero.iter().map(|(&id, &w)| (id, w)).collect();
-    let released: BTreeSet<u64> = {
-        let kept = RELEASED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        waiting
-            .iter()
-            .map(|w| w.0)
-            .filter(|id| kept.contains(id))
-            .collect()
-    };
-    waiting.sort_by_key(|w| w.1.0);
-    let counts = slot_map::counts_of(&waiting.iter().map(|w| w.1.2).collect::<Vec<_>>());
-    let mut over = slot_map::room_wanted();
-    static REFUSED_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    waiting.sort_unstable_by_key(|&(id, w, _, released)| (!released, w.since, id));
+    let counts = slot_map::counts_of(&waiting.iter().map(|w| w.1.image).collect::<Vec<_>>());
+    let mut over = p.pools.update(budget, crate::vk::memory::images_used_and_resident());
     let refused = crate::vk::memory::space_refused();
-    let pressure = REFUSED_SEEN.swap(refused, Ordering::Relaxed) != refused
+    let pressure = std::mem::replace(&mut p.refused, refused) != refused
         || crate::vk::memory::space_gauge().is_some_and(|(used, _, _)| used > SPACE_BUDGET);
     if pressure {
         over = u64::MAX;
@@ -4693,11 +4252,11 @@ pub(crate) fn residency_pass() {
     let mut ages = Vec::new();
     let mut make_dormant = Vec::new();
     let mut wake_dormant = Vec::new();
-    for ((id, (since, seq, image, bytes)), count) in waiting.into_iter().zip(counts) {
+    for ((id, IdleImage { since, seq, image }, bytes, released), count) in waiting.into_iter().zip(counts) {
         if count > 0 {
             p.zero.remove(&id);
             wake_dormant.push(id);
-        } else if (over > 0 || bytes == 0 || released.contains(&id))
+        } else if (over > 0 || bytes == 0 || released)
             && now.duration_since(since) >= slot_map::GRACE
             && ripe.len() < DEATHS_PER_PASS
         {
@@ -4709,19 +4268,16 @@ pub(crate) fn residency_pass() {
             make_dormant.push((id, seq));
         }
     }
-    drop(pass);
     if !wake_dormant.is_empty() || !make_dormant.is_empty() {
         let mut requeue = Vec::new();
         for chunk in wake_dormant.chunks(ZERO_CHECK_CHUNK) {
             let store = read_store();
             for &id in chunk {
-                if let Some(e) = store.entries.get(&id) {
-                    e.dormant.store(false, Ordering::SeqCst);
-                    if e.dormant_dirty.swap(false, Ordering::AcqRel)
-                        && !e.evicted.load(Ordering::Acquire)
-                    {
-                        requeue.push(id);
-                    }
+                if let Some(e) = store.entries.get(&id)
+                    && e.wake()
+                    && e.queue()
+                {
+                    requeue.push(id);
                 }
             }
         }
@@ -4733,13 +4289,8 @@ pub(crate) fn residency_pass() {
                     && e.seq.load(Ordering::Acquire) == seq
                 {
                     e.dormant.store(true, Ordering::SeqCst);
-                    if e.seq.load(Ordering::SeqCst) != seq {
-                        e.dormant.store(false, Ordering::Release);
-                        if e.dormant_dirty.swap(false, Ordering::AcqRel)
-                            && !e.evicted.load(Ordering::Acquire)
-                        {
-                            requeue.push(id);
-                        }
+                    if e.seq.load(Ordering::SeqCst) != seq && e.wake() && e.queue() {
+                        requeue.push(id);
                     }
                 }
             }
@@ -4751,7 +4302,6 @@ pub(crate) fn residency_pass() {
     let frame = crate::frame::current();
     retire_released(frame);
     let mut counted = [0u64; 6];
-    let mut again = Vec::new();
     if !ripe.is_empty() {
         slot_map::drain_tables();
         for (id, image, seq, since) in ripe {
@@ -4759,7 +4309,7 @@ pub(crate) fn residency_pass() {
             let Some(e) = store.entries.get(&id) else {
                 continue;
             };
-            let Some((i, paged, bytes)) = judged(e) else {
+            let Some((i, paged, _)) = residency_judged(e) else {
                 continue;
             };
             if i != image {
@@ -4777,7 +4327,7 @@ pub(crate) fn residency_pass() {
                 let Some(e) = store.entries.get(&id) else {
                     continue;
                 };
-                if judged(e).is_none_or(|(i2, ..)| i2 != image) {
+                if residency_judged(e).is_none_or(|(i2, ..)| i2 != image) {
                     counted[4] += 1;
                     continue;
                 }
@@ -4791,21 +4341,16 @@ pub(crate) fn residency_pass() {
                 slot_map::Verdict::Named => continue,
                 slot_map::Verdict::Recent => {
                     counted[4] += 1;
-                    again.push((id, (since, seq, image, bytes)));
+                    p.zero.insert(id, IdleImage { since, seq, image });
                     continue;
                 }
                 slot_map::Verdict::Unsure | slot_map::Verdict::Behind => {
-                    again.push((id, (since, seq, image, bytes)));
+                    p.zero.insert(id, IdleImage { since, seq, image });
                     continue;
                 }
             }
             if e.released {
-                store.retire_dead(
-                    id,
-                    frame,
-                    "keep rule: released by the title, its last slot went",
-                );
-                slot_map::res_pass(|r| r.retired_on_last_slot += 1);
+                store.retire_given_back(id, frame);
                 continue;
             }
             if !paged {
@@ -4819,14 +4364,6 @@ pub(crate) fn residency_pass() {
             let held = store.husk(id, frame);
             counted[0] += 1;
             counted[1] += held;
-        }
-    }
-    if !again.is_empty() {
-        let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = pass.as_mut() {
-            for (id, w) in again {
-                p.zero.entry(id).or_insert(w);
-            }
         }
     }
     let ns = now.elapsed().as_nanos() as u64;
@@ -4918,12 +4455,7 @@ fn settle_unmapped() {
             continue;
         };
         if let Some(ticket) = image.plan_release(level) {
-            for mip in 0..level.min(e.shape.mips) {
-                e.mark(mip, 0);
-                for layer in 0..e.layers() {
-                    e.set_retiled_whole(mip, layer, false);
-                }
-            }
+            e.invalidate_before(level);
             releases.push((
                 Release(ReleaseJob {
                     image,
@@ -5041,12 +4573,7 @@ fn service_trims() {
             continue;
         };
         scheduled += 1;
-        for mip in 0..level {
-            for layer in 0..e.layers() {
-                e.mark(mip, layer);
-                e.set_retiled_whole(mip, layer, false);
-            }
-        }
+        e.invalidate_before(level);
         if judged && level < e.shape.mips && e.first < level {
             e.set_first(level);
         }
@@ -5203,7 +4730,7 @@ fn compact_worker() -> &'static CompactWorkerQueue {
                     match committed {
                         Some(old_runs) => {
                             crate::vk::memory::note_compact_moved(total);
-                            sync::retire_after_active_submits(RetiredCompactRuns(old_runs));
+                            sync::retire_submitted(RetiredCompactRuns(old_runs));
                         }
                         None => {
                             COMPACT_WAVE_ABORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5355,8 +4882,8 @@ pub(crate) fn record_compactions(cmd: VkCommandBuffer, jobs: &mut [CompactDone])
                     src_buf,
                     dst_buf,
                     backend::VkBufferCopy {
-                        src_offset,
-                        dst_offset,
+                        srcOffset: src_offset,
+                        dstOffset: dst_offset,
                         size,
                     },
                 ))
@@ -5366,35 +4893,26 @@ pub(crate) fn record_compactions(cmd: VkCommandBuffer, jobs: &mut [CompactDone])
             continue;
         };
         for (src_buf, dst_buf, region) in copies {
-            unsafe { (vk.fns.cmd_copy_buffer)(cmd, src_buf, dst_buf, 1, &region) };
+            unsafe { (vk.ctx.dev.cmd_copy_buffer)(cmd, src_buf, dst_buf, 1, &region) };
         }
         done.recorded = true;
         any = true;
     }
     if any {
-        let mem = crate::d3d12x::backend::VkMemoryBarrier2 {
-            s_type: crate::d3d12x::backend::VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            p_next: std::ptr::null(),
-            src_stage_mask: crate::vk::ffi::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-            src_access_mask: crate::vk::ffi::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            dst_stage_mask: crate::vk::ffi::VK_PIPELINE_STAGE_2_HOST_BIT
-                | crate::vk::ffi::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            dst_access_mask: crate::vk::ffi::VK_ACCESS_2_HOST_READ_BIT
-                | crate::d3d12x::backend::VK_ACCESS_2_MEMORY_READ_BIT
-                | crate::d3d12x::backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
-        };
-        let dep = crate::d3d12x::backend::VkDependencyInfo {
-            s_type: crate::d3d12x::backend::VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            p_next: std::ptr::null(),
-            dependency_flags: 0,
-            memory_barrier_count: 1,
-            p_memory_barriers: &mem,
-            buffer_memory_barrier_count: 0,
-            p_buffer_memory_barriers: std::ptr::null(),
-            image_memory_barrier_count: 0,
-            p_image_memory_barriers: std::ptr::null(),
-        };
-        unsafe { (vk.fns.cmd_pipeline_barrier2)(cmd, &dep) };
+        use crate::vk::ffi::*;
+        unsafe {
+            vk.ctx.order(
+                cmd,
+                (
+                    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                ),
+                (
+                    VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                ),
+            )
+        }
     }
 }
 
@@ -5428,12 +4946,7 @@ fn husk_emptied(va: u64, image: &Arc<NativeImage>) {
         return;
     }
     if e.released {
-        store.retire_dead(
-            id,
-            crate::frame::current(),
-            "keep rule: released by the title, its last slot went",
-        );
-        slot_map::res_pass(|r| r.retired_on_last_slot += 1);
+        store.retire_given_back(id, crate::frame::current());
         return;
     }
     store.husk(id, crate::frame::current());
@@ -5539,45 +5052,6 @@ pub fn held_bytes(at: u64, len: u64) -> u64 {
         .collect();
     drop(store);
     clipped_union(&images, at, len)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum HeldState {
-    Gone,
-    Evicted,
-    Dormant,
-    Live,
-}
-
-impl HeldState {
-    pub fn text(self) -> &'static str {
-        match self {
-            HeldState::Gone => "gone",
-            HeldState::Evicted => "evicted",
-            HeldState::Dormant => "dormant",
-            HeldState::Live => "live",
-        }
-    }
-}
-
-pub fn held_state(at: u64, len: u64) -> HeldState {
-    use std::sync::atomic::Ordering;
-    let store = read_store();
-    store
-        .overlapping(at, len)
-        .iter()
-        .filter_map(|id| store.entries.get(id))
-        .map(|e| {
-            if e.vk_image.is_none() || e.evicted.load(Ordering::Relaxed) || e.covered.load(Ordering::Relaxed) {
-                HeldState::Evicted
-            } else if e.dormant.load(Ordering::Acquire) {
-                HeldState::Dormant
-            } else {
-                HeldState::Live
-            }
-        })
-        .max()
-        .unwrap_or(HeldState::Gone)
 }
 
 fn clipped_union(spans: &[(u64, u64)], at: u64, len: u64) -> u64 {
@@ -5686,19 +5160,6 @@ pub fn in_sync(at: u64, len: u64, since: u64) -> bool {
     store.overlapping(at, len).into_iter().all(|id| {
         store.entries.get(&id).is_some_and(|e| e.in_sync_since(at, len, since, e.vk_image.is_some()))
     })
-}
-
-pub fn landed_unchanged(at: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
-    let seq = liveness::next_seq();
-    let store = read_store();
-    for id in store.overlapping(at, len) {
-        if let Some(e) = store.entries.get(&id) {
-            e.told_rewritten(at, len, seq);
-        }
-    }
 }
 
 pub fn page_landed(_number: u64, shown: &[(usize, usize)]) -> [u64; 2] {
@@ -6297,9 +5758,9 @@ pub(crate) mod liveness {
             renamed_after_cover_same = k[RENAMED_SAME],
             renamed_after_cover_rewritten_entries = k[RENAMED_REWRITTEN_ENTRIES],
             renamed_after_cover_same_entries = k[RENAMED_SAME_ENTRIES],
-            slot_heaps = super::super::release_slots::heaps_now().0,
-            slot_heaps_mb = mb(super::super::release_slots::heaps_now().1),
-            slot_views_known = super::super::release_slots::heaps_now().2,
+            slot_heaps = super::super::slot_map::heaps_now().0,
+            slot_heaps_mb = mb(super::super::slot_map::heaps_now().1),
+            slot_views_known = super::super::release_slots::views_known(),
             "texture liveness: the last death sweep's gauges (live unowned images, dead ones not let go yet, dead ones holding memory still), entries found dead and the memory they gave back (levels: evictions_*, whole: released_dead_whole, unmapped ranges: dead_unmapped), comebacks over the same bytes (black between) or rewritten ones, namings of dead entries, and the CBV/SRV/UAV heaps and views known"
         );
         let rr = super::retile_reach_stats::snapshot();
@@ -6479,6 +5940,20 @@ mod retile_ownership_tests {
         ISOLATION.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn with_image(e: &mut TrackedTexture) {
+        e.native = Some(NativeImageHandle {
+            image: Default::default(),
+            format: Default::default(),
+            width: 4,
+            height: 4,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            dimension: 3,
+        });
+    }
+
     fn tracked_texture(store: &mut Store, va: u64) -> u64 {
         tracked_texture_as(store, va, 28)
     }
@@ -6497,14 +5972,8 @@ mod retile_ownership_tests {
             layout: 1,
             flags: 0,
         };
-        let mut entry = TrackedTexture::new(va, &desc);
-        entry.spans = Some(Spans {
-            offset: 0,
-            slice_size: 256,
-            slices: 2,
-            mips: vec![(0, 64), (128, 144)],
-        });
-        entry.fill_dirty(0);
+        let entry = TrackedTexture::new(va, &desc);
+        entry.clear_pending();
         store.insert(entry)
     }
 
@@ -6514,37 +5983,37 @@ mod retile_ownership_tests {
         let mut store = Store::default();
         let id = tracked_texture(&mut store, 0x10000);
         let e = store.entries.get_mut(&id).unwrap();
-        for (mip, layer) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-            e.set_retiled_whole(mip, layer, true);
-        }
+        e.invalidate_before(2);
+        e.take_dirty_with(false, |_, _| SourceReach::Whole);
         let since = stamp();
-        let e = &store.entries[&id];
-        assert!(e.in_sync_since(0x10000, 64, since, true));
-        assert!(!e.in_sync_since(0x10000, 64, since, false), "no image");
-        assert!(!e.in_sync_since(0x10000, 64, e.unsynced.load(Ordering::Relaxed), true), "made at or after the landing");
+        assert!(e.in_sync_since(0x10200, 64, since, true));
+        assert!(!e.in_sync_since(0x10200, 64, since, false), "no image");
+        assert!(!e.in_sync_since(0x10200, 64, e.unsynced.load(Ordering::Relaxed), true), "made at or after the landing");
         e.mark(1, 1);
-        assert!(e.in_sync_since(0x10000, 64, since, true), "a level the bytes don't reach");
-        assert!(!e.in_sync_since(0x10000 + 256 + 128, 16, since, true), "a level they reach is dirty");
+        assert!(e.in_sync_since(0x10200, 64, since, true), "a level the bytes don't reach");
+        assert!(!e.in_sync_since(0x10600, 16, since, true), "a level they reach is dirty");
         e.mark(0, 0);
-        assert!(!e.in_sync_since(0x10000, 64, since, true), "dirty");
-        e.clear_dirty_bit(0);
-        assert!(e.in_sync_since(0x10000, 64, since, true));
+        assert!(!e.in_sync_since(0x10200, 64, since, true), "dirty");
+        e.take_dirty_with(false, |_, _| SourceReach::Whole);
+        assert!(e.in_sync_since(0x10200, 64, since, true));
         e.mark_unsynced();
-        assert!(!e.in_sync_since(0x10000, 64, since, true), "a write by the card, a view or a remake since");
+        assert!(!e.in_sync_since(0x10200, 64, since, true), "a write by the card, a view or a remake since");
         let later = stamp();
-        assert!(e.in_sync_since(0x10000, 64, later, true));
+        assert!(e.in_sync_since(0x10200, 64, later, true));
         e.evicted.store(true, Ordering::Relaxed);
-        assert!(!e.in_sync_since(0x10000, 64, later, true), "evicted");
+        assert!(!e.in_sync_since(0x10200, 64, later, true), "evicted");
         e.evicted.store(false, Ordering::Relaxed);
-        let e = store.entries.get_mut(&id).unwrap();
-        e.set_retiled_whole(0, 0, false);
-        assert!(!e.in_sync_since(0x10000, 64, later, true), "last retiled from a source partly shown");
-        e.set_retiled_whole(0, 0, true);
+        e.mark(0, 0);
+        e.take_dirty_with(false, |_, _| SourceReach::Partial);
+        assert!(!e.in_sync_since(0x10200, 64, later, true), "last retiled from a source partly shown");
+        e.mark(0, 0);
+        e.take_dirty_with(false, |_, _| SourceReach::Whole);
+        assert!(e.in_sync_since(0x10200, 64, later, true));
         e.desc.flags = 0x4;
-        assert!(!e.in_sync_since(0x10000, 64, later, true), "the card may store into it");
+        assert!(!e.in_sync_since(0x10200, 64, later, true), "the card may store into it");
         e.desc.flags = 0;
-        e.spans = None;
-        assert!(!e.in_sync_since(0x10000, 64, later, true), "which subresources the bytes reach is not known");
+        e.console_layout = None;
+        assert!(!e.in_sync_since(0x10200, 64, later, true), "which subresources the bytes reach is not known");
     }
 
     #[test]
@@ -6852,6 +6321,7 @@ mod retile_ownership_tests {
         assert_eq!(counts_since(&before, liveness::DEATHS), 1);
         assert_eq!(counts_since(&before, liveness::FOUND_LIVE), 1);
         assert!(liveness::candidates_in(&store).is_empty());
+        with_image(store.entries.get_mut(&old).unwrap());
         store.entries[&old].evicted.store(true, Ordering::Relaxed);
         DIRTY
             .lock()
@@ -6960,7 +6430,7 @@ mod retile_ownership_tests {
             flags: 0,
         };
         let entry = TrackedTexture::new(va, &desc);
-        entry.fill_dirty(0);
+        entry.clear_pending();
         store.insert(entry)
     }
 
@@ -7011,10 +6481,10 @@ mod retile_ownership_tests {
         let va = 0x10000;
         let id = tracked_texture(&mut store, va);
         let entry = store.entries.get_mut(&id).unwrap();
-        entry.mark_bytes(va, 8);
+        entry.mark_bytes(va + 512, 8);
         entry.set_queued(true);
 
-        let writes = [(va + 128, 8), (va + 132, 8), (va + 384, 16)];
+        let writes = [(va, 8), (va + 4, 8), (va + 1536, 16)];
         let producer = store.gpu_write_runs(writes);
         let abandoned = store.gpu_write_runs(writes);
         drop(abandoned);
@@ -7027,12 +6497,13 @@ mod retile_ownership_tests {
     }
 
     #[test]
-    fn gpu_write_in_padding_selects_no_texture_subresource() {
+    fn gpu_writes_stop_at_the_last_byte_of_the_array() {
         let _isolation = isolate();
         let mut store = Store::default();
         let va = 0x10000;
-        tracked_texture(&mut store, va);
-        assert!(store.gpu_write_runs([(va + 64, 64), (va + 144, 112)]).is_empty());
+        let id = tracked_texture(&mut store, va);
+        assert_eq!(store.gpu_write_runs([(va + 3071, 2)]), [(id, vec![(0, 1, 1)])]);
+        assert!(store.gpu_write_runs([(va + 3072, 1)]).is_empty());
     }
 
     #[test]
@@ -7144,25 +6615,17 @@ mod retile_ownership_tests {
     }
 
     #[test]
-    fn page_by_page_reach_classifies_partial_mips_and_matches_spans() {
+    fn page_by_page_reach_classifies_partial_mips_of_a_compressed_texture() {
         let _isolation = isolate();
         let mut store = Store::default();
         let va = 0x8000_0000;
         let id = laid_out_texture(&mut store, va, 71, 1024, 11);
         let e = &store.entries[&id];
-        let plane = &e.console_layout.as_ref().unwrap().planes[0];
         let (m0_at, m0_len) = e.source_span(0, 0).expect("mip 0 span");
         assert!(
             m0_len > 65536,
             "1024x1024 BC1 mip 0 should span multiple 64 KiB pages (got {m0_len})"
         );
-        for mip in 0..e.shape.mips {
-            assert_eq!(
-                e.source_span(mip, 0),
-                layout_mip_span(va, false, plane, mip, 0),
-                "layout_mip_span must match Spans::subresource_span for mip {mip}"
-            );
-        }
         assert_eq!(classify_reach(9, 9), SourceReach::Whole);
         assert_eq!(classify_reach(2, 9), SourceReach::Partial);
         assert_eq!(classify_reach(1, 9), SourceReach::Partial);
@@ -7172,21 +6635,19 @@ mod retile_ownership_tests {
     }
 
     #[test]
-    fn only_one_caller_queues_an_entry_and_dirty_bits_mark_under_a_shared_borrow() {
+    fn overlapping_notices_queue_the_texture_once_with_the_affected_level() {
         let _isolation = isolate();
         let mut store = Store::default();
         let id = laid_out_texture(&mut store, 0x9c00_0000, 71, 1024, 4);
         let e = &store.entries[&id];
-        e.fill_dirty(0);
-        assert!(!e.any_dirty());
-        e.mark(1, 0);
-        assert!(e.dirty_bit(e.subresource_bit(1, 0)) && !e.dirty_bit(e.subresource_bit(0, 0)));
-        e.clear_dirty_bit(e.subresource_bit(1, 0));
-        assert!(!e.any_dirty());
-        assert!(!e.queued());
+        let (at, len) = e.source_span(1, 0).unwrap();
+        e.mark_bytes(at, len);
         assert!(e.try_queue());
-        assert!(!e.try_queue(), "already queued: the second caller must not enqueue it again");
+        e.mark_bytes(at + 1, 1);
+        assert!(!e.try_queue());
+        let e = store.entries.get_mut(&id).unwrap();
         e.set_queued(false);
+        assert_eq!(e.take_dirty_with(false, |_, _| SourceReach::Whole), [(1, 0, 1)]);
         assert!(e.try_queue());
     }
 
@@ -7205,56 +6666,37 @@ mod retile_ownership_tests {
             SourceReach::Whole
         });
         assert_eq!(runs, vec![(0, 0, 1)]);
-        assert!(e.is_retiled_whole(0, 0));
 
         e.mark(0, 0);
         let runs = e.take_dirty_with(false, |_, _| SourceReach::Unshown);
         assert!(runs.is_empty(), "whole-retiled level must not be overwritten with zeros on unmap");
         assert!(!e.reachable_dirty(), "skipped whole-retiled unshown level should clear dirty");
-        assert!(e.is_retiled_whole(0, 0));
 
         e.mark(0, 0);
         let runs = e.take_dirty_with(false, |_, _| SourceReach::Partial);
         assert_eq!(runs, vec![(0, 0, 1)]);
-        assert!(!e.is_retiled_whole(0, 0));
 
         e.mark(0, 0);
         let runs = e.take_dirty_with(false, |_, _| SourceReach::Unshown);
         assert!(runs.is_empty());
         assert!(e.reachable_dirty(), "the parked level stays owed");
-        assert!(!e.is_retiled_whole(0, 0));
         let runs = e.take_dirty_with(false, |_, _| SourceReach::Partial);
         assert_eq!(runs, vec![(0, 0, 1)]);
     }
 
     #[test]
-    fn never_whole_retiled_unshown_and_release_invalidation_semantics() {
+    fn releasing_detail_waits_for_the_source_and_does_not_recopy_the_tail() {
         let _isolation = isolate();
         let mut store = Store::default();
-        let va = 0xa000_0000;
-        let id = laid_out_texture(&mut store, va, 71, 512, 4);
+        let id = laid_out_texture(&mut store, 0xa000_0000, 71, 512, 4);
         let e = store.entries.get_mut(&id).unwrap();
-
         e.mark(0, 0);
-        let runs = e.take_dirty_with(true, |_, _| SourceReach::Unshown);
-        assert!(runs.is_empty());
-        assert!(e.reachable_dirty());
-        assert!(!e.is_retiled_whole(0, 0));
-
-        e.mark(0, 0);
-        let runs = e.take_dirty_with(false, |_, _| SourceReach::Unshown);
-        assert!(runs.is_empty());
-        assert!(e.reachable_dirty(), "the parked level stays owed");
-        assert!(!e.is_retiled_whole(0, 0));
-
-        e.mark(0, 0);
-        assert_eq!(e.take_dirty_with(false, |_, _| SourceReach::Whole), vec![(0, 0, 1)]);
-        assert!(e.is_retiled_whole(0, 0));
-        e.clear_retiled_whole_all();
-        assert!(!e.is_retiled_whole(0, 0));
-        e.mark(0, 0);
-        assert!(e.take_dirty_with(false, |_, _| SourceReach::Unshown).is_empty());
-        assert!(e.reachable_dirty());
+        for paged in [true, false] {
+            assert!(e.take_dirty_with(paged, |_, _| SourceReach::Unshown).is_empty());
+            assert_eq!(e.take_dirty_with(paged, |_, _| SourceReach::Whole), [(0, 0, 1)]);
+            e.invalidate_before(1);
+        }
+        assert_eq!(e.take_dirty_with(true, |_, _| SourceReach::Whole), [(0, 0, 1)]);
     }
 
     #[test]
@@ -7265,7 +6707,8 @@ mod retile_ownership_tests {
         let va = 0xb000_0000;
         let id = laid_out_texture(&mut store, va, 71, 512, 4);
         let e = store.entries.get_mut(&id).unwrap();
-        e.fill_dirty(0);
+        with_image(e);
+        e.clear_pending();
         e.dormant.store(true, Ordering::Release);
         e.dormant_dirty.store(false, Ordering::Release);
 
@@ -7334,7 +6777,7 @@ mod retile_ownership_tests {
             "empty bucket Vec must be removed when its last entry becomes a husk"
         );
 
-        store.entries.get_mut(&b).unwrap().fill_dirty(0);
+        store.entries.get_mut(&b).unwrap().clear_pending();
         let seq = liveness::next_seq();
         assert!(store.notify_mapped_spans(&[(va, 0x2000, seq), (lone_va, 0x1000, seq)]).is_empty());
         assert!(store.entries[&b].reachable_dirty());
@@ -7356,7 +6799,7 @@ mod retile_ownership_tests {
         assert_eq!(store.overlapping(va, 0x2000), vec![a, b]);
         assert!(store.has_other_overlapping(b, va + 0x1000, 0x1000));
 
-        store.entries.get_mut(&a).unwrap().fill_dirty(0);
+        store.entries.get_mut(&a).unwrap().clear_pending();
         let seq2 = liveness::next_seq();
         store.notify_mapped_spans(&[(va, 64, seq2)]);
         assert!(store.entries[&a].reachable_dirty());
@@ -7483,23 +6926,33 @@ mod retile_ownership_tests {
 
     #[test]
     fn an_urgent_retile_waits_for_a_copys_reveal_and_for_an_image() {
+        use pengvin_linux::mem::{self, Access, Owner, PAGE, Place};
+
         let _g = isolate();
         take_page_notices();
         let mut store = Store::default();
-        let id = laid_out_texture(&mut store, 0x7_1000_0000, 71, 256, 4);
+        let place = Place::Within { lowest: 0x8_0001_0000, highest: 1 << 36 };
+        let base = mem::reserve(place, 2 * PAGE, PAGE, Owner::Title).unwrap();
+        mem::commit(base, 2 * PAGE, Access::ReadWrite).unwrap();
+        let id = laid_out_texture(&mut store, base as u64, 71, 64, 4);
         let e = store.entries.get_mut(&id).unwrap();
         e.mark(0, 0);
-        assert!(e.from_memory() && e.reachable_dirty());
-        assert!(take_urgent(id, e, || None).is_none());
+        assert!(take_urgent(id, e).is_none());
+        let ctx = crate::vk::VkContext::global().unwrap();
+        let desc = backend::VkBackend::native_image_desc(&e.desc).unwrap();
+        let image = NativeImage::create(ctx, desc).unwrap();
+        let (handle, image) = finish_native_image(&e.desc, Arc::new(image), false);
+        e.native = Some(handle);
+        e.vk_image = Some(image);
         let ((), notices) = hold_notices(|| {
-            pages_mapped_later(&[(0x7_1000_0000, 1)]);
-            assert!(notices_held_now());
-            assert!(take_urgent(id, e, || None).is_none());
+            pages_mapped_later(&[(base as u64, 1)]);
+            assert!(take_urgent(id, e).is_none());
         });
         drop(notices);
-        assert!(!notices_held_now());
-        assert!(e.reachable_dirty() && !e.queued() && e.retiles == 0, "a refused urgent retile leaves the entry as it was");
-        assert_eq!(take_page_notices(), vec![0x7_1000_0000]);
+        let job = take_urgent(id, e).expect("the copy is visible");
+        assert_eq!(job.runs, [(0, 0, 1)]);
+        assert_eq!(take_page_notices(), [base as u64]);
+        mem::release(base).unwrap();
     }
 
     #[test]
@@ -7639,7 +7092,7 @@ mod defer_finer_tests {
 
     fn texture(va: u64, flags: u32, named: u32) -> TrackedTexture {
         let e = TrackedTexture::new(va, &desc(flags));
-        e.fill_dirty(0);
+        e.clear_pending();
         e.named_from(named);
         e
     }
@@ -7667,7 +7120,6 @@ mod defer_finer_tests {
         for _ in 0..3 {
             e.mark(0, 0);
             assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)).0, []);
-            assert!(e.dirty_bit(0), "left, and dirty to every reader");
         }
         assert_eq!(floor(&e), 3);
         assert!(!e.reachable_dirty(), "nothing a take would retile");
@@ -7680,7 +7132,7 @@ mod defer_finer_tests {
         assert_eq!(floor(&e), 0);
         assert!(e.reachable_dirty());
         assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1), (1, 0, 1)]);
-        assert!(!e.any_dirty());
+        assert!(!e.dirty_from(0));
     }
 
     #[test]
@@ -7691,7 +7143,6 @@ mod defer_finer_tests {
         }
         let (runs, asked) = take(&mut e, SourceReach::Whole, Ok(1));
         assert_eq!((runs, asked), (vec![(1, 0, 1), (2, 0, 1)], true));
-        assert!(e.dirty_bit(0), "only the level under every slot is left");
         assert_eq!(floor(&e), 1);
         assert!(e.lower_defer(0));
         assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1)]);
@@ -7712,7 +7163,7 @@ mod defer_finer_tests {
         e.mark(2, 0);
         let (runs, asked) = take(&mut e, SourceReach::Whole, Ok(1));
         assert_eq!((runs, asked), (vec![(1, 0, 1), (2, 0, 1)], true));
-        assert!(e.dirty_bit(0) && floor(&e) == 1);
+        assert_eq!(floor(&e), 1);
         assert!(!e.lower_defer(1), "the telling, applied late, finds nothing left there");
     }
 
@@ -7752,25 +7203,20 @@ mod defer_finer_tests {
         e.named_from(0);
         assert!(e.named_for_use(0, false));
         assert_eq!(take(&mut e, SourceReach::Unshown, Ok(0)).0, []);
-        assert!(e.dirty_bit(0));
-        e.mark(0, 0);
         assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1)]);
-
-        let mut e = texture(0x35_1000_0000, 0, 0);
-        e.mark(0, 0);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1)]);
-        assert!(e.is_retiled_whole(0, 0) && !e.dirty_bit(0));
         e.named_from(3);
         e.mark(0, 0);
         assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)).0, []);
         e.named_from(0);
         assert!(e.named_for_use(0, false));
         assert_eq!(take(&mut e, SourceReach::Unshown, Ok(0)).0, []);
-        assert!(e.dirty_bit(0));
+        assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1)]);
         let mut e = texture(0x35_2000_0000, 0, 3);
         e.mark(0, 0);
         assert_eq!(take(&mut e, SourceReach::Unshown, Ok(3)).0, []);
-        assert!(e.dirty_bit(0));
+        e.named_from(0);
+        assert!(e.named_for_use(0, false));
+        assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1)]);
     }
 
     #[test]
@@ -7779,9 +7225,11 @@ mod defer_finer_tests {
         e.mark(0, 0);
         e.mark(3, 0);
         assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)).0, [(3, 0, 1)]);
-        assert_eq!(e.dirty_words(), [1], "left reads as dirty");
-        e.fill_dirty(0);
-        assert!(!e.dirty_bit(0));
+        assert!(e.dirty_from(0) && !e.dirty_from(1), "only the level left is pending");
+        e.clear_pending();
+        e.named_from(0);
+        assert!(!e.named_for_use(0, false));
+        assert!(take(&mut e, SourceReach::Whole, Ok(0)).0.is_empty());
     }
 
     #[test]
@@ -7807,12 +7255,13 @@ mod defer_finer_tests {
             write_store().insert(e)
         };
         let claim = |mip| Claim { call: "a test's view", mip };
-        assert!(ensure_reaching(va, &desc(0), 3, claim(3), false).is_some());
+        let resource = Made { texture: None, address: va, desc: desc(0) };
+        assert!(ensure_reaching(&resource, 3, claim(3), false).is_some());
         {
             let store = read_store();
             assert!(!store.entries[&id].queued() && floor(&store.entries[&id]) == 3);
         }
-        assert!(ensure_reaching(va, &desc(0), 0, claim(0), false).is_some());
+        assert!(ensure_reaching(&resource, 0, claim(0), false).is_some());
         let mut store = write_store();
         let e = store.entries.get_mut(&id).expect("the entry");
         assert!(e.queued(), "in the queue the next prologue takes");

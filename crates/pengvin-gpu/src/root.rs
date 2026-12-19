@@ -1,20 +1,23 @@
 //! Console-only flags (bits 24..31) are serialized as given: they decide where a stage finds its
 //! root arguments (`d3d12x::root_layout`).
 
+use bytemuck::{Pod, Zeroable};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use crate::object::{
-    self, E_INVALIDARG, E_NOINTERFACE, HRESULT, Iid, Object, ROOT_SIGNATURE, S_OK, Table, This,
-    guid,
+    self, E_INVALIDARG, HRESULT, Iid, Object, ROOT_SIGNATURE, S_OK, Table, This, guid,
 };
 use crate::resource::PAGEABLE_IIDS;
+pub use crate::root_signature::{
+    DescriptorRange, DescriptorRange1, RootConstants, RootDescriptor1, StaticSamplerDesc,
+    StaticSamplerDesc1,
+};
 use crate::root_signature::{
     PARAM_32BIT_CONSTANTS, PARAM_CBV, PARAM_DESCRIPTOR_TABLE, PARAM_SRV, PARAM_UAV, ParsedParam,
-    ParsedRootSignature, RANGE_CBV, RANGE_SAMPLER, RANGE_SRV, RANGE_UAV, VERSION_1_0, VERSION_1_2,
-    parse_dxbc_rts0, version_supported,
+    ParsedRootSignature, RANGE_CBV, RANGE_SAMPLER, RANGE_SRV, RANGE_UAV, VERSION_1_0, VERSION_1_1,
+    VERSION_1_2, parse_dxbc_rts0, read_u32, version_supported,
 };
-pub use crate::root_signature::{DescriptorRange1, RootConstants, RootDescriptor1, StaticSamplerDesc1};
 
 const ROOT_SIGNATURE_IIDS: [Iid; 3] = [
     guid(
@@ -52,85 +55,50 @@ const VERSIONED_DESERIALIZER_IID: Iid = guid(
 );
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DescriptorRange {
-    pub range_type: u32,
-    pub num_descriptors: u32,
-    pub base_shader_register: u32,
-    pub register_space: u32,
-    pub offset_in_descriptors_from_table_start: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RootDescriptorTable {
-    pub num_descriptor_ranges: u32,
-    pub descriptor_ranges: *const DescriptorRange,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RootDescriptorTable1 {
-    pub num_descriptor_ranges: u32,
-    pub descriptor_ranges: *const DescriptorRange1,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootDescriptor {
     pub shader_register: u32,
     pub register_space: u32,
 }
 
+impl From<RootDescriptor1> for RootDescriptor {
+    fn from(d: RootDescriptor1) -> Self {
+        Self {
+            shader_register: d.shader_register,
+            register_space: d.register_space,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub union RootParameterPayload {
-    pub descriptor_table: RootDescriptorTable,
+pub struct RangeTable<R> {
+    pub num_descriptor_ranges: u32,
+    pub descriptor_ranges: *const R,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union Payload<R: Copy, D: Copy> {
+    pub descriptor_table: RangeTable<R>,
     pub constants: RootConstants,
-    pub descriptor: RootDescriptor,
+    pub descriptor: D,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub union RootParameter1Payload {
-    pub descriptor_table: RootDescriptorTable1,
-    pub constants: RootConstants,
-    pub descriptor: RootDescriptor1,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RootParameter {
+pub struct Parameter<R: Copy, D: Copy> {
     pub parameter_type: u32,
-    pub payload: RootParameterPayload,
+    pub payload: Payload<R, D>,
     pub shader_visibility: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RootParameter1 {
-    pub parameter_type: u32,
-    pub payload: RootParameter1Payload,
-    pub shader_visibility: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StaticSamplerDesc {
-    pub filter: u32,
-    pub address_u: u32,
-    pub address_v: u32,
-    pub address_w: u32,
-    pub mip_lod_bias: f32,
-    pub max_anisotropy: u32,
-    pub comparison_func: u32,
-    pub border_color: u32,
-    pub min_lod: f32,
-    pub max_lod: f32,
-    pub shader_register: u32,
-    pub register_space: u32,
-    pub shader_visibility: u32,
-}
+pub type RootDescriptorTable = RangeTable<DescriptorRange>;
+pub type RootDescriptorTable1 = RangeTable<DescriptorRange1>;
+pub type RootParameterPayload = Payload<DescriptorRange, RootDescriptor>;
+pub type RootParameter1Payload = Payload<DescriptorRange1, RootDescriptor1>;
+pub type RootParameter = Parameter<DescriptorRange, RootDescriptor>;
+pub type RootParameter1 = Parameter<DescriptorRange1, RootDescriptor1>;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -168,54 +136,14 @@ const _: () = {
     assert!(size_of::<StaticSamplerDesc1>() == 56);
     assert!(size_of::<Desc>() == 40);
     assert!(size_of::<VersionedDesc>() == 48);
+    assert!(std::mem::offset_of!(Desc, parameter_count) == 0);
+    assert!(std::mem::offset_of!(Desc, parameters) == 8);
+    assert!(std::mem::offset_of!(Desc, sampler_count) == 16);
+    assert!(std::mem::offset_of!(Desc, samplers) == 24);
+    assert!(std::mem::offset_of!(Desc, flags) == 32);
+    assert!(std::mem::offset_of!(VersionedDesc, version) == 0);
+    assert!(std::mem::offset_of!(VersionedDesc, desc) == 8);
 };
-
-const MD5_S: [u32; 64] = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
-    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
-    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-];
-
-const MD5_K: [u32; 64] = [
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-];
-
-fn md5_compress(state: &mut [u32; 4], block: &[u8; 64]) {
-    let mut m = [0u32; 16];
-    for (i, w) in m.iter_mut().enumerate() {
-        *w = u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().expect("4 bytes"));
-    }
-    let [mut a, mut b, mut c, mut d] = *state;
-    for i in 0..64 {
-        let (f, g) = match i {
-            0..=15 => ((b & c) | (!b & d), i),
-            16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-            32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-            _ => (c ^ (b | !d), (7 * i) % 16),
-        };
-        let next_b = b.wrapping_add(
-            a.wrapping_add(f)
-                .wrapping_add(MD5_K[i])
-                .wrapping_add(m[g])
-                .rotate_left(MD5_S[i]),
-        );
-        a = d;
-        d = c;
-        c = b;
-        b = next_b;
-    }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-}
 
 fn dxbc_checksum(dxbc: &[u8]) -> [u8; 16] {
     debug_assert!(dxbc.len() > 20);
@@ -227,28 +155,26 @@ fn dxbc_checksum(dxbc: &[u8]) -> [u8; 16] {
 
     let leftover = length % 64;
     let full = length - leftover;
-    for chunk in payload[..full].as_chunks::<64>().0 {
-        md5_compress(&mut state, chunk);
-    }
+    md5::block_api::compress(&mut state, payload[..full].as_chunks::<64>().0);
 
     let tail = &payload[full..];
     if leftover >= 56 {
         let mut b1 = [0u8; 64];
         b1[..leftover].copy_from_slice(tail);
         b1[leftover] = 0x80;
-        md5_compress(&mut state, &b1);
+        md5::block_api::compress(&mut state, &[b1]);
 
         let mut b2 = [0u8; 64];
         b2[0..4].copy_from_slice(&num_bits.to_le_bytes());
         b2[60..64].copy_from_slice(&num_bits2.to_le_bytes());
-        md5_compress(&mut state, &b2);
+        md5::block_api::compress(&mut state, &[b2]);
     } else {
         let mut b = [0u8; 64];
         b[0..4].copy_from_slice(&num_bits.to_le_bytes());
         b[4..4 + leftover].copy_from_slice(tail);
         b[4 + leftover] = 0x80;
         b[60..64].copy_from_slice(&num_bits2.to_le_bytes());
-        md5_compress(&mut state, &b);
+        md5::block_api::compress(&mut state, &[b]);
     }
 
     let mut out = [0u8; 16];
@@ -274,461 +200,172 @@ fn validate_range_types(types: impl Iterator<Item = u32>) -> Result<(), &'static
     Ok(())
 }
 
-fn push_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-
-fn patch_u32(buf: &mut [u8], at: usize, v: u32) {
-    buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+unsafe fn array<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
+    if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, count) }
+    }
 }
 
 unsafe fn serialize_versioned_bytes(desc: &VersionedDesc) -> Result<Vec<u8>, &'static str> {
-    let version = desc.version;
-    if !version_supported(version) {
+    let root = &desc.desc;
+    if !version_supported(desc.version) {
         return Err("unsupported root signature version");
     }
-    let root = desc.desc;
-    let param_count = root.parameter_count as usize;
-    let sampler_count = root.sampler_count as usize;
-    if param_count > 0 && root.parameters.is_null() {
+    if root.parameter_count != 0 && root.parameters.is_null() {
         return Err("null root parameter array with non-zero count");
     }
-    if sampler_count > 0 && root.samplers.is_null() {
+    if root.sampler_count != 0 && root.samplers.is_null() {
         return Err("null static sampler array with non-zero count");
     }
 
-    if version == VERSION_1_0 {
-        let params = if param_count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(root.parameters.cast::<RootParameter>(), param_count) }
+    let mut data = Vec::with_capacity(
+        24 + root.parameter_count as usize * 32 + root.sampler_count as usize * 56,
+    );
+    let mut header = [
+        desc.version,
+        root.parameter_count,
+        24,
+        root.sampler_count,
+        0,
+        root.flags,
+    ];
+    data.resize(size_of_val(&header) + 12 * root.parameter_count as usize, 0);
+    if desc.version == VERSION_1_0 {
+        let params = unsafe {
+            array(
+                root.parameters.cast::<RootParameter>(),
+                root.parameter_count as usize,
+            )
         };
-        for p in params {
-            match p.parameter_type {
-                PARAM_DESCRIPTOR_TABLE => {
-                    let t = unsafe { p.payload.descriptor_table };
-                    let n = t.num_descriptor_ranges as usize;
-                    if n > 0 && t.descriptor_ranges.is_null() {
-                        return Err("null descriptor range array with non-zero count");
-                    }
-                    let ranges = if n == 0 {
-                        &[]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(t.descriptor_ranges, n) }
-                    };
-                    validate_range_types(ranges.iter().map(|r| r.range_type))?;
-                }
-                PARAM_32BIT_CONSTANTS | PARAM_CBV | PARAM_SRV | PARAM_UAV => {}
-                _ => return Err("unknown root parameter type"),
-            }
-        }
+        unsafe { encode_parameters(params, &mut data)? };
     } else {
-        let params = if param_count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(root.parameters.cast::<RootParameter1>(), param_count) }
+        let params = unsafe {
+            array(
+                root.parameters.cast::<RootParameter1>(),
+                root.parameter_count as usize,
+            )
         };
-        for p in params {
-            match p.parameter_type {
-                PARAM_DESCRIPTOR_TABLE => {
-                    let t = unsafe { p.payload.descriptor_table };
-                    let n = t.num_descriptor_ranges as usize;
-                    if n > 0 && t.descriptor_ranges.is_null() {
-                        return Err("null descriptor range array with non-zero count");
-                    }
-                    let ranges = if n == 0 {
-                        &[]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(t.descriptor_ranges, n) }
-                    };
-                    validate_range_types(ranges.iter().map(|r| r.range_type))?;
-                }
-                PARAM_32BIT_CONSTANTS | PARAM_CBV | PARAM_SRV | PARAM_UAV => {}
-                _ => return Err("unknown root parameter type"),
-            }
-        }
+        unsafe { encode_parameters(params, &mut data)? };
     }
-
-    let mut out = Vec::with_capacity(128 + param_count * 32 + sampler_count * 56);
-
-    out.extend_from_slice(b"DXBC");
-    out.extend_from_slice(&[0u8; 16]); // checksum patched at end
-    push_u32(&mut out, 1);
-    let total_size_pos = out.len();
-    push_u32(&mut out, 0); // total size patched at end
-    push_u32(&mut out, 1);
-    push_u32(&mut out, 0x24);
-
-    out.extend_from_slice(b"RTS0");
-    let chunk_size_pos = out.len();
-    push_u32(&mut out, 0); // chunk size patched at end
-    let chunk_start = out.len();
-
-    push_u32(&mut out, version);
-    push_u32(&mut out, root.parameter_count);
-    push_u32(&mut out, 24); // parameters offset relative to chunk_start
-    push_u32(&mut out, root.sampler_count);
-    let samplers_off_pos = out.len();
-    push_u32(&mut out, 0); // samplers offset patched below
-    push_u32(&mut out, root.flags);
-
-    let param_headers_pos = out.len();
-    if version == VERSION_1_0 {
-        let params = if param_count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(root.parameters.cast::<RootParameter>(), param_count) }
-        };
-        for p in params {
-            push_u32(&mut out, p.parameter_type);
-            push_u32(&mut out, p.shader_visibility);
-            push_u32(&mut out, 0); // payload offset patched below
-        }
-        for (i, p) in params.iter().enumerate() {
-            let rel = (out.len() - chunk_start) as u32;
-            patch_u32(&mut out, param_headers_pos + 12 * i + 8, rel);
-            match p.parameter_type {
-                PARAM_DESCRIPTOR_TABLE => {
-                    let t = unsafe { p.payload.descriptor_table };
-                    let n = t.num_descriptor_ranges as usize;
-                    push_u32(&mut out, t.num_descriptor_ranges);
-                    let ranges_rel = (out.len() - chunk_start + 4) as u32;
-                    push_u32(&mut out, ranges_rel);
-                    let ranges = if n == 0 {
-                        &[]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(t.descriptor_ranges, n) }
-                    };
-                    for r in ranges {
-                        push_u32(&mut out, r.range_type);
-                        push_u32(&mut out, r.num_descriptors);
-                        push_u32(&mut out, r.base_shader_register);
-                        push_u32(&mut out, r.register_space);
-                        push_u32(&mut out, r.offset_in_descriptors_from_table_start);
-                    }
-                }
-                PARAM_32BIT_CONSTANTS => {
-                    let c = unsafe { p.payload.constants };
-                    push_u32(&mut out, c.shader_register);
-                    push_u32(&mut out, c.register_space);
-                    push_u32(&mut out, c.num_32bit_values);
-                }
-                PARAM_CBV | PARAM_SRV | PARAM_UAV => {
-                    let d = unsafe { p.payload.descriptor };
-                    push_u32(&mut out, d.shader_register);
-                    push_u32(&mut out, d.register_space);
-                }
-                _ => unreachable!("validated above"),
-            }
-        }
+    header[4] = data.len() as u32;
+    data[..size_of_val(&header)].copy_from_slice(bytemuck::bytes_of(&header));
+    let size = if desc.version == VERSION_1_2 {
+        size_of::<StaticSamplerDesc1>()
     } else {
-        let params = if param_count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(root.parameters.cast::<RootParameter1>(), param_count) }
-        };
-        for p in params {
-            push_u32(&mut out, p.parameter_type);
-            push_u32(&mut out, p.shader_visibility);
-            push_u32(&mut out, 0); // payload offset patched below
-        }
-        for (i, p) in params.iter().enumerate() {
-            let rel = (out.len() - chunk_start) as u32;
-            patch_u32(&mut out, param_headers_pos + 12 * i + 8, rel);
-            match p.parameter_type {
-                PARAM_DESCRIPTOR_TABLE => {
-                    let t = unsafe { p.payload.descriptor_table };
-                    let n = t.num_descriptor_ranges as usize;
-                    push_u32(&mut out, t.num_descriptor_ranges);
-                    let ranges_rel = (out.len() - chunk_start + 4) as u32;
-                    push_u32(&mut out, ranges_rel);
-                    let ranges = if n == 0 {
-                        &[]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(t.descriptor_ranges, n) }
-                    };
-                    for r in ranges {
-                        push_u32(&mut out, r.range_type);
-                        push_u32(&mut out, r.num_descriptors);
-                        push_u32(&mut out, r.base_shader_register);
-                        push_u32(&mut out, r.register_space);
-                        push_u32(&mut out, r.flags);
-                        push_u32(&mut out, r.offset_in_descriptors_from_table_start);
-                    }
-                }
-                PARAM_32BIT_CONSTANTS => {
-                    let c = unsafe { p.payload.constants };
-                    push_u32(&mut out, c.shader_register);
-                    push_u32(&mut out, c.register_space);
-                    push_u32(&mut out, c.num_32bit_values);
-                }
-                PARAM_CBV | PARAM_SRV | PARAM_UAV => {
-                    let d = unsafe { p.payload.descriptor };
-                    push_u32(&mut out, d.shader_register);
-                    push_u32(&mut out, d.register_space);
-                    push_u32(&mut out, d.flags);
-                }
-                _ => unreachable!("validated above"),
-            }
-        }
-    }
-
-    let samplers_rel = (out.len() - chunk_start) as u32;
-    patch_u32(&mut out, samplers_off_pos, samplers_rel);
-    if sampler_count > 0 {
-        if version == VERSION_1_2 {
-            let samplers = unsafe {
-                std::slice::from_raw_parts(root.samplers.cast::<StaticSamplerDesc1>(), sampler_count)
-            };
-            for s in samplers {
-                push_u32(&mut out, s.filter);
-                push_u32(&mut out, s.address_u);
-                push_u32(&mut out, s.address_v);
-                push_u32(&mut out, s.address_w);
-                push_u32(&mut out, s.mip_lod_bias.to_bits());
-                push_u32(&mut out, s.max_anisotropy);
-                push_u32(&mut out, s.comparison_func);
-                push_u32(&mut out, s.border_color);
-                push_u32(&mut out, s.min_lod.to_bits());
-                push_u32(&mut out, s.max_lod.to_bits());
-                push_u32(&mut out, s.shader_register);
-                push_u32(&mut out, s.register_space);
-                push_u32(&mut out, s.shader_visibility);
-                push_u32(&mut out, s.flags);
-            }
-        } else {
-            let samplers = unsafe {
-                std::slice::from_raw_parts(root.samplers.cast::<StaticSamplerDesc>(), sampler_count)
-            };
-            for s in samplers {
-                push_u32(&mut out, s.filter);
-                push_u32(&mut out, s.address_u);
-                push_u32(&mut out, s.address_v);
-                push_u32(&mut out, s.address_w);
-                push_u32(&mut out, s.mip_lod_bias.to_bits());
-                push_u32(&mut out, s.max_anisotropy);
-                push_u32(&mut out, s.comparison_func);
-                push_u32(&mut out, s.border_color);
-                push_u32(&mut out, s.min_lod.to_bits());
-                push_u32(&mut out, s.max_lod.to_bits());
-                push_u32(&mut out, s.shader_register);
-                push_u32(&mut out, s.register_space);
-                push_u32(&mut out, s.shader_visibility);
-            }
-        }
-    }
-
-    let total_size = out.len() as u32;
-    let chunk_size = (out.len() - chunk_start) as u32;
-    patch_u32(&mut out, total_size_pos, total_size);
-    patch_u32(&mut out, chunk_size_pos, chunk_size);
+        size_of::<StaticSamplerDesc>()
+    };
+    let samplers = unsafe {
+        array(
+            root.samplers.cast::<u8>(),
+            root.sampler_count as usize * size,
+        )
+    };
+    data.extend_from_slice(samplers);
+    let mut out = pengvin_shader::dxbc::build(&[(pengvin_shader::dxbc::FourCC(*b"RTS0"), &data)]);
     let checksum = dxbc_checksum(&out);
     out[4..20].copy_from_slice(&checksum);
     Ok(out)
 }
 
-enum OwnedParams {
-    V10 {
-        _ranges: Vec<Box<[DescriptorRange]>>,
-        _params: Box<[RootParameter]>,
-    },
-    V11 {
-        _ranges: Vec<Box<[DescriptorRange1]>>,
-        _params: Box<[RootParameter1]>,
-    },
+unsafe fn encode_parameters<R: Pod + Into<DescriptorRange1>, D: Pod>(
+    params: &[Parameter<R, D>],
+    data: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    for (i, p) in params.iter().enumerate() {
+        let at = 24 + 12 * i;
+        let header = [p.parameter_type, p.shader_visibility, data.len() as u32];
+        data[at..at + 12].copy_from_slice(bytemuck::bytes_of(&header));
+        match p.parameter_type {
+            PARAM_DESCRIPTOR_TABLE => {
+                let table = unsafe { p.payload.descriptor_table };
+                let n = table.num_descriptor_ranges;
+                if n != 0 && table.descriptor_ranges.is_null() {
+                    return Err("null descriptor range array with non-zero count");
+                }
+                let ranges = unsafe { array(table.descriptor_ranges, n as usize) };
+                validate_range_types(ranges.iter().map(|r| (*r).into().range_type))?;
+                data.extend_from_slice(bytemuck::bytes_of(&[n, data.len() as u32 + 8]));
+                data.extend_from_slice(bytemuck::cast_slice(ranges));
+            }
+            PARAM_32BIT_CONSTANTS => {
+                data.extend_from_slice(bytemuck::bytes_of(unsafe { &p.payload.constants }))
+            }
+            PARAM_CBV | PARAM_SRV | PARAM_UAV => {
+                data.extend_from_slice(bytemuck::bytes_of(unsafe { &p.payload.descriptor }))
+            }
+            _ => return Err("unknown root parameter type"),
+        }
+    }
+    Ok(())
 }
 
-enum OwnedSamplers {
-    V10 { _samplers: Box<[StaticSamplerDesc]> },
-    V12 { _samplers: Box<[StaticSamplerDesc1]> },
-}
-
-struct OwnedVersionedDesc {
+struct View<R: Copy, D: Copy, S> {
     desc: VersionedDesc,
-    _params: OwnedParams,
-    _samplers: OwnedSamplers,
+    _params: Box<[Parameter<R, D>]>,
+    _ranges: Vec<Box<[R]>>,
+    _samplers: Box<[S]>,
 }
 
-// SAFETY: immutable once constructed; owns all pointed-to heap slices for its entire lifetime.
-unsafe impl Send for OwnedVersionedDesc {}
-unsafe impl Sync for OwnedVersionedDesc {}
-
-trait Materialize {
-    fn materialize(&self, target_version: u32) -> OwnedVersionedDesc;
+fn pointer<T>(values: &[T]) -> *const T {
+    if values.is_empty() {
+        std::ptr::null()
+    } else {
+        values.as_ptr()
+    }
 }
 
-impl Materialize for ParsedRootSignature {
-    fn materialize(&self, target_version: u32) -> OwnedVersionedDesc {
-        let (owned_params, params_ptr) = if target_version == VERSION_1_0 {
-            let mut ranges_owner: Vec<Box<[DescriptorRange]>> = Vec::new();
-            let mut params = Vec::with_capacity(self.parameters.len());
-            for p in &self.parameters {
+impl<R, D, S> View<R, D, S>
+where
+    R: Copy + From<DescriptorRange1>,
+    D: Copy + From<RootDescriptor1>,
+    S: From<StaticSamplerDesc1>,
+{
+    fn new(root: &ParsedRootSignature, version: u32) -> Self {
+        let mut tables = Vec::new();
+        let params: Box<[_]> = root
+            .parameters
+            .iter()
+            .map(|p| {
                 let (parameter_type, payload) = match &p.body {
-                    ParsedParam::Table(rs) => {
-                        let boxed: Box<[DescriptorRange]> = rs
-                            .iter()
-                            .map(|r| DescriptorRange {
-                                range_type: r.range_type,
-                                num_descriptors: r.num_descriptors,
-                                base_shader_register: r.base_shader_register,
-                                register_space: r.register_space,
-                                offset_in_descriptors_from_table_start:
-                                    r.offset_in_descriptors_from_table_start,
-                            })
-                            .collect();
-                        let ptr = if boxed.is_empty() {
-                            std::ptr::null()
-                        } else {
-                            boxed.as_ptr()
+                    ParsedParam::Table(ranges) => {
+                        let values: Box<[R]> = ranges.iter().copied().map(R::from).collect();
+                        let descriptor_table = RangeTable {
+                            num_descriptor_ranges: values.len() as u32,
+                            descriptor_ranges: pointer(&values),
                         };
-                        let count = boxed.len() as u32;
-                        ranges_owner.push(boxed);
-                        (
-                            PARAM_DESCRIPTOR_TABLE,
-                            RootParameterPayload {
-                                descriptor_table: RootDescriptorTable {
-                                    num_descriptor_ranges: count,
-                                    descriptor_ranges: ptr,
-                                },
-                            },
-                        )
+                        tables.push(values);
+                        (PARAM_DESCRIPTOR_TABLE, Payload { descriptor_table })
                     }
-                    ParsedParam::Constants(c) => (
-                        PARAM_32BIT_CONSTANTS,
-                        RootParameterPayload { constants: *c },
-                    ),
+                    ParsedParam::Constants(c) => (PARAM_32BIT_CONSTANTS, Payload { constants: *c }),
                     ParsedParam::Descriptor { kind, desc } => (
                         *kind,
-                        RootParameterPayload {
-                            descriptor: RootDescriptor {
-                                shader_register: desc.shader_register,
-                                register_space: desc.register_space,
-                            },
+                        Payload {
+                            descriptor: D::from(*desc),
                         },
                     ),
                 };
-                params.push(RootParameter {
+                Parameter {
                     parameter_type,
                     payload,
                     shader_visibility: p.visibility,
-                });
-            }
-            let boxed: Box<[RootParameter]> = params.into_boxed_slice();
-            let ptr = if boxed.is_empty() {
-                std::ptr::null()
-            } else {
-                boxed.as_ptr().cast::<c_void>()
-            };
-            (
-                OwnedParams::V10 {
-                    _ranges: ranges_owner,
-                    _params: boxed,
-                },
-                ptr,
-            )
-        } else {
-            let mut ranges_owner: Vec<Box<[DescriptorRange1]>> = Vec::new();
-            let mut params = Vec::with_capacity(self.parameters.len());
-            for p in &self.parameters {
-                let (parameter_type, payload) = match &p.body {
-                    ParsedParam::Table(rs) => {
-                        let boxed: Box<[DescriptorRange1]> = rs.clone().into_boxed_slice();
-                        let ptr = if boxed.is_empty() {
-                            std::ptr::null()
-                        } else {
-                            boxed.as_ptr()
-                        };
-                        let count = boxed.len() as u32;
-                        ranges_owner.push(boxed);
-                        (
-                            PARAM_DESCRIPTOR_TABLE,
-                            RootParameter1Payload {
-                                descriptor_table: RootDescriptorTable1 {
-                                    num_descriptor_ranges: count,
-                                    descriptor_ranges: ptr,
-                                },
-                            },
-                        )
-                    }
-                    ParsedParam::Constants(c) => (
-                        PARAM_32BIT_CONSTANTS,
-                        RootParameter1Payload { constants: *c },
-                    ),
-                    ParsedParam::Descriptor { kind, desc } => (
-                        *kind,
-                        RootParameter1Payload { descriptor: *desc },
-                    ),
-                };
-                params.push(RootParameter1 {
-                    parameter_type,
-                    payload,
-                    shader_visibility: p.visibility,
-                });
-            }
-            let boxed: Box<[RootParameter1]> = params.into_boxed_slice();
-            let ptr = if boxed.is_empty() {
-                std::ptr::null()
-            } else {
-                boxed.as_ptr().cast::<c_void>()
-            };
-            (
-                OwnedParams::V11 {
-                    _ranges: ranges_owner,
-                    _params: boxed,
-                },
-                ptr,
-            )
+                }
+            })
+            .collect();
+        let samplers: Box<[_]> = root.samplers.iter().copied().map(S::from).collect();
+        let desc = Desc {
+            parameter_count: params.len() as u32,
+            parameters: pointer(&params).cast(),
+            sampler_count: samplers.len() as u32,
+            samplers: pointer(&samplers).cast(),
+            flags: root.flags,
         };
-
-        let (owned_samplers, samplers_ptr) = if target_version == VERSION_1_2 {
-            let boxed: Box<[StaticSamplerDesc1]> = self.samplers.clone().into_boxed_slice();
-            let ptr = if boxed.is_empty() {
-                std::ptr::null()
-            } else {
-                boxed.as_ptr().cast::<c_void>()
-            };
-            (OwnedSamplers::V12 { _samplers: boxed }, ptr)
-        } else {
-            let boxed: Box<[StaticSamplerDesc]> = self
-                .samplers
-                .iter()
-                .map(|s| StaticSamplerDesc {
-                    filter: s.filter,
-                    address_u: s.address_u,
-                    address_v: s.address_v,
-                    address_w: s.address_w,
-                    mip_lod_bias: s.mip_lod_bias,
-                    max_anisotropy: s.max_anisotropy,
-                    comparison_func: s.comparison_func,
-                    border_color: s.border_color,
-                    min_lod: s.min_lod,
-                    max_lod: s.max_lod,
-                    shader_register: s.shader_register,
-                    register_space: s.register_space,
-                    shader_visibility: s.shader_visibility,
-                })
-                .collect();
-            let ptr = if boxed.is_empty() {
-                std::ptr::null()
-            } else {
-                boxed.as_ptr().cast::<c_void>()
-            };
-            (OwnedSamplers::V10 { _samplers: boxed }, ptr)
-        };
-
-        OwnedVersionedDesc {
-            desc: VersionedDesc {
-                version: target_version,
-                desc: Desc {
-                    parameter_count: self.parameters.len() as u32,
-                    parameters: params_ptr,
-                    sampler_count: self.samplers.len() as u32,
-                    samplers: samplers_ptr,
-                    flags: self.flags,
-                },
-            },
-            _params: owned_params,
-            _samplers: owned_samplers,
+        Self {
+            desc: VersionedDesc { version, desc },
+            _params: params,
+            _ranges: tables,
+            _samplers: samplers,
         }
     }
 }
@@ -777,56 +414,74 @@ pub(crate) static BLOB_FUNCTIONS: Table<8> = {
     Table(f)
 };
 
+type V10 = View<DescriptorRange, RootDescriptor, StaticSamplerDesc>;
+type V11 = View<DescriptorRange1, RootDescriptor1, StaticSamplerDesc>;
+type V12 = View<DescriptorRange1, RootDescriptor1, StaticSamplerDesc1>;
+
 #[repr(C)]
 struct Deserializer {
     object: Object,
-    owned: OwnedVersionedDesc,
+    parsed: ParsedRootSignature,
+    v10: OnceLock<Box<V10>>,
+    v11: OnceLock<Box<V11>>,
+    v12: OnceLock<Box<V12>>,
 }
 
-extern "win64" fn deserializer_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    let found = object::is(iid, &[DESERIALIZER_IID]).then_some(this);
-    object::answer(ROOT_SIGNATURE, iid, found, out)
+impl Deserializer {
+    fn view(&self, version: u32) -> Option<&VersionedDesc> {
+        let source = &self.parsed;
+        Some(match version {
+            VERSION_1_0 => {
+                &self
+                    .v10
+                    .get_or_init(|| Box::new(V10::new(source, version)))
+                    .desc
+            }
+            VERSION_1_1 => {
+                &self
+                    .v11
+                    .get_or_init(|| Box::new(V11::new(source, version)))
+                    .desc
+            }
+            VERSION_1_2 => {
+                &self
+                    .v12
+                    .get_or_init(|| Box::new(V12::new(source, version)))
+                    .desc
+            }
+            _ => return None,
+        })
+    }
+}
+
+extern "win64" fn deserializer_query<const VERSIONED: bool>(
+    this: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    let interface = if VERSIONED {
+        VERSIONED_DESERIALIZER_IID
+    } else {
+        DESERIALIZER_IID
+    };
+    object::answer(
+        ROOT_SIGNATURE,
+        iid,
+        object::is(iid, &[interface]).then_some(this),
+        out,
+    )
 }
 
 extern "win64" fn deserializer_release(this: This) -> u32 {
     object::release_boxed::<Deserializer>(this)
 }
 
-extern "win64" fn deserializer_get_desc(this: This) -> *const Desc {
+extern "win64" fn get_desc(this: This) -> *const Desc {
     let d = unsafe { &*this.cast::<Deserializer>() };
-    &raw const d.owned.desc.desc
+    &d.view(VERSION_1_0).unwrap().desc
 }
 
-pub(crate) static DESERIALIZER_FUNCTIONS: Table<8> = {
-    let mut f = object::missing_table::<ROOT_SIGNATURE, 8>();
-    f[0] = deserializer_query as *const ();
-    f[2] = deserializer_release as *const ();
-    f[3] = deserializer_get_desc as *const (); // 0x18
-    Table(f)
-};
-
-#[repr(C)]
-struct VersionedDeserializer {
-    object: Object,
-    parsed: ParsedRootSignature,
-    unconverted: OwnedVersionedDesc,
-    converted: [OnceLock<Box<OwnedVersionedDesc>>; 3],
-}
-
-extern "win64" fn versioned_deserializer_query(
-    this: This,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    let found = object::is(iid, &[VERSIONED_DESERIALIZER_IID]).then_some(this);
-    object::answer(ROOT_SIGNATURE, iid, found, out)
-}
-
-extern "win64" fn versioned_deserializer_release(this: This) -> u32 {
-    object::release_boxed::<VersionedDeserializer>(this)
-}
-
-extern "win64" fn versioned_deserializer_get_desc_at_version(
+extern "win64" fn get_desc_at_version(
     this: This,
     version: u32,
     out: *mut *const VersionedDesc,
@@ -834,34 +489,32 @@ extern "win64" fn versioned_deserializer_get_desc_at_version(
     if out.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { out.write(std::ptr::null()) };
-    if !version_supported(version) {
-        return E_INVALIDARG;
-    }
-    let d = unsafe { &*this.cast::<VersionedDeserializer>() };
-    if version == d.unconverted.desc.version {
-        unsafe { out.write(&raw const d.unconverted.desc) };
-        return S_OK;
-    }
-    let slot = &d.converted[(version - 1) as usize];
-    let owned = slot.get_or_init(|| Box::new(d.parsed.materialize(version)));
-    unsafe { out.write(&raw const owned.desc) };
-    S_OK
+    let d = unsafe { &*this.cast::<Deserializer>() };
+    let value = d.view(version);
+    unsafe { out.write(value.map_or(std::ptr::null(), std::ptr::from_ref)) };
+    if value.is_some() { S_OK } else { E_INVALIDARG }
 }
 
-extern "win64" fn versioned_deserializer_get_unconverted_desc(this: This) -> *const VersionedDesc {
-    let d = unsafe { &*this.cast::<VersionedDeserializer>() };
-    &raw const d.unconverted.desc
+extern "win64" fn get_unconverted_desc(this: This) -> *const VersionedDesc {
+    let d = unsafe { &*this.cast::<Deserializer>() };
+    d.view(d.parsed.version).unwrap()
 }
 
-pub(crate) static VERSIONED_DESERIALIZER_FUNCTIONS: Table<8> = {
+const fn deserializer_table<const VERSIONED: bool>() -> Table<8> {
     let mut f = object::missing_table::<ROOT_SIGNATURE, 8>();
-    f[0] = versioned_deserializer_query as *const ();
-    f[2] = versioned_deserializer_release as *const ();
-    f[3] = versioned_deserializer_get_desc_at_version as *const (); // 0x18
-    f[4] = versioned_deserializer_get_unconverted_desc as *const (); // 0x20
+    f[0] = deserializer_query::<VERSIONED> as *const ();
+    f[2] = deserializer_release as *const ();
+    if VERSIONED {
+        f[3] = get_desc_at_version as *const ();
+        f[4] = get_unconverted_desc as *const ();
+    } else {
+        f[3] = get_desc as *const ();
+    }
     Table(f)
-};
+}
+
+pub(crate) static DESERIALIZER_FUNCTIONS: Table<8> = deserializer_table::<false>();
+pub(crate) static VERSIONED_DESERIALIZER_FUNCTIONS: Table<8> = deserializer_table::<true>();
 
 fn write_error_blob(error: *mut *mut c_void, message: &str) {
     if !error.is_null() {
@@ -883,34 +536,11 @@ pub unsafe extern "win64" fn serialize(
     blob: *mut *mut c_void,
     error: *mut *mut c_void,
 ) -> HRESULT {
-    if !error.is_null() {
-        unsafe { error.write(std::ptr::null_mut()) };
-    }
-    if !blob.is_null() {
-        unsafe { blob.write(std::ptr::null_mut()) };
-    }
-    // SAFETY: the title passes a description (null is tolerated).
-    let Some(&desc) = (unsafe { desc.as_ref() }) else {
-        return E_INVALIDARG;
-    };
-    if blob.is_null() || version != VERSION_1_0 {
-        return E_INVALIDARG;
-    }
-    let versioned = VersionedDesc {
-        version: VERSION_1_0,
-        desc,
-    };
-    match unsafe { serialize_versioned_bytes(&versioned) } {
-        Ok(bytes) => {
-            unsafe { blob.write(new_blob(bytes)) };
-            S_OK
-        }
-        Err(why) => {
-            tracing::warn!(why, "D3D12SerializeRootSignature failed");
-            write_error_blob(error, why);
-            E_INVALIDARG
-        }
-    }
+    let desc = unsafe { desc.as_ref() }
+        .filter(|_| version == VERSION_1_0)
+        .map(|&desc| VersionedDesc { version, desc });
+    let ptr = desc.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+    unsafe { serialize_versioned(ptr, blob, error) }
 }
 
 /// # Safety
@@ -942,7 +572,11 @@ pub unsafe extern "win64" fn serialize_versioned(
             S_OK
         }
         Err(why) => {
-            tracing::warn!(why, version = desc.version, "D3D12SerializeVersionedRootSignature failed");
+            tracing::warn!(
+                why,
+                version = desc.version,
+                "D3D12SerializeVersionedRootSignature failed"
+            );
             write_error_blob(error, why);
             E_INVALIDARG
         }
@@ -959,42 +593,7 @@ pub unsafe extern "win64" fn create_deserializer(
     iid: *const Iid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if !out.is_null() {
-        unsafe { out.write(std::ptr::null_mut()) };
-    }
-    if blob.is_null() || size == 0 || iid.is_null() || out.is_null() {
-        return E_INVALIDARG;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(blob, size) };
-    let Some(parsed) = parse_dxbc_rts0(bytes) else {
-        return E_INVALIDARG;
-    };
-    let wanted = unsafe { *iid };
-    if wanted == DESERIALIZER_IID || wanted == object::IUNKNOWN {
-        let owned = parsed.materialize(VERSION_1_0);
-        let obj = Box::new(Deserializer {
-            object: Object::new(&DESERIALIZER_FUNCTIONS),
-            owned,
-        });
-        let raw = Box::into_raw(obj);
-        object::add_ref(raw.cast());
-        unsafe { out.write(raw.cast()) };
-        return S_OK;
-    }
-    if wanted == VERSIONED_DESERIALIZER_IID {
-        let unconverted = parsed.materialize(parsed.version);
-        let obj = Box::new(VersionedDeserializer {
-            object: Object::new(&VERSIONED_DESERIALIZER_FUNCTIONS),
-            parsed,
-            unconverted,
-            converted: [const { OnceLock::new() }; 3],
-        });
-        let raw = Box::into_raw(obj);
-        object::add_ref(raw.cast());
-        unsafe { out.write(raw.cast()) };
-        return S_OK;
-    }
-    E_NOINTERFACE
+    unsafe { deserialize(blob, size, iid, out, false) }
 }
 
 /// # Safety
@@ -1007,48 +606,56 @@ pub unsafe extern "win64" fn create_versioned_deserializer(
     iid: *const Iid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if !out.is_null() {
-        unsafe { out.write(std::ptr::null_mut()) };
+    unsafe { deserialize(blob, size, iid, out, true) }
+}
+
+unsafe fn deserialize(
+    blob: *const u8,
+    size: usize,
+    iid: *const Iid,
+    out: *mut *mut c_void,
+    versioned: bool,
+) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
     }
-    if blob.is_null() || size == 0 || iid.is_null() || out.is_null() {
+    unsafe { out.write(std::ptr::null_mut()) };
+    if blob.is_null() || size == 0 || iid.is_null() {
         return E_INVALIDARG;
     }
     let bytes = unsafe { std::slice::from_raw_parts(blob, size) };
     let Some(parsed) = parse_dxbc_rts0(bytes) else {
         return E_INVALIDARG;
     };
-    let wanted = unsafe { *iid };
-    if wanted == VERSIONED_DESERIALIZER_IID || wanted == object::IUNKNOWN {
-        let unconverted = parsed.materialize(parsed.version);
-        let obj = Box::new(VersionedDeserializer {
-            object: Object::new(&VERSIONED_DESERIALIZER_FUNCTIONS),
-            parsed,
-            unconverted,
-            converted: [const { OnceLock::new() }; 3],
-        });
-        let raw = Box::into_raw(obj);
-        object::add_ref(raw.cast());
-        unsafe { out.write(raw.cast()) };
-        return S_OK;
-    }
-    E_NOINTERFACE
+    let (table, interface) = if versioned || unsafe { *iid } == VERSIONED_DESERIALIZER_IID {
+        (
+            &VERSIONED_DESERIALIZER_FUNCTIONS,
+            VERSIONED_DESERIALIZER_IID,
+        )
+    } else {
+        (&DESERIALIZER_FUNCTIONS, DESERIALIZER_IID)
+    };
+    let reader = Box::new(Deserializer {
+        object: Object::new(table),
+        parsed,
+        v10: OnceLock::new(),
+        v11: OnceLock::new(),
+        v12: OnceLock::new(),
+    });
+    object::hand_out(ROOT_SIGNATURE, reader, iid, &[interface], out.cast())
 }
 
 #[repr(C)]
 struct RootSignature {
     object: Object,
-    blob: Vec<u8>,
-    flags: u32,
+    signature: Box<[u8]>,
+    flags: Option<u32>,
     graphics_layout: OnceLock<Option<Arc<crate::d3d12x::RootLayout>>>,
     compute_layout: OnceLock<Option<Arc<crate::d3d12x::RootLayout>>>,
 }
 
-pub(crate) fn blob<'a>(this: This) -> Option<&'a [u8]> {
-    if this.is_null() {
-        return None;
-    }
-    let root = unsafe { &*(this as *const RootSignature) };
-    Some(&root.blob)
+pub(crate) fn flags(this: This) -> Option<u32> {
+    unsafe { this.cast::<RootSignature>().as_ref() }?.flags
 }
 
 pub(crate) fn cached_layout(
@@ -1065,41 +672,28 @@ pub(crate) fn cached_layout(
         &root.graphics_layout
     };
     let layout = slot
-        .get_or_init(|| {
-            rts0(&root.blob)
-                .and_then(|r| crate::d3d12x::root_layout(r, compute))
-                .map(Arc::new)
-        })
+        .get_or_init(|| crate::d3d12x::root_layout(&root.signature, compute).map(Arc::new))
         .clone();
-    (layout, root.flags)
+    (layout, root.flags.unwrap_or_default())
 }
 
-pub(crate) fn rts0(blob: &[u8]) -> Option<&[u8]> {
-    let u32_at = |b: &[u8], at: usize| {
-        b.get(at..at + 4)
-            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-    };
+fn rts0(blob: &[u8]) -> Option<&[u8]> {
     if !blob.starts_with(b"DXBC") {
         return Some(blob);
     }
-    let parts = u32_at(blob, 28)? as usize;
+    let parts = read_u32(blob, 28)? as usize;
     for k in 0..parts.min(64) {
-        let off = u32_at(blob, 32 + 4 * k)? as usize;
+        let off = read_u32(blob, 32 + 4 * k)? as usize;
         if blob.get(off..off + 4) == Some(b"RTS0") {
-            let size = u32_at(blob, off + 4)? as usize;
+            let size = read_u32(blob, off + 4)? as usize;
             return blob.get(off + 8..off + 8 + size);
         }
     }
     None
 }
 
-pub(crate) fn blob_flags(blob: &[u8]) -> Option<(u32, u32)> {
-    let r = rts0(blob)?;
-    let u32_at = |at: usize| {
-        r.get(at..at + 4)
-            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-    };
-    Some((u32_at(20)?, u32_at(4)?))
+pub(crate) fn blob_flags(blob: &[u8]) -> Option<u32> {
+    read_u32(rts0(blob)?, 20)
 }
 
 pub(crate) extern "win64" fn create(
@@ -1114,12 +708,13 @@ pub(crate) extern "win64" fn create(
         return E_INVALIDARG;
     }
     // SAFETY: the title passes `size` bytes.
-    let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
-    let flags = blob_flags(&blob).map_or(0, |(f, _)| f);
-    tracing::debug!(size, flags = ?blob_flags(&blob).map(|(f, _)| format!("{f:#x}")), "root signature");
+    let blob = unsafe { std::slice::from_raw_parts(blob, size) };
+    let signature = rts0(blob).unwrap_or_default();
+    let flags = read_u32(signature, 20);
+    tracing::debug!(size, flags = ?flags.map(|f| format!("{f:#x}")), "root signature");
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
-        blob,
+        signature: signature.into(),
         flags,
         graphics_layout: OnceLock::new(),
         compute_layout: OnceLock::new(),
@@ -1147,8 +742,8 @@ pub(crate) static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::slot;
-    use crate::root_signature::{V10_DEFAULT_DESCRIPTOR_FLAGS, V10_DEFAULT_RANGE_FLAGS, VERSION_1_1};
+    use crate::object::{slot, E_NOINTERFACE};
+    use crate::root_signature::{V10_DEFAULT_DESCRIPTOR_FLAGS, V10_DEFAULT_RANGE_FLAGS};
 
     const OTHER_IID: Iid = guid(0x5a5a_5a5a, 0x5a5a, 0x5a5a, [0x5a; 8]);
 
@@ -1161,21 +756,6 @@ mod tests {
 
     fn release_com(obj: This) -> u32 {
         slot::<extern "win64" fn(This) -> u32>(obj, 0x10)(obj)
-    }
-
-    /// The host's structures, field for field (64-bit layout).
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn descriptions_keep_the_pc_layout() {
-        assert_eq!(std::mem::size_of::<Desc>(), 40);
-        assert_eq!(std::mem::offset_of!(Desc, parameter_count), 0);
-        assert_eq!(std::mem::offset_of!(Desc, parameters), 8);
-        assert_eq!(std::mem::offset_of!(Desc, sampler_count), 16);
-        assert_eq!(std::mem::offset_of!(Desc, samplers), 24);
-        assert_eq!(std::mem::offset_of!(Desc, flags), 32);
-        assert_eq!(std::mem::size_of::<VersionedDesc>(), 48);
-        assert_eq!(std::mem::offset_of!(VersionedDesc, version), 0);
-        assert_eq!(std::mem::offset_of!(VersionedDesc, desc), 8);
     }
 
     #[test]
@@ -1196,6 +776,11 @@ mod tests {
                 offset_in_descriptors_from_table_start: u32::MAX,
             },
         ];
+        let descriptor = |parameter_type, shader_register, register_space, shader_visibility| RootParameter {
+            parameter_type,
+            payload: RootParameterPayload { descriptor: RootDescriptor { shader_register, register_space } },
+            shader_visibility,
+        };
         let params = [
             RootParameter {
                 parameter_type: PARAM_DESCRIPTOR_TABLE,
@@ -1218,36 +803,9 @@ mod tests {
                 },
                 shader_visibility: 0,
             },
-            RootParameter {
-                parameter_type: PARAM_CBV,
-                payload: RootParameterPayload {
-                    descriptor: RootDescriptor {
-                        shader_register: 0,
-                        register_space: 0,
-                    },
-                },
-                shader_visibility: 1,
-            },
-            RootParameter {
-                parameter_type: PARAM_SRV,
-                payload: RootParameterPayload {
-                    descriptor: RootDescriptor {
-                        shader_register: 5,
-                        register_space: 2,
-                    },
-                },
-                shader_visibility: 0,
-            },
-            RootParameter {
-                parameter_type: PARAM_UAV,
-                payload: RootParameterPayload {
-                    descriptor: RootDescriptor {
-                        shader_register: 7,
-                        register_space: 4,
-                    },
-                },
-                shader_visibility: 0,
-            },
+            descriptor(PARAM_CBV, 0, 0, 1),
+            descriptor(PARAM_SRV, 5, 2, 0),
+            descriptor(PARAM_UAV, 7, 4, 0),
         ];
         let samplers = [StaticSamplerDesc {
             filter: 0x15,
@@ -1289,16 +847,6 @@ mod tests {
         let parsed_dxbc = pengvin_shader::Container::parse(bytes).unwrap();
         assert!(parsed_dxbc.part(pengvin_shader::FourCC(*b"RTS0")).is_some());
 
-        assert_eq!(blob_flags(bytes), Some((0x0100_0c01, 5)));
-        let rts = rts0(bytes).unwrap();
-        let layout = crate::d3d12x::root_layout(rts, true).unwrap();
-        assert_eq!(layout.params.len(), 5);
-        assert!(layout.memory);
-        assert_eq!(layout.end, crate::d3d12x::COMPUTE_USER_LIMIT);
-        assert_eq!(layout.spill_dwords, 11);
-        assert_eq!(layout.params[0].location, crate::d3d12x::RootLocation::Spill(0));
-        assert_eq!(layout.params[4].location, crate::d3d12x::RootLocation::Spill(9));
-
         let mut root_obj = std::ptr::null();
         assert_eq!(
             create(
@@ -1311,8 +859,17 @@ mod tests {
             ),
             S_OK
         );
-        assert_eq!(blob(root_obj), Some(bytes));
-        assert_eq!(blob_flags(blob(root_obj).unwrap()), Some((0x0100_0c01, 5)));
+        assert_eq!(flags(root_obj), Some(0x0100_0c01));
+        let (layout, bound_flags) = cached_layout(root_obj, true);
+        assert_eq!(bound_flags, 0x0100_0c01);
+        let layout = layout.unwrap();
+        assert_eq!(layout.uav_tables, [crate::d3d12x::UavTableRange { param: 0, offset: 4, count: 2 }]);
+        assert_eq!(layout.params.len(), 5);
+        assert!(layout.memory);
+        assert_eq!(layout.end, crate::d3d12x::COMPUTE_USER_LIMIT);
+        assert_eq!(layout.spill_dwords, 11);
+        assert_eq!(layout.params[0].location, crate::d3d12x::RootLocation::Spill(0));
+        assert_eq!(layout.params[4].location, crate::d3d12x::RootLocation::Spill(9));
 
         let mut deser_ptr = std::ptr::null_mut();
         // SAFETY: local inputs and out slots, with the lengths they state.
@@ -1339,39 +896,12 @@ mod tests {
         assert_eq!(read_ranges, &ranges);
 
         assert_eq!(read_params[1].parameter_type, PARAM_32BIT_CONSTANTS);
-        assert_eq!(
-            unsafe { read_params[1].payload.constants },
-            RootConstants {
-                shader_register: 2,
-                register_space: 1,
-                num_32bit_values: 4
-            }
-        );
-        assert_eq!(read_params[2].parameter_type, PARAM_CBV);
-        assert_eq!(read_params[2].shader_visibility, 1);
-        assert_eq!(
-            unsafe { read_params[2].payload.descriptor },
-            RootDescriptor {
-                shader_register: 0,
-                register_space: 0
-            }
-        );
-        assert_eq!(read_params[3].parameter_type, PARAM_SRV);
-        assert_eq!(
-            unsafe { read_params[3].payload.descriptor },
-            RootDescriptor {
-                shader_register: 5,
-                register_space: 2
-            }
-        );
-        assert_eq!(read_params[4].parameter_type, PARAM_UAV);
-        assert_eq!(
-            unsafe { read_params[4].payload.descriptor },
-            RootDescriptor {
-                shader_register: 7,
-                register_space: 4
-            }
-        );
+        assert_eq!(unsafe { read_params[1].payload.constants }, unsafe { params[1].payload.constants });
+        for (actual, input) in read_params[2..].iter().zip(&params[2..]) {
+            assert_eq!(actual.parameter_type, input.parameter_type);
+            assert_eq!(actual.shader_visibility, input.shader_visibility);
+            assert_eq!(unsafe { actual.payload.descriptor }, unsafe { input.payload.descriptor });
+        }
 
         let read_samplers =
             unsafe { std::slice::from_raw_parts(read.samplers.cast::<StaticSamplerDesc>(), 1) };
@@ -1471,8 +1001,8 @@ mod tests {
         let blob_obj = blob_ptr.cast_const().cast::<Object>();
         let bytes = blob_slice(blob_obj);
 
-        let (flags, param_count) = blob_flags(bytes).unwrap();
-        assert_eq!((flags, param_count), (0x0200_0c00, 2));
+        let flags = blob_flags(bytes).unwrap();
+        assert_eq!(flags, 0x0200_0c00);
 
         let mut packet = [0u8; 0x1c];
         packet[0x0c..0x0e].copy_from_slice(&64u16.to_le_bytes());
@@ -1516,6 +1046,7 @@ mod tests {
         let unconv = unsafe { &*get_unconverted(vdeser) };
         assert_eq!(unconv.version, VERSION_1_1);
         assert_eq!(unconv.desc.flags, 0x0200_0c00);
+        assert_eq!(unconv.desc.parameter_count, 2);
         let unconv_params =
             unsafe { std::slice::from_raw_parts(unconv.desc.parameters.cast::<RootParameter1>(), 2) };
         let unconv_ranges = unsafe {

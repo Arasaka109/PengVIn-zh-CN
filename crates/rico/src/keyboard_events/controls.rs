@@ -1,4 +1,4 @@
-use super::{ACTION_ARRAY, ACTION_COUNT, DEFAULT_KEY_BINDS, Event, IMAGE, PAD_INDEX};
+use super::{ActionTable, DEFAULT_KEY_BINDS, Event, IMAGE, PAD_INDEX};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc};
@@ -137,13 +137,14 @@ pub struct Context {
 
 impl Context {
     fn now() -> Self {
+        let screen = super::capture();
         Self {
             keyboard: !super::pad_first(),
-            menu: super::IN_MENU.load(Ordering::Relaxed),
-            map: super::IN_MAP.load(Ordering::Relaxed),
-            wheel: super::IN_WHEEL.load(Ordering::Relaxed),
-            vehicle: super::IN_VEHICLE.load(Ordering::Relaxed),
-            minigame: super::IN_MINIGAME.load(Ordering::Relaxed),
+            menu: screen.menu,
+            map: screen.map,
+            wheel: screen.wheel,
+            vehicle: screen.vehicle,
+            minigame: screen.minigame(),
         }
     }
 }
@@ -404,7 +405,7 @@ fn shown() -> impl Iterator<Item = Shown> {
         .map(|(picture, action, usable)| {
             let shows_key = crate::prompts::is_key_cap(picture);
             let source = if shows_key {
-                crate::prompts::action::cap_action(picture).and_then(super::guarded_pad_source)
+                crate::prompts::action::cap_action(picture).and_then(|(_, source)| source)
             } else {
                 crate::prompts::pad_source_of_picture(picture as i32).map(|(code, _, _)| code)
             };
@@ -422,16 +423,11 @@ impl Seen {
         let mut actions = Vec::new();
         let mut prompts = Vec::new();
         if base != 0 {
-            let count = (super::read32(base + ACTION_COUNT) as usize).min(MOST_ACTIONS);
-            let array = super::read(base + ACTION_ARRAY);
-            if array != 0 {
-                actions.extend(
-                    (0..count)
-                        .map(|i| array + i * 0x160)
-                        .filter(|&action| super::read32(action + 0x158) & 2 != 0)
-                        .map(|action| super::read32(action + 0x128)),
-                );
-            }
+            actions.extend(
+                ActionTable::read(base).objects().take(MOST_ACTIONS)
+                    .filter(|&action| super::action_active(action))
+                    .map(|action| super::read32(action + 0x128)),
+            );
             actions.sort_unstable();
             actions.dedup();
             prompts.extend(shown());
@@ -520,8 +516,8 @@ pub fn action_name(id: u32) -> String {
 }
 
 fn button_of_action(id: u32) -> Option<Button> {
-    let action = super::find_action(IMAGE.load(Ordering::Relaxed), id, &mut 0);
-    super::guarded_pad_source(action).map(Button::of_source)
+    let action = super::find_action(id);
+    super::first_pad_source(action).map(Button::of_source)
 }
 
 fn prompt((action, shows_key, usable, source): Shown) -> Prompt {

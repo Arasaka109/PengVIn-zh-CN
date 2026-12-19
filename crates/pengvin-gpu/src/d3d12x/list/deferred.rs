@@ -17,6 +17,15 @@ pub(super) enum DrawCall {
 }
 
 impl DrawCall {
+    pub(super) fn indirect(kind: u32, address: u64, stride: u64, max: u32, count: u64) -> Self {
+        DrawCall::Indirect {
+            kind,
+            range: VkStridedDeviceAddressRange { address, size: stride * u64::from(max), stride },
+            count: VkDeviceAddressRange { address: count, size: 4 },
+            max,
+        }
+    }
+
     pub(super) fn single_draw(&self) -> bool {
         match self {
             DrawCall::Vertices { count, instances, .. } | DrawCall::Indexed { count, instances, .. } => *count != 0 && *instances != 0,
@@ -56,7 +65,7 @@ pub(super) fn emit(
         match call {
             DrawCall::Vertices { count, instances, first, first_instance } => {
                 let mark = begin(Kind::Draw, [count, instances, 0], 0);
-                (vk.fns.cmd_draw)(cmd, count, instances, first, first_instance);
+                (vk.ctx.dev.cmd_draw)(cmd, count, instances, first, first_instance);
                 marks::end(cmd, mark);
             }
             DrawCall::Indexed { count, instances, first, base_vertex, first_instance } => {
@@ -88,13 +97,13 @@ pub(super) fn emit(
                         return false;
                     };
                     let info = VkDrawIndirectCount2Info {
-                        s_type: VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
-                        p_next: std::ptr::null(),
+                        sType: VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+                        pNext: std::ptr::null(),
                         range,
                         flags: backend::TITLE_ADDRESS,
-                        count_range: VkDeviceAddressRange { address: crate::um::to_gpu_va(count.address), ..count },
-                        count_flags: backend::TITLE_ADDRESS,
-                        max_draw_count: max,
+                        countRange: VkDeviceAddressRange { address: crate::um::to_gpu_va(count.address), ..count },
+                        countFlags: backend::TITLE_ADDRESS,
+                        maxDrawCount: max,
                     };
                     let mark = begin(Kind::IndirectDraw, [max, 0, 0], args);
                     f(cmd, &info);
@@ -104,11 +113,11 @@ pub(super) fn emit(
                         return false;
                     };
                     let info = VkDrawIndirect2Info {
-                        s_type: VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
-                        p_next: std::ptr::null(),
+                        sType: VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
+                        pNext: std::ptr::null(),
                         range,
                         flags: backend::TITLE_ADDRESS,
-                        draw_count: max,
+                        drawCount: max,
                     };
                     let mark = begin(Kind::IndirectDraw, [max, 0, 0], args);
                     f(cmd, &info);
@@ -117,13 +126,13 @@ pub(super) fn emit(
             }
             DrawCall::Dispatch([x, y, z]) => {
                 let mark = begin(Kind::Dispatch, [x, y, z], 0);
-                (vk.fns.cmd_dispatch)(cmd, x, y, z);
+                (vk.ctx.dev.cmd_dispatch)(cmd, x, y, z);
                 marks::end(cmd, mark);
             }
             DrawCall::DispatchIndirect { va, stride, count } => {
                 let mut info = VkDispatchIndirect2Info {
-                    s_type: VK_STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR,
-                    p_next: std::ptr::null(),
+                    sType: VK_STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR,
+                    pNext: std::ptr::null(),
                     range: VkDeviceAddressRange { address: crate::um::to_gpu_va(va), size: 12 },
                     flags: backend::TITLE_ADDRESS,
                 };

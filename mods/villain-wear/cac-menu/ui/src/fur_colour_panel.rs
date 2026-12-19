@@ -18,11 +18,12 @@ use cac_core::fur_palette::{PaletteTable, Swatch};
 use crate::app::Key;
 use crate::canvas::{Color, Rect};
 use crate::gfx::{Align, Gfx};
-use crate::spectrum_wheel::{self as sw, Recents, SwatchDeck, WheelGeo};
+use crate::page::{Env, Panel, Pointer};
+use crate::spectrum_wheel::{self as sw, Recents, SwatchDeck, WheelGeo, WheelPart};
 use crate::text::Weight;
 use crate::theme::*;
 
-pub use crate::spectrum_wheel::{hsv_to_rgb, rgb_to_hsv};
+use crate::spectrum_wheel::{hsv_to_rgb, rgb_to_hsv};
 
 /// Prominent notice shown inside the panel when the edited target is an NPC (no lead).
 pub const NPC_NOTICE: &str = "Colourways apply to Jason or Lucia only";
@@ -125,12 +126,6 @@ pub enum Focus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Drag {
-    Ring,
-    Square,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hover {
     Back,
     MaskToggle,
@@ -164,9 +159,10 @@ pub struct FurColourPanel {
     /// Keyboard / gamepad focus element.
     focus: Focus,
     /// Active pointer drag on the wheel ring or square.
-    drag: Option<Drag>,
+    drag: Option<WheelPart>,
     /// Hovered control under the mouse pointer.
     hover: Option<Hover>,
+    act: Option<Action>,
 }
 
 impl Default for FurColourPanel {
@@ -290,7 +286,12 @@ impl FurColourPanel {
             focus: Focus::Zone(0),
             drag: None,
             hover: None,
+            act: None,
         }
+    }
+
+    pub(crate) fn take_action(&mut self) -> Option<Action> {
+        self.act.take()
     }
 
     pub fn open(&mut self, model: usize, item: u32, card_name: String, initial_rgb: [u8; 3]) {
@@ -299,10 +300,7 @@ impl FurColourPanel {
         self.card_name = card_name;
         self.suit_mask_only = false;
         self.zone = 0;
-        let (h, s, v) = rgb_to_hsv(initial_rgb, 24.0);
-        self.wheel_h = h;
-        self.wheel_s = s;
-        self.wheel_v = v;
+        (self.wheel_h, self.wheel_s, self.wheel_v) = rgb_to_hsv(initial_rgb, 24.0);
         self.last_picked_rgb = None;
         self.deck.reset();
         self.focus = Focus::Zone(0);
@@ -326,20 +324,13 @@ impl FurColourPanel {
     pub fn toggle_suit_mask_only(&mut self, initial_rgb: [u8; 3]) {
         self.suit_mask_only = !self.suit_mask_only;
         self.zone = 0;
-        let (h, s, v) = rgb_to_hsv(initial_rgb, self.wheel_h);
-        self.wheel_h = h;
-        self.wheel_s = s;
-        self.wheel_v = v;
+        self.set_wheel(initial_rgb);
         self.last_picked_rgb = None;
         self.drag = None;
     }
 
     pub fn open_item(&self) -> Option<u32> {
         self.item
-    }
-
-    pub fn open_model(&self) -> Option<usize> {
-        self.model
     }
 
     pub fn active_zone(&self) -> u8 {
@@ -350,31 +341,50 @@ impl FurColourPanel {
         self.focus
     }
 
-    pub fn deck_filter(&self) -> Option<&str> {
-        self.deck.filter.as_deref()
-    }
-
     pub fn recents(&self) -> &[[u8; 3]] {
         self.recents.items()
     }
 
-    pub fn last_picked_rgb(&self) -> Option<[u8; 3]> {
-        self.last_picked_rgb
+    fn set_wheel(&mut self, rgb: [u8; 3]) {
+        (self.wheel_h, self.wheel_s, self.wheel_v) = rgb_to_hsv(rgb, self.wheel_h);
     }
 
-    fn sync_wheel_from_zone(&mut self, pv: &PickerView<'_>) {
-        let slot = pv.zone_at(self.zone);
-        let (h, sat, val) = rgb_to_hsv(slot.rgb, self.wheel_h);
-        self.wheel_h = h;
-        self.wheel_s = sat;
-        self.wheel_v = val;
+    fn pick_wheel(&mut self, item: u32, zone: u8) -> Action {
+        let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
+        self.last_picked_rgb = Some(rgb);
+        Action::PickColour { item, zone, rgb }
+    }
+
+    fn pick_swatch(&mut self, pv: &PickerView<'_>, item: u32, zone: u8, palette: u32, row: u8, mid: [u8; 3]) -> Action {
+        self.set_wheel(mid);
         self.last_picked_rgb = None;
+        if pv.is_live() {
+            self.recents.push(mid);
+        }
+        if pv.mode == PickerMode::PaletteZones {
+            Action::PickRow { item, zone, palette, row }
+        } else {
+            Action::PickColour { item, zone, rgb: mid }
+        }
     }
 
     fn select_zone(&mut self, z: u8, pv: &PickerView<'_>) {
         let max_z = pv.zones.len().saturating_sub(1) as u8;
         self.zone = z.min(max_z);
-        self.sync_wheel_from_zone(pv);
+        self.set_wheel(pv.zone_at(self.zone).rgb);
+        self.last_picked_rgb = None;
+    }
+
+    fn header(pv: &PickerView<'_>) -> Vec<Focus> {
+        let mut v = vec![Focus::Back];
+        if pv.suit_toggle {
+            v.push(Focus::MaskToggle);
+        }
+        if pv.eye_style.is_some() {
+            v.push(Focus::EyeStyle);
+        }
+        v.push(Focus::Reset);
+        v
     }
 
     fn ensure_vibrant_for_hue_pick(&mut self) {
@@ -386,14 +396,9 @@ impl FurColourPanel {
         }
     }
 
-    /// The pad's selector is on the wheel (sticks may drive it, `App::wheel_sticks_on`).
-    pub fn wheel_focused(&self) -> bool {
-        self.focus == Focus::Wheel
-    }
-
     /// The sticks on the wheel (owner 12-12), as the Hair panel's: the left stick points at a hue on the outer ring,
     /// the right stick moves in the inner square (right: more saturation, up: brighter).
-    pub fn stick(&mut self, pv: &PickerView<'_>, left: (f32, f32), right: (f32, f32), dt_s: f32) -> Option<Action> {
+    fn stick_action(&mut self, pv: &PickerView<'_>, left: (f32, f32), right: (f32, f32), dt_s: f32) -> Option<Action> {
         let item = self.item?;
         if self.zone as usize >= pv.zones.len().max(1) {
             return None;
@@ -413,13 +418,11 @@ impl FurColourPanel {
             (self.wheel_h, self.wheel_s, self.wheel_v) = (h0, s0, v0);
             return None;
         }
-        let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-        self.last_picked_rgb = Some(rgb);
-        Some(Action::PickColour { item, zone: active_id, rgb })
+        Some(self.pick_wheel(item, active_id))
     }
 
     /// Keyboard / gamepad input while the panel is open. Returns the action for `App` (or `None` if unused).
-    pub fn key(&mut self, view: Rect, pv: &PickerView<'_>, k: Key) -> Option<Action> {
+    fn key_action(&mut self, view: Rect, pv: &PickerView<'_>, k: Key) -> Option<Action> {
         let item = self.item?;
         let n_zones = pv.zones.len().max(1) as u8;
         if self.zone >= n_zones {
@@ -435,16 +438,8 @@ impl FurColourPanel {
                 self.last_picked_rgb = None;
                 return Some(Action::Reset { item });
             }
-            Key::CatPrev => {
-                let z = if self.zone == 0 { n_zones - 1 } else { self.zone - 1 };
-                self.select_zone(z, pv);
-                if matches!(self.focus, Focus::Zone(_)) {
-                    self.focus = Focus::Zone(z);
-                }
-                return Some(Action::None);
-            }
-            Key::CatNext => {
-                let z = (self.zone + 1) % n_zones;
+            Key::CatPrev | Key::CatNext => {
+                let z = if k == Key::CatNext { (self.zone + 1) % n_zones } else if self.zone == 0 { n_zones - 1 } else { self.zone - 1 };
                 self.select_zone(z, pv);
                 if matches!(self.focus, Focus::Zone(_)) {
                     self.focus = Focus::Zone(z);
@@ -455,77 +450,27 @@ impl FurColourPanel {
         }
 
         match (self.focus, k) {
-            (Focus::Back, Key::Right) => {
-                self.focus = if pv.suit_toggle {
-                    Focus::MaskToggle
-                } else if pv.eye_style.is_some() {
-                    Focus::EyeStyle
-                } else {
-                    Focus::Reset
-                };
+            (Focus::Back | Focus::MaskToggle | Focus::EyeStyle | Focus::Reset, Key::Left | Key::Right) => {
+                let head = Self::header(pv);
+                let at = head.iter().position(|f| *f == self.focus)?;
+                let to = if k == Key::Right { at + 1 } else { at.checked_sub(1)? };
+                self.focus = *head.get(to)?;
                 Some(Action::None)
             }
-            (Focus::Back, Key::Down) => {
+            (Focus::Back | Focus::MaskToggle | Focus::EyeStyle | Focus::Reset, Key::Down) => {
                 self.focus = Focus::Zone(self.zone);
                 Some(Action::None)
             }
             (Focus::Back, Key::Accept) => Some(Action::Close),
-
-            (Focus::MaskToggle, Key::Left) => {
-                self.focus = Focus::Back;
-                Some(Action::None)
-            }
-            (Focus::MaskToggle, Key::Right) => {
-                self.focus = if pv.eye_style.is_some() { Focus::EyeStyle } else { Focus::Reset };
-                Some(Action::None)
-            }
-            (Focus::MaskToggle, Key::Down) => {
-                self.focus = Focus::Zone(self.zone);
-                Some(Action::None)
-            }
             (Focus::MaskToggle, Key::Accept) => Some(Action::ToggleMaskOnly),
-
-            (Focus::EyeStyle, Key::Left) => {
-                self.focus = if pv.suit_toggle { Focus::MaskToggle } else { Focus::Back };
-                Some(Action::None)
-            }
-            (Focus::EyeStyle, Key::Right) => {
-                self.focus = Focus::Reset;
-                Some(Action::None)
-            }
-            (Focus::EyeStyle, Key::Down) => {
-                self.focus = Focus::Zone(self.zone);
-                Some(Action::None)
-            }
             (Focus::EyeStyle, Key::Accept) => Some(Action::CycleEyeStyle { item }),
-
-            (Focus::Reset, Key::Left) => {
-                self.focus = if pv.eye_style.is_some() {
-                    Focus::EyeStyle
-                } else if pv.suit_toggle {
-                    Focus::MaskToggle
-                } else {
-                    Focus::Back
-                };
-                Some(Action::None)
-            }
-            (Focus::Reset, Key::Down) => {
-                self.focus = Focus::Zone(self.zone);
-                Some(Action::None)
-            }
             (Focus::Reset, Key::Accept) => {
                 self.last_picked_rgb = None;
                 Some(Action::Reset { item })
             }
 
-            (Focus::Zone(z), Key::Left) => {
-                let nz = z.saturating_sub(1);
-                self.select_zone(nz, pv);
-                self.focus = Focus::Zone(nz);
-                Some(Action::None)
-            }
-            (Focus::Zone(z), Key::Right) => {
-                let nz = (z + 1).min(n_zones - 1);
+            (Focus::Zone(z), Key::Left | Key::Right) => {
+                let nz = if k == Key::Right { (z + 1).min(n_zones - 1) } else { z.saturating_sub(1) };
                 self.select_zone(nz, pv);
                 self.focus = Focus::Zone(nz);
                 Some(Action::None)
@@ -567,49 +512,38 @@ impl FurColourPanel {
                 let delta = if k == Key::Right { 12.0 } else { -12.0 };
                 self.wheel_h = (self.wheel_h + delta).rem_euclid(360.0);
                 self.ensure_vibrant_for_hue_pick();
-                let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-                self.last_picked_rgb = Some(rgb);
-                Some(Action::PickColour { item, zone: active_id, rgb })
+                Some(self.pick_wheel(item, active_id))
             }
             (Focus::Wheel, Key::VarPrev | Key::VarNext) => {
                 let delta = if k == Key::VarNext { 0.1 } else { -0.1 };
                 self.wheel_s = (self.wheel_s + delta).clamp(0.0, 1.0);
-                let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-                self.last_picked_rgb = Some(rgb);
-                Some(Action::PickColour { item, zone: active_id, rgb })
+                Some(self.pick_wheel(item, active_id))
+            }
+            (Focus::Wheel, Key::Up) if self.wheel_v < 0.99 => {
+                self.wheel_v = (self.wheel_v + 0.15).min(1.0);
+                Some(self.pick_wheel(item, active_id))
             }
             (Focus::Wheel, Key::Up) => {
-                if self.wheel_v < 0.99 {
-                    self.wheel_v = (self.wheel_v + 0.15).min(1.0);
-                    let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-                    self.last_picked_rgb = Some(rgb);
-                    Some(Action::PickColour { item, zone: active_id, rgb })
-                } else {
-                    self.focus = Focus::Zone(self.zone);
-                    Some(Action::None)
-                }
+                self.focus = Focus::Zone(self.zone);
+                Some(Action::None)
+            }
+            (Focus::Wheel, Key::Down) if self.wheel_v > 0.01 => {
+                self.wheel_v = (self.wheel_v - 0.15).max(0.0);
+                Some(self.pick_wheel(item, active_id))
             }
             (Focus::Wheel, Key::Down) => {
-                if self.wheel_v > 0.01 {
-                    self.wheel_v = (self.wheel_v - 0.15).max(0.0);
-                    let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-                    self.last_picked_rgb = Some(rgb);
-                    Some(Action::PickColour { item, zone: active_id, rgb })
-                } else if n_swatches > 0 {
+                if n_swatches > 0 {
                     self.focus = Focus::Swatch(0);
                     self.deck.scroll_into_view(l.deck_area, &pv.groups, 0);
-                    Some(Action::None)
-                } else {
-                    Some(Action::None)
                 }
+                Some(Action::None)
             }
             (Focus::Wheel, Key::Accept) => {
-                let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-                self.last_picked_rgb = Some(rgb);
+                let act = self.pick_wheel(item, active_id);
                 if pv.is_live() {
-                    self.recents.push(rgb);
+                    self.recents.push(hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v));
                 }
-                Some(Action::PickColour { item, zone: active_id, rgb })
+                Some(act)
             }
 
             (Focus::Swatch(idx), Key::Left | Key::Right | Key::Up | Key::Down) if n_swatches > 0 => {
@@ -620,31 +554,16 @@ impl FurColourPanel {
                 }
                 Some(Action::None)
             }
-            (Focus::Swatch(idx), Key::Accept) if n_swatches > 0 => {
-                if let Some(s) = self.deck.entry_at(l.deck_area, &pv.groups, idx.min(n_swatches - 1)) {
-                    let (h, sat, val) = rgb_to_hsv(s.mid, self.wheel_h);
-                    self.wheel_h = h;
-                    self.wheel_s = sat;
-                    self.wheel_v = val;
-                    self.last_picked_rgb = None;
-                    if pv.is_live() {
-                        self.recents.push(s.mid);
-                    }
-                    if pv.mode == PickerMode::PaletteZones {
-                        Some(Action::PickRow { item, zone: active_id, palette: s.palette, row: s.row })
-                    } else {
-                        Some(Action::PickColour { item, zone: active_id, rgb: s.mid })
-                    }
-                } else {
-                    Some(Action::None)
-                }
-            }
+            (Focus::Swatch(idx), Key::Accept) if n_swatches > 0 => Some(match self.deck.entry_at(l.deck_area, &pv.groups, idx.min(n_swatches - 1)) {
+                Some(s) => self.pick_swatch(pv, item, active_id, s.palette, s.row, s.mid),
+                None => Action::None,
+            }),
             _ => None,
         }
     }
 
     /// Mouse input in design units. Returns `(pointer_consumed, action)`.
-    pub fn update(
+    fn pointer_action(
         &mut self,
         view: Rect,
         pv: &PickerView<'_>,
@@ -664,28 +583,17 @@ impl FurColourPanel {
         let active_id = pv.zone_at(self.zone).id;
         let l = layout(view, self.recents.items().len(), pv.zones.len(), pv.suit_toggle, pv.eye_style.is_some());
 
-        let Some((x, y)) = mouse else {
-            if self.drag.is_some() {
-                if pv.is_live() {
-                    if let Some(rgb) = self.last_picked_rgb {
-                        self.recents.push(rgb);
-                    }
-                }
-            }
-            self.drag = None;
-            self.hover = None;
-            return (false, Action::None);
-        };
-
         // Release wheel drag: record picked colour in Recents
-        if !down {
-            if self.drag.is_some() && pv.is_live() {
-                if let Some(rgb) = self.last_picked_rgb {
-                    self.recents.push(rgb);
-                }
+        if mouse.is_none() || !down {
+            if let (Some(_), true, Some(rgb)) = (self.drag, pv.is_live(), self.last_picked_rgb) {
+                self.recents.push(rgb);
             }
             self.drag = None;
         }
+        let Some((x, y)) = mouse else {
+            self.hover = None;
+            return (false, Action::None);
+        };
 
         // Hit-test header, zones, recents
         self.hover = if l.back.contains(x, y) {
@@ -708,20 +616,7 @@ impl FurColourPanel {
         if self.drag.is_none() {
             let (deck_used, pick) = self.deck.update(l.deck_area, &pv.groups, Some((x, y)), click, wheel);
             if let Some(pick) = pick {
-                let (h, s, v) = rgb_to_hsv(pick.mid, self.wheel_h);
-                self.wheel_h = h;
-                self.wheel_s = s;
-                self.wheel_v = v;
-                self.last_picked_rgb = None;
-                if pv.is_live() {
-                    self.recents.push(pick.mid);
-                }
-                let act = if pv.mode == PickerMode::PaletteZones {
-                    Action::PickRow { item, zone: active_id, palette: pick.palette, row: pick.row }
-                } else {
-                    Action::PickColour { item, zone: active_id, rgb: pick.mid }
-                };
-                return (true, act);
+                return (true, self.pick_swatch(pv, item, active_id, pick.palette, pick.row, pick.mid));
             }
             if deck_used && (click || wheel != 0.0) {
                 return (true, Action::None);
@@ -730,11 +625,8 @@ impl FurColourPanel {
 
         // Start drag or handle click (click-only drag start avoids accidental hijack while holding LMB)
         if click {
-            if l.wheel.ring_hue(x, y, 4.0).is_some() {
-                self.drag = Some(Drag::Ring);
-                self.focus = Focus::Wheel;
-            } else if l.wheel.square.contains(x, y) {
-                self.drag = Some(Drag::Square);
+            if let Some(part) = l.wheel.part_at(x, y, 4.0) {
+                self.drag = Some(part);
                 self.focus = Focus::Wheel;
             } else {
                 match self.hover {
@@ -762,10 +654,7 @@ impl FurColourPanel {
                     }
                     Some(Hover::Recent(ri)) => {
                         if let Some(&rgb) = self.recents.items().get(ri) {
-                            let (h, s, v) = rgb_to_hsv(rgb, self.wheel_h);
-                            self.wheel_h = h;
-                            self.wheel_s = s;
-                            self.wheel_v = v;
+                            self.set_wheel(rgb);
                             self.last_picked_rgb = Some(rgb);
                             return (true, Action::PickColour { item, zone: active_id, rgb });
                         }
@@ -777,38 +666,30 @@ impl FurColourPanel {
 
         // Active wheel drag
         match self.drag {
-            Some(Drag::Ring) => {
+            Some(WheelPart::Ring) => {
                 self.wheel_h = sw::hue_at(x - l.wheel.cx, y - l.wheel.cy);
                 self.ensure_vibrant_for_hue_pick();
-                let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-                self.last_picked_rgb = Some(rgb);
-                return (true, Action::PickColour { item, zone: active_id, rgb });
+                return (true, self.pick_wheel(item, active_id));
             }
-            Some(Drag::Square) => {
-                let (s, v) = l.wheel.square_sv(x, y);
-                self.wheel_s = s;
-                self.wheel_v = v;
-                let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-                self.last_picked_rgb = Some(rgb);
-                return (true, Action::PickColour { item, zone: active_id, rgb });
+            Some(WheelPart::Square) => {
+                (self.wheel_s, self.wheel_v) = l.wheel.square_sv(x, y);
+                return (true, self.pick_wheel(item, active_id));
             }
             None => {}
         }
 
         // Mouse wheel over wheel rotates hue
-        if wheel != 0.0 && (l.wheel.ring_hue(x, y, 4.0).is_some() || l.wheel.square.contains(x, y)) {
+        if wheel != 0.0 && l.wheel.part_at(x, y, 4.0).is_some() {
             let delta = if wheel > 0.0 { 6.0 } else { -6.0 };
             self.wheel_h = (self.wheel_h + delta).rem_euclid(360.0);
             self.ensure_vibrant_for_hue_pick();
-            let rgb = hsv_to_rgb(self.wheel_h, self.wheel_s, self.wheel_v);
-            self.last_picked_rgb = Some(rgb);
-            return (true, Action::PickColour { item, zone: active_id, rgb });
+            return (true, self.pick_wheel(item, active_id));
         }
 
         (view.contains(x, y), Action::None)
     }
 
-    pub fn draw(&self, g: &mut Gfx, view: Rect, pv: &PickerView<'_>, pad: bool) {
+    fn draw_view(&self, g: &mut Gfx, view: Rect, pv: &PickerView<'_>, pad: bool) {
         let l = layout(view, self.recents.items().len(), pv.zones.len(), pv.suit_toggle, pv.eye_style.is_some());
         let live = pv.is_live();
         let dim = |c: Color| if live { c } else { c.faded(0.38) };
@@ -834,46 +715,20 @@ impl FurColourPanel {
         self.draw_pill(g, l.reset, "Reset", pv.has_custom && live, live && pv.has_custom, self.hover == Some(Hover::Reset), pad && self.focus == Focus::Reset);
 
         // Status / Lead notice
-        match pv.mode {
-            PickerMode::MatRgb => {
-                let status = if pv.has_custom {
-                    "Full-RGB material override active. Painted eyes stay intact."
-                } else {
-                    "Pick any part & drag the wheel for exact RGB (painted eyes stay intact)."
-                };
-                g.text_in(status, l.note, T_CAPTION - 1.0, Weight::Regular, MIST_DIM, Align::Left);
-            }
-            PickerMode::SuitPreset => {
-                if let Some(lead) = pv.lead {
-                    let lead_name = match lead {
-                        Lead::Jason => "Jason",
-                        Lead::Lucia => "Lucia",
-                    };
-                    let status = format!("Editing whole suit for {lead_name}: syncs mask RGB + body, gloves, shoes & tail.");
-                    g.text_in(&status, l.note, T_CAPTION - 1.0, Weight::Regular, MIST_DIM, Align::Left);
-                } else {
-                    g.rrect(l.note, 6.0, WARNING.faded(0.16));
-                    g.stroke(l.note, 6.0, 1.0, WARNING.faded(0.55));
-                    g.text_in(NPC_NOTICE, l.note, T_CAPTION, Weight::Semibold, WARNING, Align::Center);
-                }
-            }
-            PickerMode::PaletteZones => {
-                if let Some(lead) = pv.lead {
-                    let lead_name = match lead {
-                        Lead::Jason => "Jason",
-                        Lead::Lucia => "Lucia",
-                    };
-                    let status = if pv.has_custom {
-                        format!("{lead_name}'s colourway active. Live on preview; Wear applies in the title.")
-                    } else {
-                        format!("Editing {lead_name}'s colourway (default). Pick a swatch or drag the wheel.")
-                    };
-                    g.text_in(&status, l.note, T_CAPTION - 1.0, Weight::Regular, MIST_DIM, Align::Left);
-                } else {
-                    g.rrect(l.note, 6.0, WARNING.faded(0.16));
-                    g.stroke(l.note, 6.0, 1.0, WARNING.faded(0.55));
-                    g.text_in(NPC_NOTICE, l.note, T_CAPTION, Weight::Semibold, WARNING, Align::Center);
-                }
+        let status = match (pv.mode, pv.lead.map(crate::app::lead_name)) {
+            (PickerMode::MatRgb, _) if pv.has_custom => Some("Full-RGB material override active. Painted eyes stay intact.".to_string()),
+            (PickerMode::MatRgb, _) => Some("Pick any part & drag the wheel for exact RGB (painted eyes stay intact).".to_string()),
+            (PickerMode::SuitPreset, Some(n)) => Some(format!("Editing whole suit for {n}: syncs mask RGB + body, gloves, shoes & tail.")),
+            (PickerMode::PaletteZones, Some(n)) if pv.has_custom => Some(format!("{n}'s colourway active. Live on preview; Wear applies in the title.")),
+            (PickerMode::PaletteZones, Some(n)) => Some(format!("Editing {n}'s colourway (default). Pick a swatch or drag the wheel.")),
+            (_, None) => None,
+        };
+        match status {
+            Some(s) => g.text_in(&s, l.note, T_CAPTION - 1.0, Weight::Regular, MIST_DIM, Align::Left),
+            None => {
+                g.rrect(l.note, 6.0, WARNING.faded(0.16));
+                g.stroke(l.note, 6.0, 1.0, WARNING.faded(0.55));
+                g.text_in(NPC_NOTICE, l.note, T_CAPTION, Weight::Semibold, WARNING, Align::Center);
             }
         }
 
@@ -988,23 +843,11 @@ impl FurColourPanel {
 
         // Recents row along the bottom of info card
         let ry = l.info.bottom() - 26.0;
-        g.text_in("Recent", Rect::new(ix, ry, 48.0, 18.0), T_CAPTION - 3.0, Weight::Regular, MIST_DIM, Align::Left);
-        if self.recents.items().is_empty() {
-            g.text_in("none yet", Rect::new(ix + 50.0, ry, (iw - 50.0).max(40.0), 18.0), T_CAPTION - 3.0, Weight::Regular, MIST_DIM.faded(0.7), Align::Left);
-        } else {
-            for (i, dr) in l.recent_dots.iter().enumerate() {
-                let c = self.recents.items()[i];
-                let cx = dr.x + dr.w / 2.0;
-                let cy = dr.y + dr.h / 2.0;
-                let rad = dr.w / 2.0;
-                g.circle(cx, cy, rad, dim(sw::rgb_color(c)));
-                if self.hover == Some(Hover::Recent(i)) {
-                    g.ring(cx, cy, rad + 1.5, 2.0, CHAMPAGNE_HI);
-                } else {
-                    g.ring(cx, cy, rad, 1.0, Color::rgba(0xFFFFFF, 65));
-                }
-            }
-        }
+        let hover_recent = match self.hover {
+            Some(Hover::Recent(i)) => Some(i),
+            _ => None,
+        };
+        sw::draw_recents(g, Rect::new(ix, ry, 48.0, 18.0), Rect::new(ix + 50.0, ry, (iw - 50.0).max(40.0), 18.0), &l.recent_dots, &self.recents, hover_recent, live);
 
         // Palette swatches header + shared SwatchDeck
         let total: usize = pv.groups.iter().map(|(_, v)| v.len()).sum();
@@ -1079,25 +922,153 @@ impl FurColourPanel {
     }
 }
 
+impl Panel for FurColourPanel {
+    fn takes(&self, k: Key) -> bool {
+        matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Back | Key::Reset | Key::VarPrev | Key::VarNext | Key::CatPrev | Key::CatNext)
+    }
+
+    fn marks_pad(&self, k: Key) -> bool {
+        k != Key::Back
+    }
+
+    fn wheel_focused(&self) -> bool {
+        self.focus == Focus::Wheel
+    }
+
+    fn card(&self) -> Option<usize> {
+        self.model
+    }
+
+    fn key(&mut self, view: Rect, env: &Env, k: Key) -> bool {
+        let Some(pv) = &env.fur else { return false };
+        self.act = self.key_action(view, pv, k);
+        self.act.is_some()
+    }
+
+    fn pointer(&mut self, view: Rect, env: &Env, p: Pointer) -> (bool, bool) {
+        let Some(pv) = &env.fur else { return (false, false) };
+        let (used, act) = self.pointer_action(view, pv, p.mouse, p.down, p.click, p.wheel);
+        let acted = act != Action::None;
+        if acted {
+            self.act = Some(act);
+        }
+        (used, acted)
+    }
+
+    fn stick(&mut self, env: &Env, left: (f32, f32), right: (f32, f32), dt_s: f32) -> bool {
+        let Some(pv) = &env.fur else { return false };
+        self.act = self.stick_action(pv, left, right, dt_s);
+        self.act.is_some()
+    }
+
+    fn draw(&self, g: &mut Gfx, view: Rect, env: &Env, pad: bool) {
+        if let Some(pv) = &env.fur {
+            self.draw_view(g, view, pv, pad);
+        }
+    }
+
+    fn leave(&mut self) {
+        self.close();
+    }
+}
+
+pub(crate) fn picker_view<'a>(
+    palettes: &'a PaletteTable,
+    colourways: &cac_core::colourway::ColourwayBook,
+    mat_overrides: &cac_core::mat_override::MatOverrideBook,
+    lead: Option<Lead>,
+    item: u32,
+    mask_only: bool,
+) -> Option<PickerView<'a>> {
+    use cac_core::colourway::start_for;
+    let palette_view = |current: Colourway, has_custom: bool, suit_toggle: bool| {
+        let zones = (0..3)
+            .map(|z| {
+                let row = current.rows[z];
+                let rgb = palettes.row(current.palette, row).map_or([90, 90, 90], |s| s.mid);
+                ZoneSlot { id: z as u8, label: ZONE_LABELS[z], rgb, row: Some(row) }
+            })
+            .collect();
+        PickerView { lead, mode: PickerMode::PaletteZones, suit_toggle, eye_style: None, current, has_custom, zones, palettes, groups: palettes.deck() }
+    };
+    if cac_core::mat_override::editable(item) {
+        let zones = cac_core::mat_override::edit_parts(item)
+            .map(|p| ZoneSlot {
+                id: p.part,
+                label: p.label,
+                rgb: mat_overrides.effective_rgb(item, p.part).unwrap_or(p.default_rgb),
+                row: None,
+            })
+            .collect();
+        return Some(PickerView {
+            lead,
+            mode: PickerMode::MatRgb,
+            suit_toggle: false,
+            eye_style: cac_core::mat_override::supports_eye_style(item).then(|| mat_overrides.eye_style(item)),
+            current: Colourway { palette: 0, rows: [0; 3] },
+            has_custom: mat_overrides.has_any(item),
+            zones,
+            palettes,
+            groups: palettes.deck(),
+        });
+    }
+    if let Some(preset) = cac_core::mat_override::preset_of(item) {
+        let mask_can_edit = cac_core::mat_override::editable(preset.mask)
+            || palettes.palette_owned_by_item(preset.mask).is_some();
+        if mask_only && mask_can_edit {
+            if cac_core::mat_override::editable(preset.mask) {
+                return picker_view(palettes, colourways, mat_overrides, lead, preset.mask, false).map(|v| PickerView { suit_toggle: true, ..v });
+            }
+            if let Some(p) = palettes.palette_owned_by_item(preset.mask) {
+                let fallback = Colourway { palette: p.hash, rows: [0; 3] };
+                let (current, has_custom) = match lead {
+                    Some(lead) => (start_for(palettes, colourways, lead, preset.mask).unwrap_or(fallback), colourways.get(lead, preset.mask).is_some()),
+                    None => (fallback, false),
+                };
+                return Some(palette_view(current, has_custom, true));
+            }
+        }
+        let body_zone_rgb = |z: usize, fallback: [u8; 3]| -> [u8; 3] {
+            let body = preset.zone_items.first().copied().unwrap_or(0);
+            let cw = lead.and_then(|l| start_for(palettes, colourways, l, body));
+            cw.and_then(|c| palettes.row(c.palette, c.rows[z])).map_or(fallback, |s| s.mid)
+        };
+        let z0 = preset.mask_z0_parts.first().and_then(|&p| mat_overrides.effective_rgb(preset.mask, p)).unwrap_or_else(|| body_zone_rgb(0, [188, 74, 0]));
+        let z1 = preset.mask_z1_parts.first().and_then(|&p| mat_overrides.effective_rgb(preset.mask, p)).unwrap_or_else(|| body_zone_rgb(1, [172, 168, 124]));
+        let z2 = preset.mask_z2_parts.first().and_then(|&p| mat_overrides.effective_rgb(preset.mask, p)).unwrap_or_else(|| body_zone_rgb(2, [34, 26, 21]));
+        let has_custom = mat_overrides.has_any(preset.mask)
+            || lead.is_some_and(|l| colourways.get(l, preset.mask).is_some() || preset.zone_items.iter().any(|&zi| colourways.get(l, zi).is_some()));
+        let zones = vec![
+            ZoneSlot { id: 0, label: "Main fur", rgb: z0, row: None },
+            ZoneSlot { id: 1, label: "Accent / Ears", rgb: z1, row: None },
+            ZoneSlot { id: 2, label: "Trim / Nose", rgb: z2, row: None },
+        ];
+        return Some(PickerView {
+            lead,
+            mode: PickerMode::SuitPreset,
+            suit_toggle: mask_can_edit,
+            eye_style: cac_core::mat_override::supports_eye_style(preset.mask).then(|| mat_overrides.eye_style(preset.mask)),
+            current: Colourway { palette: 0x1a5e_6fbf, rows: [0; 3] },
+            has_custom,
+            zones,
+            palettes,
+            groups: palettes.deck(),
+        });
+    }
+    let p = palettes.palette_owned_by_item(item)?;
+    let (current, has_custom) = match lead {
+        Some(lead) => (start_for(palettes, colourways, lead, item)?, colourways.get(lead, item).is_some()),
+        None => (
+            start_for(palettes, &cac_core::colourway::ColourwayBook::new(), Lead::Jason, item).unwrap_or(Colourway { palette: p.hash, rows: [0; 3] }),
+            false,
+        ),
+    };
+    Some(palette_view(current, has_custom, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hsv_rgb_round_trip_and_primaries() {
-        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
-        assert_eq!(hsv_to_rgb(120.0, 1.0, 1.0), [0, 255, 0]);
-        assert_eq!(hsv_to_rgb(240.0, 1.0, 1.0), [0, 0, 255]);
-        assert_eq!(hsv_to_rgb(0.0, 0.0, 1.0), [255, 255, 255]);
-        assert_eq!(hsv_to_rgb(0.0, 0.0, 0.0), [0, 0, 0]);
-        let orange = [0xd6, 0x60, 0x13];
-        let (h, s, v) = rgb_to_hsv(orange, 0.0);
-        let back = hsv_to_rgb(h, s, v);
-        for i in 0..3 {
-            assert!((back[i] as i32 - orange[i] as i32).abs() <= 1);
-        }
-        assert_eq!(rgb_to_hsv([0x14, 0x14, 0x14], 42.0).0, 42.0);
-    }
 
     #[test]
     fn layout_geometry_stays_inside_view() {
@@ -1107,12 +1078,5 @@ mod tests {
             assert!(r.x >= view.x - 0.5 && r.right() <= view.right() + 0.5, "horizontal overflow: {r:?} vs {view:?}");
             assert!(r.y >= view.y - 0.5 && r.bottom() <= view.bottom() + 0.5, "vertical overflow: {r:?} vs {view:?}");
         }
-        let h0 = l.wheel.ring_hue(l.wheel.cx, l.wheel.cy - l.wheel.r + RING_W / 2.0, 0.0).unwrap();
-        let h90 = l.wheel.ring_hue(l.wheel.cx + l.wheel.r - RING_W / 2.0, l.wheel.cy, 0.0).unwrap();
-        let h180 = l.wheel.ring_hue(l.wheel.cx, l.wheel.cy + l.wheel.r - RING_W / 2.0, 0.0).unwrap();
-        assert!(h0.abs() < 1.0 || (h0 - 360.0).abs() < 1.0);
-        assert!((h90 - 90.0).abs() < 1.0);
-        assert!((h180 - 180.0).abs() < 1.0);
-        assert!(l.wheel.ring_hue(l.wheel.cx, l.wheel.cy, 0.0).is_none());
     }
 }

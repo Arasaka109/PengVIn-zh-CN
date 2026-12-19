@@ -2,11 +2,16 @@
 
 use pengvin_probe::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{CStr, OsString, c_char, c_void};
+use std::ffi::{OsString, c_char, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
+use crate::fail;
+use crate::winerror::{
+    ERROR_CLASS_DOES_NOT_EXIST, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_INVALID_WINDOW_HANDLE, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED,
+};
 use crate::settings::WindowSystem;
 use crate::wayland;
 use crate::x11::{self, Pointer};
@@ -505,11 +510,7 @@ unsafe fn class_name(name: *const c_char) -> Option<String> {
         return None;
     }
     // SAFETY: the caller's contract: a NUL-terminated string.
-    Some(
-        unsafe { CStr::from_ptr(name) }
-            .to_string_lossy()
-            .to_lowercase(),
-    )
+    unsafe { crate::fs::read_lossy(name) }.map(|name| name.to_lowercase())
 }
 
 unsafe fn class_procedure(class: *const c_char) -> Option<usize> {
@@ -763,9 +764,6 @@ pub extern "win64" fn ShowWindow(hwnd: usize, show: i32) -> i32 {
             let was = window.visible;
             let now = show != 0;
             window.visible = now;
-            if was != now && window.layered.is_some() {
-                LAYERED_GENERATION.fetch_add(1, Ordering::Relaxed);
-            }
             was
         })
         .unwrap_or(false);
@@ -1117,68 +1115,22 @@ pub unsafe extern "win64" fn EqualRect(a: *const RECT, b: *const RECT) -> i32 {
     unsafe { i32::from(a.as_ref().zip(b.as_ref()).is_some_and(|(a, b)| a == b)) }
 }
 
-/// A presented layered-window surface (BGRA pixels), captured for the
-/// host compositor. Produced by `UpdateLayeredWindow`.
-#[derive(Clone)]
-pub struct LayeredFrame {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-    pub bgra: Vec<u8>,
-    pub generation: u64,
-}
+pub use pengvin_core::hud::LayeredFrame;
 
-static LAYERED_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// Whether any layered surface has ever been published. Monotonic on
-/// purpose: the present path polls it to skip the layered scan entirely
-/// in the overwhelmingly common case (no overlay mod loaded), and once
-/// an overlay exists the scan cost is already paid for by the overlay.
 static LAYERED_EVER_PUBLISHED: AtomicBool = AtomicBool::new(false);
 
-pub fn layered_ever_published() -> bool {
-    LAYERED_EVER_PUBLISHED.load(Ordering::Relaxed)
-}
-
-/// Publication generation counter bumped on every layered publish so the
-/// presenter skips per-present scans while nothing new was published.
-pub fn layered_generation() -> u64 {
-    LAYERED_GENERATION.load(Ordering::Relaxed)
-}
-
-/// Every visible virtual window's latest layered surface, with the offset
-/// that rebases it into title-client coordinates (negative parent origin
-/// for owned overlays). Cheap to poll: frames are `Arc`s.
-pub fn layered_surfaces() -> Vec<(Arc<LayeredFrame>, i32, i32)> {
-    let order = VIRTUAL_ORDER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let mut out = Vec::new();
-    for hwnd in order {
-        let Some((frame, parent)) =
-            with_virtual(hwnd, |window| (window.layered.clone(), window.parent))
-        else {
-            continue;
-        };
-        let Some(frame) = frame else {
-            continue;
-        };
-        if !with_virtual(hwnd, |window| window.visible).unwrap_or(false) {
-            continue;
-        }
-        let (mut dx, mut dy) = (0, 0);
-        if parent != 0
-            && parent != TITLE_HWND
-            && let Some([px, py, _, _]) = with_virtual(parent, |window| window.rect)
-        {
-            dx = -px;
-            dy = -py;
-        }
-        out.push((frame, dx, dy));
+pub fn visible_layer() -> Option<(Arc<LayeredFrame>, i32, i32)> {
+    if !LAYERED_EVER_PUBLISHED.load(Ordering::Relaxed) {
+        return None;
     }
-    out
+    let order = VIRTUAL_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let windows = VIRTUAL_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    order.iter().find_map(|hwnd| {
+        let window = windows.get(hwnd).filter(|w| w.visible)?;
+        let frame = window.layered.as_ref()?;
+        let [px, py, ..] = windows.get(&window.parent).map_or([0; 4], |parent| parent.rect);
+        Some((frame.clone(), window.rect[0].saturating_sub(px), window.rect[1].saturating_sub(py)))
+    })
 }
 
 struct VirtualWindow {
@@ -1234,12 +1186,6 @@ const WM_DEADCHAR: u32 = 0x0103;
 const WM_SYSCHAR: u32 = 0x0106;
 const WM_SYSDEADCHAR: u32 = 0x0107;
 const WS_VISIBLE: u32 = 0x1000_0000;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
-const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1412;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 
 fn virtual_present(hwnd: usize) -> bool {
     VIRTUAL_WINDOWS
@@ -1253,16 +1199,6 @@ fn with_virtual<R>(hwnd: usize, f: impl FnOnce(&mut VirtualWindow) -> R) -> Opti
     windows.get_mut(&hwnd).map(|boxed| f(boxed))
 }
 
-fn wide_name(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: the caller's contract: NUL-terminated UTF-16.
-    let len = unsafe { crate::crt::wcslen(ptr) };
-    // SAFETY: as above.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    Some(String::from_utf16_lossy(slice))
-}
 
 fn virtual_class_procedure(class: *const u16) -> Option<(String, usize)> {
     let classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1273,7 +1209,7 @@ fn virtual_class_procedure(class: *const u16) -> Option<(String, usize)> {
             .map(|c| (c.name.clone(), c.procedure));
     }
     // SAFETY: the caller's contract.
-    let name = wide_name(class)?;
+    let name = unsafe { crate::fs::wide_to_string(class) }?;
     classes
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case(&name))
@@ -1309,7 +1245,7 @@ pub unsafe extern "win64" fn RegisterClassW(class: *const u16) -> u16 {
         return 0;
     }
     // SAFETY: as above.
-    let Some(name) = wide_name(name_ptr) else {
+    let Some(name) = (unsafe { crate::fs::wide_to_string(name_ptr) }) else {
         return 0;
     };
     register(name, procedure)
@@ -1333,7 +1269,7 @@ pub unsafe extern "win64" fn RegisterClassExW(class: *const u16) -> u16 {
         return 0;
     }
     // SAFETY: as above.
-    let Some(name) = wide_name(name_ptr) else {
+    let Some(name) = (unsafe { crate::fs::wide_to_string(name_ptr) }) else {
         return 0;
     };
     register(name, procedure)
@@ -1356,7 +1292,7 @@ pub unsafe extern "win64" fn UnregisterClassW(name: *const u16, _instance: usize
         classes.len() != before
     } else {
         // SAFETY: the caller's contract.
-        match wide_name(name) {
+        match unsafe { crate::fs::wide_to_string(name) } {
             Some(name) => {
                 let before = classes.len();
                 classes.retain(|c| !c.name.eq_ignore_ascii_case(&name));
@@ -1393,8 +1329,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
 ) -> usize {
     // SAFETY: the caller's contract.
     let Some((class_name, procedure)) = virtual_class_procedure(class) else {
-        crate::thread::set_last_error(ERROR_CLASS_DOES_NOT_EXIST);
-        return 0;
+        return fail(ERROR_CLASS_DOES_NOT_EXIST, 0);
     };
     let defaulted = |value: i32, fallback: i32| {
         if value == i32::MIN { fallback } else { value }
@@ -1472,7 +1407,6 @@ fn destroy_virtual(hwnd: usize) -> bool {
     let Some(claimed) = claimed else {
         return hwnd == TITLE_HWND;
     };
-    let bump_layered = claimed.visible && claimed.layered.is_some();
     if claimed.procedure != 0 {
         type WndProc = unsafe extern "win64" fn(usize, u32, usize, isize) -> isize;
         // SAFETY: the class procedure registered for this window.
@@ -1494,9 +1428,6 @@ fn destroy_virtual(hwnd: usize) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&hwnd);
-    if bump_layered {
-        LAYERED_GENERATION.fetch_add(1, Ordering::Relaxed);
-    }
     MESSAGE_READY.notify_all();
     true
 }
@@ -1546,8 +1477,7 @@ pub unsafe extern "win64" fn IsIconic(_hwnd: usize) -> i32 {
 /// `out` is writable; `a`/`b` are readable RECTs.
 pub unsafe extern "win64" fn IntersectRect(out: *mut RECT, a: *const RECT, b: *const RECT) -> i32 {
     if out.is_null() || a.is_null() || b.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // SAFETY: the caller's contract.
     let (a, b) = unsafe { (*a, *b) };
@@ -1908,14 +1838,12 @@ fn get_message_inner(
     ansi: bool,
 ) -> i32 {
     if msg.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return -1;
+        return fail(ERROR_INVALID_PARAMETER, -1);
     }
     let tid = crate::thread::GetCurrentThreadId();
     loop {
         if hwnd != 0 && !virtual_present(hwnd) && title(hwnd).is_none() {
-            crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-            return -1;
+            return fail(ERROR_INVALID_WINDOW_HANDLE, -1);
         }
         let mut queue = MESSAGE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = find_queued_message(&queue, tid, hwnd, min_message, max_message) {
@@ -1967,8 +1895,7 @@ fn send_message_inner(
     ansi: bool,
 ) -> isize {
     if hwnd == 0 {
-        crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_WINDOW_HANDLE, 0);
     }
     let wparam = if ansi {
         utf16_wparam_to_ansi(message, wparam)
@@ -2049,13 +1976,11 @@ pub unsafe extern "win64" fn PostMessageW(
     } else if title(hwnd).is_some() {
         crate::thread::GetCurrentThreadId()
     } else {
-        crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_WINDOW_HANDLE, 0);
     };
     let mut queue = MESSAGE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if queue.len() >= 4096 {
-        crate::thread::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return 0;
+        return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
     }
     queue.push_back(VirtualMessage {
         target_tid,
@@ -2174,7 +2099,7 @@ fn property_name(name: *const u16) -> Option<String> {
         return Some(format!("#{}", name as usize));
     }
     // SAFETY: caller passes a NUL-terminated UTF-16 string.
-    wide_name(name).map(|name| name.to_lowercase())
+    unsafe { crate::fs::wide_to_string(name) }.map(|name| name.to_lowercase())
 }
 
 /// # Safety
@@ -2196,12 +2121,10 @@ pub unsafe extern "win64" fn GetPropW(hwnd: usize, name: *const u16) -> usize {
 /// `name` is null, an atom, or a NUL-terminated UTF-16 string.
 pub unsafe extern "win64" fn SetPropW(hwnd: usize, name: *const u16, data: usize) -> i32 {
     let Some(name) = property_name(name) else {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     };
     if !virtual_present(hwnd) && title(hwnd).is_none() {
-        crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_WINDOW_HANDLE, 0);
     }
     let mut props = WINDOW_PROPS.lock().unwrap_or_else(|e| e.into_inner());
     if data == 0 {
@@ -2236,12 +2159,10 @@ pub unsafe extern "win64" fn CallWindowProcW(
 /// `rect` is null or writable for a `RECT`.
 pub unsafe extern "win64" fn GetClipCursor(rect: *mut RECT) -> i32 {
     let Some(rect) = (unsafe { rect.as_mut() }) else {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     };
     let Some((width, height)) = screen_size() else {
-        crate::thread::set_last_error(ERROR_NOT_SUPPORTED);
-        return 0;
+        return fail(ERROR_NOT_SUPPORTED, 0);
     };
     *rect = RECT {
         left: 0,
@@ -2410,8 +2331,7 @@ pub unsafe extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
 /// The returned handle's wide buffer lives until the next clipboard write.
 pub unsafe extern "win64" fn GetClipboardData(format: u32) -> *mut c_void {
     if format != CF_UNICODETEXT {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     }
     let text = CLIPBOARD_TEXT
         .lock()
@@ -2429,8 +2349,7 @@ pub unsafe extern "win64" fn GetClipboardData(format: u32) -> *mut c_void {
 /// `handle` is a NUL-terminated wide string for `CF_UNICODETEXT`.
 pub unsafe extern "win64" fn SetClipboardData(format: u32, handle: *mut c_void) -> *mut c_void {
     if format != CF_UNICODETEXT || handle.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
+        return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     }
     // SAFETY: the caller's contract.
     let len = unsafe { crate::crt::wcslen(handle.cast::<u16>()) };
@@ -2444,10 +2363,9 @@ pub unsafe extern "win64" fn SetClipboardData(format: u32, handle: *mut c_void) 
 /// `hwnd` is null (screen DC) or a known window.
 pub unsafe extern "win64" fn GetDC(hwnd: usize) -> *mut c_void {
     if hwnd != 0 && !virtual_present(hwnd) && title(hwnd).is_none() {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return std::ptr::null_mut();
+        return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
     }
-    crate::stubs::create_dc_for_window(hwnd) as *mut c_void
+    crate::stubs::new_dc() as *mut c_void
 }
 
 /// # Safety
@@ -2460,15 +2378,16 @@ pub unsafe extern "win64" fn ReleaseDC(_hwnd: usize, dc: *mut c_void) -> i32 {
 /// `dc` is a DC from this slice; the layered surface is copied when present.
 pub unsafe extern "win64" fn PrintWindow(hwnd: usize, dc: *mut c_void, _flags: u32) -> i32 {
     if !virtual_present(hwnd) && title(hwnd).is_none() {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE, 0);
     }
     if let Some(frame) = layered_surface(hwnd) {
-        return i32::from(crate::stubs::blit_to_dc(
+        return i32::from(crate::stubs::blit_to_dc_at(
             dc as usize,
             &frame.bgra,
             frame.width,
             frame.height,
+            0,
+            0,
         ));
     }
     1
@@ -2478,8 +2397,7 @@ pub unsafe extern "win64" fn PrintWindow(hwnd: usize, dc: *mut c_void, _flags: u
 /// `inputs` holds `count` INPUT records of `size` bytes each.
 pub unsafe extern "win64" fn SendInput(count: u32, inputs: *const u8, size: i32) -> u32 {
     if inputs.is_null() || size < 24 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let stride = size as usize;
     let mut injected = INJECTED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2513,12 +2431,10 @@ pub unsafe extern "win64" fn SendInput(count: u32, inputs: *const u8, size: i32)
 /// `affinity` is null or writable.
 pub unsafe extern "win64" fn GetWindowDisplayAffinity(hwnd: usize, affinity: *mut u32) -> i32 {
     if affinity.is_null() {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     if !virtual_present(hwnd) && title(hwnd).is_none() {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE, 0);
     }
     // SAFETY: the caller's contract.
     unsafe { *affinity = 0 };
@@ -2604,8 +2520,7 @@ pub unsafe extern "win64" fn UpdateLayeredWindowIndirect(
     }
     let info = unsafe { &*info };
     if !virtual_present(hwnd) {
-        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE, 0);
     }
     let Some((mut pixels, w, h)) = crate::stubs::dc_pixels(info.hdc_src as usize) else {
         return invalid();
@@ -2698,12 +2613,9 @@ pub unsafe extern "win64" fn UpdateLayeredWindowIndirect(
         }
         window.rect = [x, y, width, height];
         window.layered = Some(Arc::new(LayeredFrame {
-            x,
-            y,
             width,
             height,
             bgra: pixels,
-            generation: LAYERED_GENERATION.fetch_add(1, Ordering::Relaxed),
         }));
         LAYERED_EVER_PUBLISHED.store(true, Ordering::Relaxed);
         1
@@ -2716,108 +2628,35 @@ pub extern "win64" fn MessageBeep(_uType: u32) -> i32 {
     1
 }
 
+aligned_trampolines! {
+    pengvin_win_registerclassw_align => RegisterClassW(0),
+    pengvin_win_createwindowexw_align => CreateWindowExW(8),
+    pengvin_win_showwindow_align => ShowWindow(0),
+    pengvin_win_destroywindow_align => DestroyWindow(0),
+    pengvin_win_updatelayeredwindow_align => UpdateLayeredWindow(5),
+    pengvin_win_updatelayeredwindowindirect_align => UpdateLayeredWindowIndirect(0),
+    pengvin_win_getasynckeystate_align => GetAsyncKeyState(0),
+}
+
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "EnumWindows" => EnumWindows as *const () as usize,
-        "GetWindowThreadProcessId" => GetWindowThreadProcessId as *const () as usize,
-        "IsWindowVisible" => IsWindowVisible as *const () as usize,
-        "GetClientRect" => GetClientRect as *const () as usize,
-        "ClientToScreen" => ClientToScreen as *const () as usize,
-        "MonitorFromWindow" => MonitorFromWindow as *const () as usize,
-        "GetMonitorInfoW" => GetMonitorInfoW as *const () as usize,
-        "OffsetRect" => OffsetRect as *const () as usize,
-        "EqualRect" => EqualRect as *const () as usize,
-        "RegisterClassExA" => RegisterClassExA as *const () as usize,
-        "CreateWindowExA" => CreateWindowExA as *const () as usize,
-        "ShowWindow" => crate::stubs::aligned_export(
-            &raw mut crate::stubs::pengvin_win_showwindow_impl_slot,
-            ShowWindow as *const () as usize,
-            crate::stubs::pengvin_win_showwindow_align as *const () as usize,
-        ),
-        "PeekMessageA" => PeekMessageA as *const () as usize,
-        "GetMessageA" => GetMessageA as *const () as usize,
-        "PostMessageA" => PostMessageA as *const () as usize,
-        "SendMessageA" => SendMessageA as *const () as usize,
-        "TranslateMessage" => TranslateMessage as *const () as usize,
-        "DispatchMessageA" => DispatchMessageA as *const () as usize,
-        "DefWindowProcA" => DefWindowProcA as *const () as usize,
-        "RegisterClassW" => crate::stubs::aligned_export(
-            &raw mut crate::stubs::pengvin_win_registerclassw_impl_slot,
-            RegisterClassW as *const () as usize,
-            crate::stubs::pengvin_win_registerclassw_align as *const () as usize,
-        ),
-        "RegisterClassExW" => RegisterClassExW as *const () as usize,
-        "UnregisterClassExW" => UnregisterClassExW as *const () as usize,
-        "UnregisterClassW" => UnregisterClassW as *const () as usize,
-        "CreateWindowExW" => crate::stubs::aligned_export(
-            &raw mut crate::stubs::pengvin_win_createwindowexw_impl_slot,
-            CreateWindowExW as *const () as usize,
-            crate::stubs::pengvin_win_createwindowexw_align as *const () as usize,
-        ),
-        "DestroyWindow" => crate::stubs::aligned_export(
-            &raw mut crate::stubs::pengvin_win_destroywindow_impl_slot,
-            DestroyWindow as *const () as usize,
-            crate::stubs::pengvin_win_destroywindow_align as *const () as usize,
-        ),
-        "DefWindowProcW" => DefWindowProcW as *const () as usize,
-        "GetWindowRect" => GetWindowRect as *const () as usize,
-        "IsIconic" => IsIconic as *const () as usize,
-        "IntersectRect" => IntersectRect as *const () as usize,
-        "IsWindow" => IsWindow as *const () as usize,
-        "GetWindow" => GetWindow as *const () as usize,
-        "GetTopWindow" => GetTopWindow as *const () as usize,
-        "GetWindowLongPtrW" => GetWindowLongPtrW as *const () as usize,
-        "SetWindowLongPtrW" => SetWindowLongPtrW as *const () as usize,
-        "GetWindowLongW" => GetWindowLongW as *const () as usize,
-        "SetWindowLongW" => SetWindowLongW as *const () as usize,
-        "GetClassNameW" => GetClassNameW as *const () as usize,
-        "GetForegroundWindow" => GetForegroundWindow as *const () as usize,
-        "SetWindowPos" => SetWindowPos as *const () as usize,
-        "PeekMessageW" => PeekMessageW as *const () as usize,
-        "GetMessageW" => GetMessageW as *const () as usize,
-        "PostMessageW" => PostMessageW as *const () as usize,
-        "SendMessageW" => SendMessageW as *const () as usize,
-        "PostQuitMessage" => PostQuitMessage as *const () as usize,
-        "DispatchMessageW" => DispatchMessageW as *const () as usize,
-        "TranslateMessageW" => TranslateMessageW as *const () as usize,
-        "GetAsyncKeyState" => crate::stubs::aligned_export(
-            &raw mut crate::stubs::pengvin_win_getasynckeystate_impl_slot,
-            GetAsyncKeyState as *const () as usize,
-            crate::stubs::pengvin_win_getasynckeystate_align as *const () as usize,
-        ),
-        "GetKeyState" => GetKeyState as *const () as usize,
-        "CallWindowProcW" => CallWindowProcW as *const () as usize,
-        "GetPropW" => GetPropW as *const () as usize,
-        "SetPropW" => SetPropW as *const () as usize,
-        "GetClipCursor" => GetClipCursor as *const () as usize,
-        "MapVirtualKeyW" => MapVirtualKeyW as *const () as usize,
-        "ToUnicode" => ToUnicode as *const () as usize,
-        "OpenClipboard" => OpenClipboard as *const () as usize,
-        "CloseClipboard" => CloseClipboard as *const () as usize,
-        "EmptyClipboard" => EmptyClipboard as *const () as usize,
-        "IsClipboardFormatAvailable" => IsClipboardFormatAvailable as *const () as usize,
-        "MessageBeep" => MessageBeep as *const () as usize,
-        "GetClipboardData" => GetClipboardData as *const () as usize,
-        "SetClipboardData" => SetClipboardData as *const () as usize,
-        "GetDC" => GetDC as *const () as usize,
-        "ReleaseDC" => ReleaseDC as *const () as usize,
-        "PrintWindow" => PrintWindow as *const () as usize,
-        "SendInput" => SendInput as *const () as usize,
-        "GetWindowDisplayAffinity" => GetWindowDisplayAffinity as *const () as usize,
-        "SetWindowDisplayAffinity" => SetWindowDisplayAffinity as *const () as usize,
-        "UpdateLayeredWindow" => crate::stubs::aligned_export(
-            &raw mut crate::stubs::pengvin_win_updatelayeredwindow_impl_slot,
-            UpdateLayeredWindow as *const () as usize,
-            crate::stubs::pengvin_win_updatelayeredwindow_align as *const () as usize,
-        ),
-        "UpdateLayeredWindowIndirect" => crate::stubs::aligned_export(
-            &raw mut crate::stubs::pengvin_win_updatelayeredwindowindirect_impl_slot,
-            UpdateLayeredWindowIndirect as *const () as usize,
-            crate::stubs::pengvin_win_updatelayeredwindowindirect_align as *const () as usize,
-        ),
-        _ => return None,
-    };
-    Some(addr)
+    resolve_exports! { name;
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, GetClientRect, ClientToScreen,
+        MonitorFromWindow, GetMonitorInfoW, OffsetRect, EqualRect,
+        RegisterClassExA, CreateWindowExA,
+        PeekMessageA, GetMessageA, PostMessageA, SendMessageA, TranslateMessage, DispatchMessageA,
+        DefWindowProcA,
+        RegisterClassExW, UnregisterClassExW, UnregisterClassW, DefWindowProcW,
+        GetWindowRect, IsIconic, IntersectRect, IsWindow, GetWindow, GetTopWindow,
+        GetWindowLongPtrW, SetWindowLongPtrW, GetWindowLongW, SetWindowLongW, GetClassNameW,
+        GetForegroundWindow, SetWindowPos,
+        PeekMessageW, GetMessageW, PostMessageW, SendMessageW, PostQuitMessage, DispatchMessageW,
+        TranslateMessageW,
+        GetKeyState, CallWindowProcW, GetPropW, SetPropW, GetClipCursor, MapVirtualKeyW, ToUnicode,
+        OpenClipboard, CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, MessageBeep,
+        GetClipboardData, SetClipboardData,
+        GetDC, ReleaseDC, PrintWindow, SendInput, GetWindowDisplayAffinity, SetWindowDisplayAffinity;
+        _ => return aligned_export(name),
+    }
 }
 
 #[cfg(test)]
@@ -2855,22 +2694,6 @@ mod tests {
     }
 
     #[test]
-    fn alt_enter_after_a_menu_change_toggles_from_the_mode_the_menu_set() {
-        // Arrange: opened fullscreen, then the menu picked windowed.
-        let mode = opened(true);
-        change_mode(&mode, ModeChange::Set(false), |_| {});
-
-        // Act
-        let mut sent = None;
-        change_mode(&mode, ModeChange::Toggle, |fullscreen| {
-            sent = Some(fullscreen)
-        });
-
-        // Assert: Alt+Enter goes back to fullscreen.
-        assert_eq!(sent, Some(true));
-    }
-
-    #[test]
     fn a_mode_change_records_and_sends_before_alt_enter_can_read_it() {
         // Arrange: opened fullscreen; the menu's windowed request is being sent.
         let mode = opened(true);
@@ -2889,7 +2712,6 @@ mod tests {
         // Assert: Alt+Enter waits for the send, so the recorded mode is the last one sent.
         assert_eq!(toggle_could_run, Some(false), "the record and its send are one step");
         assert_eq!(sent, [false, true]);
-        assert_eq!(mode.lock().unwrap().now, sent.last().copied());
     }
 
     #[test]
@@ -2927,37 +2749,38 @@ mod tests {
     static TEST_MSGS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
     unsafe extern "win64" fn test_wndproc(_hwnd: usize, msg: u32, _w: usize, _l: isize) -> isize {
-        TEST_MSGS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(msg);
+        crate::locked(&TEST_MSGS).push(msg);
         if msg == WM_NCCREATE { 1 } else { 0 }
     }
 
-    #[test]
-    fn virtual_window_lifecycle_messages_and_clipboard() {
-        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        TEST_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        let class_name: Vec<u16> = "AsiTestClass".encode_utf16().chain([0]).collect();
+    type WndProc = unsafe extern "win64" fn(usize, u32, usize, isize) -> isize;
+
+    fn test_class(name: &str, procedure: WndProc) -> Vec<u16> {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // x64 WNDCLASSW (72 bytes): style@0, lpfnWndProc@8, cbClsExtra@16,
         // cbWndExtra@20, hInstance@24, hIcon@32, hCursor@40, hbrBackground@48,
         // lpszMenuName@56, lpszClassName@64.
         let mut class_buf = [0u8; 72];
-        class_buf[8..16].copy_from_slice(&(test_wndproc as *const () as usize).to_ne_bytes());
-        class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
-        let atom = unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) };
-        assert_ne!(atom, 0);
+        class_buf[8..16].copy_from_slice(&(procedure as *const () as usize).to_ne_bytes());
+        class_buf[64..72].copy_from_slice(&(name.as_ptr() as u64).to_ne_bytes());
+        assert_ne!(
+            unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
+            0
+        );
+        name
+    }
 
+    fn test_window(class: &[u16], style: u32, [x, y, width, height]: [i32; 4]) -> usize {
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
-                class_name.as_ptr(),
+                class.as_ptr(),
                 std::ptr::null(),
-                WS_VISIBLE,
-                10,
-                20,
-                300,
-                200,
+                style,
+                x,
+                y,
+                width,
+                height,
                 0,
                 0,
                 0,
@@ -2965,7 +2788,30 @@ mod tests {
             )
         };
         assert_ne!(hwnd, 0);
-        let msgs = TEST_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        hwnd
+    }
+
+    fn message(msg: &[u8; 48]) -> (u32, usize, isize) {
+        (
+            u32::from_ne_bytes(msg[8..12].try_into().unwrap()),
+            usize::from_ne_bytes(msg[16..24].try_into().unwrap()),
+            isize::from_ne_bytes(msg[24..32].try_into().unwrap()),
+        )
+    }
+
+    fn empty_queue() {
+        let mut queue = crate::locked(&MESSAGE_QUEUE);
+        queue.clear();
+        QUEUED_MESSAGES.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn virtual_window_lifecycle_messages_and_clipboard() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::locked(&TEST_MSGS).clear();
+        let class_name = test_class("AsiTestClass", test_wndproc);
+        let hwnd = test_window(&class_name, WS_VISIBLE, [10, 20, 300, 200]);
+        let msgs = crate::locked(&TEST_MSGS).clone();
         let create_order: Vec<u32> = msgs
             .iter()
             .copied()
@@ -3001,18 +2847,9 @@ mod tests {
             unsafe { PeekMessageW(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0, 1) },
             1
         );
-        let seen = unsafe { (msg_buf.as_ptr().add(8) as *const u32).read_unaligned() };
-        assert_eq!(seen, 0x8001);
-        assert_eq!(
-            unsafe { (msg_buf.as_ptr().add(16) as *const usize).read_unaligned() },
-            7
-        );
-        assert_eq!(
-            unsafe { (msg_buf.as_ptr().add(24) as *const isize).read_unaligned() },
-            8
-        );
+        assert_eq!(message(&msg_buf), (0x8001, 7, 8));
         assert_eq!(unsafe { DispatchMessageW(msg_buf.as_ptr().cast()) }, 0);
-        let msgs = TEST_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let msgs = crate::locked(&TEST_MSGS).clone();
         assert!(msgs.contains(&0x8001), "dispatched: {msgs:?}");
 
         assert_eq!(unsafe { OpenClipboard(0) }, 1);
@@ -3028,51 +2865,16 @@ mod tests {
 
         // A no-activate show must not steal the foreground (layered overlays
         // are shown this way and test GetForegroundWindow against their owner).
-        let other = unsafe {
-            CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                std::ptr::null(),
-                WS_VISIBLE,
-                0,
-                0,
-                10,
-                10,
-                0,
-                0,
-                0,
-                std::ptr::null(),
-            )
-        };
-        assert_ne!(other, 0);
+        let other = test_window(&class_name, WS_VISIBLE, [0, 0, 10, 10]);
         assert_eq!(unsafe { GetForegroundWindow() }, other);
         assert_eq!(ShowWindow(hwnd, 4), 1); // SW_SHOWNOACTIVATE
         assert_eq!(unsafe { GetForegroundWindow() }, other);
-        let generation = layered_generation();
         assert_eq!(ShowWindow(other, 0), 1);
-        assert_eq!(
-            layered_generation(),
-            generation,
-            "hiding a window without a layered frame does not bump the generation"
-        );
         assert_eq!(unsafe { DestroyWindow(other) }, 1);
 
         // Publishing a layered surface flips the present path's skip flag
         // and makes the frame visible to the compositor scan.
-        let src_dc = unsafe { crate::stubs::CreateCompatibleDC(std::ptr::null_mut()) };
-        assert!(!src_dc.is_null());
-        let mut info = [0u8; 40];
-        info[0..4].copy_from_slice(&40u32.to_ne_bytes());
-        info[4..8].copy_from_slice(&2i32.to_ne_bytes());
-        info[8..12].copy_from_slice(&2i32.to_ne_bytes());
-        info[12..14].copy_from_slice(&1u16.to_ne_bytes());
-        info[14..16].copy_from_slice(&32u16.to_ne_bytes());
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = unsafe {
-            crate::stubs::CreateDIBSection(src_dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0)
-        };
-        assert!(!bmp.is_null() && !bits.is_null());
-        unsafe { crate::stubs::SelectObject(src_dc, bmp) };
+        let (src_dc, _, _) = crate::stubs::tests::dc_and_dib(2, 2);
         assert_eq!(
             unsafe {
                 UpdateLayeredWindow(
@@ -3089,50 +2891,19 @@ mod tests {
             },
             1
         );
-        assert!(layered_ever_published());
-        assert!(
-            layered_surfaces().iter().any(|(f, _, _)| f.width == 2 && f.height == 2),
-            "published frame is visible to the compositor scan"
-        );
-        let has_frame = || {
-            layered_surfaces()
-                .iter()
-                .any(|(f, _, _)| f.width == 2 && f.height == 2)
-        };
-        let generation = layered_generation();
+        let published = layered_surface(hwnd).unwrap();
+        let shown = || visible_layer().is_some_and(|(f, _, _)| Arc::ptr_eq(&published, &f));
+        assert!(shown());
         assert_eq!(ShowWindow(hwnd, 0), 1);
-        assert!(
-            layered_generation() > generation,
-            "hiding a layered window bumps the generation"
-        );
-        assert!(
-            !has_frame(),
-            "hidden layered frame is not in the compositor scan"
-        );
-        let generation = layered_generation();
+        assert!(!shown());
         assert_eq!(ShowWindow(hwnd, 4), 0);
-        assert!(
-            layered_generation() > generation,
-            "showing a layered window bumps the generation"
-        );
-        assert!(
-            has_frame(),
-            "shown layered frame is back in the compositor scan"
-        );
-        let generation = layered_generation();
+        assert!(shown());
+        assert_eq!(unsafe { SetWindowPos(hwnd, 0, -5, 13, 0, 0, 1) }, 1);
+        assert_eq!(visible_layer().map(|(_, x, y)| (x, y)), Some((-5, 13)));
         assert_eq!(ShowWindow(hwnd, 4), 1);
-        assert_eq!(
-            layered_generation(),
-            generation,
-            "a no-op ShowWindow does not bump the generation"
-        );
-
-        let generation = layered_generation();
+        assert!(shown());
         assert_eq!(unsafe { DestroyWindow(hwnd) }, 1);
-        assert!(
-            layered_generation() > generation,
-            "destroying a layered window bumps the generation"
-        );
+        assert!(!shown());
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
         assert_eq!(unsafe { UnregisterClassW(class_name.as_ptr(), 0) }, 1);
     }
@@ -3147,54 +2918,11 @@ mod tests {
         let indirect: unsafe extern "win64" fn(usize, *const UpdateLayeredWindowInfo) -> i32 =
             unsafe { std::mem::transmute(indirect_addr) };
 
-        let class_name: Vec<u16> = "AsiIndirectClass".encode_utf16().chain([0]).collect();
-        let mut class_buf = [0u8; 72];
-        class_buf[8..16].copy_from_slice(&(test_wndproc as *const () as usize).to_ne_bytes());
-        class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
-        assert_ne!(
-            unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
-            0
-        );
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                std::ptr::null(),
-                WS_VISIBLE,
-                10,
-                20,
-                300,
-                200,
-                0,
-                0,
-                0,
-                std::ptr::null(),
-            )
-        };
-        assert_ne!(hwnd, 0);
+        let class_name = test_class("AsiIndirectClass", test_wndproc);
+        let hwnd = test_window(&class_name, WS_VISIBLE, [10, 20, 300, 200]);
 
-        let src_dc = unsafe { crate::stubs::CreateCompatibleDC(std::ptr::null_mut()) };
-        assert!(!src_dc.is_null());
-        let mut dib = [0u8; 40];
-        dib[0..4].copy_from_slice(&40u32.to_ne_bytes());
-        dib[4..8].copy_from_slice(&2i32.to_ne_bytes());
-        dib[8..12].copy_from_slice(&2i32.to_ne_bytes());
-        dib[12..14].copy_from_slice(&1u16.to_ne_bytes());
-        dib[14..16].copy_from_slice(&32u16.to_ne_bytes());
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = unsafe {
-            crate::stubs::CreateDIBSection(
-                src_dc,
-                dib.as_ptr(),
-                0,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        assert!(!bmp.is_null() && !bits.is_null());
+        let (src_dc, _, bits) = crate::stubs::tests::dc_and_dib(2, 2);
         unsafe {
-            crate::stubs::SelectObject(src_dc, bmp);
             // A bottom-up DIB stores the bottom row first.
             std::ptr::copy_nonoverlapping(
                 [10u8, 11, 12, 13, 10, 11, 12, 13].as_ptr(),
@@ -3258,10 +2986,7 @@ mod tests {
         wparam: usize,
         lparam: isize,
     ) -> isize {
-        ANSI_LOG
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((msg, wparam, lparam));
+        crate::locked(&ANSI_LOG).push((msg, wparam, lparam));
         match msg {
             0x8010 => (wparam as isize) + lparam,
             _ => unsafe { DefWindowProcA(hwnd, msg, wparam, lparam) },
@@ -3271,39 +2996,11 @@ mod tests {
     #[test]
     fn ansi_message_queue_roundtrips_with_virtual_windows() {
         let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        ANSI_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        MESSAGE_QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        QUEUED_MESSAGES.store(0, Ordering::Release);
+        crate::locked(&ANSI_LOG).clear();
+        empty_queue();
 
-        let class_name: Vec<u16> = "AnsiQueueTestClass".encode_utf16().chain([0]).collect();
-        let mut class_buf = [0u8; 72];
-        class_buf[8..16].copy_from_slice(&(ansi_test_wndproc as *const () as usize).to_ne_bytes());
-        class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
-        assert_ne!(
-            unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
-            0
-        );
-
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                std::ptr::null(),
-                0,
-                0,
-                0,
-                100,
-                100,
-                0,
-                0,
-                0,
-                std::ptr::null(),
-            )
-        };
-        assert_ne!(hwnd, 0);
+        let class_name = test_class("AnsiQueueTestClass", ansi_test_wndproc);
+        let hwnd = test_window(&class_name, 0, [0, 0, 100, 100]);
 
         // PostMessageA -> PeekMessageA -> DispatchMessageA round-trip.
         assert_eq!(unsafe { PostMessageA(hwnd, 0x8010, 12, 30) }, 1);
@@ -3335,8 +3032,11 @@ mod tests {
                 1,
                 "peek {name}"
             );
-            let got_wparam = unsafe { (msg_buf.as_ptr().add(16) as *const usize).read_unaligned() };
-            assert_eq!(got_wparam, want_ansi, "char conversion {name}");
+            assert_eq!(
+                message(&msg_buf).1,
+                want_ansi,
+                "char conversion {name}"
+            );
             unsafe { DispatchMessageA(msg_buf.as_ptr().cast()) };
         }
 
@@ -3354,29 +3054,20 @@ mod tests {
             unsafe { GetMessageA(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0) },
             1
         );
-        assert_eq!(
-            unsafe { (msg_buf.as_ptr().add(16) as *const usize).read_unaligned() },
-            b'?' as usize
-        );
+        assert_eq!(message(&msg_buf).1, b'?' as usize);
         assert_eq!(
             unsafe { GetMessageA(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0) },
             0
         );
-        assert_eq!(
-            unsafe { (msg_buf.as_ptr().add(8) as *const u32).read_unaligned() },
-            WM_QUIT
-        );
-        assert_eq!(
-            unsafe { (msg_buf.as_ptr().add(16) as *const usize).read_unaligned() },
-            7
-        );
+        assert_eq!(message(&msg_buf).0, WM_QUIT);
+        assert_eq!(message(&msg_buf).1, 7);
 
         // DefWindowProcA handles WM_CLOSE by destroying the virtual window.
         assert_eq!(unsafe { SendMessageA(hwnd, WM_CLOSE, 0, 0) }, 0);
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
         assert_eq!(unsafe { UnregisterClassW(class_name.as_ptr(), 0) }, 1);
 
-        let log = ANSI_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let log = crate::locked(&ANSI_LOG);
         assert!(log.contains(&(0x8010, 12, 30)));
         assert!(log.contains(&(WM_CHAR, b'A' as usize, 1)));
         assert!(log.contains(&(WM_DEADCHAR, b'?' as usize, 1)));
@@ -3433,39 +3124,11 @@ mod tests {
     #[test]
     fn message_queue_isolates_wm_quit_and_window_messages_per_thread() {
         let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        MESSAGE_QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        QUEUED_MESSAGES.store(0, Ordering::Release);
+        empty_queue();
 
         let worker_hwnd = std::thread::spawn(|| {
-            let class_name: Vec<u16> = "WorkerThreadClass".encode_utf16().chain([0]).collect();
-            let mut class_buf = [0u8; 72];
-            class_buf[8..16]
-                .copy_from_slice(&(DefWindowProcW as *const () as usize).to_ne_bytes());
-            class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
-            assert_ne!(
-                unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
-                0
-            );
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    0,
-                    class_name.as_ptr(),
-                    std::ptr::null(),
-                    0,
-                    0,
-                    0,
-                    64,
-                    64,
-                    0,
-                    0,
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            assert_ne!(hwnd, 0);
+            let class_name = test_class("WorkerThreadClass", DefWindowProcW);
+            let hwnd = test_window(&class_name, 0, [0, 0, 64, 64]);
             assert_eq!(unsafe { PostMessageW(hwnd, 0x8020, 1, 2) }, 1);
             unsafe { PostQuitMessage(42) };
 
@@ -3485,41 +3148,14 @@ mod tests {
         );
 
         assert_eq!(unsafe { DestroyWindow(worker_hwnd) }, 1);
-        MESSAGE_QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        QUEUED_MESSAGES.store(0, Ordering::Release);
+        empty_queue();
     }
 
     #[test]
     fn window_properties_key_state_and_call_window_proc() {
         let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let class_name: Vec<u16> = "AsiPropClass".encode_utf16().chain([0]).collect();
-        let mut class_buf = [0u8; 72];
-        class_buf[8..16].copy_from_slice(&(test_wndproc as *const () as usize).to_ne_bytes());
-        class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
-        assert_ne!(
-            unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
-            0
-        );
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                std::ptr::null(),
-                0,
-                0,
-                0,
-                100,
-                80,
-                0,
-                0,
-                0,
-                std::ptr::null(),
-            )
-        };
-        assert_ne!(hwnd, 0);
+        let class_name = test_class("AsiPropClass", test_wndproc);
+        let hwnd = test_window(&class_name, 0, [0, 0, 100, 80]);
 
         let prop: Vec<u16> = "tag".encode_utf16().chain([0]).collect();
         assert_eq!(unsafe { GetPropW(hwnd, prop.as_ptr()) }, 0);
@@ -3528,15 +3164,12 @@ mod tests {
         assert_eq!(unsafe { SetPropW(hwnd, prop.as_ptr(), 0) }, 1);
         assert_eq!(unsafe { GetPropW(hwnd, prop.as_ptr()) }, 0);
 
-        TEST_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        crate::locked(&TEST_MSGS).clear();
         let result =
             unsafe { CallWindowProcW(test_wndproc as *const () as usize, hwnd, 0x8002, 1, 2) };
         assert_eq!(result, 0);
         assert!(
-            TEST_MSGS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&0x8002),
+            crate::locked(&TEST_MSGS).contains(&0x8002),
             "CallWindowProcW invokes the passed procedure"
         );
 

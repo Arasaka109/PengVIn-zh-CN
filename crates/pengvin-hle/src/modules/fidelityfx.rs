@@ -10,7 +10,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock};
 use pengvin_gpu::external::dlss;
-use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
+use pengvin_game::resolution::{Fsr4Preset, Upscaler};
 use pengvin_probe::Mutex;
 
 use crate::{HleModule, hle_export};
@@ -124,6 +124,7 @@ struct UpscaleVersion {
 use pengvin_gpu::vk::framegen::{Call, Create, Destroy};
 
 struct Host {
+    base: usize,
     create: Create,
     destroy: Destroy,
     configure: Call,
@@ -279,6 +280,17 @@ macro_rules! once {
 }
 
 static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub fn upscaler_version() -> Option<String> {
+    if let Some(host) = HOST.get() {
+        return pengvin_loader::module_version(host.base);
+    }
+    if !DEFERRED.load(AtomicOrdering::Acquire) {
+        return None;
+    }
+    let file = std::fs::read(DIR.get()?.join(DLL)).ok()?;
+    pengvin_win32::version::file_version(&file)
+}
 
 fn framegen_asked() -> bool {
     crate::settings::settings().frame_generation
@@ -440,7 +452,6 @@ pub fn set_sharpness(strength: crate::settings::FsrSharpness) {
 /// are mapped and attached.
 pub unsafe fn map(dir: &Path, dll: &str) -> Result<(usize, Option<String>), String> {
     let path = dir.join(dll);
-    let version = std::fs::read(&path).ok().and_then(|file| pengvin_win32::version::file_version(&file));
     let resolver = crate::HleResolver::new(crate::HostPolicy::none());
     // SAFETY: the caller's contract; the runtime DLLs are bound by name.
     let (base, late) = unsafe { pengvin_loader::load_late(dll, dir, &|_| false, &resolver, false) }
@@ -450,6 +461,7 @@ pub unsafe fn map(dir: &Path, dll: &str) -> Result<(usize, Option<String>), Stri
     if !missing.is_empty() {
         return Err(format!("{dll} imports what nothing answers natively: {missing:?}"));
     }
+    let version = pengvin_loader::module_version(base);
     crate::runtime::set_image_path(base, &path);
     tracing::info!(dll, version = version.as_deref().unwrap_or("none"), base = format_args!("{base:#x}"), "FidelityFX: AMD's DLL loaded");
     Ok((base, version))
@@ -489,6 +501,7 @@ fn load(dir: &Path, dll: &str) -> Result<(Host, String, usize), String> {
     // SAFETY: the five `extern "win64"` FidelityFX exports of the DLL just loaded.
     unsafe {
         let host = Host {
+            base,
             create: std::mem::transmute::<usize, Create>(export("ffxCreateContext")?),
             destroy: std::mem::transmute::<usize, Destroy>(export("ffxDestroyContext")?),
             configure: std::mem::transmute::<usize, Call>(export("ffxConfigure")?),
@@ -608,7 +621,7 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
     };
     let capacity = if switching() { title.max_output } else { title.max_render };
     pengvin_gpu::vk::framegen::upscaler(capacity, base.chain.0.flags);
-    let fsr = pengvin_gpu::upscaler::created(&base.name, base.model);
+    let fsr = pengvin_gpu::upscaler::fsr(&base.name, base.model, Fsr4Preset::asked().map(Fsr4Preset::short_name));
     let ctx = Arc::new(Context {
         description: title,
         quality,
@@ -996,7 +1009,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     }
     let amd = &session.amd;
     if changed || remade || pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Xess {
-        session.fsr = pengvin_gpu::upscaler::fsr(&amd.name, amd.model, Some(ctx.quality));
+        session.fsr = pengvin_gpu::upscaler::fsr(&amd.name, amd.model, Some(ctx.quality.short_name()));
     }
     let mut amd_handle = amd.handle as *mut c_void;
     let amd_lifetime = Arc::clone(&amd.lifetime);
@@ -1048,7 +1061,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
         reset,
         pre_exposure: f(3),
         frame_ms: f(2),
-        camera: dlss.as_ref().filter(|upscaler| upscaler.needs_camera()).and_then(|_| pengvin_loader::script_hook::camera()),
+        camera: dlss.as_ref().filter(|upscaler| upscaler.needs_camera()).and_then(|_| pengvin_runtime::script_hook::camera()),
         near: f(5),
         far: f(6),
         fov: f(7),
@@ -1155,7 +1168,7 @@ fn prepare_generation(
     motion: &pengvin_gpu::external::Image,
 ) {
     let f = |i: usize| f32::from_bits(title.settings[i]);
-    let camera = pengvin_loader::script_hook::camera();
+    let camera = pengvin_runtime::script_hook::camera();
     pengvin_gpu::vk::framegen::prepare(cmd, depth, motion, pengvin_gpu::vk::framegen::Prepare {
         render: title.render_size,
         jitter: title.jitter,
@@ -1245,15 +1258,17 @@ mod tests {
     fn old_providers_are_collected_as_their_command_buffers_complete() {
         let mut s = session();
         let in_flight = Arc::clone(&s.amd.lifetime);
-        s.replace_amd(provider(1));
+        let kept = Arc::downgrade(&in_flight);
+        let idle = provider(1);
+        let gone = Arc::downgrade(&idle.lifetime);
+        s.replace_amd(idle);
         s.replace_amd(provider(2));
         s.collect_amd();
-        assert_eq!(s.checked, 2);
-        assert_eq!(s.retired.len(), 1);
-        assert_eq!(s.retired[0].generation, 0);
+        assert!(gone.upgrade().is_none());
         drop(in_flight);
+        assert!(kept.upgrade().is_some());
         s.collect_amd();
-        assert!(s.retired.is_empty());
+        assert!(kept.upgrade().is_none());
     }
 
     #[test]

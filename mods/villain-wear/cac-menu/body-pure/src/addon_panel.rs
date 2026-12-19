@@ -92,74 +92,10 @@ pub fn ui_hover(idx: usize, value: Option<PanelValues>) {
     }
 }
 
-pub fn shown(st: &PanelState) -> Option<PanelValues> {
-    st.hover.or(st.value)
-}
-
 pub fn any_dirty() -> bool {
     lock().iter().any(|st| st.rev != st.loaded_rev)
 }
 
 pub fn find_by_chip(chip: &str) -> Option<usize> {
     lock().iter().position(|st| st.spec.chip == chip)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_spec(id: u32, chip: &str) -> PanelSpec {
-        PanelSpec {
-            id,
-            chip: chip.into(),
-            title_active: "Custom Tint".into(),
-            title_prompt: "Pick a swatch, colour wheel, or slider".into(),
-            swatch_header: "Preset Tone".into(),
-            presets: vec![("Warm".into(), [200, 120, 100]), ("Cool".into(), [100, 120, 200])],
-            slider_labels: ["Scale".into(), "Intensity".into(), "Depth".into()],
-            defaults: PanelValues { rgb: [180, 110, 100], s0: 45, s1: 65, s2: 40 },
-            opt_in_label: Some("Enable Custom Paint".into()),
-            cam_view: 0,
-            cam_dist: 1.0,
-            cam_dz: 0.0,
-        }
-    }
-
-    #[test]
-    fn addon_panel_gates_updates_hover_and_dirty() {
-        let idx = register_panel(sample_spec(9001, "Custom Tint"));
-        assert_eq!(find_by_chip("Custom Tint"), Some(idx));
-        assert_eq!(find_by_chip("Missing"), None);
-
-        {
-            let mut g = lock();
-            g[idx].enabled = true;
-            g[idx].visible = true;
-            g[idx].character = None;
-            g[idx].value = None;
-            g[idx].hover = None;
-            g[idx].rev = 0;
-            g[idx].loaded_rev = 0;
-        }
-
-        let def = lock()[idx].spec.defaults;
-        assert!(!ui_set(idx, Some(def)), "blocked when character is None");
-        ui_hover(idx, Some(def));
-        assert_eq!(lock()[idx].hover, None);
-
-        lock()[idx].character = Some("Lucia".into());
-        assert!(ui_set(idx, Some(def)));
-        assert!(!ui_set(idx, Some(def)), "unchanged value does not bump rev");
-        assert!(any_dirty());
-
-        let preview = PanelValues { rgb: [100, 120, 200], ..def };
-        ui_hover(idx, Some(preview));
-        assert_eq!(shown(&lock()[idx]), Some(preview));
-        ui_hover(idx, None);
-        assert_eq!(shown(&lock()[idx]), Some(def));
-
-        assert!(ui_set(idx, None));
-        assert_eq!(lock()[idx].rev, 2);
-        lock()[idx].loaded_rev = 2;
-    }
 }

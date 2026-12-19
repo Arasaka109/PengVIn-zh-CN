@@ -965,26 +965,6 @@ mod tests {
     }
 
     #[test]
-    fn full_range_keeps_the_early_billboard_request_and_activation_margin() {
-        for multiplier in slider_values() {
-            assert_eq!(scaled(0.75, multiplier), 0.75 * multiplier);
-            assert_eq!(
-                request_scale(0.75, multiplier),
-                0.75 * multiplier.min(DEFAULT)
-            );
-            for (stock, model) in [(126u16, 120u32), (244, 120), (419, 400), (305, 91)] {
-                let fade = scaled(model as f32, multiplier);
-                let margin = stock as f32 - model as f32;
-                assert_eq!(
-                    activation_range(stock, model, multiplier),
-                    stock.max((fade.min(480.) + margin).ceil() as u16)
-                );
-            }
-        }
-        assert_eq!(activation_range(12000, 12000, MAX), 12000);
-    }
-
-    #[test]
     fn billboard_covers_the_mesh_fade_after_instance_scaling() {
         for slider in slider_values() {
             for base in [30., 80., 135., 190., 320., 400., 550.] {

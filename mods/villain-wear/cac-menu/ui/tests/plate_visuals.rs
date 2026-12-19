@@ -3,28 +3,23 @@
 //! chip badge, pattern fills (tiled or cropped), pattern tiles in the strip, synchronisation of the card with the
 //! variation shown, no borrowing, fallbacks, the format 2 parser and `Canvas::blit`'s box prefilter.
 //! Pixel tests on synthetic atlases (pure colours). Embedded font: these never skip.
-//! `SHOTS_DIR=<dir> cargo test --release --test plate_visuals -- --ignored` writes screenshots of a pretty atlas.
+
+mod common;
+use common::*;
 
 use std::sync::Arc;
-
 use cac_core::{BaseTable, Catalog, Gender};
-use cac_ui::app::{card_plate, App, Input, CARD_PLATE_H, PATTERN_STEP, THUMB_D};
+use cac_ui::app::{Hit, PATTERN_STEP, THUMB_D};
 use cac_ui::canvas::{Canvas, Color, Rect};
-use cac_ui::draw::PRINT_BADGE_R;
-use cac_ui::mock::MockBackend;
-use cac_ui::text::Text;
 use cac_ui::thumbs::{encode2, encode3, Atlas, AtlasError, ImageKind, Plate};
 
 const CATALOG: &str = include_str!("../../core/tests/fixtures/basemesh-catalog.tsv");
-const TABLE: &str = include_str!("../../core/tests/fixtures/basemesh.tsv");
 
 const MAGENTA: [u8; 4] = [255, 0, 255, 255]; // own render, verified
-const CYAN: [u8; 4] = [0, 255, 255, 255]; // print panel
 const ORANGE: [u8; 4] = [255, 128, 0, 255]; // mesh-only render
 const RED: [u8; 4] = [255, 0, 0, 255]; // pattern cell, left half
 const BLUE: [u8; 4] = [0, 0, 255, 255]; // pattern cell, right half
 const GREEN: [u8; 4] = [0, 255, 0, 255]; // swatch
-const YELLOW: [u8; 4] = [255, 255, 0, 255]; // print chip
 
 fn solid(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
     c.iter().copied().cycle().take((w * h * 4) as usize).collect()
@@ -77,78 +72,22 @@ fn rules(black_verified: &str) -> String {
     .concat()
 }
 
-struct Rig {
-    app: App,
-    cv: Canvas,
-    mouse: Option<(f32, f32)>,
-}
-
 impl Rig {
     fn new(thumbs: Option<Atlas>, w: u32, h: u32) -> Rig {
         let mut c = Catalog::from_tsv(CATALOG).unwrap();
         c.set_bases(BaseTable::from_tsv(TABLE).unwrap());
-        let backend = {
-            let mut b = MockBackend::new(Arc::new(c), &[], Gender::Female);
-            b.game_mut().slow = false;
-            b
-        };
-        let mut app = App::new(Box::new(backend), Text::embedded().expect("font"), Gender::Female);
+        let mut app = start_app(c, &[], Gender::Female);
         app.choose_all_chip(); // tabs open on their first chip; this test browses All
         app.set_thumbs(thumbs.map(Arc::new));
-        let mut r = Rig { app, cv: Canvas::new(w, h), mouse: None };
+        let mut r = Rig::on(app, w, h);
         r.idle(100);
         r
-    }
-    fn idle(&mut self, ms: u32) {
-        let mut left = ms;
-        while left > 0 {
-            let dt = left.min(16);
-            self.app.frame(&Input { mouse: self.mouse, dt_ms: dt, ..Input::default() }, &mut self.cv);
-            left -= dt;
-        }
-    }
-    fn click(&mut self) {
-        self.app.frame(&Input { mouse: self.mouse, dt_ms: 16, click: true, ..Input::default() }, &mut self.cv);
-        self.idle(60);
-    }
-    fn card_holding(&self, item: u32) -> usize {
-        (0..self.app.result_count()).find(|&i| self.app.card_items(i).is_some_and(|v| v.contains(&item))).unwrap_or_else(|| panic!("no card for {item:x}"))
-    }
-    fn var(&self, item: u32) -> (usize, usize) {
-        let c = self.card_holding(item);
-        (c, self.app.card_items(c).unwrap().iter().position(|&i| i == item).unwrap())
-    }
-    fn show(&mut self, item: u32) -> usize {
-        let (c, v) = self.var(item);
-        self.mouse = Some(self.app.card_chip_pos(c, v).unwrap_or_else(|| panic!("chip of {item:x} laid out")));
-        self.idle(40);
-        c
-    }
-    fn px(&self, x: f32, y: f32) -> [u8; 4] {
-        let i = ((y as u32 * self.cv.w + x as u32) * 4) as usize;
-        [self.cv.px[i], self.cv.px[i + 1], self.cv.px[i + 2], self.cv.px[i + 3]]
-    }
-    fn scale(&self, card: usize) -> f32 {
-        self.app.card_picture_rect(card).unwrap().h / THUMB_D
-    }
-    fn plate(&self, card: usize) -> Rect {
-        let pic = self.app.card_picture_rect(card).unwrap();
-        let k = self.scale(card);
-        let cr = self.app.card_rect(card).unwrap();
-        let inset = card_plate(Rect::new(0.0, 0.0, 100.0, 100.0)).x * k;
-        let cy = pic.y + pic.h / 2.0;
-        Rect::new(cr.x + inset, cy - CARD_PLATE_H * k / 2.0, cr.w - 2.0 * inset, CARD_PLATE_H * k)
     }
     /// A pixel at (dx, dy) design units from the picture square's centre.
     fn off(&self, card: usize, dx: f32, dy: f32) -> [u8; 4] {
         let r = self.app.card_picture_rect(card).unwrap();
         let k = self.scale(card);
         self.px(r.x + r.w / 2.0 + dx * k, r.y + r.h / 2.0 + dy * k)
-    }
-    fn badge(&self, card: usize) -> [u8; 4] {
-        let p = self.plate(card);
-        let k = self.scale(card);
-        self.px(p.x + p.w - (PRINT_BADGE_R + 10.0) * k, p.y + p.h - (PRINT_BADGE_R + 10.0) * k)
     }
     /// The plate's pixels, for comparing two draws.
     fn plate_px(&self, card: usize) -> Vec<[u8; 4]> {
@@ -167,11 +106,6 @@ impl Rig {
         let w = p.w as u32;
         self.plate_px(card).iter().zip(other.plate_px(card)).enumerate().filter(|(_, (a, b))| *a != b).map(|(i, _)| (i as u32 % w, i as u32 / w)).collect()
     }
-    fn chip(&self, item: u32) -> [u8; 4] {
-        let (c, v) = self.var(item);
-        let (x, y) = self.app.card_chip_pos(c, v).unwrap();
-        self.px(x, y)
-    }
 }
 
 /// Pure colours under the plate's soft dark gradient: the hue survives, the brightness does not.
@@ -183,10 +117,6 @@ fn is_blue(c: [u8; 4]) -> bool {
 }
 fn is_cyan(c: [u8; 4]) -> bool {
     c[0] < 30 && c[1] > 150 && (c[1] as i32 - c[2] as i32).abs() < 8
-}
-
-fn rgb(c: [u8; 4]) -> [u8; 3] {
-    [c[0], c[1], c[2]]
 }
 
 // ---- the garment render
@@ -439,16 +369,6 @@ fn unverified_pattern_cells_are_marked_and_a_bad_swatch_flag_is_refused() {
     assert_eq!(Atlas::parse(&b, &bad).err().unwrap(), e(1, "bad colour_verified"));
 }
 
-#[test]
-fn shared_pictures_need_the_source_on_the_same_card_and_a_base() {
-    let a = atlas(&rules("yes"));
-    // Brown's mesh-only render comes from Black: shown on a card holding both, in a based model only
-    assert!(a.card_for(&[1, 2], 1, true).is_some());
-    assert!(a.card_for(&[1, 2], 1, false).is_none(), "no base: shares nothing");
-    assert!(a.card_for(&[2, 3], 0, true).is_none(), "the source item is on another card");
-    assert!(a.card_for(&[1, 2], 0, true).unwrap().verified, "an own verified render needs no base and no sharing");
-}
-
 // ---- synchronisation with the variation shown
 
 #[test]
@@ -460,13 +380,14 @@ fn the_card_follows_the_strip_swatch_the_pointer_is_on() {
     r.mouse = Some((cr.x + cr.w / 2.0, cr.y + cr.h * 0.45));
     r.idle(40);
     r.click();
+    r.idle(60);
     assert!(r.app.geo_has_strip());
     r.mouse = None;
     r.idle(40);
     let items = r.app.card_items(c).unwrap().to_vec();
     let mut seen = vec![];
     for (v, item) in items.iter().enumerate() {
-        r.mouse = Some(r.app.swatch_pos(v).unwrap());
+        r.mouse = Some(r.app.pos(Hit::Swatch(v)).unwrap());
         r.idle(40);
         seen.push((*item, r.off(c, 0.0, 0.0), rgb(r.badge(c))));
     }
@@ -490,13 +411,14 @@ fn strip_pattern_tiles_show_the_dedicated_pattern_cell_large() {
     r.mouse = Some((cr.x + cr.w / 2.0, cr.y + cr.h * 0.45));
     r.idle(40);
     r.click();
+    r.idle(60);
     assert!(r.app.geo_has_strip());
     r.mouse = None;
     r.idle(60);
     let (laid_out, all) = r.app.strip_counts();
     assert_eq!((laid_out, all), (4, 4));
     let v = r.var(4).1;
-    let (x, y) = r.app.swatch_pos(v).unwrap();
+    let (x, y) = r.app.pos(Hit::Swatch(v)).unwrap();
     // the tile is a rounded square of the pattern cell (red | blue): both halves are visible, so the pattern reads
     let k = r.cv.h as f32 / cac_ui::theme::DESIGN_H;
     let half = (PATTERN_STEP - 8.0) / 2.0 * k;
@@ -510,10 +432,6 @@ fn strip_pattern_tiles_show_the_dedicated_pattern_cell_large() {
 
 fn small2() -> Vec<u8> {
     encode2(8, 10, &[solid(8, 10, MAGENTA), solid(8, 10, CYAN), solid(8, 10, ORANGE)], 8, &[solid(8, 8, GREEN), solid(8, 8, YELLOW)], 8, &[solid(8, 8, RED), solid(8, 8, BLUE)])
-}
-
-fn e(line: usize, what: &'static str) -> AtlasError {
-    AtlasError { line, what }
 }
 
 #[test]
@@ -651,8 +569,6 @@ fn shrinking_by_more_than_two_averages_instead_of_skipping_texels() {
     assert_eq!(cv.px[0..3], [255, 0, 0]);
 }
 
-// ---- screenshots of a pretty atlas
-
 fn pretty() -> Atlas {
     let (cw, ch) = (80u32, 100u32);
     // a jacket silhouette on a soft studio background
@@ -733,10 +649,11 @@ fn write_plate_screenshots() {
         r.mouse = Some((cr.x + cr.w / 2.0, cr.y + cr.h * 0.45));
         r.idle(40);
         r.click();
+        r.idle(60);
         r.mouse = None;
         r.idle(60);
         save(&r, "strip");
-        let (x, y) = r.app.swatch_pos(1).unwrap();
+        let (x, y) = r.app.pos(Hit::Swatch(1)).unwrap();
         r.mouse = Some((x, y));
         r.idle(60);
         save(&r, "strip-hover");

@@ -35,12 +35,6 @@ impl Text {
         Text::new(include_bytes!("../assets/OpenSans-Regular.ttf").to_vec(), include_bytes!("../assets/OpenSans-Semibold.ttf").to_vec())
     }
 
-    /// Loads Open Sans from the system font folder (the prototype's source; the DLL embeds its own copy).
-    pub fn load_system() -> Result<Text, String> {
-        let read = |n: &str| std::fs::read(format!("/usr/share/fonts/open-sans/{n}")).map_err(|e| format!("{n}: {e}"));
-        Text::new(read("OpenSans-Regular.ttf")?, read("OpenSans-Semibold.ttf")?)
-    }
-
     fn font(&self, w: Weight) -> &Font {
         match w {
             Weight::Regular => &self.regular,

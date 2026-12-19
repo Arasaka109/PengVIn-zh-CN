@@ -18,30 +18,12 @@
 //!   late or unmatched completion, an equip that never showed up) the belief is dropped and the session is
 //!   *uncertain*: new previews, commits and saves are refused until the actual appearance has been verified
 //!   against the committed look (`QUIET_MS` apart, `VERIFY_CLEAN` audits in a row that find nothing to do).
-//!
-//! Guarantees (each has tests):
-//! - Debounce: a hover or hover-end takes effect after `DEBOUNCE_MS` without a newer one; only the newest
-//!   counts. A and B act at once.
-//! - The look on the character is always a complete look: a `Show` is an `Apply` of a whole appearance, which
-//!   the engine runs make-before-break (load, put on, then take off what it replaces), so browsing quickly
-//!   never leaves a category bare; the previous piece stays until the new one is confirmed worn.
-//! - Stale results never apply: completions carry the generation of their request; one that is older than a
-//!   newer result, or unknown, never becomes the believed state, and the believed state is then re-checked
-//!   against the title with a fresh `Show` (an `Apply` is a diff against what is really worn, so it repairs).
-//! - A request the host never answers is uncertain after `FLIGHT_TIMEOUT_MS` (checked in `tick`).
-//! - A rejected try-on: a piece the catalog does not know is never previewed.
-//! - A commits the displayed preview only; with none (or only a hover still in its debounce) it does nothing.
-//! - Cancellation is idempotent and works while a request is queued or loading; a request that has begun
-//!   to change the character finishes (the engine rules); the next `Show` then corrects the difference.
-//! - Interrupts (menu closed, saving, loading, model change, fault) drop the preview and restore the
-//!   committed look; `safe_to_save` says when the character is back to it.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::appearance::Appearance;
 use crate::catalog::Catalog;
-use crate::engine::{Report, Subject, Why};
 use crate::outfit::Piece;
 
 /// A hover must stay this long before it is tried on.
@@ -51,7 +33,6 @@ pub const PREFETCH_MAX: usize = 8;
 const REMEMBER: usize = 64;
 /// Restores of the committed look tried before giving up.
 pub const RESTORE_TRIES: u32 = 3;
-/// A request the host never answers is treated as failed after this long (the executor's own limit is shorter).
 pub const FLIGHT_TIMEOUT_MS: u64 = 30_000;
 /// After an uncertainty the first audit waits this long: the engine already waited 180 frames for the piece, and
 /// a late equip landing after verification is the one thing a finite window cannot exclude, so the window is
@@ -83,8 +64,6 @@ pub enum Input {
     Interrupt(Interrupt),
     /// Loading or the model change is over.
     Resume,
-    /// The title's save is finished.
-    SaveDone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,8 +72,6 @@ pub enum Interrupt {
     /// A loading screen starts: nothing can be restored until `Resume`.
     Loading,
     ModelChanged,
-    /// The title is about to save: wait for `safe_to_save` before letting it.
-    Saving,
     /// The title faulted: the host has switched Villain Wear off; a restore is still asked, best effort.
     Fault,
 }
@@ -116,45 +93,12 @@ pub enum Outcome {
     Applied,
     /// Applied, and the plan found nothing to do: the character already matched. What verification counts.
     Clean,
-    /// The request ran out of time or its result is not trusted (an equip that never showed, a piece still
-    /// worn after its take-off, an executor timeout): the title may still change on its own.
     Uncertain,
     Failed,
     /// Stopped before it changed anything.
     Cancelled,
     /// The title faulted.
     Faulted,
-}
-
-impl Outcome {
-    /// What the executor says about a finished job, as the session must hear it. The mapping is part of the
-    /// safety argument and must not be left to the host: a job the executor gave up on (`TimedOut`) or dropped
-    /// (`cancel_all`) may have been running, so it is `Uncertain`; only the engine itself says `Cancelled`
-    /// (a task stopped before it changed anything), through the report.
-    pub fn from_job(o: &crate::jobs::Outcome<Report>) -> Outcome {
-        match o {
-            crate::jobs::Outcome::Done(r) => Outcome::from_report(r),
-            crate::jobs::Outcome::TimedOut | crate::jobs::Outcome::Cancelled => Outcome::Uncertain,
-        }
-    }
-
-    /// An engine report as an outcome. Failures of sliders, height or model are not piece failures: a try-on
-    /// is about pieces.
-    pub fn from_report(r: &Report) -> Outcome {
-        if r.aborted {
-            Outcome::Faulted
-        } else if r.cancelled {
-            Outcome::Cancelled
-        } else if r.failed.iter().any(|f| matches!(f.why, Why::NotWorn | Why::StillWorn)) {
-            Outcome::Uncertain
-        } else if r.failed.iter().any(|f| matches!(f.subject, Subject::Item(_)) || (f.subject == Subject::Model && matches!(f.why, Why::Game(_)))) {
-            Outcome::Failed
-        } else if r.unchanged {
-            Outcome::Clean
-        } else {
-            Outcome::Applied
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,20 +159,6 @@ pub enum SaveWait {
     Faulted,
 }
 
-/// A permission to save, valid only while nothing about the look has changed since it was issued.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SaveToken {
-    next_gen: u64,
-    last_done: u64,
-    committed: Appearance,
-}
-
-#[derive(Debug, PartialEq)]
-pub enum SaveGate {
-    Go(SaveToken),
-    Wait(SaveWait),
-}
-
 #[derive(Debug)]
 struct Preview {
     piece: Piece,
@@ -284,10 +214,8 @@ pub struct TryOn {
     abandoned: Vec<u64>,
     /// Generations up to this one were issued before the latest uncertainty: their results do not count as audits.
     epoch: u64,
-    /// A pending A was dropped by an interruption or an uncertainty; `take_commit_lost` tells the UI once.
-    commit_lost: bool,
-    /// A save token is out: no request may be issued to the title until `end_save`.
-    save_lock: bool,
+    debounce_ms: u64,
+    any_piece: bool,
 }
 
 impl TryOn {
@@ -316,9 +244,19 @@ impl TryOn {
             finished: VecDeque::new(),
             abandoned: Vec::new(),
             epoch: 0,
-            commit_lost: false,
-            save_lock: false,
+            debounce_ms: DEBOUNCE_MS,
+            any_piece: false,
         }
+    }
+
+    pub fn for_host(mut self, debounce_ms: u64) -> TryOn {
+        self.debounce_ms = debounce_ms;
+        self.any_piece = true;
+        self
+    }
+
+    pub fn catalog(&self) -> &Arc<Catalog> {
+        &self.catalog
     }
 
     pub fn committed(&self) -> &Appearance {
@@ -330,101 +268,52 @@ impl TryOn {
         self.preview.as_ref().map(|p| p.piece)
     }
 
-    /// True once after a commit that had not landed yet was dropped (an uncertainty, a loading screen, a model
-    /// change, a menu close): the UI should say that the choice was not kept.
-    pub fn take_commit_lost(&mut self) -> bool {
-        std::mem::take(&mut self.commit_lost)
-    }
-
     /// A request newer than every result so far is in the title. Older ones that have not ended yet are
     /// stale: they may still land, but they are not what the character is going to look like.
     fn busy(&self) -> bool {
         self.flights.iter().any(|f| f.generation > self.last_done)
     }
 
+    fn settled(&self) -> bool {
+        !self.suspended && !self.faulted && !self.uncertain && self.flights.is_empty() && self.preview.is_none()
+    }
+
     /// The character is back to the committed look and nothing is in progress: a save may go on.
     pub fn safe_to_save(&self) -> bool {
-        !self.faulted
-            && !self.uncertain
-            && self.flights.is_empty()
-            && self.preview.is_none()
+        self.settled()
             && self.desired.is_none()
             && !self.peeking
             && self.shown.as_ref() == Some(&self.committed)
     }
 
-    /// The host's last check before it lets a save through: `worn` is the title's own worn list, read just now.
-    /// If the character wears a different set of catalogued pieces than the committed look, the belief was wrong:
-    /// the session goes uncertain (a preview dropped, audits scheduled) and the save must wait. This is the
-    /// only place the session looks at the *actual* appearance directly; everything else is a belief built from
-    /// results. Uncatalogued (body, base) pieces are not compared. Returns `safe_to_save()` as it stands afterwards.
-    pub fn observed(&mut self, worn: &[Piece]) -> (bool, Vec<Command>) {
-        if self.faulted {
-            return (false, Vec::new());
-        }
-        let known = |p: &&Piece| self.catalog.get(p.item).is_some();
-        let mut actual: Vec<u32> = worn.iter().filter(known).map(|p| p.item).collect();
-        let mut wanted: Vec<u32> = self.committed.outfit.pieces().iter().filter(known).map(|p| p.item).collect();
-        actual.sort_unstable();
-        actual.dedup();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let mut out = Vec::new();
-        if actual != wanted && !self.suspended && !self.uncertain && self.flights.is_empty() && self.preview.is_none() {
-            out = self.mark_uncertain();
-        }
-        (self.safe_to_save(), out)
-    }
-
-    /// The authoritative save barrier. `worn` is a fresh read of the title's worn list. Returns `Go(token)` only if
-    /// the session is verified, the title's list matches the committed look right now, and nothing is in flight;
-    /// then no request is issued to the title until `end_save`, so no wardrobe operation can interleave with the
-    /// save. Otherwise `Wait(..)` and the commands to run (audits, a restore); ask again later. `safe_to_save()`
-    /// alone is only an indication; this is the gate. Calling it again with a token out replaces the token.
-    pub fn request_save(&mut self, worn: &[Piece], now: u64) -> (SaveGate, Vec<Command>) {
+    pub fn request_save(&mut self, worn: &[Piece], now: u64) -> (Result<Appearance, SaveWait>, Vec<Command>) {
         self.now = self.now.max(now);
-        self.save_lock = false;
         if self.faulted {
-            return (SaveGate::Wait(SaveWait::Faulted), Vec::new());
+            return (Err(SaveWait::Faulted), Vec::new());
         }
-        let mut out = Vec::new();
-        if !self.saving {
-            out.extend(self.interrupt(Interrupt::Saving)); // drops the preview, restores, blocks new previews
+        let commands = if self.saving {
+            self.audit()
+        } else {
+            self.saving = true;
+            self.restore()
+        };
+        if !self.settled() {
+            return (Err(SaveWait::NotReady), commands);
         }
-        out.extend(self.audit());
-        if self.faulted {
-            return (SaveGate::Wait(SaveWait::Faulted), out);
+        let catalogued = |pieces: &[Piece]| {
+            let mut ids: Vec<_> = pieces.iter().map(|p| p.item).filter(|id| self.catalog.get(*id).is_some()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        if catalogued(worn) != catalogued(self.committed.outfit.pieces()) {
+            return (Err(SaveWait::Mismatch), self.mark_uncertain());
         }
-        let was_uncertain = self.uncertain;
-        let (ok, more) = self.observed(worn);
-        out.extend(more);
-        if !ok {
-            let why = if self.uncertain && !was_uncertain { SaveWait::Mismatch } else { SaveWait::NotReady };
-            return (SaveGate::Wait(why), out);
+        if !self.safe_to_save() {
+            return (Err(SaveWait::NotReady), commands);
         }
-        self.save_lock = true;
-        let token = SaveToken { next_gen: self.next_gen, last_done: self.last_done, committed: self.committed.clone() };
-        (SaveGate::Go(token), out)
-    }
-
-    /// The save is over: true if the token is still valid, meaning nothing changed while it ran (so what was
-    /// saved is the committed look). False means a late result arrived meanwhile: the session is uncertain
-    /// again and the save should be repeated once it is verified. Either way the lock is released.
-    pub fn end_save(&mut self, token: SaveToken) -> bool {
-        let valid = !self.faulted
-            && !self.uncertain
-            && token.next_gen == self.next_gen
-            && token.last_done == self.last_done
-            && token.committed == self.committed;
-        self.save_lock = false;
         self.saving = false;
-        valid
-    }
-
-    /// Gives up a save without finishing it (the host decided not to save after all).
-    pub fn abort_save(&mut self) {
-        self.save_lock = false;
-        self.saving = false;
+        (Ok(self.committed.clone()), commands)
     }
 
     pub fn status(&self) -> Status {
@@ -477,7 +366,7 @@ impl TryOn {
 
     /// Commands that bring the title to `wanted()`, if it is not there or on its way.
     fn reconcile(&mut self) -> Vec<Command> {
-        if self.suspended || self.faulted || self.uncertain || self.save_lock {
+        if self.suspended || self.faulted || self.uncertain {
             return Vec::new();
         }
         let want = self.wanted().clone();
@@ -519,9 +408,6 @@ impl TryOn {
 
     /// Drops the preview and everything pending (the part of every interrupt that is the same).
     fn clear_preview(&mut self) {
-        if self.preview.as_ref().is_some_and(|p| p.commit) {
-            self.commit_lost = true;
-        }
         self.desired = None;
         self.preview = None;
         self.peeking = false;
@@ -544,10 +430,6 @@ impl TryOn {
                 }
                 return self.reconcile();
             }
-            Input::SaveDone => {
-                self.saving = false;
-                return Vec::new();
-            }
             _ => {}
         }
         if self.faulted || self.suspended || self.saving {
@@ -557,7 +439,7 @@ impl TryOn {
             return Vec::new(); // no previews, commits or peeks until the actual appearance is verified
         }
         match input {
-            Input::Hover(piece) if self.catalog.get(piece.item).is_none() => {
+            Input::Hover(piece) if !self.any_piece && self.catalog.get(piece.item).is_none() => {
                 // An uncatalogued piece cannot be reliably reversed (the engine never takes one off): never
                 // previewed. The pointer is on something that cannot be tried, which is like leaving the card.
                 if self.preview.is_some() || self.desired.is_some() {
@@ -623,7 +505,7 @@ impl TryOn {
                 }
                 vec![Command::Prefetch(fresh)]
             }
-            Input::Interrupt(_) | Input::Resume | Input::SaveDone => unreachable!("handled above"),
+            Input::Interrupt(_) | Input::Resume => unreachable!("handled above"),
         }
     }
 
@@ -669,7 +551,7 @@ impl TryOn {
             return out;
         }
         let Some(d) = &self.desired else { return out };
-        if now.saturating_sub(d.since) < DEBOUNCE_MS {
+        if now.saturating_sub(d.since) < self.debounce_ms {
             return out;
         }
         let d = self.desired.take().expect("checked above");
@@ -712,7 +594,7 @@ impl TryOn {
     /// Starts the next audit if one is due: a request to make the character match the committed look, which
     /// the engine plans against what is really worn, so a piece that landed late is found and taken off.
     fn audit(&mut self) -> Vec<Command> {
-        if !self.uncertain || self.suspended || self.faulted || self.save_lock || self.now < self.verify_at || self.audits >= AUDIT_LIMIT {
+        if !self.uncertain || self.suspended || self.faulted || self.now < self.verify_at || self.audits >= AUDIT_LIMIT {
             return Vec::new();
         }
         if self.flights.iter().any(|f| f.generation > self.last_done) {
@@ -866,26 +748,18 @@ impl TryOn {
         self.reconcile()
     }
 
+    fn restore(&mut self) -> Vec<Command> {
+        self.clear_preview();
+        self.retry_recovery();
+        if self.uncertain { self.audit() } else { self.reconcile() }
+    }
+
     fn interrupt(&mut self, kind: Interrupt) -> Vec<Command> {
         if self.faulted {
             return Vec::new(); // idempotent: already off
         }
         match kind {
-            Interrupt::MenuClosed => {
-                self.clear_preview();
-                self.retry_recovery();
-                let a = self.audit();
-                if !a.is_empty() {
-                    return a;
-                }
-                self.reconcile()
-            }
-            Interrupt::Saving => {
-                self.clear_preview();
-                self.retry_recovery();
-                self.saving = true;
-                self.reconcile()
-            }
+            Interrupt::MenuClosed => self.restore(),
             Interrupt::Loading | Interrupt::ModelChanged => {
                 self.clear_preview();
                 let out: Vec<Command> = self

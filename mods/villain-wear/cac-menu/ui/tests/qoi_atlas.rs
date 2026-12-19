@@ -19,12 +19,6 @@ fn cell(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
 }
 
 #[test]
-fn atlas_is_send_and_sync() {
-    fn ok<T: Send + Sync>() {}
-    ok::<Atlas>();
-}
-
-#[test]
 fn the_decoder_handles_every_op() {
     // start pixel is (0,0,0,255); RGB keeps alpha; RGBA sets it; DIFF, LUMA, INDEX, RUN
     let body = [

@@ -3,7 +3,7 @@ use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pengvin_loader::route::scene::PHOTOS;
+use pengvin_runtime::route::scene::PHOTOS;
 
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put, text,
@@ -70,7 +70,7 @@ extern "win64" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) ->
     if let Some(display) = display
         && display.peak_from != pengvin_gpu::vk::hdr_settings::Source::Default
     {
-        pengvin_loader::hdr_calibration::set_peak(display.peak as u32);
+        pengvin_game::hdr_calibration::set_peak(display.peak as u32);
     }
     tracing::info!(
         preference,
