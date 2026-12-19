@@ -43,8 +43,8 @@ rad node start
 Then install PengVIn. It builds from source, which takes a while, then opens; from then on it is in your application menu.
 
 ```sh
-PATH="$HOME/.radicle/bin:$PATH" rad node connect --timeout 4s z6MkugChGrRiWv5sdpcGDMq8haGSz9WWwEuSNxJir9nvtL37@107.22.241.233:8776 || :
-PATH="$HOME/.radicle/bin:$PATH" rad clone --seed z6MkugChGrRiWv5sdpcGDMq8haGSz9WWwEuSNxJir9nvtL37 --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
+PATH="$HOME/.radicle/bin:$PATH" rad node connect --timeout 4s z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP@hkm0b4ywrts.sn.mynetname.net:8776 || :
+PATH="$HOME/.radicle/bin:$PATH" rad clone --seed z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
   ./PengVIn/install.sh
 ```
 

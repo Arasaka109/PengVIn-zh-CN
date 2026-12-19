@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=bf8b867d61cf02a8379d2eae67941a0b53b10f5e
-unstable_base=5bdabd6ff27f98347fe11335edad482d4f36f3aa
+unstable_base=0d45d77f6ebfb53b64775b1286a5e1f7c1e013d7
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -140,7 +140,7 @@ sync_release() {
   progress sync
   # A node that was offline works through the network's backlog first, and answers nothing until it is done.
   # A stopped node refuses at once.
-  local seed=z6MkugChGrRiWv5sdpcGDMq8haGSz9WWwEuSNxJir9nvtL37
+  local seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP
   local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=()
   if [[ $sources == true || ${1:-} == retry ]]; then limit=15 give_up=0; fi
   until asked=$SECONDS; nid=$("$rad" node status --only nid 2>/dev/null); do
@@ -160,7 +160,7 @@ sync_release() {
   if [[ ${1:-} == retry ]]; then
     peers=(--max-replicas 3)
   elif [[ $nid != "$seed" ]] &&
-    connection=$(timeout 4 "$rad" node connect --timeout 3s "$seed@107.22.241.233:8776" 2>/dev/null) &&
+    connection=$(timeout 4 "$rad" node connect --timeout 3s "$seed@hkm0b4ywrts.sn.mynetname.net:8776" 2>/dev/null) &&
     [[ $connection == ✓* ]]; then
     peers=(--seed "$seed")
   fi
