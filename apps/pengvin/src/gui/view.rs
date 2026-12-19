@@ -18,7 +18,7 @@ use crate::install::{self, Installed};
 use crate::pengvin_menu::shared;
 use crate::revision;
 use crate::run::Outcome;
-use crate::run::bus::Bus;
+use crate::run::bus::{Bus, Cause, Link};
 use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
 use crate::run::plan::{Note, Plan};
@@ -65,7 +65,7 @@ impl Snapshot {
         let loaded = settings::resolve(file, profile.as_deref(), &[]).and_then(|resolved| {
             let gpus = driver::gpus();
             let driver = Driver::choose(&resolved.settings, &gpus);
-            let bus = Bus::of(&gpus);
+            let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
             let graphics = graphics_ui::rows(&resolved)?;
             let mut entries = entries(&resolved, &connectors);
             if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&gpus) {
@@ -279,7 +279,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                     Upscaler::Xess => "Intel XeSS on Vulkan.",
                     Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => "Missing models install before launch. The first download can exceed 1 GB.",
                     _ if fsr && !fsr_path.join(DLL).is_file() => "AMD FSR installs before launch.",
-                    _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install in Setup.",
+                    _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from the DLL Manager.",
                 };
             }
             "display.ray_reconstruction" => entry.help = "DLSS denoiser for ray tracing. Needs RDNA 3+. Restart required.",
@@ -588,6 +588,7 @@ fn driver(family: settings::Family) -> (&'static str, Mark) {
 fn card(bus: &Bus) -> CheckItem {
     let bar = bus.rebar().map(|on| if on { "Resizable BAR on" } else { "Resizable BAR off" });
     let lanes = match (bus.narrowed, bus.lanes) {
+        (Some((lanes, max)), _) if intended(bus) => Some(format!("PCIe x{lanes} of x{max}, split with the second card")),
         (Some((lanes, max)), _) => Some(format!("PCIe x{lanes} of x{max}")),
         (None, lanes) => lanes.map(|lanes| format!("PCIe x{lanes}")),
     };
@@ -600,15 +601,16 @@ fn card(bus: &Bus) -> CheckItem {
         };
         short.push(CheckPart { title: s("Resizable BAR off"), detail: s(detail), mark: Mark::Note });
     }
-    if bus.narrowed.is_some() && let Some(lanes) = &lanes {
-        let detail = "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.";
+    if bus.narrowed.is_some() && !intended(bus) && let Some(lanes) = &lanes {
+        let (_, cause, _) = card_lanes(bus);
+        let detail = if cause.is_empty() { "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.".to_owned() } else { cause };
         short.push(CheckPart { title: s(lanes), detail: s(detail), mark: Mark::Note });
     }
     CheckItem {
         title: s("Graphics card"),
         detail: s(bar.map(str::to_owned).into_iter().chain(lanes).collect::<Vec<_>>().join(" · ")),
         mark: if short.is_empty() { Mark::Ok } else { Mark::Note },
-        action: CheckAction::None,
+        action: if bus.narrowed.is_some() && bus.link.is_some() { CheckAction::Lanes } else { CheckAction::None },
         parts: model(short),
     }
 }
@@ -631,7 +633,7 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
             Some(bus) if bus.rebar() == Some(false) => "Resizable BAR off",
-            Some(bus) if bus.narrowed.is_some() => "PCIe lanes reduced",
+            Some(bus) if bus.narrowed.is_some() && !intended(bus) => "PCIe lanes reduced",
             _ => "Ready to play",
         },
         Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Game(_))) => {
@@ -646,17 +648,55 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
     }
 }
 
-/// The bar above every page when the card is short: what is wrong, and the fix. Empty when nothing is.
+/// Whether a narrowed link is the one meant: the processor's lanes split between two graphics cards.
+fn intended(bus: &Bus) -> bool {
+    bus.link.as_ref().is_some_and(|link| matches!(link.cause, Cause::SecondCard(_)))
+}
+
+/// What PengVIn found about the card's lanes, for the notice's details: the link in one line, why it is narrow, and
+/// whether it still carries enough.
+pub fn card_lanes(bus: &Bus) -> (String, String, bool) {
+    let Some(link) = &bus.link else { return Default::default() };
+    let rated = link.rated_speed().map(|gts| format!(" · PCIe {}.0 ({gts} GT/s)", Link::generation(gts))).unwrap_or_default();
+    let bandwidth = link.bandwidth().map(|gbps| format!(" · {gbps:.1} GB/s each way")).unwrap_or_default();
+    let shown = format!("x{} of x{}{rated}{bandwidth}", link.lanes, link.card_lanes);
+    let cause = match &link.cause {
+        Cause::None => String::new(),
+        Cause::SecondCard(_) => "The slot's lanes are split with your second graphics card. That is expected with two cards in the top slots.".to_owned(),
+        Cause::Drive(_) => "The slot's lanes are split with an M.2 drive. Your motherboard's manual lists which M.2 slot shares lanes with the graphics slot; move the drive to another one, or change the M.2 lane setting in the BIOS.".to_owned(),
+        Cause::Device(_) => "The slot's lanes are split with a card in another slot. Move that card to a slot wired to the chipset, or move the graphics card to the top slot.".to_owned(),
+        Cause::Slot => match link.slot_lanes {
+            Some(slot) => format!("The slot gives the card only x{slot}. Use the top slot, or check the BIOS for a PCIe split (bifurcation) setting or an M.2 option that takes lanes from the slot."),
+            None => "The slot gives the card fewer lanes. Use the top slot, or check the BIOS for a PCIe split (bifurcation) setting.".to_owned(),
+        },
+        Cause::Trained => "The slot and the card can both use more lanes, but the link came up narrower. Reseat the card, check any riser cable, and clean the slot's contacts.".to_owned(),
+    };
+    (shown, cause, link.plenty())
+}
+
+/// The notice at the bottom of every page when the card is short: what is wrong, and the fix. Empty when nothing is.
 pub fn card_warning(snapshot: &Snapshot) -> (SharedString, SharedString) {
     let Some(bus) = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.bus.as_ref()) else {
         return Default::default();
     };
+    card_notice(bus)
+}
+
+fn card_notice(bus: &Bus) -> (SharedString, SharedString) {
     let rebar = "Turn on Above 4G Decoding and Re-Size BAR in the BIOS.";
-    let slot = "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.";
-    match (bus.rebar() == Some(false), bus.narrowed) {
-        (true, Some(_)) => (s("Resizable BAR is off and the card is short of PCIe lanes: the title will run badly"), s(format!("{rebar} {slot}"))),
-        (true, None) => (s("Resizable BAR is off: the title will run badly"), s(rebar)),
-        (false, Some((lanes, max))) => (s(format!("The card runs on PCIe x{lanes} of x{max}: the title will run badly")), s(slot)),
+    let narrowed = bus.narrowed.filter(|_| !intended(bus));
+    let plenty = bus.link.as_ref().is_some_and(Link::plenty);
+    let fix = || match bus.link.as_ref().map(|link| &link.cause) {
+        Some(Cause::Drive(_)) => "Its lanes are split with an M.2 drive.",
+        Some(Cause::Device(_)) => "Its lanes are split with a card in another slot.",
+        Some(Cause::Trained) => "Reseat the card, and check any riser cable.",
+        _ => "Use the top slot, and check the BIOS for lanes shared with M.2 drives.",
+    };
+    match (bus.rebar() == Some(false), narrowed) {
+        (true, Some(_)) => (s("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), s(format!("{rebar} {}", fix()))),
+        (true, None) => (s("Resizable BAR is off: the title may run poorly"), s(rebar)),
+        (false, Some((lanes, max))) if plenty => (s(format!("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate")), s(fix())),
+        (false, Some((lanes, max))) => (s(format!("The card runs on PCIe x{lanes} of x{max}: the title may run poorly")), s(fix())),
         (false, None) => Default::default(),
     }
 }
@@ -1063,7 +1103,7 @@ mod tests {
     fn the_card_row_warns_and_opens_to_what_is_short() {
         use pengvin_gui::slint::Model;
         let gib = 1 << 30;
-        let bus = |window, memory, lanes, narrowed| Bus { vendor: driver::AMD, window, memory, lanes, narrowed };
+        let bus = |window, memory, lanes, narrowed| Bus { vendor: driver::AMD, window, memory, lanes, narrowed, link: None };
         let cases = [
             ("all good", bus(16 * gib, Some(16 * gib), Some(16), None), Mark::Ok, 0),
             ("resizable BAR off", bus(256 << 20, Some(16 * gib), Some(16), None), Mark::Note, 1),

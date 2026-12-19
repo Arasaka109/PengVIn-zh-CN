@@ -11,7 +11,7 @@ use super::spec::driver_variable;
 use crate::settings::{Decided, Family, Launch, Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
-const SHADERS: &str = "shaders.rpf";
+pub const SHADERS: &str = "shaders.rpf";
 const TITLE_DLLS: [&str; 5] = [
     "msvcp140.dll",
     "vcruntime140.dll",
@@ -406,7 +406,7 @@ impl Plan {
     pub fn new(resolved: &Resolved) -> Result<Self, Vec<Failure>> {
         let gpus = super::driver::gpus();
         let driver = Driver::choose(&resolved.settings, &gpus);
-        let bus = Bus::of(&gpus);
+        let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
         let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
         let settings = resolved.settings.clone();
         let decided = Decided::at_launch(&Launch { settings: &settings, driver: &driver, gpus: &gpus });

@@ -1,5 +1,5 @@
-import { Ink, Motion, Pressable, Glyph, Action, ActionKind, Card, Select, Toggle, TextArea, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption, MonoText, Badge, Tone } from "kit.slint";
-import { ListView, ScrollView } from "std-widgets.slint";
+import { Ink, Motion, Modal, Pressable, Glyph, Action, ActionKind, Card, Select, Toggle, TextArea, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption, MonoText, Badge, Tone } from "kit.slint";
+import { ListView, ScrollView } from "kit.slint";
 import { Privacy, ReadFailure, DeliveryIssue, LocalFile, Record, DataRow, DataLine, Confirm, FileGlyph } from "privacy.slint";
 
 export struct ReportItem { id: string, title: string, when: string, status: string, tone: Tone, news: bool }
@@ -155,7 +155,7 @@ component AttachmentRow inherits Rectangle {
 }
 
 component ContextRow inherits Rectangle {
-    height: 52px; border-radius: Ink.control-radius; border-width: 1px; border-color: Ink.line;
+    height: 52px; border-radius: Ink.control-radius;
     HorizontalLayout {
         padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
         VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: Ink.muted; } }
@@ -281,7 +281,7 @@ component ReportTrack inherits VerticalLayout {
                 retry => { Reports.retry(); }
             }
             if Reports.open-replies.length > 0 || Reports.open-pr > 0 || Reports.open-fixed-in != "": Rectangle {
-                border-radius: Ink.control-radius; background: Ink.well; border-width: 1px; border-color: Ink.line-soft;
+                border-radius: Ink.control-radius; background: Ink.well;
                 VerticalLayout {
                     padding: Ink.space-4; spacing: Ink.space-2;
                     for message[index] in Reports.open-replies: VerticalLayout {
@@ -429,8 +429,8 @@ export component ReportsPage inherits Rectangle {
     }
 }
 
-export component ReviewModal inherits Rectangle {
-    background: #000000cc;
+export component ReviewModal inherits Modal {
+    dim: 0.80;
     TouchArea {}
     FocusScope {
         init => { self.focus(); }
@@ -442,7 +442,7 @@ export component ReviewModal inherits Rectangle {
     }
     Rectangle {
         x: Ink.space-5; y: Ink.space-5; width: parent.width - Ink.space-5 * 2; height: parent.height - Ink.space-5 * 2;
-        background: Ink.raised; border-radius: Ink.card-radius + 2px; border-width: 1px; border-color: Ink.line;
+        background: Ink.raised; border-radius: Ink.card-radius + 2px;
         drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
         VerticalLayout {
             padding: Ink.space-4; spacing: Ink.space-3;
@@ -552,8 +552,8 @@ component FrameChart inherits VerticalLayout {
     }
 }
 
-export component DataModal inherits Rectangle {
-    background: #000000cc;
+export component DataModal inherits Modal {
+    dim: 0.80;
     TouchArea {}
     FocusScope {
         init => { self.focus(); }
@@ -565,7 +565,7 @@ export component DataModal inherits Rectangle {
     Rectangle {
         width: min(parent.width - Ink.space-5 * 2, 720px); height: parent.height - Ink.space-5 * 2;
         x: (parent.width - self.width) / 2; y: Ink.space-5;
-        background: Ink.raised; border-radius: Ink.card-radius + 2px; border-width: 1px; border-color: Ink.line;
+        background: Ink.raised; border-radius: Ink.card-radius + 2px;
         drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
         VerticalLayout {
             padding: Ink.space-4; spacing: Ink.space-3;

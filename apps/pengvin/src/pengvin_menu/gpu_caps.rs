@@ -161,7 +161,7 @@ fn probe() -> GpuCaps {
     let dlss_verdict = if crate::setup::Step::Dlss.installed(crate::settings::get()) {
         Verdict::ok()
     } else {
-        Verdict::no("Install the selected DLSS models in Setup.")
+        Verdict::no("Install the selected DLSS models in the DLL Manager.")
     };
 
     let fsr3_verdict = Verdict::ok();
@@ -184,7 +184,7 @@ fn probe() -> GpuCaps {
     };
 
     let xess_verdict = match menu.dp4a {
-        _ if !crate::settings::get().verified_xess() => Verdict::no("Install Intel XeSS in Setup."),
+        _ if !crate::settings::get().verified_xess() => Verdict::no("Install Intel XeSS in the DLL Manager."),
         Dp4a::RadeonBeforeRdna2 => Verdict::no("Intel XeSS requires DP4a (AMD RDNA 2 or newer)."),
         Dp4a::GeforceBeforeGtx10 => Verdict::no("Intel XeSS requires DP4a (NVIDIA GTX 10-series or newer)."),
         // Intel XeSS works across AMD RDNA2+, NVIDIA GTX 10+/RTX, and Intel Arc (XMX / DP4a)

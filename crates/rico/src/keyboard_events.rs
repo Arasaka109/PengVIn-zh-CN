@@ -3527,7 +3527,42 @@ fn drawn_prompts() -> Option<impl Iterator<Item = DrawnPrompt>> {
 /// The prompts on screen now, as the title has them: (the number shown, the action, usable). None
 /// when the table does not read as one (not made yet, another build).
 fn screen_prompts() -> Option<Vec<(u32, u32, bool)>> {
-    Some(drawn_prompts()?.filter(|p| p.live).map(|p| (p.picture, p.action, p.usable)).collect())
+    let rows = drawn_prompts()?;
+    let mut pair = paired_triggers();
+    let mut shown = Vec::new();
+    for row in rows {
+        if pair.is_some_and(|keys| keys.iter().any(|&(cap, id)| row.picture == cap || row.action == id)) {
+            pair = None;
+        }
+        if row.live {
+            shown.push((row.picture, row.action, row.usable));
+        }
+    }
+    if let Some(keys) = pair {
+        shown.extend(keys.map(|(cap, id)| (cap, id, true)));
+    }
+    Some(shown)
+}
+
+fn paired_triggers() -> Option<[(u32, u32); 2]> {
+    const LT: u32 = joaat("INPUT_CONTEXT_LT");
+    const RT: u32 = joaat("INPUT_CONTEXT_RT");
+    if pad_first() {
+        return None;
+    }
+    let mut left = None;
+    let mut right = None;
+    for (key, action) in recent_actions() {
+        match action {
+            LT => left = Some(key),
+            RT => right = Some(key),
+            _ => continue,
+        }
+    }
+    let pair = [(left?, LT), (right?, RT)];
+    let base = IMAGE.load(Ordering::Relaxed);
+    let active = |id| action_active(find_action(base, id, &mut 0));
+    (active(LT) && active(RT) && !active(joaat("INPUT_AIM")) && !active(joaat("INPUT_ATTACK"))).then_some(pair)
 }
 
 /// The pad's right stick click: the sight while aiming, a menu's RS.
@@ -3552,15 +3587,19 @@ fn prompt_for_any(ids: &[u32]) -> bool {
     if let Some(shown) = screen_prompts() {
         return shown.iter().any(|(_, action, _)| ids.contains(action));
     }
+    recent_actions().any(|(_, id)| ids.contains(&id))
+}
+
+fn recent_actions() -> impl Iterator<Item = (u32, u32)> {
     let now = rotate_ms();
-    let shown: Vec<u32> = SHOWN
+    let shown: Vec<_> = SHOWN
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
         .filter(|k| now.saturating_sub(k.2) <= PROMPT_GONE_MS)
-        .map(|k| k.1)
+        .map(|k| (k.0 as u32, k.1))
         .collect();
-    shown.into_iter().any(|picture| {
+    shown.into_iter().filter_map(|(key, picture)| {
         let action = if crate::prompts::is_key_cap(picture) {
             crate::prompts::action::cap_action(picture)
                 // SAFETY: an action of the title's array (cap_action checked its id), read only.
@@ -3571,7 +3610,7 @@ fn prompt_for_any(ids: &[u32]) -> bool {
                 .and_then(crate::prompts::pad_source_of_picture)
                 .and_then(|(code, a, b)| crate::prompts::action::source_action(code, a, b))
         };
-        action.is_some_and(|id| ids.contains(&id))
+        action.map(|id| (key, id))
     })
 }
 
@@ -3712,27 +3751,7 @@ fn prompt_showing(vk: u32) -> Option<KeyPrompt> {
 
 /// Whether a prompt on screen is for action `id`, whatever key or button it shows.
 fn prompt_shown_for(id: u32) -> bool {
-    let now = rotate_ms();
-    let shown: Vec<u32> = SHOWN
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .filter(|k| now.saturating_sub(k.2) <= PROMPT_GONE_MS)
-        .map(|k| k.1)
-        .collect();
-    shown.into_iter().any(|picture| {
-        let action = if crate::prompts::is_key_cap(picture) {
-            crate::prompts::action::cap_action(picture)
-                // SAFETY: an action of the title's array (cap_action checked its id), read only.
-                .map(|o| unsafe { std::ptr::read_volatile((o + 0x128) as *const u32) })
-        } else {
-            i32::try_from(picture)
-                .ok()
-                .and_then(crate::prompts::pad_source_of_picture)
-                .and_then(|(code, a, b)| crate::prompts::action::source_action(code, a, b))
-        };
-        action == Some(id)
-    })
+    recent_actions().any(|(_, action)| action == id)
 }
 
 fn esc_prompt() -> Option<KeyPrompt> {

@@ -1,5 +1,5 @@
-import { Ink, Pressable, Action, ActionKind, Card, MonoText, IconButton, Segmented, SectionTitle, BodyText, Caption, Toggle } from "kit.slint";
-import { ScrollView, ListView } from "std-widgets.slint";
+import { Ink, Motion, Pressable, Action, ActionKind, Card, MonoText, IconButton, Segmented, SectionTitle, PageTitle, BodyText, Caption, Toggle, Select, Glyph } from "kit.slint";
+import { ScrollView, ListView } from "kit.slint";
 import { RunDetails } from "study.slint";
 import { Lab, Dashboard, ExperimentNav, ExperimentDetail, ExperimentViews, RunOffer, RunResult, RunStatus, RunSteps } from "experiment-model.slint";
 import { Back, CenterIcon, Empty, Facts, FrameLine, Panel, Phases, Readout, Rule, Search, Selection } from "experiment-controls.slint";
@@ -82,18 +82,20 @@ component OfferRow inherits Rectangle {
     in property <bool> enabled;
     in property <bool> starting;
     in property <bool> automatic;
+    in property <bool> show-card;
     callback select();
     callback run();
-    min-height: 76px;
+    min-height: 72px;
     if root.selected: Selection {}
+    if !root.selected && pick.hovered: Rectangle { background: Ink.control; border-radius: Ink.control-radius; }
     HorizontalLayout { spacing: Ink.space-2; padding-right: Ink.space-3;
-        Pressable { horizontal-stretch: 1; min-width: 0px; enabled: !root.starting;
+        pick := Pressable { horizontal-stretch: 1; min-width: 0px; enabled: !root.starting; feedback: false;
             accessible-role: button; accessible-label: root.entry.title;
             activate => { root.select(); }
             HorizontalLayout { padding: Ink.space-4; padding-right: Ink.space-2; spacing: Ink.space-4;
                 VerticalLayout { alignment: center; spacing: 6px; horizontal-stretch: 1; min-width: 0px;
                     BodyText { text: root.entry.title; font-size: 16px; font-weight: Ink.semibold; }
-                    Caption { text: root.entry.blocked == "" ? root.entry.purpose : root.entry.blocked; }
+                    Caption { text: root.entry.blocked != "" ? root.entry.blocked : root.show-card && root.entry.gpu != "" ? root.entry.purpose + " · " + root.entry.gpu : root.entry.purpose; }
                 }
                 if root.entry.blocked == "": BodyText { text: root.entry.estimate; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
             }
@@ -110,6 +112,9 @@ component OfferRow inherits Rectangle {
 component Catalog inherits VerticalLayout {
     in property <length> settings-width;
     in property <[RunOffer]> entries;
+    // Whether the card picker is shown, and whether it is on "All cards", where each row names its card.
+    in property <bool> picker;
+    in property <bool> all-cards;
     in property <string> gpu;
     in property <bool> ready;
     in property <bool> free;
@@ -132,27 +137,30 @@ component Catalog inherits VerticalLayout {
     spacing: Ink.space-4;
     if root.browse && root.error != "": BodyText { text: root.error; color: Ink.warn-text; }
     if root.browse: HorizontalLayout { spacing: Ink.space-5; vertical-stretch: 1;
-        VerticalLayout { horizontal-stretch: 1; min-width: 0px; spacing: Ink.space-4;
-            HorizontalLayout { spacing: Ink.space-3; min-height: Ink.control-height;
-                SectionTitle { text: root.gpu; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; min-width: 0px; }
+        Card { horizontal-stretch: 1; min-width: 0px;
+          VerticalLayout { padding: Ink.space-2; padding-top: Ink.space-4; spacing: Ink.space-3;
+            HorizontalLayout { spacing: Ink.space-3; min-height: Ink.control-height; padding-left: Ink.space-3; padding-right: Ink.space-2;
+                SectionTitle { text: (root.entries.length == 1 ? "1 experiment" : root.entries.length + " experiments") + (root.picker ? "" : " for " + root.gpu); horizontal-stretch: 1; vertical-alignment: center; overflow: elide; min-width: 0px; }
                 if root.entries.length > 5 || root.query != "": Search { width: min(268px, root.width * 0.22); hint: "Search experiments"; query <=> root.query; }
             }
             if root.offers.length > 0: ScrollView { vertical-stretch: 1; content-width: self.visible-width;
                 property <string> query: root.query;
                 changed query => { self.content-y = 0px; }
                 VerticalLayout { alignment: start; spacing: Ink.space-1;
-                    for item in root.offers: OfferRow { entry: item; selected: root.current.key == item.key;
+                    for item in root.offers: OfferRow { entry: item; show-card: root.all-cards; selected: root.current.key == item.key;
                         enabled: root.can-run; starting: root.starting; automatic: root.automatic;
                         select => { root.selected = item.key; }
                         run => { root.run(item); } }
                 }
             }
             if root.offers.length == 0: Empty { vertical-stretch: 1; title: "No matching experiments"; }
+          }
         }
-        if root.offers.length > 0: Rectangle { width: 1px; background: Ink.line-soft; }
-        if root.offers.length > 0: RunSetup { width: root.settings-width;
-            entry: root.current; enabled: root.can-preview; automatic: root.automatic;
-            preview => { root.preview(root.current); } }
+        if root.offers.length > 0: Card { width: root.settings-width;
+            RunSetup { x: Ink.space-5; y: Ink.space-4; width: parent.width - Ink.space-5 * 2; height: parent.height - Ink.space-4 * 2;
+                entry: root.current; enabled: root.can-preview; automatic: root.automatic;
+                preview => { root.preview(root.current); } }
+        }
     }
     if !root.browse: Empty { vertical-stretch: 1;
         title: root.checking ? "Checking for experiments…" : root.error != "" ? root.error
@@ -163,7 +171,6 @@ component Catalog inherits VerticalLayout {
         activate => { root.refresh(); }
     }
     if root.ready && !root.automatic && root.free: VerticalLayout { spacing: Ink.space-3; vertical-stretch: 0;
-        Rule {}
         HorizontalLayout { spacing: Ink.space-4;
             Caption { text: "Each run shares your installation ID, hardware, driver, settings, progress and results with PengVIn."; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
             Text { text: "Review screenshots before sending"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
@@ -182,8 +189,8 @@ component History inherits VerticalLayout {
     if root.rows.length == 0: Empty { vertical-stretch: 1; title: root.query != "" ? "No matching runs" : "No runs on this PC yet";
         action: root.query == "" ? "Browse experiments" : "";
         activate => { root.browse(); } }
-    if root.rows.length > 0: VerticalLayout { vertical-stretch: 1; spacing: Ink.space-2;
-        HorizontalLayout { spacing: Ink.space-4; padding-left: Ink.space-4; padding-right: Ink.space-4;
+    if root.rows.length > 0: Card { vertical-stretch: 1; VerticalLayout { padding-top: Ink.space-4; padding-bottom: Ink.space-2; spacing: Ink.space-2;
+        HorizontalLayout { spacing: Ink.space-4; padding-left: Ink.space-5; padding-right: Ink.space-5;
             Caption { text: "Experiment"; horizontal-stretch: 1; }
             Caption { text: "Finished"; width: 156px; }
             Caption { text: "Measured"; width: 100px; horizontal-alignment: right; }
@@ -197,8 +204,8 @@ component History inherits VerticalLayout {
                 height: 66px;
                 accessible-role: button; accessible-label: row.title + " " + row.state + " " + row.mismatch;
                 activate => { root.open(row); }
-                Rule { y: 0px; }
-                HorizontalLayout { spacing: Ink.space-4; padding-left: Ink.space-4; padding-right: Ink.space-4;
+                Rule { x: Ink.space-5; width: parent.width - Ink.space-5 * 2; y: 0px; }
+                HorizontalLayout { spacing: Ink.space-4; padding-left: Ink.space-5; padding-right: Ink.space-5;
                     VerticalLayout { alignment: center; horizontal-stretch: 1; min-width: 0px; spacing: 6px;
                         BodyText { text: row.title; font-weight: Ink.medium; wrap: no-wrap; overflow: elide; }
                         HorizontalLayout { spacing: Ink.space-2;
@@ -217,7 +224,7 @@ component History inherits VerticalLayout {
                 }
             }
         }
-    }
+    } }
 }
 
 component SourceView inherits VerticalLayout {
@@ -284,7 +291,9 @@ component RunPanel inherits HorizontalLayout {
     in property <RunOffer> entry;
     in property <string> gpu;
     spacing: Ink.space-5;
-    VerticalLayout { alignment: start; horizontal-stretch: 1; min-width: 0px; spacing: Ink.space-5;
+    VerticalLayout { alignment: start; horizontal-stretch: 1; min-width: 0px;
+      Card {
+      VerticalLayout { padding: Ink.space-6; spacing: Ink.space-5;
         HorizontalLayout { spacing: Ink.space-4;
             VerticalLayout { spacing: Ink.space-2; horizontal-stretch: 1; min-width: 0px;
                 SectionTitle { text: root.session.title; wrap: word-wrap; font-size: 22px; }
@@ -312,13 +321,20 @@ component RunPanel inherits HorizontalLayout {
                 for item in root.steps.shader-stats: Readout { label: item.label; value: item.value; preferred-width: 0px; }
             }
         }
+      }
+      }
     }
-    if root.entry.facts.length > 0: Rectangle { width: 1px; background: Ink.line-soft; }
-    if root.entry.facts.length > 0: RunSetup { entry: root.entry; running: true; width: root.settings-width; }
+    if root.entry.facts.length > 0: Card { width: root.settings-width;
+        RunSetup { x: Ink.space-5; y: Ink.space-4; width: parent.width - Ink.space-5 * 2; height: parent.height - Ink.space-4 * 2; entry: root.entry; running: true; }
+    }
 }
 
 export component ExperimentsPage inherits Rectangle {
     callback privacy();
+    // The graphics cards in Home's order, and the one picked there: runs use it too.
+    in property <[string]> gpus;
+    in property <int> gpu-index;
+    callback pick-gpu(int);
     in property <bool> free;
     in property <int> cancel;
     in property <bool> active;
@@ -367,13 +383,19 @@ export component ExperimentsPage inherits Rectangle {
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-5; padding-bottom: Ink.space-5;
         spacing: Ink.space-5;
-        HorizontalLayout { spacing: Ink.space-4;
+        HorizontalLayout { spacing: Ink.space-4; height: Ink.control-height;
+            PageTitle { text: "Experiments"; vertical-alignment: center; }
             Segmented { enabled: !Lab.starting; width: Dashboard.available ? 324px : 224px; label: "Experiments";
                 model: Dashboard.available ? ["Available", "My runs", "Admin"] : ["Available", "My runs"];
                 current: ExperimentNav.tab; picked(i) => { ExperimentNav.switch-tab(i); }
             }
             Rectangle { horizontal-stretch: 1; }
             if root.available && root.show-index && !Lab.working: HorizontalLayout { spacing: Ink.space-3; horizontal-stretch: 0; alignment: end;
+                if root.gpus.length > 1: HorizontalLayout { spacing: Ink.space-2;
+                    VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: Ink.muted; } }
+                    Select { width: 300px; model: root.gpus; current-index: root.gpu-index; enabled: root.free && !Lab.starting && !Lab.session.automatic;
+                        accessible-label: "Graphics card"; picked(i) => { root.pick-gpu(i); } }
+                }
                 if Lab.checking && Lab.ready && Lab.experiments.length > 0: Caption { text: "Checking availability…"; vertical-alignment: center; }
                 if Lab.ready && Lab.experiments.length > 0: IconButton { icon: "refresh"; quiet: true; accessible-label: "Check availability"; enabled: root.can-browse; activate => { Lab.command("refresh", ""); } }
                 if Lab.ready: AutomaticRuns { panel-width: root.settings-width + Ink.space-3; enabled: root.can-run; allow(seconds) => { root.start("automatic", seconds, true); } }
@@ -396,7 +418,7 @@ export component ExperimentsPage inherits Rectangle {
         Rectangle { vertical-stretch: 1;
             if root.live: RunPanel { settings-width: root.settings-width; session: Lab.session; steps: Lab.steps; entry: Lab.active; gpu: Lab.gpu; width: parent.width; height: parent.height; }
             Catalog { settings-width: root.settings-width; visible: root.available && root.show-index && !Lab.session.running; width: parent.width; height: parent.height;
-                entries: Lab.experiments; free: root.free; ready: Lab.ready; gpu: Lab.gpu; starting: Lab.starting; checking: Lab.checking;
+                entries: Lab.experiments; picker: root.gpus.length > 1; all-cards: root.gpus.length > 1 && root.gpu-index == 0; free: root.free; ready: Lab.ready; gpu: Lab.gpu; starting: Lab.starting; checking: Lab.checking;
                 can-run: root.can-run; can-preview: root.can-browse; status: Lab.session.status; unavailable-reason: Lab.unavailable-reason; automatic: Lab.session.automatic;
                 error: Lab.ready && Lab.blocker != "" ? Lab.blocker : root.show-receipt && Lab.error == Lab.history[0].note ? "" : Lab.error;
                 run(offer) => { root.start("run", offer.key, offer.launches-title); } preview(offer) => { ExperimentNav.preview(offer); } refresh => { Lab.command("refresh", ""); } }

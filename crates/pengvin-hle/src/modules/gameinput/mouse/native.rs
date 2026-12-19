@@ -52,7 +52,7 @@ fn buttons(pointer: &Pointer) -> u8 {
     .fold(0, |bits, (i, &down)| bits | (u8::from(down) << i))
 }
 
-fn layout_keys(state: &mut Capture) {
+fn layout_keys(state: &mut Capture, keyboard_mouse: bool) {
     let mut down = window::keys_down();
     if pengvin_loader::mods::is_active() {
         down.retain(|&vk| !pengvin_loader::mods::captures(vk));
@@ -67,7 +67,7 @@ fn layout_keys(state: &mut Capture) {
         let captured = !WANTED.fetch_xor(true, Relaxed);
         tracing::info!(captured, "mouse look capture toggled");
     }
-    if native_input() {
+    if native_input() || !keyboard_mouse {
         return;
     }
     if pressed & ESC != 0 && WANTED.swap(false, Relaxed) {
@@ -135,7 +135,7 @@ fn motion(state: &mut Capture, pointer: &Pointer) -> (i32, i32) {
 /// Whether the pointer is hidden over the title window because keyboard and mouse are off.
 static HIDDEN_FOR_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn allow_look(state: &mut Capture, keyboard_mouse: bool, mod_cursor: bool) -> bool {
+fn allow_look(state: &mut Capture, capture: bool, mod_cursor: bool) -> bool {
     if mod_cursor {
         if state.captured {
             release(state, "mod cursor visible");
@@ -145,7 +145,7 @@ fn allow_look(state: &mut Capture, keyboard_mouse: bool, mod_cursor: bool) -> bo
         }
         return true;
     }
-    if !keyboard_mouse {
+    if !capture {
         release(state, "keyboard_mouse off");
         // With keyboard and mouse off nothing locks the pointer, so nothing hid it: hide it here,
         // once, so it does not sit over the picture while a pad plays.
@@ -168,7 +168,8 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
     }
     let wheel = window::take_wheel();
     let mod_cursor = pengvin_loader::mods::is_active() && pengvin_loader::mods::cursor_visible();
-    if !allow_look(state, crate::settings::settings().keyboard_mouse, mod_cursor) {
+    let settings = crate::settings::settings();
+    if !allow_look(state, settings.keyboard_mouse || settings.mouse_capture, mod_cursor) {
         return None;
     }
     let pointer = window::pointer()
@@ -194,7 +195,7 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         state.wheel = state.wheel.saturating_add(wheel);
         return Some(held);
     }
-    layout_keys(state);
+    layout_keys(state, settings.keyboard_mouse);
     let inside = pointer.same_screen
         && (0..pointer.width).contains(&pointer.x)
         && (0..pointer.height).contains(&pointer.y);
@@ -210,9 +211,11 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         acquire(state, held);
         tracing::info!(captured = true, "mouse look capture taken");
     }
-    wheel_arrow(state, &pointer, now);
+    if settings.keyboard_mouse {
+        wheel_arrow(state, &pointer, now);
+    }
     let (dx, dy) = motion(state, &pointer);
-    let suppressed = pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed();
+    let suppressed = !settings.keyboard_mouse || pengvin_loader::mods::mouse_suppressed();
     let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Relaxed)
         && pengvin_loader::keyboard_events::IN_MENU.load(Relaxed)
         && !pengvin_loader::keyboard_events::IN_MAP.load(Relaxed)
@@ -313,12 +316,12 @@ pub(in crate::modules::gameinput) fn read(keys: &[KeyState]) -> PadState {
     if pengvin_loader::mods::is_active() {
         let raw = std::mem::take(&mut state.raw_delta);
         let wheel = std::mem::take(&mut state.wheel);
-        if pengvin_loader::mods::mouse(held, raw, wheel)
-            || !crate::settings::settings().keyboard_mouse
-            || pengvin_loader::mods::mouse_suppressed()
-        {
+        if pengvin_loader::mods::mouse(held, raw, wheel) || pengvin_loader::mods::mouse_suppressed() {
             return pc_keyboard(keys, driving);
         }
+    }
+    if !crate::settings::settings().keyboard_mouse {
+        return pc_keyboard(keys, driving);
     }
     let pressed = unblocked(&mut state.blocked, held);
     pc_pad(keys, pressed, state.motion.last_stick, driving)
@@ -349,7 +352,9 @@ pub(in crate::modules::gameinput) fn sample_for_frame(base: PadState) -> PadStat
     if !state.captured || look(&mut state, Instant::now()).is_none() {
         return base;
     }
-    if pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed() {
+    if !crate::settings::settings().keyboard_mouse
+        || (pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed())
+    {
         return base;
     }
     frame_pad(&mut state.motion, base)

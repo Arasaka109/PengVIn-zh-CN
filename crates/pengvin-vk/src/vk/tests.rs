@@ -42,7 +42,7 @@ fn pager_upload_changes_only_the_gpu_copy_across_queues_until_the_redirect_is_re
     let original = fill_pattern(BLOCK, 1);
     // SAFETY: this test owns both mappings for the complete block.
     unsafe { std::ptr::copy_nonoverlapping(original.as_ptr(), at as *mut u8, BLOCK) };
-    let (memory, _) = um::pager_memory(BLOCK).expect("a pager block");
+    let (memory, _) = um::pager_memory(BLOCK, false).expect("a pager block");
     let buffer = um::keep_cpu_buffer(memory, len, VK_BUFFER_USAGE_TRANSFER_DST_BIT).unwrap();
     assert!(um::map_gpu_only_keep_cpu(memory, 0, BLOCK, at));
     for (queue, seed) in [(compute, 2), (graphics, 3), (compute, 4)] {

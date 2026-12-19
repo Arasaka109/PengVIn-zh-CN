@@ -56,6 +56,14 @@ fn main() {
             },
         ),
         (
+            "RGBA8 64KB_R_X",
+            TextureDesc {
+                format: 28,
+                swizzle: Swizzle::SW_64KB_R_X,
+                ..base
+            },
+        ),
+        (
             "RGBA8 linear",
             TextureDesc {
                 format: 28,

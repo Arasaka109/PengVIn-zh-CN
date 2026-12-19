@@ -226,7 +226,7 @@ pengvin_core::section! {
         #[help = "Overrides quality for built-in TAAU (0.5 to 1.0)."]
         pub render_scale: Option<RenderScale> = None,
         #[title = "Upscaler"]
-        #[help = "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install in Setup."]
+        #[help = "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from the DLL Manager."]
         pub upscaler: Upscaler = Upscaler::Title,
         #[title = "Upscaler quality"]
         #[help = "Lower is faster but blurrier."]
@@ -628,6 +628,9 @@ pengvin_core::section! {
         #[title = "Keyboard and mouse"]
         #[help = "Off leaves controllers only."]
         pub keyboard_mouse: bool = true,
+        #[title = "Keyboard input for mods"]
+        #[help = "Pass keys to the title when keyboard and mouse controls are off."]
+        pub keyboard_to_title: bool = false,
         #[title = "Control layout"]
         pub style: Style = Style::Rdr2,
         #[title = "Key bindings"]
@@ -644,6 +647,9 @@ pengvin_core::section! {
         #[title = "Aim sensitivity"]
         #[help = "Turn speed while aiming."]
         pub mouse_aim_sensitivity: Sensitivity = Sensitivity::default(),
+        #[title = "Mouse capture for mods"]
+        #[help = "Keep the pointer in the window when keyboard and mouse controls are off."]
+        pub mouse_capture: bool = false,
         #[help = "A DualSense's triggers resist and vibrate as the title asks: off, they stay free."]
         pub adaptive_triggers: bool = true,
         #[title = "Trigger strength"]
@@ -2328,9 +2334,11 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
         mute: s.audio.mute,
         speakers: s.audio.speakers,
         keyboard_mouse: s.input.keyboard_mouse,
+        keyboard_to_title: s.input.keyboard_to_title,
         background_gamepad: s.input.background_gamepad,
         mouse_sensitivity: s.input.mouse_sensitivity,
         mouse_aim_sensitivity: s.input.mouse_aim_sensitivity,
+        mouse_capture: s.input.mouse_capture,
         fly,
         fly_where: s.dev.fly_where,
         keys: pengvin_hle::settings::Keys {

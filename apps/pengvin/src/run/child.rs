@@ -247,9 +247,13 @@ fn supervise<H: Serialize>(
 ) -> Result<Option<Ran>, Failure> {
     let Prepared {
         mut command,
-        handoff,
+        files,
+        note,
         channel,
     } = spec.prepare()?;
+    if let Some(note) = note {
+        reporter.note(note);
+    }
     let (mut output, sink) = std::io::pipe().at("a pipe")?;
     command.stdout(sink.try_clone().at("a pipe")?).stderr(sink);
     let held = stop.is_none().then(Held::signals);
@@ -279,7 +283,7 @@ fn supervise<H: Serialize>(
     spawned(pid);
     drop(held);
     drop(command);
-    drop(handoff);
+    drop(files);
     let listened = channel.map(|(reader, writer)| {
         drop(writer);
         reader

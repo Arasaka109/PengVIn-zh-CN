@@ -1196,9 +1196,19 @@ wait
 }
 
 #[cfg(feature = "launcher")]
-pub(crate) fn services(config: Option<PathBuf>) -> pengvin_experiments::Services {
+/// `card` is the graphics card picked in the launcher, as Play gets it; None leaves the choice to the settings.
+/// Runs take turns on `cards`, moving to the next after each run; with none, the settings pick the card.
+pub(crate) fn services(config: Option<PathBuf>, cards: Vec<(u32, u32)>) -> pengvin_experiments::Services {
+    let turn = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let next = turn.clone();
     pengvin_experiments::Services {
-        profile: std::sync::Arc::new(move |profile| experiment_profile(config.as_deref(), profile)),
+        profile: std::sync::Arc::new(move |profile| {
+            let card = (!cards.is_empty()).then(|| cards[turn.load(std::sync::atomic::Ordering::Relaxed) % cards.len()]);
+            experiment_profile(config.as_deref(), profile, card)
+        }),
+        next_card: std::sync::Arc::new(move || {
+            next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
         validate: |config| {
             crate::settings::Settings::default()
                 .measurement(None, config, false)
@@ -1209,8 +1219,12 @@ pub(crate) fn services(config: Option<PathBuf>) -> pengvin_experiments::Services
     }
 }
 #[cfg(feature = "launcher")]
-fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::Result<pengvin_experiments::Profile> {
-    let resolved = crate::settings::resolve(config, profile.filter(|p| *p != "default"), &[Flag::without_mods()])
+fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option<(u32, u32)>) -> anyhow::Result<pengvin_experiments::Profile> {
+    let mut flags = vec![Flag::without_mods()];
+    if let Some(card) = card {
+        flags.extend(run::gpu_flags(card).map_err(|error| anyhow::anyhow!("{}", error.message()))?);
+    }
+    let resolved = crate::settings::resolve(config, profile.filter(|p| *p != "default"), &flags)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let settings = &resolved.settings;
     if let Some(why) = experiment_blocker(settings) {

@@ -87,12 +87,16 @@ fn a_click_during_the_opening_acts_and_ends_it() {
     ui.global::<App>().on_navigate(move |page| seen.borrow_mut().push(page));
     ui.show().expect("show");
 
-    // Layout first frame with motion still active so the opening has only begun when clicked.
     ui.invoke_play_intro();
     surface.frame();
-    let settings_x = tab_center_x(&ui, "Settings");
     assert!(!ui.get_intro_over(), "the opening plays");
+
+    let settings_x = tab_center_x(&ui, "Settings");
     click(&ui, settings_x, 32.0);
+
+    // The tab fades out for 220 ms before it opens.
+    surface.advance(std::time::Duration::from_millis(250));
+    surface.frame();
 
     assert_eq!(*opened.borrow(), vec![Page::Settings], "the tab must open on the first click");
     assert!(ui.get_intro_over(), "the click must end the opening");

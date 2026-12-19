@@ -247,8 +247,22 @@ impl Catalog {
         Ok(catalog)
     }
 
+    /// The first entry with the mod id `id`: the built-in catalog's when it lists one.
     pub fn get(&self, id: &str) -> Option<&CatalogMod> {
         self.mods.iter().find(|item| item.id == id)
+    }
+
+    /// The entry whose [`CatalogMod::key`] is `key`.
+    pub fn entry(&self, key: &str) -> Option<&CatalogMod> {
+        self.mods.iter().find(|item| item.key() == key)
+    }
+
+    /// The entry `item` gets its dependency `id` from: the one its own source lists, else the first.
+    pub fn dependency(&self, item: &CatalogMod, id: &str) -> Option<&CatalogMod> {
+        self.mods
+            .iter()
+            .find(|dep| dep.id == id && dep.origin_key == item.origin_key)
+            .or_else(|| self.get(id))
     }
 
     /// Populates each source-backed mod's `source_tree` from a map of `<path> -> <git tree OID>`.
@@ -336,6 +350,40 @@ impl CatalogMod {
         !self.path.is_empty()
     }
 
+    /// Tells this entry apart from another source's entry for the same mod: see [`entry_key`].
+    pub fn key(&self) -> String {
+        entry_key(&self.origin_key, &self.id)
+    }
+
+    /// Whether installing `other` gives the same package, with the same dependencies, as installing
+    /// this: the same mod, version, dependencies, source tree and build settings, prebuilt release,
+    /// and asset archives with their extract rules. A source mod whose tree is unknown never is.
+    fn same_build(&self, other: &Self) -> bool {
+        let source = if self.has_source() || other.has_source() {
+            !self.source_tree.is_empty()
+                && self.source_tree == other.source_tree
+                && self.path == other.path
+                && self.workspace == other.workspace
+                && self.cxx == other.cxx
+        } else {
+            true
+        };
+        let prebuilt = |item: &Self| item.prebuilt.as_ref().map(|p| p.sha256.to_ascii_lowercase());
+        let assets = |item: &Self| -> Vec<(String, Vec<AssetExtract>)> {
+            item.assets
+                .iter()
+                .map(|pack| (pack.archive.sha256.to_ascii_lowercase(), pack.extract.clone()))
+                .collect()
+        };
+        self.id == other.id
+            && self.version == other.version
+            && self.library == other.library
+            && self.requires == other.requires
+            && source
+            && prebuilt(self) == prebuilt(other)
+            && assets(self) == assets(other)
+    }
+
     fn asset_shas(&self) -> Vec<String> {
         self.assets.iter().map(|pack| pack.archive.sha256.to_ascii_lowercase()).collect()
     }
@@ -368,9 +416,9 @@ pub struct Origin {
     /// The added source's checkout folder holding its `catalog.json` or `mod.toml`.
     pub root: Option<PathBuf>,
     pub single_mod: bool,
-    /// How many of its mods are listed (duplicates of earlier sources are left out).
+    /// How many of its mods are listed.
     pub listed: usize,
-    /// Why it could not be read, or which of its mods were left out.
+    /// Why it could not be read.
     pub problem: String,
 }
 
@@ -408,23 +456,20 @@ impl CatalogSnapshot {
         self.origins.get(item.origin)
     }
 
-    /// Appends an added source's mods, leaving out ids an earlier source already lists.
+    /// Appends an added source's mods. A mod an earlier source also lists gets its own entry, so
+    /// another version of it can be installed from this source, unless it installs the same thing
+    /// as an entry already listed: a catalog branch lists every mod, most of them unchanged.
     pub fn merge(&mut self, mut origin: Origin, catalog: Catalog) {
         let index = self.origins.len();
         let key = origin.link.as_ref().map(SourceLink::key).unwrap_or_default();
-        let mut skipped = Vec::new();
         for mut item in catalog.mods {
-            if self.catalog.get(&item.id).is_some() {
-                skipped.push(item.id);
+            if self.catalog.mods.iter().any(|listed| listed.same_build(&item)) {
                 continue;
             }
             item.origin = index;
             item.origin_key.clone_from(&key);
             self.catalog.mods.push(item);
             origin.listed += 1;
-        }
-        if !skipped.is_empty() {
-            origin.problem = format!("Already listed elsewhere, left out: {}.", skipped.join(", "));
         }
         self.origins.push(origin);
     }
@@ -502,6 +547,8 @@ impl ModStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependentInfo {
+    /// Its [`CatalogMod::key`].
+    pub key: String,
     pub id: String,
     pub name: String,
     pub installed: bool,
@@ -515,6 +562,8 @@ pub struct InstallPlan {
     pub missing_deps: Vec<CatalogMod>,
     /// Every mod id (dependencies + target) that should be enabled once staging completes.
     pub enable_ids: Vec<String>,
+    /// The catalog entry ([`CatalogMod::key`]) each of `enable_ids` resolved to, in the same order.
+    pub enable_keys: Vec<String>,
 }
 
 fn is_safe_segment(value: &str) -> bool {
@@ -656,36 +705,53 @@ pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
     ModStatus::Installed { version: item.version.clone(), managed: false }
 }
 
-/// Scans `mods_root` once to build a cached status map for every mod in `catalog`.
+/// Scans `mods_root` once to build a cached status map for every entry in `catalog`, by
+/// [`CatalogMod::key`].
 pub fn scan_statuses(catalog: &Catalog, mods_root: &Path) -> HashMap<String, ModStatus> {
     catalog
         .mods
         .iter()
-        .map(|item| (item.id.clone(), status_of(item, mods_root)))
+        .map(|item| (item.key(), status_of(item, mods_root)))
         .collect()
 }
 
-/// Resolves the topological install plan for `target_id` using a pre-scanned status map (zero disk
-/// I/O — safe to call on UI filtering/rendering).
+/// Separates an added source's key from the mod id in [`entry_key`]. A control character, so no
+/// mod id ([`is_safe_segment`]) can hold it, whatever an added source's catalog names its mods.
+const KEY_SEPARATOR: char = '\u{1f}';
+
+/// The key of the catalog entry for mod `id` from the source `origin_key` ([`SourceLink::key`],
+/// empty for the built-in catalog): the id itself for the built-in catalog, else both joined.
+pub fn entry_key(origin_key: &str, id: &str) -> String {
+    if origin_key.is_empty() { id.to_owned() } else { format!("{origin_key}{KEY_SEPARATOR}{id}") }
+}
+
+/// The mod id of the catalog entry `key` ([`entry_key`]).
+pub fn key_id(key: &str) -> &str {
+    key.rsplit_once(KEY_SEPARATOR).map_or(key, |(_, id)| id)
+}
+
+/// Resolves the topological install plan for the entry `target` ([`CatalogMod::key`]) using a
+/// pre-scanned status map (zero disk I/O — safe to call on UI filtering/rendering). Each mod takes
+/// its dependencies from its own source when that source lists them, else from the first that does.
 pub fn resolve_install_plan_cached(
     catalog: &Catalog,
-    target_id: &str,
+    target: &str,
     statuses: &HashMap<String, ModStatus>,
 ) -> Result<InstallPlan> {
-    let by_id: HashMap<&str, &CatalogMod> = catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
-    ensure!(by_id.contains_key(target_id), "Mod {target_id:?} is not in the catalog.");
+    let target_item = catalog.entry(target).with_context(|| format!("Mod {target:?} is not in the catalog."))?;
 
     let mut visiting = Vec::new();
     let mut visited = HashSet::new();
     let mut ordered = Vec::new();
 
     fn visit<'a>(
-        id: &'a str,
-        by_id: &HashMap<&'a str, &'a CatalogMod>,
+        item: &'a CatalogMod,
+        catalog: &'a Catalog,
         visiting: &mut Vec<&'a str>,
         visited: &mut HashSet<&'a str>,
         ordered: &mut Vec<&'a CatalogMod>,
     ) -> Result<()> {
+        let id = item.id.as_str();
         if visited.contains(id) {
             return Ok(());
         }
@@ -694,13 +760,12 @@ pub fn resolve_install_plan_cached(
             chain.push(id);
             bail!("Circular mod dependency detected: {}", chain.join(" -> "));
         }
-        let item = by_id
-            .get(id)
-            .copied()
-            .with_context(|| format!("Missing required dependency {id:?} in catalog."))?;
         visiting.push(id);
         for dep in &item.requires {
-            visit(dep.as_str(), by_id, visiting, visited, ordered)?;
+            let dep = catalog
+                .dependency(item, dep)
+                .with_context(|| format!("Missing required dependency {dep:?} in catalog."))?;
+            visit(dep, catalog, visiting, visited, ordered)?;
         }
         visiting.pop();
         visited.insert(id);
@@ -708,16 +773,19 @@ pub fn resolve_install_plan_cached(
         Ok(())
     }
 
-    visit(target_id, &by_id, &mut visiting, &mut visited, &mut ordered)?;
+    visit(target_item, catalog, &mut visiting, &mut visited, &mut ordered)?;
 
     let mut build_order = Vec::new();
     let mut missing_deps = Vec::new();
     let mut enable_ids = Vec::with_capacity(ordered.len());
+    let mut enable_keys = Vec::with_capacity(ordered.len());
 
     for item in ordered {
+        let key = item.key();
         enable_ids.push(item.id.clone());
-        let is_target = item.id == target_id;
-        let status = statuses.get(&item.id).unwrap_or(&ModStatus::NotInstalled);
+        let is_target = key == target;
+        let status = statuses.get(&key).unwrap_or(&ModStatus::NotInstalled);
+        enable_keys.push(key);
         if is_target {
             build_order.push(item.clone());
         } else {
@@ -734,44 +802,58 @@ pub fn resolve_install_plan_cached(
         }
     }
 
-    Ok(InstallPlan { build_order, missing_deps, enable_ids })
+    Ok(InstallPlan { build_order, missing_deps, enable_ids, enable_keys })
 }
 
-/// Resolves the topological install plan for `target_id` against `mods_root` (dependencies first).
+/// Resolves the topological install plan for the entry `target` against `mods_root` (dependencies
+/// first).
 pub fn resolve_install_plan(
     catalog: &Catalog,
-    target_id: &str,
+    target: &str,
     mods_root: &Path,
 ) -> Result<InstallPlan> {
     let statuses = scan_statuses(catalog, mods_root);
-    resolve_install_plan_cached(catalog, target_id, &statuses)
+    resolve_install_plan_cached(catalog, target, &statuses)
 }
 
-/// Lists every catalog mod that requires `target_id` using a pre-scanned status map.
+/// Lists every mod that requires the mod of the entry `target`, once per mod id whichever sources
+/// list it, using a pre-scanned status map. A mod is installed in one folder whatever source it
+/// came from, so each dependent counts as installed when any entry of it is, and removing `target`
+/// would break it. Its `key` is the entry from `target`'s source when that source lists it.
 pub fn dependents_of_cached(
     catalog: &Catalog,
-    target_id: &str,
+    target: &str,
     statuses: &HashMap<String, ModStatus>,
 ) -> Vec<DependentInfo> {
-    catalog
-        .mods
-        .iter()
-        .filter(|item| item.requires.iter().any(|dep| dep == target_id))
-        .map(|item| DependentInfo {
-            id: item.id.clone(),
-            name: item.name.clone(),
-            installed: statuses
-                .get(&item.id)
-                .is_some_and(ModStatus::is_installed),
-        })
-        .collect()
+    let id = key_id(target);
+    let source = catalog.entry(target).map(|item| item.origin_key.as_str()).unwrap_or_default();
+    let mut found: Vec<DependentInfo> = Vec::new();
+    for item in catalog.mods.iter().filter(|item| item.requires.iter().any(|dep| dep == id)) {
+        let installed = statuses.get(&item.key()).is_some_and(ModStatus::is_installed);
+        match found.iter_mut().find(|info| info.id == item.id) {
+            Some(info) => {
+                info.installed |= installed;
+                if item.origin_key == source {
+                    info.key = item.key();
+                    info.name.clone_from(&item.name);
+                }
+            }
+            None => found.push(DependentInfo {
+                key: item.key(),
+                id: item.id.clone(),
+                name: item.name.clone(),
+                installed,
+            }),
+        }
+    }
+    found
 }
 
-/// Lists every catalog mod that requires `target_id`, along with whether it is installed.
+/// Lists every mod that requires the mod of the entry `target`, along with whether it is installed.
 #[cfg(test)]
-pub fn dependents_of(catalog: &Catalog, target_id: &str, mods_root: &Path) -> Vec<DependentInfo> {
+pub fn dependents_of(catalog: &Catalog, target: &str, mods_root: &Path) -> Vec<DependentInfo> {
     let statuses = scan_statuses(catalog, mods_root);
-    dependents_of_cached(catalog, target_id, &statuses)
+    dependents_of_cached(catalog, target, &statuses)
 }
 
 /// Fetches the live catalog from `source`.
@@ -2113,12 +2195,12 @@ fn select_prebuilt(item: &CatalogMod, mode: InstallMode) -> Option<&PrebuiltRele
 /// when available and preferred, or building locally from the `mods` branch source.
 pub fn install_mod(
     snapshot: &CatalogSnapshot,
-    target_id: &str,
+    target: &str,
     mods_root: &Path,
     mode: InstallMode,
     mut on_progress: impl FnMut(String),
 ) -> Result<Vec<String>> {
-    let plan = resolve_install_plan(&snapshot.catalog, target_id, mods_root)?;
+    let plan = resolve_install_plan(&snapshot.catalog, target, mods_root)?;
     for item in &plan.build_order {
         check_install_ownership(mods_root, item)?;
     }
@@ -2224,41 +2306,44 @@ pub fn install_mod(
     Ok(installed_names)
 }
 
-/// Installs the catalog's `target_id` over the one in `mods_root`, the way that one was installed
+/// Installs the catalog entry `target` over the one in `mods_root`, the way that one was installed
 /// (from its release or its source), with whatever it needs. Its data stays. Switched off, it
 /// stays off, and so does each mod it needs that was there switched off; switched on, it and what
 /// it needs are on, as after an install. One that fails to install leaves the installed one as it was.
 /// Like an install, it refuses a folder Browse did not install.
 pub fn update_mod(
     snapshot: &CatalogSnapshot,
-    target_id: &str,
+    target: &str,
     mods_root: &Path,
     on_progress: impl FnMut(String),
 ) -> Result<Vec<String>> {
-    let mode = match read_record(mods_root, target_id).map(|record| record.method) {
+    let mode = match read_record(mods_root, key_id(target)).map(|record| record.method) {
         Some(InstallMethod::Source) => InstallMode::SourceOnly,
         _ => InstallMode::PrebuiltPreferred,
     };
-    let kept_off = kept_off(&snapshot.catalog, target_id, mods_root)?;
-    let names = install_mod(snapshot, target_id, mods_root, mode, on_progress)?;
+    let kept_off = kept_off(&snapshot.catalog, target, mods_root)?;
+    let names = install_mod(snapshot, target, mods_root, mode, on_progress)?;
     for id in kept_off {
         pengvin_loader::mods::save_enabled_override(mods_root, &id, false).with_context(|| format!("switching {id} off"))?;
     }
     Ok(names)
 }
 
-/// The mods [`update_mod`] leaves switched off after installing `target_id` in `mods_root`: with
-/// it switched off, it and each mod it needs that is there switched off.
-fn kept_off(catalog: &Catalog, target_id: &str, mods_root: &Path) -> Result<Vec<String>> {
+/// The mods [`update_mod`] leaves switched off after installing the entry `target` in `mods_root`:
+/// with it switched off, it and each mod it needs that is there switched off.
+fn kept_off(catalog: &Catalog, target: &str, mods_root: &Path) -> Result<Vec<String>> {
     let switched_on = |id: &str| pengvin_loader::mods::switched_on(mods_root, id);
-    if switched_on(target_id) {
+    if switched_on(key_id(target)) {
         return Ok(Vec::new());
     }
     let statuses = scan_statuses(catalog, mods_root);
-    Ok(resolve_install_plan_cached(catalog, target_id, &statuses)?
+    let plan = resolve_install_plan_cached(catalog, target, &statuses)?;
+    Ok(plan
         .enable_ids
         .into_iter()
-        .filter(|id| statuses.get(id).is_some_and(ModStatus::is_installed) && !switched_on(id))
+        .zip(plan.enable_keys)
+        .filter(|(id, key)| statuses.get(key).is_some_and(ModStatus::is_installed) && !switched_on(id))
+        .map(|(id, _)| id)
         .collect())
 }
 
@@ -2489,6 +2574,124 @@ mod tests {
     }
 
     #[test]
+    fn another_source_lists_its_own_version_of_a_mod_the_catalog_has() {
+        let link = SourceLink::parse(&format!("https://{}/{GTAHUB_REPOSITORY}/src/branch/vise-update", sources::GTAHUB_HOST))
+            .unwrap();
+        let branch = Catalog::parse(
+            r#"{"schema": 1, "mods": [
+                {"id": "vise", "name": "VISE", "version": "1.1.0", "library": "libvise.so", "path": "vise",
+                 "source_tree": "3333333333333333333333333333333333333333"},
+                {"id": "palmshift", "name": "Palmshift", "version": "0.2.0", "library": "libpalmshift.so",
+                 "path": "palmshift", "requires": ["vise"]},
+                {"id": "community-addon", "name": "Community Addon", "version": "0.2.0",
+                 "library": "libcommunity_addon.so", "requires": ["palmshift"],
+                 "prebuilt": {"url": "https://github.com/CommunityDev/community-addon/releases/download/v0.2.0/libcommunity_addon.so",
+                              "sha256": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}}
+            ]}"#,
+        )
+        .unwrap();
+        let mut snapshot = CatalogSnapshot::builtin(SourceKind::GtaHub, "a".repeat(40), sample_catalog());
+        snapshot.merge(
+            Origin {
+                label: link.label(),
+                link: Some(link.clone()),
+                commit: "b".repeat(40),
+                root: None,
+                single_mod: false,
+                listed: 0,
+                problem: String::new(),
+            },
+            branch,
+        );
+        let catalog = &snapshot.catalog;
+        let on_branch = |id: &str| entry_key(&link.key(), id);
+        // The branch's unchanged copy of Community Addon installs the same release: left out.
+        let keys: Vec<String> = catalog.mods.iter().map(CatalogMod::key).collect();
+        assert_eq!(keys, ["vise", "palmshift", "community-addon", &on_branch("vise"), &on_branch("palmshift")]);
+        assert_eq!((snapshot.origins[1].listed, snapshot.origins[1].problem.as_str()), (2, ""));
+        assert_eq!(key_id(&on_branch("vise")), "vise");
+        assert_eq!(catalog.entry(&on_branch("vise")).unwrap().version, "1.1.0");
+
+        // Each entry takes its dependencies from its own source, else from the first that lists them.
+        let tmp = tempfile::tempdir().unwrap();
+        let order = |target: &str| -> Vec<String> {
+            resolve_install_plan(catalog, target, tmp.path()).unwrap().build_order.iter().map(CatalogMod::key).collect()
+        };
+        assert_eq!(order(&on_branch("palmshift")), [on_branch("vise"), on_branch("palmshift")]);
+        assert_eq!(order("palmshift"), ["vise", "palmshift"]);
+        assert_eq!(order("community-addon"), ["vise", "palmshift", "community-addon"]);
+
+        // VISE installed from the catalog: the branch's VISE may only be removed, and the branch's
+        // Palmshift keeps the installed VISE instead of replacing it.
+        let builtin_vise = catalog.get("vise").unwrap();
+        fake_install(tmp.path(), builtin_vise, &builtin_vise.source_tree, "1.0.0");
+        let statuses = scan_statuses(catalog, tmp.path());
+        assert!(matches!(statuses["vise"], ModStatus::Installed { .. }));
+        assert_eq!(statuses[&on_branch("vise")], ModStatus::OtherSource { version: "1.0.0".into() });
+        assert_eq!(order(&on_branch("palmshift")), [on_branch("palmshift")]);
+        assert!(check_install_ownership(tmp.path(), catalog.entry(&on_branch("vise")).unwrap()).is_err());
+        assert!(check_install_ownership(tmp.path(), builtin_vise).is_ok());
+
+        // VISE installed from the branch: only the branch's entry offers its update.
+        let record = tmp.path().join("vise").join(RECORD_FILE);
+        let mut installed: InstalledRecord = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+        installed.origin = link.key();
+        fs::write(&record, serde_json::to_string(&installed).unwrap()).unwrap();
+        let statuses = scan_statuses(catalog, tmp.path());
+        assert_eq!(statuses["vise"], ModStatus::OtherSource { version: "1.0.0".into() });
+        assert_eq!(
+            statuses[&on_branch("vise")],
+            ModStatus::UpdateAvailable { installed_version: "1.0.0".into(), latest_version: "1.1.0".into() }
+        );
+
+        // Palmshift needs VISE whichever source either comes from: one dependent per mod, picked
+        // from the same source as the VISE asked about.
+        let dependents = |target: &str| -> Vec<(String, String)> {
+            dependents_of(catalog, target, tmp.path()).into_iter().map(|info| (info.key, info.id)).collect()
+        };
+        assert_eq!(dependents("vise"), [("palmshift".to_owned(), "palmshift".to_owned())]);
+        assert_eq!(dependents(&on_branch("vise")), [(on_branch("palmshift"), "palmshift".to_owned())]);
+    }
+
+    #[test]
+    fn a_copy_is_left_out_only_when_it_installs_the_same_package() {
+        let sha = "c".repeat(64);
+        let entry = |extra: &str, to: &str| {
+            format!(
+                r#"{{"schema": 1, "mods": [{{"id": "garage", "name": "Garage", "version": "1.0.0",
+                    "library": "libgarage.so", "path": "garage", "source_tree": "{tree}", "requires": ["vise"],
+                    "assets": [{{"url": "https://example.com/garage.tar.gz", "sha256": "{sha}",
+                                 "extract": [{{"from": "cars", "to": "{to}"}}]}}] {extra}}},
+                   {{"id": "vise", "name": "VISE", "library": "libvise.so", "path": "vise"}}]}}"#,
+                tree = "4".repeat(40)
+            )
+        };
+        let link = SourceLink::parse("https://github.com/me/garage").unwrap();
+        let cases = [
+            ("identical", entry("", "cars"), false),
+            ("dependencies", entry(r#", "requires": []"#, "cars").replace(r#""requires": ["vise"],"#, ""), true),
+            ("workspace build", entry(r#", "workspace": true"#, "cars"), true),
+            ("C++ build", entry(r#", "cxx": true"#, "cars"), true),
+            ("asset extract rule", entry("", "vehicles"), true),
+        ];
+        for (name, branch, listed) in cases {
+            let mut snapshot = CatalogSnapshot::builtin(SourceKind::GtaHub, String::new(), Catalog::parse(&entry("", "cars")).unwrap());
+            let origin = Origin {
+                label: link.label(),
+                link: Some(link.clone()),
+                commit: String::new(),
+                root: None,
+                single_mod: false,
+                listed: 0,
+                problem: String::new(),
+            };
+            snapshot.merge(origin, Catalog::parse(&branch).unwrap());
+            let garage = entry_key(&link.key(), "garage");
+            assert_eq!(snapshot.catalog.entry(&garage).is_some(), listed, "{name}");
+        }
+    }
+
+    #[test]
     fn detects_dependency_cycles_and_unknown_deps() {
         let cyclic = r#"{
             "schema_version": 1,
@@ -2538,7 +2741,7 @@ mod tests {
 
         fake_install(tmp.path(), palmshift, &palmshift.source_tree, "0.1.1");
         let deps = dependents_of(&catalog, "vise", tmp.path());
-        assert_eq!(deps, vec![DependentInfo { id: "palmshift".into(), name: "Palmshift".into(), installed: true }]);
+        assert_eq!(deps, vec![DependentInfo { key: "palmshift".into(), id: "palmshift".into(), name: "Palmshift".into(), installed: true }]);
     }
 
     #[test]

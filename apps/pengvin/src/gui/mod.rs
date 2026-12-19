@@ -1,6 +1,7 @@
 pub mod ask;
 mod bindings;
 mod captures;
+mod controls;
 mod benchmark;
 mod details;
 mod experiments;
@@ -18,6 +19,7 @@ pub(crate) mod shaders;
 mod space;
 mod updates;
 mod view;
+mod welcome;
 
 use std::cell::RefCell;
 use std::os::unix::process::CommandExt;
@@ -31,7 +33,7 @@ use pengvin_core::config::Source;
 use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
-    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, Component, FrameBand, Ink, LogItem, Page, RunFact,
+    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, Page, RunFact,
     RunScene, RunStat, SettingItem, StepState, Theme,
 };
 
@@ -90,6 +92,8 @@ enum Done {
 }
 
 struct State {
+    /// The graphics card warning closed for this session only.
+    card_hidden: Option<String>,
     /// The config file the window reads and writes; None is the usual one.
     config: Option<PathBuf>,
     profile: Option<String>,
@@ -100,11 +104,19 @@ struct State {
     job_id: u64,
     /// The monitors plugged in, each with its refresh rate in Hz.
     monitors: Vec<(String, Option<u32>)>,
+    /// Each monitor's size in pixels, in the order of `monitors`.
+    monitor_sizes: Vec<Option<(u32, u32)>>,
+    /// The first run's picks, held until Finish.
+    welcome: Option<welcome::Welcome>,
+    /// True only on the very first startup; false after `welcome_if_new()` runs once (or is skipped).
+    first_run: bool,
     /// Friendly EDID display names keyed by connector port (`DP-1` -> `AW3423DWF`).
     monitor_names: std::collections::HashMap<String, String>,
     /// Quick-settings edits buffered in memory until 5 seconds after the last click (or launch/exit).
     pending_quick: Vec<(&'static str, Option<toml::Value>)>,
     quick_write_token: u64,
+    /// Counts settings writes, so a burst of them reads the file back once, after the last.
+    settle_token: u64,
     history_loading: bool,
     history_pending: bool,
     benchmark_report: Option<&'static str>,
@@ -118,6 +130,8 @@ struct State {
     query: String,
     /// The layer (the file or a profile) whose rows the Settings model holds.
     listed: Option<Source>,
+    /// Incremented on write error so SettingRow clears its flipped/pick state.
+    settings_reset: u64,
     files: Vec<logs::File>,
     opened: Opened,
     log_search: Arc<AtomicBool>,
@@ -134,6 +148,10 @@ struct State {
     confirming: Option<(Option<String>, Vec<(&'static str, toml::Value)>)>,
     achievements_filter: i32,
     revealed_achievements: std::collections::HashSet<String>,
+    /// Achievement icons by file, decoded once off the window's thread; None for a file that would not decode.
+    achievement_icons: std::collections::HashMap<String, Option<slint::Image>>,
+    /// Icons are being decoded: the list fills in as they arrive.
+    icons_loading: bool,
     /// The next Play leaves `title.mods` unset for that run only (Play without mods).
     without_mods: bool,
     space: space::Space,
@@ -169,6 +187,28 @@ thread_local! {
 
 /// A card as the picker names it: the model without its maker or driver. An integrated card's Vulkan name is often
 /// the processor's, so it takes the PCI database's name for it instead ("Radeon 610M"), else "Integrated graphics".
+
+/// Updates the rows in place: a row whose key stays keeps its element, others are dropped or inserted where they
+/// belong.
+fn patch_rows(model: &VecModel<SettingItem>, items: Vec<SettingItem>) {
+    let keys: std::collections::HashSet<slint::SharedString> = items.iter().map(|item| item.key.clone()).collect();
+    let mut row = 0;
+    for item in items {
+        while model.row_data(row).is_some_and(|old| !keys.contains(&old.key)) {
+            model.remove(row);
+        }
+        if model.row_data(row).is_some_and(|old| old.key == item.key) {
+            model.set_row_data(row, item);
+        } else {
+            model.insert(row, item);
+        }
+        row += 1;
+    }
+    while model.row_count() > row {
+        model.remove(row);
+    }
+}
+
 fn gpu_label(card: &Adapter, pci_ids: Option<&str>) -> String {
     if card.integrated {
         return pci_ids
@@ -191,6 +231,36 @@ fn pci_name(ids: &str, vendor: u32, device: u32) -> Option<String> {
     let name = line[device.len()..].trim();
     let name = name.split_once('[').and_then(|(_, rest)| rest.split_once(']')).map_or(name, |(inside, _)| inside);
     Some(name.to_owned()).filter(|name| !name.is_empty())
+}
+
+/// Decodes achievement icons on a thread, a batch at a time, so the window opens at once and the icons fill in.
+fn load_icons(paths: Vec<String>) {
+    std::thread::spawn(move || {
+        for batch in paths.chunks(12) {
+            let decoded: Vec<(String, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>)> = batch
+                .iter()
+                .map(|path| {
+                    let pixels = image::open(path).ok().map(|img| {
+                        let img = img.thumbnail(128, 128).into_rgba8();
+                        slint::SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height())
+                    });
+                    (path.clone(), pixels)
+                })
+                .collect();
+            post(move |app| {
+                app.state
+                    .borrow_mut()
+                    .achievement_icons
+                    .extend(decoded.into_iter().map(|(path, pixels)| (path, pixels.map(slint::Image::from_rgba8))));
+                app.fill_achievements();
+            });
+        }
+        // Icons the list gained while these loaded start loading now.
+        post(|app| {
+            app.state.borrow_mut().icons_loading = false;
+            app.fill_achievements();
+        });
+    });
 }
 
 fn post(work: impl FnOnce(&App) + Send + 'static) {
@@ -263,15 +333,17 @@ impl App {
     /// plugged in at the start twice, and keeps one of the two after the monitor is unplugged.
     fn read_monitors(&self) {
         let _ = slint::winit_030::invoke_from_active_event_loop(|event_loop| {
-            let monitors = event_loop
+            let (monitors, sizes): (Vec<_>, Vec<_>) = event_loop
                 .available_monitors()
                 .filter_map(|monitor| {
                     let name = monitor.name().filter(|name| !name.is_empty())?;
                     let hz = monitor.refresh_rate_millihertz().map(|mhz| (mhz + 500) / 1000).filter(|&hz| hz > 0);
-                    Some((name, hz))
+                    let size = monitor.size();
+                    Some(((name, hz), Some((size.width, size.height)).filter(|&(width, height)| width > 0 && height > 0)))
                 })
-                .collect();
+                .unzip();
             if let Some(app) = APP.with(|app| app.borrow().clone()) {
+                app.state.borrow_mut().monitor_sizes = sizes;
                 app.show_monitors(monitors, pengvin_linux::drm::connector_display_names);
             }
         });
@@ -283,6 +355,10 @@ impl App {
         names: impl FnOnce() -> std::collections::HashMap<String, String>,
     ) {
         if self.state.borrow().monitors == monitors {
+            // Still refresh welcome if it's active, since monitor list affects its resolution options.
+            if self.state.borrow().welcome.is_some() {
+                self.fill_welcome();
+            }
             return;
         }
         let names = names();
@@ -293,6 +369,9 @@ impl App {
         }
         self.fill_quick_monitors();
         self.fill_settings();
+        if self.state.borrow().welcome.is_some() {
+            self.fill_welcome();
+        }
     }
 
     fn monitor_labels(monitors: &[(String, Option<u32>)], names: &std::collections::HashMap<String, String>) -> Vec<String> {
@@ -365,10 +444,20 @@ impl App {
         self.fill();
         self.fill_mods(None);
         self.show_draft();
+        self.welcome_if_new();
     }
 
     fn fill(&self) {
         let app = self.app();
+        // The notice and Requirements judge the card Play will use, which Home's picker can change from the one the
+        // settings name.
+        let picked = { let state = self.state.borrow(); state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)) };
+        if let Some(card) = picked {
+            let bus = crate::run::bus::Bus::chosen(&crate::run::driver::gpus(), Some(card));
+            if let Some(loaded) = self.state.borrow_mut().snapshot.as_mut().and_then(|snapshot| snapshot.loaded.as_mut().ok()) {
+                loaded.bus = bus;
+            }
+        }
         {
             let state = self.state.borrow();
             let Some(snapshot) = &state.snapshot else { return };
@@ -407,7 +496,11 @@ impl App {
             app.set_console_mode(if is_series_s { 0 } else { 1 });
             app.set_headline(s(view::headline(snapshot)));
             let (warning, fix) = view::card_warning(snapshot);
-            let shown = state.preferences.card_dismissed() != Some(warning.as_str());
+            let (link, cause, plenty) = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.bus.as_ref()).map(view::card_lanes).unwrap_or_default();
+            app.set_card_link(s(link));
+            app.set_card_cause(s(cause));
+            app.set_card_plenty(plenty);
+            let shown = state.preferences.card_dismissed() != Some(warning.as_str()) && state.card_hidden.as_deref() != Some(warning.as_str());
             app.set_card_warning(if shown { warning } else { s("") });
             app.set_card_fix(fix);
             app.set_caption(s(view::caption(snapshot)));
@@ -490,7 +583,7 @@ impl App {
             let (has_icon, icon) = a
                 .icon
                 .as_deref()
-                .and_then(|p| slint::Image::load_from_path(Path::new(p)).ok())
+                .and_then(|p| state.achievement_icons.get(p).cloned().flatten())
                 .map_or_else(|| (false, slint::Image::default()), |img| (true, img));
             let revealed = state.revealed_achievements.contains(&a.id);
             let item = pengvin_gui::AchievementItem {
@@ -533,6 +626,16 @@ impl App {
         app.set_unlocked_achievements(view::model(unlocked_rows));
         app.set_locked_achievements(view::model(locked_rows));
         app.set_hidden_achievements(view::model(hidden_rows));
+        let missing: Vec<String> = items
+            .iter()
+            .filter_map(|a| a.icon.clone())
+            .filter(|path| !state.achievement_icons.contains_key(path))
+            .collect();
+        drop(state);
+        if !missing.is_empty() && !self.state.borrow().icons_loading {
+            self.state.borrow_mut().icons_loading = true;
+            load_icons(missing);
+        }
     }
 
     fn fill_steps(&self) {
@@ -681,17 +784,24 @@ impl App {
         // The same rows of the same layer change in place, so a row being edited keeps its place and focus. Rows of
         // another layer are new rows: a value typed for one profile and not applied goes with that profile's rows
         // instead of staying in an editor that would write it to the next one.
-        let same = state.listed.as_ref() == Some(&own)
-            && items.len() == self.settings.row_count()
-            && items.iter().zip(self.settings.iter()).all(|(new, old)| new.key == old.key);
-        if same {
-            for (row, item) in items.into_iter().enumerate() {
-                self.settings.set_row_data(row, item);
-            }
+        // A switch that shows or hides another row only adds or drops that row, so the page around it stays put.
+        if state.listed.as_ref() == Some(&own) {
+            patch_rows(&self.settings, items);
         } else {
             self.settings.set_vec(items);
         }
+        app.set_group_index(groups.iter().position(|name| *name == group).and_then(|at| i32::try_from(at).ok()).unwrap_or(-1));
+        // The title's own groups come first; the developer ones after them have a section of their own.
+        app.set_title_groups(i32::try_from(groups.iter().filter(|name| crate::settings::layout::GROUPS.contains(name)).count()).unwrap_or(0));
         app.set_groups(strings(groups));
+        if app.get_controls().row_count() == 0 {
+            app.set_controls(view::model(controls::layouts()));
+        }
+        if let Ok(keys) = snapshot.loaded.as_ref().map_err(|_| String::new()).and_then(|loaded| bindings::key_binds(&loaded.resolved.settings.input.key_binds)) {
+            let actions = controls::actions(&keys, &bindings::COMMON);
+            app.set_key_caps(view::model(controls::keycaps(&keys, bindings::KEYS, &actions, bindings::readable)));
+            app.set_key_actions(strings(std::iter::once("None".to_owned()).chain(actions.iter().map(|a| bindings::readable(a)))));
+        }
         app.set_group(s(&group));
         app.set_show_diagnostics(state.diagnostics);
         app.set_settings_query(s(&state.query));
@@ -860,6 +970,16 @@ impl App {
     fn show_history(&self, rows: Vec<benchmark::Row>) {
         let app = self.app();
         let dir = benchmark::folder();
+        let summary = benchmark::summary(&rows);
+        app.set_benchmark_summary(summary.map_or_else(BenchmarkSummary::default, |((fps, low, when, setup), (best, best_when))| BenchmarkSummary {
+            shown: true,
+            fps: s(format!("{fps:.1}")),
+            low: s(low.map_or_else(String::new, |low| format!("{low:.1}"))),
+            when: s(when),
+            setup: s(setup),
+            best: s(format!("{best:.1}")),
+            best_when: s(best_when),
+        }));
         let runs = rows.into_iter().map(|row| BenchmarkRunItem {
             id: s(row.id),
             name: s(row.name),
@@ -1424,9 +1544,31 @@ impl App {
     }
 
     fn window_event(&self, event: &winit::event::WindowEvent) {
+        if matches!(event, winit::event::WindowEvent::Resized(_) | winit::event::WindowEvent::Moved(_)) {
+            self.app().set_window_maximized(self.ui.window().is_maximized() || self.ui.window().is_fullscreen());
+            // A maximize from the compositor (a drag to the top, a shortcut) can settle after its resize: look again.
+            let weak = self.ui.as_weak();
+            slint::Timer::single_shot(std::time::Duration::from_millis(150), move || {
+                if let Some(ui) = weak.upgrade() {
+                    let window = ui.window();
+                    ui.global::<Ui>().set_window_maximized(window.is_maximized() || window.is_fullscreen());
+                }
+            });
+        }
         if matches!(event, winit::event::WindowEvent::Focused(true)) && self.state.borrow().pending_quick.is_empty() {
             self.refresh();
         }
+    }
+
+    /// The `title.console` value the settings spell `wanted` with.
+    fn console_value(snapshot: &Snapshot, wanted: &str) -> Option<toml::Value> {
+        snapshot.entry("title.console").and_then(|entry| match &entry.shape {
+            pengvin_core::config::Shape::Choice { options, .. } => options
+                .iter()
+                .find(|option| option.value.as_str().is_some_and(|v| v.eq_ignore_ascii_case(wanted)))
+                .map(|option| option.value.clone()),
+            _ => None,
+        })
     }
 
     fn queue_quick_write(self: &Rc<Self>, key: &'static str, value: Option<toml::Value>) {
@@ -1480,6 +1622,9 @@ impl App {
         let (file, profile) = {
             let state = self.state.borrow();
             let Some(snapshot) = state.snapshot.as_ref().filter(|s| state.activity == Activity::Idle && s.profile == state.profile) else {
+                drop(state);
+                // No write occurred: bump settings_reset so SettingRow clears its optimistic state.
+                self.bump_settings_reset();
                 return;
             };
             (snapshot.file(), snapshot.profile.clone())
@@ -1508,6 +1653,8 @@ impl App {
             }) else {
                 drop(state);
                 self.app().set_message(s("Preset not applied. Reopen the profile and try again."));
+                // No write occurred: bump settings_reset so SettingRow clears its optimistic state.
+                self.bump_settings_reset();
                 return;
             };
             snapshot.file()
@@ -1533,6 +1680,18 @@ impl App {
     fn cancel_confirm(&self) {
         self.state.borrow_mut().confirming = None;
         self.app().set_confirm(s(""));
+        // Bump settings_reset so SettingRow clears its flipped/pick state (no write occurred).
+        self.bump_settings_reset();
+    }
+
+    /// Bump the settings_reset counter so SettingRow clears its optimistic flipped/pick state.
+    fn bump_settings_reset(&self) {
+        let reset = {
+            let mut state = self.state.borrow_mut();
+            state.settings_reset += 1;
+            state.settings_reset
+        };
+        self.app().set_settings_reset(reset as i32);
     }
 
     fn reset_group(&self) {
@@ -1551,10 +1710,27 @@ impl App {
         match result {
             Ok(()) => {
                 self.app().set_message(s(""));
-                self.refresh_experiments();
+                // Refresh the snapshot immediately so the UI reflects the write. Debounce only the experiments
+                // check (which restarts the hardware probe) to avoid stuttering.
                 self.refresh();
+                let token = {
+                    let mut state = self.state.borrow_mut();
+                    state.settle_token += 1;
+                    state.settle_token
+                };
+                slint::Timer::single_shot(std::time::Duration::from_secs(3), move || {
+                    if let Some(app) = APP.with(|app| app.borrow().clone()) && app.state.borrow().settle_token == token {
+                        app.refresh_experiments();
+                    }
+                });
             }
-            Err(failure) => self.app().set_message(s(failure.message())),
+            Err(failure) => {
+                self.app().set_message(s(failure.message()));
+                // The write failed, so the file is unchanged. Re-read to reset any flipped/pick in the UI
+                // to the actual saved values, and bump settings_reset so SettingRow clears its flipped/pick.
+                self.refresh();
+                self.bump_settings_reset();
+            }
         }
     }
 
@@ -1688,6 +1864,7 @@ impl App {
         }
         let app = self.app();
         app.set_focus_key(s(key));
+        app.set_settings_section(0);
         app.set_page(Page::Settings);
         self.fill_settings();
     }
@@ -1699,9 +1876,14 @@ impl App {
         state.gpu = last.and_then(|ids| gpus.iter().position(|card| (card.vendor, card.device) == ids)).unwrap_or(0);
         let app = self.app();
         let pci_ids = std::fs::read_to_string("/usr/share/hwdata/pci.ids").or_else(|_| std::fs::read_to_string("/usr/share/misc/pci.ids")).ok();
-        app.set_gpus(strings(gpus.iter().map(|card| gpu_label(card, pci_ids.as_deref()))));
+        let labels: Vec<String> = gpus.iter().map(|card| gpu_label(card, pci_ids.as_deref())).collect();
+        app.set_gpus(strings(labels.iter().cloned()));
         app.set_gpu(i32::try_from(state.gpu).unwrap_or(0));
         state.gpus = gpus;
+        drop(state);
+        self.show_lab_cards(&labels);
+        self.follow_picked_card();
+        self.fill();
     }
 
     fn remember_profile(&self) {
@@ -1874,6 +2056,7 @@ impl App {
         });
         self.wire_bindings();
         self.wire_transfer();
+        self.wire_welcome();
         self.wire_mods();
         self.wire_privacy();
         self.wire_reports();
@@ -1929,6 +2112,10 @@ impl App {
             let mut state = me.state.borrow_mut();
             state.gpu = usize::try_from(index).unwrap_or(0).min(state.gpus.len().saturating_sub(1));
             me.app().set_gpu(i32::try_from(state.gpu).unwrap_or(0));
+            drop(state);
+            me.follow_picked_card();
+            // The card notice reads the picked card's lanes.
+            me.fill();
         });
         let me = self.clone();
         app.on_select_monitor(move |index| {
@@ -1949,17 +2136,7 @@ impl App {
             }
             me.app().set_console_mode(index);
             let wanted = if index == 0 { "series-s" } else { "series-x" };
-            let value = {
-                let state = me.state.borrow();
-                let entry = state.snapshot.as_ref().and_then(|snapshot| snapshot.entry("title.console"));
-                entry.and_then(|entry| match &entry.shape {
-                    pengvin_core::config::Shape::Choice { options, .. } => options
-                        .iter()
-                        .find(|option| option.value.as_str().is_some_and(|v| v.eq_ignore_ascii_case(wanted)))
-                        .map(|option| option.value.clone()),
-                    _ => None,
-                })
-            };
+            let value = me.state.borrow().snapshot.as_ref().and_then(|snapshot| Self::console_value(snapshot, wanted));
             if let Some(value) = value {
                 me.queue_quick_write("title.console", Some(value));
             }
@@ -1989,6 +2166,12 @@ impl App {
             open(FLUXER_URL);
             let saved = me.state.borrow_mut().preferences.dismiss_fluxer();
             me.preference_saved(saved);
+        });
+        let me = self.clone();
+        app.on_hide_card_warning(move || {
+            let warning = me.app().get_card_warning();
+            me.app().set_card_warning(s(""));
+            me.state.borrow_mut().card_hidden = Some(warning.to_string());
         });
         let me = self.clone();
         app.on_dismiss_card_warning(move || {
@@ -2108,15 +2291,24 @@ impl App {
         let me = self.clone();
         app.on_choose_game(move || me.pick("game", "Choose title folder"));
         let me = self.clone();
-        app.on_add_to_steam(move |title| {
+        app.on_add_to_steam(move |title, chosen| {
             if !me.app().get_free() || me.app().get_adding_to_steam() {
                 return;
             }
             let (config, profile, game) = {
                 let state = me.state.borrow();
+                // A profile picked from the list: the first is the default one, the rest the named ones in order.
+                let profile = match usize::try_from(chosen) {
+                    Err(_) => state.profile.clone(),
+                    Ok(0) => None,
+                    Ok(at) => match state.snapshot.as_ref().and_then(|snapshot| snapshot.profiles().get(at - 1).cloned()) {
+                        Some(name) => Some(name),
+                        None => return,
+                    },
+                };
                 let game = state.snapshot.as_ref().and_then(|snap| snap.loaded.as_ref().ok())
                     .and_then(|loaded| loaded.resolved.settings.game.as_deref()).map(Path::to_path_buf);
-                (state.config.clone().unwrap_or_else(pengvin_core::paths::config_file), state.profile.clone(), game)
+                (state.config.clone().unwrap_or_else(pengvin_core::paths::config_file), profile, game)
             };
             me.app().set_adding_to_steam(true);
             std::thread::spawn(move || {
@@ -2135,15 +2327,15 @@ impl App {
         let me = self.clone();
         app.on_choose_path(move |key| me.pick(&key, &key));
         let me = self.clone();
-        app.on_set_switch(move |key, on| me.write(&key, Some(&toml::Value::Boolean(on))));
+        app.on_set_switch(move |key, on| me.write(&key.to_string(), Some(&toml::Value::Boolean(on))));
         let me = self.clone();
-        app.on_set_text(move |key, raw| me.set_text(&key, &raw));
+        app.on_set_text(move |key, raw| me.set_text(&key.to_string(), &raw));
         let me = self.clone();
-        app.on_set_number(move |key, value| me.set_text(&key, &((f64::from(value) * 1e4).round() / 1e4).to_string()));
+        app.on_set_number(move |key, value| me.set_text(&key.to_string(), &((f64::from(value) * 1e4).round() / 1e4).to_string()));
         let me = self.clone();
-        app.on_choose(move |key, index| me.choose(&key, usize::try_from(index).unwrap_or(usize::MAX)));
+        app.on_choose(move |key, index| me.choose(&key.to_string(), usize::try_from(index).unwrap_or(usize::MAX)));
         let me = self.clone();
-        app.on_clear(move |key| me.write(&key, None));
+        app.on_clear(move |key| me.write(&key.to_string(), None));
         let me = self.clone();
         app.on_reset_group(move || me.reset_group());
         let me = self.clone();
@@ -2349,6 +2541,29 @@ impl App {
             EventResult::Propagate
         });
         let me = self.clone();
+        self.app().on_minimize_window(move || me.ui.window().set_minimized(true));
+        let me = self.clone();
+        self.app().on_toggle_maximize_window(move || {
+            let window = me.ui.window();
+            window.set_maximized(!window.is_maximized());
+        });
+        let me = self.clone();
+        self.app().on_close_window(move || me.ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested));
+        let me = self.clone();
+        self.app().on_resize_window(move |edge| {
+            use winit::window::ResizeDirection::*;
+            let direction = [North, NorthEast, East, SouthEast, South, SouthWest, West, NorthWest][usize::try_from(edge).unwrap_or(0) % 8];
+            me.ui.window().with_winit_window(|window| {
+                let _ = window.drag_resize_window(direction);
+            });
+            // The compositor takes the pointer for the resize and the release never reaches the window, so the grip
+            // would keep the press and start another resize on the next click.
+            let away = slint::LogicalPosition::new(-1.0, -1.0);
+            let window = me.ui.window();
+            window.dispatch_event(slint::platform::WindowEvent::PointerReleased { position: away, button: slint::platform::PointerEventButton::Left });
+            window.dispatch_event(slint::platform::WindowEvent::PointerExited);
+        });
+        let me = self.clone();
         self.ui.window().on_close_requested(move || {
             if me.app().get_page() == Page::Bindings && me.app().get_bindings_dirty() {
                 me.app().set_message(s("Save or discard your key changes first."));
@@ -2398,7 +2613,17 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         surface.save(&path)?;
         println!("{}", path.display());
     }
+    // The Controls section is not out yet; its picture goes with the work in progress.
     app.app().set_page(Page::Settings);
+    app.app().set_controls_ready(true);
+    for (name, device) in [("controls", 0), ("controls-dualsense", 1), ("controls-ds4", 2), ("controls-switch", 3), ("controls-steam", 4), ("controls-keyboard", 5)] {
+        pengvin_gui::navigation::activate(&app.ui, "Controls")?;
+        app.app().set_controls_device(device);
+        let path = folder.join(format!("{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    app.app().set_controls_ready(false);
     pengvin_gui::navigation::activate(&app.ui, "Import and export")?;
     let path = folder.join("settings-transfer.png");
     surface.save(&path)?;
@@ -2425,13 +2650,34 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     surface.save(&setup_path)?;
     println!("{}", setup_path.display());
     app.app().set_setup_open(false);
+    // The first run, on a PC with a 5120 × 2160 display, a folder picked and one place to bring saves from.
+    app.show_monitors(vec![("DP-1".to_owned(), Some(144))], std::collections::HashMap::new);
+    app.state.borrow_mut().monitor_sizes = vec![Some((5120, 2160))];
+    let gpu = app.state.borrow().gpu;
+    app.state.borrow_mut().welcome = Some(welcome::Welcome::screenshot(gpu));
+    app.fill_welcome();
+    app.app().set_welcome_open(true);
+    for step in 0..4 {
+        app.app().set_welcome_step(step);
+        let path = folder.join(format!("welcome-{step}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    app.app().set_welcome_open(false);
+    app.state.borrow_mut().welcome = None;
     app.app().set_page(Page::Home);
     app.app().set_checks_open(true);
     let checks_path = folder.join("checks.png");
     surface.save(&checks_path)?;
     println!("{}", checks_path.display());
     // The same checks on a card with resizable BAR off and half its PCIe lanes.
-    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)) };
+    let link = crate::run::bus::Link {
+        lanes: 8, card_lanes: 16, slot_lanes: Some(8), speed: Some(16.0), card_speed: Some(16.0), slot_speed: Some(32.0),
+        cause: crate::run::bus::Cause::Drive("0000:05:00.0".into()),
+    };
+    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link) };
+    // The notice follows the card picked on Home, read from this PC; without one it reads the snapshot's.
+    let picked = std::mem::take(&mut app.state.borrow_mut().gpus);
     let swap = |bus| {
         let mut state = app.state.borrow_mut();
         let loaded = state.snapshot.as_mut().and_then(|snapshot| snapshot.loaded.as_mut().ok());
@@ -2446,8 +2692,14 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     let short_path = folder.join("home-short-card.png");
     surface.save(&short_path)?;
     println!("{}", short_path.display());
+    app.app().set_lanes_open(true);
+    let details_path = folder.join("home-card-details.png");
+    surface.save(&details_path)?;
+    println!("{}", details_path.display());
+    app.app().set_lanes_open(false);
     app.app().set_checks_open(true);
     swap(was);
+    app.state.borrow_mut().gpus = picked;
     app.fill();
     app.app().set_checks_open(false);
     app.app().set_fluxer_open(true);
@@ -2478,6 +2730,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
             key: s("1"),
             title: s("Shader cache comparison"),
             purpose: s("Shader preparation time"),
+            gpu: s("AMD Radeon RX 9070 XT"),
             estimate: s("~18 min"),
             facts: view::model(vec![
                 experiments::fact("Source", "Build 1\nBuild 2"),
@@ -2490,6 +2743,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
             key: s("2"),
             title: s("AMD GPU performance"),
             purpose: s("Average FPS, 1% low and frame times"),
+            gpu: s("AMD Radeon RX 9070 XT"),
             estimate: s("~7 min"),
             ..Default::default()
         },
@@ -2551,6 +2805,9 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         capture: RefCell::default(),
         ui,
         state: RefCell::new(State {
+            card_hidden: None,
+            monitor_sizes: Vec::new(),
+            welcome: None,
             config,
             profile,
             snapshot: None,
@@ -2562,6 +2819,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             monitor_names: std::collections::HashMap::new(),
             pending_quick: Vec::new(),
             quick_write_token: 0,
+            settle_token: 0,
             history_loading: false,
             history_pending: false,
             benchmark_report: None,
@@ -2586,8 +2844,12 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             confirming: None,
             achievements_filter: 0,
             revealed_achievements: std::collections::HashSet::new(),
+            achievement_icons: std::collections::HashMap::new(),
+            icons_loading: false,
             without_mods: false,
             space: space::Space::default(),
+            first_run: true,
+            settings_reset: 0,
         }),
         feed: Arc::new(Feed::default()),
         update_timer: slint::Timer::default(),
@@ -2820,12 +3082,12 @@ mod tests {
     }
 
     // Places in the Settings rail, which sits at the same spot from the window's top left at any window size.
-    const SEARCH_FIELD: (f32, f32) = (180.0, 194.0);
-    const APPEARANCE: (f32, f32) = (130.0, 241.0);
+    const SEARCH_FIELD: (f32, f32) = (140.0, 118.0);
     const WIDTH: u32 = 900;
     const HEIGHT: u32 = 560;
-    // Down the control column, just inside the left edge of its boxes and left of their text.
-    const CONTROLS: u32 = WIDTH - 72 - 280 + 4;
+    // Down the control column, just inside the left edge of its boxes and left of their text: the page's padding and
+    // the card's inset in from the right edge.
+    const CONTROLS: u32 = WIDTH - 64 - 280 + 4;
 
     /// The heights at which a control box covers that column, below the header.
     fn control_boxes(surface: &pengvin_gui::Offscreen) -> Vec<u32> {
@@ -2857,7 +3119,7 @@ mod tests {
         let (surface, _folder, _file, app) = settings_window("game = '/title'", None, "General");
         let selected = Rc::new(RefCell::new(Vec::new()));
         let seen = selected.clone();
-        app.app().on_add_to_steam(move |title| seen.borrow_mut().push(title));
+        app.app().on_add_to_steam(move |title, _| seen.borrow_mut().push(title));
         settled(&surface);
 
         pengvin_gui::navigation::activate(&app.ui, "Launcher").unwrap();
@@ -3512,7 +3774,7 @@ mod tests {
         assert_eq!(app.app().get_settings_query(), "y");
 
         // Appearance ends it too, so the box is not left holding words while the pane shows the theme.
-        click(&app, APPEARANCE);
+        pengvin_gui::navigation::activate(&app.ui, "Appearance").unwrap();
         assert_eq!(app.app().get_settings_query(), "");
         click(&app, SEARCH_FIELD);
         typed(&app, "z");

@@ -1103,11 +1103,32 @@ impl Um {
             .map(|(memory, window)| (memory, window, false))
     }
 
+    fn ram_side_full(&self, bytes: u64, spare: u64, origin: Origin) -> bool {
+        let Some(kind) = self.vram else {
+            return false;
+        };
+        if crate::d3d12x::accounts::ram_side_budget().ram_side_last_room() >= bytes as i64 {
+            return false;
+        }
+        let fits = self.ctx.device_local_fits(kind, bytes.saturating_add(spare));
+        if fits {
+            static TURNED: [AtomicU64; ORIGINS.len()] = [const { AtomicU64::new(0) }; ORIGINS.len()];
+            let times = TURNED[origin_index(origin)].fetch_add(1, Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::info!(
+                    mb = bytes >> 20,
+                    whose = ?origin,
+                    times,
+                    "unified memory: a pool meant for RAM starts on the card, the kernel's RAM side for the card is near its cap"
+                );
+            }
+        }
+        fits
+    }
+
     fn paged_memory(&self, bytes: u64, card: bool, spare: u64, origin: Origin) -> Option<(usize, usize, bool)> {
-        if card
-            && self.card_room(bytes, spare, origin)
-            && let Some((window, cpu)) = self.paged(bytes, true)
-        {
+        let card = if card { self.card_room(bytes, spare, origin) } else { self.ram_side_full(bytes, spare, origin) };
+        if card && let Some((window, cpu)) = self.paged(bytes, true) {
             return Some((window, cpu, true));
         }
         self.paged(bytes, false).map(|(window, cpu)| (window, cpu, false))
@@ -1536,9 +1557,13 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
 /// Where a pool of physical pages lives is chosen once, before the title first maps it: the card for write-combined memory, RAM for the rest. Nothing moves after.
 pub fn pool_to_card(id: u32) -> Option<usize> {
     let um = get()?;
-    let state = um.state();
-    let pool = state.pools.get(id as usize)?.as_ref()?;
-    if pool.vram || pool.dead || pool.views != 0 {
+    let mut state = um.state();
+    let pool = state.pools.get_mut(id as usize)?.as_mut()?;
+    if pool.dead || pool.views != 0 {
+        return None;
+    }
+    if pool.vram {
+        pool.want_card |= pool.paged;
         return None;
     }
     let (bytes, paged, origin) = (pool.bytes, pool.paged, pool.origin);
@@ -2398,6 +2423,7 @@ pub fn gpu_only_keep_cpu_intact(at: usize) -> Option<bool> {
 }
 
 pub struct PagerHeap {
+    pub restore_reserve: u64,
     pub rdna: crate::vk::host::Rdna,
     pub free: u64,
     pub reserve: u64,
@@ -2413,18 +2439,27 @@ pub fn pager_heap() -> Option<PagerHeap> {
         return None;
     }
     let headroom = um.ctx.heap_headroom(heap);
+    let rdna = um.ctx.host().menu.rdna;
+    let reserve = crate::d3d12x::accounts::vram_reserve_bytes(size).max(headroom);
+    let restore_reserve = if rdna == crate::vk::host::Rdna::Rdna4 && (15 << 30..=16 << 30).contains(&size) {
+        (reserve / 2).max(2 * headroom)
+    } else {
+        reserve
+    };
     Some(PagerHeap {
-        rdna: um.ctx.host().menu.rdna,
+        restore_reserve,
+        rdna,
         free: budget.min(size).saturating_sub(used),
-        reserve: crate::d3d12x::accounts::vram_reserve_bytes(size).max(headroom),
+        reserve,
         headroom,
     })
 }
 
-pub fn pager_memory(bytes: usize) -> Option<(u64, usize)> {
+pub fn pager_memory(bytes: usize, restoring: bool) -> Option<(u64, usize)> {
     let um = get()?;
     let room = pager_heap()?;
-    if room.free.saturating_sub(room.reserve) < bytes as u64 {
+    let reserve = if restoring { room.restore_reserve } else { room.reserve };
+    if room.free.saturating_sub(reserve) < bytes as u64 {
         return None;
     }
     um.mapped_memory(bytes as u64, um.vram?, crate::footprint::Site::PagerSlab)
@@ -3617,6 +3652,7 @@ fn pick_moves(
     reserve: u64,
     held: u64,
     urgent: bool,
+    ram_room: i64,
 ) -> Picked {
     let live = |id: u32| snapshot.pools.get(id as usize).and_then(Option::as_ref);
     let mut starts = Vec::with_capacity(snapshot.pools.len());
@@ -3695,6 +3731,7 @@ fn pick_moves(
     let mut union: Vec<(u64, u64)> = Vec::new();
     let mut picked = Picked::default();
     let mut wanted: Vec<Pick> = Vec::new();
+    let mut spare: Vec<Pick> = Vec::new();
     // Ranked only when something has to leave the card: with room and nothing to move, a pass needs no page's class.
     let mut on_card: Vec<(u32, u32)> = Vec::new();
     let tight = free.saturating_sub(reserve).saturating_sub(held) < RESIDENCY_STEP;
@@ -3718,7 +3755,8 @@ fn pick_moves(
                 continue;
             }
             let class = if page.card { 0 } else { reach.class(*want_card, span, &spans, &mut here, &mut union) };
-            if !page.card && class == 0 && !home {
+            let relieves = !page.card && ram_room < 0;
+            if !page.card && class == 0 && !home && !relieves {
                 continue;
             }
             let priority = page.activity.priority(tick, page.last);
@@ -3758,22 +3796,26 @@ fn pick_moves(
                     continue;
                 }
                 wanted.push(pick);
+            } else if relieves {
+                spare.push(pick);
             }
         }
     }
-    if wanted.is_empty() && picked.kept_down.is_empty() && free >= reserve {
+    if wanted.is_empty() && spare.is_empty() && picked.kept_down.is_empty() && free >= reserve {
         return picked;
     }
     let step = if urgent { RESIDENCY_URGENT_STEP } else { RESIDENCY_STEP };
     let mut room = free as i64 - reserve as i64;
+    let mut ram = ram_room;
     let mut moved = 0u64;
     picked.kept_down.sort_unstable_by_key(|p| (p.id, p.page));
     let mut kept_down = Vec::new();
     for &p in &picked.kept_down {
-        if moved + p.bytes > step {
+        if moved + p.bytes > step || ram < p.bytes as i64 {
             break;
         }
         room += p.bytes as i64;
+        ram -= p.bytes as i64;
         moved += p.bytes;
         kept_down.push(p);
     }
@@ -3803,10 +3845,11 @@ fn pick_moves(
     .flatten()
     .peekable();
     while room < 0 && moved < step {
-        let Some(p) = victims.next_if(|p| p.class < 2 || urgent) else {
+        let Some(p) = victims.next_if(|p| (p.class < 2 || urgent) && ram >= p.bytes as i64) else {
             break;
         };
         room += p.bytes as i64;
+        ram -= p.bytes as i64;
         moved += p.bytes;
         down.push(p);
     }
@@ -3815,20 +3858,23 @@ fn pick_moves(
     }
     wanted.sort_unstable_by_key(|p| std::cmp::Reverse((p.class, p.priority, p.last)));
     let mut grow = room - held as i64;
+    let mut down_room = ram.max(0) as u64;
     let mut put_off = false;
     for &c in &wanted {
         if moved + c.bytes > step {
             break;
         }
-        let prior = down.len();
+        let prior = (down.len(), moved);
         let available = grow;
         let mut short = c.bytes as i64 - grow.max(0);
+        let mut taken = 0u64;
         while short > 0 {
             // A page going home takes free room only: it has no use to show against a page on the card.
             let earned = c.class == 2 || tick.wrapping_sub(c.last) <= RECENT_TICKS;
             let yields = |p: &Pick| {
                 earned
                     && moved + p.bytes + c.bytes <= step
+                    && taken + p.bytes <= down_room
                     && (p.class < c.class || (p.class == 1 && c.class == 1 && tick.wrapping_sub(p.last) >= IDLE_TICKS))
             };
             let Some(p) = victims.next_if(yields) else {
@@ -3837,15 +3883,29 @@ fn pick_moves(
             short -= p.bytes as i64;
             grow += p.bytes as i64;
             moved += p.bytes;
+            taken += p.bytes;
             down.push(p);
         }
         if short > 0 {
-            down.truncate(prior);
+            down.truncate(prior.0);
+            (grow, moved) = (available, prior.1);
             put_off = held != 0 && available + held as i64 >= c.bytes as i64;
             break;
         }
         grow -= c.bytes as i64;
         moved += c.bytes;
+        down_room -= taken;
+        ram = ram.saturating_add(c.bytes as i64 - taken as i64);
+        up.push(c);
+    }
+    spare.sort_unstable_by_key(|p| (p.priority != i8::MIN, p.last));
+    for &c in &spare {
+        if ram >= 0 || moved + c.bytes > step || grow < c.bytes as i64 {
+            break;
+        }
+        grow -= c.bytes as i64;
+        moved += c.bytes;
+        ram += c.bytes as i64;
         up.push(c);
     }
     picked.put_off = put_off;
@@ -3973,7 +4033,7 @@ impl Um {
         let (budget, usage) = ctx.heap_budget(heap)?;
         let mut free = budget.saturating_sub(usage);
         let headroom = ctx.heap_headroom(heap);
-        let physical = crate::d3d12x::accounts::refresh_budget();
+        let physical = crate::d3d12x::accounts::ram_side_budget();
         if budget != 0
             && (tight() || free < 2 * headroom || physical.vram_low() || tick().is_multiple_of(10))
             && crate::console_side::trim_heap(heap, free < headroom)
@@ -4024,7 +4084,7 @@ impl Um {
         let marks: Vec<(usize, usize, Keep)> =
             MARKS.lock().unwrap_or_else(|e| e.into_inner()).1.values().copied().collect();
         snapshot.owned.clone_from(&OWNED.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut picked = pick_moves(snapshot, &marks, tick, settled, reserve, held, urgent);
+        let mut picked = pick_moves(snapshot, &marks, tick, settled, reserve, held, urgent, physical.ram_side_last_room());
         if picked.deferred != 0 {
             pengvin_probe::tally!(
                 "title memory residency: promotion bytes deferred for rewrites or recent eviction",
@@ -5921,6 +5981,7 @@ mod residency_tests {
             GIB,
             0,
             false,
+            i64::MAX,
         );
         assert_eq!(ids(&open.up), [0]);
         assert_eq!(open.up[0].class, 2);
@@ -5935,6 +5996,7 @@ mod residency_tests {
             GIB,
             0,
             false,
+            i64::MAX,
         );
         assert!(kept.up.is_empty() && kept.down.is_empty() && kept.kept_down.is_empty());
         assert_eq!(ids(&kept.refused), [0]);
@@ -5949,6 +6011,7 @@ mod residency_tests {
             GIB,
             0,
             false,
+            i64::MAX,
         );
         assert!(part.up.is_empty());
         assert_eq!(ids(&part.refused), [0]);
@@ -5966,6 +6029,7 @@ mod residency_tests {
             GIB,
             0,
             false,
+            i64::MAX,
         );
         assert!(open.kept_down.is_empty() && open.down.is_empty() && open.up.is_empty());
 
@@ -5977,6 +6041,7 @@ mod residency_tests {
             GIB,
             0,
             false,
+            i64::MAX,
         );
         assert_eq!(ids(&kept.kept_down), [0]);
         assert!(kept.down.is_empty() && kept.up.is_empty());
@@ -5996,21 +6061,21 @@ mod residency_tests {
     #[test]
     fn a_page_sent_to_ram_in_a_shortage_goes_home_when_the_card_has_room() {
         // Long after its last noted use, with room past the reserve: it goes back.
-        let roomy = pick_moves(&committed(&[false, true]), &[], 10_000, 8 * GIB, GIB, 0, false);
+        let roomy = pick_moves(&committed(&[false, true]), &[], 10_000, 8 * GIB, GIB, 0, false, i64::MAX);
         assert_eq!(ids(&roomy.up), [0]);
         assert!(roomy.down.is_empty());
 
         // The card still short: it waits, and so does a page when the room is another process's dip.
-        let short = pick_moves(&committed(&[false, true]), &[], 10_000, GIB + RESIDENCY_STEP - 1, GIB, 0, false);
+        let short = pick_moves(&committed(&[false, true]), &[], 10_000, GIB + RESIDENCY_STEP - 1, GIB, 0, false, i64::MAX);
         assert!(short.up.is_empty() && short.down.is_empty());
-        let held = pick_moves(&committed(&[false, true]), &[], 10_000, 2 * GIB, GIB, GIB, false);
+        let held = pick_moves(&committed(&[false, true]), &[], 10_000, 2 * GIB, GIB, GIB, false, i64::MAX);
         assert!(held.up.is_empty() && held.down.is_empty());
     }
 
     #[test]
     fn going_home_keeps_to_the_step() {
         let pools = (RESIDENCY_STEP / GRAIN) as usize + 3;
-        let picked = pick_moves(&committed(&vec![false; pools]), &[], 10_000, 8 * GIB, GIB, 0, false);
+        let picked = pick_moves(&committed(&vec![false; pools]), &[], 10_000, 8 * GIB, GIB, 0, false, i64::MAX);
         assert_eq!(picked.up.len() as u64 * GRAIN, RESIDENCY_STEP);
     }
 
@@ -6018,13 +6083,13 @@ mod residency_tests {
     fn a_pool_without_a_redirect_is_still_promoted_beside_one_with_it() {
         // Pool 0's B redirected, pool 1's not; both marked to stay on the card, both in RAM.
         let snapshot = pager(&[false, false], vec![(B, GRAIN as usize)]);
-        let picked = pick_moves(&snapshot, &on_card(2), 1, 8 * GIB, GIB, 0, false);
+        let picked = pick_moves(&snapshot, &on_card(2), 1, 8 * GIB, GIB, 0, false, i64::MAX);
         assert_eq!(ids(&picked.up), [1]);
         assert_eq!(ids(&picked.refused), [0]);
 
         // Both on the card: only the redirected one goes back.
         let snapshot = pager(&[true, true], vec![(B, GRAIN as usize)]);
-        let picked = pick_moves(&snapshot, &on_card(2), 1, 8 * GIB, GIB, 0, false);
+        let picked = pick_moves(&snapshot, &on_card(2), 1, 8 * GIB, GIB, 0, false, i64::MAX);
         assert_eq!(ids(&picked.kept_down), [0]);
         assert!(picked.down.is_empty() && picked.up.is_empty());
     }
@@ -6033,7 +6098,7 @@ mod residency_tests {
     fn going_back_to_ram_for_a_redirect_keeps_to_the_step() {
         let pools = (RESIDENCY_STEP / GRAIN) as usize + 3;
         let snapshot = pager(&vec![true; pools], vec![(B, pools * GRAIN as usize)]);
-        let picked = pick_moves(&snapshot, &on_card(pools), 1, 8 * GIB, GIB, 0, false);
+        let picked = pick_moves(&snapshot, &on_card(pools), 1, 8 * GIB, GIB, 0, false, i64::MAX);
         assert_eq!(picked.kept_down.len() as u64 * GRAIN, RESIDENCY_STEP);
         assert_eq!(ids(&picked.kept_down), (0..(RESIDENCY_STEP / GRAIN) as u32).collect::<Vec<_>>());
     }
@@ -6056,7 +6121,7 @@ mod residency_tests {
             let mut snapshot = pager(&[card], if redirected { vec![(B, GRAIN as usize)] } else { Vec::new() });
             snapshot.pools[0].as_mut().unwrap().0 = want_card;
             let marks = if want_card { Vec::new() } else { on_card(1) };
-            let picked = pick_moves(&snapshot, &marks, 1, free, GIB, 0, urgent);
+            let picked = pick_moves(&snapshot, &marks, 1, free, GIB, 0, urgent, i64::MAX);
             assert_eq!(ids(&picked.up), up, "{name}: up");
             assert_eq!(ids(&picked.refused), refused, "{name}: refused");
             assert_eq!(ids(&picked.kept_down), kept_down, "{name}: back to RAM for the redirect");
@@ -6088,18 +6153,19 @@ mod residency_tests {
             GIB,
             0,
             false,
+            i64::MAX,
         );
         assert_eq!(ids(&picked.up), [2]);
         assert_eq!(ids(&picked.refused), [0, 1]);
 
         // Marks over window A alone (the CPU's view) are refused the same.
         let at_a: Vec<(usize, usize, Keep)> = (0..2).map(|i| (A + i * GRAIN as usize, GRAIN as usize, Keep::Card)).collect();
-        let picked = pick_moves(&owned(&[false, false, false]), &at_a, 1, free, GIB, 0, false);
+        let picked = pick_moves(&owned(&[false, false, false]), &at_a, 1, free, GIB, 0, false, i64::MAX);
         assert!(picked.up.is_empty());
         assert_eq!(ids(&picked.refused), [0, 1]);
 
         // Already on the card (residency put them there): the owner's go back, the third stays.
-        let picked = pick_moves(&owned(&[true, true, true]), &marks, 1, free, GIB, 0, false);
+        let picked = pick_moves(&owned(&[true, true, true]), &marks, 1, free, GIB, 0, false, i64::MAX);
         assert_eq!(ids(&picked.kept_down), [0, 1]);
         assert!(picked.down.is_empty() && picked.up.is_empty());
     }

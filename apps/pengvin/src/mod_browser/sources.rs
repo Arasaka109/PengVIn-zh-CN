@@ -401,15 +401,16 @@ impl SourceLink {
         }
     }
 
-    /// Whether this is the built-in PengVIn repository, which the browser already lists.
+    /// Only the built-in catalog ref is already listed. Other refs use their own checkout.
     pub fn is_builtin(&self) -> bool {
-        match &self.host {
-            Host::GitHub { .. } => false,
-            Host::GtaHub { owner, repo } => {
-                format!("{owner}/{repo}").eq_ignore_ascii_case(GTAHUB_REPOSITORY)
+        let default_ref = match &self.host {
+            Host::GtaHub { owner, repo } if format!("{owner}/{repo}").eq_ignore_ascii_case(GTAHUB_REPOSITORY) => {
+                super::GTAHUB_BRANCH
             }
-            Host::Radicle { rid, .. } => rid == RADICLE_RID,
-        }
+            Host::Radicle { rid, .. } if rid == RADICLE_RID => super::MODS_BRANCH,
+            _ => return false,
+        };
+        matches!(self.git_ref.as_str(), "" | "HEAD") || self.git_ref == default_ref
     }
 
     /// Folder name of its checkout: a readable prefix plus a hash of [`Self::key`], so two sources
@@ -459,7 +460,7 @@ pub struct Loaded {
     pub left_out: Vec<String>,
 }
 
-/// Reads the added sources, skipping duplicates and PengVIn's own repo, and setting aside lines
+/// Reads the added sources, skipping duplicates and the built-in catalog, and setting aside lines
 /// that no longer parse.
 pub fn load_from(file: &Path) -> Result<Loaded> {
     let mut seen = HashSet::new();
@@ -1117,6 +1118,24 @@ mod tests {
         remove_from(&file, &a.canonical()).unwrap();
         let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
         assert_eq!(listed, ["rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"]);
+    }
+
+    #[test]
+    fn alternate_catalog_branches_survive_reload_without_duplicating_the_builtin_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mod-sources.toml");
+        let hub = format!("https://{GTAHUB_HOST}/{GTAHUB_REPOSITORY}/src/branch");
+        let rad = format!("https://app.radicle.xyz/nodes/{DEFAULT_RADICLE_SEED}/rad:{RADICLE_RID}/tree");
+
+        for input in [format!("{hub}/main"), format!("{hub}/HEAD"), format!("{rad}/mods")] {
+            assert!(add_to(&file, &input).is_err(), "{input}");
+        }
+        let branch = add_to(&file, &format!("{hub}/preview")).unwrap();
+        let folder = add_to(&file, &format!("{hub}/other/mod")).unwrap();
+        let mirror = add_to(&file, &format!("{rad}/preview")).unwrap();
+
+        assert!(add_to(&file, &branch.canonical()).is_err());
+        assert_eq!(load_from(&file).unwrap().links, [branch, folder, mirror]);
     }
 
     #[test]

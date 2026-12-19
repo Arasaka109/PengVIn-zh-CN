@@ -30,6 +30,9 @@ struct Stored {
     /// before building (`install.sh --clean-builds`). Set only by editing gui.json for now.
     #[serde(default)]
     clean_builds: bool,
+    /// The card experiments run on, as `vendor:device` in hex; none means they take turns on every card.
+    #[serde(default)]
+    lab_gpu: Option<String>,
     /// The graphics card warning last dismissed: a different one shows again.
     #[serde(default)]
     card_dismissed: Option<String>,
@@ -48,6 +51,7 @@ impl Default for Stored {
             fluxer_dismissed: false,
             clean_builds: false,
             card_dismissed: None,
+            lab_gpu: None,
         }
     }
 }
@@ -98,6 +102,14 @@ impl Preferences {
 
     pub fn set_gpu(&mut self, gpu: String) -> Result<(), Failure> {
         self.update(|stored| stored.gpu = Some(gpu))
+    }
+
+    pub fn lab_gpu(&self) -> Option<String> {
+        self.stored.lab_gpu.clone()
+    }
+
+    pub fn set_lab_gpu(&mut self, gpu: Option<String>) -> Result<(), Failure> {
+        self.update(|stored| stored.lab_gpu = gpu)
     }
 
     pub fn evidence_seen(&self) -> u64 {

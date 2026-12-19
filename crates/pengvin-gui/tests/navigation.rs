@@ -248,11 +248,12 @@ fn a_select_opens_and_changes_its_value_from_the_controller() {
         .on_rebind(move |row, choice| seen.borrow_mut().push((row, choice)));
 
     press(&surface, &ui, &[Action::Activate, DOWN, DOWN, DOWN]);
+    // Backing out of an open list keeps the value it had.
     press(&surface, &ui, &[Action::Activate, DOWN, Action::Cancel]);
     press(&surface, &ui, &[DOWN]);
     press(&surface, &ui, &[Action::Activate, DOWN, Action::Activate]);
 
-    assert_eq!(*rebound.borrow(), [(1, 1), (2, 1)]);
+    assert_eq!(*rebound.borrow(), [(2, 1)]);
 }
 
 #[test]
@@ -281,11 +282,12 @@ fn a_previous_build_is_restored_only_after_it_is_confirmed() {
     press(&surface, &ui, &[RIGHT, Action::Activate]);
 
     assert_eq!(after_selecting, []);
-    assert_eq!(*restored.borrow(), [8]);
+    assert_eq!(*restored.borrow(), [9]);
 }
 
 /// The shown rows of the earlier-builds list, each as `(focus stops, widths of its buttons)`.
 fn previous_build_rows(ui: &AppWindow) -> Vec<(usize, Vec<f32>)> {
+    use i_slint_core::accessibility::AccessibleStringProperty;
     use i_slint_core::item_tree::ItemRc;
     use i_slint_core::items::{AccessibleRole, FocusScope};
     use i_slint_core::window::WindowInner;
@@ -307,7 +309,11 @@ fn previous_build_rows(ui: &AppWindow) -> Vec<(usize, Vec<f32>)> {
         }
     }
     fn rows(item: &ItemRc, out: &mut Vec<(usize, Vec<f32>)>) {
-        if item.accessible_role() == AccessibleRole::ListItem && item.geometry().size.height > 0.0 {
+        // The sidebar beside the page lists its sections too.
+        let build = item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|label| label.starts_with("Roll back to"));
+        if build && item.accessible_role() == AccessibleRole::ListItem && item.geometry().size.height > 0.0 {
             let (mut stops, mut buttons) = (0, Vec::new());
             inside(item, &mut stops, &mut buttons);
             out.push((stops, buttons));

@@ -14,6 +14,7 @@ pub(crate) mod report;
 pub(crate) mod scene;
 pub(crate) mod session;
 pub(crate) mod spec;
+mod vkbasalt;
 
 /// Serializes tests that change the process-global stop/signal state or spawn a watched child.
 #[cfg(test)]
@@ -413,7 +414,7 @@ pub(crate) fn gpu_settings((vendor, device): (u32, u32)) -> [String; 2] {
     [format!("driver.vulkan={vulkan}"), format!("driver.gpu={vendor:04x}:{device:04x}")]
 }
 
-fn gpu_flags(card: (u32, u32)) -> Result<Vec<Flag>, Failure> {
+pub(crate) fn gpu_flags(card: (u32, u32)) -> Result<Vec<Flag>, Failure> {
     gpu_settings(card).iter().map(|value| Flag::set(value)).collect()
 }
 
@@ -451,6 +452,10 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     let logs = &plan.settings.paths.logs;
     let log_path = logs.join(format!("{run}.log"));
     let log = File::create(&log_path).at(log_path.display())?;
+    if let Some(link) = plan.bus.as_ref().and_then(|bus| bus.link.as_ref()) {
+        use std::io::Write;
+        let _ = writeln!(&log, "pcie           {}", link.summary());
+    }
     record::link(&log_path, "last.log");
     reporter.event(Event::Started {
         run: run.clone(),
@@ -714,6 +719,7 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
         .unwrap_or_default()
         .into_iter()
         .chain(ini_move)
+        .chain(prepared.as_ref().and_then(|r| r.as_ref().ok()?.note).map(str::to_owned))
         .collect();
     let command = match &prepared {
         Some(Ok(prepared)) => Some(&prepared.command),

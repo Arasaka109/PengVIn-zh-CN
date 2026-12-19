@@ -367,9 +367,14 @@ pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
 pub unsafe fn apply_even_render_size(base: usize, size: usize, output: Option<(u32, u32)>) -> bool {
+    const LAST_LEVEL: Site = Site {
+        at: 0x1df913b,
+        what: "last post-process level dimensions",
+        bytes: &[0xc4, 0xc1, 0x79, 0x7e, 0x01],
+    };
     let sites = [&OWN_SIZE, &FSR_SIZE];
     let width = if output.is_some_and(wide) { WHOLE_TILES } else { EVEN };
-    for site in sites {
+    for site in sites.into_iter().chain([&LAST_LEVEL]) {
         // SAFETY: the caller's promise.
         let found = unsafe { matches(base, size, site) };
         if found != Patched::Done {
@@ -392,6 +397,14 @@ pub unsafe fn apply_even_render_size(base: usize, size: usize, output: Option<(u
         if done != Patched::Done {
             return false;
         }
+    }
+    let mut max_packed_u16 = vec![0xc4, 0xe2, 0x79, 0x3e, 0x05, 6, 0, 0, 0];
+    max_packed_u16.extend(LAST_LEVEL.bytes);
+    max_packed_u16.push(0xc3);
+    max_packed_u16.extend([1u16; 8].into_iter().flat_map(u16::to_le_bytes));
+    if let Err(error) = unsafe { crate::detour::call_stub(base + LAST_LEVEL.at, LAST_LEVEL.bytes, &max_packed_u16) } {
+        tracing::warn!(%error, "render size: could not keep the last post-process level at least one pixel wide and high");
+        return false;
     }
     println!("render size: scaled FidelityFX inputs rounded down to whole 16x16 tiles");
     true

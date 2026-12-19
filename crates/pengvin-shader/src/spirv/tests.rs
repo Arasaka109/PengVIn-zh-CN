@@ -4294,6 +4294,42 @@ fn gfx12_tsharp_and_ssharp_shuffles_are_compact_and_valid() {
 }
 
 #[test]
+fn native_scalar_buffers_only_read_bases_in_title_memory() {
+    const OUT: u64 = 0x4200_0000;
+    let code = program(&[
+        vec![0xf420_0502, 0xfa00_0000], // s_buffer_load_dword s20, s[4:7], null
+        assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
+        assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit(0)], Mods::default()).unwrap(),
+        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20)], Mods::default()).unwrap(),
+        vec![0xdc70_8000, 0x007d_0402], // global_store_dword v[2:3], v4, off
+    ]);
+    for gfx in [HostGfx::Gfx10_1, HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            workgroup_size: [32, 1, 1],
+            user_sgpr_count: 8,
+            target: Target { gfx, gfx11_native_buffers: gfx == HostGfx::Gfx11, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        for (base, expected) in [
+            (0x003f_fffcu64, 0),
+            (0x0040_0000, 42),
+            (0x001f_ffff_fffc, 42),
+            (0x0020_0000_0000, 0),
+            (0xc020_05bf_8000, 0),
+        ] {
+            // A nonzero stride must not contribute to the 48-bit base. Seed even invalid
+            // addresses so a missing guard cannot pass by reading uninitialised memory.
+            let push = [0, 0, 0, 0, base as u32, (base >> 32) as u32 | (16 << 16), 1, 0];
+            let mut mem = HashMap::from([(base, 42)]);
+            eval_spirv_lane0_with_push(&shader.words, &push, &mut mem);
+            assert_eq!(mem[&OUT], expected, "{gfx:?} base={base:#x}");
+        }
+    }
+}
+
+#[test]
 fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
     use crate::gfx10::exec::{EXEC, Machine, Program, Wave};
     use crate::native::{ResourceType, RootType, UsedResource};
@@ -7265,4 +7301,70 @@ fn guard_computed_slot_other_generations_keep_non_image_words_across_a_block() {
     let w = computed_slot_words(53, 4);
     let code = [slot_load(8, 2, 0), vec![SLOT_WAIT, 0xBF82_0000], slot_image(16)].concat();
     assert_eq!(computed_slot_flow(HostGfx::Gfx10_3, &code, 0, &w, &[]).0, w);
+}
+
+#[test]
+fn fast_lds_requires_clean_lanes() {
+    let opts = ShaderOptions::default();
+    let check = ShaderOptions { card_check: Some(0x1000), ..ShaderOptions::default() };
+    let range = ShaderOptions { card_range: Some((1, 2)), ..ShaderOptions::default() };
+
+    for (name, options, halves, plain, rq_active, expected) in [
+        ("plain", &opts, false, true, false, true),
+        ("wave halves", &opts, true, true, false, false),
+        ("instrumented", &opts, false, false, false, false),
+        ("ray query", &opts, false, true, true, false),
+        ("card check", &check, false, true, false, false),
+        ("card range", &range, false, true, false, false),
+    ] {
+        assert_eq!(super::lower::clean_lanes(options, halves, plain, rq_active), expected, "{name}");
+    }
+}
+
+#[test]
+fn fast_lds_gates_and_ray_nodes_cover_amd_and_nvidia_exclusions() {
+    use crate::{Addresses, Descriptors, RayNodes, Wave64};
+
+    let amd = Target { ray_nodes: RayNodes::Structures, ..Target::default() };
+    let indexed = Target { descriptors: Descriptors::Indexed, ..amd };
+    let gfx11 = Target { gfx: HostGfx::Gfx11, ..amd };
+    let nvidia = Target {
+        descriptors: Descriptors::Indexed,
+        addresses: Addresses::Rebased,
+        wave64: Wave64::Paired,
+        ray_nodes: RayNodes::Lowered,
+        nvidia_shapes: true,
+        ..Target::default()
+    };
+
+    let wave32 = (true, false, false);
+    let wave64 = (false, false, false);
+    let paired_wave64 = (false, true, false);
+    let paired_quads = (false, true, true);
+    for (name, target, clean, (plain_wave32, paired, quads), expected) in [
+        ("AMD wave32", amd, true, wave32, (true, true)),
+        ("AMD wave64", amd, true, wave64, (false, true)),
+        ("AMD indexed", indexed, true, wave32, (false, false)),
+        ("GFX11", gfx11, true, wave32, (false, false)),
+        ("AMD instrumented", amd, false, wave32, (false, false)),
+        ("NVIDIA wave32", nvidia, true, wave32, (true, false)),
+        ("NVIDIA paired", nvidia, true, paired_wave64, (false, true)),
+        ("NVIDIA unpaired", nvidia, true, wave64, (false, false)),
+        ("NVIDIA quads", nvidia, true, paired_quads, (false, false)),
+        ("NVIDIA instrumented", nvidia, false, paired_wave64, (false, false)),
+    ] {
+        let gates = super::lower::fast_lds_gates(&target, clean, plain_wave32, paired, quads);
+        assert_eq!(gates, expected, "{name}");
+    }
+
+    for (target, expected) in [
+        (amd, true),
+        (Target { ray_nodes: RayNodes::Lowered, ..amd }, false),
+        (Target { ray_nodes: RayNodes::Native, ..amd }, false),
+        (Target { ray_nodes: RayNodes::Structures, ..nvidia }, true),
+        (nvidia, true),
+        (Target { ray_nodes: RayNodes::Native, ..nvidia }, false),
+    ] {
+        assert_eq!(super::lower::fast_lds_ray_nodes(&target), expected, "{target:?}");
+    }
 }

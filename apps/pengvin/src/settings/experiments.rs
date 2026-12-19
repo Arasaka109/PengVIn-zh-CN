@@ -7,7 +7,7 @@ use crate::run::driver::{AMD, Driver, Gpu};
 
 pengvin_core::section! {
     pub struct Experiments / ExperimentsLayer for diagnostics {
-        #[help = "Groups compatible shadows on discrete RDNA 2, 3 and 4 cards and opaque materials on RX 7000 with patched RADV."]
+        #[help = "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2–4 cards (patched RADV), plus opaque materials on RX 7000."]
         pub shadow_batch: Switch = Switch::Auto,
         #[help = "Uses more CPU threads to prepare each frame on the retail build."]
         pub recording_threads: RecordingThreads = RecordingThreads(5),
@@ -149,8 +149,8 @@ impl Decided {
 }
 
 fn shadow_batch(launch: &Launch<'_>) -> Decision {
-    if launch.driver.family != Family::Radv {
-        Decision::off("needs patched RADV")
+    if launch.driver.family == Family::Nvidia {
+        Decision::off("NVIDIA shadow batching is opt-in until tested on more cards")
     } else if launch.settings.driver.overrides_icd() {
         Decision::off("driver.env names another Vulkan driver")
     } else if !batches_shadows(launch.gpus) {
@@ -240,20 +240,30 @@ mod tests {
     }
 
     #[test]
-    fn shadow_batching_starts_on_with_a_supported_card_whatever_sits_beside_it() {
+    fn shadow_batching_starts_on_for_supported_radeons_and_requires_opt_in_on_nvidia() {
+        let mut settings = Settings::default();
+        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let nvidia = Driver { family: Family::Nvidia, icd: None, reason: String::new() };
         let rx_9070_xt = || card(AMD, "0x7550");
         let radeon_610m = || card(AMD, "0x13c0");
         let rx_7900_xtx = || card(AMD, "0x744c");
+        let rtx_4090 = || card(0x10de, "0x2684");
         let cases = [
-            ("RDNA 4 alone", vec![rx_9070_xt()], true),
-            ("RDNA 4 beside a Ryzen's integrated graphics", vec![radeon_610m(), rx_9070_xt()], true),
-            ("integrated graphics alone", vec![radeon_610m()], false),
-            ("RDNA 3 alone", vec![rx_7900_xtx()], true),
-            ("no GPU found", vec![], false),
+            ("RDNA 4 alone", &radv, vec![rx_9070_xt()], true),
+            ("RDNA 4 beside a Ryzen's integrated graphics", &radv, vec![radeon_610m(), rx_9070_xt()], true),
+            ("integrated graphics alone", &radv, vec![radeon_610m()], false),
+            ("RDNA 3 alone", &radv, vec![rx_7900_xtx()], true),
+            ("no GPU found", &radv, vec![], false),
+            ("NVIDIA beside RDNA 4", &nvidia, vec![rtx_4090(), rx_9070_xt()], false),
         ];
-        for (case, gpus, want) in cases {
-            assert_eq!(batches_shadows(&gpus), want, "{case}");
+        for (case, driver, gpus, want) in cases {
+            let decided = Decided::at_launch(&Launch { settings: &settings, driver, gpus: &gpus });
+            assert_eq!(decided.shadow_batch.on, Some(want), "{case}");
         }
+
+        settings.experiments.shadow_batch = Switch::On;
+        let decided = Decided::at_launch(&Launch { settings: &settings, driver: &nvidia, gpus: &[rtx_4090()] });
+        assert!(decided.shadow_batch.is_on());
     }
 
     #[test]

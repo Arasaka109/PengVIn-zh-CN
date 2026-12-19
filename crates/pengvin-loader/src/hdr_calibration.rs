@@ -25,6 +25,7 @@ const FN_PENDING_APPLY_RVA: usize = 0x2246720;
 /// The renderer's staged init(stage). Stage 2, as the world starts loading, registers the HDR calibration's settings
 /// listener; the init reads the current gamma, but takes the calibration only from that listener, as a change.
 const FN_RENDER_INIT_RVA: usize = 0x1e777e0;
+const FN_CALIBRATION_RVA: usize = 0x25f3140;
 const RENDER_INIT_LISTENERS_STAGE: u32 = 2;
 /// The manager's pending flag, its pending block, and the HDR calibration in a block (logged when the profile is
 /// held and applied).
@@ -34,6 +35,34 @@ const OFF_HDR_CALIBRATION: usize = 0x484;
 /// How long a pending block is held for stage 2 at most, from the first time it was held: should a run never reach
 /// stage 2, settings still apply.
 const HOLD_LIMIT: Duration = Duration::from_secs(20);
+
+const SETTINGS_BYTES: usize = 0x6f8;
+static DISPLAY_PEAK: OnceLock<u32> = OnceLock::new();
+static ORIG_CALIBRATION: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_peak(nits: u32) {
+    let _ = DISPLAY_PEAK.set(nits);
+}
+
+unsafe extern "win64" fn hk_calibration(previous: usize, current: usize) {
+    let apply: extern "win64" fn(usize, usize) = unsafe { std::mem::transmute(ORIG_CALIBRATION.load(Ordering::Acquire)) };
+    let Some(&peak) = DISPLAY_PEAK.get() else {
+        return apply(previous, current);
+    };
+    let saved = unsafe { ((current + OFF_HDR_CALIBRATION) as *const u32).read_unaligned() };
+    if saved <= peak {
+        return apply(previous, current);
+    }
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| tracing::info!(saved, peak, "HDR calibration: limiting the renderer to the display peak"));
+    let mut block = std::mem::MaybeUninit::<[u32; SETTINGS_BYTES / 4]>::uninit();
+    unsafe {
+        let copy = block.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(current as *const u8, copy, SETTINGS_BYTES);
+        copy.add(OFF_HDR_CALIBRATION).cast::<u32>().write(peak);
+        apply(previous, copy as usize);
+    }
+}
 
 static ORIG_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PENDING_APPLY: AtomicUsize = AtomicUsize::new(0);
@@ -122,7 +151,7 @@ pub unsafe fn install(base: usize, size: usize) {
     // The update before the pending apply, so a block is never held with no one to keep its flag up; both before the
     // init, without which holding would only wait out HOLD_LIMIT. Each displaces whole instructions with no
     // PC-relative field.
-    let hooks: [(&str, usize, &[u8], usize, &AtomicUsize); 3] = [
+    let hooks: [(&str, usize, &[u8], usize, &AtomicUsize); 4] = [
         ("SettingsManager::update", FN_UPDATE_RVA, &[0x56, 0x48, 0x83, 0xEC, 0x20], hk_update as *const () as usize, &ORIG_UPDATE),
         (
             "SettingsManager pending apply",
@@ -132,6 +161,13 @@ pub unsafe fn install(base: usize, size: usize) {
             &ORIG_PENDING_APPLY,
         ),
         ("renderer init", FN_RENDER_INIT_RVA, &[0x41, 0x56, 0x56, 0x57, 0x53], hk_render_init as *const () as usize, &ORIG_RENDER_INIT),
+        (
+            "renderer HDR calibration",
+            FN_CALIBRATION_RVA,
+            &[0x56, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x82, 0x90, 0x04, 0x00, 0x00],
+            hk_calibration as *const () as usize,
+            &ORIG_CALIBRATION,
+        ),
     ];
     for (name, rva, displaced, hook, original) in hooks {
         let placed = if rva + displaced.len() > size {
@@ -141,6 +177,10 @@ pub unsafe fn install(base: usize, size: usize) {
             unsafe { crate::detour::detour(base + rva, displaced, &[], hook, original) }
         };
         if let Err(error) = placed {
+            if rva == FN_CALIBRATION_RVA {
+                tracing::warn!(%error, "HDR calibration: the renderer will use the saved peak");
+                return;
+            }
             // Whatever is hooked by now passes everything through.
             LISTENERS_READY.store(true, Ordering::Release);
             tracing::warn!(name, %error, "HDR calibration: not hooked; a saved calibration may wait for a change in the menu");

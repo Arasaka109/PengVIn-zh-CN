@@ -1,5 +1,5 @@
 import { Ink, Motion, Pressable, Glyph, Action, ActionKind, Card, Toggle, Segmented, TextLink, IconButton, PageTitle, SectionTitle, Caption, MonoText, Badge, Tone } from "kit.slint";
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "kit.slint";
 
 export struct Permission { key: string, title: string, help: string, on: bool, fields: int, added: int }
 export struct Record { id: string, title: string, when: string, size: string, status: string, tone: Tone, failure: string, can-retry: bool }
@@ -208,7 +208,6 @@ export component PrivacyPage inherits Rectangle {
             height: Ink.control-height; spacing: Ink.space-3;
             PageTitle { text: "Privacy"; vertical-alignment: center; horizontal-stretch: 1; }
             Action { label: "Report a problem"; icon: "flag"; activate => { root.report(); } }
-            Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { root.back(); } }
         }
         if Privacy.error != "": ReadFailure { }
         HorizontalLayout {
@@ -238,7 +237,7 @@ export component PrivacyPage inherits Rectangle {
                         SectionTitle { text: Privacy.blocked ? "Sharing paused" : "Share with the PengVIn team"; }
                         if Privacy.changed: HorizontalLayout {
                             padding-top: Ink.space-3; spacing: Ink.space-2;
-                            VerticalLayout { alignment: start; padding-top: 1px; Glyph { name: "alert"; colour: Ink.warn-text; } }
+                            VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.warn-text; } }
                             Text {
                                 text: Privacy.added == 1 ? "This version records 1 new field. Affected permissions are off."
                                     : Privacy.added > 1 ? "This version records " + Privacy.added + " new fields. Affected permissions are off."

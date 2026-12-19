@@ -30,6 +30,7 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use pengvin_linux::clock::{self, Deadline};
 use pengvin_probe::{Condvar, Mutex};
 
 pub(crate) use schedule::{Display, Target};
@@ -88,7 +89,9 @@ impl Clock for System {
         }
         if t - now > SPIN_TAIL_NS {
             let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Limiter, 0, 0);
-            std::thread::sleep(std::time::Duration::from_nanos(t - now - SPIN_TAIL_NS));
+            // A preemption here or a signal during the sleep must not move the frame deadline.
+            let wake = std::time::Duration::from_nanos(t - SPIN_TAIL_NS);
+            clock::sleep_until(Deadline::Monotonic(wake));
         }
         while self.now() < t {
             std::hint::spin_loop();

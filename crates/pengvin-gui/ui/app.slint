@@ -1,8 +1,8 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
-import { Ink, Motion, Theme, Tone, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
 export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
-import { ScrollView, ListView } from "std-widgets.slint";
+import { ScrollView, ListView } from "kit.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, RunScene, FrameBand } from "details.slint";
 import { ExperimentsIntro } from "experiments-intro.slint";
 import { ExperimentsPage } from "experiments.slint";
@@ -22,6 +22,15 @@ export enum ControllerFamily { disconnected, xbox, play-station, nintendo }
 export global Nav {
     in property <ControllerFamily> controller-family;
     in-out property <int> cancel;
+    // The width of the sidebar beside Settings and the launcher's own pages: the controller starts on the page beside it.
+    out property <length> sidebar-width: 272px;
+    // Where a tab switch lands, and whether the page is fading out before it.
+    in-out property <Page> target;
+    in-out property <bool> leaving;
+    // Goes to a page through the same fade as the header's tabs: the window acts on each request.
+    in-out property <int> requests;
+    in-out property <Page> asked;
+    public function go(page: Page) { root.asked = page; root.requests += 1; }
     out property <string> left-shoulder: root.controller-family == ControllerFamily.play-station ? "L1" : root.controller-family == ControllerFamily.nintendo ? "L" : "LB";
     out property <string> right-shoulder: root.controller-family == ControllerFamily.play-station ? "R1" : root.controller-family == ControllerFamily.nintendo ? "R" : "RB";
 }
@@ -29,7 +38,7 @@ export struct PreviousBuild { id: string, short: string, date: string, subject: 
 export enum UpdateStage { sync, verify, build, install }
 export struct UpdateProgress { stage: UpdateStage, detail: string, count: string, target: string }
 export enum Mark { ok, problem, note }
-export enum CheckAction { none, choose-game, setup, settings, bindings }
+export enum CheckAction { none, choose-game, setup, settings, bindings, lanes }
 export enum StepState { done, needed, optional, skipped, running, failed }
 export enum Component { mesa, fsr4, fsr-mfg, ray-regeneration, dlss, dlssg, xess, xefg, apex-nr }
 export enum SettingKind { toggle, choice, text, path, bindings, slider }
@@ -46,13 +55,32 @@ export struct Place { label: string, icon: string, shown: string, path: string }
 export struct TransferItem { group: string, key: string, title: string, detail: string, heading: bool, on: bool, some: bool, open: bool }
 export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
+export struct BenchmarkSummary { shown: bool, fps: string, low: string, when: string, setup: string, best: string, best-when: string }
 export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string }
 
+
+// One label of the Controls drawing and the button it points at, in drawing units. Align: 0 left, 1 centre, 2 right.
+export struct Callout { label: string, x: float, y: float, align: int, dot-x: float, dot-y: float }
+export struct ControlsLayout { width: float, height: float, glyph-x: float, glyph-y: float, glyph-width: float, glyph-height: float, lines: string, callouts: [Callout] }
+// A key of the Controls keyboard, in drawing units. Name is what the bindings file calls it, empty when it takes no
+// actions; chosen holds the rebind card's picks, as places in key-actions.
+export struct KeyCap { id: string, name: string, x: float, y: float, width: float, height: float, count: int, summary: string, chosen: [int], more: int }
 export struct BindingRow { index: int, action: string, context: string, key: string, choice: int }
 export struct AchievementItem { id: string, name: string, description: string, gamerscore: int, unlocked: bool, unlocked-at: string, progress: int, hidden: bool, revealed: bool, has-icon: bool, icon: image }
 
 export global App {
+    // How many of the groups are the title's own; the rest are developer settings.
+    in property <int> title-groups;
     in property <[BindingRow]> binding-rows;
+    // The Controls section, kept out of sight until rebinding comes with it.
+    in property <bool> controls-ready;
+    in property <[ControlsLayout]> controls;
+    in-out property <int> controls-device;
+    in property <[KeyCap]> key-caps;
+    // Every action a key can take, after "None".
+    in property <[string]> key-actions;
+    // Gives a key, by name, the actions at these places in key-actions.
+    callback bind-key(string, [int]);
     in property <[string]> keys;
     in property <bool> bindings-dirty;
     callback edit-bindings();
@@ -100,9 +128,43 @@ export global App {
     /// What is wrong with the graphics card and how to fix it, shown above every page; empty when nothing is.
     in property <string> card-warning;
     in property <string> card-fix;
+    // The card's link as PengVIn read it, why it is narrow, and whether it still carries enough for the title.
+    in property <string> card-link;
+    in property <string> card-cause;
+    in property <bool> card-plenty;
     in property <string> caption;
     in property <[CheckItem]> checks;
     in-out property <bool> checks-open;
+    in-out property <bool> lanes-open;
+    in-out property <bool> update-open;
+    // PengVIn draws its own title bar: the header moves the window, and these do what the window's buttons did.
+    in property <bool> window-maximized;
+    callback minimize-window();
+    callback toggle-maximize-window();
+    callback close-window();
+    // 0 to 7: north, north-east, east, south-east, south, south-west, west, north-west.
+    callback resize-window(int);
+    // The first run, held in PengVIn until Finish: the title folder, saves to bring, and the graphics Quick settings
+    // holds.
+    in-out property <bool> welcome-open;
+    in-out property <int> welcome-step;
+    in property <string> welcome-game;
+    in property <string> welcome-game-note;
+    in property <bool> welcome-game-ok;
+    in property <[string]> welcome-saves;
+    in property <int> welcome-gpu;
+    in property <int> welcome-monitor;
+    in property <[string]> welcome-resolutions;
+    in property <int> welcome-resolution;
+    in property <int> welcome-console: 1;
+    callback welcome-pick-game();
+    callback welcome-add-saves();
+    callback welcome-remove-saves(int);
+    callback welcome-pick-gpu(int);
+    callback welcome-pick-monitor(int);
+    callback welcome-pick-resolution(int);
+    callback welcome-pick-console(int);
+    callback welcome-finish();
     in-out property <bool> setup-open;
     in property <string> fluxer-url: "https://fluxer.gg/eP3RLDyP";
     in-out property <bool> fluxer-open;
@@ -112,6 +174,7 @@ export global App {
     callback join-fluxer();
     callback dismiss-fluxer-forever();
     callback dismiss-card-warning();
+    callback hide-card-warning();
     in property <string> last-title;
     in property <string> last-detail;
     in property <bool> last-bad;
@@ -194,6 +257,12 @@ export global App {
     callback cancel-confirm();
     in property <[string]> groups;
     in property <string> group;
+    // What Settings shows: 0 a group of settings (or a search), 1 Appearance, 2 Import and export.
+    in-out property <int> settings-section;
+    // Incremented on settings write error so SettingRow clears its flipped/pick state.
+    in-out property <int> settings-reset: 0;
+    // Where `group` sits in `groups`, -1 when it is not there.
+    in property <int> group-index: -1;
     in property <[SettingItem]> settings;
     in property <string> settings-place;
     in property <bool> show-diagnostics;
@@ -205,6 +274,7 @@ export global App {
     in property <string> logs-folder;
     in property <bool> reading-history;
     in property <[BenchmarkRunItem]> benchmark-runs;
+    in property <BenchmarkSummary> benchmark-summary;
     in property <string> benchmark-folder;
     in property <string> benchmark-status;
     out property <bool> benchmarking: root.activity == Activity.benchmarking;
@@ -284,7 +354,9 @@ export global App {
     callback refresh();
     callback open(string);
     callback choose-game();
-    callback add-to-steam(bool);
+    // Whether it opens the title rather than the launcher, and the profile it opens to, as an index into
+    // `profiles` (-1 for the one open now).
+    callback add-to-steam(bool, int);
     in property <bool> adding-to-steam;
     callback set-switch(string, bool);
     callback set-text(string, string);
@@ -346,7 +418,7 @@ component JobPill inherits Pressable {
         if App.activity == Activity.setting-up {
             App.open-setup();
         } else {
-            App.navigate(App.activity == Activity.playing ? (App.preparing ? Page.home : Page.logs) : App.activity == Activity.updating ? Page.updates : Page.benchmark);
+            Nav.go(App.activity == Activity.playing ? (App.preparing ? Page.home : Page.logs) : App.activity == Activity.updating ? Page.updates : Page.benchmark);
         }
     }
     Rectangle {
@@ -392,22 +464,29 @@ component QuickSettingsPicker inherits Pressable {
             alignment: center; padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-2;
             VerticalLayout { alignment: center; Glyph { name: "sliders"; colour: App.free ? Ink.muted : Ink.disabled; width: Ink.icon-size; height: Ink.icon-size; } }
             Text { text: "Quick settings"; color: App.free ? Ink.text : Ink.disabled; font-size: Ink.body-size; font-weight: Ink.semibold; vertical-alignment: center; }
-            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: App.free ? Ink.muted : Ink.disabled; width: Ink.icon-size; height: Ink.icon-size; } }
+            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: App.free ? Ink.muted : Ink.disabled; width: Ink.icon-size; height: Ink.icon-size;
+                transform-rotation: root.menu-open ? 180deg : 0deg; animate transform-rotation { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; } } }
         }
     }
+    property <bool> leaving;
+    function leave() { if root.leaving { return; } root.leaving = true; gone.running = true; }
+    gone := Timer { interval: Ink.motion ? Motion.quick : 1ms; running: false; triggered => { self.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); } }
     menu := PopupWindow {
-        close-policy: PopupClosePolicy.close-on-click-outside;
-        x: 0px; y: parent.height + Ink.space-2;
-        width: 316px;
-        Rectangle {
-            property <bool> open;
-            init => { self.open = true; }
-            opacity: self.open ? 1 : 0;
-            transform-scale: self.open ? 1 : 0.96;
-            transform-origin: { x: Ink.space-6, y: 0px };
-            animate opacity, transform-scale { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
-            background: Ink.raised; border-radius: Ink.control-radius + 2px; border-width: 1px; border-color: Ink.line;
-            drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: #00000060;
+        close-policy: PopupClosePolicy.no-auto-close;
+        // Over the whole window: a click outside the card fades it out.
+        x: -root.absolute-position.x; y: -root.absolute-position.y;
+        width: Ink.window-width; height: Ink.window-height;
+        forward-focus: dismiss;
+        // Escape from anywhere in it reaches this scope, which the controller does not stop on.
+        dismiss := FocusScope { focus-on-tab-navigation: false;
+        // Backing out closes it at once, so the next key already reaches the page.
+        key-pressed(event) => { if event.text == Key.Escape { gone.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); return accept; } reject }
+        TouchArea { clicked => { root.leave(); } }
+        MenuCard {
+            width: 316px; height: self.preferred-height;
+            x: root.absolute-position.x + (root.width - self.width) / 2; y: root.absolute-position.y + root.height + Ink.space-2;
+            grow-x: self.width / 2; grow-y: 0px; leaving: root.leaving;
+            TouchArea {}
             VerticalLayout {
                 padding: Ink.space-2; spacing: Ink.space-2;
                 // 1. Output display
@@ -416,42 +495,7 @@ component QuickSettingsPicker inherits Pressable {
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: Ink.space-1;
                         Text { text: "Output display"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
                     }
-                    if App.monitors.length > 0: Rectangle {
-                        height: App.monitors.length * 36px - 2px;
-                        if App.monitor >= 0 && App.monitor < App.monitors.length: Rectangle {
-                            x: 0px; width: parent.width; height: 34px;
-                            y: App.monitor * 36px;
-                            border-radius: Ink.control-radius - 2px;
-                            background: Ink.accent;
-                            animate y { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
-                        }
-                        for m[i] in App.monitors: Pressable {
-                            x: 0px; width: parent.width; y: i * 36px; height: 34px; enabled: App.free;
-                            feedback: false; focus-ring: false;
-                            accessible-role: AccessibleRole.list-item; accessible-label: m; accessible-item-selected: i == App.monitor;
-                            activate => { App.select-monitor(i); }
-                            Rectangle {
-                                border-radius: Ink.control-radius - 2px;
-                                background: i != App.monitor && parent.hovered ? Ink.control : transparent;
-                                border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
-                                border-color: Ink.focus;
-                                animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
-                                HorizontalLayout {
-                                    padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-2;
-                                    VerticalLayout { alignment: center; Glyph { name: "monitor"; colour: i == App.monitor ? Ink.on-accent : Ink.muted; width: 14px; height: 14px; } }
-                                    Text { text: m; color: i == App.monitor ? Ink.on-accent : App.free ? Ink.text : Ink.disabled; font-size: Ink.label-size; font-weight: i == App.monitor ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; } }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Glyph {
-                                            name: "check"; colour: Ink.on-accent; width: 14px; height: 14px;
-                                            opacity: i == App.monitor ? 1 : 0;
-                                            animate opacity { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    if App.monitors.length > 0: ChoiceList { model: App.monitors; current: App.monitor; icon: "monitor"; enabled: App.free; picked(i) => { App.select-monitor(i); } }
                 }
                 Rectangle { height: 1px; background: Ink.line-soft; }
                 // 2. GPU
@@ -464,42 +508,7 @@ component QuickSettingsPicker inherits Pressable {
                         padding-left: Ink.space-3; height: 34px;
                         Text { text: "System default"; color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; }
                     }
-                    if App.gpus.length > 0: Rectangle {
-                        height: App.gpus.length * 36px - 2px;
-                        if App.gpu >= 0 && App.gpu < App.gpus.length: Rectangle {
-                            x: 0px; width: parent.width; height: 34px;
-                            y: App.gpu * 36px;
-                            border-radius: Ink.control-radius - 2px;
-                            background: Ink.accent;
-                            animate y { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
-                        }
-                        for g[i] in App.gpus: Pressable {
-                            x: 0px; width: parent.width; y: i * 36px; height: 34px; enabled: App.free;
-                            feedback: false; focus-ring: false;
-                            accessible-role: AccessibleRole.list-item; accessible-label: g; accessible-item-selected: i == App.gpu;
-                            activate => { App.select-gpu(i); }
-                            Rectangle {
-                                border-radius: Ink.control-radius - 2px;
-                                background: i != App.gpu && parent.hovered ? Ink.control : transparent;
-                                border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
-                                border-color: Ink.focus;
-                                animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
-                                HorizontalLayout {
-                                    padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-2;
-                                    VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: i == App.gpu ? Ink.on-accent : Ink.muted; width: 14px; height: 14px; } }
-                                    Text { text: g; color: i == App.gpu ? Ink.on-accent : App.free ? Ink.text : Ink.disabled; font-size: Ink.label-size; font-weight: i == App.gpu ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; } }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Glyph {
-                                            name: "check"; colour: Ink.on-accent; width: 14px; height: 14px;
-                                            opacity: i == App.gpu ? 1 : 0;
-                                            animate opacity { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    if App.gpus.length > 0: ChoiceList { model: App.gpus; current: App.gpu; icon: "cpu"; enabled: App.free; picked(i) => { App.select-gpu(i); } }
                 }
                 Rectangle { height: 1px; background: Ink.line-soft; }
                 // 3. Console mode (Series S or Series X)
@@ -518,6 +527,7 @@ component QuickSettingsPicker inherits Pressable {
                 }
             }
         }
+        }
     }
 }
 
@@ -532,7 +542,7 @@ component ProfileSwitcher inherits Pressable {
     activate => { root.popup-token = Ink.popup-seq; Ink.popup-seq += 1; Ink.active-popup = root.popup-token; menu.show(); Ink.popup-shown(); }
     Rectangle {
         border-radius: 18px;
-        background: parent.hovered || root.menu-open ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        background: parent.hovered || root.menu-open ? Ink.control-hover : Ink.raised.transparentize(6%);
         border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
         border-color: Ink.focus;
         drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000040;
@@ -541,23 +551,29 @@ component ProfileSwitcher inherits Pressable {
             padding-left: Ink.space-3 + 2px; padding-right: Ink.space-3; spacing: Ink.space-2;
             Rectangle { width: 8px; for p in App.profiles: Dot { visible: p.active; colour: p.colour; y: (parent.height - self.height) / 2; } }
             name := Text { text: App.profile; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: Ink.muted; } }
+            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: Ink.muted;
+                transform-rotation: root.menu-open ? 180deg : 0deg; animate transform-rotation { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; } } }
         }
     }
+    property <bool> leaving;
+    function leave() { if root.leaving { return; } root.leaving = true; gone.running = true; }
+    gone := Timer { interval: Ink.motion ? Motion.quick : 1ms; running: false; triggered => { self.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); } }
     menu := PopupWindow {
-        close-policy: PopupClosePolicy.close-on-click-outside;
-        x: parent.width - self.width; y: parent.height + Ink.space-2;
-        width: 280px;
-        Rectangle {
-            // Grows out of the switcher it hangs from, each time it opens.
-            property <bool> open;
-            init => { self.open = true; }
-            opacity: self.open ? 1 : 0;
-            transform-scale: self.open ? 1 : 0.96;
-            transform-origin: { x: self.width - Ink.space-6, y: 0px };
-            animate opacity, transform-scale { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
-            background: Ink.raised; border-radius: Ink.control-radius + 2px; border-width: 1px; border-color: Ink.line;
-            drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: #00000060;
+        close-policy: PopupClosePolicy.no-auto-close;
+        // Over the whole window: a click outside the card fades it out.
+        x: -root.absolute-position.x; y: -root.absolute-position.y;
+        width: Ink.window-width; height: Ink.window-height;
+        forward-focus: dismiss;
+        // Escape from anywhere in it reaches this scope, which the controller does not stop on.
+        dismiss := FocusScope { focus-on-tab-navigation: false;
+        // Backing out closes it at once, so the next key already reaches the page.
+        key-pressed(event) => { if event.text == Key.Escape { gone.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); return accept; } reject }
+        TouchArea { clicked => { root.leave(); } }
+        MenuCard {
+            width: 280px; height: self.preferred-height;
+            x: root.absolute-position.x; y: root.absolute-position.y + root.height + Ink.space-2;
+            grow-x: Ink.space-6; grow-y: 0px; leaving: root.leaving;
+            TouchArea {}
             VerticalLayout {
                 padding: Ink.space-1 + 2px; spacing: 2px;
                 HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: "Profiles"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
@@ -570,7 +586,7 @@ component ProfileSwitcher inherits Pressable {
                         for p[i] in App.profiles: Pressable {
                             height: 40px; enabled: App.free;
                             accessible-role: AccessibleRole.list-item; accessible-label: p.name; accessible-item-selected: p.active;
-                            activate => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); App.select-profile(i); }
+                            activate => { root.leave(); App.select-profile(i); }
                             Rectangle {
                                 border-radius: Ink.control-radius - 2px; background: p.active ? Ink.selected : transparent;
                                 HorizontalLayout {
@@ -587,7 +603,7 @@ component ProfileSwitcher inherits Pressable {
                 Pressable {
                     height: 40px;
                     accessible-role: button; accessible-label: "Manage profiles";
-                    activate => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); App.navigate(Page.profiles); }
+                    activate => { root.leave(); Nav.go(Page.profiles); }
                     HorizontalLayout {
                         padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
                         VerticalLayout { alignment: center; Glyph { name: "sliders"; colour: Ink.muted; width: 14px; height: 14px; } }
@@ -595,6 +611,7 @@ component ProfileSwitcher inherits Pressable {
                     }
                 }
             }
+        }
         }
     }
 }
@@ -651,18 +668,53 @@ component HeaderDivider inherits Rectangle {
     background: Ink.line;
 }
 
+// A new build waits: red, beside the window's buttons, and it opens the update with its changes.
+component UpdateButton inherits Pressable {
+    width: 36px; height: 36px;
+    feedback: false; focus-ring: false;
+    accessible-role: button; accessible-label: App.restart-offered ? "Restart to finish updating" : "Update available";
+    activate => { App.update-open = true; }
+    Rectangle {
+        border-radius: Ink.control-radius;
+        background: root.hovered ? Ink.accent.transparentize(70%) : Ink.accent.transparentize(84%);
+        transform-scale: root.pressed ? Motion.press-scale : 1;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        animate transform-scale { duration: Motion.press; easing: Motion.ease-out; enabled: Ink.motion; }
+        Glyph { name: App.restart-offered ? "refresh" : "download"; colour: Ink.accent; width: 20px; height: 20px; }
+    }
+    property <string> tip: App.restart-offered ? "Restart to finish updating" : "Update available";
+    Tooltip { text: @markdown("\{root.tip}"); }
+}
+
 component Header inherits Rectangle {
+    // A press on the header's empty space, which ends the opening as a press anywhere else does.
+    callback pressed-empty();
+    callback switch(Page);
+    // The tab a switch lands on lights up at once, while the page still fades.
+    property <int> tab: !Nav.leaving ? App.main-tab : Nav.target == Page.experiments ? 0 : Nav.target == Page.mods ? 3
+        : Nav.target == Page.benchmark || Nav.target == Page.details ? 4 : Nav.target == Page.home ? 2 : 1;
     height: Ink.header-height; background: Ink.page;
+    // It covers the window's top corners, so it rounds them as the window does.
+    border-top-left-radius: Ink.window-radius; border-top-right-radius: Ink.window-radius;
     property <bool> showing-job: (App.page == Page.updates && App.activity == Activity.updating)
         || (App.setup-open && App.activity == Activity.setting-up)
         || (App.preparing && ((App.page == Page.home && App.activity == Activity.playing) || (App.page == Page.benchmark && App.benchmarking)));
-    property <length> pad: Ink.page-padding - Ink.space-1;
+    property <length> pad: Ink.space-3;
     property <bool> tight: root.width < 1180px;
     // Center PengVIn in the header while preventing the right wing from colliding with active job/profile pills on narrow windows.
     property <length> ideal-home-x: (root.width - tab-home.preferred-width) / 2;
-    property <length> min-home-x: root.pad + left-wing.preferred-width;
+    property <length> min-home-x: root.pad + profiles.preferred-width + Ink.space-4 + left-wing.preferred-width;
     property <length> max-home-x: max(root.min-home-x, root.width - root.pad - utils.preferred-width - Ink.space-4 - right-wing.preferred-width - tab-home.preferred-width);
     property <length> home-x: clamp(root.ideal-home-x, root.min-home-x, root.max-home-x);
+    // Empty header space moves the window, and a double click maximizes it; the tabs and buttons above take their own
+    // clicks.
+    WindowMoveArea {
+        width: parent.width; height: parent.height;
+        TouchArea {
+            double-clicked => { App.toggle-maximize-window(); }
+            pointer-event(e) => { if e.kind == PointerEventKind.down { root.pressed-empty(); } }
+        }
+    }
     Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
     left-wing := HorizontalLayout {
         x: root.home-x - self.width; y: 0px; width: self.preferred-width; height: parent.height;
@@ -671,32 +723,48 @@ component Header inherits Rectangle {
             padding-right: Ink.space-2;
             VerticalLayout { alignment: center; ShoulderHint { label: Nav.left-shoulder; available: App.main-tab > 0; } }
         }
-        tab-experiments := Tab { label: "Experiments"; dot: Lab.working; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 0; activate => { App.navigate(Page.experiments); } }
-        tab-settings := Tab { label: "Settings"; dot: App.announce-update; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 1; activate => { App.navigate(Page.settings); } }
+        tab-experiments := Tab { label: "Experiments"; dot: Lab.working; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: root.tab == 0; activate => { root.switch(Page.experiments); } }
+        tab-settings := Tab { label: "Settings"; dot: App.announce-update; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: root.tab == 1; activate => { root.switch(Page.settings); } }
         VerticalLayout { alignment: center; padding-left: Ink.space-2; padding-right: Ink.space-1; HeaderDivider {} }
     }
     tab-home := WordmarkTab {
         x: root.home-x; y: 0px; width: self.preferred-width;
         pad-x: root.tight ? Ink.space-3 : Ink.space-4;
-        selected: App.main-tab == 2;
-        activate => { App.navigate(Page.home); }
+        selected: root.tab == 2;
+        activate => { root.switch(Page.home); }
     }
     right-wing := HorizontalLayout {
         x: root.home-x + tab-home.width; y: 0px; width: self.preferred-width; height: parent.height;
         spacing: 0px;
         VerticalLayout { alignment: center; padding-left: Ink.space-1; padding-right: Ink.space-2; HeaderDivider {} }
-        tab-mods := Tab { label: "Mods"; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 3; activate => { App.navigate(Page.mods); } }
-        tab-benchmark := Tab { label: "Benchmarks"; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 4; activate => { App.navigate(Page.benchmark); } }
+        tab-mods := Tab { label: "Mods"; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: root.tab == 3; activate => { root.switch(Page.mods); } }
+        tab-benchmark := Tab { label: "Benchmarks"; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: root.tab == 4; activate => { root.switch(Page.benchmark); } }
         if Ink.controller-active && Nav.controller-family != ControllerFamily.disconnected: HorizontalLayout {
             padding-left: Ink.space-2;
             VerticalLayout { alignment: center; ShoulderHint { label: Nav.right-shoulder; right: true; available: App.main-tab < 4; } }
         }
     }
+    // The profile picker at the left end, across from the window's own buttons. It follows the tabs in the
+    // keyboard order, as it did at the right end.
+    profiles := HorizontalLayout {
+        x: root.pad; y: 0px; width: self.preferred-width; height: parent.height;
+        if App.page != Page.bindings: VerticalLayout { alignment: center; ProfileSwitcher {} }
+    }
     utils := HorizontalLayout {
         x: root.width - root.pad - self.width; y: 0px; width: self.preferred-width; height: parent.height;
         spacing: Ink.space-3;
         if App.job != "" && !root.showing-job: VerticalLayout { alignment: center; JobPill {} }
-        if App.page != Page.bindings: VerticalLayout { alignment: center; ProfileSwitcher {} }
+        if App.has-install && (App.update-offer != "" || App.restart-offered): HorizontalLayout {
+            spacing: Ink.space-3;
+            VerticalLayout { alignment: center; UpdateButton {} }
+            VerticalLayout { alignment: center; HeaderDivider {} }
+        }
+        HorizontalLayout {
+            spacing: Ink.space-1;
+            VerticalLayout { alignment: center; IconButton { icon: "minus"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: "Minimize"; activate => { App.minimize-window(); } } }
+            VerticalLayout { alignment: center; IconButton { icon: App.window-maximized ? "squares" : "square"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: App.window-maximized ? "Restore" : "Maximize"; activate => { App.toggle-maximize-window(); } } }
+            VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: "Close window"; activate => { App.close-window(); } } }
+        }
     }
     // One accent underline that slides to the chosen tab.
     property <{x: length, w: length}> indicator: tab-home.selected ? tab-home.indicator : tab-mods.selected ? tab-mods.indicator : tab-settings.selected ? tab-settings.indicator : tab-experiments.selected ? tab-experiments.indicator : tab-benchmark.indicator;
@@ -716,36 +784,44 @@ component StatusRow inherits Pressable {
     enabled: root.opens;
     feedback: root.opens;
     feedback-radius: Ink.control-radius;
+    // In a table it lines up with the rows around it instead of carrying its own margin.
+    in property <bool> flush;
     activate => { root.open = !root.open; }
-    min-height: Ink.row-height;
-    HorizontalLayout {
-        padding-left: Ink.space-4; padding-right: Ink.space-4;
+    min-height: max(Ink.row-height, inner.preferred-height);
+    preferred-height: self.min-height;
+    inner := VerticalLayout {
+        padding-left: root.flush ? 0px : Ink.space-4; padding-right: root.flush ? 0px : Ink.space-4;
         padding-top: Ink.space-3 + 2px; padding-bottom: Ink.space-3 + 2px;
-        spacing: Ink.space-3;
-        VerticalLayout { alignment: start; padding-top: Ink.space-1;
-            Icon { name: root.item.mark == Mark.ok ? "check" : root.item.mark == Mark.problem ? "cross" : "warning"; colour: root.item.mark == Mark.ok ? Ink.ok : root.item.mark == Mark.problem ? Ink.accent : Ink.warn; } }
-        VerticalLayout { spacing: 2px; horizontal-stretch: 1; alignment: center;
-            Text { text: root.item.title; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; }
-            Text { text: root.item.detail; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; min-height: self.preferred-height; }
-            if root.open: VerticalLayout {
-                padding-top: Ink.space-2; spacing: Ink.space-2;
-                for part in root.item.parts: HorizontalLayout {
-                    spacing: Ink.space-2;
-                    VerticalLayout { alignment: start; Icon { name: part.mark == Mark.ok ? "check" : "warning"; colour: part.mark == Mark.ok ? Ink.ok : Ink.warn; } }
-                    VerticalLayout { spacing: 2px; horizontal-stretch: 1;
-                        Text { text: part.title; color: Ink.text; font-size: Ink.caption-size; font-weight: Ink.semibold; }
-                        Text { text: part.detail; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; min-height: self.preferred-height; }
-                    }
+        spacing: Ink.space-2;
+        // The mark and the chevron sit level with the title and detail they belong to, open or not.
+        HorizontalLayout {
+            spacing: Ink.space-3;
+            VerticalLayout { alignment: center;
+                Icon { name: root.item.mark == Mark.ok ? "check" : root.item.mark == Mark.problem ? "cross" : "warning"; colour: root.item.mark == Mark.ok ? Ink.ok : root.item.mark == Mark.problem ? Ink.accent : Ink.warn; } }
+            VerticalLayout { spacing: 2px; horizontal-stretch: 1; alignment: center;
+                Text { text: root.item.title; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; }
+                Text { text: root.item.detail; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; min-height: self.preferred-height; }
+            }
+            if root.opens: VerticalLayout { alignment: center; Glyph { name: root.open ? "chevron-down" : "chevron-right"; colour: Ink.muted; } }
+            if root.item.action == CheckAction.bindings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.checks-open = false; App.edit-setting("input.key_binds"); } } }
+            if root.item.action == CheckAction.lanes: VerticalLayout { alignment: center; Action { label: "Details"; activate => { App.checks-open = false; App.lanes-open = true; } } }
+            if root.item.action == CheckAction.settings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.checks-open = false; App.settings-section = 0; Nav.go(Page.settings); } } }
+            if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: "Open DLL Manager"; enabled: App.free; activate => { App.open-setup(); } } }
+            if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: "Choose folder…"; kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }
+        }
+        if root.open: VerticalLayout {
+            padding-left: 18px + Ink.space-3; spacing: Ink.space-2;
+            for part in root.item.parts: HorizontalLayout {
+                spacing: Ink.space-2;
+                VerticalLayout { alignment: center; Icon { name: part.mark == Mark.ok ? "check" : "warning"; colour: part.mark == Mark.ok ? Ink.ok : Ink.warn; } }
+                VerticalLayout { spacing: 2px; horizontal-stretch: 1;
+                    Text { text: part.title; color: Ink.text; font-size: Ink.caption-size; font-weight: Ink.semibold; }
+                    Text { text: part.detail; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; min-height: self.preferred-height; }
                 }
             }
         }
-        if root.opens: VerticalLayout { alignment: start; padding-top: Ink.space-1; Glyph { name: root.open ? "chevron-down" : "chevron-right"; colour: Ink.muted; } }
-        if root.item.action == CheckAction.bindings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.checks-open = false; App.edit-setting("input.key_binds"); } } }
-        if root.item.action == CheckAction.settings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.checks-open = false; App.navigate(Page.settings); } } }
-        if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: "Open Setup"; enabled: App.free; activate => { App.open-setup(); } } }
-        if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: "Choose folder…"; kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }
     }
-    if root.divider: Rectangle { x: Ink.space-4; width: parent.width - Ink.space-4 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+    if root.divider: Rectangle { x: root.flush ? 0px : Ink.space-4; width: parent.width - self.x * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
 }
 
 // A table row of the Profiles card: a label column, a mono value and an optional action at the right.
@@ -773,9 +849,15 @@ component TableRow inherits Rectangle {
 // Page title with its actions at the right.
 component PageHeader inherits Rectangle {
     in property <string> title;
+    // Where the back arrow before the title leads; none without it.
+    in property <string> back;
+    callback go-back();
     height: Ink.control-height;
     HorizontalLayout {
         spacing: Ink.space-3;
+        if root.back != "": VerticalLayout { alignment: center;
+            IconButton { icon: "arrow-left"; quiet: true; accessible-label: "Back to " + root.back; activate => { root.go-back(); } Tooltip { text: @markdown("Back to \{root.back}"); } }
+        }
         PageTitle { text: root.title; vertical-alignment: center; horizontal-stretch: 1; }
         @children
     }
@@ -858,7 +940,7 @@ component FoldersButton inherits Pressable {
     activate => { root.popup-token = Ink.popup-seq; Ink.popup-seq += 1; Ink.active-popup = root.popup-token; menu.show(); Ink.popup-shown(); }
     Rectangle {
         border-radius: 20px;
-        background: parent.hovered || root.menu-open ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        background: parent.hovered || root.menu-open ? Ink.control-hover : Ink.raised.transparentize(6%);
         border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
         border-color: Ink.focus;
         drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000050;
@@ -867,24 +949,30 @@ component FoldersButton inherits Pressable {
             padding-left: Ink.space-3 + 2px; padding-right: Ink.space-3 + 2px; spacing: Ink.space-2;
             VerticalLayout { alignment: center; Glyph { name: "folder"; colour: Ink.muted; } }
             Text { text: "Files"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
-            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: Ink.muted; width: 14px; height: 14px; } }
+            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: Ink.muted; width: 14px; height: 14px;
+                transform-rotation: root.menu-open ? 0deg : 180deg; animate transform-rotation { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; } } }
         }
     }
     Tooltip { text: @markdown("Files, folders, and latest run log"); }
+    property <bool> leaving;
+    function leave() { if root.leaving { return; } root.leaving = true; gone.running = true; }
+    gone := Timer { interval: Ink.motion ? Motion.quick : 1ms; running: false; triggered => { self.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); } }
     menu := PopupWindow {
-        close-policy: PopupClosePolicy.close-on-click-outside;
-        x: parent.width - self.width; y: -self.height - Ink.space-2;
-        width: 276px;
-        height: menu-card.preferred-height;
-        menu-card := Rectangle {
-            property <bool> open;
-            init => { self.open = true; }
-            opacity: self.open ? 1 : 0;
-            transform-scale: self.open ? 1 : 0.96;
-            transform-origin: { x: self.width - Ink.space-6, y: self.height };
-            animate opacity, transform-scale { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
-            background: Ink.raised; border-radius: Ink.control-radius + 2px; border-width: 1px; border-color: Ink.line;
-            drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: #00000060;
+        close-policy: PopupClosePolicy.no-auto-close;
+        // Over the whole window: a click outside the card fades it out.
+        x: -root.absolute-position.x; y: -root.absolute-position.y;
+        width: Ink.window-width; height: Ink.window-height;
+        forward-focus: dismiss;
+        // Escape from anywhere in it reaches this scope, which the controller does not stop on.
+        dismiss := FocusScope { focus-on-tab-navigation: false;
+        // Backing out closes it at once, so the next key already reaches the page.
+        key-pressed(event) => { if event.text == Key.Escape { gone.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); return accept; } reject }
+        TouchArea { clicked => { root.leave(); } }
+        menu-card := MenuCard {
+            width: 276px; height: self.preferred-height;
+            x: root.absolute-position.x + root.width - self.width; y: root.absolute-position.y - self.height - Ink.space-2;
+            grow-x: self.width - Ink.space-6; grow-y: self.height; leaving: root.leaving;
+            TouchArea {}
             VerticalLayout {
                 padding: Ink.space-1 + 2px; spacing: 2px;
                 HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: "Files and folders"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
@@ -892,7 +980,7 @@ component FoldersButton inherits Pressable {
                     icon: place.icon;
                     label: place.label == "Title" ? "Title folder" : place.label;
                     path: place.path;
-                    picked => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); }
+                    picked => { root.leave(); }
                 }
                 Rectangle { height: 1px; background: Ink.line-soft; }
                 PlaceMenuRow {
@@ -900,16 +988,23 @@ component FoldersButton inherits Pressable {
                     label: "Latest run log";
                     has-action: App.has-last;
                     fallback: "No runs yet";
-                    picked => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); App.open-run-log(); }
+                    picked => { root.leave(); App.open-run-log(); }
+                }
+                PlaceMenuRow {
+                    icon: "box";
+                    label: "DLL Manager";
+                    has-action: true;
+                    picked => { root.leave(); App.open-setup(); }
                 }
                 PlaceMenuRow {
                     icon: "file-code";
                     label: "config.toml";
                     path: App.config-exists ? App.config-path : "";
                     fallback: "Uses defaults";
-                    picked => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); }
+                    picked => { root.leave(); }
                 }
             }
+        }
         }
     }
 }
@@ -921,10 +1016,10 @@ component ReportButton inherits Pressable {
     accessible-role: button; accessible-label: "Report a problem";
     feedback: false;
     focus-ring: false;
-    activate => { App.navigate(Page.reports); }
+    activate => { Nav.go(Page.reports); }
     Rectangle {
         border-radius: 20px;
-        background: parent.hovered ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        background: parent.hovered ? Ink.control-hover : Ink.raised.transparentize(6%);
         border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
         border-color: Ink.focus;
         drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000050;
@@ -941,27 +1036,30 @@ component ReportButton inherits Pressable {
 
 // Bottom-left Home requirements indicator: frosted glass icon only (check, warning, or cross); clicking opens ChecksModal.
 component ChecksStatusButton inherits Pressable {
-    width: 40px;
+    width: self.preferred-width;
     height: 40px;
-    feedback-radius: 20px;
+    preferred-width: label-row.preferred-width + 2px;
+    feedback: false;
     accessible-role: button; accessible-label: "Requirements: " + App.headline;
     focus-ring: false;
     activate => { App.open-checks(); }
     property <color> tone: App.checks-mark == Mark.problem ? Ink.accent : App.checks-mark == Mark.note ? Ink.warn : Ink.ok;
+    // Named, and washed red while something blocks a launch, so it is found before anyone asks.
+    property <color> rest: App.checks-mark == Mark.problem ? Ink.raised.mix(Ink.accent, 72%) : Ink.raised;
     Rectangle {
         border-radius: 20px;
-        background: parent.hovered ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
-        border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
+        background: root.hovered ? root.rest.mix(Ink.control-hover, 40%) : root.rest.transparentize(6%);
+        border-width: Ink.focus-visible && root.has-focus ? 2px : 0px;
         border-color: Ink.focus;
         drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000050;
-        transform-scale: parent.pressed ? Motion.press-scale : 1;
+        transform-scale: root.pressed ? Motion.press-scale : 1;
         animate transform-scale { duration: Motion.press; easing: Motion.ease-out; enabled: Ink.motion; }
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
-        Icon {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            name: App.checks-mark == Mark.ok ? "check" : App.checks-mark == Mark.problem ? "cross" : "warning";
-            colour: root.tone;
+        label-row := HorizontalLayout {
+            padding-left: Ink.space-3; padding-right: Ink.space-4; spacing: Ink.space-2;
+            VerticalLayout { alignment: center;
+                Icon { name: App.checks-mark == Mark.ok ? "check" : App.checks-mark == Mark.problem ? "cross" : "warning"; colour: root.tone; } }
+            Text { text: "Requirements"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
         }
     }
     Tooltip { text: @markdown("Requirements · \{App.headline}"); }
@@ -978,7 +1076,7 @@ component FluxerButton inherits Pressable {
     activate => { App.open-fluxer(); }
     Rectangle {
         border-radius: 20px;
-        background: parent.hovered ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        background: parent.hovered ? Ink.control-hover : Ink.raised.transparentize(6%);
         border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
         border-color: Ink.focus;
         drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000050;
@@ -1023,7 +1121,7 @@ component ShaderProgress inherits ShaderCard {
     stopping: App.stopping;
     if root.controls: HorizontalLayout {
         spacing: Ink.space-4;
-        TextLink { label: "View log"; activate => { App.navigate(Page.logs); } }
+        TextLink { label: "View log"; activate => { Nav.go(Page.logs); } }
         Rectangle { horizontal-stretch: 1; }
         StopAction {}
     }
@@ -1165,8 +1263,6 @@ component HomePage inherits Rectangle {
                                     height: stats-inner.preferred-height;
                                     background: @linear-gradient(180deg, Ink.control.transparentize(28%) 0%, Ink.raised.transparentize(38%) 100%);
                                     border-radius: Ink.control-radius + 2px;
-                                    border-width: 1px;
-                                    border-color: Ink.line.transparentize(15%);
                                     drop-shadow-blur: 24px;
                                     drop-shadow-offset-y: 8px;
                                     drop-shadow-color: #00000060;
@@ -1176,7 +1272,7 @@ component HomePage inherits Rectangle {
                                         HorizontalLayout {
                                             padding-left: 10px; padding-right: 10px;
                                             padding-top: 8px; padding-bottom: 8px;
-                                            horizontal-stretch: 0;
+                                            horizontal-stretch: 1;
                                             PlayStat { label: "Play time"; value: App.play-time; }
                                         }
                                         VerticalLayout { padding-top: 8px; padding-bottom: 8px; Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); } }
@@ -1271,12 +1367,23 @@ component HomePage inherits Rectangle {
                                         }
                                     }
                                 }
-                                if App.has-last && last-area.has-hover: Rectangle {
-                                    x: 0px; y: stats-card.height + Ink.space-2;
+                                // Fades in on hover and stays while the pointer crosses the gap onto it, so Open log can be clicked;
+                                // it fades out a moment after the pointer leaves both.
+                                if App.has-last: Rectangle {
+                                    x: 0px; y: stats-card.height;
                                     width: stats-card.width;
-                                    height: last-card.preferred-height;
+                                    height: last-card.preferred-height + Ink.space-2;
+                                    property <bool> showing;
+                                    property <bool> hot: last-area.has-hover || (self.showing && card-area.has-hover);
+                                    changed hot => { if self.hot { self.showing = true; linger.running = false; } else { linger.running = true; } }
+                                    linger := Timer { interval: 220ms; running: false; triggered => { self.running = false; parent.showing = false; } }
+                                    opacity: self.showing ? 1 : 0;
+                                    visible: self.opacity > 0.01;
+                                    animate opacity { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
+                                    card-area := TouchArea { enabled: parent.showing; mouse-cursor: pointer; clicked => { App.open-run-log(); } }
+                                Rectangle {
+                                    y: Ink.space-2; height: last-card.preferred-height;
                                     background: Ink.raised; border-radius: Ink.control-radius + 2px;
-                                    border-width: 1px; border-color: Ink.line;
                                     drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: #00000060;
                                     last-card := HorizontalLayout {
                                         padding: Ink.space-3; padding-left: Ink.space-4; padding-right: Ink.space-4;
@@ -1287,6 +1394,7 @@ component HomePage inherits Rectangle {
                                         }
                                         VerticalLayout { alignment: center; Text { text: "Open log"; color: Ink.link; font-size: Ink.caption-size; font-weight: Ink.medium; } }
                                     }
+                                }
                                 }
                             }
                         }
@@ -1405,7 +1513,7 @@ component ProfilesPage inherits Rectangle {
                         }
                         Rectangle { height: Ink.space-3; }
                         Rectangle { height: 1px; background: Ink.line-soft; }
-                        for c[i] in App.checks: StatusRow { item: c; }
+                        for c[i] in App.checks: StatusRow { item: c; flush: true; }
                     }
                 }
             }
@@ -1427,9 +1535,21 @@ component SettingRow inherits Rectangle {
     in property <SettingItem> item;
     in property <bool> divider: true;
     in property <bool> picked;
+    in property <int> settings-reset: 0;
     property <bool> custom;
     property <int> cancel: Nav.cancel;
     changed cancel => { root.custom = false; }
+    // A switch or a pick shows at once; the page reads the file back a moment later and these give way to it.
+    property <bool> flipped;
+    property <int> pick: -1;
+    property <bool> saved-on: root.item.on;
+    property <int> saved-choice: root.item.chosen;
+    changed saved-on => { root.flipped = false; }
+    changed saved-choice => { root.pick = -1; }
+    // On settings write error, App.settings-reset increments: clear flipped/pick so they don't stay stuck.
+    changed settings-reset => { root.flipped = false; root.pick = -1; }
+    property <bool> on: root.flipped ? !root.item.on : root.item.on;
+    property <bool> resettable: root.item.resettable || root.flipped || root.pick >= 0;
     property <bool> wide: root.item.kind == SettingKind.path || root.item.kind == SettingKind.bindings;
     property <bool> editable: App.free && !root.item.unavailable;
     property <length> control-width: root.wide ? Ink.control-column-width + Ink.space-8 * 2 : Ink.control-column-width;
@@ -1445,7 +1565,7 @@ component SettingRow inherits Rectangle {
       // The row's least height: the shared row height, or the control column's.
       Rectangle { width: 0px; min-height: max(root.item.help != "" ? Ink.row-height-help : Ink.row-height, controls.preferred-height + Ink.space-3 * 2); }
       VerticalLayout {
-        padding-top: Ink.space-3; padding-bottom: Ink.space-3; padding-right: root.control-width + Ink.space-5;
+        padding-top: Ink.space-3; padding-bottom: Ink.space-3; padding-right: root.control-width + Ink.space-5 + 24px + Ink.space-2;
         alignment: center; spacing: 2px; horizontal-stretch: 1;
             HorizontalLayout {
                 spacing: Ink.space-2; alignment: start;
@@ -1453,11 +1573,20 @@ component SettingRow inherits Rectangle {
                     text: root.item.title; color: root.item.unavailable ? Ink.disabled : Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide;
                     Tooltip { text: @markdown("`\{root.item.key}`"); }
                 }
-                if root.item.resettable: TextLink { label: App.default-profile ? "Reset" : "Inherit"; enabled: App.free; activate => { root.custom = false; App.clear(root.item.key); } }
             }
             if root.item.help != "": Text { text: root.item.help; color: root.item.warn || (root.item.unavailable && root.item.kind == SettingKind.bindings) ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
             if root.item.problem != "": Text { text: root.item.problem; color: Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; }
       }
+    }
+    // Reset sits just left of the control: a toggle keeps to the right of its column, the rest fill it.
+    IconButton {
+        icon: "undo"; quiet: true; size: 24px; colour: Ink.muted; enabled: App.free && root.resettable; accessible-label: "Reset to default";
+        opacity: root.resettable ? 1 : 0; visible: self.opacity > 0.01;
+        animate opacity { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
+        x: root.width - (root.item.kind == SettingKind.toggle ? 44px : root.control-width) - Ink.space-2 - self.width;
+        y: (root.height - self.height) / 2;
+        Tooltip { text: @markdown("Reset to default"); }
+        activate => { root.custom = false; root.flipped = false; root.pick = -1; App.clear(root.item.key); }
     }
     controls := VerticalLayout {
             x: root.width - root.control-width; width: root.control-width;
@@ -1473,12 +1602,12 @@ component SettingRow inherits Rectangle {
             }
             if root.item.kind == SettingKind.choice: Select {
                 model: root.item.choices;
-                current-index: root.item.chosen;
-                display-value: root.item.shown;
+                current-index: root.pick >= 0 ? root.pick : root.item.chosen;
+                display-value: root.pick >= 0 ? root.item.choices[root.pick] : root.item.shown;
                 enabled: root.editable;
                 picked(index) => {
                     root.custom = root.item.open && index == root.item.choices.length - 1;
-                    if !root.custom { App.choose(root.item.key, index); }
+                    if !root.custom { root.pick = index == root.item.chosen ? -1 : index; App.choose(root.item.key, index); }
                 }
             }
             if root.custom: HorizontalLayout { spacing: Ink.space-2;
@@ -1491,7 +1620,7 @@ component SettingRow inherits Rectangle {
                 Action { label: "Apply"; enabled: root.editable; activate => { App.set-text(root.item.key, typed.text); root.custom = false; } }
                 IconButton { icon: "x"; quiet: true; accessible-label: "Cancel"; activate => { root.custom = false; } }
             }
-            if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.item.on; label: root.item.title; enabled: root.editable; toggled(on) => { App.set-switch(root.item.key, on); } } }
+            if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable; toggled(on) => { root.flipped = on != root.item.on; App.set-switch(root.item.key, on); } } }
             if root.item.kind == SettingKind.slider: Slider {
                 value: root.item.number; minimum: root.item.low; maximum: root.item.high; step: root.item.step;
                 label: root.item.title; enabled: root.editable;
@@ -1506,9 +1635,9 @@ component SettingRow inherits Rectangle {
 
 component BindingsPage inherits Rectangle {
     VerticalLayout { padding: Ink.page-padding; spacing: Ink.space-4;
-        PageHeader { title: "Key bindings";
+        PageHeader { title: "Key bindings"; back: "Settings"; go-back => { App.discard-bindings(); }
             Caption { text: App.profile; vertical-alignment: center; }
-            Action { label: App.bindings-dirty ? "Discard" : "Back"; activate => { App.discard-bindings(); } }
+            if App.bindings-dirty: Action { label: "Discard"; activate => { App.discard-bindings(); } }
             Action { label: "Save to profile"; kind: ActionKind.primary; enabled: App.bindings-dirty; activate => { App.save-bindings(); } }
         }
         TextField { placeholder: "Search actions or keys"; label: "Search bindings"; edited(query) => { App.search-bindings(query); } }
@@ -1554,82 +1683,146 @@ component TransferRow inherits Row {
     }
 }
 
+// One card of Settings: rows on the raised surface, inset from its edges.
+component SettingsCard inherits Rectangle {
+    background: Ink.raised;
+    border-radius: Ink.card-radius;
+    VerticalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5; @children }
+}
+
+// A section's name above its card.
+component SettingsHeading inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> note;
+    in property <bool> first;
+    padding-top: root.first ? 0px : Ink.space-6; padding-bottom: Ink.space-2; padding-left: 2px; spacing: Ink.space-3;
+    Text { text: root.text; color: Ink.muted; font-size: Ink.label-size; font-weight: Ink.semibold; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+    if root.note != "": Caption { text: root.note; vertical-alignment: center; wrap: no-wrap; }
+}
+
+// The settings of one group, of a search, or one of the launcher's own sections, with the group's name and a way to
+// reset all of it at the top. Each section is its own card.
+// A device seen from above, with a line from each bound button to its label.
+component ControlsDrawing inherits Rectangle {
+    in property <ControlsLayout> layout;
+    in property <int> device;
+    property <length> unit: self.width / max(1, root.layout.width);
+    height: root.layout.height * root.unit;
+    Image {
+        x: root.layout.glyph-x * root.unit; y: root.layout.glyph-y * root.unit;
+        width: root.layout.glyph-width * root.unit; height: root.layout.glyph-height * root.unit;
+        source: root.device == 0 ? @image-url("../assets/controllers/xbox.svg") : root.device == 1 ? @image-url("../assets/controllers/dualsense.svg")
+            : root.device == 2 ? @image-url("../assets/controllers/ds4.svg") : root.device == 3 ? @image-url("../assets/controllers/switch-pro.svg")
+            : root.device == 4 ? @image-url("../assets/controllers/steam-controller.svg") : @image-url("../assets/controllers/keyboard.svg");
+    }
+    Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: root.layout.width; viewbox-height: root.layout.height;
+        commands: root.layout.lines;
+        stroke: Ink.muted; stroke-width: 1px;
+    }
+    // The keyboard's keys: green with one action, yellow with several. A click opens the card that rebinds one.
+    property <int> editing: -1;
+    property <int> s0; property <int> s1; property <int> s2; property <int> s3;
+    if root.device == 5: Rectangle {
+        x: root.layout.glyph-x * root.unit; y: root.layout.glyph-y * root.unit;
+        width: root.layout.glyph-width * root.unit; height: root.layout.glyph-height * root.unit;
+        for k[i] in App.key-caps: Rectangle {
+            x: k.x * root.unit; y: k.y * root.unit; width: k.width * root.unit; height: k.height * root.unit;
+            border-radius: 6 * root.unit;
+            background: k.count > 1 ? Ink.warn.transparentize(25%) : k.count == 1 ? Ink.ok.transparentize(25%) : transparent;
+            border-width: key.has-hover && k.name != "" ? 1.5px : 0px; border-color: Ink.text;
+            key := TouchArea {
+                mouse-cursor: k.name != "" ? MouseCursor.pointer : MouseCursor.default;
+                clicked => {
+                    if k.name != "" {
+                        root.s0 = k.chosen[0]; root.s1 = k.chosen[1]; root.s2 = k.chosen[2]; root.s3 = k.chosen[3];
+                        root.editing = i;
+                    }
+                }
+            }
+            if k.count > 0: Tooltip { text: @markdown("\{k.summary}"); }
+        }
+    }
+    if root.editing >= 0: TouchArea { width: parent.width; height: parent.height; clicked => { root.editing = -1; } }
+    if root.editing >= 0 && root.editing < App.key-caps.length: card := MenuCard {
+        property <KeyCap> k: App.key-caps[root.editing];
+        width: 300px;
+        x: clamp((root.layout.glyph-x + self.k.x + self.k.width / 2) * root.unit - self.width / 2, 0px, root.width - self.width);
+        y: max(0px, (root.layout.glyph-y + self.k.y) * root.unit - self.height - 8px);
+        grow-x: self.width / 2; grow-y: self.height;
+        TouchArea {}
+        VerticalLayout {
+            padding: Ink.space-4; spacing: Ink.space-3;
+            Text { text: card.k.name; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; }
+            Select { model: App.key-actions; current-index: root.s0; picked(at) => { root.s0 = at; } }
+            Select { model: App.key-actions; current-index: root.s1; picked(at) => { root.s1 = at; } }
+            Select { model: App.key-actions; current-index: root.s2; picked(at) => { root.s2 = at; } }
+            Select { model: App.key-actions; current-index: root.s3; picked(at) => { root.s3 = at; } }
+            if card.k.more > 0: Caption { text: card.k.more == 1 ? "1 more action stays on this key." : card.k.more + " more actions stay on this key."; }
+            HorizontalLayout { alignment: end; spacing: Ink.space-2;
+                Action { label: "Cancel"; kind: ActionKind.quiet; activate => { root.editing = -1; } }
+                Action { label: "Save"; enabled: App.free;
+                    activate => { App.bind-key(App.key-caps[root.editing].name, [root.s0, root.s1, root.s2, root.s3]); root.editing = -1; } }
+            }
+        }
+    }
+    for c in root.layout.callouts: Rectangle {
+        x: c.dot-x * root.unit - 3px; y: c.dot-y * root.unit - 3px; width: 6px; height: 6px; border-radius: 3px; background: Ink.text;
+    }
+    for c in root.layout.callouts: Text {
+        // A centred label has its row's spacing in the drawing as room.
+        property <length> box: c.align == 1 ? 192 * root.unit : 240 * root.unit;
+        x: c.align == 0 ? c.x * root.unit : c.align == 1 ? c.x * root.unit - self.box / 2 : c.x * root.unit - self.box;
+        y: c.y * root.unit - 10px; width: self.box; height: 20px;
+        text: c.label; color: Ink.text; font-size: Ink.caption-size; vertical-alignment: center; overflow: elide;
+        horizontal-alignment: c.align == 0 ? TextHorizontalAlignment.left : c.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
+    }
+}
+
 component SettingsPage inherits Rectangle {
-    // The launcher's own sections, not groups of config.toml: Appearance, and Import and export.
-    property <bool> appearance;
-    property <bool> transfer;
-    property <bool> own: root.appearance || root.transfer;
     property <bool> show-error;
     property <bool> resetting;
     property <string> group: App.group;
     changed group => { root.resetting = false; }
+    property <bool> settings: App.settings-section == 0 && App.config-error == "";
+    // Rows past this width only spread the label and its control apart.
+    property <length> widest: 920px;
+    // Room past the widest rows, split to both sides so the column sits centred.
+    property <length> spare: max(0px, root.width - Ink.page-padding * 2 - root.widest);
     VerticalLayout {
-        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
+        padding-left: Ink.page-padding + root.spare / 2; padding-right: Ink.page-padding; padding-top: Ink.space-6;
         spacing: Ink.space-5;
-        PageHeader { title: "Settings";
-            Action { label: "Setup"; icon: "box"; activate => { App.open-setup(); } }
-            Action { label: "Updates and rollback"; icon: "download"; activate => { App.navigate(Page.updates); } }
-            Action { label: "Diagnostics"; icon: "activity"; activate => { App.navigate(Page.logs); } }
-            Action { label: "Privacy"; icon: "shield"; activate => { App.navigate(Page.privacy); } }
-        }
         HorizontalLayout {
-            spacing: Ink.space-5; vertical-stretch: 1;
-            Card {
-                width: Ink.rail-width;
-                VerticalLayout {
-                    padding: Ink.space-2; spacing: Ink.space-1;
-                    // Searches every group shown below: a word of a setting's name, key or help line.
-                    HorizontalLayout { padding-bottom: Ink.space-1;
-                        TextField {
-                            text <=> App.settings-query; placeholder: "Search settings"; label: "Search settings"; search: true; horizontal-stretch: 1;
-                            edited(text) => { root.appearance = false; root.transfer = false; App.search-settings(text); }
-                        }
-                    }
-                    // The rows close up where the whole list would not fit at full height, as in a small window, so
-                    // every group still shows above Diagnostics; past that the list scrolls.
-                    rail := ScrollView {
-                        vertical-stretch: 1;
-                        property <bool> compact: self.visible-height < (App.groups.length + 2) * (Ink.control-height + Ink.space-1) + Ink.space-2;
-                        VerticalLayout { alignment: start; spacing: Ink.space-1;
-                            RailItem { title: "Appearance"; icon: "contrast"; compact: rail.compact; selected: root.appearance; activate => { root.transfer = false; root.appearance = true; App.search-settings(""); } }
-                            RailItem { title: "Import and export"; icon: "save"; compact: rail.compact; selected: root.transfer; activate => { root.appearance = false; root.transfer = true; App.search-settings(""); } }
-                            if App.config-error != "": RailItem { title: "Configuration"; icon: "alert"; selected: !root.own; activate => { root.appearance = false; root.transfer = false; } }
-                            Rectangle { height: Ink.space-2; Rectangle { y: parent.height / 2; x: Ink.space-3; width: parent.width - Ink.space-3 * 2; height: 1px; background: Ink.line-soft; } }
-                            for g in App.groups: RailItem {
-                                title: g; compact: rail.compact; selected: !root.own && !App.settings-searching && g == App.group;
-                                icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Display" ? "monitor"
-                                    : g == "Input" ? "keyboard" : g == "Overlays" ? "activity" : g == "System" ? "cpu"
-                                    : g == "Profiling" ? "activity" : g == "Dev" ? "code" : "box";
-                                activate => { root.appearance = false; root.transfer = false; App.select-group(g); }
-                            }
-                        }
-                    }
-                    if App.config-error == "": Rectangle {
-                        border-radius: Ink.control-radius; background: Ink.control;
-                        HorizontalLayout {
-                            padding: Ink.space-3; spacing: Ink.space-3;
-                            VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
-                                Text { text: "Developer settings"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
-                                Text { text: "Profiling and debugging"; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
-                            }
-                            VerticalLayout { alignment: center; Toggle { checked: App.show-diagnostics; label: "Diagnostic settings"; toggled(v) => { App.toggle-diagnostics(v); } } }
-                        }
-                    }
+            height: Ink.control-height; spacing: Ink.space-3;
+            padding-right: root.spare / 2;
+            VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
+                PageTitle {
+                    text: App.settings-section == 1 ? "Appearance" : App.settings-section == 2 ? "Import and export" : App.settings-section == 3 ? "Controls"
+                        : App.config-error != "" ? "Configuration" : App.settings-searching ? "Search results" : App.group;
                 }
             }
-            Card {
-                horizontal-stretch: 1;
-                if root.appearance: VerticalLayout {
-                    padding: Ink.card-padding; alignment: start; spacing: 0px;
-                    Row { title: "Theme"; divider: App.has-install;
-                        Segmented {
-                            label: "Theme";
-                            model: ["Original", "Light", "Dark"];
-                            current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : 0;
-                            picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : Theme.original); }
-                        }
+            if root.settings && !App.settings-searching && App.group-reset && !root.resetting: VerticalLayout { alignment: center;
+                Action { label: "Reset all"; icon: "undo"; kind: ActionKind.quiet; enabled: App.free; activate => { root.resetting = true; } }
+            }
+            if root.settings && !App.settings-searching && root.resetting: HorizontalLayout { spacing: Ink.space-3;
+                Caption { text: "Reset every " + App.group + " setting to default?"; color: Ink.text; vertical-alignment: center; }
+                VerticalLayout { alignment: center; Action { label: "Cancel"; kind: ActionKind.quiet; activate => { root.resetting = false; } } }
+                VerticalLayout { alignment: center; Action { label: "Reset"; kind: ActionKind.danger; enabled: App.free; activate => { root.resetting = false; App.reset-group(); } } }
+            }
+        }
+        if App.settings-section == 1: VerticalLayout { alignment: start; padding-right: root.spare / 2;
+            SettingsCard {
+                Row { title: "Theme"; divider: App.has-install;
+                    Segmented {
+                        label: "Theme";
+                        model: ["Original", "Light", "Dark"];
+                        current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : 0;
+                        picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : Theme.original); }
                     }
-                    if App.has-install: Row { title: "Application menu"; divider: false;
+                }
+                if App.has-install: Row { title: "Application menu"; help: "Start PengVIn from your desktop’s app list."; divider: false;
+                    HorizontalLayout { alignment: end;
                         Action {
                             label: App.has-shortcut ? "Remove shortcut" : "Add shortcut";
                             enabled: App.free;
@@ -1637,81 +1830,120 @@ component SettingsPage inherits Rectangle {
                         }
                     }
                 }
-                if root.transfer: VerticalLayout {
-                    padding: Ink.card-padding; alignment: start; spacing: 0px;
-                    TransferRow { title: "Settings file"; help: "Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."; }
-                    Row { title: "Saves"; help: "Continue your progress from another build."; divider: false;
-                        HorizontalLayout { alignment: end;
-                            Action { label: "Import"; accessible-label: "Import saves"; enabled: App.free && App.config-error == ""; activate => { App.import-saves(); } }
+            }
+        }
+        if App.settings-section == 3: VerticalLayout { alignment: start; spacing: Ink.space-4; padding-right: root.spare / 2;
+            Segmented {
+                label: "Device";
+                model: ["Xbox", "DualSense", "DualShock 4", "Switch Pro", "Steam Controller", "Keyboard"];
+                current: App.controls-device;
+                picked(index) => { App.controls-device = index; }
+            }
+            if App.controls-device < App.controls.length: SettingsCard {
+                VerticalLayout { padding: Ink.space-5;
+                    ControlsDrawing { layout: App.controls[App.controls-device]; device: App.controls-device; }
+                }
+            }
+        }
+        if App.settings-section == 2: VerticalLayout { alignment: start; padding-right: root.spare / 2;
+            SettingsCard {
+                TransferRow { title: "Settings file"; help: "Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."; }
+                Row { title: "Saves"; help: "Continue your progress from another build."; divider: false;
+                    HorizontalLayout { alignment: end;
+                        Action { label: "Import"; accessible-label: "Import saves"; enabled: App.free && App.config-error == ""; activate => { App.import-saves(); } }
+                    }
+                }
+            }
+        }
+        if App.settings-section == 0 && App.config-error != "": VerticalLayout { alignment: start; padding-right: root.spare / 2;
+            SettingsCard {
+                VerticalLayout { padding-top: Ink.space-5; padding-bottom: Ink.space-5; spacing: Ink.space-4;
+                    SectionTitle { text: App.repair-key != "" ? "Invalid setting" : "Couldn’t load settings"; }
+                    if App.repair-key != "": BodyText { text: App.repair-key; }
+                    if App.repair-key != "": Caption { text: "Reset keeps a backup and leaves other settings unchanged."; }
+                    if App.repair-key == "" || root.show-error: Text { text: App.config-shown + "\n" + App.config-error; wrap: word-wrap; color: Ink.muted; font-family: Ink.mono-family; font-size: Ink.mono-size; }
+                    HorizontalLayout { alignment: start; spacing: Ink.space-3;
+                        if App.repair-key != "": Action { label: "Reset setting"; kind: ActionKind.primary; enabled: App.free; activate => { App.repair-config(); } }
+                        if App.config-exists: Action { label: "Open config.toml"; activate => { App.open(App.config-path); } }
+                        Action { label: "Reload"; enabled: App.free; activate => { App.refresh(); } }
+                        if App.repair-key != "": VerticalLayout { alignment: center;
+                            TextLink { label: root.show-error ? "Hide details" : "Show details"; activate => { root.show-error = !root.show-error; } }
                         }
                     }
                 }
-                if !root.own && App.config-error != "": ScrollView {
-                    content-width: self.visible-width;
-                    VerticalLayout { alignment: start; padding: Ink.card-padding; spacing: Ink.space-4;
-                        SectionTitle { text: App.repair-key != "" ? "Invalid setting" : "Couldn’t load settings"; }
-                        if App.repair-key != "": BodyText { text: App.repair-key; }
-                        if App.repair-key != "": Caption { text: "Reset keeps a backup and leaves other settings unchanged."; }
-                        if App.repair-key == "" || root.show-error: Text { text: App.config-shown + "\n" + App.config-error; wrap: word-wrap; color: Ink.muted; font-family: Ink.mono-family; font-size: Ink.mono-size; }
-                        HorizontalLayout { alignment: start; spacing: Ink.space-3;
-                            if App.repair-key != "": Action { label: "Reset setting"; kind: ActionKind.primary; enabled: App.free; activate => { App.repair-config(); } }
-                            if App.config-exists: Action { label: "Open config.toml"; activate => { App.open(App.config-path); } }
-                            Action { label: "Reload"; enabled: App.free; activate => { App.refresh(); } }
-                            if App.repair-key != "": VerticalLayout { alignment: center;
-                                TextLink { label: root.show-error ? "Hide details" : "Show details"; activate => { root.show-error = !root.show-error; } }
-                            }
-                        }
-                    }
+            }
+        }
+        // The scroll area runs out to the window edge, so its bar sits there, past the page margin.
+        if root.settings: Rectangle { vertical-stretch: 1;
+        scroll := ScrollView {
+            x: 0px; y: 0px; width: parent.width + Ink.page-padding; height: parent.height;
+            content-width: self.visible-width;
+            contents := VerticalLayout {
+                padding-bottom: Ink.page-padding; padding-right: max(Ink.page-padding, scroll.visible-width - root.widest);
+                spacing: 0px; alignment: start;
+                if App.settings.length == 0 && App.settings-searching: Caption {
+                    text: App.show-diagnostics ? "No setting matches the search." : "No setting matches the search. Dev options adds the Profiling and Dev groups.";
+                    color: Ink.disabled;
                 }
-                if !root.own && App.config-error == "": scroll := ScrollView {
-                    content-width: self.visible-width;
-                    VerticalLayout {
-                        padding: Ink.card-padding; padding-top: Ink.card-padding - Ink.space-2; spacing: 0px; alignment: start;
-                        if App.settings.length == 0 && App.settings-searching: VerticalLayout {
-                            padding-top: Ink.space-2;
-                            Caption {
-                                text: App.show-diagnostics ? "No setting matches the search." : "No setting matches the search. Diagnostics shows the Profiling and Dev settings too.";
-                                color: Ink.disabled;
-                            }
-                        }
-                        for s[i] in App.settings: VerticalLayout {
-                            if i == 0 || s.section != App.settings[i - 1].section: HorizontalLayout {
-                                padding-top: i == 0 ? Ink.space-2 : Ink.space-6; padding-bottom: Ink.space-1;
-                                spacing: Ink.space-3;
-                                SectionTitle { text: s.section; horizontal-stretch: 1; vertical-alignment: center; }
-                                if s.section-note != "": Caption { text: s.section-note; vertical-alignment: center; }
-                                if i == 0 && App.group-reset && !App.settings-searching && !root.resetting: TextLink {
-                                    label: (App.default-profile ? "Reset " : "Inherit ") + App.group; enabled: App.free;
-                                    activate => { root.resetting = true; }
-                                }
-                                if i == 0 && App.group-reset && !App.settings-searching && root.resetting: HorizontalLayout {
-                                    spacing: Ink.space-3;
-                                    Caption { text: (App.default-profile ? "Reset every " : "Inherit every ") + App.group + " setting?"; color: Ink.text; vertical-alignment: center; }
-                                    TextLink { label: App.default-profile ? "Reset" : "Inherit"; enabled: App.free; activate => { root.resetting = false; App.reset-group(); } }
-                                    TextLink { label: "Cancel"; activate => { root.resetting = false; } }
-                                }
-                            }
+                for s[i] in App.settings: entry := VerticalLayout {
+                    property <bool> first: i == 0 || s.section != App.settings[i - 1].section;
+                    property <bool> last: i == App.settings.length - 1 || s.section != App.settings[i + 1].section;
+                    property <bool> steam: s.key == "game" && !App.settings-searching;
+                    if entry.first: SettingsHeading { text: s.section; note: s.section-note; first: i == 0; }
+                    Rectangle {
+                        background: Ink.raised;
+                        border-top-left-radius: entry.first ? Ink.card-radius : 0px; border-top-right-radius: self.border-top-left-radius;
+                        border-bottom-left-radius: entry.last && !entry.steam ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
+                        HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
                             SettingRow {
                                 item: s;
-                                divider: i < App.settings.length - 1 && s.section == App.settings[i + 1].section;
+                                divider: !entry.last || entry.steam;
                                 picked: s.key == App.focus-key;
-                                // Its place in the scrolled content: rows after the first in a section sit at the top
-                                // of their own wrapper, so only the wrapper's place moves as the rows above are laid out.
-                                property <length> at: self.y + parent.y;
-                                // The row a Profiles pencil opened scrolls into view once the layout has placed it.
+                                settings-reset: App.settings-reset;
+                                // Its place in the scrolled content; the row a Profiles pencil opened scrolls into view once
+                                // the layout has placed it.
+                                property <length> at: self.absolute-position.y - contents.absolute-position.y;
                                 changed at => { self.bring-into-view(); }
                                 changed picked => { self.bring-into-view(); }
                                 function bring-into-view() {
                                     if self.picked { scroll.content-y = max(scroll.visible-height - scroll.content-height, min(0px, Ink.space-5 - self.at)); }
                                 }
                             }
-                            if s.key == "game" && !App.settings-searching: Row {
-                                title: "Add to Steam";
+                        }
+                    }
+                    if entry.steam: Rectangle {
+                        background: Ink.raised;
+                        border-bottom-left-radius: entry.last ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
+                        HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
+                            Row {
+                                title: "Add to Steam"; divider: !entry.last;
                                 HorizontalLayout { spacing: Ink.space-2;
-                                    Action { label: "Launcher"; enabled: App.free && !App.adding-to-steam;
-                                        activate => { App.add-to-steam(false); } }
-                                    Action { label: "Game"; enabled: App.free && !App.adding-to-steam && s.text != "";
-                                        activate => { App.add-to-steam(true); } }
+                                    launcher := Action { label: "Launcher"; horizontal-stretch: 1; enabled: App.free && !App.adding-to-steam;
+                                        // With more than one profile, it asks which one the shortcut opens to.
+                                        activate => { if App.profiles.length > 1 { open-to.show(); } else { App.add-to-steam(false, -1); } } }
+                                    Action { label: "Game"; horizontal-stretch: 1; enabled: App.free && !App.adding-to-steam && s.text != "";
+                                        activate => { App.add-to-steam(true, -1); } }
+                                    open-to := PopupWindow {
+                                        close-policy: PopupClosePolicy.close-on-click-outside;
+                                        x: launcher.x; y: launcher.y + launcher.height + Ink.space-1; width: max(launcher.width, 240px);
+                                        MenuCard {
+                                            grow-x: launcher.width / 2;
+                                            VerticalLayout {
+                                                padding: Ink.space-1 + 2px; spacing: 2px;
+                                                HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: "Opens to"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
+                                                for p[i] in App.profiles: Pressable {
+                                                    height: 40px;
+                                                    accessible-role: AccessibleRole.button; accessible-label: p.name;
+                                                    activate => { open-to.close(); App.add-to-steam(false, i); }
+                                                    HorizontalLayout {
+                                                        padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+                                                        VerticalLayout { alignment: center; Dot { colour: p.colour; } }
+                                                        Text { text: p.name; color: Ink.text; font-size: Ink.label-size; font-weight: p.active ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1719,7 +1951,123 @@ component SettingsPage inherits Rectangle {
                 }
             }
         }
+        }
+        if !root.settings: Rectangle { vertical-stretch: 1; }
     }
+}
+
+// One entry of the Settings sidebar. The sidebar draws the selection under it and slides it between entries.
+component NavItem inherits Pressable {
+    in property <string> title;
+    in property <string> icon;
+    in property <bool> selected;
+    in property <bool> dot;
+    height: 36px;
+    feedback: false; focus-ring: false;
+    accessible-role: AccessibleRole.list-item; accessible-label: root.title; accessible-item-selected: root.selected;
+    Rectangle {
+        border-radius: Ink.control-radius;
+        background: !root.selected && root.hovered ? Ink.control : transparent;
+        border-width: Ink.focus-visible && root.has-focus ? 2px : 0px; border-color: Ink.focus;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        HorizontalLayout {
+            padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+            VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.selected ? Ink.accent : Ink.muted; } }
+            Text {
+                text: root.title; color: root.selected || root.hovered ? Ink.text : Ink.muted;
+                font-size: Ink.label-size; font-weight: root.selected ? Ink.semibold : Ink.medium;
+                vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+            }
+            if root.dot: VerticalLayout { alignment: center; Dot { colour: Ink.accent; width: 6px; height: 6px; border-radius: 3px; } }
+        }
+    }
+}
+
+// The Settings sidebar: the title's settings by group, then the launcher's own pages. The selection is one pill that
+// slides to the chosen entry, as in Quick settings.
+component SettingsNav inherits Rectangle {
+    property <length> pitch: 38px;
+    property <length> label: 30px;
+    property <length> gap: Ink.space-5;
+    property <bool> settings: App.page == Page.settings;
+    property <int> game: root.settings && App.settings-section == 0 && !App.settings-searching && App.config-error == "" ? App.group-index : -1;
+    property <int> own: App.page == Page.profiles ? 0 : root.settings && App.settings-section == 1 ? 1 : root.settings && App.settings-section == 2 ? 2
+        : App.page == Page.updates ? 3 : App.page == Page.logs || App.page == Page.captures ? 4 : App.page == Page.privacy ? 5 : root.settings && App.settings-section == 3 ? 6 : -1;
+    // A configuration that does not load shows one entry in place of the groups.
+    property <int> games: App.config-error != "" ? 1 : min(App.title-groups, App.groups.length);
+    property <int> devs: App.config-error != "" ? 0 : App.groups.length - root.games;
+    property <length> own-top: root.label + root.games * root.pitch + root.gap + root.label;
+    property <int> owns: App.controls-ready ? 7 : 6;
+    property <length> dev-top: root.own-top + root.owns * root.pitch + root.gap + root.label;
+    // The developer groups slide open under the switch's move down, and slide shut before they leave the list.
+    property <bool> closing;
+    property <float> dev-open: App.show-diagnostics && !root.closing && root.devs > 0 ? 1 : 0;
+    animate dev-open { duration: 260ms; easing: Motion.ease-out; enabled: Ink.motion; }
+    property <length> dev-block: root.gap + root.label + root.devs * root.pitch;
+    collapse := Timer { interval: 260ms; running: false; triggered => { self.running = false; App.toggle-diagnostics(false); root.closing = false; } }
+    // The switch for the developer settings stays last, under them when they show.
+    property <length> switch-y: root.own-top + root.owns * root.pitch + root.dev-block * root.dev-open + root.gap / 2;
+    height: root.switch-y + root.pitch;
+    function go(section: int) {
+        App.settings-section = section;
+        if App.settings-searching { App.settings-query = ""; App.search-settings(""); }
+        if App.page != Page.settings { Nav.go(Page.settings); }
+    }
+    if root.game >= 0 || root.own >= 0: Rectangle {
+        x: 0px; width: parent.width; height: root.pitch - 2px;
+        y: root.game >= root.games ? root.dev-top + (root.game - root.games) * root.pitch
+            : root.game >= 0 ? root.label + root.game * root.pitch : root.own-top + max(0, root.own) * root.pitch;
+        border-radius: Ink.control-radius;
+        background: Ink.selected;
+        animate y { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
+        Rectangle { x: 0px; y: Ink.space-2; width: 3px; height: parent.height - Ink.space-2 * 2; border-radius: 1.5px; background: Ink.accent; }
+    }
+    Text { x: Ink.space-3; y: 0px; height: root.label; text: "Title"; color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+    if App.config-error != "": NavItem { x: 0px; y: root.label; width: parent.width; title: "Configuration"; icon: "alert"; selected: root.settings && App.settings-section == 0;
+        activate => { root.go(0); } }
+    Rectangle {
+        x: 0px; y: root.own-top + root.owns * root.pitch; width: parent.width; height: root.dev-block * root.dev-open;
+        clip: true;
+        if root.devs > 0: Text { x: Ink.space-3; y: root.gap; height: root.label; text: "Developer"; color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+        for g[i] in App.config-error == "" ? App.groups : []: NavItem {
+            x: 0px; y: root.gap + root.label + (i - root.games) * root.pitch; width: parent.width; visible: i >= root.games;
+            title: g; selected: i == root.game;
+            icon: g == "Profiling" ? "activity" : g == "Dev" ? "terminal" : "box";
+            activate => { App.select-group(g); root.go(0); }
+        }
+    }
+    for g[i] in App.config-error == "" ? App.groups : []: NavItem {
+        x: 0px; y: root.label + i * root.pitch; width: parent.width; visible: i < root.games;
+        title: g; selected: i == root.game;
+        icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Display" ? "monitor"
+            : g == "Input" ? "keyboard" : g == "Overlays" ? "gauge" : g == "System" ? "cpu" : g == "Discord" ? "discord"
+            : g == "Profiling" ? "activity" : g == "Dev" ? "terminal" : "box";
+        activate => { App.select-group(g); root.go(0); }
+    }
+    // Shows the Profiling and Dev groups.
+    Rectangle {
+        x: 0px; y: root.switch-y; width: parent.width; height: root.pitch - 2px;
+        HorizontalLayout {
+            padding-left: Ink.space-3; padding-right: Ink.space-2; spacing: Ink.space-3;
+            VerticalLayout { alignment: center; Glyph { name: "code"; colour: Ink.muted; } }
+            Text { text: "Dev options"; color: Ink.muted; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            VerticalLayout { alignment: center; Toggle { checked: App.show-diagnostics && !root.closing; label: "Dev options";
+                toggled(v) => {
+                    if v { root.closing = false; collapse.running = false; App.toggle-diagnostics(true); }
+                    else if Ink.motion { root.closing = true; collapse.running = true; }
+                    else { App.toggle-diagnostics(false); }
+                } } }
+        }
+    }
+    Text { x: Ink.space-3; y: root.own-top - root.label; height: root.label; text: "PengVIn"; color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+    NavItem { x: 0px; y: root.own-top; width: parent.width; title: "Profiles"; icon: "list"; selected: root.own == 0; activate => { Nav.go(Page.profiles); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch; width: parent.width; title: "Appearance"; icon: "contrast"; selected: root.own == 1; activate => { root.go(1); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch * 2; width: parent.width; title: "Import and export"; icon: "save"; selected: root.own == 2; activate => { root.go(2); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch * 3; width: parent.width; title: "Updates"; icon: "download"; dot: App.announce-update; selected: root.own == 3; activate => { Nav.go(Page.updates); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch * 4; width: parent.width; title: "Diagnostics"; icon: "activity"; selected: root.own == 4; activate => { Nav.go(Page.logs); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch * 5; width: parent.width; title: "Privacy"; icon: "shield"; selected: root.own == 5; activate => { Nav.go(Page.privacy); } }
+    if App.controls-ready: NavItem { x: 0px; y: root.own-top + root.pitch * 6; width: parent.width; title: "Controls"; icon: "gamepad"; selected: root.own == 6; activate => { root.go(3); } }
 }
 
 component InstallCommand inherits Rectangle {
@@ -1813,7 +2161,7 @@ component LogPane inherits Rectangle {
     changed text => { if !root.holding { root.take(true); } }
     changed holding => { if !root.holding { root.take(false); } }
     changed source => { body.clear-selection(); root.take(true); }
-    border-radius: Ink.card-radius; background: Ink.well; border-width: 1px; border-color: Ink.line-soft; clip: true;
+    border-radius: Ink.card-radius; background: Ink.well; clip: true;
     Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
     VerticalLayout {
         HorizontalLayout {
@@ -1890,11 +2238,10 @@ component ToolPage inherits Rectangle {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: Ink.space-5;
         PageHeader { title: root.title;
-            if App.page == Page.logs: Action { label: "Performance captures"; icon: "activity"; activate => { App.navigate(Page.captures); } }
+            if App.page == Page.logs: Action { label: "Performance captures"; icon: "activity"; activate => { Nav.go(Page.captures); } }
             if root.log-name != "" && App.output != "": VerticalLayout { alignment: center;
                 TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
             }
-            Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.settings); } }
         }
         HorizontalLayout {
             spacing: Ink.space-5; vertical-stretch: 1;
@@ -1904,14 +2251,188 @@ component ToolPage inherits Rectangle {
     }
 }
 
-component ChecksModal inherits Rectangle {
-    background: #00000099;
-    TouchArea { clicked => { App.checks-open = false; } }
+// One cause in the card notice's details.
+component Cause inherits HorizontalLayout {
+    in property <string> text;
+    spacing: Ink.space-2;
+    VerticalLayout { padding-top: 7px; alignment: start; Rectangle { width: 4px; height: 4px; border-radius: 2px; background: Ink.muted; } }
+    Text { text: root.text; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; horizontal-stretch: 1; }
+}
+
+// The card's PCIe link: what PengVIn read, why it is narrow, whether that matters, and what commonly causes it.
+component UpdateBuilds inherits HorizontalLayout {
+    in property <string> target;
+    alignment: start; spacing: Ink.space-2;
+    if App.has-install: Caption { text: "Installed"; vertical-alignment: center; }
+    if App.has-install: MonoText { text: App.installed; vertical-alignment: center; }
+    if root.target != "" && root.target != App.installed: HorizontalLayout {
+        padding-left: App.has-install ? Ink.space-4 : 0px; spacing: Ink.space-2;
+        Caption { text: "New build"; vertical-alignment: center; }
+        MonoText { text: root.target; vertical-alignment: center; }
+    }
+}
+
+// The waiting update: the builds, what changed, and one button to take it.
+component UpdateModal inherits Modal {
+    function close() { root.leave(); }
+    TouchArea { clicked => { root.close(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => { if event.text == Key.Escape { root.close(); return accept; } reject }
+    }
+    Rectangle {
+        width: round(min(parent.width - 72px, 560px) / 1px) * 1px;
+        height: round(min(parent.height - 96px, body.preferred-height) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
+        TouchArea {}
+        body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout { alignment: center;
+                    Rectangle { width: 40px; height: 40px; border-radius: Ink.control-radius; background: Ink.accent.transparentize(84%);
+                        Glyph { name: App.restart-offered ? "refresh" : "download"; colour: Ink.accent; width: 20px; height: 20px; } }
+                }
+                VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+                    Text { text: App.restart-offered ? "Restart to finish updating" : App.unstable-updates ? "Nightly update available" : "Update available";
+                        color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                    UpdateBuilds { target: App.update-offer; }
+                }
+                VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { root.close(); } } }
+            }
+            if !App.restart-offered: VerticalLayout { spacing: Ink.space-2;
+                Text { text: "What’s new"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
+                Rectangle { background: Ink.well.transparentize(30%); border-radius: Ink.control-radius;
+                    // As tall as the notes, up to a limit past which they scroll.
+                    height: min(lines.preferred-height, 280px);
+                    notes-scroll := ScrollView {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        content-width: self.visible-width; content-height: lines.preferred-height;
+                        lines := VerticalLayout {
+                            width: notes-scroll.visible-width;
+                            padding-left: Ink.space-4; padding-right: Ink.space-4; padding-top: Ink.space-3; padding-bottom: Ink.space-3;
+                            BodyText {
+                                text: App.update-notes != "" ? App.update-notes : "No changes are listed for this build.";
+                                color: App.update-notes != "" ? Ink.text : Ink.muted; line-height-factor: 1.3;
+                                wrap: word-wrap; vertical-alignment: top;
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout { alignment: center; TextLink { label: "Update settings"; activate => { root.close(); Nav.go(Page.updates); } } }
+                Rectangle { horizontal-stretch: 1; }
+                Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismissed-update = App.update-offer; root.close(); } }
+                if App.restart-offered: Action { label: "Restart PengVIn"; icon: "refresh"; kind: ActionKind.primary; enabled: App.free; activate => { root.close(); App.restart(); } }
+                if !App.restart-offered: Action { label: "Update and restart"; icon: "download"; kind: ActionKind.primary; enabled: App.free; activate => { root.close(); App.update(); Nav.go(Page.updates); } }
+            }
+        }
+    }
+}
+
+component LanesModal inherits Modal {
+    TouchArea { clicked => { root.leave(); } }
     FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape {
-                App.checks-open = false;
+                root.leave();
+                return accept;
+            }
+            reject
+        }
+    }
+    Rectangle {
+        width: round(min(parent.width - 72px, 600px) / 1px) * 1px;
+        height: round(min(parent.height - 96px, lanes-body.preferred-height) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 14px;
+        drop-shadow-color: #000000b0;
+        TouchArea {}
+        lanes-body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout { alignment: center;
+                    Glyph { width: 22px; height: 22px; name: "cpu"; colour: Ink.text; }
+                }
+                Text { text: "PCIe Lanes"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; horizontal-stretch: 1; }
+                VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { root.leave(); } } }
+            }
+            ScrollView {
+                height: min(lanes-list.preferred-height, 460px);
+                content-width: self.visible-width;
+                content-height: lanes-list.preferred-height;
+                lanes-list := VerticalLayout {
+                    alignment: start; spacing: Ink.space-3;
+                    // What is wrong, before why and what to do.
+                    Card {
+                        background: Ink.warn.transparentize(88%);
+                        HorizontalLayout {
+                            padding: Ink.space-4; spacing: Ink.space-3;
+                            VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.warn-text; } }
+                            VerticalLayout { spacing: 2px; horizontal-stretch: 1;
+                                Text { text: "The card has fewer lanes than it can use"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; wrap: word-wrap; }
+                                Text { text: App.card-link; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                    if App.card-cause != "": Card {
+                        HorizontalLayout {
+                            padding: Ink.space-4; spacing: Ink.space-3;
+                            VerticalLayout { alignment: center; Glyph { name: "info"; colour: Ink.text; } }
+                            VerticalLayout { spacing: 2px; horizontal-stretch: 1;
+                                Text { text: "Likely cause"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; }
+                                Text { text: App.card-cause; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: Ink.space-4; spacing: 2px;
+                            Text { text: App.card-plenty ? "It may cost little" : "It can cost frame rate"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; }
+                            Text {
+                                text: App.card-plenty
+                                    ? "x8 on PCIe 4.0 carries about 16 GB/s each way, as much as x16 on PCIe 3.0, and x8 on PCIe 5.0 matches x16 on PCIe 4.0. Cards lose a few percent at most there, as long as the card, the slot and any riser all run at that generation."
+                                    : "Below about 16 GB/s each way, as on x8 with PCIe 3.0 or x4 on any generation, the card waits on the bus whenever the title streams textures, more so on cards with little memory.";
+                                color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap;
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: Ink.space-4; spacing: Ink.space-2;
+                            Text { text: "Common causes"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; }
+                            Cause { text: "A second card in the other x16 slot, which splits the processor’s lanes x8/x8. With two graphics cards this is expected."; }
+                            Cause { text: "An M.2 drive in a slot that shares lanes with the graphics slot. The motherboard manual’s lane table names it."; }
+                            Cause { text: "A BIOS option that hands the slot’s lanes to M.2 drives, or splits the slot (bifurcation)."; }
+                            Cause { text: "The card in a lower slot, often wired x4 or x8."; }
+                            Cause { text: "A card not fully seated, a riser cable, or dirty contacts, which make the link come up narrower."; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ChecksModal inherits Modal {
+    TouchArea { clicked => { root.leave(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.leave();
                 return accept;
             }
             reject
@@ -1924,8 +2445,6 @@ component ChecksModal inherits Rectangle {
         y: round((parent.height - self.height) / 2 / 1px) * 1px;
         background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
         border-radius: Ink.card-radius + 2px;
-        border-width: 1px;
-        border-color: Ink.line;
         drop-shadow-blur: 40px;
         drop-shadow-offset-y: 14px;
         drop-shadow-color: #000000b0;
@@ -1936,28 +2455,13 @@ component ChecksModal inherits Rectangle {
                 spacing: Ink.space-3; alignment: space-between;
                 HorizontalLayout {
                     spacing: Ink.space-3; alignment: start;
-                    property <color> tone: App.checks-mark == Mark.problem ? Ink.accent : App.checks-mark == Mark.note ? Ink.warn : Ink.ok;
-                    VerticalLayout { alignment: center;
-                        Rectangle {
-                            width: 36px; height: 36px; border-radius: 18px;
-                            background: Ink.selected; border-width: 1px; border-color: tone.transparentize(35%);
-                            Icon {
-                                x: 9px; y: 9px;
-                                name: App.checks-mark == Mark.ok ? "check" : App.checks-mark == Mark.problem ? "cross" : "warning";
-                                colour: tone;
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        spacing: 2px; alignment: center;
-                        Text { text: "Requirements"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
-                        Text { text: App.headline != "" ? App.headline : "System and launch checks"; color: Ink.muted; font-size: Ink.caption-size; }
-                    }
+                    VerticalLayout { alignment: center; Glyph { width: 22px; height: 22px; name: "checklist"; colour: Ink.text; } }
+                    Text { text: "Requirements"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; }
                 }
                 HorizontalLayout {
                     spacing: Ink.space-2; alignment: end;
-                    VerticalLayout { alignment: center; Action { label: "Setup"; icon: "box"; kind: ActionKind.quiet; activate => { App.open-setup(); } } }
-                    VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { App.checks-open = false; } } }
+                    VerticalLayout { alignment: center; Action { label: "DLL Manager"; icon: "box"; kind: ActionKind.quiet; activate => { App.open-setup(); } } }
+                    VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { root.leave(); } } }
                 }
             }
             Rectangle { height: 1px; background: Ink.line-soft; }
@@ -1979,16 +2483,15 @@ component ChecksModal inherits Rectangle {
     }
 }
 
-component SetupModal inherits Rectangle {
+component SetupModal inherits Modal {
     property <bool> show-log;
     property <bool> has-log: App.output-name.starts-with("pengvin setup") && App.output != "";
-    background: #00000099;
-    TouchArea { clicked => { App.setup-open = false; } }
+    TouchArea { clicked => { root.leave(); } }
     FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape {
-                App.setup-open = false;
+                root.leave();
                 return accept;
             }
             reject
@@ -2001,8 +2504,6 @@ component SetupModal inherits Rectangle {
         y: round((parent.height - self.height) / 2 / 1px) * 1px;
         background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
         border-radius: Ink.card-radius + 2px;
-        border-width: 1px;
-        border-color: Ink.line;
         drop-shadow-blur: 40px;
         drop-shadow-offset-y: 14px;
         drop-shadow-color: #000000b0;
@@ -2014,15 +2515,11 @@ component SetupModal inherits Rectangle {
                 HorizontalLayout {
                     spacing: Ink.space-3; alignment: start;
                     VerticalLayout { alignment: center;
-                        Rectangle {
-                            width: 36px; height: 36px; border-radius: 18px;
-                            background: Ink.selected; border-width: 1px; border-color: Ink.line;
-                            Glyph { x: 10px; y: 10px; name: "box"; colour: Ink.accent; }
-                        }
+                        Glyph { width: 22px; height: 22px; name: "box"; colour: Ink.text; }
                     }
                     VerticalLayout {
                         spacing: 2px; alignment: center;
-                        Text { text: "Setup"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                        Text { text: "DLL Manager"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
                         Text { text: "Driver, upscalers, and runtime components"; color: Ink.muted; font-size: Ink.caption-size; }
                     }
                 }
@@ -2033,7 +2530,7 @@ component SetupModal inherits Rectangle {
                     }
                     if App.activity == Activity.setting-up: VerticalLayout { alignment: center; StopAction {} }
                     VerticalLayout { alignment: center;
-                        IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { App.setup-open = false; } }
+                        IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { root.leave(); } }
                     }
                 }
             }
@@ -2064,51 +2561,238 @@ component SetupModal inherits Rectangle {
 // A page as it opens: a short fade with a small rise, once per navigation.
 component PageIn inherits Rectangle {
     property <bool> shown;
-    init => { self.shown = true; }
+    init => { let seen = self.opacity + lift.y / 1px; self.shown = true; }
+    // With the fade out before it, a tab switch takes half a second.
     opacity: self.shown ? 1 : 0;
-    animate opacity { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
-    Rectangle {
+    animate opacity { duration: 280ms; easing: Motion.ease-out; enabled: Ink.motion; }
+    lift := Rectangle {
         y: root.shown ? 0px : Motion.page-shift; width: parent.width; height: parent.height;
-        animate y { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
+        animate y { duration: 280ms; easing: Motion.ease-out; enabled: Ink.motion; }
         @children
     }
 }
 
-// A slim bar under the top bar: what is waiting, and what to do about it.
+// A bar along the bottom of the window: what is waiting, and what to do about it. Its tone marks the icon.
 component Banner inherits Rectangle {
     in property <string> icon;
     in property <color> tone: Ink.muted;
     in property <string> title;
     in property <string> detail;
     background: Ink.raised;
+    // The last notice covers the window's bottom corners.
+    border-bottom-left-radius: Ink.window-radius; border-bottom-right-radius: Ink.window-radius;
     min-height: Ink.row-height;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
-    Rectangle { x: 0; width: 3px; background: root.tone; }
+    property <bool> shown;
+    init => { let seen = self.opacity; self.shown = true; }
+    opacity: self.shown ? 1 : 0;
+    animate opacity { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
     HorizontalLayout {
-        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-2; padding-bottom: Ink.space-2; spacing: Ink.space-3;
-        VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.tone; } }
-        HorizontalLayout {
-            spacing: Ink.space-2; horizontal-stretch: 1;
-            if root.title != "": Text { text: root.title; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; vertical-alignment: center; }
-            Text { text: root.detail; color: root.title != "" ? Ink.muted : Ink.text; font-size: Ink.label-size; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+        // The same margin on both sides: the last button's edge lines up with the icon's.
+        padding-left: Ink.page-padding - Ink.space-2; padding-right: Ink.page-padding - Ink.space-2; padding-top: Ink.space-2 + 2px; padding-bottom: Ink.space-2 + 2px; spacing: Ink.space-3;
+        VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.tone; width: 24px; height: 24px; } }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            if root.title != "": Text { text: root.title; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; wrap: word-wrap; }
+            if root.detail != "": Text { text: root.detail; color: root.title != "" ? Ink.muted : Ink.text; font-size: root.title != "" ? Ink.caption-size : Ink.label-size; wrap: word-wrap; }
         }
         @children
     }
 }
 
-// A graphics card the title runs badly on: a solid bar above every page until it is fixed.
-component CardWarning inherits Rectangle {
-    background: Ink.accent;
-    min-height: Ink.row-height;
-    HorizontalLayout {
-        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-3;
-        VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.on-accent; } }
-        VerticalLayout {
-            alignment: center; spacing: 2px; horizontal-stretch: 1;
-            Text { text: App.card-warning; color: Ink.on-accent; font-size: Ink.body-size; font-weight: Ink.semibold; }
-            Text { text: App.card-fix; color: Ink.on-accent; font-size: Ink.label-size; wrap: word-wrap; }
+// A graphics card the title may run poorly on: it shows until it is fixed, closed for the session, or put away for good.
+// Requirements, at the bottom left, keeps saying it either way.
+component CardWarning inherits Banner {
+    icon: "alert"; tone: Ink.accent; title: App.card-warning; detail: App.card-fix;
+    if App.card-link != "": VerticalLayout { alignment: center;
+        Action { label: "Details"; icon: "info"; kind: ActionKind.quiet; activate => { App.lanes-open = true; } }
+    }
+    VerticalLayout { alignment: center; Action { label: "Don’t show again"; kind: ActionKind.quiet; activate => { App.dismiss-card-warning(); } } }
+    VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 36px; colour: Ink.muted; accessible-label: "Close"; activate => { App.hide-card-warning(); } } }
+}
+
+// One line of the first run's summary.
+component WelcomeFact inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> divider: true;
+    padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-4;
+    Text { text: root.label; color: Ink.muted; font-size: Ink.label-size; width: 140px; }
+    Text { text: root.value; color: Ink.text; font-size: Ink.label-size; horizontal-stretch: 1; overflow: elide; }
+}
+
+// The first run: four steps on one quiet page, nothing written until Finish.
+component WelcomePage inherits Rectangle {
+    property <int> steps: 4;
+    property <bool> can-continue: App.welcome-step != 0 || App.welcome-game-ok;
+    background: Ink.page;
+    border-radius: Ink.window-radius;
+    // Background touch area for focus/escape handling (drawn first so it's behind WindowMoveArea)
+    TouchArea {}
+    // WindowMoveArea for dragging the frameless window; minimize/maximize/close buttons.
+    // Placed after TouchArea so it receives pointer events (later children stack on top).
+    WindowMoveArea {
+        x: 0px; y: 0px; width: parent.width; height: 48px;
+        TouchArea {
+            double-clicked => { App.toggle-maximize-window(); }
         }
-        VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; colour: Ink.on-accent; accessible-label: "Dismiss"; activate => { App.dismiss-card-warning(); } } }
+    }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape && App.welcome-step > 0 {
+                App.welcome-step -= 1;
+                return accept;
+            }
+            reject
+        }
+    }
+    VerticalLayout {
+        width: min(parent.width - Ink.page-padding * 2, 600px);
+        x: (parent.width - self.width) / 2;
+        padding-top: Ink.space-8; padding-bottom: Ink.page-padding; spacing: Ink.space-6;
+        // Where the steps stand: a short bar each, the done ones in the accent.
+        HorizontalLayout {
+            spacing: Ink.space-2; height: 4px;
+            for i in root.steps: Rectangle {
+                border-radius: 2px; background: Ink.control;
+                Rectangle {
+                    x: 0; height: parent.height; border-radius: 2px; background: Ink.accent;
+                    width: i <= App.welcome-step ? parent.width : 0px;
+                    animate width { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if App.welcome-step == 0: PageIn {
+                VerticalLayout {
+                    alignment: center; spacing: Ink.space-5;
+                    padding-bottom: Ink.space-8;
+                    HorizontalLayout { alignment: start; Wordmark { size: 64px; } }
+                    VerticalLayout { spacing: Ink.space-2;
+                        PageTitle { text: "Welcome"; }
+                        BodyText { text: "Point PengVIn at your copy of the title. You can change everything here later in Settings."; }
+                    }
+                    Card {
+                        HorizontalLayout {
+                            padding: Ink.space-4; spacing: Ink.space-4;
+                            VerticalLayout { alignment: center; Glyph { name: "folder"; colour: App.welcome-game-ok ? Ink.ok : Ink.muted; } }
+                            VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+                                Text { text: App.welcome-game != "" ? App.welcome-game : "Title folder"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; overflow: elide; }
+                                Text {
+                                    text: App.welcome-game-note != "" ? App.welcome-game-note : "Holds game_scarlett_master.exe and shaders.rpf.";
+                                    color: App.welcome-game == "" ? Ink.muted : App.welcome-game-ok ? Ink.ok : Ink.accent;
+                                    font-size: Ink.caption-size; wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout { alignment: center; Button { label: App.welcome-game != "" ? "Change" : "Choose"; activate => { App.welcome-pick-game(); } } }
+                        }
+                    }
+                }
+            }
+            if App.welcome-step == 1: PageIn {
+                VerticalLayout {
+                    alignment: center; spacing: Ink.space-5;
+                    padding-bottom: Ink.space-8;
+                    VerticalLayout { spacing: Ink.space-2;
+                        PageTitle { text: "Saves"; }
+                        BodyText { text: "Bring saves from another emulator, another PC or an earlier install. The originals stay where they are."; }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding-left: Ink.space-4; padding-right: Ink.space-3;
+                            for folder[i] in App.welcome-saves: HorizontalLayout {
+                                spacing: Ink.space-3; height: Ink.row-height;
+                                VerticalLayout { alignment: center; Glyph { name: "save"; colour: Ink.muted; } }
+                                Text { text: folder; color: Ink.text; font-size: Ink.label-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center;
+                                    IconButton { icon: "x"; quiet: true; size: 34px; colour: Ink.muted; accessible-label: "Remove " + folder; activate => { App.welcome-remove-saves(i); } }
+                                }
+                            }
+                            HorizontalLayout {
+                                height: Ink.row-height + Ink.space-2; alignment: start;
+                                VerticalLayout { alignment: center; Action { label: "Add a folder"; icon: "plus"; kind: ActionKind.quiet; activate => { App.welcome-add-saves(); } } }
+                            }
+                        }
+                    }
+                    Caption { text: "PengVIn finds the title's saves anywhere inside the folders you add, and keeps a copy of any save they replace."; }
+                }
+            }
+            if App.welcome-step == 2: PageIn {
+                VerticalLayout {
+                    alignment: center; spacing: Ink.space-5;
+                    padding-bottom: Ink.space-8;
+                    VerticalLayout { spacing: Ink.space-2;
+                        PageTitle { text: "Graphics"; }
+                        BodyText { text: "The same choices as Quick settings on the home page."; }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding-left: Ink.space-5; padding-right: Ink.space-4;
+                            Row { title: "Graphics card"; control-width: 300px;
+                                Select { model: App.gpus; current-index: App.welcome-gpu; accessible-label: "Graphics card"; picked(i) => { App.welcome-pick-gpu(i); } }
+                            }
+                            Row { title: "Display"; control-width: 300px;
+                                Select { model: App.monitors; current-index: App.welcome-monitor; accessible-label: "Display"; picked(i) => { App.welcome-pick-monitor(i); } }
+                            }
+                            Row { title: "Resolution"; control-width: 300px;
+                                Select { model: App.welcome-resolutions; current-index: App.welcome-resolution; accessible-label: "Resolution"; picked(i) => { App.welcome-pick-resolution(i); } }
+                            }
+                            Row { title: "Console"; help: App.welcome-console == 0 ? "Lighter on the card." : "Sharper, and heavier on the card."; divider: false; control-width: 300px;
+                                Segmented { model: ["Series S", "Series X"]; current: App.welcome-console; label: "Console"; picked(i) => { App.welcome-pick-console(i); } }
+                            }
+                        }
+                    }
+                }
+            }
+            if App.welcome-step == 3: PageIn {
+                VerticalLayout {
+                    alignment: center; spacing: Ink.space-5;
+                    padding-bottom: Ink.space-8;
+                    VerticalLayout { spacing: Ink.space-2;
+                        PageTitle { text: "Ready"; }
+                        BodyText { text: "Nothing is saved until you finish."; }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-1; padding-bottom: Ink.space-1;
+                            WelcomeFact { label: "Title folder"; value: App.welcome-game; }
+                            WelcomeFact { label: "Saves"; value: App.welcome-saves.length == 0 ? "None to bring" : App.welcome-saves.length == 1 ? App.welcome-saves[0] : App.welcome-saves.length + " folders"; }
+                            WelcomeFact { label: "Graphics card"; value: App.welcome-gpu < App.gpus.length ? App.gpus[App.welcome-gpu] : "Automatic"; }
+                            WelcomeFact { label: "Display"; value: App.welcome-monitor < App.monitors.length ? App.monitors[App.welcome-monitor] : "Automatic"; }
+                            WelcomeFact { label: "Resolution"; value: App.welcome-resolution < App.welcome-resolutions.length ? App.welcome-resolutions[App.welcome-resolution] : ""; }
+                            WelcomeFact { label: "Console"; value: App.welcome-console == 0 ? "Series S" : "Series X"; }
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: Ink.space-3; alignment: space-between;
+            HorizontalLayout { alignment: start;
+                if App.welcome-step > 0: VerticalLayout { alignment: center;
+                    Action { label: "Back"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.welcome-step -= 1; } }
+                }
+            }
+            HorizontalLayout { alignment: end; spacing: Ink.space-3;
+                VerticalLayout { alignment: center;
+                    PrimaryButton {
+                        label: App.welcome-step == root.steps - 1 ? "Finish" : App.welcome-step == 1 && App.welcome-saves.length == 0 ? "Skip" : "Continue";
+                        icon: App.welcome-step == root.steps - 1 ? "check" : "arrow-right"; icon-after: App.welcome-step < root.steps - 1;
+                        enabled: root.can-continue;
+                        activate => { if App.welcome-step == root.steps - 1 { App.welcome-finish(); } else { App.welcome-step += 1; } }
+                    }
+                }
+            }
+        }
+    }
+    // Window controls at top right (y=0 so they sit above the step content)
+    HorizontalLayout {
+        x: parent.width - 120px; y: 0px; width: 120px; height: 48px;
+        spacing: Ink.space-1; alignment: end;
+        VerticalLayout { alignment: center; IconButton { icon: "minus"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: "Minimize"; activate => { App.minimize-window(); } } }
+        VerticalLayout { alignment: center; IconButton { icon: App.window-maximized ? "squares" : "square"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: App.window-maximized ? "Restore" : "Maximize"; activate => { App.toggle-maximize-window(); } } }
+        VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: "Close window"; activate => { App.close-window(); } } }
     }
 }
 
@@ -2142,17 +2826,6 @@ component ProgressStep inherits Rectangle {
     }
 }
 
-component UpdateBuilds inherits HorizontalLayout {
-    in property <string> target;
-    alignment: start; spacing: Ink.space-2;
-    if App.has-install: Caption { text: "Installed"; vertical-alignment: center; }
-    if App.has-install: MonoText { text: App.installed; vertical-alignment: center; }
-    if root.target != "" && root.target != App.installed: HorizontalLayout {
-        padding-left: App.has-install ? Ink.space-4 : 0px; spacing: Ink.space-2;
-        Caption { text: "New build"; vertical-alignment: center; }
-        MonoText { text: root.target; vertical-alignment: center; }
-    }
-}
 
 component PreviousBuilds inherits Card {
     in-out property <int> selected: -1;
@@ -2222,7 +2895,6 @@ component UpdatesPage inherits Rectangle {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: App.update-notes != "" && root.height < 700px ? Ink.space-4 : Ink.space-5;
         PageHeader { title: "Updates";
-            Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.settings); } }
         }
         Card {
             vertical-stretch: 0;
@@ -2337,10 +3009,9 @@ component CapturesPage inherits Rectangle {
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: Ink.space-5;
-        PageHeader { title: "Performance captures";
+        PageHeader { title: "Performance captures"; back: "Diagnostics"; go-back => { Nav.go(Page.logs); }
             Action { label: "Open capture"; icon: "folder"; activate => { App.open-capture(""); } }
             Action { label: "Export"; icon: "download"; enabled: App.capture-stats.length > 0; activate => { App.export-capture(); } }
-            Action { label: "Diagnostics"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.logs); } }
         }
         HorizontalLayout {
             spacing: Ink.space-5;
@@ -2366,7 +3037,7 @@ component CapturesPage inherits Rectangle {
                                 }
                             }
                         }
-                        if App.activity == Activity.playing: Action { label: "Refresh"; kind: ActionKind.quiet; activate => { App.navigate(Page.captures); } }
+                        if App.activity == Activity.playing: Action { label: "Refresh"; kind: ActionKind.quiet; activate => { Nav.go(Page.captures); } }
                     }
                 }
             }
@@ -2439,6 +3110,42 @@ component LogsPage inherits Rectangle {
     }
 }
 
+// Settings and the launcher's own pages beside one sidebar, which stays put while the page beside it changes.
+component SettingsShell inherits Rectangle {
+    HorizontalLayout {
+        VerticalLayout {
+            width: Nav.sidebar-width; padding-left: Ink.page-padding - Ink.space-2; padding-top: Ink.space-6; padding-bottom: Ink.space-5; spacing: Ink.space-3;
+            TextField {
+                text <=> App.settings-query; placeholder: "Search settings"; label: "Search settings"; search: true;
+                edited(text) => {
+                    App.settings-section = 0;
+                    if App.page != Page.settings { Nav.go(Page.settings); }
+                    App.search-settings(text);
+                }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                content-height: nav.height;
+                nav := SettingsNav { width: parent.width - 16px; }
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            if App.page == Page.settings: PageIn { SettingsPage {} }
+            if App.page == Page.profiles: PageIn { ProfilesPage {} }
+            if App.page == Page.logs: PageIn { LogsPage {} }
+            if App.page == Page.captures: PageIn { CapturesPage {} }
+            if App.page == Page.updates: PageIn { UpdatesPage {} }
+            if App.page == Page.privacy: PageIn { PrivacyPage {
+                report => { Nav.go(Page.reports); }
+                back => { Nav.go(Page.settings); }
+                erased => { Reports.clear-draft(); }
+            } }
+        }
+    }
+}
+
 component HistoryCells inherits Rectangle {
     in property <BenchmarkRunItem> item;
     in property <bool> heading;
@@ -2461,9 +3168,10 @@ component HistoryCells inherits Rectangle {
             if !root.heading && root.item.problem != "": VerticalLayout { alignment: center; Pill { label: root.item.problem; variant: PillVariant.warn; } }
             Text { text: root.heading ? "Upscaler" : root.item.preset; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
         }
-        Text { text: root.heading ? "Avg FPS" : root.item.fps; width: 80px; color: root.tone; font-size: root.size; font-weight: root.heading ? Ink.medium : Ink.semibold; horizontal-alignment: right; vertical-alignment: center; }
-        Text { text: root.heading ? "1% low" : root.item.low; width: 74px; color: root.tone; font-size: root.size; horizontal-alignment: right; vertical-alignment: center; }
-        Text { text: root.heading ? "Avg change" : root.item.delta; width: 104px; color: root.tone; font-size: root.size; horizontal-alignment: right; vertical-alignment: center;
+        Text { text: root.heading ? "Avg FPS" : root.item.fps != "" ? root.item.fps : "—"; width: 80px; color: root.heading || root.item.fps != "" ? root.tone : Ink.disabled; font-size: root.size; font-weight: root.heading ? Ink.medium : Ink.semibold; horizontal-alignment: right; vertical-alignment: center; }
+        Text { text: root.heading ? "1% low" : root.item.low != "" ? root.item.low : "—"; width: 74px; color: root.heading || root.item.low != "" ? root.tone : Ink.disabled; font-size: root.size; horizontal-alignment: right; vertical-alignment: center; }
+        Text { text: root.heading ? "Avg change" : root.item.delta != "" ? root.item.delta : "—"; width: 104px;
+            color: root.heading || root.item.delta != "" ? root.tone : Ink.disabled; font-size: root.size; horizontal-alignment: right; vertical-alignment: center;
             if root.item.baseline != "": Tooltip { text: @markdown("Compared with \{root.item.baseline}"); }
         }
         VerticalLayout { width: Ink.icon-size; alignment: center; if !root.heading: Glyph { name: "chevron-right"; colour: Ink.muted; } }
@@ -2495,33 +3203,59 @@ component BenchmarkRow inherits Pressable {
     if root.divider: Rectangle { x: Ink.space-5; width: parent.width - Ink.space-5 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
 }
 
+// One figure of the Benchmarks summary: a big number, what it is, and when.
+component BenchmarkFigure inherits Card {
+    in property <string> label;
+    in property <string> value;
+    in property <string> unit;
+    in property <string> detail;
+    // Equal thirds, whatever each one says.
+    horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+    VerticalLayout {
+        padding: Ink.space-5; spacing: Ink.space-1;
+        Text { text: root.label; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
+        HorizontalLayout { spacing: Ink.space-2; alignment: start;
+            Text { text: root.value; color: Ink.text; font-size: 28px; font-weight: Ink.semibold; vertical-alignment: bottom; }
+            if root.unit != "": VerticalLayout { alignment: end; padding-bottom: 4px;
+                Text { text: root.unit; color: Ink.muted; font-size: Ink.label-size; } }
+        }
+        Text { text: root.detail; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+    }
+}
+
 component BenchmarkPage inherits Rectangle {
     property <bool> show-log;
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: Ink.space-5;
+        // The page's name and its actions, as on Mods.
+        HorizontalLayout { height: Ink.control-height; spacing: Ink.space-3;
+            PageTitle { text: "Benchmarks"; vertical-alignment: center; }
+            if App.benchmark-runs.length > 0: Text { text: App.benchmark-runs.length + (App.benchmark-runs.length == 1 ? " run" : " runs"); color: Ink.muted; font-size: Ink.body-size; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            if App.output != "" && App.output-name == "pengvin benchmark": Action { kind: ActionKind.quiet; icon: "terminal"; label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
+            Action { label: "Open folder"; icon: "folder"; enabled: App.benchmark-folder != ""; activate => { App.open(App.benchmark-folder); } }
+            if !App.benchmarking: Action { label: "Start Rush hour"; kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready; activate => { App.benchmark(); } }
+            if App.benchmarking: StopAction {}
+        }
         if !App.ready && !App.benchmarking && App.headline != "": HorizontalLayout { spacing: Ink.space-3; alignment: start;
             BodyText { text: App.headline; }
-            TextLink { label: "View checks"; activate => { App.navigate(Page.home); } }
+            TextLink { label: "View checks"; activate => { Nav.go(Page.home); } }
         }
         if App.benchmarking && App.preparing: ShaderProgress { vertical-stretch: 0; }
         if App.benchmark-status != "" && !(App.benchmarking && App.preparing): BodyText { text: App.stopping && App.benchmarking ? "Stopping…" : App.benchmark-status; }
+        if App.benchmark-summary.shown: HorizontalLayout { spacing: Ink.space-4;
+            BenchmarkFigure { label: "Latest"; value: App.benchmark-summary.fps; unit: "FPS"; detail: App.benchmark-summary.when + " · " + App.benchmark-summary.setup; }
+            BenchmarkFigure { label: "1% low"; value: App.benchmark-summary.low != "" ? App.benchmark-summary.low : "—"; unit: App.benchmark-summary.low != "" ? "FPS" : ""; detail: "Latest run"; }
+            BenchmarkFigure { label: "Best"; value: App.benchmark-summary.best; unit: "FPS"; detail: App.benchmark-summary.best-when + " · same setup"; }
+        }
         Card { vertical-stretch: 1;
             VerticalLayout {
-                HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-3;
-                    VerticalLayout { alignment: center; SectionTitle { text: "Run history"; } }
-                    if App.benchmark-runs.length > 0: Caption { text: App.benchmark-runs.length; vertical-alignment: center; }
-                    Rectangle { horizontal-stretch: 1; }
-                    if App.output != "" && App.output-name == "pengvin benchmark": VerticalLayout { alignment: center;
-                        TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
-                    }
-                    Action { label: "Open folder"; icon: "folder"; enabled: App.benchmark-folder != ""; activate => { App.open(App.benchmark-folder); } }
-                    if !App.benchmarking: Action { label: "Start Rush hour"; kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready; activate => { App.benchmark(); } }
-                    if App.benchmarking: StopAction {}
+                if App.benchmark-runs.length == 0: VerticalLayout { vertical-stretch: 1; alignment: center; spacing: Ink.space-2;
+                    Text { text: App.reading-history ? "Loading runs…" : "No runs yet"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; horizontal-alignment: center; }
+                    if !App.reading-history: Caption { text: "Start Rush hour to record one."; horizontal-alignment: center; }
                 }
-                if App.benchmark-runs.length == 0: VerticalLayout { vertical-stretch: 1; alignment: center;
-                    Caption { text: App.reading-history ? "Loading runs…" : "No saved runs"; horizontal-alignment: center; } }
-                if App.benchmark-runs.length > 0: HistoryCells { heading: true; height: Ink.control-height; background: Ink.control; }
+                if App.benchmark-runs.length > 0: HistoryCells { heading: true; height: Ink.control-height + Ink.space-2; }
                 if App.benchmark-runs.length > 0: ScrollView { vertical-stretch: 1; content-width: self.visible-width;
                     VerticalLayout { alignment: start;
                         for r[i] in App.benchmark-runs: BenchmarkRow { item: r; divider: i < App.benchmark-runs.length - 1; }
@@ -2727,7 +3461,7 @@ component AchievementRow inherits Rectangle {
     }
 }
 
-component AchievementsModal inherits Rectangle {
+component AchievementsModal inherits Modal {
     property <float> platinum-phase: 0;
     Timer {
         interval: 33ms;
@@ -2736,7 +3470,6 @@ component AchievementsModal inherits Rectangle {
             root.platinum-phase = Math.mod(root.platinum-phase + 0.005, 1.0);
         }
     }
-    background: #00000099;
     TouchArea { clicked => { App.close-achievements(); } }
     Rectangle {
         width: min(parent.width - 72px, 720px);
@@ -2745,8 +3478,6 @@ component AchievementsModal inherits Rectangle {
         y: (parent.height - self.height) / 2;
         background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
         border-radius: Ink.card-radius + 2px;
-        border-width: 1px;
-        border-color: Ink.line;
         drop-shadow-blur: 40px;
         drop-shadow-offset-y: 14px;
         drop-shadow-color: #000000b0;
@@ -2762,13 +3493,12 @@ component AchievementsModal inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         Rectangle {
-                            width: 36px; height: 36px; border-radius: 18px;
-                            background: Ink.selected; border-width: 1px; border-color: Ink.accent.transparentize(35%);
+                            width: 22px; height: 22px;
                             Path {
-                                x: 8px; y: 8px; width: 20px; height: 20px;
+                                width: 22px; height: 22px;
                                 viewbox-x: 0; viewbox-y: 0; viewbox-width: 20; viewbox-height: 20;
                                 commands: "M 5 3 H 15 V 9 C 15 12 12.8 14 10 14 C 7.2 14 5 12 5 9 Z M 5 5 H 2.5 C 2.5 8.5 3.8 10 5 10 M 15 5 H 17.5 C 17.5 8.5 16.2 10 15 10 M 10 14 V 17 M 6.5 17.5 H 13.5";
-                                stroke: Ink.accent; stroke-width: 1.7px; fill: transparent;
+                                stroke: Ink.text; stroke-width: 1.7px; fill: transparent;
                                 stroke-line-cap: round; stroke-line-join: round;
                             }
                         }
@@ -2820,27 +3550,13 @@ component AchievementsModal inherits Rectangle {
                     background: @linear-gradient(90deg, Ink.accent 0%, Ink.accent-hover 100%);
                 }
             }
-            // Filter tabs
-            HorizontalLayout {
-                spacing: Ink.space-2; alignment: start;
-                for tab[idx] in ["All", "Unlocked", "Locked"]: Rectangle {
-                    height: 30px; border-radius: Ink.control-radius;
-                    background: App.achievements-filter == idx ? Ink.selected : tab-ta.has-hover ? Ink.control : transparent;
-                    border-width: 1px;
-                    border-color: App.achievements-filter == idx ? Ink.accent.transparentize(40%) : Ink.line-soft;
-                    HorizontalLayout {
-                        padding-left: Ink.space-3; padding-right: Ink.space-3;
-                        Text {
-                            text: Locale.t(tab);
-                            color: App.achievements-filter == idx ? Ink.text : Ink.muted;
-                            font-size: Ink.caption-size; font-weight: Ink.medium;
-                            vertical-alignment: center;
-                        }
-                    }
-                    tab-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { App.set-achievements-filter(idx); }
-                    }
+            // Filter tabs: the thumb moves at once, the list follows.
+            HorizontalLayout { alignment: center;
+                Segmented {
+                    width: 330px; label: "Achievements";
+                    model: ["All", "Unlocked", "Locked"];
+                    current: App.achievements-filter;
+                    picked(idx) => { App.achievements-filter = idx; App.set-achievements-filter(idx); }
                 }
             }
             // Scrollable achievement list
@@ -2899,6 +3615,7 @@ component AchievementsModal inherits Rectangle {
     if App.achievements-reset-confirm: Rectangle {
         width: parent.width; height: parent.height;
         background: #000000aa;
+        border-radius: Ink.window-radius;
         TouchArea { clicked => { App.cancel-reset-achievements(); } }
         Rectangle {
             width: min(parent.width - 96px, 400px);
@@ -2907,8 +3624,6 @@ component AchievementsModal inherits Rectangle {
             y: (parent.height - self.height) / 2;
             background: @linear-gradient(180deg, Ink.raised 0%, Ink.page 100%);
             border-radius: Ink.card-radius + 2px;
-            border-width: 1px;
-            border-color: Ink.line;
             drop-shadow-blur: 32px;
             drop-shadow-offset-y: 12px;
             drop-shadow-color: #000000c0;
@@ -2939,6 +3654,7 @@ component AchievementsModal inherits Rectangle {
     if App.achievements-populate-open: Rectangle {
         width: parent.width; height: parent.height;
         background: #000000aa;
+        border-radius: Ink.window-radius;
         TouchArea { clicked => { App.cancel-populate-achievements(); } }
         Rectangle {
             width: min(parent.width - 96px, 440px);
@@ -2947,8 +3663,6 @@ component AchievementsModal inherits Rectangle {
             y: (parent.height - self.height) / 2;
             background: @linear-gradient(180deg, Ink.raised 0%, Ink.page 100%);
             border-radius: Ink.card-radius + 2px;
-            border-width: 1px;
-            border-color: Ink.line;
             drop-shadow-blur: 32px;
             drop-shadow-offset-y: 12px;
             drop-shadow-color: #000000c0;
@@ -3028,8 +3742,8 @@ component PickRow inherits Pressable {
     if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
 }
 
-component PickModal inherits Rectangle {
-    background: #000000aa;
+component PickModal inherits Modal {
+    dim: 0.67;
     TouchArea { clicked => { App.transfer-cancel(); } }
     Rectangle {
         width: min(parent.width - 96px, 640px);
@@ -3038,8 +3752,6 @@ component PickModal inherits Rectangle {
         y: (parent.height - self.height) / 2;
         background: @linear-gradient(180deg, Ink.raised 0%, Ink.page 100%);
         border-radius: Ink.card-radius + 2px;
-        border-width: 1px;
-        border-color: Ink.line;
         drop-shadow-blur: 32px;
         drop-shadow-offset-y: 12px;
         drop-shadow-color: #000000c0;
@@ -3086,10 +3798,9 @@ component PickModal inherits Rectangle {
 }
 
 // Asks before anything is removed: what goes, and the exact commands Remove runs.
-component CleanupModal inherits Rectangle {
+component CleanupModal inherits Modal {
     property <int> cancel: Nav.cancel;
     changed cancel => { if !App.cleaning { App.cancel-cleanup(); } }
-    background: #00000099;
     FocusScope {
         width: parent.width; height: parent.height;
         focus-on-tab-navigation: false;
@@ -3110,8 +3821,6 @@ component CleanupModal inherits Rectangle {
             y: round((parent.height - self.height) / 2 / 1px) * 1px;
             background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
             border-radius: Ink.card-radius + 2px;
-            border-width: 1px;
-            border-color: Ink.line;
             drop-shadow-blur: 40px;
             drop-shadow-offset-y: 14px;
             drop-shadow-color: #000000b0;
@@ -3124,8 +3833,6 @@ component CleanupModal inherits Rectangle {
                 Rectangle {
                     border-radius: Ink.control-radius;
                     background: Ink.well;
-                    border-width: 1px;
-                    border-color: Ink.line-soft;
                     commands := ScrollView {
                         x: Ink.space-3; y: Ink.space-2;
                         width: parent.width - Ink.space-3 * 2; height: parent.height - Ink.space-2 * 2;
@@ -3149,12 +3856,11 @@ component CleanupModal inherits Rectangle {
     }
 }
 
-component FluxerModal inherits Rectangle {
+component FluxerModal inherits Modal {
     property <int> cancel: Nav.cancel;
     changed cancel => { App.fluxer-open = false; }
     property <bool> copied;
     Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
-    background: #00000099;
     FocusScope {
         width: parent.width; height: parent.height;
         focus-on-tab-navigation: false;
@@ -3175,8 +3881,6 @@ component FluxerModal inherits Rectangle {
             y: round((parent.height - self.height) / 2 / 1px) * 1px;
             background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
             border-radius: Ink.card-radius + 2px;
-            border-width: 1px;
-            border-color: Ink.line;
             drop-shadow-blur: 40px;
             drop-shadow-offset-y: 14px;
             drop-shadow-color: #000000b0;
@@ -3207,8 +3911,6 @@ component FluxerModal inherits Rectangle {
                     height: Ink.control-height;
                     border-radius: Ink.control-radius;
                     background: Ink.well;
-                    border-width: 1px;
-                    border-color: Ink.line-soft;
                     HorizontalLayout {
                         padding-left: Ink.space-3 + 2px; padding-right: Ink.space-2; spacing: Ink.space-2;
                         Rectangle { horizontal-stretch: 1; clip: true;
@@ -3264,7 +3966,9 @@ export component AppWindow inherits Window {
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 1360px; preferred-height: 860px;
     min-width: 1100px; min-height: 700px;
-    background: Ink.page;
+    // Frameless with rounded corners, as round as the requirements button on Home; square when maximized.
+    no-frame: true;
+    background: transparent;
     default-font-family: "Inter";
     // The opening, started by Rust once the first frame shows. On Home it plays in place: the sun with the penguin
     // and palms rises into place, the horizon draws out leftward from it, then the top bar, text and buttons fade up
@@ -3303,75 +4007,65 @@ export component AppWindow inherits Window {
     property <bool> notice-news: root.notices && !root.notice-changed && Reports.news-id != "";
     property <bool> notice-offer: root.notices && !root.notice-changed && !root.notice-news && Reports.offer-title != "";
     property <bool> notice-invite: root.notices && !root.notice-changed && !root.notice-news && !root.notice-offer && Privacy.invite && !Privacy.changed && !Privacy.notice-hidden;
+    // Rounded through its background only: femtovg draws a rounded clip into a layer of its own on every frame, so the
+    // pages keep clear of the corners instead.
+    property <bool> square: App.window-maximized;
+    init => { Ink.window-radius = root.square ? 0px : 20px; Ink.window-width = root.width; Ink.window-height = root.height; }
+    changed width => { Ink.window-width = self.width; }
+    changed height => { Ink.window-height = self.height; }
+    changed square => { Ink.window-radius = root.square ? 0px : 20px; }
+    // A switch between the header's tabs: the page fades out, then the asked one fades in. Asking again while it
+    // fades only changes where it lands.
+    public function switch-tab(page: Page) {
+        Nav.target = page;
+        // Within one page, such as between the settings' sections, it moves at once.
+        if !Ink.motion || (!Nav.leaving && root.one-shell(page, App.page)) { App.navigate(page); return; }
+        if page == App.page && !Nav.leaving { return; }
+        Nav.leaving = true; switching.running = true;
+    }
+    function settings-shell(p: Page) -> bool {
+        return p == Page.settings || p == Page.profiles || p == Page.logs || p == Page.captures || p == Page.updates || p == Page.privacy;
+    }
+    function one-shell(a: Page, b: Page) -> bool { return a == b || (root.settings-shell(a) && root.settings-shell(b)); }
+    property <int> nav-requests: Nav.requests;
+    changed nav-requests => { root.switch-tab(Nav.asked); }
+    switching := Timer { interval: 220ms; running: false; triggered => { self.running = false; App.navigate(Nav.target); Nav.leaving = false; } }
+    frame := Rectangle {
+    border-radius: Ink.window-radius;
+    background: Ink.page;
+    // A click on empty space leaves the field being typed in, as the field takes the focus back on its next click.
+    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { blur.focus(); } } }
     // A click anywhere the launcher does not take ends the opening.
     if !root.intro-over: TouchArea { clicked => { root.intro-done = true; } }
     VerticalLayout {
-        Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; }
-        if App.card-warning != "": CardWarning { opacity: root.shell; }
-        if App.notify-updates && App.announce-update && App.page != Page.updates && App.page != Page.bindings: Banner {
-            icon: "download"; tone: Ink.accent; title: App.unstable-updates ? "Nightly update available" : "Update available"; detail: "Build " + App.update-offer;
-            if App.update-notes != "": VerticalLayout { alignment: center;
-                TextLink { label: "What’s new"; activate => { App.navigate(Page.updates); } }
-            }
-            VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismissed-update = App.update-offer; } } }
-            VerticalLayout { alignment: center; Action { label: "Update and restart"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } } }
-        }
-        if root.notice-changed: Banner {
-            icon: "shield"; tone: Ink.warn; title: "Privacy settings changed";
-            detail: Privacy.added == 1 ? "This version records 1 new field." : Privacy.added > 1 ? "This version records " + Privacy.added + " new fields." : "Review your sharing permissions.";
-            VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { Privacy.notice-hidden = true; Privacy.dismiss(); } } }
-            VerticalLayout { alignment: center; Action { label: "Review"; kind: ActionKind.primary; activate => { Privacy.view = 2; App.navigate(Page.privacy); } } }
-        }
-        if root.notice-news: Banner {
-            icon: "flag"; tone: Ink.accent; title: Reports.news-title; detail: Reports.news-detail;
-            VerticalLayout { alignment: center; Action { label: "Dismiss"; kind: ActionKind.quiet; activate => { Reports.dismiss-news(); } } }
-            VerticalLayout { alignment: center; Action { label: "Open report"; kind: ActionKind.primary; activate => { Reports.open-news(); } } }
-        }
-        if root.notice-offer: Banner {
-            icon: "flag"; tone: Ink.accent; title: Reports.offer-title; detail: Reports.offer-detail;
-            VerticalLayout { alignment: center; Action { label: "Dismiss"; kind: ActionKind.quiet; activate => { Reports.dismiss-offer(); } } }
-            VerticalLayout { alignment: center; Action { label: "Report it"; kind: ActionKind.primary; activate => { Reports.take-offer(); } } }
-        }
-        if root.notice-invite: Banner {
-            icon: "shield"; tone: Ink.accent; title: "Help find regressions"; detail: "Share performance and crash data from your sessions. Off until you turn it on.";
-            VerticalLayout { alignment: center; Action { label: "Not now"; kind: ActionKind.quiet; activate => { Privacy.notice-hidden = true; Privacy.dismiss(); } } }
-            VerticalLayout { alignment: center; Action { label: "Choose what to share"; kind: ActionKind.primary; activate => { App.navigate(Page.privacy); } } }
-        }
+        Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; pressed-empty => { root.intro-done = true; } switch(page) => { root.switch-tab(page); } }
         Rectangle { vertical-stretch: 1;
             opacity: root.shell;
+            Rectangle {
+            opacity: Nav.leaving ? 0 : 1;
+            animate opacity { duration: 220ms; easing: Motion.ease-out; enabled: Ink.motion; }
             if App.page == Page.home: PageIn { HomePage {
                 sun: Motion.intro-from + (1 - Motion.intro-from) * root.part(root.sun-run); penguin: root.part(root.penguin-run); bands: root.part(root.bands-run); words: root.part(root.words-run);
                 actions: root.part(root.actions-run); card: root.part(root.card-run);
             } }
             if App.page == Page.mods: PageIn { ModsPage {
                 ready: App.ready; free: App.free && !App.switching-profile; playing: App.activity == Activity.playing;
-                setup => { App.navigate(Page.home); }
-                logs => { App.navigate(Page.logs); }
+                setup => { Nav.go(Page.home); }
+                logs => { Nav.go(Page.logs); }
                 if App.activity == Activity.playing: StopAction { verb: "Stop"; target-height: 52px; }
             } }
-            if App.page == Page.profiles: PageIn { ProfilesPage {} }
             if App.page == Page.bindings: PageIn { BindingsPage {} }
-            if App.page == Page.settings: PageIn { SettingsPage {} }
-            if App.page == Page.logs: PageIn { LogsPage {} }
-            if App.page == Page.captures: PageIn { CapturesPage {} }
-            if App.page == Page.updates: PageIn { UpdatesPage {} }
-            if App.page == Page.privacy: PageIn { PrivacyPage {
-                report => { App.navigate(Page.reports); }
-                back => { App.navigate(Page.settings); }
-                erased => { Reports.clear-draft(); }
-            } }
+            if App.page == Page.settings || App.page == Page.profiles || App.page == Page.logs || App.page == Page.captures
+                || App.page == Page.updates || App.page == Page.privacy: PageIn { SettingsShell {} }
             if App.page == Page.reports: PageIn { ReportsPage {
                 free: App.free;
-                privacy => { App.navigate(Page.privacy); }
-                back => { App.navigate(Page.settings); }
+                privacy => { Nav.go(Page.privacy); }
+                back => { Nav.go(Page.settings); }
             } }
             if App.page == Page.experiments || Lab.ready || Dashboard.available: PageIn {
                 visible: App.page == Page.experiments;
-                if Lab.intro || Privacy.blocked: ExperimentsIntro { privacy => { App.navigate(Page.privacy); } }
-                if !Lab.intro && !Privacy.blocked: ExperimentsPage {
-                    free: App.free; active: App.page == Page.experiments; cancel: Nav.cancel;
-                    privacy => { App.navigate(Page.privacy); }
-                }
+                if Lab.intro || Privacy.blocked: ExperimentsIntro { privacy => { Nav.go(Page.privacy); } refuse => { Nav.go(Page.home); } }
+                if !Lab.intro && !Privacy.blocked: ExperimentsPage { privacy => { Nav.go(Page.privacy); } free: App.free; active: App.page == Page.experiments; cancel: Nav.cancel; gpus: Lab.cards; gpu-index: Lab.card; pick-gpu(i) => { Lab.pick-card(i); } }
             }
             if App.page == Page.benchmark: PageIn { BenchmarkPage {} }
             if App.page == Page.details: PageIn { BenchmarkDetailsPage {
@@ -3393,6 +4087,39 @@ export component AppWindow inherits Window {
                 rename(name) => { App.rename-benchmark(App.benchmark-detail-id, name); }
                 open-folder => { App.open(App.benchmark-folder); }
             } }
+                    }
+        }
+        if App.card-warning != "": CardWarning { opacity: root.shell; }
+        // The header's update button stands for it when it shows.
+        if App.notify-updates && App.announce-update && App.page != Page.updates && App.page != Page.bindings
+            && !(App.has-install && (App.update-offer != "" || App.restart-offered)): Banner {
+            icon: "download"; tone: Ink.accent; title: App.unstable-updates ? "Nightly update available" : "Update available"; detail: "Build " + App.update-offer;
+            if App.update-notes != "": VerticalLayout { alignment: center;
+                TextLink { label: "What’s new"; activate => { App.update-open = true; } }
+            }
+            VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismissed-update = App.update-offer; } } }
+            VerticalLayout { alignment: center; Action { label: "Update and restart"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } } }
+        }
+        if root.notice-changed: Banner {
+            icon: "shield"; tone: Ink.warn; title: "Privacy settings changed";
+            detail: Privacy.added == 1 ? "This version records 1 new field." : Privacy.added > 1 ? "This version records " + Privacy.added + " new fields." : "Review your sharing permissions.";
+            VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { Privacy.notice-hidden = true; Privacy.dismiss(); } } }
+            VerticalLayout { alignment: center; Action { label: "Review"; kind: ActionKind.primary; activate => { Privacy.view = 2; Nav.go(Page.privacy); } } }
+        }
+        if root.notice-news: Banner {
+            icon: "flag"; tone: Ink.accent; title: Reports.news-title; detail: Reports.news-detail;
+            VerticalLayout { alignment: center; Action { label: "Dismiss"; kind: ActionKind.quiet; activate => { Reports.dismiss-news(); } } }
+            VerticalLayout { alignment: center; Action { label: "Open report"; kind: ActionKind.primary; activate => { Reports.open-news(); } } }
+        }
+        if root.notice-offer: Banner {
+            icon: "flag"; tone: Ink.accent; title: Reports.offer-title; detail: Reports.offer-detail;
+            VerticalLayout { alignment: center; Action { label: "Dismiss"; kind: ActionKind.quiet; activate => { Reports.dismiss-offer(); } } }
+            VerticalLayout { alignment: center; Action { label: "Report it"; kind: ActionKind.primary; activate => { Reports.take-offer(); } } }
+        }
+        if root.notice-invite: Banner {
+            icon: "shield"; tone: Ink.accent; title: "Help find regressions"; detail: "Share performance and crash data from your sessions. Off until you turn it on.";
+            VerticalLayout { alignment: center; Action { label: "Not now"; kind: ActionKind.quiet; activate => { Privacy.notice-hidden = true; Privacy.dismiss(); } } }
+            VerticalLayout { alignment: center; Action { label: "Choose what to share"; kind: ActionKind.primary; activate => { Nav.go(Page.privacy); } } }
         }
         if App.success != "": Banner {
             icon: "check"; tone: Ink.ok; detail: App.success;
@@ -3416,9 +4143,22 @@ export component AppWindow inherits Window {
     }
     if App.checks-open: ChecksModal {
         width: parent.width; height: parent.height;
+        gone => { App.checks-open = false; }
+    }
+    if App.lanes-open: LanesModal {
+        width: parent.width; height: parent.height;
+        gone => { App.lanes-open = false; }
+    }
+    if App.update-open && App.has-install && (App.update-offer != "" || App.restart-offered): UpdateModal {
+        width: parent.width; height: parent.height;
+        gone => { App.update-open = false; }
+    }
+    if App.welcome-open: WelcomePage {
+        width: parent.width; height: parent.height;
     }
     if App.setup-open: SetupModal {
         width: parent.width; height: parent.height;
+        gone => { App.setup-open = false; }
     }
     if App.transfer-open: PickModal {
         width: parent.width; height: parent.height;
@@ -3435,6 +4175,8 @@ export component AppWindow inherits Window {
     if Reports.sheet-open: DataModal {
         width: parent.width; height: parent.height;
     }
+    // Holds the focus after a click on empty space; it takes no keys of its own.
+    blur := FocusScope { width: 0px; height: 0px; focus-on-click: false; focus-on-tab-navigation: false; }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no
     // area and never takes a click: a FocusScope over the window would take the first click on every control.
     intro-keys := FocusScope {
@@ -3447,5 +4189,19 @@ export component AppWindow inherits Window {
             root.intro-done = true;
             reject
         }
+    }
+    }
+    // The edges resize the window, as the frame did.
+    if !App.window-maximized: grips := Rectangle {
+        property <length> edge: 6px;
+        property <length> corner: 16px;
+        TouchArea { x: grips.corner; y: 0; width: parent.width - grips.corner * 2; height: grips.edge; mouse-cursor: ns-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(0); } } }
+        TouchArea { x: parent.width - grips.corner; y: 0; width: grips.corner; height: grips.corner; mouse-cursor: nesw-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(1); } } }
+        TouchArea { x: parent.width - grips.edge; y: grips.corner; width: grips.edge; height: parent.height - grips.corner * 2; mouse-cursor: ew-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(2); } } }
+        TouchArea { x: parent.width - grips.corner; y: parent.height - grips.corner; width: grips.corner; height: grips.corner; mouse-cursor: nwse-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(3); } } }
+        TouchArea { x: grips.corner; y: parent.height - grips.edge; width: parent.width - grips.corner * 2; height: grips.edge; mouse-cursor: ns-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(4); } } }
+        TouchArea { x: 0; y: parent.height - grips.corner; width: grips.corner; height: grips.corner; mouse-cursor: nesw-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(5); } } }
+        TouchArea { x: 0; y: grips.corner; width: grips.edge; height: parent.height - grips.corner * 2; mouse-cursor: ew-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(6); } } }
+        TouchArea { x: 0; y: 0; width: grips.corner; height: grips.corner; mouse-cursor: nwse-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(7); } } }
     }
 }

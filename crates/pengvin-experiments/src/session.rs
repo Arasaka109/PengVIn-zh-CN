@@ -1004,6 +1004,7 @@ impl Session {
         if !cancelled {
             self.held = false;
             self.resume = None;
+            (self.services.next_card)();
         }
         if !cancelled || retain {
             let record = Record {

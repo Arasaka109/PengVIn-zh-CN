@@ -182,7 +182,7 @@ impl Scope {
         false
     }
 
-    fn first(&self, top: f32) -> Option<&Control> {
+    fn first(&self, top: f32, left: f32) -> Option<&Control> {
         let shown = |control: &&Control| control.scrolled_out_of.is_none();
         let order = |a: &&Control, b: &&Control| {
             a.rect
@@ -193,7 +193,7 @@ impl Scope {
         self.controls
             .iter()
             .filter(shown)
-            .filter(|control| control.rect.y >= top)
+            .filter(|control| control.rect.y >= top && control.rect.x >= left)
             .min_by(order)
             .or_else(|| self.controls.iter().filter(shown).min_by(order))
     }
@@ -312,7 +312,12 @@ fn establish(ui: &AppWindow, scope: &Scope) {
     } else {
         ui.global::<Ink>().get_header_height()
     };
-    if let Some(control) = remembered.or_else(|| scope.first(top)) {
+    let shell = matches!(
+        page,
+        Page::Settings | Page::Profiles | Page::Logs | Page::Captures | Page::Updates | Page::Privacy
+    );
+    let left = if shell && !scope.popup { ui.global::<Nav>().get_sidebar_width() } else { 0.0 };
+    if let Some(control) = remembered.or_else(|| scope.first(top, left)) {
         focus(ui, control);
     }
 }
@@ -445,7 +450,7 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
         Action::PreviousTab | Action::NextTab if scope.popup => {}
         Action::PreviousTab | Action::NextTab => {
             let app = ui.global::<App>();
-            let tab = app.get_main_tab() + if action == Action::NextTab { 1 } else { -1 };
+            let nav = ui.global::<Nav>();
             let pages = [
                 Page::Experiments,
                 Page::Settings,
@@ -453,8 +458,15 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
                 Page::Mods,
                 Page::Benchmark,
             ];
+            // While a switch fades, the next press counts from where it lands.
+            let from = if nav.get_leaving() {
+                pages.iter().position(|page| *page == nav.get_target()).map_or(app.get_main_tab(), |at| at as i32)
+            } else {
+                app.get_main_tab()
+            };
+            let tab = from + if action == Action::NextTab { 1 } else { -1 };
             if let Some(page) = usize::try_from(tab).ok().and_then(|tab| pages.get(tab)) {
-                app.invoke_navigate(*page);
+                ui.invoke_switch_tab(*page);
             }
         }
     }

@@ -20,6 +20,8 @@ export struct StudyPass { graph-index: int, setup: string, role: string, initial
 export struct RunOffer {
     launches-title: bool,
     key: string, title: string, purpose: string, blocked: string, estimate: string, facts: [RunFact], search: string,
+    // The card it runs on.
+    gpu: string,
 }
 export struct StudioMachine {
     key: string, title: string, state: string, cpu: string, facts: [RunFact], search: string,
@@ -75,6 +77,10 @@ export global Lab {
     in property <[RunOffer]> experiments;
     in property <[RunResult]> history;
     in property <string> gpu;
+    // "All cards" and then each card, when there are several.
+    in property <[string]> cards;
+    in property <int> card;
+    callback pick-card(int);
     in property <bool> ready;
     in property <bool> checking;
     in property <bool> starting;

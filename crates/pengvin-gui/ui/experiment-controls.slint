@@ -40,7 +40,6 @@ export component Back inherits Pressable {
 
 export component Selection inherits Rectangle {
     background: Ink.selected; border-radius: Ink.control-radius;
-    Rectangle { x: 0px; y: 12px; height: parent.height - 24px; width: 3px; border-radius: 2px; background: Ink.accent; }
 }
 
 export component Empty inherits VerticalLayout {
@@ -133,7 +132,6 @@ export component Readout inherits VerticalLayout {
 }
 
 export component Panel inherits Card {
-    border-color: Ink.line;
     drop-shadow-blur: 24px;
     drop-shadow-offset-y: 8px;
     drop-shadow-color: #00000060;

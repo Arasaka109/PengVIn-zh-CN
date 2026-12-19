@@ -1705,7 +1705,10 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn scalar_buffer_records(&mut self, w0: u32, w1: u32, records: u32) -> u32 {
-        if self.opts.target.gfx != super::HostGfx::Gfx12 || self.harness.is_some() {
+        // Title scalar buffers use identity addresses. A malformed V# with a nonzero
+        // count can otherwise send a scalar read to an unmapped RADV shadow page.
+        // The harness passes ordinary host allocations outside the title window.
+        if self.harness.is_some() {
             return records;
         }
         const START: u64 = 4 << 20;

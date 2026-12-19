@@ -888,6 +888,7 @@ impl Stub {
 struct Hook {
     base: usize,
     size: usize,
+    script_lock: bool,
     stub: Stub,
     handlers: [usize; TOTAL_NATIVES],
     downtown: bool,
@@ -2102,11 +2103,17 @@ unsafe fn install(
     {
         bail!("the current script's id (+{THIS_SCRIPT:#x}) is not the code 1.0.2.1 has there");
     }
+    let mismatch = |&(_, rva, expected): &(&str, usize, &[u8])| {
+        !text_range.contains(&rva) || bytes.get(rva..rva + expected.len()) != Some(expected)
+    };
+    let bad_lock = SCRIPT_LOCK_SITES.into_iter().find(mismatch);
+    let script_lock = bad_lock.is_none() && SCRIPT_LOCK + 32 <= size;
     if flight {
-        for &(name, rva, expected) in &crate::route::flight::SITES {
-            if !text_range.contains(&rva) || bytes.get(rva..rva + expected.len()) != Some(expected) {
-                bail!("camera flight: {name} (+{rva:#x}) is not the code 1.0.2.1 has there");
-            }
+        if let Some((name, rva, _)) = bad_lock.or_else(|| crate::route::flight::SITES.into_iter().find(mismatch)) {
+            bail!("camera flight: {name} (+{rva:#x}) is not the code 1.0.2.1 has there");
+        }
+        if !script_lock {
+            bail!("camera flight: script lock (+{SCRIPT_LOCK:#x}) outside the title image");
         }
         // SAFETY: the caller's promise; StopRendering's bytes were compared just above.
         unsafe { crate::route::flight::install_guard(base) }
@@ -2131,6 +2138,7 @@ unsafe fn install(
     let hook = HOOK.get_or_init(|| Hook {
         base,
         size,
+        script_lock,
         stub,
         handlers,
         downtown,
@@ -2253,6 +2261,73 @@ pub fn is_native_quarantined(hash: u64) -> bool {
     native_faults().is_quarantined(hash)
 }
 
+pub(crate) const LOCK_ENTER: usize = 0x4b40;
+pub(crate) const LOCK_LEAVE: usize = 0x4d9_dab0;
+pub(crate) const SCRIPT_LOCK: usize = 0xaad_44e0;
+const THREAD_LOCK_ID: usize = 0x1454;
+const LOCK_DEPTH: usize = 0x10;
+const SCRIPT_LOCK_SITES: [(&str, usize, &[u8]); 3] = [
+    (
+        "Lock_Enter",
+        LOCK_ENTER,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69,
+            0x1c, 0x48, 0x8b, 0x19, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58,
+        ],
+    ),
+    (
+        "Lock_Leave",
+        LOCK_LEAVE,
+        &[
+            0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00,
+            0xff, 0xff, 0xff, 0xff, 0x44, 0x8d, 0x48, 0xff, 0x48, 0x89,
+        ],
+    ),
+    (
+        "the script lock's lea in SET_CAM_ACTIVE",
+        0x3cd_64af,
+        &[0x48, 0x8d, 0x3d, 0x2a, 0xe0, 0xdf, 0x06],
+    ),
+];
+
+struct ScriptLock {
+    base: usize,
+    tls: usize,
+}
+
+impl ScriptLock {
+    fn current() -> Option<Self> {
+        let hook = HOOK.get().filter(|hook| hook.script_lock)?;
+        let tls = crate::title_read::title_tls_block();
+        (tls != 0).then_some(Self { base: hook.base, tls })
+    }
+
+    fn depth(&self) -> u32 {
+        let lock = self.base + SCRIPT_LOCK;
+        let id = unsafe { ((self.tls + THREAD_LOCK_ID) as *const u32).read() };
+        let state = unsafe { AtomicUsize::from_ptr(lock as *mut usize) }.load(Ordering::Acquire);
+        if id == u32::MAX || (state >> 32) as u32 != id {
+            return 0;
+        }
+        unsafe { ((lock + LOCK_DEPTH) as *const u32).read() }
+    }
+
+    fn restore(&self, before: u32) {
+        let released = self.depth().saturating_sub(before);
+        if released == 0 {
+            return;
+        }
+        let args = [(self.base + SCRIPT_LOCK) as u64, 0, 0, 0, 0, 0, 0, 0];
+        for done in 0..released {
+            if let Err(signal) = unsafe { crate::title_read::call_win64_guarded(self.base + LOCK_LEAVE, &args) } {
+                tracing::error!(signal, done, before, "script hook: failed to restore the script lock");
+                return;
+            }
+        }
+        tracing::warn!(released, before, "script hook: restored script lock after a native fault");
+    }
+}
+
 unsafe fn invoke_native_16_guarded(
     address: usize,
     arguments: &[u64],
@@ -2270,9 +2345,18 @@ unsafe fn invoke_native_16_guarded(
         retc: 4,
     };
     let call_args = [&raw mut context as u64, 0, 0, 0, 0, 0, 0, 0];
+    let held = ScriptLock::current().map(|lock| {
+        let depth = lock.depth();
+        (lock, depth)
+    });
     // SAFETY: caller guarantees `address` is a verified Win64 native handler taking `*mut Context`
     // in `rcx`; `call_win64_guarded` recovers from synchronous hardware faults cleanly.
-    unsafe { crate::title_read::call_win64_guarded(address, &call_args)? };
+    if let Err(signal) = unsafe { crate::title_read::call_win64_guarded(address, &call_args) } {
+        if let Some((lock, depth)) = held {
+            lock.restore(depth);
+        }
+        return Err(signal);
+    }
     Ok(ret.0)
 }
 

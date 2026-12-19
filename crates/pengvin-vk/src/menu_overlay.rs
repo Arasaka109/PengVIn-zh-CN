@@ -582,7 +582,7 @@ fn draw_achievement_pill_base(
     atlas: &'static Atlas,
 ) -> (Canvas, Vec<u8>) {
     let mut canvas = Canvas::panel(total_w, total_h, CONTROL, atlas);
-    let mut alpha = vec![0u8; total_w * total_h];
+    let mut alpha = vec![255u8; total_w * total_h];
     let left = shadow as f32;
     let top = shadow as f32;
     let right = (shadow + card_w) as f32;
@@ -603,10 +603,18 @@ fn draw_achievement_pill_base(
         ]
     };
 
+    const HIGHLIGHT_DEPTH: f32 = 2.2;
+    let cap = shadow as usize + radius.ceil() as usize;
     for row in 0..total_h {
         let py = row as f32 + 0.5;
         let dy = (py - cy).abs() - hy;
-        for col in 0..total_w {
+        // The panel already holds the opaque fill between the rounded ends.
+        let (left_end, right_start) = if dy <= radius - HIGHLIGHT_DEPTH && py < bar_top {
+            (cap, total_w - cap)
+        } else {
+            (total_w, total_w)
+        };
+        for col in (0..left_end).chain(right_start..total_w) {
             let px = col as f32 + 0.5;
             let dx = (px - cx).abs() - hx;
             let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
@@ -636,7 +644,7 @@ fn draw_achievement_pill_base(
 
             // Base pill fill + faint 1px top highlight inside the upper edge
             let mut rgb = [CONTROL.0, CONTROL.1, CONTROL.2];
-            if py < cy && d > -2.2 && d <= -0.8 {
+            if py < cy && d > -HIGHLIGHT_DEPTH && d <= -0.8 {
                 let hi = (((cy - py) / (card_h as f32 * 0.5)).clamp(0.0, 1.0)) * 0.10;
                 let base_c = Colour(rgb[0], rgb[1], rgb[2], 255);
                 rgb = mix_rgb(base_c, TEXT, hi);
@@ -1047,6 +1055,8 @@ mod tests {
             progress: 1.0,
         };
         let surface = paint_achievement_toast(&full, extent).expect("toast paints");
+        let center = surface.canvas.height / 2 * surface.canvas.width + surface.canvas.width / 2;
+        assert_eq!(surface.alpha[center], 255);
         let [l, t, r, b] = surface.placement(extent);
         assert!(l >= 0.0 && t >= 0.0 && r <= 1.0 && b <= 1.0);
         // Same proportional screen-height occupancy across resolutions and aspect ratios (1/11th height).

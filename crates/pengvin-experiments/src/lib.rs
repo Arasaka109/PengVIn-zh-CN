@@ -48,6 +48,8 @@ pub struct Services {
     pub validate: fn(&Config) -> Result<()>,
     pub controls: fn() -> serde_json::Value,
     pub report: fn(std::fs::File, &str) -> Result<Report, ReportIssue>,
+    /// Called after each run that ends: when runs take turns on several graphics cards, the next one starts on the next card.
+    pub next_card: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 #[derive(Args)]
 pub struct Cli {

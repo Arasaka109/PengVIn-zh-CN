@@ -540,7 +540,7 @@ fn is_s49_injection(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.dispatch_threads
         && !opts.full_buffers
         && opts.variants.is_none()
-        && opts.target.ray_nodes == super::RayNodes::Structures
+        && fast_lds_ray_nodes(&opts.target)
         && opts.table_cbvs.as_slice()
             == [(984, 11, 0), (128, 19, 1), (136, 0, 1), (144, 3, 1)].map(
                 |(table_offset_dwords, lower_bound, slot)| UsedResource {
@@ -582,7 +582,7 @@ fn is_s83_bloom(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.dispatch_threads
         && !opts.full_buffers
         && opts.variants.is_none()
-        && opts.target.ray_nodes == super::RayNodes::Structures
+        && fast_lds_ray_nodes(&opts.target)
         && opts.table_cbvs.as_slice() == [UsedResource {
             kind: ResourceType::Cbv,
             root: RootType::Table,
@@ -666,7 +666,7 @@ fn is_s46_raymarch(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.dispatch_threads
         && !opts.full_buffers
         && opts.variants.is_none()
-        && opts.target.ray_nodes == super::RayNodes::Structures
+        && fast_lds_ray_nodes(&opts.target)
         && opts.table_cbvs.as_slice()
             == [(792, 10, 0), (808, 11, 0), (824, 13, 0), (208, 18, 1), (216, 0, 1)].map(
                 |(table_offset_dwords, lower_bound, slot)| UsedResource {
@@ -728,6 +728,45 @@ fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
             slot: 1,
         }]
         && Sha256::digest(program)[..] == SHA256
+}
+
+// None of the three fast LDS compute programs contains a BVH instruction.
+// RayNodes::Native stays excluded so non-Structures AMD targets remain unchanged,
+// while NVIDIA uses Lowered for console BVH and Structures for host RT.
+pub(super) fn fast_lds_ray_nodes(target: &super::Target) -> bool {
+    target.ray_nodes == super::RayNodes::Structures
+        || (target.nvidia_shapes && target.ray_nodes == super::RayNodes::Lowered)
+}
+
+pub(super) fn clean_lanes(
+    opts: &ShaderOptions,
+    wave_halves: bool,
+    plain_build: bool,
+    rq_active: bool,
+) -> bool {
+    !wave_halves
+        && plain_build
+        && !rq_active
+        && opts.card_check.is_none()
+        && opts.card_range.is_none()
+}
+
+pub(super) fn fast_lds_gates(
+    target: &super::Target,
+    clean_lanes: bool,
+    plain_wave32: bool,
+    w64_paired: bool,
+    quad_derivatives: bool,
+) -> (bool, bool) {
+    if !clean_lanes {
+        return (false, false);
+    }
+    let native_amd =
+        target.native_lanes() && target.gfx != super::HostGfx::Gfx11 && !target.nvidia_shapes;
+    let wave32 = (native_amd || target.nvidia_shapes) && plain_wave32;
+    // Paired wave64 mbcnt(-1) uses LocalInvocationIndex & 63, so bloom's i <= 255 bound still holds.
+    let bloom = (native_amd || (target.nvidia_shapes && w64_paired)) && !quad_derivatives;
+    (wave32, bloom)
 }
 
 pub(crate) fn lower_program<'a>(
@@ -869,12 +908,8 @@ pub(crate) fn lower_program<'a>(
     }
 
     let plain_build = harness.is_none() && opts.probe.is_none();
-    let native_lanes = opts.target.native_lanes()
-        && !wave_halves
-        && plain_build
-        && !rq.is_active()
-        && opts.card_check.is_none()
-        && opts.card_range.is_none();
+    let clean_lanes = clean_lanes(opts, wave_halves, plain_build, rq.is_active());
+    let native_lanes = opts.target.native_lanes() && clean_lanes;
     let native_amd = native_lanes && opts.target.gfx != super::HostGfx::Gfx11;
     let native_gfx12 = native_amd && opts.target.gfx == super::HostGfx::Gfx12;
     let plain_wave32 = !opts.wave64 && quad_derivatives.is_none();
@@ -979,6 +1014,14 @@ pub(crate) fn lower_program<'a>(
         super::tsharp::Tsharps::default()
     };
 
+    let (fast_lds_wave32, fast_lds_bloom) = fast_lds_gates(
+        &opts.target,
+        clean_lanes,
+        plain_wave32,
+        w64_plan.active,
+        quad_derivatives.is_some(),
+    );
+
     let mut ctx = LoweringCtx {
         b,
         cfg,
@@ -1019,12 +1062,9 @@ pub(crate) fn lower_program<'a>(
         lds_dwords,
         s28_exposure: None,
         s45_material: native_lanes && !nvidia_shapes && !wave_halves && is_s45_material(&plan.program, opts),
-        s46_raymarch: native_amd && plain_wave32 && !nvidia_shapes
-            && lds_dwords == 512 && is_s46_raymarch(&plan.program, opts),
-        s83_bloom: native_amd && !nvidia_shapes && quad_derivatives.is_none()
-            && lds_dwords == 2048 && is_s83_bloom(&plan.program, opts),
-        s49_injection: native_amd && plain_wave32 && !nvidia_shapes
-            && lds_dwords == 768 && is_s49_injection(&plan.program, opts),
+        s46_raymarch: fast_lds_wave32 && lds_dwords == 512 && is_s46_raymarch(&plan.program, opts),
+        s83_bloom: fast_lds_bloom && lds_dwords == 2048 && is_s83_bloom(&plan.program, opts),
+        s49_injection: fast_lds_wave32 && lds_dwords == 768 && is_s49_injection(&plan.program, opts),
         lds_sink: lds_dwords.max(1) < max_lds_bytes / 4,
         scratch_var: None,
         scratch_dwords,

@@ -307,7 +307,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
         #[cfg(feature = "launcher")]
         Command::Experiments(cli) => {
-            pengvin_experiments::run(cli, benchmark::cli::services(None))?;
+            pengvin_experiments::run(cli, benchmark::cli::services(None, Vec::new()))?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Measure { request } => return benchmark::cli::measure(request),

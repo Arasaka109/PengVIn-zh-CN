@@ -177,6 +177,34 @@ pub(super) fn when(modified: SystemTime) -> String {
     crate::run::clock::journal(seconds as libc::time_t)
 }
 
+/// The newest finished run, and the best average at its output and upscaler, as (fps, low, when, setup) and
+/// (fps, when).
+pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String), (f64, &str))> {
+    let latest = rows.iter().find(|row| row.fps.is_some())?;
+    let same = |row: &&Row| row.output == latest.output && row.preset == latest.preset;
+    let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let setup = [latest.output.as_str(), latest.preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    Some(((latest.fps?, latest.low, latest.when.as_str(), setup), best))
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    fn row(when: &str, output: &str, fps: Option<f64>) -> Row {
+        Row { when: when.into(), output: output.into(), preset: "TAAU".into(), fps, ..Row::default() }
+    }
+
+    #[test]
+    fn the_best_is_taken_at_the_latest_runs_setup() {
+        let rows = [row("c", "4K", None), row("b", "4K", Some(50.0)), row("a", "1080p", Some(90.0)), row("z", "4K", Some(52.0))];
+        let ((fps, _, when, setup), best) = summary(&rows).unwrap();
+        assert_eq!((fps, when, setup.as_str()), (50.0, "b", "4K · TAAU"));
+        assert_eq!(best, (52.0, "z"));
+        assert!(summary(&[row("c", "4K", None)]).is_none());
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Row {
     pub id: String,

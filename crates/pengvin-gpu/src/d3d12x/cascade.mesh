@@ -43,7 +43,9 @@ perprimitiveEXT out gl_MeshPerPrimitiveEXT {
 const uint scene = 8, firstModel = 9, indices = 15;
 const uint streamsLow = 2, streamsHigh = 3, drawMode = 4;
 
-#ifdef MESH_ROWS
+// Both layouts pass a device address for the prefix. Only MESH_ROWS can also
+// use the title's model pointers directly.
+#if defined(MESH_ROWS) || defined(REBASED_ROWS)
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Prefix { uvec4 data; };
 
 uint meshRow(uint linear, out uint group) {
@@ -617,7 +619,7 @@ vec4 vertex(uint model, uint header, uint index) {
 void main() {
     uint lane = gl_LocalInvocationIndex;
     uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z);
-#ifdef MESH_ROWS
+#if defined(MESH_ROWS) || defined(REBASED_ROWS)
     uint local;
     uint model = meshRow(group, local);
     group = local;

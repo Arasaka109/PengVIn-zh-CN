@@ -38,6 +38,21 @@ impl BudgetSample {
         self.vram_total.saturating_sub(self.vram_used) < vram_reserve_bytes(self.vram_total)
     }
 
+    pub fn ram_side_room(self) -> i64 {
+        self.ram_side_left(margin(self.gtt_total))
+    }
+
+    pub(crate) fn ram_side_last_room(self) -> i64 {
+        self.ram_side_left(margin(self.gtt_total) / 2)
+    }
+
+    fn ram_side_left(self, keep: u64) -> i64 {
+        if self.gtt_total == 0 {
+            return i64::MAX;
+        }
+        self.gtt_total as i64 - keep as i64 - self.gtt_used as i64
+    }
+
     pub fn gtt_deficit(self) -> u64 {
         if self.gtt_total == 0 {
             return 0;
@@ -324,6 +339,14 @@ pub fn refresh_budget_sample(min_interval: Duration) -> BudgetSample {
 
 pub fn refresh_budget() -> BudgetSample {
     refresh_budget_sample(BUDGET_REFRESH_EVERY)
+}
+
+pub fn ram_side_budget() -> BudgetSample {
+    let sample = refresh_budget();
+    if sample.ram_side_room() >= 0 {
+        return sample;
+    }
+    refresh_budget_sample(Duration::from_millis(50))
 }
 
 pub(crate) fn card_dir(pdev: &str) -> Option<&'static Path> {

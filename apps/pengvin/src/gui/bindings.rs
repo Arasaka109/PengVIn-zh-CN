@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::rc::Rc;
 
+use pengvin_gui::slint::Model;
 use pengvin_gui::{BindingRow, Page};
 use rico::keyboard_events::{DEFAULT_KEY_BINDS, MOVEMENT, PARTIAL_PRESS, bindings};
 use rico::settings::KeyBinds;
@@ -17,7 +18,7 @@ pub(super) struct Editor {
     inline: bool,
 }
 
-const KEYS: &str = "Space Enter Esc Tab Shift Ctrl Alt Backspace LeftClick RightClick MiddleClick Mouse4 Mouse5 WheelUp WheelDown A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 RightShift RightCtrl RightAlt CapsLock Insert Delete Home End PageUp PageDown ArrowUp ArrowDown ArrowLeft ArrowRight Comma Period Minus Equals LeftBracket RightBracket Semicolon Quote Slash Backslash Backquote Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9";
+pub(super) const KEYS: &str = "Space Enter Esc Tab Shift Ctrl Alt Backspace LeftClick RightClick MiddleClick Mouse4 Mouse5 WheelUp WheelDown A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 RightShift RightCtrl RightAlt CapsLock Insert Delete Home End PageUp PageDown ArrowUp ArrowDown ArrowLeft ArrowRight Comma Period Minus Equals LeftBracket RightBracket Semicolon Quote Slash Backslash Backquote Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9";
 
 fn pressed(text: &str) -> Option<usize> {
     use pengvin_gui::slint::platform::Key;
@@ -78,7 +79,35 @@ fn pressed(text: &str) -> Option<usize> {
     KEYS.split_whitespace().position(|key| key == name)
 }
 
-fn readable(name: &str) -> String {
+/// The text of the key bindings a profile uses.
+pub(super) fn key_binds(binds: &KeyBinds) -> Result<String, String> {
+    Ok(match binds {
+        KeyBinds::BuiltIn => DEFAULT_KEY_BINDS.to_owned(),
+        KeyBinds::File(file) => settings::binding_file(file)?,
+        KeyBinds::Keys(binds) => binds.actions(),
+    })
+}
+
+/// The actions most people look for, first.
+pub(super) const COMMON: [&str; 15] = [
+    "MOVE_FORWARD",
+    "MOVE_BACK",
+    "MOVE_LEFT",
+    "MOVE_RIGHT",
+    PARTIAL_PRESS.0,
+    "INPUT_SPRINT",
+    "INPUT_JUMP",
+    "INPUT_DUCK",
+    "INPUT_COVER",
+    "INPUT_ENTER",
+    "INPUT_VEH_EXIT",
+    "INPUT_VEH_HANDBRAKE",
+    "INPUT_MAP",
+    "INPUT_LOOK_BEHIND",
+    "INPUT_NEXT_CAMERA",
+];
+
+pub(super) fn readable(name: &str) -> String {
     let name = match name {
         "INPUT_ENTER" => "Enter vehicle",
         "INPUT_VEH_EXIT" => "Exit vehicle",
@@ -145,6 +174,75 @@ fn rebound(text: &str, index: usize, key: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// Runs `change` on the keys of the first line for `action`; a line left with no key goes.
+/// Matches both unqualified (`action = key`) and qualified (`action[condition] = key`) lines.
+fn keys_of(text: &str, action: &str, change: impl FnOnce(&mut Vec<String>)) -> String {
+    let mut change = Some(change);
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, comment) = line.trim_end_matches('\n').split_once('#').map_or((line.trim_end_matches('\n'), None), |(b, c)| (b, Some(c)));
+        let Some((name, keys)) = body.split_once('=') else {
+            out.push_str(line);
+            continue;
+        };
+        // Match action name, ignoring any qualifier in brackets.
+        let name_trimmed = name.trim();
+        let base_name = name_trimmed.split('[').next().unwrap_or(name_trimmed).trim();
+        if base_name != action {
+            out.push_str(line);
+            continue;
+        }
+        let Some(change) = change.take() else {
+            out.push_str(line);
+            continue;
+        };
+        let mut keys: Vec<String> = keys.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).collect();
+        change(&mut keys);
+        if keys.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{} = {}", name_trimmed, keys.join(", ")));
+        if let Some(comment) = comment {
+            out.push_str(&format!(" #{comment}"));
+        }
+        if line.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Gives `key` exactly the actions in `wanted`, among its actions without a condition. An action of one key only
+/// (moving, a pad button's home key) moves here, and the key it leaves takes what this one had.
+pub(super) fn bind_key(text: &str, key: &str, wanted: &[&str]) -> Result<String, String> {
+    let single = |action: &str| action == PARTIAL_PRESS.0 || action.starts_with("PAD_") || MOVEMENT.iter().any(|(name, _)| *name == action);
+    let mut text = text.to_owned();
+    for action in super::controls::on_key(&text, key).iter().filter(|action| !wanted.contains(&action.as_str())) {
+        if single(action) {
+            return Err(format!("{} needs a key: give it another key first.", readable(action)));
+        }
+        text = keys_of(&text, action, |keys| keys.retain(|k| !k.eq_ignore_ascii_case(key)));
+    }
+    for action in wanted {
+        if super::controls::on_key(&text, key).iter().any(|on| on == action) {
+            continue;
+        }
+        let rows = bindings(&text)?;
+        if let Some(at) = rows.iter().position(|b| b.action == *action).filter(|_| single(action)) {
+            text = rebound(&text, at, key)?;
+        } else if rows.iter().any(|b| b.action == *action) {
+            text = keys_of(&text, action, |keys| keys.push(key.to_owned()));
+        } else {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("{action} = {key}\n"));
+        }
+    }
+    bindings(&text)?;
+    Ok(text)
+}
+
 impl App {
     fn show_bindings(&self) {
         let editor = self.bindings.borrow();
@@ -153,23 +251,7 @@ impl App {
             return;
         };
         let mut parsed: Vec<_> = parsed.into_iter().enumerate().collect();
-        let common = [
-            "MOVE_FORWARD",
-            "MOVE_BACK",
-            "MOVE_LEFT",
-            "MOVE_RIGHT",
-            PARTIAL_PRESS.0,
-            "INPUT_SPRINT",
-            "INPUT_JUMP",
-            "INPUT_DUCK",
-            "INPUT_COVER",
-            "INPUT_ENTER",
-            "INPUT_VEH_EXIT",
-            "INPUT_VEH_HANDBRAKE",
-            "INPUT_MAP",
-            "INPUT_LOOK_BEHIND",
-            "INPUT_NEXT_CAMERA",
-        ];
+        let common = COMMON;
         parsed.sort_by_key(|(_, b)| {
             common
                 .iter()
@@ -219,17 +301,21 @@ impl App {
     }
 
     fn save_bindings(&self) -> Result<(), String> {
+        let editor = self.bindings.borrow();
+        let edit = editor.as_ref().ok_or("No bindings selected")?;
+        self.write_bindings(&edit.text, edit.inline)
+    }
+
+    fn write_bindings(&self, text: &str, inline: bool) -> Result<(), String> {
         let state = self.state.borrow();
         let snapshot = state
             .snapshot
             .as_ref()
             .filter(|s| s.profile == state.profile)
             .ok_or("No active profile")?;
-        let editor = self.bindings.borrow();
-        let edit = editor.as_ref().ok_or("No bindings selected")?;
-        let rows = bindings(&edit.text)?;
+        let rows = bindings(text)?;
         let file = snapshot.file();
-        if edit.inline {
+        if inline {
             let spec = rows
                 .iter()
                 .map(|b| format!("{}={}", b.key, b.action))
@@ -255,7 +341,7 @@ impl App {
             .suffix(".txt")
             .tempfile_in(folder)
             .map_err(|e| e.to_string())?;
-        tmp.write_all(edit.text.as_bytes())
+        tmp.write_all(text.as_bytes())
             .map_err(|e| e.to_string())?;
         tmp.as_file().sync_all().map_err(|e| e.to_string())?;
         let value = toml::Value::String(
@@ -288,13 +374,9 @@ impl App {
             };
             let input = &loaded.resolved.settings.input;
             let inline = matches!(input.key_binds, KeyBinds::Keys(_));
-            let text = match &input.key_binds {
-                KeyBinds::BuiltIn => DEFAULT_KEY_BINDS.to_owned(),
-                KeyBinds::File(file) => match settings::binding_file(file) {
-                    Ok(text) => text,
-                    Err(why) => return me.app().set_message(s(why)),
-                },
-                KeyBinds::Keys(binds) => binds.actions(),
+            let text = match key_binds(&input.key_binds) {
+                Ok(text) => text,
+                Err(why) => return me.app().set_message(s(why)),
             };
             if let Err(error) = bindings(&text) {
                 return me.app().set_message(s(error));
@@ -345,6 +427,26 @@ impl App {
             me.app().set_bindings_dirty(false);
             me.app().set_message(s(""));
             me.app().invoke_navigate(Page::Settings);
+        });
+        let me = self.clone();
+        ui.on_bind_key(move |key, slots| {
+            let current = {
+                let state = me.state.borrow();
+                state.snapshot.as_ref().and_then(|s| s.loaded.as_ref().ok()).map(|loaded| {
+                    let binds = &loaded.resolved.settings.input.key_binds;
+                    (key_binds(binds), matches!(binds, KeyBinds::Keys(_)))
+                })
+            };
+            let Some((Ok(text), inline)) = current else { return };
+            let actions = super::controls::actions(&text, &COMMON);
+            let kept = super::controls::on_key(&text, &key);
+            // The actions past the ones the card shows stay on the key.
+            let mut wanted: Vec<&str> = slots.iter().filter_map(|at| usize::try_from(at - 1).ok().and_then(|at| actions.get(at))).map(String::as_str).collect();
+            wanted.extend(kept.iter().skip(super::controls::SLOTS).map(String::as_str));
+            match bind_key(&text, &key, &wanted).and_then(|text| me.write_bindings(&text, inline)) {
+                Ok(()) => me.wrote(Ok(())),
+                Err(error) => me.app().set_message(s(error)),
+            }
         });
         let me = self.clone();
         ui.on_save_bindings(move || match me.save_bindings() {

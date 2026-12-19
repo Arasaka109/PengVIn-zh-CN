@@ -22,6 +22,7 @@ macro_rules! variants {
             Identity(".direct", [], None, Plain) => [("", None)],
             Identity(".rows", ["-DMESH_ROWS"], None, MeshRows) => [("", None)],
             Rebased(".rebased", ["-DREBASED", "-DSOFTWARE_FTZ"], None, Plain) => [("", None)],
+            Rebased(".rebased.rows", ["-DREBASED", "-DSOFTWARE_FTZ", "-DREBASED_ROWS"], None, MeshRows) => [("", None)],
         }
     };
     (Compute, $emit:ident, $($shader:tt)*) => {

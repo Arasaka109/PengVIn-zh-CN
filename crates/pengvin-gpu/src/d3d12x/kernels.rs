@@ -1310,7 +1310,7 @@ mod tests {
     #[test]
     fn kernels_are_valid_spirv() {
         type Kernel = (&'static str, fn() -> Vec<u32>);
-        let kernels: [Kernel; 15] = [
+        let kernels: [Kernel; 18] = [
             ("dispatch_records", || super::dispatch_records(false)),
             ("dispatch_records tabled", || super::dispatch_records(true)),
             ("gather_queries", super::gather_queries),
@@ -1318,6 +1318,9 @@ mod tests {
             ("mesh_records", || super::mesh_records(false)),
             ("mesh_records tabled", || super::mesh_records(true)),
             ("mesh_records packed", || super::mesh_batch(true, true)),
+            ("mesh grids", || super::mesh_variant(false, false, true)),
+            ("mesh grids tabled", || super::mesh_variant(true, false, true)),
+            ("mesh grids packed", || super::mesh_variant(true, true, true)),
             ("draw_records", || super::draw_records(false)),
             ("draw_records tabled", || super::draw_records(true)),
             ("pack4", super::pack4),

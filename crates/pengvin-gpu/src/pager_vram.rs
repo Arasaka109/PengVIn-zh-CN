@@ -129,7 +129,15 @@ struct Budget {
 }
 
 impl Budget {
-    fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, issued: u64, pager_card: bool) {
+    fn update(
+        &mut self,
+        now: Instant,
+        sample: BudgetSample,
+        heap: Option<PagerHeap>,
+        issued: u64,
+        pager_card: bool,
+        restorable: u64,
+    ) {
         let previous = self.sampled.replace(now);
         let recently_above = std::mem::take(&mut self.above_floor)
             && previous.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200));
@@ -137,6 +145,7 @@ impl Budget {
         self.retain = 0;
         let gtt_tight = sample.gtt_deficit() != 0;
         let gtt_free = sample.gtt_total.saturating_sub(sample.gtt_used);
+        let mut placement_room = 0;
         let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.evicted_vram >= EVICTED_DRAIN), |heap| {
             let free = if sample.vram_total == 0 {
                 heap.free
@@ -146,6 +155,9 @@ impl Budget {
             let room = free.saturating_sub(heap.reserve);
             let floor = heap.headroom + GROWTH;
             self.above_floor = free >= floor;
+            if self.above_floor && sample.evicted_vram == 0 {
+                placement_room = if restorable > room { free.saturating_sub(heap.restore_reserve) } else { room };
+            }
             let urgent = free < floor
                 && (free < heap.headroom || !recently_above || sample.evicted_vram != 0 || gtt_tight);
             // Evicted bytes can stay charged long after a slab is freed. Leave room to page
@@ -169,7 +181,8 @@ impl Budget {
         let room = if sample.evicted_vram == 0 { room } else { 0 };
         let preallocate = self.preallocation.limit(now, if gtt_tight { 0 } else { room });
         let can_bind = pager_card && (!gtt_tight || gtt_free >= GTT_BIND_FLOOR);
-        let place = self.placement.limit(now, if can_bind { room } else { 0 });
+        let place = self.placement.limit(now, if can_bind { placement_room } else { 0 });
+        let place = place.min(room.max(restorable));
         self.pressure = if urgent || evicting {
             Pressure::Drain
         } else if preallocate != 0 {
@@ -342,6 +355,7 @@ struct Store {
     budget: Budget,
     issued: u64,
     allocating: u64,
+    restore_limit: u64,
     slabs: Vec<Slab>,
     /// Free blocks, by slab and index.
     free: BTreeSet<(u32, u32)>,
@@ -365,6 +379,10 @@ struct Store {
 }
 
 impl Store {
+    fn restorable(&self) -> u64 {
+        self.restore_limit.saturating_sub(self.counts.slab_bytes)
+    }
+
     fn next_slab(&self) -> Option<usize> {
         let issued = self.issued + self.allocating;
         let room = self.budget.ceiling.saturating_sub(issued);
@@ -696,8 +714,8 @@ fn store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
 }
 
 /// Makes a slab: card memory with a CPU mapping and a copy buffer over it.
-fn make_slab(bytes: usize) -> Option<Slab> {
-    let (memory, cpu) = crate::um::pager_memory(bytes)?;
+fn make_slab(bytes: usize, restoring: bool) -> Option<Slab> {
+    let (memory, cpu) = crate::um::pager_memory(bytes, restoring)?;
     let blocks = (bytes / BLOCK) as u32;
     match crate::um::keep_cpu_buffer(memory, bytes as u64, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
         Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false, stuck: false }),
@@ -731,7 +749,7 @@ pub fn refresh_budget(pager_card: bool) -> Pressure {
         use pengvin_core::diagnostics::perf::shared::Gauge;
         pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerBytes, s.counts.slab_bytes);
         pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerSkips, s.counts.budget_skips);
-        s.budget.update(Instant::now(), sample, heap, issued, pager_card);
+        s.budget.update(Instant::now(), sample, heap, issued, pager_card, s.restorable());
         if s.budget.pressure != Pressure::Drain {
             s.draining_slab = None;
         }
@@ -744,18 +762,12 @@ pub fn drain_slab_blocks() -> Vec<usize> {
 }
 
 pub fn cold_pool_limit() -> usize {
-    let sample = crate::d3d12x::accounts::refresh_budget();
-    if sample.gtt_total == 0 || sample.gtt_total.saturating_sub(sample.gtt_used) >= GTT_BIND_FLOOR {
-        return 0;
-    }
-    let sample = crate::d3d12x::accounts::refresh_budget_sample(Duration::from_millis(50));
-    let free = sample.gtt_total.saturating_sub(sample.gtt_used);
-    GTT_BIND_FLOOR.saturating_sub(free).min(GROWTH).div_ceil(BLOCK as u64) as usize
+    let shortage = crate::d3d12x::accounts::ram_side_budget().ram_side_room().min(0).unsigned_abs();
+    shortage.min(GROWTH).div_ceil(BLOCK as u64) as usize
 }
 
 pub fn can_pregrow_pools() -> bool {
-    let sample = crate::d3d12x::accounts::refresh_budget_sample(Duration::ZERO);
-    sample.gtt_total == 0 || sample.gtt_total.saturating_sub(sample.gtt_used) >= GTT_BIND_FLOOR + GROWTH
+    crate::d3d12x::accounts::refresh_budget_sample(Duration::ZERO).ram_side_room() >= GROWTH as i64
 }
 
 pub fn can_pregrow() -> bool {
@@ -768,25 +780,26 @@ pub fn can_pregrow() -> bool {
 fn grant() -> Result<Grant, Bind> {
     enum Source {
         Free(Grant),
-        Grow(usize),
+        Grow(usize, bool),
         Budget,
     }
     let source = store(|s| {
         if let Some(g) = s.take(s.budget.pressure) {
             Source::Free(g)
         } else if let Some(bytes) = s.reserve_slab() {
-            Source::Grow(bytes)
+            let restoring = s.budget.pressure == Pressure::OnDemand && s.allocating <= s.restorable();
+            Source::Grow(bytes, restoring)
         } else {
             s.counts.budget_skips += 1;
             Source::Budget
         }
     });
-    let bytes = match source {
+    let (bytes, restoring) = match source {
         Source::Free(g) => return Ok(g),
-        Source::Grow(bytes) => bytes,
+        Source::Grow(bytes, restoring) => (bytes, restoring),
         Source::Budget => return Err(Bind::Budget),
     };
-    let slab = make_slab(bytes);
+    let slab = make_slab(bytes, restoring);
     store(|s| {
         if !s.finish_slab(bytes, slab) {
             return Err(Bind::NoMemory);
@@ -835,7 +848,7 @@ pub fn keep_free(blocks: usize) -> u64 {
         if s.free.len() >= blocks { return None; }
         s.reserve_slab()
     }) {
-        let slab = make_slab(bytes);
+        let slab = make_slab(bytes, false);
         if !store(|s| s.finish_slab(bytes, slab)) {
             break;
         }
@@ -871,6 +884,9 @@ fn take_free_slabs(s: &mut Store, keep: usize, most: usize) -> Vec<(u64, u64)> {
         }
         out.push((slab.memory, slab.buffer));
         s.counts.slabs_freed += 1;
+        if s.budget.pressure == Pressure::Drain {
+            s.restore_limit = s.restore_limit.max(s.counts.slab_bytes);
+        }
         s.counts.slab_bytes -= u64::from(blocks) * BLOCK as u64;
     }
     out
@@ -1669,6 +1685,7 @@ mod tests {
         let heap = |free_mib: u64| Some(PagerHeap {
             rdna: crate::vk::host::Rdna::Rdna2,
             free: free_mib * MIB,
+            restore_reserve: 2048 * MIB,
             reserve: 2048 * MIB,
             headroom: 512 * MIB,
         });
@@ -1689,15 +1706,15 @@ mod tests {
         ];
         for (name, free_mib, evicted_mib, want) in cases {
             let mut b = Budget::default();
-            b.update(now, sample(evicted_mib), heap(free_mib), 0, false);
+            b.update(now, sample(evicted_mib), heap(free_mib), 0, false, 0);
             assert_eq!(b.pressure, want, "case: {name}");
         }
 
         // A slab came back, but the kernel still reports the same 128 MiB evicted.
         let mut b = Budget::default();
-        b.update(now, sample(128), heap(640), 0, false);
+        b.update(now, sample(128), heap(640), 0, false, 0);
         assert_eq!(b.pressure, Pressure::Drain);
-        b.update(now, sample(128), heap(704), 0, false);
+        b.update(now, sample(128), heap(704), 0, false, 0);
         assert_eq!(b.pressure, Pressure::Tight);
         assert!(!b.admits(BLOCK as u64));
     }

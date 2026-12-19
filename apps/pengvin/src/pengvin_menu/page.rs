@@ -428,7 +428,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_MINIMAP_ZOOM, b"Lower values show more of the map. The default is 5.\0"),
 
     (H_OPT_UPS_ACTIVE, b"Upscaler\0"),
-    (H_DESC_UPS_ACTIVE, b"Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install in Setup.\0"),
+    (H_DESC_UPS_ACTIVE, b"Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from the DLL Manager.\0"),
     (H_OPT_UPS_QUAL, b"Upscaler Quality\0"),
     (H_DESC_UPS_QUAL, b"Lower is faster but blurrier.\0"),
     (H_OPT_FSR4_MODEL, b"FSR 4 Model\0"),
@@ -3627,7 +3627,7 @@ fn boot_note(hash: u32) -> Option<String> {
         H_DESC_UPS_ACTIVE => {
             let cur = draft::upscaler_backend();
             if st.fsr_missing && matches!(UpscalerBackend::from_i32(cur), UpscalerBackend::Fsr3 | UpscalerBackend::Fsr4) {
-                return Some("FSR files missing. Install them in Setup.".to_owned());
+                return Some("FSR files missing. Install them in the DLL Manager.".to_owned());
             }
             if super::ultrawide::picked_upscaler_swaps_live(cur, draft::quality()) {
                 return None;

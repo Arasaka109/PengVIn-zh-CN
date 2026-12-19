@@ -42,11 +42,18 @@ pub fn pick_save_file(title: &str, name: &str) -> Option<PathBuf> {
 struct Platform {
     surface: Rc<MinimalSoftwareWindow>,
     clipboard: Rc<RefCell<String>>,
+    started: std::time::Instant,
+    // Time a test skipped ahead: timers and animations see it as passed.
+    skipped: Rc<Cell<std::time::Duration>>,
 }
 
 impl slint::platform::Platform for Platform {
     fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
         Ok(self.surface.clone())
+    }
+
+    fn duration_since_start(&self) -> std::time::Duration {
+        self.started.elapsed() + self.skipped.get()
     }
 
     fn set_clipboard_text(&self, text: &str, clipboard: slint::platform::Clipboard) {
@@ -63,6 +70,7 @@ impl slint::platform::Platform for Platform {
 pub struct Offscreen {
     surface: Rc<MinimalSoftwareWindow>,
     clipboard: Rc<RefCell<String>>,
+    skipped: Rc<Cell<std::time::Duration>>,
     width: Cell<u32>,
     height: Cell<u32>,
 }
@@ -71,10 +79,11 @@ impl Offscreen {
     pub fn new(width: u32, height: u32) -> Result<Self, slint::PlatformError> {
         let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         let clipboard = Rc::new(RefCell::new(String::new()));
-        slint::platform::set_platform(Box::new(Platform { surface: surface.clone(), clipboard: clipboard.clone() }))
-            .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
+        let skipped = Rc::new(Cell::new(std::time::Duration::ZERO));
+        let platform = Platform { surface: surface.clone(), clipboard: clipboard.clone(), started: std::time::Instant::now(), skipped: skipped.clone() };
+        slint::platform::set_platform(Box::new(platform)).map_err(|error| slint::PlatformError::Other(error.to_string()))?;
         surface.set_size(slint::PhysicalSize::new(width, height));
-        Ok(Self { surface, clipboard, width: Cell::new(width), height: Cell::new(height) })
+        Ok(Self { surface, clipboard, skipped, width: Cell::new(width), height: Cell::new(height) })
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -101,6 +110,12 @@ impl Offscreen {
             renderer.render(&mut pixels, self.width.get() as usize);
         });
         pixels
+    }
+
+    /// Moves the clock timers and animations read forward by `duration` at once, and runs what came due.
+    pub fn advance(&self, duration: std::time::Duration) {
+        self.skipped.set(self.skipped.get() + duration);
+        slint::platform::update_timers_and_animations();
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {

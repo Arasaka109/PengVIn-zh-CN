@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use serde::Serialize;
 
 use super::failure::{At, Failure};
+use super::vkbasalt::{self, Filter};
 
 const DRIVER_PREFIXES: [&str; 5] = ["RADV_", "ACO_", "MESA_", "AMD_", "__GL_"];
 const DRIVER_VARIABLES: [&str; 12] = [
@@ -50,7 +51,8 @@ pub struct Spec<H> {
 
 pub struct Prepared {
     pub command: Command,
-    pub handoff: OwnedFd,
+    pub files: Vec<OwnedFd>,
+    pub note: Option<&'static str>,
     pub channel: Option<(PipeReader, PipeWriter)>,
 }
 
@@ -100,6 +102,22 @@ impl<H: Serialize> Spec<H> {
             }
         }
         command.envs(&self.env).stdin(Stdio::null()).process_group(0);
+        let mut files = vec![handoff];
+        let mut note = None;
+        if self.command == "title" && let Some(filter) = vkbasalt::filtered(&self.env) {
+            match filter {
+                Filter::Disable => {
+                    command.env_remove("ENABLE_VKBASALT");
+                }
+                Filter::Keep(config) => {
+                    let file = memfd(config.as_bytes())?;
+                    inherited.push(file.as_raw_fd());
+                    command.env("VKBASALT_CONFIG_FILE", format!("/proc/self/fd/{}", file.as_raw_fd()));
+                    files.push(file);
+                }
+            }
+            note = Some("Missing vkBasalt effects will be skipped.");
+        }
         unsafe {
             command.pre_exec(move || {
                 for fd in &inherited {
@@ -110,7 +128,7 @@ impl<H: Serialize> Spec<H> {
                 Ok(())
             });
         }
-        Ok(Prepared { command, handoff, channel })
+        Ok(Prepared { command, files, note, channel })
     }
 }
 

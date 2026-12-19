@@ -398,18 +398,17 @@ struct Seen {
 }
 
 fn shown() -> impl Iterator<Item = Shown> {
-    super::drawn_prompts()
+    super::screen_prompts()
         .into_iter()
         .flatten()
-        .filter(|p| p.live)
-        .map(|p| {
-            let shows_key = crate::prompts::is_key_cap(p.picture);
+        .map(|(picture, action, usable)| {
+            let shows_key = crate::prompts::is_key_cap(picture);
             let source = if shows_key {
-                crate::prompts::action::cap_action(p.picture).and_then(super::guarded_pad_source)
+                crate::prompts::action::cap_action(picture).and_then(super::guarded_pad_source)
             } else {
-                crate::prompts::pad_source_of_picture(p.picture as i32).map(|(code, _, _)| code)
+                crate::prompts::pad_source_of_picture(picture as i32).map(|(code, _, _)| code)
             };
-            (p.action, shows_key, p.usable, source)
+            (action, shows_key, usable, source)
         })
 }
 

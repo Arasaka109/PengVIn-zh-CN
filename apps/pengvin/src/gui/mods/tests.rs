@@ -770,6 +770,7 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     app.ui.show().unwrap();
     app.app().set_page(pengvin_gui::Page::Mods);
     ui.set_browsing(true);
+    app.ui.window().set_size(pengvin_gui::slint::PhysicalSize::new(1360, 860));
     let remove = || pengvin_gui::navigation::activate(&app.ui, "Remove");
     assert!(!ui.get_browser_chosen().managed && remove().is_err(), "Remove offered for a folder put there by hand");
     app.browser_select_id("palmshift");
@@ -849,14 +850,23 @@ fn mod_browser_lists_added_sources_beside_the_builtin_catalog() {
     app.browser_loaded(1, snapshot.clone(), String::new());
     let ui = app.mods_ui();
 
-    // The built-in VISE wins over the added source's copy; the added mod is labelled with its source.
-    assert_eq!(ui.get_browser_items().row_count(), 2);
-    app.browser_select_id("cool-app");
+    // The added source's VISE is listed beside the built-in one, labelled with its source, and the
+    // added mod takes its dependency from its own source.
+    assert_eq!(ui.get_browser_items().row_count(), 3);
+    let added_key = |id: &str| crate::mod_browser::entry_key(&link.key(), id);
+    app.browser_select_id(&added_key("cool-app"));
     assert_eq!(ui.get_browser_chosen().origin.as_str(), "github.com/me/stuff");
-    assert_eq!(ui.get_browser_deps().row_count(), 1, "cross-source dependency on the built-in VISE");
+    let deps = ui.get_browser_deps();
+    assert_eq!(deps.row_count(), 1);
+    assert_eq!(deps.row_data(0).unwrap().key.as_str(), added_key("vise"), "dependency from its own source");
+    assert_eq!(deps.row_data(0).unwrap().name.as_str(), "Fake VISE");
     app.browser_select_id("vise");
     assert_eq!(ui.get_browser_chosen().name.as_str(), "VISE");
     assert_eq!(ui.get_browser_chosen().origin.as_str(), "");
+    app.browser_select_id(&added_key("vise"));
+    assert_eq!(ui.get_browser_chosen().name.as_str(), "Fake VISE");
+    assert_eq!(ui.get_browser_chosen().origin.as_str(), "github.com/me/stuff");
+    assert_eq!(ui.get_browser_chosen().id.as_str(), "vise");
 
     assert_eq!(ui.get_browser_added_count(), 2);
     let rows = ui.get_browser_sources();
@@ -865,8 +875,8 @@ fn mod_browser_lists_added_sources_beside_the_builtin_catalog() {
     assert!(builtin_row.builtin);
     let added_row = rows.row_data(1).unwrap();
     assert_eq!(added_row.key.as_str(), "https://github.com/me/stuff");
-    assert_eq!(added_row.detail.as_str(), "Catalog · 1 mod · bbbbbbbbb");
-    assert!(added_row.problem.contains("vise"), "duplicate id is reported: {}", added_row.problem);
+    assert_eq!(added_row.detail.as_str(), "Catalog · 2 mods · bbbbbbbbb");
+    assert_eq!(added_row.problem.as_str(), "", "a mod the built-in catalog also lists is not a problem");
     assert_eq!(rows.row_data(2).unwrap().problem.as_str(), "could not fetch");
     assert_eq!(ui.get_browser_error().as_str(), "", "mods are listed, so no catalog error");
 

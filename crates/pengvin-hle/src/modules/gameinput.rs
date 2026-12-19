@@ -1017,23 +1017,18 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let mut keys = keys;
-        // Marked scripted keys reach the keyboard only: the stand-in pad never sees them.
+        // Marked keys reach the keyboard only: the stand-in pad never sees them.
         let pad_keys: Vec<KeyState> =
             keys.iter().copied().filter(|k| !marked.contains(&k.virtual_key)).collect();
         let mut stand_in = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
             let mut nm = mouse::read_native();
-            if pengvin_loader::mods::is_active() {
-                if pengvin_loader::mods::mouse(nm.buttons, nm.raw, nm.wheel)
-                    || !crate::settings::settings().keyboard_mouse
-                {
-                    nm.buttons = 0;
-                    nm.raw = (0, 0);
-                    nm.stick = [0.0; 2];
-                    nm.wheel = 0;
-                } else if pengvin_loader::mods::wheel(nm.wheel) {
-                    nm.wheel = 0;
-                }
+            let mods = pengvin_loader::mods::is_active();
+            let consumed = mods && pengvin_loader::mods::mouse(nm.buttons, nm.raw, nm.wheel);
+            if consumed || !crate::settings::settings().keyboard_mouse {
+                nm = mouse::NativeMouse::default();
+            } else if mods && pengvin_loader::mods::wheel(nm.wheel) {
+                nm.wheel = 0;
             }
             let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = pengvin_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
@@ -2147,12 +2142,22 @@ fn keyboard_only(down: &[(u8, bool)], real: impl Fn(u8) -> bool) -> Vec<u8> {
     only
 }
 
-fn title_keys(scripted: &[(u8, bool)], real: &[u8], keyboard_mouse: bool) -> (Vec<u8>, Vec<u8>) {
-    let real = if keyboard_mouse { real } else { &[] };
-    let marked = keyboard_only(scripted, |vk| real.contains(&vk));
+fn title_keys(
+    scripted: &[(u8, bool)],
+    real: &[u8],
+    keyboard_mouse: bool,
+    keyboard_to_title: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let real = if keyboard_mouse || keyboard_to_title { real } else { &[] };
+    let mut marked = keyboard_only(scripted, |vk| keyboard_mouse && real.contains(&vk));
     let mut down: Vec<u8> = scripted.iter().map(|&(vk, _)| vk).collect();
     for &vk in real {
         if !down.contains(&vk) {
+            // A mod can read the keyboard without driving the stand-in pad.
+            // A matching scripted key keeps its own choice of devices.
+            if !keyboard_mouse {
+                marked.push(vk);
+            }
             down.push(vk);
         }
     }
@@ -3087,8 +3092,13 @@ mod x11_host {
                 real.retain(|&vk| vk != MARK_KEY);
             }
             real.retain(|&vk| vk >= 0x08 && !(0x10..=0x12).contains(&vk));
-            let (marked, down) =
-                title_keys(&scripted, &real, crate::settings::settings().keyboard_mouse);
+            let settings = crate::settings::settings();
+            let (marked, down) = title_keys(
+                &scripted,
+                &real,
+                settings.keyboard_mouse,
+                settings.keyboard_to_title,
+            );
             self.marked = marked;
             down.into_iter()
                 .map(|vk| KeyState {
@@ -4432,35 +4442,23 @@ mod tests {
     }
 
     #[test]
-    fn title_keys_drops_real_keys_when_keyboard_mouse_is_off() {
+    fn title_keys_keep_mod_input_off_the_pad_and_preserve_script_routing() {
+        let real = &[b'W', 0x0D][..];
+        let marked_enter = &[(0x0D, true)][..];
+        let mirrored_enter = &[(0x0D, false)][..];
+        let enter = &[0x0D][..];
+        let both = &[0x0D, b'W'][..];
         let cases = [
-            (
-                "off_drops_real_only",
-                &[][..],
-                &[b'W', 0x0D][..],
-                false,
-                &[][..],
-                &[][..],
-            ),
-            (
-                "off_keeps_scripted_and_marks",
-                &[(0x0D, true)][..],
-                &[b'W', 0x0D][..],
-                false,
-                &[0x0D][..],
-                &[0x0D][..],
-            ),
-            (
-                "on_merges_real_and_deduplicates",
-                &[(0x0D, true)][..],
-                &[b'W', 0x0D][..],
-                true,
-                &[][..],
-                &[0x0D, b'W'][..],
-            ),
+            ("off", &[][..], false, false, &[][..], &[][..]),
+            ("off keeps script", marked_enter, false, false, enter, enter),
+            ("mod only", &[][..], false, true, real, real),
+            ("mod and marked", marked_enter, false, true, both, both),
+            ("mod and mirrored", mirrored_enter, false, true, &[b'W'][..], both),
+            ("normal", marked_enter, true, false, &[][..], both),
+            ("normal with opt-in", marked_enter, true, true, &[][..], both),
         ];
-        for (name, scripted, real, keyboard_mouse, want_marked, want_down) in cases {
-            let (marked, down) = title_keys(scripted, real, keyboard_mouse);
+        for (name, scripted, enabled, opt_in, want_marked, want_down) in cases {
+            let (marked, down) = title_keys(scripted, real, enabled, opt_in);
             assert_eq!(marked, want_marked, "case {name}: marked");
             assert_eq!(down, want_down, "case {name}: down");
         }

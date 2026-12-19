@@ -62,10 +62,16 @@ extern "win64" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) ->
     }
     let window = pengvin_win32::window::title_window().is_some();
     let offered = pengvin_gpu::vk::probe_hdr10_surface();
-    let Some(nits) = hdr_mode(info, offered.then(|| *pengvin_gpu::vk::hdr_settings())) else {
+    let display = offered.then(|| *pengvin_gpu::vk::hdr_settings());
+    let Some(nits) = hdr_mode(info, display) else {
         tracing::info!(preference, window, "HDR mode: disabled (SDR presentation)");
         return 2;
     };
+    if let Some(display) = display
+        && display.peak_from != pengvin_gpu::vk::hdr_settings::Source::Default
+    {
+        pengvin_loader::hdr_calibration::set_peak(display.peak as u32);
+    }
     tracing::info!(
         preference,
         window,

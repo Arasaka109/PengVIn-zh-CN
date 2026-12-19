@@ -514,12 +514,10 @@ struct Lanes {
     staged: u64,
     staging: u64,
     starved: bool,
-    during_simulation: usize,
+    limit: DecodeLimit,
     deferred: Option<u64>,
     /// Compressed requests running now, every lane together.
     inflating: usize,
-    /// `during_simulation` counts every lane's compressed reads, for the whole burst.
-    across: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost) and the lane clock of the last start.
     clock: [u64; 3],
     now: u64,
@@ -600,15 +598,45 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
-/// A burst of compressed requests can occupy the whole CPU while the
-/// title is simulating. Give one queue half the physical core count on
-/// shared CPUs, at least two workers. Use the full pool when it has its own partition.
-fn simulation_width() -> usize {
-    if pengvin_gpu::topology::worker_cpus().is_some() {
-        return WORKERS;
+#[derive(Clone, Copy)]
+enum DecodeLimit {
+    PerLane(usize),
+    Shared(usize),
+    Ramping,
+}
+
+impl DecodeLimit {
+    fn current() -> Self {
+        let manual = BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+        if manual != 0 {
+            return Self::Shared(manual);
+        }
+        if pengvin_gpu::topology::worker_cpus().is_some() {
+            return Self::PerLane(WORKERS);
+        }
+        let (topology, placement) = pengvin_linux::cpu::host();
+        match topology.cores_in(&placement.all()) {
+            6 => Self::Ramping,
+            cores => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
+        }
     }
-    let (topology, placement) = pengvin_linux::cpu::host();
-    topology.cores_in(&placement.all()).div_ceil(2).clamp(2, WORKERS)
+
+    fn shared(self) -> bool {
+        !matches!(self, Self::PerLane(_))
+    }
+
+    fn full(self, lane: &mut Lane, inflating: usize, frame: u64) -> bool {
+        match self {
+            Self::PerLane(n) => lane.running.len() >= n && *lane.limited_frame.get_or_insert(frame) == frame,
+            Self::Shared(n) => inflating >= n,
+            Self::Ramping => {
+                let Some(extra) = inflating.checked_sub(4) else {
+                    return false;
+                };
+                frame.wrapping_sub(*lane.limited_frame.get_or_insert(frame)) <= extra as u64
+            }
+        }
+    }
 }
 
 fn scheduler() -> Option<&'static Scheduler> {
@@ -624,11 +652,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
-                    during_simulation: match BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
-                        0 => simulation_width(),
-                        workers => workers,
-                    },
-                    across: BUDGET.load(std::sync::atomic::Ordering::Relaxed) != 0,
+                    limit: DecodeLimit::current(),
                     deferred: None,
                     inflating: 0,
                     clock: [0; 3],
@@ -671,7 +695,7 @@ impl Scheduler {
     ) -> MutexGuard<'a, Lanes> {
         if let Some(lane) = lanes.lanes.get_mut(&id) {
             lane.waiting = true;
-            if lanes.across {
+            if lanes.limit.shared() {
                 // Workers held back by the budget take the waited-on requests first.
                 self.work.notify_all();
             }
@@ -779,7 +803,8 @@ impl Lanes {
     }
 
     fn start(&mut self, frame: Option<u64>) -> Option<Job> {
-        let across = self.across;
+        let limit = self.limit;
+        let across = limit.shared();
         let waited_on = across && self.lanes.values().any(|l| l.waiting);
         let inflating = self.inflating;
         let (_, _, class, _, _, id) = self
@@ -787,24 +812,18 @@ impl Lanes {
             .iter_mut()
             .filter_map(|(&id, l)| {
                 let (seq, read) = l.reads.front()?;
-                // Only limit a burst for its first busy frame. If the
-                // queue is still backed up next frame, let it catch up.
-                // Keep FIFO within the lane and leave other lanes eligible.
-                // Across lanes (`dev.streaming_budget`), the reads running in
-                // every lane count, the limit holds for the whole burst, and a
-                // queue the title waits on lifts it.
+                let seq = *seq;
                 if let Some(frame) = frame
                     && !l.waiting
                     && !waited_on
                     && read.request.options & (ZLIB | BCPACK) != 0
-                    && (if across { inflating } else { l.running.len() }) >= self.during_simulation
-                    && (across || *l.limited_frame.get_or_insert(frame) == frame)
+                    && limit.full(l, inflating, frame)
                 {
                     self.deferred = Some(frame);
                     return None;
                 }
                 // Across lanes, a queue the title waits on goes first.
-                Some((across && !l.waiting, self.clock[l.class], l.class, l.clock, *seq, id))
+                Some((across && !l.waiting, self.clock[l.class], l.class, l.clock, seq, id))
             })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
@@ -2429,10 +2448,9 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
-            during_simulation: WORKERS,
+            limit: DecodeLimit::PerLane(WORKERS),
             deferred: None,
             inflating: 0,
-            across: false,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2535,7 +2553,7 @@ mod tests {
     #[test]
     fn a_decode_burst_yields_for_one_simulation_and_can_catch_up_afterwards() {
         let mut l = lanes(STAGING);
-        l.during_simulation = 2;
+        l.limit = DecodeLimit::PerLane(2);
         l.lanes.insert(0, Lane::new(0, 64));
         for n in 1..=5 {
             read(&mut l, 0, ZLIB, n * 4096);
@@ -2572,7 +2590,7 @@ mod tests {
     #[test]
     fn a_deferred_texture_does_not_block_another_lane_or_get_overtaken() {
         let mut l = lanes(STAGING);
-        l.during_simulation = 2;
+        l.limit = DecodeLimit::PerLane(2);
         l.lanes.insert(0, Lane::new(1, 64));
         l.lanes.insert(1, Lane::new(-1, 64));
         for _ in 0..3 {
@@ -2594,7 +2612,7 @@ mod tests {
     #[test]
     fn a_budget_holds_inflating_while_simulating_but_not_what_the_title_waits_on() {
         let mut l = lanes(STAGING);
-        (l.during_simulation, l.across) = (2, true);
+        l.limit = DecodeLimit::Shared(2);
         l.lanes.insert(0, Lane::new(0, 64));
         l.lanes.insert(1, Lane::new(0, 64));
         for _ in 0..3 {

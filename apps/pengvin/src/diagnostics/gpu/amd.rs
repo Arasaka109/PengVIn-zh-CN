@@ -273,16 +273,31 @@ fn detail(line: &str, decoded: &mut PageFault) -> bool {
 pub(super) fn coredump(path: &Path, title: Option<u32>) -> Option<Coredump> {
     let bytes = std::fs::read(path).ok()?;
     let mut dump = Coredump::default();
+    let mut vmid = None;
+    let mut fault_hub = None;
     for line in String::from_utf8_lossy(&bytes).lines() {
-        if let Some(rest) = line.strip_prefix("process_name:") {
+        if let Some(rest) = line.strip_prefix("vmid:") {
+            vmid = number(rest);
+        } else if let Some(rest) = line.strip_prefix("process_name:") {
             let pid = after(rest, "TGID: ")
                 .or_else(|| after(rest, "PID: "))
                 .and_then(number);
             dump.attribution = attribution(pid.and_then(|pid| u32::try_from(pid).ok()), title);
         } else if let Some(name) = after(line, "Ring Name: ") {
             dump.ring = Some(ring(name));
-        } else if line.contains("Page fault observed") {
-            dump.page_fault = true;
+        } else if let Some(hub) = line.strip_suffix(" Page fault observed") {
+            fault_hub = Some(hub);
+        } else if let Some(status) = line
+            .strip_prefix("Protection fault status register: ")
+            .and_then(number)
+            && let Some(hub) = fault_hub.take()
+        {
+            let fault_vmid = (status >> 20) & 0xf;
+            let mismatch = hub == "[gfxhub]"
+                && matches!(dump.ring, Some(Ring::Graphics | Ring::Compute))
+                && fault_vmid != 0
+                && vmid.is_some_and(|job| job != 0 && job != fault_vmid);
+            dump.page_fault = status != 0 && !mismatch;
         } else if line.contains("VRAM is lost") {
             dump.vram_lost = true;
         }

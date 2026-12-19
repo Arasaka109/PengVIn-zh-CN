@@ -39,6 +39,8 @@ pub(super) struct Studio {
 pub(super) struct Session {
     token: Arc<()>,
     handle: Handle,
+    /// The graphics cards its runs take turns on.
+    cards: Vec<(u32, u32)>,
 }
 impl std::ops::Deref for Session {
     type Target = Handle;
@@ -50,11 +52,12 @@ impl Session {
     fn start(
         config: Option<std::path::PathBuf>,
         profile: Option<String>,
+        cards: Vec<(u32, u32)>,
     ) -> Result<Arc<Self>, String> {
         let token = Arc::new(());
         let owner = token.clone();
         let handle = Handle::start(
-            crate::benchmark::cli::services(config),
+            crate::benchmark::cli::services(config, cards.clone()),
             profile,
             move |event| {
                 let owner = owner.clone();
@@ -71,7 +74,7 @@ impl Session {
             },
         )
         .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self { token, handle }))
+        Ok(Arc::new(Self { token, handle, cards }))
     }
 }
 fn text(value: &Value) -> &str {
@@ -504,6 +507,7 @@ fn offer(
         key: s(key),
         title: s(&experiment.title),
         purpose: s(purpose),
+        gpu: s(gpu),
         blocked: s(row.blocked.as_deref().unwrap_or_default()),
         estimate: s(estimate(row.seconds)),
         facts: model(facts),
@@ -1634,6 +1638,19 @@ impl App {
             ui.set_review_screenshots(pengvin_experiments::session::reviews_screenshots());
         });
         let me = self.clone();
+        ui.on_pick_card(move |index| {
+            let picked = usize::try_from(index).ok().and_then(|i| i.checked_sub(1));
+            let mut state = me.state.borrow_mut();
+            let card = picked.and_then(|i| state.gpus.get(i)).map(|card| format!("{:04x}:{:04x}", card.vendor, card.device));
+            let saved = state.preferences.set_lab_gpu(card);
+            drop(state);
+            if let Err(error) = saved {
+                me.lab().set_error(s(error.message()));
+            }
+            me.lab().set_card(index);
+            me.follow_picked_card();
+        });
+        let me = self.clone();
         ui.on_browse(move || {
             if me.save_access(Access::Experiments) == Access::Experiments {
                 me.browse_experiments();
@@ -1898,6 +1915,43 @@ impl App {
             }
         }
     }
+    /// The card picked on Experiments if it is still here, else every card in turn.
+    pub(super) fn picked_cards(&self) -> Vec<(u32, u32)> {
+        let state = self.state.borrow();
+        let cards: Vec<_> = state.gpus.iter().map(|card| (card.vendor, card.device)).collect();
+        match state.preferences.lab_gpu().as_deref().and_then(pengvin_gpu::vk::context::parse_gpu) {
+            Some(picked) if cards.contains(&picked) => vec![picked],
+            _ => cards,
+        }
+    }
+    /// Fills the Experiments card picker: "All cards", then each card as Play lists it.
+    pub(super) fn show_lab_cards(&self, labels: &[String]) {
+        let ui = self.lab();
+        if labels.len() < 2 {
+            ui.set_cards(ModelRc::default());
+            return;
+        }
+        let picked = self.picked_cards();
+        let state = self.state.borrow();
+        let index = match picked.as_slice() {
+            [one] => state.gpus.iter().position(|card| (card.vendor, card.device) == *one).map_or(0, |i| i + 1),
+            _ => 0,
+        };
+        ui.set_cards(model(std::iter::once("All cards".to_string()).chain(labels.iter().cloned()).map(s).collect()));
+        ui.set_card(i32::try_from(index).unwrap_or(0));
+    }
+    /// After another card is picked: lists the experiments again for that card, unless a run is under way.
+    pub(super) fn follow_picked_card(&self) {
+        let ui = self.lab();
+        let stale = self.experiments.borrow().as_ref().is_some_and(|session| session.cards != self.picked_cards());
+        if !stale || ui.get_working() || ui.get_starting() || ui.get_session().running || ui.get_session().automatic {
+            return;
+        }
+        // The list and its buttons stay while the new card is checked: the check greys them out instead of hiding them.
+        self.close_experiments();
+        self.dismiss_experiment_detail();
+        self.experiment_command("refresh", "");
+    }
     pub(super) fn close_experiments(&self) {
         if let Some(session) = self.experiments.borrow_mut().take() {
             session.close();
@@ -1940,7 +1994,8 @@ impl App {
         let session = match running {
             Some(session) => session,
             None if matches!(kind, "refresh" | "automatic") && self.app().get_free() => {
-                match Session::start(self.state.borrow().config.clone(), profile.clone()) {
+                let cards = self.picked_cards();
+                match Session::start(self.state.borrow().config.clone(), profile.clone(), cards) {
                     Ok(session) => {
                         self.experiments.replace(Some(session.clone()));
                         session

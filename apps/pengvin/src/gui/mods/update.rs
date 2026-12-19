@@ -10,7 +10,7 @@ use pengvin_gui::ModEntry;
 use super::library::Entry;
 use super::offer::Refusals;
 use super::{Activity, App, post, s};
-use crate::mod_browser::ModStatus;
+use crate::mod_browser::{self, ModStatus};
 use crate::mod_builds::{self, Spec};
 
 /// Where an update comes from.
@@ -18,7 +18,7 @@ use crate::mod_builds::{self, Spec};
 pub(super) enum Via {
     /// Built again from this program's source.
     Build(&'static Spec),
-    /// Installed again from the catalog, by its id there.
+    /// Installed again from the catalog, by its entry's key there.
     Catalog(String),
 }
 
@@ -50,20 +50,24 @@ pub(super) fn built(root: &Path, entries: &[Entry], checkout: &Path, refusals: &
         .collect()
 }
 
-/// The updates the catalog has, by `statuses`, to the packages it installed among `rows`.
+/// The updates the catalog has, by `statuses` (keyed by catalog entry), to the packages it
+/// installed among `rows`. Only the entry from the source a package was installed from offers one.
 fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>) -> Vec<Update> {
     rows.iter()
         .filter_map(|row| {
             // An offer's row, `/<id>`, names no package.
             let (id, _) = row.file.split_once('/')?;
-            let Some(ModStatus::UpdateAvailable { installed_version, latest_version }) = statuses.get(id) else {
-                return None;
-            };
+            let (key, installed_version, latest_version) = statuses.iter().find_map(|(key, status)| match status {
+                ModStatus::UpdateAvailable { installed_version, latest_version } if mod_browser::key_id(key) == id => {
+                    Some((key, installed_version, latest_version))
+                }
+                _ => None,
+            })?;
             Some(Update {
                 file: row.file.to_string(),
                 from: installed_version.clone(),
                 to: latest_version.clone(),
-                via: Via::Catalog(id.to_owned()),
+                via: Via::Catalog(key.clone()),
             })
         })
         .collect()
@@ -240,5 +244,22 @@ mod tests {
         let found: Vec<_> = catalogued(&rows, &statuses).into_iter().map(|update| (update.file, update.from, update.to)).collect();
 
         assert_eq!(found, [("palmshift/libpalmshift.so".to_owned(), "0.1.0".to_owned(), "0.1.1".to_owned())]);
+
+        // VISE installed from an added source: that source's entry offers the update, by its key.
+        // The same source's mod `other vise`, whose id ends like VISE's, offers nothing on VISE's row.
+        let source = "https://git.gtahub.st/a/b@preview";
+        let branch = mod_browser::entry_key(source, "vise");
+        let mut statuses: HashMap<String, ModStatus> = [
+            ("vise".to_owned(), ModStatus::OtherSource { version: "1.0.0".into() }),
+            (mod_browser::entry_key(source, "other vise"), update("0.1.0", "0.2.0")),
+        ]
+        .into();
+        assert!(catalogued(&rows, &statuses).is_empty());
+        statuses.insert(branch.clone(), update("1.0.0", "1.1.0"));
+        statuses.remove(&mod_browser::entry_key(source, "other vise"));
+        let found = catalogued(&rows, &statuses);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].file.as_str(), found[0].to.as_str()), ("vise/libvise.so", "1.1.0"));
+        assert!(matches!(&found[0].via, Via::Catalog(key) if *key == branch));
     }
 }

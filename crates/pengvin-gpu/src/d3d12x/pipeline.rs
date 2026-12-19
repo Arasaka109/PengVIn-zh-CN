@@ -3534,37 +3534,66 @@ fn stage_kind(stage: HwStage) -> StageKind {
 }
 
 fn mesh_batch_supported(stages: &Stages, shared: bool) -> bool {
-    use crate::vk::host::MenuFacts;
-    use pengvin_shader::HostGfx::{Gfx10_3, Gfx11, Gfx12};
     if !super::SHADOW_BATCH.load(Ordering::Relaxed) {
         return false;
     }
     let Some(vk) = backend::get() else { return false };
-    let card = vk.ctx.host().card;
-    let supported = match vk.host_gfx {
-        pengvin_shader::HostGfx::Gfx10_1 => false,
+    if vk.mesh_via_compute() || vk.fns.cmd_draw_mesh_tasks_indirect2.is_none() || !vk.ctx.mesh_grid_limits {
+        return false;
+    }
+    mesh_batch_allowed(
+        stages,
+        vk.ctx.driver_id,
+        vk.host_gfx,
+        vk.ctx.host().card,
+        shared && vk.ctx.mesh_multi_draw,
+        |code, ms| {
+            let mut opts = backend::shader_options(code, ms, false);
+            opts.mesh_rows = true;
+            super::native::select(code, &opts).is_some()
+        },
+        |code, ms, pixel| {
+            pengvin_shader::spirv::mesh_grid_supported(code, &backend::shader_options(code, ms, false))
+                && pixel.is_none_or(|(frag, ps)| {
+                    pengvin_shader::spirv::mesh_grid_pixel_supported(frag, &backend::shader_options(frag, ps, false))
+                })
+        },
+    )
+}
+
+fn mesh_batch_allowed(
+    stages: &Stages,
+    driver_id: u32,
+    host_gfx: pengvin_shader::HostGfx,
+    card: crate::vk::host::Card,
+    shared_multi_draw: bool,
+    native_mesh: impl FnOnce(&[u8], &SpirvTranslateOptions) -> bool,
+    grid: impl FnOnce(&[u8], &SpirvTranslateOptions, Option<(&[u8], &SpirvTranslateOptions)>) -> bool,
+) -> bool {
+    use crate::vk::host::MenuFacts;
+    use pengvin_shader::HostGfx::{Gfx10_1, Gfx10_3, Gfx11, Gfx12};
+    if driver_id == crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY {
+        // Translated mesh grids require native lanes. Only batch a standalone native mesh stage.
+        let [(HwStage::Ms, code, ms)] = stages.as_slice() else { return false };
+        return native_mesh(code, ms);
+    }
+    let supported = match host_gfx {
+        Gfx10_1 => false,
         Gfx10_3 => MenuFacts::discrete_rdna2(card.device),
         Gfx11 => MenuFacts::discrete_rdna3(card.vendor, card.device),
         Gfx12 => true,
     };
-    if !supported || vk.mesh_via_compute() || vk.ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_RADV
-        || vk.fns.cmd_draw_mesh_tasks_indirect2.is_none()
-        || !vk.ctx.mesh_grid_limits
-    {
+    if !supported || driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_RADV {
         return false;
     }
-    let (code, ms, pixel) = match stages.as_slice() {
-        [(HwStage::Ms, code, ms)] => (code, ms, None),
+    match stages.as_slice() {
+        [(HwStage::Ms, code, ms)] => grid(code, ms, None),
         [(HwStage::Ms, code, ms), (HwStage::Ps, frag, ps)]
-        | [(HwStage::Ps, frag, ps), (HwStage::Ms, code, ms)] if shared && vk.host_gfx == Gfx11 && vk.ctx.mesh_multi_draw => {
-            (code, ms, Some((frag, ps)))
+        | [(HwStage::Ps, frag, ps), (HwStage::Ms, code, ms)] if shared_multi_draw && host_gfx == Gfx11 => {
+            grid(code, ms, Some((frag, ps)))
         }
-        _ => return false,
-    };
-    pengvin_shader::spirv::mesh_grid_supported(code, &backend::shader_options(code, ms, false))
-        && pixel.is_none_or(|(frag, ps)| {
-            pengvin_shader::spirv::mesh_grid_pixel_supported(frag, &backend::shader_options(frag, ps, false))
-        })
+        _ => false,
+    }
 }
 
 fn graphics_user_layout(stages: &mut Stages) -> bool {
@@ -5641,6 +5670,36 @@ pub fn create_dump_pso(dir: &std::path::Path) -> Result<PooledPso, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_batch_allowed_gates_nvidia_and_radv_stages() {
+        use crate::vk::ffi::{VK_DRIVER_ID_MESA_RADV as RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY as NVIDIA};
+        use crate::vk::host::Card;
+        use pengvin_shader::HostGfx::{Gfx10_3, Gfx11, Gfx12};
+        use HwStage::{Ms, Ps};
+
+        let nv = Card { vendor: 0x10de, device: 0x2684, pipeline_cache_uuid: [0; 16] };
+        let rdna3 = Card { vendor: 0x1002, device: 0x744c, pipeline_cache_uuid: [0; 16] };
+        let rdna4 = Card { device: 0x7550, ..rdna3 };
+        let stage = |stage| (stage, Vec::new(), SpirvTranslateOptions { stage, ..Default::default() });
+        let mesh = vec![stage(Ms)];
+        let pair = vec![stage(Ms), stage(Ps)];
+        let cases = [
+            (NVIDIA, Gfx10_3, nv, &mesh, false, true, true),
+            (NVIDIA, Gfx10_3, nv, &mesh, false, false, false),
+            (NVIDIA, Gfx10_3, nv, &pair, true, true, false),
+            (RADV, Gfx11, rdna3, &pair, true, false, true),
+            (RADV, Gfx11, rdna3, &pair, false, false, false),
+            (RADV, Gfx12, rdna4, &pair, true, false, false),
+            (RADV, Gfx12, rdna4, &mesh, false, false, true),
+        ];
+        for (driver, gfx, card, stages, multi, native, want) in cases {
+            let allowed = mesh_batch_allowed(stages, driver, gfx, card, multi, |_, _| native, |_, ms, pixel| {
+                ms.stage == Ms && pixel.map(|(_, ps)| ps.stage) == (stages.len() == 2).then_some(Ps)
+            });
+            assert_eq!(allowed, want, "{gfx:?} stages={} multi={multi} native={native}", stages.len());
+        }
+    }
 
     #[test]
     fn a_dual_sourced_state_blends_into_its_first_target_alone() {

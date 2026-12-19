@@ -152,16 +152,16 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
         .map_or(driver.clone(), |v| format!("{driver} {v}"));
     let (w, h) = screen();
     let (cores, sockets) = topology();
-    let pcie_lanes = read(dir.join("max_link_width"))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_default();
-    let pcie_gt = read(dir.join("max_link_speed"))
-        .and_then(|n| n.split_whitespace().next()?.parse::<f32>().ok())
-        .unwrap_or_default() as u32;
+    let (pcie_lanes, pcie_gt) = pcie(&dir);
     let rebar = pengvin_core::gpu::pci_window(&dir)
         .filter(|_| vram > 512 << 20)
         .map(|n| n > 256 << 20 && n >= vram * 9 / 10);
     let info = vulkan(vendor_id, device);
+    // After the kernel driver, so a target's driver filter that names it still matches.
+    let driver = match &info.mesa {
+        Some(mesa) if !driver.contains(mesa.as_str()) => format!("{driver} · {mesa}"),
+        _ => driver,
+    };
     Ok(Hardware {
         cores,
         sockets,
@@ -189,6 +189,27 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
 struct VulkanInfo {
     name: Option<String>,
     extensions: Vec<String>,
+    /// The Mesa release the driver came from, as "Mesa 26.0.1", where it is Mesa's.
+    mesa: Option<String>,
+}
+
+/// The lanes and the rated speed in GT/s of the narrowest link between the card and the processor, as the run log's
+/// `pcie` line reads them: a card in a slot split x8/x8 reports 8, not its own 16, and not the link inside a card
+/// that has a switch on it. The speed is the least both ends are made for, as the link slows down when idle.
+fn pcie(dir: &std::path::Path) -> (u32, u32) {
+    let device = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let ends = pengvin_core::gpu::pcie_ends(&device);
+    let shown = if ends.len() > 1 { &ends[..ends.len() - 1] } else { &ends[..] };
+    let narrowed = ends.iter().filter(|(_, lanes, max)| lanes < max).min_by_key(|(_, lanes, _)| *lanes);
+    let Some((end, _, _)) = narrowed.or_else(|| shown.iter().min_by_key(|(_, lanes, _)| *lanes)) else {
+        return (0, 0);
+    };
+    let gts = |dir: &std::path::Path| {
+        read(dir.join("max_link_speed")).and_then(|n| n.split_whitespace().next()?.parse::<f32>().ok())
+    };
+    let rated = [Some(end.as_path()), end.parent()].into_iter().flatten().filter_map(gts).reduce(f32::min);
+    let lanes = shown.iter().map(|(_, lanes, _)| *lanes).min().unwrap_or_default();
+    (lanes, rated.unwrap_or_default() as u32)
 }
 
 fn vulkan(vendor: u32, device: u32) -> VulkanInfo {
@@ -202,7 +223,9 @@ fn vulkan(vendor: u32, device: u32) -> VulkanInfo {
             let Ok(entry) = ash::Entry::load() else {
                 return VulkanInfo::default();
             };
-            let Ok(instance) = entry.create_instance(&ash::vk::InstanceCreateInfo::default(), None)
+            // Vulkan 1.2 for the driver's own name and version.
+            let app = ash::vk::ApplicationInfo::default().api_version(ash::vk::API_VERSION_1_2);
+            let Ok(instance) = entry.create_instance(&ash::vk::InstanceCreateInfo::default().application_info(&app), None)
             else {
                 return VulkanInfo::default();
             };
@@ -225,7 +248,20 @@ fn vulkan(vendor: u32, device: u32) -> VulkanInfo {
                             !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control)
                         })
                         .map(str::to_owned);
+                    let mut driver = ash::vk::PhysicalDeviceDriverProperties::default();
+                    if props.api_version >= ash::vk::API_VERSION_1_2 {
+                        let mut both = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+                        instance.get_physical_device_properties2(card, &mut both);
+                    }
+                    let mesa = driver
+                        .driver_info_as_c_str()
+                        .ok()
+                        .and_then(|info| info.to_str().ok())
+                        .map(str::trim)
+                        .filter(|info| info.starts_with("Mesa ") && info.len() <= 64 && !info.chars().any(char::is_control))
+                        .map(str::to_owned);
                     Some(VulkanInfo {
+                        mesa,
                         name,
                         extensions: instance
                             .enumerate_device_extension_properties(card)
@@ -260,4 +296,34 @@ fn topology() -> (u32, u32) {
         }
     }
     (cores.len() as u32, sockets.len() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pcie;
+    use std::path::{Path, PathBuf};
+
+    /// One PCI function in a fake `/sys/devices` tree, with its link's lanes now and at most and its top speed.
+    fn function(parent: &Path, name: &str, lanes: u32, max: u32, gts: &str) -> PathBuf {
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in [("current_link_width", lanes.to_string()), ("max_link_width", max.to_string()), ("max_link_speed", format!("{gts} GT/s PCIe"))] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_card_reports_the_slots_lanes_and_the_speed_both_ends_are_made_for() {
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("pci0000:00");
+        // A card straight in a slot split x8/x8.
+        let port = function(&host, "0000:00:01.1", 8, 16, "32.0");
+        assert_eq!(pcie(&function(&port, "0000:03:00.0", 8, 16, "16.0")), (8, 16));
+        // A card with a switch on it reports its x16 link inside; the slot's x8 above it is what counts.
+        let port = function(&host, "0000:00:01.2", 8, 16, "32.0");
+        let upstream = function(&port, "0000:05:00.0", 8, 16, "16.0");
+        let downstream = function(&upstream, "0000:06:00.0", 16, 16, "32.0");
+        assert_eq!(pcie(&function(&downstream, "0000:07:00.0", 16, 16, "32.0")), (8, 16));
+    }
 }

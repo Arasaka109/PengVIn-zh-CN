@@ -355,7 +355,7 @@ impl Source {
         }
         let same = |a: &Path, b: &Path| a == b || fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b));
         (self.store.is_none() && installed.is_some_and(|installed| same(mods, installed)))
-            .then(|| "The installed PengVIn uses this mods folder. Choose another one to build mods here.".to_owned())
+            .then(|| "To build these mods, pick another Mods folder in Settings: this one belongs to your installed PengVIn.".to_owned())
     }
 
     fn folder(&self, spec: &Spec) -> PathBuf {

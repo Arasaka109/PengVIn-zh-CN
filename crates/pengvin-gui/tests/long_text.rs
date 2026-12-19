@@ -5,8 +5,8 @@ use pengvin_gui::slint::{ComponentHandle, LogicalPosition, SharedString};
 use pengvin_gui::{App, AppWindow, Offscreen, Page};
 
 /// The ends of the Settings search box in a 1280 by 800 window.
-const END: LogicalPosition = LogicalPosition { x: 294.0, y: 194.0 };
-const START: LogicalPosition = LogicalPosition { x: 100.0, y: 194.0 };
+const END: LogicalPosition = LogicalPosition { x: 255.0, y: 118.0 };
+const START: LogicalPosition = LogicalPosition { x: 70.0, y: 118.0 };
 
 fn key(ui: &AppWindow, text: impl Into<SharedString>) {
     let text = text.into();

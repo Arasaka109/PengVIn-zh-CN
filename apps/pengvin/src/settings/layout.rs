@@ -157,6 +157,7 @@ rows! {
     "Input" {
         "Controls": [
             "input.keyboard_mouse" Both NextLaunch,
+            "input.keyboard_to_title" Hidden NextLaunch,
             "input.key_binds" Launcher NextLaunch,
             "input.mark_key" Launcher NextLaunch,
             "input.style" Hidden NextLaunch,
@@ -165,6 +166,7 @@ rows! {
             "input.mouse_sensitivity" Both NextLaunch,
             "input.mouse_aim_sensitivity" Both NextLaunch,
             "input.mouse_tune" Launcher NextLaunch,
+            "input.mouse_capture" Hidden NextLaunch,
         ],
         "Controller": [
             "input.adaptive_triggers" Both Live,

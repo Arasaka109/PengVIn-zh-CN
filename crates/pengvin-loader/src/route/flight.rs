@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::script_hook::{Native, Natives};
+use crate::script_hook::{LOCK_ENTER, LOCK_LEAVE, Native, Natives, SCRIPT_LOCK};
 use super::{rush_hour, stamp};
 use pengvin_core::measurement::rush_hour::{WARMUP, DURATION, COOLDOWN};
 use super::tour::{World, cells, vector};
@@ -287,7 +287,7 @@ const AFTER_TICKS: u32 = 300;
 const FOV: f32 = 60.0;
 const LOG_EVERY: Duration = Duration::from_secs(5);
 
-pub(crate) const SITES: [(&str, usize, &[u8]); 10] = [
+pub(crate) const SITES: [(&str, usize, &[u8]); 7] = [
     (
         "GetScriptCamDirector",
         DIRECTOR,
@@ -334,29 +334,8 @@ pub(crate) const SITES: [(&str, usize, &[u8]); 10] = [
             0xc7, 0x05, 0x16, 0x1a, 0x2d, 0x05, 0x00, 0x00, 0x00, 0x00, 0xc3,
         ],
     ),
-    // The recursive lock every native handler takes (SCRIPT_LOCK), named by the `lea` in SET_CAM_ACTIVE's handler.
-    (
-        "Lock_Enter",
-        LOCK_ENTER,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69,
-            0x1c, 0x48, 0x8b, 0x19, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58,
-        ],
-    ),
-    (
-        "Lock_Leave",
-        LOCK_LEAVE,
-        &[
-            0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00,
-            0xff, 0xff, 0xff, 0xff, 0x44, 0x8d, 0x48, 0xff, 0x48, 0x89,
-        ],
-    ),
-    (
-        "the script lock's lea in SET_CAM_ACTIVE",
-        0x3cd_64af,
-        &[0x48, 0x8d, 0x3d, 0x2a, 0xe0, 0xdf, 0x06],
-    ),
 ];
+
 const DIRECTOR: usize = 0x4ee_7630;
 const CREATE: usize = 0x5a7_34c0;
 const DESTROY: usize = 0x57f_3240;
@@ -370,9 +349,6 @@ const STOP_BYTES: &[u8] = &[
 ];
 const FOCUS: usize = 0x275_ff60;
 const CLEAR_FOCUS: usize = 0x588_5500;
-const LOCK_ENTER: usize = 0x4b40;
-const LOCK_LEAVE: usize = 0x4d9_dab0;
-const SCRIPT_LOCK: usize = 0xaad_44e0;
 /// The byte CreateCamera wants at 1; its only writer of a 1 (+0x670e67) runs in a task registered under 0x6b55d06a, and the world runs with it 0. The body does not read it.
 const CREATE_ALLOWED: usize = 0xab7_f998;
 const CREATE_BODY: usize = CREATE + 0x0f;
@@ -453,9 +429,7 @@ impl Title {
         f()
     }
     fn locked<R>(&self, f: impl FnOnce() -> R) -> R {
-        // SAFETY: SITES checked both functions and the lea that names the lock.
         let enter: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0 + LOCK_ENTER) };
-        // SAFETY: as above.
         let leave: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0 + LOCK_LEAVE) };
         enter(self.0 + SCRIPT_LOCK);
         let r = f();
