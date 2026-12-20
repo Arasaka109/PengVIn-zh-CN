@@ -15,6 +15,7 @@ pub struct DedicatedImage {
     pub(super) ctx: &'static VkContext,
     pub image: VkImage,
     memory: VkDeviceMemory,
+    pub allocation_bytes: u64,
     pub layers: u32,
 }
 
@@ -57,9 +58,11 @@ impl SingleLevel {
         let image = VkError::output("vkCreateImage", |out| unsafe {
             (ctx.dev.create_image)(ctx.device, &info, std::ptr::null(), out)
         })?;
-        let mut owned = DedicatedImage { ctx, image, memory: VK_NULL_HANDLE, layers: self.layers };
         let mut needs = VkMemoryRequirements::default();
         unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut needs) };
+        let mut owned = DedicatedImage {
+            ctx, image, memory: VK_NULL_HANDLE, allocation_bytes: needs.size, layers: self.layers,
+        };
         let kind = ctx.find_memory_type(needs.memoryTypeBits, required, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
             .ok_or_else(|| VkError::Unsupported("no suitable memory type for image".into()))?;
         let alloc = VkMemoryAllocateInfo {
@@ -762,6 +765,7 @@ pub struct NativeImage {
     storage_views: Mutex<HashMap<(u32, u32, VkFormat), VkImageView>>,
     retile_views: Box<[std::sync::atomic::AtomicU64]>,
     paged: Option<Paged>,
+    pub(crate) generated_hud: std::sync::OnceLock<Mutex<super::compose::floating::Generated>>,
     urgent_init_pending: std::sync::atomic::AtomicBool,
 }
 
@@ -1894,6 +1898,7 @@ impl NativeImage {
                 .map(|_| std::sync::atomic::AtomicU64::new(VK_NULL_HANDLE))
                 .collect(),
             paged: None,
+            generated_hud: Default::default(),
             urgent_init_pending: std::sync::atomic::AtomicBool::new(false),
         };
         if format_info.is_depth_stencil() {

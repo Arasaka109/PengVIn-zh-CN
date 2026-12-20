@@ -1,17 +1,23 @@
 //! `pengvin fg-replay`: offline deterministic A/B comparison of Vulkan frame generation backends
 //! (Intel XeFG, NVIDIA DLSS-G Full/Lite) on identical captured `.pvfg` gameplay frames.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use pengvin_gpu::settings::Settings as GpuSettings;
 use pengvin_gpu::vk::context::VkContext;
 use pengvin_gpu::vk::dlssg::capture::{FileHeader, Reader};
 use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, run_backend};
 use pengvin_gpu::vk::dlssg::{self, Mode, Shown};
 
 use crate::replay::Export;
+use crate::run::driver::{Driver, gpus};
+use crate::run::spec::driver_variable;
+use crate::settings::Settings;
 
 #[derive(Parser, Debug)]
 pub struct Args {
@@ -41,22 +47,46 @@ pub struct Args {
     pub fps: Option<f64>,
 }
 
-fn configure_vulkan_env(settings: &crate::settings::Settings) {
-    let dlssg_dir = settings.paths.dlssg();
-    let nvxrt = dlssg_dir.join("nvxrt");
-    if nvxrt.is_dir() {
-        let mut paths = vec![nvxrt];
-        if let Some(prev) = std::env::var_os("VK_ADD_LAYER_PATH") {
-            paths.extend(std::env::split_paths(&prev));
-        }
-        if let Ok(joined) = std::env::join_paths(paths) {
-            // SAFETY: called before Vulkan or worker threads start.
-            unsafe { std::env::set_var("VK_ADD_LAYER_PATH", joined) };
-        }
-        let cache = crate::setup::dlssg_cache(settings);
-        // SAFETY: called before Vulkan or worker threads start.
-        unsafe { std::env::set_var("NVXRT_CACHE", cache) };
+fn replay_vulkan(
+    settings: &Settings,
+    driver: &Driver,
+    need_dlssg: bool,
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+) -> Result<(GpuSettings, BTreeMap<String, Option<OsString>>)> {
+    if let Some(problem) = driver.problem(settings) {
+        bail!(problem);
     }
+    let mut gpu = GpuSettings::for_tools();
+    gpu.card = settings.driver.gpu;
+    let mut env = BTreeMap::new();
+    let mut layer_path = None;
+    for (key, value) in inherited {
+        if key == "VK_ADD_LAYER_PATH" {
+            layer_path = Some(value);
+        } else if let Some(key) = key.to_str().filter(|key| driver_variable(key)) {
+            env.insert(key.to_owned(), None);
+        }
+    }
+    let folder = settings.paths.dlssg();
+    if need_dlssg && folder.is_dir() {
+        let use_nvxrt = !driver.is_proprietary_nvidia(settings);
+        let layer = folder.join(dlssg::LAYER_FOLDER);
+        if use_nvxrt && layer.is_dir() {
+            let mut paths = vec![layer];
+            if let Some(prev) = layer_path {
+                paths.extend(std::env::split_paths(&prev));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                env.insert("VK_ADD_LAYER_PATH".to_owned(), Some(joined));
+            }
+            env.insert("NVXRT_CACHE".to_owned(), Some(crate::setup::dlssg_cache(settings).into_os_string()));
+        }
+        gpu.dlssg = Some(dlssg::Asked { use_nvxrt, mode: Mode::Full, shown: Shown::new(6).unwrap(), folder });
+    }
+    for (key, value) in driver.env(settings) {
+        env.insert(key, Some(value.into()));
+    }
+    Ok((gpu, env))
 }
 
 fn build_side_by_side_video(out_dir: &Path, a: &BackendSpec, b: &BackendSpec, fps: f64) -> Result<PathBuf> {
@@ -174,25 +204,31 @@ pub fn run(args: Args) -> Result<()> {
 
     let resolved = crate::settings::resolve(None, None, &[]).map_err(|e| anyhow::anyhow!("{e}"))?;
     let settings = &resolved.settings;
-    configure_vulkan_env(settings);
 
     let need_xefg = specs.iter().any(|s| s.mode == Mode::Xefg);
     let need_dlssg = specs.iter().any(|s| matches!(s.mode, Mode::Full | Mode::Lite));
     let need_apex = specs.iter().any(|s| s.mode == Mode::Apex);
 
     let xefg_dir = settings.paths.xefg();
-    let dlssg_dir = settings.paths.dlssg();
     let apex_dir = settings.paths.apex_nr();
 
-    let mut gpu = pengvin_gpu::settings::Settings::for_tools();
+    let driver = Driver::choose(settings, &gpus());
+    let (mut gpu, env) = replay_vulkan(settings, &driver, need_dlssg, std::env::vars_os())?;
+    for (key, value) in env {
+        // SAFETY: replay defers the log writer and has not started Vulkan or worker threads.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+    crate::logging::start_writer();
     if need_xefg && xefg_dir.is_dir() {
         gpu.xefg = Some(dlssg::xefg::Asked { folder: xefg_dir.clone(), enabled: false, shown: Shown::new(6).unwrap() });
     }
-    if need_dlssg && dlssg_dir.is_dir() {
-        gpu.dlssg = Some(dlssg::Asked { mode: Mode::Full, shown: Shown::new(6).unwrap(), folder: dlssg_dir.clone() });
-    }
     if need_apex && apex_dir.is_dir() {
-        gpu.apex_nr = Some(dlssg::Asked { mode: Mode::Apex, shown: Shown::new(6).unwrap(), folder: apex_dir.clone() });
+        gpu.apex_nr = Some(dlssg::Asked { use_nvxrt: false, mode: Mode::Apex, shown: Shown::new(6).unwrap(), folder: apex_dir.clone() });
     }
     pengvin_gpu::settings::install(gpu);
 
@@ -341,4 +377,58 @@ pub fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Family, Vulkan};
+    use pengvin_core::paths::Place;
+    use pengvin_gpu::settings::Card;
+
+    #[test]
+    fn replay_uses_the_same_manifests_and_card_for_vulkan_and_nvxrt() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = |lib: &str| {
+            let path = temp.path().join(format!("{lib}.json"));
+            std::fs::write(&path, serde_json::json!({"ICD": {"library_path": lib}}).to_string()).unwrap();
+            path
+        };
+        let nvidia = manifest("libGLX_nvidia.so.0");
+        let radv = manifest("libvulkan_radeon.so");
+        let mixed = std::env::join_paths([&radv, &nvidia]).unwrap();
+        let mut settings = Settings::default();
+        settings.paths.deps = Place::new(temp.path());
+        let amd = Card { vendor: crate::run::driver::AMD, device: 0x744c };
+        settings.driver.gpu = Some(amd);
+        let driver = Driver::choose(&settings, &[]);
+        assert!(replay_vulkan(&settings, &driver, false, std::iter::empty()).is_err());
+
+        std::fs::create_dir(settings.paths.dlssg()).unwrap();
+        settings.driver.vulkan = Vulkan::Manifest { family: Family::Nvidia, icd: Place::new(&nvidia) };
+        let rtx = Card { vendor: 0x10de, device: 0x2684 };
+        let inherited = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"]
+            .map(|key| (OsString::from(key), radv.clone().into_os_string()));
+        for (card, before, override_files, use_nvxrt) in [
+            (None, inherited.as_slice(), None, false),
+            (Some(rtx), &[], None, false),
+            (None, &[], Some(&mixed), true),
+            (Some(amd), &[], None, true),
+        ] {
+            settings.driver.gpu = card;
+            settings.driver.env = override_files
+                .map(|files| toml::from_str(&format!("VK_DRIVER_FILES = {files:?}")).unwrap())
+                .unwrap_or_default();
+            let driver = Driver::choose(&settings, &[]);
+            let (gpu, env) = replay_vulkan(&settings, &driver, true, before.iter().cloned()).unwrap();
+            let files = override_files.map_or(nvidia.as_os_str(), OsString::as_os_str);
+            assert_eq!(env["VK_DRIVER_FILES"].as_deref(), Some(files));
+            if !before.is_empty() {
+                assert_eq!(env["VK_ICD_FILENAMES"], None);
+                assert_eq!(env["VK_ADD_DRIVER_FILES"], None);
+            }
+            assert_eq!(gpu.card, card);
+            assert_eq!(gpu.dlssg.unwrap().use_nvxrt, use_nvxrt);
+        }
+    }
 }

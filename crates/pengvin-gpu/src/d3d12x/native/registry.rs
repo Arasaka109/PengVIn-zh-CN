@@ -16,6 +16,12 @@ macro_rules! variants {
             Identity(".quad", ["-DPENGVIN_QUAD_MASK"], None, QuadMask) => [("", Some(true), ".validation")],
         }
     };
+    (Mesh(Rebased, F32), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            Rebased(".rebased", ["-DREBASED", "-DSOFTWARE_FTZ"], Some(Wave64::Paired), Plain) => [("", None)],
+        }
+    };
     (Mesh(Grid, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
@@ -42,6 +48,12 @@ macro_rules! variants {
         $emit! {
             $($shader)*;
             Identity(".identity.native", ["-DPENGVIN_GFX12"], Some(Wave64::Native), Plain) => [("", None, ".validation")],
+        }
+    };
+    (Compute(Native, Integer), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            Identity(".identity.native", [], Some(Wave64::Native), Plain) => [("", None, ".validation")],
         }
     };
     (Compute(Raw, F32), $emit:ident, $($shader:tt)*) => {
@@ -119,6 +131,27 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
     }
+    vehicle_nvidia("vehicle.mesh", ["-g0"]) {
+        stage: Mesh(Rebased, F32),
+        matches: vehicle::matches,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+    vehicle_skin4_nvidia("vehicle.mesh", ["-g0", "-DPENGVIN_SKIN4"]) {
+        stage: Mesh(Rebased, F32),
+        matches: vehicle_skin4_gfx103::matches,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+    vehicle_nodeform_nvidia("vehicle.mesh", ["-g0", "-DPENGVIN_NO_DEFORM"]) {
+        stage: Mesh(Rebased, F32),
+        matches: vehicle_nodeform_gfx103::matches,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
     vehicle_pixel("vehicle.frag", []) {
         stage: Pixel,
         matches: vehicle_pixel::matches,
@@ -186,6 +219,14 @@ shaders! {
         lds_dwords: 2 * 8 * 64 + 2 * 8,
         uses_raw_desc: true,
     }
+    ray_bin_offsets_gfx103("ray_bin_offsets.comp", ["-DPENGVIN_GFX103", "-DPARALLEL_TILES"]) {
+        stage: Compute(Native, Integer),
+        matches: ray_bin_offsets::matches,
+        architectures: &[Architecture::Rdna2],
+        workgroup_size: [512, 1, 1],
+        lds_dwords: 2 * 8 * 64 + 2 * 8,
+        uses_raw_desc: true,
+    }
 
     radix_scatter("radix_scatter.comp", []) {
         stage: Compute(Raw, F32),
@@ -195,10 +236,26 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    radix_scatter_gfx103("radix_scatter.comp", ["-DTYPED_BUFFER_GFX103"]) {
+        stage: Compute(Raw, F32),
+        matches: radix_scatter::matches,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 264,
+        uses_raw_desc: true,
+    }
+
     s13("s13.comp", []) {
         stage: Compute(Hybrid, F32),
         matches: s13::matches,
         architectures: &[Architecture::Rdna4, Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    s13_gfx103("s13.comp", ["-DPENGVIN_GFX103"]) {
+        stage: Compute(Raw, F32),
+        matches: s13::matches,
+        architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -235,6 +292,14 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
         explicit: true,
+    }
+
+    temporal_resolve_gfx103("temporal_resolve.comp", ["-DPENGVIN_GFX103"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::TEMPORAL,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
     }
 
     temporal_resolve_gfx11("temporal_resolve.comp", ["-DPENGVIN_GFX11"]) {
@@ -333,6 +398,15 @@ shaders! {
         stage: Pixel(Quad, F32),
         matches: terrain_material::matches,
         architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
+    }
+
+    terrain_material_gfx103("terrain_material.frag", ["-DPENGVIN_GFX103"]) {
+        stage: Pixel(Quad, F32),
+        matches: terrain_material::matches,
+        architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
         uses_demote: true,

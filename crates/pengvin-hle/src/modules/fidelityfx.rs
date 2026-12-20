@@ -959,8 +959,17 @@ impl Session {
         } else if let Some(files) = SELECTION.get().map(|s| &s.dlss).or(crate::settings::settings().dlss.as_ref())
         {
             self.models = models;
-            let files = dlss::Files::new(files.folder(), models.0, models.1);
-            match dlss::Upscaler::new(&files, description.flags, render, description.max_output) {
+            let mut files = files.clone();
+            (files.preset, files.reconstruction) = models;
+            let mode = match quality {
+                Fsr4Preset::NativeAA => dlss::Quality::Dlaa,
+                Fsr4Preset::UltraQuality => dlss::Quality::UltraQuality,
+                Fsr4Preset::Quality => dlss::Quality::Quality,
+                Fsr4Preset::Balanced => dlss::Quality::Balanced,
+                Fsr4Preset::Performance => dlss::Quality::Performance,
+                Fsr4Preset::UltraPerformance => dlss::Quality::UltraPerformance,
+            };
+            match dlss::Upscaler::new(&files, Some(mode), description.flags, render, description.max_output) {
                 Ok(engine) => self.dlss = Some(engine),
                 Err(why) if self.dlss.is_some() => tracing::warn!(%why, "DLSS model unavailable, keeping the previous model"),
                 Err(why) => tracing::error!(%why, "DLSS unavailable, using FidelityFX"),

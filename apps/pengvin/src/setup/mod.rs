@@ -7,6 +7,7 @@ pub mod tool;
 
 use pengvin_core::diagnostics::StartupStep;
 use pengvin_game::resolution::Upscaler;
+use pengvin_gpu::external::dlss;
 use sdk::Sdk;
 
 use std::path::{Path, PathBuf};
@@ -85,7 +86,7 @@ impl Step {
 
     pub fn missing(self, settings: &Settings) -> String {
         if self == Self::Dlss {
-            let preset = settings.display.dlss_preset.active();
+            let preset = settings.display.ray_reconstruction.active().unwrap_or_else(|| settings.display.dlss_preset.active());
             format!("{} is not installed", preset.name())
         } else {
             format!("{} is not installed", self.title())
@@ -101,14 +102,23 @@ impl Step {
             Self::Xess => Sdk::xess(settings).installed(),
             Self::Xefg => Sdk::xefg(settings).installed(),
             Self::ApexNr => sdk::apex_installed(settings),
-            Self::Dlss => nvidia::dlss_ready(&settings.dlss_files()),
+            Self::Dlss => nvidia::dlss_ready(&dlss_files(settings)),
             Self::Dlssg => nvidia::dlssg_ready(&settings.paths.dlssg()),
         }
     }
 }
 
-pub fn dlss_models(settings: &Settings) -> Vec<pengvin_gpu::external::dlss::Active> {
-    nvidia::installed_models(&settings.paths.dlss())
+pub fn dlss_files(settings: &Settings) -> dlss::Files {
+    let gpus = driver::gpus();
+    Driver::choose(settings, &gpus).dlss_files(settings, &gpus)
+}
+
+pub fn ngx(files: &dlss::Files) -> Option<pengvin_gpu::vk::ngx::Libraries> {
+    nvidia::native_ready(files, sdk::verified)
+}
+
+pub fn dlss_models(settings: &Settings, native: bool) -> Vec<pengvin_gpu::external::dlss::Active> {
+    nvidia::installed_models(&settings.dlss_files(native))
 }
 
 pub fn dlssg_cache(settings: &Settings) -> PathBuf {
@@ -154,7 +164,14 @@ pub struct Args {
 fn downloads(settings: &Settings, step: Step) -> Result<Vec<sdk::Download>, &'static str> {
     match step {
         Step::Mesa => Err("built from the Mesa Git repository"),
-        Step::Dlss => Err("its installer downloads the NVIDIA driver"),
+        Step::Dlss => {
+            let files = dlss_files(settings);
+            if files.native_only() {
+                Ok(nvidia::native_downloads(&files))
+            } else {
+                Err("its installer downloads the NVIDIA driver")
+            }
+        }
         Step::FsrMfg => Ok(Vec::new()),
         Step::Fsr4 => Ok(Sdk::fsr4(settings).downloads()),
         Step::Xess => Ok(Sdk::xess(settings).downloads()),
@@ -250,11 +267,12 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                 ),
                 Step::RayRegeneration => format!("would fetch AMD Ray Regeneration and build its Vulkan bridge in {}", settings.paths.ray_regeneration().display()),
                 Step::FsrMfg => format!("would build the multi-frame generation shim in {}", settings.paths.fsr4().display()),
-                Step::Dlss => format!(
-                    "would build d4r and prepare {} in {}",
-                    settings.dlss_files().requested().map(|p|p.name()).collect::<Vec<_>>().join(", "),
-                    settings.paths.dlss().display()
-                ),
+                Step::Dlss => {
+                    let files = dlss_files(settings);
+                    let action = if files.native_only() { "fetch" } else { "build d4r and prepare" };
+                    let models = files.requested().map(|p| p.name()).collect::<Vec<_>>().join(", ");
+                    format!("would {action} {models} in {}", files.folder().display())
+                }
                 Step::Dlssg => format!(
                     "would fetch DLSS-G and build nvxrt and its kernel cache in {}",
                     settings.paths.dlssg().display()
@@ -318,7 +336,7 @@ pub(crate) fn installing(
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
             Step::ApexNr => sdk::apex(settings, reporter)?,
-            Step::Dlss => nvidia::dlss(&settings.dlss_files(), reporter)?,
+            Step::Dlss => nvidia::dlss(&dlss_files(settings), reporter)?,
             Step::Dlssg => nvidia::dlssg(&settings.paths.dlssg(), reporter)?,
         }
         if step != Step::Mesa && !step.installed(settings) {

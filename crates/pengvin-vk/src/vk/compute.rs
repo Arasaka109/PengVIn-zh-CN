@@ -99,14 +99,22 @@ impl Compute {
     }
 }
 
-pub struct Storage<const IMAGES: usize, const BUFFERS: usize, const WORDS: usize>(Compute);
+/// The first `SAMPLED` image bindings are read-only sampled images.
+pub struct Storage<const IMAGES: usize, const BUFFERS: usize, const WORDS: usize, const SAMPLED: usize = 0>(Compute);
 
-impl<const I: usize, const B: usize, const W: usize> Storage<I, B, W> {
+impl<const I: usize, const B: usize, const W: usize, const S: usize> Storage<I, B, W, S> {
     fn kind(index: usize) -> VkDescriptorType {
-        if index < I { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE } else { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER }
+        if index < S {
+            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        } else if index < I {
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        } else {
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        }
     }
 
     pub fn new(ctx: &'static VkContext, shader: &[u8], label: &str) -> Result<Self, VkError> {
+        const { assert!(S <= I) }
         let bindings: Vec<_> = (0..I + B).map(|n| VkDescriptorSetLayoutBinding {
             binding: n as u32,
             descriptorType: Self::kind(n),
@@ -124,7 +132,7 @@ impl<const I: usize, const B: usize, const W: usize> Storage<I, B, W> {
     pub unsafe fn dispatch(&self, cmd: VkCommandBuffer, views: [VkImageView; I], buffers: [VkBuffer; B], constants: [u32; W], groups: [u32; 3]) {
         let images = views.map(|view| VkDescriptorImageInfo { sampler: VK_NULL_HANDLE, imageView: view, imageLayout: VK_IMAGE_LAYOUT_GENERAL });
         let buffers = buffers.map(|buffer| VkDescriptorBufferInfo { buffer, offset: 0, range: VK_WHOLE_SIZE });
-        let writes: SmallVec<[_; 5]> = (0..I + B).map(|n| VkWriteDescriptorSet {
+        let writes: SmallVec<[_; 6]> = (0..I + B).map(|n| VkWriteDescriptorSet {
             sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             pNext: null(),
             dstSet: VK_NULL_HANDLE,

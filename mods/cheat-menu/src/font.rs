@@ -35,7 +35,7 @@ pub(crate) struct Glyph {
     /// Bitmap corner from the pen position on the baseline; `top` is negative above it.
     pub left: i8,
     pub top: i16,
-    /// Pen advance in 1/64 pixel.
+    /// Pen advance in 1/64 pixel, a whole number of pixels.
     pub advance_64: i32,
 }
 
@@ -91,7 +91,9 @@ fn parse() -> Vec<Atlas> {
                         top: u16_at(g + 4) as i16,
                         x: u16_at(g + 8),
                         y: u16_at(g + 10),
-                        advance_64: u32_at(g + 12) as i32,
+                        // Whole pixels: glyphs are baked at whole-pixel origins, so a fractional
+                        // pen opens uneven gaps between letters.
+                        advance_64: (u32_at(g + 12) as i32 + 32) & !63,
                     };
                     ((FILE[g], c), glyph)
                 })

@@ -230,6 +230,8 @@ fn builtins() {
         ("rt_shadow_composite", "resolve"),
         ("rt_shadow_composite", "scan"),
         ("external", "e5b9"),
+        ("external", "hit"),
+        ("external", "materials"),
         ("d3d12x", "radiance"),
         ("d3d12x", "screen_look"),
     ] {
@@ -247,6 +249,8 @@ macro_rules! shaders {
             println!("cargo:rerun-if-changed=build.rs");
             builtins();
             println!("cargo:rerun-if-changed=src/d3d12x/native/registry.rs");
+            println!("cargo:rerun-if-changed=src/d3d12x/mesh_buffers.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/turns.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");
             let mut modules = BTreeSet::new();

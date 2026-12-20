@@ -87,7 +87,7 @@ fn a_handles_holders_follow_views_copies_tables_frees_and_heaps() {
     mem[100] = AlignedSlot(w);
     drained(&m, &[(at(100), w)], 1, 0);
     assert_eq!(holders(&m, tex).len(), 2 + 1 + 70 + 1);
-    assert_eq!(slots_for(&m, tex), 74, "the counts agree with the index");
+    assert_eq!(slots_for(&m, tex), 0, "handle images track holders without CountShard churn");
 
     assert!(m.publish_view_impl(at(1), 0x7_0000, 0, other, || mem[1] = AlignedSlot(w2)));
     mem[100] = AlignedSlot(VSHARP);
@@ -690,7 +690,13 @@ fn written_slots_are_kept_per_block_until_older_than_the_epoch_asked_for() {
     assert_eq!(w.since(10), 0);
 
     let index = Arc::new(BlockIndex::new());
-    let mut shard = SlotShard::new(Arc::clone(&index), Arc::new(HolderShards::new()), Arc::default(), 0);
+    let mut shard = SlotShard::new(
+        Arc::clone(&index),
+        Arc::new(HolderShards::new()),
+        Arc::default(),
+        Arc::default(),
+        0,
+    );
     let blk = 0x9300_0000u64 >> 11;
     let raced = |shard: &SlotShard, blk, ep| shard.raced(index.block(blk), ep);
     let ep = DRAIN_EPOCH.load(Ordering::Acquire);
@@ -961,7 +967,8 @@ fn separate_descriptor_blocks_spread_without_splitting_a_block_across_locks() {
     let cases = [
         (Some(HostGfx::Gfx10_1), true, 16),
         (Some(HostGfx::Gfx10_1), false, 2),
-        (Some(HostGfx::Gfx10_3), true, 2),
+        (Some(HostGfx::Gfx10_3), true, 16),
+        (Some(HostGfx::Gfx10_3), false, 16),
         (Some(HostGfx::Gfx11), true, 2),
         (Some(HostGfx::Gfx12), true, 2),
         (None, true, 2),
@@ -1013,4 +1020,455 @@ fn concurrent_adjacent_writers_publish_and_retire_on_the_same_shards() {
         m.written_resolved(at + 2048 - SLOT, None, || {});
     }
     assert_eq!(m.named_of_impl(&[handle])[0].0, 0);
+}
+
+#[test]
+fn slot_has_view_tracks_handle_views_across_copy_drain_and_clear() {
+    let m = SlotMap::new();
+    let h1 = handle_image(HANDLE_IMAGE | 0x1260_0091);
+    let h2 = handle_image(HANDLE_IMAGE | 0x1260_0092);
+    let w1 = [0x4e06_0091, 0x4e06_1091, 0x4e06_2091, 0x9000_0041, 1, 2, 3, 4];
+    let w2 = [0x4e06_0092, 0x4e06_1092, 0x4e06_2092, 0x9000_0041, 5, 6, 7, 8];
+    view_written(&w1, 0x11_0000, 0, h1);
+    view_written(&w2, 0x12_0000, 0, h2);
+    let mut mem = vec![AlignedSlot(VSHARP); 64];
+    let base = mem.as_mut_ptr() as u64;
+    let at = |i: u64| base + i * SLOT;
+    heap(&m, base, 64 * SLOT);
+
+    let prev = begin_table_drain();
+    m.publish_slot(at(0), slot(h1, h1, 0), 77, || mem[0] = AlignedSlot(w1));
+    assert_eq!(m.lock_slot(m.slot_shard(at(0))).view(at(0)), 77);
+
+    // Draining the same handle words keeps the published view intact.
+    drained(&m, &[(at(0), w1)], 1, prev);
+    assert_eq!(m.lock_slot(m.slot_shard(at(0))).view(at(0)), 77);
+
+    // Overwriting via drain with a different handle clears the old view entry.
+    let ep = begin_table_drain();
+    mem[0] = AlignedSlot(w2);
+    drained(&m, &[(at(0), w2)], 2, ep);
+    assert_eq!(m.lock_slot(m.slot_shard(at(0))).view(at(0)), 0);
+    assert!(m.lock_slot(m.slot_shard(at(0))).views.is_empty());
+
+    // Publishing view=0 on an existing handle clears its view entry.
+    m.publish_slot(at(1), slot(h1, h1, 0), 88, || mem[1] = AlignedSlot(w1));
+    assert_eq!(m.lock_slot(m.slot_shard(at(1))).view(at(1)), 88);
+    m.publish_slot(at(1), slot(h1, h1, 0), 0, || mem[1] = AlignedSlot(w1));
+    assert_eq!(m.lock_slot(m.slot_shard(at(1))).view(at(1)), 0);
+    assert!(m.lock_slot(m.slot_shard(at(1))).views.is_empty());
+
+    // Clearing to non-image via drain clears the view entry.
+    m.publish_slot(at(2), slot(h1, h1, 0), 99, || mem[2] = AlignedSlot(w1));
+    let ep2 = begin_table_drain();
+    mem[2] = AlignedSlot(VSHARP);
+    drained(&m, &[(at(2), VSHARP)], 3, ep2);
+    assert_eq!(m.lock_slot(m.slot_shard(at(2))).view(at(2)), 0);
+    assert!(m.lock_slot(m.slot_shard(at(2))).views.is_empty());
+    forget(&[h1, h2]);
+}
+
+#[test]
+fn drain_skips_non_image_blocks_and_reuses_slot_pool_across_drains() {
+    let m = SlotMap::new();
+    m.next_id.store(95_000, Ordering::Relaxed);
+    let id1 = m.image_born_impl(0x9501);
+    let id2 = m.image_born_impl(0x9502);
+    let t1 = [0x6111_5200, 0x7222_5300, 0x8333_5400, 0x9000_0041, 1, 2, 3, 4];
+    let t2 = [0x6111_5201, 0x7222_5301, 0x8333_5401, 0x9000_0041, 5, 6, 7, 8];
+    view_written(&t1, 0x21_0000, 0, id1);
+    view_written(&t2, 0x22_0000, 1, id2);
+    let mut mem = vec![AlignedSlot(VSHARP); 256];
+    let (base, k0) = block_aligned(&mut mem);
+    heap(&m, base, 192 * SLOT);
+    let blk0 = base;
+    let blk1 = base + 64 * SLOT;
+    let blk2 = base + 128 * SLOT;
+
+    let ep = begin_table_drain();
+    // Drain 1: blk0 is all non-image (skipped), blk1 has t1, blk2 has t2.
+    mem[k0 + 64] = AlignedSlot(t1);
+    mem[k0 + 128] = AlignedSlot(t2);
+    assert_eq!(
+        drained(&m, &[(blk0, VSHARP), (blk0 + 32, VSHARP), (blk1, t1), (blk2, t2)], 4, ep),
+        0
+    );
+    assert_eq!(m.named_of_impl(&[0x9501, 0x9502]), vec![(1, false, Some(0)), (1, false, Some(1))]);
+
+    // Drain 2: pool resets; blk1 cleared to VSHARP, blk2 updated to t1.
+    mem[k0 + 64] = AlignedSlot(VSHARP);
+    mem[k0 + 128] = AlignedSlot(t1);
+    assert_eq!(
+        drained(&m, &[(blk0, VSHARP), (blk1, VSHARP), (blk2, t1)], 7, ep),
+        0
+    );
+    assert_eq!(m.named_of_impl(&[0x9501, 0x9502]), vec![(1, false, Some(0)), (0, false, None)]);
+    forget(&[id1, id2]);
+}
+
+#[test]
+fn lock_free_non_image_writes_race_cleanly_with_drains_and_rewrites() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    let m = SlotMap::for_device(Some(HostGfx::Gfx10_3), true);
+    m.next_id.store(94_000, Ordering::Relaxed);
+    let born = m.image_born_impl(0x9401);
+    let handle = handle_image(HANDLE_IMAGE | 0x1260_0094);
+    let t_born = [0x6111_9400, 0x7222_9400, 0x8333_9400, 0x9000_0041, 1, 2, 3, 4];
+    let t_handle = [0x6111_9401, 0x7222_9401, 0x8333_9401, 0x9000_0041, 5, 6, 7, 8];
+    let t_new = [0x6111_9402, 0x7222_9402, 0x8333_9402, 0x9000_0041, 9, 10, 11, 12];
+    view_written(&t_born, 0x31_0000, 0, born);
+    view_written(&t_handle, 0x32_0000, 0, handle);
+    view_written(&t_new, 0x32_0000, 0, handle);
+
+    const SLOTS: usize = 64;
+    let mut mem = vec![AlignedSlot(VSHARP); SLOTS + 64];
+    let (base, k0) = block_aligned(&mut mem);
+    heap(&m, base, SLOTS as u64 * SLOT);
+    let base_addr = base as usize;
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    // Race A: title copied an image into `at`, then `written_resolved(at, None, ...)`
+    // (lock-free fast path) races with `table_copied_impl` draining that earlier copy.
+    let (go, done, stop) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let mut seq = 0u64;
+    std::thread::scope(|s| {
+        let (m, go, done, stop) = (&m, &go, &done, &stop);
+        let _stop_worker = StopOnDrop(stop);
+        s.spawn(move || {
+            let _stop_on_panic = StopOnDrop(stop);
+            let ptr = base_addr as *mut Tsharp;
+            let mut seen = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                let round = go.load(Ordering::Acquire);
+                if round == seen {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                seen = round;
+                for _ in 0..(round % 64) {
+                    std::hint::spin_loop();
+                }
+                let idx = (round as usize) % SLOTS;
+                let at = base + idx as u64 * SLOT;
+                assert!(m.written_resolved(at, None, || unsafe {
+                    ptr.add(idx).write_volatile(VSHARP);
+                }));
+                done.store(round, Ordering::Release);
+            }
+        });
+
+        let mut prev = begin_table_drain();
+        for round in 1..=2000u64 {
+            let idx = (round as usize) % SLOTS;
+            let at = base + idx as u64 * SLOT;
+            let words = if round.is_multiple_of(2) { t_born } else { t_handle };
+            // Title copy lands in memory before either drain or the subsequent CBV overwrite.
+            unsafe { (base_addr as *mut Tsharp).add(idx).write_volatile(words) };
+            let ep = begin_table_drain();
+            go.store(round, Ordering::Release);
+            seq += 1;
+            m.table_copied_impl(&[(at, words)], 0, seq, prev, &[]);
+            prev = ep;
+            while done.load(Ordering::Acquire) != round && !stop.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            assert!(!stop.load(Ordering::Acquire), "round {round}: worker panicked");
+            assert_eq!(
+                unsafe { (base_addr as *const Tsharp).add(idx).read_volatile() },
+                VSHARP,
+                "round {round}: CBV overwrite lost"
+            );
+            assert_eq!(
+                m.lock_slot(m.slot_shard(at)).get(at),
+                None,
+                "round {round}: stale image survived lock-free CBV overwrite"
+            );
+        }
+    });
+    assert_eq!(m.named_of_impl(&[0x9401])[0].0, 0);
+    assert!(holders(&m, handle).is_empty());
+    assert_eq!(slots_for(&m, handle), 0);
+
+    // Race B: `rewrite_impl` must never overwrite a concurrent non-image store.
+    let (go, done, stop) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let mut rewritten = 0u64;
+    std::thread::scope(|s| {
+        let (m, go, done, stop) = (&m, &go, &done, &stop);
+        let _stop_worker = StopOnDrop(stop);
+        s.spawn(move || {
+            let _stop_on_panic = StopOnDrop(stop);
+            let ptr = base_addr as *mut Tsharp;
+            let mut seen = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                let round = go.load(Ordering::Acquire);
+                if round == seen {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                seen = round;
+                for _ in 0..(round % 64) {
+                    std::hint::spin_loop();
+                }
+                assert!(m.written_resolved(base, None, || unsafe {
+                    ptr.write_volatile(VSHARP);
+                }));
+                done.store(round, Ordering::Release);
+            }
+        });
+
+        let ptr = base_addr as *mut Tsharp;
+        for round in 1..=1000u64 {
+            assert!(m.publish_view_impl(base, 0x32_0000, 0, handle, || unsafe {
+                ptr.write_volatile(t_handle);
+            }));
+            go.store(round, Ordering::Release);
+            let _batch = m.enter_rewrite_batch();
+            rewritten += u64::from(m.rewrite_impl(
+                &held_slot(base, t_handle, 0),
+                handle,
+                Some((slot(0x32_0000, handle, 0), 0)),
+                || {
+                    unsafe { ptr.write_volatile(t_new) };
+                    true
+                },
+            ));
+            drop(_batch);
+            while done.load(Ordering::Acquire) != round && !stop.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            assert!(!stop.load(Ordering::Acquire), "round {round}: worker panicked");
+            assert_eq!(
+                unsafe { ptr.read_volatile() },
+                VSHARP,
+                "round {round}: rewrite overwrote CBV"
+            );
+            assert_eq!(m.lock_slot(m.slot_shard(base)).get(base), None);
+        }
+    });
+    assert!(rewritten > 0, "expected some rewrites to win before the CBV store");
+    assert!(holders(&m, handle).is_empty());
+    let _ = k0;
+    forget(&[born, handle]);
+}
+
+#[test]
+fn intrusive_holders_unlink_head_middle_tail_and_loose_slots() {
+    let m = SlotMap::new();
+    let h = handle_image(HANDLE_IMAGE | 0x1260_0095);
+    let w = [0x4e06_0095, 0x4e06_1095, 0x4e06_2095, 0x9000_0041, 1, 2, 3, 4];
+    view_written(&w, 0x35_0000, 0, h);
+    let mut mem = vec![AlignedSlot(VSHARP); 128];
+    let (base, _) = block_aligned(&mut mem);
+    heap(&m, base, 64 * SLOT);
+    let s0 = base;
+    let s1 = base + SLOT;
+    let s2 = base + 2 * SLOT;
+    let s3 = base + 3 * SLOT;
+    let loose = base + 16; // unaligned -> loose_holders on same shard
+
+    // Insert 4 keyed slots (list order: s3 -> s2 -> s1 -> s0) + 1 loose slot.
+    for at in [s0, s1, s2, s3, loose] {
+        m.publish_slot(at, slot(h, h, 0), 0, || {});
+    }
+    assert_eq!(holders(&m, h), vec![s0, loose, s1, s2, s3]);
+    assert_eq!(m.holders_total(), (1, 5));
+
+    // Remove middle (s1), head (s3), tail (s0), leaving s2 + loose.
+    for at in [s1, s3, s0] {
+        m.written_resolved(at, None, || {});
+    }
+    assert_eq!(holders(&m, h), vec![loose, s2]);
+    assert_eq!(m.holders_total(), (1, 2));
+
+    // Remove last keyed slot (s2): handle still tracked via loose slot.
+    m.written_resolved(s2, None, || {});
+    assert_eq!(holders(&m, h), vec![loose]);
+    assert_ne!(m.holder_shards.of(handles::index_of(h)), 0);
+
+    // Re-insert keyed slot, remove loose, then remove keyed: shard bit clears cleanly.
+    m.publish_slot(s1, slot(h, h, 0), 0, || {});
+    m.written_resolved(loose, None, || {});
+    assert_eq!(holders(&m, h), vec![s1]);
+    m.written_resolved(s1, None, || {});
+    assert!(holders(&m, h).is_empty());
+    assert_eq!(m.holders_total(), (0, 0));
+    assert_eq!(m.holder_shards.of(handles::index_of(h)), 0);
+
+    // Multi-slot non-image copy_impl exercises lock-free range fast path cleanly.
+    let src = vec![AlignedSlot(VSHARP); 8];
+    m.copy_impl(base + 8 * SLOT, src.as_ptr() as u64, 8 * SLOT as usize);
+    for i in 8..16 {
+        assert_eq!(m.lock_slot(m.slot_shard(base + i * SLOT)).get(base + i * SLOT), None);
+    }
+    forget(&[h]);
+}
+
+#[test]
+fn fast_spill_ring_overflow_and_shard_view_count_stay_exact() {
+    let m = SlotMap::new();
+    let born = 0x1260_0096;
+    let h = handle_image(HANDLE_IMAGE | 0x1260_0097);
+    let t_born = [0x4e06_0096, 0x4e06_1096, 0x4e06_2096, 0x9000_0041, 1, 2, 3, 4];
+    let t_h = [0x4e06_0097, 0x4e06_1097, 0x4e06_2097, 0x9000_0041, 1, 2, 3, 4];
+    view_written(&t_born, 0x36_0000, 0, born);
+    view_written(&t_h, 0x37_0000, 0, h);
+
+    // Overflow the 256-entry per-thread fast spill ring without draining in between.
+    let mut mem = vec![AlignedSlot(VSHARP); 640];
+    let (base, _) = block_aligned(&mut mem);
+    heap(&m, base, 512 * SLOT);
+    let ep_before = begin_table_drain();
+    for i in 0..320u64 {
+        let at = base + i * SLOT;
+        m.written_resolved(at, None, || unsafe {
+            (at as *mut Tsharp).write_unaligned(VSHARP);
+        });
+    }
+    // Stale table copy for the 319th slot (written past FAST_SPILL_CAP = 256) must be reread
+    // and see VSHARP rather than installing `born`.
+    let last_at = base + 319 * SLOT;
+    let rereads = m.table_copied_impl(&[(last_at, t_born)], 0, 1, ep_before, &[]);
+    assert_eq!(rereads, 1);
+    assert_eq!(slots_for(&m, born), 0);
+    assert_eq!(m.lock_slot(m.slot_shard(last_at)).get(last_at), None);
+
+    // Shard view_count gates copied_slot's lock-free fast path cleanly.
+    let src = base;
+    let dst = base + SLOT;
+    let s = m.slot_shard(src);
+    assert_eq!(m.slots[s].0.view_count.load(Ordering::Acquire), 0);
+    m.publish_slot(src, slot(0x37_0000, h, 0), 0x1234, || unsafe {
+        (src as *mut Tsharp).write_unaligned(t_h);
+    });
+    assert_eq!(m.slots[s].0.view_count.load(Ordering::Acquire), 1);
+    m.copy_impl(dst, src, SLOT as usize);
+    assert_eq!(m.lock_slot(m.slot_shard(dst)).view(dst), 0x1234);
+    assert_eq!(m.slots[s].0.view_count.load(Ordering::Acquire), 2);
+    // Clearing both restores view_count to 0 so copied_slot takes the lock-free path again.
+    m.written_resolved(src, None, || unsafe {
+        (src as *mut Tsharp).write_unaligned(VSHARP);
+    });
+    m.written_resolved(dst, None, || unsafe {
+        (dst as *mut Tsharp).write_unaligned(VSHARP);
+    });
+    assert_eq!(m.slots[s].0.view_count.load(Ordering::Acquire), 0);
+    forget(&[born, h]);
+}
+
+#[test]
+fn drain_rechecks_missing_block_published_before_shard_lock() {
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            BEFORE_APPLY_LOCK.with(|hook| {
+                *hook.borrow_mut() = None;
+            });
+        }
+    }
+
+    let m = Arc::from(SlotMap::new());
+    let img_a = 0x1260_0098;
+    let img_b = 0x1260_0099;
+    let t_a = [0x4e06_0098, 0x4e06_1098, 0x4e06_2098, 0x9000_0041, 1, 2, 3, 4];
+    let t_b = [0x4e06_0099, 0x4e06_1099, 0x4e06_2099, 0x9000_0041, 1, 2, 3, 4];
+    view_written(&t_a, 0x38_0000, 0, img_a);
+    view_written(&t_b, 0x39_0000, 0, img_b);
+
+    // Two fresh 2 KiB blocks that have never been inserted into `m.blocks`.
+    let mut mem = vec![AlignedSlot(VSHARP); 192];
+    let (base, _) = block_aligned(&mut mem);
+    heap(&m, base, 128 * SLOT);
+    let slot_a = base;
+    let slot_b = base + SLOT;
+    let blk0 = slot_block(slot_a);
+    assert!(m.blocks.block(blk0).is_none());
+
+    // Case 1: slot B is published between apply_copies's pre-lock `blocks.block(blk0)` (None)
+    // and `lock_slot(s)`. Both A and B must remain set in `blocks.named(blk0)` (`0b11`) so a
+    // subsequent lock-free clear of B cannot skip B.
+    let ep1 = begin_table_drain();
+    let fired = Arc::new(AtomicBool::new(false));
+    {
+        let _guard = HookGuard;
+        let m_hook = Arc::clone(&m);
+        let fired_hook = Arc::clone(&fired);
+        BEFORE_APPLY_LOCK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !fired_hook.swap(true, Ordering::AcqRel) {
+                    assert!(m_hook.publish_view_impl(slot_b, 0x39_0000, 0, img_b, || unsafe {
+                        (slot_b as *mut Tsharp).write_volatile(t_b);
+                    }));
+                }
+            }));
+        });
+        unsafe { (slot_a as *mut Tsharp).write_volatile(t_a) };
+        let rereads = m.table_copied_impl(&[(slot_a, t_a)], 0, 1, ep1, &[]);
+        assert_eq!(rereads, 0);
+    }
+    assert!(fired.load(Ordering::Acquire), "hook must have fired before lock_slot");
+    let expected_bits = slot_bit(slot_a) | slot_bit(slot_b);
+    assert_eq!(m.blocks.named(blk0), expected_bits);
+    assert_eq!(
+        m.lock_slot(m.slot_shard(slot_a)).get(slot_a).map(|s| s.image),
+        Some(img_a)
+    );
+    assert_eq!(
+        m.lock_slot(m.slot_shard(slot_b)).get(slot_b).map(|s| s.image),
+        Some(img_b)
+    );
+    assert_eq!(slots_for(&m, img_a), 1);
+    assert_eq!(slots_for(&m, img_b), 1);
+
+    // Clearing B now must see bit B in `block.named` and actually remove B from SlotMap.
+    assert!(m.written_resolved(slot_b, None, || unsafe {
+        (slot_b as *mut Tsharp).write_volatile(VSHARP);
+    }));
+    assert_eq!(m.lock_slot(m.slot_shard(slot_b)).get(slot_b), None);
+    assert_eq!(slots_for(&m, img_b), 0);
+    assert_eq!(m.blocks.named(blk0), slot_bit(slot_a));
+    assert_eq!(
+        m.lock_slot(m.slot_shard(slot_a)).get(slot_a).map(|s| s.image),
+        Some(img_a)
+    );
+
+    // Case 2: on a fresh map/block, slot A itself is overwritten with a non-image via the locked
+    // path (creating the block and stamping `ours`) between `blocks.block(blk0)` (None) and
+    // `lock_slot(s)`. Rechecking `block` before `shard.raced` must catch the race and reread
+    // VSHARP instead of installing the stale image `t_a`.
+    let m2 = Arc::from(SlotMap::new());
+    heap(&m2, base, 64 * SLOT);
+    assert!(m2.blocks.block(blk0).is_none());
+    let ep2 = begin_table_drain();
+    let fired2 = Arc::new(AtomicBool::new(false));
+    {
+        let _guard = HookGuard;
+        let m_hook = Arc::clone(&m2);
+        let fired_hook = Arc::clone(&fired2);
+        BEFORE_APPLY_LOCK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !fired_hook.swap(true, Ordering::AcqRel) {
+                    // Stamp `ours` on the brand-new block while writing VSHARP to slot_a.
+                    let mut shard = m_hook.lock_slot(m_hook.slot_shard(slot_a));
+                    unsafe { (slot_a as *mut Tsharp).write_volatile(VSHARP) };
+                    shard.mark_written(slot_a);
+                }
+            }));
+        });
+        unsafe { (slot_a as *mut Tsharp).write_volatile(t_a) };
+        let rereads = m2.table_copied_impl(&[(slot_a, t_a)], 0, 1, ep2, &[]);
+        assert_eq!(rereads, 1);
+    }
+    assert!(fired2.load(Ordering::Acquire));
+    assert_eq!(m2.lock_slot(m2.slot_shard(slot_a)).get(slot_a), None);
+    assert_eq!(m2.blocks.named(blk0), 0);
+    assert_eq!(slots_for(&m2, img_a), 0);
+
+    forget(&[img_a, img_b]);
 }

@@ -578,7 +578,7 @@ pub unsafe fn watch(
                         std::thread::park_timeout(std::time::Duration::from_millis(1));
                     }
                 }
-                pace = drain_now_paced();
+                pace = drain_background_paced();
             }
         });
     if let Err(why) = worker {
@@ -815,8 +815,7 @@ enum DrainPace {
     Idle,
 }
 
-fn drain_now_paced() -> DrainPace {
-    let mut guard = DRAIN.lock().unwrap_or_else(|e| e.into_inner());
+fn drain_with_guard(mut guard: MutexGuard<'static, Option<Box<CompactDrain<'static>>>>) -> DrainPace {
     let Some(d) = guard.as_mut() else {
         return DrainPace::Idle;
     };
@@ -835,6 +834,19 @@ fn drain_now_paced() -> DrainPace {
     } else {
         DrainPace::Idle
     }
+}
+
+fn drain_background_paced() -> DrainPace {
+    let guard = match DRAIN.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return DrainPace::Short,
+    };
+    drain_with_guard(guard)
+}
+
+fn drain_now_paced() -> DrainPace {
+    drain_with_guard(DRAIN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub fn drain_now() {

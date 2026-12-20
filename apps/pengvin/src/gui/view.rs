@@ -268,12 +268,23 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 entry.help = match selected {
                     Upscaler::Xess if !resolved.settings.verified_xess() => "XeSS installs before launch.",
                     Upscaler::Xess => "Intel XeSS on Vulkan.",
-                    Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => "Missing models install before launch. The first download can exceed 1 GB.",
+                    Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => {
+                        if setup::dlss_files(&resolved.settings).native_only() {
+                            "DLSS installs before launch."
+                        } else {
+                            "Missing models install before launch. The first download can exceed 1 GB."
+                        }
+                    }
                     _ if fsr && !fsr_path.join(DLL).is_file() => "AMD FSR installs before launch.",
-                    _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from the DLL Manager.",
+                    _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components.",
                 };
             }
-            "display.ray_reconstruction" => entry.help = "DLSS denoiser for ray tracing. Needs RDNA 3+. Restart required.",
+            "display.ray_reconstruction" => {
+                if setup::dlss_files(&resolved.settings).native && let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| !matches!(option.value.as_str(), Some("a" | "b" | "c")));
+                }
+                entry.help = "After restart, reduces ray tracing noise on GeForce RTX or RDNA 3 and newer.";
+            }
             "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = "Fallback DLSS preset".into(),
             shared::UPSCALER_QUALITY => {
                 match display.upscaler {
@@ -1085,9 +1096,9 @@ mod tests {
             ("display.load_ray_tracing", false, RayTracing::On, false),
             ("display.ray_traced_reflections", true, RayTracing::Custom, false),
             ("display.ray_traced_lighting", true, RayTracing::On, true),
-            ("display.ray_traced_shadows", true, RayTracing::Off, true),
+            ("display.ray_traced_shadows", true, RayTracing::Minimal, true),
             ("display.ray_traced_shadows", false, RayTracing::Custom, true),
-            ("display.vsync", false, RayTracing::Off, false),
+            ("display.vsync", false, RayTracing::Minimal, false),
         ];
         for (key, load, rays, want) in cases {
             assert_eq!(ray_tracing_unavailable(key, load, rays), want, "{key} with load={load} rays={rays:?}");

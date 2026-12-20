@@ -63,6 +63,14 @@ const VERSION_RGB: [u8; 3] = [78, 78, 84];
 const LOGO_RED: [u8; 3] = [0xd0, 0x1b, 0x33];
 /// What the logo (transparent in splash.svg) is drawn on, and the screen around it.
 const LOGO_BACKGROUND: [u8; 3] = [0x11, 0x11, 0x11];
+/// The Christmas theme's page colour, under splash-xmas.svg.
+const CHRISTMAS_BACKGROUND: [u8; 3] = [0x3a, 0x15, 0x19];
+/// The launcher's Christmas theme is on: the splash wears it too.
+static CHRISTMAS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_christmas(on: bool) {
+    CHRISTMAS.store(on, Ordering::Relaxed);
+}
 pub fn loaded(bytes: u64) {
     LOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     LOADED_REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -478,7 +486,13 @@ fn picture(ctx: &'static VkContext) -> Option<&'static NativeImage> {
             // As tall as the layout draws it on this window, so it is never scaled up.
             let height = window_size().map_or(1080, |(_, h)| h);
             let height = (lay::LOGO_HEIGHT * height as f32).round().max(1.0) as u32;
-            let loaded = rasterise(include_bytes!("../../../assets/splash.svg"), height)
+            let christmas = CHRISTMAS.load(Ordering::Relaxed);
+            let (logo, background): (&[u8], _) = if christmas {
+                (include_bytes!("../../../assets/splash-xmas.svg"), CHRISTMAS_BACKGROUND)
+            } else {
+                (include_bytes!("../../../assets/splash.svg"), LOGO_BACKGROUND)
+            };
+            let loaded = rasterise(logo, height, background)
                 .and_then(|(w, h, rgba)| {
                     let _ = BACKGROUND.set(lay::corner_colour(&rgba, w, h));
                     let _ = ASPECT.set(w as f32 / h as f32);
@@ -499,12 +513,11 @@ fn picture(ctx: &'static VkContext) -> Option<&'static NativeImage> {
 }
 
 /// The logo (an SVG) rasterised `height` pixels tall, as RGBA.
-pub(crate) fn rasterise(svg: &[u8], height: u32) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn rasterise(svg: &[u8], height: u32, [r, g, b]: [u8; 3]) -> Result<(u32, u32, Vec<u8>), String> {
     let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).map_err(|e| e.to_string())?;
     let scale = height as f32 / tree.size().height();
     let width = (tree.size().width() * scale).round() as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("empty picture")?;
-    let [r, g, b] = LOGO_BACKGROUND;
     pixmap.fill(resvg::tiny_skia::Color::from_rgba8(r, g, b, 255));
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     // Premultiplied alpha, but the background fill makes every pixel opaque.
@@ -586,13 +599,20 @@ mod tests {
         // (height, width): the viewBox is 1795 x 1506.
         let cases = [(803, 957), (1071, 1277), (1606, 1914), (360, 429)];
         for (height, want_width) in cases {
-            let (w, h, rgba) = rasterise(LOGO, height).unwrap();
+            let (w, h, rgba) = rasterise(LOGO, height, LOGO_BACKGROUND).unwrap();
             assert_eq!((w, h), (want_width, height), "size at {height}");
             assert_eq!(rgba.len(), (w * h * 4) as usize, "bytes at {height}");
             assert!(rgba.chunks(4).all(|p| p[3] == 255), "opaque at {height}");
             assert_eq!(lay::corner_colour(&rgba, w, h), LOGO_BACKGROUND, "background at {height}");
             assert!(rgba.chunks(4).any(|p| p[..3] == LOGO_RED), "red at {height}");
         }
+    }
+
+    #[test]
+    fn the_christmas_logo_rasterises_on_the_christmas_red() {
+        let (w, h, rgba) = rasterise(include_bytes!("../../../assets/splash-xmas.svg"), 803, CHRISTMAS_BACKGROUND).unwrap();
+        assert_eq!((w, h), (957, 803));
+        assert_eq!(lay::corner_colour(&rgba, w, h), CHRISTMAS_BACKGROUND);
     }
 
     #[test]

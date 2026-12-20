@@ -340,9 +340,8 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
     // Both the HeatHaze pass decision (0x17B_D8B4) and its shader flag
     // (0xAA_1241) call this predicate with the current view's haze settings.
     heat_haze: Some(function(0xAA_1290, &[0x56, 0x48, 0x83, 0xEC, 0x20])),
-    // Scaleform calls the depth effect at 0x539_137F with the batch's
-    // mesh instances and their already projected transforms.
-    world_markers: Some(function(0x6F_F280, &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53])),
+    // Scaleform UserDataPrimitive::EmitToHAL, before the widget's shapes.
+    world_markers: Some(function(0xB8_3390, &[0x48, 0x8B, 0x51, 0x08, 0x49, 0x8B, 0x08])),
     // Cap the distances after the title applies its factors. Keep the
     // earlier batch request separate so a fallback can be streamed in.
     tree_lod: Some(TreeLod {
@@ -369,6 +368,17 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
         // The visibility interval call after the imposter type check.
         // Leave the non-imposter path at 0xDE_1ED9 alone.
         coverage: call(0xDE_1E4B, &[0xE8, 0x10, 0x21, 0x39, 0x04]),
+        // +0x188 returns the last mesh index and writes two aligned float4s.
+        mesh_bands: function(0x557_9CE0, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20]),
+        // The view selector independently computes the first and last eligible levels.
+        near_level: call(0x6_E11D, &[0xE8, 0xCE, 0x6A, 0x53, 0x03]),
+        far_level: call(0x6_E14F, &[0xE8, 0x9C, 0x6A, 0x53, 0x03]),
+        // Final type request, just before resetting the auxiliary vote.
+        texture_reset: call(0xC7_0397, &[0xE8, 0x74, 0x2C, 0x8A, 0x04]),
+        // The frame-state walk publishes the child coverage bit here.
+        child_mark: call(0x4E6_9E11, &[0xE8, 0x5A, 0x00, 0x00, 0x00]),
+        // Per-view masks, between activation and submission in both layouts.
+        tree_view: call(0x4F2_C80B, &[0xE8, 0x40, 0xA7, 0x16, 0xFB]),
     }),
     index_lookup: Some(function(0x4_7DC0, &[0x56, 0x83, 0x79, 0x1C, 0x00])),
     release_dependencies: Some(function(0x4E5_3AD0, &[

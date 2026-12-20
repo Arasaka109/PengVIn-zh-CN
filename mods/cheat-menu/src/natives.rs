@@ -3,7 +3,7 @@
 use pengvin_mod::hooks::Natives;
 
 use crate::state::WEATHERS;
-use crate::vehicles::{Vehicle, VehicleCategory};
+use crate::vehicles::Vehicle;
 
 pub type Ped = [u64; 2];
 
@@ -241,14 +241,16 @@ impl NativeWorld {
         if ![x, y, z, heading].iter().all(|v| v.is_finite()) {
             return Err("Vehicle spawn point unavailable".into());
         }
-        let distance = match vehicle.category {
-            VehicleCategory::Helicopters | VehicleCategory::Planes => 15.0,
-            VehicleCategory::Boats => 8.0,
-            _ => 6.0,
+        let distance = if vehicle.is_aircraft() {
+            15.0
+        } else if vehicle.is_boat() {
+            8.0
+        } else {
+            6.0
         };
         let (sin, cos) = heading.sin_cos();
         let mut at = [x - sin * distance, y + cos * distance, z];
-        if vehicle.category == VehicleCategory::Boats {
+        if vehicle.is_boat() {
             let mut water = f32::NAN;
             let xy = u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32);
             let ok = self

@@ -101,7 +101,7 @@ enum Ptr {
     Push(usize),
     Globals(u64),
     Zero,
-    Sink,
+    Output { ty: u32, builtin: Option<u32>, index: Option<usize> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,11 +132,13 @@ pub(in crate::spirv) fn run_workgroup(
 }
 
 pub(super) struct Module<'a> {
+    rounded_reciprocal: bool,
     body: Vec<(u32, &'a [u32])>,
     types: Ids<Ty>,
     consts: Ids<Vec<Value>>,
     ty_of: Ids<u32>,
     builtins: HashMap<u32, u32>,
+    member_builtins: HashMap<(u32, usize), u32>,
     globals: Vec<(u32, u32, Option<u32>)>,
     glsl: Option<u32>,
     alu: Option<u32>,
@@ -204,6 +206,7 @@ pub(super) fn prepare(words: &[u32]) -> Module<'_> {
     let mut consts: Ids<Vec<Value>> = Ids::new(words[3]);
     let mut ty_of = Ids::new(words[3]);
     let mut builtins: HashMap<u32, u32> = HashMap::new();
+    let mut member_builtins = HashMap::new();
     let mut globals: Vec<(u32, u32, Option<u32>)> = Vec::new();
     let mut glsl = None;
     let mut alu = None;
@@ -235,6 +238,9 @@ pub(super) fn prepare(words: &[u32]) -> Module<'_> {
             }
             OP_DECORATE if a.len() >= 3 && a[1] == DEC_BUILTIN => {
                 builtins.insert(a[0], a[2]);
+            }
+            OP_MEMBER_DECORATE if a[2] == DEC_BUILTIN => {
+                member_builtins.insert((a[0], a[1] as usize), a[3]);
             }
             OP_TYPE_BOOL => {
                 types.insert(a[0], Ty::Bool);
@@ -311,11 +317,13 @@ pub(super) fn prepare(words: &[u32]) -> Module<'_> {
     let entry_pc = starts[&entry.expect("an entry point")];
 
     Module {
+        rounded_reciprocal: false,
         body,
         types,
         consts,
         ty_of,
         builtins,
+        member_builtins,
         globals,
         glsl,
         alu,
@@ -331,6 +339,8 @@ pub(super) fn prepare(words: &[u32]) -> Module<'_> {
 
 #[derive(Default)]
 pub(super) struct Trace {
+    pub(super) mesh_outputs: Vec<[u32; 2]>,
+    pub(super) mesh_stores: HashMap<u32, Vec<(usize, usize, Vec<u32>)>>,
     pub(super) loads: Vec<(u64, u64)>,
     pub(super) undefined: BTreeSet<u64>,
     stores: HashMap<u64, usize>,
@@ -347,6 +357,13 @@ pub(super) fn lane_zero(words: &[u32], push: &[u32], space: u64, mem: &mut HashM
     run(&prepare(words), None, push, space, mem)
 }
 
+/// Model one legal rounding for tests with numerical tolerances.
+pub(super) fn rounded_lane_zero(words: &[u32], push: &[u32], mem: &mut HashMap<u64, u32>) -> Trace {
+    let mut module = prepare(words);
+    module.rounded_reciprocal = true;
+    run(&module, None, push, 0, mem)
+}
+
 /// [`run_workgroup`] of a module prepared once.
 pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap<u64, u32>) -> HashMap<u64, usize> {
     let trace = run(module, Some(invocations), &[], 0, mem);
@@ -354,7 +371,7 @@ pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap
     trace.stores
 }
 
-fn run(module: &Module<'_>, group: Option<usize>, push: &[u32], space: u64, mem: &mut HashMap<u64, u32>) -> Trace {
+pub(super) fn run(module: &Module<'_>, group: Option<usize>, push: &[u32], space: u64, mem: &mut HashMap<u64, u32>) -> Trace {
     let portable = group.is_none();
     let invocations = group.unwrap_or(1);
     let Module { body, types, consts, globals, builtins, entry_pc, .. } = module;
@@ -385,7 +402,7 @@ fn run(module: &Module<'_>, group: Option<usize>, push: &[u32], space: u64, mem:
                 SC_INPUT => Ptr::Input { builtin: builtins.get(&id).copied(), at: 0 },
                 SC_PUSH_CONSTANT => Ptr::Push(0),
                 SC_UNIFORM => Ptr::Globals(0),
-                SC_OUTPUT => Ptr::Sink,
+                SC_OUTPUT => Ptr::Output { ty: pointee, builtin: builtins.get(&id).copied(), index: None },
                 _ => Ptr::Zero,
             };
             lane.ptrs.insert(id, ptr);
@@ -629,7 +646,15 @@ impl Lane {
                 self.cur = a[0];
                 return;
             }
-            OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_MEMORY_BARRIER | OP_SET_MESH_OUTPUTS_EXT => return,
+            OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_MEMORY_BARRIER => return,
+            OP_SET_MESH_OUTPUTS_EXT => {
+                trace.mesh_outputs.push([a[0], a[1]].map(|arg| {
+                    let count = s(&arg);
+                    assert!(!count.undefined());
+                    count.bits as u32
+                }));
+                return;
+            }
             OP_VARIABLE => {
                 let Ty::Pointer(_, ty) = types[&a[0]] else { panic!("variable of no pointer type") };
                 let init = a.get(3).map_or_else(|| vec![def(0); count(types, ty)], |id| v(id).to_vec());
@@ -657,6 +682,14 @@ impl Lane {
                             assert!(i == 0 && matches!(types[&ty], Ty::Struct));
                             let Ty::Pointer(_, ty) = types[&a[0]] else { panic!("not a pointer") };
                             Ptr::Phys { addr, ty }
+                        }
+                        Ptr::Output { ty, builtin, index: None } => {
+                            let Ty::Array(elem, _) = types[&ty] else { continue };
+                            Ptr::Output { ty: elem, builtin, index: Some(i) }
+                        }
+                        Ptr::Output { ty, index, .. } => {
+                            let builtin = module.member_builtins.get(&(ty, i)).copied();
+                            Ptr::Output { ty, builtin, index }
                         }
                         Ptr::Push(at) => Ptr::Push(at + i),
                         Ptr::Globals(_) => Ptr::Globals(i as u64),
@@ -693,7 +726,7 @@ impl Lane {
                     Ptr::Push(at) => (0..n).map(|k| def(u64::from(push.get(at + k).copied().unwrap_or(0)))).collect(),
                     Ptr::Globals(member) => vec![def(if member == 1 { *space } else { 0 }); n],
                     Ptr::Input { builtin, at } => (0..n).map(|k| def(builtin_value(builtin, id, at + k))).collect(),
-                    Ptr::Sink | Ptr::Zero => vec![def(0); n],
+                    Ptr::Output { .. } | Ptr::Zero => vec![def(0); n],
                 }
             }
             OP_STORE => {
@@ -722,7 +755,14 @@ impl Lane {
                             }
                         }
                     }
-                    Ptr::Sink => {}
+                    Ptr::Output { builtin: Some(b), index: Some(i), .. } => {
+                        let words = value.iter().map(|x| {
+                            assert!(!x.undefined());
+                            x.bits as u32
+                        }).collect();
+                        trace.mesh_stores.entry(b).or_default().push((id, i, words));
+                    }
+                    Ptr::Output { .. } => {}
                     other => panic!("store through {other:?}"),
                 }
                 return;
@@ -1080,7 +1120,9 @@ impl Lane {
                         // Vulkan bounds `OpFDiv` to 2.5 ULP, not to the rounded quotient:
                         // hosts may multiply by a rounded reciprocal. The bits are the
                         // reciprocal multiply's, for a report, and the host may give others.
-                        (Some(p), Some(q)) if op == OP_F_DIV => Value::new(u64::from((p * (1.0 / q)).to_bits()), true),
+                        (Some(p), Some(q)) if op == OP_F_DIV => {
+                            f32_out(p * (1.0 / q)).taint(!module.rounded_reciprocal || pl.undefined() || ql.undefined())
+                        }
                         (Some(p), Some(q)) => {
                             let out = f32_out(match op {
                                 OP_F_ADD => p + q,
@@ -1250,6 +1292,7 @@ impl Lane {
                     GLSL_F_ABS => {
                         per(&|x| (!portable || !f(x[0]).is_nan()).then(|| u64::from(f(x[0]).abs().to_bits())))
                     }
+                    GLSL_SQRT => per(&|x| fb(f(x[0]).sqrt())),
                     GLSL_FLOOR => per(&|x| fb(f(x[0]).floor())),
                     GLSL_CEIL => per(&|x| fb(f(x[0]).ceil())),
                     GLSL_FRACT => per(&|x| fb(f(x[0]) - f(x[0]).floor())),

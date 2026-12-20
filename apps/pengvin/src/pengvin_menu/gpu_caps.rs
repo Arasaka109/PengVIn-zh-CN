@@ -61,7 +61,11 @@ fn query_primary_gpu() -> (String, MenuFacts, Card) {
 
 pub fn models() -> &'static [Active] {
     static INSTALLED: OnceLock<Vec<Active>> = OnceLock::new();
-    INSTALLED.get_or_init(|| crate::setup::dlss_models(crate::settings::get()))
+    INSTALLED.get_or_init(|| {
+        // Creating the Vulkan device here would miss FidelityFX's FP8 request for d4r.
+        let native = pengvin_gpu::settings::settings().ngx.is_some();
+        crate::setup::dlss_models(crate::settings::get(), native)
+    })
 }
 
 fn probe() -> GpuCaps {
@@ -74,10 +78,10 @@ fn probe() -> GpuCaps {
         let mut parts = v.split('.').map(str::parse::<u32>);
         Some([parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?])
     });
-    let dlss_verdict = if settings.dlss_files().requested().all(|p| models.contains(&p)) {
+    let dlss_verdict = if settings.dlss_files(false).requested().all(|p| models.contains(&p)) {
         Verdict::ok()
     } else {
-        Verdict::no("Install the selected DLSS models in the DLL Manager.")
+        Verdict::no("Install the selected DLSS models in Graphics Components.")
     };
 
     let fsr3_verdict = Verdict::ok();
@@ -101,7 +105,7 @@ fn probe() -> GpuCaps {
 
     let xess = if fidelityfx::switching() { fidelityfx::xess::available() } else { settings.verified_xess() };
     let xess_verdict = match menu.dp4a {
-        _ if !xess => Verdict::no("Install Intel XeSS in the DLL Manager."),
+        _ if !xess => Verdict::no("Install Intel XeSS in Graphics Components."),
         Dp4a::RadeonBeforeRdna2 => Verdict::no("Intel XeSS requires DP4a (AMD RDNA 2 or newer)."),
         Dp4a::GeforceBeforeGtx10 => Verdict::no("Intel XeSS requires DP4a (NVIDIA GTX 10-series or newer)."),
         // Intel XeSS works across AMD RDNA2+, NVIDIA GTX 10+/RTX, and Intel Arc (XMX / DP4a)

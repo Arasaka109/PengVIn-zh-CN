@@ -202,7 +202,7 @@ pub fn run_backend(
         UpscalerSpec::Dlss(preset) => {
             let folder = dlss_folder.ok_or_else(|| String::from("DLSS folder not configured"))?;
             let files = dlss::Files::new(folder, preset, Reconstruction::Off);
-            Some(dlss::Upscaler::new(&files, header.upscaler_flags, [rw, rh], [ow, oh])?)
+            Some(dlss::Upscaler::new(&files, None, header.upscaler_flags, [rw, rh], [ow, oh])?)
         }
     };
     let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
@@ -256,6 +256,7 @@ pub fn run_backend(
                     transparency: None,
                     output: Image { image: output_img.image, description: make_desc(header.output_format, [ow, oh], FFX_USAGE_UAV) },
                     inputs: None,
+                    destination: None,
                     output_view: output_img.view,
                 };
                 let dlss_frame = dlss::Frame {

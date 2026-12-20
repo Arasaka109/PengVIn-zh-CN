@@ -5,6 +5,7 @@ use std::process::Command;
 use pengvin_gpu::external::dlss::{Active, ENGINE, Files, LEGACY, engine_path};
 use pengvin_gpu::vk::dlssg::{self, NVML};
 use pengvin_gpu::vk::host::MenuFacts;
+use pengvin_gpu::vk::ngx;
 
 use super::sdk::{Download, fetch, verified};
 use super::tool::{self, tool};
@@ -18,6 +19,10 @@ const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
 const NVXRT: &str = "https://codeload.github.com/HoppCX/dlssg-amd/tar.gz/784abb8c43f1d0086690fdb0406feb8958f9b88e";
 const SDK: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689";
+const SR: &str = "libnvidia-ngx-dlss.so";
+const SR_HASH: &str = "30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6";
+const RR: &str = "libnvidia-ngx-dlssd.so";
+const RR_HASH: &str = "a5d59de18841f15779039dda567a15dd723ba737915f489271fdb5f109fbfb96";
 const FG: &str = "libnvidia-ngx-dlssg.so";
 const FG_HASH: &str = "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7";
 const SHIM: &str = include_str!("../../../../crates/pengvin-nvml/src/lib.rs");
@@ -146,16 +151,38 @@ fn engine(dir: &Path, preset: Active) -> bool {
         || (matches!(preset, Active::M | Active::L) && binary(&dir.join(LEGACY)))
 }
 
-pub(super) fn installed_models(dir: &Path) -> Vec<Active> {
-    if !receipt_matches(dir) {
-        return Vec::new();
+pub(super) fn installed_models(files: &Files) -> Vec<Active> {
+    let dir = files.folder();
+    let native = native_ready(files, verified);
+    let valid = receipt_matches(dir);
+    Active::ALL.into_iter().rev().filter(|&p| {
+        native.as_ref().is_some_and(|libs| files.native_hint(p).is_some() && (!p.ray() || libs.reconstruction))
+            || (valid && engine(dir, p) && models(dir, p))
+    }).collect()
+}
+
+pub(super) fn native_ready(
+    files: &Files,
+    verified: impl Fn(&Path, &str) -> bool,
+) -> Option<ngx::Libraries> {
+    if !files.native || !verified(&files.folder().join(SR), SR_HASH) {
+        return None;
     }
-    Active::ALL.into_iter().rev().filter(|&p| engine(dir, p) && models(dir, p)).collect()
+    let reconstruction = verified(&files.folder().join(RR), RR_HASH);
+    if !reconstruction && files.native_reconstruction().is_some() {
+        return None;
+    }
+    Some(ngx::Libraries { folder: files.folder().to_owned(), reconstruction })
 }
 
 pub fn dlss_ready(files: &Files) -> bool {
+    if files.native && native_ready(files, verified).is_none() {
+        return false;
+    }
     let dir = files.folder();
-    files.requested().all(|p| engine(dir, p) && models(dir, p)) && receipt_matches(dir)
+    files.requested().all(|p| {
+        files.native_hint(p).is_some() || (engine(dir, p) && models(dir, p) && receipt_matches(dir))
+    })
 }
 
 pub fn cache(dir: &Path) -> PathBuf {
@@ -701,9 +728,25 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
         reporter.note("DLSS is up to date.");
         return Ok(());
     }
-    tool::require("DLSS", BUILD)?;
     let dir = files.folder();
-    let needed: Vec<_> = files.requested().filter(|&p| !models(dir, p)).collect();
+    if files.native && native_ready(files, verified).is_none() {
+        reporter.installing("Downloading DLSS…");
+        fs::create_dir_all(dir).at(dir.display())?;
+        let temp = tempfile::tempdir_in(dir).at(dir.display())?;
+        for file in native_downloads(files) {
+            if verified(&dir.join(&file.name), file.sha256) {
+                continue;
+            }
+            let path = temp.path().join(&file.name);
+            fetch(&file.url, file.sha256, &path, reporter)?;
+            fs::rename(&path, dir.join(&file.name)).at(path.display())?;
+        }
+        if dlss_ready(files) {
+            return Ok(());
+        }
+    }
+    tool::require("DLSS", BUILD)?;
+    let needed: Vec<_> = files.requested().filter(|&p| files.native_hint(p).is_none() && !models(dir, p)).collect();
     if !needed.is_empty() {
         requirements(needed.iter().any(|p| !p.ray()))?;
     }
@@ -739,18 +782,34 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     publish(&stage, dir)
 }
 
+fn sdk_license() -> Download {
+    Download {
+        name: "LICENSE.txt".to_owned(),
+        url: format!("{SDK}/LICENSE.txt"),
+        sha256: "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0",
+    }
+}
+
+fn sdk_library(name: &str, sha256: &'static str) -> Download {
+    Download {
+        name: name.to_owned(),
+        url: format!("{SDK}/lib/Linux_x86_64/rel/{name}.310.9.16"),
+        sha256,
+    }
+}
+
+pub fn native_downloads(files: &Files) -> Vec<Download> {
+    let mut downloads = vec![sdk_license(), sdk_library(SR, SR_HASH)];
+    if files.native_reconstruction().is_some() {
+        downloads.push(sdk_library(RR, RR_HASH));
+    }
+    downloads
+}
+
 pub fn dlssg_downloads() -> [Download; 3] {
     [
-        Download {
-            name: "LICENSE.txt".to_owned(),
-            url: format!("{SDK}/LICENSE.txt"),
-            sha256: "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0",
-        },
-        Download {
-            name: FG.to_owned(),
-            url: format!("{SDK}/lib/Linux_x86_64/rel/{FG}.310.9.16"),
-            sha256: FG_HASH,
-        },
+        sdk_license(),
+        sdk_library(FG, FG_HASH),
         Download {
             name: "dlssg-amd.tar.gz".to_owned(),
             url: NVXRT.to_owned(),
@@ -871,6 +930,35 @@ mod tests {
             boot,
             memory,
         }
+    }
+
+    #[test]
+    fn native_ray_reconstruction_requires_both_libraries_for_sr_fallback() {
+        use pengvin_gpu::external::dlss::{Files, Preset, Reconstruction};
+        use std::path::Path;
+
+        let mut files = Files::new(Path::new("dlss"), Preset::M, Reconstruction::Off);
+        files.native = true;
+        let sr = super::native_downloads(&files);
+        let sr_only = |path: &Path, sha: &str| sr.iter().any(|d| path.ends_with(&d.name) && d.sha256 == sha);
+        assert!(!super::native_ready(&files, sr_only).unwrap().reconstruction);
+
+        files.reconstruction = Reconstruction::A;
+        assert!(!files.native_only());
+        assert!(!super::native_downloads(&files).iter().any(|d| d.name == super::RR));
+        assert!(super::native_ready(&files, sr_only).is_some());
+
+        files.reconstruction = Reconstruction::F;
+        assert!(files.native_only());
+        assert!(super::native_ready(&files, sr_only).is_none());
+        let rr_only = |path: &Path, _: &str| path.ends_with("libnvidia-ngx-dlssd.so");
+        assert!(super::native_ready(&files, rr_only).is_none());
+        let both = super::native_downloads(&files);
+        let saved = |path: &Path, sha: &str| both.iter().any(|d| path.ends_with(&d.name) && d.sha256 == sha);
+        assert!(super::native_ready(&files, saved).unwrap().reconstruction);
+
+        files.reconstruction = Reconstruction::Off;
+        assert!(super::native_ready(&files, saved).unwrap().reconstruction);
     }
 
     #[test]

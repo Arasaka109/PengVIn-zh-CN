@@ -690,7 +690,7 @@ struct Batch {
     dropped: Vec<u64>,
     counts: Counts,
     landed: Vec<u64>,
-    alias_patches: Vec<Shadow>,
+    alias_patches: Vec<(u64, Shadow)>,
 }
 
 /// A page to send, how, and the pool bytes it showed when planned.
@@ -2830,13 +2830,14 @@ impl Pages {
             ) {
                 for (_, alias) in self.shadows.holders(shows.0, shows.1, shows.1 + PAGE) {
                     if alias != page && out.title.piece_of(alias) == Some(piece) {
-                        out.batch.alias_patches.push(Shadow {
+                        let patch = Shadow {
                             page: alias,
                             shows,
                             segments: segments.end - send.len()..segments.end,
                             slot: None,
                             nonzero: false,
-                        });
+                        };
+                        out.batch.alias_patches.push((page, patch));
                     }
                 }
             }
@@ -2919,6 +2920,33 @@ impl Pages {
                 self.shadows.insert_zero(page, shows);
             }
         }
+        // A combined patch skips the alias loop that clears owed ranges.
+        if self.owed.0.is_empty() {
+            batch.alias_patches.retain(|(source, patch)| {
+                let find = |page| batch.shadows.binary_search_by_key(&page, |s| s.page);
+                let (Ok(a), Ok(b)) = (find(*source), find(patch.page)) else {
+                    return true;
+                };
+                let first = &batch.shadows[a];
+                let other = &batch.shadows[b];
+                if first.segments != patch.segments
+                    || other.segments != patch.segments
+                    || other.shows != patch.shows
+                    || !self.shadows.patch_pair(
+                        (first.page, first.slot),
+                        (other.page, other.slot),
+                        patch.shows,
+                        &batch.segments[patch.segments.clone()],
+                        staged,
+                    )
+                {
+                    return true;
+                }
+                batch.shadows[a].segments = 0..0;
+                batch.shadows[b].segments = 0..0;
+                false
+            });
+        }
         const PAR_MIN_PATCHES: usize = 32;
         let wide = batch.shadows.len() >= PAR_MIN_PATCHES;
         patch_exclusive.clear();
@@ -2927,6 +2955,9 @@ impl Pages {
         for shadow in batch.shadows.drain(..) {
             if had_whole {
                 self.whole.remove(shadow.page);
+            }
+            if shadow.segments.is_empty() {
+                continue;
             }
             let segs = &batch.segments[shadow.segments.clone()];
             if wide
@@ -2964,7 +2995,7 @@ impl Pages {
             // pairwise disjoint, and `staged` is immutable and non-overlapping.
             unsafe { parallel::run_patch_batch(patch_jobs) };
         }
-        for patch in batch.alias_patches.drain(..) {
+        for (_, patch) in batch.alias_patches.drain(..) {
             if self.shadows.shows(patch.page) != Some(patch.shows) {
                 continue;
             }

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use pengvin_gpu::settings::Card;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
 use crate::settings::{Family, Settings, Vulkan};
@@ -46,7 +48,65 @@ pub struct Driver {
     pub reason: String,
 }
 
+struct Ngx {
+    driver: u32,
+    core: bool,
+    cards: Vec<(u32, bool)>,
+}
+
+impl Ngx {
+    fn probe(gpus: &[Gpu]) -> Self {
+        let driver = std::fs::read_to_string("/sys/module/nvidia/version").ok()
+            .and_then(|v| v.split('.').next()?.parse().ok()).unwrap_or_default();
+        let cards = gpus.iter().filter(|gpu| gpu.vendor == NVIDIA).filter_map(|gpu| {
+            let device = gpu.device_id()?;
+            let info = Path::new("/proc/driver/nvidia/gpus").join(gpu.sysfs.file_name()?).join("information");
+            let rtx = std::fs::read_to_string(info).is_ok_and(|text| {
+                text.lines().any(|line| line.starts_with("Model:") && line.contains("RTX"))
+            });
+            Some((device, rtx))
+        }).collect();
+        Self { driver, core: pengvin_gpu::vk::ngx::core_available(), cards }
+    }
+
+    fn supports(&self, wanted: Option<Card>) -> bool {
+        // SR 310.9.16 requires driver 470.0. Without a pin, any visible NVIDIA card may be selected.
+        self.core && self.driver >= 470 && match wanted {
+            Some(card) => card.vendor == NVIDIA && self.cards.contains(&(card.device, true)),
+            None => !self.cards.is_empty() && self.cards.iter().all(|&(_, rtx)| rtx),
+        }
+    }
+}
+
 impl Driver {
+    pub fn is_proprietary_nvidia(&self, settings: &Settings) -> bool {
+        if settings.driver.gpu.is_some_and(|card| card.vendor != NVIDIA) {
+            return false;
+        }
+        let nvidia = |path: &Path| icd_library(path).is_some_and(|lib| lib.ends_with("libGLX_nvidia.so.0"));
+        let all_nvidia = |paths: &str| !paths.is_empty() && std::env::split_paths(paths).all(|path| nvidia(&path));
+        let override_paths = |name: &str| settings.driver.env.iter().find_map(|(key, value)| (key.as_str() == name).then_some(value));
+        if override_paths("VK_ADD_DRIVER_FILES").is_some_and(|paths| !all_nvidia(paths)) {
+            return false;
+        }
+        // The launcher sets VK_DRIVER_FILES from the chosen ICD before applying driver.env.
+        if let Some(paths) = override_paths("VK_DRIVER_FILES") {
+            return all_nvidia(paths);
+        }
+        if let Some(path) = &self.icd {
+            return nvidia(path);
+        }
+        override_paths("VK_ICD_FILENAMES").is_some_and(|paths| all_nvidia(paths))
+    }
+
+    pub fn dlss_files(&self, settings: &Settings, gpus: &[Gpu]) -> pengvin_gpu::external::dlss::Files {
+        static NGX: OnceLock<Ngx> = OnceLock::new();
+        let native = self.family == Family::Nvidia && !settings.driver.overrides_icd()
+            && self.is_proprietary_nvidia(settings)
+            && NGX.get_or_init(|| Ngx::probe(gpus)).supports(settings.driver.gpu);
+        settings.dlss_files(native)
+    }
+
     pub fn supports_ray_regeneration(&self, gpus: &[Gpu]) -> bool {
         self.family == Family::Radv && gpus.iter().any(rdna4)
     }
@@ -151,6 +211,9 @@ impl Driver {
                 set("__GL_SHADER_DISK_CACHE_SIZE", "12884901887".to_owned());
             }
         }
+        for (key, value) in &settings.driver.env {
+            set(key.as_str(), value.clone());
+        }
         env
     }
 
@@ -186,12 +249,16 @@ impl Driver {
     }
 }
 
-fn library_of(manifest: &Path) -> Option<PathBuf> {
+fn icd_library(manifest: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(manifest).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let library = Path::new(json.get("ICD")?.get("library_path")?.as_str()?);
+    Some(PathBuf::from(json.get("ICD")?.get("library_path")?.as_str()?))
+}
+
+fn library_of(manifest: &Path) -> Option<PathBuf> {
+    let library = icd_library(manifest)?;
     if library.is_absolute() {
-        Some(library.to_path_buf())
+        Some(library)
     } else if library.components().count() > 1 {
         Some(manifest.parent()?.join(library))
     } else {
@@ -221,4 +288,26 @@ pub fn mangohud_layer() -> bool {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             name.contains("mangohud") && name.ends_with(".json")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_dlss_requires_a_supported_driver_core_and_selected_rtx() {
+        let rtx = Card { vendor: NVIDIA, device: 0x2684 };
+        let gtx = Card { vendor: NVIDIA, device: 0x1f82 };
+        let mut ngx = Ngx { driver: 470, core: true, cards: vec![(rtx.device, true)] };
+        assert!(ngx.supports(None));
+        ngx.cards.push((gtx.device, false));
+        assert!(!ngx.supports(None));
+        assert!(!ngx.supports(Some(gtx)));
+        assert!(ngx.supports(Some(rtx)));
+        ngx.core = false;
+        assert!(!ngx.supports(Some(rtx)));
+        ngx.core = true;
+        ngx.driver = 469;
+        assert!(!ngx.supports(Some(rtx)));
+    }
 }

@@ -4,6 +4,13 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use super::{PAGE, Segment};
 
+fn apply(bytes: &mut [u8], segments: &[Segment], staged: &[u8]) {
+    for &(start, end, from) in segments {
+        let len = (end - start) as usize;
+        bytes[start as usize..end as usize].copy_from_slice(&staged[from..from + len]);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FxHasher(u64);
 
@@ -444,6 +451,44 @@ impl Shadows {
         held.holders == 1 && (held.pool, held.offset) == shows
     }
 
+    pub(super) fn patch_pair(
+        &mut self,
+        (first, first_slot): (u64, Option<u32>),
+        (other, other_slot): (u64, Option<u32>),
+        shows: (u64, u64),
+        segments: &[Segment],
+        staged: &[u8],
+    ) -> bool {
+        let Some(slot) = first_slot.or_else(|| self.slot(first)) else {
+            return false;
+        };
+        if slot == ZERO || other_slot.or_else(|| self.slot(other)) != Some(slot) {
+            return false;
+        }
+        let held = self.slots[slot as usize];
+        let (block, k) = place(shows.0, shows.1);
+        if held.holders != 2
+            || (held.pool, held.offset) != shows
+            || self.shows(first) != Some(shows)
+            || self.shows(other) != Some(shows)
+            || self
+                .blocks
+                .get(&block)
+                .is_none_or(|meta| meta.made[k] != slot)
+        {
+            return false;
+        }
+        // Keep possible zero-page folding on the regular path.
+        if segments
+            .iter()
+            .all(|&(a, b, from)| zero(&staged[from..from + (b - a) as usize]))
+        {
+            return false;
+        }
+        apply(self.bytes_mut(slot), segments, staged);
+        true
+    }
+
     pub fn patch_known(
         &mut self,
         page: u64,
@@ -456,19 +501,13 @@ impl Shadows {
             self.insert(page, shows, &staged[from..from + PAGE as usize]);
             return;
         }
-        let apply = |bytes: &mut [u8]| {
-            for &(start, end, from) in segments {
-                let len = (end - start) as usize;
-                bytes[start as usize..end as usize].copy_from_slice(&staged[from..from + len]);
-            }
-        };
         let was = slot_hint.or_else(|| self.slot(page));
         let (block, k) = place(shows.0, shows.1);
         if let Some(slot) = was
             && self.exclusive(slot, shows)
             && self.blocks.get(&block).is_some_and(|meta| meta.made[k] == slot)
         {
-            apply(self.bytes_mut(slot));
+            apply(self.bytes_mut(slot), segments, staged);
             if zero(self.bytes(slot)) {
                 self.insert_zero(page, shows);
             }
@@ -481,7 +520,7 @@ impl Shadows {
         if let Some(slot) = was.filter(|&slot| slot != ZERO) {
             bytes.copy_from_slice(self.bytes(slot));
         }
-        apply(&mut bytes);
+        apply(&mut bytes, segments, staged);
         self.insert(page, shows, &bytes);
     }
 
@@ -801,6 +840,38 @@ mod tests {
         shadows.insert(B, (1, 0), &page(7));
         assert_eq!((shadows.len(), shadows.held()), (2, PAGE));
         assert_eq!(shadows.get(A), shadows.get(B));
+    }
+
+    #[test]
+    fn a_pair_patches_only_its_current_shared_copy_in_place() {
+        let mut shadows = Shadows::default();
+        let shows = (1, 0);
+        let mut bytes = page(7);
+        let segments = &[(4, 6, 0), (12, 14, 2)];
+        let patch = |shadows: &mut Shadows, other, staged: &[u8]| {
+            shadows.patch_pair((A, None), (other, None), shows, segments, staged)
+        };
+        shadows.insert(C, shows, &page(9));
+        shadows.insert(A, shows, &bytes);
+        shadows.insert(B, shows, &bytes);
+        assert!(!patch(&mut shadows, C, &[3; 4]), "different slots");
+        shadows.insert(C, shows, &bytes);
+        assert!(!patch(&mut shadows, B, &[3; 4]), "third holder");
+        assert_eq!(shadows.get(C), Some(bytes.as_slice()));
+
+        shadows.remove(C);
+        assert!(!patch(&mut shadows, B, &[0; 4]), "possible zero page");
+        assert_eq!(shadows.get(A), Some(bytes.as_slice()));
+        assert!(patch(&mut shadows, B, &[0, 0, 3, 4]));
+        bytes[4..6].fill(0);
+        bytes[12..14].copy_from_slice(&[3, 4]);
+        assert_eq!(shadows.get(A), Some(bytes.as_slice()));
+        assert_eq!(shadows.get(B), Some(bytes.as_slice()));
+        assert_eq!(shadows.held(), PAGE);
+
+        shadows.insert(C, shows, &page(9));
+        assert!(!patch(&mut shadows, B, &[5; 4]), "newer copy at C");
+        assert_eq!(shadows.get(A), Some(bytes.as_slice()));
     }
 
     #[test]

@@ -702,13 +702,33 @@ pub(crate) fn mesh_plan<'a>(
     Some(MeshPlan { group, exports, counts })
 }
 
+pub(super) struct PairedMesh {
+    pub compare: usize,
+    pub indices: [Operand; 3],
+}
+
+// Splitting at barriers breaks up both sides of the exchange. Keep its proof
+// and the guest compare offset, then borrow the unchanged exports after splitting.
+pub(super) fn paired_mesh(cfg: &Cfg, opts: &ShaderOptions) -> Option<PairedMesh> {
+    if !opts.target.nvidia_shapes || !opts.target.uniform_mesh_outputs
+        || opts.target.mesh_via_compute || opts.probe.is_some() || opts.ngg_es_verts == 0
+    {
+        return None;
+    }
+    let Region::Seq(items) = cfg.structure().ok()? else { return None };
+    let plan = mesh_plan(cfg, &items, opts)?;
+    let super::exact::Counts::Exact(indices) = plan.counts? else { return None };
+    let [.., Region::If { header, .. }, _, _, _] = items.as_slice() else { return None };
+    Some(PairedMesh { compare: cfg.blocks[*header].insts.last()?.offset, indices })
+}
+
 pub(crate) struct ExportGuard<'a> {
     pub count: Operand,
     pub lane: Operand,
     pub body: &'a [Instruction],
 }
 
-fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]> {
+pub(super) fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]> {
     let [.., vertices, primitives, Region::End(end)] = seq else {
         return None;
     };

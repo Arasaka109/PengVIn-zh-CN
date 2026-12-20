@@ -3168,16 +3168,21 @@ pub(crate) fn zero_view(desc: &ResourceDesc, key: ImageViewKey) -> Option<VkImag
     Some(view)
 }
 
+fn twin_source(store: &Store, va: u64, image: VkImage) -> Option<&TrackedTexture> {
+    let entry = store.at.get(&va)?.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image))?;
+    entry.touch_audit(crate::frame::current());
+    Some(entry)
+}
+
+pub(crate) fn depth_twin(va: u64, image: VkImage) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
+    twin_source(&read_store(), va, image)?.twin.clone()
+}
+
 pub(crate) fn twins(va: u64, image: VkImage) -> (Option<NativeImageHandle>, Option<NativeImageHandle>, bool) {
     let store = read_store();
-    let Some(entry) = store
-        .at
-        .get(&va)
-        .and_then(|ids| ids.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image)))
-    else {
+    let Some(entry) = twin_source(&store, va, image) else {
         return (None, None, false);
     };
-    entry.touch_audit(crate::frame::current());
     (entry.twin.as_ref().map(|(h, _)| *h), entry.stencil_twin.as_ref().map(|(h, _)| *h), entry.shared_shadow)
 }
 

@@ -170,6 +170,8 @@ export global App {
     callback welcome-pick-console(int);
     callback welcome-finish();
     in-out property <bool> setup-open;
+    // The warning shown before Load ray tracing is turned off.
+    in-out property <bool> rt-warning-open;
     in property <string> fluxer-url: "https://fluxer.gg/eP3RLDyP";
     in-out property <bool> fluxer-open;
     callback open-checks();
@@ -219,6 +221,8 @@ export global App {
     in property <[Place]> places;
     in property <[Override]> overrides;
     in property <[StepItem]> steps;
+    // How many of `steps` are installed and current.
+    in property <int> steps-installed;
     // What a job printed, a line per text line.
     in property <string> output;
     // Changes when output starts over for a new job, rather than growing.
@@ -369,6 +373,12 @@ export global App {
     callback restart();
     callback set-update-notice(bool);
     callback set-unstable-updates(bool);
+    // Where updates come from: host Radicle, GitHub, GitLab or custom; fetch with git, gh or a command.
+    in property <int> update-host;
+    in property <string> update-address;
+    in property <int> update-fetch;
+    in property <string> update-command;
+    callback set-update-source(int, string, int, string);
     callback refresh();
     callback open(string);
     callback choose-game();
@@ -408,6 +418,8 @@ export global App {
     callback filter-log(int);
     callback search-log(string);
     callback set-theme(Theme);
+    callback set-snow(bool);
+    callback set-christmas-splash(bool);
     callback open-run-log();
     callback edit-setting(string);
 }
@@ -502,7 +514,8 @@ component QuickSettingsPicker inherits Pressable {
         TouchArea { clicked => { root.leave(); } }
         MenuCard {
             width: 316px; height: self.preferred-height;
-            x: root.absolute-position.x + (root.width - self.width) / 2; y: root.absolute-position.y + root.height + Ink.space-2;
+            // On whole pixels: its fade draws it on a layer that snaps to them, so it would shift a hair as it ends.
+            x: round((root.absolute-position.x + (root.width - self.width) / 2) / 1px) * 1px; y: round((root.absolute-position.y + root.height + Ink.space-2) / 1px) * 1px;
             grow-x: self.width / 2; grow-y: 0px; leaving: root.leaving;
             TouchArea {}
             VerticalLayout {
@@ -589,7 +602,8 @@ component ProfileSwitcher inherits Pressable {
         TouchArea { clicked => { root.leave(); } }
         MenuCard {
             width: 280px; height: self.preferred-height;
-            x: root.absolute-position.x; y: root.absolute-position.y + root.height + Ink.space-2;
+            // On whole pixels: its fade draws it on a layer that snaps to them, so it would shift a hair as it ends.
+            x: round(root.absolute-position.x / 1px) * 1px; y: round((root.absolute-position.y + root.height + Ink.space-2) / 1px) * 1px;
             grow-x: Ink.space-6; grow-y: 0px; leaving: root.leaving;
             TouchArea {}
             VerticalLayout {
@@ -636,12 +650,22 @@ component ProfileSwitcher inherits Pressable {
 
 // The PengVIn wordmark from the brand kit (MainLogo-08): white letters with the red V and I, and the same with
 // near-black letters on the light theme. Its size is its height.
-component Wordmark inherits Image {
+component Wordmark inherits Rectangle {
     in property <length> size: Ink.display-size;
     height: self.size; width: self.size * 2166 / 577;
     preferred-width: self.width; preferred-height: self.height;
-    source: Ink.theme == Theme.light ? @image-url("../assets/pengvin-wordmark-ink.svg") : @image-url("../assets/brand/wordmark-pengvin.svg");
-    image-fit: contain;
+    Image {
+        // Under the Christmas wordmark, which fades over it: crossfading both would show the page through them.
+        width: parent.width; height: parent.height; opacity: Ink.festive >= 1 ? 0 : 1;
+        source: Ink.theme == Theme.light || (Ink.fade < 1 && Ink.from-theme == Theme.light) ? @image-url("../assets/pengvin-wordmark-ink.svg") : @image-url("../assets/brand/wordmark-pengvin.svg");
+        image-fit: contain; accessible-role: AccessibleRole.none;
+    }
+    // Christmas: the I turns green.
+    if Ink.festive > 0: Image {
+        width: parent.width; height: parent.height; opacity: Ink.festive;
+        source: @image-url("../assets/brand/wordmark-pengvin-xmas.svg");
+        image-fit: contain; accessible-role: AccessibleRole.none;
+    }
 }
 
 component ShoulderHint inherits Rectangle {
@@ -702,6 +726,145 @@ component UpdateButton inherits Pressable {
     }
     property <string> tip: App.restart-offered ? "Restart to finish updating" : "Update available";
     Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+// A string of lights at a fixed pitch, centred: a wider window adds bulbs rather than stretching them. White and green
+// by turns, red where they hang under [red-x, red-x + red-w]. Each glows a little brighter and dimmer at its own pace.
+// One bulb of the Christmas lights, with the wire from it to the next one.
+component LightBulb inherits Rectangle {
+    in property <int> index;
+    // How red it glows, 0 to 1: the chosen tab's bulbs are red, and the red glides through the others on a switch.
+    in property <float> redness;
+    in property <length> step;
+    in property <float> t;
+    in property <length> drop;
+    property <color> plain: mod(self.index, 2) == 0 ? #fff3d6 : #3ee07f;
+    property <color> base: #ff3347.mix(self.plain, self.redness);
+    // Each bulb's own pace and phase, from its index; red bulbs pulse faster and brighter.
+    property <float> pace: (1 + 1.6 * self.redness) * (0.7 + 0.6 * abs(sin(self.index * 37.1deg)));
+    property <float> glow: 0.5 + 0.5 * sin((self.t * self.pace + self.index * 1.7) * 1rad);
+    property <float> halo: 0.3 + 0.12 * self.glow + self.redness * (0.2 + 0.23 * self.glow);
+    width: 0px; height: 0px;
+    // The wire: up to the header halfway to the next bulb and down again. Only its length follows the gap.
+    if root.step > 0: Path {
+        x: 0px; y: 0px; width: root.step; height: 10px;
+        viewbox-width: 100; viewbox-height: 10;
+        commands: "M0 9 Q50 -7 100 9";
+        stroke: #1c3a24; stroke-width: 1.5px;
+        accessible-role: AccessibleRole.none;
+    }
+    Rectangle {
+        x: -13px; y: 7px; width: 26px; height: 33px;
+        Rectangle {
+            x: 0px; y: 2px + root.drop; width: 26px; height: 26px;
+            background: @radial-gradient(circle, root.base.with-alpha(root.halo) 0%, root.base.with-alpha(0) 70%);
+        }
+        // The lead and socket.
+        Rectangle { x: 12px; y: 0px; width: 2px; height: 2px + root.drop; background: #1c3a24; }
+        Rectangle { x: 11px; y: root.drop; width: 4px; height: 5px; border-radius: 1px; background: #24452d; }
+        // Bulb, hanging down, with a small highlight.
+        Rectangle {
+            x: 10px; y: 4px + root.drop; width: 6px; height: 11px; border-radius: 3px;
+            background: root.base.brighter(0.15 * root.glow * root.redness)
+                .mix(root.base.darker(0.25), root.redness + (1 - root.redness) * (0.9 + 0.1 * root.glow));
+            Rectangle { x: 1px; y: 2px; width: 1.5px; height: 3px; border-radius: 1px; background: #ffffff; opacity: 0.55; }
+        }
+    }
+}
+
+component ChristmasLights inherits Rectangle {
+    // The tabs' centres from left to right, and which of them is chosen.
+    in property <[length]> centres;
+    in property <int> chosen;
+    property <length> pitch: 32px;
+    // Both ends sit this far from the window's edges.
+    property <length> margin: 16px;
+    // The ends and the tabs' middles each have a bulb. Between two tabs the count is even, so every tab's bulb hangs
+    // lower than the two beside it.
+    property <[length]> anchors: [root.margin, root.centres[0], root.centres[1], root.centres[2], root.centres[3],
+        root.centres[4], root.width - root.margin];
+    property <[int]> counts: [
+        max(1, round((root.anchors[1] - root.anchors[0]) / root.pitch)),
+        max(2, 2 * round((root.anchors[2] - root.anchors[1]) / root.pitch / 2)),
+        max(2, 2 * round((root.anchors[3] - root.anchors[2]) / root.pitch / 2)),
+        max(2, 2 * round((root.anchors[4] - root.anchors[3]) / root.pitch / 2)),
+        max(2, 2 * round((root.anchors[5] - root.anchors[4]) / root.pitch / 2)),
+        max(1, round((root.anchors[6] - root.anchors[5]) / root.pitch))];
+    property <[int]> offsets: [0, root.counts[0], root.counts[0] + root.counts[1],
+        root.counts[0] + root.counts[1] + root.counts[2], root.counts[0] + root.counts[1] + root.counts[2] + root.counts[3],
+        root.counts[0] + root.counts[1] + root.counts[2] + root.counts[3] + root.counts[4],
+        root.counts[0] + root.counts[1] + root.counts[2] + root.counts[3] + root.counts[4] + root.counts[5]];
+    // The spacing at each fixed bulb, per bulb: the gaps on both sides averaged, so it changes smoothly through it.
+    property <[length]> slopes: [
+        (root.anchors[1] - root.anchors[0]) / root.counts[0],
+        (root.anchors[2] - root.anchors[0]) / (root.counts[0] + root.counts[1]),
+        (root.anchors[3] - root.anchors[1]) / (root.counts[1] + root.counts[2]),
+        (root.anchors[4] - root.anchors[2]) / (root.counts[2] + root.counts[3]),
+        (root.anchors[5] - root.anchors[3]) / (root.counts[3] + root.counts[4]),
+        (root.anchors[6] - root.anchors[4]) / (root.counts[4] + root.counts[5]),
+        (root.anchors[6] - root.anchors[5]) / root.counts[5]];
+    // Where bulb `j` of a stretch hangs: a smooth curve through the fixed bulbs, so the spacing never jumps.
+    pure function at(stretch: int, j: int) -> length {
+        let n = root.counts[stretch];
+        let u = j / n;
+        let a = root.anchors[stretch];
+        let b = root.anchors[stretch + 1];
+        return (2 * u * u * u - 3 * u * u + 1) * a + (u * u * u - 2 * u * u + u) * n * root.slopes[stretch]
+            + (3 * u * u - 2 * u * u * u) * b + (u * u * u - u * u) * n * root.slopes[stretch + 1];
+    }
+    // The red's place along the string, in bulbs: it glides to the chosen tab as the underline slides in the other themes.
+    property <float> red-at: root.offsets[root.chosen + 1];
+    animate red-at { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
+    property <float> t: Ink.clock;
+    height: 40px;
+    clip: true;
+    for stretch in 6: Rectangle {
+        for j in root.counts[stretch]: LightBulb {
+            property <int> at: root.offsets[stretch] + j;
+            x: root.at(stretch, j); y: 0px;
+            index: self.at; step: root.at(stretch, j + 1) - self.x; t: root.t;
+            // Counted from the first tab's bulb: those in line with a tab hang lower, the others higher.
+            drop: mod(self.at - root.counts[0] + 1000, 2) == 0 ? 4px : 0px;
+            redness: clamp(2 - abs(self.at - root.red-at), 0, 1);
+        }
+    }
+    LightBulb {
+        x: root.anchors[6]; y: 0px; index: root.offsets[6]; step: 0px; t: root.t; redness: 0;
+        drop: mod(root.offsets[6] - root.counts[0] + 1000, 2) == 0 ? 4px : 0px;
+    }
+}
+
+// Snow over the Christmas theme: flakes of a few sizes fall at their own speeds and sway a little. Positions come from
+// the clock alone, so nothing is kept per flake.
+component Snow inherits Rectangle {
+    // Seconds since it began, from the frame clock, so the flakes move every frame the window draws.
+    property <duration> start;
+    // It starts once the theme has faded in, every flake falling in from the top of the window.
+    init => { self.start = animation-tick(); }
+    property <float> t: (animation-tick() - self.start) / 1ms / 1000;
+    // As many flakes for each patch of window at every size: one for about every 15,000 square pixels.
+    property <int> count: min(220, round(self.width * self.height / 15000px / 1px));
+    property <float> span: self.height / 1px + 24;
+    for i in root.count: Rectangle {
+        property <float> r1: abs(mod(sin(i * 12.9898rad) * 437.585, 1));
+        property <float> r2: abs(mod(sin(i * 78.233rad) * 758.545, 1));
+        property <float> r3: abs(mod(sin(i * 39.425rad) * 263.11, 1));
+        // Depth: nearer flakes are larger, faster, swing wider and show more.
+        property <float> near: self.r1 * self.r1;
+        property <length> size: (2.5 + self.near * 4) * 1px;
+        property <float> speed: 14 + self.near * 30;
+        property <length> sway: (4 + self.near * 8) * 1px * sin((root.t * (0.3 + self.r3 * 0.4) + self.r3 * 6.28) * 1rad);
+        // Places come from fixed pixel offsets rather than shares of the window, so a resize moves no flake.
+        x: mod(self.r2 * 4096px + self.sway, root.width + self.size) - self.size;
+        // Each flake loops down the window from its own starting point, and shows from its first time over the top
+        // edge: the snow falls in from the top and keeps coming at an even rate, never as a single wave.
+        property <float> fallen: root.t * self.speed + self.r3 * root.span;
+        y: (mod(self.fallen, root.span) - 12) * 1px;
+        visible: self.fallen >= root.span;
+        width: self.size; height: self.size; border-radius: self.size / 2;
+        background: @radial-gradient(circle, #ffffff 0%, #ffffff 45%, #ffffff00 100%);
+        opacity: 0.6 + self.near * 0.28;
+    }
 }
 
 component Header inherits Rectangle {
@@ -789,8 +952,14 @@ component Header inherits Rectangle {
     Rectangle {
         x: root.indicator.x - root.absolute-position.x; width: root.indicator.w;
         y: parent.height - 2px; height: 2px; border-radius: 1px; background: Ink.accent;
+        opacity: 1 - Ink.festive;
         animate x, width { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
     }
+    // The tabs' centres from left to right and the chosen one, for the Christmas lights that hang below the header.
+    pure function centre(at: {x: length, w: length}) -> length { at.x + at.w / 2 - root.absolute-position.x }
+    out property <[length]> centres: [root.centre(tab-experiments.indicator), root.centre(tab-settings.indicator),
+        root.centre(tab-home.indicator), root.centre(tab-mods.indicator), root.centre(tab-benchmark.indicator)];
+    out property <int> chosen: root.tab;
 }
 
 component InstallCommand inherits Rectangle {
@@ -849,7 +1018,7 @@ component StatusRow inherits Pressable {
             if root.item.action == CheckAction.bindings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.checks-open = false; App.edit-setting("input.key_binds"); } } }
             if root.item.action == CheckAction.lanes: VerticalLayout { alignment: center; Action { label: "Details"; activate => { App.checks-open = false; App.lanes-open = true; } } }
             if root.item.action == CheckAction.settings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.checks-open = false; App.settings-section = 0; Nav.go(Page.settings); } } }
-            if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: "Open DLL Manager"; enabled: App.free; activate => { App.open-setup(); } } }
+            if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: "Open Graphics Components"; enabled: App.free; activate => { App.open-setup(); } } }
             if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: "Choose folder…"; kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }
         }
         if root.item.command != "": VerticalLayout { padding-left: 18px + Ink.space-3; InstallCommand { command: root.item.command; } }
@@ -1036,7 +1205,7 @@ component FoldersButton inherits Pressable {
                 }
                 PlaceMenuRow {
                     icon: "box";
-                    label: "DLL Manager";
+                    label: "Graphics Components";
                     has-action: true;
                     picked => { root.leave(); App.open-setup(); }
                 }
@@ -1172,6 +1341,11 @@ component ShaderProgress inherits ShaderCard {
 }
 
 component HomePage inherits Rectangle {
+    // The page's own fade in, for the penguin: drawn scaled, it does not take the fade of the page around it.
+    property <bool> entered;
+    property <float> enter: self.entered ? 1 : 0;
+    animate enter { duration: 280ms; easing: Motion.ease-out; enabled: Ink.motion; }
+    init => { let seen = self.enter; self.entered = true; }
     // The opening's progress, each 0 to 1 and 1 once it is over: the sun with the penguin and palms, the horizon,
     // and the text, the buttons and the card.
     in property <float> sun: 1;
@@ -1200,6 +1374,15 @@ component HomePage inherits Rectangle {
                     // The moon keeps the sun's outline, so the horizon and the wash fit either.
                     source: App.on-unstable ? @image-url("../assets/brand/lockup-moon.svg") : @image-url("../assets/brand/lockup-sun.svg");
                     image-fit: contain;
+                    // Under the Christmas sun, which fades over it; it leaves in the last third, as its palms show through the trees.
+                    opacity: min(1, (1 - Ink.festive) * 3);
+                    accessible-role: AccessibleRole.none;
+                }
+                // Christmas: the sun's bands alternate red and white.
+                if Ink.festive > 0: Image {
+                    x: scene.art-x; y: scene.art-y; width: scene.art-width; height: scene.art-height;
+                    source: @image-url("../assets/brand/lockup-sun-xmas.svg");
+                    image-fit: contain; opacity: Ink.festive;
                     accessible-role: AccessibleRole.none;
                 }
                 // The sun fades towards its left under a light wash of the page colour, so it sits back behind the
@@ -1242,8 +1425,7 @@ component HomePage inherits Rectangle {
                     property <color> tone: App.on-unstable ? #8495b8 : #d11430;
                     fill: @linear-gradient(90deg, self.tone.transparentize(96%) 0%, self.tone.transparentize(80%) self.arc * 45%,
                         self.tone.transparentize(86%) self.arc * 100%, self.tone.transparentize(86%) 100%);
-                    commands: self.band(625.56, 737.55) + self.band(777.44, 876.51) + self.band(936.35, 1035.42)
-                        + self.band(1112.99, 1183.1) + self.band(1273.9, 1344);
+                    commands: self.band(936.35, 1035.42);
                     // A band from y1 to y2, ending on the ring's left side.
                     pure function band(y1: float, y2: float) -> string {
                         "M\{self.x0} \{y1}L\{self.ring-x(y1)} \{y1}A\{self.ring} \{self.ring} 0 0 0 \{self.ring-x(y2)} \{y2}L\{self.x0} \{y2}Z"
@@ -1251,6 +1433,26 @@ component HomePage inherits Rectangle {
                     pure function ring-x(y: float) -> float {
                         self.sun-x - sqrt(self.ring * self.ring - (y - self.sun-y) * (y - self.sun-y))
                     }
+                    accessible-role: AccessibleRole.none;
+                }
+                // At Christmas the lines follow the sun's under its red crescent: green, white, red, green, white.
+                Path {
+                    x: bands.x; y: bands.y; width: bands.width; height: bands.height; opacity: bands.opacity;
+                    viewbox-x: bands.viewbox-x; viewbox-y: 78; viewbox-width: bands.viewbox-width; viewbox-height: 1274;
+                    property <color> tone: bands.tone.mix(#2fa35e, 1 - Ink.festive);
+                    fill: @linear-gradient(90deg, self.tone.transparentize(96%) 0%, self.tone.transparentize(80%) bands.arc * 45%,
+                        self.tone.transparentize(86%) bands.arc * 100%, self.tone.transparentize(86%) 100%);
+                    commands: bands.band(625.56, 737.55) + bands.band(1112.99, 1183.1);
+                    accessible-role: AccessibleRole.none;
+                }
+                // The white lines.
+                Path {
+                    x: bands.x; y: bands.y; width: bands.width; height: bands.height; opacity: bands.opacity;
+                    viewbox-x: bands.viewbox-x; viewbox-y: 78; viewbox-width: bands.viewbox-width; viewbox-height: 1274;
+                    property <color> tone: bands.tone.mix(#f4efe8, 1 - Ink.festive);
+                    fill: @linear-gradient(90deg, self.tone.transparentize(96%) 0%, self.tone.transparentize(80%) bands.arc * 45%,
+                        self.tone.transparentize(86%) bands.arc * 100%, self.tone.transparentize(86%) 100%);
+                    commands: bands.band(777.44, 876.51) + bands.band(1273.9, 1344);
                     accessible-role: AccessibleRole.none;
                 }
             }
@@ -1269,7 +1471,19 @@ component HomePage inherits Rectangle {
                 // Light flips the penguin: white body, dark belly.
                 source: Ink.theme == Theme.light ? @image-url("../assets/pengvin-penguin-inverse.svg") : @image-url("../assets/brand/lockup-penguin.svg");
                 image-fit: contain;
-                opacity: root.penguin;
+                // Under the penguin in the hat, which fades over it: crossfading both would show the sun through him.
+                opacity: root.penguin * root.enter * (Ink.festive >= 1 ? 0 : 1);
+                transform-scale: Motion.intro-penguin-scale + (1 - Motion.intro-penguin-scale) * root.penguin;
+                transform-origin: { x: self.width * 0.5, y: self.height };
+                accessible-role: AccessibleRole.none;
+            }
+            // Christmas: the penguin in a Santa hat, in the same place.
+            if Ink.festive > 0: Image {
+                x: scene.art-x; y: scene.art-y - (1 - root.penguin) * Motion.intro-penguin-rise;
+                width: scene.art-width; height: scene.art-height;
+                source: @image-url("../assets/brand/lockup-penguin-xmas.svg");
+                image-fit: contain;
+                opacity: root.penguin * root.enter * Ink.festive;
                 transform-scale: Motion.intro-penguin-scale + (1 - Motion.intro-penguin-scale) * root.penguin;
                 transform-origin: { x: self.width * 0.5, y: self.height };
                 accessible-role: AccessibleRole.none;
@@ -1679,7 +1893,10 @@ component SettingRow inherits Rectangle {
                 Action { label: "Apply"; enabled: root.editable; activate => { App.set-text(root.item.key, typed.text); root.custom = false; } }
                 IconButton { icon: "x"; quiet: true; accessible-label: "Cancel"; activate => { root.custom = false; } }
             }
-            if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable; toggled(on) => { root.flipped = on != root.item.on; App.set-switch(root.item.key, on); } } }
+            if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable; toggled(on) => {
+                // Turning ray tracing off asks first: the switch stays where it is until the warning is accepted.
+                if root.item.key == "display.load_ray_tracing" && !on { App.rt-warning-open = true; return; }
+                root.flipped = on != root.item.on; App.set-switch(root.item.key, on); } } }
             if root.item.kind == SettingKind.slider: Slider {
                 value: root.item.number; minimum: root.item.low; maximum: root.item.high; step: root.item.step;
                 label: root.item.title; enabled: root.editable;
@@ -1872,13 +2089,19 @@ component SettingsPage inherits Rectangle {
         }
         if App.settings-section == 1: VerticalLayout { alignment: start; padding-right: root.spare / 2;
             SettingsCard {
-                Row { title: "Theme"; divider: App.has-install;
+                Row { title: "Theme"; control-width: 360px; divider: App.has-install || Ink.theme == Theme.christmas;
                     Segmented {
                         label: "Theme";
-                        model: ["Original", "Light", "Dark"];
-                        current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : 0;
-                        picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : Theme.original); }
+                        model: ["Original", "Light", "Dark", "Christmas"];
+                        current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : Ink.theme == Theme.christmas ? 3 : 0;
+                        picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : index == 3 ? Theme.christmas : Theme.original); }
                     }
+                }
+                if Ink.theme == Theme.christmas: Row { title: "Falling snow";
+                    HorizontalLayout { alignment: end; Toggle { checked: Ink.snow; label: "Falling snow"; toggled(on) => { App.set-snow(on); } } }
+                }
+                if Ink.theme == Theme.christmas: Row { title: "Christmas splash screen"; help: "The title opens with the Christmas logo."; divider: App.has-install;
+                    HorizontalLayout { alignment: end; Toggle { checked: Ink.christmas-splash; label: "Christmas splash screen"; toggled(on) => { App.set-christmas-splash(on); } } }
                 }
                 if App.has-install: Row { title: "Application menu"; help: "Start PengVIn from your desktop’s app list."; divider: false;
                     HorizontalLayout { alignment: end;
@@ -2460,6 +2683,74 @@ component LanesModal inherits Modal {
     }
 }
 
+// Asked before Load ray tracing is turned off: what it costs in looks, what it saves, and the same places both ways.
+component RtWarningModal inherits Modal {
+    property <int> place;
+    property <[{ name: string, on: image, off: image }]> shots: [
+        { name: "Shop", on: @image-url("../assets/rt/shop-on.jpg"), off: @image-url("../assets/rt/shop-off.jpg") },
+        { name: "Street", on: @image-url("../assets/rt/street-on.jpg"), off: @image-url("../assets/rt/street-off.jpg") },
+        { name: "Waterfront", on: @image-url("../assets/rt/water-on.jpg"), off: @image-url("../assets/rt/water-off.jpg") },
+    ];
+    TouchArea { clicked => { root.leave(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.leave(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: round(min(parent.width - 72px, 760px) / 1px) * 1px;
+        height: round(min(parent.height - 96px, body.preferred-height) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 14px;
+        drop-shadow-color: #000000b0;
+        clip: true;
+        TouchArea {}
+        body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout { alignment: center; Glyph { width: 22px; height: 22px; name: "alert"; colour: Ink.warn; } }
+                Text { text: "Turn off ray tracing?"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; horizontal-stretch: 1; }
+                VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { root.leave(); } } }
+            }
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            BodyText { text: "Lighting, reflections and shadows will look far worse. Only use this on a very low-end PC that can't run the title otherwise."; }
+            HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                Pill { label: "Saves about 500 MB of video memory"; variant: PillVariant.ok; }
+            }
+            Segmented { label: "Place"; model: [root.shots[0].name, root.shots[1].name, root.shots[2].name]; current: root.place; picked(i) => { root.place = i; } }
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                for side[i] in 2: VerticalLayout {
+                    spacing: Ink.space-2; horizontal-stretch: 1;
+                    Caption { text: i == 0 ? "Ray tracing on" : "Ray tracing off"; }
+                    Rectangle {
+                        // 16:9, whatever the width.
+                        height: self.width * 9 / 16; border-radius: Ink.control-radius; clip: true; background: Ink.well;
+                        for shot[n] in root.shots: Image {
+                            width: parent.width; height: parent.height; image-fit: cover;
+                            source: i == 0 ? shot.on : shot.off;
+                            opacity: n == root.place ? 1 : 0;
+                            animate opacity { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: Ink.space-3; alignment: end;
+                VerticalLayout { alignment: center; Action { label: "Keep ray tracing"; activate => { root.leave(); } } }
+                VerticalLayout { alignment: center; Action { label: "Turn off"; kind: ActionKind.danger; activate => { App.set-switch("display.load_ray_tracing", false); root.leave(); } } }
+            }
+        }
+    }
+}
+
 component ChecksModal inherits Modal {
     TouchArea { clicked => { root.leave(); } }
     FocusScope {
@@ -2494,7 +2785,7 @@ component ChecksModal inherits Modal {
                 }
                 HorizontalLayout {
                     spacing: Ink.space-2; alignment: end;
-                    VerticalLayout { alignment: center; Action { label: "DLL Manager"; icon: "box"; kind: ActionKind.quiet; activate => { App.open-setup(); } } }
+                    VerticalLayout { alignment: center; Action { label: "Graphics Components"; icon: "box"; kind: ActionKind.quiet; activate => { App.open-setup(); } } }
                     VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { root.leave(); } } }
                 }
             }
@@ -2553,7 +2844,7 @@ component SetupModal inherits Modal {
                     }
                     VerticalLayout {
                         spacing: 2px; alignment: center;
-                        Text { text: "DLL Manager"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                        Text { text: "Graphics Components"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
                         Text { text: "Driver, upscalers, and runtime components"; color: Ink.muted; font-size: Ink.caption-size; }
                     }
                 }
@@ -2654,9 +2945,58 @@ component WelcomeFact inherits HorizontalLayout {
     Text { text: root.value; color: Ink.text; font-size: Ink.label-size; horizontal-stretch: 1; overflow: elide; }
 }
 
-// The first run: four steps on one quiet page, nothing written until Finish.
+// One row of the first run's Graphics Components step: what the component is for, where it stands, and Install.
+component WelcomeComponent inherits Rectangle {
+    in property <StepItem> item;
+    in property <bool> divider: true;
+    property <bool> amd-driver: root.item.component == Component.mesa;
+    property <string> about:
+        root.item.component == Component.mesa ? "The graphics driver the title runs on. Required on AMD cards."
+        : root.item.component == Component.fsr4 ? "AMD's upscaler: a sharper picture from a lower render resolution."
+        : root.item.component == Component.fsr-mfg ? "Adds up to three generated frames for each one rendered."
+        : root.item.component == Component.ray-regeneration ? "Cleaner reflections and shadows on Radeon RX 9000 cards."
+        : root.item.component == Component.dlss ? "NVIDIA's upscaler, for GeForce RTX cards."
+        : root.item.component == Component.dlssg ? "NVIDIA's frame generation, for GeForce RTX 40 cards and newer."
+        : root.item.component == Component.xess ? "Intel's upscaler, for most recent cards."
+        : root.item.component == Component.xefg ? "Intel's frame generation."
+        : "Frame generation for any card, in beta.";
+    property <bool> running: root.item.state == StepState.running;
+    property <bool> done: root.item.state == StepState.done;
+    VerticalLayout {
+        HorizontalLayout {
+            padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-4;
+            VerticalLayout { alignment: center; Icon {
+                name: root.done ? "check" : root.running ? "active-dot" : root.item.state == StepState.failed ? "cross" : "pending-ring";
+                colour: root.done ? Ink.ok : root.running || root.item.state == StepState.failed ? Ink.accent : root.amd-driver ? Ink.warn : Ink.line; } }
+            VerticalLayout {
+                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                    Text { text: root.item.title; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; vertical-alignment: center; }
+                    if root.amd-driver && !root.done: VerticalLayout { alignment: center; Pill { label: "Required on AMD"; variant: PillVariant.warn; } }
+                }
+                Text { text: root.about; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+                if root.running || root.item.state == StepState.failed: Text { text: root.item.meta; color: root.running ? Ink.muted : Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; }
+                if root.running && root.item.progress > 0: VerticalLayout { padding-top: Ink.space-1;
+                    Rectangle { height: Ink.space-1; border-radius: self.height / 2; background: Ink.control; clip: true;
+                        Rectangle { x: 0; width: parent.width * root.item.progress; border-radius: parent.height / 2; background: Ink.accent; } } }
+            }
+            VerticalLayout { alignment: center;
+                Action {
+                    label: root.done ? "Installed" : root.item.state == StepState.failed ? "Retry" : "Install";
+                    icon: root.done ? "check" : root.item.state == StepState.failed ? "refresh" : "download";
+                    kind: root.amd-driver && !root.done ? ActionKind.primary : ActionKind.secondary;
+                    enabled: App.free && !root.done; activate => { App.setup(root.item.component); }
+                }
+            }
+        }
+        if root.divider: Rectangle { height: 1px; background: Ink.line-soft; }
+    }
+}
+
+// The first run: five steps on one quiet page, nothing written until Finish.
 component WelcomePage inherits Rectangle {
-    property <int> steps: 4;
+    property <int> steps: 5;
+    property <int> installed: App.steps-installed;
     property <bool> can-continue: App.welcome-step != 0 || App.welcome-game-ok;
     background: Ink.page;
     border-radius: Ink.window-radius;
@@ -2781,6 +3121,36 @@ component WelcomePage inherits Rectangle {
             }
             if App.welcome-step == 3: PageIn {
                 VerticalLayout {
+                    alignment: center; spacing: Ink.space-4;
+                    padding-bottom: Ink.space-6;
+                    VerticalLayout { spacing: Ink.space-2;
+                        PageTitle { text: "Graphics Components"; }
+                        BodyText { text: "Drivers, upscalers and frame generation PengVIn can install for you. Install what your card can use, or skip and come back to it from the home page."; }
+                    }
+                    Card {
+                        background: Ink.warn.transparentize(90%);
+                        HorizontalLayout {
+                            padding: Ink.space-3; padding-left: Ink.space-4; spacing: Ink.space-3;
+                            VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.warn; } }
+                            Text { text: "On an AMD card the title needs Patched RADV to run. Everything else is optional."; color: Ink.warn-text; font-size: Ink.label-size; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                        }
+                    }
+                    Card { VerticalLayout {
+                        ScrollView {
+                            height: min(components.preferred-height, 380px);
+                            content-width: self.visible-width;
+                            content-height: components.preferred-height;
+                            components := VerticalLayout { alignment: start;
+                                padding-left: Ink.space-4; padding-right: Ink.space-4;
+                                for step[i] in App.steps: WelcomeComponent { item: step; divider: i < App.steps.length - 1; }
+                                if App.steps.length == 0: Caption { text: "Choose the title folder first."; }
+                            }
+                        }
+                    } }
+                }
+            }
+            if App.welcome-step == 4: PageIn {
+                VerticalLayout {
                     alignment: center; spacing: Ink.space-5;
                     padding-bottom: Ink.space-8;
                     VerticalLayout { spacing: Ink.space-2;
@@ -2796,6 +3166,7 @@ component WelcomePage inherits Rectangle {
                             WelcomeFact { label: "Display"; value: App.welcome-monitor < App.monitors.length ? App.monitors[App.welcome-monitor] : "Automatic"; }
                             WelcomeFact { label: "Resolution"; value: App.welcome-resolution < App.welcome-resolutions.length ? App.welcome-resolutions[App.welcome-resolution] : ""; }
                             WelcomeFact { label: "Console"; value: App.welcome-console == 0 ? "Series S" : "Series X"; }
+                            WelcomeFact { label: "Graphics Components"; value: root.installed == 0 ? "None installed" : root.installed + " installed"; }
                         }
                     }
                 }
@@ -2811,7 +3182,7 @@ component WelcomePage inherits Rectangle {
             HorizontalLayout { alignment: end; spacing: Ink.space-3;
                 VerticalLayout { alignment: center;
                     PrimaryButton {
-                        label: App.welcome-step == root.steps - 1 ? "Finish" : App.welcome-step == 1 && App.welcome-saves.length == 0 ? "Skip" : "Continue";
+                        label: App.welcome-step == root.steps - 1 ? "Finish" : (App.welcome-step == 1 && App.welcome-saves.length == 0) || (App.welcome-step == 3 && root.installed == 0) ? "Skip" : "Continue";
                         icon: App.welcome-step == root.steps - 1 ? "check" : "arrow-right"; icon-after: App.welcome-step < root.steps - 1;
                         enabled: root.can-continue;
                         activate => { if App.welcome-step == root.steps - 1 { App.welcome-finish(); } else { App.welcome-step += 1; } }
@@ -3002,12 +3373,40 @@ component UpdatesPage inherits Rectangle {
         if !App.restart-offered: Card {
             VerticalLayout {
                 padding-left: Ink.space-5; padding-right: Ink.space-5;
-                Row { title: "Update channel"; divider: App.has-install;
+                Row { title: "Update channel";
                     help: "Nightly gets more frequent updates and may introduce bugs or regressions.";
                     Segmented {
                         label: "Update channel"; model: ["Stable", "Nightly"];
                         current: App.unstable-updates ? 1 : 0; enabled: App.free;
                         picked(index) => { App.set-unstable-updates(index == 1); }
+                    }
+                }
+                Row { title: "Update source"; control-width: 200px;
+                    help: App.update-host == 0 ? "Only change this if you know what you’re doing." : "Updates from here aren’t signed. Only use this if you know what you’re doing.";
+                    Select {
+                        model: ["Radicle", "GitHub", "GitLab", "Custom"]; current-index: App.update-host; enabled: App.free;
+                        picked(index) => { App.set-update-source(index, App.update-address, App.update-fetch, App.update-command); }
+                    }
+                }
+                if App.update-host > 0: Row { title: "Address"; control-width: 360px;
+                    TextField {
+                        label: "Update address"; mono: true; enabled: App.free; text: App.update-address;
+                        placeholder: App.update-host == 1 ? "https://github.com/owner/repo" : App.update-host == 2 ? "https://gitlab.com/owner/repo" : "https://host/owner/repo";
+                        edited(text) => { App.set-update-source(App.update-host, text, App.update-fetch, App.update-command); }
+                    }
+                }
+                if App.update-host > 0: Row { title: "Fetch with"; control-width: 200px;
+                    Select {
+                        model: ["git", "gh", "Custom command"]; current-index: App.update-fetch; enabled: App.free;
+                        picked(index) => { App.set-update-source(App.update-host, App.update-address, index, App.update-command); }
+                    }
+                }
+                if App.update-host > 0 && App.update-fetch == 2: Row { title: "Fetch command"; control-width: 360px;
+                    help: "Updates come from what it fetches. $1 is the mirror folder, $2 the address.";
+                    TextField {
+                        label: "Fetch command"; mono: true; enabled: App.free; text: App.update-command;
+                        placeholder: "git -C \"$1\" fetch \"$2\" +refs/heads/main:refs/heads/main";
+                        edited(text) => { App.set-update-source(App.update-host, App.update-address, App.update-fetch, text); }
                     }
                 }
                 if App.has-install: Row { title: "Update notifications"; control-width: 44px; divider: false;
@@ -4181,6 +4580,25 @@ export component AppWindow inherits Window {
     changed nav-requests => { root.switch-tab(Nav.asked); }
     switching := Timer { interval: 220ms; running: false; triggered => { self.running = false; App.navigate(Nav.target); Nav.leaving = false; } }
     property <bool> viewing-photo: App.page == Page.photos && App.photo-zoomed >= 0 && App.photo-zoomed < App.photos.length;
+    // A theme change fades the colours and art over from the theme before, in about half a second.
+    // The launcher sets where a theme change fades from along with the theme; this only runs the fade.
+    property <Theme> seen-theme: Ink.theme;
+    property <duration> fade-start;
+    changed seen-theme => { if Ink.motion && Ink.fade < 1 { root.fade-start = animation-tick(); fading.running = true; } }
+    // Eased in and out, and timed by the clock rather than counted in ticks, so a late tick never slows it.
+    fading := Timer {
+        interval: 16ms; running: false;
+        triggered => {
+            let p = min(1, max(0, (animation-tick() - root.fade-start) / Ink.fade-time));
+            Ink.fade = p * p * (3 - 2 * p);
+            if p >= 1 { self.running = false; }
+        }
+    }
+    // The Christmas clock: smooth enough for snow while it falls, slower when only the lights glow.
+    Timer {
+        interval: 50ms; running: Ink.festive > 0 && Ink.motion;
+        triggered => { Ink.clock += 0.05; }
+    }
     frame := Rectangle {
     border-radius: Ink.window-radius;
     background: Ink.page;
@@ -4190,7 +4608,7 @@ export component AppWindow inherits Window {
     if !root.intro-over: TouchArea { clicked => { root.intro-done = true; } }
     VerticalLayout {
         visible: !root.viewing-photo;
-        Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; pressed-empty => { root.intro-done = true; } switch(page) => { root.switch-tab(page); } }
+        header := Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; pressed-empty => { root.intro-done = true; } switch(page) => { root.switch-tab(page); } }
         Rectangle { vertical-stretch: 1;
             opacity: root.shell;
             Rectangle {
@@ -4293,6 +4711,16 @@ export component AppWindow inherits Window {
     }
     if App.achievements-open: AchievementsModal {
         width: parent.width; height: parent.height;
+    }
+    // Christmas lights hang from the header's bottom edge over the page.
+    if Ink.festive > 0 && !root.viewing-photo: ChristmasLights {
+        y: Ink.header-height - 1px; width: parent.width; opacity: Ink.festive * header.opacity;
+        centres: header.centres; chosen: header.chosen;
+    }
+    if Ink.festive >= 1 && Ink.snow && Ink.motion: Snow { width: parent.width; height: parent.height; opacity: Ink.festive; }
+    if App.rt-warning-open: RtWarningModal {
+        width: parent.width; height: parent.height;
+        gone => { App.rt-warning-open = false; }
     }
     if App.checks-open: ChecksModal {
         width: parent.width; height: parent.height;

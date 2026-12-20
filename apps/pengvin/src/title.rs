@@ -361,11 +361,7 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
         decoded_store_gib: settings.dev.decoded_store_gib.map(|g| u64::from(g.get())),
     };
     let patches = PatchPlan {
-        recording: pengvin_game::recording_threads::Plan::resolve(
-            settings.experiments.recording_threads.0 as usize,
-            settings.experiments.recording_async_compute,
-            execute && crate::settings::decided().lighting_first.is_on(),
-        ),
+        recording: resolve_recording_plan(settings, crate::settings::decided(), execute),
         tall: build.is_some() && menu.is_none() && output.is_some_and(resolution::native_tall),
         shadows: settings.rt_shadow_passes(),
         small_light_occlusion: settings.dev.small_light_occlusion,
@@ -383,6 +379,24 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
         services: ServicePlan { mode, saves, route, rr_dir, require_rr },
     };
     Ok((plan, bytes))
+}
+
+fn resolve_recording_plan(
+    settings: &crate::settings::Settings,
+    decided: &crate::settings::Decided,
+    execute: bool,
+) -> pengvin_game::recording_threads::Plan {
+    if decided.recording_stock_fallback {
+        if execute {
+            tracing::warn!("recording threads: unsupported title build, keeping stock 5 threads");
+        }
+        return pengvin_game::recording_threads::Plan::Stock;
+    }
+    pengvin_game::recording_threads::Plan::resolve(
+        settings.experiments.recording_threads.0 as usize,
+        settings.experiments.recording_async_compute,
+        execute && decided.lighting_first.is_on(),
+    )
 }
 
 fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
@@ -441,7 +455,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     if shared {
         pengvin_hle::modules::fidelityfx::enable_switching(
             display.upscaler, display.upscaler_quality,
-            settings.dlss_files(),
+            settings.dlss_files(pengvin_gpu::settings::settings().ngx.is_some()),
             settings.verified_xess().then(|| settings.paths.xess()),
         ).map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
     }
@@ -1341,5 +1355,67 @@ mod tests {
             display.render_scale = manual.map(|s| RenderScale::new(s).unwrap());
             assert_eq!(display.scaling(menu).reserve(output, menu), want, "{output:?} {menu} {quality:?} {manual:?} {external:?}");
         }
+    }
+
+    #[test]
+    fn unknown_build_falls_back_only_for_automatic_rdna2_default_and_rejects_explicit_requests() {
+        use crate::run::driver::{AMD, Driver, Gpu};
+        use crate::settings::{Decided, Family, Launch, RecordingThreads, Settings, Switch};
+        use pengvin_game::recording_threads::Plan;
+        use pengvin_gpu::settings::Card;
+
+        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let rx_6750_xt = [Gpu {
+            sysfs: PathBuf::new(),
+            vendor: AMD,
+            device: "0x73df".into(),
+            revision: String::new(),
+            boot: true,
+            memory: 12 << 30,
+        }];
+
+        // Automatic RDNA 2 default on an unknown build falls back to Plan::Stock and installs cleanly.
+        let mut auto_rdna2 = Settings::default();
+        auto_rdna2.apply_gpu_defaults(&pengvin_core::config::Origins::default(), Some(Card { vendor: AMD, device: 0x73df }));
+        let auto_decided = Decided::at_launch(&Launch {
+            settings: &auto_rdna2,
+            driver: &radv,
+            gpus: &rx_6750_xt,
+            recording_defaulted: true,
+            retail_build: false,
+        });
+        let auto_plan = resolve_recording_plan(&auto_rdna2, &auto_decided, true);
+        assert!(matches!(auto_plan, Plan::Stock));
+        assert!(unsafe { auto_plan.install(None, 0, 0) }.is_ok());
+
+        // Explicit lighting_first on an unknown build keeps Plan::LightingFirst and hits the unsupported-build error.
+        let mut lighting = Settings::default();
+        lighting.experiments.lighting_first = Switch::On;
+        lighting.apply_gpu_defaults(&pengvin_core::config::Origins::default(), Some(Card { vendor: AMD, device: 0x73df }));
+        let lighting_decided = Decided::at_launch(&Launch {
+            settings: &lighting,
+            driver: &radv,
+            gpus: &rx_6750_xt,
+            recording_defaulted: true,
+            retail_build: false,
+        });
+        let lighting_plan = resolve_recording_plan(&lighting, &lighting_decided, true);
+        assert!(matches!(lighting_plan, Plan::LightingFirst));
+        assert!(unsafe { lighting_plan.install(None, 0, 0) }.is_err());
+
+        // Explicit recording_threads on an unknown build keeps Plan::Expanded and hits the unsupported-build error.
+        let mut explicit_threads = Settings::default();
+        explicit_threads.experiments.recording_threads = RecordingThreads(6);
+        explicit_threads.experiments.recording_async_compute = false;
+        let explicit_decided = Decided::at_launch(&Launch {
+            settings: &explicit_threads,
+            driver: &radv,
+            gpus: &rx_6750_xt,
+            recording_defaulted: false,
+            retail_build: false,
+        });
+        let explicit_plan = resolve_recording_plan(&explicit_threads, &explicit_decided, true);
+        assert!(matches!(explicit_plan, Plan::Expanded { threads: 6, keep_async: false }));
+        assert!(unsafe { explicit_plan.install(None, 0, 0) }.is_err());
     }
 }

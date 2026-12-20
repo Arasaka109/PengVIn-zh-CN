@@ -439,7 +439,7 @@ fn performance_settings() -> pengvin_core::diagnostics::perf::Settings {
         },
         ray_tracing: match ray_tracing_mode() {
             crate::settings::RayTracing::On => RayTracing::On,
-            crate::settings::RayTracing::Off => RayTracing::Off,
+            crate::settings::RayTracing::Minimal => RayTracing::Off,
             crate::settings::RayTracing::Custom => RayTracing::Custom,
         },
         ray_traced_parts: (0..3).fold(0, |parts, part| parts | u8::from(ray_traced(part)) << part),
@@ -1133,7 +1133,7 @@ pub fn small_objects_scale() -> f32 { SmallObjects::at(small_objects()).scale() 
 
 fn apply_ray_tracing() {
     let mode = ray_tracing_mode();
-    pengvin_gpu::host_rt::set_ray_tracing(mode != crate::settings::RayTracing::Off);
+    pengvin_gpu::host_rt::set_ray_tracing(mode != crate::settings::RayTracing::Minimal);
     pengvin_gpu::hud::set_ray_tracing(mode.shown([0, 1, 2].map(ray_traced)));
     pengvin_gpu::host_rt::parts::set_parts_off(crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)));
     super::engine::mark_engine_dirty(GI);
@@ -1635,7 +1635,7 @@ mod tests {
         // (mode, reflections, lighting, shadows, parts off)
         let cases = [
             (RayTracing::On, [false, false, false], 0),
-            (RayTracing::Off, [false, true, false], Part::Shadows.bit()),
+            (RayTracing::Minimal, [false, true, false], Part::Shadows.bit()),
             (RayTracing::Custom, [true, true, true], 0),
             (RayTracing::Custom, [false, true, true], Part::Reflections.bit()),
             (RayTracing::Custom, [true, false, false], Part::Lighting.bit() | Part::Shadows.bit()),
@@ -1651,10 +1651,11 @@ mod tests {
         use crate::settings::RayTracing;
         let cases = [
             ("ray_tracing = \"on\"", RayTracing::On),
-            ("ray_tracing = \"off\"", RayTracing::Off),
+            ("ray_tracing = \"off\"", RayTracing::Minimal),
+            ("ray_tracing = \"minimal\"", RayTracing::Minimal),
             ("ray_tracing = \"custom\"", RayTracing::Custom),
             ("ray_tracing = true", RayTracing::On),
-            ("ray_tracing = false", RayTracing::Off),
+            ("ray_tracing = false", RayTracing::Minimal),
         ];
         for (line, want) in cases {
             let dir = tempfile::tempdir().expect("a temporary folder");

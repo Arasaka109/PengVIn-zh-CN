@@ -226,7 +226,7 @@ pengvin_core::section! {
         #[help = "Overrides quality for built-in TAAU (0.5 to 1.0)."]
         pub render_scale: Option<RenderScale> = None,
         #[title = "Upscaler"]
-        #[help = "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from the DLL Manager."]
+        #[help = "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."]
         pub upscaler: Upscaler = Upscaler::Title,
         #[title = "Upscaler quality"]
         #[help = "Lower is faster but blurrier."]
@@ -305,7 +305,7 @@ pengvin_core::section! {
         #[help = "Turn off to save memory and keep ray tracing disabled for the whole session."]
         pub load_ray_tracing: bool = true,
         #[title = "Ray tracing"]
-        #[help = "Custom lets you choose which effects use ray tracing."]
+        #[help = "Minimal turns off most ray-traced effects. Custom lets you choose which ones stay."]
         pub ray_tracing: RayTracing = RayTracing::On,
         #[title = "Ray-traced reflections"]
         #[help = "With Ray tracing on Custom: reflections in glass, water and shiny surfaces."]
@@ -503,7 +503,7 @@ impl Display {
         let enabled = match self.ray_tracing {
             RayTracing::On => true,
             RayTracing::Custom => self.ray_traced_reflections || self.ray_traced_lighting || self.ray_traced_shadows,
-            RayTracing::Off => false,
+            RayTracing::Minimal => false,
         };
         self.load_ray_tracing && enabled && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
     }
@@ -526,8 +526,10 @@ impl Display {
 
     /// Ray tracing as the performance HUD names it: off for the whole run where it is not loaded.
     pub fn ray_tracing_shown(&self) -> (&'static str, &'static str) {
-        let mode = if self.load_ray_tracing { self.ray_tracing } else { RayTracing::Off };
-        mode.shown([self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
+        if !self.load_ray_tracing {
+            return ("Off", "");
+        }
+        self.ray_tracing.shown([self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
     }
 
     pub fn title_gi_off(&self) -> bool {
@@ -559,12 +561,12 @@ impl Display {
     }
 }
 
-/// The `host_rt::parts` switched off: Custom leaves out the ones not picked, Off leaves out shadows; `on` is in `Part::ALL`'s order.
+/// The `host_rt::parts` switched off: Custom leaves out the ones not picked, Minimal leaves out shadows; `on` is in `Part::ALL`'s order.
 pub fn parts_off(mode: RayTracing, on: [bool; 3]) -> u32 {
     use pengvin_gpu::host_rt::parts::Part;
     match mode {
         RayTracing::Custom => Part::ALL.iter().zip(on).filter(|(_, on)| !on).map(|(part, _)| part.bit()).sum(),
-        RayTracing::Off => Part::Shadows.bit(),
+        RayTracing::Minimal => Part::Shadows.bit(),
         RayTracing::On => 0,
     }
 }
@@ -943,10 +945,11 @@ impl SmallObjects {
 }
 
 menu_choice! {
-    /// `display.ray_tracing`: every part, none (the structures wait in system memory), or the parts picked one by one.
+    /// `display.ray_tracing`: every part, the fewest (lighting and shadows left out), or the parts picked one by one.
     RayTracing("display.ray_tracing", rows) {
         On: "on" => "On",
-        Off: "off" => "Off",
+        // Saved as `off`, its name before the rename, so a restored earlier build still reads the config.
+        Minimal: "off" => "Minimal",
         Custom: "custom" => "Custom",
     }
 }
@@ -955,7 +958,7 @@ impl RayTracing {
     pub fn disables_gi(self, lighting: bool) -> bool {
         match self {
             Self::On => false,
-            Self::Off => true,
+            Self::Minimal => true,
             Self::Custom => !lighting,
         }
     }
@@ -967,7 +970,7 @@ impl RayTracing {
     pub fn shown(self, on: [bool; 3]) -> (&'static str, &'static str) {
         match self {
             Self::On => ("On", ""),
-            Self::Off => ("Off", ""),
+            Self::Minimal => ("Minimal", ""),
             Self::Custom => (
                 "Custom",
                 match on {
@@ -985,7 +988,8 @@ impl RayTracing {
     }
 }
 
-/// Also reads the earlier switch, `true` or `false`, as On or Off: configs written before Custom keep working.
+/// Also reads the earlier switch, `true` or `false`, as On or Minimal, and `minimal` as Minimal: configs written before
+/// Custom, or by hand with the shown name, keep working.
 impl<'de> Deserialize<'de> for RayTracing {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -995,7 +999,8 @@ impl<'de> Deserialize<'de> for RayTracing {
             Named(String),
         }
         match Was::deserialize(d)? {
-            Was::Switch(on) => Ok(if on { Self::On } else { Self::Off }),
+            Was::Switch(on) => Ok(if on { Self::On } else { Self::Minimal }),
+            Was::Named(name) if name == "minimal" => Ok(Self::Minimal),
             Was::Named(name) => Self::NAMES.iter().position(|&v| v == name)
                 .map(|index| Self::ALL[index])
                 .ok_or_else(|| serde::de::Error::unknown_variant(&name, Self::NAMES)),
@@ -2020,9 +2025,10 @@ impl Settings {
             let gpu = selected?;
             Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
         });
+        let rdna2 = card.is_some_and(|card| card.vendor == AMD && MenuFacts::discrete_rdna2(card.device));
         if matches!(origins.of("display.frame_start"), Source::Default) {
             let gpu_timed = card.is_some_and(|card| {
-                card.vendor == AMD && matches!(card.device, 0x73ef | 0x73ff)
+                card.vendor == AMD && MenuFacts::discrete_rdna2(card.device)
                     || MenuFacts::discrete_rdna3(card.vendor, card.device)
                     || card.vendor == AMD && card.device == 0x1586 && selected.is_some_and(|gpu| {
                         matches!(gpu.revision.as_str(), "0xc1" | "0xc3" | "0xc6" | "0xd1")
@@ -2031,7 +2037,6 @@ impl Settings {
             self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
         }
         if matches!(origins.of("dev.compute_lanes"), Source::Default) {
-            let rdna2 = card.is_some_and(|card| card.vendor == AMD && MenuFacts::discrete_rdna2(card.device));
             self.dev.compute_lanes = !rdna2 || self.display.frame_generation == FrameGeneration::Fsr;
         }
         if matches!(origins.of("experiments.kept_mb"), Source::Default) {
@@ -2042,6 +2047,32 @@ impl Settings {
             } else {
                 pengvin_gpu::settings::KeptMb::default()
             };
+        }
+        let threads_default = matches!(origins.of("experiments.recording_threads"), Source::Default);
+        let async_default = matches!(origins.of("experiments.recording_async_compute"), Source::Default);
+        if rdna2 && self.experiments.lighting_first != Switch::On {
+            if threads_default && async_default {
+                self.experiments.recording_threads = RecordingThreads(8);
+                self.experiments.recording_async_compute = false;
+            } else if threads_default && !self.experiments.recording_async_compute {
+                self.experiments.recording_threads = RecordingThreads(8);
+            } else if async_default && self.experiments.recording_threads.0 >= 6 {
+                self.experiments.recording_async_compute = false;
+            } else {
+                if threads_default {
+                    self.experiments.recording_threads = RecordingThreads(5);
+                }
+                if async_default {
+                    self.experiments.recording_async_compute = true;
+                }
+            }
+        } else {
+            if threads_default {
+                self.experiments.recording_threads = RecordingThreads(5);
+            }
+            if async_default {
+                self.experiments.recording_async_compute = true;
+            }
         }
     }
 }
@@ -2132,8 +2163,10 @@ impl Settings {
         crate::run::driver::Driver::choose(self, &gpus).supports_ray_regeneration(&gpus)
     }
 
-    pub fn dlss_files(&self) -> dlss::Files {
-        dlss::Files::new(&self.paths.dlss(), self.display.dlss_preset, self.display.ray_reconstruction)
+    pub fn dlss_files(&self, native: bool) -> dlss::Files {
+        let mut files = dlss::Files::new(&self.paths.dlss(), self.display.dlss_preset, self.display.ray_reconstruction);
+        files.native = native;
+        files
     }
 
     pub fn live_upscaling(&self) -> bool {
@@ -2160,7 +2193,12 @@ impl Settings {
     }
 }
 
-fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Settings {
+fn gpu_settings(
+    s: &Settings,
+    decided: &Decided,
+    driver: &crate::run::driver::Driver,
+    files: Option<&dlss::Files>,
+) -> pengvin_gpu::settings::Settings {
     use pengvin_gpu::settings::FsrPresenter;
     let fsr_presenter = if s.display.hud {
         FsrPresenter::PacedOnly
@@ -2169,6 +2207,7 @@ fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Setti
     } else {
         FsrPresenter::Amd
     };
+    let ngx = files.and_then(crate::setup::ngx);
     pengvin_gpu::settings::Settings {
         cache: s.paths.cache.clone(),
         shader_cache_bytes: s.run.shader_cache.mib().saturating_mul(1 << 20),
@@ -2194,18 +2233,20 @@ fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Setti
         world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
         card_detail: s.profiling.gpu,
         deep: pengvin_gpu::settings::Deep { bare_every: s.profiling.bare_every, every: s.profiling.deep_every, slow_ms: s.profiling.deep_slow_ms },
-        ray_tracing: s.display.ray_tracing != RayTracing::Off,
+        ray_tracing: s.display.ray_tracing != RayTracing::Minimal,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         radiance_cache: s.display.radiance_cache,
         load_ray_tracing: s.display.load_ray_tracing,
-        dlss: if s.display.upscaler == Upscaler::Dlss
+        dlss: if s.display.upscaler == Upscaler::Dlss || ngx.is_some()
             || (s.live_upscaling() && [dlss::ENGINE, dlss::LEGACY].iter().any(|name| s.paths.dlss().join(name).is_file()))
         {
             Dlss::M
         } else {
             Dlss::Off
         },
+        ngx,
         apex_nr: s.prepare_apex().then(|| dlssg::Asked {
+            use_nvxrt: false,
             folder: s.paths.apex_nr(),
             mode: if s.display.frame_generation == FrameGeneration::ApexNr { dlssg::Mode::Apex } else { dlssg::Mode::Off },
             shown: s.display.frame_generation_frames,
@@ -2229,6 +2270,7 @@ fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Setti
         }),
         benchmark_allow_fg: s.dev.benchmark_allow_fg,
         dlssg: s.prepare_dlssg().then(|| dlssg::Asked {
+            use_nvxrt: !driver.is_proprietary_nvidia(s),
             mode: s.display.frame_generation.dlssg(),
             shown: s.display.frame_generation_frames,
             folder: s.paths.dlssg(),
@@ -2275,10 +2317,15 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
         mouse_tune: s.input.mouse_tune.clone(),
         rico: s.dev.rico.clone(),
     });
-    let (runtime, title, fly) = session_settings(&s);
+    let gpus = crate::run::driver::gpus();
+    let driver = crate::run::driver::Driver::choose(&s, &gpus);
+    let dlss = (s.display.upscaler == Upscaler::Dlss || s.live_upscaling()).then(|| driver.dlss_files(&s, &gpus));
+    let gpu = gpu_settings(&s, decided, &driver, dlss.as_ref());
+    let (mut runtime, title, fly) = session_settings(&s);
+    runtime.frame_generation |= s.live_upscaling() && gpu.ngx.as_ref().is_some_and(|libs| libs.reconstruction);
     pengvin_runtime::settings::install(runtime, title);
     pengvin_game::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
-    pengvin_gpu::settings::install(gpu_settings(&s, decided));
+    pengvin_gpu::settings::install(gpu);
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
         add_ons: s.title.add_ons,
@@ -2287,7 +2334,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
         #[cfg(feature = "launcher")]
         text_entry: crate::gui::ask::from_the_title,
         frame_generation: s.display.frame_generation == FrameGeneration::Fsr && s.display.fidelityfx().preset().is_some(),
-        dlss: (s.display.upscaler == Upscaler::Dlss).then(|| s.dlss_files()),
+        dlss: dlss.filter(|_| s.display.upscaler == Upscaler::Dlss),
         mute: s.audio.mute,
         speakers: s.audio.speakers,
         keyboard_mouse: s.input.keyboard_mouse,
@@ -2342,6 +2389,20 @@ mod tests {
     use pengvin_game::graphics_settings::Preset;
 
     #[test]
+    fn ray_tracing_reads_minimal_by_every_name_it_had_and_saves_the_old_one() {
+        use super::RayTracing;
+        for (raw, read) in [
+            (toml::Value::String("off".into()), RayTracing::Minimal),
+            (toml::Value::String("minimal".into()), RayTracing::Minimal),
+            (toml::Value::Boolean(false), RayTracing::Minimal),
+            (toml::Value::Boolean(true), RayTracing::On),
+        ] {
+            assert_eq!(raw.clone().try_into::<RayTracing>().unwrap(), read, "{raw}");
+        }
+        assert_eq!(toml::Value::try_from(RayTracing::Minimal).unwrap(), toml::Value::String("off".into()));
+    }
+
+    #[test]
     fn the_launch_starts_without_global_illumination_where_ray_traced_lighting_is_off() {
         let display = |load, ray_tracing, lighting| super::Display {
             load_ray_tracing: load,
@@ -2349,11 +2410,11 @@ mod tests {
             ray_traced_lighting: lighting,
             ..super::Display::default()
         };
-        use super::RayTracing::{Custom, Off, On};
+        use super::RayTracing::{Custom, Minimal, On};
         for (load, mode, lighting, off) in [
             (true, On, true, false),
             (true, On, false, false),
-            (true, Off, true, true),
+            (true, Minimal, true, true),
             (true, Custom, true, false),
             (true, Custom, false, true),
             (false, On, true, true),
@@ -3111,5 +3172,55 @@ mod_menu = false
             Upscaler::Dlss,
             "profile display.dlss = \"m\" over fsr4 selects DLSS"
         );
+    }
+
+    #[test]
+    fn discrete_rdna2_defaults_recording_async_compute_off_without_affecting_other_gpus() {
+        let cases = [
+            ("Navi 21 (RX 6900 XT)", "1002:73bf", 8, false),
+            ("Navi 22 (RX 6750 XT)", "1002:73df", 8, false),
+            ("Navi 23 (RX 6600 XT)", "1002:73ff", 8, false),
+            ("RDNA 2 iGPU (Rembrandt)", "1002:1681", 5, true),
+            ("RDNA 2 iGPU (Raphael)", "1002:164e", 5, true),
+            ("RDNA 3 (RX 7900 XTX)", "1002:744c", 5, true),
+            ("RDNA 4 (RX 9070 XT)", "1002:7550", 5, true),
+            ("NVIDIA (RTX 4090)", "10de:2684", 5, true),
+        ];
+        for (name, gpu, want_threads, want_async) in cases {
+            let exp = resolved(&format!("[driver]\ngpu = \"{gpu}\"\n"), None, &[]).settings.experiments;
+            assert_eq!(exp.recording_threads, RecordingThreads(want_threads), "{name}: threads");
+            assert_eq!(exp.recording_async_compute, want_async, "{name}: async compute");
+            assert!(exp.conflict().is_none(), "{name}: default must not conflict");
+        }
+
+        // Re-applying defaults for another GPU resets default-origin values cleanly.
+        let mut settings = Settings::default();
+        let origins = Origins::default();
+        settings.apply_gpu_defaults(&origins, Some(Card { vendor: 0x1002, device: 0x73df }));
+        assert_eq!(settings.experiments.recording_threads, RecordingThreads(8));
+        assert!(!settings.experiments.recording_async_compute);
+        settings.apply_gpu_defaults(&origins, Some(Card { vendor: 0x1002, device: 0x744c }));
+        assert_eq!(settings.experiments.recording_threads, RecordingThreads(5));
+        assert!(settings.experiments.recording_async_compute);
+    }
+
+    #[test]
+    fn discrete_rdna2_recording_defaults_respect_explicit_overrides_and_conflicts() {
+        let cases = [
+            ("explicit 5 threads keeps async on", "[experiments]\nrecording_threads = 5\n", 5, true, false),
+            ("explicit 6 threads defaults async off", "[experiments]\nrecording_threads = 6\n", 6, false, false),
+            ("explicit async on keeps 5 threads", "[experiments]\nrecording_async_compute = true\n", 5, true, false),
+            ("explicit async off selects 8 threads", "[experiments]\nrecording_async_compute = false\n", 8, false, false),
+            ("explicit 7 threads and async on honored", "[experiments]\nrecording_threads = 7\nrecording_async_compute = true\n", 7, true, false),
+            ("lighting_first on keeps 5 threads and async on", "[experiments]\nlighting_first = \"on\"\n", 5, true, false),
+            ("explicit 5 threads with async off still conflicts", "[experiments]\nrecording_threads = 5\nrecording_async_compute = false\n", 5, false, true),
+        ];
+        for (name, extra, want_threads, want_async, want_conflict) in cases {
+            let text = format!("[driver]\ngpu = \"1002:73df\"\n{extra}");
+            let exp = resolved(&text, None, &[]).settings.experiments;
+            assert_eq!(exp.recording_threads, RecordingThreads(want_threads), "{name}: threads");
+            assert_eq!(exp.recording_async_compute, want_async, "{name}: async compute");
+            assert_eq!(exp.conflict().is_some(), want_conflict, "{name}: conflict");
+        }
     }
 }

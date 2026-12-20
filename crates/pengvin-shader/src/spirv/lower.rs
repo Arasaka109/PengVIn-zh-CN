@@ -292,6 +292,10 @@ pub(crate) struct LoweringCtx<'a> {
     gather_entry: Option<usize>,
     gather: Option<Box<gather::Gather>>,
     lds_sink: bool,
+    pub(super) tree_key: Option<u32>,
+    pub(super) child_secondary: Option<u32>,
+    pub(super) child_root: Option<[u32; 5]>,
+    pub(super) tree_near: Option<u32>,
     scratch_var: Option<u32>,
     scratch_dwords: u32,
 
@@ -708,6 +712,7 @@ pub(crate) fn lower_program<'a>(
     rq: &'a super::rayquery::Plan,
     flat: Option<u32>,
     mut w64: super::wave64::Wave64Vars,
+    paired_mesh: Option<super::task::PairedMesh>,
     trace: Option<&mut super::family::Trace>,
 ) -> Result<CompiledShader, SpirvError> {
     let wave_halves = w64.halves;
@@ -991,6 +996,10 @@ pub(crate) fn lower_program<'a>(
         s83_bloom: fast_lds_bloom && lds_dwords == 2048 && opts.wave64 && S83_BLOOM.is(&plan.program, opts),
         s49_injection: fast_lds_wave32 && lds_dwords == 768 && S49_INJECTION.is(&plan.program, opts),
         lds_sink: lds_dwords.max(1) < max_lds_bytes / 4,
+        tree_key: None,
+        child_secondary: None,
+        child_root: None,
+        tree_near: None,
         scratch_var: None,
         scratch_dwords,
         ps_plan: super::psin::PsPlan::default(),
@@ -1226,6 +1235,7 @@ pub(crate) fn lower_program<'a>(
         }
         _ => None,
     };
+    let paired_mesh = paired_mesh.filter(|_| plan.is_none() && trace.is_none());
     let exact_mesh = matches!(mesh.as_ref().and_then(|p| p.counts), Some(Counts::Exact(_)));
     if opts.mesh_draws && (!opts.native_rdna3() || opts.mesh_statistics
         || opts.mesh_rows && opts.target.quad_mask_word
@@ -1254,7 +1264,7 @@ pub(crate) fn lower_program<'a>(
             ctx.mesh_stream = Some((layout, address));
         }
         ctx.init_stage_inputs(exact_mesh, pixel_draw.map(|(row, _)| row))?;
-        if ctx.ngg() && !exact_mesh {
+        if ctx.ngg() && !exact_mesh && paired_mesh.is_none() {
             ctx.init_ngg_outputs();
         }
         if super::task::fed_mesh(opts) {
@@ -1381,9 +1391,14 @@ pub(crate) fn lower_program<'a>(
                     .into(),
             ));
         }
-        if let Some(uniform_plan) = ctx.plan_uniform_w64_mesh() {
+        let uniform_plan = ctx.plan_uniform_w64_mesh();
+        let mesh = uniform_plan.as_ref().and_then(|p| p.exact_mesh(cfg, paired_mesh.as_ref()?));
+        if paired_mesh.is_some() && mesh.is_none() {
+            ctx.init_ngg_outputs();
+        }
+        if let Some(uniform_plan) = uniform_plan {
             super::wave64::uniform_w64_census(|c| c.path = "uniform_w64");
-            ctx.lower_uniform_w64_mesh(&uniform_plan)?;
+            ctx.lower_uniform_w64_mesh(&uniform_plan, mesh)?;
         } else if let Some(masked_plan) = ctx.plan_masked_w64_compute() {
             super::wave64::uniform_w64_census(|c| {
                 c.path = "masked_w64_compute";
@@ -4484,6 +4499,16 @@ impl<'a> LoweringCtx<'a> {
         self.store_mesh_draw(lane);
     }
 
+    fn ngg_count_slots(&mut self) -> [u32; 2] {
+        let ty = self.b.ty_u32();
+        let lds = self.lds_var();
+        let ptr = self.b.ty_ptr(SC_WORKGROUP, ty);
+        [1, 0].map(|i| {
+            let index = self.b.const_u32(i);
+            self.b.access_chain(ptr, lds, &[index])
+        })
+    }
+
     fn share_ngg_counts(&mut self, regs: [u8; 2]) {
         let ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -4493,21 +4518,14 @@ impl<'a> LoweringCtx<'a> {
         let lane = self.subgroup_local_id();
         let leader = self.b.emit_res(OP_I_EQUAL, bool_ty, &[lane, zero]);
         let write = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[sender, leader]);
-        let lds = self.lds_var();
-        let ptr = self.b.ty_ptr(SC_WORKGROUP, ty);
-        let slots = [1, 0].map(|i| {
-            let index = self.b.const_u32(i);
-            self.b.access_chain(ptr, lds, &[index])
-        });
+        let slots = self.ngg_count_slots();
         let values = regs.map(|r| self.read_sgpr(r));
         self.if_then(write, |ctx| {
             for i in 0..2 {
                 ctx.b.store(slots[i], values[i]);
             }
         });
-        let wg = self.b.const_u32(SCOPE_WORKGROUP);
-        let sem = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY);
-        self.b.emit(OP_CONTROL_BARRIER, &[wg, wg, sem]);
+        self.workgroup_barrier();
         for i in 0..2 {
             let shared = self.b.load(ty, slots[i]);
             let count = self.b.select(ty, sender, values[i], shared);
@@ -4558,7 +4576,6 @@ impl<'a> LoweringCtx<'a> {
         self.task.ids = Default::default();
         self.task.pending_ids = None;
 
-        let bool_ty = self.b.ty_bool();
         let counts = match plan.counts {
             Some(Counts::Exact(_)) => Some(self.set_ngg_counts(&plan.exports)),
             Some(Counts::Shared(regs)) => {
@@ -4567,6 +4584,40 @@ impl<'a> LoweringCtx<'a> {
             }
             None => None,
         };
+        self.export_ngg_mesh(plan, counts)?;
+        Ok(false)
+    }
+
+    pub(super) fn export_paired_ngg(&mut self, plan: super::task::MeshPlan<'_>) -> Result<(), SpirvError> {
+        // The group broadcast uses LDS word 2. The exact proof excludes LDS
+        // until the count exchange, and mesh_exports excludes it from both
+        // remaining bodies, so words 0 and 1 belong to the exchange alone.
+        let ty = self.b.ty_u32();
+        let slots = self.ngg_count_slots();
+        let lane = self.load_local_invocation_index();
+        let zero = self.b.const_u32(0);
+        let bool_ty = self.b.ty_bool();
+        let sender = self.b.emit_res(OP_I_EQUAL, bool_ty, &[lane, zero]);
+        self.if_then(sender, |ctx| {
+            for (slot, guard) in slots.into_iter().zip(&plan.exports) {
+                let value = ctx.read_op_u32(&guard.count);
+                ctx.b.store_workgroup(slot, value);
+            }
+        });
+        self.workgroup_barrier();
+        let counts = slots.map(|slot| self.b.load_workgroup(ty, slot));
+        self.fill_exec();
+        self.b.emit(OP_SET_MESH_OUTPUTS_EXT, &counts);
+        self.mesh_outputs_set = true;
+        self.export_ngg_mesh(plan, Some(counts))
+    }
+
+    fn export_ngg_mesh(
+        &mut self,
+        plan: super::task::MeshPlan<'_>,
+        counts: Option<[u32; 2]>,
+    ) -> Result<(), SpirvError> {
+        let bool_ty = self.b.ty_bool();
         for (i, guard) in plan.exports.iter().enumerate() {
             let (count, lane) = match counts {
                 Some(pair) => (pair[i], self.load_local_invocation_index()),
@@ -4588,7 +4639,7 @@ impl<'a> LoweringCtx<'a> {
                 Ok(())
             })?;
         }
-        Ok(false)
+        Ok(())
     }
 
     fn lower_all_lanes_where<T>(
@@ -6353,6 +6404,12 @@ impl<'a> LoweringCtx<'a> {
         } else {
             self.plan.space(inst.offset)
         };
+        if self.opts.child_fade && self.opts.stage == super::ShaderStage::Compute {
+            super::tree_child::fade(self);
+        }
+        if self.opts.tree_fade && self.opts.stage == super::ShaderStage::Compute {
+            super::tree::fade(self);
+        }
         if self.rq_cb_commit_capture.is_some() {
             self.flush_pending_rfl();
             self.rq_capture_callback_commit(inst.offset);

@@ -1,9 +1,13 @@
 //! Scale mesh detail independently of the final 3D cutoff. Keep the
 //! billboard request early and apply the same fade band in either direction.
 
+mod children;
+mod occlusion;
+mod textures;
+mod transitions;
+
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use pengvin_game::hooks::TreeLod;
@@ -26,7 +30,6 @@ static TREE_VTABLE: AtomicUsize = AtomicUsize::new(0);
 
 static SCALE: AtomicU32 = AtomicU32::new(DEFAULT.to_bits());
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
-static MODEL: AtomicUsize = AtomicUsize::new(0);
 static INSTANCE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
@@ -42,6 +45,7 @@ pub fn set(value: f32) {
     if value.is_finite() {
         let snapped = (value.clamp(MIN, MAX) / STEP).round() * STEP;
         SCALE.store(snapped.to_bits(), Ordering::Relaxed);
+        publish_billboard_fade();
     }
 }
 
@@ -66,79 +70,56 @@ const MAX_DISTANCE: u16 = 500;
 const FADE_WIDTH: u16 = 20;
 const FADE_START: u16 = MAX_DISTANCE - FADE_WIDTH;
 
-fn extended_start(stock: f32, multiplier: f32, limit: f32) -> f32 {
-    let desired = scaled(stock, multiplier);
-    if multiplier > DEFAULT && stock.is_finite() && stock > 0.0 {
-        desired.min(stock.max(limit))
-    } else {
-        desired
-    }
-}
-
+// Keep a longer authored range for distant groups. Their billboard may
+// remain visible after the mesh has finished its handoff.
 fn handoff(stock: f32, multiplier: f32) -> f32 {
-    extended_start(stock, multiplier, f32::from(FADE_START))
+    scaled(stock, multiplier).min(stock.max(f32::from(FADE_START)))
 }
 
-// The cached billboard cutoff is shared by the type, before instance
-// scaling. A 480 m cutoff can suppress the fallback out to 720 m on a
-// 1.5x tree. Budget for the largest scale observed on the road and bridge.
-// Smaller instances can overlap longer. Keep their mesh fade unchanged.
-const BILLBOARD_SCALE_BUDGET: f32 = 1.5;
+// Type +0x58 is the authored start. The title clamps the per-instance
+// size to at least one. Stop at the first of the instance, drawable and
+// world bounds. The last twenty metres belong to both representations.
+fn mesh_end(base: f32, size: f32, drawable: u32, multiplier: f32) -> f32 {
+    if !base.is_finite() || base <= 0. || !size.is_finite() || size <= 0. || drawable == 0 {
+        return 0.;
+    }
+    let instance = base * size.max(1.);
+    let start = (instance.min(drawable as f32) * multiplier).min(f32::from(FADE_START));
+    start + f32::from(FADE_WIDTH)
+}
 
-fn billboard_start(stock: f32, multiplier: f32) -> f32 {
-    extended_start(
-        stock,
-        multiplier,
-        f32::from(FADE_START) / BILLBOARD_SCALE_BUDGET,
-    )
+fn publish_billboard_fade() {
+    // The packed billboard ramps up over the last FADE_WIDTH metres.
+    pengvin_gpu::d3d12x::set_tree_handoff(current_multiplier(), f32::from(MAX_DISTANCE));
 }
 
 fn current_multiplier() -> f32 {
     if available() { scale() } else { DEFAULT }
 }
 
-extern "win64" fn model(metadata: usize) -> f32 {
-    // SAFETY: both verified callers use the same unary getter. Preserve
-    // its null-type fallback, and always recompute from the authored range.
-    let original = unsafe {
-        std::mem::transmute::<usize, extern "win64" fn(usize) -> f32>(MODEL.load(Ordering::Acquire))
-    };
-    let stock = original(metadata);
-    if metadata == 0 {
-        return stock;
-    }
-    let multiplier = current_multiplier();
-    let result = billboard_start(stock, multiplier);
-    if multiplier != DEFAULT && stock > 0.0 {
-        static FIRST: Once = Once::new();
-        FIRST.call_once(|| tracing::info!(stock, multiplier, result, "tree LOD: model handoff"));
-    }
-    result
-}
-
-// The final CPU visibility lane is an inclusive outer bound. The drawable
-// instead takes the start of the transition and adds FADE_WIDTH itself.
-// Keep the mesh eligible throughout that transition, including when a
-// child group has already started replacing its parent billboard.
-fn instance_end(stock: f32, multiplier: f32) -> f32 {
-    let start = handoff(stock, multiplier);
-    if start > stock && stock > 0.0 {
-        start + f32::from(FADE_WIDTH)
-    } else {
-        start
-    }
-}
-
 extern "win64" fn instance(index: u32, size: f32) -> f32 {
+    // The verified caller at DE1DC4 has already checked this type and
+    // its imposter flag. Use the same table as 4EF3620 and bypass the
+    // additional view multiply in 5070575. The caller adds the bounds.
+    let multiplier = current_multiplier();
+    if multiplier > DEFAULT && index != u32::MAX {
+        let types = unsafe { (TYPES.load(Ordering::Relaxed) as *const usize).read_unaligned() };
+        if types != 0 {
+            let metadata = types + index as usize * 0xe0;
+            let base = unsafe { ((metadata + 0x58) as *const f32).read_unaligned() };
+            let end = mesh_end(base, size, u32::MAX, multiplier);
+            if end > 0. {
+                return end;
+            }
+        }
+    }
     // SAFETY: the imposter branch passes the type in ECX and size in XMM1.
-    // The title's unmodified getter includes both the view and instance
-    // scales. Its caller adds the spatial bounds margin after this call.
     let original = unsafe {
         std::mem::transmute::<usize, extern "win64" fn(u32, f32) -> f32>(
             INSTANCE.load(Ordering::Acquire),
         )
     };
-    instance_end(original(index, size), current_multiplier())
+    original(index, size)
 }
 
 extern "win64" fn batches() -> f32 {
@@ -211,7 +192,7 @@ struct Requests {
     key: Option<RequestKey>,
     occupied: Vec<u8>,
     expanded: Vec<Radii>,
-    changed: usize,
+    changed: bool,
 }
 
 thread_local! {
@@ -288,14 +269,14 @@ unsafe fn approach_input(
                 blocks,
             );
             let flags = key.flags as *const u16;
-            let mut changed = 0;
+            let mut changed = false;
             // Expand every eligible row, including those outside the current
             // camera's X range. Later queries reuse this column at other points.
             for i in 0..count {
                 if *flags.add(i) >> 9 == 4 && mesh_map(store, i) {
                     let r2 = &mut scratch.expanded[i / 8].0[i % 8];
                     *r2 = request_radius2(*r2, outer);
-                    changed += 1;
+                    changed = true;
                 }
             }
             scratch.occupied.clear();
@@ -303,12 +284,9 @@ unsafe fn approach_input(
             scratch.changed = changed;
             scratch.key = Some(key);
         }
-        let changed = scratch.changed;
-        if changed == 0 {
+        if !scratch.changed {
             return None;
         }
-        static FIRST: Once = Once::new();
-        FIRST.call_once(|| tracing::info!(outer, count, changed, "tree LOD: mesh map requests"));
         let mut copy = Spatial([MaybeUninit::uninit(); 34]);
         for off in [8, 0x18, 0x20, 0x48, 0x50, 0x60, 0x70, 0x108] {
             copy.0[off / 8] = ((grid + off) as *const MaybeUninit<usize>).read();
@@ -354,11 +332,9 @@ fn activation_range(stock: u16, model: u32, outer: f32) -> u16 {
     // before adding the authored margin for trees near the group's edge.
     // A group already beyond the cap retains its entire stock range.
     let base = model.min(u32::from(stock)) as u16;
-    let reach = (f32::from(base) * outer).ceil() as u16;
+    let reach = handoff(f32::from(base), outer).ceil() as u16;
     let margin = stock - base;
-    margin
-        .saturating_add(reach.min(base.max(FADE_START)))
-        .min(u16::MAX - 1)
+    margin.saturating_add(reach).min(u16::MAX - 1)
 }
 
 type Filter = extern "win64" fn(usize, usize, usize, *mut i32);
@@ -386,6 +362,24 @@ unsafe fn tree_model(actor: usize, class: usize, types: usize) -> Option<u32> {
     }
 }
 
+// The occupied-cell test at 0xA5B43 applies the view scalar *after*
+// filtering. Cap only the extension, in world metres, before that multiply.
+fn grid_range(stock: f32, outer: f32, view: f32) -> f32 {
+    if !view.is_finite()
+        || view <= 0.0
+        || !stock.is_finite()
+        || stock <= 0.0
+        || !outer.is_finite()
+        || outer <= DEFAULT
+    {
+        return stock;
+    }
+    // Cancel the scalar applied by A5B43 on the local tree row alone.
+    // A longer far-map radius still has to cover its native billboards.
+    let radius = (stock * outer).min(stock.max(f32::from(MAX_DISTANCE))) / view;
+    if radius.is_finite() { radius } else { stock }
+}
+
 // Only the flags and the input directory are consumed from the group.
 // The compact path offsets 18 column pointers at +0x50 (0x4F45F20).
 // The other path unpacks 80-byte rows from +8 (0x4F322A0).
@@ -400,6 +394,7 @@ unsafe fn adjusted_group(
     start: usize,
     count: usize,
     outer: f32,
+    view: f32,
     scratch: &mut Vec<MaybeUninit<u128>>,
     class: usize,
     types: usize,
@@ -418,20 +413,46 @@ unsafe fn adjusted_group(
             return None;
         }
         let data = rows + start * stride;
+        let bytes = (count * stride).next_multiple_of(16);
+        let far = if compact {
+            ((group + 0x60) as *const usize).read_unaligned()
+        } else {
+            rows + 0x10
+        };
+        let separate = compact && far != 0;
         let mut copy = None;
         for i in 0..count {
             let at = i * stride + field;
             let word = ((data + at) as *const u32).read_unaligned();
-            if (word >> 16) & 15 != 12 {
+            let kind = (word >> 16) & 15;
+            if !matches!(kind, 4 | 12) || actors == 0 {
                 continue;
             }
             let ptr = actors + (start + i) * if compact { 8 } else { stride };
             let actor = (ptr as *const usize).read_unaligned();
-            let Some(model) = tree_model(actor, class, types) else {
+            // The linked actor's own range already excludes its 20 m fade.
+            // Unlike a group there is no extra spatial margin to preserve.
+            let model = if kind == 4 {
+                if word as u16 == 0
+                    || word as u16 == u16::MAX
+                    || children::linked(actor, class, types).is_none()
+                {
+                    continue;
+                }
+                u32::from(word as u16)
+            } else if let Some(model) = tree_model(actor, class, types) {
+                model
+            } else {
                 continue;
             };
             let range = activation_range(word as u16, model, outer);
-            if range == word as u16 {
+            let stock = if far != 0 {
+                ((far + (start + i) * stride) as *const f32).read_unaligned()
+            } else {
+                0.0
+            };
+            let radius = grid_range(stock, outer, view);
+            if range == word as u16 && radius.to_bits() == stock.to_bits() {
                 continue;
             }
             if copy.is_none() {
@@ -446,12 +467,23 @@ unsafe fn adjusted_group(
                 }
                 // Packed SIMD input includes padding to a full four lanes.
                 // Row unpacking clamps each final lane to the last real row.
-                let bytes = (count * stride).next_multiple_of(16);
-                scratch.resize(bytes / 16, MaybeUninit::uninit());
+                scratch.resize(
+                    (bytes / 16) * if separate { 2 } else { 1 },
+                    MaybeUninit::uninit(),
+                );
                 let dst = scratch.as_mut_ptr().cast::<MaybeUninit<u8>>();
                 std::ptr::copy_nonoverlapping(data as *const MaybeUninit<u8>, dst, bytes);
                 // The filter adds the job's original start to the column base.
                 header.0[offset / 8].write((dst as usize).wrapping_sub(start * stride));
+                if separate {
+                    let column = dst.add(bytes);
+                    std::ptr::copy_nonoverlapping(
+                        (far + start * stride) as *const MaybeUninit<u8>,
+                        column,
+                        bytes,
+                    );
+                    header.0[12].write((column as usize).wrapping_sub(start * stride));
+                }
                 copy = Some(header);
             }
             scratch
@@ -460,17 +492,15 @@ unsafe fn adjusted_group(
                 .add(at)
                 .cast::<u16>()
                 .write_unaligned(range);
-            static FIRST: Once = Once::new();
-            FIRST.call_once(|| {
-                tracing::info!(
-                    compact,
-                    outer,
-                    stock = word as u16,
-                    model,
-                    range,
-                    "tree LOD: group activation"
-                )
-            });
+            if radius.to_bits() != stock.to_bits() {
+                let pos = if compact { bytes } else { 0x10 };
+                scratch
+                    .as_mut_ptr()
+                    .cast::<u8>()
+                    .add(pos + i * stride)
+                    .cast::<f32>()
+                    .write_unaligned(radius);
+            }
         }
         copy
     }
@@ -481,8 +511,8 @@ extern "win64" fn activation(ctx: usize, out: usize, group: usize, count: *mut i
     // owns the start index, and the worker returns only compacted values.
     let original =
         unsafe { std::mem::transmute::<usize, Filter>(ACTIVATION.load(Ordering::Acquire)) };
-    let outer = scale();
-    if !available() || outer <= DEFAULT || unsafe { *count } <= 0 {
+    let outer = current_multiplier();
+    if outer <= DEFAULT || unsafe { *count } <= 0 {
         return original(ctx, out, group, count);
     }
     ROWS.with(|storage| {
@@ -492,11 +522,19 @@ extern "win64" fn activation(ctx: usize, out: usize, group: usize, count: *mut i
         let local = unsafe {
             let start = ((ctx + 0x1ec) as *const u32).read_unaligned() as usize;
             let types = (TYPES.load(Ordering::Relaxed) as *const usize).read_unaligned();
+            // The filter and per-view worker share the job's view bank.
+            let bank = (ctx as *const usize).read_unaligned();
+            let view = if bank == 0 {
+                0.0
+            } else {
+                ((bank + 0x2861c) as *const f32).read_unaligned()
+            };
             adjusted_group(
                 group,
                 start,
                 *count as usize,
                 outer,
+                view,
                 &mut rows,
                 GROUP_VTABLE.load(Ordering::Relaxed),
                 types,
@@ -518,6 +556,23 @@ unsafe fn is_tree(this: usize) -> bool {
     }
 }
 
+// The title also uses this selector to choose shadow casters. Even when
+// the camera skips intermediate meshes, those views can require LOD 1.
+const MAIN_VIEW: u32 = 35;
+
+// SAFETY: a non-null view must be live for the selector call.
+unsafe fn view_multiplier(view: usize, multiplier: f32) -> f32 {
+    if multiplier <= DEFAULT || view == 0 {
+        return DEFAULT;
+    }
+    // SAFETY: the title reads the view ID at +8 before filtering the mask.
+    if unsafe { ((view + 8) as *const u32).read_unaligned() } == MAIN_VIEW {
+        multiplier
+    } else {
+        DEFAULT
+    }
+}
+
 // The per-view selector computes near and far levels from the bounds,
 // then intersects that range with the visibility masks. It reads the
 // authored distances independently of the GPU threshold getter.
@@ -534,15 +589,80 @@ extern "win64" fn selection(
     // to the verified routine, with the additional scale argument in XMM3.
     let original =
         unsafe { std::mem::transmute::<usize, Selection>(SELECTION.load(Ordering::Acquire)) };
-    let multiplier = scale();
-    let value = if available() && multiplier != DEFAULT && unsafe { is_tree(this) } {
-        static FIRST: Once = Once::new();
-        FIRST.call_once(|| tracing::info!(multiplier, stock, "tree LOD: per-view mesh range"));
+    // SAFETY: the selector owns this view for the duration of both level queries.
+    let multiplier = unsafe { view_multiplier(view, current_multiplier()) };
+    let tree = multiplier > DEFAULT && unsafe { is_tree(this) };
+    let value = if tree {
         scaled(stock, multiplier)
     } else {
         stock
     };
-    original(this, pass, view, value, output)
+    // Only the registered tree path above increases the scale. Both level
+    // queries run synchronously inside this call, before the mask is built.
+    let model = if tree {
+        // SAFETY: the selector reads this model from the live tree drawable.
+        unsafe { ((this + 8) as *const usize).read_unaligned() }
+    } else {
+        0
+    };
+    // The title's level query still consumes its own view scale. Keep
+    // eligibility conservative for both its range and the fixed GPU range.
+    let live = if tree { original_scale(this) } else { 1. };
+    let result = transitions::select(model, view, multiplier, live, || {
+        original(this, pass, view, value, output)
+    });
+    if tree && output != 0 {
+        // SAFETY: only the verified tree subclass enters this path. Its
+        // multi-level selector writes a level mask for the active view.
+        unsafe { record_selection(this, output) };
+    }
+    result
+}
+
+// SAFETY: the drawable and output must be live through the main selector call.
+unsafe fn record_selection(this: usize, output: usize) {
+    unsafe {
+        let mask = (output as *const u16).read_unaligned();
+        let eligible = ((this + 0x2d2) as *const u8).read();
+        if mask & u16::from(eligible) & 31 == 0 {
+            return;
+        }
+        // The constructor at 0xB6042 copies the instance array for class
+        // 12. 0x5214CF7 copies the corresponding count from that resource.
+        let resource = ((this + 0x220) as *const usize).read_unaligned();
+        let count = ((this + 0x228) as *const u32).read_unaligned() as usize;
+        let base = ((this + 0x308) as *const usize).read_unaligned();
+        if resource == 0
+            || base == 0
+            || !(1..=10000).contains(&count)
+            || ((resource + 0x90) as *const usize).read_unaligned() != base
+            || ((resource + 0x98) as *const u16).read_unaligned() as usize != count
+        {
+            return;
+        }
+        let object = ((this + 0x320) as *const usize).read_unaligned();
+        // These flags gate the packed billboard fade. The main view can
+        // select a textured tree even when both bits are clear.
+        let billboard_flags = ((this + 0x127) as *const u8).read();
+        let drawable = ((this + 0x2b4) as *const u32).read_unaligned();
+        let authored = ((object + 0x58) as *const f32).read_unaligned();
+        let multiplier = scale();
+        textures::selected(
+            object,
+            billboard_flags,
+            (0..count).map(|i| {
+                let row = base + i * 64;
+                let axis = (row as *const [f32; 3]).read_unaligned();
+                let size = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                (
+                    ((row + 12) as *const f32).read_unaligned(),
+                    ((row + 28) as *const f32).read_unaligned(),
+                    ((row + 44) as *const f32).read_unaligned(),
+                    mesh_end(authored, size, drawable, multiplier),
+                )
+            }),
+        );
+    }
 }
 
 // The shared drawable scale is used for individual mesh levels and for
@@ -557,42 +677,42 @@ fn fade_factor(stock: f32, multiplier: f32, distance: u32) -> f32 {
     }
 }
 
-fn drawable_scale(this: usize, path: &'static str, first: &Once, final_fade: bool) -> f32 {
+fn original_scale(this: usize) -> f32 {
     // SAFETY: verified direct calls to the same win64 member function.
     let original = unsafe {
         std::mem::transmute::<usize, extern "win64" fn(usize) -> f32>(
             DRAWABLE.load(Ordering::Acquire),
         )
     };
-    let stock = original(this);
-    let multiplier = scale();
-    if !available() || multiplier == DEFAULT {
+    original(this)
+}
+
+fn drawable_scale(this: usize, final_fade: bool) -> f32 {
+    let stock = original_scale(this);
+    let multiplier = current_multiplier();
+    if multiplier <= DEFAULT {
         return stock;
     }
     // SAFETY: the title called a member function on this drawable.
     if !unsafe { is_tree(this) } {
         return stock;
     }
-    let result = if final_fade {
+    if final_fade {
         // SAFETY: after the class check, read the same u32 the caller
         // multiplies by this factor at 0x4E65458 before adding FADE_WIDTH.
         let distance = unsafe { ((this + 0x2b4) as *const u32).read_unaligned() };
-        fade_factor(stock, multiplier, distance)
+        fade_factor(1., multiplier, distance)
     } else {
-        scaled(stock, multiplier)
-    };
-    first.call_once(|| tracing::info!(path, multiplier, stock, result, "tree LOD: drawable scale"));
-    result
+        multiplier
+    }
 }
 
 extern "win64" fn mesh(this: usize) -> f32 {
-    static FIRST: Once = Once::new();
-    drawable_scale(this, "mesh", &FIRST, false)
+    drawable_scale(this, false)
 }
 
 extern "win64" fn fade(this: usize) -> f32 {
-    static FIRST: Once = Once::new();
-    drawable_scale(this, "fade", &FIRST, true)
+    drawable_scale(this, true)
 }
 
 // The CPU visibility test uses [previous end - previous width, end].
@@ -631,10 +751,15 @@ extern "win64" fn coverage(
     // SAFETY: the title initializes and passes four lanes for both vectors.
     let mut expanded = Band(unsafe { (*widths).0 });
     for i in 0..(count as usize - 1) {
-        expanded.0[i] = coverage_width(unsafe { (*ends).0[i] }, expanded.0[i], multiplier);
+        // The visibility masks must cover the whole first crossfade,
+        // including the last mesh in a direct transition.
+        let width = if i > 0 && expanded.0[i].to_bits() == (-0.0f32).to_bits() {
+            unsafe { (*widths).0[0] }
+        } else {
+            expanded.0[i]
+        };
+        expanded.0[i] = coverage_width(unsafe { (*ends).0[i] }, width, multiplier);
     }
-    static FIRST: Once = Once::new();
-    FIRST.call_once(|| tracing::info!(count, multiplier, "tree LOD: retained fallback ranges"));
     original(region, masks, count, origin, ends, &expanded);
 }
 
@@ -647,22 +772,46 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
     if sites.mesh.target() != sites.fade.target() {
         return Err(DetourError::OtherCode(base + sites.fade.rva));
     }
+    if sites.near_level.target() != sites.far_level.target() {
+        return Err(DetourError::OtherCode(base + sites.far_level.rva));
+    }
+    transitions::LEVEL.store(base + sites.near_level.target(), Ordering::Release);
+    children::MARK.store(base + sites.child_mark.target(), Ordering::Release);
+    textures::BASE.store(base, Ordering::Release);
+    textures::RESET.store(base + sites.texture_reset.target(), Ordering::Release);
     MAP_STORE.store(base + 0xA02_4230, Ordering::Relaxed);
     CLASSIFY.store(base + sites.classify.target(), Ordering::Release);
     APPROACH.store(base + sites.approach.target(), Ordering::Release);
     GROUP_VTABLE.store(base + 0x62E_6BF0, Ordering::Relaxed);
     TYPES.store(base + 0x767_65A8, Ordering::Relaxed);
     ACTIVATION.store(base + sites.activation.target(), Ordering::Release);
+    occlusion::VIEW.store(base + sites.tree_view.target(), Ordering::Release);
     TREE_VTABLE.store(base + 0x646_D6D0, Ordering::Relaxed);
     DRAWABLE.store(base + sites.mesh.target(), Ordering::Release);
     COVERAGE.store(base + sites.coverage.target(), Ordering::Release);
     SELECTION.store(base + sites.selection.target(), Ordering::Release);
-    MODEL.store(base + sites.model.target(), Ordering::Release);
     INSTANCE.store(base + sites.instance.target(), Ordering::Release);
     ORIGINAL.store(base + sites.batches.target(), Ordering::Release);
     // SAFETY: each call site has a build-specific signature and checked
     // destination. Until all bindings are installed each path uses stock.
     unsafe {
+        detour(
+            base + sites.mesh_bands.rva,
+            sites.mesh_bands.entry,
+            sites.mesh_bands.rip_relative,
+            transitions::bands as *const () as usize,
+            &transitions::BANDS,
+        )?;
+        call_site(
+            base + sites.near_level.rva,
+            sites.near_level.bytes,
+            transitions::near as *const () as usize,
+        )?;
+        call_site(
+            base + sites.far_level.rva,
+            sites.far_level.bytes,
+            transitions::far as *const () as usize,
+        )?;
         detour(
             base + sites.bounds.rva,
             sites.bounds.entry,
@@ -686,15 +835,12 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
             activation as *const () as usize,
         )?;
         call_site(
-            base + sites.model.rva,
-            sites.model.bytes,
-            model as *const () as usize,
+            base + sites.tree_view.rva,
+            sites.tree_view.bytes,
+            occlusion::filter as *const () as usize,
         )?;
-        call_site(
-            base + sites.refresh.rva,
-            sites.refresh.bytes,
-            model as *const () as usize,
-        )?;
+        // Leave model and refresh untouched. The type cache is the native
+        // fallback. The selected instance supplies its own billboard end.
         call_site(
             base + sites.instance.rva,
             sites.instance.bytes,
@@ -721,12 +867,23 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
             selection as *const () as usize,
         )?;
         call_site(
+            base + sites.child_mark.rva,
+            sites.child_mark.bytes,
+            children::mark as *const () as usize,
+        )?;
+        call_site(
+            base + sites.texture_reset.rva,
+            sites.texture_reset.bytes,
+            textures::reset as *const () as usize,
+        )?;
+        call_site(
             base + sites.coverage.rva,
             sites.coverage.bytes,
             coverage as *const () as usize,
         )?;
     }
     AVAILABLE.store(true, Ordering::Release);
+    publish_billboard_fade();
     Ok(())
 }
 
@@ -852,6 +1009,56 @@ mod tests {
     }
 
     #[test]
+    fn grid_cap_is_in_world_space_and_preserves_native_coverage() {
+        assert_eq!(grid_range(120., 1., 0.5), 120.);
+        for step in 2..=10 {
+            let outer = step as f32;
+            assert_eq!(grid_range(550., outer, 0.75) * 0.75, 550.);
+            assert_eq!(grid_range(120., outer, 0.5) * 0.5, (120. * outer).min(500.));
+            assert_eq!(grid_range(550., outer, 1.), 550.);
+        }
+        for invalid in [0., -1., f32::INFINITY, f32::NAN] {
+            assert_eq!(grid_range(550., 10., invalid), 550.);
+            assert_eq!(grid_range(invalid, 10., 0.75).to_bits(), invalid.to_bits());
+        }
+    }
+
+    #[test]
+    fn grid_extends_even_when_the_authored_activation_already_exceeds_the_cap() {
+        let mut types = [0u8; 0xe0];
+        types[0x24] = 1;
+        let mut tree = [0usize; 0xf0 / 8];
+        tree[0] = 123;
+        tree[0xe8 / 8] = 550;
+        let actors = [tree.as_ptr() as usize, 0, 0, 0];
+        let packed = [0x10c0000u32 | 613, 0, 0, 0];
+        let far = [550f32; 4];
+        let mut header = [0usize; 28];
+        header[5] = 1;
+        header[10] = actors.as_ptr() as usize;
+        header[12] = far.as_ptr() as usize;
+        header[14] = packed.as_ptr() as usize;
+        let mut scratch = Vec::new();
+        // SAFETY: the single compact row has three padding lanes.
+        unsafe {
+            let local = adjusted_group(
+                header.as_ptr() as usize,
+                0,
+                1,
+                MAX,
+                0.75,
+                &mut scratch,
+                123,
+                types.as_ptr() as usize,
+            )
+            .unwrap();
+            assert_eq!(*(local.0[14].assume_init() as *const u32), packed[0]);
+            assert_eq!(*(local.0[12].assume_init() as *const f32) * 0.75, 550.);
+        }
+        assert_eq!(far[0], 550.);
+    }
+
+    #[test]
     fn activation_uses_stock_rows_on_every_job_in_both_layouts() {
         const CLASS: usize = 0x1234;
         let mut types = [0u8; 2 * 0xe0];
@@ -885,6 +1092,7 @@ mod tests {
             let mut rows = vec![0u32; actors.len() * stride];
             for (i, &ptr) in actors.iter().enumerate() {
                 if !compact {
+                    rows[i * stride + 4] = 550f32.to_bits();
                     rows[i * stride] = ptr as u32;
                     rows[i * stride + 1] = (ptr >> 32) as u32;
                 }
@@ -892,6 +1100,8 @@ mod tests {
             }
             let mut header = [0usize; 28];
             header[5] = usize::from(compact);
+            let far = [550f32; 12];
+            header[12] = far.as_ptr() as usize;
             header[10] = actors.as_ptr() as usize;
             header[slot] = rows.as_ptr() as usize;
             let stock = rows.clone();
@@ -903,21 +1113,36 @@ mod tests {
                         4,
                         5,
                         outer,
+                        0.75,
                         &mut scratch,
                         CLASS,
                         types.as_ptr() as usize,
                     )
                 };
                 assert_eq!(stock, rows);
-                if outer == 1. {
+                if outer == DEFAULT {
                     assert!(local.is_none());
                     continue;
                 }
+
                 // SAFETY: adjusted_group initialized the copied column and offset pointer.
-                let input = unsafe { local.unwrap().0[slot].assume_init() };
+                let local = local.unwrap();
+                let input = unsafe { local.0[slot].assume_init() };
+                let radius = grid_range(550., outer, 0.75);
+                if compact {
+                    let column = unsafe { local.0[12].assume_init() };
+                    let values =
+                        unsafe { std::slice::from_raw_parts((column + 16) as *const f32, 8) };
+                    assert_eq!(values[0], radius);
+                    assert_eq!(&values[1..], &[550.; 7]);
+                    assert_eq!(far, [550.; 12]);
+                }
                 let begin = 4 * stride;
                 let len = if compact { 8 } else { 5 * stride };
                 let mut expected = stock[begin..begin + len].to_vec();
+                if !compact {
+                    expected[4] = radius.to_bits();
+                }
                 expected[field] = 0x10c0000 | activation_range(126, 120, outer) as u32;
                 let actual =
                     unsafe { std::slice::from_raw_parts((input + 4 * begin) as *const u32, len) };
@@ -965,67 +1190,22 @@ mod tests {
     }
 
     #[test]
-    fn billboard_covers_the_mesh_fade_after_instance_scaling() {
-        for slider in slider_values() {
-            for base in [30., 80., 135., 190., 320., 400., 550.] {
-                let cutoff = billboard_start(base, slider);
-                assert!(cutoff >= base);
-                assert!(cutoff <= handoff(base, slider));
-                for size in [1., 1.125, 1.25, 1.5] {
-                    let stock = base * size;
-                    assert!(cutoff * size <= handoff(stock, slider) + 0.001);
-                    if handoff(stock, slider) > stock {
-                        assert!(cutoff * size + 20. <= instance_end(stock, slider) + 0.001);
-                    }
-                }
+    fn handoff_uses_each_mesh_limit_and_preserves_twenty_metres() {
+        for slider in slider_values().chain(slider_values().rev()) {
+            for size in [0.75, 1., 1.5] {
+                let end = mesh_end(130., size, 580, slider);
+                assert!(end <= 500.);
+                assert!(end <= mesh_end(130., size, u32::MAX, slider));
+                assert!(end - 20. <= 130. * size.max(1.) * slider);
             }
         }
-        assert_eq!(billboard_start(135., 1.), 135.);
-        assert_eq!(billboard_start(135., 2.), 270.);
-        assert_eq!(billboard_start(135., 10.) * 1.5, 480.);
-        assert_eq!(billboard_start(550., 10.), 550.);
-        assert!(billboard_start(f32::NAN, 10.).is_nan());
-    }
-
-    #[test]
-    fn mesh_eligibility_covers_the_extended_fade() {
-        // Type 1481, scale 1.5. The child was active with no selectable
-        // levels at 497.81 m, while its parent had a 550 m stock range.
-        let stock = 135.0 * 1.5;
-        assert_eq!(instance_end(stock, 1.), stock);
-        assert_eq!(instance_end(stock, 2.), 425.);
-        assert_eq!(instance_end(stock, 10.), 500.);
-        assert_eq!(instance_end(550., 10.), 550.);
-        assert_eq!(instance_end(0., 10.), 0.);
-        assert!(instance_end(f32::NAN, 10.).is_nan());
-    }
-
-    #[test]
-    fn loaded_trees_use_the_same_outer_edge_in_both_directions() {
-        for multiplier in slider_values().chain(slider_values().rev()) {
-            for distance in [30u32, 50, 91, 110, 120, 350, 480, 550, 630] {
-                for scale in [0.75, 1., 1.09612, 1.5] {
-                    let stock = distance as f32 * scale;
-                    let cpu = instance_end(stock, multiplier);
-                    let start = handoff(stock, multiplier);
-                    let gpu = fade_factor(scale, multiplier, distance) * distance as f32;
-                    assert!((start - gpu).abs() < 0.001);
-                    let end = if start > stock { gpu + 20. } else { gpu };
-                    assert!((cpu - end).abs() < 0.001);
-                    if multiplier > DEFAULT {
-                        let expected = (stock * multiplier).min(stock.max(480.));
-                        assert!((gpu - expected).abs() < 0.001);
-                        assert!(gpu + 0.001 >= stock);
-                    } else {
-                        assert_eq!(cpu, stock * multiplier);
-                    }
-                }
-            }
-        }
-        assert_eq!(handoff(120., 10.), 480.);
-        assert_eq!(handoff(120., 2.), 240.);
-        assert_eq!(handoff(30., 10.), 300.);
-        assert_eq!(handoff(120., 1.), 120.);
+        assert_eq!(mesh_end(130., 0.75, 130, 5.), 500.);
+        assert_eq!(mesh_end(60., 1., 580, 5.), 320.);
+        assert_eq!(mesh_end(60., 1.5, 580, 5.), 470.);
+        assert_eq!(mesh_end(60., 1.5, 70, 5.), 370.);
+        assert_eq!(mesh_end(60., 1.5, 580, 1.), 110.);
+        assert_eq!(mesh_end(60., f32::NAN, 580, 5.), 0.);
+        assert_eq!(mesh_end(0., 1., 130, 5.), 0.);
     }
 
     #[test]

@@ -757,16 +757,15 @@ uint encodeSignedRgb9e5(vec3 c) {
     return (hi & 0xfffbfc00u) | packed;
 }
 
-uint loadBindlessFmt1(uint slot, uint idx) {
-    uint v = 0u;
+uvec3 loadTriangleValues(uint slot, uvec3 indices) {
+    // All three corners use the same descriptor, even when lanes disagree on the slot.
     for (;;) {
         uint k = subgroupBroadcastFirst(slot);
         if (slot == k) {
-            v = fmtLoad1(bindlessDesc(k), idx);
-            break;
+            uvec4 d = bindlessDesc(k);
+            return uvec3(fmtLoad1(d, indices.x), fmtLoad1(d, indices.y), fmtLoad1(d, indices.z));
         }
     }
-    return v;
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,18 +1143,12 @@ void main() {
                                 }
                             } else {
                                 uint base_i = (vc_desc.y & 0x7fffffffu) + hit.primitive * 3u;
-                                corners = uvec3(
-                                    loadBindlessFmt1(idx_slot, base_i),
-                                    loadBindlessFmt1(idx_slot, base_i + 1u),
-                                    loadBindlessFmt1(idx_slot, base_i + 2u)
-                                );
+                                corners = loadTriangleValues(idx_slot, base_i + uvec3(0u, 1u, 2u));
                             }
                             float b0 = (1.0 - hit.bary.x) - hit.bary.y;
-                            uint c0 = loadBindlessFmt1(vc_desc.x, (corners.x + vc_desc.z) * vc_desc.w + 1u);
-                            uint c1 = loadBindlessFmt1(vc_desc.x, (corners.y + vc_desc.z) * vc_desc.w + 1u);
-                            uint c2 = loadBindlessFmt1(vc_desc.x, (corners.z + vc_desc.z) * vc_desc.w + 1u);
-                            color = (decodeSignedRgb9e5(c0, b0) + decodeSignedRgb9e5(c1, hit.bary.x))
-                                  + decodeSignedRgb9e5(c2, hit.bary.y);
+                            uvec3 colors = loadTriangleValues(vc_desc.x, (corners + vc_desc.z) * vc_desc.w + 1u);
+                            color = (decodeSignedRgb9e5(colors.x, b0) + decodeSignedRgb9e5(colors.y, hit.bary.x))
+                                  + decodeSignedRgb9e5(colors.z, hit.bary.y);
                         } else {
                             color = decodeSignedRgb9e5(fallback_c, 1.0);
                         }

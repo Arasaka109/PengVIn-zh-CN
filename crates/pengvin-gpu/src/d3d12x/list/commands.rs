@@ -601,14 +601,18 @@ impl CommandList {
         self.open_predicate();
     }
 
-    pub(super) fn mesh_rows_allowed(&self) -> bool {
-        self.batch.is_some()
-            && self.queries.statistics.is_empty()
+    pub(super) fn outside_queries_and_predication(&self) -> bool {
+        self.queries.statistics.is_empty()
             && self.queries.statistics_open.is_none()
             && self.queries.occlusion.is_empty()
             && self.queries.occlusion_open.is_none()
             && !self.predicate.open
             && self.predicate.value == 0
+    }
+
+    pub(super) fn mesh_rows_allowed(&self) -> bool {
+        self.batch.is_some()
+            && self.outside_queries_and_predication()
             && !super::bound::full_frame()
             && !super::super::draw_probe::active()
     }

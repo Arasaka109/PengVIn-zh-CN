@@ -51,6 +51,7 @@ pub struct Settings {
     /// `display.load_ray_tracing`: off, the title's prebuilt structures are never loaded and rays stay off for the whole run.
     pub load_ray_tracing: bool,
     pub dlss: Dlss,
+    pub ngx: Option<crate::vk::ngx::Libraries>,
     pub apex_nr: Option<crate::vk::dlssg::Asked>,
     pub xefg: Option<crate::vk::dlssg::xefg::Asked>,
     pub dlssg: Option<crate::vk::dlssg::Asked>,
@@ -344,6 +345,7 @@ impl Settings {
             radiance_cache: false,
             load_ray_tracing: true,
             dlss: Dlss::Off,
+            ngx: None,
             apex_nr: None,
             xefg: None,
             dlssg: None,

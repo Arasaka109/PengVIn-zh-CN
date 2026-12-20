@@ -23,10 +23,10 @@ pub(crate) struct Over<'a> {
 }
 
 impl Over<'_> {
-    pub(crate) fn track_hud(&mut self, frame: u64, extent: VkExtent2D, plane_count: usize) {
+    pub(crate) fn track_hud(&mut self, frame: u64, plane_count: usize) {
         // If placement discarded a plane, do not risk moving a mod overlay.
-        if self.planes.len() + 1 == plane_count && let Some((plane, placed)) = self.planes.first() {
-            self.motion = floating::motion(frame, plane.image.image, placed, extent);
+        if self.planes.len() + 1 == plane_count && let Some((plane, _)) = self.planes.first() {
+            self.motion = floating::motion(frame, plane.image);
         }
     }
 

@@ -117,6 +117,14 @@ const NINTENDO: u16 = 0x057E;
 /// (`a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,guide:b10`).
 const GAPLESS_PADS: [(u16, u16, u16); 1] = [(0x045E, 0x02E0, 0x0903)];
 
+/// Drivers that pass a pad's HID buttons and axes through as hid-generic numbers them, so the community database's
+/// mappings read them as SDL does. hid-pl ("pantherlord") only adds force feedback to the PantherLord / GreenAsia
+/// PlayStation adapters (0810:0001 "Twin USB Joystick", 0810:0002, 0E8F:0003), which the kernel binds to it for
+/// rumble, and which SDL's database maps.
+fn hid_numbered(driver: &str) -> bool {
+    matches!(driver, "hid-generic" | "pantherlord")
+}
+
 fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16, version: u16) -> Option<Layout> {
     if bit(keys, BTN_GAMEPAD) {
         let positional = POSITIONAL_DRIVERS.contains(&driver)
@@ -453,9 +461,9 @@ impl Pad {
         // Nintendo prompts for Switch-labelled pads: hid-nintendo's, Nintendo's, and those SDL's list types so.
         let nintendo =
             !sony && (pad.found.driver == "hid-nintendo" || sdl_map::nintendo(pad.found.vendor, pad.found.product));
-        // `SDL_GAMECONTROLLERCONFIG` maps any pad. The community database maps a pad only on hid-generic, whose
-        // buttons are HID button numbers and no names: a pad a driver names keeps the layout above.
-        let database = pad.found.driver == "hid-generic" && !sony_driver;
+        // `SDL_GAMECONTROLLERCONFIG` maps any pad. The community database maps a pad only on a driver that leaves
+        // its buttons as HID button numbers with no names: a pad a driver names keeps the layout above.
+        let database = hid_numbered(&pad.found.driver) && !sony_driver;
         let guid = sdl_map::guid(pad.found.bus, pad.found.vendor, pad.found.product, pad.found.version);
         let sdl_entry = sdl_map::lookup(guid, database).and_then(|(mapping, source)| {
             let numbering = sdl_map::numbering(|c| bit(&keys, c), read_abs);
@@ -485,7 +493,7 @@ impl Pad {
             sdl_entry.as_ref().map(|(m, _, n)| (*m, n)),
             &rest_snapshot,
         ) {
-            if pad.found.driver == "hid-generic" && (sdl_entry.is_some() || layout != Layout::Joystick) {
+            if hid_numbered(&pad.found.driver) && (sdl_entry.is_some() || layout != Layout::Joystick) {
                 warming.push(pad);
             }
             return Err(NotSeated::Resting(code));
@@ -1094,6 +1102,21 @@ mod tests {
             [A, B, X, Y],
             "b, a, y, x"
         );
+    }
+
+    #[test]
+    fn the_database_maps_pads_whose_driver_keeps_hid_numbers() {
+        // hid-pl binds the Twin PlayStation adapter (0810:0001) for its rumble and numbers its buttons as
+        // hid-generic does.
+        for driver in ["hid-generic", "pantherlord"] {
+            assert!(hid_numbered(driver), "{driver}");
+        }
+        for driver in ["xpad", "playstation", "sony", "hid-steam", "nintendo", ""] {
+            assert!(!hid_numbered(driver), "{driver}");
+        }
+        // The adapter that reached hid-pl in the report: USB, 0810:0001, version 0x0110.
+        let guid = sdl_map::guid(0x0003, 0x0810, 0x0001, 0x0110);
+        assert!(sdl_map::lookup(guid, true).is_some(), "the database maps the Twin PlayStation adapter");
     }
 
     #[test]

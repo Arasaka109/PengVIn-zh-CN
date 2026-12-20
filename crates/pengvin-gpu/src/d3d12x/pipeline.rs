@@ -894,6 +894,12 @@ impl PipelineState {
         opaque && u32_at(&state.depth, 0) != 0
     }
 
+    pub(super) fn writes_color_zero(&self) -> bool {
+        self.graphics_template().is_some_and(|g| {
+            g.state.blend[8 + 36] & 0xf != 0 && written_slots(&g.programs) & 1 != 0
+        })
+    }
+
     pub(super) fn tests_equal_depth_only(&self) -> bool {
         !self.mesh && self.graphics_template().is_some_and(|g| g.state.read_only_equal())
     }
@@ -2610,6 +2616,27 @@ impl<'a> Linked<'a> {
         Self { key: recipe.translation(), recipe }
     }
 
+    fn link_outputs(&mut self, reads: [u64; 4], writes: [u64; 4], select: impl FnOnce(&mut Recipe<'a>)) {
+        let recipe = &mut self.recipe;
+        let opts = &mut recipe.options;
+        let channels = reads.map(|bits| bits & writes[0]);
+        let used = if recipe.stage == HwStage::Ms && !opts.mesh_statistics && opts.target.native_lanes() {
+            channels
+        } else {
+            [channels.into_iter().fold(0, |a, b| a | b); 4]
+        };
+        if used != writes {
+            // Native meshes can write partial vectors. Check each channel before
+            // collapsing the locations for the paired-wave translator.
+            opts.pixel_reads.0 = Some(channels);
+            select(recipe);
+            if !matches!(recipe.program, Program::Native(_)) {
+                recipe.options.pixel_reads.0 = Some(used);
+            }
+            self.key = recipe.translation();
+        }
+    }
+
     fn pair(&mut self, module: super::native::Module) {
         self.recipe.program = Program::Native(module);
         self.key = self.recipe.translation();
@@ -3133,19 +3160,7 @@ fn link<'a, C: Into<Cow<'a, [u8]>>>(stages: Vec<(HwStage, C, StageInputs)>) -> V
     let reads = pixel.map_or(Some([0; 4]), |i| outputs_of(&stages[i]));
     let producer = &mut stages[at];
     if let Some(reads) = reads && let Some(writes) = outputs_of(producer) {
-        let recipe = &mut producer.recipe;
-        let opts = &mut recipe.options;
-        let masks = if recipe.stage == HwStage::Ms && !opts.mesh_statistics && opts.target.native_lanes() {
-            reads
-        } else {
-            [reads.into_iter().fold(0, |a, b| a | b); 4]
-        };
-        let used = masks.map(|bits| bits & writes[0]);
-        if used != writes {
-            opts.pixel_reads.0 = Some(used);
-            recipe.select();
-            producer.key = recipe.translation();
-        }
+        producer.link_outputs(reads, writes, Recipe::select);
     }
     if stages.len() == 2 && let Some(pixel) = pixel {
         let a = &stages[at].recipe;
@@ -5327,6 +5342,32 @@ pub fn create_dump_pso(dir: &std::path::Path) -> Result<PooledPso, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_mesh_link_keeps_exact_channels_only_for_native_programs() {
+        use crate::d3d12x::native::tests::{nvidia_vehicle_opts, select_vehicle};
+
+        let mut options = nvidia_vehicle_opts(72);
+        let channels = options.pixel_reads.0.take().unwrap();
+        let mut producer = Linked::new(Recipe {
+            code: Cow::Borrowed(&[1]),
+            options,
+            program: Program::Title,
+            stage: HwStage::Ms,
+            id: 0,
+            full_groups: false,
+        });
+        let writes = [0x3fff; 4];
+        producer.link_outputs(channels, writes, |recipe| {
+            recipe.program = Program::Native(select_vehicle(&recipe.code, &recipe.options).unwrap());
+        });
+        assert_eq!(producer.recipe.options.pixel_reads.0, Some(channels));
+
+        producer.link_outputs(channels, writes, Recipe::select);
+        assert!(matches!(producer.recipe.program, Program::Title));
+        assert_eq!(producer.recipe.options.pixel_reads.0, Some([0x3f1f; 4]));
+        assert_eq!(producer.key, producer.recipe.translation());
+    }
 
     #[test]
     fn read_only_equal_matches_only_plain_equal_depth_tests() {

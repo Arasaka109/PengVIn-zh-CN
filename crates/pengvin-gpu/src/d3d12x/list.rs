@@ -199,6 +199,10 @@ fn allocator<'a>(this: This) -> Option<&'a CommandAllocator> {
     (!this.is_null()).then(|| unsafe { &*this.cast::<CommandAllocator>() })
 }
 
+pub(super) fn tree_upload_slab(bytes: usize) -> Option<usize> {
+    alloc_upload_slab(&UPLOAD_ARENA, bytes).map(|(at, _)| at)
+}
+
 fn alloc_upload_slab(arena: &UnifiedArena, need: usize) -> Option<(usize, usize)> {
     let size = need.checked_next_multiple_of(pengvin_linux::mem::PAGE)?;
     let base = arena.alloc(size, pengvin_linux::mem::PAGE)?;
@@ -1313,6 +1317,7 @@ pub(crate) struct CommandList {
     closed: bool,
     recording_error: HRESULT,
     rendering: bool,
+    hud: super::floating_ui::Writes,
     twin_same: Option<TwinSame>,
     targets: pipeline::Targets,
 
@@ -1469,6 +1474,7 @@ pub(super) fn append_recording(
     let Some(l) = (unsafe { this.cast::<CommandList>().as_ref() }).filter(|l| l.closed) else {
         return;
     };
+    l.hud.submit();
     let mut start = 0;
     for &(end, ref hold) in &l.gates {
         batch.extend(l.opened[start..end].iter().map(|&(cmd, _)| cmd));
@@ -1633,6 +1639,7 @@ impl CommandList {
         self.closed = false;
         self.recording_error = S_OK;
         self.rendering = false;
+        self.hud.clear();
         self.pending_clears.clear();
         self.c2_pass = None;
         self.read_depth = None;
@@ -2006,6 +2013,13 @@ impl CommandList {
 
     fn begin_pass(&mut self, ctx: &VkContext, unpack: impl FnMut(VkCommandBuffer, &BoundAttachment) -> bool) {
         mark_rendered_inner(&self.rtvs[..self.rtv_count], self.dsv, !self.targets_dirty_cleared);
+        if self.rtv_count > 1 {
+            for att in self.rtvs[..self.rtv_count].iter().flatten() {
+                if let Some(n) = att.native {
+                    self.hud.other_write(n.image, att.dxgi_format);
+                }
+            }
+        }
         if super::readback::has_targets() {
             for i in 0..self.rtv_count {
                 if let Some(n) = self.rtvs[i].filter(BoundAttachment::drawn).and_then(|att| att.native) {
@@ -2747,6 +2761,68 @@ impl CommandList {
         })
     }
 
+    // Branch the UI pass at its first moving widget. Stencil-only draws still
+    // run once on the title's shared stencil. Later colour draws must be issued
+    // in the same order, including stationary panels covering a marker.
+    fn generated_hud(&mut self, vk: &backend::VkBackend, pso: &pipeline::PipelineState, call: DrawCall) {
+        use super::floating_ui::active;
+        use crate::vk::compose::floating::Motion;
+
+        if !self.rendering || self.rtv_count != 1 {
+            return;
+        }
+        let Some(color) = self.rtvs[0] else { return };
+        if !matches!(color.dxgi_format, 27..=29) || !crate::frame_generation_running() || !pso.writes_color_zero() {
+            return;
+        }
+        let Some(target) = color.native else { return };
+        let widget = active();
+        // Never repeat writes to a shared depth or stencil attachment.
+        if self.viewport_count != 1 || color.format != target.format || target.samples != 1
+            || color.mip != 0 || color.layer_count != 1 || color.first_layer != 0
+            || self.dsv.is_some() && (pso.writes_depth() || pso.writes_stencil())
+            || !matches!(call, DrawCall::Indexed { .. } | DrawCall::Vertices { .. })
+            || self.c2_pass.is_some() || !self.outside_queries_and_predication()
+        {
+            self.hud.original(target.image);
+            return;
+        }
+        let end = vk.ctx.dev.cmd_end_rendering;
+        let Some(set) = vk.fns.cmd_set_viewport_with_count else {
+            self.hud.original(target.image);
+            return;
+        };
+        let Some((motion, first, delta)) = self.hud.draw(target.image, widget, || {
+            let count = crate::vk::dlssg::current().map_or(1, |(_, shown)| shown - 1);
+            let (image, _) = textures::native_at(color.va, target.image)?;
+            Motion::allocate(vk.ctx, &image, count)
+        }) else { return };
+        let viewport = self.applied_dynamic.viewports[0];
+        let cmd = self.cmd;
+        // SAFETY: this is an active, single-colour dynamic rendering pass.
+        // Each alternate view has the same format, size and sample count.
+        unsafe { end(cmd) };
+        if first {
+            motion.start(vk.ctx, cmd, target.image);
+        }
+        for (view, remaining) in motion.targets() {
+            barriers::order_attachments(cmd);
+            let shifted = VkViewport {
+                x: viewport.x + remaining * delta[0],
+                y: viewport.y + remaining * delta[1],
+                ..viewport
+            };
+            let alternate = BoundAttachment { view, ..color };
+            begin_rendering(vk.ctx, cmd, &[Some(alternate)], self.dsv, &[None; 8], None);
+            unsafe { set(cmd, 1, &shifted) };
+            deferred::emit(vk, cmd, call, None, None);
+            unsafe { end(cmd) };
+        }
+        barriers::order_attachments(cmd);
+        begin_rendering(vk.ctx, cmd, &[Some(color)], self.dsv, &[None; 8], None);
+        unsafe { set(cmd, 1, &viewport) };
+    }
+
     fn prepare_hud(&self, pso: &pipeline::PipelineState, call: DrawCall) -> Option<i32> {
         if self.rtv_count != 1 || self.viewport_count != 1 {
             return None;
@@ -2759,8 +2835,7 @@ impl CommandList {
         let viewport = self.viewports[0];
         let table = self.graphics_user[8];
         match call {
-            DrawCall::Indexed { instances: 1, .. } => super::floating_ui::track_marker(image, viewport, table),
-            DrawCall::Vertices { instances: 1, .. } => {}
+            DrawCall::Indexed { instances: 1, .. } | DrawCall::Vertices { instances: 1, .. } => {}
             _ => return None,
         }
         if self.scissor_count != 1 {
@@ -2933,6 +3008,7 @@ impl CommandList {
             }
             warn_once!("sun shadows: conservative rasterization unavailable, keeping ordinary cable draws");
         }
+        if !mesh { self.generated_hud(vk, pso, call); }
         let mark = if super::dispatch_time::draws_active() && call.single_draw() {
             self.graphics_resolved.held(self.graphics.resolved)
                 .and_then(|held| held.bound.timed_pixel)
@@ -3140,6 +3216,18 @@ impl CommandList {
         let timed = (super::dispatch_time::active() && call.dispatches() == 1)
             .then(|| super::dispatch_time::binding(&held.bound));
         self.push(vk, false, pso, threads, self.compute_variant);
+        if matches!(c2_program, pengvin_shader::spirv::TREE_CULL | pengvin_shader::spirv::CHILD_CULL) {
+            const AT: u32 = pengvin_shader::spirv::TREE_FADE_WORD;
+            let pair = super::TREE_HANDOFF.load(std::sync::atomic::Ordering::Relaxed);
+            let table = if f32::from_bits(pair as u32) > 1.0 {
+                super::tree_visibility::upload(c2_program, |bytes| self.transient(bytes))
+            } else {
+                0
+            };
+            let words = [pair as u32, (pair >> 32) as u32, table as u32, (table >> 32) as u32];
+            // Publish the stock scale and clear the table address on a live reset.
+            self.push_at(vk, AT as usize, &words);
+        }
         if super::c2::resolve(c2_program) {
             // Keep the command-list shadow of the shared graphics push range coherent.
             let words = super::c2::words(c2_program, self.cmd_pushed[4]);
@@ -3557,6 +3645,7 @@ impl CommandList {
         let Some(vk) = backend::get() else {
             return;
         };
+        self.hud.other_write(image.image, made.desc.format);
         crate::d3d12x::sync::memory_barrier(self.cmd);
         for layer in layers {
             let at = self.transient(layer.upload_bytes());
@@ -3614,6 +3703,7 @@ impl CommandList {
         if self.cmd == 0 || regions.is_empty() {
             return;
         }
+        self.hud.other_write(dst.image, dst_dxgi);
         if a8_copy::needs_staging(src_dxgi, dst_dxgi, src, dst) {
             let Some(packed) = a8_copy::pack(src, dst, regions) else {
                 a8_copy::invalid();
@@ -3714,6 +3804,7 @@ impl CommandList {
             closed: true,
             recording_error: S_OK,
             rendering: false,
+            hud: Default::default(),
             twin_same: None,
             targets: pipeline::Targets::default(),
             graphics: BindPoint::default(),
@@ -4439,6 +4530,9 @@ fn clear_attachment(
     };
     l.run_batch();
     let full = matches!(rects, [r] if r.offset.x == 0 && r.offset.y == 0 && r.extent.width == att.width && r.extent.height == att.height);
+    if !depth && let Some(n) = att.native {
+        l.hud.other_write(n.image, att.dxgi_format);
+    }
     let layers = att.layer_count.max(1);
     let packed4 = att.packed4.is_some();
     let predicated = l.has_predicate();
@@ -4654,6 +4748,7 @@ fn clear_uav(l: &mut CommandList, cpu: u64, res: This, value: VkClearColorValue,
         return;
     };
     let native = vk.descriptors.resolve_uav_clear_image(made.address, native, cpu);
+    l.hud.other_write(native.image, made.desc.format);
     l.overwritten(made.address, native.image);
     barriers::uav_pre_clear_barrier(l.cmd, queue, &mut l.dirty_stages);
     let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, native.mip_levels, native.array_layers);
@@ -5079,6 +5174,7 @@ extern "win64" fn copy_texture_region(
                 extent,
             };
             if to_image {
+                l.hud.other_write(img.image, tex.desc.format);
                 l.overwritten(tex.address, img.image);
             }
             l.copy_buffer_texture(to_image, img, region, copy);
@@ -5118,6 +5214,7 @@ extern "win64" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_su
     };
     let (s_mip, s_layer, _) = subresource(&s_img, src_sub);
     let (d_mip, d_layer, aspect) = subresource(&d_img, dst_sub);
+    l.hud.other_write(d_img.image, d.desc.format);
     l.overwritten(d.address, d_img.image);
     let region = VkImageResolve {
         srcSubresource: image_layers(aspect, s_mip, s_layer, 1),

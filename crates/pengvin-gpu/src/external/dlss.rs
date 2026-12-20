@@ -20,6 +20,8 @@ use crate::vk::ffi::{
 
 mod adapter;
 pub(crate) mod guides;
+mod ngx;
+pub use crate::vk::ngx::Quality;
 pub use crate::settings::Dlss;
 pub use crate::upscaler::presets::{Active, Preset, Reconstruction};
 
@@ -52,6 +54,7 @@ pub const LEGACY: &str = "libd4r_engine.so";
 pub struct Files {
     folder: PathBuf,
     pub preset: Preset,
+    pub native: bool,
     pub reconstruction: Reconstruction,
 }
 
@@ -59,6 +62,7 @@ impl Files {
     pub fn new(folder: &Path, preset: Preset, reconstruction: Reconstruction) -> Self {
         Self {
             folder: folder.to_owned(),
+            native: false,
             preset,
             reconstruction,
         }
@@ -66,6 +70,18 @@ impl Files {
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    pub fn native_hint(&self, preset: Active) -> Option<u32> {
+        (self.native && !preset.legacy_ray()).then_some(preset as u32 % 100)
+    }
+
+    pub fn native_reconstruction(&self) -> Option<Active> {
+        self.reconstruction.active().filter(|&p| self.native_hint(p).is_some())
+    }
+
+    pub fn native_only(&self) -> bool {
+        self.requested().all(|p| self.native_hint(p).is_some())
     }
 
     pub fn requested(&self) -> impl Iterator<Item = Active> {
@@ -374,8 +390,20 @@ pub struct Frame {
 }
 
 enum Resolution {
+    Native(ngx::Slot),
     Transformer(Transformer),
     Adapter(adapter::Slot),
+}
+
+impl Resolution {
+    fn d4r(files: &Files, flags: u32, render: [u32; 2], output: [u32; 2]) -> Result<Self, String> {
+        let preset = files.preset.active();
+        if matches!(preset, Active::M | Active::L) {
+            Transformer::new(files, flags, render, output).map(Self::Transformer)
+        } else {
+            adapter::Slot::new(files, preset, flags).map(Self::Adapter)
+        }
+    }
 }
 
 pub struct Upscaler {
@@ -389,6 +417,7 @@ pub struct Upscaler {
 impl Upscaler {
     pub fn new(
         files: &Files,
+        quality: Option<Quality>,
         context_flags: u32,
         max_render: [u32; 2],
         max_output: [u32; 2],
@@ -397,25 +426,17 @@ impl Upscaler {
             return Err("DLSS needs render-resolution motion vectors".into());
         }
         let preset = files.preset.active();
-        let sr = if matches!(preset, Active::M | Active::L) {
-            Resolution::Transformer(Transformer::new(
-                files,
-                context_flags,
-                max_render,
-                max_output,
-            )?)
-        } else {
-            Resolution::Adapter(adapter::Slot::new(files, preset, context_flags)?)
+        let sr = match quality.and_then(|mode| ngx::Slot::new(files, mode)) {
+            Some(slot) => Resolution::Native(slot),
+            None => Resolution::d4r(files, context_flags, max_render, max_output)?,
         };
-        let rr = files.reconstruction.active().and_then(|active| {
-            match adapter::Slot::new(files, active, context_flags) {
-                Ok(slot) => Some(slot),
-                Err(why) => {
-                    tracing::warn!(%why, "DLSS RR unavailable, using Super Resolution");
-                    None
-                }
-            }
-        });
+        let rr = files.reconstruction.active()
+            .filter(|&active| !matches!(&sr, Resolution::Native(slot) if slot.handles(active)))
+            .and_then(|active| {
+                adapter::Slot::new(files, active, context_flags)
+                    .inspect_err(|why| tracing::warn!(%why, "DLSS RR unavailable, using Super Resolution"))
+                    .ok()
+            });
         Ok(Self {
             preset,
             sr,
@@ -426,7 +447,7 @@ impl Upscaler {
     }
 
     pub fn needs_camera(&self) -> bool {
-        self.rr.is_some()
+        self.rr.is_some() || matches!(&self.sr, Resolution::Native(slot) if slot.needs_camera())
     }
 
     pub fn record(&mut self, u: &Upscale, frame: &Frame) -> Result<Active, String> {
@@ -461,20 +482,33 @@ impl Upscaler {
         }
         if !active.ray() {
             raw.reset = (frame.reset || self.previous != Some(active)).into();
+            if let Resolution::Native(slot) = &mut self.sr {
+                match slot.record(u, frame, raw) {
+                    Ok(model) => active = model,
+                    Err(why) => {
+                        self.sr = Resolution::d4r(&slot.files, frame.context_flags, frame.render, frame.output)
+                            .map_err(|error| format!("Native DLSS failed ({why}), d4r unavailable ({error})"))?;
+                        tracing::warn!(%why, "Native DLSS failed, using d4r");
+                        raw.reset = 1;
+                    }
+                }
+            }
             match &mut self.sr {
+                Resolution::Native(_) => {}
                 Resolution::Transformer(engine) => engine.record(u, frame, raw)?,
                 Resolution::Adapter(slot) => slot.record(u.cmd, frame, raw, None)?,
             }
         }
         if self.previous != Some(active) {
-            if !active.ray() && self.rr.is_some() {
+            if !active.ray() && self.needs_camera() {
                 tracing::info!(
                     camera = frame.camera.is_some(),
-                    "DLSS RR: waiting for matching material buffers and camera; using Super Resolution"
+                    "DLSS RR: waiting for matching guides and camera; using Super Resolution"
                 );
             }
-            if active.ray() {
+            if active.ray() && self.rr.is_some() {
                 match &mut self.sr {
+                    Resolution::Native(slot) => slot.retire(),
                     Resolution::Transformer(engine) => engine.retire(),
                     Resolution::Adapter(slot) => slot.retire(),
                 }
@@ -666,6 +700,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_hints_use_separate_super_resolution_and_reconstruction_numbers() {
+        let mut files = Files::new(Path::new("dlss"), Preset::M, Reconstruction::Off);
+        assert!(Active::ALL.into_iter().all(|p| files.native_hint(p).is_none()));
+        files.native = true;
+        let native: Vec<_> = Active::ALL.into_iter()
+            .filter_map(|p| files.native_hint(p).map(|hint| (p, hint)))
+            .collect();
+        assert_eq!(native, [
+            (Active::E, 5), (Active::F, 6), (Active::J, 10),
+            (Active::K, 11), (Active::L, 12), (Active::M, 13),
+            (Active::RayD, 4), (Active::RayE, 5), (Active::RayF, 6),
+        ]);
+    }
+
+    #[test]
     fn preset_m_only_requests_stages_enabled_on_the_device() {
         // Independent values from the dot2 argument in d4r's C ABI.
         for (fp8, dot2, forced, expected) in [
@@ -727,6 +776,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn creation_flags_and_render_range_determine_when_dlss_history_is_valid() {
+        use crate::vk::ngx::Create;
+
+        let desc = Create {
+            reconstruction: false,
+            render: [960, 540],
+            output: [1920, 1080],
+            quality: Quality::Performance,
+            flags: ngx::flags(FFX_HDR | FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE),
+            hint: 13,
+        };
+        assert_eq!(desc.flags, 0x4b);
+        let rr = Create { reconstruction: true, hint: 6, ..desc };
+        let kept = Some((rr, [rr.render; 2]));
+        assert_eq!(ngx::history(kept, rr, Some(false), false), (false, true));
+        assert_eq!(ngx::history(kept, rr, Some(true), false), (false, false));
+        let live = Some((desc, [[800, 450], [1280, 720]]));
+        assert_eq!(ngx::history(None, desc, None, false), (true, true));
+        assert_eq!(ngx::history(live, desc, Some(false), true), (false, true));
+        for (next, recreate) in [
+            (Create { render: [800, 450], ..desc }, false),
+            (Create { render: [1280, 720], ..desc }, false),
+            (Create { render: [799, 450], ..desc }, true),
+            (Create { render: [1280, 721], ..desc }, true),
+            (Create { output: [2560, 1440], ..desc }, true),
+            (Create { flags: ngx::flags(FFX_DEPTH_INVERTED), ..desc }, true),
+            (Create { hint: 11, ..desc }, true),
+            (Create { quality: Quality::Balanced, ..desc }, true),
+        ] {
+            assert_eq!(ngx::history(live, next, Some(false), false), (recreate, recreate), "{next:?}");
+        }
     }
 
     /// A context without HDR colour reads the model made for display-encoded colour.

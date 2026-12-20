@@ -3,6 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pengvin_core::config::Source;
 use serde::{Deserialize, Serialize};
 
 use pengvin_linux::input::pad;
@@ -176,11 +177,15 @@ impl GameDir {
         self.0.join(GAME_EXE)
     }
 
-    #[cfg(feature = "profiling")]
     pub fn build_hash(&self) -> std::io::Result<String> {
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(std::fs::File::open(self.exe())?)?;
         Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    pub fn is_retail_build(&self) -> bool {
+        self.build_hash()
+            .is_ok_and(|hash| hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3))
     }
 }
 
@@ -441,22 +446,15 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
         set("MANGOHUD", "0");
         set("DISABLE_MANGOHUD", "1");
     }
-    env.extend(dlssg_env(settings, std::env::var_os("VK_ADD_LAYER_PATH")));
+    env.extend(dlssg_env(settings, driver, std::env::var_os("VK_ADD_LAYER_PATH")));
     env.extend(driver.env(settings));
-    env.extend(
-        settings
-            .driver
-            .env
-            .iter()
-            .map(|(key, value)| (key.as_str().to_owned(), value.clone())),
-    );
     env
 }
 
-fn dlssg_env(settings: &Settings, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
+fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mode = settings.display.frame_generation.dlssg();
-    if !settings.prepare_dlssg() {
+    if !settings.prepare_dlssg() || driver.is_proprietary_nvidia(settings) {
         return env;
     }
     let layer = settings.paths.dlssg().join(pengvin_gpu::vk::dlssg::LAYER_FOLDER);
@@ -614,7 +612,22 @@ impl Plan {
         let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
         let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
         let settings = resolved.settings.clone();
-        let decided = Decided::at_launch(&Launch { settings: &settings, driver: &driver, gpus: &gpus });
+        let recording_defaulted = matches!(resolved.origins.of("experiments.recording_threads"), Source::Default)
+            && matches!(resolved.origins.of("experiments.recording_async_compute"), Source::Default);
+        let retail_build = if recording_defaulted
+            && (settings.experiments.recording_threads.0 != 5 || !settings.experiments.recording_async_compute)
+        {
+            game.is_retail_build()
+        } else {
+            true
+        };
+        let decided = Decided::at_launch(&Launch {
+            settings: &settings,
+            driver: &driver,
+            gpus: &gpus,
+            recording_defaulted,
+            retail_build,
+        });
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
         let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
@@ -792,23 +805,56 @@ mod tests {
         assert_ne!(current(), absent);
     }
 
-    /// The title finds the nvxrt layer first on the loader's layer path, keeping folders already there; Lite also
-    /// turns off the layer's launch groups; off sets nothing.
     #[test]
-    fn frame_generation_puts_its_layer_first_on_the_layer_path() {
-        let cases = [
-            (FrameGeneration::Off, None, None, None),
-            (FrameGeneration::Full, None, Some("/deps/dlssg/nvxrt"), None),
-            (FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
-            (FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
-        ];
-        for (mode, before, layer_path, groups) in cases {
+    fn frame_generation_uses_nvxrt_unless_the_selected_icd_has_native_nvx() {
+        use super::{Driver, Family};
+        use crate::settings::Vulkan;
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = |lib: &str| {
+            let path = temp.path().join(format!("{lib}.json"));
+            std::fs::write(&path, serde_json::json!({"ICD": {"library_path": lib}}).to_string()).unwrap();
+            path
+        };
+        let proprietary = manifest("libGLX_nvidia.so.0");
+        let nvk = manifest("libvulkan_nouveau.so");
+        let radv = manifest("libvulkan_radeon.so");
+        let layer = Some("/deps/dlssg/nvxrt");
+        for (family, icd, override_icd, mode, before, layer_path, groups) in [
+            (Family::Nvidia, &proprietary, None, FrameGeneration::Full, None, None, None),
+            (Family::Nvidia, &nvk, None, FrameGeneration::Full, None, layer, None),
+            (Family::Nvidia, &proprietary, Some(&nvk), FrameGeneration::Full, None, layer, None),
+            (Family::Nvidia, &nvk, Some(&proprietary), FrameGeneration::Full, None, None, None),
+            (Family::Radv, &radv, None, FrameGeneration::Off, None, None, None),
+            (Family::Radv, &radv, None, FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
+            (Family::Radv, &radv, None, FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
+        ] {
             let mut settings = Settings::default();
+            settings.driver.vulkan = Vulkan::Manifest { family, icd: Place::new(icd) };
+            if let Some(path) = override_icd {
+                settings.driver.env = toml::from_str(&format!("VK_DRIVER_FILES = {path:?}")).unwrap();
+            }
             settings.paths.deps = Place::new("/deps");
             settings.display.frame_generation = mode;
-            let env = dlssg_env(&settings, before.map(std::ffi::OsString::from));
-            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer_path, "{mode:?} after {before:?}");
-            assert_eq!(env.get("NVXRT_GROUPS").map(String::as_str), groups, "{mode:?}");
+            let driver = Driver::choose(&settings, &[]);
+            let env = dlssg_env(&settings, &driver, before.map(std::ffi::OsString::from));
+            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer_path, "{family:?} {icd:?} {override_icd:?} {mode:?}");
+            assert_eq!(env.get("NVXRT_GROUPS").map(String::as_str), groups, "{family:?} {mode:?}");
+        }
+
+        let amd = Some(pengvin_gpu::settings::Card { vendor: crate::run::driver::AMD, device: 0x744c });
+        let mixed = std::env::join_paths([&radv, &proprietary]).unwrap();
+        let mixed = format!("VK_DRIVER_FILES = {mixed:?}");
+        let add_radv = format!("VK_ADD_DRIVER_FILES = {radv:?}");
+        for (gpu, overrides) in [(amd, mixed.as_str()), (None, &mixed), (amd, ""), (None, &add_radv)] {
+            let mut settings = Settings::default();
+            settings.driver.vulkan = Vulkan::Manifest { family: Family::Nvidia, icd: Place::new(&proprietary) };
+            settings.driver.gpu = gpu;
+            settings.driver.env = toml::from_str(overrides).unwrap();
+            settings.paths.deps = Place::new("/deps");
+            settings.display.frame_generation = FrameGeneration::Full;
+            let driver = Driver::choose(&settings, &[]);
+            let env = dlssg_env(&settings, &driver, None);
+            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer, "{gpu:?} {overrides}");
         }
     }
 

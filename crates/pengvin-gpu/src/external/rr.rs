@@ -41,7 +41,7 @@ pub(crate) fn lighting_part(program: u32) -> Option<Part> {
     (PROVIDER.get().is_some() && active(part)).then_some(part)
 }
 
-fn active(part: Part) -> bool {
+pub(super) fn active(part: Part) -> bool {
     host_rt::ray_tracing() && parts::parts_off() & part.bit() == 0
 }
 
@@ -510,6 +510,22 @@ impl Effect {
     }
 }
 
+fn capture_hit(cmd: VkCommandBuffer, global: u32, pass: u32) -> Option<()> {
+    let cb = words::<19>(constants(pass, 1)?)?.map(f32::from_bits);
+    let full = [cb[17] as u32, cb[18] as u32];
+    if full.iter().any(|&d| d == 0 || d > 16384 || !d.is_multiple_of(2)) {
+        return None;
+    }
+    let half = full.map(|d| d / 2);
+    let motion = image(global, 66, 34, full)?;
+    let inputs = [
+        image(pass, 2, 34, half)?,
+        image(pass, 4, 42, half)?,
+        image(pass, 7, 41, half)?,
+    ];
+    guides::capture_hit(cmd, motion.image, full, inputs)
+}
+
 pub(crate) fn record(
     cmd: VkCommandBuffer,
     global: u32,
@@ -517,6 +533,9 @@ pub(crate) fn record(
     part: Part,
     emit: impl FnOnce(Option<&Lighting>),
 ) -> bool {
+    if part == Part::Reflections && guides::native_enabled() {
+        return active(part) && capture_hit(cmd, global, pass).is_some();
+    }
     let Some(provider) = PROVIDER.get() else {
         return false;
     };

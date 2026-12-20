@@ -3,10 +3,10 @@
 //! NVIDIA ships the frame generation feature as a native Linux library (`libnvidia-ngx-dlssg.so`, DLSS SDK). It is
 //! driven here directly, as an NGX core would: `NVSDK_NGX_VULKAN_Init_Ext2`, `CreateFeature1` and one
 //! `EvaluateFeature` per generated frame, recorded into the presenter's command buffer. Its CUDA kernels reach the
-//! card through dlssg-amd's nvxrt Vulkan layer, which implements `VK_NVX_binary_import` and
+//! card through NVIDIA's driver or, on RADV, dlssg-amd's nvxrt layer. The layer implements `VK_NVX_binary_import` and
 //! `VK_NVX_image_view_handle` with SPIR-V translated ahead of time into its kernel cache. The library asks NVML for
 //! the GPU: the `pengvin-nvml` stand-in answers, loaded by path before the library so its `dlopen` finds it by
-//! soname. All three are in the `dlssg` folder of `paths.deps`; `pengvin run` puts the layer's folder on
+//! soname. All three are in the `dlssg` folder of `paths.deps`; on RADV, `pengvin run` puts the layer's folder on
 //! `VK_ADD_LAYER_PATH`.
 //!
 //! Per title frame: the upscaler's depth and motion vectors are copied into images of ours when the title
@@ -83,6 +83,7 @@ pengvin_core::bounded!(
 /// What frame generation was asked for, with the folder holding NVIDIA's library, the NVML stand-in and the layer.
 #[derive(Clone, Debug)]
 pub struct Asked {
+    pub use_nvxrt: bool,
     pub mode: Mode,
     pub shown: Shown,
     pub folder: PathBuf,
@@ -312,10 +313,8 @@ pub(crate) const EXTENSIONS: [&CStr; 2] = [c"VK_NVX_binary_import", c"VK_NVX_ima
 
 type EnumerateLayers = unsafe extern "C" fn(*mut u32, *mut ash::vk::LayerProperties) -> VkResult;
 
-/// The nvxrt layer for `vkCreateInstance`, when frame generation is wanted and the loader finds it
-/// (`VK_ADD_LAYER_PATH`, which `pengvin run` points at the layer's folder).
 pub(crate) fn instance_layer(lib: &VulkanLibrary) -> Option<&'static CStr> {
-    if !provisioned() {
+    if !crate::settings::settings().dlssg.as_ref()?.use_nvxrt || GAVE_UP.load(Ordering::Acquire) {
         return None;
     }
     if let Err(why) = find_layer(lib) {
@@ -346,7 +345,7 @@ pub(crate) fn device_made(extensions_enabled: bool) {
         DEVICE_READY.store(true, Ordering::Release);
         tracing::info!("NVIDIA frame generation: the device is made with VK_NVX_binary_import and VK_NVX_image_view_handle");
     } else {
-        nv_unavailable("the device offers no VK_NVX_binary_import / VK_NVX_image_view_handle (the nvxrt layer is not in the instance)");
+        nv_unavailable("the device offers no VK_NVX_binary_import / VK_NVX_image_view_handle");
     }
 }
 
@@ -618,7 +617,7 @@ fn dl_error() -> String {
     }
 }
 
-fn open(path: &Path) -> Result<*mut c_void, String> {
+pub(super) fn open(path: &Path) -> Result<*mut c_void, String> {
     let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|why| format!("{}: {why}", path.display()))?;
     // SAFETY: a NUL-terminated path; the library stays loaded for the process.
     let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -627,7 +626,7 @@ fn open(path: &Path) -> Result<*mut c_void, String> {
 
 /// # Safety
 /// `T` is the C function pointer type of `name` in the library `h`.
-unsafe fn symbol<T: Copy>(h: *mut c_void, name: &CStr) -> Result<T, String> {
+pub(super) unsafe fn symbol<T: Copy>(h: *mut c_void, name: &CStr) -> Result<T, String> {
     debug_assert_eq!(size_of::<T>(), size_of::<usize>());
     // SAFETY: a loaded library and a NUL-terminated name.
     let f = unsafe { libc::dlsym(h, name.as_ptr()) };
@@ -1569,6 +1568,9 @@ struct Pacer {
     gone: Condvar,
     /// A paced present came back out of date or suboptimal: the swapchain is made again at the next present.
     stale: AtomicBool,
+    /// The active swapchain allows presenting on `ctx.framegen_present_queue()`, avoiding contention with
+    /// graphics queue submissions.
+    dedicated_present: AtomicBool,
     #[cfg(test)]
     flushed: AtomicU64,
     #[cfg(test)]
@@ -1588,6 +1590,7 @@ impl Pacer {
             wake: Condvar::new(),
             gone: Condvar::new(),
             stale: AtomicBool::new(false),
+            dedicated_present: AtomicBool::new(false),
             #[cfg(test)]
             flushed: AtomicU64::new(0),
             #[cfg(test)]
@@ -1916,7 +1919,13 @@ impl Pacer {
         let Some((ctx, present)) = self.ctx.and_then(|ctx| Some((ctx, ctx.dev.queue_present_khr?))) else {
             return VK_ERROR_INITIALIZATION_FAILED;
         };
-        let q = ctx.graphics_queue().lock();
+        let present_queue = self
+            .dedicated_present
+            .load(Ordering::Acquire)
+            .then(|| ctx.framegen_present_queue())
+            .flatten()
+            .unwrap_or_else(|| ctx.graphics_queue());
+        let q = present_queue.lock();
         let locked = Instant::now();
         // SAFETY: an image of a live swapchain (swapchains are made again or destroyed only after `flush`), acquired
         // and rendered to, waiting on its render semaphore.
@@ -1961,6 +1970,13 @@ impl Pacer {
             }
         }
         r
+    }
+
+    fn wait_for_present(&self, seen: u64, timeout: Duration) {
+        let state = lock(&self.state);
+        if state.stats.presents == seen {
+            let _ = self.gone.wait_timeout(state, timeout);
+        }
     }
 
     /// Presents everything still pending at once, in order. An acquired image is given back only by presenting
@@ -2126,6 +2142,14 @@ impl Generator {
 
     pub(crate) fn reserve(&self, acquirable: usize) -> bool {
         self.pacer.reserve(acquirable, self.frames)
+    }
+
+    pub(crate) fn presents_count(&self) -> u64 {
+        lock(&self.pacer.state).stats.presents
+    }
+
+    pub(crate) fn wait_for_present(&self, seen: u64, timeout: Duration) {
+        self.pacer.wait_for_present(seen, timeout);
     }
 
     pub(crate) fn take_pacing_error(&self) -> Result<(), VkError> {
@@ -2508,6 +2532,10 @@ impl Generator {
         self.pacer.enqueue(swapchain, generated, made, real, timing, batch_done, step, now)
     }
 
+    pub(crate) fn set_dedicated_present(&self, on: bool) {
+        self.pacer.dedicated_present.store(on, Ordering::Release);
+    }
+
     /// Presents what the pacing thread holds, ends it and waits for it.
     fn stop_pacing(&mut self) {
         PRESENTED.store(0, Ordering::Release);
@@ -2576,13 +2604,20 @@ mod tests {
         map.set_i32(c"DLSSG.Reset", -1);
         // SAFETY: a number stored as a pointer; nothing reads through it.
         unsafe { map.set_ptr(c"DLSSG.Depth", 0x1234 as *const c_void) };
-        assert_eq!(map.get_f32(c"DLSSG.CameraFOV"), Some(1.25));
+        let read_float = |name: &CStr| {
+            let mut value = 0.0;
+            // SAFETY: the live parameter object's vtable writes one float on success.
+            let result = unsafe { ((*p.vtable).get_f32)(&*p, name.as_ptr(), &mut value) };
+            assert_eq!(result, NGX_SUCCESS);
+            value
+        };
+        assert_eq!(read_float(c"DLSSG.CameraFOV"), 1.25);
         assert_eq!(map.get_u32(c"DLSSG.Width"), Some(3840));
         assert_eq!(map.get_i32(c"DLSSG.Reset"), Some(-1));
         assert_eq!(map.get_ptr(c"DLSSG.Depth"), Some(0x1234 as *mut c_void));
         assert_eq!(map.get_u32(c"DLSSG.Missing"), None);
         // A number read as another kind converts, as NGX's own map does.
-        assert_eq!(map.get_f32(c"DLSSG.Width"), Some(3840.0));
+        assert_eq!(read_float(c"DLSSG.Width"), 3840.0);
         // SAFETY: the vtable's `Reset`, the last slot, on our object.
         unsafe { ((*p.vtable).reset)(p.as_ptr().cast()) };
         assert_eq!(p.get(c"DLSSG.Width"), None);
@@ -2769,11 +2804,21 @@ mod tests {
             wake: Condvar::new(),
             gone: Condvar::new(),
             stale: AtomicBool::new(false),
+            dedicated_present: AtomicBool::new(false),
             flushed: AtomicU64::new(0),
             test_result: AtomicI32::new(VK_SUCCESS),
             presented: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn wait_for_present_returns_immediately_when_a_present_already_completed() {
+        let pacer = idle_pacer();
+        pacer.state.lock().unwrap().stats.presents = 5;
+        let started = Instant::now();
+        pacer.wait_for_present(4, Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(1), "should not sleep after a missed notification");
     }
 
     #[test]
@@ -3192,7 +3237,7 @@ mod tests {
     fn frames_between_a_moving_square_sit_at_even_steps_on_pengvins_device() {
         let deps = pengvin_core::paths::configured("paths.deps").unwrap_or_else(|| pengvin_core::paths::data_home().join("deps"));
         crate::settings::install(crate::settings::Settings {
-            dlssg: Some(Asked { mode: Mode::Full, shown: Shown::new(6).unwrap(), folder: deps.join("dlssg") }),
+            dlssg: Some(Asked { use_nvxrt: true, mode: Mode::Full, shown: Shown::new(6).unwrap(), folder: deps.join("dlssg") }),
             ..crate::settings::Settings::for_tools()
         });
         let ctx = VkContext::global().expect("VkContext::global");

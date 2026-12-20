@@ -21,8 +21,6 @@ const WATER_LIFT: f32 = 0.5;
 pub(crate) const SEEK_TICKS: u32 = 60;
 /// Ask for the waypoint's collision this often while seeking.
 pub(crate) const SEEK_REQUEST_TICKS: u32 = 10;
-/// When it did not load from afar: after the teleport above it ends, the ground gets this long.
-pub(crate) const GROUND_PROBE_TICKS: u32 = 30;
 /// A surface within this of the player's feet needs no second teleport.
 const GROUND_CLOSE: f32 = 2.0;
 /// The engine's teleport puts the player's root this far above the height it is given.
@@ -80,13 +78,40 @@ pub(crate) fn probe_surface(
     Some(landing_surface(ground, water()))
 }
 
+/// Heights a waypoint on foot is held at, in turn, while its collision streams in, each with
+/// the ticks it is given. The title streams collision around the player, so the hold must be
+/// near the ground's own height: low first, then higher and lower in turn.
+const HOLDS: [(f32, u32); 7] = [
+    (40.0, 84),
+    (140.0, 42),
+    (8.0, 42),
+    (280.0, 36),
+    (450.0, 36),
+    (650.0, 36),
+    (850.0, 36),
+];
+/// Water alone is trusted as the landing only from this hold on: lower ones may just not have
+/// streamed in the ground above the sea level yet.
+pub(crate) const WATER_FROM_HOLD: usize = 3;
+
+/// The height of hold `step` over a waypoint whose own height is `waypoint_z`, and its ticks; the
+/// waypoint's height, when it has one, is tried first.
+pub(crate) fn hold(waypoint_z: f32, step: usize) -> Option<(f32, u32)> {
+    let known = waypoint_z.is_finite() && waypoint_z > 1.0;
+    match (known, step) {
+        (true, 0) => Some((waypoint_z + 30.0, HOLDS[0].1)),
+        (true, n) => HOLDS.get(n - 1).copied(),
+        (false, n) => HOLDS.get(n).copied(),
+    }
+}
+
 /// Where a waypoint teleport on foot goes once seeking ended, and whether it must look for the
-/// ground again once there. Only loaded ground is trusted from afar: water alone may be the sea
-/// under ground that has not streamed in yet.
+/// ground again once there. A surface seen from afar, ground or water, is gone to straight.
 pub(crate) fn seek_aim(surface: Option<Surface>, waypoint_z: f32) -> (f32, bool) {
-    match surface {
-        Some(surface @ Surface::Ground(_)) => (surface.height(), false),
-        Some(Surface::Water(_)) | None => (waypoint_aim(waypoint_z), true),
+    match (surface, hold(waypoint_z, 0)) {
+        (Some(surface), _) => (surface.height(), false),
+        (_, Some((z, _))) => (z, true),
+        (_, None) => (waypoint_aim(waypoint_z), true),
     }
 }
 
@@ -112,11 +137,15 @@ pub(crate) struct Teleporting {
     pub(crate) begun: bool,
     /// This teleport went above a waypoint whose ground was unknown: once it has streamed the
     /// area in, look for the surface under it and teleport down onto it.
-    pub(crate) find_ground: bool,
+    pub(crate) find_ground: Option<Ladder>,
     /// Ticks spent looking for that surface.
     pub(crate) probing: u32,
     /// Damage is off for a waypoint teleport: keep it off until `SAFE_AFTER_LANDING` after it ends.
     pub(crate) guarded: bool,
+    /// What the status says once it ends where it was aimed.
+    pub(crate) done: &'static str,
+    /// Where a waypoint teleport started: where a failed leg of it takes the player back to.
+    pub(crate) home: Option<[f32; 3]>,
 }
 
 impl Teleporting {
@@ -125,17 +154,27 @@ impl Teleporting {
             to,
             since: 0,
             begun: false,
-            find_ground: false,
+            find_ground: None,
             probing: 0,
             guarded: false,
+            done: "Teleported",
+            home: None,
         }
     }
+}
+
+/// Where a waypoint teleport on foot is in its search for ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Ladder {
+    pub(crate) step: usize,
+    pub(crate) waypoint_z: f32,
 }
 
 /// A waypoint teleport on foot waiting, with the player still where they are, for the ground there.
 pub(crate) struct Seeking {
     pub(crate) at: [f32; 3],
     pub(crate) since: u32,
+    pub(crate) home: [f32; 3],
 }
 
 /// What was moved by a vehicle teleport (the vehicle with everyone in it), held in the air until
@@ -303,15 +342,29 @@ mod tests {
     }
 
     #[test]
-    fn a_far_waypoint_goes_straight_only_onto_loaded_ground() {
-        // Water seen from afar may be the sea under ground that has not streamed in.
+    fn a_far_waypoint_goes_straight_onto_the_surface_seen_there() {
         let cases = [
             ("ground", Some(Surface::Ground(12.0)), 5.0, (12.0, false)),
-            ("water only", Some(Surface::Water(0.0)), 5.0, (25.0, true)),
-            ("nothing", None, f32::NAN, (300.0, true)),
+            ("water only", Some(Surface::Water(0.3)), 5.0, (0.3, false)),
+            ("nothing", None, f32::NAN, (40.0, true)),
         ];
         for (name, surface, waypoint_z, want) in cases {
             assert_eq!(seek_aim(surface, waypoint_z), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn the_hold_ladder_tries_the_waypoint_height_first_then_ends() {
+        let cases = [
+            ("waypoint height first", 12.0, 0, Some(42.0)),
+            ("then the ladder", 12.0, 1, Some(40.0)),
+            ("no waypoint height", 0.0, 0, Some(40.0)),
+            ("ladder ends", 0.0, HOLDS.len(), None),
+            ("waypoint height adds a hold", 12.0, HOLDS.len(), Some(850.0)),
+            ("which then ends", 12.0, HOLDS.len() + 1, None),
+        ];
+        for (name, waypoint_z, step, want) in cases {
+            assert_eq!(hold(waypoint_z, step).map(|h| h.0), want, "case {name}");
         }
     }
 

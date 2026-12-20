@@ -154,6 +154,7 @@ pub struct Upscale {
     pub transparency: Option<Image>,
     pub output: Image,
     inputs: Option<[Arc<NativeImage>; 3]>,
+    destination: Option<Arc<NativeImage>>,
     output_view: VkImageView,
 }
 
@@ -287,14 +288,17 @@ pub fn upscale(
         ],
     )?;
     let (depth_source, depth) = {
-        let (va, img, native) = texture(depth).map_err(|e| format!("depth: {e}"))?;
+        let (va, img, mut native) = texture(depth).map_err(|e| format!("depth: {e}"))?;
         let depth = match img.format {
             VK_R32_SFLOAT => image(&img, FFX_R32_FLOAT, 0),
             // AMD's DLL reads a depth image through its depth aspect when the usage says depth (and stencil).
             VK_D32_SFLOAT => image(&img, FFX_R32_FLOAT, FFX_USAGE_DEPTHTARGET),
             VK_D32_SFLOAT_S8_UINT => image(&img, FFX_R32_FLOAT, FFX_USAGE_DEPTHTARGET | FFX_USAGE_STENCILTARGET),
-            other => match textures::twins(va, img.image).0 {
-                Some(twin) if twin.format == VK_R32_SFLOAT => image(&twin, FFX_R32_FLOAT, 0),
+            other => match textures::depth_twin(va, img.image) {
+                Some((twin, source)) if twin.format == VK_R32_SFLOAT => {
+                    native = source;
+                    image(&twin, FFX_R32_FLOAT, 0)
+                }
                 _ => return Err(format!("depth: VkFormat {other}, with no R32 twin")),
             },
         };
@@ -353,6 +357,7 @@ pub fn upscale(
             transparency,
             output,
             inputs: Some([color_source, motion_source, depth_source]),
+            destination: Some(destination),
             output_view,
         };
         run_pre_upscale_hooks(&args);

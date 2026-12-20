@@ -96,7 +96,11 @@ uint raw_load_u32(RawBuf b, uint off) {
 
 #ifndef REBASED
 uvec4 raw_descriptor(RawBuf b) {
+#ifdef PENGVIN_GFX103
+    return uvec4(unpackUint2x32(b.base), b.size_bytes, 0x31016facu);
+#else
     return uvec4(unpackUint2x32(b.base), b.size_bytes, 0x30016facu);
+#endif
 }
 
 uvec2 raw_load_uvec2(RawBuf b, uint off) {

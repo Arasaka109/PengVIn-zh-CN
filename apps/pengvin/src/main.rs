@@ -222,14 +222,6 @@ fn maps_the_title() -> bool {
         .is_some_and(|command| command == "title" || command == "bind")
 }
 
-/// The commands that `unshare` their network, which needs a single thread: they start the log
-/// writer once they have.
-fn isolates_its_network() -> bool {
-    std::env::args_os()
-        .nth(1)
-        .is_some_and(|command| command == "title" || command == "step")
-}
-
 fn main() -> ExitCode {
     let helper = std::env::args_os().nth(1);
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
@@ -242,9 +234,6 @@ fn main() -> ExitCode {
     }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     let _logging = crate::logging::init();
-    if !isolates_its_network() {
-        crate::logging::start_writer();
-    }
     pengvin_linux::sys::register_exit_flush(crate::logging::flush);
     pengvin_linux::crash::register_log_pending(
         crate::logging::pending_flag(),
@@ -312,6 +301,10 @@ fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
 }
 
 fn dispatch(command: Command) -> Result<ExitCode> {
+    // Network isolation and replay's environment changes require a single thread.
+    if !matches!(command, Command::Title { .. } | Command::Step { .. } | Command::FgReplay(_)) {
+        crate::logging::start_writer();
+    }
     match command {
         #[cfg(feature = "launcher")]
         Command::Experiments(cli) => {
@@ -357,7 +350,13 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Update => {
             let updated = gui::preferences::Preferences::load()
                 .and_then(|prefs| {
-                    install::update(&run::Reporter::new(false), prefs.update_channel(), None, prefs.clean_builds())
+                    install::update(
+                        &run::Reporter::new(false),
+                        prefs.update_channel(),
+                        prefs.update_source(),
+                        None,
+                        prefs.clean_builds(),
+                    )
                 })
                 .map(|updated| match updated {
                     install::Updated::To(commit) => println!("update: commit {commit} is installed"),
@@ -492,6 +491,13 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_linux::thread::log_to(path);
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
+            // The title started straight away, without the launcher, also turns the Christmas theme on on December 25.
+            pengvin_gpu::splash::set_christmas(gui::preferences::Preferences::load().is_ok_and(|mut preferences| {
+                if let Err(failure) = preferences.christmas_day(gui::local_date()) {
+                    tracing::warn!(why = %failure.message(), "christmas theme not saved");
+                }
+                preferences.christmas_splash()
+            }));
             pengvin_win32::achievements::set_active_profile(handoff.profile.as_deref());
             pengvin_win32::achievements::set_popups(handoff.settings.title.achievement_popups);
             pengvin_hle::modules::audio::sink::install_achievement_chime();

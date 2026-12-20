@@ -123,18 +123,65 @@ const DESTINATIONS: [(Destination, &str); 5] = [
     (Destination::GolfIsland, "Golf Island"),
 ];
 
-pub const CASH_AMOUNTS: [(i64, &str); 10] = [
+/// Preset amounts for the wallet and bank rows; the row's last choice is a typed amount.
+pub const CASH_AMOUNTS: [(i64, &str); 9] = [
     (1_000, "$1K"),
     (5_000, "$5K"),
     (10_000, "$10K"),
-    (25_000, "$25K"),
+    (20_000, "$20K"),
     (100_000, "$100K"),
-    (500_000, "$500K"),
     (1_000_000, "$1M"),
     (10_000_000, "$10M"),
     (100_000_000, "$100M"),
     (1_000_000_000, "$1B"),
 ];
+const CUSTOM_DIGITS: usize = 10;
+
+pub const LEADS: [&str; 2] = ["Jason", "Lucia"];
+/// Criminal profiles, best first; the last is the Irredeemable condition rather than a score.
+pub const PROFILES: [&str; 5] = ["Professional", "Hardened", "Violent", "Psycho", "Irredeemable"];
+pub const SKILLS: [&str; 3] = ["Strength", "Cardio", "Focus"];
+pub const RELATIONSHIP_STEP: i32 = 5;
+
+/// The highest training level index of a lead's skill: Lucia's strength has a fifth, special body.
+pub const fn top_level(who: usize, skill: usize) -> u8 {
+    if who == 1 && skill == 0 { 4 } else { 3 }
+}
+
+/// A value the runtime keeps where it was, undoing the title's changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    Profile(usize),
+    Relationship,
+    Training(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Locks {
+    pub profile: [bool; 2],
+    pub relationship: bool,
+    pub training: [bool; 2],
+}
+
+impl Locks {
+    pub fn get(&self, lock: Lock) -> bool {
+        match lock {
+            Lock::Profile(who) => self.profile[who],
+            Lock::Relationship => self.relationship,
+            Lock::Training(who) => self.training[who],
+        }
+    }
+}
+
+/// Character progress the runtime reads from the title while the Character submenu is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub profile: [Option<usize>; 2],
+    pub relationship: Option<i32>,
+    /// Level indexes (the title's Fitness app shows them from 1).
+    pub training: [[Option<u8>; 3]; 2],
+    pub locks: Locks,
+}
 
 /// Noclip movement keys kept from the title while noclip is active:
 /// W, S, A, D, Space, Ctrl (generic/left/right), Shift (generic/left/right).
@@ -184,6 +231,12 @@ pub enum Request {
     Spawn(&'static Vehicle),
     AddCash(i64),
     RemoveCash(i64),
+    DepositBank(i64),
+    SetProfile { who: usize, profile: usize },
+    SetRelationship(i32),
+    SetTraining { who: usize, skill: usize, level: u8 },
+    Lock(Lock),
+    RefillAmmo,
     Save,
     RepairVehicle,
     Heal,
@@ -470,6 +523,7 @@ enum MainRow {
     #[default]
     PlayerMenu,
     VehicleMenu,
+    CharacterMenu,
     Teleport,
     Noclip,
     Time,
@@ -479,9 +533,10 @@ enum MainRow {
     Save,
 }
 
-const MAIN_ROWS: [MainRow; 10] = [
+const MAIN_ROWS: [MainRow; 11] = [
     MainRow::PlayerMenu,
     MainRow::VehicleMenu,
+    MainRow::CharacterMenu,
     MainRow::Teleport,
     MainRow::Noclip,
     MainRow::Time,
@@ -505,12 +560,11 @@ enum PlayerRow {
     NoclipSpeed,
     ClearWanted,
     NeverWanted,
-    AddCash,
-    RemoveCash,
     HidePlayer,
+    RefillAmmo,
 }
 
-const PLAYER_ROWS: [PlayerRow; 14] = [
+const PLAYER_ROWS: [PlayerRow; 13] = [
     PlayerRow::Back,
     PlayerRow::God,
     PlayerRow::Heal,
@@ -522,9 +576,43 @@ const PLAYER_ROWS: [PlayerRow; 14] = [
     PlayerRow::NoclipSpeed,
     PlayerRow::ClearWanted,
     PlayerRow::NeverWanted,
-    PlayerRow::AddCash,
-    PlayerRow::RemoveCash,
     PlayerRow::HidePlayer,
+    PlayerRow::RefillAmmo,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CharacterRow {
+    Back,
+    Amount,
+    AddCash,
+    RemoveCash,
+    DepositBank,
+    Profile(usize),
+    Relationship,
+    Training(usize, usize),
+    Lock(Lock),
+}
+
+const CHARACTER_ROWS: [CharacterRow; 19] = [
+    CharacterRow::Back,
+    CharacterRow::Amount,
+    CharacterRow::AddCash,
+    CharacterRow::RemoveCash,
+    CharacterRow::DepositBank,
+    CharacterRow::Profile(0),
+    CharacterRow::Lock(Lock::Profile(0)),
+    CharacterRow::Profile(1),
+    CharacterRow::Lock(Lock::Profile(1)),
+    CharacterRow::Relationship,
+    CharacterRow::Lock(Lock::Relationship),
+    CharacterRow::Training(0, 0),
+    CharacterRow::Training(0, 1),
+    CharacterRow::Training(0, 2),
+    CharacterRow::Lock(Lock::Training(0)),
+    CharacterRow::Training(1, 0),
+    CharacterRow::Training(1, 1),
+    CharacterRow::Training(1, 2),
+    CharacterRow::Lock(Lock::Training(1)),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,6 +695,9 @@ enum ActiveSubmenu {
     Vehicle {
         selected: usize,
     },
+    Character {
+        selected: usize,
+    },
     Weather {
         selected: usize,
     },
@@ -657,6 +748,7 @@ pub struct Published<'a> {
     pub weather_settings: WeatherSettings,
     pub status: &'a str,
     pub hold: HoldStatus,
+    pub progress: Progress,
 }
 
 fn choice(
@@ -706,6 +798,31 @@ fn submenu_item(section: Option<&'static str>, label: &str) -> Item {
     }
 }
 
+fn dollars(amount: u64) -> String {
+    let digits = amount.to_string();
+    let mut out = String::from("$");
+    for (idx, c) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The live value, then the picked one when Left/Right moved away from it.
+fn pending(current: Option<String>, pick: Option<String>) -> String {
+    match (current, pick) {
+        (Some(now), Some(next)) if now != next => format!("{now} -> {next}"),
+        (_, Some(value)) | (Some(value), None) => value,
+        (None, None) => "--".into(),
+    }
+}
+
+fn level_text(level: u8) -> String {
+    format!("Level {}", level + 1)
+}
+
 fn back_item() -> Item {
     Item {
         section: None,
@@ -725,7 +842,13 @@ pub struct MenuState {
     selected: usize,
     destination: usize,
     category: usize,
-    cash_amount: usize,
+    /// Index into `CASH_AMOUNTS`; one past its end is the typed amount.
+    amount: usize,
+    custom: u64,
+    progress: Progress,
+    profile_pick: [Option<usize>; 2],
+    relationship_pick: Option<i32>,
+    training_pick: [[Option<u8>; 3]; 2],
     submenu: Option<ActiveSubmenu>,
     god: bool,
     infinite_stamina: bool,
@@ -759,7 +882,12 @@ impl MenuState {
             selected: 0,
             destination: 0,
             category: 0,
-            cash_amount: 0,
+            amount: 0,
+            custom: 0,
+            progress: Progress::default(),
+            profile_pick: [None; 2],
+            relationship_pick: None,
+            training_pick: [[None; 3]; 2],
             submenu: None,
             god: false,
             infinite_stamina: false,
@@ -802,6 +930,7 @@ impl MenuState {
 
     pub fn publish(&mut self, p: Published<'_>) {
         self.hold = p.hold;
+        self.progress = p.progress;
         self.god = p.god;
         self.infinite_stamina = p.infinite_stamina;
         self.no_ragdoll = p.no_ragdoll;
@@ -826,6 +955,11 @@ impl MenuState {
 
     pub fn set_drive_in_menu(&mut self, on: bool) {
         self.drive_in_menu = on;
+    }
+
+    /// The runtime reads character progress from the title only while this is open.
+    pub fn character_open(&self) -> bool {
+        self.visible && matches!(self.submenu, Some(ActiveSubmenu::Character { .. }))
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
@@ -937,21 +1071,8 @@ impl MenuState {
                     choice(None, "Noclip speed", None, noclip_speed.into(), None),
                     action(Some("CHARACTER"), "Clear wanted", None),
                     toggle(None, "Never wanted", None, self.never_wanted),
-                    choice(
-                        None,
-                        "Add cash",
-                        None,
-                        CASH_AMOUNTS[self.cash_amount].1.into(),
-                        Some("Add"),
-                    ),
-                    choice(
-                        None,
-                        "Remove cash",
-                        None,
-                        CASH_AMOUNTS[self.cash_amount].1.into(),
-                        Some("Remove"),
-                    ),
                     toggle(None, "Hide player", None, self.hold.hidden),
+                    action(Some("WEAPONS"), "Refill ammo", None),
                 ];
                 return Shown {
                     screen: Screen::Submenu {
@@ -970,6 +1091,35 @@ impl MenuState {
                     selected: selected.min(items.len() - 1),
                     status: self.status.clone(),
                     items,
+                };
+            }
+            Some(ActiveSubmenu::Character { selected }) => {
+                let items: Vec<Item> = CHARACTER_ROWS
+                    .iter()
+                    .map(|&row| self.character_item(row))
+                    .collect();
+                let total = items.len();
+                let selected = selected.min(total - 1);
+                let window = total.min(SUBMENU_WINDOW);
+                let start = (selected + 1).saturating_sub(window).min(total - window);
+                let action_label = match &items[selected].kind {
+                    ItemKind::Choice { enter_label: Some(label), .. } => label,
+                    _ => "Run",
+                };
+                return Shown {
+                    screen: Screen::Submenu {
+                        parent: MENU_PARENT,
+                        category: "Character",
+                        position: format!("{} / {}", selected + 1, total),
+                        action_label,
+                        scroll: (total > window).then_some((start, window, total)),
+                    },
+                    title: "Character".into(),
+                    hint: self.hint(SUBMENU_HINT_PAD, SUBMENU_HINT),
+                    pad_hint: self.pad_hint,
+                    selected: selected - start,
+                    status: self.status.clone(),
+                    items: items.into_iter().skip(start).take(window).collect(),
                 };
             }
             Some(ActiveSubmenu::Vehicle { selected }) => {
@@ -1022,6 +1172,7 @@ impl MenuState {
             items: vec![
                 submenu_item(Some("QUICK"), "Player"),
                 submenu_item(None, "Vehicle"),
+                submenu_item(None, "Character"),
                 choice(
                     None,
                     "Teleport to",
@@ -1043,6 +1194,147 @@ impl MenuState {
                 ),
                 action(None, "Save game", None),
             ],
+        }
+    }
+
+    fn character_item(&self, row: CharacterRow) -> Item {
+        let p = &self.progress;
+        match row {
+            CharacterRow::Back => back_item(),
+            CharacterRow::Amount => choice(
+                Some("MONEY"),
+                "Amount",
+                None,
+                match CASH_AMOUNTS.get(self.amount) {
+                    Some((_, label)) => (*label).into(),
+                    None if self.custom == 0 => "Type an amount".into(),
+                    None => dollars(self.custom),
+                },
+                None,
+            ),
+            CharacterRow::AddCash => action(None, "Add cash", None),
+            CharacterRow::RemoveCash => action(None, "Remove cash", None),
+            CharacterRow::DepositBank => action(None, "Deposit to bank", None),
+            CharacterRow::Profile(who) => choice(
+                (who == 0).then_some("CRIMINAL PROFILE"),
+                LEADS[who],
+                None,
+                pending(
+                    p.profile[who].map(|i| PROFILES[i].into()),
+                    self.profile_pick[who].map(|i| PROFILES[i].into()),
+                ),
+                Some("Set"),
+            ),
+            CharacterRow::Relationship => choice(
+                Some("RELATIONSHIP"),
+                "Jason & Lucia",
+                None,
+                pending(
+                    p.relationship.map(|v| v.to_string()),
+                    self.relationship_pick.map(|v| v.to_string()),
+                ),
+                Some("Set"),
+            ),
+            CharacterRow::Lock(lock) => {
+                let label = match lock {
+                    Lock::Profile(who) => format!("Lock {}'s profile", LEADS[who]),
+                    Lock::Relationship => "Lock relationship".into(),
+                    Lock::Training(who) => format!("Lock {}'s training", LEADS[who]),
+                };
+                toggle(None, &label, None, p.locks.get(lock))
+            }
+            CharacterRow::Training(who, skill) => choice(
+                (skill == 0).then_some(if who == 0 { "JASON TRAINING" } else { "LUCIA TRAINING" }),
+                SKILLS[skill],
+                None,
+                pending(
+                    p.training[who][skill].map(level_text),
+                    self.training_pick[who][skill].map(level_text),
+                ),
+                Some("Set"),
+            ),
+        }
+    }
+
+    fn chosen_amount(&self) -> Option<i64> {
+        match CASH_AMOUNTS.get(self.amount) {
+            Some(&(amount, _)) => Some(amount),
+            None => i64::try_from(self.custom).ok().filter(|&amount| amount > 0),
+        }
+    }
+
+    /// Typing an amount: on the Amount row set to the typed one, digits add to it and Backspace
+    /// takes the last off (it goes back only once the amount is empty). True when `vk` was used.
+    fn type_amount(&mut self, vk: u8, down: bool) -> bool {
+        let typing = self.visible
+            && self.amount == CASH_AMOUNTS.len()
+            && matches!(self.submenu, Some(ActiveSubmenu::Character { selected })
+                if CHARACTER_ROWS.get(selected) == Some(&CharacterRow::Amount));
+        let digit = match vk {
+            b'0'..=b'9' => vk - b'0',
+            0x60..=0x69 => vk - 0x60,
+            VK_BACK if typing && down && self.custom != 0 => {
+                self.custom /= 10;
+                return true;
+            }
+            _ => return false,
+        };
+        if typing && down && self.custom.to_string().len() < CUSTOM_DIGITS {
+            self.custom = self.custom * 10 + u64::from(digit);
+        }
+        typing
+    }
+
+    /// One Left/Right/Enter on a Character row; `None` when no request follows.
+    fn character_key(&mut self, key: u8, row: CharacterRow, delta: i32, once: bool) -> Option<Request> {
+        let enter = key == VK_RETURN && once;
+        let step = matches!(key, VK_LEFT | VK_RIGHT);
+        match row {
+            CharacterRow::Back if (enter || key == VK_LEFT) && once => {
+                self.step_back();
+                None
+            }
+            CharacterRow::Amount if step => {
+                self.amount = cycle(self.amount, delta, CASH_AMOUNTS.len() + 1);
+                None
+            }
+            CharacterRow::AddCash if enter => self.chosen_amount().map(Request::AddCash),
+            CharacterRow::RemoveCash if enter => self.chosen_amount().map(Request::RemoveCash),
+            CharacterRow::DepositBank if enter => self.chosen_amount().map(Request::DepositBank),
+            CharacterRow::Profile(who) if step => {
+                let from = self.profile_pick[who].or(self.progress.profile[who]).unwrap_or(0);
+                self.profile_pick[who] = Some(cycle(from, delta, PROFILES.len()));
+                None
+            }
+            CharacterRow::Profile(who) if enter => {
+                let profile = self.profile_pick[who].take().or(self.progress.profile[who])?;
+                Some(Request::SetProfile { who, profile })
+            }
+            CharacterRow::Relationship if step => {
+                let from = self.relationship_pick.or(self.progress.relationship).unwrap_or(50);
+                self.relationship_pick = Some((from + delta * RELATIONSHIP_STEP).clamp(0, 100));
+                None
+            }
+            CharacterRow::Relationship if enter => {
+                let points = self.relationship_pick.take().or(self.progress.relationship)?;
+                Some(Request::SetRelationship(points))
+            }
+            CharacterRow::Lock(lock) if (enter || step) && once => Some(Request::Lock(lock)),
+            CharacterRow::Training(who, skill) if step => {
+                let top = usize::from(top_level(who, skill)) + 1;
+                let from = self.training_pick[who][skill]
+                    .or(self.progress.training[who][skill])
+                    .unwrap_or(0);
+                self.training_pick[who][skill] = Some(cycle(usize::from(from), delta, top) as u8);
+                None
+            }
+            CharacterRow::Training(who, skill) if enter => {
+                let level = self.training_pick[who][skill]
+                    .take()
+                    .or(self.progress.training[who][skill])?;
+                Some(Request::SetTraining { who, skill, level })
+            }
+            _ => None,
         }
     }
 
@@ -1082,9 +1374,13 @@ impl MenuState {
             Some(
                 ActiveSubmenu::Player { .. }
                 | ActiveSubmenu::Vehicle { .. }
+                | ActiveSubmenu::Character { .. }
                 | ActiveSubmenu::Weather { .. },
             ) => {
                 self.submenu = None;
+                self.profile_pick = [None; 2];
+                self.relationship_pick = None;
+                self.training_pick = [[None; 3]; 2];
                 true
             }
             None => false,
@@ -1128,6 +1424,13 @@ impl MenuState {
             self.sync_noclip_held();
             return KeyOutcome {
                 consumed: self.noclip.noclip_on(),
+                effects,
+            };
+        }
+
+        if self.type_amount(vk, down) {
+            return KeyOutcome {
+                consumed: true,
                 effects,
             };
         }
@@ -1276,21 +1579,30 @@ impl MenuState {
                     (VK_RETURN | VK_LEFT | VK_RIGHT, PlayerRow::NeverWanted) if once => {
                         Request::NeverWantedToggle
                     }
-                    (VK_LEFT | VK_RIGHT, PlayerRow::AddCash | PlayerRow::RemoveCash) => {
-                        self.cash_amount = cycle(self.cash_amount, delta, CASH_AMOUNTS.len());
-                        return None;
-                    }
-                    (VK_RETURN, PlayerRow::AddCash) if once => {
-                        Request::AddCash(CASH_AMOUNTS[self.cash_amount].0)
-                    }
-                    (VK_RETURN, PlayerRow::RemoveCash) if once => {
-                        Request::RemoveCash(CASH_AMOUNTS[self.cash_amount].0)
-                    }
                     (VK_RETURN | VK_LEFT | VK_RIGHT, PlayerRow::HidePlayer) if once => {
                         Request::Hold(Switch::HidePlayer)
                     }
+                    (VK_RETURN, PlayerRow::RefillAmmo) if once => Request::RefillAmmo,
                     _ => return None,
                 };
+                self.push_request(request);
+                return None;
+            }
+            Some(ActiveSubmenu::Character { selected }) => {
+                if key == VK_BACK {
+                    if once {
+                        self.step_back();
+                    }
+                    return None;
+                }
+                if matches!(key, VK_UP | VK_DOWN) {
+                    self.submenu = Some(ActiveSubmenu::Character {
+                        selected: cycle(selected, delta, CHARACTER_ROWS.len()),
+                    });
+                    return None;
+                }
+                let row = CHARACTER_ROWS[selected.min(CHARACTER_ROWS.len() - 1)];
+                let request = self.character_key(key, row, delta, once)?;
                 self.push_request(request);
                 return None;
             }
@@ -1362,6 +1674,10 @@ impl MenuState {
             }
             (VK_RETURN | VK_RIGHT, MainRow::VehicleMenu) if once => {
                 self.submenu = Some(ActiveSubmenu::Vehicle { selected: 1 });
+                return None;
+            }
+            (VK_RETURN | VK_RIGHT, MainRow::CharacterMenu) if once => {
+                self.submenu = Some(ActiveSubmenu::Character { selected: 1 });
                 return None;
             }
             (VK_LEFT | VK_RIGHT, MainRow::Teleport) => {
@@ -1635,7 +1951,7 @@ mod tests {
             .filter(|i| i.kind == ItemKind::Submenu)
             .map(|i| i.label.as_str())
             .collect();
-        assert_eq!(submenus, ["Player", "Vehicle", "Weather"]);
+        assert_eq!(submenus, ["Player", "Vehicle", "Character", "Weather"]);
         assert!(
             shown.items.iter().all(|i| i.label != "Run benchmark"),
             "benchmark row belongs to Pause -> Settings -> PengVIn"
@@ -1808,54 +2124,76 @@ mod tests {
     }
 
     #[test]
-    fn cash_rows_cycle_all_ten_amounts_and_dispatch_add_and_remove() {
+    fn money_rows_use_the_chosen_preset_or_the_typed_amount() {
         let (mut state, _) = open_state();
-        let expected = [
-            (1_000, "$1K"),
-            (5_000, "$5K"),
-            (10_000, "$10K"),
-            (25_000, "$25K"),
-            (100_000, "$100K"),
-            (500_000, "$500K"),
-            (1_000_000, "$1M"),
-            (10_000_000, "$10M"),
-            (100_000_000, "$100M"),
-            (1_000_000_000, "$1B"),
-        ];
-        let add_idx = PLAYER_ROWS
-            .iter()
-            .position(|row| *row == PlayerRow::AddCash)
-            .expect("AddCash listed");
-        state.submenu = Some(ActiveSubmenu::Player { selected: add_idx });
-        for (amount, label) in expected {
-            assert_eq!(
-                state.shown().items[add_idx].kind,
-                ItemKind::Choice {
-                    value: label.into(),
-                    enter_label: Some("Add"),
-                }
-            );
-            press(&mut state, VK_RETURN);
-            assert_eq!(state.requests.pop(), Some(Request::AddCash(amount)));
-            press(&mut state, VK_RIGHT);
-        }
-        press(&mut state, VK_RETURN);
-        assert_eq!(state.requests.pop(), Some(Request::AddCash(1_000)));
+        let row = |r| CHARACTER_ROWS.iter().position(|row| *row == r).unwrap();
+        let amount = row(CharacterRow::Amount);
 
-        let remove_idx = PLAYER_ROWS
-            .iter()
-            .position(|row| *row == PlayerRow::RemoveCash)
-            .expect("RemoveCash listed");
-        state.submenu = Some(ActiveSubmenu::Player { selected: remove_idx });
+        state.submenu = Some(ActiveSubmenu::Character { selected: amount });
+        press(&mut state, VK_RIGHT);
+        state.submenu = Some(ActiveSubmenu::Character { selected: row(CharacterRow::AddCash) });
+        press(&mut state, VK_RETURN);
+        assert_eq!(state.requests.pop(), Some(Request::AddCash(5_000)));
+
+        // Left from the first preset wraps to the typed amount; nothing typed sends nothing.
+        state.submenu = Some(ActiveSubmenu::Character { selected: amount });
+        press(&mut state, VK_LEFT);
+        press(&mut state, VK_LEFT);
+        state.submenu = Some(ActiveSubmenu::Character { selected: row(CharacterRow::DepositBank) });
+        press(&mut state, VK_RETURN);
+        assert!(state.requests.is_empty());
+
+        // Digits type, Backspace takes the last off instead of going back.
+        state.submenu = Some(ActiveSubmenu::Character { selected: amount });
+        for key in [b'1', 0x62, b'5', b'9'] {
+            press(&mut state, key);
+        }
+        press(&mut state, VK_BACK);
+        assert!(matches!(state.submenu, Some(ActiveSubmenu::Character { .. })));
         assert_eq!(
-            state.shown().items[remove_idx].kind,
-            ItemKind::Choice {
-                value: "$1K".into(),
-                enter_label: Some("Remove"),
-            }
+            state.shown().items[amount].kind,
+            ItemKind::Choice { value: "$125".into(), enter_label: None }
         );
+        state.submenu = Some(ActiveSubmenu::Character { selected: row(CharacterRow::RemoveCash) });
+        press(&mut state, VK_RETURN);
+        assert_eq!(state.requests.pop(), Some(Request::RemoveCash(125)));
+    }
+
+    #[test]
+    fn character_targets_start_from_live_values_and_clear_once_applied() {
+        let (mut state, _) = open_state();
+        state.progress.training[1][0] = Some(3);
+        state.progress.relationship = Some(98);
+        let row = |r| CHARACTER_ROWS.iter().position(|row| *row == r).unwrap();
+
+        // Lucia's strength has a fifth level; Left/Right wraps within it.
+        state.submenu = Some(ActiveSubmenu::Character { selected: row(CharacterRow::Training(1, 0)) });
+        press(&mut state, VK_RIGHT);
+        press(&mut state, VK_RIGHT);
+        assert_eq!(state.training_pick[1][0], Some(0));
+        press(&mut state, VK_LEFT);
+        press(&mut state, VK_RETURN);
+        assert_eq!(
+            state.requests.pop(),
+            Some(Request::SetTraining { who: 1, skill: 0, level: 4 })
+        );
+        assert_eq!(state.training_pick[1][0], None);
+
+        state.submenu = Some(ActiveSubmenu::Character { selected: row(CharacterRow::Relationship) });
         press(&mut state, VK_RIGHT);
         press(&mut state, VK_RETURN);
-        assert_eq!(state.requests.pop(), Some(Request::RemoveCash(5_000)));
+        assert_eq!(state.requests.pop(), Some(Request::SetRelationship(100)));
+
+        // The last row scrolls into view and stays selected.
+        let last = CHARACTER_ROWS.len() - 1;
+        state.submenu = Some(ActiveSubmenu::Character { selected: last });
+        let shown = state.shown();
+        assert_eq!(
+            shown.items[shown.selected],
+            state.character_item(CharacterRow::Lock(Lock::Training(1)))
+        );
+        press(&mut state, VK_RETURN);
+        press(&mut state, VK_RIGHT);
+        assert_eq!(state.requests, [Request::Lock(Lock::Training(1)); 2]);
     }
 }

@@ -107,7 +107,7 @@ fn the_configured_retail_image_passes_every_check_and_holds_the_drawable_vtable(
         (0x60, 0x4EC_70C0),
         (0x178, 0x4E6_5350),
         (0x180, mesh),
-        (0x188, 0x557_9CE0),
+        (0x188, hooks.tree_lod.unwrap().mesh_bands.rva),
     ] {
         let bytes = image.bytes_at(0x646_D6D0 + slot, 8).unwrap();
         assert_eq!(bytes, (0x140000000_u64 + method as u64).to_le_bytes());
@@ -122,14 +122,19 @@ fn tree_lod_checks_each_transition_call() {
         ("classify", sites.classify, 0x23D_8990),
         ("approach", sites.approach, 0x109_9DD0),
         ("activation", sites.activation, 0x4F2_EA90),
+        ("tree_view", sites.tree_view, 0x9_6F50),
         ("model", sites.model, 0x4E6_7170),
         ("refresh", sites.refresh, 0x4E6_7170),
         ("instance", sites.instance, 0x507_0530),
         ("batches", sites.batches, 0x4E6_7250),
+        ("near_level", sites.near_level, 0x35A_4BF0),
+        ("far_level", sites.far_level, 0x35A_4BF0),
         ("mesh", sites.mesh, 0x4E6_56E0),
         ("fade", sites.fade, 0x4E6_56E0),
         ("coverage", sites.coverage, 0x517_3F60),
         ("selection", sites.selection, 0x6_DFE0),
+        ("child_mark", sites.child_mark, 0x4E6_9E70),
+        ("texture_reset", sites.texture_reset, 0x551_3010),
     ] {
         assert_eq!(site.target(), target, "{name}");
         let m = refusal(hooks, site.rva + 1);

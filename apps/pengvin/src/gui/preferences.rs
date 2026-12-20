@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use pengvin_gui::Theme;
 use serde::{Deserialize, Serialize};
 
-use crate::install::Channel;
+use crate::install::{Channel, UpdateSource};
 use crate::run::failure::{At, Failure};
 
 #[derive(Serialize, Deserialize)]
@@ -27,6 +27,14 @@ struct Stored {
     lab_gpu: Option<String>,
     /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
+    /// Falling snow over the Christmas theme.
+    snow: bool,
+    /// The title's splash screen in the Christmas look while the launcher has it.
+    christmas_splash: bool,
+    /// The last year the Christmas theme turned itself on, on December 25.
+    christmas_year: i32,
+    /// Where updates come from.
+    update_source: UpdateSource,
 }
 
 impl Default for Stored {
@@ -43,6 +51,10 @@ impl Default for Stored {
             clean_builds: false,
             card_dismissed: None,
             lab_gpu: None,
+            snow: true,
+            christmas_splash: true,
+            christmas_year: 0,
+            update_source: UpdateSource::default(),
         }
     }
 }
@@ -143,6 +155,14 @@ impl Preferences {
         self.stored.update_channel
     }
 
+    pub fn update_source(&self) -> &UpdateSource {
+        &self.stored.update_source
+    }
+
+    pub fn set_update_source(&mut self, source: UpdateSource) -> Result<(), Failure> {
+        self.update(|stored| stored.update_source = source)
+    }
+
     pub fn set_update_channel(&mut self, channel: Channel) -> Result<(), Failure> {
         self.update(|stored| stored.update_channel = channel)
     }
@@ -151,6 +171,7 @@ impl Preferences {
         match self.stored.theme.as_str() {
             "light" => Theme::Light,
             "dark" => Theme::Dark,
+            "christmas" => Theme::Christmas,
             _ => Theme::Original,
         }
     }
@@ -163,9 +184,48 @@ impl Preferences {
         let name = match theme {
             Theme::Light => "light",
             Theme::Dark => "dark",
+            Theme::Christmas => "christmas",
             Theme::Original => "original",
         };
         self.update(|stored| stored.theme = name.to_owned())
+    }
+
+    pub fn snow(&self) -> bool {
+        self.stored.snow
+    }
+
+    pub fn set_snow(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.snow = on)
+    }
+
+    /// Whether the title's splash screen shows the Christmas logo: with the Christmas theme, unless turned off.
+    pub fn christmas_splash(&self) -> bool {
+        self.theme() == Theme::Christmas && self.stored.christmas_splash
+    }
+
+    pub fn set_christmas_splash(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.christmas_splash = on)
+    }
+
+    /// On December 25 (`today` as year, month, day), puts on the Christmas theme once that year; the player can change
+    /// it back and it stays changed. Whether it did.
+    /// Whether `christmas_day` would turn the theme on today, as this window last read the file.
+    pub fn christmas_due(&self, (year, month, day): (i32, u32, u32)) -> bool {
+        (month, day) == (12, 25) && self.stored.christmas_year != year
+    }
+
+    pub fn christmas_day(&mut self, (year, month, day): (i32, u32, u32)) -> Result<bool, Failure> {
+        if !self.christmas_due((year, month, day)) {
+            return Ok(false);
+        }
+        // Another launcher window may have done it already: then the theme the player has now stays.
+        self.update(|stored| {
+            if stored.christmas_year != year {
+                stored.christmas_year = year;
+                stored.theme = "christmas".to_owned();
+            }
+        })?;
+        Ok(true)
     }
 
     /// One change, made to what the file holds now rather than to what this window read before, so a change from
@@ -274,5 +334,27 @@ mod tests {
         assert!(!reloaded.notify_updates(), "the second window kept the first one's change");
         assert_eq!(reloaded.theme(), Theme::Dark);
         assert!(!second.notify_updates(), "the second window took what the file held");
+    }
+
+    #[test]
+    fn christmas_day_puts_the_theme_on_once_a_year_and_a_later_pick_stays() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut preferences = Preferences::fresh(folder.path().join("gui.json"));
+        assert!(!preferences.christmas_day((2026, 12, 24)).unwrap(), "not yet");
+        assert_eq!(preferences.theme(), Theme::Original);
+        assert!(preferences.christmas_day((2026, 12, 25)).unwrap());
+        assert_eq!(preferences.theme(), Theme::Christmas);
+        preferences.set_theme(Theme::Dark).unwrap();
+        assert!(!preferences.christmas_day((2026, 12, 25)).unwrap(), "only once");
+        assert_eq!(preferences.theme(), Theme::Dark, "the player's pick stays");
+        assert!(preferences.christmas_day((2027, 12, 25)).unwrap(), "again next year");
+        assert!(preferences.snow(), "snow on by default");
+        preferences.set_theme(Theme::Christmas).unwrap();
+        assert!(preferences.christmas_splash(), "the splash follows the theme by default");
+        preferences.set_christmas_splash(false).unwrap();
+        assert!(!preferences.christmas_splash());
+        preferences.set_christmas_splash(true).unwrap();
+        preferences.set_theme(Theme::Dark).unwrap();
+        assert!(!preferences.christmas_splash(), "only with the Christmas theme");
     }
 }

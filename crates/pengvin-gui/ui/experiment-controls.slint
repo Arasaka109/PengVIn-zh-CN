@@ -1,4 +1,4 @@
-import { Ink, Card, Pressable, Action, ActionKind, IconButton, TextField, BodyText, Caption, SectionTitle, MonoText, Glyph } from "kit.slint";
+import { Ink, Motion, Card, Pressable, Action, ActionKind, IconButton, TextField, BodyText, Caption, SectionTitle, MonoText, Glyph } from "kit.slint";
 import { ExperimentViews, FrameStatus } from "experiment-model.slint";
 import { RunFact } from "details.slint";
 
@@ -132,6 +132,13 @@ export component Readout inherits VerticalLayout {
 }
 
 export component Panel inherits Card {
+    // It fades and grows in as the launcher's other menus do.
+    property <bool> open;
+    init => { let seen = self.opacity + self.transform-scale; self.open = true; }
+    opacity: self.open ? 1 : 0;
+    transform-scale: self.open ? 1 : 0.96;
+    transform-origin: { x: self.width / 2, y: 0px };
+    animate opacity, transform-scale { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
     drop-shadow-blur: 24px;
     drop-shadow-offset-y: 8px;
     drop-shadow-color: #00000060;

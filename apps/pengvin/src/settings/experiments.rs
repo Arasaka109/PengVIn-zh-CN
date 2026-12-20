@@ -85,12 +85,20 @@ pub struct Decided {
     pub pager_card: Decision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discard_zero: Option<DiscardZero>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recording_stock_fallback: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub struct Launch<'a> {
     pub settings: &'a Settings,
     pub driver: &'a Driver,
     pub gpus: &'a [Gpu],
+    pub recording_defaulted: bool,
+    pub retail_build: bool,
 }
 
 impl Decided {
@@ -116,6 +124,11 @@ impl Decided {
             slot2_demand: decide(asked.slot2_demand, |_| Decision::later("decided as the title starts, from the card's video memory")),
             pager_card: decide(asked.pager_card, |_| Decision::on("uses spare VRAM on demand with at least 512 MiB of GTT free")),
             discard_zero: launch.and_then(effective_discard_zero),
+            recording_stock_fallback: launch.is_some_and(|launch| {
+                launch.recording_defaulted
+                    && !launch.retail_build
+                    && (asked.recording_threads.0 != 5 || !asked.recording_async_compute)
+            }),
         }
     }
 
@@ -142,6 +155,12 @@ impl Decided {
                 && let Some(mode) = self.discard_zero
             {
                 entry.value = Some(pengvin_core::config::name(&mode).into());
+            } else if self.recording_stock_fallback {
+                match entry.key.as_str() {
+                    "experiments.recording_threads" => entry.value = Some(5i64.into()),
+                    "experiments.recording_async_compute" => entry.value = Some(true.into()),
+                    _ => {}
+                }
             }
         }
         entries
@@ -257,12 +276,24 @@ mod tests {
             ("NVIDIA beside RDNA 4", &nvidia, vec![rtx_4090(), rx_9070_xt()], false),
         ];
         for (case, driver, gpus, want) in cases {
-            let decided = Decided::at_launch(&Launch { settings: &settings, driver, gpus: &gpus });
+            let decided = Decided::at_launch(&Launch {
+                settings: &settings,
+                driver,
+                gpus: &gpus,
+                recording_defaulted: true,
+                retail_build: true,
+            });
             assert_eq!(decided.shadow_batch.on, Some(want), "{case}");
         }
 
         settings.experiments.shadow_batch = Switch::On;
-        let decided = Decided::at_launch(&Launch { settings: &settings, driver: &nvidia, gpus: &[rtx_4090()] });
+        let decided = Decided::at_launch(&Launch {
+            settings: &settings,
+            driver: &nvidia,
+            gpus: &[rtx_4090()],
+            recording_defaulted: true,
+            retail_build: true,
+        });
         assert!(decided.shadow_batch.is_on());
     }
 
@@ -316,7 +347,13 @@ mod tests {
             let mut settings = base.clone();
             settings.dev.discard_zero = zero;
             settings.dev.discard_poison = poison;
-            let decided = Decided::at_launch(&Launch { settings: &settings, driver, gpus: &gpus });
+            let decided = Decided::at_launch(&Launch {
+                settings: &settings,
+                driver,
+                gpus: &gpus,
+                recording_defaulted: true,
+                retail_build: true,
+            });
             assert_eq!(decided.discard_zero, want, "{case}");
 
             let mut entries = Vec::new();
@@ -325,6 +362,43 @@ mod tests {
             let reported = ran.into_iter().find(|e| e.key == "dev.discard_zero").and_then(|e| e.value);
             let expected = pengvin_core::config::name(&want.unwrap_or(zero));
             assert_eq!(reported, Some(expected.into()), "{case}: ran value");
+        }
+    }
+
+    #[test]
+    fn unknown_build_recording_fallback_applies_only_to_automatic_rdna2_default_and_rewrites_ran_entries() {
+        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let rx_6750_xt = [card(AMD, "0x73df")];
+        let cases = [
+            ("RDNA 2 automatic default on retail build", 8, false, Switch::Off, true, true, false, 8i64, false, "off"),
+            ("RDNA 2 automatic default on unknown build", 8, false, Switch::Off, true, false, true, 5, true, "off"),
+            ("explicit 6 threads on unknown build", 6, false, Switch::Off, false, false, false, 6, false, "off"),
+            ("explicit async off on unknown build", 8, false, Switch::Off, false, false, false, 8, false, "off"),
+            ("explicit lighting_first on unknown build", 5, true, Switch::On, true, false, false, 5, true, "on"),
+        ];
+
+        for (case, threads, keep_async, lighting_first, recording_defaulted, retail_build, want_fallback, want_threads, want_async, want_lighting) in cases {
+            let mut settings = Settings::default();
+            settings.experiments.recording_threads = RecordingThreads(threads);
+            settings.experiments.recording_async_compute = keep_async;
+            settings.experiments.lighting_first = lighting_first;
+
+            let decided = Decided::at_launch(&Launch {
+                settings: &settings,
+                driver: &radv,
+                gpus: &rx_6750_xt,
+                recording_defaulted,
+                retail_build,
+            });
+            assert_eq!(decided.recording_stock_fallback, want_fallback, "{case}: fallback");
+
+            let mut entries = Vec::new();
+            pengvin_core::config::Section::entries(&settings, "", &pengvin_core::config::Origins::default(), &mut entries);
+            let ran = decided.ran(entries);
+            let value = |key: &str| ran.iter().find(|e| e.key == key).and_then(|e| e.value.clone());
+            assert_eq!(value("experiments.recording_threads"), Some(want_threads.into()), "{case}: reported threads");
+            assert_eq!(value("experiments.recording_async_compute"), Some(want_async.into()), "{case}: reported async");
+            assert_eq!(value("experiments.lighting_first"), Some(want_lighting.into()), "{case}: reported lighting_first");
         }
     }
 }

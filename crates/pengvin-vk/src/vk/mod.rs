@@ -27,6 +27,7 @@ pub mod host;
 pub mod image;
 mod layout;
 pub mod memory;
+pub mod ngx;
 pub mod probe;
 pub mod provider;
 mod sparse_image;
@@ -40,8 +41,6 @@ pub mod texture_heap;
 mod instructions;
 #[cfg(test)]
 mod merged;
-#[cfg(test)]
-mod ngx;
 #[cfg(test)]
 mod native_mix_tests;
 #[cfg(test)]

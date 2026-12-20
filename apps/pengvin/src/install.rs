@@ -414,13 +414,66 @@ pub enum Channel {
     Unstable,
 }
 
-fn installer(mode: &str, channel: Channel) -> Command {
+/// Where updates come from: Radicle, or another git host. Only Radicle's are signed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Host {
+    #[default]
+    Radicle,
+    GitHub,
+    GitLab,
+    Custom,
+}
+
+/// How a git host is fetched from.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fetch {
+    #[default]
+    Git,
+    Gh,
+    Custom,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UpdateSource {
+    pub host: Host,
+    /// The repository's address.
+    pub address: String,
+    pub fetch: Fetch,
+    /// For a custom fetch: bash, given the mirror folder and the address, fills the mirror's main and unstable.
+    pub command: String,
+}
+
+impl UpdateSource {
+    fn args(&self) -> Result<Vec<String>, Failure> {
+        let address = self.address.trim();
+        let address = match self.host {
+            Host::Radicle => return Ok(Vec::new()),
+            _ if address.is_empty() => return Err(Failure::Requirement("Add the update address first".into())),
+            _ => address,
+        };
+        let fetch = match self.fetch {
+            Fetch::Git => "git",
+            Fetch::Gh => "gh",
+            Fetch::Custom if self.command.trim().is_empty() => {
+                return Err(Failure::Requirement("Add the fetch command first".into()));
+            }
+            Fetch::Custom => self.command.trim(),
+        };
+        Ok(vec![format!("--host={address}"), format!("--fetch={fetch}")])
+    }
+}
+
+fn installer(mode: &str, channel: Channel, source: &UpdateSource) -> Result<Command, Failure> {
     let mut command = Command::new("bash");
     command.args(["-c", include_str!("../../../install.sh"), "install.sh", mode]);
     if channel == Channel::Unstable {
         command.arg("--unstable");
     }
-    command
+    command.args(source.args()?);
+    Ok(command)
 }
 
 pub struct Build {
@@ -440,9 +493,9 @@ pub struct Releases {
     pub previous: Vec<Build>,
 }
 
-pub fn available(channel: Channel, refresh: bool) -> Result<Releases, Failure> {
+pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
-    let mut command = installer("--check", channel);
+    let mut command = installer("--check", channel, source)?;
     if refresh {
         command.arg("--refresh");
     }
@@ -497,12 +550,13 @@ pub enum Updated {
 pub fn update(
     reporter: &Reporter,
     channel: Channel,
+    source: &UpdateSource,
     restore: Option<&str>,
     clean_builds: bool,
 ) -> Result<Updated, Failure> {
     let previous = installed();
-    reporter.note("update: syncing with Radicle");
-    let mut command = installer("--update", channel);
+    reporter.note(if source.host == Host::Radicle { "update: syncing with Radicle" } else { "update: fetching from the chosen update host" });
+    let mut command = installer("--update", channel, source)?;
     if let Some(commit) = restore {
         command.arg(format!("--restore={commit}"));
     }
@@ -603,6 +657,25 @@ fn offset(text: &str, line: usize, column: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_source_becomes_the_installer_arguments() {
+        let args = |host, address: &str, fetch, command: &str| {
+            UpdateSource { host, address: address.into(), fetch, command: command.into() }.args().map_err(|f| f.message().to_owned())
+        };
+        assert_eq!(args(Host::Radicle, "ignored", Fetch::Gh, ""), Ok(vec![]));
+        assert_eq!(
+            args(Host::GitHub, " https://github.com/owner/repo ", Fetch::Git, ""),
+            Ok(vec!["--host=https://github.com/owner/repo".into(), "--fetch=git".into()])
+        );
+        assert!(args(Host::GitHub, " ", Fetch::Gh, "").is_err());
+        assert_eq!(
+            args(Host::GitLab, "https://gitlab.com/a/b", Fetch::Custom, " my-fetch "),
+            Ok(vec!["--host=https://gitlab.com/a/b".into(), "--fetch=my-fetch".into()])
+        );
+        assert!(args(Host::GitLab, "", Fetch::Git, "").is_err());
+        assert!(args(Host::Custom, "https://x/y", Fetch::Custom, "").is_err());
+    }
 
     #[test]
     fn only_an_unstable_record_of_this_build_counts_as_unstable() {

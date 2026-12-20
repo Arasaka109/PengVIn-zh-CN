@@ -1,4 +1,3 @@
-use pengvin_shader::spirv::MeshTopology;
 use pengvin_shader::ShaderOptions;
 use sha2::{Digest, Sha256};
 
@@ -7,29 +6,9 @@ const TRANSFORM_SKIN_NO_DEFORM: [u8; 32] = [
     0xc5, 0x93, 0x27, 0xed, 0x32, 0x0f, 0x5c, 0x7b, 0xae, 0x6c, 0xf2, 0x48, 0x42, 0x05, 0x0e, 0xa9,
 ];
 
-pub(super) fn supported(opts: &ShaderOptions) -> bool {
-    let target = &opts.target;
-    target.native_lanes()
-        && target.declares_f32_flush()
-        && target.native_mix_f16
-        && target.turns
-        && target.f2i_sat
-        && opts.wave64
-        && opts.vgprs == 72
-        && opts.float_mode == 0xc0
-        && opts.user_sgpr_count == 17
-        && opts.user_sgpr_base == 0
-        && opts.lds_bytes == 512
-        && opts.workgroup_size == [128, 1, 1]
-        && opts.ngg_es_verts == 128
-        && opts.mesh_max_vertices == 128
-        && opts.mesh_max_primitives == 128
-        && opts.mesh_topology == MeshTopology::Triangles
-        && !opts.mesh_rows
-        && !opts.mesh_statistics
-        && opts.payload_bytes == 0
-        && opts.vs_pos_format == 4
-        && opts.vs_clip_cntl == 0
+pub(super) fn matches_abi(opts: &ShaderOptions) -> bool {
+    super::vehicle::mesh_abi(opts, 72)
+        && (opts.target.nvidia_shapes || opts.target.declares_f32_flush())
         && opts.vs_out_config == 16
         && opts.ps_in_control == 9
         && opts.ps_input_cntl
@@ -44,19 +23,16 @@ pub(super) fn supported(opts: &ShaderOptions) -> bool {
                 0x0308_0007,
                 0x0308_0008,
             ]
-        && opts.ps_input_splits.is_empty()
         && opts.pixel_reads.0 == Some([0x1fe1f, 0x1fe0f, 0x1fe07, 0x7e07])
-        && opts.table_cbvs.0.is_empty()
-        && !opts.vertex_buffer_extents.0
 }
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
-    code.len() == 5912 && supported(opts) && Sha256::digest(code)[..] == TRANSFORM_SKIN_NO_DEFORM
+    code.len() == 5912 && matches_abi(opts) && Sha256::digest(code)[..] == TRANSFORM_SKIN_NO_DEFORM
 }
 
 #[cfg(test)]
 mod tests {
-    use pengvin_shader::spirv::{DenormIndependence, HashedPixelReads};
+    use pengvin_shader::spirv::{DenormIndependence, HashedPixelReads, MeshTopology};
     use pengvin_shader::{Descriptors, HostGfx, ShaderStage, Target, Wave64};
 
     use super::*;
@@ -107,7 +83,23 @@ mod tests {
     #[test]
     fn rejects_mismatched_nodeform_mesh_variants_and_target_flags() {
         let opts = gfx103_ms_opts();
-        assert!(supported(&opts));
+        assert!(matches_abi(&opts));
+
+        let mut nvidia = opts.clone();
+        nvidia.target = crate::vk::host::nvidia_target();
+        assert!(matches_abi(&nvidia));
+        let mutations: &[fn(&mut ShaderOptions)] = &[
+            |o| o.target.addresses = pengvin_shader::Addresses::Identity,
+            |o| o.vs_out_config = 14,
+            |o| o.ps_in_control = 8,
+            |o| o.ps_input_cntl[8] ^= 1,
+            |o| o.pixel_reads.0 = Some([0x1fe1f; 4]),
+        ];
+        for mutate in mutations {
+            let mut changed = nvidia.clone();
+            mutate(&mut changed);
+            assert!(!matches_abi(&changed), "accepted {changed:?}");
+        }
 
         let fake = vec![0u8; 5912];
         assert!(!matches(&fake, &opts));
@@ -115,19 +107,19 @@ mod tests {
 
         let mut wrong_reads = opts.clone();
         wrong_reads.pixel_reads = HashedPixelReads(Some([0x3f1f, 0x3f0f, 0x1f07, 0x0f07]));
-        assert!(!supported(&wrong_reads));
+        assert!(!matches_abi(&wrong_reads));
 
         let mut wrong_cntl = opts.clone();
         wrong_cntl.ps_input_cntl.pop();
-        assert!(!supported(&wrong_cntl));
+        assert!(!matches_abi(&wrong_cntl));
 
         let mut no_flush = opts.clone();
         no_flush.target.flushes_f32_denormals = false;
-        assert!(!supported(&no_flush));
+        assert!(!matches_abi(&no_flush));
 
         let mut no_indep = opts.clone();
         no_indep.target.denorm_independence = DenormIndependence::None;
-        assert!(!supported(&no_indep));
+        assert!(!matches_abi(&no_indep));
 
         let wrong_len = vec![0u8; 5656];
         assert!(!matches(&wrong_len, &opts));

@@ -4,6 +4,7 @@
 //! player wallet/save/god mode/noclip/Stats HUD/wanted/repair/heal, session world holds,
 //! gamepad `D-pad Down + Y` chord navigation, and PengVIn-styled cached overlay card.
 
+mod character;
 mod font;
 mod hold;
 mod movement;
@@ -16,6 +17,7 @@ mod runtime;
 mod state;
 mod teleport;
 mod theme;
+mod training;
 use pengvin_mod::vehicles;
 mod wallet;
 mod weather;

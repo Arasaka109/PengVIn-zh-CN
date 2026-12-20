@@ -262,6 +262,134 @@ fn translates_all_shader_stages_and_validates() {
 }
 
 #[test]
+fn child_tree_fade_matches_root_and_slot_before_replacing_the_near_ramp() {
+    use Arg::{Lit, S, V};
+    const OUT: u64 = 0x1_0000_1000;
+    const TABLE: u64 = 0x2_0000_0000;
+    let mut body = Vec::new();
+    for (reg, src) in [
+        (7, Lit(0)), (11, Lit(0)), (15, Lit(0)), (0, Lit(1)), (8, S(1)),
+        (9, Lit(OUT as u32)), (10, Lit((OUT >> 32) as u32)),
+    ] {
+        body.extend(assemble("v_mov_b32", Some(V(reg)), &[src], Mods::default()).unwrap());
+    }
+    body.resize(0x21c / 4, 0xbf80_0000);
+    // The title reuses the register holding root Y for squared distance.
+    body.extend(assemble("v_mov_b32", Some(V(11)), &[S(2)], Mods::default()).unwrap());
+    body.extend(assemble("v_mov_b32", Some(V(6)), &[S(3)], Mods::default()).unwrap());
+    body.resize(0x3658 / 4, 0xbf80_0000);
+    body.extend(assemble("v_mov_b32", Some(V(6)), &[S(3)], Mods::default()).unwrap());
+    body.resize(0x37ec / 4, 0xbf80_0000);
+    body.extend(assemble("v_mul_f32", Some(V(8)), &[Lit(1f32.to_bits()), V(8)], Mods::default()).unwrap());
+    body.extend([0xdc70_8000, 0x007d_0809]); // global_store_dword v[9:10], v8, off
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute, workgroup_size: [64, 1, 1], wave64: true,
+        child_fade: true, ..ShaderOptions::default()
+    };
+    let compiled = translate_gfx10_to_spirv(&program(&[body]), &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    let probe = |distance: f32, slot: u32, end: f32, scale: f32| {
+        let mut push = [0; 64];
+        push[super::TREE_FADE_WORD as usize] = scale.to_bits();
+        push[1] = 0.25f32.to_bits();
+        push[2] = (distance * distance).to_bits();
+        push[3] = u32::from(end == 500.);
+        push[super::TREE_FADE_WORD as usize + 3] = (TABLE >> 32) as u32;
+        let mut mem = HashMap::new();
+        let first = super::CHILD_HASH[3] >> (super::CHILD_SLOTS.leading_zeros() + 1);
+        // Leave the tail unmapped. A load after the first hit or empty
+        // entry faults in the interpreter. Slot zero is occupied for end > 0.
+        let last = if end == 0. { 0 } else if slot == 1 { 2 } else { super::CHILD_PROBES - 1 };
+        for i in 0..=last {
+            let probe = first.wrapping_add(i.wrapping_mul(super::CHILD_HASH[3] | 1));
+            let at = TABLE + 20 * u64::from(probe & (super::CHILD_SLOTS - 1));
+            for (j, value) in [0, 0, 0, if i == 2 { slot << 8 } else { 0 }, end.to_bits()].into_iter().enumerate() {
+                mem.insert(at + 4 * j as u64, value);
+            }
+        }
+        let undefined = simt::rounded_lane_zero(&compiled.words, &push, &mut mem).undefined;
+        assert!(undefined.is_empty());
+        f32::from_bits(mem[&OUT])
+    };
+    assert_eq!(probe(290., 1, 300., 1.), 0.25);
+    let run = |d, slot, end| probe(d, slot, end, 10.);
+    assert_eq!(run(290., 2, 300.), 0.25);
+    assert_eq!(run(290., 1, 0.), 0.25);
+    for end in [300., 500.] {
+        assert_eq!(run(end - 20., 1, end), 0.);
+        assert!((run(end - 10., 1, end) - 0.5).abs() < 0.001);
+        assert_eq!(run(end, 1, end), 1.);
+    }
+}
+
+#[test]
+fn packed_tree_fade_uses_the_selected_mesh_end_and_preserves_a_stronger_fade() {
+    use Arg::{Lit, S, V};
+    // Keep the culler's register inputs live through the three fade sites.
+    // Store the float immediately before conversion to the dither byte.
+    const OUT: u64 = 0x1_0000_1000;
+    let mut body = Vec::new();
+    for (dst, src) in [
+        (V(2), Lit(0)), (V(4), Lit(0)), (V(16), S(1)), (V(21), S(2)), (V(5), Lit(0)), (S(52), S(4)), (S(55), S(5)),
+        (V(6), Lit(OUT as u32)), (V(7), Lit((OUT >> 32) as u32)),
+    ] {
+        let op = if matches!(dst, V(_)) { "v_mov_b32" } else { "s_mov_b32" };
+        body.extend(assemble(op, Some(dst), &[src], Mods::default()).unwrap());
+    }
+    for (offset, reg) in [(0x30c, 2), (0x65c, 16), (0x346c, 21), (0x35a0, 5)] {
+        if offset == 0x35a0 {
+            body.extend(assemble("v_mov_b32", Some(V(5)), &[S(3)], Mods::default()).unwrap());
+        }
+        body.resize(offset / 4, 0xbf80_0000); // s_nop
+        body.extend(assemble("v_mul_f32", Some(V(reg)), &[Lit(1f32.to_bits()), V(reg)], Mods::default()).unwrap());
+    }
+    body.extend([0xdc70_8000, 0x007d_0506]); // global_store_dword v[6:7], v5, off
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute, workgroup_size: [64, 1, 1], wave64: true,
+        tree_fade: true, ..ShaderOptions::default()
+    };
+    let compiled = translate_gfx10_to_spirv(&program(&[body]), &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    let probe = |start: f32, distance: f32, stock: f32, scale: f32, table: u64, key: u32| {
+        let mut push = [0; 64];
+        push[1..6].copy_from_slice(&[start, distance, stock, 0.8, 25.0].map(f32::to_bits));
+        let at = super::TREE_FADE_WORD as usize;
+        push[at..at + 4].copy_from_slice(&[scale.to_bits(), 500.0f32.to_bits(), table as u32, (table >> 32) as u32]);
+        let mut mem = HashMap::new();
+        if table != 0 {
+            let mut slot = KEY >> (super::PACKED_SLOTS.leading_zeros() + 1);
+            // Exercise an immediate hit, an empty chain, and the last
+            // allowed probe. No addresses past the terminating entry exist.
+            let last = if key == 0 || scale == 2. { 0 } else { super::PACKED_PROBES - 1 };
+            for probe in 0..=last {
+                let addr = table + u64::from(slot) * 8;
+                mem.insert(addr, if probe == last { key } else { KEY + 2 });
+                mem.insert(addr + 4, (if scale == 2. {360f32} else {500f32}).to_bits());
+                slot = slot.wrapping_add(KEY | 1) & (super::PACKED_SLOTS - 1);
+            }
+        }
+        let undefined = simt::rounded_lane_zero(&compiled.words, &push, &mut mem).undefined;
+        assert!(undefined.is_empty());
+        f32::from_bits(mem[&OUT])
+    };
+    const KEY: u32 = 817790976;
+    const TABLE: u64 = 0x2_0000_0000;
+    let run = |start, distance, stock, scale| probe(start, distance, stock, scale, TABLE, KEY);
+    // No selection or a colliding slot retains the independent stock fade.
+    assert_eq!(probe(160., 440., 9., 10., 0, 0), 9.);
+    assert_eq!(probe(160., 440., 9., 10., TABLE, KEY + 1), 9.);
+    assert_eq!(probe(160., 440., 9., 10., TABLE, 0), 9.);
+    for (scale, end) in [(2., 360.), (10., 500.)] {
+        assert_eq!(run(160., end - 20., 0., scale), 255.);
+        assert!((run(160., end - 10., 0., scale) - 127.5).abs() < 0.01);
+        assert_eq!(run(160., end - 10., 200., scale), 200.);
+        assert_eq!(run(160., end, 0., scale), 0.);
+    }
+    assert_eq!(run(160.0, 160.0, 7.0, 1.0), 7.0);
+    assert_eq!(run(510.0, 511.0, 0.0, 10.0), 0.0);
+}
+
+#[test]
 fn padded_compute_groups_write_exactly_one_word_per_active_lane() {
     let out = 0x2000_0000;
     let code = program(&[store_by_lane(4, 0, out)]);
@@ -4583,5 +4711,41 @@ fn fast_lds_gates_and_ray_nodes_cover_amd_and_nvidia_exclusions() {
         (Target { ray_nodes: RayNodes::Native, ..nvidia }, false),
     ] {
         assert_eq!(super::lower::fast_lds_ray_nodes(&target), expected, "{target:?}");
+    }
+}
+
+#[test]
+fn tree_endpoints_send_the_secondary_weight_to_the_last_live_slot() {
+    use Arg::{Lit, S, V};
+    const OUT: u64 = 0x1_0000_1000;
+    let mut body = Vec::new();
+    for (dst, src) in [(S(18), S(1)), (S(101), S(2)), (V(3), S(3)), (V(9), Lit(OUT as u32)), (V(10), Lit(1))] {
+        let op = if matches!(dst, S(_)) { "s_mov_b32" } else { "v_mov_b32" };
+        body.extend(assemble(op, Some(dst), &[src], Mods::default()).unwrap());
+    }
+    for at in [0x34d0, 0x70f0] {
+        body.resize(at / 4, 0xbf80_0000);
+        body.extend(assemble("v_mov_b32", Some(V(8)), &[V(3)], Mods::default()).unwrap());
+        body.extend([0xdc70_8000, 0x007d_0809]);
+        body.extend(assemble("v_mov_b32", Some(V(9)), &[Lit(OUT as u32 + 4)], Mods::default()).unwrap());
+    }
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute, workgroup_size: [64, 1, 1], wave64: true,
+        child_fade: true, ..ShaderOptions::default()
+    };
+    let compiled = translate_gfx10_to_spirv(&program(&[body]), &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    for (scale, last, width, slot, primary, secondary) in [
+        (1.0f32, 3, -0.0f32, 1, 1, 1), (1., 3, -0., 0, 0, 0),
+        (2., 3, -0., 0, 0, 2), (5., 3, -0., 1, 3, 3), (10., 2, -0., 0, 0, 1),
+        (10., 1, -0., 0, 0, 0), (5., 3, 0., 0, 0, 0), (2., 3, 20., 1, 1, 1),
+    ] {
+        let mut push = [0; 64];
+        push[super::TREE_FADE_WORD as usize] = scale.to_bits();
+        push[1..4].copy_from_slice(&[last, width.to_bits(), slot]);
+        let mut mem = HashMap::new();
+        let undefined = simt::rounded_lane_zero(&compiled.words, &push, &mut mem).undefined;
+        assert!(undefined.is_empty());
+        assert_eq!((mem[&OUT], mem[&(OUT + 4)]), (primary, secondary));
     }
 }

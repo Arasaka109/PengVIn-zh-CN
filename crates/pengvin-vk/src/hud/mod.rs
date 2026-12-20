@@ -75,7 +75,7 @@ impl Look {
 struct Appearance {
     look: Look,
     upscaler: &'static str,
-    /// `display.ray_tracing` as the run has it now, "On", "Off" or "Custom", and Custom's traced parts.
+    /// `display.ray_tracing` as the run has it now, "On", "Minimal" or "Custom", and Custom's traced parts.
     ray_tracing: (&'static str, &'static str),
     /// The build's short revision.
     build: &'static str,

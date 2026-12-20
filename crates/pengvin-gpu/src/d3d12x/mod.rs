@@ -24,7 +24,7 @@ pub(crate) mod dxgi;
 pub(crate) mod fence;
 pub(crate) mod first_use;
 mod floating_ui;
-pub use floating_ui::bind_world_markers;
+pub use floating_ui::{WorldWidget, begin_world_widget, end_world_widget};
 pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
@@ -76,7 +76,7 @@ pub use pipeline::{
 };
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 use crate::object::HRESULT;
 pub(crate) use crate::frame::{count_draws, drawn};
@@ -188,6 +188,23 @@ static FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 static LOST_REASON: AtomicI32 = AtomicI32::new(0);
 static GUARDED: AtomicBool = AtomicBool::new(false);
 static SHADOW_BATCH: AtomicBool = AtomicBool::new(false);
+
+mod tree_visibility;
+pub use tree_visibility::{selected_tree_roots, tree_child_alpha};
+
+pub fn tree_view_frame() -> u32 {
+    backend::presents_completed() as u32
+}
+
+// Publish the live multiplier and fade end as one snapshot per dispatch.
+static TREE_HANDOFF: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_tree_handoff(multiplier: f32, limit: f32) {
+    let pair = u64::from(multiplier.to_bits()) | (u64::from(limit.to_bits()) << 32);
+    if TREE_HANDOFF.swap(pair, Ordering::Relaxed) != pair {
+        tree_visibility::reset();
+    }
+}
 
 // Shared vertical depth atlas for the enhanced sun shadow presets.
 pub const SHADOW_TILE: u32 = 4096;

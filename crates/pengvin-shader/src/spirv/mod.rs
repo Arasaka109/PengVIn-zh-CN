@@ -22,6 +22,10 @@ mod image;
 mod image_indexed;
 pub mod indexed_abi;
 mod lower;
+mod tree;
+mod tree_child;
+pub use tree_child::{CHILD_CULL, CHILD_HASH, CHILD_PROBES, CHILD_SLOTS, child_cull};
+pub use tree::{PACKED_PROBES, PACKED_SLOTS, TREE_CULL, TREE_FADE_WORD, tree_cull};
 pub mod family;
 mod mem;
 pub mod merged;
@@ -571,6 +575,9 @@ pub struct ShaderOptions {
     pub separate_sun_depth: bool,
     /// Match caster overlap and receiver bias on the extended fourth sun cascade.
     pub long_sun_depth: bool,
+    /// Blend the packed tree billboard at its near edge when mesh range is extended.
+    pub tree_fade: bool,
+    pub child_fade: bool,
     pub stage: ShaderStage,
     pub target: Target,
     pub wave64: bool,
@@ -697,6 +704,8 @@ impl std::hash::Hash for ShaderOptions {
             pixel_reads,
             separate_sun_depth,
             long_sun_depth,
+            tree_fade,
+            child_fade,
         } = self;
         if let Some(offsets) = pixel_offsets {
             state.write(b"pengvin-pixel-offsets-v1");
@@ -705,6 +714,14 @@ impl std::hash::Hash for ShaderOptions {
         if let Some(offset) = mesh_offset {
             state.write(b"pengvin-mesh-offset-v1");
             std::hash::Hash::hash(offset, state);
+        }
+        if *child_fade {
+            state.write(b"tree-linked-child-endpoints-v2");
+        }
+        if *tree_fade {
+            state.write(b"tree-billboard-handoff-v9");
+            state.write_u32(PACKED_SLOTS);
+            state.write_u32(PACKED_PROBES);
         }
         if *long_sun_depth {
             state.write(b"sun-c3-handoff-v5");
@@ -870,6 +887,8 @@ impl Default for ShaderOptions {
         Self {
             separate_sun_depth: false,
             long_sun_depth: false,
+            tree_fade: false,
+            child_fade: false,
             stage: ShaderStage::Compute,
             target: Target::default(),
             wave64: true,
@@ -1183,7 +1202,7 @@ fn emit(
         return Err(SpirvError::Lowering(format!("the target asks for {seam}, which is not ported yet")));
     }
     float_mode::refuse_start(code, options.float_mode)?;
-    let (cfg, rq_plan) = lift(code, options, previous)?;
+    let (cfg, rq_plan, paired_mesh) = lift(code, options, previous)?;
     let plan = task::analyze(&cfg, code, options)?;
     // The group keeps `Paired`'s flat shape; the lowering is the one for a host's own waves.
     let flat = flat_local_size(options);
@@ -1198,11 +1217,11 @@ fn emit(
     } else {
         options
     };
-    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave, trace)
+    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave, paired_mesh, trace)
 }
 
 fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::Plan), SpirvError> {
-    let (cfg, plan) = lift(code, options, None)?;
+    let (cfg, plan, _) = lift(code, options, None)?;
     Ok((cfg.into_owned(), plan))
 }
 
@@ -1210,7 +1229,7 @@ fn lift<'a>(
     code: &[u8],
     options: &ShaderOptions,
     previous: Option<&'a mut Option<Box<Decoded>>>,
-) -> Result<(std::borrow::Cow<'a, cfg::Cfg>, rayquery::Plan), SpirvError> {
+) -> Result<(std::borrow::Cow<'a, cfg::Cfg>, rayquery::Plan, Option<task::PairedMesh>), SpirvError> {
     use std::borrow::Cow;
     let (wave64, vgprs) = (options.wave64, options.vgprs);
     let mut cfg = if let Some(slot) = previous.filter(|_| code.len() <= 256 << 10 && options.variants.is_none()) {
@@ -1244,12 +1263,14 @@ fn lift<'a>(
         }
     }
     float_mode::refuse(code, &cfg)?;
+    let mut paired_mesh = None;
     if options.target.wave64 == Wave64::Paired
         && options.wave64
         && options.harness.is_none()
         && matches!(options.stage, ShaderStage::Mesh | ShaderStage::Amplification)
     {
         let left_out = if options.stage == ShaderStage::Mesh {
+            paired_mesh = task::paired_mesh(&cfg, options);
             cfg.barriers_left_out()
         } else {
             std::collections::HashSet::new()
@@ -1286,7 +1307,7 @@ fn lift<'a>(
     if !rq_plan.is_active() {
         fuse_waterfalls::fuse(&mut cfg, options);
     }
-    Ok((cfg, rq_plan))
+    Ok((cfg, rq_plan, paired_mesh))
 }
 
 #[doc(hidden)]

@@ -262,48 +262,56 @@ fn present_mixed_sdr_pq_keeps_the_existing_grid_path() {
 
 #[test]
 fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() {
-    use floating::{Element, Layout, MarkerId, publish};
     let ctx = VkContext::global().unwrap();
     let runner = Runner::new(ctx).unwrap();
-    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
     let extent = VkExtent2D { width: W, height: H };
     let texture = |data: &[u8]| upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), data);
     let scene = texture(&[0, 0, 0, 255].repeat((W * H) as usize));
-    let mut pixels = vec![0; (W * H * 4) as usize];
-    for x in [57, 63, 68, 91, 109] {
-        let start = ((36 * W + x) * 4) as usize;
-        pixels[start..start + 4].fill(128);
-    }
-    let hud = texture(&pixels);
+    let layer = |positions: &[u32]| {
+        let mut pixels = vec![0; (W * H * 4) as usize];
+        for &x in positions {
+            let start = ((36 * W + x) * 4) as usize;
+            pixels[start..start + 4].fill(128);
+        }
+        texture(&pixels)
+    };
+    let hud = layer(&[57, 63, 68, 91, 109]);
+    let before = layer(&[91]);
+    let marker = layer(&[57, 63, 68]);
+    let after = layer(&[109]);
+    let [widget, fixed] = [&marker, &after].map(|image| Plane {
+        image, space: Space::Srgb, source: None, placement: None, key: None,
+    });
+    let placed = place(&[widget.shape()], extent)[0].unwrap();
+    let phases = floating::Motion::allocate(ctx, &hud, 2).unwrap();
+    ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+        phases.start(ctx, cmd, before.image);
+        let general = (VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        let drawn = (VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        for (view, remaining) in phases.targets() {
+            let image = phases.at(remaining).unwrap();
+            assert_ne!(view, image.default_view, "the default view only supports sampling");
+            let mut shifted = placed;
+            shifted.viewport.x -= remaining * 24.0;
+            composer.barrier(cmd, None, &[transition(image.image, general, drawn)]);
+            composer.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
+            composer.draw_plane(cmd, 0, true, &widget, &shifted);
+            composer.draw_plane(cmd, 0, true, &fixed, &placed);
+            unsafe { (ctx.dev.cmd_end_rendering)(cmd) };
+            composer.barrier(cmd, None, &[transition(image.image, drawn, general)]);
+        }
+        Ok(())
+    }).unwrap();
     let planes = [&scene, &hud].map(|image| Plane { image, space: Space::Srgb, source: None, placement: None, key: None });
     let mut over = composer.split(&planes, extent, true).unwrap();
     composer.cache_layer(&mut over, extent, false).unwrap();
-    let marker = |handle, x, size| Element {
-        id: MarkerId { handle, mesh: 7 },
-        center: [x, 36.0],
-        size,
-    };
-    let layout = |x: f32, badge: f32| Layout {
-        canvas: [128.0, 72.0],
-        image: hud.image,
-        elements: vec![
-            marker(1, 64.0, [128.0, 72.0]),
-            // Two identical passes over the same region must share a match.
-            marker(2, x + 6.0, [12.0, 8.0]),
-            marker(2, x + 6.0, [12.0, 8.0]),
-            marker(4, badge, [8.0, 6.0]),
-            marker(3, 92.0, [8.0, 8.0]),
-            marker(5, 110.0, [8.0, 8.0]),
-        ],
-    };
-    // The badge overlaps the marker at 63 and extends past it to 68.
-    // The title rounds their positions independently.
-    publish(501, layout(29.0, 42.05));
-    publish(502, layout(53.0, 66.0));
-    publish(503, layout(71.0, 84.0));
-    over.track_hud(502, extent, planes.len());
+    floating::publish(&hud, 502, 2);
+    over.track_hud(502, planes.len());
 
-    let draw = |remaining| runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+    let draw = |remaining| runner.canvas(&[28], None, W, H).unwrap().capture(|cmd, output, view, extent| {
         composer.record_layer(cmd, extent, &over, Overlays::default(), remaining);
         composer.combine_layer(cmd, (scene.default_view, VK_IMAGE_LAYOUT_GENERAL),
             (output, view, READ), extent, &over);
@@ -314,11 +322,8 @@ fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() 
         assert_eq!(lit, [expected, expected + 6, expected + 11, 91, 109], "remaining {remaining}");
         assert_eq!(pixel(&shown, expected + 6, 36), pixel(&shown, expected, 36), "draw the overlap once");
     }
-    let half_pixel = draw(0.5 / 24.0);
-    for x in [56, 57] {
-        assert!(pixel(&half_pixel, x, 36)[0].abs_diff(64) <= 1, "subpixel motion at {x}");
-    }
-    over.track_hud(508, extent, planes.len());
+    assert_eq!(draw(0.5), draw(0.0), "unavailable phase keeps the real UI");
+    over.track_hud(508, planes.len());
     assert!(!over.moving(), "a reused history slot cannot carry motion into a later frame");
 }
 

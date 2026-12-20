@@ -59,11 +59,17 @@ pub struct TreeLod {
     pub refresh: CallSite,
     pub instance: CallSite,
     pub batches: CallSite,
+    pub mesh_bands: Function,
+    pub near_level: CallSite,
+    pub far_level: CallSite,
     pub mesh: CallSite,
     pub fade: CallSite,
     pub coverage: CallSite,
     pub selection: CallSite,
+    pub texture_reset: CallSite,
+    pub child_mark: CallSite,
     pub activation: CallSite,
+    pub tree_view: CallSite,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -276,6 +282,7 @@ impl std::error::Error for HookError {}
 
 checks! { TreeLod {
     refresh, instance, model, batches, mesh, fade, coverage, bounds, classify, approach, activation, selection,
+    mesh_bands, near_level, far_level, texture_reset, child_mark, tree_view,
 } }
 
 impl Checks for Shadows {
@@ -310,7 +317,7 @@ impl Hooks {
             ("release_dependencies", "release", self.release_dependencies),
             ("watchdog", "frame_heartbeat", self.frame_heartbeat),
             ("heat_haze", "active", self.heat_haze),
-            ("world_markers", "bind", self.world_markers),
+            ("world_markers", "emit", self.world_markers),
         ] {
             if let Some(site) = site {
                 site.entries(group, entry, &mut out);

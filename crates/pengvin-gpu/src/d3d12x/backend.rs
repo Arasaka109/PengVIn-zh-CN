@@ -1901,7 +1901,7 @@ impl<'a> Recipe<'a> {
         let code = code.into();
         let id = pengvin_shader::spirv::program_id(&code);
         let full_groups = pengvin_shader::spirv::full_compute_waves(input.threads);
-        let options = options_for(id, stage, input);
+        let options = options_for(id, &code, stage, input);
         Self { code, id, options, stage, program: Program::Title, full_groups }
     }
 
@@ -2092,14 +2092,16 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
 }
 
 pub(super) fn shader_options(code: &[u8], stage: HwStage, input: &StageInputs) -> ShaderOptions {
-    options_for(pengvin_shader::spirv::program_id(code), stage, input.clone())
+    options_for(pengvin_shader::spirv::program_id(code), code, stage, input.clone())
 }
 
-fn options_for(id: u32, stage: HwStage, input: StageInputs) -> ShaderOptions {
+fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> ShaderOptions {
     let target = shader_target();
     ShaderOptions {
         separate_sun_depth: super::c2::resolve(id),
         long_sun_depth: super::c2::long_program(id),
+        tree_fade: pengvin_shader::spirv::tree_cull(id, code),
+        child_fade: pengvin_shader::spirv::child_cull(id, code),
         target,
         gfx1151_buffers: initialized().is_some_and(|vk| vk.gfx1151_buffers),
         card_formats: super::card_formats::formats(),

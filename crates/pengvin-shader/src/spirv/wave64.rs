@@ -4801,7 +4801,7 @@ impl<'a> LoweringCtx<'a> {
             let p = ctx.b.access_chain(ptr_ty, sync_var, &[lid]);
             ctx.b.store_workgroup(p, zero);
         });
-        self.w64_workgroup_barrier();
+        self.workgroup_barrier();
         self.invalidate_cache();
     }
 
@@ -4826,7 +4826,7 @@ impl<'a> LoweringCtx<'a> {
         res
     }
 
-    fn w64_workgroup_barrier(&mut self) {
+    pub(super) fn workgroup_barrier(&mut self) {
         let wg = self.b.const_u32(SCOPE_WORKGROUP);
         let sem = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY);
         self.b.emit(OP_CONTROL_BARRIER, &[wg, wg, sem]);
@@ -4992,7 +4992,7 @@ impl<'a> LoweringCtx<'a> {
         // `init_exec` before `lower_coop_state_machine` when `needs_sync == false`) synchronize
         // directly via a workgroup-uniform barrier without allocating `sync_var`.
         if self.w64.plan.max_waves <= 1 || !self.w64.plan.needs_sync {
-            self.w64_workgroup_barrier();
+            self.workgroup_barrier();
             self.invalidate_cache();
             return;
         }
@@ -5104,7 +5104,7 @@ impl<'a> LoweringCtx<'a> {
         if self.w64_yield_splits_blocks() {
             self.coop_sync_vals(&[]);
         } else if self.w64.plan.max_waves <= 1 {
-            self.w64_workgroup_barrier();
+            self.workgroup_barrier();
             self.invalidate_cache();
         } else {
             let v_wave = self.w64_wave_id();
@@ -6082,6 +6082,25 @@ pub(crate) struct UniformW64Plan {
     max_deferred_slots: u32,
 }
 
+impl UniformW64Plan {
+    pub(super) fn exact_mesh<'a>(
+        &self,
+        cfg: &'a Cfg,
+        mesh: &super::task::PairedMesh,
+    ) -> Option<(usize, super::task::MeshPlan<'a>)> {
+        let idx = self.steps.iter().find_map(|step| {
+            let UniformStep::SplitBarrierIf { idx, .. } = step else { return None };
+            let Region::If { header, .. } = self.items[*idx] else { return None };
+            (cfg.blocks[header].insts.last()?.offset == mesh.compare).then_some(*idx)
+        })?;
+        Some((idx, super::task::MeshPlan {
+            counts: Some(super::exact::Counts::Exact(mesh.indices)),
+            group: None,
+            exports: super::task::mesh_exports(cfg, &self.items)?,
+        }))
+    }
+}
+
 enum MaskedItem {
     Barrier {
         block: usize,
@@ -6691,7 +6710,7 @@ impl<'a> LoweringCtx<'a> {
         self.w64_hoist_close(&hoist);
         self.w64_lds_written = false;
         self.w64_lds_read = false;
-        self.w64_workgroup_barrier();
+        self.workgroup_barrier();
         self.w64_hoist_reopen(&mut hoist);
         hoist.yields += 1;
         let out = hoist.tmp_vars[..vals.len()]
@@ -6961,6 +6980,7 @@ impl<'a> LoweringCtx<'a> {
     pub(crate) fn lower_uniform_w64_mesh(
         &mut self,
         plan: &UniformW64Plan,
+        mut mesh: Option<(usize, super::task::MeshPlan<'_>)>,
     ) -> Result<(), SpirvError> {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -7047,6 +7067,11 @@ impl<'a> LoweringCtx<'a> {
                         unreachable!();
                     };
                     self.lower_block_body(&self.cfg.blocks[*header])?;
+                    if let Some((_, mesh)) = mesh.take_if(|(at, _)| at == idx) {
+                        self.export_paired_ngg(mesh)?;
+                        self.emit_epilogue_return();
+                        return Ok(());
+                    }
                     let cond = self.eval_branch_cond_in_block(cond_op, Some(*header));
 
                     let stride = plan.max_deferred_slots.max(1);

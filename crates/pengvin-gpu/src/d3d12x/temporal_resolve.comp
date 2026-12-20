@@ -180,7 +180,11 @@ Table table(uint slot, uint off) {
 
 uvec4 constants(uint slot, uint off) {
     uvec4 d = table(slot, off).data[0];
+#ifdef PENGVIN_GFX103
+    return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x31016facu);
+#else
     return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x30016facu);
+#endif
 }
 
 uint word(uvec4 d, uint off) {
@@ -229,6 +233,9 @@ layout(constant_id = 1) const uint linearClamp = 0u;
 #elif defined(PENGVIN_GFX11)
 const uvec4 nearestClamp = uvec4(0x92u, 0x01800000u, 0x04000000u, 0);
 const uvec4 linearClamp = uvec4(0x92u, 0x01800000u, 0x04500000u, 0);
+#elif defined(PENGVIN_GFX103)
+const uvec4 nearestClamp = uvec4(0x92u, 0x00c00000u, 0x14000000u, 0);
+const uvec4 linearClamp = uvec4(0x92u, 0x00c00000u, 0x14500000u, 0);
 #else
 const uvec4 nearestClamp = uvec4(0x92u, 0x01800000u, 0x14000000u, 0);
 const uvec4 linearClamp = uvec4(0x92u, 0x01800000u, 0x14500000u, 0);
@@ -405,7 +412,7 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
     uvec4 previous = floatBitsToUint(red(0x80, center, nearestClamp));
     result.farDepth = -max(max(abs(z.x), abs(z.y)), max(abs(z.z), abs(z.w)));
 
-#ifndef NEURAL_DIFFUSE
+#if !defined(NEURAL_DIFFUSE) && !defined(PENGVIN_GFX103)
     // Start the diffuse reads before computing their weights.
     LightTaps diffuse = gatherLight(0x120, center);
 #endif
@@ -512,6 +519,9 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
     // Diffuse, caustic and auxiliary history all use the same exposure.
     result.previousExposure = scalar(constants(scene, 0x4c0), 0);
 #ifndef NEURAL_DIFFUSE
+#ifdef PENGVIN_GFX103
+    LightTaps diffuse = gatherLight(0x120, center);
+#endif
     vec3 old = previousLight(diffuse, result.weights, false);
     precise vec3 exposed = old * result.previousExposure;
     light = diffuseBlend(light, exposed, result.blend);
@@ -719,6 +729,23 @@ void main() {
         // The empty path writes only these four outputs. Preserve metadata,
         // both caustic images and the half-resolution image.
         float farPlane = scalar(view, 0x38);
+#ifdef PENGVIN_GFX103
+        TSharp depthOut = imageView(pass, 0x200);
+        TSharp normalOut = imageView(pass, 0x240);
+        if (compressed) {
+            TSharp diffOut = imageView(pass, 0x2e0);
+            TSharp auxOut = imageView(pass, 0x280);
+            write16(0x200001u, diffOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+            write16(0x200001u, auxOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+        } else {
+            TSharp diffOut = imageView(pass, 0x2c0);
+            TSharp auxOut = imageView(pass, 0x2a0);
+            write16(0x200001u, diffOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+            write16(0x200001u, auxOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+        }
+        write2D(1u, depthOut, ivec4(pixel, 0, 0), 0, vec4(farPlane));
+        write16(0x200001u, normalOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+#else
         if (compressed) {
             zero(0x2e0, pixel);
             zero(0x280, pixel);
@@ -728,5 +755,6 @@ void main() {
         }
         put(0x200, pixel, vec4(farPlane));
         zero(0x240, pixel);
+#endif
     }
 }

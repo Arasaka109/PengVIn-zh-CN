@@ -32,8 +32,9 @@ export struct InkColours {
     hover-wash: color,
 }
 
-// The launcher's look, a launcher preference. Original is the default.
-export enum Theme { original, light, dark }
+// The launcher's look, a launcher preference. Original is the default; Christmas also turns itself on once each
+// December 25.
+export enum Theme { original, light, dark, christmas }
 
 export global Ink {
     in-out property <bool> focus-visible;
@@ -42,31 +43,47 @@ export global Ink {
     in-out property <Theme> theme: Theme.original;
     out property <InkColours> original: { page: #111111, raised: #19171a, selected: #2a1d22, well: #080709, control: #221f23, control-hover: #2b272c, text: #f5f2f2, muted: #b4abae, disabled: #7c7477, line: #322b2e, line-soft: #241f22, accent: #d11430, accent-hover: #e63a52, on-accent: #ffffff, link: #ff6f8a, ok: #4cc38a, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
     out property <InkColours> light: { page: #f4f2f3, raised: #ffffff, selected: #fbe8ec, well: #faf9f9, control: #f0edee, control-hover: #e6e2e4, text: #171315, muted: #5d5659, disabled: #8d8689, line: #dbd5d8, line-soft: #ebe7e9, accent: #d0183f, accent-hover: #b71437, on-accent: #ffffff, link: #b8133a, ok: #1d8a57, warn: #b45309, warn-text: #92400e, focus: #b45309, hover-wash: #000000 };
+    // A calm red, with green taking the accent's place.
+    out property <InkColours> christmas: { page: #341316, raised: #41181d, selected: #5a222a, well: #270d11, control: #52212a, control-hover: #5f2831, text: #fbf2ee, muted: #dcbcb8, disabled: #a07f7d, line: #6b3038, line-soft: #55242b, accent: #2f9e5c, accent-hover: #3bb46b, on-accent: #ffffff, link: #8fe0ae, ok: #7fdc9f, warn: #ffc04d, warn-text: #ffd27a, focus: #ffc04d, hover-wash: #ffffff };
     out property <InkColours> dark: { page: #111113, raised: #1b1b1e, selected: #2a2a30, well: #0b0b0c, control: #242428, control-hover: #2d2d32, text: #f2f2f4, muted: #a9a9b1, disabled: #74747c, line: #313136, line-soft: #252529, accent: #e5254f, accent-hover: #f03c64, on-accent: #ffffff, link: #ff7a95, ok: #4cc38a, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
     public pure function colours-of(which: Theme) -> InkColours {
-        return which == Theme.light ? root.light : which == Theme.dark ? root.dark : root.original;
+        return which == Theme.light ? root.light : which == Theme.dark ? root.dark : which == Theme.christmas ? root.christmas : root.original;
     }
-    property <InkColours> current: colours-of(root.theme);
-    out property <color> page: current.page;
-    out property <color> raised: current.raised;
-    out property <color> selected: current.selected;
-    out property <color> well: current.well;
-    out property <color> control: current.control;
-    out property <color> control-hover: current.control-hover;
-    out property <color> text: current.text;
-    out property <color> muted: current.muted;
-    out property <color> disabled: current.disabled;
-    out property <color> line: current.line;
-    out property <color> line-soft: current.line-soft;
-    out property <color> accent: current.accent;
-    out property <color> accent-hover: current.accent-hover;
-    out property <color> on-accent: current.on-accent;
-    out property <color> link: current.link;
-    out property <color> ok: current.ok;
-    out property <color> warn: current.warn;
-    out property <color> warn-text: current.warn-text;
-    out property <color> focus: current.focus;
-    out property <color> hover-wash: current.hover-wash;
+    // A theme change fades over from the one before: `fade` runs from 0 to 1 (the window's timer drives it).
+    in-out property <Theme> from-theme: Theme.original;
+    in-out property <float> fade: 1;
+    // How long the fade takes.
+    in-out property <duration> fade-time: 450ms;
+    property <InkColours> target: colours-of(root.theme);
+    property <InkColours> before: colours-of(root.from-theme);
+    // How much of the Christmas art shows, 0 to 1, fading with the colours.
+    out property <float> festive: (root.theme == Theme.christmas ? root.fade : 0) + (root.from-theme == Theme.christmas ? 1 - root.fade : 0);
+    // Falling snow over the Christmas theme, a launcher preference.
+    in-out property <bool> snow: true;
+    // The title's splash screen in the Christmas look, a launcher preference.
+    in-out property <bool> christmas-splash: true;
+    // Seconds, ticking only while the Christmas art shows: the snow falls and the lights glow by it.
+    in-out property <float> clock;
+    out property <color> page: root.fade >= 1 ? root.target.page : root.target.page.mix(root.before.page, root.fade);
+    out property <color> raised: root.fade >= 1 ? root.target.raised : root.target.raised.mix(root.before.raised, root.fade);
+    out property <color> selected: root.fade >= 1 ? root.target.selected : root.target.selected.mix(root.before.selected, root.fade);
+    out property <color> well: root.fade >= 1 ? root.target.well : root.target.well.mix(root.before.well, root.fade);
+    out property <color> control: root.fade >= 1 ? root.target.control : root.target.control.mix(root.before.control, root.fade);
+    out property <color> control-hover: root.fade >= 1 ? root.target.control-hover : root.target.control-hover.mix(root.before.control-hover, root.fade);
+    out property <color> text: root.fade >= 1 ? root.target.text : root.target.text.mix(root.before.text, root.fade);
+    out property <color> muted: root.fade >= 1 ? root.target.muted : root.target.muted.mix(root.before.muted, root.fade);
+    out property <color> disabled: root.fade >= 1 ? root.target.disabled : root.target.disabled.mix(root.before.disabled, root.fade);
+    out property <color> line: root.fade >= 1 ? root.target.line : root.target.line.mix(root.before.line, root.fade);
+    out property <color> line-soft: root.fade >= 1 ? root.target.line-soft : root.target.line-soft.mix(root.before.line-soft, root.fade);
+    out property <color> accent: root.fade >= 1 ? root.target.accent : root.target.accent.mix(root.before.accent, root.fade);
+    out property <color> accent-hover: root.fade >= 1 ? root.target.accent-hover : root.target.accent-hover.mix(root.before.accent-hover, root.fade);
+    out property <color> on-accent: root.fade >= 1 ? root.target.on-accent : root.target.on-accent.mix(root.before.on-accent, root.fade);
+    out property <color> link: root.fade >= 1 ? root.target.link : root.target.link.mix(root.before.link, root.fade);
+    out property <color> ok: root.fade >= 1 ? root.target.ok : root.target.ok.mix(root.before.ok, root.fade);
+    out property <color> warn: root.fade >= 1 ? root.target.warn : root.target.warn.mix(root.before.warn, root.fade);
+    out property <color> warn-text: root.fade >= 1 ? root.target.warn-text : root.target.warn-text.mix(root.before.warn-text, root.fade);
+    out property <color> focus: root.fade >= 1 ? root.target.focus : root.target.focus.mix(root.before.focus, root.fade);
+    out property <color> hover-wash: root.fade >= 1 ? root.target.hover-wash : root.target.hover-wash.mix(root.before.hover-wash, root.fade);
 
     out property <length> display-size: 64px;
     out property <length> page-title-size: 28px;
@@ -488,7 +505,8 @@ export component Row inherits Rectangle {
     }
 }
 
-// One tab of the top bar: muted label, the active one in text colour with an accent underline.
+// One tab of the top bar: muted label, the active one bold in text colour with an accent underline. It is always as wide
+// as its bold label, so choosing it moves no other tab.
 export component Tab inherits Pressable {
     in property <string> label;
     in property <bool> selected;
@@ -499,16 +517,17 @@ export component Tab inherits Pressable {
     // Where the label sits, for the underline the tab bar slides between tabs.
     out property <{x: length, w: length}> indicator: {x: caption.absolute-position.x, w: caption.width};
     height: Ink.header-height;
-    min-width: max(root.min-tab-width, caption.preferred-width + (root.dot ? Ink.space-3 : 0px) + root.pad-x * 2);
+    min-width: max(root.min-tab-width, widest.preferred-width + (root.dot ? Ink.space-3 : 0px) + root.pad-x * 2);
     preferred-width: self.min-width;
     feedback: false; focus-ring: false;
     accessible-role: tab; accessible-label: Locale.t(root.label); accessible-item-selected: root.selected;
+    widest := Text { text: Locale.t(root.label); font-size: Ink.body-size; font-weight: Ink.bold; visible: false; accessible-role: none; }
     caption := Text {
         x: (parent.width - self.width - (root.dot ? Ink.space-3 : 0px)) / 2;
         text: Locale.t(root.label);
         color: root.selected ? Ink.text : root.hovered ? Ink.text.transparentize(15%) : Ink.muted;
         animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
-        font-size: Ink.body-size; font-weight: root.selected ? Ink.semibold : Ink.medium;
+        font-size: Ink.body-size; font-weight: root.selected ? Ink.bold : Ink.medium;
         vertical-alignment: center;
     }
     if root.dot: Rectangle {
@@ -617,7 +636,7 @@ export component TextField inherits Rectangle {
     property <bool> active: root.focused || field.has-focus;
     // Focus with the text selected, so typing replaces it.
     public function focus-all() { field.focus(); field.select-all(); }
-    // Typing in it washes it with a little of the accent, as an open dropdown is, rather than outlining it.
+    // Typing in it washes it with a little of the accent rather than outlining it.
     height: Ink.control-height; background: root.active ? Ink.control-hover.mix(Ink.accent, 88%) : Ink.control;
     animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     border-width: Ink.focus-visible && field.has-focus ? 2px : root.error ? 1px : 0px;
@@ -807,8 +826,12 @@ export component Select inherits Pressable {
     // Always drawn, through the chevron, so even the first opening animates from the folded state.
     property <float> unfold: root.unfolded ? 1 : 0;
     animate unfold { duration: 250ms; easing: Motion.ease-out; enabled: Ink.motion; }
-    property <color> open-colour: Ink.control-hover.mix(Ink.accent, 88%);
-    function close-menu() { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } root.unfolded = false; root.folding = false; menu.close(); }
+    property <color> open-colour: Ink.control-hover;
+    // Once folded, the open copy fades away over the field rather than vanishing: it is drawn above everything.
+    property <bool> vanishing;
+    property <float> shown: root.vanishing ? 0 : 1;
+    animate shown { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
+    function close-menu() { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } root.unfolded = false; root.folding = false; root.vanishing = false; vanished.running = false; menu.close(); }
     // Folds the list back into the field, then closes it; `pick` is the choice made, or -1.
     function fold(pick: int) {
         if root.folding { return; }
@@ -818,7 +841,8 @@ export component Select inherits Pressable {
         folded.running = true;
     }
     changed menu-open => { if !self.menu-open { root.unfolded = false; root.folding = false; } }
-    folded := Timer { interval: Ink.motion ? 260ms : 1ms; running: false; triggered => { self.running = false; root.close-menu(); } }
+    folded := Timer { interval: Ink.motion ? 260ms : 1ms; running: false; triggered => { self.running = false; if !Ink.motion { root.close-menu(); return; } root.vanishing = true; vanished.running = true; } }
+    vanished := Timer { interval: Motion.quick; running: false; triggered => { self.running = false; root.close-menu(); } }
     height: Ink.control-height; preferred-width: 200px;
     feedback: false; focus-ring: false;
     accessible-role: combobox; accessible-value: Locale.t(root.display-value);
@@ -827,7 +851,7 @@ export component Select inherits Pressable {
         root.upward = Ink.window-height > 0px && root.absolute-position.y + root.height + root.block > Ink.window-height - Ink.space-4
             && root.absolute-position.y - root.block > Ink.header-height;
         root.popup-token = Ink.popup-seq; Ink.popup-seq += 1; Ink.active-popup = root.popup-token;
-        root.folding = false; root.landing = -1; folded.running = false;
+        root.folding = false; root.landing = -1; folded.running = false; vanished.running = false; root.vanishing = false;
         menu.show(); root.unfolded = true; Ink.popup-shown();
     }
     Rectangle {
@@ -869,14 +893,12 @@ export component Select inherits Pressable {
                 background: root.open-colour.mix(Ink.control, 1 - root.unfold);
                 drop-shadow-blur: 24px * root.unfold; drop-shadow-offset-y: 8px * root.unfold; drop-shadow-color: #00000060;
                 clip: true;
+                opacity: root.shown;
                 TouchArea {}
-                // The field, where it was: a click on it folds the list back.
+                // The line between the field and the list.
                 Rectangle {
                     y: root.upward ? parent.height - root.height : 0px; height: root.height;
-                    Text { x: Ink.space-3 + 2px; width: parent.width - Ink.space-8; height: parent.height; text: Locale.t(root.display-value); color: Ink.text; font-size: Ink.body-size; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
-                    Glyph { x: parent.width - Ink.space-4 - self.width; y: (parent.height - self.height) / 2; name: "chevron-down"; colour: Ink.muted; transform-rotation: root.unfold * 180deg; }
                     Rectangle { x: Ink.space-2; width: parent.width - Ink.space-2 * 2; height: 1px; y: root.upward ? 0px : parent.height - 1px; background: Ink.line-soft; opacity: root.unfold; }
-                    TouchArea { clicked => { root.fold(-1); } }
                 }
                 // The list stays where it lands, revealed as the field grows over it.
                 Rectangle {
@@ -901,6 +923,16 @@ export component Select inherits Pressable {
                         }
                     }
                 }
+            }
+            // The field's label and chevron, drawn outside the card's rounded clip: inside it they would be drawn on a
+            // layer snapped to whole pixels and sit a hair off the field's own. A click on it folds the list back.
+            Rectangle {
+                x: root.absolute-position.x; width: root.width; height: root.height;
+                y: root.upward ? card.y + card.height - root.height : card.y;
+                opacity: root.shown;
+                Text { x: Ink.space-3 + 2px; width: parent.width - Ink.space-8; height: parent.height; text: Locale.t(root.display-value); color: Ink.text; font-size: Ink.body-size; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
+                Glyph { x: parent.width - Ink.space-4 - self.width; y: (parent.height - self.height) / 2; name: "chevron-down"; colour: Ink.muted; transform-rotation: root.unfold * 180deg; }
+                TouchArea { clicked => { root.fold(-1); } }
             }
         }
     }

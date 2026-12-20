@@ -462,12 +462,12 @@ impl Chain {
         images.into_iter().map(|image| Backbuffer::new(self.ctx, image, format)).collect()
     }
 
-    fn acquire(&self, ready: VkSemaphore, index: &mut u32) -> VkResult {
+    fn acquire(&self, ready: VkSemaphore, timeout: u64, index: &mut u32) -> VkResult {
         let _presenting = super::shown::presenting();
         unsafe {
             match &self.amd {
-                Some(amd) => amd.acquire(self.ctx.device, self.raw, PRESENT_WAIT_NS, ready, index),
-                None => (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, PRESENT_WAIT_NS, ready, VK_NULL_HANDLE, index),
+                Some(amd) => amd.acquire(self.ctx.device, self.raw, timeout, ready, index),
+                None => (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, timeout, ready, VK_NULL_HANDLE, index),
             }
         }
     }
@@ -478,6 +478,8 @@ struct Active {
     acquirable: usize,
     chain: Chain,
     composer: Composer,
+    /// The swapchain's paced presents ran on `ctx.framegen_present_queue()`.
+    dedicated_present: bool,
 }
 
 pub struct SwapchainPresenter {
@@ -749,6 +751,11 @@ impl SwapchainPresenter {
             return Ok(false);
         }
         self.ctx.graphics_queue().wait_idle(self.ctx)?;
+        if self.active.as_ref().is_some_and(|a| a.dedicated_present)
+            && let Some(pq) = self.ctx.framegen_present_queue()
+        {
+            pq.wait_idle(self.ctx)?;
+        }
         if let Some(framegen) = self.amd() {
             framegen.drain();
         }
@@ -826,6 +833,24 @@ impl SwapchainPresenter {
             || self.format.colorSpace != chosen_format.colorSpace;
         let next_composer = (format_changed || self.active.is_none())
             .then(|| Composer::new(self.ctx, chosen_format.format, self.output)).transpose()?;
+        let dedicated_present_family = (self.dlssg.is_some() && !stands)
+            .then(|| self.ctx.framegen_present_queue())
+            .flatten()
+            .filter(|pq| {
+                let Some(get_support) = self.ctx.inst.get_physical_device_surface_support_khr else {
+                    return false;
+                };
+                let mut supported = 0u32;
+                let res = unsafe {
+                    get_support(self.ctx.physical_device, pq.family(), self.surface.handle, &mut supported)
+                };
+                res == VK_SUCCESS && supported != 0
+            })
+            .map(|pq| pq.family());
+        let gfx_family = self.ctx.graphics_queue().family();
+        let concurrent_families = dedicated_present_family
+            .filter(|&f| f != gfx_family)
+            .map(|f| [gfx_family, f]);
         let ci = VkSwapchainCreateInfoKHR {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             pNext: std::ptr::null(),
@@ -839,9 +864,15 @@ impl SwapchainPresenter {
             imageUsage: VK_IMAGE_USAGE_TRANSFER_DST_BIT
                 | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                 | if self.dlssg.is_some() { VK_IMAGE_USAGE_TRANSFER_SRC_BIT } else { 0 },
-            imageSharingMode: VK_SHARING_MODE_EXCLUSIVE,
-            queueFamilyIndexCount: 0,
-            pQueueFamilyIndices: std::ptr::null(),
+            imageSharingMode: if concurrent_families.is_some() {
+                VK_SHARING_MODE_CONCURRENT
+            } else {
+                VK_SHARING_MODE_EXCLUSIVE
+            },
+            queueFamilyIndexCount: if concurrent_families.is_some() { 2 } else { 0 },
+            pQueueFamilyIndices: concurrent_families
+                .as_ref()
+                .map_or(std::ptr::null(), |f| f.as_ptr()),
             preTransform: if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0
             {
                 VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
@@ -866,6 +897,18 @@ impl SwapchainPresenter {
             None => (None, next_composer.expect("first swapchain")),
         };
         let chain = Chain::replace(self.ctx, old, ci, timing_surface.is_ok(), stands.then_some(pace_amd), format_changed)?;
+        let dedicated = dedicated_present_family.is_some() && chain.amd.is_none();
+        if let Some(dlssg) = &self.dlssg {
+            dlssg.set_dedicated_present(dedicated);
+            if dedicated {
+                tracing::info!(
+                    present_family = dedicated_present_family.unwrap(),
+                    gfx_family,
+                    concurrent = concurrent_families.is_some(),
+                    "Frame generation: paced presents use the dedicated present queue"
+                );
+            }
+        }
         let images = chain.images(chosen_format.format)?;
         let acquirable = images.len().saturating_sub(caps.minImageCount as usize);
         let amd = chain.amd.is_some();
@@ -888,7 +931,7 @@ impl SwapchainPresenter {
             }
         }
         self.set_hdr_metadata(&chain);
-        self.active = Some(Active { images, acquirable, chain, composer });
+        self.active = Some(Active { images, acquirable, chain, composer, dedicated_present: dedicated });
         self.format = chosen_format;
         self.composite_alpha = composite_alpha;
         self.extent = extent;
@@ -1045,12 +1088,20 @@ impl SwapchainPresenter {
     }
 
     fn acquire_image(&mut self, semaphore: VkSemaphore) -> Option<VkResult> {
-        let chain = &self.active.as_ref().unwrap().chain;
+        let timeout = if self.dlssg.is_some() { 0 } else { PRESENT_WAIT_NS };
+        let deadline = (self.dlssg.is_some() && !self.held.is_empty())
+            .then(|| std::time::Instant::now() + std::time::Duration::from_nanos(PRESENT_WAIT_NS));
         while !pengvin_win32::psm::ending() {
+            let seen = self.dlssg.as_ref().map(|d| d.presents_count());
             let mut index = 0;
-            let res = chain.acquire(semaphore, &mut index);
-            if res == VK_TIMEOUT {
-                if self.held.is_empty() {
+            let res = self.active.as_ref().unwrap().chain.acquire(semaphore, timeout, &mut index);
+            if matches!(res, VK_TIMEOUT | VK_NOT_READY) {
+                let keep_trying = self.held.is_empty()
+                    || deadline.is_some_and(|d| std::time::Instant::now() < d);
+                if keep_trying {
+                    if let (Some(dlssg), Some(seen)) = (&self.dlssg, seen) {
+                        dlssg.wait_for_present(seen, std::time::Duration::from_millis(1));
+                    }
                     continue;
                 }
                 return (!pengvin_win32::psm::ending()).then_some(res);
@@ -1254,7 +1305,7 @@ impl SwapchainPresenter {
             let mut over = composer.split(planes, self.extent, sdr_output)?;
             composer.cache_layer(&mut over, self.extent, amd_over)?;
             if title_has_ui {
-                over.track_hud(title_frame, self.extent, planes.len());
+                over.track_hud(title_frame, planes.len());
             }
             if planes.len() > 1 {
                 static FIRST: std::sync::Once = std::sync::Once::new();
@@ -1638,6 +1689,11 @@ impl Drop for SwapchainPresenter {
             generator.destroy();
         } else {
             let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
+        }
+        if self.active.as_ref().is_some_and(|a| a.dedicated_present)
+            && let Some(pq) = self.ctx.framegen_present_queue()
+        {
+            let _ = pq.wait_idle(self.ctx);
         }
         let _retiring = super::shown::retiring();
         drop(self.active.take());

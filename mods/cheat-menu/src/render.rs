@@ -544,11 +544,7 @@ pub(crate) fn paint_menu(shown: &Shown, out_w: u32, out_h: u32) -> Option<Surfac
         let badge_reserve = item
             .key_badge
             .map_or(0, |b| canvas.text_width(Font::Caps, b, 0) + px(18.0));
-        let label_font = if is_selected {
-            Font::Value
-        } else {
-            Font::Label
-        };
+        let label_font = Font::Label;
         let label_room = (ctrl_left - label_x - px(10.0) - badge_reserve).max(px(40.0));
         let label = canvas.fit_text(label_font, &item.label, label_room);
         let lw = canvas.text(

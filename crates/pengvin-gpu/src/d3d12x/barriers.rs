@@ -490,6 +490,15 @@ pub(crate) fn before_records(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
     }
 }
 
+pub(crate) fn order_attachments(cmd: VkCommandBuffer) {
+    let stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+        | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    let writes = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    let reads = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    emit(cmd, stages, writes, stages, reads | writes);
+}
+
 pub(crate) fn full_barrier(cmd: VkCommandBuffer) {
     emit(
         cmd,

@@ -345,6 +345,7 @@ pub struct VkContext {
     pub device: VkDevice,
     pub inst: VkInstanceFns,
     pub dev: VkDeviceFns,
+    pub ngx: Option<super::ngx::Device>,
 
     pub api_version: u32,
     pub device_name: String,
@@ -469,6 +470,7 @@ impl Physical {
 }
 
 pub struct Selection {
+    ngx: Option<super::ngx::Discovery>,
     instance: Pending,
     card: Physical,
     lib: VulkanLibrary,
@@ -617,6 +619,32 @@ impl VkContext {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct DeviceAttempt<'a> {
+    names: Vec<&'a CStr>,
+    sr: bool,
+    fg: bool,
+}
+
+// NGX can require either or both NVX extensions. Never retry a set that already failed.
+fn device_attempts(sr: Vec<&CStr>, fg: bool) -> Vec<DeviceAttempt<'_>> {
+    let mut attempts: Vec<DeviceAttempt<'_>> = Vec::new();
+    for (keep_sr, keep_fg) in [(true, fg), (true, false), (false, fg), (false, false)] {
+        let mut names = if keep_sr { sr.clone() } else { Vec::new() };
+        if keep_fg {
+            for name in super::dlssg::EXTENSIONS {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        if !attempts.iter().any(|a| a.names.len() == names.len() && names.iter().all(|n| a.names.contains(n))) {
+            attempts.push(DeviceAttempt { names, sr: keep_sr, fg: keep_fg });
+        }
+    }
+    attempts
+}
+
 impl VkContext {
     pub fn retiler(&'static self) -> Result<&'static super::GpuRetiler, VkError> {
         self.retiler.get_or_try_init(|| super::GpuRetiler::new(self))
@@ -678,6 +706,8 @@ impl VkContext {
             enabled_inst_exts.push(c"VK_EXT_debug_utils".as_ptr());
         }
 
+        let base_instance_count = enabled_inst_exts.len();
+        let mut ngx = super::ngx::Discovery::instance(&avail_inst_exts, &mut enabled_inst_exts);
         let create_instance: PFN_vkCreateInstance = unsafe {
             lib.load_instance_fn(0, c"vkCreateInstance")
                 .ok_or_else(|| VkError::Loader("missing vkCreateInstance".into()))?
@@ -692,7 +722,6 @@ impl VkContext {
             engineVersion: 1,
             apiVersion: requested_api,
         };
-        // NVIDIA's frame generation runs its kernels through the nvxrt layer, taken only when it is asked for.
         let dlssg_layer = super::dlssg::instance_layer(&lib).map(CStr::as_ptr);
         let mut inst_info = VkInstanceCreateInfo {
             sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -706,6 +735,13 @@ impl VkContext {
         };
         let mut instance: VkInstance = 0;
         let mut res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
+        if res != VK_SUCCESS && enabled_inst_exts.len() > base_instance_count {
+            tracing::warn!(res, "Retrying vkCreateInstance without NGX");
+            inst_info.enabledExtensionCount = base_instance_count as u32;
+            instance = 0;
+            res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
+            ngx = None;
+        }
         if dlssg_layer.is_some() && (res != VK_SUCCESS || async_reprojection_loaded()) {
             if res == VK_SUCCESS {
                 drop(instance_fns(&lib, instance)?);
@@ -726,6 +762,7 @@ impl VkContext {
             wanted.is_none_or(|want| (want.vendor, want.device) == (p.props.vendor_id, p.props.device_id))
         }).ok_or_else(|| VkError::Unsupported("no Vulkan 1.3+ physical device available".into()))?;
         Ok(Selection {
+            ngx,
             lib,
             inst,
             instance,
@@ -768,6 +805,7 @@ impl VkContext {
             observe(&adapter, selected.card.props.driver_version);
         }
         let Selection {
+            ngx,
             lib,
             inst,
             instance: pending_instance,
@@ -1361,12 +1399,11 @@ impl VkContext {
             exts.xefg = Some([props.vendor_id, props.device_id]);
         }
 
-        // NVIDIA's frame generation: the nvxrt layer answers these and takes them out before the driver sees them.
-        let dlssg_extensions = super::dlssg::provisioned()
+        let base_device_count = enabled_dev_exts.len();
+        let ngx = ngx.filter(|_| driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+            .and_then(|sr| sr.device(instance, physical_device, &avail_dev_exts, &enabled_dev_exts));
+        let dlssg = super::dlssg::provisioned()
             && super::dlssg::EXTENSIONS.iter().all(|e| avail_dev_exts.contains_key(e.to_str().unwrap_or_default()));
-        if dlssg_extensions {
-            enabled_dev_exts.extend(super::dlssg::EXTENSIONS.iter().map(|e| e.as_ptr()));
-        }
 
         chain_en!(en_vk13);
         chain_en!(en_vk12);
@@ -1410,23 +1447,39 @@ impl VkContext {
             pQueueCreateInfos: queue_create_infos.as_ptr(),
             enabledLayerCount: 0,
             ppEnabledLayerNames: std::ptr::null(),
-            enabledExtensionCount: enabled_dev_exts.len() as u32,
-            ppEnabledExtensionNames: enabled_dev_exts.as_ptr(),
+            enabledExtensionCount: 0,
+            ppEnabledExtensionNames: std::ptr::null(),
             pEnabledFeatures: std::ptr::null(),
         };
 
-        let mut device: VkDevice = 0;
-        let mut res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
-        if res != VK_SUCCESS && dlssg_extensions {
-            super::dlssg::nv_unavailable(&format!("vkCreateDevice with NVX extensions failed ({res})"));
-            dev_info.enabledExtensionCount -= super::dlssg::EXTENSIONS.len() as u32;
-            device = 0;
-            res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
-        }
-        if res != VK_SUCCESS {
-            return Err(VkError::Vulkan("vkCreateDevice", res));
-        }
-        super::dlssg::device_made(dlssg_extensions);
+        let sr = ngx.as_ref().map(|sr| sr.names()).unwrap_or_default();
+        let mut attempts = device_attempts(sr, dlssg).into_iter();
+        let mut nvx_error = None;
+        let (device, keep_sr) = loop {
+            let attempt = attempts.next().unwrap();
+            enabled_dev_exts.truncate(base_device_count);
+            enabled_dev_exts.extend(attempt.names.iter().map(|name| name.as_ptr()));
+            dev_info.enabledExtensionCount = enabled_dev_exts.len() as u32;
+            dev_info.ppEnabledExtensionNames = enabled_dev_exts.as_ptr();
+            let mut device = 0;
+            let res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
+            if res == VK_SUCCESS {
+                if !attempt.fg && let Some(code) = nvx_error {
+                    super::dlssg::nv_unavailable(&format!("vkCreateDevice with NVX extensions failed ({code})"));
+                } else {
+                    super::dlssg::device_made(attempt.fg);
+                }
+                break (device, attempt.sr);
+            }
+            if attempts.len() == 0 {
+                return Err(VkError::Vulkan("vkCreateDevice", res));
+            }
+            if attempt.fg {
+                nvx_error = Some(res);
+            }
+            tracing::warn!(res, "Retrying vkCreateDevice with fewer optional extensions");
+        };
+        let ngx = ngx.filter(|_| keep_sr);
 
         let mut dev = VkDeviceFns::load(inst.get_device_proc_addr, device).map_err(|why| {
             if let Some(destroy) = unsafe { load_device_fn::<PFN_vkDestroyDevice>(inst.get_device_proc_addr, device, c"vkDestroyDevice") } {
@@ -1456,7 +1509,7 @@ impl VkContext {
         let compute_queue = get_or_fetch_queue(queue_plan.compute.0, queue_plan.compute.1);
         let transfer_queue = get_or_fetch_queue(queue_plan.transfer.0, queue_plan.transfer.1);
         let lane_keys = lane_queues(&queue_plan);
-        let framegen_key = super::framegen::wanted()
+        let framegen_key = (super::framegen::wanted() || super::dlssg::wanted())
             .then(|| urgent_lane_of(&lane_keys, queue_plan.graphics.0, queue_plan.compute.0))
             .flatten()
             .map(|l| lane_keys[l]);
@@ -1626,9 +1679,11 @@ impl VkContext {
             "initialized unified Vulkan 1.3+ VkContext"
         );
 
+        let ngx = ngx.and_then(|sr| sr.init(instance, physical_device, device, lib.get_instance_proc_addr, inst.get_device_proc_addr));
         std::mem::forget(pending_device);
         std::mem::forget(pending_instance);
         Ok(Self {
+            ngx,
             lib,
             instance,
             physical_device,
@@ -1766,7 +1821,7 @@ impl VkContext {
     pub fn urgent_lane(&self) -> Option<usize> {
         self.urgent_lane.filter(|_| {
             !super::framegen::holds_queue()
-                && !(self.framegen_present.is_some() && super::dlssg::mode() == Some(super::dlssg::Mode::Fsr))
+                && !(self.framegen_present.is_some() && super::dlssg::mode().is_some())
         })
     }
 
@@ -2451,6 +2506,7 @@ impl VkContext {
 impl Drop for VkContext {
     fn drop(&mut self) {
         let _ = unsafe { (self.dev.device_wait_idle)(self.device) };
+        drop(self.ngx.take());
         self.descriptors.destroy_all();
         if let Ok(Provider::Arena(memory)) = &self.title_provider {
             unsafe { memory.destroy() };
@@ -3178,6 +3234,36 @@ mod lane_plan_tests {
         assert!(lane_4.try_lock().is_ok());
         drop(_held);
         assert_eq!(made, 2);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn device_retries_keep_each_provider_without_repeating_shared_extensions() {
+        let [binary, view] = super::super::dlssg::EXTENSIONS;
+        let extra = c"VK_KHR_push_descriptor";
+        let both = DeviceAttempt { names: vec![binary, view], sr: true, fg: true };
+        let fg = DeviceAttempt { names: vec![binary, view], sr: false, fg: true };
+        let base = || DeviceAttempt { names: vec![], sr: false, fg: false };
+        let sr = || DeviceAttempt { names: vec![extra], sr: true, fg: false };
+        for (required, generate, expected) in [
+            (vec![extra], false, vec![sr(), base()]),
+            (vec![extra], true, vec![
+                DeviceAttempt { names: vec![extra, binary, view], sr: true, fg: true },
+                sr(), fg, base(),
+            ]),
+            (vec![binary], true, vec![both, DeviceAttempt { names: vec![binary], sr: true, fg: false }, base()]),
+            (vec![view, binary], true, vec![DeviceAttempt { names: vec![view, binary], sr: true, fg: true }, base()]),
+            (vec![], true, vec![
+                DeviceAttempt { names: vec![binary, view], sr: true, fg: true },
+                DeviceAttempt { names: vec![], sr: true, fg: false },
+            ]),
+        ] {
+            assert_eq!(device_attempts(required, generate), expected);
+        }
     }
 }
 

@@ -48,7 +48,7 @@ pub(crate) struct Stats {
     pub framegen_active: Option<bool>,
     /// The frame generation AMD's DLL runs: "FSR 4.0.1" and its method, "ML".
     pub frame_generation: Option<(String, String)>,
-    /// `display.ray_tracing` as it is now, "On", "Off" or "Custom", and Custom's traced parts.
+    /// `display.ray_tracing` as it is now, "On", "Minimal" or "Custom", and Custom's traced parts.
     pub ray_tracing: (&'static str, &'static str),
     /// The build's short revision.
     pub build: &'static str,

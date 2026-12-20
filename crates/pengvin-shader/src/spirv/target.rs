@@ -473,6 +473,8 @@ mod tests {
             dispatch_threads: true,
             separate_sun_depth: false,
             long_sun_depth: false,
+            tree_fade: false,
+            child_fade: false,
             float_mode: 0xc3,
             entry_point: "entry".to_string(),
             strip_custom_ext_for_validation: true,
@@ -530,6 +532,16 @@ mod tests {
             }
         }
         targets
+    }
+
+    #[test]
+    fn tree_fade_does_not_reuse_the_hard_cut_translation() {
+        let stock = ShaderOptions::default();
+        let fade = ShaderOptions { tree_fade: true, ..stock.clone() };
+        assert_ne!(bytes(&stock), bytes(&fade));
+        let child = ShaderOptions { child_fade: true, ..stock.clone() };
+        assert_ne!(bytes(&stock), bytes(&child));
+        assert_ne!(bytes(&fade), bytes(&child));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! GFX11, GFX12 and paired NVIDIA ray-bin offsets replay.
+//! GFX10.3, GFX11, GFX12 and paired NVIDIA ray-bin offsets replay.
 //! Compare the selected native module with the direct translation.
 //! Run with TITLE_DIR --expect-selected --parity-only; add --candidate-first
 //! to reverse creation order.
@@ -654,9 +654,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && target.wave64 == Wave64::Paired)
             || (!nvidia
                 && target.native_lanes()
-                && (target.gfx == HostGfx::Gfx12
+                && (target.gfx == HostGfx::Gfx10_3
+                    || target.gfx == HostGfx::Gfx12
                     || target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers)),
-        "requires GFX11 or GFX12 with native buffers, or paired NVIDIA"
+        "requires GFX10.3, GFX11 or GFX12 with native buffers, or paired NVIDIA"
     );
     if serial && (nvidia || target.gfx != HostGfx::Gfx12 || fallback.is_some() || parity_only) {
         return Err("--compare-serial requires GFX12 without fallback or parity-only".into());
@@ -706,6 +707,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/ray_bin_offsets_gfx12.identity.native.spv"
+        ))
+    } else if target.gfx == HostGfx::Gfx10_3 {
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/ray_bin_offsets_gfx103.identity.native.spv"
         ))
     } else {
         original

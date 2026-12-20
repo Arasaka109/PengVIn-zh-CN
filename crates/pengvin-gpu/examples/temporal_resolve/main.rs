@@ -1,4 +1,4 @@
-//! RDNA 3/4 replay of screen probe temporal resolve (S22).
+//! RDNA 2/3/4 replay of screen probe temporal resolve (S22).
 //! Run on patched RADV with a local copy of the title.
 //! `cargo run --release -p pengvin-gpu --example temporal_resolve -- GAME_DIR`
 //! Add `--random 2048` for the larger sweep, `--mip 1` for nonzero
@@ -34,6 +34,10 @@ const BASE: u64 = 0x2000_0000;
 const CANDIDATE: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/temporal_resolve.identity.ftz.spv"
+));
+const CANDIDATE_GFX103: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/temporal_resolve_gfx103.identity.ftz.spv"
 ));
 const CANDIDATE_GFX11: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -95,6 +99,7 @@ struct Modules {
 fn programs(game: &Path, target: Target, timing: bool, modules: &Modules) -> [Vec<u32>; 2] {
     assert!(
         (target.gfx == HostGfx::Gfx12
+            || target.gfx == HostGfx::Gfx10_3
             || (target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers))
             && target.native_lanes()
             && target.f2i_sat
@@ -121,10 +126,10 @@ fn programs(game: &Path, target: Target, timing: bool, modules: &Modules) -> [Ve
         })
         .unwrap();
     assert!(!reference.is_empty(), "{skipped:?}");
-    let built = module(if target.gfx == HostGfx::Gfx11 {
-        CANDIDATE_GFX11
-    } else {
-        CANDIDATE
+    let built = module(match target.gfx {
+        HostGfx::Gfx10_3 => CANDIDATE_GFX103,
+        HostGfx::Gfx11 => CANDIDATE_GFX11,
+        _ => CANDIDATE,
     });
     let selected = reference == built;
     println!("production callback selected candidate: {selected}");
@@ -215,7 +220,7 @@ fn main() {
     runner.place(&[(BASE, vec![0; 65536])]).unwrap();
     let shaders = programs(Path::new(&root), target, timing, &modules);
     if stock_mip_witness {
-        assert!(!timing && target.gfx == HostGfx::Gfx11);
+        assert!(!timing && matches!(target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx11));
         let words = &shaders[0];
         let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         println!("production stock SHA-256 {:x}", Sha256::digest(&bytes));
@@ -239,8 +244,8 @@ fn main() {
     }
     if compare_mip_witness {
         assert!(
-            !timing && target.gfx == HostGfx::Gfx11,
-            "mip witness uses GFX11 descriptor fields"
+            !timing && matches!(target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx11),
+            "mip witness uses GFX10.3/GFX11 descriptor fields"
         );
         let reference = replay::mip_witness(&runner, pipelines[0], "stock");
         let candidate = replay::mip_witness(&runner, pipelines[1], "candidate");

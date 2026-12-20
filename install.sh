@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=bd66bedcb0c35edd55cee7e90a3a0a9e207dce47
-unstable_base=5ec094fc31eec9c5931dfc107080be83ed7941d0
+unstable_base=3ede4a79f3c9fa760d8da27b7e0524ae26f707f9
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -139,7 +139,35 @@ start_node() {
   setsid --wait timeout 30 "$rad" node start </dev/null >/dev/null 2>&1 9>&-
 }
 
+# A developer's own host instead of Radicle: its main and unstable branches are kept in a bare mirror, unsigned.
+sync_mirror() {
+  progress sync
+  [[ -d $store ]] || git init -q --bare "$store" || stop "Cannot create $store" 30
+  local name quiet
+  # A branch the host no longer carries must not keep the commit an earlier fetch left.
+  for name in main unstable; do
+    git -C "$store" update-ref -d "refs/heads/$name" || stop "Cannot clear the earlier $name release from $store." 30
+  done
+  if [[ $fetch != git && $fetch != gh ]]; then
+    bash -c "$fetch" fetch "$store" "$host" >&2 || stop "Could not fetch PengVIn from $host." 20
+    return
+  fi
+  [[ $fetch == git ]] || command -v gh >/dev/null || stop "Install the GitHub CLI (gh) first."
+  # A host may carry only main: the unstable channel then has no release.
+  for name in main unstable; do
+    quiet=/dev/stderr
+    [[ $name == main ]] || quiet=/dev/null
+    if [[ $fetch == gh ]]; then
+      git -C "$store" -c credential.helper= -c 'credential.helper=!gh auth git-credential' -c fetch.fsckObjects=true \
+        fetch -q --no-tags "$host" "+refs/heads/$name:refs/heads/$name" >&2
+    else
+      git -C "$store" -c fetch.fsckObjects=true fetch -q --no-tags "$host" "+refs/heads/$name:refs/heads/$name" >&2
+    fi 2>"$quiet" || [[ $name == unstable ]] || stop "Could not fetch PengVIn from $host." 20
+  done
+}
+
 sync_release() {
+  if [[ -n $host ]]; then sync_mirror; return; fi
   progress sync
   # A node that was offline works through the network's backlog first, and answers nothing until it is done.
   # A stopped node refuses at once.
@@ -177,6 +205,7 @@ sync_release() {
 }
 
 read_signed() {
+  [[ -z $host ]] || return 0
   signed=$("$rad" inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
     [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
 }
@@ -184,15 +213,25 @@ read_signed() {
 revision() {
   local commit base=$stable_base
   if [[ $1 == unstable ]]; then base=$unstable_base; fi
-  commit=$(git -C "$store" cat-file blob "$signed:refs" | awk -v ref="refs/heads/$1" '$2 == ref { print $1 }') &&
-    [[ $commit =~ ^[a-f0-9]{40}$ ]] || return 20
-  git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null || return 20
+  if [[ -n $host ]]; then
+    commit=$(git -C "$store" rev-parse --verify -q "refs/heads/$1^{commit}") || return 20
+  else
+    commit=$(git -C "$store" cat-file blob "$signed:refs" | awk -v ref="refs/heads/$1" '$2 == ref { print $1 }') &&
+      [[ $commit =~ ^[a-f0-9]{40}$ ]] || return 20
+  fi
+  # Another host's history need not share Radicle's signed releases.
+  [[ -n $host ]] || git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null || return 20
   echo "$commit"
 }
 
 check_revision() {
   local attempt
-  previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch" 2>/dev/null) || previous=
+  previous=$(git -C "$src" rev-parse --verify -q "$refs/$branch" 2>/dev/null) || previous=
+  if [[ -n $host ]]; then
+    # A developer's host is taken as it is: no signature, and it may rewrite its history.
+    release=$(revision "$branch") || stop "$host has no $branch branch." 20
+    return 0
+  fi
   for attempt in first retry; do
     if [[ $attempt == retry ]]; then
       [[ $sources == false && $synced == true ]] || break
@@ -228,6 +267,11 @@ prepare_source() {
 
 fetch_commit() {
   git -C "$src" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  if [[ -n $host ]]; then
+    git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head "$store" "$1" ||
+      stop "Could not read the source from $host." 20
+    return
+  fi
   git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
     "rad://$rid/$delegate" "$1" || stop "Could not read the signed source from Radicle." 20
 }
@@ -236,8 +280,11 @@ fetch_source() {
   local target=${restore:-$release}
   progress verify "${target:0:12}"
   fetch_commit "$release"
+  [[ -z $host ]] || return 0
   local head other channel=main
   head=$(installed_commit) || return 0
+  # A build installed from another host need not be in Radicle's history: the release replaces it.
+  [[ -z $(git -C "$src" for-each-ref --points-at "$head" refs/pengvin-host/) ]] || return 0
   if [[ $head == "$previous" ]] || git -C "$src" merge-base --is-ancestor "$head" "$release"; then
     return
   fi
@@ -258,10 +305,10 @@ fetch_source() {
 }
 
 save_revision() {
-  local action="delete refs/pengvin/restored"
-  if [[ -n $restore ]]; then action="update refs/pengvin/restored $restore"; fi
+  local action="delete $refs/restored"
+  if [[ -n $restore ]]; then action="update $refs/restored $restore"; fi
   git -C "$src" update-ref --stdin <<EOF || stop "Cannot save the $branch revision." 30
-update refs/pengvin/$branch $tip
+update $refs/$branch $tip
 $action
 EOF
 }
@@ -417,7 +464,7 @@ main() {
   data=$data/PengVIn
   local src=$data/src build=$data/staging/source target=$data/staging/target pengvin=$data/current/pengvin mode=install report= tool release
   local branch=main option tip restore= history=false sources=false refresh=false synced=false opened=false store signed previous
-  local rad rad_shown typed clean=false
+  local rad rad_shown typed clean=false host= fetch=git refs=refs/pengvin
   local args=("$@")
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
@@ -430,6 +477,11 @@ main() {
       --refresh) [[ $mode == --check ]] || stop "Refresh requires an update check."; refresh=true ;;
       --sources) [[ $mode == --check ]] || stop "Sources require an update check."; sources=true ;;
       --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;
+      --host=*)
+        host=${option#*=}
+        [[ $host =~ ^[A-Za-z0-9/] && $host != *[[:space:]]* ]] || stop "Invalid update address."
+        ;;
+      --fetch=*) fetch=${option#*=}; [[ -n $fetch ]] || stop "Invalid fetch command." ;;
       --restore=*)
         restore=${option#*=}
         [[ $mode == --update && $restore =~ ^[a-f0-9]{40}$ ]] || stop "Invalid build ID." 30
@@ -445,8 +497,13 @@ main() {
   for tool in git timeout flock awk; do
     command -v "$tool" >/dev/null || stop "Install $tool first."
   done
-  find_radicle "$typed"
-  store=$("$rad" self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with '$rad_shown auth'."
+  if [[ -n $host ]]; then
+    # Each host has its own mirror, so switching hosts never answers with another host's release.
+    store=$data/mirrors/$(printf %s "$host" | git hash-object --stdin) refs=refs/pengvin-host
+  else
+    find_radicle "$typed"
+    store=$("$rad" self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with '$rad_shown auth'."
+  fi
   if [[ $mode != --check ]] && box_needed; then
     enter_box "${args[@]}"
   fi
@@ -463,7 +520,7 @@ main() {
     sync_release
     synced=true
   fi
-  [[ -d $store ]] || stop "Check for updates to download PengVIn with Radicle." 20
+  [[ -d $store ]] || stop "Check for updates to download PengVIn." 20
   read_signed
   if [[ $sources == true ]]; then
     printf '%s\0' "$store"

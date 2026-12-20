@@ -177,6 +177,7 @@ struct App {
     update_timer: slint::Timer,
     experiment_timer: slint::Timer,
     popup_timer: slint::Timer,
+    christmas_timer: slint::Timer,
     experiment_shaders: std::cell::RefCell<shaders::Preparation>,
     experiments: RefCell<Option<Arc<experiments::Session>>>,
     studio_data: RefCell<experiments::Studio>,
@@ -648,6 +649,7 @@ impl App {
     fn fill_steps(&self) {
         let state = self.state.borrow();
         let Some(Ok(loaded)) = state.snapshot.as_ref().map(|snapshot| &snapshot.loaded) else {
+            self.app().set_steps_installed(0);
             return self.app().set_steps(view::model(Vec::new()));
         };
         let steps = loaded
@@ -664,7 +666,9 @@ impl App {
                 }
                 step
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let installed = steps.iter().filter(|step| step.state == StepState::Done).count();
+        self.app().set_steps_installed(installed as i32);
         self.app().set_steps(view::model(steps));
     }
 
@@ -728,7 +732,7 @@ impl App {
                     }
                     "display.hud_config" => !display.hud,
                     "display.radiance_cache" => !display.load_ray_tracing
-                        || display.ray_tracing == crate::settings::RayTracing::Off
+                        || display.ray_tracing == crate::settings::RayTracing::Minimal
                         || (display.ray_tracing == crate::settings::RayTracing::Custom && !display.ray_traced_lighting),
                     key @ ("display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
                         view::ray_tracing_unavailable(key, display.load_ray_tracing, display.ray_tracing)
@@ -1195,7 +1199,7 @@ impl App {
     }
 
     fn check_updates(&self, manual: bool) {
-        let (channel, check_id) = {
+        let (channel, source, check_id) = {
             let mut state = self.state.borrow_mut();
             if (!manual && !state.notices.enabled)
                 || state.activity == Activity::Updating
@@ -1209,11 +1213,11 @@ impl App {
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
             state.notices.check_id += 1;
-            (state.notices.channel, state.notices.check_id)
+            (state.notices.channel, state.preferences.update_source().clone(), state.notices.check_id)
         };
         self.fill_notices();
         std::thread::spawn(move || {
-            let found = install::available(channel, manual);
+            let found = install::available(channel, &source, manual);
             post(move |app| {
                 let mut state = app.state.borrow_mut();
                 if state.notices.check != Check::Checking || state.notices.check_id != check_id {
@@ -1323,13 +1327,13 @@ impl App {
             }
             Activity::Updating => {
                 app.set_page(Page::Updates);
-                let (channel, clean_builds) = {
+                let (channel, source, clean_builds) = {
                     let state = self.state.borrow();
-                    (state.notices.channel, state.preferences.clean_builds())
+                    (state.notices.channel, state.preferences.update_source().clone(), state.preferences.clean_builds())
                 };
                 work(move || {
                     let _watch = child::watch();
-                    Done::Updated(install::update(&reporter, channel, restore.as_deref(), clean_builds))
+                    Done::Updated(install::update(&reporter, channel, &source, restore.as_deref(), clean_builds))
                 });
             }
             Activity::Benchmarking => {
@@ -2057,6 +2061,37 @@ impl App {
         });
     }
 
+    fn christmas_check(&self) {
+        self.christmas_on(local_date());
+    }
+
+    /// On December 25 the theme turns Christmas in a slow fade. The fade starts before the choice is saved, so the
+    /// save never holds it up; with the Christmas theme already on, nothing changes on screen.
+    fn christmas_on(&self, date: (i32, u32, u32)) {
+        let shown = self.state.borrow().preferences.christmas_due(date);
+        if shown {
+            show_theme(&self.ui, Theme::Christmas, CHRISTMAS_FADE);
+        }
+        let switched = self.state.borrow_mut().preferences.christmas_day(date);
+        if let Err(failure) = &switched {
+            tracing::warn!(why = %failure.message(), "christmas theme not saved");
+        }
+        // Another window may have turned it on, and the player off again, first: then the saved theme comes back.
+        if switched.as_ref().is_ok_and(|&on| on) || shown {
+            self.take_preferences();
+        }
+    }
+
+    fn set_snow(&self, on: bool) {
+        let saved = self.state.borrow_mut().preferences.set_snow(on);
+        self.preference_saved(saved);
+    }
+
+    fn set_christmas_splash(&self, on: bool) {
+        let saved = self.state.borrow_mut().preferences.set_christmas_splash(on);
+        self.preference_saved(saved);
+    }
+
     /// The theme changes on screen only once it is saved.
     fn set_theme(&self, theme: Theme) {
         let saved = self.state.borrow_mut().preferences.set_theme(theme);
@@ -2072,15 +2107,26 @@ impl App {
 
     /// Shows what was just saved, which also holds any change another launcher window made.
     fn take_preferences(&self) {
-        let (theme, enabled, channel) = {
+        let (theme, enabled, channel, source) = {
             let state = self.state.borrow();
-            (state.preferences.theme(), state.preferences.notify_updates(), state.preferences.update_channel())
+            let p = &state.preferences;
+            (p.theme(), p.notify_updates(), p.update_channel(), p.update_source().clone())
         };
-        self.ui.global::<Ink>().set_theme(theme);
+        show_theme(&self.ui, theme, THEME_FADE);
+        self.ui.global::<Ink>().set_snow(self.state.borrow().preferences.snow());
+        self.ui.global::<Ink>().set_christmas_splash(self.state.borrow().preferences.christmas_splash());
+        show_update_source(&self.ui, &source);
         let mut state = self.state.borrow_mut();
+        // A new source clears the last check without starting one: its address is typed a key at a time.
+        let moved = state.notices.source != source;
         let switched = state.notices.channel != channel;
         let changed = switched || state.notices.enabled != enabled;
         state.notices.enabled = enabled;
+        if moved {
+            state.notices.source = source;
+            state.notices.check = Check::Idle;
+        }
+        let switched = switched || moved;
         if switched {
             state.notices.channel = channel;
             state.notices.check = Check::Idle;
@@ -2342,6 +2388,25 @@ impl App {
         });
         let me = self.clone();
         app.on_set_theme(move |theme| me.set_theme(theme));
+        let me = self.clone();
+        app.on_set_snow(move |on| me.set_snow(on));
+        let me = self.clone();
+        app.on_set_christmas_splash(move |on| me.set_christmas_splash(on));
+        let me = self.clone();
+        app.on_set_update_source(move |host, address, fetch, command| {
+            use install::{Fetch, Host};
+            let source = install::UpdateSource {
+                host: [Host::Radicle, Host::GitHub, Host::GitLab, Host::Custom].get(host as usize).copied().unwrap_or_default(),
+                address: address.to_string(),
+                fetch: [Fetch::Git, Fetch::Gh, Fetch::Custom].get(fetch as usize).copied().unwrap_or_default(),
+                command: command.to_string(),
+            };
+            if !me.app().get_free() || *me.state.borrow().preferences.update_source() == source {
+                return;
+            }
+            let saved = me.state.borrow_mut().preferences.set_update_source(source);
+            me.preference_saved(saved);
+        });
         let me = self.clone();
         app.on_repair_config(move || me.repaired());
         let me = self.clone();
@@ -2736,7 +2801,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     app.state.borrow_mut().welcome = Some(welcome::Welcome::screenshot(gpu));
     app.fill_welcome();
     app.app().set_welcome_open(true);
-    for step in 0..4 {
+    for step in 0..5 {
         app.app().set_welcome_step(step);
         let path = folder.join(format!("welcome-{step}.png"));
         surface.save(&path)?;
@@ -2744,6 +2809,29 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     }
     app.app().set_welcome_open(false);
     app.state.borrow_mut().welcome = None;
+    app.app().set_page(Page::Settings);
+    app.app().set_settings_section(1);
+    for (name, open) in [("appearance", false), ("ray-tracing-warning", true)] {
+        app.app().set_rt_warning_open(open);
+        let path = folder.join(format!("{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    app.app().set_rt_warning_open(false);
+    // Another update source, on GitHub with a custom fetch.
+    let restart = app.app().get_restart_offered();
+    app.app().set_restart_offered(false);
+    app.app().set_update_host(1);
+    app.app().set_update_fetch(2);
+    app.app().set_page(Page::Updates);
+    let path = folder.join("updates-source.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_restart_offered(restart);
+    app.app().set_update_host(0);
+    app.app().set_update_fetch(0);
+    app.app().set_page(Page::Settings);
+    app.app().set_settings_section(0);
     app.app().set_page(Page::Home);
     app.app().set_checks_open(true);
     let checks_path = folder.join("checks.png");
@@ -2889,12 +2977,55 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     reports::screenshots(app, surface, folder)
 }
 
+fn show_update_source(ui: &AppWindow, source: &install::UpdateSource) {
+    use install::{Fetch, Host};
+    let app = ui.global::<Ui>();
+    app.set_update_host(match source.host {
+        Host::Radicle => 0,
+        Host::GitHub => 1,
+        Host::GitLab => 2,
+        Host::Custom => 3,
+    });
+    app.set_update_address(s(&source.address));
+    app.set_update_fetch(match source.fetch {
+        Fetch::Git => 0,
+        Fetch::Gh => 1,
+        Fetch::Custom => 2,
+    });
+    app.set_update_command(s(&source.command));
+}
+
+/// A theme change fades over from the theme on screen. The fade's start is set with the theme, so no frame shows the
+/// new theme at full strength before the fade begins.
+fn show_theme(ui: &AppWindow, theme: Theme, fade: std::time::Duration) {
+    let ink = ui.global::<Ink>();
+    if ink.get_theme() != theme && ink.get_motion() {
+        if theme == ink.get_from_theme() && ink.get_fade() == 0.0 {
+            // Back before any of the fade showed: the window never sees a theme change, so nothing would end the fade.
+            ink.set_fade(1.0);
+        } else {
+            ink.set_from_theme(ink.get_theme());
+            ink.set_fade(0.0);
+            ink.set_fade_time(fade.as_millis() as i64);
+        }
+    }
+    ink.set_theme(theme);
+}
+
+/// How long a theme picked by hand takes to fade in, and the Christmas theme turning itself on.
+const THEME_FADE: std::time::Duration = std::time::Duration::from_millis(450);
+const CHRISTMAS_FADE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The launcher's state around its window, wired to it and with the parts that never change filled in.
 fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, profile: Option<String>, group: Option<String>) -> Rc<App> {
     ui.global::<Ink>().set_theme(preferences.theme());
+    ui.global::<Ink>().set_snow(preferences.snow());
+    ui.global::<Ink>().set_christmas_splash(preferences.christmas_splash());
+    show_update_source(&ui, preferences.update_source());
     let notices = Notices {
         enabled: preferences.notify_updates(),
         channel: preferences.update_channel(),
+        source: preferences.update_source().clone(),
         check_id: 0,
         check: Check::Idle,
     };
@@ -2956,6 +3087,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         update_timer: slint::Timer::default(),
         experiment_timer: slint::Timer::default(),
         popup_timer: slint::Timer::default(),
+        christmas_timer: slint::Timer::default(),
         experiment_shaders: Default::default(),
         experiments: RefCell::new(None),
         studio_data: Default::default(),
@@ -2967,7 +3099,26 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     shown.set_fluxer_url(s(FLUXER_URL));
     shown.set_settings(ModelRc::from(app.settings.clone()));
     shown.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
+    // December 25 puts on the Christmas theme once, also when it comes while the launcher is open.
+    app.christmas_check();
+    let me = Rc::downgrade(&app);
+    app.christmas_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(60), move || {
+        if let Some(app) = me.upgrade() {
+            app.christmas_check();
+        }
+    });
     app
+}
+
+/// Today's local date as year, month, day.
+pub fn local_date() -> (i32, u32, u32) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as libc::time_t);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r fills `tm` from a valid time.
+    unsafe { libc::localtime_r(&now, &mut tm) };
+    (tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32)
 }
 
 fn open_next(mut next: std::process::Command, exe: &Path) -> std::io::Result<()> {

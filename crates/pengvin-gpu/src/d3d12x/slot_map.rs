@@ -8,7 +8,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
 mod owed;
@@ -27,6 +27,8 @@ type Group = SmallVec<[u64; 2]>;
 const SLOT: u64 = 32;
 const EVERY: Duration = Duration::from_secs(5);
 const SHARDS: usize = 64;
+const MAX_FAST_WRITERS: usize = 256;
+const NONE_NODE: u32 = u32::MAX;
 const PEEK_SLOTS: usize = 2048;
 const ZEROED_PER_SHARD_CAP: usize = (1 << 20) / SHARDS;
 const LOOKUPS: usize = 4096;
@@ -48,13 +50,74 @@ static INDEXED: AtomicBool = AtomicBool::new(false);
 /// Epoch bumped with `SeqCst` at the start of every compact ring drain BEFORE reading shard counters; each write of ours stamps its 2 KiB block with it after `bump_view_gen`,
 /// so a block with no stamp `>= prev_epoch` is exact in the ring's CPU-cached `(dst, words)` and needs no PCIe WC readback.
 static DRAIN_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_APPLY_LOCK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+static ASYMMETRIC: LazyLock<bool> = LazyLock::new(pengvin_linux::sys::process_barrier);
+static FAST_WRITER_IDS: LazyLock<Mutex<FastWriterIds>> =
+    LazyLock::new(|| Mutex::new(FastWriterIds::new()));
 static TABLE_DRAIN: OnceLock<(fn(), fn() -> u64)> = OnceLock::new();
 static TABLE_COPY_BATCH: OnceLock<crate::TableCopyBatch> = OnceLock::new();
 static MAP: OnceLock<Box<SlotMap>> = OnceLock::new();
 static LOOKS: OnceLock<std::thread::Thread> = OnceLock::new();
 
+struct FastWriterIds {
+    next: usize,
+    free: Vec<usize>,
+}
+
+impl FastWriterIds {
+    fn new() -> Self {
+        Self {
+            next: 0,
+            free: Vec::new(),
+        }
+    }
+
+    fn claim(&mut self) -> Option<usize> {
+        if let Some(id) = self.free.pop() {
+            return Some(id);
+        }
+        if self.next < MAX_FAST_WRITERS {
+            let id = self.next;
+            self.next += 1;
+            return Some(id);
+        }
+        None
+    }
+
+    fn release(&mut self, id: usize) {
+        self.free.push(id);
+    }
+}
+
+struct FastWriterClaim(Option<usize>);
+
+impl Drop for FastWriterClaim {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            FAST_WRITER_IDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(id);
+        }
+    }
+}
+
 thread_local! {
     static DRAIN_SCRATCH: RefCell<DrainScratch> = RefCell::new(DrainScratch::default());
+    static FAST_WRITER_ID: FastWriterClaim = FastWriterClaim(
+        FAST_WRITER_IDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim()
+    );
+}
+
+fn fast_writer_id() -> Option<usize> {
+    FAST_WRITER_ID.try_with(|claim| claim.0).ok().flatten()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,7 +226,11 @@ struct Slot {
     image: u64,
     first: u32,
     outside: bool,
+    has_view: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<Slot>() == 24);
+const _: () = assert!(std::mem::size_of::<Option<Slot>>() == 24);
 
 impl Slot {
     fn new(va: u64, image: u64, first: u32) -> Self {
@@ -172,6 +239,7 @@ impl Slot {
             image,
             first,
             outside: false,
+            has_view: false,
         }
     }
 
@@ -180,6 +248,14 @@ impl Slot {
             outside: !in_heap,
             ..self
         }
+    }
+
+    fn with_view(self, has_view: bool) -> Self {
+        Self { has_view, ..self }
+    }
+
+    fn same_fields(self) -> (u64, u64, u32, bool) {
+        (self.va, self.image, self.first, self.outside)
     }
 
     fn key(self) -> (u64, u32, bool) {
@@ -253,6 +329,7 @@ pub(crate) fn set_table_copy_hold(hold: crate::TableCopyHold, batch: crate::Tabl
 }
 
 pub(crate) fn with_rewrite_batch(mut rewrite: impl FnMut()) {
+    let _gate = map().enter_rewrite_batch();
     match TABLE_COPY_BATCH.get() {
         Some(batch) => batch(&mut rewrite),
         None => rewrite(),
@@ -416,8 +493,38 @@ impl Written {
     }
 }
 
-type SlotBlock = [Option<Slot>; 64];
-type SlotBlocks = Vec<Box<SlotBlock>>;
+#[derive(Clone, Copy)]
+struct SlotEntry {
+    slot: Option<Slot>,
+    prev: u32,
+    next: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SlotEntry>() == 32);
+
+impl SlotEntry {
+    const EMPTY: Self = Self {
+        slot: None,
+        prev: NONE_NODE,
+        next: NONE_NODE,
+    };
+}
+
+struct SlotRow {
+    blk: u64,
+    entries: [SlotEntry; 64],
+}
+
+impl SlotRow {
+    fn new(blk: u64) -> Box<Self> {
+        Box::new(Self {
+            blk,
+            entries: [SlotEntry::EMPTY; 64],
+        })
+    }
+}
+
+type SlotBlocks = Vec<Box<SlotRow>>;
 
 #[derive(Default)]
 #[repr(align(64))]
@@ -440,26 +547,39 @@ impl IndexBlock {
         self.named.load(Ordering::Acquire)
     }
 
-    fn get(&self, rows: &[Box<SlotBlock>], i: usize) -> Option<Slot> {
-        rows[*self.row.get()?][i]
+    fn get(&self, rows: &[Box<SlotRow>], i: usize) -> Option<Slot> {
+        rows[*self.row.get()?].entries[i].slot
     }
 
-    fn put(&self, rows: &mut SlotBlocks, i: usize, now: Option<Slot>) -> Option<Slot> {
+    fn put(
+        &self,
+        rows: &mut SlotBlocks,
+        blk: u64,
+        i: usize,
+        now: Option<Slot>,
+    ) -> (Option<Slot>, Option<u32>) {
         let row = match self.row.get() {
             Some(&row) => row,
             None => {
-                now?;
+                if now.is_none() {
+                    return (None, None);
+                }
                 *self.row.get_or_init(|| {
-                    rows.push(Box::new([None; 64]));
+                    rows.push(SlotRow::new(blk));
                     rows.len() - 1
                 })
             }
         };
-        let old = std::mem::replace(&mut rows[row][i], now);
+        let old = std::mem::replace(&mut rows[row].entries[i].slot, now);
         if old.is_some() != now.is_some() {
-            self.named.store(self.named() ^ (1 << i), Ordering::Release);
+            let ord = if now.is_some() {
+                Ordering::SeqCst
+            } else {
+                Ordering::Release
+            };
+            self.named.store(self.named() ^ (1 << i), ord);
         }
-        old
+        (old, Some(((row as u32) << 6) | (i as u32)))
     }
 
     fn mark(&self, ep: u64, bits: u64) {
@@ -541,59 +661,6 @@ impl HolderShards {
     }
 }
 
-enum Holders {
-    Few(SmallVec<[u64; 4]>),
-    Many(FastSet<u64>),
-}
-
-impl Holders {
-    fn add(&mut self, at: u64) {
-        if let Self::Few(few) = self {
-            if few.len() < 16 {
-                few.push(at);
-                return;
-            }
-            let many = few.iter().copied().collect();
-            *self = Self::Many(many);
-        }
-        if let Self::Many(many) = self {
-            many.insert(at);
-        }
-    }
-
-    fn remove(&mut self, at: u64) -> bool {
-        match self {
-            Self::Few(few) => {
-                if let Some(i) = few.iter().position(|&held| held == at) {
-                    few.swap_remove(i);
-                }
-                few.is_empty()
-            }
-            Self::Many(many) => {
-                many.remove(&at);
-                many.is_empty()
-            }
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
-        let (few, many) = match self {
-            Self::Few(few) => (few.as_slice(), None),
-            Self::Many(many) => (&[][..], Some(many)),
-        };
-        few.iter()
-            .copied()
-            .chain(many.into_iter().flatten().copied())
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Few(few) => few.len(),
-            Self::Many(many) => many.len(),
-        }
-    }
-}
-
 #[derive(Default, Clone, Copy)]
 struct ShardStats {
     view_writes: u64,
@@ -631,8 +698,16 @@ type Counts = Changes<SmallVec<[Slot; 16]>>;
 impl<T: Extend<Slot>> Changes<T> {
     fn changed(&mut self, old: Option<Slot>, now: Option<Slot>) {
         if old.map(Slot::key) != now.map(Slot::key) {
-            self.incs.extend(now);
-            self.decs.extend(old);
+            if let Some(n) = now
+                && n.image & HANDLE_IMAGE == 0
+            {
+                self.incs.extend(std::iter::once(n));
+            }
+            if let Some(o) = old
+                && o.image & HANDLE_IMAGE == 0
+            {
+                self.decs.extend(std::iter::once(o));
+            }
         }
     }
 }
@@ -653,8 +728,10 @@ struct SlotShard {
     written_all: u64,
     unknown: FastSet<u64>,
     unknown_count: Arc<AtomicUsize>,
-    holders: FastMap<u64, Holders>,
+    holders: FastMap<u64, u32>,
+    loose_holders: FastMap<u64, SmallVec<[u64; 2]>>,
     views: HashMap<u64, VkImageView, BuildHasherDefault<FastHasher<5>>>,
+    view_count: Arc<AtomicUsize>,
     held: FastMap<usize, u32>,
     holder_shards: Arc<HolderShards>,
     bit: u64,
@@ -666,6 +743,7 @@ impl SlotShard {
         index: Arc<BlockIndex>,
         holder_shards: Arc<HolderShards>,
         unknown_count: Arc<AtomicUsize>,
+        view_count: Arc<AtomicUsize>,
         shard: usize,
     ) -> Self {
         Self {
@@ -679,7 +757,9 @@ impl SlotShard {
             unknown: FastSet::default(),
             unknown_count,
             holders: FastMap::default(),
+            loose_holders: FastMap::default(),
             views: HashMap::default(),
+            view_count,
             held: FastMap::default(),
             holder_shards,
             bit: 1 << shard,
@@ -714,32 +794,93 @@ impl SlotShard {
     }
 
     fn holders_of(&self, id: u64) -> SmallVec<[u64; 4]> {
-        self.holders
-            .get(&id)
-            .map_or_else(SmallVec::new, |holders| holders.iter().collect())
+        let mut out = SmallVec::new();
+        if let Some(&head) = self.holders.get(&id) {
+            let mut cur = head;
+            while cur != NONE_NODE {
+                let row = &self.rows[(cur >> 6) as usize];
+                let i = (cur & 63) as usize;
+                out.push((row.blk << 11) + ((i as u64) << 5));
+                cur = row.entries[i].next;
+            }
+        }
+        if !self.loose_holders.is_empty()
+            && let Some(loose) = self.loose_holders.get(&id)
+        {
+            out.extend_from_slice(loose);
+        }
+        out
+    }
+
+    #[inline]
+    fn with_tracked_view(
+        old: Option<Slot>,
+        now: Option<Slot>,
+        view: Option<VkImageView>,
+    ) -> Option<Slot> {
+        let n = now?;
+        let has_view = if n.image & HANDLE_IMAGE == 0 {
+            false
+        } else if let Some(v) = view {
+            v != 0
+        } else if old.is_some_and(|o| o.image == n.image) {
+            old.is_some_and(|o| o.has_view)
+        } else {
+            false
+        };
+        Some(n.with_view(has_view))
     }
 
     fn set(&mut self, at: u64, now: Option<Slot>, view: Option<VkImageView>) -> Option<Slot> {
-        let old = if !keyed(at) {
-            match now {
-                Some(slot) => self.loose.insert(at, slot),
-                None => self.loose.remove(&at),
+        let (old, stored, node) = if !keyed(at) {
+            let old = self.loose.get(&at).copied();
+            let stored = Self::with_tracked_view(old, now, view);
+            if old != stored {
+                match stored {
+                    Some(slot) => {
+                        self.loose.insert(at, slot);
+                    }
+                    None => {
+                        self.loose.remove(&at);
+                    }
+                }
             }
+            (old, stored, None)
         } else if now.is_some() {
-            self.index
-                .block_made(slot_block(at))
-                .put(&mut self.rows, slot_index(at), now)
+            let blk = slot_block(at);
+            let block = self.index.block_made(blk);
+            let i = slot_index(at);
+            let old = block.get(&self.rows, i);
+            let stored = Self::with_tracked_view(old, now, view);
+            let node = if old != stored {
+                block.put(&mut self.rows, blk, i, stored).1
+            } else {
+                block.row.get().map(|&r| ((r as u32) << 6) | (i as u32))
+            };
+            (old, stored, node)
         } else {
-            self.index
-                .block(slot_block(at))
-                .and_then(|block| block.put(&mut self.rows, slot_index(at), None))
+            let blk = slot_block(at);
+            let (old, node) = self
+                .index
+                .block(blk)
+                .map_or((None, None), |block| {
+                    block.put(&mut self.rows, blk, slot_index(at), None)
+                });
+            (old, None, node)
         };
-        self.track(at, old, now, view);
+        self.track(at, node, old, stored, view);
         old
     }
 
     #[inline]
-    fn track(&mut self, at: u64, old: Option<Slot>, now: Option<Slot>, view: Option<VkImageView>) {
+    fn track(
+        &mut self,
+        at: u64,
+        node: Option<u32>,
+        old: Option<Slot>,
+        now: Option<Slot>,
+        view: Option<VkImageView>,
+    ) {
         if old == now && view.is_none() {
             return;
         }
@@ -752,20 +893,33 @@ impl SlotShard {
         );
         if was != is {
             if was & HANDLE_IMAGE != 0 {
-                self.views.remove(&at);
-                self.unhold(was, at);
+                if old.is_some_and(|slot| slot.has_view) && self.views.remove(&at).is_some() {
+                    self.view_count.fetch_sub(1, Ordering::Release);
+                }
+                match node {
+                    Some(node) => self.unhold_node(was, node),
+                    None => self.unhold_loose(was, at),
+                }
             }
             if is & HANDLE_IMAGE != 0 {
-                self.hold(is, at);
+                match node {
+                    Some(node) => self.hold_node(is, node),
+                    None => self.hold_loose(is, at),
+                }
             }
         }
         if is & HANDLE_IMAGE != 0
             && let Some(view) = view
         {
             if view == 0 {
-                self.views.remove(&at);
-            } else {
-                self.views.insert(at, view);
+                if was == is
+                    && old.is_some_and(|slot| slot.has_view)
+                    && self.views.remove(&at).is_some()
+                {
+                    self.view_count.fetch_sub(1, Ordering::Release);
+                }
+            } else if self.views.insert(at, view).is_none() {
+                self.view_count.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -783,12 +937,7 @@ impl SlotShard {
         old
     }
 
-    fn hold(&mut self, handle: u64, at: u64) {
-        if let Some(holders) = self.holders.get_mut(&handle) {
-            holders.add(at);
-            return;
-        }
-        self.holders.insert(handle, Holders::Few(smallvec![at]));
+    fn mark_held_gained(&mut self, handle: u64) {
         let index = handles::index_of(handle);
         let held = self.held.entry(index).or_default();
         *held += 1;
@@ -797,14 +946,7 @@ impl SlotShard {
         }
     }
 
-    fn unhold(&mut self, handle: u64, at: u64) {
-        let Some(holders) = self.holders.get_mut(&handle) else {
-            return;
-        };
-        if !holders.remove(at) {
-            return;
-        }
-        self.holders.remove(&handle);
+    fn mark_held_lost(&mut self, handle: u64) {
         let index = handles::index_of(handle);
         let Some(held) = self.held.get_mut(&index) else {
             return;
@@ -813,6 +955,81 @@ impl SlotShard {
         if *held == 0 {
             self.held.remove(&index);
             self.holder_shards.lost(index, self.bit);
+        }
+    }
+
+    #[inline]
+    fn hold_node(&mut self, handle: u64, node: u32) {
+        let prev_head = match self.holders.entry(handle) {
+            Entry::Occupied(mut e) => {
+                let old = *e.get();
+                *e.get_mut() = node;
+                old
+            }
+            Entry::Vacant(e) => {
+                e.insert(node);
+                if self.loose_holders.is_empty() || !self.loose_holders.contains_key(&handle) {
+                    self.mark_held_gained(handle);
+                }
+                NONE_NODE
+            }
+        };
+        let entry = &mut self.rows[(node >> 6) as usize].entries[(node & 63) as usize];
+        entry.prev = NONE_NODE;
+        entry.next = prev_head;
+        if prev_head != NONE_NODE {
+            self.rows[(prev_head >> 6) as usize].entries[(prev_head & 63) as usize].prev = node;
+        }
+    }
+
+    #[inline]
+    fn unhold_node(&mut self, handle: u64, node: u32) {
+        let entry = &mut self.rows[(node >> 6) as usize].entries[(node & 63) as usize];
+        let (prev, next) = (entry.prev, entry.next);
+        entry.prev = NONE_NODE;
+        entry.next = NONE_NODE;
+        if prev != NONE_NODE {
+            self.rows[(prev >> 6) as usize].entries[(prev & 63) as usize].next = next;
+        } else if next != NONE_NODE {
+            if let Some(head) = self.holders.get_mut(&handle) {
+                *head = next;
+            }
+        } else if self.holders.remove(&handle).is_some()
+            && (self.loose_holders.is_empty() || !self.loose_holders.contains_key(&handle))
+        {
+            self.mark_held_lost(handle);
+        }
+        if next != NONE_NODE {
+            self.rows[(next >> 6) as usize].entries[(next & 63) as usize].prev = prev;
+        }
+    }
+
+    #[cold]
+    fn hold_loose(&mut self, handle: u64, at: u64) {
+        if let Some(list) = self.loose_holders.get_mut(&handle) {
+            list.push(at);
+            return;
+        }
+        self.loose_holders.insert(handle, smallvec![at]);
+        if !self.holders.contains_key(&handle) {
+            self.mark_held_gained(handle);
+        }
+    }
+
+    #[cold]
+    fn unhold_loose(&mut self, handle: u64, at: u64) {
+        let Some(list) = self.loose_holders.get_mut(&handle) else {
+            return;
+        };
+        if let Some(i) = list.iter().position(|&held| held == at) {
+            list.swap_remove(i);
+        }
+        if !list.is_empty() {
+            return;
+        }
+        self.loose_holders.remove(&handle);
+        if !self.holders.contains_key(&handle) {
+            self.mark_held_lost(handle);
         }
     }
 
@@ -1174,11 +1391,34 @@ impl ResolveCache {
     }
 }
 
+#[derive(Default)]
+struct SlotPool {
+    blocks: Vec<[Slot; 64]>,
+    used: usize,
+}
+
+impl SlotPool {
+    fn reset(&mut self) {
+        self.used = 0;
+    }
+
+    #[inline]
+    fn alloc(&mut self) -> u32 {
+        let idx = self.used;
+        self.used += 1;
+        if idx == self.blocks.len() {
+            self.blocks.push([Slot::default(); 64]);
+        }
+        idx as u32
+    }
+}
+
 struct BlockWrites {
     blk: u64,
     seen: u64,
+    images: u64,
     retry: u64,
-    slots: SlotBlock,
+    pool_idx: u32,
 }
 
 impl BlockWrites {
@@ -1186,19 +1426,39 @@ impl BlockWrites {
         Self {
             blk,
             seen: 0,
+            images: 0,
             retry: 0,
-            slots: [None; 64],
+            pool_idx: u32::MAX,
         }
     }
 
-    fn record(&mut self, at: u64, slot: Option<Slot>) {
+    #[inline]
+    fn record(&mut self, at: u64, slot: Option<Slot>, pool: &mut SlotPool) {
         let bit = slot_bit(at);
-        let dst = &mut self.slots[slot_index(at)];
+        let idx = slot_index(at);
         if self.seen & bit == 0 {
             self.seen |= bit;
-            *dst = slot;
-        } else if *dst != slot {
-            self.retry |= bit;
+            if let Some(slot) = slot {
+                if self.pool_idx == u32::MAX {
+                    self.pool_idx = pool.alloc();
+                }
+                pool.blocks[self.pool_idx as usize][idx] = slot;
+                self.images |= bit;
+            }
+        } else {
+            let was_image = self.images & bit != 0;
+            match slot {
+                None => {
+                    if was_image {
+                        self.retry |= bit;
+                    }
+                }
+                Some(slot) => {
+                    if !was_image || pool.blocks[self.pool_idx as usize][idx] != slot {
+                        self.retry |= bit;
+                    }
+                }
+            }
         }
     }
 }
@@ -1257,18 +1517,115 @@ impl Buckets<Slot> {
 struct DrainScratch {
     changes: Changes<Buckets<Slot>>,
     blocks: Buckets<BlockWrites>,
+    slot_pool: SlotPool,
     block_index: FastMap<u64, usize>,
     again: Vec<u64>,
     reader: Reader,
     cache: ResolveCache,
 }
 
+const FAST_SPILL_CAP: usize = 256;
+const FAST_SPILL_MASK: usize = FAST_SPILL_CAP - 1;
+
 #[repr(align(128))]
 struct Padded<T>(T);
 
+#[repr(align(128))]
+struct FastSlot {
+    /// `slot_block(from) + 1` while a lock-free non-image write is in flight, else `0`.
+    active: AtomicU64,
+    /// Monotonic count of fast writes by this thread; updated without `LOCK` and paired with
+    /// `process_barrier()` in `reread`.
+    view_gen: AtomicU64,
+    /// Telemetry counters updated without `LOCK` by the owning thread only.
+    fast_view_writes: AtomicU64,
+    fast_copy_slots: AtomicU64,
+    /// SPSC spill ring: owning thread advances `spill_tail` with `Release`; `drain_fast_spills`
+    /// advances `spill_head` under `spill_drain`.
+    spill_tail: AtomicUsize,
+    spill_head: AtomicUsize,
+    spill_ring: OnceLock<Box<[(AtomicU64, AtomicU64); FAST_SPILL_CAP]>>,
+}
+
+impl FastSlot {
+    fn new() -> Self {
+        Self {
+            active: AtomicU64::new(0),
+            view_gen: AtomicU64::new(0),
+            fast_view_writes: AtomicU64::new(0),
+            fast_copy_slots: AtomicU64::new(0),
+            spill_tail: AtomicUsize::new(0),
+            spill_head: AtomicUsize::new(0),
+            spill_ring: OnceLock::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn record_spill(&self, blk: u64, mask: u64, block: &IndexBlock) {
+        let ring = self.spill_ring.get_or_init(|| {
+            Box::new(std::array::from_fn(|_| {
+                (AtomicU64::new(0), AtomicU64::new(0))
+            }))
+        });
+        let tail = self.spill_tail.load(Ordering::Relaxed);
+        let head = self.spill_head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) < FAST_SPILL_CAP {
+            let entry = &ring[tail & FAST_SPILL_MASK];
+            entry.0.store(blk, Ordering::Relaxed);
+            entry.1.store(mask, Ordering::Relaxed);
+            self.spill_tail.store(tail.wrapping_add(1), Ordering::Release);
+        } else {
+            block.spill.fetch_or(mask, Ordering::SeqCst);
+        }
+    }
+}
+
 struct ShardCell {
     view_gen: AtomicU64,
-    inner: Mutex<SlotShard>,
+    view_count: Arc<AtomicUsize>,
+    inner: Padded<Mutex<SlotShard>>,
+}
+
+#[derive(Default)]
+struct FastGateState {
+    batches: usize,
+    active: usize,
+}
+
+struct RewriteBatchGuard<'a> {
+    map: &'a SlotMap,
+}
+
+impl Drop for RewriteBatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .map
+            .fast_gate_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.batches -= 1;
+        if state.batches == 0 && state.active == 0 && self.map.fast_gate.load(Ordering::Relaxed) {
+            self.map.fast_gate.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct FastRewriteGuard<'a> {
+    map: &'a SlotMap,
+}
+
+impl Drop for FastRewriteGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .map
+            .fast_gate_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.active -= 1;
+        if state.batches == 0 && state.active == 0 && self.map.fast_gate.load(Ordering::Relaxed) {
+            self.map.fast_gate.store(false, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1285,6 +1642,11 @@ struct Tallies {
 struct SlotMap {
     region_shift: u32,
     table_copy_hold: OnceLock<crate::TableCopyHold>,
+    fast_gate: AtomicBool,
+    fast_gate_state: Mutex<FastGateState>,
+    spill_drain: Mutex<()>,
+    fast_writers_hi: AtomicUsize,
+    fast_slots: Box<[FastSlot; MAX_FAST_WRITERS]>,
     meta: Mutex<Meta>,
     slots: Box<[Padded<ShardCell>; SHARDS]>,
     handles: Box<[Padded<RwLock<FastMap<u64, u64>>>; SHARDS]>,
@@ -1317,7 +1679,8 @@ impl SlotMap {
     }
 
     fn for_device(generation: Option<pengvin_shader::HostGfx>, enabled: bool) -> Box<Self> {
-        let spread = enabled && generation == Some(pengvin_shader::HostGfx::Gfx10_1);
+        let spread = generation == Some(pengvin_shader::HostGfx::Gfx10_3)
+            || (enabled && generation == Some(pengvin_shader::HostGfx::Gfx10_1));
         let blocks = Arc::new(BlockIndex::new());
         let holder_shards = Arc::new(HolderShards::new());
         let unknown = Arc::new(AtomicUsize::new(0));
@@ -1325,16 +1688,24 @@ impl SlotMap {
         Box::new(Self {
             region_shift: if spread { 12 } else { 15 },
             table_copy_hold: OnceLock::new(),
+            fast_gate: AtomicBool::new(false),
+            fast_gate_state: Mutex::new(FastGateState::default()),
+            spill_drain: Mutex::new(()),
+            fast_writers_hi: AtomicUsize::new(0),
+            fast_slots: Box::new(std::array::from_fn(|_| FastSlot::new())),
             meta: Mutex::new(Meta::default()),
             slots: Box::new(std::array::from_fn(|shard| {
+                let view_count = Arc::new(AtomicUsize::new(0));
                 Padded(ShardCell {
                     view_gen: AtomicU64::new(0),
-                    inner: Mutex::new(SlotShard::new(
+                    view_count: Arc::clone(&view_count),
+                    inner: Padded(Mutex::new(SlotShard::new(
                         Arc::clone(&blocks),
                         Arc::clone(&holder_shards),
                         Arc::clone(&unknown),
+                        view_count,
                         shard,
-                    )),
+                    ))),
                 })
             })),
             handles: Box::new(std::array::from_fn(|_| Padded(RwLock::default()))),
@@ -1370,6 +1741,7 @@ impl SlotMap {
         self.slots[shard]
             .0
             .inner
+            .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
@@ -1382,11 +1754,62 @@ impl SlotMap {
     }
 
     fn view_gen(&self, shard: usize) -> u64 {
-        self.slots[shard].0.view_gen.load(Ordering::Acquire)
+        let mut vgen = self.slots[shard].0.view_gen.load(Ordering::Acquire);
+        let hi = self
+            .fast_writers_hi
+            .load(Ordering::Acquire)
+            .min(MAX_FAST_WRITERS);
+        for slot in &self.fast_slots[..hi] {
+            vgen = vgen.wrapping_add(slot.view_gen.load(Ordering::Acquire));
+        }
+        vgen
     }
 
     fn bump_view_gen(&self, shard: usize) {
         self.slots[shard].0.view_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn drain_fast_spills(&self) {
+        let _guard = self.spill_drain.lock().unwrap_or_else(|e| e.into_inner());
+        let hi = self
+            .fast_writers_hi
+            .load(Ordering::Acquire)
+            .min(MAX_FAST_WRITERS);
+        for slot in &self.fast_slots[..hi] {
+            let Some(ring) = slot.spill_ring.get() else {
+                continue;
+            };
+            let mut head = slot.spill_head.load(Ordering::Relaxed);
+            let tail = slot.spill_tail.load(Ordering::Acquire);
+            if head == tail {
+                continue;
+            }
+            let mut cur_blk = u64::MAX;
+            let mut cur_mask = 0u64;
+            while head != tail {
+                let entry = &ring[head & FAST_SPILL_MASK];
+                let blk = entry.0.load(Ordering::Relaxed);
+                let mask = entry.1.load(Ordering::Relaxed);
+                head = head.wrapping_add(1);
+                if blk == cur_blk {
+                    cur_mask |= mask;
+                } else {
+                    if cur_mask != 0
+                        && let Some(block) = self.blocks.block(cur_blk)
+                    {
+                        block.spill.fetch_or(cur_mask, Ordering::Release);
+                    }
+                    cur_blk = blk;
+                    cur_mask = mask;
+                }
+            }
+            if cur_mask != 0
+                && let Some(block) = self.blocks.block(cur_blk)
+            {
+                block.spill.fetch_or(cur_mask, Ordering::Release);
+            }
+            slot.spill_head.store(head, Ordering::Release);
+        }
     }
 
     fn sure(&self) -> bool {
@@ -1440,14 +1863,139 @@ impl SlotMap {
         self.store_one(at, now, Write::Raw, store).is_some()
     }
 
+    fn enter_rewrite_batch(&self) -> RewriteBatchGuard<'_> {
+        let mut state = self.fast_gate_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.batches += 1;
+        RewriteBatchGuard { map: self }
+    }
+
+    fn close_fast_writers(&self, at: u64) -> FastRewriteGuard<'_> {
+        {
+            let mut state = self.fast_gate_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active += 1;
+            if *ASYMMETRIC && !self.fast_gate.load(Ordering::Relaxed) {
+                self.fast_gate.store(true, Ordering::Release);
+                let _ = pengvin_linux::sys::process_barrier();
+            }
+        }
+        self.wait_fast_writers(at);
+        FastRewriteGuard { map: self }
+    }
+
+    fn wait_fast_writers(&self, at: u64) {
+        let hi = self
+            .fast_writers_hi
+            .load(Ordering::Acquire)
+            .min(MAX_FAST_WRITERS);
+        let b0 = slot_block(at) + 1;
+        let b1 = slot_block(at + SLOT - 1) + 1;
+        for slot in &self.fast_slots[..hi] {
+            loop {
+                let v = slot.active.load(Ordering::Acquire);
+                if v == 0 || (v != b0 && v != b1) {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    #[cold]
+    fn reconcile_raced_non_image_range(&self, s: usize, from: u64, count: usize) {
+        let mut shard = self.lock_slot(s);
+        let to = from + count as u64 * SLOT;
+        let all = shard.covers(from, to);
+        let mut counts = Counts::default();
+        for j in 0..count {
+            let at = from + j as u64 * SLOT;
+            let now = peek_words(at)
+                .and_then(|words| resolve(&words))
+                .map(|slot| slot.placed(all || shard.in_heap(at)));
+            shard.put(at, now, None, &mut counts);
+        }
+        self.done(s, shard, from, to, &mut counts);
+    }
+
+    #[inline(always)]
+    fn try_store_non_image_range_fast<F: FnOnce()>(
+        &self,
+        from: u64,
+        count: usize,
+        is_copy: bool,
+        store: F,
+    ) -> Result<(), F> {
+        if !*ASYMMETRIC
+            || !keyed(from)
+            || self.unknown.load(Ordering::Acquire) != 0
+            || self.fast_gate.load(Ordering::Relaxed)
+        {
+            return Err(store);
+        }
+        let Some(tid) = fast_writer_id() else {
+            return Err(store);
+        };
+        let blk = slot_block(from);
+        let block = self.blocks.block_made(blk);
+        let mask = if count == 1 {
+            slot_bit(from)
+        } else {
+            span_bits(from, from + (count as u64 - 1) * SLOT)
+        };
+        if block.named.load(Ordering::Acquire) & mask != 0 {
+            return Err(store);
+        }
+        if tid + 1 > self.fast_writers_hi.load(Ordering::Relaxed) {
+            self.fast_writers_hi.fetch_max(tid + 1, Ordering::Release);
+        }
+        let my_slot = &self.fast_slots[tid];
+        my_slot.active.store(blk + 1, Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if self.fast_gate.load(Ordering::Relaxed) {
+            my_slot.active.store(0, Ordering::Release);
+            return Err(store);
+        }
+        store();
+        my_slot.record_spill(blk, mask, block);
+        let vgen = my_slot.view_gen.load(Ordering::Relaxed);
+        my_slot
+            .view_gen
+            .store(vgen.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let raced = block.named.load(Ordering::Relaxed) & mask != 0
+            || self.unknown.load(Ordering::Relaxed) != 0;
+        my_slot.active.store(0, Ordering::Release);
+        if pengvin_probe::ON {
+            let counter = if is_copy {
+                &my_slot.fast_copy_slots
+            } else {
+                &my_slot.fast_view_writes
+            };
+            counter.store(
+                counter.load(Ordering::Relaxed) + count as u64,
+                Ordering::Relaxed,
+            );
+        }
+        if raced {
+            self.reconcile_raced_non_image_range(self.slot_shard(from), from, count);
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     fn store_one(
         &self,
         at: u64,
         slot: Option<Slot>,
         write: Write,
-        store: impl FnOnce(),
+        mut store: impl FnOnce(),
     ) -> Option<bool> {
+        if slot.is_none() {
+            match self.try_store_non_image_range_fast(at, 1, matches!(write, Write::Copy(_)), store)
+            {
+                Ok(()) => return Some(false),
+                Err(fallback) => store = fallback,
+            }
+        }
         let s = self.slot_shard(at);
         let block = if slot.is_none() && keyed(at) {
             self.blocks.block(slot_block(at))
@@ -1487,7 +2035,7 @@ impl SlotMap {
                         counts.inc(n);
                     }
                 }
-                if old != now {
+                if old.map(Slot::same_fields) != now.map(Slot::same_fields) {
                     shard.set(at, now, None);
                 }
                 old
@@ -1495,6 +2043,7 @@ impl SlotMap {
             Write::View(view) | Write::Copy(view) => {
                 let old = shard.set(at, now, Some(view));
                 if let Some(n) = now
+                    && n.image & HANDLE_IMAGE == 0
                     && old.map(Slot::key) != Some(n.key())
                 {
                     self.lock_count(image_shard_index(n.image)).inc(n);
@@ -1515,6 +2064,7 @@ impl SlotMap {
         shard.sure_of(at);
         drop(shard);
         if let Some(o) = old
+            && o.image & HANDLE_IMAGE == 0
             && Some(o.key()) != now.map(Slot::key)
         {
             self.lock_count(image_shard_index(o.image))
@@ -1552,6 +2102,7 @@ impl SlotMap {
         if shard.get(at).is_none_or(|slot| slot.image != id) || shard.view(at) != old.view {
             return false;
         }
+        let _fast_guard = self.close_fast_writers(at);
         let mut replace = || {
             if peek_words(at)? != old.words {
                 return Some(false);
@@ -1625,7 +2176,11 @@ impl SlotMap {
         if slot.image & HANDLE_IMAGE == 0 {
             return Some((slot, 0));
         }
-        let shard = self.lock_slot(self.slot_shard(src));
+        let s = self.slot_shard(src);
+        if self.slots[s].0.view_count.load(Ordering::Acquire) == 0 {
+            return Some((slot, 0));
+        }
+        let shard = self.lock_slot(s);
         let held = shard.get(src).is_some_and(|held| held.image == slot.image);
         Some((slot, if held { shard.view(src) } else { 0 }))
     }
@@ -1675,10 +2230,21 @@ impl SlotMap {
                     .take_while(|&j| slot_block(dst + j as u64 * SLOT) == slot_block(from))
                     .count();
             let to = dst + end as u64 * SLOT;
+            let copies = &resolved[k..end];
+            let bytes = &moved[k * SLOT as usize..end * SLOT as usize];
+            if copies.iter().all(Option::is_none)
+                && self
+                    .try_store_non_image_range_fast(from, end - k, true, || unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), from as *mut u8, bytes.len());
+                    })
+                    .is_ok()
+            {
+                k = end;
+                continue;
+            }
             let s = self.slot_shard(from);
             let mut shard = self.lock_slot(s);
             let mut counts = Counts::default();
-            let copies = &resolved[k..end];
             let quiet = copies.iter().all(Option::is_none)
                 && shard.unknown.is_empty()
                 && keyed(from)
@@ -1791,7 +2357,9 @@ impl SlotMap {
                 {
                     return None;
                 }
-                if !read || self.view_gen(s) != before.wrapping_add(u64::from(own[s])) {
+                let mut check_gen = before.wrapping_add(u64::from(own[s]));
+                if !read || self.view_gen(s) != check_gen {
+                    check_gen = self.view_gen(s);
                     let mut local = [0u8; 2048 + SLOT as usize];
                     let bytes = &mut local[..(end - first) as usize];
                     if crate::d3d12x::crumbs::peek(first, bytes) {
@@ -1803,16 +2371,32 @@ impl SlotMap {
                         self.owed.span(first, end);
                         continue;
                     } else {
+                        let mut wrote_image = false;
                         for &at in ats {
                             if let Some(words) = peek_words(at) {
                                 let next =
                                     resolve(&words).map(|slot| slot.placed(shard.in_heap(at)));
+                                wrote_image |= next.is_some();
                                 shard.put(at, next, None, counts);
                             } else {
                                 shard.unreadable(at, counts);
                             }
                             if why == Why::Free {
                                 shard.mark_written(at);
+                            }
+                        }
+                        if wrote_image {
+                            if *ASYMMETRIC {
+                                let _ = pengvin_linux::sys::process_barrier();
+                            }
+                            if self.view_gen(s) != check_gen {
+                                for &at in ats {
+                                    if let Some(words) = peek_words(at) {
+                                        let next = resolve(&words)
+                                            .map(|slot| slot.placed(shard.in_heap(at)));
+                                        shard.put(at, next, None, counts);
+                                    }
+                                }
                             }
                         }
                         self.tally(&mut counts.incs, true);
@@ -1832,14 +2416,30 @@ impl SlotMap {
                     }
                 }
                 let all = shard.covers(first, end);
+                let mut wrote_image = false;
                 for (&at, &slot) in ats.iter().zip(now) {
                     let unknown = matches!(why, Why::Scan(_)) && shard.unknown.contains(&at);
                     let next = slot.map(|slot| slot.placed(all || shard.in_heap(at)));
+                    wrote_image |= next.is_some();
                     let old = shard.put(at, next, None, counts);
                     fixed += u64::from(old.map(|o| o.image) != next.map(|n| n.image));
                     if why == Why::Free || (matches!(why, Why::Scan(_)) && (old != next || unknown))
                     {
                         shard.mark_written(at);
+                    }
+                }
+                if wrote_image {
+                    if *ASYMMETRIC {
+                        let _ = pengvin_linux::sys::process_barrier();
+                    }
+                    if self.view_gen(s) != check_gen {
+                        for &at in ats {
+                            if let Some(words) = peek_words(at) {
+                                let next = resolve(&words)
+                                    .map(|slot| slot.placed(all || shard.in_heap(at)));
+                                shard.put(at, next, None, counts);
+                            }
+                        }
                     }
                 }
                 self.tally(&mut counts.incs, true);
@@ -1934,6 +2534,7 @@ impl SlotMap {
     ) {
         let DrainScratch {
             blocks,
+            slot_pool,
             block_index,
             again,
             changes,
@@ -1941,6 +2542,7 @@ impl SlotMap {
             ..
         } = scratch;
         block_index.clear();
+        slot_pool.reset();
         cache.sync();
         let indexed = heaps_hold_indexed();
         for batch in copies.chunk_by(|a, b| slot_block(a.0) == slot_block(b.0)) {
@@ -1952,7 +2554,7 @@ impl SlotMap {
             let writes = &mut blocks.shards[s][index];
             for (at, words) in batch {
                 if keyed(*at) {
-                    writes.record(*at, cache.lookup(words, || indexed));
+                    writes.record(*at, cache.lookup(words, || indexed), slot_pool);
                 } else {
                     again.push(*at);
                 }
@@ -1966,34 +2568,110 @@ impl SlotMap {
                 _ => again.push(dst),
             }
         }
+        self.drain_fast_spills();
+        let unknown_empty = self.unknown.load(Ordering::Acquire) == 0;
+        let mut active_blocks: SmallVec<[(usize, Option<&IndexBlock>); 16]> = SmallVec::new();
+        let mut newly_named_blocks: SmallVec<[(u64, u64); 32]> = SmallVec::new();
         for s in bits(std::mem::take(&mut blocks.used)) {
             let list = &mut blocks.shards[s];
-            for run in list.chunks(4) {
+            active_blocks.clear();
+            for (idx, writes) in list.iter().enumerate() {
+                let block = self.blocks.block(writes.blk);
+                if unknown_empty
+                    && writes.images == 0
+                    && writes.retry == 0
+                    && block.map_or(0, IndexBlock::named) & writes.seen == 0
+                {
+                    continue;
+                }
+                active_blocks.push((idx, block));
+            }
+            for run in active_blocks.chunks(8) {
+                #[cfg(test)]
+                BEFORE_APPLY_LOCK.with(|hook| {
+                    if let Some(f) = hook.borrow_mut().as_mut() {
+                        f();
+                    }
+                });
                 let mut shard = self.lock_slot(s);
                 let mut changed = false;
-                for writes in run {
+                let shard_known = shard.unknown.is_empty();
+                for &(idx, block) in run {
+                    let writes = &list[idx];
+                    let block = block.or_else(|| self.blocks.block(writes.blk));
                     let base = writes.blk << 11;
-                    let block = self.blocks.block(writes.blk);
                     let redo = writes.retry | (writes.seen & shard.raced(block, prev_epoch));
-                    again.extend(bits(redo).map(|i| base + i as u64 * SLOT));
+                    if redo != 0 {
+                        again.extend(bits(redo).map(|i| base + i as u64 * SLOT));
+                    }
                     let apply = writes.seen & !redo;
-                    if apply == 0 {
+                    let named = block.map_or(0, IndexBlock::named);
+                    let active =
+                        apply & (writes.images | named | if shard_known { 0 } else { u64::MAX });
+                    if active == 0 {
                         continue;
                     }
+                    let writes_images = writes.images & active;
                     let all = shard.covers(
-                        base + u64::from(apply.trailing_zeros()) * SLOT,
-                        base + u64::from(64 - apply.leading_zeros()) * SLOT,
+                        base + u64::from(active.trailing_zeros()) * SLOT,
+                        base + u64::from(64 - active.leading_zeros()) * SLOT,
                     );
-                    let named = block.map_or(0, IndexBlock::named);
-                    for i in bits(apply) {
-                        let slot = writes.slots[i];
-                        if slot.is_none() && named & (1 << i) == 0 && shard.unknown.is_empty() {
+                    let (block_ref, row) = if writes_images != 0 {
+                        let b = block.unwrap_or_else(|| self.blocks.block_made(writes.blk));
+                        let r = *b.row.get_or_init(|| {
+                            shard.rows.push(SlotRow::new(writes.blk));
+                            shard.rows.len() - 1
+                        });
+                        (b, r)
+                    } else if let Some(b) = block
+                        && let Some(&r) = b.row.get()
+                    {
+                        (b, r)
+                    } else {
+                        for i in bits(active) {
+                            shard.sure_of(base + i as u64 * SLOT);
+                        }
+                        continue;
+                    };
+                    let pool_slots = (writes.pool_idx != u32::MAX)
+                        .then(|| &slot_pool.blocks[writes.pool_idx as usize]);
+                    let mut new_named = named;
+                    let mut newly_named = 0u64;
+                    let node_base = (row as u32) << 6;
+                    for i in bits(active) {
+                        let at = base + i as u64 * SLOT;
+                        if !shard_known {
+                            shard.sure_of(at);
+                        }
+                        let bit = 1u64 << i;
+                        let now = if writes.images & bit != 0 {
+                            Some(pool_slots.unwrap()[i].placed(all || shard.in_heap(at)))
+                        } else {
+                            None
+                        };
+                        let old = shard.rows[row].entries[i].slot;
+                        if old.map(Slot::same_fields) == now.map(Slot::same_fields) {
                             continue;
                         }
-                        let at = base + i as u64 * SLOT;
-                        let now = slot.map(|slot| slot.placed(all || shard.in_heap(at)));
-                        shard.put(at, now, None, changes);
+                        let stored = SlotShard::with_tracked_view(old, now, None);
+                        shard.rows[row].entries[i].slot = stored;
+                        if stored.is_some() {
+                            if new_named & bit == 0 {
+                                newly_named |= bit;
+                            }
+                            new_named |= bit;
+                        } else {
+                            new_named &= !bit;
+                        }
+                        shard.track(at, Some(node_base | (i as u32)), old, stored, None);
+                        changes.changed(old, stored);
                         changed = true;
+                    }
+                    if new_named != named {
+                        block_ref.named.store(new_named, Ordering::Release);
+                    }
+                    if newly_named != 0 {
+                        newly_named_blocks.push((writes.blk, newly_named));
                     }
                 }
                 changes.incs.flush(self, true);
@@ -2002,6 +2680,21 @@ impl SlotMap {
                 }
             }
             list.clear();
+        }
+        if !newly_named_blocks.is_empty() {
+            if *ASYMMETRIC {
+                let _ = pengvin_linux::sys::process_barrier();
+            }
+            self.drain_fast_spills();
+            for &(blk, newly_named) in &newly_named_blocks {
+                if let Some(block) = self.blocks.block(blk) {
+                    let late = block.spill.load(Ordering::Acquire) & newly_named;
+                    if late != 0 {
+                        let base = blk << 11;
+                        again.extend(bits(late).map(|i| base + i as u64 * SLOT));
+                    }
+                }
+            }
         }
     }
 
@@ -2504,6 +3197,14 @@ impl SlotMap {
             records += shard.records;
             outside += shard.outside;
         }
+        let hi = self
+            .fast_writers_hi
+            .load(Ordering::Acquire)
+            .min(MAX_FAST_WRITERS);
+        for slot in &self.fast_slots[..hi] {
+            stats.view_writes += slot.fast_view_writes.load(Ordering::Relaxed);
+            stats.copy_slots += slot.fast_copy_slots.load(Ordering::Relaxed);
+        }
         (stats, records - outside, outside)
     }
 
@@ -2513,7 +3214,15 @@ impl SlotMap {
         for s in 0..SHARDS {
             let shard = self.lock_slot(s);
             ids.extend(shard.holders.keys().copied());
-            slots += shard.holders.values().map(Holders::len).sum::<usize>();
+            ids.extend(shard.loose_holders.keys().copied());
+            for &head in shard.holders.values() {
+                let mut cur = head;
+                while cur != NONE_NODE {
+                    slots += 1;
+                    cur = shard.rows[(cur >> 6) as usize].entries[(cur & 63) as usize].next;
+                }
+            }
+            slots += shard.loose_holders.values().map(SmallVec::len).sum::<usize>();
         }
         (ids.len(), slots)
     }

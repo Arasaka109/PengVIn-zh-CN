@@ -230,9 +230,7 @@ impl HandleViews {
     ) {
         let native = self.card.native();
         let batch = native.is_some() && updates.len() > 1;
-        if batch {
-            slot_map::drain_tables();
-        }
+        let mut drained = false;
         let mut ends = Vec::new();
         for (handle, next) in updates {
             let mut handles = self.locked(handle);
@@ -290,7 +288,10 @@ impl HandleViews {
             if let Some(native) = native {
                 let live = handles.get(&handle);
                 if !change.old.is_empty() {
-                    if !batch { slot_map::drain_tables(); }
+                    if !batch || !drained {
+                        slot_map::drain_tables();
+                        drained = true;
+                    }
                     repointed = native.apply(handle, &change.old, live);
                 }
                 if batch && (!change.old.is_empty() || native.has_pins()) {

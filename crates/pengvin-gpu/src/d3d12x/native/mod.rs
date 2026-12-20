@@ -422,7 +422,7 @@ impl Module {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use pengvin_shader::spirv::{HashedPixelReads, MeshTopology};
 
     use super::*;
@@ -592,6 +592,66 @@ mod tests {
         }
     }
 
+    pub(in crate::d3d12x) fn nvidia_vehicle_opts(vgprs: u16) -> ShaderOptions {
+        ShaderOptions {
+            stage: ShaderStage::Mesh,
+            vgprs,
+            target: crate::vk::host::nvidia_target(),
+            float_mode: 0xc0,
+            user_sgpr_count: 17,
+            lds_bytes: 512,
+            workgroup_size: [128, 1, 1],
+            ngg_es_verts: 128,
+            mesh_max_vertices: 128,
+            mesh_max_primitives: 128,
+            vs_pos_format: 4,
+            vs_out_config: 14,
+            ps_in_control: 8,
+            ps_input_cntl: vec![0, 1, 2, 3, 0x404, 0x0308_0005, 0x0308_0006, 0x0308_0007],
+            pixel_reads: HashedPixelReads(Some([0x3f1f, 0x3f0f, 0x1f07, 0x0f07])),
+            ..ShaderOptions::default()
+        }
+    }
+
+    pub(in crate::d3d12x) fn select_vehicle(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
+        // Keep the registry and ABI checks, skipping the title program digests.
+        static VEHICLES: LazyLock<Vec<Shader>> = LazyLock::new(|| {
+            SHADERS
+                .iter()
+                .filter_map(|s| Some(Shader {
+                    matches: match s.name {
+                        "vehicle_nvidia" => |_, opts| vehicle::matches_abi(opts, 72),
+                        "vehicle_skin4_nvidia" => |_, opts| vehicle::matches_abi(opts, 80),
+                        "vehicle_nodeform_nvidia" => |_, opts| vehicle_nodeform_gfx103::matches_abi(opts),
+                        _ => return None,
+                    },
+                    ..*s
+                }))
+                .collect()
+        });
+        select_in(&VEHICLES, code, opts)
+    }
+
+    #[test]
+    fn nvidia_vehicle_meshes_select_their_rebased_modules() {
+        let mut nodeform = nvidia_vehicle_opts(72);
+        nodeform.vs_out_config = 16;
+        nodeform.ps_in_control = 9;
+        nodeform.ps_input_cntl.push(0x0308_0008);
+        nodeform.pixel_reads = HashedPixelReads(Some([0x1fe1f, 0x1fe0f, 0x1fe07, 0x7e07]));
+        let vehicle: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vehicle_nvidia.rebased.spv"));
+        let skin4 = include_bytes!(concat!(env!("OUT_DIR"), "/vehicle_skin4_nvidia.rebased.spv"));
+        let no_deform = include_bytes!(concat!(env!("OUT_DIR"), "/vehicle_nodeform_nvidia.rebased.spv"));
+        for (opts, expected) in [
+            (nvidia_vehicle_opts(72), vehicle),
+            (nvidia_vehicle_opts(80), skin4),
+            (nodeform, no_deform),
+        ] {
+            let selected = select_vehicle(&[1], &opts).unwrap();
+            assert!(selected.variant.bytes == expected, "wrong module {selected:?}");
+        }
+    }
+
     #[test]
     fn ray_bin_offsets_require_fixed_waves_and_the_grid_table() {
         // The hardware replay checks the program identity. Exercise the real
@@ -623,6 +683,7 @@ mod tests {
         };
         let code = [0; 768];
         for (target, lanes, shared) in [
+            (rdna(HostGfx::Gfx10_3), 512, 1040),
             (rdna(HostGfx::Gfx11), 64, 0),
             (rdna(HostGfx::Gfx12), 512, 1040),
             (opts.target, 64, 40),

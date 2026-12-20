@@ -1884,6 +1884,7 @@ fn what_the_card_wrote_through_one_address_of_a_piece_is_not_sent_back_through_a
     #[derive(Clone, Copy)]
     enum Case {
         Shadowed,
+        ShadowedDirect,
         Claimed,
         PartlyShownAlias,
         SecondViewOnAlias,
@@ -1891,6 +1892,7 @@ fn what_the_card_wrote_through_one_address_of_a_piece_is_not_sent_back_through_a
     }
     let cases = [
         ("shadowed", Case::Shadowed, ALIAS, 64),
+        ("shadowed direct", Case::ShadowedDirect, ALIAS, 64),
         ("claimed", Case::Claimed, ALIAS, 64),
         ("partly shown alias", Case::PartlyShownAlias, T, 64),
         ("second view on alias", Case::SecondViewOnAlias, T, P / 2 + 64),
@@ -1900,6 +1902,7 @@ fn what_the_card_wrote_through_one_address_of_a_piece_is_not_sent_back_through_a
         let mut ram = Ram::one(1, 5);
         ram.card.push(shown(ALIAS, P, 1, 0));
         ram.pieces = vec![(T, T + P, 1), (ALIAS, ALIAS + P, 1)];
+        ram.direct = matches!(case, Case::ShadowedDirect);
         let setup = Setup::new(ram);
         if matches!(case, Case::Claimed) {
             setup.feed.claim(ALIAS, ALIAS + P);
@@ -1926,7 +1929,7 @@ fn what_the_card_wrote_through_one_address_of_a_piece_is_not_sent_back_through_a
                 setup.ram.borrow_mut().card_mut()[0].end = T + P / 2;
                 setup.flush(&[Change::Taken(T + P / 2, P / 2)]).unwrap();
             }
-            Case::Shadowed | Case::Claimed => {}
+            Case::Shadowed | Case::ShadowedDirect | Case::Claimed => {}
         }
         setup.card_wrote(writer + at, &[1, 2, 3, 4]).unwrap();
 
@@ -1937,6 +1940,15 @@ fn what_the_card_wrote_through_one_address_of_a_piece_is_not_sent_back_through_a
         let regions = setup.regions();
         assert_eq!(regions, [(T + 8, 4)], "{name}: regions");
         assert_eq!(setup.on_card(T + at, 4), [9; 4], "{name}: card bytes");
+        if matches!(case, Case::ShadowedDirect) {
+            assert_eq!(setup.feed.shadow_held(), P, "{name}: first update");
+            setup.card.borrow_mut().write(T + 8, &[10; 4]);
+            setup.cpu_writes(T + 16, &[7]);
+            setup.flush(&[]).unwrap();
+            assert_eq!(setup.regions(), [(T + 16, 4)], "{name}: second upload");
+            assert_eq!(setup.on_card(T + 8, 4), [10; 4], "{name}: later card write");
+            assert_eq!(setup.feed.shadow_held(), P, "{name}: second update");
+        }
     }
 }
 
@@ -2795,6 +2807,34 @@ fn zero_room_never_exceeds_max_regions_at_fill_boundary() {
     );
     batch.push_zero(last_end, batch.zero_room(last_end, big_budget));
     assert_eq!(batch.region_count(), MAX_REGIONS);
+}
+
+#[test]
+fn parallel_staging_updates_both_addresses_of_each_piece_in_place() {
+    // Two views of 16 dirty pages reach the 32-page parallel threshold.
+    const LEN: u64 = 16 * P;
+    let mut ram = Ram::one(16, 5);
+    ram.direct = true;
+    ram.card.push(shown(ALIAS, LEN, 1, 0));
+    ram.pieces = vec![(T, T + LEN, 1), (ALIAS, ALIAS + LEN, 1)];
+    let setup = Setup::new(ram);
+    setup
+        .flush(&[Change::Given(T, LEN), Change::Given(ALIAS, LEN)])
+        .unwrap();
+    setup.sent();
+    let slot = setup.feed.inner().pages.shadows.slot(T).unwrap();
+    for at in pages(T, T + LEN) {
+        setup.cpu_writes(at + 8, &[3; 4]);
+    }
+    setup.flush(&[]).unwrap();
+
+    assert_eq!(setup.regions().len(), 16);
+    assert_eq!(setup.feed.shadow_held(), LEN);
+    let inner = setup.feed.inner();
+    for at in [T, ALIAS] {
+        assert_eq!(inner.pages.shadows.slot(at), Some(slot));
+        assert_eq!(&inner.pages.shadows.get(at).unwrap()[8..12], &[3; 4]);
+    }
 }
 
 #[test]

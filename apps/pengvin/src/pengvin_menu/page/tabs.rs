@@ -122,7 +122,7 @@ static PLACED: &[Setting] = &[
     choice(SID_MINIMAP_ZOOM, (0x5056_021b, c"Minimap Zoom"), (0x5056_021c, c"Lower values show more of the map. The default is 5."), Last::Fixed(10), Label::Numbers)
         .first(1).when(crate::pengvin_menu::hook::minimap_zoom_available),
     choice(SID_HDR_MODE, (0x5056_0409, c"HDR Output"), (0x5056_040a, c"HDR10 output. Applies on the next launch."), Last::Fixed(shared::HDR_ROWS.len() as i32 - 1), Label::Each(hdr_label)),
-    choice(SID_UPS_ACTIVE, (0x5056_0301, c"Upscaler"), (0x5056_0302, c"Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from the DLL Manager."), Last::Open(upscaler_last), Label::Each(upscaler_label))
+    choice(SID_UPS_ACTIVE, (0x5056_0301, c"Upscaler"), (0x5056_0302, c"Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."), Last::Open(upscaler_last), Label::Each(upscaler_label))
         .mapped(Map::Upscalers).then(Then::Dependents).noted(upscaler_note),
     choice(SID_UPS_QUAL.showing(draft::quality), (0x5056_0303, c"Upscaler Quality"), (0x5056_0304, c"Lower is faster but blurrier."), Last::Live(draft::quality_last), Label::Each(quality_label))
         .locked(|| (upscaler() == Upscaler::Off as i32).then_some(H_DIS_UPS_OFF)).noted(quality_note),
@@ -141,7 +141,7 @@ static PLACED: &[Setting] = &[
     choice(SID_FG_MODE.showing(draft::multiplier), (0x5056_0321, c"Multiplier"), (0x5056_0322, c"Shown frames per rendered frame. FSR: 2x only."), Last::Live(|| draft::multiplier_top(draft::generation())), Label::List(MULTIPLIERS))
         .locked(multiplier_lock).noted(generation_note),
     toggle(SID_REFRESH_SLOTS, (0x5056_046b, c"Refresh-Slot Pacing"), (0x5056_046c, c"Spaces generated frames across display refreshes.")),
-    list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Ray-traced lighting, shadows and reflections. Off frees video memory. Custom picks the parts below."), RayTracing::MENU)
+    list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Ray-traced lighting, shadows and reflections. Minimal turns off most of them. Custom picks the parts below."), RayTracing::MENU)
         .locked(|| (!pengvin_gpu::host_rt::ray_tracing_loaded()).then_some(H_DIS_RT_NOT_LOADED)).then(Then::Dependents),
     toggle(ray_part::<0>(), (0x5056_0432, c"Ray-Traced Reflections"), (0x5056_0433, c"Reflections in glass, water and shiny surfaces."))
         .locked(rt_part_lock),
@@ -784,12 +784,12 @@ fn panel_lock() -> Option<u32> {
     overlay_lock().or_else(|| (!draft::perf_hud_has_background()).then_some(H_DIS_PERF_HUD_NO_PANEL))
 }
 
-/// What the Ray Tracing row shows: Off for the whole run while the structures were not loaded.
+/// What the Ray Tracing row shows: Minimal for the whole run while the structures were not loaded.
 fn ray_tracing_shown() -> i32 {
     if pengvin_gpu::host_rt::ray_tracing_loaded() { draft::ray_tracing() } else { 1 }
 }
 
-/// What a part's row shows: whether its rays are traced now, so On and Off show every part on and off.
+/// What a part's row shows: whether its rays are traced now, so On and Minimal show every part on and off.
 fn rt_part_shown(part: usize) -> bool {
     match ray_tracing_shown() {
         0 => true,
@@ -822,7 +822,7 @@ fn upscaler_note() -> Option<String> {
     let st = crate::pengvin_menu::boot_state()?;
     let cur = draft::upscaler_backend();
     if st.fsr_missing && matches!(gpu_caps::upscaler(cur), Upscaler::Fsr3 | Upscaler::Fsr4) {
-        return Some("FSR files missing. Install them in the DLL Manager.".to_owned());
+        return Some("FSR files missing. Install them in Graphics Components.".to_owned());
     }
     if ultrawide::picked_upscaler_swaps_live(cur, draft::quality()) {
         return None;
