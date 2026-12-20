@@ -100,6 +100,8 @@ What the Launcher's **Mods** tab shows of a package, all optional, beside its `m
 
 A mod in the Mod Browser's catalog (`catalog.json` on the `mods` branch) can show its icon before it is installed: the catalog entry's `icon` holds the text of its `icon.svg` (up to 64 KiB). PNG icons show once the mod is installed.
 
+A catalog can list a mod that lives in its own repository without copying its code. Its entry goes in the top-level `linked` list, not `mods` (launchers from before this refuse a catalog whose `mods` holds one, and skip `linked`), and instead of `path`, its `source` is a link to the mod's folder, pinned to a full commit, in any form the Sources panel takes (for example `https://github.com/<owner>/<repo>/tree/<40-digit commit>/<folder>`). The folder needs the same `mod.toml` and `Cargo.toml` as one added in the Sources panel. The launcher fetches that commit and builds it with the `release` profile; set `cxx` when it needs a C++ compiler. Pinning a newer commit offers the update. A link to a branch, or one beside `path` or `workspace`, is refused.
+
 ### Rust Quickstart (`pengvin-mod`)
 
 Create a standalone `cdylib` crate (`[workspace]` table keeps it independent of PengVIn's root workspace):

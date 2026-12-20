@@ -505,6 +505,8 @@ pub struct SwapchainPresenter {
     composition_clock: OnceLock<Option<CompositionClock>>,
     frame_index: usize,
     hud: crate::hud::Hud,
+    mod_overlay: crate::hud::ModOverlay,
+    controls: crate::hud::Controls,
     layers: crate::layers::Stack,
     base_rate: super::framegen::BaseRate,
     dlssg: Option<super::dlssg::Generator>,
@@ -581,6 +583,8 @@ impl SwapchainPresenter {
             composition_clock: OnceLock::new(),
             frame_index: 0,
             hud: crate::hud::Hud::new(FRAMES_IN_FLIGHT),
+            mod_overlay: crate::hud::ModOverlay::new(FRAMES_IN_FLIGHT),
+            controls: crate::hud::Controls::new(FRAMES_IN_FLIGHT),
             layers: crate::layers::Stack::new(FRAMES_IN_FLIGHT),
             base_rate: super::framegen::BaseRate::default(),
             dlssg: None,
@@ -1031,6 +1035,8 @@ impl SwapchainPresenter {
             self.needs_recreate = true;
             if !self.held.is_empty() && self.frames[slot].pending.is_none() {
                 self.hud.invalidate_upload();
+                self.mod_overlay.invalidate_upload();
+                self.controls.invalidate_upload();
                 self.layers.invalidate_upload();
             }
         }
@@ -1121,7 +1127,7 @@ impl SwapchainPresenter {
         if self.needs_recreate && !self.recreate_swapchain()? {
             return Ok(false);
         }
-        self.hud.request_mod_overlay(self.extent, self.amd().is_some(), &frame.hud);
+        self.mod_overlay.request(self.extent, &frame.hud);
         let slot = self.frame_index;
         let flight = &mut self.frames[slot];
         if !flight.reuse()? {
@@ -1288,21 +1294,23 @@ impl SwapchainPresenter {
                 },
                 made: counts.map(|(_, made)| made),
             };
-            let (perf_hud, mod_overlay, controls) = if chain.amd.is_none() {
-                let pass = crate::layers::Pass { ctx: self.ctx, cmd, slot, extent: self.extent };
+            let pass = crate::layers::Pass { ctx: self.ctx, cmd, slot, extent: self.extent };
+            // With AMD's frame generation the performance HUD is copied over each frame it shows (`record_held`);
+            // the mods' overlay and the controls' feedback are planes on every path.
+            let perf_hud = if chain.amd.is_none() {
                 self.hud.prepare(pass, &picture, &layer, level);
                 hud.cpu_ns = started.map(|start| start.elapsed().as_nanos() as u64);
                 hud.no_plane = !crate::hud::enabled(level);
-                self.hud.prepare_mod_overlay(pass, &picture, &layer, &frame.hud);
-                let (perf, overlay, controls) = self.hud.planes();
-                (
-                    perf.map(|plane| PerfHud { plane, query: query.as_ref().map(|query| query.pool()) }),
-                    overlay.map(|plane| PerfHud { plane, query: None }),
-                    controls.map(|plane| PerfHud { plane, query: None }),
-                )
+                self.hud
+                    .plane()
+                    .map(|plane| PerfHud { plane, query: query.as_ref().map(|query| query.pool()) })
             } else {
-                (None, None, None)
+                None
             };
+            self.mod_overlay.prepare(pass, &picture, &layer);
+            let mod_overlay = self.mod_overlay.plane().map(|plane| PerfHud { plane, query: None });
+            self.controls.prepare(pass, &picture, &layer, &frame.hud);
+            let controls = self.controls.plane().map(|plane| PerfHud { plane, query: None });
             let banners = self.layers.banners();
             let overlays = Overlays {
                 mod_overlay,
@@ -1487,6 +1495,8 @@ impl SwapchainPresenter {
             // AMD's present submits to the graphics queue through `framegen`'s submit, which takes the lock.
             let q = *self.ctx.graphics_queue().lock();
             let shown = super::framegen::Shown { composer, over, hud: shown_hud,
+                mod_overlay: self.mod_overlay.plane().map(|plane| PerfHud { plane, query: None }),
+                controls: self.controls.plane().map(|plane| PerfHud { plane, query: None }),
                 layered: self.layers.surface(),
                 overlays: self.layers.banners(),
             };
@@ -1632,6 +1642,8 @@ impl Drop for SwapchainPresenter {
         let _retiring = super::shown::retiring();
         drop(self.active.take());
         self.hud.destroy();
+        self.mod_overlay.destroy();
+        self.controls.destroy();
         self.layers.destroy();
     }
 }

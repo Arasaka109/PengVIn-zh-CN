@@ -417,6 +417,9 @@ pub(crate) trait World {
     fn no_population(&self) {}
     /// Removes what the title may remove (its own pedestrians and traffic) within `radius` of `at`.
     fn clear_area(&self, _at: [f32; 3], _radius: f32) {}
+    /// Empties the streets of the title's own population: its road traffic, then the pedestrians within
+    /// `radius` of `at`.
+    fn clear_streets(&self, _at: [f32; 3], _radius: f32) {}
 }
 
 impl World for Natives<'_> {
@@ -505,5 +508,12 @@ impl World for Natives<'_> {
     fn clear_area(&self, at: [f32; 3], radius: f32) {
         let [xy, z] = vector(at);
         call(self, Native::ClearArea, &[xy, z, f(radius), 0x0B5C_0583], 0);
+    }
+    /// Through the title's own population: CLEAR_AREA over 300 m also deleted entities the title still
+    /// held, and it faulted within 50 ms (+0x35b72af, writing through a deleted entity's part).
+    fn clear_streets(&self, at: [f32; 3], radius: f32) {
+        call(self, Native::ClearAmbientRoadPopulation, &[], 0);
+        let [xy, z] = vector(at);
+        call(self, Native::ClearAreaOfPeds, &[xy, z, f(radius), 0, 0, 0], 0);
     }
 }

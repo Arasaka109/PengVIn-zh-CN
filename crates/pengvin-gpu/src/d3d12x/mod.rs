@@ -24,6 +24,7 @@ pub(crate) mod dxgi;
 pub(crate) mod fence;
 pub(crate) mod first_use;
 mod floating_ui;
+pub use floating_ui::bind_world_markers;
 pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;

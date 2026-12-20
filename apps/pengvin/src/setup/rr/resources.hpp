@@ -119,6 +119,15 @@ inline void barrier(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier(cmd, stages, stages, 0, 1, &memory, 0, nullptr, 0, nullptr);
 }
 
+// Between two passes only dispatches have run, so there is no transfer to wait for.
+inline void passBarrier(VkCommandBuffer cmd) {
+    constexpr auto reads = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                           reads | VK_ACCESS_SHADER_WRITE_BIT};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                         &memory, 0, nullptr, 0, nullptr);
+}
+
 inline void update(VkCommandBuffer cmd, VkBuffer buffer, u64 offset, const uint8_t *src, u64 size) {
     while (size) {
         u64 count = std::min<u64>(size, 65536);
@@ -182,7 +191,10 @@ struct Commands {
                     }
                 }
             }
-            barrier(cmd);
+            if (&job == &dispatches.front())
+                barrier(cmd);
+            else
+                passBarrier(cmd);
             descriptors.bind(cmd, push, *job.pass);
             vkCmdDispatch(cmd, job.x, job.y, job.z);
         }

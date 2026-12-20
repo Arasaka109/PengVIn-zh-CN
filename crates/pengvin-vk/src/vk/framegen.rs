@@ -581,8 +581,12 @@ fn layout_of(state: u32) -> VkImageLayout {
 pub(crate) struct Shown<'a> {
     pub composer: &'a Composer,
     pub over: Option<Over<'a>>,
-    /// The mod overlay and performance HUD panels, copied over last in order.
+    /// The performance HUD panel, copied over last.
     pub hud: crate::hud::HeldPanels,
+    /// The mods' overlay, drawn over the scene under the other planes.
+    pub mod_overlay: Option<PerfHud<'a>>,
+    /// The controls' feedback, drawn over the mods' overlay.
+    pub controls: Option<PerfHud<'a>>,
     /// A layered ASI overlay surface, drawn under PengVIn's menu.
     pub layered: Option<PerfHud<'a>>,
     pub overlays: [Option<PerfHud<'a>>; 2],
@@ -681,8 +685,16 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
                 query: hud.query,
             });
             let overlays = shown.map_or([None, None], |s| s.overlays);
+            let mod_overlay = shown.and_then(|s| s.mod_overlay).map(|hud| PerfHud {
+                plane: hud.plane,
+                query: hud.query,
+            });
+            let controls = shown.and_then(|s| s.controls).map(|hud| PerfHud {
+                plane: hud.plane,
+                query: hud.query,
+            });
             once!(info, generated = shown_frame.generated, "frame generation: the first frame shown with the planes over the title's scene drawn after generation");
-            composer.record_shown(cmd, source, (image, view, layout), extent, over, layered, &overlays, shown_frame.generated);
+            composer.record_shown(cmd, source, (image, view, layout), extent, over, mod_overlay, controls, layered, &overlays, shown_frame.generated);
         }
         _ => {
             let shown = (layout, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);

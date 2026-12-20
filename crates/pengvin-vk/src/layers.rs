@@ -87,6 +87,24 @@ impl Layer<Weak<crate::hud::SampledPanel>> {
         self.held[slot] = None;
         self.staging.get_mut(slot)
     }
+
+    /// The image shown now, for a painter that draws into it when the next picture has its size.
+    pub(crate) fn image(&self) -> Option<&Arc<NativeImage>> {
+        self.current.as_ref().map(|i| &i.image)
+    }
+
+    /// Shows `image`, painted on the card this present, at `placement`; `None` shows nothing.
+    pub(crate) fn show(&mut self, pass: Pass, image: Option<(Arc<NativeImage>, [f32; 4])>) {
+        self.prepare(pass, |_| {
+            let (image, placement) = image?;
+            Some(Image { key: Weak::new(), area: Area::full(placement), image })
+        });
+    }
+
+    /// Shows the image shown now again, unchanged, this present.
+    pub(crate) fn keep(&mut self, pass: Pass) {
+        self.prepare(pass, |layer| layer.current.take());
+    }
 }
 
 impl<K> Layer<K> {

@@ -3,10 +3,81 @@ use super::descriptors::native::decode_vsharp_range;
 use super::pipeline::PipelineState;
 use crate::vk::compose::{
     Space,
-    floating::{self, Element, Layout},
+    floating::{self, Element, Layout, MarkerId},
 };
 use pengvin_linux::title::read;
 use pengvin_probe::Mutex;
+use std::cell::Cell;
+
+#[derive(Clone, Copy)]
+struct Marker {
+    frame: u64,
+    id: MarkerId,
+    textures: usize,
+    rows: [f32; 8],
+}
+
+// The title binds the depth effect immediately before issuing the indexed
+// draw on this thread. Only the draw knows the destination image and viewport.
+thread_local! {
+    static MARKER: Cell<Option<Marker>> = const { Cell::new(None) };
+}
+
+pub fn bind_world_markers(fill: usize, interface: usize, count: u32, meshes: usize) {
+    if !crate::frame_generation_running() {
+        return;
+    }
+    MARKER.set(Marker::capture(fill, interface, count, meshes));
+}
+
+impl Marker {
+    fn capture(fill: usize, interface: usize, count: u32, meshes: usize) -> Option<Self> {
+        // A batched draw has multiple transforms. Never assign the first
+        // instance's motion to the whole batch.
+        if count != 1 {
+            return None;
+        }
+        let [handle, mesh] = read::<[usize; 2]>(meshes)?;
+        if handle == 0 || mesh == 0 {
+            return None;
+        }
+        // The effect selects a shader by fill type, then binds two depth
+        // textures after the fill's zero, one or two textures.
+        let textures = match read::<u32>(fill.checked_add(0x10)?)? {
+            3 | 4 => 2,
+            5 | 6 => 3,
+            9 | 10 => 4,
+            _ => return None,
+        };
+        // Scaleform has already combined the mesh, instance and viewport
+        // matrices in the shader interface. Copy before the next bind.
+        let rows = read(interface.checked_add(0x88)?)?;
+        Some(Self {
+            frame: crate::frame::current(),
+            id: MarkerId { handle, mesh },
+            textures,
+            rows,
+        })
+    }
+
+    fn submitted(self, table: usize, frame: u64, viewport: VkViewport) -> Option<Element> {
+        // A skipped draw must not tag the next HUD element. Require the
+        // exact projected transform in the command's constant buffer.
+        if self.frame != frame || table == 0 || transform(table, self.textures, None)? != self.rows
+        {
+            return None;
+        }
+        let (center, size) = bounds(viewport, self.rows);
+        if !center.into_iter().chain(size).all(f32::is_finite) || size[0] <= 2.0 || size[1] <= 2.0 {
+            return None;
+        }
+        Some(Element {
+            id: self.id,
+            center,
+            size,
+        })
+    }
+}
 
 // The title draws into the next UI image while the previous one is being
 // presented. Keep the draw constants with their render target until PresentX.
@@ -47,85 +118,52 @@ fn take(batches: &mut Vec<Batch>, image: u64, frame: u64) -> Option<Vec<Element>
     Some(batches.swap_remove(index).elements)
 }
 
-pub(super) fn draw(
+// Only screen-space HUD draws can be inset on ultrawide displays.
+// These shader layouts do not participate in marker tracking.
+pub(super) fn hud_offset(
     pso: &PipelineState,
     image: NativeImageHandle,
     viewport: VkViewport,
     table: u32,
     vertex: [u32; 4],
-    indexed: Option<u32>,
 ) -> Option<i32> {
+    if table == 0
+        || viewport.x != 0.0
+        || viewport.width != image.width as f32
+        || viewport.height.abs() != image.height as f32
+    {
+        return None;
+    }
     let (_, shader, _) = pso.graphics_programs()?.first()?;
-    let program = shader.program_id();
-    let (textures, batch_rows) = match (program, vertex[1] >> 16) {
-        (0xe58f_701e, 12) => (3, None),
-        (0xcc5e_dfab, 12) => (2, None),
+    let (textures, batch_rows) = match (shader.program_id(), vertex[1] >> 16) {
         (0x0e08_8a3f, 12) => (1, None),
         (0x417d_49da, 16) => (0, None),
         (0xd851_6a29, 16) => (0, Some(96)),
         (0x1b9c_2eb1, 12) => (0, Some(48)),
         _ => return None,
     };
-    let tracking = batch_rows.is_none() && indexed.is_some() && crate::frame_generation_running();
-    let screen_space = textures <= 1
-        && viewport.x == 0.0
-        && viewport.width == image.width as f32
-        && viewport.height.abs() == image.height as f32;
-    let inset = if screen_space {
-        crate::frame::hud_inset(image.width, image.height)
-    } else {
-        None
-    };
-    if table == 0 || (!tracking && inset.is_none()) {
-        return None;
-    }
-    let table = table as usize;
-    let cb = read::<[u32; 4]>(table + textures * 32)?;
-    let valid_rows = batch_rows.map_or(matches!(cb[2], 4 | 6), |rows| cb[2] == rows);
-    if cb[3] != 0x2403c || !valid_rows {
-        return None;
-    }
-    let (address, _, 16) = decode_vsharp_range(cb)? else {
-        return None;
-    };
-    let transform = read::<[f32; 8]>(address as usize + 32)?;
-    let (mut center, size) = bounds(viewport, transform);
+    let dx = crate::frame::hud_inset(image.width, image.height)?;
+    let rows = transform(table as usize, textures, batch_rows)?;
+    let (center, size) = bounds(viewport, rows);
     if !center.into_iter().chain(size).all(f32::is_finite) {
         return None;
     }
-    let offset = inset.and_then(|dx| {
-        let edge = 0.0..viewport.height.abs() * (4.0 / 9.0);
-        if edge.contains(&center[0]) {
-            Some(dx)
-        } else if edge.contains(&(viewport.width - center[0])) {
-            Some(-dx)
-        } else {
-            None
-        }
-    });
-    if tracking && size[0] > 2.0 && size[1] > 2.0 {
-        let texture = if textures == 0 {
-            indexed
-        } else {
-            read::<u32>(table)
-        };
-        if let Some(texture) = texture {
-            center[0] += offset.unwrap_or_default() as f32;
-            track(
-                image,
-                Element {
-                    key: (program, texture),
-                    center,
-                    size,
-                },
-            );
-        }
+    let edge = 0.0..viewport.height.abs() * (4.0 / 9.0);
+    if edge.contains(&center[0]) {
+        Some(dx)
+    } else if edge.contains(&(viewport.width - center[0])) {
+        Some(-dx)
+    } else {
+        None
     }
-    offset
 }
 
-fn track(image: NativeImageHandle, element: Element) {
+pub(super) fn track_marker(image: NativeImageHandle, viewport: VkViewport, table: u32) {
+    let Some(marker) = MARKER.take() else { return };
     let frame = crate::frame::current();
+    let Some(element) = marker.submitted(table as usize, frame, viewport) else {
+        return;
+    };
     let mut batches = BATCHES.lock().unwrap();
     if let Some(batch) = batches.iter_mut().find(|b| b.image == image.image) {
         if frame.saturating_sub(batch.frame) > 1 {
@@ -144,6 +182,20 @@ fn track(image: NativeImageHandle, element: Element) {
     }
 }
 
+fn transform(table: usize, textures: usize, batch_rows: Option<u32>) -> Option<[f32; 8]> {
+    // Scaleform's packed shapes use a colour transform followed by two
+    // clip-space rows. The texture descriptors precede the constant buffer.
+    let cb = read::<[u32; 4]>(table + textures * 32)?;
+    let valid_rows = batch_rows.map_or(matches!(cb[2], 4 | 6), |rows| cb[2] == rows);
+    if cb[3] != 0x2403c || !valid_rows {
+        return None;
+    }
+    let (address, _, 16) = decode_vsharp_range(cb)? else {
+        return None;
+    };
+    read(address as usize + 32)
+}
+
 fn bounds(v: VkViewport, m: [f32; 8]) -> ([f32; 2], [f32; 2]) {
     // The local shape spans -32765..32764. Include the filtered edge.
     let axis = |start: f32, span: f32, a: f32, b: f32, translation: f32| {
@@ -159,6 +211,51 @@ fn bounds(v: VkViewport, m: [f32; 8]) -> ([f32; 2], [f32; 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marker_bind_only_tags_its_own_projected_draw() {
+        use pengvin_linux::mem::{self, Access, Owner, PAGE, Place};
+        use pengvin_linux::title::write;
+
+        let place = Place::Within {
+            lowest: mem::SPACE.start,
+            highest: 1 << 32,
+        };
+        let fill = mem::reserve(place, PAGE, PAGE, Owner::Title).unwrap();
+        mem::commit(fill, PAGE, Access::ReadWrite).unwrap();
+        let (interface, meshes, table, constants) = (fill + 64, fill + 256, fill + 320, fill + 448);
+        // Textured fill with sampler mode 0x101, followed by the two depth textures.
+        write(fill + 0x10, 6u32).unwrap();
+        write(fill + 0x18, 0x101u16).unwrap();
+        write(meshes, [0xD_1234_5678usize, 0xD_5678_1234]).unwrap();
+        let descriptor = [constants as u32, 0x10_0000, 6, 0x2403c];
+        write(table + 96, descriptor).unwrap();
+        let rows = [4.1e-7f32, 0.0, 0.0, -0.435, 0.0, -7.3e-7, 0.0, 0.039];
+        write(interface + 0x88, rows).unwrap();
+        write(constants + 32, rows).unwrap();
+
+        let marker = Marker::capture(fill, interface, 1, meshes).unwrap();
+        let viewport = VkViewport {
+            width: 3840.0,
+            height: 2160.0,
+            ..Default::default()
+        };
+        let matched = marker.submitted(table, marker.frame, viewport);
+        let stale = marker.submitted(table, marker.frame + 1, viewport);
+        write(constants + 44, 0.125f32).unwrap();
+        let unrelated = marker.submitted(table, marker.frame, viewport);
+        let batch = Marker::capture(fill, interface, 2, meshes);
+        mem::release(fill).unwrap();
+
+        assert_eq!(
+            matched.unwrap().id,
+            MarkerId {
+                handle: 0xD_1234_5678,
+                mesh: 0xD_5678_1234
+            }
+        );
+        assert!(stale.is_none() && unrelated.is_none() && batch.is_none());
+    }
 
     #[test]
     fn present_takes_the_draw_for_its_image_even_when_the_next_hud_is_ready() {

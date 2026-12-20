@@ -21,6 +21,7 @@ struct Fake {
     waiting: Cell<Option<&'static str>>,
     at: Cell<[f32; 3]>,
     did: RefCell<Vec<String>>,
+    views: Cell<u32>,
 }
 
 impl World for Fake {
@@ -39,6 +40,14 @@ impl World for Fake {
     }
     fn set_weather(&self, name: u32) {
         self.did.borrow_mut().push(format!("weather {name:#x}"));
+    }
+    fn cam_relative(&self, heading: f32, pitch: f32, _rate: f32) {
+        self.views.set(self.views.get() + 1);
+        let did = &mut *self.did.borrow_mut();
+        let pin = format!("cam {heading} {pitch}");
+        if did.last() != Some(&pin) {
+            did.push(pin);
+        }
     }
 }
 
@@ -86,6 +95,7 @@ fn a_scene_runs_its_steps_in_order_and_ends_after_its_last_shot_is_written() {
             "go 10 20".to_owned(),
             "clock 21:30".into(),
             format!("weather {rain:#x}"),
+            "cam 0 -0.15".into(),
             "shot /shots/dock-night.png".into(),
             "go 40 50".into(),
             "shot /shots/pier.png".into(),
@@ -134,6 +144,19 @@ fn a_shot_that_fails_or_never_comes_loses_the_run() {
 }
 
 #[test]
+fn without_a_go_step_only_a_frozen_wait_keeps_the_camera_behind_the_player() {
+    let shot = |_: &Path| Ok(PathBuf::from("/shots/a.png"));
+    let (end, did, _) = run("wait 1\nshot a", 1, shot);
+    assert_eq!((end, did.iter().any(|d| d.starts_with("cam"))), (End::Done, false), "{did:?}");
+    let (end, did, _) = run("freeze\nwait 1\nshot a\nfreeze off\nwait 1", 1, shot);
+    assert_eq!(end, End::Done);
+    assert_eq!(did.iter().filter(|d| d.starts_with("cam")).collect::<Vec<_>>(), ["cam 0 -0.15"], "{did:?}");
+    let pinned = did.iter().position(|d| d.starts_with("cam")).unwrap();
+    let shot_at = did.iter().position(|d| d.starts_with("shot")).unwrap();
+    assert!(pinned < shot_at, "pinned before the frozen shot: {did:?}");
+}
+
+#[test]
 fn the_scene_waits_for_the_world_and_holds_while_the_ped_is_gone() {
     NOW_MS.with(|c| c.set(0));
     let asks: &'static Shots = Box::leak(Box::new(Shots::new()));
@@ -173,6 +196,33 @@ fn a_standalone_go_waits_for_stable_gameplay_even_after_the_ped_warms_up() {
     NOW_MS.with(|c| c.set(11000));
     assert_eq!(scene.tick(up + 4, true, &world), None);
     assert_eq!(*world.did.borrow(), ["go 10 20"]);
+}
+
+/// The views a scene set over a 30 s wait and whether it asked for the camera nudge in it.
+fn held_through_a_wait(text: &str) -> (u32, bool) {
+    NOW_MS.with(|c| c.set(0));
+    let asks: &'static Shots = Box::leak(Box::new(Shots::new()));
+    let world = Fake::default();
+    let mut scene = Scene::new(parse(text).unwrap(), Path::new("/s"), asks, now, never_over);
+    let nudge = AtomicU64::new(0);
+    let mut end = None;
+    for frame in 0..10_000 {
+        NOW_MS.with(|c| c.set(c.get() + 100));
+        end = scene.tick_with_nudge(frame, true, &world, &nudge);
+        if end.is_some() {
+            break;
+        }
+    }
+    assert_eq!(end, Some(End::Done));
+    (world.views.get(), nudge.load(Ordering::Relaxed) != 0)
+}
+
+#[test]
+fn a_scene_that_placed_the_player_holds_the_view_through_its_waits() {
+    let (views, nudged) = held_through_a_wait("go dock 10 20 3 90\nwait 30");
+    assert!(views >= 290, "the view was set on {views} ticks of a 30 s wait");
+    assert!(nudged, "nothing kept the title's idle camera away");
+    assert_eq!(held_through_a_wait("clock 7:00\nwait 30"), (0, false), "a scene that leaves the player alone leaves the camera alone");
 }
 
 #[test]

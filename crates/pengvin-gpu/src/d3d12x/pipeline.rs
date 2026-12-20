@@ -894,6 +894,10 @@ impl PipelineState {
         opaque && u32_at(&state.depth, 0) != 0
     }
 
+    pub(super) fn tests_equal_depth_only(&self) -> bool {
+        !self.mesh && self.graphics_template().is_some_and(|g| g.state.read_only_equal())
+    }
+
     pub(crate) fn writes_depth(&self) -> bool {
         self.graphics_template().is_none_or(|g| u32_at(&g.state.depth, 0) != 0 && u32_at(&g.state.depth, 4) != 0)
     }
@@ -1513,6 +1517,14 @@ impl FixedState {
 
         let _ = (col_format, shader_mask, z_format);
         s
+    }
+
+    fn read_only_equal(&self) -> bool {
+        !self.depth_bounds
+            && u32_at(&self.depth, 0) != 0
+            && u32_at(&self.depth, 4) == 0
+            && u32_at(&self.depth, 8) == 3
+            && u32_at(&self.depth, 12) == 0
     }
 
     fn depth_bias(&self) -> (f32, f32, f32) {
@@ -5315,6 +5327,22 @@ pub fn create_dump_pso(dir: &std::path::Path) -> Result<PooledPso, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_equal_matches_only_plain_equal_depth_tests() {
+        let mut state = FixedState::default();
+        state.depth[0] = 1;
+        state.depth[8] = 3;
+        assert!(state.read_only_equal());
+
+        for (byte, value) in [(12, 1), (4, 1), (0, 0), (8, 8)] {
+            let mut other = state.clone();
+            other.depth[byte] = value;
+            assert!(!other.read_only_equal(), "depth state byte {byte} changed to {value}");
+        }
+        state.depth_bounds = true;
+        assert!(!state.read_only_equal());
+    }
 
     #[test]
     fn mesh_batch_allowed_gates_nvidia_and_radv_stages() {

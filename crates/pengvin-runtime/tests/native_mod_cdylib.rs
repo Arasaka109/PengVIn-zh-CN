@@ -37,6 +37,15 @@ fn find_built_so(mod_dir: &Path, filename: &str) -> PathBuf {
     release
 }
 
+/// `example-mod`'s status badge in the top-left corner: its green pixels.
+fn shows_badge(frame: &pengvin_gpu::hud::ModFrame) -> bool {
+    if frame.origin.0 > 40 || frame.origin.1 > 40 {
+        return false;
+    }
+    let rows = frame.pixels.chunks(frame.size.0 as usize).take(75);
+    rows.flatten().any(|&[r, g, b, a]| g > 215 && r < 120 && b > 120 && b < 160 && a == 255)
+}
+
 #[test]
 #[ignore = "requires prebuilt mods/example-mod cdylib"]
 fn loads_real_example_mod_cdylib_end_to_end() {
@@ -80,12 +89,18 @@ fn loads_real_example_mod_cdylib_end_to_end() {
     let mut canvas = ModCanvas::default();
     let mut badge = || {
         let frame = canvas.render((1920, 1080), |s| runtime.overlay(s))?;
-        if frame.origin.0 > 40 || frame.origin.1 > 40 { return None; }
-        let rows = frame.pixels.chunks(frame.size.0 as usize).take(75);
-        rows.flatten().any(|&[r, g, b, a]| g > 215 && r < 120 && b > 120 && b < 160 && a == 255)
-            .then_some(())
+        shows_badge(&frame).then_some(())
     };
     assert!(badge().is_some());
+
+    // The same frame as a present paints it, on the card: the same pixels, so the same badge.
+    let ctx = pengvin_gpu::vk::VkContext::global().expect("a Vulkan device");
+    let mut painter = pengvin_gpu::hud::CardPainter::new(ctx).expect("the card paints the overlay exactly");
+    let mut card_canvas = ModCanvas::default();
+    let list = card_canvas.collect((1920, 1080), |s| runtime.overlay(s));
+    let card = painter.paint(&list).unwrap().expect("the card paints a panel");
+    assert!(shows_badge(&card), "the card's panel shows the badge");
+    assert!(card.pixels == list.rasterize().unwrap().pixels, "the card paints the CPU's pixels");
 
     // Press Ctrl+F7 -> triggers `toggle_hud`, hides badge, pushes toast, persists config.
     runtime.keys(&[VK_CONTROL, VK_F7]);

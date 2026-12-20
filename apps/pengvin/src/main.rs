@@ -43,6 +43,7 @@ mod title;
 mod upscaler_replay;
 mod tree_lod;
 mod vignette;
+mod world_markers;
 
 use std::os::fd::RawFd;
 use std::path::PathBuf;

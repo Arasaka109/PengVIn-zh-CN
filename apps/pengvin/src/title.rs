@@ -839,6 +839,12 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         Some(Err(refused)) => println!("heat haze      toggle unavailable: {refused}"),
         None => println!("heat haze      toggle needs the retail build"),
     }
+    // SAFETY: the retail hook table was checked above, before starting title threads.
+    if let Some(hook) = hooks.and_then(|h| h.world_markers)
+        && let Err(refused) = unsafe { crate::world_markers::place(base, hook) }
+    {
+        println!("world markers  interpolation unavailable: {refused}");
+    }
     if !display.depth_of_field {
         const NO_STORE: [u8; 6] = [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00];
         let left_out = hooks.and_then(|h| h.depth_of_field).map(|hook| unsafe {

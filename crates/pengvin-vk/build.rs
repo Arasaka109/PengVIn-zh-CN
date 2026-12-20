@@ -34,6 +34,10 @@ fn main() {
         glsl::compile(name, &source, &["--target-env", "spirv1.5", "-Os"], defines);
     };
     shader("flow", "dlssg/xefg/flow.comp", &[]);
+    // Built without -Os: its float steps must reach the driver exactly as written, so nothing folds or reorders them first.
+    let mod_layer = "src/hud/mod_layer.comp";
+    println!("cargo:rerun-if-changed={mod_layer}");
+    glsl::compile("mod_layer", mod_layer, &["--target-env", "spirv1.5"], &[]);
     shader("quad", "compose/quad.vert", &[]);
     shader("cut_vertex", "compose/quad.vert", &["-DCUT"]);
     shader("cut_pixel", "compose/pixel.frag", &["-DCUT"]);

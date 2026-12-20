@@ -806,7 +806,15 @@ fn missing_twin_mip(mip: u32, depth_mips: u32, twins: [Option<u32>; 2]) -> Optio
     (mip >= mips).then_some(mips)
 }
 
-fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, to_depth: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TwinCopy {
+    ToDepth,
+    FromDepth,
+    ReadDepth,
+}
+
+fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, copy: TwinCopy) -> bool {
+    let to_depth = copy != TwinCopy::FromDepth;
     let Some(depth) = att.native else {
         return false;
     };
@@ -833,10 +841,10 @@ fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, to_depth: bool) -> boo
         }
         return false;
     }
-    let uav_mask = if to_depth {
-        textures::twin_uav_mask(att.va, depth.image)
-    } else {
-        0b11
+    let uav_mask = match copy {
+        TwinCopy::ToDepth => textures::twin_uav_mask(att.va, depth.image),
+        TwinCopy::FromDepth => 0b11,
+        TwinCopy::ReadDepth => 0b01,
     };
     let (copy_depth, copy_stencil, copied_all) =
         twin_sync_planes(att.twin.is_some(), att.stencil_twin.is_some(), to_depth, uav_mask);
@@ -861,6 +869,18 @@ fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, to_depth: bool) -> boo
         let mut imgs = [barriers::image_barrier(0, 0, 0, 0, 0, att.range(0)); 2];
         let mut n = 0usize;
         if to_depth == into_copy {
+            if copy == TwinCopy::ReadDepth {
+                // The title's barriers cover only the combined attachment, not this private image.
+                imgs[n] = barriers::image_barrier(
+                    zs | backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                    depth_rw | backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                    backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    depth.image,
+                    att.range(VK_IMAGE_ASPECT_DEPTH_BIT),
+                );
+                n += 1;
+            }
             for twin in [depth_twin, stencil_twin].into_iter().flatten() {
                 let range = att.range(VK_IMAGE_ASPECT_COLOR_BIT);
                 imgs[n] = if into_copy {
@@ -1370,6 +1390,7 @@ pub(crate) struct CommandList {
     readback: ReadbackListState,
     binds: Arc<super::last_binds::Binds>,
     c2_pass: Option<BoundAttachment>,
+    read_depth: Option<BoundAttachment>,
 }
 
 const _: () = assert!(offset_of!(CommandList, put) == 0x18);
@@ -1614,6 +1635,7 @@ impl CommandList {
         self.rendering = false;
         self.pending_clears.clear();
         self.c2_pass = None;
+        self.read_depth = None;
         self.twin_same = None;
         self.targets = pipeline::Targets::default();
         self.reset_api_state();
@@ -1808,7 +1830,7 @@ impl CommandList {
     }
 
     fn flush_pending_clears(&mut self) {
-        // Packed clears already reached the native image. Only the next matching pass needs them.
+        // Packed clears already reached the native image. Any work touching it outside a pass flushes pending clears first.
         self.pending_clears.retain(|pc| pc.att.packed4.is_none());
         if self.pending_clears.is_empty() {
             return;
@@ -1855,17 +1877,84 @@ impl CommandList {
         }
     }
 
-    fn twin_to(&mut self, att: &BoundAttachment, to_depth: bool) {
+    fn twin_to(&mut self, att: &BoundAttachment, copy: TwinCopy) {
         let same = TwinSame::of(self.cmd, att);
         if same.is_some() && same == self.twin_same {
             return;
         }
-        if sync_twin(self.cmd, att, to_depth) {
+        if sync_twin(self.cmd, att, copy) {
             self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
             self.twin_same = same;
-        } else if !to_depth {
+        } else if copy == TwinCopy::FromDepth {
             self.twin_same = None;
         }
+    }
+
+    fn select_read_depth(
+        &mut self,
+        eligible: impl FnOnce() -> bool,
+        read_depth: impl FnOnce(u64, backend::VkImage) -> Option<(NativeImageHandle, VkImageView)>,
+    ) {
+        use crate::vk::ffi::{VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_R32_SFLOAT};
+
+        if self.read_depth.is_some() {
+            if !eligible() {
+                debug_assert!(self.rendering);
+                self.close_pass();
+            }
+            return;
+        }
+        if self.rendering || self.targets.depth != VK_FORMAT_D32_SFLOAT_S8_UINT || !eligible() {
+            return;
+        }
+        let Some(att) = self.dsv else { return };
+        let (Some(native), Some(twin)) = (att.native, att.twin) else { return };
+        if att.dxgi_format != 118 || !att.drawn() || att.stencil_twin.is_none() || att.shared_shadow
+            || native.dimension != 3 || native.samples != 1
+            || att.mip != 0 || att.first_layer != 0 || att.layer_count != 1
+            || twin.format != VK_FORMAT_R32_SFLOAT
+            || self.twin_same == TwinSame::of(self.cmd, &att)
+        {
+            return;
+        }
+        // Limit the optimisation to the measured tiled lighting and subsurface resolve passes.
+        let color = |i: usize| self.rtvs[i].filter(BoundAttachment::drawn).map(|rtv| rtv.dxgi_format);
+        if !matches!(self.rtv_count, 1 | 2) || color(0) != Some(10) || (self.rtv_count == 2 && color(1) != Some(42)) {
+            return;
+        }
+        let Some((depth, view)) = read_depth(att.va, native.image) else { return };
+        self.read_depth = Some(BoundAttachment {
+            native: Some(depth),
+            view,
+            format: depth.format,
+            dxgi_format: 40,
+            stencil_twin: None,
+            ..att
+        });
+        self.targets.depth = depth.format;
+        self.targets.stencil = 0;
+        self.graphics.resolved = UNRESOLVED;
+    }
+
+    fn restore_depth(&mut self) {
+        self.read_depth = None;
+        self.targets = rendering_targets(&self.rtvs[..self.rtv_count], self.dsv);
+        self.graphics.resolved = UNRESOLVED;
+    }
+
+    fn resolve_with_depth(&mut self, mut resolve: impl FnMut(&mut Self) -> bool) -> bool {
+        if resolve(self) {
+            return true;
+        }
+        if self.read_depth.is_none() {
+            return false;
+        }
+        if self.rendering {
+            self.close_pass();
+        } else {
+            self.restore_depth();
+        }
+        resolve(self)
     }
 
     fn close_pass(&mut self) {
@@ -1880,12 +1969,15 @@ impl CommandList {
             if let Some(pass) = self.c2_pass.take() {
                 self.c2_publish(vk, pass);
             }
-            if let Some(dsv) = self.dsv {
-                self.twin_to(&dsv, false);
+            if self.read_depth.is_none() && let Some(dsv) = self.dsv {
+                self.twin_to(&dsv, TwinCopy::FromDepth);
             }
             self.sync_packed4(&[None; 8], |cmd, att| commands::sync_packed4(cmd, att, false));
         }
         self.rendering = false;
+        if self.read_depth.is_some() {
+            self.restore_depth();
+        }
     }
 
     fn sync_packed4(&mut self, clears: &[Option<VkClearValue>; 8], mut sync: impl FnMut(VkCommandBuffer, &BoundAttachment) -> bool) {
@@ -1922,12 +2014,15 @@ impl CommandList {
             }
         }
         self.targets_dirty_cleared = true;
-        if let Some(dsv) = self.dsv
+        if let Some(depth) = self.read_depth {
+            sync_twin(self.cmd, &depth, TwinCopy::ReadDepth);
+            self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+        } else if let Some(dsv) = self.dsv
             && dsv.view != VK_NULL_HANDLE
         {
-            self.twin_to(&dsv, true);
+            self.twin_to(&dsv, TwinCopy::ToDepth);
         }
-        let depth = self.c2_pass.or(self.dsv);
+        let depth = self.read_depth.or(self.c2_pass).or(self.dsv);
         let (color_clears, depth_clear) =
             absorb_pending_clears(&mut self.pending_clears, &self.rtvs[..self.rtv_count], depth);
         if !self.pending_clears.is_empty() {
@@ -2652,22 +2747,26 @@ impl CommandList {
         })
     }
 
-    fn hud_offset(&self, pso: &pipeline::PipelineState, call: DrawCall) -> Option<i32> {
-        if self.rtv_count != 1 || self.viewport_count != 1 || self.scissor_count != 1 {
+    fn prepare_hud(&self, pso: &pipeline::PipelineState, call: DrawCall) -> Option<i32> {
+        if self.rtv_count != 1 || self.viewport_count != 1 {
             return None;
         }
         let target = self.rtvs[0]?;
         if !matches!(target.dxgi_format, 27..=29) {
             return None;
         }
-        let indexed = match call {
-            DrawCall::Indexed { count, instances: 1, .. } => Some(count),
-            DrawCall::Vertices { instances: 1, .. } => None,
+        let image = target.native?;
+        let viewport = self.viewports[0];
+        let table = self.graphics_user[8];
+        match call {
+            DrawCall::Indexed { instances: 1, .. } => super::floating_ui::track_marker(image, viewport, table),
+            DrawCall::Vertices { instances: 1, .. } => {}
             _ => return None,
-        };
-        super::floating_ui::draw(
-            pso, target.native?, self.viewports[0], self.graphics_user[8], self.vertex_buffers[0], indexed,
-        )
+        }
+        if self.scissor_count != 1 {
+            return None;
+        }
+        super::floating_ui::hud_offset(pso, image, viewport, table, self.vertex_buffers[0])
     }
 
     fn sync_hud_state(&mut self, vk: &backend::VkBackend, dx: i32) {
@@ -2766,9 +2865,18 @@ impl CommandList {
                     && pso.batches_mesh(&self.targets) => Some(range.address),
             _ => None,
         };
-        if !self.resolve_graphics(pso, topology_type, masked, false)
-            || (super::draw_probe::active() && self.skipped_by_probe(pso))
-        {
+        self.select_read_depth(
+            || vk.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY
+                && vk.ctx.extensions.maintenance8 && pso.tests_equal_depth_only(),
+            textures::read_depth,
+        );
+        if !self.resolve_with_depth(|list| list.resolve_graphics(pso, topology_type, masked, false)) {
+            return;
+        }
+        if super::draw_probe::active() && self.skipped_by_probe(pso) {
+            if !self.rendering && self.read_depth.is_some() {
+                self.restore_depth();
+            }
             return;
         }
         if mesh && vk.mesh_via_compute() {
@@ -2781,7 +2889,7 @@ impl CommandList {
         } else {
             None
         };
-        if !mesh && let Some(dx) = self.hud_offset(pso, call) {
+        if !mesh && let Some(dx) = self.prepare_hud(pso, call) {
             self.sync_hud_state(vk, dx);
         } else {
             self.sync_dynamic_state(vk, mesh);
@@ -3675,6 +3783,7 @@ impl CommandList {
             readback: ReadbackListState::default(),
             binds: super::last_binds::Binds::kept(),
             c2_pass: None,
+            read_depth: None,
         })
     }
 }
@@ -4371,7 +4480,7 @@ fn clear_attachment(
         || (att.twin.is_some() && aspect & VK_IMAGE_ASPECT_DEPTH_BIT == 0)
         || (att.stencil_twin.is_some() && aspect & VK_IMAGE_ASPECT_STENCIL_BIT == 0);
     if depth && need_twin_in {
-        l.twin_to(&att, true);
+        l.twin_to(&att, TwinCopy::ToDepth);
     }
     l.twin_same = None;
     let mut packed4_bound = false;
@@ -4437,7 +4546,7 @@ fn clear_attachment(
         });
     }
     l.dirty_stages.mark(drawn);
-    if depth && sync_twin(l.cmd, &att, false) {
+    if depth && sync_twin(l.cmd, &att, TwinCopy::FromDepth) {
         l.twin_same = TwinSame::of(l.cmd, &att);
     }
     if packed4 {
@@ -5317,6 +5426,9 @@ fn can_direct_indirect(kind: u32, va: u64, stride: u64, count_va: u64) -> bool {
 
 #[cfg(test)]
 mod clear_tests;
+
+#[cfg(test)]
+mod read_depth_tests;
 
 #[cfg(test)]
 mod texture_layer_tests;

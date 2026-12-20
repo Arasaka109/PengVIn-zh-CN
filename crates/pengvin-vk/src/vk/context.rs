@@ -362,6 +362,9 @@ pub struct VkContext {
     pub sparse_images: bool,
     pub driver_id: u32,
     pub shader_rounding_mode_rtz_f16: bool,
+    /// A shader may declare `RoundingModeRTE` and `SignedZeroInfNanPreserve` for 16-, 32- and 64-bit floats: it then
+    /// rounds every float step to nearest even and keeps infinities, NaN and signed zeros (`hud/mod_layer.comp`).
+    pub exact_floats: bool,
     pub f32_denormals: super::host::F32Denormals,
     pub max_mesh_lds: u32,
     pub mesh_grid_limits: bool,
@@ -1654,6 +1657,16 @@ impl VkContext {
             sparse_images,
             driver_id,
             shader_rounding_mode_rtz_f16: float_controls_props.shader_rounding_mode_rtz_float16 != 0,
+            exact_floats: [
+                float_controls_props.shader_rounding_mode_rte_float16,
+                float_controls_props.shader_rounding_mode_rte_float32,
+                float_controls_props.shader_rounding_mode_rte_float64,
+                float_controls_props.shader_signed_zero_inf_nan_preserve_float16,
+                float_controls_props.shader_signed_zero_inf_nan_preserve_float32,
+                float_controls_props.shader_signed_zero_inf_nan_preserve_float64,
+            ]
+            .iter()
+            .all(|&supported| supported != 0),
             f32_denormals: super::host::F32Denormals {
                 flush_to_zero: float_controls_props.shader_denorm_flush_to_zero_float32 != 0,
                 preserve: float_controls_props.shader_denorm_preserve_float32 != 0,

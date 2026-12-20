@@ -131,6 +131,8 @@ pub(crate) enum Native {
     SetRandomVehicleDensityThisFrame,
     SetParkedVehicleDensityThisFrame,
     ClearArea,
+    ClearAreaOfPeds,
+    ClearAmbientRoadPopulation,
     MinMove,
     ResetMinMove,
     ResetMove,
@@ -494,8 +496,9 @@ const CAMERA_NATIVES: [(Native, &str, u64, usize); 2] = [
 // The world hold (`route/hold.rs`): ids and handlers as ScriptHook VI's NativeDB has them for 1.0.2.1, all
 // "corroborated" but SET_PED_DENSITY_MULTIPLIER_THIS_FRAME ("inferred-medium"); CLEAR_AREA's flag is the one
 // the NativeDB saw remove vehicles in game. SET_WIND_SPEED's handler (+0x3e950c0) drops the override for a
-// negative speed.
-const WORLD_NATIVES: [(Native, &str, u64, usize); 10] = [
+// negative speed. CLEAR_AREA_OF_PEDS reads the vector in two cells, the radius and three flags (+0x4bc77d0);
+// _CLEAR_AMBIENT_ROAD_POPULATION reads nothing (+0x44fd090).
+const WORLD_NATIVES: [(Native, &str, u64, usize); 12] = [
     (Native::SetTimeScale, "SET_TIME_SCALE", 0xAF7A_B7A9_697D_509F, 0x3E9_1720),
     (Native::SetWindSpeed, "SET_WIND_SPEED", 0x23FB_5660_2FF3_D27D, 0x3E9_21A0),
     (Native::SetEntityVisible, "SET_ENTITY_VISIBLE", 0x37B2_7ED0_E86B_4B03, 0x3C1_4F80),
@@ -521,6 +524,13 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 10] = [
         0x4A9_08C0,
     ),
     (Native::ClearArea, "CLEAR_AREA", 0x1588_2A4E_C477_D569, 0x3E8_2F40),
+    (Native::ClearAreaOfPeds, "CLEAR_AREA_OF_PEDS", 0x13EF_4B1E_67AE_2185, 0x4BC_77D0),
+    (
+        Native::ClearAmbientRoadPopulation,
+        "_CLEAR_AMBIENT_ROAD_POPULATION",
+        0xAA02_2C2D_AAC9_1D0E,
+        0x44F_D090,
+    ),
 ];
 const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
     (Native::DispatchAlways, "_SET_CRIME_INCIDENT_DISPATCH_ALWAYS", 0xC62E_B718_0D2D_9B96, 0x3E9_02E0),

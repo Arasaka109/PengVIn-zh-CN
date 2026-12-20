@@ -5,6 +5,8 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use pengvin_linux::input::pad;
+
 use super::bus::Bus;
 use super::driver::{Driver, Gpu};
 use super::failure::{At, Failure};
@@ -216,6 +218,84 @@ pub enum Note {
     Rebar(String),
     PageTables(String),
     Files(usize, String),
+    /// A connected pad whose effects this user may not send: the udev rule that hands it over,
+    /// written where the fix command can install it from.
+    Controller(Controller),
+}
+
+pub struct Controller {
+    pub name: String,
+    /// What stays off: trigger effects and the light bar, or rumble.
+    pub off: &'static str,
+    pub rule: PathBuf,
+}
+
+impl Controller {
+    /// The command that installs the rule and applies it to pads already connected.
+    pub fn command(&self) -> String {
+        fix_command(&self.rule, &pengvin_core::paths::home())
+    }
+}
+
+/// Characters a POSIX shell takes literally in a word.
+fn shell_safe(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:=@%".contains(c))
+}
+
+/// `rule` as one shell word: `~/…` when it lies under `home` and the rest needs no quoting (the
+/// tilde must stay unquoted to expand), else the full path, single-quoted unless it needs none.
+fn shell_path(rule: &Path, home: &Path) -> String {
+    if let Ok(inside) = rule.strip_prefix(home)
+        && let Some(inside) = inside.to_str()
+        && shell_safe(inside)
+    {
+        return format!("~/{inside}");
+    }
+    let full = rule.to_string_lossy();
+    if shell_safe(&full) {
+        full.into_owned()
+    } else {
+        format!("'{}'", full.replace('\'', r"'\''"))
+    }
+}
+
+fn fix_command(rule: &Path, home: &Path) -> String {
+    format!(
+        "sudo install -m 0644 {} /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger",
+        shell_path(rule, home)
+    )
+}
+
+/// The udev rule that lets this user write a pad's hidraw node, by the pad's kind.
+fn udev_rule(kind: pad::Kind) -> Option<(&'static str, &'static str, &'static str)> {
+    match kind {
+        pad::Kind::DualSense | pad::Kind::DualSenseEdge => Some((
+            "70-dualsense.rules",
+            include_str!("../../../../udev/70-dualsense.rules"),
+            "Trigger effects and the light bar are off",
+        )),
+        pad::Kind::Ultimate2 => {
+            Some(("70-8bitdo.rules", include_str!("../../../../udev/70-8bitdo.rules"), "Rumble is off"))
+        }
+        _ => None,
+    }
+}
+
+/// The first connected pad whose outputs this user may not write, with its rule copied into PengVIn's
+/// data folder for the fix command to install.
+fn controller_note() -> Option<Note> {
+    let pads = pad::scan(Path::new("/dev"), Path::new("/sys"));
+    let (found, (file, text, off)) = pads
+        .iter()
+        .filter(|found| pad::access_problem(found).is_some())
+        .find_map(|found| udev_rule(found.kind).map(|rule| (found, rule)))?;
+    let rule = pengvin_core::paths::data_home().join("udev").join(file);
+    if std::fs::read_to_string(&rule).ok().as_deref() != Some(text) {
+        std::fs::create_dir_all(rule.parent()?).ok()?;
+        std::fs::write(&rule, text).ok()?;
+    }
+    Some(Note::Controller(Controller { name: found.name.clone(), off, rule }))
 }
 
 impl Note {
@@ -265,6 +345,7 @@ impl Note {
             | Self::Files(_, text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
+            Self::Controller(_) => "controller: this user may not write the pad's hidraw node; install its udev rule",
         }
     }
 }
@@ -523,6 +604,7 @@ impl Plan {
         {
             notes.push(Note::page_tables(mode));
         }
+        notes.extend(controller_note());
         Ok((game, notes))
     }
 
@@ -581,6 +663,29 @@ mod tests {
     use crate::settings::experiments::Decision;
     use crate::settings::{Decided, FrameGeneration, Settings};
     use pengvin_core::paths::Place;
+
+    #[test]
+    fn the_rule_path_is_one_shell_word_with_the_tilde_left_to_expand() {
+        use super::shell_path;
+        use std::path::Path;
+
+        let home = Path::new("/home/me");
+        for (rule, word) in [
+            (
+                "/home/me/.local/share/PengVIn/udev/70-dualsense.rules",
+                "~/.local/share/PengVIn/udev/70-dualsense.rules",
+            ),
+            ("/home/me/my data/r.rules", "'/home/me/my data/r.rules'"),
+            ("/home/me/it's/r.rules", r"'/home/me/it'\''s/r.rules'"),
+            ("/home/me/a\"b/r.rules", "'/home/me/a\"b/r.rules'"),
+            ("/home/me/$x;`y`&(z)*/r.rules", "'/home/me/$x;`y`&(z)*/r.rules'"),
+            ("/data/PengVIn/udev/r.rules", "/data/PengVIn/udev/r.rules"),
+            ("/data/Peng VIn/r.rules", "'/data/Peng VIn/r.rules'"),
+            ("/home/meow/r.rules", "/home/meow/r.rules"),
+        ] {
+            assert_eq!(shell_path(Path::new(rule), home), word, "{rule}");
+        }
+    }
 
     #[test]
     fn moving_the_nvidia_cache_keeps_the_precompile_stamp() {

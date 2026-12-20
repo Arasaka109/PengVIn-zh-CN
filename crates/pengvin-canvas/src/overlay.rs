@@ -1,6 +1,12 @@
 //! Collect the visible bounds first. A small icon should not allocate or upload
 //! an entire 4K frame. Canvas blends into black, so its RGB is already premultiplied.
+//!
+//! A frame is collected into a [`DrawList`]. [`DrawList::rasterize`] paints it here, on the CPU; the HUD paints the
+//! same list on the card (`crate::gpu` encodes it), and both must give the same pixels, bit for bit. So whatever
+//! the card cannot compute exactly (a division, an `f64` glyph scale) is worked out once here, by the code the CPU
+//! painting uses, and handed over.
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use image::RgbaImage;
@@ -18,10 +24,57 @@ const MAX_IMAGE_CACHE_BYTES: usize = 256 << 20;
 const MAX_TEXT_SCALE: f32 = 16.0;
 const MAX_MESH_VERTICES: usize = 65_536;
 const MAX_MESH_INDICES: usize = 262_144;
+/// A canvas keeps this many of its last changes for a copy elsewhere to catch up with; older ones are forgotten
+/// and such a copy is made again whole.
+const MAX_CANVAS_CHANGES: usize = 64;
+
+/// A position closer to 0 than this many pixels is 0.
+///
+/// The card may flush values below `f32::MIN_POSITIVE` to zero (lavapipe always does), the CPU never does. A
+/// coordinate of at least 2^-40 has steps of at least 2^-63, so every edge test (a product of two such
+/// differences) is 0 or at least 2^-126, never in that range: the CPU and the card decide every pixel alike.
+const TINY_COORDINATE: f32 = f32::from_bits((127 - 40) << 23); // 2^-40
+
+/// Pixels a draw item reads: a decoded image, or a snapshot of a streaming canvas.
+///
+/// A drawn item holds its own `Arc`, so a canvas changed after it was drawn is changed in a copy and the item keeps
+/// what it drew. A canvas no item holds is changed in place; `version` then changes, so a copy of its pixels kept
+/// elsewhere (the card's) can tell it is out of date. A decoded image never changes.
+#[derive(Clone)]
+pub struct Texture {
+    pub image: RgbaImage,
+    /// Unique among one [`ModCanvas`]'s canvas contents; 0 for a decoded image.
+    pub version: u64,
+    /// The canvas it is, for a canvas.
+    pub canvas: Option<u32>,
+}
+
+impl Deref for Texture {
+    type Target = RgbaImage;
+
+    fn deref(&self) -> &RgbaImage {
+        &self.image
+    }
+}
+
+impl Texture {
+    fn decoded(image: RgbaImage) -> Self {
+        Self { image, version: 0, canvas: None }
+    }
+}
 
 struct CachedImage {
-    image: Arc<RgbaImage>,
+    image: Arc<Texture>,
     last_used: u64,
+}
+
+/// A streaming canvas and the regions its last changes covered.
+struct CanvasEntry {
+    texture: Arc<Texture>,
+    /// `(version after the change, [x, y, width, height])`, oldest first.
+    changes: Vec<(u64, [u32; 4])>,
+    /// Changes up to this version are no longer listed.
+    forgotten: u64,
 }
 
 pub struct ModCanvas {
@@ -30,9 +83,10 @@ pub struct ModCanvas {
     bytes: usize,
     cache_limit: usize,
     access_seq: u64,
-    canvases: HashMap<u32, Arc<RgbaImage>>,
+    canvases: HashMap<u32, CanvasEntry>,
     next_canvas: u32,
     canvas_bytes: usize,
+    versions: u64,
 }
 
 impl Default for ModCanvas {
@@ -52,6 +106,23 @@ impl ModCanvas {
             canvases: HashMap::new(),
             next_canvas: 0,
             canvas_bytes: 0,
+            versions: 0,
+        }
+    }
+
+    fn next_version(&mut self) -> u64 {
+        self.versions += 1;
+        self.versions
+    }
+
+    fn record_change(&mut self, id: u32, rect: [u32; 4]) {
+        let version = self.next_version();
+        let Some(entry) = self.canvases.get_mut(&id) else { return };
+        Arc::make_mut(&mut entry.texture).version = version;
+        entry.changes.push((version, rect));
+        if entry.changes.len() > MAX_CANVAS_CHANGES {
+            let (dropped, _) = entry.changes.remove(0);
+            entry.forgotten = dropped;
         }
     }
 
@@ -116,7 +187,7 @@ impl ModCanvas {
         limits
     }
 
-    fn get(&mut self, path: &str) -> Option<Arc<RgbaImage>> {
+    fn get(&mut self, path: &str) -> Option<Arc<Texture>> {
         if self.files.contains_key(path) {
             let seq = self.next_seq();
             let entry = self.files.get_mut(path)?;
@@ -136,7 +207,7 @@ impl ModCanvas {
         if decoded.width() == 0 || decoded.height() == 0 {
             return None;
         }
-        let image = Arc::new(decoded);
+        let image = Arc::new(Texture::decoded(decoded));
         self.evict_for(image.len());
         let seq = self.next_seq();
         self.bytes += image.len();
@@ -175,7 +246,7 @@ impl ModCanvas {
         if let Some(prev) = self.memory.remove(&key) {
             self.bytes = self.bytes.saturating_sub(prev.image.len());
         }
-        let image = Arc::new(decoded);
+        let image = Arc::new(Texture::decoded(decoded));
         self.evict_for(image.len());
         let seq = self.next_seq();
         self.bytes += image.len();
@@ -189,7 +260,7 @@ impl ModCanvas {
         Some(dims)
     }
 
-    fn get_memory(&mut self, key: u64) -> Option<Arc<RgbaImage>> {
+    fn get_memory(&mut self, key: u64) -> Option<Arc<Texture>> {
         if self.memory.contains_key(&key) {
             let seq = self.next_seq();
             let entry = self.memory.get_mut(&key)?;
@@ -240,8 +311,19 @@ impl ModCanvas {
         }
         self.next_canvas = id;
         self.canvas_bytes += bytes;
-        self.canvases
-            .insert(id, Arc::new(RgbaImage::new(width, height)));
+        let version = self.next_version();
+        self.canvases.insert(
+            id,
+            CanvasEntry {
+                texture: Arc::new(Texture {
+                    image: RgbaImage::new(width, height),
+                    version,
+                    canvas: Some(id),
+                }),
+                changes: Vec::new(),
+                forgotten: version,
+            },
+        );
         id
     }
 
@@ -258,7 +340,10 @@ impl ModCanvas {
         let Some(entry) = self.canvases.get_mut(&id) else {
             return false;
         };
-        let (w, h) = (entry.width() as usize, entry.height() as usize);
+        let (w, h) = (
+            entry.texture.width() as usize,
+            entry.texture.height() as usize,
+        );
         let row_bytes = w * 4;
         let stride = if stride_bytes == 0 {
             row_bytes
@@ -280,7 +365,7 @@ impl ModCanvas {
         }
         // SAFETY: the caller lends at least `byte_len >= needed` readable bytes for this call.
         let src = unsafe { std::slice::from_raw_parts(rgba, needed) };
-        let dst: &mut [u8] = Arc::make_mut(entry).as_mut();
+        let dst: &mut [u8] = Arc::make_mut(&mut entry.texture).image.as_mut();
         if stride == row_bytes {
             dst.copy_from_slice(&src[..row_bytes * h]);
         } else {
@@ -290,6 +375,7 @@ impl ModCanvas {
                 dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
             }
         }
+        self.record_change(id, [0, 0, w as u32, h as u32]);
         true
     }
 
@@ -310,7 +396,7 @@ impl ModCanvas {
         let Some(entry) = self.canvases.get_mut(&id) else {
             return false;
         };
-        let (cw, ch) = (entry.width(), entry.height());
+        let (cw, ch) = (entry.texture.width(), entry.texture.height());
         if x.checked_add(w).is_none_or(|end| end > cw)
             || y.checked_add(h).is_none_or(|end| end > ch)
         {
@@ -339,38 +425,40 @@ impl ModCanvas {
         }
         let dst_row_bytes = cw as usize * 4;
         let x_off = x as usize * 4;
-        let dst: &mut [u8] = Arc::make_mut(entry).as_mut();
+        let dst: &mut [u8] = Arc::make_mut(&mut entry.texture).image.as_mut();
         for row in 0..h as usize {
             let s_off = row * stride;
             let d_off = (y as usize + row) * dst_row_bytes + x_off;
             dst[d_off..d_off + sub_row_bytes]
                 .copy_from_slice(&rgba[s_off..s_off + sub_row_bytes]);
         }
+        self.record_change(id, [x, y, w, h]);
         true
     }
 
     fn destroy_canvas(&mut self, id: u32) {
         if let Some(removed) = self.canvases.remove(&id) {
-            self.canvas_bytes = self.canvas_bytes.saturating_sub(removed.len());
+            self.canvas_bytes = self.canvas_bytes.saturating_sub(removed.texture.len());
         }
     }
 }
 
 #[derive(Clone, Copy)]
-struct TextSpec {
-    atlas: &'static font::Atlas,
-    font: Font,
-    factor: f64,
-    ascent: i32,
+pub(crate) struct TextSpec {
+    pub(crate) atlas: &'static font::Atlas,
+    pub(crate) font: Font,
+    pub(crate) factor: f64,
+    pub(crate) ascent: i32,
     height: i32,
 }
 
-enum Ink {
+/// `T` holds the pixels an item reads: the `Arc` itself while it is drawn, a [`Seen`] once remembered.
+pub(crate) enum Ink<T = Arc<Texture>> {
     Box(i32, i32),
     Line(i32, i32, i32),
     Text(String, TextSpec),
-    Icon(Arc<RgbaImage>),
-    IconAdd(Arc<RgbaImage>, [f32; 4]),
+    Icon(T),
+    IconAdd(T, [f32; 4]),
     Circle {
         cx: f32,
         cy: f32,
@@ -389,17 +477,182 @@ enum Ink {
         bl: [f32; 4],
     },
     Mesh {
-        texture: Option<Arc<RgbaImage>>,
+        texture: Option<T>,
         vertices: Vec<MeshVertex>,
         indices: Vec<u32>,
     },
 }
 
-struct Item {
-    area: [i32; 4],
-    clip: [i32; 4],
-    tint: Colour,
-    ink: Ink,
+pub(crate) struct Item<T = Arc<Texture>> {
+    pub(crate) area: [i32; 4],
+    pub(crate) clip: [i32; 4],
+    pub(crate) tint: Colour,
+    pub(crate) ink: Ink<T>,
+}
+
+/// A texture a remembered item read. The `Weak` keeps its allocation from being reused, and a texture changed in
+/// place moves to a new allocation (`Arc::make_mut` with only `Weak`s left) and takes a new version, so a texture
+/// at the same address with the same version holds the same pixels.
+pub(crate) struct Seen {
+    texture: std::sync::Weak<Texture>,
+    version: u64,
+}
+
+impl Seen {
+    fn of(texture: &Arc<Texture>) -> Self {
+        Self { texture: Arc::downgrade(texture), version: texture.version }
+    }
+
+    fn holds(&self, texture: &Arc<Texture>) -> bool {
+        std::ptr::eq(self.texture.as_ptr(), Arc::as_ptr(texture)) && self.version == texture.version
+    }
+}
+
+/// A painted [`DrawList`], kept to tell whether the next one paints the same pixels ([`DrawList::paints_as`]). It
+/// holds no texture's pixels: a canvas a mod changes later is changed in place, not copied.
+pub struct Remembered {
+    output: (u32, u32),
+    bounds: [i32; 4],
+    items: Vec<Item<Seen>>,
+}
+
+fn bits<const N: usize>(values: [f32; N]) -> [u32; N] {
+    values.map(f32::to_bits)
+}
+
+fn vertex_bits(v: &MeshVertex) -> [u32; 8] {
+    bits([v.x, v.y, v.u, v.v, v.r, v.g, v.b, v.a])
+}
+
+/// Whether `now` paints what `then` painted: every field equal, floats bit for bit.
+fn same_item(now: &Item, then: &Item<Seen>) -> bool {
+    let Colour(r, g, b, a) = now.tint;
+    let Colour(r0, g0, b0, a0) = then.tint;
+    if now.area != then.area || now.clip != then.clip || (r, g, b, a) != (r0, g0, b0, a0) {
+        return false;
+    }
+    match (&now.ink, &then.ink) {
+        (Ink::Box(r, t), Ink::Box(r0, t0)) => (r, t) == (r0, t0),
+        (Ink::Line(x, y, t), Ink::Line(x0, y0, t0)) => (x, y, t) == (x0, y0, t0),
+        (Ink::Text(text, spec), Ink::Text(text0, spec0)) => {
+            text == text0
+                && std::ptr::eq(spec.atlas, spec0.atlas)
+                && spec.font == spec0.font
+                && spec.factor.to_bits() == spec0.factor.to_bits()
+                && (spec.ascent, spec.height) == (spec0.ascent, spec0.height)
+        }
+        (Ink::Icon(texture), Ink::Icon(seen)) => seen.holds(texture),
+        (Ink::IconAdd(texture, tint), Ink::IconAdd(seen, tint0)) => seen.holds(texture) && bits(*tint) == bits(*tint0),
+        (
+            Ink::Circle { cx, cy, radius, thickness },
+            Ink::Circle { cx: cx0, cy: cy0, radius: radius0, thickness: thickness0 },
+        ) => bits([*cx, *cy, *radius, *thickness]) == bits([*cx0, *cy0, *radius0, *thickness0]),
+        (Ink::Triangle { p0, p1, p2 }, Ink::Triangle { p0: q0, p1: q1, p2: q2 }) => {
+            bits([p0.0, p0.1, p1.0, p1.1, p2.0, p2.1]) == bits([q0.0, q0.1, q1.0, q1.1, q2.0, q2.1])
+        }
+        (Ink::RectGradient { tl, tr, br, bl }, Ink::RectGradient { tl: tl0, tr: tr0, br: br0, bl: bl0 }) => {
+            [tl, tr, br, bl].map(|c| bits(*c)) == [tl0, tr0, br0, bl0].map(|c| bits(*c))
+        }
+        (Ink::Mesh { texture, vertices, indices }, Ink::Mesh { texture: seen, vertices: vertices0, indices: indices0 }) => {
+            let texture_same = match (texture, seen) {
+                (None, None) => true,
+                (Some(texture), Some(seen)) => seen.holds(texture),
+                _ => false,
+            };
+            texture_same
+                && indices == indices0
+                && vertices.len() == vertices0.len()
+                && vertices.iter().zip(vertices0).all(|(v, v0)| vertex_bits(v) == vertex_bits(v0))
+        }
+        _ => false,
+    }
+}
+
+/// The changes a canvas listed when a [`DrawList`] drawing it was finished.
+struct CanvasLog {
+    id: u32,
+    /// Changes up to this version are not listed.
+    forgotten: u64,
+    /// `(version after the change, [x, y, width, height])`, oldest first.
+    changes: Vec<(u64, [u32; 4])>,
+}
+
+/// One frame's draw calls, in order, with the area of the output they reach.
+pub struct DrawList {
+    pub(crate) output: (u32, u32),
+    /// `[left, top, right, bottom]` of everything visible; meaningless when `items` is empty.
+    pub(crate) bounds: [i32; 4],
+    pub(crate) items: Vec<Item>,
+    /// For each canvas the items read, what it listed of its changes; the list is painted away from the
+    /// [`ModCanvas`] that drew it, and later changes to that canvas are not this list's.
+    canvases: Vec<CanvasLog>,
+}
+
+impl DrawList {
+    /// The regions of canvas `id` that changed after version `from` up to and including version `to`, oldest first;
+    /// `None` when they are no longer known (or `from` is not of this canvas, or the list reads no canvas `id`),
+    /// and the whole canvas must be read.
+    pub fn canvas_changes(&self, id: u32, from: u64, to: u64) -> Option<Vec<[u32; 4]>> {
+        let log = self.canvases.iter().find(|log| log.id == id)?;
+        // `from` must be a version of this canvas whose later changes are all listed: the last one forgotten
+        // (at first, its creation) or one a listed change made.
+        let known = from == log.forgotten || log.changes.iter().any(|&(version, _)| version == from);
+        if !known || from > to {
+            return None;
+        }
+        Some(
+            log.changes
+                .iter()
+                .filter(|&&(version, _)| version > from && version <= to)
+                .map(|&(_, rect)| rect)
+                .collect(),
+        )
+    }
+
+    /// This list, kept after painting it to compare the next one with: its items are moved, not copied.
+    pub fn remember(self) -> Remembered {
+        let items = self
+            .items
+            .into_iter()
+            .map(|item| Item {
+                area: item.area,
+                clip: item.clip,
+                tint: item.tint,
+                ink: match item.ink {
+                    Ink::Box(radius, thickness) => Ink::Box(radius, thickness),
+                    Ink::Line(dx, dy, thickness) => Ink::Line(dx, dy, thickness),
+                    Ink::Text(text, spec) => Ink::Text(text, spec),
+                    Ink::Icon(texture) => Ink::Icon(Seen::of(&texture)),
+                    Ink::IconAdd(texture, tint) => Ink::IconAdd(Seen::of(&texture), tint),
+                    Ink::Circle { cx, cy, radius, thickness } => Ink::Circle { cx, cy, radius, thickness },
+                    Ink::Triangle { p0, p1, p2 } => Ink::Triangle { p0, p1, p2 },
+                    Ink::RectGradient { tl, tr, br, bl } => Ink::RectGradient { tl, tr, br, bl },
+                    Ink::Mesh { texture, vertices, indices } => {
+                        Ink::Mesh { texture: texture.as_ref().map(Seen::of), vertices, indices }
+                    }
+                },
+            })
+            .collect();
+        Remembered { output: self.output, bounds: self.bounds, items }
+    }
+
+    /// Whether this list paints exactly what `last` painted: the same items, every number bit for bit, reading the
+    /// same textures unchanged. Anything else, a NaN or a -0 among them, counts as a change.
+    pub fn paints_as(&self, last: &Remembered) -> bool {
+        self.output == last.output
+            && self.bounds == last.bounds
+            && self.items.len() == last.items.len()
+            && self.items.iter().zip(&last.items).all(|(now, then)| same_item(now, then))
+    }
+
+    /// Where the painted panel sits on the output and its size; `None` when nothing is drawn.
+    pub fn area(&self) -> Option<((u32, u32), (u32, u32))> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let [l, t, r, b] = self.bounds;
+        Some(((l as u32, t as u32), ((r - l) as u32, (b - t) as u32)))
+    }
 }
 
 struct List<'a> {
@@ -684,7 +937,7 @@ impl<'a> List<'a> {
         b: f32,
         a: f32,
     ) -> bool {
-        let Some(icon) = self.images.canvases.get(&id).cloned() else {
+        let Some(icon) = self.images.canvases.get(&id).map(|e| e.texture.clone()) else {
             return false;
         };
         self.add([px(x), px(y), px(w), px(h)], colour(r, g, b, a), Ink::Icon(icon));
@@ -704,7 +957,7 @@ impl<'a> List<'a> {
         b: f32,
         a: f32,
     ) -> bool {
-        let Some(icon) = self.images.canvases.get(&id).cloned() else {
+        let Some(icon) = self.images.canvases.get(&id).map(|e| e.texture.clone()) else {
             return false;
         };
         self.push_icon_add(icon, x, y, w, h, overdrive_tint(r, g, b, a));
@@ -760,6 +1013,8 @@ impl<'a> List<'a> {
         {
             return;
         }
+        let point = |p: (f32, f32)| (coordinate(p.0), coordinate(p.1));
+        let (p0, p1, p2) = (point(p0), point(p1), point(p2));
         if edge(p0, p1, p2).abs() <= 1e-6 {
             return;
         }
@@ -815,11 +1070,25 @@ impl<'a> List<'a> {
         let texture = if canvas_id == 0 {
             None
         } else {
-            let Some(tex) = self.images.canvases.get(&canvas_id).cloned() else {
+            let Some(entry) = self.images.canvases.get(&canvas_id) else {
                 return;
             };
-            Some(tex)
+            Some(entry.texture.clone())
         };
+        // Both painters read these, so the card's flushing of tiny values can't make them differ.
+        let vertices: Vec<MeshVertex> = vertices
+            .iter()
+            .map(|v| MeshVertex {
+                x: coordinate(v.x),
+                y: coordinate(v.y),
+                u: flush(v.u),
+                v: flush(v.v),
+                r: flush(v.r),
+                g: flush(v.g),
+                b: flush(v.b),
+                a: flush(v.a),
+            })
+            .collect();
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -864,13 +1133,13 @@ impl<'a> List<'a> {
             Colour(255, 255, 255, 255),
             Ink::Mesh {
                 texture,
-                vertices: vertices.to_vec(),
+                vertices,
                 indices: valid_indices,
             },
         );
     }
 
-    fn push_icon_add(&mut self, icon: Arc<RgbaImage>, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) {
+    fn push_icon_add(&mut self, icon: Arc<Texture>, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) {
         if tint[3] <= 0.0 || (tint[0] <= 0.0 && tint[1] <= 0.0 && tint[2] <= 0.0) {
             return;
         }
@@ -914,7 +1183,47 @@ impl<'a> List<'a> {
         });
     }
 
-    fn finish(self) -> Option<ModFrame> {
+    fn finish(self) -> DrawList {
+        let mut canvases: Vec<CanvasLog> = Vec::new();
+        for item in &self.items {
+            let texture = match &item.ink {
+                Ink::Icon(texture) | Ink::IconAdd(texture, _) | Ink::Mesh { texture: Some(texture), .. } => texture,
+                _ => continue,
+            };
+            let Some(id) = texture.canvas else { continue };
+            if canvases.iter().any(|log| log.id == id) {
+                continue;
+            }
+            // A canvas destroyed after it was drawn lists nothing: it is read whole.
+            if let Some(entry) = self.images.canvases.get(&id) {
+                canvases.push(CanvasLog { id, forgotten: entry.forgotten, changes: entry.changes.clone() });
+            }
+        }
+        DrawList {
+            output: self.output,
+            bounds: self.bounds,
+            items: self.items,
+            canvases,
+        }
+    }
+}
+
+impl Item {
+    /// The item's clip in panel pixels (the panel's top-left at `origin`), or `None` when it shows nothing.
+    pub(crate) fn local_clip(&self, origin: (i32, i32), size: (i32, i32)) -> Option<[i32; 4]> {
+        let clip = [
+            (self.clip[0] - origin.0).clamp(0, size.0),
+            (self.clip[1] - origin.1).clamp(0, size.1),
+            (self.clip[2] - origin.0).clamp(0, size.0),
+            (self.clip[3] - origin.1).clamp(0, size.1),
+        ];
+        (clip[0] < clip[2] && clip[1] < clip[3]).then_some(clip)
+    }
+}
+
+impl DrawList {
+    /// Paints the list on the CPU: the panel [`DrawList::area`] gives, premultiplied RGBA.
+    pub fn rasterize(&self) -> Option<ModFrame> {
         if self.items.is_empty() {
             return None;
         }
@@ -925,21 +1234,17 @@ impl<'a> List<'a> {
             Colour(0, 0, 0, 0),
             font::atlas_for_rows(self.output.1),
         );
-        for item in self.items {
-            let local_clip = [
-                (item.clip[0] - l).clamp(0, canvas.width as i32),
-                (item.clip[1] - t).clamp(0, canvas.height as i32),
-                (item.clip[2] - l).clamp(0, canvas.width as i32),
-                (item.clip[3] - t).clamp(0, canvas.height as i32),
-            ];
-            let [cl, ct, cr, cb] = local_clip;
-            if cl >= cr || ct >= cb {
+        for item in &self.items {
+            let Some(local_clip) =
+                item.local_clip((l, t), (canvas.width as i32, canvas.height as i32))
+            else {
                 continue;
-            }
+            };
+            let [cl, ct, cr, cb] = local_clip;
             let [x, y, w, h] = item.area;
             let (x, y) = (x - l, y - t);
             let c = item.tint;
-            match item.ink {
+            match &item.ink {
                 Ink::Box(0, 0) => {
                     let x0 = x.max(cl);
                     let y0 = y.max(ct);
@@ -949,7 +1254,7 @@ impl<'a> List<'a> {
                         canvas.rect(x0, y0, x1 - x0, y1 - y0, c);
                     }
                 }
-                Ink::Line(dx, dy, thick) => {
+                &Ink::Line(dx, dy, thick) => {
                     let start = (x + (-dx).max(0), y + (-dy).max(0));
                     paint_line(
                         &mut canvas,
@@ -961,7 +1266,7 @@ impl<'a> List<'a> {
                     );
                 }
                 Ink::Text(value, spec) => {
-                    paint_text(&mut canvas, (x, y), &value, spec, c, local_clip);
+                    paint_text(&mut canvas, (x, y), value, *spec, c, local_clip);
                 }
                 Ink::IconAdd(image, tint) => {
                     let row_start = (ct - y).max(0);
@@ -977,60 +1282,44 @@ impl<'a> List<'a> {
                                 / u64::from(w as u32))
                                 as u32;
                             let src = image.get_pixel(sx, sy).0;
-                            blend_add(&mut canvas, dst_row + (x + col) as usize, src, tint);
+                            blend_add(&mut canvas, dst_row + (x + col) as usize, src, *tint);
                         }
                     }
                 }
-                Ink::Circle {
+                &Ink::Circle {
                     cx,
                     cy,
                     radius,
                     thickness,
                 } => {
-                    paint_circle(
-                        &mut canvas,
-                        cx - l as f32,
-                        cy - t as f32,
-                        radius,
-                        thickness,
-                        c,
-                        local_clip,
-                    );
+                    if let Some(circle) =
+                        CircleSetup::new(cx - l as f32, cy - t as f32, radius, thickness, local_clip)
+                    {
+                        paint_circle(&mut canvas, &circle, c);
+                    }
                 }
-                Ink::Triangle { p0, p1, p2 } => {
-                    paint_triangle(
-                        &mut canvas,
-                        (p0.0 - l as f32, p0.1 - t as f32),
-                        (p1.0 - l as f32, p1.1 - t as f32),
-                        (p2.0 - l as f32, p2.1 - t as f32),
-                        c,
-                        local_clip,
-                    );
+                &Ink::Triangle { p0, p1, p2 } => {
+                    let local = |p: (f32, f32)| (p.0 - l as f32, p.1 - t as f32);
+                    if let Some(tri) = TriangleSetup::new(local(p0), local(p1), local(p2), local_clip) {
+                        paint_triangle(&mut canvas, &tri, c);
+                    }
                 }
-                Ink::RectGradient { tl, tr, br, bl } => {
-                    paint_rect_gradient(
-                        &mut canvas,
-                        [x, y, w, h],
-                        tl,
-                        tr,
-                        br,
-                        bl,
-                        local_clip,
-                    );
+                &Ink::RectGradient { tl, tr, br, bl } => {
+                    let gradient = GradientSetup::new([x, y, w, h], local_clip);
+                    paint_rect_gradient(&mut canvas, &gradient, [tl, tr, br, bl]);
                 }
                 Ink::Mesh {
                     texture,
                     vertices,
                     indices,
                 } => {
-                    paint_mesh(
-                        &mut canvas,
-                        (l as f32, t as f32),
-                        texture.as_deref(),
-                        &vertices,
-                        &indices,
-                        local_clip,
-                    );
+                    for tri in indices.as_chunks::<3>().0 {
+                        let Some(tri) = MeshTriangle::new((l as f32, t as f32), vertices, *tri, local_clip)
+                        else {
+                            continue;
+                        };
+                        paint_mesh_triangle(&mut canvas, texture.as_deref().map(|t| &t.image), &tri);
+                    }
                 }
                 ink => {
                     let row_start = (ct - y).max(0);
@@ -1039,7 +1328,7 @@ impl<'a> List<'a> {
                     let col_end = (cr - x).min(w);
                     for row in row_start..row_end {
                         for col in col_start..col_end {
-                            let pixel = match &ink {
+                            let pixel = match ink {
                                 &Ink::Box(radius, thick) => {
                                     let edge_x = col.min(w - col - 1);
                                     let edge_y = row.min(h - row - 1);
@@ -1095,20 +1384,20 @@ impl<'a> List<'a> {
     }
 }
 
-fn blend_add(canvas: &mut Canvas, at: usize, src: [u8; 4], tint: [f32; 4]) {
-    let alpha = (f32::from(src[3]) / 255.0) * tint[3];
+/// What an additive icon texel adds to each channel; the card computes the same (`crate::gpu`).
+pub(crate) fn additive(src: [u8; 4], tint: [f32; 4]) -> Option<[u16; 3]> {
+    let alpha = flush((f32::from(src[3]) / 255.0) * tint[3]);
     if alpha <= 0.0 {
-        return;
+        return None;
     }
-    let add_r = (f32::from(src[0]) * tint[0] * alpha)
-        .round()
-        .clamp(0.0, 255.0) as u16;
-    let add_g = (f32::from(src[1]) * tint[1] * alpha)
-        .round()
-        .clamp(0.0, 255.0) as u16;
-    let add_b = (f32::from(src[2]) * tint[2] * alpha)
-        .round()
-        .clamp(0.0, 255.0) as u16;
+    let add = |v: u8, k: f32| flush(flush(f32::from(v) * k) * alpha).round().clamp(0.0, 255.0) as u16;
+    Some([add(src[0], tint[0]), add(src[1], tint[1]), add(src[2], tint[2])])
+}
+
+fn blend_add(canvas: &mut Canvas, at: usize, src: [u8; 4], tint: [f32; 4]) {
+    let Some([add_r, add_g, add_b]) = additive(src, tint) else {
+        return;
+    };
     let under = &mut canvas.pixels[at];
     under[0] = (u16::from(under[0]) + add_r).min(255) as u8;
     under[1] = (u16::from(under[1]) + add_g).min(255) as u8;
@@ -1129,41 +1418,72 @@ fn is_top_left(a: (f32, f32), b: (f32, f32)) -> bool {
     dy < 0.0 || (dy == 0.0 && dx > 0.0)
 }
 
-fn paint_circle(
-    canvas: &mut Canvas,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    thickness: f32,
-    c: Colour,
-    clip: [i32; 4],
-) {
-    let [cl, ct, cr, cb] = clip;
-    let (outer, inner) = if thickness > 0.0 {
-        let half = 0.5 * thickness;
-        (radius + half, (radius - half).max(0.0))
-    } else {
-        (radius, 0.0)
-    };
-    let extent = outer + 0.5;
-    let x0 = ((cx - extent).floor() as i32).max(cl);
-    let y0 = ((cy - extent).floor() as i32).max(ct);
-    let x1 = ((cx + extent).ceil() as i32).min(cr);
-    let y1 = ((cy + extent).ceil() as i32).min(cb);
+/// A circle placed in panel pixels: what both painters need, worked out once.
+pub(crate) struct CircleSetup {
+    pub(crate) cx: f32,
+    pub(crate) cy: f32,
+    /// `outer + 0.5`: coverage is `outer_edge - distance`.
+    pub(crate) outer_edge: f32,
+    /// `inner + 0.5` for a ring (`inner > 0`).
+    pub(crate) inner_edge: Option<f32>,
+    /// `[x0, y0, x1, y1]`, the pixels visited, never empty.
+    pub(crate) region: [i32; 4],
+}
+
+impl CircleSetup {
+    pub(crate) fn new(cx: f32, cy: f32, radius: f32, thickness: f32, clip: [i32; 4]) -> Option<Self> {
+        let [cl, ct, cr, cb] = clip;
+        let (outer, inner) = if thickness > 0.0 {
+            let half = 0.5 * thickness;
+            (radius + half, (radius - half).max(0.0))
+        } else {
+            (radius, 0.0)
+        };
+        let extent = outer + 0.5;
+        let x0 = ((cx - extent).floor() as i32).max(cl);
+        let y0 = ((cy - extent).floor() as i32).max(ct);
+        let x1 = ((cx + extent).ceil() as i32).min(cr);
+        let y1 = ((cy + extent).ceil() as i32).min(cb);
+        (x0 < x1 && y0 < y1).then_some(Self {
+            cx,
+            cy,
+            outer_edge: outer + 0.5,
+            inner_edge: (inner > 0.0).then_some(inner + 0.5),
+            region: [x0, y0, x1, y1],
+        })
+    }
+
+    /// Coverage of pixel `(px, py)`, `0..=255`.
+    pub(crate) fn coverage(&self, px: i32, py: i32) -> u32 {
+        let dy = py as f32 + 0.5 - self.cy;
+        let dx = px as f32 + 0.5 - self.cx;
+        let dist = distance(dx, dy);
+        let outer_cov = (self.outer_edge - dist).clamp(0.0, 1.0);
+        let cov_f = match self.inner_edge {
+            Some(inner_edge) => {
+                let inner_cov = (inner_edge - dist).clamp(0.0, 1.0);
+                (outer_cov - inner_cov).clamp(0.0, 1.0)
+            }
+            None => outer_cov,
+        };
+        (cov_f * 255.0).round() as u32
+    }
+}
+
+/// `sqrt(dx² + dy²)`: the square root of the `f64` sum, rounded to `f32`. Spelled out rather than `f32::hypot`,
+/// whose algorithm is the C library's; the card computes this exact value (`crate::gpu`). glibc 2.35 and later
+/// compute `hypotf` the same way, so nothing drawn changes.
+pub(crate) fn distance(dx: f32, dy: f32) -> f32 {
+    let (dx, dy) = (f64::from(dx), f64::from(dy));
+    (dx * dx + dy * dy).sqrt() as f32
+}
+
+fn paint_circle(canvas: &mut Canvas, circle: &CircleSetup, c: Colour) {
+    let [x0, y0, x1, y1] = circle.region;
     for py in y0..y1 {
-        let dy = py as f32 + 0.5 - cy;
         let row_off = py as usize * canvas.width;
         for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
-            let dist = dx.hypot(dy);
-            let outer_cov = (outer + 0.5 - dist).clamp(0.0, 1.0);
-            let cov_f = if inner > 0.0 {
-                let inner_cov = (inner + 0.5 - dist).clamp(0.0, 1.0);
-                (outer_cov - inner_cov).clamp(0.0, 1.0)
-            } else {
-                outer_cov
-            };
-            let coverage = (cov_f * 255.0).round() as u32;
+            let coverage = circle.coverage(px, py);
             if coverage > 0 {
                 canvas.blend(row_off + px as usize, c, coverage);
             }
@@ -1171,85 +1491,120 @@ fn paint_circle(
     }
 }
 
-fn paint_triangle(
-    canvas: &mut Canvas,
-    p0: (f32, f32),
-    mut p1: (f32, f32),
-    mut p2: (f32, f32),
-    c: Colour,
-    clip: [i32; 4],
-) {
-    let [cl, ct, cr, cb] = clip;
-    let area2 = edge(p0, p1, p2);
-    if area2.abs() <= 1e-6 {
-        return;
+/// A triangle in panel pixels, wound so its area is positive, with the pixels it may cover.
+pub(crate) struct TriangleSetup {
+    pub(crate) p: [(f32, f32); 3],
+    /// Whether edge `i` (`p[i+1] -> p[i+2]`) is a top or left edge: a pixel centre on it is inside.
+    pub(crate) top_left: [bool; 3],
+    /// Twice the area, positive.
+    pub(crate) area2: f32,
+    /// Whether `p[1]` and `p[2]` were swapped to wind it.
+    pub(crate) swapped: bool,
+    /// `[x0, y0, x1, y1]`, never empty.
+    pub(crate) region: [i32; 4],
+}
+
+impl TriangleSetup {
+    pub(crate) fn new(p0: (f32, f32), mut p1: (f32, f32), mut p2: (f32, f32), clip: [i32; 4]) -> Option<Self> {
+        let [cl, ct, cr, cb] = clip;
+        let mut area2 = edge(p0, p1, p2);
+        if area2.abs() <= 1e-6 {
+            return None;
+        }
+        let swapped = area2 < 0.0;
+        if swapped {
+            std::mem::swap(&mut p1, &mut p2);
+            area2 = -area2;
+        }
+        let x0 = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(cl);
+        let y0 = (p0.1.min(p1.1).min(p2.1).floor() as i32).max(ct);
+        let x1 = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(cr);
+        let y1 = (p0.1.max(p1.1).max(p2.1).ceil() as i32).min(cb);
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        Some(Self {
+            p: [p0, p1, p2],
+            top_left: [is_top_left(p1, p2), is_top_left(p2, p0), is_top_left(p0, p1)],
+            area2,
+            swapped,
+            region: [x0, y0, x1, y1],
+        })
     }
-    if area2 < 0.0 {
-        std::mem::swap(&mut p1, &mut p2);
+
+    /// The three edge values at pixel `(px, py)`'s centre when it is inside.
+    pub(crate) fn inside(&self, px: i32, py: i32) -> Option<[f32; 3]> {
+        let [p0, p1, p2] = self.p;
+        let pt = (px as f32 + 0.5, py as f32 + 0.5);
+        let e = [edge(p1, p2, pt), edge(p2, p0, pt), edge(p0, p1, pt)];
+        let side = |e: f32, top_left: bool| e > 0.0 || (e == 0.0 && top_left);
+        (side(e[0], self.top_left[0]) && side(e[1], self.top_left[1]) && side(e[2], self.top_left[2]))
+            .then_some(e)
     }
-    let x0 = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(cl);
-    let y0 = (p0.1.min(p1.1).min(p2.1).floor() as i32).max(ct);
-    let x1 = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(cr);
-    let y1 = (p0.1.max(p1.1).max(p2.1).ceil() as i32).min(cb);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let tl0 = is_top_left(p1, p2);
-    let tl1 = is_top_left(p2, p0);
-    let tl2 = is_top_left(p0, p1);
+}
+
+fn paint_triangle(canvas: &mut Canvas, tri: &TriangleSetup, c: Colour) {
+    let [x0, y0, x1, y1] = tri.region;
     for py in y0..y1 {
-        let fy = py as f32 + 0.5;
         let row_off = py as usize * canvas.width;
         for px in x0..x1 {
-            let pt = (px as f32 + 0.5, fy);
-            let e0 = edge(p1, p2, pt);
-            let e1 = edge(p2, p0, pt);
-            let e2 = edge(p0, p1, pt);
-            if (e0 > 0.0 || (e0 == 0.0 && tl0))
-                && (e1 > 0.0 || (e1 == 0.0 && tl1))
-                && (e2 > 0.0 || (e2 == 0.0 && tl2))
-            {
+            if tri.inside(px, py).is_some() {
                 canvas.blend(row_off + px as usize, c, 255);
             }
         }
     }
 }
 
-fn paint_rect_gradient(
-    canvas: &mut Canvas,
-    area: [i32; 4],
-    tl: [f32; 4],
-    tr: [f32; 4],
-    br: [f32; 4],
-    bl: [f32; 4],
-    clip: [i32; 4],
-) {
-    let [x, y, w, h] = area;
-    let [cl, ct, cr, cb] = clip;
-    let row_start = (ct - y).max(0);
-    let row_end = (cb - y).min(h);
-    let col_start = (cl - x).max(0);
-    let col_end = (cr - x).min(w);
-    let inv_w = if w > 1 { 1.0 / (w - 1) as f32 } else { 0.0 };
-    let inv_h = if h > 1 { 1.0 / (h - 1) as f32 } else { 0.0 };
-    for row in row_start..row_end {
-        let v = row as f32 * inv_h;
-        let row_off = (y + row) as usize * canvas.width;
-        for col in col_start..col_end {
-            let u = col as f32 * inv_w;
-            let mut ch = [0_u8; 4];
-            for i in 0..4 {
-                let top = tl[i] + (tr[i] - tl[i]) * u;
-                let bot = bl[i] + (br[i] - bl[i]) * u;
-                let val = top + (bot - top) * v;
-                ch[i] = (val.clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-            if ch[3] > 0 {
-                canvas.blend(
-                    row_off + (x + col) as usize,
-                    Colour(ch[0], ch[1], ch[2], ch[3]),
-                    255,
-                );
+/// A gradient rectangle in panel pixels.
+pub(crate) struct GradientSetup {
+    /// `[x, y, w, h]`.
+    pub(crate) area: [i32; 4],
+    pub(crate) inv_w: f32,
+    pub(crate) inv_h: f32,
+    /// `[x0, y0, x1, y1]` in panel pixels, possibly empty.
+    pub(crate) region: [i32; 4],
+}
+
+impl GradientSetup {
+    pub(crate) fn new(area: [i32; 4], clip: [i32; 4]) -> Self {
+        let [x, y, w, h] = area;
+        let [cl, ct, cr, cb] = clip;
+        let row_start = (ct - y).max(0);
+        let row_end = (cb - y).min(h);
+        let col_start = (cl - x).max(0);
+        let col_end = (cr - x).min(w);
+        Self {
+            area,
+            inv_w: if w > 1 { 1.0 / (w - 1) as f32 } else { 0.0 },
+            inv_h: if h > 1 { 1.0 / (h - 1) as f32 } else { 0.0 },
+            region: [x + col_start, y + row_start, x + col_end, y + row_end],
+        }
+    }
+
+    /// The colour at pixel `(px, py)` of the corners `[tl, tr, br, bl]`.
+    pub(crate) fn colour(&self, corners: &[[f32; 4]; 4], px: i32, py: i32) -> Colour {
+        let [tl, tr, br, bl] = corners;
+        let v = flush((py - self.area[1]) as f32 * self.inv_h);
+        let u = flush((px - self.area[0]) as f32 * self.inv_w);
+        let mut ch = [0_u8; 4];
+        for i in 0..4 {
+            let top = flush(tl[i] + flush(flush(tr[i] - tl[i]) * u));
+            let bot = flush(bl[i] + flush(flush(br[i] - bl[i]) * u));
+            let val = flush(top + flush(flush(bot - top) * v));
+            ch[i] = (val.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        Colour(ch[0], ch[1], ch[2], ch[3])
+    }
+}
+
+fn paint_rect_gradient(canvas: &mut Canvas, gradient: &GradientSetup, corners: [[f32; 4]; 4]) {
+    let [x0, y0, x1, y1] = gradient.region;
+    for py in y0..y1 {
+        let row_off = py as usize * canvas.width;
+        for px in x0..x1 {
+            let pixel = gradient.colour(&corners, px, py);
+            if pixel.3 > 0 {
+                canvas.blend(row_off + px as usize, pixel, 255);
             }
         }
     }
@@ -1286,85 +1641,73 @@ fn sample_bilinear(img: &RgbaImage, u: f32, v: f32) -> [f32; 4] {
     out
 }
 
-fn paint_mesh(
-    canvas: &mut Canvas,
-    origin: (f32, f32),
-    texture: Option<&RgbaImage>,
-    vertices: &[MeshVertex],
-    indices: &[u32],
-    clip: [i32; 4],
-) {
-    let [cl, ct, cr, cb] = clip;
-    for tri in indices.as_chunks::<3>().0 {
+/// One mesh triangle in panel pixels, its vertices in the order [`TriangleSetup`] wound them.
+pub(crate) struct MeshTriangle {
+    pub(crate) tri: TriangleSetup,
+    pub(crate) vertices: [MeshVertex; 3],
+    /// Clamped vertex colours.
+    pub(crate) colours: [[f32; 4]; 3],
+    pub(crate) inv_area: f32,
+}
+
+impl MeshTriangle {
+    pub(crate) fn new(
+        origin: (f32, f32),
+        vertices: &[MeshVertex],
+        index: [u32; 3],
+        clip: [i32; 4],
+    ) -> Option<Self> {
         let (Some(&v0), Some(&v1), Some(&v2)) = (
-            vertices.get(tri[0] as usize),
-            vertices.get(tri[1] as usize),
-            vertices.get(tri[2] as usize),
+            vertices.get(index[0] as usize),
+            vertices.get(index[1] as usize),
+            vertices.get(index[2] as usize),
         ) else {
-            continue;
+            return None;
         };
-        let (mut v1, mut v2) = (v1, v2);
-        let p0 = (v0.x - origin.0, v0.y - origin.1);
-        let mut p1 = (v1.x - origin.0, v1.y - origin.1);
-        let mut p2 = (v2.x - origin.0, v2.y - origin.1);
-        let mut area2 = edge(p0, p1, p2);
-        if area2.abs() <= 1e-6 {
-            continue;
+        let local = |v: MeshVertex| (v.x - origin.0, v.y - origin.1);
+        let tri = TriangleSetup::new(local(v0), local(v1), local(v2), clip)?;
+        let vertices = if tri.swapped { [v0, v2, v1] } else { [v0, v1, v2] };
+        let colours = vertices.map(|v| clamp_rgba_f32([v.r, v.g, v.b, v.a]));
+        let inv_area = flush(1.0 / tri.area2);
+        Some(Self {
+            tri,
+            vertices,
+            colours,
+            inv_area,
+        })
+    }
+
+    /// Pixel `(px, py)`'s colour when it is inside.
+    pub(crate) fn shade(&self, texture: Option<&RgbaImage>, px: i32, py: i32) -> Option<Colour> {
+        let e = self.tri.inside(px, py)?;
+        let b = e.map(|e| flush(e * self.inv_area));
+        let mix = |k: [f32; 3]| {
+            flush(flush(flush(b[0] * k[0]) + flush(b[1] * k[1])) + flush(b[2] * k[2]))
+        };
+        let [c0, c1, c2] = self.colours;
+        let mut rgba: [f32; 4] = std::array::from_fn(|i| mix([c0[i], c1[i], c2[i]]));
+        if let Some(tex) = texture {
+            let [v0, v1, v2] = self.vertices;
+            let u = mix([v0.u, v1.u, v2.u]);
+            let v = mix([v0.v, v1.v, v2.v]);
+            let sample = sample_bilinear(tex, u, v);
+            for i in 0..4 {
+                rgba[i] = flush(rgba[i] * sample[i]);
+            }
         }
-        if area2 < 0.0 {
-            std::mem::swap(&mut p1, &mut p2);
-            std::mem::swap(&mut v1, &mut v2);
-            area2 = -area2;
-        }
-        let x0 = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(cl);
-        let y0 = (p0.1.min(p1.1).min(p2.1).floor() as i32).max(ct);
-        let x1 = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(cr);
-        let y1 = (p0.1.max(p1.1).max(p2.1).ceil() as i32).min(cb);
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        let inv_area = 1.0 / area2;
-        let tl0 = is_top_left(p1, p2);
-        let tl1 = is_top_left(p2, p0);
-        let tl2 = is_top_left(p0, p1);
-        let c0 = clamp_rgba_f32([v0.r, v0.g, v0.b, v0.a]);
-        let c1 = clamp_rgba_f32([v1.r, v1.g, v1.b, v1.a]);
-        let c2 = clamp_rgba_f32([v2.r, v2.g, v2.b, v2.a]);
-        for py in y0..y1 {
-            let fy = py as f32 + 0.5;
-            let row_off = py as usize * canvas.width;
-            for px in x0..x1 {
-                let pt = (px as f32 + 0.5, fy);
-                let e0 = edge(p1, p2, pt);
-                let e1 = edge(p2, p0, pt);
-                let e2 = edge(p0, p1, pt);
-                if !((e0 > 0.0 || (e0 == 0.0 && tl0))
-                    && (e1 > 0.0 || (e1 == 0.0 && tl1))
-                    && (e2 > 0.0 || (e2 == 0.0 && tl2)))
-                {
-                    continue;
-                }
-                let b0 = e0 * inv_area;
-                let b1 = e1 * inv_area;
-                let b2 = e2 * inv_area;
-                let mut rgba = [
-                    b0 * c0[0] + b1 * c1[0] + b2 * c2[0],
-                    b0 * c0[1] + b1 * c1[1] + b2 * c2[1],
-                    b0 * c0[2] + b1 * c1[2] + b2 * c2[2],
-                    b0 * c0[3] + b1 * c1[3] + b2 * c2[3],
-                ];
-                if let Some(tex) = texture {
-                    let u = b0 * v0.u + b1 * v1.u + b2 * v2.u;
-                    let v = b0 * v0.v + b1 * v1.v + b2 * v2.v;
-                    let sample = sample_bilinear(tex, u, v);
-                    for i in 0..4 {
-                        rgba[i] *= sample[i];
-                    }
-                }
-                let pixel = colour(rgba[0], rgba[1], rgba[2], rgba[3]);
-                if pixel.3 > 0 {
-                    canvas.blend(row_off + px as usize, pixel, 255);
-                }
+        Some(colour(rgba[0], rgba[1], rgba[2], rgba[3]))
+    }
+}
+
+fn paint_mesh_triangle(canvas: &mut Canvas, texture: Option<&RgbaImage>, tri: &MeshTriangle) {
+    let [x0, y0, x1, y1] = tri.tri.region;
+    for py in y0..y1 {
+        let row_off = py as usize * canvas.width;
+        for px in x0..x1 {
+            if let Some(pixel) = tri.shade(texture, px, py)
+                && pixel.3 > 0
+            {
+                canvas.blend(row_off + px as usize, pixel, 255);
             }
         }
     }
@@ -1414,45 +1757,81 @@ fn paint_text(
     c: Colour,
     clip: [i32; 4],
 ) {
-    let (x, y) = at;
     let [cl, ct, cr, cb] = clip;
+    for place in glyph_places(at, s, &spec) {
+        let [left, top, w, h] = place.rect;
+        for row in (ct - top).max(0)..(cb - top).min(h) {
+            let py = top + row;
+            for col in (cl - left).max(0)..(cr - left).min(w) {
+                let px = left + col;
+                let coverage = u32::from(place.coverage(&spec, row, col));
+                if coverage > 0 {
+                    canvas.blend(py as usize * canvas.width + px as usize, c, coverage);
+                }
+            }
+        }
+    }
+}
+
+/// Where one glyph of a text lands, in the text's pixels.
+pub(crate) struct GlyphPlace {
+    /// `[left, top, width, height]`, width and height positive.
+    pub(crate) rect: [i32; 4],
+    pub(crate) glyph: font::Glyph,
+}
+
+impl GlyphPlace {
+    /// Coverage at `(row, col)` of `rect`: the atlas texel, or for a scaled text the bilinear sample in `f64`.
+    pub(crate) fn coverage(&self, spec: &TextSpec, row: i32, col: i32) -> u8 {
+        let g = self.glyph;
+        let width = spec.atlas.width as usize;
+        if spec.factor == 1.0 {
+            let texel = (i32::from(g.y) + row) as usize * width + (i32::from(g.x) + col) as usize;
+            return spec.atlas.coverage[texel];
+        }
+        let source = |pixel: i32, length: u8| {
+            let edge = usize::from(length - 1);
+            let coord = ((f64::from(pixel) + 0.5) / spec.factor - 0.5).clamp(0.0, edge as f64);
+            let low = coord as usize;
+            (low, (low + 1).min(edge), coord.fract())
+        };
+        let (y0, y1, fy) = source(row, g.h);
+        let row_at = |off: usize| (usize::from(g.y) + off) * width + usize::from(g.x);
+        let (r0, r1) = (row_at(y0), row_at(y1));
+        let (x0, x1, fx) = source(col, g.w);
+        let sample = |r: usize| {
+            let a = f64::from(spec.atlas.coverage[r + x0]);
+            let b = f64::from(spec.atlas.coverage[r + x1]);
+            a + (b - a) * fx
+        };
+        let (upper, lower) = (sample(r0), sample(r1));
+        (upper + (lower - upper) * fy).round() as u8
+    }
+}
+
+/// The glyphs of `s` drawn at `at` (the text box's top-left), in order; empty glyphs left out.
+pub(crate) fn glyph_places(at: (i32, i32), s: &str, spec: &TextSpec) -> Vec<GlyphPlace> {
+    let (x, y) = at;
     let baseline = y + spec.ascent;
+    let mut places = Vec::new();
     if spec.factor == 1.0 {
         let mut pen_64 = x * 64;
         for ch in s.chars() {
             let g = spec.atlas.glyph(spec.font, ch);
-            let left = ((pen_64 + 32) >> 6) + i32::from(g.left);
-            let top = baseline + i32::from(g.top);
-            for row in 0..i32::from(g.h) {
-                let py = top + row;
-                if py < ct || py >= cb {
-                    continue;
-                }
-                for col in 0..i32::from(g.w) {
-                    let px = left + col;
-                    if px < cl || px >= cr {
-                        continue;
-                    }
-                    let texel = (i32::from(g.y) + row) as usize * spec.atlas.width as usize
-                        + (i32::from(g.x) + col) as usize;
-                    let coverage = u32::from(spec.atlas.coverage[texel]);
-                    if coverage > 0 {
-                        canvas.blend(py as usize * canvas.width + px as usize, c, coverage);
-                    }
-                }
+            if g.w > 0 && g.h > 0 {
+                let left = ((pen_64 + 32) >> 6) + i32::from(g.left);
+                let top = baseline + i32::from(g.top);
+                places.push(GlyphPlace {
+                    rect: [left, top, i32::from(g.w), i32::from(g.h)],
+                    glyph: g,
+                });
             }
             pen_64 += g.advance_64;
         }
-        return;
+        return places;
     }
 
     let scaled = |v: f64| (v * spec.factor).round() as i32;
-    let source = |pixel: i32, length: u8| {
-        let edge = usize::from(length - 1);
-        let coord = ((f64::from(pixel) + 0.5) / spec.factor - 0.5).clamp(0.0, edge as f64);
-        let low = coord as usize;
-        (low, (low + 1).min(edge), coord.fract())
-    };
     let mut pen = 0.0_f64;
     for ch in s.chars() {
         let g = spec.atlas.glyph(spec.font, ch);
@@ -1461,37 +1840,14 @@ fn paint_text(
             let gh = scaled(f64::from(g.h)).max(1);
             let left = x + scaled(pen + f64::from(g.left));
             let top = baseline + scaled(f64::from(g.top));
-            for row in 0..gh {
-                let py = top + row;
-                if py < ct || py >= cb {
-                    continue;
-                }
-                let (y0, y1, fy) = source(row, g.h);
-                let row_at = |off: usize| {
-                    (usize::from(g.y) + off) * spec.atlas.width as usize + usize::from(g.x)
-                };
-                let (r0, r1) = (row_at(y0), row_at(y1));
-                for col in 0..gw {
-                    let px = left + col;
-                    if px < cl || px >= cr {
-                        continue;
-                    }
-                    let (x0, x1, fx) = source(col, g.w);
-                    let sample = |r: usize| {
-                        let a = f64::from(spec.atlas.coverage[r + x0]);
-                        let b = f64::from(spec.atlas.coverage[r + x1]);
-                        a + (b - a) * fx
-                    };
-                    let (upper, lower) = (sample(r0), sample(r1));
-                    let coverage = (upper + (lower - upper) * fy).round() as u32;
-                    if coverage > 0 {
-                        canvas.blend(py as usize * canvas.width + px as usize, c, coverage);
-                    }
-                }
-            }
+            places.push(GlyphPlace {
+                rect: [left, top, gw, gh],
+                glyph: g,
+            });
         }
         pen += f64::from(g.advance_64) / 64.0;
     }
+    places
 }
 
 // SAFETY: the overlay table is lent synchronously. Each operation has exclusive
@@ -1509,14 +1865,31 @@ fn px(n: f32) -> i32 {
 }
 
 fn clamp_rgba_f32(rgba: [f32; 4]) -> [f32; 4] {
-    rgba.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+    rgba.map(|v| if v.is_finite() { flush(v.clamp(0.0, 1.0)) } else { 0.0 })
 }
 
 fn overdrive_tint(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
-    let rgb = |v: f32| if v.is_finite() { v.clamp(0.0, 2.0) } else { 0.0 };
-    let alpha = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+    let rgb = |v: f32| if v.is_finite() { flush(v.clamp(0.0, 2.0)) } else { 0.0 };
+    let alpha = if a.is_finite() { flush(a.clamp(0.0, 1.0)) } else { 0.0 };
     [rgb(r), rgb(g), rgb(b), alpha]
 }
+
+/// `v`, or 0 when it is nearer 0 than [`TINY_COORDINATE`].
+fn coordinate(v: f32) -> f32 {
+    if v.abs() < TINY_COORDINATE { 0.0 } else { v }
+}
+
+/// `v`, or +0 when it is nearer 0 than 2^-125.
+///
+/// A card may flush results below `f32::MIN_POSITIVE` (2^-126) to zero, before or after rounding, or keep them; the
+/// CPU keeps them. Flushing every colour and texture-coordinate step at 2^-125 on both sides makes the choice
+/// moot: a value below it is 0 either way, and a value at or above it is a normal number both round alike. Such
+/// values are far below one 255th, so no colour drawn changes.
+pub(crate) fn flush(v: f32) -> f32 {
+    if v.abs() < FLUSH_BELOW { 0.0 } else { v }
+}
+
+const FLUSH_BELOW: f32 = f32::MIN_POSITIVE * 2.0; // 2^-125
 
 fn colour(r: f32, g: f32, b: f32, a: f32) -> Colour {
     let part = |n: f32| {
@@ -1955,7 +2328,13 @@ pub struct ModFrame {
 }
 
 impl ModCanvas {
+    /// Runs `draw` and paints what it drew on the CPU.
     pub fn render(&mut self, output: (u32, u32), draw: impl FnOnce(&Overlay)) -> Option<ModFrame> {
+        self.collect(output, draw).rasterize()
+    }
+
+    /// Runs `draw` and keeps what it drew, to be painted on the CPU ([`DrawList::rasterize`]) or the card.
+    pub fn collect(&mut self, output: (u32, u32), draw: impl FnOnce(&Overlay)) -> DrawList {
         let (w, h) = output;
         let mut list = List::new(output, self);
         draw(&Overlay {
@@ -1994,6 +2373,37 @@ impl ModCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn circle_distance_is_what_hypotf_gave() {
+        // `distance` replaced `f32::hypot` (the C library's `hypotf`) so the card can compute it too; on glibc
+        // 2.35 and later they agree for every input, so no circle's pixels changed.
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let edges = [0.0, -0.0, 0.5, 1e-45, 1e-38, 1e-20, 3.0, 4.0, 1e19, 3e38, f32::MAX, f32::INFINITY];
+        for &dx in &edges {
+            for &dy in &edges {
+                assert_eq!(distance(dx, dy).to_bits(), dx.hypot(dy).to_bits(), "({dx}, {dy})");
+            }
+        }
+        for _ in 0..2_000_000 {
+            let bits = next();
+            // Pixel-centre offsets on a 4K panel, and any finite floats.
+            let (dx, dy) = if bits & 1 == 0 {
+                let at = |v: u64| (v % 8_000_000) as f32 / 1024.0 - 3906.0;
+                (at(bits >> 1), at(bits >> 33))
+            } else {
+                let any = |v: u64| f32::from_bits(v as u32 & 0x7F7F_FFFF);
+                (any(bits >> 1), any(bits >> 32))
+            };
+            assert_eq!(distance(dx, dy).to_bits(), dx.hypot(dy).to_bits(), "({dx:e}, {dy:e})");
+        }
+    }
 
     #[test]
     fn nested_clip_stack_culls_disjoint_items_and_clips_rect_line_text_and_canvas_pixels() {
@@ -2172,7 +2582,7 @@ mod tests {
     ) -> Option<ModFrame> {
         let mut list = List::new(output, images);
         draw(&mut list);
-        list.finish()
+        list.finish().rasterize()
     }
 
     fn encode_image_bytes(img: &RgbaImage, format: image::ImageFormat) -> Vec<u8> {
@@ -2722,5 +3132,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A scene with every kind of item, `nudge` changing one number of it (0: none) and `atlas` the canvas a mesh
+    /// and an image read.
+    fn scene(d: &Overlay, atlas: u32, nudge: u32) {
+        let n = |value: f32, which: u32| if nudge == which { f32::from_bits(value.to_bits() + 1) } else { value };
+        unsafe {
+            let c = d.ctx;
+            (d.rect)(c, 1.0, 2.0, n(30.0, 1), 20.0, 0.2, 0.3, 0.4, 0.9, 3.0);
+            (d.outline)(c, 4.0, 5.0, 20.0, 10.0, 0.9, n(0.1, 2), 0.1, 1.0, 2.0, 1.0);
+            (d.line)(c, 0.0, 0.0, 40.0, n(30.0, 3), 1.0, 1.0, 1.0, 1.0, 1.0);
+            let text = if nudge == 4 { "Players 33" } else { "Players 32" };
+            (d.text)(c, 2.0, 22.0, Utf8::new(text), 1.0, 1.0, 1.0, 1.0, 1.0, 0);
+            (d.circle)(c, 20.0, 20.0, n(6.0, 5), 0.5, 0.5, 1.0, 1.0, 0.0);
+            (d.triangle)(c, 1.0, 1.0, 9.0, 2.0, 4.0, n(8.0, 6), 1.0, 0.0, 0.0, 1.0);
+            let corners = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, n(0.5, 7)], [0.0, 0.0, 1.0, 1.0], [1.0; 4]];
+            (d.rect_gradient)(c, 30.0, 2.0, 8.0, 8.0, corners.as_ptr());
+            assert_eq!((d.canvas_draw)(c, atlas, 10.0, 10.0, n(6.0, 8), 6.0, 1.0, 1.0, 1.0, 1.0), 1);
+            assert_eq!((d.canvas_draw_add)(c, atlas, 12.0, 12.0, 6.0, 6.0, n(1.2, 9), 1.0, 1.0, 1.0), 1);
+            let v = |x, y, u, v| MeshVertex { x, y, u, v, r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+            let vertices = [v(2.0, 2.0, 0.0, 0.0), v(30.0, 3.0, 1.0, 0.0), v(28.0, 28.0, n(1.0, 10), 1.0)];
+            let indices = if nudge == 11 { [0, 2, 1] } else { [0, 1, 2] };
+            (d.draw_mesh)(c, atlas, vertices.as_ptr(), 3, indices.as_ptr(), 3);
+            if nudge == 12 {
+                (d.rect)(c, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_paints_as_the_last_only_when_nothing_in_it_changed() {
+        let output = (48, 32);
+        let mut images = ModCanvas::default();
+        let mut atlas = 0;
+        let texels: Vec<u8> = (0..8 * 8 * 4).map(|i| (i * 29 % 256) as u8).collect();
+        let _ = images.collect(output, |d| unsafe {
+            atlas = (d.canvas_create)(d.ctx, 8, 8);
+            assert_eq!((d.canvas_update)(d.ctx, atlas, texels.as_ptr(), texels.len(), 0), 1);
+        });
+        let first = images.collect(output, |d| scene(d, atlas, 0));
+        let pixels = first.rasterize().unwrap().pixels;
+        let last = first.remember();
+
+        // The same calls again: the same list, and the same pixels.
+        let again = images.collect(output, |d| scene(d, atlas, 0));
+        assert!(again.paints_as(&last), "an unchanged scene");
+        assert_eq!(again.rasterize().unwrap().pixels, pixels);
+
+        // One number one step off, a word, the order of a mesh's corners or one more item. A number the list keeps
+        // (circles, triangles, gradients, additive tints, mesh vertices) is a change; one rounded to whole pixels or
+        // to a byte when collected (a rect's size, an outline's colour, a line's end, a canvas's size) may not be,
+        // and then the pixels must be the same too.
+        for nudge in 1..=12 {
+            let changed = images.collect(output, |d| scene(d, atlas, nudge));
+            if [4, 5, 6, 7, 9, 10, 11, 12].contains(&nudge) {
+                assert!(!changed.paints_as(&last), "change {nudge} unnoticed");
+            } else if changed.paints_as(&last) {
+                assert_eq!(changed.rasterize().unwrap().pixels, pixels, "change {nudge} taken for none");
+            }
+        }
+        let elsewhere = images.collect((49, 32), |d| scene(d, atlas, 0));
+        assert!(!elsewhere.paints_as(&last), "another output size");
+
+        // The canvas the scene reads, changed in place while no list holds it: a change, though the calls are the same.
+        drop(again);
+        let _ = images.collect(output, |d| unsafe {
+            assert_eq!((d.canvas_update_rect)(d.ctx, atlas, 0, 0, 1, 1, [9u8, 9, 9, 9].as_ptr(), 4, 0), 1);
+        });
+        let after_update = images.collect(output, |d| scene(d, atlas, 0));
+        assert!(!after_update.paints_as(&last), "a changed canvas unnoticed");
+
+        // The same canvas again after it was remembered: the same.
+        let last = after_update.remember();
+        assert!(images.collect(output, |d| scene(d, atlas, 0)).paints_as(&last));
     }
 }

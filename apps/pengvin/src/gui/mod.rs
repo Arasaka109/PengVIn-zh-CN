@@ -1437,6 +1437,12 @@ impl App {
                         state.output.line(&format!("pengvin: {message}"));
                         app.set_message(s(match kind {
                             "game" => "Title files missing",
+                            "driver"
+                                if state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok())
+                                    .is_some_and(|loaded| view::lacks_radv(&loaded.resolved.settings)) =>
+                            {
+                                view::RADV_MISSING
+                            }
                             "driver" => "Vulkan driver unavailable",
                             "requirement" => message.lines().next().unwrap_or(&message),
                             "build" => "Build failed",
@@ -2773,6 +2779,28 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     app.app().set_checks_open(true);
     swap(was);
     app.state.borrow_mut().gpus = picked;
+    // The same checks with a DualSense whose hidraw node this user may not write.
+    let controller = crate::run::plan::Controller {
+        name: "Sony Interactive Entertainment DualSense Edge Wireless Controller".to_owned(),
+        off: "Trigger effects and the light bar are off",
+        rule: pengvin_core::paths::data_home().join("udev/70-dualsense.rules"),
+    };
+    let notes = |add: Option<crate::run::plan::Note>| {
+        let mut state = app.state.borrow_mut();
+        let loaded = state.snapshot.as_mut().and_then(|snapshot| snapshot.loaded.as_mut().ok());
+        if let Some(Ok(notes)) = loaded.map(|loaded| loaded.plan.as_mut()) {
+            match add {
+                Some(note) => notes.push(note),
+                None => notes.retain(|note| !matches!(note, crate::run::plan::Note::Controller(_))),
+            }
+        }
+    };
+    notes(Some(crate::run::plan::Note::Controller(controller)));
+    app.fill();
+    let controller_path = folder.join("checks-controller.png");
+    surface.save(&controller_path)?;
+    println!("{}", controller_path.display());
+    notes(None);
     app.fill();
     app.app().set_checks_open(false);
     app.app().set_fluxer_open(true);
@@ -3083,6 +3111,30 @@ mod tests {
     fn settled(surface: &pengvin_gui::Offscreen) -> Vec<slint::Rgb8Pixel> {
         surface.frame();
         surface.frame()
+    }
+
+    #[test]
+    fn a_driver_refusal_sends_to_the_dll_manager_only_when_patched_radv_is_missing() {
+        let _surface = pengvin_gui::Offscreen::new(1100, 700).expect("offscreen window");
+        let folder = tempfile::tempdir().unwrap();
+        let installed = folder.path().join("installed");
+        let icd = installed.join("mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json");
+        std::fs::create_dir_all(icd.parent().unwrap()).unwrap();
+        std::fs::write(&icd, "{}").unwrap();
+        let empty = folder.path().join("empty");
+        let manifest = format!("vulkan = {{ icd = \"{}\", family = \"radv\" }}", folder.path().join("none.json").display());
+        // (deps, driver table, sent to the DLL Manager)
+        let cases = [(&empty, "", true), (&installed, "", false), (&empty, manifest.as_str(), false)];
+        for (deps, driver, want) in cases {
+            let file = folder.path().join("config.toml");
+            std::fs::write(&file, format!("[paths]\ndeps = \"{}\"\n[driver]\n{driver}\n", deps.display())).unwrap();
+            let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(folder.path().join("gui.json")), None, None, None);
+            app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+            let failure = Failure::Driver("no driver".to_owned());
+            app.feed.said.lock().unwrap().push(Said::Event(Event::refused(&failure)));
+            app.drain();
+            assert_eq!(app.app().get_message() == view::RADV_MISSING, want, "deps {} with [driver] {driver:?}", deps.display());
+        }
     }
 
     #[test]

@@ -58,7 +58,7 @@ mod tests {
     use pengvin_shader::{HostGfx, Target};
 
     #[test]
-    fn nvidia_cascade_rows_use_rebased_addresses_and_rdna4_requires_rows() {
+    fn nvidia_cascade_rows_use_rebased_addresses_and_radeon_requires_rows() {
         // Skip only the digest check for the synthetic input.
         static CASCADE: LazyLock<[Shader; 1]> = LazyLock::new(|| {
             let shader = SHADERS.iter().find(|s| s.name == "cascade").unwrap();
@@ -68,6 +68,10 @@ mod tests {
             }]
         });
         let nvidia = crate::vk::host::nvidia_target();
+        let rdna2 = Target {
+            gfx: HostGfx::Gfx10_3,
+            ..Target::default()
+        };
         let rdna4 = Target {
             gfx: HostGfx::Gfx12,
             ..Target::default()
@@ -79,6 +83,8 @@ mod tests {
         let cases = [
             (nvidia, true, Some(rebased_rows)),
             (nvidia, false, Some(rebased)),
+            (rdna2, true, Some(rows)),
+            (rdna2, false, None),
             (rdna4, true, Some(rows)),
             (rdna4, false, None),
         ];
@@ -102,7 +108,8 @@ mod tests {
                 select_in(&*CASCADE, &[0; 3096], &opts).map(|module| module.variant.bytes);
             assert!(
                 selected == expected,
-                "NVIDIA={} mesh_rows={mesh_rows}",
+                "gfx={:?} NVIDIA={} mesh_rows={mesh_rows}",
+                target.gfx,
                 target.nvidia_shapes
             );
         }

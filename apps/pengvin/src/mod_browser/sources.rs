@@ -540,6 +540,30 @@ pub(super) fn checkout_dir(cache: &Path, link: &SourceLink) -> PathBuf {
     checkouts_dir(cache).join(link.cache_key())
 }
 
+/// Checkout of a catalog entry's pinned source `link`. It sits apart from the added sources'
+/// checkouts, which [`prune_checkouts`] deletes on every reload, so it is kept between installs.
+pub(super) fn pinned_dir(cache: &Path, link: &SourceLink) -> PathBuf {
+    pinned_checkouts_dir(cache).join(link.cache_key())
+}
+
+fn pinned_checkouts_dir(cache: &Path) -> PathBuf {
+    cache.join("linked")
+}
+
+/// Deletes the pinned checkouts of links not in `links`, so an old pin's checkout goes once the
+/// catalog moves to another. Callers hold the build lock.
+pub(super) fn prune_pinned(cache: &Path, links: &[&SourceLink]) {
+    let keep: HashSet<String> = links.iter().map(|link| link.cache_key()).collect();
+    let Ok(entries) = fs::read_dir(pinned_checkouts_dir(cache)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_none_or(|name| !keep.contains(name)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Deletes the checkouts of sources no longer in `links`. Callers hold the build lock.
 pub(super) fn prune_checkouts(cache: &Path, links: &[SourceLink]) {
     let keep: HashSet<String> = links.iter().map(SourceLink::cache_key).collect();
@@ -750,8 +774,11 @@ pub(super) fn read_checkout(checkout: &Path, link: &SourceLink, commit: String) 
     };
 
     for item in &mut catalog.mods {
-        // The tree is always read from the checkout, never taken from the catalog.
-        item.source_tree = if item.has_source() { tree_oid(&root, &item.path).unwrap_or_default() } else { String::new() };
+        // The tree is always read from the checkout, never taken from the catalog. A mod with a
+        // source link builds from another repository, at the commit its link names.
+        if item.source_link.is_none() {
+            item.source_tree = if item.path.is_empty() { String::new() } else { tree_oid(&root, &item.path).unwrap_or_default() };
+        }
     }
     Ok(FetchedSource { commit, root, contents, catalog })
 }
@@ -1140,6 +1167,27 @@ mod tests {
         assert!(checkout_dir(tmp.path(), &kept).is_dir());
         assert!(!checkout_dir(tmp.path(), &gone).exists());
         assert!(!has_stale_checkouts(tmp.path(), &links));
+    }
+
+    #[test]
+    fn pinned_checkouts_outlive_a_reload_and_go_with_their_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = |commit: char| {
+            SourceLink::parse(&format!("https://github.com/a/map/tree/{}/map", commit.to_string().repeat(40))).unwrap()
+        };
+        let (current, old) = (pin('a'), pin('b'));
+        fs::create_dir_all(pinned_dir(tmp.path(), &current)).unwrap();
+        fs::create_dir_all(pinned_dir(tmp.path(), &old)).unwrap();
+
+        // A Browse reload with no added sources neither waits on them nor deletes them.
+        assert!(!has_stale_checkouts(tmp.path(), &[]));
+        prune_checkouts(tmp.path(), &[]);
+        assert!(pinned_dir(tmp.path(), &current).is_dir() && pinned_dir(tmp.path(), &old).is_dir());
+
+        // An install keeps only the pins the catalog names now.
+        prune_pinned(tmp.path(), &[&current]);
+        assert!(pinned_dir(tmp.path(), &current).is_dir());
+        assert!(!pinned_dir(tmp.path(), &old).exists());
     }
 
     fn git(dir: &Path, args: &[&str]) {

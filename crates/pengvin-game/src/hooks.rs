@@ -79,6 +79,7 @@ pub struct Hooks {
     pub bvh: Option<Bvh>,
     pub vignette: Option<Vignette>,
     pub heat_haze: Option<Function>,
+    pub world_markers: Option<Function>,
     pub frame_heartbeat: Option<Function>,
     pub tree_lod: Option<TreeLod>,
     pub index_lookup: Option<Function>,
@@ -309,6 +310,7 @@ impl Hooks {
             ("release_dependencies", "release", self.release_dependencies),
             ("watchdog", "frame_heartbeat", self.frame_heartbeat),
             ("heat_haze", "active", self.heat_haze),
+            ("world_markers", "bind", self.world_markers),
         ] {
             if let Some(site) = site {
                 site.entries(group, entry, &mut out);

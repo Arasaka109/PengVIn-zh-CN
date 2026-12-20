@@ -493,6 +493,14 @@ pub fn group_of<'a>(entries: &'a [Entry], key: &str) -> Option<(&'a str, bool)> 
     entries.iter().find(|entry| entry.key == key).map(|entry| (entry.group, entry.diagnostic))
 }
 
+pub const RADV_MISSING: &str = "Install Patched RADV in the DLL Manager.";
+
+/// Whether a run refused for its driver lacks the patched RADV: the only driver it can lack but a manifest
+/// the config names, which the DLL Manager cannot install.
+pub fn lacks_radv(settings: &settings::Settings) -> bool {
+    !matches!(settings.driver.vulkan, settings::Vulkan::Manifest { .. }) && !settings.paths.radv_icd().is_file()
+}
+
 pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let check = |title: &str, detail: String, mark: Mark, action: CheckAction| CheckItem {
         title: s(title),
@@ -500,6 +508,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         mark,
         action,
         parts: ModelRc::default(),
+        command: SharedString::default(),
     };
     let home = pengvin_core::paths::home();
     let loaded = match &snapshot.loaded {
@@ -550,6 +559,13 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,
+            Note::Controller(pad) => {
+                let detail = format!("{}. Run this, then reconnect the controller.", pad.off);
+                let mut item = check(&pad.name, detail, Mark::Note, CheckAction::None);
+                item.command = s(pad.command());
+                checks.push(item);
+                continue;
+            }
         };
         checks.push(check(title, detail.to_owned(), Mark::Note, action));
     }
@@ -614,6 +630,7 @@ fn card(bus: &Bus) -> CheckItem {
         mark: if short.is_empty() { Mark::Ok } else { Mark::Note },
         action: if bus.narrowed.is_some() && bus.link.is_some() { CheckAction::Lanes } else { CheckAction::None },
         parts: model(short),
+        command: SharedString::default(),
     }
 }
 

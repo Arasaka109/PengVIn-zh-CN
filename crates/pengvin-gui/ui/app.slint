@@ -47,7 +47,7 @@ export enum SettingKind { toggle, choice, text, path, bindings, slider }
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }
 // One of the things a check row sums up, shown when the row is opened.
 export struct CheckPart { title: string, detail: string, mark: Mark }
-export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction, parts: [CheckPart] }
+export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction, parts: [CheckPart], command: string }
 export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float }
 export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, warn: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
@@ -793,6 +793,31 @@ component Header inherits Rectangle {
     }
 }
 
+component InstallCommand inherits Rectangle {
+    in property <string> command;
+    property <bool> copied;
+    border-radius: Ink.control-radius;
+    background: Ink.well;
+    Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
+    HorizontalLayout {
+        padding-left: Ink.space-3; padding-right: Ink.space-1; spacing: Ink.space-2;
+        padding-top: Ink.space-1; padding-bottom: Ink.space-1;
+        line := TextInput {
+            text: root.command; read-only: true; single-line: false; wrap: word-wrap;
+            font-family: Ink.mono-family; font-size: Ink.mono-size; color: Ink.text;
+            horizontal-stretch: 1; vertical-alignment: center; text-cursor-width: 0px; min-height: self.preferred-height;
+            selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
+        }
+        VerticalLayout { alignment: center;
+            Action {
+                label: root.copied ? "Copied" : "Copy command"; icon: root.copied ? "check" : "copy";
+                kind: ActionKind.quiet; target-height: 32px;
+                activate => { line.select-all(); line.copy(); line.clear-selection(); root.copied = true; }
+            }
+        }
+    }
+}
+
 // A check: its mark, what it found, and its fix where there is one. A row with parts opens to them anywhere on it.
 component StatusRow inherits Pressable {
     in property <CheckItem> item;
@@ -827,6 +852,7 @@ component StatusRow inherits Pressable {
             if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: "Open DLL Manager"; enabled: App.free; activate => { App.open-setup(); } } }
             if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: "Choose folder…"; kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }
         }
+        if root.item.command != "": VerticalLayout { padding-left: 18px + Ink.space-3; InstallCommand { command: root.item.command; } }
         if root.open: VerticalLayout {
             padding-left: 18px + Ink.space-3; spacing: Ink.space-2;
             for part in root.item.parts: HorizontalLayout {
@@ -2101,31 +2127,6 @@ component SettingsNav inherits Rectangle {
     NavItem { x: 0px; y: root.own-top + root.pitch * 4; width: parent.width; title: "Diagnostics"; icon: "activity"; selected: root.own == 4; activate => { Nav.go(Page.logs); } }
     NavItem { x: 0px; y: root.own-top + root.pitch * 5; width: parent.width; title: "Privacy"; icon: "shield"; selected: root.own == 5; activate => { Nav.go(Page.privacy); } }
     if App.controls-ready: NavItem { x: 0px; y: root.own-top + root.pitch * 6; width: parent.width; title: "Controls"; icon: "gamepad"; selected: root.own == 6; activate => { root.go(3); } }
-}
-
-component InstallCommand inherits Rectangle {
-    in property <string> command;
-    property <bool> copied;
-    border-radius: Ink.control-radius;
-    background: Ink.well;
-    Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
-    HorizontalLayout {
-        padding-left: Ink.space-3; padding-right: Ink.space-1; spacing: Ink.space-2;
-        padding-top: Ink.space-1; padding-bottom: Ink.space-1;
-        line := TextInput {
-            text: root.command; read-only: true; single-line: false; wrap: word-wrap;
-            font-family: Ink.mono-family; font-size: Ink.mono-size; color: Ink.text;
-            horizontal-stretch: 1; vertical-alignment: center; text-cursor-width: 0px; min-height: self.preferred-height;
-            selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
-        }
-        VerticalLayout { alignment: center;
-            Action {
-                label: root.copied ? "Copied" : "Copy command"; icon: root.copied ? "check" : "copy";
-                kind: ActionKind.quiet; target-height: 32px;
-                activate => { line.select-all(); line.copy(); line.clear-selection(); root.copied = true; }
-            }
-        }
-    }
 }
 
 component StepRow inherits Rectangle {

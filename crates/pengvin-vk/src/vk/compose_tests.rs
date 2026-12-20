@@ -262,7 +262,7 @@ fn present_mixed_sdr_pq_keeps_the_existing_grid_path() {
 
 #[test]
 fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() {
-    use floating::{Element, Layout, publish};
+    use floating::{Element, Layout, MarkerId, publish};
     let ctx = VkContext::global().unwrap();
     let runner = Runner::new(ctx).unwrap();
     let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
@@ -270,7 +270,7 @@ fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() 
     let texture = |data: &[u8]| upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), data);
     let scene = texture(&[0, 0, 0, 255].repeat((W * H) as usize));
     let mut pixels = vec![0; (W * H * 4) as usize];
-    for x in [57, 91, 109] {
+    for x in [57, 63, 68, 91, 109] {
         let start = ((36 * W + x) * 4) as usize;
         pixels[start..start + 4].fill(128);
     }
@@ -278,19 +278,29 @@ fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() 
     let planes = [&scene, &hud].map(|image| Plane { image, space: Space::Srgb, source: None, placement: None, key: None });
     let mut over = composer.split(&planes, extent, true).unwrap();
     composer.cache_layer(&mut over, extent, false).unwrap();
-    let layout = |x: f32| Layout {
+    let marker = |handle, x, size| Element {
+        id: MarkerId { handle, mesh: 7 },
+        center: [x, 36.0],
+        size,
+    };
+    let layout = |x: f32, badge: f32| Layout {
         canvas: [128.0, 72.0],
         image: hud.image,
         elements: vec![
-            Element { key: (1, 0), center: [64.0, 36.0], size: [128.0, 72.0] },
-            Element { key: (2, 0), center: [x + 6.0, 36.0], size: [12.0, 8.0] },
-            Element { key: (3, 0), center: [92.0, 36.0], size: [8.0, 8.0] },
-            Element { key: (3, 0), center: [110.0, 36.0], size: [8.0, 8.0] },
+            marker(1, 64.0, [128.0, 72.0]),
+            // Two identical passes over the same region must share a match.
+            marker(2, x + 6.0, [12.0, 8.0]),
+            marker(2, x + 6.0, [12.0, 8.0]),
+            marker(4, badge, [8.0, 6.0]),
+            marker(3, 92.0, [8.0, 8.0]),
+            marker(5, 110.0, [8.0, 8.0]),
         ],
     };
-    publish(501, layout(29.0));
-    publish(502, layout(53.0));
-    publish(503, layout(71.0));
+    // The badge overlaps the marker at 63 and extends past it to 68.
+    // The title rounds their positions independently.
+    publish(501, layout(29.0, 42.05));
+    publish(502, layout(53.0, 66.0));
+    publish(503, layout(71.0, 84.0));
     over.track_hud(502, extent, planes.len());
 
     let draw = |remaining| runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
@@ -301,7 +311,8 @@ fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() 
     for (remaining, expected) in [(2.0/3.0, 41), (1.0/3.0, 49), (0.0, 57)] {
         let shown = draw(remaining);
         let lit: Vec<_> = (0..W).filter(|&x| pixel(&shown, x, 36)[0] > 0).collect();
-        assert_eq!(lit, [expected, 91, 109], "remaining {remaining}");
+        assert_eq!(lit, [expected, expected + 6, expected + 11, 91, 109], "remaining {remaining}");
+        assert_eq!(pixel(&shown, expected + 6, 36), pixel(&shown, expected, 36), "draw the overlap once");
     }
     let half_pixel = draw(0.5 / 24.0);
     for x in [56, 57] {
@@ -340,6 +351,8 @@ fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
                 extent,
                 &over,
                 None,
+                None,
+                None,
                 &[],
                 false,
             );
@@ -350,6 +363,84 @@ fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
         assert!(composer.split(&pq, extent, true).is_none(), "a PQ plane is composed whole, before generation");
         assert!(composer.split(&planes, extent, false).is_none(), "an HDR10 output is composed whole, before generation");
     }
+}
+
+#[test]
+fn a_frame_shown_after_generation_carries_the_mods_overlay() {
+    // With AMD's frame generation the mods' overlay is a plane drawn over each frame shown (`Shown::mod_overlay`),
+    // as a present without generation draws it.
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
+    let scene_bytes: Vec<_> = (0..H)
+        .flat_map(|y| (0..W).flat_map(move |x| [(x * 2) as u8, (y * 3) as u8, ((x + y) % 251) as u8, 255]))
+        .collect();
+    let scene = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &scene_bytes);
+    let hud = upload(ctx, &runner, NativeImageDesc::tex2d(28, HUD_W, HUD_H, 1), &hud());
+    let (mod_w, mod_h) = (32, 16);
+    // Premultiplied: a translucent green panel with an opaque red stripe.
+    let mod_bytes: Vec<u8> = (0..mod_h)
+        .flat_map(|y| (0..mod_w).flat_map(move |x| if y == 7 { [255, 0, 0, 255] } else { [0, (x * 4) as u8, 0, 128] }))
+        .collect();
+    let mod_image = upload(ctx, &runner, NativeImageDesc::tex2d(28, mod_w, mod_h, 1), &mod_bytes);
+    let extent = VkExtent2D { width: W, height: H };
+    let planes = [
+        Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
+        Plane { image: &hud, space: Space::Srgb, source: None, placement: Some([0.25, 0.125, 0.95, 0.875]), key: None },
+    ];
+    let (x, y) = (W / 8, H / 4);
+    let placement = [
+        x as f32 / W as f32,
+        y as f32 / H as f32,
+        (x + mod_w) as f32 / W as f32,
+        (y + mod_h) as f32 / H as f32,
+    ];
+    let mod_overlay = Some(PerfHud {
+        plane: Plane { image: &mod_image, space: Space::Srgb, source: None, placement: Some(placement), key: None },
+        query: None,
+    });
+    // The controls' feedback: the same panel moved half its width right, over the mods' overlay.
+    let shift = (mod_w / 2) as f32 / W as f32;
+    let moved = [placement[0] + shift, placement[1], placement[2] + shift, placement[3]];
+    let controls = Some(PerfHud {
+        plane: Plane { image: &mod_image, space: Space::Srgb, source: None, placement: Some(moved), key: None },
+        query: None,
+    });
+    let whole = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        let overlays = Overlays { mod_overlay, ..Default::default() };
+        composer.record_with_overlays(cmd, &planes, (output, view, READ), extent, true, None, overlays);
+    });
+    let both = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        let overlays = Overlays { mod_overlay, controls, ..Default::default() };
+        composer.record_with_overlays(cmd, &planes, (output, view, READ), extent, true, None, overlays);
+    });
+    let over = composer.split(&planes, extent, true).expect("two SDR planes over a whole-screen scene split");
+    let shown_with = |mod_overlay, controls| {
+        let canvas = runner.canvas(&[87], None, W, H).unwrap();
+        let (frame, frame_view) = canvas.colour();
+        runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+            composer.record_scene(cmd, &planes, frame, frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            composer.record_shown(
+                cmd,
+                (frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                (output, view, READ),
+                extent,
+                &over,
+                mod_overlay,
+                controls,
+                None,
+                &[],
+                false,
+            );
+        })
+    };
+    let shown = shown_with(mod_overlay, None);
+    assert_eq!(shown, whole, "the frame shown holds the mods' overlay as a present without generation draws it");
+    assert_eq!(pixel(&shown, x + 3, y + 7)[..3], [0, 0, 255], "the overlay's opaque red stripe (BGRA) is on the frame");
+    assert_ne!(shown, shown_with(None, None), "without it the frame differs");
+    let shown_both = shown_with(mod_overlay, controls);
+    assert_eq!(shown_both, both, "the controls' feedback is drawn over the mods' overlay as a present without generation draws it");
+    assert_ne!(shown_both, shown, "the controls' feedback is on the frame");
 }
 
 /// `W`x`H` of R10G10B10A2 PQ codes, opaque: each texel's code for its column, per channel.
@@ -668,6 +759,8 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
             (output, view, READ),
             extent,
             &direct_over,
+            None,
+            None,
             Some(layered),
             &[],
             false,
@@ -953,6 +1046,8 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
             extent,
             &over,
             None,
+            None,
+            None,
             &[],
             false,
         );
@@ -1018,6 +1113,8 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
             (output, view, READ),
             extent,
             &over,
+            None,
+            None,
             None,
             &[],
             false,

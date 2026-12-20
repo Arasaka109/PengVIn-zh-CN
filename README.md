@@ -25,12 +25,12 @@ Windows is not and will not be supported. Nvidia support will come later.
 
 ## Install
 
-PengVIn's releases are signed by its maintainer and shared over [Radicle](https://radicle.xyz). The installer and the launcher's updates fetch them from there, so you need Radicle even with a Git clone.
+PengVIn's releases are signed by its maintainer and shared over [Radicle](https://radicle.dev). The installer and the launcher's updates fetch them from there, so you need Radicle even with a Git clone.
 
 Install Radicle:
 
 ```sh
-curl -sSf https://radicle.xyz/install | sh
+curl -sSfL https://radicle.dev/install | sh
 ```
 
 In a new terminal, create your Radicle identity and start its node:

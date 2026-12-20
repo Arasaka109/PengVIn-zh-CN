@@ -223,7 +223,7 @@ pub(super) const CLOUDS: Kernel = Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{SHADERS, select};
+    use super::super::{Architecture, SHADERS, select};
     use super::*;
     use pengvin_shader::{Addresses, Descriptors};
 
@@ -316,10 +316,10 @@ mod tests {
         let mut opts = gather();
         for (kernel, regs) in [(&GATHER, 64), (&TRANSMISSION, 80)] {
             opts.vgprs = regs;
-            for gfx in [HostGfx::Gfx11, HostGfx::Gfx12] {
+            for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
                 opts.target = Target {
                     gfx,
-                    gfx11_native_buffers: true,
+                    gfx11_native_buffers: gfx == HostGfx::Gfx11,
                     f2i_sat: true,
                     ..Target::default()
                 };
@@ -347,6 +347,18 @@ mod tests {
                 &opts,
                 &[|o| o.vgprs ^= 16, |o| o.target.log2 = true],
             );
+        }
+        for (name, arch) in [
+            ("final_gather_gfx103", Architecture::Rdna2),
+            ("final_gather_transmission_gfx103", Architecture::Rdna2),
+            ("final_gather_gfx11", Architecture::Rdna3),
+            ("final_gather_transmission_gfx11", Architecture::Rdna3),
+            ("final_gather_regular_gfx12", Architecture::Rdna4),
+            ("final_gather_gfx12", Architecture::Rdna4),
+        ] {
+            let shader = SHADERS.iter().find(|s| s.name == name).unwrap();
+            assert!(shader.architectures == [arch], "{name}");
+            assert!(shader.uses_raw_desc, "{name}");
         }
     }
 

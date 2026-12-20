@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=bd66bedcb0c35edd55cee7e90a3a0a9e207dce47
-unstable_base=36deab05da196d9c010de22f999f762330d55b90
+unstable_base=5ec094fc31eec9c5931dfc107080be83ed7941d0
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -87,7 +87,12 @@ box_tools() {
 
 find_radicle() {
   local folder folders
-  rad=$(command -v rad) || stop "Install Radicle to get PengVIn updates."
+  if ! rad=$(command -v rad); then
+    # The box sees the host's home folder, not Homebrew's or the system's programs.
+    [[ ${CONTAINER_ID:-} != "$box" ]] || ! contained ||
+      stop "Radicle is not visible in the $box Distrobox: install it with the command in the README, which puts it in ~/.radicle/bin."
+    stop "Install Radicle to get PengVIn updates."
+  fi
   IFS=: read -ra folders <<<"$PATH"
   for folder in "${folders[@]}"; do
     if [[ $folder == /* && -x $folder/rad && -x $folder/git-remote-rad ]]; then

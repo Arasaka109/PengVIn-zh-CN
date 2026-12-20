@@ -87,7 +87,7 @@ shaders! {
     cascade("cascade.mesh", ["-g0"]) {
         stage: Mesh(Grid, F32),
         matches: cascade::matches,
-        architectures: &[Architecture::Rdna4, Architecture::Nvidia],
+        architectures: &[Architecture::Rdna2, Architecture::Rdna4, Architecture::Nvidia],
         lds_dwords: 0,
         uses_raw_desc: false,
     }
@@ -387,6 +387,14 @@ shaders! {
     final_gather_gfx103("final_gather.comp", ["-DPENGVIN_GFX103"]) {
         stage: Compute(Raw, F32),
         matches: compute::GATHER,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    final_gather_transmission_gfx103("final_gather.comp", ["-DPENGVIN_GFX103", "-DFINAL_GATHER_TRANSMISSION"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::TRANSMISSION,
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,

@@ -337,6 +337,7 @@ pub(crate) struct TrackedTexture {
     stencil_twin: Option<(NativeImageHandle, Arc<NativeImage>)>,
     shared_shadow: bool,
     packed4: Option<Packed4>,
+    read_depth: Option<Box<ReadDepth>>,
     views: HashMap<ImageViewKey, View>,
     unmade_aliases: HashSet<ImageViewKey>,
     levels: Box<[Level]>,
@@ -405,6 +406,7 @@ impl TrackedTexture {
             stencil_twin: None,
             shared_shadow: false,
             packed4: None,
+            read_depth: None,
             views: HashMap::new(),
             unmade_aliases: HashSet::new(),
             levels: (0..shape.mips as usize * shape.layers() as usize)
@@ -1630,6 +1632,7 @@ impl Store {
                 e.twin.take(),
                 e.stencil_twin.take(),
                 e.packed4.take(),
+                e.read_depth.take(),
             );
             (e.va, e.size, was_husk, held, gone, pins, e.born)
         };
@@ -1676,7 +1679,7 @@ impl Store {
         }
         let pins = ResidencyPins(e.residency, e.pinned);
         sync::retire_since(
-            (e.views, e.vk_image, e.twin, e.stencil_twin, e.packed4, pins),
+            (e.views, e.vk_image, e.twin, e.stencil_twin, e.packed4, e.read_depth, pins),
             since.unwrap_or(e.born),
         );
     }
@@ -1898,6 +1901,48 @@ fn compute_size(desc: &ResourceDesc, layout: Option<&texture::Texture>) -> u64 {
         return base.max(vk_size);
     }
     base
+}
+
+struct ReadDepth {
+    view: View,
+    handle: NativeImageHandle,
+    image: Arc<NativeImage>,
+}
+
+pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, VkImageView)> {
+    use crate::vk::ffi::{VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_VIEW_TYPE_2D};
+
+    let (id, desc) = {
+        let store = read_store();
+        let id = store.at.get(&va)?.iter().copied().find(|id| {
+            store.entries.get(id).is_some_and(|e| e.native.is_some_and(|n| n.image == image))
+        })?;
+        let entry = store.entries.get(&id)?;
+        if entry.twin_uav_mask.load(std::sync::atomic::Ordering::Acquire) & 1 == 0 {
+            return None;
+        }
+        if let Some(depth) = &entry.read_depth {
+            return Some((depth.handle, depth.view.0));
+        }
+        (id, ResourceDesc { format: 40, flags: 2, mip_levels: 1, depth_or_array_size: 1, ..entry.desc })
+    };
+    let (handle, keep) = allocate_native_image(&desc, None, false, false)?;
+    let view = backend::get()?.create_image_view(
+        handle.image, VK_IMAGE_VIEW_TYPE_2D, handle.format, VkComponentMapping::default(),
+        VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1),
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0., false,
+    )?;
+    let fresh = ReadDepth { view: View(view, handle.format), handle, image: keep };
+    let mut store = write_store();
+    let entry = store.entries.get_mut(&id)?;
+    if entry.native?.image != image {
+        return None;
+    }
+    let depth = entry.read_depth.get_or_insert_with(|| {
+        sync::init_image(fresh.image.clone());
+        Box::new(fresh)
+    });
+    Some((depth.handle, depth.view.0))
 }
 
 struct Packed4 {

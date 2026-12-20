@@ -39,6 +39,10 @@ impl Hold {
         self.frozen = on;
     }
 
+    pub(crate) fn frozen(&self) -> bool {
+        self.frozen
+    }
+
     /// Turning it on clears the area around the player again on the next tick.
     pub(crate) fn set_empty(&mut self, on: bool) {
         self.empty = on;
@@ -103,7 +107,7 @@ impl Hold {
             world.no_population();
             if !self.cleared {
                 let at = world.coords(world.player());
-                world.clear_area(at, CLEAR_RADIUS);
+                world.clear_streets(at, CLEAR_RADIUS);
                 tracing::info!("world hold: streets emptied within {CLEAR_RADIUS} m of {at:?}");
                 self.cleared = true;
             }
@@ -139,7 +143,7 @@ mod tests {
         fn no_population(&self) {
             self.0.borrow_mut().push("no population".into());
         }
-        fn clear_area(&self, _: [f32; 3], _: f32) {
+        fn clear_streets(&self, _: [f32; 3], _: f32) {
             self.0.borrow_mut().push("clear".into());
         }
     }

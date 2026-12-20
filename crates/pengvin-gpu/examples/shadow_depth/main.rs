@@ -181,13 +181,16 @@ fn main() -> Result<()> {
             ..Default::default()
         }
     };
-    // GFX12 runs the title at its own addresses with native 64-lane waves. NVIDIA runs it rebased into an arena,
-    // with indexed descriptors and the translator's 64-lane waves: S02's Rebased module.
+    // GFX10.3 and GFX12 run the title at its own addresses with native 64-lane waves. NVIDIA runs it rebased
+    // into an arena, with indexed descriptors and the translator's 64-lane waves: S02's Rebased module.
     let rebased = target.addresses == Addresses::Rebased;
-    let gfx12 =
-        target.gfx == HostGfx::Gfx12 && target.native_lanes() && target.declares_f32_flush();
-    if !gfx12 && !(rebased && target.nvidia_shapes) {
-        return Err("expected native gfx12 with denorm flush, or a rebased NVIDIA target".into());
+    let native_amd = matches!(target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+        && target.native_lanes()
+        && target.declares_f32_flush();
+    if !native_amd && !(rebased && target.nvidia_shapes) {
+        return Err(
+            "expected native gfx10.3/gfx12 with denorm flush, or a rebased NVIDIA target".into(),
+        );
     }
     println!("{}", host::describe_target(&target));
     let base = if rebased {

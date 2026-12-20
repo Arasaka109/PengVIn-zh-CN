@@ -299,6 +299,10 @@ impl Scene {
 
     /// One script tick. Gives how the scene ended, once, on the tick it ends.
     pub(crate) fn tick(&mut self, frame: u32, ped_exists: bool, world: &dyn World) -> Option<End> {
+        self.tick_with_nudge(frame, ped_exists, world, &NUDGE_UNTIL)
+    }
+
+    fn tick_with_nudge(&mut self, frame: u32, ped_exists: bool, world: &dyn World, nudge_until: &AtomicU64) -> Option<End> {
         if matches!(self.doing, Doing::Done) || !self.ready.tick("scene", frame, ped_exists) {
             return None;
         }
@@ -314,7 +318,7 @@ impl Scene {
             }
         }
         self.hold.tick(world);
-        let end = self.step(frame, world);
+        let end = self.step(frame, world, nudge_until);
         if end.is_some() {
             self.hold.release(world);
             self.doing = Doing::Done;
@@ -322,7 +326,7 @@ impl Scene {
         end
     }
 
-    fn step(&mut self, frame: u32, world: &dyn World) -> Option<End> {
+    fn step(&mut self, frame: u32, world: &dyn World, nudge_until: &AtomicU64) -> Option<End> {
         loop {
             match &mut self.doing {
                 Doing::World(ticks) => {
@@ -400,14 +404,19 @@ impl Scene {
                 }
                 Doing::Wait { until_ms } => {
                     let now = (self.ms)();
-                    if super::checking_view() {
+                    // A scene that placed the player keeps the camera behind them. Frozen waits also
+                    // need a fixed view so the title's idle camera cannot exhaust the streaming pool.
+                    let checking = super::checking_view();
+                    if checking || self.places_player || self.hold.frozen() {
                         world.cam_relative(0.0, -0.15, 1.0);
                         const SETTLE_MS: u128 = 500;
                         let stop = now + super::CAMERA_NUDGE_MS;
-                        let previous = NUDGE_UNTIL.load(Ordering::Relaxed);
+                        let previous = nudge_until.load(Ordering::Relaxed);
                         if stop + SETTLE_MS < *until_ms && stop >= u128::from(previous) + super::CAMERA_INTERVAL_MS {
-                            NUDGE_UNTIL.store(stop as u64, Ordering::Relaxed);
+                            nudge_until.store(stop as u64, Ordering::Relaxed);
                         }
+                    }
+                    if checking {
                         let elapsed = self.waited_ms.saturating_sub(until_ms.saturating_sub(now));
                         super::advance((elapsed * 1000 / self.dwell_ms.max(1)) as u32);
                     }

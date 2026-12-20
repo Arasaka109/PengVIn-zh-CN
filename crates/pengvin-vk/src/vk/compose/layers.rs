@@ -180,11 +180,13 @@ impl Composer {
         output: (VkImage, VkImageView, VkImageLayout),
         extent: VkExtent2D,
         over: &Over,
+        mod_overlay: Option<PerfHud<'_>>,
+        controls: Option<PerfHud<'_>>,
         layered: Option<PerfHud<'_>>,
         overlays: &[Option<PerfHud<'_>>],
         generated: bool,
     ) {
-        let layers = Overlays { layered, banners: overlays, ..Default::default() };
+        let layers = Overlays { mod_overlay, controls, layered, banners: overlays, ..Default::default() };
         let remaining = if generated { 0.5 } else { 0.0 };
         if let Some((source, view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
             if over.moving() {

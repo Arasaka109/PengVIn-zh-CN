@@ -37,7 +37,7 @@ fn texel(colour: [f32; 4]) -> u32 {
     colour.iter().rev().fold(0, |word, &channel| word << 8 | (channel * 255.0) as u32)
 }
 
-fn target(view: u64, image: u64, width: u32, height: u32, layers: u32, samples: u32) -> BoundAttachment {
+pub(super) fn target(view: u64, image: u64, width: u32, height: u32, layers: u32, samples: u32) -> BoundAttachment {
     BoundAttachment {
         va: image,
         native: Some(NativeImageHandle {
@@ -154,6 +154,9 @@ fn packed4_reuses_only_an_uninterrupted_native_clear() {
             list.cmd = cmd;
             list.rtvs[1] = Some(att);
             list.rtv_count = 2;
+            let yellow = VkClearColorValue { float32: YELLOW };
+            unsafe { (ctx.dev.cmd_clear_color_image)(cmd, proxy.image, VK_IMAGE_LAYOUT_GENERAL, &yellow, 1, &range) };
+            ctx.memory_barrier(cmd);
             let value = colour(att, if interrupted { RED } else { GREEN }).value;
             assert!(clear_attachment(&mut list, att, false, VK_IMAGE_ASPECT_COLOR_BIT, value, &[whole_rect(2, 1)]));
             if interrupted {
@@ -177,7 +180,8 @@ fn packed4_reuses_only_an_uninterrupted_native_clear() {
         assert_eq!(unpack_requested, interrupted);
         let packed = if interrupted { 0xf00fu16 } else { 0xf0f0 };
         assert_eq!(runner.read_image(&native).unwrap(), packed.to_le_bytes().repeat(2));
-        assert_eq!(runner.read_image(&proxy).unwrap(), texel(GREEN).to_le_bytes().repeat(2));
+        let expected = if interrupted { YELLOW } else { GREEN };
+        assert_eq!(runner.read_image(&proxy).unwrap(), texel(expected).to_le_bytes().repeat(2));
     }
     unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
 }

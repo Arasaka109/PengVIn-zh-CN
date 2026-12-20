@@ -340,6 +340,9 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
     // Both the HeatHaze pass decision (0x17B_D8B4) and its shader flag
     // (0xAA_1241) call this predicate with the current view's haze settings.
     heat_haze: Some(function(0xAA_1290, &[0x56, 0x48, 0x83, 0xEC, 0x20])),
+    // Scaleform calls the depth effect at 0x539_137F with the batch's
+    // mesh instances and their already projected transforms.
+    world_markers: Some(function(0x6F_F280, &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53])),
     // Cap the distances after the title applies its factors. Keep the
     // earlier batch request separate so a fallback can be streamed in.
     tree_lod: Some(TreeLod {
