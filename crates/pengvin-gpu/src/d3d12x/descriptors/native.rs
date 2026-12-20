@@ -274,10 +274,24 @@ fn reach(at: u64, len: u64, start: u64) -> Reach {
 
 /// `len` is the view's length in any unit; only whether it is 0 is read.
 #[inline(always)]
-pub(crate) fn warn_outside_space(what: &'static str, at: u64, len: u64, words: &[u32]) {
+pub(crate) fn available_bytes(what: &'static str, at: u64, len: u64, words: &[u32]) -> u64 {
     let reach = reach(at, len, crate::um::SPACE.0 as u64);
     if reach != Reach::Inside {
         tell_outside_space(what, at, reach, words);
+        return 0;
+    }
+    TITLE_SPACE - at
+}
+
+#[inline]
+pub(crate) fn records_within(available: u64, stride: u32, width: u64, count: u32) -> u32 {
+    let step = u64::from(stride);
+    if available < width || step == 0 || count == 0 {
+        0
+    } else if u64::from(count - 1) * step <= available - width {
+        count
+    } else {
+        (1 + (available - width) / step) as u32
     }
 }
 
@@ -288,8 +302,8 @@ fn tell_outside_space(what: &'static str, at: u64, reach: Reach, words: &[u32]) 
     static BELOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let (counter, message) = match reach {
         Reach::Inside => return,
-        Reach::Above => (&TOLD, "a view of memory the card cannot reach"),
-        Reach::Below => (&BELOW, "a view below the title's space: a read through it faults"),
+        Reach::Above => (&TOLD, "a view above the title's space is empty"),
+        Reach::Below => (&BELOW, "a view below the title's space is empty"),
     };
     let times = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if times <= 16 || times.is_power_of_two() {
@@ -312,43 +326,45 @@ pub(crate) struct BufferPublication {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_buffer_view(
     address: u64,
+    bytes: u64,
     format: u32,
     first: u64,
     count: u32,
     stride: u32,
     flags: u32,
     mapping: u32,
-    storage: bool,
 ) -> BufferPublication {
-    warn_outside_space(
+    let raw = flags & RAW_BUFFER_FLAG != 0;
+    let structured = stride != 0 && (format == 0 || flags & 2 == 0);
+    let elem = if raw {
+        4
+    } else if structured {
+        stride
+    } else {
+        resource::element(format).map_or(4, |(bytes, _)| bytes as u32)
+    };
+    let step = if raw || stride == 0 { elem } else { stride };
+    let offset = first.saturating_mul(u64::from(elem));
+    let available = available_bytes(
         "buffer view",
         address,
         u64::from(count),
         &[format, first as u32, (first >> 32) as u32, count, stride, flags],
     );
-    if flags & RAW_BUFFER_FLAG != 0 {
-        let va = address.wrapping_add(first.saturating_mul(4));
-        let bytes = count.saturating_mul(4);
-        return BufferPublication {
-            words: widen(encode_raw_buffer_vsharp(va, bytes)),
-            va,
-        };
+    let available = available.min(bytes).saturating_sub(offset);
+    let count = records_within(available, step, u64::from(step.max(elem)), count);
+    if count == 0 || step > 0x3fff {
+        return BufferPublication { words: [0; 8], va: 0 };
     }
-    if stride != 0 && (format == 0 || flags & 2 == 0) {
-        let va = address.wrapping_add(first.saturating_mul(u64::from(stride)));
-        return BufferPublication {
-            words: widen(encode_structured_buffer_vsharp(va, count, stride)),
-            va,
-        };
-    }
-    let elem = resource::element(format).map_or(4, |(bytes, _)| bytes as u32);
-    let eff_stride = if stride != 0 { stride } else { elem };
-    let va = address.wrapping_add(first.saturating_mul(u64::from(elem)));
-    let _ = storage;
-    BufferPublication {
-        words: widen(encode_typed_buffer_vsharp(va, count, eff_stride, format, mapping)),
-        va,
-    }
+    let va = address + offset;
+    let words = if raw {
+        encode_raw_buffer_vsharp(va, count.min(u32::MAX / 4) * 4)
+    } else if structured {
+        encode_structured_buffer_vsharp(va, count, stride)
+    } else {
+        encode_typed_buffer_vsharp(va, count, step, format, mapping)
+    };
+    BufferPublication { words: widen(words), va }
 }
 
 #[inline]
@@ -359,15 +375,12 @@ pub(crate) fn widen(v: [u32; 4]) -> [u32; 8] {
 pub(crate) fn encode_structure_view(view: Option<&[u32; 10]>) -> Option<BufferPublication> {
     let v = view.filter(|v| v[1] == STRUCTURE_VIEW)?;
     let at = u64::from(v[4]) | u64::from(v[5]) << 32;
-    if at == 0 {
-        return Some(BufferPublication {
-            words: [0; 8],
-            va: 0,
-        });
+    let available = if at == 0 { 0 } else { available_bytes("structure view", at, u64::from(u32::MAX), v) };
+    if available == 0 {
+        return Some(BufferPublication { words: [0; 8], va: 0 });
     }
-    warn_outside_space("structure view", at, u64::from(u32::MAX), v);
     Some(BufferPublication {
-        words: widen(encode_raw_buffer_vsharp(at, u32::MAX)),
+        words: widen(encode_raw_buffer_vsharp(at, available.min(u64::from(u32::MAX)) as u32)),
         va: at,
     })
 }
@@ -405,7 +418,11 @@ pub(crate) fn read_uav_buffer_range(descriptor: u64) -> Option<(u64, u64, u32)> 
         return None;
     }
     let v = unsafe { (descriptor as *const [u32; 4]).read_unaligned() };
-    decode_vsharp_range(v)
+    if v[3] >> 30 != 0 {
+        return None;
+    }
+    let (va, bytes, stride) = decode_vsharp_range(v)?;
+    (bytes <= available_bytes("buffer clear", va, bytes, &v)).then_some((va, bytes, stride))
 }
 
 #[inline]
@@ -486,14 +503,14 @@ mod tests {
     fn encode_buffer_view_places_raw_structured_and_typed_views() {
         let base = 0x1000_0000u64;
 
-        let raw = encode_buffer_view(base, 39, 4, 16, 0, RAW_BUFFER_FLAG, DEFAULT_MAPPING, false);
+        let raw = encode_buffer_view(base, 4096, 39, 4, 16, 0, RAW_BUFFER_FLAG, DEFAULT_MAPPING);
         assert_eq!(raw.va, base + 16);
         assert_eq!(raw.words[4..8], [0; 4]);
 
-        let structured = encode_buffer_view(base, 0, 2, 10, 48, 0, DEFAULT_MAPPING, true);
+        let structured = encode_buffer_view(base, 4096, 0, 2, 10, 48, 0, DEFAULT_MAPPING);
         assert_eq!(structured.va, base + 96);
 
-        let typed = encode_buffer_view(base, 2, 3, 8, 0, 0, DEFAULT_MAPPING, false);
+        let typed = encode_buffer_view(base, 4096, 2, 3, 8, 0, 0, DEFAULT_MAPPING);
         assert_eq!(typed.va, base + 48);
     }
 

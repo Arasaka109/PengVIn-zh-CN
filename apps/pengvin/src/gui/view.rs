@@ -549,13 +549,24 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             ),
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
+            Note::Files(..) => continue,
         };
         checks.push(check(title, detail.to_owned(), Mark::Note, action));
     }
     if !problems.iter().any(|problem| matches!(problem, Failure::Game(_)))
         && let Some(game) = &settings.game
     {
-        checks.push(check("Title folder", short(game), Mark::Ok, CheckAction::None));
+        let lacking = loaded.plan.iter().flatten().find_map(|note| match note {
+            Note::Files(lacking, _) => Some(*lacking),
+            _ => None,
+        });
+        checks.push(match lacking {
+            Some(1) => check("Title folder", "1 file missing.".to_owned(), Mark::Note, CheckAction::None),
+            Some(lacking) => {
+                check("Title folder", format!("{lacking} files missing."), Mark::Note, CheckAction::None)
+            }
+            None => check("Title folder", short(game), Mark::Ok, CheckAction::None),
+        });
     }
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Mesa(_)))
@@ -711,11 +722,12 @@ pub struct LastRun {
 
 pub fn last(last: &Last) -> LastRun {
     let outcome = match last.outcome {
+        _ if last.cause == Some(record::Cause::SystemMemory) => "Ended before the computer ran out of memory".to_owned(),
         Outcome::Exited => "Exited normally".to_owned(),
         Outcome::DeviceLost => match last.cause {
             Some(record::Cause::GpuMemoryRebarOff) => "GPU out of memory: Resizable BAR off".to_owned(),
             Some(record::Cause::GpuMemory) => "GPU out of memory".to_owned(),
-            None => "GPU device lost".to_owned(),
+            Some(record::Cause::SystemMemory) | None => "GPU device lost".to_owned(),
         },
         Outcome::Killed => "Stopped".to_owned(),
         Outcome::Interrupted => "Interrupted".to_owned(),

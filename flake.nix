@@ -69,6 +69,9 @@
         vulkan-loader
       ];
 
+      # DLSS setup needs NumPy even when the host already has python3 on PATH.
+      pythonWithNumpy = pkgs.python3.withPackages (ps: [ ps.numpy ]);
+
       # What `pengvin setup` and `pengvin run` start by name.
       runtimeTools = with pkgs; [
         experimentRust
@@ -88,7 +91,6 @@
         ninja
         patch
         pkg-config
-        python3
         systemd
         wayland-scanner
       ];
@@ -159,6 +161,7 @@
 
         postInstall = ''
           wrapProgram $out/bin/pengvin \
+            --prefix PATH : ${pythonWithNumpy}/bin \
             --suffix PATH : ${lib.makeBinPath runtimeTools} \
             --suffix PKG_CONFIG_PATH : ${pkgConfigPath} \
             --suffix CPATH : ${lib.makeSearchPathOutput "dev" "include" (mesaLibs ++ rrLibs)} \
@@ -183,7 +186,12 @@
       };
 
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ bpfClang ] ++ runtimeTools ++ [ pkgs.spirv-tools ];
+        packages = [
+          bpfClang
+          pythonWithNumpy
+        ]
+        ++ runtimeTools
+        ++ [ pkgs.spirv-tools ];
         buildInputs = mesaLibs ++ rrLibs ++ [ pkgs.libbpf ];
 
         shellHook = ''

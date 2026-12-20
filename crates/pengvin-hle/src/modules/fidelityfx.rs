@@ -201,11 +201,32 @@ struct Amd {
 // and function pointers. A provider is moved exclusively, never shared.
 unsafe impl Send for Amd {}
 
+enum Retired {
+    Amd(Amd),
+    Xess(xess::Context),
+}
+
+impl Retired {
+    fn in_use(&self) -> bool {
+        let lifetime = match self {
+            Self::Amd(ctx) => &ctx.lifetime,
+            Self::Xess(ctx) => &ctx.lifetime,
+        };
+        Arc::strong_count(lifetime) > 1
+    }
+}
+
 // A command list can still be waiting for submission at context destruction.
 // Keep these providers past the session and run their DLL destructors on a
 // subsequent FidelityFX call, never on the queue retirement worker.
-static DETACHED: Mutex<Vec<Amd>> = Mutex::new(Vec::new());
+static DETACHED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
 static HAS_DETACHED: AtomicBool = AtomicBool::new(false);
+
+fn detach(providers: impl IntoIterator<Item = Retired>) {
+    let mut pending = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
+    pending.extend(providers);
+    HAS_DETACHED.store(!pending.is_empty(), AtomicOrdering::Release);
+}
 
 fn collect_detached() {
     if !HAS_DETACHED.load(AtomicOrdering::Acquire) {
@@ -213,7 +234,7 @@ fn collect_detached() {
     }
     let ready: Vec<_> = {
         let mut pending = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
-        let ready = pending.extract_if(.., |amd| Arc::strong_count(&amd.lifetime) == 1).collect();
+        let ready = pending.extract_if(.., |provider| !provider.in_use()).collect();
         HAS_DETACHED.store(!pending.is_empty(), AtomicOrdering::Release);
         ready
     };
@@ -241,12 +262,11 @@ struct Context {
 struct Session {
     amd: Amd,
     /// Replaced providers stay alive until every command buffer using them is done.
-    retired: Vec<Amd>,
+    retired: Vec<Retired>,
     /// The network choice the FSR 4 in use was last checked against.
     checked: u32,
     dlss: Option<dlss::Upscaler>,
     intel: Option<xess::Context>,
-    retiring: Vec<xess::Context>,
     last: Option<Upscaler>,
     models: Models,
     fsr: pengvin_gpu::upscaler::Provider,
@@ -626,7 +646,7 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
         description: title,
         quality,
         live: Mutex::new(Some(Session {
-            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, retiring: Vec::new(), last: None, models: Models::default(), fsr,
+            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, last: None, models: Models::default(), fsr,
         })),
     });
     // The opaque title handle must outlive any particular AMD provider. A DLL
@@ -763,7 +783,7 @@ extern "win64" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c
     let session = live.take().unwrap();
     unsafe { context.write(null_mut()) };
     drop(live);
-    session.detach_amd();
+    session.detach();
     collect_detached();
     {
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -882,20 +902,25 @@ fn sharpened(word: u32) -> u32 {
 impl Session {
     fn replace_amd(&mut self, fresh: Amd) {
         self.checked = fresh.generation;
-        self.retired.push(std::mem::replace(&mut self.amd, fresh));
+        self.retired.push(Retired::Amd(std::mem::replace(&mut self.amd, fresh)));
     }
 
-    fn detach_amd(self) {
-        let mut pending = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
-        pending.extend(self.retired);
-        if self.amd.handle != 0 {
-            pending.push(self.amd);
+    fn retire_intel(&mut self) {
+        if let Some(old) = self.intel.take() {
+            self.retired.push(Retired::Xess(old));
         }
-        HAS_DETACHED.store(!pending.is_empty(), AtomicOrdering::Release);
     }
 
-    fn collect_amd(&mut self) {
-        self.retired.retain(|amd| Arc::strong_count(&amd.lifetime) != 1);
+    fn detach(mut self) {
+        self.retire_intel();
+        if self.amd.handle != 0 {
+            self.retired.push(Retired::Amd(self.amd));
+        }
+        detach(self.retired);
+    }
+
+    fn collect_retired(&mut self) {
+        self.retired.retain(Retired::in_use);
     }
 
     /// Recreate FSR 4 if the network changed while it was selected.
@@ -923,9 +948,7 @@ impl Session {
     }
 
     fn select(&mut self, host: &Host, ctx: &Context, backend: Upscaler, render: [u32; 2], models: Models) {
-        if let Some(old) = self.intel.take() {
-            self.retiring.push(old);
-        }
+        self.retire_intel();
         self.last = Some(backend);
         let quality = ctx.quality;
         pengvin_gpu::hud::set_upscaler(quality.name());
@@ -984,9 +1007,8 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     let (requested, quality, models) = selected();
     let backend = if quality == ctx.quality { requested } else { session.last.unwrap_or(requested) };
     let changed = session.last != Some(backend) || (quality == ctx.quality && backend == Upscaler::Dlss && session.models != models);
-    session.retiring.retain(|ctx| Arc::strong_count(&ctx.lifetime) != 1);
     collect_detached();
-    session.collect_amd();
+    session.collect_retired();
     if changed {
         if session.last.is_some() {
             title.settings[4] |= 1;
@@ -998,7 +1020,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             Ok(()) => return OK,
             Err(why) => {
                 tracing::error!(%why, "XeSS dispatch failed, using FidelityFX");
-                session.retiring.extend(session.intel.take());
+                session.retire_intel();
                 title.settings[4] |= 1;
             }
         }
@@ -1250,7 +1272,7 @@ mod tests {
     fn session() -> Session {
         Session {
             amd: provider(0), retired: Vec::new(), checked: 0, dlss: None, intel: None,
-            retiring: Vec::new(), last: None, models: Models::default(), fsr: pengvin_gpu::upscaler::Provider::Fsr4,
+            last: None, models: Models::default(), fsr: pengvin_gpu::upscaler::Provider::Fsr4,
         }
     }
 
@@ -1263,11 +1285,11 @@ mod tests {
         let gone = Arc::downgrade(&idle.lifetime);
         s.replace_amd(idle);
         s.replace_amd(provider(2));
-        s.collect_amd();
+        s.collect_retired();
         assert!(gone.upgrade().is_none());
         drop(in_flight);
         assert!(kept.upgrade().is_some());
-        s.collect_amd();
+        s.collect_retired();
         assert!(kept.upgrade().is_none());
     }
 
@@ -1277,7 +1299,7 @@ mod tests {
         let list = Arc::clone(&s.amd.lifetime);
         let witness = Arc::downgrade(&list);
         s.replace_amd(provider(1));
-        s.detach_amd();
+        s.detach();
         collect_detached();
         drop(list);
         assert!(witness.upgrade().is_some());

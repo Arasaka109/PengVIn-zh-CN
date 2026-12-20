@@ -1,6 +1,6 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
 import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
-import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
+import { ModsPage, DropFolderModal, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
 export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, RunScene, FrameBand } from "details.slint";
@@ -14,6 +14,7 @@ import { Reports, ReportsPage, ReviewModal, DataModal, ReportItem, Note, TeamMes
 export { Privacy, Permission, Record, LocalFile, FieldRow, DataRow, Reports, ReportItem, Note, TeamMessage, Cover, Offer }
 export { Ink, Theme, Tone, Locale, RunStat, RunFact, RunScene, FrameBand }
 export { AskWindow } from "ask.slint";
+export { PickWindow, SaveRow } from "pick.slint";
 export { ShaderWindow, ShaderTotals } from "shaders.slint";
 
 export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, privacy, reports }
@@ -4168,6 +4169,10 @@ export component AppWindow inherits Window {
         width: parent.width; height: parent.height;
     }
     if App.cleanup-open: CleanupModal {
+        width: parent.width; height: parent.height;
+    }
+    if Mods.drop-open: DropFolderModal {
+        cancel: Nav.cancel;
         width: parent.width; height: parent.height;
     }
     if Reports.review-open: ReviewModal {

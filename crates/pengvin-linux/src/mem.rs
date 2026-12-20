@@ -26,6 +26,55 @@ pub use table::{
 
 pub use crate::sys::page_size;
 
+fn counter(text: &str, name: &str) -> Option<usize> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        if key != name {
+            return None;
+        }
+        value.split_whitespace().next()?.parse().ok()
+    })
+}
+
+pub fn available() -> usize {
+    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let mut free = counter(&info, "MemAvailable:")
+        .unwrap_or_default()
+        .saturating_mul(1024);
+    if let Ok(group) = std::fs::read_to_string("/proc/self/cgroup")
+        && let Some(path) = group.lines().find_map(|line| line.strip_prefix("0::/"))
+    {
+        let root = std::path::Path::new("/sys/fs/cgroup");
+        let here = root.join(path);
+        for dir in here.ancestors().take_while(|dir| *dir != root) {
+            let bytes = |name| {
+                std::fs::read_to_string(dir.join(name))
+                    .ok()?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            };
+            let Some(limit) = ["memory.max", "memory.high"]
+                .into_iter()
+                .filter_map(bytes)
+                .min()
+            else {
+                continue;
+            };
+            let Some(used) = bytes("memory.current") else {
+                return 0;
+            };
+            let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+            let cold = counter(&stat, "inactive_file")
+                .unwrap_or_default()
+                .saturating_sub(counter(&stat, "file_dirty").unwrap_or_default())
+                .saturating_sub(counter(&stat, "file_writeback").unwrap_or_default());
+            free = free.min(limit.saturating_sub(used.saturating_sub(cold / 2)));
+        }
+    }
+    free
+}
+
 fn protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
     let maps = std::fs::read_to_string("/proc/self/maps")?;
     let mut out = Vec::new();

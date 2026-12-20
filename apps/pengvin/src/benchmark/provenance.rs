@@ -258,6 +258,7 @@ pub(crate) fn sanitize_snapshot(
 
 #[derive(Clone, Copy)]
 enum Rule {
+    Present,
     Bool,
     Unsigned,
     KeptMb,
@@ -279,6 +280,7 @@ enum Rule {
 impl Rule {
     fn parse_env(self, text: &str) -> Option<Value> {
         let value = match self {
+            Self::Present => Value::Bool(!text.is_empty()),
             Self::Bool => Value::Bool(match text {
                 "0" => false,
                 "1" => true,
@@ -327,7 +329,7 @@ impl Rule {
     fn accepts(self, value: &Value) -> bool {
         let choice = |allowed: &[&str]| value.as_str().is_some_and(|text| allowed.contains(&text));
         match self {
-            Self::Bool => value.is_boolean(),
+            Self::Bool | Self::Present => value.is_boolean(),
             Self::Unsigned | Self::Size => value.as_u64().is_some(),
             Self::KeptMb => value
                 .as_u64()
@@ -394,8 +396,11 @@ fn path_state(set: bool) -> Value {
 
 fn env_rule(key: &str) -> Option<Rule> {
     Some(match key {
+        "SteamGameId" => Rule::Present,
         "DISABLE_LSFGVK"
         | "DISABLE_MANGOHUD"
+        | "DISABLE_VK_LAYER_VALVE_steam_overlay_1"
+        | "ENABLE_VK_LAYER_VALVE_steam_overlay_1"
         | "MANGOHUD"
         | "MESA_SHADER_CACHE_DISABLE"
         | "RADV_UM_STATS"
@@ -593,7 +598,7 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
         shader_object_cache: None,
         render_extent_px: render_extent(settings, output),
         output_extent_px: output,
-        upscaler: settings.display.fidelityfx().preset().is_none().then(|| upscaler_name(&settings.display, None)),
+        upscaler: Some(upscaler_name(&settings.display, settings.display.fidelityfx().preset())),
         frame_generation: Some(frame_generation(settings)),
     }
 }

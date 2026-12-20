@@ -30,6 +30,37 @@ impl Preset {
         self.long || self.maps != SunMaps::Native
     }
 
+    /// The sun programs translate under this policy. The title and the precompile
+    /// step both set it here, so the step builds the objects the title will use.
+    pub(crate) fn configure_translation(self) {
+        if self.needs_hooks() {
+            d3d12x::configure_sun_maps(self.maps, self.long);
+        }
+    }
+
+    /// The policy a precompile builds with. The title places the hooks only on the
+    /// verified retail executable and stays native on any other, so the step does too.
+    pub(crate) fn for_precompile(graphics: &Graphics, exe: &std::path::Path) -> Self {
+        let asked = Self::from_graphics(graphics);
+        let retail = || {
+            let mut hasher = blake3::Hasher::new();
+            std::fs::File::open(exe)
+                .and_then(|file| hasher.update_reader(file).map(|_| ()))
+                .is_ok_and(|()| hasher.finalize().to_hex().eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3))
+        };
+        if asked.needs_hooks() && retail() { asked } else { Self::default() }
+    }
+
+    /// What a precompile's stamp records of the policy; none without the hooks.
+    pub(crate) fn shader_key(self) -> Option<[u8; 2]> {
+        let maps = match self.maps {
+            SunMaps::Native => 0,
+            SunMaps::Mixed => 1,
+            SunMaps::Ultra => 2,
+        };
+        self.needs_hooks().then_some([maps, u8::from(self.long)])
+    }
+
     pub(crate) fn map_fields(self, fields: &mut [Field]) {
         // The title's High is the Series X base (sizing preset 2). Never pass Ultra
         // through to an unverified sizing policy or stack the title's long flag
@@ -364,7 +395,7 @@ pub(crate) unsafe fn place(base: usize, sites: Shadows, preset: Preset) -> Resul
         )?;
     }
     PRESET.set(preset).expect("sun shadows already installed");
-    d3d12x::configure_sun_maps(preset.maps, preset.long);
+    preset.configure_translation();
     AVAILABLE.store(true, Ordering::Release);
     Ok(())
 }
@@ -393,6 +424,19 @@ pub(crate) unsafe fn small_light_occlusion(base: usize, size: usize) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_precompile_for_another_executable_keeps_the_native_sun_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, b"not the retail build").unwrap();
+        let mut graphics = Graphics::default();
+        graphics.sun_shadow_quality = Some(Quality::Ultra);
+        graphics.shadow_long_shadows = Some(true);
+        assert!(Preset::from_graphics(&graphics).needs_hooks());
+        assert_eq!(Preset::for_precompile(&graphics, &exe), Preset::default());
+        assert_eq!(Preset::for_precompile(&graphics, &dir.path().join("missing.exe")), Preset::default());
+    }
 
     #[test]
     fn only_explicit_enhanced_quality_changes_map_layout() {

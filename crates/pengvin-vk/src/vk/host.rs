@@ -67,6 +67,10 @@ impl HeadroomRule {
     }
 }
 
+pub(super) fn ordinary_memory(flags: u32) -> bool {
+    flags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT) == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpillTypes {
     pub host_visible_uncached: u32,
@@ -78,7 +82,7 @@ impl SpillTypes {
     pub fn from_flags(flags_list: &[u32], allow_system_only: bool) -> Self {
         let mut out = Self::default();
         for (k, &flags) in flags_list.iter().take(32).enumerate() {
-            if flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 {
+            if flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 || !ordinary_memory(flags) {
                 continue;
             }
             let bit = 1u32 << k;
@@ -314,7 +318,7 @@ impl ArenaFacts {
         let binds = |&kind: &u32| {
             allowed & (1 << kind) != 0
                 && flags(kind) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0
-                && flags(kind) & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT) == 0
+                && ordinary_memory(flags(kind))
         };
         let hidden = |kind: u32| flags(kind) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT == 0;
         (0..types.len() as u32).rev().filter(binds).max_by_key(|&kind| (hidden(kind), size(kind)))

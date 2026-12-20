@@ -148,10 +148,10 @@ fn heap_map(ptr: usize) -> u32 {
 }
 
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    heap_bytes(&lock(&HEAP), apu, 1).map(<[u8]>::as_mut_ptr)
+    heap_bytes(&mut lock(&HEAP), apu, 1).map(<[u8]>::as_mut_ptr)
 }
 
-fn heap_bytes<'a>(heap: &Heap, apu: u32, len: usize) -> Option<&'a mut [u8]> {
+fn heap_bytes(heap: &mut Heap, apu: u32, len: usize) -> Option<&mut [u8]> {
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     (offset + len <= heap.blocks[&host].size)
@@ -314,6 +314,10 @@ struct Voice {
 }
 
 impl Voice {
+    fn finished(&self) -> bool {
+        self.ended && self.pcm.len() == self.consumed
+    }
+
     /// Where the stream stands for a context that goes on with it.
     fn overlap(&self) -> Option<xma::Overlap> {
         self.last
@@ -389,7 +393,7 @@ impl Xma {
     /// the buffer (a stream's start) or the enabling it names is no longer kept.
     fn carried(&self, context: Context) -> Option<xma::Overlap> {
         let mut mark = [0u8; OVERLAP_MARK_BYTES];
-        mark.copy_from_slice(heap_bytes(&lock(&HEAP), context.get(8), OVERLAP_MARK_BYTES)?);
+        mark.copy_from_slice(heap_bytes(&mut lock(&HEAP), context.get(8), OVERLAP_MARK_BYTES)?);
         let (word, enabling) = mark.split_at(8);
         if word[..4] != OVERLAP_MARK.to_le_bytes() {
             return None;
@@ -420,7 +424,7 @@ impl Xma {
             "XMA voice enabled"
         );
         let enabling = ENABLINGS.fetch_add(1, Ordering::Relaxed);
-        if let Some(mark) = heap_bytes(&lock(&HEAP), context.get(8), OVERLAP_MARK_BYTES) {
+        if let Some(mark) = heap_bytes(&mut lock(&HEAP), context.get(8), OVERLAP_MARK_BYTES) {
             mark[..4].copy_from_slice(&OVERLAP_MARK.to_le_bytes());
             mark[4..8].copy_from_slice(&index.to_le_bytes());
             mark[8..].copy_from_slice(&enabling.to_le_bytes());
@@ -471,30 +475,33 @@ impl Xma {
             context.set_field(1, 31, 1, 1);
             if let Some(voice) = slot.as_mut()
                 && voice.pcm.len() - voice.consumed >= SAMPLES_PER_BLOCK
-                && let Ok(heap) = HEAP.try_lock()
+                && let Ok(mut heap) = HEAP.try_lock()
             {
-                refill(context, voice, &heap);
+                refill(context, voice, &mut heap);
             }
         }
         drop(slot);
         wake_decoder();
     }
 
-    fn pump(&self) {
+    fn pump(&self) -> bool {
         let _pass = pengvin_probe::span!("xma: a decoding pass");
+        let mut playing = false;
         for index in 0..self.voices.len() as u32 {
             if let (Some(context), Some(voice)) = (
                 self.context(index),
                 &mut *lock(&self.voices[index as usize]),
             ) {
                 pump(context, voice);
+                playing |= !voice.finished();
             }
         }
+        playing
     }
 }
 
 fn pump(context: Context, voice: &mut Voice) {
-    if context.field(0, 22, 5) == 0 || voice.ended && voice.pcm.len() == voice.consumed {
+    if context.field(0, 22, 5) == 0 || voice.finished() {
         return;
     }
     const LEAD_MS: usize = 100;
@@ -504,7 +511,7 @@ fn pump(context: Context, voice: &mut Voice) {
     loop {
         if voice.pcm.len() - voice.consumed >= SAMPLES_PER_BLOCK
             && context.field(1, 31, 1) == 1
-            && !refill(context, voice, &lock(&HEAP))
+            && !refill(context, voice, &mut lock(&HEAP))
         {
             return;
         }
@@ -534,7 +541,7 @@ fn pump(context: Context, voice: &mut Voice) {
     }
 }
 
-fn refill(context: Context, voice: &mut Voice, heap: &Heap) -> bool {
+fn refill(context: Context, voice: &mut Voice, heap: &mut Heap) -> bool {
     let size = context.field(0, 22, 5);
     if size == 0 {
         return false;
@@ -588,7 +595,8 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(&lock(&HEAP), address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let mut heap = lock(&HEAP);
+    let Some(data) = heap_bytes(&mut heap, address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -600,6 +608,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    drop(heap);
     let carried = &mut voice.carried;
     let decoder = voice.decoder.get_or_insert_with(|| {
         let mut decoder = xma::Decoder::new(channels, context.rate() as u32);
@@ -663,9 +672,11 @@ fn wake_decoder() {
                     pengvin_gpu::topology::pin_background_worker();
                     pengvin_linux::thread::prefer_latency();
                     loop {
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        if xma().pump() {
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        } else {
+                            std::thread::park();
+                        }
                     }
                 },
             )

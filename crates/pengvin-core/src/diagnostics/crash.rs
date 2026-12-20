@@ -426,6 +426,12 @@ pub fn signature(kind: Kind, exception: &str, frames: &[Frame]) -> String {
         text.push('|');
         text.push_str(&signed(frame));
     }
+    if let (Kind::ModFailure, [site]) = (kind, frames)
+        && site.origin == Origin::Mod
+        && site.function.is_empty()
+    {
+        text.push_str(&format!("+{:x}", site.offset));
+    }
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });

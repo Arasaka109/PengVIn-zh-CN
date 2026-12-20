@@ -18,11 +18,15 @@ fn never_over() -> bool {
 /// A world where a teleport lands where it was asked and every place is loaded.
 #[derive(Default)]
 struct Fake {
+    waiting: Cell<Option<&'static str>>,
     at: Cell<[f32; 3]>,
     did: RefCell<Vec<String>>,
 }
 
 impl World for Fake {
+    fn scene_wait(&self) -> Option<&'static str> {
+        self.waiting.get()
+    }
     fn coords(&self, _ped: super::super::Ped) -> [f32; 3] {
         self.at.get()
     }
@@ -147,6 +151,28 @@ fn the_scene_waits_for_the_world_and_holds_while_the_ped_is_gone() {
     assert!(world.did.borrow().is_empty());
     assert_eq!(scene.tick(0, true, &world), Some(End::Done));
     assert_eq!(*world.did.borrow(), ["clock 7:0"]);
+}
+
+#[test]
+fn a_standalone_go_waits_for_stable_gameplay_even_after_the_ped_warms_up() {
+    NOW_MS.with(|c| c.set(0));
+    let asks: &'static Shots = Box::leak(Box::new(Shots::new()));
+    let world = Fake::default();
+    let mut scene = Scene::new(parse("go dock 10 20 3 -").unwrap(), Path::new("/s"), asks, now, never_over);
+    world.waiting.set(Some("loading"));
+    let up = READY_TICKS + AFTER_TICKS;
+    for frame in 0..up {
+        assert_eq!(scene.tick(frame, true, &world), None);
+    }
+    for (i, (ms, reason)) in [(5000, None), (7500, Some("transition")), (8000, None), (10999, None)].into_iter().enumerate() {
+        NOW_MS.with(|c| c.set(ms));
+        world.waiting.set(reason);
+        assert_eq!(scene.tick(up + i as u32, true, &world), None);
+        assert!(world.did.borrow().is_empty());
+    }
+    NOW_MS.with(|c| c.set(11000));
+    assert_eq!(scene.tick(up + 4, true, &world), None);
+    assert_eq!(*world.did.borrow(), ["go 10 20"]);
 }
 
 #[test]

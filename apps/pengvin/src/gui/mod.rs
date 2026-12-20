@@ -1,4 +1,5 @@
 pub mod ask;
+pub mod pick;
 mod bindings;
 mod captures;
 mod controls;
@@ -1423,7 +1424,7 @@ impl App {
                         let outcome = pengvin_core::config::name(&outcome);
                         state.output.line(&format!("ended: {outcome} (exit {code}), record {}", short(&record)));
                         if let Some(cause) = cause {
-                            state.output.line(&format!("GPU device lost: {}", cause.message()));
+                            state.output.line(&cause.said());
                         }
                     }
                     Said::Event(Event::Refused { kind, message, .. }) => {
@@ -2592,12 +2593,12 @@ impl App {
             me.ui.window().with_winit_window(|window| {
                 let _ = window.drag_resize_window(direction);
             });
-            // The compositor takes the pointer for the resize and the release never reaches the window, so the grip
-            // would keep the press and start another resize on the next click.
-            let away = slint::LogicalPosition::new(-1.0, -1.0);
-            let window = me.ui.window();
-            window.dispatch_event(slint::platform::WindowEvent::PointerReleased { position: away, button: slint::platform::PointerEventButton::Left });
-            window.dispatch_event(slint::platform::WindowEvent::PointerExited);
+            let weak = me.ui.as_weak();
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
+                }
+            });
         });
         let me = self.clone();
         self.ui.window().on_close_requested(move || {

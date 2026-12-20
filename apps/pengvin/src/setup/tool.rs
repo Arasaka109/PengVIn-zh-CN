@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
@@ -214,6 +214,13 @@ pub(super) enum PkgConfig {
 }
 
 impl PkgConfig {
+    pub(super) fn paths(&self) -> Vec<PathBuf> {
+        match (self, std::env::var_os("PKG_CONFIG_PATH")) {
+            (Self::System, _) | (_, None) => Vec::new(),
+            (_, Some(paths)) => std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()).collect(),
+        }
+    }
+
     pub(super) fn apply(&self, command: &mut Command) {
         if !matches!(self, Self::Inherited) {
             command.env_remove("PKG_CONFIG_LIBDIR");

@@ -718,16 +718,16 @@ mod linux_backends {
         unsafe extern "C" fn(pcm: *mut c_void, buffer: *const c_void, size: c_ulong) -> c_long;
     type SndPcmRecoverFn =
         unsafe extern "C" fn(pcm: *mut c_void, err: c_int, silent: c_int) -> c_int;
-    type SndPcmDropFn = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
-    type SndPcmCloseFn = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
+    type SndPcmOp = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
 
     pub(super) struct AlsaBackend {
         _lib: DynLib,
         pcm: *mut c_void,
         writei_fn: SndPcmWriteiFn,
         recover_fn: SndPcmRecoverFn,
-        drop_fn: SndPcmDropFn,
-        close_fn: SndPcmCloseFn,
+        prepare_fn: SndPcmOp,
+        drop_fn: SndPcmOp,
+        close_fn: SndPcmOp,
         channels: usize,
         use_s16: bool,
         s16_scratch: Vec<i16>,
@@ -745,14 +745,15 @@ mod linux_backends {
             let lib = DynLib::open(&["libasound.so.2", "libasound.so"])
                 .ok_or(SinkError::BackendUnavailable("libasound.so.2"))?;
             // SAFETY: exact `<alsa/pcm.h>` ABI signatures.
-            let (open_fn, set_params_fn, writei_fn, recover_fn, drop_fn, close_fn) = unsafe {
+            let (open_fn, set_params_fn, writei_fn, recover_fn, prepare_fn, drop_fn, close_fn) = unsafe {
                 (
                     lib.sym::<SndPcmOpenFn>(c"snd_pcm_open"),
                     lib.sym::<SndPcmSetParamsFn>(c"snd_pcm_set_params"),
                     lib.sym::<SndPcmWriteiFn>(c"snd_pcm_writei"),
                     lib.sym::<SndPcmRecoverFn>(c"snd_pcm_recover"),
-                    lib.sym::<SndPcmDropFn>(c"snd_pcm_drop"),
-                    lib.sym::<SndPcmCloseFn>(c"snd_pcm_close"),
+                    lib.sym::<SndPcmOp>(c"snd_pcm_prepare"),
+                    lib.sym::<SndPcmOp>(c"snd_pcm_drop"),
+                    lib.sym::<SndPcmOp>(c"snd_pcm_close"),
                 )
             };
             let (
@@ -760,9 +761,10 @@ mod linux_backends {
                 Some(set_params_fn),
                 Some(writei_fn),
                 Some(recover_fn),
+                Some(prepare_fn),
                 Some(drop_fn),
                 Some(close_fn),
-            ) = (open_fn, set_params_fn, writei_fn, recover_fn, drop_fn, close_fn)
+            ) = (open_fn, set_params_fn, writei_fn, recover_fn, prepare_fn, drop_fn, close_fn)
             else {
                 return Err(SinkError::BackendUnavailable("snd_pcm_* symbols"));
             };
@@ -821,6 +823,7 @@ mod linux_backends {
                 pcm,
                 writei_fn,
                 recover_fn,
+                prepare_fn,
                 drop_fn,
                 close_fn,
                 channels: spec.channels as usize,
@@ -877,7 +880,7 @@ mod linux_backends {
                     continue;
                 }
                 if written == 0 {
-                    break;
+                    return Err("snd_pcm_writei made no progress".into());
                 }
                 offset_frames += written as usize;
             }
@@ -888,6 +891,7 @@ mod linux_backends {
             // SAFETY: live `pcm` handle.
             unsafe {
                 (self.drop_fn)(self.pcm);
+                (self.prepare_fn)(self.pcm);
             }
         }
     }
@@ -1390,19 +1394,18 @@ impl AudioSink {
             move || {
                 pengvin_linux::thread::prefer_latency();
                 let mut backoff = INITIAL_REOPEN_BACKOFF;
-                let mut next_reopen: Option<Instant> = None;
+                let mut next_reopen = (initial_kind == SinkBackend::Null && reopen.is_some())
+                    .then(|| Instant::now() + backoff);
                 let mut backend = match backend {
                     Some(backend) => backend,
                     None => {
-                        loop {
-                            if lock(&thread_shared.ctrl_lock).shutdown {
-                                return;
-                            }
-                            if pw_failed.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(20));
+                        let ctrl = thread_shared.ctrl_cv.wait_while(lock(&thread_shared.ctrl_lock), |ctrl| {
+                            !ctrl.shutdown && !pw_failed.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+                        }).unwrap_or_else(|e| e.into_inner());
+                        if ctrl.shutdown {
+                            return;
                         }
+                        drop(ctrl);
                         tracing::warn!("audio pw-native: stream failed; continuing on the worker backend");
                         next_reopen = Some(Instant::now());
                         *lock(&thread_shared.backend_kind) = SinkBackend::Null;
@@ -1489,9 +1492,13 @@ impl AudioSink {
             },
         ) {
             Ok(handle) => Some(handle),
-            Err(err) => {
-                tracing::error!("audio sink: failed to spawn playback thread: {err}");
+            Err(err) if native_on => {
+                tracing::warn!(%err, "audio sink: no worker available if the native stream fails");
                 None
+            }
+            Err(err) => {
+                LIVE_SINKS.fetch_sub(1, Ordering::Relaxed);
+                return Err(SinkError::OpenFailed(err.to_string()));
             }
         };
 

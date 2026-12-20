@@ -117,8 +117,10 @@ impl App {
 
     /// Builds `spec` again off the UI thread over its build `file` in the mods folder `root`.
     fn rebuild_mod(&self, spec: &'static Spec, root: PathBuf, file: String, to: String) {
+        let working = s(format!("Updating {}…", spec.name));
         self.mods_ui().set_build_busy(true);
-        self.app().set_message(s(format!("Updating {}…", spec.name)));
+        self.mods_ui().set_working(working.clone());
+        self.app().set_message(working);
         std::thread::spawn(move || {
             let result = mod_builds::build_for_running(spec, &root).map_err(|why| format!("{why:#}"));
             post(move |app| app.mod_updated(spec, file, &to, result));
@@ -128,6 +130,7 @@ impl App {
     /// What follows [`Self::rebuild_mod`]: the page says what it is now, or why it is as it was.
     pub(super) fn mod_updated(&self, spec: &Spec, file: String, to: &str, result: Result<(), String>) {
         self.mods_ui().set_build_busy(false);
+        self.mods_ui().set_working(s(""));
         match result {
             Ok(()) => {
                 self.app().set_message(s(""));
@@ -213,6 +216,24 @@ mod tests {
             }
         }
         assert_eq!(fs::read_to_string(root.join(".pengvin/data/Kerosene/settings.ini")).unwrap(), "language=fr-FR\n");
+    }
+
+    #[test]
+    fn the_page_s_foot_stops_saying_a_mod_updates_once_its_build_ends() {
+        use super::super::super::{AppWindow, Preferences, assemble};
+
+        let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+        let home = tempfile::tempdir().unwrap();
+        let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+        let menu = mod_builds::spec("cheat-menu").unwrap();
+
+        for result in [Ok(()), Err("Cheat Menu did not build.".to_owned())] {
+            app.mods_ui().set_build_busy(true);
+            app.mods_ui().set_working(s("Updating Cheat Menu…"));
+            app.mod_updated(menu, "cheat-menu/libcheat_menu.so".to_owned(), "0.2.0", result.clone());
+            assert!(!app.mods_ui().get_build_busy(), "{result:?}");
+            assert!(app.mods_ui().get_working().is_empty(), "the page's foot still says it updates after {result:?}");
+        }
     }
 
     #[test]

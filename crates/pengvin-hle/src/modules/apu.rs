@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-use opus_pure::OpusDecoder;
+use kodecs_opus::{Decoder, Error, Mapping};
 
 mod short;
 use short::{Clips, History};
@@ -336,57 +336,59 @@ impl Shared {
     }
 }
 
+struct Voice {
+    channels: usize,
+    decoder: Decoder,
+    history: History,
+}
+
+impl Voice {
+    fn new(channels: u32) -> Result<Self, Error> {
+        let layout = Mapping::family0(u8::try_from(channels).map_err(|_| Error::BadArg)?)?;
+        Ok(Self {
+            channels: channels as usize,
+            decoder: Decoder::new(48_000, &layout)?,
+            history: History::default(),
+        })
+    }
+}
+
 fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
     pengvin_linux::thread::prefer_latency();
     let mut clips = Clips::new();
-    let mut decoders: Vec<(Option<OpusDecoder>, History)> =
-        (0..streams).map(|_| (None, History::default())).collect();
+    let mut voices: Vec<Option<Voice>> = (0..streams).map(|_| None).collect();
     let mut pcm_scratch = Vec::new();
     for Job { seq, id, work } in jobs {
-        let (decoder, history) = &mut decoders[id.stream as usize / DECODERS];
+        let voice = &mut voices[id.stream as usize / DECODERS];
         let mut result = ApuResult {
             id,
             pitch: 1.0,
             ..ApuResult::default()
         };
         match work {
-            Work::Activate(channels) => {
-                result.error = if decoder.is_some() {
-                    ALREADY_ACTIVE
-                } else if !(1..=2).contains(&channels) {
-                    E_INVALIDARG
-                } else {
-                    match OpusDecoder::new(48_000, channels as usize) {
-                        Ok(d) => {
-                            *decoder = Some(d);
-                            S_OK
-                        }
-                        Err(_) => E_INVALIDARG,
-                    }
-                };
-            }
+            Work::Activate(_) if voice.is_some() => result.error = ALREADY_ACTIVE,
+            Work::Activate(channels) => match Voice::new(channels) {
+                Ok(v) => *voice = Some(v),
+                Err(Error::AllocFail) => result.error = E_OUTOFMEMORY,
+                Err(_) => result.error = E_INVALIDARG,
+            },
             Work::Deactivate => {
-                clips.finish(history);
-                *decoder = None;
+                if let Some(mut v) = voice.take() {
+                    clips.finish(&mut v.history);
+                }
             }
             Work::Reset => {
-                if let Some(d) = decoder
-                    && d.reset_state().is_ok()
-                {
-                    clips.finish(history);
+                if let Some(v) = voice {
+                    if v.decoder.reset().is_ok() {
+                        clips.finish(&mut v.history);
+                    } else {
+                        result.error = E_FAIL;
+                    }
                 }
             }
             Work::Notify => {}
-            Work::Process(command) => match decoder {
-                Some(d) => process(
-                    d,
-                    history,
-                    &mut clips,
-                    &mut pcm_scratch,
-                    shared,
-                    &command,
-                    &mut result,
-                ),
+            Work::Process(command) => match voice {
+                Some(v) => process(v, &mut clips, &mut pcm_scratch, shared, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             },
         }
@@ -593,16 +595,25 @@ pub(crate) extern "win64" fn XApuEnqueueCommand(
     S_OK
 }
 
+fn packet_frames(packet: &[u8]) -> Option<usize> {
+    let count = match packet.first()? & 3 {
+        0 => 1,
+        3 => usize::from(packet.get(1)? & 0x3f),
+        _ => 2,
+    };
+    let frames = count * kodecs_opus::packet::samples_per_frame(packet, 48_000)?;
+    (1..=MAX_FRAMES).contains(&frames).then_some(frames)
+}
+
 fn process(
-    decoder: &mut OpusDecoder,
-    history: &mut History,
+    voice: &mut Voice,
     clips: &mut Clips,
     pcm_scratch: &mut Vec<f32>,
     shared: &Shared,
     command: &Process,
     result: &mut ApuResult,
 ) {
-    let channels = decoder.channels();
+    let channels = voice.channels;
     let stream_id = command.id.stream;
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -618,16 +629,17 @@ fn process(
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let pkt_frames = opus_pure::packet::samples(packet, 48_000).ok();
+    let Some(req_frames) = packet_frames(packet) else {
+        result.error = BAD_PACKET;
+        return;
+    };
     let deinterleaved = shared.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
-    let req_frames = pkt_frames.unwrap_or(MAX_FRAMES);
     let need = req_frames * channels;
     let in_start = input as usize;
     let in_end = in_start.saturating_add(input_length as usize);
     let out_start = output as usize;
     let out_end = out_start.saturating_add(need * 4);
     let direct = cfg!(target_endian = "little")
-        && pkt_frames.is_some()
         && !deinterleaved
         && command.first_frame == 0
         && (command.frame_count as usize) >= req_frames
@@ -644,7 +656,7 @@ fn process(
         }
         &mut pcm_scratch[..need]
     };
-    let Ok(decoded) = clips.decode(history, decoder, packet, req_frames, pcm) else {
+    let Ok(decoded) = clips.decode(voice, packet, pcm) else {
         result.error = BAD_PACKET;
         return;
     };
@@ -738,7 +750,7 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opus_pure::{Application, OpusEncoder};
+    use kodecs_opus::{Application, Encoder};
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
@@ -828,9 +840,9 @@ mod tests {
         let pcm: Vec<f32> = (0..960 * channels)
             .map(|i| sample(i / channels, i % channels))
             .collect();
-        let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+        let mut encoder = Encoder::new(48_000, channels as u8, Application::Audio).unwrap();
         let mut packet = [0u8; 1500];
-        let n = encoder.encode(&pcm, 960, &mut packet).unwrap();
+        let n = encoder.encode_float(&pcm, &mut packet).unwrap();
         packet[..n].to_vec()
     }
 

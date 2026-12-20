@@ -1047,8 +1047,32 @@ const DYN_DEPTH_BIAS: u16 = 1 << 7;
 const DYN_DRAW: u16 = 1 << 8;
 const DYN_ALL: u16 = u16::MAX;
 
+struct PipelineRef(std::ptr::NonNull<pipeline::PipelineState>);
+
+impl PipelineRef {
+    fn new(this: This) -> Self {
+        let ptr = std::ptr::NonNull::new(this.cast_mut().cast()).expect("a selected pipeline");
+        object::add_ref(this);
+        Self(ptr)
+    }
+}
+
+impl std::ops::Deref for PipelineRef {
+    type Target = pipeline::PipelineState;
+
+    fn deref(&self) -> &Self::Target {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for PipelineRef {
+    fn drop(&mut self) {
+        object::release_through_table(self.0.as_ptr().cast());
+    }
+}
+
 struct BindPoint {
-    pso: usize,
+    pso: Option<PipelineRef>,
     serial: usize,
     bound: Option<BoundId>,
     resolved: u8,
@@ -1065,10 +1089,18 @@ struct BindPoint {
     given: u64,
 }
 
+impl BindPoint {
+    fn clear_pipeline(&mut self) {
+        self.pso = None;
+        self.serial = 0;
+        self.resolved = UNRESOLVED;
+    }
+}
+
 impl Default for BindPoint {
     fn default() -> Self {
         Self {
-            pso: 0,
+            pso: None,
             serial: 0,
             bound: None,
             resolved: UNRESOLVED,
@@ -1448,7 +1480,10 @@ impl CommandList {
     }
 
     pub(super) fn open(&mut self, cmd: VkCommandBuffer) {
-        let turn = crate::d3d12x::sync::opened(cmd);
+        let turn = match self.opened.first() {
+            None => super::sync::opened(cmd),
+            Some(&(_, start)) => super::sync::opened_in(cmd, Some(start)),
+        };
         self.opened.push((cmd, turn));
     }
 
@@ -2012,17 +2047,15 @@ impl CommandList {
     pub(crate) fn set_pipeline(&mut self, pso_ptr: This) {
         let Some(pso) = pipeline::inspect(pso_ptr) else {
             warn_once!("a pipeline state the device did not create was set: draws and dispatches are skipped until a valid one is set");
-            for point in [&mut self.graphics, &mut self.compute] {
-                point.pso = 0;
-                point.resolved = UNRESOLVED;
-            }
+            self.graphics.clear_pipeline();
+            self.compute.clear_pipeline();
             self.cmd_pushed_pso = 0;
             return;
         };
         let point = if pso.compute { &mut self.compute } else { &mut self.graphics };
-        let changed = point.pso != pso_ptr as usize || point.serial != pso.serial;
+        let changed = point.serial != pso.serial;
         if changed {
-            point.pso = pso_ptr as usize;
+            point.pso = Some(PipelineRef::new(pso_ptr));
             point.serial = pso.serial;
             point.resolved = UNRESOLVED;
             if !pso.compute {
@@ -2150,18 +2183,19 @@ impl CommandList {
         let Some(entry) = self.vertex_buffers.get_mut(slot as usize) else {
             return;
         };
+        let (va, size) = input_buffer(va, size, stride.max(1));
         let encoded = super::descriptors::encode_vertex_buffer_vsharp(va, size, stride);
-        let new_size = if va != 0 { size } else { 0 };
-        if *entry == encoded && self.vertex_buffer_sizes[slot as usize] == new_size {
+        if *entry == encoded && self.vertex_buffer_sizes[slot as usize] == size {
             return;
         }
         *entry = encoded;
-        self.vertex_buffer_sizes[slot as usize] = new_size;
+        self.vertex_buffer_sizes[slot as usize] = size;
         self.vb_dirty = true;
         self.mark_used_range(va, u64::from(size));
     }
 
     pub(crate) fn set_index_buffer_raw(&mut self, va: u64, size: u32, format: u32) {
+        let (va, size) = input_buffer(va, size, index_bytes(format));
         let next = BoundIndexBuffer { va, size, format };
         if self.index_buffer == next {
             return;
@@ -2318,8 +2352,8 @@ impl CommandList {
             128
         };
         if threads.is_none()
-            && point.pso != 0
-            && self.cmd_pushed_pso == point.pso
+            && point.serial != 0
+            && self.cmd_pushed_pso == point.serial
             && self.cmd_pushed_bytes >= bytes
             && (!point.spill_dirty || ((!graphics || mesh_only) && !point.root.spills()))
         {
@@ -2353,7 +2387,7 @@ impl CommandList {
             }
             self.push_changed(vk, &pc, 256);
         }
-        self.cmd_pushed_pso = if threads.is_none() { self.point(graphics).pso } else { 0 };
+        self.cmd_pushed_pso = if threads.is_none() { self.point(graphics).serial } else { 0 };
     }
 
     #[inline]
@@ -2600,12 +2634,12 @@ impl CommandList {
         if self.cmd == 0 {
             return;
         }
-        let Some(pso) = pipeline::inspect(self.graphics.pso as This) else {
-            return;
-        };
-        if pso.compute {
-            return;
-        }
+        let Some(pso) = self.graphics.pso.take() else { return };
+        self.draw_bound(&pso, mesh, call);
+        self.graphics.pso = Some(pso);
+    }
+
+    fn draw_bound(&mut self, pso: &pipeline::PipelineState, mesh: bool, call: DrawCall) {
         if pso.mesh != mesh {
             if mesh {
                 warn_once!("a mesh dispatch with a vertex pipeline bound is skipped");
@@ -2876,9 +2910,12 @@ impl CommandList {
         if self.cmd == 0 {
             return;
         }
-        let Some(pso) = pipeline::inspect(self.compute.pso as This).filter(|p| p.compute) else {
-            return;
-        };
+        let Some(pso) = self.compute.pso.take() else { return };
+        self.dispatch_bound(&pso, threads, call);
+        self.compute.pso = Some(pso);
+    }
+
+    fn dispatch_bound(&mut self, pso: &pipeline::PipelineState, threads: Option<[u32; 3]>, call: DrawCall) {
         self.dirty_stages.mark(barriers::DirtyStages::COMPUTE);
         if super::readback::has_targets() {
             self.note_compute_uav_readbacks();
@@ -3026,8 +3063,8 @@ impl CommandList {
     }
 
     pub(crate) fn record_dispatch_threads(&mut self, threads: [u32; 3], wave32: bool) {
-        let pso = pipeline::inspect(self.compute.pso as This);
-        if pso.is_some_and(|p| p.compute && p.wave32 != wave32) {
+        let pso = self.compute.pso.as_deref();
+        if pso.is_some_and(|p| p.wave32 != wave32) {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| tracing::warn!(wave32, "a DispatchX's wave size differs from its pipeline's"));
         }
@@ -3063,7 +3100,7 @@ impl CommandList {
         let direct = can_direct_indirect(kind, va, stride, count_va);
         match kind {
             indirect::ARG_DISPATCH | indirect::ARG_DISPATCH_SINGLE => {
-                if pipeline::inspect(self.compute.pso as This).is_none_or(|p| !p.compute) {
+                if self.compute.pso.is_none() {
                     return;
                 }
                 if self.cmd == 0 {
@@ -3082,7 +3119,7 @@ impl CommandList {
                 self.dispatch(None, DrawCall::DispatchIndirect { va: records, stride: 12, count: max });
             }
             indirect::ARG_DISPATCH_MESH => {
-                if self.cmd == 0 || pipeline::inspect(self.graphics.pso as This).is_none_or(|p| p.compute || !p.mesh) {
+                if self.cmd == 0 || self.graphics.pso.as_ref().is_none_or(|p| !p.mesh) {
                     return;
                 }
                 if backend::get().is_some_and(|vk| vk.mesh_via_compute()) {
@@ -3096,7 +3133,7 @@ impl CommandList {
                 self.draw(true, DrawCall::indirect(kind, records, 12, max, 0));
             }
             indirect::ARG_DRAW | indirect::ARG_DRAW_INDEXED => {
-                if self.cmd == 0 || pipeline::inspect(self.graphics.pso as This).is_none_or(|p| p.compute || p.mesh) {
+                if self.cmd == 0 || self.graphics.pso.as_ref().is_none_or(|p| p.mesh) {
                     return;
                 }
                 if direct {
@@ -3460,6 +3497,21 @@ fn restart_index(format: u32) -> u32 {
     }
 }
 
+fn input_buffer(va: u64, size: u32, stride: u32) -> (u64, u32) {
+    if va == 0 || size == 0 || stride > 0x3fff {
+        return (0, 0);
+    }
+    let available = super::descriptors::native::available_bytes("input buffer", va, u64::from(size), &[size, stride]);
+    if available < u64::from(stride) {
+        return (0, 0);
+    }
+    if u64::from(size) + u64::from(stride - 1) <= available {
+        return (va, size);
+    }
+    let available = available - available % u64::from(stride);
+    (va, u64::from(size).min(available) as u32)
+}
+
 fn index_type(format: u32) -> u32 {
     match format {
         57 => backend::VK_INDEX_TYPE_UINT16,
@@ -3643,6 +3695,8 @@ extern "win64" fn close(this: This) -> HRESULT {
         crate::d3d12x::count_draws(l.draws_recorded);
     }
     l.closed = true;
+    l.graphics.clear_pipeline();
+    l.compute.clear_pipeline();
     l.upload_cur = [(0, 0); 2];
     l.stream_rows = commands::StreamRows::default();
     let mut kept = std::mem::take(&mut l.kept);
@@ -3650,7 +3704,17 @@ extern "win64" fn close(this: This) -> HRESULT {
     l.compute_resolved.empty_into(&mut kept);
     l.graphics_resolved.empty_into(&mut kept);
     if !kept.is_empty() {
-        crate::d3d12x::sync::hold(l.cmd, kept);
+        if l.gates.iter().any(|&(end, _)| end != 0) {
+            let bindings = Arc::new(kept);
+            for &(end, _) in &l.gates {
+                if end != 0 {
+                    super::sync::hold(l.opened[end - 1].0, Arc::clone(&bindings));
+                }
+            }
+            super::sync::hold(l.cmd, bindings);
+        } else {
+            super::sync::hold(l.cmd, kept);
+        }
     }
     l.binds.closed(crate::d3d12x::sync::closed(l.cmd));
     S_OK

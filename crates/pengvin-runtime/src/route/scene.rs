@@ -271,6 +271,7 @@ pub fn on_dwell(listener: fn(bool)) {
 
 pub(crate) struct Scene {
     steps: Vec<Step>,
+    pub(crate) places_player: bool,
     next: usize,
     doing: Doing,
     ready: Ready,
@@ -290,6 +291,7 @@ impl Scene {
             _ => 0,
         }).sum();
         Scene {
+            places_player: steps.iter().any(|step| matches!(step, Step::Go(_))),
             steps, next: 0, doing: Doing::World(0), ready: Ready::default(), dwell_ms, waited_ms: 0,
             shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default(),
         }
@@ -300,8 +302,9 @@ impl Scene {
         if matches!(self.doing, Doing::Done) || !self.ready.tick("scene", frame, ped_exists) {
             return None;
         }
-        if matches!(self.doing, Doing::World(_)) {
-            match self.ready.opened(world, (self.ms)()) {
+        if let Doing::World(ticks) = self.doing {
+            let placing = self.places_player && ticks + 1 == AFTER_TICKS;
+            match self.ready.opened(world, (self.ms)(), placing) {
                 Ok(true) => (),
                 Ok(false) => return None,
                 Err(reason) => {

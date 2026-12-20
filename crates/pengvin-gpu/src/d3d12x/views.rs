@@ -233,12 +233,7 @@ fn publish_image(
         });
         if let Some((prepared, urgent)) = got {
             if let Some(job) = urgent {
-                if let Some(ref p) = prepared {
-                    textures::prepare_retile_job(&job);
-                    super::sync::enqueue_urgent(job, (handle, p.words.slot));
-                } else {
-                    textures::give_back_urgent(job);
-                }
+                super::sync::enqueue_urgent(job, prepared.as_ref().map(|p| (handle, p.words.slot)));
             }
             if let Some(prepared) = prepared {
                 return commit_view_descriptor(handle, address, prepared);
@@ -286,7 +281,7 @@ fn write_resource_view(
             };
             let first = u64::from(v[f]) | u64::from(v[f + 1]) << 32;
             descriptors::encode_buffer_view(
-                resource.address, v[0], first, v[count], v[stride], v[8], mapping, uav,
+                resource.address, resource.desc.width, v[0], first, v[count], v[stride], v[8], mapping,
             )
         });
         slot::publish_buffer_slot(handle, info.as_ref());
@@ -523,8 +518,12 @@ pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: 
     match read_words(desc) {
         Some([lo, hi, size, _]) => {
             let va = u64::from(lo) | (u64::from(hi) << 32);
-            descriptors::native::warn_outside_space("constant buffer view", va, u64::from(size), &[lo, hi, size]);
-            slot::publish_cbv_slot(handle, va, size);
+            let available = descriptors::native::available_bytes("constant buffer view", va, u64::from(size), &[lo, hi, size]);
+            if available < 16 {
+                slot::publish_null_slot(handle);
+            } else {
+                slot::publish_cbv_slot(handle, va, u64::from(size).min(available & !15) as u32);
+            }
         }
         None => {
             slot::publish_null_slot(handle);

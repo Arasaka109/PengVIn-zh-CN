@@ -19,6 +19,7 @@ static BENCHMARK_REASONS: Mutex<Vec<CString>> = Mutex::new(Vec::new());
 
 fn handle_action_hash(h: u32) -> bool {
     match h {
+        h if save_names::is_action(h) => save_names::run_action(h),
         ACT_RUN_BENCHMARK => {
             let active = is_active();
             let pause_open = crate::pengvin_menu::menu::pause_is_open();
@@ -87,6 +88,25 @@ pub(super) fn dispatch(app: usize) {
         || focused_action(app),
         handle_action_hash,
     );
+    dispatch_focused_action(None, pengvin_hle::pop_settings_rename_press, || focused_save(app), save_names::rename_row);
+    dispatch_focused_action(None, pengvin_hle::pop_settings_delete_press, || focused_save(app), save_names::delete_row);
+    let prompts = match focused_action(app) {
+        Ok((target, _)) if save_names::is_save_row(target.action) => crate::pengvin_menu::menu::PROMPTS_SAVE_ROW,
+        Ok((target, _)) if target.action == save_names::ACT_SAVE_GAME => crate::pengvin_menu::menu::PROMPTS_SAVE_GAME,
+        Ok((target, _)) if target.action == save_names::ACT_START => crate::pengvin_menu::menu::PROMPTS_START,
+        _ => crate::pengvin_menu::menu::PROMPTS_NONE,
+    };
+    crate::pengvin_menu::menu::show_save_prompts(prompts, false);
+}
+
+/// The focused row when it is a save on the Saves tab: X and F rename it there.
+fn focused_save(app: usize) -> Result<(SettingsAcceptTarget, u32), &'static str> {
+    let focused = focused_action(app)?;
+    if save_names::is_save_row(focused.0.action) { Ok(focused) } else { Err("no_save_focused") }
+}
+
+pub(super) fn capture_focused_save() -> Result<SettingsAcceptTarget, &'static str> {
+    focused_save(SETTINGS_ACCEPT_APP.load(Ordering::Acquire)).map(|(target, _)| target)
 }
 
 pub(super) fn forget() {
@@ -108,6 +128,9 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
     if pengvin_runtime::mods::hotkey_capture_active() {
         return Err("capturing_hotkey");
     }
+    if crate::pengvin_menu::menu::own_alert_open() {
+        return Err("alert_open");
+    }
     if sys::peek(app + SETTINGS_APP_STATE, 1).as_deref() != Some(&[SETTINGS_APP_ACTIVE])
         || !pengvin_win32::window::focused()
         || pengvin_runtime::mods::captures(0x0d)
@@ -118,7 +141,7 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
 }
 
 pub(super) fn queue(hash: u32) -> bool {
-    let is_known = matches!(hash, ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_MARK | ACT_CONTROLS) || mods::is_action(hash);
+    let is_known = matches!(hash, ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_MARK | ACT_CONTROLS) || mods::is_action(hash) || save_names::is_action(hash);
     if !is_known {
         return false;
     }
@@ -199,6 +222,10 @@ fn dispatch_focused_action(
             Ok((_, title)) => {
                 let action = target.action;
                 let handled = dispatch(action);
+                // The title never saw the press, so it played no click.
+                if handled {
+                    play_select_sound();
+                }
                 tracing::info!(
                     target: "pengvin_menu",
                     ?input,
@@ -212,6 +239,30 @@ fn dispatch_focused_action(
         };
         tracing::info!(target: "pengvin_menu", ?input, ?target, reason, "PengVIn settings accept dropped");
     }
+}
+
+/// The title's front-end sound player, `(frontend audio, sound, soundset, 0, 0, level)`, as its menus call it.
+const FN_FRONTEND_PLAY_SOUND_RVA: usize = 0x1d28d60;
+const FRONTEND_PLAY_SOUND_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+const FRONTEND_AUDIO_RVA: usize = 0xab43450;
+/// The pause menu's own A click: its select sound in its soundset, at the level its menus play it.
+const MENU_SELECT_SOUND: u32 = 0x5daf_dc72;
+const PAUSE_MENU_SOUNDSET: u32 = 0xa200_24d0;
+const MENU_SOUND_LEVEL: f32 = 6.0;
+
+/// Plays the click the pause menu plays on A, for a press PengVIn takes from the title.
+fn play_select_sound() {
+    let base = GAME_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let target = base + FN_FRONTEND_PLAY_SOUND_RVA;
+    if sys::peek(target, FRONTEND_PLAY_SOUND_PROLOGUE.len()).as_deref() != Some(FRONTEND_PLAY_SOUND_PROLOGUE.as_slice()) {
+        return;
+    }
+    // SAFETY: the prologue matches the title's front-end sound player, called as its menus call it.
+    let play: extern "win64" fn(usize, u32, u32, u32, u8, f32) -> usize = unsafe { std::mem::transmute(target) };
+    play(base + FRONTEND_AUDIO_RVA, MENU_SELECT_SOUND, PAUSE_MENU_SOUNDSET, 0, 0, MENU_SOUND_LEVEL);
 }
 
 fn benchmark_reason_hash(why: String) -> u32 {

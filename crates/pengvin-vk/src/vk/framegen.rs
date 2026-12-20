@@ -1103,8 +1103,8 @@ impl Swapchain {
         unsafe { (self.functions.get_images.unwrap())(device, handle, count, out) }
     }
 
-    pub(crate) unsafe fn acquire(&self, device: VkDevice, handle: VkSwapchainKHR, ready: VkSemaphore, index: &mut u32) -> VkResult {
-        unsafe { (self.functions.acquire.unwrap())(device, handle, u64::MAX, ready, VK_NULL_HANDLE, index) }
+    pub(crate) unsafe fn acquire(&self, device: VkDevice, handle: VkSwapchainKHR, timeout: u64, ready: VkSemaphore, index: &mut u32) -> VkResult {
+        unsafe { (self.functions.acquire.unwrap())(device, handle, timeout, ready, VK_NULL_HANDLE, index) }
     }
 
     pub(crate) unsafe fn present(&self, queue: VkQueue, info: &VkPresentInfoKHR) -> VkResult {

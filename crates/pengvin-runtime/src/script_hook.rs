@@ -148,6 +148,9 @@ pub(crate) enum Native {
     GetEntityVelocity,
     NearbyVehicles,
     DoesEntityExist,
+    SetFollowView,
+    InFollowView,
+    ClearFollowView,
     ProbeRay,
     ProbeSweep,
     ProbeResult,
@@ -180,8 +183,10 @@ pub(crate) enum Native {
     IsPlayer,
     DispatchAlways,
     DispatchDelay,
+    IsPlayerInteractiveFocusing,
     IsThisModelAHeli,
     IsThisModelAPlane,
+    GetSelectedPedWeapon,
 }
 
 /// The last four are the engine's own teleport; their ids were read in their handlers, which have the usual shape.
@@ -517,7 +522,7 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 10] = [
     ),
     (Native::ClearArea, "CLEAR_AREA", 0x1588_2A4E_C477_D569, 0x3E8_2F40),
 ];
-const DRIVING_NATIVES: [(Native, &str, u64, usize); 53] = [
+const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
     (Native::DispatchAlways, "_SET_CRIME_INCIDENT_DISPATCH_ALWAYS", 0xC62E_B718_0D2D_9B96, 0x3E9_02E0),
     (Native::DispatchDelay, "_SET_CRIME_INCIDENT_DISPATCH_DELAY", 0x4095_C5D4_D9C3_7B64, 0x3E9_0330),
     (Native::LastVehicle, "GET_PLAYERS_LAST_VEHICLE", 0xF4F4_E615_D069_188D, 0x450_1530),
@@ -571,11 +576,17 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 53] = [
     (Native::GetEntityVelocity, "GET_ENTITY_VELOCITY", 0x2730_6B56_B7FA_2D4E, 0x3C0_AAB0),
     (Native::NearbyVehicles, "GET_PED_NEARBY_VEHICLES", 0x05DE_F27D_3007_9634, 0x4BC_B6A0),
     (Native::DoesEntityExist, "DOES_ENTITY_EXIST", 0xD1F0_E988_2BD4_2914, 0x3C0_7510),
+    // The on-foot view, 0 to 2 nearest to farthest: set holds it until cleared, and View does not step it.
+    (Native::SetFollowView, "SET_FOLLOW_PED_CAM_VIEW_MODE", 0x45F0_6CF4_5EEF_51DA, 0x3CD_7460),
+    (Native::InFollowView, "_IS_IN_GAMEPLAY_CAM_VIEW_MODE", 0xBCEC_0400_5EA6_1048, 0x3CD_43A0),
+    (Native::ClearFollowView, "_CLEAR_FOLLOW_PED_CAM_VIEW_MODE", 0x94C7_B901_D0D1_98CD, 0x3CC_E2B0),
 ];
 // The player tick uses this whole group whenever keyboard and mouse are enabled.
-const RICO_NATIVES: [(Native, &str, u64, usize); 2] = [
+const RICO_NATIVES: [(Native, &str, u64, usize); 4] = [
+    (Native::IsPlayerInteractiveFocusing, "_IS_PLAYER_INTERACTIVE_FOCUSING", 0xF8F7_1B7D_E5AE_4019, 0x450_32B0),
     (Native::IsThisModelAHeli, "IS_THIS_MODEL_A_HELI", 0x6241_EB3F_464A_92E9, 0x4A8_98A0),
     (Native::IsThisModelAPlane, "IS_THIS_MODEL_A_PLANE", 0x5350_7852_9427_C5E3, 0x4A8_9960),
+    (Native::GetSelectedPedWeapon, "GET_SELECTED_PED_WEAPON", 0xA8FE_D254_7BDA_3A0F, 0x4A8_5C40),
 ];
 
 const TOTAL_NATIVES: usize = NATIVES.len()
@@ -1474,6 +1485,27 @@ const PHASE_NATIVES: [Native; 5] = [
     Native::IsCutscenePlaying,
 ];
 
+fn camera_control(n: &Natives<'_>, ped: bool) -> rico::turn::CameraControl {
+    use rico::turn::CameraControl;
+
+    if !ped {
+        return CameraControl::Player;
+    }
+    let flag = |native, args: &[u64]| n.call(native, &mut crate::route::cells(args), args.len(), 1).0[0] & 0xff != 0;
+    if flag(Native::IsCutscenePlaying, &[]) {
+        return CameraControl::Scripted;
+    }
+    let aiming = rico::turn::aiming_now();
+    let gameplay = flag(Native::IsGameplayCamRendering, &[]);
+    if !gameplay && !aiming {
+        CameraControl::Scripted
+    } else if gameplay && aiming && flag(Native::IsPlayerInteractiveFocusing, &[0]) {
+        CameraControl::Interactive
+    } else {
+        CameraControl::Player
+    }
+}
+
 fn read_phases(natives: &Natives<'_>, frame: u32, ped: bool) {
     PHASES_FRAME.store(frame, Ordering::Relaxed);
     let flag = |native: Native| natives.call(native, &mut Cells([0; 16]), 0, 1).0[0] & 0xff != 0;
@@ -1573,12 +1605,27 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         };
         let mut observer_wants_more = false;
         if mods_ticking {
+            let mark = ScriptLockMark::take();
             with_current_script_thread(thread, || {
                 observer_wants_more = crate::mods::notify_script_observers(thread, frame);
                 if mod_owns && MOD_TICK_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     crate::mods::tick(frame, ped != 0);
                 }
             });
+            if let Some(mark) = mark {
+                let released = mark.restore();
+                if released > 0 {
+                    let times = TICKS_LEFT_LOCKED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if times <= 8 || times.is_power_of_two() {
+                        tracing::warn!(
+                            released,
+                            before = mark.depth,
+                            times,
+                            "script hook: restored script lock levels the mods' tick left held"
+                        );
+                    }
+                }
+            }
         }
         let mod_spawn_active = poll_mod_vehicle_spawn(ped != 0, &natives);
         // The first script of the frame may have no current script id. Leave the frame open
@@ -1610,6 +1657,9 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
             if let Ok(mut c) = CHAIN.lock() {
                 *c = chain.join("<");
             }
+        }
+        if tick_world && hook.presence && rico::enabled() {
+            rico::turn::set_camera_control(frame, camera_control(&natives, ped != 0));
         }
         if hook.camera && (!mods_ticking || tick_world) {
             *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = rendered_camera(&natives);
@@ -1784,6 +1834,8 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     if !downtown && idle && !held {
         return;
     }
+    let route_startup = scene.as_ref().is_some_and(|s| s.places_player)
+        || tour.as_ref().is_some_and(|sw| sw.fixed_pan(0));
     let route_natives = |flight: bool| {
         downtown
             || flight
@@ -1801,6 +1853,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             info,
             Modes {
                 downtown,
+                route_startup,
                 route_natives: route_natives(flight.is_some() || session),
                 presence: presence_natives,
                 asi: asi.is_some() || lone,
@@ -1825,6 +1878,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             install(base, info,
                 Modes {
                     downtown,
+                    route_startup,
                     route_natives: route_natives(false), presence: presence_natives,
                     asi: asi.is_some(),
                     flight: false, camera,
@@ -1926,6 +1980,7 @@ fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, presenc
 /// Which route features the one script-hook install arms.
 struct Modes {
     downtown: bool,
+    route_startup: bool,
     route_natives: bool,
     presence: bool,
     asi: bool,
@@ -1943,6 +1998,7 @@ unsafe fn install(
 ) -> Result<()> {
     let Modes {
         downtown,
+        route_startup,
         route_natives,
         presence,
         asi,
@@ -1992,7 +2048,9 @@ unsafe fn install(
     // SAFETY: the image is mapped from its base to the end of `.text`.
     let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, text_range.end) };
     let checking_view = crate::route::checking_view();
+    let startup = downtown || flight || checking_view || route_startup;
     let player = presence && rico::enabled();
+    let player_camera = |native| player && matches!(native, Native::IsGameplayCamRendering | Native::IsCutscenePlaying);
     let active = NATIVES
         .iter()
         .chain(
@@ -2001,8 +2059,8 @@ unsafe fn install(
                 .take(if route_natives { DOWNTOWN_NATIVES.len() } else { 0 }),
         )
         .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }))
-        .chain(LOADING_NATIVES.iter().filter(|_| flight || downtown || checking_view))
-        .chain(STARTUP_NATIVES.iter().filter(|_| downtown || flight || checking_view))
+        .chain(LOADING_NATIVES.iter().filter(|_| startup))
+        .chain(STARTUP_NATIVES.iter().filter(|n| startup || player_camera(n.0)))
         .chain(CAMERA_NATIVES.iter().filter(|_| camera || flight || checking_view))
         .chain(DRIVING_NATIVES.iter().filter(|n| flight || (player && matches!(n.0, Native::SeatOccupant))))
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
@@ -2017,7 +2075,7 @@ unsafe fn install(
     let reads = LOADING_NATIVES
         .iter()
         .chain(&STARTUP_NATIVES)
-        .filter(|native| phases && !(flight || downtown || checking_view) && PHASE_NATIVES.contains(&native.0));
+        .filter(|native| phases && !startup && !player_camera(native.0) && PHASE_NATIVES.contains(&native.0));
     let active = active.chain(reads);
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
     let title_functions = functions(base, pdata);
@@ -2169,6 +2227,7 @@ pub(crate) unsafe fn ensure_mod_tick(base: usize, info: &pengvin_pe::ImageInfo) 
                 info,
                 Modes {
                     downtown: false,
+                    route_startup: false,
                     route_natives: true,
                     presence: false,
                     asi: true,
@@ -2311,26 +2370,42 @@ impl ScriptLock {
         unsafe { ((lock + LOCK_DEPTH) as *const u32).read() }
     }
 
-    fn restore(&self, before: u32) {
-        let released = self.depth().saturating_sub(before);
-        if released == 0 {
-            return;
-        }
+    fn restore(&self, before: u32) -> u32 {
+        let held = self.depth().saturating_sub(before);
         let args = [(self.base + SCRIPT_LOCK) as u64, 0, 0, 0, 0, 0, 0, 0];
-        for done in 0..released {
+        for done in 0..held {
             if let Err(signal) = unsafe { pengvin_loader::title_read::call_win64_guarded(self.base + LOCK_LEAVE, &args) } {
                 tracing::error!(signal, done, before, "script hook: failed to restore the script lock");
-                return;
+                return done;
             }
         }
-        tracing::warn!(released, before, "script hook: restored script lock after a native fault");
+        held
+    }
+}
+
+static TICKS_LEFT_LOCKED: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) struct ScriptLockMark {
+    lock: ScriptLock,
+    depth: u32,
+}
+
+impl ScriptLockMark {
+    pub(crate) fn take() -> Option<Self> {
+        let lock = ScriptLock::current()?;
+        let depth = lock.depth();
+        Some(Self { lock, depth })
+    }
+
+    pub(crate) fn restore(&self) -> u32 {
+        self.lock.restore(self.depth)
     }
 }
 
 unsafe fn invoke_native_16_guarded(
     address: usize,
     arguments: &[u64],
-) -> std::result::Result<[u64; 16], u32> {
+) -> std::result::Result<[u64; 16], pengvin_loader::title_read::GuardedFault> {
     #[repr(align(32))]
     struct Scratch<const N: usize>([u64; N]);
     let mut args = Scratch([0; 32]);
@@ -2344,19 +2419,32 @@ unsafe fn invoke_native_16_guarded(
         retc: 4,
     };
     let call_args = [&raw mut context as u64, 0, 0, 0, 0, 0, 0, 0];
-    let held = ScriptLock::current().map(|lock| {
-        let depth = lock.depth();
-        (lock, depth)
-    });
     // SAFETY: caller guarantees `address` is a verified Win64 native handler taking `*mut Context`
-    // in `rcx`; `call_win64_guarded` recovers from synchronous hardware faults cleanly.
-    if let Err(signal) = unsafe { pengvin_loader::title_read::call_win64_guarded(address, &call_args) } {
-        if let Some((lock, depth)) = held {
-            lock.restore(depth);
-        }
-        return Err(signal);
-    }
+    // in `rcx`; `call_title_guarded` recovers from synchronous hardware faults cleanly.
+    unsafe { call_title_guarded(address, &call_args) }?;
     Ok(ret.0)
+}
+
+pub(crate) unsafe fn call_title_guarded(
+    address: usize,
+    args: &[u64; 8],
+) -> std::result::Result<u64, pengvin_loader::title_read::GuardedFault> {
+    let mark = ScriptLockMark::take();
+    let returned = unsafe { pengvin_loader::title_read::call_win64_guarded_at(address, args) };
+    if returned.is_err()
+        && let Some(mark) = mark
+    {
+        let released = mark.restore();
+        if released > 0 {
+            tracing::warn!(
+                released,
+                before = mark.depth,
+                called = format_args!("+{:#x}", address.wrapping_sub(mark.lock.base)),
+                "script hook: restored script lock after a fault in a title function"
+            );
+        }
+    }
+    returned
 }
 
 unsafe fn mod_call_16_guarded_with(
@@ -2371,24 +2459,31 @@ unsafe fn mod_call_16_guarded_with(
     // SAFETY: forwarded under caller's contract.
     match unsafe { invoke_native_16_guarded(address, arguments) } {
         Ok(ret) => Ok(ret),
-        Err(sig) => {
+        Err(fault) => {
             let (count, newly_quarantined) = tracker.record_fault(hash);
+            // Where it faulted, and what was at the address it touched.
+            let at = pengvin_loader::crash::locate(fault.rip as usize);
+            let touched = format!("{:#x} ({})", fault.addr, pengvin_loader::crash::memory_at(fault.addr as usize));
             if newly_quarantined {
                 tracing::error!(
                     hash = format_args!("{hash:#018x}"),
-                    sig,
+                    sig = fault.sig,
+                    at,
+                    touched,
                     faults = count,
                     "script hook: native quarantined after repeated faults"
                 );
             } else {
                 tracing::warn!(
                     hash = format_args!("{hash:#018x}"),
-                    sig,
+                    sig = fault.sig,
+                    at,
+                    touched,
                     faults = count,
                     "script hook: native call faulted and was recovered"
                 );
             }
-            Err(NativeFault::Signal(sig))
+            Err(NativeFault::Signal(fault.sig))
         }
     }
 }
@@ -2425,10 +2520,10 @@ pub(crate) unsafe fn mod_call_16(address: usize, arguments: &[u64]) -> [u64; 16]
     // SAFETY: forwarded under the caller's contract with fault recovery.
     match unsafe { invoke_native_16_guarded(address, arguments) } {
         Ok(ret) => ret,
-        Err(sig) => {
+        Err(fault) => {
             tracing::warn!(
                 address = format_args!("{address:#x}"),
-                sig,
+                sig = fault.sig,
                 "script hook: mod_call_16 faulted and was recovered"
             );
             [0; 16]
@@ -2447,6 +2542,27 @@ pub(crate) unsafe fn mod_call(address: usize, arguments: &[u64]) -> [u64; 4] {
 mod tests {
     use super::*;
     use std::arch::x86_64::{__m128i, _mm_set_epi64x, _mm_storeu_si128};
+
+    /// Each native is called at the handler the 1.0.2.1 catalog lists for its id: a wrong id or offset refuses
+    /// every route at startup.
+    #[test]
+    fn every_native_sits_where_the_catalog_puts_its_id() {
+        for (_, name, id, at) in NATIVES
+            .iter()
+            .chain(&DOWNTOWN_NATIVES)
+            .chain(&MENU_NATIVES)
+            .chain(&FLIGHT_NATIVES)
+            .chain(&LOADING_NATIVES)
+            .chain(&STARTUP_NATIVES)
+            .chain(&CAMERA_NATIVES)
+            .chain(&WORLD_NATIVES)
+            .chain(&DRIVING_NATIVES)
+            .chain(&RICO_NATIVES)
+        {
+            let listed = crate::native_catalog::NATIVES.iter().find(|entry| entry.1 == *id);
+            assert_eq!(listed.map(|entry| entry.2 as usize), Some(*at), "{name}");
+        }
+    }
 
     #[test]
     fn diagnostic_names_match_the_handler_slots() {

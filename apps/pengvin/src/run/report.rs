@@ -307,7 +307,7 @@ impl Reporter {
                     let _ = writeln!(out, "{xid}");
                 }
                 if let Some(cause) = cause {
-                    let _ = writeln!(out, "GPU device lost: {}", cause.message());
+                    let _ = writeln!(out, "{}", cause.said());
                 }
             }
             Event::BenchmarkEnded {

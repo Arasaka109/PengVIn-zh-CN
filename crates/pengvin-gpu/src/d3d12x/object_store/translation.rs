@@ -108,7 +108,7 @@ impl Module {
 }
 
 impl Catalog {
-    fn read_translation(&self, recipe: &Key) -> Option<Module> {
+    fn lookup_translation(&self, recipe: &Key) -> Option<(Module, u64, Key)> {
         let (digest, cost, sig): (Key, u64, Key) = self.access(|db| {
             let mut query = db.prepare_cached(
                 "SELECT paths,signature,digest,cost FROM translations WHERE recipe=? ORDER BY used DESC",
@@ -135,7 +135,17 @@ impl Catalog {
         if blake3::hash(&bytes).as_bytes() != &digest {
             return None;
         }
-        let module = Module::decode(&bytes)?;
+        Some((Module::decode(&bytes)?, cost, sig))
+    }
+
+    pub(in crate::d3d12x) fn translation_shape(&self, recipe: &Key) -> Option<pengvin_shader::SpirvShape> {
+        let (mut module, _, _) = self.lookup_translation(recipe)?;
+        super::super::backend::bind_literals(&mut module.words, &module.literal_samplers, |_, _| {});
+        Some(pengvin_shader::spirv_shape(&module.words))
+    }
+
+    fn read_translation(&self, recipe: &Key) -> Option<Module> {
+        let (module, cost, sig) = self.lookup_translation(recipe)?;
         self.restored.fetch_add(1, Ordering::Relaxed);
         self.saved_us.fetch_add(cost, Ordering::Relaxed);
         self.access(|db| {

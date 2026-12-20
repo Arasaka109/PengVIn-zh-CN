@@ -16,8 +16,8 @@ pengvin_core::section! {
         pub recording_async_compute: bool = true,
         #[help = "Starts lighting earlier with the retail build's five recording threads."]
         pub lighting_first: Switch = Switch::Off,
-        #[title = "Linear R32 readback"]
-        #[help = "Keeps linear R32 targets in system memory for faster CPU reads."]
+        #[title = "Linear readback"]
+        #[help = "Speeds up CPU reads but can lower frame rates after graphics changes."]
         pub linear_readback: Switch = Switch::Off,
         #[help = "Backs the title's second GPU pool only where it is used, saving about 600 MiB. Auto: on with 17 GiB of video memory or less."]
         pub slot2_demand: Switch = Switch::Auto,

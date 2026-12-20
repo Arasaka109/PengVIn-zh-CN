@@ -394,8 +394,30 @@ impl NotSeated {
     }
 }
 
+enum Activity {
+    Unread,
+    Rest(ControllerState),
+    Used,
+}
+
+impl Activity {
+    fn observe(&mut self, before: u32, state: ControllerState, create: bool) {
+        let axes = |s: ControllerState| [s.left_x, s.left_y, s.right_x, s.right_y, s.left_trigger, s.right_trigger];
+        match *self {
+            Self::Unread => *self = Self::Rest(state),
+            Self::Rest(rest) if create || state.buttons & !before != 0
+                || axes(state).into_iter().zip(axes(rest)).any(|(at, start)| (at - start).abs() > 0.3) =>
+            {
+                *self = Self::Used;
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Pad {
     id: u64,
+    activity: Activity,
     pad: LinuxPad,
     layout: Layout,
     abs: [u8; ABS_BYTES],
@@ -412,7 +434,7 @@ struct Pad {
 }
 
 impl Pad {
-    fn open(found: Found, id: u64) -> Result<Pad, NotSeated> {
+    fn open(found: Found, id: u64, warming: &mut Vec<LinuxPad>) -> Result<Pad, NotSeated> {
         let mut pad = LinuxPad::open_input(found).map_err(NotSeated::unreadable)?;
         let events = pad.event_bits().map_err(NotSeated::unreadable)?;
         if !bit(&events, EV_KEY) || !bit(&events, EV_ABS) {
@@ -463,6 +485,9 @@ impl Pad {
             sdl_entry.as_ref().map(|(m, _, n)| (*m, n)),
             &rest_snapshot,
         ) {
+            if pad.found.driver == "hid-generic" && (sdl_entry.is_some() || layout != Layout::Joystick) {
+                warming.push(pad);
+            }
             return Err(NotSeated::Resting(code));
         }
         let rx_ry_triggers = if layout == Layout::Joystick {
@@ -515,6 +540,7 @@ impl Pad {
         }
         Ok(Pad {
             id,
+            activity: Activity::Unread,
             pad,
             layout,
             abs,
@@ -564,6 +590,7 @@ impl Pad {
             keys: &keys,
             abs: &abs,
         };
+        let before = self.last.buttons;
         self.last = match &self.sdl {
             Some((mapping, numbering)) => {
                 sdl_map::apply(mapping, numbering, |c| snapshot.held(c), |c| snapshot.axis(c))
@@ -574,6 +601,7 @@ impl Pad {
         let (buttons, pressed) = create_and_touchpad(self.last.buttons, &mut self.create_down, touchpad);
         self.last.buttons = buttons;
         self.create_pressed = pressed;
+        self.activity.observe(before, self.last, pressed);
         Some(self.last)
     }
 
@@ -630,9 +658,18 @@ fn parse_ignored(list: &str) -> Vec<(u16, u16)> {
         .collect()
 }
 
+fn steam_desktop() -> bool {
+    std::env::var_os("SteamGameId").is_none_or(|id| id.is_empty())
+        && std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|entry| {
+            entry.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit)
+                && std::fs::read(entry.path().join("comm")).is_ok_and(|comm| comm == b"steam\n")
+        })
+}
+
 #[derive(Default)]
 pub struct Controllers {
     pads: Vec<Pad>,
+    warming: Vec<LinuxPad>,
     steam: Vec<(u64, steam::Controller)>,
     manual: Vec<PathBuf>,
     focused: bool,
@@ -640,13 +677,23 @@ pub struct Controllers {
     next_id: u64,
     left_out: Vec<PathBuf>,
     failures: std::collections::HashMap<PathBuf, std::io::ErrorKind>,
+    steam_desktop: Option<bool>,
 }
 
 impl Controllers {
     pub fn connected(&mut self, focused: bool) -> Vec<(u64, ControllerState)> {
+        self.poll(focused, false)
+    }
+
+    pub fn in_use(&mut self, focused: bool) -> Vec<(u64, ControllerState)> {
+        self.poll(focused, true)
+    }
+
+    fn poll(&mut self, focused: bool, used_only: bool) -> Vec<(u64, ControllerState)> {
         if self.focused != focused {
             self.focused = focused;
             self.steam.clear();
+            self.steam_desktop = None;
             self.scanned = None;
         }
         if self.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
@@ -656,7 +703,9 @@ impl Controllers {
         let mut out = Vec::new();
         self.pads.retain_mut(|pad| match pad.state() {
             Some(state) => {
-                out.push((pad.id, state));
+                if !used_only || matches!(pad.activity, Activity::Used) {
+                    out.push((pad.id, state));
+                }
                 true
             }
             None => {
@@ -674,10 +723,15 @@ impl Controllers {
             }
             Ok(None) => true,
             Err(error) => {
-                if matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::TimedOut) {
+                let manual = match error.kind() {
+                    std::io::ErrorKind::Unsupported => true,
+                    std::io::ErrorKind::TimedOut => controller.has_input_node(),
+                    _ => false,
+                };
+                if manual {
                     self.manual.push(controller.node.clone());
                     tracing::warn!(path = %controller.node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
-                } else {
+                } else if controller.reported() {
                     tracing::info!(path = %controller.node.display(), %error, "Steam Controller disconnected");
                 }
                 false
@@ -688,8 +742,10 @@ impl Controllers {
 
     fn scan(&mut self, dev: &Path, sys: &Path, ignored: &[(u16, u16)]) {
         let found = pad::scan(dev, sys);
+        let clients = pad::steam_clients(dev, sys);
+        let mut warming = Vec::new();
         self.manual.retain(|node| node.exists());
-        self.failures.retain(|node, _| found.iter().any(|f| f.event == *node || f.steam_client() == Some(node.as_path())));
+        self.failures.retain(|node, _| found.iter().any(|f| f.event == *node) || clients.iter().any(|c| c.node == *node));
         self.left_out
             .retain(|p| found.iter().any(|f| f.event == *p));
         // A receiver's joystick interface can show up a scan before its keyboard one: let it go once it is known.
@@ -698,6 +754,9 @@ impl Controllers {
                 .iter()
                 .any(|f| f.keyboard_joystick && f.event == pad.path())
         });
+        if self.focused {
+            self.open_steam(&clients, &found, ignored);
+        }
         for entry in found {
             if entry.keyboard_joystick {
                 if !self.left_out.contains(&entry.event) {
@@ -727,35 +786,15 @@ impl Controllers {
             let seated = self.pads.iter().position(|p| p.path() == entry.event);
             if let Some(node) = entry.steam_client()
                 && !self.manual.iter().any(|path| path == node)
+                && (!self.focused || self.steam.iter().any(|(_, pad)| pad.node == node))
             {
-                if !self.focused || self.steam.iter().any(|(_, pad)| pad.node == node) {
-                    continue;
-                }
-                match steam::Controller::open(&entry) {
-                    Ok(controller) => {
-                        self.failures.remove(node);
-                        tracing::info!(path = %node.display(), "Steam Controller connected");
-                        let id = if let Some(index) = seated {
-                            self.pads.remove(index).id
-                        } else {
-                            let id = self.next_id;
-                            self.next_id += 1;
-                            id
-                        };
-                        self.steam.push((id, controller));
-                        continue;
-                    }
-                    Err(error) if seated.is_none() && self.failures.insert(node.to_path_buf(), error.kind()) != Some(error.kind()) => {
-                        tracing::warn!(path = %node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
-                    }
-                    Err(_) => {}
-                }
+                continue;
             }
             if seated.is_some() {
                 continue;
             }
             let (event, vendor, product) = (entry.event.clone(), entry.vendor, entry.product);
-            match Pad::open(entry, self.next_id) {
+            match Pad::open(entry, self.next_id, &mut warming) {
                 Ok(pad) => {
                     self.next_id += 1;
                     self.failures.remove(&event);
@@ -776,6 +815,45 @@ impl Controllers {
                 Err(NotSeated::Io(error)) => {
                     if self.failures.insert(event.clone(), error.kind()) != Some(error.kind()) {
                         tracing::warn!(path = %event.display(), %error, "evdev pad could not be opened");
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        self.warming = warming;
+    }
+
+    fn open_steam(&mut self, clients: &[pad::SteamClient], found: &[Found], ignored: &[(u16, u16)]) {
+        for client in clients {
+            let node = client.node.as_path();
+            if ignored.contains(&(client.vendor, client.product))
+                || self.manual.iter().any(|path| path == node)
+                || self.steam.iter().any(|(_, pad)| pad.node == node)
+            {
+                continue;
+            }
+            let present = found.iter().any(|f| f.steam_client() == Some(node));
+            if !present && *self.steam_desktop.get_or_insert_with(steam_desktop) {
+                continue;
+            }
+            match steam::Controller::open(client, present) {
+                Ok(controller) => {
+                    self.failures.remove(node);
+                    let seated = self.pads.iter().position(|p| p.pad.found.steam_client() == Some(node));
+                    let id = if let Some(index) = seated {
+                        self.pads.remove(index).id
+                    } else {
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        id
+                    };
+                    self.steam.push((id, controller));
+                }
+                Err(error) if self.failures.insert(node.to_path_buf(), error.kind()) != Some(error.kind()) => {
+                    if present {
+                        tracing::warn!(path = %node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
+                    } else {
+                        tracing::warn!(path = %node.display(), %error, "Steam Controller held by another program could not be opened");
                     }
                 }
                 Err(_) => {}

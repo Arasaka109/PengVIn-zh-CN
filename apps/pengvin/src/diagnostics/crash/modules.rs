@@ -175,6 +175,25 @@ fn image(path: &Path, options: &Options) -> (String, Origin) {
     }
 }
 
+fn mod_copies(pid: i32) -> HashMap<PathBuf, PathBuf> {
+    let mut copies = HashMap::new();
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return copies;
+    };
+    for fd in fds.flatten() {
+        let Ok(target) = std::fs::read_link(fd.path()) else {
+            continue;
+        };
+        if let Some(name) = target.file_name().and_then(|v| v.to_str())
+            && name.starts_with(".pengvin-mod-")
+            && let Some(file) = name.strip_suffix(" (deleted)")
+        {
+            copies.insert(target.with_file_name(file), fd.path());
+        }
+    }
+    copies
+}
+
 impl Modules {
     pub fn load(
         regions: &[Region],
@@ -205,6 +224,7 @@ impl Modules {
                 code: Code::Title(frames),
             });
         }
+        let copies = OnceLock::new();
         for region in regions.iter().filter(|region| region.execute) {
             if list
                 .iter()
@@ -213,17 +233,23 @@ impl Modules {
                 continue;
             }
             let mapped = format!("/proc/{pid}/map_files/{:x}-{:x}", region.start, region.end);
-            let file = region
-                .path
-                .starts_with('/')
-                .then(|| File::open(Path::new(&mapped), Path::new(&region.path)))
+            let path = Path::new(&region.path);
+            let copy = path.file_name()
+                .filter(|name| name.as_encoded_bytes().starts_with(b".pengvin-mod-"))
+                .and_then(|_| copies.get_or_init(|| mod_copies(pid)).get(path));
+            let file = path.is_absolute()
+                .then(|| File::open(Path::new(&mapped), copy.map_or(path, PathBuf::as_path)))
                 .flatten();
             let bias = file
                 .as_ref()
                 .and_then(|file| symbols::bias(&file.loads, region.start, region.offset));
             let module = match (file, bias) {
                 (Some(file), Some(bias)) => {
-                    let (name, origin) = library(&region.path, options, exe.as_deref());
+                    let (name, origin) = if copy.is_some() {
+                        ("mod".to_owned(), Origin::Mod)
+                    } else {
+                        library(&region.path, options, exe.as_deref())
+                    };
                     Module {
                         start: region.start,
                         end: region.end,

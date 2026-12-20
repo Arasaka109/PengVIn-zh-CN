@@ -130,8 +130,13 @@ pub fn end_title(why: &'static str) {
     end_title_then(why, Then::Exit);
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
+
 pub fn end_title_then(why: &'static str, then: Then) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -204,7 +209,11 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
         external::stage(Stage::SavePending);
         tracing::warn!(remaining, "the exit deadline expired with work still pending");
     }
-    let mut status = then.status(done && remaining == 0);
+    let complete = done && remaining == 0;
+    if complete && matches!(then, Then::Signal(_)) {
+        external::stage(Stage::Interrupted);
+    }
+    let mut status = then.status(complete);
     tracing::info!(status, "{how}; ending the title");
     if let Then::Exec(args) = &then {
         use std::os::unix::process::CommandExt;

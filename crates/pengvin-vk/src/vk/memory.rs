@@ -8,7 +8,7 @@ use super::VkError;
 use super::context::VkContext;
 use super::ffi::{
     VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-    VK_MEMORY_PROPERTY_PROTECTED_BIT, VK_NULL_HANDLE,
+    VK_NULL_HANDLE,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_SUCCESS, VkDeviceMemory, VkDeviceSize,
     VkMemoryAllocateInfo, VkMemoryRequirements,
 };
@@ -29,6 +29,7 @@ const COMPACT_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const COMPACT_PINNED_COOLDOWN: Duration = Duration::from_secs(30);
 const COMPACT_INVALID_BASE_COOLDOWN: Duration = Duration::from_secs(8);
 const COMPACT_INVALID_MAX_COOLDOWN: Duration = Duration::from_secs(60);
+const TARGET_POOL_BLOCK: u64 = 2 << 20;
 const CALLER_PAGES_MIN_BLOCK: u64 = 8 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -820,24 +821,19 @@ impl Kind {
             found = self.ranges.range((size + align - GRANULE, 0, 0)..).next().copied();
         }
         let (len, id, offset) = found?;
-        let at = offset.next_multiple_of(align);
-        let block = self.blocks.get_mut(&id)?;
-        self.ranges.remove(&(len, id, offset));
-        block.free.remove(&offset);
-        if at > offset {
-            block.free.insert(offset, at - offset);
-            self.ranges.insert((at - offset, id, offset));
+        self.commit_fit(len, id, offset, offset.next_multiple_of(align), size)
+    }
+
+    fn fit_card(&mut self, size: u64, align: u64) -> Option<(u64, u64)> {
+        if let Some(fit) = self.fit(size, align) {
+            return Some(fit);
         }
-        let (end, tail) = (at + size, offset + len - (at + size));
-        if tail > 0 {
-            block.free.insert(end, tail);
-            self.ranges.insert((tail, id, end));
-        }
-        block.used += size;
-        self.used += size;
-        self.taken += size;
-        self.allocations += 1;
-        Some((id, at))
+        let &(len, id, offset) = self
+            .ranges
+            .range((size, 0, 0)..)
+            .skip(NEAR_MISSES)
+            .find(|&&(len, _, offset)| offset.next_multiple_of(align) + size <= offset + len)?;
+        self.commit_fit(len, id, offset, offset.next_multiple_of(align), size)
     }
 
     fn for_each_clean_span(block: &Block, offset: u64, len: u64, allow_gone: bool, mut f: impl FnMut(u64, u64)) {
@@ -1180,14 +1176,24 @@ impl Kind {
         self.pace = Some((now, self.taken));
     }
 
+    fn occupy_whole(&mut self, id: u64) {
+        let block = self.blocks.get_mut(&id).expect("whole block");
+        debug_assert!(block.whole && block.used == 0);
+        block.used = block.size;
+        self.used += block.size;
+        self.taken += block.size;
+        self.allocations += 1;
+    }
+
+    fn reuse_whole(&mut self, size: u64) -> Option<u64> {
+        let (&id, _) = self.blocks.iter().find(|(_, b)| b.whole && b.used == 0 && b.size == size)?;
+        self.occupy_whole(id);
+        Some(id)
+    }
+
     fn take_whole(&mut self, backing: Backing, size: u64) -> u64 {
         let id = self.add(backing, size, true);
-        if let Some(block) = self.blocks.get_mut(&id) {
-            block.used = size;
-        }
-        self.used += size;
-        self.taken += size;
-        self.allocations += 1;
+        self.occupy_whole(id);
         id
     }
 
@@ -1729,6 +1735,14 @@ enum Growth {
     Required,
 }
 
+fn target_block(size: u64) -> (bool, u64) {
+    if size >= TARGET_POOL_BLOCK {
+        (true, size.next_multiple_of(PAGE))
+    } else {
+        (false, TARGET_POOL_BLOCK)
+    }
+}
+
 struct Heap {
     ctx: &'static VkContext,
     title: Option<u32>,
@@ -1848,7 +1862,8 @@ fn card_only_among(flags: impl Iterator<Item = u32>, bits: u32) -> Option<u32> {
     flags.zip(0u32..32).find_map(|(flags, k)| {
         (bits & (1 << k) != 0
             && flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0
-            && flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT) == 0)
+            && flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT == 0
+            && super::host::ordinary_memory(flags))
             .then_some(k)
     })
 }
@@ -2578,7 +2593,14 @@ impl Heap {
         self.title == Some(kind) || kind >= self.pages
     }
 
+    fn target_pool(&self, kind: u32) -> bool {
+        self.title.is_some() && is_card_only(self.ctx, kind)
+    }
+
     fn spare_limit(&self, kind: u32) -> u64 {
+        if self.target_pool(kind) {
+            return 0;
+        }
         let pool = self.ctx.host().pool;
         let unified = kind == self.pages || self.title == Some(kind);
         if (unified && crate::d3d12x::accounts::cached_budget_sample().vram_low())
@@ -2798,11 +2820,34 @@ impl Heap {
         let block_size = self.block_size_for(kind);
         let mut k = locked(lock);
         let pack_title = self.title == Some(kind);
+        let targets = matches!(grow, Growth::Budgeted) && self.target_pool(kind);
+        let (whole, bytes) = if targets {
+            target_block(size)
+        } else {
+            let whole = size > block_size / 2;
+            let min_caller = if whole {
+                0
+            } else if kind == self.pages {
+                CALLER_PAGES_MIN_BLOCK
+            } else if self.ours(kind) {
+                0
+            } else {
+                pool.caller_min_block(false, device_local(self.ctx, kind), size)
+            };
+            (whole, size.max(align).max(min_caller).next_multiple_of(self.granule(kind)))
+        };
         loop {
-            let fitted = if kind == self.pages {
+            let fitted = if targets && whole {
+                if let Some(block) = k.reuse_whole(bytes) {
+                    return self.allocation(&k, kind, block, 0, bytes, vec![(0, bytes)]);
+                }
+                None
+            } else if kind == self.pages {
                 k.fit_packed(size, align, true, true)
             } else if pack_title {
                 k.fit_packed(size, align, false, true)
+            } else if targets {
+                k.fit_card(size, align)
             } else {
                 k.fit(size, align)
             };
@@ -2817,7 +2862,7 @@ impl Heap {
                 }
                 let unknown = if kind == self.pages { k.take_zero(block, at, size) } else { vec![(0, size)] };
                 let allocation = self.allocation(&k, kind, block, at, size, unknown);
-                if k.ahead(block_size) < k.spare_wanted(pool.low_water) && !k.wanted && self.room(kind) {
+                if !targets && k.ahead(block_size) < k.spare_wanted(pool.low_water) && !k.wanted && self.room(kind) {
                     k.wanted = true;
                     drop(k);
                     self.ring();
@@ -2827,17 +2872,6 @@ impl Heap {
             if matches!(grow, Growth::Existing) {
                 return None;
             }
-            let whole = size > block_size / 2;
-            let min_caller = if whole {
-                0
-            } else if kind == self.pages {
-                CALLER_PAGES_MIN_BLOCK
-            } else if self.ours(kind) {
-                0
-            } else {
-                pool.caller_min_block(false, device_local(self.ctx, kind), size)
-            };
-            let bytes = size.max(align).max(min_caller).next_multiple_of(self.granule(kind));
             let let_go = LET_GO.load(Ordering::Acquire);
             if k.is_refused(bytes, Instant::now(), let_go) {
                 if kind == self.space {
@@ -2845,9 +2879,11 @@ impl Heap {
                 }
                 return None;
             }
-            k.wanted = true;
+            k.wanted |= !targets;
             drop(k);
-            self.ring();
+            if !targets {
+                self.ring();
+            }
             self.grown_on_caller.fetch_add(1, Ordering::Relaxed);
             let made = {
                 let _growing = pengvin_probe::span!("image memory: a block grows on the thread that needs it");
@@ -3133,7 +3169,7 @@ mod tests {
     fn card_only_memory_is_the_first_allowed_card_type_the_cpu_cannot_map() {
         const LOCAL: u32 = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         const VISIBLE: u32 = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        const PROTECTED: u32 = VK_MEMORY_PROPERTY_PROTECTED_BIT;
+        const PROTECTED: u32 = crate::vk::ffi::VK_MEMORY_PROPERTY_PROTECTED_BIT;
         // RADV on a discrete card: VRAM, GTT, VRAM mapped by the CPU (BAR), then a protected VRAM type.
         let radv = [LOCAL, VISIBLE, LOCAL | VISIBLE, LOCAL | PROTECTED];
         let cases: [(&str, &[u32], u32, Option<u32>); 5] = [

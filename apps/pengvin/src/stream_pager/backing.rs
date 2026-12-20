@@ -121,10 +121,10 @@ impl StockPlan {
         self.target
     }
 
-    pub(super) fn refill(&mut self, extra_blocks: usize) -> usize {
+    pub(super) fn refill(&mut self, extra_blocks: usize, integrated: bool) -> usize {
         let have = stock_levels();
         let idle = have[0] * PAGE + have[1] * GRAIN;
-        let budget = self.budget.limit(idle);
+        let budget = self.budget.limit(idle, integrated);
         let [pages, blocks] = self.refill_target(have);
         let page_limit = pages.min(budget / 2 / PAGE);
         let block_limit = (budget - page_limit * PAGE) / GRAIN;
@@ -1170,6 +1170,9 @@ impl<V: Views> ProviderBacking<V> {
     /// Bound at its first commit instead, a bind took a title thread up to 35 ms in the load's
     /// burst, and the kernel moved no less of the title's memory out of card memory.
     pub(crate) fn pregrow(&mut self, kind: Kind) -> bool {
+        if self.backed + GRAIN > self.cap {
+            return false;
+        }
         let count = self.blocks_of(self.cpu.start, self.cpu.len()).end;
         let free = |index: &usize| !self.blocks.contains_key(index) && !self.under_reserve(*index);
         let next = if kind == Kind::Gpu {
@@ -1204,6 +1207,10 @@ impl<V: Views> ProviderBacking<V> {
     /// Bytes backed now, and the cap.
     pub(crate) fn backed(&self) -> (usize, usize) {
         (self.backed, self.cap)
+    }
+
+    pub(crate) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap.max(GRAIN);
     }
 
     pub(crate) fn cold_blocks(&self, limit: usize) -> Vec<Victim> {

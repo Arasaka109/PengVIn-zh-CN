@@ -23,7 +23,17 @@ pub(crate) mod guides;
 pub use crate::settings::Dlss;
 pub use crate::upscaler::presets::{Active, Preset, Reconstruction};
 
-pub const ENGINE: &str = "libpengvin_dlss.so";
+pub const ENGINE: &str = "libpengvin_dlss.so.2";
+
+pub fn engine_path(dir: &Path, preset: Active) -> PathBuf {
+    let engine = dir.join(ENGINE);
+    if engine.is_file() || matches!(preset, Active::E | Active::F) {
+        engine
+    } else {
+        dir.join("libpengvin_dlss.so")
+    }
+}
+
 const ABI: u32 = 1;
 const MODEL_DYNAMIC_RESOLUTION: u32 = 2;
 const MODEL_PRESET_L: u32 = 16;
@@ -489,7 +499,7 @@ impl Transformer {
         max_render: [u32; 2],
         max_output: [u32; 2],
     ) -> Result<Self, String> {
-        let native = files.folder().join(ENGINE);
+        let native = engine_path(files.folder(), files.preset.active());
         load(&if native.is_file() { native } else { files.folder().join(LEGACY) })?;
         let dir = model_folder(
             &files.folder().join(files.preset.active().folder()),

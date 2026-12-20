@@ -99,29 +99,30 @@ fn classify_lds_op(inst: &Instruction, wave64: bool) -> LdsOp {
     }
 }
 
-fn lds_transfer(
-    insts: &[Instruction],
-    wave64: bool,
-    mut state: (bool, bool),
-) -> ((bool, bool), bool) {
-    let mut hazard = false;
-    for inst in insts {
-        let (written, read) = state;
-        let (hit, next) = match classify_lds_op(inst, wave64) {
-            LdsOp::None => (false, state),
-            LdsOp::Barrier => (false, (false, false)),
-            LdsOp::Read => (written, (false, true)),
-            LdsOp::Write => (read, (true, false)),
-            LdsOp::Atomic => (written || read, (true, true)),
-        };
-        hazard |= hit;
-        state = next;
-    }
-    (state, hazard)
+fn lds_step(state: &mut (bool, bool), op: LdsOp) -> bool {
+    let (written, read) = *state;
+    let (hazard, next) = match op {
+        LdsOp::None => return false,
+        LdsOp::Barrier => (false, (false, false)),
+        LdsOp::Read => (written, (false, true)),
+        LdsOp::Write => (read, (true, false)),
+        LdsOp::Atomic => (written || read, (true, true)),
+    };
+    *state = next;
+    hazard
 }
 
-fn lds_inputs(cfg: &Cfg) -> Vec<(bool, bool)> {
-    let wave64 = true;
+pub(super) fn lds_transitions(
+    insts: &[Instruction], wave64: bool, entry: Option<(bool, bool)>,
+) -> impl Iterator<Item = usize> + '_ {
+    entry.into_iter().flat_map(move |mut state| {
+        insts.iter().enumerate().filter_map(move |(i, inst)| {
+            lds_step(&mut state, classify_lds_op(inst, wave64)).then_some(i)
+        })
+    })
+}
+
+fn lds_inputs(cfg: &Cfg, wave64: bool) -> Vec<(bool, bool)> {
     let n = cfg.blocks.len();
     let mut in_state = vec![(false, false); n];
     let mut hazard = false;
@@ -130,8 +131,11 @@ fn lds_inputs(cfg: &Cfg) -> Vec<(bool, bool)> {
 
     while let Some(b) = work.pop() {
         in_work[b] = false;
-        let ((written, read), hit) = lds_transfer(&cfg.blocks[b].insts, wave64, in_state[b]);
-        hazard |= hit;
+        let mut state = in_state[b];
+        for inst in &cfg.blocks[b].insts {
+            hazard |= lds_step(&mut state, classify_lds_op(inst, wave64));
+        }
+        let (written, read) = state;
         for s in cfg.successors(b) {
             let old = in_state[s];
             let next = (old.0 || written, old.1 || read);
@@ -4607,7 +4611,7 @@ impl Wave64Vars {
         let mut vars = Self::default();
         let harness = opts.harness.is_some();
         if opts.wave64 && opts.target.wave64 == Wave64::Paired && may_pair(opts.stage, harness) {
-            vars.lds_in = lds_inputs(cfg);
+            vars.lds_in = lds_inputs(cfg, opts.wave64);
             if !harness {
                 vars.uniform_readfirstlanes = compute_uniform_readfirstlanes(cfg, opts, rq);
                 vars.halves = opts.stage == ShaderStage::Compute && !rq.is_active() && vars.lds_in.is_empty()
@@ -4636,6 +4640,15 @@ impl Wave64Vars {
             || rq_plan
                 .callback_insts()
                 .any(|i| i.name() == Some("s_barrier"));
+        if opts.stage == ShaderStage::Compute
+            && opts.target.native_lanes()
+            && !has_harness
+            && cfg.uses_lds
+            && !has_s_barrier
+            && (2..=if opts.wave64 { 64 } else { 32 }).contains(&total_threads)
+        {
+            self.lds_in = lds_inputs(cfg, opts.wave64);
+        }
         let paired = opts.target.wave64 == Wave64::Paired;
         let is_paired_mesh_task = paired
             && matches!(opts.stage, ShaderStage::Mesh | ShaderStage::Amplification)

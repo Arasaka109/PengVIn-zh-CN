@@ -699,8 +699,21 @@ impl History {
 impl Catalog {
     pub(in crate::d3d12x) fn history(&self) -> HashMap<Key, History> {
         self.access(|db| {
-            db.prepare("SELECT key,phase,position,waits,runs FROM sequence WHERE root=?")?
-                .query_map([&self.root], |r| {
+            // Variant keys survive translator updates. Borrow scheduling hints from the
+            // last store on this device until we have our own sample for that key.
+            // Coverage and failed jobs still belong to the current store alone.
+            let id = self.identity;
+            db.prepare(
+                "SELECT key,phase,position,waits,runs FROM sequence WHERE root=?1
+                 UNION ALL
+                 SELECT key,phase,position,waits,runs FROM sequence AS past
+                 WHERE root=(SELECT root FROM stores
+                     WHERE root<>?1 AND vendor=?2 AND device=?3 AND layout=?4
+                     AND EXISTS (SELECT 1 FROM sequence WHERE root=stores.root)
+                     ORDER BY used DESC,root LIMIT 1)
+                 AND NOT EXISTS (SELECT 1 FROM sequence WHERE root=?1 AND key=past.key)",
+            )?
+                .query_map(params![self.root, id.device.0, id.device.1, id.layout], |r| {
                     Ok((
                         r.get(0)?,
                         History {

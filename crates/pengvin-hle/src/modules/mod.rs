@@ -21,7 +21,7 @@ pub(crate) mod xasync;
 pub(crate) mod xg;
 pub(crate) mod xgame;
 pub(crate) mod xgameruntime;
-pub(crate) mod xgamesave;
+pub mod xgamesave;
 pub use xgamesave::benchmark::{benchmark_autosave, install_experiment_profile};
 pub use xgamesave::import::{ImportedSaves, import_saves};
 pub(crate) mod xgameui;

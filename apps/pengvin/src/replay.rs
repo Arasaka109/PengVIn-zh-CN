@@ -135,25 +135,28 @@ impl Drop for Video {
     }
 }
 
-fn compute_vmaf_ffmpeg(gen_mp4: &Path, gt_mp4: &Path) -> Option<f64> {
-    let output = Command::new("ffmpeg")
+fn vmaf_command(generated: &Path, reference: &Path) -> Command {
+    let mut command = Command::new("ffmpeg");
+    command
         .args(["-hide_banner", "-i"])
-        .arg(gen_mp4)
+        .arg(generated)
         .arg("-i")
-        .arg(gt_mp4)
-        .args([
-            "-lavfi",
-            "libvmaf=log_fmt=json:log_path=-",
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-        .ok()?;
+        .arg(reference)
+        // libvmaf treats a dash in log_path as a literal file name. The score is on stderr.
+        .args(["-lavfi", "libvmaf", "-f", "null", "-"]);
+    command
+}
+
+fn compute_vmaf_ffmpeg(gen_mp4: &Path, gt_mp4: &Path) -> Option<f64> {
+    let output = vmaf_command(gen_mp4, gt_mp4).output().ok()?;
     if !output.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&output.stderr)
+    vmaf_score(&output.stderr)
+}
+
+fn vmaf_score(stderr: &[u8]) -> Option<f64> {
+    String::from_utf8_lossy(stderr)
         .lines()
         .rev()
         .find_map(|line| {
@@ -165,4 +168,20 @@ fn compute_vmaf_ffmpeg(gen_mp4: &Path, gt_mp4: &Path) -> Option<f64> {
                 .ok()
                 .filter(|v| v.is_finite())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_scoring_uses_stderr_without_writing_a_filter_log() {
+        let cmd = vmaf_command(Path::new("generated frames.mp4"), Path::new("reference.mp4"));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("log_path=")));
+        assert!(args.windows(3).any(|a| a == ["-f", "null", "-"]));
+        let stderr = b"[libvmaf @ 0x123] VMAF score: 77.032152\n[libvmaf] VMAF score: nan\n";
+        assert_eq!(vmaf_score(stderr), Some(77.032152));
+        assert_eq!(vmaf_score(b"VMAF score: inf\n"), None);
+    }
 }

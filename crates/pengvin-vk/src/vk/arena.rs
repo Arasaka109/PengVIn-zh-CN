@@ -16,6 +16,8 @@ pub const IDLE: Duration = Duration::from_secs(2);
 
 pub const CHUNK: u64 = 64 << 20;
 
+const BIND_BLOCK: u64 = 2 << 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Piece {
     pub memory: VkDeviceMemory,
@@ -258,6 +260,7 @@ impl Plan {
             let at = index * page;
             if let Some(last) = binds.last_mut()
                 && last.at + last.size == at
+                && !at.is_multiple_of(BIND_BLOCK)
                 && match (last.piece, piece) {
                     (None, None) => true,
                     (Some(a), Some(b)) => a.memory == b.memory && a.offset + last.size == b.offset,
@@ -2630,10 +2633,11 @@ pub(super) mod tests {
         let plan = t.plan_with_card(&Batch::private(PAGE, &[(0, CHUNK + PAGE)]), card.now(), &mut card).unwrap();
         assert_eq!(card.sent().asked, [CHUNK, CHUNK]);
         let binds = plan.binds(PAGE);
-        assert_eq!(binds.len(), 2);
-        assert_eq!(binds[0].size, CHUNK);
+        let (last, first) = binds.split_last().unwrap();
+        assert_eq!(first.len() as u64, CHUNK / BIND_BLOCK);
+        assert!(first.iter().all(|bind| bind.size == BIND_BLOCK));
         assert_eq!(
-            binds[1],
+            *last,
             Bind {
                 at: CHUNK,
                 size: PAGE,

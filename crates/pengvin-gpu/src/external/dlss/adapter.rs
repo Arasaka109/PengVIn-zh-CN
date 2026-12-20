@@ -25,34 +25,39 @@ type Create = unsafe extern "C" fn(
     *mut *mut c_void,
 ) -> Error;
 type Record = unsafe extern "C" fn(*mut c_void, usize, *const Input) -> Error;
+#[derive(Clone, Copy)]
 struct Api {
     create: Create,
     record: Record,
     destroy: UpscalerDestroy,
 }
 
-fn api(dir: &Path) -> Result<&'static Api, String> {
-    static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    API.get_or_init(|| {
-        let path = dir.join(ENGINE);
-        let get = symbols(&path)?;
-        unsafe {
-            Ok(Api {
-                create: std::mem::transmute::<*mut c_void, Create>(get(c"pengvin_dlss_create_v1")?),
-                record: std::mem::transmute::<*mut c_void, Record>(get(c"pengvin_dlss_record_v1")?),
-                destroy: std::mem::transmute::<*mut c_void, UpscalerDestroy>(get(
-                    c"pengvin_dlss_destroy_v1",
-                )?),
-            })
+fn api(dir: &Path, preset: Active) -> Result<Api, String> {
+    static LOADED: Mutex<Vec<(PathBuf, Api)>> = Mutex::new(Vec::new());
+    let path = engine_path(dir, preset);
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, api)) = loaded.iter().find(|(file, _)| *file == path) {
+        return Ok(*api);
+    }
+    let api = open_adapter(&path)?;
+    loaded.push((path, api));
+    Ok(api)
+}
+
+fn open_adapter(path: &Path) -> Result<Api, String> {
+    let get = symbols(path)?;
+    Ok(unsafe {
+        Api {
+            create: std::mem::transmute::<*mut c_void, Create>(get(c"pengvin_dlss_create_v1")?),
+            record: std::mem::transmute::<*mut c_void, Record>(get(c"pengvin_dlss_record_v1")?),
+            destroy: std::mem::transmute::<*mut c_void, UpscalerDestroy>(get(c"pengvin_dlss_destroy_v1")?),
         }
     })
-    .as_ref()
-    .map_err(Clone::clone)
 }
 
 struct Instance {
     raw: *mut c_void,
-    api: &'static Api,
+    api: Api,
     render: [u32; 2],
     output: [u32; 2],
     borrowed: guides::Borrowed,
@@ -68,7 +73,7 @@ impl Drop for Instance {
 pub(super) struct Slot {
     pub active: Active,
     directory: CString,
-    api: &'static Api,
+    api: Api,
     flags: u32,
     instance: Option<Arc<Instance>>,
     _tracking: Option<guides::Tracking>,
@@ -125,7 +130,7 @@ impl Slot {
         Ok(Self {
             active,
             directory,
-            api: api(files.folder())?,
+            api: api(files.folder(), active)?,
             flags,
             instance: None,
             _tracking: active.ray().then(guides::track),

@@ -160,6 +160,8 @@ pub(super) enum Source {
     Fixed(&'static Setting),
     Mod(u32),
     Graphics(u32),
+    /// The Saves tab's Playthrough row.
+    Playthrough,
 }
 
 impl Source {
@@ -167,6 +169,7 @@ impl Source {
         match self {
             Self::Fixed(setting) => setting.sid(),
             Self::Mod(sid) | Self::Graphics(sid) => sid,
+            Self::Playthrough => save_names::SID_PLAYTHROUGH,
         }
     }
 }
@@ -364,7 +367,7 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
                 Some(ConfigKind::Bool { value, .. }) => Some(value),
                 _ => None,
             },
-            Source::Graphics(_) => None,
+            Source::Graphics(_) | Source::Playthrough => None,
         };
         item.show(value.map_or(item.value, u8::from), path, push_bool, |x, y| u8::from(x != y), u8::max);
     }
@@ -380,7 +383,7 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
                 Some(ConfigKind::Float { value, .. }) => Some(value as f32),
                 _ => None,
             },
-            Source::Graphics(_) => None,
+            Source::Graphics(_) | Source::Playthrough => None,
         };
         item.show(value.unwrap_or(item.value), path, push_float, |x, y| x - y, f32::max);
     }
@@ -406,6 +409,7 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
                 Some(ConfigKind::Choice { value, .. }) => Some(value as i32),
                 _ => None,
             },
+            Source::Playthrough => Some(save_names::shown_index()),
         };
         item.show(value.unwrap_or(item.value).clamp(item.min, item.max), path, push_int, i32::saturating_sub, i32::max);
     }
@@ -481,7 +485,9 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
     }
     let v = item.value.clamp(item.min, item.max);
     unsafe { item.changed(v.saturating_sub(item.min), push_int) };
-    if let Source::Mod(sid) = item.source {
+    if let Source::Playthrough = item.source {
+        save_names::pick(v);
+    } else if let Source::Mod(sid) = item.source {
         let id = mods::mod_config_id(sid);
         if let Some(runtime) = pengvin_runtime::mods::live() {
             runtime.set_config_row(id, v);

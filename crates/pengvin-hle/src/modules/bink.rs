@@ -3,7 +3,7 @@
 //! Wraps imports bound by the loader, not exports looked up with `GetProcAddress`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
 
@@ -85,6 +85,22 @@ const WRAPPERS: [Export; 9] = [
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 static MODE: AtomicU8 = AtomicU8::new(SkipBink::Off as u8);
 static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// A new playthrough's opening: the movies it opens play, skipped or not, until its first story save.
+static OPENING: AtomicBool = AtomicBool::new(false);
+
+/// The title starts a new playthrough: its opening movies play until the first story save.
+pub fn play_opening_movies() {
+    if begin_opening(&OPENING, MODE.load(Ordering::Relaxed)) {
+        tracing::info!("a new playthrough: its movies play until the first story save");
+    }
+}
+
+/// A story save was written: movies are skipped again as asked.
+pub(crate) fn story_saved() {
+    if end_opening(&OPENING) {
+        tracing::info!("the first story save: movies are skipped again");
+    }
+}
 
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static ASKED: OnceLock<SkipBink> = OnceLock::new();
@@ -150,16 +166,41 @@ impl Movie {
     }
 }
 
+/// Sets `opening` unless `mode` plays every movie anyway: whether it was not set before.
+fn begin_opening(opening: &AtomicBool, mode: u8) -> bool {
+    mode != SkipBink::Off as u8 && !opening.swap(true, Ordering::Relaxed)
+}
+
+/// Clears `opening`: whether it was set.
+fn end_opening(opening: &AtomicBool) -> bool {
+    opening.swap(false, Ordering::Relaxed)
+}
+
+/// What a movie's skip is decided from as it opens: the setting, and whether a new playthrough's opening plays.
+#[derive(Clone, Copy)]
+struct Asked {
+    mode: u8,
+    opening: bool,
+}
+
+impl Asked {
+    fn now() -> Self {
+        Self { mode: MODE.load(Ordering::Relaxed), opening: OPENING.load(Ordering::Relaxed) }
+    }
+}
+
 /// Whether `movie` is skipped, decided once, on the first call that asks.
-fn decide(movies: &mut Option<HashMap<usize, bool>>, movie: *mut Movie) -> bool {
+fn decide(movies: &mut Option<HashMap<usize, bool>>, movie: *mut Movie, asked: Asked) -> bool {
     *movies.get_or_insert_with(HashMap::new).entry(movie as usize).or_insert_with(|| {
         // SAFETY: the title passes the handle the DLL opened; it points at
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let mode = MODE.load(Ordering::Relaxed);
+        let Asked { mode, opening } = asked;
         let shape = (m.width, m.height, m.frames);
-        let skip = if mode == SkipBink::Intro as u8 {
+        let skip = if opening {
+            false
+        } else if mode == SkipBink::Intro as u8 {
             !looping && shape == INTRO
         } else {
             let asked = !looping || mode == SkipBink::All as u8;
@@ -170,6 +211,7 @@ fn decide(movies: &mut Option<HashMap<usize, bool>>, movie: *mut Movie) -> bool 
             height = m.height,
             frames = m.frames,
             looping,
+            opening,
             skip,
             "Bink movie"
         );
@@ -182,7 +224,7 @@ fn skipped(movie: *mut Movie, export: usize, arg: usize) -> bool {
         return false;
     }
     let mut movies = movies();
-    let skip = decide(&mut movies, movie);
+    let skip = decide(&mut movies, movie, Asked::now());
     if skip {
         // SAFETY: the open movie is valid as above. The wrappers serialize
         // frame updates under the movies lock and bypass the decoder.
@@ -202,7 +244,7 @@ extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usiz
 fn will_skip(movie: *mut Movie) -> bool {
     MODE.load(Ordering::Relaxed) != SkipBink::Off as u8
         && !movie.is_null()
-        && decide(&mut movies(), movie)
+        && decide(&mut movies(), movie, Asked::now())
 }
 
 fn skips(movie: *mut Movie) -> bool {
@@ -251,5 +293,44 @@ impl ImportResolver for SkipMovies<'_> {
             },
             (found, _) => found,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_playthroughs_movies_play_until_its_first_story_save() {
+        let all = |opening| Asked { mode: SkipBink::All as u8, opening };
+        let movie = |frames| Movie {
+            width: 2560,
+            height: 1440,
+            frames,
+            frame_num: 0,
+            last_frame_num: 0,
+            frame_rate: 30,
+            frame_rate_div: 1,
+            read_error: 0,
+            open_flags: 0,
+        };
+        let mut movies = None;
+        let (mut before, mut opening, mut after) = (movie(217), movie(127), movie(256));
+        assert!(decide(&mut movies, &mut before, all(false)));
+        assert!(!decide(&mut movies, &mut opening, all(true)), "the new playthrough's movie plays");
+        assert!(decide(&mut movies, &mut before, all(true)), "a movie keeps what it was opened with");
+        assert!(decide(&mut movies, &mut after, all(false)), "skipped again after the first story save");
+        assert!(!decide(&mut movies, &mut opening, all(false)), "and the opening's movie still plays to its end");
+    }
+
+    #[test]
+    fn an_opening_begins_once_unless_every_movie_plays_and_ends_at_a_story_save() {
+        let opening = AtomicBool::new(false);
+        assert!(!begin_opening(&opening, SkipBink::Off as u8), "movies play anyway");
+        assert!(!opening.load(Ordering::Relaxed));
+        assert!(begin_opening(&opening, SkipBink::All as u8));
+        assert!(!begin_opening(&opening, SkipBink::All as u8), "already begun");
+        assert!(end_opening(&opening));
+        assert!(!end_opening(&opening), "already ended");
     }
 }

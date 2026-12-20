@@ -18,7 +18,7 @@ const OFF_PENDING_FLAG: usize = 0x2488;
 const OFF_RESTART_FLAG: usize = 0x248B;
 
 const OFF_GAMMA: usize = 0x490;
-const OFF_TAA: usize = 0x4CC;
+const OFF_TAA: usize = pengvin_game::graphics_settings::TAA_OFFSET;
 const OFF_MOTION_BLUR: usize = 0x56C;
 const OFF_MOTION_BLUR_SCALE: usize = 0x574;
 /// `advancedGraphics.lodScale`: the block's settings copy at +0x450, its `advancedGraphics` at +0x90, +0x44 in it.
@@ -125,7 +125,8 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
                 "engine: SettingsManager observed @{manager:#x} boot_res={bw}x{bh} fps={fps} sync={sync} taa={taa} gamma={gamma}"
             ));
             BootBlock {
-                output: (bw, bh), fps, gamma, taa,
+                output: (bw, bh), fps, gamma,
+                taa: pengvin_game::graphics_settings::preset_taa().unwrap_or(taa),
                 small_objects: f32::from_bits(read(OFF_SMALL_OBJECTS)),
                 gi: match OWN_GI.load(Ordering::Acquire) { u32::MAX => gi, own => own },
             }

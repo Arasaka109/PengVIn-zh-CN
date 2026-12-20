@@ -280,6 +280,7 @@ extern "win64" fn ffxCreateContext(
     if context.is_null() || desc.is_null() || unsafe { (*desc).kind } != CREATE_UPSCALE {
         return PARAMETER;
     }
+    super::collect_detached();
     match create(api, unsafe { &*desc.cast::<CreateUpscale>() }, api.preset) {
         Ok(state) => {
             let handle = state.handle;
@@ -312,11 +313,19 @@ extern "win64" fn ffxDestroyContext(context: *mut usize, _memory: usize) -> u32 
     let Some(mut old) = live.take() else {
         return PARAMETER;
     };
+    drop(live);
     pengvin_gpu::external::finish_submitted();
-    let code = unsafe { (api.destroy)(*handle) };
-    old.handle = 0;
+    let code = if Arc::strong_count(&old.lifetime) == 1 {
+        let code = unsafe { (api.destroy)(old.handle) };
+        old.handle = 0;
+        tracing::info!(code, frames = old.frames, "XeSS: context destroyed");
+        code
+    } else {
+        super::detach([super::Retired::Xess(old)]);
+        0
+    };
     *handle = 0;
-    tracing::info!(code, frames = old.frames, "XeSS: context destroyed");
+    super::collect_detached();
     if CONTEXTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -387,6 +396,7 @@ fn dispatch(
 }
 
 extern "win64" fn ffxDispatch(context: *const usize, desc: *const Header) -> u32 {
+    super::collect_detached();
     let result = dispatch_context(context, desc);
     if result != OK {
         pengvin_gpu::upscaler::destroyed();

@@ -660,17 +660,32 @@ pub fn use_fast_bcpack(on: bool) {
 // always make forward progress under full CPU saturation, while burst workers yield to title threads.
 const WORKER_NICE: i32 = 10;
 
+fn trim_after(available: usize) -> Duration {
+    if available <= blocks::RESERVE { blocks::REFRESH } else { Duration::from_secs(30) }
+}
+
 fn work(scheduler: &'static Scheduler, index: usize) {
     pengvin_gpu::topology::pin_background_worker();
     if index > 0 {
         pengvin_linux::thread::lower_current(WORKER_NICE);
     }
+    let mut idle = None;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start(pengvin_gpu::pacing::simulation_frame()) else {
-            lanes = match lanes.parked.front() {
-                Some(next) => {
-                    let wait = next.pending.as_ref().unwrap().check.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let idle = idle.get_or_insert_with(|| buffers::Idle::new(now, &buffers::LARGE));
+            if idle.check.is_some_and(|at| now >= at) {
+                drop(lanes);
+                let (_, available) = blocks::available();
+                idle.trim(now, available, &buffers::LARGE);
+                lanes = scheduler.lock();
+                continue;
+            }
+            let parked = lanes.parked.front().map(|job| job.pending.as_ref().unwrap().check);
+            lanes = match parked.into_iter().chain(idle.check).min() {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(now);
                     scheduler.work.wait_timeout(lanes, wait).unwrap_or_else(|e| e.into_inner()).0
                 }
                 None => scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner()),
@@ -678,6 +693,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
             continue;
         };
         drop(lanes);
+        idle = None;
         let asked = pengvin_probe::now();
         let reading = pengvin_probe::span!("streaming: a request");
         if let Some(ahead) = job.ahead.take() {
@@ -1628,6 +1644,9 @@ fn read_source<'a>(request: &Request, read: &'a mut [u8]) -> Result<&'a [u8], HR
 mod buffers {
     use std::cell::RefCell;
     use std::thread::LocalKey;
+    use std::time::Instant;
+
+    use super::{blocks, trim_after};
 
     pub(super) const CAP: usize = 4 << 20;
     pub(super) const MAX_REUSED: usize = 3 * CAP;
@@ -1639,15 +1658,49 @@ mod buffers {
 
     const SLOTS: usize = 3;
 
-    struct Pool {
+    pub(super) struct Pool {
         idle: Vec<Large>,
         active: usize,
+        last_return: Option<Instant>,
     }
 
-    static LARGE: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool {
+    pub(super) static LARGE: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool {
         idle: Vec::new(),
         active: 0,
+        last_return: None,
     });
+
+    pub(super) struct Idle {
+        since: Instant,
+        pub(super) check: Option<Instant>,
+    }
+
+    impl Idle {
+        pub(super) fn new(now: Instant, large: &std::sync::Mutex<Pool>) -> Self {
+            // The scheduler is locked here. Recheck a busy pool on the next idle tick.
+            let kept = SCRATCH.iter().any(|buffer| buffer.with_borrow(|buf| buf.capacity() != 0))
+                || !large.try_lock().is_ok_and(|pool| pool.idle.is_empty());
+            Self { since: now, check: kept.then_some(now + blocks::REFRESH) }
+        }
+
+        pub(super) fn trim(&mut self, now: Instant, available: usize, large: &std::sync::Mutex<Pool>) {
+            let age = trim_after(available);
+            if now.duration_since(self.since) < age {
+                self.check = Some(now + blocks::REFRESH);
+                return;
+            }
+            for buffer in SCRATCH {
+                buffer.take();
+            }
+            // A different worker may still be streaming through the shared pool.
+            let mut pool = large.lock().unwrap_or_else(|e| e.into_inner());
+            let expired = pool.active == 0 && pool.last_return.is_some_and(|at| now.duration_since(at) >= age);
+            let retired = expired.then(|| std::mem::take(&mut pool.idle));
+            self.check = (!pool.idle.is_empty()).then_some(now + blocks::REFRESH);
+            drop(pool);
+            drop(retired);
+        }
+    }
 
     pub(super) fn clear() {
         let retired = std::mem::take(&mut LARGE.lock().unwrap_or_else(|e| e.into_inner()).idle);
@@ -1693,6 +1746,7 @@ mod buffers {
         pool.active -= 1;
         if pool.idle.len() < SLOTS {
             pool.idle.push(buf);
+            pool.last_return = Some(Instant::now());
         }
         result
     }
@@ -1702,6 +1756,7 @@ mod buffers {
         pub(super) static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         pub(super) static STAGING: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
+    const SCRATCH: [&LocalKey<RefCell<Vec<u8>>>; 3] = [&SOURCE, &PACKED, &STAGING];
 
     pub(super) fn with<R>(
         kept: &'static LocalKey<RefCell<Vec<u8>>>,
@@ -1717,6 +1772,45 @@ mod buffers {
             }
             f(&mut buf[..len])
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[test]
+        fn idle_workers_release_scratch_without_evicting_another_workers_hot_pool() {
+            let start = Instant::now();
+            let large = std::sync::Mutex::new(Pool {
+                idle: vec![Large { bytes: vec![0; 64], zlib: None }],
+                active: 0,
+                last_return: Some(start),
+            });
+            let scratch = [&SOURCE, &PACKED, &STAGING];
+            let fill = || scratch.iter().for_each(|&buf| with(buf, 64, |bytes| bytes.fill(1)));
+            let retained = || scratch.map(|buf| buf.with_borrow(Vec::capacity));
+            fill();
+            let mut idle = Idle::new(start, &large);
+            idle.trim(idle.check.unwrap(), blocks::RESERVE + 1, &large);
+            assert!(retained().iter().all(|&capacity| capacity >= 64));
+            let check = idle.check.unwrap();
+            large.lock().unwrap().last_return = Some(check - Duration::from_millis(500));
+            idle.trim(check, blocks::RESERVE, &large);
+            assert_eq!(retained(), [0; 3]);
+            assert_eq!(large.lock().unwrap().idle.len(), 1);
+            assert!(Idle::new(check, &large).check.is_some());
+            let next = idle.check.unwrap();
+            idle.trim(next, blocks::RESERVE, &large);
+            assert!(large.lock().unwrap().idle.is_empty());
+            assert!(idle.check.is_none());
+            assert!(Idle::new(next, &large).check.is_none());
+            fill();
+            let mut idle = Idle::new(next, &large);
+            assert!(idle.check.is_some());
+            idle.trim(next + Duration::from_secs(30), blocks::RESERVE + 1, &large);
+            assert_eq!(retained(), [0; 3]);
+        }
     }
 }
 

@@ -1025,3 +1025,30 @@ fn spotify_uses_the_shared_offer_and_switches_the_selected_package_with_its_cont
     app.toggle_mod("spotify-radio/spotify-radio.so", false);
     assert!(!switched_on(&root, "spotify-radio"));
 }
+
+#[test]
+fn a_folder_the_profile_stops_naming_gives_way_to_the_configs_or_the_default_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let default = crate::settings::Settings::default().title.mods.as_deref().map(std::path::Path::to_path_buf);
+    // (the config, the open profile, the folder the list switches to)
+    let cases = [
+        ("[title]\nmods = \"/own\"\n", None, default.clone()),
+        ("[title]\nmods = \"/top\"\n[profile.play.title]\nmods = \"/own\"\n", Some("play"), Some("/top".into())),
+        ("[profile.play.title]\nmods = \"/own\"\n", Some("play"), default),
+    ];
+    for (i, (config, profile, next)) in cases.into_iter().enumerate() {
+        let file = tmp.path().join(format!("{i}.toml"));
+        std::fs::write(&file, config).expect("config");
+        assert_eq!(super::inherited(&file, profile), next, "{config}");
+    }
+}
+
+#[test]
+fn stop_using_folder_asks_only_when_the_list_would_leave_a_folder_it_shows() {
+    let (a, b) = (std::path::Path::new("/a"), std::path::Path::new("/b"));
+    // (the folder shown, the one the list would show, whether it asks)
+    let cases = [(Some(a), Some(a), false), (None, None, false), (Some(a), Some(b), true), (Some(a), None, true), (None, Some(b), false)];
+    for (shown, next, asks) in cases {
+        assert_eq!(super::drop_question(3, shown, next).is_some(), asks, "{shown:?} to {next:?}");
+    }
+}

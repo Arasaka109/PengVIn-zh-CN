@@ -204,23 +204,26 @@ impl HostServices {
     }
 }
 
-#[derive(Clone)]
 struct ScriptObserverEntry {
     handle: u64,
     owner: usize,
     cb: ScriptObserverFn,
     user: usize,
+    removed: AtomicBool,
+    dispatch: Mutex<()>,
 }
+
+type ObserverList = Vec<Arc<ScriptObserverEntry>>;
 
 #[derive(Default)]
 struct ScriptObservers {
     next: AtomicU64,
     count: AtomicUsize,
-    entries: Mutex<Arc<Vec<ScriptObserverEntry>>>,
+    entries: Mutex<Arc<ObserverList>>,
 }
 
 impl ScriptObservers {
-    fn edit<T>(&self, change: impl FnOnce(&mut Vec<ScriptObserverEntry>) -> T) -> T {
+    fn edit<T>(&self, change: impl FnOnce(&mut ObserverList) -> T) -> T {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let result = change(Arc::make_mut(&mut entries));
         self.count.store(entries.len(), Ordering::Release);
@@ -230,17 +233,31 @@ impl ScriptObservers {
     fn register(&self, owner: usize, cb: ScriptObserverFn, user: usize) -> u64 {
         let handle = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         if handle != 0 {
-            self.edit(|e| e.push(ScriptObserverEntry { handle, owner, cb, user }));
+            let entry = Arc::new(ScriptObserverEntry {
+                handle,
+                owner,
+                cb,
+                user,
+                removed: AtomicBool::new(false),
+                dispatch: Mutex::new(()),
+            });
+            self.edit(|e| e.push(entry));
         }
         handle
     }
 
     fn unregister(&self, owner: usize, handle: u64) -> bool {
-        self.edit(|entries| {
-            let len = entries.len();
-            entries.retain(|e| e.handle != handle || e.owner != owner);
-            entries.len() != len
-        })
+        let Some(entry) = self.edit(|entries| {
+            let i = entries.iter().position(|e| e.handle == handle && e.owner == owner)?;
+            Some(entries.remove(i))
+        }) else {
+            return false;
+        };
+        entry.removed.store(true, Ordering::Release);
+        if !natives::on_script_thread() {
+            drop(entry.dispatch.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        true
     }
 
     fn has_any(&self) -> bool {
@@ -255,7 +272,10 @@ impl ScriptObservers {
         let mut wants_more = false;
         natives::during_tick(|| {
             for entry in entries.iter() {
-                wants_more |= unsafe { (entry.cb)(entry.user, thread, frame) };
+                let _dispatch = entry.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                if !entry.removed.load(Ordering::Acquire) {
+                    wants_more |= unsafe { (entry.cb)(entry.user, thread, frame) };
+                }
             }
         });
         wants_more
@@ -418,6 +438,13 @@ struct ModContext {
     /// Its programs may have the network: see [`DiscoveredMod::network`].
     network: bool,
     session: std::sync::Weak<Session>,
+    faults_left_script_lock: AtomicUsize,
+    ticks_left_script_lock: AtomicUsize,
+}
+
+fn worth_a_warning(count: &AtomicUsize) -> Option<usize> {
+    let times = count.fetch_add(1, Ordering::Relaxed) + 1;
+    (times <= 8 || times.is_power_of_two()).then_some(times)
 }
 
 impl ModContext {
@@ -819,7 +846,7 @@ unsafe extern "C" fn memory_call_win64_ffi(
         let src = unsafe { std::slice::from_raw_parts(args, arg_count) };
         padded[..arg_count].copy_from_slice(src);
     }
-    match unsafe { pengvin_loader::title_read::call_win64_guarded(func, &padded) } {
+    match unsafe { crate::script_hook::call_title_guarded(func, &padded) } {
         Ok(rax) => {
             if !out_rax.is_null() {
                 // SAFETY: non-null, aligned writable slot lent by the caller.
@@ -830,9 +857,9 @@ unsafe extern "C" fn memory_call_win64_ffi(
             }
             true
         }
-        Err(sig) => {
+        Err(fault) => {
             if !out_signal.is_null() {
-                unsafe { out_signal.write(sig) };
+                unsafe { out_signal.write(fault.sig) };
             }
             false
         }
@@ -856,14 +883,15 @@ unsafe extern "C" fn memory_ext_run_guarded_ffi(
     out_signal: *mut u32,
     out_addr: *mut usize,
 ) -> bool {
-    if unsafe { mod_ctx(ctx) }.is_none() {
+    let Some(c) = (unsafe { mod_ctx(ctx) }) else {
         return false;
-    }
+    };
     if (!out_signal.is_null() && !out_signal.is_aligned())
         || (!out_addr.is_null() && !out_addr.is_aligned())
     {
         return false;
     }
+    let mark = crate::script_hook::ScriptLockMark::take();
     // SAFETY: `func` is a caller-supplied non-unwinding C callback.
     match unsafe { guard::run_guarded(func, arg) } {
         Ok(()) => {
@@ -876,6 +904,21 @@ unsafe extern "C" fn memory_ext_run_guarded_ffi(
             true
         }
         Err((sig, rip)) => {
+            if let Some(mark) = mark {
+                let released = mark.restore();
+                if released > 0
+                    && let Some(times) = worth_a_warning(&c.faults_left_script_lock)
+                {
+                    tracing::warn!(
+                        mod_id = %c.identity.id,
+                        released,
+                        times,
+                        signal = sig,
+                        at = %pengvin_loader::crash::locate(rip),
+                        "mods: restored script lock after a fault in a mod's guarded code"
+                    );
+                }
+            }
             if !out_signal.is_null() {
                 unsafe { out_signal.write(sig) };
             }
@@ -1411,6 +1454,27 @@ struct Loaded {
     _compat: Option<compat::CompatHandle>,
     _host_api: PinnedHostApi,
     ctx: Box<ModContext>,
+    /// Keys whose press this mod was given and whose release it hasn't been.
+    keys_down: KeysDown,
+}
+
+/// A bit per virtual key.
+#[derive(Default)]
+struct KeysDown([AtomicU64; 4]);
+
+impl KeysDown {
+    fn has(&self, vk: u8) -> bool {
+        self.0[usize::from(vk >> 6)].load(Ordering::Relaxed) & (1 << (vk & 63)) != 0
+    }
+
+    fn set(&self, vk: u8, down: bool) {
+        let (word, bit) = (&self.0[usize::from(vk >> 6)], 1u64 << (vk & 63));
+        if down {
+            word.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            word.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
 }
 
 struct Repeats<const N: usize>([Option<(Instant, u16)>; N]);
@@ -1539,6 +1603,8 @@ impl<'a> InitEnv<'a> {
             network: package.network,
             graphics: graphics::Graphics::default(),
             session: Arc::downgrade(&self.session),
+            faults_left_script_lock: AtomicUsize::new(0),
+            ticks_left_script_lock: AtomicUsize::new(0),
         });
 
         let host_api = PinnedHostApi(Box::new(unsafe {
@@ -1555,6 +1621,7 @@ impl<'a> InitEnv<'a> {
             _compat: None,
             _host_api: host_api,
             ctx,
+            keys_down: KeysDown::default(),
         };
         let result = match entry {
             Entry::Native(start) => unsafe { start(host_api_ptr, &mut loaded.callbacks) }
@@ -1815,8 +1882,22 @@ impl ModRuntime {
             self.session.events_bus.drain();
             for m in &self.loaded {
                 if let Some(tick_fn) = m.callbacks.tick {
+                    let mark = crate::script_hook::ScriptLockMark::take();
                     // SAFETY: `user` is mod-owned and valid until `shutdown`.
                     unsafe { tick_fn(m.callbacks.user, frame, dt, player) };
+                    if let Some(mark) = mark {
+                        let released = mark.restore();
+                        if released > 0
+                            && let Some(times) = worth_a_warning(&m.ctx.ticks_left_script_lock)
+                        {
+                            tracing::warn!(
+                                mod_id = %m.ctx.identity.id,
+                                released,
+                                times,
+                                "mods: restored script lock levels a mod's tick left held"
+                            );
+                        }
+                    }
                 }
             }
             self.session.fibers.tick(dt);
@@ -1840,14 +1921,25 @@ impl ModRuntime {
             if down {
                 self.type_key(vk, modifiers);
             }
-            if self.capture.handle_key(vk, down, modifiers, &self.session.actions, self.focus_owner_mod_id()) {
-                continue;
-            }
+            let captured =
+                self.capture.handle_key(vk, down, modifiers, &self.session.actions, self.focus_owner_mod_id());
             let mut taken = false;
-            for m in self.loaded.iter().filter(|m| self.owns_input(m)) {
-                if let Some(on_key) = m.callbacks.on_key {
-                    taken |= unsafe { on_key(m.callbacks.user, vk, down, repeats, modifiers) };
+            for m in &self.loaded {
+                let Some(on_key) = m.callbacks.on_key else { continue };
+                // A press (and its repeats) goes to the mods that own the input now and
+                // isn't captured; a release to every mod that was given the press, even
+                // after another took the focus or a capture began, so none is left
+                // holding a key that is up. None gets a release without its press.
+                let send = if !down {
+                    m.keys_down.has(vk)
+                } else {
+                    !captured && self.owns_input(m) && (repeats == 0 || m.keys_down.has(vk))
+                };
+                if !send {
+                    continue;
                 }
+                m.keys_down.set(vk, down);
+                taken |= unsafe { on_key(m.callbacks.user, vk, down, repeats, modifiers) };
             }
             if down && taken {
                 self.capture.taken_by_mod(vk);
@@ -1949,6 +2041,34 @@ impl ModRuntime {
 
 static MODS: OnceLock<ModRuntime> = OnceLock::new();
 
+fn library_copy(path: &Path) -> std::io::Result<Option<tempfile::NamedTempFile>> {
+    use std::io::{self, ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let before = source.metadata()?;
+    if !before.is_file() {
+        return Err(io::Error::from(ErrorKind::InvalidInput));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut copy = match tempfile::Builder::new().prefix(".pengvin-mod-").tempfile_in(parent) {
+        Ok(copy) => copy,
+        Err(e) if matches!(e.kind(), ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let copied = io::copy(&mut (&source).take(before.len()), copy.as_file_mut())?;
+    let after = source.metadata()?;
+    if copied != before.len() || copied != after.len() || before.modified()? != after.modified()? {
+        return Err(io::Error::other("The mod changed while loading"));
+    }
+    Ok(Some(copy))
+}
+
 impl InitEnv<'_> {
     fn load(
         mut self,
@@ -1991,10 +2111,15 @@ impl InitEnv<'_> {
     }
 
     fn open(&mut self, package: &DiscoveredMod, path: &Path) -> std::result::Result<Loaded, String> {
-        // SAFETY: native Linux mod library compiled for ABI v1; loaded with RTLD_NOW | RTLD_LOCAL.
-        let library = unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }
+        let failure = |why: &dyn std::fmt::Display| format!("failed to open {}: {why}", path.display());
+        let copy = library_copy(path).map_err(|why| failure(&why))?;
+        let image = copy.as_ref().map_or(path, |file| file.path());
+        let library = unsafe { Library::open(Some(image), RTLD_NOW | RTLD_LOCAL) }
             .map(ManuallyDrop::new)
-            .map_err(|why| format!("failed to open {}: {why}", path.display()))?;
+            .map_err(|why| failure(&why))?;
+        if let Some(copy) = copy {
+            let _resident = ManuallyDrop::new(copy.into_file());
+        }
         let entry = Entry::find(&library, path)
             .ok_or_else(|| "missing symbol pengvin_mod_entry (and no supported legacy entrypoint)".to_owned())?;
         self.init(package, entry)
@@ -2865,6 +2990,78 @@ mod tests {
         runtime.process_keys(&[], now + Duration::from_millis(1500));
         runtime.run_tick(3, true);
         assert_eq!(take(), [Hit::Action]);
+        runtime.shutdown(false);
+    }
+
+    #[test]
+    fn a_release_reaches_every_mod_given_the_press_whoever_has_the_focus_since() {
+        static HITS: Mutex<Vec<(usize, u8, bool, u16)>> = Mutex::new(Vec::new());
+        let take = || std::mem::take(&mut *HITS.lock().unwrap());
+
+        unsafe extern "C" fn on_key(user: usize, vk: u8, down: bool, repeats: u16, _: u8) -> bool {
+            HITS.lock().unwrap().push((user, vk, down, repeats));
+            false
+        }
+        unsafe extern "C" fn on_action(_: usize, _: ActionId) {}
+
+        unsafe extern "C" fn first(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
+            let api = unsafe { &*host };
+            let cb = unsafe { &mut *callbacks };
+            cb.user = 1;
+            cb.on_key = Some(on_key);
+            let desc = ActionDesc {
+                id: Utf8::new("act"),
+                label: Utf8::new("Act"),
+                default_key: KeyChord::key(VK_G),
+                callback: Some(on_action),
+                ..ActionDesc::default()
+            };
+            unsafe { (api.actions.register)(api.actions.ctx, &desc) != 0 }
+        }
+        unsafe extern "C" fn second(_: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
+            let cb = unsafe { &mut *callbacks };
+            cb.user = 2;
+            cb.on_key = Some(on_key);
+            true
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = InitEnv::new(dir.path(), 0x10000, 0x1000, 0, HostServices::noop(), input::InputState::new());
+        let one = env.init(&discovered("one", &dir.path().join("one")), Entry::Native(first)).unwrap();
+        let two = env.init(&discovered("two", &dir.path().join("two")), Entry::Native(second)).unwrap();
+        let runtime = env.finish(vec![one, two], false, |_| Ok(())).unwrap();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let focus = |i: usize, on: bool| assert!(runtime.loaded[i].ctx.input.focus(on));
+
+        // Nobody holds the focus: both get the press; the second takes the focus while
+        // the key is down, and both still get its release.
+        runtime.process_keys(&[VK_A], at(0));
+        focus(1, true);
+        runtime.process_keys(&[], at(10));
+        assert_eq!(take(), [(1, VK_A, true, 0), (2, VK_A, true, 0), (1, VK_A, false, 0), (2, VK_A, false, 0)]);
+
+        // The second holds the focus and is given the press; it lets the focus go and
+        // the first takes it: the second gets the release, the first neither the
+        // repeats nor a release of a press it never had.
+        runtime.process_keys(&[VK_A], at(20));
+        focus(1, false);
+        focus(0, true);
+        for ms in [1000, 1100, 1200] {
+            runtime.process_keys(&[VK_A], at(ms));
+        }
+        runtime.process_keys(&[], at(1300));
+        assert_eq!(take(), [(2, VK_A, true, 0), (2, VK_A, false, 0)]);
+
+        // A hotkey capture starting while the key is down takes the presses after it,
+        // not the release of the one the first was given.
+        runtime.process_keys(&[VK_A], at(1400));
+        let id = runtime.settings_sections().remove(0).hotkeys.remove(0).id;
+        assert!(runtime.start_hotkey_capture(id));
+        runtime.process_keys(&[], at(1410));
+        runtime.process_keys(&[VK_F8], at(1420));
+        runtime.process_keys(&[], at(1430));
+        assert_eq!(take(), [(1, VK_A, true, 0), (1, VK_A, false, 0)]);
         runtime.shutdown(false);
     }
 

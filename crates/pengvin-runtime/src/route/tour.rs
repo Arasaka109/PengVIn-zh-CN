@@ -312,6 +312,11 @@ pub(super) const AFTER_TICKS: u32 = 500;
 const AIR_M: f32 = 200.0;
 const STILL_TICKS: u32 = 60;
 const ARRIVE_M: f32 = 5.0;
+/// A scene's `go` that ends farther than this from its stop was pulled back by the title, as a save's late
+/// spawn does after the teleport.
+const PULLED_M: f32 = 50.0;
+/// Placings after a pull-back before the route is lost.
+const PULLED_TRIES: u8 = 3;
 const TELEPORT_WAIT_MS: u128 = 60_000;
 const TELEPORT_RETRY_TICKS: u32 = 60;
 const FALL_MAX: u32 = 1800;
@@ -334,6 +339,14 @@ impl Switches {
 
     pub(crate) fn sets_camera(&self) -> bool {
         self.spin > 0 || self.aim != Aim::Off || self.look_down > 0
+    }
+
+    fn pans(&self) -> bool {
+        self.spin > 0 && (self.aim == Aim::Off || super::checking_view())
+    }
+
+    pub(crate) fn fixed_pan(&self, i: usize) -> bool {
+        self.what == "tour" && self.pans() && self.stops.get(i).is_some_and(|stop| matches!(stop.z, Height::Feet(_)))
     }
 
     pub(crate) fn asked() -> Option<Switches> {
@@ -479,8 +492,10 @@ impl Ready {
         self.ticks >= READY_TICKS
     }
 
-    pub(super) fn opened(&mut self, world: &dyn World, now: u128) -> Result<bool, String> {
-        if !super::checking_view() {
+    // Loading can return the player to spawn after a successful teleport. Standalone
+    // routes check at the end of warmup, while measured views wait before counting ticks.
+    pub(super) fn opened(&mut self, world: &dyn World, now: u128, placing: bool) -> Result<bool, String> {
+        if !placing && !super::checking_view() {
             return Ok(true);
         }
         self.opening.ready(world.scene_wait(), now)
@@ -504,6 +519,8 @@ pub(crate) struct Machine {
     pan: Option<Pan>,
     load: Option<Load>,
     replacing: bool,
+    /// Placings made after the title pulled a scene's player back.
+    pulled: u8,
     cost: Cost,
     /// Whether the last stop's leaving ends the route; a scene's step does not.
     ends: bool,
@@ -747,6 +764,28 @@ fn count(reads: Option<u64>) -> String {
     reads.map_or_else(|| "?".to_owned(), |n| n.to_string())
 }
 
+/// Where a scene's `go` ended once its place loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    There,
+    /// Pulled back by the title: place again.
+    Again,
+    /// Pulled back on every placing: the route is lost.
+    Lost,
+}
+
+/// Judges a finished `go` at `p` against its stop; `pulled` counts the placings already made after pull-backs.
+fn ended_at(stop: &Stop, p: [f32; 3], pulled: &mut u8) -> Ended {
+    if (p[0] - stop.x).hypot(p[1] - stop.y) <= PULLED_M {
+        Ended::There
+    } else if *pulled < PULLED_TRIES {
+        *pulled += 1;
+        Ended::Again
+    } else {
+        Ended::Lost
+    }
+}
+
 impl Machine {
     pub(crate) fn new(sw: Switches) -> Machine {
         Machine {
@@ -766,6 +805,7 @@ impl Machine {
             pan: None,
             load: None,
             replacing: false,
+            pulled: 0,
             cost: Cost::default(),
             ends: true,
         }
@@ -814,10 +854,6 @@ impl Machine {
 
     fn stays(&self, stop: usize) -> String {
         self.sw.stops[stop].dwell.map_or_else(|| "stays".to_owned(), |d| format!("stays {d} ticks"))
-    }
-
-    fn pans(&self) -> bool {
-        self.sw.spin > 0 && (self.sw.aim == Aim::Off || super::checking_view())
     }
 
     /// Runs one of the tour's own calls into the title and counts its time, for the stop's line of added work.
@@ -873,13 +909,9 @@ impl Machine {
         })
     }
 
-    fn fixed_pan(&self, i: usize) -> bool {
-        self.sw.what == "tour" && self.pans() && matches!(self.sw.stops[i].z, Height::Feet(_))
-    }
-
     fn check_pan(&mut self, i: usize, p: [f32; 3]) -> bool {
         let stop = &self.sw.stops[i];
-        if !self.fixed_pan(i) || (p[0] - stop.x).hypot(p[1] - stop.y) <= ARRIVE_M {
+        if !self.sw.fixed_pan(i) || (p[0] - stop.x).hypot(p[1] - stop.y) <= ARRIVE_M {
             return true;
         }
         release_pad();
@@ -923,7 +955,8 @@ impl Machine {
             return;
         }
         if self.phase == Phase::Wait {
-            match self.ready.opened(world, (self.ms)()) {
+            let placing = self.ticks + 1 == u64::from(AFTER_TICKS) && self.sw.fixed_pan(0);
+            match self.ready.opened(world, (self.ms)(), placing) {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(reason) => {
@@ -1111,7 +1144,7 @@ impl Machine {
         let Some(mut load) = self.load else {
             self.set_clock_once(frame, world);
             self.cost = Cost::default();
-            if self.pans() {
+            if self.sw.pans() {
                 self.pan_camera(world, i, 0.0, 0.0);
             }
             let unshown = self.timed(|| world.unshown());
@@ -1122,7 +1155,7 @@ impl Machine {
             ));
             return;
         };
-        let align = self.pans() && super::checking_view();
+        let align = self.sw.pans() && super::checking_view();
         if align {
             self.pan_camera(world, i, 0.0, 1.0);
         }
@@ -1157,7 +1190,7 @@ impl Machine {
             count(load.last)
         ));
         self.load = None;
-        if self.fixed_pan(i) && !self.check_pan(i, world.coords(world.player())) {
+        if self.sw.fixed_pan(i) && !self.check_pan(i, world.coords(world.player())) {
             return;
         }
         super::marker();
@@ -1173,7 +1206,7 @@ impl Machine {
         self.leveled = false;
         self.looked_down = false;
         self.relevels = 0;
-        let how = if self.pans() {
+        let how = if self.sw.pans() {
             "pans the camera as the right stick at"
         } else {
             "holds the right stick at"
@@ -1198,7 +1231,7 @@ impl Machine {
 
     fn dwell(&mut self, frame: u32, world: &dyn World, i: usize, waited: u32) {
         self.phase = Phase::Dwell(i, waited);
-        if self.fixed_pan(i) && waited.is_multiple_of(60) && self.spin_from.is_some() {
+        if self.sw.fixed_pan(i) && waited.is_multiple_of(60) && self.spin_from.is_some() {
             let p = self.timed(|| world.coords(world.player()));
             if !self.check_pan(i, p) {
                 return;
@@ -1211,7 +1244,7 @@ impl Machine {
             self.start_spin(frame, i, wheel_ms, look_ms);
         }
         let elapsed = self.spin_from.map(|from| (self.ms)().saturating_sub(from));
-        let pans = self.pans();
+        let pans = self.sw.pans();
         let spinning = elapsed.is_some_and(|e| {
             if e < wheel_ms + look_all || !pans {
                 e < wheel_ms + look_all + u128::from(self.sw.spin)
@@ -1308,8 +1341,24 @@ impl Machine {
         }
         let p = world.coords(world.player());
         if !self.ends {
-            self.say(i, frame, format_args!("there at {}", at(p)));
-            self.phase = Phase::Done;
+            match ended_at(&self.sw.stops[i], p, &mut self.pulled) {
+                Ended::There => {
+                    self.say(i, frame, format_args!("there at {}", at(p)));
+                    self.phase = Phase::Done;
+                }
+                Ended::Again => {
+                    self.say(i, frame, format_args!(
+                        "the title pulled the player back to {}; placing again ({}/{PULLED_TRIES})", at(p), self.pulled
+                    ));
+                    self.phase = Phase::Place(i);
+                }
+                Ended::Lost => {
+                    self.phase = Phase::Done;
+                    crate::route::lost(format_args!(
+                        "{} the title pulled the player back to {} after {PULLED_TRIES} retries", self.label(i), at(p)
+                    ));
+                }
+            }
             return;
         }
         stretch_end();
@@ -1503,14 +1552,35 @@ mod tests {
         assert!((LOAD_MOST_MS..LOAD_MOST_MS + 33).contains(&ms));
     }
 
+    #[test]
+    fn a_scene_go_places_again_after_a_pull_back_and_is_lost_after_three() {
+        let stop = &parse_tour("downtown -652.87 -182.82 2.39 - 0\n").unwrap()[0];
+        let (there, spawn, near) = ([-652.87, -182.82, 3.4], [-2352.71, -5522.37, 7.1], [-610.0, -160.0, 3.0]);
+        let cases: [(&str, &[[f32; 3]], &[Ended]); 4] = [
+            ("arrived", &[there], &[Ended::There]),
+            ("settled within the margin", &[near], &[Ended::There]),
+            ("pulled back once", &[spawn, there], &[Ended::Again, Ended::There]),
+            ("pulled back on every placing", &[spawn; 4], &[Ended::Again, Ended::Again, Ended::Again, Ended::Lost]),
+        ];
+        for (name, ends, want) in cases {
+            let mut pulled = 0;
+            let got: Vec<Ended> = ends.iter().map(|&p| ended_at(stop, p, &mut pulled)).collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
     #[derive(Default)]
     struct Fake {
+        waiting: Cell<Option<&'static str>>,
         cams: RefCell<Vec<(u64, f32, f32, f32)>>,
         collision: Cell<bool>,
         unshown: Cell<u64>,
     }
 
     impl World for Fake {
+        fn scene_wait(&self) -> Option<&'static str> {
+            self.waiting.get()
+        }
         fn cam_relative(&self, heading: f32, pitch: f32, rate: f32) {
             self.cams.borrow_mut().push((TOUR_US.with(Cell::get), heading, pitch, rate));
         }
@@ -1544,6 +1614,50 @@ mod tests {
             aim,
             ..Switches::plain(vec![stop], "here")
         })
+    }
+
+    #[test]
+    fn a_fixed_pan_waits_out_startup_before_spending_either_placement() {
+        let _pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
+        let world = Fake::default();
+        let mut m = here(Aim::Off);
+        m.sw.what = "tour";
+        m.ready = Ready::up();
+        m.ticks = u64::from(AFTER_TICKS) - 1;
+        for (frame, (ms, waiting)) in [(0u64, Some("loading")), (5000, None), (7999, None)].into_iter().enumerate() {
+            TOUR_US.with(|t| t.set(ms * 1000));
+            world.waiting.set(waiting);
+            m.tick(frame as u32, true, &world);
+            assert_eq!(m.phase, Phase::Wait);
+        }
+        TOUR_US.with(|t| t.set(8_000_000));
+        m.tick(3, true, &world);
+        assert!(matches!(m.phase, Phase::Teleport(Trip { stop: 0, .. })));
+        assert!(!m.replacing);
+        assert!(!m.check_pan(0, [ARRIVE_M + 1.0, 0.0, 0.0]));
+        assert_eq!(m.phase, Phase::Place(0));
+        assert!(m.replacing);
+    }
+
+    #[test]
+    fn other_tours_do_not_need_the_gameplay_camera_to_place_the_player() {
+        let _pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
+        let world = Fake::default();
+        world.waiting.set(Some("the gameplay camera"));
+        for (aim, height, spin) in [
+            (Aim::Steady, Height::Feet(0.0), SPIN_TURN_MS),
+            (Aim::Off, Height::Air(None), SPIN_TURN_MS),
+            (Aim::Off, Height::Feet(0.0), 0),
+        ] {
+            let mut m = here(aim);
+            m.sw.what = "tour";
+            m.sw.stops[0].z = height;
+            m.sw.spin = spin;
+            m.ready = Ready::up();
+            m.ticks = u64::from(AFTER_TICKS) - 1;
+            m.tick(0, true, &world);
+            assert!(matches!(m.phase, Phase::Teleport(Trip { stop: 0, .. })), "{aim:?} {height:?} {spin}");
+        }
     }
 
     #[test]

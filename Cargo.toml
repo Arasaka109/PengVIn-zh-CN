@@ -89,8 +89,7 @@ rustc-demangle = "0.1.28"
 tempfile = "3.27.0"
 sha1 = "0.10.7"
 sha2 = "0.10.9"
-# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
-opus-pure = "0.2.4"
+kodecs-opus = "0.2.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

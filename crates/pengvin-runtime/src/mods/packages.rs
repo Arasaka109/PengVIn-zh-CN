@@ -273,6 +273,7 @@ fn scan(root: &Path, entries: &[fs::DirEntry], state: &StateFile) -> PackagePlan
 /// Persists an enabled/disabled override for `mod_id` into `<root>/.pengvin/state.toml` atomically.
 pub fn save_enabled_override(root: &Path, mod_id: &str, enabled: bool) -> Result<()> {
     ensure!(is_valid_mod_id(mod_id), "invalid mod id '{mod_id}'");
+    let _lock = StateFile::lock(root)?;
     let mut state = load_state(root);
     state.enabled.insert(mod_id.to_owned(), enabled);
     state.save(root)
@@ -284,6 +285,14 @@ pub fn switched_on(root: &Path, mod_id: &str) -> bool {
 }
 
 impl StateFile {
+    fn lock(root: &Path) -> Result<fs::File> {
+        let dir = root.join(STATE_DIR);
+        fs::create_dir_all(&dir)?;
+        let lock = fs::File::open(dir)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
     fn save(&self, root: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("serializing .pengvin/state.toml")?;
         write_file_atomic(&state_file_path(root), text.as_bytes())
@@ -308,6 +317,10 @@ pub fn migrate_legacy_state(root: &Path, seed: &[(&str, bool)], has_legacy_data:
             state.enabled.entry(id.to_owned()).or_insert(enabled);
         }
     }
+    let _lock = StateFile::lock(root)?;
+    if state_file_path(root).symlink_metadata().is_ok() {
+        return Ok(false);
+    }
     state.save(root)?;
     Ok(true)
 }
@@ -323,10 +336,17 @@ fn legacy_enabled_id(entry: fs::DirEntry) -> Option<String> {
     let dir = entry.path();
     let file = dir.join("mod.toml");
     let enabled = match file.symlink_metadata() {
-        Ok(meta) if meta.is_file() => read_manifest(&file).ok()
-            .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
-            .and_then(|t| t.get("enabled")?.as_bool()) != Some(false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy_library(&dir).is_some(),
+        Ok(meta) if meta.is_file() => {
+            let raw = read_manifest(&file).ok()?;
+            let table = toml::from_str::<toml::Table>(&raw).ok()?;
+            let legacy_default = !table.contains_key("enabled");
+            let manifest: Manifest = table.try_into().ok()?;
+            (legacy_default || manifest.enabled) && validate_package_library(&dir, &manifest.library).is_ok()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            legacy_library(&dir)?;
+            file.symlink_metadata().is_err_and(|why| why.kind() == std::io::ErrorKind::NotFound)
+        }
         _ => false,
     };
     enabled.then(|| id.to_owned())

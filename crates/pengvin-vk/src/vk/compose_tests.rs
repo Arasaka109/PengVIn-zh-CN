@@ -368,6 +368,29 @@ fn rgb10(bytes: &[u8], x: u32) -> [u32; 3] {
     [packed & 0x3ff, (packed >> 10) & 0x3ff, (packed >> 20) & 0x3ff]
 }
 
+#[test]
+fn a_native_hdr10_plane_preserves_every_pq_code_without_a_grid() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let hdr = |format| VkSurfaceFormatKHR { format, colorSpace: VK_COLOR_SPACE_HDR10_ST2084_EXT };
+    let formats = [hdr(VK_FORMAT_A2R10G10B10_UNORM_PACK32), hdr(VK_FORMAT_A2B10G10R10_UNORM_PACK32)];
+    let output = super::super::hdr_surface::hdr10_format(&formats).unwrap();
+    let composer = Composer::new(ctx, output.format, Output::Hdr10).unwrap();
+    let codes: Vec<_> = (0..1024u32)
+        .flat_map(|x| (x | (1023 - x) << 10 | (x ^ 0x155) << 20 | 3 << 30).to_le_bytes())
+        .collect();
+    let image = upload(ctx, &runner, NativeImageDesc::tex2d(24, 32, 32, 1), &codes);
+    let plane = Plane { image: &image, space: Space::Pq, source: None, placement: None, key: None };
+
+    let got = runner.canvas(&[24], None, 32, 32).unwrap().capture(|cmd, target, view, extent| {
+        let composition = composer.prepare_hdr10(&[plane], extent).unwrap();
+        assert!(matches!(composition.hdr, Hdr::Unchanged));
+        composer.record_with_overlays(cmd, &[], (target, view, READ), extent, false, Some(&composition), Overlays::default());
+    });
+
+    assert!(got == codes, "native PQ codes changed");
+}
+
 /// What the splash's probe reads of an HDR title: its PQ codes as the sRGB an SDR plane beside it in HDR10 shows
 /// (SDR white at 203 nits, the settings' default), drawn on the card.
 #[test]

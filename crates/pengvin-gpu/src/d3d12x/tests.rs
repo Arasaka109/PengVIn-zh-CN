@@ -199,8 +199,8 @@ fn unified_descriptor_heaps_and_views_32b_16b_copy() {
         "Null SRV must zero all 32 bytes"
     );
 
-    let buf_backing = vec![0u8; 4096];
-    let buf_res = make_buffer_resource(buf_backing.as_ptr() as u64, 4096);
+    let buf_va = cbv_va + 4096;
+    let buf_res = make_buffer_resource(buf_va, 4096);
     let mut srv_desc = [0u32; 10];
     srv_desc[0] = 0; // DXGI_FORMAT_UNKNOWN (structured)
     srv_desc[1] = 1; // BUFFER
@@ -212,7 +212,7 @@ fn unified_descriptor_heaps_and_views_32b_16b_copy() {
     let slot2 = unsafe { (slot2_va as *const [u32; 8]).read_unaligned() };
     assert_eq!(
         &slot2[0..4],
-        &views::encode_structured_buffer_vsharp(buf_backing.as_ptr() as u64, 64, 32)
+        &views::encode_structured_buffer_vsharp(buf_va, 64, 32)
     );
     assert_eq!(&slot2[4..8], &[0; 4]);
 

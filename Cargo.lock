@@ -3291,6 +3291,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kodecs-opus"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bcb6d070dd0390efe9039ca41231c9802d09cda4178c12612795dad8f975cca3"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4441,12 +4450,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
-name = "opus-pure"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccd077a3f06e5fc42b04bb59f70d5fe0cdb2c119eef0e240af7e287180ee23ba"
-
-[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4765,9 +4768,9 @@ name = "pengvin-hle"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "kodecs-opus",
  "libc",
  "libdeflater",
- "opus-pure",
  "pengvin-core",
  "pengvin-formats",
  "pengvin-game",

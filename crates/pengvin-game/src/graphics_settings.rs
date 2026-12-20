@@ -238,6 +238,21 @@ impl Field {
     }
 }
 
+/// Anti-aliasing belongs to the display settings. The title compares this word at
+/// +0x2244948 when deciding whether a settings change needs a renderer restart.
+pub const TAA_OFFSET: usize = GRAPHICS + 0x6c;
+
+pub fn taa(mode: i32) -> Field {
+    Field {
+        name: "taa",
+        of: FW_GRAPHICS,
+        index: 22,
+        at: TAA_OFFSET - GRAPHICS,
+        record: 0x6c36_f15,
+        value: Value::Quality(mode),
+    }
+}
+
 macro_rules! graphics {
     ($(
         $key:ident : $ty:ty = $name:literal, $of:ident, $index:literal, $at:literal, $record:literal,
@@ -492,6 +507,19 @@ const CONTAINER_OFFSETS: Site = Site {
 static FIELDS: OnceLock<Vec<Field>> = OnceLock::new();
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static DONE: OnceLock<()> = OnceLock::new();
+static PRESET_TAA: OnceLock<u32> = OnceLock::new();
+
+/// Keep the preset's mode for the menu to restore when the override is cleared.
+pub fn preset_taa() -> Option<u32> {
+    PRESET_TAA.get().copied()
+}
+
+fn write_preset(image: &mut [u8], fields: &[Field], preset_taa: &OnceLock<u32>) {
+    if fields.iter().any(|f| f.in_container() == TAA_OFFSET) {
+        preset_taa.get_or_init(|| u32::from_le_bytes(image[TAA_OFFSET..TAA_OFFSET + 4].try_into().unwrap()));
+    }
+    write_fields(image, fields);
+}
 
 /// Stands in for `parManager_DeserializeNode` at the preset's call; returns what it returned, every bit of rax.
 extern "win64" fn deserialized(node_name: usize, node: usize, structure: usize, container: usize, check: u8) -> u64 {
@@ -505,7 +533,7 @@ extern "win64" fn deserialized(node_name: usize, node: usize, structure: usize, 
         let fields = FIELDS.get().map_or(&[][..], Vec::as_slice);
         // SAFETY: the container the title just filled; `SYSTEM + 0x2a8` bytes of it are the system settings.
         let image = unsafe { std::slice::from_raw_parts_mut(container as *mut u8, SYSTEM + 0x2a8) };
-        write_fields(image, fields);
+        write_preset(image, fields, &PRESET_TAA);
         if DONE.set(()).is_ok() {
             let names: Vec<_> = fields.iter().map(|f| f.name).collect();
             let text = format!("graphics settings: {} written over the preset ({})", fields.len(), names.join(", "));
@@ -740,6 +768,23 @@ mod tests {
     }
 
     #[test]
+    fn launch_taa_keeps_the_first_preset_for_reset() {
+        let original = OnceLock::new();
+        let mut image = [0xaa; SYSTEM + 0x2a8];
+        image[0x4cc..0x4d0].copy_from_slice(&2u32.to_le_bytes());
+        write_preset(&mut image, &[], &original);
+        assert_eq!(original.get(), None);
+        assert_eq!(&image[0x4cc..0x4d0], &2u32.to_le_bytes());
+
+        for mode in [0, 1] {
+            write_preset(&mut image, &[taa(mode)], &original);
+            assert_eq!(&image[0x4cc..0x4d0], &mode.to_le_bytes());
+            assert_eq!(original.get(), Some(&2));
+            assert_eq!(image.iter().filter(|&&b| b != 0xaa).count(), 4);
+        }
+    }
+
+    #[test]
     #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
     fn every_site_and_member_checks_out_on_the_title() {
         let image = title_image().expect("game in config.toml holds the title's exe");
@@ -748,7 +793,7 @@ mod tests {
             // SAFETY: a buffer holding the image.
             assert_eq!(unsafe { matches(base, size, site) }, crate::frame_rate::Patched::Done, "{}", site.what);
         }
-        for field in all_set().fields() {
+        for field in all_set().fields().into_iter().chain([taa(0)]) {
             // SAFETY: as above.
             assert_eq!(unsafe { field_differs(base, size, &field) }, None);
         }

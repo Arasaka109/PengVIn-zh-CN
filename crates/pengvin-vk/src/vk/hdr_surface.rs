@@ -5,12 +5,12 @@ use super::swapchain::{Surface, surface_formats};
 use super::{VkContext, VkError, ffi::*};
 
 pub(crate) fn hdr10_format(formats: &[VkSurfaceFormatKHR]) -> Option<VkSurfaceFormatKHR> {
-    formats.iter().copied().find(|f| {
-        matches!(
-            f.format,
-            VK_FORMAT_A2R10G10B10_UNORM_PACK32 | VK_FORMAT_A2B10G10R10_UNORM_PACK32
-        ) && f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT
-    })
+    // Match the title's R10G10B10A2 plane so a lone native PQ image can bypass the linear grid.
+    // AMD's frame generation swapchain also requires this channel order.
+    [VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32]
+        .into_iter()
+        .map(|format| VkSurfaceFormatKHR { format, colorSpace: VK_COLOR_SPACE_HDR10_ST2084_EXT })
+        .find(|f| formats.contains(f))
 }
 
 pub fn hdr10_offer(
@@ -100,4 +100,26 @@ fn pairs(formats: &[VkSurfaceFormatKHR]) -> String {
         .map(|f| format!("({}, {})", f.format, f.colorSpace))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr10_prefers_the_title_plane_only_when_offered_in_pq() {
+        let native = VkSurfaceFormatKHR { format: VK_FORMAT_A2B10G10R10_UNORM_PACK32, colorSpace: VK_COLOR_SPACE_HDR10_ST2084_EXT };
+        let other = VkSurfaceFormatKHR { format: VK_FORMAT_A2R10G10B10_UNORM_PACK32, ..native };
+        let sdr = VkSurfaceFormatKHR { colorSpace: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, ..native };
+        let eight_bit = VkSurfaceFormatKHR { format: VK_FORMAT_R8G8B8A8_UNORM, ..native };
+
+        for (offered, expected) in [
+            ([other, native], Some(native)),
+            ([native, other], Some(native)),
+            ([sdr, other], Some(other)),
+            ([sdr, eight_bit], None),
+        ] {
+            assert_eq!(hdr10_format(&offered), expected, "{offered:?}");
+        }
+    }
 }

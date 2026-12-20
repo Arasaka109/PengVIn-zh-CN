@@ -88,6 +88,34 @@ fn listed(asi: Option<&Path>, fallback: &Path) -> Option<(PathBuf, bool)> {
     }
 }
 
+/// The folder the list switches to once the open profile stops naming its own: the config's, under a profile,
+/// or the default one.
+fn inherited(file: &Path, profile: Option<&str>) -> Option<PathBuf> {
+    let settings = match profile {
+        Some(_) => crate::settings::resolve(Some(file), None, &[]).ok()?.settings,
+        None => crate::settings::Settings::default(),
+    };
+    settings.title.mods.as_deref().map(Path::to_path_buf)
+}
+
+/// What Stop using folder asks: the mods stay in the folder, and the list shows `next`, or nothing. Nothing to ask
+/// when the list would show what it shows now, or shows no folder.
+fn drop_question(mods: i32, shown: Option<&Path>, next: Option<&Path>) -> Option<String> {
+    // With no folder shown, no mod leaves the list.
+    if next == shown || shown.is_none() {
+        return None;
+    }
+    let list = match next {
+        Some(next) => format!("the list switches to {}", view::short(next)),
+        None => "the list is empty until you choose another".to_owned(),
+    };
+    Some(match mods {
+        0 => format!("This folder stays as it is, and {list}."),
+        1 => format!("Your mod stays in this folder, and {list}."),
+        n => format!("Your {n} mods stay in this folder, and {list}."),
+    })
+}
+
 impl library::Entry {
     fn row(self) -> ModEntry {
         let stem = Path::new(&self.file)
@@ -228,6 +256,21 @@ impl App {
         self.read_mods(None, true)
     }
 
+    /// Stop using folder asks first, saying where the list goes, unless it would stay where it is.
+    fn ask_drop_folder(&self) {
+        let next = self.state.borrow().snapshot.as_ref().and_then(|snapshot| inherited(&snapshot.file(), snapshot.profile.as_deref()));
+        let next = listed(next.as_deref(), &self.mods.borrow().fallback).map(|(folder, _)| folder);
+        let shown = self.mods.borrow().root.clone();
+        let ui = self.mods_ui();
+        match drop_question(ui.get_installed_count(), shown.as_deref(), next.as_deref()) {
+            Some(question) => ui.set_drop_detail(s(question)),
+            None => {
+                ui.set_drop_open(false);
+                self.write("title.mods", None);
+            }
+        }
+    }
+
     fn read_mods(&self, select: Option<String>, now: bool) {
         let (named, migration, own_folder) = {
             let state = self.state.borrow();
@@ -251,6 +294,8 @@ impl App {
         let ui = self.mods_ui();
         ui.set_folder(s(root.as_deref().map(|r| r.display().to_string()).unwrap_or_default()));
         ui.set_in_profile(in_profile.unwrap_or(false));
+        // The settings could not be read, so no folder is known.
+        ui.set_unread(migration.is_none());
         ui.set_own_folder(own_folder);
         let (id, fixed_source, asked, fixed_checkout) = {
             let mut shelf = self.mods.borrow_mut();
@@ -593,6 +638,8 @@ impl App {
         });
         let me = self.clone();
         ui.on_drop_folder(move || me.write("title.mods", None));
+        let me = self.clone();
+        ui.on_ask_drop_folder(move || me.ask_drop_folder());
         let me = self.clone();
         ui.on_browse(move |row| {
             let Some(folder) = me.mod_folder(&row) else { return };

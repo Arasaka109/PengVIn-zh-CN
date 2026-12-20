@@ -13,6 +13,17 @@ const MADE: Site = Site {
     bytes: &[0x48, 0x89, 0x35, 0x3c, 0x24, 0x26, 0x08],
 };
 const GLOBAL: usize = 0x8f2_37c8;
+const READY: usize = 0x8fc_017c;
+const PUBLISH: Site = Site {
+    at: 0xcc_138c,
+    what: "the title publishes its render pools",
+    bytes: &[0xc6, 0x05, 0xe9, 0xed, 0x2f, 0x08, 0x01],
+};
+const LOADING_DRAW: crate::hooks::CallSite = crate::hooks::CallSite {
+    rva: 0x4fd_1c39,
+    bytes: &[0xe8, 0x52, 0x05, 0x15, 0xfb],
+};
+
 /// The free list's 17-bit index: no pool has more entries.
 const MOST: u32 = 0x1_ffff;
 const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
@@ -42,6 +53,21 @@ unsafe fn grow(base: usize, size: usize) -> Result<(), String> {
     // SAFETY: the caller's; the bytes are checked before they are written and do not run yet.
     unsafe { pengvin_loader::detour::patch(base + SIZED_AT, &SIZED_OLD, &sized_code((GROWN as usize * ENTRY) as u32)) }
         .map_err(|e| format!("{e:?}"))
+}
+
+unsafe fn defer_loading_draw(base: usize, size: usize) {
+    let draw = LOADING_DRAW;
+    if READY >= size || draw.rva + draw.bytes.len() > size || unsafe { matches(base, size, &PUBLISH) } != Patched::Done {
+        tracing::warn!("atMemoryPool: the title's render pool publication was not recognized");
+        return;
+    }
+    let mut when_ready = vec![0x48, 0xb8];
+    when_ready.extend((base + READY).to_le_bytes());
+    when_ready.extend([0x80, 0x38, 0x01, 0x74, 0x01, 0xc3]);
+    when_ready.extend(pengvin_loader::near::absolute_jump(base + draw.target()));
+    if let Err(error) = unsafe { pengvin_loader::detour::call_stub(base + draw.rva, draw.bytes, &when_ready) } {
+        tracing::warn!(?error, "atMemoryPool: could not defer the loading draw until the render pools are ready");
+    }
 }
 
 /// The head of the title's pool object.
@@ -89,6 +115,7 @@ pub unsafe fn watch(base: usize, size: usize) {
         Ok(()) => tracing::info!(entries = GROWN, "atMemoryPool: grown from the title's 20,000 entries"),
         Err(e) => tracing::warn!(%e, "atMemoryPool: kept at the title's size"),
     }
+    unsafe { defer_loading_draw(base, size) };
     let global = base + GLOBAL;
     let spawned = std::thread::Builder::new()
         .name("pengvin atMemoryPool".into())

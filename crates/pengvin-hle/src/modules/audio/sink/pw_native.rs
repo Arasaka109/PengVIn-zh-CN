@@ -18,6 +18,7 @@ const PW_DIRECTION_OUTPUT: c_int = 1;
 const PW_ID_ANY: u32 = 0xffff_ffff;
 const PW_STREAM_FLAGS: c_uint = (1 << 0) | (1 << 2) | (1 << 4);
 const PW_STREAM_STATE_ERROR: c_int = -1;
+const PW_STREAM_STATE_UNCONNECTED: c_int = 0;
 const PW_STREAM_STATE_STREAMING: c_int = 3;
 const SPA_TYPE_OBJECT: u32 = 15;
 const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
@@ -147,7 +148,7 @@ fn notify_loop(
     let mut ticks: u32 = 0;
     let mut reported_skips = RT_SKIPS.load(Ordering::Relaxed);
     let mut deadline = clock::Deadline::Never;
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
         futex::wait(&QUANTUM, seen_quantum, deadline);
         let now_quantum = QUANTUM.load(Ordering::Acquire);
         if stop.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
@@ -183,6 +184,12 @@ fn notify_loop(
             }
         }
         deadline = until.map_or(clock::Deadline::Never, clock::Deadline::Monotonic);
+    }
+    if failed.load(Ordering::Acquire) {
+        for shared in lock(&sinks).iter() {
+            let _ctrl = lock(&shared.ctrl_lock);
+            shared.ctrl_cv.notify_all();
+        }
     }
 }
 
@@ -415,28 +422,29 @@ unsafe extern "C" fn on_state(data: *mut c_void, old: c_int, state: c_int, error
     // SAFETY: `data` is the `CallbackData` boxed in `open_stream`, alive until `destroy_stream`
     // + `stop_loop`. `generation` and `failed` are immutable and outside `rt`'s `UnsafeCell`.
     let cb = unsafe { &*(data as *const CallbackData) };
-    let generation = cb.generation;
-    if state == PW_STREAM_STATE_ERROR {
-        cb.failed.store(true, Ordering::Release);
-    }
-    let accepted = {
+    let failed = {
         let (slot, cv) = &STREAM_STATE;
         let mut status = lock(slot);
-        if status.generation != generation {
-            false
-        } else {
-            status.state = state;
-            if state == PW_STREAM_STATE_ERROR {
-                ACTIVE.store(false, Ordering::Release);
-                FAILED.store(true, Ordering::Release);
-            }
-            cv.notify_all();
-            true
+        let current = status.generation == cb.generation;
+        let lost = state == PW_STREAM_STATE_ERROR
+            || (current && state == PW_STREAM_STATE_UNCONNECTED && ACTIVE.load(Ordering::Acquire));
+        if lost {
+            cb.failed.store(true, Ordering::Release);
         }
+        if !current {
+            if lost {
+                tick_quantum();
+            }
+            return;
+        }
+        status.state = state;
+        if lost {
+            ACTIVE.store(false, Ordering::Release);
+            FAILED.store(true, Ordering::Release);
+        }
+        cv.notify_all();
+        lost
     };
-    if !accepted {
-        return;
-    }
     let msg = if error.is_null() {
         String::new()
     } else {
@@ -444,8 +452,9 @@ unsafe extern "C" fn on_state(data: *mut c_void, old: c_int, state: c_int, error
         unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned()
     };
     tracing::debug!(old, state, error = %msg, "audio pw-native: stream state");
-    if state == PW_STREAM_STATE_ERROR {
-        tracing::warn!(error = %msg, "audio pw-native: stream error; the worker backend takes over");
+    if failed {
+        tick_quantum();
+        tracing::warn!(state, error = %msg, "audio pw-native: lost stream; the worker backend takes over");
     }
 }
 
@@ -456,6 +465,9 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     // SAFETY: `data` is the `CallbackData` boxed in `open_stream`, alive until the stream is
     // destroyed. PipeWire serialises `on_process`, so `&mut RtState` covers only `rt`.
     let cb = unsafe { &*(data as *const CallbackData) };
+    if cb.failed.load(Ordering::Acquire) {
+        return;
+    }
     let st = unsafe { &mut *cb.rt.get() };
     if !st.latency_asked {
         st.latency_asked = true;
@@ -848,7 +860,10 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
     let started_ok = {
         let (slot, _) = &STREAM_STATE;
         let status = lock(slot);
-        if status.generation == generation && status.state == PW_STREAM_STATE_STREAMING {
+        if status.generation == generation
+            && status.state == PW_STREAM_STATE_STREAMING
+            && !failed.load(Ordering::Acquire)
+        {
             ACTIVE.store(true, Ordering::Release);
             true
         } else {

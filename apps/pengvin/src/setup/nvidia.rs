@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use pengvin_gpu::external::dlss::{Active, ENGINE, Files, LEGACY};
+use pengvin_gpu::external::dlss::{Active, ENGINE, Files, LEGACY, engine_path};
 use pengvin_gpu::vk::dlssg::{self, NVML};
 use pengvin_gpu::vk::host::MenuFacts;
 
@@ -142,7 +142,7 @@ fn models(dir: &Path, preset: Active) -> bool {
 }
 
 fn engine(dir: &Path, preset: Active) -> bool {
-    binary(&dir.join(ENGINE))
+    binary(&engine_path(dir, preset))
         || (matches!(preset, Active::M | Active::L) && binary(&dir.join(LEGACY)))
 }
 
@@ -624,7 +624,21 @@ fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fai
     fs::write(&header, code).at(header.display())?;
     for file in ["runtime_e.inc", "runtime_rr.inc", "runtime_rr2.inc", "runtime_rr_cnn.inc"] {
         let path = src.join("engine").join(file);
-        let code = fs::read_to_string(&path).at(path.display())?;
+        let mut code = fs::read_to_string(&path).at(path.display())?;
+        if file == "runtime_e.inc" {
+            let read = "f >> kspread;";
+            if !code.contains(read) {
+                return Err(Failure::Build(format!("Unexpected model reader in {file}")));
+            }
+            code = code.replace(read, r#"{
+                std::string text;
+                f >> text;
+                const auto end = text.data() + text.size();
+                const auto result = std::from_chars(text.data(), end, kspread);
+                if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(kspread))
+                    throw std::runtime_error("invalid kspread in e.txt");
+            }"#);
+        }
         let comparison = "!std::memcmp(&b.images, &images, sizeof(images))";
         if !code.contains(comparison) {
             return Err(Failure::Build(format!("Unexpected descriptor cache in {file}")));
@@ -660,6 +674,8 @@ fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fai
                 "-O3",
                 "-Iengine",
                 "-Ibuild/vkhip",
+                "-include",
+                "charconv",
                 "-fPIC",
                 "-shared",
                 "dlss.cpp",

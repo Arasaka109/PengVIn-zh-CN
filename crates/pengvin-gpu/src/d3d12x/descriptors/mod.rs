@@ -410,7 +410,10 @@ mod tests {
     fn only_anisotropic_mipmapped_samplers_follow_the_render_scale() {
         let at = |min, mip| SamplerDesc { min, mip, bias: 0.25, ..d_base() };
         assert_eq!(world_bias(&at(3, 2), Some(0.5)), -0.75);
-        assert_eq!(world_bias(&at(2, 2), Some(2.0 / 3.0)), 0.25 + (2.0f32 / 3.0).log2());
+        // A two-thirds render scale shifts the mip bias by about -0.585.
+        // Constant folding and the runtime log2 can round differently.
+        let bias = world_bias(&at(2, 2), Some(2.0 / 3.0));
+        assert!((bias - (-0.334_962_5)).abs() <= f32::EPSILON, "two-thirds bias {bias}");
         assert_eq!(world_bias(&at(1, 2), Some(0.5)), 0.25, "trilinear: post and UI");
         assert_eq!(world_bias(&at(3, 1), Some(0.5)), 0.25, "no mip blending");
         assert_eq!(world_bias(&at(3, 2), None), 0.25);

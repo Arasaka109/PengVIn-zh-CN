@@ -96,6 +96,7 @@ pub enum Cause {
     GpuMemory,
     /// As `GpuMemory`, on a card whose resizable BAR is off, which puts the title's memory there.
     GpuMemoryRebarOff,
+    SystemMemory,
 }
 
 impl Cause {
@@ -106,6 +107,14 @@ impl Cause {
                 "the GPU ran out of the system RAM it may use because resizable BAR is off; turn on Above 4G Decoding \
                  and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off"
             }
+            Self::SystemMemory => "the computer was about to run out of memory",
+        }
+    }
+
+    pub fn said(self) -> String {
+        match self {
+            Self::SystemMemory => format!("PengVIn ended the title: {}", self.message()),
+            Self::GpuMemory | Self::GpuMemoryRebarOff => format!("GPU device lost: {}", self.message()),
         }
     }
 }

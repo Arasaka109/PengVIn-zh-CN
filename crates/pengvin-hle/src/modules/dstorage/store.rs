@@ -23,20 +23,22 @@
 //! from the index and decoded again.
 //!
 //! Entries are written by one thread at the lowest priority from a queue of at most 256 MiB of
-//! decoded bytes; a result that does not fit is not stored. The store stops taking entries at its
+//! decoded bytes (16 MiB under memory pressure). Results that do not fit are skipped, as are
+//! duplicates of writes still in flight. The store stops taking entries at its
 //! size limit. Only one process at a time uses a store (an exclusive lock on `data.bin`).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::{Acquire, Release}};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock, TryLockError};
+use std::time::Instant;
 
-use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
+use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, blocks, trim_after};
 
 const MAGIC: &[u8; 16] = b"pengvin decoded\0";
 /// The layout of the two files.
@@ -50,7 +52,8 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"PDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
-const QUEUE_BYTES: u64 = 256 << 20;
+const QUEUE_BYTES: usize = 256 << 20;
+const PRESSURE_BYTES: usize = 16 << 20;
 /// Payloads up to this size are merged with their record head into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
 const INDEX_CHUNK_RECORDS: usize = 910;
@@ -62,10 +65,6 @@ const LOADING: u8 = 1;
 const READY: u8 = 2;
 const FAILED: u8 = 3;
 static STATE: AtomicU8 = AtomicU8::new(OFF);
-/// Cleared when a write fails: nothing more is stored.
-static WRITING: AtomicBool = AtomicBool::new(true);
-static FULL: AtomicBool = AtomicBool::new(false);
-static PENDING: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct KeyHasher(u64);
@@ -124,15 +123,97 @@ type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 struct Entry {
     key: Key,
     path: Box<str>,
-    bytes: Kept,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Queue {
+    entries: VecDeque<Entry>,
+    reserved: HashSet<Key, BuildHasherDefault<KeyHasher>>,
+    bytes: usize,
+}
+
+impl Queue {
+    fn reserve(&mut self, key: Key, len: usize, available: usize) -> bool {
+        let limit = if available <= blocks::RESERVE { PRESSURE_BYTES } else { QUEUE_BYTES };
+        if self.bytes + len > limit || !self.reserved.insert(key) {
+            return false;
+        }
+        self.bytes += len;
+        true
+    }
+
+    fn release(&mut self, entry: &Entry) {
+        if self.reserved.remove(&entry.key) {
+            self.bytes -= entry.bytes.len();
+        }
+    }
 }
 
 struct Store {
     data: PathBuf,
+    read_lock: OnceLock<std::fs::File>,
+    closed: AtomicBool,
     cap: u64,
     index: RwLock<IndexMap>,
-    queue: Mutex<VecDeque<Entry>>,
+    queue: Mutex<Queue>,
     wake: Condvar,
+}
+
+impl Store {
+    fn new(dir: &Path, cap: u64) -> Self {
+        Self {
+            data: dir.join("data.bin"),
+            read_lock: OnceLock::new(),
+            closed: AtomicBool::new(false),
+            cap,
+            index: RwLock::new(IndexMap::default()),
+            queue: Mutex::default(),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stop(&self) {
+        self.closed.store(true, Release);
+        let retired = std::mem::take(&mut *self.queue());
+        drop(retired);
+    }
+
+    fn enqueue(&self, key: Key, path: &str, bytes: &[u8]) {
+        if self.closed.load(Acquire) {
+            return;
+        }
+        let (_, available) = blocks::available();
+        {
+            let mut queue = self.queue();
+            if self.closed.load(Acquire) {
+                return;
+            }
+            // The writer releases keys after publication. Check the index under the same
+            // queue lock so a decode racing publication cannot queue a second copy.
+            let index = match self.index.try_read() {
+                Ok(index) => index,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            if index.contains_key(&key) || !queue.reserve(key, bytes.len(), available) {
+                return;
+            }
+        }
+        let entry = Entry { key, path: path.into(), bytes: bytes.to_vec() };
+        let mut queue = self.queue();
+        if self.closed.load(Acquire) {
+            queue.release(&entry);
+            return;
+        }
+        queue.entries.push_back(entry);
+        drop(queue);
+        self.wake.notify_one();
+    }
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -140,14 +221,7 @@ static STORE: OnceLock<Store> = OnceLock::new();
 /// Keeps decoded results in `dir` across runs, up to `cap` bytes of data. The store is read on
 /// a thread of its own; until it is, nothing is served.
 pub fn open(dir: PathBuf, cap: u64) {
-    let store = Store {
-        data: dir.join("data.bin"),
-        cap,
-        index: RwLock::new(IndexMap::default()),
-        queue: Mutex::new(VecDeque::new()),
-        wake: Condvar::new(),
-    };
-    if STORE.set(store).is_err() {
+    if STORE.set(Store::new(&dir, cap)).is_err() {
         return;
     }
     STATE.store(LOADING, Release);
@@ -160,12 +234,14 @@ pub fn open(dir: PathBuf, cap: u64) {
                 write(store, files);
             }
             Err(error) => {
+                store.stop();
                 STATE.store(FAILED, Release);
                 tracing::warn!(dir = %dir.display(), %error, "decoded store: cannot be opened; nothing is stored or served");
             }
         }
     });
     if started.is_err() {
+        STORE.get().unwrap().stop();
         STATE.store(FAILED, Release);
     }
 }
@@ -293,28 +369,28 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
 struct Batch {
     scratch: Vec<u8>,
     records: Vec<u8>,
-    pending: IndexMap,
+    pending: Vec<(Key, Loc)>,
 }
 
 impl Batch {
     fn append(&mut self, store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result<()> {
-        if self.pending.contains_key(&entry.key)
-            || store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key)
-        {
+        // While the index was loading, a producer could not yet see this record.
+        if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
             return Ok(());
         }
         let buf = &mut self.scratch;
-        let bytes = &entry.bytes.0;
+        let bytes = &entry.bytes;
         let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
             return Ok(());
         };
-        let loc = Loc { offset: files.data_end, path_len, len, crc: crc(bytes) };
+        let mut loc = Loc { offset: files.data_end, path_len, len, crc: 0 };
         if files.data_end.saturating_add(loc.record_len()) > store.cap {
-            if !FULL.swap(true, Relaxed) {
+            if !store.closed.swap(true, Release) {
                 tracing::info!(cap_gib = store.cap >> 30, "decoded store: full; nothing more is stored");
             }
             return Ok(());
         }
+        loc.crc = crc(bytes);
         let head_len = RECORD_HEAD + entry.path.len();
         let merge = bytes.len() <= WRITE_MERGE_MAX;
         buf.clear();
@@ -339,7 +415,7 @@ impl Batch {
         }
         files.data_end += loc.record_len();
         self.records.extend_from_slice(&record);
-        self.pending.insert(entry.key, loc);
+        self.pending.push((entry.key, loc));
         Ok(())
     }
 
@@ -351,7 +427,7 @@ impl Batch {
         files.index_end += self.records.len() as u64;
         self.records.clear();
         let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        for (key, loc) in self.pending.drain() {
+        for (key, loc) in self.pending.drain(..) {
             index.insert(key, loc);
             pengvin_probe::tally!("streaming: decoded results stored", u64::from(loc.len));
         }
@@ -364,41 +440,67 @@ fn write(store: &Store, mut files: Files) {
     const MAX_BYTES: usize = 2 << 20;
     let mut entries = Vec::with_capacity(MAX_ENTRIES);
     let mut batch = Batch::default();
+    let mut last_write: Option<Instant> = None;
     loop {
-        {
-            let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-            while queue.is_empty() && WRITING.load(Acquire) {
-                queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+        let mut queue = store.queue();
+        if queue.entries.is_empty() {
+            if store.closed.load(Acquire) {
+                break;
             }
-            if !WRITING.load(Acquire) {
-                queue.clear();
-                return;
-            }
-            let mut bytes = 0;
-            while entries.len() < MAX_ENTRIES && let Some(entry) = queue.pop_front() {
-                let next = bytes + entry.bytes.0.len();
-                if bytes != 0 && next > MAX_BYTES {
-                    queue.push_front(entry);
-                    break;
+            let Some(last) = last_write else {
+                drop(store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            };
+            if last.elapsed() >= blocks::REFRESH {
+                drop(queue);
+                let (_, available) = blocks::available();
+                queue = store.queue();
+                if !queue.entries.is_empty() {
+                    continue;
                 }
-                bytes = next;
-                entries.push(entry);
+                if queue.reserved.is_empty() && last.elapsed() >= trim_after(available) {
+                    let retired = std::mem::take(&mut *queue);
+                    drop(queue);
+                    drop(retired);
+                    batch = Batch::default();
+                    last_write = None;
+                    continue;
+                }
             }
+            drop(store.wake.wait_timeout(queue, blocks::REFRESH).unwrap_or_else(|e| e.into_inner()));
+            continue;
         }
-        let result = entries.drain(..)
-            .try_for_each(|entry| batch.append(store, &mut files, &entry))
+        let mut bytes = 0;
+        while entries.len() < MAX_ENTRIES && let Some(entry) = queue.entries.front() {
+            let next = bytes + entry.bytes.len();
+            if bytes != 0 && next > MAX_BYTES {
+                break;
+            }
+            bytes = next;
+            entries.push(queue.entries.pop_front().unwrap());
+        }
+        drop(queue);
+        let result = entries.iter()
+            .try_for_each(|entry| batch.append(store, &mut files, entry))
             .and_then(|()| batch.publish(store, &mut files));
         if let Err(error) = result {
             tracing::warn!(%error, "decoded store: a write failed; nothing more is stored in this run");
-            let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-            WRITING.store(false, Release);
-            queue.clear();
-            return;
+            break;
         }
+        let mut queue = store.queue();
+        for entry in &entries {
+            queue.release(entry);
+        }
+        drop(queue);
+        entries.clear();
+        last_write = Some(Instant::now());
         if batch.scratch.capacity() > (8 << 20) {
             batch.scratch = Vec::new();
         }
     }
+    store.stop();
+    // Readers still rely on the exclusive flock after the writer stops.
+    let _ = store.read_lock.set(files.data);
 }
 
 /// A game file the title opened, as the store tells it apart: its path as the title gave it
@@ -463,15 +565,6 @@ thread_local! {
     static READER: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
 }
 
-/// Decoded bytes held for the writer; their room in its queue is given back when dropped.
-pub(super) struct Kept(Vec<u8>);
-
-impl Drop for Kept {
-    fn drop(&mut self) {
-        PENDING.fetch_sub(self.0.len() as u64, Relaxed);
-    }
-}
-
 impl Wanted<'_> {
     /// Fills `out` with the stored result when there is one of exactly its length, checked.
     pub(super) fn get_into(&self, out: &mut [u8]) -> bool {
@@ -520,28 +613,103 @@ impl Wanted<'_> {
     /// Hands a request's decoded bytes to the writer, if its queue has room for them.
     pub(super) fn keep(&self, bytes: &[u8]) {
         let Some(store) = STORE.get() else { return };
-        if !WRITING.load(Acquire) || FULL.load(Relaxed) || STATE.load(Acquire) == FAILED {
-            return;
-        }
-        let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
-            PENDING.fetch_sub(n, Relaxed);
-            return;
-        }
-        let entry = Entry { key: self.key, path: self.file.path.clone(), bytes: Kept(bytes.to_vec()) };
-        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
-            return;
-        }
-        queue.push_back(entry);
-        drop(queue);
-        store.wake.notify_one();
+        store.enqueue(self.key, &self.file.path, bytes);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_stays_reserved_from_enqueue_through_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1 << 20);
+        let mut files = load(&store, dir.path()).unwrap();
+        let key = Key([1; KEY]);
+        let keep = || store.enqueue(key, "a", &[1; SMALLEST]);
+        keep();
+        keep();
+        let entry = store.queue().entries.pop_front().unwrap();
+        let mut batch = Batch::default();
+        batch.append(&store, &mut files, &entry).unwrap();
+        keep();
+        assert!(store.queue().entries.is_empty());
+        assert_eq!(store.queue().bytes, SMALLEST);
+        batch.publish(&store, &mut files).unwrap();
+        store.queue().release(&entry);
+        assert_eq!(store.queue().bytes, 0);
+        keep();
+        assert!(store.queue().entries.is_empty());
+    }
+
+    #[test]
+    fn a_full_store_drains_smaller_results_and_keeps_the_file_locked_for_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = HEADER + (RECORD_HEAD + 1 + SMALLEST) as u64;
+        let store = Store::new(dir.path(), cap);
+        let files = load(&store, dir.path()).unwrap();
+        let fits = Key([2; KEY]);
+        store.enqueue(Key([1; KEY]), "a", &[1; SMALLEST + 1]);
+        store.enqueue(fits, "a", &[2; SMALLEST]);
+        write(&store, files);
+        assert!(store.index.read().unwrap().contains_key(&fits));
+        store.enqueue(Key([3; KEY]), "a", &[3; SMALLEST]);
+        assert!(store.queue().entries.is_empty());
+
+        let other = Store::new(dir.path(), cap);
+        assert!(load(&other, dir.path()).is_err());
+        drop(store);
+        load(&other, dir.path()).unwrap();
+        assert!(other.index.read().unwrap().contains_key(&fits));
+    }
+
+    #[test]
+    fn enqueue_skips_a_busy_index_but_recovers_a_poisoned_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1 << 20);
+        let keep = || store.enqueue(Key([1; KEY]), "a", &[1; SMALLEST]);
+        {
+            let _publishing = store.index.write().unwrap();
+            keep();
+        }
+        assert!(store.queue().entries.is_empty());
+        let _ = std::panic::catch_unwind(|| {
+            let _publishing = store.index.write().unwrap();
+            panic!("publication interrupted");
+        });
+        keep();
+        assert_eq!(store.queue().entries.len(), 1);
+    }
+
+    #[test]
+    fn failed_publication_releases_in_flight_and_queued_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1 << 20);
+        let mut files = load(&store, dir.path()).unwrap();
+        files.index = std::fs::File::open(dir.path().join("index.bin")).unwrap();
+        for i in 0..33 {
+            store.enqueue(Key([i; KEY]), "a", &[1; SMALLEST]);
+        }
+        write(&store, files);
+        assert!(store.index.read().unwrap().is_empty());
+        let queue = store.queue();
+        assert!(store.closed.load(Acquire) && queue.entries.is_empty() && queue.reserved.is_empty());
+        assert_eq!(queue.bytes, 0);
+    }
+
+    #[test]
+    fn memory_pressure_bounds_the_total_reserved_before_copying() {
+        let mut queue = Queue::default();
+        let low = blocks::RESERVE;
+        let comfortable = low + 1;
+        assert!(queue.reserve(Key([1; KEY]), PRESSURE_BYTES - SMALLEST, low));
+        assert!(queue.reserve(Key([2; KEY]), SMALLEST, low));
+        let next = Key([3; KEY]);
+        assert!(!queue.reserve(next, SMALLEST, low));
+        assert!(queue.reserve(next, QUEUE_BYTES - PRESSURE_BYTES, comfortable));
+        assert!(!queue.reserve(Key([4; KEY]), SMALLEST, comfortable));
+    }
 
     fn request(options: u64, offset: u64, source: u32, intermediate: u32, destination: u32) -> Request {
         Request {

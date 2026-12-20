@@ -232,6 +232,8 @@ struct CallRecovery {
     armed: u32,    // 0x3C
     fault_sig: u32, // 0x40
     _pad: u32,     // 0x44
+    fault_rip: u64,  // 0x48
+    fault_addr: u64, // 0x50
 }
 
 const _: () = {
@@ -261,6 +263,8 @@ impl Default for CallRecovery {
             armed: 0,
             fault_sig: 0,
             _pad: 0,
+            fault_rip: 0,
+            fault_addr: 0,
         }
     }
 }
@@ -407,6 +411,10 @@ pub(crate) unsafe fn try_recover_guarded_seh(
     }
     rec.armed = 0;
     rec.fault_sig = sig;
+    rec.fault_rip = record.address as u64;
+    if record.code == seh::EXCEPTION_ACCESS_VIOLATION && record.count >= 2 {
+        rec.fault_addr = record.information[1] as u64;
+    }
     ctx.gpr[seh::RSP] = rec.rsp;
     ctx.gpr[seh::RBP] = rec.rbp;
     ctx.gpr[seh::RBX] = rec.rbx;
@@ -419,6 +427,9 @@ pub(crate) unsafe fn try_recover_guarded_seh(
     ctx.rip = pengvin_title_guarded_call_abort as *const () as u64;
     true
 }
+
+/// The x86 trap number of a page fault (#PF), the one trap after which CR2 names the address.
+const PAGE_FAULT: i64 = 14;
 
 /// Signal-level recovery for non-title-SEH hardware faults during [`call_win64_guarded`].
 /// Invoked from `seh::fault::on_fault` (`Order::Title`), after `Order::Dirty`,
@@ -441,6 +452,14 @@ pub(crate) unsafe fn try_recover_guarded_signal(sig: c_int, uc: &mut ucontext_t)
     rec.armed = 0;
     rec.fault_sig = sig as u32;
     let g = &mut uc.uc_mcontext.gregs;
+    rec.fault_rip = g[libc::REG_RIP as usize] as u64;
+    // CR2 holds the address only after a page fault; a general protection fault (a non-canonical
+    // address, SIGSEGV too), an undefined instruction or a divide leave an earlier page fault's there.
+    rec.fault_addr = if g[libc::REG_TRAPNO as usize] == PAGE_FAULT {
+        g[libc::REG_CR2 as usize] as u64
+    } else {
+        0
+    };
     g[libc::REG_RSP as usize] = rec.rsp as i64;
     g[libc::REG_RBP as usize] = rec.rbp as i64;
     g[libc::REG_RBX as usize] = rec.rbx as i64;
@@ -468,8 +487,26 @@ fn ensure_call_guard_installed() {
 /// `target` must point to a valid Win64 callable function expecting at most 8 integer/pointer
 /// arguments (or be an address whose fault the caller expects to catch as `Err(sig)`).
 pub unsafe fn call_win64_guarded(target: usize, args: &[u64; 8]) -> Result<u64, u32> {
+    // SAFETY: the caller's contract.
+    unsafe { call_win64_guarded_at(target, args) }.map_err(|fault| fault.sig)
+}
+
+/// A fault [`call_win64_guarded_at`] recovered from: its signal, the instruction that raised it and
+/// the address it touched (0 when the fault names none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardedFault {
+    pub sig: u32,
+    pub rip: u64,
+    pub addr: u64,
+}
+
+/// [`call_win64_guarded`], telling where a fault happened.
+///
+/// # Safety
+/// As [`call_win64_guarded`].
+pub unsafe fn call_win64_guarded_at(target: usize, args: &[u64; 8]) -> Result<u64, GuardedFault> {
     if target < MIN_VALID_ADDR {
-        return Err(SIGSEGV as u32);
+        return Err(GuardedFault { sig: SIGSEGV as u32, rip: target as u64, addr: target as u64 });
     }
     ensure_call_guard_installed();
     let _ = pengvin_linux::fault::alternate_stack();
@@ -494,7 +531,7 @@ pub unsafe fn call_win64_guarded(target: usize, args: &[u64; 8]) -> Result<u64, 
     if sig == 0 {
         Ok(ret)
     } else {
-        Err(sig)
+        Err(GuardedFault { sig, rip: recovery.fault_rip, addr: recovery.fault_addr })
     }
 }
 
@@ -588,6 +625,67 @@ mod tests {
         ];
         for (name, addr, len, want) in cases {
             assert_eq!(is_readable(addr, len), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn a_guarded_fault_tells_the_instruction_and_the_address_it_touched() {
+        // Naked, so the instruction that faults is each function's first at every optimization level.
+        #[unsafe(naked)]
+        extern "win64" fn read_at(
+            _at: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> u64 {
+            std::arch::naked_asm!("mov rax, [rcx]", "ret")
+        }
+        #[unsafe(naked)]
+        extern "win64" fn undefined(
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> u64 {
+            std::arch::naked_asm!("ud2")
+        }
+        let read = read_at as *const () as u64;
+        let ud2 = undefined as *const () as u64;
+        // (case, the function, its argument, the signal, the address the fault tells). The page faults
+        // come first, so the faults after them find an earlier page fault's address in CR2.
+        let cases = [
+            ("a page fault near null", read, 0x10u64, SIGSEGV, 0x10u64),
+            (
+                "a page fault high up",
+                read,
+                0x7a5c_0000_1000,
+                SIGSEGV,
+                0x7a5c_0000_1000,
+            ),
+            (
+                "a non-canonical address, a general protection fault",
+                read,
+                0x8000_0000_0000_0000,
+                SIGSEGV,
+                0,
+            ),
+            ("an undefined instruction", ud2, 0, SIGILL, 0),
+        ];
+        for (case, code, arg, sig, addr) in cases {
+            // SAFETY: both functions are Win64 functions whose fault the guard recovers.
+            let fault =
+                unsafe { call_win64_guarded_at(code as usize, &[arg, 0, 0, 0, 0, 0, 0, 0]) }
+                    .unwrap_err();
+            assert_eq!((fault.sig, fault.addr), (sig as u32, addr), "{case}");
+            assert_eq!(fault.rip, code, "{case}: not its function's first instruction");
         }
     }
 

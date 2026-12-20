@@ -141,7 +141,8 @@ fn staged(stage: external::Stage) -> Stage {
         external::Stage::Exiting
         | external::Stage::Suspending
         | external::Stage::SavePending
-        | external::Stage::RelaunchFailed => Stage::Shutdown,
+        | external::Stage::RelaunchFailed
+        | external::Stage::Interrupted => Stage::Shutdown,
     }
 }
 
@@ -707,6 +708,14 @@ impl Collector {
             .rev()
             .find(|panic| near(panic))
             .map(remembered)
+    }
+
+    pub fn interrupted(&self, code: i32) -> Option<bool> {
+        let stage = self.host.stage();
+        if staged(stage) != Stage::Shutdown {
+            return None;
+        }
+        Some(stage == external::Stage::Interrupted && matches!(code, 130 | 143))
     }
 
     pub fn exiting(&self) -> bool {

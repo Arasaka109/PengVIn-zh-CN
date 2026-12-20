@@ -6,6 +6,7 @@ use crate::clock::{self, Deadline};
 
 const FUTEX_WAIT_BITSET_PRIVATE: libc::c_int = libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG;
 const FUTEX_WAKE_PRIVATE: libc::c_int = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+const FUTEX_WAKE_BITSET_PRIVATE: libc::c_int = libc::FUTEX_WAKE_BITSET | libc::FUTEX_PRIVATE_FLAG;
 const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
 const SYS_FUTEX_WAITV: libc::c_long = 449;
@@ -58,6 +59,10 @@ fn result(rc: libc::c_long) -> Woke {
 
 /// Sleeps while `word` holds `expected`, until a [`wake`] or `deadline`.
 pub fn wait(word: &AtomicU32, expected: u32, deadline: Deadline) -> Woke {
+    wait_bitset(word, expected, deadline, FUTEX_BITSET_MATCH_ANY)
+}
+
+pub(crate) fn wait_bitset(word: &AtomicU32, expected: u32, deadline: Deadline, mask: u32) -> Woke {
     let (on, at) = match deadline {
         Deadline::Never => (0, None),
         Deadline::Monotonic(at) => (0, Some(clock::timespec(at))),
@@ -74,7 +79,7 @@ pub fn wait(word: &AtomicU32, expected: u32, deadline: Deadline) -> Woke {
             expected,
             timeout,
             ptr::null::<u32>(),
-            FUTEX_BITSET_MATCH_ANY,
+            mask,
         )
     })
 }
@@ -116,6 +121,7 @@ pub fn wake(word: &AtomicU32, n: u32) -> u32 {
 }
 
 pub(crate) fn wake_at(at: *const u32, n: u32) -> u32 {
+    // SAFETY: the kernel checks the futex address. No user-space dereference is needed.
     let woke = unsafe {
         libc::syscall(
             libc::SYS_futex,
@@ -125,6 +131,22 @@ pub(crate) fn wake_at(at: *const u32, n: u32) -> u32 {
             ptr::null::<libc::timespec>(),
             ptr::null::<u32>(),
             0u32,
+        )
+    };
+    u32::try_from(woke).unwrap_or(0)
+}
+
+pub(crate) fn wake_bitset_at(at: *const u32, n: u32, mask: u32) -> u32 {
+    // SAFETY: the kernel checks the futex address. No user-space dereference is needed.
+    let woke = unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            at,
+            FUTEX_WAKE_BITSET_PRIVATE,
+            n.min(i32::MAX as u32) as i32,
+            ptr::null::<libc::timespec>(),
+            ptr::null::<u32>(),
+            mask,
         )
     };
     u32::try_from(woke).unwrap_or(0)

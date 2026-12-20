@@ -312,6 +312,9 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         pengvin_gpu::d3d12x::draw_probe::start(settings.dev.draw_probe.clone().map(Into::into));
     }
     crate::logging::start_writer();
+    if execute {
+        pengvin_win32::window::connect_display().map_err(anyhow::Error::msg)?;
+    }
     let fsr_files = execute && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
     let selection = execute.then(pengvin_gpu::vk::VkContext::select).transpose()?;
     Ok(Discovery { exe, bytes, hash, selection, fsr_files, route, mode })
@@ -443,6 +446,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         None
     };
     if let Some(selection) = plan.graphics.selection {
+        if let Some(adapter) = selection.adapter().filter(|adapter| adapter.integrated) {
+            crate::shared_memory::start(&adapter);
+        }
         selection.activate();
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
             println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
@@ -497,7 +503,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         println!("streaming      unpacked textures kept in {} up to {gib} GiB (dev.decoded_store_gib)", dir.display());
     }
     if let Some(checked) = verified {
-        unsafe { crate::stream_pager::startup::install(checked, &mapped, base, dev.pager_drift) }?;
+        unsafe { crate::stream_pager::startup::install(checked, &mapped, base, dev.pager_drift, plan.memory.integrated) }?;
     } else if dev.pager_drift != crate::settings::PagerDrift::Off {
         return Err(pengvin_game::hooks::HookError::UnknownBuild { blake3: plan.hash }.into());
     }
@@ -631,9 +637,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     let graphics = plan.graphics.settings;
     unsafe {
+        pengvin_game::job_workers::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
+        pengvin_game::entity_components::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
     let sun = plan.graphics.sun;
@@ -649,6 +657,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         launch.global_illumination_quality = Some(Quality::Low);
     }
     let mut fields = launch.fields();
+    // Let the first render targets use the requested AA. A later change in SettingsManager::set
+    // rebuilds them while the first set can still be resident. Keep the menu's live check as fallback.
+    if display.anti_aliasing.is_some() {
+        fields.push(pengvin_game::graphics_settings::taa(crate::pengvin_menu::config::title_taa_mode()));
+    }
     if let Some(sites) = hooks.and_then(|h| h.shadows) {
         if sun.needs_hooks() {
             // SAFETY: all retail sites were verified before starting title threads.

@@ -175,11 +175,10 @@ impl DisplayServer {
                 tracing::warn!(error = %err, "Wayland unavailable; falling back to X11");
                 x11::Display::open().map(Self::X11).map_err(|x| format!("Wayland: {err}; X11 fallback: {x}"))
             }
-            Server::X11 if wayland_there("WAYLAND_DISPLAY") => {
-                tracing::warn!(error = %err, "gamescope's Xwayland unavailable; falling back to Wayland, without HDR10");
+            Server::X11 => {
+                tracing::warn!(error = %err, "X11 unavailable; falling back to Wayland");
                 wayland::Display::open().map(Self::Wayland).map_err(|w| format!("X11: {err}; Wayland fallback: {w}"))
             }
-            Server::X11 => Err(err),
         }
     }
 
@@ -218,12 +217,21 @@ impl DisplayServer {
     }
 }
 
+static DISPLAY: OnceLock<Result<DisplayServer, String>> = OnceLock::new();
+
+pub fn connected_to_wayland() -> Option<bool> {
+    Some(matches!(DISPLAY.get()?.as_ref().ok()?, DisplayServer::Wayland(_)))
+}
+
 fn display() -> Result<&'static DisplayServer, String> {
-    static DISPLAY: OnceLock<Result<DisplayServer, String>> = OnceLock::new();
     DISPLAY
         .get_or_init(DisplayServer::open)
         .as_ref()
         .map_err(Clone::clone)
+}
+
+pub fn connect_display() -> Result<(), String> {
+    display().map(|_| ())
 }
 
 pub fn title_window() -> Option<NativeWindow> {

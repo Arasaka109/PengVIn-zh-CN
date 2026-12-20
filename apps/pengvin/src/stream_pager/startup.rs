@@ -8,6 +8,7 @@ use super::{
     map_len,
 };
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use pengvin_game::hooks::{StreamPager, StreamedChunks};
 use pengvin_gpu::pager_vram::{self, Pressure};
@@ -30,10 +31,14 @@ static SLAB_FREES_CAUGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 struct Runtime {
     base: usize,
     pager: &'static StreamPager,
+    integrated: bool,
     streamed: &'static StreamedChunks,
     drift: crate::settings::PagerDrift,
     owner: Mutex<Option<StreamPagerOwner<ProviderBacking>>>,
+    title_budget: AtomicU64,
 }
+
+static STREAM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The process's exit code when NV05 refuses the boot windows.
 const REFUSED_EXIT: i32 = 3;
@@ -126,9 +131,21 @@ impl Runtime {
             size = %format_args!("{size:#x}"),
             "NV05 pager boot arguments"
         );
+        let shared = crate::shared_memory::machine();
         let owner = match boot_windows(a, b, size).and_then(|(cpu, card)| {
-            let budget = self.read(p.budget) as u64;
-            let cap = backing_cap(pool_size, budget, size);
+            let title_budget = self.read(p.budget) as u64;
+            self.title_budget.store(title_budget, Ordering::Relaxed);
+            let budget = shared.map_or(title_budget, |machine| machine.stream_budget(title_budget));
+            if budget != title_budget {
+                STREAM_LIMIT.store(budget, Ordering::Relaxed);
+                self.write(p.budget, budget as usize);
+                tracing::info!(
+                    title_mib = title_budget >> 20,
+                    budget_mib = budget >> 20,
+                    "NV05 pager: the GPU shares the machine's RAM, so the title's streaming budget is held to what the machine has"
+                );
+            }
+            let cap = backing_cap(pool_size.min(budget), budget, size);
             tracing::info!(
                 window_size_mib = window_size >> 20,
                 pool_mib = pool_size >> 20,
@@ -149,6 +166,8 @@ impl Runtime {
         let mut owner = owner;
         if self.drift == crate::settings::PagerDrift::Off && a == b {
             tracing::warn!("NV05 pager: CPU and GPU share one window, keeping placed chunks in RAM");
+        } else if self.drift == crate::settings::PagerDrift::Off && shared.is_some() {
+            tracing::info!("NV05 pager: the GPU's memory is the machine's RAM, keeping placed chunks in RAM");
         } else {
             assert!(
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
@@ -230,7 +249,7 @@ const PREGROW: [(pengvin_game::pager::Kind, usize); 2] = [
 ];
 
 fn load_stock(runtime: &Runtime) -> usize {
-    if pengvin_gpu::device_vendor_id() != Some(0x1002) {
+    if runtime.integrated || pengvin_gpu::device_vendor_id() != Some(0x1002) {
         return 0;
     }
     let (backed, cap) = {
@@ -298,7 +317,7 @@ fn start_pool_maker() {
                             break;
                         }
                         if until_sample == 0 {
-                            if !pager_vram::can_pregrow_pools() {
+                            if !pager_vram::can_pregrow_pools(runtime.integrated) {
                                 low_gtt = true;
                                 break 'pregrow;
                             }
@@ -324,7 +343,7 @@ fn start_pool_maker() {
                 pengvin_gpu::device_generation(),
                 crate::settings::get().run.rdna1_adaptive_stock,
             );
-            stock.refill(extra);
+            stock.refill(extra, runtime.integrated);
             let ([_, ready], _) = super::backing::stock_counts();
             tracing::info!(
                 cpu_mib = grown[0] >> 20,
@@ -335,7 +354,7 @@ fn start_pool_maker() {
                 "NV05: the backing is grown ahead of the hand-outs"
             );
             loop {
-                if stock.refill(0) == 0 {
+                if stock.refill(0, runtime.integrated) == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             }
@@ -413,7 +432,7 @@ fn start_trimmer() {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 let over_cap = over(10);
-                let limit = if over_cap { 0 } else { pager_vram::cold_pool_limit() };
+                let limit = if over_cap { 0 } else { pager_vram::cold_pool_limit(runtime.integrated) };
                 if !over_cap && limit == 0 {
                     continue;
                 }
@@ -460,6 +479,42 @@ fn start_trimmer() {
         });
     if let Err(why) = spawned {
         tracing::warn!(%why, "NV05: the backing trimmer's thread could not start");
+    }
+}
+
+static BACKED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stream() -> Option<crate::shared_memory::Stream> {
+    let runtime = RUNTIME.get()?;
+    let title_budget = runtime.title_budget.load(Ordering::Relaxed);
+    if title_budget == 0 {
+        return None;
+    }
+    if let Ok(owner) = runtime.owner.try_lock()
+        && let Some(owner) = owner.as_ref()
+    {
+        BACKED.store(owner.pager.host().backed().0 as u64, Ordering::Relaxed);
+    }
+    Some(crate::shared_memory::Stream { backed: BACKED.load(Ordering::Relaxed), title_budget })
+}
+
+pub(crate) fn hold_stream(budget: u64) {
+    let Some(runtime) = RUNTIME.get() else { return };
+    let title_budget = runtime.title_budget.load(Ordering::Relaxed);
+    let Some(window) = ARENA.get().map(|arena| arena.len()) else { return };
+    if title_budget == 0 {
+        return;
+    }
+    STREAM_LIMIT.store(budget, Ordering::Relaxed);
+    let p = runtime.pager;
+    let shown = budget.min(title_budget).max(runtime.read(p.used) as u64);
+    if runtime.read(p.budget) as u64 != shown {
+        runtime.write(p.budget, shown as usize);
+    }
+    if let Ok(mut owner) = runtime.owner.try_lock()
+        && let Some(owner) = owner.as_mut()
+    {
+        owner.pager.host_mut().set_cap(backing_cap(budget, budget, window));
     }
 }
 
@@ -547,7 +602,7 @@ impl Counters for TitleCounters<'_> {
     }
 
     fn budget(&self) -> u64 {
-        self.0.read(self.0.pager.budget) as u64
+        (self.0.read(self.0.pager.budget) as u64).min(STREAM_LIMIT.load(Ordering::Relaxed))
     }
 
     fn starve(&mut self) {
@@ -1174,6 +1229,7 @@ pub(crate) unsafe fn install(
     image: &dyn pengvin_game::hooks::Image,
     base: usize,
     drift: crate::settings::PagerDrift,
+    integrated: bool,
 ) -> anyhow::Result<()> {
     let plan = plan(verified, image, base)?;
     anyhow::ensure!(
@@ -1203,9 +1259,11 @@ pub(crate) unsafe fn install(
         .set(Runtime {
             base,
             pager: plan.pager,
+            integrated,
             streamed: plan.streamed,
             drift,
             owner: Mutex::new(None),
+            title_budget: AtomicU64::new(0),
         })
         .is_err()
     {

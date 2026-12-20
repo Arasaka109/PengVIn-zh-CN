@@ -49,7 +49,8 @@ fn input(extent: Option<(u32, u32)>) -> FrameContext {
 fn overlay() -> Option<OverlayDraw> {
     static MODS: LazyLock<OverlayDraw> = LazyLock::new(|| Arc::new(mods::overlay));
     let mods = mods::has_overlay();
-    if !keys::capture().menu && let Some(view) = keys::partial_press_view() {
+    let route = keys::capture();
+    if (!route.menu || route.trigger_minigame) && let Some(view) = keys::partial_press_view() {
         return Some(Arc::new(move |surface| {
             if mods { mods::overlay(surface); }
             partial_press(surface, &view);

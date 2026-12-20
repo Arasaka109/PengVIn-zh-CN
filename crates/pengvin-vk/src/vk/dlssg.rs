@@ -1915,6 +1915,11 @@ impl Pacer {
         // and rendered to, waiting on its render semaphore.
         let r = unsafe { present(*q, &info) };
         drop(q);
+        if r == VK_ERROR_DEVICE_LOST {
+            drop(guard);
+            crate::console_side::report_failure("VK_ERROR_DEVICE_LOST in vkQueuePresentKHR", true);
+            return r;
+        }
         let called = locked.elapsed();
         // From the present's start: the waits for `presenting` and the queue lock (the work between is a few struct fills).
         let waited = locked.saturating_duration_since(start);
@@ -2010,6 +2015,7 @@ pub(crate) struct Generator {
     library: Option<&'static Library>,
     mode: Mode,
     backend: Option<Backend>,
+    unsubmitted: bool,
     backbuffer: Option<OwnImage>,
     outputs: Vec<OwnImage>,
     /// Acquire semaphores, `frames` per presenter slot.
@@ -2086,6 +2092,7 @@ impl Generator {
             library,
             mode,
             backend: None,
+            unsubmitted: false,
             backbuffer: None,
             outputs: Vec::new(),
             acquire,
@@ -2145,7 +2152,9 @@ impl Generator {
         self.acquire[slot * self.frames + k]
     }
 
-    pub(crate) fn discard_capture(&mut self, slot: usize) {
+    pub(crate) fn discard_recording(&mut self, slot: usize) {
+        self.unsubmitted = true;
+        self.last = None;
         if let Some(capture) = self.capture.as_mut() {
             capture.discard(slot);
         }
@@ -2154,7 +2163,7 @@ impl Generator {
     /// What this present generates from: `title_frame`, the title frame it presents (current at its PresentX, as
     /// [`prepare`] keyed its inputs), when that frame was prepared, after the feature and our images were made for
     /// the swapchain's size and format. `slot`'s last frame has finished.
-    pub(crate) fn begin(&mut self, slot: usize, title_frame: u64, extent: VkExtent2D, surface: VkSurfaceFormatKHR) -> Option<Generation> {
+    pub(crate) fn begin(&mut self, slot: usize, title_frame: u64, extent: VkExtent2D, surface: VkSurfaceFormatKHR) -> Result<Option<Generation>, VkError> {
         if let Some(cap) = &mut self.capture {
             cap.collect(slot);
         }
@@ -2162,12 +2171,12 @@ impl Generator {
         free_retired(title_frame);
         let previous = self.last.take();
         if !generating() || paused() {
-            return None;
+            return Ok(None);
         }
         let Some((inputs, values, ready)) = prepared(title_frame) else {
             NO_INPUTS.fetch_add(1, Ordering::Relaxed);
             once!(info, title_frame, "Frame generation: a present with no prepared frame (no upscaling this frame); presented as it is");
-            return None;
+            return Ok(None);
         };
         let size = [extent.width, extent.height];
         let pq = matches!(self.mode, Mode::Apex | Mode::Fsr) && surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
@@ -2179,14 +2188,15 @@ impl Generator {
         if self.mode == Mode::Xefg && (render.contains(&0) || (0..2).any(|i| render[i] > inputs.motion.size[i] || render[i] > inputs.depth.size[i])
             || values.upscaler_flags & FFX_DISPLAY_RESOLUTION_MOTION_VECTORS != 0 && render != size) {
             once!(warn, ?render, motion = ?inputs.motion.size, depth = ?inputs.depth.size, "XeFG: incompatible motion and depth dimensions");
-            return None;
+            return Ok(None);
         }
         let fresh = match self.ready(size, format, render, values.upscaler_flags, pq, surface.format) {
             Ok(fresh) => fresh,
-            Err(why) => {
+            Err(VkError::Unsupported(why)) => {
                 give_up(&why);
-                return None;
+                return Ok(None);
             }
+            Err(why) => return Err(why),
         };
         let before = previous.as_ref().filter(|(f, _)| !fresh && f.checked_add(1) == Some(title_frame)).map(|(_, p)| p);
         let reset = before.is_none();
@@ -2194,7 +2204,7 @@ impl Generator {
             RESETS.fetch_add(1, Ordering::Relaxed);
         }
         let camera = if self.mode == Mode::Xefg { IDENTITY_CAMERA } else { camera_matrices(&values, before, size[0] as f32 / size[1].max(1) as f32) };
-        Some(Generation { ready, title_frame, inputs, values, camera, reset })
+        Ok(Some(Generation { ready, title_frame, inputs, values, camera, reset }))
     }
 
     pub(crate) fn recorded(&mut self, frame: u64, values: Option<(Prepare, usize)>) {
@@ -2202,12 +2212,13 @@ impl Generator {
         PRESENTED.store(values.map_or(0, |(_, shown)| shown), Ordering::Release);
     }
 
-    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<bool, String> {
+    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<bool, VkError> {
         // Match the composer's attachment format for the two sampled XeFG inputs.
         // Generated storage images and capture files still use the library format.
         let scene = self.scene_format(surface).unwrap_or(format);
         let outputs = if self.mode == Mode::Fsr { self.frames.max(1) } else { 1 };
-        let images_fit = self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
+        let images_fit = !self.unsubmitted
+            && self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
             && self.outputs.len() == outputs && self.outputs.iter().all(|o| o.fits(size, format));
         if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, format, render, flags, pq)) {
             return Ok(false);
@@ -2218,7 +2229,7 @@ impl Generator {
             _ => render,
         };
         // Whatever the presenter's earlier frames recorded with the old ones has finished.
-        let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
+        self.ctx.graphics_queue().wait_idle(self.ctx)?;
         self.backend = None;
         drain_retired();
         if !images_fit {
@@ -2226,20 +2237,21 @@ impl Generator {
             self.outputs.clear();
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             self.backbuffer = Some(if self.mode == Mode::Xefg {
-                xefg::scene_image(self.ctx, size, scene)?
+                xefg::scene_image(self.ctx, size, scene).map_err(VkError::Unsupported)?
             } else {
-                OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy")?
+                OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy").map_err(VkError::Unsupported)?
             });
             let drawn = if self.mode == Mode::Apex { VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT } else { 0 };
             for _ in 0..outputs {
-                self.outputs.push(OwnImage::new(self.ctx, size, format, usage | VK_IMAGE_USAGE_STORAGE_BIT | drawn, VK_IMAGE_ASPECT_COLOR_BIT, "generated frame")?);
+                self.outputs.push(OwnImage::new(self.ctx, size, format, usage | VK_IMAGE_USAGE_STORAGE_BIT | drawn, VK_IMAGE_ASPECT_COLOR_BIT, "generated frame").map_err(VkError::Unsupported)?);
             }
         }
         self.backend = Some(match (self.mode, self.library) {
-            (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq)?),
-            (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, size, format, render, pq)?),
-            _ => Backend::Xe(xefg::Engine::new(self.ctx, size, scene, render, flags, self.in_flight.len())?),
+            (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq).map_err(VkError::Unsupported)?),
+            (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, size, format, render, pq).map_err(VkError::Unsupported)?),
+            _ => Backend::Xe(xefg::Engine::new(self.ctx, size, scene, render, flags, self.in_flight.len()).map_err(VkError::Unsupported)?),
         });
+        self.unsubmitted = false;
         Ok(true)
     }
 
@@ -2513,12 +2525,27 @@ impl Generator {
     }
 
     pub(crate) fn destroy(self) {
-        let _ = self.destroy_checked();
+        let mut slot = Some(self);
+        if let Err(why) = Self::retire(&mut slot) {
+            tracing::warn!(%why, "Frame generation: the final wait failed");
+            if let Some(pending) = slot {
+                std::mem::forget(pending);
+            }
+        }
     }
 
-    pub(crate) fn destroy_checked(mut self) -> Result<(), VkError> {
-        self.stop_pacing();
-        let idle = self.ctx.graphics_queue().wait_idle(self.ctx);
+    pub(crate) fn stopped(&self) -> bool {
+        self.pacing.is_none()
+    }
+
+    pub(crate) fn retire(slot: &mut Option<Self>) -> Result<(), VkError> {
+        let Some(generator) = slot.as_mut() else { return Ok(()) };
+        generator.stop_pacing();
+        generator.ctx.graphics_queue().wait_idle(generator.ctx)?;
+        slot.take().unwrap().destroy_idle()
+    }
+
+    fn destroy_idle(mut self) -> Result<(), VkError> {
         if let Some(cap) = &mut self.capture {
             cap.finish();
         }
@@ -2529,7 +2556,7 @@ impl Generator {
             self.ctx.destroy_semaphore(s);
         }
         self.ctx.destroy_semaphore(self.done_timeline);
-        self.pacer.take_pacing_error().and(idle)
+        self.pacer.take_pacing_error()
     }
 }
 

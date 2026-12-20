@@ -11,6 +11,7 @@ use super::gameplay_fov;
 use super::gpu_caps;
 use super::graphics::{self, FIRST_SID, MenuRow};
 use super::hook::{hook_inline_n, hook_vtable_slot, read32};
+use super::save_names;
 use pengvin_probe::Mutex;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -222,6 +223,7 @@ fn own_text(hash: u32) -> Option<&'static [u8]> {
         return Some(intern(&format!("Saves this moment for a problem report you review after playing. {key} marks during play.")));
     }
     match hash & 0xffff_0000 {
+        save_names::TEXT | save_names::SAVE_TITLE | save_names::SAVE_DESC => save_names::text(hash),
         mods::H_MOD_HOTKEY_TITLE_BASE => mods::mod_hotkey_title_bytes(hash),
         mods::H_MOD_TEXT_BASE => mods::mod_text_bytes(hash),
         0x5056_0000 => gameplay_fov::text(hash).map(|text| intern(&text)).or_else(|| built_in(hash)),
@@ -270,10 +272,31 @@ static REPOLL_IN: AtomicU32 = AtomicU32::new(0);
 const REPOLL_PASS_UPDATES: u32 = 4;
 static PAGE_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the PengVIn page shows its Saves tab.
+pub(super) fn on_saves_tab() -> bool {
+    PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) && ACTIVE_TAB_ID.load(Ordering::Acquire) == save_names::TAB_ID
+}
+
 static ORIG_ON_EXIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CTEXT_GET: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UIFLOW_TRIGGER: AtomicUsize = AtomicUsize::new(0);
+/// The pause menu's flow, as it last opened Settings (which the PengVIn entry opens too).
+static PAUSE_FLOW: AtomicUsize = AtomicUsize::new(0);
+/// The pause menu's Settings event, and the event B sends it to close.
+const PAUSE_SETTINGS_EVENT: u32 = 0x0fd0_408d;
+const PAUSE_CLOSE_EVENT: u32 = 0xde14_2807;
+
+/// Closes the pause menu as B on it does; false when the title did not take the event.
+pub(super) fn close_pause_menu() -> bool {
+    let flow = PAUSE_FLOW.load(Ordering::Acquire);
+    let orig = ORIG_UIFLOW_TRIGGER.load(Ordering::Acquire);
+    if flow < 0x10000 || orig == 0 || !super::menu::pause_is_open() {
+        return false;
+    }
+    let trigger: extern "win64" fn(usize, u32) -> u8 = unsafe { std::mem::transmute(orig) };
+    trigger(flow, PAUSE_CLOSE_EVENT) != 0
+}
 static ORIG_POPULATE_TABS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_POPULATE_FOR_TAB: AtomicUsize = AtomicUsize::new(0);
 static ORIG_RESTORE_FOCUSED: AtomicUsize = AtomicUsize::new(0);
@@ -310,6 +333,8 @@ pub fn enter_pengvin_page() {
     graphics::reload();
     PENGVIN_PAGE_ACTIVE.store(true, Ordering::SeqCst);
     pengvin_hle::capture_settings_accept(Some(accept::capture_focused_action));
+    pengvin_hle::capture_settings_rename(Some(accept::capture_focused_save));
+    pengvin_hle::capture_settings_delete(Some(accept::capture_focused_save));
     pengvin_hle::capture_settings_back(Some(back_asks_first));
     super::theme::tint_background();
     super::log(&format!(
@@ -328,6 +353,11 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
         mods::leave();
         SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
         pengvin_hle::capture_settings_accept(None);
+        pengvin_hle::capture_settings_rename(None);
+        pengvin_hle::capture_settings_delete(None);
+        super::menu::show_save_prompts(super::menu::PROMPTS_NONE, false);
+        super::menu::forget_restore_all();
+        save_names::forget_shown();
         pengvin_hle::capture_settings_back(None);
         config::finish_output(false);
         accept::forget();
@@ -593,8 +623,10 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_UPDATE.load(Ordering::Acquire)) };
     orig(app);
+    save_names::run_pending();
     accept::dispatch(app);
     if PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) {
+        super::menu::fit_restore_all(on_saves_tab());
         if pengvin_hle::take_settings_back_press() {
             if mods::in_mods_subview() {
                 mods::show_root();
@@ -621,6 +653,9 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             mods::sync_or_refresh_mods_tab();
         }
         let reread = PENDING_INFO_REFRESH.swap(false, Ordering::SeqCst);
+        if save_names::REFRESH.swap(false, Ordering::SeqCst) {
+            PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+        }
         if PENDING_UI_REFRESH.swap(false, Ordering::SeqCst) {
             let base = GAME_BASE.load(Ordering::Relaxed);
             let select_tab: extern "win64" fn(usize) =
@@ -690,6 +725,9 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
 }
 
 unsafe extern "win64" fn hk_uiflow_trigger_event(flow: usize, event_hash: u32) -> u8 {
+    if event_hash == PAUSE_SETTINGS_EVENT && super::menu::pause_is_open() {
+        PAUSE_FLOW.store(flow, Ordering::Release);
+    }
     let active = is_active();
     if active && accept::queue(event_hash) {
         return 1;

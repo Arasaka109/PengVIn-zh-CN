@@ -67,6 +67,13 @@ pub fn run(args: &Args) -> ExitCode {
 }
 
 pub fn from_the_title(asked: &TextEntry) -> Option<String> {
+    let max = asked.max.to_string();
+    open_dialog(&["ask", &asked.heading, &asked.description, &asked.default, &max], "")
+}
+
+/// Runs this program's dialog `args` (a hidden command and its arguments) beside the title, with `input` on its
+/// input, and returns what it printed, or `None` when it was dismissed or could not open.
+pub fn open_dialog(args: &[&str], input: &str) -> Option<String> {
     let shown = ["WAYLAND_DISPLAY", "DISPLAY"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
@@ -83,10 +90,10 @@ pub fn from_the_title(asked: &TextEntry) -> Option<String> {
     };
     let mut dialog = Command::new(exe);
     dialog
-        .arg("ask")
-        .args([&asked.heading, &asked.description, &asked.default, &asked.max.to_string()])
+        .args(args)
         .env("SLINT_BACKEND", "winit-software")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let title = std::process::id() as libc::pid_t;
     unsafe {
@@ -100,7 +107,15 @@ pub fn from_the_title(asked: &TextEntry) -> Option<String> {
             Ok(())
         });
     }
-    match dialog.output() {
+    let ran = dialog.spawn().and_then(|mut child| {
+        // The dialog reads all of its input before it opens, and prints only once it closes. One that ends
+        // before reading it all still has its exit waited for.
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = std::io::Write::write_all(&mut stdin, input.as_bytes());
+        }
+        child.wait_with_output()
+    });
+    match ran {
         Ok(output) if output.status.success() => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
         Ok(output) => {
             tracing::info!(status = %output.status, "text entry: the dialog was dismissed");

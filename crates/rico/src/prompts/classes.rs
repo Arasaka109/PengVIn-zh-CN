@@ -133,9 +133,9 @@ fn live_shown(number: i32) -> i32 {
     };
     // The cache is keyed by picture and device, not by action. Never reuse
     // quick equip's Tab for pickup, or cache the pickup key for the next LB.
-    if pad == 0 && super::title_icon(0x3008, 0, 0) == Some(number)
+    if pad == 0 && [0x3008, 0x300b].into_iter().any(|button| super::title_icon(button, 0, 0) == Some(number))
         && super::control_scheme_picture(number).is_none()
-        && let Some(cap) = events::pickup_picture_key(number as u32).and_then(super::key_cap_for_vk)
+        && let Some(cap) = events::interaction_picture_key(number as u32).and_then(super::key_cap_for_vk)
     {
         return cap;
     }

@@ -512,8 +512,17 @@ fn holds_title(memory: crate::vk::host::TitleMemory, end: usize) -> bool {
 }
 
 pub fn own_at(at: usize, bytes: usize) -> Option<usize> {
-    let below_window = at.checked_add(bytes).is_some_and(|end| end <= space_end());
-    (at.is_multiple_of(CELL) && inside(at, bytes) && below_window).then(|| own_leaving(Some(at), bytes, false, true, 0, Origin::Ours)).flatten()
+    let bytes = bytes.checked_next_multiple_of(CELL)?;
+    if bytes == 0 || !at.is_multiple_of(CELL) || !inside(at, bytes) {
+        return None;
+    }
+    if let Some(window) = host_window() {
+        if at < window.heaps.end && at + bytes > window.floor {
+            return None;
+        }
+        get()?.door.arena()?.buffers().place(at as u64, bytes as u64).ok()?;
+    }
+    own_leaving(Some(at), bytes, false, true, 0, Origin::Ours)
 }
 
 const REACH: usize = 0xE000_0000;
@@ -2308,6 +2317,7 @@ pub fn identity_buffer_at(at: u64, len: u64) -> Option<(u64, u64)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
     Card,
+    ReleasedImage,
     Host,
     LinearReadback,
 }
@@ -2385,6 +2395,18 @@ pub fn keep(at: usize, len: usize, keep: Keep) -> u64 {
 
 pub fn keep_on_card(at: usize, len: usize) -> u64 {
     keep(at, len, Keep::Card)
+}
+
+pub fn released_images(ids: &[u64], released: bool) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut marks = lock(&MARKS);
+    for id in ids {
+        if let Some((_, _, keep)) = marks.1.get_mut(id) {
+            *keep = if released { Keep::ReleasedImage } else { Keep::Card };
+        }
+    }
 }
 
 pub fn unkeep(id: u64) {
@@ -2614,6 +2636,7 @@ struct Moves {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reach {
+    ReleasedImage,
     Shown,
     Host,
     Card,
@@ -2743,6 +2766,7 @@ struct PageReach {
     marked: u64,
     kept: bool,
     readback: bool,
+    released: bool,
     shown: bool,
     full: bool,
 }
@@ -2756,6 +2780,9 @@ impl PageReach {
         here: &mut Vec<Reached>,
         union: &mut Vec<(u64, u64)>,
     ) -> u8 {
+        if self.released {
+            return 2 * u8::from(self.full || self.marked != 0 || self.kept);
+        }
         if self.full {
             return 2;
         }
@@ -2878,20 +2905,24 @@ fn pick_moves(
             c.kept = true;
             return;
         }
-        let reach = if reach == Reach::LinearReadback {
-            c.readback |= *want_card && *origin == Origin::TitleCommitted;
-            Reach::Card
-        } else {
-            reach
+        let whole = lo == u64::from(page) * GRAIN && hi == (lo + GRAIN).min(*bytes);
+        let reach = match reach {
+            Reach::ReleasedImage if whole && *origin == Origin::Images => {
+                c.released = true;
+                return;
+            }
+            Reach::ReleasedImage => Reach::Card,
+            Reach::LinearReadback => {
+                c.readback |= *want_card && *origin == Origin::TitleCommitted;
+                Reach::Card
+            }
+            _ => reach,
         };
         if c.full {
             return;
         }
         match reach {
-            Reach::Card
-                if *want_card
-                    || (lo == u64::from(page) * GRAIN && hi == (lo + GRAIN).min(*bytes)) =>
-            {
+            Reach::Card if *want_card || whole => {
                 c.full = true;
                 return;
             }
@@ -2912,6 +2943,7 @@ fn pick_moves(
             Keep::LinearReadback if len as u64 <= GRAIN => Reach::LinearReadback,
             Keep::Card | Keep::LinearReadback => Reach::Card,
             Keep::Host => Reach::Host,
+            Keep::ReleasedImage => Reach::ReleasedImage,
         };
         pages_under(&snapshot.views, at, len, |id, page, lo, hi| {
             add(id, page, reach, lo, hi)
@@ -2931,10 +2963,11 @@ fn pick_moves(
     let mut union: Vec<(u64, u64)> = Vec::new();
     let mut picked = Picked::default();
     let mut wanted: Vec<Pick> = Vec::new();
-    let mut spare: Vec<Pick> = Vec::new();
+    let mut spare = Vec::new();
     // Ranked only when something has to leave the card: with room and nothing to move, a pass needs no page's class.
     let mut on_card: Vec<(u32, u32)> = Vec::new();
     let tight = free.saturating_sub(reserve).saturating_sub(held) < RESIDENCY_STEP;
+    let mut borrowed = Vec::new();
     for (id, pool) in snapshot.pools.iter().enumerate() {
         let Some((want_card, bytes, _, pages, _)) = pool.as_ref() else {
             continue;
@@ -2950,11 +2983,17 @@ fn pick_moves(
             }
             let reach = coverage[starts[id as usize] + i];
             let span = (i as u64 * GRAIN, (i as u64 * GRAIN + GRAIN).min(*bytes));
-            if page.card && (!reach.kept || *want_card) && (!reach.readback || reach.kept) {
+            let return_to_ram = page.card && !*want_card && page.had_title_view
+                && !reach.kept && !reach.readback && !reach.full && reach.marked == 0
+                && !urgent && !tight && ram_room > RESIDENCY_STEP as i64
+                && (page.how == Asked::Never || tick.wrapping_sub(page.asked) > RECENT_TICKS)
+                && page.activity.at(tick).gpu == 0;
+            if page.card && !return_to_ram && (!reach.kept || *want_card) && (!reach.readback || reach.kept) {
                 on_card.push((id, i as u32));
                 continue;
             }
             let class = if page.card { 0 } else { reach.class(*want_card, span, &spans, &mut here, &mut union) };
+            let home = home && !reach.released;
             let relieves = !page.card && ram_room < 0;
             if !page.card && class == 0 && !home && !relieves {
                 continue;
@@ -2968,6 +3007,10 @@ fn pick_moves(
                 page: i as u32,
                 bytes: span.1 - span.0,
             };
+            if return_to_ram {
+                borrowed.push(pick);
+                continue;
+            }
             let would_want = home || class == 2 || (class == 1 && tick.wrapping_sub(page.last) <= RECENT_TICKS);
             if reach.kept {
                 if !page.card {
@@ -2997,11 +3040,11 @@ fn pick_moves(
                 }
                 wanted.push(pick);
             } else if relieves {
-                spare.push(pick);
+                spare.push((page.had_title_view, pick));
             }
         }
     }
-    if wanted.is_empty() && spare.is_empty() && picked.kept_down.is_empty() && free >= reserve {
+    if wanted.is_empty() && spare.is_empty() && borrowed.is_empty() && picked.kept_down.is_empty() && free >= reserve {
         return picked;
     }
     let step = if urgent { RESIDENCY_URGENT_STEP } else { RESIDENCY_STEP };
@@ -3010,8 +3053,13 @@ fn pick_moves(
     let mut moved = 0u64;
     picked.kept_down.sort_unstable_by_key(|p| (p.id, p.page));
     let mut kept_down = Vec::new();
-    for &p in &picked.kept_down {
-        if moved + p.bytes > step || ram < p.bytes as i64 {
+    if !borrowed.is_empty() && pengvin_linux::mem::available() < (1 << 30) + RESIDENCY_STEP as usize {
+        borrowed.clear();
+    }
+    let required = picked.kept_down.iter().map(|&p| (p, 0));
+    let optional = borrowed.into_iter().map(|p| (p, RESIDENCY_STEP));
+    for (p, margin) in required.chain(optional) {
+        if moved + p.bytes > step || ram < (p.bytes + margin) as i64 {
             break;
         }
         room += p.bytes as i64;
@@ -3098,8 +3146,8 @@ fn pick_moves(
         ram = ram.saturating_add(c.bytes as i64 - taken as i64);
         up.push(c);
     }
-    spare.sort_unstable_by_key(|p| (p.priority != i8::MIN, p.last));
-    for &c in &spare {
+    spare.sort_unstable_by_key(|&(title, p)| (title, p.priority != i8::MIN, p.last));
+    for (_, c) in spare {
         if ram >= 0 || moved + c.bytes > step || grow < c.bytes as i64 {
             break;
         }

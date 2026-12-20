@@ -346,6 +346,7 @@ impl Recorder {
 
     pub fn shaders_done(&mut self, started: Instant) {
         self.logs.shaders_ms = Some(elapsed_ms(started));
+        self.logs.stability(stability(Outcome::Incomplete), false);
     }
 
     pub fn arm(&mut self, spec: &mut Spec<TitleHandoff>, plan: &Plan) {
@@ -454,6 +455,11 @@ impl Recorder {
         worker.join.join().ok().flatten()
     }
 
+    pub fn interrupted(&self, exit: Exit) -> Option<bool> {
+        let Exit::Code(code) = exit else { return None };
+        self.crash.as_ref()?.interrupted(code)
+    }
+
     pub fn finish(mut self, exit: Exit, outcome: run::Outcome, evidence: &gpu::Evidence<'_>) {
         self.finished = true;
         let mut frames = self.stop();
@@ -490,9 +496,13 @@ impl Recorder {
             let details = collector.finish(&crash::Ended {
                 code: report.exit_code,
                 signal: report.signal,
-                requested: run::child::stopped(),
+                requested: outcome == Outcome::Interrupted,
                 gpu: outcome == Outcome::DeviceLost,
-                oom: gpu.title_oom_killed,
+                oom: gpu.title_oom_killed
+                    || evidence
+                        .said
+                        .iter()
+                        .any(|message| matches!(message, Message::OutOfMemory { .. })),
             });
             if let Some(path) = details.minidump.as_ref() {
                 tracing::info!(kind=?details.kind,"Captured a local crash dump");

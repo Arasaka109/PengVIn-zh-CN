@@ -13190,3 +13190,39 @@ index a466f6e..e42b947 100644
      ]
 
  optimizations += [
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -1485,11 +1485,19 @@
+ }
+
++enum { PHI_VISIT_LIMIT = 256 };
++
+ /* recursively gather at most "buf_size" phi/bcsel sources */
+ static unsigned
+ search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct set *visited)
+ {
+-   if (_mesa_set_search(visited, scalar.def))
++   if (visited->entries > PHI_VISIT_LIMIT)
+       return 0;
+-   _mesa_set_add(visited, scalar.def);
++
++   static_assert(sizeof(nir_def) >= NIR_MAX_VEC_COMPONENTS, "component key");
++   const uint8_t *key = (const uint8_t *)scalar.def + scalar.comp;
++   bool found;
++   _mesa_set_search_or_add(visited, key, &found);
++   if (found)
++      return 0;
+
+    if (nir_def_instr_type(scalar.def) == nir_instr_type_phi) {
+@@ -1630,5 +1638,10 @@
+       nir_scalar *defs = alloca(sizeof(nir_scalar) * 64);
+       unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, visited);
++      const bool exhausted = visited->entries > PHI_VISIT_LIMIT;
+       _mesa_set_destroy(visited, NULL);
++      if (exhausted) {
++         *result = safe_value;
++         return;
++      }
+
+       for (unsigned i = 0; i < def_count; i++)

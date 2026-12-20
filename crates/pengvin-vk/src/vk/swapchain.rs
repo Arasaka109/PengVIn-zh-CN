@@ -458,11 +458,12 @@ impl Chain {
     }
 
     fn acquire(&self, ready: VkSemaphore, index: &mut u32) -> VkResult {
+        const SLICE_NS: u64 = 100_000_000;
         let _presenting = super::shown::presenting();
         unsafe {
             match &self.amd {
-                Some(amd) => amd.acquire(self.ctx.device, self.raw, ready, index),
-                None => (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, u64::MAX, ready, VK_NULL_HANDLE, index),
+                Some(amd) => amd.acquire(self.ctx.device, self.raw, SLICE_NS, ready, index),
+                None => (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, SLICE_NS, ready, VK_NULL_HANDLE, index),
             }
         }
     }
@@ -704,9 +705,7 @@ impl SwapchainPresenter {
     /// what it needed (extra images, the copy usage, present ids and timing off).
     fn drop_dlssg_given_up(&mut self) -> Result<(), VkError> {
         if self.dlssg.is_some() && !super::dlssg::generating() {
-            if let Some(dlssg) = self.dlssg.take() {
-                dlssg.destroy_checked()?;
-            }
+            super::dlssg::Generator::retire(&mut self.dlssg)?;
             self.needs_recreate = true;
         }
         Ok(())
@@ -749,16 +748,7 @@ impl SwapchainPresenter {
         let stands = super::framegen::stands();
         let formats = surface_formats(self.ctx, self.surface.handle)?;
         let chosen_format = if self.output == Output::Hdr10 {
-            // AMD's frame generation swapchain takes A2B10G10R10 alone (`framegen`): it is preferred then.
-            let for_framegen = stands
-                .then(|| {
-                    formats.iter().copied().find(|f| {
-                        f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
-                            && f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT
-                    })
-                })
-                .flatten();
-            for_framegen.or_else(|| hdr10_format(&formats)).ok_or_else(|| {
+            hdr10_format(&formats).ok_or_else(|| {
                 VkError::Unsupported(
                     "the title's window does not offer a packed HDR10 surface format".into(),
                 )
@@ -1024,6 +1014,15 @@ impl SwapchainPresenter {
         self.invalidate_held()?;
         let slot = self.frame_index;
         let presented = self.present_acquired(frame, planes, output, title_frame, attempt, retired);
+        if let Err(VkError::Vulkan(op, VK_ERROR_DEVICE_LOST)) = &presented {
+            let why = match *op {
+                "vkQueueSubmit2" => "VK_ERROR_DEVICE_LOST in vkQueueSubmit2",
+                "vkQueuePresentKHR" => "VK_ERROR_DEVICE_LOST in vkQueuePresentKHR",
+                _ => "VK_ERROR_DEVICE_LOST during PresentX",
+            };
+            crate::console_side::report_failure(why, true);
+            return presented;
+        }
         if presented.is_err() {
             self.needs_recreate = true;
             if !self.held.is_empty() && self.frames[slot].pending.is_none() {
@@ -1035,13 +1034,23 @@ impl SwapchainPresenter {
         presented
     }
 
-    fn acquire_image(&mut self, semaphore: VkSemaphore) -> VkResult {
-        let mut index = 0;
-        let res = self.active.as_ref().unwrap().chain.acquire(semaphore, &mut index);
-        if present_accepted(res) {
-            self.held.push(Acquired { index, ready: semaphore });
+    fn acquire_image(&mut self, semaphore: VkSemaphore) -> Option<VkResult> {
+        let chain = &self.active.as_ref().unwrap().chain;
+        while !pengvin_win32::psm::ending() {
+            let mut index = 0;
+            let res = chain.acquire(semaphore, &mut index);
+            if res == VK_TIMEOUT {
+                if self.held.is_empty() {
+                    continue;
+                }
+                return (!pengvin_win32::psm::ending()).then_some(res);
+            }
+            if present_accepted(res) {
+                self.held.push(Acquired { index, ready: semaphore });
+            }
+            return Some(res);
         }
-        res
+        None
     }
 
     fn invalidate_held(&mut self) -> Result<(), VkError> {
@@ -1051,7 +1060,11 @@ impl SwapchainPresenter {
         let waits: smallvec::SmallVec<[_; 8]> = self.held.iter().map(|image| VkSemaphoreSubmitInfo::point(image.ready, 0)).collect();
         let batch = super::Submission { waits: &waits, ..Default::default() };
         self.needs_recreate = true;
-        self.ctx.graphics_queue().submit2(self.ctx, batch, VK_NULL_HANDLE)?;
+        let drained = self.ctx.graphics_queue().submit2(self.ctx, batch, VK_NULL_HANDLE);
+        if matches!(drained, Err(VkError::Vulkan(_, VK_ERROR_DEVICE_LOST))) {
+            crate::console_side::report_failure("VK_ERROR_DEVICE_LOST in vkQueueSubmit2", true);
+        }
+        drained?;
         self.held.clear();
         Ok(())
     }
@@ -1065,7 +1078,7 @@ impl SwapchainPresenter {
         attempt: &mut Option<PresentAttempt>,
         retired: &mut Vec<Arc<NativeImage>>,
     ) -> Result<bool, VkError> {
-        if planes.is_empty() {
+        if planes.is_empty() || pengvin_win32::psm::ending() {
             return Ok(false);
         }
         pengvin_win32::steam_overlay::answer_recording();
@@ -1084,11 +1097,9 @@ impl SwapchainPresenter {
             self.seen_resize_gen = rgen;
             self.needs_recreate = true;
         }
-        if super::dlssg::apply_switch() {
+        if super::dlssg::apply_switch() || self.dlssg.as_ref().is_some_and(super::dlssg::Generator::stopped) {
             self.base_rate.clear();
-            if let Some(generator) = self.dlssg.take() {
-                generator.destroy_checked()?;
-            }
+            super::dlssg::Generator::retire(&mut self.dlssg)?;
             self.dlssg = super::dlssg::Generator::new(self.ctx, FRAMES_IN_FLIGHT);
             self.needs_recreate = true;
         }
@@ -1123,7 +1134,7 @@ impl SwapchainPresenter {
                     self.needs_recreate = true;
                 }
                 dlssg.take_pacing_error()?;
-                generation = dlssg.begin(slot, title_frame, self.extent, self.format);
+                generation = dlssg.begin(slot, title_frame, self.extent, self.format)?;
             } else {
                 if dlssg.flush() {
                     self.needs_recreate = true;
@@ -1134,14 +1145,14 @@ impl SwapchainPresenter {
 
         let acquire = crate::light::start();
         let acquiring = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Acquire);
-        let acq_res = self.acquire_image(acquire_sem);
+        let Some(acq_res) = self.acquire_image(acquire_sem) else { return Ok(false) };
         if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
             // Made for the old swapchain's size.
             generation = None;
             if !self.recreate_swapchain()? {
                 return Ok(false);
             }
-            let retry = self.acquire_image(acquire_sem);
+            let Some(retry) = self.acquire_image(acquire_sem) else { return Ok(false) };
             if !present_accepted(retry) {
                 return Err(VkError::Vulkan("vkAcquireNextImageKHR(retry)", retry));
             }
@@ -1170,7 +1181,8 @@ impl SwapchainPresenter {
         if let Some(frames) = to_acquire {
             for k in 0..frames {
                 let semaphore = self.dlssg.as_ref().unwrap().acquire_semaphore(slot, k);
-                match self.acquire_image(semaphore) {
+                let Some(result) = self.acquire_image(semaphore) else { return Ok(false) };
+                match result {
                     VK_SUCCESS => {}
                     VK_SUBOPTIMAL_KHR => self.needs_recreate = true,
                     VK_ERROR_OUT_OF_DATE_KHR => {
@@ -1360,7 +1372,7 @@ impl SwapchainPresenter {
         crate::vk::probe::ending(cmd);
         let discard = |generator: &mut Option<super::dlssg::Generator>| {
             if recorded.is_some() && let Some(dlssg) = generator {
-                dlssg.discard_capture(slot);
+                dlssg.discard_recording(slot);
             }
         };
         VkError::check("vkEndCommandBuffer(present)", unsafe {
@@ -1603,9 +1615,10 @@ impl Drop for SwapchainPresenter {
     fn drop(&mut self) {
         self.base_rate.clear();
         SURFACE_PRESENT_CAPS.store(0, Ordering::Release);
-        let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
-        if let Some(dlssg) = self.dlssg.take() {
-            dlssg.destroy();
+        if let Some(generator) = self.dlssg.take() {
+            generator.destroy();
+        } else {
+            let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
         }
         let _retiring = super::shown::retiring();
         drop(self.active.take());

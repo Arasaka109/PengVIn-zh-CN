@@ -21,6 +21,7 @@ static LAST_OTHER: Mutex<Option<(usize, std::time::Instant)>> = Mutex::new(None)
 
 pub(crate) fn watch_targets() -> Option<(&'static str, [usize; 2])> {
     if let Some(view) = recent_view()
+        && view.at.elapsed() < std::time::Duration::from_millis(200)
         && view.camera != 0
     {
         return Some((
@@ -42,8 +43,42 @@ pub(crate) fn player_look_state() -> Option<usize> {
     (agg != 0).then(|| agg - AGG_IN_S)
 }
 
-// Camera counts after applying the run's mouse sensitivity and, while aiming, aim sensitivity.
-static PENDING: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MouseRoute {
+    #[default]
+    Direct,
+    Framed,
+    LockOn,
+    Radar,
+}
+
+impl MouseRoute {
+    fn turns_camera(self) -> bool {
+        matches!(self, Self::Direct | Self::Radar)
+    }
+}
+
+#[derive(Default)]
+struct Motion {
+    route: MouseRoute,
+    turn: (f64, f64),
+    stick: (f64, f64),
+}
+
+impl Motion {
+    fn select(&mut self, route: MouseRoute) {
+        if self.route != route {
+            tracing::info!(target: "turn", ?route, "mouse turn: camera control changed");
+            *self = Self { route, ..Self::default() };
+        }
+    }
+}
+
+static MOTION: Mutex<Motion> = Mutex::new(Motion {
+    route: MouseRoute::Direct,
+    turn: (0.0, 0.0),
+    stick: (0.0, 0.0),
+});
 
 struct Last {
     agg: usize,
@@ -70,31 +105,29 @@ pub fn owns_mouse() -> bool {
 /// `aim_sens` (`input.mouse_aim_sensitivity`) further scales camera counts while aiming;
 /// the tuning file's `turn_aim_mult` still applies when the camera consumes them.
 pub fn feed(dx: f32, dy: f32, sens: f32, aim_sens: f32) {
-    if !owns_mouse() {
+    if !owns_mouse() || (dx == 0.0 && dy == 0.0) {
         return;
     }
-    if dx != 0.0 || dy != 0.0 {
-        *MOVED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-        let steers = title_steers();
-        if steers || in_alt_view() {
-            let mut a = ALT_FEED.lock().unwrap_or_else(|e| e.into_inner());
-            a.0 += f64::from(dx);
-            a.1 += f64::from(dy);
-        }
-        if steers {
-            return;
-        }
-    }
+    *MOVED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    let route = mouse_route();
     let sens = if sens.is_finite() && sens > 0.0 { f64::from(sens) } else { 1.0 };
-    let aim_sens = if aiming_now() && aim_sens.is_finite() && aim_sens > 0.0 {
+    let aim = if route.turns_camera() && aiming_now() && aim_sens.is_finite() && aim_sens > 0.0 {
         f64::from(aim_sens)
     } else {
         1.0
     };
-    let sens = sens * aim_sens;
-    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.0 += f64::from(dx) * sens;
-    p.1 += f64::from(dy) * sens;
+    let (dx, dy) = (f64::from(dx), f64::from(dy));
+    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    motion.select(route);
+    if route != MouseRoute::Direct {
+        let scale = if route == MouseRoute::Framed { sens } else { 1.0 };
+        motion.stick.0 += dx * scale;
+        motion.stick.1 += dy * scale;
+    }
+    if route.turns_camera() {
+        motion.turn.0 += dx * sens * aim;
+        motion.turn.1 += dy * sens * aim;
+    }
 }
 
 pub fn tap_tune() -> (f32, f32) {
@@ -157,8 +190,10 @@ extern "win64" fn after_aggregate(agg: usize) {
     }
     let t = crate::mouse_tune::current();
     let (dx, dy) = {
-        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *p)
+        let route = mouse_route();
+        let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        motion.select(route);
+        std::mem::take(&mut motion.turn)
     };
     let aim = aiming(base);
     let k = f64::from(t.turn_deg_per_count).to_radians() * if aim { f64::from(t.turn_aim_mult) } else { 1.0 };
@@ -399,9 +434,9 @@ unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
     let s = block.wrapping_sub(0x40);
     if VEHICLE_HOLDING.load(Ordering::Relaxed)
         && crate::keyboard_events::capture().vehicle
-        && !reveal_key_held()
+        && !crate::keyboard_events::radar_held()
         && player_look_state() == Some(s)
-        && !title_steers()
+        && mouse_route().turns_camera()
     {
         // SAFETY: the player's look state, inside its own update on the game's thread: its own
         // saved view (8 bytes: yaw, pitch) over its own source, as the title copies them.
@@ -557,8 +592,13 @@ fn view_look_state() -> Option<usize> {
 }
 
 pub(crate) fn in_alt_view() -> bool {
+    radar_view(recent_view())
+}
+
+fn radar_view(view: Option<LookAt>) -> bool {
     let player = PLAYER_AGG.load(Ordering::Relaxed);
-    let on = player != 0 && view_look_state() == Some(player - AGG_IN_S) && reveal_key_held();
+    let on = player != 0 && view.is_some_and(|v| v.state == player - AGG_IN_S)
+        && crate::keyboard_events::radar_held();
     static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if WAS.load(Ordering::Relaxed) != on && WAS.swap(on, Ordering::Relaxed) != on {
         tracing::info!(target: "turn", on, "mouse turn: the Alt view (its icon picker gets the mouse)");
@@ -566,142 +606,135 @@ pub(crate) fn in_alt_view() -> bool {
     on
 }
 
-/// The look state the mouse turns now: the binoculars' while they are up, else the player's.
-fn mouse_look_state() -> Option<usize> {
-    view_look_state().or_else(player_look_state)
-}
-
 /// A weapon's aim: the mouse is the aim there, and the title's aim help is skipped while it moves.
 /// Unarmed, the aim key locks on to a person (the greet and emote wheel actions are on then).
 fn weapon_aim() -> bool {
-    let (greet, emote_wheel) = crate::keyboard_events::unarmed_parts();
-    aiming_now() && !(greet && emote_wheel)
+    aiming_now() && crate::keyboard_events::unarmed_parts() != (true, true)
 }
 
-/// Whether the title points the camera the mouse turns, so the mouse keeps off it and pushes the
-/// right stick instead, as a pad's stick would ([`lock_on_flick`]): the title then decides what
-/// the push does (the next target, breaking away, nothing), as it does for a pad.
-///
-/// The title's own act decides, not a guess at its mode: a set of that look state by any of the
-/// set's callers ([`SET_CALLS`]: a lock-on, an object held to look at, a scripted view) hands the
-/// camera over ([`Steering`]). Two views keep the mouse: a weapon's aim and the Alt view, whose
-/// picker has its own path ([`alt_view_stick`]).
-fn title_steers() -> bool {
-    let (steered, key_hold, gap) = {
-        let mut s = STEERING.lock().unwrap_or_else(|e| e.into_inner());
-        // The key matters only to a lock-on already held by it.
-        let key = s.key_hold && crate::keyboard_events::aim_key_held();
-        let steered = s.steers(std::time::Instant::now(), key);
-        (steered, s.key_hold, s.longest_gap)
-    };
-    let alt = steered && in_alt_view();
-    let weapon = steered && weapon_aim();
-    let on = steered && !alt && !weapon;
-    static WAS: AtomicBool = AtomicBool::new(false);
-    if WAS.load(Ordering::Relaxed) != on && WAS.swap(on, Ordering::Relaxed) != on {
-        let last = LAST_SET.lock().unwrap_or_else(|e| e.into_inner()).map(|(site, _)| SET_CALLS[site].1);
-        tracing::info!(
-            target: "turn",
-            on,
-            steered,
-            key_hold,
-            alt,
-            weapon,
-            veh = crate::keyboard_events::capture().vehicle,
-            last_set_by = last.unwrap_or("-"),
-            longest_gap_ms = gap.as_millis(),
-            "mouse turn: the title points the camera (the mouse pushes the right stick)"
-        );
-        STEERING.lock().unwrap_or_else(|e| e.into_inner()).longest_gap = std::time::Duration::ZERO;
-    }
-    on
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Focus {
+    #[default]
+    Free,
+    Tracking,
+    Weapon,
 }
 
-/// How long after the title's last set of the look state it still has the camera: the look-at
-/// (title +0x975f0d) sets only when the direction it wants has moved past a small step since its
-/// last set, so a steady lock-on sets in bursts, not every frame.
-const STEER_GAP: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Who has the camera the mouse turns, from the title's sets of it: the title, from a set, while
-/// its sets keep coming ([`STEER_GAP`]) or while the aim key held at a set stays held (a lock-on
-/// lasts while its key does, as with a pad's trigger). A run of sets that a weapon's aim was part
-/// of stays the mouse's to its end: the look-at's aim help sets once more as the aim ends.
-struct Steering {
-    last_set: Option<std::time::Instant>,
-    key_hold: bool,
-    weapon_run: bool,
-    longest_gap: std::time::Duration,
-}
-
-impl Steering {
-    const fn new() -> Self {
-        Self { last_set: None, key_hold: false, weapon_run: false, longest_gap: std::time::Duration::ZERO }
-    }
-
-    fn set(&mut self, now: std::time::Instant, key_held: bool, weapon: bool) {
-        let gap = self.last_set.map(|at| now.duration_since(at));
-        if gap.is_some_and(|gap| gap < STEER_GAP) {
-            self.longest_gap = self.longest_gap.max(gap.unwrap_or_default());
-            self.weapon_run |= weapon;
+impl Focus {
+    fn update(self, active: bool, weapon: bool) -> Self {
+        if !active {
+            Self::Free
+        } else if weapon || self == Self::Weapon {
+            Self::Weapon
         } else {
-            self.weapon_run = weapon;
+            Self::Tracking
         }
-        self.key_hold |= key_held;
-        self.last_set = Some(now);
     }
 
-    fn recent(&self, now: std::time::Instant) -> bool {
-        self.last_set.is_some_and(|at| now.duration_since(at) < STEER_GAP)
-    }
-
-    /// Whether the sets now are a weapon's aim's (the mouse keeps the camera through them).
-    fn weapon(&self, now: std::time::Instant) -> bool {
-        self.weapon_run && self.recent(now)
-    }
-
-    fn steers(&mut self, now: std::time::Instant, key_held: bool) -> bool {
-        self.key_hold &= key_held;
-        !self.weapon(now) && (self.key_hold || self.recent(now))
+    fn route(self, control: CameraControl, key_held: bool) -> MouseRoute {
+        if control == CameraControl::Scripted {
+            MouseRoute::Framed
+        } else if self != Self::Tracking {
+            MouseRoute::Direct
+        } else if control == CameraControl::Interactive && key_held {
+            MouseRoute::LockOn
+        } else {
+            MouseRoute::Framed
+        }
     }
 }
 
-static STEERING: Mutex<Steering> = Mutex::new(Steering::new());
-static LAST_SET: Mutex<Option<(usize, std::time::Instant)>> = Mutex::new(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraControl {
+    Player,
+    Scripted,
+    Interactive,
+}
 
-/// A lock-on: the title points the camera while the aim key holds it.
+pub fn set_camera_control(frame: u32, control: CameraControl) {
+    let mut camera = CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    camera.control = control;
+    camera.frame = Some(frame);
+}
+
+fn mouse_route() -> MouseRoute {
+    let camera = *CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    let view = camera.view();
+    if radar_view(view) {
+        return MouseRoute::Radar;
+    }
+    let route = crate::keyboard_events::capture();
+    if route.cue || route.free_move || route.phone || route.lure {
+        return MouseRoute::Direct;
+    }
+    let focus = view.map(|v| v.focus).unwrap_or_default();
+    let held = camera.control == CameraControl::Interactive && crate::keyboard_events::aim_key_held();
+    focus.route(camera.control, held)
+}
+
 pub fn lock_on_now() -> bool {
-    title_steers() && STEERING.lock().unwrap_or_else(|e| e.into_inner()).key_hold
+    mouse_route() == MouseRoute::LockOn
 }
 
-/// INPUT_REVEAL_HUD held, as the title has it: Windows' key state did not show Alt held under Wine.
-fn reveal_key_held() -> bool {
-    crate::keyboard_events::reveal_hud_held()
+const OTHER_CAMERA_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+const OTHER_CAMERA_FULL: f64 = 150.0;
+const OTHER_CAMERA_DEAD_ZONE: f64 = 0.25;
+
+fn window_stick(motion: &mut Vec<(std::time::Instant, f64, f64)>, dx: f64, dy: f64, now: std::time::Instant) -> (f32, f32) {
+    motion.retain(|&(at, ..)| now.duration_since(at) < OTHER_CAMERA_WINDOW);
+    if dx != 0.0 || dy != 0.0 {
+        motion.push((now, dx, dy));
+    }
+    let (sx, sy) = motion.iter().fold((0.0, 0.0), |(x, y), &(_, dx, dy)| (x + dx, y + dy));
+    stick_of(sx, sy)
 }
 
-static ALT_FEED: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+fn stick_of(sx: f64, sy: f64) -> (f32, f32) {
+    let r = sx.hypot(sy);
+    if r == 0.0 {
+        return (0.0, 0.0);
+    }
+    let push = OTHER_CAMERA_DEAD_ZONE + (1.0 - OTHER_CAMERA_DEAD_ZONE) * (r / OTHER_CAMERA_FULL).min(1.0);
+    ((sx / r * push) as f32, (-sy / r * push) as f32)
+}
+
 static ALT_FED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 const ALT_FEED_COUNTS: f64 = 40.0;
 
 pub fn alt_view_stick(flick: &mut Flick, enabled: bool) -> Option<(f32, f32)> {
-    let (dx, dy) = std::mem::take(&mut *ALT_FEED.lock().unwrap_or_else(|e| e.into_inner()));
-    view_stick(flick, enabled, dx, dy)
+    let route = if enabled { mouse_route() } else { MouseRoute::Direct };
+    let (dx, dy) = {
+        let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        motion.select(route);
+        std::mem::take(&mut motion.stick)
+    };
+    view_stick(flick, route, dx, dy)
 }
 
-fn view_stick(flick: &mut Flick, enabled: bool, dx: f64, dy: f64) -> Option<(f32, f32)> {
-    let alt = enabled && in_alt_view();
-    if enabled && !alt {
-        // Weapon aim can briefly take the camera during the same held lock-on.
-        if !title_steers() {
-            return None;
-        }
-        let t = crate::mouse_tune::current();
-        let hold = std::time::Duration::from_secs_f32(t.lockon_flick_ms.max(16.0) / 1000.0);
-        return lock_on_flick(flick, dx, dy, std::time::Instant::now(), hold, f64::from(t.lockon_flick_counts));
+fn view_stick(flick: &mut Flick, route: MouseRoute, dx: f64, dy: f64) -> Option<(f32, f32)> {
+    if flick.route != route {
+        *flick = Flick { route, ..Flick::default() };
     }
-    // Another view owns the stick. Neither a partial motion nor a held push belongs to the next target.
-    *flick = Flick::default();
-    if !alt || (dx == 0.0 && dy == 0.0) {
-        return None;
+    match route {
+        MouseRoute::Direct => return None,
+        MouseRoute::Framed => {
+            let dy = if dy != 0.0 {
+                let tune = crate::mouse_tune::current();
+                let scale = f64::from(tune.turn_y_ratio);
+                dy * if tune.turn_invert_y { -scale } else { scale }
+            } else {
+                dy
+            };
+            let stick = window_stick(&mut flick.camera, dx, dy, std::time::Instant::now());
+            return (stick != (0.0, 0.0)).then_some(stick);
+        }
+        MouseRoute::LockOn => {
+            let t = crate::mouse_tune::current();
+            let hold = std::time::Duration::from_secs_f32(t.lockon_flick_ms.max(16.0) / 1000.0);
+            return lock_on_flick(flick, dx, dy, std::time::Instant::now(), hold, f64::from(t.lockon_flick_counts));
+        }
+        MouseRoute::Radar if dx == 0.0 && dy == 0.0 => return None,
+        MouseRoute::Radar => {}
     }
     let (x, y) = (dx / ALT_FEED_COUNTS, -dy / ALT_FEED_COUNTS);
     let r = x.hypot(y).max(1.0);
@@ -711,6 +744,8 @@ fn view_stick(flick: &mut Flick, enabled: bool, dx: f64, dy: f64) -> Option<(f32
 
 #[derive(Default)]
 pub struct Flick {
+    route: MouseRoute,
+    camera: Vec<(std::time::Instant, f64, f64)>,
     sum: (f64, f64),
     last_motion: Option<std::time::Instant>,
     push: Option<((f32, f32), std::time::Instant)>,
@@ -780,19 +815,40 @@ fn alt_feeding() -> bool {
 
 #[derive(Clone, Copy)]
 struct LookAt {
+    focus: Focus,
     state: usize,
     camera: usize,
+    frame: Option<u32>,
     at: std::time::Instant,
 }
 
-static LOOK_AT: Mutex<Option<LookAt>> = Mutex::new(None);
-
-fn recent_view() -> Option<LookAt> {
-    LOOK_AT.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .filter(|view| view.at.elapsed() < std::time::Duration::from_millis(200))
+#[derive(Clone, Copy)]
+struct Camera {
+    control: CameraControl,
+    frame: Option<u32>,
+    view: Option<LookAt>,
 }
 
+impl Camera {
+    fn view(self) -> Option<LookAt> {
+        self.view.filter(|v| v.state != 0 && match (self.frame, v.frame) {
+            (Some(frame), Some(at)) => frame.wrapping_sub(at) <= 1,
+            _ => v.at.elapsed() < std::time::Duration::from_millis(200),
+        })
+    }
+}
+
+static CAMERA: Mutex<Camera> = Mutex::new(Camera {
+    control: CameraControl::Player,
+    frame: None,
+    view: None,
+});
+
+fn recent_view() -> Option<LookAt> {
+    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).view()
+}
+
+const LOOK_AT_TARGET_COUNT: usize = 0x204;
 static LOOK_AT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// The look-at's update and its first 19 bytes (three pushes, `sub rsp, 0x50`, two `vmovaps` to
 /// the stack: position independent).
@@ -806,27 +862,36 @@ type LookAtUpdate = unsafe extern "win64" fn(usize);
 unsafe extern "win64" fn look_at_update(this: usize) {
     // SAFETY: the trampoline runs the displaced head and goes on in the title's update.
     unsafe {
-        let view = LookAt {
-            state: std::ptr::read_volatile((this + 0x20) as *const usize),
-            camera: std::ptr::read_volatile((this + 0x28) as *const usize),
-            at: std::time::Instant::now(),
-        };
-        *LOOK_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        let state = std::ptr::read_volatile((this + 0x20) as *const usize);
+        let camera = std::ptr::read_volatile((this + 0x28) as *const usize);
+        let active = std::ptr::read_volatile((this + LOOK_AT_TARGET_COUNT) as *const u32) != 0;
+        let weapon = active && weapon_aim();
+        {
+            let mut current = CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+            let prior = current
+                .view()
+                .filter(|v| v.state == state && v.camera == camera)
+                .map(|v| v.focus)
+                .unwrap_or_default();
+            let focus = if current.control == CameraControl::Scripted {
+                Focus::Free
+            } else {
+                prior.update(active, weapon)
+            };
+            current.view = Some(LookAt {
+                state,
+                camera,
+                focus,
+                frame: current.frame,
+                at: std::time::Instant::now(),
+            });
+        }
         std::mem::transmute::<usize, LookAtUpdate>(LOOK_AT_ORIGINAL.load(Ordering::Relaxed))(this)
     };
 }
 
 static MOVED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// `0x145720c90(S, &[yaw, pitch])` sets a look state's yaw and pitch outright. Its four callers
-/// (Series 1.0.2.1), reached through virtual tables: the look-at (title +0x975e60: a lock-on, an
-/// object held to look at, the Alt view's icons, a scripted view such as the boat's plane), the
-/// aim's look-at (+0xed4c80, the same code for another component: it sets while a weapon aims and
-/// for up to 3 s after), and two that copy an orientation into an owner's look
-/// state (owner + 0x1250), not seen setting yet. A set of the look state the mouse turns hands the
-/// camera to the title ([`title_steers`]), except the aim's: with a weapon the mouse is the aim.
-/// Where the mouse keeps the camera (a weapon's aim and its look-at, the Alt view) the set is
-/// skipped while the mouse has moved within [`LOOK_AT_HOLD`].
 const SET_CALLS: [(usize, &str); 4] = [
     (0x097_5fd6, "look-at"),
     (0x073_cb00, "0x14073ca90"),
@@ -844,23 +909,19 @@ type SetFrom = unsafe extern "win64" fn(usize, usize, u32);
 /// `site` is the caller's index in [`SET_CALLS`], put in r8 by its thunk.
 unsafe extern "win64" fn look_at_set(look_state: usize, angles: usize, site: u32) {
     let site = site as usize % SET_CALLS.len();
-    let now = std::time::Instant::now();
-    let ours = mouse_look_state() == Some(look_state);
-    let aim = site == AIM_LOOK_AT;
-    let weapon = weapon_aim();
-    let mut weapon_run = false;
-    if ours && !aim {
-        let mut steering = STEERING.lock().unwrap_or_else(|e| e.into_inner());
-        steering.set(now, crate::keyboard_events::aim_key_held(), weapon);
-        weapon_run = steering.weapon(now);
-        drop(steering);
-        *LAST_SET.lock().unwrap_or_else(|e| e.into_inner()) = Some((site, now));
-    }
+    let camera = *CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    let view = camera.view();
+    let ours = view.map(|v| v.state).or_else(player_look_state) == Some(look_state);
+    let weapon_run = view.is_some_and(|v| v.focus == Focus::Weapon);
     let moved = MOVED_AT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|at| at.elapsed() < LOOK_AT_HOLD);
-    let skip = ours && moved && (aim || weapon || weapon_run || in_alt_view());
+    let skip = ours
+        && moved
+        && (radar_view(view)
+            || (camera.control != CameraControl::Scripted
+                && (site == AIM_LOOK_AT || weapon_run || weapon_aim())));
     if cfg!(feature = "diagnostics") {
         count_set(site, ours, skip);
     }
@@ -910,6 +971,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn another_cameras_stick_follows_the_mouse_past_the_dead_zone_and_lets_go() {
+        let near = |a: (f32, f32), b: (f64, f64)| (f64::from(a.0) - b.0).abs() < 1e-4 && (f64::from(a.1) - b.1).abs() < 1e-4;
+        for (sx, sy, want) in [
+            (0.0, 0.0, (0.0, 0.0)),
+            // A slow move still clears the dead zone; mouse down is the stick's negative y.
+            (1.0, 0.0, (0.25 + 0.75 / 150.0, 0.0)),
+            (0.0, 75.0, (0.0, -(0.25 + 0.75 * 0.5))),
+            // Faster than the full push: all the way, no further.
+            (600.0, 0.0, (1.0, 0.0)),
+        ] {
+            assert!(near(stick_of(sx, sy), want), "({sx}, {sy}) -> {:?}, want {want:?}", stick_of(sx, sy));
+        }
+        let mut motion = Vec::new();
+        let t0 = std::time::Instant::now();
+        assert!(window_stick(&mut motion, 30.0, 0.0, t0).0 > 0.0, "pushed while the mouse moves");
+        assert!(window_stick(&mut motion, 0.0, 0.0, t0 + std::time::Duration::from_millis(50)).0 > 0.0, "held between bursts");
+        assert_eq!(window_stick(&mut motion, 0.0, 0.0, t0 + OTHER_CAMERA_WINDOW), (0.0, 0.0), "let go once the mouse stops");
+    }
+
+    #[test]
     fn a_continuous_sweep_keeps_pushing_until_the_mouse_stops() {
         use std::time::{Duration, Instant};
         let start = Instant::now();
@@ -946,7 +1027,7 @@ mod tests {
     fn a_flick_needs_fresh_motion_and_leaves_the_stick_free_during_rest() {
         use std::time::{Duration, Instant};
         let start = Instant::now();
-        let mut flick = Flick::default();
+        let mut flick = Flick { route: MouseRoute::LockOn, ..Flick::default() };
         let step = |f: &mut Flick, ms, dx| {
             lock_on_flick(f, dx, 0.0, start + Duration::from_millis(ms), Duration::from_millis(120), 50.0)
         };
@@ -961,7 +1042,7 @@ mod tests {
         ] {
             assert_eq!(step(&mut flick, ms, dx), want, "at {ms} ms");
         }
-        assert_eq!(view_stick(&mut flick, false, 50.0, 0.0), None);
+        assert_eq!(view_stick(&mut flick, MouseRoute::Direct, 50.0, 0.0), None);
         assert_eq!(step(&mut flick, 362, 0.0), None, "no push on re-entry");
         assert_eq!(step(&mut flick, 363, 50.0), right, "no old rest period either");
     }
@@ -983,28 +1064,23 @@ mod tests {
     }
 
     #[test]
-    fn the_title_keeps_the_camera_while_its_sets_come_or_the_aim_key_held_at_a_set_stays_down() {
-        let t0 = std::time::Instant::now();
-        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+    fn the_camera_follows_live_focus_until_the_title_releases_it() {
+        use CameraControl::{Interactive, Player, Scripted};
 
-        let mut scripted = Steering::new();
-        assert!(!scripted.steers(at(0), false), "no set yet: the mouse has the camera");
-        scripted.set(at(0), false, false);
-        scripted.set(at(300), false, false);
-        assert!(scripted.steers(at(700), false), "sets in bursts keep it");
-        assert!(!scripted.steers(at(300) + STEER_GAP, false), "no set for the gap: back to the mouse");
+        let mut focus = Focus::Free;
+        assert_eq!(focus.route(Interactive, true), MouseRoute::Direct);
+        assert_eq!(focus.route(Scripted, false), MouseRoute::Framed);
+        focus = focus.update(true, false);
+        assert_eq!(focus.route(Player, false), MouseRoute::Framed);
+        assert_eq!(focus.route(Interactive, true), MouseRoute::LockOn);
+        assert_eq!(focus.route(Scripted, true), MouseRoute::Framed);
+        assert_eq!(focus.route(Interactive, false), MouseRoute::Framed);
+        focus = focus.update(false, false);
+        assert_eq!(focus.route(Interactive, true), MouseRoute::Direct);
 
-        let mut lock_on = Steering::new();
-        lock_on.set(at(0), true, false);
-        assert!(lock_on.steers(at(5_000), true), "a lock-on lasts while its key is held, sets or not");
-        assert!(!lock_on.steers(at(5_001), false), "let go: the mouse has it again");
-        assert!(!lock_on.steers(at(5_002), true), "pressed again with no set: not a lock-on");
-
-        let mut aim = Steering::new();
-        aim.set(at(0), true, true);
-        aim.set(at(200), false, false);
-        assert!(!aim.steers(at(250), false), "sets that began in a weapon's aim stay the mouse's");
-        aim.set(at(200) + STEER_GAP, false, false);
-        assert!(aim.steers(at(200) + STEER_GAP, false), "after a gap, a new run is the title's");
+        focus = focus.update(true, true).update(true, false);
+        assert_eq!(focus.route(Interactive, true), MouseRoute::Direct);
+        focus = focus.update(false, false).update(true, false);
+        assert_eq!(focus.route(Player, false), MouseRoute::Framed);
     }
 }

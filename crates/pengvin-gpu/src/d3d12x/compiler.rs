@@ -657,7 +657,12 @@ pub(crate) fn acquire_heavy_permit(words: usize) -> Option<ScopedHeavyPermit> {
 }
 
 fn heavy_permit_of(sem: &HeavySemaphore, words: usize) -> HeavyPermit<'_> {
-    sem.acquire_as(sem.charge(words), !in_heavy_job())
+    let charge = if is_full_width() || sem.charges() {
+        sem.charge(words)
+    } else {
+        HeavyCharge::of_policy(super::backend::compile_policy()).of(words)
+    };
+    sem.acquire_as(charge, !in_heavy_job())
 }
 
 impl HeavySemaphore {
@@ -769,14 +774,19 @@ impl HeavySemaphore {
             ticket: None,
             notify: true,
         };
-        let by_rss = loop {
-            let (room, by_rss) = self.room(*held);
-            let first = !by_rss || {
+        let by_memory = loop {
+            let (mut room, by_rss) = self.room(*held);
+            let by_memory = by_rss || charge != 0;
+            let first = !by_memory || {
                 let line = self.line();
                 place.ticket.map_or(line.is_empty(), |t| line.front() == Some(&t))
             };
+            if first && !by_rss && held.bytes != 0 && room == HeavyRoom::Any {
+                let free = pengvin_linux::mem::available() as u64;
+                room = HeavyRoom::Bytes(free.saturating_sub(GIB).saturating_sub(held.bytes));
+            }
             if first && room.fits(charge) {
-                break by_rss;
+                break by_memory;
             }
             if place.ticket.is_none() {
                 place.ticket = Some(held.next_ticket);
@@ -786,7 +796,7 @@ impl HeavySemaphore {
                 self.changed();
             }
             let _wait = pengvin_core::measurement::instruments::sum_ns("shader.permit_wait_ns");
-            held = if by_rss {
+            held = if by_memory {
                 let waited = self.released.wait_timeout(held, HEAVY_RSS_RECHECK);
                 waited.unwrap_or_else(|e| e.into_inner()).0
             } else {
@@ -794,7 +804,7 @@ impl HeavySemaphore {
             };
         };
         // By the RSS the next in line may fit too; a fixed count wakes one per release.
-        place.notify = by_rss;
+        place.notify = by_memory;
         drop(place);
         self.take(&mut held, charge, outside)
     }
@@ -930,7 +940,11 @@ impl Drop for HeavyPermit<'_> {
             }
             drop(by_rss);
             if !has_by_rss {
-                self.sem.released.notify_one();
+                if self.charge == 0 {
+                    self.sem.released.notify_one();
+                } else {
+                    self.sem.released.notify_all();
+                }
             }
             (has_by_rss, held.count == 0)
         };

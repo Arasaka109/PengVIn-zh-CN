@@ -33,6 +33,7 @@ enum Part {
     Group { group: usize, order: u32 },
     Advanced { order: u32 },
     Mods,
+    Saves,
 }
 
 enum Row {
@@ -204,6 +205,7 @@ static TABS: &[Tab] = &[
     },
     Tab { id: TAB_INPUT_ID, title: H_TAB_INPUT, when: When::Always, parts: &[Part::Layout("Input")] },
     Tab { id: TAB_OVERLAYS_ID, title: H_TAB_OVERLAYS, when: When::Always, parts: &[Part::Layout("Overlays")] },
+    Tab { id: save_names::TAB_ID, title: save_names::H_TAB, when: When::Always, parts: &[Part::Saves] },
     Tab { id: TAB_MODS_ID, title: H_TAB_MODS, when: When::Mods, parts: &[Part::Mods] },
     Tab {
         id: TAB_ADVANCED_ID,
@@ -532,6 +534,31 @@ pub(super) unsafe fn fill(base: usize, items: usize, tab: u32) {
                 }
             }
             Part::Mods => unsafe { super::mods::fill(base, items) },
+            Part::Saves => unsafe { fill_saves(base, items) },
+        }
+    }
+}
+
+/// The Saves tab: the playthrough and what to do with it, then Save Game and the playthrough's saves.
+unsafe fn fill_saves(base: usize, items: usize) {
+    let rows = save_names::rows();
+    let last = rows.playthroughs.max(1) as i32 - 1;
+    unsafe {
+        let pick = open_section(base, items, save_names::H_SEC_PLAYTHROUGH, 100);
+        let stuck = (last == 0).then_some(save_names::H_PICK_DESC);
+        push_item_to_section(base, pick, int_item(save_names::H_PICK, save_names::H_PICK_DESC, Source::Playthrough, [rows.shown, 0, last, 1], stuck));
+        push_item_to_section(base, pick, action_item(save_names::H_NEW, save_names::H_NEW_DESC, save_names::ACT_NEW, None));
+        push_item_to_section(base, pick, action_item(save_names::H_RENAME, save_names::H_RENAME_DESC, save_names::ACT_RENAME, None));
+        if rows.startable {
+            push_item_to_section(base, pick, action_item(save_names::H_START, save_names::H_START_DESC, save_names::ACT_START, None));
+        }
+        let saves = open_section(base, items, save_names::H_SEC_SAVES, 90);
+        push_item_to_section(base, saves, action_item(save_names::H_SAVE_GAME, save_names::H_SAVE_GAME_DESC, save_names::ACT_SAVE_GAME, None));
+        if rows.saves.is_empty() {
+            push_item_to_section(base, saves, action_item(save_names::H_EMPTY, save_names::H_EMPTY_DESC, 0, Some(save_names::H_EMPTY_DESC)));
+        }
+        for (title, desc, action) in rows.saves {
+            push_item_to_section(base, saves, action_item(title, desc, action, None));
         }
     }
 }
@@ -921,7 +948,7 @@ mod tests {
     #[test]
     fn the_tabs_are_the_launchers_groups_and_diagnostics_only_when_asked_for() {
         let ids = |diagnostics, mods| menu_tabs(diagnostics, mods).map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(ids(false, false), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID]);
-        assert_eq!(ids(true, true), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, TAB_MODS_ID, TAB_ADVANCED_ID]);
+        assert_eq!(ids(false, false), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, save_names::TAB_ID]);
+        assert_eq!(ids(true, true), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, save_names::TAB_ID, TAB_MODS_ID, TAB_ADVANCED_ID]);
     }
 }

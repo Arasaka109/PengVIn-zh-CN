@@ -32,6 +32,7 @@ mod run;
 mod settings;
 mod setup;
 mod shaders;
+mod shared_memory;
 mod slot2;
 #[cfg(feature = "launcher")]
 mod space;
@@ -159,6 +160,9 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     #[command(hide = true)]
     #[cfg(feature = "launcher")]
     Ask(gui::ask::Args),
+    #[command(hide = true)]
+    #[cfg(feature = "launcher")]
+    PickSave(gui::pick::Args),
     #[command(hide = true)]
     #[cfg(feature = "launcher")]
     ShadersProgress,
@@ -330,6 +334,8 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Gui(args) => return Ok(gui::run(args)),
         #[cfg(feature = "launcher")]
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
+        #[cfg(feature = "launcher")]
+        Command::PickSave(args) => return Ok(gui::pick::run(&args)),
         #[cfg(feature = "launcher")]
         Command::ShadersProgress => return Ok(gui::shaders::window()),
         #[cfg(feature = "launcher")]

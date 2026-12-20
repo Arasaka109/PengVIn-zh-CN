@@ -404,7 +404,8 @@ impl Mesa {
         let mut meson = self.module(MESON);
         pkg.apply(&mut meson);
         if ours {
-            meson.arg("configure").arg(&self.build);
+            let paths = serde_json::to_string(&pkg.paths()).map_err(|err| failed(err.to_string()))?;
+            meson.arg("configure").arg(&self.build).arg("--clearcache").arg(format!("-Dpkg_config_path={paths}"));
         } else {
             if self.build.exists() {
                 std::fs::remove_dir_all(&self.build).at(self.build.display())?;

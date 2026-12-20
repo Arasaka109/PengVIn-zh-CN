@@ -429,6 +429,18 @@ impl Drop for Pending {
     }
 }
 
+fn async_reprojection_loaded() -> bool {
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, _: *mut c_void) -> libc::c_int {
+        let name = unsafe { (*info).dlpi_name };
+        if name.is_null() {
+            return 0;
+        }
+        let path = unsafe { CStr::from_ptr(name) }.to_bytes();
+        i32::from(path.rsplit(|&b| b == b'/').next() == Some(b"libasync_reproj_layer.so"))
+    }
+    unsafe { libc::dl_iterate_phdr(Some(visit), std::ptr::null_mut()) != 0 }
+}
+
 struct Physical {
     device: VkPhysicalDevice,
     props: VkPhysicalDeviceProperties,
@@ -691,8 +703,13 @@ impl VkContext {
         };
         let mut instance: VkInstance = 0;
         let mut res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
-        if res != VK_SUCCESS && dlssg_layer.is_some() {
-            super::dlssg::nv_unavailable(&format!("vkCreateInstance with nvxrt failed ({res})"));
+        if dlssg_layer.is_some() && (res != VK_SUCCESS || async_reprojection_loaded()) {
+            if res == VK_SUCCESS {
+                drop(instance_fns(&lib, instance)?);
+                super::dlssg::nv_unavailable("the asynchronous reprojection layer cannot present through nvxrt");
+            } else {
+                super::dlssg::nv_unavailable(&format!("vkCreateInstance with nvxrt failed ({res})"));
+            }
             inst_info.enabledLayerCount = 0;
             inst_info.ppEnabledLayerNames = std::ptr::null();
             instance = 0;
@@ -1996,21 +2013,14 @@ impl VkContext {
     ) -> Option<u32> {
         let count = self.memory_properties.memoryTypeCount as usize;
         let types = &self.memory_properties.memoryTypes[..count.min(32)];
-        let want = required | preferred;
-        if let Some(idx) = types
-            .iter()
-            .enumerate()
-            .position(|(i, mt)| (type_bits & (1u32 << i)) != 0 && (mt.propertyFlags & want) == want)
-        {
-            return Some(idx as u32);
-        }
-        types
-            .iter()
-            .enumerate()
-            .position(|(i, mt)| {
-                (type_bits & (1u32 << i)) != 0 && (mt.propertyFlags & required) == required
+        let select = |want| {
+            types.iter().enumerate().position(|(i, mt)| {
+                type_bits & (1 << i) != 0
+                    && mt.propertyFlags & want == want
+                    && super::host::ordinary_memory(mt.propertyFlags & !required)
             })
-            .map(|i| i as u32)
+        };
+        select(required | preferred).or_else(|| select(required)).map(|i| i as u32)
     }
 
     #[track_caller]

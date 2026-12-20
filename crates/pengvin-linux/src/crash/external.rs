@@ -36,6 +36,7 @@ pub enum Stage {
     Exiting = 3,
     SavePending = 4,
     RelaunchFailed = 5,
+    Interrupted = 6,
 }
 
 impl Stage {
@@ -46,6 +47,7 @@ impl Stage {
             3 => Self::Exiting,
             4 => Self::SavePending,
             5 => Self::RelaunchFailed,
+            6 => Self::Interrupted,
             _ => Self::Starting,
         }
     }

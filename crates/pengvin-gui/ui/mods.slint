@@ -1,5 +1,5 @@
 import { TextField, Ink, Motion, Theme, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Segmented, Pill, PillVariant, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
-import { ListView, ScrollView } from "kit.slint";
+import { ListView, ScrollView, Modal, MonoText } from "kit.slint";
 
 // Kerosene's own settings.ini, for its row: the choices and what each is now.
 export struct KeroseneSettings {
@@ -112,6 +112,8 @@ export global Mods {
     in property <bool> own-folder;
     // The config names the folder, rather than the default one.
     in property <bool> in-profile;
+    // The config could not be read, so no folder is known.
+    in property <bool> unread;
     in property <string> problem;
     in property <bool> busy;
     in property <bool> assets-busy;
@@ -152,6 +154,11 @@ export global Mods {
     callback choose-folder();
     callback browse(string);
     callback download-assets(string);
+    // Stop using folder asks first, unless the list would stay as it is: whether it is asking, and what the list
+    // shows once it is answered.
+    in-out property <bool> drop-open;
+    in property <string> drop-detail;
+    callback ask-drop-folder();
     callback drop-folder();
     callback launch(bool);
     // Kerosene's pad buttons, and its settings for the row with this file.
@@ -305,7 +312,7 @@ component Library inherits Card {
         HorizontalLayout { padding-top: Ink.space-1; spacing: Ink.space-1; alignment: start;
             Action { kind: ActionKind.quiet; icon: "folder"; label: Mods.in-profile ? "Change folder" : "Choose folder"; enabled: root.editable;
                 activate => { Mods.choose-folder(); } }
-            if Mods.own-folder: Action { kind: ActionKind.quiet; label: "Stop using folder"; enabled: root.editable; activate => { Mods.drop-folder(); } }
+            if Mods.own-folder: Action { kind: ActionKind.quiet; label: "Stop using folder"; enabled: root.editable; activate => { Mods.drop-open = true; Mods.ask-drop-folder(); } }
             Action { kind: ActionKind.quiet; icon: "terminal"; label: "Run logs"; activate => { root.logs(); } }
         }
     }
@@ -1100,12 +1107,26 @@ export component ModsPage inherits Rectangle {
                 Detail { vertical-stretch: 1; editable: root.editable; }
             }
             if Mods.items.length == 0: Card { horizontal-stretch: 1;
+                // Why nothing is listed, most specific first.
+                property <string> why: Mods.query != "" ? "search" : Mods.unread ? "config" : !root.listed ? "unset" : Mods.busy ? "reading" : "folder";
                 VerticalLayout { alignment: center; spacing: 14px; padding: 32px;
-                    PageTitle { text: Mods.query != "" ? "No matching mods" : "Check your settings"; horizontal-alignment: center; }
-                    BodyText { text: Mods.query != "" ? "Try a different name or author." : "Fix the config file to manage mods."; color: Ink.muted; horizontal-alignment: center; }
+                    PageTitle {
+                        text: why == "search" ? "No matching mods" : why == "config" ? "Check your settings" : why == "unset" ? "No mods folder"
+                            : why == "reading" ? "Reading mods…" : Mods.problem != "" ? "Can't read this folder" : "No mods in this folder";
+                        horizontal-alignment: center;
+                    }
+                    if why != "reading": BodyText {
+                        text: why == "search" ? "Try a different name or author." : why == "config" ? "Fix the config file to manage mods."
+                            : "Choose the folder your mods are in.";
+                        color: Ink.muted; horizontal-alignment: center;
+                    }
                     HorizontalLayout { alignment: center;
-                        if Mods.query != "": Action { label: "Clear search"; activate => { Mods.query = ""; Mods.filter(); } }
-                        if Mods.query == "": Action { label: "Review settings"; icon: "sliders"; activate => { root.setup(); } }
+                        if why == "search": Action { label: "Clear search"; activate => { Mods.query = ""; Mods.filter(); } }
+                        if why == "config": Action { label: "Review settings"; icon: "sliders"; activate => { root.setup(); } }
+                        if why == "unset" || why == "folder": Action {
+                            label: Mods.in-profile ? "Change folder" : "Choose folder"; icon: "folder"; enabled: root.editable;
+                            activate => { Mods.choose-folder(); }
+                        }
                     }
                 }
             }
@@ -1175,4 +1196,53 @@ export component ModsPage inherits Rectangle {
         }
     }
     if Mods.zoomed >= 0 && Mods.zoomed < Mods.gallery.length: PictureView {}
+}
+
+// Stop using folder, before the list leaves the folder: the mods in it stay there.
+export component DropFolderModal inherits Modal {
+    // B on a controller, wherever the focus went: Nav's count, which this file cannot import.
+    in property <int> cancel;
+    changed cancel => { Mods.drop-open = false; }
+    FocusScope {
+        width: parent.width; height: parent.height;
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                Mods.drop-open = false;
+                return accept;
+            }
+            reject
+        }
+        TouchArea { clicked => { Mods.drop-open = false; } }
+        Rectangle {
+            width: round(min(parent.width - 96px, 520px) / 1px) * 1px;
+            height: round(min(parent.height - 96px, body.preferred-height) / 1px) * 1px;
+            x: round((parent.width - self.width) / 2 / 1px) * 1px;
+            y: round((parent.height - self.height) / 2 / 1px) * 1px;
+            background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+            border-radius: Ink.card-radius + 2px;
+            drop-shadow-blur: 40px;
+            drop-shadow-offset-y: 14px;
+            drop-shadow-color: #000000b0;
+            TouchArea {}
+            body := VerticalLayout {
+                padding: Ink.space-5; spacing: Ink.space-4;
+                Text { text: "Stop using this folder?"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; wrap: word-wrap; }
+                Rectangle {
+                    border-radius: Ink.control-radius;
+                    background: Ink.well;
+                    height: folder.preferred-height + Ink.space-2 * 2;
+                    folder := MonoText { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; text: Mods.folder; overflow: elide; vertical-alignment: center; }
+                }
+                BodyText { text: Mods.drop-detail; }
+                HorizontalLayout {
+                    spacing: Ink.space-2; alignment: end;
+                    Action { label: "Cancel"; kind: ActionKind.secondary; activate => { Mods.drop-open = false; } }
+                    Action { label: "Stop using it"; kind: ActionKind.primary; activate => { Mods.drop-open = false; Mods.drop-folder(); } }
+                }
+            }
+        }
+    }
 }

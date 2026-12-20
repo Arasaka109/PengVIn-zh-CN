@@ -1,10 +1,13 @@
 use crate::gfx10::{Instruction, NULL, Operand};
 
-use super::SpirvError;
 use super::buffer_modes::KnownModes;
 use super::lower::{CachedSBufferVSharp, LoweringCtx, SaluBoolKind, SaluMask, classify_salu_bool};
 use super::ops::*;
 use super::valu::{int_compare, shift_op, unsupported};
+use super::{Addresses, HostGfx, SpirvError};
+
+const TITLE_START: u64 = 4 << 20;
+const TITLE_END: u64 = 1 << 37;
 
 impl<'a> LoweringCtx<'a> {
     pub(crate) fn lower_salu(
@@ -1223,7 +1226,7 @@ impl<'a> LoweringCtx<'a> {
             let vals: Vec<u32> = (0..dwords).map(|k| self.read_sgpr(dst_code.saturating_add(k))).collect();
             self.store_words(addr_base, &vals);
         } else {
-            let mut words = self.load_words(addr_base, usize::from(dwords), true);
+            let mut words = self.direct_scalar_words(addr_base, usize::from(dwords));
             self.loaded_tsharps(inst.offset, dst_code, &mut words);
             for (k, val) in words.iter().copied().enumerate() {
                 let reg = dst_code.saturating_add(k as u8);
@@ -1235,6 +1238,30 @@ impl<'a> LoweringCtx<'a> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn direct_scalar_words(&mut self, address: u32, count: usize) -> Vec<u32> {
+        if self.opts.target.gfx != HostGfx::Gfx12
+            || self.opts.target.addresses != Addresses::Identity
+            || self.harness.is_some()
+            || !self.title_space()
+        {
+            return self.load_words(address, count, true);
+        }
+        let u32_ty = self.b.ty_u32();
+        let u64_ty = self.b.ty_u64();
+        let bool_ty = self.b.ty_bool();
+        let start = self.b.const_u64(TITLE_START);
+        let last = self.b.const_u64(TITLE_END - TITLE_START - 4 * count as u64);
+        let relative = self.b.emit_res(OP_I_SUB, u64_ty, &[address, start]);
+        let inside = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[relative, last]);
+        let at = self.b.select(u64_ty, inside, address, start);
+        let mut words = self.load_words(at, count, true);
+        let zero = self.b.const_u32(0);
+        for word in &mut words {
+            *word = self.b.select(u32_ty, inside, *word, zero);
+        }
+        words
     }
 
     fn write_loaded(&mut self, site: usize, dst: u8, mut words: Vec<u32>) {
@@ -1285,8 +1312,6 @@ impl<'a> LoweringCtx<'a> {
         if self.harness.is_some() {
             return records;
         }
-        const START: u64 = 4 << 20;
-        const END: u64 = 1 << 37;
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let shift = self.b.const_u32(16);
@@ -1295,8 +1320,8 @@ impl<'a> LoweringCtx<'a> {
             .emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[w0, shift]);
         let hi = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[w1, shift]);
         let page = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi]);
-        let first = self.b.const_u32((START >> 16) as u32);
-        let count = self.b.const_u32(((END - START) >> 16) as u32);
+        let first = self.b.const_u32((TITLE_START >> 16) as u32);
+        let count = self.b.const_u32(((TITLE_END - TITLE_START) >> 16) as u32);
         let relative = self.b.emit_res(OP_I_SUB, u32_ty, &[page, first]);
         let inside = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[relative, count]);
         let zero = self.b.const_u32(0);

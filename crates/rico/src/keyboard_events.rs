@@ -1251,42 +1251,59 @@ fn drawn_prompts() -> Option<impl Iterator<Item = DrawnPrompt>> {
     )
 }
 
+const CONTEXT_TRIGGERS: [(u32, u32); 2] = [
+    (joaat("INPUT_CONTEXT_LT"), 0x3009),
+    (joaat("INPUT_CONTEXT_RT"), 0x300c),
+];
+
+fn context_triggers_active() -> bool {
+    CONTEXT_TRIGGERS.into_iter().all(|(id, _)| active(id))
+        && !active(joaat("INPUT_AIM")) && !active(joaat("INPUT_ATTACK"))
+}
+
 fn paired_triggers() -> Option<[(u32, u32); 2]> {
-    const LT: u32 = joaat("INPUT_CONTEXT_LT");
-    const RT: u32 = joaat("INPUT_CONTEXT_RT");
     if pad_first() {
         return None;
     }
-    let mut left = None;
-    let mut right = None;
-    for (key, action) in recent_actions() {
-        match action {
-            LT => left = Some(key),
-            RT => right = Some(key),
-            _ => (),
+    let mut keys = [None; 2];
+    for (cap, picture) in recent_pictures() {
+        let prompt = picture_prompt(picture);
+        for (i, (id, source)) in CONTEXT_TRIGGERS.into_iter().enumerate() {
+            let matches = match prompt {
+                Some(p) => p.action == Some(id) || p.source == Some(source),
+                None => home_key(&profile().homes, source, true)
+                    .and_then(crate::prompts::key_cap_for_vk) == Some(cap as i32),
+            };
+            if matches {
+                keys[i] = Some((cap, id));
+            }
         }
     }
-    let keys = [(left?, LT), (right?, RT)];
-    (active(LT) && active(RT) && !active(joaat("INPUT_AIM")) && !active(joaat("INPUT_ATTACK"))).then_some(keys)
+    let pair = [keys[0]?, keys[1]?];
+    (pair[0].0 != pair[1].0 && context_triggers_active()).then_some(pair)
 }
 
 /// The prompts on screen now, as the title has them: (the number shown, the action, usable). None
 /// when the table does not read as one (not made yet, another build).
 fn screen_prompts() -> Option<Vec<(u32, u32, bool)>> {
     let rows = drawn_prompts()?;
-    let mut pair = paired_triggers();
+    let mut missing = paired_triggers().map(|pair| pair.map(Some)).unwrap_or_default();
     let mut shown = Vec::new();
     for row in rows {
-        if pair.is_some_and(|keys| keys.iter().any(|&(cap, id)| row.picture == cap || row.action == id)) {
-            pair = None;
+        for side in &mut missing {
+            if let Some((cap, id)) = *side && (row.picture == cap || row.action == id) {
+                if !row.live || !row.usable || row.action != id {
+                    missing = [None; 2];
+                    break;
+                }
+                *side = None;
+            }
         }
         if row.live {
             shown.push((row.picture, row.action, row.usable));
         }
     }
-    if let Some(keys) = pair {
-        shown.extend(keys.map(|(picture, action)| (picture, action, true)));
-    }
+    shown.extend(missing.into_iter().flatten().map(|(picture, action)| (picture, action, true)));
     Some(shown)
 }
 
@@ -1344,12 +1361,15 @@ fn picture_prompt(picture: u32) -> Option<KeyPrompt> {
     Some(KeyPrompt { action, source, usable: true })
 }
 
-fn recent_actions() -> impl Iterator<Item = (u32, u32)> {
+fn recent_pictures() -> Vec<(u32, u32)> {
     let now = now_ms();
-    let shown: Vec<_> = lock(&SHOWN).iter()
+    lock(&SHOWN).iter()
         .filter(|k| now.saturating_sub(k.2) <= PROMPT_GONE_MS)
-        .map(|k| (k.0 as u32, k.1)).collect();
-    shown.into_iter().filter_map(|(key, picture)| Some((key, picture_prompt(picture)?.action?)))
+        .map(|k| (k.0 as u32, k.1)).collect()
+}
+
+fn recent_actions() -> impl Iterator<Item = (u32, u32)> {
+    recent_pictures().into_iter().filter_map(|(key, picture)| Some((key, picture_prompt(picture)?.action?)))
 }
 
 fn prompt_shown_for(id: u32) -> bool {
@@ -1393,6 +1413,48 @@ const MENU_ACTIONS: [u32; 12] = [
     joaat("INPUT_CURSOR_ACCEPT"),
     joaat("INPUT_FRONTEND_MAP_MOVE_LR"),
 ];
+/// The one menu action scripted trigger screens leave on; any other means a real menu is up.
+const CURSOR_ACCEPT_ACTION: u32 = joaat("INPUT_CURSOR_ACCEPT");
+const MINIGAME_TRIGGER_ACTIONS: [u32; 2] = [
+    joaat("INPUT_MINIGAME_LEFT_ACTION"),
+    joaat("INPUT_MINIGAME_RIGHT_ACTION"),
+];
+const TRIGGER_MINIGAME_ACTIONS: [u32; 4] = [
+    joaat("INPUT_SCRIPT_LT"),
+    joaat("INPUT_SCRIPT_RT"),
+    MINIGAME_TRIGGER_ACTIONS[0],
+    MINIGAME_TRIGGER_ACTIONS[1],
+];
+
+/// Whether both triggers hold a scripted trigger minigame's own action, with at least one explicit
+/// minigame trigger action active (excluding generic `INPUT_SCRIPT_LT/RT` scenes, menus, and
+/// combat).
+fn trigger_minigame_actions(active: [impl Iterator<Item = (u32, bool)>; 2]) -> bool {
+    let mut has_minigame = false;
+    for actions in active {
+        let mut trigger_match = false;
+        for (id, on) in actions {
+            if !on {
+                continue;
+            }
+            if MINIGAME_TRIGGER_ACTIONS.contains(&id) {
+                has_minigame = true;
+                trigger_match = true;
+            } else if TRIGGER_MINIGAME_ACTIONS.contains(&id) {
+                trigger_match = true;
+            }
+        }
+        if !trigger_match {
+            return false;
+        }
+    }
+    has_minigame
+}
+
+fn trigger_minigame_now() -> bool {
+    let active = |code| active_actions(code).map(|id| (id, true));
+    trigger_minigame_actions([active(0x3009), active(0x300c)])
+}
 const VEH_ACCEL_ACTION: u32 = 0x5b9f_d4e2;
 const RADIAL_SLOT_NEXT: u32 = 0xe71f_89b8; // INPUT_RADIAL_MENU_SLOT_NAV_NEXT
 const RADIAL_SLOT_PREV: u32 = 0x93d6_723f; // INPUT_RADIAL_MENU_SLOT_NAV_PREV
@@ -1415,11 +1477,8 @@ const VEH_RADIO_WHEEL: u32 = joaat("INPUT_VEH_RADIO_WHEEL");
 const HOTWIRE_ACTION: u32 = 0xf742_c141;
 /// What the gym screens (the leg press and its like) have on that play on foot has not: both
 /// script triggers, with the minigames' quit.
-const SCRIPT_TRIGGERS: [u32; 3] = [
-    joaat("INPUT_SCRIPT_LT"),
-    joaat("INPUT_SCRIPT_RT"),
-    joaat("INPUT_MINIGAME_QUIT"),
-];
+const MINIGAME_QUIT: u32 = joaat("INPUT_MINIGAME_QUIT");
+const SCRIPT_TRIGGERS: [u32; 3] = [joaat("INPUT_SCRIPT_LT"), joaat("INPUT_SCRIPT_RT"), MINIGAME_QUIT];
 /// INPUT_CELLPHONE_ZOOM: on while the phone is up (the camera zooms on it, the d-pad's up / down).
 const CELLPHONE_ZOOM: u32 = joaat("INPUT_CELLPHONE_ZOOM");
 /// The on-foot move actions (the left stick): INPUT_MOVE_LR, INPUT_MOVE_UD. Active in a menu
@@ -1463,7 +1522,7 @@ pub fn phone_up() -> bool {
 /// A key the binds give the minigames' quit: the typing test leaves it to the screen, so a quit
 /// bound to a letter still leaves.
 fn quits_minigame(key: u32) -> bool {
-    profile().keys(SCRIPT_TRIGGERS[2]).contains(&key)
+    profile().keys(MINIGAME_QUIT).contains(&key)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1476,7 +1535,7 @@ struct HeldKey {
 
 impl HeldKey {
     fn part(&self) -> usize {
-        if self.key & PARTIAL_MARK != 0 { partial::part(self.source) } else { partial::MOVE }
+        if self.key & (PARTIAL_MARK | PROMPT_MARK) != 0 { partial::part(self.source) } else { partial::MOVE }
     }
 }
 
@@ -1487,11 +1546,13 @@ const DEEP_MARK: u32 = 0x8000_0000;
 const PROMPT_MARK: u32 = 0x4000_0000;
 const BUTTON_MARK: u32 = 0x2000_0000;
 const DIRECT_MARK: u32 = 0x1000_0000;
-const PICKUP_MARK: u32 = 0x0800_0000;
+const INTERACTION_MARK: u32 = 0x0800_0000;
 const PARTIAL_MARK: u32 = 0x0400_0000;
 
 fn axis_value(held: &[HeldKey], source: u32) -> f32 {
-    let menu = capture().menu;
+    // The trigger-circle minigame keeps the menu for the camera; its triggers still scale part way.
+    let route = capture();
+    let menu = route.menu && !(matches!(source, 0x3009 | 0x300c) && route.trigger_minigame);
     let sum: f32 = held
         .iter()
         .filter(|h| h.source == source)
@@ -1968,7 +2029,7 @@ pub fn give_back_pad_device() {
 /// with the keys in the reading too, the pad stays in use. Axes only: a value given twice is the
 /// same value, a button pressed twice is two presses.
 pub fn held_axes() -> [f32; 6] {
-    let mut axes = keys_axes();
+    let mut axes = keys_axes(capture());
     // The typing test's triggers go in the reading only, as the hotwiring taps' stick does: the
     // title reads the pad's reading while the pad is the device in use.
     let typed = typing::level();
@@ -1980,8 +2041,7 @@ pub fn held_axes() -> [f32; 6] {
     axes
 }
 
-fn keys_axes() -> [f32; 6] {
-    let route = capture();
+fn keys_axes(route: Capture) -> [f32; 6] {
     let (nx, ny) = stick_bits(&NUMPAD);
     let (mx, my) = stick_bits(&MAP_WASD);
     if (mx, my) != (0.0, 0.0) {
@@ -2001,14 +2061,24 @@ fn keys_axes() -> [f32; 6] {
         let lx = if route.vehicle && ramp.active() { ramp.current } else { stick(0x3010) };
         (lx, -stick(0x3011))
     };
-    [
+    let axes = [
         lx,
         ly,
         (axis_value(&held, 0x3012) + nx).clamp(-1.0, 1.0),
         (-axis_value(&held, 0x3013) + ny).clamp(-1.0, 1.0),
         axis_value(&held, 0x3009),
         axis_value(&held, 0x300c),
-    ]
+    ];
+    let triggers = (axes[4] != 0.0 || axes[5] != 0.0) && held.iter().any(|h| {
+        h.key & (PARTIAL_MARK | PROMPT_MARK) != 0 && matches!(h.source, 0x3009 | 0x300c)
+    });
+    drop(held);
+    if !pad_first() && !route.vehicle && !route.wheel && (!route.menu || route.trigger_minigame)
+        && (triggers || (route.scripted() && axes[..4] != [0.0; 4]))
+    {
+        claim_pad_device();
+    }
+    axes
 }
 
 const MAP_ACTION: u32 = joaat("INPUT_MAP");
@@ -2479,11 +2549,11 @@ fn camera_key(me: Relay, key: u32, kind: u32) {
 
 // The menu watch has no TEB. The next pad poll or key event on a title
 // thread must retire lost holds before accepting a new press of the same key.
-static CHECK_PICKUP_HOLDS: AtomicBool = AtomicBool::new(false);
+static CHECK_INTERACTION_HOLDS: AtomicBool = AtomicBool::new(false);
 
-fn check_pickup_holds(deep: &[DeepPress], me: Relay) {
-    if CHECK_PICKUP_HOLDS.swap(false, Relaxed) {
-        release_lost_pickups(deep, &mut lock(&HELD), me.emit());
+fn check_interaction_holds(deep: &[DeepPress], me: Relay) {
+    if CHECK_INTERACTION_HOLDS.swap(false, Relaxed) {
+        release_lost_interactions(deep, &mut lock(&HELD), me.emit());
     }
 }
 
@@ -2491,8 +2561,8 @@ fn check_pickup_holds(deep: &[DeepPress], me: Relay) {
 /// due ([`PULSES`]).
 pub fn camera_key_poll() {
     let Some(me) = relay_target() else { return };
-    if CHECK_PICKUP_HOLDS.load(Relaxed) {
-        check_pickup_holds(&lock(&GESTURES).held, me);
+    if CHECK_INTERACTION_HOLDS.load(Relaxed) {
+        check_interaction_holds(&lock(&GESTURES).held, me);
     }
     map_via_pause_poll(me);
     let now = Instant::now();
@@ -2507,73 +2577,92 @@ pub fn camera_key_poll() {
 }
 
 const PICKUP: u32 = joaat("INPUT_PICKUP");
+const STUDY: u32 = joaat("INPUT_INTERACT_LOCKON_STUDY_BINOCULARS");
+const BINOCULARS: u32 = 0x9b1c_613c;
+static STUDY_ALLOWED: AtomicBool = AtomicBool::new(false);
 
-/// Pickup and reload share a keyboard source but have different buttons. Keep the
-/// title's pickup button first for the prompt maker, including after a device switch.
-/// RICO still resolves the picture to the configured key through key_of_action.
+pub fn set_selected_weapon(weapon: Option<u32>) {
+    STUDY_ALLOWED.store(allows_study(weapon), Relaxed);
+}
+
+fn allows_study(weapon: Option<u32>) -> bool {
+    matches!(weapon, Some(0 | BINOCULARS))
+}
+
+#[derive(Clone, Copy)]
+struct Interaction {
+    action: u32,
+    button: u32,
+}
+
+const PICK_UP: Interaction = Interaction { action: PICKUP, button: 0x3008 };
+const STUDY_ANIMAL: Interaction = Interaction { action: STUDY, button: 0x300b };
+const INTERACTIONS: [Interaction; 2] = [PICK_UP, STUDY_ANIMAL];
+
+impl Interaction {
+    fn matches(self, picture: u32, action: u32, exclusive: impl Fn() -> bool) -> bool {
+        const GENERIC_INTERACTION: u32 = 0x76a2_73f9;
+        action == self.action || (action == GENERIC_INTERACTION
+            && crate::prompts::pad_source_of_picture(picture as i32) == Some((self.button, 0, 0))
+            && exclusive())
+    }
+
+    fn offered(self, shown: &[(u32, u32, bool)], exclusive: impl Fn() -> bool) -> bool {
+        shown.iter().any(|&(n, id, usable)| usable && self.matches(n, id, &exclusive))
+    }
+
+    fn picture(self, shown: impl Iterator<Item = DrawnPrompt>, picture: u32, exclusive: impl Fn() -> bool) -> bool {
+        shown.filter(|p| p.picture == picture)
+            .map(|p| (p.live, p.usable, self.matches(p.picture, p.action, &exclusive)))
+            .max()
+            .is_some_and(|(_, _, offered)| offered)
+    }
+}
+
 fn binding_front(id: u32, codes: &[u32], pad_first: bool, primary: Option<u32>) -> Option<usize> {
-    if id == PICKUP && codes.iter().any(|&code| is_deep_key_code(code))
-        && let Some(lb) = codes.iter().position(|&code| code == 0x3008)
+    if let Some(interaction) = INTERACTIONS.iter().find(|i| i.action == id)
+        && codes.iter().any(|&code| is_deep_key_code(code))
+        && let Some(index) = codes.iter().position(|&code| code == interaction.button)
     {
-        return (lb != 0).then_some(lb);
+        return (index != 0).then_some(index);
     }
     preferred_front_index(codes, pad_first, primary)
 }
 
-/// The range and ground pickups can both use the generic interaction ID.
-/// Only its LB picture while the title marks pickup exclusive identifies it.
-/// Activity alone is insufficient: pickup stays active away from an item.
-fn is_pickup(picture: u32, id: u32, exclusive: impl Fn() -> bool) -> bool {
-    const GENERIC_INTERACTION: u32 = 0x76a2_73f9;
-    id == PICKUP || (id == GENERIC_INTERACTION
-        && crate::prompts::pad_source_of_picture(picture as i32) == Some((0x3008, 0, 0))
-        && exclusive())
+fn interactions(study: bool) -> impl Iterator<Item = Interaction> {
+    INTERACTIONS.into_iter().filter(move |i| i.action != STUDY || study)
 }
 
-fn pickup_offered(shown: &[(u32, u32, bool)], exclusive: impl Fn() -> bool) -> bool {
-    shown.iter().any(|&(n, id, usable)| usable && is_pickup(n, id, &exclusive))
-}
-
-fn pickup_picture(shown: impl Iterator<Item = DrawnPrompt>, picture: u32, exclusive: impl Fn() -> bool) -> bool {
-    // Prefer a live row to a fading one. Among equally usable rows, keep a
-    // pickup regardless of the order in which the title filled the table.
-    shown
-        .filter(|p| p.picture == picture)
-        .map(|p| (p.live, p.usable, is_pickup(p.picture, p.action, &exclusive)))
-        .max()
-        .is_some_and(|(_, _, pickup)| pickup)
-}
-
-fn pickup_route() -> bool {
+fn available_interactions() -> impl Iterator<Item = Interaction> {
     let route = capture();
-    !route.menu && !route.wheel && !route.vehicle
+    interactions(STUDY_ALLOWED.load(Relaxed)).filter(move |_| !route.menu && !route.wheel && !route.vehicle)
 }
 
-pub(crate) fn pickup_picture_key(picture: u32) -> Option<u32> {
-    if !pickup_route() {
-        return None;
-    }
-    let action = find_action(PICKUP);
-    let offered = pickup_picture(drawn_prompts()?, picture, || action_active(action) && exclusive::now(action));
-    offered.then(|| own_key(PICKUP)).flatten()
+pub(crate) fn interaction_picture_key(picture: u32) -> Option<u32> {
+    let (button, 0, 0) = crate::prompts::pad_source_of_picture(picture as i32)? else { return None };
+    let interaction = available_interactions().find(|i| i.button == button)?;
+    let action = find_action(interaction.action);
+    let offered = interaction.picture(drawn_prompts()?, picture, || action_active(action) && exclusive::now(action));
+    offered.then(|| own_key(interaction.action)).flatten()
 }
 
-fn release_lost_pickups(deep: &[DeepPress], held: &mut Vec<HeldKey>, mut send: impl FnMut(u32, u32, f32)) {
+fn release_lost_interactions(deep: &[DeepPress], held: &mut Vec<HeldKey>, mut send: impl FnMut(u32, u32, f32)) {
     while let Some(marked) = held.iter().map(|h| h.key).find(|&marked| {
-        marked & PICKUP_MARK != 0 && !deep.iter().any(|p| p.key == (marked & !PICKUP_MARK))
+        marked & INTERACTION_MARK != 0 && !deep.iter().any(|p| p.key == (marked & !INTERACTION_MARK))
     }) {
         apply_release(held, marked, &mut send);
     }
 }
 
-fn pickup_key(key: u32) -> bool {
-    if !pickup_route() || !key_drives(key, PICKUP) {
-        return false;
-    }
-    let Some(shown) = screen_prompts() else { return false };
-    let action = find_action(PICKUP);
-    action_active(action) && pickup_offered(&shown, || exclusive::now(action))
-        && first_pad_source(action) == Some(0x3008) && pad_ready("pickup")
+fn interaction_button(key: u32) -> Option<u32> {
+    available_interactions().find_map(|i| {
+        if !key_drives(key, i.action) {
+            return None;
+        }
+        let action = find_action(i.action);
+        (action_active(action) && i.offered(&screen_prompts()?, || exclusive::now(action))
+            && first_pad_source(action) == Some(i.button) && pad_ready("interaction")).then_some(i.button)
+    })
 }
 
 /// A menu's own right stick click (a wAInk card's tabs, the map's): its prompt shows the key that
@@ -2637,8 +2726,7 @@ fn prompt_source(prompt: KeyPrompt) -> Option<u32> {
 /// as long as the key is, so the key shown does what the prompt says, as the button would. Esc does
 /// it always (its pause gives way, `RICO_ESC_PROMPT`); another key only while none of its own
 /// actions is active, so it never does two things at once.
-fn prompt_button(me: Relay, key: u32) {
-    let prompt = if key == ESC { esc_prompt() } else { prompt_showing(key) };
+fn prompt_button(me: Relay, key: u32, prompt: Option<KeyPrompt>, gave_way: bool) {
     if key == ESC {
         ESC_SPENT.store(prompt.is_some(), Relaxed);
     } else if prompt.is_none() {
@@ -2649,7 +2737,7 @@ fn prompt_button(me: Relay, key: u32) {
     // A key the binds give the prompt's action does that action; its other actions being on does not
     // keep it off the prompt's button. Another key only takes the button while none of its own is on.
     let drives_it = prompt.and_then(|p| p.action).is_some_and(|id| key_drives(key, id));
-    let busy = key != ESC && !drives_it && wanted.is_some() && key_busy(key, &[]);
+    let busy = key != ESC && !drives_it && !gave_way && wanted.is_some() && key_busy(key, &[]);
     let source = wanted.filter(|_| !busy);
     if let Some(prompt) = prompt {
         controls::prompted(prompt.action, prompt.source, busy);
@@ -2668,8 +2756,8 @@ fn prompt_button(me: Relay, key: u32) {
     }
     // Not before the stand-in pad is paired: an unpaired pad's button brings up the title's
     // controller-disconnected screen. The key then acts as the key alone.
-    if let Some(source) = source.filter(|_| pad_ready("prompt")) {
-        hold_button(me, PROMPT_MARK | key, source);
+    if let Some(source) = source.filter(|_| gave_way || pad_ready("prompt")) {
+        apply_press_many(&mut lock(&HELD), PROMPT_MARK | key, &[(source, is_axis(source), 1.0)], me.emit());
     }
 }
 
@@ -2716,9 +2804,9 @@ impl Gestures {
             hold_button(me, DIRECT_MARK | key, button);
             return Press::Button(DIRECT_MARK);
         }
-        if pickup_key(key) {
-            hold_button(me, PICKUP_MARK | key, 0x3008);
-            return Press::Button(PICKUP_MARK);
+        if let Some(button) = interaction_button(key) {
+            hold_button(me, INTERACTION_MARK | key, button);
+            return Press::Button(INTERACTION_MARK);
         }
         if let Some(button) = button_for(key) {
             return Press::Waiting { at: Instant::now(), button };
@@ -2963,37 +3051,55 @@ fn bound_key(key: u32) -> bool {
 /// Its open and closed states have the same actions on, so no action of the title's tells them apart.
 static LEGEND_OPEN: AtomicBool = AtomicBool::new(false);
 
-fn partial_trigger(me: Relay, key: u32, kind: u32, route: Capture) -> bool {
-    let mark = PARTIAL_MARK | key;
-    let mut held = lock(&HELD);
-    let pressed = held.iter().find(|h| h.key == mark).map(|h| h.source);
-    match (kind, pressed) {
-        (11, Some(trigger)) => {
-            apply_release(&mut held, mark, me.emit());
-            partial::select(partial::part(trigger));
-            true
-        }
-        (7, Some(_)) => true,
-        (7, None) => {
-            if !partial::on() || route.vehicle || route.wheel || route.menu {
-                return false;
-            }
-            let Some(&(trigger, _)) =
-                profile().homes.iter().find(|&&(button, vk)| vk == key && partial::part(button) != partial::MOVE)
-            else {
-                return false;
-            };
-            if !source_actions(trigger).iter().any(|&(_, action)| action_active(action)) {
-                return false;
-            }
-            apply_press_many(&mut held, mark, &[(trigger, true, 1.0)], me.emit());
-            let part = partial::part(trigger);
-            partial::select(part);
-            tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), source = format_args!("{trigger:#x}"), percent = partial::percent(part), "partial press: the key holds its trigger part way");
-            true
-        }
-        _ => false,
+fn scripted_aim_trigger(key: u32, trigger: u32) -> bool {
+    let (context, lt) = CONTEXT_TRIGGERS[0];
+    let aim = joaat("INPUT_AIM");
+    if trigger != lt || active(joaat("INPUT_ATTACK")) || !key_drives(key, aim) {
+        return false;
     }
+    let actions = source_actions(lt);
+    let bound = |id| actions.iter().any(|&(action, at)| action == id && action_active(at));
+    if !bound(aim) || !bound(context)
+        || !active_actions(0x3010).eq([joaat("INPUT_SCRIPT_LEFT_AXIS_X")])
+        || !active_actions(0x3011).eq([joaat("INPUT_SCRIPT_LEFT_AXIS_Y")])
+    {
+        return false;
+    }
+    let missing_prompt = IF_MARK | PROMPT_CONDITION_MARK | u64::from(context);
+    key_drives(key, context) || profile().conditions.iter().any(|&(vk, alias, cond)| {
+        vk == key && profile().actions(alias).contains(&context) && cond_blocked(key, &cond) == [missing_prompt]
+    })
+}
+
+fn trigger_for(key: u32, route: Capture) -> Option<u32> {
+    if route.vehicle || route.wheel || (route.menu && !route.trigger_minigame) {
+        return None;
+    }
+    let &(trigger, _) = profile().homes.iter()
+        .find(|&&(button, vk)| vk == key && partial::part(button) != partial::MOVE)?;
+    let manual = partial::on();
+    if !manual && (route.phone || route.hotwire) {
+        return None;
+    }
+    if manual || route.trigger_minigame || route.script_stick {
+        if !manual && prompt_showing(key).is_some() {
+            return None;
+        }
+        return (active_actions(trigger).next().is_some() && pad_ready("trigger")).then_some(trigger);
+    }
+    let pull = MINIGAME_MOVE_AXES.into_iter().all(active) && active(MINIGAME_QUIT) && context_triggers_active();
+    if !pull && !scripted_aim_trigger(key, trigger) {
+        return None;
+    }
+    let &(id, _) = CONTEXT_TRIGGERS.iter().find(|&&(_, source)| source == trigger)?;
+    let cap = crate::prompts::key_cap_for_vk(key).map(|n| n as u32);
+    if drawn_prompts().is_some_and(|mut rows| rows.any(|row| row.action == id || Some(row.picture) == cap))
+        || !pad_ready("trigger")
+    {
+        return None;
+    }
+    controls::prompted(Some(id), Some(trigger), false);
+    Some(trigger)
 }
 
 fn translate(me: Relay, e: &Event) {
@@ -3003,7 +3109,6 @@ fn translate(me: Relay, e: &Event) {
     // through the slot's items; the scroll wheel does that). Releases still go through.
     if panel_latch(me, key, kind, route.menu)
         || (kind == 7 && matches!(key, 0x7c | 0x7d) && route.wheel)
-        || partial_trigger(me, key, kind, route)
     {
         return;
     }
@@ -3015,7 +3120,7 @@ fn translate(me: Relay, e: &Event) {
         }
     }
     if let Some(bit) = move_direction(key) {
-        if matches!(kind, 7 | 11) {
+        if matches!(kind, 7 | 11) && !(route.menu && route.trigger_minigame) {
             partial::select(partial::MOVE);
         }
         let held = MAP_WASD.load(Relaxed) & (1 << bit) != 0;
@@ -3049,7 +3154,7 @@ fn translate(me: Relay, e: &Event) {
 
 impl Gestures {
     fn handle(&mut self, me: Relay, key: u32, kind: u32, route: Capture) -> bool {
-        check_pickup_holds(&self.held, me);
+        check_interaction_holds(&self.held, me);
         if let Some(i) = self.held.iter().position(|p| p.key == key) {
             if kind == 11 {
                 let gesture = self.held.swap_remove(i);
@@ -3068,7 +3173,17 @@ impl Gestures {
             }
             return true;
         }
-        if kind == 11 || !bound_key(key) {
+        if kind == 11 {
+            return false;
+        }
+        if let Some(trigger) = trigger_for(key, route) {
+            let mark = PARTIAL_MARK | key;
+            apply_press_many(&mut lock(&HELD), mark, &[(trigger, true, 1.0)], me.emit());
+            partial::select(partial::part(trigger));
+            self.held.push(DeepPress::new(key, Press::Button(PARTIAL_MARK)));
+            return true;
+        }
+        if !bound_key(key) {
             return false;
         }
         let menu = route.menu && !route.map && !SETTINGS_MENU_OPEN.load(Relaxed)
@@ -3085,10 +3200,25 @@ impl Gestures {
     }
 }
 
+fn gives_way(prompt: Option<KeyPrompt>, own: impl Fn(u32) -> bool) -> bool {
+    prompt.is_some_and(|p| p.usable && prompt_source(p).is_some() && p.action.is_some_and(|id| !own(id)))
+}
+
+fn melee_override(key: u32, route: Capture, prompt: Option<KeyPrompt>) -> Option<u32> {
+    if route.menu || route.wheel || route.vehicle || key == ESC || prompt.is_none() {
+        return None;
+    }
+    let &(_, alias, _) = profile().conditions.iter().find(|c| c.0 == key && c.2 == [0; 4])?;
+    let own = profile().actions(alias);
+    (own.contains(&joaat("INPUT_MELEE_ATTACK")) && gives_way(prompt, |id| own.contains(&id)) && pad_ready("prompt"))
+        .then_some(alias)
+}
+
 fn press_sources(me: Relay, key: u32, route: Capture) -> Press {
     let slot_key = bound_slot(key).is_some();
     let may_open = !slot_key || (route.walking && !route.wheel && !route.vehicle && !route.minigame()
         && !route.phone && wheel_key_opens());
+    let prompt = if key == ESC { esc_prompt() } else { prompt_showing(key) };
     let own = may_open.then(|| deep_code(key)).flatten();
     if let Some(code) = own {
         me.send(code, 7, 1.0);
@@ -3109,7 +3239,11 @@ fn press_sources(me: Relay, key: u32, route: Capture) -> Press {
     if slot_key && own.is_some() {
         return Press::Sources { own, aliases };
     }
+    let overridden = melee_override(key, route, prompt);
     for &(_, stand_in, cond) in profile().conditions.iter().filter(|c| c.0 == key) {
+        if overridden == Some(stand_in) && cond == [0; 4] {
+            continue;
+        }
         let blocked = cond_blocked(key, &cond);
         if cfg!(feature = "diagnostics") && first!(200) {
             tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), stand_in = format_args!("{stand_in:#x}"), code = ?deep_code(stand_in), blocked_by = ?blocked, "conditional key");
@@ -3123,7 +3257,7 @@ fn press_sources(me: Relay, key: u32, route: Capture) -> Press {
             hold_stick(me, stand_in);
         }
     }
-    prompt_button(me, key);
+    prompt_button(me, key, prompt, overridden.is_some());
     camera_key(me, key, 7);
     if route.map {
         match key {
@@ -3145,7 +3279,12 @@ impl DeepPress {
     fn release(self, remaining: &[Self], held: &mut Vec<HeldKey>, mut send: impl FnMut(u32, u32, f32)) {
         let key = self.key;
         match self.press {
-            Press::Button(mark) => apply_release(held, mark | key, send),
+            Press::Button(mark) => {
+                apply_release(held, mark | key, send);
+                if mark == PARTIAL_MARK && let Some(other) = held.iter().find(|h| h.key & PARTIAL_MARK != 0) {
+                    partial::select(other.part());
+                }
+            }
             Press::Sources { own, aliases } => {
                 if let Some(code) = own {
                     send(code, 11, 0.0);
@@ -3219,9 +3358,10 @@ fn native_key(me: Relay, key: u32, kind: u32, route: Capture) {
     };
     let mut held = lock(&HELD);
     let first = actions.first().copied();
-    let partial_key = !in_menu && first == Some(PARTIAL_TOGGLE);
+    let partial_key =
+        (!in_menu || route.trigger_minigame) && line.play.first().copied() == Some(PARTIAL_TOGGLE);
     if partial_key || (on_foot && matches!(first, Some(WALK_TOGGLE | WALK_HOLD))) {
-        let toggle = first != Some(WALK_HOLD);
+        let toggle = partial_key || first != Some(WALK_HOLD);
         if press || (!toggle && kind == 11) {
             let axes: &[u32] = if partial_key {
                 partial::toggle();
@@ -3536,8 +3676,8 @@ fn prune_deep_held() {
     });
     for p in stale {
         tracing::info!(target: "keyboard_events", key = format_args!("{:#x}", p.key), "deep bind: recovered a lost release");
-        if matches!(p.press, Press::Button(PICKUP_MARK)) {
-            CHECK_PICKUP_HOLDS.store(true, Relaxed);
+        if matches!(p.press, Press::Button(INTERACTION_MARK)) {
+            CHECK_INTERACTION_HOLDS.store(true, Relaxed);
         } else {
             let mut camera = lock(&CAMERA_KEY);
             if matches!(*camera, CameraKey::Down { key, .. } if key == p.key) {
@@ -3562,6 +3702,19 @@ const RIGHT_STICK_SEEN: [u32; 47] = [
 /// The pool cue reads the horizontal stick while INPUT_LOOK_LR is still active.
 const CUE_AIM: u32 = 0xeafa_d9ba;
 const LOOK_LR: u32 = joaat("INPUT_LOOK_LR");
+/// The right stick axes a script reads itself (the borescope's BEND, the lockpick): while they are
+/// on the right stick alongside [`MINIGAME_MOVE_AXES`] and BEND's stick prompt has been asked,
+/// the script owns the stick even when the camera's look actions stay active beside them.
+const SCRIPT_RIGHT_AXES: [u32; 2] = [
+    joaat("INPUT_SCRIPT_RIGHT_AXIS_X"),
+    joaat("INPUT_SCRIPT_RIGHT_AXIS_Y"),
+];
+/// The minigame's own left-stick move axes: active on borescope BEND alongside
+/// [`SCRIPT_RIGHT_AXES`], absent in generic `INPUT_SCRIPT_*` transitions.
+const MINIGAME_MOVE_AXES: [u32; 2] = [
+    joaat("INPUT_MINIGAME_MOVE_LR"),
+    joaat("INPUT_MINIGAME_MOVE_UD"),
+];
 
 /// The title's picture of the right stick turned around: screens that read the stick's angle ask for it every frame it shows.
 const ROTATE_PICTURE: u32 = 26;
@@ -3646,7 +3799,10 @@ enum Rotate {
 }
 
 /// One step of [`Rotate`]: the next state, and whether the mouse goes on the right stick.
-fn rotate_step(state: Rotate, asked: bool, look: bool) -> (Rotate, bool) {
+fn rotate_step(state: Rotate, asked: bool, look: bool, script_stick: bool) -> (Rotate, bool) {
+    if script_stick {
+        return (Rotate::LookOff, true);
+    }
     match (state, asked, look) {
         (_, false, _) => (Rotate::Idle, false),
         (Rotate::Ended, true, _) | (Rotate::LookOff, true, true) => (Rotate::Ended, false),
@@ -3655,18 +3811,36 @@ fn rotate_step(state: Rotate, asked: bool, look: bool) -> (Rotate, bool) {
     }
 }
 
+/// Whether both the minigame's left-stick move axes and the script's right-stick axes are active
+/// (borescope BEND, not generic `INPUT_SCRIPT_*` transitions).
+fn bend_axes(left: &[u32], right: &[u32]) -> bool {
+    SCRIPT_RIGHT_AXES.iter().all(|id| right.contains(id))
+        && MINIGAME_MOVE_AXES.iter().all(|id| left.contains(id))
+}
+
+/// Latches BEND once its stick prompt has been asked while its actions are active, and clears as
+/// soon as those actions go off (so other screens with the same actions, like the trigger-circle
+/// minigame, keep the menu and never put the mouse on the right stick).
+fn bend_step(was_active: bool, candidate: bool, asked: bool) -> bool {
+    candidate && (was_active || asked)
+}
+
+fn rotate_prompt_up() -> bool {
+    let now = now_ms();
+    rotate_up(now, ROTATE_ASKED_MS.load(Relaxed), aiming_at(now))
+}
+
 /// Whether the mouse goes on the right stick for a screen that reads its angle: its prompt asked
 /// with the camera's look off the right stick, until the look comes back (a hint beside a live
 /// camera, or one still up after a lock breaks, would turn the camera with the stick held at its
-/// edge).
-fn rotate_screen(look: bool) -> bool {
+/// edge). While the script's own right-stick axes are active, the script owns the stick and the
+/// mouse drives it regardless of the look or a fading prompt.
+fn rotate_screen(asked: bool, look: bool, script_stick: bool) -> bool {
     static STATE: Mutex<Rotate> = Mutex::new(Rotate::Idle);
-    let now = now_ms();
-    let asked = rotate_up(now, ROTATE_ASKED_MS.load(Relaxed), aiming_at(now));
     let mut state = lock(&STATE);
-    let (next, on) = rotate_step(*state, asked, look);
+    let (next, on) = rotate_step(*state, asked, look, script_stick);
     if next != *state && matches!(next, Rotate::LookOff | Rotate::Ended) {
-        tracing::info!(target: "keyboard_events", from = ?*state, to = ?next, look, "minigame: the turned-stick screen and the camera's look on the right stick");
+        tracing::info!(target: "keyboard_events", from = ?*state, to = ?next, look, script_stick, "minigame: the turned-stick screen and the camera's look on the right stick");
     }
     *state = next;
     on
@@ -3731,6 +3905,7 @@ fn report_phase(found: bool, control: bool, menu: bool) {
 
 fn watch_menus() {
     let mut retranslate_tick = 0u32;
+    let mut bend_latched = false;
     let mut screen_watch = screen::Watch::default();
     loop {
         let ramp_running = lock(&STEER_RAMP).active();
@@ -3749,7 +3924,9 @@ fn watch_menus() {
         let actions = ActionTable::read(base());
         if actions.find(PLAY_ACTION) == 0 {
             report_phase(false, false, false);
-            let _ = Capture { lure: false, ..start }.publish(start);
+            bend_latched = false;
+            let _ = Capture { lure: false, trigger_minigame: false, script_stick: false, ..start }
+                .publish(start);
             continue;
         }
         let on = |id: u32| action_active(actions.find(id));
@@ -3760,14 +3937,39 @@ fn watch_menus() {
             WHEEL_OPENED.store(false, Relaxed);
         }
         let radial = radial && WHEEL_OPENED.load(Relaxed);
-        let mut next = start.resolve(on, wheel_hold_active(now, radial), radial);
+        let prompt_up = rotate_prompt_up();
+        let mut next = Capture { script_stick: false, ..start }
+            .resolve(on, wheel_hold_active(now, radial), radial);
+        let no_real_menu = screen::no_real_menu(on);
+        let mut bound = Vec::new();
+        let mut script_stick = false;
+        let mut next_bend_latched = bend_latched;
+        if !next.wheel && !crate::turn::in_alt_view() && (!next.menu || no_real_menu) {
+            let right = screen::source_active([0x3012, 0x3013]);
+            let candidate = !next.walking
+                && !on(VEH_ACCEL_ACTION)
+                && bend_axes(&screen::source_active([0x3010, 0x3011]), &right);
+            next_bend_latched = bend_step(bend_latched, candidate, prompt_up);
+            script_stick = next_bend_latched;
+            if script_stick {
+                next.script_stick = true;
+                next.menu = false;
+                next.free_move = false;
+                next.map = false;
+                next.hotwire = on(HOTWIRE_ACTION);
+            }
+            if !next.menu || listen {
+                bound = right;
+            }
+        } else if listen {
+            bound = screen::source_active([0x3012, 0x3013]);
+        }
         let Capture { menu, wheel, walking, map, hotwire, vehicle: veh, .. } = next;
         let sticks = !menu && !wheel && !crate::turn::in_alt_view();
-        let bound = if sticks || listen { screen::source_active([0x3012, 0x3013]) } else { Vec::new() };
         if sticks && cfg!(feature = "diagnostics") {
             log_unseen_right_stick(&bound, bound.contains(&LOOK_LR));
         }
-        let rotate = sticks && rotate_screen(bound.contains(&LOOK_LR));
+        let rotate = sticks && rotate_screen(prompt_up, bound.contains(&LOOK_LR), script_stick);
         let gym = !menu && !wheel && typing_screen(walking, SCRIPT_TRIGGERS.into_iter().all(on), pad_first());
         next.tabs = tabs;
         next.cue = sticks && bound.contains(&CUE_AIM);
@@ -3775,7 +3977,9 @@ fn watch_menus() {
         next.gym = gym;
         next.preview = menu && !map && !next.free_move && !wheel && screen::shop_preview();
         next.lure = sticks && lure_stick(&bound, drawn_prompts().into_iter().flatten());
+        next.trigger_minigame = menu && !on(VEH_ACCEL_ACTION) && no_real_menu && trigger_minigame_now();
         if !next.publish(start) { continue }
+        bend_latched = next_bend_latched;
         report_phase(true, next.walking, menu);
         typing::set_screen(gym);
         // The trigger prompt turns the test on, and only one whose label the test knows (a
@@ -3859,10 +4063,25 @@ fn watch_menus() {
     }
 }
 
-/// (`key_down_in_title`). The action's held bit was not set while Alt was held (no Alt view was
-/// taken, 2026-12-05 00:25), nor did Windows' key state show Alt under Wine.
-pub(crate) fn reveal_hud_held() -> bool {
-    base() != 0 && key_down_in_title(u32::from(b'Z'))
+pub(crate) fn radar_held() -> bool {
+    base() != 0 && radar_down(profile(), |key| {
+        if profile().condition(key).is_some() {
+            return GESTURES.try_lock().is_ok_and(|g| g.held.iter().any(|held| {
+                matches!(&held.press, Press::Sources { aliases, .. } if aliases.iter().any(|&(vk, code)| vk == key && code.is_some()))
+            }));
+        }
+        key <= 0xff && key_down_in_title(key) && hud_key_available(&HELD, key)
+    })
+}
+
+fn radar_down(profile: &KeyProfile, down: impl Fn(u32) -> bool) -> bool {
+    let z = u32::from(b'Z');
+    profile.keys(joaat("INPUT_SELECT_RADAR_MODE")).iter().copied().any(&down)
+        || (profile.actions(z).is_empty() && down(z))
+}
+
+fn hud_key_available(held: &Mutex<Vec<HeldKey>>, key: u32) -> bool {
+    held.try_lock().is_ok_and(|held| !held.iter().any(|h| h.key == DIRECT_MARK | key))
 }
 
 pub(crate) fn unarmed_parts() -> (bool, bool) {
@@ -4587,6 +4806,19 @@ pub fn start(base: usize) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_keys_own_input_gives_way_to_a_usable_prompt_for_another_action() {
+        let melee = 0x1111;
+        let stash = 0x2222;
+        let own = |id| id == melee;
+        let prompt = |action, usable, source| Some(KeyPrompt { action: Some(action), source: Some(source), usable });
+        assert!(gives_way(prompt(stash, true, 0x3002), own), "F at a stash: the stash's button, no swing");
+        assert!(!gives_way(prompt(melee, true, 0x3002), own), "a melee prompt is the own input's");
+        assert!(!gives_way(prompt(stash, false, 0x3002), own), "greyed out: the key is the key");
+        assert!(!gives_way(prompt(stash, true, 0x3010), own), "no pad button to hold instead");
+        assert!(!gives_way(None, own), "no prompt");
+    }
+
+    #[test]
     fn a_lost_direct_up_releases_only_its_button_after_two_consecutive_misses() {
         let key = 0x5a;
         let mut deep = vec![DeepPress::new(key, Press::Button(DIRECT_MARK))];
@@ -4811,16 +5043,95 @@ mod tests {
     fn a_turned_stick_screen_holds_the_stick_only_while_the_look_is_off_it() {
         use Rotate::*;
         let cases = [
-            ("no prompt", Idle, false, true, Idle, false),
-            ("a hint beside a live camera", Idle, true, true, Idle, false),
-            ("prompt, look off", Idle, true, false, LookOff, true),
-            ("look back while the hint stays", LookOff, true, true, Ended, false),
-            ("ended until the prompt goes", Ended, true, false, Ended, false),
-            ("prompt gone", Ended, false, true, Idle, false),
+            ("no prompt", Idle, false, true, false, Idle, false),
+            ("a hint beside a live camera", Idle, true, true, false, Idle, false),
+            ("prompt, look off", Idle, true, false, false, LookOff, true),
+            ("look back while the hint stays", LookOff, true, true, false, Ended, false),
+            ("ended until the prompt goes", Ended, true, false, false, Ended, false),
+            ("prompt gone", Ended, false, true, false, Idle, false),
+            ("script axes beside the look", Idle, true, true, true, LookOff, true),
+            ("script axes re-entered after ending", Ended, true, true, true, LookOff, true),
+            ("script axes without a prompt", Ended, false, true, true, LookOff, true),
         ];
-        for (case, state, asked, look, next, on) in cases {
-            assert_eq!(rotate_step(state, asked, look), (next, on), "{case}");
+        for (case, state, asked, look, script_stick, next, on) in cases {
+            assert_eq!(rotate_step(state, asked, look, script_stick), (next, on), "{case}");
         }
+    }
+
+    #[test]
+    fn borescope_bend_requires_minigame_axes_and_latches_from_its_prompt() {
+        let script_right = [joaat("INPUT_SCRIPT_RIGHT_AXIS_X"), joaat("INPUT_SCRIPT_RIGHT_AXIS_Y")];
+        let script_left = [joaat("INPUT_SCRIPT_LEFT_AXIS_X"), joaat("INPUT_SCRIPT_LEFT_AXIS_Y")];
+        let bend_left = [
+            joaat("INPUT_SCRIPT_LEFT_AXIS_X"),
+            joaat("INPUT_SCRIPT_LEFT_AXIS_Y"),
+            joaat("INPUT_MINIGAME_MOVE_LR"),
+            joaat("INPUT_MINIGAME_MOVE_UD"),
+        ];
+        assert!(bend_axes(&bend_left, &script_right), "BEND has both minigame move and script right axes");
+        assert!(!bend_axes(&script_left, &script_right), "generic script scene lacks minigame move axes");
+        assert!(!bend_axes(&bend_left, &[LOOK_LR]), "camera look alone is not BEND");
+
+        let latch_cases = [
+            ("trigger-circle without stick prompt", false, true, false, false),
+            ("generic script scene even with prompt", false, false, true, false),
+            ("BEND enters on stick prompt", false, true, true, true),
+            ("BEND stays latched after one-shot prompt expires", true, true, false, true),
+            ("BEND clears when actions turn off", true, false, false, false),
+        ];
+        for (name, was, candidate, asked, want) in latch_cases {
+            assert_eq!(bend_step(was, candidate, asked), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_scripted_trigger_minigame_is_not_a_partial_press_menu() {
+        let cases: &[(&str, &[(&str, bool)], &[(&str, bool)], bool)] = &[
+            (
+                "trigger-circle minigame",
+                &[("INPUT_MINIGAME_LEFT_ACTION", true)],
+                &[("INPUT_MINIGAME_RIGHT_ACTION", true)],
+                true,
+            ),
+            (
+                "script triggers with minigame left action",
+                &[("INPUT_SCRIPT_LT", true), ("INPUT_MINIGAME_LEFT_ACTION", true)],
+                &[("INPUT_SCRIPT_RT", true), ("INPUT_ATTACK", true)],
+                true,
+            ),
+            (
+                "generic script triggers without a minigame action",
+                &[("INPUT_SCRIPT_LT", true)],
+                &[("INPUT_SCRIPT_RT", true)],
+                false,
+            ),
+            (
+                "only one trigger",
+                &[("INPUT_MINIGAME_LEFT_ACTION", true)],
+                &[("INPUT_ATTACK", true)],
+                false,
+            ),
+            ("combat actions", &[("INPUT_ATTACK", true)], &[("INPUT_AIM", true)], false),
+            ("a menu", &[("INPUT_FRONTEND_RT", true)], &[("INPUT_FRONTEND_LT", true)], false),
+            (
+                "inactive actions",
+                &[("INPUT_MINIGAME_LEFT_ACTION", false)],
+                &[("INPUT_MINIGAME_RIGHT_ACTION", false)],
+                false,
+            ),
+        ];
+        fn to_action(&(a, on): &(&str, bool)) -> (u32, bool) {
+            (joaat(a), on)
+        }
+        for &(name, left, right, want) in cases {
+            assert_eq!(
+                trigger_minigame_actions([left.iter().map(to_action), right.iter().map(to_action)]),
+                want,
+                "{name}"
+            );
+        }
+        let cursor = |id| id == CURSOR_ACCEPT_ACTION;
+        assert!(Capture::default().resolve(cursor, false, false).menu, "the menu stays on for the camera");
     }
 
     #[test]
@@ -5218,21 +5529,21 @@ mod tests {
     #[test]
     fn a_lost_pickup_release_lifts_lb_once_without_releasing_reload() {
         let key = 0x52;
-        let pickup = || DeepPress::new(key, Press::Button(PICKUP_MARK));
+        let pickup = || DeepPress::new(key, Press::Button(INTERACTION_MARK));
         let mut deep = vec![pickup()];
         let mut held = Vec::new();
         let mut sent = Vec::new();
         apply_press(&mut held, DIRECT_MARK | key, 0x3006, false, 1.0, |_, _, _| {});
-        apply_press(&mut held, PICKUP_MARK | key, 0x3008, false, 1.0, |_, _, _| {});
+        apply_press(&mut held, INTERACTION_MARK | key, 0x3008, false, 1.0, |_, _, _| {});
         for down in [false, true, false, false, false] {
             prune_presses(&mut deep, |_| down);
-            release_lost_pickups(&deep, &mut held, |s, kind, v| sent.push((s, kind, v)));
+            release_lost_interactions(&deep, &mut held, |s, kind, v| sent.push((s, kind, v)));
         }
         assert_eq!(sent, [(0x3008, 11, 0.0)]);
         assert!(button_down(&held, 0x3006));
         deep.push(pickup());
-        apply_press(&mut held, PICKUP_MARK | key, 0x3008, false, 1.0, |_, _, _| {});
-        release_lost_pickups(&deep, &mut held, |_, _, _| panic!("released a fresh press"));
+        apply_press(&mut held, INTERACTION_MARK | key, 0x3008, false, 1.0, |_, _, _| {});
+        release_lost_interactions(&deep, &mut held, |_, _, _| panic!("released a fresh press"));
         assert!(button_down(&held, 0x3008));
     }
 
@@ -5255,7 +5566,7 @@ mod tests {
             ("gone", vec![], 34, true, false),
         ];
         for (name, rows, picture, exclusive, want) in cases {
-            assert_eq!(pickup_picture(rows.into_iter(), picture, || exclusive), want, "{name}");
+            assert_eq!(PICK_UP.picture(rows.into_iter(), picture, || exclusive), want, "{name}");
         }
     }
 
@@ -5275,7 +5586,85 @@ mod tests {
             ("explicit", vec![(139, reload, true), (34, PICKUP, true)], false, true),
         ];
         for (name, shown, exclusive, want) in cases {
-            assert_eq!(pickup_offered(&shown, || exclusive), want, "{name}");
+            assert_eq!(PICK_UP.offered(&shown, || exclusive), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_marker_picker_follows_each_radar_key_and_not_a_separate_hud_key() {
+        let binds = [
+            (0x5a, vec![joaat("INPUT_REVEAL_HUD")]),
+            (0x4c, vec![joaat("INPUT_SELECT_RADAR_MODE")]),
+            (0x4b, vec![joaat("INPUT_SELECT_RADAR_MODE")]),
+        ];
+        let pressed = |binds: &[(u32, Vec<u32>)], down: u32| {
+            let mut profile = KeyProfile::default();
+            for &(key, ref actions) in binds {
+                for &action in actions {
+                    profile.bind(key, action);
+                }
+            }
+            radar_down(&profile, |key| key == down)
+        };
+        for (key, expected) in [(0x5a, false), (0x4c, true), (0x4b, true), (0x43, false)] {
+            assert_eq!(pressed(&binds, key), expected);
+        }
+        assert!(!pressed(&binds[..1], 0x5a));
+        assert!(pressed(&binds[1..], 0x5a));
+    }
+
+    #[test]
+    fn only_a_direct_hold_on_the_hud_key_takes_it_from_the_camera() {
+        let key = 0x5a;
+        let held = pengvin_probe::Mutex::new(Vec::new());
+        let mut keys = held.lock().unwrap();
+        apply_press(&mut keys, DIRECT_MARK | 0x43, 0x3005, false, 1.0, |_, _, _| {});
+        assert!(!hud_key_available(&held, key), "the press is still being sent");
+        drop(keys);
+        assert!(hud_key_available(&held, key));
+        apply_press(&mut held.lock().unwrap(), DIRECT_MARK | key, 0x3007, false, 1.0, |_, _, _| {});
+        assert!(!hud_key_available(&held, key));
+        apply_release(&mut held.lock().unwrap(), DIRECT_MARK | key, |_, _, _| {});
+        assert!(hud_key_available(&held, key));
+    }
+
+    #[test]
+    fn a_scope_offers_the_same_study_row_but_keeps_the_sight_key() {
+        let rows = [(36, 0x76a2_73f9, true), (126, 0x76a2_73f9, true)];
+        let button = |weapon| interactions(allows_study(weapon))
+            .find(|i| i.offered(&rows, || true)).map(|i| (i.action, i.button));
+        for (weapon, expected) in [
+            (None, None),
+            (Some(0xf6f0_83a9), None),
+            (Some(0x9b1c_613c), Some((STUDY, 0x300b))),
+            (Some(0), Some((STUDY, 0x300b))),
+        ] {
+            assert_eq!(button(weapon), expected, "selected weapon {weapon:?}");
+        }
+    }
+
+    #[test]
+    fn study_requires_its_own_usable_shoulder_prompt() {
+        let generic = 0x76a2_73f9;
+        for (picture, action, usable, exclusive, want) in [
+            (36, generic, true, true, true),
+            (36, generic, true, false, false),
+            (34, generic, true, true, false),
+            (36, generic, false, true, false),
+            (36, joaat("INPUT_COVER_AIM"), true, true, false),
+        ] {
+            assert_eq!(STUDY_ANIMAL.offered(&[(picture, action, usable)], || exclusive), want);
+        }
+    }
+
+    #[test]
+    fn study_keeps_rb_first_without_changing_the_sight_key() {
+        let v = 0x56 << 16 | DEEP_LOW;
+        let study = joaat("INPUT_INTERACT_LOCKON_STUDY_BINOCULARS");
+        for pad in [false, true] {
+            assert_eq!(binding_front(study, &[v, 0x300b], pad, Some(v)), Some(1));
+            assert_eq!(binding_front(study, &[0x300b, v], pad, Some(v)), None);
+            assert_eq!(binding_front(joaat("INPUT_ACCURATE_AIM"), &[0x300d, v], pad, Some(v)), (!pad).then_some(1));
         }
     }
 

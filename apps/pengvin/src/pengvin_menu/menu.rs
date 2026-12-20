@@ -49,6 +49,8 @@ const EXIT_EVENT_HASH: u32 = 0x45584954;
 const EXIT_ID_XOR: u32 = 0x45584954;
 const ACCOUNT_PICKER_COMP_HASH: u32 = 0x250caea6;
 const LANDING_EXIT_COMP_HASH: u32 = 0x5056_4558;
+/// The boot screen's Account Picker hotkey opens the Saves tab instead.
+const SAVES_EVENT_HASH: u32 = 0x5056_5356;
 /// The title's native `IB_EXIT` hold-B / hold-Circle / hold-Cancel UI action hash (`.data` +0x6969b10).
 const LANDING_EXIT_INPUT_HASH: u32 = 0x9304_938d;
 
@@ -109,6 +111,7 @@ fn forget_store_row() {
 static EXIT_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static RES_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static PRESET_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
+static LOAD_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static SAVED_GRID_NODE: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_PTR: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_CAP: AtomicUsize = AtomicUsize::new(0);
@@ -569,6 +572,33 @@ fn report_page_attach(page: usize, id: u64) {
     );
 }
 
+/// Turns the boot screen's Account Picker hotkey into SAVES, which opens the saves picker.
+fn retarget_account_picker(page: usize) {
+    let Some(bag) = read64(page + 0x78).filter(|&b| b >= 0x10000) else { return };
+    let ptr = read64(bag).unwrap_or(0);
+    let cnt = (read32(bag + 8).unwrap_or(0) & 0xffff) as usize;
+    if ptr < 0x10000 || cnt > 32 {
+        return;
+    }
+    for i in 0..cnt {
+        let Some(comp) = read64(ptr + i * 8).filter(|&c| c >= 0x10000) else { continue };
+        if read64(comp).and_then(rva_if_image) != Some(VT_HOTKEY_COMP_RVA) || read32(comp + 0x38) != Some(ACCOUNT_PICKER_COMP_HASH) {
+            continue;
+        }
+        super::log(&format!(
+            "menu: boot screen Account Picker hotkey {comp:#x} event={:#x} label={:#x} input={:#x} -> SAVES",
+            read32(comp + 0x78).unwrap_or(0),
+            read32(comp + 0x88).unwrap_or(0),
+            read32(comp + 0x98).unwrap_or(0)
+        ));
+        unsafe {
+            std::ptr::write_volatile((comp + 0x78) as *mut u32, SAVES_EVENT_HASH);
+            std::ptr::write_volatile((comp + 0x88) as *mut u32, super::save_names::H_TAB);
+        }
+        return;
+    }
+}
+
 /// Clones the landing page's native hotkey behavior and appends a hold-B `Exit Game` entry at the end of
 /// the page's component bag, so it registers last in the prompt bar (always furthest right).
 fn inject_landing_exit_prompt(page: usize) {
@@ -723,6 +753,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
         rico::prompts::set_control_scheme_page(true);
     }
     if id == LANDING_PAGE_ID {
+        retarget_account_picker(page);
         inject_landing_exit_prompt(page);
         if LANDING_HOOKED.load(Ordering::Acquire) {
             pengvin_hle::benchmark_landing_attached(page);
@@ -885,10 +916,233 @@ fn prompt_desc_label_matches(slot: &[u8; 16], expected: &[u8]) -> bool {
     bytes == expected
 }
 
+/// The settings page's prompt bar, learnt from its Restore All prompt, and the Restore All descriptor's head as a template.
+static SETTINGS_PROMPT_MGR: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_PROMPT_TEMPLATE: std::sync::Mutex<Option<[u8; PROMPT_DESC_LEN]>> = std::sync::Mutex::new(None);
+/// Which of the Saves tab's prompts are on the bar (or asked to be): one of the `PROMPTS_*`.
+static SAVE_PROMPTS_SHOWN: AtomicU32 = AtomicU32::new(PROMPTS_NONE);
+pub(crate) const PROMPTS_NONE: u32 = 0;
+/// A save row: Load, Rename and Delete.
+pub(crate) const PROMPTS_SAVE_ROW: u32 = 1;
+/// The Save Game row: Save.
+pub(crate) const PROMPTS_SAVE_GAME: u32 = 2;
+/// The Start Playthrough row: Start.
+pub(crate) const PROMPTS_START: u32 = 3;
+
+const PROMPT_DESC_LEN: usize = 0x90;
+/// Input bindings the title's own prompts use: Select (A, Enter) and Restore Default (X). Delete takes Restore All's
+/// (Y), read from the template.
+const IB_SELECT: u16 = 0x241;
+const IB_RESTORE_DEFAULT: u16 = 0x49;
+const IB_TEMPLATE: u16 = 0;
+/// (key, label, binding, order): the bar keys prompts by the descriptor's first word; a higher order sits further left.
+const SAVE_PROMPTS: [(u64, &[u8], u16, u32, u32); 5] = [
+    (0x5064_0000_4c4f_4144, b"Load", IB_SELECT, 0x4610, PROMPTS_SAVE_ROW),
+    (0x5064_0000_524e_414d, b"Rename", IB_RESTORE_DEFAULT, 0x4600, PROMPTS_SAVE_ROW),
+    (0x5064_0000_4445_4c45, b"Delete", IB_TEMPLATE, 0x45f0, PROMPTS_SAVE_ROW),
+    (0x5064_0000_5341_5645, b"Save", IB_SELECT, 0x4610, PROMPTS_SAVE_GAME),
+    (0x5064_0000_5354_5254, b"Start", IB_SELECT, 0x4610, PROMPTS_START),
+];
+
+/// Puts `label` in the descriptor's label slot as an inline string: up to 15 bytes, the last byte 0x80 | length.
+fn set_prompt_label(bytes: &mut [u8; PROMPT_DESC_LEN], label: &[u8]) {
+    let mut text = [0u8; 16];
+    text[..label.len()].copy_from_slice(label);
+    text[15] = 0x80 | label.len() as u8;
+    bytes[0x38..0x48].copy_from_slice(&text);
+}
+
+/// Hands a descriptor to the bar. The title reads one byte past the head (`+0x90`, which sends a prompt to another
+/// slot when set), so it goes in zeroed.
+fn submit_prompt(submit: extern "win64" fn(usize, u8, usize, u8), mgr: usize, bytes: &[u8; PROMPT_DESC_LEN], show: bool) {
+    let mut words = [0u64; PROMPT_DESC_LEN / 8 + 1];
+    for (w, c) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *w = u64::from_le_bytes(*c);
+    }
+    submit(mgr, u8::from(show), words.as_mut_ptr() as usize, 1);
+}
+
+fn save_prompt_desc(template: &[u8; PROMPT_DESC_LEN], key: u64, label: &[u8], binding: u16, order: u32) -> [u8; PROMPT_DESC_LEN] {
+    let mut bytes = *template;
+    bytes[0..8].copy_from_slice(&key.to_le_bytes());
+    set_prompt_label(&mut bytes, label);
+    if binding != IB_TEMPLATE {
+        bytes[0x6c..0x6e].copy_from_slice(&binding.to_le_bytes());
+    }
+    // A press, as Select is, not Restore All's hold: no hold flag, and no ring (a fill of -1).
+    bytes[0x0c] = 0;
+    bytes[0x10..0x14].copy_from_slice(&(-1.0f32).to_le_bytes());
+    bytes[0x6e] = 2;
+    bytes[0x6f] = 0;
+    bytes[0x84..0x88].copy_from_slice(&1u32.to_le_bytes());
+    bytes[0x88..0x8c].copy_from_slice(&order.to_le_bytes());
+    bytes
+}
+
+/// Shows the Saves tab's prompts for the focused row (`PROMPTS_*`): Load (A), Rename (X) and Delete (Y) on a save,
+/// Save (A) on Save Game,
+/// Start (A) on Start Playthrough, none elsewhere. `force` puts them back after the bar was rebuilt.
+pub(crate) fn show_save_prompts(kind: u32, force: bool) {
+    let was = SAVE_PROMPTS_SHOWN.swap(kind, Ordering::AcqRel);
+    if was == kind && !force {
+        return;
+    }
+    let mgr = SETTINGS_PROMPT_MGR.load(Ordering::Acquire);
+    let Some(template) = *SETTINGS_PROMPT_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let orig = ORIG_UI_PROMPT_SUBMIT.load(Ordering::Acquire);
+    if mgr < 0x10000 || orig == 0 {
+        return;
+    }
+    let submit: extern "win64" fn(usize, u8, usize, u8) = unsafe { std::mem::transmute(orig) };
+    for (key, label, binding, order, set) in SAVE_PROMPTS {
+        // Hide what the last row showed, then show this row's.
+        let show = set == kind;
+        if !show && set != was {
+            continue;
+        }
+        submit_prompt(submit, mgr, &save_prompt_desc(&template, key, label, binding, order), show);
+        if !show {
+            forget_prompt(mgr, key);
+        }
+    }
+}
+
+/// The page's own prompt list, which the bar is rebuilt from: a count and entries of `PROMPT_ENTRY` bytes, each keyed
+/// by its descriptor's first word.
+const PROMPT_LIST_COUNT: usize = 0x48 + 0x1c;
+const PROMPT_LIST_DATA: usize = 0x48 + 0x20;
+const PROMPT_ENTRY: usize = 0x2f8;
+const PROMPT_ENTRY_KEY: usize = 0x2e0;
+
+/// The first entry of the page's list that `pick` (given the entry's bytes) chooses, with the list's entries and
+/// count. The list is read in one go.
+fn find_prompt(mgr: usize, pick: impl Fn(&[u8]) -> bool) -> Option<(usize, u32, u32)> {
+    let (count, data) = (read32(mgr + PROMPT_LIST_COUNT)?, read64(mgr + PROMPT_LIST_DATA)?);
+    if count == 0 || count > 64 || data < 0x10000 {
+        return None;
+    }
+    let list = super::sys::peek(data, count as usize * PROMPT_ENTRY)?;
+    let at = list.as_chunks::<PROMPT_ENTRY>().0.iter().position(|entry| pick(entry))?;
+    Some((data, count, at as u32))
+}
+
+/// Takes the entry at `at` out of the page's list. The last entry moves into its place, as the list keeps no order
+/// of its own (the bar sorts by order).
+fn drop_prompt(mgr: usize, (data, count, at): (usize, u32, u32)) {
+    let entry = |i: u32| data + i as usize * PROMPT_ENTRY;
+    let last = count - 1;
+    // SAFETY: both entries are inside the page's list of `count`; an entry holds its label inline, so nothing is lost.
+    unsafe {
+        if at != last {
+            std::ptr::copy_nonoverlapping(entry(last) as *const u8, entry(at) as *mut u8, PROMPT_ENTRY);
+        }
+        std::ptr::write_volatile((mgr + PROMPT_LIST_COUNT) as *mut u32, last);
+    }
+}
+
+/// Takes one of our prompts out of the page's list, so the bar's next rebuild leaves it off. Hiding only takes it
+/// off the bar.
+fn forget_prompt(mgr: usize, key: u64) {
+    if let Some(found) = find_prompt(mgr, |entry| entry[PROMPT_ENTRY_KEY..PROMPT_ENTRY_KEY + 8] == key.to_le_bytes()) {
+        drop_prompt(mgr, found);
+    }
+}
+
+/// The title's Restore All has no key (a zero first word), so it is found by the label an entry starts with.
+const RESTORE_ALL: &[u8] = b"Restore All";
+/// Restore All was taken off the Saves tab, so the next tab gets it back.
+static RESTORE_ALL_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn find_restore_all(mgr: usize) -> Option<(usize, u32, u32)> {
+    find_prompt(mgr, |entry| entry.starts_with(RESTORE_ALL) && entry[RESTORE_ALL.len()] == 0)
+}
+
+/// Nothing on the Saves tab has a default to restore, so it shows no Restore All. The tab after it gets the
+/// title's back.
+pub(crate) fn fit_restore_all(saves_tab: bool) {
+    let mgr = SETTINGS_PROMPT_MGR.load(Ordering::Acquire);
+    if mgr < 0x10000 {
+        return;
+    }
+    if saves_tab {
+        while let Some(found) = find_restore_all(mgr) {
+            drop_prompt(mgr, found);
+            RESTORE_ALL_OFF.store(true, Ordering::Release);
+        }
+        return;
+    }
+    if !RESTORE_ALL_OFF.swap(false, Ordering::AcqRel) || find_restore_all(mgr).is_some() {
+        return;
+    }
+    let Some(mut template) = *SETTINGS_PROMPT_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let orig = ORIG_UI_PROMPT_SUBMIT.load(Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    let submit: extern "win64" fn(usize, u8, usize, u8) = unsafe { std::mem::transmute(orig) };
+    set_prompt_label(&mut template, RESTORE_ALL);
+    submit_prompt(submit, mgr, &template, true);
+}
+
+/// The PengVIn page closed, and its prompt bar with it.
+pub(crate) fn forget_restore_all() {
+    RESTORE_ALL_OFF.store(false, Ordering::Release);
+}
+
+/// The title's start of a story load: `(slot, _, boot)`, `boot` set for the load it starts on its own at launch.
+const FN_START_LOAD_RVA: usize = 0x289d6d0;
+static ORIG_START_LOAD: AtomicUsize = AtomicUsize::new(0);
+
+/// The launch loads twice: first its own pick of the newest save (`boot` set), then the save `newest save` names.
+/// Both take the save picked on the boot screen, when one was.
+unsafe extern "win64" fn hk_start_load(slot: u32, arg: u32, boot: u32) -> u32 {
+    let orig: extern "win64" fn(u32, u32, u32) -> u32 = unsafe { std::mem::transmute(ORIG_START_LOAD.load(Ordering::Acquire)) };
+    let picked = if boot & 0xff != 0 { super::save_names::boot_slot() } else { None };
+    if let Some(picked) = picked {
+        super::log(&format!("[PengVIn] Launch load of slot {slot} takes the boot screen's pick, slot {picked}"));
+    }
+    orig(picked.unwrap_or(slot), arg, boot)
+}
+
+/// The title's newest story save, as the launch's second load and the Load menu ask for it.
+const FN_NEWEST_SAVE_RVA: usize = 0x289ce30;
+static ORIG_NEWEST_SAVE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "win64" fn hk_newest_save() -> i32 {
+    let orig: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(ORIG_NEWEST_SAVE.load(Ordering::Acquire)) };
+    let newest = orig();
+    match super::save_names::take_boot_slot() {
+        Some(picked) => {
+            super::log(&format!("[PengVIn] Launch's newest save {newest} is the boot screen's pick, slot {picked}"));
+            picked as i32
+        }
+        None => newest,
+    }
+}
+
 /// UI prompt bar sorts slots ascending by signed `i32` priority (`slot + 0x2e8`, copied from `desc + 0x88`),
 /// with slot 0 rendered furthest right. Pinning the landing screen's `EXIT GAME` prompt to `i32::MIN` keeps it
 /// furthest right regardless of what other prompts appear.
 unsafe extern "win64" fn hk_ui_prompt_submit(mgr: usize, is_new: u8, desc: usize, arg4: u8) {
+    let restore_all = desc >= 0x10000
+        // SAFETY: `desc` is a valid prompt descriptor struct passed by `0x14226128c`.
+        && prompt_desc_label_matches(&unsafe { std::ptr::read_volatile((desc + 0x38) as *const [u8; 16]) }, b"Restore All");
+    if restore_all && is_new != 0 {
+        SETTINGS_PROMPT_MGR.store(mgr, Ordering::Release);
+        if let Some(head) = super::sys::peek(desc, PROMPT_DESC_LEN).and_then(|b| <[u8; PROMPT_DESC_LEN]>::try_from(b).ok()) {
+            *SETTINGS_PROMPT_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(head);
+        }
+        if super::page::on_saves_tab() {
+            // The bar was rebuilt: it goes back without Restore All, and with the Saves tab's own prompts.
+            fit_restore_all(true);
+            RESTORE_ALL_OFF.store(true, Ordering::Release);
+            let shown = SAVE_PROMPTS_SHOWN.load(Ordering::Acquire);
+            if shown != PROMPTS_NONE {
+                show_save_prompts(shown, true);
+            }
+            return;
+        }
+    }
     if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 && desc >= 0x10000 {
         // SAFETY: `desc` is a valid prompt descriptor struct passed by `0x14226128c`.
         let slot = unsafe { std::ptr::read_volatile((desc + 0x38) as *const [u8; 16]) };
@@ -899,6 +1153,10 @@ unsafe extern "win64" fn hk_ui_prompt_submit(mgr: usize, is_new: u8, desc: usize
     let orig: extern "win64" fn(usize, u8, usize, u8) =
         unsafe { std::mem::transmute(ORIG_UI_PROMPT_SUBMIT.load(Ordering::Acquire)) };
     orig(mgr, is_new, desc, arg4);
+    let shown = SAVE_PROMPTS_SHOWN.load(Ordering::Acquire);
+    if restore_all && is_new != 0 && shown != PROMPTS_NONE {
+        show_save_prompts(shown, true);
+    }
 }
 
 unsafe extern "win64" fn hk_get_layout_pos(node: usize, out_pos: *mut [f32; 2]) {
@@ -937,14 +1195,19 @@ unsafe extern "win64" fn hk_get_layout_pos(node: usize, out_pos: *mut [f32; 2]) 
 
 /// The title's own alert with `title` and `body` over CONFIRM / CANCEL; 0 when its alert manager is not up yet.
 fn push_confirm_alert(title: u32, body: u32) -> u64 {
+    push_alert(title, body, H_EXIT_CONFIRM, H_EXIT_CANCEL)
+}
+
+/// The title's own alert with `title` and `body` over the `yes` / `no` buttons; 0 when its alert manager is not up yet.
+fn push_alert(title: u32, body: u32, yes: u32, no: u32) -> u64 {
     let base = GAME_BASE.load(Ordering::Relaxed);
     let mgr = if base == 0 { 0 } else { read64(base + GLOBAL_ALERT_MGR_RVA).unwrap_or(0) };
     if mgr < 0x10000 {
         return 0;
     }
     let buttons = AlertButtons {
-        btn0_hash: H_EXIT_CONFIRM,
-        btn1_hash: H_EXIT_CANCEL,
+        btn0_hash: yes,
+        btn1_hash: no,
         btn2_hash: 0,
         btn3_hash: 0,
         btn4_hash: 0,
@@ -1002,6 +1265,286 @@ pub fn push_preset_confirm_modal() {
     super::log(&format!("[PengVIn] Preset confirmation modal pushed (handle={handle:#x})"));
 }
 
+/// One of PengVIn's own alerts is up: its buttons take the presses, not the page under it.
+pub(crate) fn own_alert_open() -> bool {
+    [&EXIT_ALERT_HANDLE, &RES_ALERT_HANDLE, &PRESET_ALERT_HANDLE, &LOAD_ALERT_HANDLE]
+        .iter()
+        .any(|h| h.load(Ordering::Acquire) != 0)
+}
+
+/// The title's own start of a story load, as its Load menu calls it: slot 0..=15, ignored while a load runs.
+const FN_LOAD_STORY_SLOT_RVA: usize = 0x289cd50;
+const LOAD_STORY_SLOT_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
+
+pub(crate) fn load_story_slot(slot: u32) -> bool {
+    let base = GAME_BASE.load(Ordering::Relaxed);
+    if base == 0 || slot > 15 {
+        return false;
+    }
+    let target = base + FN_LOAD_STORY_SLOT_RVA;
+    if super::sys::peek(target, 7).as_deref() != Some(LOAD_STORY_SLOT_PROLOGUE.as_slice()) {
+        super::log("menu: the title's story load is not where it was expected, not loading");
+        return false;
+    }
+    // SAFETY: the prologue matches the title's `load story slot` routine, which takes one slot index.
+    let load: extern "win64" fn(u32) = unsafe { std::mem::transmute(target) };
+    load(slot);
+    true
+}
+
+/// The title's `_START_NEW_STORY_MODE` native: under the script lock, it asks for the story from its first file
+/// (`Story000`) with nothing carried over.
+const FN_NEW_STORY_NATIVE_RVA: usize = 0x3cd9150;
+/// The native's head up to its call of the routine that asks for the new story (`0x3cdc210`), whose offset it holds.
+const NEW_STORY_NATIVE_HEAD: [u8; 31] = [
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x83, 0x79, 0x10, 0x00, 0x78, 0x21, 0x48, 0x8d, 0x35, 0x7e, 0xb3, 0xdf, 0x06, 0x48,
+    0x89, 0xf1, 0xe8, 0xd6, 0xb9, 0x32, 0xfc, 0xe8, 0xa1, 0x30, 0x00, 0x00,
+];
+
+/// Starts the title's story from the beginning, as its scripts do, once the native is where it was expected.
+pub(crate) fn start_new_story() -> bool {
+    let base = GAME_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return false;
+    }
+    let target = base + FN_NEW_STORY_NATIVE_RVA;
+    if super::sys::peek(target, NEW_STORY_NATIVE_HEAD.len()).as_deref() != Some(NEW_STORY_NATIVE_HEAD.as_slice()) {
+        super::log("menu: the title's new story call is not where it was expected, not starting");
+        return false;
+    }
+    // A native's call context: the result, the arguments, then their count, which this native reads alone (none).
+    let mut result = 0u64;
+    let mut context = [0u64; 4];
+    context[0] = &raw mut result as u64;
+    // SAFETY: the head matches the title's native, which takes its call context and reads only the count at +0x10.
+    let native: extern "win64" fn(*mut u64) = unsafe { std::mem::transmute(target) };
+    native(context.as_mut_ptr());
+    true
+}
+
+/// The title's own story save, run as its save and load task runs one: get the storage ready over a dozen steps, then
+/// ask for a save of the slot as its Save menu does, step the save until it is written, and hand the storage back.
+///
+/// Each helper is called from the title's own task; its call there is checked first, so a title that differs saves
+/// nothing.
+mod title_save {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use super::GAME_BASE;
+
+    /// (where the title's task calls it, the helper it calls), as RVAs.
+    const CALLS: [(usize, usize); 18] = [
+        (0x28b80da, 0x289a270), // 0  open the user's storage
+        (0x28b80e1, 0x289a290), // 1  start enumerating
+        (0x28b81e6, 0x289a2b0), // 2  enumeration done?
+        (0x28b817e, 0x289a2c0), // 3  start the space check
+        (0x28b811f, 0x289a320), // 4  claim the save system
+        (0x28b8205, 0x289a370), // 5  claimed?
+        (0x28b8218, 0x289a390), // 6  ask for access
+        (0x28b822b, 0x289a3b0), // 7  access given?
+        (0x28b81cb, 0x289a3d0), // 8  access wait
+        (0x28b825d, 0x289a3f0), // 9  access settled?
+        (0x28b813d, 0x289a430), // 10 storage ready?
+        (0x28b8158, 0x289a450), // 11 the user
+        (0x28b816b, 0x28b82d0), // 12 request a save or load
+        (0x28b8241, 0x289a590), // 13 step the save
+        (0x28b82a9, 0x289b440), // 14 close
+        (0x28b82ae, 0x58367e0), // 15 close the storage
+        (0x28b82b8, 0x289b980), // 16 close
+        (0x28bbd86, 0x28bb570), // 17 the save's context (the Save menu's call)
+    ];
+    /// The enumeration's busy and success flags, the close's done flag, the user, the load task's status, the save
+    /// request's state and the save system's mode.
+    const ENUM_BUSY: usize = 0x78b28b0;
+    const ENUM_OK: usize = 0x78b28b1;
+    const CLOSED: usize = 0x78b4ab0;
+    const USER: usize = 0x78b4ac4;
+    const LOAD_TASK: usize = 0x7bdbfd0;
+    const REQUEST: usize = 0x78ccd78;
+    const MODE: usize = 0x9df77c4;
+
+    fn base() -> usize {
+        GAME_BASE.load(Ordering::Relaxed)
+    }
+
+    /// The helper `n` of [`CALLS`], once its call in the title's task is where it was.
+    fn helper(n: usize) -> Option<usize> {
+        let base = base();
+        let (site, target) = CALLS[n];
+        let bytes = super::super::sys::peek(base + site, 5)?;
+        let rel = i32::from_le_bytes(bytes[1..5].try_into().ok()?);
+        let called = (base + site + 5).wrapping_add_signed(rel as isize);
+        (base != 0 && bytes[0] == 0xe8 && called == base + target).then_some(called)
+    }
+
+    fn read<T: Copy>(rva: usize) -> T {
+        // SAFETY: one of the title's globals above, always mapped while it runs.
+        unsafe { std::ptr::read_volatile((base() + rva) as *const T) }
+    }
+
+    /// Calls helper `$n`, or gives `None` when the title's code no longer holds the call `helper` checks.
+    macro_rules! call {
+        ($n:expr, fn($($t:ty),*) -> $r:ty $(, $a:expr)*) => {
+            helper($n).map(|at| {
+                // SAFETY: `helper` checked the title's own call to it; the arguments are the ones the title passes.
+                let f: extern "win64" fn($($t),*) -> $r = unsafe { std::mem::transmute(at) };
+                f($($a),*)
+            })
+        };
+    }
+
+    /// A save in progress: the slot, and the step it is on (the title's task's own numbering).
+    struct Run {
+        slot: u32,
+        step: u32,
+        failed: bool,
+        /// The thread that started it: the title's task runs on it, so the steps do too.
+        thread: std::thread::ThreadId,
+    }
+
+    static RUN: Mutex<Option<Run>> = Mutex::new(None);
+
+    /// Starts saving story slot `slot` (0..=14). False when a save or load runs, or the title is not the one expected.
+    pub(crate) fn start(slot: u32) -> bool {
+        let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
+        if run.is_some() || slot >= 15 || (0..CALLS.len()).any(|n| helper(n).is_none()) {
+            return false;
+        }
+        if read::<u32>(LOAD_TASK) == 1 || read::<u32>(REQUEST) != 0 || read::<u32>(MODE) != 0 {
+            return false;
+        }
+        *run = Some(Run { slot, step: 0, failed: false, thread: std::thread::current().id() });
+        true
+    }
+
+    /// One frame of the save. `None` while it runs, then whether it was written.
+    pub(crate) fn step() -> Option<bool> {
+        let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let run = guard.as_mut()?;
+        if run.thread != std::thread::current().id() {
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !TOLD.swap(true, Ordering::Relaxed) {
+                super::super::log("menu: a Save Game is moved on only from the thread that started it");
+            }
+            return None;
+        }
+        let fail = |run: &mut Run| {
+            run.failed = true;
+            run.step = 11;
+        };
+        let stepped = (|| {
+            match run.step {
+                0 => {
+                    call!(0, fn(u32) -> usize, 2)?;
+                    if call!(1, fn(u32) -> u8, 0)? != 0 { run.step = 1 } else { fail(run) }
+                }
+                1 => match call!(2, fn() -> u32)? {
+                    0 => run.step = 2,
+                    2 => fail(run),
+                    _ => {}
+                },
+                2 => {
+                    if call!(3, fn(u8) -> u8, 0)? != 0 { run.step = 3 } else { fail(run) }
+                }
+                3 => {
+                    if read::<u8>(ENUM_BUSY) == 0 {
+                        if read::<u8>(ENUM_OK) == 1 { run.step = 4 } else { fail(run) }
+                    }
+                }
+                4 => {
+                    if call!(4, fn(u8) -> u8, 4)? != 0 { run.step = 5 } else { fail(run) }
+                }
+                5 => match call!(5, fn() -> u32)? {
+                    0 => {
+                        call!(6, fn(u32) -> usize, 2)?;
+                        run.step = 6;
+                    }
+                    2 => fail(run),
+                    _ => {}
+                },
+                6 => match call!(7, fn(u32) -> i32, 2)? {
+                    r if r < 0 => fail(run),
+                    0 => run.step = 8,
+                    _ => run.step = 7,
+                },
+                7 => match call!(8, fn(u32) -> u32, 2)? {
+                    0 => run.step = 8,
+                    2 => fail(run),
+                    _ => {}
+                },
+                8 => match call!(9, fn(u32) -> u32, 2)? {
+                    0 => run.step = 9,
+                    2 => fail(run),
+                    _ => {}
+                },
+                9 => match call!(10, fn(u32) -> u32, 2)? {
+                    0 => {
+                        let user = call!(11, fn(u32) -> u32, 2)?;
+                        // SAFETY: the user goes where the title's task puts it before its request.
+                        unsafe { std::ptr::write_volatile((base() + USER) as *mut u32, user) };
+                        let context = call!(17, fn() -> u32)?;
+                        call!(12, fn(i32, u32) -> usize, run.slot as i32, context)?;
+                        run.step = 10;
+                    }
+                    2 => fail(run),
+                    _ => {}
+                },
+                10 => match call!(13, fn(u8) -> u32, 1)? {
+                    0 => run.step = 11,
+                    2 => fail(run),
+                    _ => {}
+                },
+                11 => {
+                    call!(14, fn(u32) -> usize, 2)?;
+                    call!(15, fn() -> usize)?;
+                    call!(16, fn(u32) -> usize, 2)?;
+                    run.step = 12;
+                }
+                _ => {
+                    if read::<u8>(CLOSED) == 1 {
+                        return Some(Some(!run.failed));
+                    }
+                }
+            }
+            Some(None)
+        })();
+        match stepped {
+            Some(None) => None,
+            Some(Some(written)) => {
+                *guard = None;
+                Some(written)
+            }
+            // A call it checked at the start is gone from the title's code: none of it is called again.
+            None => {
+                *guard = None;
+                Some(false)
+            }
+        }
+    }
+
+    /// The step a save is on, for the log.
+    pub(crate) fn at() -> Option<(u32, u32)> {
+        RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| (r.slot, r.step))
+    }
+}
+
+pub(crate) use title_save::{at as story_save_at, start as start_story_save, step as step_story_save};
+
+/// A save picked on the Saves tab: YES loads it, NO stays on the page.
+pub fn push_load_confirm_modal(title: u32, body: u32, yes: u32, no: u32) {
+    if LOAD_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let handle = push_alert(title, body, yes, no);
+    if handle == 0 {
+        super::log("menu: load confirmation unavailable, not loading");
+        super::save_names::answer_load(false);
+        return;
+    }
+    LOAD_ALERT_HANDLE.store(handle, Ordering::Release);
+}
+
 fn push_exit_confirm_modal() {
     if EXIT_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
         return;
@@ -1046,6 +1589,16 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
             super::log(&format!("[PengVIn] Preset modal {}", if action == ALERT_ACT_PRIMARY { "CONFIRMED" } else { "CANCELLED" }));
         }
     }
+    let load_expected = LOAD_ALERT_HANDLE.load(Ordering::Acquire);
+    let mut load_answer = None;
+    if load_expected != 0 && event_obj > 0x10000 {
+        let handle = read64(event_obj + 0x08).unwrap_or(0) as u64;
+        let action = read32(event_obj + 0x10).unwrap_or(0);
+        if handle == load_expected {
+            LOAD_ALERT_HANDLE.store(0, Ordering::Release);
+            load_answer = Some(action == ALERT_ACT_PRIMARY);
+        }
+    }
     let expected = EXIT_ALERT_HANDLE.load(Ordering::Acquire);
     let mut confirmed = false;
     if expected != 0 && event_obj > 0x10000 {
@@ -1065,6 +1618,9 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
         }
     }
     orig(mgr, event_obj);
+    if let Some(confirmed) = load_answer {
+        super::save_names::answer_load(confirmed);
+    }
     if let Some(confirmed) = preset_answer {
         super::graphics::answer_preset(confirmed);
     }
@@ -1096,6 +1652,11 @@ unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: 
             super::page::enter_pengvin_page();
             let settings_hash = SETTINGS_EVENT_HASH;
             (orig(&settings_hash, flow_ctx, flags), true)
+        }
+        (Some(h), true) if h == SAVES_EVENT_HASH => {
+            super::log(&format!("[PengVIn] Boot screen SAVES selected (flags={flags:#x}) -> opening the saves picker"));
+            super::save_names::pick_at_boot();
+            (1, true)
         }
         (Some(h), true) if h == EXIT_EVENT_HASH => {
             let src = if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 {
@@ -1176,6 +1737,24 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
         &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28],
         hk_trigger_flow_action as *const () as usize,
         &ORIG_TRIGGER_FLOW,
+        cave_cursor,
+    );
+
+    hook_inline_n(
+        "SaveManager::StartLoad",
+        base + FN_START_LOAD_RVA,
+        &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20],
+        hk_start_load as *const () as usize,
+        &ORIG_START_LOAD,
+        cave_cursor,
+    );
+
+    hook_inline_n(
+        "SaveManager::NewestSave",
+        base + FN_NEWEST_SAVE_RVA,
+        &[0x56, 0x48, 0x83, 0xec, 0x30],
+        hk_newest_save as *const () as usize,
+        &ORIG_NEWEST_SAVE,
         cave_cursor,
     );
 

@@ -75,6 +75,14 @@ extern "win64" fn hk_apply_text(node: usize, disp: usize, mut text: usize, dirty
         }
         if let Some(choice_cstr) = super::page::override_choice_text(node, text) {
             text = choice_cstr.as_ptr() as usize;
+        } else if super::menu::pause_is_open() && text > 0x10000 {
+            let (instead, after) = super::save_names::on_text(node, disp, &peek_cstr(text), dirty);
+            let orig: ApplyTextFn = unsafe { std::mem::transmute(ORIG_APPLY_TEXT.load(Ordering::Acquire)) };
+            orig(node, disp, instead.unwrap_or(text), dirty);
+            if let Some((label, label_disp, named, label_dirty)) = after {
+                orig(label, label_disp, named, label_dirty);
+            }
+            return;
         }
     }
     let orig: ApplyTextFn = unsafe { std::mem::transmute(ORIG_APPLY_TEXT.load(Ordering::Acquire)) };

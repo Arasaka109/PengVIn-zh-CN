@@ -9,13 +9,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::pad::Found;
+use super::pad::SteamClient;
 use crate::thread::{self, Class};
 
 const HIDIOCGRAWINFO: u64 = 0x8008_4803;
 const HIDIOCSFEATURE_64: u64 = 0xc040_4806;
 const MODE_INTERVAL: Duration = Duration::from_secs(3);
 const RUMBLE_INTERVAL: Duration = Duration::from_millis(40);
+const SILENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 pub struct Report {
@@ -43,48 +44,62 @@ pub struct Controller {
     pub node: PathBuf,
     input: File,
     last: Option<Report>,
-    received: Instant,
+    opened: Instant,
+    received: Option<Instant>,
+    present: bool,
     motors: Arc<AtomicU32>,
-    changed: SyncSender<()>,
-    worker: JoinHandle<()>,
+    worker: Option<(SyncSender<()>, JoinHandle<()>)>,
 }
 
 impl Controller {
-    pub fn open(found: &Found) -> io::Result<Self> {
-        let node = found.steam_client().ok_or(io::ErrorKind::NotFound)?;
+    pub fn open(client: &SteamClient, present: bool) -> io::Result<Self> {
         let input = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(node)?;
+            .open(&client.node)?;
         let mut id = [0u16; 4];
         // SAFETY: HIDIOCGRAWINFO writes the 8 bytes `id` holds.
         if unsafe { libc::ioctl(input.as_raw_fd(), HIDIOCGRAWINFO, id.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        if id != [found.bus, 0, found.vendor, found.product] {
+        if id != [client.bus, 0, client.vendor, client.product] {
             return Err(io::ErrorKind::NotFound.into());
         }
-        let output = input.try_clone()?;
+        let mut controller = Self {
+            node: client.node.clone(),
+            input,
+            last: None,
+            opened: Instant::now(),
+            received: None,
+            present,
+            motors: Arc::new(AtomicU32::new(0)),
+            worker: None,
+        };
+        if present {
+            controller.start()?;
+        }
+        Ok(controller)
+    }
+
+    fn start(&mut self) -> io::Result<()> {
+        let output = self.input.try_clone()?;
         let (changed, rx) = mpsc::sync_channel(1);
-        let motors = Arc::new(AtomicU32::new(0));
-        let levels = Arc::clone(&motors);
+        let levels = Arc::clone(&self.motors);
         let worker = thread::spawn(Class::Io, "pengvin-steam", 0, move || {
             drive(output, rx, &levels);
         })?;
-        Ok(Self {
-            node: node.to_owned(),
-            input,
-            last: None,
-            received: Instant::now(),
-            motors,
-            changed,
-            worker,
-        })
+        tracing::info!(path = %self.node.display(), "Steam Controller connected");
+        self.worker = Some((changed, worker));
+        Ok(())
     }
 
     pub fn state(&mut self) -> io::Result<Option<Report>> {
-        if self.worker.is_finished() {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|(_, worker)| worker.is_finished())
+        {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let mut buf = [0u8; 64];
@@ -101,11 +116,20 @@ impl Controller {
             }
             if let Some(report) = Report::parse(&buf[..len]) {
                 self.last = Some(report);
-                self.received = Instant::now();
+                self.received = Some(Instant::now());
             }
         }
-        let age = self.received.elapsed();
-        if age > Duration::from_secs(2) {
+        let Some(received) = self.received else {
+            if self.present && self.opened.elapsed() > SILENCE {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            return Ok(None);
+        };
+        if self.worker.is_none() {
+            self.start()?;
+        }
+        let age = received.elapsed();
+        if age > SILENCE {
             return Err(io::ErrorKind::TimedOut.into());
         }
         if age > Duration::from_millis(250) && self.last.take().is_some() {
@@ -114,10 +138,20 @@ impl Controller {
         Ok(self.last)
     }
 
+    pub fn has_input_node(&self) -> bool {
+        self.present
+    }
+
+    pub fn reported(&self) -> bool {
+        self.received.is_some()
+    }
+
     pub fn rumble(&self, low: u16, high: u16) {
         let levels = u32::from(low) | (u32::from(high) << 16);
-        if self.motors.swap(levels, Ordering::Relaxed) != levels {
-            let _ = self.changed.try_send(());
+        if self.motors.swap(levels, Ordering::Relaxed) != levels
+            && let Some((changed, _)) = &self.worker
+        {
+            let _ = changed.try_send(());
         }
     }
 }

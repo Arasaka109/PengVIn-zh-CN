@@ -240,3 +240,75 @@ fn fluxer_modal_distinguishes_temporary_and_permanent_dismissal() {
     click(&ui, jx, jy);
     assert_eq!((*joined.borrow(), *dismissed.borrow()), (1, 1));
 }
+
+#[test]
+fn stop_using_folder_leaves_the_folder_only_once_asked_to() {
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Ink>().set_motion(false);
+    ui.invoke_skip_intro();
+    ui.global::<App>().set_page(Page::Mods);
+    let mods = ui.global::<Mods>();
+    mods.set_folder("/home/player/mods".into());
+    mods.set_items(ModelRc::new(VecModel::from(vec![ModEntry::default()])));
+    mods.set_in_profile(true);
+    mods.set_own_folder(true);
+    let dropped = Rc::new(RefCell::new(0));
+    let count = dropped.clone();
+    mods.on_drop_folder(move || *count.borrow_mut() += 1);
+    ui.show().expect("show");
+    // (how the question is answered, whether the folder is left)
+    let answers = [("Cancel", false), ("Escape", false), ("a click beside it", false), ("Stop using it", true)];
+    for (answer, leaves) in answers {
+        *dropped.borrow_mut() = 0;
+        surface.frame();
+        let (x, y) = common::button_center(&ui, "Stop using folder");
+        click(&ui, x, y);
+        surface.frame();
+        assert!(mods.get_drop_open(), "{answer}: Stop using folder does not ask");
+        assert_eq!(*dropped.borrow(), 0, "{answer}: the folder is left before the answer");
+        match answer {
+            "Escape" => {
+                let esc: pengvin_gui::slint::SharedString = Key::Escape.into();
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: esc.clone() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text: esc });
+            }
+            "a click beside it" => click(&ui, 20.0, 400.0),
+            label => {
+                let (x, y) = common::button_center(&ui, label);
+                click(&ui, x, y);
+            }
+        }
+        assert!(!mods.get_drop_open(), "{answer}: the question stays open");
+        assert_eq!(*dropped.borrow() == 1, leaves, "{answer}: left the folder {} times", dropped.borrow());
+    }
+}
+
+#[test]
+fn an_empty_mods_page_offers_a_folder_unless_the_config_is_unread() {
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Ink>().set_motion(false);
+    ui.invoke_skip_intro();
+    ui.global::<App>().set_page(Page::Mods);
+    let mods = ui.global::<Mods>();
+    ui.show().expect("show");
+    // (the folder listed, whether the config could not be read, what the empty page offers, what it does not)
+    let cases = [
+        ("", false, "Choose folder", "Review settings"),
+        ("", true, "Review settings", "Choose folder"),
+        ("/home/player/gone", false, "Choose folder", "Review settings"),
+    ];
+    for (folder, unread, offered, not) in cases {
+        mods.set_folder(folder.into());
+        mods.set_problem(if folder.is_empty() { "" } else { "No such file or directory" }.into());
+        mods.set_unread(unread);
+        surface.frame();
+        // The page beside the list: right of its refresh button, down to its links.
+        let (x, top, width, _) = common::button_rects(&ui, "Refresh list")[0];
+        let (_, y, _, height) = common::button_rects(&ui, "Run logs")[0];
+        let beside = |label| common::button_rects(&ui, label).into_iter().any(|(left, at, _, _)| left > x + width && at > top && at < y + height);
+        assert!(beside(offered), "{folder:?}, unread {unread}: {offered} is not offered");
+        assert!(!beside(not), "{folder:?}, unread {unread}: {not} is offered");
+    }
+}

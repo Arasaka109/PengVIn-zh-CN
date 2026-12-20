@@ -3113,8 +3113,11 @@ impl Builds {
 fn exact_spirv_shape(programs: &Programs, job: Job) -> Option<pengvin_shader::SpirvShape> {
     let ready = prepare(programs, job).ok()?;
     let mut total = pengvin_shader::SpirvShape::default();
-    ready.translations(&mut |_: &'static str, _: [u8; 32], translate: &dyn Fn() -> (Duration, Vec<u32>)| {
-        total.add(&pengvin_shader::spirv_shape(&translate().1));
+    let catalog = super::backend::initialized().and_then(|vk| vk.object_store.catalog.as_ref());
+    ready.translations(&mut |_, key, translate: &dyn Fn() -> (Duration, Vec<u32>)| {
+        let shape = catalog.and_then(|c| c.translation_shape(&key))
+            .unwrap_or_else(|| pengvin_shader::spirv_shape(&translate().1));
+        total.add(&shape);
     });
     (total.words > 0).then_some(total)
 }
@@ -4686,8 +4689,25 @@ pub fn run(
         SlowestTracker::new(0),
     )
     .into_sorted_desc();
-    for entry in &mut slowest_builds {
-        entry.shape = exact_spirv_shape(&shared.programs, entry.job);
+    let shapes = Arc::new(Mutex::new((0..slowest_builds.len()).map(|_| None).collect::<Vec<_>>()));
+    let mut next = 0;
+    while next < slowest_builds.len() {
+        shared.adjust_width();
+        let width = (*shared.width.lock().unwrap_or_else(|e| e.into_inner())).max(1);
+        let batch = next..(next + width).min(slowest_builds.len());
+        for i in batch.clone() {
+            let (one, shapes, job) = (Arc::clone(&shared), Arc::clone(&shapes), slowest_builds[i].job);
+            compiler::submit(move || {
+                let shape = exact_spirv_shape(&one.programs, job);
+                shapes.lock().unwrap_or_else(|e| e.into_inner())[i] = shape;
+            });
+        }
+        compiler::drain_pool();
+        next = batch.end;
+    }
+    let shapes = std::mem::take(&mut *shapes.lock().unwrap_or_else(|e| e.into_inner()));
+    for (entry, shape) in slowest_builds.iter_mut().zip(shapes) {
+        entry.shape = shape;
     }
     let summary = format_slowest_summary(
         &slowest_builds,

@@ -21,13 +21,16 @@ pub(crate) fn due(frame: u32) -> bool {
 /// Reads the player on a script the title can identify.
 pub(crate) fn tick(frame: u32, ped_exists: bool, n: &Natives<'_>) {
     LAST_READ.store(frame, Ordering::Relaxed);
-    let (in_vehicle, driver, aircraft) = if ped_exists { read(n) } else { (false, false, false) };
+    let ped = if ped_exists { call(n, Native::PlayerPedId, &[], 2) } else { [0; 16] };
+    let (in_vehicle, driver, aircraft) = read(n, &ped[..2]);
+    let weapon = (ped[0] != 0 && !in_vehicle)
+        .then(|| call(n, Native::GetSelectedPedWeapon, &ped[..2], 1)[0] as u32);
+    rico::keyboard_events::set_selected_weapon(weapon);
     rico::keyboard_events::set_vehicle(in_vehicle, driver, aircraft);
 }
 
 /// (in a vehicle, in its driver's seat, the vehicle is a helicopter or a plane).
-fn read(n: &Natives<'_>) -> (bool, bool, bool) {
-    let ped = call(n, Native::PlayerPedId, &[], 2);
+fn read(n: &Natives<'_>, ped: &[u64]) -> (bool, bool, bool) {
     if ped[0] == 0 {
         return (false, false, false);
     }

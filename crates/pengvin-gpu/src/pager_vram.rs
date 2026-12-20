@@ -55,23 +55,41 @@ pub struct StockBudget {
     limit: usize,
 }
 
+fn room_for_stock(mut sample: BudgetSample, idle: u64, bytes: u64) -> bool {
+    sample.gtt_used = sample.gtt_used.saturating_sub(idle).saturating_add(bytes);
+    sample.gtt_total != 0 && sample.reclaim() == 0
+}
+
+fn host_room() -> i64 {
+    pengvin_linux::mem::available() as i64 - REUSE_HEADROOM as i64
+}
+
 impl StockBudget {
-    pub fn limit(&mut self, idle: usize) -> usize {
+    pub fn limit(&mut self, idle: usize, integrated: bool) -> usize {
         let now = Instant::now();
-        if self.sampled.is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)) {
+        let interval = Duration::from_millis(if integrated { 50 } else { 250 });
+        if self.sampled.is_some_and(|t| now.duration_since(t) < interval) {
             return self.limit;
         }
         let sample = crate::d3d12x::accounts::refresh_budget_sample(Duration::ZERO);
         self.sampled = Some(now);
-        if sample.gtt_total == 0 {
-            self.limit = usize::MAX;
+        if integrated {
+            let threshold = if self.limit == 0 { 2 * GROWTH } else { GROWTH };
+            self.limit = if room_for_stock(sample, idle as u64, threshold) { GROWTH as usize } else { 0 };
         } else {
-            let available = sample.gtt_total.saturating_add(idle as u64).saturating_sub(sample.gtt_used);
-            let ceiling = |free: u64| {
-                let small = free.saturating_sub(GTT_BIND_FLOOR).min(GROWTH);
-                (free.saturating_sub(REUSE_HEADROOM).max(small) / GROWTH * GROWTH) as usize
+            let host = (host_room() + idle as i64).max(0) as u64;
+            let gtt = if sample.gtt_total == 0 {
+                u64::MAX
+            } else {
+                sample.gtt_total.saturating_add(idle as u64).saturating_sub(sample.gtt_used)
             };
-            self.limit = self.limit.clamp(ceiling(available.saturating_sub(GROWTH)), ceiling(available));
+            let ceiling = |margin| {
+                let free = gtt.saturating_sub(margin);
+                let small = free.saturating_sub(GTT_BIND_FLOOR).min(GROWTH);
+                let available = free.saturating_sub(REUSE_HEADROOM).max(small).min(host.saturating_sub(margin));
+                (available / GROWTH * GROWTH) as usize
+            };
+            self.limit = self.limit.clamp(ceiling(GROWTH), ceiling(0));
         }
         self.limit
     }
@@ -755,13 +773,23 @@ pub fn drain_slab_blocks() -> Vec<usize> {
     store(Store::drain_slab_blocks)
 }
 
-pub fn cold_pool_limit() -> usize {
-    let shortage = crate::d3d12x::accounts::ram_side_budget().ram_side_room().min(0).unsigned_abs();
+pub fn cold_pool_limit(integrated: bool) -> usize {
+    let sample = crate::d3d12x::accounts::ram_side_budget();
+    let shortage = if integrated {
+        sample.reclaim()
+    } else {
+        sample.ram_side_room().min(host_room()).min(0).unsigned_abs()
+    };
     shortage.min(GROWTH).div_ceil(BLOCK as u64) as usize
 }
 
-pub fn can_pregrow_pools() -> bool {
-    crate::d3d12x::accounts::refresh_budget_sample(Duration::ZERO).ram_side_room() >= GROWTH as i64
+pub fn can_pregrow_pools(integrated: bool) -> bool {
+    let sample = crate::d3d12x::accounts::refresh_budget_sample(Duration::ZERO);
+    if integrated {
+        room_for_stock(sample, 0, GROWTH)
+    } else {
+        sample.ram_side_room().min(host_room()) >= GROWTH as i64
+    }
 }
 
 pub fn can_pregrow() -> bool {

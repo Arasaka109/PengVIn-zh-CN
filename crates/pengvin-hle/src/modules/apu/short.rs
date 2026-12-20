@@ -1,4 +1,5 @@
-use opus_pure::OpusDecoder;
+use super::Voice;
+use kodecs_opus::{Decoder, Error};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -10,10 +11,8 @@ const MAX_FRAMES: usize = 960;
 struct Packet {
     data: Box<[u8]>,
     pcm: Box<[f32]>,
-    frames: usize,
 }
 
-#[derive(Default)]
 pub(super) struct Clip {
     channels: usize,
     packets: Vec<Packet>,
@@ -84,35 +83,35 @@ impl Clips {
 
     pub(super) fn decode(
         &mut self,
-        history: &mut History,
-        decoder: &mut OpusDecoder,
+        voice: &mut Voice,
         data: &[u8],
-        frames: usize,
         out: &mut [f32],
-    ) -> opus_pure::Result<usize> {
-        let eligible = frames <= MAX_FRAMES && data.len() <= 1276 && !data.is_empty();
+    ) -> Result<usize, Error> {
+        let history = &mut voice.history;
+        let frames = out.len() / voice.channels;
+        let eligible = frames <= MAX_FRAMES && data.len() <= 1276;
         if matches!(history, History::Start) {
             *history = if eligible {
-                self.start(decoder.channels(), data)
+                self.start(voice.channels, data)
             } else {
                 History::Live
             };
         }
         if let History::Playing(clip, pos) = history {
             if let Some(p) = clip.packets.get(*pos)
-                && p.frames == frames
+                && p.pcm.len() == out.len()
                 && p.data.as_ref() == data
             {
-                out[..p.pcm.len()].copy_from_slice(&p.pcm);
+                out.copy_from_slice(&p.pcm);
                 *pos += 1;
                 return Ok(frames);
             }
             let clip = clip.clone();
             let count = *pos;
             *history = History::Live;
-            restore(decoder, &clip.packets[..count])?;
+            restore(&mut voice.decoder, &clip.packets[..count])?;
         }
-        let result = decoder.decode(data, frames, out);
+        let result = voice.decoder.decode_float(data, out);
         if let History::Recording(i) = *history {
             if eligible
                 && result.as_ref().is_ok_and(|&n| n == frames)
@@ -121,8 +120,7 @@ impl Clips {
             {
                 clip.packets.push(Packet {
                     data: data.into(),
-                    pcm: out[..frames * decoder.channels()].into(),
-                    frames,
+                    pcm: Box::from(&*out),
                 });
             } else {
                 self.0[i] = Slot::Empty;
@@ -134,14 +132,10 @@ impl Clips {
 }
 
 #[inline(never)]
-fn restore(decoder: &mut OpusDecoder, packets: &[Packet]) -> opus_pure::Result<()> {
+fn restore(decoder: &mut Decoder, packets: &[Packet]) -> Result<(), Error> {
     let mut scratch = [0.; MAX_FRAMES * 2];
     for packet in packets {
-        decoder.decode(
-            &packet.data,
-            packet.frames,
-            &mut scratch[..packet.pcm.len()],
-        )?;
+        decoder.decode_float(&packet.data, &mut scratch[..packet.pcm.len()])?;
     }
     Ok(())
 }

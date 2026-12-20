@@ -598,3 +598,27 @@ fn a_readme_is_read_to_its_end_before_the_focus_leaves_it() {
     let up = read(UP, 0.0);
     assert!(up.is_sorted_by(|a, b| a < b && b - a < page), "{up:?}");
 }
+
+#[test]
+fn b_closes_the_stop_using_folder_question_wherever_the_focus_went() {
+    let (surface, ui) = launcher(Page::Mods);
+    let mods = ui.global::<Mods>();
+    mods.set_folder("/home/player/mods".into());
+    mods.set_items(ModelRc::new(VecModel::from(vec![ModEntry::default()])));
+    mods.set_in_profile(true);
+    mods.set_own_folder(true);
+    let dropped = Rc::new(Cell::new(0));
+    let count = dropped.clone();
+    mods.on_drop_folder(move || count.set(count.get() + 1));
+    let left = Action::Move(Direction::Left);
+    // The moves before B: one can take the focus out of the question, to the page behind it.
+    let moves: [&[Action]; 5] = [&[], &[UP], &[DOWN], &[left], &[RIGHT]];
+    for (case, before) in moves.into_iter().enumerate() {
+        mods.set_drop_open(true);
+        surface.frame();
+        press(&surface, &ui, before);
+        press(&surface, &ui, &[Action::Cancel]);
+        assert!(!mods.get_drop_open(), "moves {case}: B leaves the question open");
+        assert_eq!(dropped.get(), 0, "moves {case}: B left the folder");
+    }
+}

@@ -703,6 +703,10 @@ impl VkBackend {
     }
 
     pub(crate) fn create_family_pool(&self, family: u32) -> Option<VkCommandPool> {
+        self.try_create_family_pool(family).ok()
+    }
+
+    pub(super) fn try_create_family_pool(&self, family: u32) -> Result<VkCommandPool, VkResult> {
         let info = VkCommandPoolCreateInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             pNext: std::ptr::null(),
@@ -713,10 +717,14 @@ impl VkBackend {
         let res = unsafe {
             (self.ctx.dev.create_command_pool)(self.device, &info, std::ptr::null(), &mut pool)
         };
-        if res == VK_SUCCESS {
-            COMMAND_POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(pool, 0);
+        if res != VK_SUCCESS {
+            return Err(res);
         }
-        (res == VK_SUCCESS).then_some(pool)
+        if pool == VK_NULL_HANDLE {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        COMMAND_POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(pool, 0);
+        Ok(pool)
     }
 
     pub(crate) fn destroy_command_pool(&self, pool: VkCommandPool) {
@@ -740,6 +748,17 @@ impl VkBackend {
         pool: VkCommandPool,
         secondary: bool,
     ) -> Option<VkCommandBuffer> {
+        self.try_allocate_command_buffer(pool, secondary).ok()
+    }
+
+    pub(super) fn try_allocate_command_buffer(
+        &self,
+        pool: VkCommandPool,
+        secondary: bool,
+    ) -> Result<VkCommandBuffer, VkResult> {
+        if pool == VK_NULL_HANDLE {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
         let info = VkCommandBufferAllocateInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             pNext: std::ptr::null(),
@@ -753,10 +772,14 @@ impl VkBackend {
         };
         let mut cmd = 0usize;
         let res = unsafe { (self.ctx.dev.allocate_command_buffers)(self.device, &info, &mut cmd) };
-        if res == VK_SUCCESS && cmd != 0 {
-            *COMMAND_POOLS.lock().unwrap_or_else(|e| e.into_inner()).entry(pool).or_default() += 1;
+        if res != VK_SUCCESS {
+            return Err(res);
         }
-        (res == VK_SUCCESS && cmd != 0).then_some(cmd)
+        if cmd == 0 {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        *COMMAND_POOLS.lock().unwrap_or_else(|e| e.into_inner()).entry(pool).or_default() += 1;
+        Ok(cmd)
     }
 
     /// Mesa's common command pool keeps freed command buffers (`vk_command_buffer_recycle_or_destroy`); trimming the pool destroys them.
@@ -839,26 +862,44 @@ impl VkBackend {
     }
 
     pub(crate) fn begin_command_buffer_for(&self, cmd: VkCommandBuffer, owner: u64, order_queries: impl FnOnce() -> Option<u32>) -> bool {
+        self.try_begin_command_buffer_for(cmd, owner, order_queries).is_ok()
+    }
+
+    pub(super) fn try_begin_command_buffer_for(
+        &self,
+        cmd: VkCommandBuffer,
+        owner: u64,
+        order_queries: impl FnOnce() -> Option<u32>,
+    ) -> Result<(), VkResult> {
         let info = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
             flags: VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
             pInheritanceInfo: std::ptr::null(),
         };
-        let begun = unsafe { (self.ctx.dev.begin_command_buffer)(cmd, &info) == VK_SUCCESS };
-        if pengvin_probe::ON && begun {
+        let res = unsafe { (self.ctx.dev.begin_command_buffer)(cmd, &info) };
+        if res != VK_SUCCESS {
+            return Err(res);
+        }
+        if pengvin_probe::ON {
             crate::vk::probe::began_ordered(cmd, owner, info.flags, order_queries);
         }
-        begun
+        Ok(())
     }
 
     pub(crate) fn end_command_buffer(&self, cmd: VkCommandBuffer) -> bool {
-        crate::vk::probe::ending(cmd);
-        unsafe { (self.ctx.dev.end_command_buffer)(cmd) == VK_SUCCESS }
+        self.try_end_command_buffer(cmd).is_ok()
     }
 
-    pub(crate) fn reset_command_buffer(&self, cmd: VkCommandBuffer) -> bool {
-        unsafe { (self.ctx.dev.reset_command_buffer)(cmd, 0) == VK_SUCCESS }
+    pub(super) fn try_end_command_buffer(&self, cmd: VkCommandBuffer) -> Result<(), VkResult> {
+        crate::vk::probe::ending(cmd);
+        let res = unsafe { (self.ctx.dev.end_command_buffer)(cmd) };
+        if res == VK_SUCCESS { Ok(()) } else { Err(res) }
+    }
+
+    pub(super) fn reset_command_buffer(&self, cmd: VkCommandBuffer) -> Result<(), VkResult> {
+        let res = unsafe { (self.ctx.dev.reset_command_buffer)(cmd, 0) };
+        if res == VK_SUCCESS { Ok(()) } else { Err(res) }
     }
 
     pub(crate) fn semaphore_value(&self, sem: VkSemaphore) -> u64 {

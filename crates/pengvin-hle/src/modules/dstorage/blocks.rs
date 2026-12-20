@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const MIB: usize = 1 << 20;
+pub(super) const RESERVE: usize = 3072 * MIB;
+pub(super) const REFRESH: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Key {
@@ -40,53 +42,16 @@ pub(super) fn clear() {
     }
 }
 
-fn counter(text: &str, name: &str) -> Option<usize> {
-    text.lines().find_map(|line| {
-        let (key, value) = line.split_once(' ')?;
-        if key != name {
-            return None;
-        }
-        value.split_whitespace().next()?.parse().ok()
-    })
-}
-
-fn available() -> usize {
-    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mut free = counter(&info, "MemAvailable:")
-        .unwrap_or_default()
-        .saturating_mul(1024);
-    if let Ok(group) = std::fs::read_to_string("/proc/self/cgroup")
-        && let Some(path) = group.lines().find_map(|line| line.strip_prefix("0::/"))
-    {
-        let root = std::path::Path::new("/sys/fs/cgroup");
-        let here = root.join(path);
-        for dir in here.ancestors().take_while(|dir| *dir != root) {
-            let bytes = |name| {
-                std::fs::read_to_string(dir.join(name))
-                    .ok()?
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-            };
-            let Some(limit) = ["memory.max", "memory.high"]
-                .into_iter()
-                .filter_map(bytes)
-                .min()
-            else {
-                continue;
-            };
-            let Some(used) = bytes("memory.current") else {
-                return 0;
-            };
-            let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
-            let cold = counter(&stat, "inactive_file")
-                .unwrap_or_default()
-                .saturating_sub(counter(&stat, "file_dirty").unwrap_or_default())
-                .saturating_sub(counter(&stat, "file_writeback").unwrap_or_default());
-            free = free.min(limit.saturating_sub(used.saturating_sub(cold / 2)));
-        }
+pub(super) fn available() -> (Instant, usize) {
+    static SAMPLE: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let cached = *SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(reading) = cached && reading.0.elapsed() < REFRESH {
+        return reading;
     }
-    free
+    let bytes = pengvin_linux::mem::available();
+    let reading = (Instant::now(), bytes);
+    *SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(reading);
+    reading
 }
 
 impl Blocks {
@@ -112,26 +77,25 @@ impl Blocks {
 fn ready(cache: &'static OnceLock<Mutex<Blocks>>, cap: usize) -> MutexGuard<'static, Blocks> {
     let mut c = blocks(cache);
     let now = Instant::now();
-    if c.refreshing
-        || c.checked
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-    {
+    if c.refreshing || c.checked.is_some_and(|last| now.duration_since(last) < REFRESH) {
         return c;
     }
     c.checked = Some(now);
     c.refreshing = true;
     drop(c);
-    let limit = (available().saturating_sub(3072 * MIB) / 16).min(cap);
+    let (sampled, free) = available();
+    let limit = (free.saturating_sub(RESERVE) / 16).min(cap);
     let mut c = blocks(cache);
     if c.checked == Some(now) {
         c.refreshing = false;
         if limit == 0 {
             let retired = std::mem::take(&mut *c);
-            c.checked = Some(now);
+            c.checked = Some(sampled);
             drop(c);
             drop(retired);
             return blocks(cache);
         }
+        c.checked = Some(sampled);
         c.limit = limit;
         if c.bytes > limit {
             let dropped = c.make_room(0);

@@ -449,6 +449,12 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         use std::io::Write;
         let _ = writeln!(&log, "pcie           {}", link.summary());
     }
+    for note in &plan.notes {
+        if let plan::Note::Files(_, text) = note {
+            use std::io::Write;
+            let _ = writeln!(&log, "{text}");
+        }
+    }
     record::link(&log_path, "last.log");
     reporter.event(Event::Started {
         run: run.clone(),
@@ -600,7 +606,10 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     let kernel = record::kernel_log(&clock::journal(started), &logs.join(format!("{run}.kernel.log")));
     let kernel_report = record::scan_kernel(kernel.as_deref(), title_pid, &plan.gpus);
     let lost = ran.said.iter().any(|message| matches!(message, Message::DeviceLost { .. }));
-    let outcome = record::outcome(exit, child::stopped(), lost, &kernel_report, dump);
+    let interrupted = diagnostics.as_ref()
+        .and_then(|recorder| recorder.interrupted(exit))
+        .unwrap_or_else(child::stopped);
+    let outcome = record::outcome(exit, interrupted, lost, &kernel_report, dump);
     let profiled = recording.finish(exit.code(), outcome, reporter);
     let lost_why: Vec<&str> = ran
         .said
@@ -611,7 +620,10 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         })
         .collect();
     let rebar_off = plan.bus.as_ref().and_then(bus::Bus::rebar) == Some(false);
-    let cause = record::cause(outcome, &kernel_report, &lost_why, rebar_off);
+    let ended_for_memory = ran.said.iter().any(|message| matches!(message, Message::OutOfMemory { .. }));
+    let cause = ended_for_memory
+        .then_some(record::Cause::SystemMemory)
+        .or_else(|| record::cause(outcome, &kernel_report, &lost_why, rebar_off));
     if let Some(recorder) = diagnostics {
         recorder.finish(exit, outcome, &crate::diagnostics::gpu::Evidence {
             said: &ran.said,

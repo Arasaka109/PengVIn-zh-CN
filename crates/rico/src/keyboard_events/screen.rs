@@ -1,7 +1,7 @@
 use super::{
-    ActionTable, CELLPHONE_ZOOM, HOTWIRE_ACTION, MAP_ACCEPT_ACTION, MAP_MOVE_ACTION, MENU_ACTIONS,
-    MOVE_LR, MOVE_UD, PLAY_ACTION, VEH_ACCEL_ACTION, action_active, active_actions, joaat, read32,
-    screen_prompts,
+    ActionTable, CELLPHONE_ZOOM, CURSOR_ACCEPT_ACTION, HOTWIRE_ACTION, MAP_ACCEPT_ACTION,
+    MAP_MOVE_ACTION, MENU_ACTIONS, MOVE_LR, MOVE_UD, PLAY_ACTION, VEH_ACCEL_ACTION, action_active,
+    active_actions, joaat, read32, screen_prompts, trigger_minigame_now,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -59,7 +59,13 @@ macro_rules! capture_flags {
 }
 
 capture_flags!(menu: 0, map: 1, free_move: 2, wheel: 3, tabs: 4, phone: 5, hotwire: 6,
-    rotate: 7, gym: 8, vehicle: 9, walking: 10, cue: 11, valid: 12, preview: 13, lure: 14);
+    rotate: 7, gym: 8, vehicle: 9, walking: 10, cue: 11, valid: 12, preview: 13, lure: 14,
+    trigger_minigame: 15, script_stick: 16);
+
+/// Whether no menu action other than [`CURSOR_ACCEPT_ACTION`] is active (Pause, Map, etc.).
+pub(super) fn no_real_menu(on: impl Fn(u32) -> bool) -> bool {
+    !MENU_ACTIONS.into_iter().any(|id| id != CURSOR_ACCEPT_ACTION && on(id))
+}
 
 pub fn capture() -> Capture {
     Capture::read(CAPTURE.load(Ordering::Acquire))
@@ -99,7 +105,10 @@ impl Capture {
 
     pub(super) fn resolve(mut self, on: impl Fn(u32) -> bool, held: bool, radial: bool) -> Self {
         self.walking = on(PLAY_ACTION);
-        self.menu = !held && !self.walking && MENU_ACTIONS.into_iter().any(&on);
+        self.menu = !held
+            && !self.walking
+            && MENU_ACTIONS.into_iter().any(&on)
+            && !(self.script_stick && no_real_menu(&on) && !on(VEH_ACCEL_ACTION));
         self.wheel = held || (!self.menu && radial);
         self.free_move = self.menu && (on(MOVE_LR) || on(MOVE_UD));
         self.map = self.menu && !self.free_move && (on(MAP_MOVE_ACTION) || on(MAP_ACCEPT_ACTION));
@@ -117,7 +126,10 @@ impl Capture {
         if table.find(PLAY_ACTION) == 0 {
             return self;
         }
-        self.resolve(|id| action_active(table.find(id)), self.wheel, false)
+        let on = |id| action_active(table.find(id));
+        let mut resolved = self.resolve(on, self.wheel, false);
+        resolved.trigger_minigame = resolved.menu && !on(VEH_ACCEL_ACTION) && no_real_menu(on) && trigger_minigame_now();
+        resolved
     }
 }
 
@@ -270,6 +282,21 @@ mod tests {
         ];
         for (what, active, want) in cases {
             assert_eq!(mouse_on_right_stick(active), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn script_stick_suppresses_only_cursor_only_menus_outside_vehicles() {
+        let cases: &[(&str, bool, &[u32], bool)] = &[
+            ("cursor-only without script_stick", false, &[CURSOR_ACCEPT_ACTION], true),
+            ("cursor-only with script_stick", true, &[CURSOR_ACCEPT_ACTION], false),
+            ("real menu action with script_stick", true, &[CURSOR_ACCEPT_ACTION, MENU_ACTIONS[0]], true),
+            ("vehicle accel with script_stick", true, &[CURSOR_ACCEPT_ACTION, VEH_ACCEL_ACTION], true),
+        ];
+        for &(what, script_stick, active, want_menu) in cases {
+            let c = Capture { script_stick, ..Capture::default() }
+                .resolve(|id| active.contains(&id), false, false);
+            assert_eq!(c.menu, want_menu, "{what}");
         }
     }
 }

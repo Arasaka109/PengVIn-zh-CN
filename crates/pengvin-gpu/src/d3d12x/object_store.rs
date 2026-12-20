@@ -914,11 +914,10 @@ mod read_ahead {
 
     static STARTED: OnceLock<()> = OnceLock::new();
 
+    /// Only in the title's process, whatever its executable is called: the precompile step, tests and tools open
+    /// stores too.
     pub(super) fn on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n == "pengvin")).unwrap_or(false)
-        })
+        warm::listing()
     }
 
     pub(super) fn start(root: &Path) {
@@ -1110,6 +1109,29 @@ mod tests {
             // Assert
             assert_eq!(got, want, "{what}");
         }
+    }
+
+    #[test]
+    fn a_translator_update_keeps_priorities_until_the_new_store_observes_the_variant() {
+        let (scratch, old) = fresh();
+        let id = test_identity();
+        let variant = key(1, 2);
+        let stage = key(3, 4);
+        old.save(&stage, &[0x55; 32]).unwrap();
+        let prior = old.catalog.as_ref().unwrap();
+        prior.job(&variant, &[stage], 80_000, catalog::Outcome::Ready);
+        prior.learn(2, 30, &[(variant, 80_000)]);
+        assert!(prior.covered(&variant));
+
+        let other = ObjectStore::open(scratch.path().to_path_buf(), ObjectStoreIdentity { device: (0x1002, 0x73df), ..id });
+        assert!(other.catalog.as_ref().unwrap().history().is_empty());
+        let new = ObjectStore::open(scratch.path().to_path_buf(), ObjectStoreIdentity { translator: [0x44; 32], ..id });
+        let catalog = new.catalog.as_ref().unwrap();
+        assert_eq!(catalog.history()[&variant].waits, 80_000);
+        assert!(!catalog.covered(&variant));
+        catalog.learn(1, 5, &[(variant, 100)]);
+        let observed = catalog.history()[&variant];
+        assert_eq!((observed.phase, observed.waits, observed.runs), (1, 100, 1));
     }
 
     #[test]

@@ -6005,14 +6005,25 @@ impl<'a> LoweringCtx<'a> {
             && !self.software_only && !self.cfg.uses_dynamic_vgprs
             && self.resource_barrier_memory & MEM_SEM_UNIFORM_MEMORY == 0;
         self.reductions.clear();
+        let entry = self.w64.lds_in.get(blk.id).copied().filter(|_| self.opts.target.native_lanes());
+        let mut fences = super::wave64::lds_transitions(insts, wave64, entry);
+        let mut fence = fences.next().unwrap_or(insts.len());
         let mut i = 0;
         while i < insts.len() {
+            if i == fence {
+                self.close_fused_group();
+                self.flush_pending_rfl();
+                let sub = self.b.const_u32(SCOPE_SUBGROUP);
+                let sem = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY);
+                self.b.emit(OP_CONTROL_BARRIER, &[sub, sub, sem]);
+                fence = fences.next().unwrap_or(insts.len());
+            }
             self.exec_nonempty = state.as_ref().is_some_and(|s| s.exec_nonempty());
             let all = state
                 .as_ref()
                 .is_some_and(|s| s.exec == super::execflow::ALL);
             if headers && (!self.cfg.modifies_exec || all)
-                && let Some(end) = self.read_wave_headers(insts, i, &reductions)?
+                && let Some(end) = self.read_wave_headers(&insts[..fence], i, &reductions)?
             {
                 step(&mut state, &insts[i..end]);
                 i = end;
@@ -6021,7 +6032,7 @@ impl<'a> LoweringCtx<'a> {
             if self.cfg.modifies_exec
                 && !all
                 && let Some(plan) = super::execflow::plan_region(
-                    insts,
+                    &insts[..fence],
                     i,
                     self.wave64,
                     self.quads,

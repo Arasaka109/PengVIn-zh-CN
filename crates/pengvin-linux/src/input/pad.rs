@@ -19,6 +19,8 @@ const DUALSHOCK4: [u16; 2] = [0x05c4, 0x09cc];
 const EIGHTBITDO: u16 = 0x2dc8;
 const ULTIMATE2: [u16; 2] = [0x6011, 0x6012];
 
+const HID_GROUP_STEAM: u16 = 0x0103;
+
 const BUS_USB: u16 = 0x0003;
 const BUS_BLUETOOTH: u16 = 0x0005;
 
@@ -162,6 +164,43 @@ impl Found {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteamClient {
+    pub node: PathBuf,
+    pub bus: u16,
+    pub vendor: u16,
+    pub product: u16,
+}
+
+pub fn steam_clients(dev: &Path, sys: &Path) -> Vec<SteamClient> {
+    let mut clients: Vec<SteamClient> = fs::read_dir(sys.join("class/hidraw"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let hid = entry.path().join("device");
+            let uevent = fs::read_to_string(hid.join("uevent")).ok()?;
+            let group = uevent
+                .lines()
+                .find_map(|line| line.strip_prefix("MODALIAS=hid:b"))
+                .and_then(|alias| alias.get(5..9))
+                .and_then(|group| u16::from_str_radix(group, 16).ok());
+            if group != Some(HID_GROUP_STEAM) {
+                return None;
+            }
+            let (bus, vendor, product) = parse_hid_id(&uevent)?;
+            (Kind::of(vendor, product) == Kind::SteamController2026).then(|| SteamClient {
+                node: dev.join(entry.file_name()),
+                bus,
+                vendor,
+                product,
+            })
+        })
+        .collect();
+    clients.sort_by(|a, b| a.node.cmp(&b.node));
+    clients
+}
+
 pub fn scan(dev: &Path, sys: &Path) -> Vec<Found> {
     let nodes: Vec<(String, String)> = event_nodes(sys)
         .into_iter()
@@ -299,7 +338,10 @@ fn sysfs_id(device: &Path, field: &str) -> Option<u16> {
 }
 
 fn hid_id(hid: &Path) -> Option<(u16, u16, u16)> {
-    let uevent = fs::read_to_string(hid.join("uevent")).ok()?;
+    parse_hid_id(&fs::read_to_string(hid.join("uevent")).ok()?)
+}
+
+fn parse_hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
     let value = uevent.lines().find_map(|l| l.strip_prefix("HID_ID="))?;
     let mut parts = value.split(':').map(|p| u32::from_str_radix(p, 16).ok());
     let bus = parts.next()??;

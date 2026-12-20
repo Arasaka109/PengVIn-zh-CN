@@ -31,7 +31,7 @@ fn operation(why: &str) -> Operation {
         Some("in vkWaitForFences") => Operation::FenceWait,
         Some("waiting for the arena") => Operation::ArenaWait,
         Some("waiting for card memory") => Operation::CardMemoryWait,
-        Some("before PresentX") => Operation::Present,
+        Some("before PresentX" | "during PresentX" | "in vkQueuePresentKHR") => Operation::Present,
         _ => Operation::Other,
     }
 }

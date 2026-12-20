@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use pengvin_core::diagnostics::{Baseline, Environment, Payload, perf::Performance};
 use pengvin_gpu::vk::context::Adapter;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
-use pengvin_win32::window::NativeWindow;
 use serde::{Deserialize, Serialize};
 
 use super::storage;
@@ -53,8 +52,7 @@ fn device(adapter: &Adapter, driver: u32) {
             driver,
             integrated: adapter.integrated,
             vram_mib: adapter.local_vram_mib,
-            wayland: pengvin_win32::window::title_window()
-                .map(|w| matches!(w, NativeWindow::Wayland { .. })),
+            wayland: pengvin_win32::window::connected_to_wayland(),
         }));
     }
 }

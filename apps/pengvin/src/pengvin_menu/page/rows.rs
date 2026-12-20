@@ -112,6 +112,9 @@ fn note_row(map: &mut Vec<(usize, u32)>, node: usize, sid: Option<u32>) {
 }
 
 fn stepper_label(sid: u32, at: usize) -> Option<&'static [u8]> {
+    if sid == save_names::SID_PLAYTHROUGH {
+        return save_names::playthrough_label(at);
+    }
     if mods::is_mod_config_sid(sid) {
         return mods::lookup_mod_choice_label(sid, at);
     }

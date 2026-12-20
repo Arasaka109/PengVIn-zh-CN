@@ -27,10 +27,10 @@ tracing.workspace = true
 blake3.workspace = true
 libc.workspace = true
 libloading = "0.8.9"
+tempfile.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

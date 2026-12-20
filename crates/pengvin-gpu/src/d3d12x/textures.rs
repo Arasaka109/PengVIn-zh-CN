@@ -273,14 +273,23 @@ mod retile_reach_stats {
     }
 }
 
-// Readback moves a whole 2 MiB page to RAM. For R32 float targets this costs GPU
-// time even when restricted to the 256×256 grid. Keep the two smaller simulation
-// grids CPU-local when they allow both render-target and unordered access.
-fn linear_2d_keep(format: crate::vk::ffi::VkFormat, width: u64, height: u32, flags: u32) -> crate::um::Keep {
+// A readback page goes to RAM whole, with whatever card target shares its 2 MiB. After a settings
+// rebuild the small grids land beside pieces of full-size targets, and the passes that read those
+// slow down. So readback placement is opt-in: linear R32 float targets that allow unordered access,
+// and the two small simulation grids the title's workers read on the CPU, when they allow both
+// render-target and unordered access.
+fn linear_2d_keep(format: crate::vk::ffi::VkFormat, width: u64, height: u32, flags: u32, readback: bool) -> crate::um::Keep {
     use crate::um::Keep;
-    use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32G32_SFLOAT};
+    use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT};
 
-    const TARGET_AND_UAV: u32 = 0x1 | 0x4;
+    const UAV: u32 = 0x4;
+    const TARGET_AND_UAV: u32 = 0x1 | UAV;
+    if !readback {
+        return Keep::Card;
+    }
+    if format == VK_FORMAT_R32_SFLOAT && flags & UAV != 0 {
+        return Keep::LinearReadback;
+    }
     if flags & TARGET_AND_UAV != TARGET_AND_UAV {
         return Keep::Card;
     }
@@ -339,7 +348,7 @@ pub(crate) struct TrackedTexture {
     residency: u64,
     pinned: Vec<u64>,
     born: u64,
-    made_in: u64,
+    credit_through: u64,
     retiles: u64,
     first: u32,
     reach: u64,
@@ -409,7 +418,7 @@ impl TrackedTexture {
             residency: 0,
             pinned: Vec::new(),
             born: 0,
-            made_in: 0,
+            credit_through: 0,
             retiles: 0,
             first: 0,
             reach: size,
@@ -491,13 +500,8 @@ impl TrackedTexture {
             return Keep::Card;
         }
         let format = image.format_info.vk_format;
-        if format == crate::vk::ffi::VK_FORMAT_R32_SFLOAT
-            && self.desc.flags & 0x4 != 0
-            && crate::settings::settings().linear_readback
-        {
-            return Keep::LinearReadback;
-        }
-        linear_2d_keep(format, self.desc.width, self.desc.height, self.desc.flags)
+        let readback = crate::settings::settings().linear_readback;
+        linear_2d_keep(format, self.desc.width, self.desc.height, self.desc.flags, readback)
     }
 
     fn touch_audit(&self, frame: u64) {
@@ -549,7 +553,10 @@ impl TrackedTexture {
         if std::mem::replace(&mut self.released, released) == released {
             return false;
         }
+        const REBUILD_FRAMES: u64 = 60;
+        self.credit_through = if released { crate::frame::current() + REBUILD_FRAMES } else { 0 };
         self.set_returning(released);
+        crate::um::released_images(&self.pinned, released);
         spans::set(id, self.va, (!released).then_some(self.size));
         let mut held = RELEASED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if released {
@@ -558,6 +565,10 @@ impl TrackedTexture {
             held.remove(&id);
         }
         true
+    }
+
+    fn credit_expired(&self, frame: u64) -> bool {
+        self.credit_through != 0 && frame > self.credit_through
     }
 
     fn mortal(&self) -> bool {
@@ -2374,22 +2385,25 @@ fn retire_released(frame: u64) {
                 .iter()
                 .filter_map(|&id| {
                     let e = store.entries.get(&id).filter(|e| e.released)?;
-                    Some((id, e.native?.image))
+                    Some((id, e.native?.image, e.credit_expired(frame)))
                 })
                 .collect()
         };
-        let counts =
-            slot_map::counts_of(&entries.iter().map(|&(_, image)| image).collect::<Vec<_>>());
-        for ((id, _), count) in entries.into_iter().zip(counts) {
-            if count != 0 {
+        let counts = slot_map::counts_of(&entries.iter().map(|&(_, image, _)| image).collect::<Vec<_>>());
+        for ((id, _, expired), count) in entries.into_iter().zip(counts) {
+            if count != 0 && !expired {
                 continue;
             }
             let mut store = write_store();
-            let Some(e) = store.entries.get(&id).filter(|e| e.released) else {
+            let Some(e) = store.entries.get_mut(&id).filter(|e| e.released) else {
                 continue;
             };
+            if e.credit_expired(frame) {
+                e.set_returning(false);
+                e.credit_through = 0;
+            }
             let seq = e.seq.load(std::sync::atomic::Ordering::Relaxed);
-            if claim_entry(e, seq) == slot_map::Verdict::Go {
+            if count == 0 && claim_entry(e, seq) == slot_map::Verdict::Go {
                 store.retire_given_back(id, frame);
             }
         }
@@ -2598,8 +2612,7 @@ fn ensure_reaching_urgent(
     }
     let e = store.entries.get_mut(&id)?;
     e.born = sync::now();
-    e.made_in = crate::frame::current();
-    e.touched_frame.store(e.made_in, std::sync::atomic::Ordering::Relaxed);
+    e.touched_frame.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
     e.bound_reason = bound_reason;
     e.native = Some(native);
     e.defer_floor.store(0, std::sync::atomic::Ordering::Release);
@@ -2758,15 +2771,9 @@ pub(crate) fn with_view<R>(
         return Some((value, urgent));
     }
     if let Some(job) = urgent {
-        give_back_urgent(job);
+        sync::enqueue_urgent(job, None);
     }
     None
-}
-
-pub(crate) fn give_back_urgent(job: RetileJob) {
-    sync::init_image(job.image.clone());
-    job.image.set_urgent_init_pending(false);
-    requeue_runs(&job, &job.runs);
 }
 
 fn view_claim(key: ImageViewKey) -> Claim {
@@ -3402,10 +3409,14 @@ pub(crate) fn read_through_unmirrored_slot(va: u64) {
     }
 }
 
+pub(super) fn promotions_pending() -> bool {
+    PROMOTED_ANY.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) fn take_promoted() -> Vec<RetileJob> {
     use std::sync::atomic::Ordering;
     promote_lowered();
-    if !PROMOTED_ANY.load(Ordering::Acquire) {
+    if !promotions_pending() {
         return Vec::new();
     }
     let mut ids = {
@@ -3819,7 +3830,8 @@ fn requeue_runs(job: &RetileJob, runs: &[(u32, u32, u32)]) {
             let start = e.index(mip, layer);
             e.levels[start..start + count as usize].iter_mut().for_each(Level::invalidate);
         }
-        e.queue().then_some(id)
+        let queue = if job.image.urgent_init_pending() { promote(id, e) } else { e.queue() };
+        queue.then_some(id)
     };
     if let Some(id) = queued {
         extend_dirty([id]);
@@ -3962,6 +3974,66 @@ fn residency_judged(e: &TrackedTexture) -> Option<(u64, bool, u64)> {
         && !e.evicted.load(std::sync::atomic::Ordering::Relaxed);
     let bytes = image.held();
     (ok && (bytes != 0 || image.paged())).then_some((native.image, image.paged(), bytes))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReleasedKept {
+    pub images: u64,
+    pub bytes: u64,
+    pub judged: u64,
+    pub judged_bytes: u64,
+    pub unmapped: u64,
+    pub unmapped_bytes: u64,
+    pub reused: u64,
+    pub reused_bytes: u64,
+    pub card_only: u64,
+    pub card_only_bytes: u64,
+}
+
+fn released_kept() -> ReleasedKept {
+    let ids: Vec<_> = RELEASED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect();
+    let mut kept = ReleasedKept::default();
+    let mut spans = Vec::with_capacity(256);
+    for chunk in ids.chunks(256) {
+        {
+            let store = read_store();
+            for &id in chunk {
+                let Some(e) = store.entries.get(&id).filter(|e| e.released) else { continue };
+                let held = e.vk_image.as_ref().map_or(0, |i| i.held());
+                kept.images += 1;
+                kept.bytes += held;
+                if let Some((_, _, bytes)) = residency_judged(e) {
+                    kept.judged += 1;
+                    kept.judged_bytes += bytes;
+                }
+                if e.vk_image.as_ref().is_some_and(|i| i.card_only()) {
+                    kept.card_only += 1;
+                    kept.card_only_bytes += held;
+                }
+                let reach = e.live_reach().max(1);
+                let mut reused = false;
+                store.visit_overlapping(e.va, reach, |other, x| {
+                    reused |= other != id && !x.released && x.owners != 0;
+                });
+                spans.push((e.va, reach, held, reused));
+            }
+        }
+        for (va, reach, held, reused) in spans.drain(..) {
+            if crate::um::shown_page_counts(va as usize, reach as usize).0 == 0 {
+                kept.unmapped += 1;
+                kept.unmapped_bytes += held;
+            } else if reused {
+                kept.reused += 1;
+                kept.reused_bytes += held;
+            }
+        }
+    }
+    kept
 }
 
 pub(crate) fn residency_census() {
@@ -4112,45 +4184,9 @@ pub(crate) fn residency_census() {
             }
         }
     }
-    let (kept_n, kept_bytes, unmapped_n, unmapped_bytes) = {
-        let released_ids: Vec<u64> = RELEASED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .copied()
-            .collect();
-        let mut k = (0u64, 0u64, 0u64, 0u64);
-        let mut released_spans = Vec::with_capacity(CENSUS_CHUNK);
-        for chunk in released_ids.chunks(CENSUS_CHUNK) {
-            released_spans.clear();
-            {
-                let store = read_store();
-                for &id in chunk {
-                    let Some(e) = store.entries.get(&id).filter(|e| e.released) else {
-                        continue;
-                    };
-                    if let Some((_, _, bytes)) = residency_judged(e) {
-                        k.0 += 1;
-                        k.1 += bytes;
-                    }
-                    let held = e.vk_image.as_ref().map_or(0, |i| i.held());
-                    released_spans.push((e.va, e.live_reach().max(1), held));
-                }
-            }
-            for &(va, reach, held) in &released_spans {
-                if crate::um::shown_page_counts(va as usize, reach as usize).0 == 0 {
-                    k.2 += 1;
-                    k.3 += held;
-                }
-            }
-        }
-        k
-    };
+    let kept = released_kept();
     slot_map::res_pass(|r| {
-        r.released_named = kept_n;
-        r.released_named_bytes = kept_bytes;
-        r.kept_unmapped = unmapped_n;
-        r.kept_unmapped_bytes = unmapped_bytes;
+        r.kept = kept;
         r.held_named = g[0];
         r.held_named_bytes = g[1];
         r.held_unnamed = g[2];
@@ -7002,19 +7038,23 @@ mod linear_placement_tests {
     use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT};
 
     #[test]
-    fn linear_r32_stays_on_card_while_small_simulation_grids_keep_readback() {
+    fn linear_targets_stay_on_card_unless_readback_is_switched_on() {
         let cases = [
-            (VK_FORMAT_R32_SFLOAT, 256, 256, 0x5, Card),
-            (VK_FORMAT_R32_SFLOAT, 128, 128, 0x4, Card),
-            (VK_FORMAT_R16G16_UINT, 128, 128, 0x5, LinearReadback),
-            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x5, LinearReadback),
-            (VK_FORMAT_R16G16_UINT, 128, 128, 0x4, Card),
-            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x1, Card),
-            (VK_FORMAT_R32G32_SFLOAT, 64, 128, 0x5, Card),
+            (VK_FORMAT_R32_SFLOAT, 256, 256, 0x5, false, Card),
+            (VK_FORMAT_R16G16_UINT, 128, 128, 0x5, false, Card),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x5, false, Card),
+            (VK_FORMAT_R32_SFLOAT, 256, 256, 0x5, true, LinearReadback),
+            (VK_FORMAT_R32_SFLOAT, 128, 128, 0x4, true, LinearReadback),
+            (VK_FORMAT_R32_SFLOAT, 128, 128, 0x1, true, Card),
+            (VK_FORMAT_R16G16_UINT, 128, 128, 0x5, true, LinearReadback),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x5, true, LinearReadback),
+            (VK_FORMAT_R16G16_UINT, 128, 128, 0x4, true, Card),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x1, true, Card),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 128, 0x5, true, Card),
         ];
-        for (format, width, height, flags, expected) in cases {
-            let actual = linear_2d_keep(format, width, height, flags);
-            assert_eq!(actual, expected, "format {format}, {width}×{height}, flags {flags:#x}");
+        for (format, width, height, flags, readback, expected) in cases {
+            let actual = linear_2d_keep(format, width, height, flags, readback);
+            assert_eq!(actual, expected, "format {format}, {width}×{height}, flags {flags:#x}, readback {readback}");
         }
     }
 }

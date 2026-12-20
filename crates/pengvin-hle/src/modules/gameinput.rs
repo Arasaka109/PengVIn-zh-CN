@@ -66,6 +66,10 @@ pub fn request_input_poll() {
 pub enum SettingsAcceptInput {
     Enter,
     PadA,
+    KeyF,
+    PadX,
+    KeyDelete,
+    PadY,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,34 +88,52 @@ pub struct SettingsAcceptPress {
 
 type SettingsAcceptFocus = fn() -> Result<SettingsAcceptTarget, &'static str>;
 
-#[derive(Clone, Copy, Default)]
+/// One key and one pad button, and which of them a press holds from the title.
+#[derive(Clone, Copy)]
 struct SettingsAcceptCapture {
-    enter: bool,
-    pad_a: bool,
+    key: u8,
+    button: u32,
+    held: [bool; 2],
 }
 
 impl SettingsAcceptCapture {
     fn filter(self, keys: &mut Vec<KeyState>, pads: &mut [Option<PadState>; PADS]) {
-        if self.enter {
-            keys.retain(|key| key.virtual_key != LANDING_ACCEPT_KEY);
+        if self.held[0] {
+            keys.retain(|key| key.virtual_key != self.key);
         }
-        if self.pad_a {
+        if self.held[1] {
             for pad in pads.iter_mut().flatten() {
-                pad.buttons &= !A;
+                pad.buttons &= !self.button;
             }
         }
     }
 }
 
-#[derive(Default)]
 struct SettingsAccept {
+    inputs: [SettingsAcceptInput; 2],
     down: [bool; 2],
     captured: SettingsAcceptCapture,
     focus: Option<SettingsAcceptFocus>,
     pending: VecDeque<SettingsAcceptPress>,
 }
 
+impl Default for SettingsAccept {
+    fn default() -> Self {
+        Self::new(LANDING_ACCEPT_KEY, A, [SettingsAcceptInput::Enter, SettingsAcceptInput::PadA])
+    }
+}
+
 impl SettingsAccept {
+    fn new(key: u8, button: u32, inputs: [SettingsAcceptInput; 2]) -> Self {
+        Self {
+            inputs,
+            down: [false; 2],
+            captured: SettingsAcceptCapture { key, button, held: [false; 2] },
+            focus: None,
+            pending: VecDeque::new(),
+        }
+    }
+
     fn set_capture(&mut self, focus: Option<SettingsAcceptFocus>) {
         self.focus = focus;
         for SettingsAcceptPress { input, target } in self.pending.drain(..) {
@@ -126,30 +148,30 @@ impl SettingsAccept {
     }
 
     fn poll(&mut self, keys: &[KeyState], pad_buttons: [u32; PADS]) -> SettingsAcceptCapture {
+        let (key, button) = (self.captured.key, self.captured.button);
         let down = [
-            keys.iter().any(|key| key.virtual_key == LANDING_ACCEPT_KEY),
-            pad_buttons.iter().any(|buttons| buttons & A != 0),
+            keys.iter().any(|k| k.virtual_key == key),
+            pad_buttons.iter().any(|buttons| buttons & button != 0),
         ];
         let previous = std::mem::replace(&mut self.down, down);
-        self.captured.enter &= down[0];
-        self.captured.pad_a &= down[1];
+        for (held, &down) in self.captured.held.iter_mut().zip(&down) {
+            *held &= down;
+        }
 
         if let Some(focus) = self.focus
             && down.iter().zip(previous).any(|(&held, was_held)| held && !was_held)
         {
             match focus() {
                 Ok(target) => {
-                    for (device, input, captured) in [
-                        (0, SettingsAcceptInput::Enter, &mut self.captured.enter),
-                        (1, SettingsAcceptInput::PadA, &mut self.captured.pad_a),
-                    ] {
+                    for device in 0..2 {
                         if down[device] && !previous[device] {
-                            *captured = true;
+                            self.captured.held[device] = true;
+                            let input = self.inputs[device];
                             self.pending.push_back(SettingsAcceptPress { input, target });
                         }
                     }
                 }
-                Err(reason) => tracing::debug!(target: "pengvin_menu", reason, "PengVIn settings accept passed to title"),
+                Err(reason) => tracing::debug!(target: "pengvin_menu", key, button, reason, "PengVIn settings accept passed to title"),
             }
         }
         self.captured
@@ -159,8 +181,35 @@ impl SettingsAccept {
 static SETTINGS_ACCEPT: LazyLock<Mutex<SettingsAccept>> =
     LazyLock::new(|| Mutex::new(SettingsAccept::default()));
 
+/// X and F, the title's Restore Default, on the rows `focus` claims.
+static SETTINGS_RENAME: LazyLock<Mutex<SettingsAccept>> = LazyLock::new(|| {
+    Mutex::new(SettingsAccept::new(b'F', X, [SettingsAcceptInput::KeyF, SettingsAcceptInput::PadX]))
+});
+
+/// Y and Delete, the title's Restore All, on the rows `focus` claims.
+static SETTINGS_DELETE: LazyLock<Mutex<SettingsAccept>> = LazyLock::new(|| {
+    Mutex::new(SettingsAccept::new(VK_DELETE, Y, [SettingsAcceptInput::KeyDelete, SettingsAcceptInput::PadY]))
+});
+const VK_DELETE: u8 = 0x2e;
+
+pub fn capture_settings_delete(focus: Option<SettingsAcceptFocus>) {
+    lock(&SETTINGS_DELETE).set_capture(focus);
+}
+
+pub fn pop_settings_delete_press() -> Option<SettingsAcceptPress> {
+    lock(&SETTINGS_DELETE).pending.pop_front()
+}
+
 pub fn capture_settings_accept(focus: Option<SettingsAcceptFocus>) {
     lock(&SETTINGS_ACCEPT).set_capture(focus);
+}
+
+pub fn capture_settings_rename(focus: Option<SettingsAcceptFocus>) {
+    lock(&SETTINGS_RENAME).set_capture(focus);
+}
+
+pub fn pop_settings_rename_press() -> Option<SettingsAcceptPress> {
+    lock(&SETTINGS_RENAME).pending.pop_front()
 }
 
 /// Back (Esc, Backspace, pad B) on the settings page, held from the title while `hold` says so: the menu asks
@@ -206,6 +255,14 @@ pub fn take_settings_back_press() -> bool {
 
 pub fn release_settings_back() {
     lock(&SETTINGS_BACK).release_until = Some(Instant::now() + BACK_TAP);
+}
+
+/// Until when a scripted Enter stays down on the boot screen: it continues to the title's launch load.
+static LANDING_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Continues past the boot screen, as Enter there does.
+pub fn press_landing_accept() {
+    *lock(&LANDING_PRESS) = Some(Instant::now() + BACK_TAP);
 }
 
 pub fn pop_settings_accept_press() -> Option<SettingsAcceptPress> {
@@ -864,6 +921,10 @@ impl Hub {
             lock(&self.source).sample();
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
         captured.filter(&mut keys, &mut pads);
+        let captured = lock(&SETTINGS_RENAME).poll(&keys, own);
+        captured.filter(&mut keys, &mut pads);
+        let captured = lock(&SETTINGS_DELETE).poll(&keys, own);
+        captured.filter(&mut keys, &mut pads);
         {
             let mut back = lock(&SETTINGS_BACK);
             if back.poll(keys.iter().any(|key| BACK_KEYS.contains(&key.virtual_key)), own) {
@@ -871,6 +932,14 @@ impl Hub {
                 for pad in pads.iter_mut().flatten() {
                     pad.buttons &= !B;
                 }
+            }
+            if lock(&LANDING_PRESS).is_some_and(|end| Instant::now() < end) {
+                keys.push(KeyState {
+                    scan_code: pengvin_win32::keys::scan_code(LANDING_ACCEPT_KEY),
+                    virtual_key: LANDING_ACCEPT_KEY,
+                    ..KeyState::default()
+                });
+                marked.push(LANDING_ACCEPT_KEY);
             }
             if back.release_until.is_some_and(|end| Instant::now() < end) {
                 keys.push(KeyState {
@@ -992,7 +1061,7 @@ impl State {
             let in_menu = route.menu;
             let in_map = route.map;
             let in_wheel = route.wheel;
-            if !in_menu
+            if (!in_menu || route.trigger_minigame)
                 && !in_wheel
                 && !rico::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
                 && rico::keyboard_events::partial_press_scroll(nm.wheel)
@@ -2846,7 +2915,7 @@ mod x11_host {
         fn sample(&mut self) -> Sample {
             let focused = window::focused();
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
-            let host = self.pads.connected(pad_active);
+            let host = self.pads.in_use(pad_active);
             // A sustained effect may have no further requests after the switch.
             self.rumble.poll(rumble_enabled(), |id| {
                 self.pads.rumble(id, 0, 0);
@@ -3149,6 +3218,22 @@ mod tests {
         blocked = [false; PADS];
         blocked[1] = true;
         assert!(camera_step_asked(pressed, blocked), "another seat's block does not stop it");
+    }
+
+    #[test]
+    fn rename_capture_takes_only_x_and_f() {
+        const TARGET: SettingsAcceptTarget = SettingsAcceptTarget { page: 1, tab: 3, row: 5, action: 7 };
+        let mut rename = SettingsAccept::new(b'F', X, [SettingsAcceptInput::KeyF, SettingsAcceptInput::PadX]);
+        rename.set_capture(Some(|| Ok(TARGET)));
+        rename.poll(&[], [0; PADS]);
+        let mut keys = vec![key(b'F'), key(LANDING_ACCEPT_KEY)];
+        let buttons = X | A;
+        let mut pads = [Some(PadState { buttons, ..PadState::default() }); PADS];
+        rename.poll(&keys, [buttons; PADS]).filter(&mut keys, &mut pads);
+        let inputs: Vec<_> = rename.pending.drain(..).map(|p| p.input).collect();
+        assert_eq!(inputs, [SettingsAcceptInput::KeyF, SettingsAcceptInput::PadX]);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [LANDING_ACCEPT_KEY], "Enter still reaches the title");
+        assert_eq!(pads[0].unwrap().buttons, A, "A still reaches the title");
     }
 
     #[test]

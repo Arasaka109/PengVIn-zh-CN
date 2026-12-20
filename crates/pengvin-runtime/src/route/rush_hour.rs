@@ -269,6 +269,24 @@ fn road(t: f32) -> Point {
     point
 }
 
+/// The on-foot view the route plays in, whatever view the save starts in: the nearest of the title's three.
+/// The pursuit aims and steers from the camera, and from a farther view it lost the trail. Held on foot only:
+/// held in the car it also brings the car's camera in.
+const VIEW: u64 = 0;
+
+fn hold_view(n: &Natives<'_>, on_foot: bool) {
+    if on_foot {
+        call(n, Native::SetFollowView, &[VIEW], 0);
+    } else {
+        call(n, Native::ClearFollowView, &[], 0);
+    }
+}
+
+/// The on-foot view the title shows, 0 to 2 nearest to farthest.
+fn follow_view(n: &Natives<'_>) -> Option<u64> {
+    (0..3).find(|&mode| flag(n, Native::InFollowView, &[mode]))
+}
+
 fn rain(n: &Natives<'_>, value: f32) {
     call(n, Native::Rain, &[f(value)], 0);
 }
@@ -662,12 +680,16 @@ pub(super) struct Run {
     stick: LookStick,
     lights: Lights,
     pursuit: Pursuit,
+    /// The on-foot view is held: the player is out of the route's car.
+    view_held: bool,
 }
 
 impl Run {
     pub(super) fn prepare(n: &Natives<'_>) -> Self {
         let ped = n.player();
         super::flight::benchmark_conditions(n, ped);
+        tracing::info!(saved = ?follow_view(n), played = VIEW, "Rush hour: on-foot view");
+        hold_view(n, true);
         rain(n, 0.85);
         n.request_collision(CAR);
         n.clear_area(CAR, 4.);
@@ -696,6 +718,7 @@ impl Run {
                 ..Lights::default()
             },
             pursuit: Pursuit::new(n, ped),
+            view_held: true,
         }
     }
 
@@ -837,6 +860,11 @@ impl Run {
             first
         };
         let at = n.coords(self.ped);
+        let out = vehicle_of(n, self.ped) != car;
+        if out != self.view_held {
+            self.view_held = out;
+            hold_view(n, out);
+        }
         if t >= 0. && self.last < 0. {
             super::stretch_end();
             super::marker();
@@ -947,6 +975,7 @@ impl Run {
                 },
                 nearby = traffic,
                 cleared = self.lane.cleared.len(),
+                view = ?follow_view(n),
                 "Rush hour"
             );
             if !view.valid()
@@ -969,6 +998,7 @@ impl Run {
 
     pub(super) fn release(&mut self, n: &Natives<'_>) {
         controls(None);
+        call(n, Native::ClearFollowView, &[], 0);
         for id in self.lights.active.iter().flatten() {
             call(n, Native::ResetJunction, &[*id], 0);
         }
