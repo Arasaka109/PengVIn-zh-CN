@@ -125,6 +125,12 @@ pub fn publish(ui: &NativeImage, frame: u64, count: usize) {
     }
 }
 
+pub(crate) fn prepared_count(frame: u64, ui: &NativeImage) -> Option<usize> {
+    let pool = ui.generated_hud.get()?.lock().unwrap();
+    let (tag, count) = pool.presented[frame as usize % pool.presented.len()]?;
+    (frame == tag && count > 0).then_some(count)
+}
+
 pub(super) fn motion(frame: u64, ui: &NativeImage) -> Option<Motion> {
     let pool = ui.generated_hud.get()?.lock().unwrap();
     let (tag, count) = pool.presented[frame as usize % pool.presented.len()]?;

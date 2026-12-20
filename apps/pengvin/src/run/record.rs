@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use pengvin_win32::settings::WindowSystem;
 
 use super::child::Exit;
-use super::driver::Gpu;
+use super::driver::{AMD, Gpu};
 use super::plan::sudo;
 use super::report::Outcome;
 
@@ -296,8 +296,6 @@ fn parse_xid(line: &str) -> Option<Xid> {
         timestamp,
     })
 }
-
-const AMD: u32 = 0x1002;
 
 fn tee(path: &Path, text: &str) -> bool {
     let child = Command::new("sudo")

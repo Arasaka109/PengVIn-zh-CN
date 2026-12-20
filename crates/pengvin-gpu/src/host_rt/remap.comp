@@ -110,6 +110,11 @@ void main() {
         info.x &= 0xffffffu;
         info.zw = uvec2(0);
     }
+    // Keep only the D3D12-defined instance flags (bits 24..27 of the SBT-offset/flags word, which
+    // map 1:1 onto VkGeometryInstanceFlagBitsKHR). The console title can leave Xbox-only bits such
+    // as 0xC0 in the flags byte; on Vulkan bits 28..29 would mean FORCE_OPACITY_MICROMAP_2_STATE /
+    // DISABLE_OPACITY_MICROMAPS and the rest are undefined.
+    info.y &= 0x0FFFFFFFu;
     dst.x = x;
     dst.y = y;
     dst.z = z;

@@ -7,7 +7,7 @@ use pengvin_shader::spirv::program_id;
 use pengvin_shader::{ShaderOptions, ShaderStage};
 
 use super::{
-    Binding, Bound, CompactCompute, DrawBinding, GraphicsTemplate, GraphicsVariant, Targets,
+    Binding, Bound, CompactCompute, DrawState, GraphicsTemplate, GraphicsVariant, Targets,
 };
 use super::{
     Built, EachObject, HwStage, Made, MadeStage, NativeProgram, Refusal, StageInput, StageIo,
@@ -277,11 +277,29 @@ pub(crate) fn build_family(members: &[&NativeProgram]) -> (Built, Option<Refusal
 }
 
 impl Binding {
-    pub(super) fn new(bound: Bound, draw: Option<DrawBinding>) -> Arc<Self> {
+    #[inline]
+    pub(crate) fn may_specialize(&self) -> bool {
+        !self.draw_variant.is_empty()
+            || self.bound.variant().is_some_and(objects::ComputeVariant::has_table)
+    }
+
+    pub(super) fn new_compute(bound: Bound) -> Arc<Self> {
         Arc::new(Self {
-            bound,
-            draw: draw.map(Box::new),
             specialized: Default::default(),
+            draw_variant: GraphicsVariant::default(),
+            draw_state_id: 0,
+            bound,
+            draw: None,
+        })
+    }
+
+    pub(super) fn new_graphics(bound: Bound, state: DrawState, draw_state_id: u32, draw_variant: GraphicsVariant) -> Arc<Self> {
+        Arc::new(Self {
+            specialized: Default::default(),
+            draw_variant,
+            draw_state_id,
+            bound,
+            draw: Some(Box::new(state)),
         })
     }
 
@@ -305,16 +323,16 @@ impl Binding {
             let Some((bound, stages)) = build(vk, &shared) else {
                 return;
             };
-            let draw = shared.draw.as_ref().map(|draw| DrawBinding {
-                state: draw.state,
-                variant: GraphicsVariant::default(),
-            });
+            let next = match shared.draw.as_deref() {
+                Some(&state) => Self::new_graphics(bound, state, shared.draw_state_id, GraphicsVariant::default()),
+                None => Self::new_compute(bound),
+            };
             for stage in &stages {
                 if stage.made != Made::Registry {
                     crate::d3d12x::compiler::built(true, stage.made != Made::Compiled);
                 }
             }
-            let _ = shared.specialized.set(Self::new(bound, draw));
+            let _ = shared.specialized.set(next);
             if let Err(why) = store_objects(vk, &stages) {
                 tracing::warn!(%why, "a specialized shader could not be saved");
             }

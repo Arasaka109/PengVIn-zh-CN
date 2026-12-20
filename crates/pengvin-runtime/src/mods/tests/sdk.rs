@@ -125,13 +125,15 @@ fn declare_mod_catches_panics_without_unwinding() {
     unsafe extern "C" fn laid_seven(_: usize, _: u32, _: u32) -> u64 {
         7
     }
-    for (version, size, laid) in [
-        ("v1.2", offset_of!(HostApi, texture_layers), 0),
-        ("v1.3", offset_of!(HostApi, screens), 7),
+    for (version, size, laid, programs_ctx) in [
+        ("v1.2", offset_of!(HostApi, texture_layers), 0, 0),
+        ("v1.3", offset_of!(HostApi, screens), 7, 0),
+        ("v1.4", offset_of!(HostApi, register_command), 7, 42),
     ] {
         let mut older = host;
         older.size = size as u32;
         older.texture_layers.laid = laid_seven;
+        older.programs.ctx = 42;
         unsafe {
             let tail = (&raw mut older).cast::<u8>().add(size);
             tail.write_bytes(0xFF, size_of::<HostApi>() - size);
@@ -141,6 +143,8 @@ fn declare_mod_catches_panics_without_unwinding() {
         assert!(!host.texture_layers().set(1, 1, &[0; 4], &[]), "{version}");
         assert_eq!(host.texture_layers().laid(1, 1), laid, "{version}");
         assert!(!host.screens().unwatch(1), "{version}");
+        assert_eq!(host.raw().programs.ctx, programs_ctx, "{version}");
+        assert!(host.raw().register_command.is_none(), "{version}");
         let started = host.programs().start(&["true"], None, 0, false);
         let errno = started.err().and_then(|e| e.raw_os_error());
         assert_eq!(errno, Some(38), "{version}");

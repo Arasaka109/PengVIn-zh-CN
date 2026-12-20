@@ -600,6 +600,10 @@ those pads' prompts; its numbering of a Linux pad's buttons, hats and axes follo
 
 Copyright (C) Valve Corporation
 
+## DLSSNR-AMD
+
+Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from the user's NVIDIA DLL.
+
 ## Spotify Radio
 
 `mods/spotify-radio/` contains the native Linux Spotify Radio adapter and backend

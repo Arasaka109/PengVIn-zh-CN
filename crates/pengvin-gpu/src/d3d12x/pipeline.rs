@@ -200,7 +200,42 @@ pub(crate) struct StageUser {
     pub sgprs: u8,
 }
 
+const MAX_STAGE_USERS: usize = 6;
+
+#[derive(Clone, Copy, Debug)]
+struct InlineStageUsers {
+    items: [StageUser; MAX_STAGE_USERS],
+    len: u8,
+}
+
+impl Default for InlineStageUsers {
+    fn default() -> Self {
+        Self {
+            items: [StageUser { kind: StageKind::Vertex, sgprs: 0 }; MAX_STAGE_USERS],
+            len: 0,
+        }
+    }
+}
+
+impl InlineStageUsers {
+    fn try_push(&mut self, user: StageUser) -> Result<(), String> {
+        let idx = usize::from(self.len);
+        if idx >= MAX_STAGE_USERS {
+            return Err(format!("graphics pipeline has more than {MAX_STAGE_USERS} stage users"));
+        }
+        self.items[idx] = user;
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[StageUser] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Targets {
     pub colors: [u32; 8],
     pub count: u8,
@@ -758,7 +793,7 @@ struct GraphicsTemplate {
     tables: Arc<super::crumbs::Tables>,
     programs: GraphicsPrograms,
     state: FixedStateRef,
-    first: OnceLock<Box<Variant>>,
+    first: OnceLock<Variant>,
     variants: Mutex<Vec<Arc<Variant>>>,
 }
 
@@ -797,15 +832,13 @@ impl GraphicsVariant {
     }
 }
 
-pub(super) struct DrawBinding {
-    pub(super) state: DrawState,
-    pub(super) variant: GraphicsVariant,
-}
-
+#[repr(align(64))]
 pub(super) struct Binding {
-    pub(super) bound: Bound,
-    pub(super) draw: Option<Box<DrawBinding>>,
     specialized: OnceLock<Arc<Binding>>,
+    pub(super) draw_variant: GraphicsVariant,
+    pub(super) draw_state_id: u32,
+    pub(super) bound: Bound,
+    pub(super) draw: Option<Box<DrawState>>,
 }
 
 enum PipelineKind {
@@ -834,22 +867,40 @@ impl ObjectCell {
     }
 }
 
+const DEPTH_WRITES: u8 = 1 << 0;
+const STENCIL_WRITES: u8 = 1 << 1;
+const DEPTH_OR_STENCIL_TESTS: u8 = 1 << 2;
+const DEPTH_FLAGS_ALL: u8 = DEPTH_WRITES | STENCIL_WRITES | DEPTH_OR_STENCIL_TESTS;
+
+static PIPELINE_RELEASES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn release_epoch() -> u64 {
+    PIPELINE_RELEASES.load(Ordering::Relaxed)
+}
+
 #[repr(C)]
 pub(crate) struct PipelineState {
     object: Object,
     pub serial: usize,
-    kind: PipelineKind,
-    pub users: Arc<[StageUser]>,
-    pub dispatch: Option<DispatchArgs>,
-    source: Option<Arc<super::first_use::Origin>>,
-    pub depth_bias: (f32, f32, f32),
-    pub strip_cut: u32,
-    pub root_flags: Option<u32>,
     pub compute: bool,
     pub mesh: bool,
     pub wave32: bool,
     pub depth_bounds: bool,
+    pub lighting_part: Option<crate::host_rt::parts::Part>,
     derived_parts: Option<u8>,
+    depth_flags: u8,
+    mesh_batch_depth: bool,
+    mesh_batch_color_limit: u8,
+    pub strip_cut: u32,
+    pub cull: (u32, u32),
+    pub draw_offsets: [u32; 2],
+    pub depth_bias: (f32, f32, f32),
+    users: InlineStageUsers,
+    pub dispatch: Option<DispatchArgs>,
+    pub root_flags: Option<u32>,
+    source: Option<Arc<super::first_use::Origin>>,
+    kind: PipelineKind,
 }
 
 fn next_pipeline() -> usize {
@@ -872,26 +923,23 @@ impl PipelineState {
         }
     }
 
+    #[inline]
+    pub(crate) fn users(&self) -> &[StageUser] {
+        self.users.as_slice()
+    }
+
     pub(super) fn material_stages(&self) -> bool {
         self.graphics_template().is_some_and(|t| t.programs.len() == 2
             && t.programs.iter().any(|(stage, _, opts)| *stage == HwStage::Ms && opts.mesh_rows))
     }
 
+    #[inline]
     pub(super) fn batches_mesh(&self, targets: &Targets) -> bool {
-        let Some(template) = self.graphics_template() else { return false };
         if targets.count == 0 {
-            return matches!(&*template.programs, [(HwStage::Ms, _, opts)] if opts.mesh_rows) && self.writes_depth();
+            self.mesh_batch_depth
+        } else {
+            targets.count <= self.mesh_batch_color_limit
         }
-        if !self.material_stages() {
-            return false;
-        }
-        let state = &template.state;
-        let independent = u32_at(&state.blend, 4) != 0;
-        let opaque = (0..usize::from(targets.count)).all(|k| {
-            let at = 8 + 40 * if independent { k } else { 0 };
-            u32_at(&state.blend, at) == 0 && u32_at(&state.blend, at + 4) == 0
-        });
-        opaque && u32_at(&state.depth, 0) != 0
     }
 
     pub(super) fn writes_color_zero(&self) -> bool {
@@ -904,29 +952,29 @@ impl PipelineState {
         !self.mesh && self.graphics_template().is_some_and(|g| g.state.read_only_equal())
     }
 
+    #[inline]
     pub(crate) fn writes_depth(&self) -> bool {
-        self.graphics_template().is_none_or(|g| u32_at(&g.state.depth, 0) != 0 && u32_at(&g.state.depth, 4) != 0)
+        self.depth_flags & DEPTH_WRITES != 0
     }
 
+    #[inline]
     pub(crate) fn writes_stencil(&self) -> bool {
-        self.graphics_template().is_none_or(|g| {
-            u32_at(&g.state.depth, 12) != 0
-                && (g.state.depth[17] != 0 || g.state.stencil_back_masks.is_some_and(|m| m[1] != 0))
-        })
+        self.depth_flags & STENCIL_WRITES != 0
     }
 
+    #[inline]
     pub(crate) fn cull_and_front_face(&self) -> (u32, u32) {
-        self.graphics_template().map_or((0, 0), |g| {
-            (vk_cull_mode(u32_at(&g.state.rasterizer, 4)), vk_front_face(u32_at(&g.state.rasterizer, 8) != 0))
-        })
+        self.cull
     }
 
+    #[inline]
     pub(crate) fn tests_depth_or_stencil(&self) -> bool {
-        self.graphics_template().is_none_or(|g| u32_at(&g.state.depth, 0) != 0 || u32_at(&g.state.depth, 12) != 0)
+        self.depth_flags & DEPTH_OR_STENCIL_TESTS != 0
     }
 
+    #[inline]
     pub(super) fn draw_offsets(&self) -> [u32; 2] {
-        self.graphics_template().map_or([0; 2], |g| g.draw_offsets)
+        self.draw_offsets
     }
 
     pub(super) fn graphics_programs(&self) -> Option<&GraphicsPrograms> {
@@ -956,7 +1004,7 @@ impl PipelineState {
         let c = self.compute_template()?;
         self.first_compute(c, counted);
         c.cell(counted).get_or_make(|| {
-            let binding = Binding::new(use_compute(&c.program, counted)?, None);
+            let binding = Binding::new_compute(use_compute(&c.program, counted)?);
             if binding.bound.variant().is_some_and(objects::ComputeVariant::has_table) {
                 binding.specialize_compute(Arc::clone(&c.program));
             }
@@ -964,8 +1012,17 @@ impl PipelineState {
         })
     }
 
-    pub(super) fn compute_id(&self) -> u32 {
-        self.compute_template().map_or(0, |c| c.program.code.program_id())
+    #[cfg(feature = "frame-work")]
+    pub(super) fn work_identity(&self) -> ([u32; 4], Option<[u8; 32]>) {
+        let mut ids = [0; 4];
+        if let Some(graphics) = self.graphics_template() {
+            for (id, (_, code, _)) in ids.iter_mut().zip(graphics.programs.iter()) {
+                *id = code.program_id();
+            }
+        } else {
+            ids[0] = self.compute_template().map_or(0, |c| c.program.code.program_id());
+        }
+        (ids, self.source.as_ref().map(|o| o.id))
     }
 
     pub(super) fn lighting_bound(&self) -> Option<Arc<Binding>> {
@@ -985,7 +1042,7 @@ impl PipelineState {
             let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
             let stage = try_compute(&maker, &recipe, &mut |_| {}).ok()?;
             let bound = Bound::compute(stage.object).ok()?.of_programs([id, 0, 0, 0]);
-            Some(Binding::new(bound, None))
+            Some(Binding::new_compute(bound))
         })
     }
 
@@ -1002,7 +1059,7 @@ impl PipelineState {
 
     pub(super) fn graphics_bound(&self, targets: &Targets) -> Option<Arc<Binding>> {
         let t = self.graphics_template()?;
-        let first = t.first.get_or_init(|| Box::new(Variant::new(*targets)));
+        let first = t.first.get_or_init(|| Variant::new(*targets));
         let other;
         let variant: &Variant = if first.targets == *targets {
             first
@@ -1036,8 +1093,8 @@ impl PipelineState {
             }
             let (bound, variant) = staging.bind(key)?;
             let state = t.state.draw(targets, written_slots(&t.programs));
-            let draw = DrawBinding { state, variant };
-            let binding = Binding::new(bound, Some(draw));
+            let state_id = super::draw_state::intern(&state);
+            let binding = Binding::new_graphics(bound, state, state_id, variant);
             if !variant.is_empty() {
                 binding.specialize_graphics(t, *targets, key);
             }
@@ -1114,32 +1171,75 @@ impl PipelineState {
             object: Object::new(functions),
             serial: next_pipeline(),
             kind,
-            users: Arc::default(),
+            users: InlineStageUsers::default(),
             dispatch: None,
             source: None,
             depth_bias: (0.0, 0.0, 0.0),
+            cull: (0, 0),
+            draw_offsets: [0; 2],
             strip_cut: 0,
             root_flags: None,
+            lighting_part: None,
             compute: false,
             mesh: false,
             wave32: false,
             depth_bounds: false,
             derived_parts: None,
+            depth_flags: DEPTH_FLAGS_ALL,
+            mesh_batch_depth: false,
+            mesh_batch_color_limit: 0,
         }
     }
 
-    fn graphics(template: GraphicsTemplate, users: Arc<[StageUser]>, mesh: bool, wave32: bool, derived_parts: Option<u8>) -> Self {
+    fn graphics(template: GraphicsTemplate, users: InlineStageUsers, mesh: bool, wave32: bool, derived_parts: Option<u8>) -> Self {
         let depth_bounds = template.state.depth_bounds;
         let depth_bias = template.state.depth_bias();
+        let cull = (
+            vk_cull_mode(u32_at(&template.state.rasterizer, 4)),
+            vk_front_face(u32_at(&template.state.rasterizer, 8) != 0),
+        );
+        let draw_offsets = template.draw_offsets;
         let strip_cut = template.state.strip_cut;
+        let depth_test = u32_at(&template.state.depth, 0) != 0;
+        let writes_depth = depth_test && u32_at(&template.state.depth, 4) != 0;
+        let stencil_test = u32_at(&template.state.depth, 12) != 0;
+        let writes_stencil = stencil_test
+            && (template.state.depth[17] != 0 || template.state.stencil_back_masks.is_some_and(|m| m[1] != 0));
+        let depth_flags = (u8::from(writes_depth) * DEPTH_WRITES)
+            | (u8::from(writes_stencil) * STENCIL_WRITES)
+            | (u8::from(depth_test || stencil_test) * DEPTH_OR_STENCIL_TESTS);
+        let mesh_batch_depth =
+            matches!(&*template.programs, [(HwStage::Ms, _, opts)] if opts.mesh_rows) && writes_depth;
+        let mesh_batch_color_limit = if depth_test
+            && template.programs.len() == 2
+            && template.programs.iter().any(|(stage, _, opts)| *stage == HwStage::Ms && opts.mesh_rows)
+        {
+            let independent = u32_at(&template.state.blend, 4) != 0;
+            let mut limit = 0u8;
+            while limit < 8 {
+                let at = 8 + 40 * if independent { usize::from(limit) } else { 0 };
+                if u32_at(&template.state.blend, at) != 0 || u32_at(&template.state.blend, at + 4) != 0 {
+                    break;
+                }
+                limit += 1;
+            }
+            limit
+        } else {
+            0
+        };
         Self {
             users,
             depth_bias,
+            cull,
+            draw_offsets,
             strip_cut,
             mesh,
             wave32,
             depth_bounds,
             derived_parts,
+            depth_flags,
+            mesh_batch_depth,
+            mesh_batch_color_limit,
             ..Self::new(&PIPELINE_FUNCTIONS, PipelineKind::Graphics(template))
         }
     }
@@ -1150,7 +1250,7 @@ impl PipelineState {
         PipelineState {
             source: self.source.clone(),
             root_flags: self.root_flags,
-            ..PipelineState::graphics(derived, Arc::clone(&self.users), self.mesh, self.wave32, (parts != 0).then_some(parts))
+            ..PipelineState::graphics(derived, self.users, self.mesh, self.wave32, (parts != 0).then_some(parts))
         }
     }
 }
@@ -1187,7 +1287,11 @@ extern "win64" fn state_object_query(this: This, iid: *const Iid, out: *mut This
 }
 
 extern "win64" fn pipeline_release(this: This) -> u32 {
-    object::release_boxed::<PipelineState>(this)
+    let left = object::release_boxed::<PipelineState>(this);
+    if left == 0 {
+        PIPELINE_RELEASES.fetch_add(1, Ordering::Relaxed);
+    }
+    left
 }
 
 pub(crate) static PIPELINE_FUNCTIONS: Table<24> = {
@@ -2071,6 +2175,7 @@ impl<'a> Recipe<'a> {
         if maker.refused_code.get() && let Program::Native(module) = self.program {
             tracing::warn!(?module, "driver refused native compute code, translating the title's program instead");
             self.options.target.fast_shaders = false;
+            self.options.target.automatic_shaders = false;
             self.use_title();
             return try_compute(&maker, self, seen);
         }
@@ -2390,7 +2495,7 @@ pub(crate) enum ShippedGraphics {
 
 pub(crate) fn native_graphics_state(g: &super::shipped::Graphics) -> Option<PipelineState> {
     let (stages, state) = build_native_graphics_from_slices(g.header, g.targets, g.pixel, g.vertex, g.primitive)?;
-    Some(build_graphics_pso(stages, state, false))
+    build_graphics_pso(stages, state, false).ok()
 }
 
 pub(crate) fn shipped_graphics(g: &super::shipped::Graphics) -> ShippedGraphics {
@@ -2578,11 +2683,13 @@ fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
     };
     let wave32 = !cs.wave64;
     let program = Arc::new(cs.map_code(|code| CodeBlob::new(code, compact)));
+    let lighting_part = crate::external::rr::lighting_part_for_program(program.code.program_id());
     PipelineState {
         dispatch: Some(DispatchArgs {
             threads,
             user: StageUser { kind: StageKind::Compute, sgprs },
         }),
+        lighting_part,
         compute: true,
         wave32,
         ..PipelineState::new(&PIPELINE_FUNCTIONS, PipelineKind::Compute(ComputeTemplate::new(program)))
@@ -2670,8 +2777,7 @@ fn reuse_composite_noise(staged: &mut [(HwStage, Cow<'_, [u8]>, StageInputs)], t
         (5272, VK_FORMAT_B10G11R11_UFLOAT_PACK32) => HDR,
         _ => return,
     };
-    let target = backend::shader_target();
-    if target.gfx != pengvin_shader::HostGfx::Gfx12 || !target.native_lanes() {
+    if !backend::shader_target().native_lanes() {
         return;
     }
     // SHA-256 of VS 2d0b1e40 followed by PS e9d8e789 (SDR) or 41a96d65 (HDR).
@@ -3426,8 +3532,8 @@ fn build_graphics_pso(
     mut programs: Vec<(HwStage, Vec<u8>, StageInputs)>,
     state: FixedState,
     compact: bool,
-) -> PipelineState {
-    let mut users = Vec::with_capacity(programs.len());
+) -> Result<PipelineState, String> {
+    let mut users = InlineStageUsers::default();
     let shared = graphics_user_layout(&mut programs);
     let mut is_mesh = false;
     let mut wave32 = false;
@@ -3453,10 +3559,10 @@ fn build_graphics_pso(
             wave32 = true;
         }
         if !shared || *stage != HwStage::Ps {
-            users.push(StageUser {
+            users.try_push(StageUser {
                 kind: stage_kind(*stage),
                 sgprs: opts.user_sgprs.min(32),
-            });
+            })?;
         }
     }
     let programs: GraphicsPrograms = programs
@@ -3469,7 +3575,7 @@ fn build_graphics_pso(
         FixedStateRef::raw(state)
     };
     let template = GraphicsTemplate::new(draw_offsets, Arc::default(), programs, state);
-    PipelineState::graphics(template, users.into(), is_mesh, wave32, None)
+    Ok(PipelineState::graphics(template, users, is_mesh, wave32, None))
 }
 
 type Stages = Vec<(HwStage, Vec<u8>, StageInputs)>;
@@ -3480,7 +3586,7 @@ fn graphics_from_containers(
     state: FixedState,
     for_title: bool,
 ) -> Result<PipelineState, String> {
-    Ok(build_graphics_pso(container_stages(containers, layout, for_title)?, state, for_title))
+    build_graphics_pso(container_stages(containers, layout, for_title)?, state, for_title)
 }
 
 fn container_stages(
@@ -3790,7 +3896,7 @@ pub(crate) fn replay_recorded(kind: u8, payload: &[u8]) -> Result<PipelineState,
     match kind {
         super::first_use::STREAM => {
             let stream = parse_stream(desc, |at| pieces.get(&at).copied(), |at| pieces.get(&at).map(|l| l.to_vec()))?;
-            stream_pso(&stream, false).map(|made| stream_state(made, false))
+            stream_pso(&stream, false).and_then(|made| stream_state(made, false))
         }
         super::first_use::PLAIN_GRAPHICS if desc.len() == PLAIN_GRAPHICS_DESC => {
             let layout = pieces.get(&PLAIN_GRAPHICS_LAYOUT).map(|l| l.to_vec());
@@ -4091,9 +4197,9 @@ enum StreamPso {
     Graphics(Stages, FixedState),
 }
 
-fn stream_state(made: StreamPso, compact: bool) -> PipelineState {
+fn stream_state(made: StreamPso, compact: bool) -> Result<PipelineState, String> {
     match made {
-        StreamPso::Compute(cs) => build_compute_pso(cs, compact),
+        StreamPso::Compute(cs) => Ok(build_compute_pso(cs, compact)),
         StreamPso::Graphics(stages, state) => build_graphics_pso(stages, state, compact),
     }
 }
@@ -4140,9 +4246,8 @@ pub(crate) extern "win64" fn create_stream(
         |at| layout_bytes(unsafe { bytes.as_ptr().add(at) }),
     )
     .and_then(|stream| stream_pso(&stream, true));
-    match made {
-        Ok(made) => {
-            let mut pso = stream_state(made, true);
+    match made.and_then(|made| stream_state(made, true)) {
+        Ok(mut pso) => {
             pso.source = Some(super::first_use::Origin::recorded(super::first_use::STREAM, stream_origin(bytes)));
             object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
         }
@@ -4495,7 +4600,13 @@ pub(crate) extern "win64" fn create_native_graphics(
     else {
         return E_INVALIDARG;
     };
-    let mut pso = build_graphics_pso(stages, state, true);
+    let mut pso = match build_graphics_pso(stages, state, true) {
+        Ok(pso) => pso,
+        Err(why) => {
+            tracing::warn!(%why, "CreateNativeGraphicsPipelineState failed");
+            return E_INVALIDARG;
+        }
+    };
     let metas: Vec<(HwStage, &[u8])> = [(HwStage::Ps, ps_piece), (HwStage::Vs, vs_piece), (HwStage::Ms, ms_piece), (HwStage::Gs, ms_piece)]
         .into_iter()
         .filter_map(|(stage, piece)| piece.map(|(_, meta)| (stage, meta)))
@@ -5331,7 +5442,7 @@ pub fn create_dump_pso(dir: &std::path::Path) -> Result<PooledPso, String> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let pso = stream_state(dump_pso(dir, &name)?, false);
+    let pso = stream_state(dump_pso(dir, &name)?, false)?;
     let targets = declared(&pso);
     Ok(PooledPso {
         pso: Box::new(pso),
@@ -5413,6 +5524,73 @@ mod tests {
             });
             assert_eq!(allowed, want, "{gfx:?} stages={} multi={multi} native={native}", stages.len());
         }
+    }
+
+    #[test]
+    fn precomputed_mesh_batch_and_depth_flags_match_state() {
+        let make_pso = |stages: Vec<(HwStage, bool)>, state: FixedState| {
+            let programs: GraphicsPrograms = stages
+                .into_iter()
+                .map(|(stage, mesh_rows)| {
+                    (stage, CodeBlob::raw(vec![0; 4]), StageInputs { mesh_rows, ..StageInputs::default() })
+                })
+                .collect();
+            let template = GraphicsTemplate::new([0; 2], Arc::default(), programs, FixedStateRef::raw(state));
+            PipelineState::graphics(template, InlineStageUsers::default(), true, false, None)
+        };
+        let mut depth_write = FixedState::default();
+        depth_write.depth[0..4].copy_from_slice(&1u32.to_le_bytes());
+        depth_write.depth[4..8].copy_from_slice(&1u32.to_le_bytes());
+
+        // Depth-only mesh_rows requires depth write.
+        let pso_depth = make_pso(vec![(HwStage::Ms, true)], depth_write.clone());
+        assert!(pso_depth.batches_mesh(&Targets { count: 0, ..Targets::default() }));
+        assert!(!pso_depth.batches_mesh(&Targets { count: 1, ..Targets::default() }));
+        assert!((pso_depth.writes_depth(), pso_depth.writes_stencil(), pso_depth.tests_depth_or_stencil()) == (true, false, true));
+
+        // Independent blend: targets 0..3 opaque, target 3 blended -> batches for count 1..=3, not 4+.
+        let mut indep = depth_write.clone();
+        indep.blend[4..8].copy_from_slice(&1u32.to_le_bytes()); // IndependentBlendEnable
+        indep.blend[8 + 40 * 3..12 + 40 * 3].copy_from_slice(&1u32.to_le_bytes()); // RT[3].BlendEnable
+        indep.depth[12..16].copy_from_slice(&1u32.to_le_bytes()); // StencilEnable
+        indep.stencil_back_masks = Some([0xff, 0x0f]);
+        let pso_pair = make_pso(vec![(HwStage::Ms, true), (HwStage::Ps, false)], indep);
+        for (count, want) in [(0, false), (1, true), (3, true), (4, false), (6, false)] {
+            assert_eq!(pso_pair.batches_mesh(&Targets { count, ..Targets::default() }), want, "count={count}");
+        }
+        assert!((pso_pair.writes_depth(), pso_pair.writes_stencil(), pso_pair.tests_depth_or_stencil()) == (true, true, true));
+
+        // No depth test disables color mesh batching and depth/stencil flags.
+        let mut no_depth = FixedState::default();
+        no_depth.depth[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let pso_none = make_pso(vec![(HwStage::Ms, true), (HwStage::Ps, false)], no_depth);
+        assert!(!pso_none.batches_mesh(&Targets { count: 6, ..Targets::default() }));
+        assert!((pso_none.writes_depth(), pso_none.writes_stencil(), pso_none.tests_depth_or_stencil()) == (false, false, false));
+
+        // Cull / front-face and draw_offsets precomputes match rasterizer state and survive derive().
+        let cull_cases = [
+            (1u32, 0u32, (0u32, 1u32)), // NONE, CW
+            (2u32, 0u32, (1u32, 1u32)), // FRONT, CW
+            (3u32, 1u32, (2u32, 0u32)), // BACK, CCW
+        ];
+        for (cull_mode, ccw, want) in cull_cases {
+            let mut st = FixedState::default();
+            st.rasterizer[4..8].copy_from_slice(&cull_mode.to_le_bytes());
+            st.rasterizer[8..12].copy_from_slice(&ccw.to_le_bytes());
+            let programs: GraphicsPrograms = Arc::from([]);
+            let template = GraphicsTemplate::new([0x11, 0x22], Arc::default(), programs, FixedStateRef::raw(st));
+            let pso = PipelineState::graphics(template, InlineStageUsers::default(), false, false, None);
+            assert_eq!(pso.cull_and_front_face(), want, "cull={cull_mode} ccw={ccw}");
+            assert_eq!(pso.draw_offsets(), [0x11, 0x22]);
+            let derived = pso.derive(pso.graphics_template().unwrap(), FixedStateRef::raw(FixedState::default()), 1);
+            assert_eq!(derived.draw_offsets(), [0x11, 0x22]);
+        }
+
+        // More than MAX_STAGE_USERS stages is refused with Err instead of panicking.
+        let too_many = (0..=MAX_STAGE_USERS)
+            .map(|_| (HwStage::Vs, vec![0; 4], StageInputs::default()))
+            .collect();
+        assert!(build_graphics_pso(too_many, FixedState::default(), false).is_err());
     }
 
     #[test]
@@ -5551,7 +5729,8 @@ mod tests {
             )],
             base_state.clone(),
             true,
-        );
+        )
+        .unwrap();
 
         let make_patch = |kind: u32, payload: &[u8], garbage: u8| {
             let mut p = vec![garbage; DERIVED_PATCH];

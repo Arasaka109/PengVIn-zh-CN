@@ -29,6 +29,8 @@ pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
 pub(crate) mod list;
+#[cfg(feature = "frame-work")]
+pub use list::work;
 mod native;
 mod radiance;
 pub(crate) mod object_store;
@@ -79,7 +81,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 use crate::object::HRESULT;
-pub(crate) use crate::frame::{count_draws, drawn};
+pub(crate) use crate::frame::drawn;
 
 pub(crate) const GRAPHICS_FIRST_USER: u32 = 8;
 pub(crate) const COMPUTE_FIRST_USER: u32 = 4;

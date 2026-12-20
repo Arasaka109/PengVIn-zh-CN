@@ -32,13 +32,24 @@ pub(crate) fn trace_only(code: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-pub(crate) fn lighting_part(program: u32) -> Option<Part> {
-    let part = match program {
-        DIFFUSE | DIFFUSE_NO_HALF => Part::Lighting,
-        DISTANT_SHADOWS => Part::Shadows,
-        _ => return None,
-    };
-    (PROVIDER.get().is_some() && active(part)).then_some(part)
+/// Pure program-ID -> RT lighting part mapping, independent of runtime RT/provider state.
+#[inline]
+pub(crate) fn lighting_part_for_program(program: u32) -> Option<Part> {
+    match program {
+        DIFFUSE | DIFFUSE_NO_HALF => Some(Part::Lighting),
+        DISTANT_SHADOWS => Some(Part::Shadows),
+        _ => None,
+    }
+}
+
+#[inline]
+fn lighting_part_active_with(part: Part, provider_ready: bool) -> bool {
+    provider_ready && active(part)
+}
+
+#[inline]
+pub(crate) fn lighting_part_active(part: Part) -> bool {
+    lighting_part_active_with(part, PROVIDER.get().is_some())
 }
 
 pub(super) fn active(part: Part) -> bool {
@@ -578,7 +589,7 @@ pub(crate) fn record(
 
 #[cfg(test)]
 mod tests {
-    use super::follows;
+    use super::*;
 
     #[test]
     fn history_tolerates_frame_counter_jitter_but_rejects_gaps_and_rewinds() {
@@ -591,6 +602,46 @@ mod tests {
             (u64::MAX, 0, false),
         ] {
             assert_eq!(follows(last, next), keep, "{last} to {next}");
+        }
+    }
+
+    #[test]
+    fn lighting_part_dispatch_decision_tracks_runtime_rt_and_parts_off_toggles() {
+        struct Restore(bool, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                host_rt::set_ray_tracing(self.0);
+                parts::set_parts_off(self.1);
+            }
+        }
+        let _restore = Restore(host_rt::ray_tracing(), parts::parts_off());
+
+        // Start with RT off and all parts masked off: PSO creation still records the pure Part.
+        host_rt::set_ray_tracing(false);
+        parts::set_parts_off(Part::Lighting.bit() | Part::Shadows.bit());
+        let lighting = lighting_part_for_program(DIFFUSE).expect("DIFFUSE maps to Lighting");
+        let lighting_no_half =
+            lighting_part_for_program(DIFFUSE_NO_HALF).expect("DIFFUSE_NO_HALF maps to Lighting");
+        let shadows = lighting_part_for_program(DISTANT_SHADOWS).expect("DISTANT_SHADOWS maps to Shadows");
+        assert_eq!(lighting, Part::Lighting);
+        assert_eq!(lighting_no_half, Part::Lighting);
+        assert_eq!(shadows, Part::Shadows);
+        assert_eq!(lighting_part_for_program(0x1234_5678), None);
+
+        let cases = [
+            ("rt off, parts off, provider ready", false, Part::Lighting.bit() | Part::Shadows.bit(), true, false, false),
+            ("rt on, parts off, provider ready", true, Part::Lighting.bit() | Part::Shadows.bit(), true, false, false),
+            ("rt on, all parts on, provider absent", true, 0, false, false, false),
+            ("rt on, all parts on, provider ready", true, 0, true, true, true),
+            ("rt on, lighting off only", true, Part::Lighting.bit(), true, false, true),
+            ("rt on, shadows off only", true, Part::Shadows.bit(), true, true, false),
+            ("rt toggled back off", false, 0, true, false, false),
+        ];
+        for (name, rt_on, mask, provider, want_lighting, want_shadows) in cases {
+            host_rt::set_ray_tracing(rt_on);
+            parts::set_parts_off(mask);
+            assert_eq!(lighting_part_active_with(lighting, provider), want_lighting, "{name} (lighting)");
+            assert_eq!(lighting_part_active_with(shadows, provider), want_shadows, "{name} (shadows)");
         }
     }
 }

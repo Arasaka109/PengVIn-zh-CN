@@ -7,13 +7,11 @@ use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
 use crate::settings::{Family, Settings, Vulkan};
 
-pub const AMD: u32 = 0x1002;
-const NVIDIA: u32 = 0x10de;
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
 const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
-pub use pengvin_core::gpu::{Gpu, gpus};
+pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
 pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
     gpu.vendor == AMD && gpu.device_id().is_some_and(MenuFacts::discrete_rdna2)
 }

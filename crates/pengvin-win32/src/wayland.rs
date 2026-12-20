@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::OnceLock;
+use pengvin_core::console_overlay;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -665,6 +666,17 @@ impl WindowState {
             self.keys_down.push(evdev);
             if evdev == 28 && (self.keys_down.contains(&56) || self.keys_down.contains(&100)) {
                 self.events.push_back(Event::ToggleFullscreen);
+            } else if let Some(vk) = crate::keys::virtual_key_evdev(evdev) {
+                // Already holding the display state lock, so read its layout directly.
+                let shift = self.keys_down.contains(&42) || self.keys_down.contains(&54);
+                console_overlay::press(
+                    vk,
+                    || match &self.keyboard_layout {
+                        Some(layout) => char::from_u32(layout.character(vk)),
+                        None => crate::window::char_for(vk, shift),
+                    },
+                    || self.keys_down.clear(),
+                );
             }
         }
     }

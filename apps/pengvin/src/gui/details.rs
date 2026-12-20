@@ -64,6 +64,7 @@ pub struct RunDetails {
     pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
     pub measurements: Measurements,
     pub graph: Graph,
+    pub work: Vec<Fact>,
     pub system: Vec<Fact>,
     pub settings: Vec<Fact>,
 }
@@ -83,9 +84,25 @@ pub fn parse(export: &Value) -> RunDetails {
         rush_hour: export.pointer("/diagnosis/rush_hour").and_then(|v| serde_json::from_value(v.clone()).ok()),
         measurements,
         graph,
+        work: measured_work(export),
         system: system(export),
         settings: settings(export),
     }
+}
+
+fn measured_work(export: &Value) -> Vec<Fact> {
+    let Some(segment) = export.pointer("/diagnosis/segments").and_then(Value::as_array)
+        .and_then(|segments| segments.iter().find(|segment| segment["segment"] == "measured")) else {
+        return Vec::new();
+    };
+    let Some(samples) = segment["work_samples"].as_u64().filter(|&n| n > 0) else { return Vec::new() };
+    let mut facts = vec![Fact { label: "Frames sampled", value: super::replay::number(samples) }];
+    for (label, key) in [("Draw calls", "draws"), ("On-demand shader compiles", "urgent_compiles"), ("On-demand shader links", "urgent_links")] {
+        if let Some(count) = segment["observed_work"][key].as_u64() {
+            facts.push(Fact { label, value: super::replay::number(count) });
+        }
+    }
+    facts
 }
 
 #[derive(Debug, Clone, Copy)]

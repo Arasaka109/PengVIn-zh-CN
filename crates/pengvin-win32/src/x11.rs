@@ -6,7 +6,7 @@
 use pengvin_probe::Mutex;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use x11_dl::{xlib, xlib_xcb};
 use x11rb::{
     connection::Connection,
@@ -17,20 +17,6 @@ use x11rb::{
     wrapper::ConnectionExt as _,
     xcb_ffi::{XCBConnection, load_libxcb},
 };
-
-/// Whether `keymap()` may serve the 8 ms cache. Off by default (every
-/// call round-trips, the historical behaviour for the title's own
-/// input); the loader enables it only when an ASI root is configured,
-/// whose plugin polls are the cache's whole reason to exist.
-static KEYMAP_CACHE_ENABLED: AtomicBool = AtomicBool::new(false);
-
-pub fn set_keymap_cache_enabled(enabled: bool) {
-    KEYMAP_CACHE_ENABLED.store(enabled, Ordering::Relaxed);
-}
-
-fn keymap_cache_enabled() -> bool {
-    KEYMAP_CACHE_ENABLED.load(Ordering::Relaxed)
-}
 
 fn normal_hints_at(x: i32, y: i32, width: u16, height: u16) -> [u32; 18] {
     let mut hints = [0u32; 18];
@@ -215,6 +201,12 @@ x11rb::atom_manager! { Atoms: AtomCookies {
     net_wm_fullscreen_monitors: b"_NET_WM_FULLSCREEN_MONITORS".as_slice(),
 }}
 
+#[derive(Default)]
+struct Keyboard {
+    sample: Option<([u8; 32], std::time::Instant)>,
+    held_at_focus: [u8; 32],
+}
+
 pub struct Display {
     xcb: XCBConnection,
     xlib: Option<XlibDisplay>,
@@ -224,8 +216,7 @@ pub struct Display {
     target: Option<(Monitor, u32)>,
     fullscreen_window: std::sync::atomic::AtomicU32,
     blank: pengvin_probe::Mutex<u32>,
-    keymap_cache: pengvin_probe::Mutex<Option<([u8; 32], std::time::Instant)>>,
-    held_at_focus: pengvin_probe::Mutex<[u8; 32]>,
+    keyboard: Mutex<Keyboard>,
 }
 
 // SAFETY: libxcb connections are thread-safe; everything else is plain data.
@@ -295,8 +286,7 @@ impl Display {
             target: None,
             fullscreen_window: std::sync::atomic::AtomicU32::new(0),
             blank: pengvin_probe::Mutex::new(0),
-            keymap_cache: pengvin_probe::Mutex::new(None),
-            held_at_focus: pengvin_probe::Mutex::new([0; 32]),
+            keyboard: Mutex::new(Keyboard::default()),
         })
     }
 
@@ -676,42 +666,31 @@ impl Display {
     /// (`xcb_query_keymap`). Xwayland knows keys only while one of its windows
     /// has the compositor's keyboard focus.
     pub fn keymap(&self) -> Option<[u8; 32]> {
+        let mut keyboard = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((keys, at)) = keyboard.sample
+            && at.elapsed() < std::time::Duration::from_millis(1)
+        {
+            return Some(keys);
+        }
         let mut keys = self.raw_keymap()?;
-        let mut stale = self.held_at_focus.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, held) in keys.iter_mut().zip(stale.iter_mut()) {
+        for (key, held) in keys.iter_mut().zip(&mut keyboard.held_at_focus) {
             *held &= *key;
             *key &= !*held;
         }
+        keyboard.sample = Some((keys, std::time::Instant::now()));
         Some(keys)
     }
 
     pub fn ignore_held_keys(&self) {
-        *self.keymap_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut keyboard = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        keyboard.sample = None;
         if let Some(keys) = self.raw_keymap() {
-            *self.held_at_focus.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+            keyboard.held_at_focus = keys;
         }
     }
 
     fn raw_keymap(&self) -> Option<[u8; 32]> {
-        // Short-TTL cache: plugin input polls call this hundreds of times
-        // per frame; a round-trip per call would dominate. 8 ms is far
-        // below any poll cadence that can observe the difference.
-        const TTL: std::time::Duration = std::time::Duration::from_millis(8);
-        let cache_enabled = keymap_cache_enabled();
-        if cache_enabled {
-            let cache = self.keymap_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((keys, at)) = &*cache
-                && at.elapsed() < TTL
-            {
-                return Some(*keys);
-            }
-        }
-        let keys = self.xcb.query_keymap().ok()?.reply().ok()?.keys;
-        if cache_enabled {
-            *self.keymap_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((keys, std::time::Instant::now()));
-        }
-        Some(keys)
+        Some(self.xcb.query_keymap().ok()?.reply().ok()?.keys)
     }
 
     pub fn focus(&self) -> Option<u32> {
@@ -843,6 +822,14 @@ impl Display {
     }
 
     pub fn wait_event(&self) -> Option<Event> {
+        let event = self.next_event()?;
+        if matches!(event, Event::KeyPress { .. } | Event::KeyRelease { .. } | Event::Focus { .. }) {
+            self.keyboard.lock().unwrap_or_else(|e| e.into_inner()).sample = None;
+        }
+        Some(event)
+    }
+
+    fn next_event(&self) -> Option<Event> {
         if let Some(owner) = &self.xlib {
             let mut e = xlib::XEvent { pad: [0; 24] };
             unsafe {

@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+use pengvin_core::console_overlay;
 use pengvin_probe::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsString, c_char, c_void};
@@ -337,6 +338,7 @@ pub fn keys_down() -> Vec<u8> {
             .iter()
             .copied(),
     );
+    down.retain(|&vk| !console_overlay::captures(vk));
     down.sort_unstable();
     down.dedup();
     down
@@ -371,6 +373,9 @@ fn layout_character(vk: u8) -> Option<u32> {
 /// building, sorting and deduping the set per call (plugin input polls call
 /// GetAsyncKeyState hundreds of times per frame).
 pub fn key_down(vk: u8) -> bool {
+    if console_overlay::captures(vk) {
+        return false;
+    }
     let down = match display().ok() {
         Some(DisplayServer::Wayland(d)) => d.key_down(vk),
         Some(DisplayServer::X11(d)) => d
@@ -465,6 +470,11 @@ pub fn take_pointer_delta() -> Option<(i32, i32)> {
         DisplayServer::Wayland(d) => Some(d.take_pointer_delta()),
         DisplayServer::X11(_) => None,
     }
+}
+
+/// Whether display queries (`focused`, `pointer`, `keys_down`) block on a synchronous round-trip.
+pub fn queries_block() -> bool {
+    matches!(display().ok(), Some(DisplayServer::X11(_)))
 }
 
 pub(crate) fn inject_pointer_motion(dx: f64, dy: f64) {
@@ -710,8 +720,8 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                 "x11 events",
                 0,
                 move || {
-                    let mut return_down = false;
-                    let mut last_return_release_time: Option<u32> = None;
+                    let mut down = [false; 256];
+                    let mut last_release = None;
                     while let Some(event) = display.wait_event() {
                         match event {
                             x11::Event::Close(window) if window == xid => {
@@ -722,23 +732,32 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                                 keycode,
                                 state,
                                 time,
-                            } if window == xid && keycode == x11::KEYCODE_RETURN => {
-                                if !return_down && last_return_release_time != Some(time) {
-                                    return_down = true;
-                                    if (state & x11::MOD1_MASK) != 0 {
-                                        let fullscreen = change_mode(&FULLSCREEN, ModeChange::Toggle, |fullscreen| display.set_fullscreen(xid, fullscreen),
-                                        );
-                                        tracing::info!(?fullscreen, "native X11 window toggled fullscreen");
-                                    }
+                            } if window == xid => {
+                                // X11 auto-repeat may send a release/press pair at the same time.
+                                let held = std::mem::replace(&mut down[keycode as usize], true);
+                                if held || last_release.take() == Some((keycode, time)) {
+                                    continue;
+                                }
+                                if keycode == x11::KEYCODE_RETURN && (state & x11::MOD1_MASK) != 0 {
+                                    let fullscreen = change_mode(&FULLSCREEN, ModeChange::Toggle, |fullscreen| {
+                                        display.set_fullscreen(xid, fullscreen)
+                                    });
+                                    tracing::info!(?fullscreen, "native X11 window toggled fullscreen");
+                                } else if let Some(vk) = crate::keys::virtual_key(keycode) {
+                                    console_overlay::press(
+                                        vk,
+                                        || key_text(vk, state & 1 != 0),
+                                        || display.ignore_held_keys(),
+                                    );
                                 }
                             }
                             x11::Event::KeyRelease {
                                 window,
                                 keycode,
                                 time,
-                            } if window == xid && keycode == x11::KEYCODE_RETURN => {
-                                return_down = false;
-                                last_return_release_time = Some(time);
+                            } if window == xid => {
+                                down[keycode as usize] = false;
+                                last_release = Some((keycode, time));
                             }
                             x11::Event::Button {
                                 window,
@@ -746,6 +765,8 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                                 pressed,
                             } if window == xid => x11_button(button, pressed),
                             x11::Event::Focus { window, focused } if window == xid => {
+                                down.fill(false);
+                                last_release = None;
                                 if focused {
                                     display.ignore_held_keys();
                                 }
@@ -2206,7 +2227,7 @@ pub unsafe extern "win64" fn MapVirtualKeyW(code: u32, map_type: u32) -> u32 {
     }
 }
 
-fn char_for(vk: u8, shift: bool) -> Option<char> {
+pub(crate) fn char_for(vk: u8, shift: bool) -> Option<char> {
     match vk {
         0x41..=0x5A => {
             let letter = vk as char;

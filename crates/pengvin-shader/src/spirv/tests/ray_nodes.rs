@@ -441,7 +441,7 @@ fn rdna1_boxes_preserve_traversal_order_with_static_children_and_unsigned_keys()
 }
 
 #[test]
-fn rdna1_boxes_infinite_hits_sort_before_misses_and_zeroes_stay_tied() {
+fn boxes_infinite_hits_sort_before_misses_and_zeroes_stay_tied() {
     use super::super::HostGfx;
 
     let mut opts = rounding(true);
@@ -450,10 +450,13 @@ fn rdna1_boxes_infinite_hits_sort_before_misses_and_zeroes_stay_tied() {
     for lane in 0..LANES {
         let node = NODES + 128 * lane as u32;
         let inf = f32::INFINITY;
-        let ray = [inf, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        // At finite tmax, MAX * 2 rounds toward zero to MAX and hits.
+        // An infinite input must stay infinite and miss at the same tmax.
+        let tmax = if lane < 4 { inf } else { f32::MAX };
+        let ray = [tmax, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 2.0, 1.0, 1.0];
         let index = lane % 4;
         let mut children = [MISS, 0x105, 0x205, 0x305];
-        let mut lows = [0.0, inf, -0.0, 0.0];
+        let mut lows = [0.0, if lane < 8 { inf } else { f32::MAX }, -0.0, 0.0];
         children.rotate_left(index);
         lows.rotate_left(index);
         for (k, w) in [node >> 6 << 3 | 5].into_iter().chain(ray.map(f32::to_bits)).enumerate() {
@@ -466,7 +469,13 @@ fn rdna1_boxes_infinite_hits_sort_before_misses_and_zeroes_stay_tied() {
     }
     let code = program();
     let want = on_the_console(&Program::new(&code, false).unwrap(), &mem);
-    assert!(want.iter().all(|w| w[2..] == [0x105, MISS]));
+    for (lane, words) in want.iter().enumerate() {
+        let third = if (4..8).contains(&lane) { MISS } else { 0x105 };
+        assert_eq!(words[2..], [third, MISS], "lane {lane}");
+    }
+    let portable = translate_gfx10_to_spirv(&code, &rounding(false)).unwrap();
+    assert_spirv_valid(&portable.as_bytes());
+    assert_eq!(lowered(&simt::prepare(&portable.words), mem.clone()), want);
     let words = translate_gfx10_to_spirv(&code, &opts).unwrap().words;
     assert_eq!(lowered(&simt::prepare(&words), mem), want);
 }

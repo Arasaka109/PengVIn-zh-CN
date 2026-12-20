@@ -66,7 +66,7 @@ rows! {
             "run.shader_cache" Launcher NextLaunch,
             "run.warm_objects" Both NextLaunch,
             "run.rdna1_spread_slots" Hidden NextLaunch,
-            "run.rdna1_adaptive_stock" Hidden NextLaunch,
+            "run.adaptive_stock" Hidden NextLaunch,
             "run.rdna1_parallel_regions" Hidden NextLaunch,
             "run.rdna1_box_unroll" Hidden NextLaunch,
             "run.rdna1_box_keys" Hidden NextLaunch,
@@ -110,6 +110,7 @@ rows! {
         "Upscaling": [
             "display.upscaler" Both Live,
             "display.upscaler_quality" Both Live,
+            "display.neural_rendering" Both Live,
             "display.render_scale" Both NextLaunch,
             "display.fsr4_model" Both Live,
             "display.fsr_sharpness" Both Live,
@@ -308,6 +309,21 @@ mod tests {
             let (row, _) = find(&entry.key).unwrap();
             assert!(GROUPS.contains(&row.group), "{}: group {} is not listed", entry.key, row.group);
             assert!(!entry.title.is_empty(), "{} has no title", entry.key);
+        }
+    }
+
+    #[test]
+    fn every_pause_menu_setting_has_a_console_key() {
+        let keys = crate::pengvin_menu::console::keys();
+        let mut settings = Vec::new();
+        pengvin_core::config::Section::entries(&settings::Settings::default(), "", &Default::default(), &mut settings);
+        for entry in &settings {
+            if find(&entry.key).is_some_and(|(row, _)| row.ui == Ui::Both) {
+                assert!(keys.contains(&entry.key.as_str()), "no console setter for {}", entry.key);
+            }
+        }
+        for key in keys {
+            assert!(settings.iter().any(|entry| entry.key == key), "unknown console key {key}");
         }
     }
 

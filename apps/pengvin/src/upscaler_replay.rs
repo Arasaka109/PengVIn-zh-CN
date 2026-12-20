@@ -101,7 +101,7 @@ pub fn run(args: Args) -> Result<()> {
         .out
         .clone()
         .unwrap_or_else(|| args.capture.with_extension("upscaler-replay"));
-    let mut export = Export::new(&out_dir, header.output_size, args.video, frames.len() / 2)?;
+    let mut export = Export::new(&out_dir, header.output_size, args.video, Some(frames.len() / 2))?;
     let fps = args.fps.max(1.0);
     let mut reference = export.video("reference", fps)?;
     let mut reports = Vec::new();
@@ -115,7 +115,7 @@ pub fn run(args: Args) -> Result<()> {
                 reference.frame(step.reference_rgba)?;
             }
             let real = ("reference", step.reference_rgba);
-            export.sample(step.step, &label, step.output_rgba, Some(real));
+            export.sample(step.step, 0, &label, step.output_rgba, Some(real))?;
             Ok(())
         })
         .map_err(anyhow::Error::msg)?;

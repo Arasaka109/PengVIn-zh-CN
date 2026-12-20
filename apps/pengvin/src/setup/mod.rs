@@ -1,3 +1,4 @@
+mod dlssnr;
 pub mod mesa;
 mod mfg;
 mod nvidia;
@@ -159,6 +160,9 @@ pub struct Args {
     /// internet.
     #[arg(long, value_name = "DIR")]
     save: Option<PathBuf>,
+    /// Install DLSSNR-AMD using a local nvngx_dlssnr.dll or its ZIP.
+    #[arg(long, value_name = "FILE", conflicts_with = "save")]
+    dlssnr_model: Option<PathBuf>,
 }
 
 fn downloads(settings: &Settings, step: Step) -> Result<Vec<sdk::Download>, &'static str> {
@@ -240,13 +244,13 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         return save(settings, &args.steps, dir, args.dry_run, reporter);
     }
     let driver = Driver::preferred(settings, &driver::gpus());
-    let steps = if args.steps.is_empty() {
+    let steps = if args.steps.is_empty() && args.dlssnr_model.is_none() {
         used(settings, &driver)
     } else {
         args.steps.clone()
     };
     let chosen = format!("{}: {}", pengvin_core::config::name(&driver.family), driver.reason);
-    if steps.is_empty() {
+    if steps.is_empty() && args.dlssnr_model.is_none() {
         println!("nothing to set up for the driver chosen ({chosen})");
         return Ok(());
     }
@@ -254,6 +258,9 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         let mesa = mesa::Mesa::of(settings);
         println!("deps     {}", settings.paths.deps);
         println!("driver   {chosen}");
+        if let Some(model) = &args.dlssnr_model {
+            println!("dlssnr   would build the Vulkan adapter in {} using {}", settings.paths.dlssnr().display(), model.display());
+        }
         for step in expanded(settings, &steps) {
             let plan = match step {
                 Step::Mesa => mesa.plan()?,
@@ -282,7 +289,7 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         }
         return Ok(());
     }
-    install(&resolved, &steps, "pengvin setup", reporter)
+    install_with_model(&resolved, &steps, "pengvin setup", reporter, &mut StartupStep::Setup, args.dlssnr_model.as_deref())
 }
 
 pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Reporter) -> Result<(), Failure> {
@@ -295,6 +302,17 @@ pub(crate) fn installing(
     command: &str,
     reporter: &Reporter,
     current: &mut StartupStep,
+) -> Result<(), Failure> {
+    install_with_model(resolved, steps, command, reporter, current, None)
+}
+
+fn install_with_model(
+    resolved: &Resolved,
+    steps: &[Step],
+    command: &str,
+    reporter: &Reporter,
+    current: &mut StartupStep,
+    model: Option<&Path>,
 ) -> Result<(), Failure> {
     *current = StartupStep::Setup;
     let settings = &resolved.settings;
@@ -313,6 +331,9 @@ pub(crate) fn installing(
     };
     let _lock = lock::acquire(&deps.join("setup.lock"), &holder, "setup")?;
     sdk::look_in(settings);
+    if let Some(model) = model {
+        dlssnr::install(&settings.paths.dlssnr(), model, reporter)?;
+    }
     for step in expanded(settings, steps) {
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));

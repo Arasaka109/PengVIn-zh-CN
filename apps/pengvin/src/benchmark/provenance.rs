@@ -10,13 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Provenance, RunId};
-use crate::run::driver::{self, Driver, Gpu};
+use crate::run::driver::{self, AMD, Driver, Gpu, NVIDIA};
 use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
 const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
 const MAX_FACT: usize = 120;
-const AMD: u32 = 0x1002;
-const NVIDIA: u32 = 0x10de;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -314,6 +312,7 @@ impl Rule {
     fn setting(self, value: Option<toml::Value>) -> Option<Value> {
         let value = match (self, value) {
             (Self::Path, value) => path_state(value.is_some()),
+            (Self::Present, value) => Value::Bool(value.is_some()),
             (Self::Vulkan, Some(toml::Value::Table(mut table))) => {
                 serde_json::json!({
                     "family": table.remove("family")?.as_str()?,
@@ -449,7 +448,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
     Some(match key {
         "dev.draw_probe" | "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
         | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu_dir" | "title.villain_wear_dir"
-        | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" => Rule::Path,
+        | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" | "dev.frame_work" => Rule::Path,
+        "dev.frame_work_at" => Rule::Present,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
         "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "all"]),
         "title.splash"
@@ -465,7 +465,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.heat_haze"
         | "display.colour_filter"
         | "display.depth_of_field"
-        | "display.fast_shaders"
+        | "display.neural_rendering"
         | "display.hud"
         | "display.hdr"
         | "display.load_ray_tracing"
@@ -477,6 +477,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "run.warm_objects"
         | "run.rdna1_spread_slots"
         | "run.rdna1_adaptive_stock"
+        | "run.adaptive_stock"
         | "run.rdna1_parallel_regions"
         | "run.rdna1_box_unroll"
         | "run.rdna1_box_keys"
@@ -487,6 +488,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.arena"
         | "dev.shared_tables"
         | "dev.linear_readback"
+        | "dev.frame_work_images"
         | "dev.marks"
         | "dev.compute_lanes"
         | "dev.lighting_first"
@@ -508,6 +510,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.render_scale" | "display.hdr_peak" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
             Rule::OptionalNumber
         }
+        "display.fast_shaders" => Rule::ChoiceOrSwitch(&["auto"]),
         "display.dlss_preset" => Rule::Choice(&["e", "f", "j", "k", "l", "m"]),
         "display.ray_reconstruction" => Rule::Choice(&["off", "a", "b", "c", "d", "e", "f"]),
         crate::settings::FrameGeneration::KEY => Rule::ChoiceOrSwitch(crate::settings::FrameGeneration::NAMES),
@@ -522,6 +525,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.fg_capture_on_measured"
         | "dev.upscaler_capture_on_measured" => Rule::Bool,
         "dev.fg_capture_frames"
+        | "dev.fg_capture_sample"
         | "dev.fg_capture_skip"
         | "dev.upscaler_capture_frames"
         | "dev.upscaler_capture_skip" => Rule::Unsigned,

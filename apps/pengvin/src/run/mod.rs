@@ -3,6 +3,7 @@ pub mod bus;
 pub mod channel;
 pub mod child;
 pub mod clock;
+pub mod console;
 pub mod driver;
 pub mod failure;
 pub mod lock;
@@ -11,6 +12,7 @@ pub mod precompile;
 pub mod record;
 mod recording;
 pub(crate) mod report;
+pub(crate) mod restart;
 pub(crate) mod scene;
 pub(crate) mod session;
 pub(crate) mod spec;
@@ -35,6 +37,7 @@ use failure::{At, Failure};
 use plan::Plan;
 use precompile::{Passed, Work};
 use recording::Recording;
+use restart::After;
 use scene::Scened;
 pub use report::{Event, Outcome, Phase, Reporter, Said, Stage};
 pub use session::{Asked, Session};
@@ -420,7 +423,20 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
         Session::opening(asked, command, session::Setup::Gameplay(reporter), &mut step)
     };
     let code = match opened {
-        Ok(session) => played(&session, wanted, reporter).unwrap_or_else(|failure| refused(reporter, &[failure])),
+        Ok(mut session) => {
+            let mut launcher = restart::Launcher::default();
+            loop {
+                match played(&session, wanted, reporter, &mut launcher) {
+                    Ok(After::End(code)) => break code,
+                    Err(failure) => break refused(reporter, &[failure]),
+                    Ok(After::Restart) => {}
+                }
+                session = match session.reopen(asked, command, reporter) {
+                    Ok(session) => session,
+                    Err(failures) => break refused(reporter, &failures),
+                };
+            }
+        }
         Err(failures) => {
             if play && let Some(first) = failures.first() {
                 crate::diagnostics::Recorder::refused(first, step);
@@ -434,13 +450,18 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
     code
 }
 
-fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result<ExitCode, Failure> {
+fn played(
+    session: &Session,
+    wanted: &Wanted<'_>,
+    reporter: &Reporter,
+    launcher: &mut restart::Launcher,
+) -> Result<After, Failure> {
     let (title_args, profiling) = (wanted.title_args, wanted.profiling);
     let plan = &session.plan;
     crate::benchmark::cli::configuration(&plan.settings, &plan.decided);
     let profile = session.resolved.profile.as_deref();
     let started = clock::now();
-    let run = format!("{}-{}", clock::compact(started), std::process::id());
+    let run = launcher.run_id(started);
     let logs = &plan.settings.paths.logs;
     let log_path = logs.join(format!("{run}.log"));
     let log = File::create(&log_path).at(log_path.display())?;
@@ -483,14 +504,20 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         recorder.shaders_done(start);
     }
     if passed? == Passed::Interrupted {
-        return Ok(ExitCode::from(130));
+        return Ok(After::End(ExitCode::from(130)));
     }
 
+    // Only ordinary play (including a scripted hold) can restart.
+    let counts = wanted.bench.is_none() && wanted.scene.is_none();
+    let instance = (counts && !wanted.evidence)
+        .then(|| launcher.reserve(plan.game.path(), &plan.settings.paths.saves))
+        .transpose()?;
     let dump_path = logs.join(format!("{run}.gpu.dump"));
     let mut dumps = record::GpuDumps::default();
     dumps.collect(&plan.gpus, &dump_path, true, |message| reporter.note(message));
     let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling, reporter);
     let mut spec = title_spec(plan, &session.resolved, title_args, recording.probes());
+    spec.inherit.extend(instance);
     let _saves = (wanted.bench == Some(Bench::RushHour) && !wanted.evidence)
         .then(|| benchmark_profile(plan, &mut spec.handoff))
         .transpose()?;
@@ -523,8 +550,6 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         recorder.arm(&mut spec, plan);
     }
     let title_pid = std::sync::atomic::AtomicU32::new(0);
-    // Benchmarks and scenes are not play.
-    let counts = wanted.bench.is_none() && wanted.scene.is_none();
     let counting = std::sync::Mutex::new(None);
     let history = std::sync::Mutex::new(crate::light::History::new(&run, plan.settings.run.performance_history));
     let result = child::watched_with_messages(
@@ -590,7 +615,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         benchmark.finish(&result);
     }
     let Some(ran) = result? else {
-        return Ok(ExitCode::from(130));
+        return Ok(After::End(ExitCode::from(130)));
     };
     let exit = ran.exit;
     reporter.event(Event::Phase {
@@ -697,13 +722,12 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         cause,
     });
 
-    if child::stopped() {
-        return Ok(ExitCode::from(130));
-    }
-    if let Some(scened) = scened {
-        return Ok(scened.exit(exit));
-    }
-    Ok(benched.map_or_else(|| exit.into(), |benched| benched.exit(exit)))
+    let code = match (scened, benched) {
+        (Some(scene), _) => scene.exit(exit),
+        (_, Some(bench)) => bench.exit(exit),
+        _ => exit.into(),
+    };
+    Ok(launcher.after(&ran.said, outcome, child::stopped(), code))
 }
 
 fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) -> ExitCode {

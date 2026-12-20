@@ -140,6 +140,7 @@ const SHARED_PUSH_RANGE_BYTES: u32 = 256;
 pub(crate) const TITLE_ADDRESS: u32 = 0x0000_0008;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum QueueKind {
     Graphics,
     Compute,
@@ -994,20 +995,6 @@ impl VkBackend {
         self.queue_submit_batches(lane, cmds, waits, signals, card_waits, false, false, None)
     }
 
-    pub(crate) fn queue_submit_title_batch(
-        &self,
-        lane: usize,
-        cmds: &[VkCommandBuffer],
-        waits: &[(VkSemaphore, u64)],
-        signals: &[(VkSemaphore, u64)],
-        card_waits: &[(VkSemaphore, u64)],
-        ordered_completion: bool,
-        title: bool,
-        mark: Option<crate::frame::PresentMark>,
-    ) -> Result<(), VkResult> {
-        self.queue_submit_batches(lane, cmds, waits, signals, card_waits, ordered_completion, title, mark)
-    }
-
     fn merge_prologue_submission(
         prologue_cmds: &[VkCommandBuffer],
         prologue_waits: &[(VkSemaphore, u64)],
@@ -1089,7 +1076,7 @@ impl VkBackend {
         self.send_batches_inner(lane, Some(&prologue), &main, ordered_completion, timing, true).map(|_| false)
     }
 
-    fn queue_submit_batches(
+    pub(crate) fn queue_submit_batches(
         &self,
         lane: usize,
         cmds: &[VkCommandBuffer],
@@ -1103,7 +1090,12 @@ impl VkBackend {
         let _submitting = pengvin_probe::span!("vk: work is submitted", lane);
         let main = SubmitBatch::new(cmds, waits, signals, card_waits);
         let timing = title.then(|| TitleBatch::new(false, signals, mark));
-        self.send_batches_inner(lane, None, &main, ordered_completion, timing, false)
+        self.send_batches_inner(lane, None, &main, ordered_completion, timing, false)?;
+        #[cfg(feature = "frame-work")]
+        if !title && let Some(mark) = mark {
+            super::work::submitted(mark, lane, &[main.view()], false);
+        }
+        Ok(())
     }
 
     fn send_batches_inner(
@@ -1285,6 +1277,10 @@ impl VkBackend {
             }
         }
         drop(queue);
+        #[cfg(feature = "frame-work")]
+        if res == VK_SUCCESS && let Some(mark) = title_timing.and_then(|t| t.mark) {
+            super::work::submitted(mark, lane, batches, true);
+        }
         if res == VK_SUCCESS && let Some((point, pending)) = readback {
             super::sync::retire_at(lane, point, pending);
         }
@@ -2079,7 +2075,8 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     };
     let target = pengvin_shader::Target {
         gfx11_native_buffers: crate::d3d12x::card_formats::gfx11_native(),
-        fast_shaders: crate::settings::settings().fast_shaders,
+        fast_shaders: crate::settings::settings().fast_shaders == Some(true),
+        automatic_shaders: crate::settings::settings().fast_shaders.is_none(),
         rdna1_box_unroll: crate::settings::settings().rdna1_box_unroll,
         rdna1_box_keys: crate::settings::settings().rdna1_box_keys,
         rdna1_compact_streams: crate::settings::settings().rdna1_compact_streams,
@@ -2244,6 +2241,8 @@ pub(crate) fn present_planes(
         let mut frame = crate::frame::context(extent);
         let mut splash_prompt = None;
         let splash = crate::splash::planes(vk.ctx, ui, &mut splash_prompt);
+        #[cfg(feature = "frame-work")]
+        let recording = timing.as_ref().and_then(|(q, _)| q.mark());
         let (present_planes, timing) = if splash.is_empty() {
             (shown.as_slice(), timing)
         } else {
@@ -2258,6 +2257,10 @@ pub(crate) fn present_planes(
             && let Some(ui) = ui
         {
             crate::splash::probe(ui, point.as_slice());
+        }
+        #[cfg(feature = "frame-work")]
+        if let Some(mark) = recording {
+            super::work::finish(mark, vk.ctx, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
         if let Some(request) = frame.capture.take() {
             crate::shot::take(request, &shown, ready.as_ref().ok().map(Option::as_slice));
@@ -2609,7 +2612,7 @@ mod targets_on_card {
     use pengvin_probe::Mutex;
 
     use crate::vk::NativeImage;
-    use crate::vk::ffi::{VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_STORAGE_BIT};
+    use crate::vk::memory::{ImageUse, note_image_created};
 
     fn on() -> bool {
         crate::vk::VkContext::global().is_ok_and(crate::vk::memory::targets_on_card)
@@ -2635,16 +2638,14 @@ mod targets_on_card {
     static TALLY: Mutex<Tally> = Mutex::new(Tally { by: BTreeMap::new(), logged: None, changed: false, said: false });
 
     pub(super) fn note(desc: &crate::resource::ResourceDesc, image: &NativeImage, reason: &'static str) {
-        let usage = image.effective_usage;
-        let what = if usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0 {
-            "target"
-        } else if usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT != 0 {
-            "depth"
-        } else if usage & VK_IMAGE_USAGE_STORAGE_BIT != 0 && desc.flags & 0x4 != 0 {
+        let what = match note_image_created(image.effective_usage) {
+            ImageUse::Target => "target",
+            ImageUse::Depth => "depth",
             // Counted only: UAV-only textures (the title's compute outputs, our depth twins) never move.
-            if image.memory_size >= 1 << 20 { "storage (UAV only, 1 MiB or more)" } else { "storage (UAV only, under 1 MiB)" }
-        } else {
-            return;
+            ImageUse::Storage if desc.flags & 0x4 != 0 => {
+                if image.memory_size >= 1 << 20 { "storage (UAV only, 1 MiB or more)" } else { "storage (UAV only, under 1 MiB)" }
+            }
+            _ => return,
         };
         if !on() {
             return;

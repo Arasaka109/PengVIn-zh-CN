@@ -18,11 +18,12 @@
 # refresh_slots = true           # frame generation presents one frame per refresh, mid-slot, so a compositor that keeps only the newest frame (niri) shows them all; default: false
 # upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
 # upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
+# neural_rendering = false      # DLSSNR-AMD on RDNA 4 with SDR output; see README for model setup
 # vignette = false               # false removes both the vignette and the screen colour gradient; default: true
 # depth_of_field = false         # blur outside the camera's focus; default: true; changes apply on the next launch
-# fast_shaders = true            # true swaps the title's shaders for PengVIn's faster rewrites; default: false; changes apply on the next launch
+# fast_shaders = true            # "auto" (default) uses selected replacements; true enables all compatible replacements; false disables them
 # heat_haze = true               # keep the title's atmospheric distortion from hot air (default on, changes live)
-# colour_filter = true           # remove the warm yellow-green tint in SDR (default off, changes live)
+# colour_filter = true           # remove the warm yellow-green tint (default off, changes live)
 # perf_hud = "full"              # F3 cycles off, mini, fps, frame, full and ultra (mini: one line, no panel) and saves the level here; default: off; benchmark flights start in ultra
 # perf_hud_alpha = 0.9           # Panel opacity from 0 to 1; default: 0.9 in ultra, 1 in the other visible modes
 # perf_hud_background = 0.5      # The panel's background opacity from 0 to 1, times perf_hud_alpha; its figures keep perf_hud_alpha; default: 1

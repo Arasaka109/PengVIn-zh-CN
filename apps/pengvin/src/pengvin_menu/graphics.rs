@@ -30,10 +30,17 @@ enum Field {
 struct Item {
     key: &'static str,
     field: Field,
+    launch: Option<LaunchValues>,
     picks: Vec<Pick>,
     selected: usize,
     /// A `--set` of this run gives the key; the row then holds that value.
     pinned: bool,
+}
+
+/// Ignore both an edit undone on this page and a previously deferred change put back to the running value.
+struct LaunchValues {
+    opened: Option<toml::Value>,
+    running: Option<toml::Value>,
 }
 
 struct Page {
@@ -77,6 +84,10 @@ pub(super) fn reload() {
     if let Ok(mut page) = PAGE.lock() {
         *page = Page { items: rows, asked: None };
     }
+}
+
+pub(super) fn needs_restart() -> bool {
+    PAGE.lock().is_ok_and(|page| page.items.iter().any(Item::needs_restart))
 }
 
 pub(super) fn row(sid: u32) -> Option<MenuRow> {
@@ -160,7 +171,21 @@ fn fill_preset(rows: &mut [Item], index: usize) -> Option<Vec<(&'static str, tom
     Some(fill)
 }
 
-fn apply_live(key: &str, value: Option<&toml::Value>) {
+/// What a row that changes live runs with since its last change, by key.
+static APPLIED: Mutex<std::collections::BTreeMap<&'static str, Option<toml::Value>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The value `key` runs with, where a live change of this run gave it one.
+pub(super) fn applied(key: &str) -> Option<Option<toml::Value>> {
+    APPLIED.lock().ok()?.get(key).cloned()
+}
+
+pub(super) fn apply_live(key: &'static str, value: Option<&toml::Value>) {
+    if key == "display.hud_placement" || key.starts_with("input.buttons.") {
+        if let Ok(mut applied) = APPLIED.lock() {
+            applied.insert(key, value.cloned());
+        }
+    }
     if key == "display.hud_placement" {
         pengvin_game::ultrawide::center_hud(value.and_then(toml::Value::as_str) == Some("centered"));
     }
@@ -254,14 +279,23 @@ fn load(written: &Written, booted: &Settings) -> Result<Vec<Item>, Failure> {
     }
     let mut items: Vec<_> = graphics_ui::rows(&resolved, &values).into_iter().zip(KEYS).map(|(mut row, &key)| {
         row.here |= pinned(key);
-        Item { key, field: Field::Graphics(row), pinned: pinned(key), picks: Vec::new(), selected: 0 }
+        Item { key, field: Field::Graphics(row), launch: None, pinned: pinned(key), picks: Vec::new(), selected: 0 }
     }).collect();
     refresh(&mut items, true);
     for &key in listed() {
         let entry = values.current.iter().find(|entry| entry.key == key).expect("a menu key is a setting").clone();
         let inherited = value_of(&values.inherited, key);
         let (picks, selected) = graphics_ui::menu_options(&entry);
-        items.push(Item { key, field: Field::Direct { entry, inherited }, picks, selected, pinned: pinned(key) });
+        items.push(Item { key, field: Field::Direct { entry, inherited }, launch: None, picks, selected, pinned: pinned(key) });
+    }
+    let running = entries(booted);
+    let preset = graphics_ui::preset_fill(booted.graphics.preset);
+    for (at, item) in items.iter_mut().enumerate() {
+        if !item.pinned && graphics_ui::next_launch(item.key) {
+            // A graphics row the run left unset booted with its preset's value.
+            let running = value_of(&running, item.key).or_else(|| preset.get(at).map(|(_, value)| value.clone()));
+            item.launch = Some(LaunchValues { opened: item.value(), running });
+        }
     }
     Ok(items)
 }
@@ -277,6 +311,24 @@ fn value_of(entries: &[Entry], key: &str) -> Option<toml::Value> {
 }
 
 impl Item {
+    fn value(&self) -> Option<toml::Value> {
+        match &self.field {
+            Field::Graphics(row) => Some(row.entry.value.clone().unwrap_or_else(|| row.inherited())),
+            Field::Direct { entry, .. } => entry.value.clone(),
+        }
+    }
+
+    fn needs_restart(&self) -> bool {
+        let same = |a: &Option<toml::Value>, b: &Option<toml::Value>| match (a, b) {
+            (Some(a), Some(b)) => graphics_ui::same(a, b),
+            (a, b) => a == b,
+        };
+        self.launch.as_ref().is_some_and(|launch| {
+            let picked = self.value();
+            !same(&picked, &launch.opened) && !same(&picked, &launch.running)
+        })
+    }
+
     fn entry(&self) -> &Entry {
         match &self.field {
             Field::Graphics(row) => &row.entry,
@@ -438,6 +490,41 @@ mod tests {
         assert!(resolve().needs_larger_pools(), "High still needs the larger atlas");
         save(&tree, [pick(&mut rows, sun, "Medium *")]);
         assert!(!resolve().needs_larger_pools());
+    }
+
+    #[test]
+    fn only_a_new_deferred_graphics_value_needs_a_restart() {
+        let tree = tree("[graphics]\npreset = \"series_x\"\n", None, &[]);
+        let boot = settings::resolve_run(&tree.written.file, None).unwrap().settings;
+        let mut rows = load(&tree.written, &boot).unwrap();
+        let sun = "graphics.sun_shadow_quality";
+
+        item(&mut rows, "graphics.lod_scale").put(Some(&0.75.into()));
+        refresh(&mut rows, false);
+        assert!(!rows.iter().any(Item::needs_restart), "a live slider can mark the preset custom");
+        let high = pick(&mut rows, sun, "High");
+        assert!(rows.iter().any(Item::needs_restart));
+        pick(&mut rows, sun, "Medium *");
+        assert!(!rows.iter().any(Item::needs_restart), "undone before leaving the page");
+
+        save(&tree, [high]);
+        let mut rows = load(&tree.written, &boot).unwrap();
+        assert!(!rows.iter().any(Item::needs_restart), "already saved for next launch");
+        pick(&mut rows, sun, "Medium *");
+        assert!(!rows.iter().any(Item::needs_restart), "returned to the boot preset");
+    }
+
+    #[test]
+    fn a_window_backend_change_only_prompts_while_it_is_pending() {
+        let tree = tree("", None, &[]);
+        let mut rows = open(&tree);
+        let row = item(&mut rows, "display.window_system");
+        let saved = row.selected;
+
+        row.choose((saved + 1) % row.picks.len()).expect("a change");
+        assert!(row.needs_restart());
+        row.choose(saved).expect("a change");
+        assert!(!row.needs_restart());
     }
 
     #[test]

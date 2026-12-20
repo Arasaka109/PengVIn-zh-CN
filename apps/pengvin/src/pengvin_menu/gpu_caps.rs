@@ -45,6 +45,20 @@ pub struct GpuCaps {
 
 static CAPS: OnceLock<GpuCaps> = OnceLock::new();
 
+pub(super) fn neural_gpu() -> bool {
+    use pengvin_gpu::vk::{VkContext, ffi::VK_DRIVER_ID_MESA_RADV};
+    VkContext::global().is_ok_and(|ctx| {
+        ctx.driver_id == VK_DRIVER_ID_MESA_RADV && ctx.host().menu.rdna == Rdna::Rdna4
+    })
+}
+
+pub(super) fn neural_issue(hdr: bool, generation: bool) -> Option<super::shared::NeuralIssue> {
+    use pengvin_gpu::vk::{VkContext, dlssnr};
+    let installed = dlssnr::configured();
+    let supported = neural_gpu() && (!installed || VkContext::global().is_ok_and(|ctx| ctx.extensions.dlssnr));
+    super::shared::neural_issue(supported, installed, hdr, generation)
+}
+
 fn query_primary_gpu() -> (String, MenuFacts, Card) {
     match pengvin_gpu::vk::VkContext::global() {
         Ok(ctx) => {

@@ -498,13 +498,16 @@ impl StageInputs {
                 self.payload_bytes = task.payload_bytes;
                 Some(&task.cs)
             }
-            StageIo::Ps { input_addr, db_shader_control, per_sample, formats, .. } => {
+            StageIo::Ps { input_addr, db_shader_control, cb_shader_mask, per_sample, formats, .. } => {
                 self.ps_input_addr = *input_addr;
                 self.db_shader_control = *db_shader_control;
                 self.ps_per_sample = *per_sample;
                 if let Some(f) = formats {
                     self.ps_col_format = f.col;
                     self.ps_z_format = f.z;
+                    // With the formats, the mask routes compacted exports (`export_slots`): export
+                    // k to the k-th enabled target. Without them each export keeps its own target.
+                    self.ps_shader_mask = *cb_shader_mask;
                 }
                 None
             }
@@ -765,6 +768,7 @@ impl std::hash::Hash for ShaderOptions {
             abs_as_select: _,
             quad_mask_word,
             fast_shaders,
+            automatic_shaders: _,
         } = target;
         if *mesh_via_compute && matches!(stage, ShaderStage::Mesh | ShaderStage::Pixel) {
             state.write(b"mesh-stream-v1");

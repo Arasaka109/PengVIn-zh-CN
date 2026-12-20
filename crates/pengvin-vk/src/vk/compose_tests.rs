@@ -420,6 +420,17 @@ fn a_frame_shown_after_generation_carries_the_mods_overlay() {
         composer.record_with_overlays(cmd, &planes, (output, view, READ), extent, true, None, overlays);
     });
     let over = composer.split(&planes, extent, true).expect("two SDR planes over a whole-screen scene split");
+    // Neural rendering returns the scene in PRESENT layout. An identity pass
+    // must preserve the title UI, mod overlay and controls in their usual order.
+    let resumed = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+        use crate::vk::dlssg::{COLOUR, barrier, image_barrier};
+        let present = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        let overlays = Overlays { mod_overlay, controls, ..Default::default() };
+        composer.record_scene(cmd, &planes, output, view, extent, present);
+        composer.record_over_scene(cmd, (output, view), extent, &over, overlays);
+        barrier(ctx, cmd, &[image_barrier(output, COLOUR, present, READ)]);
+    });
+    assert_eq!(resumed, both, "composing over the scene must draw every overlay exactly once");
     let shown_with = |mod_overlay, controls| {
         let canvas = runner.canvas(&[87], None, W, H).unwrap();
         let (frame, frame_view) = canvas.colour();
@@ -514,9 +525,7 @@ fn a_pq_plane_on_an_sdr_output_reads_as_the_srgb_it_shows_beside_sdr_planes() {
 fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour() {
     let ctx = VkContext::global().unwrap();
     let runner = Runner::new(ctx).unwrap();
-    static FILTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let mut composer = Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
-    composer.colour_filter = &FILTER;
+    let composer = Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
     let fill = |rgba: [u8; 4]| upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &rgba.repeat((W * H) as usize));
     let compose = |planes: &[Plane]| {
         runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
@@ -528,11 +537,6 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
 
     let white = fill([255, 255, 255, 255]);
     let sdr = Plane { image: &white, space: Space::Srgb, source: None, placement: None, key: None };
-    let warm = fill([132, 112, 88, 255]);
-    let planes = [Plane { image: &warm, ..sdr }];
-    let original = compose(&planes);
-    FILTER.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(original == compose(&planes), "the SDR colour filter changed HDR10 pixels");
     let got = rgb10(&compose(&[sdr]), W / 2);
     assert!(near(got, 594), "SDR white alone is 203 nits (PQ 594): {got:?}");
 
@@ -554,6 +558,109 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
     let (keyed, kept) = (rgb10(&shown, W / 4), rgb10(&shown, W * 3 / 4));
     assert!(near(keyed, 0), "PQ SDR white keyed out by an sRGB white key: {keyed:?}");
     assert!(near(kept, 520), "PQ 100 nits kept: {kept:?}");
+}
+
+/// Rec. 709 light relative to the UI white, as PQ codes: the picture an HDR10 title would draw it as.
+fn hdr10_codes(relative: [f32; 3]) -> [u32; 3] {
+    const TO_2020: [[f64; 3]; 3] = [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]];
+    let white = f64::from(super::super::hdr_settings::settings().ui_white);
+    TO_2020.map(|row| pq_encode_code(row.iter().zip(relative).map(|(k, v)| k * f64::from(v)).sum::<f64>() * white))
+}
+
+/// What PQ codes carry, as Rec. 709 light relative to the UI white.
+fn hdr10_light(codes: [u32; 3]) -> [f32; 3] {
+    const TO_709: [[f64; 3]; 3] = [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]];
+    let white = f64::from(super::super::hdr_settings::settings().ui_white);
+    let nits = codes.map(|code| pq_decode_code(code) / white);
+    TO_709.map(|row| row.iter().zip(nits).map(|(k, v)| k * v).sum::<f64>() as f32)
+}
+
+/// An 8-bit sRGB colour as Rec. 709 light, where 1 is its white.
+fn srgb_light(rgb: [u8; 3]) -> [f32; 3] {
+    rgb.map(|v| ((f32::from(v) / 255.0 + 0.055) / 1.055).powf(2.4))
+}
+
+#[test]
+fn the_colour_filter_corrects_an_hdr10_scene_on_every_path_and_leaves_the_hud_alone() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static FILTER: AtomicBool = AtomicBool::new(false);
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let mut composer = Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
+    composer.colour_filter = &FILTER;
+    let grade = Grade::new(grade::Asked::DEFAULT).unwrap();
+    let extent = VkExtent2D { width: W, height: H };
+
+    // Light relative to the UI white: shade, asphalt, plaster at the white, the same far brighter, white at the white
+    // and well past it. The last columns lie under the HUD.
+    let lights: [[f32; 3]; 6] = [
+        [0.02, 0.016, 0.01], [0.135, 0.1, 0.07], [1.0, 0.72, 0.4], [5.0, 3.6, 2.0], [1.0, 1.0, 1.0], [12.0, 12.0, 12.0],
+    ];
+    let columns = 8;
+    let codes: Vec<_> = (0..columns).map(|i| hdr10_codes(lights[(i as usize).min(lights.len() - 1)])).collect();
+    let scene = pq_columns(ctx, &runner, |x| codes[(x * columns / W) as usize]);
+    let pq_scene = Plane { image: &scene, space: Space::Pq, source: None, placement: None, key: None };
+    let panel = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &[112u8, 88, 52, 255].repeat((W * H) as usize));
+    let hud = Plane { image: &panel, space: Space::Srgb, source: None, placement: Some([0.75, 0.0, 1.0, 1.0]), key: None };
+    let at = |i: u32| (i * W / columns + W / columns / 2, H / 2);
+    let px = |bytes: &[u8], i: u32| rgb10(bytes, at(i).0);
+    let near = |got: [u32; 3], want: [u32; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3);
+
+    let shown = |planes: &[Plane]| {
+        runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+            let composition = composer.prepare_hdr10(planes, extent).expect("an HDR10 composition");
+            composer.record_with_overlays(cmd, &[], (output, view, READ), extent, false, Some(&composition), Overlays::default());
+        })
+    };
+    // The frame generators read the scene on its own, before the HUD is laid over it.
+    let scene_alone = |planes: &[Plane]| {
+        let mut over = composer.split(planes, extent, false).expect("a split HDR10 scene");
+        composer.cache_layer(&mut over, extent, false).expect("the HDR10 grid");
+        runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
+            composer.record_scene(cmd, planes, output, view, extent, READ);
+        })
+    };
+
+    FILTER.store(false, Ordering::SeqCst);
+    let lone = composer.prepare_hdr10(&[pq_scene], extent).unwrap();
+    assert!(matches!(lone.hdr, Hdr::Unchanged), "the picture goes out as it is while the filter is off");
+    let (plain, plain_hud, plain_scene) = (shown(&[pq_scene]), shown(&[pq_scene, hud]), scene_alone(&[pq_scene]));
+    for i in 0..lights.len() as u32 {
+        assert_eq!(px(&plain, i), codes[i as usize], "off: column {i}");
+        assert_eq!(px(&plain_scene, i), codes[i as usize], "off, for frame generation: column {i}");
+    }
+
+    FILTER.store(true, Ordering::SeqCst);
+    let lone = composer.prepare_hdr10(&[pq_scene], extent).unwrap();
+    assert!(matches!(lone.hdr, Hdr::Grid(_)), "the filter needs the grid a lone plane would skip");
+    let hud_on_scene = [pq_scene, hud];
+    let (alone, with_hud, for_generation) = (shown(&[pq_scene]), shown(&hud_on_scene), scene_alone(&hud_on_scene));
+    let mut changed = 0;
+    for i in 0..lights.len() as u32 {
+        // The correction is what the reference makes of the light the picture's own codes carry.
+        let want = hdr10_codes(grade.apply_light(hdr10_light(codes[i as usize])));
+        changed += usize::from(!near(want, codes[i as usize]));
+        for (what, bytes) in [("alone", &alone), ("under the HUD", &with_hud), ("for frame generation", &for_generation)] {
+            assert!(near(px(bytes, i), want), "on, {what}: column {i} is {:?}, expected {want:?}", px(bytes, i));
+        }
+    }
+    assert!(changed >= 4, "the filter should visibly change most of the scene");
+    for i in [columns - 2, columns - 1] {
+        assert_eq!(px(&with_hud, i), px(&plain_hud, i), "the HUD in column {i} is not the filter's to correct");
+    }
+    assert!(near(px(&with_hud, columns - 1), hdr10_codes(srgb_light([112, 88, 52]))), "the HUD is its own colour at the UI white");
+
+    // An SDR scene, as a title that draws SDR on an HDR10 output has, is corrected the same way.
+    let warm = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &[132u8, 112, 88, 255].repeat((W * H) as usize));
+    let sdr_scene = Plane { image: &warm, space: Space::Srgb, source: None, placement: None, key: None };
+    let relative = srgb_light([132, 112, 88]);
+    let got = rgb10(&shown(&[sdr_scene]), W / 4);
+    FILTER.store(false, Ordering::SeqCst);
+    let was = rgb10(&shown(&[sdr_scene]), W / 4);
+    assert!(near(was, hdr10_codes(relative)), "off: {was:?}");
+    assert!(near(got, hdr10_codes(grade.apply_light(relative))), "on: {got:?}");
+    assert!(!near(got, was));
 }
 
 #[test]

@@ -49,6 +49,7 @@ pub(crate) const STATE_RESOLVE_DEST: u32 = 0x1000;
 pub(crate) const STATE_RESOLVE_SOURCE: u32 = 0x2000;
 pub(crate) const STATE_RT_ACCELERATION_STRUCTURE: u32 = 0x40_0000;
 
+#[cfg(test)]
 pub(crate) fn state_to_vk(state: u32) -> (VkPipelineStageFlags2, VkAccessFlags2, VkImageLayout) {
     state_to_vk_for(state, crate::host_rt::active())
 }
@@ -212,6 +213,7 @@ fn emit_dependency(
 /// Stage groups with work recorded since the last flushing barrier; starts `ALL` per command buffer since earlier work on the queue may be in flight.
 /// `SHADER_WRITE` clears only via a global `VkMemoryBarrier2` carrying a shader write access (RADV `l2_wb_pending`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct DirtyStages(u8);
 
 impl DirtyStages {
@@ -670,6 +672,7 @@ fn compute_access_for(host_rt: bool) -> VkAccessFlags2 {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn compute_access() -> VkAccessFlags2 {
     compute_access_for(crate::host_rt::active())
@@ -684,6 +687,7 @@ fn write_access_bits_for(host_rt: bool) -> VkAccessFlags2 {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn write_access_bits() -> VkAccessFlags2 {
     write_access_bits_for(crate::host_rt::active())
@@ -724,21 +728,31 @@ pub(crate) fn mask_for_queue(
     access: VkAccessFlags2,
     fallback_access: VkAccessFlags2,
 ) -> (VkPipelineStageFlags2, VkAccessFlags2) {
-    let (mut masked_stage, mut masked_access) = match queue {
+    widen(queue, stage, access, fallback_access, crate::host_rt::active())
+}
+
+#[inline]
+fn restrict(queue: QueueKind, stage: u64, access: u64, rt: bool) -> (u64, u64) {
+    match queue {
         QueueKind::Graphics => (stage, access),
         QueueKind::Compute => (stage & !GRAPHICS_ONLY_STAGES, access & !GRAPHICS_ONLY_ACCESS),
         QueueKind::Transfer => (
             stage & !(GRAPHICS_ONLY_STAGES | COMPUTE_STAGES),
-            access & !(GRAPHICS_ONLY_ACCESS | compute_access()),
+            access & !(GRAPHICS_ONLY_ACCESS | compute_access_for(rt)),
         ),
-    };
+    }
+}
+
+#[inline]
+fn widen(queue: QueueKind, stage: u64, access: u64, fallback_access: u64, rt: bool) -> (u64, u64) {
+    let (mut masked_stage, mut masked_access) = restrict(queue, stage, access, rt);
     let stage_widened = stage != VK_PIPELINE_STAGE_2_NONE && masked_stage == VK_PIPELINE_STAGE_2_NONE;
     if stage_widened {
         masked_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     }
     let stripped_access = access & !masked_access;
     if fallback_access == VK_ACCESS_2_MEMORY_WRITE_BIT {
-        if stripped_access & write_access_bits() != 0 {
+        if stripped_access & write_access_bits_for(rt) != 0 {
             masked_access |= fallback_access;
         }
     } else if stage_widened || stripped_access != 0 {
@@ -783,32 +797,47 @@ pub(crate) fn collect_resource_barriers(
     (src_stage, src_access, dst_stage, dst_access)
 }
 
-pub(crate) fn record_resource_barriers(
+#[inline]
+pub(super) fn resource_scope(queue: QueueKind, rt: bool, kind: u32, before: u32, after: u32) -> [u64; 4] {
+    let ((ss, sa, _), (ds, da, _)) = match kind {
+        0 => (state_to_vk_for(before, rt), state_to_vk_for(after, rt)),
+        2 => {
+            let uav = uav_state_for(rt);
+            (uav, uav)
+        }
+        _ => {
+            let common = state_to_vk_for(STATE_COMMON, rt);
+            (common, common)
+        }
+    };
+    let (ss, mut sa) = widen(queue, ss, sa, VK_ACCESS_2_MEMORY_WRITE_BIT, rt);
+    let (ds, mut da) = widen(queue, ds, da, VK_ACCESS_2_MEMORY_READ_BIT, rt);
+    if kind == 0 && before != STATE_COMMON && sa != VK_ACCESS_2_NONE && (sa & write_access_bits_for(rt)) == 0 {
+        sa = VK_ACCESS_2_NONE;
+        da &= !THROUGH_L2_ACCESS;
+    }
+    [ss, sa, ds, da]
+}
+
+pub(super) fn record_resource_barriers(
     cmd: VkCommandBuffer,
     queue: QueueKind,
     barriers: &[D3d12ResourceBarrier],
     dirty: &mut DirtyStages,
+    #[cfg(feature = "frame-work")] work: Option<&mut super::work::List>,
 ) {
-    gather(cmd, dirty, |gathered| {
+    gather(cmd, dirty, #[cfg(feature = "frame-work")] work, |gathered| {
         for b in barriers {
             if b.flags == 1 {
                 continue;
             }
-            let ((ss, sa, _), (ds, da, _)) = match b.ty {
-                0 => (state_to_vk(b.transition.state_before), state_to_vk(b.transition.state_after)),
-                2 => {
-                    let uav = uav_state_for(crate::host_rt::active());
-                    (uav, uav)
-                }
-                _ => (state_to_vk(STATE_COMMON), state_to_vk(STATE_COMMON)),
+            let (before, after) = if b.ty == 0 {
+                (b.transition.state_before, b.transition.state_after)
+            } else {
+                (0, 0)
             };
-            let (ss, mut sa) = mask_for_queue(queue, ss, sa, VK_ACCESS_2_MEMORY_WRITE_BIT);
-            let (ds, mut da) = mask_for_queue(queue, ds, da, VK_ACCESS_2_MEMORY_READ_BIT);
-            let transition = b.ty == 0 && b.transition.state_before != STATE_COMMON;
-            if transition && sa != VK_ACCESS_2_NONE && (sa & write_access_bits()) == 0 {
-                sa = VK_ACCESS_2_NONE;
-                da &= !THROUGH_L2_ACCESS;
-            }
+            let [ss, sa, ds, da] = resource_scope(queue, crate::host_rt::active(), b.ty, before, after);
+            let transition = b.ty == 0 && before != STATE_COMMON;
             if gathered.buffer_scope.is_some() && (transition || b.ty == 2) && title_buffer(b.transition.resource) {
                 gathered.merge((ss, sa, ds, da));
             } else if transition {
@@ -997,6 +1026,8 @@ thread_local! {
 }
 
 struct Gather<'a> {
+    #[cfg(feature = "frame-work")]
+    work: Option<&'a mut super::work::List>,
     cmd: VkCommandBuffer,
     snap: DirtyStages,
     unlooked: bool,
@@ -1055,7 +1086,12 @@ impl Gather<'_> {
 
     fn image(&mut self, (bs, ba, bd, bda): Masks, image: u64, range: VkImageSubresourceRange, into: Option<usize>) -> Option<usize> {
         self.buffer_scope = None;
-        let (ss, sa, ds, da) = self.snap.prune_image(bs, ba, bd, bda)?;
+        let pruned = self.snap.prune_image(bs, ba, bd, bda);
+        #[cfg(feature = "frame-work")]
+        if let Some(log) = &mut self.work {
+            log.prune(self.cmd, self.snap, true, [bs, ba, bd, bda], pruned);
+        }
+        let (ss, sa, ds, da) = pruned?;
         self.img_ss |= ss;
         if let Some(at) = into
             && let Some(b) = self.images.get_mut(at)
@@ -1079,10 +1115,12 @@ impl Gather<'_> {
     }
 
     fn emit(self, dirty: &mut DirtyStages) {
-        let mem = self.mem.and_then(|(ss, sa, ds, da)| self.snap.prune(ss, sa, ds, da)).map(|(ss, sa, ds, da)| VkMemoryBarrier2::between(
-            (ss, sa),
-            (ds, da),
-        ));
+        let pruned = self.mem.and_then(|(ss, sa, ds, da)| self.snap.prune(ss, sa, ds, da));
+        #[cfg(feature = "frame-work")]
+        if let (Some(log), Some((ss, sa, ds, da))) = (self.work, self.mem) {
+            log.prune(self.cmd, self.snap, false, [ss, sa, ds, da], pruned);
+        }
+        let mem = pruned.map(|(ss, sa, ds, da)| VkMemoryBarrier2::between((ss, sa), (ds, da)));
         if mem.is_none() && self.images.is_empty() {
             return;
         }
@@ -1103,11 +1141,18 @@ impl Gather<'_> {
     }
 }
 
-fn gather(cmd: VkCommandBuffer, dirty: &mut DirtyStages, fill: impl FnOnce(&mut Gather<'_>) -> bool) -> bool {
+fn gather(
+    cmd: VkCommandBuffer,
+    dirty: &mut DirtyStages,
+    #[cfg(feature = "frame-work")] work: Option<&mut super::work::List>,
+    fill: impl FnOnce(&mut Gather<'_>) -> bool,
+) -> bool {
     SCRATCH.with_borrow_mut(|scratch| {
         scratch.images.clear();
         scratch.textures.clear();
         let mut gathered = Gather {
+            #[cfg(feature = "frame-work")]
+            work,
             cmd,
             snap: *dirty,
             unlooked: backend::texture_sweep_policy().is_none(),
@@ -1316,13 +1361,32 @@ fn close_zeroing(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
     }
 }
 
-pub(crate) fn record_barrier_groups(
+#[inline]
+pub(super) fn enhanced_scope(queue: QueueKind, rt: bool, masks: [u32; 4]) -> Option<[u64; 4]> {
+    let [ss, ds, sa, da] = masks;
+    if ss == 0 || ds == 0 {
+        return None;
+    }
+    let (bs, mut ba) = restrict(queue, enhanced_stages(ss, sa)?, enhanced_access(sa)?, rt);
+    let (ds, mut da) = restrict(queue, enhanced_stages(ds, da)?, enhanced_access(da)?, rt);
+    if bs == VK_PIPELINE_STAGE_2_NONE || ds == VK_PIPELINE_STAGE_2_NONE {
+        return None;
+    }
+    if sa != ACCESS_NO_ACCESS && ba != VK_ACCESS_2_NONE && (ba & write_access_bits_for(rt)) == 0 {
+        ba = VK_ACCESS_2_NONE;
+        da &= !THROUGH_L2_ACCESS;
+    }
+    Some([bs, ba, ds, da])
+}
+
+pub(super) fn record_barrier_groups(
     cmd: VkCommandBuffer,
     groups: &[D3d12BarrierGroup],
     queue: QueueKind,
     paused: PausedPass<'_>,
     dirty: &mut DirtyStages,
     cleared: &mut Vec<u64>,
+    #[cfg(feature = "frame-work")] work: Option<&mut super::work::List>,
 ) {
     if !groups.iter().any(|g| g.count != 0 && !g.ptr.is_null()) {
         return;
@@ -1334,15 +1398,7 @@ pub(crate) fn record_barrier_groups(
     }
     // A call whose discards only reset keeps its precise barriers: each reset texture's goes from UNDEFINED.
     if discards.iter().all(|d| d.act == super::discard_zero::Act::Reset) {
-        let mask_queue = |stages: VkPipelineStageFlags2, access: VkAccessFlags2| match queue {
-            QueueKind::Graphics => (stages, access),
-            QueueKind::Compute => (stages & !GRAPHICS_ONLY_STAGES, access & !GRAPHICS_ONLY_ACCESS),
-            QueueKind::Transfer => (
-                stages & !(GRAPHICS_ONLY_STAGES | COMPUTE_STAGES),
-                access & !(GRAPHICS_ONLY_ACCESS | compute_access()),
-            ),
-        };
-        let precise = gather(cmd, dirty, |gathered| {
+        let precise = gather(cmd, dirty, #[cfg(feature = "frame-work")] work, |gathered| {
             for g in groups {
                 if g.ptr.is_null() || g.count == 0 {
                     continue;
@@ -1359,34 +1415,10 @@ pub(crate) fn record_barrier_groups(
                 for k in 0..g.count as usize {
                     // SAFETY: the title passes groups of `count` barriers of `stride` bytes.
                     let entry_ptr = unsafe { g.ptr.add(k * stride) };
-                    let words = entry_ptr.cast::<u32>();
-                    let sync_before = unsafe { words.add(0).read_unaligned() };
-                    let sync_after = unsafe { words.add(1).read_unaligned() };
-                    let access_before = unsafe { words.add(2).read_unaligned() };
-                    let access_after = unsafe { words.add(3).read_unaligned() };
-                    if sync_before == 0 || sync_after == 0 {
-                        return false;
-                    }
-                    let (Some(raw_bs), Some(raw_as), Some(raw_ba), Some(raw_aa)) = (
-                        enhanced_stages(sync_before, access_before),
-                        enhanced_stages(sync_after, access_after),
-                        enhanced_access(access_before),
-                        enhanced_access(access_after),
-                    ) else {
+                    let masks = unsafe { entry_ptr.cast::<[u32; 4]>().read_unaligned() };
+                    let Some([bs, ba, ds, da]) = enhanced_scope(queue, crate::host_rt::active(), masks) else {
                         return false;
                     };
-                    let (bs, mut ba) = mask_queue(raw_bs, raw_ba);
-                    let (ds, mut da) = mask_queue(raw_as, raw_aa);
-                    if bs == VK_PIPELINE_STAGE_2_NONE || ds == VK_PIPELINE_STAGE_2_NONE {
-                        return false;
-                    }
-                    if access_before != ACCESS_NO_ACCESS
-                        && ba != VK_ACCESS_2_NONE
-                        && (ba & write_access_bits()) == 0
-                    {
-                        ba = VK_ACCESS_2_NONE;
-                        da &= !THROUGH_L2_ACCESS;
-                    }
                     if g.ty == 1
                         && let Some(d) = discards.iter().find(|d| d.entry == entry_ptr as usize)
                     {

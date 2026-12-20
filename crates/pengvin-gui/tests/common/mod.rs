@@ -178,3 +178,21 @@ pub fn selected(ui: &AppWindow, label: &str) -> Vec<bool> {
     });
     out
 }
+
+/// Each text (or picture read as text) with this label as `(x, y, width, height)` in window coordinates.
+pub fn text_rects(ui: &AppWindow, label: &str) -> Vec<(f32, f32, f32, f32)> {
+    let mut out = Vec::new();
+    walk(&root_item(ui), &mut |item| {
+        if item.accessible_role() == AccessibleRole::Text
+            && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+        {
+            let g = item.geometry();
+            if g.size.width > 0.0 && g.size.height > 0.0 {
+                let o = item.map_to_window(g.origin);
+                out.push((o.x, o.y, g.size.width, g.size.height));
+            }
+        }
+        true
+    });
+    out
+}

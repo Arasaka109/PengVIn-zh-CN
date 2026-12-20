@@ -70,6 +70,21 @@ impl Session {
     }
 
     pub(super) fn opening(asked: &Asked, command: &str, setup: Setup<'_>, step: &mut StartupStep) -> Result<Self, Vec<Failure>> {
+        Self::prepare(asked, command, setup, None, step)
+    }
+
+    /// Keep both the run lock and any pending cancellation across the new launch.
+    pub(super) fn reopen(self, asked: &Asked, command: &str, reporter: &Reporter) -> Result<Self, Vec<Failure>> {
+        Self::prepare(asked, command, Setup::Gameplay(reporter), Some((self._lock, self._watch)), &mut StartupStep::Settings)
+    }
+
+    fn prepare(
+        asked: &Asked,
+        command: &str,
+        setup: Setup<'_>,
+        held: Option<(Lock, child::Watch)>,
+        step: &mut StartupStep,
+    ) -> Result<Self, Vec<Failure>> {
         let resolve = |step: &mut StartupStep| {
             *step = StartupStep::Settings;
             let resolved = asked.resolve().map_err(|failure| vec![failure])?;
@@ -78,13 +93,19 @@ impl Session {
             Ok::<_, Vec<Failure>>((resolved, plan))
         };
         let (mut resolved, mut plan) = resolve(step)?;
-        *step = StartupStep::RunLock;
-        let lock = take_run_lock(
-            &pengvin_core::paths::state_home(),
-            command,
-            resolved.profile.as_deref(),
-        )
-        .map_err(|failure| vec![failure])?;
+        let (lock, watch) = match held {
+            Some(held) => held,
+            None => {
+                *step = StartupStep::RunLock;
+                let lock = take_run_lock(
+                    &pengvin_core::paths::state_home(),
+                    command,
+                    resolved.profile.as_deref(),
+                )
+                .map_err(|failure| vec![failure])?;
+                (lock, child::watch())
+            }
+        };
         // Under the lock, so no running title's menu writes config.toml at the same time. An ini that cannot be
         // read stops the run, as a later menu save would replace it unread; a config.toml or saves folder that
         // cannot be written only leaves the move to the next run.
@@ -103,7 +124,6 @@ impl Session {
             (resolved, plan) = resolve(step)?;
             plan.notes.push(Note::Settings(note));
         }
-        let watch = child::watch();
         if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
             use crate::setup::{Step, installing};
 

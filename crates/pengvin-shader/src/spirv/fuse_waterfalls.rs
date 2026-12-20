@@ -249,7 +249,6 @@ fn pair(cfg: &Cfg, first: usize) -> Option<Pair> {
 pub(super) fn fuse(cfg: &mut std::borrow::Cow<'_, Cfg>, opts: &ShaderOptions) {
     if opts.stage != ShaderStage::Compute
         || opts.wave64
-        || !opts.target.fast_shaders
         || !opts.target.native_lanes()
         || opts.target.nvidia_shapes
         || opts.full_buffers

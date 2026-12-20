@@ -35,7 +35,8 @@ pengvin-pe.workspace = true
 tempfile.workspace = true
 
 [features]
-diagnostics = ["pengvin-linux/diagnostics"]
+diagnostics = ["frame-work", "pengvin-linux/diagnostics"]
+frame-work = []
 
 [lints]
 workspace = true

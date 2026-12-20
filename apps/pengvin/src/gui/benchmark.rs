@@ -167,8 +167,9 @@ pub(super) fn copy_export(source: &Path, destination: &Path) -> Result<(), Strin
 }
 
 /// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`.
-pub(super) fn run(config: Option<&Path>, profile: Option<&str>, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
-    let cli = crate::benchmark::cli::from_gui(config, profile)?;
+pub(super) fn run(config: Option<&Path>, profile: Option<&str>, mode: crate::benchmark::cli::Mode, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
+    let mut cli = crate::benchmark::cli::from_gui(config, profile)?;
+    cli.mode = mode;
     crate::benchmark::cli::run_with(cli, reporter).map_err(|error| error.to_string())
 }
 
@@ -180,8 +181,8 @@ pub(super) fn when(modified: SystemTime) -> String {
 /// The newest finished run, and the best average at its output and upscaler, as (fps, low, when, setup) and
 /// (fps, when).
 pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String), (f64, &str))> {
-    let latest = rows.iter().find(|row| row.fps.is_some())?;
-    let same = |row: &&Row| row.output == latest.output && row.preset == latest.preset;
+    let latest = rows.iter().find(|row| !row.instrumented && row.fps.is_some())?;
+    let same = |row: &&Row| !row.instrumented && row.output == latest.output && row.preset == latest.preset;
     let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
     let setup = [latest.output.as_str(), latest.preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     Some(((latest.fps?, latest.low, latest.when.as_str(), setup), best))
@@ -217,6 +218,8 @@ pub(super) struct Row {
     pub delta: Option<f64>,
     pub baseline: String,
     pub problem: String,
+    pub instrumented: bool,
+    pub replay: bool,
 }
 
 #[derive(Deserialize)]
@@ -311,6 +314,10 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
         let mut row = Row { id: export.run_id, name, when: when(export.modified), ..Row::default() };
         let header = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
         if let Some(header) = header.filter(|h| h.evidence.run_id == row.id) {
+            row.replay = crate::frame_work::folder(&row.id).is_dir();
+            row.instrumented = row.replay || header.evidence.launch_snapshot.as_ref()
+                .and_then(|snapshot| snapshot.settings.get("dev.frame_work"))
+                .is_some_and(|setting| setting.value == "set");
             let p = header.evidence.provenance;
             if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
             if let Some(upscaler) = &p.upscaler { row.preset = details::upscaler(upscaler); }
@@ -320,7 +327,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 row.fps = measured.mean_fps.filter(|fps| *fps > 0.0);
                 row.low = measured.low_1_percent_fps;
             }
-            if p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
+            if !row.instrumented && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
                 && p.upscaler.is_some() && p.frame_generation.is_some()
                 && let (Some(route), Some(fps)) = (header.evidence.route_hash, row.fps)
                 && let Some(graphics) = header.evidence.launch_snapshot.and_then(Snapshot::graphics)

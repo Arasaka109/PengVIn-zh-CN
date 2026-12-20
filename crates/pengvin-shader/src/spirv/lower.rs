@@ -289,7 +289,7 @@ pub(crate) struct LoweringCtx<'a> {
     s83_bloom: bool,
     s49_injection: bool,
     s28_exposure: Option<[u32; 7]>,
-    gather_entry: Option<usize>,
+    gather_entry: Option<gather::Entry>,
     gather: Option<Box<gather::Gather>>,
     lds_sink: bool,
     pub(super) tree_key: Option<u32>,
@@ -1362,7 +1362,7 @@ pub(crate) fn lower_program<'a>(
             }
             CfgPlan::Structured(region) => {
                 if nvidia_compute_returns {
-                    ctx.gather_entry = gather::entry(cfg, &region, &ctx.plan.program, opts);
+                    ctx.gather_entry = gather::entry(cfg, &region, &ctx.table_cbv, opts);
                 }
                 let ended = match (mesh, &region) {
                     (Some(plan), Region::Seq(items)) => ctx.lower_ngg_mesh(items, plan)?,

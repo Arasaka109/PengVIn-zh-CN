@@ -44,8 +44,8 @@ pub struct Inputs {
 /// stamp names them. A change to what either plans changes its name here.
 const JOB_KINDS: &[u8] = b"\0jobs: files v2, drawn masked and dual-source\0jobs: effect passes v1";
 
-pub fn native_shader_hash() -> Option<blake3::Hash> {
-    super::native::hash()
+pub fn native_shader_hash(automatic: bool) -> Option<blake3::Hash> {
+    super::native::hash(automatic)
 }
 
 impl Inputs {

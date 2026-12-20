@@ -49,6 +49,12 @@ impl Hold {
         self.cleared = false;
     }
 
+    /// Suppress new traffic and pedestrians without removing any already in flight.
+    pub(crate) fn set_population(&mut self, on: bool) {
+        self.empty = !on;
+        self.cleared = true;
+    }
+
     pub(crate) fn set_hidden(&mut self, on: bool) {
         self.hidden = on;
     }
@@ -172,6 +178,18 @@ mod tests {
         hold.set_empty(true);
         assert_eq!(tick(&mut hold), ["no population", "clear"]);
         assert_eq!(tick(&mut hold), ["no population"]);
+        hold.set_empty(true);
+        assert_eq!(tick(&mut hold), ["no population", "clear"]);
+    }
+
+    #[test]
+    fn suppressing_population_leaves_existing_entities_alone() {
+        let mut hold = Hold::default();
+        hold.set_population(false);
+        assert_eq!(tick(&mut hold), ["no population"]);
+        assert_eq!(tick(&mut hold), ["no population"]);
+        hold.set_population(true);
+        assert!(tick(&mut hold).is_empty());
         hold.set_empty(true);
         assert_eq!(tick(&mut hold), ["no population", "clear"]);
     }

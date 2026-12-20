@@ -3,6 +3,11 @@ pub mod shadows;
 pub mod streamed;
 
 use std::path::{Path, PathBuf};
+
+pub const AMD: u32 = 0x1002;
+pub const NVIDIA: u32 = 0x10de;
+pub const INTEL: u32 = 0x8086;
+
 #[derive(Debug, Clone)]
 pub struct Gpu {
     pub sysfs: PathBuf,

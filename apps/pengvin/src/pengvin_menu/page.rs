@@ -11,6 +11,7 @@ use super::gameplay_fov;
 use super::gpu_caps;
 use super::graphics::{self, FIRST_SID, MenuRow};
 use super::hook::{hook_inline_n, hook_vtable_slot, read32};
+use super::menu::restart;
 use super::save_names;
 use pengvin_probe::Mutex;
 use std::collections::BTreeSet;
@@ -119,6 +120,12 @@ menu_text! {
     pub(super) H_RES_BODY_NEXT_LAUNCH = 0x5056_0807, c"This resolution takes effect on the next launch. Save it?";
     pub(super) H_PRESET_TITLE = 0x5056_0808, c"APPLY PRESET";
     pub(super) H_PRESET_BODY = 0x5056_0809, c"Replace all graphics settings? Distance and motion blur change when you close this menu. The rest apply on next launch.";
+    pub(super) H_RESTART_TITLE = 0x5056_080a, c"RESTART REQUIRED";
+    pub(super) H_RESTART_SAVE = 0x5056_080b, c"Save changes that require a restart?";
+    pub(super) H_RESTART_WARNING = 0x5056_080c, c"If you restart now, you will lose all progress since your last save.";
+    pub(super) H_RESTART_CONTINUE = 0x5056_080d, c"CONTINUE";
+    pub(super) H_RESTART_NOW = 0x5056_080e, c"RESTART NOW";
+    pub(super) H_RESTART_LATER = 0x5056_080f, c"NEXT LAUNCH";
     H_SEC_ABOUT = 0x5056_010a, c"PENGVIN";
     H_SEC_RUNTIME = 0x5056_010b, c"DIAGNOSTICS";
     H_SEC_REPORT = 0x5056_0118, c"REPORT A PROBLEM";
@@ -153,6 +160,10 @@ menu_text! {
     H_DIS_NEED_FSR = 0x5056_0705, c"Requires AMD FSR.";
     H_DIS_NEED_MBLUR = 0x5056_0708, c"Requires Motion Blur.";
     H_DIS_BUILTIN_FIXED = 0x5056_0709, c"Requires upscaling.";
+    H_DIS_NR_SETUP = 0x5056_0720, c"Install the DLSSNR-AMD model and restart.";
+    H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 9000 card on RADV.";
+    H_DIS_NR_HDR = 0x5056_0722, c"Switch to SDR and restart.";
+    H_DIS_NR_FG = 0x5056_0723, c"Turn off Frame Generation.";
     H_DIS_FG_OFF = 0x5056_070a, c"Requires Frame Generation.";
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
@@ -313,8 +324,7 @@ pub fn is_active() -> bool {
     PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Back on the page asks before it leaves while a picked resolution waits for its confirm, and not while the
-/// question is up (its own Back cancels it).
+/// While a question is up, its own Back must reach the title.
 fn back_asks_first() -> bool {
     if !is_active()
         || pengvin_runtime::mods::hotkey_capture_active()
@@ -323,7 +333,7 @@ fn back_asks_first() -> bool {
         return false;
     }
     mods::in_mods_subview()
-        || (config::output_unconfirmed() && !super::menu::resolution_confirm_open())
+        || (!super::menu::confirming() && (config::output_unconfirmed() || restart::needed()))
 }
 
 pub fn enter_pengvin_page() {
@@ -349,6 +359,7 @@ pub(super) fn queue_native_action(hash: u32) -> bool {
 
 unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     let was_pengvin = PENGVIN_PAGE_ACTIVE.swap(false, Ordering::SeqCst);
+    let restart_now = was_pengvin && restart::take_now();
     if was_pengvin {
         mods::leave();
         SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
@@ -381,6 +392,9 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     if was_pengvin {
         draft::finish();
         let saved = config::write_back();
+        if let Err(error) = restart::after_save(restart_now, saved, crate::run::restart::request) {
+            super::log(&format!("menu: could not restart: {error}"));
+        }
         super::log(&format!(
             "[PengVIn] Exited PengVIn page (saved_on_exit={saved}) -> stock Settings & purple background restored"
         ));
@@ -631,7 +645,7 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             if mods::in_mods_subview() {
                 mods::show_root();
             } else {
-                super::menu::push_resolution_confirm_modal();
+                super::menu::on_settings_back();
             }
         }
         if tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG) {
@@ -838,14 +852,15 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
     ACTIVE_TAB_ID.store(tab_id, Ordering::Release);
 }
 
-pub fn install(base: usize, cave_cursor: &mut usize) {
+/// Whether the page can display, service and finish a restart confirmation.
+pub fn install(base: usize, cave_cursor: &mut usize) -> bool {
     GAME_BASE.store(base, Ordering::SeqCst);
     unsafe { item::install_vtables(base) };
 
-    hook_vtable_slot("SettingsApp::OnExit", base + VT_SETTINGS_APP_RVA, SLOT_SETTINGS_ON_EXIT, base + FN_SETTINGS_ON_EXIT_RVA, hk_settings_on_exit as *const () as usize, &ORIG_ON_EXIT);
-    hook_vtable_slot("SettingsApp::Update", base + VT_SETTINGS_APP_RVA, SLOT_SETTINGS_UPDATE, base + FN_SETTINGS_UPDATE_RVA, hk_settings_update as *const () as usize, &ORIG_UPDATE);
+    let exit = hook_vtable_slot("SettingsApp::OnExit", base + VT_SETTINGS_APP_RVA, SLOT_SETTINGS_ON_EXIT, base + FN_SETTINGS_ON_EXIT_RVA, hk_settings_on_exit as *const () as usize, &ORIG_ON_EXIT);
+    let update = hook_vtable_slot("SettingsApp::Update", base + VT_SETTINGS_APP_RVA, SLOT_SETTINGS_UPDATE, base + FN_SETTINGS_UPDATE_RVA, hk_settings_update as *const () as usize, &ORIG_UPDATE);
 
-    hook_inline_n("CText::Get", base + FN_CTEXT_GET_RVA, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40], hk_ctext_get as *const () as usize, &ORIG_CTEXT_GET, cave_cursor);
+    let text = hook_inline_n("CText::Get", base + FN_CTEXT_GET_RVA, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40], hk_ctext_get as *const () as usize, &ORIG_CTEXT_GET, cave_cursor);
     hook_inline_n("UIFlow::TriggerEvent", base + FN_UIFLOW_TRIGGER_EVENT_RVA, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28], hk_uiflow_trigger_event as *const () as usize, &ORIG_UIFLOW_TRIGGER, cave_cursor);
     hook_inline_n("SettingsVM::PopulateTabs", base + FN_POPULATE_TABS_RVA, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x58], hk_populate_tabs as *const () as usize, &ORIG_POPULATE_TABS, cave_cursor);
     hook_inline_n("SettingsItems::PopulateForTab", base + FN_POPULATE_FOR_TAB_RVA, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], hk_populate_for_tab as *const () as usize, &ORIG_POPULATE_FOR_TAB, cave_cursor);
@@ -857,6 +872,7 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
     hook_inline_n("SettingsVM::RestoreAllConfirm", base + FN_RESTORE_ALL_CONFIRM_RVA, &[0x56, 0x48, 0x83, 0xec, 0x50, 0x48, 0x89, 0xce], hk_restore_all_confirm as *const () as usize, &ORIG_RESTORE_ALL_CONFIRM, cave_cursor);
     hook_inline_n("SettingsVM::RestoreAllDefaults", base + FN_RESTORE_ALL_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_all as *const () as usize, &ORIG_RESTORE_ALL, cave_cursor);
     hook_inline_n("SettingsVM::RestoreSingleDefault", base + FN_RESTORE_SINGLE_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_single as *const () as usize, &ORIG_RESTORE_SINGLE, cave_cursor);
+    exit && update && text
 }
 
 #[cfg(test)]

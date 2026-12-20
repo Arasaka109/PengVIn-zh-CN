@@ -32,11 +32,16 @@ vec3 decode(vec3 v) {
     return mix(v * (1.0 / 12.92), pow((v + 0.055) * (1.0 / 1.055), vec3(2.4)), greaterThan(v, vec3(0.04045)));
 }
 
-vec3 to_sdr(vec3 v) {
+// BT.2020 light in units of 100 nits as BT.709 light relative to the UI white.
+vec3 to_rec709(vec3 v) {
     vec3 rgb = vec3(dot(vec3(1.6605, -0.5876, -0.0728), v),
                     dot(vec3(-0.1246, 1.1329, -0.0083), v),
                     dot(vec3(-0.0182, -0.1006, 1.1187), v));
-    return clamp(rgb * ui_unscale, 0.0, 1.0);
+    return rgb * ui_unscale;
+}
+
+vec3 to_sdr(vec3 v) {
+    return clamp(to_rec709(v), 0.0, 1.0);
 }
 
 vec3 to_hdr(vec3 v) {
@@ -45,6 +50,7 @@ vec3 to_hdr(vec3 v) {
                 dot(vec3(0.0164, 0.0880, 0.8956), v)) * ui_scale;
 }
 
+// The Colour Filter on linear light between black and the display's white; returns it sRGB-encoded.
 vec3 correct(vec3 v) {
     const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
     float energy = pow(max(dot(v, luma), 0.0), 1.0 / 2.2);
@@ -60,8 +66,17 @@ vec3 correct(vec3 v) {
     return a / (a + pow(1.0 - encoded, vec3(contrast)));
 }
 
+// The same on the BT.2020 light of an HDR10 picture, which `correct` takes as Rec. 709 relative to the UI white. A
+// pixel with a channel brighter than that white is corrected as the colour scaled down to it, then scaled back: it
+// keeps its brightness, and no channel ends up above the brightest one the title drew.
+vec3 correct_hdr(vec3 light) {
+    vec3 v = max(to_rec709(light), 0.0);
+    float scale = max(max(max(v.r, v.g), v.b), 1.0);
+    return to_hdr(decode(correct(v / scale)) * scale);
+}
+
 vec4 keyed(vec3 shown, vec3 original, float alpha) {
-    vec3 rgb = sdr_output ? original : encode(to_sdr(shown));
+    vec3 rgb = sdr_output ? original : encode(to_sdr(original));
     vec3 apart = abs(rgb - pc.key.rgb);
     float distance = max(max(apart.r, apart.g), apart.b);
     float tolerance = pc.key.a;
@@ -82,7 +97,7 @@ void main() {
     } else if (srgb_view) {
         shown = encode(shown);
     }
-    vec3 adjusted = graded ? correct(decode(clamp(shown, 0.0, 1.0))) : shown;
+    vec3 adjusted = graded && sdr_output ? correct(decode(clamp(shown, 0.0, 1.0))) : shown;
     colour = keyed(adjusted, shown, value.a);
 }
 #else
@@ -178,6 +193,6 @@ void main() {
     float alpha = sum.alpha * per_weight;
     vec3 shown = sdr_output ? encode(linear) : linear;
     if (over && !pq_input) shown = shown * alpha + sum.excess * per_weight;
-    colour = keyed(graded ? correct(linear) : shown, shown, alpha);
+    colour = keyed(!graded ? shown : sdr_output ? correct(linear) : correct_hdr(linear), shown, alpha);
 }
 #endif

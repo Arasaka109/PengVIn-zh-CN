@@ -841,6 +841,21 @@ pub(crate) fn made(this: This) -> Option<Made> {
     })
 }
 
+#[inline]
+pub(crate) fn buffer_range(this: This) -> Option<(u64, u64)> {
+    if this.is_null()
+        || unsafe { *this.cast::<*const ()>() } != RESOURCE_FUNCTIONS.0.as_ptr().cast()
+    {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension != BUFFER {
+        return None;
+    }
+    let address = r.data() as u64;
+    (address != 0).then_some((address, r.desc.width))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
     desc: ResourceDesc,

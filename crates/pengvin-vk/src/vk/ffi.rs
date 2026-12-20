@@ -2750,6 +2750,7 @@ pub const VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD: VkStructureType = 1_000_318_
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
 pub struct VkDeviceAddressRange {
     pub address: u64,
     pub size: u64,
@@ -2757,6 +2758,7 @@ pub struct VkDeviceAddressRange {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
 pub struct VkStridedDeviceAddressRange {
     pub address: u64,
     pub size: u64,
@@ -2892,6 +2894,8 @@ macro_rules! dispatch {
                             let $name = $alt;
                             unsafe { $get }
                         }))?;
+                        #[cfg(feature = "frame-work")]
+                        let found = crate::vk::recorded::observe!(found, SYMBOL, $ty);
                         dispatch!(@value $mode found, format!(concat!("missing Vulkan ", $scope, " function {:?}"), SYMBOL))
                     },)+
                 })

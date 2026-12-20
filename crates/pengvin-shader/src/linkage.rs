@@ -514,7 +514,7 @@ mod tests {
         }), &[]);
         let pixel = program(HwStage::Ps, StageIo::Ps {
             inputs: vec![PsInput { usage: Usage::Generic, row: 2, mask: 0xf, attr: 1, flat: true, fp16: false, pack2: false, row2: 0 }],
-            input_addr: 0, db_shader_control: 0, per_sample: false, patches: Vec::new(), formats: None,
+            input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, per_sample: false, patches: Vec::new(), formats: None,
         }, &[0xc812_0402, 0xc812_0502, 0xc812_0702, 0xbf81_0000]);
         let outgoing = signature(b"MARKER", 0, 0b0101);
         let incoming = signature(b"marker", 2, 0b1010);
@@ -552,7 +552,7 @@ mod tests {
         let vs = program(HwStage::Vs, StageIo::Vs { inputs: Vec::new(), outputs: vec![out(1, 0), out(2, 1)] }, &[]);
         let ps = program(HwStage::Ps, StageIo::Ps {
             inputs: vec![PsInput { usage: Usage::Generic, row: 2, mask: 3, attr: 0, flat: false, fp16: false, pack2: false, row2: 0 }],
-            input_addr: 0, db_shader_control: 0, per_sample: false, patches: Vec::new(), formats: None,
+            input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, per_sample: false, patches: Vec::new(), formats: None,
         }, &[]);
         let written = signatures(&[(b"SV_Position", 0, 15), (b"COLOR", 1, 15), (b"TEXCOORD", 2, 3)]);
         let read = signatures(&[(b"SV_Position", 0, 15), (b"COLOR", 1, 15), (b"TEXCOORD", 2, 3)]);

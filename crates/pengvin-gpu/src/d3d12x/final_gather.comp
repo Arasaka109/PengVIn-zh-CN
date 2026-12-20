@@ -1361,7 +1361,11 @@ void main() {
 
     precise vec3 accRgb = vec3(0.0);
     precise float accW = 0.0;
+#if defined(PENGVIN_GFX12)
+    [[unroll]]
+#else
     [[dont_unroll]]
+#endif
     for (int k = 0; k < 5; ++k) {
         bool fallback = (k == 4);
         uint sid = fallback ? probeId : selIds[k];

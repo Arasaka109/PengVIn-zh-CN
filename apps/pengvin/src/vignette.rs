@@ -1,7 +1,7 @@
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use pengvin_game::hooks::Vignette;
+use pengvin_game::hooks::{AimVignette, Vignette};
 use pengvin_loader::detour::{DetourError, call_site};
 
 const REQUESTS: usize = 4;
@@ -24,6 +24,7 @@ pub fn enabled() -> bool {
 
 pub fn set(drawn: bool) {
     DRAWN.store(drawn, Ordering::Release);
+    spotmeter::follow(drawn);
 }
 
 struct Values {
@@ -92,4 +93,122 @@ pub unsafe fn place(base: usize, effect: Vignette) -> Result<(), DetourError> {
     let site = effect.build_call;
     PLACED.get_or_init(|| Placed { base, effect });
     unsafe { call_site(base + site.rva, site.bytes, build as *const () as usize) }
+}
+
+/// The darker edges the title's exposure spotmeter adds while aiming or moving fast, which the
+/// vignette's own values do not reach: left out with the vignette (`jne rel8` -> `jmp rel8` on
+/// both guards), put back with it.
+pub mod spotmeter {
+    use super::*;
+
+    struct Placed {
+        base: usize,
+        guards: AimVignette,
+    }
+
+    static PLACED: OnceLock<Placed> = OnceLock::new();
+    /// Whether the guards hold the title's own `jne`; held while they are written, so a toggle
+    /// from the menu and one at startup never interleave.
+    static DRAWN: Mutex<bool> = Mutex::new(true);
+
+    /// Rewrites both opcodes or neither: the first goes back when the second cannot be written.
+    pub(crate) fn rewrite(
+        jumps: [usize; 2],
+        drawn: bool,
+        mut patch: impl FnMut(usize, u8, u8) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (from, to) = if drawn {
+            (AimVignette::JMP, AimVignette::JNE)
+        } else {
+            (AimVignette::JNE, AimVignette::JMP)
+        };
+        let [aiming, fast] = jumps;
+        patch(aiming, from, to)?;
+        if let Err(why) = patch(fast, from, to) {
+            if let Err(back) = patch(aiming, to, from) {
+                tracing::error!(%back, "aim and speed vignette: the aiming guard could not be put back");
+            }
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    fn apply(placed: &Placed, drawn: bool) -> Result<(), String> {
+        let mut state = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == drawn {
+            return Ok(());
+        }
+        let jumps = placed.guards.jumps().map(|rva| placed.base + rva);
+        rewrite(jumps, drawn, |at, from, to| {
+            // SAFETY: one opcode byte of a two-byte branch whose guard `place` compared in full;
+            // both values are whole `rel8` branches of the same length and displacement, so a
+            // thread running the spotmeter sees one or the other. `patch` keeps the page
+            // executable while it is writable and compares the byte before writing.
+            unsafe { pengvin_loader::detour::patch(at, &[from], &[to]) }.map_err(|e| e.to_string())
+        })?;
+        *state = drawn;
+        Ok(())
+    }
+
+    /// Follows the vignette; nothing before [`place`].
+    pub fn follow(drawn: bool) {
+        let Some(placed) = PLACED.get() else { return };
+        match apply(placed, drawn) {
+            Ok(()) => tracing::debug!(drawn, "aim and speed vignette"),
+            Err(why) => tracing::warn!(%why, drawn, "aim and speed vignette left as it was"),
+        }
+    }
+
+    /// # Safety
+    /// The retail image at `base` passed the hook table checks, which include both guards.
+    pub unsafe fn place(base: usize, guards: AimVignette) -> Result<(), String> {
+        for (rva, expected) in [guards.aiming, guards.fast] {
+            // SAFETY: inside the mapped image, by contract.
+            let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+            if found != expected {
+                return Err(format!("title+{rva:#x} is {found:02x?}, not {expected:02x?}"));
+            }
+        }
+        PLACED.set(Placed { base, guards }).map_err(|_| "placed twice".to_owned())?;
+        follow(super::enabled());
+        Ok(())
+    }
+
+    pub fn drawn() -> bool {
+        *DRAWN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn both_guards_turn_together_and_back() {
+            let mut code = [AimVignette::JNE; 2];
+            let mut patch = |at: usize, from: u8, to: u8| {
+                if code[at] != from {
+                    return Err(format!("{at} is {:#x}", code[at]));
+                }
+                code[at] = to;
+                Ok(())
+            };
+            rewrite([0, 1], false, &mut patch).unwrap();
+            rewrite([0, 1], true, &mut patch).unwrap();
+            assert_eq!(code, [AimVignette::JNE; 2]);
+        }
+
+        #[test]
+        fn a_failed_second_guard_puts_the_first_back() {
+            let mut code = [AimVignette::JNE, 0x90];
+            let result = rewrite([0, 1], false, |at, from, to| {
+                if code[at] != from {
+                    return Err(format!("{at} differs"));
+                }
+                code[at] = to;
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(code, [AimVignette::JNE, 0x90]);
+        }
+    }
 }

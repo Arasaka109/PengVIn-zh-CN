@@ -23,6 +23,7 @@ tracing.workspace = true
 pengvin-core.workspace = true
 pengvin-vk.workspace = true
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 smallvec.workspace = true
 pengvin-formats.workspace = true
 pengvin-linux.workspace = true
@@ -40,7 +41,8 @@ pengvin-game = { workspace = true, features = ["testing"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = ["pengvin-linux/diagnostics", "pengvin-vk/diagnostics"]
+diagnostics = ["frame-work", "pengvin-linux/diagnostics", "pengvin-vk/diagnostics"]
+frame-work = ["dep:serde_json", "pengvin-vk/frame-work"]
 # `translation_dump --tally`: the translation counts its SPIR-V by GFX op and helper (`pengvin_shader::spirv::op_tally`).
 op-tally = ["pengvin-shader/op-tally"]
 

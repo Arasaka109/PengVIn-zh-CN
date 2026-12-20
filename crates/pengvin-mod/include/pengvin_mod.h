@@ -24,9 +24,9 @@ extern "C" {
 #endif
 
 #define PENGVIN_MOD_ABI_VERSION 1u
-/* Newest minor ABI version this header describes (1.4); a mod names the one it needs as
- * `abi = "1.4"` in mod.toml, and a host refuses one newer than its own. */
-#define PENGVIN_MOD_ABI_MINOR 4u
+/* Newest minor ABI version this header describes (1.5); a mod names the one it needs as
+ * `abi = "1.5"` in mod.toml, and a host refuses one newer than its own. */
+#define PENGVIN_MOD_ABI_MINOR 5u
 #define PENGVIN_MOD_ENTRY_SYMBOL "pengvin_mod_entry"
 
 /* Borrowed UTF-8 byte view (no trailing NUL required). */
@@ -928,6 +928,25 @@ typedef struct pengvin_programs_api {
     int32_t (*run)(uintptr_t ctx, const pengvin_program_run_t *run, pengvin_program_started_t *started);
 } pengvin_programs_api_t;
 
+/* --- ABI v1.5: console commands --- */
+
+/* On the title thread, reply exactly once before returning. argv and reply_ctx are borrowed
+   for this call only. The host copies the UTF-8 result or error message (up to 64 KiB) synchronously. */
+typedef void (*pengvin_command_reply_fn)(uintptr_t reply_ctx, bool ok, pengvin_utf8_t text);
+typedef void (*pengvin_command_fn)(uintptr_t user, const pengvin_utf8_t *argv, size_t argc,
+                                   pengvin_command_reply_fn reply, uintptr_t reply_ctx);
+
+typedef struct pengvin_command_desc {
+    uint32_t size;
+    pengvin_utf8_t name; /* local action, 128 bytes, [A-Za-z0-9_-]+ as for the mod id */
+    pengvin_utf8_t help; /* one line, up to 1024 bytes */
+    pengvin_utf8_t arguments; /* JSON array of objects with name and type, up to 16 KiB */
+    pengvin_command_fn callback;
+    uintptr_t user;
+    /* Optional. On success, called once on rollback or before shutdown, after callbacks finish. */
+    void (*release)(uintptr_t user);
+} pengvin_command_desc_t;
+
 /* --- Root HostApi & ModCallbacks --- */
 
 typedef struct pengvin_host_api {
@@ -964,6 +983,8 @@ typedef struct pengvin_host_api {
     /* ABI v1.4 */
     pengvin_screens_api_t screens;
     pengvin_programs_api_t programs;
+    /* ABI v1.5. During entry only. Copies metadata and stages mod.<mod-id>.<name>. */
+    bool (*register_command)(uintptr_t ctx, const pengvin_command_desc_t *desc);
 } pengvin_host_api_t;
 
 typedef struct pengvin_mod_callbacks {
@@ -1018,7 +1039,8 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_screens_api_t) == 32, "pengvin_screens_api_
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_program_run_t) == 32, "pengvin_program_run_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_program_started_t) == 48, "pengvin_program_started_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_programs_api_t) == 16, "pengvin_programs_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1216, "pengvin_host_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_command_desc_t) == 80, "pengvin_command_desc_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1224, "pengvin_host_api_t size mismatch");
 #endif
 
 #ifdef __cplusplus

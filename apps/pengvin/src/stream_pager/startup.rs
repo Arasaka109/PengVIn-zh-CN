@@ -339,10 +339,7 @@ fn start_pool_maker() {
                 }
             }
             let extra = load_stock(runtime);
-            let mut stock = super::backing::StockPlan::new(
-                pengvin_gpu::device_generation(),
-                crate::settings::get().run.rdna1_adaptive_stock,
-            );
+            let mut stock = super::backing::StockPlan::new(crate::settings::get().run.adaptive_stock);
             stock.refill(extra, runtime.integrated);
             let ([_, ready], _) = super::backing::stock_counts();
             tracing::info!(

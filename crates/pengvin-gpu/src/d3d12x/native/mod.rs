@@ -15,7 +15,7 @@ enum Architecture {
 
 impl Architecture {
     fn of(target: &Target) -> Option<Self> {
-        if !target.fast_shaders {
+        if !target.fast_shaders && !target.automatic_shaders {
             return None;
         }
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
@@ -42,6 +42,7 @@ struct Shader {
     uses_raw_desc: bool,
     uses_demote: bool,
     explicit: bool,
+    automatic: bool,
     variants: &'static [Variant],
 }
 
@@ -224,6 +225,7 @@ macro_rules! shaders {
         uses_raw_desc: $uses_raw_desc:expr,
         $(uses_demote: $uses_demote:expr,)?
         $(explicit: $explicit:expr,)?
+        $(automatic: $automatic:expr,)?
     })*) => {
         static SHADERS: &[Shader] = &[
             $(Shader {
@@ -237,6 +239,7 @@ macro_rules! shaders {
                 uses_raw_desc: $uses_raw_desc,
                 uses_demote: false $(|| $uses_demote)?,
                 explicit: false $(|| $explicit)?,
+                automatic: false $(|| $automatic)?,
             },)*
         ];
     };
@@ -291,6 +294,7 @@ fn select_shader(
         _ => PushLayout::Plain,
     };
     if shader.stage != opts.stage
+        || (opts.target.automatic_shaders && !shader.automatic)
         || !shader.architectures.contains(&architecture)
         || !(shader.matches)(code, opts)
     {
@@ -370,12 +374,12 @@ pub(super) fn select_pair(
     )
 }
 
-pub(super) fn hash() -> Option<blake3::Hash> {
+pub(super) fn hash(automatic: bool) -> Option<blake3::Hash> {
     if SHADERS.is_empty() {
         return None;
     }
     let mut h = blake3::Hasher::new();
-    for shader in SHADERS {
+    for shader in SHADERS.iter().filter(|s| !automatic || s.automatic) {
         h.update(shader.name.as_bytes());
         h.update(&[0]);
         for variant in shader.variants {
@@ -429,7 +433,7 @@ pub(super) mod tests {
 
     #[test]
     fn validation_modules_are_valid_spirv_without_radv_extensions() {
-        assert!(hash().is_some());
+        assert!(hash(false).is_some());
         for shader in SHADERS {
             for v in shader.variants {
                 assert_eq!(v.validation.len() % 4, 0, "{}: not 4-byte aligned", shader.name);

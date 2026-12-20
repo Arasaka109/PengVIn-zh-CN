@@ -1,10 +1,9 @@
 use crate::model::{Architecture, Hardware, Vendor};
 use anyhow::{Context, Result};
+use pengvin_core::gpu::{AMD, INTEL, NVIDIA};
 use std::path::PathBuf;
+
 const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
-const AMD: u32 = 0x1002;
-const NVIDIA: u32 = 0x10de;
-const INTEL: u32 = 0x8086;
 
 fn model(vendor: u32, device: u32) -> Option<String> {
     let table = PCI_IDS

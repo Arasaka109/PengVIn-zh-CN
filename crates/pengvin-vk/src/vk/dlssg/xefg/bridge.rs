@@ -759,7 +759,7 @@ impl Model {
         &mut self,
         before: &Prepare,
         current: &Prepare,
-    ) -> Result<(Vec<Op>, Vec<Tensor>), String> {
+    ) -> Result<Option<(Vec<Op>, Vec<Tensor>)>, String> {
         let views = before.camera.zip(current.camera).and_then(|(prev, now)| {
             let origin = now[0];
             Some([invert(&view_to_world(&prev, origin))?, invert(&view_to_world(&now, origin))?])
@@ -772,16 +772,26 @@ impl Model {
             reserved: [0; 7],
         };
         let code = unsafe { (self.execute)(self.handle, self.list, &args) };
-        let mut data = lock(unsafe { &(*self.device).data });
-        if code != 0 || data.failed || data.ops.is_empty() {
-            return Err(format!("XeFG: invalid dispatch ({code})"));
+        lock(unsafe { &(*self.device).data }).finish(code)
+    }
+}
+
+impl Data {
+    fn finish(&mut self, code: i32) -> Result<Option<(Vec<Op>, Vec<Tensor>)>, String> {
+        if code != 0 || self.failed {
+            return Err(format!("XeFG: invalid dispatch ({code}, bridge failed: {})", self.failed));
         }
-        let tensors = if data.tensors.len() > 8 {
-            data.tensors.split_off(8)
+        // On a camera cut XeFG can succeed without recording any work.
+        // Leave initial tensor uploads pending until the first real dispatch.
+        if self.ops.is_empty() {
+            return Ok(None);
+        }
+        let tensors = if self.tensors.len() > 8 {
+            self.tensors.split_off(8)
         } else {
             vec![]
         };
-        Ok((std::mem::take(&mut data.ops), tensors))
+        Ok(Some((std::mem::take(&mut self.ops), tensors)))
     }
 }
 impl Drop for Model {
@@ -800,4 +810,18 @@ impl Drop for Model {
 }
 pub fn factory_address() -> usize {
     factory as *const () as usize
+}
+
+#[test]
+fn a_skipped_pair_preserves_uploads_for_the_next_dispatch_but_errors_still_fail() {
+    let mut data = Data::default();
+    data.tensors.resize_with(9, Tensor::default);
+    assert!(data.finish(0).unwrap().is_none());
+    data.ops.push(Op::Clear(8));
+    let (ops, uploads) = data.finish(0).unwrap().unwrap();
+    assert!(matches!(ops.as_slice(), [Op::Clear(8)]));
+    assert_eq!(uploads.len(), 1);
+    assert!(data.finish(-1).is_err());
+    data.failed = true;
+    assert!(data.finish(0).is_err());
 }

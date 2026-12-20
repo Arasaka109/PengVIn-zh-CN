@@ -11,10 +11,18 @@ pub struct Name {
     pub first: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Room {
+    pub growth: u64,
     pub card: u64,
     pub spilled: u64,
+}
+
+#[cfg(test)]
+impl Default for Room {
+    fn default() -> Self {
+        Self { growth: u64::MAX, card: 0, spilled: 0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +76,7 @@ pub struct Store<T> {
     looks: u64,
     cap: u64,
     limit: u64,
+    spill_limit: u64,
     bytes_of: fn(&T) -> Option<Keep>,
     given: fn(&T) -> bool,
     share_shown: bool,
@@ -87,6 +96,7 @@ impl<T> Store<T> {
             looks: 0,
             cap,
             limit: 0,
+            spill_limit: 0,
             bytes_of,
             given,
             share_shown: true,
@@ -218,7 +228,10 @@ impl<T> Store<T> {
         if s.users > 0 {
             return;
         }
-        let kept = (self.bytes_of)(&s.texture).filter(|_| self.limit > 0);
+        let kept = (self.bytes_of)(&s.texture).filter(|kind| match kind {
+            Keep::Card(_) => self.limit > 0,
+            Keep::Spilled(_) => self.spill_limit > 0,
+        });
         let Some(kept) = kept else {
             if let Some(s) = self.by_name.remove(&name) {
                 gone.push(s.texture);
@@ -249,11 +262,10 @@ impl<T> Store<T> {
         let Some(mut room) = room else {
             self.stats.no_budget += 1;
             self.limit = 0;
+            self.spill_limit = 0;
             self.trim_to_limit(gone);
             return;
         };
-        self.limit = self.cap;
-        self.trim_to_limit(gone);
         for &(_, freed) in &self.going {
             match freed {
                 Keep::Card(n) => room.card = room.card.saturating_sub(n),
@@ -266,6 +278,9 @@ impl<T> Store<T> {
                 need = need.saturating_sub(bytes);
             }
         }
+        self.limit = self.cap.min(self.kept_bytes.saturating_add(room.growth));
+        self.spill_limit = if room.spilled == 0 { self.cap } else { self.kept_spilled_bytes };
+        self.trim_to_limit(gone);
     }
 
     fn spare_reused(&mut self) {
@@ -295,8 +310,8 @@ impl<T> Store<T> {
                 break;
             }
         }
-        while self.kept_spilled_bytes > self.limit
-            || (self.limit == 0 && !self.kept_spilled.is_empty())
+        while self.kept_spilled_bytes > self.spill_limit
+            || (self.spill_limit == 0 && !self.kept_spilled.is_empty())
         {
             if self.drop_oldest(true, gone).is_none() {
                 break;
@@ -350,7 +365,7 @@ mod tests {
     const MB: u64 = 1 << 20;
 
     fn room(free: u64, past: u64) -> Option<Room> {
-        Some(Room { card: past.saturating_sub(free), spilled: 0 })
+        Some(Room { card: past.saturating_sub(free), ..Room::default() })
     }
 
     fn store(cap_mb: u64) -> Store<Tex> {
@@ -602,7 +617,7 @@ mod tests {
         let mut s = store(4 * MB);
         let mut gone = Vec::new();
         let tight = Some(Room::default());
-        let roomy = Some(Room { card: 0, spilled: u64::MAX });
+        let roomy = Some(Room { spilled: u64::MAX, ..Room::default() });
         s.look(tight, &mut gone);
         let sp = Arc::new(Tex(Some(Keep::Spilled(MB))));
         let card = Arc::new(Tex(Some(Keep::Card(MB))));

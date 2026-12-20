@@ -25,7 +25,11 @@ uvec4 row(uint slot, uint offset) {
 
 uvec4 bufferAt(uint slot, uint offset) {
     uvec4 d = row(slot, offset);
+#ifdef PENGVIN_GFX103
+    return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x31016facu);
+#else
     return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x30016facu);
+#endif
 }
 
 uint word(uvec4 d, uint offset) {

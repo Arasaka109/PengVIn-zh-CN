@@ -529,23 +529,15 @@ impl LoweringCtx<'_> {
             .b
             .emit_res(OP_LOGICAL_OR, bvec3_ty, &[away_up, away_down]);
         let huge = self.b.emit_res(OP_IS_INF, bvec3_ty, &[rounded]);
-        let bounded = self.b.emit_res(OP_LOGICAL_NOT, bvec3_ty, &[huge]);
-        let away = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[away, bounded]);
+        // In ray_slab_v3, stepping either infinity's encoding down by one
+        // gives the largest finite value of that sign. Only step on overflow.
+        let finite = self.b.emit_res(OP_LOGICAL_NOT, bvec3_ty, &[any_inf]);
+        let step = self.b.select(bvec3_ty, huge, finite, away);
         let bits = self.b.bitcast(uvec3_ty, rounded);
         let one_s = self.b.const_u32(1);
         let one = self.splat_u32_v3(one_s);
         let closer = self.b.emit_res(OP_I_SUB, uvec3_ty, &[bits, one]);
-        let bits = self.b.select(uvec3_ty, away, closer, bits);
-
-        let finite = self.b.emit_res(OP_LOGICAL_NOT, bvec3_ty, &[any_inf]);
-        let overflow = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[huge, finite]);
-        let sign_s = self.b.const_u32(0x8000_0000);
-        let sign = self.splat_u32_v3(sign_s);
-        let sign = self.b.emit_res(OP_BITWISE_AND, uvec3_ty, &[bits, sign]);
-        let largest_s = self.b.const_u32(0x7F7F_FFFF);
-        let largest = self.splat_u32_v3(largest_s);
-        let largest = self.b.emit_res(OP_BITWISE_OR, uvec3_ty, &[sign, largest]);
-        let bits = self.b.select(uvec3_ty, overflow, largest, bits);
+        let bits = self.b.select(uvec3_ty, step, closer, bits);
         self.b.bitcast(vec3_ty, bits)
     }
 

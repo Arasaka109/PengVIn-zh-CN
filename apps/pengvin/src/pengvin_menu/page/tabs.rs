@@ -126,6 +126,8 @@ static PLACED: &[Setting] = &[
         .mapped(Map::Upscalers).then(Then::Dependents).noted(upscaler_note),
     choice(SID_UPS_QUAL.showing(draft::quality), (0x5056_0303, c"Upscaler Quality"), (0x5056_0304, c"Lower is faster but blurrier."), Last::Live(draft::quality_last), Label::Each(quality_label))
         .locked(|| (upscaler() == Upscaler::Off as i32).then_some(H_DIS_UPS_OFF)).noted(quality_note),
+    toggle(SID_NEURAL_RENDERING, (0x5056_0397, c"Neural rendering (DLSSNR-AMD)"), (0x5056_0398, c"Refines fine detail at the cost of GPU time."))
+        .when(|| draft::neural_rendering() || gpu_caps::neural_gpu()).locked(neural_rendering_lock),
     list(SID_FSR4_MODEL, (0x5056_0309, c"FSR 4 Model"), (0x5056_030a, c"Auto runs AMD's choice for this card. INT8 and Lite cost less on cards without FP8."), Fsr4Model::MENU)
         .when(|| fidelityfx::models::hooked() || fidelityfx::serving()).locked(|| (upscaler() != Upscaler::Fsr4 as i32).then_some(H_DIS_NEED_FSR4)),
     percent(SID_SHARPNESS, (0x5056_0307, c"FSR Sharpness"), (0x5056_0308, c"Higher is crisper. Too high adds halos."), pengvin_hle::settings::FsrSharpness::STEPS)
@@ -159,7 +161,7 @@ static PLACED: &[Setting] = &[
     percent(SID_MBLUR_SCALE, (0x5056_0405, c"Motion Blur Strength"), (0x5056_0406, c"How much fast movement blurs."), config::BLUR_SCALE_STEPS)
         .locked(|| (!draft::motion_blur()).then_some(H_DIS_NEED_MBLUR)),
     toggle(SID_VIGNETTE, (0x5056_0415, c"Vignette"), (0x5056_0416, c"Also controls the screen colour gradient.")),
-    toggle(SID_COLOUR_FILTER, (0x5056_046d, c"Colour Filter"), (0x5056_046e, c"Removes the warm yellow-green tint in SDR.")),
+    toggle(SID_COLOUR_FILTER, (0x5056_046d, c"Colour Filter"), (0x5056_046e, c"Removes the warm yellow-green tint.")),
     toggle(SID_DOF, (0x5056_0417, c"Depth of Field"), (0x5056_0418, c"Blurs objects outside the camera's focus.")).noted(dof_note),
     toggle(SID_HEAT_HAZE, (0x5056_041B, c"Heat Haze"), (0x5056_041C, c"Controls the atmospheric distortion caused by hot air.")).when(crate::heat_haze::available),
     toggle(SID_SHOW_ADVANCED, (0x5056_043e, c"Show Advanced"), (0x5056_043f, c"Shows all graphics settings, grouped by category.")).then(Then::Rebuild),
@@ -768,6 +770,23 @@ fn choose_output(row: i32) {
     } else {
         config::set_output_res_preset(row);
     }
+}
+
+fn neural_rendering_lock() -> Option<u32> {
+    use shared::NeuralIssue;
+    // A saved choice must still be switchable after a change of GPU or output.
+    if draft::neural_rendering() {
+        return None;
+    }
+    gpu_caps::neural_issue(
+        crate::settings::get().display.hdr,
+        draft::generation() != FrameGeneration::Off as i32,
+    ).map(|issue| match issue {
+        NeuralIssue::Gpu => H_DIS_NR_GPU,
+        NeuralIssue::Model => H_DIS_NR_SETUP,
+        NeuralIssue::Hdr => H_DIS_NR_HDR,
+        NeuralIssue::Generation => H_DIS_NR_FG,
+    })
 }
 
 fn multiplier_lock() -> Option<u32> {

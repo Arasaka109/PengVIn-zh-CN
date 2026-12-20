@@ -51,7 +51,7 @@ pub(crate) struct Use {
 }
 
 pub(crate) struct Origin {
-    id: [u8; 32],
+    pub(super) id: [u8; 32],
     kind: u8,
     payload: Box<[u8]>,
     base: Option<Arc<Origin>>,

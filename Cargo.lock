@@ -4625,6 +4625,7 @@ dependencies = [
  "pulldown-cmark",
  "rico",
  "rusqlite",
+ "rustc-demangle",
  "rustix 1.1.6",
  "schemars",
  "serde",
@@ -4659,6 +4660,7 @@ dependencies = [
  "libc",
  "schemars",
  "serde",
+ "serde_json",
  "toml",
  "tracing",
 ]
@@ -4743,6 +4745,7 @@ dependencies = [
  "resvg",
  "rusqlite",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "smallvec",
  "tempfile",

@@ -1403,8 +1403,9 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
     let mut pending = SmallVec::<[Pending; 1]>::new();
     let mut batch = Vec::with_capacity(lists.len());
     let mut hold = None;
+    let mut draws = 0;
     for &l in lists {
-        list::append_recording(l, &mut batch, |cmds, next| {
+        draws += list::append_recording(l, &mut batch, |cmds, next| {
             pending.push(Pending::new(Vec::new(), hold.replace(next), Op::Execute(cmds.into())));
         });
     }
@@ -1415,7 +1416,11 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
         .iter()
         .filter(|item| matches!(&item.op, Op::Execute(batch) if !batch.is_empty()))
         .count() as u64;
-    let mark = crate::frame::present_boundary(reported);
+    let mark = || crate::frame::present_boundary(reported, draws);
+    #[cfg(feature = "frame-work")]
+    let mark = super::work::execute(this, q.lane, lists, reported, draws, mark);
+    #[cfg(not(feature = "frame-work"))]
+    let mark = mark();
     for item in &mut pending {
         item.mark = mark;
     }
@@ -1448,6 +1453,8 @@ extern "win64" fn signal(this: This, fence_ptr: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let q = queue(this);
+    #[cfg(feature = "frame-work")]
+    super::work::fence(this, q.lane, fence_ptr, value, true);
     let waits = q.drain_waits();
     match fence::semaphore(fence_ptr) {
         Some(sem) => {
@@ -1481,6 +1488,8 @@ extern "win64" fn wait(this: This, fence_ptr: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let q = queue(this);
+    #[cfg(feature = "frame-work")]
+    super::work::fence(this, q.lane, fence_ptr, value, false);
     if let Some(sem) = fence::semaphore(fence_ptr) {
         let mut waits = q.pending_waits.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(wait) = waits.iter_mut().find(|w| w.sem == sem && w.fence.this() == fence_ptr) {
@@ -1616,7 +1625,11 @@ extern "win64" fn present(
         super::objects::warm::present();
     }
     let mut timing = if planes != 0 && !parameters.is_null() {
-        crate::frame::PresentCall::enter()
+        #[cfg(feature = "frame-work")]
+        let timing = super::work::present();
+        #[cfg(not(feature = "frame-work"))]
+        let timing = crate::frame::PresentCall::enter();
+        timing
     } else {
         None
     };

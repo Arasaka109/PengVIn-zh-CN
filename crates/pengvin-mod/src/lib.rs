@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 pub mod actions;
 pub mod audio;
+pub mod commands;
 pub mod config;
 pub mod events;
 pub mod ext;
@@ -41,9 +42,9 @@ use overlay::Overlay;
 pub const ABI_VERSION: u32 = 1;
 
 /// Newest minor ABI version this crate describes: its [`HostApi`] is the 1.`ABI_MINOR` table. A mod
-/// names the interface it needs as `abi = "1.4"` in `mod.toml`; a host refuses one newer than this.
+/// names the interface it needs as `abi = "1.5"` in `mod.toml`; a host refuses one newer than this.
 /// Raise it with the `// ABI v1.N` fields appended to [`HostApi`].
-pub const ABI_MINOR: u32 = 4;
+pub const ABI_MINOR: u32 = 5;
 
 /// NUL-terminated dynamic symbol name exported by native Linux mods.
 pub const ENTRY_SYMBOL: &[u8] = b"pengvin_mod_entry\0";
@@ -192,6 +193,9 @@ pub struct HostApi {
     // ABI v1.4.
     pub screens: screens::ScreensApi,
     pub programs: programs::ProgramsApi,
+    // ABI v1.5.
+    pub register_command:
+        Option<unsafe extern "C" fn(ctx: usize, desc: *const commands::CommandDesc) -> bool>,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -281,7 +285,14 @@ impl Host {
             return Some((Self { raw: api }, None));
         }
         let v1_3 = std::mem::offset_of!(HostApi, screens);
-        let known = if size < v1_3 { v1_2 } else { v1_3 };
+        let v1_4 = std::mem::offset_of!(HostApi, register_command);
+        let known = if size >= v1_4 {
+            v1_4
+        } else if size >= v1_3 {
+            v1_3
+        } else {
+            v1_2
+        };
         let mut table = Arc::<HostApi>::new_uninit();
         let full = Arc::get_mut(&mut table).unwrap().as_mut_ptr();
         let table = unsafe {
@@ -289,8 +300,11 @@ impl Host {
             if known < v1_3 {
                 (&raw mut (*full).texture_layers).write(TextureLayersApi::unsupported(0));
             }
-            (&raw mut (*full).screens).write(screens::ScreensApi::unsupported(0));
-            (&raw mut (*full).programs).write(programs::ProgramsApi::unsupported(0));
+            if known < v1_4 {
+                (&raw mut (*full).screens).write(screens::ScreensApi::unsupported(0));
+                (&raw mut (*full).programs).write(programs::ProgramsApi::unsupported(0));
+            }
+            (&raw mut (*full).register_command).write(None);
             table.assume_init()
         };
         Some((Self { raw: Arc::as_ptr(&table) }, Some(table)))
@@ -636,7 +650,7 @@ mod tests {
     fn rust_and_c_mods_see_the_published_abi_v1_layout() {
         assert_eq!(ABI_VERSION, 1);
         // Appending to HostApi changes the size pinned below and means raising ABI_MINOR with it.
-        assert_eq!(ABI_MINOR, 4);
+        assert_eq!(ABI_MINOR, 5);
         assert_eq!(ENTRY_SYMBOL, b"pengvin_mod_entry\0");
 
         let mut header = String::from("#include <stddef.h>\n#include \"pengvin_mod.h\"\n");
@@ -657,14 +671,15 @@ mod tests {
         assert_eq!(align_of::<HostApi>(), 8);
         assert_eq!(align_of::<ModCallbacks>(), 8);
         assert_eq!(align_of::<Regs>(), 8);
-        layout!(HostApi, pengvin_host_api_t, 1216,
+        layout!(HostApi, pengvin_host_api_t, 1224,
             abi_version: 0, size: 4, title_base: 8, title_image_size: 16, title_timestamp: 20,
             mod_id: 24, data_dir: 40, ctx: 56, log: 64, toast: 72, actions: 80, config: 96,
             natives: 208, memory: 248, hooks: 304, input: 368, audio: 440, events: 616,
             world: 648, mod_dir: 704, actions_ext: 720, memory_ext: 752, gpu_ext: 808, fibers: 936,
             draw2d: 968, input_ext: 1048, natives_ext: 1104, texture_layers: 1136, screens: 1168,
-            programs: 1200,
+            programs: 1200, register_command: 1216,
         );
+        layout!(commands::CommandDesc, pengvin_command_desc_t, 80, callback: 56, release: 72);
         layout!(screens::ScreensApi, pengvin_screens_api_t, 32);
         layout!(programs::ProgramsApi, pengvin_programs_api_t, 16);
         layout!(screens::ScreenWatcher, pengvin_screen_watcher_t, 40, on_read: 32);

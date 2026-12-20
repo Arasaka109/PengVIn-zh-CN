@@ -53,25 +53,28 @@ impl Plan {
     }
 
     fn split_small_caches(&mut self, host: &cpu::Topology, placement: &Placement) {
-        use crate::settings::{Card, settings};
-        if self.affinity != Affinity::Split || self.why != Why::TooSmall || host.l3.len() != 4 {
+        if self.affinity != Affinity::Split || self.why != Why::TooSmall || host.l3.len() < 4 {
             return;
         }
         let all = placement.all();
-        if all != host.online() || host.cpus.iter().any(|cpu| cpu.siblings.len() != 2) {
+        let width = host.l3[0].cpus.len();
+        if all != host.online() || width < cpu::MIN_TITLE_CPUS / 2 {
             return;
         }
         let mut seen = CpuSet::new();
         for domain in &host.l3 {
             let set = domain.cpus;
-            if domain.size != 16 << 20 || set.len() != 6 || host.cores_in(&set) != 3 || !seen.and(&set).is_empty() {
+            if set.len() != width || !seen.and(&set).is_empty() {
                 return;
+            }
+            for cpu in host.cpus.iter().filter(|cpu| set.contains(cpu.id)) {
+                if cpu.kind != cpu::Kind::Only || !cpu.siblings.without(&set).is_empty() {
+                    return;
+                }
             }
             seen = seen.or(&set);
         }
-        if seen != all || !Card::for_defaults(settings().card).is_some_and(|gpu| {
-            gpu.vendor == 0x1002 && gpu.device_id() == Some(0x744c)
-        }) {
+        if seen != all {
             return;
         }
         let groups = [host.l3[0].cpus, host.l3[1].cpus];

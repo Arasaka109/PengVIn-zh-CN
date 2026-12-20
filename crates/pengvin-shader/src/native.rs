@@ -29,7 +29,8 @@
 //!             mask, u8 attribute (v_interp `attr`), u8 default, u8 second
 //!             row (of a packed pair), u8 parameter slot, u8 flags (bit 0
 //!             flat, 1 linear, 3 fp16, 4 fp16 packed); E+0x124 u32 count
-//!     E+0x134 u32 SPI_PS_INPUT_ADDR, E+0x138 u32 DB_SHADER_CONTROL, E+0x144 u32 1 where the
+//!     E+0x134 u32 SPI_PS_INPUT_ADDR, E+0x138 u32 DB_SHADER_CONTROL, E+0x13c u32
+//!             CB_SHADER_MASK (4 bits a colour target), E+0x144 u32 1 where the
 //!             pipeline shades per sample (PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE)
 //!     E+0x148 u32 export patch size (dwords), E+0x14c 8 patches, one per
 //!             MRT: u32 code offset (dwords, -1 none), then the export code
@@ -104,6 +105,7 @@ const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
 const PS_INPUT_ADDR: usize = 0x134;
 const PS_DB_SHADER_CONTROL: usize = 0x138;
+const PS_CB_SHADER_MASK: usize = 0x13c;
 const PS_PER_SAMPLE: usize = 0x144;
 const PS_PATCH_SIZE: usize = 0x148;
 const PS_PATCHES: usize = 0x14c;
@@ -283,10 +285,14 @@ pub enum StageIo {
         inputs: Vec<PsInput>,
         input_addr: u32,
         db_shader_control: u32,
+        /// `CB_SHADER_MASK`: the channels exported to each colour target, four bits a target.
+        cb_shader_mask: u32,
         per_sample: bool,
         patches: Vec<ExportPatch>,
         /// The export formats, where the stage data carries them (0x1c8 descriptions); `None`
-        /// for FSSM stage data, which does not.
+        /// for FSSM stage data, which does not, except where its colour exports are numbered
+        /// densely over sparse `cb_shader_mask` targets (32_ABGR formats of that numbering,
+        /// [`dense_color_format`]).
         formats: Option<ExportFormats>,
     },
     Cs(ComputeIo),
@@ -310,8 +316,46 @@ pub struct ExportFormats {
     /// The target slot each colour export writes, by its `exp mrt<k>` (`None`: no export k):
     /// the j-th export (the j-th non-zero nibble of `col`) to the j-th slot `CB_SHADER_MASK` sets.
     /// Export k at slot k except in a pipeline that compacts its exports (221 of the second
-    /// dump; still refused at rebuild until the lowering writes export k to its slot).
+    /// dump; the lowering writes export k to its slot from `ps_col_format`/`ps_shader_mask`).
     pub slots: [Option<u8>; 8],
+}
+
+/// `SPI_SHADER_COL_FORMAT` `32_ABGR`: the full-width variant FSSM export patches are taken at.
+const COL_32_ABGR: u32 = 9;
+
+/// The colour targets `mask` (`CB_SHADER_MASK`) enables, bit k for target k.
+pub fn enabled_targets(mask: u32) -> u8 {
+    (0..8).filter(|k| mask >> (4 * k) & 0xf != 0).fold(0, |m, k| m | 1 << k)
+}
+
+/// FSSM stage data has `CB_SHADER_MASK` but no `SPI_SHADER_COL_FORMAT`; its export patches are
+/// taken at 32_ABGR. The title's compiler can number the colour exports densely over the targets
+/// the mask enables (`PS_DecorationBlend_*`: targets 0, 2 and 4 exported as `mrt0..mrt2`). Where
+/// the program's exports (`exported`, bit k for `exp mrt<k>`) are exactly `mrt0..mrt<N-1>` for the
+/// N enabled targets and those targets are not already `0..N-1`, this gives the 32_ABGR formats
+/// of that numbering, so [`export_slots`] routes export k to the k-th enabled target as for a
+/// compacted 0x1c8 pipeline. `None` keeps each export at its own target: no enabled target, the
+/// targets already dense, or exports that fit either numbering (only some targets written, dual
+/// source).
+pub fn dense_color_format(mask: u32, exported: u8) -> Option<u32> {
+    let targets = enabled_targets(mask);
+    let n = targets.count_ones();
+    let dense = ((1u16 << n) - 1) as u8;
+    if n == 0 || targets == dense || exported != dense {
+        return None;
+    }
+    Some((0..n).fold(0, |col, k| col | COL_32_ABGR << (4 * k)))
+}
+
+/// The colour targets (`exp mrt0..mrt7`) `code` exports to, bit k for `mrt<k>`; `None` where the
+/// code does not decode.
+fn color_exports(code: &[u8], wave64: bool) -> Option<u8> {
+    use crate::gfx10::{Encoding, Fields};
+    let insts = crate::gfx10::decode(code).ok()?;
+    Some(insts.iter().filter(|i| i.encoding == Encoding::Exp).fold(0u8, |m, i| match i.fields(wave64) {
+        Fields::Exp { target: t @ 0..=7, .. } => m | 1 << t,
+        _ => m,
+    }))
 }
 
 pub fn export_slots(col: u32, mask: u32) -> [Option<u8>; 8] {
@@ -1162,16 +1206,14 @@ pub fn graphics_stages(
                 h(header::SHADER_MASK)?,
             ];
             let (col, mask) = (h(header::COL_FORMAT)?, h(header::SHADER_MASK)?);
-            let set = |v: u32| {
-                (0..8u32)
-                    .filter(move |k| v >> (4 * k) & 0xf != 0)
-                    .collect::<Vec<_>>()
-            };
             let no_colour = col == 0 || (col == 1 && mask == 0xf);
-            if !no_colour && set(col) != set(mask) {
-                return Err(refused(
-                    "a 0x1c8 pixel shader whose exports are compacted (not at their own target slots)",
-                ));
+            // Compacted exports (export k to the k-th target `CB_SHADER_MASK` enables) translate:
+            // the rebuilt stage carries the mask (FSPX register 9) and the lowering routes each
+            // export through `export_slots`. Refused only where an export has no enabled target
+            // left to take it.
+            let placed = export_slots(col, mask);
+            if !no_colour && (0..8).any(|k| col >> (4 * k) & 0xf != 0 && placed[k].is_none()) {
+                return Err(refused("a 0x1c8 pixel shader with more colour exports than enabled targets"));
             }
             regs.extend_from_slice(&cntl);
             regs.push(h(header::PA_SC_MODE_CNTL_1)?);
@@ -1712,6 +1754,7 @@ fn fspx_graphics(part: &[u8]) -> Result<NativeProgram, ShaderError> {
                 inputs,
                 input_addr: r(3)?,
                 db_shader_control: r(4)?,
+                cb_shader_mask: r(9)?,
                 per_sample: r(10 + (control & 0x3f) as usize)? & header::PS_ITER_SAMPLE != 0,
                 patches: Vec::new(),
                 formats: Some(ExportFormats {
@@ -1901,7 +1944,14 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             .collect();
         let stage_data = &payload[(start + RECORD_SIZE) as usize..];
         let io = match stage {
-            HwStage::Ps => ps_io(stage_data, code.len())?,
+            HwStage::Ps => {
+                let mut io = ps_io(stage_data, code.len())?;
+                if let StageIo::Ps { cb_shader_mask, patches, formats, .. } = &mut io {
+                    let wave64 = u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0;
+                    *formats = fssm_dense_formats(*cb_shader_mask, code, patches, wave64);
+                }
+                io
+            }
             HwStage::Vs => vs_io(stage_data)?,
             HwStage::Cs => StageIo::Cs(ComputeIo {
                 rsrc2: u32_at(stage_data, CS_RSRC2)?,
@@ -1953,6 +2003,26 @@ fn semantics(data: &[u8], at: usize, size: usize, count_at: usize) -> Result<&[u
         .ok_or(Malformed("stage data out of bounds"))
 }
 
+/// The export formats of an FSSM pixel program whose colour exports are numbered densely over
+/// sparse `CB_SHADER_MASK` targets ([`dense_color_format`]); `None` (each export at its own
+/// target, as before) otherwise. Z format 0 is what `None` gives the translation too.
+fn fssm_dense_formats(mask: u32, code: &[u8], patches: &[ExportPatch], wave64: bool) -> Option<ExportFormats> {
+    let targets = enabled_targets(mask);
+    if targets & targets.wrapping_add(1) == 0 {
+        return None; // no colour target, or already 0..N-1: nothing to route (skips the decode)
+    }
+    // The exports as the program runs them: the full-width patches written over their sites.
+    let mut patched = code.to_vec();
+    for patch in patches {
+        for (i, word) in patch.code.iter().enumerate() {
+            let at = (patch.offset as usize + i) * 4;
+            patched.get_mut(at..at + 4)?.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    let col = dense_color_format(mask, color_exports(&patched, wave64)?)?;
+    Some(ExportFormats { col, z: 0, slots: export_slots(col, mask) })
+}
+
 fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
     let inputs = semantics(data, PS_INPUTS, 8, PS_INPUT_COUNT)?
         .as_chunks::<8>()
@@ -1997,6 +2067,7 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         inputs,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
         db_shader_control: u32_at(data, PS_DB_SHADER_CONTROL)?,
+        cb_shader_mask: u32_at(data, PS_CB_SHADER_MASK)?,
         per_sample: u32_at(data, PS_PER_SAMPLE)? != 0,
         patches,
         formats: None,
@@ -2253,6 +2324,7 @@ mod tests {
                         inputs: vec![],
                         input_addr: 0,
                         db_shader_control: 0,
+                        cb_shader_mask: 0,
                         per_sample: false,
                         patches: vec![],
                         formats: None,
@@ -2367,6 +2439,88 @@ mod tests {
 
         blob[patch..][..4].copy_from_slice(&3u32.to_le_bytes());
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).is_err());
+    }
+
+    /// `exp mrt<target> v0 v1 v2 v3` (`done` on the last), as the full-width export patches write.
+    fn exp_mrt(target: u32, done: bool) -> [u32; 2] {
+        [0xF800_000F | target << 4 | u32::from(done) << 11, 0x0302_0100]
+    }
+
+    fn sparse_pixel_blob(mask: u32, targets: &[u32]) -> Vec<u8> {
+        let mut code: Vec<u32> = Vec::new();
+        for (i, &t) in targets.iter().enumerate() {
+            code.extend(exp_mrt(t, i + 1 == targets.len()));
+        }
+        code.push(0xBF81_0000); // s_endpgm
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut blob = fssm(&[(HwStage::Ps, &bytes)]);
+        let e = stage_data_at(&blob, HwStage::Ps);
+        blob[e + PS_CB_SHADER_MASK..][..4].copy_from_slice(&mask.to_le_bytes());
+        blob
+    }
+
+    #[test]
+    fn reads_the_fssm_shader_mask_and_routes_dense_exports_to_sparse_targets() {
+        // `PS_DecorationBlend_*`: SV_Target0/2/4 enabled, exported as mrt0..mrt2.
+        let blob = sparse_pixel_blob(0x000f_0f0f, &[0, 1, 2]);
+        let p = &native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap()[0];
+        let StageIo::Ps { cb_shader_mask, formats, .. } = &p.io else {
+            panic!("{:?}", p.io)
+        };
+        assert_eq!(*cb_shader_mask, 0x000f_0f0f);
+        let f = formats.expect("dense exports over sparse targets get routing formats");
+        assert_eq!((f.col, f.z), (0x999, 0));
+        assert_eq!(f.slots[..4], [Some(0), Some(2), Some(4), None]);
+        let opts = crate::spirv::StageInputs::for_pipeline(p);
+        assert_eq!((opts.ps_col_format, opts.ps_shader_mask), (0x999, 0x000f_0f0f));
+        assert_eq!(export_slots(opts.ps_col_format, opts.ps_shader_mask)[..3], [Some(0), Some(2), Some(4)]);
+    }
+
+    #[test]
+    fn fssm_exports_at_their_own_targets_keep_the_old_translation() {
+        for (mask, targets) in [
+            (0x000f_0f0f, &[0u32, 2, 4][..]), // each export at its own row
+            (0x000f_0f0f, &[0, 2][..]),       // only some written: fits either numbering
+            (0x0000_0fff, &[0, 1, 2][..]),    // targets already 0..N-1
+            (0x0000_000f, &[0, 1][..]),       // dual source
+            (0, &[0][..]),                    // no mask
+        ] {
+            let blob = sparse_pixel_blob(mask, targets);
+            let p = &native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap()[0];
+            let StageIo::Ps { cb_shader_mask, formats, .. } = &p.io else {
+                panic!("{:?}", p.io)
+            };
+            assert_eq!((*cb_shader_mask, *formats), (mask, None), "mask {mask:#x}, exports {targets:?}");
+            let opts = crate::spirv::StageInputs::for_pipeline(p);
+            assert_eq!((opts.ps_col_format, opts.ps_shader_mask), (0, 0));
+        }
+    }
+
+    #[test]
+    fn dense_color_format_only_for_exactly_dense_exports_over_sparse_targets() {
+        assert_eq!(enabled_targets(0x000f_0f0f), 0b10101);
+        assert_eq!(dense_color_format(0x000f_0f0f, 0b111), Some(0x999));
+        assert_eq!(dense_color_format(0x0f00_00f0, 0b11), Some(0x99));
+        assert_eq!(export_slots(0x99, 0x0f00_00f0)[..2], [Some(1), Some(6)]);
+        assert_eq!(dense_color_format(0x000f_0f0f, 0b10101), None);
+        assert_eq!(dense_color_format(0x000f_0f0f, 0b011), None);
+        assert_eq!(dense_color_format(0x000f_0f0f, 0b1111), None);
+        assert_eq!(dense_color_format(0x0000_0fff, 0b111), None);
+        assert_eq!(dense_color_format(0, 0), None);
+        // Every sparse mask: the dense numbering reaches each enabled target in order.
+        for targets in 1u16..256 {
+            let targets = targets as u8;
+            let n = targets.count_ones();
+            let mask = (0..8).filter(|k| targets >> k & 1 != 0).fold(0u32, |m, k| m | 0x5 << (4 * k));
+            let dense = ((1u16 << n) - 1) as u8;
+            let Some(col) = dense_color_format(mask, dense) else {
+                assert_eq!(targets, dense, "only dense targets keep their rows");
+                continue;
+            };
+            let rows: Vec<u8> = (0..8).filter(|k| targets >> k & 1 != 0).collect();
+            let slots: Vec<u8> = export_slots(col, mask).into_iter().flatten().collect();
+            assert_eq!(slots, rows, "targets {targets:#010b}");
+        }
     }
 
     #[test]
@@ -2585,9 +2739,23 @@ mod graphics_tests {
             (header::COL_FORMAT, 0x44),
             (header::SHADER_MASK, 0xf00f),
         ]);
+        let (_, ps) = graphics_stages(&h, None, Some(piece), Some(piece), None).expect("compacted exports translate");
+        let ps = fspx_program(&ps.unwrap().fspx).unwrap();
+        let StageIo::Ps { cb_shader_mask, formats, .. } = &ps.io else {
+            panic!("a PS")
+        };
+        assert_eq!(*cb_shader_mask, 0xf00f);
+        assert_eq!(formats.unwrap().slots[..4], [Some(0), Some(3), None, None]);
+        let opts = crate::spirv::StageInputs::for_pipeline(&ps);
+        assert_eq!((opts.ps_col_format, opts.ps_shader_mask), (0x44, 0xf00f));
+        let h = header(&[
+            (header::POS_FORMAT, 4),
+            (header::COL_FORMAT, 0x444),
+            (header::SHADER_MASK, 0xf00f),
+        ]);
         assert!(
             graphics_stages(&h, None, Some(piece), Some(piece), None).is_err(),
-            "compacted exports"
+            "more colour exports than enabled targets"
         );
         let h = header(&[
             (header::POS_FORMAT, 4),

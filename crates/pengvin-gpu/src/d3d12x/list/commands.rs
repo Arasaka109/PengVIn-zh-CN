@@ -107,10 +107,66 @@ impl Predicate {
     }
 }
 
+#[cfg_attr(feature = "frame-work", derive(Clone, Debug, serde::Serialize, serde::Deserialize))]
 pub(super) struct Recorded {
     kernel: Kernel,
+    #[cfg_attr(feature = "frame-work", serde(serialize_with = "serialize_args", deserialize_with = "deserialize_args"))]
     args: [u8; kernels::RECORD_ROW as usize],
     max: u32,
+}
+
+#[cfg(feature = "frame-work")]
+fn serialize_args<S: serde::Serializer>(args: &[u8; 48], serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::Serialize;
+    args.as_chunks::<16>().0.serialize(serializer)
+}
+
+#[cfg(feature = "frame-work")]
+fn deserialize_args<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 48], D::Error> {
+    use serde::Deserialize;
+    let parts = <[[u8; 16]; 3]>::deserialize(d)?;
+    Ok(parts.as_flattened().try_into().unwrap())
+}
+
+fn table_mode<T>(run: &[Recorded], grids: bool, gfx10_3: bool, bind: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    let width = if matches!(run[0].kernel, Kernel::MeshRecords) { 16 } else { 1 };
+    let compact = run.iter().all(|r| r.max <= width);
+    let parallel = if grids && compact && gfx10_3 && run.iter().any(|r| r.mesh_args().grid_rows != 0) {
+        bind()
+    } else { None };
+    let packed = parallel.is_some() || run.len() > 1 && compact;
+    (parallel, packed)
+}
+
+fn pack_table(run: &[Recorded], table: &mut [u8]) {
+    for (slot, record) in table.chunks_exact_mut(kernels::RECORD_ROW as usize).zip(run) {
+        slot.copy_from_slice(&record.args);
+    }
+}
+
+#[cfg(feature = "frame-work")]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct Table {
+    run: Box<[Recorded]>,
+    gfx10_3: bool,
+    grids: bool,
+    parallel: bool,
+    packed: bool,
+}
+
+#[cfg(feature = "frame-work")]
+impl Table {
+    pub(super) fn rows(&self) -> usize { self.run.len() }
+
+    pub(super) fn expected(&self) -> (bool, bool) { (self.parallel, self.packed) }
+
+    pub(super) fn replay(&self, output: &mut [u8]) -> (bool, bool) {
+        let (parallel, packed) = table_mode(&self.run, self.grids, self.gfx10_3, || self.parallel.then_some(()));
+        let bytes = &mut output[..self.run.len() * kernels::RECORD_ROW as usize];
+        pack_table(&self.run, bytes);
+        std::hint::black_box(bytes);
+        (parallel.is_some(), packed)
+    }
 }
 
 pub(super) struct MeshGrid {
@@ -1083,16 +1139,8 @@ impl CommandList {
         let Some(first) = run.first() else {
             return true;
         };
-        let width = if matches!(first.kernel, Kernel::MeshRecords) { 16 } else { 1 };
-        let compact = run.iter().all(|r| r.max <= width);
-        let parallel = if grids && compact && vk.host_gfx == pengvin_shader::HostGfx::Gfx10_3
-            && run.iter().any(|r| r.mesh_args().grid_rows != 0)
-        {
-            kernels::bound(Kernel::ParallelGrids)
-        } else {
-            None
-        };
-        let packed = parallel.is_some() || run.len() > 1 && compact;
+        let gfx10_3 = vk.host_gfx == pengvin_shader::HostGfx::Gfx10_3;
+        let (parallel, packed) = table_mode(run, grids, gfx10_3, || kernels::bound(Kernel::ParallelGrids));
         let bound = parallel.or_else(|| {
             let kernel = if grids { Kernel::MeshGrid } else { first.kernel };
             kernels::bound(kernel.tabled(packed)?)
@@ -1104,26 +1152,24 @@ impl CommandList {
         if table == 0 {
             return false;
         }
-        for (k, r) in run.iter().enumerate() {
-            unsafe { std::ptr::copy_nonoverlapping(r.args.as_ptr(), (table as *mut u8).add(k * row), row) };
+        #[cfg(feature = "frame-work")]
+        if let Some(log) = &mut self.work {
+            log.add(cmd, super::Input::Records(Table { run: run.into(), gfx10_3, grids, parallel: parallel.is_some(), packed }));
         }
+        pack_table(run, unsafe { std::slice::from_raw_parts_mut(table as *mut u8, run.len() * row) });
         kernel.bind(vk, cmd);
         for (k, rows) in run.chunks(MAX_ROWS).enumerate() {
             let at = to_gpu_va(table + (k * MAX_ROWS * row) as u64);
             let max = rows.iter().map(|r| r.max).max().unwrap_or(0);
             let n = rows.len() as u32;
-            let (x, y, shift) = if parallel.is_some() {
-                (n.div_ceil(8), 1, 0)
-            } else if packed {
-                let (groups, shift) = kernels::packed_grid(n, max);
-                (groups, 1, shift)
-            } else {
-                (max.div_ceil(64), n, 0)
-            };
-            let [low, high] = super::halves(at);
-            let push = [low, high, n, shift];
-            super::push_words(vk, cmd, 0, &push[..if packed { 4 } else { 2 }]);
-            super::marked(cmd, InternalSite::TabledRecords, || unsafe { (vk.ctx.dev.cmd_dispatch)(cmd, x, y, 1) });
+            let grid = record_grid(n, max, parallel.is_some(), packed);
+            #[cfg(feature = "frame-work")]
+            if let Some(log) = &mut self.work {
+                log.add(cmd, super::Input::Table { at, n, max, parallel: parallel.is_some(), packed, grid });
+            }
+            record_chunk(&vk.fns, vk.pipeline_layout, cmd, at, n, packed, grid);
+            #[cfg(feature = "frame-work")]
+            if let Some(log) = &mut self.work { log.add(cmd, super::Input::Resume); }
         }
         true
     }
@@ -1437,6 +1483,33 @@ pub(super) extern "win64" fn wait64(this: This, at: u64, func: u32, reference: u
 
 const fn can_wait_memory_on_card(provider: crate::vk::host::ProviderFacts, wide: bool) -> bool {
     if wide { provider.wide_memory_waits_on_card } else { provider.memory_waits_on_card }
+}
+
+pub(super) fn record_chunk(
+    fns: &backend::DrawCommands,
+    layout: backend::VkPipelineLayout,
+    cmd: VkCommandBuffer,
+    at: u64,
+    n: u32,
+    packed: bool,
+    [x, y, shift]: [u32; 3],
+) {
+    let [low, high] = super::halves(at);
+    let push = [low, high, n, shift];
+    super::record_push(fns, layout, cmd, 0, &push[..if packed { 4 } else { 2 }]);
+    super::marked(cmd, InternalSite::TabledRecords, || unsafe { (fns.cmd_dispatch)(cmd, x, y, 1) });
+}
+
+#[inline]
+pub(super) fn record_grid(n: u32, max: u32, parallel: bool, packed: bool) -> [u32; 3] {
+    if parallel {
+        [n.div_ceil(8), 1, 0]
+    } else if packed {
+        let (groups, shift) = kernels::packed_grid(n, max);
+        [groups, 1, shift]
+    } else {
+        [max.div_ceil(64), n, 0]
+    }
 }
 
 fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], grids: bool) {

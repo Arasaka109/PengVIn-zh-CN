@@ -4,6 +4,8 @@ mod census;
 mod diagnostics;
 mod fg_replay;
 mod frame_trace;
+#[cfg(feature = "frame-work")]
+mod frame_work;
 mod glass_scene;
 mod graphics_ui;
 #[cfg(feature = "launcher")]
@@ -72,6 +74,8 @@ Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game file
     Run(run::Args),
     #[command(about = "Review diagnostic permissions and manage reports.")]
     Diagnostics(diagnostics::Cli),
+    /// Send a command to the title with dev.console_socket enabled, or read lines from stdin.
+    Console(run::console::Args),
     /// Run the scripted benchmark and export its evidence.
     Benchmark(benchmark::cli::Cli),
     #[command(about = "Run a measurement request inside the isolated runtime.")]
@@ -105,6 +109,9 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     FgReplay(fg_replay::Args),
     /// Offline deterministic A/B replay of captured pre-upscale HDR inputs across upscalers.
     UpscalerReplay(upscaler_replay::Args),
+    #[cfg(feature = "frame-work")]
+    #[command(about = "Replay frame work offline. Only presentation needs a GPU.")]
+    FrameWork(frame_work::Args),
     /// Compile shaders without running the title, or look into them.
     Shaders {
         #[command(flatten)]
@@ -277,9 +284,13 @@ fn device_lost(why: &str) {
 
 fn route_ended(end: &pengvin_runtime::route::End) {
     use pengvin_runtime::route::End;
+    #[cfg(feature = "frame-work")]
+    let capture = pengvin_gpu::d3d12x::work::drain();
     if let Some(channel) = CHANNEL.get() {
         channel.flush_instruments();
         channel.send(&match end {
+            #[cfg(feature = "frame-work")]
+            End::Done if capture.is_err() => run::channel::Message::RouteLost { why: capture.unwrap_err() },
             End::Done => run::channel::Message::RouteDone,
             End::Lost(why) => run::channel::Message::RouteLost { why: why.clone() },
         });
@@ -301,9 +312,11 @@ fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
 }
 
 fn dispatch(command: Command) -> Result<ExitCode> {
-    // Network isolation and replay's environment changes require a single thread.
-    if !matches!(command, Command::Title { .. } | Command::Step { .. } | Command::FgReplay(_)) {
-        crate::logging::start_writer();
+    match &command {
+        Command::Title { .. } | Command::Step { .. } | Command::FgReplay(_) => {}
+        #[cfg(feature = "frame-work")]
+        Command::FrameWork(_) => {}
+        _ => { crate::logging::start_writer(); }
     }
     match command {
         #[cfg(feature = "launcher")]
@@ -314,12 +327,18 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Measure { request } => return benchmark::cli::measure(request),
         Command::Run(args) => return Ok(run::run(args)),
         Command::Diagnostics(cli) => { cli.run()?; return Ok(ExitCode::SUCCESS); }
+        Command::Console(args) => return run::console::client(args),
         Command::FgReplay(args) => {
             fg_replay::run(args)?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::UpscalerReplay(args) => {
             upscaler_replay::run(args)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        #[cfg(feature = "frame-work")]
+        Command::FrameWork(args) => {
+            frame_work::run(args)?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Benchmark(cli) => return benchmark::cli::run(cli),

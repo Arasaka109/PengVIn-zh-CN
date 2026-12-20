@@ -113,6 +113,7 @@ pub struct VkExtensions {
     pub memory_budget: bool,
     pub conditional_rendering: bool,
     pub fp8_cooperative_matrix: bool,
+    pub dlssnr: bool,
     pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
     pub dlss_basic: bool,
@@ -915,15 +916,25 @@ impl VkContext {
             ..Default::default()
         }, dlss && avail_dev_exts.contains_key("VK_VALVE_shader_mixed_float_dot_product"));
         let has_matrix = avail_dev_exts.contains_key("VK_KHR_cooperative_matrix");
-        let fp8_exts = has_matrix && crate::upscaler::fp8_wanted() && avail_dev_exts.contains_key("VK_EXT_shader_float8");
+        let neural = super::dlssnr::configured() && driver_id == VK_DRIVER_ID_MESA_RADV
+            && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna == super::host::Rdna::Rdna4
+            && avail_dev_exts.contains_key("VK_KHR_workgroup_memory_explicit_layout");
+        let robustness = avail_dev_exts.contains_key("VK_EXT_pipeline_robustness");
+        query!(q_workgroup, vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default(), neural);
+        query!(q_robustness, vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default(),
+            neural && (robustness || api_version >= VK_API_VERSION_1_4));
+        // Enabling float8 for the presenter must not change the upscaler's network selection.
+        let float8 = has_matrix && avail_dev_exts.contains_key("VK_EXT_shader_float8");
+        let fp8_exts = float8 && crate::upscaler::fp8_wanted();
+        let request_float8 = fp8_exts || (float8 && neural);
         let fsr_matrix = has_matrix && driver_id == VK_DRIVER_ID_MESA_RADV
             && props.driver_version == vk_make_api_version(0, 26, 3, 1)
             && MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
             && fsr_int8_matrix(&lib, instance, physical_device);
-        let coop_ext = fsr_matrix || fp8_exts || (dlss && has_matrix);
+        let coop_ext = fsr_matrix || request_float8 || (dlss && has_matrix);
         query!(q_coop, vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default(), coop_ext);
         query!(q_float8, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT),
-            fp8_exts);
+            request_float8);
         query!(q_as, vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default(), want_as);
         query!(q_rq, vk::PhysicalDeviceRayQueryFeaturesKHR::default(), want_rq);
         query!(q_pos_fetch, vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default(), want_pos_fetch);
@@ -1052,7 +1063,8 @@ impl VkContext {
         let matrix = coop_ext && q_coop.cooperative_matrix != 0
             && q_vk11.variable_pointers != 0
             && q_vk11.variable_pointers_storage_buffer != 0;
-        let fp8 = matrix && fp8_exts && q_float8.enabled != 0 && q_float8.second != 0;
+        let have_float8 = matrix && request_float8 && q_float8.enabled != 0 && q_float8.second != 0;
+        let fp8 = have_float8 && fp8_exts;
         if matrix {
             en_vk11.variable_pointers_storage_buffer = VK_TRUE;
             en_vk11.variable_pointers = VK_TRUE;
@@ -1296,10 +1308,28 @@ impl VkContext {
             exts.dlss_matrix = (fp8_exts || dlss) && exts.dlss_basic && en_vk12.vulkan_memory_model != 0
                 && en_vk12.storage_buffer8_bit_access != 0 && (!fp8 || en_vk12.shader_int8 != 0);
         }
-        if fp8 {
+        if have_float8 {
             enabled_dev_exts.push(c"VK_EXT_shader_float8".as_ptr());
-            exts.fp8_cooperative_matrix = true;
+            exts.fp8_cooperative_matrix = fp8;
             chain_en!(q_float8);
+        }
+        if neural && have_float8 && en_vk11.storage_buffer16_bit_access != 0
+            && en_vk12.storage_buffer8_bit_access != 0 && en_vk12.shader_float16 != 0
+            && en_vk12.shader_int8 != 0 && en_vk12.vulkan_memory_model != 0
+            && en_vk13.subgroup_size_control != 0 && q_workgroup.workgroup_memory_explicit_layout != 0
+            && q_workgroup.workgroup_memory_explicit_layout8_bit_access != 0
+            && q_workgroup.workgroup_memory_explicit_layout16_bit_access != 0
+        {
+            enabled_dev_exts.push(c"VK_KHR_workgroup_memory_explicit_layout".as_ptr());
+            q_workgroup.workgroup_memory_explicit_layout_scalar_block_layout = VK_FALSE;
+            chain_en!(q_workgroup);
+            if q_robustness.pipeline_robustness != 0 {
+                if robustness {
+                    enabled_dev_exts.push(c"VK_EXT_pipeline_robustness".as_ptr());
+                }
+                chain_en!(q_robustness);
+            }
+            exts.dlssnr = true;
         }
         if want_as && q_as.acceleration_structure != 0 {
             enabled_dev_exts.push(c"VK_KHR_deferred_host_operations".as_ptr());

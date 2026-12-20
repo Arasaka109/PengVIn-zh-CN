@@ -794,13 +794,13 @@ float hash24(uint a_in, uint b_in, uint c_in) {
 // ---------------------------------------------------------------------------
 
 void histogram(uint key, uint pass_slot) {
-    uint rest = subgroupBallot(true).x;
+    uint rest = subgroupBallot(key != DEAD_KEY).x;
     while (rest != 0u) {
-        bool waiting = ((rest >> gl_SubgroupInvocationID) & 1u) != 0u;
-        uint first = subgroupBroadcast(key, findLSB(rest));
-        bool same = waiting && key == first;
-        uint counted = subgroupBallot(same && key != DEAD_KEY).x;
-        if (counted != 0u && gl_SubgroupInvocationID == uint(findLSB(counted))) {
+        // Each iteration retires the entire bin, so no earlier lane can share this key.
+        uint leader = uint(findLSB(rest));
+        uint first = subgroupBroadcast(key, leader);
+        uint counted = subgroupBallot(key == first).x;
+        if (gl_SubgroupInvocationID == leader) {
             // Match native_buffer_atomic: apply ADD_TID once, using this bin's first lane.
             uvec4 d = passDesc(pass_slot);
 #if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
@@ -811,7 +811,7 @@ void histogram(uint key, uint pass_slot) {
             uint index = first + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
             rawBufAtomicAdd(RAW_BUF_ATOMIC_ADD, desc, 0u, 0u, index, 0u, bitCount(counted));
         }
-        rest &= ~subgroupBallot(same).x;
+        rest &= ~counted;
     }
 }
 

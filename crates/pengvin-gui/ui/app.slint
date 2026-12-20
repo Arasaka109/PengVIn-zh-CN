@@ -3,6 +3,8 @@ import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Butt
 import { ModsPage, DropFolderModal, Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
 export { Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
+import { Replay, ReplayFigure, ReplayMetric, ReplayScene } from "replay.slint";
+export { Replay, ReplayFigure, ReplayMetric, ReplayScene }
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, RunScene, FrameBand } from "details.slint";
 import { ExperimentsIntro } from "experiments-intro.slint";
 import { ExperimentsPage } from "experiments.slint";
@@ -60,7 +62,7 @@ export struct LogItem { name: string, path: string, when: string, live: bool }
 // `own` for a file photo mode saved, which the launcher may delete; the phone camera's photos are the title's.
 export struct PhotoItem { path: string, when: string, thumb: image, own: bool }
 export struct BenchmarkSummary { shown: bool, fps: string, low: string, when: string, setup: string, best: string, best-when: string }
-export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string }
+export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string, instrumented: bool, replay: bool }
 
 
 // One label of the Controls drawing and the button it points at, in drawing units. Align: 0 left, 1 centre, 2 right.
@@ -97,7 +99,7 @@ export global App {
     out property <int> main-tab: root.page == Page.experiments ? 0 : root.page == Page.mods ? 3 : root.page == Page.benchmark || root.page == Page.details ? 4 : root.page == Page.home || root.page == Page.photos ? 2 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
-    out property <bool> free: root.activity == Activity.idle && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy && !root.cleaning;
+    out property <bool> free: root.activity == Activity.idle && !Replay.busy && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy && !root.cleaning;
     // What earlier builds and old run logs take on disk, as "18.1 GB"; "" when there is nothing to remove.
     in property <string> space-builds;
     in property <string> space-logs;
@@ -294,6 +296,8 @@ export global App {
     in property <[RunStat]> benchmark-detail-fps;
     in property <[RunScene]> benchmark-detail-scenes;
     in property <[RunFact]> benchmark-detail-frames;
+    in property <[RunFact]> benchmark-detail-work;
+    in-out property <bool> frame-options;
     in property <[FrameBand]> benchmark-detail-bands;
     in property <string> benchmark-detail-graph-note;
     in property <string> benchmark-detail-graph-max;
@@ -357,6 +361,7 @@ export global App {
     callback create-profile(string);
     callback play();
     callback benchmark();
+    callback record-frames(bool);
     callback export-benchmark(string);
     callback open-benchmark(string);
     callback rename-benchmark(string, string);
@@ -3719,7 +3724,10 @@ component HistoryCells inherits Rectangle {
         }
         Text { text: root.heading ? "Avg FPS" : root.item.fps != "" ? root.item.fps : "—"; width: 80px; color: root.heading || root.item.fps != "" ? root.tone : Ink.disabled; font-size: root.size; font-weight: root.heading ? Ink.medium : Ink.semibold; horizontal-alignment: right; vertical-alignment: center; }
         Text { text: root.heading ? "1% low" : root.item.low != "" ? root.item.low : "—"; width: 74px; color: root.heading || root.item.low != "" ? root.tone : Ink.disabled; font-size: root.size; horizontal-alignment: right; vertical-alignment: center; }
-        Text { text: root.heading ? "Avg change" : root.item.delta != "" ? root.item.delta : "—"; width: 104px;
+        if !root.heading && root.item.instrumented: HorizontalLayout { width: 104px; alignment: end;
+            VerticalLayout { alignment: center; Pill { label: root.item.replay ? "Replay" : "Recorded"; } }
+        }
+        if root.heading || !root.item.instrumented: Text { text: root.heading ? "Avg change" : root.item.delta != "" ? root.item.delta : "—"; width: 104px;
             color: root.heading || root.item.delta != "" ? root.tone : Ink.disabled; font-size: root.size; horizontal-alignment: right; vertical-alignment: center;
             if root.item.baseline != "": Tooltip { text: @markdown("Compared with \{root.item.baseline}"); }
         }
@@ -3773,6 +3781,7 @@ component BenchmarkFigure inherits Card {
 }
 
 component BenchmarkPage inherits Rectangle {
+    property <bool> save-images;
     property <bool> show-log;
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
@@ -3780,13 +3789,36 @@ component BenchmarkPage inherits Rectangle {
         // The page's name and its actions, as on Mods.
         HorizontalLayout { height: Ink.control-height; spacing: Ink.space-3;
             PageTitle { text: "Benchmarks"; vertical-alignment: center; }
-            if App.benchmark-runs.length > 0: Text { text: App.benchmark-runs.length + (App.benchmark-runs.length == 1 ? " run" : " runs"); color: Ink.muted; font-size: Ink.body-size; vertical-alignment: center; }
+            if App.benchmark-runs.length > 0 && (root.width >= 1180px || App.output-name != "pengvin benchmark"): Text { text: App.benchmark-runs.length + (App.benchmark-runs.length == 1 ? " run" : " runs"); color: Ink.muted; font-size: Ink.body-size; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
             if App.output != "" && App.output-name == "pengvin benchmark": Action { kind: ActionKind.quiet; icon: "terminal"; label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
             Action { label: "Open folder"; icon: "folder"; enabled: App.benchmark-folder != ""; activate => { App.open(App.benchmark-folder); } }
-            if !App.benchmarking: Action { label: "Start Rush hour"; kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready; activate => { App.benchmark(); } }
+            if !App.benchmarking: Segmented {
+                width: 278px; label: "Benchmark mode"; model: ["Performance", "Frame replay"]; current: App.frame-options ? 1 : 0; enabled: App.free;
+                picked(index) => { App.frame-options = index == 1; }
+            }
+            if !App.benchmarking: Action {
+                label: App.frame-options ? "Record Rush hour" : "Start Rush hour";
+                kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready;
+                activate => { if App.frame-options { App.record-frames(root.save-images); } else { App.benchmark(); } }
+            }
             if App.benchmarking: StopAction {}
         }
+        if App.frame-options && !App.benchmarking: Card { VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-3;
+            HorizontalLayout { spacing: Ink.space-4;
+                VerticalLayout { spacing: Ink.space-1; alignment: center; horizontal-stretch: 1;
+                    SectionTitle { text: "10 frames per scene"; }
+                    Caption { text: "Recorded runs don’t count toward FPS comparisons."; wrap: word-wrap; }
+                }
+                HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                    VerticalLayout { alignment: center; Toggle { checked: root.save-images; label: "Save image layers"; toggled(on) => { root.save-images = on; } } }
+                    Caption { text: "Save image layers"; vertical-alignment: center; }
+                }
+                Action { label: "Open recording"; enabled: App.free; activate => { Replay.open(); } }
+            }
+            if root.save-images: Caption { text: "Image layers can take several gigabytes per run."; }
+        } }
         if !App.ready && !App.benchmarking && App.headline != "": HorizontalLayout { spacing: Ink.space-3; alignment: start;
             BodyText { text: App.headline; }
             TextLink { label: "View checks"; activate => { Nav.go(Page.home); } }
@@ -3802,7 +3834,6 @@ component BenchmarkPage inherits Rectangle {
             VerticalLayout {
                 if App.benchmark-runs.length == 0: VerticalLayout { vertical-stretch: 1; alignment: center; spacing: Ink.space-2;
                     Text { text: App.reading-history ? "Loading runs…" : "No runs yet"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; horizontal-alignment: center; }
-                    if !App.reading-history: Caption { text: "Start Rush hour to record one."; horizontal-alignment: center; }
                 }
                 if App.benchmark-runs.length > 0: HistoryCells { heading: true; height: Ink.control-height + Ink.space-2; }
                 if App.benchmark-runs.length > 0: ScrollView { vertical-stretch: 1; content-width: self.visible-width;
@@ -4647,6 +4678,8 @@ export component AppWindow inherits Window {
                 fps: App.benchmark-detail-fps;
                 scenes: App.benchmark-detail-scenes;
                 frames: App.benchmark-detail-frames;
+                work: App.benchmark-detail-work;
+                free: App.free;
                 bands: App.benchmark-detail-bands;
                 graph-note: App.benchmark-detail-graph-note;
                 graph-max: App.benchmark-detail-graph-max;
@@ -4656,7 +4689,7 @@ export component AppWindow inherits Window {
                 back => { App.back-to-benchmark(); }
                 export => { App.export-benchmark(App.benchmark-detail-id); }
                 rename(name) => { App.rename-benchmark(App.benchmark-detail-id, name); }
-                open-folder => { App.open(App.benchmark-folder); }
+                open-folder => { App.open(Replay.shown ? Replay.folder : App.benchmark-folder); }
             } }
                     }
         }

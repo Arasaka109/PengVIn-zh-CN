@@ -1,12 +1,18 @@
 //! The Colour Filter: natural-light colour correction of the scene that takes the title's warm yellow-green tint out.
 //!
-//! Applied to the bottom plane (the world image) only, on an SDR output, as the composer draws it onto the screen. The
-//! HUD is drawn over it and stays as the title made it. The values are baked into the shaders as constants; whether the
-//! corrected pipelines are used is [`enabled`], switched live from the menu.
+//! Applied to the bottom plane (the world image) only, as the composer draws it onto the screen, or onto the linear
+//! grid before that is encoded for an HDR10 output. The HUD is drawn over it and stays as the title made it. The values
+//! are baked into the shaders as constants; whether the corrected pipelines are used is [`enabled`], switched live from
+//! the menu.
 //!
 //! Per pixel, in linear light: a luminance-keeping white balance that fades out toward white, then saturation and
 //! vibrance (muted colours lifted more than vivid ones). Then, on the sRGB-encoded value, a contrast S-curve that keeps
 //! black, middle grey and white in place.
+//!
+//! An HDR10 picture is corrected as Rec. 709 light relative to the UI white (`display.hdr_ui_white`), so what lies
+//! between black and that white comes out as it does on an SDR output. A colour with a channel brighter than the white
+//! is corrected as the colour scaled down to it and then scaled back: it keeps its brightness and the same tint is
+//! taken out of it.
 //!
 //! The values come from `colour.toml` beside `config.toml` (`key = number` lines, `#` comments) and default to
 //! [`Asked::DEFAULT`] when it is missing.
@@ -162,7 +168,7 @@ impl Grade {
                 }),
                 Err(_) => Asked::DEFAULT,
             };
-            tracing::debug!(?asked, "SDR colour filter parameters");
+            tracing::debug!(?asked, "colour filter parameters");
             Self::new(asked)
         })
     }
@@ -172,6 +178,15 @@ impl Grade {
         let linear = encoded.map(decode);
         let graded = self.linear(linear);
         graded.map(|v| self.curve(encode(v)))
+    }
+
+    /// The correction of an HDR10 picture on the CPU, in linear Rec. 709 light relative to the UI white: the reference
+    /// the HDR shaders are checked against. Light up to that white comes out as [`apply`](Self::apply) makes it; past
+    /// it, the colour is corrected scaled down to its brightest channel and scaled back.
+    pub fn apply_light(&self, light: [f32; 3]) -> [f32; 3] {
+        let light = light.map(|v| v.max(0.0));
+        let scale = light.into_iter().fold(1.0, f32::max);
+        self.linear(light.map(|v| v / scale)).map(|v| decode(self.curve(encode(v))) * scale)
     }
 
     fn linear(&self, c: [f32; 3]) -> [f32; 3] {
@@ -283,5 +298,49 @@ mod tests {
         let grade = Grade::new(Asked { saturation: 0.0, ..Asked::DEFAULT }).unwrap();
         let c = grade.linear([0.5, 0.2, 0.1]);
         assert!((c[0] - c[1]).abs() < 1.0e-6 && (c[1] - c[2]).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn an_hdr_picture_up_to_the_white_is_corrected_as_an_sdr_one_is() {
+        let grade = Grade::new(Asked::DEFAULT).unwrap();
+        for encoded in [[0.0; 3], [0.2, 0.3, 0.4], [0.52, 0.44, 0.35], [0.9, 0.8, 0.1], [1.0, 1.0, 1.0]] {
+            let sdr = grade.apply(encoded).map(decode);
+            let hdr = grade.apply_light(encoded.map(decode));
+            assert!(sdr.iter().zip(hdr).all(|(a, b)| (a - b).abs() < 1.0e-5), "{encoded:?}: {sdr:?} {hdr:?}");
+        }
+    }
+
+    #[test]
+    fn light_past_the_white_keeps_its_brightness_and_loses_the_same_tint() {
+        let grade = Grade::new(Asked::DEFAULT).unwrap();
+        // Sunlit plaster: warm, its brightest channel at the white.
+        let plaster = [1.0, 0.72, 0.4];
+        let at_white = grade.apply_light(plaster);
+        assert!(at_white[0] / at_white[2] < plaster[0] / plaster[2] - 0.3, "not cooled: {at_white:?}");
+        for scale in [1.0, 2.0, 6.0, 40.0] {
+            let out = grade.apply_light(plaster.map(|v| v * scale));
+            // As bright as it was, with the tint taken out as at the white: nothing clips, compresses or is lifted.
+            assert!(
+                out.iter().zip(at_white).all(|(a, b)| (a - b * scale).abs() <= 1.0e-4 * scale),
+                "{scale}: {out:?} against {at_white:?}",
+            );
+            assert!(out.iter().all(|&v| v <= scale), "{scale}: {out:?}");
+        }
+        // No step where the correction changes over.
+        let (below, above) = (grade.apply_light(plaster.map(|v| v * 0.999)), grade.apply_light(plaster.map(|v| v * 1.001)));
+        assert!(below.iter().zip(above).all(|(a, b)| (a - b).abs() <= 0.004 * b), "{below:?} {above:?}");
+    }
+
+    #[test]
+    fn a_grey_ramp_through_the_white_never_gets_darker() {
+        let grade = Grade::new(Asked::DEFAULT).unwrap();
+        let luma = |c: [f32; 3]| (0..3).map(|k| c[k] * LUMA[k]).sum::<f32>();
+        let mut last = 0.0;
+        for step in 0..=2000 {
+            let x = step as f32 * 0.01;
+            let out = luma(grade.apply_light([x; 3]));
+            assert!(out + 1.0e-6 >= last, "darker at {x}: {out} after {last}");
+            last = out;
+        }
     }
 }

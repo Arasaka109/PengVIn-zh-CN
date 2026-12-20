@@ -1,6 +1,8 @@
 //! Captures real frame generation inputs (`backbuffer`, `depth`, `motion vectors`, and `Prepare`
 //! metadata) into a `.pvfg` file during live gameplay for deterministic offline A/B replay.
 
+mod sample;
+
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -353,6 +355,7 @@ pub fn capture_images(ctx: &VkContext, cmd: VkCommandBuffer, buffer: VkBuffer, i
 struct SlotBuffer {
     alloc: VkBufferAlloc,
     pending: Option<Pending<{ FrameMeta::SIZE }>>,
+    sample: Option<sample::Sample>,
 }
 
 pub(crate) struct Recorder {
@@ -361,6 +364,9 @@ pub(crate) struct Recorder {
     waiting: bool,
     last_toggles: u8,
     slots: Vec<Option<SlotBuffer>>,
+    sample_at: u32,
+    queued: u32,
+    preview_writer: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Recorder {
@@ -373,6 +379,9 @@ impl Recorder {
         Some(Self {
             ctx,
             recording: Recording::new(cfg, frames),
+            sample_at: crate::settings::settings().fg_capture_sample,
+            queued: 0,
+            preview_writer: None,
             waiting,
             last_toggles: crate::frame::hud().capture_toggles,
             slots: (0..slot_count).map(|_| None).collect(),
@@ -385,16 +394,28 @@ impl Recorder {
         // SAFETY: `slot`'s GPU submission has finished; `alloc` is host-visible and coherent.
         let src = unsafe { std::slice::from_raw_parts(sb.alloc.mapped, frame.bytes) };
         frame.send(src);
+        if let Some(images) = sb.sample.take().and_then(|sample| sample.collect(src)) {
+            let path = self.recording.cfg.path.clone();
+            self.preview_writer = std::thread::Builder::new().name("pengvin-fg-preview".into())
+                .spawn(move || images.save(path.as_ref()))
+                .inspect_err(|why| tracing::warn!(%why, "Cannot start frame preview writer")).ok();
+        }
     }
 
     /// The copy was recorded but never submitted. Do not read this slot at teardown.
     pub(super) fn discard(&mut self, slot: usize) {
         if let Some(Some(sb)) = self.slots.get_mut(slot) {
-            sb.pending = None;
+            if sb.pending.take().is_some() {
+                self.queued -= 1;
+            }
+            sb.sample = None;
         }
     }
 
-    pub(super) fn record(&mut self, cmd: VkCommandBuffer, slot: usize, back: &OwnImage, generation: &Generation) {
+    pub(super) fn record(
+        &mut self, cmd: VkCommandBuffer, slot: usize, back: &OwnImage, generation: &Generation,
+        generated: usize, split: bool,
+    ) {
         let inputs = &generation.inputs;
         let rec = &mut self.recording;
         let now = crate::frame::hud().capture_toggles;
@@ -425,7 +446,7 @@ impl Recorder {
         }) else { return };
         if self.slots[slot].is_none() {
             match readback_buffer(self.ctx, total as u64) {
-                Ok(alloc) => self.slots[slot] = Some(SlotBuffer { alloc, pending: None }),
+                Ok(alloc) => self.slots[slot] = Some(SlotBuffer { alloc, pending: None, sample: None }),
                 Err(why) => {
                     tracing::warn!(%why, "Frame generation capture: could not allocate readback buffer");
                     rec.stop();
@@ -441,10 +462,32 @@ impl Recorder {
         ]);
         barrier(self.ctx, cmd, &[]);
         sb.pending = Some(frame);
+        self.queued += 1;
+        if self.queued == self.sample_at {
+            sb.sample = sample::Sample::new(self.ctx, header, generation.title_frame, generated, split);
+        }
+    }
+
+    pub(super) fn intermediate(&self, slot: usize, cmd: VkCommandBuffer, k: usize, image: VkImage) {
+        if let Some(sample) = self.slots[slot].as_ref().and_then(|s| s.sample.as_ref()) {
+            sample.intermediate(self.ctx, cmd, k, image);
+        }
+    }
+
+    pub(in crate::vk) fn composed(
+        &mut self, slot: usize, cmd: VkCommandBuffer, format: VkFormat, generated: &[VkImage], real: VkImage, made: usize,
+    ) {
+        if let Some(sample) = self.slots[slot].as_mut().and_then(|s| s.sample.as_mut()) {
+            sample.composed(self.ctx, cmd, format, generated, real, made);
+        }
     }
 
     pub fn finish(&mut self) {
         self.recording.stop();
+        if self.sample_at > self.queued {
+            tracing::warn!(requested = self.sample_at, captured = self.queued, "Capture ended before the requested frame sample");
+            self.sample_at = 0;
+        }
         let mut pending: Vec<_> = self.slots.iter().enumerate().filter_map(|(i, s)| {
             Some((s.as_ref()?.pending.as_ref()?.remaining, i))
         }).collect();
@@ -453,6 +496,9 @@ impl Recorder {
             self.collect(i);
         }
         self.slots.clear();
+        if let Some(writer) = self.preview_writer.take() {
+            let _ = writer.join();
+        }
     }
 }
 

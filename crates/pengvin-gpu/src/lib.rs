@@ -8,6 +8,7 @@ macro_rules! programs {
      => $($name:ident($source:literal, $label:literal $(, $flag:literal)*),)*) => {
         $($(#[$doc])* $vis const $key: $ty = $value;)*
 
+        #[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         $vis enum $kind { $($name,)* }
 
@@ -201,7 +202,7 @@ pub fn start_marks() -> impl Drop {
     d3d12x::marks::start()
 }
 
-pub use d3d12x::accounts::{device_generation, device_pci_pdev, device_vendor_id};
+pub use d3d12x::accounts::{device_budget, device_generation, device_pci_pdev, device_vendor_id};
 
 pub fn start_slot_map() {
     d3d12x::slot_map::start();

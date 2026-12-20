@@ -87,7 +87,9 @@ impl Engine {
         emit: impl FnMut(),
     ) -> Result<(), String> {
         let (prev, v) = self.previous.as_ref().ok_or("XeFG has no previous frame")?;
-        let (mut ops, tensors) = self.model.run(v, &g.values)?;
+        let Some((mut ops, tensors)) = self.model.run(v, &g.values)? else {
+            return Ok(());
+        };
         self.compute.record(
             cmd,
             [

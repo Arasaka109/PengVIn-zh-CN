@@ -9,19 +9,17 @@ pub(crate) const ARG_DRAW_INDEXED: u32 = 1;
 pub(crate) const ARG_DISPATCH: u32 = 2;
 pub(crate) const ARG_DISPATCH_MESH: u32 = 10;
 pub(crate) const ARG_DISPATCH_SINGLE: u32 = 105;
-const USE_THREAD_DIMENSIONS: u32 = 0x20;
+pub(crate) const USE_THREAD_DIMENSIONS: u32 = 0x20;
 
 thread_local! {
     static SEEN_HERE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[inline]
 fn source(buffer: This, offset: u64, bytes: u64) -> Option<(u64, u64)> {
-    let made = resource::made(buffer)?;
-    if made.address == 0 || made.desc.dimension != 1 {
-        return None;
-    }
-    let va = made.address.checked_add(offset)?;
-    let remaining = made.desc.width.checked_sub(offset)?;
+    let (address, width) = resource::buffer_range(buffer)?;
+    let va = address.checked_add(offset)?;
+    let remaining = width.checked_sub(offset)?;
     let available = remaining.min(available_bytes("indirect arguments", va, bytes, &[]));
     (available >= bytes).then_some((va, available))
 }
@@ -39,7 +37,7 @@ pub(crate) fn execute_indirect(
     if max_count == 0 {
         return;
     }
-    let Some((stride, arguments)) = signature::layout(sig) else {
+    let Some(action) = signature::action(sig) else {
         return;
     };
     if cfg!(feature = "diagnostics") && !SEEN_HERE.with(|seen| seen.borrow().contains(&(sig as usize))) {
@@ -48,35 +46,32 @@ pub(crate) fn execute_indirect(
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&(sig as usize)) {
             seen.push(sig as usize);
-            tracing::info!(stride, ?arguments, max_count, counted = !count_buffer.is_null(), "indirect execution (first time for this signature)");
+            if let Some((stride, arguments)) = signature::layout(sig) {
+                tracing::info!(stride, ?arguments, max_count, counted = !count_buffer.is_null(), "indirect execution (first time for this signature)");
+            }
         }
     }
-    let kind = match arguments {
-        [[ARG_DISPATCH_SINGLE, flags, ..]] if flags & USE_THREAD_DIMENSIONS == 0 => ARG_DISPATCH_SINGLE,
-        [[ARG_DISPATCH_SINGLE, ..]] => {
+    let (kind, stride, bytes) = match action {
+        signature::Action::Single { kind, stride, bytes } => (kind, stride, bytes),
+        signature::Action::ZeroStride => return,
+        signature::Action::ThreadDimensions => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| tracing::warn!("ExecuteIndirect of dispatches counted in threads is not supported: not run"));
             return;
         }
-        [[kind @ (ARG_DRAW | ARG_DRAW_INDEXED | ARG_DISPATCH | ARG_DISPATCH_MESH), ..]] => *kind,
-        _ => {
+        signature::Action::StateChanging => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
+                let kinds = signature::layout(sig)
+                    .map(|(_, args)| args.iter().map(|a| a[0]).collect::<Vec<_>>())
+                    .unwrap_or_default();
                 tracing::warn!(
-                    kinds = ?arguments.iter().map(|a| a[0]).collect::<Vec<_>>(),
+                    ?kinds,
                     "ExecuteIndirect with a signature that changes state is not supported: not run"
                 );
             });
             return;
         }
-    };
-    if stride == 0 {
-        return;
-    }
-    let bytes = match kind {
-        ARG_DRAW => 16,
-        ARG_DRAW_INDEXED => 20,
-        _ => 12,
     };
     let Some((base_va, available)) = source(arg_buffer, arg_offset, bytes) else {
         static WARNED: std::sync::Once = std::sync::Once::new();

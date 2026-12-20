@@ -1,45 +1,9 @@
 use super::{
-    BTreeMap, Cfg, ComputeProgram, Fields, HashMap, Instruction, LoweringCtx, Operand, Region,
-    ShaderOptions, SpirvBuilder, TableCbvSlot, collect_region_blocks, single_entry_block, word_tag,
+    BTreeMap, Cfg, Fields, HashMap, Instruction, LoweringCtx, Operand, Region, ShaderOptions,
+    SpirvBuilder, TableCbvSlot, collect_region_blocks, single_entry_block, word_tag,
 };
+use crate::spirv::table_cbv::TableCbvPlan;
 use crate::spirv::{Descriptors, ops::*};
-use sha2::{Digest, Sha256};
-
-const DESCRIPTORS: [usize; 2] = [0x54, 0x338];
-const LOOP_ENTRY: usize = 0xa98;
-
-// Gather merges 1124 with 1108 and 1125 with 1109. The digest covers the
-// fixed-length program followed by (offset, mask) pairs in strict offset order.
-const GATHER_1108: ComputeProgram = ComputeProgram {
-    len: 15956,
-    sha256: [
-        0x22, 0xce, 0xd4, 0x24, 0x3e, 0xa3, 0x62, 0x74, 0xd6, 0x44, 0x46, 0x93, 0xf2, 0x16, 0xf8,
-        0x41, 0xad, 0xf9, 0xac, 0x08, 0xe8, 0xea, 0xb9, 0x1f, 0xf4, 0x78, 0x6a, 0x76, 0x7e, 0x24,
-        0xde, 0x32,
-    ],
-    workgroup_size: [8, 4, 1],
-    rsrc2: 0x88e,
-    vgprs: 144,
-    lds_bytes: 0,
-    user_sgprs: 7,
-    cbvs: &[
-        (792, 10, 0),
-        (800, 12, 0),
-        (808, 11, 0),
-        (152, 18, 1),
-        (160, 0, 1),
-    ],
-};
-
-const GATHER_1109: ComputeProgram = ComputeProgram {
-    len: 17584,
-    sha256: [
-        0xad, 0x4b, 0x34, 0x35, 0x9d, 0xc4, 0x4f, 0x9c, 0x7c, 0xc3, 0x8d, 0x32, 0x7c, 0xee, 0x0a,
-        0x13, 0xb0, 0x39, 0x3f, 0xec, 0xa7, 0x1b, 0x45, 0xf6, 0xf6, 0x57, 0x6e, 0x4f, 0x87, 0xbc,
-        0xa6, 0xe6,
-    ],
-    ..GATHER_1108
-};
 
 fn falls_through(region: &Region) -> bool {
     match region {
@@ -54,9 +18,14 @@ fn falls_through(region: &Region) -> bool {
     }
 }
 
-// Only root blocks and root If headers run on every lane. A return in
-// either arm would leave holes in the workgroup cache and strand the barrier.
-fn uniform_entry(root: &Region, descriptors: [usize; 2]) -> Option<usize> {
+pub(super) struct Entry {
+    header: usize,
+    slots: Vec<usize>,
+}
+
+// A barrier in gather_constants needs every invocation. Only the first root loop
+// after a prefix without exits qualifies, even if an earlier branch rejoins.
+fn uniform_entry(root: &Region) -> Option<(usize, &[Region])> {
     let Region::Seq(items) = root else {
         return None;
     };
@@ -64,50 +33,50 @@ fn uniform_entry(root: &Region, descriptors: [usize; 2]) -> Option<usize> {
         .iter()
         .position(|item| matches!(item, Region::Loop(_)))?;
     let prefix = &items[..index];
-    if !prefix.iter().all(falls_through)
-        || !descriptors
-            .iter()
-            .all(|&block| prefix.iter().any(|r| single_entry_block(r) == Some(block)))
-    {
+    if !prefix.iter().all(falls_through) {
         return None;
     }
-    single_entry_block(&items[index])
+    Some((single_entry_block(&items[index])?, prefix))
 }
 
 pub(super) fn entry(
     cfg: &Cfg,
     root: &Region,
-    program: &[u8],
+    plan: &TableCbvPlan,
     opts: &ShaderOptions,
-) -> Option<usize> {
-    let variants = &opts.variants.as_ref()?.0;
-    let pin = [&GATHER_1108, &GATHER_1109]
-        .into_iter()
-        .find(|p| p.matches_abi(program, opts))?;
+) -> Option<Entry> {
     if opts.target.descriptors != Descriptors::Indexed
         || opts.wave64
+        || opts.dispatch_threads
+        || opts.full_buffers
         || opts.card_check.is_some()
         || opts.card_range.is_some()
-        || !variants.is_sorted_by(|a, b| a.0 < b.0)
+        || cfg.uses_lds
+        || opts.lds_bytes != 0
+        || opts
+            .workgroup_size
+            .into_iter()
+            .try_fold(1, u32::checked_mul)
+            != Some(32)
+        || plan.buffer_loads.is_empty()
     {
         return None;
     }
-    let mut hash = Sha256::new();
-    hash.update(program);
-    for &(offset, mask) in variants.iter() {
-        hash.update(offset.to_le_bytes());
-        hash.update(mask.to_le_bytes());
+    let (header, prefix) = uniform_entry(root)?;
+    // TableCbvPlan proves a user-table pointer with a constant offset. Require
+    // its only load to dominate the loop so no path can replace the cached base.
+    let mut counts = vec![0usize; plan.slot_count];
+    for &slot in plan.desc_loads.values() {
+        counts[slot] += 1;
     }
-    if hash.finalize()[..] != pin.sha256 {
-        return None;
-    }
-    let [a, b] = DESCRIPTORS.map(|at| {
-        cfg.blocks
-            .iter()
-            .position(|block| block.insts.iter().any(|i| i.offset == at))
-    });
-    let header = uniform_entry(root, [a?, b?])?;
-    (cfg.blocks.get(header)?.offset == LOOP_ENTRY).then_some(header)
+    let slots: Vec<_> = prefix
+        .iter()
+        .filter_map(single_entry_block)
+        .flat_map(|id| &cfg.blocks[id].insts)
+        .filter_map(|inst| plan.desc_loads.get(&inst.offset).copied())
+        .filter(|&slot| counts[slot] == 1)
+        .collect();
+    (!slots.is_empty()).then_some(Entry { header, slots })
 }
 
 type PageMasks = BTreeMap<(usize, u32), u32>;
@@ -115,7 +84,7 @@ type PageMasks = BTreeMap<(usize, u32), u32>;
 fn page_masks<'a>(
     insts: impl Iterator<Item = &'a Instruction>,
     loads: &HashMap<usize, usize>,
-    slots: [usize; 2],
+    slots: &[usize],
 ) -> Option<PageMasks> {
     let mut masks = PageMasks::new();
     for inst in insts {
@@ -217,19 +186,26 @@ impl Gather {
 
 impl LoweringCtx<'_> {
     pub(super) fn gather_constants(&mut self, body: &Region) -> Option<Gather> {
-        if single_entry_block(body)? != self.gather_entry?
+        let entry = self.gather_entry.as_ref()?;
+        if single_entry_block(body)? != entry.header
             || !self.scalar_cache_only
             || self.coherent_access(false, false, true)
             || !self.reads_cannot_fault()
         {
             return None;
         }
-        let [a, b] = DESCRIPTORS.map(|at| self.table_cbv.desc_loads.get(&at).copied());
-        let slots = [a?, b?];
         let mut blocks = Vec::new();
         collect_region_blocks(body, &mut blocks);
         let insts = blocks.iter().flat_map(|&id| &self.cfg.blocks[id].insts);
-        let masks = page_masks(insts, &self.table_cbv.buffer_loads, slots)?;
+        let masks = page_masks(insts, &self.table_cbv.buffer_loads, &entry.slots)?;
+        // Amortize the barrier over at least four waves of words. Bound the
+        // extra shared storage to 4 KiB so sparse loads cannot consume all LDS.
+        if masks.len() > 32
+            || masks.len() * 128 > self.opts.target.lds_limits.compute as usize
+            || masks.values().map(|mask| mask.count_ones()).sum::<u32>() < 128
+        {
+            return None;
+        }
         let pages = masks
             .into_iter()
             .map(|((slot, page), mask)| {
@@ -287,7 +263,7 @@ mod tests {
     use crate::spirv::tests::{assert_spirv_valid, spirv_ops, words_to_bytes};
 
     #[test]
-    fn gather_needs_every_lane_and_both_descriptors_before_the_loop() {
+    fn gather_needs_every_lane_to_reach_the_loop() {
         use Region::*;
         let branch = |arm| If {
             header: 1,
@@ -297,13 +273,12 @@ mod tests {
         };
         let march = Loop(Box::new(Block(3)));
         let root = Seq(vec![Block(0), branch(Block(2)), march.clone()]);
-        assert_eq!(uniform_entry(&root, [0, 1]), Some(3));
-        assert_eq!(uniform_entry(&root, [0, 2]), None);
+        assert_eq!(uniform_entry(&root).unwrap().0, 3);
         let nested = Seq(vec![Block(0), branch(march.clone()), march.clone()]);
-        assert_eq!(uniform_entry(&nested, [0, 1]), None);
+        assert_eq!(uniform_entry(&nested), None);
         for exit in [Return, Exit(0), End(2)] {
             let early = Seq(vec![Block(0), branch(exit), march.clone()]);
-            assert_eq!(uniform_entry(&early, [0, 1]), None);
+            assert_eq!(uniform_entry(&early), None);
         }
     }
 
@@ -314,7 +289,7 @@ mod tests {
         let masks = |glc: u32| {
             let code = words_to_bytes(&[0xf428_0506 | (glc << 16), (125 << 25) | 124, 0xbf81_0000]);
             let insts = crate::gfx10::decode(&code).unwrap();
-            page_masks(insts.iter(), &loads, [0, 1])
+            page_masks(insts.iter(), &loads, &[0, 1])
         };
         assert_eq!(
             masks(0),
@@ -347,7 +322,9 @@ mod tests {
         b.ret();
         let words = b.unoptimized(entry);
         assert_spirv_valid(&words_to_bytes(&words));
-        let store = spirv_ops(&words).position(|(op, _)| op == OP_STORE).unwrap();
+        let store = spirv_ops(&words)
+            .position(|(op, _)| op == OP_STORE)
+            .unwrap();
         let barrier = spirv_ops(&words)
             .position(|(op, _)| op == OP_CONTROL_BARRIER)
             .unwrap();

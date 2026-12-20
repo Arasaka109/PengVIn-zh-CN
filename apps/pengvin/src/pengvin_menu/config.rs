@@ -19,6 +19,7 @@ pub use crate::tree_lod::scale as tree_lod_distance;
 use super::gameplay_fov::{self, Cam};
 use super::shared::{self, Rows};
 
+pub(super) mod console;
 pub(super) mod draft;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -387,6 +388,7 @@ fn queue_change<T: serde::Serialize>(key: &'static str, value: Option<T>, hud_pr
         super::log(&format!("config: {key} is saved to config.toml, but this run's --set gives it and wins on the next launch too"));
     }
     if let Ok(mut pending) = PENDING.lock() {
+        crate::run::console::changed(key, &value);
         pending.changes.insert(key, value);
         if key == shared::PERF_HUD {
             pending.hud_press = hud_press;
@@ -537,7 +539,10 @@ pub fn output_res_label(v: i32) -> Option<&'static [u8]> { output_rows().labels.
 /// The output size of row `v`: None is the title's own choice.
 pub fn output_res_value(v: i32) -> Option<Output> { output_rows().rows.value(v) }
 pub fn set_output_res_preset(v: i32) {
-    let value = output_res_value(v.clamp(0, output_res_last()));
+    pick_output(output_res_value(v.clamp(0, output_res_last())));
+}
+
+fn pick_output(value: Option<Output>) {
     OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).edit = OutputEdit::Pick(value);
 }
 
@@ -747,11 +752,19 @@ fn set_dlss_preset(v: i32, write: Write) {
     if write == Write::Inherit { return reset_dlss_preset(&inherited_settings().display); }
     let selected = dlss_rows().rows.value(v);
     let (sr, rr) = selected.selection(dlss_selection().0);
-    *dlss_model().lock().unwrap_or_else(|e| e.into_inner()) = (sr, rr);
-    if !selected.ray() {
-        write.save(shared::DLSS_PRESET, Some(sr));
+    set_dlss_parts((!selected.ray()).then_some(sr), Some(rr));
+}
+
+fn set_dlss_parts(sr: Option<Preset>, rr: Option<Reconstruction>) {
+    let mut model = dlss_model().lock().unwrap_or_else(|e| e.into_inner());
+    *model = (sr.unwrap_or(model.0), rr.unwrap_or(model.1));
+    drop(model);
+    if sr.is_some() {
+        queue(shared::DLSS_PRESET, sr);
     }
-    write.save(shared::RECONSTRUCTION, Some(rr));
+    if rr.is_some() {
+        queue(shared::RECONSTRUCTION, rr);
+    }
 }
 
 fn reset_dlss_preset(display: &crate::settings::Display) {
@@ -784,12 +797,16 @@ fn generation_backend(mode: pengvin_gpu::vk::dlssg::Mode, amd: bool) -> i32 {
     }) as i32
 }
 
-pub fn generation_note(selected: i32, multiplier: i32) -> Option<String> {
-    let (backend, shown) = match pengvin_gpu::vk::dlssg::current() {
+pub(super) fn running_generation() -> (i32, usize) {
+    match pengvin_gpu::vk::dlssg::current() {
         Some((mode, shown)) => (generation_backend(mode, false), shown),
         None if frame_generation() => (1, 2),
         None => (0, 0),
-    };
+    }
+}
+
+pub fn generation_note(selected: i32, multiplier: i32) -> Option<String> {
+    let (backend, shown) = running_generation();
     if backend == selected && (backend < 2 || shown == multiplier as usize + 2) {
         return None;
     }
@@ -879,7 +896,7 @@ pub fn perf_hud_pressed(level: pengvin_core::hud::Level) {
 }
 
 pub(crate) fn flush_hud_press() -> bool {
-    flush(true)
+    flush(true, crate::settings::write_all)
 }
 
 fn save_soon() {
@@ -964,6 +981,8 @@ macro_rules! live {
 live! {
     VIGNETTE: vignette, set_vignette,
         bool, crate::vignette::enabled(), Some, crate::vignette::set;
+    NEURAL_RENDERING: neural_rendering, set_neural_rendering,
+        bool, pengvin_gpu::vk::dlssnr::requested(), Some, pengvin_gpu::vk::dlssnr::set_enabled;
     COLOUR_FILTER: colour_filter, set_colour_filter,
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
     REFRESH_SLOTS: refresh_slots, set_refresh_slots,
@@ -1328,10 +1347,17 @@ fn replace(file: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// Writes the shared settings changed in the menu to the config.toml and profile the run read. What fails to
 /// write stays queued for the next save.
 pub(super) fn write_back() -> bool {
-    flush(false)
+    flush(false, crate::settings::write_all)
 }
 
-fn flush(hud_only: bool) -> bool {
+/// The settings poll must not wait on a config lock held by the launcher.
+pub(super) fn try_save() -> bool {
+    flush(false, crate::settings::try_write_all)
+}
+
+type WriteChanges = fn(&std::path::Path, Option<&str>, &[(&str, Option<&toml::Value>)]) -> Result<(), crate::run::failure::Failure>;
+
+fn flush(hud_only: bool, write: WriteChanges) -> bool {
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let key = shared::PERF_HUD;
@@ -1356,7 +1382,7 @@ fn flush(hud_only: bool) -> bool {
                 .is_ok()
         })
     } else {
-        write_pending(run, &mut batch.changes)
+        write_pending_with(run, &mut batch.changes, write)
     };
     if !saved {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1371,9 +1397,18 @@ fn flush(hud_only: bool) -> bool {
 }
 
 /// Writes `pending` to `written`'s file and profile, and empties it once written.
+#[cfg(test)]
 pub(super) fn write_pending(
     written: Option<&crate::settings::Written>,
     pending: &mut BTreeMap<&'static str, Option<toml::Value>>,
+) -> bool {
+    write_pending_with(written, pending, crate::settings::write_all)
+}
+
+fn write_pending_with(
+    written: Option<&crate::settings::Written>,
+    pending: &mut BTreeMap<&'static str, Option<toml::Value>>,
+    write: WriteChanges,
 ) -> bool {
     if pending.is_empty() {
         return true;
@@ -1384,7 +1419,7 @@ pub(super) fn write_pending(
         return false;
     };
     let changes: Vec<(&str, Option<&toml::Value>)> = pending.iter().map(|(key, value)| (*key, value.as_ref())).collect();
-    match crate::settings::write_all(&written.file, written.profile.as_deref(), &changes) {
+    match write(&written.file, written.profile.as_deref(), &changes) {
         Ok(()) => {
             let at = written.profile.as_deref().map_or_else(String::new, |profile| format!(" [profile.{profile}]"));
             super::log(&format!("config: wrote {} to {}{at}", keys.join(", "), written.file.display()));

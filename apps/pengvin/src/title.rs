@@ -318,6 +318,14 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Network))?;
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
         pengvin_hle::runtime::use_console_timers();
+        if let Some(dir) = settings.dev.frame_work.as_ref() {
+            anyhow::ensure!(route, "frame work recording requires a benchmark route");
+            #[cfg(feature = "frame-work")]
+            pengvin_gpu::d3d12x::work::start(dir.as_ref(), settings.dev.frame_work_at.as_deref().unwrap_or("60"), settings.dev.frame_work_images)
+                .map_err(anyhow::Error::msg)?;
+            #[cfg(not(feature = "frame-work"))]
+            anyhow::bail!("recording frame work to {} needs the frame-work feature", dir.as_ref().display());
+        }
         pengvin_gpu::d3d12x::draw_probe::start(settings.dev.draw_probe.clone().map(Into::into));
     }
     crate::logging::start_writer();
@@ -660,9 +668,20 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     } else {
         crate::pengvin_menu::install_graphics(base);
     }
+    // PengVIn's own pause menu adds its Exit Game row; the title's is shown only without it.
+    let native_exit = plan.display.menu.is_none();
+    // SAFETY: the image is mapped and relocated, and nothing of it has run yet.
+    match unsafe { pengvin_game::native_pause::install(base, size, native_exit, exit_game) } {
+        pengvin_game::native_pause::Outcome::Placed if native_exit => println!("pause menu     Exit Game ends the title"),
+        pengvin_game::native_pause::Outcome::Placed => {}
+        refused => tracing::warn!(?refused, "pause menu: the title's Exit Game is left as it is"),
+    }
     let graphics = plan.graphics.settings;
     unsafe {
         pengvin_game::job_workers::install(base, size);
+        pengvin_game::x3d_fixes::install(base, size);
+        pengvin_game::spin_fixes::install(base, size);
+        pengvin_game::tupdate::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
@@ -834,13 +853,20 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     crate::vignette::set(display.vignette);
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
     if display.colour_filter {
-        println!("colour filter  on (SDR only)");
+        println!("colour filter  on");
     }
     match hooks.and_then(|h| h.vignette).map(|hook| unsafe { crate::vignette::place(base, hook) }) {
         Some(Ok(())) if !display.vignette => println!("vignette       off"),
         Some(Ok(())) => {}
         Some(Err(refused)) => println!("vignette       stays on: {refused}"),
         None => println!("vignette       stays on: turning it off needs the retail build"),
+    }
+    // SAFETY: the retail hook table, both spotmeter guards included, was checked above.
+    match hooks.and_then(|h| h.aim_vignette).map(|guards| unsafe { crate::vignette::spotmeter::place(base, guards) }) {
+        Some(Ok(())) if !crate::vignette::spotmeter::drawn() => println!("aim vignette   off (aiming and high speed)"),
+        Some(Ok(())) => {}
+        Some(Err(refused)) => println!("aim vignette   stays on: {refused}"),
+        None => println!("aim vignette   stays on: turning it off needs the retail build"),
     }
     // SAFETY: the retail hook table was checked above, before starting title threads.
     match hooks.and_then(|h| h.heat_haze).map(|hook| unsafe { crate::heat_haze::place(base, hook) }) {
@@ -1094,6 +1120,10 @@ fn bind(exe: &Path, bytes: Vec<u8>, mode: Mode) -> Result<pengvin_loader::Native
 fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<()> {
     title.main.promote_code_pages();
     let base = title.main.image_base as usize;
+    if crate::run::console::enabled() {
+        anyhow::ensure!(crate::pengvin_menu::engine::installed(), "The console needs the settings hook");
+        crate::run::console::start(crate::pengvin_menu::console::registry())?;
+    }
     let entry = base + title.main.info.entry_rva as usize;
     let stack = usize::try_from(title.main.info.stack_reserve).unwrap_or(usize::MAX).max(8 << 20);
     let dlls: Vec<(String, usize, u32)> = title
@@ -1246,6 +1276,11 @@ fn stack_bounds() -> (usize, usize) {
         libc::pthread_attr_destroy(&mut attr);
         (addr as usize, addr as usize + size)
     }
+}
+
+/// The title's own pause menu Exit Game: the clean shutdown its window's close button takes.
+fn exit_game() {
+    pengvin_win32::psm::end_title("Exit Game in the pause menu");
 }
 
 #[cfg(test)]

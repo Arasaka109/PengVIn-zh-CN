@@ -105,9 +105,15 @@ pub enum Then {
 }
 
 impl Then {
-    fn status(&self, done: bool) -> i32 {
+    fn status(&self, done: bool, on_clean_exit: Option<fn() -> bool>) -> i32 {
         match self {
-            Then::Exit if done => 0,
+            Then::Exit if done => {
+                if on_clean_exit.is_some_and(|notify| !notify()) {
+                    tracing::error!("could not notify the launcher to restart");
+                    return 1;
+                }
+                0
+            }
             Then::Signal(n) => 128 + n,
             Then::Exit | Then::Exec(_) => 1,
         }
@@ -137,8 +143,23 @@ pub fn ending() -> bool {
 }
 
 pub fn end_title_then(why: &'static str, then: Then) {
+    begin(why, then, None);
+}
+
+/// The launcher keeps a copy of the instance lock while it replaces this process.
+pub fn can_restart() -> bool {
+    HELD.get().is_some_and(|held| held.inherited) && !ENDING.load(Ordering::SeqCst)
+}
+
+/// Only the first close wins. Notify the launcher after suspension and all exit deferrals,
+/// including the reply to the command that asked for the restart.
+pub fn restart_title(notify: fn() -> bool) -> bool {
+    can_restart() && begin("restart requested", Then::Exit, Some(notify))
+}
+
+fn begin(why: &'static str, then: Then, on_clean_exit: Option<fn() -> bool>) -> bool {
     if ENDING.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
     external::stage(Stage::Suspending);
     *THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(then);
@@ -161,7 +182,7 @@ pub fn end_title_then(why: &'static str, then: Then) {
             if let Some(callback) = AFTER_SUSPEND.get() {
                 callback();
             }
-            finish("title suspended", true, exit_by);
+            finish("title suspended", true, exit_by, on_clean_exit);
         },
     );
     let suspending = match suspending {
@@ -180,21 +201,23 @@ pub fn end_title_then(why: &'static str, then: Then) {
             let at_work = suspending.as_ref().is_some_and(|thread| !thread.is_finished());
             match (SUSPENDED.load(Ordering::SeqCst), at_work) {
                 (true, true) => {
-                    finish("title suspended, the work after it did not end in time", true, exit_by);
+                    // The close itself succeeded, so a restart asked for still goes ahead.
+                    finish("title suspended, the work after it did not end in time", true, exit_by, on_clean_exit);
                 }
                 (true, false) => {
-                    finish("title suspended, the work after it stopped short", false, exit_by);
+                    finish("title suspended, the work after it stopped short", false, exit_by, None);
                 }
-                (false, _) => finish("title did not finish suspending in time", false, exit_by),
+                (false, _) => finish("title did not finish suspending in time", false, exit_by, None),
             }
         },
     );
     if let Err(e) = deadline {
         tracing::error!("no thread to keep the suspend deadline on: {e}");
     }
+    true
 }
 
-fn finish(how: &str, done: bool, exit_by: Instant) {
+fn finish(how: &str, done: bool, exit_by: Instant, on_clean_exit: Option<fn() -> bool>) {
     let mut then = THEN.lock().unwrap_or_else(|e| e.into_inner());
     let then = then.take().unwrap_or(Then::Exit);
     let pending = DEFERRALS.lock().unwrap_or_else(|e| e.into_inner());
@@ -213,7 +236,7 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
     if complete && matches!(then, Then::Signal(_)) {
         external::stage(Stage::Interrupted);
     }
-    let mut status = then.status(complete);
+    let mut status = then.status(complete, on_clean_exit);
     tracing::info!(status, "{how}; ending the title");
     if remaining == 0 && let Then::Exec(args) = &then {
         use std::os::unix::process::CommandExt;
@@ -314,7 +337,16 @@ fn watch_end_signals(then: fn(libc::c_int)) -> Result<(), String> {
     Ok(())
 }
 
-static HELD: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+struct Instance {
+    file: std::fs::File,
+    inherited: bool,
+}
+
+static HELD: std::sync::OnceLock<Instance> = std::sync::OnceLock::new();
+
+pub fn reserve_instance(path: &std::path::Path) -> Result<std::fs::File, String> {
+    lock_instance(path).map_err(|refused| refused.to_string())
+}
 
 pub fn hold_instance(path: &std::path::Path) -> Result<(), String> {
     let open: Vec<std::os::fd::RawFd> = std::fs::read_dir("/proc/self/fd")
@@ -322,11 +354,11 @@ pub fn hold_instance(path: &std::path::Path) -> Result<(), String> {
         .flatten()
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
         .collect();
-    let file = match open.into_iter().find_map(|fd| adopt_instance_lock(fd, path)) {
-        Some(file) => file,
-        None => lock_instance(path).map_err(|refused| refused.to_string())?,
+    let held = match open.into_iter().find_map(|fd| adopt_instance_lock(fd, path)) {
+        Some(file) => Instance { file, inherited: true },
+        None => Instance { file: reserve_instance(path)?, inherited: false },
     };
-    let _ = HELD.set(file);
+    let _ = HELD.set(held);
     Ok(())
 }
 
@@ -349,9 +381,9 @@ fn adopt_instance_lock(fd: std::os::fd::RawFd, path: &std::path::Path) -> Option
 
 fn pass_instance_lock() {
     use std::os::fd::AsRawFd;
-    if let Some(file) = HELD.get() {
+    if let Some(held) = HELD.get() {
         // SAFETY: clears close-on-exec on our own descriptor, just before the exec.
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
+        unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_SETFD, 0) };
     }
 }
 
@@ -423,6 +455,17 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::fs::tests::TempDir;
+
+    #[test]
+    fn a_failed_suspend_or_expired_deferral_never_notifies_the_launcher() {
+        fn unexpected() -> bool {
+            panic!("requested a restart after a failed close")
+        }
+        assert_ne!(Then::Exit.status(false, Some(unexpected)), 0);
+        assert_ne!(Then::Exit.status(true, Some(|| false)), 0);
+        assert_eq!(Then::Exit.status(true, Some(|| true)), 0);
+        assert_eq!(Then::Exit.status(true, None), 0);
+    }
 
     #[test]
     fn a_second_instance_on_one_data_folder_is_refused_until_the_first_is_gone() {

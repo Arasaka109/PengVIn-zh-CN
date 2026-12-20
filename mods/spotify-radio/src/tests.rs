@@ -347,6 +347,8 @@ fn entry_rejects_short_tables_and_unknown_layouts_and_retains_only_owned_callbac
 
 thread_local! { static FAIL_WRITE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 const MANAGER: usize = BASE + 0x20000;
+thread_local! { static EXPECTED_ORDER: std::cell::Cell<u32> = const { std::cell::Cell::new(24000) }; }
+thread_local! { static REORDER_ON_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 const NEW_STATION: usize = BASE + 0x30000;
 unsafe extern "C" fn registry_write(at: usize, data: *const u8, len: usize) -> bool {
     if FAIL_WRITE.with(|failure| {
@@ -388,7 +390,12 @@ unsafe extern "C" fn registry_call(
         *out = 0;
     }
     match at - BASE {
-        0x4b40 | 0x4d9dab0 => {}
+        0x4b40 => {
+            if REORDER_ON_LOCK.with(|v| v.replace(false)) {
+                unlock(&registry_services(), 23, 0);
+            }
+        }
+        0x4d9dab0 => {}
         0x4f97130 => {
             assert_eq!(args, &[0x660]);
             unsafe {
@@ -408,7 +415,7 @@ unsafe extern "C" fn registry_call(
             );
             assert_eq!(
                 u32::from_le_bytes(descriptor[12..16].try_into().unwrap()),
-                24000
+                EXPECTED_ORDER.with(|v| v.get())
             );
             assert_eq!(&descriptor[0x3c..0x40], &[0; 4]);
         }
@@ -536,4 +543,148 @@ fn native_radio_volume_tracks_radio_and_master_sliders_and_rejects_invalid_reads
         m.borrow_mut().remove(&(BASE + 0x9f15eac));
     });
     assert_eq!(s.radio_volume(), None);
+}
+
+fn table(s: &Services, manager: usize) -> Vec<u8> {
+    let mut bytes = vec![0; 142 * 8];
+    s.bytes(manager + 0x40, &mut bytes).unwrap();
+    bytes
+}
+fn unlock(s: &Services, slot: usize, destination: usize) {
+    let mut bytes = table(s, MANAGER);
+    let station: [u8; 8] = bytes[slot * 8..(slot + 1) * 8].try_into().unwrap();
+    bytes.copy_within(destination * 8..slot * 8, (destination + 1) * 8);
+    bytes[destination * 8..(destination + 1) * 8].copy_from_slice(&station);
+    put(MANAGER + 0x40, &bytes);
+    put(
+        MANAGER + 0x964,
+        &(s.u32(MANAGER + 0x964).unwrap() + 1).to_le_bytes(),
+    );
+}
+#[test]
+fn secret_unlocks_preserve_registration_and_live_cleanup() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for secrets in [1, 3] {
+        registry_fixture();
+        let s = registry_services();
+        for i in 0..secrets {
+            unlock(&s, 22 + i, 0);
+        }
+        EXPECTED_ORDER.with(|v| v.set((24 + secrets as u32) * 1000));
+        let mut title = title::Title::validate(&s).unwrap();
+        assert_eq!(title.register(&s), Ok(true));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(23 + secrets as u32));
+        // A later unlock sorts before Spotify, moving both Spotify and WKTT.
+        unlock(&s, 23 + secrets, 0);
+        let mut expected = table(&s, MANAGER);
+        let spotify = 23 + secrets;
+        assert_eq!(s.ptr(MANAGER + 0x40 + spotify * 8), Some(title.station));
+        assert_eq!(title.register(&s), Ok(true));
+        expected.copy_within((spotify + 1) * 8..142 * 8, spotify * 8);
+        expected[141 * 8..].fill(0);
+        title.restore(&s);
+        assert_eq!(table(&s, MANAGER), expected);
+        assert_eq!(s.u32(MANAGER + 0x964), Some(23 + secrets as u32));
+    }
+    EXPECTED_ORDER.with(|v| v.set(24000));
+}
+#[test]
+fn unlocked_silent_template_and_save_rebuilds_are_supported_with_bounded_allocations() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    registry_fixture();
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    for attempt in 0..8 {
+        registry_fixture();
+        unlock(&s, 140, 0);
+        // Unlocked template may either retain its hidden flag or clear it.
+        if attempt % 2 == 0 {
+            let station = s.ptr(MANAGER + 0x40).unwrap();
+            let data = s.ptr(station + 0x360).unwrap();
+            put(data + 1, &0u32.to_le_bytes());
+        }
+        EXPECTED_ORDER.with(|v| v.set(143000));
+        assert_eq!(title.register(&s), Ok(true));
+        assert_eq!(title.register(&s), Ok(true));
+    }
+    registry_fixture();
+    assert_eq!(
+        title.register(&s),
+        Err("station allocation limit reached (8 per session)")
+    );
+    assert_eq!(s.u32(MANAGER + 0x840), Some(141));
+    assert_eq!(title::HOOK_GATE.load(Ordering::Acquire), 0);
+    EXPECTED_ORDER.with(|v| v.set(24000));
+}
+#[test]
+fn replacement_manager_and_incomplete_load_recover() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    registry_fixture();
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    title.register(&s).unwrap();
+    put(BASE + 0xab5cdf8, &0u64.to_le_bytes());
+    assert_eq!(title.register(&s), Ok(false));
+    assert_eq!(title::HOOK_GATE.load(Ordering::Acquire), 0);
+    registry_fixture();
+    let replacement = MANAGER + 0x2000;
+    put(replacement + 0x40, &table(&s, MANAGER));
+    put(replacement + 0x840, &141u32.to_le_bytes());
+    put(replacement + 0x964, &0u32.to_le_bytes());
+    put(BASE + 0xab5cdf8, &(replacement as u64).to_le_bytes());
+    assert_eq!(title.register(&s), Ok(false));
+    put(replacement + 0x964, &22u32.to_le_bytes());
+    assert_eq!(title.register(&s), Ok(true));
+    assert_eq!(title.manager, replacement);
+    title.restore(&s);
+    assert_eq!(s.u32(replacement + 0x964), Some(22));
+}
+#[test]
+fn removal_failures_restore_live_registry() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for at in [MANAGER + 0x40, MANAGER + 0x840, MANAGER + 0x964] {
+        registry_fixture();
+        let s = registry_services();
+        let mut title = title::Title::validate(&s).unwrap();
+        title.register(&s).unwrap();
+        unlock(&s, 23, 0);
+        let before = table(&s, MANAGER);
+        FAIL_WRITE.with(|failure| failure.set(at));
+        title.restore(&s);
+        assert_eq!(table(&s, MANAGER), before);
+        assert_eq!(s.u32(MANAGER + 0x840), Some(142));
+        assert_eq!(s.u32(MANAGER + 0x964), Some(24));
+    }
+}
+#[test]
+fn invalid_counts_and_conflicting_station_identity_are_rejected() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for (total, unlocked) in [(141, 142), (143, 23), (140, 22), (142, 23)] {
+        registry_fixture();
+        let s = registry_services();
+        let mut title = title::Title::validate(&s).unwrap();
+        put(MANAGER + 0x840, &(total as u32).to_le_bytes());
+        put(MANAGER + 0x964, &(unlocked as u32).to_le_bytes());
+        assert!(title.register(&s).is_err());
+    }
+    registry_fixture();
+    let s = registry_services();
+    let station = s.ptr(MANAGER + 0x40).unwrap();
+    let data = s.ptr(station + 0x360).unwrap();
+    put(data + 8, &title::STATION_KEY.to_le_bytes());
+    assert!(title::Title::validate(&s).unwrap().register(&s).is_err());
+}
+
+#[test]
+fn registration_observes_sort_completed_under_radio_lock() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    registry_fixture();
+    let s = registry_services();
+    let mut title = title::Title::validate(&s).unwrap();
+    title.register(&s).unwrap();
+    REORDER_ON_LOCK.with(|v| v.set(true));
+    assert_eq!(title.register(&s), Ok(true));
+    assert!(!REORDER_ON_LOCK.with(|v| v.get()));
+    assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(title.station));
+    assert_eq!(s.u32(MANAGER + 0x964), Some(24));
 }

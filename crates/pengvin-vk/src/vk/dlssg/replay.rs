@@ -4,7 +4,7 @@
 //! `backbuffer`, `depth`, `motion vectors`, and camera metadata through any supported Vulkan FG
 //! backend (`anr`, `xefg`, `dlssg`, `dlssg-lite`) on PengVIn's `VkContext`, measures exact GPU
 //! execution time via Vulkan timestamp queries, and optionally computes ground-truth PSNR/MAE
-//! (`stride = 2`) and streams generated RGBA8 frames to the caller for PNG/MP4 export.
+//! (`stride = 2`) and streams generated frames to the caller for PNG/MP4 export.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -84,11 +84,11 @@ pub struct ReplayStep<'a> {
     pub step: usize,
     /// Original index in the `.pvfg` capture.
     pub capture_index: usize,
-    /// Real RGBA8 frame (`width * height * 4`).
+    /// Real frame bytes in the captured color format.
     pub real_rgba: &'a [u8],
-    /// Generated intermediate RGBA8 frames (each `width * height * 4`), in display order.
+    /// Generated intermediate frames in the captured color format, in display order.
     pub generated_rgba: &'a [&'a [u8]],
-    /// Ground-truth intermediate RGBA8 frames paired 1:1 with `generated_rgba` when
+    /// Ground-truth SDR RGBA8 frames paired 1:1 with `generated_rgba` when
     /// `stride == multiplier` and `step >= 1` (`cap_idx >= stride`); empty otherwise.
     pub ground_truth_rgba: &'a [&'a [u8]],
     /// Exact GPU execution time (ms) of `Generator::record` for this step.
@@ -223,6 +223,44 @@ pub fn diff_heatmap_rgba(a: &[u8], b: &[u8]) -> Vec<u8> {
     out
 }
 
+fn resets_history(frames: &[CapturedFrame], end: usize, stride: usize) -> bool {
+    end < stride || frames[end - stride..=end].windows(2).any(|pair| {
+        pair[1].meta.values.reset || pair[0].meta.title_frame.checked_add(1) != Some(pair[1].meta.title_frame)
+    })
+}
+
+pub fn supports_sdr_output(header: &FileHeader) -> bool {
+    header.color_format == VK_FORMAT_R8G8B8A8_UNORM && !header.pq
+}
+
+/// Pick one continuous interval near the midpoint for all backends.
+pub fn sample_step(frames: &[CapturedFrame], stride: usize) -> Option<usize> {
+    let stride = stride.max(1);
+    let midpoint = frames.len() / stride / 2;
+    (0..frames.len()).step_by(stride).enumerate()
+        .filter(|&(_, end)| !resets_history(frames, end, stride))
+        .map(|(step, _)| step)
+        .min_by_key(|step| step.abs_diff(midpoint))
+}
+
+#[test]
+fn replay_sample_avoids_cuts_and_gaps_inside_the_stride() {
+    use super::capture::FrameMeta;
+    let mut frames: Vec<_> = (0..10).map(|title_frame| {
+        let mut meta = FrameMeta::from_bytes(&[0; FrameMeta::SIZE]);
+        meta.title_frame = title_frame;
+        CapturedFrame { meta, color: vec![], depth: vec![], motion: vec![] }
+    }).collect();
+    assert_eq!(sample_step(&frames[..3], 3), None);
+    assert_eq!(sample_step(&frames, 3), Some(1));
+    frames[2].meta.values.reset = true;
+    assert_eq!(sample_step(&frames, 3), Some(2));
+    frames[4].meta.title_frame = 42;
+    assert_eq!(sample_step(&frames, 3), Some(3));
+    frames[9].meta.values.reset = true;
+    assert_eq!(sample_step(&frames, 3), None);
+}
+
 /// Replays `frames` through `spec` on `ctx`, returning exact GPU timing and optional ground-truth
 /// image quality metrics (`stride == 2` compares generated intermediate frames against real odd
 /// frames).
@@ -275,6 +313,7 @@ pub fn run_backend(
         let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
         ready_res.map_err(|why| format!("{} feature creation failed: {why}", spec.display_name()))?;
 
+        let compare_ground_truth = supports_sdr_output(header) && stride == spec.multiplier;
         let mut quality = Quality::default();
         let mut generated_total = 0usize;
         let mut prev_prepare = None;
@@ -288,9 +327,7 @@ pub fn run_backend(
                 values.motion_scale[0] *= stride as f32;
                 values.motion_scale[1] *= stride as f32;
             }
-            let reset = step == 0 || frames[cap_idx - stride..=cap_idx].windows(2).any(|pair| {
-                pair[1].meta.values.reset || pair[0].meta.title_frame.checked_add(1) != Some(pair[1].meta.title_frame)
-            });
+            let reset = resets_history(frames, cap_idx, stride);
             if reset {
                 prev_prepare = None;
             }
@@ -319,7 +356,7 @@ pub fn run_backend(
             // Feeding frames `0, S, 2S, ...` means step `s >= 1` interpolates between `S*(s-1)` and `S*s`,
             // whose real ground-truth intermediates are captured frames `cap_idx - stride + 1 + k`.
             let mut gt_slices = Vec::new();
-            if stride == spec.multiplier && step != 0 {
+            if compare_ground_truth && step != 0 {
                 let between = &frames[cap_idx - stride + 1..cap_idx];
                 for (image, gt) in gen_slices.iter().zip(between) {
                     quality.compare(image, &gt.color, [w, h]);

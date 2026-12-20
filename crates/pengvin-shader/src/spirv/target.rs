@@ -130,6 +130,7 @@ pub struct Target {
     /// console's `PA_SC_AA_MASK`), so every pixel stage demotes the pixels of its quad that push word `QUAD_HIDDEN` hides.
     pub quad_mask_word: bool,
     pub fast_shaders: bool,
+    pub automatic_shaders: bool,
 }
 
 impl Default for Target {
@@ -170,6 +171,7 @@ impl Default for Target {
             abs_as_select: false,
             quad_mask_word: false,
             fast_shaders: true,
+            automatic_shaders: false,
         }
     }
 }

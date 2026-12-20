@@ -61,7 +61,7 @@ pub struct Settings {
     pub discard: Discard,
     /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
     pub marks: bool,
-    pub fast_shaders: bool,
+    pub fast_shaders: Option<bool>,
     pub rdna1_spread_slots: bool,
     pub rdna1_parallel_regions: bool,
     pub rdna1_box_unroll: bool,
@@ -71,6 +71,7 @@ pub struct Settings {
     pub rdna1_compact_streams: bool,
     /// `dev.fg_capture`: capture real frame generation inputs (color, depth, motion, camera) for offline replay.
     pub fg_capture: Option<FgCapture>,
+    pub fg_capture_sample: u32,
     /// `dev.upscaler_capture`: capture pre-upscale inputs and reference output into a `.pvup` file.
     pub upscaler_capture: Option<UpscalerCapture>,
     /// `dev.benchmark_allow_fg`: keep frame generation running during benchmark present sampling.
@@ -302,7 +303,7 @@ pub struct Hdr {
 }
 
 pengvin_core::bounded!(
-    pub struct KeptMb(u64) = 0,
+    pub struct KeptMb(u64) = 512,
     megabytes if megabytes <= 1 << 20,
     "megabytes up to 1048576 (a terabyte)"
 );
@@ -353,7 +354,7 @@ impl Settings {
             frame_latency: FrameLatency::default(),
             discard: Discard::default(),
             marks: false,
-            fast_shaders: true,
+            fast_shaders: Some(true),
             rdna1_spread_slots: true,
             rdna1_parallel_regions: true,
             rdna1_box_unroll: true,
@@ -362,6 +363,7 @@ impl Settings {
             rdna1_stream_pushes: true,
             rdna1_compact_streams: true,
             fg_capture: None,
+            fg_capture_sample: 0,
             upscaler_capture: None,
             benchmark_allow_fg: false,
             card: None,

@@ -19,12 +19,6 @@ pub fn drawn() -> u64 {
     DRAWS.load(Ordering::Relaxed)
 }
 
-pub fn count_draws(draws: u64) {
-    if draws != 0 {
-        DRAWS.fetch_add(draws, Ordering::Relaxed);
-    }
-}
-
 pub fn set_benchmark_uncapped(active: bool) {
     crate::pacing::policy().set_benchmark_uncapped(active);
 }
@@ -303,7 +297,6 @@ pub fn start_present_sampling(
         next_seq,
         PRESENT_BUFFER_CAPACITY,
         URGENT_WORK_BUFFER_CAPACITY,
-        drawn(),
     ));
     PRESENT_GENERATION.store(generation, Ordering::Release);
     if crate::settings::settings().benchmark_allow_fg {
@@ -437,6 +430,27 @@ pub fn stale_present_results() -> u64 {
     STALE_PRESENT_RESULTS.load(Ordering::Relaxed)
 }
 
+/// Fan out the base presentation results without acquiring the benchmark's
+/// exclusive sampler, enabling query pools or pausing frame generation.
+pub static PRESENTS: pengvin_core::console::Feed<pengvin_core::bench_stats::Present> =
+    pengvin_core::console::Feed::new();
+
+// Early returns (e.g. swapchain recreation) break an interval just like a rejected WSI result.
+pub(crate) struct Observation(pub Option<VkResult>);
+
+impl Drop for Observation {
+    fn drop(&mut self) { observe_present(self.0); }
+}
+
+fn observe_present(result: Option<VkResult>) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    PRESENTS.publish(|| pengvin_core::bench_stats::Present {
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        at_ns: monotonic_ns(),
+        accepted: result.map(wsi_outcome) == Some(PresentOutcome::Accepted),
+    });
+}
+
 pub fn monotonic_ns() -> u64 {
     pengvin_linux::clock::monotonic().as_nanos() as u64
 }
@@ -455,6 +469,7 @@ pub struct PresentCall {
 }
 
 struct PresentBoundary {
+    draws: u64,
     epoch: u64,
     id: u64,
     cpu_busy_ns: Option<u64>,
@@ -482,6 +497,7 @@ impl PresentCall {
         sampler.prune_title_frames(id);
         sampler.queued += 1;
         let boundary = PresentBoundary {
+            draws: std::mem::take(&mut sampler.enqueued_draws),
             epoch,
             id,
             cpu_busy_ns,
@@ -512,6 +528,11 @@ pub struct QueuedPresent {
 }
 
 impl QueuedPresent {
+    #[cfg(feature = "frame-work")]
+    pub fn mark(&self) -> Option<PresentMark> {
+        self.boundary.as_ref().map(|b| PresentMark { epoch: b.epoch, boundary: b.id })
+    }
+
     pub fn light() -> Option<Self> {
         crate::light::enabled().then_some(Self { boundary: None, queued_at_ns: 0 })
     }
@@ -589,7 +610,6 @@ impl PresentAttempt {
         hud: PresentMetrics,
     ) {
         let at_ns = monotonic_ns();
-        let draws = drawn();
         let present_id = std::mem::take(&mut self.present_id);
         let boundary = self.boundary.id;
         let mut slot = present_sampler();
@@ -617,7 +637,7 @@ impl PresentAttempt {
                 present_id,
                 outcome,
                 at_ns,
-                draws,
+                self.boundary.draws,
                 self.hold_ns,
                 self.boundary.cpu_busy_ns,
                 composition,
@@ -803,7 +823,10 @@ fn timestamp_span(
 /// submission must carry the epoch and boundary it was enqueued under, not the ones current when
 /// it is sent. `batches` is how many submissions of that enqueue will report a title timing, so a
 /// present whose batches are still outstanding is finalized only once they have all arrived.
-pub fn present_boundary(batches: u64) -> Option<PresentMark> {
+pub fn present_boundary(batches: u64, draws: u64) -> Option<PresentMark> {
+    if draws != 0 {
+        DRAWS.fetch_add(draws, Ordering::Relaxed);
+    }
     let epoch = PRESENT_GENERATION.load(Ordering::Acquire);
     if epoch == 0 {
         return None;
@@ -813,6 +836,7 @@ pub fn present_boundary(batches: u64) -> Option<PresentMark> {
         .as_mut()
         .filter(|sampler| sampler.run.generation == epoch && sampler.closing.is_none())?;
     let boundary = sampler.next_boundary;
+    sampler.enqueued_draws += draws;
     if batches != 0 {
         *sampler.title_outstanding.entry(boundary).or_default() += batches;
     }
@@ -820,10 +844,17 @@ pub fn present_boundary(batches: u64) -> Option<PresentMark> {
 }
 
 /// A title batch's place in the sampled run, captured when its command lists are enqueued.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PresentMark {
     pub epoch: u64,
     pub(crate) boundary: u64,
+}
+
+#[cfg(feature = "frame-work")]
+impl PresentMark {
+    pub fn boundary(self) -> u64 {
+        self.boundary
+    }
 }
 
 pub fn record_title_submission(
@@ -1077,7 +1108,7 @@ struct PresentSampler<NextSequence> {
     title_outstanding: BTreeMap<u64, u64>,
     in_flight: u64,
     queued: u64,
-    last_draws: u64,
+    enqueued_draws: u64,
     work: VecDeque<(u64, UrgentWork)>,
     samples: Vec<PresentSample>,
     pending: VecDeque<BufferedSample>,
@@ -1092,7 +1123,6 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
         next_seq: NextSequence,
         capacity: usize,
         work_capacity: usize,
-        draws: u64,
     ) -> Self {
         Self {
             hud_samples: Vec::new(),
@@ -1108,7 +1138,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             title_outstanding: BTreeMap::new(),
             in_flight: 0,
             queued: 0,
-            last_draws: draws,
+            enqueued_draws: 0,
             work: VecDeque::with_capacity(work_capacity),
             samples: Vec::with_capacity(capacity),
             pending: VecDeque::with_capacity(QUERY_PRESENT_LIMIT as usize + 1),
@@ -1171,7 +1201,6 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
                 UrgentWork::Link => urgent_links += 1,
             }
         }
-        let previous_draws = std::mem::replace(&mut self.last_draws, draws);
         let seq = (self.next_seq)();
         self.resolve_queries(now_ns, false);
         let Some(outcome) =
@@ -1186,7 +1215,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             at_ns: now_ns - self.origin_ns,
             present_id,
             outcome,
-            draws: draws - previous_draws,
+            draws,
             urgent_compiles,
             urgent_links,
             hold_ns,
@@ -1407,7 +1436,6 @@ mod tests {
             },
             1,
             2,
-            200,
         );
         let present = |sampler: &mut PresentSampler<_>, outcome, now, draws, hold| {
             let id = sampler.begin();
@@ -1429,7 +1457,7 @@ mod tests {
             &mut sampler,
             wsi_outcome(VK_SUCCESS),
             1_010,
-            207,
+            7,
             3,
         );
         let first = sampler.drain(1_010, false);
@@ -1440,7 +1468,7 @@ mod tests {
             &mut sampler,
             wsi_outcome(VK_ERROR_OUT_OF_DATE_KHR),
             1_020,
-            215,
+            8,
             8,
         );
         let refused = sampler.drain(1_020, false);
@@ -1448,20 +1476,20 @@ mod tests {
             &mut sampler,
             wsi_outcome(VK_SUBOPTIMAL_KHR),
             1_030,
-            221,
+            6,
             1,
         );
         sampler.urgent_work(UrgentWork::Link, 1_035);
-        present(&mut sampler, PresentOutcome::Accepted, 1_040, 225, 0);
+        present(&mut sampler, PresentOutcome::Accepted, 1_040, 4, 0);
         let overflow = sampler.drain(1_040, false);
-        present(&mut sampler, PresentOutcome::NoSurface, 1_050, 230, 2);
+        present(&mut sampler, PresentOutcome::NoSurface, 1_050, 5, 2);
         let last = sampler.drain(1_050, false);
         let unobserved_id = sampler.begin();
         sampler.finish(
             unobserved_id,
             None,
             1_060,
-            232,
+            2,
             4,
             None,
             CompositionTiming::Unavailable,
@@ -1544,7 +1572,7 @@ mod tests {
     fn epochs_restart_and_discard_late_attempts_and_queries_separately() {
         let _exclusive = SAMPLE_TEST.lock().unwrap();
         let first = start_test_run("first", 0);
-        let old_mark = present_boundary(0).expect("sampled");
+        let old_mark = present_boundary(0, 0).expect("sampled");
         assert!(!start_present_sampling(
             "second",
             0,
@@ -1725,7 +1753,7 @@ mod tests {
 
     #[test]
     fn a_missing_query_expires_after_eight_later_presents_without_losing_the_cpu_sample() {
-        let mut sampler = PresentSampler::new(test_run(), 100, || 1, 32, 1, 0);
+        let mut sampler = PresentSampler::new(test_run(), 100, || 1, 32, 1);
         let title = TitleTiming {
             pending: vec![TitleQuery {
                 graphics: true,
@@ -1769,7 +1797,7 @@ mod tests {
         let _exclusive = SAMPLE_TEST.lock().unwrap();
         start_test_run("deferred", 77);
         // Enqueued before the title presents: the captured boundary is that present's.
-        let captured = present_boundary(1).expect("sampled");
+        let captured = present_boundary(1, 0).expect("sampled");
         assert_eq!(captured.boundary, 1);
         let first = test_call();
         // The send lands after the present returned and advanced the current boundary to 2.
@@ -1787,7 +1815,7 @@ mod tests {
     fn a_batch_sent_after_its_present_finished_still_times_that_present() {
         let _exclusive = SAMPLE_TEST.lock().unwrap();
         start_test_run("late", 88);
-        let captured = present_boundary(1).expect("sampled");
+        let captured = present_boundary(1, 0).expect("sampled");
         no_surface(test_call());
         // The present finished while its batch was still behind a fence: nothing may be final.
         assert!(drain_present_samples("late").unwrap().samples.is_empty());
@@ -1813,7 +1841,7 @@ mod tests {
     fn a_batch_enqueued_in_a_stopped_run_cannot_time_the_next_runs_boundary() {
         let _exclusive = SAMPLE_TEST.lock().unwrap();
         start_test_run("old", 5);
-        let stale_mark = present_boundary(1).expect("sampled");
+        let stale_mark = present_boundary(1, 0).expect("sampled");
         stop_present_sampling("old").unwrap();
         let stale = stale_present_results();
         assert_ne!(stale_mark.epoch, start_test_run("new", 6));
@@ -1840,7 +1868,7 @@ mod tests {
         // timed even though MeasureClosed has already arrived, and the closing drain resolves it.
         start_test_run("closed", 21);
         no_surface(test_call());
-        let mark = present_boundary(1).expect("sampled");
+        let mark = present_boundary(1, 0).expect("sampled");
         no_surface(test_call());
         assert!(begin_present_drain("closed"));
         assert!(
@@ -1863,7 +1891,7 @@ mod tests {
         // neither measured nor counted as a lost query of a sample.
         start_test_run("past", 22);
         no_surface(test_call());
-        let later = present_boundary(1).expect("sampled");
+        let later = present_boundary(1, 0).expect("sampled");
         assert_eq!(later.boundary, 2);
         assert!(begin_present_drain("past"));
         assert!(
@@ -1885,7 +1913,7 @@ mod tests {
         let _exclusive = SAMPLE_TEST.lock().unwrap();
         start_test_run("prune", 31);
         no_surface(test_call());
-        let _mark = present_boundary(1).expect("sampled");
+        let _mark = present_boundary(1, 0).expect("sampled");
         no_surface(test_call());
 
         // The title queues presents whose attempts have not begun: `next_boundary` runs ahead of
@@ -1913,7 +1941,7 @@ mod tests {
         // never completes, so the presents behind it are not held forever.
         start_test_run("window", 9);
         no_surface(test_call());
-        assert_eq!(present_boundary(1).expect("sampled").boundary, 2);
+        assert_eq!(present_boundary(1, 0).expect("sampled").boundary, 2);
         no_surface(test_call());
         for _ in 0..QUERY_PRESENT_LIMIT {
             no_surface(test_call());
@@ -1944,7 +1972,7 @@ mod tests {
         // gave up on counts as lost so the stop cannot look measured.
         start_test_run("stop", 10);
         no_surface(test_call());
-        present_boundary(1).expect("sampled");
+        present_boundary(1, 0).expect("sampled");
         no_surface(test_call());
         let stopped = stop_present_sampling("stop").unwrap();
         assert_eq!(stopped.samples.len(), 2);

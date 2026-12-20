@@ -36,6 +36,21 @@ pub(crate) mod transfer;
 
 pub use experiments::{Decided, Experiments, Launch, Switch, slot2_demand};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastShaders {
+    #[default]
+    Auto,
+    #[serde(untagged)]
+    Set(bool),
+}
+
+pengvin_core::choices!(FastShaders {
+    FastShaders::Auto => "Auto",
+    FastShaders::Set(true) => "On",
+    FastShaders::Set(false) => "Off",
+});
+
 pengvin_core::section! {
     pub struct Settings / SettingsLayer as "General" {
         #[title = "Title folder"]
@@ -111,6 +126,10 @@ impl Paths {
 
     pub fn dlss(&self) -> PathBuf {
         self.deps.join("dlss")
+    }
+
+    pub fn dlssnr(&self) -> PathBuf {
+        self.deps.join(format!("dlssnr-{}", pengvin_gpu::vk::dlssnr::RELEASE))
     }
 
     pub fn dlssg(&self) -> PathBuf {
@@ -231,6 +250,9 @@ pengvin_core::section! {
         #[title = "Upscaler quality"]
         #[help = "Lower is faster but blurrier."]
         pub upscaler_quality: Fsr4Preset = Fsr4Preset::Quality,
+        #[title = "Neural rendering (DLSSNR-AMD)"]
+        #[help = "Refines fine detail at the cost of GPU time."]
+        pub neural_rendering: bool = false,
         #[title = "FSR 4 model"]
         #[help = "Auto runs AMD's choice for the card. INT8 and Lite cost less on cards without FP8."]
         pub fsr4_model: pengvin_hle::modules::fidelityfx::models::Fsr4Model = pengvin_hle::modules::fidelityfx::models::Fsr4Model::Auto,
@@ -274,11 +296,11 @@ pengvin_core::section! {
         #[help = "Controls the atmospheric distortion caused by hot air."]
         pub heat_haze: bool = true,
         #[title = "Colour filter"]
-        #[help = "Removes the warm yellow-green tint in SDR."]
+        #[help = "Removes the warm yellow-green tint."]
         pub colour_filter: bool = false,
         #[title = "Fast shaders"]
-        #[help = "Use native re-written shaders."]
-        pub fast_shaders: bool = false,
+        #[help = "Auto replaces selected shaders; On uses all compatible replacements."]
+        pub fast_shaders: FastShaders = FastShaders::Auto,
         #[title = "MangoHud"]
         #[help = "Linux's own performance overlay. Needs MangoHud installed."]
         pub hud: bool = false,
@@ -869,8 +891,8 @@ pengvin_core::section! {
         pub warm_objects: bool = true,
         #[help = "On RDNA1, spread adjacent descriptor writes across more locks."]
         pub rdna1_spread_slots: bool = true,
-        #[help = "Start with fewer spare streaming pools on RDNA1 and grow the reserve during bursts."]
-        pub rdna1_adaptive_stock: bool = true,
+        #[help = "Starts with a smaller streaming reserve and expands it during bursts."]
+        pub adaptive_stock: bool = true,
         #[help = "On RDNA1, calculate mesh alignment and capacity in parallel across draws."]
         pub rdna1_parallel_regions: bool = true,
         #[help = "On RDNA1, test the four child boxes of a ray node without a loop."]
@@ -1134,6 +1156,14 @@ pengvin_core::bounded!(
 
 pengvin_core::section! {
     pub struct Dev / DevLayer for diagnostics {
+        #[help = "Accept pengvin console commands from your account while the title runs."]
+        pub console_socket: bool = false,
+        #[help = "Press the backtick key to open the console while playing."]
+        pub console_overlay: bool = false,
+        #[help = "Run a file of console commands when the title starts."]
+        pub console_script: Option<Place> = None,
+        #[help = "Assign console commands to letters, digits or F1–F12, e.g. F7=get display.output."]
+        pub console_binds: Vec<String> = Vec::new(),
         #[help = "Logs GPU calls that may be stalled. Disable markers to run a benchmark."]
         pub marks: bool = false,
         #[title = "Diagnostics tab in the pause menu"]
@@ -1163,7 +1193,7 @@ pengvin_core::section! {
         #[help = "Limit streaming workers during simulation to reduce stutter at the cost of slower texture loading."]
         pub streaming_budget: Option<StreamingBudget> = None,
         #[help = "Uses fast-bcpack to unpack textures with less CPU work."]
-        pub fast_bcpack: bool = false,
+        pub fast_bcpack: bool = true,
         #[help = "Include shared memory in core dumps. Large dumps can exhaust the title's memory limit."]
         pub dump_shared: bool = false,
         #[help = "Logs where the player and the camera are and face every 2 s, to find spots for routes."]
@@ -1182,10 +1212,18 @@ pengvin_core::section! {
         pub audio_capture: Option<Place> = None,
         #[help = "Watches this folder for draw filters, counts and shader dump requests."]
         pub draw_probe: Option<Place> = None,
+        #[help = "Folder for command recordings from measured benchmark frames."]
+        pub frame_work: Option<Place> = None,
+        #[help = "Measured frames (1-based). 60,120-129,65s+10 records frame 60, frames 120 to 129 and ten frames after 65 seconds."]
+        pub frame_work_at: Option<String> = None,
+        #[help = "Save the presentation layers and reference image beside each command recording."]
+        pub frame_work_images: bool = false,
         #[help = "Records real frame generation inputs (color, depth, motion vectors, camera) to this .pvfg file for offline A/B replay."]
         pub fg_capture: Option<Place> = None,
         #[help = "Number of real frames to record into dev.fg_capture."]
         pub fg_capture_frames: u32 = 90,
+        #[help = "Save PNGs before and after UI composition for this captured frame (1-based, 0 disables)."]
+        pub fg_capture_sample: u32 = 0,
         #[help = "Number of prepared frames to skip before dev.fg_capture starts recording."]
         pub fg_capture_skip: u32 = 0,
         #[help = "Wait until the benchmark route enters its measured segment before starting dev.fg_capture."]
@@ -1449,7 +1487,11 @@ fn rewrite(file: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> 
 }
 
 pub fn try_write(file: &Path, profile: Option<&str>, key: &str, value: Option<&toml::Value>) -> Result<(), Failure> {
-    rewrite_with(file, |lock| lock.try_lock().map_err(Into::into), |text| edited(text, profile, &[(key, value)]))
+    try_write_all(file, profile, &[(key, value)])
+}
+
+pub fn try_write_all(file: &Path, profile: Option<&str>, changes: &[(&str, Option<&toml::Value>)]) -> Result<(), Failure> {
+    rewrite_with(file, |lock| lock.try_lock().map_err(Into::into), |text| edited(text, profile, changes))
 }
 
 fn rewrite_with(
@@ -2039,15 +2081,6 @@ impl Settings {
         if matches!(origins.of("dev.compute_lanes"), Source::Default) {
             self.dev.compute_lanes = !rdna2 || self.display.frame_generation == FrameGeneration::Fsr;
         }
-        if matches!(origins.of("experiments.kept_mb"), Source::Default) {
-            self.experiments.kept_mb = if card == Some(Card { vendor: AMD, device: 0x744c })
-                && selected.is_some_and(|gpu| gpu.memory >= 19 << 30)
-            {
-                pengvin_gpu::settings::KeptMb::new(512).unwrap()
-            } else {
-                pengvin_gpu::settings::KeptMb::default()
-            };
-        }
         let threads_default = matches!(origins.of("experiments.recording_threads"), Source::Default);
         let async_default = matches!(origins.of("experiments.recording_async_compute"), Source::Default);
         if rdna2 && self.experiments.lighting_first != Switch::On {
@@ -2078,6 +2111,11 @@ impl Settings {
 }
 
 static INSTALLED: Installed<Settings> = Installed::new();
+
+#[cfg(test)]
+pub(crate) fn install_console_fixture(settings: Settings) {
+    INSTALLED.install(settings);
+}
 static DECIDED: Installed<Decided> = Installed::new();
 
 pub fn decided() -> &'static Decided {
@@ -2256,6 +2294,7 @@ fn gpu_settings(
             enabled: s.display.frame_generation == FrameGeneration::Xefg,
             shown: s.display.frame_generation_frames,
         }),
+        fg_capture_sample: s.dev.fg_capture_sample,
         fg_capture: s.dev.fg_capture.clone().map(|path| pengvin_gpu::settings::FgCapture {
             path,
             frames: s.dev.fg_capture_frames,
@@ -2283,7 +2322,10 @@ fn gpu_settings(
             tally: s.dev.discard_tally,
         },
         marks: s.dev.marks,
-        fast_shaders: s.display.fast_shaders,
+        fast_shaders: match s.display.fast_shaders {
+            FastShaders::Auto => None,
+            FastShaders::Set(on) => Some(on),
+        },
         rdna1_spread_slots: s.run.rdna1_spread_slots,
         rdna1_parallel_regions: s.run.rdna1_parallel_regions,
         rdna1_box_unroll: s.run.rdna1_box_unroll,
@@ -2326,6 +2368,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_runtime::settings::install(runtime, title);
     pengvin_game::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
     pengvin_gpu::settings::install(gpu);
+    pengvin_gpu::vk::dlssnr::configure(s.paths.dlssnr(), s.display.neural_rendering);
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
         add_ons: s.title.add_ons,
@@ -2725,27 +2768,32 @@ mod tests {
 
     #[cfg(feature = "launcher")]
     #[test]
-    fn experiments_omit_the_inactive_colour_filter_unless_explicitly_requested() {
+    fn experiments_omit_inactive_display_effects_unless_explicitly_requested() {
         use pengvin_experiments::{Config, Scalar};
 
-        let key = crate::pengvin_menu::shared::COLOUR_FILTER;
+        let keys = [crate::pengvin_menu::shared::COLOUR_FILTER, "display.neural_rendering"];
         let mut settings = Settings::default();
         for (inherited, requested, expected) in [
             (false, None, None),
             (true, None, Some(true)),
             (false, Some(true), Some(true)),
+            (false, Some(false), Some(false)),
             (true, Some(false), Some(false)),
         ] {
             settings.display.colour_filter = inherited;
+            settings.display.neural_rendering = inherited;
             let mut variant = Config::default();
             if let Some(value) = requested {
-                variant.set.insert(key.into(), Scalar::Bool(value));
+                for key in keys {
+                    variant.set.insert(key.into(), Scalar::Bool(value));
+                }
             }
             for legacy in [true, false] {
                 let text = settings.measurement(None, &variant, legacy).unwrap();
                 let layer = layer_of(&text).unwrap();
                 assert_eq!(
-                    layer.display.colour_filter, expected,
+                    [layer.display.colour_filter, layer.display.neural_rendering],
+                    [expected; 2],
                     "inherited={inherited}, requested={requested:?}, legacy={legacy}"
                 );
             }

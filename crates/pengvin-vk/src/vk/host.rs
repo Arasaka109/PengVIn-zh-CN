@@ -752,9 +752,9 @@ pub struct MenuFacts {
 }
 
 impl MenuFacts {
-    const VENDOR_NVIDIA: u32 = 0x10DE;
-    const VENDOR_AMD: u32 = 0x1002;
-    const VENDOR_INTEL: u32 = 0x8086;
+    const VENDOR_NVIDIA: u32 = pengvin_core::gpu::NVIDIA;
+    const VENDOR_AMD: u32 = pengvin_core::gpu::AMD;
+    const VENDOR_INTEL: u32 = pengvin_core::gpu::INTEL;
 
     pub const NONE: Self = Self {
         radeon: false,

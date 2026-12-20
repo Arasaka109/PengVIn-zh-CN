@@ -12,7 +12,7 @@ use super::bus::Bus;
 use super::driver::{Driver, Gpu};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
-use crate::settings::{Decided, Family, Launch, Resolved, Settings};
+use crate::settings::{Decided, Family, FastShaders, Launch, Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 pub const SHADERS: &str = "shaders.rpf";
@@ -487,9 +487,13 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if let Some(sun) = crate::shadows::Preset::from_graphics(&settings.graphics).shader_key() {
         field(&sun);
     }
-    if settings.display.fast_shaders
-        && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash()
+    let shaders = settings.display.fast_shaders;
+    if shaders != FastShaders::Set(false)
+        && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash(shaders == FastShaders::Auto)
     {
+        if shaders == FastShaders::Auto {
+            field(b"automatic_shaders");
+        }
         field(hash.as_bytes());
     }
     for name in std::iter::once(SHADERS).chain(pengvin_gpu::d3d12x::precompile::EMBEDDED) {

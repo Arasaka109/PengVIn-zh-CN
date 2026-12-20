@@ -810,6 +810,37 @@ fn dual_source_blend_puts_the_second_export_at_location_0_index_1() {
 }
 
 #[test]
+fn sparse_shader_mask_routes_dense_exports_to_sv_target_0_2_4() {
+    // `PS_DecorationBlend_*`: CB_SHADER_MASK enables targets 0, 2 and 4; the code exports mrt0..mrt2.
+    let code = words_to_bytes(&[
+        0xf800_000f, 0x0302_0100, // exp mrt0 v0, v1, v2, v3
+        0xf800_001f, 0x0302_0100, // exp mrt1 v0, v1, v2, v3
+        0xf800_082f, 0x0302_0100, // exp mrt2 v0, v1, v2, v3 done
+        S_ENDPGM,
+    ]);
+    let locations = |col: u32, mask: u32| {
+        let out = checked(&code, &ShaderOptions {
+            stage: ShaderStage::Pixel,
+            ps_col_format: col,
+            ps_shader_mask: mask,
+            ..ShaderOptions::default()
+        });
+        let mut locs: Vec<u32> = spirv_insts(&out.words)
+            .iter()
+            .filter(|&&(op, a)| op == OP_DECORATE && a[1] == DEC_LOCATION)
+            .map(|&(_, a)| a[2])
+            .collect();
+        locs.sort_unstable();
+        locs
+    };
+    // The FSSM routing formats (`native::dense_color_format`) put the exports at the enabled targets.
+    let col = crate::native::dense_color_format(0x000f_0f0f, 0b111).unwrap();
+    assert_eq!(locations(col, 0x000f_0f0f), [0, 2, 4]);
+    // Without the mask each export keeps its own location, as before.
+    assert_eq!(locations(0, 0), [0, 1, 2]);
+}
+
+#[test]
 fn per_vertex_interpolation_uses_one_barycentric_builtin_per_family() {
     let code = words_to_bytes(&[
         0xc810_0000, 0xc811_0001, // attr0.x with the first interpolation set

@@ -227,7 +227,7 @@ fn a_scene_that_placed_the_player_holds_the_view_through_its_waits() {
 
 #[test]
 fn parse_reads_each_step_and_names_the_line_it_refuses() {
-    let steps = parse("# a comment\n\ngo dock 1 2 air:50 -  # trailing\nclock 9\nwait 0.25\nweather AM_Fog\nshot dock.1\nfreeze\nfreeze off\nempty\nempty off\nplayer hide\nplayer show").unwrap();
+    let steps = parse("# a comment\n\ngo dock 1 2 air:50 -  # trailing\nclock 9\nwait 0.25\nweather AM_Fog\nshot dock.1\nfreeze\nfreeze off\nempty\nempty off\npopulation off\npopulation on\nplayer hide\nplayer show").unwrap();
     assert_eq!(
         steps,
         [
@@ -240,6 +240,8 @@ fn parse_reads_each_step_and_names_the_line_it_refuses() {
             Step::Freeze(false),
             Step::Empty(true),
             Step::Empty(false),
+            Step::Population(false),
+            Step::Population(true),
             Step::HidePlayer(true),
             Step::HidePlayer(false),
         ]

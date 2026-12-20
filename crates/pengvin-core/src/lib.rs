@@ -3,6 +3,8 @@ pub mod bench_stats;
 pub mod gpu;
 pub mod config;
 pub mod diagnostics;
+pub mod console;
+pub mod console_overlay;
 pub mod hud;
 pub mod measurement;
 pub mod paths;

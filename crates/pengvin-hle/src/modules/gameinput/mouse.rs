@@ -8,7 +8,10 @@ use super::{
 };
 
 mod native;
-pub(super) use native::{minigame_stick, read, read_native, release_preview, sample_for_frame, wheel_pointer_stick};
+pub(super) use native::{
+    minigame_stick, next_snapshot_seq, read, read_native, read_native_with, read_with,
+    release_preview, sample_for_frame, wheel_pointer_stick,
+};
 
 /// Only once the runtime has started RICO on the title: the title subscribes nothing to its keyboard, so without RICO's relay no key reaches it.
 pub(super) fn native_input() -> bool {

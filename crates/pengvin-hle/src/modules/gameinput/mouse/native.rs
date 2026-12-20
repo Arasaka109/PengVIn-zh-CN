@@ -1,5 +1,6 @@
 //! On X11 the wheel's pointer stays locked and hidden (Xwayland lets a client warp only a hidden pointer), so it is ours alone.
 
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::LazyLock;
 use pengvin_probe::Mutex;
@@ -17,6 +18,7 @@ use super::{
 #[derive(Default)]
 struct Capture {
     captured: bool,
+    active: bool,
     anchor: Option<(i32, i32)>,
     motion: Motion,
     raw_delta: (i32, i32),
@@ -29,9 +31,17 @@ struct Capture {
     blocked: u8,
     keys: u8,
     held: u8,
+    snap_seq: u64,
+    keys_seq: u64,
 }
 
 static CAPTURE: LazyLock<Mutex<Capture>> = LazyLock::new(|| Mutex::new(Capture::default()));
+static CAPTURED: AtomicBool = AtomicBool::new(false);
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(in crate::modules::gameinput) fn next_snapshot_seq() -> u64 {
+    SNAPSHOT_SEQ.fetch_add(1, Relaxed)
+}
 
 const KEYS: [u8; 5] = [0x70, 0x71, 0xC0, b'F', 0x1B];
 const F1: u8 = 1 << 0;
@@ -52,8 +62,7 @@ fn buttons(pointer: &Pointer) -> u8 {
     .fold(0, |bits, (i, &down)| bits | (u8::from(down) << i))
 }
 
-fn layout_keys(state: &mut Capture, keyboard_mouse: bool) {
-    let mut down = window::keys_down();
+fn layout_keys(state: &mut Capture, keyboard_mouse: bool, mut down: Vec<u8>) {
     if pengvin_runtime::mods::is_active() {
         down.retain(|&vk| !pengvin_runtime::mods::captures(vk));
     }
@@ -85,14 +94,18 @@ fn layout_keys(state: &mut Capture, keyboard_mouse: bool) {
 
 fn acquire(state: &mut Capture, held: u8) {
     window::set_pointer_locked(true);
-    let (keys, last) = (state.keys, state.held);
+    let (keys, last, snap_seq, keys_seq) = (state.keys, state.held, state.snap_seq, state.keys_seq);
     *state = Capture {
         captured: true,
+        active: true,
         blocked: held,
         keys,
         held: last,
+        snap_seq,
+        keys_seq,
         ..Capture::default()
     };
+    CAPTURED.store(true, Relaxed);
 }
 
 fn release(state: &mut Capture, reason: &'static str) {
@@ -103,32 +116,34 @@ fn release(state: &mut Capture, reason: &'static str) {
         window::set_pointer_locked(false);
         tracing::info!(reason, "mouse look capture let go");
     }
-    let (keys, held) = (state.keys, state.held);
+    let (keys, held, snap_seq, keys_seq) = (state.keys, state.held, state.snap_seq, state.keys_seq);
     *state = Capture {
         keys,
         held,
+        snap_seq,
+        keys_seq,
         ..Capture::default()
     };
+    CAPTURED.store(false, Relaxed);
 }
 
-fn motion(state: &mut Capture, pointer: &Pointer) -> (i32, i32) {
-    if let Some(delta) = window::take_pointer_delta() {
-        return delta;
+fn motion(
+    state: &mut Capture,
+    pointer: &Pointer,
+    delta: Option<(i32, i32)>,
+) -> ((i32, i32), Option<(i32, i32)>) {
+    if let Some(delta) = delta {
+        return (delta, None);
     }
     let (mx, my) = (pointer.width / 2, pointer.height / 2);
     match state.anchor {
         Some((ax, ay)) if pointer.same_screen => {
             let delta = (pointer.x - ax, pointer.y - ay);
-            if delta != (0, 0) {
-                state.anchor = window::warp_pointer(mx, my);
-            }
-            delta
+            let warp = (delta != (0, 0)).then_some((mx, my));
+            (delta, warp)
         }
-        Some(_) => (0, 0),
-        None => {
-            state.anchor = window::warp_pointer(mx, my);
-            (0, 0)
-        }
+        Some(_) => ((0, 0), None),
+        None => ((0, 0), Some((mx, my))),
     }
 }
 
@@ -161,68 +176,119 @@ fn allow_look(state: &mut Capture, capture: bool, mod_cursor: bool) -> bool {
     true
 }
 
-fn look(state: &mut Capture, now: Instant) -> Option<u8> {
-    if !window::focused() {
-        release(state, "focus lost");
-        return None;
+struct KeySnapshot {
+    seq: u64,
+    down: Vec<u8>,
+}
+
+struct HostSnapshot {
+    seq: u64,
+    kind: HostState,
+}
+
+enum HostState {
+    Unfocused,
+    Disabled,
+    ModCursor {
+        pointer: Pointer,
+        wheel: i32,
+    },
+    Active {
+        pointer: Pointer,
+        wheel: i32,
+        keyboard_mouse: bool,
+        keys: Option<KeySnapshot>,
+        delta: Option<(i32, i32)>,
+    },
+}
+
+/// Fetches display-server state with no `CAPTURE` or `Hub` lock held so blocking X11 round-trips
+/// never stall concurrent simulation reads.
+fn gather_host(
+    focused_hint: Option<(u64, bool)>,
+    keys_hint: Option<(u64, &[u8])>,
+    read_keys: bool,
+) -> HostSnapshot {
+    let (focus_seq, focused) = focused_hint.unwrap_or_else(|| {
+        let seq = next_snapshot_seq();
+        (seq, window::focused())
+    });
+    if !focused {
+        return HostSnapshot {
+            seq: focus_seq,
+            kind: HostState::Unfocused,
+        };
     }
     let wheel = window::take_wheel();
     let mod_cursor = pengvin_runtime::mods::is_active() && pengvin_runtime::mods::cursor_visible();
     let settings = crate::settings::settings();
-    if !allow_look(state, settings.keyboard_mouse || settings.mouse_capture, mod_cursor) {
-        return None;
+    if !mod_cursor && !(settings.keyboard_mouse || settings.mouse_capture) {
+        return HostSnapshot {
+            seq: next_snapshot_seq(),
+            kind: HostState::Disabled,
+        };
     }
-    let pointer = window::pointer()
-        .filter(|p| p.width >= 64 && p.height >= 64);
-    let Some(pointer) = pointer else {
-        release(state, "focus lost");
-        return None;
+    let seq = next_snapshot_seq();
+    let Some(pointer) = window::pointer().filter(|p| p.width >= 64 && p.height >= 64) else {
+        return HostSnapshot {
+            seq,
+            kind: HostState::Unfocused,
+        };
     };
-    if pengvin_runtime::mods::is_active() {
-        pengvin_runtime::mods::set_pointer_abs(
-            pointer.x as f32,
-            pointer.y as f32,
-            pointer.width as f32,
-            pointer.height as f32,
-        );
-    }
-    let held = buttons(&pointer);
     if mod_cursor {
-        if state.captured {
-            release(state, "mod cursor visible");
-        }
-        state.held = held;
-        state.wheel = state.wheel.saturating_add(wheel);
-        return Some(held);
+        return HostSnapshot {
+            seq,
+            kind: HostState::ModCursor { pointer, wheel },
+        };
     }
-    layout_keys(state, settings.keyboard_mouse);
-    let inside = pointer.same_screen
-        && (0..pointer.width).contains(&pointer.x)
-        && (0..pointer.height).contains(&pointer.y);
-    if held & !state.held & 0b11 != 0 && inside {
-        WANTED.store(true, Relaxed);
+    let keys = if !read_keys {
+        None
+    } else if let Some((keys_seq, down)) = keys_hint {
+        Some(KeySnapshot {
+            seq: keys_seq,
+            down: down.to_vec(),
+        })
+    } else {
+        let keys_seq = next_snapshot_seq();
+        Some(KeySnapshot {
+            seq: keys_seq,
+            down: window::keys_down(),
+        })
+    };
+    let delta = window::take_pointer_delta();
+    HostSnapshot {
+        seq,
+        kind: HostState::Active {
+            pointer,
+            wheel,
+            keyboard_mouse: settings.keyboard_mouse,
+            keys,
+            delta,
+        },
     }
-    state.held = held;
-    if !WANTED.load(Relaxed) {
-        release(state, "let go");
-        return None;
+}
+
+fn finish_warp(warp: Option<(i32, i32)>) {
+    let Some((mx, my)) = warp else {
+        return;
+    };
+    let anchor = window::warp_pointer(mx, my);
+    let mut state = lock(&CAPTURE);
+    if state.captured {
+        state.anchor = anchor;
     }
-    if !state.captured {
-        acquire(state, held);
-        tracing::info!(captured = true, "mouse look capture taken");
-    }
-    if settings.keyboard_mouse {
-        wheel_arrow(state, &pointer, now);
-    }
-    let (dx, dy) = motion(state, &pointer);
-    let suppressed = !settings.keyboard_mouse
+}
+
+fn record_motion_delta(
+    state: &mut Capture,
+    pointer: &Pointer,
+    (dx, dy): (i32, i32),
+    keyboard_mouse: bool,
+    now: Instant,
+) {
+    let suppressed = !keyboard_mouse
         || (pengvin_runtime::mods::is_active() && pengvin_runtime::mods::mouse_suppressed());
-    let route = rico::keyboard_events::capture();
-    let preview = route.preview && route.menu && !route.map && !route.wheel
-        && !state.wheel_free && !suppressed && !super::menu_mouse_step();
-    if preview != state.motion.preview.is_some() {
-        state.motion = Motion { preview: preview.then(super::Preview::default), ..Motion::default() };
-    }
+    let preview = state.motion.preview.is_some();
     if let Some(view) = &mut state.motion.preview {
         view.move_by(dx, dy, super::sensitivity());
     }
@@ -230,7 +296,7 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         if !suppressed {
             let (dx, dy) = (dx as f32, dy as f32);
             state.motion.add(if preview { 0.0 } else { dx }, dy, now, true);
-            if route.wheel && rico::enabled() {
+            if rico::keyboard_events::capture().wheel && rico::enabled() {
                 let (_, half_w, half_h) = wheel_units(pointer.width as f32, pointer.height as f32);
                 let per = 1.0 / WHEEL_COUNTS_PER_HEIGHT;
                 state.wheel_ptr = (
@@ -243,8 +309,123 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         state.raw_delta.0 = state.raw_delta.0.saturating_add(dx);
         state.raw_delta.1 = state.raw_delta.1.saturating_add(dy);
     }
+}
+
+fn apply_look(
+    state: &mut Capture,
+    snap: HostSnapshot,
+    now: Instant,
+) -> (Option<u8>, Option<(i32, i32)>) {
+    let stale_snap = snap.seq <= state.snap_seq;
+    if !stale_snap {
+        state.snap_seq = snap.seq;
+    }
+    let (pointer, wheel, keyboard_mouse, keys, delta) = match snap.kind {
+        HostState::Unfocused => {
+            if stale_snap {
+                return (state.active.then_some(state.held), None);
+            }
+            release(state, "focus lost");
+            return (None, None);
+        }
+        HostState::Disabled => {
+            if stale_snap {
+                return (state.active.then_some(state.held), None);
+            }
+            allow_look(state, false, false);
+            return (None, None);
+        }
+        HostState::ModCursor { pointer, wheel } => {
+            state.wheel = state.wheel.saturating_add(wheel);
+            if stale_snap {
+                return (state.active.then_some(state.held), None);
+            }
+            allow_look(state, true, true);
+            if pengvin_runtime::mods::is_active() {
+                pengvin_runtime::mods::set_pointer_abs(
+                    pointer.x as f32,
+                    pointer.y as f32,
+                    pointer.width as f32,
+                    pointer.height as f32,
+                );
+            }
+            let held = buttons(&pointer);
+            if state.captured {
+                release(state, "mod cursor visible");
+            }
+            state.held = held;
+            state.active = true;
+            return (Some(held), None);
+        }
+        HostState::Active {
+            pointer,
+            wheel,
+            keyboard_mouse,
+            keys,
+            delta,
+        } => (pointer, wheel, keyboard_mouse, keys, delta),
+    };
+    if let Some(keys) = keys
+        && keys.seq > state.keys_seq
+    {
+        state.keys_seq = keys.seq;
+        layout_keys(state, keyboard_mouse, keys.down);
+    }
+    if stale_snap {
+        state.wheel = state.wheel.saturating_add(wheel);
+        if !WANTED.load(Relaxed) {
+            release(state, "let go");
+            return (None, None);
+        }
+        if state.captured
+            && state.active
+            && let Some(delta) = delta
+        {
+            record_motion_delta(state, &pointer, delta, keyboard_mouse, now);
+        }
+        return (state.active.then_some(state.held), None);
+    }
+    allow_look(state, true, false);
+    if pengvin_runtime::mods::is_active() {
+        pengvin_runtime::mods::set_pointer_abs(
+            pointer.x as f32,
+            pointer.y as f32,
+            pointer.width as f32,
+            pointer.height as f32,
+        );
+    }
+    let held = buttons(&pointer);
+    let inside = pointer.same_screen
+        && (0..pointer.width).contains(&pointer.x)
+        && (0..pointer.height).contains(&pointer.y);
+    if held & !state.held & 0b11 != 0 && inside {
+        WANTED.store(true, Relaxed);
+    }
+    state.held = held;
+    if !WANTED.load(Relaxed) {
+        release(state, "let go");
+        return (None, None);
+    }
+    if !state.captured {
+        acquire(state, held);
+        tracing::info!(captured = true, "mouse look capture taken");
+    }
+    state.active = true;
+    if keyboard_mouse {
+        wheel_arrow(state, &pointer, now);
+    }
+    let (delta, warp) = motion(state, &pointer, delta);
+    let suppressed = !keyboard_mouse
+        || (pengvin_runtime::mods::is_active() && pengvin_runtime::mods::mouse_suppressed());
+    let route = rico::keyboard_events::capture();
+    let preview = route.preview && route.menu && !route.map && !route.wheel
+        && !state.wheel_free && !suppressed && !super::menu_mouse_step();
+    if preview != state.motion.preview.is_some() {
+        state.motion = Motion { preview: preview.then(super::Preview::default), ..Motion::default() };
+    }
+    record_motion_delta(state, &pointer, delta, keyboard_mouse, now);
     state.wheel = state.wheel.saturating_add(wheel);
-    Some(held)
+    (Some(held), warp)
 }
 
 /// How long after the first release hint the lock gives way: the hint takes effect at the window's
@@ -307,49 +488,116 @@ fn wheel_arrow(state: &mut Capture, pointer: &Pointer, now: Instant) {
 }
 
 pub(in crate::modules::gameinput) fn read(keys: &[KeyState]) -> PadState {
-    let mut state = lock(&CAPTURE);
-    let held = look(&mut state, Instant::now());
-    let driving = DRIVING.load(Relaxed);
-    let Some(held) = held else {
-        return pc_keyboard(keys, driving);
+    read_with(keys, None, None)
+}
+
+pub(in crate::modules::gameinput) fn read_with(
+    keys: &[KeyState],
+    focused_hint: Option<(u64, bool)>,
+    keys_hint: Option<(u64, &[u8])>,
+) -> PadState {
+    let snap = gather_host(focused_hint, keys_hint, true);
+    let (pad, warp) = {
+        let mut state = lock(&CAPTURE);
+        let (held, warp) = apply_look(&mut state, snap, Instant::now());
+        let driving = DRIVING.load(Relaxed);
+        let pad = match held {
+            None => pc_keyboard(keys, driving),
+            Some(held) => {
+                let suppressed = if pengvin_runtime::mods::is_active() {
+                    let raw = std::mem::take(&mut state.raw_delta);
+                    let wheel = std::mem::take(&mut state.wheel);
+                    pengvin_runtime::mods::mouse(held, raw, wheel)
+                        || pengvin_runtime::mods::mouse_suppressed()
+                } else {
+                    false
+                };
+                if suppressed || !crate::settings::settings().keyboard_mouse {
+                    pc_keyboard(keys, driving)
+                } else {
+                    let pressed = unblocked(&mut state.blocked, held);
+                    pc_pad(keys, pressed, state.motion.last_stick, driving)
+                }
+            }
+        };
+        (pad, warp)
     };
-    if pengvin_runtime::mods::is_active() {
-        let raw = std::mem::take(&mut state.raw_delta);
-        let wheel = std::mem::take(&mut state.wheel);
-        if pengvin_runtime::mods::mouse(held, raw, wheel) || pengvin_runtime::mods::mouse_suppressed() {
-            return pc_keyboard(keys, driving);
-        }
-    }
-    if !crate::settings::settings().keyboard_mouse {
-        return pc_keyboard(keys, driving);
-    }
-    let pressed = unblocked(&mut state.blocked, held);
-    pc_pad(keys, pressed, state.motion.last_stick, driving)
+    finish_warp(warp);
+    pad
 }
 
 pub(in crate::modules::gameinput) fn read_native() -> NativeMouse {
-    let mut state = lock(&CAPTURE);
-    let Some(held) = look(&mut state, Instant::now()) else {
-        return NativeMouse::default();
+    read_native_with(None, None)
+}
+
+pub(in crate::modules::gameinput) fn read_native_with(
+    focused_hint: Option<(u64, bool)>,
+    keys_hint: Option<(u64, &[u8])>,
+) -> NativeMouse {
+    let snap = gather_host(focused_hint, keys_hint, true);
+    let (out, warp) = {
+        let mut state = lock(&CAPTURE);
+        let (held, warp) = apply_look(&mut state, snap, Instant::now());
+        let out = match held {
+            None => NativeMouse::default(),
+            Some(held) => {
+                let buttons = unblocked(&mut state.blocked, held);
+                if !in_minigame() {
+                    state.minigame = None;
+                }
+                NativeMouse {
+                    buttons,
+                    wheel: std::mem::take(&mut state.wheel),
+                    raw: std::mem::take(&mut state.raw_delta),
+                    stick: [
+                        state
+                            .motion
+                            .preview
+                            .as_ref()
+                            .map_or(state.motion.last_stick[0], super::Preview::stick),
+                        state.motion.last_stick[1],
+                    ],
+                }
+            }
+        };
+        (out, warp)
     };
-    let buttons = unblocked(&mut state.blocked, held);
-    if !in_minigame() {
-        state.minigame = None;
-    }
-    NativeMouse {
-        buttons,
-        wheel: std::mem::take(&mut state.wheel),
-        raw: std::mem::take(&mut state.raw_delta),
-        stick: [
-            state.motion.preview.as_ref().map_or(state.motion.last_stick[0], super::Preview::stick),
-            state.motion.last_stick[1],
-        ],
-    }
+    finish_warp(warp);
+    out
 }
 
 pub(in crate::modules::gameinput) fn sample_for_frame(base: PadState) -> PadState {
+    if !CAPTURED.load(Relaxed) {
+        return base;
+    }
+    if !window::queries_block() {
+        // Key-edge processing (`layout_keys`) stays owned by the input poller; frame-time reads
+        // only refresh pointer motion.
+        let snap = gather_host(None, None, false);
+        let (pad, warp) = {
+            let mut state = lock(&CAPTURE);
+            if !state.captured {
+                return base;
+            }
+            let (held, warp) = apply_look(&mut state, snap, Instant::now());
+            let pad = if held.is_some()
+                && crate::settings::settings().keyboard_mouse
+                && !(pengvin_runtime::mods::is_active()
+                    && pengvin_runtime::mods::mouse_suppressed())
+            {
+                frame_pad(&mut state.motion, base)
+            } else {
+                base
+            };
+            (pad, warp)
+        };
+        finish_warp(warp);
+        return pad;
+    }
+    // On X11/Xwayland, display queries block on synchronous round-trips; `pengvin-input-poll`
+    // refreshes `CAPTURE` every 8 ms off the simulation thread.
     let mut state = lock(&CAPTURE);
-    if !state.captured || look(&mut state, Instant::now()).is_none() {
+    if !state.captured || !state.active {
         return base;
     }
     if !crate::settings::settings().keyboard_mouse
@@ -433,5 +681,94 @@ mod tests {
         assert!(allow_look(&mut locked, false, true));
         assert!(!locked.captured);
         assert_eq!(locked.anchor, None);
+    }
+
+    #[test]
+    fn stale_key_snapshots_do_not_double_toggle_driving_or_drop_capture() {
+        struct RestoreStatics {
+            driving: bool,
+            wanted: bool,
+            captured: bool,
+        }
+        impl Drop for RestoreStatics {
+            fn drop(&mut self) {
+                DRIVING.store(self.driving, Relaxed);
+                WANTED.store(self.wanted, Relaxed);
+                CAPTURED.store(self.captured, Relaxed);
+            }
+        }
+        let _restore = RestoreStatics {
+            driving: DRIVING.swap(false, Relaxed),
+            wanted: WANTED.swap(true, Relaxed),
+            captured: CAPTURED.load(Relaxed),
+        };
+        assert!(!native_input(), "test exercises keyboard fallback DRIVING toggle");
+
+        let pointer = Pointer {
+            x: 640,
+            y: 360,
+            width: 1280,
+            height: 720,
+            buttons: [false; 3],
+            side: [false; 2],
+            same_screen: true,
+        };
+        let snap = |seq: u64, keys_seq: u64, down: &[u8]| HostSnapshot {
+            seq,
+            kind: HostState::Active {
+                pointer,
+                wheel: 0,
+                keyboard_mouse: true,
+                keys: Some(KeySnapshot {
+                    seq: keys_seq,
+                    down: down.to_vec(),
+                }),
+                delta: Some((0, 0)),
+            },
+        };
+
+        let mut state = Capture {
+            captured: true,
+            active: true,
+            ..Capture::default()
+        };
+        let now = Instant::now();
+
+        // 1. F up -> baseline, no toggle.
+        apply_look(&mut state, snap(1, 1, &[]), now);
+        assert!(!DRIVING.load(Relaxed));
+
+        // 2. F down -> toggles DRIVING on once.
+        apply_look(&mut state, snap(2, 2, b"F"), now);
+        assert!(DRIVING.load(Relaxed));
+
+        // 3. Delayed older F-up snapshot (even with a newer pointer seq) must not overwrite
+        //    `state.keys` or reset the held-key edge.
+        apply_look(&mut state, snap(1, 1, &[]), now);
+        apply_look(&mut state, snap(3, 1, &[]), now);
+        assert!(DRIVING.load(Relaxed));
+        assert_ne!(state.keys & F, 0);
+
+        // 4. Held F down -> must NOT toggle a second time.
+        apply_look(&mut state, snap(4, 4, b"F"), now);
+        assert!(DRIVING.load(Relaxed), "held F must produce exactly one toggle");
+
+        // 5. Delayed older Unfocused snapshot must not drop active capture.
+        let (held, _) = apply_look(
+            &mut state,
+            HostSnapshot {
+                seq: 2,
+                kind: HostState::Unfocused,
+            },
+            now,
+        );
+        assert!(held.is_some());
+        assert!(state.captured);
+
+        // 6. Real release followed by a fresh press toggles DRIVING back.
+        apply_look(&mut state, snap(5, 5, &[]), now);
+        assert!(DRIVING.load(Relaxed));
+        apply_look(&mut state, snap(6, 6, b"F"), now);
+        assert!(!DRIVING.load(Relaxed));
     }
 }

@@ -7,7 +7,9 @@
 #include <stdexcept>
 #include <thread>
 #include <string>
+#include "test_events.h"
 class MockSpotify {
+    TestEvents& events;
     DBusConnection *bus{};
     std::atomic<bool> stop{};
     std::thread worker;
@@ -68,13 +70,15 @@ class MockSpotify {
                 else if (member && !std::strcmp(member,"Next")) ++nextCount;
             }
             dbus_connection_send(bus,reply,nullptr); dbus_connection_flush(bus);
+            if(dbus_message_is_method_call(message,DBUS_INTERFACE_PROPERTIES,"GetAll")) ++reads;
             dbus_message_unref(reply); dbus_message_unref(message);
+            events.signal();
         }
     }
 public:
     std::atomic<bool> playing{true},control{true},missing{};
-    std::atomic<unsigned> pauseCount{},playCount{},nextCount{};
-    explicit MockSpotify(std::string art = {}) : artwork(std::move(art)) {
+    std::atomic<unsigned> pauseCount{},playCount{},nextCount{},reads{};
+    explicit MockSpotify(TestEvents& e,std::string art = {}) : events(e),artwork(std::move(art)) {
         dbus_threads_init_default(); DBusError error; dbus_error_init(&error);
         bus=dbus_bus_get_private(DBUS_BUS_SESSION,&error);
         if (!bus) { dbus_error_free(&error); throw std::runtime_error("mock bus connection failed"); }

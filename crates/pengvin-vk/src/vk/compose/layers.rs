@@ -117,7 +117,7 @@ impl Composer {
     ) {
         let scene = &planes[..1];
         let hdr = (self.output == Output::Hdr10).then(|| {
-            if scene[0].shape().covers(extent) {
+            if scene[0].shape().covers(extent) && !self.correcting() {
                 Hdr::Unchanged
             } else {
                 Hdr::Grid(
@@ -147,6 +147,23 @@ impl Composer {
                 self.draw_plane(cmd, onto, true, plane, placed);
             }
         }
+    }
+
+    pub(crate) fn record_over_scene(
+        &self,
+        cmd: VkCommandBuffer,
+        (image, view): (VkImage, VkImageView),
+        extent: VkExtent2D,
+        over: &Over,
+        overlays: Overlays<'_>,
+    ) -> Option<u64> {
+        let presented = (VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT);
+        self.barrier(cmd, None, &[transition(image, presented, DRAWN)]);
+        self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
+        self.draw_over(cmd, 0, over, 0.0);
+        let elapsed = self.draw_overlays(cmd, 0, extent, overlays);
+        self.finish_frame(cmd, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        elapsed.hud.map(|hud| hud + elapsed.banners)
     }
 
     pub(crate) fn record_layer(

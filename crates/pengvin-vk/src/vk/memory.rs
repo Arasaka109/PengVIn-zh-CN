@@ -488,6 +488,34 @@ pub struct Usage {
     pub allocations: u64,
 }
 
+/// Image memory as reported by `tell`, before rounding to MiB. Target counts
+/// are cumulative successful creations, including targets already retired.
+#[derive(Debug, serde::Serialize)]
+pub struct Snapshot {
+    pub kinds: Vec<KindSnapshot>,
+    pub render_targets: u64,
+    pub depth_targets: u64,
+    pub returning_bytes: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct KindSnapshot {
+    pub kind: u32,
+    pub place: &'static str,
+    pub blocks: u64,
+    pub capacity_bytes: u64,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub resident_free_bytes: u64,
+    pub largest_free_bytes: u64,
+    pub allocations: u64,
+    pub growing: u32,
+    pub empty_blocks: u64,
+    /// Nonempty blocks less than a quarter full, as in #2946.
+    pub blocks_under_25: u64,
+    pub free_under_25_bytes: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Backing {
     memory: VkDeviceMemory,
@@ -1631,6 +1659,35 @@ impl ImageUse {
     }
 }
 
+struct TargetCounts {
+    color: AtomicU64,
+    depth: AtomicU64,
+}
+
+impl TargetCounts {
+    const fn new() -> Self {
+        Self { color: AtomicU64::new(0), depth: AtomicU64::new(0) }
+    }
+
+    fn record(&self, usage: u32) -> ImageUse {
+        let what = ImageUse::of(usage);
+        match what {
+            ImageUse::Target => self.color.fetch_add(1, Ordering::Relaxed),
+            ImageUse::Depth => self.depth.fetch_add(1, Ordering::Relaxed),
+            _ => return what,
+        };
+        what
+    }
+}
+
+static TARGETS: TargetCounts = TargetCounts::new();
+
+/// Called once per image at the same point as the placement log, even on
+/// adapters where targets stay in title memory and that log is disabled.
+pub fn note_image_created(usage: u32) -> ImageUse {
+    TARGETS.record(usage)
+}
+
 const SIZE_CLASSES: [(&str, u64); 6] = [
     ("under_64k", 64 << 10),
     ("under_1m", 1 << 20),
@@ -2287,6 +2344,69 @@ fn piece_occupancy<'a>(blocks: impl IntoIterator<Item = (u64, &'a BTreeMap<u64, 
     p
 }
 
+impl Heap {
+    fn place(&self, kind: u32) -> &'static str {
+        if kind == self.space {
+            "addresses of images held by pages"
+        } else if kind == self.pages {
+            "pages"
+        } else if self.title == Some(kind) {
+            "title memory"
+        } else if device_local(self.ctx, kind) {
+            "card"
+        } else {
+            "ram"
+        }
+    }
+}
+
+impl Kind {
+    fn summary(&self, kind: u32, place: &'static str, block_size: u64, histogram: bool) -> Option<(KindSnapshot, Occupancy)> {
+        if self.capacity == 0 && self.growing == 0 {
+            return None;
+        }
+        let o = occupancy(self.blocks.values().map(|b| {
+            let ranges = histogram.then_some(&b.free).into_iter().flat_map(|free| free.values().copied());
+            (b.size, b.used, ranges)
+        }), block_size);
+        let row = KindSnapshot {
+            kind,
+            place,
+            blocks: self.blocks.len() as u64,
+            capacity_bytes: self.capacity,
+            used_bytes: self.used,
+            free_bytes: self.capacity - self.used,
+            resident_free_bytes: self.resident_free(),
+            largest_free_bytes: self.ranges.last().map_or(0, |&(len, _, _)| len),
+            allocations: self.allocations,
+            growing: self.growing,
+            empty_blocks: o.empty,
+            blocks_under_25: o.under_25,
+            free_under_25_bytes: o.low_free,
+        };
+        Some((row, o))
+    }
+}
+
+/// Samples one kind at a time without initializing a device or enabling probes.
+pub fn snapshot() -> Snapshot {
+    let mut kinds = Vec::new();
+    if let Some(heap) = HEAP.get() {
+        for (index, lock) in heap.kinds.iter().enumerate() {
+            let kind = index as u32;
+            if let Some((row, _)) = locked(lock).summary(kind, heap.place(kind), heap.block_size_for(kind), false) {
+                kinds.push(row);
+            }
+        }
+    }
+    Snapshot {
+        kinds,
+        render_targets: TARGETS.color.load(Ordering::Relaxed),
+        depth_targets: TARGETS.depth.load(Ordering::Relaxed),
+        returning_bytes: HEAP.get().map_or(0, |heap| heap.returning.iter().map(|room| locked(room).bytes).sum()),
+    }
+}
+
 pub fn tell(when: &str) {
     if !pengvin_probe::ON && when != crate::AT_DEVICE_LOSS {
         return;
@@ -2296,29 +2416,17 @@ pub fn tell(when: &str) {
     };
     for (kind, lock) in heap.kinds.iter().enumerate() {
         let k = locked(lock);
-        if k.capacity == 0 && k.growing == 0 {
+        let place = heap.place(kind as u32);
+        let block_size = heap.block_size_for(kind as u32);
+        let Some((row, o)) = k.summary(kind as u32, place, block_size, true) else {
             continue;
-        }
-        let place = if kind as u32 == heap.space {
-            "addresses of images held by pages"
-        } else if kind as u32 == heap.pages {
-            "pages"
-        } else if heap.title == Some(kind as u32) {
-            "title memory"
-        } else if device_local(heap.ctx, kind as u32) {
-            "card"
-        } else {
-            "ram"
         };
-        let empty = k.blocks.values().filter(|b| b.used == 0).count();
         let (under_half, free_under_half) = k
             .blocks
             .values()
             .filter(|b| b.used * 2 < b.size)
             .fold((0u64, 0u64), |(n, free), b| (n + 1, free + b.size - b.used));
         let pool = heap.ctx.host().pool;
-        let block_size = heap.block_size_for(kind as u32);
-        let o = occupancy(k.blocks.values().map(|b| (b.size, b.used, b.free.values().copied())), block_size);
         let p = if kind as u32 == heap.pages {
             piece_occupancy(k.blocks.values().map(|b| (b.size, &b.free)))
         } else {
@@ -2342,32 +2450,32 @@ pub fn tell(when: &str) {
             when,
             kind,
             place,
-            blocks = k.blocks.len(),
+            blocks = row.blocks,
             blocks_small = o.blocks_small,
             blocks_small_mb = o.blocks_small_bytes >> 20,
-            capacity_mb = k.capacity >> 20,
-            used_mb = k.used >> 20,
-            free_mb = (k.capacity - k.used) >> 20,
-            resident_free_mb = k.resident_free() >> 20,
+            capacity_mb = row.capacity_bytes >> 20,
+            used_mb = row.used_bytes >> 20,
+            free_mb = row.free_bytes >> 20,
+            resident_free_mb = row.resident_free_bytes >> 20,
             reserve_mb = k.reserve(&pool, heap.spare_limit(kind as u32)) >> 20,
             paced_spare_mb = k.spare >> 20,
-            empty_blocks = empty,
+            empty_blocks = row.empty_blocks,
             blocks_draining,
             blocks_cooldown,
             blocks_cooldown_free_mb = blocks_cooldown_free >> 20,
             blocks_under_half_used = under_half,
             blocks_under_half_used_mb = o.under_half_used >> 20,
             free_in_blocks_under_half_used_mb = free_under_half >> 20,
-            largest_free_mb = k.ranges.last().map_or(0, |&(len, _, _)| len) >> 20,
-            allocations = k.allocations,
-            growing = k.growing,
+            largest_free_mb = row.largest_free_bytes >> 20,
+            allocations = row.allocations,
+            growing = row.growing,
             blocks_used_0 = o.empty,
-            blocks_used_under_25 = o.under_25,
+            blocks_used_under_25 = row.blocks_under_25,
             blocks_used_25_to_50 = o.from_25,
             blocks_used_50_to_75 = o.from_50,
             blocks_used_75_up = o.from_75,
             blocks_under_25_held_mb = o.low_bytes >> 20,
-            blocks_under_25_free_mb = o.low_free >> 20,
+            blocks_under_25_free_mb = row.free_under_25_bytes >> 20,
             blocks_under_25_largest_free_mb = o.low_largest >> 20,
             free_in_ranges_under_512k_mb = o.free_under_512k >> 20,
             free_in_ranges_512k_to_2m_mb = o.free_512k_to_2m >> 20,
@@ -3228,6 +3336,66 @@ mod tests {
             }
             (given, refused)
         }
+    }
+
+    #[test]
+    fn snapshot_separates_free_pieces_from_resident_and_partly_pinned_bytes() {
+        let mut k = kind_of(2);
+        take(&mut k, PAGE);
+        k.idle_runs(GIVE_PIECE, 0);
+        let (id, at, len) = k.idle_runs(GIVE_PIECE, 0)[0];
+        k.give(id, at, len, |_, _, _| true);
+
+        let (row, _) = k.summary(7, "pages", BLOCK, false).unwrap();
+        assert_eq!((row.blocks, row.empty_blocks, row.allocations), (2, 1, 1));
+        assert_eq!((row.capacity_bytes, row.used_bytes), (2 * BLOCK, PAGE));
+        assert_eq!((row.free_bytes, row.largest_free_bytes), (2 * BLOCK - PAGE, BLOCK));
+        assert_eq!(row.resident_free_bytes, 2 * BLOCK - PAGE - GIVE_PIECE);
+        assert_eq!((row.blocks_under_25, row.free_under_25_bytes), (1, BLOCK - PAGE));
+    }
+
+    #[test]
+    fn target_counts_include_attachment_uavs_once_and_exclude_plain_storage() {
+        use crate::vk::ffi::{
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT as COLOR, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT as DEPTH,
+            VK_IMAGE_USAGE_STORAGE_BIT as STORAGE,
+        };
+        let counts = TargetCounts::new();
+        for usage in [COLOR, DEPTH | STORAGE, STORAGE, COLOR | STORAGE] {
+            counts.record(usage);
+        }
+        assert_eq!(counts.color.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.depth.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn card_rebuild_finds_an_aligned_hole_after_many_near_misses() {
+        let mut k = Kind::default();
+        for n in 0..NEAR_MISSES as u64 {
+            k.add(Backing { memory: n + 1, base: 0, address: 0, window: 0 }, PAGE + GRANULE, false);
+            // Force the prefix into the new block, leaving every older hole intact.
+            k.fit(GRANULE, 2 * PAGE).unwrap();
+        }
+        let last = k.add(Backing { memory: 100, base: 0, address: 0, window: 0 }, PAGE, false);
+
+        assert_eq!(k.fit_card(PAGE, PAGE), Some((last, 0)));
+        assert_eq!(k.fit_card(PAGE, PAGE), None, "the remaining holes are misaligned");
+    }
+
+    #[test]
+    fn only_an_empty_matching_whole_block_can_be_reused_before_cleanup() {
+        let mut k = kind_of(1);
+        let id = k.take_whole(Backing { memory: 200, base: 0, address: 0, window: 0 }, BLOCK);
+        assert_eq!(k.reuse_whole(BLOCK), None);
+        k.put(id, 0, BLOCK);
+        assert_eq!(k.reuse_whole(BLOCK - PAGE), None);
+
+        assert_eq!(k.reuse_whole(BLOCK), Some(id));
+        assert_eq!((k.capacity, k.used, k.allocations), (2 * BLOCK, BLOCK, 1));
+        assert_eq!(k.surplus(0, true).len(), 1, "only the empty pooled block can go");
+        k.put(id, 0, BLOCK);
+        assert_eq!(k.surplus(0, true)[0].memory, 200);
+        assert_eq!(k.reuse_whole(BLOCK), None);
     }
 
     #[test]

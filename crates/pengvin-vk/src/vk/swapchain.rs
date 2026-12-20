@@ -478,6 +478,7 @@ struct Active {
     acquirable: usize,
     chain: Chain,
     composer: Composer,
+    neural: Option<super::dlssnr::Session>,
     /// The swapchain's paced presents ran on `ctx.framegen_present_queue()`.
     dedicated_present: bool,
 }
@@ -487,6 +488,7 @@ pub struct SwapchainPresenter {
     /// Dropped after `Drop::drop` has destroyed the swapchain made of it.
     surface: Surface,
     active: Option<Active>,
+    neural_build: super::dlssnr::Build,
     format: VkSurfaceFormatKHR,
     composite_alpha: VkFlags,
     extent: VkExtent2D,
@@ -566,6 +568,7 @@ impl SwapchainPresenter {
             ctx,
             surface,
             active: None,
+            neural_build: Default::default(),
             format: VkSurfaceFormatKHR::default(),
             composite_alpha: 0,
             extent: VkExtent2D {
@@ -816,6 +819,9 @@ impl SwapchainPresenter {
             super::dlssg::give_up("the surface's images cannot be copied from (no VK_IMAGE_USAGE_TRANSFER_SRC_BIT)");
         }
         self.drop_dlssg_given_up()?;
+        let mut neural = super::dlssnr::Session::for_surface(
+            self.ctx, stands || self.dlssg.is_some(), chosen_format, caps.supportedUsageFlags, extent,
+        );
         let dlssg_extra = self.dlssg.as_ref().map_or(0, super::dlssg::Generator::extra_swapchain_images);
         let mut image_count = (caps.minImageCount + 1 + dlssg_extra).max(FRAMES_IN_FLIGHT as u32);
         if caps.maxImageCount > 0 {
@@ -863,7 +869,7 @@ impl SwapchainPresenter {
             imageArrayLayers: 1,
             imageUsage: VK_IMAGE_USAGE_TRANSFER_DST_BIT
                 | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-                | if self.dlssg.is_some() { VK_IMAGE_USAGE_TRANSFER_SRC_BIT } else { 0 },
+                | if self.dlssg.is_some() || neural.is_some() { VK_IMAGE_USAGE_TRANSFER_SRC_BIT } else { 0 },
             imageSharingMode: if concurrent_families.is_some() {
                 VK_SHARING_MODE_CONCURRENT
             } else {
@@ -887,6 +893,15 @@ impl SwapchainPresenter {
 
         let timing_surface = self.timing_surface();
         let pace_amd = self.surface.wayland && present_mode == VK_PRESENT_MODE_MAILBOX_KHR && timing_surface.is_ok();
+        if let Some(active) = &mut self.active
+            && let Some(next) = &neural
+            && let Some(mut previous) = active.neural.take_if(|old| old.compatible(next))
+        {
+            previous.pause();
+            neural = Some(previous);
+        } else {
+            self.neural_build.retire();
+        }
         let _retiring = super::shown::retiring();
         self.needs_recreate = true;
         let (old, composer) = match self.active.take() {
@@ -931,7 +946,7 @@ impl SwapchainPresenter {
             }
         }
         self.set_hdr_metadata(&chain);
-        self.active = Some(Active { images, acquirable, chain, composer, dedicated_present: dedicated });
+        self.active = Some(Active { images, acquirable, chain, composer, neural, dedicated_present: dedicated });
         self.format = chosen_format;
         self.composite_alpha = composite_alpha;
         self.extent = extent;
@@ -1139,6 +1154,7 @@ impl SwapchainPresenter {
         attempt: &mut Option<PresentAttempt>,
         retired: &mut Vec<Arc<NativeImage>>,
     ) -> Result<bool, VkError> {
+        let mut observation = crate::frame::Observation(None);
         if planes.is_empty() || pengvin_win32::psm::ending() {
             return Ok(false);
         }
@@ -1192,9 +1208,14 @@ impl SwapchainPresenter {
         let active = self.active.as_ref().expect("created before acquisition");
         let allow_dlssg = active.chain.amd.is_none() && matches!(layer, crate::hud::BenchmarkLayer::None);
         let mut generation = None;
+        let mut planned_frames = 0usize;
         if let Some(dlssg) = self.dlssg.as_mut() {
             if allow_dlssg {
-                if dlssg.reserve(active.acquirable) {
+                let hud_prepared = planes
+                    .get(1)
+                    .and_then(|p| super::compose::floating::prepared_count(title_frame, p.image));
+                planned_frames = dlssg.fittable_frames(active.chain.raw, active.acquirable, hud_prepared);
+                if dlssg.reserve_for(active.acquirable, planned_frames) {
                     self.needs_recreate = true;
                 }
                 dlssg.take_pacing_error()?;
@@ -1230,8 +1251,8 @@ impl SwapchainPresenter {
         let active = self.active.as_ref().expect("acquired swapchain");
         let to_acquire = match (&generation, &self.dlssg) {
             (Some(g), Some(dlssg)) if !g.values.reset => {
-                let frames = dlssg.frames().min(active.acquirable);
-                if frames < dlssg.frames() {
+                let frames = planned_frames.min(active.acquirable);
+                if active.acquirable < dlssg.requested_frames() {
                     static TOLD: std::sync::Once = std::sync::Once::new();
                     TOLD.call_once(|| {
                         tracing::warn!(images = active.images.len(), acquirable = active.acquirable, generated = frames,
@@ -1300,6 +1321,20 @@ impl SwapchainPresenter {
             planes
         };
         let hdr_composition = hdr10.then(|| composer.prepare_hdr10(planes, self.extent)).transpose()?;
+        // Also discard completed builds on surfaces where neural rendering is unavailable.
+        let available = self.neural_build.reap();
+        let neural = active.neural.as_mut().and_then(|session| {
+            let split = (available && generation.is_none() && chain.amd.is_none() && super::dlssnr::enabled())
+                .then(|| composer.split(planes, self.extent, sdr_output)).flatten();
+            if let Some(split) = split
+                && session.ready(&mut self.neural_build, self.ctx)
+            {
+                Some((session, split))
+            } else {
+                session.pause();
+                None
+            }
+        });
         let amd_over = chain.amd.as_ref().is_some_and(|fg| fg.shows_over());
         let over = (amd_over || generation.is_some()).then_some(composer).and_then(|composer| {
             let mut over = composer.split(planes, self.extent, sdr_output)?;
@@ -1386,6 +1421,10 @@ impl SwapchainPresenter {
                 } else {
                     composer.record_layer(cmd, self.extent, over, overlays, 0.0)
                 }
+            } else if let Some((session, split)) = neural {
+                composer.record_scene(cmd, planes, picture.image, image.view, picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                session.record(cmd, picture.image, title_frame);
+                composer.record_over_scene(cmd, (picture.image, image.view), picture.extent, &split, overlays)
             } else {
                 composer.record_with_overlays(
                     cmd, planes, (picture.image, image.view, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
@@ -1416,6 +1455,9 @@ impl SwapchainPresenter {
                 });
                 let made = dlssg.record(cmd, slot, generation, scene_copy, &targets,
                     combine.as_ref().map(|draw| draw as &dyn Fn(usize, VkImageView, f32)));
+                if let Some(cap) = &mut dlssg.capture {
+                    cap.composed(slot, cmd, self.format.format, &targets, picture.image, made);
+                }
                 recorded = Some((ready, values, made));
             }
             if let Some(draw) = drawn.get() {
@@ -1438,7 +1480,10 @@ impl SwapchainPresenter {
             }
         }
         crate::vk::probe::ending(cmd);
-        let discard = |generator: &mut Option<super::dlssg::Generator>| {
+        let mut discard = |generator: &mut Option<super::dlssg::Generator>| {
+            if let Some(session) = &mut active.neural {
+                session.pause();
+            }
             if recorded.is_some() && let Some(dlssg) = generator {
                 dlssg.discard_recording(slot);
             }
@@ -1581,6 +1626,8 @@ impl SwapchainPresenter {
             _ => false,
         };
         drop(guard);
+        observation.0 = Some(pres_res);
+        drop(observation);
         if let Some(attempt) = attempt.take() {
             let present_id = attempt.id();
             if chain.amd.is_some() {

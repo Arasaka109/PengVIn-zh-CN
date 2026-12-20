@@ -133,6 +133,7 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "dev.linear_readback", now: Now::Switch("experiments.linear_readback") },
     Retired { key: "dev.recording_threads", now: Now::Moved("experiments.recording_threads") },
     Retired { key: "dev.recording_async_compute", now: Now::Moved("experiments.recording_async_compute") },
+    Retired { key: "run.rdna1_adaptive_stock", now: Now::Moved("run.adaptive_stock") },
     Retired { key: "dev.kept_mb", now: Now::Moved("experiments.kept_mb") },
     Retired { key: "dev.fsr_sharpness", now: Now::Moved("display.fsr_sharpness") },
     Retired { key: "dev.nv05", now: Now::Always(Lit::Bool(true)) },

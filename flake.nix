@@ -75,6 +75,7 @@
       # What `pengvin setup` and `pengvin run` start by name.
       runtimeTools = with pkgs; [
         experimentRust
+        _7zz
         bash
         binutils
         bison
@@ -88,10 +89,12 @@
         glslang
         gnumake
         gnutar
+        gzip
         ninja
         patch
         pkg-config
         systemd
+        unzip
         wayland-scanner
       ];
 

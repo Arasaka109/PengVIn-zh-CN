@@ -274,8 +274,8 @@ fn memory(device: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
-    const INTEL: u32 = 0x8086;
-    const NVIDIA: u32 = 0x10de;
+    use pengvin_core::gpu::{INTEL, NVIDIA};
+
     const GIB: u64 = 1 << 30;
 
     /// One PCI function in a fake `/sys/devices` tree: its address, and its link's lanes now and at most.

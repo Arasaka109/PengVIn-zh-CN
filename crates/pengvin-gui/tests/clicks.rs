@@ -8,8 +8,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pengvin_gui::slint::platform::{Key, PointerEventButton, WindowEvent};
-use pengvin_gui::slint::{ComponentHandle, LogicalPosition, ModelRc, StyledText, VecModel};
-use pengvin_gui::{App, AppWindow, BlockKind, Ink, ModEntry, Mods, Offscreen, Page, ReadmeBlock};
+use pengvin_gui::slint::{ComponentHandle, Image, LogicalPosition, ModelRc, Rgba8Pixel, SharedPixelBuffer, StyledText, VecModel};
+use pengvin_gui::{App, AppWindow, BlockKind, Ink, KeroseneSettings, ModEntry, Mods, Offscreen, Page, ReadmeBlock};
 
 fn click(ui: &AppWindow, x: f32, y: f32) {
     let position = LogicalPosition::new(x, y);
@@ -271,6 +271,48 @@ fn each_link_under_the_mods_list_stays_inside_the_list() {
                 let (left, _, span, _) = *common::button_rects(&ui, link).first().unwrap_or_else(|| panic!("{link}: not shown"));
                 assert!(left + span <= x + width + 0.5, "{wide}x{high}, own folder {own}: {link} ends at {} past the list's edge at {}", left + span, x + width);
             }
+        }
+    }
+}
+
+#[test]
+fn the_byline_of_a_mod_with_a_banner_stands_under_the_banner() {
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Ink>().set_motion(false);
+    ui.invoke_skip_intro();
+    ui.global::<App>().set_page(Page::Mods);
+    let mods = ui.global::<Mods>();
+    mods.set_folder("/home/player/mods".into());
+    // As wide for its height as Kerosene's own banner.
+    let banner = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(1280, 337));
+    let byline = "Its author / 1.0";
+    ui.show().expect("show");
+    // The window's smallest size, its usual one, and a large one: the banner grows with the page.
+    for (wide, high) in [(1100, 700), (1280, 800), (1920, 1080)] {
+        surface.resize(wide, high);
+        // Over a README the banner is lower.
+        for readme in ["", "/home/player/mods/Kerosene/README.md"] {
+            let entry = ModEntry {
+                file: "Kerosene.so".into(),
+                title: "Kerosene".into(),
+                byline: byline.into(),
+                readme: readme.into(),
+                kerosene: true,
+                settings: KeroseneSettings { banner: banner.clone(), ..Default::default() },
+                ..Default::default()
+            };
+            mods.set_chosen(entry.clone());
+            mods.set_items(ModelRc::new(VecModel::from(vec![entry])));
+            surface.frame();
+            let case = format!("{wide}x{high}, README {}", !readme.is_empty());
+            // The list names the mod too, in a line of text; the banner is the tallest.
+            let (_, top, _, height) = common::text_rects(&ui, "Kerosene")
+                .into_iter()
+                .max_by(|a, b| a.3.total_cmp(&b.3))
+                .unwrap_or_else(|| panic!("{case}: no banner"));
+            let (_, under, _, _) = *common::text_rects(&ui, byline).first().unwrap_or_else(|| panic!("{case}: no byline"));
+            assert!(under >= top + height - 0.5, "{case}: the byline starts at {under}, over the banner that ends at {}", top + height);
         }
     }
 }

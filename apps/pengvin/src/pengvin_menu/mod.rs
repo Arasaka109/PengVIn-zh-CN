@@ -1,6 +1,7 @@
 #![allow(unsafe_code)]
 
 pub mod config;
+pub(crate) mod console;
 pub mod display;
 pub mod engine;
 pub mod gameplay_fov;
@@ -190,7 +191,7 @@ pub fn resolve_output(data_dir: &Path, fsr_files: bool, shared: bool, scaling: r
 pub fn install_graphics(image_base: usize) {
     // Without the page, config.toml's values still reach the title's settings.
     config::seed();
-    if config::small_objects_scale() != 1.0 || config::title_gi_off() || config::overrides() != 0 {
+    if crate::run::console::enabled() || config::small_objects_scale() != 1.0 || config::title_gi_off() || config::overrides() != 0 {
         engine::install(image_base);
         engine::mark_engine_dirty(config::overrides());
     }

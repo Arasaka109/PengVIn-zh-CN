@@ -360,7 +360,7 @@ pub fn warning(key: &str, value: Option<&toml::Value>) -> Option<&'static str> {
     }
 }
 
-fn offered(entry: &Entry) -> Vec<toml::Value> {
+pub(crate) fn offered(entry: &Entry) -> Vec<toml::Value> {
     let key = entry.key.as_str();
     match &entry.shape {
         Shape::Choice { options, .. } => {

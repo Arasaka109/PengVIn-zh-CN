@@ -14,6 +14,7 @@ pub mod compute;
 pub mod context;
 pub mod descriptors;
 pub mod dlssg;
+pub mod dlssnr;
 pub mod feed;
 pub mod ffi;
 pub mod frame_pacer;
@@ -29,6 +30,8 @@ mod layout;
 pub mod memory;
 pub mod ngx;
 pub mod probe;
+#[cfg(feature = "frame-work")]
+pub mod recorded;
 pub mod provider;
 mod sparse_image;
 pub mod retile;

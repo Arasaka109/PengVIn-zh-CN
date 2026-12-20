@@ -149,9 +149,11 @@ fn card_room(hosts: &HostTextures) -> Option<Room> {
     let blocks = hosts.heap().stats();
     let unused = blocks.block_bytes.saturating_sub(blocks.used_bytes);
     let spilled = blocks.spilled_block_bytes.saturating_sub(blocks.spilled_used_bytes);
+    let growth = room.optional(physical);
     Some(Room {
+        growth,
         card: room.reclaim(physical).saturating_sub(unused),
-        spilled: if room.optional(physical) >= crate::vk::texture_heap::BLOCK {
+        spilled: if growth >= crate::vk::texture_heap::BLOCK {
             u64::MAX
         } else {
             physical.gtt_deficit().saturating_sub(spilled)

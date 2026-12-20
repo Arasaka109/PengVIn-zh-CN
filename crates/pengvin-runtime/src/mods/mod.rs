@@ -5,6 +5,7 @@
 
 pub mod audio;
 mod actions;
+mod commands;
 mod compat;
 use pengvin_core::callback as callbacks;
 mod config;
@@ -413,6 +414,10 @@ impl Session {
     fn shutdown(&self, loaded: &[Loaded]) {
         self.services.stop_upscale(&self.legacy);
         for m in loaded.iter().rev() {
+            // Stop console callbacks before the mod can free their state.
+            for command in &m.commands {
+                command.close();
+            }
             m.ctx.close(self, Some(&m.callbacks));
         }
         self.fibers.shutdown();
@@ -430,6 +435,7 @@ struct ModContext {
     identity: LoadedMod,
     data_dir: String,
     mod_dir: String,
+    commands: commands::Pending,
     draw2d: draw2d::Client,
     input: input::Client,
     audio: audio::Client,
@@ -602,6 +608,7 @@ impl ModContext {
                 ctx: usize::from(self.network),
                 run: programs::run,
             },
+            register_command: Some(commands::register),
         }
     }
 
@@ -1452,7 +1459,8 @@ impl Entry {
 
 struct Loaded {
     callbacks: ModCallbacks,
-    // Dropped first: its reload worker calls into the mod, which logs through `_host_api`.
+    // Both may call back into the mod and must drop before its host API.
+    commands: Vec<commands::Command>,
     _compat: Option<compat::CompatHandle>,
     _host_api: PinnedHostApi,
     ctx: Box<ModContext>,
@@ -1596,6 +1604,7 @@ impl<'a> InitEnv<'a> {
             },
             data_dir,
             mod_dir: mod_dir.to_string_lossy().into_owned(),
+            commands: Mutex::new(Some(Vec::new())),
             draw2d,
             input: self.session.input_state.client(owner_id),
             audio: audio::Client::new(calls.clone(), self.session.services.audio_host()),
@@ -1621,6 +1630,7 @@ impl<'a> InitEnv<'a> {
         let mut loaded = Loaded {
             callbacks: ModCallbacks::default(),
             _compat: None,
+            commands: Vec::new(),
             _host_api: host_api,
             ctx,
             keys_down: KeysDown::default(),
@@ -1631,11 +1641,15 @@ impl<'a> InitEnv<'a> {
                 .ok_or_else(|| "mod refused initialization".to_owned()),
             Entry::Legacy(legacy) => unsafe { compat::init_compat(mod_dir, legacy, &mut loaded) },
         };
+        // Entry is over: the mod registers no more commands, and a refused mod's are released.
+        let commands = loaded.ctx.commands.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         if let Err(reason) = result {
+            drop(commands);
             loaded.ctx.close(&self.session, None);
             let _resident_api = ManuallyDrop::new(loaded);
             return Err(reason);
         }
+        loaded.commands = commands;
         loaded.ctx.calls.publish();
         Ok(loaded)
     }
@@ -2187,7 +2201,14 @@ pub unsafe fn load(
             Ok(())
         },
     )?;
-    let _ = MODS.set(runtime);
+    ensure!(MODS.set(runtime).is_ok(), "native mods already loaded");
+    // Only the process-resident runtime publishes commands. Offline runs remain isolated.
+    let runtime = MODS.get().unwrap();
+    for module in &runtime.loaded {
+        for command in &module.commands {
+            command.publish(runtime);
+        }
+    }
     Ok(())
 }
 

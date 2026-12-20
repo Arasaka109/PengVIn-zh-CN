@@ -1,14 +1,19 @@
 use crate::vk::ffi::{DrawCommands, VkCommandBuffer, VK_STENCIL_FACE_BACK_BIT, VK_STENCIL_FACE_FRONT_BIT};
+use pengvin_probe::Mutex;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Face {
     pub ops: [u32; 4],
     pub read: u32,
     pub write: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Blend {
     pub count: usize,
     pub enabled: [u32; 8],
@@ -17,19 +22,27 @@ pub(super) struct Blend {
 }
 
 impl Blend {
-    fn changed(&self, was: Option<&Self>) -> Option<Range<usize>> {
-        let mut changed = (0..self.count).filter(|&i| {
-            was.is_none_or(|old| i >= old.count
-                || self.enabled[i] != old.enabled[i]
-                || self.equations[i] != old.equations[i]
-                || self.masks[i] != old.masks[i])
-        });
+    fn span(&self, was: Option<&Self>, pred: impl Fn(&Self, usize) -> bool) -> Option<Range<usize>> {
+        let mut changed = (0..self.count).filter(|&i| was.is_none_or(|old| i >= old.count || pred(old, i)));
         let first = changed.next()?;
         Some(first..changed.next_back().unwrap_or(first) + 1)
     }
+
+    fn enabled_changed(&self, was: Option<&Self>) -> Option<Range<usize>> {
+        self.span(was, |old, i| self.enabled[i] != old.enabled[i])
+    }
+
+    fn equations_changed(&self, was: Option<&Self>) -> Option<Range<usize>> {
+        self.span(was, |old, i| self.equations[i] != old.equations[i])
+    }
+
+    fn masks_changed(&self, was: Option<&Self>) -> Option<Range<usize>> {
+        self.span(was, |old, i| self.masks[i] != old.masks[i])
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DrawState {
     pub depth_test: u32,
     pub depth_write: u32,
@@ -98,10 +111,16 @@ impl DrawState {
             if was.is_none_or(|s| s.samples != self.samples || s.sample_mask != self.sample_mask) {
                 (fns.cmd_set_sample_mask)(cmd, self.samples, &self.sample_mask);
             }
-            if let Some(span) = self.blend.changed(was.map(|s| &s.blend)) {
+            if let Some(span) = self.blend.enabled_changed(was.map(|s| &s.blend)) {
                 let (i, n) = (span.start, span.len() as u32);
                 (fns.cmd_set_color_blend_enable)(cmd, i as u32, n, self.blend.enabled[i..].as_ptr());
+            }
+            if let Some(span) = self.blend.equations_changed(was.map(|s| &s.blend)) {
+                let (i, n) = (span.start, span.len() as u32);
                 (fns.cmd_set_color_blend_equation)(cmd, i as u32, n, self.blend.equations[i..].as_ptr());
+            }
+            if let Some(span) = self.blend.masks_changed(was.map(|s| &s.blend)) {
+                let (i, n) = (span.start, span.len() as u32);
                 (fns.cmd_set_color_write_mask)(cmd, i as u32, n, self.blend.masks[i..].as_ptr());
             }
             set!(samples, fns.cmd_set_rasterization_samples);
@@ -113,6 +132,19 @@ impl DrawState {
         }
         *applied = Some(*self);
     }
+}
+
+/// Assigns a canonical non-zero ID per distinct [`DrawState`] so command lists can skip redundant
+/// state comparisons in one integer check when consecutive pipelines share the same raster/blend state.
+pub(super) fn intern(state: &DrawState) -> u32 {
+    static INTERNED: OnceLock<Mutex<HashMap<DrawState, u32>>> = OnceLock::new();
+    let mut map = INTERNED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&id) = map.get(state) {
+        return id;
+    }
+    let id = (map.len() as u32).saturating_add(1);
+    map.insert(*state, id);
+    id
 }
 
 /// Sets the state a pipeline holds that is one value for every draw of this port; once after each reset of a command buffer's state is enough.
@@ -127,28 +159,63 @@ pub(super) fn set_fixed_state(fns: &DrawCommands, cmd: VkCommandBuffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::Blend;
+    use super::{Blend, DrawState, Face, intern};
 
     #[test]
-    fn attachments_are_set_from_the_first_to_the_last_that_differs() {
+    fn attachments_are_set_independently_from_first_to_last_changed() {
         let was = Blend { count: 5, ..Blend::default() };
         let mut draw = was;
         draw.enabled[1] = 1;
         draw.masks[3] = 15;
-        assert_eq!(draw.changed(Some(&was)), Some(1..4));
+        assert_eq!(draw.enabled_changed(Some(&was)), Some(1..2));
+        assert_eq!(draw.equations_changed(Some(&was)), None);
+        assert_eq!(draw.masks_changed(Some(&was)), Some(3..4));
         draw.enabled[1] = 0;
-        assert_eq!(draw.changed(Some(&was)), Some(3..4));
+        assert_eq!(draw.enabled_changed(Some(&was)), None);
         draw.equations[4][5] = 2;
-        assert_eq!(draw.changed(Some(&was)), Some(3..5));
+        assert_eq!(draw.equations_changed(Some(&was)), Some(4..5));
+        assert_eq!(draw.masks_changed(Some(&was)), Some(3..4));
     }
 
     #[test]
     fn attachments_a_state_between_did_not_have_are_set_again() {
         let three = Blend { count: 3, ..Blend::default() };
         let one = Blend { count: 1, ..three };
-        assert_eq!(Blend::default().changed(None), None);
-        assert_eq!(three.changed(None), Some(0..3));
-        assert_eq!(one.changed(Some(&three)), None);
-        assert_eq!(three.changed(Some(&one)), Some(1..3));
+        assert_eq!(Blend::default().enabled_changed(None), None);
+        assert_eq!(three.enabled_changed(None), Some(0..3));
+        assert_eq!(three.equations_changed(None), Some(0..3));
+        assert_eq!(three.masks_changed(None), Some(0..3));
+        assert_eq!(one.enabled_changed(Some(&three)), None);
+        assert_eq!(three.enabled_changed(Some(&one)), Some(1..3));
+        assert_eq!(three.equations_changed(Some(&one)), Some(1..3));
+        assert_eq!(three.masks_changed(Some(&one)), Some(1..3));
+    }
+
+    #[test]
+    fn intern_returns_same_nonzero_id_for_equal_states_and_distinct_for_different() {
+        let base = DrawState {
+            depth_test: 1,
+            depth_write: 1,
+            depth_compare_op: 4,
+            stencil_test: 0,
+            stencil: [Face::default(); 2],
+            depth_bias: 0,
+            polygon_mode: 0,
+            depth_clamp: 0,
+            conservative: 0,
+            alpha_to_coverage: 0,
+            logic_op_enable: 0,
+            logic_op: 0,
+            samples: 1,
+            sample_mask: 1,
+            blend: Blend::default(),
+        };
+        let other = DrawState { depth_write: 0, ..base };
+        let id_a = intern(&base);
+        let id_b = intern(&base);
+        let id_c = intern(&other);
+        assert_ne!(id_a, 0);
+        assert_eq!(id_a, id_b);
+        assert_ne!(id_a, id_c);
     }
 }

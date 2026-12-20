@@ -1,6 +1,7 @@
 // One benchmark export: the in-game figures, the measured frame times as a graph, system and settings.
 import { Ink, Action, ActionKind, Card, MonoText, PageTitle, SectionTitle, BodyText, Caption, TextLink, TextField } from "kit.slint";
-import { ScrollView } from "kit.slint";
+import { Replay, ReplayPanel } from "replay.slint";
+import { Segmented, ScrollView } from "kit.slint";
 
 export struct RunStat { label: string, value: string, hero: bool }
 export struct RunScene { name: string, time: string, median: string, low: string, peak: string, stalls: string }
@@ -141,6 +142,8 @@ export component BenchmarkDetailsPage inherits Rectangle {
     in property <[RunStat]> fps;
     in property <[RunScene]> scenes;
     in property <[RunFact]> frames;
+    in property <[RunFact]> work;
+    in property <bool> free;
     in property <[FrameBand]> bands;
     in property <string> graph-note;
     in property <string> graph-max;
@@ -151,7 +154,6 @@ export component BenchmarkDetailsPage inherits Rectangle {
     callback export();
     callback rename(string);
     callback open-folder();
-    changed name => { if !name-field.dirty { name-field.text = root.name; } }
 
     ScrollView {
         content-width: self.visible-width;
@@ -169,17 +171,25 @@ export component BenchmarkDetailsPage inherits Rectangle {
                         spacing: Ink.space-1; alignment: center; horizontal-stretch: 1;
                         HorizontalLayout {
                             spacing: Ink.space-3; alignment: start;
-                            PageTitle { text: root.scenes.length > 0 ? "Rush hour" : "Benchmark run"; }
+                            PageTitle { text: root.id == "" && Replay.available ? "Frame replay" : root.scenes.length > 0 ? "Rush hour" : "Benchmark run"; vertical-alignment: center; }
+                            if Replay.available && root.id != "": Segmented {
+                                width: 278px; label: "Run details"; model: ["Performance", "Frame replay"]; current: Replay.shown ? 1 : 0;
+                                picked(index) => { Replay.shown = index == 1; }
+                            }
                         }
                     }
-                    VerticalLayout { alignment: center; Action { label: "Export JSON"; icon: "download"; enabled: root.id != ""; activate => { root.export(); } } }
+                    if Replay.shown: Action { label: "Compare…"; enabled: Replay.ready; activate => { Replay.compare(); } }
+                    if Replay.shown: Action { label: "Save results"; icon: "download"; enabled: Replay.ready; activate => { Replay.save(); } }
+                    if !Replay.shown: VerticalLayout { alignment: center; Action { label: "Export JSON"; icon: "download"; enabled: root.id != ""; activate => { root.export(); } } }
                     VerticalLayout { alignment: center; Action { label: "Open folder"; icon: "folder"; activate => { root.open-folder(); } } }
                 }
-                HorizontalLayout {
+                if !Replay.shown: HorizontalLayout {
                     spacing: Ink.space-4; alignment: start;
                     name-field := TextField {
                         width: 360px; label: "Run name"; placeholder: "Name this run"; enabled: root.id != "";
                         text: root.name;
+                        property <string> saved: root.name;
+                        changed saved => { if !self.dirty { self.text = self.saved; } }
                         // What was kept comes back into the field: the name as the list shows it, or the old one.
                         committed(text) => { root.rename(text); self.text = root.name; }
                     }
@@ -191,17 +201,18 @@ export component BenchmarkDetailsPage inherits Rectangle {
                 }
             }
 
-            if root.error != "": Card { VerticalLayout {
+            if Replay.shown: ReplayPanel { enabled: root.free; }
+            if !Replay.shown && root.error != "": Card { VerticalLayout {
                 padding: Ink.space-5; spacing: Ink.space-2; alignment: start;
                 SectionTitle { text: "Couldn't open report"; color: Ink.warn-text; }
                 BodyText { text: root.error; }
             } }
 
-            if root.error == "" && root.id == "": Card { height: 120px;
+            if !Replay.shown && root.error == "" && root.id == "": Card { height: 120px;
                 VerticalLayout { alignment: center; Caption { text: "No run selected"; horizontal-alignment: center; } }
             }
 
-            if root.error == "" && root.id != "": VerticalLayout {
+            if !Replay.shown && root.error == "" && root.id != "": VerticalLayout {
                 spacing: Ink.space-5;
                 if root.fps.length > 0: HorizontalLayout { spacing: Ink.space-3;
                     for stat in root.fps: StatTile { stat: stat; horizontal-stretch: 1; }
@@ -214,6 +225,7 @@ export component BenchmarkDetailsPage inherits Rectangle {
                     padding: Ink.space-5; spacing: Ink.space-4;
                     SceneTable { label: "Scene"; scenes: root.scenes; }
                 } }
+                if root.work.length > 0: FactsCard { title: "Measured work"; facts: root.work; }
                 if root.system.length > 0 || root.settings.length > 0: HorizontalLayout { spacing: Ink.space-5;
                     if root.system.length > 0: FactsCard { title: "System"; facts: root.system; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
                     if root.settings.length > 0: FactsCard { title: "Settings"; facts: root.settings; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }

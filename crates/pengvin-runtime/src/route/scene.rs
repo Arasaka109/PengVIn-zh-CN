@@ -27,6 +27,7 @@ pub(crate) enum Step {
     Shot(String),
     Freeze(bool),
     Empty(bool),
+    Population(bool),
     HidePlayer(bool),
 }
 
@@ -86,12 +87,17 @@ fn step(words: &[&str]) -> Result<Step, String> {
             ["show"] => Ok(Step::HidePlayer(false)),
             _ => Err("`player` takes hide or show".into()),
         },
+        "population" => match rest {
+            ["on"] => Ok(Step::Population(true)),
+            ["off"] => Ok(Step::Population(false)),
+            _ => Err("`population` takes on or off".into()),
+        },
         "empty" => match rest {
             [] | ["on"] => Ok(Step::Empty(true)),
             ["off"] => Ok(Step::Empty(false)),
             _ => Err("`empty` takes nothing, on or off".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, shot, freeze, empty or player")),
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, shot, freeze, empty, population or player")),
     }
 }
 
@@ -374,6 +380,10 @@ impl Scene {
                         Step::HidePlayer(on) => {
                             self.hold.set_hidden(on);
                             tracing::info!("script scene: player hidden {on}, {}", stamp(frame));
+                        }
+                        Step::Population(on) => {
+                            self.hold.set_population(on);
+                            tracing::info!("script scene: population {on}, {}", stamp(frame));
                         }
                         Step::Empty(on) => {
                             self.hold.set_empty(on);

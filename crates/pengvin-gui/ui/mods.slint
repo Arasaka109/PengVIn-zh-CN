@@ -358,21 +358,21 @@ component Hero inherits Rectangle {
     Rectangle { background: @linear-gradient(90deg, #1e1125 0%, #29112c99 52%, #380d2411 85%); }
     // Kerosene's banner, also before it is built.
     property <image> banner: Mods.chosen.kerosene ? Mods.chosen.settings.banner : Mods.chosen.wordmark ? Mods.chosen.icon : @image-url("");
-    if root.banner.width > 0: Image {
-        x: 28px; y: (parent.height - self.height - 27px) / 2;
-        // No taller over a mod without a README than over one with it.
-        width: min(parent.width * 0.5, min(parent.height - 44px, 88px) * root.banner.width / root.banner.height);
-        height: self.width * root.banner.height / root.banner.width;
-        source: root.banner; image-fit: contain;
-        accessible-role: text; accessible-label: Mods.chosen.title;
-    }
-    // The name over its byline, as one block in the middle of the banner at any height.
+    // How tall the banner is: no taller over a mod without a README than over one with it, nor wider than half the space.
+    property <length> mark: min(min(root.height - 44px, 88px), root.width * 0.5 * root.banner.height / max(1, root.banner.width));
+    // The name, or its banner, over its byline, as one block in the middle at any height.
     VerticalLayout {
         x: 32px; width: parent.width - 64px; alignment: center; spacing: 4px;
         if root.banner.width == 0: Text {
             text: Mods.chosen.title; font-size: root.height < 110px ? 26px : 32px; color: #fff5fb; font-weight: Ink.bold; overflow: elide;
         }
-        if root.banner.width > 0: Rectangle { height: min(root.height - 44px, 88px) * 0.5; }
+        if root.banner.width > 0: Rectangle { height: root.mark;
+            Image {
+                x: -4px; height: parent.height; width: self.height * root.banner.width / root.banner.height;
+                source: root.banner; image-fit: contain;
+                accessible-role: text; accessible-label: Mods.chosen.title;
+            }
+        }
         Text {
             overflow: elide;
             text: Mods.chosen.byline != "" ? Mods.chosen.byline : Mods.chosen.label;

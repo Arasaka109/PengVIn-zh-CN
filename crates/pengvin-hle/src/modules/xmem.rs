@@ -1077,6 +1077,20 @@ pub(crate) fn lift_thread() {
     }
 }
 
+/// Whether `n` pages from `base` show no physical page, so unmapping them changes nothing.
+/// False for a range that wraps the address space, which the slow path then refuses or handles.
+fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    // Look through whichever is smaller: the range's pages or the views.
+    if n <= physical.views.len() {
+        (0..n).all(|i| !physical.views.contains_key(&(base + i * PAGE)))
+    } else {
+        physical.views.keys().all(|&at| !(base..end).contains(&at))
+    }
+}
+
 pub(crate) extern "win64" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -1107,6 +1121,11 @@ pub(crate) extern "win64" fn XMemMapPhysicalPages(
             },
         }),
     );
+    // Unmapping a range that shows nothing: every op would be `Mode::Empty`,
+    // which `bind::apply` skips, so take no page claims and build no ops.
+    if pages.is_none() && empty_clear(&physical(), base, n) {
+        return address;
+    }
     let _claimed = claimed((0..n).map(|i| base + i * PAGE));
     let ops = match &pages {
         Some(numbers) => {
@@ -2191,5 +2210,28 @@ mod tests {
         assert!(!named_in_window(window.heaps.start, PAGE, PAGES_64K | MEM_COMMIT, &window), "a commit of 64 KiB pages");
         assert!(!named_in_window(window.heaps.end, PAGE, MEM_RESERVE, &window));
         assert!(!named_in_window(0, PAGE, MEM_RESERVE, &window), "no address named");
+    }
+
+    #[test]
+    fn empty_clear_sees_only_ranges_that_show_no_page() {
+        let section = Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            um: u32::MAX,
+            pages: 4,
+            home: Mutex::new(Home { window: 0, settled: true }),
+            store: std::sync::OnceLock::new(),
+        });
+        const AT: usize = 0x100_0000_0000;
+        let mut physical = Physical::default();
+        assert!(empty_clear(&physical, AT, 1));
+        assert!(empty_clear(&physical, AT, 1 << 20), "a long range over no views");
+        physical.put(AT + 2 * PAGE, Slice { section, index: 1 });
+        assert!(empty_clear(&physical, AT, 2), "pages before the view");
+        assert!(empty_clear(&physical, AT + 3 * PAGE, 2), "pages after the view");
+        assert!(!empty_clear(&physical, AT, 3), "the range ends on the view");
+        assert!(!empty_clear(&physical, AT + 2 * PAGE, 1));
+        assert!(!empty_clear(&physical, AT, 1 << 20), "a long range over the view");
+        assert!(!empty_clear(&physical, usize::MAX - PAGE + 1, 2), "a range that wraps");
+        assert!(!empty_clear(&physical, AT, usize::MAX), "a length that overflows");
     }
 }

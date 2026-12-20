@@ -1,9 +1,8 @@
 use super::StockPlan;
-use pengvin_shader::HostGfx;
 
 #[test]
 fn ready_pools_grow_independently_on_bursts_without_draining_live_blocks() {
-    let mut plan = StockPlan::new(Some(HostGfx::Gfx10_1), true);
+    let mut plan = StockPlan::new(true);
 
     for (name, available, target) in [
         ("empty at startup", [0, 0], [512, 64]),
@@ -20,17 +19,9 @@ fn ready_pools_grow_independently_on_bursts_without_draining_live_blocks() {
 }
 
 #[test]
-fn disabled_or_other_devices_always_refill_the_full_reserve() {
-    for (generation, enabled) in [
-        (Some(HostGfx::Gfx10_1), false),
-        (Some(HostGfx::Gfx10_3), true),
-        (Some(HostGfx::Gfx11), true),
-        (Some(HostGfx::Gfx12), true),
-        (None, true),
-    ] {
-        let mut plan = StockPlan::new(generation, enabled);
-        for available in [[0, 0], [1500, 256], [0, 0]] {
-            assert_eq!(plan.refill_target(available), [2048, 128], "{generation:?}");
-        }
+fn disabled_always_refills_the_full_reserve() {
+    let mut plan = StockPlan::new(false);
+    for available in [[0, 0], [1500, 256], [0, 0]] {
+        assert_eq!(plan.refill_target(available), [2048, 128]);
     }
 }

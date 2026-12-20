@@ -13,6 +13,11 @@ const DEPTH_CLIP: &str = "VK_EXT_depth_clip_enable with VK_EXT_shader_object";
 macro_rules! commands {
     (@ty $ty:ty, $provider:expr) => { $ty };
     (@ty $ty:ty) => { Option<$ty> };
+    (@set $value:expr, $provider:expr) => { $value };
+    (@set $value:expr) => { Some($value) };
+    (@get $dev:ident, $load:expr, cmd_push_constants) => { Some($dev.cmd_push_constants) };
+    (@get $dev:ident, $load:expr, cmd_draw) => { Some($dev.cmd_draw) };
+    (@get $dev:ident, $load:expr, cmd_dispatch) => { Some($dev.cmd_dispatch) };
     (@get $dev:ident, $load:expr, $cached:ident) => { $dev.$cached };
     (@get $dev:ident, $load:expr) => { $load };
     ($($field:ident: $ty:ty = $name:literal $(or $alt:literal)? $(from $cached:ident)? $(if $enabled:ident)? $(=> $provider:expr)?,)+) => {
@@ -21,6 +26,20 @@ macro_rules! commands {
         }
 
         impl DrawCommands {
+            #[cfg(feature = "frame-work")]
+            pub fn offline<const COLLECT: bool>() -> Self {
+                use crate::vk::recorded::{Count, Name};
+                Self {
+                    $($field: {
+                        struct Slot;
+                        impl Name for Slot {
+                            const NAME: &'static std::ffi::CStr = $name;
+                        }
+                        commands!(@set <$ty as Count>::offline::<Slot, COLLECT>() $(, $provider)?)
+                    },)+
+                }
+            }
+
             fn load(
                 dev: &VkDeviceFns,
                 device: VkDevice,
@@ -32,8 +51,11 @@ macro_rules! commands {
                     $($field: {
                         let found: Option<$ty> = commands!(@get dev, {
                             $(if !caps.$enabled { None } else)? {
-                                unsafe { load_device_fn(proc, device, $name) }
-                                    $(.or_else(|| unsafe { load_device_fn(proc, device, $alt) }))?
+                                let found = unsafe { load_device_fn(proc, device, $name) }
+                                    $(.or_else(|| unsafe { load_device_fn(proc, device, $alt) }))?;
+                                #[cfg(feature = "frame-work")]
+                                let found = crate::vk::recorded::observe!(found, $name, $ty);
+                                found
                             }
                         } $(, $cached)?);
                         found$(.ok_or_else(|| Refusal::NoEntry {
@@ -110,6 +132,9 @@ type CopyQueries = unsafe extern "system" fn(
 commands! {
     trim_command_pool: unsafe extern "system" fn(VkDevice, VkCommandPool, u32) = c"vkTrimCommandPool" or c"vkTrimCommandPoolKHR" => "Vulkan 1.1 or VK_KHR_maintenance1",
 
+    cmd_push_constants: PFN_vkCmdPushConstants = c"vkCmdPushConstants" from cmd_push_constants => "Vulkan 1.0",
+    cmd_draw: PFN_vkCmdDraw = c"vkCmdDraw" from cmd_draw => "Vulkan 1.0",
+    cmd_dispatch: PFN_vkCmdDispatch = c"vkCmdDispatch" from cmd_dispatch => "Vulkan 1.0",
     cmd_draw_indexed: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, i32, u32) = c"vkCmdDrawIndexed" => "Vulkan 1.0",
     cmd_draw_mesh_tasks_ext: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32) = c"vkCmdDrawMeshTasksEXT",
     cmd_buffer_scope: BufferScope = c"vkCmdBufferScopePENGVIN",

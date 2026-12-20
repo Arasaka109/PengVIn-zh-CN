@@ -1,5 +1,6 @@
 //! Status block: second word is the ticket of the last completed command, fourth its result; the title checks it one block later and treats a late command as an overrun.
-// shortcut: stereo and other transforms are not computed (short ones pass input through louder, the rest are silent), gains are ignored.
+// shortcut: stereo and other transforms are not computed (short ones pass input through louder, the rest are silent) and ignore gains;
+// a convolution ramps its block linearly from the command's first gain towards its second.
 #![allow(non_snake_case)]
 
 use pengvin_probe::Mutex;
@@ -35,6 +36,7 @@ struct DspJob {
     status: Arc<Status>,
     output: usize,
     samples: usize,
+    gains: [f32; 2],
     ticket: u32,
 }
 
@@ -45,7 +47,7 @@ impl DspJob {
         } else {
             Some(unsafe { std::slice::from_raw_parts_mut(self.output as *mut f32, self.samples) })
         };
-        self.convolver.process_scratch(output);
+        self.convolver.process_scratch(output, self.gains);
         let mut slot = self
             .stream
             .available
@@ -379,6 +381,7 @@ pub(crate) extern "win64" fn XDspSubmitCommand(
             status: Arc::clone(&stream_ref.status),
             output: command.output as usize,
             samples,
+            gains: command.gains,
             ticket: next,
         };
         if let Some(worker) = dsp_worker() {
@@ -399,7 +402,11 @@ pub(crate) extern "win64" fn XDspSubmitCommand(
             unsafe {
                 std::ptr::copy(command.input, command.output, samples);
                 for sample in std::slice::from_raw_parts_mut(command.output, samples) {
-                    *sample = (*sample * PASS_GAIN).clamp(-1.0, 1.0);
+                    *sample = if sample.is_finite() {
+                        (*sample * PASS_GAIN).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                 }
             }
         } else {
@@ -703,6 +710,54 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         assert!(err < 1e-2, "largest error {err}");
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn a_convolution_command_ramps_its_block_between_its_gains() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 30, 0x80, 1, &mut dsp),
+            S_OK
+        );
+        let block = 0x400;
+        let h: Vec<f32> = (0..block)
+            .map(|i| (i as f32 * 0.3).sin() * (-(i as f32) / 300.0).exp())
+            .collect();
+        let ir = convolve::stored(&h, block);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: block as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let mut impulse = vec![0f32; block];
+        impulse[0] = 1.0;
+        let mut output = vec![0f32; block];
+        let command = Command {
+            gains: [0.5, 1.5],
+            input: impulse.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        while unsafe { (*status).completed.load(Ordering::Acquire) } < ticket {
+            std::hint::spin_loop();
+        }
+        let err = output
+            .iter()
+            .zip(&h)
+            .enumerate()
+            .map(|(i, (a, b))| (a - b * (0.5 + i as f32 / block as f32)).abs())
+            .fold(0f32, f32::max);
+        assert!(err < 1e-2, "largest error {err}");
+        assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

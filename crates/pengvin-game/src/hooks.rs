@@ -84,6 +84,7 @@ pub struct Hooks {
     pub gate_store: Option<GateStore>,
     pub bvh: Option<Bvh>,
     pub vignette: Option<Vignette>,
+    pub aim_vignette: Option<AimVignette>,
     pub heat_haze: Option<Function>,
     pub world_markers: Option<Function>,
     pub frame_heartbeat: Option<Function>,
@@ -309,7 +310,7 @@ impl Hooks {
                 }
             )+};
         }
-        groups!(pieces, streamed, stream_pager, mips, gate_store, bvh, vignette);
+        groups!(pieces, streamed, stream_pager, mips, gate_store, bvh, vignette, aim_vignette);
         for (group, entry, site) in [
             ("index_lookup", "find", self.index_lookup),
             ("sphere_select", "select", self.sphere_select),

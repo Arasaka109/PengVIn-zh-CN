@@ -5,7 +5,7 @@ use super::hook::hook_vtable_slot;
 use super::shared;
 use pengvin_game::frame_rate::Interval;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const VT_SETTINGS_MGR_RVA: usize = 0x6194cc0;
 const SLOT_NEEDS_UPDATE: usize = 4; // +0x20
@@ -132,6 +132,12 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
             }
         });
 
+        let busy = || pengvin_game::hdr_calibration::holding()
+            || unsafe {
+                *((manager + OFF_PENDING_FLAG) as *const u8) != 0
+                    || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
+            };
+        crate::run::console::poll(|| !busy() && PENDING_APPLY.load(Ordering::Acquire) == 0);
         super::ultrawide::flush_upscaler();
 
         // Flush SettingsManager::set only once PengVIn Settings has closed (or at boot): avoids hitching while cycling AA
@@ -139,12 +145,7 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
         if PENDING_APPLY.load(Ordering::Acquire) != 0 && !super::page::is_active() {
             // A block held for the renderer's listeners is busy too: its flag drops for a moment inside each update,
             // and a set then would put the current block over the held profile.
-            let busy = pengvin_game::hdr_calibration::holding()
-                || unsafe {
-                    *((manager + OFF_PENDING_FLAG) as *const u8) != 0
-                        || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
-                };
-            if !busy {
+            if !busy() {
                 let fields = PENDING_APPLY.swap(0, Ordering::AcqRel);
                 apply_block_now(manager, fields, boot);
             }
@@ -237,8 +238,14 @@ fn apply_block_now(manager: usize, fields: u32, boot: &BootBlock) {
     }
 }
 
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+pub fn installed() -> bool {
+    INSTALLED.load(Ordering::Acquire)
+}
+
 pub fn install(base: usize) {
-    hook_vtable_slot(
+    let installed = hook_vtable_slot(
         "SettingsManager::needs_update",
         base + VT_SETTINGS_MGR_RVA,
         SLOT_NEEDS_UPDATE,
@@ -246,4 +253,5 @@ pub fn install(base: usize) {
         hk_needs_update as *const () as usize,
         &ORIG_NEEDS_UPDATE,
     );
+    INSTALLED.store(installed, Ordering::Release);
 }

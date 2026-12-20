@@ -22,6 +22,8 @@
 #include <sys/file.h>
 #include <iomanip>
 #include <sstream>
+#include <vector>
+#include <utility>
 
 namespace radio {
 namespace {
@@ -69,7 +71,7 @@ struct PipeWireAudio::Impl {
     pw_stream *capture{};
     sr_output output;
     spa_hook coreListener{}, registryListener{}, metadataListener{}, captureListener{};
-    bool started{}, failed{}, recovered{};
+    bool started{}, failed{}, recovered{}, graphChanged{true};
     uint32_t cookie{};
     struct JournalLock {
         int fd{-1};
@@ -83,6 +85,7 @@ struct PipeWireAudio::Impl {
         pw_node *proxy{};
         spa_hook listener{};
         pw_thread_loop *loop{};
+        Impl *owner{};
         std::map<std::string,std::string> props;
         std::optional<VolumeLimits> limits;
         ~Node() { if (proxy) { spa_hook_remove(&listener); pw_proxy_destroy(reinterpret_cast<pw_proxy*>(proxy)); } }
@@ -104,7 +107,18 @@ struct PipeWireAudio::Impl {
     std::map<uint32_t,std::unique_ptr<Client>> clients;
     std::map<uint32_t,std::optional<Value>> targets;
     std::map<uint32_t,Route> routes;
-    std::map<uint32_t,std::pair<uint32_t,uint32_t>> links;
+    struct Port { uint32_t node{}; std::string serial; };
+    struct Link {
+        uint32_t output{}, input{}, outputPort{}, inputPort{};
+        std::string passive, async;
+    };
+    struct CaptureLink {
+        std::string source, destination, outputPort, inputPort, target, passive, async;
+    };
+    std::map<uint32_t,Port> ports;
+    std::map<uint32_t,Link> links;
+    std::set<uint32_t> pendingRemovals, legacyTargets;
+    std::vector<CaptureLink> captures;
     Queue<MixState,128> states;
     MixState current;
     spotify_radio::SpatialProcessor dsp;
@@ -125,7 +139,10 @@ struct PipeWireAudio::Impl {
     }
     ~Impl() {
         if (started) {
-            { LoopLock lock(loop); restore(); roundtrip(); waitRestored(); }
+            { LoopLock lock(loop);
+              try { restore(); roundtrip(); waitRestored(); }
+              catch (const std::exception& e) { std::fprintf(stderr,"Spotify Radio: audio restoration failed: %s\n",e.what()); }
+            }
             pw_thread_loop_stop(loop);
         }
         if (capture) pw_stream_destroy(capture);
@@ -161,6 +178,7 @@ struct PipeWireAudio::Impl {
     static void nodeInfo(void *data, const pw_node_info *info) {
         auto& node = *static_cast<Node*>(data);
         if (info->props) {
+            node.owner->graphChanged=true;
             const spa_dict_item *item;
             spa_dict_for_each(item, info->props) node.props[item->key] = item->value;
         }
@@ -216,7 +234,7 @@ struct PipeWireAudio::Impl {
         try {
             if (!std::strcmp(type, PW_TYPE_INTERFACE_Node)) {
                 auto node = std::make_unique<Node>();
-                node->loop=self.loop;
+                node->loop=self.loop; node->owner=&self;
                 if (props) { const spa_dict_item *item; spa_dict_for_each(item, props) node->props[item->key] = item->value; }
                 node->proxy = static_cast<pw_node*>(pw_registry_bind(self.registry,id,type,std::min(version,uint32_t(PW_VERSION_NODE)),0));
                 if (!node->proxy) return;
@@ -242,15 +260,22 @@ struct PipeWireAudio::Impl {
                 self.metadataId = id;
                 static const pw_metadata_events events{PW_VERSION_METADATA_EVENTS, metadataProperty};
                 pw_metadata_add_listener(self.metadata, &self.metadataListener, &events, &self);
+            } else if (!std::strcmp(type, PW_TYPE_INTERFACE_Port) && props) {
+                const char *node=spa_dict_lookup(props,PW_KEY_NODE_ID), *serial=spa_dict_lookup(props,PW_KEY_OBJECT_SERIAL);
+                if (node && serial) self.ports[id]={integer(node),serial};
             } else if (!std::strcmp(type, PW_TYPE_INTERFACE_Link) && props) {
-                const char *in=spa_dict_lookup(props,PW_KEY_LINK_INPUT_NODE), *out=spa_dict_lookup(props,PW_KEY_LINK_OUTPUT_NODE);
-                if (in && out) self.links[id] = {integer(out),integer(in)};
+                const auto prop=[&](const char* key) {const char* p=spa_dict_lookup(props,key);return std::string(p ? p : "");};
+                self.links[id]={integer(prop(PW_KEY_LINK_OUTPUT_NODE)),integer(prop(PW_KEY_LINK_INPUT_NODE)),
+                    integer(prop(PW_KEY_LINK_OUTPUT_PORT)),integer(prop(PW_KEY_LINK_INPUT_PORT)),prop(PW_KEY_LINK_PASSIVE),prop("link.async")};
+                if (self.routes.contains(self.links[id].output)) self.routeReady.store(false);
             }
+            self.graphChanged=true;
         } catch (...) { self.failed=true; self.routeReady.store(false); }
     }
     static void removed(void *data, uint32_t id) {
         auto& self = *static_cast<Impl*>(data);
         self.nodes.erase(id); self.clients.erase(id); self.targets.erase(id); self.routes.erase(id); self.links.erase(id);
+        self.ports.erase(id); self.pendingRemovals.erase(id); self.legacyTargets.erase(id); self.graphChanged=true;
         pw_thread_loop_signal(self.loop,false);
         if (id == self.metadataId) {
             self.failed = true; self.routeReady.store(false);
@@ -259,6 +284,10 @@ struct PipeWireAudio::Impl {
     static int metadataProperty(void *data, uint32_t id, const char *key, const char *type, const char *value) {
         auto& self = *static_cast<Impl*>(data);
         try {
+            self.graphChanged=true;
+            if (!key || !std::strcmp(key,"target.node")) {
+                if (value && key) self.legacyTargets.insert(id); else self.legacyTargets.erase(id);
+            }
             if (!key || !std::strcmp(key,"target.object")) {
                 self.targets[id] = value ? std::optional<Value>{{type ? type : "",value}} : std::nullopt;
                 if (auto it=self.routes.find(id); it!=self.routes.end()) {
@@ -379,6 +408,91 @@ struct PipeWireAudio::Impl {
         LoopLock lock(loop); roundtrip(); roundtrip(); // Registry, then bound object properties.
         if (failed || !synchronized) throw std::runtime_error("PipeWire startup timed out or failed");
     }
+    std::string captureTarget(uint32_t id) const {
+        if (legacyTargets.contains(id)) return {}; // A manual legacy move wins.
+        const auto value=targets.find(id);
+        if (value!=targets.end() && value->second) return value->second->text;
+        const auto node=nodes.find(id);
+        if (node==nodes.end()) return {};
+        const auto prop=node->second->props.find(PW_KEY_TARGET_OBJECT);
+        return prop==node->second->props.end() ? "" : prop->second;
+    }
+    uint32_t nodeSerial(const std::string& serial) const {
+        for (const auto& [id,node]:nodes) {
+            const auto p=node->props.find(PW_KEY_OBJECT_SERIAL);
+            if (p!=node->props.end() && p->second==serial) return id;
+        }
+        return PW_ID_ANY;
+    }
+    uint32_t portSerial(const std::string& serial,uint32_t node) const {
+        for (const auto& [id,port]:ports) if (port.serial==serial && port.node==node) return id;
+        return PW_ID_ANY;
+    }
+    bool directCapture(uint32_t source,uint32_t destination) {
+        const auto from=nodes.find(source), to=nodes.find(destination);
+        if (from==nodes.end() || to==nodes.end() || to->second->props[PW_KEY_MEDIA_CLASS]!="Stream/Input/Audio") return false;
+        const auto target=captureTarget(destination);
+        if (target.empty() || (target!=from->second->props[PW_KEY_OBJECT_SERIAL] && target!=from->second->props[PW_KEY_NODE_NAME])) return false;
+        // Never disconnect a mixed recording or a microphone capture.
+        return std::none_of(links.begin(),links.end(),[&](const auto& entry) {
+            return entry.second.input==destination && entry.second.output!=source;
+        });
+    }
+    void isolateCaptures(uint32_t source,const Route& route) {
+        const auto owned=targets.find(source);
+        if (!route.confirmed || route.abandoned || owned==targets.end() || !owned->second || owned->second->text!=route.target) return;
+        for (const auto& [id,link]:links) {
+            if (link.output!=source || pendingRemovals.contains(id) || !directCapture(source,link.input)) continue;
+            const auto from=ports.find(link.outputPort), to=ports.find(link.inputPort);
+            if (from==ports.end() || to==ports.end() || from->second.node!=source || to->second.node!=link.input) continue;
+            const auto exists=std::any_of(captures.begin(),captures.end(),[&](const auto& c) {
+                return c.outputPort==from->second.serial && c.inputPort==to->second.serial;
+            });
+            if (!exists) {
+                if (captures.size()+routes.size()>=256) throw std::runtime_error("Too many Spotify capture links to journal safely");
+                captures.push_back({route.serial,nodes.at(link.input)->props[PW_KEY_OBJECT_SERIAL],from->second.serial,to->second.serial,
+                    captureTarget(link.input),link.passive,link.async});
+                journal(); // Durable ownership precedes destruction of any external link.
+            }
+            if (pw_registry_destroy(registry,id)<0) throw std::runtime_error("PipeWire denied direct Spotify capture isolation");
+            pendingRemovals.insert(id);
+        }
+    }
+    void restoreCaptures(bool abandonedOnly) {
+        std::vector<bool> done(captures.size());
+        std::vector<pw_proxy*> created;
+        for (size_t i=0;i<captures.size();++i) {
+            const auto& c=captures[i];
+            const auto source=nodeSerial(c.source), destination=nodeSerial(c.destination);
+            const auto out=portSerial(c.outputPort,source), in=portSerial(c.inputPort,destination);
+            if (source==PW_ID_ANY || destination==PW_ID_ANY || out==PW_ID_ANY || in==PW_ID_ANY ||
+                captureTarget(destination)!=c.target || !directCapture(source,destination)) { done[i]=true; continue; }
+            const auto route=routes.find(source);
+            if (abandonedOnly && route!=routes.end() && !route->second.abandoned) continue;
+            if (route!=routes.end() && route->second.volume && *route->second.volume!=unity && nodes.at(source)->limits==unity) continue;
+            if (std::any_of(links.begin(),links.end(),[&](const auto& entry) {
+                return entry.second.outputPort==out && entry.second.inputPort==in;
+            })) { done[i]=true; continue; }
+            const auto fromNode=std::to_string(source), toNode=std::to_string(destination), fromPort=std::to_string(out), toPort=std::to_string(in);
+            auto* props=pw_properties_new(PW_KEY_LINK_OUTPUT_NODE,fromNode.c_str(),PW_KEY_LINK_INPUT_NODE,toNode.c_str(),
+                PW_KEY_LINK_OUTPUT_PORT,fromPort.c_str(),PW_KEY_LINK_INPUT_PORT,toPort.c_str(),PW_KEY_OBJECT_LINGER,"true",nullptr);
+            if (!props) continue;
+            if (!c.passive.empty()) pw_properties_set(props,PW_KEY_LINK_PASSIVE,c.passive.c_str());
+            if (!c.async.empty()) pw_properties_set(props,"link.async",c.async.c_str());
+            auto* proxy=static_cast<pw_proxy*>(pw_core_create_object(core,"link-factory",PW_TYPE_INTERFACE_Link,PW_VERSION_LINK,&props->dict,0));
+            pw_properties_free(props);
+            if (proxy) {created.push_back(proxy); done[i]=true;}
+        }
+        if (!created.empty()) roundtrip();
+        for (auto* proxy:created) pw_proxy_destroy(proxy);
+        if (failed || (!created.empty() && !synchronized))
+            throw std::runtime_error("PipeWire could not restore direct Spotify capture links");
+        // Clear restored records so a subsequent manual unlink cannot be undone
+        // by the next process. Missing/recycled endpoints are never resurrected.
+        bool changed=false;
+        for (size_t i=captures.size();i>0;--i) if (done[i-1]) {captures.erase(captures.begin()+i-1);changed=true;}
+        if (changed) journal();
+    }
     void journal() {
         if (config.dataDir.empty()) return;
         const auto tmp=config.dataDir/"routes.tmp";
@@ -391,6 +505,10 @@ struct PipeWireAudio::Impl {
                   << std::quoted(r.original ? r.original->text : "") << ' ' << bool(r.volume) << ' '
                   << (r.volume ? r.volume->min : 0) << ' ' << (r.volume ? r.volume->max : 0) << '\n';
           }
+          for (const auto& c:captures)
+              out << "@capture " << std::quoted(c.source) << ' ' << std::quoted(c.destination) << ' '
+                  << std::quoted(c.outputPort) << ' ' << std::quoted(c.inputPort) << ' ' << std::quoted(c.target) << ' '
+                  << std::quoted(c.passive) << ' ' << std::quoted(c.async) << '\n';
           out.flush(); if (!out) throw std::runtime_error("Cannot write audio route recovery journal"); }
         const int fd=open(tmp.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
         if (fd<0) throw std::runtime_error("Cannot sync audio route recovery journal");
@@ -407,9 +525,17 @@ struct PipeWireAudio::Impl {
                 unsigned count=0;
                 std::map<uint32_t,std::string> restoring;
                 std::map<uint32_t,VolumeLimits> restoringVolumes;
+                std::vector<CaptureLink> recoveryCaptures;
                 std::string line; std::getline(in,line);
                 while (++count<=256 && std::getline(in,line)) {
                     std::istringstream record(line);
+                    if (line.starts_with("@capture ")) {
+                        std::string tag;CaptureLink c;
+                        if (record >> tag >> std::quoted(c.source) >> std::quoted(c.destination) >> std::quoted(c.outputPort) >>
+                            std::quoted(c.inputPort) >> std::quoted(c.target) >> std::quoted(c.passive) >> std::quoted(c.async))
+                            recoveryCaptures.push_back(std::move(c));
+                        continue;
+                    }
                     if (!(record >> std::quoted(serial) >> std::quoted(target) >> has >> std::quoted(type) >> std::quoted(original))) continue;
                     bool hasVolume=false; VolumeLimits volume;
                     const bool restoreLimits=(record >> hasVolume >> volume.min >> volume.max) && hasVolume && volume.valid();
@@ -447,6 +573,8 @@ struct PipeWireAudio::Impl {
                 while (!failed && pending())
                     if (pw_thread_loop_timed_wait_full(loop,&deadline)<0) break;
                 if (failed || pending()) throw std::runtime_error("Audio route recovery timed out");
+                captures=std::move(recoveryCaptures);
+                restoreCaptures(false);
             }
         }
         recovered=true;
@@ -459,7 +587,7 @@ struct PipeWireAudio::Impl {
         // A core sync only acknowledges metadata writes. The policy manager must
         // finish relinking before removal, or it can send an unsolicited MPRIS Pause.
         auto attached=[&] {
-            return std::any_of(links.begin(),links.end(),[&](const auto& link){return link.second.second==sink;});
+            return std::any_of(links.begin(),links.end(),[&](const auto& link){return link.second.input==sink;});
         };
         while (!failed && attached())
             if (pw_thread_loop_timed_wait_full(loop,&deadline)<0) break;
@@ -486,6 +614,7 @@ struct PipeWireAudio::Impl {
             pw_metadata_set_property(metadata,id,"target.object",route.original ? route.original->type.c_str() : nullptr,
                 route.original ? route.original->text.c_str() : nullptr);
         }
+        restoreCaptures(false);
     }
     AudioStats service(uint32_t pid) {
         LoopLock lock(loop);
@@ -498,6 +627,8 @@ struct PipeWireAudio::Impl {
         const auto sink=nodes.find(sinkId);
         if (sink==nodes.end() || sink->second->props[PW_KEY_OBJECT_SERIAL].empty()) return stats;
         const auto sinkSerial=sink->second->props[PW_KEY_OBJECT_SERIAL];
+        restoreCaptures(true);
+        const bool reconcile=std::exchange(graphChanged,false);
         bool verified=true, manual=false;
         for (auto& [id,node]:nodes) {
             auto& p=node->props;
@@ -528,10 +659,11 @@ struct PipeWireAudio::Impl {
                     throw std::runtime_error("PipeWire denied Spotify routing");
             }
             if (it->second.abandoned) { manual=true; continue; }
+            if (reconcile) isolateCaptures(id,it->second);
             bool linked=false, other=false;
             for (const auto& [linkId,pair]:links) {
                 (void)linkId;
-                if (pair.first==id) { linked |= pair.second==sinkId; other |= pair.second!=sinkId; }
+                if (pair.output==id) { linked |= pair.input==sinkId; other |= pair.input!=sinkId; }
             }
             auto& route=it->second;
             const bool exclusive=route.confirmed && linked && !other;
@@ -552,7 +684,8 @@ struct PipeWireAudio::Impl {
         }
         routeReady.store(verified && stats.routed>0 && !manual);
         if (manual) stats.status="Manual audio route detected; radio capture suspended until restart";
-        else if (stats.routed) stats.status=verified ? "Spotify audio routed" : "Waiting for exclusive Spotify routing";
+        else if (stats.routed) stats.status=verified ? "Spotify audio routed" :
+            (!pendingRemovals.empty() ? "Waiting for direct Spotify capture isolation" : "Waiting for exclusive Spotify routing");
         return stats;
     }
 };

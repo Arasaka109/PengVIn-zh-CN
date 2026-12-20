@@ -2,8 +2,31 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use pengvin_probe::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+const STRIPE_SHIFT: u32 = 25; // 32 MiB per stripe, matching RADV VA stripes.
+
+fn stripe_mask(at: u64, end: u64) -> u64 {
+    if end <= at {
+        return 0;
+    }
+    let first = at >> STRIPE_SHIFT;
+    let last = (end - 1) >> STRIPE_SHIFT;
+    if last.saturating_sub(first) >= 63 {
+        return u64::MAX;
+    }
+    let lo = (first & 63) as u32;
+    let hi = (last & 63) as u32;
+    if lo <= hi {
+        let n = hi - lo + 1;
+        if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << lo }
+    } else {
+        let low_bits = if hi + 1 == 64 { u64::MAX } else { (1u64 << (hi + 1)) - 1 };
+        let high_bits = u64::MAX << lo;
+        low_bits | high_bits
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shadow {
@@ -88,6 +111,16 @@ impl BindFailed {
 pub(crate) enum Order {
     Next,
     List(u64),
+    /// A synchronous bind whose addresses are not yet published to unrelated queue-point
+    /// submissions (such as a fresh `own_leaving` image block or a `keep_cpu` redirect).
+    /// Overlapping ranges still serialize and overlapping flushes still wait on it.
+    Private(u64),
+}
+
+impl Order {
+    pub(crate) fn is_private(self) -> bool {
+        matches!(self, Self::Private(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,18 +249,65 @@ fn joined(binds: impl IntoIterator<Item = Bind>) -> Vec<Bind> {
     out
 }
 
+struct Active {
+    id: u64,
+    taken: Vec<(Bind, Order)>,
+}
+
 #[derive(Default)]
 struct Queue {
     entries: Entries,
-    in_flight: Vec<(Bind, Order)>,
+    in_flight: Vec<Active>,
     kept: Vec<(Order, Box<dyn Any + Send>)>,
+    next_flight: u64,
+    waiters: usize,
+}
+
+impl Queue {
+    fn in_flight_has(&self, order: Order) -> bool {
+        self.in_flight
+            .iter()
+            .any(|flight| flight.taken.iter().any(|&(_, o)| o == order))
+    }
+
+    fn conflicts(&self, at: u64, end: u64, which: &impl Fn(Order) -> bool) -> bool {
+        if self.in_flight.is_empty() {
+            return false;
+        }
+        // Visibility conflict: an in-flight entry already matches this flush's range and filter,
+        // so the caller must not return before that bind has landed in the driver.
+        let matching_flight = self.in_flight.iter().any(|flight| {
+            flight
+                .taken
+                .iter()
+                .any(|&(b, order)| b.at < end && b.end() > at && which(order))
+        });
+        if matching_flight {
+            return true;
+        }
+        // Ordering conflict: a queued entry we would bind now overlaps an older in-flight bind,
+        // so it must wait rather than overtake the older bind in the driver.
+        self.entries
+            .over(at, end)
+            .filter(|&(_, order)| which(order))
+            .any(|(cand, _)| {
+                self.in_flight.iter().any(|flight| {
+                    flight
+                        .taken
+                        .iter()
+                        .any(|&(b, _)| b.at < cand.end() && b.end() > cand.at)
+                })
+            })
+    }
 }
 
 /// The card's part of a range is decided under one lock: `applied` runs under the same lock the entries leave under.
 pub(crate) struct Pending {
     queue: Mutex<Option<Queue>>,
     waiting: AtomicUsize,
-    flushing: Mutex<()>,
+    public_waiting: AtomicUsize,
+    busy_stripes: AtomicU64,
+    done: Condvar,
     #[cfg(test)]
     contended: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -237,7 +317,9 @@ impl Pending {
         Self {
             queue: Mutex::new(None),
             waiting: AtomicUsize::new(0),
-            flushing: Mutex::new(()),
+            public_waiting: AtomicUsize::new(0),
+            busy_stripes: AtomicU64::new(0),
+            done: Condvar::new(),
             #[cfg(test)]
             contended: Mutex::new(None),
         }
@@ -248,8 +330,27 @@ impl Pending {
     }
 
     fn count(&self, queue: &Queue) {
-        let n = queue.entries.0.len() + queue.in_flight.len() + queue.kept.len();
+        let in_flight: usize = queue.in_flight.iter().map(|flight| flight.taken.len()).sum();
+        let n = queue.entries.0.len() + in_flight + queue.kept.len();
+        let mut public = queue.kept.iter().filter(|(order, _)| !order.is_private()).count();
+        let mut stripes = 0u64;
+        for (&at, waiting) in &queue.entries.0 {
+            if !waiting.order.is_private() {
+                public += 1;
+            }
+            stripes |= stripe_mask(at, waiting.end);
+        }
+        for flight in &queue.in_flight {
+            for &(bind, order) in &flight.taken {
+                if !order.is_private() {
+                    public += 1;
+                }
+                stripes |= stripe_mask(bind.at, bind.end());
+            }
+        }
+        self.busy_stripes.store(stripes, Ordering::Release);
         self.waiting.store(n, Ordering::Release);
+        self.public_waiting.store(public, Ordering::Release);
     }
 
     pub(crate) fn stage(&self, bind: Bind, order: Order, kept: Option<Box<dyn Any + Send>>) {
@@ -284,9 +385,15 @@ impl Pending {
         for waiting in queue.entries.0.values_mut().filter(|w| w.order == from) {
             waiting.order = to;
         }
+        for flight in &mut queue.in_flight {
+            for (_, order) in flight.taken.iter_mut().filter(|(_, order)| *order == from) {
+                *order = to;
+            }
+        }
         for (order, _) in queue.kept.iter_mut().filter(|(order, _)| *order == from) {
             *order = to;
         }
+        self.count(queue);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -297,8 +404,12 @@ impl Pending {
         self.waiting.load(Ordering::Acquire) != 0
     }
 
+    pub(crate) fn public_busy(&self) -> bool {
+        self.public_waiting.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn will_show(&self, at: u64, end: u64, bound: impl Fn(u64, u64) -> bool) -> bool {
-        if !self.busy() {
+        if (self.busy_stripes.load(Ordering::Acquire) & stripe_mask(at, end)) == 0 {
             return bound(at, end);
         }
         let queue = self.queue();
@@ -308,7 +419,7 @@ impl Pending {
         let flying = queue
             .in_flight
             .iter()
-            .copied()
+            .flat_map(|flight| flight.taken.iter().copied())
             .filter(|(b, _)| b.at < end && b.end() > at);
         let over: Vec<(Bind, Order)> = queue.entries.over(at, end).chain(flying).collect();
         let mut gaps = vec![(at, end)];
@@ -344,56 +455,85 @@ impl Pending {
         if !self.busy() {
             return Ok(0);
         }
-        #[cfg(test)]
-        if matches!(self.flushing.try_lock(), Err(std::sync::TryLockError::WouldBlock))
-            && let Some(tell) = self.contended.lock().unwrap().take()
-        {
-            let _ = tell.send(());
-        }
-        let flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let (at, end) = over.unwrap_or((0, u64::MAX));
-        let taken = {
-            let mut queue = self.queue();
-            let Some(queue) = queue.as_mut() else {
-                return Ok(0);
-            };
-            let taken = queue.entries.take(at, end, &which);
-            queue.in_flight.clone_from(&taken);
-            self.count(queue);
-            taken
+        let (flight_id, batch) = {
+            let mut guard = self.queue();
+            loop {
+                let Some(queue) = guard.as_mut() else {
+                    return Ok(0);
+                };
+                if queue.conflicts(at, end, &which) {
+                    #[cfg(test)]
+                    if let Some(tell) = self.contended.lock().unwrap().take() {
+                        let _ = tell.send(());
+                    }
+                    queue.waiters += 1;
+                    guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    if let Some(queue) = guard.as_mut() {
+                        queue.waiters -= 1;
+                    }
+                    continue;
+                }
+                let taken = queue.entries.take(at, end, &which);
+                if taken.is_empty() {
+                    let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut queue.kept)
+                        .into_iter()
+                        .partition(|&(order, _)| {
+                            which(order) && !queue.entries.has(order) && !queue.in_flight_has(order)
+                        });
+                    queue.kept = stay;
+                    self.count(queue);
+                    drop(guard);
+                    // After the lock: dropping a pool may ask whether entries wait.
+                    drop(gone);
+                    return Ok(0);
+                }
+                let batch = joined(taken.iter().map(|&(bind, _)| bind));
+                let flight_id = queue.next_flight;
+                queue.next_flight += 1;
+                queue.in_flight.push(Active {
+                    id: flight_id,
+                    taken,
+                });
+                self.count(queue);
+                break (flight_id, batch);
+            }
         };
-        let batch = joined(taken.iter().map(|&(bind, _)| bind));
-        let done = if batch.is_empty() {
-            Ok(())
-        } else {
-            bind(&batch)
-        };
-        let gone = {
-            let mut queue = self.queue();
-            let queue = queue.get_or_insert_with(Queue::default);
-            queue.in_flight.clear();
+        let done = bind(&batch);
+        let (gone, notify) = {
+            let mut guard = self.queue();
+            let queue = guard.get_or_insert_with(Queue::default);
+            let active = queue
+                .in_flight
+                .iter()
+                .position(|flight| flight.id == flight_id)
+                .map(|index| queue.in_flight.swap_remove(index));
             let mut gone = Vec::new();
             match done {
                 Ok(()) => {
-                    if !batch.is_empty() {
-                        applied(&batch);
-                    }
+                    applied(&batch);
                     let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut queue.kept)
                         .into_iter()
-                        .partition(|&(order, _)| which(order) && !queue.entries.has(order));
+                        .partition(|&(order, _)| {
+                            which(order) && !queue.entries.has(order) && !queue.in_flight_has(order)
+                        });
                     queue.kept = stay;
                     gone = go;
                 }
                 Err(_) => {
-                    for &(bind, order) in &taken {
-                        queue.entries.put_under(bind, order);
+                    if let Some(flight) = active {
+                        for (bind, order) in flight.taken {
+                            queue.entries.put_under(bind, order);
+                        }
                     }
                 }
             }
             self.count(queue);
-            gone
+            (gone, queue.waiters > 0)
         };
-        drop(flushing);
+        if notify {
+            self.done.notify_all();
+        }
         // After the locks: dropping a pool may ask whether entries wait.
         drop(gone);
         match done {
@@ -731,5 +871,277 @@ mod tests {
         assert_eq!(flush_all(&pending), vec![pages(1, 0, P, 0)]);
         assert_eq!(Arc::strong_count(&pool), 1);
         assert_eq!(pending.len(), 0);
+    }
+
+    struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+    impl ReleaseOnDrop {
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    #[test]
+    fn disjoint_flushes_run_in_parallel_and_private_binds_do_not_stall_queue_points() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        let pending = Pending::new();
+        pending.stage(pages(1, 0, P, 0), Order::Private(1), None);
+        assert!(pending.busy());
+        assert!(!pending.public_busy());
+        let (in_private, private_entered) = mpsc::channel();
+        let (release_private, private_go) = mpsc::channel();
+        let worker_timed_out = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let pending = &pending;
+            let worker_timed_out = &worker_timed_out;
+            let mut release_private = ReleaseOnDrop(Some(release_private));
+            let first = scope.spawn(move || {
+                pending.flush(
+                    None,
+                    |o| o == Order::Private(1),
+                    |batch| {
+                        assert_eq!(batch, [pages(1, 0, P, 0)]);
+                        let _ = in_private.send(());
+                        if private_go.recv_timeout(TEST_WAIT).is_err() {
+                            worker_timed_out.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    },
+                    |_| {},
+                )
+            });
+            private_entered
+                .recv_timeout(TEST_WAIT)
+                .expect("private bind never entered driver callback");
+            assert!(!pending.public_busy(), "an in-flight private bind leaves queue points free");
+            // An overlapping-range flush over a disjoint range returns immediately without waiting.
+            assert_eq!(
+                pending.flush(Some((8 * P, 9 * P)), |_| true, |_| panic!("nothing there"), |_| {}),
+                Ok(0)
+            );
+            // A disjoint public entry binds to completion while the private bind is still in flight.
+            pending.stage(pages(2, 8 * P, P, 0), Order::Next, None);
+            assert!(pending.public_busy());
+            let mut seen = Vec::new();
+            assert_eq!(
+                pending.flush(
+                    None,
+                    |o| !o.is_private(),
+                    |b| {
+                        seen.extend_from_slice(b);
+                        Ok(())
+                    },
+                    |_| {},
+                ),
+                Ok(1)
+            );
+            assert_eq!(seen, [pages(2, 8 * P, P, 0)]);
+            assert!(!pending.public_busy());
+            release_private.release();
+            assert_eq!(first.join().unwrap(), Ok(1));
+        });
+        assert!(
+            !worker_timed_out.load(Ordering::Acquire),
+            "private bind timed out waiting for release: a disjoint flush blocked on it"
+        );
+        assert!(!pending.busy());
+    }
+
+    #[test]
+    fn an_overlapping_flush_waits_for_an_earlier_in_flight_bind_across_orders() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        struct ClearContended<'a>(&'a Pending);
+        impl Drop for ClearContended<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.contended.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+
+        let pending = Pending::new();
+        pending.stage(pages(1, 0, 2 * P, 0), Order::Private(1), None);
+        let first_done = AtomicBool::new(false);
+        let worker_timed_out = AtomicBool::new(false);
+        let (in_first, first_entered) = mpsc::channel();
+        let (release_first, first_go) = mpsc::channel();
+        let (waiting, second_waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let pending = &pending;
+            let first_done = &first_done;
+            let worker_timed_out = &worker_timed_out;
+            let mut release_first = ReleaseOnDrop(Some(release_first));
+            let first = scope.spawn(move || {
+                pending.flush(
+                    None,
+                    |o| o == Order::Private(1),
+                    |_| {
+                        let _ = in_first.send(());
+                        if first_go.recv_timeout(TEST_WAIT).is_err() {
+                            worker_timed_out.store(true, Ordering::Release);
+                        }
+                        first_done.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |_| {},
+                )
+            });
+            first_entered
+                .recv_timeout(TEST_WAIT)
+                .expect("first bind never entered driver callback");
+            pending.stage(pages(2, P, 2 * P, 0), Order::Next, None);
+            *pending.contended.lock().unwrap() = Some(waiting);
+            let second = scope.spawn(|| {
+                let _clear = ClearContended(pending);
+                pending.flush(
+                    None,
+                    |o| !o.is_private(),
+                    |batch| {
+                        assert!(
+                            first_done.load(Ordering::SeqCst),
+                            "overlapping bind must not overtake in-flight bind"
+                        );
+                        assert_eq!(batch, [pages(2, P, 2 * P, 0)]);
+                        Ok(())
+                    },
+                    |_| {},
+                )
+            });
+            let waited = second_waiting.recv_timeout(TEST_WAIT);
+            release_first.release();
+            let first_res = first.join();
+            let second_res = second.join();
+            assert!(
+                waited.is_ok(),
+                "second flush did not block on overlapping in-flight bind: {waited:?} (second={second_res:?})"
+            );
+            assert_eq!(first_res.unwrap(), Ok(1));
+            assert_eq!(second_res.unwrap(), Ok(1));
+        });
+        assert!(
+            !worker_timed_out.load(Ordering::Acquire),
+            "first bind timed out waiting for release"
+        );
+        assert!(!pending.busy());
+    }
+
+    #[test]
+    fn requeuing_a_failed_private_bind_marks_public_work_pending() {
+        let pending = Pending::new();
+        pending.stage(pages(1, 0, P, 0), Order::Private(9), None);
+        assert!(!pending.public_busy());
+        assert!(pending.flush(None, |o| o == Order::Private(9), |_| Err((0, -2)), |_| {}).is_err());
+        assert!(!pending.public_busy());
+        pending.requeue(Order::Private(9), Order::Next);
+        assert!(pending.public_busy());
+        let mut seen = Vec::new();
+        assert_eq!(
+            pending.flush(
+                None,
+                |o| !o.is_private(),
+                |b| {
+                    seen.extend_from_slice(b);
+                    Ok(())
+                },
+                |_| {},
+            ),
+            Ok(1)
+        );
+        assert_eq!(seen, [pages(1, 0, P, 0)]);
+        assert!(!pending.busy());
+        assert!(!pending.public_busy());
+
+        // Interleaving: a failed private bind is taken by an overlapping all-orders flush before
+        // its owner calls `requeue`, and that retry also fails. The rollback must carry the
+        // promoted `Order::Next` so queue points still pick it up.
+        let private = Order::Private(10);
+        pending.stage(pages(2, P, P, 0), private, None);
+        assert!(pending.flush(None, |o| o == private, |_| Err((0, -2)), |_| {}).is_err());
+        assert!(!pending.public_busy());
+        assert!(
+            pending
+                .flush(
+                    None,
+                    |_| true,
+                    |_| {
+                        pending.requeue(private, Order::Next);
+                        assert!(
+                            pending.public_busy(),
+                            "requeue must mark an in-flight private bind as public"
+                        );
+                        Err((0, -2))
+                    },
+                    |_| {},
+                )
+                .is_err()
+        );
+        assert!(
+            pending.public_busy(),
+            "failed rollback of a requeued in-flight bind must stay visible to queue points"
+        );
+        seen.clear();
+        assert_eq!(
+            pending.flush(
+                None,
+                |o| !o.is_private(),
+                |b| {
+                    seen.extend_from_slice(b);
+                    Ok(())
+                },
+                |_| {},
+            ),
+            Ok(1)
+        );
+        assert_eq!(seen, [pages(2, P, P, 0)]);
+        assert!(!pending.busy());
+        assert!(!pending.public_busy());
+    }
+
+    #[test]
+    fn will_show_skips_the_queue_lock_for_disjoint_stripes_and_sees_overlapping_ones() {
+        use std::sync::mpsc;
+        let stripe = 1u64 << STRIPE_SHIFT;
+        let pending = Pending::new();
+        // Stage a bind in stripe 0 and an unmap across the stripe 63 -> 0 wrap boundary.
+        pending.stage(pages(1, 0, P, 0), Order::Next, None);
+        pending.stage(nothing(64 * stripe - P, 2 * P), Order::Next, None);
+
+        // Hold `self.queue()` while a scoped thread queries a disjoint stripe: `will_show` must
+        // return without touching the lock, delegating directly to `bound`.
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let pending = &pending;
+            let guard = pending.queue();
+            let reader = scope.spawn(move || {
+                let matched = pending.will_show(2 * stripe, 2 * stripe + P, |a, b| {
+                    (a, b) == (2 * stripe, 2 * stripe + P)
+                });
+                let empty = pending.will_show(2 * stripe, 2 * stripe + P, |_, _| false);
+                let _ = done_tx.send((matched, empty));
+            });
+            let result = done_rx.recv_timeout(TEST_WAIT);
+            drop(guard);
+            reader.join().unwrap();
+            assert_eq!(
+                result.expect("will_show blocked on queue lock for a disjoint stripe"),
+                (true, false)
+            );
+        });
+
+        // Overlapping stripes consult the queue and observe pending maps and unmaps accurately.
+        assert!(pending.will_show(0, P, |_, _| false));
+        assert!(!pending.will_show(64 * stripe - P, 64 * stripe, |_, _| true));
+        assert!(!pending.will_show(64 * stripe, 64 * stripe + P, |_, _| true));
     }
 }

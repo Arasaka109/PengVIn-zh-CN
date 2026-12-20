@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::storage;
 use crate::benchmark::provenance;
-use crate::run::{Session, bus::Bus, channel::Message, driver::Gpu};
+use crate::run::driver::{AMD, Gpu, NVIDIA};
+use crate::run::{Session, bus::Bus, channel::Message};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Runtime {
@@ -82,7 +83,7 @@ fn architecture(vendor: u32, device: u32) -> Option<String> {
         Rdna::Rdna2 => "rdna2",
         Rdna::Rdna3 => "rdna3",
         Rdna::Rdna4 => "rdna4",
-        Rdna::None if vendor == 0x10de => match device {
+        Rdna::None if vendor == NVIDIA => match device {
             0x20b0..=0x20ff | 0x2200..=0x25ff => "ampere",
             0x2600..=0x28ff => "ada",
             0x2b00..=0x2fff => "blackwell",
@@ -243,14 +244,14 @@ pub(super) fn observe(env: &mut Environment, message: &Message, cards: &[Gpu]) {
             env.integrated = Some(*integrated);
             env.vram_mib = u32::try_from(*vram_mib).ok();
             env.driver = Some(match *vendor {
-                0x10de => format!(
+                NVIDIA => format!(
                     "nvidia {}.{}.{}.{}",
                     driver >> 22,
                     (driver >> 14) & 255,
                     (driver >> 6) & 255,
                     driver & 63
                 ),
-                0x1002 => format!(
+                AMD => format!(
                     "radv {}.{}.{}",
                     driver >> 22,
                     (driver >> 12) & 1023,

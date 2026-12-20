@@ -3828,6 +3828,12 @@ fn record_retile_job(
         });
         retile_reach_stats::note_gap_unshown(unshown);
     }
+    #[cfg(feature = "frame-work")]
+    let converted = |mip, count| {
+        if let Some(range) = plane.layout.mip_range(mip) {
+            crate::vk::recorded::converted(cmd, (range.end - range.start) * u64::from(count));
+        }
+    };
     let mut pending = job.runs.as_slice();
     while let Some(&(mip, layer, count)) = pending.first() {
         if pending.len() > 1 {
@@ -3839,6 +3845,8 @@ fn record_retile_job(
                     job.refused(pending, &why);
                     break;
                 }
+                #[cfg(feature = "frame-work")]
+                for &(mip, _, count) in &pending[..batch.levels().len()] { converted(mip, count); }
                 pending = &pending[batch.levels().len()..];
                 continue;
             }
@@ -3847,6 +3855,8 @@ fn record_retile_job(
             job.refused(pending, &why);
             break;
         }
+        #[cfg(feature = "frame-work")]
+        converted(mip, count);
         pending = &pending[1..];
     }
     hold._images.push(job.image);

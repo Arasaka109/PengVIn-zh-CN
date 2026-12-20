@@ -353,7 +353,8 @@ pub(crate) fn copy_shown(
 /// usize`), whether its view is sRGB, and the filter.
 type Pipelines = [[[[[VkPipeline; FILTER_SLOTS]; 2]; 2]; 2]; 2];
 
-/// SDR scene pipelines for the output and intermediate grid, indexed by space, sRGB view and filter.
+/// The scene pipelines that apply the Colour Filter, for the output and the intermediate grid (an HDR10 output has the
+/// grid only), indexed by space, sRGB view and filter.
 type Graded = [[[VkPipeline; FILTER_SLOTS]; 2]; 2];
 
 pub struct Composer {
@@ -365,6 +366,8 @@ pub struct Composer {
     _sampler: Sampler<'static>,
     pipelines: Pipelines,
     graded: [Graded; 2],
+    /// Whether `colour.toml` asks for a correction at all: the corrected pipelines exist only then.
+    can_correct: bool,
     colour_filter: &'static std::sync::atomic::AtomicBool,
     unchanged: VkPipeline,
     combine: VkPipeline,
@@ -391,6 +394,31 @@ enum Composition {
 
 impl Composer {
     pub fn new(ctx: &'static VkContext, format: VkFormat, output: Output) -> Result<Self, VkError> {
+        let grade = Grade::asked().map(Grade::constants);
+        Self::create(ctx, format, output, grade, &grade::ENABLED)
+    }
+
+    #[cfg(feature = "frame-work")]
+    pub fn capture_grade() -> Option<[u32; 7]> {
+        grade::enabled().then(Grade::asked).flatten().map(Grade::constants)
+    }
+
+    #[cfg(feature = "frame-work")]
+    pub fn for_layers(ctx: &'static VkContext, grade: Option<[u32; 7]>) -> Result<Self, VkError> {
+        static FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if grade.is_some_and(|g| g.into_iter().map(f32::from_bits).any(|v| !v.is_finite() || v.abs() > 16.0)) {
+            return Err(VkError::InvalidArgument("invalid recorded colour correction".into()));
+        }
+        Self::create(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr, grade, &FIXED)
+    }
+
+    fn create(
+        ctx: &'static VkContext,
+        format: VkFormat,
+        output: Output,
+        grade: Option<[u32; 7]>,
+        colour_filter: &'static std::sync::atomic::AtomicBool,
+    ) -> Result<Self, VkError> {
         let sampler_info = VkSamplerCreateInfo {
             sType: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             pNext: std::ptr::null(),
@@ -437,7 +465,8 @@ impl Composer {
             _sampler: sampler,
             pipelines: [[[[[VK_NULL_HANDLE; FILTER_SLOTS]; 2]; 2]; 2]; 2],
             graded: [[[[VK_NULL_HANDLE; FILTER_SLOTS]; 2]; 2]; 2],
-            colour_filter: &grade::ENABLED,
+            can_correct: grade.is_some(),
+            colour_filter,
             unchanged: VK_NULL_HANDLE,
             combine: VK_NULL_HANDLE,
             staging: Mutex::new(Grids::default()),
@@ -446,8 +475,8 @@ impl Composer {
         };
         let vertex = ctx.shader(&builtin!("quad"))?;
         match output {
-            Output::Sdr => this.build_sdr(vertex.raw),
-            Output::Hdr10 => this.build_hdr10(vertex.raw),
+            Output::Sdr => this.build_planes(vertex.raw, &[(0, this.format), (1, this.grid_format)], grade),
+            Output::Hdr10 => this.build_hdr10(vertex.raw, grade),
         }?;
         let combine = match output {
             Output::Hdr10 => builtin!("combine_hdr"),
@@ -464,10 +493,10 @@ impl Composer {
         vertex: VkShaderModule,
         (space, over, srgb, filter): (Space, bool, bool, Filter),
         format: VkFormat,
-        grade: Option<Grade>,
+        grade: Option<[u32; 7]>,
     ) -> Result<VkPipeline, VkError> {
         let white = super::hdr_settings::settings().ui_white;
-        let [r, g, b, highlights, saturation, vibrance, contrast] = grade.map_or([0; 7], Grade::constants);
+        let [r, g, b, highlights, saturation, vibrance, contrast] = grade.unwrap_or([0; 7]);
         let constants = [
             srgb as u32,
             over as u32,
@@ -483,8 +512,7 @@ impl Composer {
     }
 
     /// The planes' pipelines onto the grid (`onto` 1), and for SDR onto the target too.
-    fn build_planes(&mut self, vertex: VkShaderModule, onto: &[(usize, VkFormat)]) -> Result<(), VkError> {
-        let grade = (self.output == Output::Sdr).then(Grade::asked).flatten();
+    fn build_planes(&mut self, vertex: VkShaderModule, onto: &[(usize, VkFormat)], grade: Option<[u32; 7]>) -> Result<(), VkError> {
         for &(at, format) in onto {
             for over in [false, true] {
                 for space in [Space::Srgb, Space::Pq] {
@@ -506,13 +534,9 @@ impl Composer {
         Ok(())
     }
 
-    fn build_sdr(&mut self, vertex: VkShaderModule) -> Result<(), VkError> {
-        self.build_planes(vertex, &[(0, self.format), (1, self.grid_format)])
-    }
-
     /// The planes are drawn onto the linear grid before it is encoded onto the target.
-    fn build_hdr10(&mut self, vertex: VkShaderModule) -> Result<(), VkError> {
-        self.build_planes(vertex, &[(1, self.grid_format)])?;
+    fn build_hdr10(&mut self, vertex: VkShaderModule, grade: Option<[u32; 7]>) -> Result<(), VkError> {
+        self.build_planes(vertex, &[(1, self.grid_format)], grade)?;
         self.pipelines[0][0][0][0][0] = self.plane_pipeline(
             vertex, (Space::Srgb, false, false, Filter::Bilinear), self.format, None,
         )?;
@@ -695,6 +719,11 @@ impl Composer {
         }
     }
 
+    /// Whether the scene is drawn through the Colour Filter's correction now.
+    fn correcting(&self) -> bool {
+        self.can_correct && self.colour_filter.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// `over`: drawn over the planes beneath (every plane but the first): blended, and an SDR one premultiplied. How
     /// its values are read is its space's, whatever its place.
     fn draw_plane(&self, cmd: VkCommandBuffer, onto: usize, over: bool, plane: &Plane, placed: &Placed) {
@@ -702,7 +731,7 @@ impl Composer {
         let sampling = plane_filter(self.output == Output::Hdr10, plane.image, placed);
         // Grade the scene before blending the HUD, including when both planes share a scaling grid.
         let graded = self.graded[onto][plane.space as usize][usize::from(srgb)][sampling];
-        let pipeline = if !over && graded != VK_NULL_HANDLE && self.colour_filter.load(std::sync::atomic::Ordering::Relaxed) {
+        let pipeline = if !over && graded != VK_NULL_HANDLE && self.correcting() {
             graded
         } else {
             self.pipelines[onto][usize::from(over)][plane.space as usize][usize::from(srgb)][sampling]
@@ -738,30 +767,23 @@ impl Composer {
         planes: &[Plane<'a>],
         extent: VkExtent2D,
     ) -> Result<HdrComposition<'a>, VkError> {
-        if let [plane] = planes
-            && plane.space == Space::Pq
-            && pq_unchanged(
-                &plane.shape(),
-                plane.image.format_info.vk_format,
-                plane.key,
-                self.format,
-                extent,
-            )
-        {
-            return Ok(HdrComposition {
-                planes: vec![*plane],
-                extent,
-                hdr: Hdr::Unchanged,
-            });
+        let lone = match planes {
+            [plane]
+                if plane.space == Space::Pq
+                    && pq_unchanged(&plane.shape(), plane.image.format_info.vk_format, plane.key, self.format, extent) =>
+            {
+                Some(*plane)
+            }
+            _ => None,
+        };
+        // The Colour Filter corrects on the grid, so it takes a lone plane off the shortcut. With no grid to draw on
+        // that plane goes out as the title made it.
+        let grid = if lone.is_none() || self.correcting() { self.grid(extent) } else { None };
+        match (grid, lone) {
+            (Some(grid), _) => Ok(HdrComposition { planes: planes.to_vec(), extent, hdr: Hdr::Grid(grid) }),
+            (None, Some(plane)) => Ok(HdrComposition { planes: vec![plane], extent, hdr: Hdr::Unchanged }),
+            (None, None) => Err(VkError::Unsupported("HDR10 linear composition image is unavailable".into())),
         }
-        let grid = self.grid(extent).ok_or_else(|| {
-            VkError::Unsupported("HDR10 linear composition image is unavailable".into())
-        })?;
-        Ok(HdrComposition {
-            planes: planes.to_vec(),
-            extent,
-            hdr: Hdr::Grid(grid),
-        })
     }
 
     fn draws_directly(&self, planes: &[Plane], shapes: &[Shape], placed: &[Option<Placed>]) -> bool {

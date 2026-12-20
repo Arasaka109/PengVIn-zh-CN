@@ -6,6 +6,7 @@ use crate::d3d12x::backend::{
 use crate::d3d12x::indirect;
 use crate::d3d12x::marks::{self, Kind};
 
+#[cfg_attr(feature = "frame-work", derive(Debug, serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy)]
 pub(super) enum DrawCall {
     Vertices { count: u32, instances: u32, first: u32, first_instance: u32 },
@@ -58,6 +59,17 @@ pub(super) fn emit(
     programs: Option<[u32; 4]>,
     root_args: Option<&[u32; marks::COMPUTE_ROOT_WORDS]>,
 ) -> bool {
+    record(&vk.fns, cmd, call, programs, root_args)
+}
+
+#[inline]
+pub(super) fn record(
+    fns: &crate::vk::ffi::DrawCommands,
+    cmd: VkCommandBuffer,
+    call: DrawCall,
+    programs: Option<[u32; 4]>,
+    root_args: Option<&[u32; marks::COMPUTE_ROOT_WORDS]>,
+) -> bool {
     let begin = |kind, groups, extra| {
         programs.map_or(0, |ids| marks::begin(cmd, ids, kind, groups, extra, root_args))
     };
@@ -65,16 +77,16 @@ pub(super) fn emit(
         match call {
             DrawCall::Vertices { count, instances, first, first_instance } => {
                 let mark = begin(Kind::Draw, [count, instances, 0], 0);
-                (vk.ctx.dev.cmd_draw)(cmd, count, instances, first, first_instance);
+                (fns.cmd_draw)(cmd, count, instances, first, first_instance);
                 marks::end(cmd, mark);
             }
             DrawCall::Indexed { count, instances, first, base_vertex, first_instance } => {
                 let mark = begin(Kind::Indexed, [count, instances, 0], 0);
-                (vk.fns.cmd_draw_indexed)(cmd, count, instances, first, base_vertex, first_instance);
+                (fns.cmd_draw_indexed)(cmd, count, instances, first, base_vertex, first_instance);
                 marks::end(cmd, mark);
             }
             DrawCall::Mesh([x, y, z]) => {
-                let Some(f) = vk.fns.cmd_draw_mesh_tasks_ext else {
+                let Some(f) = fns.cmd_draw_mesh_tasks_ext else {
                     return false;
                 };
                 let mark = begin(Kind::Mesh, [x, y, z], 0);
@@ -83,11 +95,11 @@ pub(super) fn emit(
             }
             DrawCall::Indirect { kind, range, count, max } => {
                 let (plain, counted) = match kind {
-                    indirect::ARG_DRAW => (Some(vk.fns.cmd_draw_indirect2), Some(vk.fns.cmd_draw_indirect_count2)),
+                    indirect::ARG_DRAW => (Some(fns.cmd_draw_indirect2), Some(fns.cmd_draw_indirect_count2)),
                     indirect::ARG_DRAW_INDEXED => {
-                        (Some(vk.fns.cmd_draw_indexed_indirect2), Some(vk.fns.cmd_draw_indexed_indirect_count2))
+                        (Some(fns.cmd_draw_indexed_indirect2), Some(fns.cmd_draw_indexed_indirect_count2))
                     }
-                    _ => (vk.fns.cmd_draw_mesh_tasks_indirect2, vk.fns.cmd_draw_mesh_tasks_indirect_count2),
+                    _ => (fns.cmd_draw_mesh_tasks_indirect2, fns.cmd_draw_mesh_tasks_indirect_count2),
                 };
                 let args = range.address;
                 let has_count = count.address != 0;
@@ -126,7 +138,7 @@ pub(super) fn emit(
             }
             DrawCall::Dispatch([x, y, z]) => {
                 let mark = begin(Kind::Dispatch, [x, y, z], 0);
-                (vk.ctx.dev.cmd_dispatch)(cmd, x, y, z);
+                (fns.cmd_dispatch)(cmd, x, y, z);
                 marks::end(cmd, mark);
             }
             DrawCall::DispatchIndirect { va, stride, count } => {
@@ -138,7 +150,7 @@ pub(super) fn emit(
                 };
                 for i in 0..count {
                     let mark = begin(Kind::IndirectDispatch, [0, 0, 0], va + stride * u64::from(i));
-                    (vk.fns.cmd_dispatch_indirect2)(cmd, &info);
+                    (fns.cmd_dispatch_indirect2)(cmd, &info);
                     marks::end(cmd, mark);
                     info.range.address += stride;
                 }

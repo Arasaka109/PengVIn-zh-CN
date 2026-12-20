@@ -498,13 +498,14 @@ fn contained(dir: &Path, host: HostGfx, recipe: &Recipe) -> Result<Vec<(u32, Vec
             ..ShaderOptions::default()
         };
         match &program.io {
-            StageIo::Ps { input_addr, db_shader_control, per_sample, formats, .. } => {
+            StageIo::Ps { input_addr, db_shader_control, cb_shader_mask, per_sample, formats, .. } => {
                 options.ps_input_addr = *input_addr;
                 options.db_shader_control = *db_shader_control;
                 options.ps_per_sample = *per_sample;
                 if let Some(f) = formats {
                     options.ps_col_format = f.col;
                     options.ps_z_format = f.z;
+                    options.ps_shader_mask = *cb_shader_mask;
                 }
                 options.user_sgpr_base = 32;
                 options.ps_output_kinds = kinds(&recipe.targets);

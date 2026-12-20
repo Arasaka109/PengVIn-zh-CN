@@ -13,7 +13,26 @@ struct Slot {
 pub(crate) struct Registry {
     slots: [Slot; SLOTS],
     filled: AtomicUsize,
+    buckets: AtomicU64,
+    min_start: AtomicUsize,
+    max_end: AtomicUsize,
     write: Mutex<()>,
+}
+
+const BUCKET_SHIFT: u32 = 30;
+
+#[inline]
+const fn bucket_mask(start: usize, end: usize) -> u64 {
+    let raw_lo = start >> BUCKET_SHIFT;
+    let raw_hi = end.saturating_sub(1) >> BUCKET_SHIFT;
+    let lo = if raw_lo < 63 { raw_lo } else { 63 };
+    let hi = if raw_hi < 63 { raw_hi } else { 63 };
+    let width = hi - lo + 1;
+    if width >= 64 {
+        u64::MAX
+    } else {
+        ((1u64 << width) - 1) << lo
+    }
 }
 
 impl Registry {
@@ -26,8 +45,29 @@ impl Registry {
                 }
             }; SLOTS],
             filled: AtomicUsize::new(0),
+            buckets: AtomicU64::new(0),
+            min_start: AtomicUsize::new(usize::MAX),
+            max_end: AtomicUsize::new(0),
             write: Mutex::new(()),
         }
+    }
+
+    fn refresh_summary(&self) {
+        let mut buckets = 0u64;
+        let mut min_start = usize::MAX;
+        let mut max_end = 0usize;
+        for slot in &self.slots {
+            let start = slot.start.load(Ordering::Relaxed);
+            if start != 0 {
+                let end = slot.end.load(Ordering::Relaxed);
+                buckets |= bucket_mask(start, end);
+                min_start = min_start.min(start);
+                max_end = max_end.max(end);
+            }
+        }
+        self.min_start.store(min_start, Ordering::Release);
+        self.max_end.store(max_end, Ordering::Release);
+        self.buckets.store(buckets, Ordering::Release);
     }
 
     fn vacant(&self) -> Option<(usize, &Slot)> {
@@ -59,6 +99,9 @@ impl Registry {
         let Some((i, slot)) = self.vacant() else {
             return false;
         };
+        self.min_start.fetch_min(at, Ordering::Release);
+        self.max_end.fetch_max(end, Ordering::Release);
+        self.buckets.fetch_or(bucket_mask(at, end), Ordering::Release);
         slot.end.store(end, Ordering::Relaxed);
         slot.start.store(at, Ordering::Release);
         self.filled.fetch_or(1 << i, Ordering::Release);
@@ -100,6 +143,9 @@ impl Registry {
                 gone.push((s, e - s));
             }
         }
+        if !gone.is_empty() {
+            self.refresh_summary();
+        }
         gone
     }
 
@@ -124,8 +170,19 @@ impl Registry {
     }
 
     /// Whether any byte of `[at, at + len)` (at least one byte) is in a registered range.
+    #[inline]
     pub(crate) fn touches(&self, at: usize, len: usize) -> bool {
+        let buckets = self.buckets.load(Ordering::Acquire);
+        if buckets == 0 {
+            return false;
+        }
         let end = at.saturating_add(len.max(1));
+        if at >= self.max_end.load(Ordering::Acquire)
+            || end <= self.min_start.load(Ordering::Acquire)
+            || (buckets & bucket_mask(at, end)) == 0
+        {
+            return false;
+        }
         self.occupied().any(|slot| {
             let start = slot.start.load(Ordering::Acquire);
             start != 0 && start < end && at < slot.end.load(Ordering::Relaxed)
@@ -241,6 +298,30 @@ mod tests {
         assert_eq!(r.carve(CPU, RES), vec![(CPU, 2 * PAGE), (CPU + 5 * PAGE, RES - 5 * PAGE)]);
         assert_eq!(r.carve(0x1_2400_0000, 0x140_0000), vec![(0x1_2400_0000, 0x140_0000)]);
         assert_eq!(r.filled.load(Ordering::Relaxed), 0);
+        assert_eq!(r.buckets.load(Ordering::Relaxed), 0);
+        assert!(!r.touches(CPU, PAGE));
+    }
+
+    #[test]
+    fn summary_bounds_stay_sound_across_gaps_and_high_buckets() {
+        let r = Registry::new();
+        let low = 0x0_8000_0000usize; // bucket 2
+        let mid = 0x8_0000_0000usize; // bucket 32
+        let high = 0x14_0000_0000usize; // bucket 63 (clamped)
+        assert!(r.add(low, PAGE));
+        assert!(r.add(mid, PAGE));
+        assert!(r.add(high, PAGE));
+        // Inside gap between buckets (bucket 16) is rejected without false negative on neighbors.
+        assert!(!r.touches(0x4_0000_0000, PAGE));
+        assert!(r.touches(low, PAGE));
+        assert!(r.touches(mid, PAGE));
+        assert!(r.touches(high, PAGE));
+        assert!(!r.touches(high + PAGE, PAGE));
+        // Carving the highest entry shrinks max_end without losing lower ranges.
+        assert_eq!(r.carve(high, PAGE), vec![(high, PAGE)]);
+        assert!(!r.touches(high, PAGE));
+        assert!(r.touches(mid, PAGE));
+        assert!(r.touches(low, PAGE));
     }
 
     #[test]

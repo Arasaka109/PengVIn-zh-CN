@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use pengvin_gpu::settings::Settings as GpuSettings;
 use pengvin_gpu::vk::context::VkContext;
-use pengvin_gpu::vk::dlssg::capture::{FileHeader, Reader};
+use pengvin_gpu::vk::dlssg::capture::{CapturedFrame, FileHeader, Reader};
 use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, run_backend};
 use pengvin_gpu::vk::dlssg::{self, Mode, Shown};
 
@@ -26,9 +26,12 @@ pub struct Args {
     /// Comma-separated list of backends to compare (e.g. `xefg:2,dlssg:2,dlssg-lite:2,dlssg:3`).
     #[arg(long, default_value = "xefg:2,dlssg:2")]
     pub backends: String,
-    /// Step stride through the captured frames (`1` = normal replay, `2` = feed even frames to 2x FG and score against real odd ground-truth frames).
+    /// Use every Nth input frame. Set N to the multiplier to compare against the skipped frames.
     #[arg(long, default_value_t = 1)]
     pub stride: usize,
+    /// Compare a rectangle against held-out frames at each phase (stride must match the multiplier).
+    #[arg(long, value_name = "X,Y,WIDTH,HEIGHT")]
+    pub region: Option<String>,
     /// Output directory for `report.json`, sample PNGs, and optional MP4 comparison videos.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -174,6 +177,56 @@ fn print_summary(header: &FileHeader, stride: usize, reports: &[(BackendReport, 
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Region {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Region {
+    fn parse(value: &str, width: u32, height: u32) -> Result<Self> {
+        let coords = value.split(',').map(|s| s.trim().parse::<usize>()).collect::<Result<Vec<_>, _>>()?;
+        let [x, y, w, h] = coords[..] else { bail!("--region expects X,Y,WIDTH,HEIGHT") };
+        if w == 0 || h == 0 || x.saturating_add(w) > width as usize || y.saturating_add(h) > height as usize {
+            bail!("--region must be nonempty and inside {width}x{height}");
+        }
+        Ok(Self { x, y, width: w, height: h })
+    }
+
+    fn mae(self, width: u32, a: &[u8], b: &[u8]) -> f64 {
+        let mut sum = 0u64;
+        for y in self.y..self.y + self.height {
+            let start = 4 * (y * width as usize + self.x);
+            for i in (start..start + self.width * 4).step_by(4) {
+                for c in 0..3 {
+                    sum += u64::from(a[i + c].abs_diff(b[i + c]));
+                }
+            }
+        }
+        sum as f64 / (self.width * self.height * 3) as f64
+    }
+}
+
+fn visual_output(
+    header: &FileHeader,
+    frames: &[CapturedFrame],
+    stride: usize,
+    video: bool,
+) -> (Option<usize>, bool) {
+    if !dlssg::replay::supports_sdr_output(header) {
+        eprintln!("Replay images and quality metrics require an SDR RGBA8 capture. Continuing with GPU timings.");
+        return (None, false);
+    }
+    let sample_step = dlssg::replay::sample_step(frames, stride);
+    if sample_step.is_none() {
+        eprintln!("No continuous frame interval at this stride. Continuing replay without sample PNGs.");
+    }
+    // A stride-one video includes the real frames even when every pair resets.
+    (sample_step, video && (stride == 1 || sample_step.is_some()))
+}
+
 pub fn run(args: Args) -> Result<()> {
     let specs: Vec<BackendSpec> = args
         .backends
@@ -202,6 +255,13 @@ pub fn run(args: Args) -> Result<()> {
         args.capture.display()
     );
 
+    let region = args.region.as_deref().map(|r| Region::parse(r, header.width, header.height)).transpose()?;
+    if region.is_some() && specs.iter().any(|spec| spec.multiplier != args.stride) {
+        bail!("--region requires --stride equal to each backend's multiplier");
+    }
+    if region.is_some() && !dlssg::replay::supports_sdr_output(&header) {
+        bail!("Region metrics require an SDR RGBA8 capture. Use dev.fg_capture_sample for live HDR previews.");
+    }
     let resolved = crate::settings::resolve(None, None, &[]).map_err(|e| anyhow::anyhow!("{e}"))?;
     let settings = &resolved.settings;
 
@@ -265,8 +325,9 @@ pub fn run(args: Args) -> Result<()> {
 
     let ctx = VkContext::global().map_err(|e| anyhow::anyhow!("VkContext::global: {e}"))?;
     let out_dir = args.out.clone().unwrap_or_else(|| args.capture.with_extension("replay"));
-    let sample_step = (frames.len() / args.stride.max(1)) / 2;
-    let mut export = Export::new(&out_dir, [header.width, header.height], args.video, sample_step)?;
+    let (sample_step, write_video) = visual_output(&header, &frames, args.stride, args.video);
+    let mut region_errors = Vec::new();
+    let mut export = Export::new(&out_dir, [header.width, header.height], write_video, sample_step)?;
     let mut reports = Vec::new();
 
     let source_fps = args
@@ -289,17 +350,18 @@ pub fn run(args: Args) -> Result<()> {
 
     for &spec in &specs {
         let vid_fps = backend_fps(spec);
-        if args.video {
+        if write_video {
             println!("Replaying {} (video {:.2} fps, speed {:.2}x) ...", spec.display_name(), vid_fps, speed);
         } else {
             println!("Replaying {} ...", spec.display_name());
         }
         let label = spec.label();
-        let paired = args.stride == spec.multiplier && args.stride >= 2;
-        let mut video = (args.video || paired).then(|| export.video(&label, vid_fps)).transpose()?;
+        let paired = sample_step.is_some() && args.stride == spec.multiplier && args.stride >= 2;
+        let mut video = (write_video || paired).then(|| export.video(&label, vid_fps)).transpose()?;
         let mut reference = paired
             .then(|| export.video(&format!("ground_truth_{}x", spec.multiplier), vid_fps))
             .transpose()?;
+        let mut sampled = false;
         let report = run_backend(ctx, &header, &frames, spec, args.stride, |step| {
             if let Some(video) = &mut video {
                 if let Some(reference) = &mut reference {
@@ -316,13 +378,25 @@ pub fn run(args: Args) -> Result<()> {
                     }
                 }
             }
-            if let Some(frame) = step.generated_rgba.first() {
-                let real = step.ground_truth_rgba.first().map(|&rgba| ("ground_truth", rgba));
-                export.sample(step.step, &label, frame, real);
+            for (index, pixels) in step.generated_rgba.iter().enumerate() {
+                let reference = step.ground_truth_rgba.get(index).copied();
+                if let (Some(region), Some(gt)) = (region, reference) {
+                    let source = &frames[step.capture_index - args.stride + 1 + index];
+                    region_errors.push(serde_json::json!({
+                        "backend": label, "step": step.step, "phase": index + 1,
+                        "reference_frame": source.meta.title_frame,
+                        "mae": region.mae(header.width, pixels, gt),
+                    }));
+                }
+                sampled |= Some(step.step) == sample_step;
+                export.sample(step.step, index, &label, pixels, reference.map(|gt| ("ground_truth", gt)))?;
             }
             Ok(())
         })
         .map_err(anyhow::Error::msg)?;
+        if let Some(sample_step) = sample_step && !sampled {
+            eprintln!("{label} generated no sample at step {sample_step}.");
+        }
         let vmaf = match video {
             Some(video) => video.score(reference.as_mut())?,
             None => None,
@@ -365,12 +439,16 @@ pub fn run(args: Args) -> Result<()> {
             "motion_size": header.motion_size,
             "frame_count": header.frame_count,
             "stride": args.stride,
+            "sample_step": sample_step,
+            "sample_directory": export.frames.as_deref().and_then(Path::file_name).and_then(|name| name.to_str()),
             "backends": json_reports,
+            "region": args.region,
+            "region_errors": region_errors,
         }))?,
     )?;
     println!("\nReport written to {}", report_path.display());
 
-    if args.video && specs.len() >= 2 {
+    if write_video && specs.len() >= 2 {
         let cmp_fps = backend_fps(specs[0]).max(backend_fps(specs[1]));
         let cmp = build_side_by_side_video(&out_dir, &specs[0], &specs[1], cmp_fps)?;
         println!("Side-by-side video: {} ({:.2} fps)", cmp.display(), cmp_fps);
@@ -385,6 +463,35 @@ mod tests {
     use crate::settings::{Family, Vulkan};
     use pengvin_core::paths::Place;
     use pengvin_gpu::settings::Card;
+
+    #[test]
+    fn packed_hdr_replay_skips_artifacts_even_with_continuous_frames_and_video_requested() {
+        use pengvin_gpu::vk::dlssg::capture::FrameMeta;
+        use pengvin_gpu::vk::ffi::{VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R8G8B8A8_UNORM};
+
+        let frames: Vec<_> = (0..3).map(|title_frame| {
+            let mut meta = FrameMeta::from_bytes(&[0; FrameMeta::SIZE]);
+            meta.title_frame = title_frame;
+            CapturedFrame { meta, color: vec![], depth: vec![], motion: vec![] }
+        }).collect();
+        let sdr = FileHeader {
+            width: 1,
+            height: 1,
+            depth_size: [1, 1],
+            motion_size: [1, 1],
+            color_format: VK_FORMAT_R8G8B8A8_UNORM,
+            depth_format: pengvin_gpu::vk::ffi::VK_FORMAT_D32_SFLOAT,
+            depth_aspect: pengvin_gpu::vk::ffi::VK_IMAGE_ASPECT_DEPTH_BIT,
+            motion_format: pengvin_gpu::vk::ffi::VK_FORMAT_R16G16_SFLOAT,
+            frame_count: 3,
+            duration_ms: 0,
+            pq: false,
+        };
+        let hdr = FileHeader { color_format: VK_FORMAT_A2B10G10R10_UNORM_PACK32, pq: true, ..sdr };
+        assert_eq!(visual_output(&sdr, &frames, 2, true), (Some(1), true));
+        assert_eq!(visual_output(&hdr, &frames, 2, true), (None, false));
+        assert_eq!(visual_output(&hdr, &frames, 1, true), (None, false));
+    }
 
     #[test]
     fn replay_uses_the_same_manifests_and_card_for_vulkan_and_nvxrt() {
@@ -429,6 +536,18 @@ mod tests {
             }
             assert_eq!(gpu.card, card);
             assert_eq!(gpu.dlssg.unwrap().use_nvxrt, use_nvxrt);
+        }
+    }
+
+    #[test]
+    fn region_error_excludes_alpha_and_neighboring_pixels() {
+        let region = Region::parse("1,1,1,2", 3, 3).unwrap();
+        let mut a = [255; 36];
+        a[16..20].copy_from_slice(&[0, 0, 6, 250]);
+        a[28..32].copy_from_slice(&[0, 12, 0, 255]);
+        assert_eq!(region.mae(3, &a, &[0; 36]), 3.0);
+        for bad in ["0,1,0,1", "1,1,1,3", "2,1,2,1", "0,0,1", "0,0,1,1,2"] {
+            assert!(Region::parse(bad, 3, 3).is_err());
         }
     }
 }

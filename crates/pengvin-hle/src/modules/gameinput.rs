@@ -213,20 +213,45 @@ pub fn pop_settings_rename_press() -> Option<SettingsAcceptPress> {
 }
 
 /// Back (Esc, Backspace, pad B) on the settings page, held from the title while `hold` says so: the menu asks
-/// first. `release_settings_back` then sends the title one scripted Esc.
+/// first. `release_settings_back` then sends one fresh Back press after the alert closes.
 #[derive(Default)]
 struct SettingsBack {
     hold: Option<fn() -> bool>,
     down: bool,
     held: bool,
     presses: u32,
-    release_until: Option<Instant>,
+    replay: Option<BackReplay>,
+}
+
+enum BackReplay {
+    Waiting(Instant),
+    Pressed(Instant),
 }
 
 const BACK_KEYS: [u8; 2] = [0x1B, 0x08];
+// A tap while the alert is dismissing is consumed by that alert, and B may
+// still be held from choosing Next Launch. Wait for a neutral input first.
+const ALERT_CLOSE: Duration = Duration::from_millis(350);
 const BACK_TAP: Duration = Duration::from_millis(72);
 
 impl SettingsBack {
+    fn replaying(&mut self, now: Instant, accepting: bool) -> bool {
+        match self.replay {
+            Some(BackReplay::Waiting(after)) => {
+                if self.down || accepting || now < after {
+                    return false;
+                }
+                self.replay = Some(BackReplay::Pressed(now + BACK_TAP));
+                true
+            }
+            Some(BackReplay::Pressed(end)) if now < end => true,
+            _ => {
+                self.replay = None;
+                false
+            }
+        }
+    }
+
     /// Whether this poll's Back is held from the title.
     fn poll(&mut self, back_key: bool, pad_buttons: [u32; PADS]) -> bool {
         let down = back_key || pad_buttons.iter().any(|buttons| buttons & B != 0);
@@ -246,6 +271,7 @@ pub fn capture_settings_back(hold: Option<fn() -> bool>) {
     let mut back = lock(&SETTINGS_BACK);
     back.hold = hold;
     back.presses = 0;
+    back.replay = None;
 }
 
 /// Whether Back was held since the last call.
@@ -254,7 +280,10 @@ pub fn take_settings_back_press() -> bool {
 }
 
 pub fn release_settings_back() {
-    lock(&SETTINGS_BACK).release_until = Some(Instant::now() + BACK_TAP);
+    let mut back = lock(&SETTINGS_BACK);
+    if back.hold.is_some() {
+        back.replay = Some(BackReplay::Waiting(Instant::now() + ALERT_CLOSE));
+    }
 }
 
 /// Until when a scripted Enter stays down on the boot screen: it continues to the title's launch load.
@@ -434,6 +463,8 @@ struct Sample {
     keys: Vec<KeyState>,
     marked: Vec<u8>,
     landing_key: bool,
+    host_focused: Option<(u64, bool)>,
+    host_keys: Option<(u64, Vec<u8>)>,
 }
 
 trait Source: Send {
@@ -837,10 +868,12 @@ pub(crate) struct Hub {
     object: Object,
     devices: [Device; DEVICES],
     source: Mutex<Box<dyn Source>>,
+    pending_rumble: AtomicU64,
     state: Mutex<State>,
     returned: Condvar,
 }
 
+#[track_caller]
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -867,6 +900,7 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
+            pending_rumble: AtomicU64::new(0),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -916,9 +950,28 @@ impl Hub {
         lock(&self.state)
     }
 
+    fn drain_pending_rumble(&self, source: &mut dyn Source) {
+        while let pending @ 1.. = self.pending_rumble.swap(0, Ordering::AcqRel) {
+            source.rumble(((pending >> 16) & 0xffff) as u16, (pending & 0xffff) as u16);
+        }
+    }
+
     fn poll(&self) {
-        let Sample { mut pads, own, vendors, mut keys, mut marked, landing_key } =
-            lock(&self.source).sample();
+        let Sample {
+            mut pads,
+            own,
+            vendors,
+            mut keys,
+            mut marked,
+            landing_key,
+            host_focused,
+            host_keys,
+        } = {
+            let mut source = lock(&self.source);
+            let sample = source.sample();
+            self.drain_pending_rumble(&mut **source);
+            sample
+        };
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
         captured.filter(&mut keys, &mut pads);
         let captured = lock(&SETTINGS_RENAME).poll(&keys, own);
@@ -933,6 +986,23 @@ impl Hub {
                     pad.buttons &= !B;
                 }
             }
+            if back.replay.is_some() {
+                let accepting = keys.iter().any(|k| k.virtual_key == 0x0d)
+                    || pads.iter().flatten().any(|pad| pad.buttons & A != 0);
+                if back.replaying(Instant::now(), accepting) {
+                    // Use Backspace, which mirrors to B. Escape mirrors to Menu.
+                    if let Some(pad) = pads.iter_mut().flatten().next() {
+                        pad.buttons |= B;
+                    }
+                    if !keys.iter().any(|k| k.virtual_key == 0x08) {
+                        keys.push(KeyState {
+                            scan_code: pengvin_win32::keys::scan_code(0x08),
+                            virtual_key: 0x08,
+                            ..KeyState::default()
+                        });
+                    }
+                }
+            }
             if lock(&LANDING_PRESS).is_some_and(|end| Instant::now() < end) {
                 keys.push(KeyState {
                     scan_code: pengvin_win32::keys::scan_code(LANDING_ACCEPT_KEY),
@@ -940,14 +1010,6 @@ impl Hub {
                     ..KeyState::default()
                 });
                 marked.push(LANDING_ACCEPT_KEY);
-            }
-            if back.release_until.is_some_and(|end| Instant::now() < end) {
-                keys.push(KeyState {
-                    scan_code: pengvin_win32::keys::scan_code(PAUSE_DISMISS_KEY),
-                    virtual_key: PAUSE_DISMISS_KEY,
-                    ..KeyState::default()
-                });
-                marked.push(PAUSE_DISMISS_KEY);
             }
         }
         if cfg!(feature = "diagnostics") {
@@ -985,7 +1047,24 @@ impl Hub {
         }
         let dismissal = benchmark_pause_dismissal(&keys);
         let benchmark_escape = dismissal.apply_key(&mut keys, &mut marked);
-        let polled = Polled { pads, vendors, keys, marked: &marked, benchmark_escape, landing_accept };
+        // Sample the host pointer before taking `hub.state` so blocking X11 round-trips never hold it.
+        let keys_hint = host_keys.as_ref().map(|(seq, down)| (*seq, down.as_slice()));
+        let mouse = if mouse::native_input() {
+            MouseSample::Native(mouse::read_native_with(host_focused, keys_hint))
+        } else {
+            let pad_keys: Vec<KeyState> =
+                keys.iter().copied().filter(|k| !marked.contains(&k.virtual_key)).collect();
+            MouseSample::Fallback(mouse::read_with(&pad_keys, host_focused, keys_hint))
+        };
+        let polled = Polled {
+            pads,
+            vendors,
+            keys,
+            marked: &marked,
+            benchmark_escape,
+            landing_accept,
+            mouse: Some(mouse),
+        };
         let events = self.state().poll(&self.devices, polled);
         dismissal.finish(
             rico::keyboard_events::capture().menu,
@@ -1029,6 +1108,11 @@ impl Hub {
     }
 }
 
+enum MouseSample {
+    Native(mouse::NativeMouse),
+    Fallback(PadState),
+}
+
 struct Polled<'a> {
     pads: [Option<PadState>; PADS],
     vendors: [PadVendor; PADS],
@@ -1036,11 +1120,12 @@ struct Polled<'a> {
     marked: &'a [u8],
     benchmark_escape: bool,
     landing_accept: bool,
+    mouse: Option<MouseSample>,
 }
 
 impl State {
     fn poll(&mut self, devices: &[Device; DEVICES], polled: Polled<'_>) -> Vec<Event> {
-        let Polled { pads, vendors, keys, marked, benchmark_escape, landing_accept } = polled;
+        let Polled { pads, vendors, keys, marked, benchmark_escape, landing_accept, mouse } = polled;
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let mut keys = keys;
@@ -1050,7 +1135,10 @@ impl State {
         let route = rico::keyboard_events::capture();
         let mut stand_in = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
-            let mut nm = mouse::read_native();
+            let mut nm = match mouse {
+                Some(MouseSample::Native(nm)) => nm,
+                _ => mouse::read_native(),
+            };
             let mods = pengvin_runtime::mods::is_active();
             let consumed = mods && pengvin_runtime::mods::mouse(nm.buttons, nm.raw, nm.wheel);
             if consumed || !crate::settings::settings().keyboard_mouse {
@@ -1262,7 +1350,11 @@ impl State {
         } else {
             self.radio_tabs = Default::default();
             self.phone_wheel = (0, 0);
-            self.steer.smooth(mouse::read(&pad_keys), now)
+            let pad = match mouse {
+                Some(MouseSample::Fallback(pad)) => pad,
+                _ => mouse::read(&pad_keys),
+            };
+            self.steer.smooth(pad, now)
         };
         {
             static SEEN: pengvin_probe::Mutex<[PadSeen; PADS]> =
@@ -1820,7 +1912,17 @@ extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     };
     let scale = rumble_strength().get();
     let speed = |level: f32| (level.clamp(0.0, 1.0) * scale * f32::from(u16::MAX)) as u16;
-    lock(&device.hub().source).rumble(speed(low), speed(high));
+    let (low, high) = (speed(low), speed(high));
+    let hub = device.hub();
+    // Never stall a title thread behind `pengvin-input-poll`'s `Host::sample()` I/O: publish the
+    // latest levels and apply them immediately if `source` is free, else hand off to the poll thread.
+    let packed = (1u64 << 32) | (u64::from(low) << 16) | u64::from(high);
+    hub.pending_rumble.store(packed, Ordering::Release);
+    if let Ok(mut source) = hub.source.try_lock() {
+        hub.drain_pending_rumble(&mut **source);
+    } else {
+        request_input_poll();
+    }
 }
 extern "win64" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
@@ -2913,6 +3015,7 @@ mod x11_host {
 
     impl Source for Host {
         fn sample(&mut self) -> Sample {
+            let focus_seq = mouse::next_snapshot_seq();
             let focused = window::focused();
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
             let host = self.pads.in_use(pad_active);
@@ -2920,7 +3023,9 @@ mod x11_host {
             self.rumble.poll(rumble_enabled(), |id| {
                 self.pads.rumble(id, 0, 0);
             });
+            let keys_seq = mouse::next_snapshot_seq();
             let mut real = if focused { window::keys_down() } else { Vec::new() };
+            let host_keys = focused.then(|| (keys_seq, real.clone()));
             self.held_exit(focused, &real, &host);
             let connected: Vec<_> = host.into_iter()
                 .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
@@ -3093,7 +3198,16 @@ mod x11_host {
                     ..Default::default()
                 })
                 .collect();
-            Sample { pads: filtered, own, vendors, keys, marked, landing_key }
+            Sample {
+                pads: filtered,
+                own,
+                vendors,
+                keys,
+                marked,
+                landing_key,
+                host_focused: Some((focus_seq, focused)),
+                host_keys,
+            }
         }
 
         fn rumble(&mut self, low: u16, high: u16) {
@@ -3582,7 +3696,15 @@ mod tests {
         let mut keys = Vec::new();
         let mut marked = Vec::new();
         let benchmark_escape = event.apply_key(&mut keys, &mut marked);
-        let polled = Polled { pads: [None; PADS], vendors: [PadVendor::Generic; PADS], keys, marked: &marked, benchmark_escape, landing_accept: false };
+        let polled = Polled {
+            pads: [None; PADS],
+            vendors: [PadVendor::Generic; PADS],
+            keys,
+            marked: &marked,
+            benchmark_escape,
+            landing_accept: false,
+            mouse: None,
+        };
         hub.state().poll(&hub.devices, polled);
     }
 
@@ -3704,6 +3826,8 @@ mod tests {
                 keys: host.keys.clone(),
                 marked: host.marked.clone(),
                 landing_key: false,
+                host_focused: None,
+                host_keys: None,
             }
         }
 
@@ -4398,11 +4522,118 @@ mod tests {
             assert_eq!(down, want_down, "case {name}: down");
         }
     }
+
+    #[test]
+    fn set_rumble_does_not_block_on_an_in_flight_poll_and_delivers_latest_levels() {
+        use std::sync::mpsc;
+
+        const TEST_WAIT: Duration = Duration::from_secs(2);
+
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl ReleaseOnDrop {
+            fn release(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        struct BlockingSource {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            timed_out: Arc<AtomicBool>,
+            rumble: Arc<Mutex<Vec<(u16, u16)>>>,
+        }
+
+        impl Source for BlockingSource {
+            fn sample(&mut self) -> Sample {
+                let _ = self.entered.send(());
+                if self.release.recv_timeout(TEST_WAIT).is_err() {
+                    self.timed_out.store(true, Ordering::Release);
+                }
+                Sample {
+                    pads: [Some(PadState::default()), None, None, None],
+                    own: [0; PADS],
+                    vendors: [PadVendor::Generic; PADS],
+                    keys: Vec::new(),
+                    marked: Vec::new(),
+                    landing_key: false,
+                    host_focused: None,
+                    host_keys: None,
+                }
+            }
+
+            fn rumble(&mut self, low: u16, high: u16) {
+                self.rumble.lock().unwrap().push((low, high));
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let rumble_log = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::with(Box::new(BlockingSource {
+            entered: entered_tx,
+            release: release_rx,
+            timed_out: Arc::clone(&timed_out),
+            rumble: Arc::clone(&rumble_log),
+        }));
+
+        std::thread::scope(|scope| {
+            let mut release = ReleaseOnDrop(Some(release_tx));
+            let poller = scope.spawn(|| hub.poll());
+            entered_rx
+                .recv_timeout(TEST_WAIT)
+                .expect("poller never entered BlockingSource::sample");
+
+            // `source` is held inside `sample()`: `set_rumble` must return immediately without
+            // blocking, keeping the latest requested motor levels for the poll to drain.
+            let device = &hub.devices[FALLBACK] as *const Device;
+            let rumble = slot::<extern "win64" fn(*const Device, *const [f32; 4]), _>(device, 0x50);
+            rumble(device, &[0.25, 0.5, 0.0, 0.0]);
+            rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+            assert!(rumble_log.lock().unwrap().is_empty(), "deferred while poll holds source");
+
+            // `current_reading` must also not block while `sample()` holds `source`.
+            let _ = current(hub, GAMEPAD_KIND, FALLBACK);
+
+            release.release();
+            poller.join().unwrap();
+        });
+
+        assert!(
+            !timed_out.load(Ordering::Acquire),
+            "poller timed out waiting for release: set_rumble or current_reading blocked on poll"
+        );
+        assert_eq!(*rumble_log.lock().unwrap(), [(u16::MAX, 0)]);
+    }
 }
 
 #[cfg(test)]
 mod settings_back_tests {
     use super::*;
+
+    #[test]
+    fn replay_waits_for_the_alert_and_held_buttons_then_taps_only_once() {
+        let now = Instant::now();
+        let after = now + ALERT_CLOSE;
+        let mut back = SettingsBack { replay: Some(BackReplay::Waiting(after)), ..SettingsBack::default() };
+        assert!(!back.replaying(now, false));
+        back.poll(true, [0; PADS]);
+        assert!(!back.replaying(after, false));
+        back.poll(false, [0; PADS]);
+        assert!(!back.replaying(after, true));
+        let neutral = after + Duration::from_secs(1);
+        assert!(back.replaying(neutral, false));
+        assert!(back.replaying(neutral + BACK_TAP / 2, false));
+        assert!(!back.replaying(neutral + BACK_TAP, false));
+        assert!(!back.replaying(neutral + BACK_TAP * 2, false));
+    }
 
     #[test]
     fn back_is_held_only_on_a_new_press_while_the_menu_asks() {

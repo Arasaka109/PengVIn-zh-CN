@@ -336,6 +336,14 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
         gradient_factors: [0x2BB, 0x2D1],
         requested: [0x765_9A80, 0x765_9B90],
     }),
+    // In the exposure spotmeter update (0x49_6970): the guards of its SPOTMETER_aiming and
+    // SPOTMETER_fast blocks, each ending in the `jne rel8` that skips the block.
+    aim_vignette: Some(AimVignette {
+        // cmp byte [rip+0x700_0FF6], 1; jne +0x27
+        aiming: (0x49_6AAF, &[0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0x75, 0x27]),
+        // test al, 0x40; sete cl; or cl, bl; test cl, 1; jne +0x43
+        fast: (0x49_6B47, &[0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0x75, 0x43]),
+    }),
     frame_heartbeat: Some(function(0x221_59F0, &[0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x74, 0x24, 0x28])),
     // Both the HeatHaze pass decision (0x17B_D8B4) and its shader flag
     // (0xAA_1241) call this predicate with the current view's haze settings.

@@ -89,7 +89,7 @@ pub struct Asked {
     pub folder: PathBuf,
 }
 
-const LIBRARY_NAME: &str = "libnvidia-ngx-dlssg.so";
+pub const LIBRARY_NAME: &str = "libnvidia-ngx-dlssg.so";
 
 /// NVIDIA's frame generation library in `folder`: `libnvidia-ngx-dlssg.so`, else the newest versioned
 /// `libnvidia-ngx-dlssg.so.*` as the DLSS SDK ships it.
@@ -213,6 +213,7 @@ pub(crate) fn provisioned() -> bool {
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 static PRESENTED: AtomicUsize = AtomicUsize::new(0);
+static PLANNED: AtomicUsize = AtomicUsize::new(0);
 /// `display.refresh_slots` as the menu last set it: 0 not set (the launch setting holds), 1 off, 2 on.
 static REFRESH_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -297,6 +298,16 @@ pub fn current() -> Option<(Mode, usize)> {
     }
     let mode = mode()?;
     (can_generate(mode) && !paused()).then_some((mode, shown))
+}
+
+/// Generated frames planned for the next batch, used by HUD motion recording so prepared
+/// phases match what presentation will request across 3x <-> 2x transitions.
+pub fn planned_generated() -> usize {
+    let planned = PLANNED.load(Ordering::Acquire);
+    if planned > 0 {
+        return planned;
+    }
+    current().map_or(1, |(_, shown)| shown - 1)
 }
 
 /// Generating frames: asked for, the device made for it, and not given up on.
@@ -660,7 +671,7 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
     let uuid = ctx.device_uuid;
     // SAFETY: 16 bytes.
     unsafe { set_uuid(uuid.as_ptr()) };
-    let path = library_in(folder).ok_or_else(|| format!("no libnvidia-ngx-dlssg.so in {}", folder.display()))?;
+    let path = library_in(folder).ok_or_else(|| format!("no {LIBRARY_NAME} in {}", folder.display()))?;
     let lib = open(&path)?;
     // SAFETY: the library's exports, by their C signatures (`nvsdk_ngx_vk.h`).
     let (init, populate, mut library) = unsafe {
@@ -1532,6 +1543,16 @@ fn frame_interval(mode: Mode, previous: f64, elapsed: Duration, slow_for: &mut D
     previous + (sample - previous) * 0.1
 }
 
+/// How many generated frames (`1..=requested`) will actually fit the display refresh on this batch
+/// according to [`kept_frames`], avoiding dispatching frames the pacer would immediately squeeze out.
+/// Always keeps at least 1 generated frame when `requested >= 1` so backend history stays warm.
+fn fittable_generated(requested: usize, interval: Duration, min_gap: Duration, late: Duration) -> usize {
+    if requested <= 1 || min_gap.is_zero() {
+        return requested;
+    }
+    kept_frames(interval, min_gap, requested + 1, late).frames.saturating_sub(1).max(1)
+}
+
 struct Kept {
     frames: usize,
     step: Duration,
@@ -2061,7 +2082,7 @@ pub(crate) struct Generator {
     /// The title's frame interval, smoothed (seconds).
     interval: f64,
     slow_for: Duration,
-    capture: Option<capture::Recorder>,
+    pub(super) capture: Option<capture::Recorder>,
 }
 
 // SAFETY: used by the presenter alone.
@@ -2140,8 +2161,46 @@ impl Generator {
         self.pacer.flush()
     }
 
-    pub(crate) fn reserve(&self, acquirable: usize) -> bool {
-        self.pacer.reserve(acquirable, self.frames)
+    pub(crate) fn requested_frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Reconciles the newly estimated generated-frame count with any HUD motion phases already
+    /// recorded for this title frame, keeping prepared phases and presented phases aligned.
+    fn reconcile_planned_frames(estimated: usize, hud_prepared: Option<usize>, max_frames: usize) -> usize {
+        let limit = max_frames.max(1);
+        match hud_prepared {
+            Some(count) if count > 0 => count.min(limit),
+            _ => estimated.clamp(1, limit),
+        }
+    }
+
+    /// Estimates how many generated frames (`0..=self.frames.min(acquirable)`) will fit the display
+    /// refresh and swapchain capacity on this batch, avoiding dispatching frames the pacer would
+    /// immediately squeeze out. Publishes the capped estimate for the next frame's HUD motion
+    /// recording and honors any HUD phases already prepared for the current frame.
+    pub(crate) fn fittable_frames(&self, swapchain: VkSwapchainKHR, acquirable: usize, hud_prepared: Option<usize>) -> usize {
+        let cap = self.frames.min(acquirable);
+        if cap == 0 {
+            PLANNED.store(0, Ordering::Release);
+            return 0;
+        }
+        let estimated = if cap <= 1 || self.capture.is_some() {
+            cap
+        } else {
+            let (min_gap, late) = {
+                let state = lock(&self.pacer.state);
+                (state.min_gap(swapchain), state.late)
+            };
+            let interval = Duration::from_secs_f64(self.interval.clamp(0.0, 0.25));
+            fittable_generated(cap, interval, min_gap, late)
+        };
+        PLANNED.store(estimated, Ordering::Release);
+        Self::reconcile_planned_frames(estimated, hud_prepared, cap)
+    }
+
+    pub(crate) fn reserve_for(&self, acquirable: usize, frames: usize) -> bool {
+        self.pacer.reserve(acquirable, frames.min(self.frames))
     }
 
     pub(crate) fn presents_count(&self) -> u64 {
@@ -2332,11 +2391,14 @@ impl Generator {
             barrier(ctx, cmd, &[]);
         }
         if let Some(cap) = &mut self.capture {
-            cap.record(cmd, slot, back, &g);
+            cap.record(cmd, slot, back, &g, generated.len(), compose.is_some());
         }
 
         let emit_from = |k: usize, image: VkImage, source: &OwnImage| {
             barrier(ctx, cmd, &[]);
+            if let Some(cap) = &self.capture {
+                cap.intermediate(slot, cmd, k, source.image);
+            }
             if let Some(compose) = compose {
                 // The HUD is from the current real frame. Copies substituted
                 // for missing generated frames must keep that endpoint too.
@@ -2382,9 +2444,10 @@ impl Generator {
                     made += 1;
                 }) {
                     xefg::failed(&why);
-                    for (k, &image) in generated.iter().enumerate().skip(made) {
-                        emit(k, image, false);
-                    }
+                }
+                // A skipped pair still needs a real frame in every acquired image.
+                for (k, &image) in generated.iter().enumerate().skip(made) {
+                    emit(k, image, false);
                 }
                 made
             }
@@ -2539,6 +2602,7 @@ impl Generator {
     /// Presents what the pacing thread holds, ends it and waits for it.
     fn stop_pacing(&mut self) {
         PRESENTED.store(0, Ordering::Release);
+        PLANNED.store(0, Ordering::Release);
         if let Some(thread) = self.pacing.take() {
             self.pacer.stop(thread);
         }
@@ -2810,6 +2874,63 @@ mod tests {
             presented: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn fittable_generated_skips_frames_kept_frames_would_squeeze() {
+        let us = Duration::from_micros;
+        let gap = us(8_680); // 120 Hz + margin
+        let cases = [
+            ("2x requested", 1, us(23_300), gap, us(8_200), 1),
+            ("refresh unknown", 2, us(23_300), Duration::ZERO, us(8_200), 2),
+            ("3x fits at 35 fps", 2, us(28_500), gap, Duration::ZERO, 2),
+            ("3x fits at 43 fps when not late", 2, us(23_300), gap, Duration::ZERO, 2),
+            ("3x skips squeezed frame when late", 2, us(23_300), gap, us(8_200), 1),
+            ("above refresh keeps at least 1 for history", 2, us(6_700), gap, Duration::ZERO, 1),
+        ];
+        for (name, requested, interval, min_gap, late, want) in cases {
+            assert_eq!(fittable_generated(requested, interval, min_gap, late), want, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn planned_frames_reconcile_hud_phases_across_3x_and_2x_transitions() {
+        let phases = |count: usize| -> Vec<f32> {
+            (0..count).map(|k| (count - k) as f32 / (count + 1) as f32).collect()
+        };
+        // Simulate 4 frames across 3x -> 2x -> 3x:
+        // each frame records HUD copies using the shared planned count, then presents
+        // while fittable_generated may change for the next frame.
+        let mut shared_planned = 2usize; // start in 3x
+        let estimates = [
+            ("3x -> 2x transition frame", 1usize, 2usize),
+            ("steady 2x frame", 1usize, 1usize),
+            ("2x -> 3x transition frame", 2usize, 1usize),
+            ("steady 3x frame", 2usize, 2usize),
+        ];
+        for (name, next_estimate, want_presented) in estimates {
+            let recorded_hud = shared_planned;
+            let prepared = phases(recorded_hud);
+            let presented = Generator::reconcile_planned_frames(next_estimate, Some(recorded_hud), 2);
+            shared_planned = next_estimate;
+            assert_eq!(presented, want_presented, "case: {name}");
+            for requested in phases(presented) {
+                assert!(
+                    prepared.contains(&requested),
+                    "case {name}: requested HUD phase {requested} missing from prepared {prepared:?}"
+                );
+            }
+        }
+        // Without a moving HUD on this frame, the new estimate takes effect immediately.
+        assert_eq!(Generator::reconcile_planned_frames(1, None, 2), 1);
+        assert_eq!(Generator::reconcile_planned_frames(2, None, 2), 2);
+        // When swapchain acquirable capacity caps 3x to 1 generated frame, both the published
+        // estimate and reconciled count stay capped at 1 so subsequent frames prepare 1/2 phases.
+        let cap = 2usize.min(1);
+        let capped_estimate = 2usize.min(cap);
+        assert_eq!(capped_estimate, 1);
+        assert_eq!(Generator::reconcile_planned_frames(capped_estimate, Some(2), cap), 1);
+        assert_eq!(Generator::reconcile_planned_frames(capped_estimate, Some(1), cap), 1);
     }
 
     #[test]

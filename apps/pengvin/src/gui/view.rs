@@ -39,6 +39,7 @@ pub struct Loaded {
     pub resettable: BTreeSet<String>,
     pub plan: Result<Vec<Note>, Vec<Failure>>,
     pub driver: Driver,
+    pub neural_supported: bool,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
     pub components: [Status; Step::ALL.len()],
@@ -76,7 +77,13 @@ impl Snapshot {
             if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&gpus) {
                 entries.retain(|entry| entry.key != "display.ray_regeneration");
             }
+            let selected = resolved.settings.driver.gpu;
+            let supported = driver.family == settings::Family::Radv && gpus.iter().any(|gpu| {
+                selected.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())
+                    && driver::rdna4(gpu)
+            });
             Loaded {
+                neural_supported: supported,
                 entries,
                 resettable,
                 inherited_monitor,
@@ -183,6 +190,21 @@ fn resettable(resolved: &Resolved, values: &settings::Values, graphics: &[graphi
 /// A setting's group from the layout; a diagnostic one keeps its section's.
 pub(super) fn group(entry: &Entry) -> &'static str {
     layout::find(&entry.key).map_or(entry.group, |(row, _)| row.group)
+}
+
+pub(super) fn neural_rendering_issue(settings: &settings::Settings, supported: bool) -> Option<&'static str> {
+    use crate::pengvin_menu::shared::{NeuralIssue, neural_issue};
+    neural_issue(
+        supported,
+        pengvin_gpu::vk::dlssnr::installed(&settings.paths.dlssnr()),
+        settings.display.hdr,
+        settings.display.frame_generation != settings::FrameGeneration::Off,
+    ).map(|issue| match issue {
+        NeuralIssue::Gpu => "Requires an AMD Radeon RX 9000 card on RADV.",
+        NeuralIssue::Model => "Install the model with pengvin setup --dlssnr-model and your nvngx_dlssnr.dll or ZIP.",
+        NeuralIssue::Hdr => "Switch to SDR output.",
+        NeuralIssue::Generation => "Turn off frame generation.",
+    })
 }
 
 fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {

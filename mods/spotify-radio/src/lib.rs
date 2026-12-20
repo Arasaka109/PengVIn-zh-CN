@@ -58,6 +58,20 @@ struct Controller {
     monitor: Option<Monitor>,
 }
 impl Controller {
+    fn idle(&self) {
+        metadata::set_on_foot(false);
+        metadata::publish(None, 0);
+        wheel::publish(self.runtime as *mut _, None, 0);
+        if self.runtime != 0 {
+            unsafe {
+                spotify_radio_publish(self.runtime as *mut _, &State::new());
+            }
+        }
+        if let Some(i) = INPUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            i.drain(now(), false);
+        }
+    }
+
     fn disable(&mut self, s: &Services, message: &str) {
         s.host.log(message);
         self.stopped = true;
@@ -268,21 +282,14 @@ fn run_tick(player: bool) {
         return;
     }
     if !player || s.natives.script_thread() == 0 {
-        metadata::set_on_foot(false);
-        metadata::publish(None, 0);
-        wheel::publish(c.runtime as *mut _, None, 0);
-        if c.runtime != 0 {
-            unsafe {
-                spotify_radio_publish(c.runtime as *mut _, &State::new());
-            }
-        }
-        if let Some(i) = INPUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            i.drain(now(), false);
-        }
+        c.idle();
         return;
     }
     match c.title.register(s) {
-        Ok(false) => return,
+        Ok(false) => {
+            c.idle();
+            return;
+        }
         Err(error) => {
             c.disable(s, &format!("Spotify Radio: {error}"));
             return;

@@ -1852,6 +1852,7 @@ fn record_prologue_cmd(
     work: ImageWork,
     compacts: Vec<crate::d3d12x::textures::CompactDone>,
     tail: Tail,
+    #[cfg(feature = "frame-work")] mark: Option<crate::frame::PresentMark>,
 ) -> Result<Inline<RecordedPrologue, PrologueGuard>, VkResult> {
     let cmd = match p.lanes[lane].begin(vk, lane, done_lane) {
         Ok(cmd) => cmd,
@@ -1866,7 +1867,10 @@ fn record_prologue_cmd(
         }
     };
     let streamed_only = matches!(tail, Tail::Streamed);
-    match record_prologue_body(vk, cmd, work, compacts, tail) {
+    let record = || record_prologue_body(vk, cmd, work, compacts, tail);
+    #[cfg(feature = "frame-work")]
+    let record = || super::work::prologue(mark, lane, cmd, record);
+    match record() {
         Ok(rec) => Ok(Inline { rec, p }),
         Err((res, inits)) => {
             p.lanes[lane].spare.push((cmd, 0));
@@ -1884,6 +1888,7 @@ fn submit_standalone_prologue(
     lane: usize,
     work: Inline<RecordedPrologue, PrologueGuard>,
     after: Option<(VkSemaphore, u64)>,
+    mark: Option<crate::frame::PresentMark>,
 ) -> Result<Streamed, VkResult> {
     let prev = work.p.last;
     let point = prev + 1;
@@ -1904,7 +1909,7 @@ fn submit_standalone_prologue(
     let signals = [(clocks.lanes[lane].sem, value), (clocks.prologue_sem, point)];
     let sent = {
         let _named = super::sends::naming(super::sends::Kind::Prologue);
-        vk.queue_submit2_with_card(lane, &[work.rec.cmd], &waits, &signals, &card_waits)
+        vk.queue_submit_batches(lane, &[work.rec.cmd], &waits, &signals, &card_waits, false, false, mark)
     };
     if let Err(res) = sent {
         clocks.lanes[lane].claimed.store(*lane_last, Ordering::Release);
@@ -2028,8 +2033,8 @@ pub(crate) fn send_streamed_now() -> Result<(), VkResult> {
     }
     let done = completed_lanes(clocks);
     let lane = work_lane(clocks, &done, GRAPHICS);
-    let work = record_prologue_cmd(vk, p, lane, done[lane], ImageWork::default(), Vec::new(), Tail::Streamed)?;
-    let streamed = submit_standalone_prologue(clocks, vk, lane, work, None)?;
+    let work = record_prologue_cmd(vk, p, lane, done[lane], ImageWork::default(), Vec::new(), Tail::Streamed, #[cfg(feature = "frame-work")] None)?;
+    let streamed = submit_standalone_prologue(clocks, vk, lane, work, None, None)?;
     streamed_submitted(streamed);
     Ok(())
 }
@@ -2052,8 +2057,8 @@ fn flush_after_dma(clocks: &'static Clocks, vk: &backend::VkBackend, from: usize
     } else {
         work_lane(clocks, &done, from)
     };
-    let work = record_prologue_cmd(vk, p, lane, done[lane], work, Vec::new(), Tail::AfterDma(popped_batch))?;
-    let streamed = submit_standalone_prologue(clocks, vk, lane, work, Some(after))?;
+    let work = record_prologue_cmd(vk, p, lane, done[lane], work, Vec::new(), Tail::AfterDma(popped_batch), #[cfg(feature = "frame-work")] None)?;
+    let streamed = submit_standalone_prologue(clocks, vk, lane, work, Some(after), None)?;
     streamed_submitted(streamed);
     Ok(())
 }
@@ -2679,9 +2684,9 @@ fn submit_inner(
                 None
             };
             let target = standalone.unwrap_or(lane);
-            let work = record_prologue_cmd(vk, p, target, done[target], work, compacts, Tail::Prologue(wait_urgent_batch))?;
+            let work = record_prologue_cmd(vk, p, target, done[target], work, compacts, Tail::Prologue(wait_urgent_batch), #[cfg(feature = "frame-work")] mark)?;
             if standalone.is_some() {
-                standalone_streamed = Some(submit_standalone_prologue(clocks, vk, target, work, None)?);
+                standalone_streamed = Some(submit_standalone_prologue(clocks, vk, target, work, None, mark)?);
             } else {
                 inline_prologue = Some(work);
             }
@@ -2809,7 +2814,7 @@ fn submit_inner(
         inline_retire = Some((rec.inits, rec.used, rec.compacts, rec.commits, rec.vram));
     } else {
         crate::host_rt::submitting(lane, cmds, value);
-        sent_res = vk.queue_submit_title_batch(
+        sent_res = vk.queue_submit_batches(
             lane, submission_cmds, &all_waits, &all_signals, &card_waits, ordered_completion, title,
             mark,
         );

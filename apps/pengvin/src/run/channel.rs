@@ -79,6 +79,8 @@ pub enum Message {
     Started,
     Progress(Progress),
     Checkpoint,
+    /// The title completed a close requested for a fresh launch.
+    Restart,
     Finished,
     Failed { why: String },
     DeviceLost { why: String },

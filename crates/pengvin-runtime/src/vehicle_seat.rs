@@ -3,7 +3,7 @@
 //! cannot tell a passenger from the driver, or a helicopter from a car, by its actions; this reads
 //! both from the title a few times a second.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::script_hook::{Cells, Native, Natives};
 
@@ -14,6 +14,12 @@ const DRIVER_SEAT: i32 = -1;
 
 static LAST_READ: AtomicU32 = AtomicU32::new(0);
 
+static WASHER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn holding_pressure_washer() -> bool {
+    WASHER.load(Ordering::Relaxed)
+}
+
 pub(crate) fn due(frame: u32) -> bool {
     rico::enabled() && frame.wrapping_sub(LAST_READ.load(Ordering::Relaxed)) >= READ_EVERY
 }
@@ -23,10 +29,20 @@ pub(crate) fn tick(frame: u32, ped_exists: bool, n: &Natives<'_>) {
     LAST_READ.store(frame, Ordering::Relaxed);
     let ped = if ped_exists { call(n, Native::PlayerPedId, &[], 2) } else { [0; 16] };
     let (in_vehicle, driver, aircraft) = read(n, &ped[..2]);
-    let weapon = (ped[0] != 0 && !in_vehicle)
-        .then(|| call(n, Native::GetSelectedPedWeapon, &ped[..2], 1)[0] as u32);
+    let on_foot = ped[0] != 0 && !in_vehicle;
+    let weapon = on_foot.then(|| call(n, Native::GetSelectedPedWeapon, &ped[..2], 1)[0] as u32);
     rico::keyboard_events::set_selected_weapon(weapon);
     rico::keyboard_events::set_vehicle(in_vehicle, driver, aircraft);
+    WASHER.store(on_foot && has_pressure_washer(n, &ped[..2]), Ordering::Relaxed);
+}
+
+fn has_pressure_washer(n: &Natives<'_>, ped: &[u64]) -> bool {
+    const PRESSURE_WASHER: u64 = 0x606e_d572_64fd_767c;
+    const PRESSURE_WASHER_WAND: u64 = 0x5000_5b90_bc67_8d81;
+    [Native::RightHandEntity, Native::LeftHandEntity].into_iter().any(|hand| {
+        let object = call(n, hand, ped, 2);
+        object[0] != 0 && matches!(call(n, Native::GetEntityModel, &object[..2], 1)[0], PRESSURE_WASHER | PRESSURE_WASHER_WAND)
+    })
 }
 
 /// (in a vehicle, in its driver's seat, the vehicle is a helicopter or a plane).

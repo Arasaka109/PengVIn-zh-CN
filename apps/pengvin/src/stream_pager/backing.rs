@@ -99,13 +99,8 @@ pub(super) struct StockPlan {
 }
 
 impl StockPlan {
-    pub(super) fn new(generation: Option<pengvin_shader::HostGfx>, enabled: bool) -> Self {
-        let target = if enabled && generation == Some(pengvin_shader::HostGfx::Gfx10_1) {
-            // 32 MiB of sparse pages plus 128 MiB of blocks on small-GTT cards.
-            [512, 64]
-        } else {
-            STOCK_TARGET
-        };
+    pub(super) fn new(adaptive: bool) -> Self {
+        let target = if adaptive { [512, 64] } else { STOCK_TARGET };
         Self { budget: Default::default(), target, started: false }
     }
 

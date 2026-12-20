@@ -15,6 +15,7 @@ mod notices;
 mod photos;
 mod privacy;
 mod reports;
+mod replay;
 mod transfer;
 pub(crate) mod preferences;
 pub(crate) mod shaders;
@@ -39,6 +40,7 @@ use pengvin_gui::{
     RunScene, RunStat, SettingItem, StepState, Theme,
 };
 
+use crate::benchmark::cli::Mode as BenchmarkMode;
 use crate::graphics_ui;
 use crate::install::{self, Channel, Updated};
 use crate::pengvin_menu::shared;
@@ -77,7 +79,7 @@ enum Activity {
     Playing,
     SettingUp(Step),
     Updating,
-    Benchmarking,
+    Benchmarking(BenchmarkMode),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +130,7 @@ struct State {
     settle_token: u64,
     history_loading: bool,
     history_pending: bool,
-    benchmark_report: Option<&'static str>,
+    benchmark_report: Option<String>,
     output: Output,
     progress: f32,
     shaders: shaders::Preparation,
@@ -184,6 +186,7 @@ struct App {
     settings: Rc<VecModel<SettingItem>>,
     bindings: RefCell<Option<bindings::Editor>>,
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
+    replay: RefCell<replay::Session>,
     mods: RefCell<mods::Shelf>,
     transfer: RefCell<Option<transfer::Dialog>>,
     desk: RefCell<reports::Desk>,
@@ -688,7 +691,19 @@ impl App {
             snapshot.reset(&group).iter().any(|key| loaded.resettable.contains(key))
         }));
         let diagnostics = state.diagnostics;
-        let entries = snapshot.loaded.iter().flat_map(|loaded| &loaded.entries).filter(|entry| diagnostics || !entry.diagnostic);
+        // Play chooses the driver from the picked card, overriding the saved driver.
+        let neural_supported = snapshot.loaded.as_ref().is_ok_and(|loaded| {
+            use pengvin_gpu::vk::host::{MenuFacts, Rdna};
+            state.gpus.get(state.gpu).map_or(loaded.neural_supported, |card| {
+                card.vendor == run::driver::AMD
+                    && MenuFacts::resolve(card.vendor, card.device, &card.name).rdna == Rdna::Rdna4
+            })
+        });
+        let entries = snapshot.loaded.iter().flat_map(|loaded| {
+            let show_neural = neural_supported || loaded.resolved.settings.display.neural_rendering
+                || loaded.resettable.contains(shared::NEURAL_RENDERING);
+            loaded.entries.iter().filter(move |entry| show_neural || entry.key != shared::NEURAL_RENDERING)
+        }).filter(|entry| diagnostics || !entry.diagnostic);
         let monitors = state.monitors.clone();
         let current_monitor = self.ui.window().with_winit_window(|window| {
             window.current_monitor().and_then(|monitor| monitor.name()).filter(|name| !name.is_empty())
@@ -719,6 +734,13 @@ impl App {
                     "input.light_bar_brightness" => loaded.resolved.settings.input.light_bar_level
                         != pengvin_game::pad_effects::LightBarLevel::Custom,
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
+                    shared::NEURAL_RENDERING => {
+                        let issue = view::neural_rendering_issue(&loaded.resolved.settings, neural_supported);
+                        if let Some(reason) = issue {
+                            item.help = s(reason);
+                        }
+                        !display.neural_rendering && issue.is_some()
+                    }
                     "display.frame_generation" => display.fidelityfx().preset().is_none()
                         && display.frame_generation == crate::settings::FrameGeneration::Off,
                     "display.render_scale" => display.upscaler != pengvin_game::resolution::Upscaler::Title,
@@ -789,7 +811,7 @@ impl App {
             }
             item
         }).filter(|item| !item.unavailable || item.here || item.key == app.get_focus_key()
-            || matches!(item.key.as_str(), "display.frame_generation" | "input.key_binds" | "display.upscaler_quality")).collect();
+            || matches!(item.key.as_str(), shared::NEURAL_RENDERING | "display.frame_generation" | "input.key_binds" | "display.upscaler_quality")).collect();
         // The same rows of the same layer change in place, so a row being edited keeps its place and focus. Rows of
         // another layer are new rows: a value typed for one profile and not applied goes with that profile's rows
         // instead of staying in an editor that would write it to the next one.
@@ -1000,6 +1022,8 @@ impl App {
             delta: s(row.delta.map_or_else(String::new, |delta| format!("{delta:+.1}%"))),
             baseline: s(row.baseline),
             problem: s(row.problem),
+            instrumented: row.instrumented,
+            replay: row.replay,
         }).collect();
         app.set_reading_history(false);
         app.set_benchmark_folder(if dir.is_dir() { s(dir.to_string_lossy()) } else { s("") });
@@ -1007,7 +1031,8 @@ impl App {
     }
 
     /// Opens one export on the details page. A file that cannot be read is reported on the page.
-    fn show_details(&self, run_id: &str) {
+    fn show_details(&self, run_id: &str, offscreen: bool) {
+        self.reset_replay();
         let app = self.app();
         app.set_page(Page::Details);
         app.set_benchmark_detail_id(s(run_id));
@@ -1017,6 +1042,7 @@ impl App {
         let meta = std::fs::metadata(&path).and_then(|data| data.modified()).map(benchmark::when).unwrap_or_default();
         app.set_benchmark_detail_meta(s(meta));
         app.set_benchmark_detail_scenes(view::model(Vec::new()));
+        app.set_benchmark_detail_work(Default::default());
         let mut report = match details::read(&path) {
             Ok(report) => report,
             Err(error) => {
@@ -1110,8 +1136,13 @@ impl App {
                     .collect(),
             )
         };
+        app.set_benchmark_detail_work(facts(report.work));
         app.set_benchmark_detail_system(facts(report.system));
         app.set_benchmark_detail_settings(facts(report.settings));
+        let folder = crate::frame_work::folder(run_id);
+        if folder.is_dir() {
+            self.open_replay(folder, offscreen);
+        }
     }
 
     fn export_benchmark(&self, run_id: &str) {
@@ -1154,6 +1185,7 @@ impl App {
     }
 
     fn back_to_benchmark(&self) {
+        self.reset_replay();
         self.app().set_page(Page::Benchmark);
         self.fill_benchmarks();
     }
@@ -1188,7 +1220,7 @@ impl App {
             Activity::Playing => (Shown::Playing, "Starting…", "pengvin run".to_owned()),
             Activity::SettingUp(step) => (Shown::SettingUp, "Installing…", format!("pengvin setup {}", step.name())),
             Activity::Updating => (Shown::Updating, "Syncing with Radicle", "pengvin update".to_owned()),
-            Activity::Benchmarking => (Shown::Benchmarking, "Starting benchmark…", "pengvin benchmark".to_owned()),
+            Activity::Benchmarking(_) => (Shown::Benchmarking, "Starting benchmark…", "pengvin benchmark".to_owned()),
         };
         app.set_stopping(false);
         app.set_force_available(false);
@@ -1336,12 +1368,12 @@ impl App {
                     Done::Updated(install::update(&reporter, channel, &source, restore.as_deref(), clean_builds))
                 });
             }
-            Activity::Benchmarking => {
+            Activity::Benchmarking(mode) => {
                 app.set_page(Page::Benchmark);
                 app.set_benchmark_status(s("Starting benchmark…"));
                 work(move || {
                     if let Some(session) = &experiments { session.stop_for_play(); }
-                    let ran = benchmark::run(config.as_deref(), profile.as_deref(), &reporter);
+                    let ran = benchmark::run(config.as_deref(), profile.as_deref(), mode, &reporter);
                     if let Some(session) = &experiments { session.resume(); }
                     Done::Benchmarked(ran)
                 });
@@ -1368,7 +1400,7 @@ impl App {
                     Said::Installing(stage) => {
                         state.output.line(&stage);
                         app.set_job(s(&stage));
-                        if matches!(state.activity, Activity::Playing | Activity::Benchmarking) {
+                        if matches!(state.activity, Activity::Playing | Activity::Benchmarking(_)) {
                             app.set_shader_stage(s(stage));
                         }
                         stepped = true;
@@ -1382,7 +1414,10 @@ impl App {
                     }
                     Said::Event(Event::BenchmarkStarted { run }) => {
                         state.output.line(&format!("benchmark {run} started"));
-                        app.set_benchmark_status(s("Benchmark running"));
+                        app.set_benchmark_status(s(match state.activity {
+                            Activity::Benchmarking(BenchmarkMode::Record { .. }) => "Recording Rush hour…",
+                            _ => "Benchmark running",
+                        }));
                     }
                     Said::Event(Event::BenchmarkEnded {
                         run, status, path, ..
@@ -1391,9 +1426,9 @@ impl App {
                             .as_ref()
                             .map_or_else(String::new, |path| format!(", export {}", short(path)));
                         state.output.line(&format!("benchmark {run}: {status}{export}"));
-                        state.benchmark_report = path.as_ref().map(|_| "Report saved.");
-                        if let Some(message) = state.benchmark_report {
-                            app.set_benchmark_status(s(message));
+                        state.benchmark_report = path.map(|_| run);
+                        if state.benchmark_report.is_some() {
+                            app.set_benchmark_status(s("Report saved."));
                         }
                     }
                     Said::Event(Event::Note { text }) => state.output.line(&text),
@@ -1412,7 +1447,7 @@ impl App {
                             (_, Stage::Finished) => "Finishing…",
                         };
                         app.set_job(s(message));
-                        if state.activity == Activity::Benchmarking {
+                        if matches!(state.activity, Activity::Benchmarking(_)) {
                             app.set_benchmark_status(s(message));
                         }
                         app.set_job_progress(0.0);
@@ -1467,6 +1502,13 @@ impl App {
     fn finished(&self, done: Done, stopped: bool, signalled: bool) {
         self.drain();
         let app = self.app();
+        let replay = {
+            let state = self.state.borrow();
+            (matches!(state.activity, Activity::Benchmarking(BenchmarkMode::Record { .. }))
+                && matches!(&done, Done::Benchmarked(Ok(code)) if *code == ExitCode::SUCCESS)
+                && !stopped && !state.closing && app.get_page() == Page::Benchmark)
+                .then(|| state.benchmark_report.clone()).flatten()
+        };
         let restart = matches!(&done, Done::Updated(Ok(Updated::To(_)))) && !stopped;
         let recorded = matches!(&done, Done::Played | Done::Benchmarked(_))
             || matches!(&done, Done::Panicked) && self.state.borrow().activity == Activity::Playing;
@@ -1522,8 +1564,8 @@ impl App {
                 Done::Benchmarked(Ok(code)) => {
                     app.set_benchmark_status(s(if code == ExitCode::from(130) {
                         "Benchmark cancelled"
-                    } else if let Some(message) = state.benchmark_report {
-                        message
+                    } else if state.benchmark_report.is_some() {
+                        "Report saved."
                     } else if code == ExitCode::SUCCESS {
                         "Benchmark finished"
                     } else {
@@ -1544,7 +1586,7 @@ impl App {
         self.show_output();
         self.fill_quick_monitors();
         self.fill_steps();
-        self.fill_benchmarks();
+        if let Some(id) = replay { self.show_details(&id, false); } else { self.fill_benchmarks(); }
         self.show_draft();
         if app.get_page() == Page::Captures && !closing { self.fill_captures(false); }
         if closing && (saved || signalled) {
@@ -2185,6 +2227,9 @@ impl App {
             if me.app().get_page() == Page::Photos {
                 me.show_photo(-1, false);
             }
+            if page != Page::Details && me.app().get_page() == Page::Details {
+                me.reset_replay();
+            }
             let access = me.read_access();
             me.app().set_page(page);
             if matches!(page, Page::Settings | Page::Experiments | Page::Profiles) {
@@ -2292,12 +2337,15 @@ impl App {
             me.preference_saved(saved);
         });
         let me = self.clone();
-        app.on_benchmark(move || me.start(Activity::Benchmarking));
+        app.on_benchmark(move || me.start(Activity::Benchmarking(BenchmarkMode::Performance)));
+        let me = self.clone();
+        app.on_record_frames(move |images| me.start(Activity::Benchmarking(BenchmarkMode::Record { images })));
+        self.connect_replay();
         self.wire_experiments();
         let me = self.clone();
         app.on_export_benchmark(move |id| me.export_benchmark(&id));
         let me = self.clone();
-        app.on_open_benchmark(move |id| me.show_details(&id));
+        app.on_open_benchmark(move |id| me.show_details(&id, false));
         let me = self.clone();
         app.on_rename_benchmark(move |id, name| me.rename_benchmark(&id, &name));
         let me = self.clone();
@@ -2969,7 +3017,16 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     });
     surface.save(&folder.join("experiments-running.png"))?;
     if let Some(export) = benchmark::exports(&benchmark::folder()).first() {
-        app.show_details(&export.run_id);
+        app.app().set_page(Page::Benchmark);
+        app.app().set_frame_options(true);
+        surface.save(&folder.join("benchmark-frames.png"))?;
+        app.app().set_frame_options(false);
+        app.show_details(&export.run_id, true);
+        let replay = app.ui.global::<pengvin_gui::Replay>();
+        if replay.get_shown() {
+            surface.save(&folder.join("frame-replay.png"))?;
+            replay.set_shown(false);
+        }
         let path = folder.join("details.png");
         surface.save(&path)?;
         println!("{}", path.display());
@@ -3035,6 +3092,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         desk: RefCell::default(),
         mods: RefCell::new(mods::Shelf::new(pengvin_core::paths::mods())),
         capture: RefCell::default(),
+        replay: RefCell::default(),
         ui,
         state: RefCell::new(State {
             card_hidden: None,
@@ -3460,6 +3518,47 @@ mod tests {
         }
         let (section, name) = key.split_once('.').unwrap();
         table.get(section)?.get(name).cloned()
+    }
+
+    #[test]
+    fn a_profile_can_disable_inherited_neural_rendering_when_the_model_is_unavailable() {
+        let deps = tempfile::tempdir().unwrap();
+        let config = format!(
+            "[paths]\ndeps = {:?}\n[display]\nneural_rendering = true\n[profile.a.display]\nhdr = true\n",
+            deps.path(),
+        );
+        let (_surface, _folder, file, app) = settings_window(&config, Some("a"), "Graphics");
+        let key = shared::NEURAL_RENDERING;
+        let row = item(&app, key);
+        assert!(row.on && !row.unavailable);
+        app.app().invoke_set_switch(key.into(), false);
+        refreshed(&app, &file);
+        assert_eq!(written(&file, Some("a"), key), Some(false.into()));
+        assert_eq!(written(&file, None, key), Some(true.into()));
+        let row = item(&app, key);
+        assert!(!row.on && row.unavailable && row.resettable);
+        app.app().invoke_clear(key.into());
+        refreshed(&app, &file);
+        assert_eq!(written(&file, Some("a"), key), None);
+        assert!(item(&app, key).on);
+    }
+
+    #[test]
+    fn neural_rendering_follows_the_card_picked_for_play() {
+        let (_surface, _folder, _file, app) = settings_window("", None, "Graphics");
+        let card = |vendor, device| Adapter {
+            vendor, device, name: String::new(), integrated: false, local_vram_mib: 0, preference: 0,
+        };
+        {
+            let mut state = app.state.borrow_mut();
+            state.snapshot.as_mut().unwrap().loaded.as_mut().unwrap().driver.family = crate::settings::Family::Nvidia;
+            state.gpus = vec![card(0x10de, 0x2487), card(0x1002, 0x7550), card(0x1002, 0x744c)];
+        }
+        for (gpu, supported) in [(0, false), (1, true), (2, false)] {
+            app.state.borrow_mut().gpu = gpu;
+            app.fill_settings();
+            assert_eq!(app.settings.iter().any(|row| row.key == shared::NEURAL_RENDERING), supported);
+        }
     }
 
     #[test]

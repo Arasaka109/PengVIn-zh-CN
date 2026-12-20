@@ -19,12 +19,25 @@ const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
 const NVXRT: &str = "https://codeload.github.com/HoppCX/dlssg-amd/tar.gz/784abb8c43f1d0086690fdb0406feb8958f9b88e";
 const SDK: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689";
-const SR: &str = "libnvidia-ngx-dlss.so";
-const SR_HASH: &str = "30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6";
-const RR: &str = "libnvidia-ngx-dlssd.so";
-const RR_HASH: &str = "a5d59de18841f15779039dda567a15dd723ba737915f489271fdb5f109fbfb96";
-const FG: &str = "libnvidia-ngx-dlssg.so";
-const FG_HASH: &str = "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7";
+
+struct SdkLibrary {
+    name: &'static str,
+    sha256: &'static str,
+}
+
+const SR: SdkLibrary = SdkLibrary {
+    name: "libnvidia-ngx-dlss.so",
+    sha256: "30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6",
+};
+const RR: SdkLibrary = SdkLibrary {
+    name: "libnvidia-ngx-dlssd.so",
+    sha256: "a5d59de18841f15779039dda567a15dd723ba737915f489271fdb5f109fbfb96",
+};
+const FG: SdkLibrary = SdkLibrary {
+    name: dlssg::LIBRARY_NAME,
+    sha256: "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7",
+};
+
 const SHIM: &str = include_str!("../../../../crates/pengvin-nvml/src/lib.rs");
 const SCALAR_MMA: &str = include_str!("../../../../patches/dlssg-amd-scalar-mma.patch");
 const BUILD: &[tool::Need] = &[
@@ -165,10 +178,10 @@ pub(super) fn native_ready(
     files: &Files,
     verified: impl Fn(&Path, &str) -> bool,
 ) -> Option<ngx::Libraries> {
-    if !files.native || !verified(&files.folder().join(SR), SR_HASH) {
+    if !files.native || !SR.verified_in(files.folder(), &verified) {
         return None;
     }
-    let reconstruction = verified(&files.folder().join(RR), RR_HASH);
+    let reconstruction = RR.verified_in(files.folder(), &verified);
     if !reconstruction && files.native_reconstruction().is_some() {
         return None;
     }
@@ -200,10 +213,10 @@ fn kernels(cache: &Path) -> bool {
     let Ok(stamp) = fs::read_to_string(cache.join("setup-done.txt")) else {
         return false;
     };
-    let Ok(modules) = fs::read_to_string(cache.join(format!("modules-{}.txt", &FG_HASH[..16]))) else {
+    let Ok(modules) = fs::read_to_string(cache.join(format!("modules-{}.txt", &FG.sha256[..16]))) else {
         return false;
     };
-    stamp.lines().any(|line| line.starts_with(FG_HASH))
+    stamp.lines().any(|line| line.starts_with(FG.sha256))
         && !modules.is_empty()
         && modules.lines().all(|line| {
             let mut fields = line.split_whitespace();
@@ -252,7 +265,7 @@ impl Mma {
 }
 
 pub fn dlssg_ready(dir: &Path) -> bool {
-    dlssg::library_in(dir).is_some_and(|lib| verified(&lib, FG_HASH))
+    dlssg::library_in(dir).is_some_and(|lib| verified(&lib, FG.sha256))
         && Mma::of(&gpus()).installed(&cache(dir))
         && binary(&dir.join(NVML))
         && binary(&dir.join("nvxrt/libVkLayer_nvxrt.so"))
@@ -790,18 +803,24 @@ fn sdk_license() -> Download {
     }
 }
 
-fn sdk_library(name: &str, sha256: &'static str) -> Download {
-    Download {
-        name: name.to_owned(),
-        url: format!("{SDK}/lib/Linux_x86_64/rel/{name}.310.9.16"),
-        sha256,
+impl SdkLibrary {
+    fn verified_in(&self, dir: &Path, verify: &impl Fn(&Path, &str) -> bool) -> bool {
+        verify(&dir.join(self.name), self.sha256)
+    }
+
+    fn download(&self) -> Download {
+        Download {
+            name: self.name.to_owned(),
+            url: format!("{SDK}/lib/Linux_x86_64/rel/{}.310.9.16", self.name),
+            sha256: self.sha256,
+        }
     }
 }
 
 pub fn native_downloads(files: &Files) -> Vec<Download> {
-    let mut downloads = vec![sdk_license(), sdk_library(SR, SR_HASH)];
+    let mut downloads = vec![sdk_license(), SR.download()];
     if files.native_reconstruction().is_some() {
-        downloads.push(sdk_library(RR, RR_HASH));
+        downloads.push(RR.download());
     }
     downloads
 }
@@ -809,7 +828,7 @@ pub fn native_downloads(files: &Files) -> Vec<Download> {
 pub fn dlssg_downloads() -> [Download; 3] {
     [
         sdk_license(),
-        sdk_library(FG, FG_HASH),
+        FG.download(),
         Download {
             name: "dlssg-amd.tar.gz".to_owned(),
             url: NVXRT.to_owned(),
@@ -848,7 +867,7 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         &stage.join("LICENSE.txt"),
         reporter,
     )?;
-    fetch(&library.url, library.sha256, &stage.join(FG), reporter)?;
+    fetch(&library.url, library.sha256, &stage.join(FG.name), reporter)?;
     let src = unpack(&work, &source.url, source.sha256, "source", reporter)?;
     if !mma.scalar.is_empty() {
         let patch = work.join("scalar-mma.patch");
@@ -888,7 +907,7 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     let translate = |target: &Path| {
         let mut cmd = Command::new("bash");
         cmd.arg(src.join("tools/dlssg-setup"))
-            .arg(stage.join(FG))
+            .arg(stage.join(FG.name))
             .arg(target)
             .env_remove("PTXC_SCALAR_MMA")
             .env_remove("NVXRT_T1_DIR");
@@ -945,7 +964,7 @@ mod tests {
 
         files.reconstruction = Reconstruction::A;
         assert!(!files.native_only());
-        assert!(!super::native_downloads(&files).iter().any(|d| d.name == super::RR));
+        assert!(!super::native_downloads(&files).iter().any(|d| d.name == super::RR.name));
         assert!(super::native_ready(&files, sr_only).is_some());
 
         files.reconstruction = Reconstruction::F;

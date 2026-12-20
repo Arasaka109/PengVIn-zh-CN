@@ -62,6 +62,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::ledger::Windows;
+use crate::run::driver::NVIDIA;
 use pengvin_game::hooks::{Outcome, Resume, SiteRegs, Span, TitleWrites, WriteSite};
 use pengvin_loader::detour::DetourError;
 
@@ -300,8 +301,6 @@ fn cpu_pool_writeback(regs: &SiteRegs) -> bool {
         && pengvin_linux::title::read(caller) == Some(POOL_CALL)
         && pengvin_linux::title::read(globals) == Some([regs.rcx, regs.rdx])
 }
-
-const NVIDIA: u32 = 0x10DE;
 
 fn announce_writeback(regs: &SiteRegs, vendor: Option<u32>) {
     if vendor == Some(NVIDIA) && cpu_pool_writeback(regs) {

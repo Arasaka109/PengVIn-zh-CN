@@ -10,7 +10,8 @@ pub static HOOK_GATE: AtomicU64 = AtomicU64::new(0);
 pub const WKTT_KEY: u32 = 0x8aa15692;
 pub const STATION_KEY: u32 = 0x53504f54; // private Spotify label and station identity
 const STOCK_COUNT: usize = 141;
-const STOCK_UNLOCKED: usize = 22;
+const MIN_UNLOCKED: usize = 22;
+const MAX_ALLOCATIONS: u8 = 8;
 const TABLE_BYTES: usize = (STOCK_COUNT + 1) * 8;
 const MANAGER: usize = 0xab5cdf8;
 const NAMES: [&str; 13] = [
@@ -33,10 +34,16 @@ pub struct Title {
     cinematic: u64,
     vehicle: crate::receiver::Vehicle,
     pub station: usize,
-    original: Vec<u8>,
-    published: Vec<u8>,
+    allocations: u8,
     pub manager: usize,
     personal: usize,
+}
+pub(crate) fn unlocked_count(s: &Services) -> Option<u32> {
+    let manager = s.ptr(s.host.base + MANAGER)?;
+    let count = s.u32(manager + 0x964)?;
+    (s.u32(manager + 0x840)? == (STOCK_COUNT + 1) as u32
+        && (MIN_UNLOCKED as u32 + 1..=STOCK_COUNT as u32 + 1).contains(&count))
+    .then_some(count)
 }
 impl Drop for Title {
     fn drop(&mut self) {
@@ -342,8 +349,7 @@ impl Title {
             cinematic,
             vehicle: crate::receiver::Vehicle::default(),
             station: 0,
-            original: Vec::new(),
-            published: Vec::new(),
+            allocations: 0,
             manager: 0,
             personal,
         })
@@ -355,66 +361,91 @@ impl Title {
         s.native(self.natives[i], args)
     }
     pub fn register(&mut self, s: &Services) -> Result<bool, &'static str> {
+        // All membership decisions use a locked live registry, including the
+        // already-registered path: save loading can reorder or replace it.
+        let _lock = s.lock().ok_or("radio lock unavailable")?;
         let Some(manager) = s.ptr(s.host.base + MANAGER) else {
+            HOOK_GATE.store(0, Ordering::Release);
             return Ok(false);
         };
-        if self.station != 0 {
-            return if manager == self.manager
-                && s.ptr(manager + 0x40 + STOCK_UNLOCKED * 8) == Some(self.station)
-                && s.u32(manager + 0x840) == Some((STOCK_COUNT + 1) as u32)
-                && s.u32(manager + 0x964) == Some((STOCK_UNLOCKED + 1) as u32)
-            {
-                Ok(true)
-            } else {
-                Err("radio registry changed")
-            };
-        }
-        if self.n(s, 0, &[]).map(|v| v[0]) != Some(STOCK_UNLOCKED as u64) {
+        let Some(total) = s.u32(manager + 0x840) else {
+            HOOK_GATE.store(0, Ordering::Release);
+            return Ok(false);
+        };
+        let Some(unlocked) = s.u32(manager + 0x964) else {
+            HOOK_GATE.store(0, Ordering::Release);
+            return Ok(false);
+        };
+        if total == 0 || unlocked < MIN_UNLOCKED as u32 {
+            HOOK_GATE.store(0, Ordering::Release);
             return Ok(false);
         }
-        // Existing broadcast indices stay unchanged. Wait only for a hidden
-        // receiver, whose index will shift, rather than requiring radio OFF.
-        let index = self.n(s, 1, &[]).ok_or("radio index unavailable")?[0];
-        if index >= STOCK_UNLOCKED as u64 && index != 255 {
-            return Ok(false);
-        }
-        let _lock = s.lock().ok_or("radio lock unavailable")?;
-        if s.ptr(s.host.base + MANAGER) != Some(manager)
-            || s.u32(manager + 0x840) != Some(141)
-            || s.u32(manager + 0x964) != Some(22)
+        let unlocked = unlocked as usize;
+        if unlocked > total as usize || !(STOCK_COUNT..=STOCK_COUNT + 1).contains(&(total as usize))
         {
             return Err("unsupported registry counts");
+        }
+        if self.station != 0 && total as usize == STOCK_COUNT + 1 {
+            let mut current = [0; TABLE_BYTES];
+            s.bytes(manager + 0x40, &mut current)
+                .ok_or("unreadable station table")?;
+            let mut slots = current.chunks_exact(8).enumerate().filter_map(|(i, p)| {
+                (u64::from_le_bytes(p.try_into().unwrap()) == self.station as u64).then_some(i)
+            });
+            if slots.next().is_some_and(|slot| slot < unlocked) && slots.next().is_none() {
+                self.manager = manager;
+                HOOK_GATE.store(1, Ordering::Release);
+                return Ok(true);
+            }
+            return Err("radio registry changed");
+        }
+        HOOK_GATE.store(0, Ordering::Release);
+        if total as usize != STOCK_COUNT {
+            return Err("unsupported registry counts");
+        }
+        // Existing unlocked indices stay unchanged; hidden receivers shift.
+        let index = self.n(s, 1, &[]).ok_or("radio index unavailable")?[0];
+        if index >= unlocked as u64 && index != 255 {
+            return Ok(false);
         }
         let mut descriptor = None;
         let mut original = vec![0; TABLE_BYTES];
         s.bytes(manager + 0x40, &mut original)
             .ok_or("unreadable station table")?;
         let mut order = 0u32;
-        for i in 0..141 {
+        let mut plain = 0;
+        let mut wktt = 0;
+        for i in 0..STOCK_COUNT {
             let station = s.ptr(manager + 0x40 + i * 8).ok_or("unreadable station")?;
             let data = s.ptr(station + 0x360).ok_or("unreadable descriptor")?;
             let key = s.u32(data + 8).ok_or("unreadable station key")?;
             let flags = s.u32(data + 1).ok_or("unreadable flags")?;
-            if s.u8(data) != Some(0x10)
-                || (key == WKTT_KEY) != (i == 20)
-                || key == STATION_KEY
-                || (i < 22 && flags & 0x3c != 0)
-            {
+            if s.u8(data) != Some(0x10) || key == STATION_KEY || station == self.station {
                 return Err("unsupported registry identity");
             }
-            if i == 20 && s.u32(data + 12) != Some(22000) {
-                return Err("unsupported station order");
+            if key == WKTT_KEY {
+                wktt += 1;
+                if i >= unlocked || s.u32(data + 12) != Some(22000) {
+                    return Err("unsupported station order");
+                }
             }
-            if i < STOCK_UNLOCKED {
+            if i < unlocked {
+                plain += usize::from(flags & 0x3c == 0);
                 order = order.max(s.u32(data + 12).ok_or("unreadable station order")?);
             }
-            if key == 0xc774fde1 && flags & 0x3c == 0x10 && s.u32(data + 0x3c) == Some(0) {
+            if key == 0xc774fde1 && s.u32(data + 0x3c) == Some(0) {
                 let mut d = Box::new([0; 80]);
                 s.bytes(data, &mut *d).ok_or("unreadable template")?;
                 d[1..5].copy_from_slice(&(flags & !0x3c).to_le_bytes());
                 d[8..12].copy_from_slice(&STATION_KEY.to_le_bytes());
                 descriptor = Some(d);
             }
+        }
+        if wktt != 1 || plain < MIN_UNLOCKED {
+            return Err("unsupported registry identity");
+        }
+        if self.allocations >= MAX_ALLOCATIONS {
+            return Err("station allocation limit reached (8 per session)");
         }
         let mut d = descriptor.ok_or("silent station template missing")?;
         d[12..16].copy_from_slice(
@@ -423,6 +454,7 @@ impl Title {
                 .ok_or("station order overflow")?
                 .to_le_bytes(),
         );
+        self.allocations += 1;
         let station = s
             .call(0x4f97130, &[0x660])
             .filter(|v| *v != 0)
@@ -436,57 +468,103 @@ impl Title {
         let mut current = vec![0; TABLE_BYTES];
         s.bytes(manager + 0x40, &mut current)
             .ok_or("unreadable station table")?;
-        if current != original {
+        if current != original
+            || s.ptr(s.host.base + MANAGER) != Some(manager)
+            || s.u32(manager + 0x840) != Some(total)
+            || s.u32(manager + 0x964) != Some(unlocked as u32)
+        {
             return Err("station changed during construction");
         }
         let mut published = original.clone();
-        published.copy_within(
-            STOCK_UNLOCKED * 8..STOCK_COUNT * 8,
-            (STOCK_UNLOCKED + 1) * 8,
-        );
-        published[STOCK_UNLOCKED * 8..(STOCK_UNLOCKED + 1) * 8]
+        published.copy_within(unlocked * 8..STOCK_COUNT * 8, (unlocked + 1) * 8);
+        published[unlocked * 8..(unlocked + 1) * 8]
             .copy_from_slice(&(station as u64).to_le_bytes());
         if s.write(manager + 0x40, &published).is_none()
             || s.write(manager + 0x840, &((STOCK_COUNT + 1) as u32).to_le_bytes())
                 .is_none()
-            || s.write(
-                manager + 0x964,
-                &((STOCK_UNLOCKED + 1) as u32).to_le_bytes(),
-            )
-            .is_none()
+            || s.write(manager + 0x964, &((unlocked + 1) as u32).to_le_bytes())
+                .is_none()
         {
             // Restore the full original table, including its unused tail slot.
-            let _ = s.write(manager + 0x40, &original);
-            let _ = s.write(manager + 0x840, &(STOCK_COUNT as u32).to_le_bytes());
-            let _ = s.write(manager + 0x964, &(STOCK_UNLOCKED as u32).to_le_bytes());
-            return Err("station publication failed; original registry restored");
+            let restored = s.write(manager + 0x40, &original).is_some()
+                & s.write(manager + 0x840, &(STOCK_COUNT as u32).to_le_bytes())
+                    .is_some()
+                & s.write(manager + 0x964, &(unlocked as u32).to_le_bytes())
+                    .is_some();
+            return Err(if restored {
+                "station publication failed; original registry restored"
+            } else {
+                "station publication and rollback failed"
+            });
         }
-        self.published = published;
+        let recovered = self.station != 0;
         self.station = station;
-        self.original = original;
         self.manager = manager;
+        if recovered {
+            self.vehicle = crate::receiver::Vehicle::default();
+            let personal = unsafe { sr_personal_create() } as usize;
+            if personal == 0 {
+                return Err("personal receiver reset failed");
+            }
+            unsafe { sr_personal_destroy(self.personal as *mut _) };
+            self.personal = personal;
+        }
         HOOK_GATE.store(1, Ordering::Release);
         s.host
-            .log("Spotify Radio: Spotify station added; all 22 original stations retained");
+            .log("Spotify Radio: Spotify station added; all unlocked stations retained");
         Ok(true)
     }
     pub fn restore(&self, s: &Services) {
+        HOOK_GATE.store(0, Ordering::Release);
         if self.station == 0 {
             return;
         }
-        if let Some(_lock) = s.lock()
-            && s.ptr(s.host.base + MANAGER) == Some(self.manager)
-            && s.u32(self.manager + 0x840) == Some((STOCK_COUNT + 1) as u32)
-            && s.u32(self.manager + 0x964) == Some((STOCK_UNLOCKED + 1) as u32)
+        let Some(_lock) = s.lock() else { return };
+        let Some(manager) = s.ptr(s.host.base + MANAGER) else {
+            return;
+        };
+        let Some(unlocked) = s.u32(manager + 0x964) else {
+            return;
+        };
+        if s.u32(manager + 0x840) != Some((STOCK_COUNT + 1) as u32)
+            || !(MIN_UNLOCKED + 1..=STOCK_COUNT + 1).contains(&(unlocked as usize))
         {
-            let mut current = vec![0; TABLE_BYTES];
-            if s.bytes(self.manager + 0x40, &mut current).is_some() && current == self.published {
-                let _ = s.write(self.manager + 0x40, &self.original);
-                let _ = s.write(self.manager + 0x840, &(STOCK_COUNT as u32).to_le_bytes());
-                let _ = s.write(self.manager + 0x964, &(STOCK_UNLOCKED as u32).to_le_bytes());
-            }
+            return;
         }
-        // The title may retain station/descriptor references; title allocations remain title-owned.
+        let mut current = vec![0; TABLE_BYTES];
+        if s.bytes(manager + 0x40, &mut current).is_none() {
+            return;
+        }
+        let slots: Vec<_> = current
+            .chunks_exact(8)
+            .enumerate()
+            .filter(|(_, p)| u64::from_le_bytes((*p).try_into().unwrap()) == self.station as u64)
+            .map(|(i, _)| i)
+            .collect();
+        let [slot] = slots.as_slice() else { return };
+        if *slot >= unlocked as usize {
+            return;
+        }
+        let mut removed = current.clone();
+        removed.copy_within((slot + 1) * 8..TABLE_BYTES, slot * 8);
+        removed[STOCK_COUNT * 8..].fill(0);
+        if s.write(manager + 0x40, &removed).is_none()
+            || s.write(manager + 0x840, &(STOCK_COUNT as u32).to_le_bytes())
+                .is_none()
+            || s.write(manager + 0x964, &(unlocked - 1).to_le_bytes())
+                .is_none()
+        {
+            let restored = s.write(manager + 0x40, &current).is_some()
+                & s.write(manager + 0x840, &((STOCK_COUNT + 1) as u32).to_le_bytes())
+                    .is_some()
+                & s.write(manager + 0x964, &unlocked.to_le_bytes()).is_some();
+            s.host.log(if restored {
+                "Spotify Radio: station removal failed; live registry restored"
+            } else {
+                "Spotify Radio: station removal and rollback failed"
+            });
+        }
+        // The title may retain station/descriptor references; never free them.
     }
     fn coords(&self, s: &Services, entity: [u64; 2]) -> Option<Vec3> {
         let v = self.n(s, 8, &[entity[0], entity[1], 1])?;

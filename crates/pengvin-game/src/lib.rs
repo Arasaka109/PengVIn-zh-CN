@@ -29,6 +29,7 @@ pub mod hdr_calibration;
 pub mod job_workers;
 pub mod mips;
 pub mod model_lists;
+pub mod native_pause;
 pub mod pad_effects;
 pub mod phone_exposure;
 pub mod recording_threads;
@@ -37,13 +38,16 @@ pub mod render_phases;
 pub mod resolution;
 pub mod rt_local_shadows;
 pub mod script_heap;
+pub mod spin_fixes;
 pub mod table_copies;
 pub mod title_frees;
 pub mod transient_pages;
+pub mod tupdate;
 pub mod ultrawide;
 pub mod vehicle_pool;
 pub mod watchdog;
 pub mod weather;
+pub mod x3d_fixes;
 
 pub fn rico_image(base: usize, info: &pengvin_pe::ImageInfo) -> rico::image::Image {
     const SCN_MEM_EXECUTE: u32 = 0x2000_0000;

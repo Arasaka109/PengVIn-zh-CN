@@ -3,6 +3,7 @@
 //! never generated. The mods' overlay is painted on the card and composed as a plane on every path
 //! ([`ModOverlay`]).
 
+pub mod console;
 pub(crate) mod encode;
 pub(crate) use pengvin_canvas::font;
 mod layout;

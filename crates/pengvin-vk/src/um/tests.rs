@@ -547,6 +547,90 @@ fn a_pass_moves_at_most_a_step_home_or_back_to_ram() {
 }
 
 #[test]
+fn cold_returns_and_promotions_keep_making_progress_across_passes() {
+    // A short final page can leave less than a whole cold page in the return budget.
+    for (active_mib, marked, idle, cold, free_mib) in [
+        (0usize, false, 96, 32, 128),
+        (34, true, 1, 18, 64),
+        (34, false, 1, 18, 64),
+        (64, true, 1, 33, 64),
+        (98, false, 1, 50, 64),
+        (33, true, 1, 32, 66),
+    ] {
+        let active = (active_mib * MIB).div_ceil(GRAIN as usize);
+        let mut snapshot = pager(&vec![false; active], vec![]);
+        for pool in snapshot.pools.iter_mut().flatten() {
+            pool.0 = true;
+            pool.3[0].last = 10_000;
+        }
+        let tail = active_mib * MIB % GRAIN as usize;
+        if tail != 0 {
+            snapshot.pools[active - 1].as_mut().unwrap().1 = tail as u64;
+            for (len, id, _) in snapshot.views.values_mut() {
+                if *id as usize == active - 1 {
+                    *len = tail;
+                }
+            }
+        }
+        let marks = if marked { on_card(active) } else { Vec::new() };
+        snapshot.pools.extend(committed(&vec![false; idle]).pools);
+        let mut borrowed = pager(&vec![true; cold], vec![]);
+        for pool in borrowed.pools.iter_mut().flatten() {
+            pool.3[0].had_title_view = true;
+        }
+        snapshot.pools.extend(borrowed.pools);
+        let mut free = GIB + free_mib * MIB as u64;
+        for tick in 10_000..10_004 {
+            let picked = pick_moves_with_available(&snapshot, &marks, tick, free, GIB, 0, false, i64::MAX, || 8 * GIB as usize);
+            let moved: u64 = picked.up.iter().chain(&picked.kept_down).chain(&picked.down).map(|p| p.bytes).sum();
+            assert!(moved <= RESIDENCY_STEP);
+            if tick == 10_000 && active > 0 {
+                assert!(!picked.up.is_empty() && picked.up.iter().all(|p| (p.id as usize) < active));
+            }
+            for p in picked.up {
+                snapshot.pools[p.id as usize].as_mut().unwrap().3[0].card = true;
+                free -= p.bytes;
+            }
+            for p in picked.kept_down.into_iter().chain(picked.down) {
+                snapshot.pools[p.id as usize].as_mut().unwrap().3[0].card = false;
+                free += p.bytes;
+            }
+            if snapshot.pools[active + idle..].iter().flatten().any(|pool| pool.3[0].card) {
+                assert!(free >= GIB + RESIDENCY_STEP, "cold pages stranded after tick {tick}");
+            }
+        }
+        for (want_card, _, _, pages, _) in snapshot.pools.iter().flatten() {
+            assert_eq!(pages[0].card, *want_card, "active_mib={active_mib}, marked={marked}");
+        }
+    }
+}
+
+#[test]
+fn a_full_step_of_cold_pages_leaves_room_for_an_active_texture() {
+    let count = (RESIDENCY_STEP / GRAIN) as usize;
+    let mut card = vec![true; count + 1];
+    card[count] = false;
+    let mut snapshot = pager(&card, vec![]);
+    for pool in snapshot.pools.iter_mut().flatten() {
+        pool.3[0].had_title_view = true;
+    }
+    let marks = [(B + count * GRAIN as usize, GRAIN as usize, Keep::Card)];
+
+    let minimum = (GIB + RESIDENCY_STEP) as usize;
+    let cases = [
+        (minimum, i64::MAX, count - 1),
+        (minimum, (RESIDENCY_STEP + GRAIN) as i64, 1),
+        (minimum - 1, i64::MAX, 0),
+    ];
+    for (available, room, returns) in cases {
+        let picked = pick_moves_with_available(&snapshot, &marks, 10_000, 8 * GIB, GIB, 0, false, room, || available);
+
+        assert_eq!(ids(&picked.up), [count as u32]);
+        assert_eq!(picked.kept_down.len(), returns);
+    }
+}
+
+#[test]
 fn a_pool_without_a_redirect_is_still_promoted_beside_one_with_it() {
     // Pool 0's B redirected, pool 1's not; both marked to stay on the card, both in RAM.
     let snapshot = pager(&[false, false], vec![(B, GRAIN as usize)]);
@@ -598,4 +682,65 @@ fn an_arena_a_page_short_of_the_space_holds_the_title_below_the_heaps_window() {
     let memory = crate::vk::host::TitleMemory::Rebased { base: 0xe0_0000_0000, size: SPACE.1 as u64 - K64 as u64 };
     assert!(holds_title(memory, HOST_WINDOW.floor));
     assert!(!holds_title(memory, SPACE.1));
+}
+
+#[test]
+fn all_marked_checks_single_and_multi_word_spans_across_word_boundaries() {
+    // 6 words = 384 pages (64 KiB each), covering single-word edges and 2..4-word spans.
+    let map: Vec<AtomicU64> = (0..6).map(|_| AtomicU64::new(0)).collect();
+    let set_range = |first_page: usize, count: usize, on: bool| {
+        mark(&map, first_page * K64, count * K64, on);
+    };
+
+    // Single-word edge cases: bit 0, bit 63, full 64-page word, and unaligned byte range.
+    for &(first_page, count) in &[(0, 1), (63, 1), (0, 64), (17, 19)] {
+        for word in &map {
+            word.store(0, Ordering::Relaxed);
+        }
+        assert!(!all_marked(&map, first_page * K64, count * K64));
+        set_range(first_page, count, true);
+        assert!(all_marked(&map, first_page * K64, count * K64));
+        assert!(all_marked(&map, first_page * K64 + 123, count * K64 - 200.min(count * K64 - 1)));
+        // Missing one bit inside the range fails.
+        set_range(first_page + count / 2, 1, false);
+        assert!(!all_marked(&map, first_page * K64, count * K64));
+    }
+
+    // Multi-word spans: 2-word straddle, 3-word (full middle word), and 4-word unaligned span.
+    for &(first_page, count) in &[
+        (60, 10),   // words 0..=1
+        (62, 70),   // words 0..=2 (full middle word 1)
+        (15, 200),  // words 0..=3 (full middle words 1 and 2)
+        (64, 128),  // exact word boundaries: words 1..=2
+    ] {
+        for word in &map {
+            word.store(0, Ordering::Relaxed);
+        }
+        set_range(first_page, count, true);
+        assert!(all_marked(&map, first_page * K64, count * K64), "all set for {first_page}+{count}");
+        // Unset bits outside the span do not affect the result.
+        if first_page > 0 {
+            assert!(!all_marked(&map, (first_page - 1) * K64, (count + 1) * K64));
+        }
+        assert!(!all_marked(&map, first_page * K64, (count + 1) * K64));
+
+        // Clearing a single bit in the first, middle, or last word must return false.
+        for &drop_page in &[first_page, first_page + count / 2, first_page + count - 1] {
+            set_range(drop_page, 1, false);
+            assert!(
+                !all_marked(&map, first_page * K64, count * K64),
+                "missing page {drop_page} in {first_page}+{count}"
+            );
+            set_range(drop_page, 1, true);
+        }
+        assert!(all_marked(&map, first_page * K64, count * K64));
+    }
+
+    // Zero-length checks the single page containing `at` (via `len.max(1)`).
+    for word in &map {
+        word.store(0, Ordering::Relaxed);
+    }
+    assert!(!all_marked(&map, 64 * K64 + 7, 0));
+    set_range(64, 1, true);
+    assert!(all_marked(&map, 64 * K64 + 7, 0));
 }

@@ -27,10 +27,21 @@ const DEFAULT_STARTUP: u32 = 180;
 
 use pengvin_core::measurement::{self, Task};
 
+#[cfg(feature = "launcher")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Performance,
+    Record { images: bool },
+}
+
 #[derive(clap::Parser)]
 pub(crate) struct Cli {
     #[arg(skip)]
     task: Option<Task>,
+    #[cfg(feature = "launcher")]
+    #[arg(skip)]
+    pub(crate) mode: Mode,
     #[command(flatten)]
     config: run::Config,
     /// Run an authored camera route instead of the embedded one.
@@ -218,6 +229,14 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let route = manual.as_deref().map_or(RouteSelection::BuiltIn, RouteSelection::Manual);
     let mut asked = cli.config.asked(None, cli.precompile)?;
     let mut layer = SettingsLayer::default();
+    let session_id = new_run_id()?.0;
+    #[cfg(feature = "launcher")]
+    if let Mode::Record { images } = cli.mode {
+        let dir = crate::frame_work::folder(&format!("{session_id}-1"));
+        layer.dev.frame_work = Some(Some(pengvin_core::paths::Place::new(dir)));
+        layer.dev.frame_work_at = Some(Some(crate::frame_work::rush_hour()));
+        layer.dev.frame_work_images = Some(images);
+    }
     if manual.is_none() {
         if cli.task.is_none() {
             layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
@@ -307,7 +326,6 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     {
         return Err(Failure::Config("Shader preparation is out of date.".into()));
     }
-    let session_id = new_run_id()?.0;
     let logs = &session.plan.settings.paths.logs;
     let log_path = logs.join(format!("{session_id}.log"));
     let log = File::options()
@@ -1215,7 +1233,8 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
             cards
                 .iter()
                 .filter(|card| {
-                    (card.vendor == 0x10de) == (driver.family == crate::settings::Family::Nvidia)
+                    (card.vendor == run::driver::NVIDIA)
+                        == (driver.family == crate::settings::Family::Nvidia)
                 })
                 .max_by_key(|card| (card.boot, card.memory))
                 .and_then(|card| card.device_id().map(|device| [card.vendor, device]))

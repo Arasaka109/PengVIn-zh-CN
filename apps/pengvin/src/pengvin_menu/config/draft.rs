@@ -2,6 +2,7 @@ use super::{Interval, Write, shared};
 use crate::pengvin_menu::{engine, gpu_caps, ultrawide};
 use crate::settings::{FrameGeneration, Settings};
 use pengvin_core::hud::Level;
+use pengvin_game::resolution::Upscaler;
 use pengvin_probe::Mutex;
 
 #[derive(Clone, Copy, Default)]
@@ -32,6 +33,10 @@ fn edit(sid: u32, change: impl FnOnce(&mut Draft)) {
     if matches!(sid, ids::SID_LIGHT_BAR_COLOR | ids::SID_LIGHT_BAR_LEVEL | ids::SID_LIGHT_BAR_BRIGHTNESS) {
         preview_light_bar();
     }
+}
+
+pub fn active() -> bool {
+    DRAFT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 pub fn begin() {
@@ -69,6 +74,9 @@ macro_rules! rows {
         pub mod ids {
             $(pub const $own: u32 = $own_number;)+
             $(pub const $id: u32 = $number;)+
+
+            #[cfg(test)]
+            pub const DRAFT_ROW_IDS: &[u32] = &[$($id,)+];
         }
 
         impl Of<'_> {
@@ -83,6 +91,9 @@ macro_rules! rows {
         #[derive(Default)]
         struct Draft {
             ray_traced: [Edit<bool>; 3],
+            // The console can edit either of the two keys behind the single DLSS stepper.
+            sr: Option<super::Preset>,
+            rr: Option<super::Reconstruction>,
             $($field: Edit<$ty>,)+
         }
 
@@ -107,25 +118,47 @@ macro_rules! rows {
         }
 
         pub fn reset_single(sid: u32) {
-            edit(sid, |draft| {
-                match sid {
-                    ids::SID_ASPECT_RATIO => super::reset_aspect_ratio(),
-                    ids::SID_OUT_RES => super::reset_output_res(),
-                    ids::SID_RT_REFLECTIONS..=ids::SID_RT_SHADOWS => draft.ray_traced[(sid - ids::SID_RT_REFLECTIONS) as usize] = Edit::Reset,
-                    $(ids::$id => draft.$field = Edit::Reset,)+
-                    _ => (),
-                }
-                if sid == ids::SID_FG_BACKEND {
-                    draft.frame_gen_mode = Edit::Reset;
-                }
-            });
+            edit(sid, |draft| draft.reset(sid));
             // A graphics row applies from the next launch: its reset goes to config.toml now, not through the draft.
             crate::pengvin_menu::graphics::sync_slider(sid, true);
             crate::pengvin_menu::graphics::reset(sid);
         }
 
+        #[test]
+        fn resetting_a_row_leaves_unrelated_draft_settings_untouched() {
+            for sid in [$(ids::$id),+] {
+                let mut draft = Draft { vsync_enabled: Edit::Set(false), ..Draft::default() };
+                draft.reset(sid);
+                $(assert_eq!(
+                    matches!(draft.$field, Edit::Reset),
+                    sid == ids::$id || (sid == ids::SID_FG_BACKEND && ids::$id == ids::SID_FG_MODE),
+                    "resetting {sid} affected {}", stringify!($field),
+                );)+
+                if sid != ids::SID_VSYNC {
+                    assert!(matches!(draft.vsync_enabled, Edit::Set(false)), "resetting {sid} changed pending VSync");
+                }
+            }
+        }
+
         impl Draft {
+            #[deny(unreachable_patterns)]
+            fn reset(&mut self, sid: u32) {
+                match sid {
+                    ids::SID_ASPECT_RATIO => super::reset_aspect_ratio(),
+                    ids::SID_OUT_RES => super::reset_output_res(),
+                    ids::SID_RT_REFLECTIONS..=ids::SID_RT_SHADOWS => self.ray_traced[(sid - ids::SID_RT_REFLECTIONS) as usize] = Edit::Reset,
+                    $(ids::$id => self.$field = Edit::Reset,)+
+                    _ => (),
+                }
+                if sid == ids::SID_FG_BACKEND {
+                    self.frame_gen_mode = Edit::Reset;
+                }
+            }
+
             fn apply(self) {
+                if self.sr.is_some() || self.rr.is_some() {
+                    super::set_dlss_parts(self.sr, self.rr);
+                }
                 for (i, part) in self.ray_traced.into_iter().enumerate() {
                     match part {
                         Edit::Keep => continue,
@@ -135,7 +168,9 @@ macro_rules! rows {
                 }
                 $(match self.$field {
                     Edit::Keep => (),
-                    Edit::Set(value) if value == super::$field() => (),
+                    // Explicit opacity can equal the current level's default but must survive a level change.
+                    Edit::Set(value) if value == super::$field()
+                        && (ids::$id != ids::SID_PERF_ALPHA || pengvin_gpu::hud::look().alpha.is_some()) => (),
                     Edit::Set(value) => {
                         super::$set(value, Write::Pick);
                     }
@@ -172,6 +207,7 @@ rows! {
     SID_PERF_BACKGROUND = 63: perf_hud_background, set_perf_hud_background, f32, [PERF_HUD_BACKGROUND] s => s.display.perf_hud_background;
     SID_UPS_ACTIVE = 10: upscaler_backend, set_upscaler_backend, i32, [UPSCALER] s => super::on_this_gpu(s.display.upscaler as i32);
     SID_UPS_QUAL = 11: upscaler_quality, set_upscaler_quality, i32, [UPSCALER_QUALITY] s => shared::quality_index(s.display.upscaler_quality);
+    SID_NEURAL_RENDERING = 86: neural_rendering, set_neural_rendering, bool, [NEURAL_RENDERING] s => s.display.neural_rendering;
     SID_FSR4_MODEL = 65: fsr4_model, set_fsr4_model, i32, [FSR4_MODEL] s => s.display.fsr4_model.row();
     SID_DLSS_PRESET = 12: dlss_preset, set_dlss_preset, i32, [DLSS_PRESET, RECONSTRUCTION] s => super::model_index(s.display.dlss_preset, s.display.ray_reconstruction);
     SID_SHARPNESS = 13: fsr_sharpness, set_fsr_sharpness, f32, [FSR_SHARPNESS] s => s.display.fsr_sharpness.get();
@@ -213,6 +249,14 @@ fn fov(degrees: Option<crate::settings::Fov>) -> i32 {
 
 fn inherited_ray_traced(part: usize) -> bool {
     super::ray_traced_of(&super::inherited_settings().display)[part]
+}
+
+pub(super) fn set_dlss_sr(value: super::Preset) {
+    edit(ids::SID_DLSS_PRESET, |d| d.sr = Some(value));
+}
+
+pub(super) fn set_dlss_rr(value: super::Reconstruction) {
+    edit(ids::SID_DLSS_PRESET, |d| d.rr = Some(value));
 }
 
 pub fn ray_traced(part: usize) -> bool {
@@ -348,6 +392,53 @@ fn preview_light_bar() {
     ) {
         pad_effects::preview_light_bar(Some(LightBarPreview { color, level, brightness }));
     }
+}
+
+/// Only rows already deferred by the menu. A saved pick from an earlier visit is not a new edit,
+/// and putting it back to the running value does not require a restart.
+pub fn needs_restart() -> bool {
+    let boot = crate::settings::get();
+    let picked = hdr_mode();
+    let saved = super::hdr_mode();
+    if picked != saved && !super::pinned(shared::HDR) {
+        let hdr = |mode| shared::hdr_of(mode).unwrap_or_else(|| super::inherited_settings().display.hdr);
+        if hdr(picked) != boot.display.hdr && hdr(picked) != hdr(saved) {
+            return true;
+        }
+    }
+    let backend = upscaler_backend();
+    let quality = quality();
+    if let Some((running, level)) = ultrawide::running_upscaler()
+        && ((backend != super::upscaler_backend() && backend != running && !super::pinned(shared::UPSCALER))
+            || (quality != super::upscaler_quality() && quality != level && !super::pinned(shared::UPSCALER_QUALITY)
+                && backend != Upscaler::Off as i32
+                && !(backend == Upscaler::Title as i32 && boot.display.render_scale.is_some())))
+        && !ultrawide::picked_upscaler_swaps_live(backend, quality)
+    {
+        return true;
+    }
+    let input = &boot.input;
+    for (i, picked, running) in [
+        (0, mouse_sensitivity(), input.mouse_sensitivity.get()),
+        (1, aim_sensitivity(), input.mouse_aim_sensitivity.get()),
+    ] {
+        let saved = super::sensitivity(i);
+        if picked != saved && !super::pinned(super::SENSITIVITY_KEYS[i]) {
+            let snapped = super::on(picked, super::SENSITIVITY_STEPS);
+            if snapped != saved && snapped != running {
+                return true;
+            }
+        }
+    }
+    let dof = depth_of_field();
+    let rate = frame_rate_interval();
+    let hud = hud_scale();
+    (dof != super::depth_of_field() && !super::pinned(shared::DEPTH_OF_FIELD)
+        && dof != crate::title::depth_of_field_active())
+        || (rate != super::frame_rate_interval() && !super::pinned(shared::FRAME_INTERVAL)
+            && shared::rate_waits_for_restart(rate, boot.display.frame_interval))
+        || (hud != super::hud_scale() && !super::pinned(shared::HUD_SCALE)
+            && crate::pengvin_menu::boot_state().is_some_and(|st| st.use_vi_ultrawide && hud != st.hud_scale))
 }
 
 pub fn finish() {

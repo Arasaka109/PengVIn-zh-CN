@@ -187,6 +187,7 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     cloud_density_gfx11("cloud_density.comp", ["-DPENGVIN_GFX11"]) {
@@ -195,6 +196,7 @@ shaders! {
         architectures: &[Architecture::Rdna3],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     ray_bin_offsets("ray_bin_offsets.comp", []) {
@@ -203,6 +205,7 @@ shaders! {
         architectures: &[Architecture::Rdna3],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
     ray_bin_offsets_nvidia("ray_bin_offsets.comp", []) {
         stage: Compute(Paired, Integer),
@@ -210,6 +213,7 @@ shaders! {
         architectures: &[Architecture::Nvidia],
         lds_dwords: 8 * (2 * 2 + 1),
         uses_raw_desc: false,
+        automatic: true,
     }
     ray_bin_offsets_gfx12("ray_bin_offsets.comp", ["-DPARALLEL_TILES"]) {
         stage: Compute(Raw, Integer),
@@ -218,6 +222,7 @@ shaders! {
         workgroup_size: [512, 1, 1],
         lds_dwords: 2 * 8 * 64 + 2 * 8,
         uses_raw_desc: true,
+        automatic: true,
     }
     ray_bin_offsets_gfx103("ray_bin_offsets.comp", ["-DPENGVIN_GFX103", "-DPARALLEL_TILES"]) {
         stage: Compute(Native, Integer),
@@ -226,6 +231,7 @@ shaders! {
         workgroup_size: [512, 1, 1],
         lds_dwords: 2 * 8 * 64 + 2 * 8,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     radix_scatter("radix_scatter.comp", []) {
@@ -234,6 +240,7 @@ shaders! {
         architectures: &[Architecture::Rdna3, Architecture::Rdna4],
         lds_dwords: 264,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     radix_scatter_gfx103("radix_scatter.comp", ["-DTYPED_BUFFER_GFX103"]) {
@@ -242,6 +249,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 264,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     s13("s13.comp", []) {
@@ -512,6 +520,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     irradiance_cache_shade_verify_gfx11("irradiance_cache_shade_verify.comp", ["-DPENGVIN_GFX11"]) {
@@ -520,6 +529,7 @@ shaders! {
         architectures: &[Architecture::Rdna3],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     irradiance_cache_shade_verify_gfx12("irradiance_cache_shade_verify.comp", ["-DPENGVIN_GFX12"]) {
@@ -528,6 +538,7 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     final_gather_nvidia("final_gather.comp", []) {
@@ -551,10 +562,28 @@ shaders! {
         uses_demote: true,
     }
 
+    foliage_gfx103("foliage.frag", ["-DCAMERA=320u", "-DJITTER=192u", "-DPENGVIN_GFX103"]) {
+        stage: Pixel(Quad, F32),
+        matches: foliage::matches,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
+    }
+
     animated_foliage("foliage.frag", ["-DCAMERA=384u", "-DJITTER=224u"]) {
         stage: Pixel(Quad, F32),
         matches: animated_foliage::matches,
         architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
+    }
+
+    animated_foliage_gfx103("foliage.frag", ["-DCAMERA=384u", "-DJITTER=224u", "-DPENGVIN_GFX103"]) {
+        stage: Pixel(Quad, F32),
+        matches: animated_foliage::matches,
+        architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
         uses_demote: true,

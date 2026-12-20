@@ -50,11 +50,16 @@ fn input(extent: Option<(u32, u32)>) -> FrameContext {
 
 fn controls() -> Option<OverlayDraw> {
     let route = keys::capture();
-    if route.menu && !route.trigger_minigame {
+    let partial = (!route.menu || route.trigger_minigame).then(keys::partial_press_view).flatten();
+    let console = pengvin_core::console_overlay::view();
+    if partial.is_none() && console.is_none() {
         return None;
     }
-    let view = keys::partial_press_view()?;
-    Some(Arc::new(move |surface| partial_press(surface, &view)))
+    Some(Arc::new(move |surface| {
+        if let Some(view) = &partial { partial_press(surface, view); }
+        // Last, over the partial press panel.
+        if let Some(view) = &console { pengvin_gpu::hud::console::draw(surface, view); }
+    }))
 }
 
 fn partial_press(surface: &mods::Overlay, view: &keys::PartialPressView) {

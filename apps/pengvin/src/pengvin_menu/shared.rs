@@ -9,9 +9,46 @@ use pengvin_game::frame_rate::Interval;
 use pengvin_gpu::settings::FrameStart;
 use pengvin_game::resolution::{Fsr4Preset, Output, Upscaler, common_sizes};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NeuralIssue {
+    Gpu,
+    Model,
+    Hdr,
+    Generation,
+}
+
+pub(crate) fn neural_issue(supported: bool, installed: bool, hdr: bool, generation: bool) -> Option<NeuralIssue> {
+    match (supported, installed, hdr, generation) {
+        (false, _, _, _) => Some(NeuralIssue::Gpu),
+        (_, false, _, _) => Some(NeuralIssue::Model),
+        (_, _, true, _) => Some(NeuralIssue::Hdr),
+        (_, _, _, true) => Some(NeuralIssue::Generation),
+        _ => None,
+    }
+}
+
+#[test]
+fn neural_rendering_checks_hardware_before_setup_and_output() {
+    use NeuralIssue::*;
+    for (gpu, model, hdr, generation, expected) in [
+        (false, false, true, true, Some(Gpu)),
+        (false, true, false, false, Some(Gpu)),
+        (true, false, true, true, Some(Model)),
+        (true, true, true, true, Some(Hdr)),
+        (true, true, false, true, Some(Generation)),
+        (true, true, false, false, None),
+    ] {
+        assert_eq!(neural_issue(gpu, model, hdr, generation), expected);
+    }
+}
+
 macro_rules! keys {
     ($($key:ident = $value:expr;)+) => {
         $(pub const $key: &str = $value;)+
+
+        /// Every config key the menu writes, but the ray-traced parts'.
+        #[cfg(test)]
+        pub const KEYS: &[&str] = &[$($key),+];
     };
 }
 
@@ -27,6 +64,7 @@ keys! {
     VSYNC = "display.vsync";
     UPSCALER = "display.upscaler";
     UPSCALER_QUALITY = "display.upscaler_quality";
+    NEURAL_RENDERING = "display.neural_rendering";
     FSR4_MODEL = "display.fsr4_model";
     FSR_SHARPNESS = "display.fsr_sharpness";
     FRAME_GENERATION = crate::settings::FrameGeneration::KEY;

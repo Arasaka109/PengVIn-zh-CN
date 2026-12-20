@@ -350,6 +350,58 @@ mod tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     #[test]
+    fn loop_constants_require_a_stable_descriptor_and_a_full_wave() {
+        use crate::spirv::ops::OP_CONTROL_BARRIER;
+        use crate::spirv::tests::{assert_spirv_valid, spirv_ops};
+        use crate::spirv::{Addresses, Descriptors, Wave64};
+
+        for (name, size, reload, coherent, reads, stride, expected) in [
+            ("single wave", 32, false, false, 32, 16, true),
+            ("descriptor reload", 32, true, false, 32, 16, false),
+            ("coherent", 32, false, true, 32, 16, false),
+            ("partial wave", 16, false, false, 32, 16, false),
+            ("two waves", 64, false, false, 32, 16, false),
+            ("small loop", 32, false, false, 31, 16, false),
+            ("over 4 KiB", 32, false, false, 33, 128, false),
+        ] {
+            let mut words = vec![s_mov_b32(8, 4), s_mov_b32(9, 128)];
+            let desc = s_load_dwordx4(12, 8, 0xca0);
+            words.extend(desc);
+            let start = words.len();
+            if reload {
+                words.extend(desc);
+            }
+            for i in 0..reads {
+                let [op, off] = s_buffer_load_dwordx4(20, 12, stride * i);
+                words.extend([op | (u32::from(coherent) << 16), off]);
+            }
+            words.push(0xBF06_8014);
+            words.push(0xBF85_0000 | u32::from((start as i16 - words.len() as i16 - 1) as u16));
+            words.push(S_ENDPGM);
+            let opts = ShaderOptions {
+                target: Target {
+                    addresses: Addresses::Rebased,
+                    descriptors: Descriptors::Indexed,
+                    wave64: Wave64::Paired,
+                    nvidia_shapes: true,
+                    fast_shaders: false,
+                    ..Target::default()
+                },
+                stage: ShaderStage::Compute,
+                wave64: false,
+                workgroup_size: [size, 1, 1],
+                user_sgpr_count: 8,
+                table_cbvs: HashedTableCbvs(vec![cbv(4, 0xca0 / 4)]),
+                ..ShaderOptions::default()
+            };
+            let shader = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
+            assert_spirv_valid(&shader.as_bytes());
+            let cached = spirv_ops(&shader.words).any(|(op, _)| op == OP_CONTROL_BARRIER);
+            assert_eq!(cached, expected, "{name}");
+        }
+    }
+
+    #[test]
     fn proven_table_cbv_reduces_per_load_work_and_validates() {
         let [l0, l1] = s_load_dwordx4(12, 8, 0xca0);
         let [b0, b1] = s_buffer_load_dwordx4(20, 12, 0x100);

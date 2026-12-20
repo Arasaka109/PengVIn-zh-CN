@@ -1,5 +1,8 @@
 #![allow(unsafe_code, non_snake_case)]
 
+#[path = "restart.rs"]
+pub(super) mod restart;
+
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64, rva_if_image};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1229,13 +1232,13 @@ fn push_alert(title: u32, body: u32, yes: u32, no: u32) -> u64 {
     push_auto(mgr, title, body, &buttons, style)
 }
 
-pub fn resolution_confirm_open() -> bool {
-    RES_ALERT_HANDLE.load(Ordering::Acquire) != 0
-}
-
-/// Back on the PengVIn page with a changed resolution: CONFIRM applies it and leaves, CANCEL stays on the page.
-pub fn push_resolution_confirm_modal() {
-    if resolution_confirm_open() {
+/// Keep an output pick uncommitted until all questions have been answered.
+pub fn on_settings_back() {
+    if confirming() {
+        return;
+    }
+    if !super::config::output_unconfirmed() {
+        restart::leave(false);
         return;
     }
     let body = if super::config::picked_output_changes_live() { H_RES_BODY } else { H_RES_BODY_NEXT_LAUNCH };
@@ -1243,7 +1246,7 @@ pub fn push_resolution_confirm_modal() {
     if handle == 0 {
         super::log("menu: resolution confirmation unavailable, keeping the current size");
         super::config::finish_output(false);
-        pengvin_hle::release_settings_back();
+        restart::leave(false);
         return;
     }
     RES_ALERT_HANDLE.store(handle, Ordering::Release);
@@ -1270,6 +1273,10 @@ pub(crate) fn own_alert_open() -> bool {
     [&EXIT_ALERT_HANDLE, &RES_ALERT_HANDLE, &PRESET_ALERT_HANDLE, &LOAD_ALERT_HANDLE]
         .iter()
         .any(|h| h.load(Ordering::Acquire) != 0)
+}
+
+pub(super) fn confirming() -> bool {
+    restart::pending() || own_alert_open()
 }
 
 /// The title's own start of a story load, as its Load menu calls it: slot 0..=15, ignored while a load runs.
@@ -1564,6 +1571,9 @@ fn push_exit_confirm_modal() {
 unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
     let orig: extern "win64" fn(usize, usize) =
         unsafe { std::mem::transmute(ORIG_ALERT_ON_ACTION.load(Ordering::Acquire)) };
+    let restart_answer = (event_obj > 0x10000 && restart::pending()).then(|| {
+        (read64(event_obj + 0x08).unwrap_or(0) as u64, read32(event_obj + 0x10).unwrap_or(0))
+    });
     let res_expected = RES_ALERT_HANDLE.load(Ordering::Acquire);
     let mut res_confirmed = false;
     if res_expected != 0 && event_obj > 0x10000 {
@@ -1574,7 +1584,7 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
             res_confirmed = action == ALERT_ACT_PRIMARY;
             super::log(&format!(
                 "[PengVIn] Resolution modal {}",
-                if res_confirmed { "CONFIRMED -> applying and leaving the page" } else { "CANCELLED -> staying on the page" }
+                if res_confirmed { "CONFIRMED" } else { "CANCELLED -> staying on the page" }
             ));
         }
     }
@@ -1624,9 +1634,11 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
     if let Some(confirmed) = preset_answer {
         super::graphics::answer_preset(confirmed);
     }
+    if let Some((handle, action)) = restart_answer {
+        restart::on_action(handle, action);
+    }
     if res_confirmed {
-        super::config::finish_output(true);
-        pengvin_hle::release_settings_back();
+        restart::leave(true);
     }
     if confirmed {
         let _ = super::config::write_back();
@@ -1758,7 +1770,7 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
         cave_cursor,
     );
 
-    hook_inline_n(
+    let actions = hook_inline_n(
         "CAlertScreenManager::OnAlertAction",
         base + FN_ALERT_ON_ACTION_RVA,
         &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
@@ -1772,7 +1784,8 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
     super::theme::install(base, cave_cursor);
     super::ultrawide::install(base, cave_cursor);
     super::engine::install(base);
-    super::page::install(base, cave_cursor);
+    let page = super::page::install(base, cave_cursor);
+    restart::enable(actions && page);
 }
 
 #[cfg(test)]

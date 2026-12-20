@@ -35,6 +35,8 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// `E_FAIL`: a worker panicked while reading, decoding or landing a request.
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 mod blocks;
 mod store;
@@ -701,10 +703,11 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         }
         let read = &mut job.read;
         let timed = read.file.as_ref().and_then(|file| file.reading).map(|reading| (reading, Instant::now()));
-        let delivery = match &mut job.pending {
+        let (lane, seq) = (job.lane, job.seq);
+        let delivery = guarded_delivery(lane, seq, || match &mut job.pending {
             Some(pending) => pending.resume(&read.request),
             None => run(&read.request, &mut read.into),
-        };
+        });
         reading.end();
         if job.pending.is_none() {
             if let Some((sample, ran)) = timed {
@@ -751,6 +754,21 @@ fn work(scheduler: &'static Scheduler, index: usize) {
             lanes = scheduler.lock();
         }
     }
+}
+
+/// Runs one request's read/decode/landing step, turning a Rust panic into `E_FAIL` so the worker
+/// still reaches `Lanes::finish` (publishing the status, releasing staging and waking
+/// `wait_for_lane`) instead of unwinding out of `work` and leaving the title's queue wait hung.
+fn guarded_delivery(lane: u64, seq: u64, execute: impl FnOnce() -> Delivery) -> Delivery {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        tracing::error!(lane, seq, message, "dstorage: a worker panicked while reading or landing a request");
+        Err(E_FAIL)
+    })
 }
 
 fn record_read(request: &Request, asked: u64) {
@@ -2588,6 +2606,41 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    #[test]
+    fn a_panicking_request_fails_with_e_fail_and_still_finishes() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        let status = |index| {
+            add_ref_instance(array);
+            Command::Status(Status { array, index })
+        };
+        read(&mut l, 0, ZLIB, 64);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0));
+        read(&mut l, 0, ZLIB, 64);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1));
+        // SAFETY: an array we created.
+        for entry in unsafe { &(*array).state.entries }.iter() {
+            entry.store(E_PENDING, Ordering::Release);
+        }
+        l.submit(0);
+        let first = l.start(None).unwrap();
+        let delivery = guarded_delivery(first.lane, first.seq, || panic!("injected decoder failure"));
+        assert_eq!(delivery.as_ref().map(|_| ()), Err(&E_FAIL));
+        l.finish(&first, delivery.map(drop));
+        assert_eq!(result(array.cast(), 0), E_FAIL);
+        assert_eq!(result(array.cast(), 1), E_PENDING);
+        assert!(!l.lanes[&0].running.contains(&first.seq));
+
+        // The worker stays usable: the next request runs and completes normally.
+        let next = l.start(None).unwrap();
+        let delivery = guarded_delivery(next.lane, next.seq, || Ok(None));
+        l.finish(&next, delivery.map(drop));
+        assert_eq!(result(array.cast(), 1), S_OK);
+        assert!(l.lanes[&0].running.is_empty());
+        assert_eq!(l.staged, 0, "staging released after the panic and the follow-up read");
     }
 
     fn with_test_tables() {

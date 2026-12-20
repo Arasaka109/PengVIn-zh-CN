@@ -125,6 +125,9 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
     {
         return Err("page_detached");
     }
+    if crate::pengvin_menu::menu::confirming() {
+        return Err("alert_open");
+    }
     if pengvin_runtime::mods::hotkey_capture_active() {
         return Err("capturing_hotkey");
     }

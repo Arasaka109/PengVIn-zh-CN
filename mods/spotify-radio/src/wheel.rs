@@ -156,9 +156,8 @@ fn visible(s: &Services, mut w: usize, root: usize) -> bool {
 }
 fn tile(s: &Services, r: &Registry) -> Option<Tile> {
     let list = widget(s, r, r.list, LIST, 0x01d5b133)?;
-    // 23 broadcast stations plus the two wraparound cells. A different list is
-    // not the new station's carousel and must not be painted or rebound.
-    if s.u32(list + 0x1c4)? != 25 {
+    // The live unlocked stations plus two wraparound cells.
+    if s.u32(list + 0x1c4)? != crate::title::unlocked_count(s)? + 2 {
         return None;
     }
     let viewport = s.ptr(list + 0x70)?;
@@ -434,6 +433,10 @@ mod tests {
         for w in ancestors {
             put(w + 0x155, &[1]);
         }
+        let manager = context + 0x400000;
+        word(s.host.base + 0xab5cdf8, manager);
+        number(manager + 0x840, 142);
+        number(manager + 0x964, 23);
         number(list + 0x1c4, 25);
         rect(context + 0x18, 0., 0., 3840., 2160.);
         rect(viewport, 1308., 64., 1224., 232.);
@@ -444,6 +447,12 @@ mod tests {
             Some([Some(2100), Some(2101), Some(2102)])
         );
         assert_eq!(selected(&s, context), Some(true));
+        number(manager + 0x964, 26);
+        assert_eq!(selected(&s, context), None);
+        number(list + 0x1c4, 28);
+        assert_eq!(selected(&s, context), Some(true));
+        number(manager + 0x964, 23);
+        number(list + 0x1c4, 25);
         REGISTRY.with(|r| {
             let r = r.borrow();
             let t = tile(&s, r.as_ref().unwrap()).unwrap();
